@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "nodes": [
+    {
+      "id": "read1",
+      "tool": "read",
+      "params": {
+        "file_id": "8ce703629d944c2a9d97701ca44b46b5"
+      },
+      "x": 30,
+      "y": 70
+    },
+    {
+      "id": "report1",
+      "tool": "report",
+      "params": {
+        "title": "手工编排验收"
+      },
+      "x": 225,
+      "y": 70
+    }
+  ],
+  "edges": [
+    {
+      "source": "read1",
+      "target": "report1"
+    }
+  ]
+}

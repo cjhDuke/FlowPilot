@@ -1,0 +1,239 @@
+{
+  "totals": {
+    "tasks": 20,
+    "structural": 14,
+    "correct_tools_on_16": 8,
+    "correct_parameters_on_16": 8,
+    "unedited_runs": 13,
+    "manual_edits": 0,
+    "statuses": {
+      "draft": 14,
+      "clarify": 5,
+      "unsupported": 1
+    },
+    "correct_unedited_runs_on_16": 8
+  },
+  "rows": [
+    {
+      "id": 1,
+      "first_status": "draft",
+      "structural": true,
+      "tools": true,
+      "parameters": true,
+      "unedited_run": true,
+      "correct_unedited_run": true,
+      "edits": 0,
+      "frozen_feedback_match": null
+    },
+    {
+      "id": 2,
+      "first_status": "draft",
+      "structural": true,
+      "tools": true,
+      "parameters": true,
+      "unedited_run": true,
+      "correct_unedited_run": true,
+      "edits": 0,
+      "frozen_feedback_match": null
+    },
+    {
+      "id": 3,
+      "first_status": "draft",
+      "structural": true,
+      "tools": true,
+      "parameters": true,
+      "unedited_run": true,
+      "correct_unedited_run": true,
+      "edits": 0,
+      "frozen_feedback_match": null
+    },
+    {
+      "id": 4,
+      "first_status": "draft",
+      "structural": true,
+      "tools": true,
+      "parameters": true,
+      "unedited_run": true,
+      "correct_unedited_run": true,
+      "edits": 0,
+      "frozen_feedback_match": null
+    },
+    {
+      "id": 5,
+      "first_status": "draft",
+      "structural": true,
+      "tools": false,
+      "parameters": false,
+      "unedited_run": true,
+      "correct_unedited_run": false,
+      "edits": 0,
+      "frozen_feedback_match": null
+    },
+    {
+      "id": 6,
+      "first_status": "draft",
+      "structural": true,
+      "tools": false,
+      "parameters": false,
+      "unedited_run": true,
+      "correct_unedited_run": false,
+      "edits": 0,
+      "frozen_feedback_match": null
+    },
+    {
+      "id": 7,
+      "first_status": "draft",
+      "structural": true,
+      "tools": true,
+      "parameters": true,
+      "unedited_run": true,
+      "correct_unedited_run": true,
+      "edits": 0,
+      "frozen_feedback_match": null
+    },
+    {
+      "id": 8,
+      "first_status": "clarify",
+      "structural": false,
+      "tools": false,
+      "parameters": false,
+      "unedited_run": false,
+      "correct_unedited_run": false,
+      "edits": 0,
+      "frozen_feedback_match": null
+    },
+    {
+      "id": 9,
+      "first_status": "draft",
+      "structural": true,
+      "tools": true,
+      "parameters": true,
+      "unedited_run": true,
+      "correct_unedited_run": true,
+      "edits": 0,
+      "frozen_feedback_match": null
+    },
+    {
+      "id": 10,
+      "first_status": "clarify",
+      "structural": false,
+      "tools": false,
+      "parameters": false,
+      "unedited_run": false,
+      "correct_unedited_run": false,
+      "edits": 0,
+      "frozen_feedback_match": null
+    },
+    {
+      "id": 11,
+      "first_status": "draft",
+      "structural": true,
+      "tools": false,
+      "parameters": false,
+      "unedited_run": true,
+      "correct_unedited_run": false,
+      "edits": 0,
+      "frozen_feedback_match": null
+    },
+    {
+      "id": 12,
+      "first_status": "draft",
+      "structural": true,
+      "tools": false,
+      "parameters": false,
+      "unedited_run": true,
+      "correct_unedited_run": false,
+      "edits": 0,
+      "frozen_feedback_match": null
+    },
+    {
+      "id": 13,
+      "first_status": "draft",
+      "structural": true,
+      "tools": true,
+      "parameters": true,
+      "unedited_run": true,
+      "correct_unedited_run": true,
+      "edits": 0,
+      "frozen_feedback_match": null
+    },
+    {
+      "id": 14,
+      "first_status": "clarify",
+      "structural": false,
+      "tools": false,
+      "parameters": false,
+      "unedited_run": false,
+      "correct_unedited_run": false,
+      "edits": 0,
+      "frozen_feedback_match": null
+    },
+    {
+      "id": 15,
+      "first_status": "draft",
+      "structural": true,
+      "tools": false,
+      "parameters": false,
+      "unedited_run": true,
+      "correct_unedited_run": false,
+      "edits": 0,
+      "frozen_feedback_match": null
+    },
+    {
+      "id": 16,
+      "first_status": "draft",
+      "structural": true,
+      "tools": true,
+      "parameters": true,
+      "unedited_run": true,
+      "correct_unedited_run": true,
+      "edits": 0,
+      "frozen_feedback_match": null
+    },
+    {
+      "id": 17,
+      "first_status": "clarify",
+      "structural": false,
+      "tools": null,
+      "parameters": null,
+      "unedited_run": false,
+      "correct_unedited_run": null,
+      "edits": 0,
+      "frozen_feedback_match": true
+    },
+    {
+      "id": 18,
+      "first_status": "clarify",
+      "structural": false,
+      "tools": null,
+      "parameters": null,
+      "unedited_run": false,
+      "correct_unedited_run": null,
+      "edits": 0,
+      "frozen_feedback_match": true
+    },
+    {
+      "id": 19,
+      "first_status": "draft",
+      "structural": true,
+      "tools": null,
+      "parameters": null,
+      "unedited_run": false,
+      "correct_unedited_run": null,
+      "edits": 0,
+      "frozen_feedback_match": false
+    },
+    {
+      "id": 20,
+      "first_status": "unsupported",
+      "structural": false,
+      "tools": null,
+      "parameters": null,
+      "unedited_run": false,
+      "correct_unedited_run": null,
+      "edits": 0,
+      "frozen_feedback_match": true
+    }
+  ],
+  "note": "工具、参数和符合预期的免修改执行均以冻结集16道应生成题为分母。第19题保留旧版参考另行解释。该批次仅对规划调用模型。草稿如需再次调用模型，服务端会拒绝执行并记录原因。"
+}

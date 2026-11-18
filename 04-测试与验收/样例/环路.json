@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "nodes": [
+    {
+      "id": "read1",
+      "tool": "read",
+      "params": {
+        "file_id": "上传后选择文件"
+      },
+      "x": 30,
+      "y": 80
+    },
+    {
+      "id": "report1",
+      "tool": "report",
+      "params": {
+        "title": "文档验收报告"
+      },
+      "x": 270,
+      "y": 80
+    }
+  ],
+  "edges": [
+    {
+      "source": "read1",
+      "target": "report1"
+    },
+    {
+      "source": "report1",
+      "target": "read1"
+    }
+  ]
+}

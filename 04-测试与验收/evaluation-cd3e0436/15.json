@@ -1,0 +1,286 @@
+{
+  "task": "课程原文分两份：一份标题“讲义”，另一份加小节“附录”并命名为“资料”。",
+  "manual_edits": 0,
+  "plan_http": 200,
+  "first": {
+    "status": "draft",
+    "workflow": {
+      "version": 1,
+      "nodes": [
+        {
+          "id": "read_course",
+          "tool": "read",
+          "params": {
+            "file_id": "15ac2faea92b45c2bba74fea34b4615d"
+          },
+          "x": 0.0,
+          "y": 0.0
+        },
+        {
+          "id": "section_handout",
+          "tool": "section",
+          "params": {
+            "heading": "讲义"
+          },
+          "x": 220.0,
+          "y": 0.0
+        },
+        {
+          "id": "section_appendix",
+          "tool": "section",
+          "params": {
+            "heading": "附录"
+          },
+          "x": 220.0,
+          "y": 110.0
+        },
+        {
+          "id": "join_branches",
+          "tool": "join",
+          "params": {},
+          "x": 440.0,
+          "y": 0.0
+        },
+        {
+          "id": "report_course",
+          "tool": "report",
+          "params": {
+            "title": "课程资料"
+          },
+          "x": 660.0,
+          "y": 0.0
+        }
+      ],
+      "edges": [
+        {
+          "source": "read_course",
+          "target": "section_handout"
+        },
+        {
+          "source": "read_course",
+          "target": "section_appendix"
+        },
+        {
+          "source": "section_handout",
+          "target": "join_branches"
+        },
+        {
+          "source": "section_appendix",
+          "target": "join_branches"
+        },
+        {
+          "source": "join_branches",
+          "target": "report_course"
+        }
+      ]
+    }
+  },
+  "submitted_flow": {
+    "version": 1,
+    "nodes": [
+      {
+        "id": "read_course",
+        "tool": "read",
+        "params": {
+          "file_id": "15ac2faea92b45c2bba74fea34b4615d"
+        },
+        "x": 0.0,
+        "y": 0.0
+      },
+      {
+        "id": "section_handout",
+        "tool": "section",
+        "params": {
+          "heading": "讲义"
+        },
+        "x": 220.0,
+        "y": 0.0
+      },
+      {
+        "id": "section_appendix",
+        "tool": "section",
+        "params": {
+          "heading": "附录"
+        },
+        "x": 220.0,
+        "y": 110.0
+      },
+      {
+        "id": "join_branches",
+        "tool": "join",
+        "params": {},
+        "x": 440.0,
+        "y": 0.0
+      },
+      {
+        "id": "report_course",
+        "tool": "report",
+        "params": {
+          "title": "课程资料"
+        },
+        "x": 660.0,
+        "y": 0.0
+      }
+    ],
+    "edges": [
+      {
+        "source": "read_course",
+        "target": "section_handout"
+      },
+      {
+        "source": "read_course",
+        "target": "section_appendix"
+      },
+      {
+        "source": "section_handout",
+        "target": "join_branches"
+      },
+      {
+        "source": "section_appendix",
+        "target": "join_branches"
+      },
+      {
+        "source": "join_branches",
+        "target": "report_course"
+      }
+    ]
+  },
+  "run_http": 201,
+  "run": {
+    "id": "8f2a09ab1c1c4fb09d139e9b01958a45",
+    "project": "6a7743a246e94650bdfd523e5543558d",
+    "created": "2026-11-18 14:30:06",
+    "snapshot": {
+      "version": 1,
+      "nodes": [
+        {
+          "id": "read_course",
+          "tool": "read",
+          "params": {
+            "file_id": "15ac2faea92b45c2bba74fea34b4615d"
+          },
+          "x": 0.0,
+          "y": 0.0
+        },
+        {
+          "id": "section_handout",
+          "tool": "section",
+          "params": {
+            "heading": "讲义"
+          },
+          "x": 220.0,
+          "y": 0.0
+        },
+        {
+          "id": "section_appendix",
+          "tool": "section",
+          "params": {
+            "heading": "附录"
+          },
+          "x": 220.0,
+          "y": 110.0
+        },
+        {
+          "id": "join_branches",
+          "tool": "join",
+          "params": {},
+          "x": 440.0,
+          "y": 0.0
+        },
+        {
+          "id": "report_course",
+          "tool": "report",
+          "params": {
+            "title": "课程资料"
+          },
+          "x": 660.0,
+          "y": 0.0
+        }
+      ],
+      "edges": [
+        {
+          "source": "read_course",
+          "target": "section_handout"
+        },
+        {
+          "source": "read_course",
+          "target": "section_appendix"
+        },
+        {
+          "source": "section_handout",
+          "target": "join_branches"
+        },
+        {
+          "source": "section_appendix",
+          "target": "join_branches"
+        },
+        {
+          "source": "join_branches",
+          "target": "report_course"
+        }
+      ]
+    },
+    "status": "SUCCESS",
+    "steps": [
+      {
+        "run": "8f2a09ab1c1c4fb09d139e9b01958a45",
+        "node": "read_course",
+        "status": "SUCCESS",
+        "inputs": [],
+        "output": "Chapter 1 - Directed graphs\nAn edge connects a source node to a target node.\nChapter 2 - Scheduling\nA join waits for every required predecessor.",
+        "error": null,
+        "ms": 0.5320999989635311
+      },
+      {
+        "run": "8f2a09ab1c1c4fb09d139e9b01958a45",
+        "node": "section_handout",
+        "status": "SUCCESS",
+        "inputs": [
+          "Chapter 1 - Directed graphs\nAn edge connects a source node to a target node.\nChapter 2 - Scheduling\nA join waits for every required predecessor."
+        ],
+        "output": "## 讲义\n\nChapter 1 - Directed graphs\nAn edge connects a source node to a target node.\nChapter 2 - Scheduling\nA join waits for every required predecessor.",
+        "error": null,
+        "ms": 0.0036999990697950125
+      },
+      {
+        "run": "8f2a09ab1c1c4fb09d139e9b01958a45",
+        "node": "section_appendix",
+        "status": "SUCCESS",
+        "inputs": [
+          "Chapter 1 - Directed graphs\nAn edge connects a source node to a target node.\nChapter 2 - Scheduling\nA join waits for every required predecessor."
+        ],
+        "output": "## 附录\n\nChapter 1 - Directed graphs\nAn edge connects a source node to a target node.\nChapter 2 - Scheduling\nA join waits for every required predecessor.",
+        "error": null,
+        "ms": 0.0036999990697950125
+      },
+      {
+        "run": "8f2a09ab1c1c4fb09d139e9b01958a45",
+        "node": "join_branches",
+        "status": "SUCCESS",
+        "inputs": [
+          "## 讲义\n\nChapter 1 - Directed graphs\nAn edge connects a source node to a target node.\nChapter 2 - Scheduling\nA join waits for every required predecessor.",
+          "## 附录\n\nChapter 1 - Directed graphs\nAn edge connects a source node to a target node.\nChapter 2 - Scheduling\nA join waits for every required predecessor."
+        ],
+        "output": "## 讲义\n\nChapter 1 - Directed graphs\nAn edge connects a source node to a target node.\nChapter 2 - Scheduling\nA join waits for every required predecessor.\n\n## 附录\n\nChapter 1 - Directed graphs\nAn edge connects a source node to a target node.\nChapter 2 - Scheduling\nA join waits for every required predecessor.",
+        "error": null,
+        "ms": 0.0035999983083456755
+      },
+      {
+        "run": "8f2a09ab1c1c4fb09d139e9b01958a45",
+        "node": "report_course",
+        "status": "SUCCESS",
+        "inputs": [
+          "## 讲义\n\nChapter 1 - Directed graphs\nAn edge connects a source node to a target node.\nChapter 2 - Scheduling\nA join waits for every required predecessor.\n\n## 附录\n\nChapter 1 - Directed graphs\nAn edge connects a source node to a target node.\nChapter 2 - Scheduling\nA join waits for every required predecessor."
+        ],
+        "output": "# 课程资料\n\n## 讲义\n\nChapter 1 - Directed graphs\nAn edge connects a source node to a target node.\nChapter 2 - Scheduling\nA join waits for every required predecessor.\n\n## 附录\n\nChapter 1 - Directed graphs\nAn edge connects a source node to a target node.\nChapter 2 - Scheduling\nA join waits for every required predecessor.\n",
+        "error": null,
+        "ms": 0.0043000036384910345
+      }
+    ]
+  },
+  "reports": {
+    "report_course": "# 课程资料\n\n## 讲义\n\nChapter 1 - Directed graphs\nAn edge connects a source node to a target node.\nChapter 2 - Scheduling\nA join waits for every required predecessor.\n\n## 附录\n\nChapter 1 - Directed graphs\nAn edge connects a source node to a target node.\nChapter 2 - Scheduling\nA join waits for every required predecessor.\n"
+  },
+  "category": "组合 B",
+  "frozen_reference": "R课分支到 M(讲义) 及 S(附录) → M(资料)"
+}

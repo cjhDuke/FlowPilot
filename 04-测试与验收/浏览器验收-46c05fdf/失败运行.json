@@ -1,0 +1,123 @@
+{
+  "id": "efbf4e5c2a1644e08714f3936e456f36",
+  "project": "3e08178740394326accf9e98707a21b6",
+  "created": "2026-11-18 12:18:37",
+  "snapshot": {
+    "version": 1,
+    "nodes": [
+      {
+        "id": "read1",
+        "tool": "read",
+        "params": {
+          "file_id": "上传后选择文件"
+        },
+        "x": 30.0,
+        "y": 80.0
+      },
+      {
+        "id": "left",
+        "tool": "section",
+        "params": {
+          "heading": "左支证据"
+        },
+        "x": 230.0,
+        "y": 40.0
+      },
+      {
+        "id": "right",
+        "tool": "section",
+        "params": {
+          "heading": "右支证据"
+        },
+        "x": 230.0,
+        "y": 170.0
+      },
+      {
+        "id": "merge",
+        "tool": "join",
+        "params": {},
+        "x": 440.0,
+        "y": 100.0
+      },
+      {
+        "id": "report1",
+        "tool": "report",
+        "params": {
+          "title": "文档验收报告"
+        },
+        "x": 650.0,
+        "y": 80.0
+      }
+    ],
+    "edges": [
+      {
+        "source": "read1",
+        "target": "left"
+      },
+      {
+        "source": "read1",
+        "target": "right"
+      },
+      {
+        "source": "right",
+        "target": "merge"
+      },
+      {
+        "source": "left",
+        "target": "merge"
+      },
+      {
+        "source": "merge",
+        "target": "report1"
+      }
+    ]
+  },
+  "status": "FAILED",
+  "steps": [
+    {
+      "run": "efbf4e5c2a1644e08714f3936e456f36",
+      "node": "read1",
+      "status": "FAILED",
+      "inputs": [],
+      "output": null,
+      "error": "ValueError: 读取失败：当前项目中不存在此文件",
+      "ms": 0.15600000187987462
+    },
+    {
+      "run": "efbf4e5c2a1644e08714f3936e456f36",
+      "node": "left",
+      "status": "SKIPPED",
+      "inputs": [],
+      "output": null,
+      "error": "上游未成功",
+      "ms": null
+    },
+    {
+      "run": "efbf4e5c2a1644e08714f3936e456f36",
+      "node": "right",
+      "status": "SKIPPED",
+      "inputs": [],
+      "output": null,
+      "error": "上游未成功",
+      "ms": null
+    },
+    {
+      "run": "efbf4e5c2a1644e08714f3936e456f36",
+      "node": "merge",
+      "status": "SKIPPED",
+      "inputs": [],
+      "output": null,
+      "error": "上游未成功",
+      "ms": null
+    },
+    {
+      "run": "efbf4e5c2a1644e08714f3936e456f36",
+      "node": "report1",
+      "status": "SKIPPED",
+      "inputs": [],
+      "output": null,
+      "error": "上游未成功",
+      "ms": null
+    }
+  ]
+}

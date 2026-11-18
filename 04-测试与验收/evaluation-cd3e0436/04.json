@@ -1,0 +1,74 @@
+{
+  "task": "展示课程 PDF 的文本，不加标题。",
+  "manual_edits": 0,
+  "plan_http": 200,
+  "first": {
+    "status": "draft",
+    "workflow": {
+      "version": 1,
+      "nodes": [
+        {
+          "id": "read_course",
+          "tool": "read",
+          "params": {
+            "file_id": "15ac2faea92b45c2bba74fea34b4615d"
+          },
+          "x": 0.0,
+          "y": 0.0
+        }
+      ],
+      "edges": []
+    }
+  },
+  "submitted_flow": {
+    "version": 1,
+    "nodes": [
+      {
+        "id": "read_course",
+        "tool": "read",
+        "params": {
+          "file_id": "15ac2faea92b45c2bba74fea34b4615d"
+        },
+        "x": 0.0,
+        "y": 0.0
+      }
+    ],
+    "edges": []
+  },
+  "run_http": 201,
+  "run": {
+    "id": "b3b07fc8cf444d6cbbabdc82a86b421c",
+    "project": "6a7743a246e94650bdfd523e5543558d",
+    "created": "2026-11-18 14:29:40",
+    "snapshot": {
+      "version": 1,
+      "nodes": [
+        {
+          "id": "read_course",
+          "tool": "read",
+          "params": {
+            "file_id": "15ac2faea92b45c2bba74fea34b4615d"
+          },
+          "x": 0.0,
+          "y": 0.0
+        }
+      ],
+      "edges": []
+    },
+    "status": "SUCCESS",
+    "steps": [
+      {
+        "run": "b3b07fc8cf444d6cbbabdc82a86b421c",
+        "node": "read_course",
+        "status": "SUCCESS",
+        "inputs": [],
+        "output": "Chapter 1 - Directed graphs\nAn edge connects a source node to a target node.\nChapter 2 - Scheduling\nA join waits for every required predecessor.",
+        "error": null,
+        "ms": 0.5447000003186986
+      }
+    ]
+  },
+  "reports": {},
+  "category": "简单 B",
+  "frozen_reference": "R课，无 S/M"
+}

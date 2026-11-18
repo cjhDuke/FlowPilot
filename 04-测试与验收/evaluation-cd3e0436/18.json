@@ -1,0 +1,11 @@
+{
+  "task": "把需求样例.txt 生成报告。",
+  "manual_edits": 0,
+  "plan_http": 200,
+  "first": {
+    "status": "clarify",
+    "message": "未提供任何文件，无法确定「需求样例.txt」的 file_id，请提供该文件或可用文件列表。"
+  },
+  "category": "缺参",
+  "frozen_reference": "前置：空项目；clarify，提示上传"
+}

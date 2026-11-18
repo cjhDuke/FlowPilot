@@ -1,0 +1,129 @@
+{
+  "task": "把课程资料.pdf 原样转为标题为课堂资料的报告。",
+  "manual_edits": 0,
+  "plan_http": 200,
+  "first": {
+    "status": "draft",
+    "workflow": {
+      "version": 1,
+      "nodes": [
+        {
+          "id": "read1",
+          "tool": "read",
+          "params": {
+            "file_id": "15ac2faea92b45c2bba74fea34b4615d"
+          },
+          "x": 0.0,
+          "y": 0.0
+        },
+        {
+          "id": "report1",
+          "tool": "report",
+          "params": {
+            "title": "课堂资料"
+          },
+          "x": 220.0,
+          "y": 0.0
+        }
+      ],
+      "edges": [
+        {
+          "source": "read1",
+          "target": "report1"
+        }
+      ]
+    }
+  },
+  "submitted_flow": {
+    "version": 1,
+    "nodes": [
+      {
+        "id": "read1",
+        "tool": "read",
+        "params": {
+          "file_id": "15ac2faea92b45c2bba74fea34b4615d"
+        },
+        "x": 0.0,
+        "y": 0.0
+      },
+      {
+        "id": "report1",
+        "tool": "report",
+        "params": {
+          "title": "课堂资料"
+        },
+        "x": 220.0,
+        "y": 0.0
+      }
+    ],
+    "edges": [
+      {
+        "source": "read1",
+        "target": "report1"
+      }
+    ]
+  },
+  "run_http": 201,
+  "run": {
+    "id": "710b8033eb26499a8fceaa7b24ab20c1",
+    "project": "6a7743a246e94650bdfd523e5543558d",
+    "created": "2026-11-18 14:29:36",
+    "snapshot": {
+      "version": 1,
+      "nodes": [
+        {
+          "id": "read1",
+          "tool": "read",
+          "params": {
+            "file_id": "15ac2faea92b45c2bba74fea34b4615d"
+          },
+          "x": 0.0,
+          "y": 0.0
+        },
+        {
+          "id": "report1",
+          "tool": "report",
+          "params": {
+            "title": "课堂资料"
+          },
+          "x": 220.0,
+          "y": 0.0
+        }
+      ],
+      "edges": [
+        {
+          "source": "read1",
+          "target": "report1"
+        }
+      ]
+    },
+    "status": "SUCCESS",
+    "steps": [
+      {
+        "run": "710b8033eb26499a8fceaa7b24ab20c1",
+        "node": "read1",
+        "status": "SUCCESS",
+        "inputs": [],
+        "output": "Chapter 1 - Directed graphs\nAn edge connects a source node to a target node.\nChapter 2 - Scheduling\nA join waits for every required predecessor.",
+        "error": null,
+        "ms": 0.5457000006572343
+      },
+      {
+        "run": "710b8033eb26499a8fceaa7b24ab20c1",
+        "node": "report1",
+        "status": "SUCCESS",
+        "inputs": [
+          "Chapter 1 - Directed graphs\nAn edge connects a source node to a target node.\nChapter 2 - Scheduling\nA join waits for every required predecessor."
+        ],
+        "output": "# 课堂资料\n\nChapter 1 - Directed graphs\nAn edge connects a source node to a target node.\nChapter 2 - Scheduling\nA join waits for every required predecessor.\n",
+        "error": null,
+        "ms": 0.006100002792663872
+      }
+    ]
+  },
+  "reports": {
+    "report1": "# 课堂资料\n\nChapter 1 - Directed graphs\nAn edge connects a source node to a target node.\nChapter 2 - Scheduling\nA join waits for every required predecessor.\n"
+  },
+  "category": "简单 B",
+  "frozen_reference": "R课 → M(课堂资料)"
+}

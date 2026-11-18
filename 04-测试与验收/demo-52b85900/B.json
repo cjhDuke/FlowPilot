@@ -1,0 +1,171 @@
+{
+  "task": "读取课程资料.pdf，提炼每章的核心知识点并引用原文，按原章节顺序生成 Markdown 复习提纲。",
+  "manual_edits": 1,
+  "plan_http": 200,
+  "first": {
+    "status": "draft",
+    "workflow": {
+      "version": 1,
+      "nodes": [
+        {
+          "id": "read1",
+          "tool": "read",
+          "params": {
+            "file_id": "13693b2e72d44e62b5be64c84c3dc1ce"
+          },
+          "x": 0.0,
+          "y": 0.0
+        },
+        {
+          "id": "sum1",
+          "tool": "summarize",
+          "params": {},
+          "x": 220.0,
+          "y": 0.0
+        },
+        {
+          "id": "rep1",
+          "tool": "report",
+          "params": {
+            "title": "课程资料复习提纲"
+          },
+          "x": 440.0,
+          "y": 0.0
+        }
+      ],
+      "edges": [
+        {
+          "source": "read1",
+          "target": "sum1"
+        },
+        {
+          "source": "sum1",
+          "target": "rep1"
+        }
+      ]
+    }
+  },
+  "submitted_flow": {
+    "version": 1,
+    "nodes": [
+      {
+        "id": "read1",
+        "tool": "read",
+        "params": {
+          "file_id": "13693b2e72d44e62b5be64c84c3dc1ce"
+        },
+        "x": 0.0,
+        "y": 0.0
+      },
+      {
+        "id": "sum1",
+        "tool": "summarize",
+        "params": {},
+        "x": 220.0,
+        "y": 0.0
+      },
+      {
+        "id": "rep1",
+        "tool": "report",
+        "params": {
+          "title": "DAG 课程复习提纲"
+        },
+        "x": 440.0,
+        "y": 0.0
+      }
+    ],
+    "edges": [
+      {
+        "source": "read1",
+        "target": "sum1"
+      },
+      {
+        "source": "sum1",
+        "target": "rep1"
+      }
+    ]
+  },
+  "run_http": 201,
+  "run": {
+    "id": "949673191ad54e87a22ef693ca680f40",
+    "project": "202a7753c58943f7a9d394cb8a5a1576",
+    "created": "2026-11-18 14:29:30",
+    "snapshot": {
+      "version": 1,
+      "nodes": [
+        {
+          "id": "read1",
+          "tool": "read",
+          "params": {
+            "file_id": "13693b2e72d44e62b5be64c84c3dc1ce"
+          },
+          "x": 0.0,
+          "y": 0.0
+        },
+        {
+          "id": "sum1",
+          "tool": "summarize",
+          "params": {},
+          "x": 220.0,
+          "y": 0.0
+        },
+        {
+          "id": "rep1",
+          "tool": "report",
+          "params": {
+            "title": "DAG 课程复习提纲"
+          },
+          "x": 440.0,
+          "y": 0.0
+        }
+      ],
+      "edges": [
+        {
+          "source": "read1",
+          "target": "sum1"
+        },
+        {
+          "source": "sum1",
+          "target": "rep1"
+        }
+      ]
+    },
+    "status": "SUCCESS",
+    "steps": [
+      {
+        "run": "949673191ad54e87a22ef693ca680f40",
+        "node": "read1",
+        "status": "SUCCESS",
+        "inputs": [],
+        "output": "Chapter 1 - Directed graphs\nAn edge connects a source node to a target node.\nChapter 2 - Scheduling\nA join waits for every required predecessor.",
+        "error": null,
+        "ms": 1.3552000018535182
+      },
+      {
+        "run": "949673191ad54e87a22ef693ca680f40",
+        "node": "sum1",
+        "status": "SUCCESS",
+        "inputs": [
+          "Chapter 1 - Directed graphs\nAn edge connects a source node to a target node.\nChapter 2 - Scheduling\nA join waits for every required predecessor."
+        ],
+        "output": "## Chapter 1 - Directed graphs\n\n- 边连接源节点和目标节点（原文：An edge connects a source node to a target node.）\n\n## Chapter 2 - Scheduling\n\n- join 等待所有必需的前驱（原文：A join waits for every required predecessor.）",
+        "error": null,
+        "ms": 2058.5900000005495
+      },
+      {
+        "run": "949673191ad54e87a22ef693ca680f40",
+        "node": "rep1",
+        "status": "SUCCESS",
+        "inputs": [
+          "## Chapter 1 - Directed graphs\n\n- 边连接源节点和目标节点（原文：An edge connects a source node to a target node.）\n\n## Chapter 2 - Scheduling\n\n- join 等待所有必需的前驱（原文：A join waits for every required predecessor.）"
+        ],
+        "output": "# DAG 课程复习提纲\n\n## Chapter 1 - Directed graphs\n\n- 边连接源节点和目标节点（原文：An edge connects a source node to a target node.）\n\n## Chapter 2 - Scheduling\n\n- join 等待所有必需的前驱（原文：A join waits for every required predecessor.）\n",
+        "error": null,
+        "ms": 0.007499998901039362
+      }
+    ]
+  },
+  "reports": {
+    "rep1": "# DAG 课程复习提纲\n\n## Chapter 1 - Directed graphs\n\n- 边连接源节点和目标节点（原文：An edge connects a source node to a target node.）\n\n## Chapter 2 - Scheduling\n\n- join 等待所有必需的前驱（原文：A join waits for every required predecessor.）\n"
+  }
+}

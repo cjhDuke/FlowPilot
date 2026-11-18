@@ -1,0 +1,322 @@
+{
+  "task": "把需求放前、课程放后，合成“资料包”报告。",
+  "manual_edits": 0,
+  "plan_http": 200,
+  "first": {
+    "status": "draft",
+    "workflow": {
+      "version": 1,
+      "nodes": [
+        {
+          "id": "read_req",
+          "tool": "read",
+          "params": {
+            "file_id": "887d67e3a597414e8de82362a91be1c0"
+          },
+          "x": 0.0,
+          "y": 0.0
+        },
+        {
+          "id": "read_course",
+          "tool": "read",
+          "params": {
+            "file_id": "15ac2faea92b45c2bba74fea34b4615d"
+          },
+          "x": 0.0,
+          "y": 110.0
+        },
+        {
+          "id": "sec_req",
+          "tool": "section",
+          "params": {
+            "heading": "需求资料"
+          },
+          "x": 220.0,
+          "y": 0.0
+        },
+        {
+          "id": "sec_course",
+          "tool": "section",
+          "params": {
+            "heading": "课程资料"
+          },
+          "x": 220.0,
+          "y": 110.0
+        },
+        {
+          "id": "join_all",
+          "tool": "join",
+          "params": {},
+          "x": 440.0,
+          "y": 0.0
+        },
+        {
+          "id": "report_out",
+          "tool": "report",
+          "params": {
+            "title": "资料包"
+          },
+          "x": 660.0,
+          "y": 0.0
+        }
+      ],
+      "edges": [
+        {
+          "source": "read_req",
+          "target": "sec_req"
+        },
+        {
+          "source": "read_course",
+          "target": "sec_course"
+        },
+        {
+          "source": "sec_req",
+          "target": "join_all"
+        },
+        {
+          "source": "sec_course",
+          "target": "join_all"
+        },
+        {
+          "source": "join_all",
+          "target": "report_out"
+        }
+      ]
+    }
+  },
+  "submitted_flow": {
+    "version": 1,
+    "nodes": [
+      {
+        "id": "read_req",
+        "tool": "read",
+        "params": {
+          "file_id": "887d67e3a597414e8de82362a91be1c0"
+        },
+        "x": 0.0,
+        "y": 0.0
+      },
+      {
+        "id": "read_course",
+        "tool": "read",
+        "params": {
+          "file_id": "15ac2faea92b45c2bba74fea34b4615d"
+        },
+        "x": 0.0,
+        "y": 110.0
+      },
+      {
+        "id": "sec_req",
+        "tool": "section",
+        "params": {
+          "heading": "需求资料"
+        },
+        "x": 220.0,
+        "y": 0.0
+      },
+      {
+        "id": "sec_course",
+        "tool": "section",
+        "params": {
+          "heading": "课程资料"
+        },
+        "x": 220.0,
+        "y": 110.0
+      },
+      {
+        "id": "join_all",
+        "tool": "join",
+        "params": {},
+        "x": 440.0,
+        "y": 0.0
+      },
+      {
+        "id": "report_out",
+        "tool": "report",
+        "params": {
+          "title": "资料包"
+        },
+        "x": 660.0,
+        "y": 0.0
+      }
+    ],
+    "edges": [
+      {
+        "source": "read_req",
+        "target": "sec_req"
+      },
+      {
+        "source": "read_course",
+        "target": "sec_course"
+      },
+      {
+        "source": "sec_req",
+        "target": "join_all"
+      },
+      {
+        "source": "sec_course",
+        "target": "join_all"
+      },
+      {
+        "source": "join_all",
+        "target": "report_out"
+      }
+    ]
+  },
+  "run_http": 201,
+  "run": {
+    "id": "3312382398934f1f9ac59d39c3aa4c34",
+    "project": "6a7743a246e94650bdfd523e5543558d",
+    "created": "2026-11-18 14:29:55",
+    "snapshot": {
+      "version": 1,
+      "nodes": [
+        {
+          "id": "read_req",
+          "tool": "read",
+          "params": {
+            "file_id": "887d67e3a597414e8de82362a91be1c0"
+          },
+          "x": 0.0,
+          "y": 0.0
+        },
+        {
+          "id": "read_course",
+          "tool": "read",
+          "params": {
+            "file_id": "15ac2faea92b45c2bba74fea34b4615d"
+          },
+          "x": 0.0,
+          "y": 110.0
+        },
+        {
+          "id": "sec_req",
+          "tool": "section",
+          "params": {
+            "heading": "需求资料"
+          },
+          "x": 220.0,
+          "y": 0.0
+        },
+        {
+          "id": "sec_course",
+          "tool": "section",
+          "params": {
+            "heading": "课程资料"
+          },
+          "x": 220.0,
+          "y": 110.0
+        },
+        {
+          "id": "join_all",
+          "tool": "join",
+          "params": {},
+          "x": 440.0,
+          "y": 0.0
+        },
+        {
+          "id": "report_out",
+          "tool": "report",
+          "params": {
+            "title": "资料包"
+          },
+          "x": 660.0,
+          "y": 0.0
+        }
+      ],
+      "edges": [
+        {
+          "source": "read_req",
+          "target": "sec_req"
+        },
+        {
+          "source": "read_course",
+          "target": "sec_course"
+        },
+        {
+          "source": "sec_req",
+          "target": "join_all"
+        },
+        {
+          "source": "sec_course",
+          "target": "join_all"
+        },
+        {
+          "source": "join_all",
+          "target": "report_out"
+        }
+      ]
+    },
+    "status": "SUCCESS",
+    "steps": [
+      {
+        "run": "3312382398934f1f9ac59d39c3aa4c34",
+        "node": "read_req",
+        "status": "SUCCESS",
+        "inputs": [],
+        "output": "校园器材借用系统（课程自拟公开样例）\nR1 学生可以按器材类别查询库存。\nR2 提交借用申请时必须校验可借数量。\nR3 管理员可以按日期导出借用记录。\n优先级约定：阻塞借用的是高优先级；仅用于统计的是低优先级。\n",
+        "error": null,
+        "ms": 0.09609999688109383
+      },
+      {
+        "run": "3312382398934f1f9ac59d39c3aa4c34",
+        "node": "read_course",
+        "status": "SUCCESS",
+        "inputs": [],
+        "output": "Chapter 1 - Directed graphs\nAn edge connects a source node to a target node.\nChapter 2 - Scheduling\nA join waits for every required predecessor.",
+        "error": null,
+        "ms": 0.5432000034488738
+      },
+      {
+        "run": "3312382398934f1f9ac59d39c3aa4c34",
+        "node": "sec_req",
+        "status": "SUCCESS",
+        "inputs": [
+          "校园器材借用系统（课程自拟公开样例）\nR1 学生可以按器材类别查询库存。\nR2 提交借用申请时必须校验可借数量。\nR3 管理员可以按日期导出借用记录。\n优先级约定：阻塞借用的是高优先级；仅用于统计的是低优先级。\n"
+        ],
+        "output": "## 需求资料\n\n校园器材借用系统（课程自拟公开样例）\nR1 学生可以按器材类别查询库存。\nR2 提交借用申请时必须校验可借数量。\nR3 管理员可以按日期导出借用记录。\n优先级约定：阻塞借用的是高优先级；仅用于统计的是低优先级。\n",
+        "error": null,
+        "ms": 0.0041000021155923605
+      },
+      {
+        "run": "3312382398934f1f9ac59d39c3aa4c34",
+        "node": "sec_course",
+        "status": "SUCCESS",
+        "inputs": [
+          "Chapter 1 - Directed graphs\nAn edge connects a source node to a target node.\nChapter 2 - Scheduling\nA join waits for every required predecessor."
+        ],
+        "output": "## 课程资料\n\nChapter 1 - Directed graphs\nAn edge connects a source node to a target node.\nChapter 2 - Scheduling\nA join waits for every required predecessor.",
+        "error": null,
+        "ms": 0.0039000005926936865
+      },
+      {
+        "run": "3312382398934f1f9ac59d39c3aa4c34",
+        "node": "join_all",
+        "status": "SUCCESS",
+        "inputs": [
+          "## 需求资料\n\n校园器材借用系统（课程自拟公开样例）\nR1 学生可以按器材类别查询库存。\nR2 提交借用申请时必须校验可借数量。\nR3 管理员可以按日期导出借用记录。\n优先级约定：阻塞借用的是高优先级；仅用于统计的是低优先级。\n",
+          "## 课程资料\n\nChapter 1 - Directed graphs\nAn edge connects a source node to a target node.\nChapter 2 - Scheduling\nA join waits for every required predecessor."
+        ],
+        "output": "## 需求资料\n\n校园器材借用系统（课程自拟公开样例）\nR1 学生可以按器材类别查询库存。\nR2 提交借用申请时必须校验可借数量。\nR3 管理员可以按日期导出借用记录。\n优先级约定：阻塞借用的是高优先级；仅用于统计的是低优先级。\n\n\n## 课程资料\n\nChapter 1 - Directed graphs\nAn edge connects a source node to a target node.\nChapter 2 - Scheduling\nA join waits for every required predecessor.",
+        "error": null,
+        "ms": 0.005400004738476127
+      },
+      {
+        "run": "3312382398934f1f9ac59d39c3aa4c34",
+        "node": "report_out",
+        "status": "SUCCESS",
+        "inputs": [
+          "## 需求资料\n\n校园器材借用系统（课程自拟公开样例）\nR1 学生可以按器材类别查询库存。\nR2 提交借用申请时必须校验可借数量。\nR3 管理员可以按日期导出借用记录。\n优先级约定：阻塞借用的是高优先级；仅用于统计的是低优先级。\n\n\n## 课程资料\n\nChapter 1 - Directed graphs\nAn edge connects a source node to a target node.\nChapter 2 - Scheduling\nA join waits for every required predecessor."
+        ],
+        "output": "# 资料包\n\n## 需求资料\n\n校园器材借用系统（课程自拟公开样例）\nR1 学生可以按器材类别查询库存。\nR2 提交借用申请时必须校验可借数量。\nR3 管理员可以按日期导出借用记录。\n优先级约定：阻塞借用的是高优先级；仅用于统计的是低优先级。\n\n\n## 课程资料\n\nChapter 1 - Directed graphs\nAn edge connects a source node to a target node.\nChapter 2 - Scheduling\nA join waits for every required predecessor.\n",
+        "error": null,
+        "ms": 0.005699999746866524
+      }
+    ]
+  },
+  "reports": {
+    "report_out": "# 资料包\n\n## 需求资料\n\n校园器材借用系统（课程自拟公开样例）\nR1 学生可以按器材类别查询库存。\nR2 提交借用申请时必须校验可借数量。\nR3 管理员可以按日期导出借用记录。\n优先级约定：阻塞借用的是高优先级；仅用于统计的是低优先级。\n\n\n## 课程资料\n\nChapter 1 - Directed graphs\nAn edge connects a source node to a target node.\nChapter 2 - Scheduling\nA join waits for every required predecessor.\n"
+  },
+  "category": "组合",
+  "frozen_reference": "R需、R课按该顺序 → J → M(资料包)"
+}

@@ -1,0 +1,129 @@
+{
+  "task": "把 TXT 原文做成 Markdown，报告标题用“借用系统”。",
+  "manual_edits": 0,
+  "plan_http": 200,
+  "first": {
+    "status": "draft",
+    "workflow": {
+      "version": 1,
+      "nodes": [
+        {
+          "id": "read1",
+          "tool": "read",
+          "params": {
+            "file_id": "887d67e3a597414e8de82362a91be1c0"
+          },
+          "x": 0.0,
+          "y": 0.0
+        },
+        {
+          "id": "report1",
+          "tool": "report",
+          "params": {
+            "title": "借用系统"
+          },
+          "x": 220.0,
+          "y": 0.0
+        }
+      ],
+      "edges": [
+        {
+          "source": "read1",
+          "target": "report1"
+        }
+      ]
+    }
+  },
+  "submitted_flow": {
+    "version": 1,
+    "nodes": [
+      {
+        "id": "read1",
+        "tool": "read",
+        "params": {
+          "file_id": "887d67e3a597414e8de82362a91be1c0"
+        },
+        "x": 0.0,
+        "y": 0.0
+      },
+      {
+        "id": "report1",
+        "tool": "report",
+        "params": {
+          "title": "借用系统"
+        },
+        "x": 220.0,
+        "y": 0.0
+      }
+    ],
+    "edges": [
+      {
+        "source": "read1",
+        "target": "report1"
+      }
+    ]
+  },
+  "run_http": 201,
+  "run": {
+    "id": "7147bdf5942f4a5d9b2446843441be21",
+    "project": "6a7743a246e94650bdfd523e5543558d",
+    "created": "2026-11-18 14:29:46",
+    "snapshot": {
+      "version": 1,
+      "nodes": [
+        {
+          "id": "read1",
+          "tool": "read",
+          "params": {
+            "file_id": "887d67e3a597414e8de82362a91be1c0"
+          },
+          "x": 0.0,
+          "y": 0.0
+        },
+        {
+          "id": "report1",
+          "tool": "report",
+          "params": {
+            "title": "借用系统"
+          },
+          "x": 220.0,
+          "y": 0.0
+        }
+      ],
+      "edges": [
+        {
+          "source": "read1",
+          "target": "report1"
+        }
+      ]
+    },
+    "status": "SUCCESS",
+    "steps": [
+      {
+        "run": "7147bdf5942f4a5d9b2446843441be21",
+        "node": "read1",
+        "status": "SUCCESS",
+        "inputs": [],
+        "output": "校园器材借用系统（课程自拟公开样例）\nR1 学生可以按器材类别查询库存。\nR2 提交借用申请时必须校验可借数量。\nR3 管理员可以按日期导出借用记录。\n优先级约定：阻塞借用的是高优先级；仅用于统计的是低优先级。\n",
+        "error": null,
+        "ms": 0.10690000635804608
+      },
+      {
+        "run": "7147bdf5942f4a5d9b2446843441be21",
+        "node": "report1",
+        "status": "SUCCESS",
+        "inputs": [
+          "校园器材借用系统（课程自拟公开样例）\nR1 学生可以按器材类别查询库存。\nR2 提交借用申请时必须校验可借数量。\nR3 管理员可以按日期导出借用记录。\n优先级约定：阻塞借用的是高优先级；仅用于统计的是低优先级。\n"
+        ],
+        "output": "# 借用系统\n\n校园器材借用系统（课程自拟公开样例）\nR1 学生可以按器材类别查询库存。\nR2 提交借用申请时必须校验可借数量。\nR3 管理员可以按日期导出借用记录。\n优先级约定：阻塞借用的是高优先级；仅用于统计的是低优先级。\n\n",
+        "error": null,
+        "ms": 0.004499997885432094
+      }
+    ]
+  },
+  "reports": {
+    "report1": "# 借用系统\n\n校园器材借用系统（课程自拟公开样例）\nR1 学生可以按器材类别查询库存。\nR2 提交借用申请时必须校验可借数量。\nR3 管理员可以按日期导出借用记录。\n优先级约定：阻塞借用的是高优先级；仅用于统计的是低优先级。\n\n"
+  },
+  "category": "简单 A",
+  "frozen_reference": "R需 → M(借用系统)"
+}

@@ -1,0 +1,10 @@
+.venv/
+node_modules/
+dist/
+data/
+__pycache__/
+.pytest_cache/
+.env
+desktop/packages/
+tmp3pccrre6/
+wheels/

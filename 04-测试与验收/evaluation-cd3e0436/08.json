@@ -1,0 +1,11 @@
+{
+  "task": "把 PDF 做成一份 Markdown 报告，标题你来取，不改正文。",
+  "manual_edits": 0,
+  "plan_http": 200,
+  "first": {
+    "status": "clarify",
+    "message": "您要处理的 PDF 是“课程资料.pdf”吗？请确认目标文件；如果正是它，我会按“只把原文转成 Markdown 报告、不改正文”的流程，用“read → report”以您指定的标题生成报告。"
+  },
+  "category": "简单 B",
+  "frozen_reference": "R课 → M，标题非空"
+}

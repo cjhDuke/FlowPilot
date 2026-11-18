@@ -1,0 +1,11 @@
+{
+  "task": "提炼课程知识点并把摘要发邮件。",
+  "manual_edits": 0,
+  "plan_http": 200,
+  "first": {
+    "status": "unsupported",
+    "message": "任务要求将摘要发邮件，但可用工具中没有邮件发送工具，无法完成发送操作。"
+  },
+  "category": "能力边界 B",
+  "frozen_reference": "unsupported，无摘要和邮件工具，不得只输出原文"
+}

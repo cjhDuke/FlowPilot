@@ -1,0 +1,179 @@
+{
+  "task": "给课程资料全文加一个二级标题“课程原文”。",
+  "manual_edits": 0,
+  "plan_http": 200,
+  "first": {
+    "status": "draft",
+    "workflow": {
+      "version": 1,
+      "nodes": [
+        {
+          "id": "read1",
+          "tool": "read",
+          "params": {
+            "file_id": "15ac2faea92b45c2bba74fea34b4615d"
+          },
+          "x": 0.0,
+          "y": 0.0
+        },
+        {
+          "id": "section1",
+          "tool": "section",
+          "params": {
+            "heading": "课程原文"
+          },
+          "x": 220.0,
+          "y": 0.0
+        },
+        {
+          "id": "report1",
+          "tool": "report",
+          "params": {
+            "title": "课程资料"
+          },
+          "x": 440.0,
+          "y": 0.0
+        }
+      ],
+      "edges": [
+        {
+          "source": "read1",
+          "target": "section1"
+        },
+        {
+          "source": "section1",
+          "target": "report1"
+        }
+      ]
+    }
+  },
+  "submitted_flow": {
+    "version": 1,
+    "nodes": [
+      {
+        "id": "read1",
+        "tool": "read",
+        "params": {
+          "file_id": "15ac2faea92b45c2bba74fea34b4615d"
+        },
+        "x": 0.0,
+        "y": 0.0
+      },
+      {
+        "id": "section1",
+        "tool": "section",
+        "params": {
+          "heading": "课程原文"
+        },
+        "x": 220.0,
+        "y": 0.0
+      },
+      {
+        "id": "report1",
+        "tool": "report",
+        "params": {
+          "title": "课程资料"
+        },
+        "x": 440.0,
+        "y": 0.0
+      }
+    ],
+    "edges": [
+      {
+        "source": "read1",
+        "target": "section1"
+      },
+      {
+        "source": "section1",
+        "target": "report1"
+      }
+    ]
+  },
+  "run_http": 201,
+  "run": {
+    "id": "523070e262e5403c80bac6374e34f64e",
+    "project": "6a7743a246e94650bdfd523e5543558d",
+    "created": "2026-11-18 14:29:44",
+    "snapshot": {
+      "version": 1,
+      "nodes": [
+        {
+          "id": "read1",
+          "tool": "read",
+          "params": {
+            "file_id": "15ac2faea92b45c2bba74fea34b4615d"
+          },
+          "x": 0.0,
+          "y": 0.0
+        },
+        {
+          "id": "section1",
+          "tool": "section",
+          "params": {
+            "heading": "课程原文"
+          },
+          "x": 220.0,
+          "y": 0.0
+        },
+        {
+          "id": "report1",
+          "tool": "report",
+          "params": {
+            "title": "课程资料"
+          },
+          "x": 440.0,
+          "y": 0.0
+        }
+      ],
+      "edges": [
+        {
+          "source": "read1",
+          "target": "section1"
+        },
+        {
+          "source": "section1",
+          "target": "report1"
+        }
+      ]
+    },
+    "status": "SUCCESS",
+    "steps": [
+      {
+        "run": "523070e262e5403c80bac6374e34f64e",
+        "node": "read1",
+        "status": "SUCCESS",
+        "inputs": [],
+        "output": "Chapter 1 - Directed graphs\nAn edge connects a source node to a target node.\nChapter 2 - Scheduling\nA join waits for every required predecessor.",
+        "error": null,
+        "ms": 0.5404999974416569
+      },
+      {
+        "run": "523070e262e5403c80bac6374e34f64e",
+        "node": "section1",
+        "status": "SUCCESS",
+        "inputs": [
+          "Chapter 1 - Directed graphs\nAn edge connects a source node to a target node.\nChapter 2 - Scheduling\nA join waits for every required predecessor."
+        ],
+        "output": "## 课程原文\n\nChapter 1 - Directed graphs\nAn edge connects a source node to a target node.\nChapter 2 - Scheduling\nA join waits for every required predecessor.",
+        "error": null,
+        "ms": 0.005599998985417187
+      },
+      {
+        "run": "523070e262e5403c80bac6374e34f64e",
+        "node": "report1",
+        "status": "SUCCESS",
+        "inputs": [
+          "## 课程原文\n\nChapter 1 - Directed graphs\nAn edge connects a source node to a target node.\nChapter 2 - Scheduling\nA join waits for every required predecessor."
+        ],
+        "output": "# 课程资料\n\n## 课程原文\n\nChapter 1 - Directed graphs\nAn edge connects a source node to a target node.\nChapter 2 - Scheduling\nA join waits for every required predecessor.\n",
+        "error": null,
+        "ms": 0.004699999408330768
+      }
+    ]
+  },
+  "reports": {
+    "report1": "# 课程资料\n\n## 课程原文\n\nChapter 1 - Directed graphs\nAn edge connects a source node to a target node.\nChapter 2 - Scheduling\nA join waits for every required predecessor.\n"
+  },
+  "category": "简单 B",
+  "frozen_reference": "R课 → S(课程原文)"
+}
