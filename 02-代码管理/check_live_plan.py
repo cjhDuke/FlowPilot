@@ -32,7 +32,7 @@ def verify(page, url):
     page.get_by_role("button", name="载入草稿到画布").click()
     expect(page.locator(".react-flow__node")).to_have_count(len(draft["nodes"]))
     report = next(node for node in draft["nodes"] if node["tool"] == "report")
-    page.locator(".react-flow__node").filter(has_text="生成报告 · " + report["id"]).click()
+    page.locator(".react-flow__node").filter(has=page.get_by_text(report["id"],exact=True)).click()
     page.get_by_label("报告标题").fill("确认后的标题")
     page.get_by_role("button", name="检查并准备执行").click()
     page.get_by_role("button", name="取消执行").click()

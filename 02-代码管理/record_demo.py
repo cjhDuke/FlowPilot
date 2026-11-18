@@ -36,7 +36,7 @@ def record(page, url):
         return event.value.json()
     failed = execute()
     assert failed["status"]=="FAILED"
-    page.get_by_role("heading",name="03　运行详情").scroll_into_view_if_needed()
+    page.get_by_role("heading",name="任务队列").scroll_into_view_if_needed()
     caption("④ 第一次故意不绑定文件：读取失败，其余依赖节点跳过。")
     page.locator('.react-flow__node[data-id="read1"]').click()
     page.get_by_label("来源文件").select_option(label="需求样例.txt")
