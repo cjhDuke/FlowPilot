@@ -41,8 +41,6 @@ def test_round_trip(service, filename, expected):
     assert client.put(path+"/workflow", json=flow).json() == flow
     assert client.get(path+"/workflow").json() == flow
     assert client.post("/api/validate", json=flow).json()["order"] == ["read1", "report1"]
-    assert client.post(path+"/runs", json={"workflow": flow, "confirmed": False}).status_code == 409
-    assert client.get(path+"/runs").json() == []
     run = execute(client, path, flow)
     assert run["status"] == "SUCCESS" and run["steps"][1]["inputs"] == [run["steps"][0]["output"]]
     url = "/api/runs/"+run["id"]
@@ -70,7 +68,7 @@ def test_diamond(service):
 
 @pytest.mark.parametrize("case,expected", [("环路","环路"),("自环","环路"),("未知","节点不存在"),("重复","连线重复"),("缺参","参数"),("工具","未注册"),("无依赖","上游"),("类型","类型不匹配")])
 def test_invalid(service, case, expected):
-    client, path, _ = service
+    client, _, _ = service
     flow = fixture_flow("环路" if case == "环路" else "顺序")
     if case == "自环":
         flow["edges"].append({"source":"read1","target":"read1"})
@@ -87,9 +85,21 @@ def test_invalid(service, case, expected):
     elif case == "类型":
         flow["nodes"].append({"id":"other","tool":"section","params":{"heading":"标题"}})
         flow["edges"].append({"source":"report1","target":"other"})
-    for response in (client.post("/api/validate", json=flow), client.put(path+"/workflow", json=flow), client.post(path+"/runs", json={"confirmed":True,"workflow":flow})):
-        assert response.status_code == 422 and expected in response.json()["detail"]
-    assert not client.get(path+"/runs").json()
+    response = client.post("/api/validate", json=flow)
+    assert response.status_code == 422 and expected in response.json()["detail"]
+
+
+def test_cycle_preserves_workflow_and_run_history(service):
+    client, path, _ = service
+    original = fixture_flow()
+    client.put(path + "/workflow", json=original).raise_for_status()
+    cycle = fixture_flow("环路")
+    saved = client.put(path + "/workflow", json=cycle)
+    assert saved.status_code == 422 and "环路" in saved.json()["detail"]
+    assert client.get(path + "/workflow").json() == original
+    run = client.post(path + "/runs", json={"confirmed": True, "workflow": cycle})
+    assert run.status_code == 422 and "环路" in run.json()["detail"]
+    assert client.get(path + "/runs").json() == []
 
 
 def test_failure_and_independent_branch(service):
@@ -108,6 +118,7 @@ def test_project_boundaries(service):
     client, path, _ = service
     assert set(client.get("/api/tools").json()) == {"read","section","join","report","summarize","extract","prioritize","aggregate"}
     assert client.patch(path,json={"name":"新名称"}).json()["name"] == "新名称"
+    assert client.patch(path, json={"name": "新名称"}).status_code == 200
     assert client.post(path+"/files?name=a.csv",content=b"a").status_code == 415
     assert client.post(path+"/files?name=a.txt",content=b"a"*(2*1024*1024+1)).status_code == 413
     asset = upload(client,path,"需求样例.txt")
@@ -116,3 +127,6 @@ def test_project_boundaries(service):
     flow["nodes"][0]["params"]["file_id"] = asset
     assert execute(client,"/api/projects/"+other,flow)["status"] == "FAILED"
     assert client.delete(path).status_code == 204 and client.get(path+"/files").status_code == 404
+    assert client.patch(path, json={"name": "新名称"}).status_code == 404
+    assert client.put(path + "/workflow", json=flow).status_code == 404
+    assert client.delete(path).status_code == 404

@@ -85,15 +85,17 @@ def create_app(database):
     @app.patch("/api/projects/{key}")
     def rename(key: str, name: Name):
         with connect() as conn:
-            lookup(conn, "project", key)
-            conn.execute("UPDATE project SET name=? WHERE id=?", (name.name, key))
+            cursor = conn.execute("UPDATE project SET name=? WHERE id=?", (name.name, key))
+            if cursor.rowcount == 0:
+                raise HTTPException(404, "记录不存在")
         return {"id": key, "name": name.name}
 
     @app.delete("/api/projects/{key}", status_code=204)
     def delete(key: str):
         with connect() as conn:
-            lookup(conn, "project", key)
-            conn.execute("DELETE FROM project WHERE id=?", (key,))
+            cursor = conn.execute("DELETE FROM project WHERE id=?", (key,))
+            if cursor.rowcount == 0:
+                raise HTTPException(404, "记录不存在")
         return Response(status_code=204)
 
     @app.post("/api/projects/{key}/files", status_code=201)
@@ -141,8 +143,9 @@ def create_app(database):
     def save(key: str, flow: Workflow):
         checked(flow)
         with connect() as conn:
-            lookup(conn, "project", key)
-            conn.execute("UPDATE project SET flow=? WHERE id=?", (flow.model_dump_json(), key))
+            cursor = conn.execute("UPDATE project SET flow=? WHERE id=?", (flow.model_dump_json(), key))
+            if cursor.rowcount == 0:
+                raise HTTPException(404, "记录不存在")
         return flow
 
     @app.post("/api/validate")

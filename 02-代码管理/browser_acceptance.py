@@ -18,7 +18,14 @@ SAMPLES = ROOT / "04-测试与验收" / "样例"
 def verify(page, address, evidence):
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
-    page.on("dialog", lambda dialog: dialog.accept())
+
+    def reject_dialog(dialog):
+        message = f"意外对话框 [{dialog.type}] {dialog.message}"
+        errors.append(message)
+        print(message, flush=True)
+        dialog.dismiss()
+
+    page.on("dialog", reject_dialog)
     page.goto(address)
     page.get_by_label("项目名称").fill("手工流程验收")
     page.get_by_role("button", name="新建项目").click()
