@@ -27,8 +27,9 @@ def save(path, value):
 
 
 def call(client,path,task,edit=None,expected_external=None,expected_file=None):
+    headers = {"Authorization": "Bearer " + os.environ["DEEPSEEK_API_KEY"]}
     record = {"task":task,"manual_edits":0}
-    response = client.post(path+"/plan",json={"task":task})
+    response = client.post(path+"/plan",headers=headers,json={"task":task})
     record.update(plan_http=response.status_code,first=response.json())
     if response.status_code!=200 or record["first"]["status"]!="draft":
         return record
@@ -49,7 +50,7 @@ def call(client,path,task,edit=None,expected_external=None,expected_file=None):
         record.update(save_http=saved.status_code, save_error=saved.json())
         return record
     record["submitted_flow"] = flow
-    response = client.post(path+"/runs",json={"confirmed":True,"allow_external":expected_external is not None,"workflow":flow})
+    response = client.post(path+"/runs",headers=headers if external else {},json={"confirmed":True,"allow_external":expected_external is not None,"workflow":flow})
     record["run_http"] = response.status_code
     record["run"] = response.json()
     if response.status_code==201:

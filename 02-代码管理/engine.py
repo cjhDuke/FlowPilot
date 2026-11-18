@@ -110,7 +110,7 @@ def read_document(filename, content):
     return result
 
 
-def evaluate(node, inputs, read_file):
+def evaluate(node, inputs, read_file, api_key):
     if node.tool == "read":
         result = read_file(node.params["file_id"])
     elif node.tool == "section":
@@ -118,13 +118,13 @@ def evaluate(node, inputs, read_file):
     elif node.tool == "join":
         result = "\n\n".join(inputs)
     elif node.tool == "extract":
-        result = extract(inputs[0])
+        result = extract(inputs[0], api_key)
     elif node.tool == "prioritize":
         result = prioritize(inputs[0])
     elif node.tool == "aggregate":
         result = aggregate(inputs[0], node.params["level"])
     elif node.tool == "summarize":
-        result = summarize(inputs[0])
+        result = summarize(inputs[0], api_key)
     elif node.tool == "report":
         result = f"# {node.params['title']}\n\n{inputs[0]}\n"
     else:

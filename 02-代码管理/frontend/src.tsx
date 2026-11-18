@@ -14,8 +14,8 @@ const nodeTypes={tool:ToolNode}
 const fields:Record<string,string>={file_id:'来源文件',heading:'小节标题',title:'报告标题',level:'筛选级别（全部/高/中/低）'}
 const groups=[{name:'文件与输出',keys:['read','report']},{name:'内容处理',keys:['section','join','aggregate','prioritize']},{name:'AI 工具',keys:['extract','summarize']}]
 const hints:Record<string,string>={extract:'从原文提取任务',summarize:'按章节整理知识点',prioritize:'按规则计算优先级',join:'按入边顺序合并文本'}
-async function api(path:string,method='GET',value?:unknown){
-  const response=await fetch('/api'+path,{method,headers:value===undefined?{}:{'Content-Type':'application/json'},body:value===undefined?undefined:JSON.stringify(value)})
+async function api(path:string,method='GET',value?:unknown,apiKey?:string){
+  const response=await fetch('/api'+path,{method,headers:{...(value===undefined?{}:{'Content-Type':'application/json'}),...(apiKey?{Authorization:'Bearer '+apiKey}:{})},body:value===undefined?undefined:JSON.stringify(value)})
   if(!response.ok){const error=await response.json();throw Error(typeof error.detail==='string'?error.detail:JSON.stringify(error.detail))}
   return response.status===204?null:response.json()
 }
@@ -32,6 +32,7 @@ function download(text:string,name:string,type:string){
 function App(){
   const [projects,setProjects]=useState<Item[]>([]),[selected,select]=useState(''),[name,setName]=useState(''),[query,setQuery]=useState('')
   const [tools,setTools]=useState<Record<string,Tool>>({}),[error,setError]=useState(''),[managing,setManaging]=useState(false),[deleting,setDeleting]=useState(false)
+  const [apiKey,setApiKey]=useState('')
   const sample=samples[selected], project=projects.find(item=>item.id===selected)
   const ready=Object.keys(tools).length>0
   async function refresh(){const list:Item[]=await api('/projects');setProjects(list);return list}
@@ -70,6 +71,7 @@ function App(){
   }
   const filtered=projects.filter(item=>item.name.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()))
   return <div className="app"><header className="top"><div className="brand"><span className="brand-icon"><BranchesOutlined/></span>FlowPilot</div><span className="header-divider"/><span className="top-tab"><AppstoreOutlined/> 工作台</span><span className="header-space"/><span className="runtime"><i className={ready?'dot':'dot idle'}/>{ready?'本地服务已连接':'连接本地服务'}</span></header>
+    <div className="key-bar"><label htmlFor="model-key">本次 DeepSeek API Key</label><input id="model-key" type="password" autoComplete="off" spellCheck={false} value={apiKey} onChange={e=>setApiKey(e.target.value.trim())}/><button disabled={!apiKey} onClick={()=>setApiKey('')}>清除</button><small>仅本页有效，刷新或关闭后重新输入。</small></div>
     <main className="workspace"><aside className="rail"><div className="rail-title"><FolderOpenOutlined/><h2>工作空间</h2></div>
       <label className="search"><SearchOutlined/><input aria-label="搜索项目" placeholder="搜索项目…" value={query} onChange={e=>setQuery(e.target.value)}/></label>
       <div className="rail-scroll"><div className="eyebrow">我的项目 <code>{projects.length}</code></div>
@@ -84,10 +86,10 @@ function App(){
         {project&&<div className="text-actions"><button disabled={managing||!name.trim()} onClick={()=>manage('rename')}>重命名</button><button disabled={managing} onClick={()=>setDeleting(!deleting)}>删除项目</button></div>}
         {deleting&&project&&<div className="delete-check">删除「{project.name}」和全部运行记录？<button disabled={managing} onClick={()=>manage('delete')}>确认删除</button><button onClick={()=>setDeleting(false)}>取消</button></div>}
         {error&&<p role="alert">{error}</p>}</div></aside>
-      {ready&&(sample||project)?<Desk key={selected} project={selected} name={sample?.name??project!.name} sample={sample} tools={tools} copying={managing} copy={()=>manage('copy')}/>:<p className="loading">{error||'正在加载工作空间…'}</p>}
+      {ready&&(sample||project)?<Desk key={selected} apiKey={apiKey} project={selected} name={sample?.name??project!.name} sample={sample} tools={tools} copying={managing} copy={()=>manage('copy')}/>:<p className="loading">{error||'正在加载工作空间…'}</p>}
     </main></div>
 }
-function Desk({project,name,sample,tools,copying,copy}:{project:string,name:string,sample?:Sample,tools:Record<string,Tool>,copying:boolean,copy:()=>void}){
+function Desk({project,name,sample,tools,copying,copy,apiKey}:{apiKey:string,project:string,name:string,sample?:Sample,tools:Record<string,Tool>,copying:boolean,copy:()=>void}){
   const path='/projects/'+project
   const [files,setFiles]=useState<Item[]>([]),[nodes,setNodes]=useState<CanvasNode[]>([]),[edges,setEdges]=useState<Edge[]>([])
   const [active,setActive]=useState(''),[source,setSource]=useState(''),[target,setTarget]=useState('')
@@ -120,10 +122,17 @@ function Desk({project,name,sample,tools,copying,copy}:{project:string,name:stri
   function connect(pair:Pick<Connection,'source'|'target'>){if(pair.source&&pair.target&&!edges.some(e=>e.source===pair.source&&e.target===pair.target))setEdges(old=>[...old,{id:pair.source+'>'+pair.target,source:pair.source,target:pair.target}])}
   function change(param:string,value:string){setNodes(old=>old.map(n=>n.id===active?{...n,data:{...n.data,params:{...n.data.params,[param]:value}}}:n))}
   function dropNode(id:string){setNodes(old=>old.filter(n=>n.id!==id));setEdges(old=>old.filter(e=>e.source!==id&&e.target!==id));setActive('')}
-  function generate(){return task(async()=>{setPlan(null);setReview(null);setPlan(await api(path+'/plan','POST',{task:prompt.trim()}))})}
+  function currentKey(){
+    if(!apiKey){document.getElementById('model-key')?.focus();throw Error('请先输入本次 DeepSeek API Key。')}
+    if(!/^[!-~]+$/.test(apiKey))throw Error('API Key 包含无效字符，请重新输入。')
+    return apiKey
+  }
+  function generate(){return task(async()=>{setPlan(null);setReview(null);setPlan(await api(path+'/plan','POST',{task:prompt.trim()},currentKey()))})}
   async function execute(approved:Flow){
+    const external=approved.nodes.some(n=>tools[n.tool]?.external)
+    const key=external?currentKey():undefined
     setReview(null);setExecuting(true)
-    try{const result=await api(path+'/runs','POST',{confirmed:true,allow_external:approved.nodes.some(n=>tools[n.tool]?.external),workflow:approved});setRun(result);setRuns(await api(path+'/runs'));setNotice('运行结束：'+result.status)}
+    try{const result=await api(path+'/runs','POST',{confirmed:true,allow_external:external,workflow:approved},key);setRun(result);setRuns(await api(path+'/runs'));setNotice('运行结束：'+result.status)}
     finally{setExecuting(false)}
   }
   const current=flow()

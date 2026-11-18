@@ -23,6 +23,7 @@ def verify(page, url):
     path = f"{url}/api/projects/{project}"
     api.post(path + "/files", params={"name":"需求样例.txt"}, data=b"R1: list available books.")
     page.goto(url)
+    page.get_by_label('本次 DeepSeek API Key').fill(os.environ['DEEPSEEK_API_KEY'])
     page.get_by_label("任务描述").fill("读取需求样例.txt，原文不变，生成标题为需求记录的 Markdown 报告。")
     with page.expect_response(lambda response: response.url.endswith("/plan"), timeout=50000) as planned:
         page.get_by_role("button", name="生成草稿").click()

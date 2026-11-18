@@ -39,6 +39,15 @@ class PlanRequest(Contract):
     task: str = Field(min_length=1, max_length=2000, pattern=r"\S")
 
 
+def request_model_key(request: Request):
+    scheme, _, key = request.headers.get("Authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or not key:
+        raise HTTPException(401, "请先在工作台输入本次使用的 DeepSeek API Key。")
+    if not key.isascii() or not key.isprintable() or " " in key:
+        raise HTTPException(400, "API Key 包含无效字符，请重新输入。")
+    return key
+
+
 def create_app(database):
     database = Path(database)
     database.parent.mkdir(parents=True, exist_ok=True)
@@ -120,11 +129,9 @@ def create_app(database):
             return list(map(dict, conn.execute("SELECT id,name FROM asset WHERE project=? ORDER BY rowid", (key,))))
 
     @app.post("/api/projects/{key}/plan", response_model=planner.Draft | planner.Feedback)
-    def plan(key: str, body: PlanRequest):
+    def plan(key: str, body: PlanRequest, request: Request):
         assets = files(key)
-        api_key = os.environ.get("DEEPSEEK_API_KEY")
-        if not api_key:
-            raise HTTPException(503, "后端未配置 DEEPSEEK_API_KEY，请设置后重新启动 FlowPilot。")
+        api_key = request_model_key(request)
         try:
             return planner.generate(api_key, body.task, assets)
         except httpx.HTTPStatusError as error:
@@ -170,13 +177,16 @@ def create_app(database):
             return run
 
     @app.post("/api/projects/{key}/runs", status_code=201)
-    def execute(key: str, body: Execution):
+    def execute(key: str, body: Execution, request: Request):
         if not body.confirmed:
             raise HTTPException(409, "未确认执行")
         flow = body.workflow
         order, parents = checked(flow)
-        if any(TOOLS[node.tool].get("external") for node in order) and not body.allow_external:
-            raise HTTPException(409, "需要确认将所列节点的上游正文发送至 DeepSeek")
+        api_key = None
+        if any(TOOLS[node.tool].get("external") for node in order):
+            if not body.allow_external:
+                raise HTTPException(409, "需要确认将所列节点的上游正文发送至 DeepSeek")
+            api_key = request_model_key(request)
         run_id = uuid4().hex
         with connect() as conn:
             lookup(conn, "project", key)
@@ -201,7 +211,7 @@ def create_app(database):
                 conn.commit()
                 start = perf_counter()
                 try:
-                    output = evaluate(node, inputs, read_file)
+                    output = evaluate(node, inputs, read_file, api_key)
                 except Exception as error:
                     status, output, message = "FAILED", None, f"{type(error).__name__}: {error}"
                 else:
