@@ -230,10 +230,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
                 btn(null,start,{className:'prepare-task chat-send',variant:'filled',icon:icon('up'),'aria-label':'发送消息',
                   title:'发送消息（Enter），Shift + Enter 换行',disabled:blocked||guide.step==='retry'||!task.trim()}):
                 btn('预览计划',start,{className:'prepare-task',variant:'filled',disabled:blocked||!file}))),
-          !chatting&&h('div',{className:'fp-examples'},
-            h('button',{type:'button',className:'fp-try',disabled:blocked,onClick:()=>{fail('');setTrial(true)}},
-              h('span',{className:'fp-play'},icon('play')),
-              h('span',null,h('strong',null,'用示例文件本地试跑'),h('small',null,'无需密钥，生成一份需求评审报告'))),
+          !chatting&&h('div',{className:'fp-examples',style:{justifyContent:'flex-end'}},
             btn('高级编辑',blank,{icon:icon('flow')}))),
         page===3&&h(React.Fragment,null,
           heading('对话历史',btn('新对话',()=>{newChat();setMode('online');go(0)},{icon:icon('new'),disabled:blocked})),

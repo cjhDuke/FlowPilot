@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 import httpx
 from pydantic import BaseModel, ConfigDict, field_validator
 
-REQUEST_TIMEOUT = 30.0
+REQUEST_TIMEOUT = 90.0
 MAX_RESPONSE_BYTES = 10 * 1024 * 1024
 
 
@@ -95,8 +95,37 @@ def _clean_json_fence(value: str) -> str:
 
 def _post(connection: Connection, api_key: str, endpoint: str, body: dict,
           *, anthropic: bool = False, json_mode: bool = False) -> dict:
-    response = httpx.post(_request_url(connection, endpoint), headers=_headers(connection, api_key),
-                          json=body, timeout=REQUEST_TIMEOUT, follow_redirects=False)
+    url = _request_url(connection, endpoint)
+    headers = _headers(connection, api_key)
+    response = httpx.post(url, headers=headers, json=body, timeout=REQUEST_TIMEOUT, follow_redirects=False)
+    if response.status_code in (400, 422) and not anthropic:
+        retry_bodies = []
+        base_body = dict(body)
+        if "enable_thinking" in base_body or "thinking" in base_body:
+            base_body.pop("enable_thinking", None)
+            base_body.pop("thinking", None)
+            retry_bodies.append(dict(base_body))
+        if "response_format" in base_body:
+            b2 = dict(base_body)
+            b2.pop("response_format", None)
+            messages = [dict(m) for m in b2.get("messages", [])]
+            has_system = False
+            for m in messages:
+                if m.get("role") == "system":
+                    m["content"] = (m.get("content", "") + "\n\n请只返回合法的 JSON 对象。").strip()
+                    has_system = True
+                    break
+            if not has_system:
+                messages.insert(0, {"role": "system", "content": "请只返回合法的 JSON 对象。"})
+            b2["messages"] = messages
+            retry_bodies.append(b2)
+
+        for rb in retry_bodies:
+            resp = httpx.post(url, headers=headers, json=rb, timeout=REQUEST_TIMEOUT, follow_redirects=False)
+            if resp.status_code not in (400, 422):
+                response = resp
+                break
+
     response.raise_for_status()
     return _decode_completion(response.content, anthropic, json_mode)
 
@@ -118,7 +147,11 @@ def _decode_completion(content: bytes, anthropic: bool, json_mode: bool) -> dict
                 raise ValueError
             if json_mode:
                 text = _clean_json_fence(text)
-                json.loads(text)
+                try:
+                    json.loads(text)
+                except (json.JSONDecodeError, TypeError):
+                    if data.get("stop_reason") not in ("max_tokens", "length"):
+                        raise
             return {"id": data.get("id"), "object": "chat.completion", "model": data.get("model", ""),
                     "choices": [{"index": 0, "message": {"role": "assistant", "content": text},
                                  "finish_reason": data.get("stop_reason")}],
@@ -127,6 +160,9 @@ def _decode_completion(content: bytes, anthropic: bool, json_mode: bool) -> dict
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
             raise ValueError
         message = choices[0].get("message")
+        finish_reason = choices[0].get("finish_reason")
+        if isinstance(message, dict) and message.get("content") is None and finish_reason is not None:
+            message["content"] = ""
         if not isinstance(message, dict) or not isinstance(message.get("content"), str):
             raise ValueError
         return data
@@ -158,8 +194,12 @@ def _completion_request(connection, api_key, messages, max_tokens, options):
     if connection.protocol == "openai":
         token_field = "max_completion_tokens" if urlsplit(connection.base_url).hostname == "api.openai.com" else "max_tokens"
         body = {"model": connection.model, "messages": messages, token_field: max_tokens, "stream": False, **options}
-        if urlsplit(connection.base_url).hostname == "api.deepseek.com":
+        hostname = urlsplit(connection.base_url).hostname or ""
+        path = urlsplit(connection.base_url).path
+        if hostname == "api.deepseek.com":
             body["thinking"] = {"type": "disabled"}
+        elif (hostname.endswith("aliyuncs.com") or hostname.endswith("qianwenaiapi.com") or "/compatible-mode" in path) and "enable_thinking" not in options:
+            body["enable_thinking"] = False
         return "chat/completions", body, False
 
     system = [message["content"] for message in messages if message.get("role") == "system"]

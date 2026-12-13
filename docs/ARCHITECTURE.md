@@ -21,10 +21,14 @@ FlowPilot 采用 **本地优先（Local-First）、单机一体化** 架构，�
 | `main.py` | FastAPI 应用工厂 (`create_app` / `app_factory`)、SQLite 持久化、并发步骤执行器 (`execute_steps`)、运行租约防重入、内置 4 套回放示例与静态前端托管。 |
 | `engine.py` | 工作流契约模型 (`Contract` / `Workflow`)、DAG 拓扑编译与校验 (`compile_graph`)、12 项工具目录 (`tool_catalog`) 与节点执行分发 (`evaluate`)。 |
 | `agents.py` | 多角色评审 Agent（需求识别 `identify`、风险评估 `risk`、验收标准 `acceptance`、综合评审 `review`），采用结构化交接对象通信，不共享自由聊天历史。 |
-| `planner.py` | 基于 DeepSeek 的任务意图解析与工作流草稿生成，输出严格受 Pydantic 校验，生成草稿绝不自动执行。 |
-| `document_tools.py` | 章节切分、证据引用边界校验与 Markdown 报告生成。 |
+| `planner.py` | 任务意图解析与工作流草稿生成，输出严格受 Pydantic 校验，生成草稿绝不自动执行。 |
+| `document_tools.py` | 章节切分、长文档分块并发提炼、三级引文校验与 Markdown 报告生成。 |
+| `providers.py` | 多供应商模型会话转发、SSE 流式解析及兼容网关降级重试。 |
+| `key_store.py` | Windows 本机 DPAPI 安全密钥加密与持久化存储。 |
+| `conversations.py` | 多轮对话历史持久化与恢复。 |
+| `office_documents.py` | Word（`.docx`）与 PowerPoint（`.pptx`）正文及表格解析。 |
 | `deepseek_api.py` | DeepSeek HTTP 客户端封装，统一超时、重试与错误码映射。 |
-| `tests/` | 覆盖文档处理 (`test_documents.py`)、工作流引擎与 API 边界 (`test_milestone.py`)、智能规划 (`test_planner.py`) 的 25 项自动化测试。 |
+| `tests/` | 覆盖文档处理、工作流引擎、多供应商调用与智能规划的 108 项自动化测试。 |
 
 ---
 
@@ -72,7 +76,7 @@ FlowPilot 采用 **本地优先（Local-First）、单机一体化** 架构，�
 - **结构化交接（Agent Handoff）**：新增评审或处理 Agent 时，必须在 `agents.py` 中定义明确的 Pydantic 输出结构，禁止将原始聊天上下文无限制拼接传递。
 
 ### 3.4 安全与密钥隔离规范
-- **本机密钥** 使用 Windows 当前账户 DPAPI 加密，密文和随机引用保存在 SQLite 的 api_keys 表。保存新密钥时通过 Authorization 发送，后续仅用引用。服务端校验协议和地址，使用供应商编号、协议和地址绑定密文。移除供应商、变更地址或清除密钥时删除原凭据。禁止明文回退。
+- **本机密钥** 使用 Windows 当前账户 DPAPI 加密，密文和随机引用保存在 SQLite 的 api_keys 表中，支持重启后恢复。保存新密钥时通过 Authorization 发送，后续仅用引用。服务端校验协议和地址，使用供应商编号、协议和地址绑定密文。移除供应商、变更地址或清除密钥时删除原凭据。禁止明文回退，且绝不写入日志或前端明文。
 - **外发二次确认**：涉及将本地文档正文发送到外部大模型的执行请求，必须要求前端显式传入 `confirmed=true` 与 `allow_external=true`。
 
 ### 3.5 测试与回归规范

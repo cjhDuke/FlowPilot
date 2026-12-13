@@ -12,11 +12,15 @@ FlowPilot/
 │   ├── main.py              # FastAPI 应用工厂、REST API 与静态工作台托管
 │   ├── engine.py            # DAG 拓扑编译、类型/环路校验、12 项内置工具调度
 │   ├── agents.py            # 角色评审 Agent（需求识别/风险/验收/评审）与结构化交接
-│   ├── planner.py           # DeepSeek 智能工作流草稿规划与安全校验
-│   ├── document_tools.py    # 文档切片与报告生成
+│   ├── planner.py           # 智能工作流草稿规划与安全校验
+│   ├── document_tools.py    # 长文档分块、切分与三级引文校验
+│   ├── providers.py         # 多供应商模型会话转发与 SSE 流式解析
+│   ├── key_store.py         # Windows DPAPI 安全密钥加密存储
+│   ├── conversations.py     # 多轮对话历史持久化
+│   ├── office_documents.py  # DOCX/PPTX 解析器
 │   ├── deepseek_api.py      # DeepSeek API 客户端封装
 │   ├── requirements.txt     # Python 依赖清单
-│   └── tests/               # 后端单元测试与 fixtures（pytest）
+│   └── tests/               # 后端单元测试与 fixtures（pytest，108 项测试）
 ├── frontend/                # 新版 Glisse 液态玻璃工作台前端
 │   └── dist/                # 完整可运行的界面文件（shell/paper/rail/controls/motion/glisse）
 ├── desktop/                 # Windows High-DPI WebView2 桌面壳（FlowPilot.cs / host.py / FlowPilot.ico）

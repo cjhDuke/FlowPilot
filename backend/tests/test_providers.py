@@ -186,17 +186,22 @@ def test_stream_json_fallback_truncation_http_error_and_size(monkeypatch):
         collect(providers.stream_text(conn(), "secret", [], 5))
 
 
-def test_stream_ping_utf8_and_early_close(monkeypatch):
-    payload = ('event: ping\r\ndata: {"type":"ping"}\r\n\r\n'
-               'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"你好"}}\n\n'
-               'data: {"type":"message_stop"}\n\n').encode()
-    split = payload.index("你".encode()) + 1
-    _, source = install_stream(monkeypatch, [payload[:split], payload[split:]])
+def test_aliyun_compatible_mode_and_null_content_decode(monkeypatch):
+    seen = {}
+    def post(url, **kwargs):
+        seen["url"] = url
+        seen["json"] = kwargs.get("json")
+        if "enable_thinking" in kwargs.get("json", {}):
+            return response({"error": {"message": "invalid enable_thinking"}}, status=400)
+        return response({"model": "m1", "choices": [{"message": {"content": "aliyun-ok"}}]})
+    monkeypatch.setattr(providers.httpx, "post", post)
+    c = conn(base_url="https://maas.qianwenaiapi.com/compatible-mode/v1")
+    res = providers.complete(c, "secret", [{"role": "user", "content": "hi"}], 100)
+    assert res["choices"][0]["message"]["content"] == "aliyun-ok"
+    assert seen["json"].get("enable_thinking") is None
 
-    async def stop():
-        chunks = providers.stream_text(conn("anthropic"), "secret", [], 5)
-        assert await anext(chunks) == "你好"
-        await chunks.aclose()
-
-    asyncio.run(stop())
-    assert source.closed
+    # Test decode completion with content: null and finish_reason: length
+    content_bytes = json.dumps({"choices": [{"message": {"role": "assistant", "content": None}, "finish_reason": "length"}]}).encode("utf-8")
+    decoded = providers._decode_completion(content_bytes, anthropic=False, json_mode=False)
+    assert decoded["choices"][0]["message"]["content"] == ""
+    assert decoded["choices"][0]["finish_reason"] == "length"

@@ -31,7 +31,7 @@ def chat_completion(api_key, messages, max_tokens, **options):
             "stream": False,
             **options,
         },
-        timeout=30,
+        timeout=90,
         follow_redirects=False,
     )
     response.raise_for_status()
