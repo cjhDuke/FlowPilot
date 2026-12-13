@@ -386,3 +386,50 @@
 
 .gt-dot.terminal .gt-pin b{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;
  white-space:normal;overflow-wrap:anywhere;line-height:1.35}
+
+.gt-fold-toggle.on{color:#285cae;background:#e7f0ff;border-color:#b6cff7}
+.gt-display-settings{position:relative;display:flex}
+.gt-display-panel{
+  position:absolute;right:0;bottom:calc(100% + 9px);width:min(306px,88vw);
+  display:grid;gap:9px;padding:15px;border:1px solid #ffffffd9;border-radius:20px;
+  background:#f2f8fff2;box-shadow:0 12px 32px #2d4b7626;backdrop-filter:blur(18px);
+  color:var(--navy);z-index:8;
+}
+.gt-display-panel>strong{font-size:14px;font-weight:600;margin-bottom:1px}
+.gt-display-row{
+  display:grid!important;grid-template-columns:18px minmax(0,1fr);align-items:start;gap:9px!important;
+  padding:9px 10px;border-radius:14px;background:#ffffff9c;cursor:pointer;
+  font-size:12px!important;color:var(--navy)!important;
+}
+.gt-display-row:hover{background:#ffffffd9}
+.gt-display-row.disabled{opacity:.52;cursor:default}
+.gt-display-row input{margin:2px 0 0;accent-color:var(--send);width:15px;height:15px}
+.gt-display-row span{display:grid;gap:3px;min-width:0}
+.gt-display-row b{font-size:12px;font-weight:600}
+.gt-display-row small{font-size:10px;color:#667a95;line-height:1.45}
+.gt-display-panel>em{font-style:normal;font-size:10px;color:#74849a;padding:0 2px}
+.gt-card-actions{display:flex;align-items:center;gap:5px;flex-wrap:wrap;padding-top:2px}
+.gt-card-actions button{font-size:12px;min-height:26px}
+.gt-card-actions .gt-danger{color:#a13e32}
+.gt-card-actions .gt-danger:hover{color:#c74b3c}
+.gt-detail-actions{display:flex;justify-content:flex-end;margin:0 0 8px}
+.git-notice{
+  align-self:flex-start;margin:0 3px;padding:6px 11px;border-radius:999px;
+  background:#e8f5ed;color:#326c4c;font-size:12px;line-height:1.5;
+}
+.git-action-dialog{--lg-dialog-width:450px}
+.git-operation-form,.git-create-form{display:grid;justify-items:stretch;gap:11px;line-height:1.6}
+.git-operation-form label,.git-create-form label{display:grid;gap:5px;font-size:13px;color:#314766}
+.git-operation-form .lg-input,.git-create-form .lg-input,.git-operation-form .fp-choice{
+  max-width:none;width:100%;
+}
+.git-op-summary{display:flex;align-items:center;justify-content:center;gap:9px;padding:12px;
+  border-radius:15px;background:#edf4ffe8;color:#647890;font-size:13px;overflow-wrap:anywhere}
+.git-op-summary code{font-size:13px;color:#245bb7;background:#fff;border-radius:7px;padding:3px 7px}
+.git-op-warning{margin:0;padding:9px 11px;border-radius:13px;background:#fff8e9;
+  color:#816333;font-size:12px;line-height:1.65}
+.git-force{display:flex!important;align-items:center;grid-template-columns:auto 1fr;gap:7px!important;
+  font-size:12px!important;color:#8a493e!important}
+.git-force input{accent-color:#a13e32}
+.git-create-start{margin:0;color:#687b92;font-size:12px}
+.git-create-start code{color:#315d9d}

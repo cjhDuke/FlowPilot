@@ -30,7 +30,7 @@ FlowPilot 采用 **本地优先（Local-First）、单机一体化** 架构，�
 | `git_tree.py` | 只读 Git 信息：任意本地仓库/worktree 的引用、拓扑、上游领先落后、提交历史、文件统计与 diff。 |
 | `office_documents.py` | Word（`.docx`）与 PowerPoint（`.pptx`）正文及表格解析。 |
 | `deepseek_api.py` | DeepSeek HTTP 客户端封装，统一超时、重试与错误码映射。 |
-| `tests/` | 覆盖文档处理、工作流引擎、多供应商调用、智能规划、需求看板与 Git 拓扑的 122 项自动化测试。 |
+| `tests/` | 覆盖文档处理、工作流引擎、多供应商调用、智能规划、需求看板与 Git 拓扑的 130 项自动化测试。 |
 
 ---
 
@@ -63,8 +63,10 @@ FlowPilot 采用 **本地优先（Local-First）、单机一体化** 架构，�
 - `GET /api/git/graph?repo=…&skip=…&limit=…` 按拓扑顺序追加更早的提交，每批最多 300 条。首页随拓扑一起返回。
 - `GET /api/git/commits?repo=…&ref=…&query=…` 与 `GET /api/git/commits/{sha}?repo=…` 读取提交图、分支/标签装饰、文件 numstat 和 diff。diff 超过 200000 字符时截断并标记。
 - `PUT /api/git/topology/notes` 保存分支负责人、状态、备注和颜色。备注以仓库公共 Git 目录为键，因此在主工作树和链接 worktree 中打开同一仓库时共享。
+- `POST /api/git/branches`、`POST /api/git/branches/delete` 在指定提交创建本地分支或删除本地分支。删除默认使用安全模式，只有用户勾选后才使用强制删除；正在工作树中检出的分支和 `main`/`master` 会被拒绝。
+- `POST /api/git/operations` 执行 `merge` 或 `rebase`。Merge 在目标分支的干净工作树中运行，Rebase 在源分支的干净工作树中运行；未提交改动、锁定的工作树或未完成的 Git 操作会阻止执行。冲突不会自动回滚，返回工作树路径供用户解决。
 
-路径参数只用于 `git -C <path>`，不拼接 shell；引用和提交号分别经过正则校验，所有 Git 操作 `shell=False`。接口不提供 checkout、fetch、commit、merge、push 等写操作。仓库的 `worktree list --porcelain` 结果会补齐路径、HEAD、detached/bare/locked 与逐 worktree 未提交文件数；分支拓扑并行计算 merge-base、领先/落后、上游与同一提交的远端/标签指向。
+路径参数只用于 `git -C <path>`，不拼接 shell；引用和提交号分别经过正则与 `check-ref-format` 校验，所有 Git 命令 `shell=False`。接口不提供 checkout、fetch、commit 或 push。仓库的 `worktree list --porcelain` 结果会补齐路径、HEAD、detached/bare/locked 与逐 worktree 未提交文件数；分支拓扑并行计算 merge-base、领先/落后、上游与同一提交的远端/标签指向。
 
 ## 3. 后端设计规范（团队开发必读）
 

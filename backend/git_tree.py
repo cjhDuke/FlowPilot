@@ -1,4 +1,4 @@
-"""Read-only Git history for the local collaboration workspace."""
+"""Git history and guarded branch operations for the local collaboration workspace."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
@@ -29,6 +30,31 @@ class BranchNote(BaseModel):
     status: str = Field(default="", pattern=r"^(|developing|testing|ready|blocked|integrated)$")
     note: str = Field(default="", max_length=1000)
     color: str = Field(default="", pattern=r"^(|#[0-9a-fA-F]{6})$")
+
+
+class BranchCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    repo: str = Field(default="", max_length=4096)
+    name: str = Field(min_length=1, max_length=200)
+    start: str = Field(default="HEAD", min_length=1, max_length=200)
+
+
+class BranchDelete(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    repo: str = Field(default="", max_length=4096)
+    branch: str = Field(min_length=1, max_length=200)
+    force: bool = False
+
+
+class BranchOperation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    repo: str = Field(default="", max_length=4096)
+    action: Literal["merge", "rebase"]
+    source: str = Field(min_length=1, max_length=200)
+    target: str = Field(min_length=1, max_length=200)
 
 
 class GitError(RuntimeError):
@@ -410,6 +436,186 @@ def _status(base, path):
     return len([line for line in _text(result).splitlines() if line]) if result.returncode == 0 else None
 
 
+def _branch_name(base, name):
+    value = (name or "").strip()
+    if (not value or len(value) > 200 or value.startswith("-")
+            or not REF_PATTERN.fullmatch(value)):
+        raise GitError("分支名不合法。")
+    checked = _run(base, ["check-ref-format", "--branch", value], check=False)
+    if checked.returncode:
+        raise GitError("分支名不符合 Git 规范。")
+    return value
+
+
+def _branch_tip(base, name):
+    value = _branch_name(base, name)
+    tip = _text(_run(base, ["rev-parse", "--verify", f"refs/heads/{value}^{{commit}}"],
+                     check=False)).strip()
+    if not tip:
+        raise GitError("找不到这个本地分支。")
+    return value, tip
+
+
+def _commit_ref(base, ref):
+    value = (ref or "").strip()
+    if (not value or len(value) > 200 or value.startswith("-")
+            or not REF_PATTERN.fullmatch(value)):
+        raise GitError("起始提交引用不合法。")
+    commit = _text(_run(base, ["rev-parse", "--verify", f"{value}^{{commit}}"],
+                        check=False)).strip()
+    if not commit:
+        raise GitError("找不到这个起始提交。")
+    return commit
+
+
+def _worktree_for(base, branch):
+    for worktree in _worktrees(base):
+        if worktree.get("branch") == branch and not worktree.get("bare"):
+            return worktree
+    return None
+
+
+def _operation_blocker(path):
+    labels = {
+        "MERGE_HEAD": "合并",
+        "rebase-merge": "Rebase",
+        "rebase-apply": "Rebase/Apply",
+        "CHERRY_PICK_HEAD": "Cherry-pick",
+    }
+    for marker, label in labels.items():
+        raw = _text(_run(path, ["rev-parse", "--git-path", marker], check=False)).strip()
+        if not raw:
+            continue
+        marker_path = Path(raw)
+        if not marker_path.is_absolute():
+            marker_path = Path(path) / marker_path
+        if marker_path.exists():
+            return label
+    return ""
+
+
+def _prepare_worktree(base, branch, role):
+    tip_branch, _ = _branch_tip(base, branch)
+    worktree = _worktree_for(base, tip_branch)
+    if not worktree:
+        raise GitError(f"{role}分支 {tip_branch} 没有已检出的工作树，请先在工作树中打开它。")
+    if worktree.get("locked"):
+        raise GitError(f"{role}工作树被锁定，不能执行操作。")
+    count = _status(base, worktree["path"])
+    if count is None:
+        raise GitError(f"{role}工作树不可用：{worktree['path']}")
+    if count:
+        raise GitError(f"{role}工作树有 {count} 个未提交改动，请先提交或暂存。")
+    blocker = _operation_blocker(worktree["path"])
+    if blocker:
+        raise GitError(f"{role}工作树正处在未完成的 {blocker} 状态，请先继续或回退该操作。")
+    return worktree
+
+
+def _operation_result(action, source, target, worktree, output):
+    head = _head(Path(worktree))
+    subject = _text(_run(Path(worktree), [
+        "log", "-1", "--format=%s", head["sha"],
+    ], check=False)).strip()
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    return {
+        "action": action,
+        "source": source,
+        "target": target,
+        "worktree": worktree,
+        "sha": head["sha"],
+        "short": head["short"],
+        "subject": subject,
+        "message": "；".join(lines[-3:]),
+    }
+
+
+def create_branch(repo=None, name="", start="HEAD"):
+    base = _repo(repo)
+    branch = _branch_name(base, name)
+    commit = _commit_ref(base, start)
+    if _run(base, ["show-ref", "--verify", f"refs/heads/{branch}"], check=False).returncode == 0:
+        raise GitError("这个本地分支已经存在。")
+    _run(base, ["branch", branch, commit])
+    return {"branch": branch, "sha": commit, "short": commit[:7]}
+
+
+def delete_branch(conn, repo=None, branch="", force=False):
+    base = _repo(repo)
+    name, _ = _branch_tip(base, branch)
+    if name in {"main", "master"}:
+        raise GitError("不能删除集成主线分支。")
+    worktree = _worktree_for(base, name)
+    if worktree:
+        raise GitError(f"分支正在 {worktree['label']} 中检出，请先切换或移除该工作树。")
+    if not force and _run(base, ["merge-base", "--is-ancestor", name, "HEAD"],
+                          check=False).returncode:
+        raise GitError("分支尚未合并到当前 HEAD。确认不再需要后可勾选强制删除。")
+    result = _run(base, ["branch", "-D" if force else "-d", name], check=False)
+    if result.returncode:
+        message = _text(result).strip()
+        detail = result.stderr.decode("utf-8", "replace").strip()
+        reason = detail.splitlines()[-1] if detail else message.splitlines()[-1] if message else ""
+        if not force and "not fully merged" in detail:
+            raise GitError("分支尚未完全合并。确认不再需要后可勾选强制删除。")
+        raise GitError(reason or "删除分支失败。")
+    key = _repo_key(base)
+    conn.execute("DELETE FROM git_branch_note WHERE repo=? AND branch=?", (key, name))
+    return {"branch": name}
+
+
+def merge_branch(repo=None, source="", target=""):
+    base = _repo(repo)
+    source_name, _ = _branch_tip(base, source)
+    target_name, _ = _branch_tip(base, target)
+    if source_name == target_name:
+        raise GitError("不能把分支合并到它自己。")
+    worktree = _prepare_worktree(base, target_name, "目标")
+    result = _run(Path(worktree["path"]), ["merge", "--no-edit", source_name],
+                  check=False, timeout=120)
+    if result.returncode:
+        output = "\n".join([
+            result.stdout.decode("utf-8", "replace"),
+            result.stderr.decode("utf-8", "replace"),
+        ]).strip()
+        detail = next((line.strip() for line in reversed(output.splitlines()) if line.strip()), "")
+        raise GitError(
+            f"合并未完成，可能产生了冲突。请到 {worktree['path']} 解决后继续；"
+            + (f" Git：{detail}" if detail else "")
+        )
+    output = "\n".join([
+        result.stdout.decode("utf-8", "replace"),
+        result.stderr.decode("utf-8", "replace"),
+    ])
+    return _operation_result("merge", source_name, target_name, worktree["path"], output)
+
+
+def rebase_branch(repo=None, source="", target=""):
+    base = _repo(repo)
+    source_name, _ = _branch_tip(base, source)
+    target_name, _ = _branch_tip(base, target)
+    if source_name == target_name:
+        raise GitError("不能把分支变基到它自己。")
+    worktree = _prepare_worktree(base, source_name, "源")
+    result = _run(Path(worktree["path"]), ["rebase", target_name],
+                  check=False, timeout=180)
+    if result.returncode:
+        output = "\n".join([
+            result.stdout.decode("utf-8", "replace"),
+            result.stderr.decode("utf-8", "replace"),
+        ]).strip()
+        detail = next((line.strip() for line in reversed(output.splitlines()) if line.strip()), "")
+        raise GitError(
+            f"Rebase 未完成，可能产生了冲突。请到 {worktree['path']} 解决后继续；"
+            + (f" Git：{detail}" if detail else "")
+        )
+    output = "\n".join([
+        result.stdout.decode("utf-8", "replace"),
+        result.stderr.decode("utf-8", "replace"),
+    ])
+    return _operation_result("rebase", source_name, target_name, worktree["path"], output)
+
+
 def _branch_commits(base, main, branch):
     output = _text(_run(base, [
         "log", "--max-count=6",
@@ -466,6 +672,12 @@ def topology(conn, repo=None):
         main = info["head"]["branch"] or "HEAD"
     mainline = []
     main_sha = next((ref["sha"] for ref in local + remote if ref["name"] == main), info["head"]["sha"])
+    merged_remote_refs = [
+        ref["name"] for ref in remote
+        if ref["name"].split("/", 1)[-1] != main
+        and _run(base, ["merge-base", "--is-ancestor", ref["sha"], main_sha],
+                 check=False).returncode == 0
+    ]
     output = _text(_run(base, [
         "log", "--first-parent", "--max-count=10",
         "--pretty=format:%H%x1f%h%x1f%P%x1f%an%x1f%aI%x1f%s%x1e", main,
@@ -547,6 +759,7 @@ def topology(conn, repo=None):
         "main_sha": main_sha,
         "primary": next((build_lane((0, item)) for item in local if item["name"] == main), None),
         "graph": graph(base),
+        "merged_remote_refs": merged_remote_refs,
         "mainline": mainline,
         "lanes": lanes,
         "worktrees": worktrees,
@@ -623,5 +836,22 @@ def register(app, connect):
             with connect() as conn:
                 save_note(conn, body)
         _guard(save)
+
+    @router.post("/branches", status_code=201)
+    def api_create_branch(body: BranchCreate):
+        return _guard(lambda: create_branch(repo=body.repo, name=body.name, start=body.start))
+
+    @router.post("/branches/delete")
+    def api_delete_branch(body: BranchDelete):
+        def remove():
+            with connect() as conn:
+                return delete_branch(conn, repo=body.repo, branch=body.branch, force=body.force)
+        return _guard(remove)
+
+    @router.post("/operations")
+    def api_operation(body: BranchOperation):
+        if body.action == "merge":
+            return _guard(lambda: merge_branch(repo=body.repo, source=body.source, target=body.target))
+        return _guard(lambda: rebase_branch(repo=body.repo, source=body.source, target=body.target))
 
     app.include_router(router)

@@ -102,7 +102,7 @@ export function graphGeometry(row, gap = 13, height = 54) {
 
 // Walk first-parent chains from the integration tip first. A shared ancestor
 // belongs to exactly one track, even when several refs point to it.
-export function topologyLayout(commits, topo, expanded = new Set()) {
+export function topologyLayout(commits, topo, expanded = new Set(), foldCommits = true) {
   const nodes = new Map(commits.map(c => [c.sha, {...c, children: [], labels: [], trees: []}]))
   for (const n of nodes.values()) {
     for (const p of n.parents) nodes.get(p)?.children.push(n.sha)
@@ -134,7 +134,7 @@ export function topologyLayout(commits, topo, expanded = new Set()) {
   for (const chain of tracks) {
     let run = []
     function flush() {
-      if (run.length >= 7 && !expanded.has(run[1].sha)) {
+      if (foldCommits && run.length >= 7 && !expanded.has(run[1].sha)) {
         const group = run[1]
         group.folded = run.slice(1, -1)
         group.link = [run.at(-1).sha]
@@ -187,4 +187,34 @@ export function topologyLayout(commits, topo, expanded = new Set()) {
     })
   }
   return {nodes: visible, edges, columns, rows: starts.length}
+}
+
+// Drop merged side histories while retaining the integration line, the
+// checked-out line, and every unmerged local/remote branch.
+export function foldMergedTracks(commits, topo) {
+  const nodes = new Map(commits.map(commit => [commit.sha, commit]))
+  const keep = new Set()
+  const mergedRemote = new Set(topo.merged_remote_refs || [])
+
+  function firstParent(sha) {
+    let current = sha
+    const seen = new Set()
+    while (nodes.has(current) && !seen.has(current)) {
+      seen.add(current)
+      keep.add(current)
+      current = nodes.get(current).parents?.[0]
+    }
+  }
+
+  firstParent(topo.main_sha)
+  firstParent(topo.head?.sha)
+  for (const lane of topo.lanes || []) {
+    if (!lane.merged) firstParent(lane.sha)
+  }
+  for (const ref of topo.refs || []) {
+    if (ref.group === 'tag' || (ref.group === 'remote' && !mergedRemote.has(ref.name))) {
+      firstParent(ref.sha)
+    }
+  }
+  return commits.filter(commit => keep.has(commit.sha))
 }

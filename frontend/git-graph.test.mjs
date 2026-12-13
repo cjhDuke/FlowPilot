@@ -1,6 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {graphGeometry, layoutGraph, colorFor, LANE_COLORS} from './dist/git-graph.js'
+import {
+  graphGeometry, layoutGraph, colorFor, foldMergedTracks, LANE_COLORS,
+} from './dist/git-graph.js'
 
 test('linear history stays in one lane', () => {
   const result = layoutGraph([
@@ -74,4 +76,25 @@ test('folding preserves junctions and can reveal every commit', () => {
   assert.ok(nodes.has('3'))
   const key = [...nodes.values()].find(n => n.folded).sha
   assert.equal(topologyLayout(commits,topo,new Set([key])).nodes.size,18)
+  assert.equal(topologyLayout(commits,topo,new Set(),false).nodes.size,18)
+})
+
+test('merged side tracks are removed without dropping active branches', () => {
+  const commits = [
+    {sha:'head', parents:['merge']},
+    {sha:'merge', parents:['main','side-old']},
+    {sha:'side-old', parents:['base']},
+    {sha:'main', parents:['base']},
+    {sha:'active', parents:['main']},
+    {sha:'base', parents:[]},
+  ]
+  const topo = {
+    main_sha:'merge', head:{sha:'head'}, merged_remote_refs:['origin/old'],
+    lanes:[{sha:'head', merged:false}, {sha:'active', merged:false},
+      {sha:'side-old', merged:true}],
+    refs:[{sha:'active', group:'branch', name:'active'},
+      {sha:'side-old', group:'remote', name:'origin/old'}],
+  }
+  assert.deepEqual(foldMergedTracks(commits, topo).map(c => c.sha),
+    ['head', 'merge', 'main', 'active', 'base'])
 })
