@@ -1,7 +1,9 @@
 import {installPressMotion} from './press.js'
 import {paintSky} from './sky.js'
+import {createTrialDialog} from './trial-dialog.js'
 
 const paths = {
+  play:'M8 5.8a1 1 0 0 1 1.5-.87l10 6.2a1 1 0 0 1 0 1.74l-10 6.2A1 1 0 0 1 8 18.2Z',
   new:'M12 4v16M4 12h16',
   folder:'M2 6Q2 4 4 4H9L12 7H20Q22 7 22 9V18Q22 20 20 20H4Q2 20 2 18ZM2 10H22',
   key:'M14 14a6 6 0 1 0-4-4L2 18v4h4v-3h3v-3h3z M16 8h.1',
@@ -28,7 +30,8 @@ export function createShell(React, Workspace, samples, request, upload, glass) {
       className:'fp-send',variant:'filled','aria-label':label,
       title:onClick?'生成草稿 (Ctrl + Enter)':label})
   }
-  const pages = ['新建流程','工作台','我的项目'].map((label,i)=>({value:String(i),label,icon:icon(['new','flow','folder'][i])}))
+  const TrialDialog = createTrialDialog(React,glass,request)
+  const pages = ['新建任务','工作台','我的项目'].map((label,i)=>({value:String(i),label,icon:icon(['new','flow','folder'][i])}))
   const logo = h('svg',{viewBox:'0 0 40 40',fill:'currentColor','aria-hidden':true},
     h('path',{d:'M4 35V15Q4 4 15 4H37L30 12H16Q12 12 12 16V27ZM16 16H31L24 24H16Z'}))
   const compact=matchMedia('(max-width:740px)')
@@ -66,12 +69,27 @@ export function createShell(React, Workspace, samples, request, upload, glass) {
     const [busy,wait] = useState(false)
     const [error,fail] = useState('')
     const [draft,setDraft] = useState(null)
+    const [trial,setTrial] = useState(false)
+    const [recent,setRecent] = useState({})
     const picker = useRef(null), lastForm = useRef("blank"), sky = useRef(null)
     React.useLayoutEffect(()=>paintSky(sky.current),[])
     useEffect(()=>installPressMotion(sky.current.parentElement),[])
     const desk = page === 1
     const blocked = busy || nav.managing
     useEffect(()=>{if(modal)lastForm.current=modal},[modal])
+    useEffect(()=>{
+      if(page!==0) return
+      let stale=false
+      setRecent({})
+      for(const {id} of nav.projects.slice(-3)){
+        request('/projects/'+id+'/runs').then(([latest])=>{
+          if(stale) return
+          const label=latest?({SUCCESS:'已完成',FAILED:'运行失败',RUNNING:'执行中',INTERRUPTED:'已中断'})[latest.status]:'尚未运行'
+          setRecent(old=>({...old,[id]:label}))
+        }).catch(()=>{}) // Keep projects accessible even when history is unavailable.
+      }
+      return ()=>{stale=true}
+    },[page,nav.projects])
     const form=modal||lastForm.current
     const close=()=>{if(!busy){setModal('');fail('')}}
     useEffect(()=>{ window.scrollTo(0,0) },[page])
@@ -137,7 +155,7 @@ export function createShell(React, Workspace, samples, request, upload, glass) {
         h(SidebarInset,{className:'fp-inset'},
       !desk && h('main',{key:page,className:'fp-home'},
         page===0 && h(React.Fragment,null,
-          h('h1',null,'想让什么任务自动完成？'),
+          h('h1',null,'你想完成什么任务？'),
           h('div',{className:'fp-prompt'},
             h(Glass,{className:'prompt-surface','aria-hidden':true}),
             h('textarea',{'aria-label':'新任务',placeholder:'描述你的任务，例如将课程资料按章节整理成复习提纲…',maxLength:2000,value:task,
@@ -146,20 +164,26 @@ export function createShell(React, Workspace, samples, request, upload, glass) {
               h('input',{type:'file',hidden:true,ref:picker,accept:'.txt,.pdf',onChange:chooseFile}),
               btn(h('span',{className:'file-caption'},file?file.name:'添加文件'),()=>picker.current.click(),{size:'md',icon:icon('clip'),title:'TXT 或 PDF，最大 2 MiB'}),
               file && btn('×',()=>setFile(null),{size:'sm','aria-label':'移除文件'}),
+              h('small',{className:'fp-plan-note'},apiKey?'已设置 DeepSeek 密钥':'在线规划需 DeepSeek 密钥'),
               h(DraftButton,{onClick:()=>start(true),disabled:!task.trim()||blocked}))),
           h('div',{className:'fp-examples'},
-            ...['course','requirements'].map((id,i)=>btn(samples[id].name,()=>open(id),{icon:icon(i?'list':'book'),key:id})),
+            h('button',{type:'button',className:'fp-try',disabled:blocked,onClick:()=>{fail('');setTrial(true)}},
+              h('span',{className:'fp-play'},icon('play')),
+              h('span',null,h('strong',null,'用示例文件本地试跑'),h('small',null,'无需密钥，生成一份需求评审报告'))),
             btn('空白画布',()=>start(false),{icon:icon('flow')}))),
-        heading(page===2?'我的项目':rows.length?'最近创建':'示例回放',btn('新建项目',()=>start(false),{size:'md',icon:icon('new'),disabled:blocked})),
+        (page===2||rows.length>0)&&heading(page===2?'我的项目':'最近创建',page===2?
+          btn('新建项目',()=>start(false),{size:'md',icon:icon('new'),disabled:blocked}):
+          btn('全部项目',()=>go(2),{size:'md'})),
         page===2 && h(SearchField,{className:'fp-search',placeholder:'搜索项目…','aria-label':'搜索我的项目',value:query,onValueChange:search}),
-        ...rows.map(p=>row(p.id,p.name,p.id===nav.selected?'当前项目':'')),
+        ...rows.map(p=>row(p.id,p.name,page===0?recent[p.id]:p.id===nav.selected?'当前项目':'')),
         !rows.length && page===2 && h('p',null,query?'没有匹配的项目':'还没有项目，可以先打开下方示例。'),
-        page===2 && heading('示例回放'),
-        ...Object.entries(samples).filter(([id])=>page===2||id==='team'||(!rows.length&&id==='branches')).map(([id,s])=>row(id,s.name,'',true))),
+        heading('看示例结果',h('small',null,'只读回放，不会运行')),
+        ...['team','course','requirements','branches'].map(id=>row(id,samples[id].name,'',true))),
       h('div',{className:'fp-work',inert:desk?undefined:'','aria-hidden':!desk},
         h(Workspace,{...props,DraftButton,railFolded,setRailFolded,railScroll,key:nav.selected,
           initialTask:draft?.id===nav.selected?draft.task:'',initialPlan:draft?.id===nav.selected?draft.plan:null})))),
       !modal && error && h('div',{role:'alert',className:'fp-warning'},error,btn('关闭',()=>fail(''))),
+      h(TrialDialog,{open:trial,close:()=>setTrial(false),refresh:nav.refresh,openProject:open}),
       h(Modal,{className:'fp-dialog',open:!!modal,onOpenChange:open=>{if(!open)close()},size:'lg',
         closeButton:false,dismissible:!busy,title:form==='key'?'本次 DeepSeek API Key':form==='generate'?'创建项目并生成草稿':'新建项目',
         footer:h(React.Fragment,null,
