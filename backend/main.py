@@ -20,6 +20,8 @@ from engine import Contract, Workflow, collaboration_flow, compile_graph, evalua
 from deepseek_api import ModelSession
 import planner
 import providers
+import key_store
+import conversations
 
 ROOT = Path(__file__).resolve().parent.parent
 EVIDENCE = ROOT / "examples"
@@ -85,17 +87,25 @@ class ModelSettings(Contract):
     activeId: str = Field(min_length=1, max_length=100)
 
 
-def request_model_key(request: Request):
+def request_model_key(request: Request, connection=None):
     scheme, _, key = request.headers.get("Authorization", "").partition(" ")
     if scheme.lower() != "bearer" or not key:
         raise HTTPException(401, "请在“模型与密钥”中填写当前供应商的 API Key。")
     if not key.isascii() or not key.isprintable() or " " in key:
         raise HTTPException(400, "API Key 包含无效字符，请重新输入。")
+    if key.startswith("fpkey_"):
+        if connection is None:
+            raise HTTPException(400, "请指定密钥对应的模型服务。")
+        with request.app.state.connect() as conn:
+            try:
+                return key_store.resolve(conn, key, connection)
+            except key_store.KeyStoreError:
+                raise HTTPException(401, "本机密钥不可用，请重新设置。") from None
     return key
 
 
 def model_session(request, connection):
-    key = request_model_key(request)
+    key = request_model_key(request, connection)
     if connection is None:
         return key  # Legacy clients use the original DeepSeek defaults.
     if not connection.model.strip():
@@ -207,6 +217,8 @@ def create_app(database):
 
     with connect() as conn:
         conn.executescript(SCHEMA)
+        key_store.init(conn)
+        conversations.init(conn)
         # Serialize recovery with state changes. A live executor holds its own
         # SQLite sidecar lock, including while it waits for an external tool.
         conn.execute("BEGIN IMMEDIATE")
@@ -222,6 +234,8 @@ def create_app(database):
                     conn.execute("UPDATE step SET status='SKIPPED',error='运行已中断' WHERE run=? AND status='PENDING'", (run_id,))
                     conn.execute("UPDATE run SET status='INTERRUPTED' WHERE id=?", (run_id,))
     app = FastAPI(title="FlowPilot", version="0.4")
+    app.state.connect = connect
+    conversations.register(app, connect)
     catalog = tool_catalog()
 
     def lookup(conn, table, key):
@@ -246,17 +260,35 @@ def create_app(database):
             row = conn.execute("SELECT profiles FROM model_settings WHERE id=1").fetchone()
             return ModelSettings.model_validate_json(row[0]) if row else None
 
+    @app.get("/api/settings/keys")
+    def saved_keys():
+        with connect() as conn:
+            return Response(json.dumps(key_store.list_keys(conn)), media_type="application/json",
+                            headers={"Cache-Control": "no-store"})
+
     @app.put("/api/settings/models", status_code=204)
-    def save_models(settings: ModelSettings):
+    def save_models(settings: ModelSettings, request: Request, clear_key: bool = False):
         if settings.activeId not in {p.id for p in settings.profiles}:
             raise HTTPException(422, "当前供应商不存在。")
+        if len({p.id for p in settings.profiles}) != len(settings.profiles):
+            raise HTTPException(422, "供应商编号重复。")
         with connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            key_store.prune(conn, settings.profiles)
+            active = next(p for p in settings.profiles if p.id == settings.activeId)
+            if clear_key:
+                key_store.delete(conn, active.id)
+            elif request.headers.get("Authorization"):
+                try:
+                    key_store.save(conn, active.id, active, request_model_key(request))
+                except key_store.KeyStoreError:
+                    raise HTTPException(500, "Windows 无法加密保存密钥，请重试。") from None
             conn.execute("INSERT OR REPLACE INTO model_settings VALUES(1,?)", (settings.model_dump_json(),))
         return Response(status_code=204)
 
     @app.post("/api/providers/models")
     def models(body: ProviderRequest, request: Request):
-        key = request_model_key(request)
+        key = request_model_key(request, body.connection)
         try:
             return {"models": providers.list_models(body.connection, key)}
         except (httpx.HTTPError, providers.ProviderError) as error:

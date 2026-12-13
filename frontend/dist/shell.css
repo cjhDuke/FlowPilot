@@ -23,8 +23,7 @@
 .fp-work[aria-hidden=true]{position:absolute;inset:0;visibility:hidden;opacity:0;overflow:hidden;pointer-events:none}
 /* Keep the home scrollbar out of the mounted canvas's width calculation. */
 .fp-home{height:100dvh;overflow-y:auto;padding:clamp(48px,12vh,135px) max(4%,(100% - 770px)/2) 50px;font-size:15px}
-.fp-home h1{font:400 clamp(26px,4vw,50px)/1.45 Montserrat,"Microsoft YaHei UI",sans-serif;text-align:center;margin:0 0 10px;color:inherit;white-space:normal}
-.fp-home p.start-hint{font-size:15px;line-height:1.65;text-align:center;margin:0 8px 24px;color:#304866}
+.fp-home h1{font:400 clamp(26px,4vw,50px)/1.45 Montserrat,"Microsoft YaHei UI",sans-serif;text-align:center;margin:0 0 28px;color:inherit;white-space:normal}
 .fp-prompt{position:relative;isolation:isolate;padding:8px 15px 14px;border-radius:30px}
 .fp-prompt .prompt-surface{position:absolute;inset:0;z-index:-1;border-radius:inherit;--lg-glass:#f3f8ff54;--lg-blur:8px;--lg-rim-shine:.78}
 .fp-prompt textarea{display:block;background:transparent;width:100%;min-height:68px;padding:12px 9px;border:none;resize:none;font:inherit;font-size:16px;line-height:1.6;outline:none;color:inherit}
@@ -45,9 +44,6 @@
 .model-selectors{display:flex;gap:8px;align-items:center;min-width:0;flex:1}
 .model-selectors .fp-choice:first-child{max-width:148px}
 .model-selectors .fp-choice:last-child{max-width:212px}
-.task-hint{display:flex;align-items:center;justify-content:space-between;gap:10px;color:#405370;font-size:13px;line-height:1.55;margin:12px 6px 0}
-.task-hint span{overflow-wrap:anywhere}
-.task-hint button{flex:none}
 .fp-dialog.model-settings{--lg-glass:#f7fafffa}
 .fp-dialog.model-settings{--lg-dialog-width:510px}
 .model-settings form{gap:12px}
@@ -142,7 +138,6 @@
   .fp-home.chat-screen{padding-block:4px 10px}
   .chat-log{font-size:15px;margin-right:-6px;padding-right:8px}
   .chat-screen .fp-prompt{padding:4px 10px 8px;border-radius:22px}
-  .chat-screen .task-hint{margin:6px 2px 0;font-size:12px}
   .chat-header{padding-bottom:4px}
 }
 @media(max-height:540px){
@@ -158,14 +153,13 @@
   .fp-examples{gap:7px}
   .fp-home .fp-row{gap:7px;font-size:14px}
   .fp-tools{gap:6px}
-  .fp-shell [role=tablist]{--lg-tab-width:clamp(64px,20vw,84px);--lg-tab-selected:#164695;--lg-tab-selection:transparent;--lg-tab-well:#ffffffbd}
+  .fp-shell [role=tablist]{--lg-tab-width:clamp(49px,16vw,80px);--lg-tab-selected:#164695;--lg-tab-selection:transparent;--lg-tab-well:#ffffffbd}
 }
 @media(max-width:355px){.mobile-nav .fp-brand{display:none}.mobile-nav [role=tablist]{grid-column:2}}
 @media(max-width:520px){
   .fp-home{padding-top:6vh}
-  .fp-home p.start-hint{font-size:13px;margin:0 4px 16px}
   .provider-fields{grid-template-columns:1fr;gap:8px}
-  .fp-heading small,.task-hint{font-size:12px}
+  .fp-heading small{font-size:12px}
   .fp-examples{margin:12px 0 26px}
   .fp-try strong{font-size:15px}
   .fp-try small{font-size:12px}
@@ -179,4 +173,12 @@
   .model-selectors .fp-choice:last-child{width:60%;max-width:none}
   .fp-prompt .file-caption{max-width:26vw}
   .fp-prompt .task-modes{margin:6px 0;--lg-control-font:13px}
+}
+
+.history-entry{display:flex;gap:10px;align-items:center;border-bottom:1px solid #718ab832}
+.history-entry .fp-row{flex:1;min-width:0;border:0}
+.history-entry .fp-row small{margin-left:auto;flex:none}
+@media(max-width:600px){
+  .history-entry .fp-row{display:grid;grid-template-columns:auto minmax(0,1fr);gap:2px 8px}
+  .history-entry .fp-row small{grid-column:2;margin-left:0}
 }

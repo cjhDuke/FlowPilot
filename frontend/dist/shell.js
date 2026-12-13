@@ -37,7 +37,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
   const {useModels,Selectors,Settings}=createModelSettings(React,glass,Choice,request)
   const {useGuide,Guide}=createGuide(React,glass,request,upload)
   const TrialDialog = createTrialDialog(React,glass,request)
-  const pages = ['新建任务','工作台','我的项目'].map((label,i)=>({value:String(i),label,icon:icon(['new','flow','folder'][i])}))
+  const pages = ['新建任务','工作台','我的项目','对话历史'].map((label,i)=>({value:String(i),label,icon:icon(['new','flow','folder','clock'][i])}))
   const logo = h('svg',{viewBox:'0 0 40 40',fill:'currentColor','aria-hidden':true},
     h('path',{d:'M4 35V15Q4 4 15 4H37L30 12H16Q12 12 12 16V27ZM16 16H31L24 24H16Z'}))
   const compact=matchMedia('(max-width:740px)')
@@ -87,9 +87,31 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     const picker = useRef(null), sky = useRef(null)
     React.useLayoutEffect(()=>paintSky(sky.current),[])
     useEffect(()=>installPressMotion(sky.current.parentElement),[])
-    const guide=useGuide({file,mode,task,setTask,profile,refresh:nav.refresh,openProject:(id,results)=>{
-      setFile(null);setTask('');open(id,results)
+    const guide=useGuide({file,mode,task,setTask,profile,refresh:nav.refresh,openProject:(id,results,draft)=>{
+      setFile(null);setTask('');open(id,results,false,draft)
     }})
+    const [history,setHistory]=useState(null)
+    useEffect(()=>{
+      if(page!==3)return
+      let stale=false
+      setHistory(null)
+      guide.flush().then(()=>request('/conversations')).then(items=>{
+        if(!stale)setHistory(items)
+      }).catch(()=>{if(!stale)fail('无法读取对话历史。')})
+      return ()=>{stale=true}
+    },[page,guide.step])
+    async function resumeChat(id){
+      if(guide.busy||busy)return
+      wait(true)
+      try{
+        const record=await request('/conversations/'+id)
+        const files=record.project_id?await request('/projects/'+record.project_id+'/files'):[]
+        const attachment=files.find(f=>f.name===record.turns.at(-1)?.file)
+        setFile(attachment?{...attachment,projectId:record.project_id}:null)
+        setMode('online');setTask('');guide.restore(record);go(0)
+      }catch{fail('无法打开这条对话，请重试。')}
+      finally{wait(false)}
+    }
     const desk = page === 1
     const chatting=page===0 && guide.turns.length>0
     const blocked=busy || nav.managing || guide.busy
@@ -125,11 +147,11 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     },[page,nav.projects])
     const close=()=>{if(!busy){setModal('');fail('')}}
     useEffect(()=>{ window.scrollTo(0,0) },[page])
-    function open(id,results=false,confirmed=false) {
-      if(id===nav.selected&&!results){go(1);return}
-      if(unsaved.current&&!confirmed){requestSwitch({id,results});return}
+    function open(id,results=false,confirmed=false,draft=null) {
+      if(id===nav.selected&&!results&&!draft){go(1);return}
+      if(unsaved.current&&!confirmed){requestSwitch({id,results,draft});return}
       if(id!==nav.selected) nav.choose(id)
-      show({id,results,version:crypto.randomUUID()})
+      show({id,results,draft,version:crypto.randomUUID()})
       go(1)
     }
     function blank(){fail('');rename('');setModal('blank')}
@@ -177,10 +199,8 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
         h(SidebarInset,{className:'fp-inset'},
       !desk && h('main',{key:page,className:'fp-home'+(chatting?' chat-screen':'')},
         page===0 && h(React.Fragment,null,
-          chatting?h(Guide,{guide,tools:props.tools,mode,logo,newChat}):h(React.Fragment,null,
-            h('h1',null,'有什么可以帮你？'),
-            h('p',{className:'start-hint'},'直接提问，或添加 TXT、PDF 让 FlowPilot 帮你处理文档。')),
-          models.warning&&h('p',{role:'alert'},models.warning),
+          chatting?h(Guide,{guide,tools:props.tools,mode,logo,newChat}):h('h1',null,'有什么可以帮你？'),
+          (models.warning||guide.saveError)&&h('p',{role:'alert'},models.warning||guide.saveError),
           (!chatting||online)&&h('div',{className:'fp-prompt'},
             h(Glass,{className:'prompt-surface','aria-hidden':true}),
             !chatting&&h(glass.SegmentedControl,{className:'task-modes','aria-label':'任务类型',items:modes,value:mode,
@@ -196,34 +216,38 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
                 {size:'md',disabled:locked,icon:icon('clip'),title:file?.name||'TXT 或 PDF，最大 2 MiB'}),
               file&&btn('×',()=>setFile(null),{size:'sm',disabled:locked,'aria-label':'移除文件'}),
               online&&h(Selectors,{models,disabled:locked}),
+              online&&!profile.key&&btn('设置密钥',()=>models.edit(profile),{size:'sm',disabled:locked}),
               online?guide.step==='preparing'?
                 btn(null,guide.stop,{className:'prepare-task chat-stop',variant:'filled',icon:icon('stop'),'aria-label':'停止生成',title:'停止生成'}):
                 btn(null,start,{className:'prepare-task chat-send',variant:'filled',icon:icon('up'),'aria-label':'发送消息',
                   title:'发送消息（Enter），Shift + Enter 换行',disabled:blocked||guide.step==='retry'||!task.trim()}):
-                btn('预览计划',start,{className:'prepare-task',variant:'filled',disabled:blocked||!file})),
-            h('div',{className:'task-hint'},
-              online?h(React.Fragment,null,
-                h('span',null,'向 '+profile.name+' 发送消息、近期对话和文件名，正文仅在确认后按需发送。'),
-                btn(profile.key?'配置模型':'设置密钥',()=>models.edit(profile),{size:'sm',disabled:locked})):
-                h('span',null,'仅限 UTF-8 TXT 或文本型 PDF，最大 2 MiB。文件留在本机。'))),
+                btn('预览计划',start,{className:'prepare-task',variant:'filled',disabled:blocked||!file}))),
           !chatting&&h('div',{className:'fp-examples'},
             h('button',{type:'button',className:'fp-try',disabled:blocked,onClick:()=>{fail('');setTrial(true)}},
               h('span',{className:'fp-play'},icon('play')),
               h('span',null,h('strong',null,'用示例文件本地试跑'),h('small',null,'无需密钥，生成一份需求评审报告'))),
             btn('高级编辑',blank,{icon:icon('flow')}))),
-        !chatting&&h(React.Fragment,null,
+        page===3&&h(React.Fragment,null,
+          heading('对话历史',btn('新对话',()=>{newChat();setMode('online');go(0)},{icon:icon('new'),disabled:blocked})),
+          !history?h('p',null,'正在读取…'):!history.length?h('p',null,'还没有对话'):history.map(item=>
+            h('div',{key:item.id,className:'history-entry'},
+              h('button',{type:'button',className:'fp-row',disabled:blocked,onClick:()=>resumeChat(item.id)},
+                icon('clock'),h('span',null,item.title),h('small',null,new Date(item.updated).toLocaleString('zh-CN',{hour12:false}))),
+              item.project_id&&btn('打开项目',()=>open(item.project_id),{size:'sm',disabled:blocked})))),
+        page!==3&&!chatting&&h(React.Fragment,null,
         (page===2||rows.length>0)&&heading(page===2?'我的项目':'最近创建',page===2?
           btn('新建项目',blank,{size:'md',icon:icon('new'),disabled:blocked}):
           btn('全部项目',()=>go(2),{size:'md'})),
         page===2 && h(SearchField,{className:'fp-search',placeholder:'搜索项目…','aria-label':'搜索我的项目',value:query,onValueChange:search}),
         ...rows.map(p=>row(p.id,p.name,page===0?recent[p.id]:p.id===nav.selected?'当前项目':'')),
         !rows.length && page===2 && h('p',null,query?'没有匹配的项目':'还没有项目，可以先打开下方示例。'),
-        heading('看示例结果',h('small',null,'只读回放，不会运行')),
+        heading('示例回放'),
         ...['team','course','requirements','branches'].map(id=>row(id,samples[id].name,'',true)))),
       h('div',{className:'fp-work',inert:desk?undefined:'','aria-hidden':!desk},
         h(Workspace,{...props,unsaved,apiKey:profile.key,connection:connectionFor(profile),providerName:profile.name,
           openSettings:()=>models.edit(profile),DraftButton,railFolded,setRailFolded,railScroll,
           confirmReplace:apply=>askReplace(()=>apply),
+          initialPlan:destination.id===nav.selected?destination.draft:null,
           key:nav.selected+':'+(destination.id===nav.selected?destination.version:''),
           initialResults:destination.id===nav.selected&&destination.results})))),
       h(Modal,{className:'fp-dialog',open:!!replaceDraft,title:'用草稿替换当前画布？',
@@ -236,7 +260,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
         onOpenChange:v=>{if(!v)requestSwitch(null)},closeButton:false,
         footer:h(React.Fragment,null,
           btn('返回编辑',()=>{requestSwitch(null);go(1)}),
-          btn('放弃编辑并切换',()=>{open(switchTo.id,switchTo.results,true);requestSwitch(null)}))},
+          btn('放弃编辑并切换',()=>{open(switchTo.id,switchTo.results,true,switchTo.draft);requestSwitch(null)}))},
         h('p',null,'切换项目会丢失当前画布的修改。可以先返回保存，再从“我的项目”打开新任务。')),
       models.draft&&h(Settings,{models,close:()=>{models.edit(null);resume.current=false},
         onSave:chosen=>{

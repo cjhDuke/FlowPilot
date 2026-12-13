@@ -34,13 +34,13 @@ FlowPilot 采用 **本地优先（Local-First）、单机一体化** 架构，�
 
 首页无附件的普通问答不创建项目。附加文件后发送任务时，通过 `PUT /api/projects/guided/{operation}` 创建新项目，同一个操作编号可安全重试。上传文件后，本地评审使用已有协作模板，原文转报告使用读取与报告节点。新项目先保存已校验的计划，用户确认后才创建运行。
 
-`POST /api/chat` 接收消息、连接配置、可选项目 ID 和当前供应商最近六轮完整问答。浏览器只在内存保留本页对话，切换供应商或接口地址时隔离上下文。服务按项目 ID 读取文件名和 ID，不将文件正文带入聊天。高级编辑继续使用原有的 `/plan` 接口。
+`POST /api/chat` 接收消息、连接配置、可选项目 ID 和当前供应商最近六轮完整问答。通过 /api/conversations 在本地 SQLite 单独保存问答及关联项目 ID，首页和工作台共用对话历史。切换供应商或接口地址时隔离上下文。服务按项目 ID 读取文件名和 ID，不将文件正文带入聊天。高级编辑继续使用原有的 `/plan` 接口。
 
 `providers.stream_text` 读取供应商 SSE 正文增量，兼容直接返回 JSON 的服务。`planner.chat` 隔离模型回复末尾的 `<flowpilot-plan>` 草稿，共用规划器的图校验与文件归属检查。浏览器通过 `chat-stream.js` 消费 NDJSON 的 `delta`、`done` 和 `error` 事件。只有完整的 `done/draft` 才能展示可执行计划。停止生成会中止请求，保留已经显示的文本。
 
 `POST /api/providers/models` 和 `POST /api/providers/test` 使用 `connection` 对象，字段为 `protocol`、`base_url` 和 `model`。前者只查模型目录，后者发送单条简短探测消息。规划和运行可携带同一对象。未传对象的旧调用仍使用 DeepSeek。工作流中已有的 `mode: "DeepSeek"` 保持兼容，在界面显示为“在线模型”，实际调用服从本次请求。
 
-`providers.py` 负责 OpenAI 兼容 Chat Completions 与 Anthropic Messages 的协议转换。自定义地址限公网 HTTPS，不跟随重定向。密钥从当前请求头读取，与连接参数一起通过 `ModelSession` 传入规划器和工作线程，不写入流程或全局变量。新增协议需同步测试列模型、探测、结构化输出和异常处理。
+`providers.py` 负责 OpenAI 兼容 Chat Completions 与 Anthropic Messages 的协议转换。自定义地址限公网 HTTPS，不跟随重定向。密钥通过请求头中的引用在后端解析，与连接参数一起通过 `ModelSession` 传入规划器和工作线程，不写入流程或全局变量。新增协议需同步测试列模型、探测、结构化输出和异常处理。
 
 ## 3. 后端设计规范（团队开发必读）
 
@@ -66,7 +66,7 @@ FlowPilot 采用 **本地优先（Local-First）、单机一体化** 架构，�
 - **结构化交接（Agent Handoff）**：新增评审或处理 Agent 时，必须在 `agents.py` 中定义明确的 Pydantic 输出结构，禁止将原始聊天上下文无限制拼接传递。
 
 ### 3.4 安全与密钥隔离规范
-- **所有供应商的 API Key 均不落盘**：后端仅通过 `request_model_key(request)` 从当前请求的 `Authorization: Bearer <key>` 头部读取密钥，不写入 SQLite、不写入日志、不读取写死在代码里的环境变量作为静默默认密钥。
+- **本机密钥** 使用 Windows 当前账户 DPAPI 加密，密文和随机引用保存在 SQLite 的 api_keys 表。保存新密钥时通过 Authorization 发送，后续仅用引用。服务端校验协议和地址，使用供应商编号、协议和地址绑定密文。移除供应商、变更地址或清除密钥时删除原凭据。禁止明文回退。
 - **外发二次确认**：涉及将本地文档正文发送到外部大模型的执行请求，必须要求前端显式传入 `confirmed=true` 与 `allow_external=true`。
 
 ### 3.5 测试与回归规范

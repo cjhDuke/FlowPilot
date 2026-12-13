@@ -34,8 +34,8 @@ export function createGuidedTask(request, upload, file) {
     throw new TypeError("request 和 upload 必须是函数。");
   }
 
-  let project = null;
-  let uploaded = null;
+  let project = file?.projectId ? {id:file.projectId} : null;
+  let uploaded = project ? file : null;
   const operationId = randomId();
   let activeRun = null;
   let completedRun = null;
@@ -111,6 +111,8 @@ export function createGuidedTask(request, upload, file) {
       throw new Error("本地任务包含外发节点，已阻止执行。");
     }
     signal?.throwIfAborted();
+    // A resumed chat can use the existing asset, but its canvas may have been edited.
+    if (file?.projectId) return { id:currentProject.id, status:"draft", workflow, external, resumed:true };
     await request(`/projects/${currentProject.id}/workflow`, "PUT", workflow);
     return { id: currentProject.id, status: "draft", workflow, external };
   }

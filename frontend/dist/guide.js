@@ -14,6 +14,21 @@ export function createGuide(React,{Button},request,upload) {
     const session=useRef(null), lock=useRef(false)
     const controller=useRef(null)
     const [turns,setTurns]=useState([])
+    const conversation=useRef(null)
+    const [saveError,setSaveError]=useState('')
+    const writes=useRef(Promise.resolve())
+    function persist(items,projectId){
+      const id=conversation.current??=crypto.randomUUID()
+      writes.current=writes.current.then(()=>request('/conversations/'+id,'PUT',{
+        turns:items,project_id:projectId||null
+      })).then(()=>setSaveError(''),()=>setSaveError('对话保存失败，请检查本机服务。'))
+    }
+    function restore(record){
+      reset()
+      conversation.current=record.id
+      setTurns(record.turns)
+      setStep('reply')
+    }
     const updateLast=patch=>setTurns(all=>[...all.slice(0,-1),{...all.at(-1),...patch}])
     const [step,setStep]=useState('')
     const [plan,setPlan]=useState(null)
@@ -45,7 +60,10 @@ export function createGuide(React,{Button},request,upload) {
       const scope=online?JSON.stringify([chosen.id,chosen.protocol,chosen.base_url]):null
       const abort=new AbortController()
       controller.current=abort
-      setTurns(old=>[...old,{prompt,scope,model:online?chosen.model:null,file:file?.name,answer:''}])
+      const turn={prompt,scope,model:online?chosen.model:null,file:file?.name,answer:''}
+      setTurns([...turns,{...turn}])
+      let projectId=file?.projectId
+      if(online)persist([...turns,{...turn,error:'生成中断。'}],projectId)
       setTask('')
       message('');setPlan(null);setStep('preparing')
       selected.current=online?chosen:null
@@ -56,12 +74,15 @@ export function createGuide(React,{Button},request,upload) {
         const history=turns.slice(turns.findLastIndex(t=>t.scope!==scope)+1)
           .filter(t=>t.complete&&t.answer).slice(-6).flatMap(t=>[
             {role:'user',content:t.prompt},{role:'assistant',content:t.answer.slice(0,6000)}])
-        let answer=''
-        const chat=projectId=>streamChat({task:prompt,connection,key:chosen.key,projectId,history,
-          signal:abort.signal,onDelta:text=>{answer+=text;updateLast({answer})}})
+        const chat=id=>{
+          projectId=id
+          return streamChat({task:prompt,connection,key:chosen.key,projectId,history,
+            signal:abort.signal,onDelta:text=>{turn.answer+=text;updateLast({answer:turn.answer})}})
+        }
         const next=await session.current.prepare({mode,task,connection,key:chosen.key,chat:online?chat:null,signal:abort.signal})
         abort.signal.throwIfAborted()
         updateLast({complete:true})
+        if(online)persist([...turns,{...turn,complete:true}],projectId)
         if(next.status==='draft'){
           setPlan(next)
           setStep('confirm')
@@ -70,7 +91,9 @@ export function createGuide(React,{Button},request,upload) {
           setStep('reply')
         }
       }catch(error){
-        updateLast({error:abort.signal.aborted?'已停止生成。':error.message})
+        const reason=abort.signal.aborted?'已停止生成。':error.message
+        updateLast({error:reason})
+        if(online)persist([...turns,{...turn,error:reason}],projectId)
         selected.current=null
         setStep('feedback')
       }finally{lock.current=false;controller.current=null}
@@ -101,7 +124,7 @@ export function createGuide(React,{Button},request,upload) {
     async function enter(results){
       try{
         await refresh()
-        openProject(plan.id,results)
+        openProject(plan.id,results,plan.resumed&&!results?{status:'draft',workflow:plan.workflow}:null)
         reset()
       }catch{
         message('暂时无法打开项目，已保存的任务可在“我的项目”中查看。')
@@ -109,6 +132,7 @@ export function createGuide(React,{Button},request,upload) {
       }
     }
     function reset(){
+      conversation.current=null
       session.current=null
       setTurns([])
       setPlan(null)
@@ -127,7 +151,7 @@ export function createGuide(React,{Button},request,upload) {
       }else{setTurns([]);setStep('');setPlan(null);message('')}
       refresh().catch(()=>{})
     }
-    return {step,turns,plan,notice,progress,prepare,run,enter,close,reset,profile:selected.current,
+    return {step,turns,plan,notice,progress,prepare,run,enter,close,reset,restore,saveError,flush:()=>writes.current,profile:selected.current,
       busy:step==='preparing'||step==='running',stop:()=>controller.current?.abort()}
   }
 

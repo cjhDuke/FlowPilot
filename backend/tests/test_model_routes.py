@@ -1,4 +1,5 @@
 import json
+import sys
 from uuid import uuid4
 
 import httpx
@@ -12,6 +13,29 @@ from test_milestone import service, upload
 
 AUTH = {"Authorization": "Bearer ephemeral-test-key"}
 CONFIG = {"protocol": "anthropic", "base_url": "https://gateway.example.com/v1", "model": "test-model"}
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows DPAPI")
+def test_saved_key_survives_restart_is_bound_and_can_be_cleared(service, monkeypatch):
+    client, _, db = service
+    profile = dict(CONFIG, id="gateway", name="Gateway", models=[], custom=True)
+    settings = {"activeId": "gateway", "profiles": [profile]}
+    path = "/api/settings/models"
+    assert client.put(path, json=settings, headers=AUTH).status_code == 204
+    assert b"ephemeral-test-key" not in db.read_bytes()
+    seen = []
+    monkeypatch.setattr(providers, "list_models", lambda cfg, key: seen.append(key) or ["test-model"])
+    with TestClient(create_app(db)) as second:
+        keys = second.get("/api/settings/keys")
+        assert "ephemeral-test-key" not in keys.text
+        headers = {"Authorization": "Bearer " + keys.json()["gateway"]["token"]}
+        def probe(cfg):
+            return second.post("/api/providers/models", json={"connection": cfg}, headers=headers)
+        assert probe(dict(CONFIG, base_url="https://other.example.com")).status_code == 401
+        assert probe(CONFIG).status_code == 200
+        assert second.put(path + "?clear_key=true", json=settings).status_code == 204
+        assert probe(CONFIG).status_code == 401
+    assert seen == ["ephemeral-test-key"]
 
 
 def test_model_settings_survive_restart_without_credentials(service):

@@ -421,7 +421,7 @@ async function check() {
     let planned=false
     await p.route(/\/api\/(chat|projects\/[^/]+\/plan)$/,async route=>{
       const chat=route.request().url().endsWith('/chat')
-      planned=route.request().headers().authorization==='Bearer local-test' &&
+      planned=route.request().headers().authorization?.startsWith('Bearer fpkey_') &&
         route.request().postDataJSON().connection.model==='deepseek-flash'
       const fileUrl=chat?new URL('/api/projects/'+route.request().postDataJSON().project_id+'/files',url).href:
         route.request().url().replace(/plan$/,'files')
