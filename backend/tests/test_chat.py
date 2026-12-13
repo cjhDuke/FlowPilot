@@ -153,6 +153,62 @@ def test_invalid_or_foreign_file_chat_plan_fails_safely(service, monkeypatch, ca
     assert client.get(path + "/runs").json() == []
 
 
+@pytest.mark.parametrize("wrapper", ["wrapped", "direct", "fenced", "unclosed", "closing_tag"])
+def test_chat_accepts_supported_workflow_json_forms(service, monkeypatch, wrapper):
+    client, path, _ = service
+    asset = upload(client, path, "需求样例.txt")
+    flow = fixture_flow()
+    flow["nodes"][0]["params"]["file_id"] = asset
+    payload = json.dumps({"status": "draft", "workflow": flow}, ensure_ascii=False)
+    if wrapper == "direct":
+        payload = json.dumps(flow, ensure_ascii=False)
+    elif wrapper == "fenced":
+        payload = "```json\n" + payload + "\n```"
+    elif wrapper == "closing_tag":
+        payload += "</flowpilot-plan>"
+    elif wrapper == "unclosed":
+        payload = "```json\n" + payload
+
+    async def stream(*args, **kwargs):
+        yield "计划：<flowpilot-plan>" + payload
+
+    monkeypatch.setattr(providers, "stream_text", stream, raising=False)
+    response = client.post("/api/chat", headers=AUTH,
+                           json=chat_body("处理需求文件", project_id=path.rsplit("/", 1)[-1]))
+    parsed = events(response)
+    assert response.status_code == 200
+    assert parsed[-1]["type"] == "done" and parsed[-1]["status"] == "draft"
+    assert parsed[-1]["workflow"]["nodes"][0]["params"]["file_id"] == asset
+
+
+@pytest.mark.parametrize("case,category", [
+    ("bad_json", "格式"), ("bad_params", "参数"), ("bad_edges", "连线"), ("foreign", "文件"),
+])
+def test_plan_errors_are_categorized_and_sanitized(service, monkeypatch, case, category):
+    client, path, _ = service
+    asset = upload(client, path, "需求样例.txt")
+    flow = fixture_flow()
+    flow["nodes"][0]["params"]["file_id"] = "foreign-id" if case == "foreign" else asset
+    if case == "bad_params":
+        flow["nodes"][1]["params"] = {"title": ""}
+    if case == "bad_edges":
+        flow["edges"] = []
+    payload = "{MODEL_SECRET" if case == "bad_json" else json.dumps(
+        {"status": "draft", "workflow": flow}, ensure_ascii=False
+    )
+
+    if case == "bad_json":
+        with pytest.raises(planner.PlanError, match=category) as captured:
+            planner._decode_plan(payload)
+    else:
+        workflow_reply = planner.Draft.model_validate({"status": "draft", "workflow": flow})
+        with pytest.raises(planner.PlanError, match=category) as captured:
+            planner.validate_reply(workflow_reply, [{"id": asset}])
+    assert "尚未运行" in str(captured.value)
+    assert "MODEL_SECRET" not in str(captured.value)
+    assert client.get(path + "/runs").json() == []
+
+
 @pytest.mark.parametrize("case", ["missing_auth", "bad_history"])
 def test_chat_rejects_missing_auth_and_invalid_history(service, case):
     client, _, _ = service
@@ -177,3 +233,22 @@ def test_chat_upstream_http_error_is_sanitized_in_stream(service, monkeypatch):
     assert parsed[-1]["type"] == "error" and "HTTP 503" in parsed[-1]["message"]
     assert "secret-host" not in reply.text and "upstream body" not in reply.text
     assert "chat-test-key" not in reply.text
+
+
+@pytest.mark.parametrize("prompt", ["整理这份文档告诉我这份文档讲了什么", "按章节总结这份文档"])
+def test_simple_summary_uses_bound_file_without_remote_planning(service, monkeypatch, prompt):
+    client, path, _ = service
+    asset = client.post(path + "/files", params={"name": "优化建议.md"}, content=b"# Test").json()["id"]
+    monkeypatch.setattr(providers, "stream_text", lambda *args: pytest.fail("unexpected remote call"))
+    body = chat_body(prompt, project_id=path.rsplit("/", 1)[-1])
+    draft = events(client.post("/api/chat", headers=AUTH, json=body))[-1]
+    assert draft["status"] == "draft" and draft["local"]
+    nodes = draft["workflow"]["nodes"]
+    assert [n["tool"] for n in nodes] == ["read", "summarize", "report"]
+    assert nodes[0]["params"]["file_id"] == asset
+    assert client.get(path + "/runs").json() == []
+    body.update(task="总结这份文档并比较其他文件", local_only=True)
+    assert events(client.post("/api/chat", headers=AUTH, json=body))[-1]["needs_context"]
+    upload(client, path, "需求样例.txt")
+    body.update(task=prompt)
+    assert events(client.post("/api/chat", headers=AUTH, json=body))[-1]["needs_context"]

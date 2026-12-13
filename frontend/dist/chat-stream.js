@@ -15,7 +15,7 @@ async function readError(response) {
   }
 }
 
-export async function streamChat({ task, connection, key, projectId, history = [], signal, onDelta }) {
+export async function streamChat({ task, connection, key, projectId, localOnly = false, history = [], signal, onDelta }) {
   let response;
   try {
     response = await fetch('/api/chat', {
@@ -27,6 +27,7 @@ export async function streamChat({ task, connection, key, projectId, history = [
       },
       body: JSON.stringify({
         task,
+        ...(localOnly ? {local_only:true} : {}),
         connection,
         project_id: projectId ?? null,
         history: history.map(({ role, content }) => ({ role, content })),

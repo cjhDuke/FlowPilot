@@ -95,7 +95,7 @@ export function createGuidedTask(request, upload, file) {
     } else {
       if (file) await ensureFile();
       signal?.throwIfAborted();
-      result = chat ? await chat(currentProject.id) : await request(`/projects/${currentProject.id}/plan`, "POST", {
+      result = chat ? await chat(currentProject.id, uploaded) : await request(`/projects/${currentProject.id}/plan`, "POST", {
         task: task.trim(), connection: validateConnection(connection),
       }, key);
       if (result?.status !== "draft") return { id: currentProject.id, ...result };
@@ -111,10 +111,11 @@ export function createGuidedTask(request, upload, file) {
       throw new Error("本地任务包含外发节点，已阻止执行。");
     }
     signal?.throwIfAborted();
+    const local = !!result?.local;
     // A resumed chat can use the existing asset, but its canvas may have been edited.
-    if (file?.projectId) return { id:currentProject.id, status:"draft", workflow, external, resumed:true };
+    if (file?.projectId || result?.resumed) return { id:currentProject.id, status:"draft", workflow, external, local, resumed:true };
     await request(`/projects/${currentProject.id}/workflow`, "PUT", workflow);
-    return { id: currentProject.id, status: "draft", workflow, external };
+    return { id: currentProject.id, status: "draft", workflow, external, local };
   }
 
   async function run(plan, { connection, key, onStart, onProgress, retry = false } = {}) {

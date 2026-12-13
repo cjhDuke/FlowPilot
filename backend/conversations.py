@@ -3,6 +3,7 @@
 import json
 from time import time_ns
 
+from engine import Workflow
 from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, ConfigDict
 
@@ -17,6 +18,8 @@ class Turn(BaseModel):
     file: str | None = None
     error: str | None = None
     complete: bool | None = None
+    workflow: Workflow | None = None
+    asset_id: str | None = None
 
 
 class ConversationUpdate(BaseModel):
@@ -53,7 +56,10 @@ def register(app, connect):
 
     @router.put("/{conversation_id}", status_code=204)
     def save_conversation(conversation_id: str, body: ConversationUpdate):
-        turns = [turn.model_dump() for turn in body.turns]
+        turns = []
+        for turn in body.turns:
+            absent = {key for key in ("asset_id", "workflow") if getattr(turn, key) is None}
+            turns.append(turn.model_dump(exclude=absent))
         title = turns[0]["prompt"] if turns else ""
         updated = time_ns() // 1_000_000
         with connect() as conn:

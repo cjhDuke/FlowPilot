@@ -1,3 +1,4 @@
+import {chatContext,confirmsPlan} from './chat-context.js'
 import {createGuidedTask} from './guided-task.js'
 import {connectionFor} from './model-profiles.js'
 import {streamChat} from './chat-stream.js'
@@ -38,11 +39,17 @@ export function createGuide(React,{Button},request,upload) {
     const [progress,progressTo]=useState(null)
     const selected=useRef(null)
     useEffect(()=>{session.current=null},[file])
-    async function prepare(chosen=profile) {
+    async function prepare(chosen=profile,share=false) {
       if(lock.current)return
       lock.current=true
       const online=mode==='online'
-      const prompt=online?task.trim():modes.find(item=>item.value===mode).label
+      const prompt=share?'继续':online?task.trim():modes.find(item=>item.value===mode).label
+      if(online && step==='confirm' && confirmsPlan(prompt) && !share &&
+          ['id','protocol','base_url','model','key'].every(k=>chosen[k]===selected.current?.[k])){
+        lock.current=false
+        setTask('')
+        return run()
+      }
       const scope=online?JSON.stringify([chosen.id,chosen.protocol,chosen.base_url]):null
       const abort=new AbortController()
       controller.current=abort
@@ -56,20 +63,33 @@ export function createGuide(React,{Button},request,upload) {
       try{
         session.current??=createGuidedTask(request,upload,file)
         const connection=connectionFor(chosen)
-        // Never forward a previous provider's conversation to a different endpoint.
-        const history=turns.slice(turns.findLastIndex(t=>t.scope!==scope)+1)
-          .filter(t=>t.complete&&t.answer).slice(-6).flatMap(t=>[
-            {role:'user',content:t.prompt},{role:'assistant',content:t.answer.slice(0,6000)}])
-        const chat=id=>{
+        const chat=async (id,asset)=>{
           projectId=id
-          return streamChat({task:prompt,connection,key:chosen.key,projectId,history,
-            signal:abort.signal,onDelta:text=>{turn.answer+=text;updateLast({answer:turn.answer})}})
+          turn.asset_id=asset?.id
+          const context=chatContext(turns,prompt,scope,asset,share)
+          const onDelta=text=>{turn.answer+=text;updateLast({answer:turn.answer})}
+          if(context.workflow){
+            await request('/validate','POST',context.workflow)
+            onDelta('已找回上次的计划。请确认本次使用的模型和步骤。')
+            return {status:'draft',workflow:context.workflow,resumed:true,local:true}
+          }
+          const result=await streamChat({...context,connection,key:chosen.key,projectId,
+            signal:abort.signal,onDelta})
+          if(result.needs_context){
+            onDelta('供应商已切换。要将此前最多 6 轮对话发送给 '+chosen.name+'（'+chosen.base_url+'）并继续吗？')
+          }
+          return result
         }
-        const next=await session.current.prepare({mode,task,connection,key:chosen.key,chat:online?chat:null,signal:abort.signal})
+        const next=await session.current.prepare({mode,task:online?prompt:task,connection,key:chosen.key,chat:online?chat:null,signal:abort.signal})
         abort.signal.throwIfAborted()
-        updateLast({complete:true})
-        if(online)persist([...turns,{...turn,complete:true}],projectId)
-        if(next.status==='draft'){
+        turn.complete=true
+        if(next.local || next.needs_context)turn.model=null
+        if(online && next.status==='draft')turn.workflow=next.workflow
+        updateLast({...turn})
+        if(online)persist([...turns,turn],projectId)
+        if(next.needs_context){
+          setStep('share')
+        }else if(next.status==='draft'){
           setPlan(next)
           setStep('confirm')
         }else{
@@ -78,7 +98,7 @@ export function createGuide(React,{Button},request,upload) {
         }
       }catch(error){
         const reason=abort.signal.aborted?'已停止生成。':error.message
-        updateLast({error:reason})
+        updateLast({...turn,error:reason})
         message(reason)
         if(online)persist([...turns,{...turn,error:reason}],projectId)
         selected.current=null
@@ -143,7 +163,7 @@ export function createGuide(React,{Button},request,upload) {
       }else{setTurns([]);setStep('');setPlan(null);message('')}
       refresh().catch(()=>{})
     }
-    return {step,turns,plan,retry,notice:outcome||notice,progress,prepare,run,enter,close,reset,restore,saveError,flush:()=>writes.current,profile:selected.current,
+    return {step,turns,plan,share:()=>prepare(selected.current,true),retry,notice:outcome||notice,progress,prepare,run,enter,close,reset,restore,saveError,flush:()=>writes.current,profile:selected.current,
       busy:step==='preparing'||step==='running',stop:()=>controller.current?.abort()}
   }
 
@@ -162,6 +182,7 @@ export function createGuide(React,{Button},request,upload) {
     },[turns,step,progress,notice])
     const planCard=step==='confirm'&&h('section',{className:'trial-plan chat-plan','aria-label':'任务计划'},
       h('strong',null,'确认任务计划'),
+      mode==='online'&&h('p',null,'发送“继续”或点击“确认并运行”即可执行。'),
       h('p',null,labels.includes('生成报告')?'完成后可预览并下载 Markdown 报告。':'完成后可在结果页查看各步骤的输出。'),
       h('ol',null,labels.map((label,i)=>h('li',{key:i},label))),
       h('p',{className:'trial-note'},plan.external?
@@ -186,6 +207,7 @@ export function createGuide(React,{Button},request,upload) {
             turn===last&&h(React.Fragment,null,
               status&&h('div',{role:'status',className:'chat-wait'},status),
               planCard,
+              step==='share'&&h('div',{className:'chat-actions'},button('取消',g.close),button('发送上文并继续',g.share,true)),
               notice&&h('p',{role:'status'},notice),
               actions&&h('div',{className:'chat-actions'},
                 button(step==='confirm'?'返回修改':mode==='online'?'重新编辑':'返回首页',g.close),

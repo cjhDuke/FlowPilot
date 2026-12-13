@@ -112,7 +112,8 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
       try{
         const record=await request('/conversations/'+id)
         const files=record.project_id?await request('/projects/'+record.project_id+'/files'):[]
-        const attachment=files.find(f=>f.name===record.turns.at(-1)?.file)
+        const last=record.turns.at(-1)
+        const attachment=files.find(f=>last?.asset_id?f.id===last.asset_id:f.name===last?.file)
         setFile(attachment?{...attachment,projectId:record.project_id}:null)
         setMode('online');setTask('');guide.restore(record);go(0)
       }catch{fail('无法打开这条对话，请重试。')}
@@ -121,7 +122,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     const desk = page === 1
     const chatting=page===0 && guide.turns.length>0
     const blocked=busy || nav.managing || guide.busy
-    const locked=blocked || !!guide.plan
+    const locked=blocked || !!guide.plan || guide.step==='share'
     const input=useRef(null)
     React.useLayoutEffect(()=>{
       if(input.current){

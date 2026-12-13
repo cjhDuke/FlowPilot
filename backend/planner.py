@@ -8,6 +8,44 @@ from engine import Contract, TOOLS, Workflow, compile_graph
 import providers
 
 
+class PlanError(ValueError):
+    """A safe, user-facing planning error; the plan has not been run."""
+
+
+def _plan_error(kind):
+    messages = {
+        "format": "计划格式无法识别，尚未运行。请重试。",
+        "parameter": "计划参数未通过校验，尚未运行。发送“继续”可重新规划。",
+        "edge": "计划连线未通过校验，尚未运行。发送“继续”可重新规划。",
+        "file": "计划引用了当前项目不可用的文件，尚未运行。请重新选择文件。",
+    }
+    return PlanError(messages[kind])
+
+
+def _decode_plan(content):
+    if not isinstance(content, str):
+        raise _plan_error("format")
+    source = content.strip().removesuffix("</flowpilot-plan>").rstrip()
+    if source.startswith("```"):
+        source = source[3:]
+        if source[:4].lower() == "json":
+            source = source[4:]
+        source = source.lstrip("\r\n \t")
+        if source.endswith("```"):
+            source = source[:-3].rstrip()
+    try:
+        raw = json.loads(source)
+    except (json.JSONDecodeError, TypeError):
+        raise _plan_error("format") from None
+    if isinstance(raw, dict) and "workflow" not in raw and {"nodes", "edges"} <= raw.keys():
+        raw = {"status": "draft", "workflow": raw}
+    try:
+        return Draft.model_validate(raw)
+    except ValidationError as error:
+        locations = {str(part) for item in error.errors() for part in item.get("loc", ())}
+        raise _plan_error("parameter" if locations & {"params", "nodes", "version", "status"} else "edge") from None
+
+
 class Draft(Contract):
     status: Literal["draft"]
     workflow: Workflow
@@ -25,7 +63,7 @@ read 读取全文；section 只在原文前添加小节标题；join 按入边�
 需求分析报告链路：read → extract（原文及开发任务）→ prioritize（规则排序）→ aggregate（转为文本，level 填全部/高/中/低）→ report。仅提取或排序可在相应节点结束。
 明确要求多智能体协作评审需求或同时要求风险与验收时，read → extract，然后 extract 分别连接 risk 和 acceptance，这两个节点再分别连接 review，最后 review → report。risk 与 acceptance 的 params 都填 {"mode":"DeepSeek"}。明确要求本地规则时，用 identify 从编号需求提取任务代替 extract，两个 mode 均为“本地”。review 只能合并基于同一清单的两种评审结果。普通开发计划不追加评审。
 按章节提取知识点或做学习提纲时用 read → summarize → report。只要求原文时不要使用语义工具。不能发邮件、联网搜索或运行脚本。
-任务可完成时草稿格式为 {"status":"draft","workflow":{"version":1,"nodes":[...],"edges":[...]}}。
+任务可完成时草稿格式为 {"status":"draft","workflow":{"version":1,"nodes":[{"id":"read1","tool":"read","params":{"file_id":"原样文件ID"}},{"id":"summary1","tool":"summarize","params":{}},{"id":"report1","tool":"report","params":{"title":"摘要"}}],"edges":[{"source":"read1","target":"summary1"},{"source":"summary1","target":"report1"}]}}。这是单文档摘要计划范例；只有用户要求生成报告时才添加 report。
 节点使用 id、tool、params，不需要坐标；边使用 source、target。参数均为字符串，
 file_id 必须原样复制可用文件的 id。满足各工具输入数量和类型，形成无环图。
 未指定报告标题时可以根据任务取名。先用用户所给文件名、类型或文档用途匹配项目文件元数据；仅有一个相符文件就绑定其 ID。"""
@@ -42,19 +80,24 @@ def generate(api_key, task, files):
     result = chat_completion(api_key, messages, 3000, response_format={"type": "json_object"})
     try:
         reply = REPLY.validate_json(result["choices"][0]["message"]["content"])
-    except (KeyError, IndexError, TypeError, ValidationError) as error:
-        raise ValueError("模型没有返回符合约定的草稿或澄清信息") from error
+    except (KeyError, IndexError, TypeError, ValidationError):
+        raise _plan_error("format") from None
     return validate_reply(reply, files)
 
 
 def validate_reply(reply, files):
     if isinstance(reply, Draft):
-        order, parents = compile_graph(reply.workflow)
+        try:
+            order, parents = compile_graph(reply.workflow)
+        except ValueError as error:
+            message = str(error)
+            kind = "edge" if any(word in message for word in ("节点不存在", "连线", "上游", "环路", "类型不匹配", "评审和验收")) else "parameter"
+            raise _plan_error(kind) from None
         available = {item["id"] for item in files}
         depths, rows = {}, {}
         for node in order:
             if node.tool == "read" and node.params["file_id"] not in available:
-                raise ValueError(f"{node.id}：引用了当前项目中不存在的文件")
+                raise _plan_error("file")
             depth = max((depths[parent] for parent in parents[node.id]), default=-1) + 1
             depths[node.id] = depth
             node.x, node.y = depth * 232, rows.get(depth, 0) * 156
@@ -72,7 +115,7 @@ async def chat(session, task, history, files):
     instructions = CHAT
     if files:
         instructions += "\n" + TOOLS_GUIDE + f"""
-只有用户明确要求处理文件且信息足够时，先用一句话说明计划，再另起一行写 {PLAN_MARKER}
+继续处理时结合完整对话历史理解目标与已澄清信息。只有用户明确要求处理文件且信息足够时，先用一句话说明计划，再另起一行写 {PLAN_MARKER}
 紧跟上述草稿 JSON 对象，不要代码围栏或其他结尾。运行必须由用户另行确认。
 一般问答、澄清或无法执行时，只输出自然语言，不要标记或 JSON。"""
         task = json.dumps({"task": task, "files": files, "tools": TOOLS}, ensure_ascii=False)
@@ -101,7 +144,7 @@ async def chat(session, task, history, files):
     if draft is not None:
         if not files:
             raise ValueError("没有可用文件")
-        reply = validate_reply(Draft.model_validate_json("".join(draft)), files)
+        reply = validate_reply(_decode_plan("".join(draft)), files)
         yield {"type": "done", "status": "draft", "workflow": reply.workflow.model_dump()}
     else:
         if pending:

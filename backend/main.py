@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import sqlite3
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
@@ -60,6 +61,25 @@ class PlanRequest(Contract):
     task: str = Field(min_length=1, max_length=2000, pattern=r"\S")
 
 
+def summary_draft(task, assets):
+    """Only resolve an unambiguous single-document summary, never compound requests."""
+    if len(assets) != 1:
+        return None
+    text = re.sub(r"[\s，,。！？!?]", "", task)
+    document = r"(?:这|该)?(?:份|篇|个)?(?:文档|文件|文章|材料|资料)"
+    request = (rf"(?:请|麻烦)?(?:帮我)?(?:按章(?:节)?)?"
+               rf"(?:(?:总结|概括|梳理|整理总结)(?:一下)?{document}(?:的)?(?:主要内容|内容|要点)?"
+               rf"|(?:整理(?:一下)?{document})?(?:告诉我)?{document}(?:主要)?(?:讲|说|写)了?(?:些)?什么(?:内容)?)")
+    if not re.fullmatch(request, text):
+        return None
+    workflow = Workflow(nodes=[
+        {"id": "source", "tool": "read", "params": {"file_id": assets[0]["id"]}},
+        {"id": "notes", "tool": "summarize"},
+        {"id": "result", "tool": "report", "params": {"title": "文档内容摘要"}},
+    ], edges=[{"source": "source", "target": "notes"}, {"source": "notes", "target": "result"}])
+    return planner.validate_reply(planner.Draft(status="draft", workflow=workflow), assets)
+
+
 class ChatMessage(Contract):
     role: Literal["user", "assistant"]
     content: str = Field(min_length=1, max_length=6000)
@@ -68,6 +88,7 @@ class ChatMessage(Contract):
 class ChatRequest(PlanRequest):
     connection: providers.Connection
     project_id: str | None = None
+    local_only: bool = False
     history: list[ChatMessage] = Field(default_factory=list, max_length=12)
 
 
@@ -427,13 +448,23 @@ def create_app(database):
 
         async def events():
             try:
+                draft = summary_draft(body.task, assets)
+                if draft:
+                    yield json.dumps({"type": "delta", "text": "我会读取这份文档，按章节提炼要点，再生成摘要报告。"}, ensure_ascii=False) + "\n"
+                    yield json.dumps({"type": "done", **draft.model_dump(), "local": True}, ensure_ascii=False) + "\n"
+                    return
+                if body.local_only:
+                    yield json.dumps({"type": "done", "status": "reply", "needs_context": True}) + "\n"
+                    return
                 async for event in planner.chat(session, body.task, history, assets):
                     yield json.dumps(event, ensure_ascii=False) + "\n"
                 return
             except (httpx.HTTPError, providers.ProviderError) as error:
                 message = provider_error(error)
+            except planner.PlanError as error:
+                message = str(error)
             except ValueError:
-                message = "计划未通过校验，尚未运行。请调整要求后重试。"
+                message = "计划结构不完整，尚未运行。发送“继续”可重新规划。"
             yield json.dumps({"type": "error", "message": message}, ensure_ascii=False) + "\n"
 
         return StreamingResponse(events(), media_type="application/x-ndjson", headers={"Cache-Control": "no-store"})
