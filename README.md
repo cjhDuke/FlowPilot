@@ -6,17 +6,17 @@ FlowPilot 是一款采用 **本地优先（Local-First）** 架构的可视化�
 
 ## S0 项目任务预览
 
-进度见[长期开发总计划](docs/FlowPilot-长期开发总计划.md)，复现结果见[S0 验收记录](docs/preview/s0/README.md)。日常双击 FlowPilot.exe 仍进入文档工作流。新建任务、检查结果和接受变更均为演示，刷新即复位。
+进度见[长期开发总计划](docs/FlowPilot-长期开发总计划.md)，复现结果见[S0 验收记录](docs/preview/s0/README.md)。双击 FlowPilot.exe 默认进入新版项目任务首页。右上角的 **文档工作流** 可打开原工作台和个人历史。新建任务、检查结果和接受变更均为演示，刷新即复位。
 
-在 Windows 上准备 Python 3.12、Node.js 22 或更新版本、Edge 和 WebView2。已初始化环境的电脑只需关闭正在运行的 FlowPilot，再从仓库根目录运行最后一行。
+在 Windows 上准备 Python 3.12、Node.js 22 或更新版本、Edge 和 WebView2。首次构建请关闭正在运行的 FlowPilot，在仓库根目录执行以下命令。
 
 ```powershell
 .\scripts\setup.ps1 -Baseline
 npm ci
-.\scripts\preview.ps1
+.\scripts\build.ps1
 ```
 
-脚本从 `frontend/workbench/` 构建页面，启动器不存在时先编译。预览会话使用独立的 `data/preview/` 数据库与浏览器资料。从右上角进入文档工作流时仍使用该副本。需要查看自己的历史时，请退出预览后按平常方式启动。
+构建脚本会先从 `frontend/workbench/` 生成页面，再编译启动器。若需隔离演示，关闭原窗口并运行 `.\scripts\preview.ps1`。该会话使用独立的 `data/preview/` 数据库与浏览器资料。从右上角进入文档工作流时仍使用该副本。需要查看自己的历史时，请退出预览后按平常方式启动。
 
 开发时运行 `npm run build` 和 `.\scripts\dev.ps1`，在浏览器打开 [任务首页](http://127.0.0.1:8000/workbench/)。浏览器模式沿用所启动服务的数据目录，可在启动前用 `FLOWPILOT_DB` 指定副本。不要清空 `frontend/dist`，只从源码更新其中的 `workbench/`。
 
@@ -78,11 +78,14 @@ FlowPilot/
 
 **方式 B：Windows 桌面端模式（High-DPI 高清 + 品牌图标）**
 ```powershell
+npm ci
 .\scripts\build.ps1
 ```
 编译生成本机根目录的 `FlowPilot.exe`（已被 `.gitignore` 忽略，不提交到远程），直接双击即可启动独立桌面工作台。
 
 ### 4. 用自己的文档完成第一项任务
+
+桌面端请先点击右上角 **文档工作流**。浏览器可直接打开根页面。
 
 在首页直接提问，或添加文档（单个不超过 20 MiB）并发送任务。离线任务点击 **预览计划**。确认后执行，报告会自动打开，点击 **下载报告** 保存 Markdown。只有需要调整步骤时才进入 **编辑工作流**。
 

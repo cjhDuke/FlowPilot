@@ -5,9 +5,12 @@ try {
     if (Get-Process FlowPilot -ErrorAction SilentlyContinue) { throw 'Close FlowPilot before opening the preview.' }
     if (-not (Test-Path .venv/Scripts/python.exe)) { throw 'Run scripts/setup.ps1 first.' }
     if (-not (Test-Path node_modules/esbuild)) { throw 'Run npm ci first.' }
-    if (-not (Test-Path FlowPilot.exe)) { & ./scripts/build.ps1 }
-    node scripts/build-workbench.mjs
-    if ($LASTEXITCODE) { throw 'Preview build failed.' }
+    if (-not (Test-Path FlowPilot.exe)) {
+        & ./scripts/build.ps1
+    } else {
+        node scripts/build-workbench.mjs
+        if ($LASTEXITCODE) { throw 'Preview build failed.' }
+    }
     $info = New-Object Diagnostics.ProcessStartInfo
     $info.FileName = Join-Path $root 'FlowPilot.exe'
     $info.WorkingDirectory = $root

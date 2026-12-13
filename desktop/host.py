@@ -12,7 +12,7 @@ from main import ROOT, app_factory
 
 
 def startup_path():
-    if os.environ.get("FLOWPILOT_PREVIEW") == "1":
+    if os.environ.get("FLOWPILOT_PREVIEW") != "0":
         preview = ROOT / "frontend" / "dist" / "workbench"
         if all((preview / name).is_file() for name in ("index.html", "app.js", "style.css")):
             return "/workbench/"

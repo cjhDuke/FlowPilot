@@ -14,17 +14,19 @@ def test_product_and_api_versions(tmp_path):
     assert create_app(tmp_path / "api.db").version == "0.4"
 
 
-def test_desktop_preview_requires_opt_in_and_complete_build(monkeypatch, tmp_path):
+def test_desktop_defaults_to_workbench_with_legacy_fallback(monkeypatch, tmp_path):
     spec = importlib.util.spec_from_file_location("desktop_host", ROOT / "desktop/host.py")
     host = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(host)
     monkeypatch.setattr(host, "ROOT", tmp_path)
     path = tmp_path / "frontend/dist/workbench"
     path.mkdir(parents=True)
-    monkeypatch.setenv("FLOWPILOT_PREVIEW", "1")
+    monkeypatch.delenv("FLOWPILOT_PREVIEW", raising=False)
     for name in ["index.html", "style.css", "app.js"]:
         assert host.startup_path() == "/"
         (path / name).touch()
     assert host.startup_path() == "/workbench/"
-    monkeypatch.delenv("FLOWPILOT_PREVIEW")
+    monkeypatch.setenv("FLOWPILOT_PREVIEW", "0")
     assert host.startup_path() == "/"
+    monkeypatch.setenv("FLOWPILOT_PREVIEW", "1")
+    assert host.startup_path() == "/workbench/"

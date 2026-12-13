@@ -28,7 +28,7 @@ $info.RedirectStandardInput = $true
 $info.RedirectStandardOutput = $true
 $info.RedirectStandardError = $true
 $info.EnvironmentVariables['FLOWPILOT_DB'] = Join-Path $root 'isolated.sqlite3'
-$info.EnvironmentVariables.Remove('FLOWPILOT_PREVIEW')
+$info.EnvironmentVariables['FLOWPILOT_PREVIEW'] = '0'
 $process = [Diagnostics.Process]::Start($info)
 try {
     $line = $process.StandardOutput.ReadLineAsync()

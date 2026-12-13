@@ -8,6 +8,9 @@ async function check(port) {
     const context = browser.contexts()[0]
     const page = context.pages()[0] || await context.waitForEvent('page', {timeout:15000})
     page.setDefaultTimeout(15000)
+    await page.waitForURL(/^http:\/\/127\.0\.0\.1:\d+\/workbench\/$/)
+    await page.getByRole('heading', {name:'项目任务', exact:true}).waitFor()
+    await page.getByRole('link', {name:/文档工作流/}).click()
     await page.waitForURL(/^http:\/\/127\.0\.0\.1:\d+\/$/)
     await page.locator('.fp-prompt textarea').waitFor()
     await page.locator('.main-nav').getByText('我的项目',{exact:true}).click()
