@@ -20,6 +20,8 @@ release/
 Thumbs.db
 .vscode/
 .idea/
+/FlowPilot.exe
 desktop/FlowPilot.exe
 desktop/DownloadCheck.exe
+desktop/packages/
 *.tmp

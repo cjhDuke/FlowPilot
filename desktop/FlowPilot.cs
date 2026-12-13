@@ -13,7 +13,7 @@ using Microsoft.Web.WebView2.WinForms;
 
 static class Program
 {
-    internal static readonly string Root = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, ".."));
+    internal static readonly string Root = AppDomain.CurrentDomain.BaseDirectory;
     internal static readonly string Lib = Path.Combine(Root, "desktop", "lib");
 
     [DllImport("user32.dll")]
