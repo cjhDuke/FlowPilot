@@ -3,6 +3,8 @@ $version = '1.0.2903.40'
 $cache = Join-Path $PSScriptRoot 'packages'
 $lib = Join-Path $PSScriptRoot 'lib'
 $project = Split-Path $PSScriptRoot -Parent
+$source = Join-Path $PSScriptRoot 'FlowPilot.cs'
+$output = Join-Path $project 'FlowPilot.exe'
 $requiredDlls = @(
     (Join-Path $lib 'Microsoft.Web.WebView2.Core.dll'),
     (Join-Path $lib 'Microsoft.Web.WebView2.WinForms.dll'),
@@ -28,11 +30,35 @@ if ($missingDll) {
     } finally { $zip.Dispose() }
 }
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+$missing = @($requiredDlls | Where-Object { -not (Test-Path -LiteralPath $_) })
+if ($missing.Count) { throw "WebView2 build dependencies are missing: $($missing -join ', ')" }
+if (-not (Test-Path -LiteralPath $compiler)) { throw "C# compiler not found: $compiler" }
+if (-not (Test-Path -LiteralPath $source)) { throw "Desktop source not found: $source" }
 $icon = Join-Path $PSScriptRoot 'FlowPilot.ico'
-$cscArgs = @('/nologo', '/target:winexe', '/platform:x64', '/optimize+', '/codepage:65001', "/out:$project\FlowPilot.exe")
+$stagedOutput = Join-Path $project ('.FlowPilot-' + [Guid]::NewGuid().ToString('N') + '.exe')
+$productVersion = (Get-Content -LiteralPath (Join-Path $project 'VERSION') -Raw).Trim()
+if ($productVersion -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected a numeric product version in VERSION.' }
+$versionSource = [IO.Path]::ChangeExtension($stagedOutput, '.cs')
+$cscArgs = @('/nologo', '/target:winexe', '/platform:x64', '/optimize+', '/codepage:65001', "/out:$stagedOutput")
 if (Test-Path -LiteralPath $icon) {
     $cscArgs += "/win32icon:$icon"
 }
-$cscArgs += @('/r:System.Windows.Forms.dll', '/r:System.Drawing.dll', "/r:$lib\Microsoft.Web.WebView2.Core.dll", "/r:$lib\Microsoft.Web.WebView2.WinForms.dll", "$PSScriptRoot\FlowPilot.cs")
-& $compiler @cscArgs
-if ($LASTEXITCODE -ne 0) { throw "Compiler exit: $LASTEXITCODE" }
+$cscArgs += @('/r:System.Windows.Forms.dll', '/r:System.Drawing.dll', "/r:$lib\Microsoft.Web.WebView2.Core.dll", "/r:$lib\Microsoft.Web.WebView2.WinForms.dll", $source)
+try {
+    $attributes = @"
+[assembly: System.Reflection.AssemblyVersion("$productVersion.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("$productVersion")]
+"@
+    [IO.File]::WriteAllText($versionSource, $attributes)
+    & $compiler @cscArgs $versionSource
+    if ($LASTEXITCODE -ne 0) { throw "Compiler exit: $LASTEXITCODE" }
+    Move-Item -LiteralPath $stagedOutput -Destination $output -Force
+    Write-Host "Built: $output"
+} finally {
+    if (Test-Path -LiteralPath $versionSource) { Remove-Item -LiteralPath $versionSource -Force }
+    $fullProject = [IO.Path]::GetFullPath($project).TrimEnd('\') + '\'
+    $fullStaged = [IO.Path]::GetFullPath($stagedOutput)
+    if ($fullStaged.StartsWith($fullProject,[StringComparison]::OrdinalIgnoreCase) -and (Split-Path $fullStaged -Parent) -eq $project -and (Split-Path $fullStaged -Leaf) -match '^\.FlowPilot-[0-9a-f]{32}\.exe$' -and (Test-Path -LiteralPath $fullStaged)) {
+        Remove-Item -LiteralPath $fullStaged -Force
+    }
+}

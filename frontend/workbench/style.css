@@ -1,0 +1,90 @@
+@font-face { font-family:Inter; src:url('/fonts/InterVariable.woff2') format('woff2'); font-weight:100 900 }
+.fp-preview {
+  --navy:#152443; --blue:#4176e6; --muted:#546177; --line:#718ab832;
+  --lg-fill:#4176e6; --lg-foreground:#172946; --lg-glass:#ffffff56;
+  --lg-glass-bend:2.65; --lg-glass-dispersion:.72; --lg-rim-shine:.6;
+  --lg-ring:#245cba; --lg-muted:#515f76;
+  margin:0; min-height:100dvh; isolation:isolate; background:#f9f8f8; color:var(--navy);
+  font:15px/1.55 "DM Sans",Inter,"Microsoft YaHei UI",sans-serif
+}
+.fp-sky { position:fixed; inset:0; width:100%; height:100%; z-index:-1; pointer-events:none }
+.fp-preview :where(.brand,.row,textarea,a) { font:inherit; color:inherit }
+.fp-preview :where(.brand,.row,a) { cursor:pointer; text-decoration:none; border:none; background:none; display:inline-flex; align-items:center; justify-content:center; gap:8px; padding:0; min-height:44px }
+.fp-preview :is(.brand,a):hover { color:#174a9b }
+.fp-preview .row:hover { background:#ffffff45; border-radius:14px }
+@media(hover:hover) and (prefers-reduced-motion:no-preference){.fp-preview .row:hover:not(:active) { translate:0 -2px }}
+.symbol { display:inline-flex }
+.fp-preview .brand { font-size:16px; font-weight:600 }
+.fp-preview header a { font-size:15px; position:relative; isolation:isolate; border-radius:28px; padding:0 16px; white-space:nowrap }
+.fp-preview header .lg-glass { position:absolute; inset:0; z-index:-1; border-radius:28px; --lg-glass:#ecf4ff78 }
+#nav-glass { display:contents }
+.fp-preview form,article { position:relative; isolation:isolate; border-radius:30px; padding:18px 20px 14px }
+.fp-preview .prompt-surface,.fp-preview .sheet { position:absolute; inset:0; z-index:-1; border-radius:inherit; pointer-events:none; --lg-glass:#f3f8ff54; --lg-blur:8px; --lg-rim-shine:.78 }
+.fp-preview .sheet { --lg-glass:#ffffff94 }
+.fp-preview form:has(textarea:focus) { box-shadow:0 0 0 3px #4176e668 }
+.fp-preview .list { border-radius:24px; --lg-glass:#f3f8ff72; padding:0 16px }
+.fp-preview .row { display:flex; min-height:64px; padding:12px 8px; gap:14px }
+.fp-preview .row + .row { border-top:1px solid var(--line) }
+.fp-preview .fp-home h1 { font:400 clamp(28px,4vw,42px)/1.35 Montserrat,Inter,"Microsoft YaHei UI",sans-serif }
+.fp-preview .back { margin:0 0 14px }
+.fp-detail { animation:fp-fade 180ms var(--settle) }
+.fp-detail article { animation:fp-enter var(--travel) var(--spring) backwards }
+.fp-preview .choices { --lg-fill:#17181c }
+.fp-preview .diff { background:#fff }
+@media(forced-colors:active){.fp-preview textarea:focus-visible{outline:2px solid Highlight}}
+* { box-sizing:border-box }
+header { display:flex; align-items:center; gap:16px; max-width:1216px; padding:20px 5%; margin:auto }
+header a { margin-left:auto }
+.brand { letter-spacing:-.6px }
+.brand svg { color:#2465da }
+.demo,.status,small,.project > span:not(.symbol) { font-size:13px; padding:3px 10px; border-radius:30px; background:#fff9; font-weight:500; color:var(--muted) }
+main,footer { width:min(820px,91%); margin:auto }
+.fp-shell.fp-preview main[tabindex]:focus-visible { outline:none }
+.intro { position:relative; padding-top:22px }
+.plane { width:258px; position:absolute; right:2%; top:0; pointer-events:none }
+.project,.test { display:flex; align-items:center; gap:10px }
+.icon { width:22px; height:22px; fill:none; stroke:var(--accent,var(--blue)); stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round; flex:none }
+.project { font-weight:600; font-size:15px }
+h1 { font-size:clamp(28px,4vw,38px); margin:9px 0 22px; line-height:1.32; overflow-wrap:anywhere }
+h2 { display:flex; align-items:center; gap:10px; font-size:18px; margin:26px 0 11px }
+textarea { width:100%; border:none; padding:0; resize:vertical; min-height:56px; font-size:17px; background:transparent }
+textarea:focus { outline:none }
+textarea::placeholder { color:#51617c }
+.actions,aside,.choices { display:flex; justify-content:space-between; align-items:center; gap:12px }
+.actions,footer,.goal,aside p,.back { font-size:14px; color:var(--muted) }
+.row { width:100%; text-align:left }
+.row .title { flex:1; overflow-wrap:anywhere; font-weight:500 }
+.row>span:last-child { font-size:22px; color:var(--muted) }
+.check { --accent:#08705b; --soft:#e1f6ef }
+.fail { --accent:#a34810; --soft:#fff0df }
+.branch { --accent:#2355bf; --soft:#e4eeff }
+.status { background:var(--soft,#edf2fa)!important; color:var(--accent,#435774)!important }
+footer { text-align:center; padding:28px 0; font-size:13px }
+article { padding:28px 34px }
+article h1 { font-size:26px; margin:14px 0 6px }
+p { margin:5px 0 }
+.diff { border:1px solid var(--line); border-radius:12px; overflow:hidden; font-size:14px }
+.diff>* { display:block; padding:6px 14px; overflow-wrap:anywhere }
+code { font-family:Consolas,monospace; color:#94383e; background:#ffefef }
+code+code { color:#08614d; background:#e5f8ed }
+.test { font-size:15px; padding:4px 0 }
+.test .icon { width:18px }
+aside { margin-top:22px; border-top:1px solid var(--line); padding-top:18px }
+aside button { white-space:nowrap; font-size:15px }
+@media(max-width:640px) {
+  header { gap:7px; padding:12px 4% }
+  .brand { font-size:18px; gap:4px }
+  .brand svg { width:26px }
+  .demo,.status { font-size:12px; padding:3px 7px }
+  .fp-preview header a { font-size:13px; gap:3px; padding:0 11px }
+  .plane { width:40%; top:25px }
+  form, article { padding:16px }
+  .actions { font-size:12px }
+  .fp-preview .list { padding:0 12px }
+  .fp-preview .row { font-size:14px; gap:8px; padding:12px 2px }
+  .row .icon { width:18px }
+  aside { align-items:stretch; flex-direction:column }
+  .choices { justify-content:flex-end; flex-wrap:wrap; gap:10px }
+  article h1 { font-size:22px }
+  footer { font-size:12px }
+}

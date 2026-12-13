@@ -55,14 +55,41 @@ static class DownloadCheck
                 observe();
             };
             core.Navigate(args[0]);
+            var navigation = Stopwatch.StartNew();
+            while (await core.ExecuteScriptAsync("(()=>{const b=Array.from(document.querySelectorAll('button.fp-row')).find(x=>x.textContent.includes('download check'));if(!b)return false;b.click();return true})()") != "true")
+            {
+                if (navigation.Elapsed.TotalSeconds > 20) throw new TimeoutException("Synthetic project did not appear on the landing page");
+                await Task.Delay(100);
+            }
+            if (args[5] == "report")
+            {
+                while (await core.ExecuteScriptAsync("(()=>{const b=Array.from(document.querySelectorAll('button')).find(x=>x.textContent.trim()==='结果');if(!b)return false;b.click();return true})()") != "true")
+                {
+                    if (navigation.Elapsed.TotalSeconds > 25) throw new TimeoutException("Project results view did not render");
+                    await Task.Delay(100);
+                }
+            }
             var timer = Stopwatch.StartNew();
             while (await core.ExecuteScriptAsync("!!document.querySelector('a[href*=\"/reports/\"]')") != "true")
             {
                 if (timer.Elapsed.TotalSeconds > 20) throw new TimeoutException("Report link not rendered");
                 await Task.Delay(80);
             }
-            string control = args[5] == "report" ? "document.querySelector('a[href*=\"/reports/\"]')" : "Array.from(document.querySelectorAll('button')).find(b=>b.textContent.includes('JSON'))";
-            await core.ExecuteScriptAsync(control + ".click()");
+            if (args[5] == "report")
+            {
+                await core.ExecuteScriptAsync("document.querySelector('a[href*=\"/reports/\"]').click()");
+            }
+            else
+            {
+                await core.ExecuteScriptAsync("document.querySelector('button[aria-label=\"更多操作\"]').click()");
+                var menuTimer = Stopwatch.StartNew();
+                while (await core.ExecuteScriptAsync("!!Array.from(document.querySelectorAll('[role=menuitem]')).find(x=>x.textContent.includes('导出 JSON'))") != "true")
+                {
+                    if (menuTimer.Elapsed.TotalSeconds > 5) throw new TimeoutException("Workflow export menu did not render");
+                    await Task.Delay(100);
+                }
+                await core.ExecuteScriptAsync("Array.from(document.querySelectorAll('[role=menuitem]')).find(x=>x.textContent.includes('导出 JSON')).click()");
+            }
             if (await Task.WhenAny(done.Task, Task.Delay(15000)) != done.Task) throw new TimeoutException("Download not completed");
             Console.WriteLine("Downloaded: " + Path.GetFileName(await done.Task));
             if (form.Visible) throw new InvalidOperationException("Test form became visible");

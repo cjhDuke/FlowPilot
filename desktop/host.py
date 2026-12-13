@@ -1,4 +1,5 @@
 import asyncio
+import os
 import socket
 import sys
 from pathlib import Path
@@ -10,11 +11,20 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 from main import ROOT, app_factory
 
 
+def startup_path():
+    if os.environ.get("FLOWPILOT_PREVIEW") == "1":
+        preview = ROOT / "frontend" / "dist" / "workbench"
+        if all((preview / name).is_file() for name in ("index.html", "app.js", "style.css")):
+            return "/workbench/"
+        print("任务预览未构建，请运行 npm run build。已返回文档工作流。", file=sys.stderr)
+    return "/"
+
+
 class DesktopServer(uvicorn.Server):
     async def startup(self, sockets=None):
         await super().startup(sockets=sockets)
         if self.started:
-            print(f"http://127.0.0.1:{sockets[0].getsockname()[1]}/", flush=True)
+            print(f"http://127.0.0.1:{sockets[0].getsockname()[1]}{startup_path()}", flush=True)
 
 
 def main():

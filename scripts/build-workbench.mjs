@@ -1,0 +1,46 @@
+import { readFile, writeFile, rename, rm, mkdtemp, readdir, lstat } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
+import { build } from 'esbuild'
+
+const frontend = resolve(import.meta.dirname, '../frontend')
+const dist = join(frontend, 'dist')
+const target = join(dist, 'workbench')
+const names = ['index.html', 'app.js', 'style.css', '.flowpilot-preview']
+const source = join(frontend, 'workbench')
+const shared = ['/vendor/glisse.js', '/sky.js', '/press.js', '/motion.css', '/fonts/InterVariable.woff2']
+for (const asset of shared) {
+  if (!(await lstat(join(dist, asset))).isFile()) throw Error('缺少共享资源 ' + asset)
+}
+const output = await build({
+  entryPoints:[join(source, 'app.jsx')], bundle:true, write:false, format:'esm',
+  external:shared, minify:true, legalComments:'inline', logLevel:'silent'
+})
+const data = [await readFile(join(source, 'index.html'), 'utf8'), output.outputFiles[0].text,
+  await readFile(join(source, 'style.css'), 'utf8')]
+for (const name of names.slice(1,3)) {
+  if (!data[0].includes('="./' + name + '"')) throw Error('缺少页面引用 ' + name)
+}
+if ((await lstat(dist)).isSymbolicLink()) throw Error('请使用项目内 dist 目录')
+const previous = await lstat(target).catch(e => { if (e.code !== 'ENOENT') throw e })
+if (previous) {
+  if (!previous.isDirectory() || previous.isSymbolicLink()) throw Error('预览路径异常')
+  const entries = await readdir(target, {withFileTypes:true})
+  if (!entries.some(e => e.name === names[3]) || entries.some(e => !e.isFile() || !names.includes(e.name)))
+    throw Error('预览目录存在非构建文件，停止覆盖')
+}
+const stage = await mkdtemp(join(dist, '.build-'))
+const backup = stage + '-previous'
+try {
+  data.push('FlowPilot workbench\n')
+  for (const [i, name] of names.entries()) await writeFile(join(stage, name), data[i])
+  if (previous) await rename(target, backup)
+  try { await rename(stage, target) }
+  catch (error) {
+    if (previous) await rename(backup, target)
+    throw error
+  }
+  if (previous) await rm(backup, {recursive:true})
+  console.log('已构建 /workbench/')
+} finally {
+  await rm(stage, {recursive:true, force:true})
+}

@@ -11,7 +11,7 @@ if (-not (Test-Path ".venv\Scripts\uvicorn.exe")) {
 
 Write-Host "=== Starting FlowPilot Local Studio ===" -ForegroundColor Cyan
 Write-Host "Local Host URL: http://127.0.0.1:$Port/" -ForegroundColor Green
-Write-Host "Tip: Backend auto-reloads on save; refresh browser after editing frontend/dist/." -ForegroundColor Yellow
+Write-Host "Task preview: npm run build, then open http://127.0.0.1:$Port/workbench/" -ForegroundColor Yellow
 Write-Host "Press Ctrl+C to stop." -ForegroundColor Yellow
 
-& .venv\Scripts\uvicorn.exe main:app_factory --factory --app-dir backend --reload --host 127.0.0.1 --port $Port
+& .venv\Scripts\uvicorn.exe main:app_factory --factory --app-dir backend --reload --reload-dir backend --host 127.0.0.1 --port $Port

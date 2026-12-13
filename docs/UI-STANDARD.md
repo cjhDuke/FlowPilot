@@ -4,6 +4,10 @@
 
 [节点参数](preview/glisse/controls/choice.png) · [项目与导航](preview/glisse/controls/projects.png) · [工具库](preview/glisse/controls/rail.png) · [连线](preview/glisse/controls/wire.png) · [协作](preview/glisse/controls/desk.png) · [结果](preview/glisse/controls/results.png) · [手机](preview/glisse/controls/phone.png)
 
+## S0 任务预览
+
+[任务首页](preview/s0/home-wide.png)和[任务详情](preview/s0/detail-wide.png)由 `frontend/workbench/app.jsx` 维护。独立页面只创建一个 React 渲染根和一个 Glisse 实例，直接加载原有 sky.js、press.js、motion.css、Glisse 和 Inter。页面之间共用天空画布。输入框、列表和详情各使用整块玻璃，差异采用高对比度底色，表单提交和审核使用 Glisse Button。长行使用 fp-row 和原生回弹，减少动态效果时停用。按 Enter 创建草稿，Shift + Enter 换行。样式与布局调整后执行 `npm run preview:test`，不得覆盖旧工作台入口。
+
 ## 操作顺序
 
 - [工作台上传](preview/guided/rail.png)位于任务输入框旁及工具栏顶部。[读取文档节点](preview/guided/node-upload.png)支持从项目文件选择，也可以直接上传并选用。普通上传不替换已有来源，直接上传只绑定当前读取节点。
@@ -14,7 +18,7 @@
 - [连续对话](preview/guided/chat.png)和[窄屏布局](preview/guided/chat-phone.png)在同一页显示问答。回复按实际到达的增量显示，上滚阅读时暂停跟随。澄清、失败说明和[文件计划](preview/guided/chat-plan.png)都在消息内呈现，用户确认后才执行。
 - [模型设置](preview/guided/provider.png)提供供应商预设和[自定义接口](preview/guided/provider-custom.png)。获取模型和测试连接分别由用户触发，后者提示可能产生费用。执行计划外发正文前展示模型、服务地址和内容范围。更改基础地址或协议会清空密钥和模型。已保存密钥仅显示占位提示，可替换或清除。
 - [预览计划](preview/guided/guide-confirm.png)可以返回修改，执行成功后自动展示[报告及下载](preview/guided/guide-results.png)。没有报告时默认显示步骤日志。首页切换项目时提示处理未保存的画布改动。
-- 当前开发版暂时保留本地试跑与只读回放。正式发布前移除首页及项目页的固定演示入口，复核空项目首次启动和直接进入工作台的默认状态。不得删除用户已创建的副本。
+- 当前首页已移除固定试跑入口。以下试跑说明仅供历史兼容回归。不得删除用户已创建的副本。
 - 本地试跑在[核对计划](preview/onboarding/trial-plan.png)时只读取示例，取消不创建项目。确认后才建立独立副本并运行本地规则。严禁传入密钥或启用外发。重复确认和响应丢失时复用同一运行编号。
 - [试跑结果](preview/onboarding/trial-phone.png)直接展示本次报告、来源、时间和下载入口。[运行失败](preview/onboarding/trial-failed.png)时给出原因及后续操作，隐藏报告下载。高级操作保留在工作台。
 - 高级编辑默认展示流程。只常驻项目名称、视图切换、保存与运行等常用操作。工具按钮打开项目、文件与工具。点击节点时右栏显示节点参数。详情打开队列与连线编辑。校验、重载、导入导出和专注模式放入更多菜单。
@@ -39,7 +43,7 @@
 
 1. 由外壳持有页面状态，将 `navigation.refresh` 与项目操作一起传入。只给 Workspace 设置项目 ID 作为 key。切换页面时保留工作台实例，隐藏层同时使用 inert、aria-hidden、透明度和不可交互样式，防止画布节点穿透。
 2. 工作台接收 `initialTask` 和 `initialPlan`。首页生成草稿后进入工作台，用户仍要手动载入、保存和确认执行。项目创建成功后若规划失败，应允许在已创建的项目中重试。
-3. 密钥只保存在本页 React 状态。密钥缺失时打开导航的 `.fp-key` 对话框。规划时说明任务、文件名、ID 与工具清单的发送范围。执行时保留原有正文发送提示和确认步骤。
+3. 密钥输入只驻留在页面状态。选择保存后由后端通过 Windows DPAPI 加密，重启后通过本地引用恢复。密钥缺失时打开导航的 `.fp-key` 对话框。规划时说明任务、文件名、ID 与工具清单的发送范围。执行时保留原有正文发送提示和确认步骤。
 
 ## 液态玻璃组件
 

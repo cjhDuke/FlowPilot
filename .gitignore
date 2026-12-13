@@ -20,6 +20,8 @@ Thumbs.db
 .vscode/
 .idea/
 /FlowPilot.exe
+/frontend/dist/workbench/
+/frontend/dist/.build-*/
 desktop/FlowPilot.exe
 desktop/DownloadCheck.exe
 desktop/packages/

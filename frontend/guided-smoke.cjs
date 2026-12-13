@@ -19,7 +19,7 @@ module.exports=async (p,url,shot)=>{
   await p.locator('.fp-warning').waitFor()
   await p.locator('.fp-warning').waitFor({state:'detached'})
   await picker.setInputFiles({name:'大文件.md',mimeType:'text/markdown',buffer:Buffer.alloc(2097153,65)})
-  await p.locator('.file-caption').filter({hasText:'大文件.md'}).waitFor()
+  await p.locator('.fp-tools .file-caption').filter({hasText:'大文件.md'}).first().waitFor()
   await button('移除文件').click()
   await p.getByRole('radio',{name:'需求评审',exact:true}).click()
   await file()

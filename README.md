@@ -4,6 +4,22 @@ FlowPilot 是一款采用 **本地优先（Local-First）** 架构的可视化�
 
 ---
 
+## S0 项目任务预览
+
+进度见[长期开发总计划](docs/FlowPilot-长期开发总计划.md)，复现结果见[S0 验收记录](docs/preview/s0/README.md)。日常双击 FlowPilot.exe 仍进入文档工作流。新建任务、检查结果和接受变更均为演示，刷新即复位。
+
+在 Windows 上准备 Python 3.12、Node.js 22 或更新版本、Edge 和 WebView2。已初始化环境的电脑只需关闭正在运行的 FlowPilot，再从仓库根目录运行最后一行。
+
+```powershell
+.\scripts\setup.ps1 -Baseline
+npm ci
+.\scripts\preview.ps1
+```
+
+脚本从 `frontend/workbench/` 构建页面，启动器不存在时先编译。预览会话使用独立的 `data/preview/` 数据库与浏览器资料。从右上角进入文档工作流时仍使用该副本。需要查看自己的历史时，请退出预览后按平常方式启动。
+
+开发时运行 `npm run build` 和 `.\scripts\dev.ps1`，在浏览器打开 [任务首页](http://127.0.0.1:8000/workbench/)。浏览器模式沿用所启动服务的数据目录，可在启动前用 `FLOWPILOT_DB` 指定副本。不要清空 `frontend/dist`，只从源码更新其中的 `workbench/`。
+
 ## 目录结构
 
 ```text
@@ -20,9 +36,10 @@ FlowPilot/
 │   ├── office_documents.py  # DOCX/PPTX 解析器
 │   ├── deepseek_api.py      # DeepSeek API 客户端封装
 │   ├── requirements.txt     # Python 依赖清单
-│   └── tests/               # 后端单元测试与 fixtures（pytest，108 项测试）
+│   └── tests/               # 后端单元测试与恢复演练
 ├── frontend/                # 新版 Glisse 液态玻璃工作台前端
-│   └── dist/                # 完整可运行的界面文件（shell/paper/rail/controls/motion/glisse）
+│   ├── workbench/           # 项目任务预览源码
+│   └── dist/                # 旧工作台和静态资源，另托管独立构建的预览
 ├── desktop/                 # Windows High-DPI WebView2 桌面壳（FlowPilot.cs / host.py / FlowPilot.ico）
 ├── examples/                # 内置 4 套回放示例与演示文档（需求协作、分支汇合、课程资料等）
 ├── scripts/                 # 一键环境初始化 (setup.ps1)、本地开发 (dev.ps1)、桌面构建 (build.ps1)
@@ -90,9 +107,19 @@ FlowPilot/
 ```powershell
 # 运行全部后端单元测试
 .\.venv\Scripts\python.exe -m pytest -v
+npm ci
+npm test
+npm run preview:test
+npm run smoke
+# 以下三项在干净副本运行，构建会替换该副本的 FlowPilot.exe
+.\scripts\build.ps1
+.\desktop\smoke.ps1
+.\desktop\test-download.ps1
 ```
 
 ---
+
+产品版本取自 `VERSION`，应与最近发布的更新日志条目相符。FastAPI 的 0.4 是独立的接口元数据。备份、校验、恢复到新路径的命令和密钥边界见[恢复手册](docs/preview/s0/recovery.md)。
 
 ## 开发、设计与协作规范文档
 

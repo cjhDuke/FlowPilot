@@ -5,93 +5,15 @@ const fs = require('node:fs')
 const path = require('node:path')
 const assert = require('node:assert/strict')
 
-async function checkTrial(p, url, shot) {
-  const dialog=p.locator('dialog.trial-dialog[open]')
-  const launch=p.locator('.fp-try')
-  const button=name=>dialog.getByRole('button',{name,exact:true})
-  const writes=[]
-  const capture=req=>{
-    if(req.method()!=='GET') writes.push(req)
-  }
-  p.on('request',capture)
-  await launch.click()
-  await button('确认并运行').waitFor()
-  await shot('trial-plan')
-  await button('取消').click()
-  await dialog.waitFor({state:'detached'})
-  assert.equal(writes.length,0,'Preview and cancellation must be read-only')
-  await launch.click()
-  const confirm=button('确认并运行')
-  await confirm.waitFor()
-  await confirm.click({clickCount:2})
-  const download=dialog.getByRole('link',{name:'下载报告'})
-  await download.or(dialog.getByRole('alert')).waitFor()
-  assert.equal(await dialog.getByRole('alert').count(),0,await dialog.innerText())
-  await shot('trial-result')
-  assert.equal(writes.filter(req=>req.method()==='PUT').length,1)
-  const runs=writes.filter(req=>req.url().endsWith('/runs'))
-  assert.equal(runs.length,1)
-  assert.equal(runs[0].postDataJSON().allow_external,false)
-  assert.ok(writes.every(req=>!req.headers().authorization))
-  const [file]=await Promise.all([p.waitForEvent('download'),download.click()])
-  const report=fs.readFileSync(await file.path(),'utf8')
-  assert.match(report,/共核对 3 项任务/)
-  assert.match(report,/预期结果/)
-  await file.delete()
-  await p.setViewportSize({width:390,height:820})
-  await shot('trial-phone')
-  const bounds=await download.boundingBox()
-  assert.ok(bounds.x>=0&&bounds.x+bounds.width<=390&&bounds.y+bounds.height<=820)
-  await button('打开工作台').click()
-  await p.waitForSelector('.flow-node')
-  await p.getByRole('radio',{name:'结果'}).click()
-  await p.waitForSelector('.reading .report-text')
-  await p.locator('.fp-brand:visible').click()
-  await shot('trial-home-phone')
-  await p.setViewportSize({width:1440,height:900})
-  await p.route('**/api/samples/team',route=>route.fulfill({json:{snapshot:null}}),{times:1})
-  await launch.click()
-  await dialog.getByRole('alert').waitFor()
-  await shot('trial-error')
-  await button('重新加载').click()
-  await button('确认并运行').waitFor()
-  // Force an actual failed step in this isolated copy and check the error view.
-  await p.route('**/api/projects/*/runs',async route=>{
-    if(route.request().method()!=='POST') return route.continue()
-    const payload=route.request().postDataJSON()
-    payload.workflow.nodes.find(node=>node.tool==='read').params.file_id='unavailable'
-    await route.continue({postData:JSON.stringify(payload)})
-  })
-  await button('确认并运行').click()
-  await dialog.getByText(/当前项目中不存在此文件/).waitFor()
-  assert.equal(await download.count(),0)
-  await shot('trial-failed')
-  await p.unroute('**/api/projects/*/runs')
-  await p.keyboard.press('Escape')
-  await dialog.waitFor({state:'detached'})
-  p.off('request',capture)
-  // Only delete the trial copies created in this test's temporary database.
-  const copies=writes.filter(req=>req.url().endsWith('/runs'))
-  assert.equal(copies.length,2)
-  for(const req of copies) {
-    const project=req.url().slice(0,-'/runs'.length)
-    assert.equal(new URL(project).origin,new URL(url).origin)
-    assert.match(new URL(project).pathname,/^\/api\/projects\/[a-f0-9]{32}$/)
-    assert.equal((await p.request.delete(project)).status(),204)
-  }
-  await p.reload()
-  await p.waitForSelector('.fp-row')
-  console.log('PASS: trial preview, local execution, download, history, mobile and recovery')
-}
-
 async function check() {
   const root = path.resolve(__dirname,'..')
-  const temp = fs.mkdtempSync(path.join(require('node:os').tmpdir(),'flowpilot-ui-'))
+  const temp = fs.mkdtempSync(path.join(root,'.tmp-ui-smoke-'))
   const bundled = path.join(root,'runtime/python.exe')
-  const python = process.env.FLOWPILOT_PYTHON || (fs.existsSync(bundled) ? bundled : 'python')
+  const venv = path.join(root,'.venv', process.platform==='win32' ? 'Scripts/python.exe' : 'bin/python')
+  const python = process.env.FLOWPILOT_PYTHON || [venv,bundled].find(p=>fs.existsSync(p)) || 'python'
   const host=process.argv.includes('--guided')?'frontend/chat-test-host.py':'desktop/host.py'
   const server = spawn(python,[path.join(root,host)],{
-    env:{...process.env,FLOWPILOT_DB:path.join(temp,'test.db'),PYTHONDONTWRITEBYTECODE:'1'}
+    env:{...process.env,FLOWPILOT_PREVIEW:'0',FLOWPILOT_DB:path.join(temp,'test.db'),PYTHONDONTWRITEBYTECODE:'1'}
   })
   const exit = once(server,'exit')
   server.stderr.pipe(process.stderr)
@@ -120,7 +42,15 @@ async function check() {
       assert.deepEqual(errors,[])
       return
     }
-    await checkTrial(p,url,shot)
+    assert.equal(await p.locator('.fp-try').count(),0,
+      'Removed trial launcher must not reappear on the current home page')
+    assert.equal(await p.locator('dialog.trial-dialog[open]').count(),0)
+    assert.ok(await p.locator('.fp-tools input[type=file]').count())
+    assert.equal(await p.locator('.main-nav [data-lg-sidebar-row]').count(),4,
+      'Home, workspace, projects and conversation history remain reachable')
+    await p.getByRole('radio',{name:'原文转报告'}).click()
+    assert.equal(await p.getByRole('button',{name:'预览计划',exact:true}).count(),1)
+    await p.getByRole('radio',{name:'对话'}).click()
     const prompt=p.locator('.fp-prompt textarea')
     const checkPromptFocus=async()=>{
       assert.ok(await prompt.evaluate(el=>el===document.activeElement &&
@@ -131,7 +61,7 @@ async function check() {
     await p.keyboard.insertText('把课程资料按章节整理成复习提纲。')
     await shot('prompt-focus')
     await checkPromptFocus()
-    assert.equal(await p.locator('.fp-tools').getByText('生成草稿').count(),0)
+    assert.equal(await p.locator('.fp-tools').getByRole('button',{name:'发送消息',exact:true}).count(),1)
     // Ignore Glisse's inert copy of the button during the release animation.
     const homeSend=p.locator('.fp-tools').getByRole('button',{name:'发送消息',exact:true})
     assert.ok(await homeSend.isEnabled())
@@ -317,6 +247,16 @@ async function check() {
     await p.waitForSelector('.summary.SUCCESS')
     await p.waitForSelector('.reading .report-text')
     await shot('results')
+    const reportDownload=p.locator('.reading .report-text').getByRole('link',{name:'下载报告'})
+    const [reportFile]=await Promise.all([p.waitForEvent('download'),reportDownload.click()])
+    assert.equal(await reportFile.failure(),null)
+    assert.ok(fs.readFileSync(await reportFile.path(),'utf8').length>0)
+    await reportFile.delete()
+    await p.setViewportSize({width:390,height:820})
+    const reportBounds=await reportDownload.boundingBox()
+    assert.ok(reportBounds.x>=0&&reportBounds.x+reportBounds.width<=390&&
+      reportBounds.y>=0&&reportBounds.y+reportBounds.height<=820)
+    await p.setViewportSize({width:1280,height:720})
     await p.waitForSelector('.history [role=combobox]',{state:'attached'})
     await click('.report-switch button:first-child')
     await p.waitForSelector('.log-lines')

@@ -1,0 +1,102 @@
+const { chromium } = require('playwright-core')
+const { spawn } = require('node:child_process')
+const { once } = require('node:events')
+const fs = require('node:fs')
+const path = require('node:path')
+const assert = require('node:assert/strict')
+
+async function run() {
+  const root = path.resolve(__dirname, '..')
+  const temp = fs.mkdtempSync(path.join(root, '.preview-test-'))
+  const python = process.env.FLOWPILOT_PYTHON || path.join(root, '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python')
+  const host = spawn(python, ['desktop/host.py'], {cwd:root, env:{
+    ...process.env, FLOWPILOT_DB:path.join(temp,'test.sqlite3'), FLOWPILOT_PREVIEW:'1'
+  }})
+  host.stderr.pipe(process.stderr)
+  const ended = once(host, 'close')
+  let browser
+  try {
+    const url = await Promise.race([once(host.stdout, 'data').then(([buf]) => buf.toString().trim()),
+      ended.then(() => { throw Error('预览启动失败') })])
+    assert.equal(new URL(url).pathname, '/workbench/')
+    browser = await chromium.launch({channel:'msedge'})
+    const page = await browser.newPage()
+    page.setDefaultTimeout(8000)
+    const errors = []
+    page.on('pageerror', e => errors.push(e.message))
+    const calls = []
+    page.on('request', r => calls.push(r.url()))
+    const button = name => page.getByRole('button', {name})
+    for (const [width,height,mode] of [[1280,850,'wide'],[390,844,'phone']]) {
+      await page.setViewportSize({width,height})
+      await page.goto(url)
+      await page.waitForSelector('.prompt-surface')
+      await page.waitForFunction(() => getComputedStyle(document.querySelector('.prompt-surface')).getPropertyValue('--lg-rim').length > 100)
+      await page.waitForTimeout(800)
+      const shot = async name => {
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+        if (process.env.FLOWPILOT_SHOTS) await page.screenshot({
+          path:path.join(process.env.FLOWPILOT_SHOTS, name + '-' + mode + '.png'), fullPage:true
+        })
+      }
+      await shot('home')
+      assert.equal(await page.locator('canvas[data-glisse-backdrop]').count(), 1)
+      assert.equal(await page.locator('button.lg-button[data-variant=filled]').count(), 1)
+      const row = page.locator('.fp-row').first()
+      await row.hover()
+      await page.mouse.down()
+      await page.waitForTimeout(110)
+      assert.equal(await row.evaluate(el => getComputedStyle(el).scale), '0.986 0.94')
+      await page.mouse.move(1,1)
+      await page.mouse.up()
+      await page.waitForTimeout(450)
+      assert.equal(await row.evaluate(el => el.getAnimations().some(a => a.id === 'fp-press')), false)
+      await button(/按项目记住/).click()
+      await button('模拟接受变更').waitFor()
+      await page.waitForTimeout(650)
+      await shot('detail')
+      await button('模拟接受变更').click()
+      await page.getByText('已模拟接受', {exact:false}).waitFor()
+      await button('返回首页').click()
+      await button(/修复窄屏/).click()
+      assert.equal(await button('模拟接受变更').isDisabled(), true)
+      await button('退回修正').click()
+      await page.getByText('已退回').waitFor()
+      await button('返回首页').click()
+      await button(/新建任务/).click()
+      await page.getByText('请先填写任务目标').waitFor()
+      const goal = '<script>异常</script>' + 'x'.repeat(160)
+      await page.getByLabel('任务目标').fill(goal)
+      await button(/新建任务/).click()
+      await page.getByRole('heading',{name:goal}).waitFor()
+      assert.equal(await page.locator('main script').count(),0)
+      await page.reload()
+      await button(/按项目记住.*待验收/).waitFor()
+    }
+    await page.emulateMedia({reducedMotion:'reduce'})
+    await page.goto(url)
+    await page.getByLabel('任务目标').focus()
+    assert.ok(await page.locator('form').evaluate(el => getComputedStyle(el).boxShadow !== 'none'))
+    const row = page.locator('.fp-row').first()
+    await row.hover()
+    await page.mouse.down()
+    assert.equal(await row.evaluate(el => el.getAnimations().length), 0)
+    await page.mouse.move(1,1)
+    await page.mouse.up()
+    await page.getByLabel('任务目标').fill('键盘新建任务')
+    await page.keyboard.press('Enter')
+    await page.getByRole('heading',{name:'键盘新建任务'}).waitFor()
+    assert.ok(calls.every(u => u.startsWith(new URL(url).origin + '/') && !u.includes('/api/')), '预览不应请求业务 API 或外部服务')
+    await page.getByRole('link',{name:/文档工作流/}).click()
+    await page.waitForSelector('.fp-row')
+    assert.equal(new URL(page.url()).pathname, '/')
+    assert.deepEqual(errors, [])
+    console.log('PASS: preview, draft, review, refusal, reset, legacy navigation')
+  } finally {
+    await browser?.close()
+    host.stdin.end()
+    await ended
+    fs.rmSync(temp,{recursive:true,force:true})
+  }
+}
+run().catch(error => { console.error(error); process.exitCode = 1 })
