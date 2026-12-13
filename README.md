@@ -1,6 +1,6 @@
 # FlowPilot · 本地优先的可视化工作流与多角色评审工作台
 
-FlowPilot 是一款采用 **本地优先（Local-First）** 架构的可视化工作流编排与文档处理系统。小组成员拉取源码后，可以直接在**各自电脑上独立运行（每人电脑即本地主机 `127.0.0.1`，无需共用服务器或数据库）**，支持拖拽式 DAG 工作流编排、多角色 Agent 评审协作、内置文档解析，以及按需接入多种模型 API 实现智能流程规划。
+FlowPilot 是一款采用 **本地优先（Local-First）** 架构的可视化工作流编排与文档处理系统。小组成员拉取源码后，可以直接在**各自电脑上独立运行（每人电脑即本地主机 `127.0.0.1`，无需共用服务器或数据库）**，支持拖拽式 DAG 工作流编排、多角色 Agent 评审协作、内置文档解析、需求看板与 Git 开发拓扑，以及按需接入多种模型 API 实现智能流程规划。
 
 ---
 
@@ -17,12 +17,14 @@ FlowPilot/
 │   ├── providers.py         # 多供应商模型会话转发与 SSE 流式解析
 │   ├── key_store.py         # Windows DPAPI 安全密钥加密存储
 │   ├── conversations.py     # 多轮对话历史持久化
+│   ├── kanban.py            # 本地需求看板（新建/编辑/拖动/持久化）
+│   ├── git_tree.py          # 任意本地仓库的只读 Git 拓扑、worktree 与提交详情
 │   ├── office_documents.py  # DOCX/PPTX 解析器
 │   ├── deepseek_api.py      # DeepSeek API 客户端封装
 │   ├── requirements.txt     # Python 依赖清单
-│   └── tests/               # 后端单元测试与 fixtures（pytest，108 项测试）
+│   └── tests/               # 后端单元测试与 fixtures（pytest，122 项测试）
 ├── frontend/                # 新版 Glisse 液态玻璃工作台前端
-│   └── dist/                # 完整可运行的界面文件（shell/paper/rail/controls/motion/glisse）
+│   └── dist/                # 完整可运行的界面文件（含 collaboration/kanban/git-tree 模块）
 ├── desktop/                 # Windows High-DPI WebView2 桌面壳（FlowPilot.cs / host.py / FlowPilot.ico）
 ├── examples/                # 内置 4 套回放示例与演示文档（需求协作、分支汇合、课程资料等）
 ├── scripts/                 # 一键环境初始化 (setup.ps1)、本地开发 (dev.ps1)、桌面构建 (build.ps1)
@@ -83,6 +85,17 @@ FlowPilot/
 
 从首页或工作台进入 **对话历史**，可继续提问或打开关联项目。问答内容保存在本机 SQLite 中，切换供应商后不会自动转发之前供应商的聊天上下文。
 
+### 协作开发
+
+左侧导航的 **协作开发** 是一个模块内的双视图页面，顶端可以切换：
+
+- **需求看板**：待办、开发中、待验收、已完成四列。支持新建、编辑、删除、搜索、拖动排序和左右移动，数据保存在本机 SQLite。
+- **Git 树**：默认查看当前项目仓库，点击左上角仓库名，可在路径框中输入**任意本地 Git 仓库或 worktree 文件夹**。页面展示 `main` 集成分支、开发分支、提交节点、待并入/已并入状态、相对 main 与上游的领先/落后、同一提交上的分支与标签指向、全部 worktree 路径及未提交改动。
+- **浏览拓扑**：拖动空白处平移，滚轮以指针为中心缩放。悬停查看直接父子关系，点击提交打开详情，点击 `+数字` 展开连续提交。右下角“分支与工作树”可定位分支与共同祖先。上游状态以本地跟踪引用为准。
+- **提交历史**：按分支、标签或全部引用筛选，在最近 1000 条中搜索提交/作者/引用，查看提交图、修改文件统计和逐行彩色 diff；有 GitHub 远程地址时可直接跳转。
+
+分支的负责人、开发状态和备注保存在本机 `git_branch_note` 表。Git 查询全部使用只读命令，不会自动拉取、提交、合并或推送。
+
 ---
 
 ## 常用测试命令
@@ -90,6 +103,9 @@ FlowPilot/
 ```powershell
 # 运行全部后端单元测试
 .\.venv\Scripts\python.exe -m pytest -v
+
+# 运行协作看板与提交图的前端纯函数测试
+node --test frontend\git-graph.test.mjs frontend\kanban-model.test.mjs
 ```
 
 ---

@@ -7,6 +7,9 @@ import {paintSky} from './sky.js'
 import {createTrialDialog} from './trial-dialog.js'
 import {documentError,documentHint,documentTypes} from './documents.js'
 import {useNotice} from './notice.js'
+import {createKanban} from './kanban.js'
+import {createGitTree} from './git-tree.js'
+import {createCollaboration} from './collaboration.js'
 
 const paths = {
   play:'M8 5.8a1 1 0 0 1 1.5-.87l10 6.2a1 1 0 0 1 0 1.74l-10 6.2A1 1 0 0 1 8 18.2Z',
@@ -19,6 +22,7 @@ const paths = {
   book:'M12 6Q7 3 2 5V20Q7 18 12 21Q17 18 22 20V5Q17 3 12 6V21',
   list:'M4 5h1m4 0h11M4 12h1m4 0h11M4 19h1m4 0h11',
   flow:'M3 3H10V10H3ZM14 14H21V21H14ZM10 6H18V14',
+  branch:'M6 4v12a3 3 0 0 0 3 3h3M6 9h6a3 3 0 0 1 3 3v1M6 21a2 2 0 1 0 0-4 2 2 0 0 0 0 4ZM15 9a2 2 0 1 0 0-4 2 2 0 0 0 0 4Z',
   clock:'M3 12a9 9 0 1 0 0-.1M12 7V12L16 14'
 }
 
@@ -41,7 +45,10 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
   const RunActions=createRunActions(React,glass)
   const {useGuide,Guide}=createGuide(React,glass,request,upload)
   const TrialDialog = createTrialDialog(React,glass,request)
-  const pages = ['新建任务','工作台','我的项目','对话历史'].map((label,i)=>({value:String(i),label,icon:icon(['new','flow','folder','clock'][i])}))
+  const Kanban=createKanban(React,glass,request,Choice)
+  const GitTree=createGitTree(React,glass,request,Choice)
+  const Collaboration=createCollaboration(React,glass,Kanban,GitTree)
+  const pages = ['新建任务','工作台','我的项目','对话历史','协作开发'].map((label,i)=>({value:String(i),label,icon:icon(['new','flow','folder','clock','branch'][i])}))
   const logo = h('svg',{viewBox:'0 0 40 40',fill:'currentColor','aria-hidden':true},
     h('path',{d:'M4 35V15Q4 4 15 4H37L30 12H16Q12 12 12 16V27ZM16 16H31L24 24H16Z'}))
   const compact=matchMedia('(max-width:740px)')
@@ -239,7 +246,8 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
               h('button',{type:'button',className:'fp-row',disabled:blocked,onClick:()=>resumeChat(item.id)},
                 icon('clock'),h('span',null,item.title),h('small',null,new Date(item.updated).toLocaleString('zh-CN',{hour12:false}))),
               item.project_id&&btn('打开项目',()=>open(item.project_id),{size:'sm',disabled:blocked})))),
-        page!==3&&!chatting&&h(React.Fragment,null,
+        page===4&&h(Collaboration,null),
+        (page===0||page===2)&&!chatting&&h(React.Fragment,null,
         (page===2||rows.length>0)&&heading(page===2?'我的项目':'最近创建',page===2?
           btn('新建项目',blank,{size:'md',icon:icon('new'),disabled:blocked}):
           btn('全部项目',()=>go(2),{size:'md'})),

@@ -23,6 +23,8 @@ import planner
 import providers
 import key_store
 import conversations
+import git_tree
+import kanban
 
 ROOT = Path(__file__).resolve().parent.parent
 EVIDENCE = ROOT / "examples"
@@ -241,6 +243,8 @@ def create_app(database):
         conn.executescript(SCHEMA)
         key_store.init(conn)
         conversations.init(conn)
+        kanban.init(conn)
+        git_tree.init(conn)
         # Serialize recovery with state changes. A live executor holds its own
         # SQLite sidecar lock, including while it waits for an external tool.
         conn.execute("BEGIN IMMEDIATE")
@@ -259,6 +263,8 @@ def create_app(database):
     app.state.connect = connect
     app.state.run_workers = ThreadPoolExecutor(max_workers=MAX_WORKERS)
     conversations.register(app, connect)
+    kanban.register(app, connect)
+    git_tree.register(app, connect)
     catalog = tool_catalog()
 
     def lookup(conn, table, key):

@@ -1,0 +1,51 @@
+export const COLUMNS = [
+  { id: 'backlog', label: '待办', hint: '待评估与排期' },
+  { id: 'doing', label: '开发中', hint: '正在实现' },
+  { id: 'review', label: '待验收', hint: '等待测试与确认' },
+  { id: 'done', label: '已完成', hint: '已交付' },
+]
+
+export const PRIORITIES = [
+  { value: 'high', label: '高' },
+  { value: 'medium', label: '中' },
+  { value: 'low', label: '低' },
+]
+
+export const PRIORITY_LABELS = Object.fromEntries(PRIORITIES.map(item => [item.value, item.label]))
+export const STATUS_LABELS = Object.fromEntries(COLUMNS.map(item => [item.id, item.label]))
+const STATUS_ORDER = Object.fromEntries(COLUMNS.map((item, index) => [item.id, index]))
+
+export function sortCards(cards) {
+  return [...cards].sort((left, right) =>
+    (STATUS_ORDER[left.status] ?? 9) - (STATUS_ORDER[right.status] ?? 9)
+    || Number(left.position) - Number(right.position)
+    || String(left.created).localeCompare(String(right.created))
+    || String(left.id).localeCompare(String(right.id)))
+}
+
+export function visibleCards(cards, query = '') {
+  const needle = query.trim().toLocaleLowerCase()
+  if (!needle) return cards
+  return cards.filter(card => [
+    card.title, card.detail, card.assignee, ...(card.tags || []),
+  ].join(' ').toLocaleLowerCase().includes(needle))
+}
+
+export function nextPosition(cards, status, beforeId = null, movingId = null) {
+  const column = sortCards(cards).filter(card => card.status === status && card.id !== movingId)
+  if (!beforeId) return column.length ? Number(column.at(-1).position) + 1000 : 1000
+  const index = column.findIndex(card => card.id === beforeId)
+  if (index < 0) return column.length ? Number(column.at(-1).position) + 1000 : 1000
+  if (index === 0) return Number(column[0].position) - 1000
+  return (Number(column[index - 1].position) + Number(column[index].position)) / 2
+}
+
+export function moveCard(cards, id, status, beforeId = null) {
+  const card = cards.find(item => item.id === id)
+  if (!card) return { cards, patch: null }
+  const position = nextPosition(cards, status, beforeId, id)
+  return {
+    cards: sortCards(cards.map(item => item.id === id ? { ...item, status, position } : item)),
+    patch: { status, position },
+  }
+}
