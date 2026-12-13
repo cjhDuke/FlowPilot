@@ -2,7 +2,7 @@ import json
 import os
 import sqlite3
 from collections import deque
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import closing, contextmanager
 from graphlib import TopologicalSorter
 from pathlib import Path
@@ -52,6 +52,7 @@ class Execution(Contract):
     allow_external: bool = False
     workflow: Workflow
     run_id: UUID | None = None
+    background: bool = False
 
 
 class PlanRequest(Contract):
@@ -235,6 +236,7 @@ def create_app(database):
                     conn.execute("UPDATE run SET status='INTERRUPTED' WHERE id=?", (run_id,))
     app = FastAPI(title="FlowPilot", version="0.4")
     app.state.connect = connect
+    app.state.run_workers = ThreadPoolExecutor(max_workers=MAX_WORKERS)
     conversations.register(app, connect)
     catalog = tool_catalog()
 
@@ -479,14 +481,25 @@ def create_app(database):
             lookup(conn, "project", key)
             return list(map(dict, conn.execute("SELECT id,created,status FROM run WHERE project=? ORDER BY rowid DESC", (key,))))
 
+    def present_step(row):
+        step = dict(row)
+        if "inputs" in step:
+            step["inputs"] = json.loads(step["inputs"])
+        # Older runs persisted raw Pydantic errors, sometimes including model output.
+        error = step.get("error") or ""
+        if error.startswith("ValueError: 模型返回") or error.startswith("ValueError: 模型回复"):
+            step["error"] = error.removeprefix("ValueError: ")
+        if error.startswith("ValidationError:") and "json_invalid" in error:
+            step["error"] = ("模型返回空内容，无法生成结构化结果，请重试或更换模型。"
+                             if "input_value=''" in error else "模型返回的 JSON 格式无效，请重试或更换模型。")
+        return step
+
     @app.get("/api/runs/{run_id}")
     def detail(run_id: str):
         with connect() as conn:
             run = dict(lookup(conn, "run", run_id))
             run["snapshot"] = json.loads(run["snapshot"])
-            run["steps"] = [dict(row) for row in conn.execute("SELECT * FROM step WHERE run=? ORDER BY rowid", (run_id,))]
-            for step in run["steps"]:
-                step["inputs"] = json.loads(step["inputs"])
+            run["steps"] = [present_step(row) for row in conn.execute("SELECT * FROM step WHERE run=? ORDER BY rowid", (run_id,))]
             return run
 
     @app.get("/api/runs/{run_id}/progress")
@@ -497,7 +510,7 @@ def create_app(database):
             if not row:
                 return Response(status_code=204)
             steps = conn.execute("SELECT node,status,ms,error,started_ms FROM step WHERE run=? ORDER BY rowid", (run_id,))
-            return {"status": row["status"], "steps": list(map(dict, steps))}
+            return {"status": row["status"], "steps": list(map(present_step, steps))}
 
     @app.get("/api/runs/{run_id}/step")
     def step_detail(run_id: str, node: str):
@@ -505,7 +518,7 @@ def create_app(database):
             row = conn.execute("SELECT * FROM step WHERE run=? AND node=?", (run_id, node)).fetchone()
             if not row:
                 raise HTTPException(404, "节点记录不存在")
-            return {**dict(row), "inputs":json.loads(row["inputs"])}
+            return present_step(row)
 
     @app.post("/api/projects/{key}/runs", status_code=201)
     def execute(key: str, body: Execution, request: Request):
@@ -519,25 +532,53 @@ def create_app(database):
                 raise HTTPException(409, "需要确认将所列节点的上游正文发送至所选供应商")
             api_key = model_session(request, body.connection)
         run_id = (body.run_id or uuid4()).hex
-        with run_lease(database, run_id) as acquired, connect() as conn:
-            if not acquired or conn.execute("SELECT 1 FROM run WHERE id=?", (run_id,)).fetchone():
-                raise HTTPException(409, "该运行已提交，请查看运行历史")
-            lookup(conn, "project", key)
-            conn.execute("INSERT INTO run(id,project,snapshot,status) VALUES(?,?,?,'RUNNING')", (run_id, key, flow.model_dump_json()))
-            conn.executemany("INSERT INTO step(run,node,status,inputs) VALUES(?,?,'PENDING','[]')", [(run_id, node.id) for node in order])
-            conn.commit()
+        def run_worker(started=None):
+            persisted = False
+            try:
+                with run_lease(database, run_id) as acquired, connect() as conn:
+                    if not acquired or conn.execute("SELECT 1 FROM run WHERE id=?", (run_id,)).fetchone():
+                        raise HTTPException(409, "该运行已提交，请查看运行历史")
+                    lookup(conn, "project", key)
+                    conn.execute("INSERT INTO run(id,project,snapshot,status) VALUES(?,?,?,'RUNNING')", (run_id, key, flow.model_dump_json()))
+                    conn.executemany("INSERT INTO step(run,node,status,inputs) VALUES(?,?,'PENDING','[]')", [(run_id, node.id) for node in order])
+                    conn.commit()
+                    persisted = True
+                    if started is not None:
+                        started.set_result(True)
 
-            def read_file(asset):
-                with connect() as reader:
-                    row = reader.execute("SELECT name,content FROM asset WHERE id=? AND project=?", (asset, key)).fetchone()
-                if not row:
-                    raise ValueError("读取失败：当前项目中不存在此文件")
-                return read_document(row["name"], row["content"])
+                    def read_file(asset):
+                        with connect() as reader:
+                            row = reader.execute("SELECT name,content FROM asset WHERE id=? AND project=?", (asset, key)).fetchone()
+                        if not row:
+                            raise ValueError("读取失败：当前项目中不存在此文件")
+                        return read_document(row["name"], row["content"])
 
-            start = perf_counter()
-            status = execute_steps(conn, run_id, order, parents, read_file, api_key)
-            elapsed = (perf_counter() - start) * 1000
-            conn.execute("UPDATE run SET status=?,elapsed_ms=? WHERE id=?", (status, elapsed, run_id))
+                    start = perf_counter()
+                    try:
+                        status = execute_steps(conn, run_id, order, parents, read_file, api_key)
+                    except Exception:
+                        conn.execute("UPDATE step SET status='FAILED',error='运行失败' WHERE run=? AND status='RUNNING'", (run_id,))
+                        conn.execute("UPDATE step SET status='SKIPPED',error='运行失败' WHERE run=? AND status='PENDING'", (run_id,))
+                        conn.execute("UPDATE run SET status='FAILED',elapsed_ms=? WHERE id=?", ((perf_counter() - start) * 1000, run_id))
+                        conn.commit()
+                        raise
+                    elapsed = (perf_counter() - start) * 1000
+                    conn.execute("UPDATE run SET status=?,elapsed_ms=? WHERE id=?", (status, elapsed, run_id))
+            except BaseException as error:
+                if started is not None and not persisted and not started.done():
+                    started.set_exception(error)
+                raise
+
+        if body.background:
+            started = Future()
+            task = app.state.run_workers.submit(run_worker, started)
+            try:
+                started.result()
+            except BaseException:
+                task.result()  # Propagate the original startup error to FastAPI.
+            return Response(json.dumps({"id": run_id, "status": "RUNNING"}), status_code=202,
+                            media_type="application/json")
+        run_worker()
         return detail(run_id)
 
     @app.get("/api/runs/{run_id}/reports/{node_id}")

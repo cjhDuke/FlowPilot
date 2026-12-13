@@ -66,3 +66,41 @@ def test_summary_keeps_source_in_its_chapter(monkeypatch):
     data["chapters"][0]["points"][0]["source"] = parts[3]
     with pytest.raises(ValueError,match="无法在原文定位"):
         document_tools.summarize(text, "test-only")
+
+
+@pytest.mark.parametrize(("content", "finish_reason", "message"), [
+    ("", "stop", "空内容"),
+    ('{"chapters":[', "length", "截断"),
+    ("", "content_filter", "内容过滤"),
+    ("not json", "stop", "JSON 格式无效"),
+    ('{"unexpected":true}', "stop", "缺少必需字段"),
+])
+def test_structured_format_errors_are_sanitized_and_not_retried(
+    monkeypatch, content, finish_reason, message
+):
+    calls = []
+
+    def model(*args, **kwargs):
+        calls.append(1)
+        return {"choices": [{"message": {"content": content}, "finish_reason": finish_reason}]}
+
+    monkeypatch.setattr(document_tools, "chat_completion", model)
+    with pytest.raises(ValueError) as error:
+        document_tools.structured("text", "instruction", document_tools.Outline, "secret-key")
+    assert message in str(error.value)
+    assert "secret-key" not in str(error.value)
+    assert "ValidationError" not in str(error.value)
+    assert "请重试或更换模型" in str(error.value)
+    assert len(calls) == 1
+
+
+def test_structured_accepts_single_json_code_fence(monkeypatch):
+    payload = {"chapters": [{"heading": "全文", "points": [{"point": "要点", "source": "原文"}]}]}
+    content = "```json\n" + json.dumps(payload, ensure_ascii=False) + "\n```"
+    monkeypatch.setattr(
+        document_tools,
+        "chat_completion",
+        lambda *args, **kwargs: {"choices": [{"message": {"content": content}, "finish_reason": "stop"}]},
+    )
+    result = document_tools.structured("原文", "instruction", document_tools.Outline, "test-only")
+    assert result.chapters[0].points[0].source == "原文"

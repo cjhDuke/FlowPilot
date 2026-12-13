@@ -1,3 +1,4 @@
+import {createRunActions} from './run-actions.js'
 import {createModelSettings} from './model-settings.js'
 import {connectionFor} from './model-profiles.js'
 import {createGuide,modes} from './guide.js'
@@ -37,6 +38,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
       title:onClick?'生成草稿 (Ctrl + Enter)':label})
   }
   const {useModels,Selectors,Settings}=createModelSettings(React,glass,Choice,request)
+  const RunActions=createRunActions(React,glass)
   const {useGuide,Guide}=createGuide(React,glass,request,upload)
   const TrialDialog = createTrialDialog(React,glass,request)
   const pages = ['新建任务','工作台','我的项目','对话历史'].map((label,i)=>({value:String(i),label,icon:icon(['new','flow','folder','clock'][i])}))
@@ -89,7 +91,9 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     const picker = useRef(null), sky = useRef(null)
     React.useLayoutEffect(()=>paintSky(sky.current),[])
     useEffect(()=>installPressMotion(sky.current.parentElement),[])
-    const guide=useGuide({file,mode,task,setTask,profile,refresh:nav.refresh,openProject:(id,results,draft)=>{
+    const pageRef=useRef(page)
+    pageRef.current=page
+    const guide=useGuide({isHome:()=>pageRef.current===0,file,mode,task,setTask,profile,refresh:nav.refresh,openProject:(id,results,draft)=>{
       setFile(null);setTask('');open(id,results,false,draft)
     }})
     const [history,setHistory]=useState(null)
@@ -247,7 +251,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
         heading('示例回放'),
         ...['team','course','requirements','branches'].map(id=>row(id,samples[id].name,'',true)))),
       h('div',{className:'fp-work',inert:desk?undefined:'','aria-hidden':!desk},
-        h(Workspace,{...props,unsaved,apiKey:profile.key,connection:connectionFor(profile),providerName:profile.name,
+        h(Workspace,{...props,RunActions,unsaved,apiKey:profile.key,connection:connectionFor(profile),providerName:profile.name,
           openSettings:()=>models.edit(profile),DraftButton,railFolded,setRailFolded,railScroll,
           confirmReplace:apply=>askReplace(()=>apply),
           initialPlan:destination.id===nav.selected?destination.draft:null,
@@ -270,6 +274,10 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
           if(resume.current&&chosen.key&&chosen.model)guide.prepare(chosen)
           resume.current=false
         }}),
+      page!==0 && ['running','failed','retry','done'].includes(guide.step) &&
+        h('div',{className:'fp-run-status',role:'status'},
+          btn({running:'后台运行中 · 查看进度',failed:'任务失败 · 查看并重试',retry:'查询运行状态',done:'任务完成 · 查看结果'}[guide.step],
+            ()=>go(0),{variant:'filled'})),
       !modal && error && h('div',{role:'alert',className:'fp-warning'},error,btn('关闭',()=>fail(''))),
       h(TrialDialog,{open:trial,close:()=>setTrial(false),refresh:nav.refresh,openProject:open}),
       h(Modal,{className:'fp-dialog',open:!!modal,onOpenChange:open=>{if(!open)close()},size:'lg',

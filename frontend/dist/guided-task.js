@@ -117,7 +117,7 @@ export function createGuidedTask(request, upload, file) {
     return { id: currentProject.id, status: "draft", workflow, external };
   }
 
-  async function run(plan, { connection, key, onStart } = {}) {
+  async function run(plan, { connection, key, onStart, onProgress, retry = false } = {}) {
     if (!plan || plan.status !== "draft" || !plan.id || !plan.workflow) {
       throw new Error("请先准备有效的任务草稿。");
     }
@@ -129,7 +129,8 @@ export function createGuidedTask(request, upload, file) {
       if (!key) throw new Error("请填写本次使用的 API Key。");
     }
     if (completedRun && completedRun.projectId === plan.id && completedRun.workflow === plan.workflow) {
-      return completedRun.result;
+      if (!retry || !['FAILED', 'INTERRUPTED'].includes(completedRun.result.status)) return completedRun.result;
+      completedRun = null;
     }
     if (runPromise) return runPromise;
     if (!activeRun || activeRun.projectId !== plan.id || activeRun.workflow !== plan.workflow) {
@@ -137,20 +138,35 @@ export function createGuidedTask(request, upload, file) {
     }
     const runPath = `/projects/${plan.id}/runs`;
     const body = {
-      confirmed: true,
+      confirmed: true, background: true,
       allow_external: needsExternal,
       workflow: plan.workflow,
       run_id: activeRun.id,
       ...(needsExternal ? { connection: validateConnection(connection) } : {}),
     };
     const chosenRun = activeRun;
-    function record(result) {
+    async function record(result) {
       if (result.status === 'RUNNING') {
         chosenRun.uncertain = true;
-      } else {
-        completedRun = {projectId: plan.id, workflow: plan.workflow, result};
-        activeRun = null;
+        let errors = 0;
+        while (true) {
+          await new Promise(resolve => setTimeout(resolve, 500));
+          try {
+            const progress = await request('/runs/' + chosenRun.id + '/progress');
+            if (!progress || progress.status === 204) throw new Error();
+            onProgress?.(progress);
+            if (progress.status !== 'RUNNING') {
+              result = await request('/runs/' + chosenRun.id);
+              break;
+            }
+            errors = 0;
+          } catch {
+            if (++errors >= 3) throw new Error('暂时无法获取进度，请查询本次运行。');
+          }
+        }
       }
+      completedRun = {projectId: plan.id, workflow: plan.workflow, result};
+      activeRun = null;
       return result;
     }
     runPromise = (async () => {

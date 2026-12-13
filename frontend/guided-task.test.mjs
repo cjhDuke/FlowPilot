@@ -129,3 +129,31 @@ test("ambiguous run retries check progress and reuse the exact run id", async ()
   assert.deepEqual(posts.map(call => call.body.run_id), [runId, runId]);
   assert.ok(calls.some(call => call.path === `/runs/${runId}/progress`));
 });
+
+
+test("后台查询断开时恢复同一次运行，明确重试才会生成新记录", async () => {
+  const ids = [];
+  const plan = { status: "draft", id: "p", external: false,
+    workflow: { nodes: [{ id: "r", tool: "report" }], edges: [] } };
+  let offline = true;
+  const task = createGuidedTask(async (path, method, body) => {
+    if (method === "POST") {
+      assert.equal(body.background, true);
+      ids.push(body.run_id);
+      return { id: body.run_id, status: ids.length === 1 ? "RUNNING" : "SUCCESS" };
+    }
+    if (offline) throw new Error("offline");
+    assert.ok(path.startsWith("/runs/" + ids[0]));
+    return { id: ids[0], status: "FAILED" };
+  }, async () => {}, null);
+  await assert.rejects(task.run(plan), /查询本次运行/);
+  offline = false;
+  assert.equal((await task.run(plan)).status, "FAILED");
+  assert.equal((await task.run(plan)).status, "FAILED");
+  assert.equal(ids.length, 1);
+  const [a, b] = await Promise.all([task.run(plan, {retry:true}), task.run(plan, {retry:true})]);
+  assert.equal(a.id, b.id);
+  assert.equal(ids.length, 2);
+  assert.notEqual(ids[0], ids[1]);
+  assert.equal((await task.run(plan, {retry:true})).id, a.id);
+});

@@ -11,7 +11,7 @@ export const modes=[
 
 export function createGuide(React,{Button},request,upload) {
   const {createElement:h,useState,useRef,useEffect}=React
-  function useGuide({file,mode,task,setTask,profile,refresh,openProject}) {
+  function useGuide({file,mode,task,setTask,profile,refresh,openProject,isHome}) {
     const session=useRef(null), lock=useRef(false)
     const controller=useRef(null)
     const [turns,setTurns]=useState([])
@@ -34,25 +34,10 @@ export function createGuide(React,{Button},request,upload) {
     const [step,setStep]=useState('')
     const [plan,setPlan]=useState(null)
     const [notice,message]=useNotice(React)
-    const [tracking,track]=useState('')
+    const [outcome,setOutcome]=useState('')
     const [progress,progressTo]=useState(null)
     const selected=useRef(null)
     useEffect(()=>{session.current=null},[file])
-    useEffect(()=>{
-      if(!tracking)return
-      let stale=false, timer
-      async function poll(){
-        try{
-          const result=await request('/runs/'+tracking+'/progress')
-          if(stale)return
-          if(result)progressTo(result)
-          if(result&&result.status!=='RUNNING')return
-        }catch{if(!stale)message('进度暂时无法更新，仍在等待运行结果。')}
-        if(!stale)timer=setTimeout(poll,750)
-      }
-      timer=setTimeout(poll,300)
-      return ()=>{stale=true;clearTimeout(timer)}
-    },[tracking])
     async function prepare(chosen=profile) {
       if(lock.current)return
       lock.current=true
@@ -66,7 +51,7 @@ export function createGuide(React,{Button},request,upload) {
       let projectId=file?.projectId
       if(online)persist([...turns,{...turn,error:'生成中断。'}],projectId)
       setTask('')
-      message('');setPlan(null);setStep('preparing')
+      setOutcome('');message('');setPlan(null);setStep('preparing')
       selected.current=online?chosen:null
       try{
         session.current??=createGuidedTask(request,upload,file)
@@ -103,29 +88,32 @@ export function createGuide(React,{Button},request,upload) {
     async function run(){
       if(lock.current)return
       lock.current=true
-      message('');progressTo(null);setStep('running')
+      setOutcome('');message('');progressTo(null);setStep('running')
       const chosen=selected.current
       try{
-        const result=await session.current.run(plan,{onStart:track,
+        const result=await session.current.run(plan,{onProgress:progressTo,retry:true,
           connection:chosen&&connectionFor(chosen),key:chosen?.key})
         if(result.status==='FAILED'||result.status==='INTERRUPTED'){
           const failure=result.steps.find(s=>s.status==='FAILED'||s.status==='INTERRUPTED')
-          message(failure?.error?.replace(/^\w+Error:\s*/,'') || '任务未完成，可在运行记录中查看已完成的步骤。')
+          setOutcome(failure?.error?.replace(/^\w+Error:\s*/,'') || '任务未完成，可在运行记录中查看已完成的步骤。')
           setStep('failed')
           return
         }
-        if(result.status==='RUNNING'){
-          message('任务仍在执行，请稍后查询本次结果。')
-          setStep('retry')
-          return
-        }
-        await enter(true)
-      }catch(error){message(error.message);setStep('retry')}
-      finally{lock.current=false;track('')}
+        await enter(true,true)
+      }catch(error){setOutcome(error.message);setStep('retry')}
+      finally{lock.current=false}
     }
-    async function enter(results){
+    function retry(){
+      selected.current=mode==='online'?profile:null
+      setOutcome('');setStep('confirm')
+    }
+    async function enter(results,automatic=false){
       try{
         await refresh()
+        if(automatic&&!isHome()){
+          setOutcome('任务已完成');setStep('done')
+          return
+        }
         openProject(plan.id,results,plan.resumed&&!results?{status:'draft',workflow:plan.workflow}:null)
         reset()
       }catch{
@@ -134,6 +122,7 @@ export function createGuide(React,{Button},request,upload) {
       }
     }
     function reset(){
+      setOutcome('')
       conversation.current=null
       session.current=null
       setTurns([])
@@ -144,6 +133,7 @@ export function createGuide(React,{Button},request,upload) {
     }
     function close(){
       if(lock.current)return
+      setOutcome('')
       setTask(mode==='online'?turns.at(-1)?.prompt||'':'')
       if(mode==='online'){
         selected.current=null
@@ -153,7 +143,7 @@ export function createGuide(React,{Button},request,upload) {
       }else{setTurns([]);setStep('');setPlan(null);message('')}
       refresh().catch(()=>{})
     }
-    return {step,turns,plan,notice,progress,prepare,run,enter,close,reset,restore,saveError,flush:()=>writes.current,profile:selected.current,
+    return {step,turns,plan,retry,notice:outcome||notice,progress,prepare,run,enter,close,reset,restore,saveError,flush:()=>writes.current,profile:selected.current,
       busy:step==='preparing'||step==='running',stop:()=>controller.current?.abort()}
   }
 
@@ -178,9 +168,9 @@ export function createGuide(React,{Button},request,upload) {
         '确认后将向 '+profile.name+'（'+profile.base_url+'）发送所需正文或原文摘录，使用 '+profile.model+'，可能产生费用。':
         '接下来的步骤仅在本机运行，不会发送文件正文。'))
     const status=step==='running'?
-      progress?'已完成 '+finished+' / '+labels.length+' 步 '+running.filter(Boolean).map(n=>tools[n.tool].label).join('、'):'已提交，正在等待结果…':
+      progress?'后台运行中，可切换页面 · 已完成 '+finished+' / '+labels.length+' 步 '+running.filter(Boolean).map(n=>tools[n.tool].label).join('、'):'正在提交后台任务…':
       step==='preparing'&&!last.answer?(mode==='online'?'正在思考':'正在检查文件和任务步骤'):''
-    const actions=step==='confirm'||step==='failed'||step==='retry'||step==='feedback'
+    const actions=step==='confirm'||step==='failed'||step==='retry'||step==='feedback'||step==='done'
     return h(React.Fragment,null,
       h('header',{className:'chat-header'},h('strong',null,mode==='online'?'对话':last.prompt),
         !g.busy&&mode==='online'&&button('新对话',newChat)),
@@ -201,7 +191,9 @@ export function createGuide(React,{Button},request,upload) {
                 button(step==='confirm'?'返回修改':mode==='online'?'重新编辑':'返回首页',g.close),
                 step==='confirm'&&button('编辑工作流',()=>g.enter(false)),
                 step==='confirm'&&button('确认并运行',g.run,true),
-                step==='failed'&&button('查看运行详情',()=>g.enter(true),true),
+                step==='done'&&button('查看结果',()=>g.enter(true),true),
+                step==='failed'&&button('查看运行详情',()=>g.enter(true)),
+                step==='failed'&&button('重新执行',g.retry,true),
                 step==='retry'&&button('查询并继续',g.run,true))))))))
   }
   return {useGuide,Guide}

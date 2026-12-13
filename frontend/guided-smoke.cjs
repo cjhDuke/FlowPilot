@@ -41,6 +41,32 @@ module.exports=async (p,url,shot)=>{
   assert.equal(plans[0].headers().authorization,undefined)
   assert.equal(plans[0].postDataJSON().allow_external,false)
   await shot('guide-results')
+  assert.equal(plans[0].postDataJSON().background,true)
+  const firstId=plans[0].postDataJSON().run_id
+  await p.route('**/api/projects/*/runs',async route=>{
+    if(route.request().method()!=='GET')return route.continue()
+    const history=await (await route.fetch()).json()
+    await route.fulfill({json:history.map(run=>run.id===firstId?{...run,status:'FAILED'}:run)})
+  })
+  await p.route('**/api/runs/'+firstId,async route=>{
+    const run=await (await route.fetch()).json()
+    run.status='FAILED'
+    run.steps.at(-1).status='FAILED'
+    run.steps.at(-1).error='报告写入失败，请重试。'
+    run.steps.at(-1).output=null
+    await route.fulfill({json:run})
+  })
+  await p.reload()
+  await p.locator('.fp-home .fp-row').filter({hasText:'借用需求.txt'}).first().click()
+  await p.getByRole('radio',{name:'结果'}).click()
+  await p.locator('.run-banner.failed').waitFor()
+  await shot('retry')
+  await button('重新执行').click()
+  await button('确认重新执行').click()
+  await report.waitFor()
+  assert.equal(plans.length,2)
+  assert.notEqual(plans[1].postDataJSON().run_id,firstId)
+  assert.deepEqual(plans[1].postDataJSON().workflow,plans[0].postDataJSON().workflow)
   const projects=await (await p.request.get(new URL('/api/projects',url).href)).json()
   assert.equal(projects.length,1)
   await goHome()
@@ -200,11 +226,13 @@ module.exports=async (p,url,shot)=>{
   assert.equal(await turns.count(),0)
   await p.locator('.fp-prompt textarea').fill('按章节总结这份文档')
   await file()
-  let executed=null
+  let executed=null,release
+  const pending=new Promise(resolve=>{release=resolve})
   const planRequest=p.waitForRequest(r=>r.url().endsWith('/api/chat'))
   await p.route('**/api/projects/*/runs',async route=>{
     if(route.request().method()!=='POST')return route.continue()
     executed=route.request()
+    await pending
     await route.fulfill({json:{status:'FAILED',steps:[{status:'FAILED',error:'模型请求超时'}]}})
   })
   await button('发送消息').click()
@@ -215,7 +243,17 @@ module.exports=async (p,url,shot)=>{
   await shot('chat-plan')
   assert.equal(executed,null)
   await button('确认并运行').click()
+  await nav(1).click()
+  await button('后台运行中 · 查看进度').waitFor()
+  release()
+  await button('任务失败 · 查看并重试').click()
   await p.getByText('模型请求超时',{exact:true}).waitFor()
+  const failedId=executed.postDataJSON().run_id
+  await button('重新执行').click()
+  assert.equal(executed.postDataJSON().run_id,failedId)
+  await button('确认并运行').click()
+  await p.getByText('模型请求超时',{exact:true}).waitFor()
+  assert.notEqual(executed.postDataJSON().run_id,failedId)
   for(const req of [planned,executed]){
     assert.match(req.headers().authorization,/^Bearer fpkey_/)
     assert.deepEqual(req.postDataJSON().connection,{

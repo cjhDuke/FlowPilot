@@ -2,7 +2,7 @@ import json
 import re
 
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from deepseek_api import chat_completion
 
@@ -45,7 +45,31 @@ def structured(text, instruction, schema, api_key):
         except (httpx.TimeoutException, httpx.ConnectError):
             if attempt:
                 raise
-    return schema.model_validate_json(result["choices"][0]["message"]["content"])
+    try:
+        choice = result["choices"][0]
+        message = choice.get("message") or {}
+        body = message.get("content")
+        finish_reason = choice.get("finish_reason")
+    except (IndexError, KeyError, TypeError, AttributeError):
+        raise ValueError("模型返回的 JSON 格式无效，请重试或更换模型。") from None
+    if finish_reason == "content_filter":
+        raise ValueError("模型回复被内容过滤，无法生成结构化结果，请重试或更换模型。")
+    if finish_reason in ("length", "max_tokens"):
+        raise ValueError("模型回复被截断，无法生成结构化结果，请重试或更换模型。")
+    if not isinstance(body, str) or not body.strip():
+        raise ValueError("模型返回空内容，无法生成结构化结果，请重试或更换模型。")
+    body = body.strip()
+    fenced = re.fullmatch(r"```(?:json)?\s*([\s\S]*?)\s*```", body, re.IGNORECASE)
+    if fenced:
+        body = fenced.group(1).strip()
+    try:
+        data = json.loads(body)
+    except (json.JSONDecodeError, TypeError):
+        raise ValueError("模型返回的 JSON 格式无效，请重试或更换模型。") from None
+    try:
+        return schema.model_validate(data)
+    except ValidationError:
+        raise ValueError("模型返回的 JSON 缺少必需字段或格式不符，请重试或更换模型。") from None
 
 
 def verify_quote(quote, text):
