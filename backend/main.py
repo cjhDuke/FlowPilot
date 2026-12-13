@@ -7,11 +7,12 @@ from contextlib import closing, contextmanager
 from graphlib import TopologicalSorter
 from pathlib import Path
 from time import perf_counter, time
+from typing import Literal
 from uuid import UUID, uuid4, uuid5
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import Response
+from fastapi.responses import Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field
 
@@ -54,6 +55,17 @@ class Execution(Contract):
 class PlanRequest(Contract):
     connection: providers.Connection | None = None
     task: str = Field(min_length=1, max_length=2000, pattern=r"\S")
+
+
+class ChatMessage(Contract):
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=6000)
+
+
+class ChatRequest(PlanRequest):
+    connection: providers.Connection
+    project_id: str | None = None
+    history: list[ChatMessage] = Field(default_factory=list, max_length=12)
 
 
 class ProviderRequest(Contract):
@@ -370,6 +382,25 @@ def create_app(database):
         with connect() as conn:
             lookup(conn, "project", key)
             return list(map(dict, conn.execute("SELECT id,name FROM asset WHERE project=? ORDER BY rowid", (key,))))
+
+    @app.post("/api/chat")
+    def chat(body: ChatRequest, request: Request):
+        session = model_session(request, body.connection)
+        assets = files(body.project_id) if body.project_id is not None else []
+        history = [item.model_dump() for item in body.history]
+
+        async def events():
+            try:
+                async for event in planner.chat(session, body.task, history, assets):
+                    yield json.dumps(event, ensure_ascii=False) + "\n"
+                return
+            except (httpx.HTTPError, providers.ProviderError) as error:
+                message = provider_error(error)
+            except ValueError:
+                message = "计划未通过校验，尚未运行。请调整要求后重试。"
+            yield json.dumps({"type": "error", "message": message}, ensure_ascii=False) + "\n"
+
+        return StreamingResponse(events(), media_type="application/x-ndjson", headers={"Cache-Control": "no-store"})
 
     @app.post("/api/projects/{key}/plan", response_model=planner.Draft | planner.Feedback)
     def plan(key: str, body: PlanRequest, request: Request):

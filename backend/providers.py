@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import json
 import re
 import socket
-from typing import Literal
+from typing import AsyncIterator, Literal
 from urllib.parse import urlsplit
 
 import httpx
@@ -97,10 +98,14 @@ def _post(connection: Connection, api_key: str, endpoint: str, body: dict,
     response = httpx.post(_request_url(connection, endpoint), headers=_headers(connection, api_key),
                           json=body, timeout=REQUEST_TIMEOUT, follow_redirects=False)
     response.raise_for_status()
-    if len(response.content) > MAX_RESPONSE_BYTES:
+    return _decode_completion(response.content, anthropic, json_mode)
+
+
+def _decode_completion(content: bytes, anthropic: bool, json_mode: bool) -> dict:
+    if len(content) > MAX_RESPONSE_BYTES:
         raise ProviderError("服务返回内容过大，无法处理。")
     try:
-        data = response.json()
+        data = json.loads(content)
         if not isinstance(data, dict):
             raise ValueError
         if anthropic:
@@ -146,7 +151,7 @@ def list_models(connection: Connection, api_key: str) -> list[str]:
         raise ProviderError("服务返回的模型列表格式无法识别。") from None
 
 
-def complete(connection: Connection, api_key: str, messages: list[dict], max_tokens: int, **options) -> dict:
+def _completion_request(connection, api_key, messages, max_tokens, options):
     _check_key(api_key)
     if not connection.model.strip():
         raise ProviderError("请先选择要使用的模型。")
@@ -155,7 +160,7 @@ def complete(connection: Connection, api_key: str, messages: list[dict], max_tok
         body = {"model": connection.model, "messages": messages, token_field: max_tokens, "stream": False, **options}
         if urlsplit(connection.base_url).hostname == "api.deepseek.com":
             body["thinking"] = {"type": "disabled"}
-        return _post(connection, api_key, "chat/completions", body)
+        return "chat/completions", body, False
 
     system = [message["content"] for message in messages if message.get("role") == "system"]
     conversation = [{"role": message.get("role"), "content": message.get("content")}
@@ -167,4 +172,79 @@ def complete(connection: Connection, api_key: str, messages: list[dict], max_tok
     json_mode = bool(response_format and response_format.get("type") == "json_object")
     if json_mode:
         body["system"] = (body.get("system", "") + "\n\n只返回合法 JSON，不要添加解释；输出必须是 JSON 对象。").strip()
-    return _post(connection, api_key, "messages", body, anthropic=True, json_mode=json_mode)
+    return "messages", body, json_mode
+
+
+def complete(connection: Connection, api_key: str, messages: list[dict], max_tokens: int, **options) -> dict:
+    endpoint, body, json_mode = _completion_request(connection, api_key, messages, max_tokens, options)
+    return _post(connection, api_key, endpoint, body, anthropic=connection.protocol == "anthropic", json_mode=json_mode)
+
+
+def _stream_event(event: bytes, anthropic: bool) -> tuple[str, bool]:
+    """Extract only visible text, ignoring keepalives, usage and reasoning."""
+    try:
+        lines = event.decode("utf-8").splitlines()
+        payload = "\n".join(line[5:].lstrip() for line in lines if line.startswith("data:"))
+        if not payload:
+            return "", False
+        if payload == "[DONE]":
+            return "", True
+        data = json.loads(payload)
+        if "error" in data or data.get("type") == "error":
+            raise ProviderError("服务流式请求失败。")
+        if anthropic:
+            kind = data.get("type") or next((line[6:].strip() for line in lines if line.startswith("event:")), "")
+            if kind != "content_block_delta":
+                return "", kind == "message_stop"
+            delta = data["delta"]
+            return (delta["text"] if delta.get("type") == "text_delta" else ""), False
+        if data.get("choices") == [] and "usage" in data:
+            return "", False
+        choice = data["choices"][0]
+        return choice.get("delta", {}).get("content") or "", choice.get("finish_reason") is not None
+    except ProviderError:
+        raise
+    except (ValueError, TypeError, KeyError, IndexError, AttributeError):
+        raise ProviderError("服务返回的数据格式无法识别。") from None
+
+
+async def stream_text(connection: Connection, api_key: str, messages: list[dict], max_tokens: int,
+                      **options) -> AsyncIterator[str]:
+    endpoint, body, json_mode = _completion_request(connection, api_key, messages, max_tokens, options)
+    body["stream"] = True
+    anthropic = connection.protocol == "anthropic"
+    # The DNS safety check can block, so keep it off the desktop server's event loop.
+    url = await asyncio.to_thread(_request_url, connection, endpoint)
+    pending = bytearray()
+    total = 0
+    async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT, follow_redirects=False) as client:
+        async with client.stream("POST", url, headers=_headers(connection, api_key), json=body) as response:
+            response.raise_for_status()
+            single = response.headers.get("content-type", "").lower().startswith("application/json")
+            async for chunk in response.aiter_bytes():
+                total += len(chunk)
+                if total > MAX_RESPONSE_BYTES:
+                    raise ProviderError("服务返回内容过大，无法处理。")
+                pending.extend(chunk)
+                if single:
+                    continue
+                while match := re.search(rb"\r?\n\r?\n", pending):
+                    text, done = _stream_event(bytes(pending[:match.start()]), anthropic)
+                    del pending[:match.end()]
+                    if not isinstance(text, str):
+                        raise ProviderError("服务返回的数据格式无法识别。")
+                    if text:
+                        yield text
+                    if done:
+                        return
+            if single:
+                result = _decode_completion(bytes(pending), anthropic, json_mode)
+                yield result["choices"][0]["message"]["content"]
+                return
+            if pending.strip():
+                text, done = _stream_event(bytes(pending), anthropic)
+                if text and isinstance(text, str):
+                    yield text
+                if done:
+                    return
+            raise ProviderError("服务流式响应意外结束。")

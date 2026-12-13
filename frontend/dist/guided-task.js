@@ -72,13 +72,14 @@ export function createGuidedTask(request, upload, file) {
     return uploaded;
   }
 
-  async function prepare({ mode, task = "", connection, key } = {}) {
+  async function prepare({ mode, task = "", connection, key, chat, signal } = {}) {
     if (!["review", "report", "online"].includes(mode)) throw new Error("请选择有效的任务类型。");
     if ((mode === "review" || mode === "report") && !file) throw new Error("此任务需要先选择文件。");
     if (mode === "online") {
       if (!task.trim()) throw new Error("请填写任务描述。");
       validateConnection(connection);
       if (!key) throw new Error("请填写本次使用的 API Key。");
+      if (chat && !file) return chat(null);
     }
     const currentProject = await ensureProject(task);
     let workflow;
@@ -93,7 +94,8 @@ export function createGuidedTask(request, upload, file) {
       workflow = reportFlow(asset.id, asset.name || file.name);
     } else {
       if (file) await ensureFile();
-      result = await request(`/projects/${currentProject.id}/plan`, "POST", {
+      signal?.throwIfAborted();
+      result = chat ? await chat(currentProject.id) : await request(`/projects/${currentProject.id}/plan`, "POST", {
         task: task.trim(), connection: validateConnection(connection),
       }, key);
       if (result?.status !== "draft") return { id: currentProject.id, ...result };
@@ -108,6 +110,7 @@ export function createGuidedTask(request, upload, file) {
     if (mode !== "online" && external) {
       throw new Error("本地任务包含外发节点，已阻止执行。");
     }
+    signal?.throwIfAborted();
     await request(`/projects/${currentProject.id}/workflow`, "PUT", workflow);
     return { id: currentProject.id, status: "draft", workflow, external };
   }

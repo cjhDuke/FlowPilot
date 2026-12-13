@@ -32,7 +32,11 @@ FlowPilot 采用 **本地优先（Local-First）、单机一体化** 架构，�
 
 桌面端的服务端口会变化，非敏感的供应商配置通过 `GET /api/settings/models` 和 `PUT /api/settings/models` 在本地 SQLite 表 `model_settings` 保存并恢复。序列化字段与接口契约均排除 API Key。
 
-首页通过 `PUT /api/projects/guided/{operation}` 创建新项目，同一个操作编号可安全重试。上传文件后，本地评审使用已有协作模板，原文转报告使用读取与报告节点。在线任务调用规划接口。新项目先保存已校验的计划，用户确认后才创建运行。
+首页无附件的普通问答不创建项目。附加文件后发送任务时，通过 `PUT /api/projects/guided/{operation}` 创建新项目，同一个操作编号可安全重试。上传文件后，本地评审使用已有协作模板，原文转报告使用读取与报告节点。新项目先保存已校验的计划，用户确认后才创建运行。
+
+`POST /api/chat` 接收消息、连接配置、可选项目 ID 和当前供应商最近六轮完整问答。浏览器只在内存保留本页对话，切换供应商或接口地址时隔离上下文。服务按项目 ID 读取文件名和 ID，不将文件正文带入聊天。高级编辑继续使用原有的 `/plan` 接口。
+
+`providers.stream_text` 读取供应商 SSE 正文增量，兼容直接返回 JSON 的服务。`planner.chat` 隔离模型回复末尾的 `<flowpilot-plan>` 草稿，共用规划器的图校验与文件归属检查。浏览器通过 `chat-stream.js` 消费 NDJSON 的 `delta`、`done` 和 `error` 事件。只有完整的 `done/draft` 才能展示可执行计划。停止生成会中止请求，保留已经显示的文本。
 
 `POST /api/providers/models` 和 `POST /api/providers/test` 使用 `connection` 对象，字段为 `protocol`、`base_url` 和 `model`。前者只查模型目录，后者发送单条简短探测消息。规划和运行可携带同一对象。未传对象的旧调用仍使用 DeepSeek。工作流中已有的 `mode: "DeepSeek"` 保持兼容，在界面显示为“在线模型”，实际调用服从本次请求。
 

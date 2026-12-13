@@ -27,7 +27,7 @@
 .fp-home p.start-hint{font-size:15px;line-height:1.65;text-align:center;margin:0 8px 24px;color:#304866}
 .fp-prompt{position:relative;isolation:isolate;padding:8px 15px 14px;border-radius:30px}
 .fp-prompt .prompt-surface{position:absolute;inset:0;z-index:-1;border-radius:inherit;--lg-glass:#f3f8ff54;--lg-blur:8px;--lg-rim-shine:.78}
-.fp-prompt textarea{display:block;background:transparent;width:100%;height:96px;padding:15px 11px;border:none;resize:none;font:inherit;font-size:16px;outline:none;color:inherit}
+.fp-prompt textarea{display:block;background:transparent;width:100%;min-height:68px;padding:12px 9px;border:none;resize:none;font:inherit;font-size:16px;line-height:1.6;outline:none;color:inherit}
 .fp-prompt textarea::placeholder{color:#51617c}
 .fp-prompt:has(>textarea:focus){
   box-shadow:0 0 0 1.5px #416db4b3,0 0 0 5px #f6fbff66,0 9px 28px #4479d421
@@ -48,10 +48,8 @@
 .task-hint{display:flex;align-items:center;justify-content:space-between;gap:10px;color:#405370;font-size:13px;line-height:1.55;margin:12px 6px 0}
 .task-hint span{overflow-wrap:anywhere}
 .task-hint button{flex:none}
-.fp-dialog.model-settings,.fp-dialog.guide-dialog{--lg-glass:#f7fafffa}
+.fp-dialog.model-settings{--lg-glass:#f7fafffa}
 .fp-dialog.model-settings{--lg-dialog-width:510px}
-.fp-dialog.guide-dialog{--lg-dialog-width:530px}
-.guide-dialog p{overflow-wrap:anywhere}
 .model-settings form{gap:12px}
 .model-settings label{display:grid;grid-template-columns:minmax(0,1fr);gap:4px;min-width:0;font-size:14px;color:#192b48}
 .model-settings small{font-size:13px;color:#445674;overflow-wrap:anywhere;line-height:1.5}
@@ -61,7 +59,7 @@
 .model-field-row,.provider-fields{display:grid;align-items:end;grid-template-columns:minmax(0,1fr) auto;gap:12px}
 .provider-fields{grid-template-columns:1fr 1fr}
 .model-field-row>button{margin-bottom:1px}
-.model-settings .lg-sheet-title,.guide-dialog .lg-sheet-title{font-size:18px}
+.model-settings .lg-sheet-title{font-size:18px}
 .fp-shell .fp-send:focus-visible,.app .composer .task-entry[data-focus-ring]{
   outline-color:transparent;
   box-shadow:0 0 0 2px #416db4b3,0 0 0 5px #f6fbff66
@@ -108,6 +106,49 @@
 .trial-download{display:inline-flex;align-items:center;justify-content:center;padding:0 18px;min-height:40px;background:#245bc5;border-radius:24px;color:white;text-decoration:none;font-size:15px;font-weight:500}
 .trial-download:hover{background:#174a9b}
 .fp-warning{position:fixed;bottom:24px;left:50%;translate:-50% 0;max-width:95%;z-index:10;background:#f8fbff;color:#972f31;padding:8px 15px;border-radius:20px;overflow-wrap:anywhere}
+
+/* Active conversation. Only the transcript scrolls, leaving the input in reach. */
+.fp-home.chat-screen{display:flex;flex-direction:column;padding-block:18px 24px;overflow:hidden}
+.chat-header,.chat-author,.chat-actions{display:flex;align-items:center;gap:10px}
+.chat-header{justify-content:space-between;padding:0 4px 14px;font-size:16px;min-height:44px}
+.chat-log{min-height:0;flex:1;overflow-y:auto;overscroll-behavior:contain;padding:12px 14px 18px 4px;
+  margin-right:-14px;overflow-wrap:anywhere;font-size:16px;line-height:1.78}
+.chat-turn+.chat-turn{margin-top:32px}
+.chat-user{width:fit-content;max-width:84%;margin-left:auto;white-space:pre-wrap;background:#356bdc;
+  color:white;border-radius:22px 22px 6px 22px;padding:10px 18px;box-shadow:0 3px 10px #14478c16}
+.chat-user small{display:block;color:white;opacity:.95;padding-bottom:3px}
+.chat-assistant{margin:20px 0 6px}
+.chat-author{font-size:14px;line-height:1.4;margin-bottom:8px}
+.chat-author svg{width:23px;height:23px;color:#3166c8;flex:none}
+.chat-author small{color:#445a77;font-size:13px}
+.chat-text{white-space:pre-wrap;user-select:text}
+.chat-text.streaming::after,.chat-wait::after{content:"";display:inline-block;vertical-align:middle;
+  width:8px;height:8px;border-radius:50%;margin-inline:6px;background:#386ed7;animation:chat-pulse 1s ease-in-out infinite alternate}
+@keyframes chat-pulse{to{opacity:.32}}
+@media(prefers-reduced-motion:reduce){.chat-text.streaming::after,.chat-wait::after{animation:none}}
+.chat-error,.chat-wait{color:#374d6b;margin:4px 0;font-size:15px}
+.chat-plan{border:1px solid #ffffffbd;background:#f7faffad;border-radius:20px;margin:12px 0;padding:16px 20px}
+.chat-plan p{margin:4px 0;font-size:14px;color:#344864}
+.chat-plan li{margin:6px 0}
+.chat-plan ol{margin:10px 0}
+.chat-actions{flex-wrap:wrap;margin-top:14px}
+.chat-screen .fp-prompt{flex:none}
+.chat-screen .fp-prompt .prompt-surface{--lg-glass:#f5faffc4}
+.chat-screen textarea{min-height:54px;max-height:18dvh}
+.fp-tools .chat-stop svg{fill:currentColor}
+.fp-tools :is(.chat-stop,.chat-send){flex:none;--lg-control-size:40px}
+.fp-tools :is(.chat-stop,.chat-send) svg{width:21px;height:21px}
+@media(max-width:520px),(max-height:540px){
+  .fp-home.chat-screen{padding-block:4px 10px}
+  .chat-log{font-size:15px;margin-right:-6px;padding-right:8px}
+  .chat-screen .fp-prompt{padding:4px 10px 8px;border-radius:22px}
+  .chat-screen .task-hint{margin:6px 2px 0;font-size:12px}
+  .chat-header{padding-bottom:4px}
+}
+@media(max-height:540px){
+  .fp-home.chat-screen{overflow-y:auto}
+  .chat-log{min-height:160px}
+}
 @media(max-width:1000px){.fp-shell{--lg-sidebar-width:140px}.product{gap:3px}}
 @media(max-width:740px){
   .fp-shell{padding-top:76px}

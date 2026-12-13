@@ -89,7 +89,8 @@ async function check() {
   const temp = fs.mkdtempSync(path.join(require('node:os').tmpdir(),'flowpilot-ui-'))
   const bundled = path.join(root,'runtime/python.exe')
   const python = process.env.FLOWPILOT_PYTHON || (fs.existsSync(bundled) ? bundled : 'python')
-  const server = spawn(python,[path.join(root,'desktop/host.py')],{
+  const host=process.argv.includes('--guided')?'frontend/chat-test-host.py':'desktop/host.py'
+  const server = spawn(python,[path.join(root,host)],{
     env:{...process.env,FLOWPILOT_DB:path.join(temp,'test.db'),PYTHONDONTWRITEBYTECODE:'1'}
   })
   const exit = once(server,'exit')
@@ -132,7 +133,7 @@ async function check() {
     await checkPromptFocus()
     assert.equal(await p.locator('.fp-tools').getByText('生成草稿').count(),0)
     // Ignore Glisse's inert copy of the button during the release animation.
-    const homeSend=p.locator('.fp-tools').getByRole('button',{name:'预览计划',exact:true})
+    const homeSend=p.locator('.fp-tools').getByRole('button',{name:'发送消息',exact:true})
     assert.ok(await homeSend.isEnabled())
     assert.equal(await homeSend.getAttribute('data-variant'),'filled')
     await p.keyboard.press('Tab')
@@ -418,11 +419,14 @@ async function check() {
     await homeSend.click()
     await p.fill('dialog[open] input[type=password]','local-test')
     let planned=false
-    await p.route('**/api/projects/*/plan',async route=>{
+    await p.route(/\/api\/(chat|projects\/[^/]+\/plan)$/,async route=>{
+      const chat=route.request().url().endsWith('/chat')
       planned=route.request().headers().authorization==='Bearer local-test' &&
         route.request().postDataJSON().connection.model==='deepseek-flash'
-      const files=await (await p.request.get(route.request().url().replace(/plan$/,'files'))).json()
-      await route.fulfill({json:{status:'draft',workflow:{version:1,nodes:[
+      const fileUrl=chat?new URL('/api/projects/'+route.request().postDataJSON().project_id+'/files',url).href:
+        route.request().url().replace(/plan$/,'files')
+      const files=await (await p.request.get(fileUrl)).json()
+      await route.fulfill({json:{...(chat?{type:'done'}:{}),status:'draft',workflow:{version:1,nodes:[
         {id:'source',tool:'read',params:{file_id:files[0].id},x:0,y:0},
         {id:'report1',tool:'report',params:{title:'报告'},x:280,y:0}],edges:[{source:'source',target:'report1'}]}}})
     })

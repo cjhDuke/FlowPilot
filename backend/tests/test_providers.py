@@ -1,8 +1,12 @@
+import asyncio
 import json
+
 import httpx
 import pytest
 
 import providers
+
+_REAL_ASYNC_CLIENT = httpx.AsyncClient
 
 
 def conn(protocol="openai", base_url="https://api.openai.com/v1", model="m1"):
@@ -98,3 +102,101 @@ def test_provider_formats_are_safe_and_http_errors_passthrough(monkeypatch):
 def test_empty_model_refused():
     with pytest.raises(providers.ProviderError):
         providers.complete(conn(model=""), "secret", [], 5)
+
+
+class ChunkStream(httpx.AsyncByteStream):
+    def __init__(self, chunks):
+        self.chunks = chunks
+        self.closed = False
+
+    async def __aiter__(self):
+        for chunk in self.chunks:
+            yield chunk
+
+    async def aclose(self):
+        self.closed = True
+
+
+def install_stream(monkeypatch, chunks, content_type="text/event-stream", status=200):
+    seen = {}
+    stream = ChunkStream(chunks)
+    async def handler(request):
+        seen["request"] = request
+        return httpx.Response(status, headers={"content-type": content_type}, stream=stream, request=request)
+    def client_factory(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return _REAL_ASYNC_CLIENT(*args, **kwargs)
+    monkeypatch.setattr(providers.httpx, "AsyncClient", client_factory)
+    return seen, stream
+
+
+def collect(generator):
+    async def run():
+        return [part async for part in generator]
+    return asyncio.run(run())
+
+
+def test_openai_stream_chunks_and_request_safety(monkeypatch):
+    chunks = [b'data: {"choices":[{"delta":{"content":"he"},"finish_reason":null}]}\n\n',
+              b'data: {"choices":[{"delta":{"reasoning_content":"secret"},"finish_reason":null}]}\n\n',
+              b'data: {"choices":[{"delta":{"content":"llo"},"finish_reason":null}]}\n\n', b'data: [DONE]\n\n']
+    seen, _ = install_stream(monkeypatch, [chunks[0][:17], chunks[0][17:], *chunks[1:]])
+    assert collect(providers.stream_text(conn(), "secret", [{"role": "user", "content": "hi"}], 12,
+                                         stream=False)) == ["he", "llo"]
+    request = seen["request"]
+    body = json.loads(request.content)
+    assert body["stream"] is True and body["max_completion_tokens"] == 12
+    assert request.headers["authorization"] == "Bearer secret"
+
+
+def test_deepseek_and_messages_stream_protocol(monkeypatch):
+    chunks = [b'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n']
+    seen, _ = install_stream(monkeypatch, chunks)
+    assert collect(providers.stream_text(conn(base_url="https://api.deepseek.com/v1"), "secret", [], 5)) == ["ok"]
+    assert json.loads(seen["request"].content)["thinking"] == {"type": "disabled"}
+
+    body = (b'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Hi"}}\n\n'
+            b'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"hidden"}}\n\n'
+            b'event: message_stop\ndata: {"type":"message_stop"}\n\n')
+    seen, _ = install_stream(monkeypatch, [body[:23], body[23:]])
+    c = conn("anthropic", "https://api.anthropic.com/v1", "m")
+    assert collect(providers.stream_text(c, "secret", [{"role": "system", "content": "rules"}], 8)) == ["Hi"]
+    request_body = json.loads(seen["request"].content)
+    assert request_body["stream"] and request_body["system"] == "rules"
+    assert "response_format" not in request_body
+    assert request_body["messages"] == []
+
+
+def test_stream_json_fallback_truncation_http_error_and_size(monkeypatch):
+    seen, _ = install_stream(monkeypatch, [b'{"choices":[{"message":{"content":"ok"}}]}'], "application/json")
+    assert collect(providers.stream_text(conn(), "secret", [], 5)) == ["ok"]
+    assert json.loads(seen["request"].content)["stream"] is True
+
+    install_stream(monkeypatch, [b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'])
+    with pytest.raises(providers.ProviderError, match="意外结束"):
+        collect(providers.stream_text(conn(), "secret", [], 5))
+
+    install_stream(monkeypatch, [b"unauthorized"], status=401)
+    with pytest.raises(httpx.HTTPStatusError):
+        collect(providers.stream_text(conn(), "secret", [], 5))
+
+    monkeypatch.setattr(providers, "MAX_RESPONSE_BYTES", 4)
+    install_stream(monkeypatch, [b"12345"], "application/json")
+    with pytest.raises(providers.ProviderError, match="过大"):
+        collect(providers.stream_text(conn(), "secret", [], 5))
+
+
+def test_stream_ping_utf8_and_early_close(monkeypatch):
+    payload = ('event: ping\r\ndata: {"type":"ping"}\r\n\r\n'
+               'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"你好"}}\n\n'
+               'data: {"type":"message_stop"}\n\n').encode()
+    split = payload.index("你".encode()) + 1
+    _, source = install_stream(monkeypatch, [payload[:split], payload[split:]])
+
+    async def stop():
+        chunks = providers.stream_text(conn("anthropic"), "secret", [], 5)
+        assert await anext(chunks) == "你好"
+        await chunks.aclose()
+
+    asyncio.run(stop())
+    assert source.closed

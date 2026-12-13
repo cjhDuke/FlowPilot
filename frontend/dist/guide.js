@@ -1,16 +1,20 @@
 import {createGuidedTask} from './guided-task.js'
 import {connectionFor} from './model-profiles.js'
+import {streamChat} from './chat-stream.js'
 
 export const modes=[
-  {value:'online',label:'自定义任务'},
+  {value:'online',label:'对话'},
   {value:'review',label:'需求评审'},
   {value:'report',label:'原文转报告'}
 ]
 
-export function createGuide(React,{Button,Modal},request,upload) {
+export function createGuide(React,{Button},request,upload) {
   const {createElement:h,useState,useRef,useEffect}=React
-  function useGuide({file,mode,task,profile,refresh,openProject}) {
+  function useGuide({file,mode,task,setTask,profile,refresh,openProject}) {
     const session=useRef(null), lock=useRef(false)
+    const controller=useRef(null)
+    const [turns,setTurns]=useState([])
+    const updateLast=patch=>setTurns(all=>[...all.slice(0,-1),{...all.at(-1),...patch}])
     const [step,setStep]=useState('')
     const [plan,setPlan]=useState(null)
     const [notice,message]=useState('')
@@ -36,22 +40,40 @@ export function createGuide(React,{Button,Modal},request,upload) {
     async function prepare(chosen=profile) {
       if(lock.current)return
       lock.current=true
+      const online=mode==='online'
+      const prompt=online?task.trim():modes.find(item=>item.value===mode).label
+      const scope=online?JSON.stringify([chosen.id,chosen.protocol,chosen.base_url]):null
+      const abort=new AbortController()
+      controller.current=abort
+      setTurns(old=>[...old,{prompt,scope,model:online?chosen.model:null,file:file?.name,answer:''}])
+      setTask('')
       message('');setPlan(null);setStep('preparing')
-      selected.current=mode==='online'?chosen:null
+      selected.current=online?chosen:null
       try{
         session.current??=createGuidedTask(request,upload,file)
-        const next=await session.current.prepare({mode,task,connection:connectionFor(chosen),key:chosen.key})
+        const connection=connectionFor(chosen)
+        // Never forward a previous provider's conversation to a different endpoint.
+        const history=turns.slice(turns.findLastIndex(t=>t.scope!==scope)+1)
+          .filter(t=>t.complete&&t.answer).slice(-6).flatMap(t=>[
+            {role:'user',content:t.prompt},{role:'assistant',content:t.answer.slice(0,6000)}])
+        let answer=''
+        const chat=projectId=>streamChat({task:prompt,connection,key:chosen.key,projectId,history,
+          signal:abort.signal,onDelta:text=>{answer+=text;updateLast({answer})}})
+        const next=await session.current.prepare({mode,task,connection,key:chosen.key,chat:online?chat:null,signal:abort.signal})
+        abort.signal.throwIfAborted()
+        updateLast({complete:true})
         if(next.status==='draft'){
           setPlan(next)
           setStep('confirm')
         }else{
-          message(next.message||'请补充任务描述后重试。')
-          setStep('feedback')
+          selected.current=null
+          setStep('reply')
         }
       }catch(error){
-        message(error.message)
+        updateLast({error:abort.signal.aborted?'已停止生成。':error.message})
+        selected.current=null
         setStep('feedback')
-      }finally{lock.current=false}
+      }finally{lock.current=false;controller.current=null}
     }
     async function run(){
       if(lock.current)return
@@ -80,52 +102,80 @@ export function createGuide(React,{Button,Modal},request,upload) {
       try{
         await refresh()
         openProject(plan.id,results)
-        session.current=null
-        selected.current=null
-        setStep('')
-        message('')
+        reset()
       }catch{
         message('暂时无法打开项目，已保存的任务可在“我的项目”中查看。')
         setStep('feedback')
       }
     }
-    function close(){
+    function reset(){
+      session.current=null
+      setTurns([])
+      setPlan(null)
       selected.current=null
       setStep('')
       message('')
+    }
+    function close(){
+      if(lock.current)return
+      setTask(mode==='online'?turns.at(-1)?.prompt||'':'')
+      if(mode==='online'){
+        selected.current=null
+        setPlan(null)
+        message('')
+        setStep('reply')
+      }else{setTurns([]);setStep('');setPlan(null);message('')}
       refresh().catch(()=>{})
     }
-    return {step,plan,notice,progress,prepare,run,enter,close,profile:selected.current}
+    return {step,turns,plan,notice,progress,prepare,run,enter,close,reset,profile:selected.current,
+      busy:step==='preparing'||step==='running',stop:()=>controller.current?.abort()}
   }
 
-  function Guide({guide:g,tools,file,mode}){
-    const {step,plan,profile,notice,progress}=g
-    const busy=step==='preparing'||step==='running'
-    const titles={preparing:'正在准备计划',confirm:'确认任务计划',running:'正在处理文件',
-      feedback:'请检查任务信息',failed:'任务未完成',retry:'查询本次运行'}
-    const button=(name,onClick,primary=false)=>h(Button,{type:'button',onClick,variant:primary?'filled':undefined},name)
+  function Guide({guide:g,tools,mode,logo,newChat}){
+    const {step,turns,plan,profile,notice,progress}=g
+    const log=useRef(null),follow=useRef(true)
+    const last=turns.at(-1)
+    const button=(name,onClick,primary=false)=>h(Button,{type:'button',size:'md',onClick,variant:primary?'filled':undefined},name)
     const labels=plan?.workflow.nodes.map(n=>tools[n.tool].label)
     const running=progress?.steps.filter(s=>s.status==='RUNNING').map(s=>plan.workflow.nodes.find(n=>n.id===s.node))
     const finished=progress?.steps.filter(s=>s.status==='SUCCESS').length
-    return h(Modal,{className:'fp-dialog guide-dialog',size:'lg',open:!!step,title:titles[step],
-      dismissible:!busy,closeButton:false,onOpenChange:v=>{if(!v&&!busy)g.close()},
-      footer:busy?null:h(React.Fragment,null,
-        button(step==='confirm'?'返回修改':'返回首页',g.close),
-        step==='confirm'&&button('编辑工作流',()=>g.enter(false)),
-        step==='confirm'&&button('确认并运行',g.run,true),
-        step==='failed'&&button('查看运行详情',()=>g.enter(true),true),
-        step==='retry'&&button('查询并继续',g.run,true))},
-      busy&&h('p',{role:'status'},step==='preparing'?
-        mode==='online'?'正在根据任务和文件信息生成计划，尚未执行。':'正在检查文件和任务步骤…':
-        progress?'已完成 '+finished+' / '+labels.length+' 步 '+running.filter(Boolean).map(n=>tools[n.tool].label).join('、'):'已提交，正在等待结果…'),
-      step==='confirm'&&h('section',{className:'trial-plan'},
-        h('p',{className:'trial-source'},file?.name||'本次任务'),
-        h('p',null,labels.includes('生成报告')?'完成后可预览并下载 Markdown 报告。':'完成后可在结果页查看各步骤的输出。'),
-        h('ol',null,labels.map((label,i)=>h('li',{key:i},label))),
-        h('p',{className:'trial-note'},plan.external?
-          '确认后将向 '+profile.name+'（'+profile.base_url+'）发送所需正文或原文摘录，使用 '+profile.model+'，可能产生费用。':
-          '接下来的步骤仅在本机运行，不会发送文件正文。')),
-      notice&&h('p',{role:busy?'status':'alert'},notice))
+    React.useLayoutEffect(()=>{
+      const el=log.current
+      if(step==='preparing'&&!last.answer)follow.current=true
+      if(follow.current)el.scrollTop=el.scrollHeight
+    },[turns,step,progress,notice])
+    const planCard=step==='confirm'&&h('section',{className:'trial-plan chat-plan','aria-label':'任务计划'},
+      h('strong',null,'确认任务计划'),
+      h('p',null,labels.includes('生成报告')?'完成后可预览并下载 Markdown 报告。':'完成后可在结果页查看各步骤的输出。'),
+      h('ol',null,labels.map((label,i)=>h('li',{key:i},label))),
+      h('p',{className:'trial-note'},plan.external?
+        '确认后将向 '+profile.name+'（'+profile.base_url+'）发送所需正文或原文摘录，使用 '+profile.model+'，可能产生费用。':
+        '接下来的步骤仅在本机运行，不会发送文件正文。'))
+    const status=step==='running'?
+      progress?'已完成 '+finished+' / '+labels.length+' 步 '+running.filter(Boolean).map(n=>tools[n.tool].label).join('、'):'已提交，正在等待结果…':
+      step==='preparing'&&!last.answer?(mode==='online'?'正在思考':'正在检查文件和任务步骤'):''
+    const actions=step==='confirm'||step==='failed'||step==='retry'||step==='feedback'
+    return h(React.Fragment,null,
+      h('header',{className:'chat-header'},h('strong',null,mode==='online'?'对话':last.prompt),
+        !g.busy&&mode==='online'&&button('新对话',newChat)),
+      h('div',{className:'chat-log',role:'log','aria-label':'对话记录',ref:log,
+        onScroll:e=>{const el=e.currentTarget;follow.current=el.scrollHeight-el.clientHeight-el.scrollTop<64}},
+        ...turns.map((turn,i)=>h('article',{className:'chat-turn',key:i},
+          h('div',{className:'chat-user'},turn.file&&h('small',null,turn.file),turn.prompt),
+          h('div',{className:'chat-assistant'},
+            h('div',{className:'chat-author'},logo,h('strong',null,'FlowPilot'),turn.model&&h('small',null,turn.model)),
+            turn.answer&&h('div',{className:'chat-text'+(turn===last&&step==='preparing'?' streaming':'')},turn.answer),
+            turn.error&&h('p',{className:'chat-error'},turn.error),
+            turn===last&&h(React.Fragment,null,
+              status&&h('div',{role:'status',className:'chat-wait'},status),
+              planCard,
+              notice&&h('p',{role:'status'},notice),
+              actions&&h('div',{className:'chat-actions'},
+                button(step==='confirm'?'返回修改':mode==='online'?'重新编辑':'返回首页',g.close),
+                step==='confirm'&&button('编辑工作流',()=>g.enter(false)),
+                step==='confirm'&&button('确认并运行',g.run,true),
+                step==='failed'&&button('查看运行详情',()=>g.enter(true),true),
+                step==='retry'&&button('查询并继续',g.run,true))))))))
   }
   return {useGuide,Guide}
 }
