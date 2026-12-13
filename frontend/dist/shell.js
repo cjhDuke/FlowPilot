@@ -4,6 +4,8 @@ import {createGuide,modes} from './guide.js'
 import {installPressMotion} from './press.js'
 import {paintSky} from './sky.js'
 import {createTrialDialog} from './trial-dialog.js'
+import {documentError,documentHint,documentTypes} from './documents.js'
+import {useNotice} from './notice.js'
 
 const paths = {
   play:'M8 5.8a1 1 0 0 1 1.5-.87l10 6.2a1 1 0 0 1 0 1.74l-10 6.2A1 1 0 0 1 8 18.2Z',
@@ -81,7 +83,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     const [query,search] = useState('')
     const [name,rename] = useState('')
     const [busy,wait] = useState(false)
-    const [error,fail] = useState('')
+    const [error,fail] = useNotice(React)
     const [trial,setTrial] = useState(false)
     const [recent,setRecent] = useState({})
     const picker = useRef(null), sky = useRef(null)
@@ -184,7 +186,8 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
       const f=event.target.files[0]
       event.target.value=''
       if(!f) return
-      if(!/\.(pdf|txt)$/i.test(f.name)||f.size>2097152) return fail('请选择不超过 2 MiB 的 TXT 或 PDF 文件。')
+      const problem=documentError(f)
+      if(problem)return fail(problem)
       fail('');setFile(f)
     }
     const projects=[...nav.projects].reverse().filter(p=>page!==2||p.name.toLowerCase().includes(query.trim().toLowerCase()))
@@ -211,9 +214,9 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
                 h('strong',null,mode==='review'?'检查需求风险，生成验收建议':'把文档原文整理为 Markdown 报告'),
                 h('p',null,mode==='review'?'选择用 R1、R2 或数字编号的需求文档。按本地规则评审，无需密钥。':'提取文件文字并加上标题，保留原文，不做 AI 总结。无需密钥。')),
             h('div',{className:'fp-tools'},
-              h('input',{type:'file',hidden:true,ref:picker,accept:'.txt,.pdf',onChange:chooseFile}),
+              h('input',{type:'file',hidden:true,ref:picker,accept:documentTypes,onChange:chooseFile}),
               btn(h('span',{className:'file-caption'},file?file.name:'添加文件'),()=>picker.current.click(),
-                {size:'md',disabled:locked,icon:icon('clip'),title:file?.name||'TXT 或 PDF，最大 2 MiB'}),
+                {size:'md',disabled:locked,icon:icon('clip'),title:file?.name||documentHint}),
               file&&btn('×',()=>setFile(null),{size:'sm',disabled:locked,'aria-label':'移除文件'}),
               online&&h(Selectors,{models,disabled:locked}),
               online&&!profile.key&&btn('设置密钥',()=>models.edit(profile),{size:'sm',disabled:locked}),

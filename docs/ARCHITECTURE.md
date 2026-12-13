@@ -22,11 +22,15 @@ FlowPilot 采用 **本地优先（Local-First）、单机一体化** 架构，�
 | `engine.py` | 工作流契约模型 (`Contract` / `Workflow`)、DAG 拓扑编译与校验 (`compile_graph`)、12 项工具目录 (`tool_catalog`) 与节点执行分发 (`evaluate`)。 |
 | `agents.py` | 多角色评审 Agent（需求识别 `identify`、风险评估 `risk`、验收标准 `acceptance`、综合评审 `review`），采用结构化交接对象通信，不共享自由聊天历史。 |
 | `planner.py` | 基于 DeepSeek 的任务意图解析与工作流草稿生成，输出严格受 Pydantic 校验，生成草稿绝不自动执行。 |
-| `document_tools.py` | 本地 `.txt` / `.pdf` 文档读取、章节切分、证据引用边界校验与 Markdown 报告生成。 |
+| `document_tools.py` | 章节切分、证据引用边界校验与 Markdown 报告生成。 |
 | `deepseek_api.py` | DeepSeek HTTP 客户端封装，统一超时、重试与错误码映射。 |
 | `tests/` | 覆盖文档处理 (`test_documents.py`)、工作流引擎与 API 边界 (`test_milestone.py`)、智能规划 (`test_planner.py`) 的 25 项自动化测试。 |
 
 ---
+
+### 项目文件
+
+单文件上传上限为 20 MiB。前端各入口共享 documents.js，服务端独立校验扩展名及流式累计大小。engine.py 读取 UTF-8 文本、Markdown 和文本型 PDF，office_documents.py 解析 DOCX、PPTX 正文及表格，按演示顺序读取幻灯片。Office 压缩包单项解压上限 20 MiB，合计 40 MiB。本地读取和报告流程支持大文本，分析节点保留 256000 字符限制。
 
 ### 模型调用和首页任务
 

@@ -31,7 +31,7 @@ SAMPLES = {
     "course": ("课程复习提纲", "课程资料.pdf", "demo-52b85900/B.json"),
     "requirements": ("需求开发计划", "需求样例.txt", "demo-52b85900/A.json"),
 }
-UPLOAD_LIMIT = 2 * 1024 * 1024
+UPLOAD_LIMIT = 20 * 1024 * 1024
 MAX_WORKERS = 3
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS project(id TEXT PRIMARY KEY, name TEXT NOT NULL, flow TEXT NOT NULL);
@@ -396,12 +396,14 @@ def create_app(database):
 
     @app.post("/api/projects/{key}/files", status_code=201)
     async def upload(key: str, name: str, request: Request):
-        if Path(name).suffix.lower() not in {".pdf", ".txt"}:
-            raise HTTPException(415, "仅支持 TXT 或 PDF")
+        if Path(name).suffix.lower() not in {".pdf", ".txt", ".md", ".markdown", ".docx", ".pptx"}:
+            if Path(name).suffix.lower() in {".doc", ".ppt"}:
+                raise HTTPException(415, "不支持旧版 DOC/PPT 格式，请先转换为 DOCX/PPTX")
+            raise HTTPException(415, "仅支持 TXT、PDF、MD、Markdown、DOCX 或 PPTX")
         content = bytearray()
         async for chunk in request.stream():
             if len(content) + len(chunk) > UPLOAD_LIMIT:
-                raise HTTPException(413, "文件不能超过 2 MiB")
+                raise HTTPException(413, "文件不能超过 20 MiB")
             content.extend(chunk)
         asset = uuid4().hex
         with connect() as conn:

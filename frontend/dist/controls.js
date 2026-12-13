@@ -1,3 +1,5 @@
+import {documentTypes,documentHint} from './documents.js'
+
 // Use one glass surface for all options. The list lives outside scrolling
 // inspectors and retains focus on the trigger while navigating by keyboard.
 export function createControls(React, glass, createPortal, ToolIcon) {
@@ -105,7 +107,21 @@ export function createControls(React, glass, createPortal, ToolIcon) {
   const modes=[{value:'本地',label:'本地规则'},{value:'DeepSeek',label:'在线模型'}]
   const levels=['全部','高','中','低'].map(value=>({value,label:value}))
   const labels={file_id:'来源文件',heading:'小节标题',title:'报告标题',level:'筛选级别',mode:'协作方式'}
-  function NodeEditor({node,files,busy,sample,close,edit,remove}){
+  function UploadButton({onUpload,disabled,bind=false}){
+    const picker=useRef(null)
+    const label=bind?'上传并选用':'上传文件'
+    return h(React.Fragment,null,
+      h('input',{hidden:true,type:'file',ref:picker,accept:documentTypes,disabled,
+        onChange:e=>{
+          const file=e.target.files?.[0]
+          e.target.value=''
+          if(file)onUpload(file,bind)
+        }}),
+      h(Button,{type:'button',size:'md',disabled,className:'document-upload',title:documentHint,
+        icon:glyph('M12 16V3m-5 5 5-5 5 5M4 14v5a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5'),
+        onClick:()=>picker.current.click()},label))
+  }
+  function NodeEditor({node,files,busy,sample,close,edit,remove,onUpload}){
     const {tool,label,params}=node.data
     const disabled=busy||sample
     return h('section',{className:'node-properties'},
@@ -118,6 +134,7 @@ export function createControls(React, glass, createPortal, ToolIcon) {
           [{value:'',label:'请选择文件'},...files.map(f=>({value:f.id,label:f.name}))]:null
         return h('label',{key},name,items?h(Choice,{...props,items}):h(Input,{...props,size:'md'}))
       }),
+      !sample&&tool==='read'&&h(UploadButton,{onUpload,disabled,bind:true}),
       !sample && h('div',{className:'node-actions'},
         h(Button,{size:'md',icon:trash,className:'delete-node',tint:'#ae3036',disabled:busy,onClick:remove},'删除节点')))
   }
@@ -147,5 +164,5 @@ export function createControls(React, glass, createPortal, ToolIcon) {
           h(Button,{icon:closeIcon,size:'sm',disabled:busy,'aria-label':'删除连线 '+text,title:'删除此连线',onClick:()=>disconnect(i)}))
       }))
   }
-  return {Choice,NodeEditor,Wire}
+  return {Choice,NodeEditor,Wire,UploadButton}
 }

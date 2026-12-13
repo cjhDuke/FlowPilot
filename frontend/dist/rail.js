@@ -1,3 +1,4 @@
+import {documentTypes,documentHint} from './documents.js'
 // Project navigation and the workflow tool palette for the desktop workbench.
 export function createRail(React, glass, samples, icons) {
   const {createElement: h, useState} = React
@@ -59,6 +60,9 @@ export function createRail(React, glass, samples, icons) {
     },[folded,scroll])
     return h('aside', {className:animateOpen?'rail reveal':'rail', 'aria-label':'工作台工具栏'},
       h('div', {className:'rail-content',ref:content},
+        h('section', {className:'assets', 'aria-label':'项目文件'},
+          h('div', {className:'section-title'}, h('h2', null, '项目文件'), !sample&&h('label', {className:'file-action', title:documentHint}, h(ov), h('span', null, '上传'), h('input', {type:'file', 'aria-label':'上传项目文件', accept:documentTypes, disabled:!!busy, onChange:event=>{const file=event.target.files?.[0];if(file)onUpload(file);event.target.value=''}}))),
+          h('div', {className:'files'}, files.map(file=>h('div', {className:'file-row', title:file.name, key:file.id}, file.name.toLowerCase().endsWith('.pdf')?h(Ov):h(Qc), h('span', null, file.name))), !files.length&&h('p',{className:'subtle'},'MD · TXT · PDF · DOCX · PPTX'))),
         h(Projects, {navigation}),
         h('section', {className:'palette', 'aria-label':'工具库'},
           h('div', {className:'section-title'}, h('h2', null, '工具库')),
@@ -68,9 +72,6 @@ export function createRail(React, glass, samples, icons) {
             const title=(sample?'点击「使用此流程」后可编辑':'添加'+tool.label)+(hint?' · '+hint:'')
             return h('button', {key, className:'tool-btn', 'aria-label':tool.label, 'aria-description':hint||undefined, title, disabled:!!busy||!!sample, draggable:!sample&&!busy, onDragStart:event=>event.dataTransfer.setData('flow-tool',key), onClick:()=>add(key)},
               toolGlyph(key),h('span', {className:'tool-label'}, tool.label))
-          }))),
-        h('section', {className:'assets', 'aria-label':'项目文件'},
-          h('div', {className:'section-title'}, h('h2', null, '项目文件'), !sample&&!busy&&h('label', {className:'file-action', title:'上传 TXT 或 PDF，最大 2 MiB'}, h(ov), h('span', null, '上传'), h('input', {type:'file', 'aria-label':'上传 TXT / PDF（不超过 2 MiB）', accept:'.txt,.pdf', disabled:!!busy, onChange:event=>{const file=event.target.files?.[0];if(file)onUpload(file);event.target.value=''}}))),
-          h('div', {className:'files'}, files.map(file=>h('div', {className:'file-row', title:file.name, key:file.id}, file.name.toLowerCase().endsWith('.pdf')?h(Ov):h(Qc), h('span', null, file.name))), !files.length&&h('p',{className:'subtle'},'TXT 或 PDF · 最大 2 MiB')))))
+          })))))
   }
 }

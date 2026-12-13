@@ -27,6 +27,19 @@ def upload(client, path, name):
     return response.json()["id"]
 
 
+def test_large_markdown_report(service):
+    client, path, _ = service
+    text = "# 第一章\n" + "资料内容\n" * 170_000 + "末尾内容"
+    assert len(text.encode()) > 2 * 1024 * 1024
+    uploaded = client.post(path + "/files?name=notes.md", content=text.encode())
+    assert uploaded.status_code == 201
+    flow = fixture_flow()
+    flow["nodes"][0]["params"]["file_id"] = uploaded.json()["id"]
+    run = execute(client, path, flow)
+    assert run["status"] == "SUCCESS"
+    assert text in run["steps"][-1]["output"]
+
+
 def execute(client, path, flow):
     response = client.post(path+"/runs", json={"confirmed": True, "workflow": flow})
     assert response.status_code == 201, response.text
@@ -120,7 +133,8 @@ def test_project_boundaries(service):
     assert client.patch(path,json={"name":"新名称"}).json()["name"] == "新名称"
     assert client.patch(path, json={"name": "新名称"}).status_code == 200
     assert client.post(path+"/files?name=a.csv",content=b"a").status_code == 415
-    assert client.post(path+"/files?name=a.txt",content=b"a"*(2*1024*1024+1)).status_code == 413
+    assert client.post(path+"/files?name=a.txt",content=b"a"*(20*1024*1024)).status_code == 201
+    assert client.post(path+"/files?name=too-large.txt",content=b"a"*(20*1024*1024+1)).status_code == 413
     asset = upload(client,path,"需求样例.txt")
     other = client.post("/api/projects",json={"name":"另一个项目"}).json()["id"]
     flow = fixture_flow()

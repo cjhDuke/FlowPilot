@@ -1,6 +1,7 @@
 import {createGuidedTask} from './guided-task.js'
 import {connectionFor} from './model-profiles.js'
 import {streamChat} from './chat-stream.js'
+import {useNotice} from './notice.js'
 
 export const modes=[
   {value:'online',label:'对话'},
@@ -32,7 +33,7 @@ export function createGuide(React,{Button},request,upload) {
     const updateLast=patch=>setTurns(all=>[...all.slice(0,-1),{...all.at(-1),...patch}])
     const [step,setStep]=useState('')
     const [plan,setPlan]=useState(null)
-    const [notice,message]=useState('')
+    const [notice,message]=useNotice(React)
     const [tracking,track]=useState('')
     const [progress,progressTo]=useState(null)
     const selected=useRef(null)
@@ -93,6 +94,7 @@ export function createGuide(React,{Button},request,upload) {
       }catch(error){
         const reason=abort.signal.aborted?'已停止生成。':error.message
         updateLast({error:reason})
+        message(reason)
         if(online)persist([...turns,{...turn,error:reason}],projectId)
         selected.current=null
         setStep('feedback')
@@ -189,7 +191,8 @@ export function createGuide(React,{Button},request,upload) {
           h('div',{className:'chat-assistant'},
             h('div',{className:'chat-author'},logo,h('strong',null,'FlowPilot'),turn.model&&h('small',null,turn.model)),
             turn.answer&&h('div',{className:'chat-text'+(turn===last&&step==='preparing'?' streaming':'')},turn.answer),
-            turn.error&&h('p',{className:'chat-error'},turn.error),
+            turn.error&&(turn!==last||!notice)&&h('details',{className:'chat-error'},
+              h('summary',null,'查看中断原因'),h('p',null,turn.error)),
             turn===last&&h(React.Fragment,null,
               status&&h('div',{role:'status',className:'chat-wait'},status),
               planCard,

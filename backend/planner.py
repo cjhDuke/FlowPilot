@@ -77,7 +77,7 @@ async def chat(session, task, history, files):
 一般问答、澄清或无法执行时，只输出自然语言，不要标记或 JSON。"""
         task = json.dumps({"task": task, "files": files, "tools": TOOLS}, ensure_ascii=False)
     else:
-        instructions += "\n当前未添加文件。需要处理文档时请用户附加 TXT 或 PDF。不要输出工作流。"
+        instructions += "\n当前未添加文件。需要处理文档时请用户附加 TXT、PDF、MD、Markdown、DOCX 或 PPTX。不要输出工作流。"
     messages = [{"role": "system", "content": instructions}, *history, {"role": "user", "content": task}]
     pending, draft, answered = "", None, False
     async for text in providers.stream_text(session.connection, session.key, messages, 4096):

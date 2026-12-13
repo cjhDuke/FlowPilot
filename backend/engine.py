@@ -5,6 +5,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 from pypdf import PdfReader
 from pypdf.errors import PyPdfError
+from office_documents import extract_docx, extract_pptx
 from agents import OWNERS, ROLES, assess, identify, review
 from document_tools import aggregate, extract, prioritize, summarize
 
@@ -131,12 +132,19 @@ def compile_graph(flow):
 
 
 def read_document(filename, content):
-    if filename.lower().endswith(".txt"):
+    suffix = filename.lower().rsplit(".", 1)[-1] if "." in filename else ""
+    if suffix in {"txt", "md", "markdown"}:
         try:
             result = content.decode("utf-8-sig")
         except UnicodeDecodeError as error:
-            raise ValueError("TXT 必须使用 UTF-8 编码") from error
-    else:
+            raise ValueError("TXT、MD 和 Markdown 必须使用 UTF-8 编码") from error
+    elif suffix == "docx":
+        result = extract_docx(content)
+    elif suffix == "pptx":
+        result = extract_pptx(content)
+    elif suffix in {"doc", "ppt"}:
+        raise ValueError(f"不支持旧版 {suffix.upper()} 格式，请先转换为 DOCX 或 PPTX")
+    elif suffix == "pdf":
         try:
             reader = PdfReader(BytesIO(content))
             if reader.is_encrypted:
@@ -144,12 +152,24 @@ def read_document(filename, content):
             result = "\n".join(page.extract_text() or "" for page in reader.pages)
         except PyPdfError as error:
             raise ValueError(f"PDF 解析失败：{error}") from error
+    else:
+        raise ValueError("不支持的文档格式")
     if not result.strip():
-        raise ValueError("未读取到文本；请使用非空 TXT 或含文本层的 PDF")
+        raise ValueError("未读取到文本；请使用非空文本或包含正文内容的文档")
     return result
 
 
+DOCUMENT_LIMIT = 20 * 1024 * 1024
+ANALYSIS_LIMIT = 256_000
+
+
 def evaluate(node, inputs, read_file, api_key):
+    # Keep large local conversions separate from model requests and branching analyses.
+    local_text = node.tool in {"read", "section", "join", "report"}
+    if not local_text and any(len(text) > ANALYSIS_LIMIT for text in inputs):
+        raise ValueError("分析内容超过 256000 字符，请拆分文档后重试。")
+    if node.tool == "join" and sum(map(len, inputs)) > DOCUMENT_LIMIT:
+        raise ValueError("合并后的文本过大，请减少输入文档。")
     if node.tool == "read":
         result = read_file(node.params["file_id"])
     elif node.tool == "section":
@@ -174,6 +194,8 @@ def evaluate(node, inputs, read_file, api_key):
         result = f"# {node.params['title']}\n\n{inputs[0]}\n"
     else:
         raise ValueError(f"没有可执行实现：{node.tool}")
-    if len(result) > 256_000:
-        raise ValueError("单节点文本超过 256000 字符上限")
+    # Leave room for the Markdown title when the source is exactly at the upload limit.
+    limit = DOCUMENT_LIMIT + 4096 if local_text else ANALYSIS_LIMIT
+    if len(result) > limit:
+        raise ValueError(f"单节点文本超过 {limit} 字符上限，请拆分文档。")
     return result
