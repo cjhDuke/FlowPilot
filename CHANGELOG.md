@@ -1,5 +1,17 @@
 # 更新日志
 
+## [1.1.0](https://github.com/cjhDuke/FlowPilot/releases/tag/v1.1.0) · 2026-12-13
+
+增加适合小组局域网或自托管服务器的共享工作区。
+
+- 增加个人账号、邀请码注册、scrypt 密码哈希和签名会话 Cookie。
+- 所有成员共享同一项目空间。工作流保存增加 ETag 乐观并发保护，界面轮询提示远端更新。
+- 增加跨平台 Python 启动脚本和局域网协作服务配置示例，可直接从源码运行。
+- 恢复基础 React/Vite 源码，增加适配当前 app 布局的 Windows 启动器源码。
+- 说明当前 React Flow 主画布仍使用已编译 bundle，未从桌面找到与最新版对应的 TSX 源文件。
+
+[本版说明与部署方法](docs/releases/v1.1.0.md)
+
 ## [1.0.0](https://github.com/cjhDuke/FlowPilot/releases/tag/v1.0.0) · 2026-12-13
 
 首次在此仓库发布 Windows x64 便携版。
@@ -11,3 +23,4 @@
 - 增加本机回归测试、Windows 发行包校验和 SHA-256 校验文件。
 
 [本版说明与安装方法](docs/releases/v1.0.0.md)
+

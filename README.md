@@ -2,55 +2,107 @@
 
 **把一份需求文档变成一条可检查、可复用的评审流程。**
 
-FlowPilot 是一款 Windows 桌面应用。把 TXT 或带文字层的 PDF 放进画布，连接读取、分析、评审和报告节点，就能逐步查看输入、输出和交接结果。用内置规则可以离线跑完需求评审。需要处理自由文本时，也可以选择 DeepSeek。
+FlowPilot 是 Windows 工作流桌面应用，也可以从源码启动一个小组共享服务。小组成员通过浏览器登录同一工作区，共享项目、文件、工作流和运行历史。共享服务直接使用 Python 运行。
 
-[下载 Windows x64 便携版](https://github.com/cjhDuke/FlowPilot/releases/latest) · [使用说明](使用说明.txt) · [更新日志](CHANGELOG.md) · [界面设计标准](UI-STANDARD.md)
+[小组协作启动说明](#在局域网和同学协作) · [桌面版下载](https://github.com/cjhDuke/FlowPilot/releases/tag/v1.0.0) · [更新日志](CHANGELOG.md) · [界面设计标准](UI-STANDARD.md)
 
-![FlowPilot 的需求协作评审画布，需求分析之后分为风险评审和验收设计两条支线，核对后生成报告](preview/glisse/controls/graph.png)
+## 在局域网和同学协作
 
-## 一分钟跑完第一次评审
+找一台可以一直运行的 Windows 或 Linux 电脑作为小组主机。其他成员用浏览器访问主机地址。
 
-1. 从 [Releases](https://github.com/cjhDuke/FlowPilot/releases/latest) 下载文件名以 `windows-x64.zip` 结尾的附件。GitHub 自动生成的 Source code 压缩包只供开发使用。
-2. 在 Windows 10 或 11 x64 上完整解压，打开 `FlowPilot` 文件夹，双击 `FlowPilot.exe`。请保留同级的 `app` 文件夹。运行包已包含 Python 和前端资源。
-3. 打开「需求协作评审」，点击「使用此流程」创建可编辑副本。保留默认的本地规则，点击「运行」，核对后选择「确认并执行」。这条路径无需密钥。
-4. 在「协作」里点击成员查看交付内容。在「结果」里切换执行日志和报告预览，下载 Markdown 报告。
+### Windows 主机
 
-桌面版优先使用 WebView2。缺少该组件时会打开原生工作台，使用列表与 JSON 编辑流程。下文的按钮名称和截图对应 WebView2 界面。
+1. 安装 Python 3.10 或更新版本，在 GitHub 页面选择 **Code → Download ZIP** 解压，或运行 `git clone https://github.com/cjhDuke/FlowPilot.git`。
+2. 在 PowerShell 中进入项目目录，创建环境并安装依赖：
 
-## 用自己的文档
+   ```powershell
+   py -3 -m venv .venv
+   .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+   Copy-Item .env.example .env
+   ```
 
-在「新建流程」中打开空白画布，新建项目。点击「工具」上传一份不超过 **2 MiB** 的 UTF-8 TXT 或可提取文字的 PDF。进入「协作」→「配置协作」，选择文件和协作方式，载入后可回到「流程」调整节点。点击「保存」保留当前编排。
+3. 打开 `.env`，用两次下面的命令生成不同的随机值，分别填入邀请码和会话密钥。邀请码发给需要加入的小组成员。
 
-本地规则适合每行一条、有编号的需求。可以直接使用[校园器材借用样例](app/examples/样例/需求样例.txt)，也可以从这三行开始。
+   ```powershell
+   .\.venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(32))"
+   ```
 
-```text
-R1 学生可以按器材类别查询库存。
-R2 提交借用申请时必须校验可借数量。
-R3 管理员可以按日期导出借用记录。
+   `FLOWPILOT_INVITE_CODE` 至少 16 个字符，`FLOWPILOT_SESSION_SECRET` 至少 32 个字符。不要把 `.env` 提交到 GitHub。
+
+4. 启动共享服务：
+
+   ```powershell
+   .\.venv\Scripts\python.exe .\scripts\run_shared.py
+   ```
+
+5. 主机本机打开 `http://localhost:8000`。同一局域网的同学打开 `http://主机的局域网IP:8000`，用邀请码注册自己的账号。若 Windows 防火墙询问网络访问权限，只允许专用网络。
+
+首次启动后数据库默认创建在 `app/data/flowpilot.sqlite3`。备份前先停止服务，再复制该文件。
+
+### Linux 主机
+
+安装 Python 3.10 或更新版本，在仓库根目录创建虚拟环境、安装依赖，并设置环境变量：
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+cp .env.example .env
 ```
 
-| 视图 | 可以做什么 |
+在 `.env` 中填好两条随机值后启动：
+
+```sh
+.venv/bin/python scripts/run_shared.py
+```
+
+## 协作范围
+
+- 登录成员共用一个工作区，可以读取、编辑和删除其中的所有项目、文件、流程和运行记录。当前没有项目级私密权限或成员管理功能，只邀请可信任的同学。
+- 工作流保存带有版本校验；多人同时编辑时，旧版本保存会被拒绝并提示重新加载，减少覆盖他人修改的情况。
+- 浏览器每 5 秒检查远端更新，不会自动覆盖当前编辑内容。
+- 邀请码可供多位成员注册。更换邀请码不会注销现有账号。
+- 每位成员自行输入 DeepSeek API Key；发送内容以界面确认信息为准，模型服务可能产生费用。
+- 此版本提供源码，不托管在线服务器。局域网 HTTP 仅用于可信网络。若要从公网访问，请在应用前配置 HTTPS 反向代理；不要直接向互联网开放 HTTP 端口。
+
+## 个人使用与本地评审
+
+个人 Windows 版仍可从 [v1.0.0 Releases](https://github.com/cjhDuke/FlowPilot/releases/tag/v1.0.0) 下载。把 `FlowPilot-v1.0.0-windows-x64.zip` 解压后运行 `FlowPilot.exe`。
+
+桌面版可离线执行「需求协作评审」示例。用自己的文档时，在工具栏上传 UTF-8 TXT 或带文字层的 PDF，再将读取节点连接到分析、评审和报告节点。DeepSeek 节点需要网络和你自己的密钥。
+
+## 项目结构
+
+| 路径 | 内容 |
 | --- | --- |
-| 流程 | 拖放节点、编辑连线、校验依赖、保存流程，导入或导出 JSON |
-| 协作 | 逐个查看成员的任务、上游输入、下游交接和实际输出 |
-| 结果 | 查看运行快照、耗时、失败步骤和报告，比较不同运行记录 |
+| `app/main.py`、`app/collaboration.py` | FastAPI、SQLite 工作流接口、小组账号与共享会话 |
+| `app/agents.py`、`app/engine.py` | 评审角色、流程校验与执行逻辑 |
+| `app/frontend/dist/` | 随应用运行的网页界面、可读交互模块及样式 |
+| `app/frontend/source/` | 从本机 Git 分支恢复的 React/Vite 早期前端源码 |
+| `app/desktop/windows/` | Windows WebView2 桌面启动器源码 |
+| `scripts/run_shared.py` | 跨平台协作服务启动脚本，读取 `.env` 并检查必需密钥 |
+| `scripts/package_windows.py` | Windows 便携包构建与完整性检查 |
+| `tests/` | 协作 API 回归测试 |
 
-| 协作团队 | 报告预览 |
-| --- | --- |
-| ![团队成员与交付情况](preview/glisse/controls/desk.png) | ![报告和运行记录](preview/glisse/controls/results.png) |
+## 源码说明
 
-## 本地数据和模型调用
+仓库包含后端、协作账号、Windows 启动器、当前网页运行文件、界面交互模块和历史前端源码。检查桌面工程后找回的 React/Vite 源码早于当前界面，无法重建当前主画布。主画布最新 TSX 源文件未能从桌面工程恢复；当前运行 bundle 已包含在 `app/frontend/dist/assets/`。其他现行 shell、侧栏、工具栏、动效与液态玻璃模块保留为可读 JS/CSS。
 
-- **本地保存**。桌面版的项目、上传文件和运行记录位于 `%LOCALAPPDATA%\FlowPilot\flowpilot.sqlite3`。升级或迁移前请关闭应用，再备份数据目录。导出的流程 JSON 不包含项目文件和完整运行历史。
-- **离线示例**。「需求协作评审」的本地模式和「分支汇合演示」可离线执行。内置历史回放可直接查看。重新执行含模型节点的流程需要网络和自己的密钥。
-- **生成草稿**。在「密钥」中设置本次使用的 DeepSeek API Key。提交规划请求会发送任务描述、项目文件名、文件 ID 和工具清单。规划请求不带文件正文。草稿需要手动载入和确认执行。
-- **执行模型节点**。模型可能收到原文、节选或上游输出，且可能产生费用。请先核对确认面板中的发送范围。密钥仅供当前页面使用，刷新或关闭后清空。请勿把密钥写入任务、文档或流程参数。
+前端页面调整前阅读 [UI-STANDARD.md](UI-STANDARD.md)。
 
-## 开发与测试
+## 开发与验证
 
-仓库包含现行 Python 服务、示例、WebView2 页面、前端定制模块和回归测试。**可以从仓库启动浏览器版**。桌面启动器、嵌入式 Python 和 WebView2 DLL 随 Release 分发。当前桌面启动器和画布核心缺少匹配的完整构建源文件，仓库保留了可运行的编译前端。
+```powershell
+npm ci
+npm test
+```
 
-在仓库根目录打开 PowerShell，使用 Python 3.12 创建独立环境。
+协作 API 测试：
+
+```powershell
+.\app\runtime\python.exe -m unittest discover -s tests -v
+```
+
+从源码运行单机浏览器版时，可不设置协作密钥：
 
 ```powershell
 python -m venv .venv
@@ -58,26 +110,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m uvicorn main:app_factory --factory --app-dir app --host 127.0.0.1 --port 8000
 ```
 
-访问 [本机工作台](http://127.0.0.1:8000/)。浏览器开发版默认使用 `app/data/flowpilot.sqlite3`，可通过 `FLOWPILOT_DB` 指定其他数据库。服务没有多用户登录机制，请只在本机使用。
+本地模式不会要求账号登录。通过 `scripts/run_shared.py` 加载协作密钥并启动后，所有数据接口会要求成员登录。
 
-前端验收需要 Windows、Microsoft Edge、Node.js 和 npm。在另一个 PowerShell 窗口中执行以下命令。测试使用临时数据库、真实本地流程和模拟的规划响应，无需真实密钥。
+第三方组件许可见 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt)。版本号以 [VERSION](VERSION) 为准，发行记录见 [CHANGELOG.md](CHANGELOG.md)。
 
-```powershell
-npm ci
-$env:FLOWPILOT_PYTHON = (Resolve-Path .venv/Scripts/python.exe).Path
-npm test
-```
-
-修改界面前先读 [UI-STANDARD.md](UI-STANDARD.md)。页面入口在 [app/frontend/dist](app/frontend/dist)，更新 Glisse 后用 `npm run vendor:glisse` 重建离线组件。该命令只生成 Glisse 适配文件。
-
-## 发布与目录
-
-| 路径 | 内容 |
-| --- | --- |
-| [app](app) | FastAPI 服务、SQLite 存储、流程调度、文档与模型工具 |
-| [app/examples](app/examples) | 四个示例的回放及公开输入文档 |
-| [app/frontend](app/frontend) | 可运行页面、离线组件生成脚本与界面测试 |
-| [scripts/package_windows.py](scripts/package_windows.py) | 便携版打包和校验脚本 |
-| [docs/releases](docs/releases) | 各版本说明与发布清单 |
-
-维护者可从已验证的桌面发行包补齐根目录的 `FlowPilot.exe`、`app/runtime/` 和 `app/desktop/lib/` 中的 DLL，然后运行 `python scripts/package_windows.py`。输出目录为 `release/`。版本以 [VERSION](VERSION) 为准。第三方组件许可见 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) 和发行包内随附文件。

@@ -1,5 +1,8 @@
+import hashlib
+import hmac
 import json
 import os
+import secrets
 import sqlite3
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -11,10 +14,12 @@ from uuid import UUID, uuid4, uuid5
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field
+from typing import Literal
 
+from collaboration import SESSION_COOKIE, SESSION_MAX_AGE, SharedAccess
 from engine import Contract, Workflow, collaboration_flow, compile_graph, evaluate, read_document, tool_catalog, uses_model
 import planner
 
@@ -33,11 +38,19 @@ CREATE TABLE IF NOT EXISTS project(id TEXT PRIMARY KEY, name TEXT NOT NULL, flow
 CREATE TABLE IF NOT EXISTS asset(id TEXT PRIMARY KEY, project TEXT REFERENCES project ON DELETE CASCADE, name TEXT, content BLOB);
 CREATE TABLE IF NOT EXISTS run(id TEXT PRIMARY KEY, project TEXT REFERENCES project ON DELETE CASCADE, created TEXT DEFAULT CURRENT_TIMESTAMP, snapshot TEXT, status TEXT, elapsed_ms REAL);
 CREATE TABLE IF NOT EXISTS step(run TEXT REFERENCES run ON DELETE CASCADE, node TEXT, status TEXT, inputs TEXT, output TEXT, error TEXT, ms REAL, started_ms INTEGER, PRIMARY KEY(run,node));
+CREATE TABLE IF NOT EXISTS member(username TEXT PRIMARY KEY COLLATE NOCASE, salt BLOB NOT NULL, password_hash BLOB NOT NULL, role TEXT NOT NULL, created TEXT DEFAULT CURRENT_TIMESTAMP);
 """
 
 
 class Name(Contract):
     name: str = Field(min_length=1, max_length=100)
+
+
+class SessionRequest(Contract):
+    mode: Literal["login", "register"]
+    username: str = Field(min_length=2, max_length=32, pattern=r"^[\w.·-]{2,32}$")
+    password: str = Field(min_length=12, max_length=128)
+    invite_code: str | None = Field(default=None, max_length=256)
 
 
 class Execution(Contract):
@@ -133,9 +146,14 @@ def execute_steps(conn, run_id, order, parents, read_file, api_key):
     return "SUCCESS" if len(outputs) == len(order) else "FAILED"
 
 
-def create_app(database):
+def workflow_etag(serialized: str) -> str:
+    return '"' + hashlib.sha256(serialized.encode("utf-8")).hexdigest() + '"'
+
+
+def create_app(database, *, invite_code: str | None = None, session_secret: str | None = None):
     database = Path(database)
     database.parent.mkdir(parents=True, exist_ok=True)
+    shared_access = SharedAccess(invite_code, session_secret)
 
     @contextmanager
     def connect():
@@ -160,7 +178,69 @@ def create_app(database):
                     conn.execute("UPDATE step SET status='INTERRUPTED',error='执行进程已退出' WHERE run=? AND status='RUNNING'", (run_id,))
                     conn.execute("UPDATE step SET status='SKIPPED',error='运行已中断' WHERE run=? AND status='PENDING'", (run_id,))
                     conn.execute("UPDATE run SET status='INTERRUPTED' WHERE id=?", (run_id,))
-    app = FastAPI(title="FlowPilot", version="0.4")
+    app = FastAPI(title="FlowPilot", version="1.1.0")
+
+    @app.middleware("http")
+    async def require_collaborator(request: Request, call_next):
+        if shared_access.enabled and request.url.path.startswith("/api/") and request.url.path != "/api/session":
+            username = shared_access.username(request.cookies.get(SESSION_COOKIE))
+            if not username:
+                return JSONResponse({"detail": "请登录后进入班级协作空间。"}, status_code=401,
+                                    headers={"Cache-Control": "no-store"})
+            request.state.collaborator = username
+        response = await call_next(request)
+        if request.url.path == "/api/session":
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @app.get("/api/session")
+    def session_status(request: Request):
+        username = shared_access.username(request.cookies.get(SESSION_COOKIE))
+        return {"required": shared_access.enabled, "authenticated": bool(username),
+                "username": username, "registration_open": shared_access.enabled}
+
+    @app.post("/api/session")
+    def create_session(body: SessionRequest, request: Request):
+        if not shared_access.enabled:
+            raise HTTPException(404, "当前服务未启用班级协作登录。")
+        if body.mode == "register":
+            if not shared_access.valid_invite(body.invite_code):
+                raise HTTPException(403, "邀请码无效，请向协作空间管理员获取。")
+            salt = secrets.token_bytes(16)
+            password_hash = shared_access.password_hash(body.password, salt)
+            with connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if conn.execute("SELECT 1 FROM member WHERE username=? COLLATE NOCASE", (body.username,)).fetchone():
+                    raise HTTPException(409, "这个用户名已被使用，请换一个名称。")
+                role = "admin" if not conn.execute("SELECT 1 FROM member LIMIT 1").fetchone() else "member"
+                conn.execute("INSERT INTO member(username,salt,password_hash,role) VALUES(?,?,?,?)",
+                             (body.username, salt, password_hash, role))
+        else:
+            with connect() as conn:
+                member = conn.execute("SELECT username,salt,password_hash FROM member WHERE username=? COLLATE NOCASE",
+                                      (body.username,)).fetchone()
+            salt = bytes(member["salt"]) if member else bytes(16)
+            expected_hash = bytes(member["password_hash"]) if member else bytes(32)
+            actual_hash = shared_access.password_hash(body.password, salt)
+            if not member or not hmac.compare_digest(actual_hash, expected_hash):
+                raise HTTPException(401, "用户名或密码不正确。")
+            body.username = member["username"]
+
+        forwarded_proto = request.headers.get("x-forwarded-proto", "").split(",", 1)[0].strip().lower()
+        secure_cookie = request.url.scheme == "https" or forwarded_proto == "https"
+        response = JSONResponse({"required": True, "authenticated": True, "username": body.username,
+                                 "registration_open": True})
+        response.set_cookie(SESSION_COOKIE, shared_access.issue(body.username), max_age=SESSION_MAX_AGE,
+                            httponly=True, secure=secure_cookie, samesite="strict", path="/")
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @app.delete("/api/session", status_code=204)
+    def delete_session():
+        response = Response(status_code=204, headers={"Cache-Control": "no-store"})
+        response.delete_cookie(SESSION_COOKIE, httponly=True, samesite="strict", path="/")
+        return response
+
     catalog = tool_catalog()
 
     def lookup(conn, table, key):
@@ -291,9 +371,12 @@ def create_app(database):
             raise HTTPException(502, f"模型草稿未通过校验：{error}") from error
 
     @app.get("/api/projects/{key}/workflow")
-    def load(key: str):
+    def load(key: str, response: Response):
         with connect() as conn:
-            return json.loads(lookup(conn, "project", key)["flow"])
+            serialized = lookup(conn, "project", key)["flow"]
+            response.headers["ETag"] = workflow_etag(serialized)
+            response.headers["Cache-Control"] = "no-store"
+            return json.loads(serialized)
 
     @app.get("/api/projects/{key}/collaboration")
     def collaboration(key: str, file_id: str, online: bool = False):
@@ -302,13 +385,23 @@ def create_app(database):
         return collaboration_flow(file_id, online)
 
     @app.put("/api/projects/{key}/workflow")
-    def save(key: str, flow: Workflow):
+    def save(key: str, flow: Workflow, request: Request, response: Response):
         if flow.nodes or flow.edges:
             checked(flow)
+        expected = request.headers.get("if-match")
+        if shared_access.enabled and not expected:
+            raise HTTPException(428, "共享工作流需要版本校验，请刷新页面后重试。")
+        serialized = flow.model_dump_json()
         with connect() as conn:
-            cursor = conn.execute("UPDATE project SET flow=? WHERE id=?", (flow.model_dump_json(), key))
+            conn.execute("BEGIN IMMEDIATE")
+            current = lookup(conn, "project", key)["flow"]
+            if expected and expected != workflow_etag(current):
+                raise HTTPException(412, "这条流程刚被同学修改。请先导出你的更改，再重新加载最新流程。")
+            cursor = conn.execute("UPDATE project SET flow=? WHERE id=? AND flow=?", (serialized, key, current))
             if cursor.rowcount == 0:
-                raise HTTPException(404, "记录不存在")
+                raise HTTPException(412, "这条流程刚被同学修改。请先导出你的更改，再重新加载最新流程。")
+        response.headers["ETag"] = workflow_etag(serialized)
+        response.headers["Cache-Control"] = "no-store"
         return flow
 
     @app.post("/api/validate")
@@ -402,4 +495,7 @@ def create_app(database):
 
 
 def app_factory():
-    return create_app(os.environ.get("FLOWPILOT_DB", ROOT / "data" / "flowpilot.sqlite3"))
+    return create_app(os.environ.get("FLOWPILOT_DB", ROOT / "data" / "flowpilot.sqlite3"),
+                      invite_code=os.environ.get("FLOWPILOT_INVITE_CODE"),
+                      session_secret=os.environ.get("FLOWPILOT_SESSION_SECRET"))
+

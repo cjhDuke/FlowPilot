@@ -24,6 +24,9 @@
 /FlowPilot.exe
 /app/runtime/
 /app/desktop/lib/*.dll
+/app/frontend/source/node_modules/
+/app/frontend/source/dist/
+/app/desktop/windows/packages/
 /app/frontend/dist/studio.css
 /release/
 *.zip
@@ -54,3 +57,4 @@ __pycache__/
 .idea/
 .DS_Store
 Thumbs.db
+
