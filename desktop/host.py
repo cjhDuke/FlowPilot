@@ -1,0 +1,35 @@
+import asyncio
+import socket
+import sys
+from pathlib import Path
+from threading import Thread
+
+import uvicorn
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
+from main import ROOT, app_factory
+
+
+class DesktopServer(uvicorn.Server):
+    async def startup(self, sockets=None):
+        await super().startup(sockets=sockets)
+        if self.started:
+            print(f"http://127.0.0.1:{sockets[0].getsockname()[1]}/", flush=True)
+
+
+def main():
+    if not (ROOT / "frontend" / "dist" / "index.html").is_file():
+        raise FileNotFoundError("缺少工作台页面，请先按 README 构建 frontend。")
+    server = DesktopServer(uvicorn.Config(app_factory(), log_level="warning", access_log=False))
+    def wait_for_close():
+        sys.stdin.buffer.read()
+        server.should_exit = True
+
+    Thread(target=wait_for_close, daemon=True).start()
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        asyncio.run(server.serve(sockets=[listener]))
+
+
+if __name__ == "__main__":
+    main()

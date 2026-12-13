@@ -1,87 +1,71 @@
-# FlowPilot 软件工程课程设计
+# FlowPilot · 本地优先的可视化工作流引擎与 AI 辅助平台
 
-FlowPilot 让用户用自然语言描述任务，把 AI 生成的工作流放到画布上检查、修改，再确认执行。课程首版面向两个场景：把软件需求文档整理为开发计划，把分章节课程资料整理为复习提纲。
+FlowPilot 是一款专为高校课程设计、小组协作及本地单机运行打造的智能工作流编排与文档处理系统。系统支持可视化拖拽编排、多节点条件分支与循环、内置文档解析，并支持按需接入 DeepSeek API 实现智能化工作流草稿生成。
 
-**当前实现：** 桌面版支持从自然语言生成草稿、人工编辑确认、本地 DAG 执行和下载。已提供需求分析与课程提纲两类业务工具；规划和语义工具需要 DeepSeek，手工读取及报告生成无需密钥。测试与阶段证据分别存放于“04-测试与验收”。
+---
 
-## 一句话生成工作流
+## 📂 仓库目录结构
 
-桌面版和本地网页共用多栏工作台。左侧切换项目或示例，工具可拖入中央画布。点击节点后在右侧改参数，任务队列可展开查看输入、输出和错误，底部日志显示节点结果与耗时。[工作台截图](06-演示与答辩/工作台界面.png)
+```text
+FlowPilot/
+├── backend/               # FastAPI 后端核心引擎、工具函数及 pytest 测试
+├── frontend/              # React + Vite + Ant Design 工作台前端源码
+├── desktop/               # C#/.NET 桌面端宿主、WebView2 封装与启动脚本
+├── examples/              # 工作台内置回放演示样例与测试文档（JSON/PDF/TXT）
+├── scripts/               # 本地 PowerShell 开发辅助脚本（setup, dev, build）
+├── docs/                  # 架构设计 (ARCHITECTURE.md) 与协作指南 (COLLABORATION.md)
+└── local-course-materials/# [已忽略] 课程报告、答辩文件与历史验收工具（完整保留）
+```
 
-空工作区默认显示公开课程资料的历史回放。点击「使用此流程」会复制流程和样例文件到一个新项目，自动重新绑定文件。此时可以编辑、保存或发起新的运行。
+---
 
-1. 每次打开或刷新工作台，在顶部「本次 DeepSeek API Key」输入自己的密钥。同一页面切换项目可继续使用，也可以随时清除或更换。密钥仅存于当前页面内存，规划和已确认的语义工具执行才通过请求头传给本地后端；实际调用时由 DeepSeek 验证。手工流程与历史回放无需输入。
-2. 新建或选择项目，上传文件，输入例如「读取需求样例.txt，保留原文，生成标题为需求记录的 Markdown 报告」，点击“生成草稿”。此操作只向模型发送任务描述、文件名和 ID、工具清单，不发送文件正文。
-3. 检查草稿后载入画布。支持读取、添加小节、合并、需求提取、规则优先级、筛选汇总、按章摘要和 Markdown 报告。只生成或载入草稿不会保存或运行。
-4. 点击“检查并准备执行”，核对来源文件、工具和参数。需求提取、按章摘要会把其上游正文发送至 DeepSeek；页面会显示关联文件，只有确认后才发送。其余工具在本地运行。取消不产生运行记录，改参后按当前画布重新确认。
+## 🚀 5 分钟本地快速启动（每人电脑即主机）
 
-## Windows 本机启动
+本项目采用 **本地优先、独立运行** 架构。每个小组成员在自己电脑上将仓库克隆到本地后，均可将本机作为独立主机运行（不与他人共用数据库、不共用服务器环境）。
 
-**部署到另一台机器：** 解压“06-演示与答辩”中的课程提交包。在新机安装 Python 3.12 x64 和 WebView2，再进入包内“02-代码管理”运行 `.\install-release.ps1`。已附前端成品和离线 wheels，不需要重建前端；[独立复现表](06-演示与答辩/独立复现与成员确认.md)给出了两类场景的验收步骤。
+### 1. 环境要求
+- **Python**: `3.12+`
+- **Node.js**: `LTS`（自带 npm）
+- **pnpm**: 推荐（若未安装，`setup.ps1` 会自动全局安装）
 
-**可选的 DeepSeek 连通性测试：** 在“02-代码管理”目录运行 `.\.venv\Scripts\python.exe -X utf8 deepseek_api.py`。脚本优先读取后端环境变量 `DEEPSEEK_API_KEY`；未设置时在终端隐藏输入一次，不保存凭据。测试使用 [DeepSeek 官方 Flash 模型](https://api-docs.deepseek.com/news/news260910/)（`deepseek-flash`），仅向官方接口发送一条要求回复 OK 的消息，不发送项目文件，不在启动桌面程序时自动调用，也不启用 AI 工作流规划。
+### 2. 初始化环境（首轮运行或依赖更新时执行）
+打开 PowerShell 5.1，在仓库根目录下执行：
+```powershell
+.\scripts\setup.ps1
+```
+该脚本会自动创建 Python 虚拟环境 `(.venv)`、安装后端依赖并执行 `pnpm install` 安装前端依赖。
 
-**日常使用：双击本目录的 [FlowPilot.exe](FlowPilot.exe)。** 它会在本机自动启动服务，并在独立桌面窗口中打开工作流画布，不需要开终端、输入网址或登录。再次双击会切回已打开的窗口。关闭窗口即停止此次启动的后台服务；项目和运行历史仍保存在 `02-代码管理/data/flowpilot.sqlite3`。不会注册 Windows 开机启动项。
+### 3. 一键启动前后端开发服务
+```powershell
+.\scripts\dev.ps1
+```
+启动后：
+- **后端服务**运行于：`http://127.0.0.1:8000`（支持热重载）
+- **前端工作台**运行于：`http://127.0.0.1:5173`
 
-这是针对当前 Windows x64 环境的本地启动器，不是可单独拷走的免安装发行包。请将 exe 保留在本目录，并保留 `02-代码管理` 下的虚拟环境、后端、已构建前端及 `desktop/lib`。需要系统安装 Microsoft Edge WebView2 Runtime。要放到桌面，请为 exe 创建快捷方式，而不是移动文件本身。
+### 4. 接入 DeepSeek API（内存级安全隔离）
+进入前端页面后，若需使用 AI 智能规划功能，请点击右上角在弹出框中临时输入您自己的 **DeepSeek API Key**。
+> 🔒 **安全承诺**：API Key 仅保存在浏览器内存与单次请求的 `Authorization` 头中，**绝不写入后端数据库、绝不入库、绝不上传**。
 
-**导出和下载：** 在桌面版点击“导出 JSON”或“下载 Markdown 报告”后，文件直接进入 Windows 当前用户的“下载”文件夹，不弹出“另存为”。重名文件自动编号，不覆盖已有文件。普通浏览器版仍遵循浏览器自己的下载设置。
+---
 
-**开发调试：** 如需在普通浏览器运行，在本 README 所在目录打开 PowerShell，执行：
+## 🛠️ 常用开发与测试命令
 
-~~~powershell
-cd '.\02-代码管理'
-.\.venv\Scripts\python.exe -X utf8 -m uvicorn main:app_factory --factory --host 127.0.0.1 --port 8000
-~~~
+- **运行后端单元测试 (pytest)**:
+  ```powershell
+  & .venv/Scripts/pytest backend/tests/
+  ```
+- **构建前端静态资源**:
+  ```powershell
+  .\scripts\build.ps1
+  ```
+- **构建桌面端应用 (.exe)**:
+  ```powershell
+  Set-Location desktop; .\build.ps1
+  ```
 
-浏览器访问 http://127.0.0.1:8000 ，接口文档为 http://127.0.0.1:8000/docs 。用 Ctrl+C 停止。首次启动自动建立本地 SQLite 库；不应对公网开放这个无登录的课程演示服务。
+---
 
-在新环境中，先安装 Python 3.12、Node 24 和 pnpm 11，然后在“02-代码管理”目录准备依赖及前端再启动：
-
-~~~powershell
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-cd frontend
-pnpm install --frozen-lockfile
-node node_modules/typescript/bin/tsc --noEmit
-node node_modules/vite/bin/vite.js build
-cd ..
-~~~
-
-## 五分钟演示
-
-1. 输入项目名称并新建项目，上传[需求样例](04-测试与验收/样例/需求样例.txt)。
-2. 点击“读取文档”和“生成报告”；在节点参数中确认来源文件、填写报告标题。
-3. 选择起点 read1 和终点 report1，点击“添加连线”。校验并保存，刷新确认可重开。
-4. 点击“检查并准备执行”，核对后点击“确认并执行”。展开节点查看实际输入输出，下载 Markdown。
-5. 要演示失败与修复，导入[分支汇合流程](04-测试与验收/样例/分支汇合.json)，先执行一次观察缺少文件的失败；给 read1 重选本项目文件，再次执行，对比两次历史。
-
-## 复测
-
-在“02-代码管理”目录运行。浏览器测试额外需要 Playwright Python 包及 Microsoft Edge；不需要模型服务。
-
-~~~powershell
-.\.venv\Scripts\python.exe -X utf8 -m pytest -q test_milestone.py
-# 如未安装浏览器测试依赖：
-# .\.venv\Scripts\python.exe -m pip install playwright
-.\.venv\Scripts\python.exe -X utf8 browser_acceptance.py
-~~~
-
-## 课程验收材料
-
-两个公开场景的实际报告、20 题首轮成绩和逐题分析见[第 5 至 7 周验收台账](04-测试与验收/第5至7周验收台账.md)。独立提交包的“06-演示与答辩”中另附 `FlowPilot.bundle`，在该目录执行 `git clone ./FlowPilot.bundle FlowPilot-source` 可离线查看本次交付的源码及提交记录。
-
-## 项目导航
-
-先读[项目大纲](01-项目说明/01-项目大纲.md)了解目标与边界，再按[七周开发与验收计划](01-项目说明/02-七周开发与验收计划.md)认领任务。三个验收节点：第 3 周现场执行手工流程，第 5 周从自然语言生成并真实执行两个场景，第 7 周由非部署成员在 Windows 上复现。
-
-| 目录 | 放什么 |
-|---|---|
-| [01-项目说明](01-项目说明/) | 原始大纲、分工、开发与验收计划 |
-| [02-代码管理](02-代码管理/) | 后续的前后端源码、自动化测试代码、部署配置 |
-| [03-需求与设计](03-需求与设计/) | 需求用例、界面原型、架构图、ER 图、数据字典、接口与状态设计 |
-| [04-测试与验收](04-测试与验收/) | 输入样例、人工参考流程、逐条评测结果、运行证据与缺陷记录；不重复存放测试代码 |
-| [05-实验报告](05-实验报告/) | 报告正文、图表与最终提交版 |
-| [06-演示与答辩](06-演示与答辩/) | 演示脚本、样例、PPT、视频与提交清单 |
-
-原工作区上一级目录保留课程提供的《软件工程-实验报告【模板和范文】》和《软件工程-智能体项目参考文档》，分别用于核对报告要求和参考证据组织方式。独立提交包只收录本项目的交付材料。
+## 📚 延伸阅读
+- [系统架构文档 (docs/ARCHITECTURE.md)](file:///c:/Users/DukeChen/Desktop/FlowPilot/docs/ARCHITECTURE.md)
+- [小组协作指南 (docs/COLLABORATION.md)](file:///c:/Users/DukeChen/Desktop/FlowPilot/docs/COLLABORATION.md)
