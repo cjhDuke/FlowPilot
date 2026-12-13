@@ -1,15 +1,25 @@
 import os
 import sys
+from dataclasses import dataclass, field
 from getpass import getpass
 
 import httpx
+import providers
 
 
 API_URL = "https://api.deepseek.com/chat/completions"
 MODEL = "deepseek-flash"
 
 
+@dataclass(frozen=True)
+class ModelSession:
+    connection: providers.Connection
+    key: str = field(repr=False)
+
+
 def chat_completion(api_key, messages, max_tokens, **options):
+    if isinstance(api_key, ModelSession):
+        return providers.complete(api_key.connection, api_key.key, messages, max_tokens, **options)
     response = httpx.post(
         API_URL,
         headers={"Authorization": f"Bearer {api_key}"},

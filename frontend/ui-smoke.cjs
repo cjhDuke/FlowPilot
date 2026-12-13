@@ -114,6 +114,11 @@ async function check() {
     await p.goto(url)
     await p.waitForSelector('.fp-row')
     await shot('home')
+    if(process.argv.includes('--guided')) {
+      await require('./guided-smoke.cjs')(p,url,shot)
+      assert.deepEqual(errors,[])
+      return
+    }
     await checkTrial(p,url,shot)
     const prompt=p.locator('.fp-prompt textarea')
     const checkPromptFocus=async()=>{
@@ -127,7 +132,7 @@ async function check() {
     await checkPromptFocus()
     assert.equal(await p.locator('.fp-tools').getByText('生成草稿').count(),0)
     // Ignore Glisse's inert copy of the button during the release animation.
-    const homeSend=p.locator('.fp-tools').getByRole('button',{name:'生成草稿',exact:true})
+    const homeSend=p.locator('.fp-tools').getByRole('button',{name:'预览计划',exact:true})
     assert.ok(await homeSend.isEnabled())
     assert.equal(await homeSend.getAttribute('data-variant'),'filled')
     await p.keyboard.press('Tab')
@@ -262,7 +267,7 @@ async function check() {
     assert.equal(await p.locator('.node-properties code, .flow-node code, .fp-work select').count(),0)
     await p.keyboard.press('ArrowDown')
     await p.keyboard.press('Enter')
-    await waitForMode('DeepSeek')
+    await waitForMode('在线模型')
     await mode.click()
     await p.getByRole('option',{name:'本地规则'}).click()
     await waitForMode('本地规则')
@@ -321,7 +326,8 @@ async function check() {
     await click('.fp-brand')
     await click('.fp-examples button:last-child')
     await p.fill('dialog[open] input','测试项目')
-    await submit()
+    await click(dialog+' button[type=submit]')
+    await p.getByRole('button',{name:'放弃编辑并切换'}).click()
     await p.waitForSelector('.composer')
     await click('.menu')
     await shot('rail')
@@ -410,18 +416,30 @@ async function check() {
     await p.setInputFiles('.fp-tools input',{name:'note.txt',mimeType:'text/plain',buffer:Buffer.from('test')})
     await homeSend.click()
     await p.fill('dialog[open] input[type=password]','local-test')
-    await submit()
     let planned=false
     await p.route('**/api/projects/*/plan',async route=>{
-      planned=route.request().headers().authorization==='Bearer local-test'
-      await route.fulfill({json:{status:'draft',workflow:{version:1,nodes:[{id:'report1',tool:'report',params:{title:'报告'},x:0,y:0}],edges:[]}}})
+      planned=route.request().headers().authorization==='Bearer local-test' &&
+        route.request().postDataJSON().connection.model==='deepseek-flash'
+      const files=await (await p.request.get(route.request().url().replace(/plan$/,'files'))).json()
+      await route.fulfill({json:{status:'draft',workflow:{version:1,nodes:[
+        {id:'source',tool:'read',params:{file_id:files[0].id},x:0,y:0},
+        {id:'report1',tool:'report',params:{title:'报告'},x:280,y:0}],edges:[{source:'source',target:'report1'}]}}})
     })
-    await homeSend.click()
-    await submit()
-    await p.waitForSelector('.plan-result')
+    await p.getByRole('button',{name:'保存并使用'}).click()
+    await p.getByRole('button',{name:'编辑工作流'}).click()
+    await p.getByRole('button',{name:'放弃编辑并切换'}).click()
+    await p.waitForSelector('.flow-node')
     await click('.menu')
     assert.ok(planned)
     await p.waitForSelector('.file-row')
+    await p.locator('.composer .task-entry input').fill('重新整理成报告')
+    await draftSend.click()
+    await p.waitForSelector('.plan-result')
+    p.once('dialog',async d=>{
+      assert.equal(d.type(),'confirm')
+      assert.match(d.message(),/替换当前画布/)
+      await d.accept()
+    })
     await click('.plan-result button')
     await p.waitForSelector('.flow-node')
     assert.deepEqual(errors,[])

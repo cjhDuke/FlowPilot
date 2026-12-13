@@ -50,7 +50,7 @@ def identify(text):
     if not candidates:
         candidates = [line for line in lines if re.search(r"必须|可以|应当|需要|不得|支持|能够|允许|禁止", line)]
     if not candidates:
-        raise ValueError("未识别到独立需求。请使用 R1、R2 等编号，或选择 DeepSeek 协作解析自由文本。")
+        raise ValueError("未识别到独立需求。请使用 R1、R2 等编号，或选择在线模型解析自由文本。")
     items = [Task(source=line, task=numbered.sub("", line).strip()) for line in candidates]
     return TaskList(items=items).model_dump_json()
 

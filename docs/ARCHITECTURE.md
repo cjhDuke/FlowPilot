@@ -28,6 +28,16 @@ FlowPilot 采用 **本地优先（Local-First）、单机一体化** 架构，�
 
 ---
 
+### 模型调用和首页任务
+
+桌面端的服务端口会变化，非敏感的供应商配置通过 `GET /api/settings/models` 和 `PUT /api/settings/models` 在本地 SQLite 表 `model_settings` 保存并恢复。序列化字段与接口契约均排除 API Key。
+
+首页通过 `PUT /api/projects/guided/{operation}` 创建新项目，同一个操作编号可安全重试。上传文件后，本地评审使用已有协作模板，原文转报告使用读取与报告节点。在线任务调用规划接口。新项目先保存已校验的计划，用户确认后才创建运行。
+
+`POST /api/providers/models` 和 `POST /api/providers/test` 使用 `connection` 对象，字段为 `protocol`、`base_url` 和 `model`。前者只查模型目录，后者发送单条简短探测消息。规划和运行可携带同一对象。未传对象的旧调用仍使用 DeepSeek。工作流中已有的 `mode: "DeepSeek"` 保持兼容，在界面显示为“在线模型”，实际调用服从本次请求。
+
+`providers.py` 负责 OpenAI 兼容 Chat Completions 与 Anthropic Messages 的协议转换。自定义地址限公网 HTTPS，不跟随重定向。密钥从当前请求头读取，与连接参数一起通过 `ModelSession` 传入规划器和工作线程，不写入流程或全局变量。新增协议需同步测试列模型、探测、结构化输出和异常处理。
+
 ## 3. 后端设计规范（团队开发必读）
 
 ### 3.1 路径与单机独立运行规范
@@ -52,7 +62,7 @@ FlowPilot 采用 **本地优先（Local-First）、单机一体化** 架构，�
 - **结构化交接（Agent Handoff）**：新增评审或处理 Agent 时，必须在 `agents.py` 中定义明确的 Pydantic 输出结构，禁止将原始聊天上下文无限制拼接传递。
 
 ### 3.4 安全与密钥隔离规范
-- **DeepSeek API Key 绝不落盘**：后端仅通过 `request_model_key(request)` 从当前请求的 `Authorization: Bearer <key>` 头部读取密钥，不写入 SQLite、不写入日志、不读取写死在代码里的环境变量作为静默默认密钥。
+- **所有供应商的 API Key 均不落盘**：后端仅通过 `request_model_key(request)` 从当前请求的 `Authorization: Bearer <key>` 头部读取密钥，不写入 SQLite、不写入日志、不读取写死在代码里的环境变量作为静默默认密钥。
 - **外发二次确认**：涉及将本地文档正文发送到外部大模型的执行请求，必须要求前端显式传入 `confirmed=true` 与 `allow_external=true`。
 
 ### 3.5 测试与回归规范

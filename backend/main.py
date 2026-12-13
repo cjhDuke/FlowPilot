@@ -16,7 +16,9 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import Field
 
 from engine import Contract, Workflow, collaboration_flow, compile_graph, evaluate, read_document, tool_catalog, uses_model
+from deepseek_api import ModelSession
 import planner
+import providers
 
 ROOT = Path(__file__).resolve().parent.parent
 EVIDENCE = ROOT / "examples"
@@ -33,6 +35,7 @@ CREATE TABLE IF NOT EXISTS project(id TEXT PRIMARY KEY, name TEXT NOT NULL, flow
 CREATE TABLE IF NOT EXISTS asset(id TEXT PRIMARY KEY, project TEXT REFERENCES project ON DELETE CASCADE, name TEXT, content BLOB);
 CREATE TABLE IF NOT EXISTS run(id TEXT PRIMARY KEY, project TEXT REFERENCES project ON DELETE CASCADE, created TEXT DEFAULT CURRENT_TIMESTAMP, snapshot TEXT, status TEXT, elapsed_ms REAL);
 CREATE TABLE IF NOT EXISTS step(run TEXT REFERENCES run ON DELETE CASCADE, node TEXT, status TEXT, inputs TEXT, output TEXT, error TEXT, ms REAL, started_ms INTEGER, PRIMARY KEY(run,node));
+CREATE TABLE IF NOT EXISTS model_settings(id INTEGER PRIMARY KEY CHECK(id=1), profiles TEXT NOT NULL);
 """
 
 
@@ -41,6 +44,7 @@ class Name(Contract):
 
 
 class Execution(Contract):
+    connection: providers.Connection | None = None
     confirmed: bool
     allow_external: bool = False
     workflow: Workflow
@@ -48,16 +52,59 @@ class Execution(Contract):
 
 
 class PlanRequest(Contract):
+    connection: providers.Connection | None = None
     task: str = Field(min_length=1, max_length=2000, pattern=r"\S")
+
+
+class ProviderRequest(Contract):
+    connection: providers.Connection
+
+
+class SavedProfile(providers.Connection):
+    # Strict allowlist. Never accept credentials or arbitrary request headers.
+    id: str = Field(min_length=1, max_length=100)
+    name: str = Field(min_length=1, max_length=100)
+    models: list[str] = Field(max_length=5000)
+    custom: bool
+
+
+class ModelSettings(Contract):
+    profiles: list[SavedProfile] = Field(min_length=1, max_length=100)
+    activeId: str = Field(min_length=1, max_length=100)
 
 
 def request_model_key(request: Request):
     scheme, _, key = request.headers.get("Authorization", "").partition(" ")
     if scheme.lower() != "bearer" or not key:
-        raise HTTPException(401, "请先在工作台输入本次使用的 DeepSeek API Key。")
+        raise HTTPException(401, "请在“模型与密钥”中填写当前供应商的 API Key。")
     if not key.isascii() or not key.isprintable() or " " in key:
         raise HTTPException(400, "API Key 包含无效字符，请重新输入。")
     return key
+
+
+def model_session(request, connection):
+    key = request_model_key(request)
+    if connection is None:
+        return key  # Legacy clients use the original DeepSeek defaults.
+    if not connection.model.strip():
+        raise HTTPException(422, "请先选择或填写模型。")
+    return ModelSession(connection, key)
+
+
+def provider_error(error):
+    if isinstance(error, httpx.HTTPStatusError):
+        code = error.response.status_code
+        explanation = {
+            401: "密钥无效或已过期。", 403: "没有使用此接口或模型的权限。",
+            404: "未找到接口或模型，请检查基础地址和模型 ID。",
+            429: "请求过于频繁或额度不足，请稍后再试。",
+        }.get(code, "请核对接口格式、模型和供应商状态。")
+        return f"供应商返回 HTTP {code}。{explanation}"
+    if isinstance(error, httpx.TimeoutException):
+        return "供应商响应超时，请稍后再试。"
+    if isinstance(error, providers.ProviderError):
+        return str(error)
+    return "无法连接供应商，请检查网络和接口地址。"
 
 
 @contextmanager
@@ -84,6 +131,8 @@ def evaluate_step(node, inputs, read_file, api_key):
     start = perf_counter()
     try:
         output = evaluate(node, inputs, read_file, api_key)
+    except (httpx.HTTPError, providers.ProviderError) as error:
+        status, output, message = "FAILED", None, provider_error(error)
     except Exception as error:
         status, output, message = "FAILED", None, f"{type(error).__name__}: {error}"
     else:
@@ -179,6 +228,42 @@ def create_app(database):
     def tools():
         return catalog
 
+    @app.get("/api/settings/models")
+    def load_models():
+        with connect() as conn:
+            row = conn.execute("SELECT profiles FROM model_settings WHERE id=1").fetchone()
+            return ModelSettings.model_validate_json(row[0]) if row else None
+
+    @app.put("/api/settings/models", status_code=204)
+    def save_models(settings: ModelSettings):
+        if settings.activeId not in {p.id for p in settings.profiles}:
+            raise HTTPException(422, "当前供应商不存在。")
+        with connect() as conn:
+            conn.execute("INSERT OR REPLACE INTO model_settings VALUES(1,?)", (settings.model_dump_json(),))
+        return Response(status_code=204)
+
+    @app.post("/api/providers/models")
+    def models(body: ProviderRequest, request: Request):
+        key = request_model_key(request)
+        try:
+            return {"models": providers.list_models(body.connection, key)}
+        except (httpx.HTTPError, providers.ProviderError) as error:
+            raise HTTPException(502, provider_error(error)) from None
+
+    @app.post("/api/providers/test")
+    def test_connection(body: ProviderRequest, request: Request):
+        session = model_session(request, body.connection)
+        try:
+            reply = providers.complete(session.connection, session.key,
+                                       [{"role": "user", "content": "Reply with OK."}], 32)
+            if not reply["choices"][0]["message"]["content"].strip():
+                raise HTTPException(502, "接口已响应，但模型没有返回文本。请检查模型是否支持对话。")
+            return {"ok": True, "model": session.connection.model}
+        except (httpx.HTTPError, providers.ProviderError) as error:
+            raise HTTPException(502, provider_error(error)) from None
+        except (KeyError, IndexError, TypeError, AttributeError):
+            raise HTTPException(502, "响应格式与所选接口不符。") from None
+
     @app.get("/api/agents/active")
     def active_agents():
         # Only describe assigned work. Documents are read on demand for the selected step.
@@ -214,6 +299,15 @@ def create_app(database):
         with connect() as conn:
             conn.execute("INSERT INTO project VALUES(?,?,?)", (key, name.name, Workflow(nodes=[], edges=[]).model_dump_json()))
         return {"id": key, "name": name.name}
+
+    @app.put("/api/projects/guided/{operation}")
+    def create_guided(operation: UUID, name: Name):
+        # A lost response must not create another project on the next attempt.
+        key = uuid5(operation, "guided-task").hex
+        with connect() as conn:
+            conn.execute("INSERT OR IGNORE INTO project VALUES(?,?,?)",
+                         (key, name.name, Workflow(nodes=[], edges=[]).model_dump_json()))
+            return {"id": key, "name": lookup(conn, "project", key)["name"]}
 
     @app.put("/api/samples/{sample}/copies/{operation}")
     def copy_sample(sample: str, operation: UUID):
@@ -280,13 +374,11 @@ def create_app(database):
     @app.post("/api/projects/{key}/plan", response_model=planner.Draft | planner.Feedback)
     def plan(key: str, body: PlanRequest, request: Request):
         assets = files(key)
-        api_key = request_model_key(request)
+        api_key = model_session(request, body.connection)
         try:
             return planner.generate(api_key, body.task, assets)
-        except httpx.HTTPStatusError as error:
-            raise HTTPException(502, f"DeepSeek 返回 HTTP {error.response.status_code}，未生成草稿。") from error
-        except httpx.RequestError as error:
-            raise HTTPException(502, "无法连接 DeepSeek，请检查网络后再试。") from error
+        except (httpx.HTTPError, providers.ProviderError) as error:
+            raise HTTPException(502, provider_error(error)) from None
         except ValueError as error:
             raise HTTPException(502, f"模型草稿未通过校验：{error}") from error
 
@@ -359,8 +451,8 @@ def create_app(database):
         api_key = None
         if any(uses_model(node) for node in order):
             if not body.allow_external:
-                raise HTTPException(409, "需要确认将所列节点的上游正文发送至 DeepSeek")
-            api_key = request_model_key(request)
+                raise HTTPException(409, "需要确认将所列节点的上游正文发送至所选供应商")
+            api_key = model_session(request, body.connection)
         run_id = (body.run_id or uuid4()).hex
         with run_lease(database, run_id) as acquired, connect() as conn:
             if not acquired or conn.execute("SELECT 1 FROM run WHERE id=?", (run_id,)).fetchone():

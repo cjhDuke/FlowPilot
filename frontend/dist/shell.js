@@ -1,3 +1,6 @@
+import {createModelSettings} from './model-settings.js'
+import {connectionFor} from './model-profiles.js'
+import {createGuide,modes} from './guide.js'
 import {installPressMotion} from './press.js'
 import {paintSky} from './sky.js'
 import {createTrialDialog} from './trial-dialog.js'
@@ -16,7 +19,7 @@ const paths = {
 }
 
 // Use the desktop runtime's React instance and project operations.
-export function createShell(React, Workspace, samples, request, upload, glass) {
+export function createShell(React, Workspace, samples, request, upload, glass, Choice) {
   const {createElement:h, useState, useRef, useEffect} = React
   const {Button, Glass, Modal, Input, SearchField, SidebarProvider, Sidebar, SidebarInset,
     SidebarMenu, SidebarMenuItem, SidebarMenuButton, SidebarHeader, SidebarContent, SidebarGroup,
@@ -30,6 +33,8 @@ export function createShell(React, Workspace, samples, request, upload, glass) {
       className:'fp-send',variant:'filled','aria-label':label,
       title:onClick?'生成草稿 (Ctrl + Enter)':label})
   }
+  const {useModels,Selectors,Settings}=createModelSettings(React,glass,Choice,request)
+  const {useGuide,Guide}=createGuide(React,glass,request,upload)
   const TrialDialog = createTrialDialog(React,glass,request)
   const pages = ['新建任务','工作台','我的项目'].map((label,i)=>({value:String(i),label,icon:icon(['new','flow','folder'][i])}))
   const logo = h('svg',{viewBox:'0 0 40 40',fill:'currentColor','aria-hidden':true},
@@ -44,8 +49,8 @@ export function createShell(React, Workspace, samples, request, upload, glass) {
     },[])
     const nav={value:String(page),onValueChange:v=>go(Number(v)),'aria-label':'主导航'}
     const brand=btn(null,()=>go(0),{className:'fp-brand',icon:logo,title:'FlowPilot','aria-label':'FlowPilot',tint:'#4176e6'})
-    const key=btn(mobile?null:'密钥',openKey,{icon:icon('key'),size:'md',className:'fp-key',
-      title:hasKey?'已设置密钥':'DeepSeek API Key','aria-label':'DeepSeek API Key',tint:hasKey?'#245bcc':undefined})
+    const key=btn(mobile?null:'模型与密钥',openKey,{icon:icon('key'),size:'md',className:'fp-key',
+      title:'模型与密钥','aria-label':'模型与密钥',tint:hasKey?'#245bcc':undefined})
     if(mobile) return h('header',{className:'mobile-nav'},brand,h(TabBar,{...nav,items:pages}),key)
     return h(Sidebar,{...nav,collapsible:'none',className:'main-nav'},
       h(SidebarHeader,null,h('div',{className:'product'},brand,h('span',null,'FlowPilot'))),
@@ -56,7 +61,14 @@ export function createShell(React, Workspace, samples, request, upload, glass) {
   }
 
   return function Shell(props) {
-    const {apiKey,setApiKey,navigation:nav} = props
+    const {navigation:nav} = props
+    const models=useModels(), profile=models.active
+    const [mode,setMode]=useState('online')
+    const online=mode==='online'
+    const resume=useRef(false)
+    const unsaved=useRef(false)
+    const [switchTo,requestSwitch]=useState(null)
+    const [destination,show]=useState({})
     const [page,go] = useState(0)
     // Workspace remounts per project. The tool rail belongs to this window.
     const [railFolded,setRailFolded] = useState(true)
@@ -68,15 +80,16 @@ export function createShell(React, Workspace, samples, request, upload, glass) {
     const [name,rename] = useState('')
     const [busy,wait] = useState(false)
     const [error,fail] = useState('')
-    const [draft,setDraft] = useState(null)
     const [trial,setTrial] = useState(false)
     const [recent,setRecent] = useState({})
-    const picker = useRef(null), lastForm = useRef("blank"), sky = useRef(null)
+    const picker = useRef(null), sky = useRef(null)
     React.useLayoutEffect(()=>paintSky(sky.current),[])
     useEffect(()=>installPressMotion(sky.current.parentElement),[])
+    const guide=useGuide({file,mode,task,profile,refresh:nav.refresh,openProject:(id,results)=>{
+      setFile(null);setTask('');open(id,results)
+    }})
     const desk = page === 1
-    const blocked = busy || nav.managing
-    useEffect(()=>{if(modal)lastForm.current=modal},[modal])
+    const blocked = busy || nav.managing || !!guide.step
     useEffect(()=>{
       if(page!==0) return
       let stale=false
@@ -90,51 +103,39 @@ export function createShell(React, Workspace, samples, request, upload, glass) {
       }
       return ()=>{stale=true}
     },[page,nav.projects])
-    const form=modal||lastForm.current
     const close=()=>{if(!busy){setModal('');fail('')}}
     useEffect(()=>{ window.scrollTo(0,0) },[page])
-    useEffect(()=>{ if(draft && draft.id!==nav.selected) setDraft(null) },[nav.selected])
-    function open(id) {
+    function open(id,results=false,confirmed=false) {
+      if(id===nav.selected&&!results){go(1);return}
+      if(unsaved.current&&!confirmed){requestSwitch({id,results});return}
       if(id!==nav.selected) nav.choose(id)
+      show({id,results,version:crypto.randomUUID()})
       go(1)
     }
-    function start(generate) {
+    function blank(){fail('');rename('');setModal('blank')}
+    function start() {
+      if(blocked)return
       fail('')
-      if(generate && !/^[!-~]+$/.test(apiKey)) {
-        fail('请先输入本次 DeepSeek API Key。')
-        setModal('key')
+      if(!online&&!file){picker.current.click();return}
+      if(online&&!task.trim())return
+      if(online&&(!profile.key || !profile.model)){
+        resume.current=true
+        models.edit(profile)
         return
       }
-      rename(generate ? file?.name.replace(/\.[^.]+$/,'') || task.trim().slice(0,28) : '')
-      setModal(generate?'generate':'blank')
+      guide.prepare()
     }
     async function create(event) {
       event.preventDefault()
       if(busy || !name.trim()) return
       wait(true)
-      let project
-      const generate = modal==='generate'
-      let plan=null, warning=''
       try {
-        project = await request('/projects','POST',{name:name.trim()})
-        if(generate) {
-          const path='/projects/'+project.id
-          if(file) await upload(path,file)
-          plan=await request(path+'/plan','POST',{task:task.trim()},apiKey)
-        }
-      } catch(err) {
-        warning=String(err)
-      }
-      try {
-        if(project) {
-          await nav.refresh()
-          setDraft({id:project.id,task:generate?task:'',plan})
-          open(project.id)
-          setModal('')
-          if(generate && !warning){ setFile(null); setTask('') }
-        }
-      } catch(err) { warning='项目已创建，请刷新后查看。'+String(err) }
-      finally { fail(warning); wait(false) }
+        const project=await request('/projects','POST',{name:name.trim()})
+        await nav.refresh()
+        open(project.id)
+        setModal('')
+      }catch(err){fail(String(err))}
+      finally{wait(false)}
     }
     function chooseFile(event) {
       const f=event.target.files[0]
@@ -151,28 +152,41 @@ export function createShell(React, Workspace, samples, request, upload, glass) {
     return h('div',{className:'fp-shell'+(desk?' is-desk':''),'data-theme':'light','data-page':page},
       h('canvas',{ref:sky,width:1440,height:900,className:'fp-sky','data-glisse-backdrop':'','aria-hidden':true}),
       h(SidebarProvider,{shortcut:false,breakpoint:0},
-        h(Navigation,{page,go,openKey:()=>{fail('');setModal('key')},hasKey:!!apiKey}),
+        h(Navigation,{page,go,openKey:()=>{fail('');resume.current=false;models.edit(profile)},hasKey:!!profile.key}),
         h(SidebarInset,{className:'fp-inset'},
       !desk && h('main',{key:page,className:'fp-home'},
         page===0 && h(React.Fragment,null,
           h('h1',null,'你想完成什么任务？'),
+          h('p',{className:'start-hint'},'先选任务，再添加 TXT 或 PDF（最大 2 MiB）。需求评审和原文转报告无需密钥。'),
+          models.warning&&h('p',{role:'alert'},models.warning),
           h('div',{className:'fp-prompt'},
             h(Glass,{className:'prompt-surface','aria-hidden':true}),
-            h('textarea',{'aria-label':'新任务',placeholder:'描述你的任务，例如将课程资料按章节整理成复习提纲…',maxLength:2000,value:task,
-              onChange:e=>setTask(e.target.value),onKeyDown:e=>{if((e.ctrlKey||e.metaKey)&&e.key==='Enter'&&task.trim()) start(true)}}),
+            h(glass.SegmentedControl,{className:'task-modes','aria-label':'任务类型',items:modes,value:mode,
+              onValueChange:value=>{fail('');setMode(value)}}),
+            online?h('textarea',{'aria-label':'新任务',placeholder:'描述你想得到的结果，例如「把课程资料按章节整理成复习提纲」',maxLength:2000,value:task,
+              onChange:e=>setTask(e.target.value),onKeyDown:e=>{if((e.ctrlKey||e.metaKey)&&e.key==='Enter') start()}}):
+              h('div',{className:'local-help'},
+                h('strong',null,mode==='review'?'检查需求风险，生成验收建议':'把文档原文整理为 Markdown 报告'),
+                h('p',null,mode==='review'?'选择用 R1、R2 或数字编号的需求文档。按本地规则评审，无需密钥。':'提取文件文字并加上标题，保留原文，不做 AI 总结。无需密钥。')),
             h('div',{className:'fp-tools'},
               h('input',{type:'file',hidden:true,ref:picker,accept:'.txt,.pdf',onChange:chooseFile}),
-              btn(h('span',{className:'file-caption'},file?file.name:'添加文件'),()=>picker.current.click(),{size:'md',icon:icon('clip'),title:'TXT 或 PDF，最大 2 MiB'}),
+              btn(h('span',{className:'file-caption'},file?file.name:'添加文件'),()=>picker.current.click(),{size:'md',icon:icon('clip'),title:file?.name||'TXT 或 PDF，最大 2 MiB'}),
               file && btn('×',()=>setFile(null),{size:'sm','aria-label':'移除文件'}),
-              h('small',{className:'fp-plan-note'},apiKey?'已设置 DeepSeek 密钥':'在线规划需 DeepSeek 密钥'),
-              h(DraftButton,{onClick:()=>start(true),disabled:!task.trim()||blocked}))),
+              online&&h(Selectors,{models,disabled:blocked}),
+              btn('预览计划',start,{className:'prepare-task',variant:'filled',
+                disabled:blocked||(online?!task.trim():!file)})),
+            h('div',{className:'task-hint'},
+              online?h(React.Fragment,null,
+                h('span',null,'规划时向 '+profile.name+' 发送任务和文件名等信息。正文在确认后按需发送。'),
+                btn(profile.key?'配置模型':'设置密钥',()=>models.edit(profile),{size:'sm'})):
+                h('span',null,'仅限 UTF-8 TXT 或文本型 PDF，最大 2 MiB。文件留在本机。'))),
           h('div',{className:'fp-examples'},
             h('button',{type:'button',className:'fp-try',disabled:blocked,onClick:()=>{fail('');setTrial(true)}},
               h('span',{className:'fp-play'},icon('play')),
               h('span',null,h('strong',null,'用示例文件本地试跑'),h('small',null,'无需密钥，生成一份需求评审报告'))),
-            btn('空白画布',()=>start(false),{icon:icon('flow')}))),
+            btn('高级编辑',blank,{icon:icon('flow')}))),
         (page===2||rows.length>0)&&heading(page===2?'我的项目':'最近创建',page===2?
-          btn('新建项目',()=>start(false),{size:'md',icon:icon('new'),disabled:blocked}):
+          btn('新建项目',blank,{size:'md',icon:icon('new'),disabled:blocked}):
           btn('全部项目',()=>go(2),{size:'md'})),
         page===2 && h(SearchField,{className:'fp-search',placeholder:'搜索项目…','aria-label':'搜索我的项目',value:query,onValueChange:search}),
         ...rows.map(p=>row(p.id,p.name,page===0?recent[p.id]:p.id===nav.selected?'当前项目':'')),
@@ -180,23 +194,30 @@ export function createShell(React, Workspace, samples, request, upload, glass) {
         heading('看示例结果',h('small',null,'只读回放，不会运行')),
         ...['team','course','requirements','branches'].map(id=>row(id,samples[id].name,'',true))),
       h('div',{className:'fp-work',inert:desk?undefined:'','aria-hidden':!desk},
-        h(Workspace,{...props,DraftButton,railFolded,setRailFolded,railScroll,key:nav.selected,
-          initialTask:draft?.id===nav.selected?draft.task:'',initialPlan:draft?.id===nav.selected?draft.plan:null})))),
+        h(Workspace,{...props,unsaved,apiKey:profile.key,connection:connectionFor(profile),providerName:profile.name,
+          openSettings:()=>models.edit(profile),DraftButton,railFolded,setRailFolded,railScroll,
+          key:nav.selected+':'+(destination.id===nav.selected?destination.version:''),
+          initialResults:destination.id===nav.selected&&destination.results})))),
+      h(Guide,{guide,tools:props.tools,file,mode}),
+      h(Modal,{className:'fp-dialog',open:!!switchTo,title:'当前画布有未保存的编辑',
+        onOpenChange:v=>{if(!v)requestSwitch(null)},closeButton:false,
+        footer:h(React.Fragment,null,
+          btn('返回编辑',()=>{requestSwitch(null);go(1)}),
+          btn('放弃编辑并切换',()=>{open(switchTo.id,switchTo.results,true);requestSwitch(null)}))},
+        h('p',null,'切换项目会丢失当前画布的修改。可以先返回保存，再从“我的项目”打开新任务。')),
+      models.draft&&h(Settings,{models,close:()=>{models.edit(null);resume.current=false},
+        onSave:chosen=>{
+          if(resume.current&&chosen.key&&chosen.model)guide.prepare(chosen)
+          resume.current=false
+        }}),
       !modal && error && h('div',{role:'alert',className:'fp-warning'},error,btn('关闭',()=>fail(''))),
       h(TrialDialog,{open:trial,close:()=>setTrial(false),refresh:nav.refresh,openProject:open}),
       h(Modal,{className:'fp-dialog',open:!!modal,onOpenChange:open=>{if(!open)close()},size:'lg',
-        closeButton:false,dismissible:!busy,title:form==='key'?'本次 DeepSeek API Key':form==='generate'?'创建项目并生成草稿':'新建项目',
-        footer:h(React.Fragment,null,
-          form==='key'?btn('清除',()=>setApiKey(''),{disabled:!apiKey}):btn('取消',close,{disabled:busy}),
-          h(Button,{type:'submit',form:'fp-project-form',variant:'filled',loading:busy,disabled:form!=='key'&&!name.trim()},
-            form==='key'?'完成':form==='generate'?'生成草稿':'创建'))},
-        h('form',{id:'fp-project-form',onSubmit:form==='key'?e=>{e.preventDefault();close()}:create},
-          form==='key'?h(React.Fragment,null,
-            h(Input,{key:'key',type:'password',autoComplete:'off','aria-label':'密钥',placeholder:'DeepSeek API Key',
-              value:apiKey,onValueChange:value=>{setApiKey(value.trim());fail('')}}),
-            h('p',null,'仅本页有效，刷新或关闭后清除。')):
-            h(React.Fragment,null,h(Input,{key:'name',placeholder:'项目名称','aria-label':'新项目名称',maxLength:100,value:name,onValueChange:rename}),
-            form==='generate' && h('p',null,'文件保存在本地。规划时会向 DeepSeek 发送任务、文件名、ID 和工具清单，文件正文留在本地。')),
+        closeButton:false,dismissible:!busy,title:'新建项目',
+        footer:h(React.Fragment,null,btn('取消',close,{disabled:busy}),
+          h(Button,{type:'submit',form:'fp-project-form',variant:'filled',loading:busy,disabled:!name.trim()},'创建'))},
+        h('form',{id:'fp-project-form',onSubmit:create},
+          h(Input,{placeholder:'项目名称','aria-label':'新项目名称',maxLength:100,value:name,onValueChange:rename}),
           error && h('p',{role:'alert'},error))))
   }
 }

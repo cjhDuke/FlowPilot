@@ -46,6 +46,9 @@
 .app.reading .log-lines{padding:8px 14px}
 .app.reading .report-text :is(h1,h2,h3){color:#152443}
 .app.reading .report-text p{line-height:1.9;color:#343e50}
+.app.reading .primary-download{float:right;margin:0 0 10px 14px;padding:8px 15px;background:#245bc5;color:#fff;border-radius:24px;font-size:14px;line-height:1.5;text-decoration:none}
+.app.reading .primary-download:hover{background:#174a9b}
+.app.reading .history .fp-choice{width:100%;min-width:0;max-width:none;justify-self:stretch}
 .app.reading .report-text pre{white-space:pre-wrap;overflow-wrap:anywhere}
 .app .react-flow__minimap{display:none}
 .app .composer small{color:#535e73}

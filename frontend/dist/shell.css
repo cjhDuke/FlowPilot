@@ -22,7 +22,8 @@
 .main-nav{--lg-sidebar-glass:#ecf4ff78}
 .fp-work[aria-hidden=true]{position:absolute;inset:0;visibility:hidden;opacity:0;overflow:hidden;pointer-events:none}
 .fp-home{width:min(770px,92%);margin:0 auto;padding:clamp(48px,12vh,135px) 0 50px;font-size:15px}
-.fp-home h1{font:400 clamp(26px,4vw,50px)/1.45 Montserrat,"Microsoft YaHei UI",sans-serif;text-align:center;margin:0 0 36px;color:inherit;white-space:normal}
+.fp-home h1{font:400 clamp(26px,4vw,50px)/1.45 Montserrat,"Microsoft YaHei UI",sans-serif;text-align:center;margin:0 0 10px;color:inherit;white-space:normal}
+.fp-home p.start-hint{font-size:15px;line-height:1.65;text-align:center;margin:0 8px 24px;color:#304866}
 .fp-prompt{position:relative;isolation:isolate;padding:8px 15px 14px;border-radius:30px}
 .fp-prompt .prompt-surface{position:absolute;inset:0;z-index:-1;border-radius:inherit;--lg-glass:#f3f8ff54;--lg-blur:8px;--lg-rim-shine:.78}
 .fp-prompt textarea{display:block;background:transparent;width:100%;height:96px;padding:15px 11px;border:none;resize:none;font:inherit;font-size:16px;outline:none;color:inherit}
@@ -34,8 +35,31 @@
   .fp-prompt:has(>textarea:focus){outline:2px solid Highlight;outline-offset:2px}
 }
 .fp-tools,.fp-examples,.fp-heading,.fp-warning{display:flex;align-items:center;gap:10px}
-.fp-plan-note,.fp-heading small{color:#435571;font-size:13px}
-.fp-plan-note{margin-left:auto;text-align:right}
+.fp-heading small{color:#435571;font-size:13px}
+.fp-prompt .task-modes{margin:8px 4px 0;--lg-segment-thumb:#fff;max-width:100%}
+.local-help{padding:17px 10px;min-height:96px;line-height:1.65}
+.local-help p{margin:5px 0 0}
+.fp-tools .prepare-task{margin-left:auto;flex:none}
+.fp-prompt .file-caption{max-width:145px}
+.model-selectors{display:flex;gap:8px;align-items:center;min-width:0;flex:1}
+.model-selectors .fp-choice:first-child{max-width:148px}
+.model-selectors .fp-choice:last-child{max-width:212px}
+.task-hint{display:flex;align-items:center;justify-content:space-between;gap:10px;color:#405370;font-size:13px;line-height:1.55;margin:12px 6px 0}
+.task-hint span{overflow-wrap:anywhere}
+.task-hint button{flex:none}
+.fp-dialog.model-settings,.fp-dialog.guide-dialog{--lg-glass:#f7fafffa}
+.fp-dialog.model-settings{--lg-dialog-width:510px}
+.fp-dialog.guide-dialog{--lg-dialog-width:530px}
+.guide-dialog p{overflow-wrap:anywhere}
+.model-settings form{gap:12px}
+.model-settings label{display:grid;gap:4px;min-width:0;font-size:14px;color:#192b48}
+.model-settings small{font-size:13px;color:#445674;overflow-wrap:anywhere;line-height:1.5}
+.model-settings select{width:100%;height:38px;background:white;border:1px solid #bccbe1;border-radius:14px;padding:0 12px;color:inherit;font:inherit;min-width:0}
+.model-settings [role=status]{color:#126344}
+.model-field-row,.provider-fields{display:grid;align-items:end;grid-template-columns:minmax(0,1fr) auto;gap:12px}
+.provider-fields{grid-template-columns:1fr 1fr}
+.model-field-row button{margin-bottom:1px}
+.model-settings .lg-sheet-title,.guide-dialog .lg-sheet-title{font-size:18px}
 .fp-shell .fp-send:focus-visible,.app .composer .task-entry[data-focus-ring]{
   outline-color:transparent;
   box-shadow:0 0 0 2px #416db4b3,0 0 0 5px #f6fbff66
@@ -95,14 +119,20 @@
 @media(max-width:355px){.mobile-nav .fp-brand{display:none}.mobile-nav [role=tablist]{grid-column:2}}
 @media(max-width:520px){
   .fp-home{padding-top:6vh}
-  .fp-home h1{margin-bottom:22px}
-  .fp-heading small,.fp-plan-note{font-size:12px}
-  .fp-plan-note{max-width:114px;line-height:1.45}
-  .fp-tools:has(.file-caption[title]){flex-wrap:wrap}
-  .fp-tools:has(.file-caption[title]) .fp-plan-note{max-width:94px}
+  .fp-home p.start-hint{font-size:13px;margin:0 4px 16px}
+  .provider-fields{grid-template-columns:1fr;gap:8px}
+  .fp-heading small,.task-hint{font-size:12px}
   .fp-examples{margin:12px 0 26px}
   .fp-try strong{font-size:15px}
   .fp-try small{font-size:12px}
   .fp-home .fp-try{padding:6px 0;gap:8px}
   .fp-play{width:34px;height:34px}
+}
+@media(max-width:850px){
+  .fp-tools{flex-wrap:wrap}
+  .model-selectors{order:-1;flex-basis:100%;margin:4px 0 8px}
+  .model-selectors .fp-choice:first-child{width:40%}
+  .model-selectors .fp-choice:last-child{width:60%;max-width:none}
+  .fp-prompt .file-caption{max-width:26vw}
+  .fp-prompt .task-modes{margin:6px 0;--lg-control-font:13px}
 }

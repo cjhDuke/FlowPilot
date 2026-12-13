@@ -99,7 +99,8 @@ export function createControls(React, glass, createPortal, ToolIcon) {
         trigger.current.closest('.fp-shell')))
   }
 
-  const modes=[{value:'本地',label:'本地规则'},{value:'DeepSeek',label:'DeepSeek'}]
+  // Keep the original wire value so existing workflow files remain editable.
+  const modes=[{value:'本地',label:'本地规则'},{value:'DeepSeek',label:'在线模型'}]
   const levels=['全部','高','中','低'].map(value=>({value,label:value}))
   const labels={file_id:'来源文件',heading:'小节标题',title:'报告标题',level:'筛选级别',mode:'协作方式'}
   function NodeEditor({node,files,busy,sample,close,edit,remove}){
