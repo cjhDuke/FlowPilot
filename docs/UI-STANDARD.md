@@ -1,0 +1,135 @@
+# FlowPilot 界面与动效标准
+
+当前界面采用 设计参考文件 `DESIGN.md`（本地保留）中的浅蓝天空、细网格、液态玻璃与胶囊控件。工作台延续同一浅色体系，保留简约的三视图结构。实际界面见以下运行截图。
+
+[节点参数](preview/glisse/controls/choice.png) · [项目与导航](preview/glisse/controls/projects.png) · [工具库](preview/glisse/controls/rail.png) · [连线](preview/glisse/controls/wire.png) · [协作](preview/glisse/controls/desk.png) · [结果](preview/glisse/controls/results.png) · [手机](preview/glisse/controls/phone.png)
+
+## 操作顺序
+
+- 新建时可以描述任务、选择文件、打开示例或从空白画布开始。示例为只读回放，使用此流程后进入可编辑副本。
+- 流程是默认视图。只常驻项目名称、视图切换、保存与运行等常用操作。工具按钮打开项目、文件与工具。点击节点时右栏显示节点参数。详情打开队列与连线编辑。校验、重载、导入导出和专注模式放入更多菜单。
+- 协作按成员逐行排列，保留角色、状态和当前工作。点击行查看输入和输出。与流程共享同一份数据。
+- 运行前在侧栏核对参数和外部发送范围。正常返回后进入结果，有报告时优先展示报告，否则显示日志。右侧提供历史、节点输出与下载。切回流程保留当前画布。结果对应所选运行，画布已更改时保留差异提示。
+- 新功能先判断属于编辑、协作、结果中的哪一项。只在对应视图提供入口，低频操作放在更多菜单，避免把多项详情长期并排。
+
+## 先找到复用位置
+
+桌面启动器通过 `app/desktop/host.py` 加载 `app/frontend/dist`。当前桌面版包含协作、进度和历史快照。早期的 `code/frontend` 已排除，使用旧构建覆盖运行包会丢失这些入口。
+
+| 要做的改动 | 先读的文件和选择器 |
+| --- | --- |
+| 导航、项目、密钥、文件与草稿 | [shell.js](app/frontend/dist/shell.js) 中的 `createShell` 和 `Shell` |
+| 首页、导航、弹窗 | [shell.css](app/frontend/dist/shell.css) 中的 `.main-nav`、`.mobile-nav`、`.fp-prompt`、`.fp-dialog` |
+| 节点、工具、协作、队列、日志 | [paper.css](app/frontend/dist/paper.css) 中的 `.flow-node`、`.agent-card`、`.inspector`、`.log-panel` |
+| 切换、按压、展开、减少动态效果 | [motion.css](app/frontend/dist/motion.css) 的变量和关键帧，原生按钮按压见 [press.js](app/frontend/dist/press.js) |
+
+原工作台样式由 shell.css 引入并放在低优先级的 workbench 层。外壳样式依次加载 shell、motion、paper、rail、controls，Glisse 自动注入自己的样式。[toolbar.js](app/frontend/dist/toolbar.js) 管理三视图、详情和更多操作。[sky.js](app/frontend/dist/sky.js) 在外壳首次挂载时绘制一张固定天空，视图切换时复用。旧的 studio.css 不参与当前加载。新增页面使用 `fp-` 前缀，工作台样式限定在 `.app` 内。新增动效集中放在 motion.css。避免向所有按钮或输入框无条件写入颜色。
+
+当前运行包只有已编译的桌面 React 入口。在其挂载处通过 `createShell(React, Workspace, samples, request, upload, glass)` 接入外壳。更新运行包时需同时迁移以下接点。
+
+1. 由外壳持有页面状态，将 `navigation.refresh` 与项目操作一起传入。只给 Workspace 设置项目 ID 作为 key。切换页面时保留工作台实例，隐藏层同时使用 inert、aria-hidden、透明度和不可交互样式，防止画布节点穿透。
+2. 工作台接收 `initialTask` 和 `initialPlan`。首页生成草稿后进入工作台，用户仍要手动载入、保存和确认执行。项目创建成功后若规划失败，应允许在已创建的项目中重试。
+3. 密钥只保存在本页 React 状态。密钥缺失时打开导航的 `.fp-key` 对话框。规划时说明任务、文件名、ID 与工具清单的发送范围。执行时保留原有正文发送提示和确认步骤。
+
+## 液态玻璃组件
+
+沿用 [Glisse 官方技能](https://github.com/0kzh/glisse/blob/main/skills/glisse/SKILL.md) 的组件和交互约定。桌面版离线运行。安装的 glisse 1.0.2 只含发布包，组件参数见 `node_modules/glisse/dist/index.d.ts`。依赖变更时先核对版本和入口，再用 `node app/frontend/vendor-glisse.cjs` 生成 `dist/vendor/glisse.js` 和 MIT 许可。保留生成脚本的版本校验，避免手改生成文件。无需运行时 CDN 或额外导入 Glisse 样式。
+
+桌面入口只创建一次 `createGlisse(React, jsxRuntime, ReactDOM)`，把同一实例传给 `createShell`、`createBar`、`createRail` 和 `createControls`。新组件也从该对象取用。不要捆入另一份 React。重新构建桌面入口时还应保留画布工具、节点外壳、协作列表、草稿输入、执行确认、日志切换和历史菜单的接点。
+
+| 用途 | 复用方式 |
+| --- | --- |
+| 一级导航 | `SidebarProvider` 包含 `Sidebar` 和 `SidebarInset`。窄屏换为 `TabBar`，共用受控的页面值 |
+| 视图切换 | 使用 `SegmentedControl` 的 `items`、`value` 和 `onValueChange`。允许按住滑动、点按、方向键选择。每项的 value 为稳定字符串 |
+| 工具、保存、运行 | `Toolbar` 放置 `ToolbarTitle`、`Button` 和 `Menu`。画布工具用同组数组共享一块玻璃。主操作用 filled，异步操作用 loading，纯图标显式提供 aria-label |
+| 项目和密钥 | `Modal` 受控开合，表单通过 `Input` 和底部提交按钮连接。搜索用 `SearchField`，选择框统一用 `Choice`，包括展开态 |
+| 画布与输入 | 节点和团队列表各自用一层 `Glass`。保留 React Flow 的拖拽、连线和定位。多行任务输入保留原生 textarea，用同级 `.prompt-surface` 做背景 |
+| 内容区 | 报告、长日志、表格和参数使用高对比度浅底。列表内部不逐项包玻璃，避免折射影响连续阅读 |
+
+`sky.js` 在固定的同源 `canvas[data-glisse-backdrop]` 上一次绘制云、曲面和网格，供镜片采样。切换工作台时复用同一块画布。避免重复滤镜、用 overflow 裁掉镜片边缘或给已有玻璃的控件再加 Glass。通过组件的 size、tint、variant 和 `--lg-*` 变量调节。圆角交给玻璃本身。移动导航将浅色放在 `--lg-tab-well`，保持 `--lg-tab-selection` 透明，以免覆盖选中文字。
+
+例如在已有外壳中增加可拖动的子视图时，共享父级状态即可。
+
+```js
+h(glass.SegmentedControl, {
+  'aria-label': '运行内容',
+  items: [{value:'log', label:'执行日志'}, {value:'report', label:'报告预览'}],
+  value: view,
+  onValueChange: setView,
+  size: 'lg'
+})
+```
+
+## 选择框与信息精简
+
+- [controls.js](app/frontend/dist/controls.js) 导出的工厂返回 `Choice`、`NodeEditor` 和 `Wire`。[controls.css](app/frontend/dist/controls.css) 定义它们的尺寸、配色和动效。项目工具栏由 [rail.js](app/frontend/dist/rail.js) 和 [rail.css](app/frontend/dist/rail.css) 管理。
+- `Choice` 接收 `items: [{value,label}]`、`value`、`onValueChange`、`aria-label`、`disabled` 和 `placeholder`。value 沿用业务值，label 使用面向用户的名称。使用 Glisse Button 触发，列表通过 portal 展示在独立的 Glass 上，避开侧栏滚动裁切。Glisse Select 展开时使用系统菜单，新增选择框优先复用 Choice。
+- 方向键移动高亮，Home、End 跳转首尾，回车或空格确认。Esc、Tab、点击外部关闭。焦点保留在触发按钮，当前选项有勾选标记。面板翻转和滚动时检查浮层位置。
+- [任务输入框聚焦示例](preview/glisse/controls/prompt-focus.png) 中，焦点高亮沿玻璃容器的圆角显示。全局焦点规则排除内部 textarea，避免出现双框。Tab 移至附件或发送按钮时，由该按钮单独显示焦点。强制颜色模式下保留系统高亮轮廓。
+- 首页与[工作台草稿输入框](preview/glisse/controls/draft-focus.png) 共用 `DraftButton`。使用 `filled` 蓝底白箭头，底色沿用 `--send`，保留“生成草稿”的悬停说明、无障碍名称、禁用与加载反馈。确认弹窗保留完整动作名称。
+- [工具栏展开状态](preview/glisse/controls/rail-selection.png) 由当前窗口的 Shell 持有。切换项目或示例、添加节点时保留展开状态与滚动位置，用户点「工具」手动收起。结果页和专注模式暂时隐藏工具栏，返回编辑时恢复之前的状态。新窗口默认收起。
+- 工作流节点 ID 只用于状态关联、接口与导出。连线使用节点名，仅重名时加序号。卡片只保留名称、状态和有区分意义的参数。耗时放在队列与日志，重复的本地模式、工具说明、示例标记和成功提示不常驻。
+- 文件名、当前项目、异常、只读限制、外部调用和费用确认必须保留。不要对所有 small、code 或用户文件正文做批量隐藏。
+- 主导航文字 15px，品牌 16px，图标与名称单行排列。工具栏分组标题 14px。导航固定名称不截断，超长的用户项目名和文件名可省略并提供完整标题。
+
+## 视觉与布局
+
+| 元素 | 实现 |
+| --- | --- |
+| 底色 | --paper #f9f8f8，天空参考 #becfea，64px 细网格。天空画布按 1440 × 900 设计，节点采用浅玻璃，报告白底，分隔线 --line #e0e7f080 |
+| 动作与文字 | --action #17181c 用于主要操作，--send #4176e6 用于发送、品牌和选中提示，--navy #152443 用于标题，--muted #546177 用于次要内容。运行状态需配文字或图标 |
+| 导航 | 桌面侧栏宽 148px，1000px 及以下收窄到 140px。740px 及以下切到 76px 顶栏，导航组水平居中 |
+| 工作区 | 宽屏两侧等宽，视图居中。930px 及以下切换器独占第二行，500px 及以下工具和详情收为图标。详情宽 288px，工具栏宽 224px，默认均收起。885px 及以下详情移至画布下方 |
+| 排版 | 标题优先 Montserrat，正文优先 DM Sans，缺失时回退到随包 Inter 和系统中文字体。新建标题 27–50px、字重 400，项目标题 17px，操作与正文 13–15px，辅助内容 11–12px |
+| 间距与圆角 | 间距优先 4、8、12、16、24、32px。主要按钮与视图切换使用胶囊形，节点 18px、协作列表 24px、任务框 30px 圆角。列表项用细线分隔 |
+
+视图单选组用 aria-checked，侧栏用 aria-current，窄屏标签用 aria-selected。保留键盘焦点提示、Esc 关闭以及按钮禁用反馈。结果和流程共享项目状态，切换时不要重新挂载整个工作台。
+
+## 弹性动效
+
+按下时短促压缩，释放时回弹，末段快速稳定。只让用户正在操作的对象产生明显形变。阅读区域的尺寸变化使用平稳曲线，避免文字反复重排。
+
+| 场景 | 复用方式 | 时间与幅度 |
+| --- | --- | --- |
+| 玻璃控件 | 由 Glisse 接管按压、镜片拖动、释放与菜单变形 | 使用组件内置的弹性，不叠加 scale 或 fp-press |
+| 其他按钮 | 原生 button、.file-action 和 .report-link 自动接入 press.js | 按下 85ms，宽高压至 91% × 84%。松开后用 460ms 依次回到高度 110.5%、96%、101.6%、100% |
+| 整行操作 | 长行选择器见 press.js 的 longRow | 宽高压至 98.6% × 94%，回弹峰值高度 102.4%，390ms 回稳 |
+| 页面、画布和协作清单 | fp-fade | 180ms 淡入。整页不缩放、不位移，局部元素单独弹出 |
+| 首页、报告和日志 | fp-enter | 由下方 22px、97.5% 进入。首页标题、输入框和示例间隔 35ms |
+| 协作行与项目行 | fp-row-in | 由下方 13px 弹入，相邻间隔 28ms，延迟最多 140ms，不随列表无限增长 |
+| 弹窗与菜单 | Modal、Menu | 由控件管理开合和焦点，保留上一次表单内容至退出结束 |
+| 左侧工具与右侧详情 | fp-left、fp-slide | 500ms，从对应边缘偏移 32px 进入 |
+| 侧栏与图标 | Sidebar 自带选中效果，局部图标复用 fp-icon | 490ms，轻微转动、伸展、回稳 |
+| 遮罩、退出、布局 | fp-fade 或 --settle | 工作区淡入 180ms，分栏变化 320ms |
+
+共享曲线 --spring 在 32% 时间点首次越过终点，超调量为移动距离的 15.5%，再轻微回摆两次。旧浏览器回退到 cubic-bezier。改变弹性幅度时先调位移距离。非 Glisse 按钮的 scale 由 press.js 单独管理，悬停使用 translate。短按和键盘激活都要走完整释放曲线，连续点击要取消上一次动画，不得排队或延迟业务动作。拖动、失焦或指针取消时解除压缩。
+
+新增一个右侧详情时，沿用以下写法。
+
+```css
+.app .result-detail {
+  color: var(--text);
+  background: white;
+  border-top: 1px solid var(--line);
+  padding: 16px;
+  animation: fp-slide var(--panel) var(--spring);
+}
+```
+
+在详情第一次挂载或切换对象时触发。避免用每次输入或轮询结果作为组件 key。图节点动效加在内部 `.flow-node`，不要覆盖 React Flow 外层的定位 transform。系统设置减少动态效果时，遵循 motion.css 中的统一禁用规则，新效果也应立即到达最终状态。
+
+## 验收
+
+按 [README 的开发步骤](README.md#开发与测试) 安装依赖后，在根目录执行 `npm test`。验收使用 Windows、Edge、临时数据库和模拟规划响应。Python 可通过 `FLOWPILOT_PYTHON` 指定。设置 `FLOWPILOT_SHOTS` 为已存在的目录即可留图，提交截图前检查是否包含用户数据。
+
+回归测试从新建页点击侧栏工作台，连续采样 620ms。协作列表和流程节点的横纵坐标、宽高各自波动须小于 0.5 CSS 像素。整页过渡不可影响 React Flow 测量。
+
+按住 Glisse 按钮时检查没有叠加 fp-press。拖动视图镜片并用方向键切回。成员行用 Enter 激活后，在释放进度 8%、31%、54%、100% 处读取实际缩放。系统开启减少动态效果时，CSS 和脚本动画均应停止。
+
+每次新增效果都要检查以下情况。
+
+- 1440、1280、1024、932、820、390、360px 宽度下视图切换器和工作台顶栏中心偏差小于 1px，页面无横向溢出，节点完整落入画布。
+- 首页、项目列表、工作台往返后，当前项目未保存的节点仍在，背景层无节点穿透。
+- 连续切换、键盘操作、禁用态、长名称和减少动态效果均可使用。手动检查弹性是否影响阅读或拖动。
+- 从更多菜单导出示例 JSON，检查节点和连线。复制示例后缩放、适应画布、拖动节点，确认玻璃没有拦截指针。取消一次运行，再确认执行并查看报告和日志。
+- 上传文件与载入草稿均能完成。更新样式后检查默认、悬停、失败、空状态和加载中的文字对比度。

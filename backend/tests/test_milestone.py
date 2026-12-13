@@ -116,7 +116,7 @@ def test_failure_and_independent_branch(service):
 
 def test_project_boundaries(service):
     client, path, _ = service
-    assert set(client.get("/api/tools").json()) == {"read","section","join","report","summarize","extract","prioritize","aggregate"}
+    assert set(client.get("/api/tools").json()) == {"read","section","join","report","summarize","extract","prioritize","aggregate","identify","risk","acceptance","review"}
     assert client.patch(path,json={"name":"新名称"}).json()["name"] == "新名称"
     assert client.patch(path, json={"name": "新名称"}).status_code == 200
     assert client.post(path+"/files?name=a.csv",content=b"a").status_code == 415

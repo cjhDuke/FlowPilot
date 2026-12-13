@@ -5,6 +5,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 from pypdf import PdfReader
 from pypdf.errors import PyPdfError
+from agents import OWNERS, ROLES, assess, identify, review
 from document_tools import aggregate, extract, prioritize, summarize
 
 
@@ -40,7 +41,39 @@ TOOLS = {
     "prioritize": {"label":"计算任务优先级", "params":[], "inputs":[1,1], "input_type":"tasks", "output":"ranked"},
     "aggregate": {"label":"筛选汇总任务", "params":["level"], "inputs":[1,1], "input_type":"ranked", "output":"text"},
     "summarize": {"label":"按章提炼知识点", "params":[], "inputs":[1,1], "output":"text", "external":True},
+    "identify": {"label":"识别编号需求", "params":[], "inputs":[1,1], "output":"tasks"},
+    "risk": {"label":"评审风险", "params":["mode"], "inputs":[1,1], "input_type":"tasks", "output":"assessment", "external":True},
+    "acceptance": {"label":"设计验收用例", "params":["mode"], "inputs":[1,1], "input_type":"tasks", "output":"assessment", "external":True},
+    "review": {"label":"核对评审结果", "params":[], "inputs":[2,2], "input_type":"assessment", "output":"text"},
 }
+
+
+def tool_catalog():
+    catalog = {}
+    for key, tool in TOOLS.items():
+        owner = OWNERS[key]
+        name, goal = ROLES[owner]
+        catalog[key] = {**tool, "agent": {"id": owner, "name": name, "goal": goal}}
+    return catalog
+
+
+def uses_model(node):
+    return TOOLS[node.tool].get("external", False) and node.params.get("mode") != "本地"
+
+
+def collaboration_flow(file_id, online=False):
+    mode = "DeepSeek" if online else "本地"
+    return Workflow(nodes=[
+        Node(id="source", tool="read", params={"file_id":file_id}, x=0, y=96),
+        Node(id="tasks", tool="extract" if online else "identify", x=232, y=96),
+        Node(id="risks", tool="risk", params={"mode":mode}, x=464, y=0),
+        Node(id="tests", tool="acceptance", params={"mode":mode}, x=464, y=192),
+        Node(id="check", tool="review", x=696, y=96),
+        Node(id="delivery", tool="report", params={"title":"需求协作评审报告"}, x=928, y=96),
+    ], edges=[Edge(source=a, target=b) for a, b in (
+        ("source","tasks"), ("tasks","risks"), ("tasks","tests"),
+        ("risks","check"), ("tests","check"), ("check","delivery"),
+    )])
 
 
 def compile_graph(flow):
@@ -57,6 +90,8 @@ def compile_graph(flow):
             raise ValueError(f"{node.id}：参数应为 {keys} 且不可为空")
         if node.tool == "aggregate" and node.params["level"] not in ("全部","高","中","低"):
             raise ValueError(f"{node.id}：筛选级别须为全部、高、中或低")
+        if node.tool in ("risk", "acceptance") and node.params["mode"] not in ("本地", "DeepSeek"):
+            raise ValueError(f"{node.id}：协作方式须为本地或 DeepSeek")
         nodes[node.id] = node
         parents[node.id], children[node.id] = [], []
     if not nodes:
@@ -88,6 +123,10 @@ def compile_graph(flow):
         for upstream in parents[node.id]:
             if TOOLS[nodes[upstream].tool]["output"] != TOOLS[node.tool].get("input_type", "text"):
                 raise ValueError(f"{upstream} → {node.id}：输出类型不匹配")
+        if node.tool == "review":
+            left, right = parents[node.id]
+            if {nodes[left].tool, nodes[right].tool} != {"risk", "acceptance"} or parents[left] != parents[right]:
+                raise ValueError(f"{node.id}：请连接基于同一份任务清单的风险评审和验收设计。")
     return order, parents
 
 
@@ -119,6 +158,12 @@ def evaluate(node, inputs, read_file, api_key):
         result = "\n\n".join(inputs)
     elif node.tool == "extract":
         result = extract(inputs[0], api_key)
+    elif node.tool == "identify":
+        result = identify(inputs[0])
+    elif node.tool in ("risk", "acceptance"):
+        result = assess(node.tool, inputs[0], node.params["mode"], api_key)
+    elif node.tool == "review":
+        result = review(inputs)
     elif node.tool == "prioritize":
         result = prioritize(inputs[0])
     elif node.tool == "aggregate":

@@ -1,4 +1,5 @@
 import json
+import re
 
 import httpx
 from pydantic import BaseModel, Field
@@ -84,17 +85,47 @@ def aggregate(raw, level):
     return "\n\n".join(lines)
 
 
+CHAPTER_LINE = re.compile(
+    r"^[ \t]*(?:#{1,6}[ \t]+)?(?P<title>(?:第[ \t]*[零〇一二三四五六七八九十百千万两0-9]+[ \t]*章|"
+    r"Chapter[ \t]+(?:[0-9]+|[IVXLCDM]+)\b)[^\r\n]*)",
+    re.IGNORECASE | re.MULTILINE,
+)
+MARKDOWN_HEADING = re.compile(r"^[ \t]*(?P<level>#{1,6})[ \t]+(?P<title>[^\r\n]+)", re.MULTILINE)
+
+
+def chapter_headings(text):
+    numbered = list(CHAPTER_LINE.finditer(text))
+    if numbered:
+        return numbered
+    headings = list(MARKDOWN_HEADING.finditer(text))
+    if not headings:
+        return []
+    levels = sorted({len(m["level"]) for m in headings})
+    top = [m for m in headings if len(m["level"]) == levels[0]]
+    if len(top) == 1 and top[0] is headings[0] and len(levels) > 1:
+        # A single document title followed by sections.
+        return [m for m in headings if len(m["level"]) == levels[1]]
+    return top
+
+
 def summarize(text, api_key):
     result = structured(text, '按原文章节顺序输出中文复习知识点；heading 使用原文章节标题，无章节时用“全文”。格式 {"chapters":[{"heading":"章节","points":[{"point":"中文知识点","source":"支持该点的连续逐字原文"}]}]}。', Outline, api_key)
-    starts = []
-    for chapter in result.chapters:
-        if chapter.heading == "全文" and len(result.chapters) == 1:
-            starts.append(0)
-        else:
-            start = text.find(chapter.heading, starts[-1] + 1 if starts else 0)
-            if start < 0:
-                raise ValueError("章节不存在或顺序与原文不符：" + chapter.heading)
-            starts.append(start)
+    headings = chapter_headings(text)
+    if headings:
+        expected = [m["title"].strip() for m in headings]
+        if [ch.heading.strip().lstrip("#").strip() for ch in result.chapters] != expected:
+            raise ValueError("章节缺失、标题或顺序与原文不符，应为：" + "、".join(expected))
+        starts = [m.start() for m in headings]
+    else:
+        starts = []
+        for chapter in result.chapters:
+            if chapter.heading == "全文" and len(result.chapters) == 1:
+                starts.append(0)
+            else:
+                start = text.find(chapter.heading, starts[-1] + 1 if starts else 0)
+                if start < 0:
+                    raise ValueError("章节不存在或顺序与原文不符：" + chapter.heading)
+                starts.append(start)
     lines = []
     for chapter,start,end in zip(result.chapters, starts, starts[1:] + [len(text)]):
         lines.append("## " + chapter.heading)

@@ -23,6 +23,7 @@ INSTRUCTIONS = """你是 FlowPilot 的规划器，只返回一个 JSON 对象，
 read 读取全文；section 只在原文前添加小节标题；join 按入边顺序拼接；report 添加标题生成 Markdown。
 用满足用户要求的最少节点。单独读取、添加小节或拼接都可以直接作为终点；不要自行追加报告或小节。要求多个独立产物时，从共同上游分支，各用一个终点，不把各份产物合成一份。
 需求分析报告链路：read → extract（原文及开发任务）→ prioritize（规则排序）→ aggregate（转为文本，level 填全部/高/中/低）→ report。仅提取或排序可在相应节点结束。
+明确要求多智能体协作评审需求或同时要求风险与验收时，read → extract，然后 extract 分别连接 risk 和 acceptance，这两个节点再分别连接 review，最后 review → report。risk 与 acceptance 的 params 都填 {"mode":"DeepSeek"}。明确要求本地规则时，用 identify 从编号需求提取任务代替 extract，两个 mode 均为“本地”。review 只能合并基于同一清单的两种评审结果。普通开发计划不追加评审。
 按章节提取知识点或做学习提纲时用 read → summarize → report。只要求原文时不要使用语义工具。不能发邮件、联网搜索或运行脚本。
 任务可完成时返回 {"status":"draft","workflow":{"version":1,"nodes":[...],"edges":[...]}}。
 节点使用 id、tool、params，不需要坐标；边使用 source、target。参数均为字符串，
@@ -50,6 +51,6 @@ def generate(api_key, task, files):
                 raise ValueError(f"{node.id}：引用了当前项目中不存在的文件")
             depth = max((depths[parent] for parent in parents[node.id]), default=-1) + 1
             depths[node.id] = depth
-            node.x, node.y = depth * 220, rows.get(depth, 0) * 110
+            node.x, node.y = depth * 232, rows.get(depth, 0) * 156
             rows[depth] = rows.get(depth, 0) + 1
     return reply
