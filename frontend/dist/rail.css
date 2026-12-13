@@ -1,5 +1,5 @@
 .app .rail{--rail-ink:var(--navy);--rail-muted:var(--muted);min-width:0;color:var(--rail-ink)}
-.app .rail-content{flex:1;overflow:auto;min-height:0;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:#9bb3d34d transparent}
+.app .rail-content{flex:1;overflow:auto;min-height:0;overscroll-behavior:contain}
 .app .navigation,.app .palette,.app .assets{padding:12px 12px 13px;border-top:1px solid #dbe6f28a}
 .app .navigation{padding-top:9px;border-top:0}
 .app .rail .section-title{display:flex;align-items:center;justify-content:space-between;gap:6px;margin:0 0 9px;min-width:0}

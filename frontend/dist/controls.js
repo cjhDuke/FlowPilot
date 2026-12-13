@@ -55,7 +55,7 @@ export function createControls(React, glass, createPortal, ToolIcon) {
       const scroll=e=>{
         if(popup.contains(e.target))return
         const r=control.getBoundingClientRect()
-        const bounds=control.closest('.inspector,.agent-board,.report-text')?.getBoundingClientRect()
+        const bounds=control.closest('.lg-modal-body,.fp-home,.inspector,.agent-board,.report-text')?.getBoundingClientRect()
         if(r.bottom<Math.max(0,bounds?.top??0)||r.top>Math.min(innerHeight,bounds?.bottom??innerHeight))close()
         else place()
       }
@@ -78,11 +78,12 @@ export function createControls(React, glass, createPortal, ToolIcon) {
     },[open])
     useLayoutEffect(()=>{
       if(!open)return
-      const el=menu.current, row=el.children[index]
-      if(row.offsetTop<el.scrollTop)el.scrollTop=row.offsetTop
-      if(row.offsetTop+row.offsetHeight>el.scrollTop+el.clientHeight)
-        el.scrollTop=row.offsetTop+row.offsetHeight-el.clientHeight
-    },[index,open])
+      // Glass can insert a decorative layer before the option rows.
+      const el=menu.current, row=document.getElementById(id+'-'+index)
+      const top=row.offsetTop-5, bottom=row.offsetTop+row.offsetHeight+5
+      if(top<el.scrollTop)el.scrollTop=top
+      else if(bottom>el.scrollTop+el.clientHeight)el.scrollTop=bottom-el.clientHeight
+    },[index,open,id])
     const current=items[selected]?.label??placeholder
     return h(React.Fragment,null,
       h(Button,{ref:trigger,type:'button',role:'combobox',className:'fp-choice',size:'md',
@@ -96,7 +97,8 @@ export function createControls(React, glass, createPortal, ToolIcon) {
           key,id:id+'-'+i,role:'option','aria-selected':i===selected,'data-highlight':i===index,
           onPointerMove:e=>{if(e.pointerType==='mouse' && i!==index)setIndex(i)},
           onClick:()=>choose(i)},h('span',null,text),i===selected&&check))),
-        trigger.current.closest('.fp-shell')))
+        // Stay in the native dialog's top layer, outside its scrolling card.
+        trigger.current.closest('dialog, .fp-shell')))
   }
 
   // Keep the original wire value so existing workflow files remain editable.

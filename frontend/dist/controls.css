@@ -1,6 +1,6 @@
 /* Choice rows share a single Glisse surface, including when an inspector scrolls. */
 .fp-shell .fp-choice{
-  width:100%;min-width:0;--lg-field-glass:#ffffffb8;--lg-field-shine:.72;
+  width:100%;min-width:0;padding-inline:16px 14px;--lg-field-glass:#ffffffb8;--lg-field-shine:.72;
   --lg-field-outline:#6b8cb338;--lg-control-font:14px
 }
 .fp-choice .choice-value{display:flex;align-items:center;justify-content:space-between;gap:7px;width:100%;min-width:0}
@@ -21,8 +21,19 @@
 .fp-options [role=option] svg{flex:none}
 .fp-options [aria-selected=true]{color:#164da9;font-weight:600}
 .fp-options [data-highlight=true]{background:#dbeaff}
-.fp-shell :is(.inspector,.rail-content,.agent-board,.report-text,.log-lines,.fp-options,.projects,pre,.fp-prompt textarea){
-  scrollbar-width:thin;scrollbar-color:#7391b96b transparent
+/* Keep the model list visibly scrollable even on overlay-scrollbar systems. */
+@supports selector(::-webkit-scrollbar){
+  /* Non-auto values in the workbench layer override Chromium's thumb rules. */
+  :root,.fp-shell,.fp-shell *{scrollbar-width:auto;scrollbar-color:auto}
+  :root::-webkit-scrollbar,.fp-shell ::-webkit-scrollbar{width:10px;height:10px}
+  :root::-webkit-scrollbar-thumb,.fp-shell ::-webkit-scrollbar-thumb{
+    border:2px solid transparent;background:#6483b078;background-clip:padding-box;border-radius:12px
+  }
+  :root::-webkit-scrollbar-thumb:hover,.fp-shell ::-webkit-scrollbar-thumb:hover{background-color:#5275a9bd}
+  :root::-webkit-scrollbar-corner,.fp-shell ::-webkit-scrollbar-corner{background:transparent}
+}
+@supports not selector(::-webkit-scrollbar){
+  :root,.fp-shell *{scrollbar-width:thin;scrollbar-color:#6483b078 transparent}
 }
 .app .inspector{--lg-field-glass:#ffffffbc;--lg-field-shine:.68}
 .app .inspector-head{background:#f9fcffeb;border-bottom:1px solid #7d96bd26}
@@ -51,8 +62,9 @@
 .app .summary [role=progressbar]{margin-block:9px}
 .app .step-name span{color:#526585;text-overflow:ellipsis;overflow:hidden;white-space:nowrap}
 .app .agent-input summary{display:flex;align-items:center;gap:8px;list-style:none;color:#254d83;background:#ffffffad;border-radius:16px;padding:9px 12px}
-.app .agent-input summary::after{content:"";width:6px;height:6px;border:solid currentColor;border-width:0 1.5px 1.5px 0;margin-left:auto;rotate:45deg;transition:rotate 380ms var(--spring)}
-.app .agent-input[open] summary::after{rotate:225deg}
+.fp-shell summary::-webkit-details-marker{display:none}
+.fp-shell summary::after{content:"";flex:none;width:6px;height:6px;border:solid currentColor;border-width:0 1.5px 1.5px 0;margin-left:auto;rotate:45deg;transition:rotate 380ms var(--spring)}
+.fp-shell details[open]>summary::after{rotate:225deg}
 .app .agent-info .close-agent{margin-left:auto}
 .app .agent-card .agent-top{min-height:42px}
 .app .report-text>.fp-choice{margin-bottom:16px;max-width:380px}

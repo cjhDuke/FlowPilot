@@ -74,6 +74,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     const [railFolded,setRailFolded] = useState(true)
     const railScroll = useRef({content:0,projects:0})
     const [modal,setModal] = useState('')
+    const [replaceDraft,askReplace] = useState(null)
     const [task,setTask] = useState('')
     const [file,setFile] = useState(null)
     const [query,search] = useState('')
@@ -196,9 +197,16 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
       h('div',{className:'fp-work',inert:desk?undefined:'','aria-hidden':!desk},
         h(Workspace,{...props,unsaved,apiKey:profile.key,connection:connectionFor(profile),providerName:profile.name,
           openSettings:()=>models.edit(profile),DraftButton,railFolded,setRailFolded,railScroll,
+          confirmReplace:apply=>askReplace(()=>apply),
           key:nav.selected+':'+(destination.id===nav.selected?destination.version:''),
           initialResults:destination.id===nav.selected&&destination.results})))),
       h(Guide,{guide,tools:props.tools,file,mode}),
+      h(Modal,{className:'fp-dialog',open:!!replaceDraft,title:'用草稿替换当前画布？',
+        onOpenChange:v=>{if(!v)askReplace(null)},closeButton:false,
+        footer:h(React.Fragment,null,
+          btn('取消',()=>askReplace(null)),
+          btn('替换画布',()=>{replaceDraft?.();askReplace(null)},{variant:'filled'}))},
+        h('p',null,'未保存的编辑将丢失。载入草稿后可以继续编辑，流程不会自动运行。')),
       h(Modal,{className:'fp-dialog',open:!!switchTo,title:'当前画布有未保存的编辑',
         onOpenChange:v=>{if(!v)requestSwitch(null)},closeButton:false,
         footer:h(React.Fragment,null,

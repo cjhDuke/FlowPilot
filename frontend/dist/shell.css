@@ -21,7 +21,8 @@
 .main-nav [data-lg-sidebar-row]>span,.main-nav .fp-key{font-size:15px;line-height:1.35;white-space:nowrap}
 .main-nav{--lg-sidebar-glass:#ecf4ff78}
 .fp-work[aria-hidden=true]{position:absolute;inset:0;visibility:hidden;opacity:0;overflow:hidden;pointer-events:none}
-.fp-home{width:min(770px,92%);margin:0 auto;padding:clamp(48px,12vh,135px) 0 50px;font-size:15px}
+/* Keep the home scrollbar out of the mounted canvas's width calculation. */
+.fp-home{height:100dvh;overflow-y:auto;padding:clamp(48px,12vh,135px) max(4%,(100% - 770px)/2) 50px;font-size:15px}
 .fp-home h1{font:400 clamp(26px,4vw,50px)/1.45 Montserrat,"Microsoft YaHei UI",sans-serif;text-align:center;margin:0 0 10px;color:inherit;white-space:normal}
 .fp-home p.start-hint{font-size:15px;line-height:1.65;text-align:center;margin:0 8px 24px;color:#304866}
 .fp-prompt{position:relative;isolation:isolate;padding:8px 15px 14px;border-radius:30px}
@@ -52,13 +53,14 @@
 .fp-dialog.guide-dialog{--lg-dialog-width:530px}
 .guide-dialog p{overflow-wrap:anywhere}
 .model-settings form{gap:12px}
-.model-settings label{display:grid;gap:4px;min-width:0;font-size:14px;color:#192b48}
+.model-settings label{display:grid;grid-template-columns:minmax(0,1fr);gap:4px;min-width:0;font-size:14px;color:#192b48}
 .model-settings small{font-size:13px;color:#445674;overflow-wrap:anywhere;line-height:1.5}
-.model-settings select{width:100%;height:38px;background:white;border:1px solid #bccbe1;border-radius:14px;padding:0 12px;color:inherit;font:inherit;min-width:0}
+.model-settings .fp-choice{height:40px}
+.model-settings label>.lg-input{width:100%;max-width:none}
 .model-settings [role=status]{color:#126344}
 .model-field-row,.provider-fields{display:grid;align-items:end;grid-template-columns:minmax(0,1fr) auto;gap:12px}
 .provider-fields{grid-template-columns:1fr 1fr}
-.model-field-row button{margin-bottom:1px}
+.model-field-row>button{margin-bottom:1px}
 .model-settings .lg-sheet-title,.guide-dialog .lg-sheet-title{font-size:18px}
 .fp-shell .fp-send:focus-visible,.app .composer .task-entry[data-focus-ring]{
   outline-color:transparent;
@@ -101,7 +103,7 @@
 .trial-plan li::before{counter-increment:step;content:counter(step);flex:none;width:24px;text-align:center;background:#dbe9ff;color:#214d94;font-size:13px;line-height:24px;border-radius:50%;font-weight:600}
 .trial-plan .trial-note{border-top:1px solid #43649b29;padding-top:14px;margin:18px 0 0;font-size:13px}
 .trial-report details{border-top:1px solid #43649b29;margin-top:10px}
-.trial-report summary{font-size:15px;font-weight:600;line-height:1.6;cursor:pointer;padding:12px 0 2px}
+.trial-report summary{display:flex;align-items:center;gap:8px;list-style:none;font-size:15px;font-weight:600;line-height:1.6;cursor:pointer;padding:12px 16px 2px 0}
 .trial-report details p{margin:8px 0}
 .trial-download{display:inline-flex;align-items:center;justify-content:center;padding:0 18px;min-height:40px;background:#245bc5;border-radius:24px;color:white;text-decoration:none;font-size:15px;font-weight:500}
 .trial-download:hover{background:#174a9b}
@@ -110,7 +112,8 @@
 @media(max-width:740px){
   .fp-shell{padding-top:76px}
   .mobile-nav{position:fixed;top:0;inset-inline:0;display:grid;grid-template-columns:1fr auto 1fr;align-items:center;justify-items:center;height:76px;z-index:8}
-  .fp-home{padding-top:9vh}
+  .fp-shell .lg-sidebar-wrapper{min-height:calc(100dvh - 76px)}
+  .fp-home{height:calc(100dvh - 76px);padding-top:9vh}
   .fp-examples{gap:7px}
   .fp-home .fp-row{gap:7px;font-size:14px}
   .fp-tools{gap:6px}

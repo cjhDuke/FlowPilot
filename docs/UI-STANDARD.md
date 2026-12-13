@@ -7,7 +7,7 @@
 ## 操作顺序
 
 - [新建任务](preview/guided/home.png)以用户自己的文件为主。“需求评审”和“原文转报告”可离线使用，“自定义任务”由用户选定的供应商和模型规划。画布从“编辑工作流”或“高级编辑”进入。
-- [模型设置](preview/guided/provider.png)提供供应商预设和自定义接口。获取模型和测试连接分别由用户触发，后者提示可能产生费用。每次外发前展示模型、服务地址和内容范围。更改基础地址或协议会清空密钥和模型。密钥仅保留在当前页。
+- [模型设置](preview/guided/provider.png)提供供应商预设和[自定义接口](preview/guided/provider-custom.png)。获取模型和测试连接分别由用户触发，后者提示可能产生费用。每次外发前展示模型、服务地址和内容范围。更改基础地址或协议会清空密钥和模型。密钥仅保留在当前页。
 - [预览计划](preview/guided/guide-confirm.png)可以返回修改，执行成功后自动展示[报告及下载](preview/guided/guide-results.png)。没有报告时默认显示步骤日志。首页切换项目时提示处理未保存的画布改动。
 - 当前开发版暂时保留本地试跑与只读回放。正式发布前移除首页及项目页的固定演示入口，复核空项目首次启动和直接进入工作台的默认状态。不得删除用户已创建的副本。
 - 本地试跑在[核对计划](preview/onboarding/trial-plan.png)时只读取示例，取消不创建项目。确认后才建立独立副本并运行本地规则。严禁传入密钥或启用外发。重复确认和响应丢失时复用同一运行编号。
@@ -67,7 +67,10 @@ h(glass.SegmentedControl, {
 
 ## 选择框与信息精简
 
-- [controls.js](app/frontend/dist/controls.js) 导出的工厂返回 `Choice`、`NodeEditor` 和 `Wire`。[controls.css](app/frontend/dist/controls.css) 定义它们的尺寸、配色和动效。项目工具栏由 [rail.js](app/frontend/dist/rail.js) 和 [rail.css](app/frontend/dist/rail.css) 管理。
+- 配置页、首页和工作台共用 `Choice`。箭头右侧留 14px。[长模型列表](preview/guided/models.png)中的完整名称可换行，列表最高 260px，超过后在列表内滚动。窗口较小时按可用空间调整高度和展开方向。
+- 弹窗内的列表挂在最近的 `dialog` 下，与滚动卡片分开，避免被遮挡或裁切。按 Esc 先收起列表，保留表单。桌面回归开启滚动条显示，检查滚轮、End 和 Enter 选取末项。
+
+- [controls.js](../frontend/dist/controls.js) 导出的工厂返回 `Choice`、`NodeEditor` 和 `Wire`。[controls.css](../frontend/dist/controls.css) 定义它们的尺寸、配色和动效。项目工具栏由 [rail.js](../frontend/dist/rail.js) 和 [rail.css](../frontend/dist/rail.css) 管理。
 - `Choice` 接收 `items: [{value,label}]`、`value`、`onValueChange`、`aria-label`、`disabled` 和 `placeholder`。value 沿用业务值，label 使用面向用户的名称。使用 Glisse Button 触发，列表通过 portal 展示在独立的 Glass 上，避开侧栏滚动裁切。Glisse Select 展开时使用系统菜单，新增选择框优先复用 Choice。
 - 方向键移动高亮，Home、End 跳转首尾，回车或空格确认。Esc、Tab、点击外部关闭。焦点保留在触发按钮，当前选项有勾选标记。面板翻转和滚动时检查浮层位置。
 - [任务输入框聚焦示例](preview/glisse/controls/prompt-focus.png) 中，焦点高亮沿玻璃容器的圆角显示。全局焦点规则排除内部 textarea，避免出现双框。Tab 移至附件或发送按钮时，由该按钮单独显示焦点。强制颜色模式下保留系统高亮轮廓。

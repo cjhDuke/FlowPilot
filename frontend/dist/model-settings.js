@@ -7,7 +7,9 @@ function storage() {
 export function createModelSettings(React,glass,Choice,request) {
   const {createElement:h,useState,useRef}=React
   const {Button,Input,Modal}=glass
-  const options=entries=>entries.map(([value,label])=>h('option',{value,key:value},label))
+  const providerItems=profiles=>profiles.map(p=>({value:p.id,label:p.name}))
+  const modelItems=ids=>ids.map(id=>({value:id,label:id}))
+  const protocols=[{value:'openai',label:'OpenAI 兼容'},{value:'anthropic',label:'Anthropic Messages'}]
   const modelIds=p=>[...new Set([p.model,...p.models].filter(Boolean))]
 
   function useModels() {
@@ -48,10 +50,10 @@ export function createModelSettings(React,glass,Choice,request) {
     const {profiles,active,edit,commit}=models
     return h('div',{className:'model-selectors'},
       h(Choice,{'aria-label':'供应商',disabled,items:[
-        ...profiles.map(p=>({value:p.id,label:p.name})),{value:'add',label:'＋ 自定义供应商'}],
+        ...providerItems(profiles),{value:'add',label:'＋ 自定义供应商'}],
         value:active.id,onValueChange:id=>id==='add'?edit(newProfile()):commit(profiles.find(p=>p.id===id))}),
       h(Choice,{'aria-label':'模型',disabled,placeholder:'选择模型',value:active.model,items:[
-        ...modelIds(active).map(id=>({value:id,label:id})),{value:null,label:'获取或手填模型…'}],
+        ...modelItems(modelIds(active)),{value:null,label:'获取或手填模型…'}],
         onValueChange:id=>id===null?edit(active):commit({...active,model:id})}))
   }
 
@@ -106,23 +108,22 @@ export function createModelSettings(React,glass,Choice,request) {
         btn('取消',close),btn('保存并使用',undefined,{type:'submit',form:'model-form',variant:'filled'}))},
       h('form',{id:'model-form',onSubmit:save},
         h('div',{className:'model-field-row'},
-          h('label',null,'供应商',h('select',{'aria-label':'配置供应商',disabled:busy,value:p.id,
-            onChange:e=>change(profiles.find(item=>item.id===e.target.value))},
-            options(profiles.map(item=>[item.id,item.name])),!existing&&h('option',{value:p.id},'新供应商'))),
+          h('label',null,'供应商',h(Choice,{'aria-label':'配置供应商',disabled:busy,value:p.id,
+            items:providerItems(profiles),placeholder:'新供应商',
+            onValueChange:id=>change(profiles.find(item=>item.id===id))})),
           btn('＋ 自定义',()=>change(newProfile()))),
         p.custom?h(React.Fragment,null,
           h('div',{className:'provider-fields'},field('供应商名称','name','例如：团队网关'),
-            h('label',null,'接口格式',h('select',{disabled:busy,'aria-label':'接口格式',value:p.protocol,
-              onChange:e=>patch({protocol:e.target.value})},
-              options([['openai','OpenAI 兼容'],['anthropic','Anthropic Messages']])))),
+            h('label',null,'接口格式',h(Choice,{disabled:busy,'aria-label':'接口格式',value:p.protocol,
+              items:protocols,onValueChange:protocol=>patch({protocol})}))),
           field('基础地址','base_url','https://example.com/v1'),
           h('small',null,'填写公网 HTTPS 地址，包含所需版本路径。更改地址或接口格式会清空密钥和模型。')):
           h('small',null,p.base_url),
         h('div',{className:'model-field-row'},field('API Key','key','本页有效，刷新后清除','password'),
           btn('获取模型',()=>probe('models'),{loading:pending==='models'})),
-        p.models.length>0 && h('label',null,'可选模型',h('select',{disabled:busy,'aria-label':'可选模型',
-          value:p.models.includes(p.model)?p.model:'',onChange:e=>patch({model:e.target.value})},
-          h('option',{value:'',disabled:true},'选择模型或在下方手填'),options(p.models.map(id=>[id,id])))),
+        p.models.length>0 && h('label',null,'可选模型',h(Choice,{disabled:busy,'aria-label':'可选模型',
+          value:p.model,items:modelItems(p.models),placeholder:'选择模型或在下方手填',
+          onValueChange:model=>patch({model})})),
         h('div',{className:'model-field-row'},field('模型 ID','model','可直接手动填写'),
           btn('测试连接',()=>probe('test'),{loading:pending==='test'})),
         note&&h('div',{role:note.error?'alert':'status'},note.text),
