@@ -1,71 +1,84 @@
-# FlowPilot · 本地优先的可视化工作流引擎与 AI 辅助平台
+# FlowPilot · 本地优先的可视化工作流与多角色评审工作台
 
-FlowPilot 是一款专为高校课程设计、小组协作及本地单机运行打造的智能工作流编排与文档处理系统。系统支持可视化拖拽编排、多节点条件分支与循环、内置文档解析，并支持按需接入 DeepSeek API 实现智能化工作流草稿生成。
+FlowPilot 是一款采用 **本地优先（Local-First）** 架构的可视化工作流编排与文档处理系统。小组成员拉取源码后，可以直接在**各自电脑上独立运行（每人电脑即本地主机 `127.0.0.1`，无需共用服务器或数据库）**，支持拖拽式 DAG 工作流编排、多角色 Agent 评审协作、内置文档解析，以及按需接入 DeepSeek API 实现智能流程规划。
 
 ---
 
-## 📂 仓库目录结构
+## 目录结构
 
 ```text
 FlowPilot/
-├── backend/               # FastAPI 后端核心引擎、工具函数及 pytest 测试
-├── frontend/              # React + Vite + Ant Design 工作台前端源码
-├── desktop/               # C#/.NET 桌面端宿主、WebView2 封装与启动脚本
-├── examples/              # 工作台内置回放演示样例与测试文档（JSON/PDF/TXT）
-├── scripts/               # 本地 PowerShell 开发辅助脚本（setup, dev, build）
-├── docs/                  # 架构设计 (ARCHITECTURE.md) 与协作指南 (COLLABORATION.md)
-└── local-course-materials/# [已忽略] 课程报告、答辩文件与历史验收工具（完整保留）
+├── backend/                 # FastAPI 后端、并发 DAG 引擎、多角色评审 Agent 与 pytest 测试
+│   ├── main.py              # FastAPI 应用工厂、REST API 与静态工作台托管
+│   ├── engine.py            # DAG 拓扑编译、类型/环路校验、12 项内置工具调度
+│   ├── agents.py            # 角色评审 Agent（需求识别/风险/验收/评审）与结构化交接
+│   ├── planner.py           # DeepSeek 智能工作流草稿规划与安全校验
+│   ├── document_tools.py    # TXT / PDF 本地文档解析、切片与报告生成
+│   ├── deepseek_api.py      # DeepSeek API 客户端封装
+│   ├── requirements.txt     # Python 依赖清单
+│   └── tests/               # 后端单元测试与 fixtures（pytest）
+├── frontend/                # 新版 Glisse 液态玻璃工作台前端
+│   └── dist/                # 完整可运行的界面文件（shell/paper/rail/controls/motion/glisse）
+├── desktop/                 # Windows High-DPI WebView2 桌面壳（FlowPilot.cs / host.py / FlowPilot.ico）
+├── examples/                # 内置 4 套回放示例与演示文档（需求协作、分支汇合、课程资料等）
+├── scripts/                 # 一键环境初始化 (setup.ps1)、本地开发 (dev.ps1)、桌面构建 (build.ps1)
+├── docs/                    # 完整开发与设计规范文档
+│   ├── ARCHITECTURE.md      # 系统架构与后端设计规范
+│   ├── UI-STANDARD.md       # 界面、动效与液态玻璃 UI 设计规范
+│   └── COLLABORATION.md     # 小组 Git 协作与开发流程规范
+├── pytest.ini               # pytest 配置（根目录直接运行 pytest 即可）
+└── CHANGELOG.md             # 版本变更记录
 ```
 
 ---
 
-## 🚀 5 分钟本地快速启动（每人电脑即主机）
-
-本项目采用 **本地优先、独立运行** 架构。每个小组成员在自己电脑上将仓库克隆到本地后，均可将本机作为独立主机运行（不与他人共用数据库、不共用服务器环境）。
+## 3 分钟本地快速启动（每人电脑即主机）
 
 ### 1. 环境要求
-- **Python**: `3.12+`
-- **Node.js**: `LTS`（自带 npm）
-- **pnpm**: 推荐（若未安装，`setup.ps1` 会自动全局安装）
+- **Windows 10 / 11**（macOS / Linux 也可直接运行 Web 浏览器模式）
+- **Python 3.12+**
 
-### 2. 初始化环境（首轮运行或依赖更新时执行）
-打开 PowerShell 5.1，在仓库根目录下执行：
+### 2. 初始化本地环境
+在仓库根目录打开 PowerShell，执行：
 ```powershell
 .\scripts\setup.ps1
 ```
-该脚本会自动创建 Python 虚拟环境 `(.venv)`、安装后端依赖并执行 `pnpm install` 安装前端依赖。
+脚本会自动创建独立的 `.venv` 虚拟环境并安装 `backend/requirements.txt` 中的依赖。
 
-### 3. 一键启动前后端开发服务
+### 3. 启动本地工作台（任选一种方式）
+
+**方式 A：浏览器开发模式（推荐日常开发）**
 ```powershell
 .\scripts\dev.ps1
 ```
-启动后：
-- **后端服务**运行于：`http://127.0.0.1:8000`（支持热重载）
-- **前端工作台**运行于：`http://127.0.0.1:5173`
+打开浏览器访问 `http://127.0.0.1:8000/`：
+- 修改 `backend/` 下代码自动热重载；
+- 修改 `frontend/dist/` 中的 CSS/JS（如 `shell.css/js`、`paper.css`、`rail.css/js`、`controls.css/js`、`motion.css`）刷新浏览器立即生效。
 
-### 4. 接入 DeepSeek API（内存级安全隔离）
-进入前端页面后，若需使用 AI 智能规划功能，请点击右上角在弹出框中临时输入您自己的 **DeepSeek API Key**。
-> 🔒 **安全承诺**：API Key 仅保存在浏览器内存与单次请求的 `Authorization` 头中，**绝不写入后端数据库、绝不入库、绝不上传**。
+**方式 B：Windows 桌面端模式（High-DPI 高清 + 品牌图标）**
+```powershell
+.\scripts\build.ps1
+```
+编译生成本机根目录的 `FlowPilot.exe`（已被 `.gitignore` 忽略，不提交到远程），直接双击即可启动独立桌面工作台。
 
----
-
-## 🛠️ 常用开发与测试命令
-
-- **运行后端单元测试 (pytest)**:
-  ```powershell
-  & .venv/Scripts/pytest backend/tests/
-  ```
-- **构建前端静态资源**:
-  ```powershell
-  .\scripts\build.ps1
-  ```
-- **构建桌面端应用 (.exe)**:
-  ```powershell
-  Set-Location desktop; .\build.ps1
-  ```
+### 4. 配置 DeepSeek API Key（内存级安全隔离）
+如需使用 AI 智能规划或外部模型节点，请在工作台左下角点击 **密钥** 临时输入您自己的 DeepSeek API Key。
+> **安全机制**：密钥仅保存在当前页面内存并通过单次请求头 `Authorization: Bearer <key>` 传递，**绝不写入本地数据库，也绝不进入 Git 仓库**。
 
 ---
 
-## 📚 延伸阅读
-- [系统架构文档 (docs/ARCHITECTURE.md)](file:///c:/Users/DukeChen/Desktop/FlowPilot/docs/ARCHITECTURE.md)
-- [小组协作指南 (docs/COLLABORATION.md)](file:///c:/Users/DukeChen/Desktop/FlowPilot/docs/COLLABORATION.md)
+## 常用测试命令
+
+```powershell
+# 运行全部后端单元测试（25 项回归测试）
+.\.venv\Scripts\python.exe -m pytest -v
+```
+
+---
+
+## 开发、设计与协作规范文档
+
+开始编写代码或修改界面前，请务必先阅读以下三份规范文档：
+- **后端架构与设计规范**：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- **UI 视觉、动效与组件规范**：[docs/UI-STANDARD.md](docs/UI-STANDARD.md)
+- **小组协作与 Git 提交流程规范**：[docs/COLLABORATION.md](docs/COLLABORATION.md)

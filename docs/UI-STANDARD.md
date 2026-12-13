@@ -14,16 +14,16 @@
 
 ## 先找到复用位置
 
-桌面启动器通过 `app/desktop/host.py` 加载 `app/frontend/dist`。当前桌面版包含协作、进度和历史快照。早期的 `code/frontend` 已排除，使用旧构建覆盖运行包会丢失这些入口。
+桌面启动器通过 `desktop/host.py` 加载 `frontend/dist`。当前桌面版包含协作、进度和历史快照。早期的旧版前端已移除，请直接在 `frontend/dist` 对应模块中增量修改，避免用旧构建覆盖运行包。
 
 | 要做的改动 | 先读的文件和选择器 |
 | --- | --- |
-| 导航、项目、密钥、文件与草稿 | [shell.js](app/frontend/dist/shell.js) 中的 `createShell` 和 `Shell` |
-| 首页、导航、弹窗 | [shell.css](app/frontend/dist/shell.css) 中的 `.main-nav`、`.mobile-nav`、`.fp-prompt`、`.fp-dialog` |
-| 节点、工具、协作、队列、日志 | [paper.css](app/frontend/dist/paper.css) 中的 `.flow-node`、`.agent-card`、`.inspector`、`.log-panel` |
-| 切换、按压、展开、减少动态效果 | [motion.css](app/frontend/dist/motion.css) 的变量和关键帧，原生按钮按压见 [press.js](app/frontend/dist/press.js) |
+| 导航、项目、密钥、文件与草稿 | [shell.js](../frontend/dist/shell.js) 中的 `createShell` 和 `Shell` |
+| 首页、导航、弹窗 | [shell.css](../frontend/dist/shell.css) 中的 `.main-nav`、`.mobile-nav`、`.fp-prompt`、`.fp-dialog` |
+| 节点、工具、协作、队列、日志 | [paper.css](../frontend/dist/paper.css) 中的 `.flow-node`、`.agent-card`、`.inspector`、`.log-panel` |
+| 切换、按压、展开、减少动态效果 | [motion.css](../frontend/dist/motion.css) 的变量和关键帧，原生按钮按压见 [press.js](../frontend/dist/press.js) |
 
-原工作台样式由 shell.css 引入并放在低优先级的 workbench 层。外壳样式依次加载 shell、motion、paper、rail、controls，Glisse 自动注入自己的样式。[toolbar.js](app/frontend/dist/toolbar.js) 管理三视图、详情和更多操作。[sky.js](app/frontend/dist/sky.js) 在外壳首次挂载时绘制一张固定天空，视图切换时复用。旧的 studio.css 不参与当前加载。新增页面使用 `fp-` 前缀，工作台样式限定在 `.app` 内。新增动效集中放在 motion.css。避免向所有按钮或输入框无条件写入颜色。
+原工作台样式由 shell.css 引入并放在低优先级的 workbench 层。外壳样式依次加载 shell、motion、paper、rail、controls，Glisse 自动注入自己的样式。[toolbar.js](../frontend/dist/toolbar.js) 管理三视图、详情和更多操作。[sky.js](../frontend/dist/sky.js) 在外壳首次挂载时绘制一张固定天空，视图切换时复用。旧的 studio.css 不参与当前加载。新增页面使用 `fp-` 前缀，工作台样式限定在 `.app` 内。新增动效集中放在 motion.css。避免向所有按钮或输入框无条件写入颜色。
 
 当前运行包只有已编译的桌面 React 入口。在其挂载处通过 `createShell(React, Workspace, samples, request, upload, glass)` 接入外壳。更新运行包时需同时迁移以下接点。
 
@@ -33,7 +33,7 @@
 
 ## 液态玻璃组件
 
-沿用 [Glisse 官方技能](https://github.com/0kzh/glisse/blob/main/skills/glisse/SKILL.md) 的组件和交互约定。桌面版离线运行。安装的 glisse 1.0.2 只含发布包，组件参数见 `node_modules/glisse/dist/index.d.ts`。依赖变更时先核对版本和入口，再用 `node app/frontend/vendor-glisse.cjs` 生成 `dist/vendor/glisse.js` 和 MIT 许可。保留生成脚本的版本校验，避免手改生成文件。无需运行时 CDN 或额外导入 Glisse 样式。
+沿用 [Glisse 官方技能](https://github.com/0kzh/glisse/blob/main/skills/glisse/SKILL.md) 的组件和交互约定。桌面版离线运行。安装的 glisse 1.0.2 只含发布包，组件参数见 `node_modules/glisse/dist/index.d.ts`。依赖变更时先核对版本和入口，再用 `node frontend/vendor-glisse.cjs` 生成 `frontend/dist/vendor/glisse.js` 和 MIT 许可。保留生成脚本的版本校验，避免手改生成文件。无需运行时 CDN 或额外导入 Glisse 样式。
 
 桌面入口只创建一次 `createGlisse(React, jsxRuntime, ReactDOM)`，把同一实例传给 `createShell`、`createBar`、`createRail` 和 `createControls`。新组件也从该对象取用。不要捆入另一份 React。重新构建桌面入口时还应保留画布工具、节点外壳、协作列表、草稿输入、执行确认、日志切换和历史菜单的接点。
 
