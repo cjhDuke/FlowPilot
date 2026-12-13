@@ -28,5 +28,11 @@ if ($missingDll) {
     } finally { $zip.Dispose() }
 }
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-& $compiler /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 "/out:$project\FlowPilot.exe" /r:System.Windows.Forms.dll /r:System.Drawing.dll "/r:$lib\Microsoft.Web.WebView2.Core.dll" "/r:$lib\Microsoft.Web.WebView2.WinForms.dll" "$PSScriptRoot\FlowPilot.cs"
+$icon = Join-Path $PSScriptRoot 'FlowPilot.ico'
+$cscArgs = @('/nologo', '/target:winexe', '/platform:x64', '/optimize+', '/codepage:65001', "/out:$project\FlowPilot.exe")
+if (Test-Path -LiteralPath $icon) {
+    $cscArgs += "/win32icon:$icon"
+}
+$cscArgs += @('/r:System.Windows.Forms.dll', '/r:System.Drawing.dll', "/r:$lib\Microsoft.Web.WebView2.Core.dll", "/r:$lib\Microsoft.Web.WebView2.WinForms.dll", "$PSScriptRoot\FlowPilot.cs")
+& $compiler @cscArgs
 if ($LASTEXITCODE -ne 0) { throw "Compiler exit: $LASTEXITCODE" }

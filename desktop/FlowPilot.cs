@@ -22,10 +22,28 @@ static class Program
     static extern bool ShowWindowAsync(IntPtr window, int mode);
     [DllImport("user32.dll")]
     static extern bool IsIconic(IntPtr window);
+    [DllImport("user32.dll")]
+    static extern bool SetProcessDpiAwarenessContext(IntPtr dpiFlag);
+    [DllImport("user32.dll")]
+    static extern bool SetProcessDPIAware();
+
+    static void EnableHighDpi()
+    {
+        try
+        {
+            if (!SetProcessDpiAwarenessContext(new IntPtr(-4)))
+                SetProcessDPIAware();
+        }
+        catch
+        {
+            try { SetProcessDPIAware(); } catch { }
+        }
+    }
 
     [STAThread]
     static void Main()
     {
+        EnableHighDpi();
         bool first;
         using (var mutex = new Mutex(true, @"Local\FlowPilot.CourseDesktop", out first))
         {
@@ -72,6 +90,7 @@ sealed class Workspace : Form
     internal Workspace()
     {
         Text = "FlowPilot · 本地工作台";
+        try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
         StartPosition = FormStartPosition.CenterScreen;
         ClientSize = new Size(1170, 780);
         MinimumSize = new Size(640, 480);
