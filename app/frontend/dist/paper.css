@@ -1,0 +1,125 @@
+.app{--rail:224px;--inspector:288px;--bar:72px;height:100dvh;background:transparent}
+.app:not(.has-detail){--inspector:0px}
+.app:not(.has-detail) .inspector,.app .brand,.app .runtime,.app .agent-bottom,.app .team-hint,.app .run-id{display:none}
+.app .canvas,.app .canvas-column,.app .agent-board,.app .studio,.app.reading .log-panel{background:transparent}
+.app .react-flow__background-pattern.dots{fill:#c4cddc}
+.app .react-flow .react-flow__edge-path{stroke:#889bb7;stroke-width:1.7}
+.app .react-flow .react-flow__edge.selected .react-flow__edge-path{stroke:#17181c;stroke-width:2.7}
+.app .node-title strong{font-weight:500}
+.app .node-foot{border-color:#eaeef6}
+.app .node-foot code{color:#687387}
+.app .node-hint{color:#575f70}
+.app .tool-icon,.app .portrait{color:#425e89;background:#e9eef7}
+.app :is(.icon-report,.portrait-report){color:#48587d;background:#e9eef7}
+.app :is(.icon-read,.portrait-read){color:#415b80;background:#ebf2f9}
+.app .react-flow .react-flow__handle{background:white;border-color:#879ec1}
+.app .react-flow__minimap-node{fill:#8196ba}
+.app .react-flow__minimap-mask{fill:#edf1f8cb}
+.app .agent-board{padding:clamp(18px,6vh,76px) max(5%,calc((100% - 940px)/2)) 36px}
+.app .board-heading{border:none;margin-bottom:10px;background:transparent}
+.app .board-heading h2{font-size:26px;font-weight:400;color:var(--navy)}
+.app .agents-grid{display:flex;flex-direction:column;gap:0;border-radius:24px;--lg-glass:#fafdff96;--lg-blur:15px}
+.app .agent-card{display:grid;grid-template-columns: minmax(230px,42%) 1fr;align-items:center;padding:16px 22px;gap:24px;border:0;border-bottom:1px solid var(--line);border-radius:0;background:transparent;min-height:0;box-shadow:none}
+.app .agent-card:last-child{border-bottom:0}
+.app .agent-card:hover:not(:disabled),.app .agent-card.chosen{background:#ffffff94;box-shadow:none}
+.app .agent-action{color:#45536b;font-size:14px}
+.app .team-delivery{background:#ebf2f9cf;border:1px solid white}
+.app .delivery-icon{background:white;color:var(--action)}
+.app .composer{background:transparent;padding:10px max(18px,calc((100% - 670px)/2)) 14px}
+.app .composer form{background:transparent;border:0;box-shadow:none;padding:0;gap:10px;justify-content:center}
+
+.app .composer small{display:none}
+.app .composer:focus-within small{display:block;text-align:center}
+.app .log-head{padding-inline:12px}
+.app .report-switch{--lg-tab-width:125px}
+.app .review,.app .node-properties,.app .feedback,.app .job-now{background:#f3f6fb}
+.app .project-card.example.current,.app .example.current .count{background:#e9eef7}
+.app .canvas-tools{position:absolute;z-index:5;bottom:18px;left:16px;--lg-glass:#ffffff91}
+.app .canvas-empty>span{background:#e9eef7;color:var(--action)}
+.app .canvas-empty strong{color:var(--navy)}
+.app.reading .canvas-column,.app.reading .composer,.app.reading .log-head .plain,.app.reading .top .menu,.app.reading .top-actions,.app.reading .bar-menu{display:none}
+.app.reading .top h1{border:0;padding-left:0;max-width:40vw}
+.app.reading .log-panel{flex:1;height:auto;border:0;background:transparent}
+.app.reading .log-head{min-height:56px;justify-content:center;gap:18px}
+.app.reading .log-head .spacer{display:none}
+.app.reading .report-text,.app.reading .log-lines{flex:1;min-height:0;background:#ffffffd9;margin:24px auto;width:min(850px,94%);padding:28px 36px;border:1px solid var(--line);border-radius:14px;overflow:auto}
+.app.reading .log-lines{padding:8px 14px}
+.app.reading .report-text :is(h1,h2,h3){color:#152443}
+.app.reading .report-text p{line-height:1.9;color:#343e50}
+.app.reading .report-text pre{white-space:pre-wrap;overflow-wrap:anywhere}
+.app .react-flow__minimap{display:none}
+.app .composer small{color:#535e73}
+@media(max-width:1060px){.app .top h1{max-width:15vw}}
+@media(max-width:740px){
+ .app.reading .report-text{padding:16px}
+ .app .top h1{max-width:22vw}
+}
+@media(max-width:650px){.app.reading .log-panel{height:65vh;flex:none}}
+
+.app .rail{grid-row:2}
+.app .top{
+  grid-column:1/-1;grid-row:1;display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);
+  gap:14px;position:relative;z-index:6;padding:0 24px;border:0;background:transparent
+}
+.app .switch-slot{grid-column:2;display:flex;justify-content:center}
+.studio-actions{justify-self:end}
+.app .flow-node{border-radius:18px;--lg-glass:#f9fcff9c;--lg-blur:7px;--lg-glass-bend:2;--lg-rim-shine:.68;border:0;color:var(--navy)}
+.app .flow-node:is(.picked,:hover),.app .selected .flow-node{outline:2px solid #6792dd;outline-offset:2px}
+.app .node-foot{border-color:#809fce30}
+.app .agent-card:first-child{border-radius:24px 24px 0 0}
+.app .agent-card:last-child{border-radius:0 0 24px 24px}
+.app .react-flow{--xy-background-color:transparent}
+.app .react-flow__background{opacity:.5}
+.app .agent-name b,.app .team-delivery strong{color:var(--navy);font-weight:500}
+.app .inspector,.app .rail{background:#f9fbffe6}
+.app.reading .log-head{background:transparent;border:0}
+.app.reading .report-text,.app.reading .log-lines{margin-top:10px;border-radius:20px}
+.app .inspector,.app .rail{border:1px solid #fff9;border-radius:20px;margin:0 8px 8px}
+.app .composer form{--lg-field-glass:#ffffff9c}
+.app .composer .task-entry{flex:1;min-width:0;max-width:500px}
+.app .composer form>button{flex:none}
+.app .agent-action{font-weight:400}
+.app .react-flow .react-flow__edges .react-flow__edge .react-flow__edge-path{stroke:#6784ac}
+.app .react-flow .react-flow__edges .react-flow__edge.selected .react-flow__edge-path{stroke:#17181c}
+@media(max-width:1120px){
+ .app{--rail:188px;--inspector:245px}
+ .app .top{padding-inline:10px;gap:6px}
+ .studio-switch{--lg-tab-width:62px}
+ .app .tool-name{min-width:0}
+}
+@media(max-width:930px){
+ .app{--bar:108px}
+ .app .top{grid-template-columns:1fr auto;grid-template-rows:50px 48px;gap:0}
+ .app .switch-slot{grid-row:2;grid-column:1/-1}
+ .app .studio-actions{grid-row:1;grid-column:2}
+ .app .rail{height:calc(100dvh - var(--bar))}
+ .app .agent-card{grid-template-columns:1fr;gap:6px}
+}
+@media(max-width:885px){
+ .app:not(.focus){grid-template-rows:var(--bar) max(530px,calc(100dvh - var(--bar))) auto}
+ .app:not(.focus) .top{grid-column:1/-1}
+}
+@media(max-width:740px){
+ .app{height:calc(100dvh - 76px)}
+ .app .top{padding-inline:8px}
+ .app .canvas-tools{left:10px;bottom:10px}
+ .app .tool-name{min-width:0;max-width:100%}
+ .app.reading .report-text{padding:16px}
+}
+@media(max-width:650px){
+ .app{height:auto;min-height:calc(100dvh - 76px)}
+ .app .top{order:-1;padding-block:6px}
+ .app .rail{height:auto}
+ .app .studio{min-height:calc(100dvh - 196px)}
+ .app .canvas>.react-flow{position:absolute!important;inset:0}
+ .app .composer{padding:8px}
+ .app .top{grid-template-columns:minmax(0,1fr) auto}
+ .app .agent-board{padding:10px}
+ .app .board-heading h2{font-size:16px}
+ .app .agent-card{padding:11px}
+ .app .agent-action{font-size:12px}
+}
+/* Collapse must win over the default desktop widths even when CSS layers differ. */
+.app.folded,.app.focus{--rail:0px}
+.app.focus{--inspector:0px}
+.app.folded .rail,.app.focus .rail,.app.focus .inspector{display:none}

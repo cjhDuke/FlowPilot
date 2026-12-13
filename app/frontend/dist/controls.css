@@ -1,0 +1,68 @@
+/* Choice rows share a single Glisse surface, including when an inspector scrolls. */
+.fp-shell .fp-choice{
+  width:100%;min-width:0;--lg-field-glass:#ffffffb8;--lg-field-shine:.72;
+  --lg-field-outline:#6b8cb338;--lg-control-font:14px
+}
+.fp-choice .choice-value{display:flex;align-items:center;justify-content:space-between;gap:7px;width:100%;min-width:0}
+.choice-value>span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.choice-value svg{flex:none;color:#405c85;transition:rotate 390ms var(--spring)}
+.fp-choice[aria-expanded=true] svg{rotate:180deg}
+.fp-shell .fp-choice[aria-expanded=true]{outline:2px solid #628dd883;outline-offset:2px}
+.fp-shell .fp-options{
+  position:fixed;z-index:60;overflow:auto;overscroll-behavior:contain;box-sizing:border-box;
+  padding:5px;border-radius:19px;color:var(--navy);--lg-glass:#f5f9fff2;--lg-blur:17px;
+  --lg-edge:#ffffffcf;--lg-rim-shine:.77;box-shadow:0 9px 28px #324e8226,0 2px 6px #354b7212;
+  animation:fp-choices 330ms var(--spring)
+}
+@keyframes fp-choices{from{opacity:.3;scale:.96 .84}to{opacity:1;scale:1}}
+.fp-options [role=option]{padding:9px 11px;display:flex;justify-content:space-between;align-items:center;gap:8px;
+  cursor:pointer;font:400 14px/1.4 "Microsoft YaHei UI",sans-serif;border-radius:14px;transition:background-color 120ms}
+.fp-options [role=option] span{overflow-wrap:anywhere}
+.fp-options [role=option] svg{flex:none}
+.fp-options [aria-selected=true]{color:#164da9;font-weight:600}
+.fp-options [data-highlight=true]{background:#dbeaff}
+.fp-shell :is(.inspector,.rail-content,.agent-board,.report-text,.log-lines,.fp-options,.projects,pre,.fp-prompt textarea){
+  scrollbar-width:thin;scrollbar-color:#7391b96b transparent
+}
+.app .inspector{--lg-field-glass:#ffffffbc;--lg-field-shine:.68}
+.app .inspector-head{background:#f9fcffeb;border-bottom:1px solid #7d96bd26}
+.app .minor-heading{gap:9px;margin-bottom:16px}
+.app .minor-heading h3{font-size:15px;color:var(--navy)}
+.app .node-properties,.app .review{background:transparent}
+.app .node-properties label,.app .wire label{display:grid;grid-template-columns:minmax(0,1fr);gap:8px;color:#425575;font-size:13px}
+.app .node-properties label+label{margin-top:16px}
+.app .node-actions{margin-top:20px;padding-top:14px;border-top:1px solid #7599ca32}
+.app .node-properties .lg-input{min-width:0;width:100%}
+.app .node-title{padding:13px 12px;gap:8px}
+.app .node-title strong{font-size:14px;line-height:1.4}
+.app .node-foot{padding:8px 12px;gap:6px}
+.app .node-foot .state{font-size:12px}
+.app .node-context{color:#475e7c;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:12px}
+.app .wire form{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;margin:14px 0}
+.app .wire-connection{display:flex;align-items:center;justify-content:space-between;gap:8px;
+  border-top:1px solid #7292b923;padding:8px 0;font-size:13px;color:#384e70;overflow-wrap:anywhere}
+.app .wire-connection button{flex:none}
+.app .assign{display:flex;flex-wrap:wrap;gap:12px;background:#f7fbffbf;border:1px solid #ffffffbd;border-radius:22px;padding:16px}
+.app .assign .fp-choice{flex:1 1 165px}
+.app .assign small{font-size:13px;color:#425575}
+.app .history{display:grid;gap:6px}
+.app .history>span{margin:0}
+.app .summary{--lg-fill:#267958}
+.app .summary [role=progressbar]{margin-block:9px}
+.app .step-name span{color:#526585;text-overflow:ellipsis;overflow:hidden;white-space:nowrap}
+.app .agent-input summary{display:flex;align-items:center;gap:8px;list-style:none;color:#254d83;background:#ffffffad;border-radius:16px;padding:9px 12px}
+.app .agent-input summary::after{content:"";width:6px;height:6px;border:solid currentColor;border-width:0 1.5px 1.5px 0;margin-left:auto;rotate:45deg;transition:rotate 380ms var(--spring)}
+.app .agent-input[open] summary::after{rotate:225deg}
+.app .agent-info .close-agent{margin-left:auto}
+.app .agent-card .agent-top{min-height:42px}
+.app .report-text>.fp-choice{margin-bottom:16px;max-width:380px}
+.app .report-link{border-radius:50%;color:#2a527e;background:#e6effa}
+.app .report-link:hover:not(:disabled){background:#d7e7ff}
+.app .report-preview{border-radius:15px}
+.app .planned-node,.app .step-name{white-space:normal}
+.app .log-row,.app .step-row{border-radius:12px}
+.app .report-text pre,.app .step-detail pre,.app .agent-input pre,.app .agent-output pre{
+  font-family:inherit;color:var(--navy);background:#ffffffa8;border:1px solid #7098cd29;border-radius:14px;padding:12px
+}
+@media(max-width:650px){.app .assign .fp-choice{flex-basis:100%}}
+@media(prefers-reduced-motion:reduce){.fp-shell .fp-options{animation:none}}

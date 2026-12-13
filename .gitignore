@@ -1,0 +1,56 @@
+# Old workspace and local references
+/code/
+/DESIGN.md
+/.ui-check/
+/preview/*
+!/preview/glisse/
+/preview/glisse/*
+!/preview/glisse/controls/
+/preview/glisse/controls/*
+!/preview/glisse/controls/home.png
+!/preview/glisse/controls/graph.png
+!/preview/glisse/controls/choice.png
+!/preview/glisse/controls/projects.png
+!/preview/glisse/controls/rail.png
+!/preview/glisse/controls/wire.png
+!/preview/glisse/controls/desk.png
+!/preview/glisse/controls/results.png
+!/preview/glisse/controls/phone.png
+!/preview/glisse/controls/prompt-focus.png
+!/preview/glisse/controls/draft-focus.png
+!/preview/glisse/controls/rail-selection.png
+
+# Desktop runtime, staging and generated downloads
+/FlowPilot.exe
+/app/runtime/
+/app/desktop/lib/*.dll
+/app/frontend/dist/studio.css
+/release/
+*.zip
+*.7z
+*.map
+
+# Workspace data and credentials
+.env
+.env.*
+!.env.example
+**/data/
+*.db
+*.db-*
+*.sqlite*
+*.log
+*.pem
+*.pfx
+*.key
+*.token
+
+# Local tooling
+node_modules/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,113 @@
+"""Role-specific review agents. They communicate through validated handoffs, never shared chat history."""
+import json
+import re
+
+from pydantic import BaseModel, Field
+
+from document_tools import Task, TaskList, structured
+
+
+# The same owner may run several tools. The UI groups those steps by owner.
+ROLES = {
+    "reader": ("资料专员", "读取指定文件，向分析人员交付可核对的原文。"),
+    "analyst": ("需求分析师", "从材料中拆分开发任务，每项任务都保留原文依据。"),
+    "risk": ("风险评审师", "独立评审每项任务的边界和风险，提出防范建议。"),
+    "tester": ("验收设计师", "为每项任务设计可操作的检查步骤和预期结果。"),
+    "reviewer": ("交付校对员", "核对两份交付与任务的对应关系，汇合风险和验收建议。"),
+    "writer": ("报告编辑", "按连线顺序组织素材，整理成可下载的 Markdown 报告。"),
+    "tutor": ("课程研究员", "按原文目录提炼要点，并核实引文是否属于相应章节。"),
+    "priority": ("计划专员", "按强制约束、一般功能和统计需求排序，再按指定级别筛选。"),
+}
+OWNERS = {
+    "read": "reader", "identify": "analyst", "extract": "analyst",
+    "risk": "risk", "acceptance": "tester", "review": "reviewer",
+    "section": "writer", "join": "writer", "report": "writer",
+    "summarize": "tutor", "prioritize": "priority", "aggregate": "priority",
+}
+
+
+class Finding(BaseModel):
+    id: int = Field(ge=1)
+    observation: str = Field(min_length=1)
+    action: str = Field(min_length=1)
+
+
+class Findings(BaseModel):
+    items: list[Finding] = Field(min_length=1)
+
+
+class Handoff(BaseModel):
+    role: str
+    tasks: list[Task]
+    findings: list[Finding]
+
+
+def identify(text):
+    """The offline analyst uses numbered requirements, or one explicit requirement per line."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    numbered = re.compile(r"^(?:R(?:EQ)?[-_ ]?\d+|\d+[、.）)])[\s:：.-]*", re.IGNORECASE)
+    candidates = [line for line in lines if numbered.match(line)]
+    if not candidates:
+        candidates = [line for line in lines if re.search(r"必须|可以|应当|需要|不得|支持|能够|允许|禁止", line)]
+    if not candidates:
+        raise ValueError("未识别到独立需求。请使用 R1、R2 等编号，或选择 DeepSeek 协作解析自由文本。")
+    items = [Task(source=line, task=numbered.sub("", line).strip()) for line in candidates]
+    return TaskList(items=items).model_dump_json()
+
+
+def local_findings(task, role):
+    text = task.source
+    if re.search(r"数量|库存不足|额度|上限|下限|金额", text):
+        risk = ("边界值和并发操作可能使数量超出允许范围。", "提交时复核可用量，在同一次操作中完成校验和更新。")
+        test = ("分别提交零、恰好可用和超过可用量的请求。", "仅接受合法数量，拒绝时保持原有数据。")
+    elif re.search(r"导出|报表|下载", text):
+        risk = ("导出结果可能越过筛选范围或访问权限。", "复用查询的权限和筛选条件，检查起止日期。")
+        test = ("准备范围内外的数据，以授权和未授权身份分别导出。", "授权文件仅包含所选范围的记录，未授权请求无法获取数据。")
+    elif re.search(r"查询|搜索|筛选", text):
+        risk = ("无结果或切换筛选条件时可能误用上一次的结果。", "覆盖空结果和连续筛选场景。")
+        test = ("先使用可命中条件查询，再切换到无匹配条件。", "首次返回匹配项，第二次显示空结果且不保留旧数据。")
+    elif re.search(r"权限|角色|管理员|登录|密码", text):
+        risk = ("用户身份或权限变化后可能继续访问受限资源。", "在服务端核对当前身份和授权范围。")
+        test = ("用已授权和未授权的账号分别执行目标操作。", "只有已授权的账号可完成操作。")
+    else:
+        risk = ("异常输入下的行为需要确认。", "与需求方补充失败处理和数据一致性要求。")
+        test = ("按该需求准备有效输入并执行任务，再尝试缺失必填项的输入。", "正常操作符合原文，输入缺失时给出可定位的提示。")
+    return risk if role == "risk" else test
+
+
+def assess(tool, raw, mode, api_key):
+    tasks = TaskList.model_validate_json(raw).items
+    role = OWNERS[tool]
+    if mode == "本地":
+        findings = []
+        for index, task in enumerate(tasks, 1):
+            observation, action = local_findings(task, role)
+            findings.append(Finding(id=index, observation=observation, action=action))
+    else:
+        name, goal = ROLES[role]
+        fields = ("observation 写风险，action 写应对建议" if role == "risk" else
+                  "observation 写具体操作和输入条件，action 写可核验的预期结果")
+        instruction = (
+            f"你是{name}。{goal}你接收了需求分析师的任务清单。{fields}。"
+            '每个 id 恰好返回一次，不能合并或增加任务。只提出有依据的建议，未知条件标为待确认。'
+            '返回 {"items":[{"id":1,"observation":"…","action":"…"}]}。'
+        )
+        payload = [{"id": i, **task.model_dump()} for i, task in enumerate(tasks, 1)]
+        result = structured(json.dumps(payload, ensure_ascii=False), instruction, Findings, api_key)
+        findings = sorted(result.items, key=lambda item: item.id)
+        if [item.id for item in findings] != list(range(1, len(tasks) + 1)):
+            raise ValueError(f"{name}交付的任务编号有遗漏、重复或越界，无法合并。")
+    return Handoff(role=role, tasks=tasks, findings=findings).model_dump_json()
+
+
+def review(inputs):
+    answers = {item.role: item for item in map(Handoff.model_validate_json, inputs)}
+    risk, tester = answers["risk"], answers["tester"]
+    if risk.tasks != tester.tasks:
+        raise ValueError("风险与验收建议的来源任务不同，无法合并。")
+    lines = [f"共核对 {len(risk.tasks)} 项任务，每项均含风险评审和验收设计。"]
+    for i, (task, issue, case) in enumerate(zip(risk.tasks, risk.findings, tester.findings, strict=True), 1):
+        lines.append(f"## {i}. {task.task}\n\n- 原文依据：{task.source}\n"
+                     f"- 风险：{issue.observation}\n- 应对建议：{issue.action}\n"
+                     f"- 验收操作：{case.observation}\n- 预期结果：{case.action}")
+    return "\n\n".join(lines)

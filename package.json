@@ -1,0 +1,15 @@
+{
+  "name": "flowpilot",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "test": "node app/frontend/ui-smoke.cjs",
+    "vendor:glisse": "node app/frontend/vendor-glisse.cjs"
+  },
+  "dependencies": {
+    "glisse": "1.0.2"
+  },
+  "devDependencies": {
+    "playwright-core": "1.60.0"
+  }
+}

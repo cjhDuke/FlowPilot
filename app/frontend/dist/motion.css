@@ -1,0 +1,77 @@
+:root {
+  --spring:cubic-bezier(.18,1.62,.36,1);
+  --settle:cubic-bezier(.2,.8,.24,1);
+  --panel:500ms;
+  --travel:560ms;
+}
+@supports (transition-timing-function:linear(0,1)) {
+  :root {
+    --spring:linear(0,.115 5%,.41 11%,.77 18%,1.05 25%,1.155 32%,1.14 37%,1.04 45%,.963 54%,.952 58%,.979 66%,1.013 76%,1.01 82%,1);
+  }
+}
+@keyframes fp-fade{from{opacity:0}to{opacity:1}}
+@keyframes fp-enter{from{opacity:0;translate:0 22px;scale:.975}to{opacity:1;translate:0;scale:1}}
+@keyframes fp-slide{from{opacity:0;translate:32px 0}to{opacity:1;translate:0}}
+@keyframes fp-left{from{opacity:0;translate:-32px 0}to{opacity:1;translate:0}}
+@keyframes fp-row-in{from{opacity:0;translate:0 13px}to{opacity:1;translate:0}}
+@keyframes fp-icon{
+  0%{transform:scale(.76,1.12) rotate(-8deg)}
+  32%{transform:scale(1.17,.93) rotate(4deg)}
+  55%{transform:scale(.95,1.06) rotate(-2deg)}
+  78%{transform:scale(1.025,.985)}
+  to{transform:none}
+}
+@keyframes fp-node-in{from{opacity:0;transform:scale(.85,.78)}to{opacity:1;transform:none}}
+
+/* The stage stays fixed. Only its contents spring in. */
+.fp-home,.is-desk .fp-work,.app .agent-board,.app .canvas{animation:fp-fade 180ms var(--settle)}
+.fp-home :is(h1,.fp-prompt,.fp-examples,.fp-heading,.fp-search){
+  animation:fp-enter var(--travel) var(--spring) backwards
+}
+.fp-home .fp-prompt{animation-delay:35ms}
+.fp-home .fp-examples{animation-delay:70ms}
+.fp-home:has(.fp-prompt) .fp-heading{animation-delay:100ms}
+.fp-home .fp-row,.is-desk .agent-card{
+  animation:fp-row-in var(--panel) var(--spring) backwards;
+  animation-delay:calc(var(--start,0ms) + var(--order,0) * 28ms)
+}
+.fp-home:has(.fp-prompt){--start:95ms}
+.fp-row:nth-of-type(2),.agent-card:nth-child(2){--order:1}
+.fp-row:nth-of-type(3),.agent-card:nth-child(3){--order:2}
+.fp-row:nth-of-type(4),.agent-card:nth-child(4){--order:3}
+.fp-row:nth-of-type(n+5),.agent-card:nth-child(n+5){--order:4}
+.agent-card:nth-child(6){--order:5}
+.is-desk .team-delivery{animation:fp-enter var(--panel) var(--spring) 145ms backwards}
+.is-desk .board-heading,.is-desk .composer,.is-desk .canvas-empty{animation:fp-row-in var(--panel) var(--spring)}
+.is-desk .flow-node .tool-icon,.main-nav [aria-current=page] svg,.app .agent-card.chosen .portrait{
+  animation:fp-icon 490ms ease-in-out
+}
+/* Keep node handles fixed when the mounted canvas becomes visible again. */
+.app .flow-node{animation:fp-node-in var(--panel) var(--spring)}
+
+
+.app .rail.reveal{animation:fp-left var(--panel) var(--spring)}
+.app :is(.node-properties,.step-detail,.agent-info,.agent-output,.agent-input,.queue-body,.log-output){
+  animation:fp-slide var(--panel) var(--spring)
+}
+.app .inspector{animation:fp-fade 180ms ease-out}
+.app :is(.report-text,.log-lines,.job-now,.team-setup,.assign,.agent-input[open] pre){animation:fp-enter var(--panel) var(--spring)}
+.app :is(.tab.active,.job-tabs button.chosen,.project-card.current,.step-row[aria-expanded=true]) .anticon{animation:fp-icon 440ms ease-in-out}
+.fp-prompt{transition:translate var(--panel) var(--spring),box-shadow 220ms,border-color 220ms}
+.fp-prompt:focus-within{translate:0 -5px}
+
+/* press.js owns scale; hover and keyboard focus stay independent. */
+.fp-shell :is(button,.file-action,.report-link):not([class*="lg-"]){
+  transition:translate var(--panel) var(--spring),background-color 170ms,color 170ms,border-color 170ms,box-shadow 200ms,opacity 170ms
+}
+/* The prompt's rounded surface owns the text field's focus indicator. */
+.fp-shell :focus-visible:not([class*="lg-"],.lg-input input,.fp-prompt textarea){outline:2px solid #567bbd;outline-offset:2px}
+@media(hover:hover) and (prefers-reduced-motion:no-preference){
+ .fp-shell :is(.file-action,.report-link):not(:disabled):hover:not(:active){translate:0 -3px}
+}
+.app .log-panel{transition:flex-basis 320ms var(--settle),height 320ms var(--settle)}
+@media(min-width:886px){.app{transition:grid-template-columns 320ms var(--settle)}}
+@media(prefers-reduced-motion:reduce){
+ .fp-shell,.fp-shell :not([class*="lg-"]),.fp-shell :not([class*="lg-"])::before,.fp-shell :not([class*="lg-"])::after{transition:none!important;animation:none!important;scroll-behavior:auto!important}
+ .fp-prompt:focus-within{translate:0}
+}
