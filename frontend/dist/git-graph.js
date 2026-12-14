@@ -1,0 +1,220 @@
+// Pure commit-graph layout. Kept separate so it can be tested with Node.
+export const LANE_COLORS = [
+  '#4176e6', '#4f8f6b', '#b07b45', '#8a6fb0',
+  '#4e8fa8', '#a35d6b', '#66833f', '#6d6aa8',
+]
+
+export function colorFor(sha = '') {
+  let hash = 0
+  for (let index = 0; index < sha.length; index += 1) {
+    hash = (hash * 31 + sha.charCodeAt(index)) >>> 0
+  }
+  return LANE_COLORS[hash % LANE_COLORS.length]
+}
+
+// Lanes keep one colour for their whole life, so a branch reads as one line.
+export function laneColor(lane = 0) {
+  return LANE_COLORS[Math.abs(lane) % LANE_COLORS.length]
+}
+
+export function layoutGraph(commits) {
+  const lanes = []
+  const rows = []
+  let width = 1
+  for (const commit of commits) {
+    let lane = lanes.indexOf(commit.sha)
+    if (lane < 0) {
+      lane = lanes.indexOf(null)
+      if (lane < 0) {
+        lane = lanes.length
+        lanes.push(null)
+      }
+    }
+    const before = lanes.slice()
+    const parents = (commit.parents || []).filter(Boolean)
+    const parentLanes = []
+    if (!parents.length) {
+      lanes[lane] = null
+    } else {
+      const first = parents[0]
+      const existing = lanes.indexOf(first)
+      if (existing >= 0 && existing !== lane) {
+        lanes[lane] = null
+        parentLanes.push({ sha: first, lane: existing })
+      } else {
+        lanes[lane] = first
+        parentLanes.push({ sha: first, lane })
+      }
+      for (const parent of parents.slice(1)) {
+        const found = lanes.indexOf(parent)
+        if (found >= 0) {
+          parentLanes.push({ sha: parent, lane: found })
+          continue
+        }
+        let free = lanes.indexOf(null)
+        if (free < 0) {
+          free = lanes.length
+          lanes.push(null)
+        }
+        lanes[free] = parent
+        parentLanes.push({ sha: parent, lane: free })
+      }
+    }
+    while (lanes.length > 1 && lanes[lanes.length - 1] === null) lanes.pop()
+    const after = lanes.slice()
+    width = Math.max(width, lane + 1, before.length, after.length)
+    rows.push({ ...commit, lane, before, after, parentLanes, color: laneColor(lane) })
+  }
+  return { rows, width }
+}
+
+export function graphGeometry(row, gap = 13, height = 54) {
+  const count = Math.max(row.lane + 1, row.before.length, row.after.length, 1)
+  const width = count * gap + 18
+  const middle = height / 2
+  const segments = []
+  const longest = Math.max(row.before.length, row.after.length)
+  for (let index = 0; index < longest; index += 1) {
+    if (index === row.lane) {
+      if (row.before[index]) segments.push({x: index * gap + 9, color: laneColor(index), from: 0, to: middle})
+      continue
+    }
+    const x = index * gap + 9
+    const color = laneColor(index)
+    if (row.before[index]) segments.push({ x, color, from: 0, to: middle })
+    if (row.after[index]) segments.push({ x, color, from: middle, to: height })
+  }
+  const links = row.parentLanes.map(parent => ({
+    from: row.lane * gap + 9,
+    to: parent.lane * gap + 9,
+    color: laneColor(parent.lane),
+  }))
+  return {
+    width,
+    height,
+    nodeX: row.lane * gap + 9,
+    nodeY: middle,
+    nodeColor: row.color || laneColor(row.lane),
+    segments,
+    links,
+  }
+}
+
+// Walk first-parent chains from the integration tip first. A shared ancestor
+// belongs to exactly one track, even when several refs point to it.
+export function topologyLayout(commits, topo, expanded = new Set(), foldCommits = true) {
+  const nodes = new Map(commits.map(c => [c.sha, {...c, children: [], labels: [], trees: []}]))
+  for (const n of nodes.values()) {
+    for (const p of n.parents) nodes.get(p)?.children.push(n.sha)
+  }
+  for (const r of topo.refs) nodes.get(r.sha)?.labels.push(r)
+  for (const w of topo.worktrees) nodes.get(w.head)?.trees.push(w)
+  const tracks = []
+  function trace(sha) {
+    let n = nodes.get(sha)
+    if (!n || n.track != null) return
+    const track = tracks.length
+    const chain = []
+    tracks.push(chain)
+    while (n && n.track == null) {
+      chain.push(n)
+      n.track = track
+      n = nodes.get(n.parents[0])
+    }
+  }
+  trace(topo.main_sha)
+  trace(topo.head.sha)
+  for (const n of nodes.values()) if (!n.children.length) trace(n.sha)
+  for (const n of nodes.values()) trace(n.sha)
+
+  // Collapse only linear interiors. Never hide a junction, a pointer,
+  // or a worktree. Retain real parents/children for the detail view.
+  const protectedIds = new Set([topo.head.sha, topo.main_sha, ...topo.lanes.map(l => l.fork)])
+  const visible = new Map(nodes)
+  for (const chain of tracks) {
+    let run = []
+    function flush() {
+      if (foldCommits && run.length >= 7 && !expanded.has(run[1].sha)) {
+        const group = run[1]
+        group.folded = run.slice(1, -1)
+        group.link = [run.at(-1).sha]
+        for (const c of run.slice(2, -1)) visible.delete(c.sha)
+      }
+      run = []
+    }
+    for (const n of chain) {
+      if (n.parents.length !== 1 || n.children.length !== 1 || n.labels.length ||
+          n.trees.length || protectedIds.has(n.sha)) flush()
+      else run.push(n)
+    }
+    flush()
+  }
+
+  let columns = 0
+  const lastPin = new Map()
+  for (const n of [...visible.values()].reverse()) {
+    n.column = 0
+    for (const sha of n.link || n.parents) {
+      const p = visible.get(sha)
+      if (p) n.column = Math.max(n.column, p.column + (p.track === n.track ? 1 : 3))
+    }
+    if (n.labels.length || n.trees.length) {
+      n.column = Math.max(n.column, (lastPin.get(n.track) ?? -5) + 5)
+      lastPin.set(n.track, n.column)
+    }
+    columns = Math.max(columns, n.column)
+  }
+  // Put older forks on the outside so newer branches fan out inside them.
+  const starts = []
+  for (const chain of tracks.sort((a,b) => a[0].track === 0 ? -1 : b[0].track === 0 ? 1 :
+    b.at(-1).column - a.at(-1).column)) {
+    const start = chain.at(-1).column
+    let row = starts.findIndex((next, i) => i > 0 && chain[0].column + 6 < next)
+    if (row < 0) row = starts.length
+    starts[row] = start
+    for (const n of chain) {
+      n.row = Math.ceil(row / 2) * (row % 2 ? -1 : 1)
+      n.color = row ? ['#196cff', '#00a67a', '#f0800d', '#8445ef', '#e43980', '#009bbf',
+        '#e14b32', '#5762e7'][(row - 1) % 8] : '#516785'
+    }
+  }
+  const edges = []
+  for (const child of visible.values()) {
+    child.row += Math.floor(starts.length / 2)
+    ;(child.link || child.parents).forEach((sha, index) => {
+      const parent = visible.get(sha)
+      if (parent) edges.push({parent, child, merge: index > 0})
+    })
+  }
+  return {nodes: visible, edges, columns, rows: starts.length}
+}
+
+// Drop merged side histories while retaining the integration line, the
+// checked-out line, and every unmerged local/remote branch.
+export function foldMergedTracks(commits, topo) {
+  const nodes = new Map(commits.map(commit => [commit.sha, commit]))
+  const keep = new Set()
+  const mergedRemote = new Set(topo.merged_remote_refs || [])
+
+  function firstParent(sha) {
+    let current = sha
+    const seen = new Set()
+    while (nodes.has(current) && !seen.has(current)) {
+      seen.add(current)
+      keep.add(current)
+      current = nodes.get(current).parents?.[0]
+    }
+  }
+
+  firstParent(topo.main_sha)
+  firstParent(topo.head?.sha)
+  for (const lane of topo.lanes || []) {
+    if (!lane.merged) firstParent(lane.sha)
+  }
+  for (const ref of topo.refs || []) {
+    if (ref.group === 'tag' || (ref.group === 'remote' && !mergedRemote.has(ref.name))) {
+      firstParent(ref.sha)
+    }
+  }
+  return commits.filter(commit => keep.has(commit.sha))
+}

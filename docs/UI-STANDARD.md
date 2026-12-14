@@ -4,6 +4,8 @@
 
 [节点参数](preview/glisse/controls/choice.png) · [项目与导航](preview/glisse/controls/projects.png) · [工具库](preview/glisse/controls/rail.png) · [连线](preview/glisse/controls/wire.png) · [协作](preview/glisse/controls/desk.png) · [结果](preview/glisse/controls/results.png) · [手机](preview/glisse/controls/phone.png)
 
+左侧导航第五项是 **协作开发**。它与首页、工作台并列，不进入三视图画布；页面内用 `SegmentedControl` 在“需求看板 / Git 树”之间切换，Git 树再用同一控件切换“开发拓扑 / 提交历史”。协作页保持天空背景、胶囊切换、浅玻璃面板与白底阅读区，不新增第二套视觉语言。
+
 ## 操作顺序
 
 - [工作台上传](preview/guided/rail.png)位于任务输入框旁及工具栏顶部。[读取文档节点](preview/guided/node-upload.png)支持从项目文件选择，也可以直接上传并选用。普通上传不替换已有来源，直接上传只绑定当前读取节点。
@@ -11,6 +13,7 @@
 
 - [对话历史](preview/guided/history.png)与工作台共用主导航。点击首问可继续对话，关联项目另设打开按钮。输入框下方不常驻重复说明。
 - [新建任务](preview/guided/home.png)默认进入对话，可以直接提问或添加文件。“需求评审”和“原文转报告”可离线使用。画布从“编辑工作流”或“高级编辑”进入。
+- **协作开发**的需求看板固定四列，列头显示色点、数量与简短说明；卡片展示优先级、标题、说明、标签、负责人和左右移动按钮。拖动只改变列与顺序，不改标题或说明。Git 树顶部保留仓库名、HEAD、上游领先/落后、未提交文件与 worktree 数量；路径框允许打开任意本地仓库或链接 worktree，最近路径保存在浏览器本机。开发拓扑按真实父子关系从左到右绘制，主线与开发分支分色。工作树标在检出的提交上。已合并的历史侧枝默认隐藏，右下角“显示设置”可独立切换隐藏已合并分叉、折叠连续提交和隐藏远端标签，偏好保存在浏览器本机；主线对应的远端引用始终保留。右下角“分支与工作树”面板可定位分支和共同祖先，并在分支卡片上执行 Merge、Rebase 和删除；提交详情提供“从此提交新建分支”。写操作必须经过确认弹窗。提交历史左列是提交图与引用标签，右列固定显示提交详情、文件统计和 diff；窄屏改为上下排列。
 - [连续对话](preview/guided/chat.png)和[窄屏布局](preview/guided/chat-phone.png)在同一页显示问答。回复按实际到达的增量显示，上滚阅读时暂停跟随。澄清、失败说明和[文件计划](preview/guided/chat-plan.png)都在消息内呈现，用户确认后才执行。
 - [模型设置](preview/guided/provider.png)提供供应商预设和[自定义接口](preview/guided/provider-custom.png)。获取模型和测试连接分别由用户触发，后者提示可能产生费用。执行计划外发正文前展示模型、服务地址和内容范围。更改基础地址或协议会清空密钥和模型。已保存密钥仅显示占位提示，可替换或清除。
 - [预览计划](preview/guided/guide-confirm.png)可以返回修改，执行成功后自动展示[报告及下载](preview/guided/guide-results.png)。没有报告时默认显示步骤日志。首页切换项目时提示处理未保存的画布改动。
@@ -30,10 +33,11 @@
 | --- | --- |
 | 导航、项目、密钥、文件与草稿 | [shell.js](../frontend/dist/shell.js) 中的 `createShell` 和 `Shell` |
 | 首页、导航、弹窗 | [shell.css](../frontend/dist/shell.css) 中的 `.main-nav`、`.mobile-nav`、`.fp-prompt`、`.fp-dialog` |
+| 协作开发、需求看板、Git 树 | [collaboration.js](../frontend/dist/collaboration.js)、[kanban.js](../frontend/dist/kanban.js)、[git-tree.js](../frontend/dist/git-tree.js) 与 [collaboration.css](../frontend/dist/collaboration.css) |
 | 节点、工具、协作、队列、日志 | [paper.css](../frontend/dist/paper.css) 中的 `.flow-node`、`.agent-card`、`.inspector`、`.log-panel` |
 | 切换、按压、展开、减少动态效果 | [motion.css](../frontend/dist/motion.css) 的变量和关键帧，原生按钮按压见 [press.js](../frontend/dist/press.js) |
 
-原工作台样式由 shell.css 引入并放在低优先级的 workbench 层。外壳样式依次加载 shell、motion、paper、rail、controls，Glisse 自动注入自己的样式。[toolbar.js](../frontend/dist/toolbar.js) 管理三视图、详情和更多操作。[sky.js](../frontend/dist/sky.js) 在外壳首次挂载时绘制一张固定天空，视图切换时复用。旧的 studio.css 不参与当前加载。新增页面使用 `fp-` 前缀，工作台样式限定在 `.app` 内。新增动效集中放在 motion.css。避免向所有按钮或输入框无条件写入颜色。
+原工作台样式由 shell.css 引入并放在低优先级的 workbench 层。外壳样式依次加载 shell、motion、paper、rail、controls、collaboration，Glisse 自动注入自己的样式。[toolbar.js](../frontend/dist/toolbar.js) 管理三视图、详情和更多操作。[sky.js](../frontend/dist/sky.js) 在外壳首次挂载时绘制一张固定天空，视图切换时复用。旧的 studio.css 不参与当前加载。新增页面使用 `fp-` 前缀，工作台样式限定在 `.app` 内，协作页样式限定在 `.collab-page`、`.kanban-*` 和 `.git-*`。新增动效集中放在 motion.css。避免向所有按钮或输入框无条件写入颜色。
 
 当前运行包只有已编译的桌面 React 入口。在其挂载处通过 `createShell(React, Workspace, samples, request, upload, glass)` 接入外壳。更新运行包时需同时迁移以下接点。
 
@@ -91,7 +95,7 @@ h(glass.SegmentedControl, {
 | --- | --- |
 | 底色 | --paper #f9f8f8，天空参考 #becfea，64px 细网格。天空画布按 1440 × 900 设计，节点采用浅玻璃，报告白底，分隔线 --line #e0e7f080 |
 | 动作与文字 | --action #17181c 用于主要操作，--send #4176e6 用于发送、品牌和选中提示，--navy #152443 用于标题，--muted #546177 用于次要内容。运行状态需配文字或图标 |
-| 导航 | 桌面侧栏宽 148px，1000px 及以下收窄到 140px。740px 及以下切到 76px 顶栏，导航组水平居中 |
+| 导航 | 桌面侧栏宽 148px，五项导航单行排列；1000px 及以下收窄到 140px。740px 及以下切到 76px 顶栏，导航组水平居中，五项标签收窄到 `clamp(42px,12.2vw,62px)` |
 | 工作区 | 宽屏两侧等宽，视图居中。930px 及以下切换器独占第二行，500px 及以下工具和详情收为图标。详情宽 288px，工具栏宽 224px，默认均收起。885px 及以下详情移至画布下方 |
 | 排版 | 标题优先 Montserrat，正文优先 DM Sans，缺失时回退到随包 Inter 和系统中文字体。新建标题 27–50px、字重 400，项目标题 17px，操作与正文 13–15px，辅助内容 11–12px |
 | 间距与圆角 | 间距优先 4、8、12、16、24、32px。主要按钮与视图切换使用胶囊形，节点 18px、协作列表 24px、任务框 30px 圆角。列表项用细线分隔 |
