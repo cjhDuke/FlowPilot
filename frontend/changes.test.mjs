@@ -40,3 +40,14 @@ test('代码修改默认支持文件选择、单次受限行区间与外发确�
   assert.match(source,/task\.usage/)
   assert.match(source,/只替换选中行/)
 })
+
+test('新手预览入口简洁，草稿与授权时机明确', () => {
+  assert.match(source, /className="fp-preview-action"/)
+  assert.match(source, />预览修改<\/Button>/)
+  assert.match(source, /aria-label="生成修改预览"/)
+  assert.doesNotMatch(source, /手动离线|未登录/)
+  assert.match(source, /重新检测/)
+  assert.match(source, /确认并开始修改后，才会调用/)
+  assert.match(source, /独立隔离的 Git 工作树副本/)
+  assert.match(source, /<Review task=/)
+})

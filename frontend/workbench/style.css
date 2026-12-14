@@ -192,20 +192,56 @@ body.is-embedded .fp-home.fp-s1 {
   max-width: 100%;
 }
 .repo-switcher {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 190px) max-content;
   align-items: center;
   gap: 8px;
-  flex-wrap: nowrap;
+  min-width: 0;
+}
+.repo-switcher:empty { display: none; }
+.repo-switcher > button { white-space: nowrap; }
+.repo-switcher .fp-choice { min-width: 0; max-width: 100%; }
+.fp-purpose {
+  color: var(--muted);
+  font-size: 15px;
+  line-height: 1.65;
+  margin: 12px auto 0;
+  max-width: 36em;
+  text-wrap: pretty;
+}
+.fp-wb-head .fp-wb-sub { flex-wrap: wrap; row-gap: 4px; }
+.fp-starters, .fp-tool-help {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  padding: 3px 6px;
+}
+.fp-starters button {
+  font: inherit;
+  font-size: 14px;
+  color: #2152a0;
+  padding: 4px 0;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+}
+.fp-starters button:hover { text-decoration: underline; }
+.fp-tool-help {
+  color: #813d0d;
+  font-size: 13px;
+  line-height: 1.5;
+  padding: 9px 12px;
+  background: #fff6e5c9;
+  border-radius: 12px;
+}
+.fp-tool-help span { flex: 1 1 230px; }
+.fp-tools .fp-preview-action {
+  margin-left: auto;
   flex: none;
+  --lg-fill: #3068ca;
 }
-.repo-switcher button {
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-.repo-switcher .fp-choice {
-  min-width: 120px;
-  max-width: 190px;
-}
+.fp-tools .fp-preview-action:not(:disabled) { color: white; }
 
 .bind-inline {
   display: flex;
@@ -230,7 +266,7 @@ body.is-embedded .fp-home.fp-s1 {
 }
 .bind-inline input:focus { border-color: var(--send); }
 
-.fp-code-card textarea {
+.fp-code-card > textarea {
   display: block;
   width: 100%;
   min-height: 76px;
@@ -244,7 +280,7 @@ body.is-embedded .fp-home.fp-s1 {
   color: var(--navy);
   outline: none;
 }
-.fp-code-card textarea::placeholder { color: #51617c; }
+.fp-code-card > textarea::placeholder { color: #51617c; }
 
 /* File chips bar */
 .file-strip {
@@ -600,7 +636,11 @@ body.is-embedded .fp-home.fp-s1 {
     border-radius: 22px;
     padding: 12px;
   }
-  .card-head, .repo-switcher {
-    flex-wrap: wrap;
-  }
+  .card-head { flex-wrap: wrap; }
+  .repo-switcher { width: 100%; grid-template-columns: minmax(0, 1fr) max-content; }
+  .fp-tools .fp-choice { flex: 1 1 100%; max-width: 100%; }
+  .fp-starters { gap: 0 12px; }
+  .fp-purpose { font-size: 14px; }
+  .fp-wb-head .fp-wb-sub { margin-top: 10px; }
+  .fp-home.fp-s1 .fp-wb-head { margin-bottom: 16px; }
 }

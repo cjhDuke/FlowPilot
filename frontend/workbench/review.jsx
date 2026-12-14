@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import * as runtime from 'react/jsx-runtime'
 import * as dom from 'react-dom'
+import { Checklist } from './checklist.jsx'
 import { createGlisse } from '/vendor/glisse.js'
 
 const { Button } = createGlisse(React, runtime, dom)
@@ -192,7 +193,12 @@ export function Review({ task, token, call, onAccept, onRevised, readOnly = fals
           {task.review.revision} 版清单
         </p>
       )}
-      {!readOnly && !items.length && data && <p>请返回代码工作台，在“仓库详情”中添加检查，再打开此任务。</p>}
+      {!readOnly && data && !required.length && (
+        <>
+          <p>展开清单，选一种检查方式。保存后就能在这里验证改动。</p>
+          <Checklist repoId={task.repository_id} token={token} call={call} onSaved={refreshNow} />
+        </>
+      )}
       {!readOnly &&
         items.map((item) => (
           <article className="fp-review-item" key={item.id}>

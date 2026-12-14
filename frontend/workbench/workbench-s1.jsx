@@ -15,11 +15,11 @@ const labels = {
   draft: '草稿', running: '分析中', completed: '报告已生成',
   failed: '失败', interrupted: '已中断',
 }
-const upIcon = (
-  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-    <path d="M12 20V4m-7 7 7-7 7 7" />
-  </svg>
-)
+const examples = [
+  ['这个项目是做什么的？', '请用新手能听懂的话介绍这个项目。它帮谁解决什么问题？请举一个使用例子，告诉我从哪里开始。'],
+  ['怎么运行？', '请根据项目文件说明本地运行需要哪些工具、怎么启动，以及怎样确认启动成功。'],
+  ['帮我排查问题', '请帮我分析下面的问题，找出相关文件并给出修复建议。遇到的问题是：'],
+]
 
 function shortName(root) {
   if (!root) return ''
@@ -63,6 +63,7 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
   const [advancedOpen, setAdvancedOpen] = useState(false)
 
   const [goal, setGoal] = useState('')
+  const goalInput = useRef(null)
   const [files, setFiles] = useState([])
   const [acceptance, setAcceptance] = useState('')
   const [busy, setBusy] = useState(false)
@@ -146,7 +147,7 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
   const usesApi = selectedTool === 'aliyun' || selectedTool === 'codex_aliyun'
   const requiresFiles = usesApi
   const toolItems = [
-    { value: 'codex', label: `本机 Codex Agent${tool?.ready ? '' : '（未登录）'}` },
+    { value: 'codex', label: `本机 Codex${tool?.ready ? '' : tool?.auth === '未登录' ? '（未登录）' : '（未就绪）'}` },
     { value: 'aliyun', label: `在线 API${aliyun?.model ? ' · ' + aliyun.model : '（阿里云）'}` },
     ...(selectedTool === 'codex_aliyun' ? [{ value: 'codex_aliyun', label: `Codex + 阿里云${aliyun?.model ? ' · ' + aliyun.model : ''}` }] : []),
   ]
@@ -163,26 +164,42 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
     }
   }
 
+  async function refreshTools() {
+    setBusy(true)
+    setError('')
+    try {
+      const [local, online] = await Promise.all([call('/tools/codex', token), call('/tools/aliyun', token)])
+      setTool(local)
+      setAliyun(online)
+    } catch (e) {
+      setError(e.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
   async function pickFolder() {
     setError('')
     try {
       const res = await call('/repositories/pick', token, { method: 'POST' })
-      if (res?.path) setPath(res.path)
+      if (res?.path) { setPath(res.path); await bind(null, res.path) }
       else if (res?.error) setError(res.error)
     } catch (e) {
       setError(e.message || '选择文件夹失败')
     }
   }
 
-  async function bind(e) {
+  async function bind(e, folder = path) {
     e?.preventDefault()
-    if (!path.trim()) return
+    if (!folder.trim()) return
     setBusy(true)
     setError('')
     try {
-      const r = await call('/repositories', token, { method: 'POST', body: JSON.stringify({ path }) })
+      const r = await call('/repositories', token, { method: 'POST', body: JSON.stringify({ path: folder }) })
       await load(token)
       setRepoId(r.id)
+      setPrefill(null)
+      setShowRepoDetails(false)
       setFiles([])
       setRanges({})
       setRetryTaskId('')
@@ -225,6 +242,7 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
   }
 
   async function makePreview(taskId = retryTaskId) {
+    if (busy) return
     if (!selected || !goal.trim() || (requiresFiles && !files.length)) {
       if (!selected) setError('请先绑定本地 Git 仓库')
       else if (requiresFiles && !files.length) { setFilePickerOpen(true); setError('请至少选择一个要分析的文件') }
@@ -322,7 +340,7 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
 
           <h2>{activeTask.goal}</h2>
           <details className="tech-details">
-            <summary>任务范围（{activeTask.files?.length || 0} 个文件）</summary>
+            <summary>任务范围（{activeTask.files?.length ? activeTask.files.length + ' 个文件' : '整个项目'}）</summary>
             <div className="tech-details-body">
               <span>仓库：{activeTask.root}</span>
               <span>HEAD：{activeTask.head}</span>
@@ -455,15 +473,15 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
     <div className="fp-home fp-s1">
       <div className="fp-wb-head">
         <h1>代码工作台</h1>
+        <p className="fp-purpose">
+          {!selected ? '选择电脑里的 Git 项目，让 AI 帮你读懂代码、排查问题或修改功能。'
+            : mode === 'analyze' ? '先问 AI 项目怎么运行、哪里出了问题。看完分析，你再决定要不要改代码。'
+              : '说清想改什么，AI 会在独立副本里修改。你可以检查结果，再决定是否接受。'}
+        </p>
         {selected && (
           <div className="fp-wb-sub">
-            <span>分支 {selected.branch || 'HEAD'}</span>
-            <span>·</span>
-            <span>未提交 {selected.changes?.length || 0} 项</span>
-            <span>·</span>
-            <span className={'fp-dot' + (currentToolReady ? '' : ' off')}>
-              {currentToolReady ? '工具已就绪' : '需检查工具/密钥'}
-            </span>
+            <span>当前分支 {selected.branch || 'HEAD'}</span>
+            {!!selected.changes?.length && <span>有 {selected.changes.length} 项未提交，本次不包含</span>}
             <button type="button" className="fp-link-btn" onClick={() => setShowRepoDetails(!showRepoDetails)}>
               {showRepoDetails ? '收起详情' : '仓库详情'}
             </button>
@@ -493,11 +511,11 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
             aria-label="工作模式"
             size="md"
             items={[
-              { value: 'analyze', label: '分析规划' },
-              { value: 'changes', label: '隔离修改' },
+              { value: 'analyze', label: '先问问题' },
+              { value: 'changes', label: '直接改代码' },
             ]}
             value={mode}
-            onValueChange={setMode}
+            onValueChange={(value) => { setMode(value); setError('') }}
           />
           <div className="repo-switcher">
             {repos.length > 0 && (
@@ -510,27 +528,34 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
                   setPreview(null)
                   setConfirmed(false)
                   setRepoId(value)
+                  setPrefill(null)
+                  setShowRepoDetails(false)
+                  setRetryTaskId('')
+                  setError('')
+                  setShowBind(false)
                   setFiles([])
                   setRanges({})
                 }}
               />
             )}
-            <Button size="md" onClick={() => setShowBind(!showBind)}>
-              {repos.length > 0 ? '＋ 添加' : '＋ 绑定仓库'}
-            </Button>
+            {repos.length > 0 && (
+              <Button size="md" onClick={() => setShowBind(!showBind)}>
+                {showBind ? '取消添加' : '＋ 添加项目'}
+              </Button>
+            )}
           </div>
         </div>
 
         {showBind && (
           <form className="bind-inline" onSubmit={bind}>
             <Button type="button" size="sm" onClick={pickFolder} disabled={!started || !token || busy}>
-              选择文件夹
+              选择项目文件夹
             </Button>
             <input
               aria-label="仓库路径"
               value={path}
               onChange={(e) => setPath(e.target.value)}
-              placeholder="点击左侧选择文件夹，或粘贴本地 Git 仓库路径…"
+              placeholder="或粘贴本地 Git 项目路径"
             />
             <Button type="submit" variant="filled" size="sm" disabled={!started || !token || busy || !path.trim()}>
               绑定
@@ -541,11 +566,12 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
         {mode === 'analyze' ? (
           <>
             <textarea
+              ref={goalInput}
               aria-label="分析目标"
               rows={2}
               value={goal}
               onChange={(e) => setGoal(e.target.value)}
-              placeholder={selected ? '输入你想在这个仓库里分析、排查或规划的问题…' : '请先在右上角绑定一个本地 Git 仓库…'}
+              placeholder={selected ? '直接描述你想了解的事，例如“登录后为什么又回到首页？”' : '选择上方的项目文件夹后，在这里提问…'}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                   e.preventDefault()
@@ -554,12 +580,22 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
               }}
             />
 
-            {selected && (
+            {selected && !goal.trim() && (
+              <div className="fp-starters" aria-label="示例问题">
+                {examples.map(([label, text]) => (
+                  <button type="button" key={label} onClick={() => {
+                    setGoal(text)
+                    goalInput.current?.focus()
+                  }}>{label}</button>
+                ))}
+              </div>
+            )}
+            {selected && (requiresFiles || advancedOpen || files.length > 0) && (
               <div className="file-strip">
                 <Button size="sm" onClick={() => setFilePickerOpen(!filePickerOpen)}>
                   {usesApi
                     ? `${filePickerOpen ? '收起文件' : `＋ 选择文件（已选 ${files.length}）`}`
-                    : `${filePickerOpen ? '收起文件' : files.length ? `聚焦文件（已选 ${files.length}）` : '＋ 聚焦文件（可选，不选则自主探索全仓）'}`}
+                    : `${filePickerOpen ? '收起文件' : files.length ? `聚焦文件（已选 ${files.length}）` : '＋ 指定重点文件（可选）'}`}
                 </Button>
                 {files.slice(0, 4).map((f) => (
                   <span className="file-chip" key={f} title={f}>
@@ -580,7 +616,7 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
               </div>
             )}
 
-            {filePickerOpen && selected && (
+            {filePickerOpen && selected && (requiresFiles || advancedOpen || files.length > 0) && (
               <div className="file-drawer">
                 <div className="file-drawer-top">
                   <input
@@ -643,6 +679,14 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
               </div>
             )}
 
+            {selected && started && !currentToolReady && (
+              <div className="fp-tool-help" role="status">
+                <span>{usesApi ? '请在模型设置中配置在线模型，然后重新检测。'
+                  : tool?.auth === '未登录' ? '使用本机 Codex 前，请在终端运行 codex login 登录。'
+                  : tool?.reason || '请先检查本机 Codex 是否已安装并登录。'}</span>
+                <button type="button" className="fp-link-btn" disabled={busy} onClick={refreshTools}>重新检测</button>
+              </div>
+            )}
             <div className="fp-tools">
               <Choice
                 aria-label="执行工具"
@@ -654,21 +698,21 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
                   setPreview(null)
                   setConfirmed(false)
                   setSelectedTool(value)
+                  setFilePickerOpen(false)
                 }}
               />
               {usesApi && <Button size="md" onClick={openModelSettings}>模型设置</Button>}
-              <Button size="md" onClick={() => setAdvancedOpen(!advancedOpen)}>
-                {advancedOpen ? '收起高级' : '高级'}
+              <Button size="md" onClick={() => { setAdvancedOpen(!advancedOpen); if (!requiresFiles) setFilePickerOpen(false) }}>
+                {advancedOpen ? '收起选项' : '更多选项'}
               </Button>
               <Button
-                className="chat-send"
+                className="fp-preview-action"
                 variant="filled"
-                icon={upIcon}
                 aria-label="预览并确认"
                 title="生成预览并确认（Enter）"
                 disabled={!started || !selected || !goal.trim() || (requiresFiles && !files.length) || busy}
                 onClick={() => makePreview()}
-              />
+              >预览问题</Button>
             </div>
           </>
         ) : (
@@ -691,16 +735,13 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
 
       {error && <p role="alert" className="fp-error">{error}</p>}
 
-      {mode === 'analyze' && (
+      {mode === 'analyze' && selected && repoTasks.length > 0 && (
         <>
           <div className="fp-heading">
-            <h2>近期分析任务</h2>
+            <h2>最近问过的问题</h2>
             <small>{repoTasks.length} 项</small>
           </div>
-          {repoTasks.length === 0 ? (
-            <p className="empty-hint">当前仓库还没有分析记录，输入问题开始第一条任务。</p>
-          ) : (
-            <div className="fp-rows">
+          <div className="fp-rows">
               {repoTasks.map((t) => (
                 <button
                   type="button"
@@ -713,8 +754,7 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
                   <span className="row-arrow" aria-hidden="true">›</span>
                 </button>
               ))}
-            </div>
-          )}
+          </div>
         </>
       )}
     </div>

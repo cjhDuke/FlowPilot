@@ -44,7 +44,7 @@ function validItem(x) {
 
 const valid = (items) => items.length <= 20 && items.every(validItem)
 
-export function Checklist({ repoId, token, call }) {
+export function Checklist({ repoId, token, call, onSaved }) {
   const [items, setItems] = useState([])
   const [revision, setRevision] = useState(0)
   const [busy, setBusy] = useState(false)
@@ -106,6 +106,7 @@ export function Checklist({ repoId, token, call }) {
       const data = await call(path, token, { method: 'PUT', body: JSON.stringify({ revision, items }) })
       if (epoch.current !== current) return
       setRevision(data.revision)
+      onSaved?.(data)
       setNotice('已保存第 ' + data.revision + ' 版，未执行检查。')
     } catch (e) {
       if (epoch.current !== current) return
@@ -150,6 +151,20 @@ export function Checklist({ repoId, token, call }) {
         <div className="fp-checklist-body">
           <p className="fp-checklist-note">保存仅更新检查配置，不会执行检查。请勿在参数中填写密钥。</p>
           <fieldset disabled={busy}>
+            {items.length === 0 && (
+              <div className="fp-starters">
+                {[
+                  ['人工检查', []],
+                  ['Node 测试', ['node', '--test']],
+                  ['Python 测试', ['python', '-m', 'pytest', '-q']],
+                ].map(([name, argv]) => (
+                  <button key={name} type="button" onClick={() => setItems([{
+                    ...blank(), name, argv, kind: argv.length ? 'test' : 'manual',
+                    requirement: argv.length ? '项目测试通过，原有功能没有出现新的失败' : '核对修改是否符合本次任务的验收要求',
+                  }])}>{name}</button>
+                ))}
+              </div>
+            )}
             {items.map((item) => (
               <article className="fp-check-item" key={item.id}>
                 <div className="fp-check-row">
@@ -208,7 +223,7 @@ export function Checklist({ repoId, token, call }) {
                     />
                   </label>
                 )}
-                <div className="fp-check-row">
+                {item.kind !== 'manual' && <div className="fp-check-row">
                   <label>
                     工作目录
                     <input
@@ -228,7 +243,7 @@ export function Checklist({ repoId, token, call }) {
                       onChange={(e) => update(item.id, 'timeout', Number(e.target.value))}
                     />
                   </label>
-                </div>
+                </div>}
               </article>
             ))}
           </fieldset>

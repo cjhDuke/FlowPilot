@@ -8,7 +8,7 @@ const assert = require('node:assert/strict')
 async function run() {
   const root = path.resolve(__dirname, '..')
   const temp = fs.mkdtempSync(path.join(root, '.workbench-smoke-'))
-  const repo = path.join(temp, 'repo')
+  const repo = path.join(temp, 'example-project-with-a-long-repository-name')
   fs.mkdirSync(repo)
   const git = (...args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' })
   git('init', '-b', 'main')
@@ -63,6 +63,23 @@ async function run() {
     await frame.getByRole('button', { name: '绑定', exact: true }).click()
     await frame.getByRole('button', { name: '仓库详情' }).waitFor()
 
+    const checkInset = async scope => {
+      const inset = await scope.locator('.fp-code-card').evaluate(card => {
+        const box = card.getBoundingClientRect()
+        const add = card.querySelector('.repo-switcher > button:last-child').getBoundingClientRect()
+        const choice = card.querySelector('.repo-switcher .fp-choice').getBoundingClientRect()
+        return [box.right - add.right, add.left - choice.right]
+      })
+      assert.ok(inset[0] >= 10 && inset[1] >= 5, '项目按钮超出卡片或遮住项目名称 ' + inset)
+    }
+    if (process.env.FLOWPILOT_LAYOUT_SHOTS) {
+      await page.waitForTimeout(500)
+      await frame.locator('.fp-home').screenshot({path: path.join(root, 'docs', 'preview', 's3', 'workbench-wide.png')})
+    }
+    await checkInset(frame)
+    await frame.getByRole('button',{name:'这个项目是做什么的？'}).click()
+    assert.match(await frame.getByLabel('分析目标').inputValue(), /帮谁解决什么问题/)
+    await frame.getByLabel('分析目标').fill('')
     await frame.getByRole('button', {name:'仓库详情'}).click()
     const setup = frame.locator('.fp-checklist')
     await setup.getByRole('button', {name:/项目检查清单/}).click()
@@ -78,8 +95,14 @@ async function run() {
     await phone.setViewportSize({width:390,height:844})
     await phone.goto(origin + '/workbench/')
     await phone.getByRole('heading', { name: '代码工作台' }).waitFor()
+    await phone.getByRole('button', { name: '仓库详情' }).waitFor()
+    if (process.env.FLOWPILOT_LAYOUT_SHOTS) {
+      await phone.waitForTimeout(500)
+      await phone.locator('.fp-home').screenshot({path: path.join(root, 'docs', 'preview', 's3', 'workbench-narrow.png')})
+    }
     await phone.getByRole('button', { name: '仓库详情' }).click()
     await phone.getByText('根目录：' + repo).waitFor()
+    await checkInset(phone)
     const checklist = phone.locator('.fp-checklist')
     await checklist.getByRole('button', { name: /项目检查清单/ }).click()
     await checklist.getByLabel('检查名称').waitFor()
@@ -97,6 +120,9 @@ async function run() {
         .map(child => child.className || child.tagName).slice(0,8)]))
       throw err
     })
+    await checklist.getByRole('button', {name:'删除', exact:true}).click()
+    await checklist.getByRole('button', {name:'保存配置'}).click()
+    await checklist.getByText(/已保存第 2 版/).waitFor()
     await phone.getByRole('button', { name: '收起详情' }).click()
     await phone.close()
 
@@ -129,6 +155,14 @@ async function run() {
     await frame.getByRole('button', { name: '核对候选快照' }).click()
     await frame.getByText(/本次核对了 3 个文件/).waitFor({ timeout: 20000 })
     const review = frame.locator('.fp-review')
+    const inline = review.locator('.fp-checklist')
+    await inline.getByRole('button', { name: /项目检查清单/ }).click()
+    await inline.getByRole('button', { name: 'Node 测试' }).click()
+    assert.equal(await inline.getByLabel(/程序和参数/).inputValue(), 'node\n--test')
+    await inline.getByLabel('检查名称').fill('模块回归')
+    await inline.getByLabel('需求说明').fill('模块导出的值各自独立')
+    await inline.getByRole('button', {name:'保存配置'}).click()
+    await review.getByText('模块回归',{exact:true}).waitFor()
     async function evidence(name) {
       if (process.env.FLOWPILOT_S3_EVIDENCE !== '1') return
       const dir = path.join(root,'docs','preview','s3')

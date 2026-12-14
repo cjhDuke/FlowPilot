@@ -11,7 +11,7 @@ test('项目清单组件可编译并复用 Glisse Choice', async () => {
   const result = await build({ entryPoints: [component], bundle: true, write: false, format: 'esm', external: ['/vendor/glisse.js', '/controls.js'], logLevel: 'silent' })
   assert.ok(result.outputFiles[0].text.includes('Checklist'))
   const source = await readFile(component, 'utf8')
-  assert.match(source, /export function Checklist\(\{ repoId, token, call \}\)/)
+  assert.match(source, /export function Checklist\(\{ repoId, token, call, onSaved \}\)/)
   assert.match(source, /createGlisse/)
   assert.match(source, /createControls/)
   assert.match(source, /<Choice/)

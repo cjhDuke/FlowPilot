@@ -17,12 +17,6 @@ const statusLabels = {
   delivering: '正在交付', discarding: '正在放弃',
 }
 const kindLabels = { add: '新增', modify: '修改', delete: '删除', rename: '重命名' }
-const upIcon = (
-  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-    <path d="M12 20V4m-7 7 7-7 7 7" />
-  </svg>
-)
-
 function Patch({ file }) {
   if (file.binary) return <p>二进制差异无法预览</p>
   return <pre className="fp-patch">{file.patch.split('\n').map((line, i) => {
@@ -74,7 +68,7 @@ function CandidateSnapshot({ task, token, call }) {
 export function Changes({ token, repoId, call, files = [], prefill = null, onOpenSettings }) {
   const [index, setIndex] = useState({ enabled: true, items: [] })
   const [agentInfo, setAgentInfo] = useState({ ready: false, model: '' })
-  const [codexInfo, setCodexInfo] = useState({ ready: false, version: '' })
+  const [codexInfo, setCodexInfo] = useState(null)
   const [executor, setExecutor] = useState('codex')
   const [targetFile, setTargetFile] = useState(files[0] || '')
   const [startLine, setStartLine] = useState('1')
@@ -292,9 +286,9 @@ export function Changes({ token, repoId, call, files = [], prefill = null, onOpe
           <>
             {task.feedback && <div className="fp-review-feedback-note"><strong>退回修正反馈</strong><p>{task.feedback}</p></div>}
             {task.executor === 'codex' ? (
-              <p>本机 Codex Agent 将在独立隔离的 Git 工作树中自主阅读并修改代码，完成后展示完整多文件差异，不影响当前工作目录。</p>
+              <p>你确认并开始修改后，才会调用本机 Codex。它将在独立隔离的 Git 工作树副本中修改代码，完成后你可以逐个查看文件改了什么。</p>
             ) : (
-              <p>将在独立 Git 工作区修改 <code>{task.selection?.path}:{task.selection?.start}-{task.selection?.end}</code>（只替换选中行），不影响原仓库未提交代码。</p>
+              <p>草稿会在独立 Git 工作区副本中修改 <code>{task.selection?.path}:{task.selection?.start}-{task.selection?.end}</code>（只替换选中行）。只有你确认并开始修改后，才会调用在线 API，不影响原仓库未提交代码。</p>
             )}
             <label className="confirm-check">
               <input type="checkbox" checked={agentConfirmed} onChange={(e) => setAgentConfirmed(e.target.checked)} />
@@ -378,7 +372,7 @@ export function Changes({ token, repoId, call, files = [], prefill = null, onOpe
         rows={2}
         value={goal}
         onChange={(e) => setGoal(e.target.value)}
-        placeholder="描述你想让 Agent 在独立工作区修改实现的内容…"
+        placeholder="例如“让手机上的导航栏可以折叠，电脑上的布局保持不变”…"
         onKeyDown={(e) => {
           if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
             e.preventDefault()
@@ -432,26 +426,30 @@ export function Changes({ token, repoId, call, files = [], prefill = null, onOpe
         <Choice
           aria-label="执行者"
           items={[
-            { value: 'codex', label: `本机 Codex Agent${codexInfo.ready ? '（多文件修改）' : '（未登录）'}` },
+            { value: 'codex', label: '本机 Codex' },
             { value: 'aliyun', label: `在线 API${agentInfo.model ? ' · ' + agentInfo.model : '（单段修改）'}` },
-            { value: 'offline', label: '手动离线' },
           ]}
           value={executor}
           onValueChange={setExecutor}
         />
         {executor === 'aliyun' && onOpenSettings && <Button size="md" onClick={onOpenSettings}>模型设置</Button>}
+        {executor === 'codex' && codexInfo && !codexInfo.ready && (
+          <span role="status" className="fp-tool-help">
+            {codexInfo.reason || '请确认本机 Codex 已安装并登录。'}
+            <Button size="md" disabled={busy} onClick={refresh}>重新检测</Button>
+          </span>
+        )}
         <Button size="md" onClick={() => setAdvancedOpen(!advancedOpen)}>
-          {advancedOpen ? '收起高级' : '高级'}
+          {advancedOpen ? '收起选项' : '更多选项'}
         </Button>
         <Button
-          className="chat-send"
+          className="fp-preview-action"
           variant="filled"
-          icon={upIcon}
           aria-label="生成修改预览"
           title="生成修改预览（Enter）"
           disabled={busy || !index.enabled || !goal.trim() || (executor === 'aliyun' && !targetFile.trim())}
           onClick={previewChanges}
-        />
+        >预览修改</Button>
       </div>
 
       {error && <p role="alert" className="fp-error">{error}</p>}
