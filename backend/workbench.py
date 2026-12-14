@@ -18,6 +18,8 @@ import analysis_input
 import codex_adapter
 import codex_bridge
 import changes
+import checks
+import check_snapshot
 import repositories
 import wsl_fixture
 
@@ -170,6 +172,7 @@ def finish(conn, task, attempt, status, error="", report=None, usage=None):
 def register(app, connect, database, lease, adapter=codex_adapter):
     token = secrets.token_urlsafe(32)
     with connect() as conn:
+        check_snapshot.backup_before_upgrade(conn, database)
         conn.executescript(SCHEMA)
         conn.execute("BEGIN IMMEDIATE")
         for table, columns in {
@@ -433,5 +436,7 @@ def register(app, connect, database, lease, adapter=codex_adapter):
         return {"id": attempt}
 
     changes.register(router, connect, database, lease, app.state.run_workers)
+    checks.register(router, connect)
+    check_snapshot.register(router, connect)
     app.include_router(router)
 

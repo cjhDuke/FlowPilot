@@ -4,6 +4,7 @@ import * as dom from 'react-dom'
 import { createGlisse } from '/vendor/glisse.js'
 import { createControls } from '/controls.js'
 import { Changes } from './changes.jsx'
+import { Checklist } from './checklist.jsx'
 
 const glass = createGlisse(React, runtime, dom)
 const { Glass, Button, SegmentedControl } = glass
@@ -474,6 +475,7 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
             <span>HEAD：{selected.head || '未知'}</span>
             <span>变更：{selected.changes?.join('、') || '无'}</span>
             {selected.error && <span className="fp-error">{selected.error}</span>}
+            <Checklist key={selected.id} repoId={selected.id} token={token} call={call} />
             <div style={{ marginTop: 6 }}>
               <Button size="sm" onClick={() => unbind(selected.id)} disabled={busy}>解除绑定</Button>
             </div>

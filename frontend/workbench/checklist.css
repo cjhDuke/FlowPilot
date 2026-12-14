@@ -1,0 +1,142 @@
+.fp-checklist {
+  border: 1px solid var(--line, #dfe4e8);
+  border-radius: 12px;
+  margin: 14px 0;
+  background: var(--surface, #fff);
+  color: var(--text, #26332e);
+}
+.fp-checklist-toggle {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  padding: 13px 16px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.fp-checklist-toggle strong {
+  flex: 1;
+}
+.fp-checklist-toggle span {
+  font-size: 12px;
+  color: var(--muted, #718078);
+}
+.fp-checklist-body {
+  padding: 0 16px 16px;
+}
+.fp-checklist-note {
+  margin: 0 0 12px;
+  color: var(--muted, #718078);
+  font-size: 13px;
+}
+.fp-check-item {
+  display: grid;
+  gap: 10px;
+  padding: 12px 0;
+  border-top: 1px solid var(--line, #e5e9e7);
+}
+.fp-check-item label {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--muted, #637169);
+}
+.fp-check-item input:not([type='checkbox']),
+.fp-check-item textarea {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--line, #d5ddd8);
+  border-radius: 7px;
+  padding: 8px 9px;
+  background: var(--surface, #fff);
+  color: var(--text, #26332e);
+  font: inherit;
+  font-size: 13px;
+}
+.fp-check-item textarea {
+  resize: vertical;
+}
+.fp-check-row {
+  display: flex;
+  align-items: end;
+  gap: 12px;
+}
+.fp-check-row > label {
+  flex: 1;
+}
+.fp-check-item .fp-required {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  align-self: center;
+  white-space: nowrap;
+}
+.fp-check-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 8px;
+}
+.fp-check-spacer {
+  flex: 1;
+}
+.fp-check-error,
+.fp-check-notice {
+  margin: 10px 0 0;
+  font-size: 13px;
+}
+.fp-check-error {
+  color: #a53d38;
+}
+.fp-check-notice {
+  color: #397451;
+}
+@media (max-width: 640px) {
+  .fp-check-row {
+    flex-wrap: wrap;
+  }
+  .fp-check-row > label {
+    min-width: 42%;
+  }
+  .fp-check-item > .fp-check-row:first-child {
+    align-items: center;
+  }
+}
+
+.fp-checklist fieldset {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+.fp-check-actions {
+  flex-wrap: wrap;
+}
+.fp-wb-head .tech-details-body {
+  overflow-wrap: anywhere;
+}
+.fp-checklist-toggle strong {
+  white-space: nowrap;
+}
+.fp-check-item,
+.fp-checklist {
+  min-width: 0;
+}
+.fp-snapshot {
+  padding: 12px 0;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  line-height: 1.7;
+}
+.fp-snapshot > span {
+  margin-left: 8px;
+  color: var(--muted);
+}
+.fp-snapshot [role='status'] {
+  margin-top: 8px;
+}

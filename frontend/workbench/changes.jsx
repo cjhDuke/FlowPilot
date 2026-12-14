@@ -32,6 +32,44 @@ function Patch({ file }) {
   })}</pre>
 }
 
+function CandidateSnapshot({ task, token, call }) {
+  const [result, setResult] = useState(null)
+  const [error, setError] = useState('')
+  const [pending, setPending] = useState(false)
+
+  async function inspect() {
+    setPending(true)
+    setResult(null)
+    setError('')
+    try {
+      const data = await call('/changes/' + encodeURIComponent(task.id) + '/checks/snapshot', token)
+      if (data.task_digest !== task.digest) throw new Error('任务已变化，请重新打开差异。')
+      setResult(data)
+    } catch (e) {
+      setError(e.message || '无法核对快照。')
+    } finally {
+      setPending(false)
+    }
+  }
+
+  return <section className="fp-snapshot" aria-label="候选快照">
+    <Button size="sm" disabled={pending} onClick={inspect}>
+      {pending ? '正在核对…' : '核对候选快照'}
+    </Button>
+    <span>仅核对内容与版本，未运行测试。</span>
+    {result && <div role="status">
+      本次核对了 {result.files} 个文件 · {result.revision ? '检查清单第 ' + result.revision + ' 版' : '尚未配置检查清单'}
+      <details>
+        <summary>快照 {result.snapshot.slice(0, 12)}</summary>
+        <div>基准 <code>{result.head}</code></div>
+        <div>候选 <code>{result.candidate}</code></div>
+        <div>快照 <code>{result.snapshot}</code></div>
+      </details>
+    </div>}
+    {error && <p className="fp-error" role="alert">{error}</p>}
+  </section>
+}
+
 export function Changes({ token, repoId, call, files = [], prefill = null, onOpenSettings }) {
   const [index, setIndex] = useState({ enabled: true, items: [] })
   const [agentInfo, setAgentInfo] = useState({ ready: false, model: '' })
@@ -275,6 +313,9 @@ export function Changes({ token, repoId, call, files = [], prefill = null, onOpe
           </>
         )}
 
+        {task.status === 'produced' && reviewable && (
+          <CandidateSnapshot key={task.digest} task={task} token={token} call={call} />
+        )}
         {task.status === 'produced' && (
           <div className="sheet-actions">
             <Button variant="filled" disabled={!reviewable || busy} onClick={() => act('accept')}>

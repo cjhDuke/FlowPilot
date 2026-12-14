@@ -16,7 +16,7 @@ const output = await build({
   external:shared, minify:true, legalComments:'inline', logLevel:'silent'
 })
 const data = [await readFile(join(source, 'index.html'), 'utf8'), output.outputFiles[0].text,
-  await readFile(join(source, 'style.css'), 'utf8')]
+  (await Promise.all(['style.css', 'checklist.css'].map(name => readFile(join(source, name), 'utf8')))).join('\n')]
 for (const name of names.slice(1,3)) {
   if (!data[0].includes('="./' + name + '"')) throw Error('缺少页面引用 ' + name)
 }
