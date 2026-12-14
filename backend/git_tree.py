@@ -16,6 +16,8 @@ from uuid import uuid4
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 
+import git_proxy
+
 ROOT = Path(__file__).resolve().parent.parent
 REF_PATTERN = re.compile(r"^[\w][\w./@^~+:-]*$")
 RELOG_PATTERN = re.compile(r"^[\w][\w./@^~+:{}-]*$")
@@ -167,6 +169,24 @@ class PushRequest(BaseModel):
     remote: str = Field(default="origin", min_length=1, max_length=80)
     set_upstream: bool = True
     force: bool = False
+
+
+class BranchSyncRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    repo: str = Field(default="", max_length=4096)
+    branch: str = Field(min_length=1, max_length=200)
+    remote: str = Field(default="origin", min_length=1, max_length=80)
+    direction: Literal["remote-to-local", "local-to-remote", "both"] = "both"
+
+
+class ForkSyncRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    repo: str = Field(default="", max_length=4096)
+    branch: str = Field(min_length=1, max_length=200)
+    fork_remote: str = Field(default="origin", min_length=1, max_length=80)
+    upstream_remote: str = Field(default="upstream", min_length=1, max_length=80)
 
 
 class CommitOperation(BaseModel):
@@ -438,17 +458,28 @@ def _repo_key(base):
     return str(path.parent if path.name == ".git" else path)
 
 
-def _remote_url(base):
-    return _text(_run(base, ["remote", "get-url", "origin"], check=False)).strip()
+def _remote_url(base, remote="origin"):
+    name = str(remote or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,80}", name):
+        return ""
+    return _text(_run(base, ["remote", "get-url", name], check=False)).strip()
+
+
+def _remote_names(base):
+    return [line.strip() for line in _text(_run(base, ["remote"], check=False)).splitlines()
+            if line.strip()]
 
 
 def _run(base, args, check=True, timeout=20):
+    proxy, direct = git_proxy.proxy_settings()
     try:
         result = subprocess.run(
             ["git", "--no-optional-locks", "-C", str(base), "-c", "core.fsmonitor=false",
-             "-c", "core.quotepath=false", *args],
+             "-c", "core.quotepath=false", *git_proxy.config_args(proxy, direct), *args],
             capture_output=True,
+            stdin=subprocess.DEVNULL,
             timeout=timeout,
+            env=git_proxy.subprocess_environment(proxy, direct=direct),
         )
     except FileNotFoundError as error:
         raise GitError("未找到 Git，请先安装 Git 并加入 PATH。") from error
@@ -521,8 +552,7 @@ def overview(repo=None):
         if len(counts) == 2 and all(value.isdigit() for value in counts):
             ahead, behind = map(int, counts)
     remote = _remote_url(top)
-    remotes = [line.strip() for line in _text(_run(top, ["remote"])).splitlines()
-               if line.strip()]
+    remotes = _remote_names(top)
     return {
         "name": top.name,
         "path": str(top),
@@ -2636,6 +2666,291 @@ def push_branch(repo=None, branch="", remote="origin", set_upstream=True, force=
             "message": _failure_text(result)}
 
 
+def _branch_relation(base, local_sha, remote_sha):
+    if not remote_sha:
+        count = _text(_run(base, ["rev-list", "--count", local_sha], check=False)).strip()
+        return int(count) if count.isdigit() else 0, 0
+    counts = _text(_run(
+        base, ["rev-list", "--left-right", "--count", f"{local_sha}...{remote_sha}"],
+        check=False,
+    )).split()
+    if len(counts) == 2 and all(value.isdigit() for value in counts):
+        return int(counts[0]), int(counts[1])
+    return 0, 0
+
+
+def _is_ancestor(base, earlier, later):
+    return _run(
+        base, ["merge-base", "--is-ancestor", earlier, later], check=False,
+    ).returncode == 0
+
+
+def sync_branch(repo=None, branch="", remote="origin", direction="both"):
+    base = _repo(repo)
+    with _repo_lock(_repo_key(base)):
+        return _sync_branch_locked(
+            base=base, branch=branch, remote=remote, direction=direction,
+        )
+
+
+def _sync_branch_locked(base, branch="", remote="origin", direction="both"):
+    remote_name = _remote_name(base, remote)
+    name, local_before = _branch_tip(base, branch)
+    if direction not in {"remote-to-local", "local-to-remote", "both"}:
+        raise GitError("同步方向不合法。")
+    upstream = _text(_run(
+        base, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", f"{name}@{{upstream}}"],
+        check=False,
+    )).strip()
+    remote_branch = name
+    has_upstream = upstream.startswith(remote_name + "/")
+    if has_upstream:
+        remote_branch = upstream[len(remote_name) + 1:]
+    if not remote_branch or _run(
+        base, ["check-ref-format", "--branch", remote_branch], check=False,
+    ).returncode:
+        raise GitError("远端分支名不合法。")
+
+    fetched = _run(base, ["fetch", "--prune", remote_name], check=False, timeout=180)
+    if fetched.returncode:
+        raise GitError(f"Fetch 失败：{_failure_text(fetched)}")
+
+    remote_ref = f"refs/remotes/{remote_name}/{remote_branch}"
+    remote_result = _run(
+        base, ["rev-parse", "--verify", f"{remote_ref}^{{commit}}"], check=False,
+    )
+    remote_before = (_text(remote_result).strip()
+                     if remote_result.returncode == 0 else "")
+    _, local_current = _branch_tip(base, name)
+    steps = [{"action": "fetch", "status": "success",
+              "message": f"已更新 {remote_name} 的远端引用。"}]
+    local_after = local_current
+    remote_after = remote_before
+
+    if direction in {"remote-to-local", "both"}:
+        if not remote_before:
+            if direction == "remote-to-local":
+                raise GitError(
+                    f"远端 {remote_name} 没有分支 {remote_branch}，无法同步到本地。",
+                )
+            steps.append({"action": "fast-forward", "status": "skipped",
+                          "message": "远端尚无同名分支，将直接推送本地分支。"})
+        elif remote_before == local_current:
+            steps.append({"action": "fast-forward", "status": "none",
+                          "message": "本地与远端已经一致。"})
+        elif _is_ancestor(base, remote_before, local_current):
+            steps.append({"action": "fast-forward", "status": "none",
+                          "message": "本地领先远端，无需从远端快进。"})
+        elif not _is_ancestor(base, local_current, remote_before):
+            raise GitError(
+                "本地与远端分支已经分叉，未执行合并、变基或强推。"
+                "可先使用 Merge、Rebase 或 Agent 冲突处理统一历史后再同步。",
+            )
+        else:
+            target = _worktree_for(base, name)
+            if target:
+                if target.get("locked"):
+                    raise GitError("工作树已锁定，不能从远端同步这个分支。")
+                target_path = Path(target["path"])
+                dirty = _status(base, str(target_path))
+                if dirty is None:
+                    raise GitError("工作树不可用，不能从远端同步这个分支。")
+                if dirty:
+                    raise GitError(
+                        f"工作树有 {dirty} 个未提交改动，请先提交或暂存后再同步。",
+                    )
+                blocker = _operation_blocker(target_path)
+                if blocker:
+                    raise GitError(
+                        f"工作树正处在未完成的 {blocker} 状态，请先继续或回退。",
+                    )
+                merged = _run(
+                    target_path, ["merge", "--ff-only", remote_ref],
+                    check=False, timeout=120,
+                )
+                if merged.returncode:
+                    raise GitError(f"快进失败：{_failure_text(merged)}")
+                local_after = _head(target_path)["sha"]
+                location = str(target_path)
+            else:
+                updated = _run(
+                    base, ["update-ref", f"refs/heads/{name}", remote_before, local_current],
+                    check=False,
+                )
+                if updated.returncode:
+                    raise GitError(f"更新本地分支失败：{_failure_text(updated)}")
+                local_after = remote_before
+                location = "本地引用"
+            steps.append({
+                "action": "fast-forward", "status": "success",
+                "message": f"{location} 已快进到 {local_after[:7]}。",
+            })
+
+    if direction in {"local-to-remote", "both"}:
+        _, current_local = _branch_tip(base, name)
+        if not remote_after:
+            remote_state = "missing"
+        elif current_local == remote_after:
+            remote_state = "equal"
+        elif _is_ancestor(base, remote_after, current_local):
+            remote_state = "ahead"
+        elif _is_ancestor(base, current_local, remote_after):
+            remote_state = "behind"
+        else:
+            remote_state = "diverged"
+        if remote_state == "equal":
+            steps.append({"action": "push", "status": "none",
+                          "message": "远端已经是最新状态。"})
+        elif remote_state == "behind":
+            raise GitError(
+                f"远端 {remote_name}/{remote_branch} 有本地尚未包含的新提交，"
+                "未执行推送。请选择双向同步或先从远端同步。",
+            )
+        elif remote_state == "diverged":
+            raise GitError(
+                "本地与远端分支已经分叉，未执行强制推送。"
+                "可先使用 Merge、Rebase 或 Agent 冲突处理统一历史后再同步。",
+            )
+        else:
+            args = ["push"]
+            if remote_state == "missing" or not has_upstream:
+                args.append("--set-upstream")
+            args.extend([
+                remote_name, f"refs/heads/{name}:refs/heads/{remote_branch}",
+            ])
+            pushed = _run(base, args, check=False, timeout=180)
+            if pushed.returncode:
+                raise GitError(f"Push 失败：{_failure_text(pushed)}")
+            remote_after = current_local
+            local_after = current_local
+            steps.append({
+                "action": "push", "status": "success",
+                "message": f"已推送 {name} → {remote_name}/{remote_branch}。",
+            })
+
+    ahead, behind = _branch_relation(base, local_after, remote_after)
+    messages = [step["message"] for step in steps if step["action"] != "fetch"]
+    message = next((item for item in reversed(messages)
+                    if "已快进" in item or "已推送" in item),
+                   messages[-1] if messages else "同步完成。")
+    return {
+        "branch": name,
+        "remote": remote_name,
+        "remote_branch": remote_branch,
+        "direction": direction,
+        "before": local_before,
+        "after": local_after,
+        "remote_before": remote_before,
+        "remote_after": remote_after,
+        "ahead": ahead,
+        "behind": behind,
+        "steps": steps,
+        "message": message,
+    }
+
+
+def sync_fork(repo=None, branch="", fork_remote="origin", upstream_remote="upstream"):
+    base = _repo(repo)
+    with _repo_lock(_repo_key(base)):
+        return _sync_fork_locked(
+            base=base, branch=branch,
+            fork_remote=fork_remote, upstream_remote=upstream_remote,
+        )
+
+
+def _sync_fork_locked(base, branch="", fork_remote="origin", upstream_remote="upstream"):
+    fork_name = _remote_name(base, fork_remote)
+    upstream_name = _remote_name(base, upstream_remote)
+    if fork_name == upstream_name:
+        raise GitError("Fork 远端与上游远端不能相同。")
+    name = _branch_name(base, branch)
+
+    fetched_upstream = _run(
+        base, ["fetch", "--prune", upstream_name], check=False, timeout=180,
+    )
+    if fetched_upstream.returncode:
+        raise GitError(f"Fetch 上游失败：{_failure_text(fetched_upstream)}")
+    fetched_fork = _run(
+        base, ["fetch", "--prune", fork_name], check=False, timeout=180,
+    )
+    if fetched_fork.returncode:
+        raise GitError(f"Fetch Fork 失败：{_failure_text(fetched_fork)}")
+
+    upstream_ref = f"refs/remotes/{upstream_name}/{name}"
+    fork_ref = f"refs/remotes/{fork_name}/{name}"
+    upstream_sha = _text(_run(
+        base, ["rev-parse", "--verify", f"{upstream_ref}^{{commit}}"], check=False,
+    )).strip()
+    if not upstream_sha:
+        raise GitError(f"上游远端 {upstream_name} 没有分支 {name}。")
+    fork_before = _text(_run(
+        base, ["rev-parse", "--verify", f"{fork_ref}^{{commit}}"], check=False,
+    )).strip()
+    steps = [{
+        "action": "fetch", "status": "success",
+        "message": f"已更新 {upstream_name} 与 {fork_name} 的远端引用（本地分支未改动）。",
+    }]
+    fork_after = fork_before
+
+    if fork_before and fork_before == upstream_sha:
+        state = "up_to_date"
+        steps.append({
+            "action": "sync", "status": "none",
+            "message": f"个人 Fork 与上游分支 {name} 已经一致。",
+        })
+    elif fork_before and _is_ancestor(base, upstream_sha, fork_before):
+        state = "ahead"
+        ahead, _ = _branch_relation(base, fork_before, upstream_sha)
+        steps.append({
+            "action": "sync", "status": "skipped",
+            "message": f"个人 Fork 领先上游 {ahead} 个提交；请通过 Pull Request 提交到上游。",
+        })
+    else:
+        if fork_before and not _is_ancestor(base, fork_before, upstream_sha):
+            raise GitError(
+                "个人 Fork 与上游分支已经分叉，未执行合并或强推。"
+                "可先使用 Merge、Rebase 或 Agent 冲突处理统一历史后再同步。",
+            )
+        action_label = "创建并快进" if not fork_before else "快进"
+        pushed = _run(
+            base,
+            ["push", fork_name, f"{upstream_ref}:refs/heads/{name}"],
+            check=False, timeout=180,
+        )
+        if pushed.returncode:
+            raise GitError(f"推送个人 Fork 失败：{_failure_text(pushed)}")
+        fork_after = upstream_sha
+        state = "synced"
+        steps.append({
+            "action": "push", "status": "success",
+            "message": (
+                f"已{action_label} {fork_name}/{name} 到 {upstream_sha[:7]}"
+                f"（来源：{upstream_name}/{name}）。"
+            ),
+        })
+
+    ahead, behind = _branch_relation(base, fork_after, upstream_sha)
+    if state == "synced":
+        message = f"已将上游 {upstream_name}/{name} 同步到个人 Fork {fork_name}/{name} · {upstream_sha[:7]}。"
+    elif state == "ahead":
+        message = f"个人 Fork 领先上游 {ahead} 个提交，请创建 Pull Request 提交到上游。"
+    else:
+        message = f"{fork_name}/{name} 与 {upstream_name}/{name} 已经一致。"
+    return {
+        "branch": name,
+        "fork_remote": fork_name,
+        "upstream_remote": upstream_name,
+        "before": fork_before,
+        "after": fork_after,
+        "upstream": upstream_sha,
+        "state": state,
+        "ahead": ahead,
+        "behind": behind,
+        "steps": steps,
+        "message": message,
+    }
+
+
 def commit_operation(repo=None, action="cherry-pick", commit="", target=""):
     base = _repo(repo)
     sha = _commit_ref(base, commit)
@@ -3305,6 +3620,31 @@ def register(app, connect):
                                             remote=body.remote,
                                             set_upstream=body.set_upstream,
                                             force=body.force), body.branch)
+
+    @router.post("/branches/sync")
+    def api_sync_branch(body: BranchSyncRequest):
+        return mutation(
+            body.repo, "branch-sync",
+            f"{body.branch} ↔ {body.remote} · {body.direction}",
+            lambda: sync_branch(
+                repo=body.repo, branch=body.branch, remote=body.remote,
+                direction=body.direction,
+            ),
+            body.branch,
+        )
+
+    @router.post("/fork/sync")
+    def api_sync_fork(body: ForkSyncRequest):
+        return mutation(
+            body.repo, "fork-sync",
+            f"{body.upstream_remote} → {body.fork_remote} · {body.branch}",
+            lambda: sync_fork(
+                repo=body.repo, branch=body.branch,
+                fork_remote=body.fork_remote,
+                upstream_remote=body.upstream_remote,
+            ),
+            body.branch,
+        )
 
     @router.post("/commits/action")
     def api_commit_operation(body: CommitOperation):

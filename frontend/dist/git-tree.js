@@ -1,6 +1,7 @@
 import {foldMergedTracks, graphGeometry, layoutGraph, remoteFocus, soloFocus, summarizeRefs,
   topologyLayout} from './git-graph.js'
 import {connectionFor} from './model-profiles.js'
+import {createGitHubPR} from './github-pr.js'
 
 const STATUS = {
   developing: {label: '开发中', tone: 'doing'},
@@ -35,6 +36,11 @@ const AGENT_SESSION_PREFIX = 'flowpilot.git.agentSession:'
 const FOCUS_LIMIT = 64
 const LANE_WIDTH = 18
 const ROW_HEIGHT = 46
+const SYNC_DIRECTION_ITEMS = [
+  {value: 'both', label: '双向同步（推荐）'},
+  {value: 'remote-to-local', label: '仅拉取：远端 → 本地分支'},
+  {value: 'local-to-remote', label: '仅推送：本地分支 → 远端'},
+]
 
 function dateText(value) {
   if (!value) return ''
@@ -221,6 +227,7 @@ function statusLabel(status) {
 export function createGitTree(React, glass, request, Choice) {
   const {createElement: h, useEffect, useMemo, useRef, useState} = React
   const {Button, Input, Modal, SearchField, SegmentedControl} = glass
+  const GitHubPR = createGitHubPR(React, glass, request, Choice)
   const glyph = path => h('svg', {viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
     strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true},
   h('path', {d: path}))
@@ -548,7 +555,8 @@ export function createGitTree(React, glass, request, Choice) {
     foldMerged, collapseCommits, onCloseView,
     preview, previewBusy, previewShared, previewError, onPreviewShared,
     onPreviewExecute, onPreviewAdjust, onPreviewClose, agentTask, agentBusy,
-    agentError, onAgentRefresh, profile, onConfigure, onRun, runBusy, run, onPause}) {
+    agentError, onAgentRefresh, profile, onConfigure, onRun, runBusy, run, onPause,
+    githubPulls = [], onOpenGitHub, onSyncBranch, originRepoName = ''}) {
     const [expanded, setExpanded] = useState(new Set())
     const [panel, setPanel] = useState(false)
     const [camera, setCamera] = useState({left: 0, top: 0, zoom: 1})
@@ -727,6 +735,10 @@ export function createGitTree(React, glass, request, Choice) {
         && data.worktrees.some(wt => wt.branch === name && wt.dirty === 0 && !wt.locked && !wt.bare))
       const base = same ? '与主线同点' : lane.merged ? '主线已包含' : !lane.fork ? '无共同祖先'
         : lane.fork === data.main_sha ? '基于主线顶端' : '共同祖先'
+      const branchPrs = githubPulls.filter(pr => pr.state === 'open'
+        && !pr.merged && pr.head?.ref === lane.branch
+        && (!originRepoName || !pr.head?.repo
+          || pr.head.repo.toLowerCase() === originRepoName.toLowerCase()))
       return h('article', {key: lane.branch, className: 'gt-card' + (lane.sha === focus ? ' selected' : ''),
         style: {'--track': nodes.get(lane.sha)?.color || lane.color},
         onContextMenu: event => {
@@ -746,14 +758,22 @@ export function createGitTree(React, glass, request, Choice) {
         h('div', {title: '相对本地记录的上游状态'}, lane.upstream
           ? `${lane.upstream}  ↑${lane.up_ahead} ↓${lane.up_behind}` : '未设置上游'),
         trees.map(treeLink),
-        !main && h('div', {className: 'gt-card-actions'},
-          btn('合并', () => onManage(lane, 'merge'), {size: 'sm', disabled: !mergeTargets.length,
+        branchPrs.length > 0 && h('div', {className: 'gt-card-prs'},
+          ...branchPrs.slice(0, 2).map(pr => h('button', {key: pr.number,
+            type: 'button', className: 'gt-pr-badge',
+            title: pr.title,
+            onClick: () => onOpenGitHub?.('detail', {number: pr.number})},
+          `PR #${pr.number}`, h('small', null, pr.draft ? '草稿' : '打开')))),
+        h('div', {className: 'gt-card-actions'},
+          !main && btn('合并', () => onManage(lane, 'merge'), {size: 'sm', disabled: !mergeTargets.length,
             title: mergeTargets.length ? '合并到另一个有干净工作树的分支'
               : '没有其他带干净工作树的目标分支'}),
-          btn('变基', () => onManage(lane, 'rebase'), {size: 'sm', disabled: !rebaseReady,
+          !main && btn('变基', () => onManage(lane, 'rebase'), {size: 'sm', disabled: !rebaseReady,
             title: rebaseReady ? '把当前分支变基到另一个分支'
               : 'Rebase 需要源分支有干净的已检出工作树'}),
-          btn('删除', () => onManage(lane, 'delete'), {size: 'sm', className: 'gt-danger'})),
+          btn('同步', () => onSyncBranch?.(lane.branch), {size: 'sm',
+            title: '同步本地分支与远端上游，自动拉取或推送，分叉时停止'}),
+          !main && btn('删除', () => onManage(lane, 'delete'), {size: 'sm', className: 'gt-danger'})),
         h('button', {className: 'gt-edit', title: lane.note || '编辑负责人、状态与备注',
           onClick: () => onEdit(lane)}, lane.agent && lane.agent + ' · ',
           statusLabel(lane.status), '  ·  编辑'),
@@ -993,7 +1013,9 @@ export function createGitTree(React, glass, request, Choice) {
   }
 
   function Topology({repo, data, focus, focusMode, scope, onFocus, onScope,
-    onChanged, onNotify, onOpenPath, onSelectCommit, selectedCommit, models}) {
+    onChanged, onNotify, onOpenPath, onSelectCommit, selectedCommit, models,
+    githubPulls = [], onOpenGitHub, originRepoName = '', onOpenForkSync,
+    forkReady = false, prNeedsUpstream = false}) {
     const [page, setPage] = useState(data.graph)
     useEffect(() => { setPage(data.graph) }, [data.graph])
     const [editing, setEditing] = useState(null)
@@ -1040,6 +1062,13 @@ export function createGitTree(React, glass, request, Choice) {
     const [fetchForm, setFetchForm] = useState({remote: 'origin', prune: true})
     const [pushOpen, setPushOpen] = useState(false)
     const [pushForm, setPushForm] = useState({branch: '', remote: 'origin', force: false})
+    const [syncOpen, setSyncOpen] = useState(false)
+    const [syncForm, setSyncForm] = useState({
+      branch: '', remote: 'origin', direction: 'both',
+    })
+    const [syncBusy, setSyncBusy] = useState(false)
+    const [syncError, setSyncError] = useState('')
+    const [syncResult, setSyncResult] = useState(null)
     const [worktreeOpen, setWorktreeOpen] = useState(false)
     const [worktreeAction, setWorktreeAction] = useState(null)
     const [worktreeForm, setWorktreeForm] = useState({
@@ -1098,6 +1127,14 @@ export function createGitTree(React, glass, request, Choice) {
     }))
     const remoteItems = remotes.map(name => ({value: name, label: name}))
     const branchItems = localBranches.map(name => ({value: name, label: name}))
+    function preferredRemote(branch) {
+      const lane = data.lanes.find(item => item.branch === branch)
+        || (data.primary?.branch === branch ? data.primary : null)
+      const upstream = lane?.upstream || ''
+      const matched = remotes.filter(name => upstream.startsWith(name + '/'))
+        .sort((a, b) => b.length - a.length)[0]
+      return matched || (remotes.includes('origin') ? 'origin' : remotes[0] || '')
+    }
     const cleanBranchItems = localBranches.filter(name => cleanWorktrees.some(
       item => item.branch === name)).map(name => ({value: name, label: name}))
     const focusRefs = data.refs.filter(ref => ref.group === 'branch' || ref.group === 'remote')
@@ -1121,6 +1158,11 @@ export function createGitTree(React, glass, request, Choice) {
       && item.dirty === 0 && !item.operation)
     const managedTree = managing
       ? worktrees.find(item => item.branch === managing.branch) : null
+    const syncLane = data.lanes.find(item => item.branch === syncForm.branch)
+      || (data.primary?.branch === syncForm.branch ? data.primary : null)
+    const syncUpstream = syncLane?.upstream || ''
+    const syncUpstreamMatches = !!syncForm.remote
+      && syncUpstream.startsWith(syncForm.remote + '/')
     const conflictLabel = gitState?.in_progress
       ? (gitState.conflict_count ? `冲突 ${gitState.conflict_count}`
         : `${gitState.label}待继续`) : '冲突'
@@ -1466,6 +1508,18 @@ export function createGitTree(React, glass, request, Choice) {
         remotes.includes('origin') ? 'origin' : remotes[0] || 'origin', force: false})
       setActionError('')
       setPushOpen(true)
+    }
+
+    function openBranchSync(branch) {
+      const selected = branch || data.head?.branch || data.main || localBranches[0] || ''
+      setSyncForm({
+        branch: selected,
+        remote: preferredRemote(selected),
+        direction: 'both',
+      })
+      setSyncError('')
+      setSyncResult(null)
+      setSyncOpen(true)
     }
 
     function openWorktrees(branch = '') {
@@ -2199,6 +2253,30 @@ export function createGitTree(React, glass, request, Choice) {
       }
     }
 
+    async function submitBranchSync(event) {
+      event.preventDefault()
+      if (!syncForm.branch || !syncForm.remote) {
+        setSyncError('请选择要同步的分支和远端。')
+        return
+      }
+      setSyncBusy(true)
+      setSyncError('')
+      setSyncResult(null)
+      try {
+        const result = await request('/git/branches/sync', 'POST', {
+          repo, branch: syncForm.branch, remote: syncForm.remote,
+          direction: syncForm.direction,
+        })
+        setSyncResult(result)
+        onNotify(result.message)
+        onChanged()
+      } catch (problem) {
+        setSyncError(problemText(problem))
+      } finally {
+        setSyncBusy(false)
+      }
+    }
+
     async function runPicked(event) {
       event.preventDefault()
       if (!picked || !pickedTarget) {
@@ -2317,12 +2395,32 @@ export function createGitTree(React, glass, request, Choice) {
         const lane = data.lanes.find(row => row.branch === menu.branch)
           || (data.primary?.branch === menu.branch ? data.primary : null)
         if (!lane) return null
+        const branchPrs = githubPulls.filter(pr => pr.state === 'open'
+          && !pr.merged && pr.head?.ref === lane.branch
+          && (!originRepoName || !pr.head?.repo
+            || pr.head.repo.toLowerCase() === originRepoName.toLowerCase()))
+        const prAction = prNeedsUpstream
+          ? () => onOpenGitHub?.('list')
+          : branchPrs.length
+            ? () => onOpenGitHub?.('detail', {number: branchPrs[0].number})
+            : lane.branch === data.main
+              ? () => onOpenGitHub?.('list')
+              : () => onOpenGitHub?.('create', {branch: lane.branch})
+        const prLabel = prNeedsUpstream
+          ? '配置原始仓库（upstream）…'
+          : branchPrs.length
+            ? `查看 PR #${branchPrs[0].number}`
+            : lane.branch === data.main ? '查看 Pull Requests' : '创建 Pull Request'
         body = h(React.Fragment, null,
           h('strong', {className: 'gt-menu-title'}, lane.branch),
           item('查看分支提交', () => onSelectCommit(lane.sha)),
           item('从此分支新建工作树', () => openWorktrees(lane.branch)),
           item('Checkout 到此分支', () => openManager(lane, 'checkout')),
           item('Push 到远端', () => openPush(lane)),
+          item('同步远端分支…', () => openBranchSync(lane.branch)),
+          forkReady && item('Fork 同步（上游 → origin）…',
+            () => onOpenForkSync?.(lane.branch)),
+          data.remote && item(prLabel, prAction),
           h('hr', {className: 'gt-menu-sep'}),
           item('合并到…', () => openManager(lane, 'merge')),
           item('Rebase 到…', () => openManager(lane, 'rebase')),
@@ -2337,12 +2435,15 @@ export function createGitTree(React, glass, request, Choice) {
           item('集成到目标分支…', () => openIntegrate(worktree)),
           item('同步目标分支…', () => openWorktreeAction('sync-target', worktree)),
           item('同步上游', () => openWorktreeAction('sync', worktree)),
+          worktree.branch && item('同步远端分支…', () => openBranchSync(worktree.branch)),
+          worktree.branch && forkReady
+            && item('Fork 同步（上游 → origin）…', () => onOpenForkSync?.(worktree.branch)),
           item('删除工作树', () => openWorktreeAction('delete', worktree), true))
       }
       if (!body) return null
       return h('div', {className: 'gt-context-menu',
         style: {left: Math.max(8, Math.min(menu.x, window.innerWidth - 238)),
-          top: Math.max(8, Math.min(menu.y, window.innerHeight - 260))},
+          top: Math.max(8, Math.min(menu.y, window.innerHeight - 380))},
         onPointerDown: event => event.stopPropagation()}, body)
     }
 
@@ -2351,6 +2452,11 @@ export function createGitTree(React, glass, request, Choice) {
         btn('提交', openCommit, {size: 'sm'}),
         btn('Fetch', openFetch, {size: 'sm'}),
         btn('Push', () => openPush(), {size: 'sm'}),
+        btn('同步', () => openBranchSync(data.head?.branch || data.main),
+          {size: 'sm', title: '本地分支与远端上游双向同步，分叉时停止'}),
+        forkReady && btn('Fork 同步',
+          () => onOpenForkSync?.(data.head?.branch || data.main),
+          {size: 'sm', title: '将上游仓库同步到个人 Fork（upstream → origin），仅快进，不强推'}),
         btn('工作树', () => openWorktrees(), {size: 'sm', icon: icons.folder}),
         h('span', {className: 'gt-action-sep'}),
         btn(conflictLabel,
@@ -2379,7 +2485,9 @@ export function createGitTree(React, glass, request, Choice) {
         onAgentRefresh: () => requestAgentTask('analyze'),
         profile, onConfigure: configureAgentModel, onRun: runAgentResolution,
         runBusy: agentRunBusy, run: agentRun,
-        onPause: pauseAgentResolution}),
+        onPause: pauseAgentResolution,
+        githubPulls, onOpenGitHub, onSyncBranch: openBranchSync,
+        originRepoName, onOpenForkSync}),
       viewOpen && h('div', {className: 'gt-view-panel',
         style: {left: `${viewAnchor.left}px`,
           top: viewAnchor.top == null ? undefined : `${viewAnchor.top}px`,
@@ -2931,6 +3039,71 @@ export function createGitTree(React, glass, request, Choice) {
         h('p', {className: 'git-op-note'},
           '推送后会建立当前分支与远端分支的上游跟踪关系。'),
         actionError && h('p', {className: 'git-error', role: 'alert'}, actionError))),
+      h(Modal, {className: 'fp-dialog git-action-dialog', open: syncOpen,
+        title: '同步远端与上游', closeButton: true,
+        onOpenChange: open => { if (!open && !syncBusy) setSyncOpen(false) },
+        footer: h(React.Fragment, null,
+          btn('关闭', () => setSyncOpen(false), {disabled: syncBusy}),
+          h(Button, {type: 'submit', form: 'git-branch-sync-form', variant: 'filled',
+            loading: syncBusy,
+            disabled: syncBusy || !remotes.length || !syncForm.branch || !syncForm.remote},
+          syncForm.direction === 'remote-to-local' ? '拉取远端更新'
+            : syncForm.direction === 'local-to-remote' ? '推送本地提交' : '同步远端与上游'))},
+      h('form', {id: 'git-branch-sync-form', className: 'git-operation-form',
+        onSubmit: submitBranchSync},
+      h('div', {className: 'gt-dir-preview'},
+        h('code', null, syncForm.branch || '本地分支'),
+        h('span', null, syncForm.direction === 'remote-to-local' ? '←'
+          : syncForm.direction === 'local-to-remote' ? '→' : '↔'),
+        h('code', null, `${syncForm.remote || '远端'}/${
+          syncUpstreamMatches
+            ? syncUpstream.slice((syncForm.remote || '').length + 1)
+            : syncForm.branch || '…'}`)),
+      h('label', null, '本地分支',
+        h(Choice, {items: branchItems, value: syncForm.branch, disabled: syncBusy,
+          onValueChange: value => {
+            setSyncForm({...syncForm, branch: value,
+              remote: preferredRemote(value) || syncForm.remote})
+            setSyncResult(null)
+            setSyncError('')
+          }, 'aria-label': '要同步的本地分支'})),
+      remotes.length ? h('label', null, '远端',
+        h(Choice, {items: remoteItems, value: syncForm.remote, disabled: syncBusy,
+          onValueChange: value => {
+            setSyncForm({...syncForm, remote: value})
+            setSyncResult(null)
+            setSyncError('')
+          }, 'aria-label': '分支同步远端'}))
+        : h('p', {className: 'git-op-warning'}, '当前仓库没有配置远端，请先添加远端地址。'),
+      h('label', null, '同步方向',
+        h(Choice, {items: SYNC_DIRECTION_ITEMS, value: syncForm.direction,
+          disabled: syncBusy,
+          onValueChange: value => {
+            setSyncForm({...syncForm, direction: value})
+            setSyncResult(null)
+            setSyncError('')
+          }, 'aria-label': '分支同步方向'})),
+      h('p', {className: 'git-op-note'}, syncUpstream
+        ? syncUpstreamMatches
+          ? `当前上游：${syncUpstream} · ↑${syncLane.up_ahead} ↓${syncLane.up_behind}；同步会先 Fetch，再按实际关系拉取或推送。`
+          : `本地分支跟踪 ${syncUpstream}，与所选远端不同；对 ${syncForm.remote} 将按同名分支处理。`
+        : `本地分支 ${syncForm.branch || ''} 尚未设置上游；推送到远端时会自动建立跟踪关系。`),
+      h('p', {className: 'git-op-note'},
+        syncForm.direction === 'remote-to-local'
+          ? 'Fetch 只更新远端跟踪引用；本操作会继续快进本地分支。未提交改动、锁定或分叉时会停止。'
+          : syncForm.direction === 'local-to-remote'
+            ? '先 Fetch 核对远端与上游关系，再把本地提交普通推送到远端；远端领先或分叉时停止，绝不强推。'
+            : '远端领先时快进本地分支，本地领先时普通 Push 到远端；一致时不写入，分叉时停止，不强推、不重置。'),
+      syncResult && h('div', {className: 'gt-sync-result'},
+        h('strong', null, syncResult.message || '同步完成'),
+        h('ol', null, ...(syncResult.steps || []).map((step, index) => h('li',
+          {key: index, className: step.status},
+        h('span', null, {fetch: 'Fetch', 'fast-forward': '快进',
+          push: 'Push'}[step.action] || step.action),
+        h('b', null, {success: '完成', none: '无需执行',
+          skipped: '跳过', failed: '失败'}[step.status] || step.status),
+        h('small', null, step.message))))),
+      syncError && h('p', {className: 'git-error', role: 'alert'}, syncError))),
       h(Modal, {className: 'fp-dialog git-action-dialog', open: !!picked,
         title: picked ? (picked.action === 'cherry-pick' ? 'Cherry-pick 提交' : 'Revert 提交') : '',
         closeButton: true,
@@ -3184,7 +3357,47 @@ export function createGitTree(React, glass, request, Choice) {
     const [refresh, setRefresh] = useState(0)
     const [selectedCommit, setSelectedCommit] = useState('')
     const [notice, setNotice] = useState('')
+    const [githubStatus, setGithubStatus] = useState(null)
+    const [githubPulls, setGithubPulls] = useState([])
+    const [githubOpen, setGithubOpen] = useState(false)
+    const [githubInitialView, setGithubInitialView] = useState('list')
+    const [githubInitialBranch, setGithubInitialBranch] = useState('')
+    const [githubInitialNumber, setGithubInitialNumber] = useState(0)
+    const [githubRevision, setGithubRevision] = useState(0)
     const dataKey = useRef('')
+
+    function githubStatusFailure(problem) {
+      return {
+        configured: false, connected: false, needs_reconnect: false,
+        account: null, repository: null,
+        origin_repository: null, upstream_repository: null, fork: null,
+        upstream_url: '', upstream_required: false,
+        repository_error: problemText(problem),
+        proxy_enabled: false, storage: 'windows-dpapi',
+      }
+    }
+
+    async function loadGitHubStatus() {
+      let status
+      try {
+        status = await request('/github/status' + withRepo(path))
+      } catch (problem) {
+        status = githubStatusFailure(problem)
+      }
+      setGithubStatus(status)
+      return status
+    }
+
+    function openGitHub(view = 'list', options = {}) {
+      setGithubInitialView(view)
+      setGithubInitialBranch(options.branch || '')
+      setGithubInitialNumber(Number(options.number) || 0)
+      setGithubOpen(true)
+      loadGitHubStatus()
+      if (view === 'list' || view === 'detail') {
+        setGithubRevision(value => value + 1)
+      }
+    }
 
     useEffect(() => {
       let live = true
@@ -3218,6 +3431,35 @@ export function createGitTree(React, glass, request, Choice) {
       })
       return () => { live = false }
     }, [path, integration, focusState, scope, refresh])
+
+    useEffect(() => {
+      let live = true
+      setGithubPulls([])
+      setGithubStatus(null)
+      request('/github/status' + withRepo(path)).then(status => {
+        if (live) setGithubStatus(status)
+      }).catch(problem => {
+        if (live) setGithubStatus(githubStatusFailure(problem))
+      })
+      return () => { live = false }
+    }, [path])
+
+    useEffect(() => {
+      let live = true
+      if (!githubStatus?.connected || !githubStatus?.fork?.is_fork) {
+        setGithubPulls([])
+        return () => { live = false }
+      }
+      request('/github/pulls' + withRepo(path, {
+        state: 'open', per_page: 100, page: 1,
+      })).then(result => {
+        if (live) setGithubPulls(result.pulls || [])
+      }).catch(() => {
+        if (live) setGithubPulls([])
+      })
+      return () => { live = false }
+    }, [path, githubStatus?.connected, githubStatus?.fork?.is_fork,
+      githubStatus?.repository?.full_name, githubRevision])
 
     function reconcileFocus(state, graph) {
       if (!state) return {mode: 'solo', branches: soloFocus(graph)}
@@ -3271,6 +3513,9 @@ export function createGitTree(React, glass, request, Choice) {
     }
 
     const head = topo?.head
+    const forkReady = githubStatus?.fork?.is_fork === true
+    const prNeedsUpstream = !!githubStatus && !githubStatus.repository_error && !forkReady
+      && (githubStatus.upstream_required || githubStatus.fork)
     const recentItems = useMemo(() => recent.map(item => ({
       value: item,
       label: item.length > 58 ? `…${item.slice(-56)}` : item,
@@ -3303,6 +3548,18 @@ export function createGitTree(React, glass, request, Choice) {
             {value: 'topology', label: '开发拓扑'},
             {value: 'history', label: '提交历史'},
           ], value: mode, onValueChange: setMode}),
+          btn(prNeedsUpstream ? '配置原始仓库'
+            : githubStatus?.connected && forkReady && githubPulls.length
+              ? `PR · ${githubPulls.length}` : 'PR',
+          () => openGitHub('list'),
+          {size: 'sm',
+            className: 'gt-pr-trigger' + (githubStatus?.connected && forkReady ? ' on' : '')
+              + (prNeedsUpstream ? ' setup' : ''),
+            title: prNeedsUpstream
+              ? '尚未配置原始 GitHub 仓库（upstream），点击查看配置方法'
+              : githubStatus?.connected && forkReady
+                ? '查看 Pull Requests 或创建新的 PR'
+                : '配置 GitHub 并管理 Pull Request'}),
           btn(null, () => setRefresh(value => value + 1), {size: 'sm', icon: icons.refresh,
             'aria-label': '刷新 Git 信息', title: '刷新 Git 信息'}))),
       (chooser || error) && h('form', {className: 'git-repo-form',
@@ -3324,7 +3581,22 @@ export function createGitTree(React, glass, request, Choice) {
         focus: focusState?.branches || [], focusMode: focusState?.mode || 'solo', scope,
         onFocus: chooseFocus, onScope: setScope,
         onChanged: () => setRefresh(value => value + 1), onNotify: setNotice, onOpenPath: applyPath,
-        selectedCommit, onSelectCommit: setSelectedCommit, models}),
-      mode === 'history' && topo && h(History, {key: `history:${path}:${integration}`, repo: path, topo}))
+        selectedCommit, onSelectCommit: setSelectedCommit, models,
+        githubPulls, onOpenGitHub: openGitHub,
+        originRepoName: githubStatus?.origin_repository?.full_name || '',
+        forkReady, prNeedsUpstream,
+        onOpenForkSync: branch => openGitHub('fork', {branch: branch || ''})}),
+      mode === 'history' && topo && h(History, {key: `history:${path}:${integration}`, repo: path, topo}),
+      h(GitHubPR, {
+        repo: path, data: topo, status: githubStatus, open: githubOpen,
+        initialView: githubInitialView, initialBranch: githubInitialBranch,
+        initialNumber: githubInitialNumber, onOpenChange: setGithubOpen,
+        onStatusRefresh: loadGitHubStatus,
+        onChanged: () => {
+          setRefresh(value => value + 1)
+          setGithubRevision(value => value + 1)
+        },
+        onNotify: setNotice,
+      }))
   }
 }

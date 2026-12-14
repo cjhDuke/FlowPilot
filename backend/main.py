@@ -25,6 +25,7 @@ import key_store
 import conversations
 import git_tree
 import git_agent
+import github_pr
 import kanban
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -255,6 +256,7 @@ def create_app(database):
         conversations.init(conn)
         kanban.init(conn)
         git_tree.init(conn)
+        github_pr.init(conn)
         # Serialize recovery with state changes. A live executor holds its own
         # SQLite sidecar lock, including while it waits for an external tool.
         conn.execute("BEGIN IMMEDIATE")
@@ -275,6 +277,7 @@ def create_app(database):
     conversations.register(app, connect)
     kanban.register(app, connect)
     git_tree.register(app, connect)
+    github_pr.register(app, connect)
     catalog = tool_catalog()
 
     @app.post("/api/git/agent/resolve")
