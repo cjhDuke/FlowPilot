@@ -143,10 +143,11 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
 
   const selected = repos.find((r) => String(r.id) === String(repoId))
   const usesApi = selectedTool === 'aliyun' || selectedTool === 'codex_aliyun'
+  const requiresFiles = usesApi
   const toolItems = [
-    { value: 'codex', label: `Codex · 订阅${tool?.ready ? '' : '（未就绪）'}` },
-    { value: 'codex_aliyun', label: `Codex + 阿里云${aliyun?.model ? ' · ' + aliyun.model : ''}` },
-    { value: 'aliyun', label: `阿里云${aliyun?.model ? ' · ' + aliyun.model : '模型'}` },
+    { value: 'codex', label: `本机 Codex Agent${tool?.ready ? '' : '（未登录）'}` },
+    { value: 'aliyun', label: `在线 API${aliyun?.model ? ' · ' + aliyun.model : '（阿里云）'}` },
+    ...(selectedTool === 'codex_aliyun' ? [{ value: 'codex_aliyun', label: `Codex + 阿里云${aliyun?.model ? ' · ' + aliyun.model : ''}` }] : []),
   ]
   const currentToolReady =
     selectedTool === 'codex' ? !!tool?.ready
@@ -223,9 +224,9 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
   }
 
   async function makePreview(taskId = retryTaskId) {
-    if (!selected || !goal.trim() || !files.length) {
+    if (!selected || !goal.trim() || (requiresFiles && !files.length)) {
       if (!selected) setError('请先绑定本地 Git 仓库')
-      else if (!files.length) { setFilePickerOpen(true); setError('请至少选择一个要分析的文件') }
+      else if (requiresFiles && !files.length) { setFilePickerOpen(true); setError('请至少选择一个要分析的文件') }
       else setError('请先输入分析目标')
       return
     }
@@ -333,6 +334,12 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
             <section className="fp-sheet-card" style={{ marginTop: 4, background: '#f7faff' }}>
               <h3>确认本次发送范围</h3>
               <p>{preview.destination || '本机受控只读分析'} · 共 {preview.size} 字节</p>
+              {activeTask.tool === 'codex' && !activeTask.files?.length && (
+                <p>探索范围：自主探索全仓（独立只读工作树）</p>
+              )}
+              {activeTask.files?.length > 0 && (
+                <p>优先关注文件：{activeTask.files.join(', ')}</p>
+              )}
               {!preview.ready && <p role="alert" className="fp-error">{preview.reason || '当前工具不可用'}</p>}
               <details className="tech-details">
                 <summary>查看完整发送正文</summary>
@@ -534,7 +541,7 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                   e.preventDefault()
-                  if (!e.repeat && selected && goal.trim() && files.length > 0) makePreview()
+                  if (!e.repeat && selected && goal.trim() && (!requiresFiles || files.length > 0)) makePreview()
                 }
               }}
             />
@@ -542,7 +549,9 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
             {selected && (
               <div className="file-strip">
                 <Button size="sm" onClick={() => setFilePickerOpen(!filePickerOpen)}>
-                  {filePickerOpen ? '收起文件' : `＋ 选择文件（已选 ${files.length}）`}
+                  {usesApi
+                    ? `${filePickerOpen ? '收起文件' : `＋ 选择文件（已选 ${files.length}）`}`
+                    : `${filePickerOpen ? '收起文件' : files.length ? `聚焦文件（已选 ${files.length}）` : '＋ 聚焦文件（可选，不选则自主探索全仓）'}`}
                 </Button>
                 {files.slice(0, 4).map((f) => (
                   <span className="file-chip" key={f} title={f}>
@@ -629,7 +638,7 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
             <div className="fp-tools">
               <Choice
                 aria-label="执行工具"
-                placeholder="选择模型 / 工具"
+                placeholder="选择执行方式"
                 disabled={!started}
                 items={toolItems}
                 value={selectedTool}
@@ -639,7 +648,7 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
                   setSelectedTool(value)
                 }}
               />
-              <Button size="md" onClick={openModelSettings}>模型设置</Button>
+              {usesApi && <Button size="md" onClick={openModelSettings}>模型设置</Button>}
               <Button size="md" onClick={() => setAdvancedOpen(!advancedOpen)}>
                 {advancedOpen ? '收起高级' : '高级'}
               </Button>
@@ -649,7 +658,7 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
                 icon={upIcon}
                 aria-label="预览并确认"
                 title="生成预览并确认（Enter）"
-                disabled={!started || !selected || !goal.trim() || !files.length || busy}
+                disabled={!started || !selected || !goal.trim() || (requiresFiles && !files.length) || busy}
                 onClick={() => makePreview()}
               />
             </div>

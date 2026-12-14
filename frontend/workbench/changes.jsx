@@ -35,7 +35,8 @@ function Patch({ file }) {
 export function Changes({ token, repoId, call, files = [], prefill = null, onOpenSettings }) {
   const [index, setIndex] = useState({ enabled: true, items: [] })
   const [agentInfo, setAgentInfo] = useState({ ready: false, model: '' })
-  const [executor, setExecutor] = useState('aliyun')
+  const [codexInfo, setCodexInfo] = useState({ ready: false, version: '' })
+  const [executor, setExecutor] = useState('codex')
   const [targetFile, setTargetFile] = useState(files[0] || '')
   const [startLine, setStartLine] = useState('1')
   const [endLine, setEndLine] = useState('50')
@@ -74,6 +75,12 @@ export function Changes({ token, repoId, call, files = [], prefill = null, onOpe
       const items = (data.items || []).filter((item) => String(item.repository_id) === String(repoId))
       setIndex({ enabled: data.enabled, items })
       if (data.agent) setAgentInfo(data.agent)
+      if (data.codex) {
+        setCodexInfo(data.codex)
+        if (!data.codex.ready && data.agent?.ready) {
+          setExecutor('aliyun')
+        }
+      }
     } catch (e) {
       if (epoch === requestEpoch.current) setError(e.message)
     }
@@ -151,18 +158,28 @@ export function Changes({ token, repoId, call, files = [], prefill = null, onOpe
 
   async function previewChanges(e) {
     e?.preventDefault()
-    if (!goal.trim() || !targetFile.trim()) return
+    const isCodex = executor === 'codex'
+    const isAliyun = executor === 'aliyun'
+    if (!goal.trim() || (isAliyun && !targetFile.trim())) return
     setBusy(true)
     setError('')
     try {
-      const body = {
-        repository_id: repoId,
-        goal,
-        acceptance: acceptance.trim(),
-        target: targetBranch.trim(),
-        executor,
-        selection: { path: targetFile, start: Number(startLine) || 1, end: Number(endLine) || 50 },
-      }
+      const body = isCodex
+        ? {
+            repository_id: repoId,
+            goal,
+            acceptance: acceptance.trim(),
+            target: targetBranch.trim(),
+            executor: 'codex',
+          }
+        : {
+            repository_id: repoId,
+            goal,
+            acceptance: acceptance.trim(),
+            target: targetBranch.trim(),
+            executor,
+            selection: { path: targetFile, start: Number(startLine) || 1, end: Number(endLine) || 50 },
+          }
       const next = await call('/changes/preview', token, {
         method: 'POST',
         body: JSON.stringify(body),
@@ -209,15 +226,19 @@ export function Changes({ token, repoId, call, files = [], prefill = null, onOpe
 
         {task.status === 'draft' && (
           <>
-            <p>将在独立 Git 工作区修改 <code>{task.selection?.path}:{task.selection?.start}-{task.selection?.end}</code>（只替换选中行），不影响原仓库未提交代码。</p>
-            {task.executor === 'aliyun' && (
-              <label className="confirm-check">
-                <input type="checkbox" checked={agentConfirmed} onChange={(e) => setAgentConfirmed(e.target.checked)} />
-                我已确认目标文件与行范围，允许调用一次模型生成修改
-              </label>
+            {task.executor === 'codex' ? (
+              <p>本机 Codex Agent 将在独立隔离的 Git 工作树中自主阅读并修改代码，完成后展示完整多文件差异，不影响当前工作目录。</p>
+            ) : (
+              <p>将在独立 Git 工作区修改 <code>{task.selection?.path}:{task.selection?.start}-{task.selection?.end}</code>（只替换选中行），不影响原仓库未提交代码。</p>
             )}
+            <label className="confirm-check">
+              <input type="checkbox" checked={agentConfirmed} onChange={(e) => setAgentConfirmed(e.target.checked)} />
+              {task.executor === 'codex'
+                ? '我已确认修改目标，允许本机 Codex Agent 在独立工作树中执行修改'
+                : '我已确认目标文件与行范围，允许调用一次模型生成修改'}
+            </label>
             <div className="sheet-actions">
-              <Button variant="filled" disabled={busy || (task.executor === 'aliyun' && !agentConfirmed)} onClick={() => act('attempts')}>
+              <Button variant="filled" disabled={busy || !agentConfirmed} onClick={() => act('attempts')}>
                 确认并开始修改
               </Button>
               <Button disabled={busy} onClick={() => act('discard')}>
@@ -229,13 +250,19 @@ export function Changes({ token, repoId, call, files = [], prefill = null, onOpe
 
         {task.status === 'running' && (
           <div className="sheet-actions">
-            <p>正在独立工作区生成修改…</p>
+            <p>{task.executor === 'codex' ? '本机 Codex Agent 正在独立工作树中自主阅读并修改代码…' : '正在独立工作区生成修改…'}</p>
             <Button disabled={busy} onClick={() => act('cancel')}>取消</Button>
           </div>
         )}
 
         {task.status !== 'draft' && (
           <>
+            {task.summary && (
+              <div className="agent-summary" style={{ background: '#f7faff', padding: 12, borderRadius: 6, marginBottom: 14 }}>
+                <p style={{ fontWeight: 500, margin: 0 }}>Agent 改动说明：</p>
+                <p style={{ margin: '6px 0 0 0', whiteSpace: 'pre-wrap' }}>{task.summary}</p>
+              </div>
+            )}
             <h3>代码差异</h3>
             {diffError && <p role="alert" className="fp-error">差异未能读取：{diffError}</p>}
             {diff.length === 0 && task.status !== 'running' && <p>暂无可展示差异。</p>}
@@ -287,35 +314,38 @@ export function Changes({ token, repoId, call, files = [], prefill = null, onOpe
         onKeyDown={(e) => {
           if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
             e.preventDefault()
-            if (!e.repeat && goal.trim() && targetFile.trim()) previewChanges()
+            const isAliyun = executor === 'aliyun'
+            if (!e.repeat && goal.trim() && (!isAliyun || targetFile.trim())) previewChanges()
           }
         }}
       />
 
-      <div className="change-target-row">
-        {files.length > 0 ? (
-          <Choice
-            aria-label="目标文件"
-            placeholder="选择目标文件"
-            items={files.map((f) => ({ value: f, label: f }))}
-            value={targetFile || files[0]}
-            onValueChange={setTargetFile}
-          />
-        ) : (
-          <input
-            aria-label="目标文件"
-            value={targetFile}
-            onChange={(e) => setTargetFile(e.target.value)}
-            placeholder="输入文件相对路径"
-          />
-        )}
-        <span className="line-box">
-          行
-          <input type="number" min="1" aria-label="起始行" value={startLine} onChange={(e) => setStartLine(e.target.value)} />
-          –
-          <input type="number" min="1" aria-label="结束行" value={endLine} onChange={(e) => setEndLine(e.target.value)} />
-        </span>
-      </div>
+      {executor === 'aliyun' && (
+        <div className="change-target-row">
+          {files.length > 0 ? (
+            <Choice
+              aria-label="目标文件"
+              placeholder="选择目标文件"
+              items={files.map((f) => ({ value: f, label: f }))}
+              value={targetFile || files[0]}
+              onValueChange={setTargetFile}
+            />
+          ) : (
+            <input
+              aria-label="目标文件"
+              value={targetFile}
+              onChange={(e) => setTargetFile(e.target.value)}
+              placeholder="输入文件相对路径"
+            />
+          )}
+          <span className="line-box">
+            行
+            <input type="number" min="1" aria-label="起始行" value={startLine} onChange={(e) => setStartLine(e.target.value)} />
+            –
+            <input type="number" min="1" aria-label="结束行" value={endLine} onChange={(e) => setEndLine(e.target.value)} />
+          </span>
+        </div>
+      )}
 
       {advancedOpen && (
         <div className="adv-panel">
@@ -334,13 +364,14 @@ export function Changes({ token, repoId, call, files = [], prefill = null, onOpe
         <Choice
           aria-label="执行者"
           items={[
-            { value: 'aliyun', label: `阿里云 Agent${agentInfo.model ? ' · ' + agentInfo.model : ''}` },
+            { value: 'codex', label: `本机 Codex Agent${codexInfo.ready ? '（多文件修改）' : '（未登录）'}` },
+            { value: 'aliyun', label: `在线 API${agentInfo.model ? ' · ' + agentInfo.model : '（单段修改）'}` },
             { value: 'offline', label: '手动离线' },
           ]}
           value={executor}
           onValueChange={setExecutor}
         />
-        {onOpenSettings && <Button size="md" onClick={onOpenSettings}>模型设置</Button>}
+        {executor === 'aliyun' && onOpenSettings && <Button size="md" onClick={onOpenSettings}>模型设置</Button>}
         <Button size="md" onClick={() => setAdvancedOpen(!advancedOpen)}>
           {advancedOpen ? '收起高级' : '高级'}
         </Button>
@@ -350,7 +381,7 @@ export function Changes({ token, repoId, call, files = [], prefill = null, onOpe
           icon={upIcon}
           aria-label="生成修改预览"
           title="生成修改预览（Enter）"
-          disabled={busy || !index.enabled || !goal.trim() || !targetFile.trim()}
+          disabled={busy || !index.enabled || !goal.trim() || (executor === 'aliyun' && !targetFile.trim())}
           onClick={previewChanges}
         />
       </div>

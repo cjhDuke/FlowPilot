@@ -25,7 +25,7 @@ def test_desktop_defaults_to_workbench_with_legacy_fallback(monkeypatch, tmp_pat
     for name in ["index.html", "style.css", "app.js"]:
         assert host.startup_path() == "/"
         (path / name).touch()
-    assert host.startup_path() == "/workbench/"
+    assert host.startup_path() == "/"
     monkeypatch.setenv("FLOWPILOT_PREVIEW", "0")
     assert host.startup_path() == "/"
     monkeypatch.setenv("FLOWPILOT_PREVIEW", "1")

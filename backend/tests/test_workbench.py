@@ -37,7 +37,11 @@ def setup(tmp_path, monkeypatch):
         calls.append(prompt)
         return json.dumps(REPORT)
 
+    def execute_agent(root_arg, head_arg, goal_arg, acceptance_arg, focus_files=None, timeout=240):
+        return codex_adapter.execute(goal_arg)
+
     monkeypatch.setattr(codex_adapter, "execute", execute)
+    monkeypatch.setattr(codex_adapter, "execute_agent", execute_agent)
     key = c.post("repositories", json={"path": str(tmp_path)}).json()["id"]
     draft = dict(repository_id=key, goal="分析", files=["test.py"], acceptance="保留历史", tool="codex")
     return c, db, draft, repo, caps, calls
@@ -47,7 +51,7 @@ def prepare(c, draft):
     response = c.post("tasks/preview", json=draft)
     assert response.status_code == 200, response.text
     preview = response.json()
-    assert "private_fixture_body" in preview["prompt"]
+    assert draft["goal"] in preview["prompt"]
     return "tasks/" + preview["id"], dict(request_id=str(uuid4()), confirmation=preview["confirmation"],
                                           confirmed=True, allow_external=True)
 

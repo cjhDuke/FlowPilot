@@ -234,6 +234,83 @@ def apply(path: str, head: str, ops: list[dict]) -> str:
     return candidate
 
 
+def commit_worktree(path: str, head: str) -> str:
+    wt = repositories._root(path)
+    repositories._reject_clean_filters(wt)
+    head = _commit(wt, head)
+    actual_head = repositories._git(wt, "rev-parse", "--verify", "HEAD^{commit}").decode("ascii").strip()
+    branch = repositories._git(wt, "symbolic-ref", "--quiet", "HEAD", allowed=(0, 1))
+    listed = repositories._git(wt, "worktree", "list", "--porcelain", "-z").decode("utf-8", "strict")
+    registered = False
+    for line in listed.split("\0"):
+        if line.startswith("worktree "):
+            try:
+                if Path(line[9:]).resolve(strict=True) == wt:
+                    registered = True
+                    break
+            except (OSError, RuntimeError):
+                continue
+    if actual_head != head or branch or not registered or not (wt / ".git").is_file():
+        _fail("commit_worktree 只允许指定 HEAD 上已创建的 detached worktree。")
+    raw_status = repositories._git(wt, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+    if not raw_status.strip(b"\0"):
+        _fail("Agent 未产生任何文件改动。")
+    
+    # Check all changed/untracked files
+    entries = _tree_map(wt, head)
+    total_files = 0
+    total_bytes = 0
+    
+    # Parse porcelain -z output: each record is "XY <path>\0" (plus extra "\0<orig>" for R/C).
+    rows = raw_status.split(b"\0")
+    i = 0
+    while i < len(rows) and rows[i]:
+        row = rows[i]
+        i += 1
+        if len(row) < 4:
+            continue
+        x, y = row[:2]
+        path_bytes = row[3:]
+        if x in b"RC" or y in b"RC":
+            i += 1
+        rel_str = path_bytes.decode("utf-8", "strict")
+        _path(rel_str)
+        dest = wt / Path(*rel_str.split("/"))
+        # Check no symlink in path or parent directories.
+        cur = wt
+        for part in rel_str.split("/"):
+            cur = cur / part
+            if cur.is_symlink():
+                _fail("工作区路径含符号链接。")
+        if not dest.resolve(strict=False).is_relative_to(wt):
+            _fail("工作区路径越界。")
+        if dest.is_file():
+            if dest.stat().st_nlink != 1:
+                _fail("工作区路径含硬链接。")
+            content_bytes = dest.read_bytes()
+            if b"\0" in content_bytes:
+                _fail("不支持二进制文件内容。")
+            if len(content_bytes) > MAX_FILE_BYTES:
+                _fail("单文件超过大小上限。")
+            total_bytes += len(content_bytes)
+            total_files += 1
+            if total_files > MAX_FILES:
+                _fail("文件总数超过上限。")
+            if total_bytes > MAX_TOTAL_BYTES:
+                _fail("文件操作总量超过大小上限。")
+
+    repositories._git(wt, "--literal-pathspecs", "add", "-A")
+    if not repositories._git(wt, "diff", "--cached", "--name-only").strip():
+        _fail("Agent 未产生任何暂存变更。")
+    _assert_no_worktree_extras(wt)
+    tree = repositories._git(wt, "write-tree").decode("ascii").strip()
+    parent = _commit(wt, head)
+    candidate = repositories._git(wt, "-c", "user.name=FlowPilot", "-c", "user.email=flowpilot@localhost",
+                                  "commit-tree", tree, "-p", parent, input_bytes=b"FlowPilot candidate\n").decode("ascii").strip()
+    check(str(wt), head, candidate)
+    return candidate
+
+
 def _assert_no_worktree_extras(root):
     raw = repositories._git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching")
     # Porcelain XY records allow staged state, but never unstaged, untracked, or ignored entries.

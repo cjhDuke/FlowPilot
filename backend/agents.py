@@ -137,3 +137,18 @@ class AnalysisReport(BaseModel, extra="forbid", strict=True):
             if ref.path not in files or ref.line > len(files[ref.path].splitlines()):
                 raise ValueError("引用超出预览范围")
         return result.model_dump()
+
+    @classmethod
+    def checked_repo(cls, raw, root, head):
+        if not isinstance(raw, str) or len(raw) > 64000:
+            raise ValueError("报告过大或为空")
+        result = cls.model_validate_json(raw)
+        if any(not item.strip() for item in result.plan + result.checks + result.unknowns):
+            raise ValueError("报告存在空白步骤")
+        import repositories
+        ref_paths = list({ref.path for ref in result.references})
+        repo_files = repositories.snapshot(root, head, ref_paths)
+        for ref in result.references:
+            if ref.path not in repo_files or ref.line > len(repo_files[ref.path].splitlines()):
+                raise ValueError("引用超出仓库文件范围")
+        return result.model_dump()

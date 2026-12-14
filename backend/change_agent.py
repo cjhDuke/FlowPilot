@@ -1,8 +1,12 @@
 """A bounded single-turn editor. The server owns the path, range and Git operations."""
 import json
 import re
+import subprocess
+import tempfile
+from pathlib import Path
 
 import aliyun_adapter
+import codex_adapter
 import repositories
 
 SYSTEM = (
@@ -70,3 +74,57 @@ def execute(conn, task):
         raise ValueError("没有生成实际改动。")
     content = "".join(lines[:start]) + replacement + "".join(lines[end:])
     return [dict(kind="modify", path=scope["path"], content=content)], usage
+
+
+def prepare_codex(task):
+    info = codex_adapter.probe()
+    if not info["ready"]:
+        raise ValueError(info["reason"] or "本机 Codex Agent 当前不可用。")
+    return dict(executor="codex", version=info.get("version", ""), destination="本机 Codex Agent（独立隔离 Git 工作树自主读写修改，使用本机 ChatGPT 订阅）", goal=task["goal"], acceptance=task["acceptance"])
+
+
+def execute_codex(workspace, task, timeout=300):
+    info = codex_adapter.probe()
+    if not info["ready"]:
+        raise ValueError(info["reason"] or "本机 Codex Agent 当前不可用。")
+    binary = codex_adapter.executable()
+    if not binary:
+        raise ValueError("未找到 Codex 可执行文件。")
+    
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+        summary_path = Path(td) / "summary.txt"
+        prompt = (
+            f"你正在一个独立隔离的 Git 工作树中完成代码修改任务。\n"
+            f"目标：\n{task['goal']}\n\n"
+            f"验收要求：\n{task['acceptance']}\n\n"
+            f"规则：\n"
+            f"1. 请自主阅读仓库代码并直接修改/新增/删除所需文件。\n"
+            f"2. 绝对不要执行 git commit、git push、git checkout、git reset、git clean 等修改 Git 历史或分支的命令（所有变更由 FlowPilot 统一生成差异供用户审核）。\n"
+            f"3. 完成后用简洁的中文总结你修改了哪些文件及改动要点。\n"
+        )
+        
+        args = [binary, "exec", "-s", "workspace-write", "--ephemeral", "--skip-git-repo-check", "--color", "never", "-C", str(workspace), "-o", str(summary_path), "-"]
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        
+        try:
+            res = subprocess.run(
+                args,
+                input=prompt.encode("utf-8"),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=timeout,
+                creationflags=creationflags
+            )
+        except subprocess.TimeoutExpired:
+            raise ValueError("Codex Agent 修改超时，已停止并保留工作区供核对。")
+        
+        if res.returncode != 0:
+            raise ValueError("Codex Agent 执行失败，请检查目标描述或重试。")
+            
+        summary = ""
+        if summary_path.exists():
+            try:
+                summary = summary_path.read_text(encoding="utf-8", errors="replace")[:4000]
+            except OSError:
+                pass
+        return summary

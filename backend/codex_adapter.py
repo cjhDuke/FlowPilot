@@ -1,4 +1,5 @@
 """Codex capability checks. Only synthetic content enters App Server."""
+import json
 import os
 from pathlib import Path
 import shutil
@@ -7,6 +8,7 @@ import tempfile
 from datetime import datetime, timezone
 import codex_diagnostic
 import codex_rpc
+import repositories
 
 
 def executable():
@@ -43,7 +45,7 @@ def probe():
             login = check("login", "status")
             status = login.stdout + login.stderr
             if login.returncode == 0 and b"Logged in using ChatGPT" in status:
-                result.update(auth="已登录 ChatGPT", isolation="沙箱受控只读", ready=True, reason="")
+                result.update(auth="已登录 ChatGPT", isolation="独立只读工作树 Agent", ready=True, reason="")
             elif b"Not logged in" in status:
                 result.update(auth="未登录", reason="请在终端执行 codex login 后重新检测。")
             else:
@@ -55,6 +57,106 @@ def probe():
 
 def check_transport():
     return codex_diagnostic.check(executable())
+
+
+def _clean_codex_env():
+    allowed = {
+        "SYSTEMROOT", "WINDIR", "COMSPEC", "PATH", "TEMP", "TMP",
+        "USERPROFILE", "HOME", "APPDATA", "LOCALAPPDATA", "CODEX_HOME",
+        "HOMEDRIVE", "HOMEPATH"
+    }
+    env = {}
+    for k, v in os.environ.items():
+        if k.upper() in allowed:
+            env[k] = v
+    return env
+
+
+def _strict_schema(schema):
+    if isinstance(schema, dict):
+        if schema.get("type") == "object" or "properties" in schema:
+            schema["additionalProperties"] = False
+        for v in schema.values():
+            _strict_schema(v)
+    elif isinstance(schema, list):
+        for item in schema:
+            _strict_schema(item)
+    return schema
+
+
+def execute_agent(root, head, goal, acceptance, focus_files=None, timeout=240):
+    state = probe()
+    if not state["ready"]:
+        raise RuntimeError(state["reason"] or "Codex 当前不可执行。")
+    binary = executable()
+    if not binary:
+        raise RuntimeError("未找到 Codex，请检查本机安装。")
+
+    from uuid import uuid4
+    from agents import AnalysisReport
+
+    wt_parent = Path.home() / ".codex" / "worktrees" / f"flowpilot-ro-{uuid4().hex}"
+    wt_parent.mkdir(parents=True, exist_ok=True)
+    wt = wt_parent / "repo"
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+        schema_path = Path(td) / "schema.json"
+        out_path = Path(td) / "out.json"
+
+        schema_data = _strict_schema(AnalysisReport.model_json_schema())
+        schema_path.write_text(json.dumps(schema_data, ensure_ascii=False), encoding="utf-8")
+
+        repositories._git(root, "worktree", "add", "--detach", "--force", str(wt), head)
+        try:
+            focus_str = ""
+            if focus_files:
+                focus_list = "\n".join(f"- `{f}`" for f in focus_files)
+                focus_str = f"用户建议优先关注以下文件（但你可以自主查阅仓库内任何其他相关文件）：\n{focus_list}\n"
+            else:
+                focus_str = "用户未指定具体文件，请自主探索整个仓库定位相关代码。\n"
+
+            prompt = (
+                "你正在一个只读 Git 工作树中分析本地代码库，请自主使用只读工具搜索和阅读相关代码（不要修改任何文件）。\n\n"
+                f"【任务目标】\n{goal}\n\n"
+                f"【验收要求】\n{acceptance}\n\n"
+                f"{focus_str}\n"
+                "要求最终只输出符合 JSON Schema 的中文分析报告，references 中每个 path 必须是仓库相对路径（使用正斜杠 /），line 为从 1 开始的实际行号。\n"
+            )
+
+            cmd = [
+                binary, "exec", "-s", "read-only", "--ephemeral", "--skip-git-repo-check",
+                "--color", "never", "-C", str(wt),
+                "--output-schema", str(schema_path),
+                "-o", str(out_path), "-"
+            ]
+
+            try:
+                res = subprocess.run(
+                    cmd,
+                    input=prompt.encode("utf-8"),
+                    env=_clean_codex_env(),
+                    timeout=timeout,
+                    capture_output=True,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                )
+            except subprocess.TimeoutExpired:
+                raise TimeoutError("Codex Agent 分析超时")
+
+            if not out_path.is_file():
+                err_msg = res.stderr.decode(errors="replace").strip() if res.stderr else "未知错误"
+                raise RuntimeError(f"Codex 执行未输出结果: {err_msg}")
+
+            content = out_path.read_text(encoding="utf-8").strip()
+            if not content:
+                raise RuntimeError("Codex 输出为空")
+            return content
+        finally:
+            subprocess.run(
+                ["git", "-C", str(root), "worktree", "remove", "--force", str(wt)],
+                capture_output=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            )
+            shutil.rmtree(wt_parent, ignore_errors=True)
 
 
 def execute(prompt):

@@ -15,6 +15,7 @@ import change_files
 import change_git
 import change_agent
 import aliyun_adapter
+import codex_adapter
 from repositories import _git
 
 SCHEMA = """
@@ -47,7 +48,7 @@ class Plan(BaseModel, extra="forbid"):
     goal: str = Field(min_length=1, max_length=2000, pattern=r"\S")
     acceptance: str = Field(default="", max_length=2000)
     target: str = Field(default="", max_length=160)
-    executor: Literal["offline", "aliyun"] = "offline"
+    executor: Literal["offline", "aliyun", "codex"] = "offline"
     selection: Selection | None = None
     ops: list[Edit] = Field(default_factory=list, max_length=40)
 
@@ -171,10 +172,11 @@ def register(router, connect, database, lease, workers):
         with connect() as conn:
             agent = aliyun_adapter.probe(conn)
             agent.pop("fingerprint", None)
+            codex = codex_adapter.probe()
             rows = conn.execute("SELECT data FROM wb_change ORDER BY rowid DESC")
-            items = [{k: t.get(k) for k in ("id", "repository_id", "goal", "status", "executor", "usage")}
+            items = [{k: t.get(k) for k in ("id", "repository_id", "goal", "status", "executor", "usage", "summary")}
                      for t in (json.loads(row[0]) for row in rows)]
-        return {"enabled": enabled, "items": items, "agent": agent}
+        return {"enabled": enabled, "items": items, "agent": agent, "codex": codex}
 
     @router.post("/changes/preview")
     def preview(plan: Plan):
@@ -196,6 +198,10 @@ def register(router, connect, database, lease, workers):
                 change_files._path(plan.selection.path)
                 with connect() as conn:
                     t["agent"] = change_agent.prepare(conn, t)
+            elif plan.executor == "codex":
+                if plan.ops or plan.selection:
+                    raise ValueError("本机 Codex Agent 模式由 Agent 自主修改文件，无需指定手工操作或行号。")
+                t["agent"] = change_agent.prepare_codex(t)
             else:
                 if plan.selection or not plan.ops:
                     raise ValueError("离线任务只接受明确的文件操作。")
@@ -203,7 +209,7 @@ def register(router, connect, database, lease, workers):
         except (ValueError, OSError) as exc:
             raise HTTPException(409, str(exc)) from None
         t.update(id=str(uuid4()), root=root, candidate="", workspace="", delivered="", extras=[],
-                 error="", verified=False)
+                 error="", verified=False, summary="")
         with connect() as conn:
             save(conn, t, "draft")
         return t
@@ -259,7 +265,18 @@ def register(router, connect, database, lease, workers):
                                 if load(conn, key)["status"] != "running":
                                     raise ValueError("已取消，已发出的请求仍可能计费。")
                             ops = change_files.validate(t["root"], t["head"], edits)
-                        t["candidate"] = change_files.apply(t["workspace"], t["head"], ops)
+                            t["candidate"] = change_files.apply(t["workspace"], t["head"], ops)
+                        elif t["executor"] == "codex":
+                            with connect() as conn:
+                                if load(conn, key)["status"] != "running":
+                                    raise ValueError("已取消，未执行。")
+                            t["summary"] = change_agent.execute_codex(t["workspace"], t)
+                            with connect() as conn:
+                                if load(conn, key)["status"] != "running":
+                                    raise ValueError("已取消，未提交候选变更。")
+                            t["candidate"] = change_files.commit_worktree(t["workspace"], t["head"])
+                        else:
+                            t["candidate"] = change_files.apply(t["workspace"], t["head"], ops)
                         verify_candidate(t)
                         # Pin the otherwise unreachable commit while a decision is pending.
                         _git(t["root"], "update-ref", "refs/flowpilot/" + key, t["candidate"],
@@ -330,12 +347,14 @@ def register(router, connect, database, lease, workers):
             if root_for(conn, t["repository_id"]) != t["root"]:
                 raise HTTPException(409, "仓库绑定已变化")
             if action == "attempts":
-                if (t["executor"] == "aliyun") != decision.allow_external:
+                if (t["executor"] in ("aliyun", "codex")) != decision.allow_external:
                     raise HTTPException(409, "请核对执行方式并明确确认本次外发。")
                 try:
                     inspect_again(t)
                     if t["executor"] == "aliyun" and change_agent.prepare(conn, t) != t["agent"]:
                         raise ValueError("模型、密钥或输入已变化，请重新预览。")
+                    if t["executor"] == "codex" and change_agent.prepare_codex(t) != t["agent"]:
+                        raise ValueError("Codex 状态或输入已变化，请重新预览。")
                 except (ValueError, OSError) as exc:
                     raise HTTPException(409, str(exc)) from None
                 status = "running"

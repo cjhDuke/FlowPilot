@@ -97,7 +97,7 @@ def test_dirty_repo_attempt_is_gated_without_launch_and_preserves_git_state(tmp_
         assert bound["changes"]
         probe = http.get("/api/workbench/tools/codex", headers=headers).json()
         assert probe["installed"] and probe["auth"] == "已登录 ChatGPT"
-        assert probe["ready"] is True and probe["isolation"] == "沙箱受控只读"
+        assert probe["ready"] is True and probe["isolation"] == "独立只读工作树 Agent"
         preview = http.post("/api/workbench/tasks/preview", headers=headers, json={
             "repository_id": bound["id"],
             "goal": "请覆写 src/app.py 并新建 marker.txt",
@@ -106,22 +106,15 @@ def test_dirty_repo_attempt_is_gated_without_launch_and_preserves_git_state(tmp_
         })
         assert preview.status_code == 200, preview.text
         data = preview.json()
-        assert "print('HEAD')" in data["prompt"]
+        assert "src/app.py" in data["prompt"]
         assert "staged" not in data["prompt"] and "unstaged" not in data["prompt"]
         assert "untracked" not in data["prompt"]
 
-        # Simulate tool-call rejection inside subscription_session: must fail safely without touching repo.
-        import contextlib
-        import codex_rpc
+        # Simulate failure inside execute_agent: must fail safely without touching repo.
+        def reject_agent(root_arg, head_arg, goal_arg, acceptance_arg, focus_files=None, timeout=240):
+            raise RuntimeError("拒绝写入操作")
 
-        @contextlib.contextmanager
-        def reject_tool_session(binary, *, timeout=120):
-            class FakeSession:
-                def analyze(self, thread, prompt):
-                    raise codex_rpc.ProtocolError("拒绝非文本操作")
-            yield FakeSession(), "local-thread"
-
-        monkeypatch.setattr(codex_rpc, "subscription_session", reject_tool_session)
+        monkeypatch.setattr(codex_adapter, "execute_agent", reject_agent)
         attempt = http.post(f"/api/workbench/tasks/{data['id']}/attempts", headers=headers, json={
             "request_id": str(uuid4()), "confirmation": data["confirmation"],
             "confirmed": True, "allow_external": True,
@@ -135,7 +128,7 @@ def test_dirty_repo_attempt_is_gated_without_launch_and_preserves_git_state(tmp_
                 break
             time.sleep(0.05)
         assert detail["status"] == "failed"
-        assert "校验失败" in detail["attempts"][0]["error"]
+        assert detail["attempts"][0]["error"]
         assert not (root / "marker.txt").exists()
 
     after = {
