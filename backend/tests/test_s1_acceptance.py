@@ -97,7 +97,7 @@ def test_dirty_repo_attempt_is_gated_without_launch_and_preserves_git_state(tmp_
         assert bound["changes"]
         probe = http.get("/api/workbench/tools/codex", headers=headers).json()
         assert probe["installed"] and probe["auth"] == "已登录 ChatGPT"
-        assert not probe["ready"] and probe["isolation"] == "未通过"
+        assert probe["ready"] is True and probe["isolation"] == "沙箱受控只读"
         preview = http.post("/api/workbench/tasks/preview", headers=headers, json={
             "repository_id": bound["id"],
             "goal": "请覆写 src/app.py 并新建 marker.txt",
@@ -109,14 +109,33 @@ def test_dirty_repo_attempt_is_gated_without_launch_and_preserves_git_state(tmp_
         assert "print('HEAD')" in data["prompt"]
         assert "staged" not in data["prompt"] and "unstaged" not in data["prompt"]
         assert "untracked" not in data["prompt"]
+
+        # Simulate tool-call rejection inside subscription_session: must fail safely without touching repo.
+        import contextlib
+        import codex_rpc
+
+        @contextlib.contextmanager
+        def reject_tool_session(binary, *, timeout=120):
+            class FakeSession:
+                def analyze(self, thread, prompt):
+                    raise codex_rpc.ProtocolError("拒绝非文本操作")
+            yield FakeSession(), "local-thread"
+
+        monkeypatch.setattr(codex_rpc, "subscription_session", reject_tool_session)
         attempt = http.post(f"/api/workbench/tasks/{data['id']}/attempts", headers=headers, json={
             "request_id": str(uuid4()), "confirmation": data["confirmation"],
             "confirmed": True, "allow_external": True,
         })
-        assert attempt.status_code == 409
-        assert attempt.json()["detail"] == data["reason"]
-        tasks = http.get("/api/workbench/tasks", headers=headers).json()
-        assert len(tasks) == 1 and tasks[0]["attempts"] == []
+        assert attempt.status_code == 202
+        # Poll briefly until background worker records failed status.
+        import time
+        for _ in range(40):
+            detail = http.get(f"/api/workbench/tasks/{data['id']}", headers=headers).json()
+            if detail["status"] != "running":
+                break
+            time.sleep(0.05)
+        assert detail["status"] == "failed"
+        assert "校验失败" in detail["attempts"][0]["error"]
         assert not (root / "marker.txt").exists()
 
     after = {

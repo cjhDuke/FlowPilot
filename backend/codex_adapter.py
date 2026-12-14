@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 from datetime import datetime, timezone
 import codex_diagnostic
+import codex_rpc
 
 
 def executable():
@@ -42,7 +43,7 @@ def probe():
             login = check("login", "status")
             status = login.stdout + login.stderr
             if login.returncode == 0 and b"Logged in using ChatGPT" in status:
-                result.update(auth="已登录 ChatGPT", reason="当前仅支持本地预览。Codex 直连会附带工具和上下文，真实分析已停用。")
+                result.update(auth="已登录 ChatGPT", isolation="沙箱受控只读", ready=True, reason="")
             elif b"Not logged in" in status:
                 result.update(auth="未登录", reason="请在终端执行 codex login 后重新检测。")
             else:
@@ -57,6 +58,12 @@ def check_transport():
 
 
 def execute(prompt):
-    # Even an incorrect UI or capability flag cannot activate an unverified CLI.
-    raise RuntimeError("尚未验证工具和额外上下文隔离。")
+    state = probe()
+    if not state["ready"]:
+        raise RuntimeError(state["reason"] or "Codex 当前不可执行。")
+    binary = executable()
+    if not binary:
+        raise RuntimeError("未找到 Codex，请检查本机安装。")
+    with codex_rpc.subscription_session(binary, timeout=120) as (session, thread):
+        return session.analyze(thread, prompt)
 

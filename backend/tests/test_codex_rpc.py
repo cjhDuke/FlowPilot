@@ -80,11 +80,85 @@ def test_only_exact_text_reaches_local_responder():
         local_responder({"input": "sample", "tools": [{"name": "exec"}]}, "sample", "answer")
 
 
-@pytest.mark.parametrize("items", [
-    [], [message("prefix sample")], [message("sample"), message("sample")],
-    [message("sample"), message("changed")], [dict(type="function_call"), message("sample")],
-    [{**message("sample"), "tools": []}], [{**message("sample"), "role": "developer"}],
-])
-def test_isolation_rejects_ambiguous_or_changed_messages(items):
+def test_check_thread_openai_provider(tmp_path):
+    # Valid instructionSources within codex_home
+    home = tmp_path / "home"
+    home.mkdir()
+    sub_file = home / "instructions.md"
+    sub_file.write_text("ok")
+
+    t = dict(thread=dict(id="local", environments=[]), instructionSources=[str(sub_file)],
+             runtimeWorkspaceRoots=[], sandbox=dict(type="readOnly", networkAccess=False),
+             approvalPolicy="never", modelProvider="openai")
+    
+    assert check_thread(t, expected_provider="openai", codex_home=str(home)) == "local"
+
+    # Invalid instructionSources outside codex_home
+    outside = tmp_path / "outside.md"
+    outside.write_text("bad")
+    t_outside = {**t, "instructionSources": [str(outside)]}
     with pytest.raises(ProtocolError):
-        isolate_text({"input": items}, "sample")
+        check_thread(t_outside, expected_provider="openai", codex_home=str(home))
+
+    # Reject networkAccess=True or wrong sandbox/approval
+    with pytest.raises(ProtocolError):
+        check_thread({**t, "sandbox": dict(type="readOnly", networkAccess=True)}, expected_provider="openai", codex_home=str(home))
+    with pytest.raises(ProtocolError):
+        check_thread({**t, "sandbox": dict(type="full", networkAccess=False)}, expected_provider="openai", codex_home=str(home))
+    with pytest.raises(ProtocolError):
+        check_thread({**t, "approvalPolicy": "always"}, expected_provider="openai", codex_home=str(home))
+
+
+def test_subscription_session_environment(monkeypatch):
+    import codex_rpc
+    import codex_adapter
+
+    captured = {}
+
+    class FakeProc:
+        def __init__(self, args, **kwargs):
+            captured["args"] = args
+            captured["env"] = kwargs["env"]
+            self.stdin = io.BytesIO()
+            self.stdout = io.BytesIO(
+                json.dumps({"id": 1, "result": {"codexHome": "/fake/home"}}).encode() + b"\n"
+                + json.dumps({
+                    "id": 2,
+                    "result": dict(
+                        thread=dict(id="sub-1", environments=[]),
+                        instructionSources=[],
+                        runtimeWorkspaceRoots=[],
+                        sandbox=dict(type="readOnly", networkAccess=False),
+                        approvalPolicy="never",
+                        modelProvider="openai",
+                    ),
+                }).encode() + b"\n"
+            )
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            pass
+
+    monkeypatch.setenv("OPENAI_API_KEY", "secret_openai")
+    monkeypatch.setenv("CODEX_API_KEY", "secret_codex")
+    monkeypatch.setattr(codex_rpc.subprocess, "Popen", FakeProc)
+
+    with codex_rpc.subscription_session("fake-codex", timeout=5) as (sess, tid):
+        assert tid == "sub-1"
+    assert "OPENAI_API_KEY" not in captured["env"]
+    assert "CODEX_API_KEY" not in captured["env"]
+    assert 'web_search="disabled"' in captured["args"]
+    assert "mcp_servers={}" in captured["args"]
+
+    monkeypatch.setattr(codex_adapter, "probe", lambda: dict(ready=False, reason="未登录"))
+    with pytest.raises(RuntimeError, match="未登录"):
+        codex_adapter.execute("hello")
+

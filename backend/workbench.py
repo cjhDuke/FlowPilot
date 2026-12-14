@@ -35,7 +35,7 @@ CREATE TABLE IF NOT EXISTS wb_attempt(
 CREATE TABLE IF NOT EXISTS wb_event(
  seq INTEGER PRIMARY KEY, task TEXT, attempt TEXT, created TEXT, status TEXT);
 """
-DESTINATION = "本机 Codex → OpenAI（订阅会话）。以下为拟提交内容，隔离未通过时不会发送。"
+DESTINATION = "本机 Codex → OpenAI（ChatGPT 订阅只读隔离会话）。仅发送本次预览文本，不包含未提交修改。"
 
 
 class Binding(BaseModel, extra="forbid"):
