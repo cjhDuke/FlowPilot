@@ -18,11 +18,13 @@ FlowPilot/
 │   ├── key_store.py         # Windows DPAPI 安全密钥加密存储
 │   ├── conversations.py     # 多轮对话历史持久化
 │   ├── kanban.py            # 本地需求看板（新建/编辑/拖动/持久化）
-│   ├── git_tree.py          # 任意本地仓库的只读 Git 拓扑、worktree 与提交详情
+│   ├── git_tree.py          # 任意本地仓库的 Git 拓扑、worktree、冲突、日志与批量操作
+│   ├── git_proxy.py         # Git 子进程代理解析，模型 API 不经过该代理
+│   ├── github_pr.py         # 可选的 GitHub Pull Request 协作与本地 DPAPI 登录凭据存储
 │   ├── office_documents.py  # DOCX/PPTX 解析器
 │   ├── deepseek_api.py      # DeepSeek API 客户端封装
 │   ├── requirements.txt     # Python 依赖清单
-│   └── tests/               # 后端单元测试与 fixtures（pytest，130 项测试）
+│   └── tests/               # 后端单元测试与 fixtures（pytest，159 项测试）
 ├── frontend/                # 新版 Glisse 液态玻璃工作台前端
 │   └── dist/                # 完整可运行的界面文件（含 collaboration/kanban/git-tree 模块）
 ├── desktop/                 # Windows High-DPI WebView2 桌面壳（FlowPilot.cs / host.py / FlowPilot.ico）
@@ -90,12 +92,20 @@ FlowPilot/
 左侧导航的 **协作开发** 是一个模块内的双视图页面，顶端可以切换：
 
 - **需求看板**：待办、开发中、待验收、已完成四列。支持新建、编辑、删除、搜索、拖动排序和左右移动，数据保存在本机 SQLite。
-- **Git 树**：默认查看当前项目仓库，点击左上角仓库名，可在路径框中输入**任意本地 Git 仓库或 worktree 文件夹**。页面展示 `main` 集成分支、开发分支、提交节点、待并入/已并入状态、相对 main 与上游的领先/落后、同一提交上的分支与标签指向、全部 worktree 路径及未提交改动。已合并的历史侧枝默认隐藏；右下角“显示设置”可单独切换隐藏已合并分叉、折叠连续提交和隐藏远端标签，偏好保存在浏览器本机。
+- **Git 树**：默认查看当前项目仓库，点击左上角仓库名，可在路径框中输入**任意本地 Git 仓库或 worktree 文件夹**。集成分支可在本地或远端引用中自定义，并按仓库记住。页面展示集成分支、开发分支、提交节点、待并入/已并入状态、相对主线与上游的领先/落后、同一提交上的分支与标签指向、全部 worktree 路径、锁定状态及未提交改动。已合并的历史侧枝默认精简；顶栏“视图设置”统一管理分支范围、提交范围和拓扑精简（隐藏未关注的已合并侧枝、折叠连续提交），偏好保存在浏览器本机。远端标签随关注项展示，不再单独隐藏。
 - **浏览拓扑**：拖动空白处平移，滚轮以指针为中心缩放。悬停查看直接父子关系，点击提交打开详情，点击 `+数字` 展开连续提交。右下角“分支与工作树”可定位分支与共同祖先。上游状态以本地跟踪引用为准。
 - **提交历史**：按分支、标签或全部引用筛选，在最近 1000 条中搜索提交/作者/引用，查看提交图、修改文件统计和逐行彩色 diff；有 GitHub 远程地址时可直接跳转。
-- **分支操作**：在分支卡片上执行 Merge、Rebase 或删除，在提交详情中从当前提交新建分支。Merge 只在目标分支的干净工作树中运行，Rebase 只在源分支的干净工作树中运行；发生冲突时会停留在冲突状态并提示工作树路径。
+- **视图设置**：默认关注当前集成分支、HEAD、所有本地 worktree 的检出分支、`origin`/`upstream` 主线，以及当前开发分支对应的远端跟踪引用。顶栏“视图设置”在同一浮层内提供“单人开发 / 远端协作 / 全部分支”预设、本地/远端分支逐项多选、提交范围（全部提交 / 仅未合并）与拓扑精简（隐藏未关注的已合并侧枝 / 折叠连续历史提交）。关注项始终优先保留，远端标签随关注项显示；“全部分支”模式保留全部历史侧枝；支持一键恢复默认。选择按仓库保存，默认集合在集成分支、worktree 或远端引用变化后动态刷新。
+- **分支与工作树**：在卡片和右键菜单中执行 Merge、Rebase、删除、Checkout、Push、Cherry-pick、Revert；支持创建、切换、同步、锁定、解锁和删除 worktree。顶栏、分支卡片和右键菜单的“同步”用于本地分支与其远端上游之间的双向同步：支持双向同步、仅拉取远端更新（Fetch 后快进本地分支）和仅推送本地提交；优先使用分支已配置的上游分支名（包括异名上游）。远端领先时只做快进，本地领先时普通 Push，分叉、脏工作树、锁定或未完成 Git 操作时停止，不强推、不自动 merge/rebase。运行 Fetch 本身仍只更新远端跟踪引用，不会修改本地分支。Merge 只在目标分支的干净工作树中运行，Rebase 只在源分支的干净工作树中运行。
+- **GitHub Fork 协作与 Pull Request（可选）**：按 `upstream`（原始 GitHub 仓库）→ `origin`（个人 Fork）→ `local`（本地仓库）组织协作。PR 与 Fork 同步要求仓库显式配置与 `origin` 不同的 `upstream` 原始 GitHub 仓库；未配置时，PR 入口显示“配置原始仓库”，弹窗可直接输入 GitHub 仓库网址，FlowPilot 校验后自动添加或更新 `upstream` 远端（支持常见 HTTPS、裸域名和 SSH 地址并规范为 HTTPS），不会回退显示 `origin` 的同仓库 PR 列表。配置有效的 `upstream` 后，FlowPilot 自动识别 Fork 关系：Git 树顶栏和分支右键菜单的“Fork 同步”执行 `upstream → origin`（先 Fetch 两个远端，仅在上游领先时快进推送个人 Fork；Fork 领先时提示创建 PR，分叉时停止，不强推、不自动合并、不改动本地工作树）；顶部“PR”打开的 Pull Request 面向 `upstream` 原始仓库，源分支来自个人 Fork（`forkOwner:branch`），可在创建前普通推送到 `origin`，并查看提交、文件、检查、评审、讨论，编辑、关闭/重开、评论和合并 PR。个人 Fork 与本地仓库之间的拉取/推送继续使用“同步”、Push 与 Fetch。GitHub 登录复用系统 Git Credential Manager（Git for Windows 默认包含）：点击“使用 GitHub 登录”会优先复用本机已有 GitHub 授权，否则自动打开浏览器完成 OAuth 登录并轮询授权结果，无需手工填写 PAT。登录凭据仅在本机 SQLite 中通过 Windows DPAPI 加密保存，不写入仓库、协作状态或浏览器存储；GitHub API 复用 Git 代理，模型 API 不受影响。合并 PR 后经代理 Fetch 上游，并仅在目标集成分支工作树干净且可快进时更新本地；个人 Fork 可再通过 Fork 同步更新。未连接 GitHub 时，本地 Git、Worktree、Agent 流程和仅依赖 Git 远端的 Fork 同步仍可用。
+- **冲突处理**：检测 Merge、Rebase、Cherry-pick、Revert 的未完成状态，列出冲突文件并展示共同祖先、我方、对方和当前工作区四个版本；可逐文件采用我方/对方或标记已解决，再继续、中止或跳过当前操作。
+- **Agent 冲突处理**：冲突面板直接复用“模型与密钥”中当前供应商，一键由 Agent 内部完成分析、列目录/读文件/搜索、修改冲突文件、校验、暂存和继续 Rebase/Merge。FlowPilot 负责校验路径、拒绝残留冲突标记、备份到 `.git/flowpilot-agent/<会话>/`。当前模型执行器不具备终端和测试执行能力，完成 Git 操作后只生成“验证待运行”任务，不把 Git 成功当作测试通过；CLI/Harness 执行器接口已预留。
+- **操作记录与恢复**：每次写操作记录动作、结果、分支、前后提交、引用快照和时间；Reflog 面板可把任意恢复点建成分支。批量操作支持依次 Rebase、快进合并和同步工作树，执行前统一预览命令与阻塞原因，遇到冲突立即暂停。
+- **Agent 交接**：一键复制当前仓库、集成分支、HEAD、上游、工作树、未合并分支和最近操作的 Markdown 摘要，方便直接交给下一个 Agent。
 
-分支的负责人、开发状态和备注保存在本机 `git_branch_note` 表。读取操作使用只读命令；创建、删除、Merge 和 Rebase 必须由用户在确认弹窗中触发。不会自动拉取、提交或推送。
+分支的负责人、开发状态和备注保存在本机 `git_branch_note` 表，操作日志保存在 `git_operation_log` 表。所有写操作必须由用户在确认弹窗或明确按钮中触发；FlowPilot 不会在后台自动拉取、提交、推送或改写历史。
+
+Git 网络操作（Fetch、Push、同步和批量集成中的远端步骤）会自动沿用本机代理：优先使用 `FLOWPILOT_GIT_PROXY`，其次读取 `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`，未设置时读取 Windows 系统代理（`ProxyEnable` / `ProxyServer`）。检测到代理后，FlowPilot 会把代理参数直接传给 Git 子进程，并忽略 `ProxyOverride` 与 `NO_PROXY` 的直连绕过规则，确保 Git 流量走代理；模型 API 保持原有连接方式。设置 `FLOWPILOT_GIT_PROXY=direct` 可临时关闭 Git 代理。
 
 ---
 

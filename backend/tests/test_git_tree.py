@@ -1,6 +1,7 @@
 import sqlite3
 import subprocess
 from contextlib import closing, contextmanager
+from pathlib import Path
 
 import pytest
 from fastapi import FastAPI
@@ -126,6 +127,22 @@ def test_topology_marks_merged_remote_refs_but_keeps_main_remote(repository):
     assert "origin/merged-old" in data["merged_remote_refs"]
     assert "origin/main" not in data["merged_remote_refs"]
     assert "origin/feature/topology" not in data["merged_remote_refs"]
+
+
+def test_topology_reports_merged_local_refs_even_when_focus_filters_lanes(repository):
+    repo, _ = repository
+    root = git(repo, "rev-list", "--max-parents=0", "HEAD")
+    git(repo, "branch", "merged-feature", root)
+    connection = sqlite3.connect(":memory:")
+    connection.row_factory = sqlite3.Row
+    git_tree.init(connection)
+
+    data = git_tree.topology(connection, repo=str(repo))
+    assert "merged-feature" in data["merged_local_refs"]
+
+    focused = git_tree.topology(connection, repo=str(repo), branches=["main"])
+    assert "merged-feature" not in [lane["branch"] for lane in focused["lanes"]]
+    assert "merged-feature" in focused["merged_local_refs"]
 
 
 def test_rejects_missing_folder_and_invalid_ref(repository):
@@ -304,3 +321,735 @@ def test_api_merge_and_rebase_operations(repository, service):
         })
         assert rebased.status_code == 200
         assert rebased.json()["action"] == "rebase"
+
+
+def test_topology_accepts_arbitrary_integration_branch(repository):
+    repo, _ = repository
+    connection = sqlite3.connect(":memory:")
+    connection.row_factory = sqlite3.Row
+    git_tree.init(connection)
+
+    data = git_tree.topology(connection, repo=str(repo), integration="feature/topology")
+
+    assert data["main"] == "feature/topology"
+    assert data["integration"] == "feature/topology"
+    assert data["main_sha"] == git(repo, "rev-parse", "feature/topology")
+    assert data["primary"]["branch"] == "feature/topology"
+    with pytest.raises(git_tree.GitError, match="找不到这个集成分支"):
+        git_tree.topology(connection, repo=str(repo), integration="missing")
+
+
+def test_worktree_create_and_delete(repository, tmp_path):
+    repo, _ = repository
+    target = tmp_path / "topic-worktree"
+
+    created = git_tree.create_worktree(
+        str(repo), path=str(target), branch="topic/worktree", create=True, start="HEAD",
+    )
+
+    assert created["branch"] == "topic/worktree"
+    assert created["path"] == str(target)
+    assert target.is_dir()
+    assert git(target, "branch", "--show-current") == "topic/worktree"
+    assert any(item["path"] == str(target) for item in git_tree.overview(str(repo))["worktrees"])
+
+    removed = git_tree.delete_worktree(str(repo), path=str(target))
+    assert removed["branch"] == "topic/worktree"
+    assert not target.exists()
+
+
+def test_worktree_create_modes_and_automatic_path(repository, tmp_path):
+    repo, _ = repository
+    connection = sqlite3.connect(":memory:")
+    connection.row_factory = sqlite3.Row
+    git_tree.init(connection)
+
+    created = git_tree.create_worktree(
+        str(repo), branch="topic/mode-branch", start="main", mode="branch",
+        base="main", conn=connection,
+    )
+    assert created["mode"] == "branch"
+    assert created["base"] == "main"
+    assert created["start_sha"] == git(repo, "rev-parse", "main")
+    assert Path(created["path"]).is_dir()
+    assert Path(created["path"]).name.startswith(repo.name + "-topic-mode-branch")
+    assert git(Path(created["path"]), "branch", "--show-current") == "topic/mode-branch"
+
+    detached = git_tree.create_worktree(
+        str(repo), start="main", mode="detached", base="main", conn=connection,
+    )
+    assert detached["mode"] == "detached"
+    assert detached["branch"] == ""
+    assert git(Path(detached["path"]), "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"
+    assert git(Path(detached["path"]), "rev-parse", "HEAD") == git(repo, "rev-parse", "main")
+
+    git(repo, "branch", "topic/existing", "main")
+    existing = git_tree.create_worktree(
+        str(repo), branch="topic/existing", mode="existing", base="main", conn=connection,
+    )
+    assert existing["mode"] == "existing"
+    assert git(Path(existing["path"]), "branch", "--show-current") == "topic/existing"
+
+    with pytest.raises(git_tree.GitError, match="已经在另一个工作树中检出"):
+        git_tree.create_worktree(
+            str(repo), branch="topic/existing", mode="existing", base="main",
+        )
+
+    data = git_tree.topology(connection, repo=str(repo))
+    by_path = {item["path"]: item for item in data["worktrees"]}
+    assert by_path[created["path"]]["base"] == "main"
+    assert by_path[detached["path"]]["detached"] is True
+
+
+def test_worktree_integration_rebases_then_fast_forwards(repository, tmp_path):
+    repo, _ = repository
+    connection = sqlite3.connect(":memory:")
+    connection.row_factory = sqlite3.Row
+    git_tree.init(connection)
+    target = tmp_path / "integration-worktree"
+    created = git_tree.create_worktree(
+        str(repo), path=str(target), branch="topic/integrate", start="main",
+        mode="branch", base="main", conn=connection,
+    )
+    (target / "feature.txt").write_text("feature work\n", encoding="utf-8")
+    git(target, "add", "feature.txt")
+    git(target, "commit", "-m", "feature integration")
+    (repo / "main.txt").write_text("main moved\n", encoding="utf-8")
+    git(repo, "commit", "-am", "advance before integration")
+    target_before = git(repo, "rev-parse", "main")
+
+    result = git_tree.integrate_worktrees(
+        connection, repo=str(repo),
+        items=[git_tree.WorktreeIntegrationItem(path=str(target), target="main")],
+    )
+
+    assert result["ok"] is True
+    step = result["steps"][0]
+    assert step["target_before"] == target_before
+    assert step["source_after"] == step["target_after"]
+    assert git(repo, "rev-parse", "main") == step["target_after"]
+    assert git(repo, "merge-base", "--is-ancestor", "topic/integrate", "main") == ""
+    assert git(repo, "rev-list", "--count", f"{target_before}..main") == "1"
+    assert created["path"] == str(target)
+
+
+def test_detached_worktree_integration_keeps_anchor(repository, tmp_path):
+    repo, _ = repository
+    connection = sqlite3.connect(":memory:")
+    connection.row_factory = sqlite3.Row
+    git_tree.init(connection)
+    target = tmp_path / "detached-worktree"
+    created = git_tree.create_worktree(
+        str(repo), path=str(target), start="main", mode="detached", base="main",
+        conn=connection,
+    )
+    (target / "detached.txt").write_text("detached work\n", encoding="utf-8")
+    git(target, "add", "detached.txt")
+    git(target, "commit", "-m", "detached integration")
+    assert git(target, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"
+
+    result = git_tree.integrate_worktrees(
+        connection, repo=str(repo),
+        items=[git_tree.WorktreeIntegrationItem(path=created["path"], target="main")],
+    )
+
+    assert result["ok"] is True
+    step = result["steps"][0]
+    assert step["detached"] is True
+    assert step["anchor"].startswith("refs/flowpilot/worktrees/")
+    assert git(repo, "rev-parse", step["anchor"]) == step["source_after"]
+    assert git(repo, "rev-parse", "main") == step["source_after"]
+    assert git(target, "log", "-1", "--format=%s") == "detached integration"
+
+
+def test_integration_queue_rebases_each_worktree_on_latest_target(repository, tmp_path):
+    repo, _ = repository
+    connection = sqlite3.connect(":memory:")
+    connection.row_factory = sqlite3.Row
+    git_tree.init(connection)
+    paths = []
+    for name in ("alpha", "beta"):
+        target = tmp_path / f"{name}-worktree"
+        paths.append(target)
+        git_tree.create_worktree(
+            str(repo), path=str(target), branch=f"topic/{name}", start="main",
+            mode="branch", base="main", conn=connection,
+        )
+        (target / f"{name}.txt").write_text(f"{name}\n", encoding="utf-8")
+        git(target, "add", f"{name}.txt")
+        git(target, "commit", "-m", f"{name} work")
+
+    preview = git_tree.integrate_worktrees(
+        connection, repo=str(repo), dry_run=True,
+        items=[git_tree.WorktreeIntegrationItem(path=str(path), target="main")
+               for path in paths],
+    )
+    assert preview["ok"] is True
+    assert [step["index"] for step in preview["steps"]] == [1, 2]
+
+    result = git_tree.integrate_worktrees(
+        connection, repo=str(repo),
+        items=[git_tree.WorktreeIntegrationItem(path=str(path), target="main")
+               for path in paths],
+    )
+    assert result["ok"] is True
+    first, second = result["steps"]
+    assert git(repo, "merge-base", "--is-ancestor", first["source_after"],
+               second["source_after"]) == ""
+    assert git(repo, "rev-parse", "main") == second["source_after"]
+
+
+def test_worktree_sync_target_and_integration_conflict_pause(repository, tmp_path):
+    repo, worktree = repository
+    connection = sqlite3.connect(":memory:")
+    connection.row_factory = sqlite3.Row
+    git_tree.init(connection)
+
+    clean_path = tmp_path / "sync-worktree"
+    git_tree.create_worktree(
+        str(repo), path=str(clean_path), branch="topic/sync", start="main",
+        mode="branch", base="main", conn=connection,
+    )
+    (repo / "sync-main.txt").write_text("main\n", encoding="utf-8")
+    git(repo, "add", "sync-main.txt")
+    git(repo, "commit", "-m", "main for sync")
+    synced = git_tree.sync_worktree_to(
+        str(repo), path=str(clean_path), source="main", strategy="auto",
+    )
+    assert synced["action"] == "ff-merge"
+    assert git(clean_path, "rev-parse", "HEAD") == git(repo, "rev-parse", "main")
+
+    (worktree / "feature-only.txt").write_text("feature\n", encoding="utf-8")
+    git(worktree, "add", "feature-only.txt")
+    git(worktree, "commit", "-m", "feature sync divergence")
+    (repo / "main-only.txt").write_text("main\n", encoding="utf-8")
+    git(repo, "add", "main-only.txt")
+    git(repo, "commit", "-m", "main sync divergence")
+    with pytest.raises(git_tree.GitError, match="已经分叉"):
+        git_tree.sync_worktree_to(
+            str(repo), path=str(worktree), source="main", strategy="auto",
+        )
+
+    (worktree / "README.md").write_text("feature integration conflict\n", encoding="utf-8")
+    git(worktree, "commit", "-am", "feature conflict")
+    (repo / "README.md").write_text("main integration conflict\n", encoding="utf-8")
+    git(repo, "commit", "-am", "main conflict")
+    paused = git_tree.integrate_worktrees(
+        connection, repo=str(repo), confirm_shared=True,
+        items=[git_tree.WorktreeIntegrationItem(path=str(worktree), target="main")],
+    )
+    assert paused["ok"] is False
+    assert paused["stopped_at"] == 1
+    assert paused["steps"][0]["status"] == "conflict"
+    assert paused["steps"][0]["operation"] == "rebase"
+    state = git_tree.operation_state(str(repo), path=str(worktree))
+    assert state["in_progress"] is True
+    context = state["context"]
+    assert context["operation"] == "rebase"
+    assert context["branch"] == "feature/topology"
+    assert context["ours_ref"] == "main"
+    assert context["ours_label"] == "当前 HEAD 版本"
+    assert context["theirs_short"] == git(worktree, "rev-parse", "--short", "REBASE_HEAD")
+    assert "conflict" in context["theirs_subject"]
+    task = git_tree.conflict_agent_task(
+        str(repo), path=str(worktree), agent="Codex",
+        session="flow-session", harness="codex-cli",
+    )
+    assert task["kind"] == "flowpilot.git-conflict-task"
+    assert task["agent"] == "Codex"
+    assert task["operation"] == "rebase"
+    assert task["files"][0]["file"] == "README.md"
+    assert "main integration conflict" in task["files"][0]["ours"]
+    assert "feature integration conflict" in task["files"][0]["theirs"]
+    assert "take-theirs" in task["allowed_actions"]
+    assert task["session"] == "flow-session"
+    assert task["harness"] == "codex-cli"
+    assert task["validation"]["passed"] is False
+
+    git_tree.resolve_conflict(
+        str(repo), path=str(worktree), action="take-theirs", file="README.md",
+    )
+    git_tree.resolve_conflict(str(repo), path=str(worktree), action="continue")
+    finished = git_tree.finish_worktree_integration(
+        connection, repo=str(repo), path=str(worktree), target="main",
+    )
+    assert finished["action"] == "worktree-integrate-finish"
+    assert finished["source_after"] == git(worktree, "rev-parse", "HEAD")
+    assert git(repo, "rev-parse", "main") == finished["target_after"]
+    assert git(repo, "merge-base", "--is-ancestor", "feature/topology", "main") == ""
+    verify = git_tree.git_agent_task(
+        str(repo), path=str(worktree), target="main", phase="verify",
+        agent="Codex", session="flow-session", harness="codex-cli",
+    )
+    assert verify["kind"] == "flowpilot.git-task"
+    assert verify["phase"] == "verify"
+    assert verify["interface"]["git_executor"] == "FlowPilot"
+    assert verify["validation"] == {
+        "status": "not_run",
+        "passed": False,
+        "reason": "Git 操作完成不等于集成验证通过。",
+    }
+
+
+def test_commit_and_checkout_local_branch(repository):
+    repo, _ = repository
+    (repo / "commit.txt").write_text("pending\n", encoding="utf-8")
+
+    with pytest.raises(git_tree.GitError, match="没有已暂存"):
+        git_tree.commit_changes(str(repo), message="test commit")
+
+    committed = git_tree.commit_changes(str(repo), message="test commit", all=True)
+    assert committed["subject"] == "test commit"
+    assert git(repo, "status", "--porcelain") == ""
+
+    git(repo, "branch", "topic/checkout", "HEAD")
+    checked = git_tree.checkout_branch(str(repo), branch="topic/checkout")
+    assert checked["branch"] == "topic/checkout"
+    assert git(repo, "branch", "--show-current") == "topic/checkout"
+    with pytest.raises(git_tree.GitError, match="已经在另一个工作树|已经在 .* 中检出"):
+        git_tree.checkout_branch(str(repo), branch="feature/topology")
+
+
+def test_changes_and_selected_commit_keep_unselected_staged(repository):
+    repo, _ = repository
+    (repo / "edit.txt").write_text("old\n", encoding="utf-8")
+    (repo / "remove.txt").write_text("old\n", encoding="utf-8")
+    git(repo, "add", "edit.txt", "remove.txt")
+    git(repo, "commit", "-m", "prepare selected commit files")
+
+    (repo / "README.md").write_text("staged only\n", encoding="utf-8")
+    git(repo, "add", "README.md")
+    (repo / "edit.txt").write_text("updated\n", encoding="utf-8")
+    (repo / "remove.txt").unlink()
+    new_name = "新文件 with space.txt"
+    (repo / new_name).write_text("new\n", encoding="utf-8")
+
+    listing = git_tree.changes(str(repo))
+    by_path = {item["path"]: item for item in listing["files"]}
+    assert listing["total"] == 4
+    assert by_path["README.md"]["staged"] is True
+    assert by_path["README.md"]["code"] == "M"
+    assert by_path["edit.txt"]["code"] == "M"
+    assert by_path["edit.txt"]["staged"] is False
+    assert by_path["remove.txt"]["code"] == "D"
+    assert by_path[new_name]["code"] == "A"
+    assert by_path[new_name]["untracked"] is True
+    assert by_path[new_name]["label"] == "新增"
+
+    with pytest.raises(git_tree.GitError, match="至少选择一个"):
+        git_tree.commit_changes(str(repo), message="empty", files=[])
+    with pytest.raises(git_tree.GitError, match="不合法|不在当前改动列表"):
+        git_tree.commit_changes(str(repo), message="bad", files=["../outside"])
+    with pytest.raises(git_tree.GitError, match="不能同时"):
+        git_tree.commit_changes(str(repo), message="bad", all=True, files=["edit.txt"])
+
+    committed = git_tree.commit_changes(
+        str(repo), message="selected changes", files=["edit.txt", "remove.txt", new_name],
+    )
+    assert committed["subject"] == "selected changes"
+    assert committed["count"] == 3
+    assert committed["remaining"] == 1
+    committed_paths = {
+        line for line in git(repo, "-c", "core.quotepath=false", "show", "--pretty=format:",
+                             "--name-only", "HEAD").splitlines()
+        if line
+    }
+    assert committed_paths == {"edit.txt", "remove.txt", new_name}
+    status = git(repo, "status", "--porcelain=v1").splitlines()
+    assert "M  README.md" in status
+    assert not any("edit.txt" in line or new_name in line for line in status)
+
+
+def test_selected_commit_handles_rename_and_keeps_other_changes(repository):
+    repo, _ = repository
+    git(repo, "mv", "main.txt", "renamed main.txt")
+    (repo / "README.md").write_text("unstaged\n", encoding="utf-8")
+
+    listing = git_tree.changes(str(repo))
+    rename = next(item for item in listing["files"] if item["code"] == "R")
+    assert rename["path"] == "renamed main.txt"
+    assert rename["old_path"] == "main.txt"
+    assert rename["label"] == "重命名"
+
+    committed = git_tree.commit_changes(
+        str(repo), message="rename main", files=[rename["path"]],
+    )
+    assert committed["count"] == 1
+    assert committed["remaining"] == 1
+    tracked = set(git(repo, "ls-tree", "-r", "--name-only", "HEAD").splitlines())
+    assert "renamed main.txt" in tracked
+    assert "main.txt" not in tracked
+    assert git(repo, "diff", "--name-only") == "README.md"
+    assert git(repo, "diff", "--cached", "--name-only") == ""
+
+
+def test_fetch_push_and_sync_with_local_remote(repository, tmp_path):
+    repo, worktree = repository
+    bare = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+    git(repo, "remote", "set-url", "origin", str(bare))
+    git(repo, "push", "-u", "origin", "main")
+    git(repo, "push", "-u", "origin", "feature/topology")
+
+    assert git_tree.fetch_remote(str(repo))["remote"] == "origin"
+
+    git(repo, "branch", "topic/push", "main")
+    pushed = git_tree.push_branch(str(repo), branch="topic/push")
+    assert pushed["branch"] == "topic/push"
+    assert "topic/push" in git(bare, "branch", "--list")
+
+    other = tmp_path / "other"
+    subprocess.run(["git", "clone", str(bare), str(other)], check=True, capture_output=True)
+    git(other, "config", "user.name", "FlowPilot Test")
+    git(other, "config", "user.email", "test@example.com")
+    git(other, "switch", "feature/topology")
+    (other / "remote.txt").write_text("remote\n", encoding="utf-8")
+    git(other, "add", "remote.txt")
+    git(other, "commit", "-m", "remote advance")
+    git(other, "push", "origin", "feature/topology")
+
+    synced = git_tree.sync_worktree(str(repo), path=str(worktree))
+    assert synced["branch"] == "feature/topology"
+    assert git(worktree, "log", "-1", "--format=%s") == "remote advance"
+
+
+def test_cherry_pick_and_revert_on_target_worktree(repository):
+    repo, _ = repository
+    feature_sha = git(repo, "rev-parse", "feature/topology")
+
+    picked = git_tree.commit_operation(
+        str(repo), action="cherry-pick", commit=feature_sha, target="main",
+    )
+    assert picked["action"] == "cherry-pick"
+    assert git(repo, "log", "-1", "--format=%s") == "add topology view"
+
+    reverted = git_tree.commit_operation(
+        str(repo), action="revert", commit=picked["sha"], target="main",
+    )
+    assert reverted["action"] == "revert"
+    assert git(repo, "log", "-1", "--format=%s").startswith("Revert")
+
+
+def test_api_worktree_commit_and_commit_operation(repository, service, tmp_path):
+    repo, _ = repository
+    target = tmp_path / "api-worktree"
+    with service() as client:
+        created = client.post("/api/git/worktrees/create", json={
+            "repo": str(repo), "path": str(target), "branch": "api/worktree",
+            "create": True, "start": "HEAD",
+        })
+        assert created.status_code == 201
+        assert created.json()["branch"] == "api/worktree"
+
+        (repo / "api.txt").write_text("api\n", encoding="utf-8")
+        committed = client.post("/api/git/commit", json={
+            "repo": str(repo), "message": "api commit", "all": True,
+        })
+        assert committed.status_code == 201
+        assert committed.json()["subject"] == "api commit"
+
+        picked = client.post("/api/git/commits/action", json={
+            "repo": str(repo), "action": "cherry-pick",
+            "commit": git(repo, "rev-parse", "feature/topology"), "target": "main",
+        })
+        assert picked.status_code == 200
+        assert picked.json()["action"] == "cherry-pick"
+
+        removed = client.post("/api/git/worktrees/delete", json={
+            "repo": str(repo), "path": str(target),
+        })
+        assert removed.status_code == 200
+
+
+def test_api_changes_and_selected_commit(repository, service):
+    repo, _ = repository
+    (repo / "README.md").write_text("changed\n", encoding="utf-8")
+    (repo / "api-new.txt").write_text("new\n", encoding="utf-8")
+
+    with service() as client:
+        listing = client.get("/api/git/changes", params={"repo": str(repo)})
+        assert listing.status_code == 200
+        assert {item["path"] for item in listing.json()["files"]} == {
+            "README.md", "api-new.txt",
+        }
+
+        committed = client.post("/api/git/commit", json={
+            "repo": str(repo), "message": "api selected", "files": ["api-new.txt"],
+        })
+        assert committed.status_code == 201
+        body = committed.json()
+        assert body["files"] == ["api-new.txt"]
+        assert body["count"] == 1
+        assert body["remaining"] == 1
+
+        invalid = client.post("/api/git/commit", json={
+            "repo": str(repo), "message": "bad", "files": ["../secret"],
+        })
+        assert invalid.status_code == 422
+        assert "不合法" in invalid.json()["detail"]
+
+
+def _conflict(repo, worktree):
+    (worktree / "README.md").write_text("feature version\n", encoding="utf-8")
+    git(worktree, "commit", "-am", "feature edit")
+    (repo / "README.md").write_text("main version\n", encoding="utf-8")
+    git(repo, "commit", "-am", "main edit")
+    with pytest.raises(git_tree.GitError, match="合并未完成"):
+        git_tree.merge_branch(str(repo), source="feature/topology", target="main")
+
+
+def test_conflict_state_detail_resolve_and_continue(repository):
+    repo, worktree = repository
+    _conflict(repo, worktree)
+
+    state = git_tree.operation_state(str(repo))
+    assert state["operation"] == "merge"
+    assert state["in_progress"] is True
+    assert state["conflict_count"] == 1
+    assert state["conflicted"][0]["path"] == "README.md"
+    assert state["conflicted"][0]["ours"] and state["conflicted"][0]["theirs"]
+
+    detail = git_tree.conflict_detail(str(repo), file="README.md")
+    assert detail["ours"].strip() == "main version"
+    assert detail["theirs"].strip() == "feature version"
+    assert detail["working"].strip().startswith("<<<<<<<")
+
+    resolved = git_tree.resolve_conflict(str(repo), action="take-theirs", file="README.md")
+    assert resolved["conflict_count"] == 0
+    assert resolved["in_progress"] is True
+
+    done = git_tree.resolve_conflict(str(repo), action="continue")
+    assert done["in_progress"] is False
+    assert (repo / "README.md").read_text(encoding="utf-8").strip() == "feature version"
+
+
+def test_conflict_abort_restores_clean_worktree(repository):
+    repo, worktree = repository
+    _conflict(repo, worktree)
+
+    state = git_tree.resolve_conflict(str(repo), action="abort")
+
+    assert state["in_progress"] is False
+    assert git(repo, "status", "--porcelain") == ""
+    assert (repo / "README.md").read_text(encoding="utf-8").strip() == "main version"
+
+
+def test_conflict_rejects_path_escape(repository):
+    repo, worktree = repository
+    _conflict(repo, worktree)
+
+    with pytest.raises(git_tree.GitError, match="工作树内部"):
+        git_tree.conflict_detail(str(repo), file="../outside.txt")
+
+
+def test_api_conflict_state_and_abort(repository, service):
+    repo, worktree = repository
+    _conflict(repo, worktree)
+
+    with service() as client:
+        state = client.get("/api/git/state", params={"repo": str(repo)})
+        assert state.status_code == 200
+        assert state.json()["operation"] == "merge"
+
+        detail = client.get("/api/git/conflicts", params={
+            "repo": str(repo), "file": "README.md",
+        })
+        assert detail.status_code == 200
+        assert "feature version" in detail.json()["theirs"]
+
+        aborted = client.post("/api/git/conflicts/action", json={
+            "repo": str(repo), "action": "abort",
+        })
+        assert aborted.status_code == 200
+        assert aborted.json()["in_progress"] is False
+
+
+def test_operation_log_reflog_and_restore_branch(repository, service):
+    repo, _ = repository
+    reflog = git_tree.reflog(str(repo), ref="main")
+    assert reflog["entries"]
+    assert reflog["entries"][0]["short"]
+
+    with service() as client:
+        (repo / "logged.txt").write_text("logged\n", encoding="utf-8")
+        committed = client.post("/api/git/commit", json={
+            "repo": str(repo), "message": "logged commit", "all": True,
+        })
+        assert committed.status_code == 201
+
+        logged = client.get("/api/git/operations/log", params={"repo": str(repo)})
+        assert logged.status_code == 200
+        entry = logged.json()["entries"][0]
+        assert entry["action"] == "commit"
+        assert entry["status"] == "success"
+        assert entry["ref_count"] > 0
+        assert entry["before_short"] and entry["after_short"] != entry["before_short"]
+
+        entries = client.get("/api/git/reflog", params={"repo": str(repo), "ref": "main"})
+        assert entries.status_code == 200
+        assert entries.json()["entries"]
+        restored = client.post("/api/git/reflog/restore", json={
+            "repo": str(repo), "ref": "main", "sha": reflog["entries"][0]["sha"],
+            "mode": "branch", "name": "restore/reflog-test",
+        })
+        assert restored.status_code == 200
+        assert restored.json()["branch"] == "restore/reflog-test"
+        assert git(repo, "rev-parse", "restore/reflog-test") == reflog["entries"][0]["sha"]
+
+        unsafe = client.post("/api/git/reflog/restore", json={
+            "repo": str(repo), "sha": reflog["entries"][0]["sha"], "mode": "reset",
+        })
+        assert unsafe.status_code == 422
+        assert "确认" in unsafe.json()["detail"]
+
+
+def test_batch_preview_then_rebase(repository):
+    repo, _ = repository
+    connection = sqlite3.connect(":memory:")
+    connection.row_factory = sqlite3.Row
+    git_tree.init(connection)
+    main_before = git(repo, "rev-parse", "main")
+    step = git_tree.BatchStep(type="rebase", source="feature/topology", target="main")
+
+    preview = git_tree.batch_operations(
+        connection, repo=str(repo), steps=[step], dry_run=True,
+    )
+    assert preview["ok"] is True
+    assert preview["steps"][0]["ready"] is True
+    assert "rebase" in preview["steps"][0]["command"]
+    assert git(repo, "rev-parse", "main") == main_before
+
+    result = git_tree.batch_operations(
+        connection, repo=str(repo), steps=[step], dry_run=False,
+    )
+    assert result["ok"] is True
+    assert result["steps"][0]["status"] == "success"
+    assert git(repo, "merge-base", "--is-ancestor", "main", "feature/topology") == ""
+    assert any(item["action"] == "batch-rebase"
+               for item in git_tree.operation_log(connection, str(repo))["entries"])
+
+
+def test_batch_stops_when_a_step_is_not_ready(repository):
+    repo, _ = repository
+    connection = sqlite3.connect(":memory:")
+    connection.row_factory = sqlite3.Row
+    git_tree.init(connection)
+    step = git_tree.BatchStep(type="rebase", source="missing-branch", target="main")
+
+    preview = git_tree.batch_operations(
+        connection, repo=str(repo), steps=[step], dry_run=True,
+    )
+    assert preview["ok"] is False
+    assert preview["steps"][0]["ready"] is False
+    with pytest.raises(git_tree.GitError, match="尚未就绪"):
+        git_tree.batch_operations(connection, repo=str(repo), steps=[step], dry_run=False)
+
+
+def test_topology_scope_and_branch_filter(repository):
+    repo, _ = repository
+    connection = sqlite3.connect(":memory:")
+    connection.row_factory = sqlite3.Row
+    git_tree.init(connection)
+    feature_sha = git(repo, "rev-parse", "feature/topology")
+    main_sha = git(repo, "rev-parse", "main")
+
+    unmerged = git_tree.topology(connection, repo=str(repo), scope="unmerged")
+    assert unmerged["filter"] == {
+        "branch": "", "branches": [], "missing": [], "scope": "unmerged",
+    }
+    assert all(lane["merged"] is False for lane in unmerged["lanes"])
+    assert feature_sha in {item["sha"] for item in unmerged["graph"]["commits"]}
+    assert main_sha in {item["sha"] for item in unmerged["graph"]["commits"]}
+
+    filtered = git_tree.topology(connection, repo=str(repo), branch="feature/topology")
+    assert filtered["filter"]["branch"] == "feature/topology"
+    assert [lane["branch"] for lane in filtered["lanes"]] == ["feature/topology"]
+    assert feature_sha in {item["sha"] for item in filtered["graph"]["commits"]}
+    with pytest.raises(git_tree.GitError, match="找不到这个筛选分支"):
+        git_tree.topology(connection, repo=str(repo), branch="missing")
+
+
+def test_topology_accepts_multiple_focus_branches_and_reports_missing(repository):
+    repo, _ = repository
+    connection = sqlite3.connect(":memory:")
+    connection.row_factory = sqlite3.Row
+    git_tree.init(connection)
+    feature_sha = git(repo, "rev-parse", "feature/topology")
+    main_sha = git(repo, "rev-parse", "main")
+    git(repo, "remote", "add", "upstream", "https://example.com/upstream.git")
+    git(repo, "update-ref", "refs/remotes/upstream/main", "main")
+
+    focused = git_tree.topology(
+        connection, repo=str(repo),
+        branches=["feature/topology", "origin/main", "upstream/main", "missing"],
+    )
+    assert focused["filter"]["branches"] == [
+        "feature/topology", "origin/main", "upstream/main",
+    ]
+    assert focused["filter"]["missing"] == ["missing"]
+    assert [lane["branch"] for lane in focused["lanes"]] == ["feature/topology"]
+    shas = {item["sha"] for item in focused["graph"]["commits"]}
+    assert {feature_sha, main_sha} <= shas
+
+    combined = git_tree.topology(
+        connection, repo=str(repo), branches=["feature/topology", "origin/main"],
+        scope="unmerged",
+    )
+    assert all(lane["merged"] is False for lane in combined["lanes"])
+    assert feature_sha in {item["sha"] for item in combined["graph"]["commits"]}
+
+
+def test_topology_focus_limit_and_merge_ancestry(repository):
+    repo, _ = repository
+    connection = sqlite3.connect(":memory:")
+    connection.row_factory = sqlite3.Row
+    git_tree.init(connection)
+    git(repo, "merge", "--no-ff", "feature/topology", "-m", "merge feature")
+    merge_sha = git(repo, "rev-parse", "main")
+
+    merged = git_tree.topology(connection, repo=str(repo), branches=["main"])
+    commits = {item["sha"]: item for item in merged["graph"]["commits"]}
+    assert merge_sha in commits
+    assert len(commits[merge_sha]["parents"]) == 2
+    assert set(commits[merge_sha]["parents"]) <= set(commits)
+
+    with pytest.raises(git_tree.GitError, match="一次最多关注 64 个分支"):
+        git_tree.topology(
+            connection, repo=str(repo),
+            branches=[f"missing/{index}" for index in range(65)],
+        )
+
+
+def test_worktree_lock_blocks_sync_and_unlock(repository):
+    repo, worktree = repository
+
+    locked = git_tree.set_worktree_lock(str(repo), path=str(worktree), locked=True,
+                                        reason="agent busy")
+    assert locked["locked"] is True
+    info = git_tree.overview(str(repo))
+    item = next(row for row in info["worktrees"] if row["path"] == str(worktree))
+    assert item["locked"] is True
+    assert item["lock_reason"] == "agent busy"
+    with pytest.raises(git_tree.GitError, match="工作树已锁定"):
+        git_tree.sync_worktree(str(repo), path=str(worktree))
+
+    unlocked = git_tree.set_worktree_lock(str(repo), path=str(worktree), locked=False)
+    assert unlocked["locked"] is False
+    info = git_tree.overview(str(repo))
+    item = next(row for row in info["worktrees"] if row["path"] == str(worktree))
+    assert item["locked"] is False
+
+
+def test_api_batch_preview_does_not_mutate(repository, service):
+    repo, _ = repository
+    main_before = git(repo, "rev-parse", "main")
+
+    with service() as client:
+        preview = client.post("/api/git/batch", json={
+            "repo": str(repo), "dry_run": True,
+            "steps": [{"type": "rebase", "source": "feature/topology", "target": "main"}],
+        })
+        assert preview.status_code == 200
+        assert preview.json()["ok"] is True
+        assert preview.json()["steps"][0]["command"]
+        assert git(repo, "rev-parse", "main") == main_before
