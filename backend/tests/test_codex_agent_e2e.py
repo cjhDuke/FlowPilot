@@ -4,6 +4,7 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
+import pytest
 from fastapi.testclient import TestClient
 
 import change_agent
@@ -33,7 +34,8 @@ def _init_repo(root: Path) -> None:
     _git(root, "commit", "-m", "init")
 
 
-def test_s1_codex_agent_autonomous_without_selecting_files(tmp_path, monkeypatch):
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_s1_codex_agent_autonomous_without_selecting_files(tmp_path, monkeypatch, exit_code):
     repo = tmp_path / "repo"
     _init_repo(repo)
     # Dirty working tree must remain untouched.
@@ -45,11 +47,14 @@ def test_s1_codex_agent_autonomous_without_selecting_files(tmp_path, monkeypatch
         ready=True, completed="未核验", checked_at="2026-12-14T00:00:00Z", reason="",
     ))
 
-    captured = {}
+    real_run = subprocess.run
+    calls = []
 
-    def fake_execute_agent(root, head, goal, acceptance, focus_files=None, timeout=240):
-        captured["focus_files"] = focus_files
-        return json.dumps({
+    def fake_cli(cmd, **kwargs):
+        if cmd[0] != "fixture-codex":
+            return real_run(cmd, **kwargs)
+        calls.append((Path(cmd[cmd.index("-C") + 1]), kwargs["input"].decode()))
+        report = json.dumps({
             "summary": "自主探索发现 src/a.py 和 src/b.py",
             "references": [
                 {"path": "src/a.py", "line": 1, "reason": "入口函数"},
@@ -60,7 +65,11 @@ def test_s1_codex_agent_autonomous_without_selecting_files(tmp_path, monkeypatch
             "unknowns": [],
         }, ensure_ascii=False)
 
-    monkeypatch.setattr(codex_adapter, "execute_agent", fake_execute_agent)
+        Path(cmd[cmd.index("-o") + 1]).write_text(report, encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, exit_code, b"", b"private stderr")
+
+    monkeypatch.setattr(codex_adapter, "executable", lambda: "fixture-codex")
+    monkeypatch.setattr(subprocess, "run", fake_cli)
 
     app = create_app(tmp_path / "s1.db")
     with TestClient(app, base_url=BASE) as http:
@@ -86,17 +95,25 @@ def test_s1_codex_agent_autonomous_without_selecting_files(tmp_path, monkeypatch
         })
         assert launch.status_code == 202, launch.text
 
-        for _ in range(50):
+        for _ in range(200):
             detail = http.get(f"/api/workbench/tasks/{pdata['id']}", headers=headers).json()
             if detail["status"] != "running":
                 break
             time.sleep(0.05)
 
+        assert len(calls) == 1
+        worktree, prompt = calls[0]
+        assert worktree != repo and not worktree.exists()
+        assert "用户未指定具体文件" in prompt
+        assert (repo / "src" / "a.py").read_text(encoding="utf-8") == "DIRTY_LOCAL_EDIT\n"
+        if exit_code:
+            assert detail["status"] == "failed", detail
+            assert not detail["attempts"][0].get("report")
+            assert "private stderr" not in str(detail)
+            return
         assert detail["status"] == "completed", detail
-        assert captured["focus_files"] == []
         refs = detail["attempts"][0]["report"]["references"]
         assert {r["path"] for r in refs} == {"src/a.py", "src/b.py"}
-        assert (repo / "src" / "a.py").read_text(encoding="utf-8") == "DIRTY_LOCAL_EDIT\n"
 
 
 def test_s2_codex_agent_isolated_multifile_edit_and_deliver(tmp_path, monkeypatch):

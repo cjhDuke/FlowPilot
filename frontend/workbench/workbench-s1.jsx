@@ -395,7 +395,7 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
                       <h3>代码依据</h3>
                       <ul>
                         {a.report.references.map((r, i) => (
-                          <li key={i}><code>{r.path}:{r.line}</code> — {r.note}</li>
+                          <li key={i}><code>{r.path}:{r.line}</code> — {r.reason}</li>
                         ))}
                       </ul>
                     </>
@@ -404,6 +404,12 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
                   <ul>{a.report.plan?.map((x, i) => <li key={i}>{x}</li>)}</ul>
                   <h3>验收检查</h3>
                   <ul>{a.report.checks?.map((x, i) => <li key={i}>{x}</li>)}</ul>
+                  {a.report.unknowns?.length > 0 && (
+                    <>
+                      <h3>待核实事项</h3>
+                      <ul>{a.report.unknowns.map((x, i) => <li key={i}>{x}</li>)}</ul>
+                    </>
+                  )}
                 </>
               )}
             </section>

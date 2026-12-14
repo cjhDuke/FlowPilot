@@ -142,9 +142,10 @@ def execute_agent(root, head, goal, acceptance, focus_files=None, timeout=240):
             except subprocess.TimeoutExpired:
                 raise TimeoutError("Codex Agent 分析超时")
 
+            if res.returncode != 0:
+                raise RuntimeError(f"Codex 分析执行失败，退出码 {res.returncode}。")
             if not out_path.is_file():
-                err_msg = res.stderr.decode(errors="replace").strip() if res.stderr else "未知错误"
-                raise RuntimeError(f"Codex 执行未输出结果: {err_msg}")
+                raise RuntimeError("Codex 执行未输出结果。")
 
             content = out_path.read_text(encoding="utf-8").strip()
             if not content:
