@@ -54,15 +54,16 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     },[])
     const nav={value:String(page),onValueChange:v=>go(Number(v)),'aria-label':'主导航'}
     const brand=btn(null,()=>go(0),{className:'fp-brand',icon:logo,title:'FlowPilot','aria-label':'FlowPilot',tint:'#4176e6'})
+    const backToWorkbench = btn(mobile?null:'项目工作台',()=>window.location.href='/workbench/',{icon:icon('flow'),size:'md',className:'fp-workbench',title:'返回项目任务工作台','aria-label':'返回项目任务工作台'})
     const key=btn(mobile?null:'模型与密钥',openKey,{icon:icon('key'),size:'md',className:'fp-key',
       title:'模型与密钥','aria-label':'模型与密钥',tint:hasKey?'#245bcc':undefined})
-    if(mobile) return h('header',{className:'mobile-nav'},brand,h(TabBar,{...nav,items:pages}),key)
+    if(mobile) return h('header',{className:'mobile-nav'},brand,h(TabBar,{...nav,items:pages}),backToWorkbench,key)
     return h(Sidebar,{...nav,collapsible:'none',className:'main-nav'},
       h(SidebarHeader,null,h('div',{className:'product'},brand,h('span',null,'FlowPilot'))),
       h(SidebarContent,null,h(SidebarGroup,null,h(SidebarGroupContent,null,
         h(SidebarMenu,null,...pages.map(item=>h(SidebarMenuItem,{key:item.value},
           h(SidebarMenuButton,{value:item.value},item.icon,h('span',null,item.label)))))))),
-      h(SidebarFooter,null,key))
+      h(SidebarFooter,null,h('div',{style:{display:'flex',gap:'8px',alignItems:'center'}},backToWorkbench,key)))
   }
 
   return function Shell(props) {

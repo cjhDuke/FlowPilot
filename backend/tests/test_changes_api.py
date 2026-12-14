@@ -111,12 +111,30 @@ def test_features_and_authorization(sample, monkeypatch):
         git(root, "branch", plan["target"])
         decide(c, t, "attempts", 409)
         assert c.delete(API + "/repositories/" + plan["repository_id"]).status_code == 409
-    monkeypatch.delenv("FLOWPILOT_CHANGES")
+    monkeypatch.setenv("FLOWPILOT_CHANGES", "0")
     with client(db) as c:
         assert not c.get(API + "/changes").json()["enabled"]
         decide(c, t, "attempts", 403)
         c.headers.pop("X-Workbench-Token")
         assert c.get(API + "/changes").status_code == 403
+
+    monkeypatch.delenv("FLOWPILOT_CHANGES", raising=False)
+    with client(db) as c:
+        assert c.get(API + "/changes").json()["enabled"]
+        # Test optional acceptance and target default generation
+        min_plan = {
+            "repository_id": plan["repository_id"],
+            "goal": "Minimal goal",
+            "ops": plan["ops"],
+        }
+        resp = c.post(API + "/changes/preview", json=min_plan, headers=c.headers)
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data["target"].startswith("flowpilot/change-")
+        assert data["acceptance"] == "确认差异符合目标，且不破坏现有功能"
+        data = resp.json()
+        assert data["acceptance"] == "确认差异符合目标，且不破坏现有功能"
+        assert data["target"].startswith("flowpilot/change-")
 
 
 @pytest.mark.parametrize("cancel", [True, False])

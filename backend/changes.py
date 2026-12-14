@@ -45,8 +45,8 @@ class Selection(BaseModel, extra="forbid"):
 class Plan(BaseModel, extra="forbid"):
     repository_id: str
     goal: str = Field(min_length=1, max_length=2000, pattern=r"\S")
-    acceptance: str = Field(min_length=1, max_length=2000, pattern=r"\S")
-    target: str = Field(min_length=1, max_length=160)
+    acceptance: str = Field(default="", max_length=2000)
+    target: str = Field(default="", max_length=160)
     executor: Literal["offline", "aliyun"] = "offline"
     selection: Selection | None = None
     ops: list[Edit] = Field(default_factory=list, max_length=40)
@@ -156,7 +156,7 @@ def recover(conn, database, lease):
 
 
 def register(router, connect, database, lease, workers):
-    enabled = os.environ.get("FLOWPILOT_CHANGES") == "1"
+    enabled = os.environ.get("FLOWPILOT_CHANGES", "1") != "0"
     with connect() as conn:
         conn.executescript(SCHEMA)
         conn.execute("BEGIN IMMEDIATE")
@@ -179,6 +179,10 @@ def register(router, connect, database, lease, workers):
     @router.post("/changes/preview")
     def preview(plan: Plan):
         require_enabled()
+        if not plan.acceptance.strip():
+            plan.acceptance = "确认差异符合目标，且不破坏现有功能"
+        if not plan.target.strip():
+            plan.target = f"flowpilot/change-{uuid4().hex[:8]}"
         with connect() as conn:
             root = root_for(conn, plan.repository_id)
         t = plan.model_dump(exclude_none=True)

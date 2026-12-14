@@ -84,6 +84,12 @@ def test_origin_token_and_rollback(setup, monkeypatch):
 
 def test_approval_and_version_change(setup):
     c, db, draft, repo, caps, calls = setup
+    draft_no_acc = {**draft}
+    draft_no_acc.pop("acceptance", None)
+    res_prev = c.post("tasks/preview", json=draft_no_acc)
+    assert res_prev.status_code == 200
+    assert "指出相关代码位置与依据，给出清晰的实施与验收步骤" in res_prev.json()["prompt"]
+
     path, data = prepare(c, draft)
     for flag in ("confirmed", "allow_external"):
         assert c.post(path + "/attempts", json={**data, flag: False}).status_code == 403

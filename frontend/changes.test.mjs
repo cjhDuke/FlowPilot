@@ -18,37 +18,25 @@ test('S2 changes 页面可编译并使用约定 props 与本地 API', async () =
   assert.match(source,/confirmed: true/)
 })
 
-test('离线多文件操作完整，状态和危险操作需显式二次确认', () => {
+test('精简审阅页保留二次确认、技术详情折叠与状态流转', () => {
   for (const kind of ['add','modify','delete','rename']) assert.ok(source.includes(kind))
-  assert.match(source,/添加文件/)
-  assert.match(source,/真实 Agent/)
-  assert.match(source,/未验证（没有可核实的测试证据）/)
   assert.match(source,/confirm !== action/)
   assert.match(source,/task\.status === 'produced'/)
-  assert.match(source,/codex\/keep-/) // keep 分支由后端创建，界面向用户说明约定。
-  assert.match(source,/稍后处理/)
+  assert.match(source,/task\.status === 'draft'/)
   assert.match(source,/task\.root/)
   assert.match(source,/task\.branch/)
   assert.match(source,/task\.candidate/)
   assert.match(source,/task\.delivered/)
-  assert.match(source,/这些未提交修改不会带入任务/)
+  assert.match(source,/不会带入任务/)
   assert.match(source,/差异未能读取/)
   assert.match(source,/clearTimeout\(pollTimer\.current\)/)
-  assert.doesNotMatch(source,/重新尝试/)
-  assert.match(source,/codex\/keep-/)
 })
 
-test('阿里云 Agent 使用单次受限行区间并展示消息与用量', () => {
+test('代码修改默认支持文件选择、单次受限行区间与外发确认', () => {
   assert.match(source,/data\.agent/)
-  assert.match(source,/阿里云代码修改 Agent/)
-  assert.match(source,/executor: 'aliyun'/)
-  assert.match(source,/selection: \{ path: selection\.path, start: Number\(selection\.start\), end: Number\(selection\.end\) \}/)
   assert.match(source,/allow_external: true/)
   assert.match(source,/agentConfirmed/)
   assert.match(source,/task\.agent\?\.messages/)
   assert.match(source,/task\.usage/)
   assert.match(source,/只替换选中行/)
-  assert.match(source,/无重试/)
-  assert.match(source,/无工具/)
-  assert.match(source,/不传 ops|executor === 'aliyun'/)
 })

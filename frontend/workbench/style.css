@@ -1,4 +1,13 @@
 @font-face { font-family:Inter; src:url('/fonts/InterVariable.woff2') format('woff2'); font-weight:100 900 }
+.repo-bar { display:flex; flex-direction:column; gap:8px; width:100%; margin-bottom:8px }
+.repo-summary-line { display:flex; align-items:center; gap:12px; flex-wrap:wrap }
+.repo-empty-card { padding:16px; background:rgba(255,255,255,0.7); border-radius:12px; border:1px solid var(--line) }
+.status-pill { font-size:12px; padding:3px 10px; border-radius:20px; background:#edf2fa; color:#335; font-weight:500 }
+.status-pill.ready { background:#e2fcf0; color:#0b6b3a }
+.tech-details { margin:8px 0; padding:8px 12px; border:1px solid var(--line); border-radius:10px; background:rgba(255,255,255,0.4); font-size:13px }
+.tech-details summary { cursor:pointer; font-weight:500; color:var(--muted) }
+.mode-tabs { display:flex; gap:8px }
+.file-search { padding:6px 10px; border:1px solid #718ab866; border-radius:8px; background:#fff; font:inherit; width:100% }
 .fp-preview {
   --navy:#152443; --blue:#4176e6; --muted:#546177; --line:#718ab832;
   --lg-fill:#4176e6; --lg-foreground:#172946; --lg-glass:#ffffff56;
@@ -98,32 +107,3 @@ p { margin:5px 0 }
 .diff>* { display:block; padding:6px 14px; overflow-wrap:anywhere }
 code { font-family:Consolas,monospace; color:#94383e; background:#ffefef }
 code+code { color:#08614d; background:#e5f8ed }
-.test { font-size:15px; padding:4px 0 }
-.test .icon { width:18px }
-aside { margin-top:22px; border-top:1px solid var(--line); padding-top:18px }
-aside button { white-space:nowrap; font-size:15px }
-@media(max-width:640px) {
-  header { gap:7px; padding:12px 4% }
-  .brand { font-size:18px; gap:4px }
-  .brand svg { width:26px }
-  .demo,.status { font-size:12px; padding:3px 7px }
-  .fp-preview header a { font-size:13px; gap:3px; padding:0 11px }
-  .plane { width:40%; top:25px }
-  form, article { padding:16px }
-  .actions { font-size:12px }
-  .fp-preview .list { padding:0 12px }
-  .fp-preview .row { font-size:14px; gap:8px; padding:12px 2px }
-  .row .icon { width:18px }
-  aside { align-items:stretch; flex-direction:column }
-  .choices { justify-content:flex-end; flex-wrap:wrap; gap:10px }
-  article h1 { font-size:22px }
-  footer { font-size:12px }
-}
-.fp-preview .fp-s1 { overflow-wrap:anywhere }
-.fp-preview .fp-s1 .file-list { max-height:280px; overflow:auto; padding:0 12px }
-.fp-preview .fp-s1 .project { flex-wrap:wrap }
-.fp-preview .fp-s1 textarea:focus-visible { outline:2px solid var(--blue) }
-.fp-preview .fp-s1 .intro { padding-top:0 }
-.fp-preview .fp-s1 [role=alert]:not(:empty) { color:#8e3027 }
-.fp-preview .fp-s1 .file-option input[aria-label^="行号 "] { flex:1; min-width:180px; margin:4px 0 4px auto; font-size:13px }
-.fp-preview .fp-s1 .aliyun-warning { padding:12px 14px; border-left:4px solid #a34810; background:#fff0df; color:#6d3510; font-weight:600 }

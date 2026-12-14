@@ -163,8 +163,11 @@ function App() {
     if (status === '已接受' && current.status !== '待验收') return
     setTasks(tasks.map(t => t === current ? {...t,status} : t))
   }
-  if (hash === '#local' || hash.startsWith('#wt:')) return <Workbench initialTaskId={hash.startsWith('#wt:') ? decodeURIComponent(hash.slice(4)) : ''} onHome={goHome}/>
-  return current ? <Detail key={current.id} task={current} decide={decide}/> : <Home tasks={tasks} create={create}/>
+  if (hash === '#demo') {
+    return current ? <Detail key={current.id} task={current} decide={decide}/> : <Home tasks={tasks} create={create}/>
+  }
+  const wtId = hash.startsWith('#wt:') ? decodeURIComponent(hash.slice(4)) : ''
+  return <Workbench initialTaskId={wtId} onHome={() => { location.hash = '' }}/>
 }
 
 document.querySelector('.brand').onclick = goHome

@@ -45,7 +45,7 @@ class Binding(BaseModel, extra="forbid"):
 class Draft(BaseModel, extra="forbid"):
     repository_id: str
     goal: str = Field(min_length=1, max_length=2000, pattern=r"\S")
-    acceptance: str = Field(min_length=1, max_length=2000, pattern=r"\S")
+    acceptance: str = Field(default="", max_length=2000)
     files: list[str] = Field(min_length=1, max_length=40)
     tool: Literal["codex", "aliyun", "codex_aliyun"]
     ranges: dict[str, str] = Field(default_factory=dict, max_length=40)
@@ -227,6 +227,30 @@ def register(app, connect, database, lease, adapter=codex_adapter):
                 item.update(error=str(exc), files=[], changes=[], branch="", head="")
         return rows
 
+    @router.post("/repositories/pick")
+    def pick_repository():
+        import platform
+        if platform.system() == "Windows":
+            try:
+                ps_script = (
+                    "Add-Type -AssemblyName System.Windows.Forms; "
+                    "$f = New-Object System.Windows.Forms.FolderBrowserDialog; "
+                    "$f.Description = '选择本地 Git 仓库文件夹'; "
+                    "$owner = New-Object System.Windows.Forms.Form; "
+                    "$owner.TopMost = $true; "
+                    "$res = $f.ShowDialog($owner); "
+                    "if ($res -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $f.SelectedPath }"
+                )
+                res = subprocess.run(
+                    ["powershell", "-NoProfile", "-Command", ps_script],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    timeout=120, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                return {"path": res.stdout.strip()}
+            except Exception:
+                pass
+        return {"path": "", "error": "请手动输入仓库路径"}
+
     @router.post("/repositories")
     def bind(data: Binding):
         repo = read(repositories.inspect_repo, data.path)
@@ -255,6 +279,8 @@ def register(app, connect, database, lease, adapter=codex_adapter):
 
     @router.post("/tasks/preview")
     def preview(data: Draft):
+        if not data.acceptance.strip():
+            data.acceptance = "指出相关代码位置与依据，给出清晰的实施与验收步骤"
         with connect() as conn:
             root = root_for(conn, data.repository_id)
         caps = capabilities_for(data.tool)
