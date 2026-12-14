@@ -12,11 +12,10 @@ from main import ROOT, app_factory
 
 
 def startup_path():
-    if os.environ.get("FLOWPILOT_PREVIEW") != "0":
+    if os.environ.get("FLOWPILOT_PREVIEW") == "1":
         preview = ROOT / "frontend" / "dist" / "workbench"
         if all((preview / name).is_file() for name in ("index.html", "app.js", "style.css")):
             return "/workbench/"
-        print("任务预览未构建，请运行 npm run build。已返回文档工作流。", file=sys.stderr)
     return "/"
 
 

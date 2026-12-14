@@ -19,7 +19,8 @@ const paths = {
   book:'M12 6Q7 3 2 5V20Q7 18 12 21Q17 18 22 20V5Q17 3 12 6V21',
   list:'M4 5h1m4 0h11M4 12h1m4 0h11M4 19h1m4 0h11',
   flow:'M3 3H10V10H3ZM14 14H21V21H14ZM10 6H18V14',
-  clock:'M3 12a9 9 0 1 0 0-.1M12 7V12L16 14'
+  clock:'M3 12a9 9 0 1 0 0-.1M12 7V12L16 14',
+  code:'M8 9l-3 3 3 3M16 9l3 3-3 3M14 6l-4 12'
 }
 
 // Use the desktop runtime's React instance and project operations.
@@ -41,7 +42,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
   const RunActions=createRunActions(React,glass)
   const {useGuide,Guide}=createGuide(React,glass,request,upload)
   const TrialDialog = createTrialDialog(React,glass,request)
-  const pages = ['新建任务','工作台','我的项目','对话历史'].map((label,i)=>({value:String(i),label,icon:icon(['new','flow','folder','clock'][i])}))
+  const pages = ['新建任务','工作台','我的项目','对话历史','代码工作台'].map((label,i)=>({value:String(i),label,icon:icon(['new','flow','folder','clock','code'][i])}))
   const logo = h('svg',{viewBox:'0 0 40 40',fill:'currentColor','aria-hidden':true},
     h('path',{d:'M4 35V15Q4 4 15 4H37L30 12H16Q12 12 12 16V27ZM16 16H31L24 24H16Z'}))
   const compact=matchMedia('(max-width:740px)')
@@ -54,16 +55,15 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     },[])
     const nav={value:String(page),onValueChange:v=>go(Number(v)),'aria-label':'主导航'}
     const brand=btn(null,()=>go(0),{className:'fp-brand',icon:logo,title:'FlowPilot','aria-label':'FlowPilot',tint:'#4176e6'})
-    const backToWorkbench = btn(mobile?null:'项目工作台',()=>window.location.href='/workbench/',{icon:icon('flow'),size:'md',className:'fp-workbench',title:'返回项目任务工作台','aria-label':'返回项目任务工作台'})
     const key=btn(mobile?null:'模型与密钥',openKey,{icon:icon('key'),size:'md',className:'fp-key',
       title:'模型与密钥','aria-label':'模型与密钥',tint:hasKey?'#245bcc':undefined})
-    if(mobile) return h('header',{className:'mobile-nav'},brand,h(TabBar,{...nav,items:pages}),backToWorkbench,key)
+    if(mobile) return h('header',{className:'mobile-nav'},brand,h(TabBar,{...nav,items:pages}),key)
     return h(Sidebar,{...nav,collapsible:'none',className:'main-nav'},
       h(SidebarHeader,null,h('div',{className:'product'},brand,h('span',null,'FlowPilot'))),
       h(SidebarContent,null,h(SidebarGroup,null,h(SidebarGroupContent,null,
         h(SidebarMenu,null,...pages.map(item=>h(SidebarMenuItem,{key:item.value},
           h(SidebarMenuButton,{value:item.value},item.icon,h('span',null,item.label)))))))),
-      h(SidebarFooter,null,h('div',{style:{display:'flex',gap:'8px',alignItems:'center'}},backToWorkbench,key)))
+      h(SidebarFooter,null,key))
   }
 
   return function Shell(props) {
@@ -94,6 +94,15 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     useEffect(()=>installPressMotion(sky.current.parentElement),[])
     const pageRef=useRef(page)
     pageRef.current=page
+    useEffect(()=>{
+      const onMsg = e => {
+        if (e.origin === window.location.origin && e.data?.type === 'fp-open-key') {
+          fail(''); resume.current = false; models.edit(profile)
+        }
+      }
+      window.addEventListener('message', onMsg)
+      return () => window.removeEventListener('message', onMsg)
+    },[profile])
     const guide=useGuide({isHome:()=>pageRef.current===0,file,mode,task,setTask,profile,refresh:nav.refresh,openProject:(id,results,draft)=>{
       setFile(null);setTask('');open(id,results,false,draft)
     }})
@@ -206,7 +215,8 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
       h(SidebarProvider,{shortcut:false,breakpoint:0},
         h(Navigation,{page,go,openKey:()=>{fail('');resume.current=false;models.edit(profile)},hasKey:!!profile.key}),
         h(SidebarInset,{className:'fp-inset'},
-      !desk && h('main',{key:page,className:'fp-home'+(chatting?' chat-screen':'')},
+      page===4 && h('iframe',{src:'/workbench/?embedded=1',className:'fp-code-frame',title:'代码工作台',allowTransparency:'true'}),
+      !desk && page!==4 && h('main',{key:page,className:'fp-home'+(chatting?' chat-screen':'')},
         page===0 && h(React.Fragment,null,
           chatting?h(Guide,{guide,tools:props.tools,mode,logo,newChat}):h('h1',null,'有什么可以帮你？'),
           (models.warning||guide.saveError)&&h('p',{role:'alert'},models.warning||guide.saveError),

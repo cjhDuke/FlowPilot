@@ -1,147 +1,76 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { createGlisse } from '/vendor/glisse.js'
 import * as runtime from 'react/jsx-runtime'
 import * as dom from 'react-dom'
+import { createGlisse } from '/vendor/glisse.js'
 import { createControls } from '/controls.js'
 import { Changes } from './changes.jsx'
 
 const glass = createGlisse(React, runtime, dom)
-const { Glass, Button } = glass
+const { Glass, Button, SegmentedControl } = glass
 const { Choice } = createControls(React, glass, dom.createPortal, () => null)
-const toolNames = { codex: '本机 Codex', codex_aliyun: '本机 Codex + 阿里云', aliyun: '阿里云模型' }
-const labels = {
-  draft: '草稿',
-  running: '分析中',
-  completed: '报告已生成',
-  failed: '失败',
-  interrupted: '已中断',
-}
+
 const API = '/api/workbench'
-
-function TransportCheck({ token }) {
-  const [busy, setBusy] = useState(false)
-  const [result, setResult] = useState(null)
-  const [error, setError] = useState('')
-  async function check() {
-    setBusy(true)
-    setResult(null)
-    setError('')
-    try {
-      const data = await call('/tools/codex/check', token, { method: 'POST' })
-      if (!data.environment_empty || !data.report_valid || data.ready !== false ||
-          !Array.isArray(data.audit?.tools) || data.isolated?.matched !== true ||
-          data.isolated.extra !== false || data.isolated.tools?.length !== 0)
-        throw Error('无法核实检测结果。')
-      setResult(data.audit)
-    } catch (e) {
-      setError(e.message)
-    } finally {
-      setBusy(false)
-    }
-  }
-  return (
-    <details className="tech-details">
-      <summary>Codex App Server 接入检测</summary>
-      <p>创建临时会话，用合成文本和本地模拟服务验证报告返回过程。不会提交项目内容。</p>
-      <Button disabled={!token || busy} onClick={check}>
-        检测接入
-      </Button>
-      <div role="status">
-        {busy && '正在核对会话环境和请求内容…'}
-        {error}
-        {result && (
-          <>
-            <p>模拟报告校验通过。离线过滤后只保留合成正文，工具数为 0。</p>
-            <details className="tech-details">
-              <summary>查看过滤前的请求（{result.tools.length} 个工具）</summary>
-              <p>{result.extra ? '包含附加内容。' : ''}{result.reason}</p>
-              {result.tools.length > 0 && <code>{result.tools.join(' · ')}</code>}
-            </details>
-          </>
-        )}
-      </div>
-    </details>
-  )
+const labels = {
+  draft: '草稿', running: '分析中', completed: '报告已生成',
+  failed: '失败', interrupted: '已中断',
 }
+const upIcon = (
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <path d="M12 20V4m-7 7 7-7 7 7" />
+  </svg>
+)
 
-function IsolationCheck({ token }) {
-  const [running, setRunning] = useState(false)
-  const [message, setMessage] = useState('')
-  async function check() {
-    setRunning(true)
-    setMessage('正在检查隔离环境…')
-    try {
-      const evidence = await call('/tools/isolation-test', token, { method: 'POST' })
-      if (evidence.approved !== false || !evidence.fresh_after_abort) throw Error('返回结果无效。')
-      setMessage('合成样本通过。输入只读，未选文件不可见，外网断开，进程已降权。')
-    } catch (e) {
-      setMessage(e.message)
-    } finally {
-      setRunning(false)
-    }
-  }
-  return (
-    <details className="tech-details">
-      <summary>离线隔离自检</summary>
-      <Button disabled={running || !token} onClick={check}>
-        运行隔离自检
-      </Button>
-      <p role="status">{message}</p>
-    </details>
-  )
+function shortName(root) {
+  if (!root) return ''
+  const parts = String(root).replace(/[\\/]+$/, '').split(/[\\/]/)
+  return parts[parts.length - 1] || root
 }
 
 async function call(path, token, options = {}) {
-  let response
-  try {
-    response = await fetch(API + path, {
-      ...options,
-      credentials: 'same-origin',
-      headers: {
-        ...(options.body ? { 'Content-Type': 'application/json' } : {}),
-        ...(token ? { 'X-Workbench-Token': token } : {}),
-        ...options.headers,
-      },
-    })
-  } catch {
-    throw Error('无法连接工作台服务，请确认 FlowPilot 正在运行。')
-  }
-  const body = await response.json().catch(() => ({}))
-  if (!response.ok)
-    throw Error(
-      (Array.isArray(body.detail) ? '请检查必填项和文件数量。' : body.detail) ||
-        `请求失败（${response.status}）`,
-    )
-  return body
+  const res = await fetch(API + path, {
+    ...options,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { 'X-Workbench-Token': token } : {}),
+      ...(options.headers || {}),
+    },
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.detail || `请求失败（${res.status}）`)
+  return data
 }
 
-export function Workbench({ initialTaskId = '', onHome }) {
-  const [token, setToken] = useState(''),
-    [repos, setRepos] = useState([]),
-    [repoId, setRepoId] = useState(''),
-    [path, setPath] = useState(''),
-    [tasks, setTasks] = useState([]),
-    [tool, setTool] = useState(null),
-    [aliyun, setAliyun] = useState(null),
-    [selectedTool, setSelectedTool] = useState('aliyun'),
-    [ranges, setRanges] = useState({}),
-    [task, setTask] = useState(null),
-    [preview, setPreview] = useState(null),
-    [mode, setMode] = useState('analyze'), // 'analyze' or 'changes'
-    [showBindForm, setShowBindForm] = useState(false),
-    [fileSearch, setFileSearch] = useState(''),
-    [prefill, setPrefill] = useState(null)
+export function Workbench({ initialTaskId, onHome, embedded = false }) {
+  const [token, setToken] = useState('')
+  const [repos, setRepos] = useState([])
+  const [repoId, setRepoId] = useState('')
+  const [path, setPath] = useState('')
+  const [showBind, setShowBind] = useState(false)
+  const [showRepoDetails, setShowRepoDetails] = useState(false)
+  const [tasks, setTasks] = useState([])
+  const [tool, setTool] = useState(null)
+  const [aliyun, setAliyun] = useState(null)
+  const [selectedTool, setSelectedTool] = useState('')
+  const [ranges, setRanges] = useState({})
+  const [task, setTask] = useState(null)
+  const [preview, setPreview] = useState(null)
 
-  const [goal, setGoal] = useState(''),
-    [files, setFiles] = useState([]),
-    [acceptance, setAcceptance] = useState(''),
-    [busy, setBusy] = useState(false),
-    [error, setError] = useState(''),
-    [started, setStarted] = useState(false),
-    [confirmed, setConfirmed] = useState(false),
-    [retryTaskId, setRetryTaskId] = useState(''),
-    [retrySnapshot, setRetrySnapshot] = useState(null)
+  const [mode, setMode] = useState('analyze')
+  const [prefill, setPrefill] = useState(null)
+  const [filePickerOpen, setFilePickerOpen] = useState(false)
+  const [fileSearch, setFileSearch] = useState('')
+  const [advancedOpen, setAdvancedOpen] = useState(false)
 
+  const [goal, setGoal] = useState('')
+  const [files, setFiles] = useState([])
+  const [acceptance, setAcceptance] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [started, setStarted] = useState(false)
+  const [confirmed, setConfirmed] = useState(false)
+  const [retryTaskId, setRetryTaskId] = useState('')
+  const [retrySnapshot, setRetrySnapshot] = useState(null)
+  const [diag, setDiag] = useState(null)
   const expectedTaskNavigation = useRef(null)
 
   async function load(t) {
@@ -155,8 +84,13 @@ export function Workbench({ initialTaskId = '', onHome }) {
     setTasks(ts)
     setTool(toolInfo)
     setAliyun(aliyunInfo)
-    setSelectedTool(current => current || (aliyunInfo.ready ? 'aliyun' : toolInfo.ready ? 'codex' : 'aliyun'))
+    setSelectedTool((current) =>
+      current || (toolInfo.ready || !aliyunInfo.ready
+        ? 'codex'
+        : toolInfo.launch === '可启动' ? 'codex_aliyun' : 'aliyun')
+    )
     setRepoId((current) => (r.some((item) => String(item.id) === String(current)) ? current : r[0]?.id || ''))
+    if (!r.length) setShowBind(true)
   }
 
   useEffect(() => {
@@ -172,16 +106,7 @@ export function Workbench({ initialTaskId = '', onHome }) {
         if (active) setError(e.message)
       }
     })()
-    return () => {
-      active = false
-    }
-  }, [])
-
-  useEffect(() => {
-    const tag = document.querySelector('.demo'),
-      footer = document.querySelector('footer')
-    if (tag) tag.textContent = '开发工作台'
-    if (footer) footer.textContent = '本地优先 · 仅发送你确认的内容，不改动原仓库未提交代码。'
+    return () => { active = false }
   }, [])
 
   useEffect(() => {
@@ -193,14 +118,12 @@ export function Workbench({ initialTaskId = '', onHome }) {
     }
     if (!initialTaskId) {
       setTask(null)
-      if (token)
-        call('/tasks', token)
-          .then(setTasks)
-          .catch((e) => setError(e.message))
+      if (token) call('/tasks', token).then(setTasks).catch((e) => setError(e.message))
+      return
     }
-    if (!token || !initialTaskId) return
-    let active = true,
-      timer
+    if (!token) return
+    let active = true
+    let timer
     async function fetchTask() {
       try {
         const item = await call('/tasks/' + encodeURIComponent(initialTaskId), token)
@@ -220,14 +143,30 @@ export function Workbench({ initialTaskId = '', onHome }) {
 
   const selected = repos.find((r) => String(r.id) === String(repoId))
   const usesApi = selectedTool === 'aliyun' || selectedTool === 'codex_aliyun'
-  const bridgeBlocked = selectedTool === 'codex_aliyun' && tool?.launch !== '可启动'
+  const toolItems = [
+    { value: 'codex', label: `Codex · 订阅${tool?.ready ? '' : '（未就绪）'}` },
+    { value: 'codex_aliyun', label: `Codex + 阿里云${aliyun?.model ? ' · ' + aliyun.model : ''}` },
+    { value: 'aliyun', label: `阿里云${aliyun?.model ? ' · ' + aliyun.model : '模型'}` },
+  ]
+  const currentToolReady =
+    selectedTool === 'codex' ? !!tool?.ready
+      : selectedTool === 'codex_aliyun' ? (tool?.launch === '可启动' && !!aliyun?.ready)
+        : !!aliyun?.ready
+
+  function openModelSettings() {
+    if (embedded && window.parent && window.parent !== window) {
+      window.parent.postMessage({ type: 'fp-open-key' }, window.location.origin)
+    } else {
+      window.location.href = '/'
+    }
+  }
 
   async function pickFolder() {
+    setError('')
     try {
       const res = await call('/repositories/pick', token, { method: 'POST' })
-      if (res && res.path) {
-        setPath(res.path)
-      }
+      if (res?.path) setPath(res.path)
+      else if (res?.error) setError(res.error)
     } catch (e) {
       setError(e.message || '选择文件夹失败')
     }
@@ -246,7 +185,7 @@ export function Workbench({ initialTaskId = '', onHome }) {
       setRanges({})
       setRetryTaskId('')
       setPath('')
-      setShowBindForm(false)
+      setShowBind(false)
     } catch (e) {
       setError(e.message)
     } finally {
@@ -256,13 +195,26 @@ export function Workbench({ initialTaskId = '', onHome }) {
 
   async function unbind(id) {
     setBusy(true)
+    setError('')
     try {
       await call('/repositories/' + encodeURIComponent(id), token, { method: 'DELETE' })
-      setRepos(await call('/repositories', token))
-      setRepoId('')
+      await load(token)
       setFiles([])
       setRanges({})
       setRetryTaskId('')
+      setShowRepoDetails(false)
+    } catch (e) {
+      setError(e.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function runDiag() {
+    setBusy(true)
+    setError('')
+    try {
+      setDiag(await call('/tools/codex/check', token, { method: 'POST' }))
     } catch (e) {
       setError(e.message)
     } finally {
@@ -271,6 +223,12 @@ export function Workbench({ initialTaskId = '', onHome }) {
   }
 
   async function makePreview(taskId = retryTaskId) {
+    if (!selected || !goal.trim() || !files.length) {
+      if (!selected) setError('请先绑定本地 Git 仓库')
+      else if (!files.length) { setFilePickerOpen(true); setError('请至少选择一个要分析的文件') }
+      else setError('请先输入分析目标')
+      return
+    }
     setBusy(true)
     setError('')
     try {
@@ -278,17 +236,16 @@ export function Workbench({ initialTaskId = '', onHome }) {
         repository_id: repoId,
         goal,
         files,
-        acceptance: acceptance.trim() || '自动补全验收：请详细分析所选文件并回答目标问题。',
+        acceptance: acceptance.trim(),
         tool: selectedTool,
         ranges: Object.fromEntries(
           files
             .filter((f) => usesApi && (ranges[f] || '').trim())
-            .map((f) => [f, ranges[f].trim()]),
+            .map((f) => [f, ranges[f].trim()])
         ),
       }
       const sameAsRetry =
-        taskId && retrySnapshot &&
-        JSON.stringify(request) === JSON.stringify(retrySnapshot)
+        taskId && retrySnapshot && JSON.stringify(request) === JSON.stringify(retrySnapshot)
       const p = await call('/tasks/preview', token, {
         method: 'POST',
         body: JSON.stringify({ ...request, ...(sameAsRetry ? { task_id: taskId } : {}) }),
@@ -297,6 +254,7 @@ export function Workbench({ initialTaskId = '', onHome }) {
       setRetrySnapshot(null)
       setPreview({ ...p, request_id: crypto.randomUUID(), tool: p.tool ?? selectedTool })
       setConfirmed(false)
+      setFilePickerOpen(false)
       const t = await call('/tasks/' + encodeURIComponent(p.id), token)
       setTask(t)
       expectedTaskNavigation.current = p.id
@@ -337,161 +295,94 @@ export function Workbench({ initialTaskId = '', onHome }) {
   const activeTask =
     (task && String(task.id) === String(initialTaskId) ? task : null) ||
     tasks.find((t) => String(t.id) === String(initialTaskId))
+  const filteredFiles = (selected?.files || []).filter((f) =>
+    f.toLowerCase().includes(fileSearch.toLowerCase())
+  )
+  const repoTasks = tasks.filter((t) => !selected || String(t.repository_id) === String(selected.id))
 
-  const filteredFiles = (selected?.files || []).filter(f => f.toLowerCase().includes(fileSearch.toLowerCase()))
-
-  return (
-    <div className="fp-home fp-s1 fp-workbench-root">
-      <header className="fp-wb-topbar">
-        <div className="repo-bar">
-          {selected ? (
-            <div className="repo-summary-line">
-              <span className="label">当前仓库：</span>
-              <div className="repo-choice-wrap" style={{ display: 'inline-block', minWidth: 200 }}>
-                <Choice
-                  aria-label="当前仓库"
-                  placeholder="选择仓库"
-                  items={repos.map((r) => ({ value: String(r.id), label: r.root }))}
-                  value={String(repoId)}
-                  onValueChange={(value) => {
-                    setPreview(null)
-                    setConfirmed(false)
-                    setRepoId(value)
-                    setFiles([])
-                    setRanges({})
-                  }}
-                />
-              </div>
-              <Button onClick={() => setShowBindForm(!showBindForm)} size="sm">＋ 添加项目</Button>
-            </div>
-          ) : (
-            <div className="repo-empty-card">
-              <p>尚未绑定本地 Git 仓库，请添加项目开始工作：</p>
-              <Button onClick={pickFolder} variant="filled" size="sm">选择文件夹</Button>
-              <form onSubmit={bind} style={{ marginTop: '8px', display: 'flex', gap: '8px' }}>
-                <input
-                  aria-label="仓库路径"
-                  value={path}
-                  onChange={(e) => setPath(e.target.value)}
-                  placeholder="或手动输入本机 Git 仓库路径"
-                  style={{ flex: 1, padding: '6px 10px' }}
-                />
-                <Button type="submit" disabled={!token || busy || !path.trim()} size="sm">确认绑定</Button>
-              </form>
-            </div>
-          )}
-
-          {showBindForm && selected && (
-            <div className="bind-dropdown-form" style={{ marginTop: '10px', padding: '10px', background: 'rgba(255,255,255,0.6)', borderRadius: '8px' }}>
-              <div style={{ display: 'flex', gap: '8px', marginBottom: '8px' }}>
-                <Button onClick={pickFolder} size="sm">选择文件夹</Button>
-                <input
-                  aria-label="仓库路径"
-                  value={path}
-                  onChange={(e) => setPath(e.target.value)}
-                  placeholder="输入本机 Git 仓库路径"
-                  style={{ flex: 1, padding: '4px 8px' }}
-                />
-                <Button type="submit" disabled={!token || busy || !path.trim()} onClick={bind} size="sm">绑定</Button>
-              </div>
-            </div>
-          )}
-        </div>
-
-        {selected && (
-          <div className="status-capsule-row" style={{ display: 'flex', alignItems: 'center', gap: '12px', margin: '8px 0', flexWrap: 'wrap' }}>
-            <span className="status-pill">分支：{selected.branch || 'HEAD'}</span>
-            <span className="status-pill">未提交改动：{selected.changes?.length || 0}</span>
-            <span className="status-pill ready">● {tool?.ready || aliyun?.ready ? 'Codex/阿里云就绪' : '本地离线就绪'}</span>
-
-            <details className="tech-details" style={{ marginLeft: 'auto' }}>
-              <summary>仓库详情</summary>
-              <div style={{ padding: '8px 0', fontSize: '13px' }}>
-                <p><b>根目录</b>：{selected.root}</p>
-                <p><b>HEAD 哈希</b>：{selected.head || '未知'}</p>
-                <p><b>具体变更</b>：{selected.changes?.join('、') || '无'}</p>
-                {selected.error && <p role="alert">{selected.error}</p>}
-                <Button onClick={() => unbind(selected.id)} size="sm" style={{ marginTop: '4px' }}>解除绑定</Button>
-              </div>
-            </details>
+  if (activeTask) {
+    return (
+      <div className="fp-home fp-s1">
+        <div className="fp-sheet-card">
+          <div className="fp-sheet-head">
+            <Button
+              size="md"
+              onClick={() => {
+                setRetryTaskId('')
+                setPreview(null)
+                location.hash = 'local'
+              }}
+            >
+              ‹ 返回代码工作台
+            </Button>
+            <span className="status">{labels[activeTask.status] || activeTask.status}</span>
           </div>
-        )}
 
-        <div className="mode-tabs" style={{ display: 'flex', gap: '8px', margin: '12px 0', borderBottom: '1px solid rgba(0,0,0,0.1)', paddingBottom: '8px' }}>
-          <Button
-            variant={mode === 'analyze' ? 'filled' : 'ghost'}
-            onClick={() => { setMode('analyze'); if (initialTaskId) { location.hash = 'local'; } }}
-          >
-            分析与规划
-          </Button>
-          <Button
-            variant={mode === 'changes' ? 'filled' : 'ghost'}
-            onClick={() => setMode('changes')}
-          >
-            隔离改代码
-          </Button>
-        </div>
-      </header>
-
-      {mode === 'changes' ? (
-        <Changes token={token} repoId={repoId} call={call} files={selected?.files || []} prefill={prefill} />
-      ) : activeTask ? (
-        <article className="fp-report-card">
-          <Button
-            className="back"
-            onClick={() => {
-              setRetryTaskId('')
-              location.hash = 'local'
-            }}
-          >
-            ‹ 返回分析与规划
-          </Button>
-          <div className="project">
-            任务 #{activeTask.id} <span className="status">{labels[activeTask.status]}</span>
-          </div>
-          <h1>{activeTask.goal}</h1>
-          <p>仓库：{activeTask.root}　HEAD：{activeTask.head}</p>
-          <p>文件：{activeTask.files?.join('、')}</p>
-          <p>验收要求：{activeTask.acceptance}</p>
+          <h2>{activeTask.goal}</h2>
+          <details className="tech-details">
+            <summary>任务范围（{activeTask.files?.length || 0} 个文件）</summary>
+            <div className="tech-details-body">
+              <span>仓库：{activeTask.root}</span>
+              <span>HEAD：{activeTask.head}</span>
+              <span>文件：{activeTask.files?.join('、')}</span>
+              <span>验收标准：{activeTask.acceptance}</span>
+            </div>
+          </details>
 
           {preview?.id === activeTask.id && (
-            <section className="preview-card" style={{ background: 'rgba(255,255,255,0.7)', padding: '16px', borderRadius: '12px', margin: '16px 0' }}>
-              <h2>预览并确认外发内容</h2>
-              <p>拟发送给 {toolNames[preview.tool]} ({preview.size} 字节)。</p>
-              <pre className="prompt-raw" style={{ maxHeight: '200px', overflow: 'auto', background: '#f4f6f8', padding: '8px', borderRadius: '6px' }}>{preview.prompt}</pre>
-              <label style={{ display: 'flex', alignItems: 'center', gap: '8px', margin: '12px 0' }}>
-                <input type="checkbox" disabled={!preview.ready} checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />
-                我已核对内容，允许外发并开始分析
+            <section className="fp-sheet-card" style={{ marginTop: 4, background: '#f7faff' }}>
+              <h3>确认本次发送范围</h3>
+              <p>{preview.destination || '本机受控只读分析'} · 共 {preview.size} 字节</p>
+              {!preview.ready && <p role="alert" className="fp-error">{preview.reason || '当前工具不可用'}</p>}
+              <details className="tech-details">
+                <summary>查看完整发送正文</summary>
+                <pre className="prompt-raw">{preview.prompt}</pre>
+              </details>
+              <label className="confirm-check">
+                <input
+                  type="checkbox"
+                  disabled={!preview.ready}
+                  checked={confirmed}
+                  onChange={(e) => setConfirmed(e.target.checked)}
+                />
+                我已核对发送范围，确认开始分析
               </label>
-              <Button variant="filled" disabled={!confirmed || !preview.ready || busy} onClick={send}>
-                确认并开始分析
-              </Button>
-              <p role="alert">{error}</p>
+              <div className="sheet-actions">
+                <Button variant="filled" disabled={!confirmed || !preview.ready || busy} onClick={send}>
+                  确认并开始分析
+                </Button>
+              </div>
+              {error && <p role="alert" className="fp-error">{error}</p>}
             </section>
           )}
 
           {activeTask.attempts?.map((a) => (
-            <section key={a.id} className="attempt-report" style={{ marginTop: '20px' }}>
-              <h2>尝试 #{a.number} — {labels[a.status] || a.status}</h2>
+            <section key={a.id} style={{ borderTop: '1px solid var(--line)', paddingTop: 14 }}>
+              <div className="fp-sheet-head">
+                <h3>第 #{a.number} 次分析 · {labels[a.status] || a.status}</h3>
+                {a.report && (
+                  <Button
+                    variant="filled"
+                    size="md"
+                    onClick={() => {
+                      setPrefill({
+                        goal: a.report.summary || activeTask.goal,
+                        file: a.report.references?.[0]?.path || activeTask.files?.[0] || '',
+                      })
+                      setMode('changes')
+                      setTask(null)
+                      location.hash = 'local'
+                    }}
+                  >
+                    按此分析去修改代码 ›
+                  </Button>
+                )}
+              </div>
+              {a.error && <p role="alert" className="fp-error">{a.error}</p>}
+              {a.usage?.total_tokens != null && <p style={{ fontSize: 12, color: 'var(--muted)' }}>用量：{a.usage.total_tokens} tokens</p>}
               {a.report && (
                 <>
-                  <div style={{ margin: '12px 0', display: 'flex', justifyContent: 'flex-end' }}>
-                    <Button
-                      variant="filled"
-                      onClick={() => {
-                        setPrefill({
-                          goal: a.report.summary || activeTask.goal,
-                          file: a.report.references?.[0]?.path || activeTask.files?.[0] || '',
-                        })
-                        setMode('changes')
-                        setTask(null)
-                        location.hash = 'local'
-                      }}
-                    >
-                      按此分析去修改代码 ›
-                    </Button>
-                  </div>
-                  <h3>{a.report.summary}</h3>
+                  <p style={{ marginTop: 8, fontWeight: 500 }}>{a.report.summary}</p>
                   {a.report.references?.length > 0 && (
                     <>
                       <h3>代码依据</h3>
@@ -502,9 +393,9 @@ export function Workbench({ initialTaskId = '', onHome }) {
                       </ul>
                     </>
                   )}
-                  <h3>计划</h3>
+                  <h3>实施计划</h3>
                   <ul>{a.report.plan?.map((x, i) => <li key={i}>{x}</li>)}</ul>
-                  <h3>检查</h3>
+                  <h3>验收检查</h3>
                   <ul>{a.report.checks?.map((x, i) => <li key={i}>{x}</li>)}</ul>
                 </>
               )}
@@ -512,7 +403,7 @@ export function Workbench({ initialTaskId = '', onHome }) {
           ))}
 
           {preview?.id !== activeTask.id && (
-            <div style={{ marginTop: '20px' }}>
+            <div className="sheet-actions" style={{ marginTop: 6 }}>
               <Button
                 disabled={busy || activeTask.status === 'running'}
                 onClick={() => {
@@ -522,7 +413,7 @@ export function Workbench({ initialTaskId = '', onHome }) {
                     goal: activeTask.goal,
                     files: activeTask.files || [],
                     acceptance: activeTask.acceptance || '',
-                    tool: activeTask.tool || 'aliyun',
+                    tool: activeTask.tool || 'codex',
                     ranges: activeTask.ranges || {},
                   })
                   setTask(null)
@@ -531,7 +422,7 @@ export function Workbench({ initialTaskId = '', onHome }) {
                   setAcceptance(activeTask.acceptance || '')
                   setFiles(activeTask.files || [])
                   setRanges(activeTask.ranges || {})
-                  setSelectedTool(activeTask.tool || 'aliyun')
+                  setSelectedTool(activeTask.tool || 'codex')
                   setPreview(null)
                   setConfirmed(false)
                   location.hash = 'local'
@@ -541,116 +432,273 @@ export function Workbench({ initialTaskId = '', onHome }) {
               </Button>
             </div>
           )}
-        </article>
-      ) : (
-        <div className="analyze-form-container">
-          <form className="fp-prompt fp-analyze-prompt" onSubmit={(e) => { e.preventDefault(); if (selected && goal.trim() && files.length > 0) makePreview() }}>
-            <Glass className="prompt-surface" aria-hidden="true" />
+        </div>
+      </div>
+    )
+  }
+
+  return (
+    <div className="fp-home fp-s1">
+      <div className="fp-wb-head">
+        <h1>代码工作台</h1>
+        {selected && (
+          <div className="fp-wb-sub">
+            <span>分支 {selected.branch || 'HEAD'}</span>
+            <span>·</span>
+            <span>未提交 {selected.changes?.length || 0} 项</span>
+            <span>·</span>
+            <span className={'fp-dot' + (currentToolReady ? '' : ' off')}>
+              {currentToolReady ? '工具已就绪' : '需检查工具/密钥'}
+            </span>
+            <button type="button" className="fp-link-btn" onClick={() => setShowRepoDetails(!showRepoDetails)}>
+              {showRepoDetails ? '收起详情' : '仓库详情'}
+            </button>
+          </div>
+        )}
+        {showRepoDetails && selected && (
+          <div className="tech-details-body" style={{ textAlign: 'left', marginTop: 10 }}>
+            <span>根目录：{selected.root}</span>
+            <span>HEAD：{selected.head || '未知'}</span>
+            <span>变更：{selected.changes?.join('、') || '无'}</span>
+            {selected.error && <span className="fp-error">{selected.error}</span>}
+            <div style={{ marginTop: 6 }}>
+              <Button size="sm" onClick={() => unbind(selected.id)} disabled={busy}>解除绑定</Button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Main Liquid Glass Card — 1:1 aesthetic with original FlowPilot Home */}
+      <div className="fp-prompt fp-code-card">
+        <Glass className="prompt-surface" aria-hidden="true" />
+
+        <div className="card-head">
+          <SegmentedControl
+            className="task-modes"
+            aria-label="工作模式"
+            size="md"
+            items={[
+              { value: 'analyze', label: '分析规划' },
+              { value: 'changes', label: '隔离修改' },
+            ]}
+            value={mode}
+            onValueChange={setMode}
+          />
+          <div className="repo-switcher">
+            {repos.length > 0 && (
+              <Choice
+                aria-label="当前仓库"
+                placeholder="选择仓库"
+                items={repos.map((r) => ({ value: String(r.id), label: shortName(r.root) }))}
+                value={String(repoId)}
+                onValueChange={(value) => {
+                  setPreview(null)
+                  setConfirmed(false)
+                  setRepoId(value)
+                  setFiles([])
+                  setRanges({})
+                }}
+              />
+            )}
+            <Button size="md" onClick={() => setShowBind(!showBind)}>
+              {repos.length > 0 ? '＋ 添加' : '＋ 绑定仓库'}
+            </Button>
+          </div>
+        </div>
+
+        {showBind && (
+          <form className="bind-inline" onSubmit={bind}>
+            <Button type="button" size="sm" onClick={pickFolder} disabled={!started || !token || busy}>
+              选择文件夹
+            </Button>
+            <input
+              aria-label="仓库路径"
+              value={path}
+              onChange={(e) => setPath(e.target.value)}
+              placeholder="点击左侧选择文件夹，或粘贴本地 Git 仓库路径…"
+            />
+            <Button type="submit" variant="filled" size="sm" disabled={!started || !token || busy || !path.trim()}>
+              绑定
+            </Button>
+          </form>
+        )}
+
+        {mode === 'analyze' ? (
+          <>
             <textarea
-              aria-label="希望在这个项目里了解或分析什么"
-              rows={3}
+              aria-label="分析目标"
+              rows={2}
               value={goal}
               onChange={(e) => setGoal(e.target.value)}
-              placeholder="希望在这个项目里了解或分析什么？（必填，Enter 预览 / Shift+Enter 换行）"
+              placeholder={selected ? '输入你想在这个仓库里分析、排查或规划的问题…' : '请先在右上角绑定一个本地 Git 仓库…'}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                   e.preventDefault()
-                  if (selected && goal.trim() && files.length > 0) makePreview()
+                  if (!e.repeat && selected && goal.trim() && files.length > 0) makePreview()
                 }
               }}
             />
 
-            <div className="file-selection-section" style={{ margin: '12px 0' }}>
-              <div style={{ display: 'flex', gap: '8px', alignItems: 'center', marginBottom: '8px' }}>
-                <input
-                  type="text"
-                  placeholder="搜索文件名快速勾选..."
-                  value={fileSearch}
-                  onChange={(e) => setFileSearch(e.target.value)}
-                  style={{ flex: 1, padding: '4px 8px', borderRadius: '4px', border: '1px solid rgba(0,0,0,0.15)' }}
-                />
-                <span className="status-pill">已选 {files.length} / 40</span>
-              </div>
-              <div className="file-list" style={{ maxHeight: '150px', overflowY: 'auto', background: 'rgba(255,255,255,0.5)', padding: '8px', borderRadius: '6px' }}>
-                {filteredFiles.map((f) => (
-                  <div className="file-option" key={f} style={{ display: 'flex', alignItems: 'center', gap: '8px', margin: '4px 0' }}>
-                    <label style={{ display: 'flex', alignItems: 'center', gap: '6px', flex: 1, cursor: 'pointer' }}>
-                      <input
-                        type="checkbox"
-                        checked={files.includes(f)}
-                        onChange={(e) => {
-                          setFiles(e.target.checked ? [...files, f] : files.filter((x) => x !== f))
-                        }}
-                      />
-                      <span>{f}</span>
-                    </label>
-                  </div>
+            {selected && (
+              <div className="file-strip">
+                <Button size="sm" onClick={() => setFilePickerOpen(!filePickerOpen)}>
+                  {filePickerOpen ? '收起文件' : `＋ 选择文件（已选 ${files.length}）`}
+                </Button>
+                {files.slice(0, 4).map((f) => (
+                  <span className="file-chip" key={f} title={f}>
+                    <span>{shortName(f)}</span>
+                    <button
+                      type="button"
+                      aria-label={'移除 ' + f}
+                      onClick={() => {
+                        setFiles(files.filter((x) => x !== f))
+                        setRanges(({ [f]: _, ...rest }) => rest)
+                      }}
+                    >
+                      ×
+                    </button>
+                  </span>
                 ))}
-                {filteredFiles.length === 0 && <p style={{ fontSize: '13px', color: '#666' }}>没有匹配的文件</p>}
+                {files.length > 4 && <span className="file-chip">+{files.length - 4}</span>}
               </div>
-            </div>
+            )}
 
-            <details className="tech-details" style={{ margin: '12px 0' }}>
-              <summary>高级选项（验收要求、执行工具与行号范围）</summary>
-              <div style={{ padding: '8px 0', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+            {filePickerOpen && selected && (
+              <div className="file-drawer">
+                <div className="file-drawer-top">
+                  <input
+                    type="text"
+                    value={fileSearch}
+                    onChange={(e) => setFileSearch(e.target.value)}
+                    placeholder="搜索文件名快速勾选…"
+                  />
+                  {files.length > 0 && (
+                    <Button size="sm" onClick={() => { setFiles([]); setRanges({}) }}>清空</Button>
+                  )}
+                </div>
+                <div className="file-list">
+                  {filteredFiles.map((f) => (
+                    <div className="file-option" key={f}>
+                      <label>
+                        <input
+                          type="checkbox"
+                          checked={files.includes(f)}
+                          onChange={(e) => {
+                            setFiles(e.target.checked ? [...files, f] : files.filter((x) => x !== f))
+                            if (!e.target.checked) setRanges(({ [f]: _, ...rest }) => rest)
+                          }}
+                        />
+                        <span>{f}</span>
+                      </label>
+                      {usesApi && files.includes(f) && (
+                        <input
+                          type="text"
+                          className="range-input"
+                          aria-label={'行号 ' + f}
+                          placeholder="行号如 1-50"
+                          value={ranges[f] || ''}
+                          onChange={(e) => setRanges({ ...ranges, [f]: e.target.value })}
+                        />
+                      )}
+                    </div>
+                  ))}
+                  {filteredFiles.length === 0 && <span style={{ fontSize: 12, color: 'var(--muted)' }}>没有匹配文件</span>}
+                </div>
+              </div>
+            )}
+
+            {advancedOpen && (
+              <div className="adv-panel">
                 <label>
                   验收要求（可选，留空自动补全）
-                  <textarea
-                    rows={2}
+                  <input
+                    aria-label="验收要求"
                     value={acceptance}
                     onChange={(e) => setAcceptance(e.target.value)}
-                    placeholder="填写报告需要回答的问题"
+                    placeholder="例如：指出代码位置与依据，给出回归测试建议"
                   />
                 </label>
-                <label>
-                  执行工具
-                  <Choice
-                    aria-label="执行工具"
-                    items={Object.entries(toolNames).map(([value, label]) => ({ value, label }))}
-                    value={selectedTool}
-                    onValueChange={setSelectedTool}
-                  />
-                </label>
-                <TransportCheck token={token} />
-                <IsolationCheck token={token} />
+                <div className="adv-meta">
+                  <span>Codex：{tool?.version || '未安装'} · {tool?.auth || '未核验'} · {tool?.isolation || '未通过'}</span>
+                  <Button size="sm" onClick={runDiag} disabled={busy || !token}>检测 App Server</Button>
+                </div>
+                {diag && <div className="adv-meta">诊断结果：{diag.report_valid ? '通信正常' : (diag.reason || '异常')}</div>}
               </div>
-            </details>
+            )}
 
-            {error && <p role="alert">{error}</p>}
-            <Button
-              type="submit"
-              variant="filled"
-              size="lg"
-              disabled={!selected || !goal.trim() || files.length === 0 || busy}
-            >
-              预览并确认
-            </Button>
-          </form>
+            <div className="fp-tools">
+              <Choice
+                aria-label="执行工具"
+                placeholder="选择模型 / 工具"
+                disabled={!started}
+                items={toolItems}
+                value={selectedTool}
+                onValueChange={(value) => {
+                  setPreview(null)
+                  setConfirmed(false)
+                  setSelectedTool(value)
+                }}
+              />
+              <Button size="md" onClick={openModelSettings}>模型设置</Button>
+              <Button size="md" onClick={() => setAdvancedOpen(!advancedOpen)}>
+                {advancedOpen ? '收起高级' : '高级'}
+              </Button>
+              <Button
+                className="chat-send"
+                variant="filled"
+                icon={upIcon}
+                aria-label="预览并确认"
+                title="生成预览并确认（Enter）"
+                disabled={!started || !selected || !goal.trim() || !files.length || busy}
+                onClick={() => makePreview()}
+              />
+            </div>
+          </>
+        ) : (
+          selected ? (
+            <Changes
+              key={repoId}
+              token={token}
+              repoId={repoId}
+              call={call}
+              files={selected.files || []}
+              prefill={prefill}
+              onOpenSettings={openModelSettings}
+              embeddedCard
+            />
+          ) : (
+            <p className="empty-hint">请先绑定一个本地 Git 仓库以开始隔离改代码。</p>
+          )
+        )}
+      </div>
 
-          <section className="history-tasks" style={{ marginTop: '24px' }}>
-            <h2>当前仓库历史任务</h2>
-            <Glass className="list">
-              {tasks
-                .filter((t) => !repoId || String(t.repository_id) === String(repoId))
-                .map((t) => (
-                  <button
-                    className="fp-row row"
-                    key={t.id}
-                    onClick={() => {
-                      setPreview(null)
-                      location.hash = 'wt:' + encodeURIComponent(t.id)
-                    }}
-                  >
-                    <span className="title">{t.goal}</span>
-                    <span className="status">{labels[t.status]}</span>　›
-                  </button>
-                ))}
-              {tasks.filter((t) => !repoId || String(t.repository_id) === String(repoId)).length === 0 && (
-                <p style={{ padding: '12px', fontSize: '14px' }}>暂无历史任务</p>
-              )}
-            </Glass>
-          </section>
-        </div>
+      {error && <p role="alert" className="fp-error">{error}</p>}
+
+      {mode === 'analyze' && (
+        <>
+          <div className="fp-heading">
+            <h2>近期分析任务</h2>
+            <small>{repoTasks.length} 项</small>
+          </div>
+          {repoTasks.length === 0 ? (
+            <p className="empty-hint">当前仓库还没有分析记录，输入问题开始第一条任务。</p>
+          ) : (
+            <div className="fp-rows">
+              {repoTasks.map((t) => (
+                <button
+                  type="button"
+                  key={t.id}
+                  className="fp-row"
+                  onClick={() => { location.hash = 'wt:' + encodeURIComponent(t.id) }}
+                >
+                  <span className="title">{t.goal}</span>
+                  <span className="status">{labels[t.status] || t.status}</span>
+                  <span className="row-arrow" aria-hidden="true">›</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </>
       )}
     </div>
   )
