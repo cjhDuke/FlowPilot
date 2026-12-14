@@ -17,6 +17,13 @@ async function run() {
   git('config', 'user.email', 'smoke@example.invalid')
   fs.writeFileSync(path.join(repo, 'alpha.js'), 'export const alpha = 1\n')
   fs.writeFileSync(path.join(repo, 'beta.js'), 'export const beta = 2\n')
+  fs.writeFileSync(path.join(repo, 'modules.test.cjs'), [
+    "const {test}=require('node:test'), assert=require('node:assert/strict')",
+    "test('distinct module values', async () => {",
+    "  const {alpha}=await import('./alpha.js'), {beta}=await import('./beta.js')",
+    "  assert.ok((alpha===1 && beta===2) || (alpha===10 && beta===21))",
+    "})",
+  ].join('\n'))
   git('add', '.')
   git('commit', '-m', 'offline smoke fixture')
   const python = process.env.FLOWPILOT_PYTHON || path.join(root, '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python')
@@ -34,7 +41,7 @@ async function run() {
     const origin = new URL(workbenchUrl).origin
     browser = await chromium.launch({ channel: 'msedge' })
     const context = await browser.newContext({ viewport: { width: 1280, height: 850 } })
-    context.setDefaultTimeout(8000)
+    context.setDefaultTimeout(35000)
     const errors = [], external = []
     context.on('page', p => p.on('pageerror', e => errors.push(e.message)))
     await context.route('**/*', route => {
@@ -55,6 +62,43 @@ async function run() {
     await repoPath.fill(repo)
     await frame.getByRole('button', { name: '绑定', exact: true }).click()
     await frame.getByRole('button', { name: '仓库详情' }).waitFor()
+
+    await frame.getByRole('button', {name:'仓库详情'}).click()
+    const setup = frame.locator('.fp-checklist')
+    await setup.getByRole('button', {name:/项目检查清单/}).click()
+    await setup.getByRole('button', {name:'添加检查'}).click()
+    await setup.getByLabel('检查名称').fill('模块回归')
+    await setup.getByLabel('需求说明').fill('模块导出的值各自独立')
+    await setup.getByLabel(/程序和参数/).fill('node\n--test')
+    await setup.getByRole('button', { name: '保存配置' }).click()
+    await setup.getByText(/已保存第 1 版/).waitFor()
+    await frame.getByRole('button', { name: '收起详情' }).click()
+
+    const phone = await context.newPage()
+    await phone.setViewportSize({width:390,height:844})
+    await phone.goto(origin + '/workbench/')
+    await phone.getByRole('heading', { name: '代码工作台' }).waitFor()
+    await phone.getByRole('button', { name: '仓库详情' }).click()
+    await phone.getByText('根目录：' + repo).waitFor()
+    const checklist = phone.locator('.fp-checklist')
+    await checklist.getByRole('button', { name: /项目检查清单/ }).click()
+    await checklist.getByLabel('检查名称').waitFor()
+    await checklist.getByLabel('检查名称').fill('未保存的内容')
+    await checklist.getByRole('button', { name: '重新载入' }).click()
+    await checklist.locator('fieldset:not([disabled])').waitFor()
+    assert.equal(await checklist.getByLabel('检查名称').inputValue(), '模块回归')
+    await phone.mouse.move(1,1)
+    await phone.waitForFunction(() => {
+      const el = document.querySelector('.fp-checklist')
+      return el && el.scrollWidth <= el.clientWidth + 1
+    }, null, {timeout:3000}).catch(async err => {
+      console.error(await checklist.evaluate(el => [el.clientWidth,el.scrollWidth,...[...el.querySelectorAll('*')]
+        .filter(child => child.getBoundingClientRect().right > el.getBoundingClientRect().right)
+        .map(child => child.className || child.tagName).slice(0,8)]))
+      throw err
+    })
+    await phone.getByRole('button', { name: '收起详情' }).click()
+    await phone.close()
 
     // Whole-repository analysis, through the real API and simulated Codex execution.
     await frame.getByLabel('分析目标').fill('检查临时仓库中的两个模块')
@@ -83,38 +127,55 @@ async function run() {
     assert.equal(await frame.locator('.fp-patch').nth(0).getByText('+export const alpha = 10').count(), 1)
     assert.equal(await frame.locator('.fp-patch').nth(1).getByText('+export const beta = 20').count(), 1)
     await frame.getByRole('button', { name: '核对候选快照' }).click()
-    await frame.getByText(/本次核对了 2 个文件/).waitFor({ timeout: 20000 })
+    await frame.getByText(/本次核对了 3 个文件/).waitFor({ timeout: 20000 })
+    const review = frame.locator('.fp-review')
+    async function evidence(name) {
+      if (process.env.FLOWPILOT_S3_EVIDENCE !== '1') return
+      const dir = path.join(root,'docs','preview','s3')
+      fs.mkdirSync(dir,{recursive:true})
+      await page.mouse.move(1,1)
+      await review.locator('.fp-review-item').first().screenshot({path:path.join(dir, name+'.png'),animations:'disabled'})
+    }
+    const action = name => review.getByRole('button', {name, exact:true})
+    const runChecks = async () => {
+      await action('预览检查').click()
+      await action('确认并运行此检查').click()
+    }
+    assert.ok(await action('接受并交付').isDisabled())
+    await runChecks()
+    await review.locator('.fp-review-title').getByText('失败', {exact:true}).first().waitFor({timeout:90000})
+    assert.ok(await action('接受并交付').isDisabled())
+    await evidence('failed')
+    await review.getByLabel('退回修正反馈').fill('保留 alpha，修正 beta 导出为 21')
+    await action('退回修正').click()
+    const retry = frame.getByRole('button', { name:'确认并开始修改' })
+    await retry.waitFor()
+    assert.ok(await retry.isDisabled())
+    await frame.getByLabel(/我已确认修改目标，允许本机 Codex Agent/).check()
+    await retry.click()
+    await frame.getByText('已产出待审', {exact:true}).waitFor()
+    await runChecks()
+    await review.locator('.fp-review-title').getByText('通过', {exact:true}).first().waitFor({timeout:90000})
+    await evidence('passed')
+    await action('接受并交付').click()
+    await action('再次点击确认接受').click()
+    await frame.getByText('已接受', {exact:true}).waitFor()
+    const branch = git('branch', '--list', 'flowpilot/change-*').trim()
+    assert.match(git('show', branch + ':beta.js'), /beta = 21/)
+    assert.match(fs.readFileSync(path.join(repo,'beta.js'),'utf8'), /beta = 2\b/)
     await frame.getByRole('button', { name: '返回修改表单' }).click()
 
     // Keep independent embedded/narrow viewport and demo detail regression coverage.
     await page.setViewportSize({ width: 390, height: 844 })
     await page.waitForTimeout(250)
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1))
-    await page.goto(origin + '/workbench/')
-    await page.getByRole('heading', { name: '代码工作台' }).waitFor()
-    await page.getByRole('button', { name: '仓库详情' }).click()
-    await page.getByText('根目录：' + repo).waitFor()
-    const checklist = page.locator('.fp-checklist')
-    await checklist.getByRole('button', { name: /项目检查清单/ }).click()
-    await checklist.getByRole('button', { name: '添加检查' }).click()
-    await checklist.getByLabel('检查名称').fill('模块回归')
-    await checklist.getByLabel('需求说明').fill('保留两项导出')
-    await checklist.getByLabel(/程序和参数/).fill('node\n--test')
-    await checklist.getByRole('button', { name: '保存配置' }).click()
-    await checklist.getByText(/已保存第 1 版/).waitFor()
-    await checklist.getByLabel('检查名称').fill('未保存的内容')
-    await checklist.getByRole('button', { name: '重新载入' }).click()
-    await checklist.locator('fieldset:not([disabled])').waitFor()
-    assert.equal(await checklist.getByLabel('检查名称').inputValue(), '模块回归')
-    assert.ok(await checklist.evaluate(el => el.scrollWidth <= el.clientWidth + 1))
-    await page.getByRole('button', { name: '收起详情' }).click()
     await page.goto(origin + '/workbench/#18')
     await page.getByRole('button', { name: '模拟接受变更' }).waitFor()
     await page.getByRole('button', { name: '返回代码工作台' }).click()
     assert.equal(new URL(page.url()).hash, '#local')
     assert.deepEqual(errors, [])
     assert.deepEqual(external, [], '离线 smoke 不得请求外部服务')
-    console.log('PASS: desktop sidebar, whole-repo analysis report, isolated two-file diff/review/return, narrow layout, mock detail; no external requests')
+    console.log('PASS: desktop sidebar, whole-repo analysis report, two-file diff, real Node failure/revision/pass/accept, branch check, narrow layout, mock detail; no external requests')
   } finally {
     await browser?.close()
     host.stdin.end()

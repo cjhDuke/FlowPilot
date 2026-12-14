@@ -15,7 +15,7 @@ import repositories
 
 def backup_before_upgrade(conn, database):
     tables = {row[0] for row in conn.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('wb_repo','wb_checklist')")}
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('wb_repo','wb_check_run')")}
     if tables != {"wb_repo"}:
         return
     # Never replace an earlier backup, including after a manual restore.

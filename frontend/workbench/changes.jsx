@@ -3,6 +3,7 @@ import { createGlisse } from '/vendor/glisse.js'
 import * as runtime from 'react/jsx-runtime'
 import * as dom from 'react-dom'
 import { createControls } from '/controls.js'
+import { Review } from './review.jsx'
 
 const glass = createGlisse(React, runtime, dom)
 const { Button } = glass
@@ -194,6 +195,31 @@ export function Changes({ token, repoId, call, files = [], prefill = null, onOpe
     }
   }
 
+  async function acceptWithApproval(approval) {
+    const selected = task
+    if (!selected || !reviewable) throw new Error('差异未能完整读取，暂不能接受候选。')
+    setBusy(true)
+    setError('')
+    try {
+      const next = await call('/changes/' + encodeURIComponent(selected.id) + '/accept', token, {
+        method: 'POST',
+        body: JSON.stringify({ digest: selected.digest, approval, request_id: crypto.randomUUID(), confirmed: true }),
+      })
+      setTask(next)
+      await loadTask(next.id)
+    } catch (e) {
+      await loadTask(selected.id).catch(() => {})
+      throw e
+    } finally { setBusy(false) }
+  }
+
+  function onRevised(next) {
+    setAgentConfirmed(false)
+    setConfirm('')
+    setTask(next)
+    loadTask(next.id).catch((e) => setError(e.message))
+  }
+
   async function previewChanges(e) {
     e?.preventDefault()
     const isCodex = executor === 'codex'
@@ -264,6 +290,7 @@ export function Changes({ token, repoId, call, files = [], prefill = null, onOpe
 
         {task.status === 'draft' && (
           <>
+            {task.feedback && <div className="fp-review-feedback-note"><strong>退回修正反馈</strong><p>{task.feedback}</p></div>}
             {task.executor === 'codex' ? (
               <p>本机 Codex Agent 将在独立隔离的 Git 工作树中自主阅读并修改代码，完成后展示完整多文件差异，不影响当前工作目录。</p>
             ) : (
@@ -316,11 +343,11 @@ export function Changes({ token, repoId, call, files = [], prefill = null, onOpe
         {task.status === 'produced' && reviewable && (
           <CandidateSnapshot key={task.digest} task={task} token={token} call={call} />
         )}
+        {['produced', 'accepted', 'kept'].includes(task.status) && (
+          <Review task={task} token={token} call={call} onAccept={acceptWithApproval} onRevised={onRevised} readOnly={task.status !== 'produced'} reviewable={reviewable} />
+        )}
         {task.status === 'produced' && (
           <div className="sheet-actions">
-            <Button variant="filled" disabled={!reviewable || busy} onClick={() => act('accept')}>
-              {confirm === 'accept' ? '再次点击确认：接受并交付分支' : '接受并交付分支'}
-            </Button>
             <Button disabled={!reviewable || busy} onClick={() => act('keep')}>
               {confirm === 'keep' ? '再次点击确认：保留分支' : '保留分支'}
             </Button>

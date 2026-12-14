@@ -40,6 +40,10 @@ def analyze(root, head, goal, acceptance, focus_files=None, timeout=240):
 def modify(workspace, task, timeout=300):
     root = Path(workspace).resolve()
     assert root.is_relative_to(test_home / ".codex" / "worktrees")
+    if task.get("feedback"):
+        assert "alpha = 10" in (root / "alpha.js").read_text()
+        (root / "beta.js").write_text("export const beta = 21\n", encoding="utf-8")
+        return "已修正 beta 导出。"
     (root / "alpha.js").write_text("export const alpha = 10\n", encoding="utf-8")
     (root / "beta.js").write_text("export const beta = 20\n", encoding="utf-8")
     return "离线模拟修改已分别更新 alpha.js 与 beta.js。"

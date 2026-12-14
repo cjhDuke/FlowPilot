@@ -20,6 +20,7 @@ import codex_bridge
 import changes
 import checks
 import check_snapshot
+import verification
 import repositories
 import wsl_fixture
 
@@ -438,5 +439,6 @@ def register(app, connect, database, lease, adapter=codex_adapter):
     changes.register(router, connect, database, lease, app.state.run_workers)
     checks.register(router, connect)
     check_snapshot.register(router, connect)
+    verification.register(router, connect, database, lease, app.state.run_workers)
     app.include_router(router)
 

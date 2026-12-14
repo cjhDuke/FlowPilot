@@ -175,10 +175,12 @@ def test_s2_codex_agent_isolated_multifile_edit_and_deliver(tmp_path, monkeypatc
         changed_paths = {f["path"]: f["kind"] for f in diff["files"]}
         assert changed_paths == {"src/a.py": "modify", "src/b.py": "modify", "src/c.py": "add"}
 
-        # Accept & deliver to branch.
+        from test_changes_api import manual_approval
+        approval = manual_approval(http, detail, headers)
         accepted = http.post(f"/api/workbench/changes/{task['id']}/accept", headers=headers, json={
             "request_id": str(uuid4()),
             "digest": detail["digest"],
+            "approval": approval,
             "confirmed": True,
             "allow_external": True,
         })

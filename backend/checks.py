@@ -84,6 +84,9 @@ def register(router, connect):
             conn.execute("BEGIN IMMEDIATE")
             if not conn.execute("SELECT 1 FROM wb_repo WHERE id=?", (repo_id,)).fetchone():
                 raise HTTPException(404, "仓库未绑定")
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE name='wb_change'").fetchone() and conn.execute(
+                    "SELECT 1 FROM wb_change WHERE repository_id=? AND status='delivering'", (repo_id,)).fetchone():
+                raise HTTPException(409, "正在交付，请稍后更新清单。")
             current = load(conn, repo_id)
             if body.revision != current["revision"]:
                 raise HTTPException(409, "清单版本已变化，请重新读取")

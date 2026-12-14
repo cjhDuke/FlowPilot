@@ -58,6 +58,19 @@ class Decision(BaseModel, extra="forbid"):
     digest: str = Field(pattern="^[0-9a-f]{64}$")
     confirmed: StrictBool
     allow_external: StrictBool = False
+    approval: str = Field(default="", max_length=64)
+
+
+class Revision(BaseModel, extra="forbid"):
+    request_id: UUID
+    digest: str = Field(pattern="^[0-9a-f]{64}$")
+    confirmed: StrictBool
+    feedback: str = Field(min_length=1, max_length=2000, pattern=r"\S")
+    ops: list[Edit] = Field(default_factory=list, max_length=40)
+
+
+def workspace_id(t):
+    return t.get("workspace_id", t["id"])
 
 
 def digest(task):
@@ -108,7 +121,7 @@ def extra_files(path):
 
 
 def verify_candidate(t):
-    change_git.verify(t["root"], t["workspace"], t["head"], t["id"])
+    change_git.verify(t["root"], t["workspace"], t["head"], workspace_id(t))
     change_files.check(t["workspace"], t["head"], t["candidate"])
     files = change_files.diff(t["root"], t["head"], t["candidate"])
     if not files or any(item["binary"] or not item["patch"] for item in files):
@@ -118,9 +131,9 @@ def verify_candidate(t):
 def cleanup(t):
     if not t["workspace"]:
         return
-    args = (t["root"], t["workspace"], t["head"], t["id"])
+    args = (t["root"], t["workspace"], t["head"], workspace_id(t))
     if t["candidate"]:
-        change_git.verify(t["root"], t["workspace"], t["head"], t["id"])
+        change_git.verify(t["root"], t["workspace"], t["head"], workspace_id(t))
         change_files.check(t["workspace"], t["head"], t["candidate"])
         change_git.clean_candidate(*args, t["candidate"])
     else:
@@ -137,7 +150,7 @@ def recover(conn, database, lease):
             status = "interrupted"
             t["error"] = "执行已中断，未自动清理。请核对工作区。"
             if not t["workspace"] and t["status"] in ("running", "cancelling"):
-                expected = change_git.location(Path(t["root"]), t["id"])
+                expected = change_git.location(Path(t["root"]), workspace_id(t))
                 if expected.exists():
                     t["workspace"] = str(expected)
             if t["status"] == "delivering":
@@ -147,6 +160,7 @@ def recover(conn, database, lease):
                     if change_git.tip(t["root"], t["destination"]) == t["candidate"]:
                         t["delivered"] = t["destination"]
                         status = "kept" if t["action"] == "keep" else "accepted"
+                        t["verified"] = status == "accepted" and bool(t.get("review"))
                         t["error"] = "已核对目标提交。请检查是否仍有工作区需要清理。"
                 except (OSError, ValueError):
                     pass
@@ -157,6 +171,7 @@ def recover(conn, database, lease):
 
 
 def register(router, connect, database, lease, workers):
+    import verification
     enabled = os.environ.get("FLOWPILOT_CHANGES", "1") != "0"
     with connect() as conn:
         conn.executescript(SCHEMA)
@@ -220,7 +235,7 @@ def register(router, connect, database, lease, workers):
             t = load(conn, key)
         if t["workspace"] and t["status"] in ("produced", "failed", "interrupted", "cancelled"):
             try:
-                change_git.verify(t["root"], t["workspace"], t["head"], key)
+                change_git.verify(t["root"], t["workspace"], t["head"], workspace_id(t))
                 t["extras"] = extra_files(t["workspace"])
             except (ValueError, OSError):
                 t["error"] = "工作区归属无法核对，已阻止交付。"
@@ -249,12 +264,12 @@ def register(router, connect, database, lease, workers):
             try:
                 if t["status"] == "running":
                     inspect_again(t)
-                    t["workspace"] = change_git.create(t["root"], t["head"], key)
+                    t["workspace"] = change_git.create(t["root"], t["head"], workspace_id(t))
                     with connect() as conn:
                         conn.execute("BEGIN IMMEDIATE")
                         save(conn, t, load(conn, key)["status"])
                     if t["status"] == "running":
-                        change_git.verify(t["root"], t["workspace"], t["head"], key)
+                        change_git.verify(t["root"], t["workspace"], t["head"], workspace_id(t))
                         ops = t["ops"]
                         if t["executor"] == "aliyun":
                             with connect() as conn:
@@ -270,6 +285,8 @@ def register(router, connect, database, lease, workers):
                             with connect() as conn:
                                 if load(conn, key)["status"] != "running":
                                     raise ValueError("已取消，未执行。")
+                            if t.get("previous_candidate"):
+                                _git(t["workspace"], "read-tree", "-m", "-u", t["previous_candidate"])
                             t["summary"] = change_agent.execute_codex(t["workspace"], t)
                             with connect() as conn:
                                 if load(conn, key)["status"] != "running":
@@ -279,7 +296,7 @@ def register(router, connect, database, lease, workers):
                             t["candidate"] = change_files.apply(t["workspace"], t["head"], ops)
                         verify_candidate(t)
                         # Pin the otherwise unreachable commit while a decision is pending.
-                        _git(t["root"], "update-ref", "refs/flowpilot/" + key, t["candidate"],
+                        _git(t["root"], "update-ref", "refs/flowpilot/" + workspace_id(t), t["candidate"],
                              "0" * len(t["candidate"]))
             except Exception as exc:
                 error = str(exc) if isinstance(exc, (ValueError, aliyun_adapter.AliyunError)) else "生成候选失败，请检查工作区。"
@@ -295,15 +312,18 @@ def register(router, connect, database, lease, workers):
         try:
             if action != "discard":
                 verify_candidate(t)
+                if action == "accept":
+                    verification.recheck_delivery(t)
                 change_git.deliver(t["root"], t["head"], t["branch"], t["destination"],
                                    t["target_old"] if action == "accept" else "", t["candidate"])
                 t["delivered"] = t["destination"]
                 status = "accepted" if action == "accept" else "kept"
+                t["verified"] = action == "accept"
             cleanup(t)
             if action == "discard":
                 status = "discarded"
             if t["candidate"]:
-                _git(t["root"], "update-ref", "-d", "refs/flowpilot/" + key, t["candidate"])
+                _git(t["root"], "update-ref", "-d", "refs/flowpilot/" + workspace_id(t), t["candidate"])
         except Exception as exc:
             t["error"] = str(exc) if isinstance(exc, ValueError) else "操作异常，请核对工作区和目标引用。"
             if t["delivered"]:
@@ -319,6 +339,58 @@ def register(router, connect, database, lease, workers):
             save(conn, t, status)
         if status == t["previous"] or status == "uncertain":
             raise HTTPException(409, t["error"])
+        return t
+
+    @router.post("/changes/{key}/revise")
+    def revise(key: str, decision: Revision):
+        require_enabled()
+        if not decision.confirmed:
+            raise HTTPException(409, "请先确认退回。")
+        with connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            old = load(conn, key)
+            prior = conn.execute("SELECT task,action,digest FROM wb_change_event WHERE request_id=?",
+                                 (str(decision.request_id),)).fetchone()
+            if prior:
+                if tuple(prior) == (key, "revise", decision.digest):
+                    return old
+                raise HTTPException(409, "请求编号已被使用。")
+            if (old["status"] != "produced" or old["digest"] != decision.digest
+                    or digest(old) != decision.digest or root_for(conn, old["repository_id"]) != old["root"]):
+                raise HTTPException(409, "候选或任务状态已变化。")
+            verification.ensure_idle(conn, old["repository_id"])
+            t = dict(old, feedback=decision.feedback.strip(), previous_candidate=old["candidate"],
+                     workspace_id=str(uuid4()), workspace="", candidate="", summary="", extras=[],
+                     verified=False, error="", attempt=old.get("attempt", 1) + 1)
+            for name in ("usage", "review", "previous", "action", "destination", "operation_id"):
+                t.pop(name, None)
+            try:
+                inspect_again(old)
+                verify_candidate(old)
+                if old["executor"] == "offline":
+                    t["ops"] = change_files.validate(old["root"], old["head"],
+                        [op.model_dump(exclude_none=True) for op in decision.ops])
+                elif decision.ops:
+                    raise ValueError("Agent 修正不能携带离线操作。")
+                elif old["executor"] == "codex":
+                    t["agent"] = change_agent.prepare_codex(t)
+                else:
+                    t["agent"] = change_agent.prepare(conn, t)
+            except (ValueError, OSError) as exc:
+                raise HTTPException(409, str(exc)) from None
+            # Each attempt has its own pinned candidate, even after its worktree is released.
+            conn.execute("INSERT INTO wb_candidate_history VALUES(?,?,?)",
+                         (key, old.get("attempt", 1), json.dumps(old)))
+            save(conn, t, "draft", "revise", decision)
+        try:
+            cleanup(old)
+        except (ValueError, OSError):
+            with connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                current = load(conn, key)
+                if current["digest"] == t["digest"]:
+                    t["error"] = "旧工作区未清理，请核对：" + old["workspace"]
+                    save(conn, t, "draft")
         return t
 
     @router.post("/changes/{key}/{action}")
@@ -346,6 +418,9 @@ def register(router, connect, database, lease, workers):
                 return t
             if root_for(conn, t["repository_id"]) != t["root"]:
                 raise HTTPException(409, "仓库绑定已变化")
+            verification.ensure_idle(conn, t["repository_id"])
+            if action == "accept":
+                t["review"] = verification.authorize(conn, t, decision.approval)
             if action == "attempts":
                 if (t["executor"] in ("aliyun", "codex")) != decision.allow_external:
                     raise HTTPException(409, "请核对执行方式并明确确认本次外发。")

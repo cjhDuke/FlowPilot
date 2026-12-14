@@ -30,9 +30,24 @@ def post(c, path, payload, code=200):
     return response.json()
 
 
-def decide(c, t, action, code=200, request_id=None, confirmed=True):
+def manual_approval(c, task, headers=None):
+    path = API + f"/repositories/{task['repository_id']}/checks"
+    item = dict(id="review", name="人工复核", requirement=task["acceptance"], kind="manual")
+    response = c.put(path, headers=headers, json=dict(revision=0, items=[item]))
+    assert response.status_code == 200, response.text
+    checks = API + f"/changes/{task['id']}/checks"
+    state = c.get(checks, headers=headers).json()
+    assert not state["eligible"]
+    evidence = c.post(checks + "/manual", headers=headers, json=dict(
+        snapshot=state["snapshot"], request_id=str(uuid4()), check_id="review",
+        status="passed", note="已核对临时仓库预期差异"))
+    assert evidence.status_code == 200, evidence.text
+    return c.get(checks, headers=headers).json()["approval"]
+
+
+def decide(c, t, action, code=200, request_id=None, confirmed=True, approval=""):
     return post(c, f"/changes/{t['id']}/{action}", dict(
-        request_id=request_id or str(uuid4()), digest=t["digest"], confirmed=confirmed), code)
+        request_id=request_id or str(uuid4()), digest=t["digest"], confirmed=confirmed, approval=approval), code)
 
 
 def wait(c, t, status):
@@ -91,9 +106,10 @@ def test_dirty_repo_delivery_and_reopen(sample, action, status):
         assert "sample" in f["patch"] and "unstaged" not in f["patch"]
         decide(c, t, action, 409)
         rid = str(uuid4())
-        result = decide(c, produced, action, request_id=rid)
-        assert result["status"] == status and not result["verified"] and not result["workspace"], result
-        assert decide(c, produced, action, request_id=rid) == result
+        approval = manual_approval(c, produced) if action == "accept" else ""
+        result = decide(c, produced, action, request_id=rid, approval=approval)
+        assert result["status"] == status and result["verified"] == (action == "accept") and not result["workspace"], result
+        assert decide(c, produced, action, request_id=rid, approval=approval) == result
         assert git(root, "worktree", "list") == before
         if action != "discard":
             dest = plan["target"] if action == "accept" else "codex/keep-" + key

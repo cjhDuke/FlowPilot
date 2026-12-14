@@ -30,6 +30,8 @@ def _input(conn, task):
         raise ValueError("行号超出已提交文件范围。")
     snippet = "\n".join(f"{i}: " + lines[i-1].rstrip("\r\n") for i in range(start, end+1))
     user = "\n".join((task["goal"], task["acceptance"], path, snippet))
+    if task.get("feedback"):
+        user += "\n退回修正意见：" + task["feedback"]
     if len(user.encode()) > 96 * 1024:
         raise ValueError("外发文本超过 96 KiB，请缩小选择范围。")
     request = dict(model=info["model"], destination=info["destination"],
@@ -80,7 +82,7 @@ def prepare_codex(task):
     info = codex_adapter.probe()
     if not info["ready"]:
         raise ValueError(info["reason"] or "本机 Codex Agent 当前不可用。")
-    return dict(executor="codex", version=info.get("version", ""), destination="本机 Codex Agent（独立隔离 Git 工作树自主读写修改，使用本机 ChatGPT 订阅）", goal=task["goal"], acceptance=task["acceptance"])
+    return dict(executor="codex", version=info.get("version", ""), destination="本机 Codex Agent（独立隔离 Git 工作树自主读写修改，使用本机 ChatGPT 订阅）", goal=task["goal"], acceptance=task["acceptance"], feedback=task.get("feedback", ""))
 
 
 def execute_codex(workspace, task, timeout=300):
@@ -97,6 +99,7 @@ def execute_codex(workspace, task, timeout=300):
             f"你正在一个独立隔离的 Git 工作树中完成代码修改任务。\n"
             f"目标：\n{task['goal']}\n\n"
             f"验收要求：\n{task['acceptance']}\n\n"
+            f"退回修正意见：{task.get('feedback', '')}\n"
             f"规则：\n"
             f"1. 请自主阅读仓库代码并直接修改/新增/删除所需文件。\n"
             f"2. 绝对不要执行 git commit、git push、git checkout、git reset、git clean 等修改 Git 历史或分支的命令（所有变更由 FlowPilot 统一生成差异供用户审核）。\n"
