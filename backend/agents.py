@@ -111,3 +111,29 @@ def review(inputs):
                      f"- 风险：{issue.observation}\n- 应对建议：{issue.action}\n"
                      f"- 验收操作：{case.observation}\n- 预期结果：{case.action}")
     return "\n\n".join(lines)
+
+
+class AnalysisReference(BaseModel, extra="forbid", strict=True):
+    path: str = Field(min_length=1, max_length=1024)
+    line: int = Field(ge=1)
+    reason: str = Field(min_length=1, max_length=2000, pattern=r"\S")
+
+
+class AnalysisReport(BaseModel, extra="forbid", strict=True):
+    summary: str = Field(min_length=1, max_length=8000, pattern=r"\S")
+    references: list[AnalysisReference] = Field(min_length=1, max_length=50)
+    plan: list[str] = Field(min_length=1, max_length=50)
+    checks: list[str] = Field(min_length=1, max_length=50)
+    unknowns: list[str] = Field(max_length=50)
+
+    @classmethod
+    def checked(cls, raw, files):
+        if not isinstance(raw, str) or len(raw) > 64000:
+            raise ValueError("报告过大或为空")
+        result = cls.model_validate_json(raw)
+        if any(not item.strip() for item in result.plan + result.checks + result.unknowns):
+            raise ValueError("报告存在空白步骤")
+        for ref in result.references:
+            if ref.path not in files or ref.line > len(files[ref.path].splitlines()):
+                raise ValueError("引用超出预览范围")
+        return result.model_dump()

@@ -1,3 +1,4 @@
+param([switch]$Changes)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 Push-Location $root
@@ -16,6 +17,10 @@ try {
     $info.WorkingDirectory = $root
     $info.UseShellExecute = $false
     $info.EnvironmentVariables['FLOWPILOT_PREVIEW'] = '1'
+    if ($Changes) {
+        $info.EnvironmentVariables['FLOWPILOT_CHANGES'] = '1'
+        Write-Host 'Edits enabled. Accepted branches are real. Confirmed Agent requests may incur charges.'
+    }
     $info.EnvironmentVariables['FLOWPILOT_DB'] = Join-Path $root 'data/preview/flowpilot.sqlite3'
     $info.EnvironmentVariables['WEBVIEW2_USER_DATA_FOLDER'] = Join-Path $root 'data/preview/webview'
     [void][Diagnostics.Process]::Start($info)

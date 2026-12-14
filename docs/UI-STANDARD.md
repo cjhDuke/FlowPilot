@@ -80,7 +80,8 @@ h(glass.SegmentedControl, {
 - 弹窗内的列表挂在最近的 `dialog` 下，与滚动卡片分开，避免被遮挡或裁切。按 Esc 先收起列表，保留表单。桌面回归开启滚动条显示，检查滚轮、End 和 Enter 选取末项。
 
 - [controls.js](../frontend/dist/controls.js) 导出的工厂返回 `Choice`、`NodeEditor` 和 `Wire`。[controls.css](../frontend/dist/controls.css) 定义它们的尺寸、配色和动效。项目工具栏由 [rail.js](../frontend/dist/rail.js) 和 [rail.css](../frontend/dist/rail.css) 管理。
-- `Choice` 接收 `items: [{value,label}]`、`value`、`onValueChange`、`aria-label`、`disabled` 和 `placeholder`。value 沿用业务值，label 使用面向用户的名称。使用 Glisse Button 触发，列表通过 portal 展示在独立的 Glass 上，避开侧栏滚动裁切。Glisse Select 展开时使用系统菜单，新增选择框优先复用 Choice。
+- `Choice` 接收 `items: [{value,label}]`、`value`、`onValueChange`、`aria-label`、`disabled` 和 `placeholder`。value 沿用业务值，label 使用面向用户的名称。使用 Glisse Button 触发，列表通过 portal 展示在独立的 Glass 上，避开侧栏滚动裁切。Glisse Select 展开时使用系统菜单，项目选择框统一使用 Choice。
+- 新页面和独立工作台也必须复用 `frontend/dist/controls.js` 的 `createControls(...).Choice`，并加载配套 `controls.css`。禁止新增原生 `<select>` 或复制 Choice 实现及样式。迁移时保留业务值和切换回调。验收要展开列表检查浮层、选中标记、键盘操作及窄屏显示。[工作台回归测试](../frontend/workbench-s1.test.mjs) 检查原生选择框回退。
 - 方向键移动高亮，Home、End 跳转首尾，回车或空格确认。Esc、Tab、点击外部关闭。焦点保留在触发按钮，当前选项有勾选标记。面板翻转和滚动时检查浮层位置。
 - [任务输入框聚焦示例](preview/glisse/controls/prompt-focus.png) 中，焦点高亮沿玻璃容器的圆角显示。全局焦点规则排除内部 textarea，避免出现双框。Tab 移至附件或发送按钮时，由该按钮单独显示焦点。强制颜色模式下保留系统高亮轮廓。
 - 首页对话使用向上箭头发送，生成时可停止。Enter 发送，Shift + Enter 换行，输入法选词时忽略回车。离线模式使用“预览计划”文字按钮。高级工作台草稿输入框使用 `DraftButton`。使用 `filled` 蓝底白箭头，底色沿用 `--send`，保留“生成草稿”的悬停说明、无障碍名称、禁用与加载反馈。

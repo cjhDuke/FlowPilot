@@ -23,6 +23,7 @@ import planner
 import providers
 import key_store
 import conversations
+import workbench
 
 ROOT = Path(__file__).resolve().parent.parent
 EVIDENCE = ROOT / "examples"
@@ -259,6 +260,8 @@ def create_app(database):
     app.state.connect = connect
     app.state.run_workers = ThreadPoolExecutor(max_workers=MAX_WORKERS)
     conversations.register(app, connect)
+    if os.environ.get("FLOWPILOT_WORKBENCH", "1") != "0":
+        workbench.register(app, connect, database, run_lease)
     catalog = tool_catalog()
 
     def lookup(conn, table, key):

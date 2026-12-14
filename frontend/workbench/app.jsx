@@ -5,6 +5,7 @@ import {createRoot} from 'react-dom/client'
 import {createGlisse} from '/vendor/glisse.js'
 import {paintSky} from '/sky.js'
 import {installPressMotion} from '/press.js'
+import {Workbench} from './workbench-s1.jsx'
 
 const {Glass, Button} = createGlisse(React, runtime, dom)
 const main = document.querySelector('main')
@@ -80,6 +81,7 @@ function Home({tasks, create}) {
       <span dangerouslySetInnerHTML={{__html:plane}} />
       <div className="project"><Icon name="branch" /> FlowPilot <span>main</span></div>
       <h1>项目任务</h1>
+      <button type="button" className="local-entry" onClick={() => {location.hash = 'local'}}>本地仓库　›</button>
       <form className="fp-prompt" onSubmit={submit}>
         <Glass className="prompt-surface" aria-hidden="true"/>
         <textarea ref={field} aria-label="任务目标" maxLength={240} rows={2}
@@ -161,6 +163,7 @@ function App() {
     if (status === '已接受' && current.status !== '待验收') return
     setTasks(tasks.map(t => t === current ? {...t,status} : t))
   }
+  if (hash === '#local' || hash.startsWith('#wt:')) return <Workbench initialTaskId={hash.startsWith('#wt:') ? decodeURIComponent(hash.slice(4)) : ''} onHome={goHome}/>
   return current ? <Detail key={current.id} task={current} decide={decide}/> : <Home tasks={tasks} create={create}/>
 }
 
