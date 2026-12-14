@@ -27,10 +27,11 @@ FlowPilot 采用 **本地优先（Local-First）、单机一体化** 架构，�
 | `key_store.py` | Windows 本机 DPAPI 安全密钥加密与持久化存储。 |
 | `conversations.py` | 多轮对话历史持久化与恢复。 |
 | `kanban.py` | 本地需求看板：四列状态、优先级、标签、负责人、位置排序与拖放持久化。 |
-| `git_tree.py` | 只读 Git 信息：任意本地仓库/worktree 的引用、拓扑、上游领先落后、提交历史、文件统计与 diff。 |
+| `git_tree.py` | 任意本地仓库/worktree 的 Git 工作台：引用与拓扑、提交历史、worktree 管理、受控写操作、冲突处理、操作日志、Reflog 恢复与批量操作。 |
+| `git_agent.py` | Git Agent 执行器适配层：复用本机模型密钥处理冲突，校验并写回完整文件内容，暂存后继续 Git，维护任务派发、执行反馈与验证待运行状态；CLI 执行器接口已预留。 |
 | `office_documents.py` | Word（`.docx`）与 PowerPoint（`.pptx`）正文及表格解析。 |
 | `deepseek_api.py` | DeepSeek HTTP 客户端封装，统一超时、重试与错误码映射。 |
-| `tests/` | 覆盖文档处理、工作流引擎、多供应商调用、智能规划、需求看板与 Git 拓扑的 130 项自动化测试。 |
+| `tests/` | 覆盖文档处理、工作流引擎、多供应商调用、智能规划、需求看板与 Git 工作台的 159 项自动化测试。 |
 
 ---
 
@@ -59,14 +60,19 @@ FlowPilot 采用 **本地优先（Local-First）、单机一体化** 架构，�
 协作开发与工作流执行彼此独立，共用同一个本地 SQLite：
 
 - `GET/POST /api/kanban`、`PATCH/DELETE /api/kanban/{id}` 管理需求。状态只允许 `backlog/doing/review/done`，优先级只允许 `high/medium/low`；同一列用浮点 `position` 排序，写入后归一化为整千间隔。
-- `GET /api/git/overview?repo=…`、`GET /api/git/topology?repo=…` 读取仓库概览与开发拓扑。`repo` 可省略，省略时使用项目根目录；也可传入任意本地文件夹，后端先验证目录和 `git rev-parse`，再执行只读命令。
+- `GET /api/git/overview?repo=…`、`GET /api/git/topology?repo=…&integration=…&branches=…&branches=…&scope=…` 读取仓库概览与开发拓扑。`repo` 可省略，省略时使用项目根目录；也可传入任意本地文件夹，后端先验证目录和 `git rev-parse`。`integration` 指定本地或远端集成分支，可省略后自动选择。`branches` 为可重复的关注分支参数，最多 64 个；不存在的分支放入 `filter.missing` 而不阻断其余筛选。兼容旧的单值 `branch` 参数。关注筛选保留各关注引用的完整祖先集合、分叉点和共同祖先，因此合并提交的多个父节点仍可重建；`scope=unmerged` 可在此基础上只保留未并入主线的提交。
 - `GET /api/git/graph?repo=…&skip=…&limit=…` 按拓扑顺序追加更早的提交，每批最多 300 条。首页随拓扑一起返回。
 - `GET /api/git/commits?repo=…&ref=…&query=…` 与 `GET /api/git/commits/{sha}?repo=…` 读取提交图、分支/标签装饰、文件 numstat 和 diff。diff 超过 200000 字符时截断并标记。
 - `PUT /api/git/topology/notes` 保存分支负责人、状态、备注和颜色。备注以仓库公共 Git 目录为键，因此在主工作树和链接 worktree 中打开同一仓库时共享。
 - `POST /api/git/branches`、`POST /api/git/branches/delete` 在指定提交创建本地分支或删除本地分支。删除默认使用安全模式，只有用户勾选后才使用强制删除；正在工作树中检出的分支和 `main`/`master` 会被拒绝。
-- `POST /api/git/operations` 执行 `merge` 或 `rebase`。Merge 在目标分支的干净工作树中运行，Rebase 在源分支的干净工作树中运行；未提交改动、锁定的工作树或未完成的 Git 操作会阻止执行。冲突不会自动回滚，返回工作树路径供用户解决。
+- `POST /api/git/operations` 执行 `merge` 或 `rebase`；`POST /api/git/worktrees/create|delete|sync|lock` 管理 worktree；`POST /api/git/commit|checkout|fetch|push` 与 `POST /api/git/commits/action` 执行需要干净工作树的写操作。
+- `GET /api/git/state`、`GET /api/git/conflicts` 与 `POST /api/git/conflicts/action` 检测 Merge/Rebase/Cherry-pick/Revert 状态、读取三方版本，并执行采用我方/对方、标记解决、继续、中止和跳过。
+- `GET /api/git/operations/log` 读取 SQLite `git_operation_log`；`GET /api/git/reflog` 与 `POST /api/git/reflog/restore` 读取 Reflog 并把恢复点建成分支，重置当前分支必须显式确认且会先写备份引用。
+- `POST /api/git/batch` 统一预览或执行多个 Rebase、快进 Merge、worktree 同步和 Push；执行前校验全部步骤，遇到冲突立即暂停。所有写操作由路由层 `_audit` 记录前后提交与引用快照。
+- `POST /api/git/agent/task` 生成并落库 Agent 会话；`GET /api/git/agent/session/{session}`、`POST /api/git/agent/session|dispatch|pause|feedback|apply` 维护任务生成、派发、暂停、反馈和人工应用。`GET /api/git/agent/executors` 暴露 `model` 与预留的 `cli` 执行器。
+- `POST /api/git/agent/resolve` 使用当前本机模型配置执行冲突闭环：模型可请求 `list/read/search` 获取调用方、类型、测试和相邻实现，再以 `write` 返回全部冲突文件的完整内容。FlowPilot 拒绝路径逃逸、符号链接和残留冲突标记；写回前备份到 `.git/flowpilot-agent/<session>/`，随后暂存并继续 Rebase/Merge。最多 6 轮复用同一会话，完成后创建 `verification_pending` 任务，`validation` 保持 `not_run`，不得把 Git 完成误报为测试通过。当前 `model` 执行器没有终端和测试执行能力；`cli` 执行器只保留统一接口，后续 Harness 需在同一任务状态机上补齐命令执行与测试反馈。
 
-路径参数只用于 `git -C <path>`，不拼接 shell；引用和提交号分别经过正则与 `check-ref-format` 校验，所有 Git 命令 `shell=False`。接口不提供 checkout、fetch、commit 或 push。仓库的 `worktree list --porcelain` 结果会补齐路径、HEAD、detached/bare/locked 与逐 worktree 未提交文件数；分支拓扑并行计算 merge-base、领先/落后、上游与同一提交的远端/标签指向。
+路径参数只用于 `git -C <path>`，不拼接 shell；引用和提交号分别经过正则与 `check-ref-format` 校验，所有 Git 命令 `shell=False`。冲突文件路径拒绝绝对路径、`..` 和 `.git` 内部文件。写操作统一检查工作树是否干净、是否锁定、是否存在未完成的 Git 操作。仓库的 `worktree list --porcelain` 结果会补齐路径、HEAD、detached/bare/locked 与逐 worktree 未提交文件数；分支拓扑并行计算 merge-base、领先/落后、上游与同一提交的远端/标签指向。
 
 ## 3. 后端设计规范（团队开发必读）
 

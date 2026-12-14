@@ -246,7 +246,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
               h('button',{type:'button',className:'fp-row',disabled:blocked,onClick:()=>resumeChat(item.id)},
                 icon('clock'),h('span',null,item.title),h('small',null,new Date(item.updated).toLocaleString('zh-CN',{hour12:false}))),
               item.project_id&&btn('打开项目',()=>open(item.project_id),{size:'sm',disabled:blocked})))),
-        page===4&&h(Collaboration,null),
+        page===4&&h(Collaboration,{models}),
         (page===0||page===2)&&!chatting&&h(React.Fragment,null,
         (page===2||rows.length>0)&&heading(page===2?'我的项目':'最近创建',page===2?
           btn('新建项目',blank,{size:'md',icon:icon('new'),disabled:blocked}):

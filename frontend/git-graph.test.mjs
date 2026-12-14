@@ -1,7 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  graphGeometry, layoutGraph, colorFor, foldMergedTracks, LANE_COLORS,
+  graphGeometry, layoutGraph, colorFor, foldMergedTracks, remoteFocus, soloFocus,
+  summarizeRefs, LANE_COLORS,
 } from './dist/git-graph.js'
 
 test('linear history stays in one lane', () => {
@@ -97,4 +98,106 @@ test('merged side tracks are removed without dropping active branches', () => {
   }
   assert.deepEqual(foldMergedTracks(commits, topo).map(c => c.sha),
     ['head', 'merge', 'main', 'active', 'base'])
+})
+
+test('solo focus keeps main, head, worktrees and every remote mainline', () => {
+  const topo = {
+    main: 'main',
+    head: {branch: 'feat/current'},
+    worktrees: [
+      {branch: 'feat/current', bare: false},
+      {branch: 'feat/worktree', bare: false},
+      {branch: '', bare: false},
+      {branch: 'bare/ignored', bare: true},
+    ],
+    refs: [
+      {group: 'remote', name: 'origin/main'},
+      {group: 'remote', name: 'upstream/main'},
+      {group: 'remote', name: 'origin/feat/current'},
+      {group: 'branch', name: 'main'},
+    ],
+  }
+  assert.deepEqual(soloFocus(topo), [
+    'main', 'feat/current', 'feat/worktree', 'origin/main', 'upstream/main',
+  ])
+})
+
+test('solo focus follows the selected integration and tracking branches', () => {
+  const topo = {
+    main: 'develop',
+    head: {branch: 'feat/current'},
+    upstream: 'origin/feat/current',
+    worktrees: [{branch: 'feat/current', bare: false}],
+    refs: [
+      {group: 'remote', name: 'origin/develop'},
+      {group: 'remote', name: 'upstream/develop'},
+      {group: 'remote', name: 'origin/main'},
+      {group: 'remote', name: 'origin/feat/current'},
+    ],
+  }
+  assert.deepEqual(soloFocus(topo), [
+    'develop', 'feat/current', 'origin/feat/current', 'origin/develop', 'upstream/develop',
+  ])
+})
+
+test('a remote integration keeps its local counterpart and remote mainlines', () => {
+  const topo = {
+    main: 'origin/main',
+    head: {branch: 'feat/current'},
+    worktrees: [],
+    refs: [
+      {group: 'branch', name: 'main'},
+      {group: 'remote', name: 'origin/main'},
+      {group: 'remote', name: 'upstream/main'},
+    ],
+  }
+  assert.deepEqual(soloFocus(topo), [
+    'origin/main', 'feat/current', 'main', 'upstream/main',
+  ])
+})
+
+test('remote collaboration focus adds every remote branch', () => {
+  const topo = {
+    main: 'main',
+    head: {branch: 'main'},
+    worktrees: [],
+    refs: [
+      {group: 'branch', name: 'main'},
+      {group: 'remote', name: 'origin/main'},
+      {group: 'remote', name: 'origin/review/ui'},
+      {group: 'remote', name: 'upstream/main'},
+    ],
+  }
+  assert.deepEqual(remoteFocus(topo), [
+    'main', 'origin/main', 'upstream/main', 'origin/review/ui',
+  ])
+})
+
+test('same-node refs collapse into one compact summary', () => {
+  const summary = summarizeRefs([
+    {name: 'main'}, {name: 'origin/main'}, {name: 'upstream/main'}, {name: 'main'},
+  ], 2)
+  assert.deepEqual(summary.names, ['main', 'origin/main'])
+  assert.equal(summary.extra, 1)
+  assert.deepEqual(summary.all, ['main', 'origin/main', 'upstream/main'])
+})
+
+test('a focused merged remote keeps its track while other history folds', () => {
+  const commits = [
+    {sha: 'head', parents: ['main']},
+    {sha: 'main', parents: ['base']},
+    {sha: 'old-side', parents: ['base']},
+    {sha: 'base', parents: []},
+  ]
+  const topo = {
+    main_sha: 'main', head: {sha: 'head'}, merged_remote_refs: ['origin/old-side'],
+    filter: {branches: ['main', 'origin/old-side']},
+    lanes: [],
+    refs: [
+      {sha: 'main', group: 'branch', name: 'main'},
+      {sha: 'old-side', group: 'remote', name: 'origin/old-side'},
+    ],
+  }
+  assert.deepEqual(foldMergedTracks(commits, topo).map(commit => commit.sha),
+    ['head', 'main', 'old-side', 'base'])
 })

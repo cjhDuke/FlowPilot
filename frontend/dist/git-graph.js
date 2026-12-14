@@ -190,11 +190,12 @@ export function topologyLayout(commits, topo, expanded = new Set(), foldCommits 
 }
 
 // Drop merged side histories while retaining the integration line, the
-// checked-out line, and every unmerged local/remote branch.
+// checked-out line, explicitly focused branches and every unmerged branch.
 export function foldMergedTracks(commits, topo) {
   const nodes = new Map(commits.map(commit => [commit.sha, commit]))
   const keep = new Set()
   const mergedRemote = new Set(topo.merged_remote_refs || [])
+  const focused = new Set(topo.filter?.branches || [])
 
   function firstParent(sha) {
     let current = sha
@@ -209,12 +210,69 @@ export function foldMergedTracks(commits, topo) {
   firstParent(topo.main_sha)
   firstParent(topo.head?.sha)
   for (const lane of topo.lanes || []) {
-    if (!lane.merged) firstParent(lane.sha)
+    if (!lane.merged || focused.has(lane.branch)) firstParent(lane.sha)
   }
   for (const ref of topo.refs || []) {
+    if (focused.size) {
+      if (focused.has(ref.name)) firstParent(ref.sha)
+      continue
+    }
     if (ref.group === 'tag' || (ref.group === 'remote' && !mergedRemote.has(ref.name))) {
       firstParent(ref.sha)
     }
   }
   return commits.filter(commit => keep.has(commit.sha))
+}
+
+function shortRemoteBranch(name) {
+  const value = String(name || '')
+  const slash = value.indexOf('/')
+  return slash >= 0 ? value.slice(slash + 1) : value
+}
+
+// Build the default solo-development focus from the *selected* integration
+// branch instead of assuming that the repository uses "main".
+export function soloFocus(topo) {
+  const names = new Set()
+  const add = name => { if (name) names.add(name) }
+  const integration = topo?.main || ''
+  const integrationName = shortRemoteBranch(integration)
+  add(integration)
+  add(topo?.head?.branch)
+  for (const worktree of topo?.worktrees || []) {
+    if (!worktree?.bare && worktree?.branch) add(worktree.branch)
+  }
+  add(topo?.upstream)
+  for (const lane of topo?.lanes || []) {
+    if (lane?.upstream && (lane.branch === topo?.head?.branch
+        || topo?.worktrees?.some(worktree => !worktree.bare && worktree.branch === lane.branch))) {
+      add(lane.upstream)
+    }
+  }
+  for (const ref of topo?.refs || []) {
+    if (ref?.group !== 'branch' && ref?.group !== 'remote') continue
+    const refName = ref.group === 'remote' ? shortRemoteBranch(ref.name) : ref.name
+    if (integrationName ? refName === integrationName
+      : /(^|\/)(main|master)$/.test(ref.name)) {
+      add(ref.name)
+    }
+  }
+  return [...names].slice(0, 64)
+}
+
+// Remote collaboration keeps the solo baseline and adds every remote branch.
+export function remoteFocus(topo) {
+  const names = new Set(soloFocus(topo))
+  for (const ref of topo?.refs || []) {
+    if (ref?.group === 'remote' && ref.name) names.add(ref.name)
+  }
+  return [...names].slice(0, 64)
+}
+
+// Several refs commonly land on one commit (local main, origin/main,
+// upstream/main). Present them as one compact, stable summary.
+export function summarizeRefs(refs, limit = 3) {
+  const names = [...new Set((refs || []).map(ref => ref?.name).filter(Boolean))]
+  const shown = names.slice(0, Math.max(1, limit))
+  return {names: shown, extra: Math.max(0, names.length - shown.length), all: names}
 }
