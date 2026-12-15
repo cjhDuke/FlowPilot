@@ -475,8 +475,15 @@ def _remote_names(base):
             if line.strip()]
 
 
-def _run(base, args, check=True, timeout=20):
+def _run(base, args, check=True, timeout=20, env=None):
     proxy, direct = git_proxy.proxy_settings()
+    proc_env = git_proxy.subprocess_environment(proxy, direct=direct)
+    if proc_env is None:
+        proc_env = dict(os.environ)
+    else:
+        proc_env = dict(proc_env)
+    if env:
+        proc_env.update(env)
     try:
         result = subprocess.run(
             ["git", "--no-optional-locks", "-C", str(base), "-c", "core.fsmonitor=false",
@@ -484,7 +491,7 @@ def _run(base, args, check=True, timeout=20):
             capture_output=True,
             stdin=subprocess.DEVNULL,
             timeout=timeout,
-            env=git_proxy.subprocess_environment(proxy, direct=direct),
+            env=proc_env,
         )
     except FileNotFoundError as error:
         raise GitError("未找到 Git，请先安装 Git 并加入 PATH。") from error
@@ -1823,7 +1830,7 @@ def resolve_conflict(repo=None, path="", action="continue", file=""):
         if remaining:
             raise GitError(f"还有 {len(remaining)} 个文件没有解决："
                            + "、".join(remaining[:6]))
-    result = _run(target, ["-c", "core.editor=true", *args], check=False, timeout=120)
+    result = _run(target, ["-c", "core.editor=true", *args], check=False, timeout=120, env={"GIT_EDITOR": ":"})
     if result.returncode:
         raise GitError(f"{label} {action} 失败：{_failure_text(result)}")
     state = operation_state(repo=repo, path=path)

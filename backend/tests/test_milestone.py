@@ -33,7 +33,7 @@ def test_frontend_assets_are_not_served_from_stale_cache(service):
     assert index.status_code == 200
     assert index.headers["cache-control"] == "no-store"
     assert "index-BZ97gVYu.js?v=glisse5" in index.text
-    assert "collaboration.css?v=collab11" in index.text
+    assert "collaboration.css?v=collab15" in index.text
     vendor = client.get("/vendor/glisse.js?v=glisse5")
     assert vendor.status_code == 200
     assert vendor.headers["cache-control"] == "no-store"
