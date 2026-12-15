@@ -243,6 +243,13 @@ body.is-embedded .fp-home.fp-s1 {
 }
 .fp-tools .fp-preview-action:not(:disabled) { color: white; }
 
+.fp-empty-guide {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 4px 2px;
+}
+
 .bind-inline {
   display: flex;
   align-items: center;
@@ -524,9 +531,24 @@ body.is-embedded .fp-home.fp-s1 {
   color: var(--muted);
   white-space: nowrap;
 }
-.fp-row .row-arrow {
-  color: #6b7d99;
-  font-size: 17px;
+.fp-kind-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 500;
+  background: rgba(65,118,230,0.1);
+  color: #2b59b5;
+  white-space: nowrap;
+}
+.fp-accepted-card {
+  margin: 12px 0;
+  padding: 16px;
+  border-radius: 12px;
+  background: rgba(230,242,255,0.85);
+  border: 1px solid rgba(65,118,230,0.25);
+  box-shadow: 0 4px 16px rgba(32,62,118,0.06);
 }
 
 /* Preview / Detail / Diff clean high-contrast sheet */
@@ -643,4 +665,15 @@ body.is-embedded .fp-home.fp-s1 {
   .fp-purpose { font-size: 14px; }
   .fp-wb-head .fp-wb-sub { margin-top: 10px; }
   .fp-home.fp-s1 .fp-wb-head { margin-bottom: 16px; }
+}
+
+@media (max-width: 390px) {
+  .fp-home.fp-s1 { width: calc(100% - 16px); padding-top: 16px; }
+  .card-head { flex-wrap: wrap; gap: 8px; }
+  .repo-switcher { width: 100%; grid-template-columns: minmax(0, 1fr) auto; }
+  .bind-inline { flex-direction: column; align-items: stretch; }
+  .bind-inline input { width: 100%; min-width: 0; }
+  .fp-tools { flex-direction: column; align-items: stretch; }
+  .fp-tools .fp-choice { width: 100%; max-width: 100%; }
+  .fp-tools .fp-preview-action { margin-left: 0; width: 100%; }
 }

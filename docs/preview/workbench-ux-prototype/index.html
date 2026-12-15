@@ -1,0 +1,656 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>FlowPilot - 代码工作台交互原型 (A阶段)</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <!-- 顶部原型审核控制条 -->
+  <header class="prototype-control-bar" id="prototypeControlBar">
+    <div class="control-bar-left">
+      <span class="control-badge">A 阶段交互原型</span>
+      <span class="control-desc">纯本地模拟，不调用模型</span>
+    </div>
+    
+    <div class="control-groups">
+      <!-- 1. 状态快捷切换 -->
+      <div class="control-group">
+        <span class="group-label">状态:</span>
+        <div class="control-buttons" id="stateSwitchButtons">
+          <button class="ctrl-btn" data-state="1">1. 空状态</button>
+          <button class="ctrl-btn active" data-state="2">2. 已选项目</button>
+          <button class="ctrl-btn" data-state="3">3. 工具不可用</button>
+          <button class="ctrl-btn" data-state="4">4. 分析完成</button>
+          <button class="ctrl-btn" data-state="5">5. 待验收</button>
+          <button class="ctrl-btn" data-state="6">6. 已接受</button>
+        </div>
+      </div>
+
+      <!-- 2. 导航入口方案 -->
+      <div class="control-group">
+        <span class="group-label">导航方案:</span>
+        <div class="control-buttons" id="navSchemeButtons">
+          <button class="ctrl-btn active" data-scheme="A">方案A: 原首页优先</button>
+          <button class="ctrl-btn" data-scheme="B">方案B: 代码工作台优先</button>
+        </div>
+      </div>
+
+      <!-- 3. 视口预览切换 -->
+      <div class="control-group">
+        <span class="group-label">视口:</span>
+        <div class="control-buttons" id="viewportButtons">
+          <button class="ctrl-btn active" data-viewport="desktop">桌面宽屏</button>
+          <button class="ctrl-btn" data-viewport="390">390px 窄屏</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <!-- 外层视口包裹器 (支持 390px 切换) -->
+  <div class="viewport-wrapper desktop-view" id="viewportWrapper">
+    <div class="app-shell" id="appShell">
+      
+      <!-- 左侧导航栏 -->
+      <aside class="app-sidebar" id="appSidebar">
+        <div class="sidebar-brand">
+          <div class="brand-icon">FP</div>
+          <span class="brand-name">FlowPilot</span>
+        </div>
+
+        <nav class="sidebar-nav" id="sidebarNavList">
+          <!-- 动态生成的导航项 -->
+        </nav>
+
+        <div class="sidebar-footer">
+          <div class="sidebar-user">
+            <div class="user-avatar">FP</div>
+            <div class="user-info">
+              <span class="user-name">本地运行</span>
+              <span class="user-tier">127.0.0.1</span>
+            </div>
+          </div>
+        </div>
+      </aside>
+
+      <!-- 主内容区 -->
+      <main class="app-main">
+        
+        <!-- ================= 新增：文档首页预览面板 (#panel-doc-home) ================= -->
+        <section class="workbench-panel" id="panel-doc-home" style="display: none;">
+          <div class="empty-hero-card glass-card">
+            <div class="empty-icon-wrap" style="background: rgba(41, 128, 185, 0.1); color: #2980b9;">
+              <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line><polyline points="10 9 9 9 8 9"></polyline></svg>
+            </div>
+            <h2>FlowPilot 文档整理与报告流</h2>
+            <p class="empty-subtitle">整理文档、生成分析报告走这里。若需理解和修改本地 Git 项目，请前往「代码工作台」。</p>
+            
+            <div class="empty-actions">
+              <button class="btn btn-primary btn-lg" id="gotoCodeWorkbenchFromDoc">
+                打开代码工作台 &rarr;
+              </button>
+            </div>
+
+            <div class="input-card glass-card" style="margin-top: 24px; text-align: left;">
+              <label class="sum-label" style="margin-bottom: 8px; display: block;">文档问答与整理输入区（示意）</label>
+              <textarea class="form-textarea" placeholder="在此输入需要整理的文档内容或提问..."></textarea>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================= 状态 1：空状态 ================= -->
+        <section class="workbench-panel" id="panel-state-1" style="display: none;">
+          <div class="empty-hero-card glass-card">
+            <div class="empty-icon-wrap">
+              <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
+            </div>
+            <h2>从选择一个 Git 项目开始</h2>
+            <p class="empty-subtitle">FlowPilot 将在本地安全副本或只读模式下分析或修改您的代码库。</p>
+            
+            <div class="empty-actions">
+              <button class="btn btn-primary btn-lg" id="selectGitProjectBtn">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
+                选择项目文件夹
+              </button>
+              <button class="btn btn-secondary" id="selectNonGitFolderBtn">
+                模拟选到普通文件夹
+              </button>
+            </div>
+
+            <!-- 普通文件夹提示弹窗/横幅 (模拟) -->
+            <div class="alert-banner warning-banner" id="nonGitAlert" style="display: none;">
+              <strong>提示：</strong>所选目录不是 Git 项目。请选择包含 Git 历史的项目根目录，FlowPilot 不会自动初始化仓库。
+            </div>
+
+            <div class="empty-help-text">
+              <strong>如何找到项目根目录：</strong>通常是包含 <code>.git</code> 文件夹和项目代码（如 <code>package.json</code> 或 <code>README.md</code>）的那一层文件夹。
+            </div>
+
+            <div class="collapse-trigger-wrap">
+              <button class="text-link-btn" id="togglePathInputBtn">粘贴本地路径 ▾</button>
+            </div>
+            
+            <div class="path-input-dropdown" id="pathInputDropdown" style="display: none;">
+              <div class="input-group">
+                <input type="text" class="form-input" placeholder="例如：C:\Users\Name\Projects\my-awesome-repo" value="C:\Projects\personal-portfolio-website-2026-redesign">
+                <button class="btn btn-dark" id="confirmPathBtn">确认绑定</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================= 状态 2：已选项目 (默认) ================= -->
+        <section class="workbench-panel" id="panel-state-2">
+          
+          <!-- 工作台头部 -->
+          <div class="workbench-header">
+            <div class="header-titles">
+              <h1>代码工作台</h1>
+              <p>选一个电脑上的代码项目，让 AI 帮你看懂它、找问题或修改功能。你可以先看改动和测试结果，再决定是否采用。</p>
+            </div>
+          </div>
+
+          <!-- 项目选择与添加行 -->
+          <div class="project-selector-row">
+            <div class="current-project-group">
+              <span class="label-muted">当前项目</span>
+              
+              <!-- 自定义下拉选择器 (禁止原生 select) -->
+              <div class="custom-dropdown" id="projectDropdown">
+                <button class="dropdown-toggle-btn" id="projectDropdownToggle">
+                  <span class="project-name-text" id="currentProjectNameText" title="personal-portfolio-website-2026-redesign">personal-portfolio-website-2026-redesign</span>
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"></polyline></svg>
+                </button>
+                <div class="dropdown-menu-list" id="projectDropdownMenu" style="display: none;">
+                  <div class="dropdown-item active" data-project="personal-portfolio-website-2026-redesign">
+                    <div class="item-main">
+                      <span class="name" title="personal-portfolio-website-2026-redesign">personal-portfolio-website-2026-redesign</span>
+                      <span class="badge badge-warn">2 处未提交改动</span>
+                    </div>
+                    <span class="path">C:\Projects\personal-portfolio-website-2026-redesign</span>
+                  </div>
+                  <div class="dropdown-item" data-project="flowpilot-desktop-app">
+                    <div class="item-main">
+                      <span class="name" title="flowpilot-desktop-app">flowpilot-desktop-app</span>
+                      <span class="badge badge-success">工作区干净</span>
+                    </div>
+                    <span class="path">C:\Projects\flowpilot-desktop-app</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <button class="btn btn-outline btn-sm" id="addProjectBtn">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
+              添加项目
+            </button>
+          </div>
+
+          <!-- 未提交修改简短提示 (仅 personal-portfolio 显示) -->
+          <div class="uncommitted-notice" id="uncommittedNotice">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="8" x2="12" y2="12"></line><line x1="12" y1="16" x2="12.01" y2="16"></line></svg>
+            <span>提示：原仓库有 2 处未提交修改，本次分析或修改基于最近一次提交（HEAD），不会包含这些未提交内容。</span>
+          </div>
+
+          <!-- 统一输入框卡片 -->
+          <div class="input-card glass-card">
+            <div class="textarea-wrapper">
+              <textarea class="prompt-textarea" id="mainPromptInput" placeholder="希望 AI 帮你做什么？例如，让手机上的导航菜单可以折叠。"></textarea>
+            </div>
+
+            <!-- 示例问题快捷填充 -->
+            <div class="quick-examples">
+              <span class="ex-label">示例：</span>
+              <button class="ex-chip" data-text="这个项目是做什么的？">这个项目是做什么的？</button>
+              <button class="ex-chip" data-text="怎么运行？">怎么运行？</button>
+              <button class="ex-chip" data-text="帮我排查问题">帮我排查问题</button>
+              <button class="ex-chip" data-text="手机上导航菜单太宽，帮我看看">手机上导航菜单太宽，帮我看看</button>
+            </div>
+
+            <!-- 操作栏 -->
+            <div class="card-action-bar">
+              <div class="mode-capsules" id="modeCapsules">
+                <button class="mode-chip active" data-mode="read">了解项目</button>
+                <button class="mode-chip" data-mode="debug">排查问题</button>
+                <button class="mode-chip" data-mode="modify">修改功能</button>
+              </div>
+
+              <div class="submit-action-group">
+                <span class="readonly-hint-inline" id="readModeHint" style="display: none;">当前为只读分析，如需直接修改代码可手动切换到「修改功能」</span>
+                <button class="btn btn-primary" id="previewTaskBtn" disabled>
+                  预览只读任务 &rarr;
+                </button>
+              </div>
+            </div>
+
+            <!-- 输入框下方次级行 (更多选项 & 项目设置) -->
+            <div class="card-sub-footer">
+              <button class="text-link-btn" id="toggleMoreOptionsBtn">更多选项 ▾</button>
+              <button class="text-link-btn" id="openSettingsModalBtn">项目设置</button>
+            </div>
+
+            <!-- 更多选项展开区 -->
+            <div class="more-options-drawer" id="moreOptionsDrawer" style="display: none;">
+              <div class="option-row">
+                <label>执行工具：</label>
+                <div class="tool-selector-group" id="toolSelectorGroup">
+                  <button class="tool-btn active" data-tool="codex">本机 Codex</button>
+                  <button class="tool-btn" data-tool="aliyun">阿里云在线通道</button>
+                </div>
+              </div>
+
+              <!-- 指定文件与行号 (阿里云必填) -->
+              <div class="option-row" id="fileSpecifyRow" style="display: none;">
+                <label>指定文件与行号 <span class="required-star">*</span>：</label>
+                <input type="text" class="form-input" id="specifiedFileInput" placeholder="例如：src/components/Header.tsx:19-54 (阿里云通道必填)">
+              </div>
+
+              <div class="option-row">
+                <label>验收要求：</label>
+                <input type="text" class="form-input" placeholder="例如：桌面布局不变，390px 宽度菜单可折叠">
+              </div>
+
+              <div class="option-row" id="targetBranchRow" style="display: none;">
+                <label>目标分支：</label>
+                <input type="text" class="form-input" value="flowpilot/mobile-nav-collapse">
+              </div>
+            </div>
+          </div>
+
+          <!-- 最近任务区 -->
+          <div class="recent-tasks-section">
+            <h3 class="section-title">最近任务</h3>
+            <div class="task-cards-list">
+              <div class="task-card-item">
+                <div class="task-item-left">
+                  <span class="task-title-text">手机导航菜单折叠</span>
+                  <div class="task-tags">
+                    <span class="badge badge-modify">副本修改</span>
+                    <span class="badge badge-warn">等你验收</span>
+                  </div>
+                </div>
+                <button class="btn btn-sm btn-outline" id="goToState5Btn">查看改动</button>
+              </div>
+
+              <div class="task-card-item">
+                <div class="task-item-left">
+                  <span class="task-title-text">手机上导航菜单太宽，帮我看看</span>
+                  <div class="task-tags">
+                    <span class="badge badge-read">只读分析</span>
+                    <span class="badge badge-success">已有分析</span>
+                  </div>
+                </div>
+                <button class="btn btn-sm btn-outline" id="goToState4Btn">查看建议</button>
+              </div>
+            </div>
+          </div>
+
+        </section>
+
+        <!-- ================= 状态 3：工具不可用 ================= -->
+        <section class="workbench-panel" id="panel-state-3" style="display: none;">
+          <div class="workbench-header">
+            <div class="header-titles">
+              <h1>代码工作台</h1>
+              <p>选一个电脑上的代码项目，让 AI 帮你看懂它、找问题或修改功能。</p>
+            </div>
+          </div>
+
+          <!-- 高对比度错误恢复卡 -->
+          <div class="error-recovery-card">
+            <div class="error-icon-box">
+              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="var(--danger)" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="8" x2="12" y2="12"></line><line x1="12" y1="16" x2="12.01" y2="16"></line></svg>
+            </div>
+            <div class="error-content">
+              <h3>本机 Codex 当前不可用（未检测到登录态）</h3>
+              <p>后端检测返回：本机 Codex CLI 已安装，但尚未完成账号登录。FlowPilot 不会静默切换到其他在线外发通道。</p>
+              <div class="recovery-buttons">
+                <button class="btn btn-dark btn-sm" id="retryCodexLoginBtn">登录后重新检测</button>
+                <button class="btn btn-outline btn-sm" id="switchToAliyunBtn">改用阿里云在线通道</button>
+                <button class="btn btn-text btn-sm" id="goToSettingsBtn">保留输入先去设置</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- 保留用户原文的输入框卡片 -->
+          <div class="input-card glass-card disabled-overlay-box">
+            <div class="textarea-wrapper">
+              <textarea class="prompt-textarea" id="retainedPromptInput">手机上导航菜单太宽，帮我看看</textarea>
+            </div>
+            <div class="card-action-bar">
+              <div class="mode-capsules">
+                <button class="mode-chip active">了解项目</button>
+              </div>
+              <button class="btn btn-primary" disabled>
+                预览只读任务 &rarr;
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================= 状态 4：分析完成 ================= -->
+        <section class="workbench-panel" id="panel-state-4" style="display: none;">
+          
+          <div class="breadcrumb-bar">
+            <button class="back-link-btn" id="backToHomeFromState4">&larr; 返回工作台首页</button>
+            <div class="status-badge-group">
+              <span class="badge badge-success-soft">只读分析完成</span>
+              <span class="badge badge-gray">原仓库未改动</span>
+            </div>
+          </div>
+
+          <div class="analysis-echo-banner">
+            <span class="echo-label">原始需求：</span>
+            <span class="echo-text">手机上导航菜单太宽，帮我看看</span>
+            <span class="echo-project">（项目：personal-portfolio-website-2026-redesign）</span>
+          </div>
+
+          <!-- 白底高对比度报告卡片 -->
+          <div class="report-card-white">
+            <div class="report-section-title">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--send)" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line><polyline points="10 9 9 9 8 9"></polyline></svg>
+              <h3>AI 分析报告与修改建议</h3>
+            </div>
+
+            <div class="report-block">
+              <h4>1. 结论与原因</h4>
+              <p>桌面端导航栏使用了固定最小宽度与横向不换行布局，在 390px 手机屏幕下会超出视口宽度并遮挡正文。</p>
+            </div>
+
+            <div class="report-block">
+              <h4>2. 代码依据</h4>
+              <p class="code-ref-list">
+                <code>src/styles/nav.css</code>（第 42–68 行）、<code>src/components/Header.tsx</code>（第 19–54 行）
+              </p>
+            </div>
+
+            <div class="report-block">
+              <h4>3. 修改建议（勾选后可一键带入修改任务）</h4>
+              <div class="checklist-items">
+                <label class="check-item-label">
+                  <input type="checkbox" checked class="report-checkbox">
+                  <span>在 768px 以下断点折叠导航项，改为菜单按钮展开。</span>
+                </label>
+                <label class="check-item-label">
+                  <input type="checkbox" checked class="report-checkbox">
+                  <span>保留桌面端现有横向排布与间距，不改桌面样式。</span>
+                </label>
+              </div>
+            </div>
+
+            <!-- 底部下一步操作区 -->
+            <div class="report-footer-actions">
+              <button class="btn btn-primary" id="applySuggestionsBtn">
+                按建议修改 &rarr;
+              </button>
+              <button class="btn btn-outline" id="continueAskingBtn">
+                继续提问
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================= 状态 5：待验收 ================= -->
+        <section class="workbench-panel" id="panel-state-5" style="display: none;">
+          
+          <div class="breadcrumb-bar">
+            <button class="back-link-btn" id="backToHomeFromState5">&larr; 返回工作台首页</button>
+            <div class="status-badge-group" id="state5BadgeGroup">
+              <span class="badge badge-warn-soft" id="state5StatusBadge">等你验收 · 1 项必选检查失败</span>
+            </div>
+          </div>
+
+          <!-- 核心摘要卡 -->
+          <div class="summary-highlight-card glass-card">
+            <div class="summary-col">
+              <span class="sum-label">修改了什么</span>
+              <p class="sum-val">在隔离副本修改了 2 个文件（<code>src/styles/nav.css</code>、<code>src/components/Header.tsx</code>），新增 768px 以下折叠菜单。</p>
+            </div>
+            <div class="summary-col risk-col">
+              <span class="sum-label">检查结果概览与风险提示</span>
+              <p class="sum-val text-warn" id="riskWarningText">检查命令运行在临时副本中，仍具有本机账户权限，并非操作系统安全沙箱。原分支与线上网站未受影响。</p>
+            </div>
+          </div>
+
+          <!-- 检查清单与结果区 -->
+          <div class="checklist-container-white">
+            <div class="checklist-header-row">
+              <h3>自动化与人工验收检查项</h3>
+              <div class="checklist-actions-top">
+                <button class="btn btn-sm btn-outline" id="toggleChecklistConfigBtn">配置检查清单</button>
+              </div>
+            </div>
+
+            <!-- 检查清单配置面板 (折叠) -->
+            <div class="config-drawer" id="checklistConfigDrawer" style="display: none;">
+              <p class="drawer-tip">保存只更新配置，不执行命令。可快速切换检查模板：</p>
+              <div class="template-chips">
+                <button class="template-chip active">人工检查</button>
+                <button class="template-chip active">Node 测试</button>
+                <button class="template-chip">Python 测试</button>
+              </div>
+            </div>
+
+            <!-- 检查项 1：自动测试失败 (默认展开) -->
+            <div class="check-item-card failed-item" id="autoTestCheckCard">
+              <div class="check-item-top">
+                <div class="item-title-box">
+                  <span class="status-dot red"></span>
+                  <strong>必选 · 自动测试 · Node 导航断点测试</strong>
+                </div>
+                <span class="badge badge-danger">失败（基准通过 / 候选失败）</span>
+              </div>
+
+              <!-- 失败摘要 (始终可见) -->
+              <div class="failure-summary-box">
+                <strong>失败摘要：</strong>390px 视口下 <code>.nav-links</code> 仍为 <code>display: flex</code>，未收起。
+              </div>
+
+              <div class="check-item-btns">
+                <button class="btn btn-sm btn-outline" id="toggleDiffViewBtn">查看对应差异</button>
+                <button class="btn btn-sm btn-dark" id="openFeedbackBoxBtn">填写修正意见并退回</button>
+              </div>
+
+              <!-- 退回意见输入框 (折叠) -->
+              <div class="feedback-input-drawer" id="feedbackInputDrawer" style="display: none;">
+                <textarea class="form-textarea" id="feedbackTextarea">请修正 768px 断点媒体查询优先级，确保 390px 下默认折叠</textarea>
+                <div class="drawer-actions">
+                  <button class="btn btn-sm btn-primary" id="returnAndReverifyBtn">退回并重新验证（模拟）</button>
+                  <button class="btn btn-sm btn-text" id="cancelFeedbackBtn">取消</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- 检查项 2：人工检查项 -->
+            <div class="check-item-card manual-item" id="manualCheckCard">
+              <div class="check-item-top">
+                <div class="item-title-box">
+                  <span class="status-dot gray" id="manualStatusDot"></span>
+                  <strong>必选 · 人工检查 · 手机与桌面宽度实测</strong>
+                </div>
+                <span class="badge badge-gray" id="manualBadge">待登记</span>
+              </div>
+              <div class="manual-check-body">
+                <input type="text" class="form-input" id="manualNoteInput" placeholder="填写观察结果，例如：390px 菜单可正常折叠展开，1280px 桌面布局不变">
+                <button class="btn btn-sm btn-secondary" id="registerManualPassBtn">登记人工通过</button>
+              </div>
+              <div class="notice-muted-sm">
+                人工检查不能替代已配置的必选自动检查。
+              </div>
+            </div>
+
+            <!-- 可折叠技术详情 -->
+            <div class="tech-details-accordion">
+              <button class="accordion-toggle-btn" id="toggleTechDetailsBtn">
+                <span>查看完整代码差异 (2 个文件) & 检查命令、退出码与历史证据</span>
+                <span>▾</span>
+              </button>
+              
+              <div class="accordion-content" id="techDetailsContent" style="display: none;">
+                <div class="diff-block">
+                  <div class="diff-file-title">src/styles/nav.css</div>
+                  <pre class="diff-pre"><code><span class="line-removed">- .nav-links { display: flex; gap: 24px; }</span>
+<span class="line-added">+ @media (min-width: 769px) {</span>
+<span class="line-added">+   .nav-links { display: flex; gap: 24px; }</span>
+<span class="line-added">+ }</span>
+<span class="line-added">+ @media (max-width: 768px) {</span>
+<span class="line-added">+   .nav-links { display: none; }</span>
+<span class="line-added">+   .nav-links.open { display: flex; flex-direction: column; }</span>
+<span class="line-added">+ }</span></code></pre>
+                </div>
+
+                <div class="execution-evidence-meta">
+                  <p><strong>基准提交：</strong><code>3a19e2f</code> | <strong>候选提交：</strong><code>8f3a2c1</code></p>
+                  <p><strong>程序参数：</strong><code>npm test -- --viewport=390</code> | <strong>工作目录：</strong><code>C:\Projects\.flowpilot\workspaces\repo-copy</code></p>
+                  <p><strong>退出码：</strong><code class="text-danger" id="exitCodeVal">1 (Failed)</code> | <strong>时间戳：</strong><code>2026-12-15 10:28:12</code></p>
+                </div>
+              </div>
+            </div>
+
+          </div>
+
+          <!-- 底部接受交付区 -->
+          <div class="delivery-action-bar">
+            <div class="delivery-status-msg" id="deliveryStatusMsg">
+              还有 1 项必选自动检查失败、1 项人工检查未登记，暂不能接受
+            </div>
+            <button class="btn btn-success btn-lg" id="acceptDeliveryBtn" disabled>
+              接受并交付到本地分支
+            </button>
+          </div>
+
+        </section>
+
+        <!-- ================= 状态 6：已接受 ================= -->
+        <section class="workbench-panel" id="panel-state-6" style="display: none;">
+          <div class="success-hero-card glass-card">
+            <div class="success-icon-box">
+              <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="var(--success)" stroke-width="2"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"></path><polyline points="22 4 12 14.01 9 11.01"></polyline></svg>
+            </div>
+            <h2>交付成功！改动已安全保存</h2>
+            
+            <div class="success-details-box">
+              <div class="detail-row">
+                <span class="label">本地分支名：</span>
+                <code class="branch-code" id="branchCodeText">flowpilot/mobile-nav-collapse</code>
+                <button class="btn btn-xs btn-outline" id="copyBranchBtn">复制分支名</button>
+              </div>
+              <div class="detail-row">
+                <span class="label">交付提交：</span>
+                <code>8f3a2c1</code>
+              </div>
+            </div>
+
+            <div class="safety-boundary-notice">
+              <strong>安全边界说明：</strong>改动已保存到你的本地新分支，尚未合入原分支（main），也尚未发布到线上网站。原工作区未提交内容未被覆盖。
+            </div>
+
+            <div class="success-actions">
+              <button class="btn btn-outline" id="viewEvidenceBtn">查看检查证据</button>
+              <button class="btn btn-primary" id="backToHomeFromState6">返回工作台首页</button>
+            </div>
+          </div>
+        </section>
+
+      </main>
+    </div>
+  </div>
+
+  <!-- 添加项目轻量弹窗 (Modal) -->
+  <div class="modal-backdrop" id="addProjectModal" style="display: none;">
+    <div class="modal-card glass-card">
+      <div class="modal-header">
+        <h3>添加 Git 项目</h3>
+        <button class="close-modal-btn" id="closeModalBtn">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p>选择本地存放的 Git 项目文件夹，或粘贴路径：</p>
+        <input type="text" class="form-input" placeholder="C:\Projects\my-new-project" id="newProjectPathInput">
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-outline" id="cancelModalBtn">取消</button>
+        <button class="btn btn-dark" id="submitNewProjectBtn">确认添加并关联</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 任务确认预览弹窗 (从状态2点击预览进入) -->
+  <div class="modal-backdrop" id="taskPreviewModal" style="display: none;">
+    <div class="modal-card glass-card modal-lg">
+      <div class="modal-header">
+        <h3 id="previewModalTitle">任务确认预览</h3>
+        <button class="close-modal-btn" id="closePreviewModalBtn">&times;</button>
+      </div>
+      <div class="modal-body" id="previewModalBody">
+        <!-- 动态生成预览详情 -->
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-outline" id="cancelPreviewBtn">返回修改</button>
+        <button class="btn btn-primary" id="confirmAndStartBtn">确认并开始（模拟）</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 项目设置面板 (Modal) -->
+  <div class="modal-backdrop" id="settingsModal" style="display: none;">
+    <div class="modal-card glass-card modal-lg">
+      <div class="modal-header">
+        <h3>项目设置</h3>
+        <button class="close-modal-btn" id="closeSettingsModalBtn">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="setting-row">
+          <span class="label">项目名称：</span>
+          <span class="val" id="settingsProjectName">personal-portfolio-website-2026-redesign</span>
+        </div>
+        <div class="setting-row">
+          <span class="label">本地路径：</span>
+          <span class="val" id="settingsLocalPath">C:\Projects\personal-portfolio-website-2026-redesign</span>
+        </div>
+        <div class="setting-row">
+          <span class="label">当前分支：</span>
+          <span class="val" id="settingsBranchName">main (2 uncommitted changes)</span>
+        </div>
+        <div class="setting-row">
+          <span class="label">项目检查清单：</span>
+          <a href="#" class="text-link">配置默认检查项 (Node / Python / 人工) &rarr;</a>
+        </div>
+        <div class="setting-danger-zone">
+          <button class="btn btn-sm btn-danger" id="unbindProjectBtn">解除绑定 (仅移除关联，不删除电脑原仓库)</button>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-primary" id="saveSettingsBtn">保存并关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 新增：状态5接受交付二次确认弹窗 -->
+  <div class="modal-backdrop" id="deliveryConfirmModal" style="display: none;">
+    <div class="modal-card glass-card">
+      <div class="modal-header">
+        <h3>确认接受并交付到本地分支</h3>
+        <button class="close-modal-btn" id="closeDeliveryModalBtn">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p style="margin-bottom: 12px;">请确认本次交付的目标信息：</p>
+        <div style="background: rgba(65,118,230,0.06); padding: 14px; border-radius: 12px; font-size: 13px; display: flex; flex-direction: column; gap: 8px;">
+          <div><strong>目标本地分支：</strong><code class="branch-code">flowpilot/mobile-nav-collapse</code></div>
+          <div><strong>候选提交哈希：</strong><code>8f3a2c1</code></div>
+          <div style="color: var(--muted); font-size: 12px; margin-top: 4px;">提示：确认后将写入本地新分支，<strong>不会自动合入原主干分支（main）</strong>，也<strong>不会自动发布到线上网站</strong>。原工作区未提交内容保持不变。</div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-outline" id="cancelDeliveryModalBtn">取消</button>
+        <button class="btn btn-success" id="confirmDeliveryModalBtn">确认交付（写入本地分支）</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 页面内轻提示 Toast 容器 -->
+  <div class="toast-container" id="toastContainer"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>

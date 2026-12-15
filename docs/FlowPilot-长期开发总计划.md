@@ -12,6 +12,7 @@
 | 路线状态 | S0、旧版 S2 已通过。新版 S1/S2 本机 Codex 工作台已通过用户实机验收。S3.1–S3.4 开发及自动化验证完成，待用户验收 |
 | 最近核对 | 2026-12-14，S1/S2 收尾提交 `ba71358`，S3.1 提交 `cad9e01`，S3 整体验收见第 08 节。既有未跟踪文件 `agent.md` 保持原样 |
 | 首个动作 | 在仓库根目录双击 FlowPilot.exe，按 [S3 验收说明](preview/s3/README.md) 试用。用户验收前不进入 S4 |
+| 体验简化交接 | [代码工作台简化与新手体验计划](FlowPilot-代码工作台简化与新手体验计划.md) · 首轮简化已完成，后续方案待审核，S3 验收状态不变 |
 | 验收 / 证据 | [S0 基线](preview/s0/README.md) · [备份恢复](preview/s0/recovery.md) · [三类对照](preview/s0/comparison.md) · [S1 通道与缺口](preview/s1/README.md#analysis-channels) · [S2 已验收交付](preview/s2/README.md) |
 | 当前阻塞或待决策 | 待用户验收 S3。检查运行在临时副本中，仍具本机账户权限。详见 [三类对照](preview/s3/comparison.md) |
 | 更新方式 | 在这份文件原位更新本表、阶段总表和末尾决策记录。每次暂停写清下一步、未完成项、证据位置与需要用户决定的事项 |

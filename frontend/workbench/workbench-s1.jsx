@@ -55,6 +55,8 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
   const [ranges, setRanges] = useState({})
   const [task, setTask] = useState(null)
   const [preview, setPreview] = useState(null)
+  const [changeItems, setChangeItems] = useState([])
+  const [openChangeId, setOpenChangeId] = useState('')
 
   const [mode, setMode] = useState('analyze')
   const [prefill, setPrefill] = useState(null)
@@ -74,16 +76,19 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
   const [retrySnapshot, setRetrySnapshot] = useState(null)
   const [diag, setDiag] = useState(null)
   const expectedTaskNavigation = useRef(null)
+  const draftsRef = useRef({})
 
   async function load(t) {
-    const [r, ts, toolInfo, aliyunInfo] = await Promise.all([
+    const [r, ts, changesData, toolInfo, aliyunInfo] = await Promise.all([
       call('/repositories', t),
       call('/tasks', t),
+      call('/changes', t).catch(() => ({ items: [] })),
       call('/tools/codex', t),
       call('/tools/aliyun', t),
     ])
     setRepos(r)
     setTasks(ts)
+    setChangeItems(changesData?.items || [])
     setTool(toolInfo)
     setAliyun(aliyunInfo)
     setSelectedTool((current) =>
@@ -319,6 +324,18 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
     f.toLowerCase().includes(fileSearch.toLowerCase())
   )
   const repoTasks = tasks.filter((t) => !selected || String(t.repository_id) === String(selected.id))
+  const repoChanges = selected ? changeItems.filter((c) => String(c.repository_id) === String(selected.id)) : []
+  const combinedRecent = [...repoTasks.map((t) => ({ ...t, _type: 'analyze' })), ...repoChanges.map((c) => ({ ...c, _type: 'change' }))]
+    .sort((a, b) => {
+      const ta = new Date(a.updated_at || a.created_at || 0).getTime()
+      const tb = new Date(b.updated_at || b.created_at || 0).getTime()
+      if (ta !== tb) return tb - ta
+      return 0
+    })
+  const changeStatusLabels = {
+    draft: '待确认', produced: '等你验收', accepted: '已接受', kept: '已保留',
+    failed: '失败', cancelled: '已取消', interrupted: '已中断', discarded: '已放弃',
+  }
 
   if (activeTask) {
     return (
@@ -387,21 +404,40 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
               <div className="fp-sheet-head">
                 <h3>第 #{a.number} 次分析 · {labels[a.status] || a.status}</h3>
                 {a.report && (
-                  <Button
-                    variant="filled"
-                    size="md"
-                    onClick={() => {
-                      setPrefill({
-                        goal: a.report.summary || activeTask.goal,
-                        file: a.report.references?.[0]?.path || activeTask.files?.[0] || '',
-                      })
-                      setMode('changes')
-                      setTask(null)
-                      location.hash = 'local'
-                    }}
-                  >
-                    按此分析去修改代码 ›
-                  </Button>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                    <Button
+                      variant="filled"
+                      size="md"
+                      onClick={() => {
+                        const selectedFiles = a.report.references?.map((r) => r.path).filter(Boolean) || []
+                        const firstFile = selectedFiles[0] || activeTask.files?.[0] || ''
+                        const selectedPlan = (a.report.plan || []).map((item, idx) => `${idx + 1}. ${item}`).join('\n')
+                        const enhancedGoal = `${activeTask.goal}\n\n实施计划：\n${selectedPlan}`
+                        setPrefill({
+                          goal: enhancedGoal,
+                          file: firstFile,
+                          acceptance: activeTask.acceptance || a.report.checks?.join('；') || '',
+                        })
+                        setOpenChangeId('')
+                        setMode('changes')
+                        setTask(null)
+                        location.hash = 'local'
+                      }}
+                    >
+                      按此分析去修改代码 ›
+                    </Button>
+                    <Button
+                      size="md"
+                      onClick={() => {
+                        setGoal('')
+                        setTask(null)
+                        setPreview(null)
+                        location.hash = 'local'
+                      }}
+                    >
+                      继续提问
+                    </Button>
+                  </div>
                 )}
               </div>
               {a.error && <p role="alert" className="fp-error">{a.error}</p>}
@@ -474,16 +510,16 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
       <div className="fp-wb-head">
         <h1>代码工作台</h1>
         <p className="fp-purpose">
-          {!selected ? '选择电脑里的 Git 项目，让 AI 帮你读懂代码、排查问题或修改功能。'
-            : mode === 'analyze' ? '先问 AI 项目怎么运行、哪里出了问题。看完分析，你再决定要不要改代码。'
-              : '说清想改什么，AI 会在独立副本里修改。你可以检查结果，再决定是否接受。'}
+          {!selected ? '选一个电脑上的代码项目，让 AI 帮你看懂它、找问题或修改功能。你可以先看改动和测试结果，再决定是否采用。'
+            : mode === 'analyze' ? '先问 AI 项目怎么运行、哪里出了问题（只读分析，不改代码）。看完建议后再决定要不要修改。'
+              : '说清想改什么，AI 会在独立副本里修改。你可以看改动和测试结果，再决定是否接受。'}
         </p>
         {selected && (
           <div className="fp-wb-sub">
             <span>当前分支 {selected.branch || 'HEAD'}</span>
             {!!selected.changes?.length && <span>有 {selected.changes.length} 项未提交，本次不包含</span>}
             <button type="button" className="fp-link-btn" onClick={() => setShowRepoDetails(!showRepoDetails)}>
-              {showRepoDetails ? '收起详情' : '仓库详情'}
+              {showRepoDetails ? '收起设置' : '项目设置'}
             </button>
           </div>
         )}
@@ -515,16 +551,30 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
               { value: 'changes', label: '直接改代码' },
             ]}
             value={mode}
-            onValueChange={(value) => { setMode(value); setError('') }}
+            onValueChange={(value) => {
+              if (value === 'changes' && mode === 'analyze' && goal.trim() && !prefill) {
+                setPrefill({ goal: goal.trim(), acceptance: acceptance.trim() })
+              }
+              setMode(value)
+              setError('')
+            }}
           />
           <div className="repo-switcher">
             {repos.length > 0 && (
               <Choice
                 aria-label="当前仓库"
                 placeholder="选择仓库"
-                items={repos.map((r) => ({ value: String(r.id), label: shortName(r.root) }))}
+                items={repos.map((r) => ({ value: String(r.id), label: shortName(r.root), title: r.root }))}
                 value={String(repoId)}
                 onValueChange={(value) => {
+                  if (repoId) {
+                    draftsRef.current[String(repoId)] = { goal, acceptance, files, ranges }
+                  }
+                  const cached = draftsRef.current[String(value)] || { goal: '', acceptance: '', files: [], ranges: {} }
+                  setGoal(cached.goal)
+                  setAcceptance(cached.acceptance)
+                  setFiles(cached.files)
+                  setRanges(cached.ranges)
                   setPreview(null)
                   setConfirmed(false)
                   setRepoId(value)
@@ -533,8 +583,6 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
                   setRetryTaskId('')
                   setError('')
                   setShowBind(false)
-                  setFiles([])
-                  setRanges({})
                 }}
               />
             )}
@@ -546,21 +594,28 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
           </div>
         </div>
 
-        {showBind && (
-          <form className="bind-inline" onSubmit={bind}>
-            <Button type="button" size="sm" onClick={pickFolder} disabled={!started || !token || busy}>
-              选择项目文件夹
-            </Button>
-            <input
-              aria-label="仓库路径"
-              value={path}
-              onChange={(e) => setPath(e.target.value)}
-              placeholder="或粘贴本地 Git 项目路径"
-            />
-            <Button type="submit" variant="filled" size="sm" disabled={!started || !token || busy || !path.trim()}>
-              绑定
-            </Button>
-          </form>
+        {(!selected || showBind) && (
+          <div className="fp-empty-guide">
+            {!selected && (
+              <p style={{ margin: '0 0 10px', fontSize: 14, color: 'var(--muted)' }}>
+                请选择包含 Git 历史的项目根目录（通常包含 .git 文件夹）。选到普通文件夹时不会自动初始化仓库。
+              </p>
+            )}
+            <form className="bind-inline" onSubmit={bind}>
+              <Button type="button" variant="filled" size="sm" onClick={pickFolder} disabled={!started || !token || busy}>
+                选择项目文件夹
+              </Button>
+              <input
+                aria-label="仓库路径"
+                value={path}
+                onChange={(e) => setPath(e.target.value)}
+                placeholder="或粘贴本地 Git 项目路径"
+              />
+              <Button type="submit" size="sm" disabled={!started || !token || busy || !path.trim()}>
+                绑定
+              </Button>
+            </form>
+          </div>
         )}
 
         {mode === 'analyze' ? (
@@ -681,9 +736,10 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
 
             {selected && started && !currentToolReady && (
               <div className="fp-tool-help" role="status">
-                <span>{usesApi ? '请在模型设置中配置在线模型，然后重新检测。'
-                  : tool?.auth === '未登录' ? '使用本机 Codex 前，请在终端运行 codex login 登录。'
-                  : tool?.reason || '请先检查本机 Codex 是否已安装并登录。'}</span>
+                <span>{usesApi ? '在线 API 未就绪。不会静默切换到其他外发通道，请检查模型设置或重新检测。'
+                  : tool?.auth === '未登录' ? '使用本机 Codex 前，尚未完成登录授权（请在终端运行 codex login）。不会静默切换到其他外发通道。'
+                  : tool?.reason || '请先检查本机 Codex 是否已安装并登录。不会静默切换到其他外发通道。'}</span>
+                {usesApi && <Button size="sm" onClick={openModelSettings}>模型设置</Button>}
                 <button type="button" className="fp-link-btn" disabled={busy} onClick={refreshTools}>重新检测</button>
               </div>
             )}
@@ -724,6 +780,9 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
               call={call}
               files={selected.files || []}
               prefill={prefill}
+              initialChangeId={openChangeId}
+              onClearInitialChange={() => setOpenChangeId('')}
+              onChanged={() => token && call('/changes', token).then((d) => setChangeItems(d.items || [])).catch(() => {})}
               onOpenSettings={openModelSettings}
               embeddedCard
             />
@@ -735,25 +794,42 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
 
       {error && <p role="alert" className="fp-error">{error}</p>}
 
-      {mode === 'analyze' && selected && repoTasks.length > 0 && (
+      {mode === 'analyze' && selected && combinedRecent.length > 0 && (
         <>
           <div className="fp-heading">
-            <h2>最近问过的问题</h2>
-            <small>{repoTasks.length} 项</small>
+            <h2>最近任务</h2>
+            <small>{combinedRecent.length} 项</small>
           </div>
           <div className="fp-rows">
-              {repoTasks.map((t) => (
+            {combinedRecent.map((item) => {
+              const isChange = item._type === 'change'
+              const statusText = isChange
+                ? (changeStatusLabels[item.status] || item.status)
+                : (item.status === 'completed' ? '已有分析' : (labels[item.status] || item.status))
+              const hintText = isChange
+                ? (item.status === 'produced' ? '查看改动 ›' : item.status === 'accepted' ? '查看交付 ›' : '查看 ›')
+                : '查看建议 ›'
+              return (
                 <button
                   type="button"
-                  key={t.id}
+                  key={(isChange ? 'c-' : 't-') + item.id}
                   className="fp-row"
-                  onClick={() => { location.hash = 'wt:' + encodeURIComponent(t.id) }}
+                  onClick={() => {
+                    if (isChange) {
+                      setOpenChangeId(item.id)
+                      setMode('changes')
+                    } else {
+                      location.hash = 'wt:' + encodeURIComponent(item.id)
+                    }
+                  }}
                 >
-                  <span className="title">{t.goal}</span>
-                  <span className="status">{labels[t.status] || t.status}</span>
-                  <span className="row-arrow" aria-hidden="true">›</span>
+                  <span className="fp-kind-tag">{isChange ? '副本修改' : '只读分析'}</span>
+                  <span className="title">{item.goal}</span>
+                  <span className="status">{statusText}</span>
+                  <span className="row-arrow" aria-hidden="true">{hintText}</span>
                 </button>
-              ))}
+              )
+            })}
           </div>
         </>
       )}

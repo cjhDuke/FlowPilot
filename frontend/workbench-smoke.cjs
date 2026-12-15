@@ -61,7 +61,7 @@ async function run() {
     await repoPath.waitFor({ state: 'visible' })
     await repoPath.fill(repo)
     await frame.getByRole('button', { name: '绑定', exact: true }).click()
-    await frame.getByRole('button', { name: '仓库详情' }).waitFor()
+    await frame.getByRole('button', { name: /项目设置|仓库详情/ }).waitFor()
 
     const checkInset = async scope => {
       const inset = await scope.locator('.fp-code-card').evaluate(card => {
@@ -80,7 +80,7 @@ async function run() {
     await frame.getByRole('button',{name:'这个项目是做什么的？'}).click()
     assert.match(await frame.getByLabel('分析目标').inputValue(), /帮谁解决什么问题/)
     await frame.getByLabel('分析目标').fill('')
-    await frame.getByRole('button', {name:'仓库详情'}).click()
+    await frame.getByRole('button', {name:/项目设置|仓库详情/}).click()
     const setup = frame.locator('.fp-checklist')
     await setup.getByRole('button', {name:/项目检查清单/}).click()
     await setup.getByRole('button', {name:'添加检查'}).click()
@@ -89,18 +89,18 @@ async function run() {
     await setup.getByLabel(/程序和参数/).fill('node\n--test')
     await setup.getByRole('button', { name: '保存配置' }).click()
     await setup.getByText(/已保存第 1 版/).waitFor()
-    await frame.getByRole('button', { name: '收起详情' }).click()
+    await frame.getByRole('button', { name: /收起设置|收起详情/ }).click()
 
     const phone = await context.newPage()
     await phone.setViewportSize({width:390,height:844})
     await phone.goto(origin + '/workbench/')
     await phone.getByRole('heading', { name: '代码工作台' }).waitFor()
-    await phone.getByRole('button', { name: '仓库详情' }).waitFor()
+    await phone.getByRole('button', { name: /项目设置|仓库详情/ }).waitFor()
     if (process.env.FLOWPILOT_LAYOUT_SHOTS) {
       await phone.waitForTimeout(500)
       await phone.locator('.fp-home').screenshot({path: path.join(root, 'docs', 'preview', 's3', 'workbench-narrow.png')})
     }
-    await phone.getByRole('button', { name: '仓库详情' }).click()
+    await phone.getByRole('button', { name: /项目设置|仓库详情/ }).click()
     await phone.getByText('根目录：' + repo).waitFor()
     await checkInset(phone)
     const checklist = phone.locator('.fp-checklist')
@@ -123,7 +123,7 @@ async function run() {
     await checklist.getByRole('button', {name:'删除', exact:true}).click()
     await checklist.getByRole('button', {name:'保存配置'}).click()
     await checklist.getByText(/已保存第 2 版/).waitFor()
-    await phone.getByRole('button', { name: '收起详情' }).click()
+    await phone.getByRole('button', { name: /收起设置|收起详情/ }).click()
     await phone.close()
 
     // Whole-repository analysis, through the real API and simulated Codex execution.

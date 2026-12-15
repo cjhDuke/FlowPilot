@@ -65,7 +65,7 @@ function CandidateSnapshot({ task, token, call }) {
   </section>
 }
 
-export function Changes({ token, repoId, call, files = [], prefill = null, onOpenSettings }) {
+export function Changes({ token, repoId, call, files = [], prefill = null, initialChangeId = '', onClearInitialChange, onChanged, onOpenSettings }) {
   const [index, setIndex] = useState({ enabled: true, items: [] })
   const [agentInfo, setAgentInfo] = useState({ ready: false, model: '' })
   const [codexInfo, setCodexInfo] = useState(null)
@@ -86,18 +86,30 @@ export function Changes({ token, repoId, call, files = [], prefill = null, onOpe
   const [error, setError] = useState('')
   const [confirm, setConfirm] = useState('')
   const [agentConfirmed, setAgentConfirmed] = useState(false)
+  const [copied, setCopied] = useState(false)
   const requestEpoch = useRef(0)
   const pollTimer = useRef(null)
   const taskRequest = useRef(0)
+  const initialTaskOpened = useRef('')
+  const onChangedRef = useRef(onChanged)
+  onChangedRef.current = onChanged
 
   useEffect(() => {
     if (prefill?.goal) setGoal(prefill.goal)
     if (prefill?.file) setTargetFile(prefill.file)
+    if (prefill?.acceptance != null) setAcceptance(prefill.acceptance)
   }, [prefill])
 
   useEffect(() => {
     if (!targetFile && files.length > 0) setTargetFile(files[0])
   }, [files, targetFile])
+
+  useEffect(() => {
+    if (initialChangeId && initialChangeId !== initialTaskOpened.current && initialChangeId !== task?.id) {
+      initialTaskOpened.current = initialChangeId
+      loadTask(initialChangeId).catch((e) => setError(e.message))
+    }
+  }, [initialChangeId, task?.id])
 
   const refresh = useCallback(async () => {
     if (!token || !repoId) return
@@ -114,6 +126,7 @@ export function Changes({ token, repoId, call, files = [], prefill = null, onOpe
           setExecutor('aliyun')
         }
       }
+      onChangedRef.current?.()
     } catch (e) {
       if (epoch === requestEpoch.current) setError(e.message)
     }
@@ -256,7 +269,7 @@ export function Changes({ token, repoId, call, files = [], prefill = null, onOpe
     return (
       <div className="fp-sheet-card" style={{ marginTop: 4 }}>
         <div className="fp-sheet-head">
-          <Button size="sm" onClick={() => { setTask(null); setConfirm(''); setDiff([]); clearTimeout(pollTimer.current); refresh() }}>
+          <Button size="sm" onClick={() => { setTask(null); setConfirm(''); setDiff([]); clearTimeout(pollTimer.current); initialTaskOpened.current = ''; onClearInitialChange?.(); refresh() }}>
             ‹ 返回修改表单
           </Button>
           <span className="status">{statusLabels[task.status] || task.status}</span>
@@ -282,6 +295,24 @@ export function Changes({ token, repoId, call, files = [], prefill = null, onOpe
           </div>
         </details>
 
+        {task.status === 'accepted' && (
+          <div className="fp-accepted-card">
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+              <span>本地分支：<code>{task.delivered || task.target}</code></span>
+              <Button size="sm" onClick={() => {
+                navigator.clipboard?.writeText(task.delivered || task.target).catch(() => {})
+                setCopied(true)
+                setTimeout(() => setCopied(false), 2000)
+              }}>{copied ? '已复制' : '复制分支名'}</Button>
+            </div>
+            <div style={{ marginTop: 6 }}>
+              <span>交付提交：<code>{task.candidate?.slice(0, 12) || '—'}</code></span>
+            </div>
+            <p style={{ marginTop: 8, fontSize: 13, color: '#314b77' }}>
+              改动已保存到上述本地分支，尚未合入原分支，也尚未发布到线上网站。原工作区未提交内容未被覆盖。
+            </p>
+          </div>
+        )}
         {task.status === 'draft' && (
           <>
             {task.feedback && <div className="fp-review-feedback-note"><strong>退回修正反馈</strong><p>{task.feedback}</p></div>}
@@ -314,7 +345,7 @@ export function Changes({ token, repoId, call, files = [], prefill = null, onOpe
           </div>
         )}
 
-        {task.status !== 'draft' && (
+        {task.status !== 'draft' && task.status !== 'running' && (
           <>
             {task.summary && (
               <div className="agent-summary" style={{ background: '#f7faff', padding: 12, borderRadius: 6, marginBottom: 14 }}>
@@ -323,14 +354,16 @@ export function Changes({ token, repoId, call, files = [], prefill = null, onOpe
               </div>
             )}
             <h3>代码差异</h3>
-            {diffError && <p role="alert" className="fp-error">差异未能读取：{diffError}</p>}
-            {diff.length === 0 && task.status !== 'running' && <p>暂无可展示差异。</p>}
-            {diff.map((file, i) => (
-              <details key={i} open={diff.length === 1}>
-                <summary>{kindLabels[file.kind] || file.kind}：{file.path}</summary>
-                <Patch file={file} />
-              </details>
-            ))}
+            <div id="fp-change-diff">
+              {diffError && <p role="alert" className="fp-error">差异未能读取：{diffError}</p>}
+              {diff.length === 0 && task.status !== 'running' && <p>暂无可展示差异。</p>}
+              {diff.map((file, i) => (
+                <details key={i} open={diff.length === 1}>
+                  <summary>{kindLabels[file.kind] || file.kind}：{file.path}</summary>
+                  <Patch file={file} />
+                </details>
+              ))}
+            </div>
           </>
         )}
 
@@ -435,7 +468,7 @@ export function Changes({ token, repoId, call, files = [], prefill = null, onOpe
         {executor === 'aliyun' && onOpenSettings && <Button size="md" onClick={onOpenSettings}>模型设置</Button>}
         {executor === 'codex' && codexInfo && !codexInfo.ready && (
           <span role="status" className="fp-tool-help">
-            {codexInfo.reason || '请确认本机 Codex 已安装并登录。'}
+            {codexInfo.reason || '尚未完成登录授权，请在终端完成本机 Codex 登录授权。不会静默切换到在线通道。'}
             <Button size="md" disabled={busy} onClick={refresh}>重新检测</Button>
           </span>
         )}

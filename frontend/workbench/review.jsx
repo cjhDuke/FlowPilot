@@ -163,6 +163,9 @@ export function Review({ task, token, call, onAccept, onRevised, readOnly = fals
   const items = data?.items || []
   const required = items.filter((item) => item.required)
   const passed = required.filter((item) => item.status === 'passed').length
+  const firstFailedItem = items.find((item) => item.status === 'failed' || item.status === 'blocked')
+  const firstFailedId = firstFailedItem?.id || ''
+  const feedbackRef = useRef(null)
   return (
     <section className="fp-review" aria-label="完整验收审阅">
       <header className="fp-review-head">
@@ -199,8 +202,10 @@ export function Review({ task, token, call, onAccept, onRevised, readOnly = fals
           <Checklist repoId={task.repository_id} token={token} call={call} onSaved={refreshNow} />
         </>
       )}
-      {!readOnly &&
-        items.map((item) => (
+  {!readOnly &&
+        items.map((item) => {
+          const isFailedOrBlocked = item.status === 'failed' || item.status === 'blocked'
+          return (
           <article className="fp-review-item" key={item.id}>
             <div className="fp-review-title">
               <strong>{item.name || item.title || item.id}</strong>
@@ -224,24 +229,26 @@ export function Review({ task, token, call, onAccept, onRevised, readOnly = fals
               </div>
             )}
             {item.status === 'stale' && <p>快照、清单或运行环境已变化，请重新验证。</p>}
-            {item.latest && (
-              <details>
-                <summary>
-                  查看记录 · {localTime(item.latest.created)}
-                </summary>
-                <p>{item.latest.note || item.latest.reason}</p>
-                {item.latest.baseline && (
-                  <p>
-                    基准：{labels[item.latest.baseline.status]} · 候选：
-                    {labels[item.latest.candidate?.status] || '—'} · 结果：{item.latest.classification || '—'}
-                  </p>
-                )}
-                <h4>基准输出</h4>
-                <pre>{redact(item.latest.baseline?.output || '')}</pre>
-                <h4>候选输出</h4>
-                <pre>{redact(item.latest.candidate?.output || item.latest.output || '')}</pre>
-              </details>
-            )}
+            <details open={item.id === firstFailedId}>
+              <summary>
+                查看记录 · {localTime(item.latest?.created)}
+              </summary>
+              {item.latest && (
+                <>
+                  <p>{item.latest.note || item.latest.reason}</p>
+                  {item.latest.baseline && (
+                    <p>
+                      基准：{labels[item.latest.baseline.status]} · 候选：
+                      {labels[item.latest.candidate?.status] || '—'} · 结果：{item.latest.classification || '—'}
+                    </p>
+                  )}
+                  <h4>基准输出</h4>
+                  <pre>{redact(item.latest.baseline?.output || '')}</pre>
+                  <h4>候选输出</h4>
+                  <pre>{redact(item.latest.candidate?.output || item.latest.output || '')}</pre>
+                </>
+              )}
+            </details>
             {item.kind === 'manual' && (
               <div className="fp-review-manual">
                 <textarea
@@ -259,6 +266,34 @@ export function Review({ task, token, call, onAccept, onRevised, readOnly = fals
               </div>
             )}
             <div className="fp-review-actions">
+              {isFailedOrBlocked && (
+                <>
+                  <Button
+                    size="sm"
+                    onClick={() => {
+                      const diffEl = document.getElementById('fp-change-diff')
+                      if (diffEl) {
+                        diffEl.scrollIntoView({ behavior: 'smooth' })
+                        const firstDetails = diffEl.querySelector('details')
+                        if (firstDetails) firstDetails.open = true
+                      }
+                    }}
+                  >
+                    查看对应差异
+                  </Button>
+                  <Button
+                    size="sm"
+                    onClick={() => {
+                      if (feedbackRef.current) {
+                        feedbackRef.current.scrollIntoView({ behavior: 'smooth' })
+                        feedbackRef.current.focus()
+                      }
+                    }}
+                  >
+                    填写修正意见
+                  </Button>
+                </>
+              )}
               {item.kind !== 'manual' && (
                 <Button
                   size="sm"
@@ -285,7 +320,7 @@ export function Review({ task, token, call, onAccept, onRevised, readOnly = fals
               </Button>
             </div>
           </article>
-        ))}
+        )})}
       <details className="fp-review-history" open={readOnly}>
         <summary>证据历史（{data?.history?.length || 0}）</summary>
         {(data?.history || []).map((run) => (
@@ -351,6 +386,7 @@ export function Review({ task, token, call, onAccept, onRevised, readOnly = fals
           <label className="fp-review-feedback">
             退回修正反馈
             <textarea
+              ref={feedbackRef}
               aria-label="退回修正反馈"
               value={feedback}
               onChange={(e) => setFeedback(e.target.value)}

@@ -218,7 +218,10 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
       page===4 && h('iframe',{src:'/workbench/?embedded=1',className:'fp-code-frame',title:'代码工作台',allowTransparency:'true'}),
       !desk && page!==4 && h('main',{key:page,className:'fp-home'+(chatting?' chat-screen':'')},
         page===0 && h(React.Fragment,null,
-          chatting?h(Guide,{guide,tools:props.tools,mode,logo,newChat}):h('h1',null,'有什么可以帮你？'),
+          chatting?h(Guide,{guide,tools:props.tools,mode,logo,newChat}):h(React.Fragment,null,
+            h('h1',null,'有什么可以帮你？'),
+            h('p',{className:'fp-route-hint'},'整理文档、生成报告可直接使用；要理解或修改本地 Git 代码，请从左侧进入「代码工作台」。')
+          ),
           (models.warning||guide.saveError)&&h('p',{role:'alert'},models.warning||guide.saveError),
           (!chatting||online)&&h('div',{className:'fp-prompt'},
             h(Glass,{className:'prompt-surface','aria-hidden':true}),
