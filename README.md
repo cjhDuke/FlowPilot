@@ -1,24 +1,26 @@
-# FlowPilot · 本地优先的可视化工作流与多角色评审工作台
+# FlowPilot · 本地优先的多 Agent 代码工作台与文档工作流
 
-FlowPilot 是一款采用 **本地优先（Local-First）** 架构的可视化工作流编排与文档处理系统。小组成员拉取源码后，可以直接在**各自电脑上独立运行（每人电脑即本地主机 `127.0.0.1`，无需共用服务器或数据库）**，支持拖拽式 DAG 工作流编排、多角色 Agent 评审协作、内置文档解析，以及按需接入多种模型 API 实现智能流程规划。
+FlowPilot 是一款采用 **本地优先（Local-First）** 架构的软件工程多 Agent 协作与可视化文档工作流工作台。所有数据、任务历史与加密凭据均保存在本机 `127.0.0.1`（无需共用远程服务器），在保留原有 DAG 文档工作流的同时，提供完整可控的本地代码工作台（S1–S8）：只读全仓分析、独立 Git worktree 修改与差异交付、变更绑定的独立测试与人工验收、多项目持久化调度队列与中断恢复、跨工具独立只读审查、多工作流并行开发与三路集成、跨项目复用工作流模板与策略透明面板，以及日常运维备份、工作区安全清理与脱敏诊断导出。
 
 ---
 
-## S0 项目任务预览
+## 快速上手与完整能力概览
 
-进度见[长期开发总计划](docs/FlowPilot-长期开发总计划.md)，复现结果见[S0 验收记录](docs/preview/s0/README.md)。双击 FlowPilot.exe 默认进入新版项目任务首页。右上角的 **文档工作流** 可打开原工作台和个人历史。新建任务、检查结果和接受变更均为演示，刷新即复位。
+- **进度与路线图**：见 [长期开发总计划](docs/FlowPilot-长期开发总计划.md)
+- **数据流与权限白皮书**：见 [权限与数据流透明说明](docs/DATA-FLOW-AND-PERMISSIONS.md)
+- **升级、备份回退与发布规范**：见 [升级迁移与发布指南](docs/MIGRATION-AND-RELEASE.md)
 
-在 Windows 上准备 Python 3.12、Node.js 22 或更新版本、Edge 和 WebView2。首次构建请关闭正在运行的 FlowPilot，在仓库根目录执行以下命令。
+双击 `FlowPilot.exe` 启动本地高清桌面应用：左侧导航栏可在 **新建任务（文档工作流）** 与 **代码工作台** 之间瞬时切换（支持保活防卡顿）；代码工作台顶栏提供 **维护与诊断** 入口用于环境体检、一键在线备份、归档工作区安全清理与可预览脱敏诊断包导出。
+
+在 Windows 10 / 11 上准备 Python 3.12+、Node.js 22+、Git、Microsoft Edge 与 WebView2。首次构建请关闭正在运行的 FlowPilot，在仓库根目录执行：
 
 ```powershell
-.\scripts\setup.ps1 -Baseline
+.\scripts\setup.ps1
 npm ci
 .\scripts\build.ps1
 ```
 
-构建脚本会先从 `frontend/workbench/` 生成页面，再编译启动器。若需隔离演示，关闭原窗口并运行 `.\scripts\preview.ps1`。该会话使用独立的 `data/preview/` 数据库与浏览器资料。从右上角进入文档工作流时仍使用该副本。需要查看自己的历史时，请退出预览后按平常方式启动。
-
-开发时运行 `npm run build` 和 `.\scripts\dev.ps1`，在浏览器打开 [任务首页](http://127.0.0.1:8000/workbench/)。浏览器模式沿用所启动服务的数据目录，可在启动前用 `FLOWPILOT_DB` 指定副本。不要清空 `frontend/dist`，只从源码更新其中的 `workbench/`。
+构建脚本会先从 `frontend/workbench/` 生成页面，再编译根目录 `FlowPilot.exe`。若需隔离演练，请运行 `.\scripts\preview.ps1`（使用独立 `data/preview/` 数据库与浏览器资料）。开发时可运行 `npm run build` 和 `.\scripts\dev.ps1`，在浏览器打开 `http://127.0.0.1:8000/`。不要清空 `frontend/dist`，只从源码更新其中的 `workbench/`。
 
 ## 目录结构
 

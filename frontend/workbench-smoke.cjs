@@ -253,6 +253,21 @@ async function run() {
     await tplRoot.locator('.fp-tpl-graph').waitFor({ state: 'visible' })
     assert.equal(errors.length, 0, '切回代码工作台出现 pageerror: ' + errors.join('; '))
 
+    // S8 maintenance, data-flow transparency & redacted diagnostics preview E2E.
+    await frame.getByRole('button', { name: '维护与诊断', exact: true }).click()
+    const maintRoot = frame.locator('.fp-maint')
+    await maintRoot.waitFor({ state: 'visible', timeout: 15000 })
+    await maintRoot.getByText('1. 版本与环境体检').waitFor({ state: 'visible', timeout: 15000 })
+    await maintRoot.getByText('3. 权限与数据流透明说明').waitFor({ state: 'visible', timeout: 15000 })
+    await maintRoot.getByRole('button', { name: '生成脱敏预览', exact: true }).click()
+    const diagPre = maintRoot.locator('.fp-maint-pre')
+    await diagPre.waitFor({ state: 'visible', timeout: 15000 })
+    assert.ok((await diagPre.textContent()).includes('product_version'), '脱敏诊断预览应包含 product_version')
+    const maintOverflow = await maintRoot.evaluate((el) => ({ scrollWidth: el.scrollWidth, clientWidth: el.clientWidth }))
+    assert.ok(maintOverflow.scrollWidth <= maintOverflow.clientWidth + 2, '维护与诊断区域出现横向溢出: ' + JSON.stringify(maintOverflow))
+    assert.equal(errors.length, 0, 'S8 维护与诊断页面出现 pageerror: ' + errors.join('; '))
+    await maintRoot.getByRole('button', { name: '返回工作台', exact: true }).click()
+
     // Keep independent embedded/narrow viewport and demo detail regression coverage.
     await page.setViewportSize({ width: 390, height: 844 })
     await page.waitForTimeout(250)

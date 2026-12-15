@@ -27,6 +27,7 @@ import repositories
 import scheduler
 import wsl_fixture
 import workflow_templates
+import maintenance
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS wb_repo(id TEXT PRIMARY KEY, root TEXT UNIQUE);
@@ -450,6 +451,7 @@ def register(app, connect, database, lease, adapter=codex_adapter):
     peer_review.register(router, connect, database, wb_scheduler, token)
     parallel.register(router, connect, database, wb_scheduler, token)
     workflow_templates.register(router, connect, database, wb_scheduler, token)
+    maintenance.register(router, connect, database, adapter)
 
     def check_s4_auth(request: Request):
         host = request.headers.get("host", "")

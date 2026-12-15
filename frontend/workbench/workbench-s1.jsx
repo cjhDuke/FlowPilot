@@ -8,6 +8,7 @@ import { Checklist } from './checklist.jsx'
 import { Overview } from './overview.jsx'
 import { Templates } from './templates.jsx'
 import { Parallel } from './parallel.jsx'
+import { Maintenance } from './maintenance.jsx'
 
 const glass = createGlisse(React, runtime, dom)
 const { Glass, Button, SegmentedControl } = glass
@@ -524,6 +525,7 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
               : mode === 'overview' ? '查看所有任务与调度队列的总览，掌握运行中、排队中和近期结果。'
                 : mode === 'parallel' ? '把需求拆成多个独立工作流并行开发，审核方案后独立集成并确认交付。'
                   : mode === 'templates' ? '复用经过验证的开发规范与项目策略，一句话启动标准化流程，不静默升级权限。'
+                    : mode === 'maintenance' ? '系统维护、数据流透明说明与脱敏诊断包导出。'
                     : '说清想改什么，AI 会在独立副本里修改。你可以看改动和测试结果，再决定是否接受。'}
         </p>
         {selected && (
@@ -532,6 +534,16 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
             {!!selected.changes?.length && <span>有 {selected.changes.length} 项未提交，本次不包含</span>}
             <button type="button" className="fp-link-btn" onClick={() => setShowRepoDetails(!showRepoDetails)}>
               {showRepoDetails ? '收起设置' : '项目设置'}
+            </button>
+            <button type="button" className="fp-link-btn" onClick={() => setMode(mode === 'maintenance' ? 'analyze' : 'maintenance')}>
+              {mode === 'maintenance' ? '返回分析' : '维护与诊断'}
+            </button>
+          </div>
+        )}
+        {!selected && (
+          <div className="fp-wb-sub">
+            <button type="button" className="fp-link-btn" onClick={() => setMode(mode === 'maintenance' ? 'analyze' : 'maintenance')}>
+              {mode === 'maintenance' ? '返回主视图' : '维护与诊断'}
             </button>
           </div>
         )}
@@ -835,6 +847,12 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
           ) : (
             <p className="empty-hint">请先绑定一个本地 Git 仓库以使用工作流模板。</p>
           )
+        ) : mode === 'maintenance' ? (
+          <Maintenance
+            token={token}
+            call={call}
+            onBack={() => setMode('analyze')}
+          />
         ) : (
           selected ? (
             <Changes
