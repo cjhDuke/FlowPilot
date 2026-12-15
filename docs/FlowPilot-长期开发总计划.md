@@ -9,12 +9,12 @@
 | 每次接手先读这里 | 当前记录 |
 |---|---|
 | 项目目录 | 本文所在的 docs 目录上一级，即 FlowPilot 仓库根目录 |
-| 路线状态 | S0–S7 已验收通过（S7 验收暂时通过）；S8（日常稳定使用、升级迁移与发布验收）已完成开发、稳定性故障演练、全量回归及桌面构建，待用户实机验收与后续持续日常试用 |
-| 最近核对 | 2026-12-15，S8 整体交付待用户实机验收，保持产品版本 `VERSION = 1.2.0` 不变；交付与回归证据见 [S8 验收说明](preview/s8/README.md)。既有未跟踪文件 `agent.md` 保持原样 |
-| 首个动作 | 用户双击 `FlowPilot.exe` 实机验收 S8（代码工作台顶栏点击「维护与诊断」，核对环境体检、在线安全备份、归档工作区盘点、6 类数据流透明说明与可预览脱敏诊断包导出），并按需开展日常连续试用 |
+| 路线状态 | S0–S8 全部阶段均已交付并经用户验收通过（S7、S8 验收暂时通过；日常连续试用按需在真实使用中补充记录） |
+| 最近核对 | 2026-12-15，S8 实机验收暂时通过，保持产品版本 `VERSION = 1.2.0` 不变；交付与回归证据见 [S8 验收说明](preview/s8/README.md)。既有未跟踪文件 `agent.md` 保持原样 |
+| 首个动作 | 日常双击 `FlowPilot.exe` 使用代码工作台与「维护与诊断」面板，按需记录后续试用反馈；如需推送远程或发布 Release 请另行授权 |
 | 体验简化交接 | [代码工作台简化与新手体验计划](FlowPilot-代码工作台简化与新手体验计划.md) · 首轮简化已完成，后续方案待审核，S3 验收状态不变 |
-| 验收 / 证据 | [S0 基线](preview/s0/README.md) · [备份恢复](preview/s0/recovery.md) · [三类对照](preview/s0/comparison.md) · [S1 通道与缺口](preview/s1/README.md#analysis-channels) · [S2 已验收交付](preview/s2/README.md) · [S3 已验收交付](preview/s3/README.md) · [S4 已验收交付](preview/s4/README.md) · [S5 已验收交付](preview/s5/README.md) · [S6 已验收交付](preview/s6/README.md) · [S7 已验收交付](preview/s7/README.md) · [S8 交付待审](preview/s8/README.md) |
-| 当前阻塞或待决策 | 无阻塞。S8 待用户实机验收及后续日常试用反馈；未经明确授权不推送远程或发布 Release |
+| 验收 / 证据 | [S0 基线](preview/s0/README.md) · [备份恢复](preview/s0/recovery.md) · [三类对照](preview/s0/comparison.md) · [S1 通道与缺口](preview/s1/README.md#analysis-channels) · [S2 已验收交付](preview/s2/README.md) · [S3 已验收交付](preview/s3/README.md) · [S4 已验收交付](preview/s4/README.md) · [S5 已验收交付](preview/s5/README.md) · [S6 已验收交付](preview/s6/README.md) · [S7 已验收交付](preview/s7/README.md) · [S8 已验收交付](preview/s8/README.md) |
+| 当前阻塞或待决策 | 无阻塞。S0–S8 核心路线已收官；未经明确授权不推送远程或发布 Release |
 | 更新方式 | 在这份文件原位更新本表、阶段总表和末尾决策记录。每次暂停写清下一步、未完成项、证据位置与需要用户决定的事项 |
 
 **后续可以直接发给开发 Agent 的指令**
@@ -124,7 +124,7 @@ node frontend/changes-smoke.cjs --agent
 | S5 | 跨 Agent 独立审查与可追踪交接 | S4 | 用户验收通过 | `23f7316` · [S5 验收](preview/s5/README.md) · 2026-12-15 |
 | S6 | 同一需求并行开发、集成与有限返工 | S5 | 用户验收通过（含并行页重构与初始焦点蓝线修复） | `b40d2fe` · [S6 验收](preview/s6/README.md) · 2026-12-15 |
 | S7 | 跨项目复用开发规范与调度策略 | S6 | 用户验收暂时通过（含左侧栏保活防卡顿优化） | `42f0f41` · [S7 验收](preview/s7/README.md) · 2026-12-15 |
-| S8 | 日常稳定使用、升级迁移与发布验收 | S7 | 已交付，待用户实机验收与日常试用 | [S8 验收](preview/s8/README.md) · 2026-12-15 |
+| S8 | 日常稳定使用、升级迁移与发布验收 | S7 | 用户验收暂时通过（日常连续试用按需补充） | `d86fc26` · [S8 验收](preview/s8/README.md) · 2026-12-15 |
 
 **关键决策点**　S3 是单 Agent 可用版本，S4 已可单独作为日常工作台，S6 达成最初的多 Agent 开发目标，S8 完成本轮本地产品路线。若某阶段没有产生预期收益，先修正或收缩范围，记录原因，经审核后再调整后续依赖。阶段编号不强行绑定发布日期。
 
@@ -676,11 +676,11 @@ node frontend/changes-smoke.cjs --agent
 - **验证证据**：S7 后端测试 **6/6 PASS**、S6/S1 后端回归 **28/28 PASS**、前端 `npm test` **54/54 PASS**（含 `frontend/templates.test.mjs`）、真实 Edge 浏览器宽/窄屏 E2E `npm run preview:test`（含 S7 模板预览/启动与左侧栏 iframe keep-alive 验证）**PASS**、`.\scripts\build.ps1` 与 `.\desktop\smoke.ps1` **PASS**，详见 [S7 验收说明](preview/s7/README.md)。
 - **审核结论**：2026-12-15 用户确认 S7 验收暂时通过，批准进入 S8 实施（保持 `VERSION = 1.2.0` 不升级，维护与诊断入口置于顶栏次要链接）。未推送远程。
 
-### S8 整体交付 · 2026-12-15 待用户验收
+### S8 验收通过 · 2026-12-15
 
-- **交付内容**（保持 `VERSION = 1.2.0`，未推送远程）：
+- **交付内容**（本地 `main` 提交 `d86fc26`，保持 `VERSION = 1.2.0`，未推送远程）：
   - `backend/maintenance.py` & `backend/workbench.py`：新增 `/api/workbench/maintenance/*` 运维接口，涵盖版本与环境体检（产品版本 vs API 版本、SQLite `quick_check`、低磁盘空间阈值告警、工具路径探测及 Windows `stdin=DEVNULL` 防挂起修复）、6 类权限与数据流透明清单、在线 SHA-256 校验备份与回退命令、工作区归属盘点与严格白名单二次确认清理（原仓库/活跃/待审/未登记路径均返回 409）、可预览强制脱敏诊断包导出及 `FLOWPILOT_MAINTENANCE_WRITE=0` 只读降级开关。
   - `frontend/workbench/maintenance.jsx`、`workbench-s1.jsx`、`review.css`：在代码工作台顶栏次要链接新增「维护与诊断」浅色液态玻璃面板（零原生 `<select>`，窄屏自适应），展示体检、备份与工作区清理、数据流卡片及脱敏预览下载。
   - `scripts/release_check.py`、`docs/DATA-FLOW-AND-PERMISSIONS.md`、`docs/MIGRATION-AND-RELEASE.md`、`docs/preview/s8/README.md`、`README.md`、`CHANGELOG.md`：补齐发布一致性自检脚本、权限数据流白皮书、升级回退指南、十项对照样本跟踪表与干净安装说明。
 - **验证证据**：S8 稳定性与故障演练 **8/8 PASS**、S6–S8 后端联合回归 **17/17 PASS**、前端 `npm run build && npm test` **56/56 PASS**（含 `frontend/maintenance.test.mjs`）、真实 Edge 浏览器宽/窄屏 E2E `npm run preview:test`（含 S8 维护与诊断面板及脱敏预览验证）**PASS**、`.\scripts\build.ps1` 与 `.\desktop\smoke.ps1` **PASS**、`scripts/release_check.py` **PASS**，详见 [S8 验收说明](preview/s8/README.md)。
-- **审核结论**：待用户实机验收与后续持续日常试用；未推送远程或创建 Release。
+- **审核结论**：2026-12-15 用户确认 S8 实机验收暂时通过（两周连续日常试用项留待后续真实使用补充），核心路线 S0–S8 全部收官；未推送远程或创建 Release。
