@@ -30,6 +30,15 @@ import kanban
 
 ROOT = Path(__file__).resolve().parent.parent
 EVIDENCE = ROOT / "examples"
+
+
+class LocalStaticFiles(StaticFiles):
+    async def get_response(self, path, scope):
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+
 SAMPLES = {
     "team": ("需求协作评审", "需求样例.txt", "样例/需求协作回放.json"),
     "branches": ("分支汇合演示", "需求样例.txt", "样例/分支汇合回放.json"),
@@ -670,7 +679,7 @@ def create_app(database):
 
     dist = ROOT / "frontend" / "dist"
     if dist.is_dir():
-        app.mount("/", StaticFiles(directory=dist, html=True), name="web")
+        app.mount("/", LocalStaticFiles(directory=dist, html=True), name="web")
     return app
 
 

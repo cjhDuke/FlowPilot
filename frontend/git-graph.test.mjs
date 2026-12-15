@@ -1,8 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  graphGeometry, layoutGraph, colorFor, foldMergedTracks, remoteFocus, soloFocus,
-  summarizeRefs, LANE_COLORS,
+  commitBranchContext, graphGeometry, layoutGraph, colorFor, foldMergedTracks, remoteFocus,
+  soloFocus, summarizeRefs, LANE_COLORS,
 } from './dist/git-graph.js'
 
 test('linear history stays in one lane', () => {
@@ -180,6 +180,74 @@ test('same-node refs collapse into one compact summary', () => {
   assert.deepEqual(summary.names, ['main', 'origin/main'])
   assert.equal(summary.extra, 1)
   assert.deepEqual(summary.all, ['main', 'origin/main', 'upstream/main'])
+})
+
+test('commit branch context explains local, remote and worktree relationships', () => {
+  const topo = {
+    main: 'main',
+    main_sha: 'm',
+    head: {sha: 'm', branch: 'topic'},
+    refs: [
+      {sha: 'm', group: 'branch', name: 'main'},
+      {sha: 'm', group: 'branch', name: 'topic'},
+      {sha: 'm', group: 'remote', name: 'origin/topic'},
+      {sha: 'other', group: 'branch', name: 'unrelated'},
+    ],
+    primary: {branch: 'main', sha: 'm', merged: true, ahead: 0, behind: 0},
+    lanes: [
+      {branch: 'topic', sha: 'm', fork: 'base', merged: false, ahead: 2, behind: 0, commits: []},
+    ],
+    worktrees: [
+      {head: 'm', branch: 'topic', label: '主工作树', path: 'D:/repo', dirty: 2, locked: false},
+    ],
+  }
+  const context = commitBranchContext(topo, 'm')
+  assert.deepEqual(context.rows.map(row => [row.kind, row.name]), [
+    ['当前检出', 'topic'],
+    ['本地分支', 'main'],
+    ['本地分支', 'topic'],
+    ['远端', 'origin/topic'],
+    ['工作树', '主工作树'],
+  ])
+  assert.equal(context.rows[1].note, '集成分支顶端')
+  assert.equal(context.rows[2].note, '本地分支顶端 · 尚未合并进 main · 领先 2')
+  assert.match(context.rows[4].note, /检出 topic · 2 个未提交文件 · D:\/repo/)
+})
+
+test('commit branch context distinguishes branch chains and fork points', () => {
+  const topo = {
+    main: 'main',
+    main_sha: 'm',
+    head: {sha: 'tip-b', branch: 'feat/b'},
+    refs: [
+      {sha: 'tip-b', group: 'branch', name: 'feat/b'},
+    ],
+    lanes: [
+      {branch: 'feat/a', sha: 'tip-a', fork: 'base', merged: false, ahead: 2, behind: 0,
+        commits: [{sha: 'shared'}, {sha: 'tip-a'}]},
+      {branch: 'feat/b', sha: 'tip-b', fork: 'base', merged: false, ahead: 1, behind: 0,
+        commits: [{sha: 'tip-b'}]},
+    ],
+    worktrees: [],
+  }
+  const shared = commitBranchContext(topo, 'shared')
+  assert.deepEqual(shared.rows.map(row => [row.kind, row.name]), [
+    ['所属分支', 'feat/a'],
+  ])
+  const base = commitBranchContext(topo, 'base')
+  assert.deepEqual(base.rows.map(row => [row.kind, row.name]), [
+    ['分叉点', 'feat/a'],
+    ['分叉点', 'feat/b'],
+  ])
+  assert.match(base.rows[0].note, /与 main 的共同祖先 · 该分支尚未合并/)
+})
+
+test('commit branch context reports when no pointer explains a commit', () => {
+  const context = commitBranchContext({
+    main: 'main', head: {sha: 'other'}, refs: [], lanes: [], worktrees: [],
+  }, 'orphan')
+  assert.equal(context.empty, true)
+  assert.match(context.summary, /没有分支、标签或工作树/)
 })
 
 test('a focused merged remote keeps its track while other history folds', () => {
