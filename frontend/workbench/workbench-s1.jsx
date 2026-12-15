@@ -514,7 +514,9 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
         <p className="fp-purpose">
           {!selected ? '选一个电脑上的代码项目，让 AI 帮你看懂它、找问题或修改功能。你可以先看改动和测试结果，再决定是否采用。'
             : mode === 'analyze' ? '先问 AI 项目怎么运行、哪里出了问题（只读分析，不改代码）。看完建议后再决定要不要修改。'
-              : '说清想改什么，AI 会在独立副本里修改。你可以看改动和测试结果，再决定是否接受。'}
+              : mode === 'overview' ? '查看所有任务与调度队列的总览，掌握运行中、排队中和近期结果。'
+                : mode === 'parallel' ? '把需求拆成多个独立工作流并行开发，审核方案后独立集成并确认交付。'
+                  : '说清想改什么，AI 会在独立副本里修改。你可以看改动和测试结果，再决定是否接受。'}
         </p>
         {selected && (
           <div className="fp-wb-sub">
@@ -826,19 +828,7 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
               onOpenSettings={openModelSettings}
               embeddedCard
             />
-          ) : mode === 'parallel' ? (
-          selected ? (
-            <Parallel
-              token={token}
-              call={call}
-              repo={selected}
-              onOpenChange={(cid) => { setOpenChangeId(cid); setMode('changes') }}
-              onSwitchSingle={(draft) => { setPrefill(draft); setMode('changes') }}
-            />
           ) : (
-            <p className="empty-hint">请先绑定一个本地 Git 仓库以开始并行开发。</p>
-          )
-        ) : (
             <p className="empty-hint">请先绑定一个本地 Git 仓库以开始隔离改代码。</p>
           )
         )}

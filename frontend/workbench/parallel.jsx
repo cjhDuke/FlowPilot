@@ -8,14 +8,38 @@ const glass = createGlisse(React, runtime, dom)
 const { Button } = glass
 const { Choice } = createControls(React, glass, dom.createPortal, () => null)
 
-const statusLabels = {
-  pending: '草稿',
-  queued: '排队中',
+const planStatusLabels = {
+  draft: '草稿',
+  planned: '已规划',
+  approved: '已批准',
   running: '运行中',
-  completed: '已完成',
-  failed: '失败',
-  interrupted: '已中断',
-  paused_limit: '限额暂停',
+  ready_to_integrate: '待集成',
+  partial_failed: '部分失败',
+  conflict: '集成冲突',
+  verifying: '待验证',
+  reworking: '返工中',
+  pending_diagnosis: '待诊断',
+  paused_limit: '已暂停',
+  accepted: '已交付',
+  partial_accepted: '部分交付',
+  abandoned: '已放弃',
+}
+
+const planStatusTones = {
+  draft: 'muted',
+  planned: 'info',
+  approved: 'ok',
+  running: 'info',
+  ready_to_integrate: 'ok',
+  partial_failed: 'danger',
+  conflict: 'danger',
+  verifying: 'info',
+  reworking: 'warn',
+  pending_diagnosis: 'warn',
+  paused_limit: 'warn',
+  accepted: 'ok',
+  partial_accepted: 'ok',
+  abandoned: 'muted',
 }
 
 const wsStatusLabels = {
@@ -27,6 +51,29 @@ const wsStatusLabels = {
   interrupted: '已中断',
 }
 
+const wsStatusTones = {
+  pending: 'muted',
+  queued: 'info',
+  running: 'info',
+  completed: 'ok',
+  failed: 'danger',
+  interrupted: 'warn',
+}
+
+const executorLabels = {
+  codex: '本机 Codex',
+  'claude': 'Claude Code',
+  aliyun: '阿里云',
+  offline: '离线脚本',
+}
+
+const modeLabels = {
+  parallel: '并行',
+  serial: '串行',
+}
+
+const externalExecutors = ['codex', 'claude', 'aliyun']
+
 const redact = (value) =>
   String(value || '')
     .replace(/(?:Bearer\s+)[A-Za-z0-9._~+/-]+/gi, 'Bearer [已脱敏]')
@@ -34,27 +81,31 @@ const redact = (value) =>
     .replace(/(?:[A-Z]:\\Users\\|\/home\/)[^\s\r\n]*/gi, '[本机路径已脱敏]')
     .slice(0, 12000)
 
+const formatTime = (value) => {
+  if (!value) return '时间未知'
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString()
+}
+
 export function Parallel({ token, call, repo, onOpenChange, onSwitchSingle }) {
-  const [enabledResp, setEnabledResp] = useState({ enabled: true })
-  const [plansResp, setPlansResp] = useState({ plans: [] })
+  const [enabled, setEnabled] = useState(true)
+  const [plans, setPlans] = useState([])
   const [selectedPlanId, setSelectedPlanId] = useState('')
   const [planDetail, setPlanDetail] = useState(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [success, setSuccess] = useState('')
 
-  // New plan form state
   const [showCreateForm, setShowCreateForm] = useState(false)
   const [formGoal, setFormGoal] = useState('')
   const [formAcceptance, setFormAcceptance] = useState('')
   const [formTargetBranch, setFormTargetBranch] = useState('')
   const [formPlanningTool, setFormPlanningTool] = useState('codex')
   const [formDefaultExecutor, setFormDefaultExecutor] = useState('codex')
-  const [formMaxRework, setFormMaxRework] = useState('3')
+  const [formMaxRework, setFormMaxRework] = useState('2')
   const [formMaxParallel, setFormMaxParallel] = useState('2')
   const [creating, setCreating] = useState(false)
 
-  // Edit plan draft state
   const [editGoal, setEditGoal] = useState('')
   const [editAcceptance, setEditAcceptance] = useState('')
   const [editInterfaceContract, setEditInterfaceContract] = useState('')
@@ -62,20 +113,19 @@ export function Parallel({ token, call, repo, onOpenChange, onSwitchSingle }) {
   const [workstreamsDraft, setWorkstreamsDraft] = useState([])
   const [savingPlan, setSavingPlan] = useState(false)
 
-  // Approval & start state
   const [confirmChecked, setConfirmChecked] = useState(false)
   const [confirmExternal, setConfirmExternal] = useState(false)
   const [approving, setApproving] = useState(false)
   const [starting, setStarting] = useState(false)
 
-  // Rework state
-  const [reworkWsKey, setReworkWsKey] = useState('')
-  const [reworkSourceType, setReworkSourceType] = useState('check_failure')
+  const [reworkWsId, setReworkWsId] = useState('')
+  const [reworkSourceType, setReworkSourceType] = useState('manual')
   const [reworkReason, setReworkReason] = useState('')
   const [reworkCondition, setReworkCondition] = useState('')
   const [reworking, setReworking] = useState(false)
 
-  // Accept/Abandon state
+  const [integrating, setIntegrating] = useState(false)
+
   const [acceptConfirm, setAcceptConfirm] = useState(false)
   const [acceptMode, setAcceptMode] = useState('all')
   const [accepting, setAccepting] = useState(false)
@@ -84,27 +134,29 @@ export function Parallel({ token, call, repo, onOpenChange, onSwitchSingle }) {
 
   const timerRef = useRef(null)
   const mountedRef = useRef(true)
-  const repoId = repo?.id || repo
+  const configReqRef = useRef(0)
+  const detailReqRef = useRef(0)
+  const repoId = repo?.id || repo || ''
 
-  const planningToolChoices = useMemo(() => [
+  const planningToolItems = useMemo(() => [
     { value: 'offline', label: '离线规则' },
-    { value: 'codex', label: 'Codex (GPT)' },
-    { value: 'aliyun', label: '阿里云通义' },
+    { value: 'codex', label: '本机 Codex' },
+    { value: 'aliyun', label: '在线 API' },
   ], [])
 
-  const executorChoices = useMemo(() => [
-    { value: 'codex', label: 'Codex' },
-    { value: 'claude', label: 'Claude' },
+  const executorItems = useMemo(() => [
+    { value: 'codex', label: '本机 Codex' },
+    { value: 'claude', label: 'Claude Code' },
     { value: 'aliyun', label: '阿里云' },
     { value: 'offline', label: '离线脚本' },
   ], [])
 
-  const modeChoices = useMemo(() => [
+  const modeItems = useMemo(() => [
     { value: 'parallel', label: '并行执行' },
     { value: 'serial', label: '串行执行' },
   ], [])
 
-  const maxReworkChoices = useMemo(() => [
+  const maxReworkItems = useMemo(() => [
     { value: '1', label: '1 轮' },
     { value: '2', label: '2 轮' },
     { value: '3', label: '3 轮' },
@@ -112,99 +164,173 @@ export function Parallel({ token, call, repo, onOpenChange, onSwitchSingle }) {
     { value: '5', label: '5 轮' },
   ], [])
 
-  const maxParallelChoices = useMemo(() => [
+  const maxParallelItems = useMemo(() => [
     { value: '1', label: '1 个' },
     { value: '2', label: '2 个' },
     { value: '3', label: '3 个' },
     { value: '4', label: '4 个' },
   ], [])
 
-  const sourceTypeChoices = useMemo(() => [
-    { value: 'check_failure', label: '检查失败 (check_failure)' },
-    { value: 'peer_review', label: '同行审查 (peer_review)' },
-    { value: 'conflict', label: '集成冲突 (conflict)' },
-    { value: 'manual', label: '人工触发 (manual)' },
+  const sourceTypeItems = useMemo(() => [
+    { value: 'manual', label: '人工触发' },
+    { value: 'check_failure', label: '检查失败' },
+    { value: 'peer_review', label: '独立审查' },
+    { value: 'conflict', label: '集成冲突' },
   ], [])
 
-  const acceptModeChoices = useMemo(() => [
-    { value: 'all', label: '全部集成改动 (all)' },
-    { value: 'partial', label: '仅独立已验证子集 (partial)' },
+  const acceptModeItems = useMemo(() => [
+    { value: 'all', label: '全部交付' },
+    { value: 'partial', label: '部分交付' },
   ], [])
+
+  const isParallelEnabled = enabled !== false && planDetail?.enabled !== false
+  const plansList = Array.isArray(plans) ? plans : []
+  const plan = planDetail?.plan || null
+  const workstreams = Array.isArray(planDetail?.workstreams) ? planDetail.workstreams : []
+  const integrations = Array.isArray(planDetail?.integrations) ? planDetail.integrations : []
+  const latestIntegration = integrations[0] || null
+  const events = Array.isArray(planDetail?.events) ? planDetail.events : []
+  const recommendSingle = Boolean(plan?.data?.recommend_single_agent)
+  const warnings = Array.isArray(plan?.data?.warnings) ? plan.data.warnings : []
+  const delivery = plan?.data?.delivery || null
+  const hasExternalExecutors = workstreams.some(
+    (ws) => ws.included && externalExecutors.includes(ws.executor),
+  )
+  const isDeliveredOrAbandoned = ['accepted', 'partial_accepted', 'abandoned'].includes(plan?.status)
+  const isApproved = Boolean(plan?.approved_digest && plan.approved_digest === plan.approval_digest)
 
   const loadParallelConfig = useCallback(async () => {
-    if (!repoId) return
-    try {
-      const [enabledRes, plansRes] = await Promise.all([
-        call(`/parallel/enabled?repository_id=${encodeURIComponent(repoId)}`, token).catch(() => ({ enabled: true })),
-        call(`/parallel/plans?repository_id=${encodeURIComponent(repoId)}`, token).catch(() => ({ plans: [] })),
-      ])
-      if (!mountedRef.current) return
-      setEnabledResp(enabledRes || { enabled: true })
-      setPlansResp(plansRes || { plans: [] })
-      if (plansRes?.plans?.length > 0 && !selectedPlanId) {
-        setSelectedPlanId(plansRes.plans[0].id)
-      }
-    } catch (e) {
-      if (mountedRef.current) setError(e.message || '加载并行开发配置失败')
+    if (!repoId) {
+      setPlans([])
+      return
     }
-  }, [repoId, token, call, selectedPlanId])
+    const reqId = ++configReqRef.current
+    setLoading(true)
+    try {
+      const res = await call(`/parallel/plans?repository_id=${encodeURIComponent(repoId)}`, token)
+      if (!mountedRef.current || reqId !== configReqRef.current) return
+      const list = Array.isArray(res?.plans) ? res.plans : []
+      setEnabled(res?.enabled !== false)
+      setPlans(list)
+      setSelectedPlanId((prev) => (
+        prev && list.some((item) => item.id === prev) ? prev : (list[0]?.id || '')
+      ))
+    } catch (e) {
+      if (mountedRef.current && reqId === configReqRef.current) {
+        setPlans([])
+        setError(e.message || '加载并行开发方案列表失败')
+      }
+    } finally {
+      if (mountedRef.current && reqId === configReqRef.current) setLoading(false)
+    }
+  }, [repoId, token, call])
 
-  const loadPlanDetail = useCallback(async (planId) => {
+  const loadPlanDetail = useCallback(async (planId, options = {}) => {
     if (!planId) return null
+    const reqId = ++detailReqRef.current
     try {
       const res = await call(`/parallel/plans/${encodeURIComponent(planId)}`, token)
-      if (!mountedRef.current) return null
-      setPlanDetail(res)
-      if (res) {
-        setEditGoal(res.goal || '')
-        setEditAcceptance(res.acceptance || '')
-        setEditInterfaceContract(res.interface_contract || '')
-        setEditSerialNotes(res.serial_notes || '')
-        setWorkstreamsDraft(res.workstreams || [])
+      if (!mountedRef.current || reqId !== detailReqRef.current) return null
+      setPlanDetail(res || null)
+      if (res?.enabled === false) setEnabled(false)
+      if (options.syncEdits && res?.plan) {
+        const current = res.plan
+        setEditGoal(current.goal || '')
+        setEditAcceptance(current.acceptance || '')
+        setEditInterfaceContract(current.interface_contract || '')
+        setEditSerialNotes(current.serial_notes || '')
+        setWorkstreamsDraft((Array.isArray(res.workstreams) ? res.workstreams : []).map((ws) => ({
+          id: ws.id,
+          key: ws.ws_key,
+          ws_key: ws.ws_key,
+          name: ws.name || '',
+          goal: ws.goal || '',
+          scope_files: Array.isArray(ws.scope_files) ? ws.scope_files : [],
+          scope_files_text: (Array.isArray(ws.scope_files) ? ws.scope_files : []).join(', '),
+          interface_notes: ws.interface_notes || '',
+          depends_on: Array.isArray(ws.depends_on) ? ws.depends_on : [],
+          depends_on_text: (Array.isArray(ws.depends_on) ? ws.depends_on : []).join(', '),
+          mode: ws.mode || 'parallel',
+          executor: ws.executor || 'codex',
+        })))
       }
       return res
     } catch (e) {
-      if (mountedRef.current) setError(e.message || '加载方案详情失败')
+      if (mountedRef.current && reqId === detailReqRef.current) {
+        setError(e.message || '加载方案详情失败')
+      }
       return null
     }
   }, [token, call])
 
   useEffect(() => {
     mountedRef.current = true
-    loadParallelConfig()
     return () => {
       mountedRef.current = false
       clearTimeout(timerRef.current)
     }
-  }, [loadParallelConfig])
+  }, [])
 
-  useEffect(() => {
-    if (selectedPlanId) {
-      loadPlanDetail(selectedPlanId)
-    } else {
-      setPlanDetail(null)
-    }
-  }, [selectedPlanId, loadPlanDetail])
-
-  // Polling when plan has queued/running workstreams
   useEffect(() => {
     clearTimeout(timerRef.current)
-    const wss = planDetail?.workstreams || []
-    const hasActive = wss.some((w) => w.status === 'queued' || w.status === 'running')
-    if (!hasActive || !selectedPlanId) return
+    setSelectedPlanId('')
+    setPlanDetail(null)
+    setPlans([])
+    setEnabled(true)
+    setError('')
+    setSuccess('')
+    setShowCreateForm(false)
+    if (repoId) loadParallelConfig()
+  }, [repoId, loadParallelConfig])
+
+  useEffect(() => {
+    clearTimeout(timerRef.current)
+    detailReqRef.current += 1
+    setConfirmChecked(false)
+    setConfirmExternal(false)
+    setAcceptConfirm(false)
+    setAbandonConfirm(false)
+    setReworkWsId('')
+    setReworkReason('')
+    setReworkCondition('')
+    if (!selectedPlanId) {
+      setPlanDetail(null)
+      return
+    }
+    setPlanDetail(null)
+    loadPlanDetail(selectedPlanId, { syncEdits: true })
+  }, [selectedPlanId, loadPlanDetail])
+
+  useEffect(() => {
+    clearTimeout(timerRef.current)
+    if (!selectedPlanId || !planDetail?.plan) return
+    const activePlan = ['running', 'reworking'].includes(planDetail.plan.status)
+    const activeWorkstream = (planDetail.workstreams || []).some(
+      (ws) => ws.status === 'queued' || ws.status === 'running',
+    )
+    if (!activePlan && !activeWorkstream) return
     timerRef.current = setTimeout(() => {
       loadPlanDetail(selectedPlanId).catch(() => {})
     }, 2000)
     return () => clearTimeout(timerRef.current)
   }, [planDetail, selectedPlanId, loadPlanDetail])
 
-  const plansList = plansResp.plans || []
-  const isParallelEnabled = enabledResp.enabled !== false
+  const updateDraft = (index, patch) => {
+    setWorkstreamsDraft((prev) => prev.map((item, i) => (i === index ? { ...item, ...patch } : item)))
+  }
 
   async function handleCreatePlan(e) {
     e.preventDefault()
-    if (!repoId || !formGoal.trim()) {
+    if (!repoId) {
+      setError('请先绑定本地 Git 仓库')
+      return
+    }
+    if (!formGoal.trim()) {
       setError('请输入需求目标')
+      return
+    }
+    if (!isParallelEnabled) {
+      setError('当前环境已暂停并行开发写入操作')
       return
     }
     setCreating(true)
@@ -214,29 +340,29 @@ export function Parallel({ token, call, repo, onOpenChange, onSwitchSingle }) {
       const res = await call('/parallel/plans', token, {
         method: 'POST',
         body: JSON.stringify({
-          repository_id: repoId,
-          goal: formGoal,
-          acceptance: formAcceptance,
-          target_branch: formTargetBranch || undefined,
-          planning_tool: formPlanningTool,
+          repository_id: String(repoId),
+          goal: formGoal.trim(),
+          acceptance: formAcceptance.trim(),
+          target_branch: formTargetBranch.trim(),
+          planner_tool: formPlanningTool,
           default_executor: formDefaultExecutor,
-          max_rework_rounds: parseInt(formMaxRework, 10) || 3,
-          max_parallel: parseInt(formMaxParallel, 10) || 2,
+          max_rework_rounds: Number(formMaxRework) || 2,
+          max_parallel: Number(formMaxParallel) || 2,
         }),
       })
+      if (!mountedRef.current) return
       setCreating(false)
       setShowCreateForm(false)
-      setSuccess('成功创建并行规划方案')
+      setFormGoal('')
+      setFormAcceptance('')
+      setFormTargetBranch('')
+      setSuccess('已生成并行方案，请核对工作流与审批信息')
       await loadParallelConfig()
-      if (res?.id) {
-        setSelectedPlanId(res.id)
-      }
-      if (res?.data?.recommend_single_agent && onSwitchSingle) {
-        // Offer recommendation
-      }
+      const newId = res?.plan?.id || ''
+      if (newId) setSelectedPlanId(newId)
     } catch (err) {
       if (mountedRef.current) {
-        setError(err.message || '创建并行方案失败')
+        setError(err.message || '生成并行方案失败')
         setCreating(false)
       }
     }
@@ -256,16 +382,29 @@ export function Parallel({ token, call, repo, onOpenChange, onSwitchSingle }) {
           acceptance: editAcceptance,
           interface_contract: editInterfaceContract,
           serial_notes: editSerialNotes,
-          workstreams: workstreamsDraft,
+          workstreams: workstreamsDraft.map((w) => ({
+            key: w.key || w.ws_key,
+            name: w.name || w.ws_key,
+            goal: (w.goal || editGoal || '子任务').trim(),
+            scope_files: Array.isArray(w.scope_files) ? w.scope_files : [],
+            interface_notes: w.interface_notes || '',
+            depends_on: Array.isArray(w.depends_on) ? w.depends_on : [],
+            mode: w.mode || 'parallel',
+            executor: w.executor || 'codex',
+          })),
         }),
       })
+      if (!mountedRef.current) return
       setSavingPlan(false)
       if (res?.approval_revoked) {
         setError('提示：需求变更已撤销旧批准，请重新批准，已有分支成果已保留')
       } else {
-        setSuccess('方案修订保存成功')
+        setSuccess('方案修订已保存')
       }
-      await loadPlanDetail(selectedPlanId)
+      await Promise.all([
+        loadParallelConfig(),
+        loadPlanDetail(selectedPlanId, { syncEdits: true }),
+      ])
     } catch (err) {
       if (mountedRef.current) {
         setError(err.message || '保存方案修订失败')
@@ -275,7 +414,7 @@ export function Parallel({ token, call, repo, onOpenChange, onSwitchSingle }) {
   }
 
   async function handleApprove() {
-    if (!selectedPlanId || !planDetail) return
+    if (!selectedPlanId || !plan) return
     if (!confirmChecked) {
       setError('请先勾选确认方案复选框')
       return
@@ -288,14 +427,18 @@ export function Parallel({ token, call, repo, onOpenChange, onSwitchSingle }) {
         method: 'POST',
         body: JSON.stringify({
           request_id: crypto.randomUUID(),
-          approval_digest: planDetail.approval_digest || '',
+          approval_digest: plan.approval_digest,
           confirmed: true,
           allow_external: Boolean(confirmExternal),
         }),
       })
+      if (!mountedRef.current) return
       setApproving(false)
-      setSuccess('方案已成功批准')
-      await loadPlanDetail(selectedPlanId)
+      setSuccess('方案已批准，可以启动执行')
+      await Promise.all([
+        loadPlanDetail(selectedPlanId),
+        loadParallelConfig(),
+      ])
     } catch (err) {
       if (mountedRef.current) {
         setError(err.message || '批准方案失败')
@@ -314,9 +457,13 @@ export function Parallel({ token, call, repo, onOpenChange, onSwitchSingle }) {
         method: 'POST',
         body: JSON.stringify({}),
       })
+      if (!mountedRef.current) return
       setStarting(false)
       setSuccess('已启动并行执行')
-      await loadPlanDetail(selectedPlanId)
+      await Promise.all([
+        loadPlanDetail(selectedPlanId),
+        loadParallelConfig(),
+      ])
     } catch (err) {
       if (mountedRef.current) {
         setError(err.message || '启动并行执行失败')
@@ -325,20 +472,33 @@ export function Parallel({ token, call, repo, onOpenChange, onSwitchSingle }) {
     }
   }
 
-  async function handleToggleWorkstream(wsId) {
-    if (!selectedPlanId || !wsId) return
+  async function handleToggleWorkstream(ws) {
+    if (!selectedPlanId || !ws?.id) return
     setError('')
+    setSuccess('')
     try {
-      const res = await call(`/parallel/plans/${encodeURIComponent(selectedPlanId)}/workstreams/${encodeURIComponent(wsId)}/toggle`, token, {
-        method: 'POST',
-        body: JSON.stringify({}),
-      })
+      const res = await call(
+        `/parallel/plans/${encodeURIComponent(selectedPlanId)}/workstreams/${encodeURIComponent(ws.id)}/toggle`,
+        token,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            included: !ws.included,
+            reason: ws.included ? '用户手动排除' : '',
+            cascade: false,
+          }),
+        },
+      )
+      if (!mountedRef.current) return
+      await Promise.all([
+        loadPlanDetail(selectedPlanId),
+        loadParallelConfig(),
+      ])
       if (res?.affected_dependents?.length > 0) {
-        setError(`注意：排除了此工作流，级联影响了下游：${res.affected_dependents.join(', ')}`)
+        setError(`已排除该工作流，请检查受影响的下游工作流：${res.affected_dependents.join('、')}`)
       } else {
-        setSuccess('工作流状态已切换')
+        setSuccess(ws.included ? '已排除工作流' : '已纳入工作流')
       }
-      await loadPlanDetail(selectedPlanId)
     } catch (err) {
       if (mountedRef.current) setError(err.message || '切换工作流失败')
     }
@@ -346,6 +506,7 @@ export function Parallel({ token, call, repo, onOpenChange, onSwitchSingle }) {
 
   async function handleIntegrate() {
     if (!selectedPlanId) return
+    setIntegrating(true)
     setError('')
     setSuccess('')
     try {
@@ -353,16 +514,25 @@ export function Parallel({ token, call, repo, onOpenChange, onSwitchSingle }) {
         method: 'POST',
         body: JSON.stringify({}),
       })
-      setSuccess('独立集成执行完毕')
-      await loadPlanDetail(selectedPlanId)
+      if (!mountedRef.current) return
+      setIntegrating(false)
+      setSuccess('已完成独立集成，请核对冲突与验收结果')
+      await Promise.all([
+        loadPlanDetail(selectedPlanId),
+        loadParallelConfig(),
+      ])
     } catch (err) {
-      if (mountedRef.current) setError(err.message || '独立集成失败')
+      if (mountedRef.current) {
+        setError(err.message || '独立集成失败')
+        setIntegrating(false)
+      }
     }
   }
 
   async function handleRework(e) {
     e.preventDefault()
-    if (!selectedPlanId || !reworkReason.trim()) {
+    if (!selectedPlanId) return
+    if (!reworkReason.trim()) {
       setError('请输入返工原因')
       return
     }
@@ -373,17 +543,21 @@ export function Parallel({ token, call, repo, onOpenChange, onSwitchSingle }) {
       await call(`/parallel/plans/${encodeURIComponent(selectedPlanId)}/rework`, token, {
         method: 'POST',
         body: JSON.stringify({
-          workstream_key: reworkWsKey || undefined,
+          workstream_id: reworkWsId,
           source_type: reworkSourceType,
-          reason: reworkReason,
-          reverify_condition: reworkCondition || undefined,
+          reason: reworkReason.trim(),
+          reverify_condition: reworkCondition.trim(),
         }),
       })
+      if (!mountedRef.current) return
       setReworking(false)
       setSuccess('已发起定向返工')
       setReworkReason('')
       setReworkCondition('')
-      await loadPlanDetail(selectedPlanId)
+      await Promise.all([
+        loadPlanDetail(selectedPlanId),
+        loadParallelConfig(),
+      ])
     } catch (err) {
       if (mountedRef.current) {
         setError(err.message || '发起定向返工失败')
@@ -405,14 +579,23 @@ export function Parallel({ token, call, repo, onOpenChange, onSwitchSingle }) {
     try {
       await call(`/parallel/plans/${encodeURIComponent(selectedPlanId)}/accept`, token, {
         method: 'POST',
-        body: JSON.stringify({ delivery_mode: acceptMode }),
+        body: JSON.stringify({
+          request_id: crypto.randomUUID(),
+          confirmed: true,
+          mode: acceptMode,
+        }),
       })
+      if (!mountedRef.current) return
       setAccepting(false)
-      setSuccess('已成功交付本地分支')
-      await loadPlanDetail(selectedPlanId)
+      setAcceptConfirm(false)
+      setSuccess('已交付到本地目标分支')
+      await Promise.all([
+        loadPlanDetail(selectedPlanId),
+        loadParallelConfig(),
+      ])
     } catch (err) {
       if (mountedRef.current) {
-        setError(err.message || '确认交付本地分支失败')
+        setError(err.message || '确认交付失败')
         setAccepting(false)
       }
     }
@@ -430,11 +613,17 @@ export function Parallel({ token, call, repo, onOpenChange, onSwitchSingle }) {
     try {
       await call(`/parallel/plans/${encodeURIComponent(selectedPlanId)}/abandon`, token, {
         method: 'POST',
-        body: JSON.stringify({}),
+        body: JSON.stringify({
+          request_id: crypto.randomUUID(),
+          confirmed: true,
+        }),
       })
+      if (!mountedRef.current) return
       setAbandoning(false)
-      setSuccess('已放弃并清理全部工作区')
+      setAbandonConfirm(false)
+      setSuccess('已放弃方案并清理受管工作区')
       setPlanDetail(null)
+      setSelectedPlanId('')
       await loadParallelConfig()
     } catch (err) {
       if (mountedRef.current) {
@@ -444,574 +633,884 @@ export function Parallel({ token, call, repo, onOpenChange, onSwitchSingle }) {
     }
   }
 
-  const workstreams = planDetail?.workstreams || []
-  const integrations = planDetail?.integrations || []
-  const latestIntegration = integrations[0]
-  const events = planDetail?.events || []
-  const recommendSingle = planDetail?.data?.recommend_single_agent || false
-
   return (
     <div className="fp-parallel">
-      {/* 1. 顶部方案栏 */}
-      <div className="glass-card fp-parallel-header" style={{ marginBottom: 20, padding: 20 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
-          <h2 style={{ margin: 0, fontSize: '1.25rem', fontWeight: 600 }}>🚀 多智能体并行开发与需求编排</h2>
-          <div>
+      <section className="glass-card fp-pl-header">
+        <div className="fp-pl-bar">
+          <div className="fp-pl-bar-main">
+            <h2 className="fp-pl-title">并行开发</h2>
+            <p className="fp-pl-subtitle">将需求拆分为多个独立工作流，分别执行后再统一集成与交付。</p>
+          </div>
+          <div className="fp-pl-bar-actions">
             <Button
-              variant="primary"
-              disabled={!isParallelEnabled}
-              onClick={() => setShowCreateForm(true)}
+              size="sm"
+              onClick={() => {
+                setError('')
+                loadParallelConfig()
+              }}
+              disabled={loading || !repoId}
             >
-              ＋ 新建并行需求
+              {loading ? '刷新中…' : '刷新'}
             </Button>
+            {(plansList.length > 0 || showCreateForm) && (
+              <Button
+                variant="filled"
+                size="sm"
+                onClick={() => {
+                  setError('')
+                  setSuccess('')
+                  setShowCreateForm((value) => !value)
+                }}
+                disabled={!isParallelEnabled && !showCreateForm}
+              >
+                {showCreateForm ? '收起新建表单' : '新建并行需求'}
+              </Button>
+            )}
           </div>
         </div>
 
         {!isParallelEnabled && (
-          <div className="fp-limit-banner" style={{ background: 'rgba(239, 68, 68, 0.1)', border: '1px solid rgba(239, 68, 68, 0.3)', padding: 12, borderRadius: 8, marginBottom: 12, color: '#ef4444' }}>
-            ⚠️ <strong>只读降级提示</strong>：当前环境变量 `FLOWPILOT_PARALLEL=0`，并行开发功能已降级关闭，写操作已禁用。
+          <div className="fp-pl-degrade" role="status">
+            当前环境已通过 FLOWPILOT_PARALLEL=0 暂停并行开发，仅保留历史方案只读查看，写入操作已禁用。
           </div>
         )}
 
-        <div style={{ display: 'flex', gap: 16, alignItems: 'center', flexWrap: 'wrap' }}>
-          <div style={{ minWidth: 280, flex: 1 }}>
-            <label style={{ display: 'block', fontSize: '0.85rem', marginBottom: 6, opacity: 0.8 }}>选择已有并行方案</label>
+        {plansList.length > 0 && (
+          <div className="fp-pl-plan-picker">
+            <label className="fp-pl-label">已有方案</label>
             <Choice
-              value={selectedPlanId}
-              onChange={(val) => setSelectedPlanId(val)}
-              options={plansList.map((p) => ({
+              aria-label="已有方案"
+              placeholder="选择并行方案"
+              items={plansList.map((p) => ({
                 value: p.id,
-                label: `[#${p.plan_revision || 1}] ${p.goal.slice(0, 40)} (${statusLabels[p.status] || p.status})`,
+                label: `[修订 ${p.plan_revision || 1}] ${p.title || '未命名方案'} · ${planStatusLabels[p.status] || p.status}`,
               }))}
+              value={selectedPlanId}
+              onValueChange={(value) => {
+                setError('')
+                setSuccess('')
+                setSelectedPlanId(value)
+              }}
             />
           </div>
-          {plansList.length === 0 && (
-            <div style={{ fontSize: '0.9rem', opacity: 0.7, padding: '8px 0' }}>暂无并行方案，请点击右上角新建。</div>
-          )}
-        </div>
-      </div>
+        )}
+      </section>
 
-      {/* 新建并行需求弹窗/表单区域 */}
+      {error && <p className="fp-pl-error" role="alert">{error}</p>}
+      {success && <p className="fp-pl-success" role="status">{success}</p>}
+
+      {plansList.length === 0 && !showCreateForm && (
+        <section className="glass-card fp-pl-empty">
+          <h3>还没有并行方案</h3>
+          <p>
+            当需求可以拆成多个互不重叠的子任务时，并行开发能让多个工作流同时推进；
+            每一步都可以先审核方案，再批准执行。
+          </p>
+          <ol className="fp-pl-empty-steps">
+            <li>填写需求目标与验收标准，选择规划工具和默认执行器。</li>
+            <li>生成方案后检查工作流拆分、文件范围与依赖关系，按需编辑。</li>
+            <li>批准并启动执行，完成后汇总到独立集成区。</li>
+            <li>核对集成差异与验收结果后，确认交付到目标分支。</li>
+          </ol>
+          {loading && <p className="fp-pl-subtle">正在加载已有方案…</p>}
+          <div className="fp-pl-actions">
+            <Button
+              variant="filled"
+              size="md"
+              onClick={() => {
+                setError('')
+                setSuccess('')
+                setShowCreateForm(true)
+              }}
+              disabled={!isParallelEnabled}
+            >
+              新建并行需求
+            </Button>
+          </div>
+        </section>
+      )}
+
       {showCreateForm && (
-        <div className="glass-card" style={{ marginBottom: 20, padding: 20, border: '1px solid rgba(59, 130, 246, 0.3)' }}>
-          <h3 style={{ marginTop: 0, marginBottom: 16 }}>📝 创建新的并行需求方案</h3>
+        <section className="glass-card fp-pl-create">
+          <div className="fp-pl-section-head">
+            <h3>新建并行需求</h3>
+            <Button
+              size="sm"
+              type="button"
+              onClick={() => setShowCreateForm(false)}
+              disabled={creating}
+            >
+              收起
+            </Button>
+          </div>
           <form onSubmit={handleCreatePlan}>
-            <div style={{ marginBottom: 12 }}>
-              <label style={{ display: 'block', marginBottom: 6, fontWeight: 500 }}>需求目标 (Goal)</label>
+            <div className="fp-pl-field">
+              <label className="fp-pl-label" htmlFor="fp-pl-goal">需求目标</label>
               <textarea
+                id="fp-pl-goal"
+                aria-label="需求目标"
+                rows={3}
                 value={formGoal}
                 onChange={(e) => setFormGoal(e.target.value)}
-                rows={3}
-                style={{ width: '100%', padding: 8, borderRadius: 6, background: 'rgba(0,0,0,0.2)', border: '1px solid rgba(255,255,255,0.1)', color: 'inherit' }}
-                placeholder="例如：重构用户认证并增加 OAuth2 登录支持..."
+                placeholder="例如：分别更新 alpha 与 beta 模块"
                 required
               />
             </div>
-
-            <div style={{ marginBottom: 12 }}>
-              <label style={{ display: 'block', marginBottom: 6, fontWeight: 500 }}>验收标准 (Acceptance)</label>
+            <div className="fp-pl-field">
+              <label className="fp-pl-label" htmlFor="fp-pl-acceptance">验收标准</label>
               <textarea
+                id="fp-pl-acceptance"
+                aria-label="验收标准"
+                rows={2}
                 value={formAcceptance}
                 onChange={(e) => setFormAcceptance(e.target.value)}
-                rows={2}
-                style={{ width: '100%', padding: 8, borderRadius: 6, background: 'rgba(0,0,0,0.2)', border: '1px solid rgba(255,255,255,0.1)', color: 'inherit' }}
-                placeholder="例如：所有单元测试通过，登录接口返回有效 JWT..."
+                placeholder="例如：模块测试通过且原有导出保持不变"
               />
             </div>
-
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 16, marginBottom: 16 }}>
-              <div>
-                <label style={{ display: 'block', marginBottom: 6, fontWeight: 500 }}>目标分支 (可选)</label>
+            <div className="fp-pl-form-grid">
+              <div className="fp-pl-field">
+                <label className="fp-pl-label" htmlFor="fp-pl-target">目标分支</label>
                 <input
+                  id="fp-pl-target"
+                  aria-label="目标分支"
                   type="text"
                   value={formTargetBranch}
                   onChange={(e) => setFormTargetBranch(e.target.value)}
-                  placeholder="自动生成或自定义分支名"
-                  style={{ width: '100%', padding: 8, borderRadius: 6, background: 'rgba(0,0,0,0.2)', border: '1px solid rgba(255,255,255,0.1)', color: 'inherit' }}
+                  placeholder="留空将自动生成分支名"
                 />
               </div>
-              <div>
-                <label style={{ display: 'block', marginBottom: 6, fontWeight: 500 }}>规划工具</label>
-                <Choice value={formPlanningTool} onChange={setFormPlanningTool} options={planningToolChoices} />
+              <div className="fp-pl-field">
+                <label className="fp-pl-label">规划工具</label>
+                <Choice
+                  aria-label="规划工具"
+                  items={planningToolItems}
+                  value={formPlanningTool}
+                  onValueChange={setFormPlanningTool}
+                  disabled={!isParallelEnabled}
+                />
               </div>
-              <div>
-                <label style={{ display: 'block', marginBottom: 6, fontWeight: 500 }}>默认执行器</label>
-                <Choice value={formDefaultExecutor} onChange={setFormDefaultExecutor} options={executorChoices} />
+              <div className="fp-pl-field">
+                <label className="fp-pl-label">默认执行器</label>
+                <Choice
+                  aria-label="默认执行器"
+                  items={executorItems}
+                  value={formDefaultExecutor}
+                  onValueChange={setFormDefaultExecutor}
+                  disabled={!isParallelEnabled}
+                />
               </div>
-              <div>
-                <label style={{ display: 'block', marginBottom: 6, fontWeight: 500 }}>返工轮次上限</label>
-                <Choice value={formMaxRework} onChange={setFormMaxRework} options={maxReworkChoices} />
+              <div className="fp-pl-field">
+                <label className="fp-pl-label">返工轮次上限</label>
+                <Choice
+                  aria-label="返工轮次上限"
+                  items={maxReworkItems}
+                  value={formMaxRework}
+                  onValueChange={setFormMaxRework}
+                  disabled={!isParallelEnabled}
+                />
               </div>
-              <div>
-                <label style={{ display: 'block', marginBottom: 6, fontWeight: 500 }}>最大并行数</label>
-                <Choice value={formMaxParallel} onChange={setFormMaxParallel} options={maxParallelChoices} />
+              <div className="fp-pl-field">
+                <label className="fp-pl-label">最大并行数</label>
+                <Choice
+                  aria-label="最大并行数"
+                  items={maxParallelItems}
+                  value={formMaxParallel}
+                  onValueChange={setFormMaxParallel}
+                  disabled={!isParallelEnabled}
+                />
               </div>
             </div>
-
-            <div style={{ display: 'flex', gap: 12 }}>
-              <Button variant="primary" type="submit" disabled={creating || !isParallelEnabled}>
-                {creating ? '正在创建...' : '提交并生成方案'}
+            <div className="fp-pl-actions">
+              <Button
+                variant="filled"
+                size="md"
+                type="submit"
+                disabled={creating || !isParallelEnabled || !formGoal.trim()}
+              >
+                {creating ? '生成中…' : '生成并行方案'}
               </Button>
-              <Button type="button" onClick={() => setShowCreateForm(false)}>取消</Button>
+              <Button
+                size="md"
+                type="button"
+                onClick={() => setShowCreateForm(false)}
+                disabled={creating}
+              >
+                取消
+              </Button>
             </div>
           </form>
-        </div>
+        </section>
       )}
 
-      {error && (
-        <div style={{ background: 'rgba(239, 68, 68, 0.1)', border: '1px solid rgba(239, 68, 68, 0.3)', padding: 12, borderRadius: 8, marginBottom: 16, color: '#ef4444' }}>
-          {redact(error)}
-        </div>
-      )}
-      {success && (
-        <div style={{ background: 'rgba(16, 185, 129, 0.1)', border: '1px solid rgba(16, 185, 129, 0.3)', padding: 12, borderRadius: 8, marginBottom: 16, color: '#10b981' }}>
-          {success}
-        </div>
+      {selectedPlanId && !planDetail && (
+        <p className="fp-pl-subtle">正在加载方案详情…</p>
       )}
 
-      {/* 2. 新建/编辑并行需求与方案区 */}
-      {planDetail && (
+      {selectedPlanId && planDetail && plan && (
         <>
           {recommendSingle && (
-            <div className="glass-card" style={{ background: 'rgba(59, 130, 246, 0.1)', border: '1px solid rgba(59, 130, 246, 0.3)', padding: 16, borderRadius: 8, marginBottom: 20, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <div className="fp-pl-recommend" role="status">
               <div>
-                💡 <strong>智能建议</strong>：当前任务复杂度较低，规划引擎评估推荐采用单人修改模式以获得更高连贯性。
+                <strong>建议改用单人修改</strong>
+                <p>{plan?.data?.single_agent_reason || '当前需求较直接，单人修改路径更简洁。'}</p>
               </div>
-              <Button variant="primary" onClick={() => onSwitchSingle?.({ goal: planDetail.goal, acceptance: planDetail.acceptance })}>
-                改用单人修改
-              </Button>
+              {onSwitchSingle && (
+                <Button
+                  variant="filled"
+                  size="sm"
+                  onClick={() => onSwitchSingle({
+                    goal: plan.goal || '',
+                    acceptance: plan.acceptance || '',
+                  })}
+                >
+                  改用单人修改
+                </Button>
+              )}
             </div>
           )}
 
-          <div className="glass-card" style={{ marginBottom: 20, padding: 20 }}>
-            <h3 style={{ marginTop: 0, marginBottom: 16 }}>📋 方案详情与工作流修订 (修订号: #{planDetail.plan_revision || 1})</h3>
-            
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16, marginBottom: 16, fontSize: '0.9rem', opacity: 0.85 }}>
-              <div><strong>基准提交 (Base Ref):</strong> {planDetail.base_ref || 'HEAD'}</div>
-              <div><strong>目标分支:</strong> {planDetail.target_branch || '自动生成'}</div>
-              <div><strong>当前状态:</strong> {statusLabels[planDetail.status] || planDetail.status}</div>
-              <div><strong>方案摘要:</strong> 并行数上限 {planDetail.max_parallel || 2} | 返工上限 {planDetail.max_rework_rounds || 3}</div>
+          <section className="glass-card fp-pl-card fp-pl-overview">
+            <div className="fp-pl-section-head">
+              <div>
+                <h3>{plan.title || '并行方案'}</h3>
+                <p className="fp-pl-subtitle">{plan.goal}</p>
+              </div>
+              <span className="fp-pl-badge" data-tone={planStatusTones[plan.status] || 'info'}>
+                {planStatusLabels[plan.status] || plan.status || '未知状态'}
+              </span>
             </div>
 
-            {planDetail.data?.warnings?.length > 0 && (
-              <div style={{ background: 'rgba(245, 158, 11, 0.1)', border: '1px solid rgba(245, 158, 11, 0.3)', padding: 12, borderRadius: 8, marginBottom: 16, color: '#f59e0b' }}>
-                ⚠️ <strong>静态文件范围重叠预警</strong>：
-                <ul style={{ margin: '4px 0 0 20px' }}>
-                  {planDetail.data.warnings.map((w, i) => <li key={i}>{w}</li>)}
+            <div className="fp-pl-meta">
+              <div>
+                <span className="fp-pl-meta-label">修订号</span>
+                <span className="fp-pl-meta-value">第 {plan.plan_revision || 1} 版</span>
+              </div>
+              <div>
+                <span className="fp-pl-meta-label">基准提交</span>
+                <span className="fp-pl-meta-value">
+                  <code className="fp-pl-mono">{plan.base_commit ? plan.base_commit.slice(0, 8) : '暂无'}</code>
+                </span>
+              </div>
+              <div>
+                <span className="fp-pl-meta-label">目标分支</span>
+                <span className="fp-pl-meta-value">{plan.target_branch || '自动生成'}</span>
+              </div>
+              <div>
+                <span className="fp-pl-meta-label">并发上限</span>
+                <span className="fp-pl-meta-value">{plan.max_parallel || 1} 个</span>
+              </div>
+              <div>
+                <span className="fp-pl-meta-label">返工上限</span>
+                <span className="fp-pl-meta-value">{plan.max_rework_rounds || 0} 轮</span>
+              </div>
+            </div>
+
+            {plan.acceptance && (
+              <p className="fp-pl-subtle">验收标准：{plan.acceptance}</p>
+            )}
+            {plan.error && (
+              <p className="fp-pl-error" role="alert">{redact(plan.error)}</p>
+            )}
+            {warnings.length > 0 && (
+              <div className="fp-pl-warnings">
+                <strong>规划提示</strong>
+                <ul>
+                  {warnings.map((warning, index) => (
+                    <li key={index}>{redact(warning)}</li>
+                  ))}
                 </ul>
               </div>
             )}
 
-            <form onSubmit={handleSavePlan}>
-              <div style={{ marginBottom: 12 }}>
-                <label style={{ display: 'block', marginBottom: 6, fontWeight: 500 }}>编辑需求目标</label>
-                <textarea
-                  value={editGoal}
-                  onChange={(e) => setEditGoal(e.target.value)}
-                  rows={2}
-                  style={{ width: '100%', padding: 8, borderRadius: 6, background: 'rgba(0,0,0,0.2)', border: '1px solid rgba(255,255,255,0.1)', color: 'inherit' }}
-                />
-              </div>
+            <details className="fp-pl-edit">
+              <summary>编辑方案与工作流</summary>
+              <form onSubmit={handleSavePlan}>
+                <div className="fp-pl-field">
+                  <label className="fp-pl-label" htmlFor="fp-pl-edit-goal">方案目标</label>
+                  <textarea
+                    id="fp-pl-edit-goal"
+                    aria-label="方案目标"
+                    rows={2}
+                    value={editGoal}
+                    onChange={(e) => setEditGoal(e.target.value)}
+                  />
+                </div>
+                <div className="fp-pl-field">
+                  <label className="fp-pl-label" htmlFor="fp-pl-edit-acceptance">方案验收标准</label>
+                  <textarea
+                    id="fp-pl-edit-acceptance"
+                    aria-label="方案验收标准"
+                    rows={2}
+                    value={editAcceptance}
+                    onChange={(e) => setEditAcceptance(e.target.value)}
+                  />
+                </div>
+                <div className="fp-pl-form-grid">
+                  <div className="fp-pl-field">
+                    <label className="fp-pl-label" htmlFor="fp-pl-edit-interface">接口约定</label>
+                    <textarea
+                      id="fp-pl-edit-interface"
+                      aria-label="接口约定"
+                      rows={2}
+                      value={editInterfaceContract}
+                      onChange={(e) => setEditInterfaceContract(e.target.value)}
+                    />
+                  </div>
+                  <div className="fp-pl-field">
+                    <label className="fp-pl-label" htmlFor="fp-pl-edit-serial">串行说明</label>
+                    <textarea
+                      id="fp-pl-edit-serial"
+                      aria-label="串行说明"
+                      rows={2}
+                      value={editSerialNotes}
+                      onChange={(e) => setEditSerialNotes(e.target.value)}
+                    />
+                  </div>
+                </div>
 
-              <div style={{ marginBottom: 12 }}>
-                <label style={{ display: 'block', marginBottom: 6, fontWeight: 500 }}>共享接口约定 (Interface Contract)</label>
-                <textarea
-                  value={editInterfaceContract}
-                  onChange={(e) => setEditInterfaceContract(e.target.value)}
-                  rows={2}
-                  style={{ width: '100%', padding: 8, borderRadius: 6, background: 'rgba(0,0,0,0.2)', border: '1px solid rgba(255,255,255,0.1)', color: 'inherit' }}
-                  placeholder="模块间共享的数据结构、API 路径或方法签名约定..."
-                />
-              </div>
-
-              <div style={{ marginBottom: 16 }}>
-                <label style={{ display: 'block', marginBottom: 6, fontWeight: 500 }}>不可并行说明 (Serial Notes)</label>
-                <input
-                  type="text"
-                  value={editSerialNotes}
-                  onChange={(e) => setEditSerialNotes(e.target.value)}
-                  style={{ width: '100%', padding: 8, borderRadius: 6, background: 'rgba(0,0,0,0.2)', border: '1px solid rgba(255,255,255,0.1)', color: 'inherit' }}
-                  placeholder="必须串行执行的部分说明..."
-                />
-              </div>
-
-              <h4 style={{ marginBottom: 10 }}>Workstreams 列表配置</h4>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 12, marginBottom: 16 }}>
-                {workstreamsDraft.map((ws, idx) => (
-                  <div key={ws.ws_key || idx} style={{ background: 'rgba(255,255,255,0.03)', border: '1px solid rgba(255,255,255,0.1)', padding: 12, borderRadius: 8 }}>
-                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 12, marginBottom: 8 }}>
-                      <div>
-                        <label style={{ display: 'block', fontSize: '0.8rem', opacity: 0.7 }}>工作流 Key / 名称</label>
-                        <input
-                          type="text"
-                          value={ws.name || ws.ws_key}
-                          onChange={(e) => {
-                            const updated = [...workstreamsDraft]
-                            updated[idx] = { ...updated[idx], name: e.target.value }
-                            setWorkstreamsDraft(updated)
-                          }}
-                          style={{ width: '100%', padding: 6, borderRadius: 4, background: 'rgba(0,0,0,0.2)', border: '1px solid rgba(255,255,255,0.1)', color: 'inherit' }}
-                        />
-                      </div>
-                      <div>
-                        <label style={{ display: 'block', fontSize: '0.8rem', opacity: 0.7 }}>执行器 (Executor)</label>
-                        <Choice
-                          value={ws.executor || 'codex'}
-                          onChange={(val) => {
-                            const updated = [...workstreamsDraft]
-                            updated[idx] = { ...updated[idx], executor: val }
-                            setWorkstreamsDraft(updated)
-                          }}
-                          options={executorChoices}
-                        />
-                      </div>
-                      <div>
-                        <label style={{ display: 'block', fontSize: '0.8rem', opacity: 0.7 }}>模式 (Mode)</label>
-                        <Choice
-                          value={ws.mode || 'parallel'}
-                          onChange={(val) => {
-                            const updated = [...workstreamsDraft]
-                            updated[idx] = { ...updated[idx], mode: val }
-                            setWorkstreamsDraft(updated)
-                          }}
-                          options={modeChoices}
-                        />
-                      </div>
-                    </div>
-                    <div style={{ marginBottom: 8 }}>
-                      <label style={{ display: 'block', fontSize: '0.8rem', opacity: 0.7 }}>范围文件 (Scope Files, 逗号分隔)</label>
-                      <input
-                        type="text"
-                        value={Array.isArray(ws.scope_files) ? ws.scope_files.join(', ') : (ws.scope_files || '')}
-                        onChange={(e) => {
-                          const updated = [...workstreamsDraft]
-                          const files = e.target.value.split(',').map((s) => s.trim()).filter(Boolean)
-                          updated[idx] = { ...updated[idx], scope_files: files }
-                          setWorkstreamsDraft(updated)
-                        }}
-                        style={{ width: '100%', padding: 6, borderRadius: 4, background: 'rgba(0,0,0,0.2)', border: '1px solid rgba(255,255,255,0.1)', color: 'inherit' }}
-                      />
-                    </div>
-                    <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                {workstreamsDraft.map((ws, index) => (
+                  <div className="fp-pl-draft-item" key={ws.id || ws.key || ws.ws_key || index}>
+                    <div className="fp-pl-draft-head">
+                      <strong>{ws.key || ws.ws_key || `工作流 ${index + 1}`}</strong>
                       <Button
+                        size="sm"
                         type="button"
+                        disabled={!isParallelEnabled}
                         onClick={() => {
-                          const updated = workstreamsDraft.filter((_, i) => i !== idx)
-                          setWorkstreamsDraft(updated)
+                          setWorkstreamsDraft((prev) => prev.filter((_, i) => i !== index))
                         }}
                       >
-                        移除此 Workstream
+                        移除工作流
                       </Button>
-                      {idx > 0 && (
-                        <Button
-                          type="button"
-                          onClick={() => {
-                            const updated = [...workstreamsDraft]
-                            const temp = updated[idx]
-                            updated[idx] = updated[idx - 1]
-                            updated[idx - 1] = temp
-                            setWorkstreamsDraft(updated)
-                          }}
-                        >
-                          与上一个合并/排序
-                        </Button>
-                      )}
+                    </div>
+                    <div className="fp-pl-form-grid">
+                      <div className="fp-pl-field">
+                        <label className="fp-pl-label">工作流名称</label>
+                        <input
+                          aria-label={`工作流 ${index + 1} 名称`}
+                          type="text"
+                          value={ws.name || ''}
+                          onChange={(e) => updateDraft(index, { name: e.target.value })}
+                        />
+                      </div>
+                      <div className="fp-pl-field">
+                        <label className="fp-pl-label">执行器</label>
+                        <Choice
+                          aria-label={`工作流 ${index + 1} 执行器`}
+                          items={executorItems}
+                          value={ws.executor || 'codex'}
+                          onValueChange={(value) => updateDraft(index, { executor: value })}
+                          disabled={!isParallelEnabled}
+                        />
+                      </div>
+                      <div className="fp-pl-field">
+                        <label className="fp-pl-label">执行模式</label>
+                        <Choice
+                          aria-label={`工作流 ${index + 1} 执行模式`}
+                          items={modeItems}
+                          value={ws.mode || 'parallel'}
+                          onValueChange={(value) => updateDraft(index, { mode: value })}
+                          disabled={!isParallelEnabled}
+                        />
+                      </div>
+                    </div>
+                    <div className="fp-pl-field">
+                      <label className="fp-pl-label">工作流目标</label>
+                      <textarea
+                        aria-label={`工作流 ${index + 1} 目标`}
+                        rows={2}
+                        value={ws.goal || ''}
+                        onChange={(e) => updateDraft(index, { goal: e.target.value })}
+                      />
+                    </div>
+                    <div className="fp-pl-form-grid">
+                      <div className="fp-pl-field">
+                        <label className="fp-pl-label">范围文件</label>
+                        <input
+                          aria-label={`工作流 ${index + 1} 范围文件`}
+                          type="text"
+                          value={ws.scope_files_text ?? (ws.scope_files || []).join(', ')}
+                          placeholder="用逗号分隔，例如 alpha.js, beta.js"
+                          onChange={(e) => updateDraft(index, {
+                            scope_files_text: e.target.value,
+                            scope_files: e.target.value.split(',').map((item) => item.trim()).filter(Boolean),
+                          })}
+                        />
+                      </div>
+                      <div className="fp-pl-field">
+                        <label className="fp-pl-label">依赖工作流</label>
+                        <input
+                          aria-label={`工作流 ${index + 1} 依赖工作流`}
+                          type="text"
+                          value={ws.depends_on_text ?? (ws.depends_on || []).join(', ')}
+                          placeholder="填写上游工作流 key，用逗号分隔"
+                          onChange={(e) => updateDraft(index, {
+                            depends_on_text: e.target.value,
+                            depends_on: e.target.value.split(',').map((item) => item.trim()).filter(Boolean),
+                          })}
+                        />
+                      </div>
+                    </div>
+                    <div className="fp-pl-field">
+                      <label className="fp-pl-label">接口说明</label>
+                      <input
+                        aria-label={`工作流 ${index + 1} 接口说明`}
+                        type="text"
+                        value={ws.interface_notes || ''}
+                        onChange={(e) => updateDraft(index, { interface_notes: e.target.value })}
+                      />
                     </div>
                   </div>
                 ))}
-                <Button
-                  type="button"
-                  onClick={() => {
-                    const newKey = `ws_${Date.now()}`
-                    setWorkstreamsDraft([...workstreamsDraft, { ws_key: newKey, name: '新子工作流', mode: 'parallel', executor: 'codex', scope_files: [] }])
-                  }}
-                >
-                  ＋ 添加 Workstream
-                </Button>
-              </div>
 
-              <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                <Button variant="primary" type="submit" disabled={savingPlan || !isParallelEnabled}>
-                  {savingPlan ? '保存中...' : '保存方案修订 (PUT)'}
-                </Button>
-              </div>
-            </form>
-          </div>
-
-          {/* 3. 审批与并行启动区 */}
-          <div className="glass-card" style={{ marginBottom: 20, padding: 20 }}>
-            <h3 style={{ marginTop: 0, marginBottom: 14 }}>🛡️ 方案审批与并行启动</h3>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginBottom: 16 }}>
-              <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
-                <input
-                  type="checkbox"
-                  checked={confirmChecked}
-                  onChange={(e) => setConfirmChecked(e.target.checked)}
-                />
-                我已经仔细核对上述并行方案、静态文件范围与接口契约，确认无误。
-              </label>
-
-              <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
-                <input
-                  type="checkbox"
-                  checked={confirmExternal}
-                  onChange={(e) => setConfirmExternal(e.target.checked)}
-                />
-                允许外发至外部大模型执行器（Codex/Claude/阿里云）处理。
-              </label>
-            </div>
-
-            <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
-              <Button
-                variant="primary"
-                disabled={approving || !confirmChecked || !isParallelEnabled}
-                onClick={handleApprove}
-              >
-                {approving ? '批准中...' : '批准方案 (Approve)'}
-              </Button>
-
-              <Button
-                variant="primary"
-                disabled={starting || planDetail.status === 'running' || !isParallelEnabled}
-                onClick={handleStart}
-              >
-                {starting ? '启动中...' : '▶ 启动并行执行 (Start)'}
-              </Button>
-            </div>
-          </div>
-
-          {/* 4. 工作流看板区 */}
-          <div className="glass-card" style={{ marginBottom: 20, padding: 20 }}>
-            <h3 style={{ marginTop: 0, marginBottom: 14 }}>📊 并行工作流看板 (Workstreams)</h3>
-            <div className="fp-ws-grid" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: 16 }}>
-              {workstreams.map((ws) => (
-                <div key={ws.ws_key || ws.id} className="glass-card fp-ws-card" style={{ padding: 16, background: 'rgba(255,255,255,0.02)', border: '1px solid rgba(255,255,255,0.08)' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-                    <strong style={{ fontSize: '1rem' }}>{ws.name || ws.ws_key}</strong>
-                    <span style={{
-                      padding: '2px 8px', borderRadius: 4, fontSize: '0.75rem', fontWeight: 600,
-                      background: ws.status === 'completed' ? 'rgba(16,185,129,0.2)' : ws.status === 'failed' ? 'rgba(239,68,68,0.2)' : 'rgba(59,130,246,0.2)',
-                      color: ws.status === 'completed' ? '#10b981' : ws.status === 'failed' ? '#ef4444' : '#3b82f6',
-                    }}>
-                      {wsStatusLabels[ws.status] || ws.status || '待命'}
-                    </span>
-                  </div>
-
-                  <div style={{ fontSize: '0.85rem', opacity: 0.8, display: 'flex', flexDirection: 'column', gap: 4, marginBottom: 12 }}>
-                    <div><strong>Key:</strong> {ws.ws_key}</div>
-                    <div><strong>执行器:</strong> {ws.executor || '默认'} ({ws.mode || 'parallel'})</div>
-                    <div><strong>依赖:</strong> {Array.isArray(ws.depends_on) ? ws.depends_on.join(', ') : (ws.depends_on || '无')}</div>
-                    <div><strong>候选提交:</strong> {ws.candidate_ref ? ws.candidate_ref.slice(0, 8) : '暂无'}</div>
-                    <div><strong>重试次数:</strong> {ws.retry_count || 0}</div>
-                    {ws.error && <div style={{ color: '#ef4444' }}><strong>错误:</strong> {redact(ws.error)}</div>}
-                    <div><strong>范围文件:</strong> {Array.isArray(ws.scope_files) ? ws.scope_files.join(', ') : (ws.scope_files || '全量')}</div>
-                  </div>
-
-                  <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                    <Button
-                      disabled={!isParallelEnabled}
-                      onClick={() => handleToggleWorkstream(ws.ws_key || ws.id)}
-                    >
-                      {ws.excluded ? '纳入工作流' : '排除工作流'}
-                    </Button>
-                  </div>
+                <div className="fp-pl-actions">
+                  <Button
+                    size="sm"
+                    type="button"
+                    disabled={!isParallelEnabled}
+                    onClick={() => {
+                      const key = `ws_${Date.now()}`
+                      setWorkstreamsDraft((prev) => [...prev, {
+                        key,
+                        ws_key: key,
+                        name: '新工作流',
+                        goal: '',
+                        scope_files: [],
+                        scope_files_text: '',
+                        interface_notes: '',
+                        depends_on: [],
+                        depends_on_text: '',
+                        mode: 'parallel',
+                        executor: 'codex',
+                      }])
+                    }}
+                  >
+                    添加工作流
+                  </Button>
+                  <Button
+                    variant="filled"
+                    size="sm"
+                    type="submit"
+                    disabled={savingPlan || !isParallelEnabled}
+                  >
+                    {savingPlan ? '保存中…' : '保存方案修订'}
+                  </Button>
                 </div>
-              ))}
-            </div>
-            {workstreams.length === 0 && (
-              <div style={{ opacity: 0.7, textAlign: 'center', padding: 20 }}>暂无工作流数据。</div>
-            )}
-          </div>
+              </form>
+            </details>
+          </section>
 
-          {/* 5. 独立集成、冲突诊断与 S3/S5 入口 */}
-          <div className="glass-card" style={{ marginBottom: 20, padding: 20 }}>
-            <h3 style={{ marginTop: 0, marginBottom: 14 }}>🔀 独立集成与冲突诊断</h3>
-            <div style={{ display: 'flex', gap: 12, marginBottom: 16 }}>
-              <Button variant="primary" disabled={!isParallelEnabled} onClick={handleIntegrate}>
-                汇总到独立集成区 (Integrate)
+          {!isDeliveredOrAbandoned && (
+            <section className="glass-card fp-pl-card">
+              <div className="fp-pl-section-head">
+                <h3>审批与启动</h3>
+                {isApproved && (
+                  <span className="fp-pl-badge" data-tone="ok">已批准</span>
+                )}
+              </div>
+              {isApproved && (
+                <p className="fp-pl-status">当前修订已批准，可启动执行。</p>
+              )}
+              <div className="fp-pl-checks">
+                <label className="fp-pl-check">
+                  <input
+                    type="checkbox"
+                    checked={confirmChecked}
+                    onChange={(e) => setConfirmChecked(e.target.checked)}
+                  />
+                  <span>我已核对方案、工作流范围与接口约定，确认无误</span>
+                </label>
+                {hasExternalExecutors && (
+                  <label className="fp-pl-check">
+                    <input
+                      type="checkbox"
+                      checked={confirmExternal}
+                      onChange={(e) => setConfirmExternal(e.target.checked)}
+                    />
+                    <span>允许将必要内容发送给外部执行器处理</span>
+                  </label>
+                )}
+              </div>
+              <div className="fp-pl-actions">
+                <Button
+                  variant="filled"
+                  size="sm"
+                  onClick={handleApprove}
+                  disabled={
+                    approving
+                    || !confirmChecked
+                    || !isParallelEnabled
+                    || !plan.approval_digest
+                    || (hasExternalExecutors && !confirmExternal)
+                  }
+                >
+                  {approving ? '批准中…' : '批准方案'}
+                </Button>
+                <Button
+                  variant="filled"
+                  size="sm"
+                  onClick={handleStart}
+                  disabled={
+                    starting
+                    || !isParallelEnabled
+                    || !isApproved
+                    || ['running', 'accepted', 'partial_accepted', 'abandoned', 'paused_limit'].includes(plan.status)
+                  }
+                >
+                  {starting ? '启动中…' : '启动执行'}
+                </Button>
+              </div>
+            </section>
+          )}
+
+          <section className="glass-card fp-pl-card">
+            <div className="fp-pl-section-head">
+              <h3>工作流看板</h3>
+              <span className="fp-pl-subtle">共 {workstreams.length} 个工作流</span>
+            </div>
+            {workstreams.length === 0 ? (
+              <p className="fp-pl-subtle">暂无工作流。</p>
+            ) : (
+              <div className="fp-ws-grid">
+                {workstreams.map((ws) => (
+                  <article key={ws.id || ws.ws_key} className="fp-ws-card">
+                    <div className="fp-pl-ws-head">
+                      <strong>{ws.name || ws.ws_key}</strong>
+                      <span className="fp-pl-badge" data-tone={wsStatusTones[ws.status] || 'info'}>
+                        {wsStatusLabels[ws.status] || ws.status || '未知状态'}
+                      </span>
+                    </div>
+                    <div className="fp-pl-ws-meta">
+                      <div className="fp-pl-kv">
+                        <span>标识</span>
+                        <code className="fp-pl-mono">{ws.ws_key}</code>
+                      </div>
+                      <div className="fp-pl-kv">
+                        <span>执行器与模式</span>
+                        <span>
+                          {executorLabels[ws.executor] || ws.executor || '默认'}
+                          {' · '}
+                          {modeLabels[ws.mode] || ws.mode || '并行'}
+                        </span>
+                      </div>
+                      <div className="fp-pl-kv">
+                        <span>依赖</span>
+                        <span>
+                          {Array.isArray(ws.depends_on) && ws.depends_on.length
+                            ? ws.depends_on.join('、')
+                            : '无'}
+                        </span>
+                      </div>
+                      <div className="fp-pl-kv">
+                        <span>范围文件</span>
+                        <span>
+                          {Array.isArray(ws.scope_files) && ws.scope_files.length
+                            ? ws.scope_files.join('、')
+                            : '全量'}
+                        </span>
+                      </div>
+                      <div className="fp-pl-kv">
+                        <span>候选提交</span>
+                        <code className="fp-pl-mono">
+                          {ws.candidate_commit ? ws.candidate_commit.slice(0, 8) : '暂无'}
+                        </code>
+                      </div>
+                      <div className="fp-pl-kv">
+                        <span>执行记录</span>
+                        <span>尝试 {ws.attempt || 0} 次 · 返工 {ws.rework_count || 0} 次</span>
+                      </div>
+                      {ws.exclude_reason && (
+                        <div className="fp-pl-kv">
+                          <span>排除原因</span>
+                          <span>{redact(ws.exclude_reason)}</span>
+                        </div>
+                      )}
+                      {ws.error && (
+                        <p className="fp-pl-error" role="alert">{redact(ws.error)}</p>
+                      )}
+                    </div>
+                    <div className="fp-pl-ws-actions">
+                      <Button
+                        variant={ws.included ? 'glass' : 'filled'}
+                        size="sm"
+                        disabled={!isParallelEnabled}
+                        onClick={() => handleToggleWorkstream(ws)}
+                      >
+                        {ws.included ? '排除工作流' : '纳入工作流'}
+                      </Button>
+                    </div>
+                  </article>
+                ))}
+              </div>
+            )}
+          </section>
+
+          <section className="glass-card fp-pl-card">
+            <div className="fp-pl-section-head">
+              <h3>独立集成与验证</h3>
+              {latestIntegration && (
+                <span className="fp-pl-subtle">
+                  第 {latestIntegration.round || 1} 轮 · {latestIntegration.status === 'conflict'
+                    ? '存在冲突'
+                    : latestIntegration.status === 'succeeded'
+                      ? '集成成功'
+                      : (latestIntegration.status || '待集成')}
+                </span>
+              )}
+            </div>
+            <div className="fp-pl-actions">
+              <Button
+                variant="filled"
+                size="sm"
+                onClick={handleIntegrate}
+                disabled={integrating || !isParallelEnabled}
+              >
+                {integrating ? '集成中…' : '汇总到独立集成区'}
               </Button>
             </div>
 
             {latestIntegration && latestIntegration.status === 'conflict' && (
-              <div className="fp-conflict-box" style={{ background: 'rgba(239, 68, 68, 0.1)', border: '1px solid rgba(239, 68, 68, 0.3)', padding: 16, borderRadius: 8, marginBottom: 16 }}>
-                <h4 style={{ margin: '0 0 8px 0', color: '#ef4444' }}>⚠️ 检测到集成冲突 (未静默覆盖任何代码)</h4>
-                <div style={{ fontSize: '0.9rem', marginBottom: 8 }}>来源工作流: {latestIntegration.source_workstreams?.join(', ') || '未知'}</div>
-                <div style={{ fontSize: '0.85rem' }}>
-                  <strong>冲突文件列表:</strong>
-                  <ul style={{ margin: '4px 0 0 20px' }}>
-                    {(latestIntegration.conflict_files || []).map((f, i) => <li key={i}>{f}</li>)}
-                  </ul>
+              <div className="fp-conflict-box" role="alert">
+                <h4>检测到集成冲突，未静默覆盖任何代码</h4>
+                {latestIntegration.diagnosis?.status && (
+                  <p className="fp-pl-subtle">
+                    诊断状态：{latestIntegration.diagnosis.status === 'conflict' ? '存在冲突' : latestIntegration.diagnosis.status}
+                  </p>
+                )}
+                <div className="fp-pl-conflicts">
+                  {(Array.isArray(latestIntegration.conflicts) ? latestIntegration.conflicts : []).map((conflict, index) => {
+                    const matched = workstreams.find(
+                      (ws) => ws.id === conflict.workstream_id || ws.ws_key === conflict.ws_key,
+                    )
+                    const source = conflict.ws_key || matched?.ws_key || conflict.workstream_id || '未知工作流'
+                    return (
+                      <div className="fp-pl-conflict-item" key={index}>
+                        <div className="fp-pl-kv">
+                          <span>来源工作流</span>
+                          <span>{source}</span>
+                        </div>
+                        <div className="fp-pl-kv">
+                          <span>冲突文件</span>
+                          <code className="fp-pl-mono">{conflict.file || conflict.path || '未知文件'}</code>
+                        </div>
+                        {conflict.message && (
+                          <p className="fp-pl-subtle">{redact(conflict.message)}</p>
+                        )}
+                      </div>
+                    )
+                  })}
+                  {(!Array.isArray(latestIntegration.conflicts) || latestIntegration.conflicts.length === 0) && (
+                    <p className="fp-pl-subtle">存在未列明细节的集成冲突，请查看审计记录。</p>
+                  )}
                 </div>
               </div>
             )}
 
-            {planDetail.integration_change_id && (
-              <div style={{ background: 'rgba(16, 185, 129, 0.05)', border: '1px solid rgba(16, 185, 129, 0.2)', padding: 16, borderRadius: 8, display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
-                <div>
-                  <strong>集成候选哈希:</strong> {planDetail.integration_change_id.slice(0, 12)}
-                </div>
-                <div style={{ display: 'flex', gap: 8 }}>
-                  <Button
-                    variant="primary"
-                    onClick={() => onOpenChange?.(planDetail.integration_change_id)}
-                  >
-                    打开集成差异、S3 独立测试与 S5 独立审查
-                  </Button>
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* 6. 定向有限返工区 */}
-          <div className="glass-card" style={{ marginBottom: 20, padding: 20 }}>
-            <h3 style={{ marginTop: 0, marginBottom: 14 }}>🔄 定向有限返工 (Rework)</h3>
-            <div style={{ fontSize: '0.9rem', marginBottom: 12, opacity: 0.85 }}>
-              当前返工进度: <strong>{planDetail.rework_round || 0}</strong> / {planDetail.max_rework_rounds || 3} 轮
-            </div>
-
-            {planDetail.status === 'paused_limit' && (
-              <div className="fp-limit-banner" style={{ background: 'rgba(239, 68, 68, 0.1)', border: '1px solid rgba(239, 68, 68, 0.3)', padding: 12, borderRadius: 8, marginBottom: 16, color: '#ef4444' }}>
-                🛑 <strong>限额停机横幅</strong>：已达到最大返工轮次上限，执行已暂停。错误信息：{redact(planDetail.error || '超过返工上限')}。请人工决策。
-              </div>
-            )}
-
-            <form onSubmit={handleRework}>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 16, marginBottom: 12 }}>
-                <div>
-                  <label style={{ display: 'block', marginBottom: 6, fontWeight: 500 }}>归因工作流</label>
-                  <Choice
-                    value={reworkWsKey}
-                    onChange={setReworkWsKey}
-                    options={[
-                      { value: '', label: '(尚待诊断 / 全局返工)' },
-                      ...workstreams.map((w) => ({ value: w.ws_key, label: `${w.ws_key} - ${w.name || '工作流'}` })),
-                    ]}
-                  />
-                </div>
-                <div>
-                  <label style={{ display: 'block', marginBottom: 6, fontWeight: 500 }}>来源类型</label>
-                  <Choice
-                    value={reworkSourceType}
-                    onChange={setReworkSourceType}
-                    options={sourceTypeChoices}
-                  />
-                </div>
-              </div>
-
-              <div style={{ marginBottom: 12 }}>
-                <label style={{ display: 'block', marginBottom: 6, fontWeight: 500 }}>返工原因 (Reason)</label>
-                <textarea
-                  value={reworkReason}
-                  onChange={(e) => setReworkReason(e.target.value)}
-                  rows={2}
-                  style={{ width: '100%', padding: 8, borderRadius: 6, background: 'rgba(0,0,0,0.2)', border: '1px solid rgba(255,255,255,0.1)', color: 'inherit' }}
-                  placeholder="详细描述返工原因或测试失败点..."
-                  required
-                />
-              </div>
-
-              <div style={{ marginBottom: 16 }}>
-                <label style={{ display: 'block', marginBottom: 6, fontWeight: 500 }}>重验条件 (Reverify Condition)</label>
-                <input
-                  type="text"
-                  value={reworkCondition}
-                  onChange={(e) => setReworkCondition(e.target.value)}
-                  style={{ width: '100%', padding: 8, borderRadius: 6, background: 'rgba(0,0,0,0.2)', border: '1px solid rgba(255,255,255,0.1)', color: 'inherit' }}
-                  placeholder="例如：运行 pnpm test 且无报错..."
-                />
-              </div>
-
-              <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                <Button variant="primary" type="submit" disabled={reworking || !isParallelEnabled}>
-                  {reworking ? '发起中...' : '发起定向返工'}
+            {plan.integration_change_id && (
+              <div className="fp-pl-inline">
+                <span>
+                  集成候选：
+                  <code className="fp-pl-mono">{plan.integration_change_id.slice(0, 12)}</code>
+                </span>
+                <Button
+                  variant="filled"
+                  size="sm"
+                  onClick={() => onOpenChange?.(plan.integration_change_id)}
+                >
+                  查看集成差异与验收
                 </Button>
               </div>
-            </form>
-          </div>
+            )}
+          </section>
 
-          {/* 7. 统一交付与清理区 */}
-          <div className="glass-card" style={{ marginBottom: 20, padding: 20 }}>
-            <h3 style={{ marginTop: 0, marginBottom: 14 }}>🏁 统一交付与清理</h3>
-            
-            <form onSubmit={handleAccept} style={{ marginBottom: 20, borderBottom: '1px solid rgba(255,255,255,0.08)', paddingBottom: 20 }}>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 16, marginBottom: 12 }}>
-                <div>
-                  <label style={{ display: 'block', marginBottom: 6, fontWeight: 500 }}>交付模式</label>
-                  <Choice
-                    value={acceptMode}
-                    onChange={setAcceptMode}
-                    options={acceptModeChoices}
+          <section className="glass-card fp-pl-card">
+            <div className="fp-pl-section-head">
+              <h3>定向返工</h3>
+              <span className="fp-pl-subtle">
+                返工进度 {plan.rework_round || 0} / {plan.max_rework_rounds || 0}
+              </span>
+            </div>
+            {plan.status === 'paused_limit' && (
+              <div className="fp-limit-banner" role="alert">
+                <strong>已达返工或时长上限，执行已暂停。</strong>
+                <span>{redact(plan.error || '请人工核对后决定是否继续。')}</span>
+              </div>
+            )}
+            <details className="fp-pl-edit">
+              <summary>发起定向返工</summary>
+              <form onSubmit={handleRework}>
+                <div className="fp-pl-form-grid">
+                  <div className="fp-pl-field">
+                    <label className="fp-pl-label">归因工作流</label>
+                    <Choice
+                      aria-label="归因工作流"
+                      items={[
+                        { value: '', label: '尚待诊断，不指定工作流' },
+                        ...workstreams.map((ws) => ({
+                          value: ws.id,
+                          label: `${ws.ws_key} · ${ws.name || '工作流'}`,
+                        })),
+                      ]}
+                      value={reworkWsId}
+                      onValueChange={setReworkWsId}
+                      disabled={!isParallelEnabled}
+                    />
+                  </div>
+                  <div className="fp-pl-field">
+                    <label className="fp-pl-label">来源类型</label>
+                    <Choice
+                      aria-label="来源类型"
+                      items={sourceTypeItems}
+                      value={reworkSourceType}
+                      onValueChange={setReworkSourceType}
+                      disabled={!isParallelEnabled}
+                    />
+                  </div>
+                </div>
+                <div className="fp-pl-field">
+                  <label className="fp-pl-label" htmlFor="fp-pl-rework-reason">返工原因</label>
+                  <textarea
+                    id="fp-pl-rework-reason"
+                    aria-label="返工原因"
+                    rows={2}
+                    value={reworkReason}
+                    onChange={(e) => setReworkReason(e.target.value)}
+                    placeholder="说明测试失败点、审查意见或集成冲突原因"
+                    required
                   />
                 </div>
-              </div>
+                <div className="fp-pl-field">
+                  <label className="fp-pl-label" htmlFor="fp-pl-rework-condition">重验条件</label>
+                  <input
+                    id="fp-pl-rework-condition"
+                    aria-label="重验条件"
+                    type="text"
+                    value={reworkCondition}
+                    onChange={(e) => setReworkCondition(e.target.value)}
+                    placeholder="例如：相关测试全部通过且集成无冲突"
+                  />
+                </div>
+                <div className="fp-pl-actions">
+                  <Button
+                    variant="filled"
+                    size="sm"
+                    type="submit"
+                    disabled={reworking || !isParallelEnabled || !reworkReason.trim()}
+                  >
+                    {reworking ? '发起中…' : '发起定向返工'}
+                  </Button>
+                </div>
+              </form>
+            </details>
+          </section>
 
-              <div style={{ marginBottom: 12 }}>
-                <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+          <section className="glass-card fp-pl-card">
+            <div className="fp-pl-section-head">
+              <h3>交付与清理</h3>
+            </div>
+
+            {!isDeliveredOrAbandoned && (
+              <form onSubmit={handleAccept}>
+                <div className="fp-pl-form-grid">
+                  <div className="fp-pl-field">
+                    <label className="fp-pl-label">交付模式</label>
+                    <Choice
+                      aria-label="交付模式"
+                      items={acceptModeItems}
+                      value={acceptMode}
+                      onValueChange={setAcceptMode}
+                      disabled={!isParallelEnabled}
+                    />
+                  </div>
+                </div>
+                <label className="fp-pl-check">
                   <input
                     type="checkbox"
                     checked={acceptConfirm}
                     onChange={(e) => setAcceptConfirm(e.target.checked)}
                   />
-                  我已确认合并所有集成测试结果，并准备好交付至本地分支。
+                  <span>我确认已核对集成验证结果，并同意交付到目标分支</span>
                 </label>
-              </div>
-
-              <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                <Button variant="primary" type="submit" disabled={accepting || !acceptConfirm || !isParallelEnabled}>
-                  {accepting ? '交付中...' : '确认交付本地分支 (Accept)'}
-                </Button>
-              </div>
-
-              {planDetail.target_branch && planDetail.status === 'completed' && (
-                <div style={{ marginTop: 12, padding: 12, background: 'rgba(16,185,129,0.1)', borderRadius: 6, fontSize: '0.85rem' }}>
-                  <div><strong>目标分支:</strong> {planDetail.target_branch}</div>
-                  <div><strong>之后引用 (After Ref):</strong> {planDetail.after_ref || 'N/A'}</div>
-                  <div><strong>本地恢复命令:</strong> <code>{planDetail.recovery_hint || `git checkout ${planDetail.target_branch}`}</code></div>
+                <div className="fp-pl-actions">
+                  <Button
+                    variant="filled"
+                    size="sm"
+                    type="submit"
+                    disabled={accepting || !acceptConfirm || !isParallelEnabled || !plan.integration_change_id}
+                  >
+                    {accepting ? '交付中…' : '确认交付'}
+                  </Button>
                 </div>
-              )}
-            </form>
+              </form>
+            )}
 
-            <div>
-              <div style={{ marginBottom: 12 }}>
-                <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', color: '#ef4444' }}>
+            {['accepted', 'partial_accepted'].includes(plan.status) && delivery && (
+              <div className="fp-pl-delivery">
+                <h4>交付结果</h4>
+                <div className="fp-pl-kv">
+                  <span>目标分支</span>
+                  <code className="fp-pl-mono">{delivery.target_branch || plan.target_branch}</code>
+                </div>
+                <div className="fp-pl-kv">
+                  <span>交付后引用</span>
+                  <code className="fp-pl-mono">{delivery.after_ref || '暂无'}</code>
+                </div>
+                <div className="fp-pl-kv">
+                  <span>本地恢复命令</span>
+                  <code className="fp-pl-mono">{delivery.recovery_hint || '暂无'}</code>
+                </div>
+              </div>
+            )}
+
+            {plan.status === 'abandoned' && (
+              <p className="fp-pl-subtle">方案已放弃，受管工作区已清理。</p>
+            )}
+
+            {plan.status !== 'abandoned' && (
+              <details className="fp-pl-danger">
+                <summary>放弃并清理</summary>
+                <label className="fp-pl-check">
                   <input
                     type="checkbox"
                     checked={abandonConfirm}
                     onChange={(e) => setAbandonConfirm(e.target.checked)}
                   />
-                  勾选此项以确认放弃并彻底清理全部并行工作区（不可逆）。
+                  <span>我确认放弃该方案，并清理全部受管工作区（不可逆，原工作目录不受影响）</span>
                 </label>
-              </div>
-              <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                <Button
-                  disabled={abandoning || !abandonConfirm || !isParallelEnabled}
-                  onClick={handleAbandon}
-                  style={{ background: '#ef4444', color: '#fff' }}
-                >
-                  {abandoning ? '清理中...' : '放弃并清理全部工作区 (Abandon)'}
-                </Button>
-              </div>
-            </div>
-          </div>
-
-          {/* 8. 全链路审计时间线 */}
-          <div className="glass-card" style={{ padding: 20 }}>
-            <h3 style={{ marginTop: 0, marginBottom: 14 }}>📜 全链路审计时间线 (Events)</h3>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 300, overflowY: 'auto' }}>
-              {events.map((ev, idx) => (
-                <div key={idx} style={{ padding: '8px 12px', background: 'rgba(255,255,255,0.02)', borderRadius: 6, borderLeft: '3px solid #3b82f6', fontSize: '0.85rem' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', opacity: 0.7, marginBottom: 2 }}>
-                    <span>{ev.type || ev.event || '事件'}</span>
-                    <span>{ev.timestamp ? new Date(ev.timestamp).toLocaleString() : ''}</span>
-                  </div>
-                  <div>{ev.summary || ev.message || JSON.stringify(ev)}</div>
+                <div className="fp-pl-actions">
+                  <Button
+                    size="sm"
+                    onClick={handleAbandon}
+                    disabled={abandoning || !abandonConfirm || !isParallelEnabled}
+                  >
+                    {abandoning ? '清理中…' : '放弃并清理'}
+                  </Button>
                 </div>
-              ))}
-              {events.length === 0 && (
-                <div style={{ opacity: 0.7, textAlign: 'center', padding: 10 }}>暂无审计事件。</div>
-              )}
-            </div>
-          </div>
+              </details>
+            )}
+          </section>
+
+          <details className="glass-card fp-pl-card fp-pl-events">
+            <summary>审计记录（{events.length} 条）</summary>
+            {events.length === 0 ? (
+              <p className="fp-pl-subtle">暂无审计事件。</p>
+            ) : (
+              <div className="fp-pl-event-list">
+                {events.map((ev, index) => (
+                  <div className="fp-pl-event" key={ev.seq ?? index}>
+                    <div className="fp-pl-event-head">
+                      <span>{ev.event_type || '事件'}</span>
+                      <span>{formatTime(ev.created)}</span>
+                    </div>
+                    <div>{ev.summary || '无摘要'}</div>
+                    {ev.detail && (
+                      <p className="fp-pl-subtle">{redact(ev.detail)}</p>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </details>
         </>
       )}
     </div>

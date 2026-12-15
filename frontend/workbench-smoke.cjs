@@ -199,6 +199,37 @@ async function run() {
     assert.match(fs.readFileSync(path.join(repo,'beta.js'),'utf8'), /beta = 2\b/)
     await frame.getByRole('button', { name: '返回修改表单' }).click()
 
+    // S6 parallel development through the real UI with offline planner and executor.
+    await frame.getByRole('radio', { name: '并行开发', exact: true }).click()
+    const parallel = frame.locator('.fp-parallel')
+    await parallel.waitFor({ state: 'visible' })
+    await frame.getByRole('heading', { name: '并行开发', exact: true }).waitFor()
+    const createPlanButton = frame.getByRole('button', { name: '新建并行需求', exact: true })
+    await createPlanButton.waitFor()
+    assert.equal(errors.length, 0, '并行开发页面出现 pageerror: ' + errors.join('; '))
+
+    await createPlanButton.click()
+    await frame.getByLabel('需求目标').fill('分别更新 alpha 与 beta 模块')
+    await frame.getByRole('combobox', { name: '规划工具', exact: true }).click()
+    await frame.getByRole('option', { name: '离线规则', exact: true }).click()
+    await frame.getByRole('combobox', { name: '默认执行器', exact: true }).click()
+    await frame.getByRole('option', { name: '离线脚本', exact: true }).click()
+    await frame.getByRole('button', { name: '生成并行方案', exact: true }).click()
+
+    const wsCards = parallel.locator('.fp-ws-card')
+    await wsCards.first().waitFor({ timeout: 20000 })
+    await parallel.locator('.fp-pl-overview').waitFor({ state: 'visible' })
+    assert.ok(await wsCards.count() >= 1, '方案详情应至少渲染 1 个工作流卡片')
+    const parallelOverflow = await parallel.evaluate((el) => ({
+      scrollWidth: el.scrollWidth,
+      clientWidth: el.clientWidth,
+    }))
+    assert.ok(
+      parallelOverflow.scrollWidth <= parallelOverflow.clientWidth + 2,
+      '并行开发区域出现横向溢出: ' + JSON.stringify(parallelOverflow),
+    )
+    assert.equal(errors.length, 0, '并行方案生成后出现 pageerror: ' + errors.join('; '))
+
     // Keep independent embedded/narrow viewport and demo detail regression coverage.
     await page.setViewportSize({ width: 390, height: 844 })
     await page.waitForTimeout(250)
@@ -209,7 +240,7 @@ async function run() {
     assert.equal(new URL(page.url()).hash, '#local')
     assert.deepEqual(errors, [])
     assert.deepEqual(external, [], '离线 smoke 不得请求外部服务')
-    console.log('PASS: desktop sidebar, whole-repo analysis report, two-file diff, real Node failure/revision/pass/accept, branch check, narrow layout, mock detail; no external requests')
+    console.log('PASS: desktop sidebar, whole-repo analysis report, two-file diff, real Node failure/revision/pass/accept, branch check, S6 parallel offline plan, narrow layout, mock detail; no external requests')
   } finally {
     await browser?.close()
     host.stdin.end()
