@@ -1,6 +1,6 @@
 # FlowPilot · 本地优先的多 Agent 代码工作台与文档工作流
 
-FlowPilot 是一款采用 **本地优先（Local-First）** 架构的软件工程多 Agent 协作与可视化文档工作流工作台。所有数据、任务历史与加密凭据均保存在本机 `127.0.0.1`（无需共用远程服务器），在保留原有 DAG 文档工作流的同时，提供完整可控的本地代码工作台（S1–S8）：只读全仓分析、独立 Git worktree 修改与差异交付、变更绑定的独立测试与人工验收、多项目持久化调度队列与中断恢复、跨工具独立只读审查、多工作流并行开发与三路集成、跨项目复用工作流模板与策略透明面板，以及日常运维备份、工作区安全清理与脱敏诊断导出。
+FlowPilot 是一款采用 **本地优先（Local-First）** 架构的软件工程多 Agent 协作与可视化文档工作流工作台。所有数据、任务历史与加密凭据均保存在本机 `127.0.0.1`（无需共用远程服务器），在保留原有 DAG 文档工作流的同时，提供完整可控的本地代码工作台（S1–S8）以及协作开发模块（需求看板、Git 树与 PR 协作）：只读全仓分析、独立 Git worktree 修改、需求看板管理、任意仓库 Git 拓扑与冲突解决、多项目持久化调度与运维诊断。
 
 ---
 
@@ -35,20 +35,25 @@ FlowPilot/
 │   ├── providers.py         # 多供应商模型会话转发与 SSE 流式解析
 │   ├── key_store.py         # Windows DPAPI 安全密钥加密存储
 │   ├── conversations.py     # 多轮对话历史持久化
+│   ├── kanban.py            # 本地需求看板（新建/编辑/拖动/持久化）
+│   ├── git_tree.py          # 任意本地仓库的 Git 拓扑、worktree、冲突、日志与批量操作
+│   ├── git_proxy.py         # Git 子进程代理解析，模型 API 不经过该代理
+│   ├── github_pr.py         # 可选的 GitHub Pull Request 协作与本地 DPAPI 登录凭据存储
 │   ├── office_documents.py  # DOCX/PPTX 解析器
 │   ├── deepseek_api.py      # DeepSeek API 客户端封装
 │   ├── requirements.txt     # Python 依赖清单
-│   └── tests/               # 后端单元测试与恢复演练
+│   └── tests/               # 后端单元测试、恢复演练与 fixtures（pytest，159 项测试）
 ├── frontend/                # 新版 Glisse 液态玻璃工作台前端
 │   ├── workbench/           # 项目任务预览源码
-│   └── dist/                # 旧工作台和静态资源，另托管独立构建的预览
+│   └── dist/                # 完整可运行的界面文件（含代码工作台、collaboration/kanban/git-tree 模块）
 ├── desktop/                 # Windows High-DPI WebView2 桌面壳（FlowPilot.cs / host.py / FlowPilot.ico）
 ├── examples/                # 内置 4 套回放示例与演示文档（需求协作、分支汇合、课程资料等）
 ├── scripts/                 # 一键环境初始化 (setup.ps1)、本地开发 (dev.ps1)、桌面构建 (build.ps1)
 ├── docs/                    # 完整开发与设计规范文档
-│   ├── ARCHITECTURE.md      # 系统架构与后端设计规范
-│   ├── UI-STANDARD.md       # 界面、动效与液态玻璃 UI 设计规范
-│   └── COLLABORATION.md     # 小组 Git 协作与开发流程规范
+│   ├── FlowPilot总体目标与需求规划.md      # 最终目标、应用场景、现状与工作包
+│   ├── FlowPilot构建与协作贡献规范.md      # 跨文档构建原则与团队协作贡献规范
+│   ├── ARCHITECTURE.md      # 系统架构、接口、Agent/CLI 与后端设计规范
+│   └── UI-STANDARD.md       # 界面、交互、动效与液态玻璃 UI 设计规范
 ├── pytest.ini               # pytest 配置（根目录直接运行 pytest 即可）
 └── CHANGELOG.md             # 版本变更记录
 ```
@@ -105,6 +110,26 @@ npm ci
 
 从首页或工作台进入 **对话历史**，可继续提问或打开关联项目。问答内容保存在本机 SQLite 中，切换供应商后不会自动转发之前供应商的聊天上下文。
 
+### 协作开发
+
+左侧导航的 **协作开发** 是一个模块内的双视图页面，顶端可以切换：
+
+- **需求看板**：待办、开发中、待验收、已完成四列。支持新建、编辑、删除、搜索、拖动排序和左右移动，数据保存在本机 SQLite。
+- **Git 树**：默认查看当前项目仓库，点击左上角仓库名，可通过紧凑下拉框选择最近仓库，也可切换到路径框输入**任意本地 Git 仓库或 worktree 文件夹**。集成分支可在本地或远端引用中自定义，并按仓库记住。页面展示集成分支、开发分支、提交节点、待并入/已并入状态、相对主线与上游的领先/落后、同一提交上的分支与标签指向、全部 worktree 路径、锁定状态及未提交改动。已合并的历史侧枝默认精简；顶栏“视图设置”统一管理分支范围、提交范围和拓扑精简（隐藏未关注的已合并侧枝、折叠连续提交），偏好保存在浏览器本机。远端标签随关注项展示，不再单独隐藏。
+- **浏览拓扑**：拖动空白处平移，滚轮以指针为中心缩放。同一提交上的分支名逐条显示，外层卡片保持单行省略，悬停可查看完整名称；点击提交打开详情，分支标签完整显示不省略，并在“分支情况”中说明当前检出、本地/远端分支顶端、所属提交链或分叉点、工作树及未提交状态，点击 `+数字` 展开连续提交。右下角“分支与工作树”可定位分支与共同祖先。Squash 合并会复用 PR 与合并记录，以独立虚线箭头连接合入前的源提交和 Squash 新提交，并标注 `Squash · PR #编号`；Squash 提交仍使用普通 Git 节点样式，虚线会避让真实提交线，只有源提交和目标提交都可见时才绘制合入关系。普通 Merge 仍只显示原有合并节点，不额外叠加 PR 标签，也不修改真实父子拓扑、领先/落后或普通 Merge 的实线。上游状态以本地跟踪引用为准。
+- **提交历史**：按分支、标签或全部引用筛选，在最近 1000 条中搜索提交/作者/引用，查看提交图、修改文件统计和逐行彩色 diff；有 GitHub 远程地址时可直接跳转。
+- **视图设置**：默认关注当前集成分支、HEAD、所有本地 worktree 的检出分支、`origin`/`upstream` 主线，以及当前开发分支对应的远端跟踪引用。顶栏“视图设置”在同一浮层内提供“单人开发 / 远端协作 / 全部分支”预设、本地/远端分支逐项多选、提交范围（全部提交 / 仅未合并）与拓扑精简（隐藏未关注的已合并侧枝 / 折叠连续历史提交）。关注项始终优先保留，远端标签随关注项显示；“全部分支”模式保留全部历史侧枝；支持一键恢复默认。选择按仓库保存，默认集合在集成分支、worktree 或远端引用变化后动态刷新。
+- **分支与工作树**：在卡片和右键菜单中执行 Merge、Rebase、删除、Checkout、Push、Cherry-pick、Revert；支持创建、切换、同步、锁定、解锁和删除 worktree。顶栏、分支卡片和右键菜单的“同步”用于本地分支与其远端上游之间的双向同步：支持双向同步、仅拉取远端更新（Fetch 后快进本地分支）和仅推送本地提交；优先使用分支已配置的上游分支名（包括异名上游）。远端领先时只做快进，本地领先时普通 Push，分叉、脏工作树、锁定或未完成 Git 操作时停止，不强推、不自动 merge/rebase。运行 Fetch 本身仍只更新远端跟踪引用，不会修改本地分支。Merge 只在目标分支的干净工作树中运行，Rebase 只在源分支的干净工作树中运行。
+- **GitHub Fork 协作与 Pull Request（可选）**：按 `upstream`（原始 GitHub 仓库）→ `origin`（个人 Fork）→ `local`（本地仓库）组织协作。PR 与 Fork 同步要求仓库显式配置与 `origin` 不同的 `upstream` 原始 GitHub 仓库；未配置时，PR 入口显示“配置原始仓库”，弹窗可直接输入 GitHub 仓库网址，FlowPilot 校验后自动添加或更新 `upstream` 远端（支持常见 HTTPS、裸域名和 SSH 地址并规范为 HTTPS），不会回退显示 `origin` 的同仓库 PR 列表。配置有效的 `upstream` 后，FlowPilot 自动识别 Fork 关系：Git 树顶栏和分支右键菜单的“Fork 同步”执行 `upstream → origin`（先 Fetch 两个远端，仅在上游领先时快进推送个人 Fork；Fork 领先时提示创建 PR，分叉时停止，不强推、不自动合并、不改动本地工作树）；顶部“PR”打开的 Pull Request 面向 `upstream` 原始仓库，源分支来自个人 Fork（`forkOwner:branch`），可在创建前普通推送到 `origin`，并查看提交、文件、检查、评审、讨论，编辑、关闭/重开、评论和合并 PR。个人 Fork 与本地仓库之间的拉取/推送继续使用“同步”、Push 与 Fetch。GitHub 登录复用系统 Git Credential Manager（Git for Windows 默认包含）：点击“使用 GitHub 登录”会优先复用本机已有 GitHub 授权，否则自动打开浏览器完成 OAuth 登录并轮询授权结果，无需手工填写 PAT。登录凭据仅在本机 SQLite 中通过 Windows DPAPI 加密保存，不写入仓库、协作状态或浏览器存储；GitHub API 复用 Git 代理，模型 API 不受影响。合并 PR 后经代理 Fetch 上游，并仅在目标集成分支工作树干净且可快进时更新本地；个人 Fork 可再通过 Fork 同步更新。连接 GitHub 且已配置 Fork 时，Git 树会只读比对 `upstream/main` 的远端最新提交与本地跟踪引用、`origin/main` 和本地 `main`，任一处不同都会在顶栏显示提示并可直接进入 Fork 同步，不会自动 Fetch 或改写仓库；未连接 GitHub 时仍按已有本地引用提示差异。未连接 GitHub 时，本地 Git、Worktree、Agent 流程和仅依赖 Git 远端的 Fork 同步仍可用。
+- **冲突处理**：检测 Merge、Rebase、Cherry-pick、Revert 的未完成状态，列出冲突文件并展示共同祖先、我方、对方和当前工作区四个版本；可逐文件采用我方/对方或标记已解决，再继续、中止或跳过当前操作。
+- **Agent 冲突处理**：冲突面板直接复用“模型与密钥”中当前供应商，一键由 Agent 内部完成分析、列目录/读文件/搜索、修改冲突文件、校验、暂存和继续 Rebase/Merge。FlowPilot 负责校验路径、拒绝残留冲突标记、备份到 `.git/flowpilot-agent/<会话>/`。当前模型执行器不具备终端和测试执行能力，完成 Git 操作后只生成“验证待运行”任务，不把 Git 成功当作测试通过；CLI/Harness 执行器接口已预留。
+- **操作记录与恢复**：每次写操作记录动作、结果、分支、前后提交、引用快照和时间；Reflog 面板可把任意恢复点建成分支。批量操作支持依次 Rebase、快进合并和同步工作树，执行前统一预览命令与阻塞原因，遇到冲突立即暂停。
+- **Agent 交接**：一键复制当前仓库、集成分支、HEAD、上游、工作树、未合并分支和最近操作的 Markdown 摘要，方便直接交给下一个 Agent。
+
+分支的负责人、开发状态和备注保存在本机 `git_branch_note` 表，操作日志保存在 `git_operation_log` 表。所有写操作必须由用户在确认弹窗或明确按钮中触发；FlowPilot 不会在后台自动拉取、提交、推送或改写历史。
+
+Git 网络操作（Fetch、Push、同步和批量集成中的远端步骤）会自动沿用本机代理：优先使用 `FLOWPILOT_GIT_PROXY`，其次读取 `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`，未设置时读取 Windows 系统代理（`ProxyEnable` / `ProxyServer`）。检测到代理后，FlowPilot 会把代理参数直接传给 Git 子进程，并忽略 `ProxyOverride` 与 `NO_PROXY` 的直连绕过规则，确保 Git 流量走代理；模型 API 保持原有连接方式。设置 `FLOWPILOT_GIT_PROXY=direct` 可临时关闭 Git 代理。
+
 ---
 
 ## 常用测试命令
@@ -112,11 +137,15 @@ npm ci
 ```powershell
 # 运行全部后端单元测试
 .\.venv\Scripts\python.exe -m pytest -v
+
+# 运行前端测试与构建验证
 npm ci
 npm test
 npm run preview:test
 npm run smoke
-# 以下三项在干净副本运行，构建会替换该副本的 FlowPilot.exe
+node --test frontend\git-graph.test.mjs frontend\kanban-model.test.mjs
+
+# 桌面构建与冒烟测试（在干净副本运行）
 .\scripts\build.ps1
 .\desktop\smoke.ps1
 .\desktop\test-download.ps1
@@ -128,7 +157,8 @@ npm run smoke
 
 ## 开发、设计与协作规范文档
 
-开始编写代码或修改界面前，请务必先阅读以下三份规范文档：
-- **后端架构与设计规范**：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-- **UI 视觉、动效与组件规范**：[docs/UI-STANDARD.md](docs/UI-STANDARD.md)
-- **小组协作与 Git 提交流程规范**：[docs/COLLABORATION.md](docs/COLLABORATION.md)
+开始编写代码或修改界面前，请务必先阅读以下规范文档：
+- **总体目标与需求规划**：[docs/FlowPilot总体目标与需求规划.md](docs/FlowPilot总体目标与需求规划.md)
+- **构建与协作贡献规范**：[docs/FlowPilot构建与协作贡献规范.md](docs/FlowPilot构建与协作贡献规范.md)
+- **后端架构、接口与 Agent/CLI 设计规范**：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- **UI 视觉、交互与动效规范**：[docs/UI-STANDARD.md](docs/UI-STANDARD.md)

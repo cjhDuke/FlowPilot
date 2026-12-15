@@ -24,9 +24,22 @@ import providers
 import key_store
 import conversations
 import workbench
+import git_tree
+import git_agent
+import github_pr
+import kanban
 
 ROOT = Path(__file__).resolve().parent.parent
 EVIDENCE = ROOT / "examples"
+
+
+class LocalStaticFiles(StaticFiles):
+    async def get_response(self, path, scope):
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+
 SAMPLES = {
     "team": ("需求协作评审", "需求样例.txt", "样例/需求协作回放.json"),
     "branches": ("分支汇合演示", "需求样例.txt", "样例/分支汇合回放.json"),
@@ -95,6 +108,15 @@ class ChatRequest(PlanRequest):
 
 class ProviderRequest(Contract):
     connection: providers.Connection
+
+
+class AgentResolveRequest(Contract):
+    repo: str = Field(default="", max_length=4096)
+    session: str = Field(min_length=8, max_length=200)
+    executor: Literal["model", "cli"] = "model"
+    connection: providers.Connection | None = None
+    note: str = Field(default="", max_length=2000)
+    max_rounds: int = Field(default=6, ge=1, le=12)
 
 
 class SavedProfile(providers.Connection):
@@ -242,6 +264,9 @@ def create_app(database):
         conn.executescript(SCHEMA)
         key_store.init(conn)
         conversations.init(conn)
+        kanban.init(conn)
+        git_tree.init(conn)
+        github_pr.init(conn)
         # Serialize recovery with state changes. A live executor holds its own
         # SQLite sidecar lock, including while it waits for an external tool.
         conn.execute("BEGIN IMMEDIATE")
@@ -260,9 +285,37 @@ def create_app(database):
     app.state.connect = connect
     app.state.run_workers = ThreadPoolExecutor(max_workers=MAX_WORKERS)
     conversations.register(app, connect)
+    kanban.register(app, connect)
+    git_tree.register(app, connect)
+    github_pr.register(app, connect)
     if os.environ.get("FLOWPILOT_WORKBENCH", "1") != "0":
         workbench.register(app, connect, database, run_lease)
     catalog = tool_catalog()
+
+    @app.post("/api/git/agent/resolve")
+    def resolve_git_conflict(body: AgentResolveRequest, request: Request):
+        if body.executor == "cli":
+            raise HTTPException(
+                501, "CLI Agent 执行器接口已预留，尚未接入具体命令。")
+        session = model_session(request, body.connection)
+        try:
+            with connect() as conn:
+                item = git_tree.get_agent_session(
+                    conn, repo=body.repo, session=body.session)
+                base = git_tree._repo(item["repo"])
+                with git_tree._repo_lock(git_tree._repo_key(base)):
+                    return git_agent.resolve_conflict(
+                        conn, repo=str(base), session=body.session,
+                        executor=body.executor, connection=session.connection,
+                        key=session.key, note=body.note,
+                        max_rounds=body.max_rounds,
+                    )
+        except git_agent.AgentExecutionError as error:
+            raise HTTPException(422, str(error)) from None
+        except git_tree.GitError as error:
+            raise HTTPException(422, str(error)) from None
+        except (httpx.HTTPError, providers.ProviderError) as error:
+            raise HTTPException(502, provider_error(error)) from None
 
     def lookup(conn, table, key):
         row = conn.execute(f"SELECT * FROM {table} WHERE id=?", (key,)).fetchone()
@@ -629,7 +682,7 @@ def create_app(database):
 
     dist = ROOT / "frontend" / "dist"
     if dist.is_dir():
-        app.mount("/", StaticFiles(directory=dist, html=True), name="web")
+        app.mount("/", LocalStaticFiles(directory=dist, html=True), name="web")
     return app
 
 

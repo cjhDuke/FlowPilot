@@ -75,6 +75,27 @@ def _unprotect(data: bytes, entropy: bytes) -> bytes:
             kernel.LocalFree(output.pbData)
 
 
+def protect_secret(value: str, purpose: str) -> bytes:
+    """Encrypt a local secret with Windows DPAPI under a domain-separated purpose."""
+    if not isinstance(value, str) or not value:
+        raise KeyStoreError("A non-empty secret is required.")
+    if not isinstance(purpose, str) or not purpose:
+        raise KeyStoreError("A non-empty purpose is required.")
+    return _protect(value.encode("utf-8"), ("flowpilot:" + purpose).encode("utf-8"))
+
+
+def unprotect_secret(ciphertext: bytes, purpose: str) -> str:
+    """Decrypt a local DPAPI secret bound to its purpose."""
+    if not isinstance(ciphertext, bytes) or not ciphertext:
+        raise KeyStoreError("Stored secret is invalid.")
+    if not isinstance(purpose, str) or not purpose:
+        raise KeyStoreError("A non-empty purpose is required.")
+    try:
+        return _unprotect(ciphertext, ("flowpilot:" + purpose).encode("utf-8")).decode("utf-8")
+    except (UnicodeError, ValueError) as exc:
+        raise KeyStoreError("Stored secret is invalid or corrupted.") from exc
+
+
 def init(conn: sqlite3.Connection) -> None:
     conn.execute("""CREATE TABLE IF NOT EXISTS api_keys (
         id TEXT PRIMARY KEY, token TEXT NOT NULL UNIQUE, protocol TEXT NOT NULL,

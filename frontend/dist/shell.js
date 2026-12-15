@@ -7,6 +7,9 @@ import {paintSky} from './sky.js'
 import {createTrialDialog} from './trial-dialog.js'
 import {documentError,documentHint,documentTypes} from './documents.js'
 import {useNotice} from './notice.js'
+import {createKanban} from './kanban.js'
+import {createGitTree} from './git-tree.js?v=glisse5'
+import {createCollaboration} from './collaboration.js'
 
 const paths = {
   play:'M8 5.8a1 1 0 0 1 1.5-.87l10 6.2a1 1 0 0 1 0 1.74l-10 6.2A1 1 0 0 1 8 18.2Z',
@@ -20,7 +23,8 @@ const paths = {
   list:'M4 5h1m4 0h11M4 12h1m4 0h11M4 19h1m4 0h11',
   flow:'M3 3H10V10H3ZM14 14H21V21H14ZM10 6H18V14',
   clock:'M3 12a9 9 0 1 0 0-.1M12 7V12L16 14',
-  code:'M8 9l-3 3 3 3M16 9l3 3-3 3M14 6l-4 12'
+  code:'M8 9l-3 3 3 3M16 9l3 3-3 3M14 6l-4 12',
+  branch:'M6 4v12a3 3 0 0 0 3 3h3M6 9h6a3 3 0 0 1 3 3v1M6 21a2 2 0 1 0 0-4 2 2 0 0 0 0 4ZM15 9a2 2 0 1 0 0-4 2 2 0 0 0 0 4Z'
 }
 
 // Use the desktop runtime's React instance and project operations.
@@ -42,7 +46,10 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
   const RunActions=createRunActions(React,glass)
   const {useGuide,Guide}=createGuide(React,glass,request,upload)
   const TrialDialog = createTrialDialog(React,glass,request)
-  const pages = ['新建任务','工作台','我的项目','对话历史','代码工作台'].map((label,i)=>({value:String(i),label,icon:icon(['new','flow','folder','clock','code'][i])}))
+  const Kanban=createKanban(React,glass,request,Choice)
+  const GitTree=createGitTree(React,glass,request,Choice)
+  const Collaboration=createCollaboration(React,glass,Kanban,GitTree)
+  const pages = ['新建任务','工作台','我的项目','对话历史','代码工作台','协作开发'].map((label,i)=>({value:String(i),label,icon:icon(['new','flow','folder','clock','code','branch'][i])}))
   const logo = h('svg',{viewBox:'0 0 40 40',fill:'currentColor','aria-hidden':true},
     h('path',{d:'M4 35V15Q4 4 15 4H37L30 12H16Q12 12 12 16V27ZM16 16H31L24 24H16Z'}))
   const compact=matchMedia('(max-width:740px)')
@@ -220,7 +227,8 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
         h(Navigation,{page,go,openKey:()=>{fail('');resume.current=false;models.edit(profile)},hasKey:!!profile.key}),
         h(SidebarInset,{className:'fp-inset'},
       codeMounted && h('iframe',{src:'/workbench/?embedded=1',className:'fp-code-frame',title:'代码工作台',allowTransparency:'true',hidden:page!==4,style:{display:page===4?'block':'none'}}),
-      !desk && page!==4 && h('main',{key:page,className:'fp-home'+(chatting?' chat-screen':'')},
+      page===5 && h(Collaboration,{models}),
+      !desk && page!==4 && page!==5 && h('main',{key:page,className:'fp-home'+(chatting?' chat-screen':'')},
         page===0 && h(React.Fragment,null,
           chatting?h(Guide,{guide,tools:props.tools,mode,logo,newChat}):h(React.Fragment,null,
             h('h1',null,'有什么可以帮你？'),
@@ -257,7 +265,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
               h('button',{type:'button',className:'fp-row',disabled:blocked,onClick:()=>resumeChat(item.id)},
                 icon('clock'),h('span',null,item.title),h('small',null,new Date(item.updated).toLocaleString('zh-CN',{hour12:false}))),
               item.project_id&&btn('打开项目',()=>open(item.project_id),{size:'sm',disabled:blocked})))),
-        page!==3&&!chatting&&h(React.Fragment,null,
+        (page===0||page===2)&&!chatting&&h(React.Fragment,null,
         (page===2||rows.length>0)&&heading(page===2?'我的项目':'最近创建',page===2?
           btn('新建项目',blank,{size:'md',icon:icon('new'),disabled:blocked}):
           btn('全部项目',()=>go(2),{size:'md'})),

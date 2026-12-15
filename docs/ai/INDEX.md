@@ -4,9 +4,11 @@
 
 ## 1. 核心架构与入口
 
-- **后端入口**：[backend/main.py](file:///c:/Users/DukeChen/Desktop/FlowPilot/backend/main.py)（FastAPI `create_app`、SQLite 持久化、文档工作流引擎与静态前端托管）
+- **后端入口**：[backend/main.py](file:///c:/Users/DukeChen/Desktop/FlowPilot/backend/main.py)（FastAPI `create_app`、SQLite 持久化、文档工作流引擎、静态前端托管、协作看板与 Git 树/PR 路由挂载）
 - **代码工作台总路由**：[backend/workbench.py](file:///c:/Users/DukeChen/Desktop/FlowPilot/backend/workbench.py)（挂载 `/api/workbench`，统一本机同源 + `X-Workbench-Token` 鉴权）
+- **协作开发与 Git 模块**：`backend/kanban.py`、`backend/git_tree.py`、`backend/git_agent.py`、`backend/github_pr.py`、`backend/git_proxy.py`、`backend/key_store.py`
 - **前端代码工作台源码**：`frontend/workbench/`，通过 [scripts/build-workbench.mjs](file:///c:/Users/DukeChen/Desktop/FlowPilot/scripts/build-workbench.mjs) 构建至 `frontend/dist/workbench/`（禁止手改 `frontend/dist/workbench/`）
+- **前端外壳与导航**：`frontend/dist/shell.js`（支持 6 项主导航：新建任务、工作台、我的项目、对话历史、代码工作台、协作开发）
 - **桌面壳**：`desktop/`，通过 `.\scripts\build.ps1` 构建根目录 `FlowPilot.exe`，冒烟脚本 [desktop/smoke.ps1](file:///c:/Users/DukeChen/Desktop/FlowPilot/desktop/smoke.ps1)
 
 ## 2. 工作台模块地图（S1–S8）
