@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   commitBranchContext, graphGeometry, layoutGraph, colorFor, foldMergedTracks, remoteFocus,
-  soloFocus, summarizeRefs, LANE_COLORS,
+  soloFocus, squashMergeLinks, summarizeRefs, LANE_COLORS,
 } from './dist/git-graph.js'
 
 test('linear history stays in one lane', () => {
@@ -48,6 +48,113 @@ test('colors are deterministic and come from the palette', () => {
   assert.equal(colorFor('abc'), colorFor('abc'))
   assert.notEqual(colorFor('abc'), colorFor('def'))
   assert.ok(LANE_COLORS.includes(colorFor('abc')))
+})
+
+test('squash links connect pull source and squash commit without changing topology', () => {
+  const commits = [
+    {sha: 'squash', parents: ['base'], subject: 'Feature (#16)'},
+    {sha: 'source', parents: ['base'], subject: 'work'},
+    {sha: 'base', parents: []},
+  ]
+  const before = layoutGraph(commits)
+  const links = squashMergeLinks(commits, [{
+    number: 16, state: 'closed', merged: true,
+    head: {sha: 'source'}, merge_commit_sha: 'squash',
+  }])
+
+  assert.equal(links.length, 1)
+  assert.equal(links[0].sourceSha, 'source')
+  assert.equal(links[0].targetSha, 'squash')
+  assert.equal(links[0].label, 'Squash · PR #16')
+  assert.deepEqual(commits[0].parents, ['base'])
+  assert.deepEqual(layoutGraph(commits), before)
+})
+
+test('normal merge PRs keep their real two-parent topology without squash links', () => {
+  const commits = [
+    {sha: 'merge', parents: ['main', 'source'], subject: 'Merge pull request #17'},
+    {sha: 'source', parents: ['base'], subject: 'feature work'},
+    {sha: 'main', parents: ['base'], subject: 'main work'},
+    {sha: 'base', parents: []},
+  ]
+  const links = squashMergeLinks(commits, [{
+    number: 17, state: 'closed', merged: true,
+    head: {sha: 'source'}, merge_commit_sha: 'merge',
+  }])
+  assert.deepEqual(links, [])
+})
+
+test('merge records preserve explicit squash and ignore explicit non-squash merges', () => {
+  const commits = [
+    {sha: 'squash', parents: ['base'], subject: 'same title'},
+    {sha: 'source', parents: ['base'], subject: 'same title'},
+    {sha: 'base', parents: []},
+  ]
+  const squash = squashMergeLinks(commits, [], [{
+    number: 18, method: 'squash', source_sha: 'source', target_sha: 'squash',
+  }])
+  assert.equal(squash.length, 1)
+  assert.equal(squash[0].number, 18)
+
+  const merged = squashMergeLinks(commits, [{
+    number: 18, state: 'closed', merged: true,
+    head: {sha: 'source'}, merge_commit_sha: 'squash',
+  }], [{
+    number: 18, method: 'merge', source_sha: 'source', target_sha: 'squash',
+  }])
+  assert.deepEqual(merged, [])
+})
+
+test('squash relation is recognized even when the source commit is unavailable', () => {
+  const commits = [
+    {sha: 'squash', parents: ['base'], subject: 'Feature (#20)'},
+    {sha: 'base', parents: []},
+  ]
+  const fromPull = squashMergeLinks(commits, [{
+    number: 20, state: 'closed', merged: true,
+    head: {sha: 'missing-source'}, merge_commit_sha: 'squash',
+  }])
+  assert.equal(fromPull.length, 1)
+  assert.equal(fromPull[0].source, null)
+  assert.equal(fromPull[0].target.sha, 'squash')
+  assert.equal(fromPull[0].label, 'Squash · PR #20')
+
+  const fromRecord = squashMergeLinks([{
+    sha: 'squash', parents: ['base'], subject: 'same title',
+  }, {
+    sha: 'base', parents: [],
+  }], [], [{
+    number: 21, method: 'squash',
+    source_sha: 'missing-source', target_sha: 'squash',
+  }])
+  assert.equal(fromRecord.length, 1)
+  assert.equal(fromRecord[0].source, null)
+  assert.equal(fromRecord[0].target.sha, 'squash')
+})
+
+test('unavailable source without squash evidence does not label an ordinary commit', () => {
+  const commits = [
+    {sha: 'rebased', parents: ['base'], subject: 'same title'},
+    {sha: 'base', parents: []},
+  ]
+  const links = squashMergeLinks(commits, [{
+    number: 22, state: 'closed', merged: true,
+    head: {sha: 'missing-source'}, merge_commit_sha: 'rebased',
+  }])
+  assert.deepEqual(links, [])
+})
+
+test('rebase-shaped history is not mislabeled as squash without a squash record', () => {
+  const commits = [
+    {sha: 'rebased', parents: ['base'], subject: 'same commit'},
+    {sha: 'source', parents: ['base'], subject: 'same commit'},
+    {sha: 'base', parents: []},
+  ]
+  const links = squashMergeLinks(commits, [{
+    number: 19, state: 'closed', merged: true,
+    head: {sha: 'source'}, merge_commit_sha: 'rebased',
+  }])
+  assert.deepEqual(links, [])
 })
 
 import {topologyLayout} from './dist/git-graph.js'

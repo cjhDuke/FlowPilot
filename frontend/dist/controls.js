@@ -11,7 +11,7 @@ export function createControls(React, glass, createPortal, ToolIcon) {
   const trash=glyph('M3 6h18M10 3h4M6 6l1 15h10l1-15M10 10v7m4-7v7')
   const check=glyph('M4 12l5 5L20 6')
   const chevron=glyph('M6 9l6 6 6-6')
-  function Choice({items,value,onValueChange,disabled=false,placeholder='请选择','aria-label':label}) {
+  function Choice({items,value,onValueChange,disabled=false,placeholder='请选择','aria-label':label,className=''}) {
     const trigger=useRef(null), menu=useRef(null), id=useId()
     const [index,setIndex]=useState(-1)
     const selected=items.findIndex(item=>item.value===value)
@@ -88,7 +88,8 @@ export function createControls(React, glass, createPortal, ToolIcon) {
     },[index,open,id])
     const current=items[selected]?.label??placeholder
     return h(React.Fragment,null,
-      h(Button,{ref:trigger,type:'button',role:'combobox',className:'fp-choice',size:'md',
+      h(Button,{ref:trigger,type:'button',role:'combobox',
+        className:`fp-choice${className ? ` ${className}` : ''}`,size:'md',
         'aria-label':label,'aria-haspopup':'listbox','aria-expanded':open,'aria-controls':open?id:undefined,
         'aria-activedescendant':open?id+'-'+index:undefined,disabled:locked,
         title:current,onKeyDown:keydown,onClick:open?close:show},

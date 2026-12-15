@@ -1,5 +1,5 @@
 import {commitBranchContext, foldMergedTracks, graphGeometry, layoutGraph, remoteFocus, soloFocus,
-  summarizeRefs, topologyLayout} from './git-graph.js?v=glisse5'
+  squashMergeLinks, summarizeRefs, topologyLayout} from './git-graph.js?v=glisse5'
 import {connectionFor} from './model-profiles.js'
 import {createGitHubPR} from './github-pr.js'
 import {ciMeta, ciState, ciSummaryText} from './ci-status.js'
@@ -84,6 +84,15 @@ function withRepo(repo, params = {}) {
 
 function problemText(problem) {
   return String(problem).replace(/^Error:\s*/, '')
+}
+
+function upstreamUpdateSummary(info) {
+  if (!info) return ''
+  return [
+    info.remote_changed && `远端 ${info.short}`,
+    info.origin_differs && 'origin/main 不同',
+    info.local_differs && '本地 main 不同',
+  ].filter(Boolean).join(' · ')
 }
 
 function readRecent() {
@@ -612,6 +621,10 @@ export function createGitTree(React, glass, request, Choice) {
     const layout = useMemo(() => topologyLayout(displayCommits, model, expanded, collapseCommits),
       [displayCommits, model, expanded, collapseCommits])
     const {nodes, edges, columns, rows} = layout
+    const squashLinks = useMemo(() => squashMergeLinks(
+      page.commits, githubPulls, data.merge_records || [],
+    ).filter(link => nodes.has(link.sourceSha) && nodes.has(link.targetSha)),
+    [page.commits, githubPulls, data.merge_records, nodes])
     const branches = [model.primary, ...model.lanes].filter(Boolean)
     const rowGap = rows > 4 ? 112 : 154
     const height = rows * rowGap + 48
@@ -620,6 +633,9 @@ export function createGitTree(React, glass, request, Choice) {
     const width = columns * gap + 443
     const x = n => 110 + n.column * gap
     const y = n => 88 + n.row * rowGap
+    const edgeObstacles = useMemo(() => edges.flatMap(edge =>
+      [.12, .22, .32, .42, .52, .62, .72, .82, .9].map(t => edgePointAt(edge, t))),
+    [edges, gap])
     const localBranches = data.refs.filter(ref => ref.group === 'branch').map(ref => ref.name)
     const current = nodes.get(hover) || nodes.get(focus)
     const active = nodes.get(focus) || nodes.values().next().value
@@ -707,6 +723,92 @@ export function createGitTree(React, glass, request, Choice) {
         (selected || u !== v) && h('path', {fill: stroke,
           d: `M${b-10},${v} l-11,-6 v12 Z`, transform:
             `rotate(${Math.atan2(v-u, b-a)*30} ${b} ${v})`}))
+    }
+
+    function edgePointAt({parent, child}, t) {
+      const a = x(parent), b = x(child), u = y(parent), v = y(child)
+      if (u === v) return [a + (b - a) * t, u]
+      const bend = Math.min(94, (b - a) * .38)
+      const rest = 1 - t
+      return [
+        rest ** 3 * a + 3 * rest ** 2 * t * (a + bend)
+          + 3 * rest * t ** 2 * (b - bend) + t ** 3 * b,
+        rest ** 3 * u + 3 * rest ** 2 * t * u
+          + 3 * rest * t ** 2 * v + t ** 3 * v,
+      ]
+    }
+
+    function chooseSquashCurve(source, target) {
+      const a = x(source), b = x(target), u = y(source), v = y(target)
+      const dx = b - a, dy = v - u
+      const length = Math.hypot(dx, dy) || 1
+      const normalX = dy / length, normalY = -dx / length
+      const base = Math.min(88, Math.max(44, length * .2))
+      const nodePoints = [...nodes.values()]
+        .filter(item => item.sha !== source.sha && item.sha !== target.sha)
+        .map(item => [x(item), y(item)])
+      let best = null
+      let bestScore = -Infinity
+      for (const sign of [1, -1]) {
+        for (const factor of [1, 1.35, 1.7]) {
+          const bend = Math.min(132, base * factor)
+          const cx = (a + b) / 2 + normalX * bend * sign
+          const cy = (u + v) / 2 + normalY * bend * sign
+          let edgeDistance = Infinity
+          let nodeDistance = Infinity
+          for (const t of [.18, .28, .38, .48, .58, .68, .78, .86]) {
+            const rest = 1 - t
+            const px = rest * rest * a + 2 * rest * t * cx + t * t * b
+            const py = rest * rest * u + 2 * rest * t * cy + t * t * v
+            for (const [ox, oy] of edgeObstacles) {
+              edgeDistance = Math.min(edgeDistance, Math.hypot(px - ox, py - oy))
+            }
+            for (const [ox, oy] of nodePoints) {
+              nodeDistance = Math.min(nodeDistance, Math.hypot(px - ox, py - oy))
+            }
+          }
+          const score = Math.min(edgeDistance, nodeDistance * .8) - factor * 2
+          if (score > bestScore) {
+            bestScore = score
+            best = {cx, cy}
+          }
+        }
+      }
+      return best
+    }
+
+    function squashEdge(link) {
+      const source = nodes.get(link.sourceSha)
+      const target = nodes.get(link.targetSha)
+      if (!source || !target) return null
+      const a = x(source), b = x(target), u = y(source), v = y(target)
+      const {cx, cy} = chooseSquashCurve(source, target)
+      const startDx = cx - a, startDy = cy - u
+      const startLength = Math.hypot(startDx, startDy) || 1
+      const sx = a + (startDx / startLength) * 10
+      const sy = u + (startDy / startLength) * 10
+      const endDx = b - cx, endDy = v - cy
+      const endLength = Math.hypot(endDx, endDy) || 1
+      const ux = endDx / endLength, uy = endDy / endLength
+      const endX = b - ux * 20, endY = v - uy * 20
+      const tipX = b - ux * 9, tipY = v - uy * 9
+      const px = -uy, py = ux
+      const t = .56, rest = 1 - t
+      const labelX = rest * rest * a + 2 * rest * t * cx + t * t * b
+      const labelY = rest * rest * u + 2 * rest * t * cy + t * t * v
+      const pillWidth = Math.max(100, link.label.length * 7 + 20)
+      const d = `M${sx},${sy} Q${cx},${cy} ${endX},${endY}`
+      const arrow = `${tipX},${tipY} ${endX + px * 4.6},${endY + py * 4.6} `
+        + `${endX - px * 4.6},${endY - py * 4.6}`
+      return h('g', {key: link.key, className: 'gt-squash-link'},
+        h('title', null, `${link.label} · ${source.short} → ${target.short}`),
+        h('path', {className: 'gt-squash-halo', d}),
+        h('path', {className: 'gt-squash-path', d}),
+        h('polygon', {className: 'gt-squash-arrow', points: arrow}),
+        h('g', {className: 'gt-squash-pill'},
+          h('rect', {x: labelX - pillWidth / 2, y: labelY - 11,
+            width: pillWidth, height: 22, rx: 8}),
+          h('text', {x: labelX, y: labelY + 4, textAnchor: 'middle'}, link.label)))
     }
 
     function node(n) {
@@ -836,6 +938,8 @@ export function createGitTree(React, glass, request, Choice) {
       h('div', {className: 'gt-map'},
         h('div', {className: 'gt-key'},
           h('span', null, '旧 → 新'), h('span', null, '主线 · ', data.main),
+          squashLinks.length > 0 && h('span', {className: 'gt-key-squash'},
+            '虚线 · Squash 合入'),
           h('span', null, '拖动画布 · 滚轮缩放')),
         h('div', {className: 'gt-controls'},
           btn('−', () => magnify(1/1.2), {size: 'sm', 'aria-label': '缩小'}),
@@ -869,7 +973,8 @@ export function createGitTree(React, glass, request, Choice) {
           onPointerCancel: () => { drag.current = null },
           onLostPointerCapture: () => { drag.current = null }},
           nodes.size ? h('div', {className: 'gt-world', style: {width, height, '--pin-scale': Math.max(1, Math.min(1.55, .94 / zoom)), transform: `translate(${left}px,${top}px) scale(${zoom})`}},
-            h('svg', {width, height, 'aria-hidden': true}, edges.map(edge)),
+            h('svg', {width, height, 'aria-hidden': true},
+              edges.map(edge), squashLinks.map(squashEdge)),
             [...nodes.values()].map(node))
             : h('p', {className: 'git-empty'}, '这个仓库还没有提交。')),
         hover && current && h('div', {className: 'gt-preview'},
@@ -3385,6 +3490,7 @@ export function createGitTree(React, glass, request, Choice) {
       readFocus('__current__') || {mode: 'solo', branches: []})
     const [scope, setScope] = useState('all')
     const [chooser, setChooser] = useState(false)
+    const [customPath, setCustomPath] = useState(false)
     const [draft, setDraft] = useState('')
     const [recent, setRecent] = useState(readRecent)
     const [topo, setTopo] = useState(null)
@@ -3400,7 +3506,9 @@ export function createGitTree(React, glass, request, Choice) {
     const [githubInitialBranch, setGithubInitialBranch] = useState('')
     const [githubInitialNumber, setGithubInitialNumber] = useState(0)
     const [githubRevision, setGithubRevision] = useState(0)
+    const [upstreamUpdate, setUpstreamUpdate] = useState(null)
     const dataKey = useRef('')
+    const upstreamNotified = useRef('')
 
     function githubStatusFailure(problem) {
       return {
@@ -3487,7 +3595,7 @@ export function createGitTree(React, glass, request, Choice) {
         return () => { live = false }
       }
       request('/github/pulls' + withRepo(path, {
-        state: 'open', per_page: 100, page: 1, include_checks: 1,
+        state: 'all', per_page: 100, page: 1, include_checks: 1,
       })).then(result => {
         if (live) setGithubPulls(result.pulls || [])
       }).catch(() => {
@@ -3521,21 +3629,13 @@ export function createGitTree(React, glass, request, Choice) {
       const next = String(value ?? draft).trim()
       const key = next || '__current__'
       setDraft(next)
+      setCustomPath(false)
       if (path === next) setRefresh(v => v + 1)
       setIntegration(readIntegration(key))
       setFocusState(readFocus(key) || {mode: 'solo', branches: []})
       setScope('all')
       setPath(next)
       setRecent(rememberRecent(next))
-    }
-
-    function resetPath() {
-      setDraft('')
-      setIntegration(readIntegration('__current__'))
-      setFocusState(readFocus('__current__') || {mode: 'solo', branches: []})
-      setScope('all')
-      setPath('')
-      setRefresh(value => value + 1)
     }
 
     function chooseIntegration(value) {
@@ -3550,12 +3650,80 @@ export function createGitTree(React, glass, request, Choice) {
 
     const head = topo?.head
     const forkReady = githubStatus?.fork?.is_fork === true
+    const openGithubPullCount = githubPulls.filter(
+      pull => pull.state === 'open' && !pull.merged,
+    ).length
+    const recentItems = useMemo(() => [
+      ...recent.map(item => ({
+        value: item,
+        label: item.length > 58 ? `…${item.slice(-56)}` : item,
+      })),
+      {value: '__manual__', label: '输入其他路径…'},
+    ], [recent])
+    const localMainDifference = useMemo(() => {
+      const refs = new Map((topo?.refs || [])
+        .filter(ref => ref.group === 'branch' || ref.group === 'remote')
+        .map(ref => [ref.name, ref.sha]))
+      const upstreamSha = refs.get('upstream/main')
+      if (!upstreamSha) return null
+      const originSha = refs.get('origin/main') || ''
+      const localSha = refs.get('main') || ''
+      const originDiffers = !!originSha && originSha !== upstreamSha
+      const localDiffers = !!localSha && localSha !== upstreamSha
+      if (!originDiffers && !localDiffers) return null
+      return {
+        upstream_sha: upstreamSha,
+        upstream_short: upstreamSha.slice(0, 7),
+        origin_sha: originSha,
+        origin_short: originSha.slice(0, 7),
+        local_sha: localSha,
+        local_short: localSha.slice(0, 7),
+        remote_changed: false,
+        origin_differs: originDiffers,
+        local_differs: localDiffers,
+      }
+    }, [topo])
+    const upstreamHint = upstreamUpdate || localMainDifference
+    useEffect(() => {
+      let live = true
+      if (!githubStatus?.connected || !forkReady) {
+        setUpstreamUpdate(null)
+        upstreamNotified.current = ''
+        return () => { live = false }
+      }
+      async function checkUpstream() {
+        try {
+          const result = await request('/github/upstream-branch'
+            + withRepo(path, {branch: 'main'}))
+          if (!live) return
+          if (result.updated) {
+            setUpstreamUpdate(result)
+            const signature = [result.sha, result.remote_changed,
+              result.origin_differs, result.local_differs].join(':')
+            if (upstreamNotified.current !== signature) {
+              upstreamNotified.current = signature
+              setNotice(`upstream/main 提示：${upstreamUpdateSummary(result)}。`
+                + '点击顶部提示可前往 Fork 同步。')
+            }
+          } else {
+            setUpstreamUpdate(null)
+            upstreamNotified.current = ''
+          }
+        } catch {
+          if (live) setUpstreamUpdate(null)
+        }
+      }
+      checkUpstream()
+      const timer = window.setInterval(checkUpstream, 60000)
+      window.addEventListener('focus', checkUpstream)
+      return () => {
+        live = false
+        window.clearInterval(timer)
+        window.removeEventListener('focus', checkUpstream)
+      }
+    }, [path, githubStatus?.connected, forkReady, githubRevision, refresh])
     const prNeedsUpstream = !!githubStatus && !githubStatus.repository_error && !forkReady
       && (githubStatus.upstream_required || githubStatus.fork)
-    const recentItems = useMemo(() => recent.map(item => ({
-      value: item,
-      label: item.length > 58 ? `…${item.slice(-56)}` : item,
-    })), [recent])
     const integrationItems = useMemo(() => [
       {value: '', label: '自动选择集成分支'},
       ...(topo?.refs || []).filter(item => item.group === 'branch' || item.group === 'remote')
@@ -3565,7 +3733,11 @@ export function createGitTree(React, glass, request, Choice) {
     return h('section', {className: 'git-view'},
       h('div', {className: 'git-view-head'},
         h('div', {className: 'git-repo-line'},
-          btn(topo?.name ? topo.name + '  ▾' : (busy ? '正在读取仓库…' : '选择仓库'), () => setChooser(!chooser),
+          btn(topo?.name ? topo.name + '  ▾' : (busy ? '正在读取仓库…' : '选择仓库'),
+            () => {
+              setChooser(!chooser)
+              setCustomPath(false)
+            },
             {icon: icons.folder, title: topo?.path || '打开仓库', 'aria-expanded': chooser}),
 
           topo && h('span', {className: 'git-integration'},
@@ -3575,6 +3747,14 @@ export function createGitTree(React, glass, request, Choice) {
             head.detached ? `detached · ${head.short}` : head.branch || '空仓库'),
           topo?.upstream && h('span', {className: 'git-upstream'},
             `上游 ${topo.upstream} · ↑${topo.ahead} ↓${topo.behind}`),
+          upstreamHint && h('button', {type: 'button', className: 'git-upstream-update',
+            title: `${upstreamUpdate?.remote_changed ? `远端 ${upstreamUpdate.short} · ` : ''}`
+              + `本地跟踪 ${upstreamHint.upstream_short || '未获取'} · origin/main `
+              + `${upstreamHint.origin_short || '未获取'} · 本地 main `
+              + `${upstreamHint.local_short || '未获取'}，点击前往 Fork 同步`,
+            onClick: () => openGitHub('fork', {branch: 'main'})},
+          'upstream/main 提示 · ', h('span', null,
+            upstreamUpdateSummary(upstreamHint))),
           topo && h('span', {className: 'git-dirty' + (topo.dirty ? ' on' : '')},
             topo.dirty ? `${topo.dirty} 个未提交文件` : '工作区干净'),
           topo?.worktrees?.length > 0 && h('span', {className: 'git-upstream'},
@@ -3585,8 +3765,8 @@ export function createGitTree(React, glass, request, Choice) {
             {value: 'history', label: '提交历史'},
           ], value: mode, onValueChange: setMode}),
           btn(prNeedsUpstream ? '配置原始仓库'
-            : githubStatus?.connected && forkReady && githubPulls.length
-              ? `PR · ${githubPulls.length}` : 'PR',
+            : githubStatus?.connected && forkReady && openGithubPullCount
+              ? `PR · ${openGithubPullCount}` : 'PR',
           () => openGitHub('list'),
           {size: 'sm',
             className: 'gt-pr-trigger' + (githubStatus?.connected && forkReady ? ' on' : '')
@@ -3601,14 +3781,27 @@ export function createGitTree(React, glass, request, Choice) {
       (chooser || error) && h('form', {className: 'git-repo-form',
         onSubmit: event => { event.preventDefault(); applyPath() }},
       h('span', {className: 'git-repo-form-icon'}, icons.folder),
-      h(Input, {className: 'git-repo-input', value: draft, onValueChange: setDraft,
+      (customPath || recent.length === 0) && h(Input, {
+        className: 'git-repo-input', value: draft, onValueChange: setDraft,
         autoFocus: true, placeholder: topo?.path || '输入任意 Git 仓库或 worktree 文件夹路径',
         'aria-label': '仓库文件夹路径'}),
-      recentItems.length > 0 && h(Choice, {className: 'git-recent-paths', items: recentItems,
-        value: '', placeholder: '最近路径', onValueChange: value => applyPath(value),
-        'aria-label': '最近打开的仓库'}),
-      h(Button, {type: 'submit', variant: 'filled', size: 'md'}, '打开'),
-      path && btn('当前项目', resetPath, {size: 'md'})),
+      !customPath && recent.length > 0 && h(Choice, {
+        className: 'git-repo-recent', items: recentItems,
+        value: recent.includes(path) ? path : '',
+        placeholder: '选择最近仓库',
+        onValueChange: value => {
+          if (value === '__manual__') {
+            setCustomPath(true)
+            setDraft(path || '')
+          } else {
+            applyPath(value)
+          }
+        },
+        'aria-label': '最近仓库',
+      }),
+      (customPath || recent.length === 0) && h(Button, {
+        type: 'submit', variant: 'filled', size: 'md',
+      }, '打开')),
       error && h('p', {className: 'git-error', role: 'alert'}, error),
       notice && h('p', {className: 'git-notice', role: 'status'}, notice),
       busy && !topo && h('p', {className: 'git-empty'}, '正在读取仓库拓扑…'),

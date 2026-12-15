@@ -1020,6 +1020,30 @@ def test_topology_focus_limit_and_merge_ancestry(repository):
         )
 
 
+def test_topology_exposes_pr_merge_records_for_squash_visualization(repository):
+    repo, _ = repository
+    connection = sqlite3.connect(":memory:")
+    connection.row_factory = sqlite3.Row
+    git_tree.init(connection)
+    key = git_tree._repo_key(str(repo))
+    git_tree._record(
+        connection, key, "github-pr-merge", "success", "feature", "main",
+        "a" * 40, "b" * 40, "", "PR #16 已合并（Squash） · 已快进本地 main。",
+    )
+    git_tree._record(
+        connection, key, "github-pr-merge", "success", "feature", "main",
+        "c" * 40, "d" * 40, "", "PR #17 已合并 · 已快进本地 main。",
+    )
+
+    records = git_tree.topology(connection, repo=str(repo))["merge_records"]
+    squash = next(item for item in records if item["number"] == 16)
+    legacy = next(item for item in records if item["number"] == 17)
+    assert squash["method"] == "squash"
+    assert squash["source_sha"] == "a" * 40
+    assert squash["target_sha"] == "b" * 40
+    assert legacy["method"] == ""
+
+
 def test_worktree_lock_blocks_sync_and_unlock(repository):
     repo, worktree = repository
 
