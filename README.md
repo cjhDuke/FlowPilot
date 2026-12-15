@@ -31,9 +31,10 @@ FlowPilot/
 ├── examples/                # 内置 4 套回放示例与演示文档（需求协作、分支汇合、课程资料等）
 ├── scripts/                 # 一键环境初始化 (setup.ps1)、本地开发 (dev.ps1)、桌面构建 (build.ps1)
 ├── docs/                    # 完整开发与设计规范文档
-│   ├── ARCHITECTURE.md      # 系统架构与后端设计规范
-│   ├── UI-STANDARD.md       # 界面、动效与液态玻璃 UI 设计规范
-│   └── COLLABORATION.md     # 小组 Git 协作与开发流程规范
+│   ├── FlowPilot总体目标与需求规划.md      # 最终目标、应用场景、现状与工作包
+│   ├── FlowPilot构建与协作贡献规范.md      # 跨文档构建原则与团队协作贡献规范
+│   ├── ARCHITECTURE.md      # 系统架构、接口、Agent/CLI 与后端设计规范
+│   └── UI-STANDARD.md       # 界面、交互、动效与液态玻璃 UI 设计规范
 ├── pytest.ini               # pytest 配置（根目录直接运行 pytest 即可）
 └── CHANGELOG.md             # 版本变更记录
 ```
@@ -123,7 +124,8 @@ node --test frontend\git-graph.test.mjs frontend\kanban-model.test.mjs
 
 ## 开发、设计与协作规范文档
 
-开始编写代码或修改界面前，请务必先阅读以下三份规范文档：
-- **后端架构与设计规范**：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-- **UI 视觉、动效与组件规范**：[docs/UI-STANDARD.md](docs/UI-STANDARD.md)
-- **小组协作与 Git 提交流程规范**：[docs/COLLABORATION.md](docs/COLLABORATION.md)
+开始编写代码或修改界面前，请务必先阅读以下规范文档：
+- **总体目标与需求规划**：[docs/FlowPilot总体目标与需求规划.md](docs/FlowPilot总体目标与需求规划.md)
+- **构建与协作贡献规范**：[docs/FlowPilot构建与协作贡献规范.md](docs/FlowPilot构建与协作贡献规范.md)
+- **后端架构、接口与 Agent/CLI 设计规范**：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- **UI 视觉、交互与动效规范**：[docs/UI-STANDARD.md](docs/UI-STANDARD.md)

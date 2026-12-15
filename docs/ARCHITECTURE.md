@@ -71,6 +71,7 @@ FlowPilot 采用 **本地优先（Local-First）、单机一体化** 架构，�
 - `POST /api/git/branches/sync` 按 `remote-to-local`、`local-to-remote` 或 `both` 同步本地分支与其远端上游。执行前始终 Fetch，优先使用分支已配置的远端上游名；远端领先时在干净工作树中快进（未检出分支只安全更新本地引用），本地领先时普通 Push，分叉、未提交改动、锁定或未完成操作时停止，不使用 force，也不自动 merge/rebase。Fetch 本身仍只更新远端跟踪引用。
 - `POST /api/git/fork/sync` 同步 `upstream → origin`：先 Fetch `upstream` 与 `origin`，仅在 `origin` 落后且可快进时把上游引用快进推送到个人 Fork 分支；一致时不写入，Fork 领先时返回 `ahead` 并提示通过 Pull Request 提交，分叉时停止，不使用 force、不自动 merge、不改动本地工作树。`upstream` 领先或缺失分支等失败情况返回明确错误。
 - GitHub PR 为可选能力：`GET /api/github/status` 返回本机连接与仓库状态；`POST /api/github/login` 发起 GitHub 登录，优先复用 Git Credential Manager 已有授权，否则打开浏览器完成 OAuth；`GET /api/github/login/{id}` 轮询授权结果，`DELETE /api/github/login/{id}` 取消登录并结束本次等待；`DELETE /api/github/connection` 仅断开 FlowPilot 保存的凭据，不影响系统 Git 登录；`PUT /api/github/connection` 保留为兼容入口。`PUT /api/github/upstream` 根据用户输入的 GitHub 网址校验并自动添加或更新 `upstream` 远端；`GET /api/github/pulls`、`GET/PATCH /api/github/pulls/{number}`、`POST /api/github/pulls`、`POST /api/github/pulls/{number}/comments|merge` 完成列表、详情、创建、编辑、评论和合并。当前仅支持 GitHub.com。状态接口同时解析 `origin` 与 `upstream`：存在不同 GitHub 仓库的 `upstream` 远端时识别为 Fork 协作，PR 列表/详情/创建/合并面向 `upstream` 原始仓库，创建时使用 `forkOwner:branch` 与 `head_repo`；PR 检查读取 `head.repo` 对应的提交；未配置有效 `upstream` 时状态返回 `upstream_required` 且 `repository` 为空，PR 端点以 409 拒绝并提示配置原始仓库，界面只展示网址配置表单，不再把 `origin` 当作原始仓库显示或回退创建同仓库 PR。客户端复用 `git_proxy.proxy_settings()` 且关闭环境变量直连例外，模型 API 不经过此代理；Git Credential Manager 子进程也注入同一代理并移除 NO_PROXY 直连例外。合并后经代理 Fetch 上游，仅在目标集成分支工作树干净且可快进时同步本地，并写入操作日志。
+- PR CI 反馈：`GET /api/github/pulls/{number}/checks` 返回该 PR 的 `repository`、`number`、`pull`（状态与 head 信息）、`checks` 和 `warnings`；`GET /api/github/pulls` 支持 `include_checks=true`，仅对当前页开放 PR（最多 20 个）附带轻量 `checks` 摘要，避免列表请求无限制放大 GitHub API 调用。`checks` 将 Check Runs 与提交状态统一归一化为 `success / failure / pending / skipped / neutral / unknown / none`，返回总状态、分类计数 `summary`、逐项 `runs`（含 `state`、`status`、`conclusion`、链接、起止时间和 `app`）及 `statuses`（含 `state`、描述、链接和创建者）；GitHub 权限不足或接口失败不得误报为“未配置 CI”或“检查通过”，列表摘要降级为 `unknown` 并保留错误提示。
 - `GET /api/git/state`、`GET /api/git/conflicts` 与 `POST /api/git/conflicts/action` 检测 Merge/Rebase/Cherry-pick/Revert 状态、读取三方版本，并执行采用我方/对方、标记解决、继续、中止和跳过。
 - `GET /api/git/operations/log` 读取 SQLite `git_operation_log`；`GET /api/git/reflog` 与 `POST /api/git/reflog/restore` 读取 Reflog 并把恢复点建成分支，重置当前分支必须显式确认且会先写备份引用。
 - `POST /api/git/batch` 统一预览或执行多个 Rebase、快进 Merge、worktree 同步和 Push；执行前校验全部步骤，遇到冲突立即暂停。所有写操作由路由层 `_audit` 记录前后提交与引用快照。
@@ -98,6 +99,8 @@ FlowPilot 采用 **本地优先（Local-First）、单机一体化** 架构，�
   - `404`：项目、文件、运行记录或报告不存在
   - `409`：需用户确认外部发送范围，或重复提交同一 `run_id`
   - `422`：工作流 DAG 校验失败（存在环路、自环、未知节点、重复连线、缺参、未注册工具、上游类型不匹配等）
+- **错误与兼容**：错误信息面向用户、中文说明并给出下一步；不得返回堆栈、内部绝对路径、模型密钥、GitHub Token 或 CLI 敏感环境变量。新增字段优先可选并给默认值，不删除既有路由或改变已有字段语义；对外 ID 作为不透明字符串处理。
+- **幂等与并发**：可重试的创建/同步/派发/入队等写请求应支持幂等键或操作编号，客户端超时后可查询原结果；并发修改同一资源时返回冲突并拒绝静默覆盖。
 
 ### 3.3 DAG 引擎与多角色 Agent 规范
 - **先编译校验，后执行**：任何保存或执行工作流的入口都必须经过 `compile_graph(flow)` 校验，确保有向无环图合法且上下游端口类型匹配。
@@ -112,6 +115,18 @@ FlowPilot 采用 **本地优先（Local-First）、单机一体化** 架构，�
 ### 3.5 测试与回归规范
 - 新增或修改后端工具、API 路由或校验逻辑时，必须在 `backend/tests/` 中补充对应测试用例，且保证 `.\.venv\Scripts\python.exe -m pytest -v` 100% 通过。
 - 若新增内置工具，请同步更新 `engine.py` 中的 `tool_catalog()` 与 `backend/tests/test_milestone.py` 中的工具集合断言。
+- 外部 GitHub API、CLI Harness 和模型调用在测试中使用 mock/fake，不依赖真实密钥、公网或用户仓库；至少覆盖网络/同步失败、重复入队、脏/锁定 Worktree、分叉、冲突、路径逃逸、`main` 中途更新、测试失败、AI/CLI 不可用、人工取消与暂停后不写回等失败路径。
+
+### 3.6 跨模块与扩展设计约束
+
+- **模块边界即数据所有权边界**：前端外壳、工作台、协作页面、领域模块与外部适配器分层；每个模块负责自身校验、持久化和状态转换。跨模块通过领域 API/服务或明确适配层交互，不直接读写其他模块的内部 SQLite 表或内部字段。
+- **复用与职责分离**：通用工作台与开发协作共用项目、上下文、模型/密钥和执行底座，但不把现有文档评审 Agent 改造成开发 Agent，也不重复实现已有 Git/Worktree 操作；新能力优先独立模块、适配层或清晰扩展点，避免继续膨胀超大文件。
+- **本地优先与共享显式**：本地工作台在无外部服务时仍可运行；共享需求、PR/Checks 和合并队列必须有明确共享数据源或协调者，外部系统（GitHub Issues/Projects、PR/Checks、CLI Harness、队列协调器）放在可替换适配器后，便于 mock/fake 测试。同步失败保留待同步标记和重试入口，不伪造成功状态，不把个人 SQLite 当多人数据库。
+- **W0 核心对象与不变量**：至少固定“项目 / 需求 / 工作包绑定（需求 ↔ 分支 ↔ Worktree ↔ Agent 会话 ↔ PR ↔ 测试记录）/ 测试记录 / 队列项”概念，字段名由实现决定。一个需求同一时刻对应一个负责人、一个开发分支、一个活跃 Worktree 和一个 PR（人工改绑需留历史）；需求状态只允许 `未做 / 在做 / PR 待审 / 等待合并 / 已合并`，失败退回 `在做`。
+- **状态、失败与可恢复**：状态使用有限枚举与集中映射；失败区分参数/配置、冲突、权限、网络、超时、模型/CLI、测试失败；耗时任务（后台工作流、Agent 开发、测试执行、CI/队列轮询）提供可查询进度、取消/重试和恢复入口。轮询在结束、失败或关闭后停止，刷新失败保留上次有效结果并显示错误与更新时间；暂停/取消/人工接管后迟到结果不得写回。
+- **Git、Worktree 与队列**：沿用现有 `shell=False`、路径/引用校验、干净/未锁定/无未完成 Git 操作检查、禁止强推/重置等约束。分支同步先 Fetch 再快进或普通 Push；共享合并队列必须由单一协调者/共享锁/GitHub Actions 等串行化，候选必须在隔离 Worktree 中基于最新 `main` 验证，验证期间 `main` 变化时失效重验，禁止拿本地分支直接替换 `main`。
+- **开发 Agent 与 CLI Harness**：模型连接/密钥/流式/会话复用现有模块；开发 Agent 使用结构化结果交接，不无限拼接聊天历史；工具白名单限制在所属 Worktree，读/列目录/搜索拒绝路径逃逸，写入前备份且同一文件/目录写操作加锁或串行化，命令/测试统一走测试执行器而非模型拼 Shell。执行器统一支持 `model` 和 `cli`；CLI 适配器显式配置命令、参数、模型组合、工作目录、超时与取消，参数列表启动并捕获退出码/输出/错误，返回统一结构化结果；验证状态严格区分 `not_run / passed / failed`，Git 完成或模型自述不得当作测试通过。
+- **工作流与需求沉淀**：工作流继续“先编译校验，后执行”，新增节点必须经过 `compile_graph`；运行/评审报告/对话进入项目上下文时保留来源（项目、文件、运行/节点/消息 ID）和权限过滤；工作台结果沉淀到共享需求池需保留来源链接并幂等，重复点击不得重复创建等价需求；后台运行与重试沿用现有模式。
 
 ## 后台运行与重试
 

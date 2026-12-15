@@ -1,14 +1,19 @@
+import {
+  checkDetailLabel,
+  checkDurationText,
+  checkRunState,
+  ciMeta,
+  ciState,
+  ciSummaryText,
+  ciTone,
+  statusContextState,
+  statusDetailLabel,
+} from './ci-status.js'
+
 const PULL_STATE = {
   open: {label: '打开', tone: 'open'},
   closed: {label: '已关闭', tone: 'closed'},
   merged: {label: '已合并', tone: 'merged'},
-}
-const CHECK_STATE = {
-  success: {label: '检查通过', tone: 'ok'},
-  failure: {label: '检查失败', tone: 'bad'},
-  pending: {label: '检查中', tone: 'wait'},
-  unknown: {label: '状态未知', tone: 'neutral'},
-  none: {label: '未配置检查', tone: 'neutral'},
 }
 const REVIEW_STATE = {
   APPROVED: '已批准',
@@ -42,6 +47,15 @@ function dateText(value) {
   if (Number.isNaN(date.getTime())) return value
   return date.toLocaleString('zh-CN', {
     month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false,
+  })
+}
+
+function timeText(value) {
+  if (!value) return ''
+  const date = value instanceof Date ? value : new Date(value)
+  if (Number.isNaN(date.getTime())) return ''
+  return date.toLocaleTimeString('zh-CN', {
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
   })
 }
 
@@ -115,6 +129,9 @@ export function createGitHubPR(React, glass, request, Choice) {
     const [detail, setDetail] = useState(null)
     const [detailBusy, setDetailBusy] = useState(false)
     const [detailError, setDetailError] = useState('')
+    const [checksBusy, setChecksBusy] = useState(false)
+    const [checksError, setChecksError] = useState('')
+    const [checksUpdated, setChecksUpdated] = useState(null)
     const [editing, setEditing] = useState(false)
     const [editForm, setEditForm] = useState({title: '', body: ''})
     const [comment, setComment] = useState('')
@@ -192,11 +209,17 @@ export function createGitHubPR(React, glass, request, Choice) {
         setForkError('')
         setForkResult(null)
         setUpstreamUrl('')
+        setChecksBusy(false)
+        setChecksError('')
+        setChecksUpdated(null)
         return
       }
       setNotice('')
       setError('')
       setDetailError('')
+      setChecksBusy(false)
+      setChecksError('')
+      setChecksUpdated(null)
       setForkBranch(initialBranch || '')
       setForkError('')
       setForkResult(null)
@@ -336,7 +359,7 @@ export function createGitHubPR(React, glass, request, Choice) {
       setError('')
       try {
         const result = await request('/github/pulls' + withRepo(repo, {
-          state: nextFilter, per_page: 100, page: 1,
+          state: nextFilter, per_page: 100, page: 1, include_checks: 1,
         }))
         setListItems(result.pulls || [])
       } catch (problem) {
@@ -371,9 +394,11 @@ export function createGitHubPR(React, glass, request, Choice) {
         setMergeConfirm(false)
       }
       setDetailBusy(true)
+      setChecksError('')
       try {
         const result = await request(`/github/pulls/${number}` + withRepo(repo))
         setDetail(result)
+        setChecksUpdated(Date.now())
         setEditForm({
           title: result.pull?.title || '',
           body: result.pull?.body || '',
@@ -384,6 +409,54 @@ export function createGitHubPR(React, glass, request, Choice) {
         setDetailBusy(false)
       }
     }
+
+    function applyChecksResult(number, result) {
+      setDetail(previous => {
+        if (!previous || previous.pull?.number !== number) return previous
+        return {
+          ...previous,
+          checks: result.checks || previous.checks,
+          pull: result.pull ? {...previous.pull, ...result.pull} : previous.pull,
+          warnings: result.warnings || previous.warnings,
+        }
+      })
+      if (result.checks) {
+        setListItems(items => items.map(item => item.number === number ? {
+          ...item,
+          checks: {state: result.checks.state, summary: result.checks.summary},
+        } : item))
+      }
+      setChecksUpdated(Date.now())
+    }
+
+    async function loadChecks(number = detail?.pull?.number || selectedNumber) {
+      if (!number || checksBusy) return
+      setChecksBusy(true)
+      setChecksError('')
+      try {
+        const result = await request(`/github/pulls/${number}/checks` + withRepo(repo))
+        applyChecksResult(number, result)
+      } catch (problem) {
+        setChecksError(problemText(problem))
+      } finally {
+        setChecksBusy(false)
+      }
+    }
+
+    useEffect(() => {
+      if (!open || view !== 'detail' || detailBusy || checksBusy || checksError) return undefined
+      const pull = detail?.pull
+      if (!pull || pull.state !== 'open' || pull.merged) return undefined
+      if (ciState(detail.checks) !== 'pending') return undefined
+      const number = pull.number || selectedNumber
+      if (!number) return undefined
+      const timer = window.setTimeout(() => { loadChecks(number) }, 5000)
+      return () => window.clearTimeout(timer)
+    }, [
+      open, view, detailBusy, checksBusy, checksError,
+      detail?.pull?.number, detail?.pull?.state, detail?.pull?.merged,
+      detail?.checks?.state, checksUpdated,
+    ])
 
     function beginCreate(branch = '') {
       if (upstreamRequired) {
@@ -819,13 +892,18 @@ export function createGitHubPR(React, glass, request, Choice) {
                 repository && btn('创建第一个 Pull Request', () => beginCreate(data?.head?.branch || ''),
                   {size: 'sm', variant: 'filled', disabled: locked}))
               : h('div', {className: 'github-pr-list'},
-                ...listItems.map(pr => h('article', {key: pr.number, className: 'github-pr-card'},
+                ...listItems.map(pr => {
+                  const ci = pr.checks ? ciMeta(ciState(pr.checks)) : null
+                  const ciText = pr.checks ? ciSummaryText(pr.checks) : ''
+                  return h('article', {key: pr.number, className: 'github-pr-card'},
                   h('div', {className: 'github-pr-card-row'},
                     h('button', {type: 'button', className: 'github-pr-card-main',
                       onClick: () => openDetail(pr.number)},
                     h('div', {className: 'github-pr-card-title'},
                       h('strong', null, `#${pr.number} ${pr.title}`),
-                      h(StateBadge, {pull: pr})),
+                      h(StateBadge, {pull: pr}),
+                      ci && h('span', {className: `gh-check-state ${ci.tone}`,
+                        title: ciText || ci.label}, ci.short)),
                     h('div', {className: 'github-pr-card-meta'},
                       `@${pr.user?.login || 'unknown'} · ${pr.head?.ref || '?'} → ${pr.base?.ref || '?'}`
                       + ` · ${dateText(pr.updated_at)}`),
@@ -838,7 +916,8 @@ export function createGitHubPR(React, glass, request, Choice) {
                         h('em', {key: label.name, className: 'github-pr-label'}, label.name)))),
                     pr.html_url && h('a', {className: 'git-link github-pr-open-link',
                       href: pr.html_url, target: '_blank', rel: 'noreferrer',
-                      title: '在 GitHub 打开'}, externalIcon, 'GitHub'))))))
+                      title: '在 GitHub 打开'}, externalIcon, 'GitHub')))
+                })))
     }
 
     function detailView() {
@@ -860,7 +939,8 @@ export function createGitHubPR(React, glass, request, Choice) {
       }
       const pull = detail.pull
       const checks = detail.checks || {}
-      const checkState = CHECK_STATE[checks.state] || CHECK_STATE.none
+      const checkMeta = ciMeta(ciState(checks))
+      const checkSummaryText = ciSummaryText(checks)
       const mergeBlocked = pull.mergeable === false
         || ['dirty', 'blocked'].includes(pull.mergeable_state)
       const canMerge = pull.state === 'open' && !pull.draft && !pull.merged && !mergeBlocked
@@ -874,7 +954,9 @@ export function createGitHubPR(React, glass, request, Choice) {
           h('div', {className: 'github-pr-hero-title'},
             h('span', {className: 'github-pr-number'}, `#${pull.number}`),
             h('strong', null, pull.title),
-            h(StateBadge, {pull})),
+            h(StateBadge, {pull}),
+            h('span', {className: `gh-check-state ${checkMeta.tone}`,
+              title: checkSummaryText || checkMeta.label}, checkMeta.label)),
           h('div', {className: 'github-pr-hero-meta'},
             h(UserLine, {user: pull.user, time: pull.created_at}),
             h('span', null, `${pull.head?.ref || '?'} → ${pull.base?.ref || '?'}`),
@@ -936,29 +1018,48 @@ export function createGitHubPR(React, glass, request, Choice) {
               `确认合并 #${pull.number}`))),
         pull.body && h('pre', {className: 'github-pr-description'}, pull.body),
         h('div', {className: 'github-pr-detail-grid'},
-          h('section', {className: 'github-pr-section'},
-            h('header', null, h('strong', null, '检查'),
-              h('span', {className: `gh-check-state ${checkState.tone}`}, checkState.label)),
-            (checks.runs || []).map((run, index) => h('div', {key: 'run-' + index,
-              className: 'github-pr-check-row'},
-            h('span', {className: `gh-check-dot ${
-              run.conclusion === 'success' ? 'ok'
-                : ['failure', 'timed_out', 'cancelled'].includes(run.conclusion) ? 'bad'
-                  : 'wait'}`}),
-            h('span', null, h('b', null, run.name || 'Check'),
-              h('small', null, run.app || run.status || '')),
-            run.html_url && h('a', {href: run.html_url, target: '_blank',
-              rel: 'noreferrer', className: 'git-link'}, '查看'))),
-            (checks.statuses || []).map((item, index) => h('div', {key: 'status-' + index,
-              className: 'github-pr-check-row'},
-            h('span', {className: `gh-check-dot ${item.state === 'success' ? 'ok'
-              : item.state === 'pending' ? 'wait' : 'bad'}`}),
-            h('span', null, h('b', null, item.context || 'Status'),
-              h('small', null, item.description || item.state || '')),
-            item.target_url && h('a', {href: item.target_url, target: '_blank',
-              rel: 'noreferrer', className: 'git-link'}, '查看'))),
-            !(checks.runs || []).length && !(checks.statuses || []).length
-              && h('p', {className: 'github-pr-muted'}, '这个提交没有返回检查项。')),
+          h('section', {className: 'github-pr-section github-pr-ci-section'},
+            h('header', null,
+              h('div', {className: 'github-pr-ci-head'},
+                h('strong', null, 'CI 反馈'),
+                h('span', {className: `gh-check-state ${checkMeta.tone}`}, checkMeta.label),
+                checkSummaryText && h('small', {className: 'github-pr-muted'}, checkSummaryText)),
+              h('div', {className: 'github-pr-ci-tools'},
+                checksUpdated && h('small', {className: 'github-pr-muted'},
+                  `更新于 ${timeText(checksUpdated)}`),
+                btn(checksBusy ? '刷新中…' : '刷新 CI', () => loadChecks(pull.number),
+                  {size: 'sm', disabled: checksBusy,
+                    title: '重新获取当前 PR 的 CI 检查结果'}))),
+            checksError && h('p', {className: 'git-error', role: 'alert'}, checksError),
+            (checks.runs || []).map((run, index) => {
+              const state = checkRunState(run)
+              const elapsed = checkDurationText(run.started_at, run.completed_at)
+              const meta = [run.app || '', checkDetailLabel(run), elapsed]
+                .filter(Boolean).join(' · ')
+              const link = run.html_url || run.details_url
+              return h('div', {key: 'run-' + index, className: 'github-pr-check-row'},
+                h('span', {className: `gh-check-dot ${ciTone(state)}`}),
+                h('span', null,
+                  h('b', null, run.name || 'Check'),
+                  meta && h('small', null, meta)),
+                link && h('a', {href: link, target: '_blank',
+                  rel: 'noreferrer', className: 'git-link'}, '查看详情'))
+            }),
+            (checks.statuses || []).map((item, index) => {
+              const state = statusContextState(item)
+              const meta = [item.description || '', statusDetailLabel(item)]
+                .filter(Boolean).join(' · ')
+              return h('div', {key: 'status-' + index, className: 'github-pr-check-row'},
+                h('span', {className: `gh-check-dot ${ciTone(state)}`}),
+                h('span', null,
+                  h('b', null, item.context || 'Status'),
+                  meta && h('small', null, meta)),
+                item.target_url && h('a', {href: item.target_url, target: '_blank',
+                  rel: 'noreferrer', className: 'git-link'}, '查看详情'))
+            }),
+            !(checks.runs || []).length && !(checks.statuses || []).length && !checksError
+              && h('p', {className: 'github-pr-muted'},
+                '尚未收到 CI 检查结果。请确认仓库已配置 GitHub Actions/Checks，或当前 GitHub 授权可以读取检查信息。')),
           h('section', {className: 'github-pr-section'},
             h('header', null, h('strong', null, '评审'),
               h('span', {className: 'github-pr-muted'}, `${(detail.reviews || []).length} 条`)),

@@ -667,6 +667,119 @@ def test_pull_detail_collects_commits_files_reviews_comments_and_checks(service)
     assert detail["warnings"]
 
 
+def test_pull_checks_endpoint_returns_ci_feedback_summary(service):
+    client, repo, _, mock = service
+    connect(client)
+    mock.set("GET", "/repos/acme/demo/pulls/41", raw_pull(41))
+    mock.set("GET", f"/repos/acme/demo/commits/{'a' * 40}/check-runs", {
+        "check_runs": [
+            {
+                "name": "unit",
+                "status": "completed",
+                "conclusion": "success",
+                "html_url": "https://github.com/acme/demo/runs/1",
+                "started_at": "2026-12-15T01:00:00Z",
+                "completed_at": "2026-12-15T01:00:42Z",
+                "app": {"name": "GitHub Actions"},
+            },
+            {
+                "name": "integration",
+                "status": "in_progress",
+                "conclusion": None,
+                "html_url": "https://github.com/acme/demo/runs/2",
+            },
+        ],
+    })
+    mock.set("GET", f"/repos/acme/demo/commits/{'a' * 40}/status", {
+        "state": "success",
+        "statuses": [{
+            "context": "ci/lint",
+            "state": "success",
+            "description": "lint passed",
+            "target_url": "https://github.com/acme/demo/runs/3",
+        }],
+    })
+
+    response = client.get(
+        "/api/github/pulls/41/checks", params={"repo": str(repo)},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["number"] == 41
+    assert body["pull"]["head"]["ref"] == "feature/one"
+    checks = body["checks"]
+    assert checks["state"] == "pending"
+    assert checks["summary"] == {
+        "total": 3, "success": 2, "failure": 0, "pending": 1,
+        "skipped": 0, "neutral": 0, "unknown": 0,
+    }
+    runs = {item["name"]: item for item in checks["runs"]}
+    assert runs["unit"]["state"] == "success"
+    assert runs["integration"]["state"] == "pending"
+    assert checks["statuses"][0]["state"] == "success"
+    assert existing_call_path(mock, "/repos/acme/demo/commits/" + "a" * 40 + "/check-runs")
+
+
+def existing_call_path(mock, path):
+    return any(call["path"] == path for call in mock.calls)
+
+
+def test_list_pulls_can_include_ci_feedback_for_open_pulls(service):
+    client, repo, _, mock = service
+    connect(client)
+    open_pull = raw_pull(51)
+    closed_pull = raw_pull(52, state="closed")
+    closed_pull["head"]["sha"] = "e" * 40
+    mock.set("GET", "/repos/acme/demo/pulls", [open_pull, closed_pull])
+    mock.set("GET", f"/repos/acme/demo/commits/{'a' * 40}/check-runs", {
+        "check_runs": [{
+            "name": "CI", "status": "completed", "conclusion": "failure",
+        }],
+    })
+    mock.set("GET", f"/repos/acme/demo/commits/{'a' * 40}/status", {
+        "state": "failure", "statuses": [],
+    })
+    mock.set("GET", f"/repos/acme/demo/commits/{'e' * 40}/check-runs", {
+        "check_runs": [],
+    })
+    mock.set("GET", f"/repos/acme/demo/commits/{'e' * 40}/status", {
+        "state": "", "statuses": [],
+    })
+
+    response = client.get("/api/github/pulls", params={
+        "repo": str(repo), "state": "all", "include_checks": "true",
+    })
+    assert response.status_code == 200, response.text
+    pulls = {item["number"]: item for item in response.json()["pulls"]}
+    assert pulls[51]["checks"]["state"] == "failure"
+    assert pulls[51]["checks"]["summary"]["failure"] == 1
+    assert "checks" not in pulls[52]
+    assert existing_call_path(
+        mock, "/repos/acme/demo/commits/" + "a" * 40 + "/check-runs",
+    )
+    assert not existing_call_path(
+        mock, "/repos/acme/demo/commits/" + "e" * 40 + "/check-runs",
+    )
+
+
+def test_list_pulls_ci_permission_error_degrades_to_unknown(service):
+    client, repo, _, mock = service
+    connect(client)
+    mock.set("GET", "/repos/acme/demo/pulls", [raw_pull(61)])
+    mock.set("GET", f"/repos/acme/demo/commits/{'a' * 40}/check-runs",
+             {"message": "Resource not accessible by personal access token"}, 403)
+    mock.set("GET", f"/repos/acme/demo/commits/{'a' * 40}/status",
+             {"message": "Resource not accessible by personal access token"}, 403)
+
+    response = client.get("/api/github/pulls", params={
+        "repo": str(repo), "state": "open", "include_checks": "true",
+    })
+    assert response.status_code == 200, response.text
+    checks = response.json()["pulls"][0]["checks"]
+    assert checks["state"] == "unknown"
+    assert checks["summary"]["total"] == 0
+
+
 def test_create_pull_validates_branches_and_can_push_first(service, monkeypatch):
     client, repo, _, mock = service
     connect(client)
