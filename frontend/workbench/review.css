@@ -847,3 +847,306 @@
     justify-content: flex-start;
   }
 }
+
+/* Templates & Workflow Policies (S7) */
+.fp-templates {
+  margin-top: 14px;
+  padding: 0;
+  color: var(--navy, #152443);
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.fp-templates *,
+.fp-templates *::before,
+.fp-templates *::after {
+  box-sizing: border-box;
+}
+.fp-templates .glass-card,
+.fp-tpl-header,
+.fp-tpl-panel,
+.fp-tpl-history,
+.fp-tpl-details {
+  min-width: 0;
+  max-width: 100%;
+  padding: 16px;
+  margin-bottom: 14px;
+  border: 1px solid var(--line, #718ab832);
+  border-radius: 14px;
+  background: #fff;
+  color: var(--navy, #152443);
+  box-shadow: 0 6px 18px #1524430d;
+}
+.fp-tpl-header {
+  background: linear-gradient(180deg, #fff 0%, #f8faff 100%);
+}
+.fp-tpl-bar,
+.fp-tpl-section-head,
+.fp-tpl-card-top,
+.fp-tpl-run-top,
+.fp-tpl-node-head,
+.fp-tpl-probe-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.fp-tpl-bar-main {
+  min-width: 0;
+  flex: 1 1 240px;
+}
+.fp-tpl-title {
+  margin: 0;
+  font-size: 1.2rem;
+  font-weight: 650;
+  color: var(--navy, #152443);
+}
+.fp-tpl-subtitle {
+  margin: 6px 0 0;
+  color: var(--muted, #485971);
+  font-size: 0.86rem;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.fp-tpl-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 12px;
+  margin: 14px 0;
+  min-width: 0;
+}
+.fp-tpl-card {
+  padding: 12px 14px;
+  border: 1px solid var(--line, #718ab832);
+  border-radius: 10px;
+  background: #f8faff;
+  cursor: pointer;
+  transition: all 0.2s ease;
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.fp-tpl-card:hover,
+.fp-tpl-card.active {
+  border-color: #6b93d6;
+  background: #f0f5ff;
+  box-shadow: 0 4px 12px #15244312;
+}
+.fp-tpl-card h3 {
+  margin: 0;
+  font-size: 0.95rem;
+  color: var(--navy, #152443);
+}
+.fp-tpl-desc {
+  margin: 0;
+  font-size: 0.82rem;
+  color: var(--muted, #485971);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.fp-tpl-version {
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--muted, #485971);
+  background: #eef3fb;
+  padding: 2px 6px;
+  border-radius: 6px;
+}
+.fp-tpl-meta-foot {
+  font-size: 0.78rem;
+  color: var(--muted, #485971);
+  margin-top: 4px;
+}
+.fp-tpl-preview-form,
+.fp-tpl-detail-form {
+  display: grid;
+  gap: 12px;
+  margin-top: 14px;
+}
+.fp-tpl-field {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  width: 100%;
+}
+.fp-tpl-label {
+  display: block;
+  color: var(--muted, #485971);
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+.fp-tpl-field input,
+.fp-tpl-field textarea,
+.fp-tpl-field .fp-choice {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  padding: 9px 11px;
+  border: 1px solid var(--line, #718ab832);
+  border-radius: 9px;
+  background: #f8faff;
+  color: var(--navy, #152443);
+  font: inherit;
+  font-size: 0.88rem;
+  line-height: 1.5;
+}
+.fp-tpl-field textarea {
+  resize: vertical;
+}
+.fp-tpl-form-actions,
+.fp-tpl-actions-right {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.fp-tpl-meta-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 10px 14px;
+  margin: 12px 0;
+  padding: 12px;
+  border: 1px solid var(--line, #718ab832);
+  border-radius: 10px;
+  background: #f8faff;
+}
+.fp-tpl-meta-row > div {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+.fp-tpl-subhead {
+  margin: 14px 0 8px;
+  font-size: 0.92rem;
+  font-weight: 650;
+  color: var(--navy, #152443);
+}
+.fp-tpl-policy-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 10px;
+  min-width: 0;
+}
+.fp-tpl-policy-item {
+  padding: 10px 12px;
+  border: 1px solid var(--line, #718ab832);
+  border-radius: 9px;
+  background: #f8faff;
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+.fp-tpl-probes,
+.fp-tpl-notice,
+.fp-tpl-rationale,
+.fp-tpl-start-box,
+.fp-tpl-deliverables {
+  margin-top: 12px;
+  padding: 12px;
+  border: 1px solid var(--line, #718ab832);
+  border-radius: 10px;
+  background: #f8faff;
+  font-size: 0.86rem;
+  line-height: 1.5;
+}
+.fp-tpl-notice {
+  border-color: #ecd399;
+  background: #fff9ea;
+  color: #6b4a00;
+}
+.fp-tpl-rationale {
+  border-color: #c4d6f5;
+  background: #eaf1ff;
+  color: #2a4f8f;
+}
+.fp-tpl-start-box {
+  display: grid;
+  gap: 10px;
+  border-color: #b6dfce;
+  background: #f1fbf7;
+}
+.fp-tpl-graph {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+  margin-top: 8px;
+}
+.fp-tpl-node {
+  padding: 10px 12px;
+  border: 1px solid var(--line, #718ab832);
+  border-radius: 9px;
+  background: #fff;
+  display: grid;
+  gap: 4px;
+}
+.fp-tpl-node p {
+  margin: 0;
+  font-size: 0.8rem;
+  color: var(--muted, #485971);
+  overflow-wrap: anywhere;
+}
+.fp-tpl-deliverables pre {
+  margin: 6px 0 0;
+  padding: 8px;
+  background: #fff;
+  border-radius: 6px;
+  font-size: 0.8rem;
+  max-height: 200px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.fp-tpl-links {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+}
+.fp-tpl-details summary {
+  cursor: pointer;
+  font-weight: 650;
+  color: #365687;
+  font-size: 0.95rem;
+}
+.fp-tpl-details[open] summary {
+  margin-bottom: 12px;
+}
+.fp-tpl-run-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 10px;
+  margin-top: 10px;
+}
+.fp-tpl-run-item {
+  padding: 10px 12px;
+  border: 1px solid var(--line, #718ab832);
+  border-radius: 9px;
+  background: #f8faff;
+  cursor: pointer;
+  display: grid;
+  gap: 4px;
+}
+.fp-tpl-run-item:hover,
+.fp-tpl-run-item.active {
+  border-color: #6b93d6;
+  background: #f0f5ff;
+}
+.fp-tpl-run-goal {
+  margin: 0;
+  font-size: 0.84rem;
+  color: var(--muted, #485971);
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+@media (max-width: 640px) {
+  .fp-tpl-grid,
+  .fp-tpl-policy-grid,
+  .fp-tpl-graph,
+  .fp-tpl-run-list {
+    grid-template-columns: 1fr;
+  }
+}

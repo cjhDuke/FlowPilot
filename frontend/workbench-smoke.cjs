@@ -230,6 +230,29 @@ async function run() {
     )
     assert.equal(errors.length, 0, '并行方案生成后出现 pageerror: ' + errors.join('; '))
 
+    // S7 workflow templates through the real UI + sidebar keep-alive verification.
+    await frame.getByRole('radio', { name: '模板', exact: true }).click()
+    const tplRoot = frame.locator('.fp-templates')
+    await tplRoot.waitFor({ state: 'visible' })
+    assert.ok(await tplRoot.locator('.fp-tpl-card').count() >= 5, '应渲染自动推荐与 4 套内置模板卡片')
+    await tplRoot.locator('.fp-tpl-card').filter({ hasText: '发布准备' }).first().click()
+    await frame.getByLabel('工作流目标').fill('准备本次离线发布检查与更新说明')
+    await frame.getByRole('button', { name: '预览策略与方案', exact: true }).click()
+    await tplRoot.locator('.fp-tpl-panel').waitFor({ state: 'visible', timeout: 20000 })
+    await frame.getByLabel(/我已核对上述生效策略/).check()
+    await frame.getByRole('button', { name: '确认并启动工作流', exact: true }).click()
+    await tplRoot.locator('.fp-tpl-graph').waitFor({ state: 'visible', timeout: 20000 })
+    const tplOverflow = await tplRoot.evaluate((el) => ({ scrollWidth: el.scrollWidth, clientWidth: el.clientWidth }))
+    assert.ok(tplOverflow.scrollWidth <= tplOverflow.clientWidth + 2, '模板区域出现横向溢出: ' + JSON.stringify(tplOverflow))
+    assert.equal(errors.length, 0, 'S7 模板页面出现 pageerror: ' + errors.join('; '))
+
+    // Verify sidebar switch keep-alive does not unmount workbench iframe.
+    await nav.getByText('新建任务').click()
+    await page.locator('iframe[title="代码工作台"]').waitFor({ state: 'hidden' })
+    await nav.getByText('代码工作台').click()
+    await tplRoot.locator('.fp-tpl-graph').waitFor({ state: 'visible' })
+    assert.equal(errors.length, 0, '切回代码工作台出现 pageerror: ' + errors.join('; '))
+
     // Keep independent embedded/narrow viewport and demo detail regression coverage.
     await page.setViewportSize({ width: 390, height: 844 })
     await page.waitForTimeout(250)

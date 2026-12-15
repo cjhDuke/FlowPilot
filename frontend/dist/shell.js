@@ -130,6 +130,10 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
       finally{wait(false)}
     }
     const desk = page === 1
+    const [codeMounted, setCodeMounted] = useState(page === 4)
+    useEffect(() => {
+      if (page === 4) setCodeMounted(true)
+    }, [page])
     const chatting=page===0 && guide.turns.length>0
     const blocked=busy || nav.managing || guide.busy
     const locked=blocked || !!guide.plan || guide.step==='share'
@@ -215,7 +219,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
       h(SidebarProvider,{shortcut:false,breakpoint:0},
         h(Navigation,{page,go,openKey:()=>{fail('');resume.current=false;models.edit(profile)},hasKey:!!profile.key}),
         h(SidebarInset,{className:'fp-inset'},
-      page===4 && h('iframe',{src:'/workbench/?embedded=1',className:'fp-code-frame',title:'代码工作台',allowTransparency:'true'}),
+      codeMounted && h('iframe',{src:'/workbench/?embedded=1',className:'fp-code-frame',title:'代码工作台',allowTransparency:'true',hidden:page!==4,style:{display:page===4?'block':'none'}}),
       !desk && page!==4 && h('main',{key:page,className:'fp-home'+(chatting?' chat-screen':'')},
         page===0 && h(React.Fragment,null,
           chatting?h(Guide,{guide,tools:props.tools,mode,logo,newChat}):h(React.Fragment,null,

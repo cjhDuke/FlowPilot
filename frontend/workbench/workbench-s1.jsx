@@ -6,6 +6,7 @@ import { createControls } from '/controls.js'
 import { Changes } from './changes.jsx'
 import { Checklist } from './checklist.jsx'
 import { Overview } from './overview.jsx'
+import { Templates } from './templates.jsx'
 import { Parallel } from './parallel.jsx'
 
 const glass = createGlisse(React, runtime, dom)
@@ -81,25 +82,31 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
   const draftsRef = useRef({})
 
   async function load(t) {
-    const [r, ts, changesData, toolInfo, aliyunInfo] = await Promise.all([
+    const [r, ts, changesData] = await Promise.all([
       call('/repositories', t),
       call('/tasks', t),
       call('/changes', t).catch(() => ({ items: [] })),
-      call('/tools/codex', t),
-      call('/tools/aliyun', t),
     ])
     setRepos(r)
     setTasks(ts)
     setChangeItems(changesData?.items || [])
-    setTool(toolInfo)
-    setAliyun(aliyunInfo)
-    setSelectedTool((current) =>
-      current || (toolInfo.ready || !aliyunInfo.ready
-        ? 'codex'
-        : toolInfo.launch === '可启动' ? 'codex_aliyun' : 'aliyun')
-    )
     setRepoId((current) => (r.some((item) => String(item.id) === String(current)) ? current : r[0]?.id || ''))
     if (!r.length) setShowBind(true)
+    setStarted(true)
+
+    Promise.all([
+      call('/tools/codex', t).catch(() => null),
+      call('/tools/aliyun', t).catch(() => null),
+    ]).then(([toolInfo, aliyunInfo]) => {
+      if (!toolInfo || !aliyunInfo) return
+      setTool(toolInfo)
+      setAliyun(aliyunInfo)
+      setSelectedTool((current) =>
+        current || (toolInfo.ready || !aliyunInfo.ready
+          ? 'codex'
+          : toolInfo.launch === '可启动' ? 'codex_aliyun' : 'aliyun')
+      )
+    }).catch(() => {})
   }
 
   useEffect(() => {
@@ -516,7 +523,8 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
             : mode === 'analyze' ? '先问 AI 项目怎么运行、哪里出了问题（只读分析，不改代码）。看完建议后再决定要不要修改。'
               : mode === 'overview' ? '查看所有任务与调度队列的总览，掌握运行中、排队中和近期结果。'
                 : mode === 'parallel' ? '把需求拆成多个独立工作流并行开发，审核方案后独立集成并确认交付。'
-                  : '说清想改什么，AI 会在独立副本里修改。你可以看改动和测试结果，再决定是否接受。'}
+                  : mode === 'templates' ? '复用经过验证的开发规范与项目策略，一句话启动标准化流程，不静默升级权限。'
+                    : '说清想改什么，AI 会在独立副本里修改。你可以看改动和测试结果，再决定是否接受。'}
         </p>
         {selected && (
           <div className="fp-wb-sub">
@@ -555,6 +563,7 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
               { value: 'changes', label: '直接改代码' },
               { value: 'overview', label: '任务总览' },
               { value: 'parallel', label: '并行开发' },
+              { value: 'templates', label: '模板' },
             ]}
             value={mode}
             onValueChange={(value) => {
@@ -812,6 +821,19 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
             />
           ) : (
             <p className="empty-hint">请先绑定一个本地 Git 仓库以开始并行开发。</p>
+          )
+        ) : mode === 'templates' ? (
+          selected ? (
+            <Templates
+              token={token}
+              call={call}
+              repo={selected}
+              onOpenParallel={() => setMode('parallel')}
+              onOpenChange={(cid) => { setOpenChangeId(cid); setMode('changes') }}
+              onOpenTask={(tid) => { setMode('analyze'); location.hash = 'wt:' + encodeURIComponent(tid) }}
+            />
+          ) : (
+            <p className="empty-hint">请先绑定一个本地 Git 仓库以使用工作流模板。</p>
           )
         ) : (
           selected ? (

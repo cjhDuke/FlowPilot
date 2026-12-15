@@ -9,12 +9,12 @@
 | 每次接手先读这里 | 当前记录 |
 |---|---|
 | 项目目录 | 本文所在的 docs 目录上一级，即 FlowPilot 仓库根目录 |
-| 路线状态 | S0–S5 已验收通过；S6（同一需求并行开发、集成与有限返工）已完成开发、全量自动化、双仓库真实并行演练及桌面构建，待用户实机验收。通过后进入 S7 |
-| 最近核对 | 2026-12-15，S6 整体交付待用户实机验收，交付与双仓库实测证据见 [S6 验收说明](preview/s6/README.md)。既有未跟踪文件 `agent.md` 保持原样 |
-| 首个动作 | 用户双击 `FlowPilot.exe` 实机验收 S6（代码工作台 → 并行开发：方案拆分、并行执行、独立集成、返工上限与部分/全部交付），确认通过后进入 S7 规划 |
+| 路线状态 | S0–S6 已验收通过；S7（跨项目复用开发规范与调度策略 + 左侧栏切回代码工作台防卡顿优化）已完成开发、全量回归及桌面构建，待用户实机验收。通过后进入 S8 |
+| 最近核对 | 2026-12-15，S7 整体交付待用户实机验收，交付与回归证据见 [S7 验收说明](preview/s7/README.md)。既有未跟踪文件 `agent.md` 保持原样 |
+| 首个动作 | 用户双击 `FlowPilot.exe` 实机验收 S7（确认切回代码工作台无卡顿、无初始蓝线，并体验「模板」页 4 套内置模板、策略来源透明面板、项目覆盖与硬约束暂停），确认通过后进入 S8 规划 |
 | 体验简化交接 | [代码工作台简化与新手体验计划](FlowPilot-代码工作台简化与新手体验计划.md) · 首轮简化已完成，后续方案待审核，S3 验收状态不变 |
-| 验收 / 证据 | [S0 基线](preview/s0/README.md) · [备份恢复](preview/s0/recovery.md) · [三类对照](preview/s0/comparison.md) · [S1 通道与缺口](preview/s1/README.md#analysis-channels) · [S2 已验收交付](preview/s2/README.md) · [S3 已验收交付](preview/s3/README.md) · [S4 已验收交付](preview/s4/README.md) · [S5 已验收交付](preview/s5/README.md) · [S6 交付待审](preview/s6/README.md) |
-| 当前阻塞或待决策 | 无阻塞。S6 待用户实机验收通过后开启 S7 |
+| 验收 / 证据 | [S0 基线](preview/s0/README.md) · [备份恢复](preview/s0/recovery.md) · [三类对照](preview/s0/comparison.md) · [S1 通道与缺口](preview/s1/README.md#analysis-channels) · [S2 已验收交付](preview/s2/README.md) · [S3 已验收交付](preview/s3/README.md) · [S4 已验收交付](preview/s4/README.md) · [S5 已验收交付](preview/s5/README.md) · [S6 已验收交付](preview/s6/README.md) · [S7 交付待审](preview/s7/README.md) |
+| 当前阻塞或待决策 | 无阻塞。S7 待用户实机验收通过后开启 S8 |
 | 更新方式 | 在这份文件原位更新本表、阶段总表和末尾决策记录。每次暂停写清下一步、未完成项、证据位置与需要用户决定的事项 |
 
 **后续可以直接发给开发 Agent 的指令**
@@ -122,8 +122,8 @@ node frontend/changes-smoke.cjs --agent
 | S3 | 变更绑定的独立测试与人工验收 | S2 | 用户验收通过（含方案 A 代码工作台简化） | `d8b061a` · 2026-12-15 |
 | S4 | 多项目任务队列、取消与中断恢复 | S3 | 用户验收通过 | `4206f0d` · [S4 验收](preview/s4/README.md) · 2026-12-15 |
 | S5 | 跨 Agent 独立审查与可追踪交接 | S4 | 用户验收通过 | `23f7316` · [S5 验收](preview/s5/README.md) · 2026-12-15 |
-| S6 | 同一需求并行开发、集成与有限返工 | S5 | 已交付，待用户实机验收 | [S6 验收](preview/s6/README.md) · 2026-12-15 |
-| S7 | 跨项目复用开发规范与调度策略 | S6 | 未开始 | — |
+| S6 | 同一需求并行开发、集成与有限返工 | S5 | 用户验收通过（含并行页重构与初始焦点蓝线修复） | `b40d2fe` · [S6 验收](preview/s6/README.md) · 2026-12-15 |
+| S7 | 跨项目复用开发规范与调度策略 | S6 | 已交付，待用户实机验收 | [S7 验收](preview/s7/README.md) · 2026-12-15 |
 | S8 | 日常稳定使用、升级迁移与发布验收 | S7 | 未开始 | — |
 
 **关键决策点**　S3 是单 Agent 可用版本，S4 已可单独作为日常工作台，S6 达成最初的多 Agent 开发目标，S8 完成本轮本地产品路线。若某阶段没有产生预期收益，先修正或收缩范围，记录原因，经审核后再调整后续依赖。阶段编号不强行绑定发布日期。
@@ -414,10 +414,10 @@ node frontend/changes-smoke.cjs --agent
 
 **通过条件**
 
-- [ ] 同一模板在两个项目复用，只需替换项目参数与验证命令。新用户不打开画布也能跑完一次任务。
-- [ ] 修改模板后，旧运行仍能回看当时计划、策略和结果。重试默认不会静默套用新权限。
-- [ ] 验证工具不可用、额度未知、禁止升级、指定模型不可核验的处理。硬约束无法满足时暂停，不得静默改用更昂贵工具。
-- [ ] 对比固定多 Agent 和按需调度，小任务可以不启动第二个 Agent，复杂任务能解释并行或串行的原因。
+- [x] 同一模板在两个项目复用，只需替换项目参数与验证命令。新用户不打开画布也能跑完一次任务。（已在 `test_s7_templates.py` 双项目独立策略复用与 `workbench-smoke.cjs` 无画布一键跑通验证）
+- [x] 修改模板后，旧运行仍能回看当时计划、策略和结果。重试默认不会静默套用新权限。（已在 `test_s7_templates.py` v1→v2 改版与 `/retry` 冻结权限验证）
+- [x] 验证工具不可用、额度未知、禁止升级、指定模型不可核验的处理。硬约束无法满足时暂停，不得静默改用更昂贵工具。（已在 `policy_resolver.py` 与 `test_s7_templates.py` 覆盖 `paused_policy` 阻断）
+- [x] 对比固定多 Agent 和按需调度，小任务可以不启动第二个 Agent，复杂任务能解释并行或串行的原因。（`small-fix` 默认 `single` 单执行者，`cross-module-feature` 输出中文 `dispatch_rationale`）
 
 **扩展条件**　第三个适配器仅在有额外可验证用途、可维护接口和真实用户需求时加入。接入数量不计为验收成果。
 
@@ -666,4 +666,12 @@ node frontend/changes-smoke.cjs --agent
   - `frontend/workbench/parallel.jsx`、`workbench-s1.jsx`、`overview.jsx`、`review.css`：新增 Glisse 风格「并行开发」工作台面板（零原生 `<select>`），覆盖方案编辑/审批、并行看板、冲突诊断、S3/S5 跳转、定向返工、部分/全部交付与全链路时间线。
 - **验证证据**：S6 后端测试 **8/8 PASS**、S4–S6 联合回归 **24/24 PASS**、前端 `npm test` **52/52 PASS**（含 `frontend/parallel.test.mjs`）、Edge 宽/窄屏 `npm run preview:test` **PASS**、原生 WebView2 `desktop/smoke.ps1` 与 `FlowPilot.exe` 构建 **PASS**；完成 FlowPilot 克隆库（双真 Codex 并行修改 `backend/scheduler.py` + `frontend/workbench/overview.jsx`，255.7s，集成通过 S3 校验并交付 `feat/s6-overview-filter`）及第二个纯 Python 价格库（双真 Codex 并行，24.61s，集成通过并交付 `feat/s6-second-repo`）双仓库真实演练，详见 [S6 验收说明](preview/s6/README.md)。
 - **验收返工修复（2026-12-15）**：首次实机验收反馈「并行开发页面点进去空白」。定位根因为 `parallel.jsx` 所有 `<Choice>` 误传 `options`/`onChange`（应为 `items`/`onValueChange`）导致 React 渲染抛出 `TypeError`，并同步修复了 10 余处前后端 API 契约错配（`/parallel/plans` 嵌套结构、`planner_tool`/`workstream_id`/`request_id`/`confirmed`/`included` 等）、重构为 FlowPilot 浅色液态玻璃风格、修复 `review.css` 语法截断与 `workbench-s1.jsx` 重复分支，并在 `frontend/workbench-smoke.cjs` 补齐真实 Edge 浏览器点击「并行开发」并生成离线方案的 E2E 回归验证。复验：`npm test` **53/53 PASS**、`npm run preview:test`（含 S6 并行页交互）**PASS**、S6 后端测试 **8/8 PASS**、`.\scripts\build.ps1` 与 `.\desktop\smoke.ps1` **PASS**。
-- **审核结论**：修复版已重新打包 `FlowPilot.exe`，待用户再次实机验收，未推送远程。
+- **审核结论**：2026-12-15 用户确认 S6 验收暂时通过，并补充去除代码工作台进入时 `<main>` 聚焦产生的初始蓝线（`style.css` 覆盖 `motion.css` 焦点环），重新打包 `FlowPilot.exe`；转入 S7 详细实施方案制定与审核。未推送远程。
+
+### S7 整体交付 · 2026-12-15 待用户验收
+
+- **交付内容**：
+  - `backend/policy_resolver.py` & `backend/workflow_templates.py` & `backend/workbench.py`：升级前自动 SQLite 备份（`.pre-s7-*.sqlite3`），新增 5 张模板/策略/运行表；内置 4 套可复用模板（`small-fix`、`cross-module-feature`、`diff-review`、`release-prep`）；实现 4 层策略合并与来源追踪、模板净化拦截（禁绝对路径/密钥/私人会话 ID）、版本追加不改历史、原权限冻结重试、硬约束暂停（`paused_policy`：工具不可用/额度未知/禁止升级/模型不可核验）、按需调度理由及 `FLOWPILOT_TEMPLATES=0` 只读降级开关。
+  - `frontend/workbench/templates.jsx`、`workbench-s1.jsx`、`review.css`、`style.css`、`frontend/dist/shell.js`：新增浅色液态玻璃「模板」页（零原生 `<select>`），支持无画布一键开跑、生效策略来源透明面板、项目策略覆盖、脱敏导入导出与真实事件运行图；同时解决左侧栏切回「代码工作台」卡顿（`shell.js` iframe keep-alive 保活 + `workbench-s1.jsx` 首屏异步加载外部工具探测）。
+- **验证证据**：S7 后端测试 **6/6 PASS**、S6/S1 后端回归 **28/28 PASS**、前端 `npm test` **54/54 PASS**（含 `frontend/templates.test.mjs`）、真实 Edge 浏览器宽/窄屏 E2E `npm run preview:test`（含 S7 模板预览/启动与左侧栏 iframe keep-alive 验证）**PASS**、`.\scripts\build.ps1` 与 `.\desktop\smoke.ps1` **PASS**，详见 [S7 验收说明](preview/s7/README.md)。
+- **审核结论**：待用户实机验收，未推送远程。

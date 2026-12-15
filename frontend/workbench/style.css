@@ -88,6 +88,10 @@ main {
   z-index: 1;
   outline: none;
 }
+.fp-shell main:focus,
+.fp-shell main:focus-visible {
+  outline: none !important;
+}
 
 body > footer {
   position: relative;
@@ -183,11 +187,11 @@ body.is-embedded .fp-home.fp-s1 {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
 }
 .card-head .task-modes {
   --lg-segment-thumb: #fff;
-  --lg-control-px: 14px;
+  --lg-control-px: 11px;
   flex: none;
   max-width: 100%;
 }
