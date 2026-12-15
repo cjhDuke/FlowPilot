@@ -1171,6 +1171,58 @@ def list_pulls(conn, repo=None, state="open", page=1, per_page=50, include_check
     }
 
 
+def upstream_branch_status(conn, repo=None, branch="main"):
+    name = git_tree._normalize_ref(branch, "upstream 分支")
+    workspace = _workspace(repo, require_upstream=True)
+    base_path, info = workspace["path"], workspace["base"]
+    remote = workspace["upstream_remote"] or "upstream"
+    tracking_sha = git_tree._text(git_tree._run(
+        base_path,
+        ["rev-parse", "--verify", f"refs/remotes/{remote}/{name}^{{commit}}"],
+        check=False,
+    )).strip()
+    origin_sha = git_tree._text(git_tree._run(
+        base_path,
+        ["rev-parse", "--verify", f"refs/remotes/origin/{name}^{{commit}}"],
+        check=False,
+    )).strip()
+    local_sha = git_tree._text(git_tree._run(
+        base_path,
+        ["rev-parse", "--verify", f"refs/heads/{name}^{{commit}}"],
+        check=False,
+    )).strip()
+    token = _read_connection(conn)
+    with _make_client(token) as client:
+        raw = _request_json(
+            client, "GET",
+            f"{_repo_path(info)}/branches/{quote(name, safe='')}", token,
+        )
+    commit = raw.get("commit") if isinstance(raw, dict) else {}
+    remote_sha = str(commit.get("sha") or "") if isinstance(commit, dict) else ""
+    if not remote_sha:
+        raise GitHubError("GitHub 没有返回 upstream 分支的最新提交。", 502, "invalid_response")
+    remote_changed = bool(tracking_sha and tracking_sha != remote_sha)
+    origin_differs = bool(origin_sha and origin_sha != remote_sha)
+    local_differs = bool(local_sha and local_sha != remote_sha)
+    return {
+        "repository": info,
+        "remote": remote,
+        "branch": name,
+        "sha": remote_sha,
+        "short": remote_sha[:7],
+        "upstream_sha": tracking_sha,
+        "upstream_short": tracking_sha[:7],
+        "origin_sha": origin_sha,
+        "origin_short": origin_sha[:7],
+        "local_sha": local_sha,
+        "local_short": local_sha[:7],
+        "remote_changed": remote_changed,
+        "origin_differs": origin_differs,
+        "local_differs": local_differs,
+        "updated": remote_changed or origin_differs or local_differs,
+    }
+
+
 def get_pull(conn, number, repo=None):
     if not isinstance(number, int) or number < 1:
         raise GitHubError("Pull Request 编号不合法。", 422, "invalid_number")
@@ -1568,10 +1620,13 @@ def merge_pull(conn, number, body):
     pull["state"] = "closed"
     pull["merged"] = True
     pull["merge_commit_sha"] = merged_sha
+    method_label = {"merge": "Merge", "squash": "Squash", "rebase": "Rebase"}.get(
+        body.method, body.method,
+    )
     _record_pr(
         conn, base_path, "github-pr-merge", head_ref, base_ref,
         head_sha, merged_sha,
-        f"PR #{number} 已合并 · {local_sync.get('message', '')}",
+        f"PR #{number} 已合并（{method_label}） · {local_sync.get('message', '')}",
     )
     return {
         "merged": True,
@@ -1645,6 +1700,16 @@ def register(app, connect):
         with connect() as conn:
             _guard(lambda: disconnect_account(conn))
         return Response(status_code=204)
+
+    @router.get("/upstream-branch")
+    def api_upstream_branch(
+        repo: str = Query("", max_length=4096),
+        branch: str = Query("main", max_length=200),
+    ):
+        with connect() as conn:
+            return _guard(lambda: upstream_branch_status(
+                conn, repo=repo, branch=branch,
+            ))
 
     @router.get("/pulls")
     def api_pulls(

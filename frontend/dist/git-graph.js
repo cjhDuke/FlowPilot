@@ -100,6 +100,103 @@ export function graphGeometry(row, gap = 13, height = 54) {
   }
 }
 
+function mergeMethod(value) {
+  const text = String(value || '').trim().toLowerCase()
+  return ['squash', 'merge', 'rebase'].includes(text) ? text : ''
+}
+
+function reachesCommit(nodes, ancestor, descendant) {
+  const pending = [descendant]
+  const seen = new Set()
+  while (pending.length) {
+    const sha = pending.pop()
+    if (!sha || seen.has(sha)) continue
+    if (sha === ancestor) return true
+    seen.add(sha)
+    for (const parent of nodes.get(sha)?.parents || []) pending.push(parent)
+  }
+  return false
+}
+
+function collectPullMerges(pulls = [], records = []) {
+  const pullByNumber = new Map()
+  for (const pull of pulls || []) {
+    const number = Number(pull?.number)
+    if (!number || !(pull?.merged || pull?.merged_at)) continue
+    const sourceSha = String(pull?.head?.sha || pull?.head_sha || '')
+    const targetSha = String(pull?.merge_commit_sha || '')
+    if (sourceSha && targetSha) pullByNumber.set(number, {sourceSha, targetSha})
+  }
+  const recordByNumber = new Map()
+  const explicitByNumber = new Map()
+  for (const entry of records || []) {
+    if (entry?.action && entry.action !== 'github-pr-merge') continue
+    if (entry?.status && entry.status !== 'success') continue
+    const message = String(entry?.message || '')
+    const number = Number(entry?.number || entry?.pull_number
+      || message.match(/PR\s*#(\d+)/i)?.[1])
+    if (!number) continue
+    const sourceSha = String(entry?.source_sha || entry?.before_sha || '')
+    const targetSha = String(entry?.target_sha || entry?.after_sha || '')
+    if (!sourceSha || !targetSha) continue
+    const method = mergeMethod(entry?.method
+      || message.match(/已合并\s*[（(·:：-]?\s*(Squash|Merge|Rebase)\b/i)?.[1])
+    if (!recordByNumber.has(number)) recordByNumber.set(number, {sourceSha, targetSha, method})
+    if (method) explicitByNumber.set(number, method)
+  }
+  return [...new Set([...pullByNumber.keys(), ...recordByNumber.keys()])].map(number => {
+    const pull = pullByNumber.get(number)
+    const record = recordByNumber.get(number)
+    return {
+      number,
+      explicit: explicitByNumber.get(number) || '',
+      sourceSha: record?.sourceSha || pull?.sourceSha || '',
+      targetSha: record?.targetSha || pull?.targetSha || '',
+    }
+  })
+}
+
+// Build non-topological squash annotations from merged PRs and merge records.
+// Neither the commits nor their real parents are changed: callers draw these
+// links separately, so ancestry, leading/behind and normal Merge stay intact.
+export function squashMergeLinks(commits, pulls = [], records = []) {
+  const nodes = new Map((commits || []).filter(item => item?.sha).map(item => [item.sha, item]))
+  const links = []
+  const seen = new Set()
+  for (const item of collectPullMerges(pulls, records)) {
+    const {number, explicit, sourceSha, targetSha} = item
+    if (explicit && explicit !== 'squash') continue
+    if (!sourceSha || !targetSha || sourceSha === targetSha) continue
+    const source = nodes.get(sourceSha)
+    const target = nodes.get(targetSha)
+    if (!target) continue
+    if ((target.parents || []).length > 1) continue
+    if (source && reachesCommit(nodes, sourceSha, targetSha)) continue
+    if (!explicit) {
+      const targetSubject = String(target.subject || '').trim()
+      const tag = `(#${number})`.toLowerCase()
+      const sourceSubject = String(source?.subject || '').trim()
+      if (!source) {
+        if (!targetSubject.toLowerCase().includes(tag)) continue
+      } else if (sourceSubject === targetSubject
+          && !targetSubject.toLowerCase().includes(tag)) continue
+    }
+    const key = `${number}:${sourceSha}:${targetSha}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    links.push({
+      key,
+      number,
+      sourceSha,
+      targetSha,
+      source: source || null,
+      target,
+      label: `Squash · PR #${number}`,
+    })
+  }
+  return links
+}
+
 // Walk first-parent chains from the integration tip first. A shared ancestor
 // belongs to exactly one track, even when several refs point to it.
 export function topologyLayout(commits, topo, expanded = new Set(), foldCommits = true) {

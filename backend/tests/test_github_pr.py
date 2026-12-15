@@ -535,6 +535,64 @@ def test_fork_status_and_list_pulls_target_upstream(service):
     assert any(call["path"] == "/repos/acme/demo/pulls" for call in mock.calls)
 
 
+def test_upstream_branch_reports_new_main_commit_without_changing_local_refs(service):
+    client, repo, _, mock = service
+    connect(client)
+    local_sha = git(repo, "rev-parse", "HEAD")
+    git(repo, "update-ref", "refs/remotes/upstream/main", local_sha)
+    remote_sha = "e" * 40
+    mock.set("GET", "/repos/acme/demo/branches/main", {
+        "name": "main", "commit": {"sha": remote_sha},
+    })
+
+    response = client.get("/api/github/upstream-branch", params={
+        "repo": str(repo), "branch": "main",
+    })
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["updated"] is True
+    assert body["sha"] == remote_sha
+    assert body["remote_changed"] is True
+    assert body["origin_differs"] is False
+    assert body["local_differs"] is True
+    assert body["local_sha"] == local_sha
+    assert git(repo, "rev-parse", "refs/remotes/upstream/main") == local_sha
+    assert any(call["path"] == "/repos/acme/demo/branches/main" for call in mock.calls)
+
+    mock.set("GET", "/repos/acme/demo/branches/main", {
+        "name": "main", "commit": {"sha": local_sha},
+    })
+    current = client.get("/api/github/upstream-branch", params={
+        "repo": str(repo), "branch": "main",
+    }).json()
+    assert current["updated"] is False
+    assert current["remote_changed"] is False
+    assert current["local_differs"] is False
+
+    (repo / "local-main.txt").write_text("local\n", encoding="utf-8")
+    git(repo, "add", "local-main.txt")
+    git(repo, "commit", "-m", "local main advance")
+    local_only = client.get("/api/github/upstream-branch", params={
+        "repo": str(repo), "branch": "main",
+    }).json()
+    assert local_only["updated"] is True
+    assert local_only["remote_changed"] is False
+    assert local_only["local_differs"] is True
+    new_local = git(repo, "rev-parse", "HEAD")
+    mock.set("GET", "/repos/acme/demo/branches/main", {
+        "name": "main", "commit": {"sha": new_local},
+    })
+    git(repo, "update-ref", "refs/remotes/upstream/main", new_local)
+    git(repo, "update-ref", "refs/remotes/origin/main", local_sha)
+    origin_only = client.get("/api/github/upstream-branch", params={
+        "repo": str(repo), "branch": "main",
+    }).json()
+    assert origin_only["updated"] is True
+    assert origin_only["remote_changed"] is False
+    assert origin_only["origin_differs"] is True
+    assert origin_only["local_differs"] is False
+
+
 def test_fork_create_pull_uses_fork_head_and_upstream_base(service):
     client, repo, _, mock = service
     add_fork_remotes(repo)
@@ -895,6 +953,13 @@ def test_merge_requires_confirmation_draft_guard_and_local_sync(service, monkeyp
     assert synced == [(str(repo), "main")]
     merge_call = next(item for item in mock.calls if item["method"] == "PUT")
     assert merge_call["path"].endswith("/pulls/55/merge")
+    records = client.get("/api/git/topology", params={
+        "repo": str(repo),
+    }).json()["merge_records"]
+    record = next(item for item in records if item["number"] == 55)
+    assert record["method"] == "squash"
+    assert record["source_sha"] == "a" * 40
+    assert record["target_sha"] == "d" * 40
 
 
 def test_merge_after_fetch_fast_forwards_clean_local_branch(tmp_path, monkeypatch):

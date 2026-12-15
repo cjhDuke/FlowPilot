@@ -22,6 +22,11 @@ ROOT = Path(__file__).resolve().parent.parent
 REF_PATTERN = re.compile(r"^[\w][\w./@^~+:-]*$")
 RELOG_PATTERN = re.compile(r"^[\w][\w./@^~+:{}-]*$")
 SHA_PATTERN = re.compile(r"^[0-9a-fA-F]{4,64}$")
+PR_MERGE_NUMBER = re.compile(r"PR\s*#(\d+)", re.IGNORECASE)
+PR_MERGE_METHOD = re.compile(
+    r"PR\s*#\d+\s*已合并\s*(?:[（(·:：-]\s*)?(Squash|Merge|Rebase)\b",
+    re.IGNORECASE,
+)
 MAX_PATCH = 200_000
 MAX_LIMIT = 300
 MAX_BLOB = 400_000
@@ -1935,6 +1940,34 @@ def operation_log(conn, repo=None, limit=MAX_LOG):
     return {"repo": key, "entries": items}
 
 
+def _pr_merge_records(conn, repo_key, limit=MAX_LOG):
+    rows = conn.execute(
+        """SELECT branch,target,before_sha,after_sha,message,created
+           FROM git_operation_log
+           WHERE repo=? AND action='github-pr-merge' AND status='success'
+             AND before_sha<>'' AND after_sha<>''
+           ORDER BY id DESC LIMIT ?""",
+        (repo_key, limit),
+    ).fetchall()
+    items = []
+    for row in rows:
+        message = str(row["message"] or "")
+        number = PR_MERGE_NUMBER.search(message)
+        if not number:
+            continue
+        method = PR_MERGE_METHOD.search(message)
+        items.append({
+            "number": int(number.group(1)),
+            "method": method.group(1).lower() if method else "",
+            "source_sha": str(row["before_sha"] or ""),
+            "target_sha": str(row["after_sha"] or ""),
+            "branch": str(row["branch"] or ""),
+            "base": str(row["target"] or ""),
+            "created": str(row["created"] or ""),
+        })
+    return items
+
+
 def reflog(repo=None, ref="HEAD", limit=MAX_LOG):
     base = _repo(repo)
     value = str(ref or "HEAD").strip()
@@ -3407,6 +3440,7 @@ def topology(conn, repo=None, integration="", branch="", scope="all", branches=N
         "primary": next((build_lane((0, item)) for item in local + remote
                          if item["name"] == main), None),
         "graph": graph_data,
+        "merge_records": _pr_merge_records(conn, repo_key),
         "merged_local_refs": merged_local_refs,
         "merged_remote_refs": merged_remote_refs,
         "mainline": mainline,
