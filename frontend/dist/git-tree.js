@@ -1,5 +1,5 @@
-import {foldMergedTracks, graphGeometry, layoutGraph, remoteFocus, soloFocus, summarizeRefs,
-  topologyLayout} from './git-graph.js'
+import {commitBranchContext, foldMergedTracks, graphGeometry, layoutGraph, remoteFocus, soloFocus,
+  summarizeRefs, topologyLayout} from './git-graph.js?v=glisse5'
 import {connectionFor} from './model-profiles.js'
 import {createGitHubPR} from './github-pr.js'
 
@@ -468,7 +468,24 @@ export function createGitTree(React, glass, request, Choice) {
       }))
   }
 
-  function CommitDetail({detail, busy, error, onSelect, onClose}) {
+  function BranchContext({context}) {
+    if (!context) return null
+    return h('section', {className: 'git-branch-context', 'aria-label': '分支情况'},
+      h('div', {className: 'git-branch-context-head'},
+        h('strong', null, '分支情况'),
+        h('small', null, '这个提交与主线、分支和工作树的关系')),
+      context.rows?.length
+        ? h('div', {className: 'git-branch-context-list'},
+          ...context.rows.map((row, index) => h('div', {key: index,
+            className: 'git-branch-context-row ' + (row.tone || '')},
+          h('span', {className: 'git-branch-context-kind'}, row.kind),
+          h('code', {className: 'git-branch-context-name'}, row.name),
+          h('span', {className: 'git-branch-context-note'}, row.note))))
+        : h('p', {className: 'git-branch-context-empty'},
+          context.summary || '没有可说明的分支关系。'))
+  }
+
+  function CommitDetail({detail, busy, error, onSelect, onClose, branchContext}) {
     const closeButton = onClose && btn(null, onClose, {size: 'sm', icon: icons.close,
       className: 'git-detail-close', 'aria-label': '关闭提交详情', title: '关闭提交详情'})
     if (busy) return h('aside', {className: 'git-detail'},
@@ -486,6 +503,7 @@ export function createGitTree(React, glass, request, Choice) {
           h(CopyButton, {value: detail.sha, label: '复制编号'}), closeButton)),
       detail.refs.length > 0 && h('div', {className: 'git-refs inline'},
         ...detail.refs.map((item, index) => h(RefBadge, {key: index, item}))),
+      h(BranchContext, {context: branchContext}),
       h('dl', {className: 'git-meta-grid'},
         h('div', null, h('dt', null, '作者'),
           h('dd', null, detail.author, h('small', null, ` <${detail.email}>`))),
@@ -700,6 +718,8 @@ export function createGitTree(React, glass, request, Choice) {
       const fork = n.children.length > 1
       const merge = n.parents.length > 1
       const refSummary = summarizeRefs(n.labels, 3)
+      const refByName = new Map((n.labels || [])
+        .filter(ref => ref?.name).map(ref => [ref.name, ref]))
       const refs = refSummary.all
       const trees = n.trees.map(w => w.label)
       const flags = [head && 'HEAD', fork && '分叉', merge && '合并'].filter(Boolean)
@@ -719,9 +739,13 @@ export function createGitTree(React, glass, request, Choice) {
         }},
         h('i', {className: merge ? 'merge' : fork ? 'fork' : ''}),
         label.length > 0 && h('span', {className: 'gt-pin'},
-          h('b', null, refSummary.names.join(' · ') || '分离 HEAD'),
-          refSummary.extra > 0 && h('small', null, `+${refSummary.extra} 个引用`),
-          trees.length > 0 && h('small', null, trees.join(' · '))),
+          refSummary.names.length > 0
+            ? h('span', {className: 'gt-pin-refs'},
+              ...refSummary.names.map(name => h('b', {key: name,
+                className: refByName.get(name)?.group || 'branch'}, name)),
+              refSummary.extra > 0 && h('small', null, `另有 ${refSummary.extra} 个引用`))
+            : h('b', null, '分离 HEAD'),
+          trees.length > 0 && h('small', {className: 'gt-pin-trees'}, trees.join(' · '))),
         (adjacent || flags.length > 0 || focus === n.sha) && h('span', {className: 'gt-flag'},
           adjacent ? relation : flags.join(' · ') || n.short))
     }
@@ -966,6 +990,7 @@ export function createGitTree(React, glass, request, Choice) {
     }, [repo, ref, query, skip, tick])
 
     const layout = useMemo(() => layoutGraph(data?.commits || []), [data])
+    const branchContext = useMemo(() => commitBranchContext(topo, selected), [topo, selected])
     const laneCount = Math.max(layout.width, 1)
     const graphWidth = laneCount * LANE_WIDTH
     const refItems = useMemo(() => {
@@ -1009,7 +1034,8 @@ export function createGitTree(React, glass, request, Choice) {
         data?.has_more && h('div', {className: 'git-more'},
           btn('加载更多提交', () => setSkip(data.commits.length), {size: 'md', disabled: busy})),
       ),
-      h(CommitDetail, {...detail, onSelect: setSelected, onClose: () => setSelected('')}))
+      h(CommitDetail, {...detail, branchContext, onSelect: setSelected,
+        onClose: () => setSelected('')}))
   }
 
   function Topology({repo, data, focus, focusMode, scope, onFocus, onScope,
@@ -2766,15 +2792,11 @@ export function createGitTree(React, glass, request, Choice) {
               || step.status}${step.message ? ` · ${step.message}` : ''}`))))))),
       h(Modal, {className: 'fp-dialog gt-dialog', open: !!selectedCommit, title: '提交详情',
         onOpenChange: open => { if (!open) onSelectCommit('') }},
-        h('div', {className: 'gt-context'},
-          page.commits.some(c => c.parents.includes(selectedCommit)) && h('div', {className: 'gt-children'},
+        page.commits.some(c => c.parents.includes(selectedCommit)) && h('div', {className: 'gt-context'},
+          h('div', {className: 'gt-children'},
             '直接子提交', page.commits.filter(c => c.parents.includes(selectedCommit)).map(c =>
               h('button', {key: c.sha, className: 'git-parent', title: c.subject,
-                onClick: () => onSelectCommit(c.sha)}, c.short))),
-          data.worktrees.filter(w => w.head === selectedCommit).map(w =>
-            h('div', {key: w.path}, w.label, ' · ', w.branch || '分离 HEAD', ' · ', w.path)),
-          data.lanes.filter(l => l.fork === selectedCommit && !l.merged).map(l =>
-            h('div', {key: l.branch}, l.branch, ' 与 ', data.main, ' 的共同祖先'))),
+                onClick: () => onSelectCommit(c.sha)}, c.short)))),
         h('div', {className: 'gt-detail-actions'},
           btn('从此提交新建分支', () => {
             const start = selectedCommit
@@ -2791,7 +2813,9 @@ export function createGitTree(React, glass, request, Choice) {
             onSelectCommit('')
             openPicked('revert', sha)
           }, {size: 'sm'})),
-        h(CommitDetail, {...detail, onSelect: onSelectCommit})),
+        h(CommitDetail, {...detail,
+          branchContext: commitBranchContext(data, selectedCommit),
+          onSelect: onSelectCommit})),
       h(Modal, {className: 'fp-dialog git-action-dialog', open: !!managing,
         title: operationCopy.title, closeButton: true,
         onOpenChange: open => { if (!open && !actionBusy) setManaging(null) },

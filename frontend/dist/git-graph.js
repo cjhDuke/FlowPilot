@@ -276,3 +276,109 @@ export function summarizeRefs(refs, limit = 3) {
   const shown = names.slice(0, Math.max(1, limit))
   return {names: shown, extra: Math.max(0, names.length - shown.length), all: names}
 }
+
+function branchTipNote(lane, integration) {
+  const target = integration || '主线'
+  if (!lane) return '本地分支顶端'
+  if (integration && lane.branch === integration) return '集成分支顶端'
+  if (lane.merged) {
+    return lane.ahead === 0 && lane.behind === 0
+      ? `本地分支顶端 · 与 ${target} 同点`
+      : `本地分支顶端 · 已合并进 ${target}`
+  }
+  const distance = (lane.ahead || lane.behind)
+    ? ` · 领先 ${lane.ahead || 0}${lane.behind ? `、落后 ${lane.behind}` : ''}`
+    : ''
+  return `本地分支顶端 · 尚未合并进 ${target}${distance}`
+}
+
+// Explain how a commit relates to the integration branch, refs and worktrees.
+export function commitBranchContext(topo, sha) {
+  const data = topo || {}
+  const integration = data.main || ''
+  const target = integration || '主线'
+  const refs = [...new Map((data.refs || [])
+    .filter(ref => ref?.name && ref.sha === sha)
+    .map(ref => [ref.name, ref])).values()]
+  const worktrees = (data.worktrees || []).filter(item => item?.head === sha)
+  const lanes = [data.primary, ...(data.lanes || [])].filter(Boolean)
+  const laneByName = new Map(lanes.map(lane => [lane.branch, lane]))
+  const rows = []
+  const seen = new Set()
+  const push = (kind, name, note, tone = '') => {
+    if (!name) return
+    const key = `${kind}\u0000${name}`
+    if (seen.has(key)) return
+    seen.add(key)
+    rows.push({kind, name, note, tone})
+  }
+
+  if (data.head?.sha === sha) {
+    const name = data.head.detached ? '分离 HEAD' : data.head.branch || 'HEAD'
+    push('当前检出', name, data.head.detached
+      ? '当前工作树处于分离 HEAD 状态'
+      : 'HEAD 指向这个提交', 'current')
+  }
+
+  for (const ref of refs) {
+    if (ref.group === 'branch') {
+      const lane = laneByName.get(ref.name)
+      push('本地分支', ref.name, branchTipNote(lane, integration), 'local')
+    } else if (ref.group === 'remote') {
+      const slash = ref.name.indexOf('/')
+      const remoteBranch = slash >= 0 ? ref.name.slice(slash + 1) : ref.name
+      const remoteMain = integration
+        && (ref.name === integration || remoteBranch === integration)
+      push('远端', ref.name, remoteMain
+        ? `远端主线 · 对应 ${integration}`
+        : '远端跟踪引用 · 指向这个提交', 'remote')
+    } else if (ref.group === 'tag') {
+      push('标签', ref.name, '标签指向这个提交', 'tag')
+    }
+  }
+
+  for (const lane of data.lanes || []) {
+    if (!lane?.branch || lane.sha === sha) continue
+    if ((lane.commits || []).some(commit => commit.sha === sha)) {
+      push('所属分支', lane.branch,
+        `位于 ${lane.branch} 尚未合并进 ${target} 的提交链中`, 'chain')
+    }
+  }
+
+  for (const lane of data.lanes || []) {
+    if (!lane?.branch || lane.sha === sha || lane.fork !== sha) continue
+    if ((lane.commits || []).some(commit => commit.sha === sha)) continue
+    push('分叉点', lane.branch,
+      `${lane.branch} 与 ${target} 的共同祖先${lane.merged ? ' · 该分支已合并' : ' · 该分支尚未合并'}`,
+      'fork')
+  }
+
+  const integrationTipListed = rows.some(row =>
+    row.kind === '本地分支' && row.name === integration)
+  if (integration && !integrationTipListed
+      && (data.mainline || []).some(commit => commit.sha === sha)) {
+    push('主线历史', integration, `位于 ${integration} 的第一父提交历史中`, 'mainline')
+  }
+
+  for (const item of worktrees) {
+    const branch = item.detached ? '分离 HEAD' : item.branch || '分离 HEAD'
+    const state = item.dirty == null ? '工作区状态不可用'
+      : item.dirty ? `${item.dirty} 个未提交文件` : '工作区干净'
+    const details = [
+      `检出 ${branch}`,
+      state,
+      item.locked ? '已锁定' : '',
+      item.operation ? `正在 ${item.operation}` : '',
+      item.path || '',
+    ].filter(Boolean).join(' · ')
+    push('工作树', item.label || item.path || '工作树', details, 'worktree')
+  }
+
+  return {
+    sha,
+    integration,
+    rows,
+    empty: rows.length === 0,
+    summary: rows.length ? '' : '当前拓扑中没有分支、标签或工作树直接指向这个提交。',
+  }
+}

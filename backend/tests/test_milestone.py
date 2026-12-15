@@ -27,6 +27,18 @@ def upload(client, path, name):
     return response.json()["id"]
 
 
+def test_frontend_assets_are_not_served_from_stale_cache(service):
+    client, _, _ = service
+    index = client.get("/")
+    assert index.status_code == 200
+    assert index.headers["cache-control"] == "no-store"
+    assert "index-BZ97gVYu.js?v=glisse5" in index.text
+    assert "collaboration.css?v=collab11" in index.text
+    vendor = client.get("/vendor/glisse.js?v=glisse5")
+    assert vendor.status_code == 200
+    assert vendor.headers["cache-control"] == "no-store"
+
+
 def test_large_markdown_report(service):
     client, path, _ = service
     text = "# 第一章\n" + "资料内容\n" * 170_000 + "末尾内容"

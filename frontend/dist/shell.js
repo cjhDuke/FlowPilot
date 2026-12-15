@@ -8,7 +8,7 @@ import {createTrialDialog} from './trial-dialog.js'
 import {documentError,documentHint,documentTypes} from './documents.js'
 import {useNotice} from './notice.js'
 import {createKanban} from './kanban.js'
-import {createGitTree} from './git-tree.js'
+import {createGitTree} from './git-tree.js?v=glisse5'
 import {createCollaboration} from './collaboration.js'
 
 const paths = {

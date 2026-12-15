@@ -6671,6 +6671,13 @@ function attach({ bar, glass, thumb, labels, lensed, lens, tint, row }, options,
 		const style = getComputedStyle(bar);
 		padding = parseFloat(style.paddingLeft) || 0;
 		slot = (bar.clientWidth - padding - (parseFloat(style.paddingRight) || 0)) / tabs.length;
+		if (tabs.length && slot > 0) {
+			const desired = Math.round(slot * 1000) / 1000;
+			const current = parseFloat(style.getPropertyValue("--lg-tab-width"));
+			if (!Number.isFinite(current) || Math.abs(current - desired) > .1) {
+				bar.style.setProperty("--lg-tab-width", `${desired}px`);
+			}
+		}
 		inset = parseFloat(style.getPropertyValue("--lg-thumb-inset")) || 0;
 		width = slot - 2 * inset;
 		height = lens.offsetHeight;
