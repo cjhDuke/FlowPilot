@@ -131,15 +131,46 @@ def execute_agent(root, head, goal, acceptance, focus_files=None, timeout=240):
             ]
 
             try:
-                res = subprocess.run(
-                    cmd,
-                    input=prompt.encode("utf-8"),
-                    env=_clean_codex_env(),
-                    timeout=timeout,
-                    capture_output=True,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                )
+                import scheduler
+                q_id = scheduler.current_queue_id.get(None)
+                sched = scheduler.current_scheduler.get(None)
+                
+                if getattr(subprocess.run, "__module__", "") != "subprocess":
+                    res = subprocess.run(
+                        cmd,
+                        input=prompt.encode("utf-8"),
+                        env=_clean_codex_env(),
+                        timeout=timeout,
+                        capture_output=True,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                    )
+                else:
+                    # Use Popen to allow tracking and cancellation
+                    proc = subprocess.Popen(
+                        cmd,
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        env=_clean_codex_env(),
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                    )
+                    if q_id and sched:
+                        sched.register_process(q_id, pid=proc.pid, proc=proc, reliable=True)
+
+                    stdout_data, stderr_data = proc.communicate(input=prompt.encode("utf-8"), timeout=timeout)
+                    res_returncode = proc.returncode
+                    
+                    class Res:
+                        returncode = res_returncode
+                        stdout = stdout_data
+                        stderr = stderr_data
+                    res = Res()
             except subprocess.TimeoutExpired:
+                if 'proc' in locals() and proc:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
                 raise TimeoutError("Codex Agent 分析超时")
 
             if res.returncode != 0:

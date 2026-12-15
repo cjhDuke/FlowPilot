@@ -255,6 +255,19 @@ def run(root: str, commit: str, item: dict, description: dict) -> dict:
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                         shell=False, start_new_session=(os.name != "nt"),
                                         creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW) if os.name == "nt" else 0)
+                try:
+                    import scheduler
+                    q_id = scheduler.current_queue_id.get()
+                    sched = scheduler.current_scheduler.get()
+                    if q_id and sched:
+                        def stop_fn():
+                            try:
+                                _kill_tree(proc)
+                            except Exception:
+                                pass
+                        sched.register_process(q_id, pid=proc.pid, proc=proc, stop_fn=stop_fn, reliable=True)
+                except Exception:
+                    pass
                 capture = _TailCapture(proc.stdout)
                 capture.start()
                 timed_out = False

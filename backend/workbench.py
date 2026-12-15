@@ -22,6 +22,7 @@ import checks
 import check_snapshot
 import verification
 import repositories
+import scheduler
 import wsl_fixture
 
 SCHEMA = """
@@ -440,5 +441,21 @@ def register(app, connect, database, lease, adapter=codex_adapter):
     checks.register(router, connect)
     check_snapshot.register(router, connect)
     verification.register(router, connect, database, lease, app.state.run_workers)
+    wb_scheduler = scheduler.WorkbenchScheduler(database, app.state.run_workers, lease=uuid4().hex)
+    app.state.workbench_scheduler = wb_scheduler
+
+    def check_s4_auth(request: Request):
+        host = request.headers.get("host", "")
+        origin = "http://" + host
+        if (not re.fullmatch(r"(127\.0\.0\.1|localhost)(:\d{1,5})?", host)
+                or request.headers.get("origin", origin) != origin
+                or request.headers.get("sec-fetch-site", "same-origin") != "same-origin"
+                or (request.method != "GET" and request.headers.get("origin") != origin)):
+            raise HTTPException(403, "请从本机工作台访问")
+        if not secrets.compare_digest(
+                request.headers.get("x-workbench-token", "").encode(), token.encode()):
+            raise HTTPException(403, "会话已失效，请刷新工作台")
+
+    scheduler.register_scheduler_endpoints(app, connect, database, check_s4_auth, wb_scheduler)
     app.include_router(router)
 

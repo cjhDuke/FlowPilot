@@ -5,6 +5,7 @@ import { createGlisse } from '/vendor/glisse.js'
 import { createControls } from '/controls.js'
 import { Changes } from './changes.jsx'
 import { Checklist } from './checklist.jsx'
+import { Overview } from './overview.jsx'
 
 const glass = createGlisse(React, runtime, dom)
 const { Glass, Button, SegmentedControl } = glass
@@ -549,9 +550,15 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
             items={[
               { value: 'analyze', label: '先问问题' },
               { value: 'changes', label: '直接改代码' },
+              { value: 'overview', label: '任务总览' },
             ]}
             value={mode}
             onValueChange={(value) => {
+              if (value === 'overview') {
+                setMode(value)
+                setError('')
+                return
+              }
               if (value === 'changes' && mode === 'analyze' && goal.trim() && !prefill) {
                 setPrefill({ goal: goal.trim(), acceptance: acceptance.trim() })
               }
@@ -618,7 +625,26 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
           </div>
         )}
 
-        {mode === 'analyze' ? (
+        {mode === 'overview' ? (
+          <Overview
+            token={token}
+            call={call}
+            onOpenProject={(rid) => {
+              setRepoId(rid)
+              setMode('analyze')
+            }}
+            onOpenTask={(rid, tid) => {
+              setRepoId(rid)
+              setMode('analyze')
+              location.hash = 'wt:' + encodeURIComponent(tid)
+            }}
+            onOpenChange={(rid, cid) => {
+              setRepoId(rid)
+              setOpenChangeId(cid)
+              setMode('changes')
+            }}
+          />
+        ) : mode === 'analyze' ? (
           <>
             <textarea
               ref={goalInput}
