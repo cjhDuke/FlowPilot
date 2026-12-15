@@ -955,6 +955,19 @@ def register_recovery_endpoints(app: FastAPI, connect_fn: Callable, scheduler_ge
                     goal = f"检查运行: {chk_row.get('check_type', 'check')}"
                     status = chk_row["status"]
                     completed_work.append(f"检查运行状态: {status}")
+            elif kind == "workstream":
+                try:
+                    ws_row = conn.execute("SELECT * FROM wb_workstream WHERE id=?", (item_id,)).fetchone()
+                except sqlite3.Error:
+                    ws_row = None
+                if ws_row:
+                    repo_id = ws_row["repository_id"] or repo_id
+                    goal = f"[{ws_row['ws_key']}] {ws_row['goal']}"
+                    status = ws_row["status"]
+                    if ws_row["candidate_commit"]:
+                        completed_work.append(f"已产出隔离候选提交: {ws_row['candidate_commit'][:12]}")
+                    if ws_row["error"]:
+                        remaining_items.append(f"工作流异常: {ws_row['error']}")
             
             if repo_id:
                 r_row = conn.execute("SELECT * FROM wb_repo WHERE id=?", (repo_id,)).fetchone()

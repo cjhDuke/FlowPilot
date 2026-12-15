@@ -19,6 +19,7 @@ import codex_adapter
 import codex_bridge
 import changes
 import peer_review
+import parallel
 import checks
 import check_snapshot
 import verification
@@ -446,6 +447,7 @@ def register(app, connect, database, lease, adapter=codex_adapter):
     check_snapshot.register(router, connect)
     verification.register(router, connect, database, lease, app.state.run_workers)
     peer_review.register(router, connect, database, wb_scheduler, token)
+    parallel.register(router, connect, database, wb_scheduler, token)
 
     def check_s4_auth(request: Request):
         host = request.headers.get("host", "")

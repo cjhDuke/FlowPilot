@@ -9,7 +9,7 @@
 - **前端代码工作台源码**：`frontend/workbench/`，通过 [scripts/build-workbench.mjs](file:///c:/Users/DukeChen/Desktop/FlowPilot/scripts/build-workbench.mjs) 构建至 `frontend/dist/workbench/`（禁止手改 `frontend/dist/workbench/`）
 - **桌面壳**：`desktop/`，通过 `.\scripts\build.ps1` 构建根目录 `FlowPilot.exe`，冒烟脚本 [desktop/smoke.ps1](file:///c:/Users/DukeChen/Desktop/FlowPilot/desktop/smoke.ps1)
 
-## 2. 工作台模块地图（S1–S5）
+## 2. 工作台模块地图（S1–S6）
 
 | 阶段 | 后端模块 | 前端模块 | 数据表 | 核心测试 |
 |---|---|---|---|---|
@@ -18,6 +18,7 @@
 | S3 独立验收 | `checks.py`, `check_snapshot.py`, `check_runner.py`, `verification.py` | `checklist.jsx`, `review.jsx` | `wb_checklist`, `wb_check_run`, `wb_check_invalid`, `wb_candidate_history` | `test_checklists.py`, `test_check_snapshot.py`, `frontend/workbench-smoke.cjs` |
 | S4 队列与恢复 | `scheduler.py` | `overview.jsx` | `wb_scheduler_config`, `wb_queue` | `test_s4_scheduler.py`, `test_s4_cancel.py`, `test_s4_recovery.py`, `frontend/overview.test.mjs` |
 | S5 独立审查 | `review_adapters.py`, `peer_review.py` | `peer-review.jsx` | `wb_peer_review`, `wb_review_finding`, `wb_handoff_event` | `test_s5_peer_review.py`, `frontend/peer-review.test.mjs` |
+| S6 并行开发与集成 | `parallel_git.py`, `parallel_planner.py`, `parallel.py` | `parallel.jsx` | `wb_parallel_plan`, `wb_workstream`, `wb_integration_run`, `wb_parallel_event` | `test_s6_core.py`, `test_s6_parallel.py`, `frontend/parallel.test.mjs` |
 
 ## 3. 修改时不可破坏的规则
 
@@ -25,4 +26,5 @@
 2. **UI 规范**：代码工作台所有下拉选择必须复用 `controls.js` 的 `Choice` 组件（`items` + `onValueChange`），**禁止原生 `<select>`**；样式遵循 [UI-STANDARD.md](file:///c:/Users/DukeChen/Desktop/FlowPilot/docs/UI-STANDARD.md)。
 3. **S3/S5 隔离与只读边界**：独立审查默认只读且按需开启（`FLOWPILOT_PEER_REVIEW=0` 可关闭新发起）；审查工具失效绝不伪造通过；转交失败通过 `/redeliver` 仅重试送达而不重跑审查器；代码变更后旧审查自动标记 `stale=True`。
 4. **Windows 测试注意事项**：在受限沙箱中 `starlette.testclient.TestClient` 的 `socketpair()` 会被回环限制阻塞，需在允许本地回环环境运行 `pytest`；CLI 探测须采用 `Popen` + 超时进程树终止避免管道挂起。
-5. **个人文件保护**：根目录未跟踪的 `agent.md` 保持原样，不提交、不删除；绝不擅自 `git push`。
+5. **S6 并行隔离与集成不变量**：并行工作流（`wb_workstream`）在独立 worktree 中并发执行且不写共享 `.git/config`（统一通过 `git -c` 注入作者信息，元数据锁仅保护 worktree 增删）；集成无冲突后通过 `reset --soft` + `change_files.commit_worktree` 收口为单父候选提交并写入 `wb_change`（`status="produced"`）以完整复用 S3/S5/S2；`FLOWPILOT_PARALLEL=0` 仅降级为只读查询与清理。
+6. **个人文件保护**：根目录未跟踪的 `agent.md` 保持原样，不提交、不删除；绝不擅自 `git push`。

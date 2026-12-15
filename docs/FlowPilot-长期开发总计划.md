@@ -9,12 +9,12 @@
 | 每次接手先读这里 | 当前记录 |
 |---|---|
 | 项目目录 | 本文所在的 docs 目录上一级，即 FlowPilot 仓库根目录 |
-| 路线状态 | S0–S4 已验收通过；S5（跨 Agent 独立审查与可追踪交接）已完成开发、全量自动化与真实双工具演练及桌面构建，待用户实机验收。通过后进入 S6 |
-| 最近核对 | 2026-12-15，S5 整体交付待用户实机验收，交付与验证记录见 [S5 验收说明](preview/s5/README.md)。既有未跟踪文件 `agent.md` 保持原样 |
-| 首个动作 | 用户双击 `FlowPilot.exe` 实机验收 S5（独立审查、逐条采纳/拒绝、退回修正与快照过期标记），确认通过后进入 S6 规划 |
+| 路线状态 | S0–S5 已验收通过；S6（同一需求并行开发、集成与有限返工）已完成开发、全量自动化、双仓库真实并行演练及桌面构建，待用户实机验收。通过后进入 S7 |
+| 最近核对 | 2026-12-15，S6 整体交付待用户实机验收，交付与双仓库实测证据见 [S6 验收说明](preview/s6/README.md)。既有未跟踪文件 `agent.md` 保持原样 |
+| 首个动作 | 用户双击 `FlowPilot.exe` 实机验收 S6（代码工作台 → 并行开发：方案拆分、并行执行、独立集成、返工上限与部分/全部交付），确认通过后进入 S7 规划 |
 | 体验简化交接 | [代码工作台简化与新手体验计划](FlowPilot-代码工作台简化与新手体验计划.md) · 首轮简化已完成，后续方案待审核，S3 验收状态不变 |
-| 验收 / 证据 | [S0 基线](preview/s0/README.md) · [备份恢复](preview/s0/recovery.md) · [三类对照](preview/s0/comparison.md) · [S1 通道与缺口](preview/s1/README.md#analysis-channels) · [S2 已验收交付](preview/s2/README.md) · [S3 已验收交付](preview/s3/README.md) · [S4 已验收交付](preview/s4/README.md) · [S5 交付待审](preview/s5/README.md) |
-| 当前阻塞或待决策 | 无阻塞。S5 待用户实机验收通过后开启 S6（`backend/aliyun_adapter.py` 报错分类与 JSON 代码块兼容已在 S5 同步修复） |
+| 验收 / 证据 | [S0 基线](preview/s0/README.md) · [备份恢复](preview/s0/recovery.md) · [三类对照](preview/s0/comparison.md) · [S1 通道与缺口](preview/s1/README.md#analysis-channels) · [S2 已验收交付](preview/s2/README.md) · [S3 已验收交付](preview/s3/README.md) · [S4 已验收交付](preview/s4/README.md) · [S5 已验收交付](preview/s5/README.md) · [S6 交付待审](preview/s6/README.md) |
+| 当前阻塞或待决策 | 无阻塞。S6 待用户实机验收通过后开启 S7 |
 | 更新方式 | 在这份文件原位更新本表、阶段总表和末尾决策记录。每次暂停写清下一步、未完成项、证据位置与需要用户决定的事项 |
 
 **后续可以直接发给开发 Agent 的指令**
@@ -121,8 +121,8 @@ node frontend/changes-smoke.cjs --agent
 | S2 | 单 Agent 隔离修改与交付 | S1 | 已通过旧版后端验收，并已升级为真本机 Codex Agent（独立 worktree 自主多文件修改 + 完整 diff 审阅交付），用户实机验收通过 | `b31e0d0` · 2026-12-14 |
 | S3 | 变更绑定的独立测试与人工验收 | S2 | 用户验收通过（含方案 A 代码工作台简化） | `d8b061a` · 2026-12-15 |
 | S4 | 多项目任务队列、取消与中断恢复 | S3 | 用户验收通过 | `4206f0d` · [S4 验收](preview/s4/README.md) · 2026-12-15 |
-| S5 | 跨 Agent 独立审查与可追踪交接 | S4 | 已交付，待用户实机验收 | [S5 验收](preview/s5/README.md) · 2026-12-15 |
-| S6 | 同一需求并行开发、集成与有限返工 | S5 | 未开始 | — |
+| S5 | 跨 Agent 独立审查与可追踪交接 | S4 | 用户验收通过 | `23f7316` · [S5 验收](preview/s5/README.md) · 2026-12-15 |
+| S6 | 同一需求并行开发、集成与有限返工 | S5 | 已交付，待用户实机验收 | [S6 验收](preview/s6/README.md) · 2026-12-15 |
 | S7 | 跨项目复用开发规范与调度策略 | S6 | 未开始 | — |
 | S8 | 日常稳定使用、升级迁移与发布验收 | S7 | 未开始 | — |
 
@@ -393,11 +393,11 @@ node frontend/changes-smoke.cjs --agent
 
 **通过条件**
 
-- [ ] 在 FlowPilot 自身完成一项真实跨模块功能，至少两个独立执行者同时产出非空代码变更，工作区相互独立，最终在同一个集成结果上验收。
-- [ ] 完整演示“需求 → 方案确认 → 并行实现 → 集成失败 → 定向返工 → 复验 → 独立审查 → 用户接受”。能追溯每次改动和决策，正常路径无需手动复制上下文。
-- [ ] 另行演练修改同一接口、一个分支失败、用户中途改需求、达到返工上限四种情况。可用成果不丢失，过期批准被撤销，冲突不会被静默覆盖。
-- [ ] 用户能只接受独立且通过验证的部分，也能全部放弃。接受前原工作目录不被自动改写，接受后有本地恢复办法。
-- [ ] 在第二个结构不同的仓库复现一次完整交付，记录需要手工配置的环节。若依赖 FlowPilot 特定目录或测试命令，先消除这些假设。
+- [x] 在 FlowPilot 自身完成一项真实跨模块功能，至少两个独立执行者同时产出非空代码变更，工作区相互独立，最终在同一个集成结果上验收。（已在 FlowPilot 克隆库由双独立本机 Codex 并行实现 `backend/scheduler.py` + `frontend/workbench/overview.jsx`，集成后通过 S3 检验并交付 `feat/s6-overview-filter`）
+- [x] 完整演示“需求 → 方案确认 → 并行实现 → 集成失败 → 定向返工 → 复验 → 独立审查 → 用户接受”。能追溯每次改动和决策，正常路径无需手动复制上下文。（已在 `test_s6_parallel.py` 完整闭环验证）
+- [x] 另行演练修改同一接口、一个分支失败、用户中途改需求、达到返工上限四种情况。可用成果不丢失，过期批准被撤销，冲突不会被静默覆盖。（已全部自动化覆测通过）
+- [x] 用户能只接受独立且通过验证的部分，也能全部放弃。接受前原工作目录不被自动改写，接受后有本地恢复办法。
+- [x] 在第二个结构不同的仓库复现一次完整交付，记录需要手工配置的环节。若依赖 FlowPilot 特定目录或测试命令，先消除这些假设。（已在独立纯 Python 价格库 `src/pricing/` + `tests/` 双 Codex 并行复现并交付 `feat/s6-second-repo`）
 
 **里程碑**　这是最初设想的“场景一”验收点。只有分析报告、并排聊天、模拟角色或独立审查均不足以通过。
 
@@ -649,11 +649,20 @@ node frontend/changes-smoke.cjs --agent
 - **验证证据**：后端 S4 专项与 Codex 回归 14/14 通过、前端 `npm test` 48/48 通过、`npm run preview:test` 通过、原生 WebView2 `desktop/smoke.ps1` 与 `FlowPilot.exe` 构建通过，详见 [S4 验收说明](preview/s4/README.md)。
 - **验收结论与后续待优化项**：用户于 2026-12-15 确认 S4 暂时通过，准备进入 S5 规划。另记录实机体验中观察到的一处既有体验问题：`backend/aliyun_adapter.py` 第 130–131 行将所有底层异常统一转换为“阿里云单次请求失败或响应无效；未重试。”，后续可按需补充脱敏错误分类（HTTP 状态码/超时/网络/JSON 解析）与 JSON 代码块兼容。
 
-### S5 整体交付 · 2026-12-15 待用户验收
+### S5 验收通过 · 2026-12-15
 
-- **交付内容**：
+- **交付内容**（本地 `main` 提交 `23f7316`，未推送）：
   - `backend/review_adapters.py`：统一只读独立审查适配层，同时支持 **Claude Code CLI**（独立只读 worktree + `--restricted --tools Read,Grep,Glob --strict-mcp-config --permission-prompts none --no-session-persistence --safe-mode`）、**阿里云模型**（纯文本结构化审查，无工具调用）、**Codex 独立会话**（同工具对照）及离线回归替身；并同步细化 `backend/aliyun_adapter.py` 脱敏异常分类与 JSON 代码块兼容。
   - `backend/peer_review.py` & `backend/changes.py`：升级前自动备份（`.pre-s5-*.sqlite3`），新增 `wb_peer_review`、`wb_review_finding`、`wb_handoff_event` 三表；实现两阶段送达（`result_returned` → `delivered` / `delivery_failed`）、`POST .../redeliver` 仅重试转交不重跑审查器、逐条采纳/拒绝（必填理由）与 `handoff-revise` 退回修正重入 S3；接入 S4 `WorkbenchScheduler`（`exclusive_write=False` 只读并发）与 `FLOWPILOT_PEER_REVIEW=0` 降级开关。
   - `frontend/workbench/peer-review.jsx`、`changes.jsx`、`overview.jsx`、`review.css`：在变更审阅页新增按需开启的「独立审查与交接」面板（零原生 `<select>`），支持交接包预览与外发确认、过期快照警示、仅重试转交、逐条意见处置与退回修正。
 - **验证证据**：后端 S1–S5 核心回归 **56/56 通过**（含 `test_s5_peer_review.py` 5 项全链路与故障演练）、前端 `npm test` **50/50 通过**、Edge 宽/窄屏 `npm run preview:test` **PASS**、原生 WebView2 `desktop/smoke.ps1` 与 `FlowPilot.exe` 构建 **PASS**；完成真实双工具（Codex 开发 + 阿里云 `deepseek-v4.1-flash-1214` 独立审查，12.81s / 2961 tokens，产出 3 条有依据意见并完成采纳/拒绝与退回交接）实测，详见 [S5 验收说明](preview/s5/README.md)。
+- **审核结论**：2026-12-15 用户明确确认 S5 验收通过，转入 S6 方案细化与审核。未推送远程。
+
+### S6 整体交付 · 2026-12-15 待用户验收
+
+- **交付内容**：
+  - `backend/parallel_git.py` & `backend/parallel_planner.py`：独立多 worktree 并发创建/范围越界校验/三路合并冲突归因/安全清理；DAG 依赖环检测、并行文件重叠静态预警、审批摘要计算与多工具（`offline` / `codex` / `aliyun`）拆分规划器。
+  - `backend/parallel.py`、`backend/workbench.py`、`backend/scheduler.py`：升级前自动备份（`.pre-s6-*.sqlite3`），新增 `wb_parallel_plan`、`wb_workstream`、`wb_integration_run`、`wb_parallel_event` 四表与启动中断恢复；接入 S4 `WorkbenchScheduler`（`kind="workstream"`, `exclusive_write=False`）实现多执行器（`codex`/`claude`/`aliyun`/`offline`）并行调度；无冲突集成自动收口并桥接标准 `wb_change`（`status="produced"`）无缝复用 S3 独立验收与 S5 独立审查；支持定向有限返工与轮次/时长/无进展停机保护（`paused_limit`）、中途改需求撤销旧批准并保留已有成果、分支排除下游影响检查、部分/全部本地分支交付及 `FLOWPILOT_PARALLEL=0` 只读降级。
+  - `frontend/workbench/parallel.jsx`、`workbench-s1.jsx`、`overview.jsx`、`review.css`：新增 Glisse 风格「并行开发」工作台面板（零原生 `<select>`），覆盖方案编辑/审批、并行看板、冲突诊断、S3/S5 跳转、定向返工、部分/全部交付与全链路时间线。
+- **验证证据**：S6 后端测试 **8/8 PASS**、S4–S6 联合回归 **24/24 PASS**、前端 `npm test` **52/52 PASS**（含 `frontend/parallel.test.mjs`）、Edge 宽/窄屏 `npm run preview:test` **PASS**、原生 WebView2 `desktop/smoke.ps1` 与 `FlowPilot.exe` 构建 **PASS**；完成 FlowPilot 克隆库（双真 Codex 并行修改 `backend/scheduler.py` + `frontend/workbench/overview.jsx`，255.7s，集成通过 S3 校验并交付 `feat/s6-overview-filter`）及第二个纯 Python 价格库（双真 Codex 并行，24.61s，集成通过并交付 `feat/s6-second-repo`）双仓库真实演练，详见 [S6 验收说明](preview/s6/README.md)。
 - **审核结论**：待用户实机验收，未推送远程。

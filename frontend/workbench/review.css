@@ -48,6 +48,46 @@
 }
 .fp-review-item details,
 .fp-review-history {
+  margin-top: 10px;
+}
+
+.fp-parallel {
+  padding: 16px;
+  color: var(--navy, #152443);
+}
+
+.fp-ws-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 16px;
+}
+
+.fp-ws-card {
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(113, 138, 184, 0.2);
+  border-radius: 8px;
+  padding: 16px;
+}
+
+.fp-conflict-box {
+  background: rgba(239, 68, 68, 0.08);
+  border: 1px solid rgba(239, 68, 68, 0.3);
+  border-radius: 8px;
+  padding: 16px;
+}
+
+.fp-limit-banner {
+  background: rgba(245, 158, 11, 0.1);
+  border: 1px solid rgba(245, 158, 11, 0.3);
+  border-radius: 8px;
+  padding: 12px;
+}
+
+@media (max-width: 640px) {
+  .fp-ws-grid {
+    grid-template-columns: 1fr;
+  }
+}
   margin-top: 8px;
 }
 .fp-review-item pre,

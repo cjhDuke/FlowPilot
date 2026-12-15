@@ -6,6 +6,7 @@ import { createControls } from '/controls.js'
 import { Changes } from './changes.jsx'
 import { Checklist } from './checklist.jsx'
 import { Overview } from './overview.jsx'
+import { Parallel } from './parallel.jsx'
 
 const glass = createGlisse(React, runtime, dom)
 const { Glass, Button, SegmentedControl } = glass
@@ -551,6 +552,7 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
               { value: 'analyze', label: '先问问题' },
               { value: 'changes', label: '直接改代码' },
               { value: 'overview', label: '任务总览' },
+              { value: 'parallel', label: '并行开发' },
             ]}
             value={mode}
             onValueChange={(value) => {
@@ -797,6 +799,18 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
               >预览问题</Button>
             </div>
           </>
+        ) : mode === 'parallel' ? (
+          selected ? (
+            <Parallel
+              token={token}
+              call={call}
+              repo={selected}
+              onOpenChange={(cid) => { setOpenChangeId(cid); setMode('changes') }}
+              onSwitchSingle={(draft) => { setPrefill(draft); setMode('changes') }}
+            />
+          ) : (
+            <p className="empty-hint">请先绑定一个本地 Git 仓库以开始并行开发。</p>
+          )
         ) : (
           selected ? (
             <Changes
@@ -812,7 +826,19 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
               onOpenSettings={openModelSettings}
               embeddedCard
             />
+          ) : mode === 'parallel' ? (
+          selected ? (
+            <Parallel
+              token={token}
+              call={call}
+              repo={selected}
+              onOpenChange={(cid) => { setOpenChangeId(cid); setMode('changes') }}
+              onSwitchSingle={(draft) => { setPrefill(draft); setMode('changes') }}
+            />
           ) : (
+            <p className="empty-hint">请先绑定一个本地 Git 仓库以开始并行开发。</p>
+          )
+        ) : (
             <p className="empty-hint">请先绑定一个本地 Git 仓库以开始隔离改代码。</p>
           )
         )}

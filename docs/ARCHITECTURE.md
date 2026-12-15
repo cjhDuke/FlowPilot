@@ -96,7 +96,8 @@ FlowPilot 采用 **本地优先（Local-First）、单机一体化** 架构，�
 | 模块文件 | 核心职责 |
 | :--- | :--- |
 | `main.py` | FastAPI 应用工厂 (`create_app` / `app_factory`)、SQLite 持久化、并发步骤执行器 (`execute_steps`)、运行租约防重入、内置 4 套回放示例与静态前端托管。 |
-| `scheduler.py` | 多项目持久化任务队列（`wb_queue`、`wb_scheduler_config`）、全局并发上限控制（1–4）、同仓库写独占锁、四态取消与 Windows 进程树终止、启动中断恢复及脱敏交接摘要。 |
+| `scheduler.py` | 多项目持久化任务队列（`wb_queue`、`wb_scheduler_config`）、全局并发上限控制（1–4）、同仓库写独占锁、四态取消与 Windows 进程树终止、启动中断恢复及脱敏交接摘要（支持 `analyze` / `change` / `check` / `peer_review` / `workstream`）。 |
+| `parallel_git.py` / `parallel_planner.py` / `parallel.py` | S6 同一需求并行开发：DAG 方案拆分与范围重叠预警、独立多 worktree 并发写与范围越界拦截、三路合并独立集成与冲突归因、桥接 `wb_change` 复用 S3/S5 验收审查、有限返工停机保护（轮次/时长/无进展）及部分/全部本地分支交付。 |
 | `engine.py` | 工作流契约模型 (`Contract` / `Workflow`)、DAG 拓扑编译与校验 (`compile_graph`)、12 项工具目录 (`tool_catalog`) 与节点执行分发 (`evaluate`)。 |
 | `agents.py` | 多角色评审 Agent（需求识别 `identify`、风险评估 `risk`、验收标准 `acceptance`、综合评审 `review`），采用结构化交接对象通信，不共享自由聊天历史。 |
 | `planner.py` | 任务意图解析与工作流草稿生成，输出严格受 Pydantic 校验，生成草稿绝不自动执行。 |
