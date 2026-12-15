@@ -41,6 +41,7 @@ MAX_COMMITS = 100
 MAX_FILES = 100
 MAX_REVIEWS = 100
 MAX_COMMENTS = 200
+MAX_LIST_CHECKS = 20
 FAILED_CHECKS = {"failure", "timed_out", "cancelled", "action_required",
                  "startup_failure", "stale"}
 SUCCESS_CHECKS = {"success", "neutral", "skipped"}
@@ -1001,6 +1002,7 @@ def _normalize_checks(run_data, status_data):
             "started_at": raw.get("started_at") or "",
             "completed_at": raw.get("completed_at") or "",
             "app": str(app.get("name") or app.get("slug") or ""),
+            "state": _check_run_state(raw),
         })
     statuses = []
     for raw in status_data.get("statuses") or []:
@@ -1008,38 +1010,115 @@ def _normalize_checks(run_data, status_data):
             continue
         statuses.append({
             "context": str(raw.get("context") or ""),
-            "state": str(raw.get("state") or ""),
             "description": str(raw.get("description") or ""),
             "target_url": str(raw.get("target_url") or ""),
             "creator": str((raw.get("creator") or {}).get("login") or "")
             if isinstance(raw.get("creator"), dict) else "",
+            "state": _status_state(raw.get("state")),
         })
     combined = str(status_data.get("state") or "")
-    if runs:
-        conclusions = {run["conclusion"] for run in runs if run["conclusion"]}
-        if conclusions & FAILED_CHECKS:
-            state = "failure"
-        elif any(run["status"] != "completed" for run in runs):
-            state = "pending"
-        elif conclusions and conclusions <= SUCCESS_CHECKS:
-            state = "success"
-        else:
-            state = "unknown"
-    elif combined in {"success", "failure", "error", "pending"}:
-        state = "failure" if combined == "error" else combined
-    elif statuses:
-        state = "pending"
-    else:
-        state = "none"
+    states = [run["state"] for run in runs] + [item["state"] for item in statuses]
+    state = _aggregate_check_state(states, combined)
     return {
         "state": state,
         "combined_state": combined,
+        "summary": _check_summary(states),
         "runs": runs,
         "statuses": statuses,
     }
 
 
-def list_pulls(conn, repo=None, state="open", page=1, per_page=50):
+def _check_run_state(run):
+    raw = run if isinstance(run, dict) else {}
+    status = str(raw.get("status") or "").strip().lower()
+    conclusion = str(raw.get("conclusion") or "").strip().lower()
+    if status and status != "completed":
+        return "pending"
+    if conclusion in FAILED_CHECKS:
+        return "failure"
+    if conclusion in SUCCESS_CHECKS:
+        return conclusion
+    return "unknown"
+
+
+def _status_state(state):
+    value = str(state or "").strip().lower()
+    if value == "success":
+        return "success"
+    if value in {"failure", "error"}:
+        return "failure"
+    if value == "pending":
+        return "pending"
+    return "unknown"
+
+
+def _check_summary(states):
+    summary = {
+        "total": len(states), "success": 0, "failure": 0,
+        "pending": 0, "skipped": 0, "neutral": 0, "unknown": 0,
+    }
+    for state in states:
+        key = state if state in summary and state != "total" else "unknown"
+        summary[key] += 1
+    return summary
+
+
+def _aggregate_check_state(states, combined=""):
+    if states:
+        if "failure" in states:
+            return "failure"
+        if "pending" in states:
+            return "pending"
+        if "unknown" in states:
+            return "unknown"
+        if all(state in SUCCESS_CHECKS for state in states):
+            return "success"
+        return "unknown"
+    value = str(combined or "").strip().lower()
+    if value in {"success", "failure", "error", "pending"}:
+        return "failure" if value == "error" else value
+    return "none"
+
+
+def _fetch_checks(client, token, pull, info):
+    head = pull.get("head") if isinstance(pull.get("head"), dict) else {}
+    head_sha = str(head.get("sha") or "")
+    if not head_sha:
+        return _normalize_checks({}, {}), []
+    check_repo = _full_name_info(head.get("repo")) or info
+    commit_path = f"{_repo_path(check_repo)}/commits/{quote(head_sha, safe='')}"
+    jobs = [
+        ("runs", lambda: _optional_json(
+            client, "GET", f"{commit_path}/check-runs", token,
+            params={"per_page": 100}, default={"check_runs": []})),
+        ("status", lambda: _optional_json(
+            client, "GET", f"{commit_path}/status", token,
+            default={"state": "", "statuses": []})),
+    ]
+    results = {}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = {pool.submit(call): key for key, call in jobs}
+        for future, key in futures.items():
+            results[key] = future.result()
+    warnings = []
+    for _, warning in results.values():
+        if warning and warning not in warnings:
+            warnings.append(warning)
+    checks = _normalize_checks(results["runs"][0], results["status"][0])
+    return checks, warnings
+
+
+def _checks_brief(checks, warnings=None):
+    state = checks.get("state") or "unknown"
+    if warnings and state == "none":
+        state = "unknown"
+    return {
+        "state": state,
+        "summary": checks.get("summary") or _check_summary([]),
+    }
+
+
+def list_pulls(conn, repo=None, state="open", page=1, per_page=50, include_checks=False):
     if state not in {"open", "closed", "all"}:
         raise GitHubError("Pull Request 状态筛选不合法。", 422, "invalid_state")
     page = max(1, min(int(page), MAX_PAGES))
@@ -1055,13 +1134,40 @@ def list_pulls(conn, repo=None, state="open", page=1, per_page=50):
                 "sort": "updated", "direction": "desc",
             },
         )
-    items = raw if isinstance(raw, list) else []
+        pulls = [_normalize_pull(item) for item in raw if isinstance(item, dict)] \
+            if isinstance(raw, list) else []
+        if include_checks and token:
+            targets = [
+                pull for pull in pulls
+                if pull["state"] == "open" and not pull["merged"]
+                and pull["head"].get("sha")
+            ][:MAX_LIST_CHECKS]
+            summaries = {}
+            if targets:
+                with ThreadPoolExecutor(max_workers=min(6, len(targets))) as pool:
+                    futures = {
+                        pool.submit(_fetch_checks, client, token, pull, info): pull["number"]
+                        for pull in targets
+                    }
+                    for future, number in futures.items():
+                        try:
+                            checks, warnings = future.result()
+                            summaries[number] = _checks_brief(checks, warnings)
+                        except GitHubError:
+                            summaries[number] = {
+                                "state": "unknown",
+                                "summary": _check_summary([]),
+                                "error": "CI 状态暂时不可用。",
+                            }
+                for pull in pulls:
+                    if pull["number"] in summaries:
+                        pull["checks"] = summaries[pull["number"]]
     return {
         "repository": info,
         "state": state,
         "page": page,
         "per_page": per_page,
-        "pulls": [_normalize_pull(item) for item in items if isinstance(item, dict)],
+        "pulls": pulls,
     }
 
 
@@ -1140,6 +1246,33 @@ def get_pull(conn, number, repo=None):
         "files_truncated": len(files) >= MAX_FILES,
         "reviews": reviews,
         "comments": comments,
+        "checks": checks,
+        "warnings": warnings,
+    }
+
+
+def get_pull_checks(conn, number, repo=None):
+    if not isinstance(number, int) or number < 1:
+        raise GitHubError("Pull Request 编号不合法。", 422, "invalid_number")
+    token = _read_connection(conn)
+    workspace = _workspace(repo, require_upstream=True)
+    info = workspace["base"]
+    path = f"{_repo_path(info)}/pulls/{number}"
+    with _make_client(token) as client:
+        raw = _request_json(client, "GET", path, token)
+        pull = _normalize_pull(raw)
+        checks, warnings = _fetch_checks(client, token, pull, info)
+    return {
+        "repository": info,
+        "number": pull["number"],
+        "pull": {
+            "number": pull["number"],
+            "state": pull["state"],
+            "draft": pull["draft"],
+            "merged": pull["merged"],
+            "head": pull["head"],
+            "html_url": pull["html_url"],
+        },
         "checks": checks,
         "warnings": warnings,
     }
@@ -1519,16 +1652,23 @@ def register(app, connect):
         state: Literal["open", "closed", "all"] = "open",
         page: int = Query(1, ge=1, le=MAX_PAGES),
         per_page: int = Query(50, ge=1, le=100),
+        include_checks: bool = Query(False),
     ):
         with connect() as conn:
             return _guard(lambda: list_pulls(
                 conn, repo=repo, state=state, page=page, per_page=per_page,
+                include_checks=include_checks,
             ))
 
     @router.get("/pulls/{number}")
     def api_pull(number: int, repo: str = Query("", max_length=4096)):
         with connect() as conn:
             return _guard(lambda: get_pull(conn, number, repo=repo))
+
+    @router.get("/pulls/{number}/checks")
+    def api_pull_checks(number: int, repo: str = Query("", max_length=4096)):
+        with connect() as conn:
+            return _guard(lambda: get_pull_checks(conn, number, repo=repo))
 
     @router.post("/pulls", status_code=201)
     def api_create_pull(body: PullCreate):

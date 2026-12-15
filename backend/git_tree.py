@@ -2697,7 +2697,7 @@ def _sync_branch_locked(base, branch="", remote="origin", direction="both"):
     remote_name = _remote_name(base, remote)
     name, local_before = _branch_tip(base, branch)
     if direction not in {"remote-to-local", "local-to-remote", "both"}:
-        raise GitError("同步方向不合法。")
+        raise GitError("同步方式不合法。")
     upstream = _text(_run(
         base, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", f"{name}@{{upstream}}"],
         check=False,
@@ -2804,7 +2804,7 @@ def _sync_branch_locked(base, branch="", remote="origin", direction="both"):
         elif remote_state == "behind":
             raise GitError(
                 f"远端 {remote_name}/{remote_branch} 有本地尚未包含的新提交，"
-                "未执行推送。请选择双向同步或先从远端同步。",
+                "未执行推送。请选择自动同步或先拉取远端更新。",
             )
         elif remote_state == "diverged":
             raise GitError(
