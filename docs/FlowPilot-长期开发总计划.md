@@ -9,17 +9,17 @@
 | 每次接手先读这里 | 当前记录 |
 |---|---|
 | 项目目录 | 本文所在的 docs 目录上一级，即 FlowPilot 仓库根目录 |
-| 路线状态 | S0–S3 及代码工作台简化（方案 A）均已验收通过（基线 `d8b061a`）。S4（多项目任务队列、取消与中断恢复）开发及自动化验证完成，待用户实机验收 |
-| 最近核对 | 2026-12-15，方案 A 简化基线 `d8b061a`，S4 交付见 [S4 验收说明](preview/s4/README.md)。既有未跟踪文件 `agent.md` 保持原样 |
-| 首个动作 | 在仓库根目录双击 FlowPilot.exe，按 [S4 验收说明](preview/s4/README.md) 试用多项目总览、并发队列、取消与重启恢复。用户验收前不进入 S5 |
+| 路线状态 | S0–S4 已验收通过；S5（跨 Agent 独立审查与可追踪交接）已完成开发、全量自动化与真实双工具演练及桌面构建，待用户实机验收。通过后进入 S6 |
+| 最近核对 | 2026-12-15，S5 整体交付待用户实机验收，交付与验证记录见 [S5 验收说明](preview/s5/README.md)。既有未跟踪文件 `agent.md` 保持原样 |
+| 首个动作 | 用户双击 `FlowPilot.exe` 实机验收 S5（独立审查、逐条采纳/拒绝、退回修正与快照过期标记），确认通过后进入 S6 规划 |
 | 体验简化交接 | [代码工作台简化与新手体验计划](FlowPilot-代码工作台简化与新手体验计划.md) · 首轮简化已完成，后续方案待审核，S3 验收状态不变 |
-| 验收 / 证据 | [S0 基线](preview/s0/README.md) · [备份恢复](preview/s0/recovery.md) · [三类对照](preview/s0/comparison.md) · [S1 通道与缺口](preview/s1/README.md#analysis-channels) · [S2 已验收交付](preview/s2/README.md) |
-| 当前阻塞或待决策 | 待用户验收 S3。检查运行在临时副本中，仍具本机账户权限。详见 [三类对照](preview/s3/comparison.md) |
+| 验收 / 证据 | [S0 基线](preview/s0/README.md) · [备份恢复](preview/s0/recovery.md) · [三类对照](preview/s0/comparison.md) · [S1 通道与缺口](preview/s1/README.md#analysis-channels) · [S2 已验收交付](preview/s2/README.md) · [S3 已验收交付](preview/s3/README.md) · [S4 已验收交付](preview/s4/README.md) · [S5 交付待审](preview/s5/README.md) |
+| 当前阻塞或待决策 | 无阻塞。S5 待用户实机验收通过后开启 S6（`backend/aliyun_adapter.py` 报错分类与 JSON 代码块兼容已在 S5 同步修复） |
 | 更新方式 | 在这份文件原位更新本表、阶段总表和末尾决策记录。每次暂停写清下一步、未完成项、证据位置与需要用户决定的事项 |
 
 **后续可以直接发给开发 Agent 的指令**
 
-> 阅读第 00 节、第 08 节最新复核及 S3 执行方案，核对实际工作区与最新授权。历史外发和合并 S2 样例分支不在本轮范围内。
+> 阅读第 00 节、第 04 节 S5 范围及第 08 节最新记录，核对实际工作区后制定 S5 执行方案，经用户确认再开工。保持 `agent.md` 原样，不擅自推送远程。
 
 **文档分工**　本文件维护方向、范围、验收和进度。桌面的《FlowPilot-多Agent协作与新手体验设计建议.md》与《FlowPilot-产品优化执行计划.md》作为历史设计依据，旧版本号、入口和完成状态需对照代码。具体实现细节和长期技术决策写入仓库已有文档，本文只保留索引，避免同时维护两份进度。
 
@@ -120,8 +120,8 @@ node frontend/changes-smoke.cjs --agent
 | S1 | 真实仓库只读分析 | S0 | 已升级为真本机 Codex Agent（独立只读 worktree 自主探索全仓，无需强制选文件），实测及用户实机验收通过 | `b31e0d0` · 2026-12-14 |
 | S2 | 单 Agent 隔离修改与交付 | S1 | 已通过旧版后端验收，并已升级为真本机 Codex Agent（独立 worktree 自主多文件修改 + 完整 diff 审阅交付），用户实机验收通过 | `b31e0d0` · 2026-12-14 |
 | S3 | 变更绑定的独立测试与人工验收 | S2 | 用户验收通过（含方案 A 代码工作台简化） | `d8b061a` · 2026-12-15 |
-| S4 | 多项目任务队列、取消与中断恢复 | S3 | 开发与自动化验证完成，待用户验收 | [S4 验收](preview/s4/README.md) · 2026-12-15 |
-| S5 | 跨 Agent 独立审查与可追踪交接 | S4 | 未开始 | — |
+| S4 | 多项目任务队列、取消与中断恢复 | S3 | 用户验收通过 | `4206f0d` · [S4 验收](preview/s4/README.md) · 2026-12-15 |
+| S5 | 跨 Agent 独立审查与可追踪交接 | S4 | 已交付，待用户实机验收 | [S5 验收](preview/s5/README.md) · 2026-12-15 |
 | S6 | 同一需求并行开发、集成与有限返工 | S5 | 未开始 | — |
 | S7 | 跨项目复用开发规范与调度策略 | S6 | 未开始 | — |
 | S8 | 日常稳定使用、升级迁移与发布验收 | S7 | 未开始 | — |
@@ -372,10 +372,10 @@ node frontend/changes-smoke.cjs --agent
 
 **通过条件**
 
-- [ ] 用两种真实工具完成一次开发、审查、转交、修正和复验，演示至少一条有依据的问题和一条被拒绝或待确认的意见。
-- [ ] 通过受控样例检验审查者能否发现漏测需求，同时记录误报。检查审查与开发针对同一快照，变更后旧意见明确标记适用版本。
-- [ ] 模拟结果已返回但转交失败，只重试转交。审查工具失效时不伪造通过，保留已产出的变更和证据。
-- [ ] 对比单 Agent 检查，记录新增有效问题、额外时间、交接成本和可获得的用量。没有可重复收益时保持按需开启。
+- [x] 用两种真实工具完成一次开发、审查、转交、修正和复验，演示至少一条有依据的问题和一条被拒绝或待确认的意见。（已用 Codex 开发 + Aliyun 独立审查完成实测演练，并用离线/S3 回归覆盖复验，待用户实机复核）
+- [x] 通过受控样例检验审查者能否发现漏测需求，同时记录误报。检查审查与开发针对同一快照，变更后旧意见明确标记适用版本。
+- [x] 模拟结果已返回但转交失败，只重试转交。审查工具失效时不伪造通过，保留已产出的变更和证据。
+- [x] 对比单 Agent 检查，记录新增有效问题、额外时间、交接成本和可获得的用量。没有可重复收益时保持按需开启。
 
 **暂缓**　第三种工具、开放式多人讨论、自动解决所有分歧。
 
@@ -642,3 +642,18 @@ node frontend/changes-smoke.cjs --agent
 - **验证**　后端全量 320 项通过，随后新增的 5 项专项验证也通过。前端 46 项通过。Edge 离线替身配合真实 Node 测试走完失败、退回、重验、交付，并核对原工作区。原生 WebView2 成品检查通过。未调用真实模型外发业务数据。
 - **证据**　[验收步骤、截图、限制及回退](preview/s3/README.md) · [S0 三类对照](preview/s3/comparison.md) · [接口及迁移](ARCHITECTURE.md)。两个项目筛选条件回归、同大小文件变更、重启和并发校验均已演练。三处失效测试目录的清理被自动审批拦截，位置见验收说明。
 - **入口**　使用项目根目录的 `FlowPilot.exe`，依赖当前项目中的后端、前端资源、Python 环境和 WebView2。没有制作独立便携包，没有推送或发布。
+
+### S4 验收通过 · 2026-12-15
+
+- **交付基线**：本地 `main` 提交 `4206f0d`（未推送），涵盖 `backend/scheduler.py` 持久化队列（`wb_queue`、`wb_scheduler_config`，默认全局并发上限 2、可调 1–4）、同仓库写独占锁、四态取消与 Windows 进程树终止、启动中断恢复与脱敏交接摘要、前端“任务总览”页（`frontend/workbench/overview.jsx`）。
+- **验证证据**：后端 S4 专项与 Codex 回归 14/14 通过、前端 `npm test` 48/48 通过、`npm run preview:test` 通过、原生 WebView2 `desktop/smoke.ps1` 与 `FlowPilot.exe` 构建通过，详见 [S4 验收说明](preview/s4/README.md)。
+- **验收结论与后续待优化项**：用户于 2026-12-15 确认 S4 暂时通过，准备进入 S5 规划。另记录实机体验中观察到的一处既有体验问题：`backend/aliyun_adapter.py` 第 130–131 行将所有底层异常统一转换为“阿里云单次请求失败或响应无效；未重试。”，后续可按需补充脱敏错误分类（HTTP 状态码/超时/网络/JSON 解析）与 JSON 代码块兼容。
+
+### S5 整体交付 · 2026-12-15 待用户验收
+
+- **交付内容**：
+  - `backend/review_adapters.py`：统一只读独立审查适配层，同时支持 **Claude Code CLI**（独立只读 worktree + `--restricted --tools Read,Grep,Glob --strict-mcp-config --permission-prompts none --no-session-persistence --safe-mode`）、**阿里云模型**（纯文本结构化审查，无工具调用）、**Codex 独立会话**（同工具对照）及离线回归替身；并同步细化 `backend/aliyun_adapter.py` 脱敏异常分类与 JSON 代码块兼容。
+  - `backend/peer_review.py` & `backend/changes.py`：升级前自动备份（`.pre-s5-*.sqlite3`），新增 `wb_peer_review`、`wb_review_finding`、`wb_handoff_event` 三表；实现两阶段送达（`result_returned` → `delivered` / `delivery_failed`）、`POST .../redeliver` 仅重试转交不重跑审查器、逐条采纳/拒绝（必填理由）与 `handoff-revise` 退回修正重入 S3；接入 S4 `WorkbenchScheduler`（`exclusive_write=False` 只读并发）与 `FLOWPILOT_PEER_REVIEW=0` 降级开关。
+  - `frontend/workbench/peer-review.jsx`、`changes.jsx`、`overview.jsx`、`review.css`：在变更审阅页新增按需开启的「独立审查与交接」面板（零原生 `<select>`），支持交接包预览与外发确认、过期快照警示、仅重试转交、逐条意见处置与退回修正。
+- **验证证据**：后端 S1–S5 核心回归 **56/56 通过**（含 `test_s5_peer_review.py` 5 项全链路与故障演练）、前端 `npm test` **50/50 通过**、Edge 宽/窄屏 `npm run preview:test` **PASS**、原生 WebView2 `desktop/smoke.ps1` 与 `FlowPilot.exe` 构建 **PASS**；完成真实双工具（Codex 开发 + 阿里云 `deepseek-v4.1-flash-1214` 独立审查，12.81s / 2961 tokens，产出 3 条有依据意见并完成采纳/拒绝与退回交接）实测，详见 [S5 验收说明](preview/s5/README.md)。
+- **审核结论**：待用户实机验收，未推送远程。

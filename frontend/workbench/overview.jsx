@@ -17,7 +17,7 @@ const statusLabels = {
 }
 
 const kindLabels = {
-  read: '只读分析', modify: '副本修改', check: '自动检查', add: '新增', delete: '删除', rename: '重命名'
+  read: '只读分析', modify: '副本修改', check: '自动检查', add: '新增', delete: '删除', rename: '重命名', peer_review: '独立审查'
 }
 
 export function Overview({ token, call, onOpenProject, onOpenTask, onOpenChange }) {

@@ -116,5 +116,5 @@ def test_http_exception_is_sanitized_and_not_retried(db, monkeypatch):
     monkeypatch.setattr(adapter.httpx, "post", post)
     with pytest.raises(adapter.AliyunError) as exc:
         adapter.execute(db, adapter.probe(db)["fingerprint"], body())
-    assert str(exc.value) == "阿里云单次请求失败或响应无效；未重试。"
+    assert str(exc.value) == "阿里云网络连接失败，未重试。"
     assert len(calls) == 1

@@ -179,3 +179,31 @@
 .fp-check-compare span:last-child { margin-left:auto; font-weight:600; }
 .fp-review-item:has([data-status='failed']) .fp-check-compare span:last-child { color: #a73424; }
 .fp-review-item:has([data-status='passed']) .fp-check-compare span:last-child { color: #16634e; }
+
+/* Peer Review styles */
+.fp-peer-review {
+  margin-top: 20px;
+}
+.fp-finding {
+  transition: all 0.2s ease;
+}
+.fp-finding:hover {
+  border-color: #cbd5e1;
+}
+.fp-stale-banner {
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.fp-severity {
+  letter-spacing: 0.3px;
+}
+@media (max-width: 640px) {
+  .fp-peer-review .fp-review-head,
+  .fp-peer-review .fp-review-title,
+  .fp-peer-review .fp-review-actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}

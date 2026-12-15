@@ -18,6 +18,7 @@ import analysis_input
 import codex_adapter
 import codex_bridge
 import changes
+import peer_review
 import checks
 import check_snapshot
 import verification
@@ -437,12 +438,14 @@ def register(app, connect, database, lease, adapter=codex_adapter):
         app.state.run_workers.submit(worker, key, attempt, task["goal"], task["acceptance"], json.loads(task["files"]), prompt, files, selected, capabilities, task["root"], head)
         return {"id": attempt}
 
+    wb_scheduler = scheduler.WorkbenchScheduler(database, app.state.run_workers, lease=uuid4().hex)
+    app.state.workbench_scheduler = wb_scheduler
+
     changes.register(router, connect, database, lease, app.state.run_workers)
     checks.register(router, connect)
     check_snapshot.register(router, connect)
     verification.register(router, connect, database, lease, app.state.run_workers)
-    wb_scheduler = scheduler.WorkbenchScheduler(database, app.state.run_workers, lease=uuid4().hex)
-    app.state.workbench_scheduler = wb_scheduler
+    peer_review.register(router, connect, database, wb_scheduler, token)
 
     def check_s4_auth(request: Request):
         host = request.headers.get("host", "")

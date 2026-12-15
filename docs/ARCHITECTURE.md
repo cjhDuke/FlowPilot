@@ -12,6 +12,20 @@
 
 模拟详情通过 `/workbench/#18` 等示例入口访问，仅保留页面内存状态。真实工作台使用 SQLite 保存任务与仓库配置。
 
+### S5 跨 Agent 独立审查与可追踪交接
+
+`backend/review_adapters.py` 封装统一只读审查适配器（`claude` 本机受限只读 CLI、`aliyun` 纯文本结构化审查、`codex_independent` 同工具独立只读会话对照及离线测试替身），并同步细化了 `backend/aliyun_adapter.py` 的脱敏异常分类与 JSON 代码块兼容。
+
+`backend/peer_review.py` 实现持久化交接与状态机：首次升级自动生成 `<库名>.pre-s5-*.sqlite3` 备份后创建 `wb_peer_review`、`wb_review_finding`、`wb_handoff_event` 三表；接入 S4 `WorkbenchScheduler` 以 `exclusive_write=False` 只读并发执行；采用「结果返回持久化 → 转交送达」两阶段模型，支持 `POST /changes/{id}/peer-reviews/{review_id}/redeliver` 仅重试转交而不重跑审查器；按需开启（`FLOWPILOT_PEER_REVIEW=0` 可关闭新发起并保留历史只读）。前端 `frontend/workbench/peer-review.jsx` 嵌入变更审阅页，动态比对当前快照并标记旧意见过期，支持逐条采纳/拒绝（必填理由）与一键 `handoff-revise` 退回开发修正重入 S3。
+
+### S4 多项目任务队列、取消与中断恢复
+
+`backend/scheduler.py` 实现持久化调度队列（`wb_scheduler_config` 默认并发上限 2，范围 1–4；`wb_queue` 记录任务排队、运行、取消与中断恢复状态）及同仓库 `exclusive_write` 写锁。首次升级自动在原库旁创建 `<库名>.pre-s4-*.sqlite3` 备份。
+
+相对 `/api/workbench` 的核心接口：`GET /overview`、`PUT /scheduler/config`、`POST /tasks/{id}/cancel`、`POST /changes/{id}/checks/runs/{run_id}/cancel`、`POST /queue/{id}/cancel`、`POST /items/{kind}/{id}/resolve`、`GET /items/{kind}/{id}/handoff`。
+
+支持四态取消（`stopped_dispatch` / `cancelling` / `cancelled` / `cancel_uncertain`）、Windows 进程树终止、启动时按 PID 存活核对且绝不自动重跑写入任务，以及前端 `frontend/workbench/overview.jsx` “任务总览”页。
+
 ### S3.1 项目清单与候选快照
 
 沿用工作台的同源与会话令牌检查。下列路径均相对 `/api/workbench`。
@@ -82,6 +96,7 @@ FlowPilot 采用 **本地优先（Local-First）、单机一体化** 架构，�
 | 模块文件 | 核心职责 |
 | :--- | :--- |
 | `main.py` | FastAPI 应用工厂 (`create_app` / `app_factory`)、SQLite 持久化、并发步骤执行器 (`execute_steps`)、运行租约防重入、内置 4 套回放示例与静态前端托管。 |
+| `scheduler.py` | 多项目持久化任务队列（`wb_queue`、`wb_scheduler_config`）、全局并发上限控制（1–4）、同仓库写独占锁、四态取消与 Windows 进程树终止、启动中断恢复及脱敏交接摘要。 |
 | `engine.py` | 工作流契约模型 (`Contract` / `Workflow`)、DAG 拓扑编译与校验 (`compile_graph`)、12 项工具目录 (`tool_catalog`) 与节点执行分发 (`evaluate`)。 |
 | `agents.py` | 多角色评审 Agent（需求识别 `identify`、风险评估 `risk`、验收标准 `acceptance`、综合评审 `review`），采用结构化交接对象通信，不共享自由聊天历史。 |
 | `planner.py` | 任务意图解析与工作流草稿生成，输出严格受 Pydantic 校验，生成草稿绝不自动执行。 |

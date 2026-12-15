@@ -170,6 +170,58 @@ def recover(conn, database, lease):
             save(conn, t, status)
 
 
+def perform_revise(connect, key, decision: Revision, *, next_executor: str = "", review_id: str = ""):
+    import verification
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        old = load(conn, key)
+        prior = conn.execute("SELECT task,action,digest FROM wb_change_event WHERE request_id=?",
+                             (str(decision.request_id),)).fetchone()
+        if prior:
+            if tuple(prior) == (key, "revise", decision.digest):
+                return old
+            raise HTTPException(409, "请求编号已被使用。")
+        if (old["status"] != "produced" or old["digest"] != decision.digest
+                or digest(old) != decision.digest or root_for(conn, old["repository_id"]) != old["root"]):
+            raise HTTPException(409, "候选或任务状态已变化。")
+        verification.ensure_idle(conn, old["repository_id"])
+        executor = next_executor if next_executor in ("offline", "codex", "aliyun") else old.get("executor", "offline")
+        t = dict(old, feedback=decision.feedback.strip(), previous_candidate=old["candidate"],
+                 workspace_id=str(uuid4()), workspace="", candidate="", summary="", extras=[],
+                 verified=False, error="", attempt=old.get("attempt", 1) + 1, executor=executor)
+        if review_id:
+            t["source_review_id"] = review_id
+        for name in ("usage", "review", "previous", "action", "destination", "operation_id"):
+            t.pop(name, None)
+        try:
+            inspect_again(old)
+            verify_candidate(old)
+            if t["executor"] == "offline":
+                t["ops"] = change_files.validate(old["root"], old["head"],
+                    [op.model_dump(exclude_none=True) for op in decision.ops])
+            elif decision.ops:
+                raise ValueError("Agent 修正不能携带离线操作。")
+            elif t["executor"] == "codex":
+                t["agent"] = change_agent.prepare_codex(t)
+            else:
+                t["agent"] = change_agent.prepare(conn, t)
+        except (ValueError, OSError) as exc:
+            raise HTTPException(409, str(exc)) from None
+        conn.execute("INSERT INTO wb_candidate_history VALUES(?,?,?)",
+                     (key, old.get("attempt", 1), json.dumps(old)))
+        save(conn, t, "draft", "revise", decision)
+    try:
+        cleanup(old)
+    except (ValueError, OSError):
+        with connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = load(conn, key)
+            if current["digest"] == t["digest"]:
+                t["error"] = "旧工作区未清理，请核对：" + old["workspace"]
+                save(conn, t, "draft")
+    return t
+
+
 def register(router, connect, database, lease, workers):
     import verification
     enabled = os.environ.get("FLOWPILOT_CHANGES", "1") != "0"
@@ -346,52 +398,7 @@ def register(router, connect, database, lease, workers):
         require_enabled()
         if not decision.confirmed:
             raise HTTPException(409, "请先确认退回。")
-        with connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            old = load(conn, key)
-            prior = conn.execute("SELECT task,action,digest FROM wb_change_event WHERE request_id=?",
-                                 (str(decision.request_id),)).fetchone()
-            if prior:
-                if tuple(prior) == (key, "revise", decision.digest):
-                    return old
-                raise HTTPException(409, "请求编号已被使用。")
-            if (old["status"] != "produced" or old["digest"] != decision.digest
-                    or digest(old) != decision.digest or root_for(conn, old["repository_id"]) != old["root"]):
-                raise HTTPException(409, "候选或任务状态已变化。")
-            verification.ensure_idle(conn, old["repository_id"])
-            t = dict(old, feedback=decision.feedback.strip(), previous_candidate=old["candidate"],
-                     workspace_id=str(uuid4()), workspace="", candidate="", summary="", extras=[],
-                     verified=False, error="", attempt=old.get("attempt", 1) + 1)
-            for name in ("usage", "review", "previous", "action", "destination", "operation_id"):
-                t.pop(name, None)
-            try:
-                inspect_again(old)
-                verify_candidate(old)
-                if old["executor"] == "offline":
-                    t["ops"] = change_files.validate(old["root"], old["head"],
-                        [op.model_dump(exclude_none=True) for op in decision.ops])
-                elif decision.ops:
-                    raise ValueError("Agent 修正不能携带离线操作。")
-                elif old["executor"] == "codex":
-                    t["agent"] = change_agent.prepare_codex(t)
-                else:
-                    t["agent"] = change_agent.prepare(conn, t)
-            except (ValueError, OSError) as exc:
-                raise HTTPException(409, str(exc)) from None
-            # Each attempt has its own pinned candidate, even after its worktree is released.
-            conn.execute("INSERT INTO wb_candidate_history VALUES(?,?,?)",
-                         (key, old.get("attempt", 1), json.dumps(old)))
-            save(conn, t, "draft", "revise", decision)
-        try:
-            cleanup(old)
-        except (ValueError, OSError):
-            with connect() as conn:
-                conn.execute("BEGIN IMMEDIATE")
-                current = load(conn, key)
-                if current["digest"] == t["digest"]:
-                    t["error"] = "旧工作区未清理，请核对：" + old["workspace"]
-                    save(conn, t, "draft")
-        return t
+        return perform_revise(connect, key, decision)
 
     @router.post("/changes/{key}/{action}")
     def decide(key: str, action: Literal["attempts", "cancel", "keep", "accept", "discard"],

@@ -4,6 +4,7 @@ import * as runtime from 'react/jsx-runtime'
 import * as dom from 'react-dom'
 import { createControls } from '/controls.js'
 import { Review } from './review.jsx'
+import { PeerReview } from './peer-review.jsx'
 
 const glass = createGlisse(React, runtime, dom)
 const { Button } = glass
@@ -371,7 +372,10 @@ export function Changes({ token, repoId, call, files = [], prefill = null, initi
           <CandidateSnapshot key={task.digest} task={task} token={token} call={call} />
         )}
         {['produced', 'accepted', 'kept'].includes(task.status) && (
-          <Review task={task} token={token} call={call} onAccept={acceptWithApproval} onRevised={onRevised} readOnly={task.status !== 'produced'} reviewable={reviewable} />
+          <>
+            <Review task={task} token={token} call={call} onAccept={acceptWithApproval} onRevised={onRevised} readOnly={task.status !== 'produced'} reviewable={reviewable} />
+            <PeerReview task={task} token={token} call={call} readOnly={task.status !== 'produced'} onRevised={(next) => { setTask(next); setDiff([]); setDiffError(''); refresh() }} />
+          </>
         )}
         {task.status === 'produced' && (
           <div className="sheet-actions">

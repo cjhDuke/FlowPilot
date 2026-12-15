@@ -113,6 +113,15 @@ def execute(conn: sqlite3.Connection, expected_fingerprint: str, body: dict) -> 
         choice = data["choices"][0]
         message = choice["message"]
         raw = message["content"]
+        if isinstance(raw, str):
+            raw = raw.strip()
+            if raw.startswith("```"):
+                lines = raw.splitlines()
+                if lines and lines[0].startswith("```"):
+                    lines = lines[1:]
+                if lines and lines[-1].strip() == "```":
+                    lines = lines[:-1]
+                raw = "\n".join(lines).strip()
         if (not isinstance(data, dict) or data.get("model") != profile["model"] or not isinstance(raw, str)
                 or choice.get("finish_reason") != "stop" or message.get("tool_calls")
                 or message.get("function_call") or message.get("refusal")):
@@ -125,6 +134,14 @@ def execute(conn: sqlite3.Connection, expected_fingerprint: str, body: dict) -> 
                   if type(usage_data.get(name)) is int and usage_data[name] >= 0}
                  if isinstance(usage_data, dict) else {})
         return raw, usage or None
+    except httpx.TimeoutException:
+        raise AliyunError("阿里云请求超时，未重试。")
+    except httpx.HTTPStatusError as exc:
+        raise AliyunError(f"阿里云接口返回 HTTP {exc.response.status_code}，未重试。")
+    except httpx.RequestError:
+        raise AliyunError("阿里云网络连接失败，未重试。")
+    except json.JSONDecodeError:
+        raise AliyunError("服务响应不是有效的 JSON 对象，未重试。")
     except AliyunError:
         raise
     except Exception:

@@ -890,7 +890,7 @@ def register_recovery_endpoints(app: FastAPI, connect_fn: Callable, scheduler_ge
     def get_handoff(kind: str, item_id: str, request: Request = None):
         if check_auth and request:
             check_auth(request)
-        if kind not in ("analyze", "change", "check"):
+        if kind not in ("analyze", "change", "check", "peer_review"):
             raise HTTPException(400, "非法的产品项类别 (kind)")
         
         with connect_fn() as conn:
