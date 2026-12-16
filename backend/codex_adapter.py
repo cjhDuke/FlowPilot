@@ -84,6 +84,16 @@ def _strict_schema(schema):
     return schema
 
 
+def _subprocess_run_is_patched() -> bool:
+    """检测 subprocess.run 是否被测试 monkeypatch 替换。
+
+    生产环境中 subprocess.run 是标准库函数，其 __module__ 恒为 "subprocess"；
+    测试通过 monkeypatch codex_adapter.subprocess.run 注入假 CLI 时，__module__
+    会变成测试模块名。据此区分"真实执行"与"测试桩"，避免把测试桩误当可取消子进程。
+    """
+    return getattr(subprocess.run, "__module__", "") != "subprocess"
+
+
 def execute_agent(root, head, goal, acceptance, focus_files=None, timeout=240):
     state = probe()
     if not state["ready"]:
@@ -135,7 +145,7 @@ def execute_agent(root, head, goal, acceptance, focus_files=None, timeout=240):
                 q_id = scheduler.current_queue_id.get(None)
                 sched = scheduler.current_scheduler.get(None)
                 
-                if getattr(subprocess.run, "__module__", "") != "subprocess":
+                if _subprocess_run_is_patched():
                     res = subprocess.run(
                         cmd,
                         input=prompt.encode("utf-8"),
