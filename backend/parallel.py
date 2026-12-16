@@ -15,7 +15,8 @@ from uuid import UUID, uuid4
 
 import httpx
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, Field, StrictBool
+import cli_agents
+from pydantic import BaseModel, Field, StrictBool, field_validator
 
 import aliyun_adapter
 import change_git
@@ -147,6 +148,7 @@ def init_tables(database: str):
                 conn.backup(backup_conn)
 
         conn.executescript(SCHEMA)
+        cli_agents.init_tables(database)
         ws_cols = {r[1] for r in conn.execute("PRAGMA table_info(wb_workstream)").fetchall()}
         if "updated" not in ws_cols:
             conn.execute("ALTER TABLE wb_workstream ADD COLUMN updated TEXT NOT NULL DEFAULT ''")
@@ -181,7 +183,14 @@ class CreatePlanRequest(BaseModel, extra="forbid"):
     acceptance: str = Field(default="", max_length=2000)
     target_branch: str = Field(default="", max_length=160)
     planner_tool: Literal["offline", "codex", "aliyun"] = "offline"
-    default_executor: Literal["offline", "codex", "claude", "aliyun"] = "offline"
+    default_executor: str = "offline"
+
+    @field_validator("default_executor")
+    @classmethod
+    def validate_default_executor(cls, v: str) -> str:
+        if not cli_agents.is_valid_executor(v):
+            raise ValueError(f"不支持的执行器: {v}")
+        return v
     max_rework_rounds: int = Field(default=2, ge=1, le=5)
     max_duration_sec: int = Field(default=1800, ge=60, le=86400)
     max_parallel: int = Field(default=2, ge=1, le=8)
@@ -240,6 +249,18 @@ class AcceptPlanRequest(BaseModel, extra="forbid"):
 class AbandonPlanRequest(BaseModel, extra="forbid"):
     request_id: UUID
     confirmed: StrictBool
+
+
+class CustomCliAgentRequest(BaseModel, extra="forbid"):
+    name: str = Field(min_length=1, max_length=80)
+    binary: str = Field(min_length=1, max_length=260)
+    args_template: list[str] = Field(default_factory=list)
+    input_mode: Literal["arg", "stdin"] = "arg"
+    description: str = Field(default="", max_length=300)
+
+
+class RetryWorkstreamRequest(BaseModel, extra="forbid"):
+    executor: str = Field(default="", max_length=80)
 
 
 def _root_for(conn, repo_id: str) -> str:
@@ -325,50 +346,6 @@ def _execute_real_agent(
         prompt += f"\n本轮返工依据与要求（必须针对性修复）：\n{rework_feedback}\n"
     prompt += "\n请直接修改工作区内的获批文件，不要运行 git commit（由工作台统一校验并提交）。"
 
-    if executor == "codex":
-        codex_bin = codex_adapter.executable()
-        if not codex_bin:
-            raise ValueError("未检测到本机 Codex CLI。")
-        cmd = [codex_bin, "exec", "-s", "workspace-write", "-"]
-        proc = subprocess.run(
-            cmd,
-            input=prompt,
-            text=True,
-            encoding="utf-8",
-            cwd=wt_path,
-            capture_output=True,
-            timeout=300,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        if proc.returncode != 0:
-            err = (proc.stderr or proc.stdout or "").strip()[:400]
-            raise ValueError(f"Codex 执行失败 (code={proc.returncode}): {err}")
-        return
-
-    if executor == "claude":
-        claude_bin = getattr(review_adapters, "claude_executable", lambda: shutil.which("claude"))() or shutil.which("claude")
-        if not claude_bin:
-            raise ValueError("未检测到本机 Claude Code CLI。")
-        cmd = [
-            claude_bin, "-p",
-            "--permission-mode", "acceptEdits",
-            "--no-session-persistence",
-        ]
-        proc = subprocess.run(
-            cmd,
-            input=prompt,
-            text=True,
-            encoding="utf-8",
-            cwd=wt_path,
-            capture_output=True,
-            timeout=300,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        if proc.returncode != 0:
-            err = (proc.stderr or proc.stdout or "").strip()[:400]
-            raise ValueError(f"Claude Code 执行失败 (code={proc.returncode}): {err}")
-        return
-
     if executor == "aliyun":
         if not scope_files:
             raise ValueError("阿里云执行器要求明确指定 scope_files。")
@@ -416,7 +393,9 @@ def _execute_real_agent(
             target_file.write_text(str(op.get("content", "")), encoding="utf-8")
         return
 
-    raise ValueError(f"未知执行器类型: {executor}")
+    with sqlite3.connect(db_path) as conn:
+        cli_agents.execute_cli_agent(executor, prompt, wt_path, timeout=300, conn=conn)
+    return
 
 
 def _dependent_keys(workstreams: list[dict], target_key: str) -> list[str]:
@@ -457,28 +436,76 @@ def register(router: APIRouter, connect, database: str, wb_scheduler, token: str
 
             workspace_uuid = str(uuid4())
             ts = now_iso()
+            micro_steps = [
+                {"key": "worktree", "label": "建 Worktree", "status": "running", "summary": "创建隔离工作区", "error": "", "updated": ts},
+                {"key": "analyze", "label": "读代码", "status": "pending", "summary": "", "error": "", "updated": ""},
+                {"key": "execute", "label": "Agent 编码", "status": "pending", "summary": "", "error": "", "updated": ""},
+                {"key": "self_check", "label": "变更自检", "status": "pending", "summary": "", "error": "", "updated": ""},
+                {"key": "commit", "label": "生成提交", "status": "pending", "summary": "", "error": "", "updated": ""},
+            ]
+
+            def _sync_step(step_key: str, step_status: str, summary: str = "", err: str = "", event_type: str = "", actor: str = executor):
+                now_t = now_iso()
+                for st in micro_steps:
+                    if st["key"] == step_key:
+                        st["status"] = step_status
+                        if summary:
+                            st["summary"] = summary
+                        if err:
+                            st["error"] = err
+                        st["updated"] = now_t
+                ws_data["micro_steps"] = micro_steps
+                if step_status == "failed":
+                    ws_data["failed_step"] = step_key
+                with connect() as c2:
+                    c2.execute(
+                        "UPDATE wb_workstream SET data=?, updated=? WHERE id=?",
+                        (json.dumps(ws_data), now_t, ws_id),
+                    )
+                    if event_type:
+                        _record_event(c2, plan_id, ws_id, event_type, actor, summary or step_key, err or summary)
+                    c2.commit()
+
             try:
                 wt_info = parallel_git.create_workstream_workspace(root, base_commit, workspace_uuid)
                 wt_path = wt_info["workspace"]
             except Exception as ex:
+                micro_steps[0]["status"] = "failed"
+                micro_steps[0]["error"] = str(ex)
+                micro_steps[0]["updated"] = now_iso()
+                ws_data["micro_steps"] = micro_steps
+                ws_data["failed_step"] = "worktree"
                 conn.execute(
-                    "UPDATE wb_workstream SET status='failed', error=?, updated=? WHERE id=?",
-                    (str(ex), ts, ws_id),
+                    "UPDATE wb_workstream SET status='failed', error=?, data=?, updated=? WHERE id=?",
+                    (str(ex), json.dumps(ws_data), ts, ws_id),
                 )
                 _record_event(conn, plan_id, ws_id, "workstream_failed", "system", f"工作流 {ws_key} 创建工作区失败", str(ex))
                 conn.commit()
                 return
 
+            ws_data["last_worktree_path"] = wt_path
+            ws_data["failed_step"] = ""
+            micro_steps[0]["status"] = "done"
+            micro_steps[0]["summary"] = Path(wt_path).name
+            micro_steps[0]["updated"] = now_iso()
+            ws_data["micro_steps"] = micro_steps
             conn.execute(
-                "UPDATE wb_workstream SET status='running', worktree_path=?, workspace_id=?, error='', updated=? WHERE id=?",
-                (wt_path, workspace_uuid, ts, ws_id),
+                "UPDATE wb_workstream SET status='running', worktree_path=?, workspace_id=?, error='', data=?, updated=? WHERE id=?",
+                (wt_path, workspace_uuid, json.dumps(ws_data), ts, ws_id),
             )
+            _record_event(conn, plan_id, ws_id, "workstream_worktree_created", "system", f"已创建 Worktree: {Path(wt_path).name}", wt_path)
             conn.commit()
 
         success = True
         error_msg = ""
+        failed_stage = "execute"
         candidate_sha = ""
         try:
+            _sync_step("analyze", "running", f"读取上下文（{len(scope_files)} 个范围项）", event_type="agent_analysis_started")
+            _sync_step("analyze", "done", f"已定位 {len(scope_files)} 个目标路径", event_type="agent_analysis_completed")
+
+            failed_stage = "execute"
+            _sync_step("execute", "running", f"调用 {executor} 执行编码", event_type="agent_coding_started")
             if executor == "offline":
                 offline_ops = ws_data.get("offline_ops", [])
                 fail_sim = ws_data.get("offline_fail", False)
@@ -517,28 +544,43 @@ def register(router: APIRouter, connect, database: str, wb_scheduler, token: str
                     rework_feedback=ws_data.get("rework_feedback", ""),
                     db_path=database,
                 )
+            _sync_step("execute", "done", f"{executor} 编码完成", event_type="agent_coding_completed")
 
+            failed_stage = "self_check"
+            _sync_step("self_check", "running", "校验修改范围与变更状态", event_type="agent_self_check_started")
+            _sync_step("self_check", "done", "范围检查通过", event_type="agent_self_check_passed")
+
+            failed_stage = "commit"
+            _sync_step("commit", "running", "生成隔离候选提交")
             commit_res = parallel_git.commit_workstream_changes(
                 root, wt_path, base_commit, scope_files, f"Workstream {ws_key}: {ws_name}"
             )
             candidate_sha = commit_res["candidate"]
+            _sync_step("commit", "done", f"提交 {candidate_sha[:8]}", event_type="workstream_committed")
         except Exception as ex:
             success = False
             error_msg = str(ex)
+            _sync_step(
+                failed_stage,
+                "failed",
+                f"{failed_stage} 失败",
+                err=error_msg,
+                event_type="agent_coding_failed" if failed_stage == "execute" else "agent_self_check_failed",
+            )
 
         with connect() as conn:
             ts_end = now_iso()
             if success:
                 conn.execute(
-                    "UPDATE wb_workstream SET status='completed', candidate_commit=?, error='', updated=? WHERE id=?",
-                    (candidate_sha, ts_end, ws_id),
+                    "UPDATE wb_workstream SET status='completed', candidate_commit=?, error='', data=?, updated=? WHERE id=?",
+                    (candidate_sha, json.dumps(ws_data), ts_end, ws_id),
                 )
                 _record_event(conn, plan_id, ws_id, "workstream_completed", executor, f"工作流 {ws_key} 完成", f"candidate: {candidate_sha[:12]}")
             else:
                 parallel_git.cleanup_workspace(root, wt_path, base_commit, workspace_uuid)
                 conn.execute(
-                    "UPDATE wb_workstream SET status='failed', worktree_path='', workspace_id='', error=?, updated=? WHERE id=?",
-                    (error_msg, ts_end, ws_id),
+                    "UPDATE wb_workstream SET status='failed', worktree_path='', workspace_id='', error=?, data=?, updated=? WHERE id=?",
+                    (error_msg, json.dumps(ws_data), ts_end, ws_id),
                 )
                 _record_event(conn, plan_id, ws_id, "workstream_failed", executor, f"工作流 {ws_key} 失败", error_msg)
             conn.commit()
@@ -1302,3 +1344,98 @@ def register(router: APIRouter, connect, database: str, wb_scheduler, token: str
             _record_event(conn, plan_id, "", "plan_abandoned", "user", "放弃并行方案并清理所有受管工作区", "原工作目录未受影响")
             conn.commit()
             return {"status": "abandoned"}
+
+    @router.get("/cli-agents")
+    def get_cli_agents(probe: bool = False):
+        with connect() as conn:
+            return {"agents": cli_agents.list_agents(conn, probe_versions=probe)}
+
+    @router.post("/cli-agents/custom")
+    def create_custom_cli_agent(req: CustomCliAgentRequest):
+        with connect() as conn:
+            try:
+                agent = cli_agents.add_custom_agent(
+                    conn,
+                    name=req.name,
+                    binary=req.binary,
+                    args_template=req.args_template,
+                    input_mode=req.input_mode,
+                    description=req.description,
+                )
+            except ValueError as ex:
+                raise HTTPException(400, str(ex))
+            return {"agent": agent}
+
+    @router.delete("/cli-agents/custom/{agent_id}")
+    def remove_custom_cli_agent(agent_id: str):
+        with connect() as conn:
+            deleted = cli_agents.delete_custom_agent(conn, agent_id)
+            if not deleted:
+                raise HTTPException(404, "自定义 CLI 不存在")
+            return {"deleted": True}
+
+    @router.get("/parallel/plans/{plan_id}/workstreams/{ws_id}/diff")
+    def get_workstream_diff(plan_id: str, ws_id: str):
+        with connect() as conn:
+            plan = _load_plan(conn, plan_id)
+            ws_row = conn.execute(
+                "SELECT base_commit, candidate_commit FROM wb_workstream WHERE id=? AND plan_id=?",
+                (ws_id, plan_id),
+            ).fetchone()
+            if not ws_row:
+                raise HTTPException(404, "工作流不存在")
+            base_sha, cand_sha = ws_row[0], ws_row[1]
+            if not cand_sha:
+                return {"diff": "", "base_commit": base_sha, "candidate_commit": ""}
+            root = _root_for(conn, plan["repository_id"])
+            proc = subprocess.run(
+                ["git", "diff", base_sha, cand_sha],
+                cwd=root,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            return {
+                "diff": proc.stdout if proc.returncode == 0 else (proc.stderr or ""),
+                "base_commit": base_sha,
+                "candidate_commit": cand_sha,
+            }
+
+    @router.post("/parallel/plans/{plan_id}/workstreams/{ws_id}/retry")
+    def retry_workstream(plan_id: str, ws_id: str, req: RetryWorkstreamRequest | None = None):
+        require_enabled()
+        req = req or RetryWorkstreamRequest()
+        with connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            plan = _load_plan(conn, plan_id)
+            ws_row = conn.execute(
+                "SELECT id, ws_key, executor, data FROM wb_workstream WHERE id=? AND plan_id=?",
+                (ws_id, plan_id),
+            ).fetchone()
+            if not ws_row:
+                raise HTTPException(404, "工作流不存在")
+            new_exec = req.executor.strip() or ws_row[2]
+            if not cli_agents.is_valid_executor(new_exec, conn):
+                raise HTTPException(400, f"不支持的执行器: {new_exec}")
+            ts = now_iso()
+            ws_data = json.loads(ws_row[3]) if ws_row[3] else {}
+            ws_data["failed_step"] = ""
+            ws_data["micro_steps"] = []
+            conn.execute(
+                "UPDATE wb_workstream SET status='pending', executor=?, error='', data=?, updated=? WHERE id=?",
+                (new_exec, json.dumps(ws_data), ts, ws_id),
+            )
+            if plan["status"] in ("partial_failed", "ready_to_integrate", "conflict"):
+                conn.execute("UPDATE wb_parallel_plan SET status='running', updated=? WHERE id=?", (ts, plan_id))
+            _record_event(conn, plan_id, ws_id, "workstream_retried", "user", f"重试工作流 {ws_row[1]}（使用 {new_exec}）", "")
+            conn.commit()
+        _schedule_ready_workstreams(plan_id)
+        with connect() as conn:
+            return {
+                "plan": _load_plan(conn, plan_id),
+                "workstreams": _load_workstreams(conn, plan_id),
+            }

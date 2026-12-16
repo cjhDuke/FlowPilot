@@ -1,5 +1,6 @@
 import { readFile, writeFile, rename, rm, mkdtemp, readdir, lstat } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
+import { createRequire } from 'node:module'
 import { build } from 'esbuild'
 
 const frontend = resolve(import.meta.dirname, '../frontend')
@@ -15,8 +16,12 @@ const output = await build({
   entryPoints:[join(source, 'app.jsx')], bundle:true, write:false, format:'esm',
   external:shared, minify:true, legalComments:'inline', logLevel:'silent'
 })
+const xyflowCss = createRequire(import.meta.url).resolve('@xyflow/react/dist/style.css')
 const data = [await readFile(join(source, 'index.html'), 'utf8'), output.outputFiles[0].text,
-  (await Promise.all(['style.css', 'checklist.css', 'review.css'].map(name => readFile(join(source, name), 'utf8')))).join('\n')]
+  (await Promise.all([
+    readFile(xyflowCss, 'utf8'),
+    ...['style.css', 'checklist.css', 'review.css', 'flow-workbench.css'].map(name => readFile(join(source, name), 'utf8')),
+  ])).join('\n')]
 for (const name of names.slice(1,3)) {
   if (!data[0].includes('="./' + name + '"')) throw Error('缺少页面引用 ' + name)
 }

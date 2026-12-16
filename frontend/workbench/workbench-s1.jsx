@@ -3,7 +3,7 @@ import * as runtime from 'react/jsx-runtime'
 import * as dom from 'react-dom'
 import { createGlisse } from '/vendor/glisse.js'
 import { createControls } from '/controls.js'
-import { SimpleWorkbench } from './simple-workbench.jsx'
+import { FlowWorkbench } from './flow-workbench.jsx'
 import { Changes } from './changes.jsx'
 import { Checklist } from './checklist.jsx'
 import { Overview } from './overview.jsx'
@@ -563,17 +563,14 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
 
   if (!initialTaskId && !task) {
     return (
-      <SimpleWorkbench
+      <FlowWorkbench
         token={token}
         repos={repos}
         repoId={repoId}
         setRepoId={setRepoId}
         selected={selected}
-        tasks={tasks}
-        changeItems={changeItems}
         call={call}
         load={load}
-        codeTool={uiSettings.codeTool}
         onOpenSettings={openModelSettings}
         proMode={proMode}
       />

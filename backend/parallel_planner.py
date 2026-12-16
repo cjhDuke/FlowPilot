@@ -8,7 +8,8 @@ import tempfile
 import uuid
 from pathlib import Path
 from typing import Literal
-from pydantic import BaseModel, Field
+import cli_agents
+from pydantic import BaseModel, Field, field_validator
 
 import httpx
 
@@ -26,7 +27,14 @@ class WorkstreamSpec(BaseModel, extra="forbid"):
     interface_notes: str = ""
     depends_on: list[str] = Field(default_factory=list)
     mode: Literal["parallel", "serial"] = "parallel"
-    executor: Literal["codex", "claude", "aliyun", "offline"] = "codex"
+    executor: str = "codex"
+
+    @field_validator("executor")
+    @classmethod
+    def validate_executor(cls, v: str) -> str:
+        if not cli_agents.is_valid_executor(v):
+            raise ValueError(f"不支持的执行器: {v}")
+        return v
 
 
 class GeneratedPlan(BaseModel, extra="forbid"):
