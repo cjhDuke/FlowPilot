@@ -31,7 +31,7 @@ def test_background_returns_after_persist_and_other_client_reads_progress(servic
     client, database, path = service
     entered, release = threading.Event(), threading.Event()
 
-    def blocked(node, inputs, read_file, api_key):
+    def blocked(node, inputs, read_file, api_key, memory=None):
         entered.set()
         assert release.wait(5)
         return "完成内容", False
@@ -63,7 +63,7 @@ def test_background_returns_after_persist_and_other_client_reads_progress(servic
 def test_background_failed_step_finishes_run(service, monkeypatch):
     client, _, path = service
 
-    def fail(node, inputs, read_file, api_key):
+    def fail(node, inputs, read_file, api_key, memory=None):
         raise RuntimeError("synthetic failure")
 
     monkeypatch.setattr(main, "evaluate", fail)

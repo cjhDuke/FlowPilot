@@ -116,3 +116,63 @@ def test_chat_injects_memory_into_context(monkeypatch):
 
     asyncio.run(scenario())
     assert "偏好用中文" in seen[0][0]["content"]
+
+
+def test_format_context():
+    assert memory.format_context([]) == ""
+    assert "报告用 Markdown" in memory.format_context(["报告用 Markdown"])
+    assert memory.format_context(["甲", "乙"]).count("- ") == 2
+
+
+def test_generate_injects_memory(monkeypatch):
+    import planner
+
+    captured = {}
+
+    def fake_completion(api_key, messages, max_tokens, **opts):
+        captured["system"] = messages[0]["content"]
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(planner, "chat_completion", fake_completion)
+    try:
+        planner.generate(None, "整理文档", [], ["报告用 Markdown"])
+    except RuntimeError:
+        pass
+    assert "报告用 Markdown" in captured["system"]
+
+
+def test_assess_injects_memory(monkeypatch):
+    import agents
+    from document_tools import Task, TaskList
+
+    captured = {}
+
+    def fake_structured(text, instruction, schema, api_key, max_tokens=8192):
+        captured["instruction"] = instruction
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(agents, "structured", fake_structured)
+    raw = TaskList(items=[Task(source="原文依据", task="任务")]).model_dump_json()
+    try:
+        agents.assess("risk", raw, "DeepSeek", None, "risk", ["报告用 Markdown"])
+    except RuntimeError:
+        pass
+    assert "报告用 Markdown" in captured["instruction"]
+
+
+def test_extract_and_summarize_inject_memory(monkeypatch):
+    import document_tools
+
+    captured = {}
+
+    def fake_structured(text, instruction, schema, api_key, max_tokens=8192):
+        captured["instruction"] = instruction
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(document_tools, "structured", fake_structured)
+    for fn, text in ((document_tools.extract, "R1 登录系统"), (document_tools.summarize, "# 第一章\n内容")):
+        try:
+            fn(text, None, ["偏好中文"])
+        except RuntimeError:
+            pass
+        assert "偏好中文" in captured["instruction"], fn.__name__

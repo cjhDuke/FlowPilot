@@ -208,10 +208,10 @@ def run_lease(database, run_id):
             path.unlink(missing_ok=True)
 
 
-def evaluate_step(node, inputs, read_file, api_key):
+def evaluate_step(node, inputs, read_file, api_key, memory=None):
     start = perf_counter()
     try:
-        output, degraded = evaluate(node, inputs, read_file, api_key)
+        output, degraded = evaluate(node, inputs, read_file, api_key, memory)
     except (httpx.HTTPError, providers.ProviderError) as error:
         status, output, message = "FAILED", None, provider_error(error)
     except Exception as error:
@@ -222,7 +222,7 @@ def evaluate_step(node, inputs, read_file, api_key):
     return status, output, message, (perf_counter() - start) * 1000
 
 
-def execute_steps(conn, run_id, order, parents, read_file, api_key):
+def execute_steps(conn, run_id, order, parents, read_file, api_key, memory=None):
     # Only the scheduler writes to SQLite. Workers never wait on other workers.
     nodes = {node.id: node for node in order}
     graph = TopologicalSorter(parents)
@@ -249,7 +249,7 @@ def execute_steps(conn, run_id, order, parents, read_file, api_key):
             # Commit completed steps and newly ready siblings together before any I/O.
             conn.commit()
             for key, inputs in batch:
-                future = workers.submit(evaluate_step, nodes[key], inputs, read_file, api_key)
+                future = workers.submit(evaluate_step, nodes[key], inputs, read_file, api_key, memory)
                 running[future] = key
             if running:
                 completed, _ = wait(running, return_when=FIRST_COMPLETED)
@@ -643,8 +643,10 @@ def create_app(database):
     def plan(key: str, body: PlanRequest, request: Request):
         assets = files(key)
         api_key = model_session(request, body.connection)
+        with connect() as conn:
+            memory_texts = memory.retrieve(conn, key, body.task)
         try:
-            return planner.generate(api_key, body.task, assets)
+            return planner.generate(api_key, body.task, assets, memory_texts)
         except (httpx.HTTPError, providers.ProviderError) as error:
             raise HTTPException(502, provider_error(error)) from None
         except ValueError as error:
@@ -740,6 +742,7 @@ def create_app(database):
                     if not acquired or conn.execute("SELECT 1 FROM run WHERE id=?", (run_id,)).fetchone():
                         raise HTTPException(409, "该运行已提交，请查看运行历史")
                     lookup(conn, "project", key)
+                    memory_texts = memory.retrieve(conn, key, "")
                     conn.execute("INSERT INTO run(id,project,snapshot,status) VALUES(?,?,?,'RUNNING')", (run_id, key, flow.model_dump_json()))
                     conn.executemany("INSERT INTO step(run,node,status,inputs) VALUES(?,?,'PENDING','[]')", [(run_id, node.id) for node in order])
                     conn.commit()
@@ -756,7 +759,7 @@ def create_app(database):
 
                     start = perf_counter()
                     try:
-                        status = execute_steps(conn, run_id, order, parents, read_file, api_key)
+                        status = execute_steps(conn, run_id, order, parents, read_file, api_key, memory_texts)
                     except Exception:
                         conn.execute("UPDATE step SET status='FAILED',error='运行失败' WHERE run=? AND status='RUNNING'", (run_id,))
                         conn.execute("UPDATE step SET status='SKIPPED',error='运行失败' WHERE run=? AND status='PENDING'", (run_id,))
