@@ -341,6 +341,7 @@ export function soloFocus(topo) {
   }
   add(topo?.upstream)
   for (const lane of topo?.lanes || []) {
+    if (lane?.branch && lane.merged === false) add(lane.branch)
     if (lane?.upstream && (lane.branch === topo?.head?.branch
         || topo?.worktrees?.some(worktree => !worktree.bare && worktree.branch === lane.branch))) {
       add(lane.upstream)
@@ -355,6 +356,15 @@ export function soloFocus(topo) {
     }
   }
   return [...names].slice(0, 64)
+}
+
+export function focusKeepingBranch(state, branch) {
+  const current = state || {mode: 'solo', branches: []}
+  if (!branch || current.mode === 'all') return current
+  return {
+    mode: 'custom',
+    branches: [branch, ...(current.branches || []).filter(item => item !== branch)].slice(0, 64),
+  }
 }
 
 // Remote collaboration keeps the solo baseline and adds every remote branch.

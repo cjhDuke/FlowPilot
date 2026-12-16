@@ -18,16 +18,9 @@ ROLES = {
     "tutor": ("课程研究员", "按原文目录提炼要点，并核实引文是否属于相应章节。"),
     "priority": ("计划专员", "按强制约束、一般功能和统计需求排序，再按指定级别筛选。"),
 }
-OWNERS = {
-    "read": "reader", "identify": "analyst", "extract": "analyst",
-    "risk": "risk", "acceptance": "tester", "review": "reviewer",
-    "section": "writer", "join": "writer", "report": "writer",
-    "summarize": "tutor", "prioritize": "priority", "aggregate": "priority",
-}
-
-
 class Finding(BaseModel):
     id: int = Field(ge=1)
+    source: str = Field(min_length=1)
     observation: str = Field(min_length=1)
     action: str = Field(min_length=1)
 
@@ -75,14 +68,13 @@ def local_findings(task, role):
     return risk if role == "risk" else test
 
 
-def assess(tool, raw, mode, api_key):
+def assess(tool, raw, mode, api_key, role):
     tasks = TaskList.model_validate_json(raw).items
-    role = OWNERS[tool]
     if mode == "本地":
         findings = []
         for index, task in enumerate(tasks, 1):
             observation, action = local_findings(task, role)
-            findings.append(Finding(id=index, observation=observation, action=action))
+            findings.append(Finding(id=index, source=task.source, observation=observation, action=action))
     else:
         name, goal = ROLES[role]
         fields = ("observation 写风险，action 写应对建议" if role == "risk" else
@@ -90,14 +82,21 @@ def assess(tool, raw, mode, api_key):
         instruction = (
             f"你是{name}。{goal}你接收了需求分析师的任务清单。{fields}。"
             '每个 id 恰好返回一次，不能合并或增加任务。只提出有依据的建议，未知条件标为待确认。'
-            '返回 {"items":[{"id":1,"observation":"…","action":"…"}]}。'
+            '返回 {"items":[{"id":1,"source":"任务原文中支持该结论的连续原文片段","observation":"…","action":"…"}]}。'
         )
         payload = [{"id": i, **task.model_dump()} for i, task in enumerate(tasks, 1)]
         result = structured(json.dumps(payload, ensure_ascii=False), instruction, Findings, api_key)
         findings = sorted(result.items, key=lambda item: item.id)
         if [item.id for item in findings] != list(range(1, len(tasks) + 1)):
             raise ValueError(f"{name}交付的任务编号有遗漏、重复或越界，无法合并。")
+        for finding, task in zip(findings, tasks):
+            if finding.source not in task.source:
+                raise ValueError(f"{name}交付的引用无法在任务原文中定位，无法合并。")
     return Handoff(role=role, tasks=tasks, findings=findings).model_dump_json()
+
+
+def _table_cell(text):
+    return text.replace("|", "\\|").replace("\n", " ")
 
 
 def review(inputs):
@@ -105,7 +104,19 @@ def review(inputs):
     risk, tester = answers["risk"], answers["tester"]
     if risk.tasks != tester.tasks:
         raise ValueError("风险与验收建议的来源任务不同，无法合并。")
-    lines = [f"共核对 {len(risk.tasks)} 项任务，每项均含风险评审和验收设计。"]
+    n = len(risk.tasks)
+    # 逐条对齐：每条任务必须恰好对应一条风险、一条验收，编号连续一致。
+    for handoff, label in ((risk, "风险"), (tester, "验收")):
+        if [item.id for item in handoff.findings] != list(range(1, n + 1)):
+            raise ValueError(f"{label}评审的任务编号有遗漏、重复或越界，无法合并。")
+
+    lines = [f"共核对 {n} 项任务，每项均含风险评审和验收设计。"]
+    rows = ["| 需求 | 风险 | 验收操作 | 预期结果 |", "| --- | --- | --- | --- |"]
+    for task, issue, case in zip(risk.tasks, risk.findings, tester.findings, strict=True):
+        rows.append(f"| {_table_cell(task.task)} | {_table_cell(issue.observation)} | "
+                    f"{_table_cell(case.observation)} | {_table_cell(case.action)} |")
+    lines.append("## 需求追踪矩阵\n\n" + "\n".join(rows))
+    lines.append("## 逐条详情")
     for i, (task, issue, case) in enumerate(zip(risk.tasks, risk.findings, tester.findings, strict=True), 1):
         lines.append(f"## {i}. {task.task}\n\n- 原文依据：{task.source}\n"
                      f"- 风险：{issue.observation}\n- 应对建议：{issue.action}\n"

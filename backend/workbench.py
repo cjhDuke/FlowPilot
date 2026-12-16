@@ -418,7 +418,8 @@ def register(app, connect, database, lease, adapter=codex_adapter):
         with connect() as conn:
             if row := previous(conn):
                 return {"id": row["id"]}
-            task = validate(conn)
+            task = task_row(conn, key)
+            root_for(conn, task["repository_id"])
         capabilities = capabilities_for(task["tool"])
         if not capabilities["ready"]:
             raise HTTPException(409, capabilities["reason"])

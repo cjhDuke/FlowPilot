@@ -30,3 +30,15 @@ export function chatContext(turns, prompt, scope, asset, share=false) {
   const retry = goal && (goal.error || last.error || asset && (cross || !goal.asset_id))
   return {task:retry ? goal.prompt : prompt, history}
 }
+
+// 用于上下文压缩：返回当前 scope/文件下可进入摘要的轮次（user/assistant 消息对）。
+export function chatSummaryTurns(turns, scope, asset) {
+  const sameFile = t => t?.asset_id ? t.asset_id === asset?.id : !t?.file || t.file === asset?.name
+  return turns
+    .filter(t => t.scope === scope && sameFile(t))
+    .filter(t => (t.complete && t.answer) || (t.error && t.prompt))
+    .flatMap(t => [
+      {role:'user', content:t.prompt},
+      {role:'assistant', content:t.complete ? t.answer.slice(0,6000) : '上次请求中断，尚未完成。'},
+    ])
+}

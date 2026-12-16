@@ -1,7 +1,7 @@
-import {chatContext,confirmsPlan} from './chat-context.js'
+import {chatContext,confirmsPlan,chatSummaryTurns} from './chat-context.js'
 import {createGuidedTask} from './guided-task.js'
 import {connectionFor} from './model-profiles.js'
-import {streamChat} from './chat-stream.js'
+import {streamChat,summarizeHistory} from './chat-stream.js'
 import {useNotice} from './notice.js'
 
 export const modes=[
@@ -19,16 +19,27 @@ export function createGuide(React,{Button},request,upload) {
     const conversation=useRef(null)
     const [saveError,setSaveError]=useState('')
     const writes=useRef(Promise.resolve())
+    const summaryRef=useRef('')
+    const summaryCountRef=useRef(0)
+    const [summaryView,setSummaryView]=useState('')
+    const [summaryCountView,setSummaryCountView]=useState(0)
+    function commitSummary(text,count){
+      summaryRef.current=text
+      summaryCountRef.current=count
+      setSummaryView(text)
+      setSummaryCountView(count)
+    }
     function persist(items,projectId){
       const id=conversation.current??=crypto.randomUUID()
       writes.current=writes.current.then(()=>request('/conversations/'+id,'PUT',{
-        turns:items,project_id:projectId||null
+        turns:items,project_id:projectId||null,summary:summaryRef.current,summary_count:summaryCountRef.current
       })).then(()=>setSaveError(''),()=>setSaveError('对话保存失败，请检查本机服务。'))
     }
     function restore(record){
       reset()
       conversation.current=record.id
       setTurns(record.turns)
+      commitSummary(record.summary||'', record.summary_count||0)
       setStep('reply')
     }
     const updateLast=patch=>setTurns(all=>[...all.slice(0,-1),{...all.at(-1),...patch}])
@@ -73,8 +84,21 @@ export function createGuide(React,{Button},request,upload) {
             onDelta('已找回上次的计划。请确认本次使用的模型和步骤。')
             return {status:'draft',workflow:context.workflow,resumed:true,local:true}
           }
-          const result=await streamChat({...context,connection,key:chosen.key,projectId,
+          if(!context.localOnly){
+            const eligible=chatSummaryTurns(turns,scope,asset)
+            const older=eligible.slice(0,-12)
+            if(older.length>summaryCountRef.current){
+              try{
+                const next=await summarizeHistory({connection,key:chosen.key,previous:summaryRef.current,turns:older.slice(summaryCountRef.current),signal:abort.signal})
+                commitSummary(next, older.length)
+              }catch{/* 摘要失败时保留旧摘要，继续对话 */}
+            }else if(older.length<summaryCountRef.current){
+              commitSummary('',0)
+            }
+          }
+          const result=await streamChat({...context,connection,key:chosen.key,projectId,summary:summaryRef.current||undefined,
             signal:abort.signal,onDelta})
+          if(result.usage)turn.usage=result.usage
           if(result.needs_context){
             onDelta('供应商已切换。要将此前最多 6 轮对话发送给 '+chosen.name+'（'+chosen.base_url+'）并继续吗？')
           }
@@ -148,6 +172,7 @@ export function createGuide(React,{Button},request,upload) {
       setTurns([])
       setPlan(null)
       selected.current=null
+      commitSummary('',0)
       setStep('')
       message('')
     }
@@ -163,12 +188,17 @@ export function createGuide(React,{Button},request,upload) {
       }else{setTurns([]);setStep('');setPlan(null);message('')}
       refresh().catch(()=>{})
     }
+    function clearSummary(){
+      commitSummary('',0)
+      persist(turns, file?.projectId)
+    }
     return {step,turns,plan,share:()=>prepare(selected.current,true),retry,notice:outcome||notice,progress,prepare,run,enter,close,reset,restore,saveError,flush:()=>writes.current,profile:selected.current,
+      summary:summaryView,summaryCount:summaryCountView,clearSummary,
       busy:step==='preparing'||step==='running',stop:()=>controller.current?.abort()}
   }
 
   function Guide({guide:g,tools,mode,logo,newChat}){
-    const {step,turns,plan,profile,notice,progress}=g
+    const {step,turns,plan,profile,notice,progress,summary,summaryCount,clearSummary}=g
     const log=useRef(null),follow=useRef(true)
     const last=turns.at(-1)
     const button=(name,onClick,primary=false)=>h(Button,{type:'button',size:'md',onClick,variant:primary?'filled':undefined},name)
@@ -195,12 +225,16 @@ export function createGuide(React,{Button},request,upload) {
     return h(React.Fragment,null,
       h('header',{className:'chat-header'},h('strong',null,mode==='online'?'对话':last.prompt),
         !g.busy&&mode==='online'&&button('新对话',newChat)),
+      summary&&h('details',{className:'chat-summary'},
+        h('summary',null,'已压缩 '+summaryCount/2+' 轮旧上下文'),
+        h('p',null,summary),
+        h('div',{className:'chat-actions'},button('清除摘要',clearSummary))),
       h('div',{className:'chat-log',role:'log','aria-label':'对话记录',ref:log,
         onScroll:e=>{const el=e.currentTarget;follow.current=el.scrollHeight-el.clientHeight-el.scrollTop<64}},
         ...turns.map((turn,i)=>h('article',{className:'chat-turn',key:i},
           h('div',{className:'chat-user'},turn.file&&h('small',null,turn.file),turn.prompt),
           h('div',{className:'chat-assistant'},
-            h('div',{className:'chat-author'},logo,h('strong',null,'FlowPilot'),turn.model&&h('small',null,turn.model)),
+            h('div',{className:'chat-author'},logo,h('strong',null,'FlowPilot'),turn.model&&h('small',null,turn.model),turn.usage&&h('small',null,'≈ '+turn.usage.total_tokens+' tokens')),
             turn.answer&&h('div',{className:'chat-text'+(turn===last&&step==='preparing'?' streaming':'')},turn.answer),
             turn.error&&(turn!==last||!notice)&&h('details',{className:'chat-error'},
               h('summary',null,'查看中断原因'),h('p',null,turn.error)),

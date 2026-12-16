@@ -15,7 +15,7 @@ async function readError(response) {
   }
 }
 
-export async function streamChat({ task, connection, key, projectId, localOnly = false, history = [], signal, onDelta }) {
+export async function streamChat({ task, connection, key, projectId, localOnly = false, history = [], summary = '', signal, onDelta }) {
   let response;
   try {
     response = await fetch('/api/chat', {
@@ -31,6 +31,7 @@ export async function streamChat({ task, connection, key, projectId, localOnly =
         connection,
         project_id: projectId ?? null,
         history: history.map(({ role, content }) => ({ role, content })),
+        ...(summary ? {summary} : {}),
       }),
       signal,
     });
@@ -91,4 +92,30 @@ export async function streamChat({ task, connection, key, projectId, localOnly =
     try { await reader.cancel(); } catch { /* stream may already be closed */ }
     reader.releaseLock();
   }
+}
+
+export async function summarizeHistory({ connection, key, previous, turns, signal }) {
+  let response;
+  try {
+    response = await fetch('/api/chat/summary', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        Authorization: `Bearer ${key}`,
+      },
+      body: JSON.stringify({
+        connection,
+        previous: previous || '',
+        turns: turns.map(({ role, content }) => ({ role, content })),
+      }),
+      signal,
+    });
+  } catch (error) {
+    if (signal?.aborted || error?.name === 'AbortError') throw error;
+    throw new Error(FRIENDLY_NETWORK_ERROR);
+  }
+  if (!response.ok) throw await readError(response);
+  const data = await response.json();
+  return data.summary;
 }

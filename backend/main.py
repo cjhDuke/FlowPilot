@@ -104,6 +104,13 @@ class ChatRequest(PlanRequest):
     project_id: str | None = None
     local_only: bool = False
     history: list[ChatMessage] = Field(default_factory=list, max_length=12)
+    summary: str | None = Field(default=None, max_length=8000)
+
+
+class SummaryRequest(Contract):
+    connection: providers.Connection
+    previous: str = Field(default="", max_length=8000)
+    turns: list[ChatMessage] = Field(min_length=1, max_length=24)
 
 
 class ProviderRequest(Contract):
@@ -197,13 +204,14 @@ def run_lease(database, run_id):
 def evaluate_step(node, inputs, read_file, api_key):
     start = perf_counter()
     try:
-        output = evaluate(node, inputs, read_file, api_key)
+        output, degraded = evaluate(node, inputs, read_file, api_key)
     except (httpx.HTTPError, providers.ProviderError) as error:
         status, output, message = "FAILED", None, provider_error(error)
     except Exception as error:
         status, output, message = "FAILED", None, f"{type(error).__name__}: {error}"
     else:
-        status, message = "SUCCESS", None
+        status = "SUCCESS"
+        message = "本地降级：模型调用失败，已回退本地规则。" if degraded else None
     return status, output, message, (perf_counter() - start) * 1000
 
 
@@ -387,6 +395,73 @@ def create_app(database):
         except (KeyError, IndexError, TypeError, AttributeError):
             raise HTTPException(502, "响应格式与所选接口不符。") from None
 
+    @app.post("/api/kanban/decompose", status_code=201)
+    def decompose_requirement(body: kanban.DecomposeRequest, request: Request):
+        session = model_session(request, body.connection)
+        try:
+            requirements = kanban.generate_decomposition(session, body)
+        except kanban.DecompositionError as error:
+            raise HTTPException(422, str(error)) from None
+        except (httpx.HTTPError, providers.ProviderError) as error:
+            raise HTTPException(502, provider_error(error)) from None
+        return {"items": kanban.save_decomposition(connect, body, requirements)}
+
+    @app.get("/api/kanban/settings")
+    def kanban_settings():
+        with connect() as conn:
+            return kanban.get_board_settings(conn)
+
+    @app.get("/api/kanban/projects")
+    def kanban_projects():
+        with connect() as conn:
+            return {"items": kanban.list_projects(conn)}
+
+    @app.put("/api/kanban/settings")
+    def save_kanban_settings(body: kanban.BoardSettings):
+        repo = body.repo.strip()
+        if repo:
+            try:
+                repo = git_tree.overview(repo)["path"]
+            except git_tree.GitError as error:
+                raise HTTPException(422, str(error)) from None
+        with connect() as conn:
+            return kanban.save_board_settings(conn, repo)
+
+    @app.post("/api/kanban/{item_id}/suggest-names")
+    def suggest_requirement_names(item_id: str, body: kanban.SuggestNamesRequest, request: Request):
+        with connect() as conn:
+            card = kanban.require_claimable(conn, item_id)
+        session = model_session(request, body.connection)
+        try:
+            return kanban.generate_names(
+                session, card, fallback_branch=kanban.claim_branch(item_id),
+                fallback_worktree=f"worktree-{item_id[:8]}",
+            )
+        except kanban.NamingError as error:
+            raise HTTPException(422, str(error)) from None
+        except (httpx.HTTPError, providers.ProviderError) as error:
+            raise HTTPException(502, provider_error(error)) from None
+
+    @app.post("/api/kanban/{item_id}/claim")
+    def claim_requirement(item_id: str, body: kanban.ClaimRequest):
+        with connect() as conn:
+            card = kanban.require_claimable(conn, item_id)
+            board = kanban.get_board_settings(conn)
+        repo = card.get("project_repo") or board["repo"]
+        if not repo:
+            raise HTTPException(409, "这条需求还没有绑定项目仓库。")
+        try:
+            created = git_tree.claim_worktree(
+                repo=repo, branch=body.branch.strip() or kanban.claim_branch(item_id),
+                path=body.path,
+            )
+        except git_tree.GitError as error:
+            raise HTTPException(422, str(error)) from None
+        return kanban.complete_claim(
+            connect, item_id, repo=created["repo"],
+            branch=created["branch"], worktree=created["path"],
+        )
+
     @app.get("/api/agents/active")
     def active_agents():
         # Only describe assigned work. Documents are read on demand for the selected step.
@@ -512,7 +587,7 @@ def create_app(database):
                 if body.local_only:
                     yield json.dumps({"type": "done", "status": "reply", "needs_context": True}) + "\n"
                     return
-                async for event in planner.chat(session, body.task, history, assets):
+                async for event in planner.chat(session, body.task, history, assets, body.summary):
                     yield json.dumps(event, ensure_ascii=False) + "\n"
                 return
             except (httpx.HTTPError, providers.ProviderError) as error:
@@ -524,6 +599,16 @@ def create_app(database):
             yield json.dumps({"type": "error", "message": message}, ensure_ascii=False) + "\n"
 
         return StreamingResponse(events(), media_type="application/x-ndjson", headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/chat/summary")
+    def summarize(body: SummaryRequest, request: Request):
+        session = model_session(request, body.connection)
+        history = [item.model_dump() for item in body.turns]
+        try:
+            summary = planner.summarize_history(session, body.previous, history)
+        except (httpx.HTTPError, providers.ProviderError) as error:
+            raise HTTPException(502, provider_error(error)) from None
+        return {"summary": summary}
 
     @app.post("/api/projects/{key}/plan", response_model=planner.Draft | planner.Feedback)
     def plan(key: str, body: PlanRequest, request: Request):

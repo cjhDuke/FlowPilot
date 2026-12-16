@@ -255,6 +255,53 @@ def test_sync_branch_api_records_operation(remote_repo, tmp_path):
         assert log["entries"][0]["status"] == "success"
 
 
+def test_remote_only_branch_is_listed_and_created_by_sync(remote_repo, tmp_path):
+    _, local, other = remote_repo
+    git(other, "switch", "-c", "feat/remote-only")
+    remote_sha = commit(other, "remote-only.txt", "from remote\n", "remote-only commit")
+    git(other, "push", "origin", "feat/remote-only")
+    assert git(local, "branch", "--list", "feat/remote-only") == ""
+    ref = "refs/remotes/origin/feat/remote-only"
+    assert git(local, "for-each-ref", "--format=%(refname)", ref) == ""
+
+    with TestClient(create_app(tmp_path / "remote-branches.sqlite3")) as client:
+        response = client.get("/api/git/remotes/branches", params={
+            "repo": str(local), "remote": "origin",
+        })
+        assert response.status_code == 200, response.text
+        assert "feat/remote-only" in response.json()["branches"]
+    assert git(local, "for-each-ref", "--format=%(refname)", ref) == ""
+
+    result = git_tree.sync_branch(
+        repo=str(local), branch="feat/remote-only", remote="origin",
+        direction="both",
+    )
+
+    assert any(step["action"] == "create" and step["status"] == "success"
+               for step in result["steps"])
+    assert "已从 origin/feat/remote-only 创建本地分支" in result["message"]
+    assert git(local, "rev-parse", "refs/heads/feat/remote-only") == remote_sha
+    assert git(local, "rev-parse", "--abbrev-ref", "feat/remote-only@{upstream}") == (
+        "origin/feat/remote-only"
+    )
+    assert git(local, "rev-parse", "--abbrev-ref", "HEAD") == "main"
+
+
+def test_sync_branch_rejects_push_when_local_branch_is_missing(remote_repo):
+    _, local, other = remote_repo
+    git(other, "switch", "-c", "feat/remote-only")
+    commit(other, "remote-only.txt", "from remote\n", "remote-only commit")
+    git(other, "push", "origin", "feat/remote-only")
+
+    with pytest.raises(git_tree.GitError, match="本地没有分支"):
+        git_tree.sync_branch(
+            repo=str(local), branch="feat/remote-only", remote="origin",
+            direction="local-to-remote",
+        )
+
+    assert git(local, "branch", "--list", "feat/remote-only") == ""
+
+
 @pytest.fixture
 def fork_repo(tmp_path, monkeypatch):
     monkeypatch.setenv("FLOWPILOT_GIT_PROXY", "direct")
@@ -375,3 +422,35 @@ def test_fork_sync_api_records_operation(fork_repo, tmp_path):
         log = client.get("/api/git/operations/log", params={"repo": str(local)}).json()
         assert log["entries"][0]["action"] == "fork-sync"
         assert log["entries"][0]["status"] == "success"
+
+
+def test_fork_branches_lists_remote_only_branch_without_touching_local_refs(
+    fork_repo, tmp_path,
+):
+    upstream, fork, local, upstream_writer, _ = fork_repo
+    git(upstream_writer, "branch", "feat/local-cuda-triton")
+    git(upstream_writer, "push", "origin", "feat/local-cuda-triton")
+    ref = "refs/remotes/upstream/feat/local-cuda-triton"
+    assert git(local, "for-each-ref", "--format=%(refname)", ref) == ""
+
+    with TestClient(create_app(tmp_path / "fork-branches.sqlite3")) as client:
+        response = client.get("/api/git/fork/branches", params={
+            "repo": str(local), "fork_remote": "origin", "upstream_remote": "upstream",
+        })
+        assert response.status_code == 200, response.text
+        result = response.json()
+
+    assert "feat/local-cuda-triton" in result["branches"]
+    assert "feat/local-cuda-triton" in result["upstream_branches"]
+    assert "feat/local-cuda-triton" not in result["fork_branches"]
+    assert result["errors"] == {}
+    assert git(local, "for-each-ref", "--format=%(refname)", ref) == ""
+
+    synced = git_tree.sync_fork(
+        repo=str(local), branch="feat/local-cuda-triton",
+        fork_remote="origin", upstream_remote="upstream",
+    )
+    assert synced["state"] == "synced"
+    assert git(fork, "rev-parse", "refs/heads/feat/local-cuda-triton") == git(
+        upstream, "rev-parse", "refs/heads/feat/local-cuda-triton",
+    )

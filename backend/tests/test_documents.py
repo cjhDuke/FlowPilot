@@ -3,7 +3,9 @@ import json
 import httpx
 import pytest
 
+import agents
 import document_tools
+import engine
 from test_milestone import fixture_flow, service, upload
 
 
@@ -308,4 +310,63 @@ def test_verify_quote_flexibility_and_boundaries(monkeypatch):
     monkeypatch.setattr(document_tools, "chat_completion", lambda *a, **kw: {"choices": [{"message": {"content": json.dumps(data_cross)}, "finish_reason": "stop"}]})
     with pytest.raises(ValueError, match="模型引用无法在原文定位"):
         document_tools.summarize(text_multi, "test-key")
+
+
+def test_external_failure_falls_back_to_local(monkeypatch):
+    text = "R1 学生可以按器材类别查询库存。\n"
+
+    def boom(*args, **kwargs):
+        raise httpx.ConnectError("网络不可用")
+
+    monkeypatch.setattr(engine, "extract", boom)
+    node = engine.Node(id="t", tool="extract", params={})
+    result, degraded = engine.evaluate(node, [text], lambda fid: text, "key")
+    assert degraded is True
+    tasks = json.loads(result)
+    assert tasks["items"][0]["task"] == "学生可以按器材类别查询库存。"
+
+
+def test_summarize_has_no_local_fallback(monkeypatch):
+    def boom(*args, **kwargs):
+        raise httpx.ConnectError("网络不可用")
+
+    monkeypatch.setattr(engine, "summarize", boom)
+    node = engine.Node(id="t", tool="summarize", params={})
+    with pytest.raises(httpx.ConnectError):
+        engine.evaluate(node, ["任意文本"], lambda fid: "任意文本", "key")
+
+
+def test_review_rejects_misaligned_finding_ids():
+    task = agents.Task(source="R1 查询库存", task="查询库存")
+
+    def handoff(role, ids):
+        return agents.Handoff(
+            role=role, tasks=[task],
+            findings=[agents.Finding(id=i, source="R1 查询库存", observation="o", action="a") for i in ids],
+        ).model_dump_json()
+
+    with pytest.raises(ValueError, match="编号"):
+        agents.review([handoff("risk", [1]), handoff("tester", [2])])
+
+
+def test_assess_online_rejects_unlocatable_source(monkeypatch):
+    raw = agents.TaskList(items=[agents.Task(source="R1 查询库存", task="查询库存")]).model_dump_json()
+
+    def fake_structured(text, instruction, schema, api_key):
+        return agents.Findings(items=[agents.Finding(id=1, source="虚构引用", observation="o", action="a")])
+
+    monkeypatch.setattr(agents, "structured", fake_structured)
+    with pytest.raises(ValueError, match="定位"):
+        agents.assess("risk", raw, "DeepSeek", "key", "risk")
+
+
+def test_review_emits_traceability_matrix():
+    task = agents.Task(source="R1 查询库存", task="查询库存")
+    risk = agents.Handoff(role="risk", tasks=[task],
+                          findings=[agents.Finding(id=1, source="R1 查询库存", observation="风险点", action="建议")]).model_dump_json()
+    tester = agents.Handoff(role="tester", tasks=[task],
+                            findings=[agents.Finding(id=1, source="R1 查询库存", observation="操作", action="预期")]).model_dump_json()
+    out = agents.review([risk, tester])
+    assert "需求追踪矩阵" in out
+    assert "| 查询库存 | 风险点 | 操作 | 预期 |" in out
 

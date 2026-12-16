@@ -34,7 +34,7 @@ def test_background_returns_after_persist_and_other_client_reads_progress(servic
     def blocked(node, inputs, read_file, api_key):
         entered.set()
         assert release.wait(5)
-        return "完成内容"
+        return "完成内容", False
 
     monkeypatch.setattr(main, "evaluate", blocked)
     response = client.post(path, json=payload())

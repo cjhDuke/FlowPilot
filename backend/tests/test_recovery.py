@@ -27,7 +27,7 @@ def test_backup_restore_serves_legacy_objects_and_readonly_source(tmp_path):
         assert "No real user data" in client.get(f"/api/runs/{run_id}/reports/report").text
         chat = client.get("/api/conversations/synthetic-conversation").json()
         assert chat["turns"][0]["error"] == "合成失败上下文"
-        assert set(chat) == {"id", "title", "updated", "project_id", "turns"}
+        assert set(chat) == {"id", "title", "updated", "project_id", "turns", "summary", "summary_count"}
         assert {"id", "title", "updated", "project_id"} == set(client.get("/api/conversations").json()[0])
         assert client.get("/api/settings/models").json()["activeId"] == "synthetic"
 
