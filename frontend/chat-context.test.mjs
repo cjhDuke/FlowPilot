@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {chatContext,confirmsPlan} from './dist/chat-context.js'
+import {chatContext,confirmsPlan,chatSummaryTurns} from './dist/chat-context.js'
 
 const asset = {id:'doc', name:'优化建议.md'}
 const goal = {prompt:'整理这份文档告诉我这份文档讲了什么', file:asset.name, scope:'A',
@@ -45,4 +45,13 @@ test('同供应商切换模型保留近六轮普通追问',()=>{
 test('先说目标再补附件时可以直接继续',()=>{
   const turn={prompt:'按章节总结这份文档',scope:'A',answer:'请添加文档',complete:true}
   assert.equal(chatContext([turn],'继续','A',asset).task,turn.prompt)
+})
+
+test('chatSummaryTurns 只返回同 scope/文件的已完成轮次',()=>{
+  const t=i=>({...goal,prompt:'任务'+i,scope:'A',complete:true,answer:'答案'+i})
+  const turns=[t(1),t(2),t(3),t(4),t(5),t(6),t(7),{...goal,scope:'B',prompt:'别的',answer:'B答案',complete:true}]
+  const msgs=chatSummaryTurns(turns,'A',asset)
+  assert.equal(msgs.length,14)
+  assert.deepEqual(msgs[0],{role:'user',content:'任务1'})
+  assert.deepEqual(msgs[1],{role:'assistant',content:'答案1'})
 })
