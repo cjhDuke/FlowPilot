@@ -95,6 +95,10 @@ def assess(tool, raw, mode, api_key, role):
     return Handoff(role=role, tasks=tasks, findings=findings).model_dump_json()
 
 
+def _table_cell(text):
+    return text.replace("|", "\\|").replace("\n", " ")
+
+
 def review(inputs):
     answers = {item.role: item for item in map(Handoff.model_validate_json, inputs)}
     risk, tester = answers["risk"], answers["tester"]
@@ -105,7 +109,14 @@ def review(inputs):
     for handoff, label in ((risk, "风险"), (tester, "验收")):
         if [item.id for item in handoff.findings] != list(range(1, n + 1)):
             raise ValueError(f"{label}评审的任务编号有遗漏、重复或越界，无法合并。")
+
     lines = [f"共核对 {n} 项任务，每项均含风险评审和验收设计。"]
+    rows = ["| 需求 | 风险 | 验收操作 | 预期结果 |", "| --- | --- | --- | --- |"]
+    for task, issue, case in zip(risk.tasks, risk.findings, tester.findings, strict=True):
+        rows.append(f"| {_table_cell(task.task)} | {_table_cell(issue.observation)} | "
+                    f"{_table_cell(case.observation)} | {_table_cell(case.action)} |")
+    lines.append("## 需求追踪矩阵\n\n" + "\n".join(rows))
+    lines.append("## 逐条详情")
     for i, (task, issue, case) in enumerate(zip(risk.tasks, risk.findings, tester.findings, strict=True), 1):
         lines.append(f"## {i}. {task.task}\n\n- 原文依据：{task.source}\n"
                      f"- 风险：{issue.observation}\n- 应对建议：{issue.action}\n"

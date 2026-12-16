@@ -359,3 +359,14 @@ def test_assess_online_rejects_unlocatable_source(monkeypatch):
     with pytest.raises(ValueError, match="定位"):
         agents.assess("risk", raw, "DeepSeek", "key", "risk")
 
+
+def test_review_emits_traceability_matrix():
+    task = agents.Task(source="R1 查询库存", task="查询库存")
+    risk = agents.Handoff(role="risk", tasks=[task],
+                          findings=[agents.Finding(id=1, source="R1 查询库存", observation="风险点", action="建议")]).model_dump_json()
+    tester = agents.Handoff(role="tester", tasks=[task],
+                            findings=[agents.Finding(id=1, source="R1 查询库存", observation="操作", action="预期")]).model_dump_json()
+    out = agents.review([risk, tester])
+    assert "需求追踪矩阵" in out
+    assert "| 查询库存 | 风险点 | 操作 | 预期 |" in out
+
