@@ -2194,6 +2194,50 @@ def create_worktree(repo=None, path="", branch="", create=True, start="HEAD",
             "base_sha": base_sha, "worktree": worktree}
 
 
+def claim_worktree(repo=None, branch="", path=""):
+    """Reuse the normal worktree path after proving main matches its fetched upstream."""
+    base = _repo(repo)
+    with _repo_lock(_repo_key(base)):
+        name = _branch_name(base, branch)
+        main_sha = _local_branch_tip(base, "main")
+        if not main_sha:
+            raise GitError("本地没有 main 分支，无法领取需求。")
+        upstream = _text(_run(
+            base, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "main@{upstream}"],
+            check=False,
+        )).strip()
+        if not upstream:
+            raise GitError("本地 main 没有设置上游分支，无法确认是否一致。")
+        remote_name, separator, remote_branch = upstream.partition("/")
+        if not separator or remote_branch != "main":
+            raise GitError(f"本地 main 的上游是 {upstream}，不是 main 分支。")
+        remote_name = _remote_name(base, remote_name)
+        fetch_remote(repo=str(base), remote=remote_name, prune=True)
+        upstream_ref = f"refs/remotes/{remote_name}/main"
+        upstream_sha = _text(_run(
+            base, ["rev-parse", "--verify", f"{upstream_ref}^{{commit}}"], check=False,
+        )).strip()
+        if not upstream_sha:
+            raise GitError(f"远端 {remote_name} 没有 main 分支，无法领取需求。")
+        if main_sha != upstream_sha:
+            ahead, behind = _branch_relation(base, main_sha, upstream_sha)
+            raise GitError(
+                f"本地 main 与 {remote_name}/main 不一致（领先 {ahead}，落后 {behind}）。"
+                "请先同步，再领取需求；未创建分支和工作树。"
+            )
+        created = create_worktree(
+            repo=str(base), path=path, branch=name, create=True,
+            start=main_sha, mode="branch", base="main",
+        )
+        created.update({
+            "repo": str(base),
+            "main_sha": main_sha,
+            "upstream": upstream,
+            "upstream_sha": upstream_sha,
+        })
+        return created
+
+
 def delete_worktree(repo=None, path="", force=False):
     base = _repo(repo)
     target, worktree = _worktree_at(base, path)
@@ -3483,6 +3527,7 @@ def topology(conn, repo=None, integration="", branch="", scope="all", branches=N
     else:
         lanes = []
     lanes.sort(key=lambda lane: (lane["merged"], -lane["ahead"], lane["branch"].casefold()))
+    all_lanes = lanes
     merged_local_refs = [lane["branch"] for lane in lanes if lane["merged"]]
     graph_data = graph(base)
     if focus:
@@ -3533,6 +3578,7 @@ def topology(conn, repo=None, integration="", branch="", scope="all", branches=N
         "merged_remote_refs": merged_remote_refs,
         "mainline": mainline,
         "lanes": lanes,
+        "all_lanes": all_lanes,
         "worktrees": worktrees,
         "refs": branches,
         "head": info["head"],

@@ -11,7 +11,8 @@ export function createControls(React, glass, createPortal, ToolIcon) {
   const trash=glyph('M3 6h18M10 3h4M6 6l1 15h10l1-15M10 10v7m4-7v7')
   const check=glyph('M4 12l5 5L20 6')
   const chevron=glyph('M6 9l6 6 6-6')
-  function Choice({items,value,onValueChange,disabled=false,placeholder='请选择','aria-label':label,className=''}) {
+  function Choice({items,value,onValueChange,disabled=false,placeholder='请选择','aria-label':label,className='',
+    onItemRemove}) {
     const trigger=useRef(null), menu=useRef(null), id=useId()
     const [index,setIndex]=useState(-1)
     const selected=items.findIndex(item=>item.value===value)
@@ -27,6 +28,12 @@ export function createControls(React, glass, createPortal, ToolIcon) {
       const key=e.key
       if(key==='Tab'){close();return}
       if(key==='Escape'&&!open)return
+      if(open&&key==='Delete'&&onItemRemove&&items[index]?.removable!==false){
+        e.preventDefault()
+        e.stopPropagation()
+        onItemRemove(items[index].value)
+        return
+      }
       if(!['ArrowDown','ArrowUp','Home','End','Enter',' ','Escape'].includes(key))return
       e.preventDefault()
       e.stopPropagation()
@@ -96,10 +103,18 @@ export function createControls(React, glass, createPortal, ToolIcon) {
         h('span',{className:'choice-value'},h('span',null,current),chevron)),
       open && createPortal(h(Glass,{ref:menu,id,role:'listbox','aria-label':label,className:'fp-options',
         onMouseDown:e=>e.preventDefault()},
-        ...items.map(({label:text,value:key},i)=>h('div',{
+        ...items.map(({label:text,value:key,removable=true},i)=>h('div',{
           key,id:id+'-'+i,role:'option','aria-selected':i===selected,'data-highlight':i===index,
+          title:onItemRemove&&removable?`${text}（右键移除）`:undefined,
+          onContextMenu:onItemRemove&&removable?e=>{
+            e.preventDefault()
+            e.stopPropagation()
+            onItemRemove(key)
+          }:undefined,
           onPointerMove:e=>{if(e.pointerType==='mouse' && i!==index)setIndex(i)},
-          onClick:()=>choose(i)},h('span',null,text),i===selected&&check))),
+          onClick:()=>choose(i)},
+        h('span',{className:'fp-option-label'},text),
+        i===selected&&check))),
         // Stay in the native dialog's top layer, outside its scrolling card.
         trigger.current.closest('dialog, .fp-shell')))
   }

@@ -41,6 +41,41 @@ function problemText(problem) {
   return String(problem?.message || problem || '').replace(/^Error:\s*/, '')
 }
 
+export function createReadAborters() {
+  const active = new Map()
+  return {
+    start(kind) {
+      active.get(kind)?.abort()
+      const controller = new AbortController()
+      active.set(kind, controller)
+      return controller
+    },
+    finish(kind, controller) {
+      if (active.get(kind) !== controller) return false
+      active.delete(kind)
+      return true
+    },
+    abortAll() {
+      for (const controller of active.values()) controller.abort()
+      active.clear()
+    },
+  }
+}
+
+async function requestRead(path, signal) {
+  const response = await fetch('/api' + path, {method: 'GET', signal})
+  if (!response.ok) {
+    let detail = ''
+    try {
+      const body = await response.json()
+      detail = typeof body?.detail === 'string'
+        ? body.detail : JSON.stringify(body?.detail)
+    } catch { /* Keep the HTTP status when no JSON error body is available. */ }
+    throw new Error(detail || `请求失败（HTTP ${response.status}）`)
+  }
+  return response.status === 204 ? null : response.json()
+}
+
 function dateText(value) {
   if (!value) return ''
   const date = new Date(value)
@@ -95,7 +130,7 @@ export function defaultForkSyncBranch({
 }
 
 export function createGitHubPR(React, glass, request, Choice) {
-  const {createElement: h, useEffect, useState} = React
+  const {createElement: h, useEffect, useRef, useState} = React
   const {Button, Input, Modal, SegmentedControl} = glass
   const btn = (label, onClick, props = {}) => h(Button, {type: 'button', onClick, ...props}, label)
   const externalIcon = h('svg', {
@@ -174,9 +209,11 @@ export function createGitHubPR(React, glass, request, Choice) {
     const [forkRemoteBranches, setForkRemoteBranches] = useState([])
     const [forkBranchesNotice, setForkBranchesNotice] = useState('')
     const [upstreamUrl, setUpstreamUrl] = useState('')
+    const reads = useRef(null)
+    if (!reads.current) reads.current = createReadAborters()
 
-    const locked = busy || loginPending || listBusy || detailBusy || createBusy
-      || commentBusy || forkBusy
+    const closeBlocked = busy || createBusy || commentBusy || forkBusy
+    const locked = closeBlocked || loginPending || listBusy || detailBusy
     const repository = status?.repository
     const repoName = repository?.full_name || ''
     const localBranches = (data?.refs || [])
@@ -230,6 +267,25 @@ export function createGitHubPR(React, glass, request, Choice) {
       upstreamDefault: upstreamRepo?.default_branch,
       mainBranch: data?.main,
     })
+
+    function abortReads(resetBusy = false) {
+      reads.current.abortAll()
+      if (!resetBusy) return
+      setListBusy(false)
+      setDetailBusy(false)
+      setChecksBusy(false)
+    }
+
+    function closeDialog() {
+      abortReads(true)
+      onOpenChange?.(false)
+    }
+
+    useEffect(() => {
+      if (!open) abortReads(true)
+    }, [open])
+
+    useEffect(() => () => reads.current?.abortAll(), [])
 
     useEffect(() => {
       if (!open) {
@@ -426,17 +482,22 @@ export function createGitHubPR(React, glass, request, Choice) {
       setListBusy(true)
       setListLoaded(false)
       setError('')
+      const controller = reads.current.start('list')
       try {
-        const result = await request('/github/pulls' + withRepo(repo, {
+        const result = await requestRead('/github/pulls' + withRepo(repo, {
           state: nextFilter, per_page: 100, page: 1, include_checks: 1,
-        }))
+        }), controller.signal)
+        if (controller.signal.aborted) return
         setListItems(result.pulls || [])
       } catch (problem) {
+        if (controller.signal.aborted) return
         setListItems([])
         setError(problemText(problem))
       } finally {
-        setListBusy(false)
-        setListLoaded(true)
+        if (reads.current.finish('list', controller)) {
+          setListBusy(false)
+          setListLoaded(true)
+        }
       }
     }
 
@@ -464,8 +525,12 @@ export function createGitHubPR(React, glass, request, Choice) {
       }
       setDetailBusy(true)
       setChecksError('')
+      const controller = reads.current.start('detail')
       try {
-        const result = await request(`/github/pulls/${number}` + withRepo(repo))
+        const result = await requestRead(
+          `/github/pulls/${number}` + withRepo(repo), controller.signal,
+        )
+        if (controller.signal.aborted) return
         setDetail(result)
         setChecksUpdated(Date.now())
         setEditForm({
@@ -473,9 +538,10 @@ export function createGitHubPR(React, glass, request, Choice) {
           body: result.pull?.body || '',
         })
       } catch (problem) {
+        if (controller.signal.aborted) return
         setDetailError(problemText(problem))
       } finally {
-        setDetailBusy(false)
+        if (reads.current.finish('detail', controller)) setDetailBusy(false)
       }
     }
 
@@ -502,13 +568,18 @@ export function createGitHubPR(React, glass, request, Choice) {
       if (!number || checksBusy) return
       setChecksBusy(true)
       setChecksError('')
+      const controller = reads.current.start('checks')
       try {
-        const result = await request(`/github/pulls/${number}/checks` + withRepo(repo))
+        const result = await requestRead(
+          `/github/pulls/${number}/checks` + withRepo(repo), controller.signal,
+        )
+        if (controller.signal.aborted) return
         applyChecksResult(number, result)
       } catch (problem) {
+        if (controller.signal.aborted) return
         setChecksError(problemText(problem))
       } finally {
-        setChecksBusy(false)
+        if (reads.current.finish('checks', controller)) setChecksBusy(false)
       }
     }
 
@@ -1000,7 +1071,7 @@ export function createGitHubPR(React, glass, request, Choice) {
           h('div', {className: 'github-pr-detail-actions'},
             btn('返回列表', () => { setView('list'); loadList(filter) }),
             btn('重新连接', () => setView('connect')),
-            btn('关闭', () => onOpenChange?.(false))))
+            btn('关闭', closeDialog)))
       }
       if (!detail?.pull) {
         return h('div', {className: 'github-pr-body'},
@@ -1342,7 +1413,7 @@ export function createGitHubPR(React, glass, request, Choice) {
     let footer = null
     if (upstreamRequired) {
       footer = h(React.Fragment, null,
-        btn('关闭', () => onOpenChange?.(false), {disabled: busy}),
+        btn('关闭', closeDialog, {disabled: busy}),
         h(Button, {type: 'submit', form: 'github-upstream-configure-form', variant: 'filled',
           loading: busy, disabled: busy || !upstreamUrl.trim()}, '保存并配置'))
     } else if (view === 'connect') {
@@ -1352,7 +1423,7 @@ export function createGitHubPR(React, glass, request, Choice) {
       } else {
         const loggedIn = !!status?.connected
         footer = h(React.Fragment, null,
-          btn('关闭', () => onOpenChange?.(false), {disabled: busy}),
+          btn('关闭', closeDialog, {disabled: busy}),
           h(Button, {
             type: 'button', variant: 'filled', loading: busy, disabled: busy,
             onClick: () => beginLogin({
@@ -1371,24 +1442,24 @@ export function createGitHubPR(React, glass, request, Choice) {
         createForm.push ? '推送并创建 PR' : '创建 Pull Request'))
     } else if (view === 'fork') {
       footer = h(React.Fragment, null,
-        btn('关闭', () => onOpenChange?.(false), {disabled: forkBusy}),
+        btn('关闭', closeDialog, {disabled: closeBlocked}),
         h(Button, {type: 'submit', form: 'github-fork-sync-form', variant: 'filled',
           loading: forkBusy, disabled: forkBusy || !forkEnabled || !forkBranch},
         '从上游同步到 Fork'))
     } else if (view === 'detail') {
       footer = h(React.Fragment, null,
         btn('返回列表', () => { setView('list'); loadList(filter) }, {disabled: locked}),
-        btn('关闭', () => onOpenChange?.(false), {disabled: locked}))
+        btn('关闭', closeDialog, {disabled: closeBlocked}))
     } else {
       footer = h(React.Fragment, null,
-        btn('关闭', () => onOpenChange?.(false), {disabled: locked}))
+        btn('关闭', closeDialog, {disabled: closeBlocked}))
     }
 
     return h(Modal, {
       className: 'fp-dialog gt-dialog github-pr-dialog',
       open, title, closeButton: true,
       onOpenChange: next => {
-        if (!next && (loginPending || !locked)) onOpenChange?.(false)
+        if (!next && (loginPending || !closeBlocked)) closeDialog()
       },
       footer,
     }, body())

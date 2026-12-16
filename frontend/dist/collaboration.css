@@ -21,8 +21,13 @@
 .kanban-summary{display:flex;align-items:baseline;gap:9px;min-width:0;margin-right:auto}
 .kanban-summary strong{font-size:15px;font-weight:600;color:var(--navy);white-space:nowrap}
 .kanban-summary span{font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kanban-repo-btn{max-width:260px}
 .kanban-search{width:min(300px,36vw);flex:none}
 .kanban-error{margin:0;color:#a12421;font-size:13px;padding:2px 4px}
+.kanban-notice{
+  margin:0;padding:8px 11px;border-radius:10px;background:#e8f5ec;color:#286344;
+  font-size:12px;line-height:1.55;overflow-wrap:anywhere;
+}
 .kanban-board{
   display:grid;grid-template-columns:repeat(4,minmax(220px,1fr));gap:13px;
   flex:1;min-height:0;overflow:auto;padding:2px 2px 12px;
@@ -74,6 +79,12 @@
   margin:5px 0 0;font-size:12px;line-height:1.55;color:#4c5e79;
   display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;
 }
+.kanban-worktree{
+  display:grid;gap:2px;margin-top:7px;padding:6px 8px;border-radius:8px;
+  background:#eef3fa;color:#536784;font-size:10px;
+}
+.kanban-worktree span{font-weight:600;color:#36577f}
+.kanban-worktree code{display:block;font-size:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .kanban-tags{display:flex;flex-wrap:wrap;gap:4px;margin-top:7px}
 .kanban-tags span{border-radius:999px;padding:1px 7px;background:#eef3fa;color:#526784;font-size:10px;line-height:1.6}
 .kanban-card-foot{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:9px;padding-top:8px;border-top:1px solid #dbe5f22e}
@@ -81,6 +92,13 @@
 .kanban-assignee>span,.kanban-assignee small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .kanban-card-foot>.kanban-assignee::first-letter{font-weight:700}
 .kanban-assignee small{max-width:92px;font-size:11px}
+.kanban-card-actions{display:flex;align-items:center;gap:5px;flex:none;margin-left:auto}
+.kanban-claim-btn{
+  height:25px;padding:0 10px;border:0;border-radius:999px;background:#2f66ca;color:#fff;
+  font:inherit;font-size:11px;font-weight:600;cursor:pointer;
+}
+.kanban-claim-btn:hover{background:#2458b8}
+.kanban-claim-btn:focus-visible{outline:2px solid #1f55b5;outline-offset:2px}
 .kanban-move{display:flex;gap:2px;flex:none}
 .kanban-move button{
   width:25px;height:25px;border:0;border-radius:9px;display:grid;place-items:center;
@@ -93,10 +111,28 @@
   text-align:center;font-size:12px;color:#6a7990;
 }
 .kanban-dialog{--lg-modal-width:520px}
+.kanban-claim-dialog{--lg-modal-width:580px}
 .kanban-form,.git-note-form{display:grid;justify-items:stretch;gap:12px;line-height:1.6}
 .kanban-form label,.git-note-form label{display:grid;gap:5px;font-size:13px;color:#314766}
 .kanban-form-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 .kanban-form .lg-input,.git-note-form .lg-input,.kanban-form .fp-choice{max-width:none;width:100%}
+.kanban-agent-box{
+  display:grid;gap:9px;padding:12px 13px;border:1px solid #cbd9ef;border-radius:12px;
+  background:linear-gradient(135deg,#f5f9ff,#edf4ff);box-shadow:inset 0 1px 0 #ffffffb8;
+}
+.kanban-agent-head{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.kanban-agent-head strong{font-size:13px;font-weight:650;color:#25456f}
+.kanban-agent-head span{font-size:11px;color:#60799a}
+.kanban-agent-note{margin:0;font-size:11px;line-height:1.55;color:#5d7190}
+.kanban-claim-copy{margin:0;color:#405674;font-size:13px;line-height:1.65}
+.kanban-claim-copy strong{color:#1f3658;font-weight:650}
+.kanban-claim-repo{
+  display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 10px;
+  border-radius:10px;background:#eef3fa;
+}
+.kanban-claim-repo>div{display:grid;gap:2px;min-width:0}
+.kanban-claim-repo span{font-size:11px;color:#60748f}
+.kanban-claim-repo code{display:block;font-size:12px;color:#2b4c77;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .kanban-textarea,.git-note-text{
   width:100%;min-height:92px;resize:vertical;border:1px solid #6b8cb338;border-radius:16px;
   padding:11px 13px;background:#ffffffc7;color:var(--navy);font:inherit;font-size:14px;line-height:1.65;outline:none;

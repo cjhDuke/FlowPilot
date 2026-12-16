@@ -31,6 +31,53 @@ export function visibleCards(cards, query = '') {
   ].join(' ').toLocaleLowerCase().includes(needle))
 }
 
+export function parseTags(value = '') {
+  return [...new Set(String(value).split(/[,，]/).map(tag => tag.trim()).filter(Boolean))].slice(0, 10)
+}
+
+export function decompositionAgentOptions(profiles = []) {
+  return (Array.isArray(profiles) ? profiles : [])
+    .filter(profile => profile?.key && String(profile.model || '').trim())
+    .map(profile => ({
+      value: profile.id,
+      label: `${profile.name || '未命名供应商'} · ${String(profile.model).trim()}`,
+    }))
+}
+
+export function claimBranchName(id) {
+  const prefix = String(id || '').slice(0, 8)
+  return prefix ? `requirement/${prefix}` : 'requirement/…'
+}
+
+export function agentConnection(profile) {
+  return {
+    protocol: profile.protocol,
+    base_url: String(profile.base_url || '').trim().replace(/\/+$/, ''),
+    model: String(profile.model || '').trim(),
+  }
+}
+
+export function suggestedWorktreePath(repository, name) {
+  const folder = String(name || '').trim()
+  if (!folder) return ''
+  const repo = String(repository || '').trim().replace(/[\\/]+$/, '')
+  const slash = Math.max(repo.lastIndexOf('\\'), repo.lastIndexOf('/'))
+  if (!repo || slash < 0) return folder
+  const separator = repo[slash] === '\\' ? '\\' : '/'
+  return repo.slice(0, slash) + separator + folder
+}
+
+export function decompositionPayload(form, profile) {
+  return {
+    title: String(form.title || '').trim(),
+    detail: String(form.detail || '').trim(),
+    priority: form.priority || 'medium',
+    assignee: String(form.assignee || '').trim(),
+    tags: parseTags(form.tags),
+    connection: agentConnection(profile),
+  }
+}
+
 export function nextPosition(cards, status, beforeId = null, movingId = null) {
   const column = sortCards(cards).filter(card => card.status === status && card.id !== movingId)
   if (!beforeId) return column.length ? Number(column.at(-1).position) + 1000 : 1000
