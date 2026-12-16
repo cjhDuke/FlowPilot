@@ -153,12 +153,41 @@ def summarize_history(session, previous, turns):
 
 MEMORY_EXTRACT_SYSTEM = (
     "你是 FlowPilot 的记忆提炼器。从用户与助手的对话中提炼值得长期记住的稳定信息。"
-    "只输出一个 JSON 数组，每个元素形如 {\"category\": \"...\", \"content\": \"...\"}。"
+    "输出一个 JSON 对象，形如 {\"items\":[{\"category\":\"preference\",\"content\":\"用户习惯用中文回答\"}]}，"
+    "不要任何解释、前言或 markdown 代码块。"
     "category 只能是 preference（用户偏好）、convention（项目约定）、decision（已做决定）、"
     "todo（待办约束）、fact（事实背景）。content 用一句中文说清楚。"
-    "不要编造、不要记录一次性闲聊、密钥或文档正文。没有值得记的就输出 []。"
+    "不要编造、不要记录一次性闲聊、密钥或文档正文。没有值得记的就输出 {\"items\":[]}。"
 )
 MEMORY_CATEGORIES = ("preference", "convention", "decision", "todo", "fact")
+
+
+def _parse_memory_items(text):
+    """从模型回复里鲁棒地取出记忆 JSON 数组；失败返回 None。"""
+    candidate = text.strip()
+    if candidate.startswith("```"):
+        candidate = candidate.strip("`").strip()
+        if candidate.lower().startswith("json"):
+            candidate = candidate[4:].strip()
+    try:
+        data = json.loads(candidate)
+    except (json.JSONDecodeError, ValueError):
+        data = None
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict) and isinstance(data.get("items"), list):
+        return data["items"]
+    # 模型常在 JSON 前加前言，退而求其次抽取第一个 [ 到最后一个 ]。
+    start = candidate.find("[")
+    end = candidate.rfind("]")
+    if start != -1 and end > start:
+        try:
+            data = json.loads(candidate[start:end + 1])
+        except (json.JSONDecodeError, ValueError):
+            data = None
+        if isinstance(data, list):
+            return data
+    return None
 
 
 def extract_memory(session, turns):
@@ -169,17 +198,11 @@ def extract_memory(session, turns):
         {"role": "system", "content": MEMORY_EXTRACT_SYSTEM},
         {"role": "user", "content": dialogue},
     ]
-    result = providers.complete(session.connection, session.key, messages, 600)
+    result = providers.complete(session.connection, session.key, messages, 1000,
+                                response_format={"type": "json_object"})
     text = result["choices"][0]["message"]["content"].strip()
-    if text.startswith("```"):
-        text = text.strip("`").strip()
-        if text.lower().startswith("json"):
-            text = text[4:].strip()
-    try:
-        items = json.loads(text)
-    except json.JSONDecodeError:
-        items = []
-    if not isinstance(items, list):
+    items = _parse_memory_items(text)
+    if items is None:
         return []
     cleaned = []
     for item in items:

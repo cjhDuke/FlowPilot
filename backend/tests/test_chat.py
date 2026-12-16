@@ -354,6 +354,17 @@ def test_planner_extract_memory_parses_and_filters(monkeypatch):
     assert items == [{"category": "preference", "content": "报告用 Markdown"}]
 
 
+def test_parse_memory_items_handles_prose_and_wrappers():
+    from planner import _parse_memory_items
+    assert _parse_memory_items('好的，以下是提炼的记忆：\n[{"category":"fact","content":"三人"}]') == [
+        {"category": "fact", "content": "三人"}]
+    assert _parse_memory_items('{"items":[{"category":"preference","content":"中文"}]}') == [
+        {"category": "preference", "content": "中文"}]
+    assert _parse_memory_items('```json\n[{"category":"todo","content":"补报告"}]\n```') == [
+        {"category": "todo", "content": "补报告"}]
+    assert _parse_memory_items('没有值得记录的') is None
+
+
 def test_extract_memory_endpoint_saves(service, monkeypatch):
     client, path, _ = service
 

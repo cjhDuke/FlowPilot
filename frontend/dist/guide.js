@@ -112,7 +112,7 @@ export function createGuide(React,{Button},request,upload) {
             request('/memory/extract','POST',{connection,project_id:projectId,turns:[
               {role:'user',content:turn.prompt},
               {role:'assistant',content:turn.answer.slice(0,6000)},
-            ]},chosen.key).then(()=>loadMemories()).catch(()=>{})
+            ]},chosen.key).then(()=>loadMemories()).catch(error=>console.warn('记忆提取失败', error))
           }
           if(result.needs_context){
             onDelta('供应商已切换。要将此前最多 6 轮对话发送给 '+chosen.name+'（'+chosen.base_url+'）并继续吗？')
