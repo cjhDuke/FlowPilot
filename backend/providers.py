@@ -17,6 +17,21 @@ REQUEST_TIMEOUT = 90.0
 MAX_RESPONSE_BYTES = 10 * 1024 * 1024
 
 
+def estimate_tokens(text: str) -> int:
+    """粗略估算 token 数：CJK 及全角标点按 1 字 1 token，其余按 4 字符 1 token。"""
+    if not text:
+        return 0
+    cjk = 0
+    other = 0
+    for ch in text:
+        code = ord(ch)
+        if (0x2E80 <= code <= 0x9FFF) or (0xF900 <= code <= 0xFAFF) or (0xFF00 <= code <= 0xFFEF):
+            cjk += 1
+        elif not ch.isspace():
+            other += 1
+    return cjk + (other + 3) // 4
+
+
 class ProviderError(ValueError):
     """Safe error suitable for showing to the user."""
 

@@ -105,3 +105,33 @@ def test_rejects_invalid_or_secret_fields_without_saving(service, body):
         response = client.put("/api/conversations/550e8400-e29b-41d4-a716-446655440002", json=body)
         assert response.status_code == 422
         assert client.get("/api/conversations").json() == []
+
+
+def test_summary_persists_and_restores(service):
+    make_app, connect = service
+    with connect() as conn:
+        conn.execute("INSERT INTO project(id) VALUES(?)", ("project-1",))
+    with make_app() as client:
+        item_id = "550e8400-e29b-41d4-a716-446655440003"
+        assert client.put(f"/api/conversations/{item_id}", json={
+            "turns": [{"prompt": "整理文档", "answer": "好的"}],
+            "project_id": "project-1",
+            "summary": "用户要整理文档。",
+            "summary_count": 3,
+        }).status_code == 204
+        item = client.get(f"/api/conversations/{item_id}").json()
+        assert item["summary"] == "用户要整理文档。"
+        assert item["summary_count"] == 3
+
+
+def test_migration_adds_summary_columns(service):
+    make_app, connect = service
+    with connect() as conn:
+        conn.execute("DROP TABLE IF EXISTS conversation")
+        conn.execute("""CREATE TABLE conversation (
+            id TEXT PRIMARY KEY, title TEXT NOT NULL, updated INTEGER NOT NULL,
+            project_id TEXT, turns TEXT NOT NULL)""")
+    make_app()
+    with connect() as conn:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(conversation)")}
+        assert {"summary", "summary_count"} <= cols

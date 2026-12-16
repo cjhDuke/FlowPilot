@@ -5,7 +5,7 @@ from time import time_ns
 
 from engine import Workflow
 from fastapi import APIRouter, HTTPException, Response
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class Turn(BaseModel):
@@ -20,6 +20,7 @@ class Turn(BaseModel):
     complete: bool | None = None
     workflow: Workflow | None = None
     asset_id: str | None = None
+    usage: dict | None = None
 
 
 class ConversationUpdate(BaseModel):
@@ -27,6 +28,8 @@ class ConversationUpdate(BaseModel):
 
     turns: list[Turn]
     project_id: str | None = None
+    summary: str = Field(default="", max_length=8000)
+    summary_count: int = Field(default=0, ge=0)
 
 
 def init(conn):
@@ -37,9 +40,16 @@ def init(conn):
             title TEXT NOT NULL,
             updated INTEGER NOT NULL,
             project_id TEXT REFERENCES project(id) ON DELETE SET NULL,
-            turns TEXT NOT NULL
+            turns TEXT NOT NULL,
+            summary TEXT NOT NULL DEFAULT '',
+            summary_count INTEGER NOT NULL DEFAULT 0
         )"""
     )
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(conversation)").fetchall()}
+    if "summary" not in existing:
+        conn.execute("ALTER TABLE conversation ADD COLUMN summary TEXT NOT NULL DEFAULT ''")
+    if "summary_count" not in existing:
+        conn.execute("ALTER TABLE conversation ADD COLUMN summary_count INTEGER NOT NULL DEFAULT 0")
 
 
 def register(app, connect):
@@ -58,19 +68,21 @@ def register(app, connect):
     def save_conversation(conversation_id: str, body: ConversationUpdate):
         turns = []
         for turn in body.turns:
-            absent = {key for key in ("asset_id", "workflow") if getattr(turn, key) is None}
+            absent = {key for key in ("asset_id", "workflow", "usage") if getattr(turn, key) is None}
             turns.append(turn.model_dump(exclude=absent))
         title = turns[0]["prompt"] if turns else ""
         updated = time_ns() // 1_000_000
         with connect() as conn:
             try:
                 conn.execute(
-                    """INSERT INTO conversation(id,title,updated,project_id,turns)
-                       VALUES(?,?,?,?,?)
+                    """INSERT INTO conversation(id,title,updated,project_id,turns,summary,summary_count)
+                       VALUES(?,?,?,?,?,?,?)
                        ON CONFLICT(id) DO UPDATE SET title=excluded.title,
-                         updated=excluded.updated,project_id=excluded.project_id,turns=excluded.turns""",
+                         updated=excluded.updated,project_id=excluded.project_id,turns=excluded.turns,
+                         summary=excluded.summary,summary_count=excluded.summary_count""",
                     (conversation_id, title, updated, body.project_id,
-                     json.dumps(turns, ensure_ascii=False, separators=(",", ":"))),
+                     json.dumps(turns, ensure_ascii=False, separators=(",", ":")),
+                     body.summary, body.summary_count),
                 )
             except Exception as error:
                 # Preserve normal database failures while returning a clear 404 for
@@ -84,7 +96,7 @@ def register(app, connect):
     def get_conversation(conversation_id: str):
         with connect() as conn:
             row = conn.execute(
-                "SELECT id,title,updated,project_id,turns FROM conversation WHERE id=?",
+                "SELECT id,title,updated,project_id,turns,summary,summary_count FROM conversation WHERE id=?",
                 (conversation_id,),
             ).fetchone()
             if row is None:

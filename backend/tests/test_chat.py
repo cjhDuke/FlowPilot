@@ -39,11 +39,13 @@ def test_chat_without_files_streams_greeting_and_multiturn_history(service, monk
     before = client.get("/api/projects").json()
     reply = client.post("/api/chat", headers=AUTH, json=chat_body())
     assert reply.status_code == 200
-    assert events(reply) == [
+    streamed = events(reply)
+    assert streamed[:2] == [
         {"type": "delta", "text": "你好"},
         {"type": "delta", "text": "，有什么可以帮你？"},
-        {"type": "done", "status": "reply"},
     ]
+    assert streamed[2]["type"] == "done" and streamed[2]["status"] == "reply"
+    assert set(streamed[2]["usage"]) == {"prompt_tokens", "completion_tokens", "total_tokens"}
 
     history = [
         {"role": "user", "content": "我想处理一份文件"},
@@ -77,7 +79,8 @@ def test_planner_chat_emits_first_delta_before_upstream_finishes(monkeypatch):
         assert first == {"type": "delta", "text": "hello"}
         assert not reached_end
         rest = [item async for item in output]
-        assert rest == [{"type": "done", "status": "reply"}]
+        assert rest[0]["type"] == "done" and rest[0]["status"] == "reply"
+        assert "usage" in rest[0]
 
     asyncio.run(scenario())
 
@@ -252,3 +255,65 @@ def test_simple_summary_uses_bound_file_without_remote_planning(service, monkeyp
     upload(client, path, "需求样例.txt")
     body.update(task=prompt)
     assert events(client.post("/api/chat", headers=AUTH, json=body))[-1]["needs_context"]
+
+
+def test_chat_injects_summary_into_context(service, monkeypatch):
+    client, _, _ = service
+    seen = []
+
+    async def stream(connection, key, messages, max_tokens):
+        seen.extend(messages)
+        yield "好的"
+
+    monkeypatch.setattr(providers, "stream_text", stream, raising=False)
+    reply = client.post("/api/chat", headers=AUTH,
+                        json=chat_body("继续", summary="此前讨论过导出报表，决定用 CSV。"))
+    assert reply.status_code == 200
+    assert "此前讨论过导出报表" in seen[0]["content"]
+
+
+def test_summary_endpoint_compresses_turns(service, monkeypatch):
+    client, _, _ = service
+    captured = []
+
+    def complete(connection, key, messages, max_tokens, **options):
+        captured.append(messages)
+        return {"choices": [{"message": {"content": "压缩后的摘要"}}]}
+
+    monkeypatch.setattr(providers, "complete", complete)
+    reply = client.post("/api/chat/summary", headers=AUTH, json={
+        "connection": CONNECTION,
+        "previous": "之前：要导出报表。",
+        "turns": [
+            {"role": "user", "content": "改一下颜色"},
+            {"role": "assistant", "content": "好的，已改。"},
+        ],
+    })
+    assert reply.status_code == 200
+    assert reply.json() == {"summary": "压缩后的摘要"}
+    user_message = captured[0][1]["content"]
+    assert "要导出报表" in user_message
+    assert "改一下颜色" in user_message
+
+
+def test_estimate_tokens_counts_cjk_and_ascii():
+    assert providers.estimate_tokens("") == 0
+    assert providers.estimate_tokens("你好") == 2
+    assert providers.estimate_tokens("hello") == 2
+    assert providers.estimate_tokens("你好 hello") == 4
+
+
+def test_chat_done_event_includes_estimated_usage(service, monkeypatch):
+    client, _, _ = service
+
+    async def stream(connection, key, messages, max_tokens):
+        yield "你好，有什么可以帮你？"
+
+    monkeypatch.setattr(providers, "stream_text", stream, raising=False)
+    reply = events(client.post("/api/chat", headers=AUTH, json=chat_body("帮我规划")))
+    done = reply[-1]
+    assert done["type"] == "done"
+    assert set(done["usage"]) == {"prompt_tokens", "completion_tokens", "total_tokens"}
+    assert done["usage"]["prompt_tokens"] > 0
+    assert done["usage"]["completion_tokens"] > 0
+    assert done["usage"]["total_tokens"] == done["usage"]["prompt_tokens"] + done["usage"]["completion_tokens"]

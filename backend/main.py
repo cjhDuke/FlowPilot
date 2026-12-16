@@ -104,6 +104,13 @@ class ChatRequest(PlanRequest):
     project_id: str | None = None
     local_only: bool = False
     history: list[ChatMessage] = Field(default_factory=list, max_length=12)
+    summary: str | None = Field(default=None, max_length=8000)
+
+
+class SummaryRequest(Contract):
+    connection: providers.Connection
+    previous: str = Field(default="", max_length=8000)
+    turns: list[ChatMessage] = Field(min_length=1, max_length=24)
 
 
 class ProviderRequest(Contract):
@@ -513,7 +520,7 @@ def create_app(database):
                 if body.local_only:
                     yield json.dumps({"type": "done", "status": "reply", "needs_context": True}) + "\n"
                     return
-                async for event in planner.chat(session, body.task, history, assets):
+                async for event in planner.chat(session, body.task, history, assets, body.summary):
                     yield json.dumps(event, ensure_ascii=False) + "\n"
                 return
             except (httpx.HTTPError, providers.ProviderError) as error:
@@ -525,6 +532,16 @@ def create_app(database):
             yield json.dumps({"type": "error", "message": message}, ensure_ascii=False) + "\n"
 
         return StreamingResponse(events(), media_type="application/x-ndjson", headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/chat/summary")
+    def summarize(body: SummaryRequest, request: Request):
+        session = model_session(request, body.connection)
+        history = [item.model_dump() for item in body.turns]
+        try:
+            summary = planner.summarize_history(session, body.previous, history)
+        except (httpx.HTTPError, providers.ProviderError) as error:
+            raise HTTPException(502, provider_error(error)) from None
+        return {"summary": summary}
 
     @app.post("/api/projects/{key}/plan", response_model=planner.Draft | planner.Feedback)
     def plan(key: str, body: PlanRequest, request: Request):
