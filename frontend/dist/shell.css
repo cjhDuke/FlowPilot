@@ -128,10 +128,10 @@
 .chat-summary p{white-space:pre-wrap;margin:8px 0 0}
 .chat-memory{margin:8px 0;padding:12px 14px;border:1px solid #ffffffbd;background:#f7faffad;border-radius:14px;font-size:14px;color:#344864}
 .chat-memory>strong{display:block;font-size:14px;color:#374d6b;margin-bottom:8px}
-.memory-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
-.memory-head>strong{font-size:14px;color:#374d6b}
-.memory-head-actions{display:flex;align-items:center;gap:12px}
-.memory-toggle{display:flex;align-items:center;gap:5px;font-size:13px;color:#374d6b;cursor:pointer;user-select:none}
+.memory-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;flex-wrap:wrap}
+.memory-head>strong{font-size:14px;color:#374d6b;flex:none}
+.memory-head-actions{display:flex;align-items:center;gap:12px;flex:none}
+.memory-toggle{display:flex;align-items:center;gap:5px;flex:none;white-space:nowrap;font-size:13px;color:#374d6b;cursor:pointer;user-select:none}
 .memory-toggle input{accent-color:var(--send);width:14px;height:14px;margin:0}
 .memory-head select{flex:0 0 auto;max-width:130px;font-size:13px;padding:4px 8px;border-radius:8px;border:1px solid #d7deea;background:#fff}
 .memory-list{list-style:none;margin:0;padding:0 4px 0 0;max-height:200px;overflow-y:auto;scrollbar-width:thin}
