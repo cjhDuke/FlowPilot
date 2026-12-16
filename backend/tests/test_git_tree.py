@@ -114,6 +114,18 @@ def test_topology_contains_branch_pointers_and_upstream(repository):
     assert lane["commits"][0]["subject"] == "add topology view"
 
 
+def test_topology_branch_list_is_not_hidden_by_graph_focus(repository):
+    repo, _ = repository
+    connection = sqlite3.connect(":memory:")
+    connection.row_factory = sqlite3.Row
+    git_tree.init(connection)
+
+    focused = git_tree.topology(connection, repo=str(repo), branches=["main"])
+
+    assert "feature/topology" in {lane["branch"] for lane in focused["all_lanes"]}
+    assert "feature/topology" not in {lane["branch"] for lane in focused["lanes"]}
+
+
 def test_topology_marks_merged_remote_refs_but_keeps_main_remote(repository):
     repo, _ = repository
     root = git(repo, "rev-list", "--max-parents=0", "HEAD")

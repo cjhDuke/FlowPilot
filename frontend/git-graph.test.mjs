@@ -1,8 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  commitBranchContext, graphGeometry, layoutGraph, colorFor, foldMergedTracks, remoteFocus,
-  soloFocus, squashMergeLinks, summarizeRefs, LANE_COLORS,
+  commitBranchContext, focusKeepingBranch, graphGeometry, layoutGraph, colorFor, foldMergedTracks,
+  remoteFocus, soloFocus, squashMergeLinks, summarizeRefs, LANE_COLORS,
 } from './dist/git-graph.js'
 
 test('linear history stays in one lane', () => {
@@ -207,7 +207,7 @@ test('merged side tracks are removed without dropping active branches', () => {
     ['head', 'merge', 'main', 'active', 'base'])
 })
 
-test('solo focus keeps main, head, worktrees and every remote mainline', () => {
+test('solo focus keeps integration, active local branches, worktrees and remote mainlines', () => {
   const topo = {
     main: 'main',
     head: {branch: 'feat/current'},
@@ -223,9 +223,13 @@ test('solo focus keeps main, head, worktrees and every remote mainline', () => {
       {group: 'remote', name: 'origin/feat/current'},
       {group: 'branch', name: 'main'},
     ],
+    lanes: [
+      {branch: 'feat/active', merged: false},
+      {branch: 'feat/merged', merged: true},
+    ],
   }
   assert.deepEqual(soloFocus(topo), [
-    'main', 'feat/current', 'feat/worktree', 'origin/main', 'upstream/main',
+    'main', 'feat/current', 'feat/worktree', 'feat/active', 'origin/main', 'upstream/main',
   ])
 })
 
@@ -245,6 +249,16 @@ test('solo focus follows the selected integration and tracking branches', () => 
   assert.deepEqual(soloFocus(topo), [
     'develop', 'feat/current', 'origin/feat/current', 'origin/develop', 'upstream/develop',
   ])
+})
+
+test('deleting a worktree keeps its branch explicitly visible for cleanup', () => {
+  assert.deepEqual(focusKeepingBranch({
+    mode: 'solo', branches: ['main', 'maincopy'],
+  }, 'feat/cleanup'), {
+    mode: 'custom', branches: ['feat/cleanup', 'main', 'maincopy'],
+  })
+  assert.deepEqual(focusKeepingBranch({mode: 'all', branches: []}, 'feat/cleanup'),
+    {mode: 'all', branches: []})
 })
 
 test('a remote integration keeps its local counterpart and remote mainlines', () => {

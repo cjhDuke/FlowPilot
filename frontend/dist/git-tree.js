@@ -1,5 +1,6 @@
-import {commitBranchContext, foldMergedTracks, graphGeometry, layoutGraph, remoteFocus, soloFocus,
-  squashMergeLinks, summarizeRefs, topologyLayout} from './git-graph.js?v=glisse5'
+import {commitBranchContext, foldMergedTracks, focusKeepingBranch, graphGeometry, layoutGraph,
+  remoteFocus, soloFocus, squashMergeLinks, summarizeRefs, topologyLayout}
+  from './git-graph.js?v=glisse5'
 import {connectionFor} from './model-profiles.js'
 import {createGitHubPR} from './github-pr.js'
 import {ciMeta, ciState, ciSummaryText} from './ci-status.js'
@@ -128,6 +129,27 @@ function rememberRecent(path) {
     localStorage.setItem(RECENT_KEY, JSON.stringify(next))
   } catch {
     // Local storage is optional; the path stays usable for this session.
+  }
+  return next
+}
+
+export function removeRecentPath(recent, path) {
+  return (Array.isArray(recent) ? recent : []).filter(item => item !== path)
+}
+
+export function upstreamFetchKey(info, repo = '') {
+  if (!info?.remote_changed || !info?.sha) return ''
+  return [repo || '__current__', info.remote || 'upstream', info.branch || 'main', info.sha]
+    .join('\u0001')
+}
+
+function forgetRecent(path) {
+  const next = removeRecentPath(readRecent(), path)
+  try {
+    if (next.length) localStorage.setItem(RECENT_KEY, JSON.stringify(next))
+    else localStorage.removeItem(RECENT_KEY)
+  } catch {
+    // The current session still updates even if storage is unavailable.
   }
   return next
 }
@@ -643,7 +665,7 @@ export function createGitTree(React, glass, request, Choice) {
       page.commits, githubPulls, data.merge_records || [],
     ).filter(link => nodes.has(link.sourceSha) && nodes.has(link.targetSha)),
     [page.commits, githubPulls, data.merge_records, nodes])
-    const branches = [model.primary, ...model.lanes].filter(Boolean)
+    const branches = [data.primary, ...(data.all_lanes || data.lanes || [])].filter(Boolean)
     const rowGap = rows > 4 ? 112 : 154
     const height = rows * rowGap + 48
     const fitY = Math.max(.65, Math.min(1, (size[1] - 80) / height))
@@ -1073,7 +1095,7 @@ export function createGitTree(React, glass, request, Choice) {
       previewError && h('p', {className: 'git-error', role: 'alert'}, previewError),
       previewBusy && h('p', {className: 'gt-virtual-busy'}, '正在执行 Git 操作…')),
       panel && h('div', {className: 'gt-cards'},
-        h('div', {className: 'gt-caption'}, '点击分支定位 · 点击编号查看提交'),
+        h('div', {className: 'gt-caption'}, '全部本地分支与工作树 · 点击定位 · 点击编号查看提交'),
         branches.map(card),
         data.worktrees.filter(w => !branches.some(l => l.branch === w.branch)
           && !foldedNames.has(w.branch)).map(w =>
@@ -2494,7 +2516,12 @@ export function createGitTree(React, glass, request, Choice) {
           const result = await request('/git/worktrees/delete', 'POST', {
             repo, path: worktreeAction.worktree.path, force: worktreeForm.force,
           })
-          onNotify(`已删除工作树 ${result.path}`)
+          const branch = result.branch || worktreeAction.worktree.branch || ''
+          if (branch && focusMode !== 'all') {
+            onFocus(focusKeepingBranch({mode: focusMode, branches: focus}, branch))
+          }
+          onNotify(`已删除工作树 ${result.path}`
+            + (branch ? `；分支 ${branch} 仍保留，已继续显示在 Git 树中` : ''))
         } else if (worktreeAction?.kind === 'sync') {
           const result = await request('/git/worktrees/sync', 'POST', {
             repo, path: worktreeAction.worktree.path, remote: worktreeForm.remote,
@@ -3571,6 +3598,7 @@ export function createGitTree(React, glass, request, Choice) {
     const [upstreamUpdate, setUpstreamUpdate] = useState(null)
     const dataKey = useRef('')
     const upstreamNotified = useRef('')
+    const upstreamFetchAttempted = useRef('')
 
     function githubStatusFailure(problem) {
       return {
@@ -3719,8 +3747,9 @@ export function createGitTree(React, glass, request, Choice) {
       ...recent.map(item => ({
         value: item,
         label: item.length > 58 ? `…${item.slice(-56)}` : item,
+        removable: true,
       })),
-      {value: '__manual__', label: '输入其他路径…'},
+      {value: '__manual__', label: '输入其他路径…', removable: false},
     ], [recent])
     const localMainDifference = useMemo(() => {
       const refs = new Map((topo?.refs || [])
@@ -3751,6 +3780,7 @@ export function createGitTree(React, glass, request, Choice) {
       if (!githubStatus?.connected || !forkReady) {
         setUpstreamUpdate(null)
         upstreamNotified.current = ''
+        upstreamFetchAttempted.current = ''
         return () => { live = false }
       }
       async function checkUpstream() {
@@ -3759,6 +3789,32 @@ export function createGitTree(React, glass, request, Choice) {
             + withRepo(path, {branch: 'main'}))
           if (!live) return
           if (result.updated) {
+            const fetchKey = upstreamFetchKey(result, path)
+            if (fetchKey && upstreamFetchAttempted.current !== fetchKey) {
+              upstreamFetchAttempted.current = fetchKey
+              const remote = result.remote || 'upstream'
+              const branch = result.branch || 'main'
+              setNotice(`检测到 ${remote}/${branch} 已更新，正在自动 Fetch 远端跟踪引用…`)
+              try {
+                await request('/git/fetch', 'POST', {
+                  repo: path, remote, prune: false,
+                })
+                if (!live) return
+                setUpstreamUpdate(null)
+                upstreamNotified.current = ''
+                setNotice(`已自动 Fetch ${remote}：${remote}/${branch} `
+                  + `${result.short || result.sha.slice(0, 7)} 已更新到远端跟踪引用，`
+                  + '本地分支和工作区未改动。')
+                setRefresh(value => value + 1)
+              } catch (problem) {
+                if (live) {
+                  setNotice(`检测到 ${remote}/${branch} 已更新，但自动 Fetch 失败：`
+                    + `${problemText(problem)}。点击顶部提示可前往 Fork 同步。`)
+                }
+              }
+              return
+            }
+            if (!result.remote_changed) upstreamFetchAttempted.current = ''
             setUpstreamUpdate(result)
             const signature = [result.sha, result.remote_changed,
               result.origin_differs, result.local_differs].join(':')
@@ -3768,6 +3824,7 @@ export function createGitTree(React, glass, request, Choice) {
                 + '点击顶部提示可前往 Fork 同步。')
             }
           } else {
+            upstreamFetchAttempted.current = ''
             setUpstreamUpdate(null)
             upstreamNotified.current = ''
           }
@@ -3858,6 +3915,12 @@ export function createGitTree(React, glass, request, Choice) {
           } else {
             applyPath(value)
           }
+        },
+        onItemRemove: value => {
+          if (!window.confirm(`确定从最近仓库中移除该路径吗？\n\n${value}\n\n`
+            + '只删除历史记录，不会删除磁盘目录，也不会切换当前仓库。')) return
+          setRecent(forgetRecent(value))
+          if (draft === value) setDraft('')
         },
         'aria-label': '最近仓库',
       }),

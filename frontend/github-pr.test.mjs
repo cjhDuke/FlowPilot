@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import {defaultForkSyncBranch, forkBranchOptions} from './dist/github-pr.js'
+import {createReadAborters, defaultForkSyncBranch, forkBranchOptions} from './dist/github-pr.js'
 
 test('fork sync branch options include remote-only branches', () => {
   const names = forkBranchOptions({
@@ -35,4 +35,15 @@ test('fork sync defaults to main when it exists on any known branch source', () 
     upstreamDefault: 'feat/a',
     mainBranch: 'feat/a',
   }), 'feat/a')
+})
+
+test('PR read aborters cancel closing reads and superseded filters', () => {
+  const reads = createReadAborters()
+  const first = reads.start('list')
+  const second = reads.start('list')
+
+  assert.equal(first.signal.aborted, true)
+  assert.equal(reads.finish('list', first), false)
+  reads.abortAll()
+  assert.equal(second.signal.aborted, true)
 })

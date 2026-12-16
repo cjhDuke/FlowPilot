@@ -1,10 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import {readFileSync} from 'node:fs'
 
 import {
   agentWorktreeLabel,
   branchSyncItems,
   defaultSyncBranch,
+  removeRecentPath,
+  upstreamFetchKey,
 } from './dist/git-tree.js'
 
 test('branch sync options include remote-only branches with a clear label', () => {
@@ -34,4 +37,35 @@ test('agent task worktree labels stay textual for API objects', () => {
 test('sync defaults to main when the local main branch exists', () => {
   assert.equal(defaultSyncBranch(['feat/a', 'main'], 'feat/a'), 'main')
   assert.equal(defaultSyncBranch(['feat/a'], 'feat/a'), 'feat/a')
+})
+
+test('removing one recent repository keeps every other history item', () => {
+  assert.deepEqual(removeRecentPath(['D\\one', 'D\\two', 'D\\three'], 'D\\two'),
+    ['D\\one', 'D\\three'])
+  assert.deepEqual(removeRecentPath(null, 'D\\two'), [])
+})
+
+test('recent repositories are removed from a right-click confirmation without visible buttons', () => {
+  const controls = readFileSync(new URL('./dist/controls.js', import.meta.url), 'utf8')
+  const tree = readFileSync(new URL('./dist/git-tree.js', import.meta.url), 'utf8')
+
+  assert.match(controls, /onContextMenu:onItemRemove/)
+  assert.doesNotMatch(controls, /fp-option-remove|'×'/)
+  assert.match(tree, /window\.confirm/)
+  assert.match(tree, /只删除历史记录，不会删除磁盘目录/)
+})
+
+test('automatic upstream fetch is keyed only by a changed remote SHA', () => {
+  const changed = {
+    remote_changed: true,
+    remote: 'upstream',
+    branch: 'main',
+    sha: 'a'.repeat(40),
+  }
+
+  assert.equal(upstreamFetchKey({...changed, remote_changed: false}, 'D:/repo'), '')
+  assert.equal(upstreamFetchKey(changed, 'D:/repo'),
+    upstreamFetchKey({...changed}, 'D:/repo'))
+  assert.notEqual(upstreamFetchKey(changed, 'D:/repo'),
+    upstreamFetchKey({...changed, sha: 'b'.repeat(40)}, 'D:/repo'))
 })

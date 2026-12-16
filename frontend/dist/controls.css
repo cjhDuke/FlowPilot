@@ -18,6 +18,7 @@
 .fp-options [role=option]{padding:9px 11px;display:flex;justify-content:space-between;align-items:center;gap:8px;
   cursor:pointer;font:400 14px/1.4 "Microsoft YaHei UI",sans-serif;border-radius:14px;transition:background-color 120ms}
 .fp-options [role=option] span{overflow-wrap:anywhere}
+.fp-options [role=option] .fp-option-label{min-width:0;flex:1}
 .fp-options [role=option] svg{flex:none}
 .fp-options [aria-selected=true]{color:#164da9;font-weight:600}
 .fp-options [data-highlight=true]{background:#dbeaff}

@@ -1,7 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  COLUMNS, moveCard, nextPosition, sortCards, visibleCards,
+  COLUMNS, agentConnection, claimBranchName, decompositionAgentOptions, decompositionPayload,
+  moveCard, nextPosition, parseTags, sortCards, suggestedWorktreePath, visibleCards,
 } from './dist/kanban-model.js'
 
 const cards = [
@@ -52,4 +53,56 @@ test('moveCard ignores unknown cards', () => {
   const result = moveCard(cards, 'missing', 'done')
   assert.equal(result.patch, null)
   assert.equal(result.cards, cards)
+})
+
+test('decompositionAgentOptions lists only configured chat agents', () => {
+  const options = decompositionAgentOptions([
+    {id: 'ready', name: 'DeepSeek', model: ' deepseek-chat ', key: 'fpkey_saved'},
+    {id: 'missing-key', name: 'OpenAI', model: 'gpt-5', key: ''},
+    {id: 'missing-model', name: 'Anthropic', model: ' ', key: 'fpkey_other'},
+  ])
+  assert.deepEqual(options, [{value: 'ready', label: 'DeepSeek · deepseek-chat'}])
+  assert.deepEqual(decompositionAgentOptions(null), [])
+})
+
+test('decompositionPayload sends selected model connection and normalized card fields', () => {
+  const payload = decompositionPayload({
+    title: ' 看板拆解 ', detail: ' 说明 ', priority: 'high', assignee: ' Codex ',
+    tags: 'UI，Git, UI, ,',
+  }, {
+    protocol: 'openai', base_url: 'https://gateway.example.com/v1/', model: ' split-model ',
+  })
+  assert.deepEqual(payload, {
+    title: '看板拆解',
+    detail: '说明',
+    priority: 'high',
+    assignee: 'Codex',
+    tags: ['UI', 'Git'],
+    connection: {
+      protocol: 'openai',
+      base_url: 'https://gateway.example.com/v1',
+      model: 'split-model',
+    },
+  })
+  assert.deepEqual(parseTags('一，二, 三'), ['一', '二', '三'])
+})
+
+test('claimBranchName derives a stable local branch from the requirement id', () => {
+  assert.equal(claimBranchName('a1b2c3d4e5f6'), 'requirement/a1b2c3d4')
+  assert.equal(claimBranchName(''), 'requirement/…')
+})
+
+test('agent naming helpers normalize the connection and place worktree beside the repo', () => {
+  assert.deepEqual(agentConnection({
+    protocol: 'anthropic', base_url: ' https://gateway.example.com/v1/ ', model: ' model-x ',
+  }), {
+    protocol: 'anthropic',
+    base_url: 'https://gateway.example.com/v1',
+    model: 'model-x',
+  })
+  assert.equal(suggestedWorktreePath('D:\\GithubProjects\\FlowPilot', 'agent-names'),
+    'D:\\GithubProjects\\agent-names')
+  assert.equal(suggestedWorktreePath('/home/user/flowpilot', 'agent-names'),
+    '/home/user/agent-names')
+  assert.equal(suggestedWorktreePath('', 'agent-names'), 'agent-names')
 })

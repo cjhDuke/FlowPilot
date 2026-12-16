@@ -395,6 +395,73 @@ def create_app(database):
         except (KeyError, IndexError, TypeError, AttributeError):
             raise HTTPException(502, "响应格式与所选接口不符。") from None
 
+    @app.post("/api/kanban/decompose", status_code=201)
+    def decompose_requirement(body: kanban.DecomposeRequest, request: Request):
+        session = model_session(request, body.connection)
+        try:
+            requirements = kanban.generate_decomposition(session, body)
+        except kanban.DecompositionError as error:
+            raise HTTPException(422, str(error)) from None
+        except (httpx.HTTPError, providers.ProviderError) as error:
+            raise HTTPException(502, provider_error(error)) from None
+        return {"items": kanban.save_decomposition(connect, body, requirements)}
+
+    @app.get("/api/kanban/settings")
+    def kanban_settings():
+        with connect() as conn:
+            return kanban.get_board_settings(conn)
+
+    @app.get("/api/kanban/projects")
+    def kanban_projects():
+        with connect() as conn:
+            return {"items": kanban.list_projects(conn)}
+
+    @app.put("/api/kanban/settings")
+    def save_kanban_settings(body: kanban.BoardSettings):
+        repo = body.repo.strip()
+        if repo:
+            try:
+                repo = git_tree.overview(repo)["path"]
+            except git_tree.GitError as error:
+                raise HTTPException(422, str(error)) from None
+        with connect() as conn:
+            return kanban.save_board_settings(conn, repo)
+
+    @app.post("/api/kanban/{item_id}/suggest-names")
+    def suggest_requirement_names(item_id: str, body: kanban.SuggestNamesRequest, request: Request):
+        with connect() as conn:
+            card = kanban.require_claimable(conn, item_id)
+        session = model_session(request, body.connection)
+        try:
+            return kanban.generate_names(
+                session, card, fallback_branch=kanban.claim_branch(item_id),
+                fallback_worktree=f"worktree-{item_id[:8]}",
+            )
+        except kanban.NamingError as error:
+            raise HTTPException(422, str(error)) from None
+        except (httpx.HTTPError, providers.ProviderError) as error:
+            raise HTTPException(502, provider_error(error)) from None
+
+    @app.post("/api/kanban/{item_id}/claim")
+    def claim_requirement(item_id: str, body: kanban.ClaimRequest):
+        with connect() as conn:
+            card = kanban.require_claimable(conn, item_id)
+            board = kanban.get_board_settings(conn)
+        repo = card.get("project_repo") or board["repo"]
+        if not repo:
+            raise HTTPException(409, "这条需求还没有绑定项目仓库。")
+        try:
+            created = git_tree.claim_worktree(
+                repo=repo, branch=body.branch.strip() or kanban.claim_branch(item_id),
+                path=body.path,
+            )
+        except git_tree.GitError as error:
+            raise HTTPException(422, str(error)) from None
+        return kanban.complete_claim(
+            connect, item_id, repo=created["repo"],
+            branch=created["branch"], worktree=created["path"],
+        )
+
     @app.get("/api/agents/active")
     def active_agents():
         # Only describe assigned work. Documents are read on demand for the selected step.

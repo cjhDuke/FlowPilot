@@ -11,6 +11,6 @@ export function createCollaboration(React, glass, Kanban, GitTree) {
         h(SegmentedControl, {className: 'collab-switch', size: 'lg',
           items: [{value: 'board', label: '需求看板'}, {value: 'git', label: 'Git 树'}],
           value: view, onValueChange: setView, 'aria-label': '协作开发视图'})),
-      view === 'board' ? h(Kanban) : h(GitTree, {models}))
+      view === 'board' ? h(Kanban, {models}) : h(GitTree, {models}))
   }
 }
