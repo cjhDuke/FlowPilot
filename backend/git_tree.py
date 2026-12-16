@@ -159,6 +159,14 @@ class GitignoreRequest(BaseModel):
     content: str = Field(default="", max_length=MAX_GITIGNORE)
 
 
+class GitignoreFilesRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    repo: str = Field(default="", max_length=4096)
+    path: str = Field(default="", max_length=4096)
+    files: list[str] = Field(min_length=1, max_length=1000)
+
+
 class CheckoutRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -2792,6 +2800,53 @@ def save_gitignore(repo=None, path="", content=""):
             "changed": not existed or before != encoded}
 
 
+def _literal_ignore_pattern(name):
+    if "\r" in name or "\n" in name:
+        raise GitError("文件名包含换行，无法通过选择器加入 .gitignore。")
+    escaped = "".join(("\\" + char) if char in "\\*?[] " else char for char in name)
+    return "/" + escaped
+
+
+def ignore_files(repo=None, path="", files=None):
+    base = _repo(repo)
+    target, worktree = _worktree_at(base, path)
+    if worktree.get("locked"):
+        raise GitError("工作树已锁定，不能编辑 .gitignore。")
+    blocker = _operation_blocker(target)
+    if blocker:
+        raise GitError(
+            f"工作树正处在未完成的 {blocker} 状态，请先继续或回退该操作。"
+        )
+    untracked = {
+        entry["path"] for entry in _status_entries(target)
+        if entry.get("untracked") and not entry.get("conflict")
+    }
+    selected = []
+    seen = set()
+    for value in files or []:
+        name = str(value or "")
+        if name not in untracked:
+            raise GitError(f"文件不在当前可忽略列表中：{name[:120]}")
+        if name not in seen:
+            selected.append(name)
+            seen.add(name)
+    if not selected:
+        raise GitError("请至少选择一个要忽略的文件。")
+    patterns = [_literal_ignore_pattern(name) for name in selected]
+    current = read_gitignore(repo=str(base), path=str(target))
+    existing = set(current["content"].splitlines())
+    added = [pattern for pattern in patterns if pattern not in existing]
+    if not added:
+        return {**current, "files": selected, "patterns": patterns, "added": []}
+    content = current["content"]
+    separator = "\n" if content and not content.endswith(("\n", "\r")) else ""
+    combined = content + separator + "\n".join(added) + "\n"
+    saved = save_gitignore(
+        repo=str(base), path=str(target), content=combined,
+    )
+    return {**saved, "files": selected, "patterns": patterns, "added": added}
+
+
 def checkout_branch(repo=None, branch="", path=""):
     base = _repo(repo)
     name, _ = _branch_tip(base, branch)
@@ -3873,6 +3928,15 @@ def register(app, connect):
             body.repo, "edit-gitignore", body.path or ".gitignore",
             lambda: save_gitignore(
                 repo=body.repo, path=body.path, content=body.content,
+            ),
+        )
+
+    @router.post("/gitignore/files")
+    def api_ignore_files(body: GitignoreFilesRequest):
+        return mutation(
+            body.repo, "ignore-files", body.path or ".gitignore",
+            lambda: ignore_files(
+                repo=body.repo, path=body.path, files=body.files,
             ),
         )
 

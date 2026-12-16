@@ -70,6 +70,11 @@ export function switchableBranches(worktree, worktrees = [], branches = []) {
     && name !== current && !occupied.has(name)))]
 }
 
+export function ignoreCandidateFiles(files = []) {
+  return (files || []).filter(file => file?.untracked && !file.conflict
+    && file.path && file.path !== '.gitignore')
+}
+
 function dateText(value) {
   if (!value) return ''
   const date = new Date(value)
@@ -1244,6 +1249,8 @@ export function createGitTree(React, glass, request, Choice) {
     const [commitLoading, setCommitLoading] = useState(false)
     const [commitLoadError, setCommitLoadError] = useState('')
     const [ignoreOpen, setIgnoreOpen] = useState(false)
+    const [ignoreMode, setIgnoreMode] = useState('files')
+    const [ignoreSelected, setIgnoreSelected] = useState([])
     const [ignoreContent, setIgnoreContent] = useState('')
     const [ignoreLoading, setIgnoreLoading] = useState(false)
     const [ignoreSaving, setIgnoreSaving] = useState(false)
@@ -1317,6 +1324,8 @@ export function createGitTree(React, glass, request, Choice) {
     const commitAllSelected = commitFiles.length > 0 && commitSelectedCount === commitFiles.length
     const commitPartial = commitSelectedCount > 0 && !commitAllSelected
     const commitRemaining = Math.max(0, commitFiles.length - commitSelectedCount)
+    const ignoreCandidates = ignoreCandidateFiles(commitFiles)
+    const ignoreSelectedSet = new Set(ignoreSelected)
     const commitDisabled = actionBusy || commitLoading || !!commitLoadError
       || ignoreOpen || !commitFiles.length || !commitSelectedCount
       || !commitForm.message.trim()
@@ -1393,7 +1402,6 @@ export function createGitTree(React, glass, request, Choice) {
     const operationCopy = {
       merge: {title: '合并分支', submit: '开始合并'},
       rebase: {title: 'Rebase 分支', submit: '开始 Rebase'},
-      checkout: {title: '切换分支', submit: '切换到此分支'},
       push: {title: '推送分支',
         submit: managing?.branch === data.head?.branch ? '推送当前分支' : '推送分支'},
       delete: {title: '删除分支', submit: '删除分支'},
@@ -1700,6 +1708,8 @@ export function createGitTree(React, glass, request, Choice) {
       setCommitLoading(false)
       setCommitLoadError('')
       setIgnoreOpen(false)
+      setIgnoreMode('files')
+      setIgnoreSelected([])
       setIgnoreContent('')
       setIgnoreLoading(false)
       setIgnoreSaving(false)
@@ -1713,6 +1723,8 @@ export function createGitTree(React, glass, request, Choice) {
       setCommitFiles([])
       setCommitLoadError('')
       setIgnoreOpen(false)
+      setIgnoreMode('files')
+      setIgnoreSelected([])
       setIgnoreContent('')
       setIgnoreLoading(false)
       setIgnoreError('')
@@ -1720,9 +1732,39 @@ export function createGitTree(React, glass, request, Choice) {
       setCommitForm(old => ({...old, path: value, selected: []}))
     }
 
+    function openIgnorePicker() {
+      if (actionBusy) return
+      setIgnoreOpen(true)
+      setIgnoreMode('files')
+      setIgnoreSelected([])
+      setIgnoreContent('')
+      setIgnoreLoading(false)
+      setIgnoreError('')
+    }
+
+    function closeIgnorePanel() {
+      setIgnoreOpen(false)
+      setIgnoreMode('files')
+      setIgnoreSelected([])
+      setIgnoreError('')
+    }
+
+    function toggleIgnoreFile(path, checked) {
+      setIgnoreError('')
+      setIgnoreSelected(old => {
+        const chosen = new Set(old)
+        if (checked) chosen.add(path)
+        else chosen.delete(path)
+        return ignoreCandidates.map(file => file.path)
+          .filter(item => chosen.has(item))
+      })
+    }
+
     async function openGitignoreEditor() {
       if (actionBusy || ignoreLoading) return
       setIgnoreOpen(true)
+      setIgnoreMode('text')
+      setIgnoreSelected([])
       setIgnoreLoading(true)
       setIgnoreContent('')
       setIgnoreError('')
@@ -1756,11 +1798,49 @@ export function createGitTree(React, glass, request, Choice) {
           ...old, selected: files.map(file => file.path),
         }))
         setIgnoreOpen(false)
+        setIgnoreMode('files')
+        setIgnoreSelected([])
         const listed = files.some(file => file.path === '.gitignore')
         onNotify(result.changed
           ? `.gitignore 已保存${listed ? '，并已加入本次提交' : ''}`
           : '.gitignore 没有改动')
         if (result.changed) onChanged()
+      } catch (problem) {
+        setIgnoreError(problemText(problem))
+      } finally {
+        setIgnoreSaving(false)
+      }
+    }
+
+    async function saveIgnoreFiles(event) {
+      event?.preventDefault()
+      if (ignoreSaving || actionBusy) return
+      const chosen = ignoreCandidates.map(file => file.path)
+        .filter(path => ignoreSelectedSet.has(path))
+      if (!chosen.length) {
+        setIgnoreError('请至少选择一个要忽略的文件。')
+        return
+      }
+      setIgnoreSaving(true)
+      setIgnoreError('')
+      try {
+        const result = await request('/git/gitignore/files', 'POST', {
+          repo, path: commitForm.path, files: chosen,
+        })
+        const listing = await request(
+          '/git/changes' + withRepo(repo, {path: commitForm.path}),
+        )
+        const files = Array.isArray(listing?.files) ? listing.files : []
+        setCommitFiles(files)
+        setCommitForm(old => ({
+          ...old, selected: files.map(file => file.path),
+        }))
+        setIgnoreOpen(false)
+        setIgnoreMode('files')
+        setIgnoreSelected([])
+        const count = Array.isArray(result.added) ? result.added.length : chosen.length
+        onNotify(`已将 ${count} 个文件加入 .gitignore，提交列表已刷新`)
+        onChanged()
       } catch (problem) {
         setIgnoreError(problemText(problem))
       } finally {
@@ -1858,7 +1938,7 @@ export function createGitTree(React, glass, request, Choice) {
         const previous = switchTree.branch
           || (switchTree.detached ? '分离 HEAD' : 'HEAD')
         setSwitchOpen(false)
-        onNotify(`${switchTree.label} 已从 ${previous} 切换到 `
+        onNotify(`已将 ${switchTree.label} 的工作分支从 ${previous} 切换到 `
           + `${result.branch} · ${result.short || ''}`.trimEnd())
         onChanged()
       } catch (problem) {
@@ -2746,7 +2826,6 @@ export function createGitTree(React, glass, request, Choice) {
           h('strong', {className: 'gt-menu-title'}, lane.branch),
           item('查看分支提交', () => onSelectCommit(lane.sha)),
           item('从此分支新建工作树', () => openWorktrees(lane.branch)),
-          item('Checkout 到此分支', () => openManager(lane, 'checkout')),
           item('Push 到远端', () => openPush(lane)),
           item('同步分支…', () => openBranchSync(lane.branch)),
           forkReady && item('Fork 同步（上游 → origin）…',
@@ -2762,8 +2841,8 @@ export function createGitTree(React, glass, request, Choice) {
         if (!worktree) return null
         body = h(React.Fragment, null,
           h('strong', {className: 'gt-menu-title'}, worktree.label),
-          item('切换到此工作树', () => onOpenPath(worktree.path)),
-          item('切换工作树分支…', () => openSwitchBranch(worktree)),
+          item('在 FlowPilot 中打开', () => onOpenPath(worktree.path)),
+          item('切换工作分支…', () => openSwitchBranch(worktree)),
           item('集成到目标分支…', () => openIntegrate(worktree)),
           item('同步目标分支…', () => openWorktreeAction('sync-target', worktree)),
           item('同步上游', () => openWorktreeAction('sync', worktree)),
@@ -3165,7 +3244,7 @@ export function createGitTree(React, glass, request, Choice) {
               onPause: pauseAgentResolution,
             })),
         operation !== 'delete' && h('label', null,
-          operation === 'checkout' ? '目标工作树' : operation === 'push' ? '远端' : '目标分支',
+          operation === 'checkout' ? '要切换的工作树' : operation === 'push' ? '远端' : '目标分支',
           h(Choice, {items: targetItems(managing?.branch || '', operation), value: target,
             onValueChange: value => {
               setTarget(value)
@@ -3267,45 +3346,78 @@ export function createGitTree(React, glass, request, Choice) {
           h('div', {className: 'git-commit-files-tools'},
             h('span', null, commitLoading ? '读取中…'
               : `已选择 ${commitSelectedCount}/${commitFiles.length}`),
-            btn(ignoreOpen ? '收起 .gitignore' : '编辑 .gitignore', () => {
-              if (ignoreOpen) {
-                setIgnoreOpen(false)
-                setIgnoreError('')
-              } else {
-                openGitignoreEditor()
-              }
+            btn(ignoreOpen ? '收起忽略设置' : '选择忽略文件', () => {
+              if (ignoreOpen) closeIgnorePanel()
+              else openIgnorePicker()
             }, {size: 'sm', disabled: actionBusy || ignoreSaving,
-              title: '编辑当前工作树根目录的 .gitignore'}))),
+              title: '勾选当前工作树中不想提交的文件'}))),
         ignoreOpen && h('section', {className: 'git-ignore-editor',
-          'aria-label': '.gitignore 编辑器'},
+          'aria-label': '忽略文件设置'},
         h('div', {className: 'git-ignore-editor-head'},
-          h('strong', null, '.gitignore'),
+          h('strong', null, ignoreMode === 'files'
+            ? '选择要忽略的文件' : '高级：直接编辑 .gitignore'),
           h('small', null, `${commitBranch} · ${commitTarget?.label || '当前工作树'}`)),
-        ignoreLoading
-          ? h('p', {className: 'git-commit-state'}, '正在读取 .gitignore…')
-          : h('textarea', {
-            className: 'git-note-text git-ignore-text',
-            value: ignoreContent,
-            maxLength: 400000,
-            disabled: ignoreSaving,
-            spellCheck: false,
-            onChange: event => {
-              setIgnoreContent(event.target.value)
-              setIgnoreError('')
-            },
-            placeholder: '# 每行一个要忽略的文件、目录或模式\nnode_modules/\n*.log',
-            'aria-label': '.gitignore 内容',
-          }),
+        ignoreMode === 'files'
+          ? (ignoreCandidates.length
+            ? h('div', {className: 'git-ignore-file-list', role: 'group',
+              'aria-label': '可忽略的未跟踪文件'},
+            ...ignoreCandidates.map(file => {
+              const checked = ignoreSelectedSet.has(file.path)
+              return h('label', {key: file.path,
+                className: 'git-ignore-file' + (checked ? ' on' : ''),
+                title: file.path},
+              h('input', {type: 'checkbox', className: 'git-commit-check',
+                checked, disabled: ignoreSaving,
+                onChange: event => toggleIgnoreFile(
+                  file.path, event.target.checked,
+                )}),
+              h('span', {className: 'git-commit-file-icon'}, icons.file),
+              h('span', {className: 'git-commit-file-name'}, file.path),
+              h('small', null, '未跟踪'))}))
+            : h('p', {className: 'git-commit-state' + (commitLoadError ? ' error' : '')},
+              commitLoading ? '正在读取待提交文件…'
+                : commitLoadError || '当前没有可新忽略的未跟踪文件。'))
+          : ignoreLoading
+            ? h('p', {className: 'git-commit-state'}, '正在读取 .gitignore…')
+            : h('textarea', {
+              className: 'git-note-text git-ignore-text',
+              value: ignoreContent,
+              maxLength: 400000,
+              disabled: ignoreSaving,
+              spellCheck: false,
+              onChange: event => {
+                setIgnoreContent(event.target.value)
+                setIgnoreError('')
+              },
+              placeholder: '# 每行一个要忽略的文件、目录或模式\nnode_modules/\n*.log',
+              'aria-label': '.gitignore 内容',
+            }),
         ignoreError && h('p', {className: 'git-error', role: 'alert'}, ignoreError),
         h('div', {className: 'git-ignore-actions'},
-          btn('取消', () => {
-            setIgnoreOpen(false)
-            setIgnoreError('')
-          }, {size: 'sm', disabled: ignoreSaving}),
-          h(Button, {type: 'button', variant: 'filled', size: 'sm',
-            loading: ignoreSaving, disabled: ignoreLoading || ignoreSaving,
-            onClick: saveGitignore}, '保存并刷新'),
-          h('small', null, '保存后会自动重新读取并选中可提交的 .gitignore 文件'))),
+          ignoreMode === 'files'
+            ? h(React.Fragment, null,
+              btn('取消', closeIgnorePanel,
+                {size: 'sm', disabled: ignoreSaving}),
+              btn('高级规则', openGitignoreEditor,
+                {size: 'sm', disabled: ignoreSaving}),
+              h(Button, {type: 'button', variant: 'filled', size: 'sm',
+                loading: ignoreSaving,
+                disabled: ignoreSaving || commitLoading || !ignoreSelected.length,
+                onClick: saveIgnoreFiles},
+              ignoreSelected.length
+                ? `忽略并刷新 (${ignoreSelected.length})` : '忽略并刷新'),
+              h('small', null,
+                '会为新选文件追加精确路径规则；文件本身不会被删除。'))
+            : h(React.Fragment, null,
+              btn('返回文件选择', openIgnorePicker,
+                {size: 'sm', disabled: ignoreSaving}),
+              btn('取消', closeIgnorePanel,
+                {size: 'sm', disabled: ignoreSaving}),
+              h(Button, {type: 'button', variant: 'filled', size: 'sm',
+                loading: ignoreSaving, disabled: ignoreLoading || ignoreSaving,
+                onClick: saveGitignore}, '保存并刷新'),
+              h('small', null,
+                '保存后会自动重新读取并选中可提交的 .gitignore 文件')))),
         commitLoading
           ? h('p', {className: 'git-commit-state'}, '正在读取未提交改动…')
           : commitLoadError
@@ -3313,6 +3425,7 @@ export function createGitTree(React, glass, request, Choice) {
             : !commitFiles.length
               ? h('p', {className: 'git-commit-state'},
                 '当前工作树没有未提交改动，工作区是干净的。')
+              : ignoreOpen ? null
               : h(React.Fragment, null,
                 h('label', {className: 'git-commit-select-all'},
                   h('input', {type: 'checkbox', className: 'git-commit-check',
@@ -3546,9 +3659,7 @@ export function createGitTree(React, glass, request, Choice) {
                   `↑${item.ahead} ↓${item.behind}`)),
               extra && h('small', {className: 'gt-worktree-extra'}, extra)),
             h('div', {className: 'gt-worktree-actions'},
-              btn('切换到此工作树',
-                () => { onOpenPath(item.path); setWorktreeOpen(false) }, {size: 'sm'}),
-              btn('切换分支', () => {
+              btn('切换工作分支', () => {
                 setWorktreeOpen(false)
                 openSwitchBranch(item)
               }, {size: 'sm', title: '把这个工作树切换到另一个本地分支'}),
@@ -3558,6 +3669,10 @@ export function createGitTree(React, glass, request, Choice) {
               h('details', {className: 'gt-worktree-more'},
                 h('summary', null, '更多'),
                 h('div', {className: 'gt-worktree-more-menu'},
+                  btn('在 FlowPilot 中打开', () => {
+                    onOpenPath(item.path)
+                    setWorktreeOpen(false)
+                  }, {size: 'sm', title: '只把此工作树设为当前打开的仓库路径'}),
                   btn('同步目标', () => openWorktreeAction('sync-target', item), {size: 'sm',
                     disabled: item.locked || item.dirty > 0,
                     title: '把目标分支的最新提交同步到这个工作树'}),
@@ -3676,7 +3791,7 @@ export function createGitTree(React, glass, request, Choice) {
                 || (worktreeForm.mode === 'existing' && !worktreeForm.branch)},
               '创建工作树')))),
       h(Modal, {className: 'fp-dialog git-action-dialog', open: switchOpen,
-        title: switchTree ? `切换 ${switchTree.label} 的分支` : '切换工作树分支',
+        title: switchTree ? `切换 ${switchTree.label} 的工作分支` : '切换工作分支',
         closeButton: true,
         onOpenChange: open => { if (!open && !switchBusy) setSwitchOpen(false) },
         footer: h(React.Fragment, null,
@@ -3684,7 +3799,7 @@ export function createGitTree(React, glass, request, Choice) {
           h(Button, {type: 'submit', form: 'git-switch-worktree-form',
             variant: 'filled', loading: switchBusy,
             disabled: switchBusy || !switchBranch || !!switchBlockedReason},
-          '切换分支'))},
+          '切换工作分支'))},
       h('form', {id: 'git-switch-worktree-form', className: 'git-operation-form',
         onSubmit: submitSwitchBranch},
       h('div', {className: 'git-op-summary'},

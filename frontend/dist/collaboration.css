@@ -548,6 +548,14 @@
 .git-ignore-editor-head small{font-size:11px;color:#70829a;overflow-wrap:anywhere;text-align:right}
 .git-ignore-text{width:100%;min-height:150px;max-height:32dvh;resize:vertical;
   font:13px/1.55 "Cascadia Code",Consolas,monospace;background:#fff}
+.git-ignore-file-list{display:grid;gap:2px;max-height:min(28dvh,260px);overflow:auto;
+  padding:2px;margin:0 -2px;scrollbar-width:thin}
+.git-ignore-file{display:grid;grid-template-columns:18px 20px minmax(0,1fr) auto;
+  align-items:center;gap:9px;padding:8px;border-radius:11px;cursor:pointer;color:#203759;
+  transition:background-color .15s}
+.git-ignore-file:hover{background:#edf4ff}
+.git-ignore-file.on{background:#eef5ff}
+.git-ignore-file small{font-size:11px;color:#70829a;white-space:nowrap}
 .git-ignore-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .git-ignore-actions small{font-size:11px;color:#70829a;line-height:1.45}
 .git-ignore-editor .git-error{margin:0;font-size:12px}

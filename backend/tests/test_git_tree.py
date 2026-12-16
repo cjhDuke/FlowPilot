@@ -686,6 +686,32 @@ def test_edit_gitignore_refreshes_commit_files(repository):
     )["changed"] is False
 
 
+def test_ignore_selected_files_refreshes_commit_files(repository):
+    repo, worktree = repository
+    (worktree / "build.tmp").write_text("runtime\n", encoding="utf-8")
+    (worktree / "cache [1].tmp").write_text("runtime\n", encoding="utf-8")
+    before = git_tree.changes(str(repo), path=str(worktree))
+    assert {"build.tmp", "cache [1].tmp"} <= {
+        item["path"] for item in before["files"]
+    }
+
+    with pytest.raises(git_tree.GitError, match="可忽略列表"):
+        git_tree.ignore_files(
+            str(repo), path=str(worktree), files=["README.md"],
+        )
+    ignored = git_tree.ignore_files(
+        str(repo), path=str(worktree), files=["build.tmp", "cache [1].tmp"],
+    )
+    assert ignored["files"] == ["build.tmp", "cache [1].tmp"]
+    assert ignored["added"] == ["/build.tmp", "/cache\\ \\[1\\].tmp"]
+    assert (worktree / ".gitignore").read_text(encoding="utf-8").splitlines() == [
+        "/build.tmp", "/cache\\ \\[1\\].tmp",
+    ]
+    assert git_tree.changes(
+        str(repo), path=str(worktree),
+    )["files"][0]["path"] == ".gitignore"
+
+
 def test_changes_and_selected_commit_keep_unselected_staged(repository):
     repo, _ = repository
     (repo / "edit.txt").write_text("old\n", encoding="utf-8")
@@ -890,6 +916,22 @@ def test_api_gitignore_edit_and_worktree_branch_switch(repository, service):
         assert saved.status_code == 200
         assert saved.json()["changed"] is True
         assert (worktree / ".gitignore").read_text(encoding="utf-8") == ".cache/\n*.tmp\n"
+
+
+def test_api_ignore_selected_files(repository, service):
+    repo, worktree = repository
+    (worktree / "output.tmp").write_text("runtime\n", encoding="utf-8")
+
+    with service() as client:
+        ignored = client.post("/api/git/gitignore/files", json={
+            "repo": str(repo), "path": str(worktree), "files": ["output.tmp"],
+        })
+        assert ignored.status_code == 200
+        assert ignored.json()["added"] == ["/output.tmp"]
+        listing = client.get("/api/git/changes", params={
+            "repo": str(repo), "path": str(worktree),
+        }).json()
+        assert [item["path"] for item in listing["files"]] == [".gitignore"]
 
 
 def _conflict(repo, worktree):

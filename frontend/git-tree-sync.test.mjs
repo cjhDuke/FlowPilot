@@ -6,6 +6,7 @@ import {
   agentWorktreeLabel,
   branchSyncItems,
   defaultSyncBranch,
+  ignoreCandidateFiles,
   removeRecentPath,
   switchableBranches,
   upstreamFetchKey,
@@ -55,6 +56,18 @@ test('worktree branch switching excludes branches checked out elsewhere', () => 
   )
 })
 
+test('manual gitignore selection lists only untracked files except gitignore itself', () => {
+  const files = [
+    {path: 'build.log', untracked: true, conflict: false},
+    {path: 'src/app.js', untracked: false, conflict: false},
+    {path: '.gitignore', untracked: true, conflict: false},
+    {path: 'conflict.tmp', untracked: true, conflict: true},
+  ]
+  assert.deepEqual(ignoreCandidateFiles(files), [
+    {path: 'build.log', untracked: true, conflict: false},
+  ])
+})
+
 test('removing one recent repository keeps every other history item', () => {
   assert.deepEqual(removeRecentPath(['D\\one', 'D\\two', 'D\\three'], 'D\\two'),
     ['D\\one', 'D\\three'])
@@ -88,8 +101,12 @@ test('automatic upstream fetch is keyed only by a changed remote SHA', () => {
 
 test('git tree exposes worktree branch switching and commit-time gitignore editing', () => {
   const tree = readFileSync(new URL('./dist/git-tree.js', import.meta.url), 'utf8')
-  assert.match(tree, /切换工作树分支/)
-  assert.match(tree, /编辑 \.gitignore/)
+  assert.match(tree, /切换工作分支/)
+  assert.doesNotMatch(tree, /切换到此工作树/)
+  assert.doesNotMatch(tree, /将工作树切换到此分支/)
+  assert.match(tree, /选择忽略文件/)
+  assert.match(tree, /高级：直接编辑 \.gitignore/)
+  assert.match(tree, /\/git\/gitignore\/files/)
   assert.match(tree, /\/git\/gitignore/)
   assert.match(tree, /saveGitignore/)
 })
