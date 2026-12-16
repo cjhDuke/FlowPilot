@@ -17,6 +17,7 @@ import {
 } from '@xyflow/react';
 
 import { TeamDrawer } from './team-drawer.jsx';
+import { RequirementDrawer } from './requirement-drawer.jsx';
 import { createFlowNodeTypes } from './flow-nodes.jsx';
 import { Checklist } from './checklist.jsx';
 import { Review } from './review.jsx';
@@ -43,7 +44,12 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
   const [focusMode, setFocusMode] = useState(false);
   const [foldedRail, setFoldedRail] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+
+  // Team & Requirement drawer states
   const [teamDrawerOpen, setTeamDrawerOpen] = useState(false);
+  const [reqDrawerOpen, setReqDrawerOpen] = useState(false);
+  const [reqCount, setReqCount] = useState(0);
+  const [activeRequirement, setActiveRequirement] = useState(null);
   
   // Bind folder modal states
   const [bindModalOpen, setBindModalOpen] = useState(false);
@@ -186,6 +192,11 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
       await call(`/parallel/plans/${plan.id}/verify`, token, { method: 'POST' });
       showToast('整合与验收扫描完成');
       loadPlanDetail(plan.id);
+      try {
+        const kanbanData = await call('/kanban', token).catch(() => ({}));
+        const list = Array.isArray(kanbanData) ? kanbanData : (kanbanData.items || []);
+        setReqCount(list.filter(i => i.status === 'backlog' || i.status === 'doing').length);
+      } catch {}
     } catch (err) {
       showToast(err.message, 'error');
     } finally {
@@ -215,6 +226,11 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
       await call(`/parallel/plans/${plan.id}/confirm`, token, { method: 'POST' });
       showToast('交付确认成功，方案已归档');
       loadPlanDetail(plan.id);
+      try {
+        const kanbanData = await call('/kanban', token).catch(() => ({}));
+        const list = Array.isArray(kanbanData) ? kanbanData : (kanbanData.items || []);
+        setReqCount(list.filter(i => i.status === 'backlog' || i.status === 'doing').length);
+      } catch {}
     } catch (err) {
       showToast(err.message, 'error');
     } finally {
@@ -238,54 +254,67 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
     }
   }
 
-  // Robust Dispatch or Create Plan
+  // Handle loading requirement from requirement drawer
+  const handleLoadRequirement = useCallback((item) => {
+    setActiveRequirement(item);
+    setReqDrawerOpen(false);
+    setPlanId('');
+    setPlan(null);
+    setSelectedWs(null);
+    setSelectedNodeId(null);
+    setGoalText(item.title || '');
+    setCriteriaText(item.detail || '');
+    if (goalInputRef.current) goalInputRef.current.focus();
+    showToast('已载入需求，可直接点击生成规划');
+  }, []);
+
+  async function refreshReqCount() {
+    try {
+      const r = await fetch('/api/kanban');
+      if (!r.ok) return;
+      const data = await r.json();
+      const list = Array.isArray(data) ? data : (data?.items || []);
+      setReqCount(list.filter(i => i.status === 'backlog' || i.status === 'doing').length);
+    } catch {}
+  }
+
   async function handleDispatch(e) {
     e?.preventDefault();
-    const goal = goalText.trim() || '自定义协作流程';
+    const goal = goalText.trim();
     if (!goal) {
       showToast('请输入研发目标', 'error');
       return;
     }
+    if (!repoId) {
+      showToast('请先选择或绑定一个本地项目', 'error');
+      return;
+    }
     setDispatching(true);
     try {
-      let targetPlanId = planId;
-      // If no plan selected, create one first if repoId exists
-      if (!targetPlanId) {
-        if (!repoId) {
-          showToast('请先选择或绑定一个本地项目', 'error');
-          setDispatching(false);
-          return;
-        }
-        const newPlanRes = await call('/parallel/plans', token, {
-          method: 'POST',
-          body: JSON.stringify({
-            repository_id: repoId,
-            goal: goal,
-            planner_tool: plannerChoice
-          })
-        });
-        targetPlanId = newPlanRes?.id || newPlanRes?.plan_id;
-        if (!targetPlanId) throw new Error('创建方案失败');
-        setPlanId(targetPlanId);
-      }
-
       const res = await call('/orchestrate/dispatch', token, {
         method: 'POST',
         body: JSON.stringify({
-          plan_id: targetPlanId,
           repository_id: repoId,
           goal: goal,
           acceptance: criteriaText.trim(),
+          requirement_id: activeRequirement?.id || '',
+          target_branch: activeRequirement?.branch || '',
           planner_tool: plannerChoice,
           auto_route: true,
           auto_rework: autoRework,
         })
       });
+      const nextPlanId = res?.plan_id || res?.plan?.id;
       showToast('流程图拆解生成成功！');
       setGoalText('');
       setCriteriaText('');
+      setActiveRequirement(null);
       await loadWorkspaceData(false);
-      loadPlanDetail(targetPlanId);
+      if (nextPlanId) {
+        setPlanId(nextPlanId);
+        await loadPlanDetail(nextPlanId);
+      }
+      refreshReqCount();
     } catch (err) {
       showToast(err.message, 'error');
     } finally {
@@ -941,6 +970,14 @@ function FlowCanvasContent({
         <div className="studio-actions flex items-center gap-2">
           <Button
             size="sm"
+            onClick={() => setReqDrawerOpen(true)}
+            aria-label="需求池"
+          >
+            {reqCount > 0 ? `需求池 (${reqCount})` : '需求池'}
+          </Button>
+
+          <Button
+            size="sm"
             onClick={() => setTeamDrawerOpen(true)}
             aria-label="Agent 团队配置"
           >
@@ -1106,6 +1143,20 @@ function FlowCanvasContent({
 
         {/* Minimal Floating Command Bar */}
         <div className="composer fw-command-bar">
+          {activeRequirement && (
+            <div className="fw-linked-req-bar">
+              <span>关联需求: {activeRequirement.title}</span>
+              {activeRequirement.branch && <span>分支: {activeRequirement.branch}</span>}
+              <button
+                type="button"
+                className="fw-linked-req-dismiss"
+                onClick={() => setActiveRequirement(null)}
+                title="取消关联"
+              >
+                取消关联
+              </button>
+            </div>
+          )}
           <form onSubmit={handleDispatch} className="flex items-center gap-2 w-full">
             <Input
               ref={goalInputRef}
@@ -1251,6 +1302,18 @@ function FlowCanvasContent({
         Choice={Choice}
         glass={glass}
         onRefresh={() => loadWorkspaceData(true)}
+        onToast={showToast}
+      />
+
+      {/* Requirement Drawer Modal */}
+      <RequirementDrawer
+        open={reqDrawerOpen}
+        onClose={() => setReqDrawerOpen(false)}
+        repoRoot={selected?.root || ''}
+        glass={glass}
+        Choice={Choice}
+        onLoadRequirement={handleLoadRequirement}
+        onCountChange={setReqCount}
         onToast={showToast}
       />
 

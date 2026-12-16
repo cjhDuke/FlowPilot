@@ -33,7 +33,7 @@ def temp_repo_and_db(tmp_path):
     db_path = tmp_path / "workbench.db"
     with sqlite3.connect(str(db_path)) as conn:
         conn.execute("CREATE TABLE IF NOT EXISTS wb_repo (id TEXT PRIMARY KEY, name TEXT, root TEXT, created TEXT)")
-        conn.execute("CREATE TABLE IF NOT EXISTS requirement (id TEXT PRIMARY KEY, status TEXT, updated TEXT, title TEXT)")
+        conn.execute("CREATE TABLE IF NOT EXISTS requirement (id TEXT PRIMARY KEY, status TEXT, updated TEXT, title TEXT, detail TEXT, branch TEXT, worktree TEXT, project_repo TEXT)")
         conn.commit()
     parallel.init_tables(str(db_path))
 
@@ -43,12 +43,91 @@ def temp_repo_and_db(tmp_path):
             ("repo-1", "TestRepo", str(repo_dir), "2026-01-01T00:00:00Z"),
         )
         conn.execute(
-            "INSERT INTO requirement (id, status, updated, title) VALUES (?, ?, ?, ?)",
-            ("req-1", "todo", "2026-01-01T00:00:00Z", "Test Requirement"),
+            "INSERT INTO requirement (id, status, updated, title, detail, branch, worktree, project_repo) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("req-1", "todo", "2026-01-01T00:00:00Z", "Test Requirement", "", "", "", ""),
         )
         conn.commit()
 
     return repo_dir, str(db_path), "repo-1"
+
+
+def test_requirement_pool_lifecycle_sync(temp_repo_and_db):
+    repo_dir, db_path, repo_id = temp_repo_and_db
+
+    # Insert a requirement with branch='feat/req-pool-sync', status='backlog'
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "INSERT INTO requirement (id, status, updated, title, detail, branch, worktree, project_repo) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("req-pool-1", "backlog", "2026-01-01T00:00:00Z", "Pool Sync Title", "Pool Acceptance Detail", "feat/req-pool-sync", "", "repo-1"),
+        )
+        conn.commit()
+
+    from fastapi import FastAPI, APIRouter
+    app = FastAPI()
+    router = APIRouter()
+    from contextlib import contextmanager
+
+    @contextmanager
+    def mock_connect():
+        c = sqlite3.connect(db_path)
+        try:
+            yield c
+        finally:
+            c.close()
+
+    class MockScheduler:
+        def enqueue(self, *args, **kwargs):
+            pass
+
+    parallel.register(router, mock_connect, db_path, MockScheduler(), "token")
+    app.include_router(router)
+    client = TestClient(app)
+
+    # Dispatch without target_branch, expecting it to be picked up from requirement table
+    r = client.post("/orchestrate/dispatch", json={
+        "repository_id": repo_id,
+        "goal": "Test requirement pool sync lifecycle",
+        "requirement_id": "req-pool-1",
+        "planner_tool": "offline",
+        "default_executor": "offline",
+    })
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert "plan_id" in data
+    plan_id = data["plan_id"]
+    plan = data["plan"]
+    assert plan["target_branch"] == "feat/req-pool-sync"
+    assert plan["data"].get("requirement_title") == "Pool Sync Title"
+
+    # Verify requirement status is now 'doing'
+    with sqlite3.connect(db_path) as conn:
+        row = conn.execute("SELECT status FROM requirement WHERE id='req-pool-1'").fetchone()
+        assert row[0] == "doing"
+
+    # Set all workstreams for this plan to 'completed'
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("UPDATE wb_workstream SET status='completed' WHERE plan_id=?", (plan_id,))
+        conn.commit()
+
+    # Call verify
+    rv = client.post(f"/parallel/plans/{plan_id}/verify")
+    assert rv.status_code == 200, rv.text
+    v_data = rv.json()
+    assert v_data["passed"] is True
+
+    # Verify requirement status is now automatically 'review'
+    with sqlite3.connect(db_path) as conn:
+        row = conn.execute("SELECT status FROM requirement WHERE id='req-pool-1'").fetchone()
+        assert row[0] == "review"
+
+    # Call confirm
+    rc = client.post(f"/parallel/plans/{plan_id}/confirm", json={"confirmed": True, "note": "All good"})
+    assert rc.status_code == 200, rc.text
+
+    # Verify requirement status is now 'done'
+    with sqlite3.connect(db_path) as conn:
+        row = conn.execute("SELECT status FROM requirement WHERE id='req-pool-1'").fetchone()
+        assert row[0] == "done"
 
 
 def test_orchestration_and_cli_agents(temp_repo_and_db):

@@ -46,6 +46,10 @@ export function createFlowNodeTypes(glass = {}) {
         <div className="fw-node-content">
           <div className="fw-main-text">{plan.title || plan.goal || '新建协作需求'}</div>
 
+          {plan.data?.requirement_title && (
+            <div className="fw-notice">关联需求: {plan.data.requirement_title}</div>
+          )}
+
           {plan.acceptance_criteria && (
             <div className="fw-sub-text">验收: {plan.acceptance_criteria}</div>
           )}

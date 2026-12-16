@@ -73,12 +73,35 @@ def register_orchestration_routes(
     @router.post("/orchestrate/dispatch")
     def orchestrate_dispatch(req: DispatchRequest):
         require_enabled_fn()
+        
+        req_title = req.title
+        req_branch = req.target_branch
+        req_acceptance = req.acceptance
+
+        if req.requirement_id:
+            try:
+                with connect() as conn:
+                    row = conn.execute(
+                        "SELECT title, detail, branch, worktree, project_repo FROM requirement WHERE id=?",
+                        (req.requirement_id,),
+                    ).fetchone()
+                    if row:
+                        db_title, db_detail, db_branch, db_worktree, db_project_repo = row
+                        if not req_branch and db_branch:
+                            req_branch = db_branch
+                        if not req_acceptance and db_detail:
+                            req_acceptance = db_detail
+                        if not req_title and db_title:
+                            req_title = db_title
+            except Exception:
+                pass
+
         create_req_payload = {
             "repository_id": req.repository_id,
             "goal": req.goal,
-            "acceptance": req.acceptance,
-            "title": req.title,
-            "target_branch": req.target_branch,
+            "acceptance": req_acceptance,
+            "title": req_title,
+            "target_branch": req_branch,
             "requirement_id": req.requirement_id,
             "planner_tool": req.planner_tool,
             "default_executor": req.default_executor or "offline",
@@ -89,10 +112,47 @@ def register_orchestration_routes(
         # Call create_plan_fn by passing its Pydantic model
         from parallel import CreatePlanRequest
         plan_res = create_plan_fn(CreatePlanRequest(**create_req_payload))
-        if req.requirement_id:
-            with connect() as conn:
-                sync_kanban(conn, req.requirement_id, "doing")
-                conn.commit()
+        
+        if isinstance(plan_res, dict):
+            plan_obj = plan_res.get("plan")
+            if plan_obj and "id" in plan_obj:
+                plan_id = plan_obj["id"]
+                with connect() as conn:
+                    # Load current plan data
+                    plan_row = conn.execute("SELECT data FROM wb_parallel_plan WHERE id=?", (plan_id,)).fetchone()
+                    if plan_row:
+                        try:
+                            pdata = json.loads(plan_row[0] or "{}")
+                        except Exception:
+                            pdata = {}
+                        
+                        # Get requirement extra fields if available
+                        r_title = req_title
+                        r_branch = req_branch
+                        r_worktree = ""
+                        try:
+                            r_row = conn.execute("SELECT title, branch, worktree FROM requirement WHERE id=?", (req.requirement_id,)).fetchone() if req.requirement_id else None
+                            if r_row:
+                                r_title = r_row[0] or r_title
+                                r_branch = r_row[1] or r_branch
+                                r_worktree = r_row[2] or ""
+                        except Exception:
+                            pass
+
+                        pdata["requirement_title"] = r_title
+                        pdata["requirement_branch"] = r_branch
+                        pdata["requirement_worktree"] = r_worktree
+
+                        conn.execute(
+                            "UPDATE wb_parallel_plan SET data=?, updated=? WHERE id=?",
+                            (json.dumps(pdata), now_iso_fn(), plan_id),
+                        )
+                        plan_obj["data"] = pdata
+                    
+                    if req.requirement_id:
+                        sync_kanban(conn, req.requirement_id, "doing")
+                    conn.commit()
+
         if isinstance(plan_res, dict) and "plan" in plan_res and "plan_id" not in plan_res:
             plan_res["plan_id"] = plan_res["plan"]["id"]
         return plan_res
