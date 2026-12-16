@@ -7,8 +7,10 @@
 - **后端入口**：[backend/main.py](file:///c:/Users/DukeChen/Desktop/FlowPilot/backend/main.py)（FastAPI `create_app`、SQLite 持久化、文档工作流引擎、静态前端托管、协作看板与 Git 树/PR 路由挂载）
 - **代码工作台总路由**：[backend/workbench.py](file:///c:/Users/DukeChen/Desktop/FlowPilot/backend/workbench.py)（挂载 `/api/workbench`，统一本机同源 + `X-Workbench-Token` 鉴权）
 - **协作开发与 Git 模块**：`backend/kanban.py`、`backend/git_tree.py`、`backend/git_agent.py`、`backend/github_pr.py`、`backend/git_proxy.py`、`backend/key_store.py`
-- **前端代码工作台源码**：`frontend/workbench/`，通过 [scripts/build-workbench.mjs](file:///c:/Users/DukeChen/Desktop/FlowPilot/scripts/build-workbench.mjs) 构建至 `frontend/dist/workbench/`（禁止手改 `frontend/dist/workbench/`）
-- **前端外壳与导航**：`frontend/dist/shell.js`（支持 6 项主导航：新建任务、工作台、我的项目、对话历史、代码工作台、协作开发）
+- **前端代码工作台源码**：`frontend/workbench/`（含全新单页流式极简工作台 `simple-workbench.jsx` 与完整 S1–S8 专业工作台 `workbench-s1.jsx` 等），通过 [scripts/build-workbench.mjs](file:///c:/Users/DukeChen/Desktop/FlowPilot/scripts/build-workbench.mjs) 构建至 `frontend/dist/workbench/`（禁止手改 `frontend/dist/workbench/`）
+- **前端外壳与极简万能首页**：`frontend/dist/shell.js`、`frontend/dist/app-settings.js`、`frontend/dist/home-code.js`、`frontend/dist/model-settings.js`、`frontend/dist/collaboration.js`
+  - **默认极简模式**（`proMode = false`）：左侧导航仅保留 4 项（首页、流程图、项目、Git 树）+ 底部统一「设置」；首页为万能对话框，支持通用对话/文档附件、供应商与多模型快捷切换、4 档思考强度滑块（`reasoning_effort` 透传至 `backend/providers.py`），以及选择本地 Git 代码项目后直接问代码/改代码/查看 Diff/一键应用；所有高阶配置收入统一设置弹窗（同一供应商支持多选勾选多个模型）。
+  - **统一单页流式代码工作台**：无论是否开启专业模式，默认均渲染全新重做的 `simple-workbench.jsx`（单行顶栏 + 单页对话时间流 + 原地内联确认 + 一键应用 Diff + 底部极简输入栏）；在设置中开启**专业模式**（`proMode = true`，存储于 `localStorage['flowpilot.uiSettings']` 并通过 `postMessage({ type: 'fp-ui-settings' })` 同步）后，左侧解锁「代码工作台」「对话历史」导航、协作页解锁「需求看板」，代码工作台右上角增加极简「高级工具 ▾」单入口按需打开 S4/S6/S7/S8（任务记录与队列、多任务并行开发、流程模板、环境诊断与备份），S3/S5 检查与独立审查收纳在修改卡片的折叠区中。
 - **桌面壳**：`desktop/`，通过 `.\scripts\build.ps1` 构建根目录 `FlowPilot.exe`，冒烟脚本 [desktop/smoke.ps1](file:///c:/Users/DukeChen/Desktop/FlowPilot/desktop/smoke.ps1)
 
 ## 2. 工作台模块地图（S1–S8）

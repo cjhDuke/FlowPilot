@@ -3,6 +3,7 @@ import * as runtime from 'react/jsx-runtime'
 import * as dom from 'react-dom'
 import { createGlisse } from '/vendor/glisse.js'
 import { createControls } from '/controls.js'
+import { SimpleWorkbench } from './simple-workbench.jsx'
 import { Changes } from './changes.jsx'
 import { Checklist } from './checklist.jsx'
 import { Overview } from './overview.jsx'
@@ -45,7 +46,23 @@ async function call(path, token, options = {}) {
   return data
 }
 
+function readUiSettings() {
+  try {
+    const raw = window.localStorage.getItem('flowpilot.uiSettings')
+    if (raw) {
+      const parsed = JSON.parse(raw)
+      return {
+        proMode: !!parsed.proMode,
+        codeTool: ['codex', 'aliyun', 'hybrid'].includes(parsed.codeTool) ? parsed.codeTool : 'codex',
+      }
+    }
+  } catch {}
+  return { proMode: false, codeTool: 'codex' }
+}
+
 export function Workbench({ initialTaskId, onHome, embedded = false }) {
+  const [uiSettings, setUiSettings] = useState(readUiSettings)
+  const proMode = uiSettings.proMode
   const [token, setToken] = useState('')
   const [repos, setRepos] = useState([])
   const [repoId, setRepoId] = useState('')
@@ -81,6 +98,35 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
   const [diag, setDiag] = useState(null)
   const expectedTaskNavigation = useRef(null)
   const draftsRef = useRef({})
+
+  useEffect(() => {
+    const sync = (next) => {
+      const resolved = next ? {
+        proMode: !!next.proMode,
+        codeTool: ['codex', 'aliyun', 'hybrid'].includes(next.codeTool) ? next.codeTool : 'codex',
+      } : readUiSettings()
+      setUiSettings(resolved)
+      setSelectedTool(resolved.codeTool === 'hybrid' ? 'codex_aliyun' : resolved.codeTool)
+    }
+    const onMsg = (e) => {
+      if (e.data?.type === 'fp-ui-settings') sync(e.data.settings)
+    }
+    const onStorage = (e) => {
+      if (!e || e.key === 'flowpilot.uiSettings') sync()
+    }
+    window.addEventListener('message', onMsg)
+    window.addEventListener('storage', onStorage)
+    return () => {
+      window.removeEventListener('message', onMsg)
+      window.removeEventListener('storage', onStorage)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!proMode && ['overview', 'parallel', 'templates', 'maintenance'].includes(mode)) {
+      setMode('analyze')
+    }
+  }, [proMode, mode])
 
   async function load(t) {
     const [r, ts, changesData] = await Promise.all([
@@ -515,51 +561,75 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
     )
   }
 
+  if (!initialTaskId && !task) {
+    return (
+      <SimpleWorkbench
+        token={token}
+        repos={repos}
+        repoId={repoId}
+        setRepoId={setRepoId}
+        selected={selected}
+        tasks={tasks}
+        changeItems={changeItems}
+        call={call}
+        load={load}
+        codeTool={uiSettings.codeTool}
+        onOpenSettings={openModelSettings}
+        proMode={proMode}
+      />
+    )
+  }
+
   return (
     <div className="fp-home fp-s1">
       <div className="fp-wb-head">
-        <h1>代码工作台</h1>
-        <p className="fp-purpose">
-          {!selected ? '选一个电脑上的代码项目，让 AI 帮你看懂它、找问题或修改功能。你可以先看改动和测试结果，再决定是否采用。'
-            : mode === 'analyze' ? '先问 AI 项目怎么运行、哪里出了问题（只读分析，不改代码）。看完建议后再决定要不要修改。'
-              : mode === 'overview' ? '查看所有任务与调度队列的总览，掌握运行中、排队中和近期结果。'
-                : mode === 'parallel' ? '把需求拆成多个独立工作流并行开发，审核方案后独立集成并确认交付。'
-                  : mode === 'templates' ? '复用经过验证的开发规范与项目策略，一句话启动标准化流程，不静默升级权限。'
-                    : mode === 'maintenance' ? '系统维护、数据流透明说明与脱敏诊断包导出。'
-                    : '说清想改什么，AI 会在独立副本里修改。你可以看改动和测试结果，再决定是否接受。'}
-        </p>
-        {selected && (
-          <div className="fp-wb-sub">
-            <span>当前分支 {selected.branch || 'HEAD'}</span>
-            {!!selected.changes?.length && <span>有 {selected.changes.length} 项未提交，本次不包含</span>}
-            <button type="button" className="fp-link-btn" onClick={() => setShowRepoDetails(!showRepoDetails)}>
-              {showRepoDetails ? '收起设置' : '项目设置'}
-            </button>
-            <button type="button" className="fp-link-btn" onClick={() => setMode(mode === 'maintenance' ? 'analyze' : 'maintenance')}>
-              {mode === 'maintenance' ? '返回分析' : '维护与诊断'}
-            </button>
+            <h1>代码工作台</h1>
+            {proMode && (
+              <p className="fp-purpose">
+                {!selected ? '选一个电脑上的代码项目，让 AI 帮你看懂它、找问题或修改功能。你可以先看改动和测试结果，再决定是否采用。'
+                  : mode === 'analyze' ? '先问 AI 项目怎么运行、哪里出了问题（只读分析，不改代码）。看完建议后再决定要不要修改。'
+                    : mode === 'overview' ? '查看所有任务与调度队列的总览，掌握运行中、排队中和近期结果。'
+                      : mode === 'parallel' ? '把需求拆成多个独立工作流并行开发，审核方案后独立集成并确认交付。'
+                        : mode === 'templates' ? '复用经过验证的开发规范与项目策略，一句话启动标准化流程，不静默升级权限。'
+                          : mode === 'maintenance' ? '系统维护、数据流透明说明与脱敏诊断包导出。'
+                          : '说清想改什么，AI 会在独立副本里修改。你可以看改动和测试结果，再决定是否接受。'}
+              </p>
+            )}
+            {selected && (
+              <div className="fp-wb-sub">
+                {proMode && <span>当前分支 {selected.branch || 'HEAD'}</span>}
+                {proMode && !!selected.changes?.length && <span>有 {selected.changes.length} 项未提交，本次不包含</span>}
+                <button type="button" className="fp-link-btn" onClick={() => setShowRepoDetails(!showRepoDetails)}>
+                  {showRepoDetails ? '收起设置' : '项目设置'}
+                </button>
+                {proMode && (
+                  <button type="button" className="fp-link-btn" onClick={() => setMode(mode === 'maintenance' ? 'analyze' : 'maintenance')}>
+                    {mode === 'maintenance' ? '返回分析' : '维护与诊断'}
+                  </button>
+                )}
+              </div>
+            )}
+            {!selected && proMode && (
+              <div className="fp-wb-sub">
+                <button type="button" className="fp-link-btn" onClick={() => setMode(mode === 'maintenance' ? 'analyze' : 'maintenance')}>
+                  {mode === 'maintenance' ? '返回主视图' : '维护与诊断'}
+                </button>
+              </div>
+            )}
+            {showRepoDetails && selected && (
+              <div className="tech-details-body" style={{ textAlign: 'left', marginTop: 10 }}>
+                <span>当前分支：{selected.branch || 'HEAD'}</span>
+                <span>根目录：{selected.root}</span>
+                <span>HEAD：{selected.head || '未知'}</span>
+                <span>变更：{selected.changes?.join('、') || '无'}</span>
+                {selected.error && <span className="fp-error">{selected.error}</span>}
+                <Checklist key={selected.id} repoId={selected.id} token={token} call={call} />
+                <div style={{ marginTop: 6 }}>
+                  <Button size="sm" onClick={() => unbind(selected.id)} disabled={busy}>解除绑定</Button>
+                </div>
+              </div>
+            )}
           </div>
-        )}
-        {!selected && (
-          <div className="fp-wb-sub">
-            <button type="button" className="fp-link-btn" onClick={() => setMode(mode === 'maintenance' ? 'analyze' : 'maintenance')}>
-              {mode === 'maintenance' ? '返回主视图' : '维护与诊断'}
-            </button>
-          </div>
-        )}
-        {showRepoDetails && selected && (
-          <div className="tech-details-body" style={{ textAlign: 'left', marginTop: 10 }}>
-            <span>根目录：{selected.root}</span>
-            <span>HEAD：{selected.head || '未知'}</span>
-            <span>变更：{selected.changes?.join('、') || '无'}</span>
-            {selected.error && <span className="fp-error">{selected.error}</span>}
-            <Checklist key={selected.id} repoId={selected.id} token={token} call={call} />
-            <div style={{ marginTop: 6 }}>
-              <Button size="sm" onClick={() => unbind(selected.id)} disabled={busy}>解除绑定</Button>
-            </div>
-          </div>
-        )}
-      </div>
 
       {/* Main Liquid Glass Card — 1:1 aesthetic with original FlowPilot Home */}
       <div className="fp-prompt fp-code-card">
@@ -570,12 +640,15 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
             className="task-modes"
             aria-label="工作模式"
             size="md"
-            items={[
+            items={proMode ? [
               { value: 'analyze', label: '先问问题' },
               { value: 'changes', label: '直接改代码' },
               { value: 'overview', label: '任务总览' },
               { value: 'parallel', label: '并行开发' },
               { value: 'templates', label: '模板' },
+            ] : [
+              { value: 'analyze', label: '问代码' },
+              { value: 'changes', label: '改代码' },
             ]}
             value={mode}
             onValueChange={(value) => {
@@ -686,7 +759,7 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
               }}
             />
 
-            {selected && !goal.trim() && (
+            {proMode && selected && !goal.trim() && (
               <div className="fp-starters" aria-label="示例问题">
                 {examples.map(([label, text]) => (
                   <button type="button" key={label} onClick={() => {
@@ -795,23 +868,27 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
               </div>
             )}
             <div className="fp-tools">
-              <Choice
-                aria-label="执行工具"
-                placeholder="选择执行方式"
-                disabled={!started}
-                items={toolItems}
-                value={selectedTool}
-                onValueChange={(value) => {
-                  setPreview(null)
-                  setConfirmed(false)
-                  setSelectedTool(value)
-                  setFilePickerOpen(false)
-                }}
-              />
-              {usesApi && <Button size="md" onClick={openModelSettings}>模型设置</Button>}
-              <Button size="md" onClick={() => { setAdvancedOpen(!advancedOpen); if (!requiresFiles) setFilePickerOpen(false) }}>
-                {advancedOpen ? '收起选项' : '更多选项'}
-              </Button>
+              {proMode && (
+                <Choice
+                  aria-label="执行工具"
+                  placeholder="选择执行方式"
+                  disabled={!started}
+                  items={toolItems}
+                  value={selectedTool}
+                  onValueChange={(value) => {
+                    setPreview(null)
+                    setConfirmed(false)
+                    setSelectedTool(value)
+                    setFilePickerOpen(false)
+                  }}
+                />
+              )}
+              {proMode && usesApi && <Button size="md" onClick={openModelSettings}>模型设置</Button>}
+              {proMode && (
+                <Button size="md" onClick={() => { setAdvancedOpen(!advancedOpen); if (!requiresFiles) setFilePickerOpen(false) }}>
+                  {advancedOpen ? '收起选项' : '更多选项'}
+                </Button>
+              )}
               <Button
                 className="fp-preview-action"
                 variant="filled"
@@ -866,6 +943,8 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
               onClearInitialChange={() => setOpenChangeId('')}
               onChanged={() => token && call('/changes', token).then((d) => setChangeItems(d.items || [])).catch(() => {})}
               onOpenSettings={openModelSettings}
+              proMode={proMode}
+              defaultExecutor={uiSettings.codeTool === 'aliyun' ? 'aliyun' : 'codex'}
               embeddedCard
             />
           ) : (
@@ -883,7 +962,7 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
             <small>{combinedRecent.length} 项</small>
           </div>
           <div className="fp-rows">
-            {combinedRecent.map((item) => {
+            {(proMode ? combinedRecent : combinedRecent.slice(0, 5)).map((item) => {
               const isChange = item._type === 'change'
               const statusText = isChange
                 ? (changeStatusLabels[item.status] || item.status)

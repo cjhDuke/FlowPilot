@@ -10,6 +10,8 @@ import {useNotice} from './notice.js'
 import {createKanban} from './kanban.js'
 import {createGitTree} from './git-tree.js?v=glisse5'
 import {createCollaboration} from './collaboration.js'
+import {loadUiSettings, useUiSettings, createUnifiedSettings} from './app-settings.js'
+import {createHomeCode} from './home-code.js'
 
 const paths = {
   play:'M8 5.8a1 1 0 0 1 1.5-.87l10 6.2a1 1 0 0 1 0 1.74l-10 6.2A1 1 0 0 1 8 18.2Z',
@@ -24,10 +26,10 @@ const paths = {
   flow:'M3 3H10V10H3ZM14 14H21V21H14ZM10 6H18V14',
   clock:'M3 12a9 9 0 1 0 0-.1M12 7V12L16 14',
   code:'M8 9l-3 3 3 3M16 9l3 3-3 3M14 6l-4 12',
-  branch:'M6 4v12a3 3 0 0 0 3 3h3M6 9h6a3 3 0 0 1 3 3v1M6 21a2 2 0 1 0 0-4 2 2 0 0 0 0 4ZM15 9a2 2 0 1 0 0-4 2 2 0 0 0 0 4Z'
+  branch:'M6 4v12a3 3 0 0 0 3 3h3M6 9h6a3 3 0 0 1 3 3v1M6 21a2 2 0 1 0 0-4 2 2 0 0 0 0 4ZM15 9a2 2 0 1 0 0-4 2 2 0 0 0 0 4Z',
+  settings:'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1Z'
 }
 
-// Use the desktop runtime's React instance and project operations.
 export function createShell(React, Workspace, samples, request, upload, glass, Choice) {
   const {createElement:h, useState, useRef, useEffect} = React
   const {Button, Glass, Modal, Input, SearchField, SidebarProvider, Sidebar, SidebarInset,
@@ -42,48 +44,80 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
       className:'fp-send',variant:'filled','aria-label':label,
       title:onClick?'生成草稿 (Ctrl + Enter)':label})
   }
-  const {useModels,Selectors,Settings}=createModelSettings(React,glass,Choice,request)
+  
+  const {useModels,Selectors,Settings,ModelSettingsForm}=createModelSettings(React,glass,Choice,request)
+  const UnifiedSettings = createUnifiedSettings(React, glass, Choice, ModelSettingsForm)
   const RunActions=createRunActions(React,glass)
   const {useGuide,Guide}=createGuide(React,glass,request,upload)
   const TrialDialog = createTrialDialog(React,glass,request)
   const Kanban=createKanban(React,glass,request,Choice)
   const GitTree=createGitTree(React,glass,request,Choice)
   const Collaboration=createCollaboration(React,glass,Kanban,GitTree)
-  const pages = ['新建任务','工作台','我的项目','对话历史','代码工作台','协作开发'].map((label,i)=>({value:String(i),label,icon:icon(['new','flow','folder','clock','code','branch'][i])}))
+  const {useHomeCode, BindRepoModal, HomeCodeThread} = createHomeCode(React, glass, Choice)
+
   const logo = h('svg',{viewBox:'0 0 40 40',fill:'currentColor','aria-hidden':true},
     h('path',{d:'M4 35V15Q4 4 15 4H37L30 12H16Q12 12 12 16V27ZM16 16H31L24 24H16Z'}))
   const compact=matchMedia('(max-width:740px)')
-  function Navigation({page,go,openKey,hasKey}) {
+
+  function Navigation({page,go,openSettings,proMode}) {
     const [mobile,setMobile]=useState(compact.matches)
     useEffect(()=>{
       const resize=()=>setMobile(compact.matches)
       compact.addEventListener('change',resize)
       return ()=>compact.removeEventListener('change',resize)
     },[])
+
+    // 定义所有可能的页面项索引
+    // 0: 首页, 1: 流程图(工作台), 2: 项目, 3: 对话历史, 4: 代码工作台, 5: Git树(协作开发)
+    const allPages = [
+      {value: '0', label: '首页', icon: icon('new')},
+      {value: '1', label: '流程图', icon: icon('flow')},
+      {value: '2', label: '项目', icon: icon('folder')},
+      {value: '5', label: 'Git 树', icon: icon('branch')},
+      {value: '4', label: '代码工作台', icon: icon('code')},
+      {value: '3', label: '对话历史', icon: icon('clock')}
+    ]
+
+    const activePages = proMode
+      ? allPages // proMode 显示全部 6 项
+      : [allPages[0], allPages[1], allPages[2], allPages[3]] // 默认极简 4 项：首页(0)、流程图(1)、项目(2)、Git树(5)
+
     const nav={value:String(page),onValueChange:v=>go(Number(v)),'aria-label':'主导航'}
     const brand=btn(null,()=>go(0),{className:'fp-brand',icon:logo,title:'FlowPilot','aria-label':'FlowPilot',tint:'#4176e6'})
-    const key=btn(mobile?null:'模型与密钥',openKey,{icon:icon('key'),size:'md',className:'fp-key',
-      title:'模型与密钥','aria-label':'模型与密钥',tint:hasKey?'#245bcc':undefined})
-    if(mobile) return h('header',{className:'mobile-nav'},brand,h(TabBar,{...nav,items:pages}),key)
+    const settingsBtn = btn(mobile?null:'设置',openSettings,{icon:icon('settings'),size:'md',className:'fp-key',
+      title:'统一设置','aria-label':'统一设置'})
+
+    if(mobile) return h('header',{className:'mobile-nav'},brand,h(TabBar,{...nav,items:activePages}),settingsBtn)
     return h(Sidebar,{...nav,collapsible:'none',className:'main-nav'},
       h(SidebarHeader,null,h('div',{className:'product'},brand,h('span',null,'FlowPilot'))),
       h(SidebarContent,null,h(SidebarGroup,null,h(SidebarGroupContent,null,
-        h(SidebarMenu,null,...pages.map(item=>h(SidebarMenuItem,{key:item.value},
+        h(SidebarMenu,null,...activePages.map(item=>h(SidebarMenuItem,{key:item.value},
           h(SidebarMenuButton,{value:item.value},item.icon,h('span',null,item.label)))))))),
-      h(SidebarFooter,null,key))
+      h(SidebarFooter,null,settingsBtn))
   }
 
   return function Shell(props) {
     const {navigation:nav} = props
     const models=useModels(), profile=models.active
-    const [mode,setMode]=useState('online')
-    const online=mode==='online'
+    const {settings, updateSettings} = useUiSettings(React)
+    const proMode = settings.proMode
+
+    const [mode,setMode]=useState(settings.homeMode || 'online')
+    const online = mode === 'online'
+    useEffect(() => {
+      setMode(settings.homeMode || 'online')
+    }, [settings.homeMode])
+
+    const homeCode = useHomeCode({
+      codeTool: settings.codeTool,
+      openSettings: () => setSettingsOpen(true)
+    })
+
     const resume=useRef(false)
     const unsaved=useRef(false)
     const [switchTo,requestSwitch]=useState(null)
     const [destination,show]=useState({})
     const [page,go] = useState(0)
-    // Workspace remounts per project. The tool rail belongs to this window.
     const [railFolded,setRailFolded] = useState(true)
     const railScroll = useRef({content:0,projects:0})
     const [modal,setModal] = useState('')
@@ -96,23 +130,34 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     const [error,fail] = useNotice(React)
     const [trial,setTrial] = useState(false)
     const [recent,setRecent] = useState({})
+    
+    // Unified settings modal state
+    const [settingsOpen, setSettingsOpen] = useState(false)
+    const [settingsInitialTab, setSettingsInitialTab] = useState('general')
+
     const picker = useRef(null), sky = useRef(null)
     React.useLayoutEffect(()=>paintSky(sky.current),[])
     useEffect(()=>installPressMotion(sky.current.parentElement),[])
     const pageRef=useRef(page)
     pageRef.current=page
+
     useEffect(()=>{
       const onMsg = e => {
-        if (e.origin === window.location.origin && e.data?.type === 'fp-open-key') {
-          fail(''); resume.current = false; models.edit(profile)
+        if (e.origin === window.location.origin) {
+          if (e.data?.type === 'fp-open-key') {
+            setSettingsInitialTab('models')
+            setSettingsOpen(true)
+          }
         }
       }
       window.addEventListener('message', onMsg)
       return () => window.removeEventListener('message', onMsg)
-    },[profile])
+    },[])
+
     const guide=useGuide({isHome:()=>pageRef.current===0,file,mode,task,setTask,profile,refresh:nav.refresh,openProject:(id,results,draft)=>{
       setFile(null);setTask('');open(id,results,false,draft)
     }})
+
     const [history,setHistory]=useState(null)
     useEffect(()=>{
       if(page!==3)return
@@ -123,6 +168,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
       }).catch(()=>{if(!stale)fail('无法读取对话历史。')})
       return ()=>{stale=true}
     },[page,guide.step])
+
     async function resumeChat(id){
       if(guide.busy||busy)return
       wait(true)
@@ -136,45 +182,40 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
       }catch{fail('无法打开这条对话，请重试。')}
       finally{wait(false)}
     }
+
     const desk = page === 1
     const [codeMounted, setCodeMounted] = useState(page === 4)
     useEffect(() => {
       if (page === 4) setCodeMounted(true)
     }, [page])
-    const chatting=page===0 && guide.turns.length>0
+
+    const chatting=page===0 && (guide.turns.length>0 || homeCode.activeRun)
     const blocked=busy || nav.managing || guide.busy
     const locked=blocked || !!guide.plan || guide.step==='share'
     const input=useRef(null)
+
     React.useLayoutEffect(()=>{
       if(input.current){
         input.current.style.height='auto'
         input.current.style.height=Math.min(input.current.scrollHeight,160)+'px'
       }
     },[task,online,page,chatting])
+
     function newChat(){
       guide.reset();setFile(null);setTask('');fail('')
+      homeCode.cancelRun()
       requestAnimationFrame(()=>input.current?.focus())
     }
+
     function sendKey(e){
       if(e.key!=='Enter'||e.shiftKey||e.nativeEvent.isComposing||e.keyCode===229)return
       e.preventDefault()
       if(!e.repeat)start()
     }
-    useEffect(()=>{
-      if(page!==0) return
-      let stale=false
-      setRecent({})
-      for(const {id} of nav.projects.slice(-3)){
-        request('/projects/'+id+'/runs').then(([latest])=>{
-          if(stale) return
-          const label=latest?({SUCCESS:'已完成',FAILED:'运行失败',RUNNING:'执行中',INTERRUPTED:'已中断'})[latest.status]:'尚未运行'
-          setRecent(old=>({...old,[id]:label}))
-        }).catch(()=>{}) // Keep projects accessible even when history is unavailable.
-      }
-      return ()=>{stale=true}
-    },[page,nav.projects])
+
     const close=()=>{if(!busy){setModal('');fail('')}}
     useEffect(()=>{ window.scrollTo(0,0) },[page])
+
     function open(id,results=false,confirmed=false,draft=null) {
       if(id===nav.selected&&!results&&!draft){go(1);return}
       if(unsaved.current&&!confirmed){requestSwitch({id,results,draft});return}
@@ -182,20 +223,31 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
       show({id,results,draft,version:crypto.randomUUID()})
       go(1)
     }
+
     function blank(){fail('');rename('');setModal('blank')}
+
     function start() {
       if(blocked||guide.step==='retry')return
       fail('')
+      // 如果用户选中了代码项目，并且当前在首页，调用 homeCode.submitCodePrompt
+      if (homeCode.selectedRepoId) {
+        if (!task.trim()) return
+        homeCode.submitCodePrompt(task)
+        setTask('')
+        return
+      }
+
       if(!online&&!file){picker.current.click();return}
       if(online&&!task.trim())return
       if(online&&(!profile.key || !profile.model)){
-        resume.current=true
-        models.edit(profile)
+        setSettingsInitialTab('models')
+        setSettingsOpen(true)
         return
       }
       guide.prepare()
       requestAnimationFrame(()=>input.current?.focus())
     }
+
     async function create(event) {
       event.preventDefault()
       if(busy || !name.trim()) return
@@ -208,6 +260,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
       }catch(err){fail(String(err))}
       finally{wait(false)}
     }
+
     function chooseFile(event) {
       const f=event.target.files[0]
       event.target.value=''
@@ -216,71 +269,169 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
       if(problem)return fail(problem)
       fail('');setFile(f)
     }
+
     const projects=[...nav.projects].reverse().filter(p=>page!==2||p.name.toLowerCase().includes(query.trim().toLowerCase()))
     const rows=page===2?projects:projects.slice(0,3)
     const row=(id,title,note,sample=false)=>h('button',{key:id,className:'fp-row',onClick:()=>open(id),disabled:blocked},
       icon(sample?'clock':'folder'),h('span',{title},title),note && h('small',null,note),h('span',{className:'row-arrow','aria-hidden':true},'›'))
     const heading = (title,action) => h('div',{className:'fp-heading'},h('h2',null,title),action)
+
+    // Repo choice items for the Home dropdown
+    const repoChoiceItems = [
+      {value: '', label: '📁 通用对话'},
+      ...homeCode.repos.map(r => {
+        const rawPath = String(r.root || r.path || r.name || r.id || '')
+        const shortLabel = r.name || rawPath.replace(/[\\/]+$/, '').split(/[/\\]/).pop() || String(r.id)
+        return {value: String(r.id), label: shortLabel, title: rawPath}
+      }),
+      {value: 'add_repo', label: '＋ 添加本地代码项目'}
+    ]
+
     return h('div',{className:'fp-shell'+(desk?' is-desk':''),'data-theme':'light','data-page':page},
       h('canvas',{ref:sky,width:1440,height:900,className:'fp-sky','data-glisse-backdrop':'','aria-hidden':true}),
       h(SidebarProvider,{shortcut:false,breakpoint:0},
-        h(Navigation,{page,go,openKey:()=>{fail('');resume.current=false;models.edit(profile)},hasKey:!!profile.key}),
+        h(Navigation,{page,go,proMode,openSettings:()=>{setSettingsInitialTab('general');setSettingsOpen(true)}}),
         h(SidebarInset,{className:'fp-inset'},
-      codeMounted && h('iframe',{src:'/workbench/?embedded=1',className:'fp-code-frame',title:'代码工作台',allowTransparency:'true',hidden:page!==4,style:{display:page===4?'block':'none'}}),
-      page===5 && h(Collaboration,{models}),
-      !desk && page!==4 && page!==5 && h('main',{key:page,className:'fp-home'+(chatting?' chat-screen':'')},
-        page===0 && h(React.Fragment,null,
-          chatting?h(Guide,{guide,tools:props.tools,mode,logo,newChat}):h(React.Fragment,null,
-            h('h1',null,'有什么可以帮你？'),
-            h('p',{className:'fp-route-hint'},'整理文档、生成报告可直接使用；要理解或修改本地 Git 代码，请从左侧进入「代码工作台」。')
+          // 右上角轻量历史按钮 (仅在非desk非workbench页展示，或按需常驻)
+          page===0 && h('div',{className:'fp-top-actions',style:{position:'absolute',top:'20px',right:'24px',zIndex:10}},
+            btn('历史',()=>go(3),{size:'sm',variant:'outline',icon:icon('clock'),title:'查看对话历史'})
           ),
-          (models.warning||guide.saveError)&&h('p',{role:'alert'},models.warning||guide.saveError),
-          (!chatting||online)&&h('div',{className:'fp-prompt'},
-            h(Glass,{className:'prompt-surface','aria-hidden':true}),
-            !chatting&&h(glass.SegmentedControl,{className:'task-modes','aria-label':'任务类型',items:modes,value:mode,
-              onValueChange:value=>{fail('');setMode(value)}}),
-            online?h('textarea',{ref:input,rows:1,'aria-label':'输入消息',placeholder:chatting?'继续提问或补充要求…':'输入问题，或告诉我你想怎样处理文件…',
-              maxLength:2000,value:task,onChange:e=>setTask(e.target.value),onKeyDown:sendKey}):
-              h('div',{className:'local-help'},
-                h('strong',null,mode==='review'?'检查需求风险，生成验收建议':'把文档原文整理为 Markdown 报告'),
-                h('p',null,mode==='review'?'选择用 R1、R2 或数字编号的需求文档。按本地规则评审，无需密钥。':'提取文件文字并加上标题，保留原文，不做 AI 总结。无需密钥。')),
-            h('div',{className:'fp-tools'},
-              h('input',{type:'file',hidden:true,ref:picker,accept:documentTypes,onChange:chooseFile}),
-              btn(h('span',{className:'file-caption'},file?file.name:'添加文件'),()=>picker.current.click(),
-                {size:'md',disabled:locked,icon:icon('clip'),title:file?.name||documentHint}),
-              file&&btn('×',()=>setFile(null),{size:'sm',disabled:locked,'aria-label':'移除文件'}),
-              online&&h(Selectors,{models,disabled:locked}),
-              online&&!profile.key&&btn('设置密钥',()=>models.edit(profile),{size:'sm',disabled:locked}),
-              online?guide.step==='preparing'?
-                btn(null,guide.stop,{className:'prepare-task chat-stop',variant:'filled',icon:icon('stop'),'aria-label':'停止生成',title:'停止生成'}):
-                btn(null,start,{className:'prepare-task chat-send',variant:'filled',icon:icon('up'),'aria-label':'发送消息',
-                  title:'发送消息（Enter），Shift + Enter 换行',disabled:blocked||guide.step==='retry'||!task.trim()}):
-                btn('预览计划',start,{className:'prepare-task',variant:'filled',disabled:blocked||!file}))),
-          !chatting&&h('div',{className:'fp-examples',style:{justifyContent:'flex-end'}},
-            btn('高级编辑',blank,{icon:icon('flow')}))),
-        page===3&&h(React.Fragment,null,
-          heading('对话历史',btn('新对话',()=>{newChat();setMode('online');go(0)},{icon:icon('new'),disabled:blocked})),
-          !history?h('p',null,'正在读取…'):!history.length?h('p',null,'还没有对话'):history.map(item=>
-            h('div',{key:item.id,className:'history-entry'},
-              h('button',{type:'button',className:'fp-row',disabled:blocked,onClick:()=>resumeChat(item.id)},
-                icon('clock'),h('span',null,item.title),h('small',null,new Date(item.updated).toLocaleString('zh-CN',{hour12:false}))),
-              item.project_id&&btn('打开项目',()=>open(item.project_id),{size:'sm',disabled:blocked})))),
-        (page===0||page===2)&&!chatting&&h(React.Fragment,null,
-        (page===2||rows.length>0)&&heading(page===2?'我的项目':'最近创建',page===2?
-          btn('新建项目',blank,{size:'md',icon:icon('new'),disabled:blocked}):
-          btn('全部项目',()=>go(2),{size:'md'})),
-        page===2 && h(SearchField,{className:'fp-search',placeholder:'搜索项目…','aria-label':'搜索我的项目',value:query,onValueChange:search}),
-        ...rows.map(p=>row(p.id,p.name,page===0?recent[p.id]:p.id===nav.selected?'当前项目':'')),
-        !rows.length && page===2 && h('p',null,query?'没有匹配的项目':'还没有项目，可以先打开下方示例。'),
-        heading('示例回放'),
-        ...['team','course','requirements','branches'].map(id=>row(id,samples[id].name,'',true)))),
-      h('div',{className:'fp-work',inert:desk?undefined:'','aria-hidden':!desk},
-        h(Workspace,{...props,RunActions,unsaved,apiKey:profile.key,connection:connectionFor(profile),providerName:profile.name,
-          openSettings:()=>models.edit(profile),DraftButton,railFolded,setRailFolded,railScroll,
-          confirmReplace:apply=>askReplace(()=>apply),
-          initialPlan:destination.id===nav.selected?destination.draft:null,
-          key:nav.selected+':'+(destination.id===nav.selected?destination.version:''),
-          initialResults:destination.id===nav.selected&&destination.results})))),
+          codeMounted && h('iframe',{src:'/workbench/?embedded=1',className:'fp-code-frame',title:'代码工作台',allowTransparency:'true',hidden:page!==4,style:{display:page===4?'block':'none'}}),
+          page===5 && h(Collaboration,{models, proMode}),
+          !desk && page!==4 && page!==5 && h('main',{key:page,className:'fp-home'+(chatting?' chat-screen':'')},
+            page===0 && h(React.Fragment,null,
+              chatting?h(React.Fragment,null,
+                h('div',{className:'chat-header-minimal',style:{marginBottom:'16px',display:'flex',justifyContent:'space-between',alignItems:'center'}},
+                  h('h2',{style:{fontSize:'20px',fontWeight:'600'}}, '有什么可以帮你？'),
+                  btn('新对话',newChat,{size:'sm',variant:'outline'})
+                ),
+                h(Guide,{guide,tools:props.tools,mode,logo,newChat}),
+                h(HomeCodeThread,{
+                  activeRun: homeCode.activeRun,
+                  onConfirm: homeCode.confirmRun,
+                  onCancel: homeCode.cancelRun,
+                  onSwitchToEdit: homeCode.switchToEditWithPlan,
+                  onAcceptChange: homeCode.acceptChange,
+                  onDiscardChange: homeCode.discardChange
+                })
+              ):h(React.Fragment,null,
+                h('h1',null,'有什么可以帮你？'),
+                homeCode.activeRun && h(HomeCodeThread,{
+                  activeRun: homeCode.activeRun,
+                  onConfirm: homeCode.confirmRun,
+                  onCancel: homeCode.cancelRun,
+                  onSwitchToEdit: homeCode.switchToEditWithPlan,
+                  onAcceptChange: homeCode.acceptChange,
+                  onDiscardChange: homeCode.discardChange
+                })
+              ),
+              (models.warning||guide.saveError||homeCode.error||error)&&h('div',{role:'alert',className:'fp-inline-notice',style:{padding:'10px 14px',marginBottom:'12px',borderRadius:'8px',background:'#fef2f2',color:'#dc2626',border:'1px solid #fecaca',fontSize:'13px',display:'flex',justifyContent:'space-between',alignItems:'center'}},
+                h('span',null,models.warning||guide.saveError||homeCode.error||error),
+                btn('×',()=>fail(''),{size:'sm'})
+              ),
+              homeCode.notice&&h('div',{role:'status',className:'fp-inline-notice',style:{padding:'10px 14px',marginBottom:'12px',borderRadius:'8px',background:'#f0fdf4',color:'#059669',border:'1px solid #bbf7d0',fontSize:'13px',display:'flex',justifyContent:'space-between',alignItems:'center'}},
+                h('span',null,homeCode.notice),
+                btn('×',()=>homeCode.setNotice(''),{size:'sm'})
+              ),
+              (!chatting||online)&&h('div',{className:'fp-prompt',style:{background:'rgba(255,255,255,0.85)',backdropFilter:'blur(12px)',borderRadius:'16px',padding:'12px',border:'1px solid rgba(229,231,235,0.8)'}},
+                h(Glass,{className:'prompt-surface','aria-hidden':true}),
+                // 对话框底部工具栏极简 3 件套
+                h('textarea',{ref:input,rows:1,'aria-label':'输入消息',placeholder:homeCode.selectedRepoId?(homeCode.codeAction==='ask'?'输入你想向代码库询问的问题…':'输入你想实现的修改要求…'):(chatting?'继续提问或补充要求…':'输入问题，或告诉我你想怎样处理文件…'),
+                  maxLength:2000,value:task,onChange:e=>setTask(e.target.value),onKeyDown:sendKey}),
+                h('div',{className:'fp-tools',style:{display:'flex',alignItems:'center',gap:'8px',marginTop:'8px',flexWrap:'wrap'}},
+                  // 1. [📁 通用对话 / <项目名> ▾]
+                  h(Choice,{
+                    'aria-label':'选择项目或通用对话',
+                    value: String(homeCode.selectedRepoId || ''),
+                    items: repoChoiceItems,
+                    onValueChange: id => {
+                      if (id === 'add_repo') {
+                        homeCode.setShowBindModal(true)
+                      } else {
+                        homeCode.setSelectedRepoId(id)
+                      }
+                    }
+                  }),
+                  // 2. 选了代码项目时显示 [问代码 | 改代码]；未选项目时显示 [📎 添加文件]
+                  homeCode.selectedRepoId ? h(glass.SegmentedControl,{
+                    'aria-label':'代码模式',
+                    items: [{value:'ask',label:'问代码'},{value:'edit',label:'改代码'}],
+                    value: homeCode.codeAction,
+                    onValueChange: homeCode.setCodeAction
+                  }) : h(React.Fragment,null,
+                    h('input',{type:'file',hidden:true,ref:picker,accept:documentTypes,onChange:chooseFile}),
+                    btn(h('span',{className:'file-caption'},file?file.name:'添加文件'),()=>picker.current.click(),
+                      {size:'md',disabled:locked,icon:icon('clip'),title:file?.name||documentHint}),
+                    file&&btn('×',()=>setFile(null),{size:'sm',disabled:locked,'aria-label':'移除文件'})
+                  ),
+                  // 2.5 模型供应商 & 具体模型选择（通用在线对话模式）
+                  !homeCode.selectedRepoId && online && h(Selectors,{
+                    models,
+                    disabled: locked,
+                    onOpenSettings: () => {
+                      setSettingsInitialTab('models')
+                      setSettingsOpen(true)
+                    }
+                  }),
+                  // 2.6 思考强度 4 档滑块（默认 / 低 / 中 / 高）
+                  (homeCode.selectedRepoId || online) && (() => {
+                    const levels = ['auto', 'low', 'medium', 'high']
+                    const levelLabels = ['默认', '低', '中', '高']
+                    const idx = Math.max(0, levels.indexOf(settings.reasoningEffort || 'auto'))
+                    return h('div', {className: 'fp-effort-slider', title: '调整模型思考强度（默认 / 低 / 中 / 高）'},
+                      h('span', {
+                        className: 'fp-effort-label',
+                        onClick: () => updateSettings({reasoningEffort: levels[(idx + 1) % levels.length]})
+                      }, '思考 · ' + levelLabels[idx]),
+                      h('input', {
+                        type: 'range',
+                        min: 0,
+                        max: 3,
+                        step: 1,
+                        value: idx,
+                        disabled: locked,
+                        'aria-label': '思考强度',
+                        onChange: e => updateSettings({reasoningEffort: levels[Number(e.target.value)] || 'auto'})
+                      })
+                    )
+                  })(),
+                  // 3. 最右侧 [↑] 发送按钮
+                  homeCode.selectedRepoId ? btn(null,()=> {
+                    if(!task.trim())return;
+                    homeCode.submitCodePrompt(task);
+                    setTask('');
+                  },{className:'prepare-task chat-send',variant:'filled',icon:icon('up'),'aria-label':'发送代码任务',disabled:!task.trim()}) :
+                  (online? (
+                    guide.step==='preparing'?
+                      btn(null,guide.stop,{className:'prepare-task chat-stop',variant:'filled',icon:icon('stop'),'aria-label':'停止生成',title:'停止生成'}):
+                      btn(null,start,{className:'prepare-task chat-send',variant:'filled',icon:icon('up'),'aria-label':'发送消息',
+                        title:'发送消息（Enter），Shift + Enter 换行',disabled:blocked||guide.step==='retry'||!task.trim()})
+                  ): btn('预览计划',start,{className:'prepare-task',variant:'filled',disabled:blocked||!file}))
+                )
+              )
+            ),
+            page===3&&h(React.Fragment,null,
+              heading('对话历史',btn('新对话',()=>{newChat();setMode('online');go(0)},{icon:icon('new'),disabled:blocked})),
+              !history?h('p',null,'正在读取…'):!history.length?h('p',null,'还没有对话'):history.map(item=>
+                h('div',{key:item.id,className:'history-entry'},
+                  h('button',{type:'button',className:'fp-row',disabled:blocked,onClick:()=>resumeChat(item.id)},
+                    icon('clock'),h('span',null,item.title),h('small',null,new Date(item.updated).toLocaleString('zh-CN',{hour12:false}))),
+                  item.project_id&&btn('打开项目',()=>open(item.project_id),{size:'sm',disabled:blocked})))),
+            page===2&&h(React.Fragment,null,
+              heading('我的项目',btn('新建项目',blank,{size:'md',icon:icon('new'),disabled:blocked})),
+              h(SearchField,{className:'fp-search',placeholder:'搜索项目…','aria-label':'搜索我的项目',value:query,onValueChange:search}),
+              ...rows.map(p=>row(p.id,p.name,p.id===nav.selected?'当前项目':'')),
+              !rows.length && h('p',null,query?'没有匹配的项目':'还没有项目。'),
+              heading('示例回放'),
+              ...['team','course','requirements','branches'].map(id=>row(id,samples[id].name,'',true)))
+          ),
+          h('div',{className:'fp-work',inert:desk?undefined:'','aria-hidden':!desk},
+            h(Workspace,{...props,RunActions,unsaved,apiKey:profile.key,connection:connectionFor(profile),providerName:profile.name,
+              openSettings:()=>{setSettingsInitialTab('models');setSettingsOpen(true)},DraftButton,railFolded,setRailFolded,railScroll,
+              confirmReplace:apply=>askReplace(()=>apply),
+              initialPlan:destination.id===nav.selected?destination.draft:null,
+              key:destination.id===nav.selected?destination.version:nav.selected,
+              initialResults:destination.id===nav.selected&&destination.results})))),
       h(Modal,{className:'fp-dialog',open:!!replaceDraft,title:'用草稿替换当前画布？',
         onOpenChange:v=>{if(!v)askReplace(null)},closeButton:false,
         footer:h(React.Fragment,null,
@@ -293,11 +444,28 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
           btn('返回编辑',()=>{requestSwitch(null);go(1)}),
           btn('放弃编辑并切换',()=>{open(switchTo.id,switchTo.results,true,switchTo.draft);requestSwitch(null)}))},
         h('p',null,'切换项目会丢失当前画布的修改。可以先返回保存，再从“我的项目”打开新任务。')),
-      models.draft&&h(Settings,{models,close:()=>{models.edit(null);resume.current=false},
-        onSave:chosen=>{
-          if(resume.current&&chosen.key&&chosen.model)guide.prepare(chosen)
-          resume.current=false
-        }}),
+      // 统一设置弹窗
+      h(UnifiedSettings, {
+        open: settingsOpen,
+        onClose: () => setSettingsOpen(false),
+        initialTab: settingsInitialTab,
+        settings,
+        updateSettings,
+        models,
+        onModelSave: (chosen) => {
+          if (resume.current && chosen.key && chosen.model) guide.prepare(chosen)
+          resume.current = false
+        }
+      }),
+      // 绑定本地代码仓库弹窗
+      h(BindRepoModal, {
+        open: homeCode.showBindModal,
+        onClose: () => homeCode.setShowBindModal(false),
+        onBind: homeCode.bindRepoPath,
+        onPick: homeCode.pickAndBindRepo,
+        pathInput: homeCode.bindPathInput,
+        setPathInput: homeCode.setBindPathInput
+      }),
       page!==0 && ['running','failed','retry','done'].includes(guide.step) &&
         h('div',{className:'fp-run-status',role:'status'},
           btn({running:'后台运行中 · 查看进度',failed:'任务失败 · 查看并重试',retry:'查询运行状态',done:'任务完成 · 查看结果'}[guide.step],
@@ -310,6 +478,6 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
           h(Button,{type:'submit',form:'fp-project-form',variant:'filled',loading:busy,disabled:!name.trim()},'创建'))},
         h('form',{id:'fp-project-form',onSubmit:create},
           h(Input,{placeholder:'项目名称','aria-label':'新项目名称',maxLength:100,value:name,onValueChange:rename}),
-          error && h('p',{role:'alert'},error))))
+          error && h('p',{role:'alert',style:{color:'#dc2626',marginTop:'8px'}},error))))
   }
 }

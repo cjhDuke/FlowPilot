@@ -27,6 +27,7 @@ class Connection(BaseModel):
     protocol: Literal["openai", "anthropic"]
     base_url: str
     model: str = ""
+    reasoning_effort: str | None = None
 
     @field_validator("base_url")
     @classmethod
@@ -191,21 +192,27 @@ def _completion_request(connection, api_key, messages, max_tokens, options):
     _check_key(api_key)
     if not connection.model.strip():
         raise ProviderError("请先选择要使用的模型。")
+    
+    # Inject reasoning_effort if valid and protocol is openai
+    req_options = dict(options)
+    if connection.protocol == "openai" and connection.reasoning_effort in ("low", "medium", "high"):
+        req_options["reasoning_effort"] = connection.reasoning_effort
+
     if connection.protocol == "openai":
         token_field = "max_completion_tokens" if urlsplit(connection.base_url).hostname == "api.openai.com" else "max_tokens"
-        body = {"model": connection.model, "messages": messages, token_field: max_tokens, "stream": False, **options}
+        body = {"model": connection.model, "messages": messages, token_field: max_tokens, "stream": False, **req_options}
         hostname = urlsplit(connection.base_url).hostname or ""
         path = urlsplit(connection.base_url).path
         if hostname == "api.deepseek.com":
             body["thinking"] = {"type": "disabled"}
-        elif (hostname.endswith("aliyuncs.com") or hostname.endswith("qianwenaiapi.com") or "/compatible-mode" in path) and "enable_thinking" not in options:
+        elif (hostname.endswith("aliyuncs.com") or hostname.endswith("qianwenaiapi.com") or "/compatible-mode" in path) and "enable_thinking" not in req_options:
             body["enable_thinking"] = False
         return "chat/completions", body, False
 
     system = [message["content"] for message in messages if message.get("role") == "system"]
     conversation = [{"role": message.get("role"), "content": message.get("content")}
                     for message in messages if message.get("role") != "system"]
-    body = {"model": connection.model, "messages": conversation, "max_tokens": max_tokens, **options}
+    body = {"model": connection.model, "messages": conversation, "max_tokens": max_tokens, **req_options}
     if system:
         body["system"] = "\n\n".join(system)
     response_format = body.pop("response_format", None)
