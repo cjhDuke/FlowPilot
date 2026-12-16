@@ -82,6 +82,18 @@ export function forkBranchOptions({
   ].filter(Boolean))]
 }
 
+export function defaultForkSyncBranch({
+  localBranches = [], upstreamBranches = [], originBranches = [],
+  remoteBranches = [], upstreamDefault = '', mainBranch = '',
+}) {
+  const known = new Set([
+    ...localBranches, ...upstreamBranches, ...originBranches, ...remoteBranches,
+  ])
+  return (known.has('main') ? 'main' : '')
+    || upstreamDefault || mainBranch
+    || upstreamBranches[0] || localBranches[0] || 'main'
+}
+
 export function createGitHubPR(React, glass, request, Choice) {
   const {createElement: h, useEffect, useState} = React
   const {Button, Input, Modal, SegmentedControl} = glass
@@ -210,8 +222,14 @@ export function createGitHubPR(React, glass, request, Choice) {
       remoteBranches: forkRemoteBranches,
     })
     const forkBranchItems = forkBranchNames.map(name => ({value: name, label: name}))
-    const defaultForkBranch = upstreamRepo?.default_branch || data?.main
-      || upstreamBranches[0] || localBranches[0] || 'main'
+    const defaultForkBranch = defaultForkSyncBranch({
+      localBranches,
+      upstreamBranches,
+      originBranches,
+      remoteBranches: forkRemoteBranches,
+      upstreamDefault: upstreamRepo?.default_branch,
+      mainBranch: data?.main,
+    })
 
     useEffect(() => {
       if (!open) {

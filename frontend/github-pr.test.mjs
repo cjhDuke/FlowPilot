@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import {forkBranchOptions} from './dist/github-pr.js'
+import {defaultForkSyncBranch, forkBranchOptions} from './dist/github-pr.js'
 
 test('fork sync branch options include remote-only branches', () => {
   const names = forkBranchOptions({
@@ -21,4 +21,18 @@ test('fork sync branch options include remote-only branches', () => {
     'feat/local-cuda-triton',
     'feat/only-on-fork',
   ])
+})
+
+test('fork sync defaults to main when it exists on any known branch source', () => {
+  assert.equal(defaultForkSyncBranch({
+    localBranches: ['feat/a'],
+    upstreamBranches: ['main', 'feat/a'],
+    upstreamDefault: 'feat/a',
+    mainBranch: 'feat/a',
+  }), 'main')
+  assert.equal(defaultForkSyncBranch({
+    localBranches: ['feat/a'],
+    upstreamDefault: 'feat/a',
+    mainBranch: 'feat/a',
+  }), 'feat/a')
 })

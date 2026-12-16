@@ -49,6 +49,17 @@ export function branchSyncItems(localBranches = [], remoteBranches = [], selecte
     .map(name => ({value: name, label: local.has(name) ? name : `${name}（仅远端）`}))
 }
 
+export function agentWorktreeLabel(worktree) {
+  if (typeof worktree === 'string') return worktree
+  if (!worktree || typeof worktree !== 'object') return ''
+  return worktree.label || worktree.branch || worktree.path || ''
+}
+
+export function defaultSyncBranch(localBranches = [], fallback = '') {
+  return localBranches.includes('main')
+    ? 'main' : (fallback || localBranches[0] || '')
+}
+
 function dateText(value) {
   if (!value) return ''
   const date = new Date(value)
@@ -440,7 +451,8 @@ export function createGitTree(React, glass, request, Choice) {
     task && !embedded && h('div', {className: 'gt-agent-items'},
       items.slice(0, compact ? 2 : 12).map((item, index) => h('article',
         {key: `${item.path || item.repo}-${index}`, className: 'gt-agent-item'},
-        h('b', null, item.worktree || item.path || item.operation_label || 'Git 操作'),
+        h('b', null, agentWorktreeLabel(item.worktree)
+          || item.path || item.operation_label || 'Git 操作'),
         h('small', null, item.phase === 'conflict'
           ? `${item.operation_label || '冲突'} · ${item.files?.length || 0} 个冲突文件`
           : `${item.head?.branch || item.head?.short || 'HEAD'} → ${item.target || '目标分支'}`
@@ -1682,7 +1694,9 @@ export function createGitTree(React, glass, request, Choice) {
     }
 
     function openBranchSync(branch) {
-      const selected = branch || data.head?.branch || data.main || localBranches[0] || ''
+      const selected = branch || defaultSyncBranch(
+        localBranches, data.main || data.head?.branch || '',
+      )
       setSyncForm({
         branch: selected,
         remote: preferredRemote(selected),
@@ -2625,10 +2639,14 @@ export function createGitTree(React, glass, request, Choice) {
         btn('提交', openCommit, {size: 'sm'}),
         btn('Fetch', openFetch, {size: 'sm'}),
         btn('Push', () => openPush(), {size: 'sm'}),
-        btn('同步', () => openBranchSync(data.head?.branch || data.main),
+        btn('同步', () => openBranchSync(defaultSyncBranch(
+          localBranches, data.main || data.head?.branch || '',
+        )),
           {size: 'sm', title: '本地分支与远程分支自动同步，分叉时停止'}),
         forkReady && btn('Fork 同步',
-          () => onOpenForkSync?.(data.head?.branch || data.main),
+          () => onOpenForkSync?.(defaultSyncBranch(
+            localBranches, data.main || data.head?.branch || '',
+          )),
           {size: 'sm', title: '将上游仓库同步到个人 Fork（upstream → origin），仅快进，不强推'}),
         btn('工作树', () => openWorktrees(), {size: 'sm', icon: icons.folder}),
         h('span', {className: 'gt-action-sep'}),
