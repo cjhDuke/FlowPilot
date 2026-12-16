@@ -26,6 +26,9 @@ class WorkstreamSpec(BaseModel, extra="forbid"):
     scope_files: list[str] = Field(default_factory=list)
     interface_notes: str = ""
     depends_on: list[str] = Field(default_factory=list)
+    task_kind: Literal["code", "readonly"] = "code"
+    role_tag: str = Field(default="coding", max_length=40)
+    routing_reason: str = Field(default="", max_length=400)
     mode: Literal["parallel", "serial"] = "parallel"
     executor: str = "codex"
 
@@ -55,7 +58,7 @@ def validate_plan_graph(workstreams: list[dict]) -> dict:
     - At least 1 workstream, unique keys.
     - depends_on references must exist, no self-dependency.
     - DAG topological sort and cycle detection (raises ValueError if cycle exists).
-    - Scope overlap static check between parallel workstreams without dependency ordering.
+    - Scope overlap static check between parallel workstreams without dependency ordering (skips readonly nodes).
     Returns: {"order": topo_keys, "overlaps": [...], "warnings": [...]}
     """
     if not isinstance(workstreams, list) or not workstreams:
@@ -103,6 +106,7 @@ def validate_plan_graph(workstreams: list[dict]) -> dict:
 
     # Scope overlap static check between parallel workstreams without strict dependency order
     # Two parallel workstreams overlap if their normalized scopes intersect (exact match or prefix).
+    # Skip readonly nodes (task_kind == "readonly") since they do not modify files.
     overlaps = []
     warnings = []
 
@@ -111,6 +115,8 @@ def validate_plan_graph(workstreams: list[dict]) -> dict:
         for j in range(i + 1, len(ws_list)):
             w1 = ws_list[i]
             w2 = ws_list[j]
+            if getattr(w1, "task_kind", "code") == "readonly" or getattr(w2, "task_kind", "code") == "readonly":
+                continue
             # If both are parallel and neither depends on the other (directly or indirectly)
             # Let's check if there's a reachability path between them
             def reaches(a, b, visited=None):
@@ -203,12 +209,11 @@ def compute_plan_digest(plan_payload: dict) -> str:
     return hashlib.sha256(raw_json.encode("utf-8")).hexdigest()
 
 
-def generate_plan_offline(goal: str, acceptance: str, repo_files: list[str], *, default_executor: str = "offline") -> dict:
-    """Deterministic offline planner splitting goal into 2 or more workstreams."""
+def generate_plan_offline(goal: str, acceptance: str, repo_files: list[str], *, default_executor: str = "offline", conn=None, auto_route: bool = False) -> dict:
+    """Deterministic offline planner splitting goal into workstreams, supporting auto_route."""
     g_lower = goal.lower()
     is_simple = len(goal) < 30 and "and" not in g_lower and "与" not in goal and "," not in goal
-    
-    # Filter backend or frontend files if available, otherwise split repo files
+
     backend_files = [f for f in repo_files if f.startswith("backend/") or "backend" in f]
     frontend_files = [f for f in repo_files if f.startswith("frontend/") or "frontend" in f]
     other_files = [f for f in repo_files if f not in backend_files and f not in frontend_files]
@@ -221,17 +226,44 @@ def generate_plan_offline(goal: str, acceptance: str, repo_files: list[str], *, 
         scope1 = backend_files if backend_files else ["backend/"]
         scope2 = frontend_files if frontend_files else (other_files if other_files else ["frontend/"])
 
-    workstreams = [
+    workstreams = []
+    if auto_route and not is_simple:
+        # Add research readonly node
+        r_exec, r_reason = cli_agents.select_best_agent(conn, role_tag="research", task_kind="readonly", fallback=default_executor) if conn else (default_executor, "默认离线执行器")
+        workstreams.append({
+            "key": "ws-research",
+            "name": "Research & Codebase Discovery",
+            "goal": f"Analyze codebase and architecture requirements for: {goal}",
+            "scope_files": repo_files[:30] if repo_files else [],
+            "interface_notes": "Produce thorough codebase research report.",
+            "depends_on": [],
+            "mode": "serial",
+            "executor": r_exec,
+            "task_kind": "readonly",
+            "role_tag": "research",
+            "routing_reason": r_reason,
+        })
+
+    c_exec, c_reason = (cli_agents.select_best_agent(conn, role_tag="backend", task_kind="code", fallback=default_executor) if (auto_route and conn) else (default_executor, "默认离线执行器"))
+    t_exec, t_reason = (cli_agents.select_best_agent(conn, role_tag="testing", task_kind="code", fallback=default_executor) if (auto_route and conn) else (default_executor, "默认离线执行器"))
+
+    deps_for_core = ["ws-research"] if (auto_route and not is_simple and workstreams) else []
+    workstreams.append(
         {
             "key": "ws-core",
             "name": "Core Implementation Workstream",
             "goal": f"Implement core logic for: {goal}",
             "scope_files": scope1,
             "interface_notes": "Expose clean internal functions and APIs.",
-            "depends_on": [],
+            "depends_on": deps_for_core,
             "mode": "parallel",
-            "executor": default_executor
-        },
+            "executor": c_exec,
+            "task_kind": "code",
+            "role_tag": "backend",
+            "routing_reason": c_reason,
+        }
+    )
+    workstreams.append(
         {
             "key": "ws-tests",
             "name": "Tests & Validation Workstream",
@@ -240,20 +272,22 @@ def generate_plan_offline(goal: str, acceptance: str, repo_files: list[str], *, 
             "interface_notes": "Depend on core module interfaces.",
             "depends_on": ["ws-core"],
             "mode": "serial",
-            "executor": default_executor
+            "executor": t_exec,
+            "task_kind": "code",
+            "role_tag": "testing",
+            "routing_reason": t_reason,
         }
-    ]
+    )
 
     plan_dict = {
         "title": f"Plan for: {goal[:50]}",
-        "interface_contract": "Modules must communicate via well-defined Python function signatures.",
-        "serial_notes": "Tests run serially after core implementation.",
+        "interface_contract": "Modules must communicate via well-defined Python function/API signatures.",
+        "serial_notes": "Research runs first, tests run serially after core implementation.",
         "recommend_single_agent": is_simple,
         "single_agent_reason": "Goal is relatively straightforward; single agent execution is also viable." if is_simple else "",
         "workstreams": workstreams
     }
 
-    # Validate graph & model
     plan_obj = GeneratedPlan(**plan_dict)
     validate_plan_graph([w.model_dump() for w in plan_obj.workstreams])
     return plan_obj.model_dump()
@@ -261,6 +295,11 @@ def generate_plan_offline(goal: str, acceptance: str, repo_files: list[str], *, 
 
 def _strip_json_fences(text: str) -> str:
     cleaned = (text or "").strip()
+    if "```" in cleaned:
+        import re
+        m = re.search(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", cleaned)
+        if m:
+            return m.group(1).strip()
     if cleaned.startswith("```"):
         lines = cleaned.splitlines()
         if lines and lines[0].startswith("```"):
@@ -268,6 +307,11 @@ def _strip_json_fences(text: str) -> str:
         if lines and lines[-1].strip() == "```":
             lines = lines[:-1]
         cleaned = "\n".join(lines).strip()
+    # Extract outermost JSON object if extra prose surrounds it
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        return cleaned[start:end + 1].strip()
     return cleaned
 
 
@@ -284,100 +328,133 @@ def _list_repo_files(repo_root: str, base_commit: str, limit: int = 200) -> list
         return []
 
 
-def generate_plan_with_tool(repo_root: str, base_commit: str, goal: str, acceptance: str, planner_tool: str, *, db_path: str = "", default_executor: str = "codex") -> dict:
-    """Generate plan using specified planner tool: offline, aliyun, or codex."""
+def generate_plan_with_tool(repo_root: str, base_commit: str, goal: str, acceptance: str, planner_tool: str = "offline", *, db_path: str = "", default_executor: str = "codex", auto_route: bool = False) -> dict:
+    """Generate plan using specified planner tool: offline, auto, aliyun, codex, claude, gemini, etc."""
     repo_files = _list_repo_files(repo_root, base_commit)
-    if planner_tool == "offline":
-        return generate_plan_offline(goal, acceptance, repo_files, default_executor=default_executor)
 
-    schema_hint = json.dumps(GeneratedPlan.model_json_schema(), ensure_ascii=False)
-    prompt = (
-        "你是软件开发项目负责人。请将以下需求拆分为可并行或有序串行的工作流方案。\n"
-        f"需求目标：{goal}\n"
-        f"验收条件：{acceptance or '无额外说明'}\n"
-        f"仓库文件参考（部分）：{json.dumps(repo_files[:80], ensure_ascii=False)}\n"
-        f"默认执行器：{default_executor}\n"
-        "规则：\n"
-        "1. 共享接口先在 interface_contract 中明确约定；不同并行工作流的 scope_files 不应重叠。\n"
-        "2. 无法独立并行的部分设为 mode='serial' 并在 serial_notes 中说明。\n"
-        "3. 如果需求非常简单、单人路径更合适，设 recommend_single_agent=true 并说明理由。\n"
-        f"4. 仅输出严格匹配以下 JSON Schema 的纯 JSON 对象：\n{schema_hint}\n"
-    )
-
-    if planner_tool == "aliyun":
-        if not db_path:
-            _fail("缺少数据库路径，无法读取已绑定的阿里云模型配置。")
+    resolved_tool = planner_tool
+    conn = None
+    should_close_conn = False
+    if db_path:
         try:
-            with sqlite3.connect(db_path) as conn:
-                profile, api_key, _fp = aliyun_adapter.load_credentials(conn)
-            body = {
-                "model": profile["model"],
-                "messages": [
-                    {"role": "system", "content": "只输出严格合法的 JSON，不要附加解释。"},
-                    {"role": "user", "content": prompt},
-                ],
-                "temperature": 0.1,
-                "response_format": {"type": "json_object"},
-            }
-            with httpx.Client(timeout=aliyun_adapter._TIMEOUT) as client:
-                resp = client.post(
-                    aliyun_adapter.REQUEST_URL,
-                    headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                    json=body,
-                )
-                resp.raise_for_status()
-                payload = resp.json()
-            raw_text = payload["choices"][0]["message"]["content"]
-            parsed = json.loads(_strip_json_fences(raw_text))
-            plan_obj = GeneratedPlan(**parsed)
-            validate_plan_graph([w.model_dump() for w in plan_obj.workstreams])
-            return plan_obj.model_dump()
-        except Exception as e:
-            _fail(f"阿里云规划器执行失败: {e}")
+            conn = sqlite3.connect(db_path)
+            should_close_conn = True
+        except Exception:
+            pass
 
-    if planner_tool == "codex":
-        ws_uuid = str(uuid.uuid4())
-        wt_path = ""
-        try:
-            ws_info = parallel_git.create_workstream_workspace(repo_root, base_commit, ws_uuid)
-            wt_path = ws_info["workspace"]
-            out_file = Path(tempfile.gettempdir()) / f"fp_plan_{ws_uuid}.json"
-            schema_file = Path(tempfile.gettempdir()) / f"fp_plan_schema_{ws_uuid}.json"
-            schema_file.write_text(schema_hint, encoding="utf-8")
+    try:
+        if resolved_tool == "auto":
+            if conn:
+                best_planner, _ = cli_agents.select_best_agent(conn, role_tag="planning", task_kind="readonly", fallback="offline")
+                resolved_tool = best_planner if best_planner in ("codex", "claude", "gemini", "aliyun") else "offline"
+            else:
+                resolved_tool = "offline"
+
+        if resolved_tool == "offline":
+            plan = generate_plan_offline(goal, acceptance, repo_files, default_executor=default_executor, conn=conn, auto_route=auto_route)
+        elif resolved_tool == "aliyun":
+            if not db_path:
+                _fail("缺少数据库路径，无法读取已绑定的阿里云模型配置。")
             try:
-                codex_bin = codex_adapter.executable()
-                if not codex_bin:
-                    _fail("未检测到本机 Codex CLI。")
-                cmd = [
-                    codex_bin, "exec",
-                    "-s", "read-only",
-                    "--output-schema", str(schema_file),
-                    "-o", str(out_file),
-                    "-",
-                ]
-                import subprocess
-                proc = subprocess.run(
-                    cmd, input=prompt, text=True, encoding="utf-8",
-                    cwd=wt_path, capture_output=True, timeout=180,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                profile, api_key, _fp = aliyun_adapter.load_credentials(conn)
+                schema_hint = json.dumps(GeneratedPlan.model_json_schema(), ensure_ascii=False)
+                prompt = (
+                    "你是软件开发项目负责人。请将以下需求拆分为可并行或有序串行的工作流方案。\n"
+                    f"需求目标：{goal}\n"
+                    f"验收条件：{acceptance or '无额外说明'}\n"
+                    f"仓库文件参考（部分）：{json.dumps(repo_files[:80], ensure_ascii=False)}\n"
+                    f"默认执行器：{default_executor}\n"
+                    "规则：\n"
+                    "1. 共享接口先在 interface_contract 中明确约定；不同并行工作流的 scope_files 不应重叠。\n"
+                    "2. 无法独立并行的部分设为 mode='serial' 并在 serial_notes 中说明。\n"
+                    "3. 如果需求非常简单、单人路径更合适，设 recommend_single_agent=true 并说明理由。\n"
+                    f"4. 仅输出严格匹配以下 JSON Schema 的纯 JSON 对象：\n{schema_hint}\n"
                 )
-                if proc.returncode != 0 or not out_file.exists():
-                    _fail(f"Codex 规划器退出异常 (code={proc.returncode})")
-                raw_text = out_file.read_text(encoding="utf-8")
-            finally:
-                for tmp in (out_file, schema_file):
-                    try:
-                        tmp.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-            parsed = json.loads(_strip_json_fences(raw_text))
-            plan_obj = GeneratedPlan(**parsed)
-            validate_plan_graph([w.model_dump() for w in plan_obj.workstreams])
-            return plan_obj.model_dump()
-        except Exception as e:
-            _fail(f"Codex 规划器执行失败: {e}")
-        finally:
-            if wt_path:
-                parallel_git.cleanup_workspace(repo_root, wt_path, base_commit, ws_uuid)
+                body = {
+                    "model": profile["model"],
+                    "messages": [
+                        {"role": "system", "content": "只输出严格合法的 JSON，不要附加解释。"},
+                        {"role": "user", "content": prompt},
+                    ],
+                    "temperature": 0.1,
+                    "response_format": {"type": "json_object"},
+                }
+                with httpx.Client(timeout=aliyun_adapter._TIMEOUT) as client:
+                    resp = client.post(
+                        aliyun_adapter.REQUEST_URL,
+                        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                        json=body,
+                    )
+                    resp.raise_for_status()
+                    payload = resp.json()
+                raw_text = payload["choices"][0]["message"]["content"]
+                parsed = json.loads(_strip_json_fences(raw_text))
+                plan_obj = GeneratedPlan(**parsed)
+                plan = plan_obj.model_dump()
+            except Exception as e:
+                _fail(f"阿里云规划器执行失败: {e}")
+        elif resolved_tool in ("codex", "claude", "gemini") or resolved_tool.startswith("custom:"):
+            schema_hint = json.dumps(GeneratedPlan.model_json_schema(), ensure_ascii=False)
+            prompt = (
+                "你是软件开发项目负责人。请将以下需求拆分为可并行或有序串行的工作流方案。\n"
+                f"需求目标：{goal}\n"
+                f"验收条件：{acceptance or '无额外说明'}\n"
+                f"仓库文件参考（部分）：{json.dumps(repo_files[:80], ensure_ascii=False)}\n"
+                f"默认执行器：{default_executor}\n"
+                "规则：\n"
+                "1. 如果需求是纯分析、调研、架构解读、代码审查（不要求修改代码），必须将所有子任务的 task_kind 设为 'readonly'，并按模块拆分为 2-3 个可并行调研的子任务（如后端架构分析、前端交互分析、最终综合汇总）。\n"
+                "2. 如果需求涉及代码修改，共享接口先在 interface_contract 中明确约定；不同并行编码工作流的 scope_files 不应重叠。\n"
+                "3. 为每个工作流标注合适的 role_tag（planning/research/backend/frontend/coding/testing/review），便于按本机 Agent 能力表自动路由。\n"
+                "4. 仅输出严格匹配以下 JSON Schema 的纯 JSON 对象，不要输出任何额外解释：\n"
+                f"{schema_hint}\n"
+            )
+            candidates = [resolved_tool]
+            if planner_tool == "auto" and conn:
+                for alt in ("codex", "claude", "gemini"):
+                    if alt not in candidates:
+                        agents_info = {a["id"]: a for a in cli_agents.list_agents(conn, probe_versions=False)}
+                        ai = agents_info.get(alt)
+                        if ai and ai.get("installed") and ai.get("profile", {}).get("enabled", True) and ai.get("profile", {}).get("last_test_ok") != 0:
+                            candidates.append(alt)
+            plan = None
+            for cand_tool in candidates:
+                ws_uuid = str(uuid.uuid4())
+                wt_path = ""
+                try:
+                    ws_info = parallel_git.create_workstream_workspace(repo_root, base_commit, ws_uuid)
+                    wt_path = ws_info["workspace"]
+                    res = cli_agents.execute_cli_agent(
+                        cand_tool, prompt, wt_path, timeout=90, conn=conn, mode="readonly"
+                    )
+                    raw_text = res.get("stdout", "") or res.get("output", "")
+                    parsed = json.loads(_strip_json_fences(raw_text))
+                    plan_obj = GeneratedPlan(**parsed)
+                    plan = plan_obj.model_dump()
+                    break
+                except Exception:
+                    continue
+                finally:
+                    if wt_path:
+                        parallel_git.cleanup_workspace(repo_root, wt_path, base_commit, ws_uuid)
+            if plan is None:
+                plan = generate_plan_offline(goal, acceptance, repo_files, default_executor=default_executor, conn=conn, auto_route=auto_route)
+        else:
+            plan = generate_plan_offline(goal, acceptance, repo_files, default_executor=default_executor, conn=conn, auto_route=auto_route)
 
-    _fail(f"不支持的 planner_tool: {planner_tool}")
+        # Post-process auto_route validation & role-based routing on workstreams
+        if auto_route and conn:
+            for w in plan.get("workstreams", []):
+                r_tag = w.get("role_tag", "coding")
+                t_kind = w.get("task_kind", "code")
+                best_ex, best_reason = cli_agents.select_best_agent(conn, role_tag=r_tag, task_kind=t_kind, fallback=default_executor)
+                w["executor"] = best_ex
+                w["routing_reason"] = best_reason
+
+        validate_plan_graph(plan.get("workstreams", []))
+        return plan
+    finally:
+        if should_close_conn and conn:
+            try:
+                conn.close()
+            except Exception:
+                pass

@@ -2,7 +2,8 @@ const SETTINGS_KEY = 'flowpilot.uiSettings'
 const DEFAULT_SETTINGS = {
   proMode: false,
   homeMode: 'online',
-  codeTool: 'codex'
+  codeTool: 'codex',
+  autoRework: false
 }
 
 function storage() {
@@ -19,7 +20,8 @@ export function loadUiSettings() {
     return {
       proMode: !!parsed.proMode,
       homeMode: ['online', 'review', 'report'].includes(parsed.homeMode) ? parsed.homeMode : 'online',
-      codeTool: ['codex', 'aliyun', 'hybrid'].includes(parsed.codeTool) ? parsed.codeTool : 'codex'
+      codeTool: ['codex', 'aliyun', 'hybrid'].includes(parsed.codeTool) ? parsed.codeTool : 'codex',
+      autoRework: !!parsed.autoRework
     }
   } catch {
     return {...DEFAULT_SETTINGS}
@@ -30,7 +32,8 @@ export function saveUiSettings(next) {
   const settings = {
     proMode: !!next.proMode,
     homeMode: ['online', 'review', 'report'].includes(next.homeMode) ? next.homeMode : 'online',
-    codeTool: ['codex', 'aliyun', 'hybrid'].includes(next.codeTool) ? next.codeTool : 'codex'
+    codeTool: ['codex', 'aliyun', 'hybrid'].includes(next.codeTool) ? next.codeTool : 'codex',
+    autoRework: !!next.autoRework
   }
   const s = storage()
   if (s) {
@@ -199,6 +202,23 @@ export function createUnifiedSettings(React, glass, Choice, ModelSettingsCompone
               }),
               h('div', {style: {fontSize: '12px', color: 'var(--text-muted, #6b7280)', marginTop: '4px'}},
                 'codex: 使用本机 ChatGPT 订阅；aliyun: 使用云端大模型 API；hybrid: 组合双引擎。'
+              )
+            ),
+            h('div', {className: 'setting-card auto-rework-card', style: {marginTop: '20px', padding: '16px', borderRadius: '12px', border: '1px solid var(--border-color, #e5e7eb)'}},
+              h('div', {style: {display: 'flex', justifyContent: 'space-between', alignItems: 'center'}},
+                h('div', null,
+                  h('div', {style: {fontWeight: '600', fontSize: '15px'}}, '协作工作台验收不通过时自动返工'),
+                  h('div', {style: {fontSize: '13px', color: 'var(--text-muted, #6b7280)', marginTop: '4px'}},
+                    localSettings.autoRework
+                      ? '已开启自动返工：验收不通过时将自动携带反馈打回子 Agent 重跑。'
+                      : '默认关闭：验收不通过时停在画布等待用户点击一键返工。'
+                  )
+                ),
+                h(Button, {
+                  size: 'sm',
+                  variant: localSettings.autoRework ? 'filled' : 'outline',
+                  onClick: () => handleGeneralChange({autoRework: !localSettings.autoRework})
+                }, localSettings.autoRework ? '已开启自动返工' : '开启自动返工')
               )
             )
           ) : h('div', {className: 'settings-tab-models'},

@@ -4,12 +4,19 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import threading
+import tempfile
 from datetime import datetime, timezone
 
 try:
     import codex_adapter
 except ImportError:
     codex_adapter = None
+
+try:
+    import aliyun_adapter
+except ImportError:
+    aliyun_adapter = None
 
 
 BUILTIN_AGENTS = [
@@ -19,8 +26,12 @@ BUILTIN_AGENTS = [
         "category": "cli",
         "binary": "codex",
         "version_args": ["--version"],
-        "exec_args": ["exec", "-s", "workspace-write", "-"],
+        "primary": True,
+        "exec_args": ["exec", "-s", "workspace-write", "--skip-git-repo-check", "-c", "model_reasoning_effort=\"medium\"", "-"],
+        "readonly_args": ["exec", "-s", "read-only", "--skip-git-repo-check", "-c", "model_reasoning_effort=\"low\"", "-"],
         "input_mode": "stdin",
+        "default_strengths": {"coding": 5, "backend": 5, "bugfix": 5, "testing": 4, "frontend": 4, "planning": 4, "review": 4, "research": 4},
+        "default_roles": ["coding", "backend", "bugfix", "testing"],
         "description": "OpenAI Codex CLI execution engine",
         "color": "#10a37f",
     },
@@ -30,8 +41,12 @@ BUILTIN_AGENTS = [
         "category": "cli",
         "binary": "claude",
         "version_args": ["--version"],
+        "primary": True,
         "exec_args": ["-p", "--permission-mode", "acceptEdits", "--no-session-persistence"],
+        "readonly_args": ["-p", "--allowedTools", "Read,Grep,Glob", "--no-session-persistence", "--max-turns", "6"],
         "input_mode": "stdin",
+        "default_strengths": {"planning": 5, "review": 5, "coding": 5, "backend": 5, "frontend": 4, "research": 5, "bugfix": 4, "testing": 4},
+        "default_roles": ["planning", "review", "research", "coding"],
         "description": "Anthropic Claude Code CLI",
         "color": "#cc785c",
     },
@@ -41,8 +56,12 @@ BUILTIN_AGENTS = [
         "category": "cli",
         "binary": "gemini",
         "version_args": ["--version"],
+        "primary": True,
         "exec_args": ["-p", "{prompt}", "--yolo"],
+        "readonly_args": ["-p", "{prompt}"],
         "input_mode": "arg",
+        "default_strengths": {"frontend": 5, "research": 5, "planning": 4, "coding": 4, "review": 4, "backend": 3, "testing": 4, "bugfix": 3},
+        "default_roles": ["frontend", "research", "planning"],
         "description": "Google Gemini CLI",
         "color": "#4285f4",
     },
@@ -52,8 +71,12 @@ BUILTIN_AGENTS = [
         "category": "cli",
         "binary": "aider",
         "version_args": ["--version"],
+        "primary": False,
         "exec_args": ["--yes-always", "--no-auto-commits", "--message", "{prompt}"],
+        "readonly_args": ["--yes-always", "--no-auto-commits", "--message", "{prompt}"],
         "input_mode": "arg",
+        "default_strengths": {"coding": 3, "research": 3, "review": 3},
+        "default_roles": ["coding"],
         "description": "Aider AI pair programming CLI",
         "color": "#f59e0b",
     },
@@ -63,8 +86,12 @@ BUILTIN_AGENTS = [
         "category": "cli",
         "binary": "opencode",
         "version_args": ["--version"],
+        "primary": False,
         "exec_args": ["run", "{prompt}"],
+        "readonly_args": ["run", "{prompt}"],
         "input_mode": "arg",
+        "default_strengths": {"coding": 3, "research": 3, "review": 3},
+        "default_roles": ["coding"],
         "description": "OpenCode CLI execution engine",
         "color": "#8b5cf6",
     },
@@ -74,8 +101,12 @@ BUILTIN_AGENTS = [
         "category": "cli",
         "binary": "goose",
         "version_args": ["--version"],
+        "primary": False,
         "exec_args": ["run", "--text", "{prompt}"],
+        "readonly_args": ["run", "--text", "{prompt}"],
         "input_mode": "arg",
+        "default_strengths": {"coding": 3, "research": 3, "review": 3},
+        "default_roles": ["coding"],
         "description": "Goose AI agent CLI",
         "color": "#06b6d4",
     },
@@ -85,8 +116,12 @@ BUILTIN_AGENTS = [
         "category": "cli",
         "binary": "qwen",
         "version_args": ["--version"],
+        "primary": False,
         "exec_args": ["-p", "{prompt}"],
+        "readonly_args": ["-p", "{prompt}"],
         "input_mode": "arg",
+        "default_strengths": {"coding": 3, "research": 3, "review": 3},
+        "default_roles": ["coding"],
         "description": "Alibaba Qwen Code CLI",
         "color": "#ec4899",
     },
@@ -96,8 +131,12 @@ BUILTIN_AGENTS = [
         "category": "cli",
         "binary": "cursor-agent",
         "version_args": ["--version"],
+        "primary": False,
         "exec_args": ["-p", "{prompt}"],
+        "readonly_args": ["-p", "{prompt}"],
         "input_mode": "arg",
+        "default_strengths": {"coding": 3, "research": 3, "review": 3},
+        "default_roles": ["coding"],
         "description": "Cursor Agent CLI",
         "color": "#3b82f6",
     },
@@ -107,8 +146,12 @@ BUILTIN_AGENTS = [
         "category": "cli",
         "binary": "copilot",
         "version_args": ["--version"],
+        "primary": False,
         "exec_args": ["-p", "{prompt}"],
+        "readonly_args": ["-p", "{prompt}"],
         "input_mode": "arg",
+        "default_strengths": {"coding": 3, "research": 3, "review": 3},
+        "default_roles": ["coding"],
         "description": "GitHub Copilot CLI",
         "color": "#6366f1",
     },
@@ -118,8 +161,12 @@ BUILTIN_AGENTS = [
         "category": "cli",
         "binary": "cline",
         "version_args": ["--version"],
+        "primary": False,
         "exec_args": ["{prompt}"],
+        "readonly_args": ["{prompt}"],
         "input_mode": "arg",
+        "default_strengths": {"coding": 3, "research": 3, "review": 3},
+        "default_roles": ["coding"],
         "description": "Cline AI coding assistant CLI",
         "color": "#14b8a6",
     },
@@ -129,8 +176,12 @@ BUILTIN_AGENTS = [
         "category": "api",
         "binary": "",
         "version_args": [],
+        "primary": False,
         "exec_args": [],
+        "readonly_args": [],
         "input_mode": "arg",
+        "default_strengths": {"coding": 3, "research": 3, "review": 3},
+        "default_roles": ["coding"],
         "description": "内置云端大模型 API 引擎",
         "color": "#ff6a00",
     },
@@ -140,8 +191,12 @@ BUILTIN_AGENTS = [
         "category": "offline",
         "binary": "",
         "version_args": [],
+        "primary": False,
         "exec_args": [],
+        "readonly_args": [],
         "input_mode": "arg",
+        "default_strengths": {"coding": 3, "research": 3, "review": 3},
+        "default_roles": ["coding"],
         "description": "本地离线模拟执行器",
         "color": "#64748b",
     },
@@ -149,7 +204,7 @@ BUILTIN_AGENTS = [
 
 
 def init_tables(database: str):
-    """Initialize wb_cli_custom table in sqlite database."""
+    """Initialize wb_cli_custom and wb_agent_profile tables in sqlite database."""
     conn = sqlite3.connect(database)
     cursor = conn.cursor()
     cursor.execute(
@@ -165,8 +220,190 @@ def init_tables(database: str):
         )
         """
     )
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS wb_agent_profile (
+            agent_id TEXT PRIMARY KEY,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            strengths_json TEXT NOT NULL DEFAULT '{}',
+            preferred_roles TEXT NOT NULL DEFAULT '[]',
+            model_override TEXT NOT NULL DEFAULT '',
+            cost_tier TEXT NOT NULL DEFAULT 'standard',
+            notes TEXT NOT NULL DEFAULT '',
+            last_test_ok INTEGER,
+            last_test_ms INTEGER NOT NULL DEFAULT 0,
+            last_test_error TEXT NOT NULL DEFAULT '',
+            last_tested_at TEXT NOT NULL DEFAULT '',
+            updated TEXT NOT NULL DEFAULT ''
+        )
+        """
+    )
     conn.commit()
     conn.close()
+
+
+def get_agent_profiles(conn) -> dict[str, dict]:
+    """Load builtin default profiles and merge with overrides from wb_agent_profile table."""
+    profiles = {}
+    for b in BUILTIN_AGENTS:
+        profiles[b["id"]] = {
+            "agent_id": b["id"],
+            "enabled": True,
+            "strengths": b.get("default_strengths", {"coding": 3, "research": 3, "review": 3}),
+            "preferred_roles": b.get("default_roles", ["coding"]),
+            "model_override": "",
+            "cost_tier": "standard",
+            "notes": "",
+            "last_test_ok": None,
+            "last_test_ms": 0,
+            "last_test_error": "",
+            "last_tested_at": "",
+            "updated": "",
+        }
+
+    if conn is None:
+        return profiles
+
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT agent_id, enabled, strengths_json, preferred_roles, model_override, cost_tier, notes, last_test_ok, last_test_ms, last_test_error, last_tested_at, updated FROM wb_agent_profile"
+        )
+        rows = cursor.fetchall()
+        for row in rows:
+            agent_id, enabled, s_json, p_roles, m_over, c_tier, notes, l_ok, l_ms, l_err, l_at, updated = row
+            strengths = {}
+            try:
+                strengths = json.loads(s_json)
+            except Exception:
+                pass
+            preferred = []
+            try:
+                preferred = json.loads(p_roles)
+            except Exception:
+                pass
+
+            if agent_id in profiles:
+                profiles[agent_id].update({
+                    "enabled": bool(enabled),
+                    "strengths": strengths if strengths else profiles[agent_id]["strengths"],
+                    "preferred_roles": preferred if preferred else profiles[agent_id]["preferred_roles"],
+                    "model_override": m_over or "",
+                    "cost_tier": c_tier or "standard",
+                    "notes": notes or "",
+                    "last_test_ok": l_ok,
+                    "last_test_ms": l_ms or 0,
+                    "last_test_error": l_err or "",
+                    "last_tested_at": l_at or "",
+                    "updated": updated or "",
+                })
+            else:
+                profiles[agent_id] = {
+                    "agent_id": agent_id,
+                    "enabled": bool(enabled),
+                    "strengths": strengths,
+                    "preferred_roles": preferred,
+                    "model_override": m_over or "",
+                    "cost_tier": c_tier or "standard",
+                    "notes": notes or "",
+                    "last_test_ok": l_ok,
+                    "last_test_ms": l_ms or 0,
+                    "last_test_error": l_err or "",
+                    "last_tested_at": l_at or "",
+                    "updated": updated or "",
+                }
+    except Exception:
+        pass
+
+    return profiles
+
+
+def upsert_agent_profile(conn, agent_id: str, payload: dict) -> dict:
+    """Validate and upsert agent profile in wb_agent_profile table."""
+    if not is_valid_executor(agent_id, conn):
+        raise ValueError(f"非法的执行器 ID: {agent_id}")
+
+    profiles = get_agent_profiles(conn)
+    current = profiles.get(agent_id, {
+        "enabled": True,
+        "strengths": {"coding": 3, "research": 3, "review": 3},
+        "preferred_roles": ["coding"],
+        "model_override": "",
+        "cost_tier": "standard",
+        "notes": "",
+        "last_test_ok": None,
+        "last_test_ms": 0,
+        "last_test_error": "",
+        "last_tested_at": "",
+        "updated": "",
+    })
+
+    if "enabled" in payload:
+        current["enabled"] = bool(payload["enabled"])
+    if "strengths" in payload and isinstance(payload["strengths"], dict):
+        validated_strengths = {}
+        for k, v in payload["strengths"].items():
+            try:
+                ival = int(v)
+                validated_strengths[str(k)] = max(1, min(5, ival))
+            except Exception:
+                pass
+        if validated_strengths:
+            current["strengths"].update(validated_strengths)
+    if "preferred_roles" in payload and isinstance(payload["preferred_roles"], list):
+        current["preferred_roles"] = [str(r) for r in payload["preferred_roles"]]
+    if "model_override" in payload:
+        current["model_override"] = str(payload["model_override"])
+    if "cost_tier" in payload:
+        current["cost_tier"] = str(payload["cost_tier"])
+    if "notes" in payload:
+        current["notes"] = str(payload["notes"])
+    if "last_test_ok" in payload:
+        current["last_test_ok"] = None if payload["last_test_ok"] is None else int(payload["last_test_ok"])
+    if "last_test_ms" in payload:
+        current["last_test_ms"] = int(payload["last_test_ms"])
+    if "last_test_error" in payload:
+        current["last_test_error"] = str(payload["last_test_error"])
+    if "last_tested_at" in payload:
+        current["last_tested_at"] = str(payload["last_tested_at"])
+
+    current["updated"] = datetime.now(timezone.utc).isoformat()
+
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        INSERT INTO wb_agent_profile (agent_id, enabled, strengths_json, preferred_roles, model_override, cost_tier, notes, last_test_ok, last_test_ms, last_test_error, last_tested_at, updated)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(agent_id) DO UPDATE SET
+            enabled=excluded.enabled,
+            strengths_json=excluded.strengths_json,
+            preferred_roles=excluded.preferred_roles,
+            model_override=excluded.model_override,
+            cost_tier=excluded.cost_tier,
+            notes=excluded.notes,
+            last_test_ok=excluded.last_test_ok,
+            last_test_ms=excluded.last_test_ms,
+            last_test_error=excluded.last_test_error,
+            last_tested_at=excluded.last_tested_at,
+            updated=excluded.updated
+        """,
+        (
+            agent_id,
+            1 if current["enabled"] else 0,
+            json.dumps(current["strengths"], ensure_ascii=False),
+            json.dumps(current["preferred_roles"], ensure_ascii=False),
+            current["model_override"],
+            current["cost_tier"],
+            current["notes"],
+            current["last_test_ok"],
+            current["last_test_ms"],
+            current["last_test_error"],
+            current["last_tested_at"],
+            current["updated"],
+        ),
+    )
+    conn.commit()
+    return current
 
 
 def is_valid_executor(executor: str, conn=None) -> bool:
@@ -182,6 +419,8 @@ def is_valid_executor(executor: str, conn=None) -> bool:
         should_close = False
         if conn is None:
             db_path = os.path.join("backend", "workbench.db")
+            if not os.path.exists(db_path):
+                return False
             try:
                 conn = sqlite3.connect(db_path)
                 should_close = True
@@ -196,7 +435,10 @@ def is_valid_executor(executor: str, conn=None) -> bool:
             return False
         finally:
             if should_close and conn:
-                conn.close()
+                try:
+                    conn.close()
+                except Exception:
+                    pass
     return False
 
 
@@ -205,11 +447,14 @@ def list_agents(conn=None, probe_versions: bool = False) -> list[dict]:
     should_close = False
     if conn is None:
         db_path = os.path.join("backend", "workbench.db")
-        try:
-            conn = sqlite3.connect(db_path)
-            should_close = True
-        except Exception:
-            conn = None
+        if os.path.exists(db_path):
+            try:
+                conn = sqlite3.connect(db_path)
+                should_close = True
+            except Exception:
+                conn = None
+
+    profiles = get_agent_profiles(conn)
 
     custom_rows = []
     if conn is not None:
@@ -231,14 +476,15 @@ def list_agents(conn=None, probe_versions: bool = False) -> list[dict]:
     results = []
 
     for b in BUILTIN_AGENTS:
+        b_id = b["id"]
         binary_name = b["binary"]
         binary_path = None
         installed = False
 
-        if b["id"] == "aliyun" or b["id"] == "offline":
+        if b_id == "aliyun" or b_id == "offline":
             installed = True
             binary_path = ""
-        elif b["id"] == "codex" and codex_adapter is not None:
+        elif b_id == "codex" and codex_adapter is not None:
             try:
                 binary_path = codex_adapter.executable()
             except Exception:
@@ -272,9 +518,22 @@ def list_agents(conn=None, probe_versions: bool = False) -> list[dict]:
             except Exception:
                 pass
 
+        prof = profiles.get(b_id, {
+            "enabled": True,
+            "strengths": b.get("default_strengths", {}),
+            "preferred_roles": b.get("default_roles", []),
+            "model_override": "",
+            "cost_tier": "standard",
+            "notes": "",
+            "last_test_ok": None,
+            "last_test_ms": 0,
+            "last_test_error": "",
+            "last_tested_at": "",
+        })
+
         results.append(
             {
-                "id": b["id"],
+                "id": b_id,
                 "name": b["name"],
                 "category": b["category"],
                 "binary": binary_name,
@@ -284,8 +543,11 @@ def list_agents(conn=None, probe_versions: bool = False) -> list[dict]:
                 "description": b["description"],
                 "color": b.get("color", "#64748b"),
                 "custom": False,
+                "primary": b.get("primary", False),
                 "input_mode": b["input_mode"],
                 "args_template": b["exec_args"],
+                "readonly_args": b.get("readonly_args", b["exec_args"]),
+                "profile": prof,
             }
         )
 
@@ -321,6 +583,19 @@ def list_agents(conn=None, probe_versions: bool = False) -> list[dict]:
             except Exception:
                 pass
 
+        prof = profiles.get(c_id, {
+            "enabled": True,
+            "strengths": {"coding": 3, "research": 3, "review": 3},
+            "preferred_roles": ["coding"],
+            "model_override": "",
+            "cost_tier": "standard",
+            "notes": "",
+            "last_test_ok": None,
+            "last_test_ms": 0,
+            "last_test_error": "",
+            "last_tested_at": "",
+        })
+
         results.append(
             {
                 "id": c_id,
@@ -333,11 +608,24 @@ def list_agents(conn=None, probe_versions: bool = False) -> list[dict]:
                 "description": c_desc,
                 "color": "#6366f1",
                 "custom": True,
+                "primary": False,
                 "input_mode": c_input_mode,
                 "args_template": args_template,
+                "readonly_args": args_template,
+                "profile": prof,
             }
         )
 
+    # Sort primary=True agents to the front: codex, claude, gemini
+    primary_order = {"codex": 0, "claude": 1, "gemini": 2}
+    def sort_key(item):
+        is_pri = item.get("primary", False)
+        p_id = item["id"]
+        if is_pri:
+            return (0, primary_order.get(p_id, 99))
+        return (1, p_id)
+
+    results.sort(key=sort_key)
     return results
 
 
@@ -395,8 +683,165 @@ def delete_custom_agent(conn, agent_id: str) -> bool:
     return cursor.rowcount > 0
 
 
-def execute_cli_agent(executor: str, prompt: str, cwd: str, timeout: int = 300, conn=None) -> dict:
-    """Execute a CLI agent."""
+def select_best_agent(conn, role_tag: str = "coding", task_kind: str = "code", fallback: str = "offline", exclude_ids: set[str] | None = None) -> tuple[str, str]:
+    """Select the best available agent based on role_tag, strengths, profile, and status."""
+    exclude_ids = exclude_ids or set()
+    agents = list_agents(conn, probe_versions=False)
+
+    candidates = []
+    for ag in agents:
+        ag_id = ag["id"]
+        if ag_id in exclude_ids:
+            continue
+        if ag["category"] != "cli":
+            continue
+        if not ag.get("installed", False) and ag_id not in ("aliyun", "offline"):
+            continue
+        prof = ag.get("profile", {})
+        if not prof.get("enabled", True):
+            continue
+        last_ok = prof.get("last_test_ok")
+        if last_ok == 0:
+            continue
+        candidates.append(ag)
+
+    if not candidates:
+        return (fallback, "本机未检测到可用 CLI，已回退至默认执行器")
+
+    best_agent = None
+    best_score = -1
+    best_reason = ""
+
+    for ag in candidates:
+        ag_id = ag["id"]
+        prof = ag.get("profile", {})
+        strengths = prof.get("strengths", {})
+        preferred = prof.get("preferred_roles", [])
+        primary = ag.get("primary", False)
+        last_ok = prof.get("last_test_ok")
+
+        role_score = strengths.get(role_tag, strengths.get("coding", 3))
+        pref_bonus = 5 if role_tag in preferred else 0
+        primary_bonus = 3 if primary else 0
+        test_bonus = 4 if last_ok == 1 else 0
+
+        score = role_score * 10 + pref_bonus + primary_bonus + test_bonus
+
+        primary_label = "主力 CLI" if primary else "辅助 CLI"
+        reason = f"匹配角色 {role_tag}（评分 {role_score}/5，{primary_label}）"
+
+        if score > best_score:
+            best_score = score
+            best_agent = ag_id
+            best_reason = reason
+
+    if not best_agent:
+        return (fallback, "无符合条件的候选 Agent，已回退至默认执行器")
+
+    return (best_agent, best_reason)
+
+
+def test_cli_agent(conn, agent_id: str, timeout: int = 30) -> dict:
+    """Test connectivity and execution of a CLI agent."""
+    if not is_valid_executor(agent_id, conn):
+        raise ValueError(f"非法的执行器 ID: {agent_id}")
+
+    tested_at = datetime.now(timezone.utc).isoformat()
+
+    if agent_id == "offline":
+        upsert_agent_profile(conn, agent_id, {
+            "last_test_ok": 1,
+            "last_test_ms": 10,
+            "last_test_error": "",
+            "last_tested_at": tested_at,
+        })
+        return {"agent_id": agent_id, "ok": True, "elapsed_ms": 10, "excerpt": "OK", "error": "", "tested_at": tested_at}
+
+    if agent_id == "aliyun":
+        ok = True
+        err = ""
+        if aliyun_adapter is not None:
+            try:
+                cred = aliyun_adapter.load_credentials(conn)
+                if not cred:
+                    ok = False
+                    err = "未配置阿里云凭证"
+            except Exception as e:
+                ok = False
+                err = str(e)
+        else:
+            ok = True
+            err = ""
+
+        elapsed_ms = 15
+        upsert_agent_profile(conn, agent_id, {
+            "last_test_ok": 1 if ok else 0,
+            "last_test_ms": elapsed_ms,
+            "last_test_error": err,
+            "last_tested_at": tested_at,
+        })
+        return {"agent_id": agent_id, "ok": ok, "elapsed_ms": elapsed_ms, "excerpt": "OK" if ok else err, "error": err, "tested_at": tested_at}
+
+    import time
+    start_t = time.time()
+    tmpdir = tempfile.mkdtemp(prefix="flowpilot_test_")
+    output_lines = []
+
+    def on_out(stream_name, line):
+        output_lines.append(line)
+
+    try:
+        res = execute_cli_agent(
+            agent_id,
+            "Reply with the single word OK. Do not modify any files.",
+            tmpdir,
+            timeout=timeout,
+            conn=conn,
+            mode="readonly",
+            on_output=on_out,
+        )
+        elapsed_ms = int((time.time() - start_t) * 1000)
+        stdout_txt = res.get("stdout", "")
+        excerpt = stdout_txt.strip()[:200] or "OK"
+
+        if conn is not None:
+            upsert_agent_profile(conn, agent_id, {
+                "last_test_ok": 1,
+                "last_test_ms": elapsed_ms,
+                "last_test_error": "",
+                "last_tested_at": tested_at,
+            })
+        return {"agent_id": agent_id, "ok": True, "elapsed_ms": elapsed_ms, "excerpt": excerpt, "error": "", "tested_at": tested_at}
+    except Exception as e:
+        elapsed_ms = int((time.time() - start_t) * 1000)
+        err_msg = str(e)
+        if conn is not None:
+            upsert_agent_profile(conn, agent_id, {
+                "last_test_ok": 0,
+                "last_test_ms": elapsed_ms,
+                "last_test_error": err_msg,
+                "last_tested_at": tested_at,
+            })
+        return {"agent_id": agent_id, "ok": False, "elapsed_ms": elapsed_ms, "excerpt": "", "error": err_msg, "tested_at": tested_at}
+    finally:
+        try:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+        except Exception:
+            pass
+
+
+def execute_cli_agent(
+    executor: str,
+    prompt: str,
+    cwd: str,
+    timeout: int = 300,
+    conn=None,
+    *,
+    mode: str = "code",
+    on_output=None,
+    on_process=None,
+) -> dict:
+    """Execute a CLI agent supporting streaming output, readonly mode, and process callbacks."""
     agent_def = None
     if any(b["id"] == executor for b in BUILTIN_AGENTS):
         agent_def = next(b for b in BUILTIN_AGENTS if b["id"] == executor)
@@ -417,6 +862,7 @@ def execute_cli_agent(executor: str, prompt: str, cwd: str, timeout: int = 300, 
                 "name": row[1],
                 "binary": row[2],
                 "exec_args": args_tpl,
+                "readonly_args": args_tpl,
                 "input_mode": row[4],
                 "description": row[5],
             }
@@ -427,12 +873,24 @@ def execute_cli_agent(executor: str, prompt: str, cwd: str, timeout: int = 300, 
     agent_name = agent_def["name"]
     binary_name = agent_def["binary"]
     input_mode = agent_def.get("input_mode", "arg")
-    args_template = agent_def.get("exec_args", [])
+
+    if mode == "readonly":
+        args_template = agent_def.get("readonly_args", agent_def.get("exec_args", []))
+        actual_prompt = f"[Readonly Mode] {prompt}"
+    else:
+        args_template = agent_def.get("exec_args", [])
+        actual_prompt = prompt
 
     if agent_def["id"] == "aliyun" or agent_def["id"] == "offline":
+        stdout_msg = f"[{agent_name}] 模拟执行成功 ({mode}): {actual_prompt}"
+        if on_output:
+            try:
+                on_output("stdout", stdout_msg)
+            except Exception:
+                pass
         return {
             "ok": True,
-            "stdout": f"[{agent_name}] 模拟执行成功: {prompt}",
+            "stdout": stdout_msg,
             "stderr": "",
             "exit_code": 0,
             "binary": "",
@@ -452,39 +910,104 @@ def execute_cli_agent(executor: str, prompt: str, cwd: str, timeout: int = 300, 
 
     rendered_args = []
     for arg in args_template:
-        rendered = arg.replace("{prompt}", prompt).replace("{cwd}", cwd)
+        rendered = arg.replace("{prompt}", actual_prompt).replace("{cwd}", cwd)
         rendered_args.append(rendered)
 
-    stdin_arg = None
+    stdin_bytes = None
     if input_mode == "stdin":
-        stdin_arg = prompt
+        stdin_bytes = actual_prompt.encode("utf-8", errors="replace")
 
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+    stdout_lines = []
+    stderr_lines = []
+
+    def reader_thread(stream, stream_name):
+        try:
+            for line_bytes in stream:
+                line_str = line_bytes.decode("utf-8", errors="replace").rstrip("\r\n")
+                if stream_name == "stdout":
+                    stdout_lines.append(line_str + "\n")
+                else:
+                    stderr_lines.append(line_str + "\n")
+                if on_output:
+                    try:
+                        on_output(stream_name, line_str)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    proc = None
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             [binary_path] + rendered_args,
-            input=stdin_arg,
+            stdin=subprocess.PIPE if input_mode == "stdin" else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             cwd=cwd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
             creationflags=creationflags,
         )
-    except subprocess.TimeoutExpired:
-        raise ValueError(f"{agent_name} 执行超时 ({timeout}s)")
+
+        if on_process:
+            try:
+                on_process(proc)
+            except Exception:
+                pass
+
+        if input_mode == "stdin" and proc.stdin:
+            try:
+                proc.stdin.write(stdin_bytes)
+                proc.stdin.flush()
+            except Exception:
+                pass
+            finally:
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+
+        t_out = threading.Thread(target=reader_thread, args=(proc.stdout, "stdout"), daemon=True)
+        t_err = threading.Thread(target=reader_thread, args=(proc.stderr, "stderr"), daemon=True)
+        t_out.start()
+        t_err.start()
+
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            # Kill process tree on Windows/Unix
+            try:
+                if os.name == "nt":
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, creationflags=creationflags)
+                else:
+                    proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            raise ValueError(f"{agent_name} 执行超时 ({timeout}s)")
+
+        t_out.join(timeout=2)
+        t_err.join(timeout=2)
+
+    except ValueError as ve:
+        raise ve
     except Exception as e:
-        raise ValueError(f"{agent_name} 启动异常: {e}")
+        raise ValueError(f"{agent_name} 启动或运行异常: {e}")
+
+    full_stdout = "".join(stdout_lines)
+    full_stderr = "".join(stderr_lines)
 
     if proc.returncode != 0:
-        err_excerpt = (proc.stderr or proc.stdout or "").strip()[:500]
+        err_excerpt = (full_stderr or full_stdout or "").strip()[:500]
         raise ValueError(f"{agent_name} 执行失败 (code={proc.returncode}): {err_excerpt}")
 
     return {
         "ok": True,
-        "stdout": proc.stdout,
-        "stderr": proc.stderr,
-        "exit_code": 0,
+        "stdout": full_stdout,
+        "stderr": full_stderr,
+        "exit_code": proc.returncode,
         "binary": binary_path,
     }

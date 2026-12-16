@@ -68,19 +68,19 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     },[])
 
     // 定义所有可能的页面项索引
-    // 0: 首页, 1: 流程图(工作台), 2: 项目, 3: 对话历史, 4: 代码工作台, 5: Git树(协作开发)
+    // 0: 首页, 1: 流程图, 2: 项目, 3: 对话历史, 4: 协作工作台, 5: Git树
     const allPages = [
       {value: '0', label: '首页', icon: icon('new')},
       {value: '1', label: '流程图', icon: icon('flow')},
+      {value: '4', label: '协作工作台', icon: icon('code')},
       {value: '2', label: '项目', icon: icon('folder')},
       {value: '5', label: 'Git 树', icon: icon('branch')},
-      {value: '4', label: '代码工作台', icon: icon('code')},
       {value: '3', label: '对话历史', icon: icon('clock')}
     ]
 
     const activePages = proMode
       ? allPages // proMode 显示全部 6 项
-      : [allPages[0], allPages[1], allPages[2], allPages[3]] // 默认极简 4 项：首页(0)、流程图(1)、项目(2)、Git树(5)
+      : [allPages[0], allPages[1], allPages[2], allPages[3], allPages[4]] // 普通模式直接显示 5 项：首页(0)、流程图(1)、协作工作台(4)、项目(2)、Git树(5)
 
     const nav={value:String(page),onValueChange:v=>go(Number(v)),'aria-label':'主导航'}
     const brand=btn(null,()=>go(0),{className:'fp-brand',icon:logo,title:'FlowPilot','aria-label':'FlowPilot',tint:'#4176e6'})

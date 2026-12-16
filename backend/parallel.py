@@ -16,6 +16,7 @@ from uuid import UUID, uuid4
 import httpx
 from fastapi import APIRouter, HTTPException
 import cli_agents
+import orchestration_routes
 from pydantic import BaseModel, Field, StrictBool, field_validator
 
 import aliyun_adapter
@@ -112,6 +113,30 @@ CREATE INDEX IF NOT EXISTS idx_wb_parallel_event_plan ON wb_parallel_event(plan_
 """
 
 _DISPATCH_LOCK = threading.Lock()
+_WS_LOGS_LOCK = threading.Lock()
+_WS_LOGS: dict[str, list[dict]] = {}
+
+
+def append_ws_log(ws_id: str, stream: str, line: str):
+    with _WS_LOGS_LOCK:
+        if ws_id not in _WS_LOGS:
+            _WS_LOGS[ws_id] = []
+        logs = _WS_LOGS[ws_id]
+        seq = len(logs) + 1
+        logs.append({
+            "seq": seq,
+            "ts": now_iso(),
+            "stream": stream,
+            "line": line,
+        })
+        if len(logs) > 500:
+            _WS_LOGS[ws_id] = logs[-500:]
+
+
+def get_ws_logs(ws_id: str, since: int = 0) -> list[dict]:
+    with _WS_LOGS_LOCK:
+        logs = _WS_LOGS.get(ws_id, [])
+        return [l for l in logs if l["seq"] > since]
 
 
 def now_iso() -> str:
@@ -182,8 +207,12 @@ class CreatePlanRequest(BaseModel, extra="forbid"):
     goal: str = Field(min_length=1, max_length=2000)
     acceptance: str = Field(default="", max_length=2000)
     target_branch: str = Field(default="", max_length=160)
-    planner_tool: Literal["offline", "codex", "aliyun"] = "offline"
+    planner_tool: Literal["offline", "auto", "codex", "claude", "gemini", "aliyun"] = "offline"
     default_executor: str = "offline"
+    requirement_id: str = Field(default="", max_length=120)
+    callback_url: str = Field(default="", max_length=500)
+    auto_rework: bool = False
+    auto_route: bool = False
 
     @field_validator("default_executor")
     @classmethod
@@ -211,6 +240,7 @@ class UpdatePlanRequest(BaseModel, extra="forbid"):
     max_duration_sec: int = Field(default=0, ge=0, le=86400)
     max_parallel: int = Field(default=0, ge=0, le=8)
     workstreams: list[dict] = Field(default_factory=list)
+    auto_rework: bool | None = None
 
 
 class ApprovePlanRequest(BaseModel, extra="forbid"):
@@ -226,7 +256,9 @@ class IntegrateRequest(BaseModel, extra="forbid"):
 
 class ReworkRequest(BaseModel, extra="forbid"):
     workstream_id: str = Field(default="", max_length=64)
-    reason: str = Field(min_length=1, max_length=2000)
+    workstream_keys: list[str] = Field(default_factory=list)
+    reason: str = Field(default="", max_length=2000)
+    feedback: str = Field(default="", max_length=2000)
     source_type: Literal["check_failure", "peer_review", "conflict", "manual"] = "manual"
     reverify_condition: str = Field(default="", max_length=2000)
     offline_ops: list[dict] = Field(default_factory=list)
@@ -263,10 +295,21 @@ class RetryWorkstreamRequest(BaseModel, extra="forbid"):
     executor: str = Field(default="", max_length=80)
 
 
+def _sync_kanban_status(conn, requirement_id: str, new_status: str):
+    if not requirement_id:
+        return
+    try:
+        ts = now_iso()
+        conn.execute(
+            "UPDATE requirement SET status=?, updated=? WHERE id=?",
+            (new_status, ts, requirement_id),
+        )
+    except sqlite3.OperationalError:
+        pass
 def _root_for(conn, repo_id: str) -> str:
     row = conn.execute("SELECT root FROM wb_repo WHERE id=?", (repo_id,)).fetchone()
     if not row:
-        raise HTTPException(404, "仓库绑定不存在")
+        raise HTTPException(404, f"仓库不存在: {repo_id}")
     return row[0]
 
 
@@ -293,6 +336,9 @@ def _load_workstreams(conn, plan_id: str) -> list[dict]:
         ws["depends_on"] = json.loads(ws["depends_on"]) if ws["depends_on"] else []
         ws["included"] = bool(ws["included"])
         ws["data"] = json.loads(ws["data"]) if ws["data"] else {}
+        ws["task_kind"] = ws["data"].get("task_kind", "code")
+        ws["role_tag"] = ws["data"].get("role_tag", "coding")
+        ws["routing_reason"] = ws["data"].get("routing_reason", "")
         result.append(ws)
     return result
 
@@ -333,6 +379,9 @@ def _execute_real_agent(
     interface_notes: str,
     rework_feedback: str,
     db_path: str,
+    *,
+    task_kind: str = "code",
+    ws_id: str = "",
 ) -> None:
     prompt = (
         f"你正在独立 Git worktree 中执行并行开发工作流 [{ws_key}] {ws_name}。\n"
@@ -344,10 +393,17 @@ def _execute_real_agent(
     )
     if rework_feedback:
         prompt += f"\n本轮返工依据与要求（必须针对性修复）：\n{rework_feedback}\n"
-    prompt += "\n请直接修改工作区内的获批文件，不要运行 git commit（由工作台统一校验并提交）。"
+    if task_kind == "readonly":
+        prompt += (
+            "\n注意：这是一个【只读调研工作流】，严禁修改或新建任何文件。"
+            "请高效聚焦：优先阅读 docs/ai/INDEX.md、README.md 或本任务范围内最核心的 3~5 个入口文件，"
+            "不要逐一遍历整个仓库；完成后直接将精炼、结构化的中文 Markdown 结论输出到标准输出。"
+        )
+    else:
+        prompt += "\n请直接修改工作区内的获批文件，不要运行 git commit（由工作台统一校验并提交）。"
 
     if executor == "aliyun":
-        if not scope_files:
+        if task_kind != "readonly" and not scope_files:
             raise ValueError("阿里云执行器要求明确指定 scope_files。")
         with sqlite3.connect(db_path) as conn:
             profile, api_key, _fp = aliyun_adapter.load_credentials(conn)
@@ -362,12 +418,12 @@ def _execute_real_agent(
             prompt
             + "\n当前文件内容：\n"
             + json.dumps(file_snippets, ensure_ascii=False)
-            + '\n请仅输出 JSON：{"ops": [{"path": "相对路径", "content": "完整新文件内容"}]}'
+            + ('\n请仅输出 JSON：{"ops": [{"path": "相对路径", "content": "完整新文件内容"}]}' if task_kind != "readonly" else '\n请仅输出 JSON：{"report_md": "详细调研报告内容"}')
         )
         body = {
             "model": profile["model"],
             "messages": [
-                {"role": "system", "content": "只输出严格 JSON 对象，包含 ops 数组。"},
+                {"role": "system", "content": "只输出严格 JSON 对象。"},
                 {"role": "user", "content": full_prompt},
             ],
             "temperature": 0.1,
@@ -383,6 +439,19 @@ def _execute_real_agent(
             payload = resp.json()
         raw_text = payload["choices"][0]["message"]["content"]
         parsed = json.loads(parallel_planner._strip_json_fences(raw_text))
+        if task_kind == "readonly":
+            report_text = parsed.get("report_md", raw_text)
+            rep_file = wt_obj / "research_report.md"
+            rep_file.write_text(report_text, encoding="utf-8")
+            if ws_id:
+                with sqlite3.connect(db_path) as conn:
+                    r_row = conn.execute("SELECT data FROM wb_workstream WHERE id=?", (ws_id,)).fetchone()
+                    if r_row:
+                        d = json.loads(r_row[0]) if r_row[0] else {}
+                        d["report_md"] = report_text
+                        conn.execute("UPDATE wb_workstream SET data=? WHERE id=?", (json.dumps(d), ws_id))
+                        conn.commit()
+            return
         ops = parsed.get("ops") if isinstance(parsed, dict) else None
         if not isinstance(ops, list) or not ops:
             raise ValueError("阿里云执行器未返回有效文件修改 ops。")
@@ -394,8 +463,23 @@ def _execute_real_agent(
         return
 
     with sqlite3.connect(db_path) as conn:
-        cli_agents.execute_cli_agent(executor, prompt, wt_path, timeout=300, conn=conn)
-    return
+        def on_out(stream, line):
+            if ws_id:
+                append_ws_log(ws_id, stream, line)
+
+        res = cli_agents.execute_cli_agent(
+            executor, prompt, wt_path, timeout=300, conn=conn,
+            mode=task_kind, on_output=on_out if ws_id else None
+        )
+        stdout_text = (res.get("stdout") or "").strip()
+        if task_kind == "readonly" and ws_id and stdout_text:
+            r_row = conn.execute("SELECT data FROM wb_workstream WHERE id=?", (ws_id,)).fetchone()
+            if r_row:
+                d = json.loads(r_row[0]) if r_row[0] else {}
+                d["report_md"] = stdout_text
+                conn.execute("UPDATE wb_workstream SET data=? WHERE id=?", (json.dumps(d, ensure_ascii=False), ws_id))
+                conn.commit()
+        return stdout_text
 
 
 def _dependent_keys(workstreams: list[dict], target_key: str) -> list[str]:
@@ -430,6 +514,17 @@ def register(router: APIRouter, connect, database: str, wb_scheduler, token: str
             ws_name = ws["name"]
             old_wt = ws["worktree_path"]
             old_ws_uuid = ws["workspace_id"]
+            task_kind = ws_data.get("task_kind", "code")
+
+            upstream_reports = []
+            ws_by_key = {w["ws_key"]: w for w in _load_workstreams(conn, plan_id)}
+            for dep_key in ws["depends_on"]:
+                dep_ws = ws_by_key.get(dep_key)
+                if dep_ws and dep_ws.get("task_kind") == "readonly":
+                    rep = dep_ws.get("data", {}).get("report_md", "")
+                    if rep:
+                        upstream_reports.append(f"### Upstream Research Report [{dep_key}]:\n{rep[:3000]}")
+            extra_context = "\n\n".join(upstream_reports)
 
             if old_wt and old_ws_uuid:
                 parallel_git.cleanup_workspace(root, old_wt, base_commit, old_ws_uuid)
@@ -439,7 +534,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler, token: str
             micro_steps = [
                 {"key": "worktree", "label": "建 Worktree", "status": "running", "summary": "创建隔离工作区", "error": "", "updated": ts},
                 {"key": "analyze", "label": "读代码", "status": "pending", "summary": "", "error": "", "updated": ""},
-                {"key": "execute", "label": "Agent 编码", "status": "pending", "summary": "", "error": "", "updated": ""},
+                {"key": "execute", "label": "Agent 编码/调研", "status": "pending", "summary": "", "error": "", "updated": ""},
                 {"key": "self_check", "label": "变更自检", "status": "pending", "summary": "", "error": "", "updated": ""},
                 {"key": "commit", "label": "生成提交", "status": "pending", "summary": "", "error": "", "updated": ""},
             ]
@@ -505,7 +600,12 @@ def register(router: APIRouter, connect, database: str, wb_scheduler, token: str
             _sync_step("analyze", "done", f"已定位 {len(scope_files)} 个目标路径", event_type="agent_analysis_completed")
 
             failed_stage = "execute"
-            _sync_step("execute", "running", f"调用 {executor} 执行编码", event_type="agent_coding_started")
+            _sync_step("execute", "running", f"调用 {executor} 执行 {'只读调研' if task_kind == 'readonly' else '编码'}", event_type="agent_coding_started")
+            
+            effective_goal = plan["goal"]
+            if extra_context:
+                effective_goal = effective_goal + "\n\n" + extra_context
+
             if executor == "offline":
                 offline_ops = ws_data.get("offline_ops", [])
                 fail_sim = ws_data.get("offline_fail", False)
@@ -513,28 +613,34 @@ def register(router: APIRouter, connect, database: str, wb_scheduler, token: str
                 if fail_sim:
                     raise ValueError("离线执行器模拟失败 (offline_fail=True)")
                 wt_obj = Path(wt_path)
-                if out_of_scope_path:
-                    oos_file = wt_obj / out_of_scope_path
-                    oos_file.parent.mkdir(parents=True, exist_ok=True)
-                    oos_file.write_text("out of scope content\n", encoding="utf-8")
-                elif offline_ops:
-                    for op in offline_ops:
-                        target_file = wt_obj / op["path"]
-                        target_file.parent.mkdir(parents=True, exist_ok=True)
-                        target_file.write_text(op.get("content", "# modified\n"), encoding="utf-8")
+                if task_kind == "readonly":
+                    report_content = f"# Research Report for {ws_key}\nGoal: {ws['goal']}\nUpstream context included: {bool(extra_context)}"
+                    rep_file = wt_obj / "research_report.md"
+                    rep_file.write_text(report_content, encoding="utf-8")
+                    ws_data["report_md"] = report_content
                 else:
-                    target_path = scope_files[0] if scope_files else f"workspace_{ws_key}.py"
-                    if target_path.endswith("/"):
-                        target_path = f"{target_path}{ws_key}.txt"
-                    target_file = wt_obj / target_path
-                    target_file.parent.mkdir(parents=True, exist_ok=True)
-                    existing_text = target_file.read_text(encoding="utf-8") if target_file.exists() else ""
-                    target_file.write_text(existing_text + f"\n# Workstream {ws_key}: {ws['goal']}\n", encoding="utf-8")
+                    if out_of_scope_path:
+                        oos_file = wt_obj / out_of_scope_path
+                        oos_file.parent.mkdir(parents=True, exist_ok=True)
+                        oos_file.write_text("out of scope content\n", encoding="utf-8")
+                    elif offline_ops:
+                        for op in offline_ops:
+                            target_file = wt_obj / op["path"]
+                            target_file.parent.mkdir(parents=True, exist_ok=True)
+                            target_file.write_text(op.get("content", "# modified\n"), encoding="utf-8")
+                    else:
+                        target_path = scope_files[0] if scope_files else f"workspace_{ws_key}.py"
+                        if target_path.endswith("/"):
+                            target_path = f"{target_path}{ws_key}.txt"
+                        target_file = wt_obj / target_path
+                        target_file.parent.mkdir(parents=True, exist_ok=True)
+                        existing_text = target_file.read_text(encoding="utf-8") if target_file.exists() else ""
+                        target_file.write_text(existing_text + f"\n# Workstream {ws_key}: {ws['goal']}\n", encoding="utf-8")
             else:
-                _execute_real_agent(
+                agent_out = _execute_real_agent(
                     executor=executor,
                     wt_path=wt_path,
-                    goal=plan["goal"],
+                    goal=effective_goal,
                     interface_contract=plan["interface_contract"],
                     ws_key=ws_key,
                     ws_name=ws_name,
@@ -543,20 +649,29 @@ def register(router: APIRouter, connect, database: str, wb_scheduler, token: str
                     interface_notes=ws["interface_notes"],
                     rework_feedback=ws_data.get("rework_feedback", ""),
                     db_path=database,
+                    task_kind=task_kind,
+                    ws_id=ws_id,
                 )
-            _sync_step("execute", "done", f"{executor} 编码完成", event_type="agent_coding_completed")
+                if task_kind == "readonly" and agent_out:
+                    ws_data["report_md"] = agent_out
+            _sync_step("execute", "done", f"{executor} {'调研' if task_kind == 'readonly' else '编码'}完成", event_type="agent_coding_completed")
 
-            failed_stage = "self_check"
-            _sync_step("self_check", "running", "校验修改范围与变更状态", event_type="agent_self_check_started")
-            _sync_step("self_check", "done", "范围检查通过", event_type="agent_self_check_passed")
+            if task_kind == "readonly":
+                candidate_sha = ""
+                _sync_step("self_check", "done", "只读节点跳过自检")
+                _sync_step("commit", "done", "只读节点无候选提交")
+            else:
+                failed_stage = "self_check"
+                _sync_step("self_check", "running", "校验修改范围与变更状态", event_type="agent_self_check_started")
+                _sync_step("self_check", "done", "范围检查通过", event_type="agent_self_check_passed")
 
-            failed_stage = "commit"
-            _sync_step("commit", "running", "生成隔离候选提交")
-            commit_res = parallel_git.commit_workstream_changes(
-                root, wt_path, base_commit, scope_files, f"Workstream {ws_key}: {ws_name}"
-            )
-            candidate_sha = commit_res["candidate"]
-            _sync_step("commit", "done", f"提交 {candidate_sha[:8]}", event_type="workstream_committed")
+                failed_stage = "commit"
+                _sync_step("commit", "running", "生成隔离候选提交")
+                commit_res = parallel_git.commit_workstream_changes(
+                    root, wt_path, base_commit, scope_files, f"Workstream {ws_key}: {ws_name}"
+                )
+                candidate_sha = commit_res["candidate"]
+                _sync_step("commit", "done", f"提交 {candidate_sha[:8]}", event_type="workstream_committed")
         except Exception as ex:
             success = False
             error_msg = str(ex)
@@ -680,7 +795,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler, token: str
             if req.workstreams:
                 clean_specs = []
                 for w in req.workstreams:
-                    spec_input = {k: v for k, v in w.items() if k in ("key", "name", "goal", "scope_files", "interface_notes", "depends_on", "mode", "executor")}
+                    spec_input = {k: v for k, v in w.items() if k in ("key", "name", "goal", "scope_files", "interface_notes", "depends_on", "mode", "executor", "task_kind", "role_tag", "routing_reason")}
                     clean_specs.append(parallel_planner.WorkstreamSpec(**spec_input).model_dump())
                 graph = parallel_planner.validate_plan_graph(clean_specs)
                 gen = {
@@ -696,7 +811,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler, token: str
                 try:
                     gen = parallel_planner.generate_plan_with_tool(
                         root, base_commit, req.goal, req.acceptance, req.planner_tool,
-                        db_path=database, default_executor=req.default_executor,
+                        db_path=database, default_executor=req.default_executor, auto_route=req.auto_route,
                     )
                     graph = parallel_planner.validate_plan_graph(gen["workstreams"])
                     gen["warnings"] = graph["warnings"]
@@ -712,6 +827,9 @@ def register(router: APIRouter, connect, database: str, wb_scheduler, token: str
                 "warnings": gen.get("warnings", []),
                 "started_at": "",
                 "last_rework_signature": "",
+                "requirement_id": req.requirement_id,
+                "callback_url": req.callback_url,
+                "auto_rework": bool(req.auto_rework),
             }
             approval_digest = parallel_planner.compute_plan_digest({
                 "repository_id": req.repository_id,
@@ -747,7 +865,11 @@ def register(router: APIRouter, connect, database: str, wb_scheduler, token: str
 
             for idx, w in enumerate(gen["workstreams"]):
                 ws_id = str(uuid4())
-                extra_data = {}
+                extra_data = {
+                    "task_kind": w.get("task_kind", "code"),
+                    "role_tag": w.get("role_tag", "coding"),
+                    "routing_reason": w.get("routing_reason", ""),
+                }
                 if req.workstreams and idx < len(req.workstreams):
                     for k in ("offline_ops", "offline_fail", "offline_out_of_scope"):
                         if k in req.workstreams[idx]:
@@ -846,10 +968,35 @@ def register(router: APIRouter, connect, database: str, wb_scheduler, token: str
 
             if req.workstreams:
                 clean_specs = []
-                for w in req.workstreams:
-                    spec_input = {k: v for k, v in w.items() if k in ("key", "name", "goal", "scope_files", "interface_notes", "depends_on", "mode", "executor")}
-                    clean_specs.append(parallel_planner.WorkstreamSpec(**spec_input).model_dump())
-                graph = parallel_planner.validate_plan_graph(clean_specs)
+                for idx, w in enumerate(req.workstreams):
+                    ws_key = str(w.get("key") or w.get("ws_key") or f"ws_{idx+1}").strip()
+                    raw_mode = str(w.get("mode") or "parallel").strip()
+                    norm_mode = raw_mode if raw_mode in ("parallel", "serial") else "parallel"
+                    raw_scope = w.get("scope_files")
+                    norm_scope = [str(s).strip() for s in raw_scope if str(s).strip()] if isinstance(raw_scope, list) else []
+                    raw_deps = w.get("depends_on")
+                    norm_deps = [str(d).strip() for d in raw_deps if str(d).strip()] if isinstance(raw_deps, list) else []
+                    spec_input = {
+                        "key": ws_key,
+                        "name": str(w.get("name") or ws_key).strip(),
+                        "goal": str(w.get("goal") or "子任务").strip(),
+                        "scope_files": norm_scope,
+                        "interface_notes": str(w.get("interface_notes") or ""),
+                        "depends_on": norm_deps,
+                        "mode": norm_mode,
+                        "executor": str(w.get("executor") or "codex").strip(),
+                        "task_kind": str(w.get("task_kind") or "code").strip() if str(w.get("task_kind") or "code").strip() in ("code", "readonly") else "code",
+                        "role_tag": str(w.get("role_tag") or "").strip(),
+                        "routing_reason": str(w.get("routing_reason") or "").strip(),
+                    }
+                    try:
+                        clean_specs.append(parallel_planner.WorkstreamSpec(**spec_input).model_dump())
+                    except Exception as exc:
+                        raise HTTPException(400, f"节点 {ws_key} 参数无效：{exc}") from exc
+                try:
+                    graph = parallel_planner.validate_plan_graph(clean_specs)
+                except ValueError as exc:
+                    raise HTTPException(400, str(exc)) from exc
                 ws_payload_for_digest = clean_specs
                 plan["data"]["warnings"] = graph["warnings"]
             else:
@@ -857,6 +1004,9 @@ def register(router: APIRouter, connect, database: str, wb_scheduler, token: str
                     "key": w["ws_key"], "name": w["name"], "goal": w["goal"],
                     "scope_files": w["scope_files"], "interface_notes": w["interface_notes"],
                     "depends_on": w["depends_on"], "mode": w["mode"], "executor": w["executor"],
+                    "task_kind": (w.get("data") or {}).get("task_kind", "code"),
+                    "role_tag": (w.get("data") or {}).get("role_tag", ""),
+                    "routing_reason": (w.get("data") or {}).get("routing_reason", ""),
                 } for w in existing_ws]
 
             new_digest = parallel_planner.compute_plan_digest({
@@ -902,6 +1052,11 @@ def register(router: APIRouter, connect, database: str, wb_scheduler, token: str
                     old = existing_by_key.get(spec["key"])
                     ws_id = old["id"] if old else str(uuid4())
                     extra_data = dict(old["data"]) if old else {}
+                    extra_data["task_kind"] = spec.get("task_kind", extra_data.get("task_kind", "code"))
+                    if spec.get("role_tag"):
+                        extra_data["role_tag"] = spec["role_tag"]
+                    if spec.get("routing_reason"):
+                        extra_data["routing_reason"] = spec["routing_reason"]
                     for k in ("offline_ops", "offline_fail", "offline_out_of_scope"):
                         if k in req.workstreams[idx]:
                             extra_data[k] = req.workstreams[idx][k]
@@ -1174,6 +1329,49 @@ def register(router: APIRouter, connect, database: str, wb_scheduler, token: str
     @router.post("/parallel/plans/{plan_id}/rework")
     def rework_parallel_plan(plan_id: str, req: ReworkRequest):
         require_enabled()
+        # Batch/key-based rework path (from orchestration UI / auto-verify)
+        if not req.workstream_id and (req.workstream_keys or req.feedback or not req.reason):
+            fb_text = (req.feedback or req.reason or "用户手动触发返工").strip()
+            with connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                plan = _load_plan(conn, plan_id)
+                workstreams = _load_workstreams(conn, plan_id)
+                target_keys = list(req.workstream_keys)
+                if not target_keys:
+                    verification = plan.get("data", {}).get("verification", {})
+                    issues = verification.get("issues", [])
+                    target_keys = [i["workstream_key"] for i in issues if i.get("workstream_key") and i["workstream_key"] != "integration"]
+                if not target_keys:
+                    target_keys = [w["ws_key"] for w in workstreams if w["status"] in ("failed", "interrupted")]
+                if not target_keys and workstreams:
+                    target_keys = [workstreams[0]["ws_key"]]
+                ts = now_iso()
+                new_rework_round = int(plan.get("rework_round", 0)) + 1
+                conn.execute(
+                    "UPDATE wb_parallel_plan SET status='reworking', rework_round=?, error='', updated=? WHERE id=?",
+                    (new_rework_round, ts, plan_id),
+                )
+                for w in workstreams:
+                    if w["ws_key"] in target_keys:
+                        w_data = dict(w["data"])
+                        w_data["rework_feedback"] = fb_text
+                        w_data["failed_step"] = ""
+                        w_data["micro_steps"] = []
+                        conn.execute(
+                            "UPDATE wb_workstream SET status='pending', error='', rework_count=rework_count+1, data=?, updated=? WHERE id=?",
+                            (json.dumps(w_data), ts, w["id"]),
+                        )
+                        _record_event(conn, plan_id, w["id"], "workstream_reworked", "user", f"工作流 {w['ws_key']} 进入返工", fb_text)
+                _record_event(conn, plan_id, "", "plan_reworked", "user", f"方案进入返工轮次 {new_rework_round}", fb_text)
+                conn.commit()
+            _schedule_ready_workstreams(plan_id)
+            with connect() as conn:
+                return {
+                    "status": "reworking",
+                    "plan": _load_plan(conn, plan_id),
+                    "workstreams": _load_workstreams(conn, plan_id),
+                }
+
         with connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             plan = _load_plan(conn, plan_id)
@@ -1379,8 +1577,8 @@ def register(router: APIRouter, connect, database: str, wb_scheduler, token: str
         with connect() as conn:
             plan = _load_plan(conn, plan_id)
             ws_row = conn.execute(
-                "SELECT base_commit, candidate_commit FROM wb_workstream WHERE id=? AND plan_id=?",
-                (ws_id, plan_id),
+                "SELECT base_commit, candidate_commit FROM wb_workstream WHERE (id=? OR ws_key=?) AND plan_id=?",
+                (ws_id, ws_id, plan_id),
             ).fetchone()
             if not ws_row:
                 raise HTTPException(404, "工作流不存在")
@@ -1439,3 +1637,20 @@ def register(router: APIRouter, connect, database: str, wb_scheduler, token: str
                 "plan": _load_plan(conn, plan_id),
                 "workstreams": _load_workstreams(conn, plan_id),
             }
+
+    orchestration_routes.register_orchestration_routes(
+        router=router,
+        connect=connect,
+        database=database,
+        load_plan=_load_plan,
+        load_workstreams=_load_workstreams,
+        record_event=_record_event,
+        root_for=_root_for,
+        sync_kanban=_sync_kanban_status,
+        schedule_ready=_schedule_ready_workstreams,
+        create_plan_fn=create_parallel_plan,
+        integrate_plan_fn=integrate_parallel_plan,
+        get_ws_logs_fn=get_ws_logs,
+        now_iso_fn=now_iso,
+        require_enabled_fn=require_enabled,
+    )
