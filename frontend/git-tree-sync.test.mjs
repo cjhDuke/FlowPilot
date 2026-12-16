@@ -7,6 +7,7 @@ import {
   branchSyncItems,
   defaultSyncBranch,
   removeRecentPath,
+  switchableBranches,
   upstreamFetchKey,
 } from './dist/git-tree.js'
 
@@ -39,6 +40,21 @@ test('sync defaults to main when the local main branch exists', () => {
   assert.equal(defaultSyncBranch(['feat/a'], 'feat/a'), 'feat/a')
 })
 
+test('worktree branch switching excludes branches checked out elsewhere', () => {
+  const trees = [
+    {path: 'D:/repo', branch: 'main'},
+    {path: 'D:/repo-wt', branch: 'feat/a'},
+  ]
+  assert.deepEqual(
+    switchableBranches(trees[1], trees, ['main', 'feat/a', 'feat/b', 'feat/b']),
+    ['feat/b'],
+  )
+  assert.deepEqual(
+    switchableBranches({path: 'D:/detached', branch: ''}, trees, ['main', 'feat/a', 'feat/b']),
+    ['feat/b'],
+  )
+})
+
 test('removing one recent repository keeps every other history item', () => {
   assert.deepEqual(removeRecentPath(['D\\one', 'D\\two', 'D\\three'], 'D\\two'),
     ['D\\one', 'D\\three'])
@@ -68,4 +84,12 @@ test('automatic upstream fetch is keyed only by a changed remote SHA', () => {
     upstreamFetchKey({...changed}, 'D:/repo'))
   assert.notEqual(upstreamFetchKey(changed, 'D:/repo'),
     upstreamFetchKey({...changed, sha: 'b'.repeat(40)}, 'D:/repo'))
+})
+
+test('git tree exposes worktree branch switching and commit-time gitignore editing', () => {
+  const tree = readFileSync(new URL('./dist/git-tree.js', import.meta.url), 'utf8')
+  assert.match(tree, /切换工作树分支/)
+  assert.match(tree, /编辑 \.gitignore/)
+  assert.match(tree, /\/git\/gitignore/)
+  assert.match(tree, /saveGitignore/)
 })

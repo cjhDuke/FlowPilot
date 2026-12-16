@@ -34,6 +34,7 @@ MAX_FOCUS = 64
 MAX_LOG = 80
 MAX_INTEGRATIONS = 12
 MAX_COMMIT_FILES = 2000
+MAX_GITIGNORE = 400_000
 REPO_LOCKS: dict[str, threading.Lock] = {}
 REPO_LOCKS_GUARD = threading.Lock()
 BRANCH_COLORS = ["#4176e6", "#4f8f6b", "#b07b45", "#8a6fb0", "#4e8fa8", "#a35d6b", "#66833f", "#6d6aa8"]
@@ -148,6 +149,14 @@ class CommitRequest(BaseModel):
     message: str = Field(min_length=1, max_length=2000)
     all: bool = False
     files: list[str] | None = Field(default=None, max_length=MAX_COMMIT_FILES)
+
+
+class GitignoreRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    repo: str = Field(default="", max_length=4096)
+    path: str = Field(default="", max_length=4096)
+    content: str = Field(default="", max_length=MAX_GITIGNORE)
 
 
 class CheckoutRequest(BaseModel):
@@ -2699,6 +2708,90 @@ def commit_changes(repo=None, path="", message="", all=False, files=None):
             "files": committed_files, "remaining": len(_status_entries(target))}
 
 
+def _gitignore_file(target):
+    ignore = target / ".gitignore"
+    if ignore.is_symlink():
+        raise GitError("根目录 .gitignore 是符号链接，无法在 FlowPilot 中安全编辑。")
+    if ignore.exists() and not ignore.is_file():
+        raise GitError("根目录 .gitignore 不是普通文件。")
+    return ignore
+
+
+def read_gitignore(repo=None, path=""):
+    base = _repo(repo)
+    target, _ = _worktree_at(base, path)
+    ignore = _gitignore_file(target)
+    exists = ignore.exists()
+    data = b""
+    if exists:
+        try:
+            with ignore.open("rb") as handle:
+                data = handle.read(MAX_GITIGNORE + 1)
+        except OSError as error:
+            raise GitError(f"读取 .gitignore 失败：{error}") from error
+        if len(data) > MAX_GITIGNORE:
+            raise GitError(
+                f".gitignore 超过 {MAX_GITIGNORE // 1000} KB，不能在 FlowPilot 中编辑。"
+            )
+        if b"\x00" in data:
+            raise GitError(".gitignore 包含二进制内容，不能作为文本编辑。")
+        try:
+            content = data.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise GitError(".gitignore 不是 UTF-8 文本，无法安全编辑。") from error
+    else:
+        content = ""
+    head = _head(target)
+    return {"path": str(target), "file": ".gitignore", "exists": exists,
+            "content": content, "branch": head["branch"], "size": len(data)}
+
+
+def save_gitignore(repo=None, path="", content=""):
+    base = _repo(repo)
+    target, worktree = _worktree_at(base, path)
+    if worktree.get("locked"):
+        raise GitError("工作树已锁定，不能编辑 .gitignore。")
+    blocker = _operation_blocker(target)
+    if blocker:
+        raise GitError(
+            f"工作树正处在未完成的 {blocker} 状态，请先继续或回退该操作。"
+        )
+    text = str(content or "")
+    if "\x00" in text:
+        raise GitError(".gitignore 不能包含空字符。")
+    ignore = _gitignore_file(target)
+    existed = ignore.exists()
+    try:
+        if existed and ignore.stat().st_size > MAX_GITIGNORE:
+            raise GitError(
+                f".gitignore 超过 {MAX_GITIGNORE // 1000} KB，不能在 FlowPilot 中编辑。"
+            )
+        before = ignore.read_bytes() if existed else b""
+    except OSError as error:
+        raise GitError(f"读取 .gitignore 失败：{error}") from error
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    newline = "\r\n" if b"\r\n" in before else "\n"
+    stored = text.replace("\n", newline) if newline != "\n" else text
+    encoded = stored.encode("utf-8")
+    if len(encoded) > MAX_GITIGNORE:
+        raise GitError(f".gitignore 超过 {MAX_GITIGNORE // 1000} KB，请精简后再保存。")
+    temporary = target / f".gitignore.flowpilot-{uuid4().hex}.tmp"
+    try:
+        with temporary.open("w", encoding="utf-8", newline="") as handle:
+            handle.write(stored)
+        os.replace(temporary, ignore)
+    except OSError as error:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise GitError(f"保存 .gitignore 失败：{error}") from error
+    head = _head(target)
+    return {"path": str(target), "file": ".gitignore", "exists": True,
+            "content": text, "branch": head["branch"], "size": len(encoded),
+            "changed": not existed or before != encoded}
+
+
 def checkout_branch(repo=None, branch="", path=""):
     base = _repo(repo)
     name, _ = _branch_tip(base, branch)
@@ -3768,6 +3861,20 @@ def register(app, connect):
                         lambda: commit_changes(repo=body.repo, path=body.path,
                                                message=body.message, all=body.all,
                                                files=body.files))
+
+    @router.get("/gitignore")
+    def api_gitignore(repo: str = Query("", max_length=4096),
+                      path: str = Query("", max_length=4096)):
+        return _guard(lambda: read_gitignore(repo=repo, path=path))
+
+    @router.put("/gitignore")
+    def api_save_gitignore(body: GitignoreRequest):
+        return mutation(
+            body.repo, "edit-gitignore", body.path or ".gitignore",
+            lambda: save_gitignore(
+                repo=body.repo, path=body.path, content=body.content,
+            ),
+        )
 
     @router.post("/checkout")
     def api_checkout(body: CheckoutRequest):

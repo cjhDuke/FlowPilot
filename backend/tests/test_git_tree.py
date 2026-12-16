@@ -622,6 +622,70 @@ def test_commit_and_checkout_local_branch(repository):
         git_tree.checkout_branch(str(repo), branch="feature/topology")
 
 
+def test_switch_branch_in_selected_worktree(repository):
+    repo, worktree = repository
+    git(repo, "branch", "topic/worktree-switch", "main")
+    (worktree / "dirty.txt").write_text("pending\n", encoding="utf-8")
+
+    with pytest.raises(git_tree.GitError, match="未提交改动"):
+        git_tree.checkout_branch(
+            str(repo), branch="topic/worktree-switch", path=str(worktree),
+        )
+
+    (worktree / "dirty.txt").unlink()
+    switched = git_tree.checkout_branch(
+        str(repo), branch="topic/worktree-switch", path=str(worktree),
+    )
+    assert switched["branch"] == "topic/worktree-switch"
+    assert switched["path"] == str(worktree)
+    assert git(worktree, "branch", "--show-current") == "topic/worktree-switch"
+
+
+def test_edit_gitignore_refreshes_commit_files(repository):
+    repo, worktree = repository
+    (worktree / "build.log").write_text("runtime log\n", encoding="utf-8")
+    before = git_tree.changes(str(repo), path=str(worktree))
+    assert "build.log" in {item["path"] for item in before["files"]}
+
+    initial = git_tree.read_gitignore(str(repo), path=str(worktree))
+    assert initial["exists"] is False
+    assert initial["content"] == ""
+
+    created = git_tree.save_gitignore(
+        str(repo), path=str(worktree), content="",
+    )
+    assert created["changed"] is True
+    assert (worktree / ".gitignore").exists()
+
+    saved = git_tree.save_gitignore(
+        str(repo), path=str(worktree), content="*.log\n.env\n",
+    )
+    assert saved["changed"] is True
+    assert (worktree / ".gitignore").read_text(encoding="utf-8") == "*.log\n.env\n"
+    assert git_tree.read_gitignore(
+        str(repo), path=str(worktree),
+    )["content"] == "*.log\n.env\n"
+    (worktree / ".gitignore").write_bytes(b"*.log\r\n.env\r\n")
+    same_bytes = git_tree.save_gitignore(
+        str(repo), path=str(worktree), content="*.log\n.env\n",
+    )
+    assert same_bytes["changed"] is False
+    assert (worktree / ".gitignore").read_bytes() == b"*.log\r\n.env\r\n"
+
+    after = git_tree.changes(str(repo), path=str(worktree))
+    assert {item["path"] for item in after["files"]} == {".gitignore"}
+    committed = git_tree.commit_changes(
+        str(repo), path=str(worktree), message="add ignore rules",
+        files=[".gitignore"],
+    )
+    assert committed["subject"] == "add ignore rules"
+    assert committed["files"] == [".gitignore"]
+    assert (worktree / "build.log").exists()
+    assert git_tree.save_gitignore(
+        str(repo), path=str(worktree), content="*.log\n.env\n",
+    )["changed"] is False
+
+
 def test_changes_and_selected_commit_keep_unselected_staged(repository):
     repo, _ = repository
     (repo / "edit.txt").write_text("old\n", encoding="utf-8")
@@ -799,6 +863,33 @@ def test_api_changes_and_selected_commit(repository, service):
         })
         assert invalid.status_code == 422
         assert "不合法" in invalid.json()["detail"]
+
+
+def test_api_gitignore_edit_and_worktree_branch_switch(repository, service):
+    repo, worktree = repository
+    git(repo, "branch", "topic/api-switch", "main")
+
+    with service() as client:
+        initial = client.get("/api/git/gitignore", params={
+            "repo": str(repo), "path": str(worktree),
+        })
+        assert initial.status_code == 200
+        assert initial.json()["exists"] is False
+
+        changed = client.post("/api/git/checkout", json={
+            "repo": str(repo), "path": str(worktree), "branch": "topic/api-switch",
+        })
+        assert changed.status_code == 200
+        assert changed.json()["branch"] == "topic/api-switch"
+        assert git(worktree, "branch", "--show-current") == "topic/api-switch"
+
+        saved = client.put("/api/git/gitignore", json={
+            "repo": str(repo), "path": str(worktree),
+            "content": ".cache/\n*.tmp\n",
+        })
+        assert saved.status_code == 200
+        assert saved.json()["changed"] is True
+        assert (worktree / ".gitignore").read_text(encoding="utf-8") == ".cache/\n*.tmp\n"
 
 
 def _conflict(repo, worktree):
