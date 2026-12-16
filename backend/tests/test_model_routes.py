@@ -94,7 +94,8 @@ def test_guided_plan_and_workers_use_session_without_storing_key(service, monkey
             data = {"items": [{"source": next(line for line in user.splitlines() if line.startswith("R1")),
                                "task": "核对库存"}]}
         else:
-            data = {"items": [{"id": 1, "observation": "可用数量", "action": "复核库存"}]}
+            source = json.loads(user)[0]["source"]
+            data = {"items": [{"id": 1, "source": source, "observation": "可用数量", "action": "复核库存"}]}
         return {"choices": [{"message": {"content": json.dumps(data)}}]}
 
     monkeypatch.setattr(providers, "complete", complete)
