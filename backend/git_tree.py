@@ -883,11 +883,16 @@ def _branch_name(base, name):
 
 def _branch_tip(base, name):
     value = _branch_name(base, name)
-    tip = _text(_run(base, ["rev-parse", "--verify", f"refs/heads/{value}^{{commit}}"],
-                     check=False)).strip()
+    tip = _local_branch_tip(base, value)
     if not tip:
         raise GitError("找不到这个本地分支。")
     return value, tip
+
+
+def _local_branch_tip(base, name):
+    return _text(_run(
+        base, ["rev-parse", "--verify", f"refs/heads/{name}^{{commit}}"], check=False,
+    )).strip()
 
 
 def _commit_ref(base, ref):
@@ -2735,9 +2740,12 @@ def sync_branch(repo=None, branch="", remote="origin", direction="both"):
 
 def _sync_branch_locked(base, branch="", remote="origin", direction="both"):
     remote_name = _remote_name(base, remote)
-    name, local_before = _branch_tip(base, branch)
+    name = _branch_name(base, branch)
     if direction not in {"remote-to-local", "local-to-remote", "both"}:
         raise GitError("同步方式不合法。")
+    local_before = _local_branch_tip(base, name)
+    if not local_before and direction == "local-to-remote":
+        raise GitError(f"本地没有分支 {name}，无法推送到远端。")
     upstream = _text(_run(
         base, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", f"{name}@{{upstream}}"],
         check=False,
@@ -2761,7 +2769,7 @@ def _sync_branch_locked(base, branch="", remote="origin", direction="both"):
     )
     remote_before = (_text(remote_result).strip()
                      if remote_result.returncode == 0 else "")
-    _, local_current = _branch_tip(base, name)
+    local_current = _local_branch_tip(base, name)
     steps = [{"action": "fetch", "status": "success",
               "message": f"已更新 {remote_name} 的远端引用。"}]
     local_after = local_current
@@ -2773,8 +2781,25 @@ def _sync_branch_locked(base, branch="", remote="origin", direction="both"):
                 raise GitError(
                     f"远端 {remote_name} 没有分支 {remote_branch}，无法同步到本地。",
                 )
+            if not local_current:
+                raise GitError(
+                    f"本地与远端 {remote_name} 都没有分支 {remote_branch}，无法同步。",
+                )
             steps.append({"action": "fast-forward", "status": "skipped",
                           "message": "远端尚无同名分支，将直接推送本地分支。"})
+        elif not local_current:
+            created = _run(
+                base, ["branch", "--track", name, remote_ref],
+                check=False,
+            )
+            if created.returncode:
+                raise GitError(f"创建本地分支失败：{_failure_text(created)}")
+            local_after = remote_before
+            steps.append({
+                "action": "create", "status": "success",
+                "message": f"已从 {remote_name}/{remote_branch} 创建本地分支 "
+                           f"{name}（{remote_before[:7]}）。",
+            })
         elif remote_before == local_current:
             steps.append({"action": "fast-forward", "status": "none",
                           "message": "本地与远端已经一致。"})
@@ -2871,7 +2896,7 @@ def _sync_branch_locked(base, branch="", remote="origin", direction="both"):
     ahead, behind = _branch_relation(base, local_after, remote_after)
     messages = [step["message"] for step in steps if step["action"] != "fetch"]
     message = next((item for item in reversed(messages)
-                    if "已快进" in item or "已推送" in item),
+                    if "创建本地分支" in item or "已快进" in item or "已推送" in item),
                    messages[-1] if messages else "同步完成。")
     return {
         "branch": name,
@@ -2896,6 +2921,62 @@ def sync_fork(repo=None, branch="", fork_remote="origin", upstream_remote="upstr
             base=base, branch=branch,
             fork_remote=fork_remote, upstream_remote=upstream_remote,
         )
+
+
+def _remote_heads(base, remote, timeout=60):
+    result = _run(base, ["ls-remote", "--heads", remote], check=False, timeout=timeout)
+    if result.returncode:
+        raise GitError(f"读取远端 {remote} 分支失败：{_failure_text(result)}")
+    branches = set()
+    for line in _text(result).splitlines():
+        parts = line.split("\t", 1)
+        if len(parts) != 2:
+            continue
+        ref = parts[1].strip()
+        if ref.startswith("refs/heads/"):
+            branches.add(ref[len("refs/heads/"):])
+    return sorted(branches, key=str.casefold)
+
+
+def remote_branches(repo=None, remote="origin"):
+    base = _repo(repo)
+    remote_name = _remote_name(base, remote)
+    return {
+        "remote": remote_name,
+        "branches": _remote_heads(base, remote_name),
+    }
+
+
+def fork_branches(repo=None, fork_remote="origin", upstream_remote="upstream"):
+    base = _repo(repo)
+    fork_name = _remote_name(base, fork_remote)
+    upstream_name = _remote_name(base, upstream_remote)
+    if fork_name == upstream_name:
+        raise GitError("Fork 远端与上游远端不能相同。")
+    errors = {}
+    upstream_branches = []
+    fork_heads = []
+    try:
+        upstream_branches = _remote_heads(base, upstream_name)
+    except GitError as error:
+        errors["upstream"] = str(error)
+    try:
+        fork_heads = _remote_heads(base, fork_name)
+    except GitError as error:
+        errors["fork"] = str(error)
+    if len(errors) == 2:
+        raise GitError("无法读取上游和个人 Fork 的分支列表，请检查网络或远端配置。")
+    branches = sorted(
+        set(upstream_branches) | set(fork_heads), key=str.casefold,
+    )
+    return {
+        "fork_remote": fork_name,
+        "upstream_remote": upstream_name,
+        "upstream_branches": upstream_branches,
+        "fork_branches": fork_heads,
+        "branches": branches,
+        "errors": errors,
+    }
 
 
 def _sync_fork_locked(base, branch="", fork_remote="origin", upstream_remote="upstream"):
@@ -3654,6 +3735,13 @@ def register(app, connect):
                         lambda: fetch_remote(repo=body.repo, remote=body.remote,
                                              prune=body.prune))
 
+    @router.get("/remotes/branches")
+    def api_remote_branches(
+        repo: str = Query("", max_length=4096),
+        remote: str = Query("origin", min_length=1, max_length=80),
+    ):
+        return _guard(lambda: remote_branches(repo=repo, remote=remote))
+
     @router.post("/push")
     def api_push(body: PushRequest):
         return mutation(body.repo, "push", f"{body.branch} → {body.remote}",
@@ -3673,6 +3761,16 @@ def register(app, connect):
             ),
             body.branch,
         )
+
+    @router.get("/fork/branches")
+    def api_fork_branches(
+        repo: str = Query("", max_length=4096),
+        fork_remote: str = Query("origin", min_length=1, max_length=80),
+        upstream_remote: str = Query("upstream", min_length=1, max_length=80),
+    ):
+        return _guard(lambda: fork_branches(
+            repo=repo, fork_remote=fork_remote, upstream_remote=upstream_remote,
+        ))
 
     @router.post("/fork/sync")
     def api_sync_fork(body: ForkSyncRequest):
