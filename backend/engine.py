@@ -6,7 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from pypdf import PdfReader
 from pypdf.errors import PyPdfError
 from office_documents import extract_docx, extract_pptx
-from agents import OWNERS, ROLES, assess, identify, review
+from agents import ROLES, assess, identify, review
 from document_tools import aggregate, extract, prioritize, summarize
 
 
@@ -34,27 +34,27 @@ class Workflow(Contract):
 
 
 TOOLS = {
-    "read": {"label": "读取文档", "params": ["file_id"], "inputs": [0, 0], "output": "text"},
-    "section": {"label": "添加小节", "params": ["heading"], "inputs": [1, 1], "output": "text"},
-    "join": {"label": "合并文本", "params": [], "inputs": [2, 64], "output": "text"},
-    "report": {"label": "生成报告", "params": ["title"], "inputs": [1, 1], "output": "markdown"},
-    "extract": {"label":"提取需求与任务", "params":[], "inputs":[1,1], "output":"tasks", "external":True},
-    "prioritize": {"label":"计算任务优先级", "params":[], "inputs":[1,1], "input_type":"tasks", "output":"ranked"},
-    "aggregate": {"label":"筛选汇总任务", "params":["level"], "inputs":[1,1], "input_type":"ranked", "output":"text"},
-    "summarize": {"label":"按章提炼知识点", "params":[], "inputs":[1,1], "output":"text", "external":True},
-    "identify": {"label":"识别编号需求", "params":[], "inputs":[1,1], "output":"tasks"},
-    "risk": {"label":"评审风险", "params":["mode"], "inputs":[1,1], "input_type":"tasks", "output":"assessment", "external":True},
-    "acceptance": {"label":"设计验收用例", "params":["mode"], "inputs":[1,1], "input_type":"tasks", "output":"assessment", "external":True},
-    "review": {"label":"核对评审结果", "params":[], "inputs":[2,2], "input_type":"assessment", "output":"text"},
+    "read": {"label": "读取文档", "params": ["file_id"], "inputs": [0, 0], "output": "text", "owner": "reader"},
+    "section": {"label": "添加小节", "params": ["heading"], "inputs": [1, 1], "output": "text", "owner": "writer"},
+    "join": {"label": "合并文本", "params": [], "inputs": [2, 64], "output": "text", "owner": "writer"},
+    "report": {"label": "生成报告", "params": ["title"], "inputs": [1, 1], "output": "markdown", "owner": "writer"},
+    "extract": {"label":"提取需求与任务", "params":[], "inputs":[1,1], "output":"tasks", "external":True, "owner": "analyst"},
+    "prioritize": {"label":"计算任务优先级", "params":[], "inputs":[1,1], "input_type":"tasks", "output":"ranked", "owner": "priority"},
+    "aggregate": {"label":"筛选汇总任务", "params":["level"], "inputs":[1,1], "input_type":"ranked", "output":"text", "owner": "priority"},
+    "summarize": {"label":"按章提炼知识点", "params":[], "inputs":[1,1], "output":"text", "external":True, "owner": "tutor"},
+    "identify": {"label":"识别编号需求", "params":[], "inputs":[1,1], "output":"tasks", "owner": "analyst"},
+    "risk": {"label":"评审风险", "params":["mode"], "inputs":[1,1], "input_type":"tasks", "output":"assessment", "external":True, "owner": "risk"},
+    "acceptance": {"label":"设计验收用例", "params":["mode"], "inputs":[1,1], "input_type":"tasks", "output":"assessment", "external":True, "owner": "tester"},
+    "review": {"label":"核对评审结果", "params":[], "inputs":[2,2], "input_type":"assessment", "output":"text", "owner": "reviewer"},
 }
 
 
 def tool_catalog():
     catalog = {}
     for key, tool in TOOLS.items():
-        owner = OWNERS[key]
-        name, goal = ROLES[owner]
-        catalog[key] = {**tool, "agent": {"id": owner, "name": name, "goal": goal}}
+        name, goal = ROLES[tool["owner"]]
+        public = {k: v for k, v in tool.items() if k != "owner"}
+        catalog[key] = {**public, "agent": {"id": tool["owner"], "name": name, "goal": goal}}
     return catalog
 
 
@@ -163,6 +163,66 @@ DOCUMENT_LIMIT = 20 * 1024 * 1024
 ANALYSIS_LIMIT = 256_000
 
 
+def _read_handler(node, inputs, read_file, api_key):
+    return read_file(node.params["file_id"])
+
+
+def _section_handler(node, inputs, read_file, api_key):
+    return f"## {node.params['heading']}\n\n{inputs[0]}"
+
+
+def _join_handler(node, inputs, read_file, api_key):
+    return "\n\n".join(inputs)
+
+
+def _report_handler(node, inputs, read_file, api_key):
+    return f"# {node.params['title']}\n\n{inputs[0]}\n"
+
+
+def _extract_handler(node, inputs, read_file, api_key):
+    return extract(inputs[0], api_key)
+
+
+def _identify_handler(node, inputs, read_file, api_key):
+    return identify(inputs[0])
+
+
+def _assess_handler(node, inputs, read_file, api_key):
+    return assess(node.tool, inputs[0], node.params["mode"], api_key, TOOLS[node.tool]["owner"])
+
+
+def _review_handler(node, inputs, read_file, api_key):
+    return review(inputs)
+
+
+def _prioritize_handler(node, inputs, read_file, api_key):
+    return prioritize(inputs[0])
+
+
+def _aggregate_handler(node, inputs, read_file, api_key):
+    return aggregate(inputs[0], node.params["level"])
+
+
+def _summarize_handler(node, inputs, read_file, api_key):
+    return summarize(inputs[0], api_key)
+
+
+HANDLERS = {
+    "read": _read_handler,
+    "section": _section_handler,
+    "join": _join_handler,
+    "report": _report_handler,
+    "extract": _extract_handler,
+    "identify": _identify_handler,
+    "risk": _assess_handler,
+    "acceptance": _assess_handler,
+    "review": _review_handler,
+    "prioritize": _prioritize_handler,
+    "aggregate": _aggregate_handler,
+    "summarize": _summarize_handler,
+}
+
+
 def evaluate(node, inputs, read_file, api_key):
     # Keep large local conversions separate from model requests and branching analyses.
     local_text = node.tool in {"read", "section", "join", "report"}
@@ -170,30 +230,10 @@ def evaluate(node, inputs, read_file, api_key):
         raise ValueError("分析内容超过 256000 字符，请拆分文档后重试。")
     if node.tool == "join" and sum(map(len, inputs)) > DOCUMENT_LIMIT:
         raise ValueError("合并后的文本过大，请减少输入文档。")
-    if node.tool == "read":
-        result = read_file(node.params["file_id"])
-    elif node.tool == "section":
-        result = f"## {node.params['heading']}\n\n{inputs[0]}"
-    elif node.tool == "join":
-        result = "\n\n".join(inputs)
-    elif node.tool == "extract":
-        result = extract(inputs[0], api_key)
-    elif node.tool == "identify":
-        result = identify(inputs[0])
-    elif node.tool in ("risk", "acceptance"):
-        result = assess(node.tool, inputs[0], node.params["mode"], api_key)
-    elif node.tool == "review":
-        result = review(inputs)
-    elif node.tool == "prioritize":
-        result = prioritize(inputs[0])
-    elif node.tool == "aggregate":
-        result = aggregate(inputs[0], node.params["level"])
-    elif node.tool == "summarize":
-        result = summarize(inputs[0], api_key)
-    elif node.tool == "report":
-        result = f"# {node.params['title']}\n\n{inputs[0]}\n"
-    else:
+    handler = HANDLERS.get(node.tool)
+    if handler is None:
         raise ValueError(f"没有可执行实现：{node.tool}")
+    result = handler(node, inputs, read_file, api_key)
     # Leave room for the Markdown title when the source is exactly at the upload limit.
     limit = DOCUMENT_LIMIT + 4096 if local_text else ANALYSIS_LIMIT
     if len(result) > limit:

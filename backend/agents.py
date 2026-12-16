@@ -18,14 +18,6 @@ ROLES = {
     "tutor": ("课程研究员", "按原文目录提炼要点，并核实引文是否属于相应章节。"),
     "priority": ("计划专员", "按强制约束、一般功能和统计需求排序，再按指定级别筛选。"),
 }
-OWNERS = {
-    "read": "reader", "identify": "analyst", "extract": "analyst",
-    "risk": "risk", "acceptance": "tester", "review": "reviewer",
-    "section": "writer", "join": "writer", "report": "writer",
-    "summarize": "tutor", "prioritize": "priority", "aggregate": "priority",
-}
-
-
 class Finding(BaseModel):
     id: int = Field(ge=1)
     observation: str = Field(min_length=1)
@@ -75,9 +67,8 @@ def local_findings(task, role):
     return risk if role == "risk" else test
 
 
-def assess(tool, raw, mode, api_key):
+def assess(tool, raw, mode, api_key, role):
     tasks = TaskList.model_validate_json(raw).items
-    role = OWNERS[tool]
     if mode == "本地":
         findings = []
         for index, task in enumerate(tasks, 1):
