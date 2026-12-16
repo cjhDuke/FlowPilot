@@ -10,6 +10,8 @@ export const modes=[
   {value:'report',label:'原文转报告'}
 ]
 
+const MEMORY_CATEGORIES=[['preference','偏好'],['convention','约定'],['decision','决定'],['todo','待办'],['fact','事实']]
+
 export function createGuide(React,{Button},request,upload) {
   const {createElement:h,useState,useRef,useEffect}=React
   function useGuide({file,mode,task,setTask,profile,refresh,openProject,isHome}) {
@@ -193,15 +195,32 @@ export function createGuide(React,{Button},request,upload) {
       commitSummary('',0)
       persist(turns, file?.projectId)
     }
+    const [memories,setMemories]=useState([])
+    const [memOpen,setMemOpen]=useState(false)
+    function loadMemories(){
+      const q=file?.projectId?'?project_id='+encodeURIComponent(file.projectId):''
+      request('/memory'+q).then(setMemories).catch(()=>{})
+    }
+    function addMemory(category,content){
+      if(!content.trim())return
+      request('/memory','PUT',{category,content:content.trim(),project_id:file?.projectId||null})
+        .then(loadMemories).catch(()=>message('记忆保存失败，请检查本机服务。'))
+    }
+    function removeMemory(id){
+      request('/memory/'+id,'DELETE').then(loadMemories).catch(()=>{})
+    }
     return {step,turns,plan,share:()=>prepare(selected.current,true),retry,notice:outcome||notice,progress,prepare,run,enter,close,reset,restore,saveError,flush:()=>writes.current,profile:selected.current,
       summary:summaryView,summaryCount:summaryCountView,clearSummary,
+      memories,memOpen,setMemOpen,loadMemories,addMemory,removeMemory,
       busy:step==='preparing'||step==='running',stop:()=>controller.current?.abort()}
   }
 
   function Guide({guide:g,tools,mode,logo,newChat}){
-    const {step,turns,plan,profile,notice,progress,summary,summaryCount,clearSummary}=g
+    const {step,turns,plan,profile,notice,progress,summary,summaryCount,clearSummary,memories,memOpen,setMemOpen,loadMemories,addMemory,removeMemory}=g
     const log=useRef(null),follow=useRef(true)
     const last=turns.at(-1)
+    const [memCategory,setMemCategory]=useState('preference')
+    const [memText,setMemText]=useState('')
     const button=(name,onClick,primary=false)=>h(Button,{type:'button',size:'md',onClick,variant:primary?'filled':undefined},name)
     const labels=plan?.workflow.nodes.map(n=>tools[n.tool].label)
     const running=progress?.steps.filter(s=>s.status==='RUNNING').map(s=>plan.workflow.nodes.find(n=>n.id===s.node))
@@ -225,11 +244,26 @@ export function createGuide(React,{Button},request,upload) {
     const actions=step==='confirm'||step==='failed'||step==='retry'||step==='feedback'||step==='done'
     return h(React.Fragment,null,
       h('header',{className:'chat-header'},h('strong',null,mode==='online'?'对话':last.prompt),
-        !g.busy&&mode==='online'&&button('新对话',newChat)),
+        !g.busy&&mode==='online'&&h(React.Fragment,null,
+          button('记忆',()=>{setMemOpen(!memOpen);if(!memOpen)loadMemories()}),
+          button('新对话',newChat))),
       summary&&h('details',{className:'chat-summary'},
         h('summary',null,'已压缩 '+summaryCount/2+' 轮旧上下文'),
         h('p',null,summary),
         h('div',{className:'chat-actions'},button('清除摘要',clearSummary))),
+      memOpen&&h('section',{className:'chat-memory'},
+        h('strong',null,'长期记忆'),
+        memories.length?h('ul',{className:'memory-list'},
+          memories.map(m=>h('li',{key:m.id},
+            h('span',{className:'memory-tag'},(MEMORY_CATEGORIES.find(c=>c[0]===m.category)||[m.category,m.category])[1]),
+            h('span',{className:'memory-text'},m.content),
+            h(Button,{type:'button',size:'sm',onClick:()=>removeMemory(m.id)},'删除')))):
+          h('p',{className:'trial-note'},'还没有记忆。可添加用户偏好、项目约定、已做决定等，之后对话会自动带上。'),
+        h('div',{className:'memory-add'},
+          h('select',{value:memCategory,onChange:e=>setMemCategory(e.target.value)},
+            MEMORY_CATEGORIES.map(([v,label])=>h('option',{value:v,key:v},label))),
+          h('input',{value:memText,placeholder:'例如：报告用 Markdown',onChange:e=>setMemText(e.target.value)}),
+          h(Button,{type:'button',size:'sm',variant:'filled',onClick:()=>{addMemory(memCategory,memText);setMemText('')}},'添加'))),
       h('div',{className:'chat-log',role:'log','aria-label':'对话记录',ref:log,
         onScroll:e=>{const el=e.currentTarget;follow.current=el.scrollHeight-el.clientHeight-el.scrollTop<64}},
         ...turns.map((turn,i)=>h('article',{className:'chat-turn',key:i},
