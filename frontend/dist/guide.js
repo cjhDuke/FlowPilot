@@ -238,13 +238,41 @@ export function createGuide(React,{Button},request,upload) {
       busy:step==='preparing'||step==='running',stop:()=>controller.current?.abort()}
   }
 
-  function Guide({guide:g,tools,mode,logo,newChat}){
-    const {step,turns,plan,profile,notice,progress,summary,summaryCount,clearSummary,memories,memOpen,setMemOpen,loadMemories,addMemory,removeMemory,extractOn,toggleExtract}=g
-    const log=useRef(null),follow=useRef(true)
-    const last=turns.at(-1)
+  function MemoryPanel({guide:g}){
+    const {memories,addMemory,removeMemory,extractOn,toggleExtract}=g
     const [memCategory,setMemCategory]=useState('preference')
     const [memText,setMemText]=useState('')
     const [memFilter,setMemFilter]=useState('all')
+    const visibleMemories=memories.filter(m=>memFilter==='all'||m.category===memFilter)
+    const conflicting=conflictingIds(memories)
+    return h('section',{className:'chat-memory'},
+      h('div',{className:'memory-head'},
+        h('strong',null,'长期记忆'),
+        h('div',{className:'memory-head-actions'},
+          h('label',{className:'memory-toggle'},
+            h('input',{type:'checkbox',checked:extractOn,onChange:toggleExtract}),
+            '自动提炼'),
+          h('select',{value:memFilter,onChange:e=>setMemFilter(e.target.value),'aria-label':'按类别筛选记忆'},
+            h('option',{value:'all'},'全部'),
+            MEMORY_CATEGORIES.map(([v,label])=>h('option',{value:v,key:v},label))))),
+      visibleMemories.length?h('ul',{className:'memory-list'},
+        visibleMemories.map(m=>h('li',{key:m.id,className:conflicting.has(m.id)?'memory-conflict':undefined},
+          h('span',{className:'memory-tag'},(MEMORY_CATEGORIES.find(c=>c[0]===m.category)||[m.category,m.category])[1]),
+          h('span',{className:'memory-text'},m.content),
+          conflicting.has(m.id)&&h('span',{className:'memory-conflict-badge'},'冲突'),
+          h(Button,{type:'button',size:'sm',onClick:()=>removeMemory(m.id)},'删除')))):
+        h('p',{className:'trial-note'},memories.length?'这个类别下还没有记忆。':'还没有记忆。可添加用户偏好、项目约定、已做决定等，之后对话会自动带上。'),
+      h('div',{className:'memory-add'},
+        h('select',{value:memCategory,onChange:e=>setMemCategory(e.target.value)},
+          MEMORY_CATEGORIES.map(([v,label])=>h('option',{value:v,key:v},label))),
+        h('input',{value:memText,placeholder:(MEMORY_CATEGORIES.find(c=>c[0]===memCategory)||MEMORY_CATEGORIES[0])[2],onChange:e=>setMemText(e.target.value)}),
+        h(Button,{type:'button',size:'sm',variant:'filled',onClick:()=>{addMemory(memCategory,memText);setMemText('')}},'添加')))
+  }
+
+  function Guide({guide:g,tools,mode,logo,newChat}){
+    const {step,turns,plan,profile,notice,progress,summary,summaryCount,clearSummary,memOpen,setMemOpen,loadMemories}=g
+    const log=useRef(null),follow=useRef(true)
+    const last=turns.at(-1)
     const button=(name,onClick,primary=false)=>h(Button,{type:'button',size:'md',onClick,variant:primary?'filled':undefined},name)
     const labels=plan?.workflow.nodes.map(n=>tools[n.tool].label)
     const running=progress?.steps.filter(s=>s.status==='RUNNING').map(s=>plan.workflow.nodes.find(n=>n.id===s.node))
@@ -266,8 +294,6 @@ export function createGuide(React,{Button},request,upload) {
       progress?'后台运行中，可切换页面 · 已完成 '+finished+' / '+labels.length+' 步 '+running.filter(Boolean).map(n=>tools[n.tool].label).join('、'):'正在提交后台任务…':
       step==='preparing'&&!last.answer?(mode==='online'?'正在思考':'正在检查文件和任务步骤'):''
     const actions=step==='confirm'||step==='failed'||step==='retry'||step==='feedback'||step==='done'
-    const visibleMemories=memories.filter(m=>memFilter==='all'||m.category===memFilter)
-    const conflicting=conflictingIds(memories)
     return h(React.Fragment,null,
       h('header',{className:'chat-header'},h('strong',null,mode==='online'?'对话':last.prompt),
         !g.busy&&mode==='online'&&h(React.Fragment,null,
@@ -277,28 +303,7 @@ export function createGuide(React,{Button},request,upload) {
         h('summary',null,'已压缩 '+summaryCount/2+' 轮旧上下文'),
         h('p',null,summary),
         h('div',{className:'chat-actions'},button('清除摘要',clearSummary))),
-      memOpen&&h('section',{className:'chat-memory'},
-        h('div',{className:'memory-head'},
-          h('strong',null,'长期记忆'),
-          h('div',{className:'memory-head-actions'},
-            h('label',{className:'memory-toggle'},
-              h('input',{type:'checkbox',checked:extractOn,onChange:toggleExtract}),
-              '自动提炼'),
-            h('select',{value:memFilter,onChange:e=>setMemFilter(e.target.value),'aria-label':'按类别筛选记忆'},
-              h('option',{value:'all'},'全部'),
-              MEMORY_CATEGORIES.map(([v,label])=>h('option',{value:v,key:v},label))))),
-        visibleMemories.length?h('ul',{className:'memory-list'},
-          visibleMemories.map(m=>h('li',{key:m.id,className:conflicting.has(m.id)?'memory-conflict':undefined},
-            h('span',{className:'memory-tag'},(MEMORY_CATEGORIES.find(c=>c[0]===m.category)||[m.category,m.category])[1]),
-            h('span',{className:'memory-text'},m.content),
-            conflicting.has(m.id)&&h('span',{className:'memory-conflict-badge'},'冲突'),
-            h(Button,{type:'button',size:'sm',onClick:()=>removeMemory(m.id)},'删除')))):
-          h('p',{className:'trial-note'},memories.length?'这个类别下还没有记忆。':'还没有记忆。可添加用户偏好、项目约定、已做决定等，之后对话会自动带上。'),
-        h('div',{className:'memory-add'},
-          h('select',{value:memCategory,onChange:e=>setMemCategory(e.target.value)},
-            MEMORY_CATEGORIES.map(([v,label])=>h('option',{value:v,key:v},label))),
-          h('input',{value:memText,placeholder:(MEMORY_CATEGORIES.find(c=>c[0]===memCategory)||MEMORY_CATEGORIES[0])[2],onChange:e=>setMemText(e.target.value)}),
-          h(Button,{type:'button',size:'sm',variant:'filled',onClick:()=>{addMemory(memCategory,memText);setMemText('')}},'添加'))),
+      memOpen&&h(MemoryPanel,{guide:g}),
       h('div',{className:'chat-log',role:'log','aria-label':'对话记录',ref:log,
         onScroll:e=>{const el=e.currentTarget;follow.current=el.scrollHeight-el.clientHeight-el.scrollTop<64}},
         ...turns.map((turn,i)=>h('article',{className:'chat-turn',key:i},
@@ -322,5 +327,5 @@ export function createGuide(React,{Button},request,upload) {
                 step==='failed'&&button('重新执行',g.retry,true),
                 step==='retry'&&button('查询并继续',g.run,true))))))))
   }
-  return {useGuide,Guide}
+  return {useGuide,Guide,MemoryPanel}
 }

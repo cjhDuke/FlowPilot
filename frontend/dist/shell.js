@@ -44,7 +44,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
   }
   const {useModels,Selectors,Settings}=createModelSettings(React,glass,Choice,request)
   const RunActions=createRunActions(React,glass)
-  const {useGuide,Guide}=createGuide(React,glass,request,upload)
+  const {useGuide,Guide,MemoryPanel}=createGuide(React,glass,request,upload)
   const TrialDialog = createTrialDialog(React,glass,request)
   const Kanban=createKanban(React,glass,request,Choice)
   const GitTree=createGitTree(React,glass,request,Choice)
@@ -256,7 +256,9 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
                 btn(null,start,{className:'prepare-task chat-send',variant:'filled',icon:icon('up'),'aria-label':'发送消息',
                   title:'发送消息（Enter），Shift + Enter 换行',disabled:blocked||guide.step==='retry'||!task.trim()}):
                 btn('预览计划',start,{className:'prepare-task',variant:'filled',disabled:blocked||!file}))),
+          !chatting&&guide.memOpen&&h(MemoryPanel,{guide}),
           !chatting&&h('div',{className:'fp-examples',style:{justifyContent:'flex-end'}},
+            btn('记忆',()=>{guide.setMemOpen(!guide.memOpen);if(!guide.memOpen)guide.loadMemories()},{size:'md'}),
             btn('高级编辑',blank,{icon:icon('flow')}))),
         page===3&&h(React.Fragment,null,
           heading('对话历史',btn('新对话',()=>{newChat();setMode('online');go(0)},{icon:icon('new'),disabled:blocked})),
