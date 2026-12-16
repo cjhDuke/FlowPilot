@@ -23,7 +23,7 @@ def repo(tmp_path):
     _run_git(root, "config", "user.name", "FlowPilot Test")
     _run_git(root, "config", "user.email", "test@example.invalid")
     (root / "src").mkdir()
-    (root / "src" / "app.py").write_text("print('HEAD')\n", encoding="utf-8")
+    (root / "src" / "app.py").write_text("print('HEAD')\n", encoding="utf-8", newline="\n")
     (root / "data").mkdir()
     (root / "data" / "private.txt").write_text("private", encoding="utf-8")
     (root / "local-course-materials").mkdir()

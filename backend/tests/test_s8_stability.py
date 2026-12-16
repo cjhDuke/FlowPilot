@@ -49,7 +49,7 @@ def test_upgrade_from_s0_sample_and_backup_restore(tmp_path):
     h_resp = client.get("/api/workbench/maintenance/health", headers=headers)
     assert h_resp.status_code == 200
     h_data = h_resp.json()
-    assert h_data["product_version"] == "1.2.0"
+    assert h_data["product_version"] == (root_dir / "VERSION").read_text(encoding="utf-8").strip()
     assert h_data["api_version"] == "0.4"
     assert h_data["database"]["quick_check"] == "ok"
 
