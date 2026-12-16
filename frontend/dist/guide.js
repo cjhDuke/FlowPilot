@@ -99,6 +99,7 @@ export function createGuide(React,{Button},request,upload) {
           const result=await streamChat({...context,connection,key:chosen.key,projectId,summary:summaryRef.current||undefined,
             signal:abort.signal,onDelta})
           if(result.usage)turn.usage=result.usage
+          if(result.dropped)turn.dropped=result.dropped
           if(result.needs_context){
             onDelta('供应商已切换。要将此前最多 6 轮对话发送给 '+chosen.name+'（'+chosen.base_url+'）并继续吗？')
           }
@@ -234,7 +235,7 @@ export function createGuide(React,{Button},request,upload) {
         ...turns.map((turn,i)=>h('article',{className:'chat-turn',key:i},
           h('div',{className:'chat-user'},turn.file&&h('small',null,turn.file),turn.prompt),
           h('div',{className:'chat-assistant'},
-            h('div',{className:'chat-author'},logo,h('strong',null,'FlowPilot'),turn.model&&h('small',null,turn.model),turn.usage&&h('small',null,'≈ '+turn.usage.total_tokens+' tokens')),
+            h('div',{className:'chat-author'},logo,h('strong',null,'FlowPilot'),turn.model&&h('small',null,turn.model),turn.usage&&h('small',null,'≈ '+turn.usage.total_tokens+' tokens'),turn.dropped&&h('small',null,'已截断 '+turn.dropped+' 条历史')),
             turn.answer&&h('div',{className:'chat-text'+(turn===last&&step==='preparing'?' streaming':'')},turn.answer),
             turn.error&&(turn!==last||!notice)&&h('details',{className:'chat-error'},
               h('summary',null,'查看中断原因'),h('p',null,turn.error)),

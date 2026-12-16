@@ -114,6 +114,19 @@ SUMMARY_SYSTEM = ("你是 FlowPilot 的上下文压缩器。把用户与助手�
                   "只保留对后续对话有用的信息：用户的目标、已确认的决定、关键事实与数字、待办与约束、未解决的问题。"
                   "不得编造对话中没有的信息，不得回答对话里的问题，不要添加解释。只输出纯文本摘要。")
 
+CHAT_INPUT_BUDGET = 24_000
+
+
+def trim_history(system_tokens, user_tokens, history, budget=CHAT_INPUT_BUDGET):
+    """超出预算时从最早的 history 消息开始丢弃，返回 (kept_history, dropped)。"""
+    kept = list(history)
+    dropped = 0
+    while kept and system_tokens + user_tokens + sum(
+            providers.estimate_tokens(m["content"]) for m in kept) > budget:
+        kept.pop(0)
+        dropped += 1
+    return kept, dropped
+
 
 def summarize_history(session, previous, turns):
     dialogue = "\n\n".join(
@@ -145,6 +158,9 @@ async def chat(session, task, history, files, summary=None):
         task = json.dumps({"task": task, "files": files, "tools": TOOLS}, ensure_ascii=False)
     else:
         instructions += "\n当前未添加文件。需要处理文档时请用户附加 TXT、PDF、MD、Markdown、DOCX 或 PPTX。不要输出工作流。"
+    system_tokens = providers.estimate_tokens(instructions)
+    user_tokens = providers.estimate_tokens(task)
+    history, dropped = trim_history(system_tokens, user_tokens, history)
     messages = [{"role": "system", "content": instructions}, *history, {"role": "user", "content": task}]
     prompt_tokens = sum(providers.estimate_tokens(m["content"]) for m in messages)
     pending, draft, answered, produced = "", None, False, ""
@@ -174,7 +190,8 @@ async def chat(session, task, history, files, summary=None):
         completion_tokens = providers.estimate_tokens("".join(draft))
         yield {"type": "done", "status": "draft", "workflow": reply.workflow.model_dump(),
                "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
-                         "total_tokens": prompt_tokens + completion_tokens}}
+                         "total_tokens": prompt_tokens + completion_tokens},
+               "dropped": dropped}
     else:
         if pending:
             produced += pending
@@ -184,4 +201,5 @@ async def chat(session, task, history, files, summary=None):
         completion_tokens = providers.estimate_tokens(produced)
         yield {"type": "done", "status": "reply",
                "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
-                         "total_tokens": prompt_tokens + completion_tokens}}
+                         "total_tokens": prompt_tokens + completion_tokens},
+               "dropped": dropped}

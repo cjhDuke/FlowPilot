@@ -317,3 +317,24 @@ def test_chat_done_event_includes_estimated_usage(service, monkeypatch):
     assert done["usage"]["prompt_tokens"] > 0
     assert done["usage"]["completion_tokens"] > 0
     assert done["usage"]["total_tokens"] == done["usage"]["prompt_tokens"] + done["usage"]["completion_tokens"]
+    assert done["dropped"] == 0
+
+
+def test_trim_history_drops_oldest_when_over_budget():
+    from planner import trim_history
+    history = [
+        {"role": "user", "content": "甲" * 10},
+        {"role": "assistant", "content": "乙" * 10},
+        {"role": "user", "content": "丙" * 10},
+    ]
+    kept, dropped = trim_history(0, 0, history, budget=25)
+    assert dropped == 1
+    assert [m["content"] for m in kept] == ["乙" * 10, "丙" * 10]
+
+
+def test_trim_history_keeps_all_within_budget():
+    from planner import trim_history
+    history = [{"role": "user", "content": "你好"}]
+    kept, dropped = trim_history(0, 0, history, budget=100)
+    assert dropped == 0
+    assert kept == history
