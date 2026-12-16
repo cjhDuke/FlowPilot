@@ -135,6 +135,9 @@
 .memory-list::-webkit-scrollbar{width:6px}
 .memory-list::-webkit-scrollbar-thumb{background:#c2cfe3;border-radius:3px}
 .memory-list li{display:flex;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid #ffffff80}
+.memory-list li.memory-conflict{border-left:3px solid #e05555;padding-left:8px;background:#fdecec;border-radius:6px}
+.memory-list li.memory-conflict .memory-text{color:#b02a2a}
+.memory-conflict-badge{flex:none;font-size:12px;font-weight:600;color:#c0392b;background:#ffe3e3;padding:2px 8px;border-radius:999px}
 .memory-tag{flex:none;font-size:12px;padding:2px 8px;border-radius:999px;background:#e9eef7;color:#374d6b}
 .memory-text{flex:1;word-break:break-all}
 .memory-add{display:flex;gap:8px;margin-top:10px;align-items:center}

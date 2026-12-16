@@ -3,6 +3,7 @@ import {createGuidedTask} from './guided-task.js'
 import {connectionFor} from './model-profiles.js'
 import {streamChat,summarizeHistory} from './chat-stream.js'
 import {useNotice} from './notice.js'
+import {conflictingIds} from './memory-conflicts.js'
 
 export const modes=[
   {value:'online',label:'对话'},
@@ -256,6 +257,7 @@ export function createGuide(React,{Button},request,upload) {
       step==='preparing'&&!last.answer?(mode==='online'?'正在思考':'正在检查文件和任务步骤'):''
     const actions=step==='confirm'||step==='failed'||step==='retry'||step==='feedback'||step==='done'
     const visibleMemories=memories.filter(m=>memFilter==='all'||m.category===memFilter)
+    const conflicting=conflictingIds(memories)
     return h(React.Fragment,null,
       h('header',{className:'chat-header'},h('strong',null,mode==='online'?'对话':last.prompt),
         !g.busy&&mode==='online'&&h(React.Fragment,null,
@@ -272,9 +274,10 @@ export function createGuide(React,{Button},request,upload) {
             h('option',{value:'all'},'全部'),
             MEMORY_CATEGORIES.map(([v,label])=>h('option',{value:v,key:v},label)))),
         visibleMemories.length?h('ul',{className:'memory-list'},
-          visibleMemories.map(m=>h('li',{key:m.id},
+          visibleMemories.map(m=>h('li',{key:m.id,className:conflicting.has(m.id)?'memory-conflict':undefined},
             h('span',{className:'memory-tag'},(MEMORY_CATEGORIES.find(c=>c[0]===m.category)||[m.category,m.category])[1]),
             h('span',{className:'memory-text'},m.content),
+            conflicting.has(m.id)&&h('span',{className:'memory-conflict-badge'},'冲突'),
             h(Button,{type:'button',size:'sm',onClick:()=>removeMemory(m.id)},'删除')))):
           h('p',{className:'trial-note'},memories.length?'这个类别下还没有记忆。':'还没有记忆。可添加用户偏好、项目约定、已做决定等，之后对话会自动带上。'),
         h('div',{className:'memory-add'},
