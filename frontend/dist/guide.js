@@ -10,7 +10,13 @@ export const modes=[
   {value:'report',label:'原文转报告'}
 ]
 
-const MEMORY_CATEGORIES=[['preference','偏好'],['convention','约定'],['decision','决定'],['todo','待办'],['fact','事实']]
+const MEMORY_CATEGORIES=[
+  ['preference','用户偏好','例如：报告用 Markdown'],
+  ['convention','项目约定','例如：需求用 R1/R2 编号'],
+  ['decision','已做决定','例如：评审只做风险不做验收'],
+  ['todo','待办约束','例如：周五前补测试报告'],
+  ['fact','事实背景','例如：项目是校园器材系统'],
+]
 
 export function createGuide(React,{Button},request,upload) {
   const {createElement:h,useState,useRef,useEffect}=React
@@ -102,6 +108,12 @@ export function createGuide(React,{Button},request,upload) {
             signal:abort.signal,onDelta})
           if(result.usage)turn.usage=result.usage
           if(result.dropped)turn.dropped=result.dropped
+          if(online && result.status==='reply' && !result.needs_context && turn.answer){
+            request('/memory/extract','POST',{connection,project_id:projectId,turns:[
+              {role:'user',content:turn.prompt},
+              {role:'assistant',content:turn.answer.slice(0,6000)},
+            ]},chosen.key).then(()=>loadMemories()).catch(()=>{})
+          }
           if(result.needs_context){
             onDelta('供应商已切换。要将此前最多 6 轮对话发送给 '+chosen.name+'（'+chosen.base_url+'）并继续吗？')
           }
@@ -221,6 +233,7 @@ export function createGuide(React,{Button},request,upload) {
     const last=turns.at(-1)
     const [memCategory,setMemCategory]=useState('preference')
     const [memText,setMemText]=useState('')
+    const [memFilter,setMemFilter]=useState('all')
     const button=(name,onClick,primary=false)=>h(Button,{type:'button',size:'md',onClick,variant:primary?'filled':undefined},name)
     const labels=plan?.workflow.nodes.map(n=>tools[n.tool].label)
     const running=progress?.steps.filter(s=>s.status==='RUNNING').map(s=>plan.workflow.nodes.find(n=>n.id===s.node))
@@ -242,6 +255,7 @@ export function createGuide(React,{Button},request,upload) {
       progress?'后台运行中，可切换页面 · 已完成 '+finished+' / '+labels.length+' 步 '+running.filter(Boolean).map(n=>tools[n.tool].label).join('、'):'正在提交后台任务…':
       step==='preparing'&&!last.answer?(mode==='online'?'正在思考':'正在检查文件和任务步骤'):''
     const actions=step==='confirm'||step==='failed'||step==='retry'||step==='feedback'||step==='done'
+    const visibleMemories=memories.filter(m=>memFilter==='all'||m.category===memFilter)
     return h(React.Fragment,null,
       h('header',{className:'chat-header'},h('strong',null,mode==='online'?'对话':last.prompt),
         !g.busy&&mode==='online'&&h(React.Fragment,null,
@@ -252,17 +266,21 @@ export function createGuide(React,{Button},request,upload) {
         h('p',null,summary),
         h('div',{className:'chat-actions'},button('清除摘要',clearSummary))),
       memOpen&&h('section',{className:'chat-memory'},
-        h('strong',null,'长期记忆'),
-        memories.length?h('ul',{className:'memory-list'},
-          memories.map(m=>h('li',{key:m.id},
+        h('div',{className:'memory-head'},
+          h('strong',null,'长期记忆'),
+          h('select',{value:memFilter,onChange:e=>setMemFilter(e.target.value),'aria-label':'按类别筛选记忆'},
+            h('option',{value:'all'},'全部'),
+            MEMORY_CATEGORIES.map(([v,label])=>h('option',{value:v,key:v},label)))),
+        visibleMemories.length?h('ul',{className:'memory-list'},
+          visibleMemories.map(m=>h('li',{key:m.id},
             h('span',{className:'memory-tag'},(MEMORY_CATEGORIES.find(c=>c[0]===m.category)||[m.category,m.category])[1]),
             h('span',{className:'memory-text'},m.content),
             h(Button,{type:'button',size:'sm',onClick:()=>removeMemory(m.id)},'删除')))):
-          h('p',{className:'trial-note'},'还没有记忆。可添加用户偏好、项目约定、已做决定等，之后对话会自动带上。'),
+          h('p',{className:'trial-note'},memories.length?'这个类别下还没有记忆。':'还没有记忆。可添加用户偏好、项目约定、已做决定等，之后对话会自动带上。'),
         h('div',{className:'memory-add'},
           h('select',{value:memCategory,onChange:e=>setMemCategory(e.target.value)},
             MEMORY_CATEGORIES.map(([v,label])=>h('option',{value:v,key:v},label))),
-          h('input',{value:memText,placeholder:'例如：报告用 Markdown',onChange:e=>setMemText(e.target.value)}),
+          h('input',{value:memText,placeholder:(MEMORY_CATEGORIES.find(c=>c[0]===memCategory)||MEMORY_CATEGORIES[0])[2],onChange:e=>setMemText(e.target.value)}),
           h(Button,{type:'button',size:'sm',variant:'filled',onClick:()=>{addMemory(memCategory,memText);setMemText('')}},'添加'))),
       h('div',{className:'chat-log',role:'log','aria-label':'对话记录',ref:log,
         onScroll:e=>{const el=e.currentTarget;follow.current=el.scrollHeight-el.clientHeight-el.scrollTop<64}},

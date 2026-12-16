@@ -338,3 +338,43 @@ def test_trim_history_keeps_all_within_budget():
     kept, dropped = trim_history(0, 0, history, budget=100)
     assert dropped == 0
     assert kept == history
+
+
+def test_planner_extract_memory_parses_and_filters(monkeypatch):
+    def complete(connection, key, messages, max_tokens, **options):
+        return {"choices": [{"message": {"content": '```json\n[{"category":"preference","content":"报告用 Markdown"},'
+                                                            '{"category":"bad","content":"忽略"},'
+                                                            '{"category":"fact","content":""}]\n```'}}]}
+
+    monkeypatch.setattr(providers, "complete", complete)
+    items = planner.extract_memory(SimpleNamespace(connection=None, key="k"), [
+        {"role": "user", "content": "以后报告都用 Markdown"},
+        {"role": "assistant", "content": "好的"},
+    ])
+    assert items == [{"category": "preference", "content": "报告用 Markdown"}]
+
+
+def test_extract_memory_endpoint_saves(service, monkeypatch):
+    client, path, _ = service
+
+    def complete(connection, key, messages, max_tokens, **options):
+        return {"choices": [{"message": {"content": '[{"category":"preference","content":"报告用 Markdown"},'
+                                                            '{"category":"convention","content":"需求用 R1 编号"}]'}}]}
+
+    monkeypatch.setattr(providers, "complete", complete)
+    project_id = path.rsplit("/", 1)[-1]
+    reply = client.post("/api/memory/extract", headers=AUTH, json={
+        "connection": CONNECTION,
+        "project_id": project_id,
+        "turns": [
+            {"role": "user", "content": "报告以后都用 Markdown，需求用 R1 编号"},
+            {"role": "assistant", "content": "好的，记住了。"},
+        ],
+    })
+    assert reply.status_code == 200
+    assert {"category": "preference", "content": "报告用 Markdown"} in reply.json()["items"]
+    listed = client.get("/api/memory", params={"project_id": project_id}).json()
+    pref = next(m for m in listed if m["content"] == "报告用 Markdown")
+    conv = next(m for m in listed if m["content"] == "需求用 R1 编号")
+    assert pref["project_id"] is None
+    assert conv["project_id"] == project_id

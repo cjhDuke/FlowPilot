@@ -146,6 +146,47 @@ def summarize_history(session, previous, turns):
     return text[:4000]
 
 
+MEMORY_EXTRACT_SYSTEM = (
+    "你是 FlowPilot 的记忆提炼器。从用户与助手的对话中提炼值得长期记住的稳定信息。"
+    "只输出一个 JSON 数组，每个元素形如 {\"category\": \"...\", \"content\": \"...\"}。"
+    "category 只能是 preference（用户偏好）、convention（项目约定）、decision（已做决定）、"
+    "todo（待办约束）、fact（事实背景）。content 用一句中文说清楚。"
+    "不要编造、不要记录一次性闲聊、密钥或文档正文。没有值得记的就输出 []。"
+)
+MEMORY_CATEGORIES = ("preference", "convention", "decision", "todo", "fact")
+
+
+def extract_memory(session, turns):
+    dialogue = "\n\n".join(
+        f"{'用户' if item['role'] == 'user' else '助手'}：{item['content']}" for item in turns
+    )
+    messages = [
+        {"role": "system", "content": MEMORY_EXTRACT_SYSTEM},
+        {"role": "user", "content": dialogue},
+    ]
+    result = providers.complete(session.connection, session.key, messages, 600)
+    text = result["choices"][0]["message"]["content"].strip()
+    if text.startswith("```"):
+        text = text.strip("`").strip()
+        if text.lower().startswith("json"):
+            text = text[4:].strip()
+    try:
+        items = json.loads(text)
+    except json.JSONDecodeError:
+        items = []
+    if not isinstance(items, list):
+        return []
+    cleaned = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        category = str(item.get("category", "")).strip()
+        content = str(item.get("content", "")).strip()
+        if category in MEMORY_CATEGORIES and content:
+            cleaned.append({"category": category, "content": content[:1000]})
+    return cleaned
+
+
 async def chat(session, task, history, files, summary=None, memory=None):
     instructions = CHAT
     if summary:

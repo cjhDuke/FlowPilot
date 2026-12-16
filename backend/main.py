@@ -114,6 +114,12 @@ class SummaryRequest(Contract):
     turns: list[ChatMessage] = Field(min_length=1, max_length=24)
 
 
+class ExtractMemoryRequest(Contract):
+    connection: providers.Connection
+    project_id: str | None = None
+    turns: list[ChatMessage] = Field(min_length=1, max_length=24)
+
+
 class ProviderRequest(Contract):
     connection: providers.Connection
 
@@ -614,6 +620,24 @@ def create_app(database):
         except (httpx.HTTPError, providers.ProviderError) as error:
             raise HTTPException(502, provider_error(error)) from None
         return {"summary": summary}
+
+    @app.post("/api/memory/extract")
+    def extract_memory(body: ExtractMemoryRequest, request: Request):
+        session = model_session(request, body.connection)
+        turns = [item.model_dump() for item in body.turns]
+        try:
+            items = planner.extract_memory(session, turns)
+        except (httpx.HTTPError, providers.ProviderError) as error:
+            raise HTTPException(502, provider_error(error)) from None
+        with connect() as conn:
+            for item in items:
+                memory.upsert(conn, memory.MemoryItem(
+                    project_id=None if item["category"] == "preference" else body.project_id,
+                    category=item["category"],
+                    content=item["content"],
+                    source="auto",
+                ))
+        return {"items": items}
 
     @app.post("/api/projects/{key}/plan", response_model=planner.Draft | planner.Feedback)
     def plan(key: str, body: PlanRequest, request: Request):
