@@ -23,6 +23,7 @@ import planner
 import providers
 import key_store
 import conversations
+import memory
 import workbench
 import git_tree
 import git_agent
@@ -272,6 +273,7 @@ def create_app(database):
         conn.executescript(SCHEMA)
         key_store.init(conn)
         conversations.init(conn)
+        memory.init(conn)
         kanban.init(conn)
         git_tree.init(conn)
         github_pr.init(conn)
@@ -293,6 +295,7 @@ def create_app(database):
     app.state.connect = connect
     app.state.run_workers = ThreadPoolExecutor(max_workers=MAX_WORKERS)
     conversations.register(app, connect)
+    memory.register(app, connect)
     kanban.register(app, connect)
     git_tree.register(app, connect)
     github_pr.register(app, connect)
@@ -576,6 +579,8 @@ def create_app(database):
         session = model_session(request, body.connection)
         assets = files(body.project_id) if body.project_id is not None else []
         history = [item.model_dump() for item in body.history]
+        with connect() as conn:
+            memory_texts = memory.retrieve(conn, body.project_id, body.task)
 
         async def events():
             try:
@@ -587,7 +592,7 @@ def create_app(database):
                 if body.local_only:
                     yield json.dumps({"type": "done", "status": "reply", "needs_context": True}) + "\n"
                     return
-                async for event in planner.chat(session, body.task, history, assets, body.summary):
+                async for event in planner.chat(session, body.task, history, assets, body.summary, memory_texts):
                     yield json.dumps(event, ensure_ascii=False) + "\n"
                 return
             except (httpx.HTTPError, providers.ProviderError) as error:
