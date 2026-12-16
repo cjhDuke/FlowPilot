@@ -109,7 +109,7 @@ export function createGuide(React,{Button},request,upload) {
             signal:abort.signal,onDelta})
           if(result.usage)turn.usage=result.usage
           if(result.dropped)turn.dropped=result.dropped
-          if(online && result.status==='reply' && !result.needs_context && turn.answer){
+          if(online && extractOn && result.status==='reply' && !result.needs_context && turn.answer){
             request('/memory/extract','POST',{connection,project_id:projectId,turns:[
               {role:'user',content:turn.prompt},
               {role:'assistant',content:turn.answer.slice(0,6000)},
@@ -210,6 +210,16 @@ export function createGuide(React,{Button},request,upload) {
     }
     const [memories,setMemories]=useState([])
     const [memOpen,setMemOpen]=useState(false)
+    const [extractOn,setExtractOn]=useState(()=>{
+      try{return localStorage.getItem('flowpilot.memory.extract')!=='off'}catch{return true}
+    })
+    function toggleExtract(){
+      setExtractOn(v=>{
+        const next=!v
+        try{localStorage.setItem('flowpilot.memory.extract',next?'on':'off')}catch{}
+        return next
+      })
+    }
     function loadMemories(){
       const q=file?.projectId?'?project_id='+encodeURIComponent(file.projectId):''
       request('/memory'+q).then(setMemories).catch(()=>{})
@@ -224,12 +234,12 @@ export function createGuide(React,{Button},request,upload) {
     }
     return {step,turns,plan,share:()=>prepare(selected.current,true),retry,notice:outcome||notice,progress,prepare,run,enter,close,reset,restore,saveError,flush:()=>writes.current,profile:selected.current,
       summary:summaryView,summaryCount:summaryCountView,clearSummary,
-      memories,memOpen,setMemOpen,loadMemories,addMemory,removeMemory,
+      memories,memOpen,setMemOpen,loadMemories,addMemory,removeMemory,extractOn,toggleExtract,
       busy:step==='preparing'||step==='running',stop:()=>controller.current?.abort()}
   }
 
   function Guide({guide:g,tools,mode,logo,newChat}){
-    const {step,turns,plan,profile,notice,progress,summary,summaryCount,clearSummary,memories,memOpen,setMemOpen,loadMemories,addMemory,removeMemory}=g
+    const {step,turns,plan,profile,notice,progress,summary,summaryCount,clearSummary,memories,memOpen,setMemOpen,loadMemories,addMemory,removeMemory,extractOn,toggleExtract}=g
     const log=useRef(null),follow=useRef(true)
     const last=turns.at(-1)
     const [memCategory,setMemCategory]=useState('preference')
@@ -270,9 +280,13 @@ export function createGuide(React,{Button},request,upload) {
       memOpen&&h('section',{className:'chat-memory'},
         h('div',{className:'memory-head'},
           h('strong',null,'长期记忆'),
-          h('select',{value:memFilter,onChange:e=>setMemFilter(e.target.value),'aria-label':'按类别筛选记忆'},
-            h('option',{value:'all'},'全部'),
-            MEMORY_CATEGORIES.map(([v,label])=>h('option',{value:v,key:v},label)))),
+          h('div',{className:'memory-head-actions'},
+            h('label',{className:'memory-toggle'},
+              h('input',{type:'checkbox',checked:extractOn,onChange:toggleExtract}),
+              '自动提炼'),
+            h('select',{value:memFilter,onChange:e=>setMemFilter(e.target.value),'aria-label':'按类别筛选记忆'},
+              h('option',{value:'all'},'全部'),
+              MEMORY_CATEGORIES.map(([v,label])=>h('option',{value:v,key:v},label))))),
         visibleMemories.length?h('ul',{className:'memory-list'},
           visibleMemories.map(m=>h('li',{key:m.id,className:conflicting.has(m.id)?'memory-conflict':undefined},
             h('span',{className:'memory-tag'},(MEMORY_CATEGORIES.find(c=>c[0]===m.category)||[m.category,m.category])[1]),

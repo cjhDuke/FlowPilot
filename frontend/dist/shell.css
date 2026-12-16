@@ -130,6 +130,9 @@
 .chat-memory>strong{display:block;font-size:14px;color:#374d6b;margin-bottom:8px}
 .memory-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
 .memory-head>strong{font-size:14px;color:#374d6b}
+.memory-head-actions{display:flex;align-items:center;gap:12px}
+.memory-toggle{display:flex;align-items:center;gap:5px;font-size:13px;color:#374d6b;cursor:pointer;user-select:none}
+.memory-toggle input{accent-color:var(--send);width:14px;height:14px;margin:0}
 .memory-head select{flex:0 0 auto;max-width:130px;font-size:13px;padding:4px 8px;border-radius:8px;border:1px solid #d7deea;background:#fff}
 .memory-list{list-style:none;margin:0;padding:0 4px 0 0;max-height:200px;overflow-y:auto;scrollbar-width:thin}
 .memory-list::-webkit-scrollbar{width:6px}
