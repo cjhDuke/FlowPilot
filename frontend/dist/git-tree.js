@@ -29,6 +29,7 @@ const AGENT_STATUS = {
   resolved: '已解决',
 }
 const RECENT_KEY = 'flowpilot.git.repos'
+const LAST_REPO_KEY = 'flowpilot.git.lastRepo'
 const FOLD_KEY = 'flowpilot.git.foldMerged'
 const COLLAPSE_KEY = 'flowpilot.git.collapseCommits'
 const FOCUS_PREFIX = 'flowpilot.git.focus:'
@@ -36,6 +37,9 @@ const INTEGRATION_PREFIX = 'flowpilot.git.integration:'
 const AGENT_PREFIX = 'flowpilot.git.agentAssist:'
 const AGENT_SESSION_PREFIX = 'flowpilot.git.agentSession:'
 const FOCUS_LIMIT = 64
+const TOPOLOGY_CACHE_LIMIT = 24
+const TOPOLOGY_CACHE_TTL = 30_000
+const TOPOLOGY_CACHE = new Map()
 const LANE_WIDTH = 18
 const ROW_HEIGHT = 46
 const SYNC_DIRECTION_ITEMS = [
@@ -59,6 +63,11 @@ export function agentWorktreeLabel(worktree) {
 export function defaultSyncBranch(localBranches = [], fallback = '') {
   return localBranches.includes('main')
     ? 'main' : (fallback || localBranches[0] || '')
+}
+
+export function preferredRepoPath(stored = '', recent = []) {
+  return typeof stored === 'string' && stored.trim()
+    ? stored.trim() : (Array.isArray(recent) ? recent[0] || '' : '')
 }
 
 export function switchableBranches(worktree, worktrees = [], branches = []) {
@@ -145,6 +154,25 @@ function rememberRecent(path) {
     // Local storage is optional; the path stays usable for this session.
   }
   return next
+}
+
+function readLastRepo() {
+  let stored = ''
+  try {
+    stored = localStorage.getItem(LAST_REPO_KEY) || ''
+  } catch {
+    // Fall back to recent history when storage is unavailable.
+  }
+  return preferredRepoPath(stored, readRecent())
+}
+
+function rememberLastRepo(path) {
+  try {
+    if (path) localStorage.setItem(LAST_REPO_KEY, path)
+    else localStorage.removeItem(LAST_REPO_KEY)
+  } catch {
+    // The current session still keeps the selected path.
+  }
 }
 
 export function removeRecentPath(recent, path) {
@@ -276,6 +304,27 @@ function writeIntegration(key, value) {
     else localStorage.removeItem(INTEGRATION_PREFIX + key)
   } catch {
     // The selected integration still works for this session.
+  }
+}
+
+function topologyCacheKey(path, integration, focus, scope) {
+  return [
+    path || '',
+    integration || '',
+    scope || 'all',
+    ...[...(focus || [])].map(String).sort(),
+  ].join('\u0001')
+}
+
+function readTopologyCache(key) {
+  return TOPOLOGY_CACHE.get(key) || null
+}
+
+function rememberTopologyCache(key, data, at = Date.now()) {
+  if (!key || !data) return
+  TOPOLOGY_CACHE.set(key, {data, at})
+  while (TOPOLOGY_CACHE.size > TOPOLOGY_CACHE_LIMIT) {
+    TOPOLOGY_CACHE.delete(TOPOLOGY_CACHE.keys().next().value)
   }
 }
 
@@ -3883,16 +3932,22 @@ export function createGitTree(React, glass, request, Choice) {
 
   return function GitTree({models}) {
     const [mode, setMode] = useState('topology')
-    const [path, setPath] = useState('')
-    const [integration, setIntegration] = useState(() => readIntegration('__current__'))
+    const [path, setPath] = useState(readLastRepo)
+    const [integration, setIntegration] = useState(
+      () => readIntegration(path || '__current__'))
     const [focusState, setFocusState] = useState(() =>
-      readFocus('__current__') || {mode: 'solo', branches: []})
+      readFocus(path || '__current__') || {mode: 'solo', branches: []})
     const [scope, setScope] = useState('all')
     const [chooser, setChooser] = useState(false)
     const [customPath, setCustomPath] = useState(false)
-    const [draft, setDraft] = useState('')
+    const [draft, setDraft] = useState(path)
     const [recent, setRecent] = useState(readRecent)
-    const [topo, setTopo] = useState(null)
+    const [topo, setTopo] = useState(() => {
+      const key = topologyCacheKey(
+        path, integration, focusState?.branches || [], scope,
+      )
+      return readTopologyCache(key)?.data || null
+    })
     const [busy, setBusy] = useState(false)
     const [error, setError] = useState('')
     const [refresh, setRefresh] = useState(0)
@@ -3906,7 +3961,7 @@ export function createGitTree(React, glass, request, Choice) {
     const [githubInitialNumber, setGithubInitialNumber] = useState(0)
     const [githubRevision, setGithubRevision] = useState(0)
     const [upstreamUpdate, setUpstreamUpdate] = useState(null)
-    const dataKey = useRef('')
+    const dataKey = useRef([path, integration].join('|'))
     const upstreamNotified = useRef('')
     const upstreamFetchAttempted = useRef('')
 
@@ -3948,28 +4003,61 @@ export function createGitTree(React, glass, request, Choice) {
       const focus = focusState?.branches || []
       const focusMode = focusState?.mode || 'solo'
       const identity = [path, integration].join('|')
-      setBusy(true)
+      const cacheKey = topologyCacheKey(path, integration, focus, scope)
+      const cached = readTopologyCache(cacheKey)
+      const hasCached = !!cached?.data
       setError('')
+      if (cached?.data) setTopo(cached.data)
       if (dataKey.current !== identity) {
         dataKey.current = identity
-        setTopo(null)
         setSelectedCommit('')
+        if (!cached?.data) setTopo(null)
       }
-      request('/git/topology' + withRepo(path, {
-        integration, branches: focus, scope,
-      })).then(graph => {
-        if (!live) return
-        setTopo(graph)
+      if (cached?.data && refresh === 0
+          && Date.now() - cached.at < TOPOLOGY_CACHE_TTL) {
         setChooser(false)
-        const next = reconcileFocus(focusState, graph)
+        setBusy(false)
+        const next = reconcileFocus(focusState, cached.data)
         if (next !== focusState
             && (next.mode !== focusMode
               || next.branches.join('\u0001') !== focus.join('\u0001'))) {
           setFocusState(next)
           writeFocus(path || '__current__', next)
         }
+        return undefined
+      }
+      setBusy(true)
+      request('/git/topology' + withRepo(path, {
+        integration, branches: focus, scope,
+      })).then(graph => {
+        if (!live) return
+        setTopo(graph)
+        rememberTopologyCache(cacheKey, graph)
+        setChooser(false)
+        const next = reconcileFocus(focusState, graph)
+        if (next !== focusState
+            && (next.mode !== focusMode
+              || next.branches.join('\u0001') !== focus.join('\u0001'))) {
+          rememberTopologyCache(
+            topologyCacheKey(path, integration, next.branches || [], scope),
+            graph, 0,
+          )
+          setFocusState(next)
+          writeFocus(path || '__current__', next)
+        }
       }).catch(problem => {
-        if (live) setError(String(problem))
+        if (!live) return
+        if (hasCached) {
+          setNotice(`Git 拓扑刷新失败，继续显示上次缓存：${problemText(problem)}`)
+          return
+        }
+        if (integration && problemText(problem).includes('找不到这个集成分支')) {
+          setIntegration('')
+          writeIntegration(path || '__current__', '')
+          setNotice('保存的集成分支已不存在，已自动回退到默认集成。')
+          return
+        }
+        setError(String(problem))
       }).finally(() => {
         if (live) setBusy(false)
       })
@@ -4035,6 +4123,7 @@ export function createGitTree(React, glass, request, Choice) {
       setFocusState(readFocus(key) || {mode: 'solo', branches: []})
       setScope('all')
       setPath(next)
+      rememberLastRepo(next)
       setRecent(rememberRecent(next))
     }
 

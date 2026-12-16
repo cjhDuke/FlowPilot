@@ -7,6 +7,7 @@ import {
   branchSyncItems,
   defaultSyncBranch,
   ignoreCandidateFiles,
+  preferredRepoPath,
   removeRecentPath,
   switchableBranches,
   upstreamFetchKey,
@@ -39,6 +40,12 @@ test('agent task worktree labels stay textual for API objects', () => {
 test('sync defaults to main when the local main branch exists', () => {
   assert.equal(defaultSyncBranch(['feat/a', 'main'], 'feat/a'), 'main')
   assert.equal(defaultSyncBranch(['feat/a'], 'feat/a'), 'feat/a')
+})
+
+test('last selected repository wins and recent history is the fallback', () => {
+  assert.equal(preferredRepoPath('D:/repo/current', ['D:/repo/old']), 'D:/repo/current')
+  assert.equal(preferredRepoPath('', ['D:/repo/old', 'D:/repo/older']), 'D:/repo/old')
+  assert.equal(preferredRepoPath('   ', []), '')
 })
 
 test('worktree branch switching excludes branches checked out elsewhere', () => {
@@ -109,4 +116,15 @@ test('git tree exposes worktree branch switching and commit-time gitignore editi
   assert.match(tree, /\/git\/gitignore\/files/)
   assert.match(tree, /\/git\/gitignore/)
   assert.match(tree, /saveGitignore/)
+})
+
+test('collaboration views retain their last repository and cached content', () => {
+  const tree = readFileSync(new URL('./dist/git-tree.js', import.meta.url), 'utf8')
+  const kanban = readFileSync(new URL('./dist/kanban.js', import.meta.url), 'utf8')
+  assert.match(tree, /LAST_REPO_KEY/)
+  assert.match(tree, /TOPOLOGY_CACHE/)
+  assert.match(tree, /rememberTopologyCache/)
+  assert.match(kanban, /KANBAN_REPO_KEY/)
+  assert.match(kanban, /KANBAN_CARDS_CACHE/)
+  assert.match(kanban, /rememberKanbanCards/)
 })

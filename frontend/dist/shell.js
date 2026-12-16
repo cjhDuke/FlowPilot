@@ -7,8 +7,8 @@ import {paintSky} from './sky.js'
 import {createTrialDialog} from './trial-dialog.js'
 import {documentError,documentHint,documentTypes} from './documents.js'
 import {useNotice} from './notice.js'
-import {createKanban} from './kanban.js'
-import {createGitTree} from './git-tree.js?v=glisse7'
+import {createKanban} from './kanban.js?v=glisse9'
+import {createGitTree} from './git-tree.js?v=glisse9'
 import {createCollaboration} from './collaboration.js'
 
 const paths = {
