@@ -191,6 +191,10 @@ def _assess_handler(node, inputs, read_file, api_key):
     return assess(node.tool, inputs[0], node.params["mode"], api_key, TOOLS[node.tool]["owner"])
 
 
+def _assess_local_handler(node, inputs, read_file, api_key):
+    return assess(node.tool, inputs[0], "本地", api_key, TOOLS[node.tool]["owner"])
+
+
 def _review_handler(node, inputs, read_file, api_key):
     return review(inputs)
 
@@ -223,6 +227,13 @@ HANDLERS = {
 }
 
 
+LOCAL_FALLBACK = {
+    "extract": _identify_handler,
+    "risk": _assess_local_handler,
+    "acceptance": _assess_local_handler,
+}
+
+
 def evaluate(node, inputs, read_file, api_key):
     # Keep large local conversions separate from model requests and branching analyses.
     local_text = node.tool in {"read", "section", "join", "report"}
@@ -233,9 +244,21 @@ def evaluate(node, inputs, read_file, api_key):
     handler = HANDLERS.get(node.tool)
     if handler is None:
         raise ValueError(f"没有可执行实现：{node.tool}")
-    result = handler(node, inputs, read_file, api_key)
+    degraded = False
+    if uses_model(node):
+        # 外部模型调用失败（网络、额度、格式等）时，回退到本地规则兜底。
+        try:
+            result = handler(node, inputs, read_file, api_key)
+        except Exception:
+            fallback = LOCAL_FALLBACK.get(node.tool)
+            if fallback is None:
+                raise
+            result = fallback(node, inputs, read_file, api_key)
+            degraded = True
+    else:
+        result = handler(node, inputs, read_file, api_key)
     # Leave room for the Markdown title when the source is exactly at the upload limit.
     limit = DOCUMENT_LIMIT + 4096 if local_text else ANALYSIS_LIMIT
     if len(result) > limit:
         raise ValueError(f"单节点文本超过 {limit} 字符上限，请拆分文档。")
-    return result
+    return result, degraded

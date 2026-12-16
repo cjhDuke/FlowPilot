@@ -197,13 +197,14 @@ def run_lease(database, run_id):
 def evaluate_step(node, inputs, read_file, api_key):
     start = perf_counter()
     try:
-        output = evaluate(node, inputs, read_file, api_key)
+        output, degraded = evaluate(node, inputs, read_file, api_key)
     except (httpx.HTTPError, providers.ProviderError) as error:
         status, output, message = "FAILED", None, provider_error(error)
     except Exception as error:
         status, output, message = "FAILED", None, f"{type(error).__name__}: {error}"
     else:
-        status, message = "SUCCESS", None
+        status = "SUCCESS"
+        message = "本地降级：模型调用失败，已回退本地规则。" if degraded else None
     return status, output, message, (perf_counter() - start) * 1000
 
 
