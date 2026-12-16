@@ -71,6 +71,17 @@ function withRepo(repo, params = {}) {
   return text ? `?${text}` : ''
 }
 
+export function forkBranchOptions({
+  defaultBranch = '', mainBranch = '', selected = '',
+  localBranches = [], upstreamBranches = [], originBranches = [],
+  remoteBranches = [],
+}) {
+  return [...new Set([
+    defaultBranch, mainBranch, selected,
+    ...localBranches, ...upstreamBranches, ...originBranches, ...remoteBranches,
+  ].filter(Boolean))]
+}
+
 export function createGitHubPR(React, glass, request, Choice) {
   const {createElement: h, useEffect, useState} = React
   const {Button, Input, Modal, SegmentedControl} = glass
@@ -148,6 +159,8 @@ export function createGitHubPR(React, glass, request, Choice) {
     const [forkBusy, setForkBusy] = useState(false)
     const [forkError, setForkError] = useState('')
     const [forkResult, setForkResult] = useState(null)
+    const [forkRemoteBranches, setForkRemoteBranches] = useState([])
+    const [forkBranchesNotice, setForkBranchesNotice] = useState('')
     const [upstreamUrl, setUpstreamUrl] = useState('')
 
     const locked = busy || loginPending || listBusy || detailBusy || createBusy
@@ -189,10 +202,13 @@ export function createGitHubPR(React, glass, request, Choice) {
           ? [upstreamRepo?.default_branch, ...upstreamBranches]
           : [upstreamRepo?.default_branch, data?.main, ...localBranches])
         : localBranches)
-    const forkBranchNames = uniqueNames([
-      upstreamRepo?.default_branch, data?.main, forkBranch,
-      ...localBranches, ...upstreamBranches, ...originBranches,
-    ])
+    const forkBranchNames = forkBranchOptions({
+      defaultBranch: upstreamRepo?.default_branch,
+      mainBranch: data?.main,
+      selected: forkBranch,
+      localBranches, upstreamBranches, originBranches,
+      remoteBranches: forkRemoteBranches,
+    })
     const forkBranchItems = forkBranchNames.map(name => ({value: name, label: name}))
     const defaultForkBranch = upstreamRepo?.default_branch || data?.main
       || upstreamBranches[0] || localBranches[0] || 'main'
@@ -208,6 +224,8 @@ export function createGitHubPR(React, glass, request, Choice) {
         setForkBranch('')
         setForkError('')
         setForkResult(null)
+        setForkRemoteBranches([])
+        setForkBranchesNotice('')
         setUpstreamUrl('')
         setChecksBusy(false)
         setChecksError('')
@@ -223,6 +241,8 @@ export function createGitHubPR(React, glass, request, Choice) {
       setForkBranch(initialBranch || '')
       setForkError('')
       setForkResult(null)
+      setForkRemoteBranches([])
+      setForkBranchesNotice('')
       setQueued({view: initialView || 'list', branch: initialBranch, number: initialNumber})
     }, [open, initialView, initialBranch, initialNumber])
 
@@ -314,6 +334,37 @@ export function createGitHubPR(React, glass, request, Choice) {
       if (!open || view !== 'fork' || forkBranch) return
       setForkBranch(defaultForkBranch)
     }, [open, view, forkBranch, defaultForkBranch])
+
+    useEffect(() => {
+      if (!open || view !== 'fork' || !forkEnabled) {
+        setForkRemoteBranches([])
+        setForkBranchesNotice('')
+        return undefined
+      }
+      let live = true
+      async function loadForkBranches() {
+        try {
+          const result = await request('/git/fork/branches' + withRepo(repo, {
+            fork_remote: originRemote, upstream_remote: upstreamRemote,
+          }))
+          if (!live) return
+          setForkRemoteBranches(Array.isArray(result.branches) ? result.branches : [])
+          const failed = Object.keys(result.errors || {})
+          setForkBranchesNotice(failed.length
+            ? `部分远端分支读取失败（${failed.map(name =>
+              name === 'upstream' ? upstreamRemote : originRemote).join('、')}），列表可能不完整。`
+            : '')
+        } catch (problem) {
+          if (!live) return
+          setForkRemoteBranches([])
+          setForkBranchesNotice(problemText(problem))
+        }
+      }
+      loadForkBranches()
+      return () => {
+        live = false
+      }
+    }, [open, view, forkEnabled, repo, originRemote, upstreamRemote])
 
     useEffect(() => {
       if (!open || !upstreamRequired) return
@@ -1226,6 +1277,7 @@ export function createGitHubPR(React, glass, request, Choice) {
               setForkResult(null)
               setForkError('')
             }, 'aria-label': 'Fork 同步分支'})),
+        forkBranchesNotice && h('p', {className: 'git-op-warning'}, forkBranchesNotice),
         h('div', {className: 'github-pr-form-actions'},
           btn(canCreatePr ? '用此分支创建 PR' : '创建 Pull Request', () => beginCreate(forkBranch),
             {size: 'sm', disabled: forkBusy || !canCreatePr,

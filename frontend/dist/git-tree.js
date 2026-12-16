@@ -43,6 +43,12 @@ const SYNC_DIRECTION_ITEMS = [
   {value: 'local-to-remote', label: '仅推送本地提交'},
 ]
 
+export function branchSyncItems(localBranches = [], remoteBranches = [], selected = '') {
+  const local = new Set(localBranches)
+  return [...new Set([selected, ...localBranches, ...remoteBranches].filter(Boolean))]
+    .map(name => ({value: name, label: local.has(name) ? name : `${name}（仅远端）`}))
+}
+
 function dateText(value) {
   if (!value) return ''
   const date = new Date(value)
@@ -1206,6 +1212,8 @@ export function createGitTree(React, glass, request, Choice) {
     const [syncBusy, setSyncBusy] = useState(false)
     const [syncError, setSyncError] = useState('')
     const [syncResult, setSyncResult] = useState(null)
+    const [syncRemoteBranches, setSyncRemoteBranches] = useState([])
+    const [syncRemoteNotice, setSyncRemoteNotice] = useState('')
     const [worktreeOpen, setWorktreeOpen] = useState(false)
     const [worktreeAction, setWorktreeAction] = useState(null)
     const [worktreeForm, setWorktreeForm] = useState({
@@ -1264,6 +1272,10 @@ export function createGitTree(React, glass, request, Choice) {
     }))
     const remoteItems = remotes.map(name => ({value: name, label: name}))
     const branchItems = localBranches.map(name => ({value: name, label: name}))
+    const syncBranchItems = branchSyncItems(
+      localBranches, syncRemoteBranches, syncForm.branch,
+    )
+    const syncBranchLocal = localBranches.includes(syncForm.branch)
     function preferredRemote(branch) {
       const lane = data.lanes.find(item => item.branch === branch)
         || (data.primary?.branch === branch ? data.primary : null)
@@ -1332,6 +1344,28 @@ export function createGitTree(React, glass, request, Choice) {
       }).catch(() => {})
       return () => { live = false }
     }, [repo, data.head?.sha, data.dirty])
+
+    useEffect(() => {
+      if (!syncOpen || !syncForm.remote) {
+        setSyncRemoteBranches([])
+        setSyncRemoteNotice('')
+        return undefined
+      }
+      let live = true
+      setSyncRemoteBranches([])
+      setSyncRemoteNotice('')
+      request('/git/remotes/branches' + withRepo(repo, {remote: syncForm.remote}))
+        .then(result => {
+          if (!live) return
+          setSyncRemoteBranches(Array.isArray(result.branches) ? result.branches : [])
+        })
+        .catch(problem => {
+          if (!live) return
+          setSyncRemoteBranches([])
+          setSyncRemoteNotice(`读取远端分支失败：${problemText(problem)}`)
+        })
+      return () => { live = false }
+    }, [syncOpen, syncForm.remote, repo])
 
     useEffect(() => {
       if (!commitOpen) return
@@ -3183,7 +3217,8 @@ export function createGitTree(React, glass, request, Choice) {
           btn('关闭', () => setSyncOpen(false), {disabled: syncBusy}),
           h(Button, {type: 'submit', form: 'git-branch-sync-form', variant: 'filled',
             loading: syncBusy,
-            disabled: syncBusy || !remotes.length || !syncForm.branch || !syncForm.remote},
+            disabled: syncBusy || !remotes.length || !syncForm.branch || !syncForm.remote
+              || (!syncBranchLocal && syncForm.direction === 'local-to-remote')},
           syncForm.direction === 'remote-to-local' ? '拉取远端更新'
             : syncForm.direction === 'local-to-remote' ? '推送本地提交' : '开始同步'))},
       h('form', {id: 'git-branch-sync-form', className: 'git-operation-form',
@@ -3191,7 +3226,9 @@ export function createGitTree(React, glass, request, Choice) {
       h('div', {className: 'gt-dir-preview'},
         h('div', {className: 'gt-sync-end'},
           h('span', {className: 'gt-sync-end-label'}, '本地分支'),
-          h('code', null, syncForm.branch || '请选择本地分支')),
+          h('code', null, syncForm.branch
+            ? (syncBranchLocal ? syncForm.branch : `${syncForm.branch}（尚未创建）`)
+            : '请选择分支')),
         h('span', null, syncForm.direction === 'remote-to-local' ? '←'
           : syncForm.direction === 'local-to-remote' ? '→' : '↔'),
         h('div', {className: 'gt-sync-end'},
@@ -3200,14 +3237,15 @@ export function createGitTree(React, glass, request, Choice) {
             syncUpstreamMatches
               ? syncUpstream.slice((syncForm.remote || '').length + 1)
               : syncForm.branch || '…'}`))),
-      h('label', null, '本地分支',
-        h(Choice, {items: branchItems, value: syncForm.branch, disabled: syncBusy,
+      h('label', null, '分支',
+        h(Choice, {items: syncBranchItems, value: syncForm.branch, disabled: syncBusy,
           onValueChange: value => {
             setSyncForm({...syncForm, branch: value,
-              remote: preferredRemote(value) || syncForm.remote})
+              remote: localBranches.includes(value)
+                ? (preferredRemote(value) || syncForm.remote) : syncForm.remote})
             setSyncResult(null)
             setSyncError('')
-          }, 'aria-label': '要同步的本地分支'})),
+          }, 'aria-label': '要同步的分支'})),
       remotes.length ? h('label', null, '远程仓库',
         h(Choice, {items: remoteItems, value: syncForm.remote, disabled: syncBusy,
           onValueChange: value => {
@@ -3216,6 +3254,7 @@ export function createGitTree(React, glass, request, Choice) {
             setSyncError('')
           }, 'aria-label': '分支同步远端'}))
         : h('p', {className: 'git-op-warning'}, '当前仓库没有配置远端，请先添加远端地址。'),
+      syncRemoteNotice && h('p', {className: 'git-op-warning'}, syncRemoteNotice),
       h('label', null, '同步方式',
         h(Choice, {items: SYNC_DIRECTION_ITEMS, value: syncForm.direction,
           disabled: syncBusy,
@@ -3224,22 +3263,27 @@ export function createGitTree(React, glass, request, Choice) {
             setSyncResult(null)
             setSyncError('')
           }, 'aria-label': '分支同步方式'})),
-      h('p', {className: 'git-op-note'}, syncUpstream
+      !syncBranchLocal && syncForm.branch && syncForm.direction === 'local-to-remote'
+        && h('p', {className: 'git-op-warning'},
+          '本地没有这个分支，不能仅推送；请选择“自动同步”或“仅拉取远端更新”。'),
+      h('p', {className: 'git-op-note'}, !syncBranchLocal && syncForm.branch
+        ? `本地尚无分支 ${syncForm.branch}；拉取或双向同步会从 ${syncForm.remote}/${syncForm.branch} 创建本地分支并建立跟踪关系。`
+        : syncUpstream
         ? syncUpstreamMatches
           ? `当前跟踪的远程分支：${syncUpstream} · ↑${syncLane.up_ahead} ↓${syncLane.up_behind}；同步会先 Fetch，再按实际关系拉取或推送。`
           : `本地分支跟踪 ${syncUpstream}，与所选远程仓库不同；对 ${syncForm.remote} 将按同名分支处理。`
         : `本地分支 ${syncForm.branch || ''} 尚未设置跟踪的远程分支；推送到远程仓库时会自动建立跟踪关系。`),
       h('p', {className: 'git-op-note'},
         syncForm.direction === 'remote-to-local'
-          ? 'Fetch 只更新远端跟踪引用；本操作会继续快进本地分支。未提交改动、锁定或分叉时会停止。'
+          ? 'Fetch 只更新远端跟踪引用；本操作会继续快进本地分支，本地没有该分支时会创建并建立跟踪关系。未提交改动、锁定或分叉时会停止。'
           : syncForm.direction === 'local-to-remote'
             ? '先 Fetch 核对远端与上游关系，再把本地提交普通推送到远端；远端领先或分叉时停止，绝不强推。'
-            : '远端领先时快进本地分支，本地领先时普通 Push 到远端；一致时不写入，分叉时停止，不强推、不重置。'),
+            : '远端领先时快进本地分支，本地领先时普通 Push 到远端；本地没有该分支时从远端创建并建立跟踪关系；一致时不写入，分叉时停止，不强推、不重置。'),
       syncResult && h('div', {className: 'gt-sync-result'},
         h('strong', null, syncResult.message || '同步完成'),
         h('ol', null, ...(syncResult.steps || []).map((step, index) => h('li',
           {key: index, className: step.status},
-        h('span', null, {fetch: 'Fetch', 'fast-forward': '快进',
+        h('span', null, {fetch: 'Fetch', 'fast-forward': '快进', create: '创建分支',
           push: 'Push'}[step.action] || step.action),
         h('b', null, {success: '完成', none: '无需执行',
           skipped: '跳过', failed: '失败'}[step.status] || step.status),
