@@ -23,6 +23,7 @@ import planner
 import providers
 import key_store
 import conversations
+import memory
 import workbench
 import git_tree
 import git_agent
@@ -110,6 +111,12 @@ class ChatRequest(PlanRequest):
 class SummaryRequest(Contract):
     connection: providers.Connection
     previous: str = Field(default="", max_length=8000)
+    turns: list[ChatMessage] = Field(min_length=1, max_length=24)
+
+
+class ExtractMemoryRequest(Contract):
+    connection: providers.Connection
+    project_id: str | None = None
     turns: list[ChatMessage] = Field(min_length=1, max_length=24)
 
 
@@ -201,10 +208,10 @@ def run_lease(database, run_id):
             path.unlink(missing_ok=True)
 
 
-def evaluate_step(node, inputs, read_file, api_key):
+def evaluate_step(node, inputs, read_file, api_key, memory=None):
     start = perf_counter()
     try:
-        output, degraded = evaluate(node, inputs, read_file, api_key)
+        output, degraded = evaluate(node, inputs, read_file, api_key, memory)
     except (httpx.HTTPError, providers.ProviderError) as error:
         status, output, message = "FAILED", None, provider_error(error)
     except Exception as error:
@@ -215,7 +222,7 @@ def evaluate_step(node, inputs, read_file, api_key):
     return status, output, message, (perf_counter() - start) * 1000
 
 
-def execute_steps(conn, run_id, order, parents, read_file, api_key):
+def execute_steps(conn, run_id, order, parents, read_file, api_key, memory=None):
     # Only the scheduler writes to SQLite. Workers never wait on other workers.
     nodes = {node.id: node for node in order}
     graph = TopologicalSorter(parents)
@@ -242,7 +249,7 @@ def execute_steps(conn, run_id, order, parents, read_file, api_key):
             # Commit completed steps and newly ready siblings together before any I/O.
             conn.commit()
             for key, inputs in batch:
-                future = workers.submit(evaluate_step, nodes[key], inputs, read_file, api_key)
+                future = workers.submit(evaluate_step, nodes[key], inputs, read_file, api_key, memory)
                 running[future] = key
             if running:
                 completed, _ = wait(running, return_when=FIRST_COMPLETED)
@@ -272,6 +279,7 @@ def create_app(database):
         conn.executescript(SCHEMA)
         key_store.init(conn)
         conversations.init(conn)
+        memory.init(conn)
         kanban.init(conn)
         git_tree.init(conn)
         github_pr.init(conn)
@@ -293,6 +301,7 @@ def create_app(database):
     app.state.connect = connect
     app.state.run_workers = ThreadPoolExecutor(max_workers=MAX_WORKERS)
     conversations.register(app, connect)
+    memory.register(app, connect)
     kanban.register(app, connect)
     git_tree.register(app, connect)
     github_pr.register(app, connect)
@@ -576,6 +585,8 @@ def create_app(database):
         session = model_session(request, body.connection)
         assets = files(body.project_id) if body.project_id is not None else []
         history = [item.model_dump() for item in body.history]
+        with connect() as conn:
+            memory_texts = memory.retrieve(conn, body.project_id, body.task)
 
         async def events():
             try:
@@ -587,7 +598,7 @@ def create_app(database):
                 if body.local_only:
                     yield json.dumps({"type": "done", "status": "reply", "needs_context": True}) + "\n"
                     return
-                async for event in planner.chat(session, body.task, history, assets, body.summary):
+                async for event in planner.chat(session, body.task, history, assets, body.summary, memory_texts):
                     yield json.dumps(event, ensure_ascii=False) + "\n"
                 return
             except (httpx.HTTPError, providers.ProviderError) as error:
@@ -610,12 +621,32 @@ def create_app(database):
             raise HTTPException(502, provider_error(error)) from None
         return {"summary": summary}
 
+    @app.post("/api/memory/extract")
+    def extract_memory(body: ExtractMemoryRequest, request: Request):
+        session = model_session(request, body.connection)
+        turns = [item.model_dump() for item in body.turns]
+        try:
+            items = planner.extract_memory(session, turns)
+        except (httpx.HTTPError, providers.ProviderError) as error:
+            raise HTTPException(502, provider_error(error)) from None
+        with connect() as conn:
+            for item in items:
+                memory.upsert(conn, memory.MemoryItem(
+                    project_id=None if item["category"] == "preference" else body.project_id,
+                    category=item["category"],
+                    content=item["content"],
+                    source="auto",
+                ))
+        return {"items": items}
+
     @app.post("/api/projects/{key}/plan", response_model=planner.Draft | planner.Feedback)
     def plan(key: str, body: PlanRequest, request: Request):
         assets = files(key)
         api_key = model_session(request, body.connection)
+        with connect() as conn:
+            memory_texts = memory.retrieve(conn, key, body.task)
         try:
-            return planner.generate(api_key, body.task, assets)
+            return planner.generate(api_key, body.task, assets, memory_texts)
         except (httpx.HTTPError, providers.ProviderError) as error:
             raise HTTPException(502, provider_error(error)) from None
         except ValueError as error:
@@ -711,6 +742,7 @@ def create_app(database):
                     if not acquired or conn.execute("SELECT 1 FROM run WHERE id=?", (run_id,)).fetchone():
                         raise HTTPException(409, "该运行已提交，请查看运行历史")
                     lookup(conn, "project", key)
+                    memory_texts = memory.retrieve(conn, key, "")
                     conn.execute("INSERT INTO run(id,project,snapshot,status) VALUES(?,?,?,'RUNNING')", (run_id, key, flow.model_dump_json()))
                     conn.executemany("INSERT INTO step(run,node,status,inputs) VALUES(?,?,'PENDING','[]')", [(run_id, node.id) for node in order])
                     conn.commit()
@@ -727,7 +759,7 @@ def create_app(database):
 
                     start = perf_counter()
                     try:
-                        status = execute_steps(conn, run_id, order, parents, read_file, api_key)
+                        status = execute_steps(conn, run_id, order, parents, read_file, api_key, memory_texts)
                     except Exception:
                         conn.execute("UPDATE step SET status='FAILED',error='运行失败' WHERE run=? AND status='RUNNING'", (run_id,))
                         conn.execute("UPDATE step SET status='SKIPPED',error='运行失败' WHERE run=? AND status='PENDING'", (run_id,))

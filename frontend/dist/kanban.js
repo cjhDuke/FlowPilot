@@ -6,6 +6,38 @@ import {
 
 const STATUS_ITEMS = COLUMNS.map(item => ({value: item.id, label: item.label}))
 const CLAIM_WORKTREE_KEY = 'flowpilot.kanban.claimWorktree'
+const KANBAN_REPO_KEY = 'flowpilot.kanban.lastRepo'
+const KANBAN_CACHE_LIMIT = 16
+const KANBAN_CACHE_FRESH_MS = 5000
+const KANBAN_CARDS_CACHE = new Map()
+
+function readKanbanRepo() {
+  try {
+    return localStorage.getItem(KANBAN_REPO_KEY) || ''
+  } catch {
+    return ''
+  }
+}
+
+function rememberKanbanRepo(repo) {
+  try {
+    if (repo) localStorage.setItem(KANBAN_REPO_KEY, repo)
+    else localStorage.removeItem(KANBAN_REPO_KEY)
+  } catch { /* The server setting remains the source of truth. */ }
+}
+
+function readKanbanCache(repo) {
+  if (!repo) return null
+  return KANBAN_CARDS_CACHE.get(repo) || null
+}
+
+function rememberKanbanCards(repo, cards) {
+  if (!repo || !Array.isArray(cards)) return
+  KANBAN_CARDS_CACHE.set(repo, {cards, at: Date.now()})
+  while (KANBAN_CARDS_CACHE.size > KANBAN_CACHE_LIMIT) {
+    KANBAN_CARDS_CACHE.delete(KANBAN_CARDS_CACHE.keys().next().value)
+  }
+}
 
 function readClaimMemory(repo) {
   if (!repo) return ''
@@ -107,7 +139,8 @@ export function createKanban(React, glass, request, Choice) {
   }
 
   return function Kanban({models, onDispatch} = {}) {
-    const [cards, setCards] = useState(null)
+    const [cards, setCards] = useState(() =>
+      readKanbanCache(readKanbanRepo())?.cards || null)
     const [query, setQuery] = useState('')
     const [editing, setEditing] = useState(null)
     const [confirm, setConfirm] = useState(null)
@@ -116,7 +149,7 @@ export function createKanban(React, glass, request, Choice) {
     const [error, setError] = useState('')
     const [notice, setNotice] = useState('')
     const [agentId, setAgentId] = useState('')
-    const [boardRepo, setBoardRepo] = useState('')
+    const [boardRepo, setBoardRepo] = useState(readKanbanRepo)
     const [projects, setProjects] = useState([])
     const [repoOpen, setRepoOpen] = useState(false)
     const [repoDraft, setRepoDraft] = useState('')
@@ -145,7 +178,9 @@ export function createKanban(React, glass, request, Choice) {
       let live = true
       Promise.all([request('/kanban/settings'), request('/kanban/projects')]).then(([settings, known]) => {
         if (!live) return
-        setBoardRepo(settings?.repo || '')
+        const repo = settings?.repo || ''
+        rememberKanbanRepo(repo)
+        setBoardRepo(repo)
         setProjects([...new Set((known?.items || []).filter(item => typeof item === 'string' && item))])
       }).catch(problem => {
         if (live) setError(String(problem))
@@ -159,7 +194,8 @@ export function createKanban(React, glass, request, Choice) {
         setCards([])
         return () => { live = false }
       }
-      setCards(null)
+      const cached = readKanbanCache(boardRepo)
+      setCards(cached?.cards || null)
       const query = encodeURIComponent(boardRepo)
       async function load(background = false) {
         if (background && (pollingPaused.current || mutating.current)) return
@@ -172,7 +208,9 @@ export function createKanban(React, glass, request, Choice) {
           if (live && !background) setError(String(problem))
         }
       }
-      load()
+      if (!cached || Date.now() - cached.at >= KANBAN_CACHE_FRESH_MS) {
+        load(!!cached)
+      }
       const timer = window.setInterval(() => {
         if (!document.hidden) load(true)
       }, 5000)
@@ -184,6 +222,10 @@ export function createKanban(React, glass, request, Choice) {
         window.removeEventListener('focus', focused)
       }
     }, [boardRepo])
+
+    useEffect(() => {
+      if (boardRepo && Array.isArray(cards)) rememberKanbanCards(boardRepo, cards)
+    }, [boardRepo, cards])
 
     useEffect(() => {
       if (!agentId || !agentOptions.some(item => item.value === agentId)) setAgentId(preferredAgent)
@@ -242,7 +284,9 @@ export function createKanban(React, glass, request, Choice) {
       setRepoError('')
       try {
         const saved = await request('/kanban/settings', 'PUT', {repo: repoDraft.trim()})
-        setBoardRepo(saved.repo || '')
+        const repo = saved.repo || ''
+        rememberKanbanRepo(repo)
+        setBoardRepo(repo)
         if (saved.repo) {
           setProjects(current => [saved.repo, ...current.filter(item => item !== saved.repo)])
         }

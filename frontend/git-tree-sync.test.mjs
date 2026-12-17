@@ -6,7 +6,10 @@ import {
   agentWorktreeLabel,
   branchSyncItems,
   defaultSyncBranch,
+  ignoreCandidateFiles,
+  preferredRepoPath,
   removeRecentPath,
+  switchableBranches,
   upstreamFetchKey,
 } from './dist/git-tree.js'
 
@@ -39,6 +42,39 @@ test('sync defaults to main when the local main branch exists', () => {
   assert.equal(defaultSyncBranch(['feat/a'], 'feat/a'), 'feat/a')
 })
 
+test('last selected repository wins and recent history is the fallback', () => {
+  assert.equal(preferredRepoPath('D:/repo/current', ['D:/repo/old']), 'D:/repo/current')
+  assert.equal(preferredRepoPath('', ['D:/repo/old', 'D:/repo/older']), 'D:/repo/old')
+  assert.equal(preferredRepoPath('   ', []), '')
+})
+
+test('worktree branch switching excludes branches checked out elsewhere', () => {
+  const trees = [
+    {path: 'D:/repo', branch: 'main'},
+    {path: 'D:/repo-wt', branch: 'feat/a'},
+  ]
+  assert.deepEqual(
+    switchableBranches(trees[1], trees, ['main', 'feat/a', 'feat/b', 'feat/b']),
+    ['feat/b'],
+  )
+  assert.deepEqual(
+    switchableBranches({path: 'D:/detached', branch: ''}, trees, ['main', 'feat/a', 'feat/b']),
+    ['feat/b'],
+  )
+})
+
+test('manual gitignore selection lists only untracked files except gitignore itself', () => {
+  const files = [
+    {path: 'build.log', untracked: true, conflict: false},
+    {path: 'src/app.js', untracked: false, conflict: false},
+    {path: '.gitignore', untracked: true, conflict: false},
+    {path: 'conflict.tmp', untracked: true, conflict: true},
+  ]
+  assert.deepEqual(ignoreCandidateFiles(files), [
+    {path: 'build.log', untracked: true, conflict: false},
+  ])
+})
+
 test('removing one recent repository keeps every other history item', () => {
   assert.deepEqual(removeRecentPath(['D\\one', 'D\\two', 'D\\three'], 'D\\two'),
     ['D\\one', 'D\\three'])
@@ -68,4 +104,27 @@ test('automatic upstream fetch is keyed only by a changed remote SHA', () => {
     upstreamFetchKey({...changed}, 'D:/repo'))
   assert.notEqual(upstreamFetchKey(changed, 'D:/repo'),
     upstreamFetchKey({...changed, sha: 'b'.repeat(40)}, 'D:/repo'))
+})
+
+test('git tree exposes worktree branch switching and commit-time gitignore editing', () => {
+  const tree = readFileSync(new URL('./dist/git-tree.js', import.meta.url), 'utf8')
+  assert.match(tree, /切换工作分支/)
+  assert.doesNotMatch(tree, /切换到此工作树/)
+  assert.doesNotMatch(tree, /将工作树切换到此分支/)
+  assert.match(tree, /选择忽略文件/)
+  assert.match(tree, /高级：直接编辑 \.gitignore/)
+  assert.match(tree, /\/git\/gitignore\/files/)
+  assert.match(tree, /\/git\/gitignore/)
+  assert.match(tree, /saveGitignore/)
+})
+
+test('collaboration views retain their last repository and cached content', () => {
+  const tree = readFileSync(new URL('./dist/git-tree.js', import.meta.url), 'utf8')
+  const kanban = readFileSync(new URL('./dist/kanban.js', import.meta.url), 'utf8')
+  assert.match(tree, /LAST_REPO_KEY/)
+  assert.match(tree, /TOPOLOGY_CACHE/)
+  assert.match(tree, /rememberTopologyCache/)
+  assert.match(kanban, /KANBAN_REPO_KEY/)
+  assert.match(kanban, /KANBAN_CARDS_CACHE/)
+  assert.match(kanban, /rememberKanbanCards/)
 })

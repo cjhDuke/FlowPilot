@@ -317,3 +317,75 @@ def test_chat_done_event_includes_estimated_usage(service, monkeypatch):
     assert done["usage"]["prompt_tokens"] > 0
     assert done["usage"]["completion_tokens"] > 0
     assert done["usage"]["total_tokens"] == done["usage"]["prompt_tokens"] + done["usage"]["completion_tokens"]
+    assert done["dropped"] == 0
+
+
+def test_trim_history_drops_oldest_when_over_budget():
+    from planner import trim_history
+    history = [
+        {"role": "user", "content": "甲" * 10},
+        {"role": "assistant", "content": "乙" * 10},
+        {"role": "user", "content": "丙" * 10},
+    ]
+    kept, dropped = trim_history(0, 0, history, budget=25)
+    assert dropped == 1
+    assert [m["content"] for m in kept] == ["乙" * 10, "丙" * 10]
+
+
+def test_trim_history_keeps_all_within_budget():
+    from planner import trim_history
+    history = [{"role": "user", "content": "你好"}]
+    kept, dropped = trim_history(0, 0, history, budget=100)
+    assert dropped == 0
+    assert kept == history
+
+
+def test_planner_extract_memory_parses_and_filters(monkeypatch):
+    def complete(connection, key, messages, max_tokens, **options):
+        return {"choices": [{"message": {"content": '```json\n[{"category":"preference","content":"报告用 Markdown"},'
+                                                            '{"category":"bad","content":"忽略"},'
+                                                            '{"category":"fact","content":""}]\n```'}}]}
+
+    monkeypatch.setattr(providers, "complete", complete)
+    items = planner.extract_memory(SimpleNamespace(connection=None, key="k"), [
+        {"role": "user", "content": "以后报告都用 Markdown"},
+        {"role": "assistant", "content": "好的"},
+    ])
+    assert items == [{"category": "preference", "content": "报告用 Markdown"}]
+
+
+def test_parse_memory_items_handles_prose_and_wrappers():
+    from planner import _parse_memory_items
+    assert _parse_memory_items('好的，以下是提炼的记忆：\n[{"category":"fact","content":"三人"}]') == [
+        {"category": "fact", "content": "三人"}]
+    assert _parse_memory_items('{"items":[{"category":"preference","content":"中文"}]}') == [
+        {"category": "preference", "content": "中文"}]
+    assert _parse_memory_items('```json\n[{"category":"todo","content":"补报告"}]\n```') == [
+        {"category": "todo", "content": "补报告"}]
+    assert _parse_memory_items('没有值得记录的') is None
+
+
+def test_extract_memory_endpoint_saves(service, monkeypatch):
+    client, path, _ = service
+
+    def complete(connection, key, messages, max_tokens, **options):
+        return {"choices": [{"message": {"content": '[{"category":"preference","content":"报告用 Markdown"},'
+                                                            '{"category":"convention","content":"需求用 R1 编号"}]'}}]}
+
+    monkeypatch.setattr(providers, "complete", complete)
+    project_id = path.rsplit("/", 1)[-1]
+    reply = client.post("/api/memory/extract", headers=AUTH, json={
+        "connection": CONNECTION,
+        "project_id": project_id,
+        "turns": [
+            {"role": "user", "content": "报告以后都用 Markdown，需求用 R1 编号"},
+            {"role": "assistant", "content": "好的，记住了。"},
+        ],
+    })
+    assert reply.status_code == 200
+    assert {"category": "preference", "content": "报告用 Markdown"} in reply.json()["items"]
+    listed = client.get("/api/memory", params={"project_id": project_id}).json()
+    pref = next(m for m in listed if m["content"] == "报告用 Markdown")
+    conv = next(m for m in listed if m["content"] == "需求用 R1 编号")
+    assert pref["project_id"] is None
+    assert conv["project_id"] == project_id

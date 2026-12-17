@@ -163,52 +163,52 @@ DOCUMENT_LIMIT = 20 * 1024 * 1024
 ANALYSIS_LIMIT = 256_000
 
 
-def _read_handler(node, inputs, read_file, api_key):
+def _read_handler(node, inputs, read_file, api_key, memory=None):
     return read_file(node.params["file_id"])
 
 
-def _section_handler(node, inputs, read_file, api_key):
+def _section_handler(node, inputs, read_file, api_key, memory=None):
     return f"## {node.params['heading']}\n\n{inputs[0]}"
 
 
-def _join_handler(node, inputs, read_file, api_key):
+def _join_handler(node, inputs, read_file, api_key, memory=None):
     return "\n\n".join(inputs)
 
 
-def _report_handler(node, inputs, read_file, api_key):
+def _report_handler(node, inputs, read_file, api_key, memory=None):
     return f"# {node.params['title']}\n\n{inputs[0]}\n"
 
 
-def _extract_handler(node, inputs, read_file, api_key):
-    return extract(inputs[0], api_key)
+def _extract_handler(node, inputs, read_file, api_key, memory=None):
+    return extract(inputs[0], api_key, memory)
 
 
-def _identify_handler(node, inputs, read_file, api_key):
+def _identify_handler(node, inputs, read_file, api_key, memory=None):
     return identify(inputs[0])
 
 
-def _assess_handler(node, inputs, read_file, api_key):
-    return assess(node.tool, inputs[0], node.params["mode"], api_key, TOOLS[node.tool]["owner"])
+def _assess_handler(node, inputs, read_file, api_key, memory=None):
+    return assess(node.tool, inputs[0], node.params["mode"], api_key, TOOLS[node.tool]["owner"], memory)
 
 
-def _assess_local_handler(node, inputs, read_file, api_key):
+def _assess_local_handler(node, inputs, read_file, api_key, memory=None):
     return assess(node.tool, inputs[0], "本地", api_key, TOOLS[node.tool]["owner"])
 
 
-def _review_handler(node, inputs, read_file, api_key):
+def _review_handler(node, inputs, read_file, api_key, memory=None):
     return review(inputs)
 
 
-def _prioritize_handler(node, inputs, read_file, api_key):
+def _prioritize_handler(node, inputs, read_file, api_key, memory=None):
     return prioritize(inputs[0])
 
 
-def _aggregate_handler(node, inputs, read_file, api_key):
+def _aggregate_handler(node, inputs, read_file, api_key, memory=None):
     return aggregate(inputs[0], node.params["level"])
 
 
-def _summarize_handler(node, inputs, read_file, api_key):
-    return summarize(inputs[0], api_key)
+def _summarize_handler(node, inputs, read_file, api_key, memory=None):
+    return summarize(inputs[0], api_key, memory)
 
 
 HANDLERS = {
@@ -234,7 +234,7 @@ LOCAL_FALLBACK = {
 }
 
 
-def evaluate(node, inputs, read_file, api_key):
+def evaluate(node, inputs, read_file, api_key, memory=None):
     # Keep large local conversions separate from model requests and branching analyses.
     local_text = node.tool in {"read", "section", "join", "report"}
     if not local_text and any(len(text) > ANALYSIS_LIMIT for text in inputs):
@@ -248,7 +248,7 @@ def evaluate(node, inputs, read_file, api_key):
     if uses_model(node):
         # 外部模型调用失败（网络、额度、格式等）时，回退到本地规则兜底。
         try:
-            result = handler(node, inputs, read_file, api_key)
+            result = handler(node, inputs, read_file, api_key, memory)
         except Exception:
             fallback = LOCAL_FALLBACK.get(node.tool)
             if fallback is None:
@@ -256,7 +256,7 @@ def evaluate(node, inputs, read_file, api_key):
             result = fallback(node, inputs, read_file, api_key)
             degraded = True
     else:
-        result = handler(node, inputs, read_file, api_key)
+        result = handler(node, inputs, read_file, api_key, memory)
     # Leave room for the Markdown title when the source is exactly at the upload limit.
     limit = DOCUMENT_LIMIT + 4096 if local_text else ANALYSIS_LIMIT
     if len(result) > limit:

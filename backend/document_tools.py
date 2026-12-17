@@ -7,6 +7,7 @@ import httpx
 from pydantic import BaseModel, Field, ValidationError
 
 from deepseek_api import chat_completion
+from memory import format_context
 
 
 class TruncatedResponseError(ValueError):
@@ -361,8 +362,11 @@ def _split_text_chunks(text, limit):
     return [c for c in chunks if c.strip()]
 
 
-def extract(text, api_key):
+def extract(text, api_key, memory=None):
     instruction = '逐条提取功能需求并划分可执行的开发任务，不把说明或优先级约定当作需求。要求 source 摘录连续逐字原文（含需求编号），保持精简。格式 {"items":[{"source":"连续逐字原文（包括需求编号）","task":"开发任务"}]}。'
+    context = format_context(memory)
+    if context:
+        instruction += "\n" + context
     if len(text) <= EXTRACT_CHUNK_CHARS:
         try:
             result = structured(text, instruction, TaskList, api_key, max_tokens=8192)
@@ -478,8 +482,11 @@ def chapter_headings(text):
     return top
 
 
-def summarize(text, api_key):
+def summarize(text, api_key, memory=None):
     instruction = '按原文章节顺序输出中文复习知识点；heading 使用原文章节标题，要求精炼提炼核心知识点，source 仅摘录支持该点的简短连续逐字原句（不要整段照抄原文）。格式 {"chapters":[{"heading":"章节","points":[{"point":"中文知识点","source":"支持该点的连续逐字原文"}]}]}。'
+    context = format_context(memory)
+    if context:
+        instruction += "\n" + context
     headings = chapter_headings(text)
 
     if headings:

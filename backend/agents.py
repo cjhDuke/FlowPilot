@@ -5,6 +5,7 @@ import re
 from pydantic import BaseModel, Field
 
 from document_tools import Task, TaskList, structured
+from memory import format_context
 
 
 # The same owner may run several tools. The UI groups those steps by owner.
@@ -68,7 +69,7 @@ def local_findings(task, role):
     return risk if role == "risk" else test
 
 
-def assess(tool, raw, mode, api_key, role):
+def assess(tool, raw, mode, api_key, role, memory=None):
     tasks = TaskList.model_validate_json(raw).items
     if mode == "本地":
         findings = []
@@ -84,6 +85,9 @@ def assess(tool, raw, mode, api_key, role):
             '每个 id 恰好返回一次，不能合并或增加任务。只提出有依据的建议，未知条件标为待确认。'
             '返回 {"items":[{"id":1,"source":"任务原文中支持该结论的连续原文片段","observation":"…","action":"…"}]}。'
         )
+        context = format_context(memory)
+        if context:
+            instruction += "\n" + context
         payload = [{"id": i, **task.model_dump()} for i, task in enumerate(tasks, 1)]
         result = structured(json.dumps(payload, ensure_ascii=False), instruction, Findings, api_key)
         findings = sorted(result.items, key=lambda item: item.id)

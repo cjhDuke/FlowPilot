@@ -3,11 +3,20 @@ import {createGuidedTask} from './guided-task.js'
 import {connectionFor} from './model-profiles.js'
 import {streamChat,summarizeHistory} from './chat-stream.js'
 import {useNotice} from './notice.js'
+import {conflictingIds} from './memory-conflicts.js'
 
 export const modes=[
   {value:'online',label:'对话'},
   {value:'review',label:'需求评审'},
   {value:'report',label:'原文转报告'}
+]
+
+const MEMORY_CATEGORIES=[
+  ['preference','用户偏好','例如：报告用 Markdown'],
+  ['convention','项目约定','例如：需求用 R1/R2 编号'],
+  ['decision','已做决定','例如：评审只做风险不做验收'],
+  ['todo','待办约束','例如：周五前补测试报告'],
+  ['fact','事实背景','例如：项目是校园器材系统'],
 ]
 
 export function createGuide(React,{Button},request,upload) {
@@ -99,6 +108,13 @@ export function createGuide(React,{Button},request,upload) {
           const result=await streamChat({...context,connection,key:chosen.key,projectId,summary:summaryRef.current||undefined,
             signal:abort.signal,onDelta})
           if(result.usage)turn.usage=result.usage
+          if(result.dropped)turn.dropped=result.dropped
+          if(online && extractOn && result.status==='reply' && !result.needs_context && turn.answer){
+            request('/memory/extract','POST',{connection,project_id:projectId,turns:[
+              {role:'user',content:turn.prompt},
+              {role:'assistant',content:turn.answer.slice(0,6000)},
+            ]},chosen.key).then(()=>loadMemories()).catch(error=>console.warn('记忆提取失败', error))
+          }
           if(result.needs_context){
             onDelta('供应商已切换。要将此前最多 6 轮对话发送给 '+chosen.name+'（'+chosen.base_url+'）并继续吗？')
           }
@@ -192,13 +208,69 @@ export function createGuide(React,{Button},request,upload) {
       commitSummary('',0)
       persist(turns, file?.projectId)
     }
+    const [memories,setMemories]=useState([])
+    const [memOpen,setMemOpen]=useState(false)
+    const [extractOn,setExtractOn]=useState(()=>{
+      try{return localStorage.getItem('flowpilot.memory.extract')!=='off'}catch{return true}
+    })
+    function toggleExtract(){
+      setExtractOn(v=>{
+        const next=!v
+        try{localStorage.setItem('flowpilot.memory.extract',next?'on':'off')}catch{}
+        return next
+      })
+    }
+    function loadMemories(){
+      const q=file?.projectId?'?project_id='+encodeURIComponent(file.projectId):''
+      request('/memory'+q).then(setMemories).catch(()=>{})
+    }
+    function addMemory(category,content){
+      if(!content.trim())return
+      request('/memory','PUT',{category,content:content.trim(),project_id:file?.projectId||null})
+        .then(loadMemories).catch(()=>message('记忆保存失败，请检查本机服务。'))
+    }
+    function removeMemory(id){
+      request('/memory/'+id,'DELETE').then(loadMemories).catch(()=>{})
+    }
     return {step,turns,plan,share:()=>prepare(selected.current,true),retry,notice:outcome||notice,progress,prepare,run,enter,close,reset,restore,saveError,flush:()=>writes.current,profile:selected.current,
       summary:summaryView,summaryCount:summaryCountView,clearSummary,
+      memories,memOpen,setMemOpen,loadMemories,addMemory,removeMemory,extractOn,toggleExtract,
       busy:step==='preparing'||step==='running',stop:()=>controller.current?.abort()}
   }
 
+  function MemoryPanel({guide:g}){
+    const {memories,addMemory,removeMemory,extractOn,toggleExtract}=g
+    const [memCategory,setMemCategory]=useState('preference')
+    const [memText,setMemText]=useState('')
+    const [memFilter,setMemFilter]=useState('all')
+    const visibleMemories=memories.filter(m=>memFilter==='all'||m.category===memFilter)
+    const conflicting=conflictingIds(memories)
+    return h('section',{className:'chat-memory'},
+      h('div',{className:'memory-head'},
+        h('strong',null,'长期记忆'),
+        h('div',{className:'memory-head-actions'},
+          h('label',{className:'memory-toggle'},
+            h('input',{type:'checkbox',checked:extractOn,onChange:toggleExtract}),
+            '自动提炼'),
+          h('select',{value:memFilter,onChange:e=>setMemFilter(e.target.value),'aria-label':'按类别筛选记忆'},
+            h('option',{value:'all'},'全部'),
+            MEMORY_CATEGORIES.map(([v,label])=>h('option',{value:v,key:v},label))))),
+      visibleMemories.length?h('ul',{className:'memory-list'},
+        visibleMemories.map(m=>h('li',{key:m.id,className:conflicting.has(m.id)?'memory-conflict':undefined},
+          h('span',{className:'memory-tag'},(MEMORY_CATEGORIES.find(c=>c[0]===m.category)||[m.category,m.category])[1]),
+          h('span',{className:'memory-text'},m.content),
+          conflicting.has(m.id)&&h('span',{className:'memory-conflict-badge'},'冲突'),
+          h(Button,{type:'button',size:'sm',onClick:()=>removeMemory(m.id)},'删除')))):
+        h('p',{className:'trial-note'},memories.length?'这个类别下还没有记忆。':'还没有记忆。可添加用户偏好、项目约定、已做决定等，之后对话会自动带上。'),
+      h('div',{className:'memory-add'},
+        h('select',{value:memCategory,onChange:e=>setMemCategory(e.target.value)},
+          MEMORY_CATEGORIES.map(([v,label])=>h('option',{value:v,key:v},label))),
+        h('input',{value:memText,placeholder:(MEMORY_CATEGORIES.find(c=>c[0]===memCategory)||MEMORY_CATEGORIES[0])[2],onChange:e=>setMemText(e.target.value)}),
+        h(Button,{type:'button',size:'sm',variant:'filled',onClick:()=>{addMemory(memCategory,memText);setMemText('')}},'添加')))
+  }
+
   function Guide({guide:g,tools,mode,logo,newChat}){
-    const {step,turns,plan,profile,notice,progress,summary,summaryCount,clearSummary}=g
+    const {step,turns,plan,profile,notice,progress,summary,summaryCount,clearSummary,memOpen,setMemOpen,loadMemories}=g
     const log=useRef(null),follow=useRef(true)
     const last=turns.at(-1)
     const button=(name,onClick,primary=false)=>h(Button,{type:'button',size:'md',onClick,variant:primary?'filled':undefined},name)
@@ -224,17 +296,20 @@ export function createGuide(React,{Button},request,upload) {
     const actions=step==='confirm'||step==='failed'||step==='retry'||step==='feedback'||step==='done'
     return h(React.Fragment,null,
       h('header',{className:'chat-header'},h('strong',null,mode==='online'?'对话':last.prompt),
-        !g.busy&&mode==='online'&&button('新对话',newChat)),
+        !g.busy&&mode==='online'&&h(React.Fragment,null,
+          button('记忆',()=>{setMemOpen(!memOpen);if(!memOpen)loadMemories()}),
+          button('新对话',newChat))),
       summary&&h('details',{className:'chat-summary'},
         h('summary',null,'已压缩 '+summaryCount/2+' 轮旧上下文'),
         h('p',null,summary),
         h('div',{className:'chat-actions'},button('清除摘要',clearSummary))),
+      memOpen&&h(MemoryPanel,{guide:g}),
       h('div',{className:'chat-log',role:'log','aria-label':'对话记录',ref:log,
         onScroll:e=>{const el=e.currentTarget;follow.current=el.scrollHeight-el.clientHeight-el.scrollTop<64}},
         ...turns.map((turn,i)=>h('article',{className:'chat-turn',key:i},
           h('div',{className:'chat-user'},turn.file&&h('small',null,turn.file),turn.prompt),
           h('div',{className:'chat-assistant'},
-            h('div',{className:'chat-author'},logo,h('strong',null,'FlowPilot'),turn.model&&h('small',null,turn.model),turn.usage&&h('small',null,'≈ '+turn.usage.total_tokens+' tokens')),
+            h('div',{className:'chat-author'},logo,h('strong',null,'FlowPilot'),turn.model&&h('small',null,turn.model),turn.usage&&h('small',null,'≈ '+turn.usage.total_tokens+' tokens'),turn.dropped&&h('small',null,'已截断 '+turn.dropped+' 条历史')),
             turn.answer&&h('div',{className:'chat-text'+(turn===last&&step==='preparing'?' streaming':'')},turn.answer),
             turn.error&&(turn!==last||!notice)&&h('details',{className:'chat-error'},
               h('summary',null,'查看中断原因'),h('p',null,turn.error)),
@@ -252,5 +327,5 @@ export function createGuide(React,{Button},request,upload) {
                 step==='failed'&&button('重新执行',g.retry,true),
                 step==='retry'&&button('查询并继续',g.run,true))))))))
   }
-  return {useGuide,Guide}
+  return {useGuide,Guide,MemoryPanel}
 }

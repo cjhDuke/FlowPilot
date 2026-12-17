@@ -7,8 +7,8 @@ import {paintSky} from './sky.js'
 import {createTrialDialog} from './trial-dialog.js'
 import {documentError,documentHint,documentTypes} from './documents.js'
 import {useNotice} from './notice.js'
-import {createKanban} from './kanban.js'
-import {createGitTree} from './git-tree.js?v=glisse5'
+import {createKanban} from './kanban.js?v=glisse9'
+import {createGitTree} from './git-tree.js?v=glisse9'
 import {createCollaboration} from './collaboration.js'
 import {loadUiSettings, useUiSettings, createUnifiedSettings} from './app-settings.js'
 import {createHomeCode} from './home-code.js'
@@ -48,7 +48,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
   const {useModels,Selectors,Settings,ModelSettingsForm}=createModelSettings(React,glass,Choice,request)
   const UnifiedSettings = createUnifiedSettings(React, glass, Choice, ModelSettingsForm)
   const RunActions=createRunActions(React,glass)
-  const {useGuide,Guide}=createGuide(React,glass,request,upload)
+  const {useGuide,Guide,MemoryPanel}=createGuide(React,glass,request,upload)
   const TrialDialog = createTrialDialog(React,glass,request)
   const Kanban=createKanban(React,glass,request,Choice)
   const GitTree=createGitTree(React,glass,request,Choice)
@@ -306,6 +306,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
         h(SidebarInset,{className:'fp-inset'},
           // 右上角轻量历史按钮 (仅在非desk非workbench页展示，或按需常驻)
           page===0 && h('div',{className:'fp-top-actions',style:{position:'absolute',top:'20px',right:'24px',zIndex:10}},
+            !chatting && btn(guide.memOpen?'收起记忆':'记忆',()=>{guide.setMemOpen(!guide.memOpen);if(!guide.memOpen)guide.loadMemories()},{size:'sm',variant:'outline'}),
             btn('历史',()=>go(3),{size:'sm',variant:'outline',icon:icon('clock'),title:'查看对话历史'})
           ),
           codeMounted && h('iframe',{src:'/workbench/?embedded=1',className:'fp-code-frame',title:'代码工作台',allowTransparency:'true',hidden:page!==4,style:{display:page===4?'block':'none'}}),
@@ -420,7 +421,8 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
                         title:'发送消息（Enter），Shift + Enter 换行',disabled:blocked||guide.step==='retry'||!task.trim()})
                   ): btn('预览计划',start,{className:'prepare-task',variant:'filled',disabled:blocked||!file}))
                 )
-              )
+              ),
+              !chatting && guide.memOpen && h(MemoryPanel,{guide})
             ),
             page===3&&h(React.Fragment,null,
               heading('对话历史',btn('新对话',()=>{newChat();setMode('online');go(0)},{icon:icon('new'),disabled:blocked})),
