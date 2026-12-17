@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import json
+import os
 import re
 import sqlite3
 import threading
@@ -14,6 +16,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
 import cli_agents
+import codex_main_agent
 import key_store
 import providers
 import repositories
@@ -40,10 +43,23 @@ CREATE TABLE IF NOT EXISTS wb_main_agent(
     context_notes TEXT NOT NULL DEFAULT '',
     last_error TEXT NOT NULL DEFAULT '',
     queue_id TEXT NOT NULL DEFAULT '',
+    archived_at TEXT NOT NULL DEFAULT '',
+    harness_type TEXT NOT NULL DEFAULT '',
+    external_session_id TEXT NOT NULL DEFAULT '',
+    external_turn_id TEXT NOT NULL DEFAULT '',
+    run_status TEXT NOT NULL DEFAULT 'idle',
+    run_started TEXT NOT NULL DEFAULT '',
+    run_finished TEXT NOT NULL DEFAULT '',
     created TEXT NOT NULL,
     updated TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_wb_main_agent_status ON wb_main_agent(status, updated);
+
+CREATE TABLE IF NOT EXISTS wb_main_agent_dismissed(
+    requirement_id TEXT PRIMARY KEY,
+    worktree_path TEXT NOT NULL DEFAULT '',
+    deleted_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS wb_main_agent_message(
     id TEXT PRIMARY KEY,
@@ -128,16 +144,21 @@ ROLE_LABELS = {
     "bugfix": "问题修复",
 }
 
+CODEX_EXECUTOR_ID = "codex"
+HARNESS_API = "api_tools"
+HARNESS_CODEX = codex_main_agent.HARNESS_TYPE
+HARNESS_CLI_ONESHOT = "cli_oneshot"
+
 SYSTEM_RULES = """你是绑定到 FlowPilot 需求的“主 Agent”。你是这条需求的负责人：理解需求、决定如何推进、在执行中把可以独立完成的子任务派发给子 Agent、跟踪进度，并把子 Agent 的成果整合成对用户有用的结论。
 
 工作规则：
 1. 需求、分支、Worktree 和验收信息已经打包在上下文中；只把该 Worktree 当作本项目工作目录。
 2. 用户没有明确要求时，不要 commit、push、merge、rebase、reset 或删除文件。
-3. 不得声称执行了当前执行器实际无法执行的操作。模型 API 没有终端工具；CLI Harness 才能在当前工作目录读取、修改和运行命令。
+3. 不得声称执行了当前执行器实际无法执行的操作。模型 API 没有终端工具；Codex CLI 主 Agent 通过结构化会话读取、修改和运行命令；其他 CLI Harness 只在一次性执行模式运行。
 4. 你可以用 delegate_task 把子任务派发给子 Agent。每个子任务要选择一个“子任务类型”，系统会按子任务路由表为这个子任务选执行器；这个分类只描述子任务，不是给整条需求贴标签。路由没有可用执行器时，不要假装已经派发，要说明原因和下一步。
 5. 把任务按“可独立交付的功能切片”拆分，不做事无巨细的拆分：一个子任务应是一条完整、可验收的功能或修复闭环（含必要测试与验证），不是单个文件、函数或机械步骤。用 scope 写清这个功能切片的改动范围与验收边界，方便后续验收和整合；有依赖的子任务按顺序派发，互不依赖的功能切片再并行。不要为了拆而拆，无法清晰独立时整体交给一个子 Agent 或主 Agent 自己完成。派发后用 wait_tasks 等待结果；在给出最终答复前先汇总结果，说明成功、失败和未完成的部分。
 6. 用 update_context_notes 维护跨轮工作记忆：记录需求理解、关键决策、已派发子任务的进展和重要事实，供后续对话继续使用。
-7. 如果当前执行器不能调用工具（例如 CLI Harness 或非 OpenAI 协议的 API），不要声称已派发子任务，直接完成你能做的部分并说明限制。
+7. 如果当前执行器不能调用 FlowPilot 工具（例如非 Codex CLI 或其他协议的 API），不要声称已派发子任务，直接完成你能做的部分并说明限制。
 8. 涉及产品取舍、破坏性操作或超出当前需求范围时，先向用户提出明确问题，不要自行扩大范围。"""
 
 MAX_TOOL_ROUNDS = 8
@@ -501,6 +522,21 @@ def init_tables(conn) -> None:
         conn.execute(
             "ALTER TABLE wb_main_agent ADD COLUMN context_notes TEXT NOT NULL DEFAULT ''"
         )
+    if "archived_at" not in columns:
+        conn.execute(
+            "ALTER TABLE wb_main_agent ADD COLUMN archived_at TEXT NOT NULL DEFAULT ''"
+        )
+    runtime_columns = {
+        "harness_type": "TEXT NOT NULL DEFAULT ''",
+        "external_session_id": "TEXT NOT NULL DEFAULT ''",
+        "external_turn_id": "TEXT NOT NULL DEFAULT ''",
+        "run_status": "TEXT NOT NULL DEFAULT 'idle'",
+        "run_started": "TEXT NOT NULL DEFAULT ''",
+        "run_finished": "TEXT NOT NULL DEFAULT ''",
+    }
+    for name, definition in runtime_columns.items():
+        if name not in columns:
+            conn.execute(f"ALTER TABLE wb_main_agent ADD COLUMN {name} {definition}")
     rule_columns = {
         row["name"] for row in conn.execute("PRAGMA table_info(wb_main_agent_rule)").fetchall()
     }
@@ -535,6 +571,43 @@ def _redact(text: str) -> str:
     value = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+", r"\1[已隐藏]", text)
     value = re.sub(r"(?i)(api[_-]?key|token|secret|password)\s*[=:]\s*[^\s,;]+", r"\1=[已隐藏]", value)
     return value[:1000]
+
+
+def _harness_type_for(kind: str, executor_id: str) -> str:
+    if kind == "api":
+        return HARNESS_API
+    if kind == "cli":
+        if executor_id == CODEX_EXECUTOR_ID:
+            return HARNESS_CODEX
+        return HARNESS_CLI_ONESHOT
+    return ""
+
+
+def _insert_message(
+    conn,
+    agent_id: str,
+    role: str,
+    content: str,
+    metadata: dict | None = None,
+    *,
+    message_id: str = "",
+) -> str:
+    identifier = message_id or str(uuid4())
+    conn.execute(
+        """
+        INSERT INTO wb_main_agent_message(id,agent_id,role,content,metadata,created)
+        VALUES(?,?,?,?,?,?)
+        """,
+        (
+            identifier,
+            agent_id,
+            role,
+            str(content or ""),
+            json.dumps(metadata or {}, ensure_ascii=False, default=str),
+            now(),
+        ),
+    )
+    return identifier
 
 
 def _profile_settings(conn) -> list[dict]:
@@ -916,7 +989,11 @@ def _cli_executors(conn, rules: dict | None = None) -> list[dict]:
                 "在绑定 Worktree 中读取项目文件",
                 "按 Harness 权限修改代码并运行命令",
                 "返回本次执行结果",
-            ],
+            ] + (
+                ["通过结构化会话调用 FlowPilot 协作工具"]
+                if str(agent.get("id") or "") == CODEX_EXECUTOR_ID
+                else []
+            ),
             "custom": bool(agent.get("custom")),
             "invocation": {
                 "readonly": _format_invocation(binary_name, agent.get("readonly_args") or agent.get("args_template")),
@@ -1386,7 +1463,9 @@ def _context_packet(requirement: dict, root: Path, worktree: Path, branch: str, 
     }
 
 
-def ensure_for_requirement(connect, requirement_id: str) -> dict:
+def ensure_for_requirement(
+    connect, requirement_id: str, *, allow_dismissed: bool = False,
+) -> dict:
     with connect() as conn:
         init_tables(conn)
         existing = conn.execute(
@@ -1395,6 +1474,12 @@ def ensure_for_requirement(connect, requirement_id: str) -> dict:
         ).fetchone()
         if existing:
             return _public_agent(existing)
+        dismissed = conn.execute(
+            "SELECT 1 FROM wb_main_agent_dismissed WHERE requirement_id=?",
+            (requirement_id,),
+        ).fetchone()
+        if dismissed and not allow_dismissed:
+            raise HTTPException(410, "主 Agent 会话已永久删除，不会由同步需求自动恢复。")
         row = conn.execute("SELECT * FROM requirement WHERE id=?", (requirement_id,)).fetchone()
         if not row:
             raise HTTPException(404, "需求不存在")
@@ -1433,17 +1518,31 @@ def ensure_for_requirement(connect, requirement_id: str) -> dict:
                 timestamp, timestamp,
             ),
         )
+        if allow_dismissed:
+            conn.execute(
+                "DELETE FROM wb_main_agent_dismissed WHERE requirement_id=?",
+                (requirement_id,),
+            )
         conn.commit()
         return _public_agent(conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone())
 
 
 def sync_claimed_requirements(connect) -> dict:
     with connect() as conn:
+        init_tables(conn)
         rows = conn.execute(
             """
-            SELECT id FROM requirement
-            WHERE status='doing' AND branch<>'' AND worktree<>''
-            ORDER BY updated DESC
+            SELECT r.id FROM requirement r
+            WHERE r.status='doing' AND r.branch<>'' AND r.worktree<>''
+              AND NOT EXISTS (
+                  SELECT 1 FROM wb_main_agent_dismissed d
+                  WHERE d.requirement_id=r.id
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM wb_main_agent a
+                  WHERE a.requirement_id=r.id AND a.archived_at<>''
+              )
+            ORDER BY r.updated DESC
             """
         ).fetchall()
     items = []
@@ -1458,11 +1557,18 @@ def sync_claimed_requirements(connect) -> dict:
 
 def _public_agent(row) -> dict:
     data = dict(row)
+    if not data.get("harness_type"):
+        data["harness_type"] = _harness_type_for(
+            data.get("executor_kind") or "", data.get("executor_id") or "",
+        )
+    if not data.get("run_status"):
+        data["run_status"] = "idle"
     try:
         context = json.loads(data.pop("context_json", "{}") or "{}")
     except (TypeError, json.JSONDecodeError):
         context = {}
     data["context_packet"] = context
+    data["archived"] = bool(data.get("archived_at"))
     return data
 
 
@@ -1511,6 +1617,9 @@ def _main_executor_context(agent: dict, catalog: dict) -> dict:
         "name": agent.get("executor_name") or (selected or {}).get("name") or agent["executor_id"],
         "model": agent.get("model") or "",
         "execution_mode": agent.get("execution_mode") or "code",
+        "harness_type": agent.get("harness_type") or "",
+        "external_session_id": agent.get("external_session_id") or "",
+        "run_status": agent.get("run_status") or "idle",
         "source": (selected or {}).get("source") or "未标注",
         "route_permissions": (selected or {}).get("route_permissions") or [],
         "worktree_access": bool((selected or {}).get("worktree_access")),
@@ -1556,9 +1665,11 @@ def _api_protocol(conn, executor_id: str) -> str:
 
 
 def _tool_calling_enabled(conn, agent: dict) -> bool:
-    if agent.get("executor_kind") != "api":
-        return False
-    return _api_protocol(conn, agent.get("executor_id") or "") == "openai"
+    if agent.get("executor_kind") == "cli":
+        return str(agent.get("executor_id") or "") == CODEX_EXECUTOR_ID
+    if agent.get("executor_kind") == "api":
+        return _api_protocol(conn, agent.get("executor_id") or "") == "openai"
+    return False
 
 
 def _context_summary(agent: dict, conn) -> dict:
@@ -1597,6 +1708,44 @@ def _context_summary(agent: dict, conn) -> dict:
         for item in catalog.get(group, [])
     ]
     return summary
+
+
+def _route_context_lines(routes: list[dict], *, compact: bool = False) -> list[str]:
+    lines = []
+    for route in routes:
+        preferred = route.get("preferred_detail") or {}
+        fallback_names = [
+            item.get("name") or item.get("id")
+            for item in route.get("fallback_details") or []
+        ]
+        conditions = route.get("hard_conditions") or {}
+        condition_text = [
+            "需要访问绑定项目文件夹" if conditions.get("worktree_access") else "",
+            f"审美≥{conditions['min_aesthetic']}" if conditions.get("min_aesthetic") else "",
+            "来源不同于当前实现者" if conditions.get("source_differs") else "",
+        ]
+        condition_summary = "、".join(item for item in condition_text if item) or "无"
+        preferred_name = preferred.get("name") or "未配置"
+        if preferred and not preferred.get("available", True):
+            preferred_name += "（当前不可用）"
+        if compact:
+            lines.append(
+                f"- {route['task_type']}（{route['title']}，"
+                f"{_route_permission_label(route['permission'])}）："
+                f"首选 {preferred_name}；"
+                f"备选 {' → '.join(fallback_names) or '无'}；"
+                f"硬条件 {condition_summary}；"
+                f"预期产物 {route['expected_output']}。"
+            )
+            continue
+        lines.append(
+            f"- 子任务类型 {route['task_type']}（{route['title']}）：{_route_permission_label(route['permission'])}；"
+            f"首选 {preferred_name}；"
+            f"备选 {' → '.join(fallback_names) or '无'}；"
+            f"硬条件 {condition_summary}；"
+            f"预期产物 {route['expected_output']}。"
+        )
+    return lines
 
 
 def _context_text(agent: dict, conn) -> str:
@@ -1647,37 +1796,20 @@ def _context_text(agent: dict, conn) -> str:
         "## 子任务路由表（主 Agent 派发子任务时使用）",
         "任务路由只用于给主 Agent 派发的子任务选择执行器；它不是给整条需求分类，用户也不会预先指定本次任务类型。",
     ])
-    for route in summary.get("task_routes") or []:
-        preferred = route.get("preferred_detail") or {}
-        fallback_names = [
-            item.get("name") or item.get("id")
-            for item in route.get("fallback_details") or []
-        ]
-        conditions = route.get("hard_conditions") or {}
-        condition_text = [
-            "需要访问绑定的项目文件夹" if conditions.get("worktree_access") else "",
-            f"审美≥{conditions['min_aesthetic']}" if conditions.get("min_aesthetic") else "",
-            "来源不同于当前实现者" if conditions.get("source_differs") else "",
-        ]
-        blocks.append(
-            f"- 子任务类型 {route['task_type']}（{route['title']}）：{_route_permission_label(route['permission'])}；"
-            f"首选 {preferred.get('name') or '未配置'}；"
-            f"备选 {' → '.join(fallback_names) or '无'}；"
-            f"硬条件 {'、'.join(item for item in condition_text if item) or '无'}；"
-            f"预期产物 {route['expected_output']}。"
-        )
+    blocks.extend(_route_context_lines(summary.get("task_routes") or []))
 
     blocks.extend(["", "## 自动派发方式"])
     if summary.get("tool_calling"):
         blocks.extend([
             "- 当前主执行器支持工具调用，可以使用 delegate_task、wait_tasks、list_tasks、update_context_notes。",
+            "- 工具所属 agent_id、Worktree 和权限由 FlowPilot 服务端绑定，不得在参数中自行指定或改写。",
             "- 派发前先判断子任务是否真正独立、边界是否清楚；每个子任务选择一个子任务类型，由系统按路由表决定子 Agent，不要自行编造执行器。",
             "- 派发后继续推进其他工作；需要结果时调用 wait_tasks；最终答复前汇总所有子任务的成功、失败与未完成部分，并整合成结论。",
         ])
     else:
         blocks.extend([
-            "- 当前主执行器不能调用 FlowPilot 工具（自动派发目前仅在 OpenAI 兼容协议的 API 主 Agent 上可用），因此不能派发子 Agent。",
-            "- 直接完成当前执行的范围内能做的工作；不得声称调用了子 Agent。需要实际读写 Worktree 的任务，应让用户把主执行器切换为 CLI Harness。",
+            "- 当前主执行器不能调用 FlowPilot 工具（自动派发目前仅在 Codex CLI 和 OpenAI 兼容协议的 API 主 Agent 上可用），因此不能派发子 Agent。",
+            "- 直接完成当前执行的范围内能做的工作；不得声称调用了子 Agent。需要实际读写 Worktree 的任务，应让用户切换为 Codex CLI 或支持可写模式的 Harness。",
         ])
 
     blocks.extend([
@@ -1747,6 +1879,29 @@ def _context_text(agent: dict, conn) -> str:
         summary.get("delegation_rules") or "未启用额外全局约束。",
     ])
     return "\n".join(blocks)
+
+
+def _codex_route_context(conn) -> tuple[str, str]:
+    routes = _task_routes(conn, executor_catalog(conn, added_only=True))
+    route_lines = _route_context_lines(routes, compact=True)
+    signature = hashlib.sha256("\n".join(route_lines).encode("utf-8")).hexdigest()
+    text = "\n".join([
+        "以下为 FlowPilot 在执行前实时读取的最新子任务路由表。",
+        "若与较早的上下文或历史对话冲突，以本段为准。",
+        *route_lines,
+    ])
+    return signature, text
+
+
+def _codex_last_route_signature(messages: list[dict]) -> str:
+    for message in reversed(messages):
+        if message.get("role") != "assistant":
+            continue
+        metadata = message.get("metadata") or {}
+        if metadata.get("harness_type") != HARNESS_CODEX:
+            continue
+        return str(metadata.get("route_context_signature") or "")
+    return ""
 
 
 def _recent_dialogue(messages: list[dict], *, max_tokens: int = 12000) -> list[dict]:
@@ -1848,6 +2003,37 @@ def _subtask_write_lock(agent_id: str) -> threading.Lock:
         return _SUBTASK_WRITE_LOCKS.setdefault(agent_id, threading.Lock())
 
 
+def _record_subtask_status(conn, agent_id: str, task: dict, status: str) -> str:
+    executor = task.get("executor_name") or task.get("executor_id") or "子 Agent"
+    labels = {
+        "queued": "等待执行",
+        "running": "正在执行",
+        "done": "已完成",
+        "failed": "执行失败",
+    }
+    label = labels.get(status, status)
+    content = f"子任务“{task.get('title') or ''}”{label} · {executor}"
+    if status == "failed" and task.get("error"):
+        content += f"\n{task['error']}"
+    return _insert_message(
+        conn,
+        agent_id,
+        "system",
+        content,
+        {
+            "event": "subtask_status",
+            "task_id": task.get("id") or "",
+            "title": task.get("title") or "",
+            "task_type": task.get("task_type") or "",
+            "status": status,
+            "executor_kind": task.get("executor_kind") or "",
+            "executor_id": task.get("executor_id") or "",
+            "executor_name": executor,
+            "error": task.get("error") or "",
+        },
+    )
+
+
 def _run_subtask(connect, agent_id: str, task_id: str) -> None:
     with _TASK_GATE:
         with connect() as conn:
@@ -1870,11 +2056,16 @@ def _run_subtask(connect, agent_id: str, task_id: str) -> None:
                     (now(), now(), task_id),
                 )
                 conn.commit()
+                _record_subtask_status(conn, agent_id, task, "running")
+                conn.commit()
                 agent_row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
                 if not agent_row:
                     conn.execute(
                         "UPDATE wb_main_agent_task SET status='failed', error=?, finished=?, updated=? WHERE id=?",
                         ("父主 Agent 会话不存在。", now(), now(), task_id),
+                    )
+                    _record_subtask_status(
+                        conn, agent_id, {**task, "error": "父主 Agent 会话不存在。"}, "failed",
                     )
                     conn.commit()
                     return
@@ -1926,13 +2117,22 @@ def _run_subtask(connect, agent_id: str, task_id: str) -> None:
                     """,
                     (status, result, error, now(), now(), task_id),
                 )
+                _record_subtask_status(
+                    conn, agent_id, {**task, "status": status, "error": error}, status,
+                )
                 conn.commit()
         finally:
             if write_lock:
                 write_lock.release()
 
 
-def _wait_for_task_rows(connect, agent_id: str, task_ids: list[str], timeout: float) -> list[dict]:
+def _wait_for_task_rows(
+    connect,
+    agent_id: str,
+    task_ids: list[str],
+    timeout: float,
+    cancel_check=None,
+) -> list[dict]:
     deadline = time.monotonic() + max(0.0, timeout)
     while True:
         tasks = []
@@ -1945,6 +2145,8 @@ def _wait_for_task_rows(connect, agent_id: str, task_ids: list[str], timeout: fl
                 ).fetchall()
             tasks = [_public_task(row) for row in rows]
         if not any(item["status"] in ("queued", "running") for item in tasks):
+            return tasks
+        if cancel_check and cancel_check():
             return tasks
         if time.monotonic() >= deadline:
             return tasks
@@ -2024,6 +2226,19 @@ def _create_subtask(conn, agent: dict, turn_message_id: str, args: dict) -> dict
             model, timestamp, timestamp,
         ),
     )
+    _record_subtask_status(
+        conn,
+        agent["id"],
+        {
+            "id": task_id,
+            "title": title,
+            "task_type": task_type,
+            "executor_kind": selected["kind"],
+            "executor_id": selected["id"],
+            "executor_name": selected.get("name") or selected["id"],
+        },
+        "queued",
+    )
     return {
         "ok": True,
         "task_id": task_id,
@@ -2080,7 +2295,13 @@ def _execute_tool(connect, agent: dict, message_id: str, name: str, raw_args: st
                     (agent["id"],),
                 ).fetchall()
             task_ids = [row["id"] for row in rows]
-        tasks = _wait_for_task_rows(connect, agent["id"], task_ids, timeout)
+        tasks = _wait_for_task_rows(
+            connect,
+            agent["id"],
+            task_ids,
+            timeout,
+            cancel_check=turn_state.get("cancel_check"),
+        )
         turn_state["observed"].update(
             task["id"] for task in tasks if task["status"] in ("done", "failed")
         )
@@ -2186,8 +2407,392 @@ def _run_api_main_loop(connect, agent: dict, connection, api_key: str, dialogue:
     }
 
 
+def _codex_initial_input(messages: list[dict], message_id: str, external_session_id: str) -> str:
+    current = next(
+        (item for item in messages if item.get("id") == message_id),
+        None,
+    )
+    content = str((current or {}).get("content") or "").strip()
+    if external_session_id:
+        return content
+    prior = [
+        item for item in messages
+        if item.get("id") != message_id and item.get("role") in ("user", "assistant")
+    ]
+    if not prior:
+        return content
+    transcript = "\n\n".join(
+        f"{'用户' if item['role'] == 'user' else '主 Agent'}：\n{item['content']}"
+        for item in _recent_dialogue(prior, max_tokens=16000)
+    )
+    return (
+        "## FlowPilot 历史对话\n"
+        + transcript
+        + "\n\n## 当前用户消息\n"
+        + content
+    )
+
+
+def _run_codex_cli_main_loop(
+    connect,
+    agent: dict,
+    message_id: str,
+    messages: list[dict],
+    *,
+    timeout: float,
+    cancel_check=None,
+    on_process=None,
+) -> tuple[str, dict]:
+    external_session_id = str(agent.get("external_session_id") or "")
+    next_input = _codex_initial_input(messages, message_id, external_session_id)
+    delivered_route_signature = (
+        _codex_last_route_signature(messages)
+        if external_session_id
+        else ""
+    )
+    turn_state = {
+        "task_ids": [],
+        "count": 0,
+        "observed": set(),
+        "cancel_check": cancel_check,
+    }
+    tool_specs = codex_main_agent.dynamic_tools(_delegation_tools())
+    tool_names = {item["name"] for item in tool_specs}
+    last_assistant_id = ""
+    last_turn_id = ""
+    rounds = 0
+    final_reply = ""
+
+    def on_event(event):
+        nonlocal external_session_id, last_assistant_id, last_turn_id
+        kind = event.get("type")
+        session_id = str(event.get("external_session_id") or external_session_id)
+        turn_id = str(event.get("external_turn_id") or "")
+        if session_id:
+            external_session_id = session_id
+            agent["external_session_id"] = session_id
+        if turn_id:
+            last_turn_id = turn_id
+        common_meta = {
+            "executor_kind": "cli",
+            "executor_id": CODEX_EXECUTOR_ID,
+            "harness_type": HARNESS_CODEX,
+            "external_session_id": session_id,
+            "external_turn_id": turn_id,
+        }
+        with connect() as conn:
+            if kind == "thread_ready":
+                conn.execute(
+                    """
+                    UPDATE wb_main_agent
+                    SET harness_type=?, external_session_id=?, run_status='running', updated=?
+                    WHERE id=?
+                    """,
+                    (HARNESS_CODEX, session_id, now(), agent["id"]),
+                )
+                row = conn.execute(
+                    "SELECT metadata FROM wb_main_agent_message WHERE id=?",
+                    (message_id,),
+                ).fetchone()
+                metadata = {}
+                if row:
+                    try:
+                        metadata = json.loads(row["metadata"] or "{}")
+                    except (TypeError, json.JSONDecodeError):
+                        metadata = {}
+                metadata.update({
+                    "harness_type": HARNESS_CODEX,
+                    "external_session_id": session_id,
+                    "resumed": bool(event.get("resumed")),
+                })
+                conn.execute(
+                    "UPDATE wb_main_agent_message SET metadata=? WHERE id=?",
+                    (
+                        json.dumps(metadata, ensure_ascii=False, default=str),
+                        message_id,
+                    ),
+                )
+                conn.commit()
+                return
+            if kind == "turn_started":
+                conn.execute(
+                    """
+                    UPDATE wb_main_agent
+                    SET harness_type=?, external_session_id=?, external_turn_id=?,
+                        run_status='running', updated=?
+                    WHERE id=?
+                    """,
+                    (HARNESS_CODEX, session_id, turn_id, now(), agent["id"]),
+                )
+                conn.commit()
+                return
+            if kind == "agent_message":
+                last_assistant_id = _insert_message(
+                    conn,
+                    agent["id"],
+                    "assistant",
+                    str(event.get("text") or ""),
+                    {
+                        **common_meta,
+                        "event": "agent_message",
+                        "item_id": str(event.get("item_id") or ""),
+                        "phase": str(event.get("phase") or ""),
+                    },
+                )
+            elif kind == "tool_call":
+                _insert_message(
+                    conn,
+                    agent["id"],
+                    "tool",
+                    f"调用 FlowPilot 工具 {event.get('tool') or ''}",
+                    {
+                        **common_meta,
+                        "event": "tool_call",
+                        "tool": str(event.get("tool") or ""),
+                        "call_id": str(event.get("call_id") or ""),
+                        "arguments": event.get("arguments") or {},
+                    },
+                )
+            elif kind == "tool_result":
+                result = event.get("result")
+                _insert_message(
+                    conn,
+                    agent["id"],
+                    "tool",
+                    json.dumps(result, ensure_ascii=False, default=str),
+                    {
+                        **common_meta,
+                        "event": "tool_result",
+                        "tool": str(event.get("tool") or ""),
+                        "call_id": str(event.get("call_id") or ""),
+                        "arguments": event.get("arguments") or {},
+                        "success": bool(event.get("success")),
+                        "result": result,
+                    },
+                )
+            elif kind == "command_call":
+                _insert_message(
+                    conn,
+                    agent["id"],
+                    "tool",
+                    f"执行命令：{event.get('command') or ''}",
+                    {
+                        **common_meta,
+                        "event": "command_call",
+                        "item_id": str(event.get("item_id") or ""),
+                        "command": str(event.get("command") or ""),
+                        "cwd": str(event.get("cwd") or ""),
+                    },
+                )
+            elif kind == "command_result":
+                output = str(event.get("output") or "")
+                _insert_message(
+                    conn,
+                    agent["id"],
+                    "tool",
+                    output or "（命令无输出）",
+                    {
+                        **common_meta,
+                        "event": "command_result",
+                        "item_id": str(event.get("item_id") or ""),
+                        "command": str(event.get("command") or ""),
+                        "cwd": str(event.get("cwd") or ""),
+                        "exit_code": event.get("exit_code"),
+                        "status": str(event.get("status") or ""),
+                    },
+                )
+            elif kind == "file_change":
+                changes = event.get("changes") or []
+                _insert_message(
+                    conn,
+                    agent["id"],
+                    "tool",
+                    f"Codex 修改了 {len(changes)} 个文件区域",
+                    {
+                        **common_meta,
+                        "event": "file_change",
+                        "item_id": str(event.get("item_id") or ""),
+                        "status": str(event.get("status") or ""),
+                        "changes": changes,
+                    },
+                )
+            else:
+                return
+            conn.commit()
+
+    def on_tool(name: str, arguments: dict, call_id: str, turn_id: str) -> dict:
+        if name not in tool_names:
+            return {"ok": False, "error": "工具不在 FlowPilot 绑定列表中。"}
+        return _execute_tool(
+            connect,
+            agent,
+            message_id,
+            name,
+            json.dumps(arguments, ensure_ascii=False),
+            turn_state,
+        )
+
+    while rounds < MAX_TOOL_ROUNDS:
+        rounds += 1
+        with connect() as conn:
+            developer_instructions = (
+                SYSTEM_RULES
+                + "\n\n"
+                + _context_text(agent, conn)
+                + "\n\n## FlowPilot 协作工具约束\n"
+                + "- 仅使用服务端提供的四个 FlowPilot 动态工具；不要调用内置多 Agent 工具。\n"
+                + "- delegate_task 的 agent_id、Worktree 和权限均由服务端绑定，不能传入覆盖。\n"
+                + "- 子任务写操作在同一个 Worktree 内按 scope 串行执行；结果可能稍后返回，必须用 wait_tasks 或 list_tasks 读取后再整合。\n"
+            )
+            route_signature, route_context_text = _codex_route_context(conn)
+        application_context = None
+        if not external_session_id:
+            delivered_route_signature = route_signature
+        elif route_signature != delivered_route_signature:
+            application_context = {"flowpilot_task_routes": route_context_text}
+            delivered_route_signature = route_signature
+        result = codex_main_agent.run_turn(
+            worktree=agent["worktree_path"],
+            mode=agent.get("execution_mode") or "code",
+            developer_instructions=developer_instructions,
+            user_input=next_input,
+            application_context=application_context,
+            tools=tool_specs,
+            external_session_id=external_session_id,
+            model=agent.get("model") or "",
+            timeout=timeout,
+            on_event=on_event,
+            on_tool=on_tool,
+            on_process=on_process,
+            cancel_check=cancel_check,
+        )
+        external_session_id = str(result.get("external_session_id") or external_session_id)
+        last_turn_id = str(result.get("external_turn_id") or last_turn_id)
+        final_reply = str(result.get("reply") or "").strip()
+        unread_ids = [
+            task_id for task_id in turn_state["task_ids"]
+            if task_id not in turn_state["observed"]
+        ]
+        if not unread_ids:
+            break
+        if rounds >= MAX_TOOL_ROUNDS:
+            raise ValueError("主 Agent 的连续协作回合超过上限，未整合全部子任务结果。")
+        settled = _wait_for_task_rows(
+            connect,
+            agent["id"],
+            unread_ids,
+            180,
+            cancel_check=cancel_check,
+        )
+        if cancel_check and cancel_check():
+            raise codex_main_agent.MainAgentCancelled("主 Agent 执行已取消。")
+        turn_state["observed"].update(
+            task["id"] for task in settled if task["status"] in ("done", "failed")
+        )
+        turn_state["observed"].update(unread_ids)
+        summary = json.dumps(
+            [_task_result_view(task) for task in settled],
+            ensure_ascii=False,
+        )
+        with connect() as conn:
+            _insert_message(
+                conn,
+                agent["id"],
+                "system",
+                "FlowPilot 已汇总本次派发的子任务进展。",
+                {
+                    "event": "subtask_summary",
+                    "external_session_id": external_session_id,
+                    "external_turn_id": last_turn_id,
+                    "tasks": [_task_result_view(task) for task in settled],
+                },
+            )
+            conn.commit()
+        next_input = (
+            "FlowPilot 已汇总本次派发的子任务进展（系统自动生成）：\n"
+            + summary
+            + "\n这些子任务的结果还没有被你读取。请基于这些结果继续处理，或给出整合后的最终结论；仍在执行的子任务要明确说明。"
+        )
+    if not final_reply:
+        raise ValueError("主 Agent 没有返回可见文本。")
+    final_metadata = {
+        "harness_type": HARNESS_CODEX,
+        "external_session_id": external_session_id,
+        "external_turn_id": last_turn_id,
+        "tool_rounds": rounds,
+        "tools_enabled": True,
+        "delegated_task_ids": list(turn_state["task_ids"]),
+        "route_context_signature": delivered_route_signature,
+        "usage": {},
+    }
+    with connect() as conn:
+        if last_assistant_id:
+            row = conn.execute(
+                "SELECT metadata FROM wb_main_agent_message WHERE id=?",
+                (last_assistant_id,),
+            ).fetchone()
+            metadata = {}
+            if row:
+                try:
+                    metadata = json.loads(row["metadata"] or "{}")
+                except (TypeError, json.JSONDecodeError):
+                    metadata = {}
+            metadata.update(final_metadata)
+            conn.execute(
+                "UPDATE wb_main_agent_message SET metadata=? WHERE id=?",
+                (
+                    json.dumps(metadata, ensure_ascii=False, default=str),
+                    last_assistant_id,
+                ),
+            )
+        else:
+            _insert_message(
+                conn,
+                agent["id"],
+                "assistant",
+                final_reply,
+                final_metadata,
+            )
+        conn.execute(
+            """
+            UPDATE wb_main_agent
+            SET harness_type=?, external_session_id=?, external_turn_id=?, updated=?
+            WHERE id=?
+            """,
+            (
+                HARNESS_CODEX,
+                external_session_id,
+                last_turn_id,
+                now(),
+                agent["id"],
+            ),
+        )
+        conn.commit()
+    return final_reply, final_metadata
+
+
 def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_scheduler) -> None:
     started = time.monotonic()
+    queue_id = scheduler_module.current_queue_id.get() or ""
+
+    def is_cancelled() -> bool:
+        identifier = queue_id
+        if not identifier:
+            identifier = scheduler_module.current_queue_id.get() or ""
+        if not identifier:
+            return False
+        try:
+            return bool(wb_scheduler.is_cancelled(identifier))
+        except Exception:
+            return False
+
+    def on_process(proc):
+        identifier = scheduler_module.current_queue_id.get() or queue_id
+        if identifier:
+            wb_scheduler.register_process(
+                identifier, pid=getattr(proc, "pid", None), proc=proc,
+            )
+
     with connect() as conn:
         row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
         if not row:
@@ -2199,21 +2804,35 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
         if not agent.get("executor_kind") or not agent.get("executor_id"):
             with connect() as c2:
                 c2.execute(
-                    "UPDATE wb_main_agent SET status='error', last_error=?, updated=? WHERE id=?",
-                    ("尚未为主 Agent 选择执行器。", now(), agent_id),
+                    """
+                    UPDATE wb_main_agent
+                    SET status='error', run_status='failed', run_finished=?, last_error=?, updated=?
+                    WHERE id=?
+                    """,
+                    (now(), "尚未为主 Agent 选择执行器。", now(), agent_id),
                 )
             return
         conn.execute(
-            "UPDATE wb_main_agent SET status='running', last_error='', updated=? WHERE id=?",
-            (now(), agent_id),
+            """
+            UPDATE wb_main_agent
+            SET status='running', run_status='starting', run_started=?, run_finished='',
+                external_turn_id='', last_error='', updated=?
+            WHERE id=?
+            """,
+            (now(), now(), agent_id),
         )
         conn.commit()
         dialogue = _recent_dialogue(messages)
         prompt_text = _cli_prompt(agent, conn, messages)
         executor_kind = agent["executor_kind"]
         executor_id = agent["executor_id"]
+        harness_type = (
+            agent.get("harness_type")
+            or _harness_type_for(executor_kind, executor_id)
+        )
         model = agent.get("model") or ""
         worktree_path = agent["worktree_path"]
+        assistant_persisted = False
         try:
             if executor_kind == "api":
                 with connect() as api_conn:
@@ -2224,18 +2843,34 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                 metadata = {
                     "executor_kind": "api",
                     "executor_id": executor_id,
+                    "harness_type": HARNESS_API,
                     "model": connection.model,
                     **loop_meta,
                 }
+            elif executor_kind == "cli" and executor_id == CODEX_EXECUTOR_ID:
+                timeout = max(
+                    1,
+                    int(os.environ.get("FLOWPILOT_MAIN_AGENT_TIMEOUT", "600") or "600"),
+                )
+                content, loop_meta = _run_codex_cli_main_loop(
+                    connect,
+                    agent,
+                    message_id,
+                    messages,
+                    timeout=timeout,
+                    cancel_check=is_cancelled,
+                    on_process=on_process,
+                )
+                metadata = {
+                    "executor_kind": "cli",
+                    "executor_id": executor_id,
+                    "harness_type": HARNESS_CODEX,
+                    "model": model,
+                    **loop_meta,
+                }
+                assistant_persisted = True
             else:
                 with connect() as cli_conn:
-                    def on_process(proc):
-                        queue_id = scheduler_module.current_queue_id.get()
-                        if queue_id:
-                            wb_scheduler.register_process(
-                                queue_id, pid=getattr(proc, "pid", None), proc=proc,
-                            )
-
                     result = cli_agents.execute_cli_agent(
                         executor_id,
                         prompt_text,
@@ -2250,51 +2885,75 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                 metadata = {
                     "executor_kind": "cli",
                     "executor_id": executor_id,
+                    "harness_type": HARNESS_CLI_ONESHOT,
                     "model": model,
                     "exit_code": result.get("exit_code"),
                 }
             if not content:
                 raise ValueError("主 Agent 没有返回文本。")
+            if is_cancelled():
+                raise codex_main_agent.MainAgentCancelled("主 Agent 执行已取消。")
             metadata["elapsed_ms"] = int((time.monotonic() - started) * 1000)
             with connect() as conn:
+                if not assistant_persisted:
+                    _insert_message(
+                        conn, agent_id, "assistant", content, metadata,
+                    )
                 conn.execute(
                     """
-                    INSERT INTO wb_main_agent_message(id, agent_id, role, content, metadata, created)
-                    VALUES(?,?,?,?,?,?)
+                    UPDATE wb_main_agent
+                    SET status='waiting', run_status='completed', run_finished=?,
+                        last_error='', updated=?
+                    WHERE id=?
                     """,
-                    (
-                        str(uuid4()), agent_id, "assistant", content,
-                        json.dumps(metadata, ensure_ascii=False), now(),
-                    ),
-                )
-                conn.execute(
-                    "UPDATE wb_main_agent SET status='waiting', last_error='', updated=? WHERE id=?",
-                    (now(), agent_id),
+                    (now(), now(), agent_id),
                 )
                 conn.commit()
         except Exception as exc:
+            cancelled = isinstance(exc, codex_main_agent.MainAgentCancelled) or is_cancelled()
+            timed_out = isinstance(
+                exc, (codex_main_agent.MainAgentTimeout, TimeoutError),
+            )
+            resume_failed = isinstance(exc, codex_main_agent.MainAgentResumeError)
             error = _redact(str(exc) or exc.__class__.__name__)
+            run_status = (
+                "cancelled" if cancelled
+                else "timeout" if timed_out
+                else "failed"
+            )
             metadata = {
                 "executor_kind": executor_kind,
                 "executor_id": executor_id,
+                "harness_type": harness_type,
                 "model": model,
                 "error": error,
+                "event": "cancelled" if cancelled else "run_error",
+                "resume_failed": resume_failed,
                 "elapsed_ms": int((time.monotonic() - started) * 1000),
             }
             with connect() as conn:
-                conn.execute(
-                    """
-                    INSERT INTO wb_main_agent_message(id, agent_id, role, content, metadata, created)
-                    VALUES(?,?,?,?,?,?)
-                    """,
-                    (
-                        str(uuid4()), agent_id, "system", f"主 Agent 执行失败：{error}",
-                        json.dumps(metadata, ensure_ascii=False), now(),
-                    ),
+                if cancelled:
+                    content = "主 Agent 执行已取消。"
+                    status = "cancelled"
+                    last_error = ""
+                elif timed_out:
+                    content = f"主 Agent 执行超时：{error}"
+                    status = "error"
+                    last_error = error
+                else:
+                    content = f"主 Agent 执行失败：{error}"
+                    status = "error"
+                    last_error = error
+                _insert_message(
+                    conn, agent_id, "system", content, metadata,
                 )
                 conn.execute(
-                    "UPDATE wb_main_agent SET status='error', last_error=?, updated=? WHERE id=?",
-                    (error, now(), agent_id),
+                    """
+                    UPDATE wb_main_agent
+                    SET status=?, run_status=?, run_finished=?, last_error=?, updated=?
+                    WHERE id=?
+                    """,
+                    (status, run_status, now(), last_error, now(), agent_id),
                 )
                 conn.commit()
 
@@ -2329,10 +2988,10 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
                 """
                 UPDATE wb_main_agent
                 SET status='error', last_error='服务重启导致本次主 Agent 执行中断，请重新发送。',
-                    updated=?
+                    run_status='failed', run_finished=?, external_turn_id='', updated=?
                 WHERE status IN ('queued','running')
                 """,
-                (now(),),
+                (now(), now()),
             )
             conn.commit()
 
@@ -2527,10 +3186,25 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
             return {"items": _task_routes(conn)}
 
     @router.get("/main-agents")
-    def list_main_agents():
+    def list_main_agents(view: str = "active"):
+        if view not in ("active", "archived", "all"):
+            raise HTTPException(422, "会话列表范围只能是 active、archived 或 all。")
         with connect() as conn:
+            counts = {
+                "active": conn.execute(
+                    "SELECT COUNT(*) FROM wb_main_agent WHERE archived_at=''"
+                ).fetchone()[0],
+                "archived": conn.execute(
+                    "SELECT COUNT(*) FROM wb_main_agent WHERE archived_at<>''"
+                ).fetchone()[0],
+            }
+            where = (
+                " WHERE archived_at=''" if view == "active"
+                else " WHERE archived_at<>''" if view == "archived"
+                else ""
+            )
             rows = conn.execute(
-                "SELECT * FROM wb_main_agent ORDER BY updated DESC, created DESC"
+                f"SELECT * FROM wb_main_agent{where} ORDER BY updated DESC, created DESC"
             ).fetchall()
             items = []
             for row in rows:
@@ -2544,7 +3218,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
                 ).fetchone()
                 item["last_message"] = dict(last) if last else None
                 items.append(item)
-            return {"items": items}
+            return {"items": items, "counts": counts}
 
     @router.post("/main-agents/sync")
     def sync_main_agents():
@@ -2552,7 +3226,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
 
     @router.post("/main-agents/from-requirement/{requirement_id}")
     def create_main_agent(requirement_id: str):
-        return ensure_for_requirement(connect, requirement_id)
+        return ensure_for_requirement(connect, requirement_id, allow_dismissed=True)
 
     @router.get("/main-agents/{agent_id}")
     def get_main_agent(agent_id: str):
@@ -2565,6 +3239,70 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
             agent["context_packet"] = _context_summary(agent, conn)
             return agent
 
+    @router.post("/main-agents/{agent_id}/archive")
+    def archive_main_agent(agent_id: str):
+        with connect() as conn:
+            row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, "主 Agent 会话不存在")
+            if row["status"] in ("queued", "running"):
+                raise HTTPException(409, "主 Agent 正在执行，完成后再归档。")
+            if not row["archived_at"]:
+                timestamp = now()
+                conn.execute(
+                    "UPDATE wb_main_agent SET archived_at=?, updated=? WHERE id=?",
+                    (timestamp, timestamp, agent_id),
+                )
+                conn.commit()
+            return _public_agent(
+                conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
+            )
+
+    @router.post("/main-agents/{agent_id}/restore")
+    def restore_main_agent(agent_id: str):
+        with connect() as conn:
+            row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, "主 Agent 会话不存在")
+            if row["archived_at"]:
+                conn.execute(
+                    "UPDATE wb_main_agent SET archived_at='', updated=? WHERE id=?",
+                    (now(), agent_id),
+                )
+                conn.commit()
+            return _public_agent(
+                conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
+            )
+
+    @router.delete("/main-agents/{agent_id}")
+    def delete_main_agent(agent_id: str):
+        with connect() as conn:
+            row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, "主 Agent 会话不存在")
+            if row["status"] in ("queued", "running"):
+                raise HTTPException(409, "主 Agent 正在执行，完成后再删除。")
+            timestamp = now()
+            conn.execute("DELETE FROM wb_main_agent_message WHERE agent_id=?", (agent_id,))
+            conn.execute("DELETE FROM wb_main_agent_task WHERE agent_id=?", (agent_id,))
+            conn.execute("DELETE FROM wb_main_agent WHERE id=?", (agent_id,))
+            conn.execute(
+                """
+                INSERT INTO wb_main_agent_dismissed(requirement_id,worktree_path,deleted_at)
+                VALUES(?,?,?)
+                ON CONFLICT(requirement_id) DO UPDATE SET
+                    worktree_path=excluded.worktree_path,
+                    deleted_at=excluded.deleted_at
+                """,
+                (row["requirement_id"], row["worktree_path"], timestamp),
+            )
+            conn.commit()
+            return {
+                "deleted": True,
+                "id": agent_id,
+                "requirement_id": row["requirement_id"],
+            }
+
     @router.put("/main-agents/{agent_id}/executor")
     def choose_main_agent_executor(agent_id: str, payload: ExecutorChoice):
         with connect() as conn:
@@ -2572,17 +3310,40 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
             if not row:
                 raise HTTPException(404, "主 Agent 会话不存在")
             agent = dict(row)
+            if agent["archived_at"]:
+                raise HTTPException(409, "主 Agent 会话已归档，请先恢复后再切换执行器。")
             if agent["status"] in ("queued", "running"):
                 raise HTTPException(409, "主 Agent 正在执行，完成后再切换执行器。")
             kind, name, model, execution_mode = _validate_selection(conn, payload)
+            selection_changed = any((
+                agent["executor_kind"] != kind,
+                agent["executor_id"] != payload.executor_id,
+                (agent.get("model") or "") != model,
+                (agent.get("execution_mode") or "code") != execution_mode,
+            ))
+            harness_type = _harness_type_for(kind, payload.executor_id)
             conn.execute(
                 """
                 UPDATE wb_main_agent
                 SET executor_kind=?, executor_id=?, executor_name=?, model=?, execution_mode=?,
-                    status='waiting', last_error='', updated=?
+                    harness_type=?, status='waiting', run_status='idle', last_error='', updated=?,
+                    external_session_id=?, external_turn_id=?, run_started=?, run_finished=?
                 WHERE id=?
                 """,
-                (kind, payload.executor_id, name, model, execution_mode, now(), agent_id),
+                (
+                    kind,
+                    payload.executor_id,
+                    name,
+                    model,
+                    execution_mode,
+                    harness_type,
+                    now(),
+                    "" if selection_changed else (agent.get("external_session_id") or ""),
+                    "" if selection_changed else (agent.get("external_turn_id") or ""),
+                    "",
+                    "",
+                    agent_id,
+                ),
             )
             conn.commit()
             return _public_agent(conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone())
@@ -2594,6 +3355,8 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
             if not row:
                 raise HTTPException(404, "主 Agent 会话不存在")
             agent = dict(row)
+            if agent["archived_at"]:
+                raise HTTPException(409, "主 Agent 会话已归档，请先恢复后再发送消息。")
             if agent["status"] in ("queued", "running"):
                 raise HTTPException(409, "主 Agent 正在处理上一条消息，请等待完成。")
             if not agent["executor_kind"] or not agent["executor_id"]:
@@ -2604,6 +3367,10 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
                 kind=agent["executor_kind"], executor_id=agent["executor_id"], model=agent["model"],
             ))
             agent["execution_mode"] = execution_mode
+            harness_type = (
+                agent.get("harness_type")
+                or _harness_type_for(agent["executor_kind"], agent["executor_id"])
+            )
             message_id = str(uuid4())
             timestamp = now()
             conn.execute(
@@ -2623,10 +3390,11 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
             conn.execute(
                 """
                 UPDATE wb_main_agent
-                SET execution_mode=?, status='queued', last_error='', updated=?
+                SET execution_mode=?, harness_type=?, status='queued', run_status='queued',
+                    run_started='', run_finished='', external_turn_id='', last_error='', updated=?
                 WHERE id=?
                 """,
-                (execution_mode, timestamp, agent_id),
+                (execution_mode, harness_type, timestamp, agent_id),
             )
             conn.commit()
         queue_item = wb_scheduler.enqueue(
@@ -2650,3 +3418,65 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
                 "queue_id": queue_item.get("id") or "",
                 "status": "queued",
             }
+
+    @router.post("/main-agents/{agent_id}/cancel")
+    def cancel_main_agent(agent_id: str):
+        with connect() as conn:
+            row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, "主 Agent 会话不存在")
+            if row["status"] not in ("queued", "running"):
+                return {
+                    "cancelled": False,
+                    "status": row["status"],
+                    "run_status": row["run_status"],
+                }
+            original_status = row["status"]
+        try:
+            queue_result = wb_scheduler.request_cancel("main_agent", agent_id)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from None
+        queue_status = str(queue_result.get("status") or "")
+        cancelled = queue_status in ("cancelled", "stopped_dispatch")
+        with connect() as conn:
+            timestamp = now()
+            if cancelled:
+                conn.execute(
+                    """
+                    UPDATE wb_main_agent
+                    SET status='cancelled', run_status='cancelled', run_finished=?,
+                        last_error='', updated=?
+                    WHERE id=?
+                    """,
+                    (timestamp, timestamp, agent_id),
+                )
+                if original_status == "queued":
+                    _insert_message(
+                        conn,
+                        agent_id,
+                        "system",
+                        "主 Agent 执行已取消。",
+                        {
+                            "event": "cancelled",
+                            "executor_kind": row["executor_kind"],
+                            "executor_id": row["executor_id"],
+                            "harness_type": row["harness_type"],
+                            "external_session_id": row["external_session_id"],
+                        },
+                    )
+            else:
+                conn.execute(
+                    "UPDATE wb_main_agent SET run_status='cancelling', updated=? WHERE id=?",
+                    (timestamp, agent_id),
+                )
+            conn.commit()
+            current = conn.execute(
+                "SELECT status, run_status FROM wb_main_agent WHERE id=?",
+                (agent_id,),
+            ).fetchone()
+        return {
+            "cancelled": cancelled,
+            "status": current["status"],
+            "run_status": current["run_status"],
+            "queue": queue_result,
+        }

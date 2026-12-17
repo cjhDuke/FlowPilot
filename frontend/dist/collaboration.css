@@ -1,7 +1,9 @@
-/* Collaboration workspace: requirement board and Git topology, same Glisse language. */
-[data-page="5"] .fp-home{padding:0;height:100dvh;overflow:hidden}
+/* Requirement board and Git topology: same Glisse language. */
+[data-page="5"] .fp-home,
+[data-page="8"] .fp-home{padding:0;height:100dvh;overflow:hidden}
 
-[data-page="5"] .fp-inset{height:100dvh;min-height:0;overflow:hidden}
+[data-page="5"] .fp-inset,
+[data-page="8"] .fp-inset{height:100dvh;min-height:0;overflow:hidden}
 .collab-page{
   display:flex;flex-direction:column;min-height:0;height:100%;overflow:hidden;
   box-sizing:border-box;padding:20px clamp(16px,3vw,40px) 26px;
@@ -404,8 +406,10 @@
   .git-view-tools{width:100%;justify-content:space-between}
 }
 @media(max-width:740px){
-  [data-page="5"] .fp-home{height:calc(100dvh - 76px)}
-  [data-page="5"] .fp-inset{height:calc(100dvh - 76px)}
+  [data-page="5"] .fp-home,
+  [data-page="8"] .fp-home{height:calc(100dvh - 76px)}
+  [data-page="5"] .fp-inset,
+  [data-page="8"] .fp-inset{height:calc(100dvh - 76px)}
   .fp-shell .mobile-nav [role=tablist]{--lg-tab-width:clamp(42px,12.2vw,62px)}
   .collab-page{padding:11px 10px 18px}
   .collab-head{padding-bottom:9px;gap:9px}

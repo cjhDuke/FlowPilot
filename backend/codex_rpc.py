@@ -1,10 +1,17 @@
-"""Codex App Server stdio client. A thread has no environment, filesystem tools or approvals requested."""
+"""Codex App Server stdio clients.
+
+``Session`` is the deliberately isolated analysis client. ``MainAgentSession`` is a
+separate structured client for FlowPilot main-agent threads, where dynamic tool
+calls are expected and every access mode is checked explicitly.
+"""
 import json
 import os
 from pathlib import Path
+import queue
 import subprocess
 import tempfile
-from threading import Timer
+from threading import Lock, Thread, Timer
+from time import monotonic
 from contextlib import contextmanager
 
 from agents import AnalysisReport
@@ -12,6 +19,10 @@ from agents import AnalysisReport
 DISABLED = """shell_tool unified_exec apps plugins hooks multi_agent multi_agent_v2
 memories in_app_browser code_mode_host sleep_tool shell_snapshot incremental_tools
 incremental_tools_legacy incremental_tools_legacy_gcp""".split()
+
+MAIN_AGENT_DISABLED = """multi_agent multi_agent_v2 in_app_browser apps plugins hooks
+memories sleep_tool incremental_tools incremental_tools_legacy
+incremental_tools_legacy_gcp""".split()
 
 
 class ProtocolError(RuntimeError):
@@ -189,3 +200,193 @@ def offline_session(binary, port, *, timeout=20):
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait()
+
+
+def check_main_agent_thread(result, *, mode, cwd):
+    """Validate the workspace and sandbox of a persistent main-agent thread."""
+    if mode not in ("readonly", "code"):
+        raise ProtocolError("主 Agent 权限模式无效")
+    thread = result.get("thread") if isinstance(result, dict) else None
+    if not isinstance(thread, dict) or not thread.get("id") or thread.get("ephemeral") is True:
+        raise ProtocolError("主 Agent 外部会话未持久化或缺少 session_id")
+    expected_cwd = Path(cwd).resolve()
+    actual_cwd = result.get("cwd") or thread.get("cwd")
+    try:
+        resolved_cwd = Path(actual_cwd).resolve()
+    except (TypeError, OSError):
+        raise ProtocolError("主 Agent 外部会话缺少工作目录") from None
+    if resolved_cwd != expected_cwd:
+        raise ProtocolError("主 Agent 外部会话未绑定到当前 Worktree")
+    if result.get("approvalPolicy") != "never":
+        raise ProtocolError("主 Agent 外部会话必须关闭交互审批")
+    roots = result.get("runtimeWorkspaceRoots") or []
+    for root in roots:
+        try:
+            if Path(root).resolve() != expected_cwd:
+                raise ProtocolError("主 Agent 外部会话包含当前 Worktree 以外的工作区根目录")
+        except OSError:
+            raise ProtocolError("主 Agent 外部会话工作区路径无效") from None
+    sandbox = result.get("sandbox") or {}
+    sandbox_type = sandbox.get("type")
+    if mode == "readonly":
+        if sandbox_type != "readOnly" or sandbox.get("networkAccess") is not False:
+            raise ProtocolError("只读主 Agent 的沙箱条件不符合要求")
+    else:
+        if sandbox_type != "workspaceWrite":
+            raise ProtocolError("可写主 Agent 的沙箱条件不符合要求")
+        writable = sandbox.get("writableRoots") or []
+        if writable:
+            try:
+                if not any(Path(root).resolve() == expected_cwd for root in writable):
+                    raise ProtocolError("可写主 Agent 的 Worktree 未获得写入范围")
+            except OSError:
+                raise ProtocolError("可写主 Agent 的写入范围无效") from None
+    return thread["id"]
+
+
+class MainAgentSession:
+    """Queued JSON-RPC transport for a structured main-agent app-server process.
+
+    Unlike ``Session`` this class permits server requests, but only forwards
+    them to an explicit callback. The callback is responsible for rejecting
+    anything other than the server-bound dynamic tools.
+    """
+
+    def __init__(
+        self,
+        process,
+        *,
+        on_server_request=None,
+        on_notification=None,
+        max_line_bytes: int = 8 * 1024 * 1024,
+    ):
+        self.process = process
+        self.number = 0
+        self._send_lock = Lock()
+        self._events: queue.Queue = queue.Queue()
+        self._ignored_responses: set[int] = set()
+        self._on_server_request = on_server_request
+        self._on_notification = on_notification
+        self._max_line_bytes = max_line_bytes
+        self._reader = Thread(
+            target=self._read_loop,
+            daemon=True,
+            name="flowpilot-codex-main-reader",
+        )
+        self._reader.start()
+
+    def _read_loop(self):
+        try:
+            while True:
+                raw = self.process.stdout.readline(self._max_line_bytes)
+                if not raw:
+                    self._events.put(("eof", None))
+                    return
+                if len(raw) >= self._max_line_bytes or not raw.endswith(b"\n"):
+                    raise ProtocolError("App Server 事件超过限制或缺少换行")
+                event = json.loads(raw)
+                if not isinstance(event, dict):
+                    raise ProtocolError("App Server 返回了非对象事件")
+                self._events.put(("message", event))
+        except Exception as exc:
+            self._events.put(("error", exc))
+
+    def send(self, message):
+        with self._send_lock:
+            self.process.stdin.write(
+                json.dumps(message, allow_nan=False).encode("utf-8") + b"\n"
+            )
+            self.process.stdin.flush()
+
+    def notify(self, method, params=None):
+        message = {"method": method}
+        if params is not None:
+            message["params"] = params
+        self.send(message)
+
+    def _receive(self, timeout):
+        try:
+            kind, payload = self._events.get(timeout=max(0.0, timeout))
+        except queue.Empty:
+            raise TimeoutError("等待 App Server 事件超时") from None
+        if kind == "error":
+            if isinstance(payload, ProtocolError):
+                raise payload
+            raise ProtocolError(str(payload))
+        if kind == "eof":
+            raise ProtocolError("App Server 会话已结束")
+        return payload
+
+    @staticmethod
+    def _rpc_error(event):
+        error = event.get("error")
+        if isinstance(error, dict):
+            return str(error.get("message") or error.get("code") or "未知协议错误")
+        return str(error or "未知协议错误")
+
+    def _send_error(self, request_id, code, message):
+        self.send({
+            "id": request_id,
+            "error": {"code": code, "message": str(message)[:1000]},
+        })
+
+    def handle_server_request(self, event):
+        request_id = event.get("id")
+        if not isinstance(request_id, (int, str)) or not self._on_server_request:
+            self._send_error(request_id, -32601, "拒绝未授权的服务端请求")
+            raise ProtocolError("拒绝未授权的服务端请求")
+        try:
+            response = self._on_server_request(event)
+        except ProtocolError as exc:
+            self._send_error(request_id, -32601, str(exc))
+            raise
+        except Exception as exc:
+            self._send_error(request_id, -32603, str(exc))
+            raise ProtocolError("处理服务端请求失败") from exc
+        if not isinstance(response, dict):
+            self._send_error(request_id, -32603, "服务端请求响应格式无效")
+            raise ProtocolError("服务端请求响应格式无效")
+        self.send({"id": request_id, "result": response})
+        return response
+
+    def rpc(self, method, params, *, timeout=120):
+        self.number += 1
+        request_id = self.number
+        self.send({"method": method, "params": params, "id": request_id})
+        deadline = monotonic() + max(0.1, timeout)
+        while True:
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"{method} 响应超时")
+            event = self._receive(remaining)
+            if "method" in event:
+                if "id" in event:
+                    self.handle_server_request(event)
+                elif self._on_notification:
+                    self._on_notification(event)
+                continue
+            response_id = event.get("id")
+            if response_id in self._ignored_responses:
+                self._ignored_responses.discard(response_id)
+                continue
+            if response_id != request_id:
+                raise ProtocolError("App Server 响应与请求不匹配")
+            if "error" in event:
+                raise ProtocolError(f"{method} 失败：{self._rpc_error(event)}")
+            if "result" not in event:
+                raise ProtocolError(f"{method} 缺少 result")
+            return event["result"]
+
+    def request_async(self, method, params):
+        self.number += 1
+        request_id = self.number
+        self._ignored_responses.add(request_id)
+        self.send({"method": method, "params": params, "id": request_id})
+        return request_id
+
+    def read_event(self, *, timeout=0.5):
+        return self._receive(timeout)
+
+    def ignore_response(self, request_id):
+        if isinstance(request_id, int):
+            self._ignored_responses.add(request_id)

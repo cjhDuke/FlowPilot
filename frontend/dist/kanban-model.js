@@ -31,6 +31,13 @@ export function visibleCards(cards, query = '') {
   ].join(' ').toLocaleLowerCase().includes(needle))
 }
 
+export function kanbanCacheKey(repo, source = 'local', remote = 'upstream') {
+  const path = String(repo || '').trim()
+  if (!path) return ''
+  const github = source === 'github'
+  return JSON.stringify([path, github ? 'github' : 'local', github ? String(remote || 'upstream') : ''])
+}
+
 export function parseTags(value = '') {
   return [...new Set(String(value).split(/[,，]/).map(tag => tag.trim()).filter(Boolean))].slice(0, 10)
 }

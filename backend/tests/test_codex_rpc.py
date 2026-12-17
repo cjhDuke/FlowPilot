@@ -4,7 +4,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from codex_rpc import Session, ProtocolError, check_thread
+from codex_rpc import (
+    MainAgentSession,
+    ProtocolError,
+    Session,
+    check_main_agent_thread,
+    check_thread,
+)
 from codex_diagnostic import isolate_text, local_responder
 
 
@@ -161,4 +167,114 @@ def test_subscription_session_environment(monkeypatch):
     monkeypatch.setattr(codex_adapter, "probe", lambda: dict(ready=False, reason="未登录"))
     with pytest.raises(RuntimeError, match="未登录"):
         codex_adapter.execute("hello")
+
+
+def main_thread_result(*, mode="readonly", cwd="/work", **overrides):
+    sandbox = (
+        {"type": "readOnly", "networkAccess": False}
+        if mode == "readonly"
+        else {
+            "type": "workspaceWrite",
+            "writableRoots": [cwd],
+            "networkAccess": False,
+            "excludeTmpdirEnvVar": True,
+            "excludeSlashTmp": True,
+        }
+    )
+    return {
+        "thread": {"id": "thread-main", "ephemeral": False, "cwd": cwd},
+        "cwd": cwd,
+        "runtimeWorkspaceRoots": [cwd],
+        "approvalPolicy": "never",
+        "sandbox": sandbox,
+        **overrides,
+    }
+
+
+def test_main_agent_thread_check_enforces_bound_worktree_and_mode():
+    assert check_main_agent_thread(
+        main_thread_result(), mode="readonly", cwd="/work",
+    ) == "thread-main"
+    assert check_main_agent_thread(
+        main_thread_result(mode="code"), mode="code", cwd="/work",
+    ) == "thread-main"
+
+    with pytest.raises(ProtocolError):
+        check_main_agent_thread(
+            main_thread_result(cwd="/other"), mode="readonly", cwd="/work",
+        )
+    with pytest.raises(ProtocolError):
+        check_main_agent_thread(
+            main_thread_result(mode="code"), mode="readonly", cwd="/work",
+        )
+    with pytest.raises(ProtocolError):
+        check_main_agent_thread(
+            main_thread_result(approvalPolicy="on-request"),
+            mode="readonly",
+            cwd="/work",
+        )
+
+
+def test_main_agent_session_routes_only_explicit_dynamic_tool_requests():
+    request = {
+        "method": "item/tool/call",
+        "id": 77,
+        "params": {
+            "threadId": "thread-main",
+            "turnId": "turn-main",
+            "callId": "call-1",
+            "namespace": None,
+            "tool": "delegate_task",
+            "arguments": {"title": "test"},
+        },
+    }
+    process = SimpleNamespace(
+        stdin=io.BytesIO(),
+        stdout=io.BytesIO(
+            json.dumps(request).encode() + b"\n"
+            + json.dumps({"id": 1, "result": {"turn": {"id": "turn-main"}}}).encode() + b"\n"
+        ),
+    )
+    received = []
+    session = MainAgentSession(
+        process,
+        on_server_request=lambda event: (
+            received.append(event),
+            {
+                "contentItems": [{"type": "inputText", "text": "{\"ok\":true}"}],
+                "success": True,
+            },
+        )[1],
+    )
+    assert session.rpc("turn/start", {"threadId": "thread-main"}) == {
+        "turn": {"id": "turn-main"},
+    }
+    assert received[0]["params"]["tool"] == "delegate_task"
+    sent = [json.loads(line) for line in process.stdin.getvalue().splitlines()]
+    assert sent[-1] == {
+        "id": 77,
+        "result": {
+            "contentItems": [{"type": "inputText", "text": "{\"ok\":true}"}],
+            "success": True,
+        },
+    }
+
+
+def test_main_agent_session_rejects_unregistered_server_requests():
+    process = SimpleNamespace(
+        stdin=io.BytesIO(),
+        stdout=io.BytesIO(
+            json.dumps({
+                "method": "item/commandExecution/requestApproval",
+                "id": 9,
+                "params": {},
+            }).encode() + b"\n"
+            + json.dumps({"id": 1, "result": {}}).encode() + b"\n"
+        ),
+    )
+    with pytest.raises(ProtocolError, match="拒绝未授权"):
+        MainAgentSession(process).rpc("turn/start", {})
+    sent = [json.loads(line) for line in process.stdin.getvalue().splitlines()]
+    assert sent[-1]["id"] == 9
+    assert sent[-1]["error"]["code"] == -32601
 

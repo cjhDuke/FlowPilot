@@ -1,5 +1,6 @@
 import json
 import subprocess
+import threading
 from time import sleep
 from uuid import uuid4
 
@@ -7,6 +8,7 @@ from fastapi.testclient import TestClient
 
 import git_tree
 import cli_agents
+import codex_main_agent
 import key_store
 import main_agents
 import providers
@@ -1006,3 +1008,504 @@ def test_cli_rule_controls_main_agent_execution_mode(tmp_path, monkeypatch):
     assert calls[0]["cwd"] == str(worktree)
     assert "独立代码审查" in calls[0]["prompt"]
     assert "不做视觉实现" in calls[0]["prompt"]
+
+
+def codex_cli_agents():
+    return [
+        {
+            "id": "codex",
+            "name": "Codex CLI",
+            "binary": "codex",
+            "installed": True,
+            "custom": False,
+            "version": "0.173.0",
+            "description": "Codex App Server 主 Agent",
+            "args_template": ["exec", "-s", "workspace-write", "-"],
+            "readonly_args": ["exec", "-s", "read-only", "-"],
+            "profile": {
+                "enabled": True,
+                "preferred_roles": ["coding"],
+                "strengths": {"coding": 9},
+                "model_override": "",
+            },
+        },
+        {
+            "id": "child-cli",
+            "name": "Child CLI",
+            "binary": "child-cli",
+            "installed": True,
+            "custom": False,
+            "version": "1.0",
+            "description": "子任务 CLI",
+            "args_template": ["--write", "{prompt}"],
+            "readonly_args": ["--readonly", "{prompt}"],
+            "profile": {
+                "enabled": True,
+                "preferred_roles": ["coding"],
+                "strengths": {"coding": 8},
+                "model_override": "",
+            },
+        },
+    ]
+
+
+def test_codex_cli_main_agent_routes_subtasks_and_syncs_conversation(tmp_path, monkeypatch):
+    client, _ = service(tmp_path)
+    root, worktree, branch = repo_with_worktree(tmp_path)
+    requirement_id = insert_claimed_requirement(
+        client, root, worktree, branch, title="Codex 主 Agent 协作",
+    )
+    agent = client.post(
+        f"{WORKBENCH}/main-agents/from-requirement/{requirement_id}",
+    ).json()
+    monkeypatch.setattr(
+        cli_agents,
+        "list_agents",
+        lambda conn=None, probe_versions=False: codex_cli_agents(),
+    )
+    for executor_id, source in (("codex", "OpenAI"), ("child-cli", "OtherLab")):
+        response = client.put(
+            f"{WORKBENCH}/main-agent-rules/cli/{executor_id}",
+            json={
+                "enabled": True,
+                "source": source,
+                "billing": "membership",
+                "strengths": "实现",
+                "limitations": "",
+                "intelligence": 8,
+                "responsibilities": ["实现"],
+                "main_mode": "code",
+            },
+        )
+        assert response.status_code == 200, response.text
+    route = client.put(
+        f"{WORKBENCH}/main-agent-routes/implementation_general",
+        json={
+            "permission": "code",
+            "preferred": {"kind": "cli", "executor_id": "child-cli"},
+            "fallbacks": [],
+            "hard_conditions": {
+                "worktree_access": True,
+                "source_differs": False,
+                "min_aesthetic": None,
+            },
+            "expected_output": "代码改动与测试结果",
+        },
+    )
+    assert route.status_code == 200, route.text
+    selected = client.put(
+        f"{WORKBENCH}/main-agents/{agent['id']}/executor",
+        json={"kind": "cli", "executor_id": "codex", "model": ""},
+    )
+    assert selected.status_code == 200, selected.text
+    assert selected.json()["harness_type"] == "codex_app_server"
+    assert selected.json()["run_status"] == "idle"
+
+    child_calls = []
+
+    def execute_child(executor, prompt, cwd, timeout=300, conn=None, *, mode="code", **kwargs):
+        child_calls.append({
+            "executor": executor,
+            "mode": mode,
+            "cwd": cwd,
+            "prompt": prompt,
+        })
+        return {
+            "stdout": "CLI 子任务真实结果：已实现并验证。",
+            "stderr": "",
+            "exit_code": 0,
+            "ok": True,
+        }
+
+    monkeypatch.setattr(cli_agents, "execute_cli_agent", execute_child)
+    turn_calls = []
+
+    def run_turn(**kwargs):
+        turn_calls.append({
+            "external_session_id": kwargs["external_session_id"],
+            "user_input": kwargs["user_input"],
+            "developer_instructions": kwargs["developer_instructions"],
+            "application_context": kwargs.get("application_context"),
+            "mode": kwargs["mode"],
+            "tools": [item["name"] for item in kwargs["tools"]],
+        })
+        emit = kwargs["on_event"]
+        index = len(turn_calls)
+        session_id = kwargs["external_session_id"] or "codex-session-1"
+        turn_id = f"codex-turn-{index}"
+        emit({
+            "type": "thread_ready",
+            "external_session_id": session_id,
+            "external_turn_id": "",
+        })
+        emit({
+            "type": "turn_started",
+            "external_session_id": session_id,
+            "external_turn_id": turn_id,
+        })
+        if index == 1:
+            arguments = {
+                "title": "实现会话同步",
+                "task_type": "implementation_general",
+                "instruction": "实现并验证 Codex 主 Agent 的协作流程。",
+                "scope": "仅修改 backend/main_agents.py 与相关测试",
+            }
+            emit({
+                "type": "tool_call",
+                "tool": "delegate_task",
+                "arguments": arguments,
+                "call_id": "call-codex-1",
+                "external_session_id": session_id,
+                "external_turn_id": turn_id,
+            })
+            result = kwargs["on_tool"](
+                "delegate_task", arguments, "call-codex-1", turn_id,
+            )
+            emit({
+                "type": "tool_result",
+                "tool": "delegate_task",
+                "arguments": arguments,
+                "call_id": "call-codex-1",
+                "result": result,
+                "success": result.get("ok"),
+                "external_session_id": session_id,
+                "external_turn_id": turn_id,
+            })
+            reply = "已派发实现子任务。"
+        elif index == 2:
+            assert "CLI 子任务真实结果" in kwargs["user_input"]
+            reply = "最终整合完成：已读取子 Agent 的真实结果。"
+        else:
+            reply = "已在恢复后的外部会话中继续。"
+        emit({
+            "type": "agent_message",
+            "text": reply,
+            "item_id": f"agent-{index}",
+            "external_session_id": session_id,
+            "external_turn_id": turn_id,
+        })
+        return {
+            "harness_type": "codex_app_server",
+            "external_session_id": session_id,
+            "external_turn_id": turn_id,
+            "reply": reply,
+        }
+
+    monkeypatch.setattr(codex_main_agent, "run_turn", run_turn)
+    sent = client.post(
+        f"{WORKBENCH}/main-agents/{agent['id']}/messages",
+        json={"content": "实现 Codex 外部主 Agent 的协作流程。"},
+    )
+    assert sent.status_code == 202, sent.text
+    detail = wait_for_main_agent(client, agent["id"], replies=2)
+    assert detail["harness_type"] == "codex_app_server"
+    assert detail["external_session_id"] == "codex-session-1"
+    assert detail["external_turn_id"] == "codex-turn-2"
+    assert detail["run_status"] == "completed"
+    assert detail["status"] == "waiting"
+    assert turn_calls[0]["external_session_id"] == ""
+    assert turn_calls[0]["application_context"] is None
+    assert "Child CLI" in turn_calls[0]["developer_instructions"]
+    assert turn_calls[0]["mode"] == "code"
+    assert set(turn_calls[0]["tools"]) == {
+        "delegate_task", "wait_tasks", "list_tasks", "update_context_notes",
+    }
+    assert turn_calls[1]["external_session_id"] == "codex-session-1"
+    task = detail["context_packet"]["tasks"][0]
+    assert task["status"] == "done"
+    assert task["executor_id"] == "child-cli"
+    assert task["scope"] == "仅修改 backend/main_agents.py 与相关测试"
+    assert "CLI 子任务真实结果" in task["result"]
+    assert child_calls[0]["executor"] == "child-cli"
+    assert child_calls[0]["mode"] == "code"
+    assert child_calls[0]["cwd"] == str(worktree)
+
+    messages = detail["messages"]
+    assert any(
+        item["metadata"].get("event") == "tool_call"
+        and item["metadata"].get("tool") == "delegate_task"
+        for item in messages
+    )
+    assert any(
+        item["metadata"].get("event") == "tool_result"
+        and item["metadata"].get("success") is True
+        for item in messages
+    )
+    assert any(
+        item["metadata"].get("event") == "subtask_status"
+        and item["metadata"].get("status") == "done"
+        for item in messages
+    )
+    assert any(
+        item["metadata"].get("event") == "subtask_summary"
+        for item in messages
+    )
+    assistant = [item for item in messages if item["role"] == "assistant"][-1]
+    assert assistant["content"] == "最终整合完成：已读取子 Agent 的真实结果。"
+    assert assistant["metadata"]["external_session_id"] == "codex-session-1"
+    assert assistant["metadata"]["delegated_task_ids"] == [task["id"]]
+    assert all(
+        item["metadata"].get("event") != "reasoning"
+        for item in messages
+        if item.get("metadata")
+    )
+
+    followup = client.post(
+        f"{WORKBENCH}/main-agents/{agent['id']}/messages",
+        json={"content": "继续整合。"},
+    )
+    assert followup.status_code == 202, followup.text
+    detail = wait_for_main_agent(client, agent["id"], replies=3)
+    assert turn_calls[2]["external_session_id"] == "codex-session-1"
+    assert turn_calls[2]["application_context"] is None
+    assert turn_calls[2]["user_input"] == "继续整合。"
+    assert detail["external_turn_id"] == "codex-turn-3"
+    assert detail["messages"][-1]["content"] == "已在恢复后的外部会话中继续。"
+
+    changed_route = client.put(
+        f"{WORKBENCH}/main-agent-routes/implementation_general",
+        json={
+            "permission": "code",
+            "preferred": {"kind": "cli", "executor_id": "codex"},
+            "fallbacks": [],
+            "hard_conditions": {
+                "worktree_access": True,
+                "source_differs": False,
+                "min_aesthetic": None,
+            },
+            "expected_output": "代码改动与测试结果",
+        },
+    )
+    assert changed_route.status_code == 200, changed_route.text
+    refreshed = client.post(
+        f"{WORKBENCH}/main-agents/{agent['id']}/messages",
+        json={"content": "按刚保存的路由继续。"},
+    )
+    assert refreshed.status_code == 202, refreshed.text
+    wait_for_main_agent(client, agent["id"], replies=4)
+    refreshed_context = turn_calls[3]["application_context"]
+    assert refreshed_context and set(refreshed_context) == {"flowpilot_task_routes"}
+    implementation_line = next(
+        line
+        for line in refreshed_context["flowpilot_task_routes"].splitlines()
+        if "implementation_general" in line
+    )
+    assert "Codex CLI" in implementation_line
+    assert "Child CLI" not in implementation_line
+
+    unchanged = client.post(
+        f"{WORKBENCH}/main-agents/{agent['id']}/messages",
+        json={"content": "路由没有变化，再确认一次。"},
+    )
+    assert unchanged.status_code == 202, unchanged.text
+    wait_for_main_agent(client, agent["id"], replies=5)
+    assert turn_calls[4]["application_context"] is None
+
+
+def test_codex_cli_resume_failure_is_explicit_and_cancel_keeps_session_stopped(
+    tmp_path, monkeypatch,
+):
+    client, _ = service(tmp_path)
+    root, worktree, branch = repo_with_worktree(tmp_path)
+    requirement_id = insert_claimed_requirement(client, root, worktree, branch)
+    agent = client.post(
+        f"{WORKBENCH}/main-agents/from-requirement/{requirement_id}",
+    ).json()
+    monkeypatch.setattr(
+        cli_agents,
+        "list_agents",
+        lambda conn=None, probe_versions=False: codex_cli_agents(),
+    )
+    assert client.put(
+        f"{WORKBENCH}/main-agent-rules/cli/codex",
+        json={
+            "enabled": True,
+            "source": "OpenAI",
+            "billing": "membership",
+            "main_mode": "code",
+        },
+    ).status_code == 200
+    with client.app.state.connect() as conn:
+        conn.execute(
+            """
+            UPDATE wb_main_agent
+            SET executor_kind='cli', executor_id='codex', executor_name='Codex CLI',
+                harness_type='codex_app_server', external_session_id='missing-session',
+                status='waiting', run_status='idle'
+            WHERE id=?
+            """,
+            (agent["id"],),
+        )
+        conn.commit()
+
+    monkeypatch.setattr(
+        codex_main_agent,
+        "run_turn",
+        lambda **kwargs: (_ for _ in ()).throw(
+            codex_main_agent.MainAgentResumeError(
+                "恢复外部 Codex 会话失败（missing-session）：thread not found",
+            )
+        ),
+    )
+    sent = client.post(
+        f"{WORKBENCH}/main-agents/{agent['id']}/messages",
+        json={"content": "继续之前的会话。"},
+    )
+    assert sent.status_code == 202, sent.text
+    detail = None
+    for _ in range(120):
+        detail = client.get(f"{WORKBENCH}/main-agents/{agent['id']}").json()
+        if detail["status"] == "error":
+            break
+        sleep(0.05)
+    assert detail["status"] == "error"
+    assert detail["run_status"] == "failed"
+    assert "恢复外部 Codex 会话失败" in detail["last_error"]
+    assert "missing-session" in detail["last_error"]
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_turn(**kwargs):
+        started.set()
+        release.wait(timeout=10)
+        return {
+            "harness_type": "codex_app_server",
+            "external_session_id": "missing-session",
+            "external_turn_id": "cancelled-turn",
+            "reply": "不应覆盖取消状态",
+        }
+
+    monkeypatch.setattr(codex_main_agent, "run_turn", slow_turn)
+    second = client.post(
+        f"{WORKBENCH}/main-agents/{agent['id']}/messages",
+        json={"content": "启动一个可取消任务。"},
+    )
+    assert second.status_code == 202, second.text
+    assert started.wait(timeout=5)
+    cancelled = client.post(f"{WORKBENCH}/main-agents/{agent['id']}/cancel")
+    assert cancelled.status_code == 200, cancelled.text
+    assert cancelled.json()["cancelled"] is True
+    detail = client.get(f"{WORKBENCH}/main-agents/{agent['id']}").json()
+    assert detail["status"] == "cancelled"
+    assert detail["run_status"] == "cancelled"
+    release.set()
+    sleep(0.25)
+    detail = client.get(f"{WORKBENCH}/main-agents/{agent['id']}").json()
+    assert detail["status"] == "cancelled"
+    assert detail["messages"][-1]["metadata"]["event"] == "cancelled"
+
+
+def test_main_agent_sessions_can_be_archived_restored_and_deleted_without_resyncing(
+    tmp_path,
+):
+    client, _ = service(tmp_path)
+    root, worktree, branch = repo_with_worktree(tmp_path)
+    requirement_id = insert_claimed_requirement(client, root, worktree, branch)
+    agent = client.post(
+        f"{WORKBENCH}/main-agents/from-requirement/{requirement_id}"
+    ).json()
+
+    with client.app.state.connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO wb_main_agent_message(id,agent_id,role,content,created)
+            VALUES(?,?,?,?,?)
+            """,
+            ("manage-message", agent["id"], "user", "保留中的测试消息", "2026-12-18T00:00:00+00:00"),
+        )
+        conn.execute(
+            """
+            INSERT INTO wb_main_agent_task(
+                id,agent_id,title,task_type,instruction,executor_kind,executor_id,created,updated
+            ) VALUES(?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                "manage-task", agent["id"], "测试子任务", "testing", "验证会话管理",
+                "cli", "fake-harness", "2026-12-18T00:00:00+00:00",
+                "2026-12-18T00:00:00+00:00",
+            ),
+        )
+        conn.execute(
+            "UPDATE wb_main_agent SET status='running' WHERE id=?",
+            (agent["id"],),
+        )
+        conn.commit()
+
+    running_archive = client.post(f"{WORKBENCH}/main-agents/{agent['id']}/archive")
+    assert running_archive.status_code == 409
+    assert "完成后再归档" in running_archive.json()["detail"]
+    running_delete = client.delete(f"{WORKBENCH}/main-agents/{agent['id']}")
+    assert running_delete.status_code == 409
+    assert "完成后再删除" in running_delete.json()["detail"]
+
+    with client.app.state.connect() as conn:
+        conn.execute(
+            "UPDATE wb_main_agent SET status='waiting' WHERE id=?",
+            (agent["id"],),
+        )
+        conn.commit()
+
+    archived = client.post(f"{WORKBENCH}/main-agents/{agent['id']}/archive")
+    assert archived.status_code == 200, archived.text
+    assert archived.json()["archived"] is True
+    assert archived.json()["archived_at"]
+
+    active = client.get(f"{WORKBENCH}/main-agents").json()
+    assert active["items"] == []
+    assert active["counts"] == {"active": 0, "archived": 1}
+    archived_list = client.get(f"{WORKBENCH}/main-agents?view=archived").json()
+    assert [item["id"] for item in archived_list["items"]] == [agent["id"]]
+    assert archived_list["items"][0]["archived"] is True
+
+    archived_message = client.post(
+        f"{WORKBENCH}/main-agents/{agent['id']}/messages",
+        json={"content": "归档后不应发送。"},
+    )
+    assert archived_message.status_code == 409
+    assert "请先恢复" in archived_message.json()["detail"]
+
+    synced = client.post(f"{WORKBENCH}/main-agents/sync")
+    assert synced.status_code == 200, synced.text
+    assert synced.json()["items"] == []
+    still_archived = client.get(f"{WORKBENCH}/main-agents?view=archived").json()
+    assert [item["id"] for item in still_archived["items"]] == [agent["id"]]
+
+    restored = client.post(f"{WORKBENCH}/main-agents/{agent['id']}/restore")
+    assert restored.status_code == 200, restored.text
+    assert restored.json()["archived"] is False
+    assert restored.json()["archived_at"] == ""
+
+    deleted = client.delete(f"{WORKBENCH}/main-agents/{agent['id']}")
+    assert deleted.status_code == 200, deleted.text
+    assert deleted.json()["deleted"] is True
+    assert client.get(f"{WORKBENCH}/main-agents/{agent['id']}").status_code == 404
+    assert client.get(f"{WORKBENCH}/main-agents?view=all").json()["items"] == []
+
+    with client.app.state.connect() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM wb_main_agent_message WHERE agent_id=?",
+            (agent["id"],),
+        ).fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT COUNT(*) FROM wb_main_agent_task WHERE agent_id=?",
+            (agent["id"],),
+        ).fetchone()[0] == 0
+        requirement = conn.execute(
+            "SELECT branch,worktree FROM requirement WHERE id=?",
+            (requirement_id,),
+        ).fetchone()
+        assert requirement["branch"] == branch
+        assert requirement["worktree"] == str(worktree)
+
+    after_delete_sync = client.post(f"{WORKBENCH}/main-agents/sync").json()
+    assert after_delete_sync["items"] == []
+    assert after_delete_sync["errors"] == []
+    assert client.get(f"{WORKBENCH}/main-agents?view=all").json()["items"] == []
+
+    recreated = client.post(
+        f"{WORKBENCH}/main-agents/from-requirement/{requirement_id}"
+    )
+    assert recreated.status_code == 200, recreated.text
+    assert recreated.json()["id"] != agent["id"]
+    assert recreated.json()["archived"] is False
