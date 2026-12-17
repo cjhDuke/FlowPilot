@@ -22,6 +22,11 @@
 .kanban-summary strong{font-size:15px;font-weight:600;color:var(--navy);white-space:nowrap}
 .kanban-summary span{font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .kanban-repo-btn{max-width:260px}
+.kanban-source-badge{
+  font-size:11px;font-weight:600;padding:3px 8px;border-radius:999px;
+  background:#e8eef8;color:#48607f;white-space:nowrap
+}
+.kanban-source-badge.github{background:#e8f1ff;color:#1f5fbf}
 .kanban-search{width:min(300px,36vw);flex:none}
 .kanban-error{margin:0;color:#a12421;font-size:13px;padding:2px 4px}
 .kanban-notice{
@@ -29,7 +34,7 @@
   font-size:12px;line-height:1.55;overflow-wrap:anywhere;
 }
 .kanban-board{
-  display:grid;grid-template-columns:repeat(4,minmax(220px,1fr));gap:13px;
+  display:grid;grid-template-columns:repeat(5,minmax(200px,1fr));gap:13px;
   flex:1;min-height:0;overflow:auto;padding:2px 2px 12px;
 }
 .kanban-column{
@@ -52,7 +57,7 @@
 }
 .kanban-dot{width:7px;height:7px;border-radius:50%;flex:none;background:#7f93ae}
 .kanban-dot.backlog{background:#8493a8}.kanban-dot.doing{background:#4176e6}
-.kanban-dot.review{background:#b07b45}.kanban-dot.done{background:#4f8f6b}
+.kanban-dot.review{background:#b07b45}.kanban-dot.ready{background:#8250df}.kanban-dot.done{background:#4f8f6b}
 .kanban-cards{display:flex;flex-direction:column;gap:8px;overflow-y:auto;min-height:0;padding:1px 2px 4px}
 .kanban-card{
   position:relative;border:1px solid #ffffffd1;border-radius:17px;padding:11px 12px 9px;
@@ -66,6 +71,11 @@
   content:"";position:absolute;inset-inline:5px;top:-5px;height:3px;border-radius:3px;background:#4176e6;
 }
 .kanban-card-top{display:flex;align-items:center;justify-content:space-between;gap:6px}
+.kanban-card-meta{display:flex;align-items:center;gap:6px;min-width:0}
+.kanban-github-link{
+  font-size:11px;font-weight:600;color:#2a5db0;text-decoration:none;white-space:nowrap
+}
+.kanban-github-link:hover{text-decoration:underline}
 .kanban-priority{
   border-radius:999px;padding:2px 8px;font-size:11px;font-weight:600;line-height:1.35;
   background:#e9eef7;color:#435776;
@@ -661,6 +671,11 @@
 .gt-menu-item.danger:hover{background:#fbeceb;color:#c74b3c}
 .gt-menu-sep{border:none;border-top:1px solid #dbe7f5;margin:4px 6px;width:auto}
 .git-worktree-dialog.fp-dialog{--lg-modal-width:min(820px,94vw);--lg-glass:#f6fafff5}
+.gt-current-worktree-note{
+  margin:0 2px 8px;padding:8px 10px;border-radius:10px;
+  color:#5f7591;background:#eaf3ff;border:1px solid #d9e8fb;
+  font-size:11px;line-height:1.55;
+}
 .gt-worktree-list{display:grid;gap:8px;max-height:43vh;overflow:auto;padding:2px}
 .gt-worktree-row{
   display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:12px;

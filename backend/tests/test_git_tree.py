@@ -627,18 +627,43 @@ def test_switch_branch_in_selected_worktree(repository):
     git(repo, "branch", "topic/worktree-switch", "main")
     (worktree / "dirty.txt").write_text("pending\n", encoding="utf-8")
 
-    with pytest.raises(git_tree.GitError, match="未提交改动"):
+    with pytest.raises(git_tree.GitError, match="携带改动切换"):
         git_tree.checkout_branch(
             str(repo), branch="topic/worktree-switch", path=str(worktree),
         )
 
-    (worktree / "dirty.txt").unlink()
     switched = git_tree.checkout_branch(
         str(repo), branch="topic/worktree-switch", path=str(worktree),
+        carry_changes=True,
     )
     assert switched["branch"] == "topic/worktree-switch"
     assert switched["path"] == str(worktree)
+    assert switched["carried_changes"] is True
     assert git(worktree, "branch", "--show-current") == "topic/worktree-switch"
+    assert (worktree / "dirty.txt").read_text(encoding="utf-8") == "pending\n"
+    assert git(worktree, "stash", "list") == ""
+
+
+def test_carry_changes_keeps_stash_when_restore_conflicts(repository):
+    repo, worktree = repository
+    (repo / "README.md").write_text("target branch\n", encoding="utf-8")
+    git(repo, "add", "README.md")
+    git(repo, "commit", "-m", "conflicting target")
+    git(repo, "branch", "topic/restore-conflict", "main")
+    (worktree / "README.md").write_text("dirty local change\n", encoding="utf-8")
+
+    switched = git_tree.checkout_branch(
+        str(repo),
+        branch="topic/restore-conflict",
+        path=str(worktree),
+        carry_changes=True,
+    )
+
+    assert switched["branch"] == "topic/restore-conflict"
+    assert switched["carried_changes"] is False
+    assert switched["restore_conflict"] is True
+    assert switched["stash_ref"] == "stash@{0}"
+    assert "FlowPilot 切换携带改动" in git(worktree, "stash", "list")
 
 
 def test_edit_gitignore_refreshes_commit_files(repository):

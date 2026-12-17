@@ -1,0 +1,54 @@
+name: 需求
+description: 提交一条进入 FlowPilot 需求池的需求
+title: "[需求] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提交后可在 FlowPilot 的 GitHub 需求池中同步。标题会作为需求标题，以下内容合并为需求说明；
+        优先级会映射到 `priority:*` 标签（FlowPilot 写回后以标签为准），状态由负责人和 `fp:*` 标签管理。
+  - type: textarea
+    id: background
+    attributes:
+      label: 背景与问题
+      description: 说明为什么需要这条需求，当前遇到了什么问题。
+      placeholder: 例如：需求池只能保存在本机，团队成员看不到最新进展。
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: 目标与范围
+      description: 说明希望达到的结果，以及本次需要改动和不需要改动的部分。
+      placeholder: 例如：接入 GitHub Issues 作为在线需求池，本地保留缓存和执行关联。
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: 验收标准
+      description: 写出可以验证的完成条件。
+      placeholder: |
+        - [ ] 能从 GitHub 同步 Issue 到需求池
+        - [ ] 状态和负责人与 GitHub 保持一致
+    validations:
+      required: true
+  - type: dropdown
+    id: priority
+    attributes:
+      label: 优先级
+      options:
+        - 高
+        - 中
+        - 低
+      default: 1
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: 补充信息
+      description: 相关链接、依赖、边界条件或其他说明（可选）。
+      placeholder: 依赖 #12，或相关讨论链接。
+    validations:
+      required: false

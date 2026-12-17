@@ -10,6 +10,8 @@ import {useNotice} from './notice.js'
 import {createKanban} from './kanban.js?v=glisse9'
 import {createGitTree} from './git-tree.js?v=glisse9'
 import {createCollaboration} from './collaboration.js'
+import {createMainAgents} from './main-agents.js'
+import {createMainAgentRules} from './main-agent-rules.js'
 import {loadUiSettings, useUiSettings, createUnifiedSettings} from './app-settings.js'
 import {createHomeCode} from './home-code.js'
 
@@ -53,6 +55,8 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
   const Kanban=createKanban(React,glass,request,Choice)
   const GitTree=createGitTree(React,glass,request,Choice)
   const Collaboration=createCollaboration(React,glass,Kanban,GitTree)
+  const MainAgents=createMainAgents(React,glass,Choice)
+  const MainAgentRules=createMainAgentRules(React,glass,Choice)
   const {useHomeCode, BindRepoModal, HomeCodeThread} = createHomeCode(React, glass, Choice)
 
   const logo = h('svg',{viewBox:'0 0 40 40',fill:'currentColor','aria-hidden':true},
@@ -68,19 +72,21 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     },[])
 
     // 定义所有可能的页面项索引
-    // 0: 首页, 1: 流程图, 2: 项目, 3: 对话历史, 4: 协作工作台, 5: Git树
+    // 0: 首页, 1: 流程图, 2: 项目, 3: 对话历史, 4: 协作工作台, 5: 协作开发, 6: 主 Agent, 7: 主 Agent 规则
     const allPages = [
       {value: '0', label: '首页', icon: icon('new')},
       {value: '1', label: '流程图', icon: icon('flow')},
       {value: '4', label: '协作工作台', icon: icon('code')},
+      {value: '6', label: '主 Agent', icon: icon('flow')},
+      {value: '7', label: 'Agent 规则', icon: icon('key')},
       {value: '2', label: '项目', icon: icon('folder')},
       {value: '5', label: '协作开发', icon: icon('branch')},
       {value: '3', label: '对话历史', icon: icon('clock')}
     ]
 
     const activePages = proMode
-      ? allPages // proMode 显示全部 6 项
-      : [allPages[0], allPages[1], allPages[2], allPages[3], allPages[4]] // 普通模式直接显示 5 项：首页(0)、流程图(1)、协作工作台(4)、项目(2)、Git树(5)
+      ? allPages
+      : allPages.filter(item => item.value !== '3')
 
     const nav={value:String(page),onValueChange:v=>go(Number(v)),'aria-label':'主导航'}
     const brand=btn(null,()=>go(0),{className:'fp-brand',icon:logo,title:'FlowPilot','aria-label':'FlowPilot',tint:'#4176e6'})
@@ -118,6 +124,11 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     const [switchTo,requestSwitch]=useState(null)
     const [destination,show]=useState({})
     const [page,go] = useState(0)
+    const [mainAgentTarget,setMainAgentTarget] = useState('')
+    const openMainAgent = React.useCallback(id => {
+      setMainAgentTarget(String(id || ''))
+      go(6)
+    }, [])
     const [railFolded,setRailFolded] = useState(true)
     const railScroll = useRef({content:0,projects:0})
     const [modal,setModal] = useState('')
@@ -311,7 +322,9 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
           ),
           codeMounted && h('iframe',{src:'/workbench/?embedded=1',className:'fp-code-frame',title:'代码工作台',allowTransparency:'true',hidden:page!==4,style:{display:page===4?'block':'none'}}),
           page===5 && h(Collaboration,{models, onDispatchToWorkbench}),
-          !desk && page!==4 && page!==5 && h('main',{key:page,className:'fp-home'+(chatting?' chat-screen':'')},
+          page===6 && h(MainAgents,{initialAgentId:mainAgentTarget,onOpenAgentRules:()=>go(7)}),
+          page===7 && h(MainAgentRules,{onOpenMainAgents:()=>go(6)}),
+          !desk && page!==4 && page!==5 && page!==6 && page!==7 && h('main',{key:page,className:'fp-home'+(chatting?' chat-screen':'')},
             page===0 && h(React.Fragment,null,
               chatting?h(React.Fragment,null,
                 h('div',{className:'chat-header-minimal',style:{marginBottom:'16px',display:'flex',justifyContent:'space-between',alignItems:'center'}},

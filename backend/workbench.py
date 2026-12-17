@@ -30,6 +30,7 @@ import workflow_templates
 import maintenance
 import pty_manager
 import collab_hub
+import main_agents
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS wb_repo(id TEXT PRIMARY KEY, root TEXT UNIQUE);
@@ -447,6 +448,7 @@ def register(app, connect, database, lease, adapter=codex_adapter):
     wb_scheduler = scheduler.WorkbenchScheduler(database, app.state.run_workers, lease=uuid4().hex)
     app.state.workbench_scheduler = wb_scheduler
 
+    main_agents.register(router, connect, database, wb_scheduler)
     changes.register(router, connect, database, lease, app.state.run_workers)
     checks.register(router, connect)
     check_snapshot.register(router, connect)

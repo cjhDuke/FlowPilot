@@ -27,11 +27,31 @@ import memory
 import workbench
 import git_tree
 import git_agent
+import github_issues
 import github_pr
 import kanban
+import main_agents
 
 ROOT = Path(__file__).resolve().parent.parent
 EVIDENCE = ROOT / "examples"
+
+
+def _kanban_settings_view(settings):
+    if settings.get("repo") and settings.get("source") == "github":
+        try:
+            info = github_issues.repo_info(
+                settings["repo"], settings.get("github_remote") or "upstream",
+            )
+        except (github_pr.GitHubError, git_tree.GitError) as error:
+            settings["github_target"] = None
+            settings["github_target_error"] = str(error)
+        else:
+            settings["github_target"] = {
+                "full_name": info["full_name"],
+                "html_url": info["html_url"],
+                "remote": info.get("remote", "origin"),
+            }
+    return settings
 
 
 class LocalStaticFiles(StaticFiles):
@@ -281,6 +301,7 @@ def create_app(database):
         conversations.init(conn)
         memory.init(conn)
         kanban.init(conn)
+        main_agents.init_tables(conn)
         git_tree.init(conn)
         github_pr.init(conn)
         # Serialize recovery with state changes. A live executor holds its own
@@ -418,7 +439,7 @@ def create_app(database):
     @app.get("/api/kanban/settings")
     def kanban_settings():
         with connect() as conn:
-            return kanban.get_board_settings(conn)
+            return _kanban_settings_view(kanban.get_board_settings(conn))
 
     @app.get("/api/kanban/projects")
     def kanban_projects():
@@ -434,7 +455,9 @@ def create_app(database):
             except git_tree.GitError as error:
                 raise HTTPException(422, str(error)) from None
         with connect() as conn:
-            return kanban.save_board_settings(conn, repo)
+            return _kanban_settings_view(kanban.save_board_settings(
+                conn, repo, body.source, body.github_remote,
+            ))
 
     @app.post("/api/kanban/{item_id}/suggest-names")
     def suggest_requirement_names(item_id: str, body: kanban.SuggestNamesRequest, request: Request):
@@ -456,20 +479,49 @@ def create_app(database):
         with connect() as conn:
             card = kanban.require_claimable(conn, item_id)
             board = kanban.get_board_settings(conn)
+            repo_target = card.get("project_repo") or board["repo"]
+            source = kanban.board_source(conn, repo_target)
+            remote = kanban.board_github_remote(conn, repo_target)
         repo = card.get("project_repo") or board["repo"]
         if not repo:
             raise HTTPException(409, "这条需求还没有绑定项目仓库。")
+        login = ""
+        if source == "github":
+            if not card.get("github_number"):
+                raise HTTPException(409, "这条需求没有关联 GitHub Issue，无法领取。")
+            try:
+                with connect() as conn:
+                    login = github_issues.current_login(conn)
+                    claimed = github_issues.update_issue(
+                        conn, repo, {**card, "status": "doing", "assignee": login}, remote=remote,
+                    )
+            except github_pr.GitHubError as error:
+                raise HTTPException(error.status_code, str(error)) from None
+            except git_tree.GitError as error:
+                raise HTTPException(422, str(error)) from None
+            if claimed.get("assignee") != login or claimed.get("status") != "doing":
+                raise HTTPException(409, "这条 GitHub 需求已被其他成员领取。")
         try:
             created = git_tree.claim_worktree(
                 repo=repo, branch=body.branch.strip() or kanban.claim_branch(item_id),
                 path=body.path,
             )
         except git_tree.GitError as error:
+            if source == "github":
+                try:
+                    with connect() as conn:
+                        github_issues.update_issue(conn, repo, card, remote=remote)
+                except (github_pr.GitHubError, git_tree.GitError):
+                    pass
             raise HTTPException(422, str(error)) from None
-        return kanban.complete_claim(
+        card = kanban.complete_claim(
             connect, item_id, repo=created["repo"],
-            branch=created["branch"], worktree=created["path"],
+            branch=created["branch"], worktree=created["path"], assignee=login or None,
         )
+        main_agent = main_agents.ensure_for_requirement(connect, item_id)
+        card["main_agent_id"] = main_agent["id"]
+        card["main_agent_status"] = main_agent["status"]
+        return card
 
     @app.get("/api/agents/active")
     def active_agents():
