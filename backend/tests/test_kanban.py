@@ -660,7 +660,34 @@ def test_init_migrates_status_check_and_adds_github_columns():
         "INSERT INTO requirement VALUES('old','旧需求','','review','medium','','[]','','','',1000,?,?)",
         (stamp, stamp),
     )
+    connection.execute(
+        """CREATE TABLE requirement_board (
+            id INTEGER PRIMARY KEY CHECK(id=1), repo TEXT NOT NULL DEFAULT '',
+            source TEXT NOT NULL DEFAULT 'local',
+            github_remote TEXT NOT NULL DEFAULT 'upstream', updated TEXT NOT NULL
+        )"""
+    )
+    connection.execute(
+        "INSERT INTO requirement_board VALUES(1,'/repo','github','origin',?)",
+        (stamp,),
+    )
+    connection.execute(
+        """CREATE TABLE requirement_project (
+            repo TEXT PRIMARY KEY, source TEXT NOT NULL DEFAULT 'local',
+            github_remote TEXT NOT NULL DEFAULT 'upstream', updated TEXT NOT NULL
+        )"""
+    )
+    connection.execute(
+        "INSERT INTO requirement_project VALUES('/repo','github','origin',?)",
+        (stamp,),
+    )
     kanban.init(connection)
+    assert "github_repo" in {
+        row["name"] for row in connection.execute("PRAGMA table_info(requirement_board)")
+    }
+    assert "github_repo" in {
+        row["name"] for row in connection.execute("PRAGMA table_info(requirement_project)")
+    }
     connection.execute(
         """INSERT INTO requirement
            (id,title,detail,status,priority,assignee,tags,position,created,updated)
@@ -783,6 +810,70 @@ def test_github_board_settings_report_selected_remote_target(api_service, tmp_pa
     loaded = client.get("/api/kanban/settings").json()
     assert loaded["github_remote"] == "upstream"
     assert loaded["github_target"]["full_name"] == "other/demo"
+
+
+def test_github_board_switches_remote_issue_cache_without_mixing_repositories(
+    api_service, tmp_path, monkeypatch,
+):
+    client, _ = api_service
+    repo, _ = _claim_repository(tmp_path)
+    _git(repo, "remote", "set-url", "origin", "https://github.com/acme/demo.git")
+    _git(repo, "remote", "add", "upstream", "https://github.com/other/demo.git")
+    origin_issue = github_issues.normalize_issue({
+        "number": 7,
+        "title": "origin 的需求",
+        "body": "只属于个人远端",
+        "state": "open",
+        "labels": [{"name": "priority:high"}],
+        "assignees": [],
+        "html_url": "https://github.com/acme/demo/issues/7",
+        "created_at": "2026-12-17T08:00:00Z",
+        "updated_at": "2026-12-17T09:00:00Z",
+    }, "acme/demo")
+
+    def pull(conn, repo_path, remote="upstream"):
+        if remote == "origin":
+            return {
+                "repository": {
+                    "full_name": "acme/demo",
+                    "html_url": "https://github.com/acme/demo",
+                },
+                "issues": [origin_issue],
+            }
+        return {
+            "repository": {
+                "full_name": "other/demo",
+                "html_url": "https://github.com/other/demo",
+            },
+            "issues": [],
+        }
+
+    monkeypatch.setattr(github_issues, "pull_issues", pull)
+    saved = client.put("/api/kanban/settings", json={
+        "repo": str(repo), "source": "github", "github_remote": "origin",
+    })
+    assert saved.status_code == 200, saved.text
+    synced = client.post("/api/kanban/github/sync", json={"repo": str(repo)})
+    assert synced.status_code == 200, synced.text
+    assert [item["title"] for item in client.get(
+        "/api/kanban", params={"repo": str(repo)}).json()] == ["origin 的需求"]
+
+    switched = client.put("/api/kanban/settings", json={
+        "repo": str(repo), "source": "github", "github_remote": "upstream",
+    })
+    assert switched.status_code == 200, switched.text
+    assert client.get("/api/kanban", params={"repo": str(repo)}).json() == []
+    upstream_sync = client.post("/api/kanban/github/sync", json={"repo": str(repo)})
+    assert upstream_sync.status_code == 200, upstream_sync.text
+    assert upstream_sync.json()["total"] == 0
+    assert client.get("/api/kanban", params={"repo": str(repo)}).json() == []
+
+    restored = client.put("/api/kanban/settings", json={
+        "repo": str(repo), "source": "github", "github_remote": "origin",
+    })
+    assert restored.status_code == 200, restored.text
+    assert [item["title"] for item in client.get(
+        "/api/kanban", params={"repo": str(repo)}).json()] == ["origin 的需求"]
 
 
 def test_github_board_writes_go_through_issue_api(api_service, tmp_path, monkeypatch):

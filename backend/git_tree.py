@@ -3659,6 +3659,12 @@ def topology(conn, repo=None, integration="", branch="", scope="all", branches=N
             })
     mainline.reverse()
     worktrees = info["worktrees"]
+    checked_out_shas = {
+        item["head"] for item in worktrees
+        if item.get("head") and not item.get("bare")
+    }
+    if info["head"].get("sha"):
+        checked_out_shas.add(info["head"]["sha"])
     repo_key = info["key"]
     notes = _notes(conn, repo_key)
     bases = _worktree_bases(conn, repo_key)
@@ -3755,7 +3761,7 @@ def topology(conn, repo=None, integration="", branch="", scope="all", branches=N
                 seen.add(lane["branch"])
         lanes = matched
         fork_points = {lane["fork"] for lane in lanes if lane["fork"]}
-        keep = {main_sha} | fork_points
+        keep = {main_sha} | fork_points | checked_out_shas
         keep |= _ancestor_set_many(base, focus_shas.values())
         graph_data = {
             "commits": [item for item in graph_data["commits"] if item["sha"] in keep],
@@ -3767,7 +3773,7 @@ def topology(conn, repo=None, integration="", branch="", scope="all", branches=N
         main_ancestors = _ancestor_set(base, main_sha)
         keep = ({item["sha"] for item in graph_data["commits"]
                  if item["sha"] not in main_ancestors}
-                | {main_sha} | fork_points)
+                | {main_sha} | fork_points | checked_out_shas)
         graph_data = {
             "commits": [item for item in graph_data["commits"] if item["sha"] in keep],
             "truncated": graph_data["truncated"],

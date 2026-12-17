@@ -177,6 +177,33 @@ test('topology preserves both merge parents, shared tips and worktree pointers',
   assert.equal(new Set(['a','b','d'].map(s => nodes.get(s).row)).size,3)
 })
 
+test('checked-out worktree branches stay visible after focus ref filtering', () => {
+  const commits = [
+    {sha: 'head', parents: ['base']},
+    {sha: 'base', parents: []},
+  ]
+  const focused = topologyLayout(commits, {
+    main_sha: 'base',
+    head: {sha: 'head', branch: 'codex/cli-main-agent-sessions', detached: false},
+    lanes: [],
+    refs: [{sha: 'base', group: 'branch', name: 'main'}],
+    worktrees: [{
+      head: 'head', branch: 'codex/cli-main-agent-sessions', detached: false,
+      label: '主工作树', bare: false,
+    }],
+  })
+  assert.deepEqual(
+    focused.nodes.get('head').labels.map(ref => ref.name),
+    ['codex/cli-main-agent-sessions'],
+  )
+
+  const detached = topologyLayout(commits, {
+    main_sha: 'base', head: {sha: 'head', detached: true}, lanes: [], refs: [],
+    worktrees: [{head: 'head', branch: '', detached: true, label: '主工作树', bare: false}],
+  })
+  assert.deepEqual(detached.nodes.get('head').labels, [])
+})
+
 test('folding preserves junctions and can reveal every commit', () => {
   const commits = Array.from({length: 18}, (_,i) => ({sha:String(i), parents:i?[String(i-1)]:[]})).reverse()
   const topo = {main_sha:'17', head:{sha:'17'}, lanes:[], refs:[{sha:'3'}], worktrees:[]}

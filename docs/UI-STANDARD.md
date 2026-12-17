@@ -8,7 +8,7 @@
 
 [任务首页](preview/s0/home-wide.png)和[任务详情](preview/s0/detail-wide.png)由 `frontend/workbench/app.jsx` 维护。独立页面只创建一个 React 渲染根和一个 Glisse 实例，直接加载原有 sky.js、press.js、motion.css、Glisse 和 Inter。页面之间共用天空画布。
 
-左侧导航集成代码工作台与**协作开发**。协作开发页内用 `SegmentedControl` 在“需求看板 / Git 树”之间切换，Git 树再用同一控件切换“开发拓扑 / 提交历史”。保持天空背景、胶囊切换、浅玻璃面板与白底阅读区，不新增第二套视觉语言。信息架构、文案、PR/CI反馈及异步保护严格遵循团队标准。
+左侧导航直接提供 **Git 树**、**需求看板**、**Agent 规则**与**主 Agent**，其中 Git 树和需求看板各自独立成页，不再共用页内切换。Git 树用 `SegmentedControl` 在“开发拓扑 / 提交历史”之间切换。保持天空背景、胶囊切换、浅玻璃面板与白底阅读区，不新增第二套视觉语言。信息架构、文案、PR/CI反馈及异步保护严格遵循团队标准。
 
 ## 操作顺序
 
@@ -37,7 +37,7 @@
 | --- | --- |
 | 导航、项目、密钥、文件与草稿 | [shell.js](../frontend/dist/shell.js) 中的 `createShell` 和 `Shell` |
 | 首页、导航、弹窗 | [shell.css](../frontend/dist/shell.css) 中的 `.main-nav`、`.mobile-nav`、`.fp-prompt`、`.fp-dialog` |
-| 协作开发、需求看板、Git 树 | [collaboration.js](../frontend/dist/collaboration.js)、[kanban.js](../frontend/dist/kanban.js)、[git-tree.js](../frontend/dist/git-tree.js) 与 [collaboration.css](../frontend/dist/collaboration.css) |
+| 需求看板、Git 树 | [shell.js](../frontend/dist/shell.js)、[kanban.js](../frontend/dist/kanban.js)、[git-tree.js](../frontend/dist/git-tree.js) 与 [collaboration.css](../frontend/dist/collaboration.css) |
 | 节点、工具、协作、队列、日志 | [paper.css](../frontend/dist/paper.css) 中的 `.flow-node`、`.agent-card`、`.inspector`、`.log-panel` |
 | 切换、按压、展开、减少动态效果 | [motion.css](../frontend/dist/motion.css) 的变量和关键帧，原生按钮按压见 [press.js](../frontend/dist/press.js) |
 

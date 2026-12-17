@@ -1,0 +1,627 @@
+"""Structured Codex CLI runtime for FlowPilot main-Agent sessions.
+
+This is intentionally separate from the read-only analysis path in
+``codex_rpc.Session``. Only the Codex App Server protocol is supported here;
+other CLI products continue to use the legacy one-shot executor.
+"""
+from __future__ import annotations
+
+from collections import deque
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import threading
+from time import monotonic
+
+import codex_adapter
+from codex_rpc import (
+    MAIN_AGENT_DISABLED,
+    MainAgentSession,
+    ProtocolError,
+    check_main_agent_thread,
+)
+
+
+HARNESS_TYPE = "codex_app_server"
+DEFAULT_TIMEOUT = 600
+CANCEL_GRACE_SECONDS = 5.0
+TIMEOUT_GRACE_SECONDS = 3.0
+
+
+class MainAgentRuntimeError(RuntimeError):
+    pass
+
+
+class MainAgentResumeError(MainAgentRuntimeError):
+    pass
+
+
+class MainAgentCancelled(MainAgentRuntimeError):
+    pass
+
+
+class MainAgentTimeout(MainAgentRuntimeError):
+    pass
+
+
+class MainAgentTurnError(MainAgentRuntimeError):
+    pass
+
+
+def _executable(binary: str = "") -> str:
+    if binary:
+        return binary
+    try:
+        found = codex_adapter.executable()
+    except Exception:
+        found = None
+    if not found:
+        for name in ("codex.exe", "codex.cmd", "codex"):
+            found = shutil.which(name)
+            if found:
+                break
+    if not found:
+        raise MainAgentRuntimeError("未检测到本机 Codex CLI，请先安装并登录 Codex。")
+    return str(found)
+
+
+def dynamic_tools(function_tools: list[dict]) -> list[dict]:
+    """Convert the existing function schemas into Codex dynamic tool specs."""
+    result = []
+    seen = set()
+    for item in function_tools:
+        function = item.get("function") if isinstance(item, dict) else None
+        if not isinstance(function, dict):
+            continue
+        name = str(function.get("name") or "").strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        result.append({
+            "type": "function",
+            "name": name,
+            "description": str(function.get("description") or ""),
+            "inputSchema": function.get("parameters") or {"type": "object", "properties": {}},
+        })
+    return result
+
+
+def _sandbox_policy(worktree: str, mode: str) -> dict:
+    if mode == "readonly":
+        return {"type": "readOnly", "networkAccess": False}
+    if mode == "code":
+        return {
+            "type": "workspaceWrite",
+            "writableRoots": [str(Path(worktree).resolve())],
+            "networkAccess": False,
+            "excludeTmpdirEnvVar": False,
+            "excludeSlashTmp": False,
+        }
+    raise MainAgentRuntimeError("主 Agent 权限模式无效。")
+
+
+def _process_args(binary: str) -> list[str]:
+    args = [
+        binary,
+        "app-server",
+        "-c",
+        'web_search="disabled"',
+        "-c",
+        "mcp_servers={}",
+    ]
+    for feature in MAIN_AGENT_DISABLED:
+        args.extend(["--disable", feature])
+    return args
+
+
+def _drain_stderr(stream, target: deque):
+    try:
+        for raw in stream:
+            target.append(raw.decode("utf-8", errors="replace")[-4000:])
+    except Exception:
+        pass
+
+
+def _stop_process(process, *, force: bool = False):
+    if process is None:
+        return
+    if force and getattr(process, "poll", lambda: None)() is None:
+        pid = getattr(process, "pid", None)
+        try:
+            if os.name == "nt" and pid:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            elif hasattr(process, "kill"):
+                process.kill()
+        except Exception:
+            pass
+    try:
+        process.stdin.close()
+    except Exception:
+        pass
+    try:
+        process.wait(timeout=2)
+    except Exception:
+        if hasattr(process, "terminate"):
+            try:
+                process.terminate()
+                process.wait(timeout=1)
+            except Exception:
+                try:
+                    process.kill()
+                except Exception:
+                    pass
+
+
+def _turn_params(
+    thread_id: str,
+    worktree: str,
+    text: str,
+    mode: str,
+    model: str,
+    application_context: dict[str, str] | None = None,
+) -> dict:
+    params = {
+        "threadId": thread_id,
+        "input": [{"type": "text", "text": text, "text_elements": []}],
+        "cwd": worktree,
+        "approvalPolicy": "never",
+        "sandboxPolicy": _sandbox_policy(worktree, mode),
+    }
+    if model:
+        params["model"] = model
+    if application_context:
+        params["additionalContext"] = {
+            str(key): {"kind": "application", "value": str(value)}
+            for key, value in application_context.items()
+        }
+    return params
+
+
+def run_turn(
+    *,
+    worktree: str,
+    mode: str,
+    developer_instructions: str,
+    user_input: str,
+    tools: list[dict],
+    application_context: dict[str, str] | None = None,
+    external_session_id: str = "",
+    model: str = "",
+    timeout: float = DEFAULT_TIMEOUT,
+    binary: str = "",
+    on_event=None,
+    on_tool=None,
+    on_process=None,
+    cancel_check=None,
+    process_factory=None,
+) -> dict:
+    """Run one structured turn and return after a terminal event or interruption."""
+    if mode not in ("readonly", "code"):
+        raise MainAgentRuntimeError("主 Agent 权限模式无效。")
+    worktree_path = Path(worktree)
+    if not worktree_path.is_dir():
+        raise MainAgentRuntimeError("主 Agent 绑定的 Worktree 不存在。")
+    worktree_text = str(worktree_path.resolve())
+    if not user_input.strip():
+        raise MainAgentRuntimeError("主 Agent 用户消息为空。")
+
+    emit = on_event or (lambda _event: None)
+    invoke_tool = on_tool or (lambda *_args: {"ok": False, "error": "未注册工具执行器"})
+    factory = process_factory or subprocess.Popen
+    executable = _executable(binary)
+    process = None
+    stderr_tail = deque(maxlen=20)
+    pending_notifications = deque()
+    tool_names = {
+        str(item.get("name") or "")
+        for item in tools
+        if isinstance(item, dict) and item.get("name")
+    }
+    state = {
+        "thread_id": "",
+        "turn_id": "",
+        "reply": "",
+        "seen_agent_items": set(),
+        "seen_commands": set(),
+        "tool_call_ids": set(),
+        "cancel_started": 0.0,
+        "timeout_started": 0.0,
+    }
+
+    def current_cancelled() -> bool:
+        try:
+            return bool(cancel_check and cancel_check())
+        except Exception:
+            return False
+
+    def emit_tool_result(name, arguments, call_id, turn_id, result, success):
+        emit({
+            "type": "tool_result",
+            "tool": name,
+            "arguments": arguments,
+            "call_id": call_id,
+            "external_session_id": state["thread_id"],
+            "external_turn_id": turn_id,
+            "result": result,
+            "success": success,
+        })
+
+    def handle_server_request(event):
+        method = event.get("method")
+        if method != "item/tool/call":
+            raise ProtocolError(f"拒绝未授权的 Codex 服务端请求：{method or 'unknown'}")
+        params = event.get("params") or {}
+        thread_id = str(params.get("threadId") or "")
+        turn_id = str(params.get("turnId") or "")
+        call_id = str(params.get("callId") or "")
+        namespace = params.get("namespace")
+        name = str(params.get("tool") or "")
+        arguments = params.get("arguments")
+        if arguments is None:
+            arguments = {}
+        if thread_id != state["thread_id"]:
+            raise ProtocolError("动态工具请求不属于当前外部会话。")
+        if state["turn_id"] and turn_id != state["turn_id"]:
+            raise ProtocolError("动态工具请求不属于当前回合。")
+        if not turn_id or not call_id:
+            raise ProtocolError("动态工具请求缺少回合或调用标识。")
+        if namespace not in (None, "") or name not in tool_names:
+            raise ProtocolError("动态工具不在 FlowPilot 绑定列表中。")
+        if not state["turn_id"]:
+            state["turn_id"] = turn_id
+        state["tool_call_ids"].add(call_id)
+        emit({
+            "type": "tool_call",
+            "tool": name,
+            "arguments": arguments,
+            "call_id": call_id,
+            "external_session_id": thread_id,
+            "external_turn_id": turn_id,
+        })
+        try:
+            result = invoke_tool(name, arguments if isinstance(arguments, dict) else {}, call_id, turn_id)
+            if not isinstance(result, dict):
+                result = {"ok": False, "error": "FlowPilot 工具返回了无效结果。"}
+        except Exception as exc:
+            result = {"ok": False, "error": str(exc)[:1000]}
+        success = bool(result.get("ok", True))
+        emit_tool_result(name, arguments, call_id, turn_id, result, success)
+        text = json.dumps(result, ensure_ascii=False, default=str)
+        if len(text) > 100000:
+            text = text[:100000] + "…（结果已截断）"
+        return {
+            "contentItems": [{"type": "inputText", "text": text}],
+            "success": success,
+        }
+
+    def on_notification(event):
+        pending_notifications.append(event)
+
+    def emit_agent_item(item, turn_id):
+        item_id = str(item.get("id") or "")
+        text = str(item.get("text") or "").strip()
+        if not text or (item_id and item_id in state["seen_agent_items"]):
+            return
+        if item_id:
+            state["seen_agent_items"].add(item_id)
+        state["reply"] = text
+        emit({
+            "type": "agent_message",
+            "text": text,
+            "item_id": item_id,
+            "phase": item.get("phase") or "",
+            "external_session_id": state["thread_id"],
+            "external_turn_id": turn_id,
+        })
+
+    def process_notification(event):
+        method = str(event.get("method") or "")
+        params = event.get("params") or {}
+        if params.get("threadId") and params["threadId"] != state["thread_id"]:
+            raise MainAgentTurnError("Codex 事件不属于当前外部会话。")
+        if method == "error":
+            if params.get("turnId") and params["turnId"] != state["turn_id"]:
+                raise MainAgentTurnError("Codex 错误事件不属于当前回合。")
+            if params.get("willRetry"):
+                return None
+            error = params.get("error") or {}
+            message = error.get("message") if isinstance(error, dict) else str(error)
+            raise MainAgentTurnError(message or "Codex 回合执行失败。")
+        if method in ("item/started", "item/completed"):
+            turn_id = str(params.get("turnId") or "")
+            if turn_id != state["turn_id"]:
+                raise MainAgentTurnError("Codex 条目事件不属于当前回合。")
+            item = params.get("item") or {}
+            kind = str(item.get("type") or "")
+            if kind == "agentMessage" and method == "item/completed":
+                emit_agent_item(item, turn_id)
+            elif kind == "commandExecution":
+                item_id = str(item.get("id") or "")
+                if method == "item/started" and item_id not in state["seen_commands"]:
+                    state["seen_commands"].add(item_id)
+                    emit({
+                        "type": "command_call",
+                        "item_id": item_id,
+                        "command": str(item.get("command") or ""),
+                        "cwd": str(item.get("cwd") or ""),
+                        "external_session_id": state["thread_id"],
+                        "external_turn_id": turn_id,
+                    })
+                elif method == "item/completed":
+                    emit({
+                        "type": "command_result",
+                        "item_id": item_id,
+                        "command": str(item.get("command") or ""),
+                        "cwd": str(item.get("cwd") or ""),
+                        "output": str(item.get("aggregatedOutput") or "")[:20000],
+                        "exit_code": item.get("exitCode"),
+                        "status": str(item.get("status") or ""),
+                        "external_session_id": state["thread_id"],
+                        "external_turn_id": turn_id,
+                    })
+            elif kind == "fileChange" and method == "item/completed":
+                emit({
+                    "type": "file_change",
+                    "item_id": str(item.get("id") or ""),
+                    "changes": item.get("changes") or [],
+                    "status": str(item.get("status") or ""),
+                    "external_session_id": state["thread_id"],
+                    "external_turn_id": turn_id,
+                })
+            elif kind == "dynamicToolCall" and method == "item/completed":
+                call_id = str(item.get("id") or "")
+                if call_id and call_id not in state["tool_call_ids"]:
+                    name = str(item.get("tool") or "")
+                    if name in tool_names:
+                        state["tool_call_ids"].add(call_id)
+                        arguments = item.get("arguments") or {}
+                        contents = [
+                            str(content.get("text") or "")
+                            for content in item.get("contentItems") or []
+                            if content.get("type") == "inputText"
+                        ]
+                        text = "\n".join(contents)
+                        try:
+                            result = json.loads(text) if text else {}
+                        except json.JSONDecodeError:
+                            result = {"text": text}
+                        success = bool(item.get("success"))
+                        emit({
+                            "type": "tool_call",
+                            "tool": name,
+                            "arguments": arguments,
+                            "call_id": call_id,
+                            "external_session_id": state["thread_id"],
+                            "external_turn_id": turn_id,
+                        })
+                        emit_tool_result(
+                            name, arguments, call_id, turn_id, result, success,
+                        )
+            # When item/tool/call already handled the request, its dynamicToolCall
+            # lifecycle is ignored to avoid duplicate records. Reasoning and raw
+            # response items are never emitted.
+            return None
+        if method == "turn/completed":
+            turn = params.get("turn") or {}
+            turn_id = str(turn.get("id") or "")
+            if turn_id != state["turn_id"]:
+                raise MainAgentTurnError("Codex 完成事件不属于当前回合。")
+            if params.get("threadId") and params["threadId"] != state["thread_id"]:
+                raise MainAgentTurnError("Codex 完成事件不属于当前外部会话。")
+            for item in turn.get("items") or []:
+                if item.get("type") == "agentMessage":
+                    emit_agent_item(item, turn_id)
+            if state["timeout_started"]:
+                raise MainAgentTimeout(f"Codex CLI 执行超时（{int(timeout)}s）")
+            if current_cancelled() or state["cancel_started"]:
+                raise MainAgentCancelled("主 Agent 执行已取消。")
+            status = str(turn.get("status") or "")
+            if status == "completed":
+                return turn
+            if status == "interrupted":
+                raise MainAgentTurnError("Codex 外部回合被中断。")
+            error = turn.get("error") or {}
+            message = error.get("message") if isinstance(error, dict) else str(error)
+            raise MainAgentTurnError(message or f"Codex 回合结束状态异常：{status or '未知'}")
+        return None
+
+    if current_cancelled():
+        raise MainAgentCancelled("主 Agent 执行已取消。")
+
+    try:
+        process = factory(
+            _process_args(executable),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=worktree_text,
+            env=os.environ.copy(),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if on_process:
+            on_process(process)
+        threading.Thread(
+            target=_drain_stderr,
+            args=(process.stderr, stderr_tail),
+            daemon=True,
+            name="flowpilot-codex-main-stderr",
+        ).start()
+        session = MainAgentSession(
+            process,
+            on_server_request=handle_server_request,
+            on_notification=on_notification,
+        )
+        deadline = monotonic() + max(0.01, float(timeout))
+        session.rpc(
+            "initialize",
+            {
+                "clientInfo": {"name": "flowpilot", "version": "1.2.0"},
+                "capabilities": {"experimentalApi": True},
+            },
+            timeout=min(30.0, float(timeout)),
+        )
+        session.notify("initialized")
+
+        common = {
+            "cwd": worktree_text,
+            "runtimeWorkspaceRoots": [worktree_text],
+            "selectedCapabilityRoots": [],
+            "environments": [],
+            "approvalPolicy": "never",
+            "sandbox": "read-only" if mode == "readonly" else "workspace-write",
+            "developerInstructions": developer_instructions,
+        }
+        if model:
+            common["model"] = model
+        if external_session_id:
+            try:
+                thread_result = session.rpc(
+                    "thread/resume",
+                    {
+                        "threadId": external_session_id,
+                        **common,
+                        "excludeTurns": True,
+                    },
+                    timeout=min(60.0, max(0.05, deadline - monotonic())),
+                )
+            except (ProtocolError, TimeoutError) as exc:
+                raise MainAgentResumeError(
+                    f"恢复外部 Codex 会话失败（{external_session_id}）：{exc}"
+                ) from exc
+            try:
+                thread_id = check_main_agent_thread(
+                    thread_result, mode=mode, cwd=worktree_text,
+                )
+            except ProtocolError as exc:
+                raise MainAgentResumeError(
+                    f"恢复外部 Codex 会话失败（{external_session_id}）：{exc}"
+                ) from exc
+            if thread_id != external_session_id:
+                raise MainAgentResumeError(
+                    f"恢复外部 Codex 会话失败（{external_session_id}）：返回了不同的 session_id。"
+                )
+            state["thread_id"] = thread_id
+            emit({
+                "type": "thread_ready",
+                "external_session_id": thread_id,
+                "resumed": True,
+                "harness_type": HARNESS_TYPE,
+            })
+        else:
+            thread_result = session.rpc(
+                "thread/start",
+                {
+                    **common,
+                    "ephemeral": False,
+                    "dynamicTools": tools,
+                },
+                timeout=min(60.0, max(0.05, deadline - monotonic())),
+            )
+            thread_id = check_main_agent_thread(
+                thread_result, mode=mode, cwd=worktree_text,
+            )
+            state["thread_id"] = thread_id
+            emit({
+                "type": "thread_ready",
+                "external_session_id": thread_id,
+                "resumed": False,
+                "harness_type": HARNESS_TYPE,
+            })
+
+        turn_response = session.rpc(
+            "turn/start",
+            _turn_params(
+                thread_id,
+                worktree_text,
+                user_input,
+                mode,
+                model,
+                application_context,
+            ),
+            timeout=min(60.0, max(0.05, deadline - monotonic())),
+        )
+        turn = turn_response.get("turn") or {}
+        turn_id = str(turn.get("id") or "")
+        if not turn_id:
+            raise MainAgentTurnError("Codex CLI 没有返回 turn_id。")
+        if state["turn_id"] and state["turn_id"] != turn_id:
+            raise MainAgentTurnError("Codex CLI 的回合标识不一致。")
+        state["turn_id"] = turn_id
+        emit({
+            "type": "turn_started",
+            "external_session_id": thread_id,
+            "external_turn_id": turn_id,
+        })
+
+        completed_turn = None
+        while completed_turn is None:
+            while pending_notifications:
+                outcome = process_notification(pending_notifications.popleft())
+                if outcome is not None:
+                    completed_turn = outcome
+                    break
+            if completed_turn is not None:
+                break
+
+            now = monotonic()
+            if current_cancelled() and not state["cancel_started"]:
+                state["cancel_started"] = now
+                session.request_async(
+                    "turn/interrupt",
+                    {"threadId": thread_id, "turnId": turn_id},
+                )
+            if state["cancel_started"] and now - state["cancel_started"] >= CANCEL_GRACE_SECONDS:
+                raise MainAgentCancelled("主 Agent 执行已取消。")
+            if now >= deadline and not state["timeout_started"]:
+                state["timeout_started"] = now
+                session.request_async(
+                    "turn/interrupt",
+                    {"threadId": thread_id, "turnId": turn_id},
+                )
+            if state["timeout_started"] and now - state["timeout_started"] >= TIMEOUT_GRACE_SECONDS:
+                raise MainAgentTimeout(f"Codex CLI 执行超时（{int(timeout)}s）")
+
+            wait_for = min(0.25, max(0.02, deadline - now))
+            try:
+                event = session.read_event(timeout=wait_for)
+            except TimeoutError:
+                continue
+            except ProtocolError as exc:
+                if current_cancelled() or state["cancel_started"]:
+                    raise MainAgentCancelled("主 Agent 执行已取消。") from exc
+                if state["timeout_started"]:
+                    raise MainAgentTimeout(f"Codex CLI 执行超时（{int(timeout)}s）") from exc
+                detail = "".join(stderr_tail).strip()
+                suffix = f"：{detail[-600:]}" if detail else ""
+                raise MainAgentTurnError(f"Codex App Server 会话中断{suffix}") from exc
+            if "method" in event:
+                if "id" in event:
+                    session.handle_server_request(event)
+                else:
+                    pending_notifications.append(event)
+
+        if state["timeout_started"]:
+            raise MainAgentTimeout(f"Codex CLI 执行超时（{int(timeout)}s）")
+        if current_cancelled() or state["cancel_started"]:
+            raise MainAgentCancelled("主 Agent 执行已取消。")
+        if not state["reply"].strip():
+            raise MainAgentTurnError("主 Agent 没有返回可见文本。")
+        return {
+            "harness_type": HARNESS_TYPE,
+            "external_session_id": thread_id,
+            "external_turn_id": turn_id,
+            "reply": state["reply"],
+            "turn": completed_turn,
+        }
+    except TimeoutError as exc:
+        raise MainAgentTimeout(f"Codex CLI 执行超时（{int(timeout)}s）") from exc
+    finally:
+        if process is not None:
+            _stop_process(process)

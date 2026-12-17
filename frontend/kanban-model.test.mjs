@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   COLUMNS, agentConnection, claimBranchName, decompositionAgentOptions, decompositionPayload,
-  moveCard, nextPosition, parseTags, sortCards, suggestedWorktreePath, visibleCards,
+  kanbanCacheKey, moveCard, nextPosition, parseTags, sortCards, suggestedWorktreePath, visibleCards,
 } from './dist/kanban-model.js'
 
 const cards = [
@@ -30,6 +30,20 @@ test('visibleCards searches title, detail, assignee and tags', () => {
   assert.deepEqual(visibleCards(cards, 'api').map(card => card.id), ['b'])
   assert.deepEqual(visibleCards(cards, '上游').map(card => card.id), ['a'])
   assert.deepEqual(visibleCards(cards, '不存在'), [])
+})
+
+test('kanbanCacheKey separates sources and GitHub remotes', () => {
+  const repo = 'D:/Projects/FlowPilot'
+  assert.equal(kanbanCacheKey(''), '')
+  assert.notEqual(kanbanCacheKey(repo, 'local'), kanbanCacheKey(repo, 'github', 'origin'))
+  assert.notEqual(
+    kanbanCacheKey(repo, 'github', 'origin'),
+    kanbanCacheKey(repo, 'github', 'upstream'),
+  )
+  assert.equal(
+    kanbanCacheKey(repo, 'github', 'origin'),
+    kanbanCacheKey(repo, 'github', 'origin'),
+  )
 })
 
 test('nextPosition appends, prepends and inserts between cards', () => {
