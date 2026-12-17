@@ -17,9 +17,11 @@ const output = await build({
   external:shared, minify:true, legalComments:'inline', logLevel:'silent'
 })
 const xyflowCss = createRequire(import.meta.url).resolve('@xyflow/react/dist/style.css')
+const xtermCss = createRequire(import.meta.url).resolve('@xterm/xterm/css/xterm.css')
 const data = [await readFile(join(source, 'index.html'), 'utf8'), output.outputFiles[0].text,
   (await Promise.all([
     readFile(xyflowCss, 'utf8'),
+    readFile(xtermCss, 'utf8'),
     ...['style.css', 'checklist.css', 'review.css', 'flow-workbench.css'].map(name => readFile(join(source, name), 'utf8')),
   ])).join('\n')]
 for (const name of names.slice(1,3)) {

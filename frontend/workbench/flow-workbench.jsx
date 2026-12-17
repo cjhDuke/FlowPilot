@@ -16,6 +16,8 @@ import {
 } from '@xyflow/react';
 
 import { TeamDrawer } from './team-drawer.jsx';
+import { FocusWorkspace } from './focus-workspace.jsx';
+import { DecisionGateBar, CollabMessageDrawer } from './collab-drawer.jsx';
 import { createFlowNodeTypes } from './flow-nodes.jsx';
 import { computeTopologyLayout } from './flow-layout.js';
 import { Checklist } from './checklist.jsx';
@@ -81,6 +83,8 @@ const FlowCanvasContent = React.memo(function FlowCanvasContent({
   handleOpenReport,
   handleConnect,
   handleAddWorkstream,
+  ptySessions,
+  handleOpenWorkspace,
   showToast,
 }) {
   const rfInstanceRef = useRef(null);
@@ -160,7 +164,9 @@ const FlowCanvasContent = React.memo(function FlowCanvasContent({
           ws,
           cliAgents,
           isSelected,
+          ptyState: ptySessions?.[ws.id] || null,
           onSelectNode: () => handleSelectNode(ws),
+          onOpenWorkspace: handleOpenWorkspace,
           onChangeAgentModel: handleChangeAgentModel,
           onRetry: handleLaunch,
           inputPos: Position.Left,
@@ -279,7 +285,7 @@ const FlowCanvasContent = React.memo(function FlowCanvasContent({
     }
 
     return { computedNodes: nodesArr, computedEdges: edgesArr };
-  }, [plan, cliAgents, selectedNodeId, launching, verifying, confirming, posMapRef, handleLaunch, handleVerify, handleRework, handleConfirm, handleIterate, handleSelectNode, handleSelectSpecialNode, handleChangeAgentModel, handleOpenReport]);
+  }, [plan, cliAgents, selectedNodeId, launching, verifying, confirming, posMapRef, ptySessions, handleOpenWorkspace, handleLaunch, handleVerify, handleRework, handleConfirm, handleIterate, handleSelectNode, handleSelectSpecialNode, handleChangeAgentModel, handleOpenReport]);
 
   // Preserve live dragged positions during plan polling
   useEffect(() => {
@@ -563,6 +569,33 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
     }, 2000);
     return () => clearInterval(timer);
   }, [plan, loadPlanDetail]);
+
+  // P0-P1 Focus Workspace (PTY + Diff), Decision Gate & Collab Messages state
+  const [focusWsId, setFocusWsId] = useState(null);
+  const [collabDrawerOpen, setCollabDrawerOpen] = useState(false);
+  const [ptySessions, setPtySessions] = useState({});
+  const collabCall = useCallback((path, options) => call(path, token, options), [call, token]);
+  const handleOpenWorkspace = useCallback((ws) => {
+    const id = typeof ws === 'string' ? ws : (ws?.id || ws?.ws_key);
+    if (id) setFocusWsId(id);
+  }, []);
+
+  useEffect(() => {
+    if (!token) return;
+    let active = true;
+    const fetchSessions = async () => {
+      try {
+        const list = await call('/pty/sessions', token);
+        if (!active || !Array.isArray(list)) return;
+        const map = {};
+        list.forEach((s) => { if (s?.workstream_id) map[s.workstream_id] = s; });
+        setPtySessions(map);
+      } catch {}
+    };
+    fetchSessions();
+    const timer = setInterval(fetchSessions, 3000);
+    return () => { active = false; clearInterval(timer); };
+  }, [token, call]);
 
   // Ready primary agents count
   const readyPrimary = useMemo(() => {
@@ -1341,6 +1374,12 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
             </Button>
           )}
 
+          {plan?.id && (
+            <Button size="sm" onClick={() => setCollabDrawerOpen(true)}>
+              协作消息
+            </Button>
+          )}
+
           {/* More Menu */}
           <div className="relative">
             <Button size="sm" onClick={() => setMoreMenuOpen(!moreMenuOpen)}>
@@ -1433,6 +1472,14 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
 
       {/* 3. Middle React Flow Canvas & Command Bar */}
       <main className="studio fw-container">
+        {plan?.id && (
+          <DecisionGateBar
+            planId={plan.id}
+            workstreams={plan.workstreams || []}
+            call={collabCall}
+            onTakeover={handleOpenWorkspace}
+          />
+        )}
         <ReactFlowProvider>
           <FlowCanvasContent
           plan={plan}
@@ -1453,6 +1500,8 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
           handleOpenReport={handleOpenReport}
           handleConnect={handleConnect}
           handleAddWorkstream={handleAddWorkstream}
+          ptySessions={ptySessions}
+          handleOpenWorkspace={handleOpenWorkspace}
           showToast={showToast}
         />
         </ReactFlowProvider>
@@ -1953,6 +2002,34 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
             </div>
           </div>
         </div>
+      )}
+
+      {/* L2 Focus Workspace Overlay (Portal to document.body to escape parent stacking context) */}
+      {focusWsId && dom.createPortal(
+        <FocusWorkspace
+          wsId={focusWsId}
+          planId={plan?.id}
+          workstreams={plan?.workstreams || []}
+          ptySessions={ptySessions}
+          token={token}
+          call={collabCall}
+          Choice={Choice}
+          onClose={() => setFocusWsId(null)}
+          onOpenCollab={() => setCollabDrawerOpen(true)}
+        />,
+        document.body
+      )}
+
+      {/* Agent Collaboration Message Board Drawer */}
+      {collabDrawerOpen && plan?.id && dom.createPortal(
+        <CollabMessageDrawer
+          planId={plan.id}
+          workstreams={plan?.workstreams || []}
+          call={collabCall}
+          Choice={Choice}
+          onClose={() => setCollabDrawerOpen(false)}
+        />,
+        document.body
       )}
     </div>
   );
