@@ -74,7 +74,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
       {value: '1', label: '流程图', icon: icon('flow')},
       {value: '4', label: '协作工作台', icon: icon('code')},
       {value: '2', label: '项目', icon: icon('folder')},
-      {value: '5', label: 'Git 树', icon: icon('branch')},
+      {value: '5', label: '协作开发', icon: icon('branch')},
       {value: '3', label: '对话历史', icon: icon('clock')}
     ]
 
@@ -135,7 +135,19 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     const [settingsOpen, setSettingsOpen] = useState(false)
     const [settingsInitialTab, setSettingsInitialTab] = useState('general')
 
-    const picker = useRef(null), sky = useRef(null)
+    const picker = useRef(null), sky = useRef(null), codeFrameRef = useRef(null)
+    const cachedRequirement = useRef(null)
+
+    const onDispatchToWorkbench = card => {
+      go(4)
+      const iframe = codeFrameRef.current
+      const payload = { type: 'flowpilot:load-requirement', requirement: card }
+      if (iframe && iframe.contentWindow) {
+        iframe.contentWindow.postMessage(payload, window.location.origin)
+      } else {
+        cachedRequirement.current = payload
+      }
+    }
     React.useLayoutEffect(()=>paintSky(sky.current),[])
     useEffect(()=>installPressMotion(sky.current.parentElement),[])
     const pageRef=useRef(page)
@@ -297,7 +309,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
             btn('历史',()=>go(3),{size:'sm',variant:'outline',icon:icon('clock'),title:'查看对话历史'})
           ),
           codeMounted && h('iframe',{src:'/workbench/?embedded=1',className:'fp-code-frame',title:'代码工作台',allowTransparency:'true',hidden:page!==4,style:{display:page===4?'block':'none'}}),
-          page===5 && h(Collaboration,{models, proMode}),
+          page===5 && h(Collaboration,{models, onDispatchToWorkbench}),
           !desk && page!==4 && page!==5 && h('main',{key:page,className:'fp-home'+(chatting?' chat-screen':'')},
             page===0 && h(React.Fragment,null,
               chatting?h(React.Fragment,null,

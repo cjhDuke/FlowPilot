@@ -14,7 +14,7 @@ test('预览仅替换自己的构建目录，损坏的输入或未知文件不�
   await mkdir(dist, {recursive:true})
   await cp(join(import.meta.dirname,'../scripts/build-workbench.mjs'), build)
   await cp(join(import.meta.dirname,'workbench'), source, {recursive:true})
-  for (const asset of ['vendor', 'fonts', 'sky.js', 'press.js', 'motion.css', 'controls.js', 'documents.js', 'controls.css']) {
+  for (const asset of ['vendor', 'fonts', 'sky.js', 'press.js', 'motion.css', 'controls.js', 'documents.js', 'controls.css', 'kanban.js', 'collaboration.css', 'model-profiles.js']) {
     await cp(join(import.meta.dirname,'dist',asset), join(dist,asset), {recursive:true})
   }
   await writeFile(join(dist, 'index.html'), 'legacy')

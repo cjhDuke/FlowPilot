@@ -3,21 +3,19 @@ import * as runtime from 'react/jsx-runtime';
 import * as dom from 'react-dom';
 import { createGlisse } from '/vendor/glisse.js';
 import { createControls } from '/controls.js';
-import { 
-  ReactFlow, 
-  Background, 
-  MiniMap,
-  Controls, 
-  Position, 
+import { createKanban } from '/kanban.js';
+import { loadProfiles } from '/model-profiles.js';
+import {
+  ReactFlow,
+  Background,
+  Position,
   MarkerType,
   useNodesState,
   useEdgesState,
   ReactFlowProvider,
-  useReactFlow 
 } from '@xyflow/react';
 
 import { TeamDrawer } from './team-drawer.jsx';
-import { RequirementDrawer } from './requirement-drawer.jsx';
 import { createFlowNodeTypes } from './flow-nodes.jsx';
 import { Checklist } from './checklist.jsx';
 import { Review } from './review.jsx';
@@ -26,11 +24,419 @@ import { Templates } from './templates.jsx';
 import { Maintenance } from './maintenance.jsx';
 
 const glass = createGlisse(React, runtime, dom);
-const { Button, Input, SegmentedControl } = glass;
+const { Button, Input, SegmentedControl, Toolbar } = glass;
 const { Choice } = createControls(React, glass, dom.createPortal, () => null);
 
-// Module-level nodeTypes definition to prevent re-mounting
+// Native /api request adapter matching shell.js for direct Kanban reuse
+async function apiRequest(path, method = 'GET', body, key) {
+  const res = await fetch('/api' + path, {
+    method,
+    headers: {
+      ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+      ...(key ? { Authorization: 'Bearer ' + key } : {}),
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw Error(typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail || `HTTP ${res.status}`));
+  }
+  return res.status === 204 ? null : res.json();
+}
+
+const NativeKanban = createKanban(React, glass, apiRequest, Choice);
+
+// Module-level nodeTypes & edge options matching original FlowPilot paper.css / ReactFlow
 const nodeTypes = createFlowNodeTypes(glass);
+const defaultEdgeOptions = {
+  type: 'default',
+  markerEnd: { type: MarkerType.ArrowClosed, color: '#6784ac', width: 13, height: 13 },
+};
+const fitViewOptions = { maxZoom: 1.22, padding: 0.09 };
+
+const toolGlyph = (d) => (
+  <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <path d={d} />
+  </svg>
+);
+
+// Module top-level FlowCanvasContent: prevents ReactFlow unmount/remount on parent polling
+const FlowCanvasContent = React.memo(function FlowCanvasContent({
+  plan,
+  cliAgents,
+  selectedNodeId,
+  verifying,
+  confirming,
+  posMapRef,
+  handleLaunch,
+  handleVerify,
+  handleRework,
+  handleConfirm,
+  handleIterate,
+  handleSelectNode,
+  handleConnect,
+  handleAddWorkstream,
+  showToast,
+}) {
+  const rfInstanceRef = useRef(null);
+  const lastFittedPlanIdRef = useRef(null);
+  const [zoomPct, setZoomPct] = useState(100);
+  const [nodes, setNodes, onNodesChange] = useNodesState([]);
+  const [edges, setEdges, onEdgesChange] = useEdgesState([]);
+
+  const { computedNodes, computedEdges } = useMemo(() => {
+    if (!plan) return { computedNodes: [], computedEdges: [] };
+    const nodesArr = [];
+    const edgesArr = [];
+    const wsList = Array.isArray(plan.workstreams) ? plan.workstreams : [];
+    const status = plan.status || 'draft';
+    const verification = plan.data?.verification || plan.verification;
+    const pid = plan.id || 'default';
+
+    const wsKeyMap = {};
+    wsList.forEach((ws, idx) => {
+      const key = ws.ws_key || ws.id || `idx_${idx}`;
+      const nodeId = `node-ws-${key}`;
+      wsKeyMap[key] = nodeId;
+      if (ws.id) wsKeyMap[ws.id] = nodeId;
+      if (ws.ws_key) wsKeyMap[ws.ws_key] = nodeId;
+    });
+
+    // 1. Start Node
+    const startPosKey = `plan-${pid}-node-start`;
+    nodesArr.push({
+      id: 'node-start',
+      type: 'startNode',
+      position: posMapRef.current[startPosKey] || { x: 50, y: 180 },
+      data: {
+        plan,
+        onStartPlan: handleLaunch,
+        onLaunch: handleLaunch,
+        inputPos: Position.Left,
+        outputPos: Position.Right,
+      },
+    });
+
+    // 2. Planner Node
+    const plannerPosKey = `plan-${pid}-node-planner`;
+    nodesArr.push({
+      id: 'node-planner',
+      type: 'plannerNode',
+      position: posMapRef.current[plannerPosKey] || { x: 380, y: 180 },
+      data: {
+        plan,
+        workstreams: wsList,
+        inputPos: Position.Left,
+        outputPos: Position.Right,
+      },
+    });
+    edgesArr.push({
+      id: 'edge-start-planner',
+      source: 'node-start',
+      target: 'node-planner',
+      type: 'default',
+      animated: status === 'running',
+    });
+
+    // 3. Agent Workstream Nodes
+    const startX = 720;
+    const startY = 60;
+    const gapY = 220;
+
+    const incomingTargets = new Set();
+    wsList.forEach((ws) => {
+      const deps = Array.isArray(ws.depends_on) ? ws.depends_on : [];
+      deps.forEach((d) => incomingTargets.add(d));
+    });
+
+    wsList.forEach((ws, idx) => {
+      const key = ws.ws_key || ws.id || `idx_${idx}`;
+      const nodeId = wsKeyMap[key] || `node-ws-${key}`;
+      const isSelected = selectedNodeId === key || selectedNodeId === ws.id;
+      const posKey = `plan-${pid}-${nodeId}`;
+
+      nodesArr.push({
+        id: nodeId,
+        type: 'agentNode',
+        position: posMapRef.current[posKey] || { x: startX, y: startY + idx * gapY },
+        data: {
+          ws,
+          cliAgents,
+          isSelected,
+          onSelectNode: () => handleSelectNode(ws),
+          onRetry: handleLaunch,
+          inputPos: Position.Left,
+          outputPos: Position.Right,
+        },
+      });
+
+      const depends = Array.isArray(ws.depends_on) ? ws.depends_on : [];
+      if (depends.length === 0) {
+        edgesArr.push({
+          id: `edge-planner-${nodeId}`,
+          source: 'node-planner',
+          target: nodeId,
+          type: 'default',
+          animated: ws.status === 'running',
+        });
+      } else {
+        let connectedAny = false;
+        depends.forEach((dep) => {
+          const upNodeId = wsKeyMap[dep];
+          if (upNodeId) {
+            connectedAny = true;
+            edgesArr.push({
+              id: `edge-${upNodeId}-${nodeId}`,
+              source: upNodeId,
+              target: nodeId,
+              type: 'default',
+              animated: ws.status === 'running',
+            });
+          }
+        });
+        if (!connectedAny) {
+          edgesArr.push({
+            id: `edge-planner-${nodeId}`,
+            source: 'node-planner',
+            target: nodeId,
+            type: 'default',
+            animated: ws.status === 'running',
+          });
+        }
+      }
+    });
+
+    // 4. Verify Node
+    const verifyY = startY + Math.max(wsList.length, 1) * gapY * 0.5;
+    const verifyPosKey = `plan-${pid}-node-verify`;
+    nodesArr.push({
+      id: 'node-verify',
+      type: 'verifyNode',
+      position: posMapRef.current[verifyPosKey] || { x: 1080, y: verifyY - 60 },
+      data: {
+        plan,
+        workstreams: wsList,
+        verifying,
+        onVerify: handleVerify,
+        onRework: handleRework,
+        inputPos: Position.Left,
+        outputPos: Position.Right,
+      },
+    });
+
+    const leafWsList = wsList.filter((ws) => {
+      const k = ws.ws_key || ws.id;
+      return !incomingTargets.has(k);
+    });
+    const targetWsForVerify = leafWsList.length > 0 ? leafWsList : wsList;
+
+    if (targetWsForVerify.length > 0) {
+      targetWsForVerify.forEach((ws) => {
+        const k = ws.ws_key || ws.id;
+        const nId = wsKeyMap[k];
+        if (nId) {
+          edgesArr.push({
+            id: `edge-${nId}-verify`,
+            source: nId,
+            target: 'node-verify',
+            type: 'default',
+            animated: verifying,
+          });
+        }
+      });
+    } else {
+      edgesArr.push({
+        id: 'edge-planner-verify',
+        source: 'node-planner',
+        target: 'node-verify',
+        type: 'default',
+      });
+    }
+
+    // 5. Confirm Node
+    const confirmPosKey = `plan-${pid}-node-confirm`;
+    nodesArr.push({
+      id: 'node-confirm',
+      type: 'confirmNode',
+      position: posMapRef.current[confirmPosKey] || { x: 1420, y: verifyY - 60 },
+      data: {
+        plan,
+        confirming,
+        onConfirm: handleConfirm,
+        onIterate: handleIterate,
+        inputPos: Position.Left,
+      },
+    });
+    edgesArr.push({
+      id: 'edge-verify-confirm',
+      source: 'node-verify',
+      target: 'node-confirm',
+      type: 'default',
+    });
+
+    // Rework Dashed Loop Edges
+    if (verification && verification.passed === false && Array.isArray(verification.issues)) {
+      verification.issues.forEach((issue, i) => {
+        const targetKey = issue.workstream_key || wsList[0]?.ws_key || wsList[0]?.id;
+        const targetNodeId = wsKeyMap[targetKey];
+        if (targetNodeId) {
+          edgesArr.push({
+            id: `edge-rework-${i}`,
+            source: 'node-verify',
+            sourceHandle: 'rework-out',
+            target: targetNodeId,
+            targetHandle: 'rework-in',
+            type: 'default',
+            markerEnd: { type: MarkerType.ArrowClosed, color: '#ef4444', width: 13, height: 13 },
+            animated: true,
+            style: { stroke: '#ef4444', strokeDasharray: '6 4', strokeWidth: 1.8 },
+            label: '返工',
+            labelStyle: { fill: '#ef4444', fontWeight: 600, fontSize: 11 },
+          });
+        }
+      });
+    }
+
+    return { computedNodes: nodesArr, computedEdges: edgesArr };
+  }, [plan, cliAgents, selectedNodeId, verifying, confirming, posMapRef, handleLaunch, handleVerify, handleRework, handleConfirm, handleIterate, handleSelectNode]);
+
+  // Preserve live dragged positions during plan polling
+  useEffect(() => {
+    setNodes((prevNodes) => {
+      const prevMap = new Map(prevNodes.map((n) => [n.id, n]));
+      return computedNodes.map((cn) => {
+        const existing = prevMap.get(cn.id);
+        const savedPos = plan?.id ? posMapRef.current[`plan-${plan.id}-${cn.id}`] : null;
+        return {
+          ...cn,
+          position: savedPos || existing?.position || cn.position,
+          selected: existing ? existing.selected : cn.selected,
+        };
+      });
+    });
+    setEdges(computedEdges);
+  }, [computedNodes, computedEdges, plan?.id, posMapRef, setNodes, setEdges]);
+
+  // Fit view ONCE when switching to a new plan; never reset on polling or user pan/zoom
+  useEffect(() => {
+    const pid = plan?.id || null;
+    if (!pid) {
+      lastFittedPlanIdRef.current = null;
+      return;
+    }
+    if (computedNodes.length > 0 && lastFittedPlanIdRef.current !== pid) {
+      lastFittedPlanIdRef.current = pid;
+      requestAnimationFrame(() => {
+        rfInstanceRef.current?.fitView({ ...fitViewOptions, duration: 250 });
+      });
+    }
+  }, [plan?.id, computedNodes.length]);
+
+  const handleNodesChange = useCallback((changes) => {
+    onNodesChange(changes);
+    if (!plan || !Array.isArray(changes)) return;
+    const pid = plan.id;
+    changes.forEach((chg) => {
+      if (chg.type === 'position' && chg.position) {
+        posMapRef.current[`plan-${pid}-${chg.id}`] = chg.position;
+      }
+    });
+  }, [onNodesChange, plan, posMapRef]);
+
+  const handleFitCanvas = useCallback(() => {
+    rfInstanceRef.current?.fitView({ ...fitViewOptions, duration: 250 });
+  }, []);
+
+  const handleResetLayout = useCallback(() => {
+    if (plan) {
+      const pid = plan.id;
+      Object.keys(posMapRef.current).forEach((k) => {
+        if (k.startsWith(`plan-${pid}-`)) delete posMapRef.current[k];
+      });
+      // Reset live node coordinates back to defaults
+      const wsList = Array.isArray(plan.workstreams) ? plan.workstreams : [];
+      const startY = 60;
+      const gapY = 220;
+      const verifyY = startY + Math.max(wsList.length, 1) * gapY * 0.5;
+      const defaultMap = {
+        'node-start': { x: 50, y: 180 },
+        'node-planner': { x: 380, y: 180 },
+        'node-verify': { x: 1080, y: verifyY - 60 },
+        'node-confirm': { x: 1420, y: verifyY - 60 },
+      };
+      wsList.forEach((ws, idx) => {
+        const key = ws.ws_key || ws.id || `idx_${idx}`;
+        defaultMap[`node-ws-${key}`] = { x: 720, y: startY + idx * gapY };
+      });
+      setNodes((prev) => prev.map((n) => (defaultMap[n.id] ? { ...n, position: defaultMap[n.id] } : n)));
+    }
+    requestAnimationFrame(() => {
+      rfInstanceRef.current?.fitView({ ...fitViewOptions, duration: 300 });
+    });
+    showToast('已整理画布布局并适应屏幕');
+  }, [plan, posMapRef, setNodes, showToast]);
+
+  const hasNodes = nodes.length > 0;
+  const toolbarItems = useMemo(() => [
+    [
+      { label: '缩小', icon: toolGlyph('M5 12h14'), onSelect: () => rfInstanceRef.current?.zoomOut() },
+      { label: `${zoomPct}%`, onSelect: () => rfInstanceRef.current?.zoomTo(1) },
+      { label: '放大', icon: toolGlyph('M12 5v14M5 12h14'), onSelect: () => rfInstanceRef.current?.zoomIn() },
+    ],
+    [
+      { label: '适应画布', icon: toolGlyph('M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5'), disabled: !hasNodes, onSelect: handleFitCanvas },
+      { label: '整理布局', icon: toolGlyph('M4 6h16M4 12h10M4 18h14'), disabled: !hasNodes, onSelect: handleResetLayout },
+    ],
+  ], [zoomPct, hasNodes, handleFitCanvas, handleResetLayout]);
+
+  return (
+    <div className="canvas-column fw-canvas-wrap" style={{ position: 'absolute', inset: 0 }}>
+      <ReactFlow
+        nodes={nodes}
+        edges={edges}
+        nodeTypes={nodeTypes}
+        defaultEdgeOptions={defaultEdgeOptions}
+        minZoom={0.1}
+        maxZoom={2.5}
+        nodesDraggable={true}
+        nodesConnectable={true}
+        elementsSelectable={true}
+        onInit={(instance) => {
+          rfInstanceRef.current = instance;
+          const vp = instance.getViewport?.();
+          if (vp?.zoom) setZoomPct(Math.round(vp.zoom * 100));
+        }}
+        onMove={(_, viewport) => {
+          if (viewport && typeof viewport.zoom === 'number') {
+            setZoomPct(Math.round(viewport.zoom * 100));
+          }
+        }}
+        onNodesChange={handleNodesChange}
+        onEdgesChange={onEdgesChange}
+        onConnect={handleConnect}
+        onPaneClick={() => handleSelectNode(null)}
+        onNodeClick={(_, node) => {
+          if (node.type === 'agentNode' && node.data?.ws) {
+            handleSelectNode(node.data.ws);
+          }
+        }}
+        onDragOver={(e) => e.preventDefault()}
+        onDrop={(e) => {
+          e.preventDefault();
+          const agentId = e.dataTransfer.getData('text/plain');
+          if (agentId && rfInstanceRef.current) {
+            const flowPos = rfInstanceRef.current.screenToFlowPosition({ x: e.clientX, y: e.clientY });
+            handleAddWorkstream(agentId, 'code', flowPos);
+          }
+        }}
+      >
+        <Background color="#cbd1df" gap={20} size={1.13} />
+      </ReactFlow>
+
+      <Toolbar className="canvas-tools" aria-label="画布工具" items={toolbarItems} />
+    </div>
+  );
+});
 
 export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, call, load, onOpenSettings, proMode }) {
   const [plans, setPlans] = useState([]);
@@ -561,329 +967,26 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
     }
   }
 
-// Sub-component FlowCanvas for React Flow & screenToFlowPosition (Module Top-Level)
-function FlowCanvasContent({
-  plan,
-  cliAgents,
-  selectedNodeId,
-  verifying,
-  confirming,
-  posMapRef,
-  handleLaunch,
-  handleVerify,
-  handleRework,
-  handleConfirm,
-  handleIterate,
-  handleSelectNode,
-  handleConnect,
-  handleAddWorkstream,
-  showToast
-}) {
-  const { screenToFlowPosition, fitView } = useReactFlow();
-  const [nodes, setNodes, onNodesChange] = useNodesState([]);
-  const [edges, setEdges, onEdgesChange] = useEdgesState([]);
-
-  // Reset layout helper
-  function handleResetLayout() {
-    if (plan) {
-      const pid = plan.id;
-      Object.keys(posMapRef.current).forEach(k => {
-        if (k.startsWith(`plan-${pid}-`)) delete posMapRef.current[k];
-      });
-    }
-    fitView({ duration: 400 });
-    showToast('已重置画布布局并适应屏幕');
-  }
-
-  const { computedNodes, computedEdges } = useMemo(() => {
-    if (!plan) return { computedNodes: [], computedEdges: [] };
-    const nodesArr = [];
-    const edgesArr = [];
-    const wsList = Array.isArray(plan.workstreams) ? plan.workstreams : [];
-    const status = plan.status || 'draft';
-    const verification = plan.data?.verification || plan.verification;
-    const pid = plan.id || 'default';
-
-    const wsKeyMap = {};
-    wsList.forEach((ws, idx) => {
-      const key = ws.ws_key || ws.id || `idx_${idx}`;
-      const nodeId = `node-ws-${key}`;
-      wsKeyMap[key] = nodeId;
-      if (ws.id) wsKeyMap[ws.id] = nodeId;
-      if (ws.ws_key) wsKeyMap[ws.ws_key] = nodeId;
-    });
-
-    // 1. Start Node
-    const startPosKey = `plan-${pid}-node-start`;
-    const defaultStartPos = { x: 50, y: 180 };
-    nodesArr.push({
-      id: 'node-start',
-      type: 'startNode',
-      position: posMapRef.current[startPosKey] || defaultStartPos,
-      data: {
-        plan,
-        onStartPlan: handleLaunch,
-        onLaunch: handleLaunch,
-        inputPos: Position.Left,
-        outputPos: Position.Right,
-      }
-    });
-
-    // 2. Planner Node
-    const plannerPosKey = `plan-${pid}-node-planner`;
-    const defaultPlannerPos = { x: 380, y: 180 };
-    nodesArr.push({
-      id: 'node-planner',
-      type: 'plannerNode',
-      position: posMapRef.current[plannerPosKey] || defaultPlannerPos,
-      data: {
-        plan,
-        workstreams: wsList,
-        inputPos: Position.Left,
-        outputPos: Position.Right,
-      }
-    });
-    edgesArr.push({
-      id: 'edge-start-planner',
-      source: 'node-start',
-      target: 'node-planner',
-      type: 'smoothstep',
-      markerEnd: { type: MarkerType.ArrowClosed },
-      animated: status === 'running',
-      style: { stroke: '#3b82f6', strokeWidth: 2 }
-    });
-
-    // 3. Agent Workstream Nodes
-    const startX = 720;
-    const startY = 60;
-    const gapY = 220;
-
-    const incomingTargets = new Set();
-    wsList.forEach(ws => {
-      const deps = Array.isArray(ws.depends_on) ? ws.depends_on : [];
-      deps.forEach(d => incomingTargets.add(d));
-    });
-
-    wsList.forEach((ws, idx) => {
-      const key = ws.ws_key || ws.id || `idx_${idx}`;
-      const nodeId = wsKeyMap[key] || `node-ws-${key}`;
-      const isSelected = selectedNodeId === key || selectedNodeId === ws.id;
-      const posKey = `plan-${pid}-${nodeId}`;
-      const defaultPos = { x: startX, y: startY + idx * gapY };
-
-      nodesArr.push({
-        id: nodeId,
-        type: 'agentNode',
-        position: posMapRef.current[posKey] || defaultPos,
-        data: {
-          ws,
-          cliAgents,
-          isSelected,
-          onSelectNode: () => handleSelectNode(ws),
-          onRetry: handleLaunch,
-          inputPos: Position.Left,
-          outputPos: Position.Right,
-        }
-      });
-
-      const depends = Array.isArray(ws.depends_on) ? ws.depends_on : [];
-      if (depends.length === 0) {
-        edgesArr.push({
-          id: `edge-planner-${nodeId}`,
-          source: 'node-planner',
-          target: nodeId,
-          type: 'smoothstep',
-          markerEnd: { type: MarkerType.ArrowClosed },
-          style: { stroke: '#64748b', strokeWidth: 2 }
-        });
-      } else {
-        let connectedAny = false;
-        depends.forEach(dep => {
-          const upNodeId = wsKeyMap[dep];
-          if (upNodeId) {
-            connectedAny = true;
-            edgesArr.push({
-              id: `edge-${upNodeId}-${nodeId}`,
-              source: upNodeId,
-              target: nodeId,
-              type: 'smoothstep',
-              markerEnd: { type: MarkerType.ArrowClosed },
-              style: { stroke: '#64748b', strokeWidth: 2 }
-            });
-          }
-        });
-        if (!connectedAny) {
-          edgesArr.push({
-            id: `edge-planner-${nodeId}`,
-            source: 'node-planner',
-            target: nodeId,
-            type: 'smoothstep',
-            markerEnd: { type: MarkerType.ArrowClosed },
-            style: { stroke: '#64748b', strokeWidth: 2 }
-          });
-        }
-      }
-    });
-
-    // 4. Verify Node
-    const verifyY = startY + Math.max(wsList.length, 1) * gapY * 0.5;
-    const verifyPosKey = `plan-${pid}-node-verify`;
-    const defaultVerifyPos = { x: 1080, y: verifyY - 60 };
-    nodesArr.push({
-      id: 'node-verify',
-      type: 'verifyNode',
-      position: posMapRef.current[verifyPosKey] || defaultVerifyPos,
-      data: {
-        plan,
-        workstreams: wsList,
-        verifying,
-        onVerify: handleVerify,
-        onRework: handleRework,
-        inputPos: Position.Left,
-        outputPos: Position.Right,
-      }
-    });
-
-    const leafWsList = wsList.filter(ws => {
-      const k = ws.ws_key || ws.id;
-      return !incomingTargets.has(k);
-    });
-    const targetWsForVerify = leafWsList.length > 0 ? leafWsList : wsList;
-
-    if (targetWsForVerify.length > 0) {
-      targetWsForVerify.forEach(ws => {
-        const k = ws.ws_key || ws.id;
-        const nId = wsKeyMap[k];
-        if (nId) {
-          edgesArr.push({
-            id: `edge-${nId}-verify`,
-            source: nId,
-            target: 'node-verify',
-            type: 'smoothstep',
-            markerEnd: { type: MarkerType.ArrowClosed },
-            style: { stroke: '#3b82f6', strokeWidth: 2 }
-          });
-        }
-      });
-    } else {
-      edgesArr.push({
-        id: 'edge-planner-verify',
-        source: 'node-planner',
-        target: 'node-verify',
-        type: 'smoothstep',
-        markerEnd: { type: MarkerType.ArrowClosed },
-        style: { stroke: '#3b82f6', strokeWidth: 2 }
-      });
-    }
-
-    // 5. Confirm Node
-    const confirmPosKey = `plan-${pid}-node-confirm`;
-    const defaultConfirmPos = { x: 1420, y: verifyY - 60 };
-    nodesArr.push({
-      id: 'node-confirm',
-      type: 'confirmNode',
-      position: posMapRef.current[confirmPosKey] || defaultConfirmPos,
-      data: {
-        plan,
-        confirming,
-        onConfirm: handleConfirm,
-        onIterate: handleIterate,
-        inputPos: Position.Left,
-      }
-    });
-    edgesArr.push({
-      id: 'edge-verify-confirm',
-      source: 'node-verify',
-      target: 'node-confirm',
-      type: 'smoothstep',
-      markerEnd: { type: MarkerType.ArrowClosed },
-      style: { stroke: '#22c55e', strokeWidth: 2 }
-    });
-
-    // Rework Dashed Loop Edges
-    if (verification && verification.passed === false && Array.isArray(verification.issues)) {
-      verification.issues.forEach((issue, i) => {
-        const targetKey = issue.workstream_key || wsList[0]?.ws_key || wsList[0]?.id;
-        const targetNodeId = wsKeyMap[targetKey];
-        if (targetNodeId) {
-          edgesArr.push({
-            id: `edge-rework-${i}`,
-            source: 'node-verify',
-            sourceHandle: 'rework-out',
-            target: targetNodeId,
-            targetHandle: 'rework-in',
-            type: 'smoothstep',
-            markerEnd: { type: MarkerType.ArrowClosed },
-            animated: true,
-            style: { stroke: '#ef4444', strokeDasharray: '6 4', strokeWidth: 2 },
-            label: '返工',
-            labelStyle: { fill: '#ef4444', fontWeight: 600, fontSize: 11 }
-          });
-        }
-      });
-    }
-
-    return { computedNodes: nodesArr, computedEdges: edgesArr };
-  }, [plan, cliAgents, selectedNodeId, verifying, confirming]);
-
+  // Listen for requirement dispatch messages from outer shell (Collaboration -> Kanban)
   useEffect(() => {
-    setNodes(computedNodes);
-    setEdges(computedEdges);
-  }, [computedNodes, computedEdges, setNodes, setEdges]);
-
-  const handleNodesChange = useCallback((changes) => {
-    onNodesChange(changes);
-    if (!plan || !Array.isArray(changes)) return;
-    const pid = plan.id;
-    changes.forEach(chg => {
-      if (chg.type === 'position' && chg.position) {
-        posMapRef.current[`plan-${pid}-${chg.id}`] = chg.position;
+    const onMessage = (event) => {
+      if (event.origin !== window.location.origin) return;
+      if (event.data?.type === 'flowpilot:load-requirement' && event.data.requirement) {
+        handleLoadRequirement(event.data.requirement);
       }
-    });
-  }, [onNodesChange, plan, posMapRef]);
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [handleLoadRequirement]);
 
-  return (
-    <div className="canvas-column fw-canvas-wrap" style={{ position: 'absolute', inset: 0 }}>
-      <ReactFlow
-        nodes={nodes}
-        edges={edges}
-        nodeTypes={nodeTypes}
-        fitView
-        nodesDraggable={true}
-        nodesConnectable={true}
-        elementsSelectable={true}
-        onNodesChange={handleNodesChange}
-        onEdgesChange={onEdgesChange}
-        onConnect={handleConnect}
-        onPaneClick={() => handleSelectNode(null)}
-        onNodeClick={(_, node) => {
-          if (node.type === 'agentNode' && node.data?.ws) {
-            handleSelectNode(node.data.ws);
-          }
-        }}
-        onDragOver={(e) => e.preventDefault()}
-        onDrop={(e) => {
-          e.preventDefault();
-          const agentId = e.dataTransfer.getData('text/plain');
-          if (agentId) {
-            const flowPos = screenToFlowPosition({ x: e.clientX, y: e.clientY });
-            handleAddWorkstream(agentId, 'code', flowPos);
-          }
-        }}
-      >
-        <Background gap={16} size={1} />
-        <Controls position="bottom-left" />
-        <MiniMap position="bottom-right" zoomable pannable style={{ borderRadius: 12, background: 'rgba(255,255,255,0.8)' }} />
-      </ReactFlow>
+  const kanbanModels = useMemo(() => {
+    try {
+      return loadProfiles(window.localStorage).profiles || [];
+    } catch {
+      return [];
+    }
+  }, [reqDrawerOpen]);
 
-      <div className="canvas-tools" style={{ position: 'absolute', left: 58, bottom: 16, zIndex: 10 }}>
-        <Button size="sm" onClick={handleResetLayout} title="整理布局并适应屏幕">
-          整理布局
-        </Button>
-      </div>
-    </div>
-  );
-}
   const repoOptions = (repos || []).map(r => {
   const folderName = r.root ? String(r.root).replace(/[\\/]+$/, '').split(/[\\/]/).pop() : '';
   return { value: String(r.id), label: r.name || folderName || r.root || String(r.id) };
@@ -1305,17 +1408,34 @@ function FlowCanvasContent({
         onToast={showToast}
       />
 
-      {/* Requirement Drawer Modal */}
-      <RequirementDrawer
-        open={reqDrawerOpen}
-        onClose={() => setReqDrawerOpen(false)}
-        repoRoot={selected?.root || ''}
-        glass={glass}
-        Choice={Choice}
-        onLoadRequirement={handleLoadRequirement}
-        onCountChange={setReqCount}
-        onToast={showToast}
-      />
+      {/* Native Kanban Requirement Pool Overlay */}
+      {reqDrawerOpen && (
+        <div
+          className="fw-kanban-backdrop"
+          onClick={() => {
+            setReqDrawerOpen(false);
+            refreshReqCount();
+          }}
+        >
+          <div className="fw-kanban-overlay" onClick={(e) => e.stopPropagation()}>
+            <div className="fw-kanban-overlay-head">
+              <h3>需求池（原生需求看板）</h3>
+              <Button
+                size="sm"
+                onClick={() => {
+                  setReqDrawerOpen(false);
+                  refreshReqCount();
+                }}
+              >
+                返回画布
+              </Button>
+            </div>
+            <div className="fw-kanban-overlay-body">
+              <NativeKanban models={kanbanModels} onDispatch={handleLoadRequirement} />
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Bind Local Project Modal */}
       {bindModalOpen && (

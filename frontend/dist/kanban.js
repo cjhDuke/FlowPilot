@@ -57,7 +57,7 @@ export function createKanban(React, glass, request, Choice) {
   }
   const btn = (label, onClick, props = {}) => h(Button, {type: 'button', onClick, ...props}, label)
 
-  function Card({card, onEdit, onMove, onClaim, onDragStart, onDragOver, onDrop, dragging, dropBefore}) {
+  function Card({card, onEdit, onMove, onClaim, onDispatch, onDragStart, onDragOver, onDrop, dragging, dropBefore}) {
     const repoName = pathName(card.repo)
     return h('article', {
       className: 'kanban-card' + (dragging ? ' dragging' : '') + (dropBefore ? ' drop-before' : ''),
@@ -93,6 +93,12 @@ export function createKanban(React, glass, request, Choice) {
         card.status === 'backlog' && h('button', {type: 'button', className: 'kanban-claim-btn',
           title: '先检查 main，再创建分支和 worktree',
           onClick: event => { event.stopPropagation(); onClaim(card)}}, '领取'),
+        onDispatch && h('button', {
+          type: 'button',
+          className: 'kanban-claim-btn',
+          title: '将该需求载入协作工作台发起多 Agent 协作',
+          onClick: event => { event.stopPropagation(); onDispatch(card) }
+        }, '载入工作台'),
         h('span', {className: 'kanban-move'},
           h('button', {type: 'button', title: '移到上一列', 'aria-label': '移到上一列',
             onClick: event => { event.stopPropagation(); onMove(card, -1) }}, icons.arrowLeft),
@@ -100,7 +106,7 @@ export function createKanban(React, glass, request, Choice) {
             onClick: event => { event.stopPropagation(); onMove(card, 1) }}, icons.arrowRight)))))
   }
 
-  return function Kanban({models} = {}) {
+  return function Kanban({models, onDispatch} = {}) {
     const [cards, setCards] = useState(null)
     const [query, setQuery] = useState('')
     const [editing, setEditing] = useState(null)
@@ -460,7 +466,7 @@ export function createKanban(React, glass, request, Choice) {
             'aria-label': `在${column.label}中新建需求`, title: `在${column.label}中新建需求`})),
         h('div', {className: 'kanban-cards'},
           grouped[column.id].map(card => h(Card, {key: card.id, card,
-            onEdit: openEdit, onMove: shift, onClaim: openClaim,
+            onEdit: openEdit, onMove: shift, onClaim: openClaim, onDispatch,
             onDragStart, onDragOver: onCardDragOver,
             onDrop: (event, status, before) => onDrop(event, status, before),
             dragging: dragging === card.id,

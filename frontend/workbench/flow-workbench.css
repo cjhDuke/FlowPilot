@@ -49,8 +49,58 @@ body.fp-preview:has(.fw-app), body.is-embedded:has(.fw-app) { overflow: hidden; 
 .fw-app .fw-node-error { display:flex; align-items:center; justify-content:space-between; gap:8px; background:#ffe2e0; color:#9e2f34; border-radius:8px; padding:7px; margin:7px 0; }
 .fw-app .fw-retry-btn { border:none; border-radius:8px; background:#dc2626; color:#fff; padding:3px 10px; font-size:12px; cursor:pointer; flex-shrink:0; }
 .fw-app .fw-rf-foot { display:flex; justify-content:space-between; gap:8px; margin-top:10px; color:#737c8d; font-size:11px; }
-.fw-app .fw-canvas-viewport .react-flow__edge-path { stroke:#739383; stroke-width:2; }.fw-app .react-flow__edge.selected .react-flow__edge-path { stroke:#17181c; stroke-width:3; }
-.fw-app .canvas-tools { position:absolute; left:16px; bottom:16px; z-index:5; }.fw-app .canvas-tools .lg-toolbar-group { background:#f9fbffe6; }
+.fw-app .react-flow__background-pattern.dots { fill:#c4cddc; }
+.fw-app .react-flow .react-flow__edge-path { stroke:#6784ac; stroke-width:1.7; }
+.fw-app .react-flow .react-flow__edge.selected .react-flow__edge-path { stroke:#17181c; stroke-width:2.7; }
+.fw-app .react-flow .react-flow__handle { background:#ffffff; border-color:#879ec1; }
+.fw-app .react-flow__minimap { display:none; }
+.fw-app .canvas-tools { position:absolute; left:16px; top:16px; bottom:auto; z-index:10; --lg-glass:#ffffff91; }
+.fw-app .canvas-tools .lg-toolbar-group { background:#f9fbffe6; }
+
+/* Native Kanban Full-Width Overlay inside Collaboration Workbench */
+.fw-kanban-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: rgba(15, 23, 42, 0.24);
+  backdrop-filter: blur(8px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+.fw-kanban-overlay {
+  width: min(1280px, 95vw);
+  height: min(88vh, 860px);
+  background: rgba(246, 249, 255, 0.96);
+  border: 1px solid rgba(255, 255, 255, 0.9);
+  border-radius: 22px;
+  box-shadow: 0 24px 64px rgba(30, 41, 59, 0.2);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.fw-kanban-overlay-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 22px;
+  border-bottom: 1px solid rgba(203, 213, 225, 0.6);
+  background: rgba(255, 255, 255, 0.72);
+  flex: none;
+}
+.fw-kanban-overlay-head h3 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: #152443;
+}
+.fw-kanban-overlay-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 16px 22px 22px;
+}
 .fw-app .fw-drawer { min-height:0; }
 .fw-app .fw-drawer-header { position:sticky;top:0;z-index:2;display:flex;justify-content:space-between;align-items:center;padding:10px 0;background:#f9fbffed;border-bottom:1px solid #e8ebf2; }
 .fw-app .fw-drawer-header h3 { margin:0;font-size:15px; }.fw-app .fw-drawer-close { border:0;background:transparent;font-size:18px;cursor:pointer; }
