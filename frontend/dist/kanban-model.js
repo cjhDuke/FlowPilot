@@ -2,6 +2,7 @@ export const COLUMNS = [
   { id: 'backlog', label: '待办', hint: '待评估与排期' },
   { id: 'doing', label: '开发中', hint: '正在实现' },
   { id: 'review', label: '待验收', hint: '等待测试与确认' },
+  { id: 'ready', label: '待合并', hint: '验收通过，等待合入' },
   { id: 'done', label: '已完成', hint: '已交付' },
 ]
 

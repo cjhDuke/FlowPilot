@@ -11,9 +11,12 @@ from uuid import uuid4
 from fastapi import APIRouter, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, Field
 
+import github_issues
+import github_pr
+import git_tree
 import providers
 
-Status = Literal["backlog", "doing", "review", "done"]
+Status = Literal["backlog", "doing", "review", "ready", "done"]
 Priority = Literal["high", "medium", "low"]
 Tag = Annotated[str, Field(min_length=1, max_length=30)]
 
@@ -50,6 +53,14 @@ class ClaimRequest(BaseModel):
 
 
 class BoardSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    repo: str = Field(default="", max_length=4096)
+    source: Literal["local", "github"] | None = None
+    github_remote: Literal["upstream", "origin"] | None = None
+
+
+class SyncRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     repo: str = Field(default="", max_length=4096)
@@ -125,7 +136,7 @@ def init(conn):
             id TEXT PRIMARY KEY,
             title TEXT NOT NULL,
             detail TEXT NOT NULL DEFAULT '',
-            status TEXT NOT NULL CHECK(status IN ('backlog','doing','review','done')),
+            status TEXT NOT NULL CHECK(status IN ('backlog','doing','review','ready','done')),
             priority TEXT NOT NULL CHECK(priority IN ('high','medium','low')),
             assignee TEXT NOT NULL DEFAULT '',
             tags TEXT NOT NULL DEFAULT '[]',
@@ -133,29 +144,59 @@ def init(conn):
             repo TEXT NOT NULL DEFAULT '',
             branch TEXT NOT NULL DEFAULT '',
             worktree TEXT NOT NULL DEFAULT '',
+            source TEXT NOT NULL DEFAULT 'local',
+            github_repo TEXT NOT NULL DEFAULT '',
+            github_number INTEGER,
+            github_url TEXT NOT NULL DEFAULT '',
+            github_updated_at TEXT NOT NULL DEFAULT '',
             position REAL NOT NULL DEFAULT 0,
             created TEXT NOT NULL,
             updated TEXT NOT NULL
         )"""
     )
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(requirement)")}
-    for name in ("project_repo", "repo", "branch", "worktree"):
+    for name in (
+        "project_repo", "repo", "branch", "worktree", "source",
+        "github_repo", "github_number", "github_url", "github_updated_at",
+    ):
         if name not in columns:
-            conn.execute(f"ALTER TABLE requirement ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
+            if name == "github_number":
+                conn.execute("ALTER TABLE requirement ADD COLUMN github_number INTEGER")
+            else:
+                conn.execute(f"ALTER TABLE requirement ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
+    _rebuild_requirement_status_check(conn)
     conn.execute("CREATE INDEX IF NOT EXISTS requirement_status_position ON requirement(status,position)")
     conn.execute(
         """CREATE TABLE IF NOT EXISTS requirement_board (
             id INTEGER PRIMARY KEY CHECK(id=1),
             repo TEXT NOT NULL DEFAULT '',
+            source TEXT NOT NULL DEFAULT 'local',
+            github_remote TEXT NOT NULL DEFAULT 'upstream',
             updated TEXT NOT NULL
         )"""
     )
+    board_columns = {row["name"] for row in conn.execute("PRAGMA table_info(requirement_board)")}
+    if "source" not in board_columns:
+        conn.execute("ALTER TABLE requirement_board ADD COLUMN source TEXT NOT NULL DEFAULT 'local'")
+    if "github_remote" not in board_columns:
+        conn.execute(
+            "ALTER TABLE requirement_board ADD COLUMN github_remote TEXT NOT NULL DEFAULT 'upstream'"
+        )
     conn.execute(
         """CREATE TABLE IF NOT EXISTS requirement_project (
             repo TEXT PRIMARY KEY,
+            source TEXT NOT NULL DEFAULT 'local',
+            github_remote TEXT NOT NULL DEFAULT 'upstream',
             updated TEXT NOT NULL
         )"""
     )
+    project_columns = {row["name"] for row in conn.execute("PRAGMA table_info(requirement_project)")}
+    if "source" not in project_columns:
+        conn.execute("ALTER TABLE requirement_project ADD COLUMN source TEXT NOT NULL DEFAULT 'local'")
+    if "github_remote" not in project_columns:
+        conn.execute(
+            "ALTER TABLE requirement_project ADD COLUMN github_remote TEXT NOT NULL DEFAULT 'upstream'"
+        )
     conn.execute("UPDATE requirement SET project_repo=repo WHERE project_repo='' AND repo<>''")
     board = conn.execute("SELECT repo FROM requirement_board WHERE id=1").fetchone()
     if board and board["repo"]:
@@ -173,6 +214,47 @@ def init(conn):
                 (repos[0],),
             )
     conn.commit()
+
+
+def _rebuild_requirement_status_check(conn):
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='requirement'"
+    ).fetchone()
+    sql = str(row["sql"] or "") if row else ""
+    if not sql or "CHECK" not in sql.upper() or "'ready'" in sql:
+        return
+    old_columns = [item["name"] for item in conn.execute("PRAGMA table_info(requirement)")]
+    conn.execute("ALTER TABLE requirement RENAME TO requirement_legacy")
+    conn.execute(
+        """CREATE TABLE requirement (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            detail TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL CHECK(status IN ('backlog','doing','review','ready','done')),
+            priority TEXT NOT NULL CHECK(priority IN ('high','medium','low')),
+            assignee TEXT NOT NULL DEFAULT '',
+            tags TEXT NOT NULL DEFAULT '[]',
+            project_repo TEXT NOT NULL DEFAULT '',
+            repo TEXT NOT NULL DEFAULT '',
+            branch TEXT NOT NULL DEFAULT '',
+            worktree TEXT NOT NULL DEFAULT '',
+            source TEXT NOT NULL DEFAULT 'local',
+            github_repo TEXT NOT NULL DEFAULT '',
+            github_number INTEGER,
+            github_url TEXT NOT NULL DEFAULT '',
+            github_updated_at TEXT NOT NULL DEFAULT '',
+            position REAL NOT NULL DEFAULT 0,
+            created TEXT NOT NULL,
+            updated TEXT NOT NULL
+        )"""
+    )
+    new_columns = [item["name"] for item in conn.execute("PRAGMA table_info(requirement)")]
+    shared = [name for name in new_columns if name in old_columns]
+    column_list = ", ".join(shared)
+    conn.execute(
+        f"INSERT INTO requirement ({column_list}) SELECT {column_list} FROM requirement_legacy"
+    )
+    conn.execute("DROP TABLE requirement_legacy")
 
 
 def _now():
@@ -206,24 +288,83 @@ def claim_branch(item_id):
 
 
 def get_board_settings(conn):
-    row = conn.execute("SELECT repo,updated FROM requirement_board WHERE id=1").fetchone()
-    return {"repo": row["repo"] if row else "", "updated": row["updated"] if row else ""}
+    row = conn.execute(
+        "SELECT repo,source,github_remote,updated FROM requirement_board WHERE id=1"
+    ).fetchone()
+    return {
+        "repo": row["repo"] if row else "",
+        "source": row["source"] if row and row["source"] else "local",
+        "github_remote": row["github_remote"] if row and row["github_remote"] else "upstream",
+        "updated": row["updated"] if row else "",
+    }
 
 
-def save_board_settings(conn, repo):
+def board_source(conn, repo=""):
+    board = get_board_settings(conn)
+    target = str(repo or "").strip() or board["repo"]
+    if target and target == board["repo"]:
+        return board["source"]
+    if not target:
+        return board["source"]
+    row = conn.execute("SELECT source FROM requirement_project WHERE repo=?", (target,)).fetchone()
+    return row["source"] if row and row["source"] else "local"
+
+
+def board_github_remote(conn, repo=""):
+    board = get_board_settings(conn)
+    target = str(repo or "").strip() or board["repo"]
+    if target and target == board["repo"]:
+        return board["github_remote"]
+    if not target:
+        return board["github_remote"]
+    row = conn.execute(
+        "SELECT github_remote FROM requirement_project WHERE repo=?", (target,)
+    ).fetchone()
+    return row["github_remote"] if row and row["github_remote"] else "upstream"
+
+
+def save_board_settings(conn, repo, source=None, github_remote=None):
+    board = get_board_settings(conn)
+    if source is None:
+        if repo and board["repo"] == repo:
+            source = board["source"]
+        elif repo:
+            row = conn.execute(
+                "SELECT source FROM requirement_project WHERE repo=?", (repo,)
+            ).fetchone()
+            source = row["source"] if row and row["source"] else "local"
+        else:
+            source = board["source"]
+    if github_remote is None:
+        if repo and board["repo"] == repo:
+            github_remote = board["github_remote"]
+        elif repo:
+            row = conn.execute(
+                "SELECT github_remote FROM requirement_project WHERE repo=?", (repo,)
+            ).fetchone()
+            github_remote = row["github_remote"] if row and row["github_remote"] else "upstream"
+        else:
+            github_remote = board["github_remote"]
     updated = _now()
     conn.execute(
-        """INSERT INTO requirement_board(id,repo,updated) VALUES(1,?,?)
-           ON CONFLICT(id) DO UPDATE SET repo=excluded.repo,updated=excluded.updated""",
-        (repo, updated),
+        """INSERT INTO requirement_board(id,repo,source,github_remote,updated) VALUES(1,?,?,?,?)
+           ON CONFLICT(id) DO UPDATE SET repo=excluded.repo,source=excluded.source,
+             github_remote=excluded.github_remote,updated=excluded.updated""",
+        (repo, source, github_remote, updated),
     )
     if repo:
         conn.execute(
-            """INSERT INTO requirement_project(repo,updated) VALUES(?,?)
-               ON CONFLICT(repo) DO UPDATE SET updated=excluded.updated""",
-            (repo, updated),
+            """INSERT INTO requirement_project(repo,source,github_remote,updated) VALUES(?,?,?,?)
+               ON CONFLICT(repo) DO UPDATE SET source=excluded.source,
+                 github_remote=excluded.github_remote,updated=excluded.updated""",
+            (repo, source, github_remote, updated),
         )
-    return {"repo": repo, "updated": updated}
+    return {
+        "repo": repo,
+        "source": source,
+        "github_remote": github_remote,
+        "updated": updated,
+    }
 
 
 def list_projects(conn):
@@ -247,7 +388,7 @@ def require_claimable(conn, item_id):
     return _row(row)
 
 
-def complete_claim(connect, item_id, repo, branch, worktree):
+def complete_claim(connect, item_id, repo, branch, worktree, assignee=None):
     with connect() as conn:
         row = conn.execute("SELECT * FROM requirement WHERE id=?", (item_id,)).fetchone()
         if row is None:
@@ -255,9 +396,11 @@ def complete_claim(connect, item_id, repo, branch, worktree):
         if row["status"] != "backlog":
             raise HTTPException(409, "这条需求已经被领取")
         conn.execute(
-            """UPDATE requirement SET status='doing',repo=?,branch=?,worktree=?,position=?,updated=?
+            """UPDATE requirement SET status='doing',assignee=?,repo=?,branch=?,worktree=?,
+               position=?,updated=?
                WHERE id=?""",
-            (repo, branch, worktree, _next_position(conn, "doing"), _now(), item_id),
+            (row["assignee"] if assignee is None else assignee, repo, branch, worktree,
+             _next_position(conn, "doing"), _now(), item_id),
         )
         _renumber(conn, "backlog")
         _renumber(conn, "doing")
@@ -403,6 +546,24 @@ def generate_names(session, card, fallback_branch, fallback_worktree):
 
 def save_decomposition(connect, body, requirements):
     """Insert only the atomic cards. The parent requirement and agent turn are intentionally discarded."""
+    with connect() as conn:
+        board = get_board_settings(conn)
+        repo = body.project_repo.strip() or board["repo"]
+        github = board_source(conn, repo) == "github"
+    if github:
+        created = []
+        for requirement in requirements:
+            tags = list(dict.fromkeys([*body.tags, *requirement.tags]))[:10]
+            created.append(create_card_record(connect, CardCreate(
+                title=requirement.title,
+                detail=requirement.detail,
+                status="backlog",
+                priority=requirement.priority,
+                assignee=body.assignee,
+                tags=tags,
+                project_repo=repo,
+            )))
+        return created
     now = _now()
     defaults = list(dict.fromkeys(tag.strip() for tag in body.tags if tag.strip()))
     with connect() as conn:
@@ -427,40 +588,136 @@ def save_decomposition(connect, body, requirements):
         ]
 
 
+def _raise_github(error):
+    if isinstance(error, github_pr.GitHubError):
+        raise HTTPException(error.status_code, str(error)) from None
+    message = str(error)
+    status = 503 if "未找到 Git" in message or "超时" in message else 422
+    raise HTTPException(status, message) from None
+
+
+def _insert_github_card(conn, card, repo, position=None):
+    status = card["status"]
+    position = _next_position(conn, status) if position is None else position
+    now = _now()
+    item_id = card["id"]
+    conn.execute(
+        """INSERT INTO requirement
+           (id,title,detail,status,priority,assignee,tags,project_repo,source,
+            github_repo,github_number,github_url,github_updated_at,position,created,updated)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (
+            item_id, card["title"], card["detail"], status, card["priority"],
+            card["assignee"], json.dumps(card["tags"], ensure_ascii=False), repo,
+            "github", card["github_repo"], card["github_number"],
+            card.get("github_url", ""), card.get("github_updated_at", ""), position,
+            card.get("created") or now, card.get("updated") or now,
+        ),
+    )
+    return item_id
+
+
+def create_card_record(connect, body):
+    with connect() as conn:
+        board = get_board_settings(conn)
+        repo = body.project_repo.strip() or board["repo"]
+        if board_source(conn, repo) == "github":
+            if not repo:
+                raise HTTPException(409, "请先为需求看板设置项目仓库，再创建 GitHub 需求。")
+            payload = body.model_dump()
+            remote = board_github_remote(conn, repo)
+            try:
+                if payload["status"] != "backlog" and not payload["assignee"].strip():
+                    payload["assignee"] = github_issues.current_login(conn)
+                card = github_issues.create_issue(conn, repo, payload, remote=remote)
+            except (github_pr.GitHubError, git_tree.GitError) as error:
+                _raise_github(error)
+            item_id = _insert_github_card(conn, card, repo)
+            _renumber(conn, card["status"])
+            return _row(conn.execute("SELECT * FROM requirement WHERE id=?", (item_id,)).fetchone())
+        now = _now()
+        tag_list = list(dict.fromkeys(tag.strip() for tag in body.tags if tag.strip()))
+        item_id = uuid4().hex
+        position = _next_position(conn, body.status)
+        conn.execute(
+            """INSERT INTO requirement
+               (id,title,detail,status,priority,assignee,tags,project_repo,position,created,updated)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+            (item_id, body.title.strip(), body.detail.strip(), body.status, body.priority,
+             body.assignee.strip(), json.dumps(tag_list, ensure_ascii=False),
+             body.project_repo.strip(), position, now, now),
+        )
+        _renumber(conn, body.status)
+        return _row(conn.execute("SELECT * FROM requirement WHERE id=?", (item_id,)).fetchone())
+
+
+def _save_github_cards(conn, repo, cards):
+    imported = 0
+    updated = 0
+    unchanged = 0
+    renumber = set()
+    now = _now()
+    for card in cards:
+        existing = conn.execute(
+            "SELECT * FROM requirement WHERE github_repo=? AND github_number=?",
+            (card["github_repo"], card["github_number"]),
+        ).fetchone()
+        if existing is None:
+            _insert_github_card(conn, card, repo)
+            renumber.add(card["status"])
+            imported += 1
+            continue
+        current = _row(existing)
+        changed = any(
+            current.get(key) != card.get(key)
+            for key in ("title", "detail", "status", "priority", "assignee", "tags",
+                        "github_url", "github_updated_at")
+        )
+        if not changed:
+            unchanged += 1
+            continue
+        if current["status"] != card["status"]:
+            renumber.add(current["status"])
+            renumber.add(card["status"])
+        conn.execute(
+            """UPDATE requirement SET title=?,detail=?,status=?,priority=?,assignee=?,
+               tags=?,project_repo=?,github_url=?,github_updated_at=?,updated=? WHERE id=?""",
+            (
+                card["title"], card["detail"], card["status"], card["priority"],
+                card["assignee"], json.dumps(card["tags"], ensure_ascii=False), repo,
+                card.get("github_url", ""), card.get("github_updated_at", ""),
+                card.get("updated") or now, current["id"],
+            ),
+        )
+        updated += 1
+    for status in renumber:
+        _renumber(conn, status)
+    return {"imported": imported, "updated": updated, "unchanged": unchanged, "total": len(cards)}
+
+
 def register(app, connect):
     router = APIRouter(prefix="/api/kanban")
 
     @router.get("")
     def list_cards(repo: str = Query("", max_length=4096)):
         with connect() as conn:
+            source = board_source(conn, repo)
             if repo.strip():
                 rows = conn.execute(
-                    "SELECT * FROM requirement WHERE project_repo=? ORDER BY position,created,id",
-                    (repo.strip(),),
+                    """SELECT * FROM requirement WHERE project_repo=? AND source=?
+                       ORDER BY position,created,id""",
+                    (repo.strip(), source),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM requirement ORDER BY position,created,id"
+                    "SELECT * FROM requirement WHERE source=? ORDER BY position,created,id",
+                    (source,),
                 ).fetchall()
             return [_row(row) for row in rows]
 
     @router.post("", status_code=201)
     def create_card(body: CardCreate):
-        now = _now()
-        tag_list = list(dict.fromkeys(tag.strip() for tag in body.tags if tag.strip()))
-        with connect() as conn:
-            item_id = uuid4().hex
-            position = _next_position(conn, body.status)
-            conn.execute(
-                """INSERT INTO requirement
-                   (id,title,detail,status,priority,assignee,tags,project_repo,position,created,updated)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
-                (item_id, body.title.strip(), body.detail.strip(), body.status, body.priority,
-                 body.assignee.strip(), json.dumps(tag_list, ensure_ascii=False),
-                 body.project_repo.strip(), position, now, now),
-            )
-            _renumber(conn, body.status)
-            return _row(conn.execute("SELECT * FROM requirement WHERE id=?", (item_id,)).fetchone())
+        return create_card_record(connect, body)
 
     @router.patch("/{item_id}")
     def update_card(item_id: str, body: CardPatch):
@@ -470,24 +727,58 @@ def register(app, connect):
                 raise HTTPException(404, "需求不存在")
             current = _row(row)
             status = body.status or current["status"]
-            if body.status and body.status != current["status"] and body.position is None:
+            tags = current["tags"] if body.tags is None else list(
+                dict.fromkeys(tag.strip() for tag in body.tags if tag.strip())
+            )
+            merged = {
+                "title": body.title.strip() if body.title is not None else current["title"],
+                "detail": body.detail.strip() if body.detail is not None else current["detail"],
+                "status": status,
+                "priority": body.priority or current["priority"],
+                "assignee": (body.assignee.strip() if body.assignee is not None
+                             else current["assignee"]),
+                "tags": tags,
+            }
+            if current["source"] == "github":
+                github_changed = any(
+                    merged[key] != current[key]
+                    for key in ("title", "detail", "status", "priority", "assignee", "tags")
+                )
+                if github_changed:
+                    if merged["status"] != "backlog" and not merged["assignee"]:
+                        try:
+                            merged["assignee"] = github_issues.current_login(conn)
+                        except (github_pr.GitHubError, git_tree.GitError) as error:
+                            _raise_github(error)
+                    repo = current["project_repo"].strip() or get_board_settings(conn)["repo"]
+                    remote = board_github_remote(conn, repo)
+                    try:
+                        synced = github_issues.update_issue(
+                            conn, repo, {**current, **merged}, remote=remote,
+                        )
+                    except (github_pr.GitHubError, git_tree.GitError) as error:
+                        _raise_github(error)
+                    merged.update({
+                        key: synced[key]
+                        for key in ("title", "detail", "status", "priority", "assignee", "tags")
+                    })
+                    current["github_url"] = synced.get("github_url") or current.get("github_url", "")
+                    current["github_updated_at"] = synced.get("github_updated_at") or ""
+                    current["updated"] = synced.get("updated") or current["updated"]
+            status = merged["status"]
+            if status != current["status"] and body.position is None:
                 position = _next_position(conn, status)
             elif body.position is not None:
                 position = float(body.position)
             else:
                 position = current["position"]
-            tags = current["tags"] if body.tags is None else list(
-                dict.fromkeys(tag.strip() for tag in body.tags if tag.strip())
-            )
+            updated = current["updated"] if current["source"] == "github" else _now()
             conn.execute(
                 """UPDATE requirement SET title=?,detail=?,status=?,priority=?,assignee=?,
-                   tags=?,position=?,updated=? WHERE id=?""",
-                (body.title.strip() if body.title is not None else current["title"],
-                 body.detail.strip() if body.detail is not None else current["detail"],
-                 status,
-                 body.priority or current["priority"],
-                 body.assignee.strip() if body.assignee is not None else current["assignee"],
-                 json.dumps(tags, ensure_ascii=False), position, _now(), item_id),
+                   tags=?,position=?,updated=?,github_url=?,github_updated_at=? WHERE id=?""",
+                (merged["title"], merged["detail"], status, merged["priority"], merged["assignee"],
+                 json.dumps(merged["tags"], ensure_ascii=False), position, updated,
+                 current.get("github_url", ""), current.get("github_updated_at", ""), item_id),
             )
             _renumber(conn, current["status"])
             if status != current["status"]:
@@ -497,11 +788,39 @@ def register(app, connect):
     @router.delete("/{item_id}", status_code=204)
     def delete_card(item_id: str):
         with connect() as conn:
-            row = conn.execute("SELECT status FROM requirement WHERE id=?", (item_id,)).fetchone()
+            row = conn.execute(
+                "SELECT status,source FROM requirement WHERE id=?", (item_id,)
+            ).fetchone()
             if row is None:
                 raise HTTPException(404, "需求不存在")
+            if row["source"] == "github":
+                raise HTTPException(409, "GitHub 需求不能在这里删除，请在 GitHub 上关闭 Issue。")
             conn.execute("DELETE FROM requirement WHERE id=?", (item_id,))
             _renumber(conn, row["status"])
         return Response(status_code=204)
+
+    @router.post("/github/sync")
+    def sync_github_issues(body: SyncRequest | None = None):
+        with connect() as conn:
+            board = get_board_settings(conn)
+            repo = (body.repo.strip() if body else "") or board["repo"]
+            if not repo:
+                raise HTTPException(409, "请先为需求看板设置项目仓库。")
+            if board_source(conn, repo) != "github":
+                raise HTTPException(409, "当前需求池不是 GitHub 模式，请先切换需求来源。")
+            remote = board_github_remote(conn, repo)
+        try:
+            with connect() as conn:
+                result = github_issues.pull_issues(conn, repo, remote=remote)
+                summary = _save_github_cards(conn, repo, result["issues"])
+        except (github_pr.GitHubError, git_tree.GitError) as error:
+            _raise_github(error)
+        info = result["repository"]
+        return {
+            "repository": info["full_name"],
+            "github_url": info["html_url"],
+            **summary,
+            "synced": _now(),
+        }
 
     app.include_router(router)

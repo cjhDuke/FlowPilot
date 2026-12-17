@@ -7,6 +7,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+import github_issues
 import kanban
 import providers
 from main import create_app
@@ -377,3 +378,292 @@ def test_agent_names_are_one_shot_and_normalized(api_service, monkeypatch):
     stored = next(item for item in client.get("/api/kanban").json() if item["id"] == card["id"])
     assert stored["status"] == "backlog" and stored["branch"] == ""
     assert b"agent-split-42" not in database.read_bytes()
+
+
+def test_init_migrates_status_check_and_adds_github_columns():
+    connection = sqlite3.connect(":memory:")
+    connection.row_factory = sqlite3.Row
+    connection.execute(
+        """CREATE TABLE requirement (
+            id TEXT PRIMARY KEY, title TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL CHECK(status IN ('backlog','doing','review','done')),
+            priority TEXT NOT NULL CHECK(priority IN ('high','medium','low')),
+            assignee TEXT NOT NULL DEFAULT '', tags TEXT NOT NULL DEFAULT '[]',
+            repo TEXT NOT NULL DEFAULT '', branch TEXT NOT NULL DEFAULT '',
+            worktree TEXT NOT NULL DEFAULT '', position REAL NOT NULL DEFAULT 0,
+            created TEXT NOT NULL, updated TEXT NOT NULL
+        )"""
+    )
+    stamp = "2026-01-01T00:00:00+00:00"
+    connection.execute(
+        "INSERT INTO requirement VALUES('old','旧需求','','backlog','medium','','[]','','','',1000,?,?)",
+        (stamp, stamp),
+    )
+    kanban.init(connection)
+    connection.execute(
+        """INSERT INTO requirement
+           (id,title,detail,status,priority,assignee,tags,position,created,updated)
+           VALUES('ready','待合并','','ready','medium','','[]',2000,?,?)""",
+        (stamp, stamp),
+    )
+    row = connection.execute(
+        "SELECT source,github_repo,github_number,github_url FROM requirement WHERE id='ready'"
+    ).fetchone()
+    assert row["source"] == "local"
+    assert row["github_repo"] == "" and row["github_number"] is None and row["github_url"] == ""
+    assert connection.execute("SELECT COUNT(*) FROM requirement").fetchone()[0] == 2
+
+
+def test_github_board_sync_maps_issues_and_preserves_local_links(api_service, tmp_path, monkeypatch):
+    client, database = api_service
+    repo, _ = _claim_repository(tmp_path)
+    local = client.post("/api/kanban", json={
+        "title": "本机需求", "project_repo": str(repo),
+    })
+    assert local.status_code == 201
+    saved = client.put("/api/kanban/settings", json={
+        "repo": str(repo), "source": "github",
+    })
+    assert saved.status_code == 200
+    assert saved.json()["source"] == "github"
+    assert client.get("/api/kanban", params={"repo": str(repo)}).json() == []
+
+    review_raw = {
+        "number": 1, "title": "待验收需求", "body": "### 验收标准\n\n- [ ] 可同步",
+        "state": "open",
+        "labels": [{"name": "fp:review"}, {"name": "priority:high"}, {"name": "UI"}],
+        "assignees": [{"login": "octocat"}],
+        "html_url": "https://github.com/acme/demo/issues/1",
+        "created_at": "2026-12-17T08:00:00Z",
+        "updated_at": "2026-12-17T09:00:00Z",
+    }
+    done_raw = {
+        "number": 2, "title": "已完成需求", "body": "", "state": "closed",
+        "labels": [{"name": "priority:low"}], "assignees": [{"login": "octocat"}],
+        "html_url": "https://github.com/acme/demo/issues/2",
+        "created_at": "2026-12-17T08:00:00Z",
+        "updated_at": "2026-12-17T09:00:00Z",
+    }
+    repo_info = {"full_name": "acme/demo", "html_url": "https://github.com/acme/demo"}
+
+    def pull(conn, repo_path, remote="upstream"):
+        return {"repository": repo_info, "issues": [
+            github_issues.normalize_issue(review_raw, "acme/demo"),
+            github_issues.normalize_issue(done_raw, "acme/demo"),
+        ]}
+
+    monkeypatch.setattr(github_issues, "pull_issues", pull)
+    first = client.post("/api/kanban/github/sync", json={})
+    assert first.status_code == 200, first.text
+    assert first.json()["repository"] == "acme/demo"
+    assert first.json()["imported"] == 2 and first.json()["updated"] == 0
+
+    items = client.get("/api/kanban", params={"repo": str(repo)}).json()
+    by_title = {item["title"]: item for item in items}
+    review = by_title["待验收需求"]
+    assert review["source"] == "github"
+    assert review["status"] == "review"
+    assert review["priority"] == "high"
+    assert review["assignee"] == "octocat"
+    assert review["tags"] == ["UI"]
+    assert review["github_number"] == 1
+    assert review["github_url"] == "https://github.com/acme/demo/issues/1"
+    assert review["project_repo"] == str(repo)
+    assert by_title["已完成需求"]["status"] == "done"
+
+    with sqlite3.connect(database) as conn:
+        conn.execute(
+            "UPDATE requirement SET branch=?,worktree=? WHERE github_number=1",
+            ("feat/online-pool", str(tmp_path / "wt")),
+        )
+    review_raw["title"] = "待验收需求（更新）"
+    second = client.post("/api/kanban/github/sync", json={})
+    assert second.status_code == 200, second.text
+    assert second.json()["updated"] == 1 and second.json()["unchanged"] == 1
+    updated = next(
+        item for item in client.get("/api/kanban", params={"repo": str(repo)}).json()
+        if item["github_number"] == 1
+    )
+    assert updated["title"] == "待验收需求（更新）"
+    assert updated["branch"] == "feat/online-pool"
+    assert updated["worktree"] == str(tmp_path / "wt")
+
+    restored = client.put("/api/kanban/settings", json={
+        "repo": str(repo), "source": "local",
+    })
+    assert restored.status_code == 200
+    assert [item["title"] for item in client.get(
+        "/api/kanban", params={"repo": str(repo)}).json()] == ["本机需求"]
+
+
+def test_github_board_settings_report_selected_remote_target(api_service, tmp_path):
+    client, _ = api_service
+    repo, _ = _claim_repository(tmp_path)
+    _git(repo, "remote", "set-url", "origin", "https://github.com/acme/demo.git")
+    _git(repo, "remote", "add", "upstream", "https://github.com/other/demo.git")
+    saved = client.put("/api/kanban/settings", json={
+        "repo": str(repo), "source": "github", "github_remote": "origin",
+    })
+    assert saved.status_code == 200, saved.text
+    target = saved.json()["github_target"]
+    assert target["full_name"] == "acme/demo"
+    assert target["remote"] == "origin"
+    assert saved.json()["github_remote"] == "origin"
+    switched = client.put("/api/kanban/settings", json={
+        "repo": str(repo), "source": "github", "github_remote": "upstream",
+    })
+    assert switched.status_code == 200, switched.text
+    assert switched.json()["github_target"]["full_name"] == "other/demo"
+    assert switched.json()["github_target"]["remote"] == "upstream"
+    loaded = client.get("/api/kanban/settings").json()
+    assert loaded["github_remote"] == "upstream"
+    assert loaded["github_target"]["full_name"] == "other/demo"
+
+
+def test_github_board_writes_go_through_issue_api(api_service, tmp_path, monkeypatch):
+    client, _ = api_service
+    repo, _ = _claim_repository(tmp_path)
+    saved = client.put("/api/kanban/settings", json={
+        "repo": str(repo), "source": "github",
+    })
+    assert saved.status_code == 200
+    monkeypatch.setattr(github_issues, "current_login", lambda conn: "octocat")
+    creates = []
+
+    def create_issue(conn, repo_path, card, remote="upstream"):
+        creates.append(card)
+        return github_issues.normalize_issue({
+            "number": 5, "title": card["title"], "body": card["detail"], "state": "open",
+            "labels": [{"name": "fp:doing"}, {"name": "priority:medium"}],
+            "assignees": [{"login": card["assignee"]}],
+            "html_url": "https://github.com/acme/demo/issues/5",
+            "created_at": "2026-12-17T08:00:00Z",
+            "updated_at": "2026-12-17T09:00:00Z",
+        }, "acme/demo")
+
+    monkeypatch.setattr(github_issues, "create_issue", create_issue)
+    created = client.post("/api/kanban", json={
+        "title": "新需求", "detail": "说明", "status": "doing", "project_repo": str(repo),
+    })
+    assert created.status_code == 201, created.text
+    card = created.json()
+    assert card["source"] == "github" and card["github_number"] == 5
+    assert card["status"] == "doing" and card["assignee"] == "octocat"
+    assert creates[0]["assignee"] == "octocat"
+
+    updates = []
+
+    def update_issue(conn, repo_path, card_data, remote="upstream"):
+        updates.append(card_data)
+        return github_issues.normalize_issue({
+            "number": 5, "title": card_data["title"], "body": card_data["detail"],
+            "state": "open",
+            "labels": [{"name": "fp:ready"}, {"name": "priority:high"}, {"name": "UI"}],
+            "assignees": [{"login": card_data["assignee"]}],
+            "html_url": "https://github.com/acme/demo/issues/5",
+            "created_at": "2026-12-17T08:00:00Z",
+            "updated_at": "2026-12-17T10:00:00Z",
+        }, "acme/demo")
+
+    monkeypatch.setattr(github_issues, "update_issue", update_issue)
+    patched = client.patch(f"/api/kanban/{card['id']}", json={
+        "status": "ready", "priority": "high", "tags": ["UI"],
+    })
+    assert patched.status_code == 200, patched.text
+    body = patched.json()
+    assert body["status"] == "ready" and body["priority"] == "high" and body["tags"] == ["UI"]
+    assert updates[-1]["github_number"] == 5 and updates[-1]["status"] == "ready"
+
+    pushed = len(updates)
+    moved = client.patch(f"/api/kanban/{card['id']}", json={"position": 500})
+    assert moved.status_code == 200 and len(updates) == pushed
+    deleted = client.delete(f"/api/kanban/{card['id']}")
+    assert deleted.status_code == 409
+    assert "GitHub" in deleted.json()["detail"]
+
+
+def test_github_board_claim_assigns_current_user_before_worktree(
+    api_service, tmp_path, monkeypatch,
+):
+    client, _ = api_service
+    repo, _ = _claim_repository(tmp_path)
+    client.put("/api/kanban/settings", json={"repo": str(repo), "source": "github"})
+    raw = {
+        "number": 9, "title": "领取测试", "body": "", "state": "open",
+        "labels": [{"name": "priority:medium"}], "assignees": [],
+        "html_url": "https://github.com/acme/demo/issues/9",
+        "created_at": "2026-12-17T08:00:00Z",
+        "updated_at": "2026-12-17T09:00:00Z",
+    }
+    monkeypatch.setattr(github_issues, "pull_issues", lambda conn, repo_path, remote="upstream": {
+        "repository": {"full_name": "acme/demo", "html_url": "https://github.com/acme/demo"},
+        "issues": [github_issues.normalize_issue(raw, "acme/demo")],
+    })
+    assert client.post("/api/kanban/github/sync", json={}).status_code == 200
+    card = client.get("/api/kanban", params={"repo": str(repo)}).json()[0]
+    assert card["status"] == "backlog" and card["assignee"] == ""
+
+    updates = []
+    monkeypatch.setattr(github_issues, "current_login", lambda conn: "octocat")
+
+    def update_issue(conn, repo_path, card_data, remote="upstream"):
+        updates.append(card_data)
+        return github_issues.normalize_issue({
+            "number": 9, "title": card_data["title"], "body": card_data["detail"],
+            "state": "open",
+            "labels": [{"name": "fp:doing"}, {"name": "priority:medium"}],
+            "assignees": [{"login": card_data["assignee"] or "octocat"}],
+            "html_url": "https://github.com/acme/demo/issues/9",
+            "created_at": "2026-12-17T08:00:00Z",
+            "updated_at": "2026-12-17T10:00:00Z",
+        }, "acme/demo")
+
+    monkeypatch.setattr(github_issues, "update_issue", update_issue)
+    target = tmp_path / "github-claim-worktree"
+    claimed = client.post(f"/api/kanban/{card['id']}/claim", json={
+        "path": str(target), "branch": "feat/github-claim",
+    })
+    assert claimed.status_code == 200, claimed.text
+    saved = claimed.json()
+    assert saved["status"] == "doing" and saved["assignee"] == "octocat"
+    assert target.is_dir()
+    assert updates[0]["status"] == "doing" and updates[0]["assignee"] == "octocat"
+
+
+def test_github_board_decomposition_creates_issues(api_service, tmp_path, monkeypatch):
+    client, _ = api_service
+    repo, _ = _claim_repository(tmp_path)
+    client.put("/api/kanban/settings", json={"repo": str(repo), "source": "github"})
+    created = []
+
+    def create_issue(conn, repo_path, card, remote="upstream"):
+        number = len(created) + 1
+        created.append(card)
+        return github_issues.normalize_issue({
+            "number": number, "title": card["title"], "body": card["detail"],
+            "state": "open",
+            "labels": [{"name": "priority:medium"}, *[{"name": tag} for tag in card["tags"]]],
+            "assignees": [],
+            "html_url": f"https://github.com/acme/demo/issues/{number}",
+            "created_at": "2026-12-17T08:00:00Z",
+            "updated_at": "2026-12-17T09:00:00Z",
+        }, "acme/demo")
+
+    monkeypatch.setattr(github_issues, "create_issue", create_issue)
+
+    def complete(connection, key, messages, max_tokens, **options):
+        return {"choices": [{"message": {"content": json.dumps({"items": [
+            {"title": "第一条", "detail": "可独立验收", "priority": "medium", "tags": ["UI"]},
+            {"title": "第二条", "detail": "也可独立验收", "priority": "low", "tags": []},
+        ]})}}]}
+
+    monkeypatch.setattr(providers, "complete", complete)
+    response = client.post("/api/kanban/decompose", headers=AUTH, json={
+        "title": "拆成两条", "detail": "说明", "project_repo": str(repo),
+        "connection": CONNECTION,
+    })
+    assert response.status_code == 201, response.text
+    items = response.json()["items"]
+    assert len(items) == 2 and len(created) == 2
+    assert all(item["source"] == "github" and item["github_number"] for item in items)
+    assert items[0]["tags"] == ["UI"]
