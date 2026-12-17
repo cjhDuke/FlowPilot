@@ -205,7 +205,17 @@ export function topologyLayout(commits, topo, expanded = new Set(), foldCommits 
     for (const p of n.parents) nodes.get(p)?.children.push(n.sha)
   }
   for (const r of topo.refs) nodes.get(r.sha)?.labels.push(r)
-  for (const w of topo.worktrees) nodes.get(w.head)?.trees.push(w)
+  for (const w of topo.worktrees) {
+    const node = nodes.get(w.head)
+    if (!node) continue
+    node.trees.push(w)
+    if (w.branch && !w.detached
+        && !node.labels.some(ref => ref.group === 'branch' && ref.name === w.branch)) {
+      node.labels.unshift({
+        sha: w.head, name: w.branch, group: 'branch', short: String(w.head || '').slice(0, 7),
+      })
+    }
+  }
   const tracks = []
   function trace(sha) {
     let n = nodes.get(sha)
