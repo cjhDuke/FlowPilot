@@ -173,6 +173,7 @@ class CheckoutRequest(BaseModel):
     repo: str = Field(default="", max_length=4096)
     branch: str = Field(min_length=1, max_length=200)
     path: str = Field(default="", max_length=4096)
+    carry_changes: bool = False
 
 
 class FetchRequest(BaseModel):
@@ -2847,29 +2848,75 @@ def ignore_files(repo=None, path="", files=None):
     return {**saved, "files": selected, "patterns": patterns, "added": added}
 
 
-def checkout_branch(repo=None, branch="", path=""):
+def checkout_branch(repo=None, branch="", path="", carry_changes=False):
     base = _repo(repo)
     name, _ = _branch_tip(base, branch)
     target, worktree = _worktree_at(base, path)
     if worktree.get("locked"):
         raise GitError("工作树已锁定，不能切换分支。")
-    count = _status(base, str(target))
-    if count:
-        raise GitError(f"工作树有 {count} 个未提交改动，请先提交或暂存。")
     blocker = _operation_blocker(target)
     if blocker:
         raise GitError(f"工作树正处在未完成的 {blocker} 状态，请先继续或回退该操作。")
-    if _head(target)["branch"] == name:
+    current_head = _head(target)
+    if current_head["branch"] == name:
         return {"path": str(target), "branch": name, "message": "已经在这个分支上。"}
     other = _worktree_for(base, name)
     if other and os.path.normcase(str(Path(other["path"]).resolve())) != os.path.normcase(str(target)):
         raise GitError(f"分支 {name} 已经在 {other['label']} 中检出。")
+    count = _status(base, str(target))
+    stash_sha = ""
+    if count:
+        if not carry_changes:
+            raise GitError(
+                f"工作树有 {count} 个未提交改动，请先提交，或使用“携带改动切换”。"
+            )
+        message = (
+            f"FlowPilot 切换携带改动：{current_head['branch'] or '分离 HEAD'} → {name}"
+        )
+        stashed = _run(
+            target,
+            ["stash", "push", "--include-untracked", "-m", message],
+            check=False,
+            timeout=120,
+        )
+        if stashed.returncode:
+            raise GitError(f"收起未提交改动失败：{_failure_text(stashed)}")
+        stash_sha = _text(
+            _run(target, ["rev-parse", "--verify", "refs/stash"], check=False)
+        ).strip()
+        if not stash_sha:
+            raise GitError("没有成功收起未提交改动，已停止切换。")
     result = _run(target, ["switch", name], check=False, timeout=120)
     if result.returncode:
-        raise GitError(f"Checkout 失败：{_failure_text(result)}")
+        hint = ""
+        if stash_sha:
+            restored = _run(target, ["stash", "pop", "stash@{0}"], check=False, timeout=120)
+            hint = (
+                " 未提交改动已恢复到原工作树。"
+                if restored.returncode == 0
+                else " 未提交改动仍保存在 stash@{0}。"
+            )
+        raise GitError(f"Checkout 失败：{_failure_text(result)}{hint}")
     head = _head(target)
-    return {"path": str(target), "branch": name, "sha": head["sha"],
-            "short": head["short"], "message": _failure_text(result)}
+    carried = False
+    restore_conflict = False
+    if stash_sha:
+        restored = _run(target, ["stash", "pop", "stash@{0}"], check=False, timeout=120)
+        carried = restored.returncode == 0
+        restore_conflict = not carried
+    message = _failure_text(result)
+    if restore_conflict:
+        message = "分支已切换，但未提交改动恢复时发生冲突；改动仍保存在 stash@{0}。"
+    return {
+        "path": str(target),
+        "branch": name,
+        "sha": head["sha"],
+        "short": head["short"],
+        "message": message,
+        "carried_changes": carried,
+        "restore_conflict": restore_conflict,
+        "stash_ref": "stash@{0}" if restore_conflict else "",
+    }
 
 
 def fetch_remote(repo=None, remote="origin", prune=True):
@@ -3944,7 +3991,9 @@ def register(app, connect):
     def api_checkout(body: CheckoutRequest):
         return mutation(body.repo, "checkout", body.branch,
                         lambda: checkout_branch(repo=body.repo, branch=body.branch,
-                                                path=body.path), body.branch)
+                                                path=body.path,
+                                                carry_changes=body.carry_changes),
+                        body.branch)
 
     @router.post("/fetch")
     def api_fetch(body: FetchRequest):

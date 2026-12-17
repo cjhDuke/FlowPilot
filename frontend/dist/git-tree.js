@@ -1390,9 +1390,13 @@ export function createGitTree(React, glass, request, Choice) {
     const switchBlockedReason = !switchTree ? ''
       : switchTree.locked ? '工作树已锁定，解锁后才能切换分支。'
         : switchTree.dirty == null ? '无法读取工作树状态，暂时不能切换分支。'
-          : switchTree.dirty > 0 ? `工作树有 ${switchTree.dirty} 个未提交改动，请先提交或暂存。`
+          : switchTree.dirty > 0
+            ? `工作树有 ${switchTree.dirty} 个未提交改动，可以提交，或使用下面的“携带改动切换”。`
             : switchTree.operation ? `工作树正在 ${switchTree.operation}，请先继续或中止。`
               : !switchBranchItems.length ? '没有其他可用的本地分支。' : ''
+    const switchCanCarry = !!switchTree && switchTree.dirty > 0
+      && !switchTree.locked && !switchTree.operation
+      && !!switchBranch && switchBranchItems.some(item => item.value === switchBranch)
     const syncBranchItems = branchSyncItems(
       localBranches, syncRemoteBranches, syncForm.branch,
     )
@@ -1975,26 +1979,34 @@ export function createGitTree(React, glass, request, Choice) {
       setSwitchOpen(true)
     }
 
-    async function submitSwitchBranch(event) {
-      event.preventDefault()
+    async function performSwitchBranch(carryChanges) {
       if (!switchTree || !switchBranch || switchBusy) return
       setSwitchBusy(true)
       setSwitchError('')
       try {
         const result = await request('/git/checkout', 'POST', {
           repo, path: switchTree.path, branch: switchBranch,
+          carry_changes: !!carryChanges,
         })
         const previous = switchTree.branch
           || (switchTree.detached ? '分离 HEAD' : 'HEAD')
         setSwitchOpen(false)
-        onNotify(`已将 ${switchTree.label} 的工作分支从 ${previous} 切换到 `
-          + `${result.branch} · ${result.short || ''}`.trimEnd())
+        onNotify(result.restore_conflict
+          ? `已切换到 ${result.branch}，但未提交改动恢复冲突，改动仍保存在 ${result.stash_ref || 'stash@{0}'}`
+          : `已将 ${switchTree.label} 的工作分支从 ${previous} 切换到 `
+            + `${result.branch} · ${result.short || ''}`.trimEnd()
+            + (result.carried_changes ? '（已携带未提交改动）' : ''))
         onChanged()
       } catch (problem) {
         setSwitchError(problemText(problem))
       } finally {
         setSwitchBusy(false)
       }
+    }
+
+    function submitSwitchBranch(event) {
+      event.preventDefault()
+      performSwitchBranch(false)
     }
 
     function defaultIntegrationTarget(worktree) {
@@ -2890,7 +2902,7 @@ export function createGitTree(React, glass, request, Choice) {
         if (!worktree) return null
         body = h(React.Fragment, null,
           h('strong', {className: 'gt-menu-title'}, worktree.label),
-          item('在 FlowPilot 中打开', () => onOpenPath(worktree.path)),
+          item('设为当前工作树', () => onOpenPath(worktree.path)),
           item('切换工作分支…', () => openSwitchBranch(worktree)),
           item('集成到目标分支…', () => openIntegrate(worktree)),
           item('同步目标分支…', () => openWorktreeAction('sync-target', worktree)),
@@ -3681,6 +3693,8 @@ export function createGitTree(React, glass, request, Choice) {
         title: '工作树管理', closeButton: true,
         onOpenChange: open => { if (!open && !actionBusy) setWorktreeOpen(false) },
         footer: btn('关闭', () => setWorktreeOpen(false), {disabled: actionBusy})},
+      h('p', {className: 'gt-current-worktree-note'},
+        '“主工作树”是 Git 固定的原始检出目录；“当前工作树”是 FlowPilot 正在打开和操作的工作树，可在下面切换。'),
       h('div', {className: 'gt-worktree-list'},
         worktrees.map(item => {
           const current = item.path === data.path
@@ -3697,7 +3711,7 @@ export function createGitTree(React, glass, request, Choice) {
                   item.detached ? '分离 HEAD' : item.branch || '分离 HEAD')),
               h('small', {className: 'gt-worktree-path'}, item.path),
               h('div', {className: 'gt-worktree-tags'},
-                current && h('span', {className: 'gt-worktree-tag current'}, '当前'),
+                current && h('span', {className: 'gt-worktree-tag current'}, '当前工作树'),
                 h('span', {className: 'gt-worktree-tag ' + (item.dirty ? 'warn' : 'clean')},
                   item.dirty ? `${item.dirty} 个未提交` : '工作区干净'),
                 item.locked && h('span', {className: 'gt-worktree-tag danger'}, '已锁定'),
@@ -3708,6 +3722,10 @@ export function createGitTree(React, glass, request, Choice) {
                   `↑${item.ahead} ↓${item.behind}`)),
               extra && h('small', {className: 'gt-worktree-extra'}, extra)),
             h('div', {className: 'gt-worktree-actions'},
+              !current && btn('设为当前工作树', () => {
+                onOpenPath(item.path)
+                setWorktreeOpen(false)
+              }, {size: 'sm', title: '切换 FlowPilot 当前打开和操作的工作树，不改变任何 Git 分支'}),
               btn('切换工作分支', () => {
                 setWorktreeOpen(false)
                 openSwitchBranch(item)
@@ -3718,10 +3736,6 @@ export function createGitTree(React, glass, request, Choice) {
               h('details', {className: 'gt-worktree-more'},
                 h('summary', null, '更多'),
                 h('div', {className: 'gt-worktree-more-menu'},
-                  btn('在 FlowPilot 中打开', () => {
-                    onOpenPath(item.path)
-                    setWorktreeOpen(false)
-                  }, {size: 'sm', title: '只把此工作树设为当前打开的仓库路径'}),
                   btn('同步目标', () => openWorktreeAction('sync-target', item), {size: 'sm',
                     disabled: item.locked || item.dirty > 0,
                     title: '把目标分支的最新提交同步到这个工作树'}),
@@ -3845,7 +3859,14 @@ export function createGitTree(React, glass, request, Choice) {
         onOpenChange: open => { if (!open && !switchBusy) setSwitchOpen(false) },
         footer: h(React.Fragment, null,
           btn('取消', () => setSwitchOpen(false), {disabled: switchBusy}),
-          h(Button, {type: 'submit', form: 'git-switch-worktree-form',
+          switchCanCarry && h(Button, {
+            type: 'button',
+            variant: 'filled',
+            loading: switchBusy,
+            disabled: switchBusy || !switchBranch,
+            onClick: () => performSwitchBranch(true),
+          }, '携带改动切换'),
+          !switchCanCarry && h(Button, {type: 'submit', form: 'git-switch-worktree-form',
             variant: 'filled', loading: switchBusy,
             disabled: switchBusy || !switchBranch || !!switchBlockedReason},
           '切换工作分支'))},
@@ -3867,6 +3888,10 @@ export function createGitTree(React, glass, request, Choice) {
         : h('p', {className: 'git-op-warning'},
           '只切换所选工作树，不影响其他工作树。目标分支不能已在其他工作树中检出，'
           + '工作树必须干净、未锁定且没有未完成的 Git 操作。'),
+      switchTree?.dirty > 0 && h('p', {className: 'git-op-note'},
+        'Git 的“暂存”通常指把改动加入暂存区，并不会让工作树变干净。'
+        + '“携带改动切换”会先用 git stash 收起已跟踪和未跟踪改动，切换后再尝试恢复；'
+        + '若恢复冲突，改动仍保留在 stash@{0}。'),
       switchError && h('p', {className: 'git-error', role: 'alert'}, switchError))),
       h(Modal, {className: 'fp-dialog gt-dialog gt-integrate-dialog', open: integrateOpen,
         title: '集成工作树到目标分支', closeButton: true,

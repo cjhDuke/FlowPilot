@@ -661,6 +661,11 @@
 .gt-menu-item.danger:hover{background:#fbeceb;color:#c74b3c}
 .gt-menu-sep{border:none;border-top:1px solid #dbe7f5;margin:4px 6px;width:auto}
 .git-worktree-dialog.fp-dialog{--lg-modal-width:min(820px,94vw);--lg-glass:#f6fafff5}
+.gt-current-worktree-note{
+  margin:0 2px 8px;padding:8px 10px;border-radius:10px;
+  color:#5f7591;background:#eaf3ff;border:1px solid #d9e8fb;
+  font-size:11px;line-height:1.55;
+}
 .gt-worktree-list{display:grid;gap:8px;max-height:43vh;overflow:auto;padding:2px}
 .gt-worktree-row{
   display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:12px;
