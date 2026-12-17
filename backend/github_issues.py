@@ -12,7 +12,6 @@ import git_tree
 
 STATE_LABELS = {
     "doing": "fp:doing",
-    "review": "fp:review",
     "ready": "fp:ready",
 }
 PRIORITY_LABELS = {value: f"priority:{value}" for value in ("high", "medium", "low")}
@@ -47,6 +46,22 @@ def repo_info(repo_path, remote="upstream"):
         "remote": remote,
         "default_branch": github_pr._default_branch(base, remote),
     }
+
+
+def _issue_repo_info(repo_path, card, remote="upstream"):
+    full_name = str(card.get("github_repo") or "").strip()
+    parts = full_name.split("/")
+    if len(parts) == 2 and all(part.strip() for part in parts):
+        owner, name = parts[0].strip(), parts[1].strip()
+        return {
+            "owner": owner,
+            "name": name,
+            "full_name": f"{owner}/{name}",
+            "html_url": f"https://github.com/{owner}/{name}",
+            "remote": remote,
+            "default_branch": "",
+        }
+    return repo_info(repo_path, remote)
 
 
 def issue_id(full_name, number):
@@ -94,7 +109,9 @@ def _status(state, labels, assignee):
     if not assignee:
         return "backlog"
     folded = {label.casefold() for label in labels}
-    for candidate in ("ready", "review", "doing"):
+    if "fp:review" in folded:
+        return "ready"
+    for candidate in ("ready", "doing"):
         if STATE_LABELS[candidate].casefold() in folded:
             return candidate
     return "doing"
@@ -221,7 +238,7 @@ def create_issue(conn, repo_path, card, remote="upstream"):
 
 def update_issue(conn, repo_path, card, remote="upstream"):
     token, _ = _connection(conn)
-    info = repo_info(repo_path, remote)
+    info = _issue_repo_info(repo_path, card, remote)
     number = int(card.get("github_number") or 0)
     if number <= 0:
         raise github_pr.GitHubError("这条需求没有关联 GitHub Issue。", 409, "not_linked")
@@ -233,3 +250,46 @@ def update_issue(conn, repo_path, card, remote="upstream"):
             payload=payload,
         )
     return normalize_issue(raw, info["full_name"])
+
+
+def delete_issue(conn, repo_path, card, remote="upstream"):
+    token, _ = _connection(conn)
+    info = _issue_repo_info(repo_path, card, remote)
+    number = int(card.get("github_number") or 0)
+    if number <= 0:
+        raise github_pr.GitHubError("这条需求没有关联 GitHub Issue。", 409, "not_linked")
+    with github_pr._make_client(token) as client:
+        issue = github_pr._request_json(
+            client, "GET", f"{github_pr._repo_path(info)}/issues/{number}", token,
+        )
+        if not isinstance(issue, dict):
+            raise github_pr.GitHubError("GitHub 返回的 Issue 信息无效。", 502, "invalid_response")
+        if issue.get("pull_request"):
+            raise github_pr.GitHubError("这是一个 Pull Request，不是可删除的 Issue。", 409, "not_issue")
+        node_id = str(issue.get("node_id") or "").strip()
+        if not node_id:
+            raise github_pr.GitHubError("GitHub 没有返回这个 Issue 的节点编号。", 502, "invalid_response")
+        result = github_pr._request_json(
+            client, "POST", "/graphql", token,
+            payload={
+                "query": (
+                    "mutation($issueId: ID!) { "
+                    "deleteIssue(input: {issueId: $issueId}) { clientMutationId } "
+                    "}"
+                ),
+                "variables": {"issueId": node_id},
+            },
+        )
+    errors = result.get("errors") if isinstance(result, dict) else None
+    if errors:
+        first = errors[0] if isinstance(errors, list) and errors else errors
+        message = str(first.get("message") if isinstance(first, dict) else first)
+        lowered = message.casefold()
+        if "admin" in lowered or "permission" in lowered or "forbidden" in lowered:
+            raise github_pr.GitHubError(
+                "当前 GitHub 账号没有删除这个 Issue 的管理员权限。", 403, "forbidden",
+            )
+        if "could not resolve" in lowered or "not found" in lowered:
+            raise github_pr.GitHubError("GitHub 上找不到这个 Issue，可能已被删除。", 404, "not_found")
+        raise github_pr.GitHubError(f"GitHub 拒绝删除这个 Issue：{message}", 422, "delete_failed")
+    return {"deleted": True, "github_number": number}

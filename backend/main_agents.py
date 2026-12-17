@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import json
 import re
 import sqlite3
+import threading
 import time
 from pathlib import Path
 from uuid import uuid4
@@ -36,6 +37,7 @@ CREATE TABLE IF NOT EXISTS wb_main_agent(
     execution_mode TEXT NOT NULL DEFAULT 'code',
     status TEXT NOT NULL DEFAULT 'needs_selection',
     context_json TEXT NOT NULL,
+    context_notes TEXT NOT NULL DEFAULT '',
     last_error TEXT NOT NULL DEFAULT '',
     queue_id TEXT NOT NULL DEFAULT '',
     created TEXT NOT NULL,
@@ -87,6 +89,32 @@ CREATE TABLE IF NOT EXISTS wb_main_agent_route(
     expected_output TEXT NOT NULL,
     updated TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS wb_main_agent_task(
+    id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL,
+    turn_message_id TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL,
+    task_type TEXT NOT NULL,
+    instruction TEXT NOT NULL,
+    scope TEXT NOT NULL DEFAULT '',
+    expected_output TEXT NOT NULL DEFAULT '',
+    permission TEXT NOT NULL DEFAULT 'readonly',
+    executor_kind TEXT NOT NULL,
+    executor_id TEXT NOT NULL,
+    executor_name TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'queued',
+    result TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT '',
+    metadata TEXT NOT NULL DEFAULT '{}',
+    created TEXT NOT NULL,
+    started TEXT NOT NULL DEFAULT '',
+    finished TEXT NOT NULL DEFAULT '',
+    updated TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_wb_main_agent_task_agent
+    ON wb_main_agent_task(agent_id, created);
 """
 
 ROLE_LABELS = {
@@ -100,16 +128,105 @@ ROLE_LABELS = {
     "bugfix": "问题修复",
 }
 
-SYSTEM_RULES = """你是绑定到 FlowPilot 需求的“主 Agent”。你负责理解需求、安排任务、汇总结果并明确下一步。
+SYSTEM_RULES = """你是绑定到 FlowPilot 需求的“主 Agent”。你是这条需求的负责人：理解需求、决定如何推进、在执行中把可以独立完成的子任务派发给子 Agent、跟踪进度，并把子 Agent 的成果整合成对用户有用的结论。
 
 工作规则：
 1. 需求、分支、Worktree 和验收信息已经打包在上下文中；只把该 Worktree 当作本项目工作目录。
 2. 用户没有明确要求时，不要 commit、push、merge、rebase、reset 或删除文件。
 3. 不得声称执行了当前执行器实际无法执行的操作。模型 API 没有终端工具；CLI Harness 才能在当前工作目录读取、修改和运行命令。
-4. 执行器选择只能采用下方“本次路由”的确定结果，不得根据职责文字或评分自行换人；路由为空时明确报告没有符合规则的执行器。
-5. 每次回复开头先用简短格式复述“任务类型、工作方式、选用执行器、选择原因、备用执行器、允许范围”，再继续回答。
-6. 当前版本尚未启用 delegate_task。不得声称已经调用路由中的子执行器；只能把路由作为计划，并诚实说明本次仍由当前会话执行器处理。
-7. 涉及产品取舍、破坏性操作或超出当前需求范围时，先向用户提出明确问题，不要自行扩大范围。"""
+4. 你可以用 delegate_task 把子任务派发给子 Agent。每个子任务要选择一个“子任务类型”，系统会按子任务路由表为这个子任务选执行器；这个分类只描述子任务，不是给整条需求贴标签。路由没有可用执行器时，不要假装已经派发，要说明原因和下一步。
+5. 把任务按“可独立交付的功能切片”拆分，不做事无巨细的拆分：一个子任务应是一条完整、可验收的功能或修复闭环（含必要测试与验证），不是单个文件、函数或机械步骤。用 scope 写清这个功能切片的改动范围与验收边界，方便后续验收和整合；有依赖的子任务按顺序派发，互不依赖的功能切片再并行。不要为了拆而拆，无法清晰独立时整体交给一个子 Agent 或主 Agent 自己完成。派发后用 wait_tasks 等待结果；在给出最终答复前先汇总结果，说明成功、失败和未完成的部分。
+6. 用 update_context_notes 维护跨轮工作记忆：记录需求理解、关键决策、已派发子任务的进展和重要事实，供后续对话继续使用。
+7. 如果当前执行器不能调用工具（例如 CLI Harness 或非 OpenAI 协议的 API），不要声称已派发子任务，直接完成你能做的部分并说明限制。
+8. 涉及产品取舍、破坏性操作或超出当前需求范围时，先向用户提出明确问题，不要自行扩大范围。"""
+
+MAX_TOOL_ROUNDS = 8
+MAX_TASKS_PER_TURN = 8
+MAX_TASK_RESULT_CHARS = 24000
+_TASK_GATE = threading.BoundedSemaphore(4)
+
+
+def _delegation_tools() -> list[dict]:
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": "delegate_task",
+                "description": (
+                    "主 Agent 在执行中派发一个子任务给子 Agent。系统按 task_type（子任务类型）"
+                    "从任务路由表选择可用执行器并立即开始执行，返回 task_id；用 wait_tasks 或 "
+                    "list_tasks 获取进度和结果。子任务应是可独立交付的功能切片，不要按单个文件或"
+                    "机械步骤切碎；scope 要写清这个功能切片的改动范围与验收边界。"
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "title": {"type": "string", "description": "子任务标题，简短可识别"},
+                        "task_type": {
+                            "type": "string",
+                            "enum": [spec["task_type"] for spec in TASK_ROUTE_SPECS],
+                            "description": "子任务类型，用于按路由表选择子 Agent，不是整条需求的分类",
+                        },
+                        "instruction": {
+                            "type": "string",
+                            "description": "给子 Agent 的完整说明：背景、目标、约束、允许范围、预期产物和验收方式",
+                        },
+                        "scope": {
+                            "type": "string",
+                            "description": "这个功能切片的改动范围或只读范围；功能实现类子任务必填，用于验收和整合",
+                        },
+                    },
+                    "required": ["title", "task_type", "instruction"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "wait_tasks",
+                "description": "等待已派发的子任务完成，返回每个子任务的状态和结果摘要。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "task_ids": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "要等待的 task_id；省略时等待当前会话全部未完成的子任务",
+                        },
+                        "timeout_seconds": {
+                            "type": "integer",
+                            "description": "最长等待秒数，默认 120，最大 300",
+                        },
+                    },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "list_tasks",
+                "description": "查看当前会话已派发子任务的状态和结果摘要。",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "update_context_notes",
+                "description": (
+                    "更新主 Agent 的跨轮工作记忆。用简短条目记录需求理解、关键决策、"
+                    "子任务进展和重要事实；后续每轮都会注入。"
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "notes": {"type": "string", "description": "当前最新的工作记忆全文，最多 4000 字"},
+                    },
+                    "required": ["notes"],
+                },
+            },
+        },
+    ]
 
 DEFAULT_DELEGATION_RULES = """1. 只读任务使用只读模式；需要修改文件的任务使用可写模式，并在任务说明中限定允许修改的文件。
 2. 代码审查优先选择与实现执行器不同来源的模型；几个审查报告冲突时先核实证据。
@@ -317,11 +434,7 @@ class TaskExecutorRef(BaseModel):
 
 
 class MessageCreate(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
     content: str = Field(min_length=1, max_length=12000)
-    task_type: str = Field(default="implementation_general", max_length=60)
-    executor_override: TaskExecutorRef | None = None
 
 
 class TaskRouteConditions(BaseModel):
@@ -383,6 +496,10 @@ def init_tables(conn) -> None:
     if "execution_mode" not in columns:
         conn.execute(
             "ALTER TABLE wb_main_agent ADD COLUMN execution_mode TEXT NOT NULL DEFAULT 'code'"
+        )
+    if "context_notes" not in columns:
+        conn.execute(
+            "ALTER TABLE wb_main_agent ADD COLUMN context_notes TEXT NOT NULL DEFAULT ''"
         )
     rule_columns = {
         row["name"] for row in conn.execute("PRAGMA table_info(wb_main_agent_rule)").fetchall()
@@ -1178,11 +1295,8 @@ def _resolve_task_route(
         "skipped": skipped,
         "requested_override": override_ref,
         "current_executor": current,
-        "delegate_enabled": False,
-        "delegate_status": (
-            "当前版本尚未启用 delegate_task 自动派发；本次仍由当前会话执行器处理，"
-            "路由结果作为计划和可见依据。"
-        ),
+        "delegate_enabled": True,
+        "delegate_status": "由主 Agent 在派发子任务时调用路由并自动交给选中的子 Agent。",
     }
 
 
@@ -1405,6 +1519,48 @@ def _main_executor_context(agent: dict, catalog: dict) -> dict:
     }
 
 
+TASK_STATUS_LABELS = {
+    "queued": "排队中",
+    "running": "执行中",
+    "done": "已完成",
+    "failed": "失败",
+}
+
+
+def _public_task(row, *, result_chars: int = 0) -> dict:
+    data = dict(row)
+    try:
+        data["metadata"] = json.loads(data.pop("metadata", "{}") or "{}")
+    except (TypeError, json.JSONDecodeError):
+        data["metadata"] = {}
+    if result_chars and len(data.get("result") or "") > result_chars:
+        data["result"] = data["result"][:result_chars] + "\n…（已截断，完整结果保存在子任务记录中）"
+    return data
+
+
+def _agent_tasks(
+    conn, agent_id: str, *, limit: int = 40, result_chars: int = 0,
+) -> list[dict]:
+    rows = conn.execute(
+        "SELECT * FROM wb_main_agent_task WHERE agent_id=? ORDER BY rowid DESC LIMIT ?",
+        (agent_id, limit),
+    ).fetchall()
+    return [_public_task(row, result_chars=result_chars) for row in reversed(rows)]
+
+
+def _api_protocol(conn, executor_id: str) -> str:
+    for profile in _profile_settings(conn):
+        if str(profile.get("id") or "") == executor_id:
+            return str(profile.get("protocol") or "").lower()
+    return ""
+
+
+def _tool_calling_enabled(conn, agent: dict) -> bool:
+    if agent.get("executor_kind") != "api":
+        return False
+    return _api_protocol(conn, agent.get("executor_id") or "") == "openai"
+
+
 def _context_summary(agent: dict, conn) -> dict:
     catalog = executor_catalog(conn, added_only=True)
     settings = _delegation_settings(conn)
@@ -1412,7 +1568,9 @@ def _context_summary(agent: dict, conn) -> dict:
     summary["main_executor"] = _main_executor_context(agent, catalog)
     summary["delegation_rules"] = settings["delegation_rules"]
     summary["task_routes"] = _task_routes(conn, catalog)
-    summary["current_route"] = _latest_route_resolution(conn, agent.get("id", ""))
+    summary["context_notes"] = agent.get("context_notes") or ""
+    summary["tasks"] = _agent_tasks(conn, agent.get("id", ""), limit=20, result_chars=6000)
+    summary["tool_calling"] = _tool_calling_enabled(conn, agent)
     summary["available_executors"] = [
         {
             "kind": item["kind"],
@@ -1484,7 +1642,11 @@ def _context_text(agent: dict, conn) -> str:
     else:
         blocks.append("- 尚未选择执行器。")
 
-    blocks.extend(["", "## 任务路由表"])
+    blocks.extend([
+        "",
+        "## 子任务路由表（主 Agent 派发子任务时使用）",
+        "任务路由只用于给主 Agent 派发的子任务选择执行器；它不是给整条需求分类，用户也不会预先指定本次任务类型。",
+    ])
     for route in summary.get("task_routes") or []:
         preferred = route.get("preferred_detail") or {}
         fallback_names = [
@@ -1498,38 +1660,58 @@ def _context_text(agent: dict, conn) -> str:
             "来源不同于当前实现者" if conditions.get("source_differs") else "",
         ]
         blocks.append(
-            f"- {route['title']}：{_route_permission_label(route['permission'])}；"
+            f"- 子任务类型 {route['task_type']}（{route['title']}）：{_route_permission_label(route['permission'])}；"
             f"首选 {preferred.get('name') or '未配置'}；"
             f"备选 {' → '.join(fallback_names) or '无'}；"
             f"硬条件 {'、'.join(item for item in condition_text if item) or '无'}；"
             f"预期产物 {route['expected_output']}。"
         )
 
-    current_route = summary.get("current_route") or {}
-    blocks.extend(["", "## 本次路由（系统按固定规则计算）"])
-    if current_route:
-        selected = current_route.get("selected") or {}
-        fallbacks = [
-            item.get("name") or item.get("id")
-            for item in current_route.get("fallbacks") or []
-        ]
-        skipped = [
-            f"{item.get('name')}：{item.get('reason')}"
-            for item in current_route.get("skipped") or []
-        ]
+    blocks.extend(["", "## 自动派发方式"])
+    if summary.get("tool_calling"):
         blocks.extend([
-            f"- 任务类型：{current_route.get('task_title') or current_route.get('task_type')}",
-            f"- 工作方式：{current_route.get('work_method')}",
-            f"- 选用执行器：{selected.get('name') or '没有符合规则的执行器'}",
-            f"- 选择原因：{current_route.get('reason')}",
-            f"- 备用执行器：{' → '.join(fallbacks) or '无'}",
-            f"- 未采用：{'；'.join(skipped) or '无'}",
-            f"- 允许范围：{current_route.get('allowed_scope')}",
-            f"- 预期产物：{current_route.get('expected_output')}",
-            f"- 派发状态：{current_route.get('delegate_status')}",
+            "- 当前主执行器支持工具调用，可以使用 delegate_task、wait_tasks、list_tasks、update_context_notes。",
+            "- 派发前先判断子任务是否真正独立、边界是否清楚；每个子任务选择一个子任务类型，由系统按路由表决定子 Agent，不要自行编造执行器。",
+            "- 派发后继续推进其他工作；需要结果时调用 wait_tasks；最终答复前汇总所有子任务的成功、失败与未完成部分，并整合成结论。",
         ])
     else:
-        blocks.append("- 本次消息尚未生成路由结果。")
+        blocks.extend([
+            "- 当前主执行器不能调用 FlowPilot 工具（自动派发目前仅在 OpenAI 兼容协议的 API 主 Agent 上可用），因此不能派发子 Agent。",
+            "- 直接完成当前执行的范围内能做的工作；不得声称调用了子 Agent。需要实际读写 Worktree 的任务，应让用户把主执行器切换为 CLI Harness。",
+        ])
+
+    blocks.extend([
+        "",
+        "## 子任务拆分与整合约束（派发子任务前必须遵守）",
+        "- 按可独立交付的功能切片拆分：每个子任务是一条完整的功能或修复闭环（实现 + 必要测试 + 验证），不按单个文件、函数或机械步骤切碎。",
+        "- scope 写清这个功能切片允许改动或只读查看的范围、验收边界，方便主 Agent 判断完成情况并整合成果。",
+        "- 有先后依赖的功能切片按顺序派发；互不依赖的功能切片才并行。不要为了拆而拆，无法清晰独立的功能整体交给一个子 Agent 或主 Agent 自己完成。",
+        "- 独立审查、测试与验收放在功能实现完成后派发，指令中说明实现范围与改动内容，不把同一功能重复拆成多个实现子任务。",
+    ])
+
+    task_titles = {spec["task_type"]: spec["title"] for spec in TASK_ROUTE_SPECS}
+    blocks.extend(["", "## 已派发子任务（最近记录）"])
+    if summary.get("tasks"):
+        for task in summary["tasks"]:
+            executor = task.get("executor_name") or task.get("executor_id") or ""
+            line = (
+                f"- [{task['id']}] {task['title']}（{task_titles.get(task['task_type'], task['task_type'])}，"
+                f"{TASK_STATUS_LABELS.get(task['status'], task['status'])}，执行器 {executor}）"
+            )
+            blocks.append(line)
+            if task.get("error"):
+                blocks.append(f"  - 失败原因：{task['error'][:400]}")
+            elif task.get("result"):
+                excerpt = task["result"][:500].replace("\n", "\n    ")
+                blocks.append(f"  - 结果摘要：{excerpt}")
+    else:
+        blocks.append("- 暂无已派发子任务。")
+
+    blocks.extend([
+        "",
+        "## 主 Agent 工作记忆（由主 Agent 通过 update_context_notes 维护）",
+        summary.get("context_notes") or "暂无。请用 update_context_notes 记录关键决策、进展和重要事实。",
+    ])
 
     blocks.extend(["", "## 可选执行器能力"])
     for item in summary.get("available_executors") or []:
@@ -1620,6 +1802,390 @@ def _resolve_api_executor(conn, agent: dict):
     return connection, api_key
 
 
+SUBAGENT_SYSTEM_RULES = """你是 FlowPilot 的子 Agent，只负责主 Agent 派发的一个子任务。
+
+工作规则：
+1. 只处理子任务说明里的目标，不擅自扩大范围；需要修改文件时只改任务授权的文件，不提交、推送、合并或删除文件。
+2. 返回结果时写清：做了什么、证据或改动位置、验证方式与结果、未完成项或风险。
+3. 不得声称执行了当前执行器实际无法执行的操作。模型 API 没有终端或文件工具，只能依据任务说明中的材料推理；CLI Harness 才能在 Worktree 中读写文件与运行命令。"""
+
+
+def _subtask_prompt(agent: dict, task: dict) -> str:
+    packet = agent.get("context_packet") or {}
+    requirement = packet.get("requirement") or {}
+    workspace = packet.get("workspace") or {}
+    permission = "只读（不得修改文件或提交）" if task.get("permission") == "readonly" else "可修改（仅限授权范围，不提交、不推送）"
+    return "\n".join([
+        "## 父需求",
+        f"- 标题：{requirement.get('title') or agent.get('requirement_title') or ''}",
+        f"- 说明与验收依据：\n{requirement.get('detail') or '未填写'}",
+        "",
+        "## 工作区",
+        f"- Worktree：{workspace.get('worktree_path') or agent.get('worktree_path') or ''}",
+        f"- 分支：{workspace.get('branch') or agent.get('branch') or ''}",
+        "",
+        "## 子任务",
+        f"- 标题：{task.get('title') or ''}",
+        f"- 子任务类型：{task.get('task_type') or ''}",
+        f"- 权限：{permission}",
+        f"- 允许范围：{task.get('scope') or '以任务说明中的范围为限'}",
+        f"- 预期产物：{task.get('expected_output') or ''}",
+        "",
+        "## 任务说明",
+        str(task.get("instruction") or ""),
+        "",
+        "## 返回要求",
+        "只返回这个子任务的结果、证据、验证结果和未完成/风险项，供主 Agent 整合。",
+    ])
+
+
+_SUBTASK_LOCKS_GUARD = threading.Lock()
+_SUBTASK_WRITE_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _subtask_write_lock(agent_id: str) -> threading.Lock:
+    with _SUBTASK_LOCKS_GUARD:
+        return _SUBTASK_WRITE_LOCKS.setdefault(agent_id, threading.Lock())
+
+
+def _run_subtask(connect, agent_id: str, task_id: str) -> None:
+    with _TASK_GATE:
+        with connect() as conn:
+            row = conn.execute("SELECT * FROM wb_main_agent_task WHERE id=?", (task_id,)).fetchone()
+            if not row or row["status"] != "queued":
+                return
+            permission = row["permission"]
+        write_lock = _subtask_write_lock(agent_id) if permission == "code" else None
+        if write_lock:
+            write_lock.acquire()
+        try:
+            with connect() as conn:
+                task = dict(conn.execute(
+                    "SELECT * FROM wb_main_agent_task WHERE id=?", (task_id,),
+                ).fetchone())
+                if task["status"] != "queued":
+                    return
+                conn.execute(
+                    "UPDATE wb_main_agent_task SET status='running', started=?, updated=? WHERE id=?",
+                    (now(), now(), task_id),
+                )
+                conn.commit()
+                agent_row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
+                if not agent_row:
+                    conn.execute(
+                        "UPDATE wb_main_agent_task SET status='failed', error=?, finished=?, updated=? WHERE id=?",
+                        ("父主 Agent 会话不存在。", now(), now(), task_id),
+                    )
+                    conn.commit()
+                    return
+                agent = _public_agent(agent_row)
+                prompt = _subtask_prompt(agent, task)
+                status, result, error = "failed", "", ""
+                try:
+                    if task["executor_kind"] == "api":
+                        with connect() as api_conn:
+                            connection, api_key = _resolve_api_executor(
+                                api_conn,
+                                {"executor_id": task["executor_id"], "model": task["model"]},
+                            )
+                        response = providers.complete(
+                            connection,
+                            api_key,
+                            [
+                                {"role": "system", "content": SUBAGENT_SYSTEM_RULES},
+                                {"role": "user", "content": prompt},
+                            ],
+                            4096,
+                        )
+                        result = str(response["choices"][0]["message"].get("content") or "").strip()
+                    else:
+                        outcome = cli_agents.execute_cli_agent(
+                            task["executor_id"],
+                            prompt,
+                            agent["worktree_path"],
+                            timeout=600,
+                            conn=conn,
+                            mode="readonly" if task["permission"] == "readonly" else "code",
+                            model=task["model"],
+                        )
+                        result = str(outcome.get("stdout") or "").strip()
+                        exit_code = outcome.get("exit_code")
+                        if exit_code not in (0, None) and not result:
+                            error = f"CLI 子 Agent 退出码 {exit_code}"
+                    if not result:
+                        raise ValueError(error or "子 Agent 没有返回文本。")
+                    status, error = "done", ""
+                except Exception as exc:
+                    status, error = "failed", _redact(str(exc) or exc.__class__.__name__)
+                result = result[:MAX_TASK_RESULT_CHARS]
+                conn.execute(
+                    """
+                    UPDATE wb_main_agent_task
+                    SET status=?, result=?, error=?, finished=?, updated=?
+                    WHERE id=?
+                    """,
+                    (status, result, error, now(), now(), task_id),
+                )
+                conn.commit()
+        finally:
+            if write_lock:
+                write_lock.release()
+
+
+def _wait_for_task_rows(connect, agent_id: str, task_ids: list[str], timeout: float) -> list[dict]:
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        tasks = []
+        if task_ids:
+            placeholders = ",".join("?" for _ in task_ids)
+            with connect() as conn:
+                rows = conn.execute(
+                    f"SELECT * FROM wb_main_agent_task WHERE agent_id=? AND id IN ({placeholders}) ORDER BY rowid ASC",
+                    (agent_id, *task_ids),
+                ).fetchall()
+            tasks = [_public_task(row) for row in rows]
+        if not any(item["status"] in ("queued", "running") for item in tasks):
+            return tasks
+        if time.monotonic() >= deadline:
+            return tasks
+        time.sleep(0.1)
+
+
+def _task_result_view(task: dict, result_chars: int = 4000) -> dict:
+    result = task.get("result") or ""
+    if len(result) > result_chars:
+        result = result[:result_chars] + "\n…（已截断）"
+    return {
+        "task_id": task["id"],
+        "title": task["title"],
+        "task_type": task["task_type"],
+        "status": task["status"],
+        "executor": task.get("executor_name") or task.get("executor_id") or "",
+        "result": result,
+        "error": task.get("error") or "",
+    }
+
+
+def _create_subtask(conn, agent: dict, turn_message_id: str, args: dict) -> dict:
+    title = str(args.get("title") or "").strip()[:200]
+    task_type = str(args.get("task_type") or "").strip()
+    instruction = str(args.get("instruction") or "").strip()
+    scope = str(args.get("scope") or "").strip()[:2000]
+    if not title or not instruction:
+        return {"ok": False, "error": "子任务缺少 title 或 instruction。"}
+    if task_type not in TASK_ROUTE_TYPES:
+        return {
+            "ok": False,
+            "error": "未知子任务类型；请使用上下文“子任务路由表”中的 task_type。",
+            "available_task_types": sorted(TASK_ROUTE_TYPES),
+        }
+    if task_type in {"implementation_general", "frontend_visual"} and not scope:
+        return {
+            "ok": False,
+            "error": "实现类子任务必须填写 scope（这个功能切片的改动范围与验收边界）；请按可独立交付的功能切片重新派发。",
+        }
+    catalog = executor_catalog(conn, added_only=True)
+    route = _resolve_task_route(
+        catalog,
+        _task_route_map(conn),
+        task_type,
+        current_executor=agent,
+        global_modules=_delegation_settings(conn)["modules"],
+    )
+    selected = route.get("selected")
+    if not selected:
+        return {
+            "ok": False,
+            "error": "这个子任务类型当前没有可用执行器，未派发。" + str(route.get("reason") or ""),
+            "task_type": task_type,
+        }
+    if str(route.get("permission") or "readonly") == "code" and not scope:
+        return {
+            "ok": False,
+            "error": "实现类子任务必须填写 scope（这个功能切片的改动范围与验收边界）；请按可独立交付的功能切片重新派发。",
+        }
+    item = _find_executor(catalog, selected["kind"], selected["id"]) or {}
+    models = [model for model in (item.get("models") or []) if model]
+    model = str(item.get("selected_model") or (models[0] if models else "") or "")
+    task_id = str(uuid4())
+    timestamp = now()
+    conn.execute(
+        """
+        INSERT INTO wb_main_agent_task(
+            id,agent_id,turn_message_id,title,task_type,instruction,scope,
+            expected_output,permission,executor_kind,executor_id,executor_name,
+            model,status,created,updated
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?)
+        """,
+        (
+            task_id, agent["id"], turn_message_id, title, task_type, instruction, scope,
+            str(route.get("expected_output") or ""), str(route.get("permission") or "readonly"),
+            selected["kind"], selected["id"], selected.get("name") or selected["id"],
+            model, timestamp, timestamp,
+        ),
+    )
+    return {
+        "ok": True,
+        "task_id": task_id,
+        "status": "queued",
+        "title": title,
+        "task_type": task_type,
+        "executor": {
+            "kind": selected["kind"],
+            "id": selected["id"],
+            "name": selected.get("name") or selected["id"],
+            "model": model,
+            "source": selected.get("source") or "未标注",
+            "workspace_access": (selected.get("workspace_access") or {}).get("label") or "",
+        },
+        "permission": route.get("permission"),
+        "reason": route.get("reason"),
+        "next": "子任务已开始执行；继续其他工作，或用 wait_tasks 获取结果后再整合。",
+    }
+
+
+def _execute_tool(connect, agent: dict, message_id: str, name: str, raw_args: str, turn_state: dict) -> dict:
+    try:
+        args = json.loads(raw_args or "{}")
+    except json.JSONDecodeError:
+        return {"ok": False, "error": "工具参数不是合法 JSON。"}
+    if not isinstance(args, dict):
+        return {"ok": False, "error": "工具参数必须是 JSON 对象。"}
+    if name == "delegate_task":
+        if turn_state["count"] >= MAX_TASKS_PER_TURN:
+            return {"ok": False, "error": f"单条消息最多派发 {MAX_TASKS_PER_TURN} 个子任务。"}
+        with connect() as conn:
+            result = _create_subtask(conn, agent, message_id, args)
+            conn.commit()
+        if result.get("ok"):
+            turn_state["count"] += 1
+            turn_state["task_ids"].append(result["task_id"])
+            threading.Thread(
+                target=_run_subtask,
+                args=(connect, agent["id"], result["task_id"]),
+                daemon=True,
+                name=f"flowpilot-subtask-{result['task_id'][:8]}",
+            ).start()
+        return result
+    if name == "wait_tasks":
+        task_ids = [str(item) for item in (args.get("task_ids") or []) if str(item).strip()]
+        try:
+            timeout = max(1, min(300, int(args.get("timeout_seconds") or 120)))
+        except (TypeError, ValueError):
+            timeout = 120
+        if not task_ids:
+            with connect() as conn:
+                rows = conn.execute(
+                    "SELECT id FROM wb_main_agent_task WHERE agent_id=? AND status IN ('queued','running')",
+                    (agent["id"],),
+                ).fetchall()
+            task_ids = [row["id"] for row in rows]
+        tasks = _wait_for_task_rows(connect, agent["id"], task_ids, timeout)
+        turn_state["observed"].update(
+            task["id"] for task in tasks if task["status"] in ("done", "failed")
+        )
+        return {
+            "ok": True,
+            "tasks": [_task_result_view(task) for task in tasks],
+            "pending": [task["id"] for task in tasks if task["status"] in ("queued", "running")],
+        }
+    if name == "list_tasks":
+        with connect() as conn:
+            tasks = _agent_tasks(conn, agent["id"], limit=20)
+        turn_state["observed"].update(
+            task["id"] for task in tasks if task["status"] in ("done", "failed")
+        )
+        return {"ok": True, "tasks": [_task_result_view(task, 1200) for task in tasks]}
+    if name == "update_context_notes":
+        notes = str(args.get("notes") or "").strip()[:4000]
+        with connect() as conn:
+            conn.execute(
+                "UPDATE wb_main_agent SET context_notes=?, updated=? WHERE id=?",
+                (notes, now(), agent["id"]),
+            )
+            conn.commit()
+        return {"ok": True, "saved_chars": len(notes)}
+    return {"ok": False, "error": f"未知工具：{name}"}
+
+
+def _merge_usage(total: dict, response: dict) -> None:
+    for key, value in (response.get("usage") or {}).items():
+        if isinstance(value, int):
+            total[key] = total.get(key, 0) + value
+
+
+def _run_api_main_loop(connect, agent: dict, connection, api_key: str, dialogue: list[dict], message_id: str) -> tuple[str, dict]:
+    with connect() as conn:
+        system_content = SYSTEM_RULES + "\n\n" + _context_text(agent, conn)
+        tools_enabled = _tool_calling_enabled(conn, agent)
+    messages = [{"role": "system", "content": system_content}, *dialogue]
+    tools = _delegation_tools() if tools_enabled else None
+    turn_state = {"task_ids": [], "count": 0, "observed": set()}
+    usage = {}
+    rounds = 0
+    final = ""
+    while rounds < MAX_TOOL_ROUNDS:
+        rounds += 1
+        options = {"tools": tools, "tool_choice": "auto"} if tools else {}
+        response = providers.complete(connection, api_key, messages, 4096, **options)
+        _merge_usage(usage, response)
+        message = response["choices"][0]["message"]
+        content = str(message.get("content") or "").strip()
+        tool_calls = message.get("tool_calls") or []
+        if not tool_calls:
+            unread_ids = [
+                task_id for task_id in turn_state["task_ids"]
+                if task_id not in turn_state["observed"]
+            ]
+            if unread_ids and rounds < MAX_TOOL_ROUNDS:
+                settled = _wait_for_task_rows(connect, agent["id"], unread_ids, 180)
+                turn_state["observed"].update(
+                    task["id"] for task in settled if task["status"] in ("done", "failed")
+                )
+                turn_state["observed"].update(unread_ids)
+                if content:
+                    messages.append({"role": "assistant", "content": content})
+                summary = json.dumps(
+                    [_task_result_view(task) for task in settled],
+                    ensure_ascii=False,
+                )
+                messages.append({
+                    "role": "user",
+                    "content": (
+                        "FlowPilot 已汇总本次派发的子任务进展（系统自动生成）：\n"
+                        + summary
+                        + "\n这些子任务的结果还没有被你读取。请基于这些结果继续处理，或给出整合后的最终结论；仍在执行的子任务要明确说明。"
+                    ),
+                })
+                continue
+            final = content
+            break
+        messages.append({"role": "assistant", "content": content, "tool_calls": tool_calls})
+        for call in tool_calls:
+            function = call.get("function") or {}
+            result = _execute_tool(
+                connect,
+                agent,
+                message_id,
+                str(function.get("name") or ""),
+                function.get("arguments") or "{}",
+                turn_state,
+            )
+            messages.append({
+                "role": "tool",
+                "tool_call_id": call.get("id") or "",
+                "content": json.dumps(result, ensure_ascii=False),
+            })
+    if not final:
+        raise ValueError("主 Agent 的连续工具调用轮次超过上限，未返回最终答复。")
+    return final, {
+        "tool_rounds": rounds,
+        "tools_enabled": tools_enabled,
+        "delegated_task_ids": list(turn_state["task_ids"]),
+        "usage": usage,
+    }
+
+
 def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_scheduler) -> None:
     started = time.monotonic()
     with connect() as conn:
@@ -1642,7 +2208,6 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
             (now(), agent_id),
         )
         conn.commit()
-        context_text = _context_text(agent, conn)
         dialogue = _recent_dialogue(messages)
         prompt_text = _cli_prompt(agent, conn, messages)
         executor_kind = agent["executor_kind"]
@@ -1653,17 +2218,14 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
             if executor_kind == "api":
                 with connect() as api_conn:
                     connection, api_key = _resolve_api_executor(api_conn, agent)
-                api_messages = [
-                    {"role": "system", "content": SYSTEM_RULES + "\n\n" + context_text},
-                    *dialogue,
-                ]
-                response = providers.complete(connection, api_key, api_messages, 4096)
-                content = str(response["choices"][0]["message"]["content"] or "").strip()
+                content, loop_meta = _run_api_main_loop(
+                    connect, agent, connection, api_key, dialogue, message_id,
+                )
                 metadata = {
                     "executor_kind": "api",
                     "executor_id": executor_id,
                     "model": connection.model,
-                    "usage": response.get("usage") or {},
+                    **loop_meta,
                 }
             else:
                 with connect() as cli_conn:
@@ -2042,23 +2604,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
                 kind=agent["executor_kind"], executor_id=agent["executor_id"], model=agent["model"],
             ))
             agent["execution_mode"] = execution_mode
-            if payload.task_type not in TASK_ROUTE_TYPES:
-                raise HTTPException(422, "未知任务类型，请刷新任务路由表。")
-            catalog = executor_catalog(conn, added_only=True)
-            route_result = _resolve_task_route(
-                catalog,
-                _task_route_map(conn),
-                payload.task_type,
-                override=(
-                    payload.executor_override.model_dump()
-                    if payload.executor_override
-                    else None
-                ),
-                current_executor=agent,
-                global_modules=_delegation_settings(conn)["modules"],
-            )
             message_id = str(uuid4())
-            route_message_id = str(uuid4())
             timestamp = now()
             conn.execute(
                 """
@@ -2070,27 +2616,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
                     agent_id,
                     "user",
                     payload.content.strip(),
-                    json.dumps({
-                        "task_type": payload.task_type,
-                        "route_message_id": route_message_id,
-                    }, ensure_ascii=False),
-                    timestamp,
-                ),
-            )
-            conn.execute(
-                """
-                INSERT INTO wb_main_agent_message(id, agent_id, role, content, metadata, created)
-                VALUES(?,?,?,?,?,?)
-                """,
-                (
-                    route_message_id,
-                    agent_id,
-                    "system",
-                    _route_summary_text(route_result),
-                    json.dumps({
-                        "event": "route",
-                        "route": route_result,
-                    }, ensure_ascii=False),
+                    "{}",
                     timestamp,
                 ),
             )
@@ -2121,8 +2647,6 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
             conn.commit()
             return {
                 "message_id": message_id,
-                "route_message_id": route_message_id,
-                "route": route_result,
                 "queue_id": queue_item.get("id") or "",
                 "status": "queued",
             }

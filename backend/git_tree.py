@@ -2189,8 +2189,11 @@ def create_worktree(repo=None, path="", branch="", create=True, start="HEAD",
         if not target.is_dir():
             raise GitError("工作树目标路径已存在且不是文件夹。")
         try:
-            if explicit_path or any(target.iterdir()):
-                raise GitError("工作树目标文件夹必须为空；自动路径只选择不存在的目录。")
+            if any(target.iterdir()):
+                raise GitError(
+                    f"工作树目标文件夹 {target} 已存在且不为空。"
+                    "请改成一个不存在或为空的新路径（例如在目录名后加 -2），或先移除旧 worktree。"
+                )
         except OSError as error:
             raise GitError("无法检查工作树目标文件夹。") from error
     if selected == "branch":
@@ -2243,8 +2246,20 @@ def claim_worktree(repo=None, branch="", path=""):
                 f"本地 main 与 {remote_name}/main 不一致（领先 {ahead}，落后 {behind}）。"
                 "请先同步，再领取需求；未创建分支和工作树。"
             )
+        target_path = path
+        if str(path or "").strip():
+            root = Path(str(path).strip()).expanduser()
+            if not root.is_absolute():
+                root = (base / root).resolve()
+            if root.exists() and not root.is_dir():
+                raise GitError("Worktree 根目录路径已存在且不是文件夹。")
+            try:
+                root.mkdir(parents=True, exist_ok=True)
+            except OSError as error:
+                raise GitError(f"无法创建 Worktree 根目录 {root}。") from error
+            target_path = str(root / _safe_slug(name))
         created = create_worktree(
-            repo=str(base), path=path, branch=name, create=True,
+            repo=str(base), path=target_path, branch=name, create=True,
             start=main_sha, mode="branch", base="main",
         )
         created.update({

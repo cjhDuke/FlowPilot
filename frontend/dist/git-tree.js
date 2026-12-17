@@ -3985,6 +3985,7 @@ export function createGitTree(React, glass, request, Choice) {
     const [githubInitialBranch, setGithubInitialBranch] = useState('')
     const [githubInitialNumber, setGithubInitialNumber] = useState(0)
     const [githubRevision, setGithubRevision] = useState(0)
+    const [githubIgnoreUpstream, setGithubIgnoreUpstream] = useState(false)
     const [upstreamUpdate, setUpstreamUpdate] = useState(null)
     const dataKey = useRef([path, integration].join('|'))
     const upstreamNotified = useRef('')
@@ -4016,6 +4017,7 @@ export function createGitTree(React, glass, request, Choice) {
       setGithubInitialView(view)
       setGithubInitialBranch(options.branch || '')
       setGithubInitialNumber(Number(options.number) || 0)
+      setGithubIgnoreUpstream(!!options.loginOnly)
       setGithubOpen(true)
       loadGitHubStatus()
       if (view === 'list' || view === 'detail') {
@@ -4307,6 +4309,21 @@ export function createGitTree(React, glass, request, Choice) {
             {value: 'topology', label: '开发拓扑'},
             {value: 'history', label: '提交历史'},
           ], value: mode, onValueChange: setMode}),
+          btn(
+            h('span', {className: 'gh-account-chip-content'},
+              h('span', {className: 'gh-account-dot', 'aria-hidden': true}),
+              githubStatus?.connected && githubStatus.account?.avatar_url
+                && h('img', {src: githubStatus.account.avatar_url, alt: ''}),
+              githubStatus?.connected
+                ? `@${githubStatus.account?.login || 'GitHub'}`
+                : githubStatus?.needs_reconnect ? '重新登录 GitHub' : '连接 GitHub'),
+            () => openGitHub('connect', {loginOnly: true}),
+            {size: 'sm',
+              className: 'gh-account-chip' + (githubStatus?.connected ? ' on' : ''),
+              title: githubStatus?.connected
+                ? 'GitHub 已登录，点击查看账号与登录设置'
+                : '登录 GitHub',
+              'aria-label': 'GitHub 登录状态'}),
           btn(prNeedsUpstream ? '配置原始仓库'
             : githubStatus?.connected && forkReady && openGithubPullCount
               ? `PR · ${openGithubPullCount}` : 'PR',
@@ -4368,7 +4385,8 @@ export function createGitTree(React, glass, request, Choice) {
       h(GitHubPR, {
         repo: path, data: topo, status: githubStatus, open: githubOpen,
         initialView: githubInitialView, initialBranch: githubInitialBranch,
-        initialNumber: githubInitialNumber, onOpenChange: setGithubOpen,
+        initialNumber: githubInitialNumber, ignoreUpstream: githubIgnoreUpstream,
+        onOpenChange: setGithubOpen,
         onStatusRefresh: loadGitHubStatus,
         onChanged: () => {
           setRefresh(value => value + 1)

@@ -8,6 +8,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import github_issues
+import github_pr
 import kanban
 import providers
 from main import create_app
@@ -64,10 +65,10 @@ def test_crud_move_and_persistence(service):
         assert second["status"] == "backlog"
 
         updated = client.patch(f"/api/kanban/{second['id']}", json={
-            "status": "review", "priority": "medium", "assignee": "Claude Code",
+            "status": "ready", "priority": "medium", "assignee": "Claude Code",
         })
         assert updated.status_code == 200
-        assert updated.json()["status"] == "review"
+        assert updated.json()["status"] == "ready"
         assert updated.json()["assignee"] == "Claude Code"
 
         moved = client.patch(f"/api/kanban/{card['id']}", json={
@@ -132,7 +133,7 @@ def test_agent_decomposition_creates_only_atomic_backlog_cards(api_service, monk
                 },
                 {
                     "title": "接通一次性需求拆解接口",
-                    "detail": "调用所选 Agent 生成自包含原子需求并写入待办；不保存父需求或模型对话。",
+                    "detail": "调用所选 Agent 生成自包含子需求并写入待办；不保存父需求或模型对话。验收方式：提交需求后卡片出现在待办。",
                     "priority": "low",
                     "tags": ["后端", "看板"],
                 },
@@ -166,6 +167,17 @@ def test_agent_decomposition_creates_only_atomic_backlog_cards(api_service, monk
     connection, key, messages, max_tokens, options = calls[0]
     assert connection["model"] == "split-model" and key == "ephemeral-test-key"
     assert [message["role"] for message in messages] == ["system", "user"]
+    system_prompt = messages[0]["content"]
+    assert "按可验收的功能点拆分" in system_prompt
+    assert "不要事无巨细" in system_prompt
+    assert "各自的 worktree 和分支" in system_prompt
+    assert "不需要考虑文件冲突" in system_prompt
+    assert "怎么验收" in system_prompt
+    assert '"requirement"' in system_prompt and '"acceptance"' in system_prompt
+    assert '"key"' in system_prompt and "existing_task_keys" in system_prompt
+    assert "1A、1B" in system_prompt and "2A" in system_prompt
+    assert "看到什么" in system_prompt
+    assert "怎么操作" in system_prompt
     assert json.loads(messages[-1]["content"])["requirement"]["title"] == raw_title
     assert max_tokens == 4096 and options["response_format"] == {"type": "json_object"}
     stored = client.get("/api/kanban").json()
@@ -199,15 +211,262 @@ def test_agent_decomposition_requires_key_and_rejects_invalid_reply(api_service,
 def test_decode_decomposition_normalizes_duplicates_and_tags():
     items = kanban.decode_decomposition(json.dumps({
         "items": [
-            {"title": " 原子需求 ", "detail": " 自包含说明 ", "priority": "unknown", "tags": [" UI ", "", 3]},
-            {"title": "原子需求", "detail": "自包含说明", "priority": "high", "tags": ["重复"]},
+            {"title": " 原子需求 ", "detail": " 自包含说明；验收方式：按步骤操作得到预期结果 ", "priority": "unknown", "tags": [" UI ", "", 3]},
+            {"title": "原子需求", "detail": "自包含说明；验收方式：按步骤操作得到预期结果", "priority": "high", "tags": ["重复"]},
         ],
     }, ensure_ascii=False), "low")
     assert len(items) == 1
     assert items[0].title == "原子需求"
-    assert items[0].detail == "自包含说明"
+    assert items[0].detail == "自包含说明；验收方式：按步骤操作得到预期结果"
     assert items[0].priority == "low"
     assert items[0].tags == ["UI"]
+
+
+def test_decode_decomposition_composes_concise_requirement_and_acceptance():
+    items = kanban.decode_decomposition(json.dumps({
+        "items": [{
+            "title": "看板支持删除需求",
+            "requirement": "本地模式下可以删除不需要的需求。",
+            "acceptance": "打开本地需求点击删除并确认，卡片从看板消失。",
+            "priority": "high",
+            "tags": ["看板"],
+        }],
+    }, ensure_ascii=False))
+    assert len(items) == 1
+    assert items[0].detail == (
+        "需求：本地模式下可以删除不需要的需求。\n"
+        "验收：打开本地需求点击删除并确认，卡片从看板消失。"
+    )
+
+
+def test_decode_decomposition_rejects_items_without_acceptance():
+    with pytest.raises(kanban.DecompositionError) as error:
+        kanban.decode_decomposition(json.dumps({
+            "items": [{
+                "title": "只有实现描述",
+                "detail": "新增一个字段并调整内部函数。",
+            }],
+        }, ensure_ascii=False))
+    assert "验收方式" in str(error.value)
+
+
+def test_decode_decomposition_rejects_structured_item_without_steps():
+    with pytest.raises(kanban.DecompositionError) as error:
+        kanban.decode_decomposition(json.dumps({
+            "items": [{
+                "title": "只有一句需求",
+                "requirement": "用户能使用某个功能。",
+                "acceptance": [],
+            }],
+        }, ensure_ascii=False))
+    assert "验收" in str(error.value)
+
+
+def test_decode_decomposition_computes_parallel_and_serial_stages():
+    items = kanban.decode_decomposition(json.dumps({
+        "items": [
+            {
+                "key": "1A",
+                "title": "实现主功能",
+                "requirement": "用户能使用主功能。",
+                "acceptance": ["打开页面点击主功能 → 看到结果。"],
+            },
+            {
+                "key": "2A",
+                "title": "补充独立入口",
+                "requirement": "用户可以打开独立入口。",
+                "acceptance": ["进入独立入口 → 页面正常打开。"],
+            },
+            {
+                "key": "1B",
+                "title": "主功能串联导出",
+                "requirement": "主功能的结果可以导出。",
+                "acceptance": ["完成主功能操作后点击导出 → 得到结果文件。"],
+            },
+        ],
+    }, ensure_ascii=False))
+    stages = {item.plan_key: item.stage for item in items}
+    assert stages == {"1A": 1, "2A": 1, "1B": 2}
+    assert next(item for item in items if item.plan_key == "1B").depends_on == ["1A"]
+
+
+def test_decode_decomposition_accepts_keyed_items_object():
+    item = {
+        "title": "可见功能",
+        "requirement": "用户能看到结果。",
+        "acceptance": ["打开页面 → 看到结果。"],
+    }
+    items = kanban.decode_decomposition(json.dumps({
+        "1A": item,
+        "2A": {**item, "title": "并行功能"},
+        "1B": {**item, "title": "后续功能"},
+    }, ensure_ascii=False))
+    assert [entry.plan_key for entry in items] == ["1A", "2A", "1B"]
+    assert {entry.plan_key: entry.stage for entry in items} == {"1A": 1, "2A": 1, "1B": 2}
+
+
+def test_decode_decomposition_allows_more_than_eight_items():
+    items = kanban.decode_decomposition(json.dumps({
+        "items": [
+            {
+                "key": f"{index}A",
+                "title": f"功能 {index}",
+                "requirement": f"用户能使用功能 {index}。",
+                "acceptance": f"打开功能 {index}，看到结果。",
+            }
+            for index in range(1, 11)
+        ],
+    }, ensure_ascii=False))
+    assert len(items) == 10
+    assert [item.plan_key for item in items] == [f"{index}A" for index in range(1, 11)]
+
+
+def test_generate_decomposition_retries_once_after_invalid_reply(monkeypatch):
+    calls = []
+    valid = {"items": [{
+        "key": "1A",
+        "title": "可见功能",
+        "requirement": "用户能看到结果。",
+        "acceptance": ["打开页面 → 看到结果。"],
+        "priority": "medium", "tags": [],
+    }]}
+    replies = [
+        {"choices": [{"message": {"content": '{"items":[]}'}}]},
+        {"choices": [{"message": {"content": json.dumps(valid, ensure_ascii=False)}}]},
+    ]
+
+    def complete(*args, **kwargs):
+        calls.append(args)
+        return replies[len(calls) - 1]
+
+    monkeypatch.setattr(providers, "complete", complete)
+
+    class Session:
+        connection = "connection"
+        key = "key"
+
+    class Body:
+        title = "拆解测试"
+        detail = "说明"
+        priority = "medium"
+        tags = []
+
+    items = kanban.generate_decomposition(Session(), Body(), existing_keys=["1A", "1B"])
+    assert len(calls) == 2
+    assert items[0].plan_key == "1A"
+    assert "上一次输出无法写入看板" in calls[1][2][1]["content"]
+    first_payload = json.loads(calls[0][2][1]["content"])
+    assert first_payload["existing_task_keys"] == ["1A", "1B"]
+
+
+def test_decode_decomposition_rejects_invalid_numbered_chains():
+    base = {
+        "title": "功能",
+        "requirement": "用户能看到结果。",
+        "acceptance": ["打开页面 → 看到结果。"],
+    }
+    with pytest.raises(kanban.DecompositionError):
+        kanban.decode_decomposition(json.dumps({"items": [
+            {**base, "key": "1B"},
+        ]}, ensure_ascii=False))
+    with pytest.raises(kanban.DecompositionError):
+        kanban.decode_decomposition(json.dumps({"items": [
+            {**base, "key": "1A"},
+            {**base, "title": "功能 2", "key": "1A"},
+        ]}, ensure_ascii=False))
+    with pytest.raises(kanban.DecompositionError):
+        kanban.decode_decomposition(json.dumps({"items": [
+            {**base, "key": "S1"},
+        ]}, ensure_ascii=False))
+
+
+def test_claim_blocks_dependent_subrequirement_until_done(api_service):
+    client, database = api_service
+    with sqlite3.connect(database) as conn:
+        now = kanban._now()
+        for item_id, key, stage, depends_on in (
+            ("dep-1a", "1A", 1, "[]"),
+            ("dep-1b", "1B", 2, '["1A"]'),
+        ):
+            conn.execute(
+                """INSERT INTO requirement(
+                     id,title,detail,status,priority,assignee,tags,plan_group,plan_key,
+                     stage,depends_on,position,created,updated
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    item_id, f"子需求 {key}", "需求：示例。\n\n验收：\n1. 操作 → 结果。",
+                    "backlog", "medium", "", "[]", "group-1", key, stage, depends_on,
+                    1000.0 if key == "1A" else 2000.0, now, now,
+                ),
+            )
+        conn.commit()
+    blocked = client.post("/api/kanban/dep-1b/claim", json={
+        "branch": "requirement/dep-1b", "path": "",
+    })
+    assert blocked.status_code == 409
+    assert "1A" in blocked.json()["detail"]
+    with sqlite3.connect(database) as conn:
+        conn.execute("UPDATE requirement SET status='done' WHERE id='dep-1a'")
+        conn.commit()
+    unblocked = client.post("/api/kanban/dep-1b/claim", json={
+        "branch": "requirement/dep-1b", "path": "",
+    })
+    assert unblocked.status_code == 409
+    assert "先完成 1A" not in unblocked.json()["detail"]
+
+
+def test_plan_keys_ignore_completed_requirements(api_service):
+    client, database = api_service
+    with sqlite3.connect(database) as conn:
+        conn.row_factory = sqlite3.Row
+        now = kanban._now()
+        for item_id, key, status, position in (
+            ("key-1a", "1A", "done", 1000.0),
+            ("key-1b", "1B", "backlog", 2000.0),
+            ("key-2a", "2A", "doing", 3000.0),
+        ):
+            conn.execute(
+                """INSERT INTO requirement(
+                     id,title,detail,status,priority,assignee,tags,plan_group,plan_key,
+                     stage,depends_on,position,created,updated
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    item_id, key, "需求：示例。\n\n验收：\n1. 操作 → 结果。",
+                    status, "medium", "", "[]", "group-1", key, 1, "[]",
+                    position, now, now,
+                ),
+            )
+        conn.commit()
+
+        class Body:
+            project_repo = ""
+
+        assert kanban.plan_keys_for_board(conn, Body()) == ["1B", "2A"]
+
+
+def test_remap_plan_keys_avoids_occupied_track_numbers():
+    items = kanban.decode_decomposition(json.dumps({
+        "items": [
+            {
+                "key": "1A", "title": "任务一",
+                "requirement": "用户能看到任务一。",
+                "acceptance": ["打开任务一 → 看到结果。"],
+            },
+            {
+                "key": "1B", "title": "任务二",
+                "requirement": "用户能看到任务二。",
+                "acceptance": ["完成任务一后打开任务二 → 看到结果。"],
+            },
+            {
+                "key": "2A", "title": "任务三",
+                "requirement": "用户能看到任务三。",
+                "acceptance": ["打开任务三 → 看到结果。"],
+            },
+        ],
+    }, ensure_ascii=False))
+    remapped = kanban._remap_plan_keys(items, ["1A", "1B"])
+    assert [item.plan_key for item in remapped] == ["2A", "2B", "3A"]
+    assert remapped[1].depends_on == ["2A"]
 
 
 def _git(repo, *args):
@@ -281,6 +540,7 @@ def test_claim_requires_matching_main_then_creates_branch_and_worktree(api_servi
                 if item["id"] == card["id"])["status"] == "backlog"
 
     _git(repo, "merge", "--ff-only", "origin/main")
+    target.mkdir(parents=True, exist_ok=True)
     claimed = client.post(f"/api/kanban/{card['id']}/claim", json={
         "path": str(target), "branch": "feature/agent-named",
     })
@@ -289,10 +549,11 @@ def test_claim_requires_matching_main_then_creates_branch_and_worktree(api_servi
     assert saved["status"] == "doing"
     assert saved["repo"] == str(repo)
     assert saved["branch"] == "feature/agent-named"
-    assert saved["worktree"] == str(target)
-    assert target.is_dir()
-    assert _git(target, "rev-parse", "HEAD") == _git(repo, "rev-parse", "main")
-    assert _git(target, "branch", "--show-current") == saved["branch"]
+    worktree_path = target / "feature-agent-named"
+    assert saved["worktree"] == str(worktree_path)
+    assert worktree_path.is_dir()
+    assert _git(worktree_path, "rev-parse", "HEAD") == _git(repo, "rev-parse", "main")
+    assert _git(worktree_path, "branch", "--show-current") == saved["branch"]
     assert client.post(f"/api/kanban/{card['id']}/claim", json={
         "path": str(target),
     }).status_code == 409
@@ -396,7 +657,7 @@ def test_init_migrates_status_check_and_adds_github_columns():
     )
     stamp = "2026-01-01T00:00:00+00:00"
     connection.execute(
-        "INSERT INTO requirement VALUES('old','旧需求','','backlog','medium','','[]','','','',1000,?,?)",
+        "INSERT INTO requirement VALUES('old','旧需求','','review','medium','','[]','','','',1000,?,?)",
         (stamp, stamp),
     )
     kanban.init(connection)
@@ -411,6 +672,10 @@ def test_init_migrates_status_check_and_adds_github_columns():
     ).fetchone()
     assert row["source"] == "local"
     assert row["github_repo"] == "" and row["github_number"] is None and row["github_url"] == ""
+    migrated = connection.execute(
+        "SELECT status FROM requirement WHERE id='old'"
+    ).fetchone()
+    assert migrated["status"] == "ready"
     assert connection.execute("SELECT COUNT(*) FROM requirement").fetchone()[0] == 2
 
 
@@ -460,15 +725,15 @@ def test_github_board_sync_maps_issues_and_preserves_local_links(api_service, tm
 
     items = client.get("/api/kanban", params={"repo": str(repo)}).json()
     by_title = {item["title"]: item for item in items}
-    review = by_title["待验收需求"]
-    assert review["source"] == "github"
-    assert review["status"] == "review"
-    assert review["priority"] == "high"
-    assert review["assignee"] == "octocat"
-    assert review["tags"] == ["UI"]
-    assert review["github_number"] == 1
-    assert review["github_url"] == "https://github.com/acme/demo/issues/1"
-    assert review["project_repo"] == str(repo)
+    legacy_ready = by_title["待验收需求"]
+    assert legacy_ready["source"] == "github"
+    assert legacy_ready["status"] == "ready"
+    assert legacy_ready["priority"] == "high"
+    assert legacy_ready["assignee"] == "octocat"
+    assert legacy_ready["tags"] == ["UI"]
+    assert legacy_ready["github_number"] == 1
+    assert legacy_ready["github_url"] == "https://github.com/acme/demo/issues/1"
+    assert legacy_ready["project_repo"] == str(repo)
     assert by_title["已完成需求"]["status"] == "done"
 
     with sqlite3.connect(database) as conn:
@@ -577,9 +842,51 @@ def test_github_board_writes_go_through_issue_api(api_service, tmp_path, monkeyp
     pushed = len(updates)
     moved = client.patch(f"/api/kanban/{card['id']}", json={"position": 500})
     assert moved.status_code == 200 and len(updates) == pushed
+    deletes = []
+
+    def delete_issue(conn, repo_path, card_data, remote="upstream"):
+        deletes.append(card_data)
+        return {"deleted": True, "github_number": card_data["github_number"]}
+
+    monkeypatch.setattr(github_issues, "delete_issue", delete_issue)
     deleted = client.delete(f"/api/kanban/{card['id']}")
-    assert deleted.status_code == 409
-    assert "GitHub" in deleted.json()["detail"]
+    assert deleted.status_code == 204
+    assert deletes[-1]["github_number"] == 5
+    assert all(
+        item["id"] != card["id"]
+        for item in client.get("/api/kanban", params={"repo": str(repo)}).json()
+    )
+
+
+def test_github_issue_delete_failure_keeps_local_card(api_service, tmp_path, monkeypatch):
+    client, _ = api_service
+    repo, _ = _claim_repository(tmp_path)
+    client.put("/api/kanban/settings", json={"repo": str(repo), "source": "github"})
+    monkeypatch.setattr(github_issues, "current_login", lambda conn: "octocat")
+
+    def create_issue(conn, repo_path, card, remote="upstream"):
+        return github_issues.normalize_issue({
+            "number": 7, "title": card["title"], "body": card["detail"], "state": "open",
+            "labels": [{"name": "priority:medium"}], "assignees": [],
+            "html_url": "https://github.com/acme/demo/issues/7",
+            "created_at": "2026-12-17T08:00:00Z",
+            "updated_at": "2026-12-17T09:00:00Z",
+        }, "acme/demo")
+
+    monkeypatch.setattr(github_issues, "create_issue", create_issue)
+    card = client.post("/api/kanban", json={
+        "title": "删除失败保留", "detail": "", "project_repo": str(repo),
+    }).json()
+
+    def deny(*args, **kwargs):
+        raise github_pr.GitHubError("没有权限删除这个 Issue。", 403, "forbidden")
+
+    monkeypatch.setattr(github_issues, "delete_issue", deny)
+    response = client.delete(f"/api/kanban/{card['id']}")
+    assert response.status_code == 403
+    assert "没有权限删除" in response.json()["detail"]
+    stored = client.get("/api/kanban", params={"repo": str(repo)}).json()
+    assert any(item["id"] == card["id"] for item in stored)
 
 
 def test_github_board_claim_assigns_current_user_before_worktree(
@@ -626,7 +933,7 @@ def test_github_board_claim_assigns_current_user_before_worktree(
     assert claimed.status_code == 200, claimed.text
     saved = claimed.json()
     assert saved["status"] == "doing" and saved["assignee"] == "octocat"
-    assert target.is_dir()
+    assert (target / "feat-github-claim").is_dir()
     assert updates[0]["status"] == "doing" and updates[0]["assignee"] == "octocat"
 
 

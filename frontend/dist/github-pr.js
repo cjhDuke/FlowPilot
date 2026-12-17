@@ -168,7 +168,8 @@ export function createGitHubPR(React, glass, request, Choice) {
 
   return function GitHubPR({
     repo, data, status, open, initialView = 'list', initialBranch = '',
-    initialNumber = 0, onOpenChange, onStatusRefresh, onChanged, onNotify,
+    initialNumber = 0, ignoreUpstream = false,
+    onOpenChange, onStatusRefresh, onChanged, onNotify,
   }) {
     const [view, setView] = useState('loading')
     const [queued, setQueued] = useState(null)
@@ -225,7 +226,7 @@ export function createGitHubPR(React, glass, request, Choice) {
     const upstreamRemote = fork?.upstream_remote || ''
     const forkEnabled = !!(fork?.is_fork && upstreamRemote
       && originRemote && upstreamRemote !== originRemote)
-    const upstreamRequired = !!(status && !status.repository_error && !forkEnabled
+    const upstreamRequired = !ignoreUpstream && !!(status && !status.repository_error && !forkEnabled
       && (status.upstream_required === true || (fork && fork.is_fork !== true)))
     const originRepo = fork?.origin || status?.origin_repository || null
     const upstreamRepo = fork?.upstream || status?.upstream_repository || null

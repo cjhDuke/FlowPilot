@@ -125,8 +125,10 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     const [destination,show]=useState({})
     const [page,go] = useState(0)
     const [mainAgentTarget,setMainAgentTarget] = useState('')
+    const [mainAgentView,setMainAgentView] = useState('setup')
     const openMainAgent = React.useCallback(id => {
       setMainAgentTarget(String(id || ''))
+      setMainAgentView('conversation')
       go(6)
     }, [])
     const [railFolded,setRailFolded] = useState(true)
@@ -321,9 +323,9 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
             btn('历史',()=>go(3),{size:'sm',variant:'outline',icon:icon('clock'),title:'查看对话历史'})
           ),
           codeMounted && h('iframe',{src:'/workbench/?embedded=1',className:'fp-code-frame',title:'代码工作台',allowTransparency:'true',hidden:page!==4,style:{display:page===4?'block':'none'}}),
-          page===5 && h(Collaboration,{models, onDispatchToWorkbench}),
-          page===6 && h(MainAgents,{initialAgentId:mainAgentTarget,onOpenAgentRules:()=>go(7)}),
-          page===7 && h(MainAgentRules,{onOpenMainAgents:()=>go(6)}),
+          page===5 && h(Collaboration,{models, onDispatchToWorkbench, onOpenMainAgent:openMainAgent}),
+          page===6 && h(MainAgents,{initialAgentId:mainAgentTarget,onOpenAgentRules:()=>go(7),view:mainAgentView,onViewChange:setMainAgentView}),
+          page===7 && h(MainAgentRules,{onOpenMainAgents:()=>openMainAgent()}),
           !desk && page!==4 && page!==5 && page!==6 && page!==7 && h('main',{key:page,className:'fp-home'+(chatting?' chat-screen':'')},
             page===0 && h(React.Fragment,null,
               chatting?h(React.Fragment,null,
