@@ -207,7 +207,13 @@ class CreatePlanRequest(BaseModel, extra="forbid"):
     goal: str = Field(min_length=1, max_length=2000)
     acceptance: str = Field(default="", max_length=2000)
     target_branch: str = Field(default="", max_length=160)
-    planner_tool: Literal["offline", "auto", "codex", "claude", "gemini", "aliyun"] = "offline"
+    planner_tool: str = "offline"
+    planner_provider: str = ""
+    planner_model: str = ""
+    default_model: str = ""
+    verify_executor: str = ""
+    verify_model: str = ""
+    verify_prompt: str = ""
     default_executor: str = "offline"
     requirement_id: str = Field(default="", max_length=120)
     callback_url: str = Field(default="", max_length=500)
@@ -220,6 +226,13 @@ class CreatePlanRequest(BaseModel, extra="forbid"):
         if not cli_agents.is_valid_executor(v):
             raise ValueError(f"不支持的执行器: {v}")
         return v
+
+    @field_validator("planner_tool")
+    @classmethod
+    def validate_planner_tool(cls, v: str) -> str:
+        if v in ("offline", "auto", "codex", "claude", "gemini", "aliyun") or cli_agents.is_valid_executor(v):
+            return v
+        raise ValueError(f"不支持的规划器: {v}")
     max_rework_rounds: int = Field(default=2, ge=1, le=5)
     max_duration_sec: int = Field(default=1800, ge=60, le=86400)
     max_parallel: int = Field(default=2, ge=1, le=8)
@@ -230,6 +243,12 @@ class CreatePlanRequest(BaseModel, extra="forbid"):
 
 
 class UpdatePlanRequest(BaseModel, extra="forbid"):
+    planner_tool: str | None = None
+    planner_provider: str | None = None
+    planner_model: str | None = None
+    verify_executor: str | None = None
+    verify_model: str | None = None
+    verify_prompt: str | None = None
     title: str = Field(default="", max_length=200)
     goal: str = Field(default="", max_length=2000)
     acceptance: str = Field(default="", max_length=2000)
@@ -339,6 +358,8 @@ def _load_workstreams(conn, plan_id: str) -> list[dict]:
         ws["task_kind"] = ws["data"].get("task_kind", "code")
         ws["role_tag"] = ws["data"].get("role_tag", "coding")
         ws["routing_reason"] = ws["data"].get("routing_reason", "")
+        ws["model"] = ws["data"].get("model", "")
+        ws["brief"] = ws["data"].get("brief") or parallel_planner.truncate_brief(ws.get("name") or ws.get("goal", ""), 15)
         result.append(ws)
     return result
 
@@ -463,13 +484,21 @@ def _execute_real_agent(
         return
 
     with sqlite3.connect(db_path) as conn:
+        ws_model = ""
+        if ws_id:
+            model_row = conn.execute("SELECT data FROM wb_workstream WHERE id=?", (ws_id,)).fetchone()
+            if model_row and model_row[0]:
+                try:
+                    ws_model = json.loads(model_row[0]).get("model", "")
+                except (TypeError, json.JSONDecodeError):
+                    pass
         def on_out(stream, line):
             if ws_id:
                 append_ws_log(ws_id, stream, line)
 
         res = cli_agents.execute_cli_agent(
             executor, prompt, wt_path, timeout=300, conn=conn,
-            mode=task_kind, on_output=on_out if ws_id else None
+            mode=task_kind, on_output=on_out if ws_id else None, model=ws_model
         )
         stdout_text = (res.get("stdout") or "").strip()
         if task_kind == "readonly" and ws_id and stdout_text:
@@ -795,7 +824,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler, token: str
             if req.workstreams:
                 clean_specs = []
                 for w in req.workstreams:
-                    spec_input = {k: v for k, v in w.items() if k in ("key", "name", "goal", "scope_files", "interface_notes", "depends_on", "mode", "executor", "task_kind", "role_tag", "routing_reason")}
+                    spec_input = {k: v for k, v in w.items() if k in ("key", "name", "goal", "scope_files", "interface_notes", "depends_on", "mode", "executor", "task_kind", "role_tag", "routing_reason", "brief", "model")}
                     clean_specs.append(parallel_planner.WorkstreamSpec(**spec_input).model_dump())
                 graph = parallel_planner.validate_plan_graph(clean_specs)
                 gen = {
@@ -812,6 +841,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler, token: str
                     gen = parallel_planner.generate_plan_with_tool(
                         root, base_commit, req.goal, req.acceptance, req.planner_tool,
                         db_path=database, default_executor=req.default_executor, auto_route=req.auto_route,
+                        planner_model=req.planner_model, default_model=req.default_model,
                     )
                     graph = parallel_planner.validate_plan_graph(gen["workstreams"])
                     gen["warnings"] = graph["warnings"]
@@ -830,6 +860,12 @@ def register(router: APIRouter, connect, database: str, wb_scheduler, token: str
                 "requirement_id": req.requirement_id,
                 "callback_url": req.callback_url,
                 "auto_rework": bool(req.auto_rework),
+                "planner_provider": req.planner_provider,
+                "planner_model": req.planner_model,
+                "verify_executor": req.verify_executor,
+                "verify_model": req.verify_model,
+                "verify_prompt": req.verify_prompt,
+                "planner_warning": gen.get("planner_warning", ""),
             }
             approval_digest = parallel_planner.compute_plan_digest({
                 "repository_id": req.repository_id,
@@ -869,6 +905,8 @@ def register(router: APIRouter, connect, database: str, wb_scheduler, token: str
                     "task_kind": w.get("task_kind", "code"),
                     "role_tag": w.get("role_tag", "coding"),
                     "routing_reason": w.get("routing_reason", ""),
+                    "model": w.get("model", ""),
+                    "brief": parallel_planner.truncate_brief(w.get("brief") or w.get("name") or w.get("goal", ""), 15),
                 }
                 if req.workstreams and idx < len(req.workstreams):
                     for k in ("offline_ops", "offline_fail", "offline_out_of_scope"):
@@ -965,6 +1003,14 @@ def register(router: APIRouter, connect, database: str, wb_scheduler, token: str
             max_duration_sec = req.max_duration_sec or plan["max_duration_sec"]
             max_parallel = req.max_parallel or plan["max_parallel"]
             plan_revision = int(plan["plan_revision"]) + 1
+            for field in ("planner_provider", "planner_model", "verify_executor", "verify_model", "verify_prompt"):
+                value = getattr(req, field)
+                if value is not None:
+                    plan["data"][field] = value
+            if req.planner_tool is not None:
+                if req.planner_tool not in ("offline", "auto", "codex", "claude", "gemini", "aliyun") and not cli_agents.is_valid_executor(req.planner_tool):
+                    raise HTTPException(400, f"不支持的规划器: {req.planner_tool}")
+                plan["data"]["planner_tool"] = req.planner_tool
 
             if req.workstreams:
                 clean_specs = []
@@ -988,6 +1034,8 @@ def register(router: APIRouter, connect, database: str, wb_scheduler, token: str
                         "task_kind": str(w.get("task_kind") or "code").strip() if str(w.get("task_kind") or "code").strip() in ("code", "readonly") else "code",
                         "role_tag": str(w.get("role_tag") or "").strip(),
                         "routing_reason": str(w.get("routing_reason") or "").strip(),
+                        "brief": parallel_planner.truncate_brief(w.get("brief") or w.get("name") or w.get("goal", ""), 15),
+                        "model": str(w.get("model") or ""),
                     }
                     try:
                         clean_specs.append(parallel_planner.WorkstreamSpec(**spec_input).model_dump())
@@ -1030,17 +1078,18 @@ def register(router: APIRouter, connect, database: str, wb_scheduler, token: str
             new_status = "planned" if (approval_revoked and plan["status"] in ("approved", "ready_to_integrate", "verifying", "conflict", "partial_failed")) else plan["status"]
 
             ts = now_iso()
+            planner_tool_value = plan["data"].get("planner_tool", plan.get("planner_tool", "offline"))
             conn.execute(
                 """
                 UPDATE wb_parallel_plan
                 SET title=?, goal=?, acceptance=?, target_branch=?, interface_contract=?,
-                    serial_notes=?, plan_revision=?, approval_digest=?, approved_digest=?,
+                    serial_notes=?, planner_tool=?, plan_revision=?, approval_digest=?, approved_digest=?,
                     max_rework_rounds=?, max_duration_sec=?, max_parallel=?, status=?, updated=?, data=?
                 WHERE id=?
                 """,
                 (
                     title, goal, acceptance, target_branch, interface_contract,
-                    serial_notes, plan_revision, new_digest, approved_digest,
+                    serial_notes, planner_tool_value, plan_revision, new_digest, approved_digest,
                     max_rework_rounds, max_duration_sec, max_parallel, new_status, ts, json.dumps(plan["data"]), plan_id,
                 ),
             )
@@ -1052,6 +1101,8 @@ def register(router: APIRouter, connect, database: str, wb_scheduler, token: str
                     old = existing_by_key.get(spec["key"])
                     ws_id = old["id"] if old else str(uuid4())
                     extra_data = dict(old["data"]) if old else {}
+                    extra_data["model"] = spec.get("model", "")
+                    extra_data["brief"] = parallel_planner.truncate_brief(spec.get("brief") or spec.get("name") or spec.get("goal", ""), 15)
                     extra_data["task_kind"] = spec.get("task_kind", extra_data.get("task_kind", "code"))
                     if spec.get("role_tag"):
                         extra_data["role_tag"] = spec["role_tag"]

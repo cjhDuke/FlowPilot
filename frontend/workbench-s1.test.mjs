@@ -13,7 +13,7 @@ test('工作台组件可编译，API 仅由独立工作台组件持有', async (
     bundle: true,
     write: false,
     format: 'esm',
-    external: ['/vendor/glisse.js', '/sky.js', '/press.js', '/motion.css', '/controls.js'],
+    external: ['/vendor/glisse.js', '/sky.js', '/press.js', '/motion.css', '/controls.js', '/kanban.js', '/model-profiles.js'],
     logLevel: 'silent',
   })
   assert.ok(result.outputFiles[0].text.length > 1000)

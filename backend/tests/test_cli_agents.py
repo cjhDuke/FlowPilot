@@ -124,3 +124,29 @@ def test_execute_cli_agent_success_and_failure():
             )
 
         conn.close()
+
+
+def test_execute_cli_agent_passes_model_to_command(monkeypatch, tmp_path):
+    import io
+    captured = {}
+
+    class FakeProcess:
+        stdout = io.BytesIO(b"ok\n")
+        stderr = io.BytesIO(b"")
+        stdin = None
+        pid = 123
+        returncode = 0
+        def wait(self, timeout=None):
+            return 0
+        def kill(self):
+            pass
+
+    def fake_popen(args, **kwargs):
+        captured["args"] = args
+        return FakeProcess()
+
+    monkeypatch.setattr(cli_agents.shutil, "which", lambda _: "fake-cli")
+    monkeypatch.setattr(cli_agents.subprocess, "Popen", fake_popen)
+    result = cli_agents.execute_cli_agent("codex", "prompt", str(tmp_path), model="model-test")
+    assert result["ok"] is True
+    assert "model=\"model-test\"" in captured["args"]

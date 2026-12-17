@@ -31,6 +31,8 @@ class WorkstreamSpec(BaseModel, extra="forbid"):
     routing_reason: str = Field(default="", max_length=400)
     mode: Literal["parallel", "serial"] = "parallel"
     executor: str = "codex"
+    brief: str = Field(default="", max_length=60)
+    model: str = Field(default="", max_length=120)
 
     @field_validator("executor")
     @classmethod
@@ -46,11 +48,19 @@ class GeneratedPlan(BaseModel, extra="forbid"):
     serial_notes: str = ""
     recommend_single_agent: bool = False
     single_agent_reason: str = ""
+    planner_warning: str = ""
     workstreams: list[WorkstreamSpec] = Field(min_length=1, max_length=8)
 
 
 def _fail(message: str):
     raise ValueError(message)
+
+
+def truncate_brief(text: str, max_len: int = 15) -> str:
+    text = (text or "").strip()
+    if len(text) > max_len:
+        return text[:max_len - 1] + "…"
+    return text
 
 
 def validate_plan_graph(workstreams: list[dict]) -> dict:
@@ -328,7 +338,7 @@ def _list_repo_files(repo_root: str, base_commit: str, limit: int = 200) -> list
         return []
 
 
-def generate_plan_with_tool(repo_root: str, base_commit: str, goal: str, acceptance: str, planner_tool: str = "offline", *, db_path: str = "", default_executor: str = "codex", auto_route: bool = False) -> dict:
+def generate_plan_with_tool(repo_root: str, base_commit: str, goal: str, acceptance: str, planner_tool: str = "offline", *, db_path: str = "", default_executor: str = "codex", auto_route: bool = False, planner_model: str = "", default_model: str = "") -> dict:
     """Generate plan using specified planner tool: offline, auto, aliyun, codex, claude, gemini, etc."""
     repo_files = _list_repo_files(repo_root, base_commit)
 
@@ -393,7 +403,7 @@ def generate_plan_with_tool(repo_root: str, base_commit: str, goal: str, accepta
                 plan = plan_obj.model_dump()
             except Exception as e:
                 _fail(f"阿里云规划器执行失败: {e}")
-        elif resolved_tool in ("codex", "claude", "gemini") or resolved_tool.startswith("custom:"):
+        elif resolved_tool not in ("offline", "auto", "aliyun") and cli_agents.is_valid_executor(resolved_tool, conn):
             schema_hint = json.dumps(GeneratedPlan.model_json_schema(), ensure_ascii=False)
             prompt = (
                 "你是软件开发项目负责人。请将以下需求拆分为可并行或有序串行的工作流方案。\n"
@@ -405,7 +415,8 @@ def generate_plan_with_tool(repo_root: str, base_commit: str, goal: str, accepta
                 "1. 如果需求是纯分析、调研、架构解读、代码审查（不要求修改代码），必须将所有子任务的 task_kind 设为 'readonly'，并按模块拆分为 2-3 个可并行调研的子任务（如后端架构分析、前端交互分析、最终综合汇总）。\n"
                 "2. 如果需求涉及代码修改，共享接口先在 interface_contract 中明确约定；不同并行编码工作流的 scope_files 不应重叠。\n"
                 "3. 为每个工作流标注合适的 role_tag（planning/research/backend/frontend/coding/testing/review），便于按本机 Agent 能力表自动路由。\n"
-                "4. 仅输出严格匹配以下 JSON Schema 的纯 JSON 对象，不要输出任何额外解释：\n"
+                "4. 每个工作流都填写 brief，作为不超过 15 字的中文简要任务介绍。\n"
+                "5. 仅输出严格匹配以下 JSON Schema 的纯 JSON 对象，不要输出任何额外解释：\n"
                 f"{schema_hint}\n"
             )
             candidates = [resolved_tool]
@@ -424,7 +435,7 @@ def generate_plan_with_tool(repo_root: str, base_commit: str, goal: str, accepta
                     ws_info = parallel_git.create_workstream_workspace(repo_root, base_commit, ws_uuid)
                     wt_path = ws_info["workspace"]
                     res = cli_agents.execute_cli_agent(
-                        cand_tool, prompt, wt_path, timeout=90, conn=conn, mode="readonly"
+                        cand_tool, prompt, wt_path, timeout=90, conn=conn, mode="readonly", model=planner_model
                     )
                     raw_text = res.get("stdout", "") or res.get("output", "")
                     parsed = json.loads(_strip_json_fences(raw_text))
@@ -438,8 +449,15 @@ def generate_plan_with_tool(repo_root: str, base_commit: str, goal: str, accepta
                         parallel_git.cleanup_workspace(repo_root, wt_path, base_commit, ws_uuid)
             if plan is None:
                 plan = generate_plan_offline(goal, acceptance, repo_files, default_executor=default_executor, conn=conn, auto_route=auto_route)
+                if planner_tool not in ("auto", "offline") and planner_tool != "aliyun":
+                    plan["planner_warning"] = f"指定规划器 {planner_tool} 调用失败，已回退到离线规划。"
         else:
             plan = generate_plan_offline(goal, acceptance, repo_files, default_executor=default_executor, conn=conn, auto_route=auto_route)
+
+        for w in plan.get("workstreams", []):
+            w["brief"] = truncate_brief(w.get("brief") or w.get("name") or w.get("goal", ""), 15)
+            if not w.get("model") and default_model and (not default_executor or w.get("executor") == default_executor):
+                w["model"] = default_model
 
         # Post-process auto_route validation & role-based routing on workstreams
         if auto_route and conn:

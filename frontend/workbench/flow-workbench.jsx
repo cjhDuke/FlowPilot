@@ -17,6 +17,7 @@ import {
 
 import { TeamDrawer } from './team-drawer.jsx';
 import { createFlowNodeTypes } from './flow-nodes.jsx';
+import { computeTopologyLayout } from './flow-layout.js';
 import { Checklist } from './checklist.jsx';
 import { Review } from './review.jsx';
 import { Overview } from './overview.jsx';
@@ -47,7 +48,7 @@ async function apiRequest(path, method = 'GET', body, key) {
 const NativeKanban = createKanban(React, glass, apiRequest, Choice);
 
 // Module-level nodeTypes & edge options matching original FlowPilot paper.css / ReactFlow
-const nodeTypes = createFlowNodeTypes(glass);
+const nodeTypes = createFlowNodeTypes(glass, Choice);
 const defaultEdgeOptions = {
   type: 'default',
   markerEnd: { type: MarkerType.ArrowClosed, color: '#6784ac', width: 13, height: 13 },
@@ -65,6 +66,7 @@ const FlowCanvasContent = React.memo(function FlowCanvasContent({
   plan,
   cliAgents,
   selectedNodeId,
+  launching,
   verifying,
   confirming,
   posMapRef,
@@ -74,6 +76,9 @@ const FlowCanvasContent = React.memo(function FlowCanvasContent({
   handleConfirm,
   handleIterate,
   handleSelectNode,
+  handleSelectSpecialNode,
+  handleChangeAgentModel,
+  handleOpenReport,
   handleConnect,
   handleAddWorkstream,
   showToast,
@@ -93,6 +98,22 @@ const FlowCanvasContent = React.memo(function FlowCanvasContent({
     const verification = plan.data?.verification || plan.verification;
     const pid = plan.id || 'default';
 
+    // Load persisted positions from localStorage once per plan
+    let storedPositions = {};
+    try {
+      const raw = window.localStorage.getItem(`flowpilot.nodePos.${pid}`);
+      if (raw) storedPositions = JSON.parse(raw) || {};
+    } catch {}
+    Object.entries(storedPositions).forEach(([nid, pos]) => {
+      const k = `plan-${pid}-${nid}`;
+      if (!posMapRef.current[k] && pos && typeof pos.x === 'number' && typeof pos.y === 'number') {
+        posMapRef.current[k] = pos;
+      }
+    });
+
+    const { positions } = computeTopologyLayout(plan);
+    const getPos = (nodeId, fallback) => posMapRef.current[`plan-${pid}-${nodeId}`] || positions[nodeId] || fallback;
+
     const wsKeyMap = {};
     wsList.forEach((ws, idx) => {
       const key = ws.ws_key || ws.id || `idx_${idx}`;
@@ -102,47 +123,24 @@ const FlowCanvasContent = React.memo(function FlowCanvasContent({
       if (ws.ws_key) wsKeyMap[ws.ws_key] = nodeId;
     });
 
-    // 1. Start Node
-    const startPosKey = `plan-${pid}-node-start`;
+    // 1. Assign Node (任务分配型)
     nodesArr.push({
-      id: 'node-start',
-      type: 'startNode',
-      position: posMapRef.current[startPosKey] || { x: 50, y: 180 },
-      data: {
-        plan,
-        onStartPlan: handleLaunch,
-        onLaunch: handleLaunch,
-        inputPos: Position.Left,
-        outputPos: Position.Right,
-      },
-    });
-
-    // 2. Planner Node
-    const plannerPosKey = `plan-${pid}-node-planner`;
-    nodesArr.push({
-      id: 'node-planner',
-      type: 'plannerNode',
-      position: posMapRef.current[plannerPosKey] || { x: 380, y: 180 },
+      id: 'node-assign',
+      type: 'assignNode',
+      position: getPos('node-assign', { x: 60, y: 300 }),
       data: {
         plan,
         workstreams: wsList,
-        inputPos: Position.Left,
+        launching,
+        isSelected: selectedNodeId === 'node-assign',
+        onSelectNode: () => handleSelectSpecialNode && handleSelectSpecialNode('assign'),
+        onStartPlan: handleLaunch,
+        onLaunch: handleLaunch,
         outputPos: Position.Right,
       },
     });
-    edgesArr.push({
-      id: 'edge-start-planner',
-      source: 'node-start',
-      target: 'node-planner',
-      type: 'default',
-      animated: status === 'running',
-    });
 
-    // 3. Agent Workstream Nodes
-    const startX = 720;
-    const startY = 60;
-    const gapY = 220;
-
+    // 2. Execute Nodes (任务执行型)
     const incomingTargets = new Set();
     wsList.forEach((ws) => {
       const deps = Array.isArray(ws.depends_on) ? ws.depends_on : [];
@@ -153,17 +151,17 @@ const FlowCanvasContent = React.memo(function FlowCanvasContent({
       const key = ws.ws_key || ws.id || `idx_${idx}`;
       const nodeId = wsKeyMap[key] || `node-ws-${key}`;
       const isSelected = selectedNodeId === key || selectedNodeId === ws.id;
-      const posKey = `plan-${pid}-${nodeId}`;
 
       nodesArr.push({
         id: nodeId,
-        type: 'agentNode',
-        position: posMapRef.current[posKey] || { x: startX, y: startY + idx * gapY },
+        type: 'executeNode',
+        position: getPos(nodeId, { x: 430, y: 80 + idx * 250 }),
         data: {
           ws,
           cliAgents,
           isSelected,
           onSelectNode: () => handleSelectNode(ws),
+          onChangeAgentModel: handleChangeAgentModel,
           onRetry: handleLaunch,
           inputPos: Position.Left,
           outputPos: Position.Right,
@@ -173,11 +171,11 @@ const FlowCanvasContent = React.memo(function FlowCanvasContent({
       const depends = Array.isArray(ws.depends_on) ? ws.depends_on : [];
       if (depends.length === 0) {
         edgesArr.push({
-          id: `edge-planner-${nodeId}`,
-          source: 'node-planner',
+          id: `edge-assign-${nodeId}`,
+          source: 'node-assign',
           target: nodeId,
           type: 'default',
-          animated: ws.status === 'running',
+          animated: status === 'running' || ws.status === 'running',
         });
       } else {
         let connectedAny = false;
@@ -196,8 +194,8 @@ const FlowCanvasContent = React.memo(function FlowCanvasContent({
         });
         if (!connectedAny) {
           edgesArr.push({
-            id: `edge-planner-${nodeId}`,
-            source: 'node-planner',
+            id: `edge-assign-${nodeId}`,
+            source: 'node-assign',
             target: nodeId,
             type: 'default',
             animated: ws.status === 'running',
@@ -206,21 +204,25 @@ const FlowCanvasContent = React.memo(function FlowCanvasContent({
       }
     });
 
-    // 4. Verify Node
-    const verifyY = startY + Math.max(wsList.length, 1) * gapY * 0.5;
-    const verifyPosKey = `plan-${pid}-node-verify`;
+    // 3. Verify Node (任务验收型：合并验收与交付确认)
     nodesArr.push({
       id: 'node-verify',
       type: 'verifyNode',
-      position: posMapRef.current[verifyPosKey] || { x: 1080, y: verifyY - 60 },
+      position: getPos('node-verify', { x: 800, y: 300 }),
       data: {
         plan,
         workstreams: wsList,
+        cliAgents,
         verifying,
+        confirming,
+        isSelected: selectedNodeId === 'node-verify',
+        onSelectNode: () => handleSelectSpecialNode && handleSelectSpecialNode('verify'),
         onVerify: handleVerify,
         onRework: handleRework,
+        onConfirm: handleConfirm,
+        onIterate: handleIterate,
+        onOpenReport: handleOpenReport,
         inputPos: Position.Left,
-        outputPos: Position.Right,
       },
     });
 
@@ -246,33 +248,12 @@ const FlowCanvasContent = React.memo(function FlowCanvasContent({
       });
     } else {
       edgesArr.push({
-        id: 'edge-planner-verify',
-        source: 'node-planner',
+        id: 'edge-assign-verify',
+        source: 'node-assign',
         target: 'node-verify',
         type: 'default',
       });
     }
-
-    // 5. Confirm Node
-    const confirmPosKey = `plan-${pid}-node-confirm`;
-    nodesArr.push({
-      id: 'node-confirm',
-      type: 'confirmNode',
-      position: posMapRef.current[confirmPosKey] || { x: 1420, y: verifyY - 60 },
-      data: {
-        plan,
-        confirming,
-        onConfirm: handleConfirm,
-        onIterate: handleIterate,
-        inputPos: Position.Left,
-      },
-    });
-    edgesArr.push({
-      id: 'edge-verify-confirm',
-      source: 'node-verify',
-      target: 'node-confirm',
-      type: 'default',
-    });
 
     // Rework Dashed Loop Edges
     if (verification && verification.passed === false && Array.isArray(verification.issues)) {
@@ -298,7 +279,7 @@ const FlowCanvasContent = React.memo(function FlowCanvasContent({
     }
 
     return { computedNodes: nodesArr, computedEdges: edgesArr };
-  }, [plan, cliAgents, selectedNodeId, verifying, confirming, posMapRef, handleLaunch, handleVerify, handleRework, handleConfirm, handleIterate, handleSelectNode]);
+  }, [plan, cliAgents, selectedNodeId, launching, verifying, confirming, posMapRef, handleLaunch, handleVerify, handleRework, handleConfirm, handleIterate, handleSelectNode, handleSelectSpecialNode, handleChangeAgentModel, handleOpenReport]);
 
   // Preserve live dragged positions during plan polling
   useEffect(() => {
@@ -341,6 +322,10 @@ const FlowCanvasContent = React.memo(function FlowCanvasContent({
         posMapRef.current[`plan-${pid}-${chg.id}`] = chg.position;
       }
     });
+      try {
+        const saved = Object.fromEntries(Object.entries(posMapRef.current).filter(([key]) => key.startsWith(`plan-${pid}-`)).map(([key, value]) => [key.slice(`plan-${pid}-`.length), value]));
+        window.localStorage.setItem(`flowpilot.nodePos.${pid}`, JSON.stringify(saved));
+      } catch {}
   }, [onNodesChange, plan, posMapRef]);
 
   const handleFitCanvas = useCallback(() => {
@@ -353,27 +338,16 @@ const FlowCanvasContent = React.memo(function FlowCanvasContent({
       Object.keys(posMapRef.current).forEach((k) => {
         if (k.startsWith(`plan-${pid}-`)) delete posMapRef.current[k];
       });
-      // Reset live node coordinates back to defaults
-      const wsList = Array.isArray(plan.workstreams) ? plan.workstreams : [];
-      const startY = 60;
-      const gapY = 220;
-      const verifyY = startY + Math.max(wsList.length, 1) * gapY * 0.5;
-      const defaultMap = {
-        'node-start': { x: 50, y: 180 },
-        'node-planner': { x: 380, y: 180 },
-        'node-verify': { x: 1080, y: verifyY - 60 },
-        'node-confirm': { x: 1420, y: verifyY - 60 },
-      };
-      wsList.forEach((ws, idx) => {
-        const key = ws.ws_key || ws.id || `idx_${idx}`;
-        defaultMap[`node-ws-${key}`] = { x: 720, y: startY + idx * gapY };
-      });
-      setNodes((prev) => prev.map((n) => (defaultMap[n.id] ? { ...n, position: defaultMap[n.id] } : n)));
+      try {
+        window.localStorage.removeItem(`flowpilot.nodePos.${pid}`);
+      } catch {}
+      const { positions } = computeTopologyLayout(plan);
+      setNodes((prev) => prev.map((n) => (positions[n.id] ? { ...n, position: positions[n.id] } : n)));
     }
     requestAnimationFrame(() => {
       rfInstanceRef.current?.fitView({ ...fitViewOptions, duration: 300 });
     });
-    showToast('已整理画布布局并适应屏幕');
+    showToast('已按拓扑层级整理画布布局');
   }, [plan, posMapRef, setNodes, showToast]);
 
   const hasNodes = nodes.length > 0;
@@ -414,10 +388,17 @@ const FlowCanvasContent = React.memo(function FlowCanvasContent({
         onNodesChange={handleNodesChange}
         onEdgesChange={onEdgesChange}
         onConnect={handleConnect}
-        onPaneClick={() => handleSelectNode(null)}
+        onPaneClick={() => {
+          handleSelectNode(null);
+          if (handleSelectSpecialNode) handleSelectSpecialNode(null);
+        }}
         onNodeClick={(_, node) => {
-          if (node.type === 'agentNode' && node.data?.ws) {
+          if ((node.type === 'executeNode' || node.type === 'agentNode') && node.data?.ws) {
             handleSelectNode(node.data.ws);
+          } else if (node.type === 'assignNode' || node.type === 'startNode' || node.type === 'plannerNode') {
+            if (handleSelectSpecialNode) handleSelectSpecialNode('assign');
+          } else if (node.type === 'verifyNode' || node.type === 'confirmNode') {
+            if (handleSelectSpecialNode) handleSelectSpecialNode('verify');
           }
         }}
         onDragOver={(e) => e.preventDefault()}
@@ -445,6 +426,16 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
   const [cliAgents, setCliAgents] = useState([]);
   const [selectedNodeId, setSelectedNodeId] = useState(null);
   const [selectedWs, setSelectedWs] = useState(null);
+  const [selectedSpecial, setSelectedSpecial] = useState(null); // null | 'assign' | 'verify'
+  const [specialForm, setSpecialForm] = useState({
+    goal: '',
+    acceptance: '',
+    planner_provider: 'auto',
+    planner_model: '',
+    verify_executor: '',
+    verify_model: '',
+    verify_prompt: '',
+  });
   
   // UI states
   const [focusMode, setFocusMode] = useState(false);
@@ -464,11 +455,13 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
 
   // Professional tool modals
   const [activeToolModal, setActiveToolModal] = useState(null); // 's3' | 's4' | 's7' | 's8'
+  const [reportModalOpen, setReportModalOpen] = useState(false);
 
   // Command bar states
   const [goalText, setGoalText] = useState('');
   const [criteriaText, setCriteriaText] = useState('');
-  const [plannerChoice, setPlannerChoice] = useState('auto');
+  const [plannerProvider, setPlannerProvider] = useState('auto');
+  const [plannerModel, setPlannerModel] = useState('');
   const [dispatching, setDispatching] = useState(false);
   const [launching, setLaunching] = useState(false);
   const [verifying, setVerifying] = useState(false);
@@ -478,6 +471,10 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
 
   // Position map ref to persist node coordinates during plan polling/updates
   const posMapRef = useRef({});
+  useEffect(() => {
+    if (!plan?.id) return;
+    try { posMapRef.current = { ...posMapRef.current, ...JSON.parse(window.localStorage.getItem(`flowpilot.nodePos.${plan.id}`) || '{}') }; } catch {}
+  }, [plan?.id]);
 
   // Auto rework setting synced from localStorage / window message
   const [autoRework, setAutoRework] = useState(() => {
@@ -495,7 +492,7 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
   const [inspectorTab, setInspectorTab] = useState('logs'); // 'logs' | 'config' | 'diff'
   const [liveLogs, setLiveLogs] = useState('');
   const [nodeDiff, setNodeDiff] = useState('');
-  const [configForm, setConfigForm] = useState({ name: '', goal: '', task_kind: 'code', role: 'coding', executor: 'codex', scope_files: '' });
+  const [configForm, setConfigForm] = useState({ name: '', brief: '', goal: '', task_kind: 'code', role: 'coding', executor: 'codex', model: '', scope_files: '' });
 
   const [toast, setToast] = useState(null);
 
@@ -629,8 +626,12 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
     if (!plan) return;
     setConfirming(true);
     try {
-      await call(`/parallel/plans/${plan.id}/confirm`, token, { method: 'POST' });
+      await call(`/parallel/plans/${plan.id}/confirm`, token, {
+        method: 'POST',
+        body: JSON.stringify({ confirmed: true, note: '用户确认交付' }),
+      });
       showToast('交付确认成功，方案已归档');
+      setReportModalOpen(false);
       loadPlanDetail(plan.id);
       try {
         const kanbanData = await call('/kanban', token).catch(() => ({}));
@@ -643,6 +644,10 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
       setConfirming(false);
     }
   }
+
+  const handleOpenReport = useCallback(() => {
+    setReportModalOpen(true);
+  }, []);
 
   async function handleIterate() {
     if (!plan) return;
@@ -697,6 +702,12 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
     }
     setDispatching(true);
     try {
+      const cliIds = new Set((cliAgents || []).map((a) => a.id));
+      const isDirectTool = ['auto', 'offline', 'codex', 'claude', 'gemini', 'aliyun'].includes(plannerProvider)
+        || plannerProvider.startsWith('custom:')
+        || cliIds.has(plannerProvider);
+      const resolvedPlannerTool = isDirectTool ? plannerProvider : 'aliyun';
+      const isCliProvider = cliIds.has(plannerProvider) && !['aliyun', 'offline'].includes(plannerProvider);
       const res = await call('/orchestrate/dispatch', token, {
         method: 'POST',
         body: JSON.stringify({
@@ -705,7 +716,10 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
           acceptance: criteriaText.trim(),
           requirement_id: activeRequirement?.id || '',
           target_branch: activeRequirement?.branch || '',
-          planner_tool: plannerChoice,
+          planner_tool: resolvedPlannerTool,
+          planner_provider: plannerProvider,
+          planner_model: plannerModel,
+          default_model: isCliProvider ? plannerModel : '',
           auto_route: true,
           auto_rework: autoRework,
         })
@@ -744,7 +758,9 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
           body: JSON.stringify({
             repository_id: repoId,
             goal: goalText.trim() || '自定义协作方案',
-            planner_tool: plannerChoice
+            planner_tool: ['auto', 'offline', 'codex', 'claude', 'gemini', 'aliyun'].includes(plannerProvider) ? plannerProvider : 'auto',
+            planner_provider: plannerProvider,
+            planner_model: plannerModel,
           })
         });
         targetPlanId = newPlanRes?.id || newPlanRes?.plan_id;
@@ -757,15 +773,18 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
 
       const wsList = [...(currentPlan.workstreams || [])];
       const newKey = `ws_${Date.now()}_${Math.random().toString(36).substr(2, 4)}`;
+      const matchedAgent = (cliAgents || []).find(a => a.id === agentId);
       const newWs = {
         key: newKey,
         ws_key: newKey,
-        name: `${agentId === 'claude' ? 'Claude' : agentId === 'gemini' ? 'Gemini' : 'Codex'} 子任务`,
+        name: `${matchedAgent?.name || (agentId === 'claude' ? 'Claude' : agentId === 'gemini' ? 'Gemini' : 'Codex')} 子任务`,
+        brief: (goalText.trim() || '新增并行子任务').slice(0, 15),
         goal: goalText.trim() || '新增并行子任务',
         task_kind: taskKind,
         role_tag: taskKind === 'readonly' ? 'research' : 'coding',
         routing_reason: '手动快速添加节点',
         executor: agentId,
+        model: matchedAgent?.default_model || '',
         mode: 'parallel',
         scope_files: [],
         depends_on: wsList.length > 0 ? [wsList[wsList.length - 1].ws_key] : [],
@@ -774,7 +793,7 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
       wsList.push(newWs);
 
       if (customDropPos) {
-        posMapRef.current[`node-ws-${newKey}`] = customDropPos;
+        posMapRef.current[`plan-${currentPlan.id}-node-ws-${newKey}`] = customDropPos;
       }
 
       await call(`/parallel/plans/${currentPlan.id}`, token, {
@@ -784,12 +803,14 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
             key: w.ws_key || w.key,
             ws_key: w.ws_key || w.key,
             name: w.name,
+            brief: w.brief || '',
             goal: w.goal,
             task_kind: w.task_kind || 'code',
             role_tag: w.role_tag || 'coding',
             routing_reason: w.routing_reason || '',
             executor: w.executor || 'codex',
-            mode: w.mode || 'worktree',
+            model: w.model || '',
+            mode: w.mode || 'parallel',
             scope_files: Array.isArray(w.scope_files) ? w.scope_files : [],
             depends_on: Array.isArray(w.depends_on) ? w.depends_on : [],
             interface_notes: w.interface_notes || ''
@@ -855,7 +876,7 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
     }
   }
 
-  // Select node / workstream
+  // Select execute node / workstream
   function handleSelectNode(wsObj) {
     if (!wsObj) {
       setSelectedNodeId(null);
@@ -863,16 +884,110 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
       return;
     }
     const key = wsObj.ws_key || wsObj.id;
+    setSelectedSpecial(null);
     setSelectedNodeId(key);
     setSelectedWs(wsObj);
     setConfigForm({
       name: wsObj.name || '',
+      brief: wsObj.brief || '',
       goal: wsObj.goal || '',
       task_kind: wsObj.task_kind || 'code',
       role: wsObj.role_tag || wsObj.role || 'coding',
       executor: wsObj.executor || 'codex',
+      model: wsObj.model || '',
       scope_files: (wsObj.scope_files || []).join(', ')
     });
+  }
+
+  // Select assign / verify special node
+  const handleSelectSpecialNode = useCallback((kind) => {
+    if (!kind || !plan) {
+      setSelectedSpecial(null);
+      return;
+    }
+    setSelectedWs(null);
+    setSelectedSpecial(kind);
+    setSelectedNodeId(kind === 'assign' ? 'node-assign' : 'node-verify');
+    setSpecialForm({
+      goal: plan.goal || '',
+      acceptance: plan.acceptance || '',
+      planner_provider: plan.data?.planner_provider || plan.planner_tool || 'auto',
+      planner_model: plan.data?.planner_model || '',
+      verify_executor: plan.data?.verify_executor || '',
+      verify_model: plan.data?.verify_model || '',
+      verify_prompt: plan.data?.verify_prompt || '',
+    });
+  }, [plan]);
+
+  // Inline Agent & Model switcher on execute cards
+  const handleUpdateWorkstreamAgentModel = useCallback(async (wsObj, nextExecutor, nextModel) => {
+    if (!plan || !wsObj) return;
+    const targetKey = wsObj.ws_key || wsObj.id;
+    const updatedWsList = (plan.workstreams || []).map((w) => {
+      const k = w.ws_key || w.id;
+      const isTarget = k === targetKey;
+      return {
+        key: w.ws_key || w.key || w.id,
+        ws_key: w.ws_key || w.key || w.id,
+        name: w.name,
+        brief: w.brief || '',
+        goal: w.goal,
+        task_kind: w.task_kind || 'code',
+        role_tag: w.role_tag || 'coding',
+        routing_reason: w.routing_reason || '',
+        executor: isTarget ? nextExecutor : (w.executor || 'codex'),
+        model: isTarget ? (nextModel || '') : (w.model || ''),
+        mode: w.mode || 'parallel',
+        scope_files: Array.isArray(w.scope_files) ? w.scope_files : [],
+        depends_on: Array.isArray(w.depends_on) ? w.depends_on : [],
+        interface_notes: w.interface_notes || '',
+      };
+    });
+    setPlan((prev) => prev ? {
+      ...prev,
+      workstreams: (prev.workstreams || []).map((w) => ((w.ws_key || w.id) === targetKey ? { ...w, executor: nextExecutor, model: nextModel || '' } : w)),
+    } : prev);
+    if (selectedWs && (selectedWs.ws_key || selectedWs.id) === targetKey) {
+      setConfigForm((prev) => ({ ...prev, executor: nextExecutor, model: nextModel || '' }));
+    }
+    try {
+      await call(`/parallel/plans/${plan.id}`, token, {
+        method: 'PUT',
+        body: JSON.stringify({ workstreams: updatedWsList }),
+      });
+      showToast(`已切换为 ${nextExecutor}${nextModel ? ` / ${nextModel}` : ''}`);
+      loadPlanDetail(plan.id);
+    } catch (err) {
+      showToast(err.message || '切换 Agent/模型失败', 'error');
+      loadPlanDetail(plan.id);
+    }
+  }, [plan, selectedWs, token, call, loadPlanDetail]);
+
+  async function handleSaveSpecialConfig(e) {
+    e.preventDefault();
+    if (!plan || !selectedSpecial) return;
+    try {
+      const payload = selectedSpecial === 'assign'
+        ? {
+            goal: specialForm.goal,
+            acceptance: specialForm.acceptance,
+            planner_provider: specialForm.planner_provider,
+            planner_model: specialForm.planner_model,
+          }
+        : {
+            verify_executor: specialForm.verify_executor,
+            verify_model: specialForm.verify_model,
+            verify_prompt: specialForm.verify_prompt,
+          };
+      await call(`/parallel/plans/${plan.id}`, token, {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      });
+      showToast(selectedSpecial === 'assign' ? '任务分配配置已保存' : '验收配置已保存');
+      loadPlanDetail(plan.id);
+    } catch (err) {
+      showToast(err.message || '保存配置失败', 'error');
+    }
   }
 
   // Fetch logs and diff when inspector tab changes
@@ -905,11 +1020,15 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
       if ((w.ws_key || w.id) === targetKey) {
         return {
           ...w,
+          key: w.ws_key || w.key || w.id,
+          ws_key: w.ws_key || w.key || w.id,
           name: configForm.name,
+          brief: configForm.brief,
           goal: configForm.goal,
           task_kind: configForm.task_kind,
           role_tag: configForm.role,
           executor: configForm.executor,
+          model: configForm.model,
           scope_files: configForm.scope_files.split(',').map(s => s.trim()).filter(Boolean)
         };
       }
@@ -985,7 +1104,89 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
     } catch {
       return [];
     }
-  }, [reqDrawerOpen]);
+  }, [reqDrawerOpen, planId]);
+
+  const providerOptions = useMemo(() => {
+    const items = [{ value: 'auto', label: '自动智能路由' }];
+    const seen = new Set(['auto']);
+    (cliAgents || []).forEach((a) => {
+      if (!a?.id || seen.has(a.id) || a.id === 'offline') return;
+      seen.add(a.id);
+      const statusSuffix = a.category === 'cli' && a.installed === false ? ' (未安装)' : '';
+      items.push({ value: a.id, label: `${a.name || a.id}${statusSuffix}` });
+    });
+    (kanbanModels || []).forEach((p) => {
+      const pid = p?.id || p?.provider;
+      if (!pid || seen.has(pid)) return;
+      seen.add(pid);
+      items.push({ value: pid, label: p.name || pid });
+    });
+    if (!seen.has('offline')) {
+      items.push({ value: 'offline', label: '离线规则规划' });
+    }
+    return items;
+  }, [cliAgents, kanbanModels]);
+
+  const getModelsForProvider = useCallback((providerId) => {
+    const list = [{ value: '', label: '默认模型' }];
+    const seen = new Set(['']);
+    const pushModel = (m) => {
+      const id = typeof m === 'string' ? m : (m?.id || m?.value || '');
+      const label = typeof m === 'string' ? m : (m?.name || m?.label || id);
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        list.push({ value: id, label });
+      }
+    };
+    const cli = (cliAgents || []).find((a) => a.id === providerId);
+    if (cli && Array.isArray(cli.models)) {
+      cli.models.forEach(pushModel);
+    }
+    const prof = (kanbanModels || []).find((p) => (p?.id || p?.provider) === providerId);
+    if (prof && Array.isArray(prof.models)) {
+      prof.models.forEach(pushModel);
+    }
+    return list;
+  }, [cliAgents, kanbanModels]);
+
+  const composerModelOptions = useMemo(() => {
+    const opts = getModelsForProvider(plannerProvider);
+    if (plannerModel && !opts.some((m) => m.value === plannerModel)) {
+      opts.push({ value: plannerModel, label: plannerModel });
+    }
+    return opts;
+  }, [plannerProvider, plannerModel, getModelsForProvider]);
+
+  const executorOptions = useMemo(() => {
+    const items = (cliAgents || []).map((a) => ({ value: a.id, label: a.name || a.id }));
+    if (items.length === 0) {
+      return [
+        { value: 'codex', label: 'Codex CLI' },
+        { value: 'claude', label: 'Claude Code CLI' },
+        { value: 'gemini', label: 'Gemini CLI' },
+      ];
+    }
+    return items;
+  }, [cliAgents]);
+
+  const verifyExecutorOptions = useMemo(() => [
+    { value: '', label: '主工作台静态验收' },
+    ...executorOptions.filter((item) => item.value !== 'offline'),
+  ], [executorOptions]);
+
+  const handleComposerProviderChange = useCallback((nextProvider) => {
+    setPlannerProvider(nextProvider);
+    const cli = (cliAgents || []).find((a) => a.id === nextProvider);
+    if (cli && cli.default_model) {
+      setPlannerModel(cli.default_model);
+    } else {
+      const prof = (kanbanModels || []).find((p) => (p?.id || p?.provider) === nextProvider);
+      const firstModel = Array.isArray(prof?.models) && prof.models.length > 0
+        ? (typeof prof.models[0] === 'string' ? prof.models[0] : (prof.models[0]?.id || ''))
+        : '';
+      setPlannerModel(firstModel || '');
+    }
+  }, [cliAgents, kanbanModels]);
 
   const repoOptions = (repos || []).map(r => {
   const folderName = r.root ? String(r.root).replace(/[\\/]+$/, '').split(/[\\/]/).pop() : '';
@@ -994,7 +1195,7 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
   const planOptions = (plans || []).map(p => ({ value: p.id, label: p.title || p.goal || `方案 ${p.id}` }));
 
   return (
-    <div className={`fw-app ${selectedWs ? 'has-detail' : ''} ${foldedRail ? 'folded' : ''} ${focusMode ? 'focus' : ''}`}>
+    <div className={`fw-app ${(selectedWs || selectedSpecial) ? 'has-detail' : ''} ${foldedRail ? 'folded' : ''} ${focusMode ? 'focus' : ''}`}>
       {toast && (
         <div className={`fw-toast ${toast.type}`} onClick={() => setToast(null)}>
           {toast.type === 'error' ? '警告: ' : '成功: '} {toast.msg}
@@ -1121,6 +1322,14 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
               一键返工
             </Button>
           )}
+          {plan?.data?.verification && (
+            <Button
+              size="sm"
+              onClick={() => setReportModalOpen(true)}
+            >
+              查看报告
+            </Button>
+          )}
           {plan?.data?.verification?.passed === true && plan?.status !== 'accepted' && plan?.status !== 'completed' && (
             <Button
               size="sm"
@@ -1229,6 +1438,7 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
           plan={plan}
           cliAgents={cliAgents}
           selectedNodeId={selectedNodeId}
+          launching={launching}
           verifying={verifying}
           confirming={confirming}
           posMapRef={posMapRef}
@@ -1238,6 +1448,9 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
           handleConfirm={handleConfirm}
           handleIterate={handleIterate}
           handleSelectNode={handleSelectNode}
+          handleSelectSpecialNode={handleSelectSpecialNode}
+          handleChangeAgentModel={handleUpdateWorkstreamAgentModel}
+          handleOpenReport={handleOpenReport}
           handleConnect={handleConnect}
           handleAddWorkstream={handleAddWorkstream}
           showToast={showToast}
@@ -1265,23 +1478,26 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
               ref={goalInputRef}
               type="text"
               className="task-entry text-xs"
-              placeholder="输入研发目标（例如：为登录页增加 GitHub OAuth 登录）..."
+              placeholder="输入需求目标，自动拆解为多智能体协作流程图..."
               value={goalText}
               onChange={(e) => setGoalText(e.target.value)}
             />
 
-            <div style={{ width: 160 }}>
+            <div className="fw-composer-select" style={{ width: 148 }}>
               <Choice
-                value={plannerChoice}
-                items={[
-                  { value: 'auto', label: 'auto 智能路由' },
-                  { value: 'codex', label: 'Codex 规划器' },
-                  { value: 'claude', label: 'Claude 规划器' },
-                  { value: 'gemini', label: 'Gemini 规划器' },
-                  { value: 'offline', label: '离线离散规划' }
-                ]}
-                onValueChange={setPlannerChoice}
-                aria-label="规划器选择"
+                value={plannerProvider}
+                items={providerOptions}
+                onValueChange={handleComposerProviderChange}
+                aria-label="供应商与规划器选择"
+              />
+            </div>
+
+            <div className="fw-composer-select" style={{ width: 152 }}>
+              <Choice
+                value={plannerModel}
+                items={composerModelOptions}
+                onValueChange={setPlannerModel}
+                aria-label="模型选择"
               />
             </div>
 
@@ -1291,7 +1507,7 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
               disabled={dispatching}
               onClick={handleDispatch}
             >
-              {dispatching ? '规划中...' : '生成规划'}
+              {dispatching ? '拆解中...' : '拆解生成流程图'}
             </Button>
           </form>
         </div>
@@ -1301,8 +1517,8 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
       {selectedWs && (
         <aside className="inspector fw-inspector">
           <div className="fw-drawer-header">
-            <h3>节点详情: {selectedWs.name || selectedWs.id}</h3>
-            <button className="fw-drawer-close" onClick={() => handleSelectNode(null)}>✕</button>
+            <h3>任务执行节点: {selectedWs.name || selectedWs.id}</h3>
+            <button className="fw-drawer-close" onClick={() => handleSelectNode(null)}>×</button>
           </div>
 
           <div className="fw-inspector-tabs" style={{ marginBottom: 12 }}>
@@ -1330,17 +1546,26 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
             {inspectorTab === 'config' && (
               <form onSubmit={handleSaveNodeConfig}>
                 <div className="fw-form-group">
-                  <label>任务名称</label>
+                  <label>流程名称</label>
                   <Input
                     value={configForm.name}
                     onChange={e => setConfigForm({ ...configForm, name: e.target.value })}
                   />
                 </div>
                 <div className="fw-form-group">
-                  <label>任务目标说明</label>
+                  <label>简要任务介绍（不超过 15 字）</label>
+                  <Input
+                    value={configForm.brief}
+                    maxLength={15}
+                    placeholder="卡片上展示的简短说明（≤15字）"
+                    onChange={e => setConfigForm({ ...configForm, brief: e.target.value })}
+                  />
+                </div>
+                <div className="fw-form-group">
+                  <label>需求提示词（驱动本机 CLI 执行）</label>
                   <textarea
                     className="fw-input"
-                    rows={3}
+                    rows={4}
                     value={configForm.goal}
                     onChange={e => setConfigForm({ ...configForm, goal: e.target.value })}
                   />
@@ -1357,15 +1582,34 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
                   />
                 </div>
                 <div className="fw-form-group">
-                  <label>执行器 (Executor)</label>
+                  <label>执行 Agent (本机 CLI)</label>
                   <Choice
                     value={configForm.executor}
-                    items={[
-                      { value: 'codex', label: 'Codex CLI' },
-                      { value: 'claude', label: 'Claude Code CLI' },
-                      { value: 'gemini', label: 'Gemini CLI' }
-                    ]}
-                    onValueChange={val => setConfigForm({ ...configForm, executor: val })}
+                    items={executorOptions}
+                    onValueChange={val => {
+                      const nextAgent = (cliAgents || []).find(a => a.id === val);
+                      setConfigForm({ ...configForm, executor: val, model: nextAgent?.default_model || '' });
+                    }}
+                  />
+                </div>
+                <div className="fw-form-group">
+                  <label>执行模型</label>
+                  <Choice
+                    value={configForm.model}
+                    items={(() => {
+                      const list = getModelsForProvider(configForm.executor);
+                      if (configForm.model && !list.some(m => m.value === configForm.model)) {
+                        list.push({ value: configForm.model, label: configForm.model });
+                      }
+                      return list;
+                    })()}
+                    onValueChange={val => setConfigForm({ ...configForm, model: val })}
+                  />
+                  <Input
+                    style={{ marginTop: 6 }}
+                    value={configForm.model}
+                    placeholder="也可直接输入自定义模型名（留空使用默认模型）"
+                    onChange={e => setConfigForm({ ...configForm, model: e.target.value })}
                   />
                 </div>
                 <div className="fw-form-group">
@@ -1378,7 +1622,7 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
                 </div>
                 <div className="flex gap-2 mt-3">
                   <Button size="sm" variant="filled">保存配置</Button>
-                  <Button size="sm" onClick={handleDeleteSelectedNode} style={{ background: '#fee2e2', color: '#b91c1c' }}>
+                  <Button size="sm" type="button" onClick={handleDeleteSelectedNode} style={{ background: '#fee2e2', color: '#b91c1c' }}>
                     删除此节点
                   </Button>
                 </div>
@@ -1391,6 +1635,105 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
                 <pre className="fw-diff-box">{nodeDiff || '暂无代码变更'}</pre>
               </div>
             )}
+          </div>
+        </aside>
+      )}
+
+      {!selectedWs && selectedSpecial && plan && (
+        <aside className="inspector fw-inspector">
+          <div className="fw-drawer-header">
+            <h3>{selectedSpecial === 'assign' ? '任务分配节点配置' : '任务验收节点配置'}</h3>
+            <button className="fw-drawer-close" onClick={() => setSelectedSpecial(null)}>×</button>
+          </div>
+          <div className="fw-inspector-content">
+            <form onSubmit={handleSaveSpecialConfig}>
+              {selectedSpecial === 'assign' ? (
+                <>
+                  <div className="fw-form-group">
+                    <label>总需求提示词</label>
+                    <textarea
+                      className="fw-input"
+                      rows={4}
+                      value={specialForm.goal}
+                      onChange={e => setSpecialForm({ ...specialForm, goal: e.target.value })}
+                    />
+                  </div>
+                  <div className="fw-form-group">
+                    <label>验收标准</label>
+                    <textarea
+                      className="fw-input"
+                      rows={3}
+                      value={specialForm.acceptance}
+                      onChange={e => setSpecialForm({ ...specialForm, acceptance: e.target.value })}
+                    />
+                  </div>
+                  <div className="fw-form-group">
+                    <label>规划供应商 / CLI</label>
+                    <Choice
+                      value={specialForm.planner_provider}
+                      items={providerOptions}
+                      onValueChange={val => setSpecialForm({ ...specialForm, planner_provider: val })}
+                    />
+                  </div>
+                  <div className="fw-form-group">
+                    <label>规划模型</label>
+                    <Input
+                      value={specialForm.planner_model}
+                      placeholder="留空使用默认模型"
+                      onChange={e => setSpecialForm({ ...specialForm, planner_model: e.target.value })}
+                    />
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="fw-form-group">
+                    <label>验收提示词（驱动验收 CLI 检查产出）</label>
+                    <textarea
+                      className="fw-input"
+                      rows={4}
+                      placeholder="例如：检查所有子任务改动是否满足需求目标、有无遗漏边界条件和报错..."
+                      value={specialForm.verify_prompt}
+                      onChange={e => setSpecialForm({ ...specialForm, verify_prompt: e.target.value })}
+                    />
+                  </div>
+                  <div className="fw-form-group">
+                    <label>验收执行 Agent (本机 CLI)</label>
+                    <Choice
+                      value={specialForm.verify_executor}
+                      items={verifyExecutorOptions}
+                      onValueChange={val => {
+                        const nextAgent = (cliAgents || []).find(a => a.id === val);
+                        setSpecialForm({ ...specialForm, verify_executor: val, verify_model: nextAgent?.default_model || '' });
+                      }}
+                    />
+                  </div>
+                  {specialForm.verify_executor && (
+                    <div className="fw-form-group">
+                      <label>验收模型</label>
+                      <Choice
+                        value={specialForm.verify_model}
+                        items={(() => {
+                          const list = getModelsForProvider(specialForm.verify_executor);
+                          if (specialForm.verify_model && !list.some(m => m.value === specialForm.verify_model)) {
+                            list.push({ value: specialForm.verify_model, label: specialForm.verify_model });
+                          }
+                          return list;
+                        })()}
+                        onValueChange={val => setSpecialForm({ ...specialForm, verify_model: val })}
+                      />
+                    </div>
+                  )}
+                </>
+              )}
+              <div className="flex gap-2 mt-3">
+                <Button size="sm" variant="filled">保存配置</Button>
+                {selectedSpecial === 'verify' && (
+                  <Button size="sm" type="button" onClick={handleOpenReport}>
+                    查看整合报告
+                  </Button>
+                )}
+              </div>
+            </form>
           </div>
         </aside>
       )}
@@ -1437,13 +1780,90 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
         </div>
       )}
 
+      {/* Verification & Final Report Modal */}
+      {reportModalOpen && plan && (() => {
+        const verification = plan.data?.verification || plan.verification || {};
+        const fallbackSections = (plan.workstreams || [])
+          .map((w) => {
+            const txt = (w.data?.report_md || w.data?.summary || '').trim();
+            return txt ? `## [${w.ws_key || w.id}] ${w.name}（${w.executor || 'agent'}）\n\n${txt}` : '';
+          })
+          .filter(Boolean)
+          .join('\n\n---\n\n');
+        const reportText = (verification.final_report || fallbackSections || '').trim();
+        const isPassed = verification.passed === true;
+        return (
+          <div className="fw-modal-backdrop" onClick={() => setReportModalOpen(false)}>
+            <div className="fw-kanban-overlay" style={{ width: 'min(980px, 92vw)', height: 'min(84vh, 820px)' }} onClick={(e) => e.stopPropagation()}>
+              <div className="fw-kanban-overlay-head">
+                <div>
+                  <h3 style={{ margin: 0 }}>整合与验收报告：{plan.title || plan.goal}</h3>
+                  {verification.summary && (
+                    <div style={{ fontSize: 12, color: '#64748b', marginTop: 4 }}>{verification.summary}</div>
+                  )}
+                </div>
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                  {reportText && (
+                    <Button
+                      size="sm"
+                      onClick={() => {
+                        navigator.clipboard?.writeText(reportText).then(
+                          () => showToast('已复制整合报告到剪贴板'),
+                          () => showToast('复制失败', 'error')
+                        );
+                      }}
+                    >
+                      复制报告
+                    </Button>
+                  )}
+                  {reportText && (
+                    <Button
+                      size="sm"
+                      onClick={() => {
+                        const blob = new Blob([reportText], { type: 'text/markdown;charset=utf-8' });
+                        const url = URL.createObjectURL(blob);
+                        const a = document.createElement('a');
+                        a.href = url;
+                        a.download = `${(plan.title || 'report').replace(/[\\/:*?"<>|]+/g, '_')}.md`;
+                        a.click();
+                        setTimeout(() => URL.revokeObjectURL(url), 3000);
+                      }}
+                    >
+                      导出 Markdown
+                    </Button>
+                  )}
+                  {isPassed && plan.status !== 'accepted' && plan.status !== 'completed' && (
+                    <Button size="sm" variant="filled" disabled={confirming} onClick={handleConfirm}>
+                      {confirming ? '提交中...' : '确认交付'}
+                    </Button>
+                  )}
+                  <Button size="sm" onClick={() => setReportModalOpen(false)}>关闭</Button>
+                </div>
+              </div>
+              <div className="fw-kanban-overlay-body">
+                {reportText ? (
+                  <pre className="fw-report-body">{reportText}</pre>
+                ) : (
+                  <div style={{ padding: 24, color: '#64748b', fontSize: 13 }}>
+                    <p>当前验收尚未汇总出 Markdown 报告，你可以点击各子任务节点查看实时日志，或点击下方「重新验收」重新汇总所有子任务输出。</p>
+                    <Button size="sm" variant="filled" disabled={verifying} onClick={handleVerify}>
+                      {verifying ? '验收中...' : '重新验收并汇总报告'}
+                    </Button>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
       {/* Bind Local Project Modal */}
       {bindModalOpen && (
         <div className="fw-modal-backdrop" onClick={() => setBindModalOpen(false)}>
           <div className="fw-modal-card glass-sheet" onClick={e => e.stopPropagation()}>
             <div className="fw-drawer-header">
               <h3>绑定本地项目文件夹</h3>
-              <button className="fw-drawer-close" onClick={() => setBindModalOpen(false)}>✕</button>
+              <button className="fw-drawer-close" onClick={() => setBindModalOpen(false)}>×</button>
             </div>
             <form onSubmit={handleConfirmBind} style={{ display: 'flex', flexDirection: 'column', gap: 14, marginTop: 12 }}>
               <div className="fw-form-group">
@@ -1480,7 +1900,7 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
           <div className="fw-modal-card glass-sheet" style={{ width: '80vw', height: '80vh' }} onClick={e => e.stopPropagation()}>
             <div className="fw-drawer-header">
               <h3>验收清单 (S3 Checklist)</h3>
-              <button className="fw-drawer-close" onClick={() => setActiveToolModal(null)}>✕</button>
+              <button className="fw-drawer-close" onClick={() => setActiveToolModal(null)}>×</button>
             </div>
             <div style={{ flex: 1, overflow: 'auto', marginTop: 12 }}>
               <Checklist token={token} call={call} planId={planId} />
@@ -1494,7 +1914,7 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
           <div className="fw-modal-card glass-sheet" style={{ width: '80vw', height: '80vh' }} onClick={e => e.stopPropagation()}>
             <div className="fw-drawer-header">
               <h3>调度与队列 (S4 Overview)</h3>
-              <button className="fw-drawer-close" onClick={() => setActiveToolModal(null)}>✕</button>
+              <button className="fw-drawer-close" onClick={() => setActiveToolModal(null)}>×</button>
             </div>
             <div style={{ flex: 1, overflow: 'auto', marginTop: 12 }}>
               <Overview token={token} call={call} planId={planId} />
@@ -1508,7 +1928,7 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
           <div className="fw-modal-card glass-sheet" style={{ width: '80vw', height: '80vh' }} onClick={e => e.stopPropagation()}>
             <div className="fw-drawer-header">
               <h3>工作流模板 (S7 Templates)</h3>
-              <button className="fw-drawer-close" onClick={() => setActiveToolModal(null)}>✕</button>
+              <button className="fw-drawer-close" onClick={() => setActiveToolModal(null)}>×</button>
             </div>
             <div style={{ flex: 1, overflow: 'auto', marginTop: 12 }}>
               <Templates token={token} call={call} onSelectTemplate={(tmpl) => {
@@ -1526,7 +1946,7 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
           <div className="fw-modal-card glass-sheet" style={{ width: '80vw', height: '80vh' }} onClick={e => e.stopPropagation()}>
             <div className="fw-drawer-header">
               <h3>系统维护 (S8 Maintenance)</h3>
-              <button className="fw-drawer-close" onClick={() => setActiveToolModal(null)}>✕</button>
+              <button className="fw-drawer-close" onClick={() => setActiveToolModal(null)}>×</button>
             </div>
             <div style={{ flex: 1, overflow: 'auto', marginTop: 12 }}>
               <Maintenance token={token} call={call} />

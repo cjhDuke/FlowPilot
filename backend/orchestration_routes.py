@@ -6,6 +6,7 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
 import cli_agents
+import parallel_planner
 
 
 class DispatchRequest(BaseModel, extra="forbid"):
@@ -16,6 +17,12 @@ class DispatchRequest(BaseModel, extra="forbid"):
     target_branch: str = Field(default="", max_length=160)
     requirement_id: str = Field(default="", max_length=120)
     planner_tool: str = "auto"
+    planner_provider: str = ""
+    planner_model: str = ""
+    default_model: str = ""
+    verify_executor: str = ""
+    verify_model: str = ""
+    verify_prompt: str = ""
     default_executor: str = ""
     auto_route: bool = True
     auto_rework: bool = False
@@ -104,6 +111,12 @@ def register_orchestration_routes(
             "target_branch": req_branch,
             "requirement_id": req.requirement_id,
             "planner_tool": req.planner_tool,
+            "planner_provider": req.planner_provider,
+            "planner_model": req.planner_model,
+            "default_model": req.default_model,
+            "verify_executor": req.verify_executor,
+            "verify_model": req.verify_model,
+            "verify_prompt": req.verify_prompt,
             "default_executor": req.default_executor or "offline",
             "auto_route": req.auto_route,
             "auto_rework": req.auto_rework,
@@ -264,17 +277,65 @@ def register_orchestration_routes(
             ts = now_iso_fn()
             report_sections = []
             for w in workstreams:
-                rep = (w.get("data") or {}).get("report_md", "").strip()
+                w_data = w.get("data") or {}
+                rep = (w_data.get("report_md") or w_data.get("summary") or "").strip()
+                if not rep:
+                    try:
+                        logs = get_ws_logs_fn(plan_id, w["id"], since=0) or []
+                        lines = [item.get("line", "") for item in logs[-40:] if isinstance(item, dict) and item.get("line")]
+                        rep = "\n".join(lines).strip()
+                    except Exception:
+                        rep = ""
                 if rep:
                     report_sections.append(f"## [{w['ws_key']}] {w['name']}（执行器：{w['executor']}）\n\n{rep}")
             final_report = "\n\n---\n\n".join(report_sections)
+            verifier_mode = "static"
+            if passed:
+                plan_data = plan["data"]
+                verifier = plan_data.get("verify_executor", "")
+                if verifier and verifier not in ("offline", "aliyun"):
+                    installed = {a["id"]: a for a in cli_agents.list_agents(conn, probe_versions=False)}
+                    agent = installed.get(verifier)
+                    if agent and agent.get("installed"):
+                        verifier_mode = "cli"
+                        prompt_full = (
+                            (plan_data.get("verify_prompt") or "请依据验收条件审查当前仓库的实现，并仅输出 JSON：{\"passed\": bool, \"summary\": str, \"issues\": list}。")
+                            + "\n需求目标：" + plan.get("goal", "")
+                            + "\n验收条件：" + plan.get("acceptance", "")
+                            + "\n工作流汇总：" + final_report
+                            + "\n静态检查：" + json.dumps({"passed": passed, "issues": issues}, ensure_ascii=False)
+                        )
+                        try:
+                            root = root_for(conn, plan["repository_id"])
+                            result = cli_agents.execute_cli_agent(
+                                verifier, prompt_full, root, timeout=90, conn=conn,
+                                mode="readonly", model=plan_data.get("verify_model", ""),
+                            )
+                            verifier_result = json.loads(parallel_planner._strip_json_fences(result.get("stdout") or result.get("output") or ""))
+                            passed = passed and bool(verifier_result.get("passed"))
+                            summary = str(verifier_result.get("summary") or "")
+                            cli_issues = verifier_result.get("issues", [])
+                            if isinstance(cli_issues, list):
+                                issues.extend(cli_issues)
+                        except Exception as exc:
+                            passed = False
+                            summary = f"CLI 验收执行失败：{exc}"
+                            issues.append({"workstream_key": "verification", "reason": summary, "fix_hint": "检查验收 CLI 输出及本机配置"})
+                    else:
+                        summary = None
+                else:
+                    summary = None
+            else:
+                summary = None
+
             verification = {
                 "passed": passed,
-                "summary": ("验证通过，所有工作流执行完毕" + ("并无冲突集成。" if integration_res else "，已汇总多 Agent 分析报告。")) if passed else f"验证发现 {len(issues)} 处问题或失败。",
+                "summary": summary or (("验证通过，所有工作流执行完毕" + ("并无冲突集成。" if integration_res else "，已汇总多 Agent 分析报告。")) if passed else f"验证发现 {len(issues)} 处问题或失败。"),
                 "issues": issues,
                 "checked_at": ts,
                 "conflicts": conflicts,
                 "final_report": final_report,
+                "verifier_mode": verifier_mode,
             }
 
             plan_data = plan["data"]
@@ -336,7 +397,7 @@ def register_orchestration_routes(
             }
 
     @router.post("/parallel/plans/{plan_id}/confirm")
-    def confirm_parallel_plan(plan_id: str, req: ConfirmPlanRequest):
+    def confirm_parallel_plan(plan_id: str, req: ConfirmPlanRequest | None = None):
         require_enabled_fn()
         with connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -350,7 +411,7 @@ def register_orchestration_routes(
             if req_id:
                 sync_kanban(conn, req_id, "done")
 
-            note = req.note or "用户确认并接受方案"
+            note = (req.note if req else "") or "用户确认并接受方案"
             record_event(conn, plan_id, "", "plan_accepted", "user", note, "")
             conn.commit()
 

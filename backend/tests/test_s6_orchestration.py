@@ -130,6 +130,11 @@ def test_requirement_pool_lifecycle_sync(temp_repo_and_db):
         assert row[0] == "done"
 
 
+def test_truncate_brief_limits_to_15_characters():
+    assert parallel_planner.truncate_brief("  \n任务介绍\n  ") == "任务介绍"
+    assert parallel_planner.truncate_brief("abcdefghijklmnop") == "abcdefghijklmn…"
+
+
 def test_orchestration_and_cli_agents(temp_repo_and_db):
     repo_dir, db_path, repo_id = temp_repo_and_db
 
@@ -185,11 +190,21 @@ def test_orchestration_and_cli_agents(temp_repo_and_db):
         "default_executor": "offline",
         "auto_route": True,
         "auto_rework": True,
+        "planner_provider": "local",
+        "planner_model": "planner-model-x",
+        "verify_executor": "codex",
+        "verify_model": "verify-model-y",
+        "verify_prompt": "请检查实现并输出 JSON。",
     })
     assert r4.status_code == 200
     d_data = r4.json()
     assert "plan_id" in d_data
     plan_id = d_data["plan_id"]
+    assert d_data["plan"]["data"]["planner_provider"] == "local"
+    assert d_data["plan"]["data"]["planner_model"] == "planner-model-x"
+    assert d_data["plan"]["data"]["verify_executor"] == "codex"
+    assert d_data["plan"]["data"]["verify_model"] == "verify-model-y"
+    assert d_data["plan"]["data"]["verify_prompt"] == "请检查实现并输出 JSON。"
 
     # 5. POST /parallel/plans/{plan_id}/launch
     r5 = client.post(f"/parallel/plans/{plan_id}/launch")
@@ -201,6 +216,15 @@ def test_orchestration_and_cli_agents(temp_repo_and_db):
         ws_list = parallel._load_workstreams(conn, plan_id)
         assert len(ws_list) > 0
         ws_id = ws_list[0]["id"]
+    assert all(len(w["brief"]) <= 15 for w in ws_list)
+
+    # Workstream model and brief survive update and load.
+    current = client.get(f"/parallel/plans/{plan_id}").json()["workstreams"]
+    updated = [{"key": w["ws_key"], "name": w["name"], "goal": w["goal"], "scope_files": w["scope_files"], "depends_on": w["depends_on"], "executor": w["executor"], "model": "work-model", "brief": "这是一个超过十五个字符的工作流介绍"} for w in current]
+    assert client.put(f"/parallel/plans/{plan_id}", json={"workstreams": updated}).status_code == 200
+    with sqlite3.connect(db_path) as conn:
+        saved = parallel._load_workstreams(conn, plan_id)
+    assert all(w["model"] == "work-model" and len(w["brief"]) <= 15 for w in saved)
 
     # 6. GET /parallel/plans/{plan_id}/workstreams/{ws_id}/logs
     r6 = client.get(f"/parallel/plans/{plan_id}/workstreams/{ws_id}/logs?since=0")
@@ -208,8 +232,21 @@ def test_orchestration_and_cli_agents(temp_repo_and_db):
     assert "logs" in r6.json()
 
     # 7. POST /parallel/plans/{plan_id}/verify (Success & Failure with auto_rework)
+    monkeypatch = pytest.MonkeyPatch()
+    calls = []
+    def fake_verifier(executor, prompt, cwd, **kwargs):
+        calls.append((executor, kwargs.get("model"), kwargs.get("mode")))
+        return {"stdout": '{"passed": true, "summary": "CLI 验收通过", "issues": []}'}
+    monkeypatch.setattr(cli_agents, "execute_cli_agent", fake_verifier)
+    monkeypatch.setattr(cli_agents, "list_agents", lambda *a, **k: [{"id": "codex", "installed": True}])
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("UPDATE wb_workstream SET status='completed' WHERE plan_id=?", (plan_id,))
+        conn.commit()
     r7 = client.post(f"/parallel/plans/{plan_id}/verify")
     assert r7.status_code == 200
+    assert calls and calls[0] == ("codex", "verify-model-y", "readonly")
+    assert r7.json()["verification"]["verifier_mode"] == "cli"
+    monkeypatch.undo()
 
     # 8. POST /parallel/plans/{plan_id}/rework
     r8 = client.post(f"/parallel/plans/{plan_id}/rework", json={

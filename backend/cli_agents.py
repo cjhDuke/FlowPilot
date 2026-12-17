@@ -22,6 +22,8 @@ except ImportError:
 BUILTIN_AGENTS = [
     {
         "id": "codex",
+        "default_model": "gpt-5.4-mini",
+        "models": ["gpt-5.4-mini", "gpt-5.4", "gpt-5.3-codex", "o3"],
         "name": "Codex CLI",
         "category": "cli",
         "binary": "codex",
@@ -838,6 +840,7 @@ def execute_cli_agent(
     conn=None,
     *,
     mode: str = "code",
+    model: str = "",
     on_output=None,
     on_process=None,
 ) -> dict:
@@ -912,6 +915,20 @@ def execute_cli_agent(
     for arg in args_template:
         rendered = arg.replace("{prompt}", actual_prompt).replace("{cwd}", cwd)
         rendered_args.append(rendered)
+
+    if model:
+        # Replace explicit model placeholders where supported, otherwise append
+        # the conventional model flag for CLI agents that accept it.
+        if any("{model}" in arg for arg in args_template):
+            rendered_args = [arg.replace("{model}", model) for arg in rendered_args]
+        elif agent_def["id"] == "codex":
+            model_args = ["-c", f'model="{model}"']
+            if rendered_args and rendered_args[-1] == "-":
+                rendered_args[-1:-1] = model_args
+            else:
+                rendered_args.extend(model_args)
+        elif agent_def["id"] != "offline" and agent_def["id"] != "aliyun":
+            rendered_args.extend(["--model", model])
 
     stdin_bytes = None
     if input_mode == "stdin":
