@@ -138,7 +138,7 @@ export function createKanban(React, glass, request, Choice) {
             onClick: event => { event.stopPropagation(); onMove(card, 1) }}, icons.arrowRight)))))
   }
 
-  return function Kanban({models, onDispatch} = {}) {
+  return function Kanban({models, onDispatch, onOpenMainAgent} = {}) {
     const [cards, setCards] = useState(() =>
       readKanbanCache(readKanbanRepo())?.cards || null)
     const [query, setQuery] = useState('')
@@ -400,6 +400,7 @@ export function createKanban(React, glass, request, Choice) {
         rememberClaimMemory(boardRepo, path)
         setNotice(`已领取「${saved.title}」，分支 ${saved.branch} 已创建。工作树位置：${saved.worktree}`)
         setClaiming(null)
+        if (saved.main_agent_id && onOpenMainAgent) onOpenMainAgent(saved.main_agent_id)
       } catch (problem) {
         setClaimError(String(problem))
       } finally {

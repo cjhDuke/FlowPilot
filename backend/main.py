@@ -29,6 +29,7 @@ import git_tree
 import git_agent
 import github_pr
 import kanban
+import main_agents
 
 ROOT = Path(__file__).resolve().parent.parent
 EVIDENCE = ROOT / "examples"
@@ -281,6 +282,7 @@ def create_app(database):
         conversations.init(conn)
         memory.init(conn)
         kanban.init(conn)
+        main_agents.init_tables(conn)
         git_tree.init(conn)
         github_pr.init(conn)
         # Serialize recovery with state changes. A live executor holds its own
@@ -466,10 +468,14 @@ def create_app(database):
             )
         except git_tree.GitError as error:
             raise HTTPException(422, str(error)) from None
-        return kanban.complete_claim(
+        card = kanban.complete_claim(
             connect, item_id, repo=created["repo"],
             branch=created["branch"], worktree=created["path"],
         )
+        main_agent = main_agents.ensure_for_requirement(connect, item_id)
+        card["main_agent_id"] = main_agent["id"]
+        card["main_agent_status"] = main_agent["status"]
+        return card
 
     @app.get("/api/agents/active")
     def active_agents():
