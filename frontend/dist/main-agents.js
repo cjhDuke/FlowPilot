@@ -40,6 +40,8 @@ const STATUS = {
   queued: {label: '排队中', tone: 'busy'},
   running: {label: '执行中', tone: 'busy'},
   error: {label: '执行失败', tone: 'error'},
+  done: {label: '已完成', tone: 'ready'},
+  failed: {label: '失败', tone: 'error'},
 }
 
 function statusOf(agent) {
@@ -67,7 +69,7 @@ function executorSummary(agent) {
 export function createMainAgents(React, glass, Choice) {
   const h = React.createElement
   const {useCallback, useEffect, useMemo, useRef, useState} = React
-  const {Button} = glass
+  const {Button, SegmentedControl} = glass
 
   function StatusBadge({agent}) {
     const state = statusOf(agent)
@@ -165,14 +167,17 @@ export function createMainAgents(React, glass, Choice) {
         h('span', null, route.delegate_status || '当前会话仍由页面选中的主 Agent 执行器处理。')))
   }
 
-  return function MainAgents({initialAgentId = '', onOpenAgentRules} = {}) {
+  return function MainAgents({
+    initialAgentId = '',
+    onOpenAgentRules,
+    view: controlledView,
+    onViewChange,
+    initialView = 'setup',
+  } = {}) {
     const [agents, setAgents] = useState([])
     const [selectedId, setSelectedId] = useState('')
     const [detail, setDetail] = useState(null)
     const [executors, setExecutors] = useState({api: [], cli: []})
-    const [routeTypes, setRouteTypes] = useState([])
-    const [taskType, setTaskType] = useState('implementation_general')
-    const [executorOverride, setExecutorOverride] = useState('')
     const [loading, setLoading] = useState(true)
     const [detailLoading, setDetailLoading] = useState(false)
     const [error, setError] = useState('')
@@ -181,6 +186,12 @@ export function createMainAgents(React, glass, Choice) {
     const [sending, setSending] = useState(false)
     const [selectionBusy, setSelectionBusy] = useState('')
     const [syncing, setSyncing] = useState(false)
+    const [localView, setLocalView] = useState(initialView)
+    const view = controlledView || localView
+    const changeView = next => {
+      if (onViewChange) onViewChange(next)
+      else setLocalView(next)
+    }
     const selectedRef = useRef('')
     selectedRef.current = selectedId
 
@@ -215,15 +226,6 @@ export function createMainAgents(React, glass, Choice) {
       }
     }, [])
 
-    const loadRouteTypes = useCallback(async () => {
-      const data = await request('/main-agents/task-routes')
-      const items = Array.isArray(data?.items) ? data.items : []
-      setRouteTypes(items)
-      setTaskType(current => items.some(item => item.task_type === current)
-        ? current
-        : (items.find(item => item.task_type === 'implementation_general')?.task_type || items[0]?.task_type || current))
-    }, [])
-
     const loadDetail = useCallback(async (agentId, silent = false) => {
       if (!agentId) return
       if (!silent) setDetailLoading(true)
@@ -239,11 +241,11 @@ export function createMainAgents(React, glass, Choice) {
 
     useEffect(() => {
       let active = true
-      Promise.all([loadExecutors(), loadAgents(initialAgentId), loadRouteTypes()]).catch(problem => {
+      Promise.all([loadExecutors(), loadAgents(initialAgentId)]).catch(problem => {
         if (active) setError(problem.message || String(problem))
       })
       return () => { active = false }
-    }, [initialAgentId, loadAgents, loadExecutors, loadRouteTypes])
+    }, [initialAgentId, loadAgents, loadExecutors])
 
     useEffect(() => {
       if (!selectedId) return
@@ -256,10 +258,9 @@ export function createMainAgents(React, glass, Choice) {
       const timer = setInterval(() => {
         loadAgents('', true)
         loadExecutors().catch(() => {})
-        loadRouteTypes().catch(() => {})
       }, 3500)
       return () => clearInterval(timer)
-    }, [loadAgents, loadExecutors, loadRouteTypes])
+    }, [loadAgents, loadExecutors])
 
     const activeAgents = useMemo(
       () => agents.filter(agent => ['queued', 'running'].includes(agent.status)).length,
@@ -309,16 +310,9 @@ export function createMainAgents(React, glass, Choice) {
       setSending(true)
       setError('')
       try {
-        const [overrideKind, overrideId] = executorOverride.split('::')
         await request(`/main-agents/${selectedId}/messages`, {
           method: 'POST',
-          body: JSON.stringify({
-            content,
-            task_type: taskType || 'implementation_general',
-            executor_override: overrideKind && overrideId
-              ? {kind: overrideKind, executor_id: overrideId}
-              : null,
-          }),
+          body: JSON.stringify({content}),
         })
         setDraft('')
         setNotice('消息已发给主 Agent，正在后台执行。')
@@ -336,21 +330,11 @@ export function createMainAgents(React, glass, Choice) {
     const requirement = packet.requirement || {}
     const workspace = packet.workspace || {}
     const messages = detail?.messages || []
+    const tasks = Array.isArray(packet.tasks) ? packet.tasks : []
     const apiCards = executors.api || []
     const cliCards = executors.cli || []
-    const allExecutors = [...apiCards, ...cliCards]
-    const routeItems = routeTypes.length
-      ? routeTypes.map(item => ({value: item.task_type, label: item.title}))
-      : [{value: 'implementation_general', label: '后端 / 通用实现'}]
-    const overrideItems = [
-      {value: '', label: '按任务路由表'},
-      ...allExecutors.map(item => ({
-        value: `${item.kind}::${item.id}`,
-        label: `${item.kind === 'api' ? 'API' : 'CLI'} · ${item.name}`,
-      })),
-    ]
 
-    return h('section', {className: 'ma-page'},
+    return h('section', {className: `ma-page ma-view-${view}`},
       h('aside', {className: 'ma-roster'},
         h('div', {className: 'ma-roster-head'},
           h('div', null,
@@ -364,7 +348,7 @@ export function createMainAgents(React, glass, Choice) {
             disabled: syncing,
           }, syncing ? '同步中…' : '同步需求')),
         h('div', {className: 'ma-roster-tip'},
-          h('span', null, '①'), ' 需求领取后自动绑定分支和 Worktree，在这里选择主 Agent 再发送。'),
+          h('span', null, '①'), ' 领取需求后会绑定分支和 Worktree；选择主 Agent 后即可发送任务。'),
         h('div', {className: 'ma-agent-list'},
           loading
             ? h('div', {className: 'ma-empty'}, '正在读取主 Agent…')
@@ -381,6 +365,21 @@ export function createMainAgents(React, glass, Choice) {
                   h(Button, {type: 'button', size: 'sm', onClick: syncRequirements}, '同步已领取需求')))),
 
       h('main', {className: 'ma-workspace'},
+        h('div', {className: 'ma-viewbar'},
+          h('div', null,
+            h('span', {className: 'ma-eyebrow'}, 'MAIN AGENT WORKSPACE'),
+            h('strong', null, view === 'conversation' ? '主 Agent 对话' : '主 Agent 配置')),
+          h(SegmentedControl, {
+            className: 'ma-view-switch',
+            size: 'md',
+            items: [
+              {value: 'setup', label: '配置'},
+              {value: 'conversation', label: '主 Agent 对话'},
+            ],
+            value: view,
+            onValueChange: changeView,
+            'aria-label': '主 Agent 页面',
+          })),
         error && h('div', {className: 'ma-notice error', role: 'alert'},
           h('span', null, error),
           h('button', {type: 'button', onClick: () => setError('')}, '×')),
@@ -391,7 +390,7 @@ export function createMainAgents(React, glass, Choice) {
           ? h('div', {className: 'ma-welcome'},
               h('div', {className: 'ma-welcome-mark'}, 'M'),
               h('h2', null, '一个 Worktree，一个主 Agent'),
-              h('p', null, '领取需求后，需求说明、分支、Worktree 和任务路由会一起打包。你选择当前会话的主执行器后保持等待，直到发送第一条任务。'),
+              h('p', null, '领取需求后，需求说明、分支和 Worktree 会一起打包。主 Agent 在执行中自行拆解任务，按子任务类型自动派发子 Agent，并整合结果。'),
               h('div', {className: 'ma-flow-steps'},
                 h('span', null, '领取需求'), h('i', null, '→'), h('span', null, '选择主 Agent'),
                 h('i', null, '→'), h('span', null, '发送任务')))
@@ -409,13 +408,15 @@ export function createMainAgents(React, glass, Choice) {
                   h('small', null, executorSummary(selected)))),
               detailLoading && !detail && h('div', {className: 'ma-loading'}, '正在加载已打包的上下文…'),
 
-              h('section', {className: 'ma-panel ma-context-panel'},
-                h('div', {className: 'ma-panel-head'},
+              h('details', {className: 'ma-panel ma-context-panel'},
+                h('summary', {className: 'ma-panel-head ma-context-summary'},
                   h('div', null,
                     h('span', {className: 'ma-panel-index'}, '01'),
                     h('h3', null, '上下文包'),
-                    h('p', null, '需求与工作区快照固定在会话中；任务路由和可用执行器能力在每次发送时重新计算并注入。')),
-                  h('span', {className: 'ma-packed'}, '● 已打包')),
+                    h('p', null, '发送第一条消息时自动注入；后续每次执行都会刷新子任务路由、执行器能力、任务进展和工作记忆。')),
+                  h('span', {className: 'ma-context-summary-side'},
+                    h('span', {className: 'ma-packed'}, '● 自动注入'),
+                    h('span', {className: 'ma-context-chevron', 'aria-hidden': true}, '⌄'))),
                 h('div', {className: 'ma-context-grid'},
                   h('article', {className: 'ma-context-card'},
                     h('span', null, '需求'),
@@ -431,17 +432,17 @@ export function createMainAgents(React, glass, Choice) {
                     h('p', {className: 'ma-context-branch'}, '分支 ', workspace.branch || selected.branch)),
                   h('article', {className: 'ma-context-card'},
                     h('span', null, '协调边界'),
-                    h('strong', null, '主 Agent 按路由表形成计划并汇总'),
-                    h('p', null, '用户确认产品取舍；未明确要求时不提交、不推送、不合并。'),
+                    h('strong', null, '主 Agent 拆解、派发并整合结果'),
+                    h('p', null, '子任务类型只用于给子 Agent 选执行器，不是给整条需求贴标签；未明确要求时不提交、不推送、不合并。'),
                     h('p', {className: 'ma-context-branch'}, '已注入 ',
                       (packet.available_executors || []).length, ' 个执行器能力')))), 
 
-              h('section', {className: 'ma-panel'},
+              h('section', {className: 'ma-panel ma-executor-panel'},
                 h('div', {className: 'ma-panel-head'},
                   h('div', null,
                     h('span', {className: 'ma-panel-index'}, '02'),
                     h('h3', null, '为这个会话选择主执行器'),
-                    h('p', null, '这里只选择当前会话实际执行的模型或 CLI。子任务人选由“Agent 规则 → 任务路由”确定；自动派发尚未启用。')),
+                    h('p', null, '这里只选择主 Agent 自己使用的模型或 CLI。子 Agent 由主 Agent 在执行中按子任务类型从“任务路由”自动派发，不需要用户预先选择。')),
                   h('div', {className: 'ma-picker-tools'},
                     h('span', {className: 'ma-current-executor'}, executorSummary(selected)),
                     onOpenAgentRules && h(Button, {
@@ -481,20 +482,35 @@ export function createMainAgents(React, glass, Choice) {
                           }))
                         : h('div', {className: 'ma-card-empty'}, '尚未把 CLI 加入规则表'))))),
 
+              h('section', {className: 'ma-conversation-entry'},
+                h('div', null,
+                  h('span', {className: 'ma-panel-index'}, '03'),
+                  h('h3', null, '主 Agent 会话'),
+                  h('p', null, '左侧会话列表不变，右侧会切换成完整的大对话界面，可查看执行过程并继续发送消息。')),
+                h(Button, {
+                  type: 'button',
+                  variant: 'filled',
+                  disabled: !selected.executor_kind,
+                  onClick: () => changeView('conversation'),
+                }, '进入主 Agent 会话')),
+
               h('section', {className: 'ma-panel ma-chat-panel'},
                 h('div', {className: 'ma-panel-head'},
                   h('div', null,
                     h('span', {className: 'ma-panel-index'}, '03'),
                     h('h3', null, '主 Agent 会话'),
                     h('p', null, '会话不会自动开始；选择执行器后保持等待，只有你发送消息才会调用模型或 CLI。')),
-                  h('span', {className: 'ma-message-count'}, messages.length, ' 条消息')),
+                  h('div', {className: 'ma-chat-panel-tools'},
+                    h('span', {className: 'ma-message-count'}, messages.length, ' 条消息'),
+                    view === 'conversation'
+                      && h(Button, {type: 'button', size: 'sm', onClick: () => changeView('setup')}, '执行器配置'))),
                 h('div', {className: 'ma-messages'},
                   !messages.length && h('div', {className: 'ma-ready-card'},
                     h('span', {className: 'ma-ready-icon'}, '✓'),
                     h('div', null,
                       h('strong', null, selected.executor_kind ? '主 Agent 已准备好，等待你发送' : '请先选择这个主 Agent 的执行方式'),
                       h('p', null, selected.executor_kind
-                        ? `当前使用 ${executorSummary(selected)}。发送前会按任务路由表计算本次选用依据，再注入需求、分支和 Worktree 上下文。`
+                        ? `当前使用 ${executorSummary(selected)}。发送后主 Agent 会在执行中判断是否拆分任务，按子任务类型派发给子 Agent，并跟踪进度、整合结果。`
                         : '可以从上面的模型 API 或 CLI Harness 中选择，不会自动启动任务。'))),
                   messages.map(message => message.metadata?.event === 'route'
                     ? h(RouteMessage, {key: message.id, message})
@@ -508,27 +524,21 @@ export function createMainAgents(React, glass, Choice) {
                         h('div', {className: 'ma-message-body'}, message.content))),
                   busy && h('div', {className: 'ma-thinking'},
                     h('i', null), h('i', null), h('i', null),
-                    h('span', null, selected.status === 'queued' ? '已进入执行队列…' : '主 Agent 正在处理…'))),
+                    h('span', null, selected.status === 'queued' ? '已进入执行队列…' : '主 Agent 正在推进，可能正在派发或等待子 Agent…')),
+                  tasks.length > 0 && h('section', {className: 'ma-task-board'},
+                    h('div', {className: 'ma-task-head'},
+                      h('strong', null, '子 Agent 任务'),
+                      h('span', null, `${tasks.length} 个 · 由主 Agent 自动派发`)),
+                    tasks.map(task => h('article', {key: task.id, className: `ma-task ma-task-${task.status}`},
+                      h('div', {className: 'ma-task-row'},
+                        h('strong', null, task.title),
+                        h('span', {className: 'ma-task-status'}, statusOf(task).label),
+                        h('span', {className: 'ma-task-executor'}, task.executor_name || task.executor_id)),
+                      (task.result || task.error) && h('details', {className: 'ma-task-detail'},
+                        h('summary', null, task.error ? '查看失败原因' : '查看子任务结果'),
+                        h('pre', null, task.error || task.result))))),
+                ),
                 h('form', {className: 'ma-composer', onSubmit: sendMessage},
-                  h('div', {className: 'ma-route-controls'},
-                    h('label', null,
-                      h('span', null, '本次任务类型'),
-                      h(Choice, {
-                        value: taskType,
-                        items: routeItems,
-                        onValueChange: setTaskType,
-                        disabled: busy || !selected.executor_kind,
-                        'aria-label': '本次任务类型',
-                      })),
-                    h('label', null,
-                      h('span', null, '指定执行器（可选）'),
-                      h(Choice, {
-                        value: executorOverride,
-                        items: overrideItems,
-                        onValueChange: setExecutorOverride,
-                        disabled: busy || !selected.executor_kind,
-                        'aria-label': '本次指定执行器',
-                      }))),
                   h('textarea', {
                     value: draft,
                     rows: 3,
@@ -544,7 +554,7 @@ export function createMainAgents(React, glass, Choice) {
                       ? '请先选择 API 模型或 CLI Harness…'
                       : busy
                         ? '主 Agent 正在执行上一条消息…'
-                        : '发送这个需求下的第一条任务，例如：先阅读项目并给出实施步骤…',
+                        : '描述你的目标或问题，主 Agent 会自行判断如何推进并按需派发子 Agent…',
                     'aria-label': '给主 Agent 发送消息',
                   }),
                   h('div', {className: 'ma-composer-foot'},

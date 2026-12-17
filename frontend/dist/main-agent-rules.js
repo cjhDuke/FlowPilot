@@ -249,7 +249,7 @@ export function createMainAgentRules(React, glass, Choice) {
                 placeholder: '1–10',
               })))),
         h('div', {className: 'mar-editor-actions'},
-          h('span', null, '任务归属由“任务路由”决定；这里只描述能力、来源、权限和评分。'),
+          h('span', null, '子任务归属由“任务路由”决定；这里只描述能力、来源、权限和评分。'),
           h('div', null,
             h(Button, {type: 'button', size: 'sm', onClick: onCancel}, '取消'),
             h(Button, {type: 'submit', size: 'sm', variant: 'filled'}, '保存规则')))))
@@ -420,8 +420,8 @@ export function createMainAgentRules(React, glass, Choice) {
     return h('section', {className: 'mar-routes-panel'},
       h('div', {className: 'mar-section-head'},
         h('div', null,
-          h('h2', null, '任务路由表'),
-          h('p', null, '六类任务按权限、项目文件夹访问、来源和审美硬条件筛选，再按首选到备选顺序确定执行器。')),
+          h('h2', null, '子任务路由表'),
+          h('p', null, '主 Agent 派发子任务时，按六类子任务的权限、项目文件夹访问、来源和审美硬条件筛选，再按首选到备选顺序确定子 Agent。')),
         h('span', null, `${routes.length} 类任务`)),
       h('div', {className: 'mar-route-list'},
         ...routes.map(route => h(TaskRouteRow, {
@@ -1166,8 +1166,8 @@ export function createMainAgentRules(React, glass, Choice) {
           'aria-selected': tab === 'routes',
           onClick: () => setTab('routes'),
         },
-          h('strong', null, '任务路由'),
-          h('span', null, '六类任务的首选、备选与硬条件')),
+          h('strong', null, '子任务路由'),
+          h('span', null, '六类子任务的首选、备选与硬条件')),
         h('button', {
           type: 'button',
           role: 'tab',

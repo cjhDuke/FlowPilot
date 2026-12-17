@@ -428,8 +428,12 @@ def create_app(database):
     @app.post("/api/kanban/decompose", status_code=201)
     def decompose_requirement(body: kanban.DecomposeRequest, request: Request):
         session = model_session(request, body.connection)
+        with connect() as conn:
+            existing_keys = kanban.plan_keys_for_board(conn, body)
         try:
-            requirements = kanban.generate_decomposition(session, body)
+            requirements = kanban.generate_decomposition(
+                session, body, existing_keys=existing_keys,
+            )
         except kanban.DecompositionError as error:
             raise HTTPException(422, str(error)) from None
         except (httpx.HTTPError, providers.ProviderError) as error:
@@ -478,6 +482,11 @@ def create_app(database):
     def claim_requirement(item_id: str, body: kanban.ClaimRequest):
         with connect() as conn:
             card = kanban.require_claimable(conn, item_id)
+            pending = kanban.pending_dependencies(conn, card)
+            if pending:
+                raise HTTPException(
+                    409, f"需要先完成 {'、'.join(pending)} 才能领取这条需求。",
+                )
             board = kanban.get_board_settings(conn)
             repo_target = card.get("project_repo") or board["repo"]
             source = kanban.board_source(conn, repo_target)

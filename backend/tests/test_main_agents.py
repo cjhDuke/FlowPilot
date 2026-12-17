@@ -286,7 +286,6 @@ def test_api_main_agent_receives_requirement_workspace_and_executor_roles(tmp_pa
         f"{WORKBENCH}/main-agents/{agent['id']}/messages",
         json={
             "content": "独立审查当前实现，不要直接提交。",
-            "task_type": "independent_review",
         },
     )
     assert sent.status_code == 202, sent.text
@@ -304,15 +303,11 @@ def test_api_main_agent_receives_requirement_workspace_and_executor_roles(tmp_pa
         item for item in reversed(detail["messages"]) if item["role"] == "assistant"
     )
     assert assistant_message["content"].startswith("已收到需求包")
-    route_message = next(
-        item for item in detail["messages"]
-        if item["metadata"].get("event") == "route"
+    assert assistant_message["metadata"]["tools_enabled"] is True
+    assert not any(
+        item["metadata"].get("event") == "route"
+        for item in detail["messages"]
     )
-    route = route_message["metadata"]["route"]
-    assert route["task_type"] == "independent_review"
-    assert route["selected"]["name"] == "Codex CLI"
-    assert route["selection_source"] == "preferred"
-    assert route["delegate_enabled"] is False
 
     connection_arg, api_key, messages, max_tokens = captured[0]
     assert connection_arg.model == "deepseek-lite"
@@ -322,13 +317,16 @@ def test_api_main_agent_receives_requirement_workspace_and_executor_roles(tmp_pa
     assert "接通主 Agent" in system
     assert str(worktree) in system
     assert branch in system
-    assert "任务路由表" in system
-    assert "本次路由（系统按固定规则计算）" in system
+    assert "子任务路由表（主 Agent 派发子任务时使用）" in system
+    assert "自动派发方式" in system
+    assert "delegate_task" in system
+    assert "已派发子任务" in system
+    assert "主 Agent 工作记忆" in system
+    assert "本次路由" not in system
     assert "可选执行器能力" in system
-    assert "选用执行器：Codex CLI" in system
     assert "来源：DeepSeek" in system
     assert "来源：OpenAI" in system
-    assert "尚未启用 delegate_task" in system
+    assert "不能派发子 Agent" not in system
     assert "现有执行器" not in system
     assert "模型 API 推理" in system
     assert "CLI Harness" in system
@@ -343,6 +341,292 @@ def test_api_main_agent_receives_requirement_workspace_and_executor_roles(tmp_pa
         "role": "user",
         "content": "独立审查当前实现，不要直接提交。",
     }
+
+
+def wait_for_main_agent(client, agent_id, *, replies=1):
+    detail = None
+    for _ in range(200):
+        detail = client.get(f"{WORKBENCH}/main-agents/{agent_id}").json()
+        if detail["status"] == "error":
+            raise AssertionError(detail.get("last_error") or detail)
+        if detail["status"] == "waiting" and len(
+            [item for item in detail["messages"] if item["role"] == "assistant"]
+        ) >= replies:
+            return detail
+        sleep(0.05)
+    assert detail
+    return detail
+
+
+def test_main_agent_delegates_subtask_dynamically_and_injects_ledger(tmp_path, monkeypatch):
+    client, _ = service(tmp_path)
+    root, worktree, branch = repo_with_worktree(tmp_path)
+    requirement_id = insert_claimed_requirement(client, root, worktree, branch)
+    agent = client.post(f"{WORKBENCH}/main-agents/from-requirement/{requirement_id}").json()
+    main_profile = configure_api_executor(client, monkeypatch)
+    reviewer_profile = "reviewer-test"
+    settings = client.app.state.connect
+    with settings() as conn:
+        conn.execute(
+            "UPDATE model_settings SET profiles=? WHERE id=1",
+            (json.dumps({
+                "activeId": main_profile,
+                "profiles": [
+                    {
+                        "id": main_profile,
+                        "name": "DeepSeek Test",
+                        "protocol": "openai",
+                        "base_url": "https://api.deepseek.com",
+                        "model": "deepseek-test",
+                        "models": ["deepseek-test"],
+                        "custom": False,
+                    },
+                    {
+                        "id": reviewer_profile,
+                        "name": "Reviewer Test",
+                        "protocol": "openai",
+                        "base_url": "https://api.deepseek.com",
+                        "model": "reviewer-model",
+                        "models": ["reviewer-model"],
+                        "custom": False,
+                    },
+                ],
+            }, ensure_ascii=False),),
+        )
+        conn.commit()
+    monkeypatch.setattr(
+        key_store,
+        "list_keys",
+        lambda conn: {
+            main_profile: {"token": "fpkey_main", "protocol": "openai", "base_url": "https://api.deepseek.com"},
+            reviewer_profile: {"token": "fpkey_reviewer", "protocol": "openai", "base_url": "https://api.deepseek.com"},
+        },
+    )
+    for executor_id, source in ((main_profile, "DeepSeek"), (reviewer_profile, "OtherLab")):
+        saved = client.put(
+            f"{WORKBENCH}/main-agent-rules/api/{executor_id}",
+            json={
+                "enabled": True,
+                "source": source,
+                "billing": "api",
+                "intelligence": 8,
+                "responsibilities": ["需求规划"],
+                "main_mode": "readonly",
+            },
+        )
+        assert saved.status_code == 200, saved.text
+    route = client.put(
+        f"{WORKBENCH}/main-agent-routes/requirement_planning",
+        json={
+            "permission": "readonly",
+            "preferred": {"kind": "api", "executor_id": reviewer_profile},
+            "fallbacks": [],
+            "hard_conditions": {
+                "worktree_access": False,
+                "source_differs": False,
+                "min_aesthetic": None,
+            },
+            "expected_output": "方案与任务拆分",
+        },
+    )
+    assert route.status_code == 200, route.text
+    selected = client.put(
+        f"{WORKBENCH}/main-agents/{agent['id']}/executor",
+        json={"kind": "api", "executor_id": main_profile, "model": "deepseek-test"},
+    )
+    assert selected.status_code == 200, selected.text
+    monkeypatch.setattr(
+        main_agents,
+        "_resolve_api_executor",
+        lambda conn, row: (
+            providers.Connection(
+                protocol="openai",
+                base_url="https://api.deepseek.com",
+                model=(
+                    "reviewer-model"
+                    if row["executor_id"] == reviewer_profile
+                    else (row.get("model") or "deepseek-test")
+                ),
+            ),
+            f"key-{row['executor_id']}",
+        ),
+    )
+
+    main_calls = []
+    reviewer_calls = []
+
+    def complete(conn, api_key, messages, max_tokens, **options):
+        if conn.model == "reviewer-model":
+            reviewer_calls.append(messages)
+            return {
+                "choices": [{"message": {"content": "子 Agent 结论：方案拆成两步，先补测试。"}}],
+                "usage": {"total_tokens": 50},
+            }
+        main_calls.append({"messages": messages, "options": options})
+        if len(main_calls) == 1:
+            return {
+                "choices": [{"message": {
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_delegate_1",
+                        "type": "function",
+                        "function": {
+                            "name": "delegate_task",
+                            "arguments": json.dumps({
+                                "title": "拆解实施步骤",
+                                "task_type": "requirement_planning",
+                                "instruction": "根据父需求给出两步实施计划。",
+                                "scope": "只读",
+                            }, ensure_ascii=False),
+                        },
+                    }],
+                }}],
+                "usage": {"total_tokens": 10},
+            }
+        if len(main_calls) == 2:
+            return {
+                "choices": [{"message": {"content": "先给出初步计划，等待子 Agent。"}}],
+                "usage": {"total_tokens": 10},
+            }
+        return {
+            "choices": [{"message": {"content": "最终答复：已整合子 Agent 的结论。"}}],
+            "usage": {"total_tokens": 10},
+        }
+
+    monkeypatch.setattr(providers, "complete", complete)
+    sent = client.post(
+        f"{WORKBENCH}/main-agents/{agent['id']}/messages",
+        json={"content": "请推进这个需求。"},
+    )
+    assert sent.status_code == 202, sent.text
+    assert "route" not in sent.json()
+    detail = wait_for_main_agent(client, agent["id"])
+    assistant = [
+        item for item in detail["messages"] if item["role"] == "assistant"
+    ][-1]
+    assert assistant["content"] == "最终答复：已整合子 Agent 的结论。"
+    task = detail["context_packet"]["tasks"][0]
+    assert task["title"] == "拆解实施步骤"
+    assert task["task_type"] == "requirement_planning"
+    assert task["status"] == "done"
+    assert task["executor_id"] == reviewer_profile
+    assert task["executor_kind"] == "api"
+    assert "方案拆成两步" in task["result"]
+    assert assistant["metadata"]["delegated_task_ids"] == [task["id"]]
+    assert assistant["metadata"]["tool_rounds"] == 3
+    assert len(reviewer_calls) == 1
+    assert "自动派发方式" in main_calls[0]["messages"][0]["content"]
+    assert "任务路由只用于给主 Agent 派发的子任务选择执行器" in main_calls[0]["messages"][0]["content"]
+    assert "子任务拆分与整合约束" in main_calls[0]["messages"][0]["content"]
+    assert "可独立交付的功能切片" in main_calls[0]["messages"][0]["content"]
+    assert "同一个 Worktree" not in main_calls[0]["messages"][0]["content"]
+    tool_names = [tool["function"]["name"] for tool in main_calls[0]["options"]["tools"]]
+    assert set(tool_names) == {"delegate_task", "wait_tasks", "list_tasks", "update_context_notes"}
+    integrated = main_calls[2]["messages"]
+    assert any(
+        item["role"] == "user" and "FlowPilot 已汇总本次派发的子任务进展" in item["content"]
+        and "方案拆成两步" in item["content"]
+        for item in integrated
+    )
+
+
+def test_code_subtask_requires_explicit_feature_scope(tmp_path):
+    client, _ = service(tmp_path)
+    with client.app.state.connect() as conn:
+        result = main_agents._create_subtask(
+            conn,
+            {"id": "agent-1"},
+            "message-1",
+            {
+                "title": "实现一个功能",
+                "task_type": "implementation_general",
+                "instruction": "实现该功能。",
+            },
+        )
+    assert result["ok"] is False
+    assert "功能切片" in result["error"]
+    assert "scope" in result["error"]
+
+
+def test_main_agent_context_notes_are_injected_into_later_turns(tmp_path, monkeypatch):
+    client, _ = service(tmp_path)
+    root, worktree, branch = repo_with_worktree(tmp_path)
+    requirement_id = insert_claimed_requirement(client, root, worktree, branch)
+    agent = client.post(f"{WORKBENCH}/main-agents/from-requirement/{requirement_id}").json()
+    profile_id = configure_api_executor(client, monkeypatch)
+    saved = client.put(
+        f"{WORKBENCH}/main-agent-rules/api/{profile_id}",
+        json={"enabled": True, "source": "DeepSeek", "main_mode": "readonly"},
+    )
+    assert saved.status_code == 200, saved.text
+    selected = client.put(
+        f"{WORKBENCH}/main-agents/{agent['id']}/executor",
+        json={"kind": "api", "executor_id": profile_id, "model": "deepseek-test"},
+    )
+    assert selected.status_code == 200, selected.text
+    monkeypatch.setattr(
+        main_agents,
+        "_resolve_api_executor",
+        lambda conn, row: (
+            providers.Connection(
+                protocol="openai",
+                base_url="https://api.deepseek.com",
+                model=row.get("model") or "deepseek-test",
+            ),
+            "ephemeral-key",
+        ),
+    )
+    systems = []
+
+    def complete(conn, api_key, messages, max_tokens, **options):
+        systems.append(messages[0]["content"])
+        count = len(systems)
+        if count == 1:
+            return {
+                "choices": [{"message": {
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_notes_1",
+                        "type": "function",
+                        "function": {
+                            "name": "update_context_notes",
+                            "arguments": json.dumps(
+                                {"notes": "已确认采用方案A；下一步先补测试。"},
+                                ensure_ascii=False,
+                            ),
+                        },
+                    }],
+                }}],
+                "usage": {"total_tokens": 5},
+            }
+        if count == 2:
+            return {
+                "choices": [{"message": {"content": "已记录关键决策。"}}],
+                "usage": {"total_tokens": 5},
+            }
+        return {
+            "choices": [{"message": {"content": "继续按方案A推进。"}}],
+            "usage": {"total_tokens": 5},
+        }
+
+    monkeypatch.setattr(providers, "complete", complete)
+    first = client.post(
+        f"{WORKBENCH}/main-agents/{agent['id']}/messages",
+        json={"content": "我们决定采用方案A。"},
+    )
+    assert first.status_code == 202, first.text
+    detail = wait_for_main_agent(client, agent["id"])
+    assert detail["context_notes"] == "已确认采用方案A；下一步先补测试。"
+    assert detail["messages"][-1]["content"] == "已记录关键决策。"
+    second = client.post(
+        f"{WORKBENCH}/main-agents/{agent['id']}/messages",
+        json={"content": "继续。"},
+    )
+    assert second.status_code == 202, second.text
+    detail = wait_for_main_agent(client, agent["id"], replies=2)
+    assert detail["messages"][-1]["content"] == "继续按方案A推进。"
+    assert "已确认采用方案A；下一步先补测试。" in systems[-1]
+    assert "主 Agent 工作记忆" in systems[-1]
 
 
 def test_rulebook_is_opt_in_and_blocks_removing_a_selected_executor(tmp_path, monkeypatch):

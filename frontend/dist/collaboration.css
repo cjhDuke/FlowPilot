@@ -1,9 +1,10 @@
 /* Collaboration workspace: requirement board and Git topology, same Glisse language. */
 [data-page="5"] .fp-home{padding:0;height:100dvh;overflow:hidden}
 
+[data-page="5"] .fp-inset{height:100dvh;min-height:0;overflow:hidden}
 .collab-page{
-  display:flex;flex-direction:column;min-height:0;height:100%;
-  padding:20px clamp(16px,3vw,40px) 26px;
+  display:flex;flex-direction:column;min-height:0;height:100%;overflow:hidden;
+  box-sizing:border-box;padding:20px clamp(16px,3vw,40px) 26px;
 }
 .collab-head{
   display:flex;align-items:center;justify-content:space-between;gap:18px;
@@ -17,28 +18,38 @@
 
 /* Requirement board */
 .kanban-view{display:flex;flex-direction:column;gap:12px;min-height:0}
-.kanban-toolbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
-.kanban-summary{display:flex;align-items:baseline;gap:9px;min-width:0;margin-right:auto}
+.kanban-toolbar{
+  display:flex;flex-direction:column;gap:9px;padding:10px 12px;
+  border:1px solid #ffffffbd;border-radius:18px;background:#f7fbffb8;
+  box-shadow:0 5px 20px #35527d10;backdrop-filter:blur(14px);
+}
+.kanban-toolbar-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;min-width:0}
+.kanban-toolbar-row+.kanban-toolbar-row{padding-top:9px;border-top:1px solid rgba(104,132,171,.14)}
+.kanban-summary{display:flex;flex:1 1 280px;align-items:baseline;gap:9px;min-width:0}
 .kanban-summary strong{font-size:15px;font-weight:600;color:var(--navy);white-space:nowrap}
 .kanban-summary span{font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kanban-toolbar-context{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap;margin-left:auto}
+.kanban-toolbar-buttons{display:flex;align-items:center;gap:8px;flex:none;margin-left:auto}
 .kanban-repo-btn{max-width:260px}
 .kanban-source-badge{
   font-size:11px;font-weight:600;padding:3px 8px;border-radius:999px;
   background:#e8eef8;color:#48607f;white-space:nowrap
 }
 .kanban-source-badge.github{background:#e8f1ff;color:#1f5fbf}
-.kanban-search{width:min(300px,36vw);flex:none}
+.kanban-search{width:auto;min-width:220px;max-width:none;flex:1 1 280px}
 .kanban-error{margin:0;color:#a12421;font-size:13px;padding:2px 4px}
 .kanban-notice{
   margin:0;padding:8px 11px;border-radius:10px;background:#e8f5ec;color:#286344;
   font-size:12px;line-height:1.55;overflow-wrap:anywhere;
 }
 .kanban-board{
-  display:grid;grid-template-columns:repeat(5,minmax(200px,1fr));gap:13px;
-  flex:1;min-height:0;overflow:auto;padding:2px 2px 12px;
+  display:grid;grid-template-columns:repeat(4,minmax(230px,1fr));
+  grid-template-rows:minmax(0,1fr);gap:13px;
+  flex:1;min-height:0;overflow-x:auto;overflow-y:hidden;padding:2px 2px 12px;
 }
 .kanban-column{
-  display:flex;flex-direction:column;min-height:280px;min-width:0;
+  display:flex;flex-direction:column;height:100%;min-height:0;min-width:0;overflow:hidden;
+  box-sizing:border-box;
   border:1px solid #ffffffb5;border-radius:22px;padding:11px 10px 10px;
   background:#f4f9ffa3;box-shadow:0 5px 18px #35527d12;
   transition:border-color 180ms ease,background-color 180ms ease;
@@ -57,8 +68,11 @@
 }
 .kanban-dot{width:7px;height:7px;border-radius:50%;flex:none;background:#7f93ae}
 .kanban-dot.backlog{background:#8493a8}.kanban-dot.doing{background:#4176e6}
-.kanban-dot.review{background:#b07b45}.kanban-dot.ready{background:#8250df}.kanban-dot.done{background:#4f8f6b}
-.kanban-cards{display:flex;flex-direction:column;gap:8px;overflow-y:auto;min-height:0;padding:1px 2px 4px}
+.kanban-dot.ready{background:#8250df}.kanban-dot.done{background:#4f8f6b}
+.kanban-cards{
+  display:flex;flex:1;flex-direction:column;gap:8px;overflow-y:auto;min-height:0;
+  padding:1px 2px 4px;overscroll-behavior:contain;scrollbar-gutter:stable;
+}
 .kanban-card{
   position:relative;border:1px solid #ffffffd1;border-radius:17px;padding:11px 12px 9px;
   background:#fbfdfff0;box-shadow:0 3px 11px #37547e12;cursor:grab;
@@ -85,6 +99,57 @@
 .kanban-priority.low{background:#e9f3ec;color:#356b4a}
 .kanban-updated{font-size:11px;color:#6b7a92}
 .kanban-card-title{display:block;margin:8px 0 0;font-size:14px;line-height:1.55;font-weight:600;color:#182b49}
+.kanban-plan-meta{display:flex;align-items:center;flex-wrap:wrap;gap:5px;margin-top:6px}
+.kanban-plan-key{
+  border-radius:6px;padding:1px 7px;background:#1f55b5;color:#fff;
+  font-size:11px;font-weight:700;letter-spacing:.02em;
+}
+.kanban-plan-stage,.kanban-plan-parallel,.kanban-plan-deps{
+  border-radius:999px;padding:1px 7px;font-size:10px;line-height:1.6;
+}
+.kanban-plan-stage{background:#e8f0fe;color:#2f5ca8}
+.kanban-plan-parallel{background:#e5f5ec;color:#206341}
+.kanban-plan-deps{background:#fff1df;color:#88511a}
+.kanban-plan-progress{margin-top:12px;padding:10px;border:1px solid #d8e3f2;border-radius:12px;background:#f6f9fd}
+.kanban-plan-progress-head{margin-bottom:8px;font-size:12px;color:#3d5779}
+.kanban-plan-tracks{display:grid;gap:7px}
+.kanban-plan-track{display:flex;align-items:center;flex-wrap:wrap;gap:6px}
+.kanban-flow-light{
+  display:inline-flex;align-items:center;gap:6px;height:27px;padding:0 9px;
+  border:1px solid #d5e0ef;border-radius:999px;background:#fff;color:#243d5f;
+  font:inherit;font-size:11px;cursor:pointer;
+}
+.kanban-flow-light span{font-weight:700;line-height:1}
+.kanban-flow-light i{display:block;width:6px;height:6px;border-radius:999px;background:#b3bfce}
+.kanban-flow-light:hover{border-color:#93b5e7;background:#f5f9ff}
+.kanban-flow-light.active{border-color:#4b84e2;box-shadow:0 0 0 2px rgba(75,132,226,.15)}
+.kanban-flow-light.status-doing i{width:11px;background:#3383ee;box-shadow:0 0 8px rgba(51,131,238,.65)}
+.kanban-flow-light.status-ready i{width:15px;background:#8566d9;box-shadow:0 0 8px rgba(133,102,217,.6)}
+.kanban-flow-light.status-done i{width:20px;background:#1cac79;box-shadow:0 0 8px rgba(28,172,121,.6)}
+.kanban-progress-trigger{
+  flex:none;height:30px;padding:0 12px;border:1px solid #c8d8f0;border-radius:999px;
+  background:#eef5ff;color:#2c5da8;font:inherit;font-size:11px;font-weight:600;cursor:pointer;
+}
+.kanban-progress-trigger:hover{background:#e0edff;border-color:#9fbbe8}
+.kanban-progress-group{display:grid;gap:6px;padding:8px 0;border-bottom:1px solid #e2eaf5}
+.kanban-progress-group:last-child{border-bottom:0}
+.kanban-progress-dialog{--lg-modal-width:min(680px,94vw);--lg-glass:#f7fbfff2}
+.kanban-progress-dialog .lg-modal-card{
+  min-height:0;border-radius:22px;
+  box-shadow:0 20px 56px rgba(36,65,108,.22),inset 0 0 0 .5px rgba(118,146,184,.2);
+}
+.kanban-progress-dialog .lg-modal-body{padding:14px 24px 16px}
+.kanban-progress-dialog .lg-modal-footer{padding:0 24px 18px;justify-content:flex-end}
+.kanban-progress-dialog .lg-modal-footer .lg-button{min-width:88px}
+.kanban-progress-dialog .kanban-form{
+  display:flex;flex-direction:column;align-items:center;gap:12px;
+}
+.kanban-progress-dialog .kanban-progress-group{
+  display:flex;width:100%;justify-content:center;padding:0;border:0;
+}
+.kanban-progress-dialog .kanban-plan-tracks{justify-items:center;gap:8px}
+.kanban-progress-dialog .kanban-plan-track{justify-content:center;gap:8px}
+.kanban-progress-dialog .kanban-flow-light{height:32px;padding:0 12px;gap:8px;font-size:12px}
 .kanban-card-detail{
   margin:5px 0 0;font-size:12px;line-height:1.55;color:#4c5e79;
   display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;
@@ -109,6 +174,7 @@
 }
 .kanban-claim-btn:hover{background:#2458b8}
 .kanban-claim-btn:focus-visible{outline:2px solid #1f55b5;outline-offset:2px}
+.kanban-claim-btn:disabled{background:#c3cedd;color:#f7f9fc;cursor:not-allowed}
 .kanban-move{display:flex;gap:2px;flex:none}
 .kanban-move button{
   width:25px;height:25px;border:0;border-radius:9px;display:grid;place-items:center;
@@ -328,7 +394,6 @@
 .git-note-dialog{--lg-modal-width:440px}
 
 @media(max-width:1150px){
-  .kanban-board{grid-template-columns:repeat(2,minmax(230px,1fr));grid-auto-rows:minmax(270px,1fr)}
   .git-workbench{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(300px,48%) minmax(260px,1fr)}
   .git-topo-stats{grid-template-columns:repeat(3,minmax(0,1fr))}
 }
@@ -340,13 +405,13 @@
 }
 @media(max-width:740px){
   [data-page="5"] .fp-home{height:calc(100dvh - 76px)}
+  [data-page="5"] .fp-inset{height:calc(100dvh - 76px)}
   .fp-shell .mobile-nav [role=tablist]{--lg-tab-width:clamp(42px,12.2vw,62px)}
   .collab-page{padding:11px 10px 18px}
   .collab-head{padding-bottom:9px;gap:9px}
   .collab-title{min-width:0;flex:1}
   .collab-title p{display:none}
   .collab-switch{--lg-control-font:12px}
-  .kanban-board{grid-template-columns:minmax(240px,1fr);grid-auto-rows:minmax(250px,1fr)}
   .kanban-summary span{display:none}
   .kanban-toolbar{gap:7px}
   .git-workbench{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(260px,46%) minmax(230px,1fr)}
@@ -377,8 +442,8 @@
 }
 
 /* Git canvas shares the workbench sky and Glisse controls. */
-.collab-head{position:relative;justify-content:center}
-.collab-title{position:absolute;left:0;min-width:0}
+.collab-head{position:relative;justify-content:space-between}
+.collab-title{position:static;min-width:0}
 .collab-title h1{margin:0;font-size:17px;font-weight:600}
 .collab-page:has(.git-view){padding:16px 20px 0;overflow:auto}
 .git-view{min-height:450px;gap:8px}
@@ -1141,6 +1206,13 @@
 .gt-pr-trigger{font-weight:600}
 .gt-pr-trigger.on{background:#e7f0ff!important;color:#285cae!important;border-color:#b6cff7!important}
 .gt-pr-trigger.setup{background:#fff8e9!important;color:#85601d!important;border-color:#ead6a8!important}
+
+.gh-account-chip{font-weight:600}
+.gh-account-chip.on{background:#eef6ff!important;color:#245aa5!important;border-color:#c2d7f4!important}
+.gh-account-chip-content{display:inline-flex;align-items:center;gap:6px;min-width:0}
+.gh-account-chip-content img{width:18px;height:18px;border-radius:50%;object-fit:cover;flex:none}
+.gh-account-dot{width:7px;height:7px;border-radius:50%;background:#9aa7b5;flex:none}
+.gh-account-chip.on .gh-account-dot{background:#1c9b6d}
 .gt-card-prs{display:flex;flex-wrap:wrap;gap:5px}
 .gt-card .gt-pr-badge{
   display:inline-flex;align-items:center;gap:4px;border:1px solid #c8dbf6;border-radius:999px;
