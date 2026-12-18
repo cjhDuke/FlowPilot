@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 from datetime import datetime, timezone
 from typing import Annotated, Literal
 from uuid import uuid4
@@ -20,6 +21,7 @@ Status = Literal["backlog", "doing", "ready", "done"]
 Priority = Literal["high", "medium", "low"]
 Tag = Annotated[str, Field(min_length=1, max_length=30)]
 MAX_DECOMPOSITION_ITEMS = 50
+_GITHUB_SYNC_LOCK = threading.Lock()
 
 
 class CardCreate(BaseModel):
@@ -989,7 +991,7 @@ def create_card_record(connect, body):
         return _row(conn.execute("SELECT * FROM requirement WHERE id=?", (item_id,)).fetchone())
 
 
-def _save_github_cards(conn, repo, cards):
+def save_github_cards(conn, repo, cards):
     imported = 0
     updated = 0
     unchanged = 0
@@ -1031,6 +1033,41 @@ def _save_github_cards(conn, repo, cards):
     for status in renumber:
         _renumber(conn, status)
     return {"imported": imported, "updated": updated, "unchanged": unchanged, "total": len(cards)}
+
+
+def sync_github_board(connect, repo="", *, require_github=True):
+    """Pull GitHub Issues into the local board cache for one repository.
+
+    The background auto-sync worker passes require_github=False so that a
+    local-only board is skipped quietly instead of raising a request error.
+    """
+    with connect() as conn:
+        board = get_board_settings(conn)
+        target = (repo or "").strip() or board["repo"].strip()
+        if not target:
+            if require_github:
+                raise HTTPException(409, "请先为需求看板设置项目仓库。")
+            return None
+        if board_source(conn, target) != "github":
+            if require_github:
+                raise HTTPException(409, "当前需求池不是 GitHub 模式，请先切换需求来源。")
+            return None
+        remote = board_github_remote(conn, target)
+    with _GITHUB_SYNC_LOCK:
+        try:
+            with connect() as conn:
+                result = github_issues.pull_issues(conn, target, remote=remote)
+                set_github_repo(conn, target, result["repository"].get("full_name"))
+                summary = save_github_cards(conn, target, result["issues"])
+        except (github_pr.GitHubError, git_tree.GitError) as error:
+            _raise_github(error)
+    info = result["repository"]
+    return {
+        "repository": info["full_name"],
+        "github_url": info["html_url"],
+        **summary,
+        "synced": _now(),
+    }
 
 
 def register(app, connect):
@@ -1175,27 +1212,6 @@ def register(app, connect):
 
     @router.post("/github/sync")
     def sync_github_issues(body: SyncRequest | None = None):
-        with connect() as conn:
-            board = get_board_settings(conn)
-            repo = (body.repo.strip() if body else "") or board["repo"]
-            if not repo:
-                raise HTTPException(409, "请先为需求看板设置项目仓库。")
-            if board_source(conn, repo) != "github":
-                raise HTTPException(409, "当前需求池不是 GitHub 模式，请先切换需求来源。")
-            remote = board_github_remote(conn, repo)
-        try:
-            with connect() as conn:
-                result = github_issues.pull_issues(conn, repo, remote=remote)
-                set_github_repo(conn, repo, result["repository"].get("full_name"))
-                summary = _save_github_cards(conn, repo, result["issues"])
-        except (github_pr.GitHubError, git_tree.GitError) as error:
-            _raise_github(error)
-        info = result["repository"]
-        return {
-            "repository": info["full_name"],
-            "github_url": info["html_url"],
-            **summary,
-            "synced": _now(),
-        }
+        return sync_github_board(connect, body.repo.strip() if body else "")
 
     app.include_router(router)

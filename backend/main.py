@@ -4,7 +4,7 @@ import re
 import sqlite3
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from contextlib import closing, contextmanager
+from contextlib import asynccontextmanager, closing, contextmanager
 from graphlib import TopologicalSorter
 from pathlib import Path
 from time import perf_counter, time
@@ -28,6 +28,7 @@ import workbench
 import git_tree
 import git_agent
 import github_issues
+import github_issue_sync
 import github_pr
 import kanban
 import main_agents
@@ -284,7 +285,7 @@ def execute_steps(conn, run_id, order, parents, read_file, api_key, memory=None)
     return "SUCCESS" if len(outputs) == len(order) else "FAILED"
 
 
-def create_app(database):
+def create_app(database, *, start_auto_sync=False):
     database = Path(database)
     database.parent.mkdir(parents=True, exist_ok=True)
 
@@ -318,12 +319,46 @@ def create_app(database):
                     conn.execute("UPDATE step SET status='INTERRUPTED',error='执行进程已退出' WHERE run=? AND status='RUNNING'", (run_id,))
                     conn.execute("UPDATE step SET status='SKIPPED',error='运行已中断' WHERE run=? AND status='PENDING'", (run_id,))
                     conn.execute("UPDATE run SET status='INTERRUPTED' WHERE id=?", (run_id,))
-    app = FastAPI(title="FlowPilot", version="0.4")
+    auto_sync = None
+    if start_auto_sync:
+        auto_sync = github_issue_sync.GithubIssueAutoSync(
+            connect,
+            interval=github_issue_sync.interval_seconds(
+                os.environ.get(
+                    "FLOWPILOT_GITHUB_SYNC_INTERVAL",
+                    github_issue_sync.DEFAULT_INTERVAL_SECONDS,
+                )
+            ),
+        )
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        if auto_sync is not None:
+            auto_sync.start()
+        try:
+            yield
+        finally:
+            if auto_sync is not None:
+                auto_sync.stop()
+
+    app = FastAPI(title="FlowPilot", version="0.4", lifespan=lifespan)
     app.state.connect = connect
     app.state.run_workers = ThreadPoolExecutor(max_workers=MAX_WORKERS)
+    app.state.github_auto_sync = auto_sync
     conversations.register(app, connect)
     memory.register(app, connect)
     kanban.register(app, connect)
+
+    @app.get("/api/kanban/github/auto-sync")
+    def github_auto_sync_status(request: Request):
+        sync = getattr(request.app.state, "github_auto_sync", None)
+        if sync is None:
+            return {
+                "enabled": False, "interval_seconds": None,
+                "last_attempt": "", "last_success": "", "last_error": "", "last_result": None,
+            }
+        return sync.snapshot()
+
     git_tree.register(app, connect)
     github_pr.register(app, connect)
     if os.environ.get("FLOWPILOT_WORKBENCH", "1") != "0":
@@ -511,8 +546,20 @@ def create_app(database):
             try:
                 with connect() as conn:
                     login = github_issues.current_login(conn)
+                    latest = github_issues.pull_issue(conn, repo, card, remote=remote)
+                    kanban.save_github_cards(conn, repo, [latest])
+            except github_pr.GitHubError as error:
+                raise HTTPException(error.status_code, str(error)) from None
+            except git_tree.GitError as error:
+                raise HTTPException(422, str(error)) from None
+            if latest.get("status") != "backlog" or latest.get("assignee"):
+                owner = str(latest.get("assignee") or "").strip()
+                message = f"这条 GitHub 需求已被 @{owner} 领取。" if owner else "这条 GitHub 需求已被处理。"
+                raise HTTPException(409, message)
+            try:
+                with connect() as conn:
                     claimed = github_issues.update_issue(
-                        conn, repo, {**card, "status": "doing", "assignee": login}, remote=remote,
+                        conn, repo, {**card, **latest, "status": "doing", "assignee": login}, remote=remote,
                     )
             except github_pr.GitHubError as error:
                 raise HTTPException(error.status_code, str(error)) from None
@@ -877,4 +924,10 @@ def create_app(database):
 
 
 def app_factory():
-    return create_app(os.environ.get("FLOWPILOT_DB", ROOT / "data" / "flowpilot.sqlite3"))
+    enabled = os.environ.get("FLOWPILOT_GITHUB_AUTO_SYNC", "1").strip().lower() not in {
+        "0", "false", "off", "no",
+    }
+    return create_app(
+        os.environ.get("FLOWPILOT_DB", ROOT / "data" / "flowpilot.sqlite3"),
+        start_auto_sync=enabled,
+    )

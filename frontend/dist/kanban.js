@@ -253,6 +253,7 @@ export function createKanban(React, glass, request, Choice) {
     const [repoBusy, setRepoBusy] = useState(false)
     const [repoError, setRepoError] = useState('')
     const [syncBusy, setSyncBusy] = useState(false)
+    const [autoSync, setAutoSync] = useState(null)
     const [claiming, setClaiming] = useState(null)
     const [claimForm, setClaimForm] = useState({path: '', branch: ''})
     const [claimBusy, setClaimBusy] = useState(false)
@@ -320,6 +321,20 @@ export function createKanban(React, glass, request, Choice) {
       })
       return () => { live = false }
     }, [boardRepo])
+
+    useEffect(() => {
+      if (boardSource !== 'github' || !boardRepo) {
+        setAutoSync(null)
+        return undefined
+      }
+      let live = true
+      request('/kanban/github/auto-sync').then(status => {
+        if (live) setAutoSync(status)
+      }).catch(() => {
+        if (live) setAutoSync(null)
+      })
+      return () => { live = false }
+    }, [boardSource, boardRepo])
 
     useEffect(() => {
       let live = true
@@ -747,8 +762,15 @@ export function createKanban(React, glass, request, Choice) {
                   ? `GitHub · ${githubTarget.full_name} · ${githubRemote}`
                   : 'GitHub Issues')
                 : '本机'),
+            boardRepo && boardSource === 'github' && autoSync?.enabled && h('span', {
+              className: 'kanban-source-badge auto',
+              title: `每 ${Math.round(autoSync.interval_seconds)} 秒自动从 GitHub Issues 拉取最新需求`
+                + (autoSync.last_error ? `；上次同步失败：${autoSync.last_error}` : ''),
+            }, `自动同步 · 每 ${Math.round(autoSync.interval_seconds)} 秒`),
             boardRepo && boardSource === 'github' && btn(syncBusy ? '同步中…' : '同步 GitHub', () => syncGithub(), {
-              disabled: syncBusy, title: '从 GitHub Issues 拉取最新需求'}))),
+              disabled: syncBusy, title: autoSync?.enabled
+                ? '也可点击立即从 GitHub Issues 拉取最新需求'
+                : '从 GitHub Issues 拉取最新需求'}))),
         h('div', {className: 'kanban-toolbar-row kanban-toolbar-actions'},
           h(SearchField, {className: 'kanban-search', value: query, onValueChange: setQuery,
             placeholder: '搜索需求、负责人或标签…', 'aria-label': '搜索需求'}),
