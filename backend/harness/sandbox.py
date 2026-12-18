@@ -291,7 +291,9 @@ class WorkspaceSandbox:
             results = []
             q_lower = query.lower()
 
-            for current_root, dirs, files in os.walk(str(root)):
+            single_file = root.is_file()
+            entries = [(root.parent, [], [root.name])] if single_file else os.walk(str(root))
+            for current_root, dirs, files in entries:
                 dirs[:] = [d for d in dirs if d not in ignored_dirs]
                 current_p = Path(current_root)
 
@@ -306,7 +308,7 @@ class WorkspaceSandbox:
                         with open(fp, "r", encoding="utf-8", errors="strict") as file_obj:
                             for idx, line in enumerate(file_obj, 1):
                                 if q_lower in line.lower():
-                                    rel = fp.relative_to(root).as_posix()
+                                    rel = fp.relative_to(self.worktree_path if single_file else root).as_posix()
                                     results.append({"file": rel, "line": idx, "text": line.strip()})
                                     if len(results) >= max_results:
                                         return {"ok": True, "results": results}
@@ -495,7 +497,7 @@ class WorkspaceSandbox:
                 "type": "function",
                 "function": {
                     "name": "search_code",
-                    "description": "在代码文本中安全搜索关键字",
+                    "description": "按关键字搜索代码，path 可以是工作区内的单个文件或目录",
                     "parameters": {
                         "type": "object",
                         "properties": {

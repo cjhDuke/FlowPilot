@@ -463,6 +463,8 @@ def test_main_agent_delegates_subtask_dynamically_and_injects_ledger(tmp_path, m
     def complete(conn, api_key, messages, max_tokens, **options):
         if conn.model == "reviewer-model":
             reviewer_calls.append(messages)
+            assert all(t["function"]["name"] != "run_command" for t in options["tools"])
+            assert "最多调用 3 次工具" in messages[-1]["content"]
             return {
                 "choices": [{"message": {"content": "子 Agent 结论：方案拆成两步，先补测试。"}}],
                 "usage": {"total_tokens": 50},
@@ -501,7 +503,7 @@ def test_main_agent_delegates_subtask_dynamically_and_injects_ledger(tmp_path, m
     monkeypatch.setattr(providers, "complete", complete)
     sent = client.post(
         f"{WORKBENCH}/main-agents/{agent['id']}/messages",
-        json={"content": "请推进这个需求。"},
+        json={"content": "请推进这个需求。每个子 Agent 最多调用 3 次工具，不运行命令。"},
     )
     assert sent.status_code == 202, sent.text
     assert "route" not in sent.json()
@@ -511,6 +513,21 @@ def test_main_agent_delegates_subtask_dynamically_and_injects_ledger(tmp_path, m
     ][-1]
     assert assistant["content"] == "最终答复：已整合子 Agent 的结论。"
     task = detail["context_packet"]["tasks"][0]
+    path = f"{WORKBENCH}/main-agents/{agent['id']}/tasks/{task['id']}"
+    with client.app.state.connect() as conn:
+        conn.executemany(
+            "INSERT INTO wb_main_agent_event(id,agent_id,task_id,kind,created) VALUES(?,?,?,?,?)",
+            [(f"step-{i}", agent["id"], task["id"], "progress", task["created"]) for i in range(101)]
+            + [("other-step", agent["id"], "other", "progress", task["created"])],
+        )
+        conn.commit()
+    first = client.get(path).json()
+    assert first["more"] and len(first["events"]) == 100
+    page = client.get(path, params={"after_rowid": first["events"][-1]["rowid"]}).json()
+    assert page["events"][-1]["id"] == "step-100"
+    assert all(e["task_id"] == task["id"] for e in first["events"] + page["events"])
+    assert page["task"]["result"] == task["result"]
+    assert client.get(path.replace(agent["id"], "wrong-agent")).status_code == 404
     assert task["title"] == "拆解实施步骤"
     assert task["task_type"] == "requirement_planning"
     assert task["status"] == "done"

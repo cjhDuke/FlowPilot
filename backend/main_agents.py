@@ -1940,9 +1940,18 @@ def _record_harness_event(connect, event: dict) -> None:
         pass
 
 
-def _agent_events(conn, agent_id: str, *, after_rowid: int = 0, limit: int = 120) -> list[dict]:
+def _agent_events(conn, agent_id: str, *, after_rowid: int = 0, limit: int = 120, task_id: str = "") -> list[dict]:
     limit = max(1, min(500, int(limit or 120)))
-    if after_rowid > 0:
+    if task_id:
+        rows = conn.execute(
+            """
+            SELECT rowid, * FROM wb_main_agent_event
+            WHERE agent_id=? AND task_id=? AND rowid>?
+            ORDER BY rowid ASC LIMIT ?
+            """,
+            (agent_id, task_id, after_rowid, limit),
+        ).fetchall()
+    elif after_rowid > 0:
         rows = conn.execute(
             """
             SELECT rowid, * FROM wb_main_agent_event
@@ -2339,6 +2348,23 @@ def _record_subtask_status(conn, agent_id: str, task: dict, status: str) -> str:
     )
 
 
+def _subtask_limits(*instructions: str) -> tuple[int | None, bool]:
+    # 只从本轮请求和任务指令提取明确限制，不从历史消息或工具输出推断。
+    caps = []
+    allow_commands = True
+    for text in instructions:
+        if re.search(r"(?:不(?:要|得|允许)?|禁止|严禁|勿)\s*(?:运行|执行|调用|使用)?\s*(?:任何|终端|shell|Shell|系统|外部)*\s*(?:命令|run_command)", text):
+            allow_commands = False
+        for match in re.finditer(
+            r"(?:最多|不超过|上限(?:为|是)?|仅限|限)\s*(?:调用工具|使用工具|调用|使用|执行)?\s*"
+            r"(?:\d+\s*[-~～至到]\s*)?(\d{1,6})\s*次\s*(?:工具|调用|搜索|读取|检索|查询)", text,
+        ):
+            caps.append(int(match[1]))
+        for match in re.finditer(r"工具(?:调用)?(?:次数)?\s*(?:最多|不超过|上限为?|限)\s*(\d{1,6})\s*次", text):
+            caps.append(int(match[1]))
+    return min(caps, default=None), allow_commands
+
+
 def _run_subtask(connect, agent_id: str, task_id: str) -> None:
     with _TASK_GATE:
         with connect() as conn:
@@ -2379,6 +2405,17 @@ def _run_subtask(connect, agent_id: str, task_id: str) -> None:
                 status, result, error = "failed", "", ""
                 task_meta: dict = {}
                 try:
+                    source = conn.execute(
+                        "SELECT content FROM wb_main_agent_message WHERE agent_id=? AND id=? AND role='user'",
+                        (agent_id, task["turn_message_id"]),
+                    ).fetchone()
+                    cap, allow_commands = _subtask_limits(source[0] if source else "", task["instruction"], task["scope"])
+                    if task["executor_kind"] != "api" and (cap is not None or not allow_commands):
+                        raise ValueError("外部 CLI 无法强制执行本次工具限制，请选择 API 执行器。")
+                    if cap is not None:
+                        prompt += f"\n本子任务最多调用 {cap} 次工具，批量调用逐项计数。"
+                    if not allow_commands:
+                        prompt += "\n本子任务禁止运行命令。"
                     if task["executor_kind"] == "api":
                         with connect() as api_conn:
                             connection, api_key = _resolve_api_executor(
@@ -2404,6 +2441,8 @@ def _run_subtask(connect, agent_id: str, task_id: str) -> None:
                             ],
                             sandbox=sandbox,
                             extra_tools=None,
+                            max_tool_calls=cap,
+                            allow_commands=allow_commands,
                             max_rounds=20,
                             max_tokens=4096,
                         )
@@ -3936,6 +3975,17 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
             if not row:
                 raise HTTPException(404, "主 Agent 会话不存在")
             return {"items": _agent_events(conn, agent_id, after_rowid=after_rowid, limit=limit)}
+
+    @router.get("/main-agents/{agent_id}/tasks/{task_id}")
+    def get_subtask_progress(agent_id: str, task_id: str, after_rowid: int = 0):
+        with connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM wb_main_agent_task WHERE agent_id=? AND id=?", (agent_id, task_id),
+            ).fetchone()
+            if not row:
+                raise HTTPException(404, "该会话中没有此子任务")
+            events = _agent_events(conn, agent_id, task_id=task_id, after_rowid=after_rowid, limit=101)
+            return {"task": _public_task(row), "events": events[:100], "more": len(events) > 100}
 
     @router.post("/main-agents/{agent_id}/archive")
     def archive_main_agent(agent_id: str):
