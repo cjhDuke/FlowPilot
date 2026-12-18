@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS wb_main_agent(
     executor_id TEXT NOT NULL DEFAULT '',
     executor_name TEXT NOT NULL DEFAULT '',
     model TEXT NOT NULL DEFAULT '',
+    reasoning_effort TEXT NOT NULL DEFAULT '',
     execution_mode TEXT NOT NULL DEFAULT 'code',
     status TEXT NOT NULL DEFAULT 'needs_selection',
     context_json TEXT NOT NULL,
@@ -78,6 +79,10 @@ CREATE INDEX IF NOT EXISTS idx_wb_main_agent_message_agent
 CREATE TABLE IF NOT EXISTS wb_main_agent_rule(
     kind TEXT NOT NULL,
     executor_id TEXT NOT NULL,
+    display_name TEXT NOT NULL DEFAULT '',
+    base_executor_id TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    reasoning_effort TEXT NOT NULL DEFAULT '',
     enabled INTEGER NOT NULL DEFAULT 1,
     source TEXT NOT NULL DEFAULT '',
     billing TEXT NOT NULL DEFAULT '',
@@ -123,6 +128,7 @@ CREATE TABLE IF NOT EXISTS wb_main_agent_task(
     executor_id TEXT NOT NULL,
     executor_name TEXT NOT NULL DEFAULT '',
     model TEXT NOT NULL DEFAULT '',
+    reasoning_effort TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'queued',
     result TEXT NOT NULL DEFAULT '',
     error TEXT NOT NULL DEFAULT '',
@@ -542,7 +548,9 @@ class ExecutorChoice(BaseModel):
 
     kind: str = Field(pattern="^(api|cli)$")
     executor_id: str = Field(min_length=1, max_length=160)
-    model: str = Field(default="", max_length=200)
+    model: str | None = Field(default=None, max_length=200)
+    reasoning_effort: str | None = Field(default=None, max_length=40)
+    override_defaults: bool = False
 
 
 class TaskExecutorRef(BaseModel):
@@ -603,6 +611,27 @@ class ExecutorRuleUpdate(BaseModel):
     intelligence: int | None = Field(default=None, ge=1, le=10)
     responsibilities: list[str] = Field(default_factory=list, max_length=8)
     main_mode: str = Field(default="code", pattern="^(readonly|code)$")
+    display_name: str = Field(default="", max_length=120)
+    model: str = Field(default="", max_length=200)
+    reasoning_effort: str = Field(default="", max_length=40)
+
+
+class CliPresetCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    base_executor_id: str = Field(min_length=1, max_length=120)
+    display_name: str = Field(min_length=1, max_length=120)
+    model: str = Field(default="", max_length=200)
+    reasoning_effort: str = Field(default="", max_length=40)
+    source: str = Field(default="", max_length=60)
+    billing: str = Field(default="unknown", max_length=30)
+    strengths: str = Field(default="", max_length=500)
+    limitations: str = Field(default="", max_length=500)
+    aesthetic: int | None = Field(default=None, ge=1, le=10)
+    cost: int | None = Field(default=None, ge=1, le=10)
+    intelligence: int | None = Field(default=None, ge=1, le=10)
+    responsibilities: list[str] = Field(default_factory=list, max_length=8)
+    main_mode: str = Field(default="code", pattern="^(readonly|code)$")
+    enabled: bool = True
 
 
 def now() -> str:
@@ -624,6 +653,8 @@ def init_tables(conn) -> None:
         conn.execute(
             "ALTER TABLE wb_main_agent ADD COLUMN archived_at TEXT NOT NULL DEFAULT ''"
         )
+    if "reasoning_effort" not in columns:
+        conn.execute("ALTER TABLE wb_main_agent ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT ''")
     runtime_columns = {
         "harness_type": "TEXT NOT NULL DEFAULT ''",
         "external_session_id": "TEXT NOT NULL DEFAULT ''",
@@ -642,6 +673,12 @@ def init_tables(conn) -> None:
         conn.execute(
             "ALTER TABLE wb_main_agent_rule ADD COLUMN source TEXT NOT NULL DEFAULT ''"
         )
+    for name, definition in {"display_name":"TEXT NOT NULL DEFAULT ''", "base_executor_id":"TEXT NOT NULL DEFAULT ''", "model":"TEXT NOT NULL DEFAULT ''", "reasoning_effort":"TEXT NOT NULL DEFAULT ''"}.items():
+        if name not in rule_columns:
+            conn.execute(f"ALTER TABLE wb_main_agent_rule ADD COLUMN {name} {definition}")
+    task_columns = {row["name"] for row in conn.execute("PRAGMA table_info(wb_main_agent_task)").fetchall()}
+    if "reasoning_effort" not in task_columns:
+        conn.execute("ALTER TABLE wb_main_agent_task ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT ''")
     conn.execute(
         "INSERT OR IGNORE INTO wb_main_agent_settings(id,delegation_rules,updated) VALUES(1,?,?)",
         (DEFAULT_DELEGATION_RULES, now()),
@@ -671,11 +708,21 @@ def _redact(text: str) -> str:
     return value[:1000]
 
 
-def _harness_type_for(kind: str, executor_id: str) -> str:
+def _base_cli_id(executor_id: str, rule: dict | None = None) -> str:
+    base = str((rule or {}).get("base_executor_id") or "").strip()
+    return base or (executor_id.split("@", 1)[0] if "@" in executor_id else executor_id)
+
+
+def _resolve_cli_base_id(conn, executor_id: str) -> str:
+    row = conn.execute("SELECT base_executor_id FROM wb_main_agent_rule WHERE kind='cli' AND executor_id=?", (executor_id,)).fetchone()
+    return _base_cli_id(executor_id, dict(row) if row else None)
+
+
+def _harness_type_for(kind: str, executor_id: str, base_executor_id: str = "") -> str:
     if kind == "api":
         return HARNESS_API
     if kind == "cli":
-        if executor_id == CODEX_EXECUTOR_ID:
+        if (base_executor_id or _base_cli_id(executor_id)) == CODEX_EXECUTOR_ID:
             return HARNESS_CODEX
         return HARNESS_CLI_ONESHOT
     return ""
@@ -1029,91 +1076,55 @@ def _api_executors(conn, rules: dict | None = None) -> list[dict]:
     return results
 
 
+def _build_cli_executor_item(agent: dict, rule: dict | None, *, executor_id: str, is_preset: bool) -> dict:
+    base_id = str(agent.get("id") or "")
+    profile = agent.get("profile") or {}
+    selected_model = str((rule or {}).get("model") or "").strip()
+    if not is_preset and not selected_model:
+        selected_model = str(profile.get("model_override") or "").strip()
+    reasoning_effort = str((rule or {}).get("reasoning_effort") or "").strip()
+    if not is_preset and not reasoning_effort:
+        reasoning_effort = str(profile.get("reasoning_effort") or "").strip()
+    recommended_models = [str(m).strip() for m in (agent.get("models") or []) if str(m).strip()]
+    models = list(recommended_models)
+    if selected_model and selected_model not in models:
+        models.insert(0, selected_model)
+    display_name = str((rule or {}).get("display_name") or "").strip()
+    name = display_name or str(agent.get("name") or base_id)
+    source = str((rule or {}).get("source") or "").strip() or _infer_executor_source(name, selected_model, agent.get("name"), agent.get("description"), base_id, agent.get("binary"))
+    binary_name = str(agent.get("binary") or base_id)
+    agent_def = {"id": base_id, "exec_args": agent.get("args_template"), "readonly_args": agent.get("readonly_args") or agent.get("args_template"), "reasoning_mode": agent.get("reasoning_mode") or ""}
+    invocation = {}
+    for mode, key in (("readonly", "readonly"), ("code", "write")):
+        rendered = cli_agents.build_cli_args(agent_def, "<任务说明>", "<Worktree>", mode=mode, model=selected_model, reasoning_effort=reasoning_effort)
+        invocation[key] = _format_invocation(binary_name, rendered)
+    rule_fields = _rule_fields(rule, default_billing="unknown", default_mode="code", default_source=source)
+    enabled = rule_fields["enabled"] and bool(profile.get("enabled", True))
+    default_roles = [ROLE_LABELS.get(str(role), str(role)) for role in profile.get("preferred_roles") or [] if str(role).strip()]
+    if not default_roles:
+        strengths = profile.get("strengths") or {}
+        ordered = sorted(strengths, key=lambda key: int(strengths.get(key) or 0), reverse=True)
+        default_roles = [ROLE_LABELS.get(str(role), str(role)) for role in ordered[:3]]
+    roles = (rule or {}).get("responsibilities") or default_roles
+    roster_enabled = bool(profile.get("enabled", True))
+    return {"kind":"cli", "id":executor_id, "name":name, "description":str(agent.get("description") or ""), "version":str(agent.get("version") or ""), "base_executor_id":base_id, "base_name":str(agent.get("name") or base_id), "is_preset":is_preset, "display_name":display_name, "models":models, "recommended_models":recommended_models, "selected_model":selected_model, "reasoning_effort":reasoning_effort, "reasoning_efforts":list(agent.get("reasoning_efforts") or []), "supports_reasoning_effort":bool(agent.get("supports_reasoning_effort")), "available":bool(agent.get("installed")) and enabled and roster_enabled, "reason":"已在主 Agent 规则页停用" if not rule_fields["enabled"] else "已在团队配置中禁用" if not roster_enabled else "未安装该 CLI" if not agent.get("installed") else "", "responsibilities":roles, "worktree_access":True, "can_delegate":harness.cli_supports_mcp(base_id), "workspace_access":{"ready":True,"mode":"cli_native","tool_id":"project_workspace","label":"CLI 原生 Harness（已统一适配）","reason":""}, "route_permissions":["readonly"] if rule_fields["main_mode"] == "readonly" else ["readonly","code"], "strengths":profile.get("strengths") or {}, "notes":str(profile.get("notes") or ""), "capabilities":["在绑定 Worktree 中读取项目文件","按 Harness 权限修改代码并运行命令","返回本次执行结果"] + (["通过结构化会话调用 FlowPilot 协作工具"] if base_id == CODEX_EXECUTOR_ID else []), "custom":bool(agent.get("custom")), "invocation":invocation, **rule_fields}
+
+
 def _cli_executors(conn, rules: dict | None = None) -> list[dict]:
     rules = _rule_map(conn) if rules is None else rules
-    results = []
+    results, base_agents = [], {}
     for agent in cli_agents.list_agents(conn, probe_versions=False):
-        if agent.get("id") in {"offline", "aliyun"}:
+        base_id = str(agent.get("id") or "")
+        if base_id in {"offline", "aliyun"}:
             continue
-        profile = agent.get("profile") or {}
-        roster_enabled = bool(profile.get("enabled", True))
-        installed = bool(agent.get("installed"))
-        default_roles = [
-            ROLE_LABELS.get(str(role), str(role))
-            for role in profile.get("preferred_roles") or []
-            if str(role).strip()
-        ]
-        if not default_roles:
-            strengths = profile.get("strengths") or {}
-            ordered = sorted(strengths, key=lambda key: int(strengths.get(key) or 0), reverse=True)
-            default_roles = [ROLE_LABELS.get(str(role), str(role)) for role in ordered[:3]]
-        rule = rules.get(("cli", str(agent.get("id") or "")))
-        source = _infer_executor_source(
-            agent.get("name"), agent.get("description"), agent.get("id"), agent.get("binary"),
-        )
-        rule_fields = _rule_fields(
-            rule,
-            default_billing="unknown",
-            default_mode="code",
-            default_source=source,
-        )
-        enabled = rule_fields["enabled"] and roster_enabled
-        roles = rule.get("responsibilities") if rule and rule.get("responsibilities") else default_roles
-        binary_name = str(agent.get("binary") or agent.get("id") or "")
-        results.append({
-            "kind": "cli",
-            "id": str(agent.get("id") or ""),
-            "name": str(agent.get("name") or agent.get("id") or ""),
-            "description": str(agent.get("description") or ""),
-            "version": str(agent.get("version") or ""),
-            "models": [profile.get("model_override")] if profile.get("model_override") else [],
-            "selected_model": str(profile.get("model_override") or ""),
-            "available": bool(installed and enabled),
-            "reason": (
-                "已在主 Agent 规则页停用"
-                if not rule_fields["enabled"]
-                else "已在团队配置中禁用"
-                if not roster_enabled
-                else "未安装该 CLI"
-                if not installed
-                else ""
-            ),
-            "responsibilities": roles,
-            "worktree_access": True,
-            "can_delegate": harness.cli_supports_mcp(str(agent.get("id") or "")),
-            "workspace_access": {
-                "ready": True,
-                "mode": "cli_native",
-                "tool_id": "project_workspace",
-                "label": "CLI 原生 Harness（已统一适配）",
-                "reason": "",
-            },
-            "route_permissions": (
-                ["readonly"]
-                if rule_fields["main_mode"] == "readonly"
-                else ["readonly", "code"]
-            ),
-            "strengths": profile.get("strengths") or {},
-            "notes": str(profile.get("notes") or ""),
-            "capabilities": [
-                "在绑定 Worktree 中读取项目文件",
-                "按 Harness 权限修改代码并运行命令",
-                "返回本次执行结果",
-            ] + (
-                ["通过结构化会话调用 FlowPilot 协作工具"]
-                if str(agent.get("id") or "") == CODEX_EXECUTOR_ID
-                else []
-            ),
-            "custom": bool(agent.get("custom")),
-            "invocation": {
-                "readonly": _format_invocation(binary_name, agent.get("readonly_args") or agent.get("args_template")),
-                "write": _format_invocation(binary_name, agent.get("args_template")),
-            },
-            **rule_fields,
-        })
+        base_agents[base_id] = agent
+        results.append(_build_cli_executor_item(agent, rules.get(("cli", base_id)), executor_id=base_id, is_preset=False))
+    for (kind, exec_id), rule in rules.items():
+        base_id = str(rule.get("base_executor_id") or "").strip()
+        if kind == "cli" and base_id and base_id in base_agents:
+            results.append(_build_cli_executor_item(base_agents[base_id], rule, executor_id=exec_id, is_preset=True))
     results.sort(key=lambda item: (not item["available"], not item["custom"], item["name"].casefold()))
     return results
-
 
 def executor_catalog(conn, *, added_only: bool = False) -> dict:
     rules = _rule_map(conn)
@@ -1150,6 +1161,8 @@ def _route_executor_brief(catalog: dict, ref: dict | None) -> dict | None:
         "kind": item["kind"],
         "id": item["id"],
         "name": item["name"],
+        "selected_model": item.get("selected_model") or "",
+        "reasoning_effort": item.get("reasoning_effort") or "",
         "source": item.get("source") or "未标注",
         "available": item.get("available", False),
         "reason": item.get("reason") or "",
@@ -1159,6 +1172,8 @@ def _route_executor_brief(catalog: dict, ref: dict | None) -> dict | None:
         "aesthetic": item.get("aesthetic"),
         "cost": item.get("cost"),
         "intelligence": item.get("intelligence"),
+        "base_executor_id": item.get("base_executor_id") or "",
+        "is_preset": bool(item.get("is_preset")),
     }
 
 
@@ -1290,10 +1305,14 @@ def _resolved_executor(item: dict) -> dict:
         "kind": item["kind"],
         "id": item["id"],
         "name": item["name"],
+        "selected_model": item.get("selected_model") or "",
+        "reasoning_effort": item.get("reasoning_effort") or "",
         "source": item.get("source") or "未标注",
         "aesthetic": item.get("aesthetic"),
         "cost": item.get("cost"),
         "intelligence": item.get("intelligence"),
+        "base_executor_id": item.get("base_executor_id") or "",
+        "is_preset": bool(item.get("is_preset")),
     }
 
 
@@ -1667,6 +1686,7 @@ def sync_claimed_requirements(connect) -> dict:
 
 def _public_agent(row) -> dict:
     data = dict(row)
+    data["reasoning_effort"] = row["reasoning_effort"] if "reasoning_effort" in row.keys() else ""
     if not data.get("harness_type"):
         data["harness_type"] = _harness_type_for(
             data.get("executor_kind") or "", data.get("executor_id") or "",
@@ -1727,6 +1747,7 @@ def _main_executor_context(agent: dict, catalog: dict) -> dict:
         "id": agent["executor_id"],
         "name": agent.get("executor_name") or (selected or {}).get("name") or agent["executor_id"],
         "model": agent.get("model") or "",
+        "reasoning_effort": agent.get("reasoning_effort") or "",
         "execution_mode": agent.get("execution_mode") or "code",
         "harness_type": agent.get("harness_type") or "",
         "external_session_id": agent.get("external_session_id") or "",
@@ -1749,6 +1770,7 @@ TASK_STATUS_LABELS = {
 
 def _public_task(row, *, result_chars: int = 0) -> dict:
     data = dict(row)
+    data["reasoning_effort"] = row["reasoning_effort"] if "reasoning_effort" in row.keys() else ""
     try:
         data["metadata"] = json.loads(data.pop("metadata", "{}") or "{}")
     except (TypeError, json.JSONDecodeError):
@@ -1860,6 +1882,8 @@ def _context_summary(agent: dict, conn) -> dict:
             "kind": item["kind"],
             "id": item["id"],
             "name": item["name"],
+        "selected_model": item.get("selected_model") or "",
+        "reasoning_effort": item.get("reasoning_effort") or "",
             "source": item.get("source") or "未标注",
             "available": item["available"],
             "reason": item["reason"],
@@ -1946,6 +1970,7 @@ def _context_text(agent: dict, conn) -> str:
         blocks.append(
             f"- [{main_executor.get('kind', '').upper()}] {main_executor.get('name')}"
             + (f" · 模型 {main_executor.get('model')}" if main_executor.get("model") else "")
+            + (f" · 思考强度 {main_executor.get('reasoning_effort')}" if main_executor.get("reasoning_effort") else "")
         )
         if main_executor.get("capabilities"):
             blocks.append("- 当前能力边界：" + "；".join(main_executor["capabilities"]))
@@ -2039,6 +2064,10 @@ def _context_text(agent: dict, conn) -> str:
             f"项目文件夹：{(item.get('workspace_access') or {}).get('label') or '不可访问'}，"
             f"计费：{billing}，{score_text}）：{capabilities}"
         )
+        if item.get("selected_model"):
+            blocks.append(f"  - 模型：{item['selected_model']}")
+        if item.get("reasoning_effort"):
+            blocks.append(f"  - 思考强度：{item['reasoning_effort']}")
         if item.get("strengths"):
             blocks.append(f"  - 擅长：{item['strengths']}")
         if item.get("limitations"):
@@ -2288,11 +2317,12 @@ def _run_subtask(connect, agent_id: str, task_id: str) -> None:
                             task_id=task_id,
                             turn_message_id=str(task.get("turn_message_id") or ""),
                             actor="sub_agent",
-                            executor_id=task["executor_id"],
+                            executor_id=_resolve_cli_base_id(conn, task["executor_id"]),
                             prompt=prompt,
                             worktree_path=agent["worktree_path"],
                             mode="readonly" if task["permission"] == "readonly" else "code",
                             model=task["model"],
+                            reasoning_effort=str(task.get("reasoning_effort") or ""),
                             timeout=600,
                             conn=conn,
                             on_event=lambda ev: _record_harness_event(connect, ev),
@@ -2413,8 +2443,12 @@ def _create_subtask(conn, agent: dict, turn_message_id: str, args: dict) -> dict
             "error": "实现类子任务必须填写 scope（这个功能切片的改动范围与验收边界）；请按可独立交付的功能切片重新派发。",
         }
     item = _find_executor(catalog, selected["kind"], selected["id"]) or {}
-    models = [model for model in (item.get("models") or []) if model]
-    model = str(item.get("selected_model") or (models[0] if models else "") or "")
+    if selected["kind"] == "api":
+        models = [model for model in (item.get("models") or []) if model]
+        model = str(item.get("selected_model") or (models[0] if models else "") or "")
+    else:
+        model = str(item.get("selected_model") or "").strip()
+    reasoning_effort = str(item.get("reasoning_effort") or "").strip()
     task_id = str(uuid4())
     timestamp = now()
     conn.execute(
@@ -2422,14 +2456,14 @@ def _create_subtask(conn, agent: dict, turn_message_id: str, args: dict) -> dict
         INSERT INTO wb_main_agent_task(
             id,agent_id,turn_message_id,title,task_type,instruction,scope,
             expected_output,permission,executor_kind,executor_id,executor_name,
-            model,status,created,updated
-        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?)
+            model,reasoning_effort,status,created,updated
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?)
         """,
         (
             task_id, agent["id"], turn_message_id, title, task_type, instruction, scope,
             str(route.get("expected_output") or ""), str(route.get("permission") or "readonly"),
             selected["kind"], selected["id"], selected.get("name") or selected["id"],
-            model, timestamp, timestamp,
+            model, reasoning_effort, timestamp, timestamp,
         ),
     )
     _record_subtask_status(
@@ -2456,6 +2490,7 @@ def _create_subtask(conn, agent: dict, turn_message_id: str, args: dict) -> dict
             "id": selected["id"],
             "name": selected.get("name") or selected["id"],
             "model": model,
+            "reasoning_effort": reasoning_effort,
             "source": selected.get("source") or "未标注",
             "workspace_access": (selected.get("workspace_access") or {}).get("label") or "",
         },
@@ -2908,6 +2943,7 @@ def _run_codex_cli_main_loop(
             tools=tool_specs,
             external_session_id=external_session_id,
             model=agent.get("model") or "",
+            reasoning_effort=agent.get("reasoning_effort") or "",
             timeout=timeout,
             on_event=on_event,
             on_tool=on_tool,
@@ -3079,6 +3115,7 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
             or _harness_type_for(executor_kind, executor_id)
         )
         model = agent.get("model") or ""
+        reasoning_effort = str(agent.get("reasoning_effort") or "").strip()
         worktree_path = agent["worktree_path"]
         assistant_persisted = False
         try:
@@ -3095,7 +3132,7 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                     "model": connection.model,
                     **loop_meta,
                 }
-            elif executor_kind == "cli" and executor_id == CODEX_EXECUTOR_ID:
+            elif executor_kind == "cli" and _resolve_cli_base_id(conn, executor_id) == CODEX_EXECUTOR_ID:
                 timeout = max(
                     1,
                     int(os.environ.get("FLOWPILOT_MAIN_AGENT_TIMEOUT", "600") or "600"),
@@ -3114,15 +3151,17 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                     "executor_id": executor_id,
                     "harness_type": HARNESS_CODEX,
                     "model": model,
+                    "reasoning_effort": reasoning_effort,
                     **loop_meta,
                 }
                 assistant_persisted = True
             else:
                 mcp_cfg_path: str | None = None
                 extra_args: list[str] | None = None
-                if harness.cli_supports_mcp(executor_id) and database:
+                base_cli_id = _resolve_cli_base_id(conn, executor_id)
+                if harness.cli_supports_mcp(base_cli_id) and database:
                     mcp_cfg_path, extra_args = harness.create_mcp_config(
-                        executor_id, database, agent_id, message_id,
+                        base_cli_id, database, agent_id, message_id,
                     )
                 try:
                     with connect() as cli_conn:
@@ -3138,11 +3177,12 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                             task_id="",
                             turn_message_id=message_id,
                             actor="main_agent",
-                            executor_id=executor_id,
+                            executor_id=_resolve_cli_base_id(cli_conn, executor_id),
                             prompt=prompt_text,
                             worktree_path=worktree_path,
                             mode=agent.get("execution_mode") or "code",
                             model=model,
+                            reasoning_effort=reasoning_effort,
                             timeout=600,
                             conn=cli_conn,
                             on_event=lambda ev: _record_harness_event(connect, ev),
@@ -3163,6 +3203,7 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                     "executor_id": executor_id,
                     "harness_type": HARNESS_CLI_ONESHOT,
                     "model": model,
+                    "reasoning_effort": reasoning_effort,
                     "exit_code": outcome.exit_code,
                     "file_changes": outcome.file_changes,
                     "commands": outcome.commands,
@@ -3237,7 +3278,7 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                 conn.commit()
 
 
-def _validate_selection(conn, payload: ExecutorChoice) -> tuple[str, str, str, str]:
+def _validate_selection(conn, payload: ExecutorChoice) -> tuple[str, str, str, str, str, str]:
     catalog = executor_catalog(conn, added_only=True)
     selected = _find_executor(catalog, payload.kind, payload.executor_id)
     if not selected:
@@ -3245,15 +3286,24 @@ def _validate_selection(conn, payload: ExecutorChoice) -> tuple[str, str, str, s
     if not selected["available"]:
         raise HTTPException(409, selected.get("reason") or "所选主 Agent 执行器当前不可用。")
     if payload.kind == "api":
-        model = payload.model.strip() or selected.get("selected_model") or ""
+        model = (payload.model or "").strip() or selected.get("selected_model") or ""
         if not model:
             raise HTTPException(422, "请选择 API 模型。")
         allowed = set(selected.get("models") or [])
         if allowed and model not in allowed:
             raise HTTPException(422, "所选模型不在该 API 配置的可用模型列表中。")
     else:
-        model = payload.model.strip() or selected.get("selected_model") or ""
-    return payload.kind, selected["name"], model, selected.get("main_mode") or "code"
+        if payload.override_defaults:
+            model = (payload.model or "").strip()
+            reasoning_effort = (payload.reasoning_effort or "").strip()
+        else:
+            model = (payload.model or "").strip() or selected.get("selected_model") or ""
+            reasoning_effort = (payload.reasoning_effort or "").strip() or selected.get("reasoning_effort") or ""
+        base_executor_id = selected.get("base_executor_id") or _base_cli_id(payload.executor_id)
+    if payload.kind == "api":
+        reasoning_effort = ""
+        base_executor_id = payload.executor_id
+    return payload.kind, selected["name"], model, reasoning_effort, selected.get("main_mode") or "code", base_executor_id
 
 
 def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
@@ -3391,13 +3441,19 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
             responsibilities = list(dict.fromkeys(
                 item.strip() for item in payload.responsibilities if item.strip()
             ))[:8]
+            old = conn.execute("SELECT base_executor_id FROM wb_main_agent_rule WHERE kind=? AND executor_id=?", (kind, executor_id)).fetchone()
+            base_executor_id = str(old[0] or "") if old else ""
             conn.execute(
                 """
                 INSERT INTO wb_main_agent_rule(
-                    kind,executor_id,enabled,source,billing,strengths,limitations,
+                    kind,executor_id,display_name,base_executor_id,model,reasoning_effort,enabled,source,billing,strengths,limitations,
                     aesthetic,cost,intelligence,responsibilities,main_mode,updated
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(kind,executor_id) DO UPDATE SET
+                    display_name=excluded.display_name,
+                    base_executor_id=excluded.base_executor_id,
+                    model=excluded.model,
+                    reasoning_effort=excluded.reasoning_effort,
                     enabled=excluded.enabled,
                     source=excluded.source,
                     billing=excluded.billing,
@@ -3411,7 +3467,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
                     updated=excluded.updated
                 """,
                 (
-                    kind, executor_id, 1 if payload.enabled else 0, payload.source.strip(),
+                    kind, executor_id, payload.display_name.strip(), base_executor_id, payload.model.strip(), payload.reasoning_effort.strip(), 1 if payload.enabled else 0, payload.source.strip(),
                     payload.billing.strip(),
                     payload.strengths.strip(), payload.limitations.strip(),
                     payload.aesthetic, payload.cost, payload.intelligence,
@@ -3420,6 +3476,41 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
             )
             conn.commit()
             return _find_executor(executor_catalog(conn), kind, executor_id)
+
+    @router.post("/main-agent-rules/cli-presets")
+    def create_cli_preset(payload: CliPresetCreate):
+        with connect() as conn:
+            base_id = payload.base_executor_id.strip()
+            agents = cli_agents.list_agents(conn)
+            if not any(str(a.get("id") or "") == base_id and a.get("category") == "cli" and base_id not in {"offline", "aliyun"} for a in agents):
+                raise HTTPException(404, "底层 CLI 不存在或不可用。")
+            display_name = payload.display_name.strip()
+            if not display_name:
+                raise HTTPException(422, "预设名称不能为空。")
+            slug = re.sub(r"[^a-z0-9_-]+", "-", display_name.lower()).strip("-_")
+            preset_id = f"{base_id}@{slug or uuid4().hex[:8]}"
+            if conn.execute("SELECT 1 FROM wb_main_agent_rule WHERE kind='cli' AND executor_id=?", (preset_id,)).fetchone():
+                preset_id += "_" + uuid4().hex[:4]
+            conn.execute("""INSERT INTO wb_main_agent_rule(
+                kind,executor_id,base_executor_id,display_name,model,reasoning_effort,enabled,source,billing,
+                strengths,limitations,aesthetic,cost,intelligence,responsibilities,main_mode,updated
+                ) VALUES('cli',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
+                preset_id, base_id, display_name, payload.model.strip(), payload.reasoning_effort.strip(),
+                1 if payload.enabled else 0, payload.source.strip(), payload.billing.strip(), payload.strengths.strip(),
+                payload.limitations.strip(), payload.aesthetic, payload.cost, payload.intelligence,
+                json.dumps(list(dict.fromkeys(x.strip() for x in payload.responsibilities if x.strip()))[:8], ensure_ascii=False),
+                payload.main_mode, now()))
+            conn.commit()
+            return _find_executor(executor_catalog(conn), "cli", preset_id)
+
+    @router.post("/main-agent-rules/cli/{executor_id}/test")
+    def test_cli_preset(executor_id: str):
+        with connect() as conn:
+            item = _find_executor(executor_catalog(conn), "cli", executor_id)
+            if not item:
+                raise HTTPException(404, "CLI 预设不存在。")
+            base_id = item.get("base_executor_id") or _base_cli_id(executor_id)
+            return cli_agents.test_cli_agent(conn, base_id, model=item.get("selected_model") or "", reasoning_effort=item.get("reasoning_effort") or "")
 
     @router.delete("/main-agent-rules/{kind}/{executor_id}")
     def remove_main_agent_executor_rule(kind: str, executor_id: str):
@@ -3752,18 +3843,19 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
                 raise HTTPException(409, "主 Agent 会话已归档，请先恢复后再切换执行器。")
             if agent["status"] in ("queued", "running"):
                 raise HTTPException(409, "主 Agent 正在执行，完成后再切换执行器。")
-            kind, name, model, execution_mode = _validate_selection(conn, payload)
+            kind, name, model, reasoning_effort, execution_mode, base_executor_id = _validate_selection(conn, payload)
             selection_changed = any((
                 agent["executor_kind"] != kind,
                 agent["executor_id"] != payload.executor_id,
                 (agent.get("model") or "") != model,
+                (agent.get("reasoning_effort") or "") != reasoning_effort,
                 (agent.get("execution_mode") or "code") != execution_mode,
             ))
-            harness_type = _harness_type_for(kind, payload.executor_id)
+            harness_type = _harness_type_for(kind, payload.executor_id, base_executor_id)
             conn.execute(
                 """
                 UPDATE wb_main_agent
-                SET executor_kind=?, executor_id=?, executor_name=?, model=?, execution_mode=?,
+                SET executor_kind=?, executor_id=?, executor_name=?, model=?, reasoning_effort=?, execution_mode=?,
                     harness_type=?, status='waiting', run_status='idle', last_error='', updated=?,
                     external_session_id=?, external_turn_id=?, run_started=?, run_finished=?
                 WHERE id=?
@@ -3773,6 +3865,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
                     payload.executor_id,
                     name,
                     model,
+                    reasoning_effort,
                     execution_mode,
                     harness_type,
                     now(),
@@ -3801,13 +3894,14 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
                 raise HTTPException(409, "请先为主 Agent 选择一个 API 模型或 CLI Harness。")
             requirement = {"repo": agent["repo_root"], "worktree": agent["worktree_path"], "branch": agent["branch"]}
             _validate_bound_workspace(requirement)
-            _, _, _, execution_mode = _validate_selection(conn, ExecutorChoice(
-                kind=agent["executor_kind"], executor_id=agent["executor_id"], model=agent["model"],
+            _, _, _, reasoning_effort, execution_mode, _ = _validate_selection(conn, ExecutorChoice(
+                kind=agent["executor_kind"], executor_id=agent["executor_id"], model=agent["model"], reasoning_effort=agent.get("reasoning_effort") or "",
             ))
+            agent["reasoning_effort"] = reasoning_effort
             agent["execution_mode"] = execution_mode
             harness_type = (
                 agent.get("harness_type")
-                or _harness_type_for(agent["executor_kind"], agent["executor_id"])
+                or _harness_type_for(agent["executor_kind"], agent["executor_id"], _resolve_cli_base_id(conn, agent["executor_id"]) if agent["executor_kind"] == "cli" else "")
             )
             message_id = str(uuid4())
             timestamp = now()

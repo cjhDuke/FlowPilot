@@ -150,3 +150,32 @@ def test_execute_cli_agent_passes_model_to_command(monkeypatch, tmp_path):
     result = cli_agents.execute_cli_agent("codex", "prompt", str(tmp_path), model="model-test")
     assert result["ok"] is True
     assert "model=\"model-test\"" in captured["args"]
+
+
+def test_build_cli_args_model_effort_routing_and_templates():
+    from backend.cli_agents import build_cli_args, BUILTIN_AGENTS
+    defs = {agent["id"]: agent for agent in BUILTIN_AGENTS}
+    codex = build_cli_args(defs["codex"], "p", ".")
+    assert not any("model=" in arg or "model_reasoning_effort=" in arg for arg in codex)
+    codex = build_cli_args(defs["codex"], "p", ".", model="gpt-5.4", reasoning_effort="high")
+    assert codex.index('model="gpt-5.4"') < codex.index("-")
+    assert codex.index('model_reasoning_effort="high"') < codex.index("-")
+    claude = build_cli_args(defs["claude"] , "p", ".", model="deepseek-chat", reasoning_effort="high")
+    assert claude[-4:] == ["--model", "deepseek-chat", "--effort", "high"]
+    gemini = build_cli_args(defs["gemini"], "p", ".", model="gemini-2.5-pro", reasoning_effort="high")
+    assert gemini[-2:] == ["--model", "gemini-2.5-pro"]
+    custom = {"id": "custom:x", "exec_args": ["--model", "{model}", "--effort", "{reasoning_effort}"]}
+    assert build_cli_args(custom, "p", ".", model="m", reasoning_effort="high") == ["--model", "m", "--effort", "high"]
+    assert build_cli_args(custom, "p", ".") == []
+
+
+def test_profile_persists_reasoning_effort_and_agent_metadata(tmp_path):
+    path = os.path.join(tmp_path, "profiles.db")
+    cli_agents.init_tables(path)
+    conn = sqlite3.connect(path)
+    stored = cli_agents.upsert_agent_profile(conn, "codex", {"reasoning_effort": "high"})
+    assert stored["reasoning_effort"] == "high"
+    assert cli_agents.get_agent_profiles(conn)["codex"]["reasoning_effort"] == "high"
+    codex = next(agent for agent in cli_agents.list_agents(conn) if agent["id"] == "codex")
+    assert codex["models"] and codex["reasoning_efforts"] and codex["supports_reasoning_effort"]
+    conn.close()

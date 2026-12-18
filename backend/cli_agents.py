@@ -22,15 +22,17 @@ except ImportError:
 BUILTIN_AGENTS = [
     {
         "id": "codex",
-        "default_model": "gpt-5.4-mini",
-        "models": ["gpt-5.4-mini", "gpt-5.4", "gpt-5.3-codex", "o3"],
+        "models": ["gpt-5.4", "gpt-5.4-mini", "gpt-5.3-codex", "o3"],
+        "default_model": "",
+        "reasoning_efforts": ["low", "medium", "high", "xhigh"],
+        "reasoning_mode": "codex_config",
         "name": "Codex CLI",
         "category": "cli",
         "binary": "codex",
         "version_args": ["--version"],
         "primary": True,
-        "exec_args": ["exec", "-s", "workspace-write", "--skip-git-repo-check", "-c", "model_reasoning_effort=\"medium\"", "-"],
-        "readonly_args": ["exec", "-s", "read-only", "--skip-git-repo-check", "-c", "model_reasoning_effort=\"low\"", "-"],
+        "exec_args": ["exec", "-s", "workspace-write", "--skip-git-repo-check", "-"],
+        "readonly_args": ["exec", "-s", "read-only", "--skip-git-repo-check", "-"],
         "input_mode": "stdin",
         "default_strengths": {"coding": 5, "backend": 5, "bugfix": 5, "testing": 4, "frontend": 4, "planning": 4, "review": 4, "research": 4},
         "default_roles": ["coding", "backend", "bugfix", "testing"],
@@ -39,6 +41,10 @@ BUILTIN_AGENTS = [
     },
     {
         "id": "claude",
+        "models": ["claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5"],
+        "default_model": "",
+        "reasoning_efforts": ["low", "medium", "high", "max"],
+        "reasoning_mode": "claude_effort",
         "name": "Claude Code CLI",
         "category": "cli",
         "binary": "claude",
@@ -54,6 +60,10 @@ BUILTIN_AGENTS = [
     },
     {
         "id": "gemini",
+        "models": ["gemini-2.5-pro", "gemini-2.5-flash"],
+        "default_model": "",
+        "reasoning_efforts": [],
+        "reasoning_mode": "",
         "name": "Gemini CLI",
         "category": "cli",
         "binary": "gemini",
@@ -69,6 +79,10 @@ BUILTIN_AGENTS = [
     },
     {
         "id": "aider",
+        "models": [],
+        "default_model": "",
+        "reasoning_efforts": [],
+        "reasoning_mode": "",
         "name": "Aider CLI",
         "category": "cli",
         "binary": "aider",
@@ -84,6 +98,10 @@ BUILTIN_AGENTS = [
     },
     {
         "id": "opencode",
+        "models": [],
+        "default_model": "",
+        "reasoning_efforts": [],
+        "reasoning_mode": "",
         "name": "OpenCode CLI",
         "category": "cli",
         "binary": "opencode",
@@ -99,6 +117,10 @@ BUILTIN_AGENTS = [
     },
     {
         "id": "goose",
+        "models": [],
+        "default_model": "",
+        "reasoning_efforts": [],
+        "reasoning_mode": "",
         "name": "Goose CLI",
         "category": "cli",
         "binary": "goose",
@@ -114,6 +136,10 @@ BUILTIN_AGENTS = [
     },
     {
         "id": "qwen",
+        "models": [],
+        "default_model": "",
+        "reasoning_efforts": [],
+        "reasoning_mode": "",
         "name": "Qwen Code CLI",
         "category": "cli",
         "binary": "qwen",
@@ -129,6 +155,10 @@ BUILTIN_AGENTS = [
     },
     {
         "id": "cursor",
+        "models": [],
+        "default_model": "",
+        "reasoning_efforts": [],
+        "reasoning_mode": "",
         "name": "Cursor Agent CLI",
         "category": "cli",
         "binary": "cursor-agent",
@@ -144,6 +174,10 @@ BUILTIN_AGENTS = [
     },
     {
         "id": "copilot",
+        "models": [],
+        "default_model": "",
+        "reasoning_efforts": [],
+        "reasoning_mode": "",
         "name": "GitHub Copilot CLI",
         "category": "cli",
         "binary": "copilot",
@@ -159,6 +193,10 @@ BUILTIN_AGENTS = [
     },
     {
         "id": "cline",
+        "models": [],
+        "default_model": "",
+        "reasoning_efforts": [],
+        "reasoning_mode": "",
         "name": "Cline CLI",
         "category": "cli",
         "binary": "cline",
@@ -174,6 +212,10 @@ BUILTIN_AGENTS = [
     },
     {
         "id": "aliyun",
+        "models": [],
+        "default_model": "",
+        "reasoning_efforts": [],
+        "reasoning_mode": "",
         "name": "内置模型 API",
         "category": "api",
         "binary": "",
@@ -189,6 +231,10 @@ BUILTIN_AGENTS = [
     },
     {
         "id": "offline",
+        "models": [],
+        "default_model": "",
+        "reasoning_efforts": [],
+        "reasoning_mode": "",
         "name": "离线模拟",
         "category": "offline",
         "binary": "",
@@ -240,6 +286,9 @@ def init_tables(database: str):
         )
         """
     )
+    columns = {row[1] for row in cursor.execute("PRAGMA table_info(wb_agent_profile)")}
+    if "reasoning_effort" not in columns:
+        cursor.execute("ALTER TABLE wb_agent_profile ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT ''")
     conn.commit()
     conn.close()
 
@@ -254,6 +303,7 @@ def get_agent_profiles(conn) -> dict[str, dict]:
             "strengths": b.get("default_strengths", {"coding": 3, "research": 3, "review": 3}),
             "preferred_roles": b.get("default_roles", ["coding"]),
             "model_override": "",
+            "reasoning_effort": "",
             "cost_tier": "standard",
             "notes": "",
             "last_test_ok": None,
@@ -268,12 +318,12 @@ def get_agent_profiles(conn) -> dict[str, dict]:
 
     try:
         cursor = conn.cursor()
-        cursor.execute(
-            "SELECT agent_id, enabled, strengths_json, preferred_roles, model_override, cost_tier, notes, last_test_ok, last_test_ms, last_test_error, last_tested_at, updated FROM wb_agent_profile"
-        )
+        columns = {row[1] for row in cursor.execute("PRAGMA table_info(wb_agent_profile)")}
+        effort_expr = "reasoning_effort" if "reasoning_effort" in columns else "''"
+        cursor.execute(f"SELECT agent_id, enabled, strengths_json, preferred_roles, model_override, {effort_expr}, cost_tier, notes, last_test_ok, last_test_ms, last_test_error, last_tested_at, updated FROM wb_agent_profile")
         rows = cursor.fetchall()
         for row in rows:
-            agent_id, enabled, s_json, p_roles, m_over, c_tier, notes, l_ok, l_ms, l_err, l_at, updated = row
+            agent_id, enabled, s_json, p_roles, m_over, effort, c_tier, notes, l_ok, l_ms, l_err, l_at, updated = row
             strengths = {}
             try:
                 strengths = json.loads(s_json)
@@ -291,6 +341,7 @@ def get_agent_profiles(conn) -> dict[str, dict]:
                     "strengths": strengths if strengths else profiles[agent_id]["strengths"],
                     "preferred_roles": preferred if preferred else profiles[agent_id]["preferred_roles"],
                     "model_override": m_over or "",
+                    "reasoning_effort": effort or "",
                     "cost_tier": c_tier or "standard",
                     "notes": notes or "",
                     "last_test_ok": l_ok,
@@ -306,6 +357,7 @@ def get_agent_profiles(conn) -> dict[str, dict]:
                     "strengths": strengths,
                     "preferred_roles": preferred,
                     "model_override": m_over or "",
+                    "reasoning_effort": effort or "",
                     "cost_tier": c_tier or "standard",
                     "notes": notes or "",
                     "last_test_ok": l_ok,
@@ -356,6 +408,8 @@ def upsert_agent_profile(conn, agent_id: str, payload: dict) -> dict:
         current["preferred_roles"] = [str(r) for r in payload["preferred_roles"]]
     if "model_override" in payload:
         current["model_override"] = str(payload["model_override"])
+    if "reasoning_effort" in payload:
+        current["reasoning_effort"] = str(payload["reasoning_effort"])
     if "cost_tier" in payload:
         current["cost_tier"] = str(payload["cost_tier"])
     if "notes" in payload:
@@ -372,15 +426,19 @@ def upsert_agent_profile(conn, agent_id: str, payload: dict) -> dict:
     current["updated"] = datetime.now(timezone.utc).isoformat()
 
     cursor = conn.cursor()
+    columns = {row[1] for row in cursor.execute("PRAGMA table_info(wb_agent_profile)")}
+    if "reasoning_effort" not in columns:
+        cursor.execute("ALTER TABLE wb_agent_profile ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT ''")
     cursor.execute(
         """
-        INSERT INTO wb_agent_profile (agent_id, enabled, strengths_json, preferred_roles, model_override, cost_tier, notes, last_test_ok, last_test_ms, last_test_error, last_tested_at, updated)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO wb_agent_profile (agent_id, enabled, strengths_json, preferred_roles, model_override, reasoning_effort, cost_tier, notes, last_test_ok, last_test_ms, last_test_error, last_tested_at, updated)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(agent_id) DO UPDATE SET
             enabled=excluded.enabled,
             strengths_json=excluded.strengths_json,
             preferred_roles=excluded.preferred_roles,
             model_override=excluded.model_override,
+            reasoning_effort=excluded.reasoning_effort,
             cost_tier=excluded.cost_tier,
             notes=excluded.notes,
             last_test_ok=excluded.last_test_ok,
@@ -395,6 +453,7 @@ def upsert_agent_profile(conn, agent_id: str, payload: dict) -> dict:
             json.dumps(current["strengths"], ensure_ascii=False),
             json.dumps(current["preferred_roles"], ensure_ascii=False),
             current["model_override"],
+            current["reasoning_effort"],
             current["cost_tier"],
             current["notes"],
             current["last_test_ok"],
@@ -548,6 +607,11 @@ def list_agents(conn=None, probe_versions: bool = False) -> list[dict]:
                 "primary": b.get("primary", False),
                 "input_mode": b["input_mode"],
                 "args_template": b["exec_args"],
+                "models": list(b.get("models") or []),
+                "default_model": str(b.get("default_model") or ""),
+                "reasoning_efforts": list(b.get("reasoning_efforts") or []),
+                "supports_reasoning_effort": bool(b.get("reasoning_efforts")),
+                "reasoning_mode": str(b.get("reasoning_mode") or ""),
                 "readonly_args": b.get("readonly_args", b["exec_args"]),
                 "profile": prof,
             }
@@ -613,6 +677,11 @@ def list_agents(conn=None, probe_versions: bool = False) -> list[dict]:
                 "primary": False,
                 "input_mode": c_input_mode,
                 "args_template": args_template,
+                "models": [],
+                "default_model": "",
+                "reasoning_efforts": ["low", "medium", "high"] if any("{reasoning_effort}" in str(a) for a in args_template) else [],
+                "supports_reasoning_effort": any("{reasoning_effort}" in str(a) for a in args_template),
+                "reasoning_mode": "template" if any("{reasoning_effort}" in str(a) for a in args_template) else "",
                 "readonly_args": args_template,
                 "profile": prof,
             }
@@ -743,11 +812,14 @@ def select_best_agent(conn, role_tag: str = "coding", task_kind: str = "code", f
     return (best_agent, best_reason)
 
 
-def test_cli_agent(conn, agent_id: str, timeout: int = 30) -> dict:
+def test_cli_agent(conn, agent_id: str, timeout: int = 30, *, model="", reasoning_effort="") -> dict:
     """Test connectivity and execution of a CLI agent."""
     if not is_valid_executor(agent_id, conn):
         raise ValueError(f"非法的执行器 ID: {agent_id}")
 
+    profile = get_agent_profiles(conn).get(agent_id, {}) if conn is not None else {}
+    resolved_model = model or profile.get("model_override", "")
+    resolved_effort = reasoning_effort or profile.get("reasoning_effort", "")
     tested_at = datetime.now(timezone.utc).isoformat()
 
     if agent_id == "offline":
@@ -800,6 +872,8 @@ def test_cli_agent(conn, agent_id: str, timeout: int = 30) -> dict:
             timeout=timeout,
             conn=conn,
             mode="readonly",
+            model=resolved_model,
+            reasoning_effort=resolved_effort,
             on_output=on_out,
         )
         elapsed_ms = int((time.time() - start_t) * 1000)
@@ -832,6 +906,56 @@ def test_cli_agent(conn, agent_id: str, timeout: int = 30) -> dict:
             pass
 
 
+def build_cli_args(agent_def: dict, prompt: str, cwd: str, *, mode: str = "code", model: str = "", reasoning_effort: str = "", extra_args: list[str] | None = None) -> list[str]:
+    template = agent_def.get("readonly_args", agent_def.get("exec_args", [])) if mode == "readonly" else agent_def.get("exec_args", [])
+    args = [str(arg).replace("{prompt}", prompt).replace("{cwd}", cwd) for arg in template]
+
+    def apply_placeholder(token: str, value: str, flags: tuple[str, ...]):
+        nonlocal args
+        if any(token in str(arg) for arg in template):
+            if value:
+                args = [arg.replace(token, value) for arg in args]
+            else:
+                cleaned = []
+                for arg in args:
+                    if token in arg:
+                        if cleaned and cleaned[-1] in flags:
+                            cleaned.pop()
+                        continue
+                    cleaned.append(arg)
+                args = cleaned
+            return True
+        return False
+
+    model = str(model or "").strip()
+    if not apply_placeholder("{model}", model, ("--model", "-m")) and model:
+        if agent_def.get("id") == "codex":
+            insertion = ["-c", f'model="{model}"']
+            args[-1:-1] = insertion if args and args[-1] == "-" else []
+            if not args or args[-1] != "-":
+                args.extend(insertion)
+        elif agent_def.get("id") not in ("offline", "aliyun"):
+            args.extend(["--model", model])
+
+    effort = str(reasoning_effort or "").strip()
+    if not apply_placeholder("{reasoning_effort}", effort, ("--effort", "--reasoning-effort")) and effort:
+        if agent_def.get("reasoning_mode") == "codex_config" or agent_def.get("id") == "codex":
+            insertion = ["-c", f'model_reasoning_effort="{effort}"']
+            if args and args[-1] == "-":
+                args[-1:-1] = insertion
+            else:
+                args.extend(insertion)
+        elif agent_def.get("reasoning_mode") == "claude_effort" or agent_def.get("id") == "claude":
+            args.extend(["--effort", effort])
+
+    if extra_args:
+        if agent_def.get("id") == "codex" and args and args[-1] == "-":
+            args[-1:-1] = extra_args
+        else:
+            args.extend(extra_args)
+    return args
+
+
 def execute_cli_agent(
     executor: str,
     prompt: str,
@@ -841,6 +965,7 @@ def execute_cli_agent(
     *,
     mode: str = "code",
     model: str = "",
+    reasoning_effort: str = "",
     on_output=None,
     on_process=None,
     extra_args: list[str] | None = None,
@@ -885,6 +1010,11 @@ def execute_cli_agent(
         args_template = agent_def.get("exec_args", [])
         actual_prompt = prompt
 
+    if agent_def["id"] in ("aliyun", "offline"):
+        rendered_args = []
+    else:
+        rendered_args = build_cli_args(agent_def, actual_prompt, cwd, mode=mode, model=model, reasoning_effort=reasoning_effort, extra_args=extra_args)
+
     if agent_def["id"] == "aliyun" or agent_def["id"] == "offline":
         stdout_msg = f"[{agent_name}] 模拟执行成功 ({mode}): {actual_prompt}"
         if on_output:
@@ -911,31 +1041,6 @@ def execute_cli_agent(
 
     if not binary_path:
         raise ValueError(f"未检测到本机 {agent_name} ({binary_name}), 请先安装或切换其他 Agent。")
-
-    rendered_args = []
-    for arg in args_template:
-        rendered = arg.replace("{prompt}", actual_prompt).replace("{cwd}", cwd)
-        rendered_args.append(rendered)
-
-    if model:
-        # Replace explicit model placeholders where supported, otherwise append
-        # the conventional model flag for CLI agents that accept it.
-        if any("{model}" in arg for arg in args_template):
-            rendered_args = [arg.replace("{model}", model) for arg in rendered_args]
-        elif agent_def["id"] == "codex":
-            model_args = ["-c", f'model="{model}"']
-            if rendered_args and rendered_args[-1] == "-":
-                rendered_args[-1:-1] = model_args
-            else:
-                rendered_args.extend(model_args)
-        elif agent_def["id"] != "offline" and agent_def["id"] != "aliyun":
-            rendered_args.extend(["--model", model])
-
-    if extra_args:
-        if agent_def["id"] == "codex" and rendered_args and rendered_args[-1] == "-":
-            rendered_args[-1:-1] = extra_args
-        else:
-            rendered_args.extend(extra_args)
 
     stdin_bytes = None
     if input_mode == "stdin":

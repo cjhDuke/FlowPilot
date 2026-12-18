@@ -166,6 +166,7 @@ def _turn_params(
     mode: str,
     model: str,
     application_context: dict[str, str] | None = None,
+    reasoning_effort: str = "",
 ) -> dict:
     params = {
         "threadId": thread_id,
@@ -176,6 +177,8 @@ def _turn_params(
     }
     if model:
         params["model"] = model
+    if reasoning_effort.strip():
+        params["effort"] = reasoning_effort.strip()
     if application_context:
         params["additionalContext"] = {
             str(key): {"kind": "application", "value": str(value)}
@@ -194,6 +197,7 @@ def run_turn(
     application_context: dict[str, str] | None = None,
     external_session_id: str = "",
     model: str = "",
+    reasoning_effort: str = "",
     timeout: float = DEFAULT_TIMEOUT,
     binary: str = "",
     on_event=None,
@@ -544,6 +548,7 @@ def run_turn(
                 mode,
                 model,
                 application_context,
+                reasoning_effort,
             ),
             timeout=min(60.0, max(0.05, deadline - monotonic())),
         )

@@ -64,8 +64,7 @@ function formatTime(value) {
 function executorSummary(agent) {
   if (!agent?.executor_kind) return '尚未选择'
   const kind = agent.executor_kind === 'api' ? 'API' : 'CLI'
-  const model = agent.model ? ` · ${agent.model}` : ''
-  return `${kind} · ${agent.executor_name || agent.executor_id}${model}`
+  return [kind, agent.executor_name || agent.executor_id, agent.model, agent.reasoning_effort ? `思考:${agent.reasoning_effort}` : ''].filter(Boolean).join(' · ')
 }
 
 const RUN_STATUS = {
@@ -170,7 +169,7 @@ export function createMainAgents(React, glass, Choice) {
     const choose = value => {
       if (disabled || busy) return
       if (active && (!isApi || value === item.currentModel)) return
-      onChoose(item, value)
+      onChoose(item, value, item.reasoning_effort || '', false)
     }
     return h('div', {
       className: `ma-quick-executor${active ? ' active' : ''}${!item.available ? ' unavailable' : ''}`,
@@ -179,7 +178,7 @@ export function createMainAgents(React, glass, Choice) {
         type: 'button',
         className: 'ma-quick-main',
         disabled: disabled || busy || !item.available || active,
-        onClick: () => choose(item.selected_model || item.models?.[0] || ''),
+        onClick: () => choose(isApi ? (item.selected_model || item.models?.[0] || '') : (item.selected_model || '')),
         title: item.reason || item.name,
       },
         h('span', {className: `ma-kind-pill ma-kind-${item.kind}`}, isApi ? 'API' : 'CLI'),
@@ -197,7 +196,21 @@ export function createMainAgents(React, glass, Choice) {
                   title: active && item.currentModel === model ? '当前主 Agent 模型' : `使用 ${model}`,
                 }, model))
               : h('span', {className: 'ma-card-hint'}, '未配置模型'))
-        : null)
+        : h(React.Fragment, null,
+            h('div', {className: 'ma-cli-defaults'}, `模型: ${item.selected_model || '跟随默认'} · 思考: ${item.reasoning_effort || '跟随默认'}`),
+            active && h(CliSessionOverride, {item, disabled, busy, onChoose})))
+  }
+
+  function CliSessionOverride({item, disabled, busy, onChoose}) {
+    const [model, setModel] = useState(item.currentModel || '')
+    const [effort, setEffort] = useState(item.currentEffort || '')
+    useEffect(() => { setModel(item.currentModel || ''); setEffort(item.currentEffort || '') }, [item.currentModel, item.currentEffort])
+    const efforts = [{value: '', label: '跟随默认'}, ...(item.reasoning_efforts || []).map(value => ({value, label: value}))]
+    return h('div', {className: 'ma-cli-override'},
+      h('input', {type: 'text', value: model, placeholder: '留空跟随 CLI / Magpie 默认', onChange: e => setModel(e.target.value)}),
+      h('div', {className: 'ma-model-chips'}, ...(item.recommended_models || item.models || []).map(value => h('button', {type: 'button', key: value, onClick: () => setModel(value)}, value))),
+      item.supports_reasoning_effort && h(Choice, {items: efforts, value: effort, onValueChange: setEffort}),
+      h(Button, {type: 'button', size: 'sm', disabled: disabled || busy, onClick: () => onChoose(item, model.trim(), effort, true)}, '应用配置'))
   }
 
   function RouteMessage({message}) {
@@ -541,7 +554,7 @@ export function createMainAgents(React, glass, Choice) {
         setDeleteBusy(false)
       }
     }
-    async function chooseExecutor(item, model) {
+    async function chooseExecutor(item, model, reasoningEffort, overrideDefaults = false) {
       if (!selectedId) return
       const key = `${item.kind}:${item.id}:${model || ''}`
       setSelectionBusy(key)
@@ -549,9 +562,9 @@ export function createMainAgents(React, glass, Choice) {
       try {
         await request(`/main-agents/${selectedId}/executor`, {
           method: 'PUT',
-          body: JSON.stringify({kind: item.kind, executor_id: item.id, model: model || ''}),
+          body: JSON.stringify({kind: item.kind, executor_id: item.id, model: model ?? '', reasoning_effort: reasoningEffort ?? '', override_defaults: Boolean(overrideDefaults)}),
         })
-        setNotice(`主 Agent 已切换为 ${item.kind === 'api' ? 'API' : 'CLI'} · ${item.name}${model ? ` · ${model}` : ''}`)
+        setNotice(`主 Agent 已切换为 ${item.kind === 'api' ? 'API' : 'CLI'} · ${item.name}${model ? ` · ${model}` : ''}${reasoningEffort ? ` · ${reasoningEffort}` : ''}`)
         await Promise.all([loadDetail(selectedId), loadAgents(selectedId, true)])
       } catch (problem) {
         setError(problem.message || String(problem))
@@ -916,7 +929,7 @@ export function createMainAgents(React, glass, Choice) {
                       cliCards.length
                         ? cliCards.map(item => h(QuickExecutor, {
                             key: item.id,
-                            item,
+                            item: {...item, currentModel: selected.executor_kind === 'cli' && selected.executor_id === item.id ? selected.model : '', currentEffort: selected.executor_kind === 'cli' && selected.executor_id === item.id ? detail?.reasoning_effort || '' : ''},
                             active: selected.executor_kind === 'cli' && selected.executor_id === item.id,
                             disabled: busy || archived || !!selectionBusy,
                             busy: selectionBusy === `cli:${item.id}:${item.selected_model || ''}`,

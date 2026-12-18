@@ -2100,3 +2100,5 @@
   box-shadow: 0 0 0 2px rgba(37, 99, 235, .15);
 }
 
+
+.ma-cli-defaults{font-size:12px;color:#55738d;padding:7px 10px}.ma-cli-override{display:grid;gap:7px;padding:10px;border:1px solid rgba(119,174,216,.28);border-radius:12px;background:rgba(238,248,255,.7)}.ma-cli-override input{min-width:0;width:100%;box-sizing:border-box;border:1px solid rgba(89,153,210,.3);border-radius:8px;padding:8px 10px;font:inherit}.ma-model-chips{display:flex;flex-wrap:wrap;gap:6px}.ma-model-chips button{border:1px solid rgba(89,153,210,.25);border-radius:999px;background:rgba(230,244,255,.72);color:#326286;padding:4px 9px;font:inherit;font-size:12px;cursor:pointer}

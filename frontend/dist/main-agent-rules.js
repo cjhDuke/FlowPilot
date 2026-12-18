@@ -9,6 +9,9 @@ const BILLING_LABELS = {
 }
 
 const BILLING_ITEMS = Object.entries(BILLING_LABELS).map(([value, label]) => ({value, label}))
+const EFFORT_LABELS = {'': '跟随 CLI / Magpie 默认', low: '低 (low)', medium: '中 (medium)', high: '高 (high)', xhigh: '极高 (xhigh)', max: '最高 (max)'}
+function effortLabel(value) { return EFFORT_LABELS[value] || value }
+function effortItems(efforts = []) { return [{value: '', label: EFFORT_LABELS['']}, ...efforts.map(value => ({value, label: effortLabel(value)}))] }
 const MODE_ITEMS = [
   {value: 'readonly', label: '只读检查'},
   {value: 'code', label: '可修改 Worktree'},
@@ -36,6 +39,9 @@ function moneyLabel(value) {
 function itemPayload(item, overrides = {}) {
   return {
     enabled: item.enabled ?? true,
+    display_name: item.display_name || '',
+    model: item.selected_model || '',
+    reasoning_effort: item.reasoning_effort || '',
     source: item.source || '',
     billing: item.billing || (item.kind === 'api' ? 'api' : 'unknown'),
     strengths: item.strengths || '',
@@ -103,6 +109,7 @@ export function createMainAgentRules(React, glass, Choice) {
     onToggle,
     onRemove,
     onTest,
+    onCreatePreset,
   }) {
     const changed = field => value => onDraft(field, value)
     const invocation = item.invocation || {}
@@ -122,7 +129,9 @@ export function createMainAgentRules(React, glass, Choice) {
             h('strong', null, item.name),
             h('small', null, item.kind === 'api'
               ? `${String(item.protocol || '').toUpperCase()} · ${item.models?.length || 0} 个模型`
-              : `${item.custom ? '自定义 Harness' : '内置 Harness'}${item.version ? ` · ${item.version}` : ''}`))),
+              : item.is_preset
+                ? `预设 · 基于 ${item.base_name || item.base_executor_id}${item.version ? ` · ${item.version}` : ''}`
+                : `${item.custom ? '自定义 Harness' : '内置 Harness'}${item.version ? ` · ${item.version}` : ''}`))),
         h('div', {className: 'mar-head-actions'},
           h('span', {className: `mar-availability${item.available ? ' ready' : ''}`},
             item.available ? '可调用' : (item.reason || '未就绪')),
@@ -142,6 +151,8 @@ export function createMainAgentRules(React, glass, Choice) {
         }, item.workspace_access?.label || '项目文件夹不可访问'),
         h('span', null, moneyLabel(item.billing)),
         h('span', null, item.main_mode === 'readonly' ? '只读' : '可写'),
+        item.kind === 'cli' && h('span', null, `模型 ${item.selected_model || '跟随默认'}`),
+        item.kind === 'cli' && (item.supports_reasoning_effort || item.reasoning_effort) && h('span', null, `思考 ${item.reasoning_effort ? effortLabel(item.reasoning_effort) : '跟随默认'}`),
         h('span', null, scores)),
 
       expanded && !editing && h(React.Fragment, null,
@@ -172,6 +183,7 @@ export function createMainAgentRules(React, glass, Choice) {
             'aria-expanded': expanded,
           }, expanded ? '收起详情' : '展开详情'),
           h(Button, {type: 'button', size: 'sm', onClick: () => onEdit(item)}, '编辑规则'),
+          item.kind === 'cli' && h(Button, {type: 'button', size: 'sm', onClick: () => onCreatePreset(item)}, '复制为新预设'),
           item.kind === 'cli' && expanded && h(Button, {
             type: 'button',
             size: 'sm',
@@ -192,7 +204,14 @@ export function createMainAgentRules(React, glass, Choice) {
           onSave(item, draft)
         },
       },
-        h('div', {className: 'mar-editor-grid'},
+        item.kind === 'cli' && h('label', null, '显示名称', h('input', {type: 'text', maxLength: 120, value: draft.display_name || '', onChange: event => changed('display_name')(event.target.value), placeholder: '留空使用默认名称，例如 Codex · 强推理'})),
+      item.kind === 'cli' && h('label', null, '模型（留空跟随 CLI / Magpie 默认）',
+        h('input', {type: 'text', maxLength: 200, value: draft.model || '', onChange: event => changed('model')(event.target.value), placeholder: '留空跟随 CLI / Magpie 默认，可自由输入模型名或路由组'}),
+        h('div', {className: 'mar-model-chips'}, ...(item.recommended_models || item.models || []).map(model => h('button', {key: model, type: 'button', onClick: () => changed('model')(model)}, model)), draft.model && h('button', {type: 'button', onClick: () => changed('model')('')}, '恢复默认'))),
+      item.kind === 'cli' && h('label', null, '思考强度', item.supports_reasoning_effort
+        ? h(Choice, {value: draft.reasoning_effort || '', items: effortItems(item.reasoning_efforts), onValueChange: changed('reasoning_effort')})
+        : h('small', {className: 'mar-field-hint'}, '该 CLI 暂不支持命令行思考强度参数（将跟随 CLI / Magpie 默认）')),
+      h('div', {className: 'mar-editor-grid'},
           h('label', null, '计费方式',
             h(Choice, {
               value: draft.billing || 'unknown',
@@ -213,7 +232,7 @@ export function createMainAgentRules(React, glass, Choice) {
             value: draft.source || '',
             maxLength: 60,
             onChange: event => changed('source')(event.target.value),
-            placeholder: '例如 OpenAI、Anthropic、Google、DeepSeek',
+            placeholder: '例如 OpenAI、Anthropic、Google、DeepSeek（走 Magpie 跨厂商时填实际模型厂商）',
           })),
         h('div', {className: 'mar-editor-two'},
           h('label', null, '擅长',
@@ -294,7 +313,7 @@ export function createMainAgentRules(React, glass, Choice) {
           h('div', null,
             h('span', {className: 'mar-route-label'}, '首选'),
             h('strong', null, preferred?.name || '未配置'),
-            preferred && h('small', null, `${preferred.source} · ${preferred.available ? '可用' : preferred.reason}`)),
+            preferred && h('small', null, [preferred.source, preferred.selected_model || '', preferred.reasoning_effort ? `思考:${preferred.reasoning_effort}` : '', preferred.available ? '可用' : preferred.reason].filter(Boolean).join(' · '))),
           h('div', null,
             h('span', {className: 'mar-route-label'}, '备选顺序'),
             fallbackItems.length
@@ -453,7 +472,7 @@ export function createMainAgentRules(React, glass, Choice) {
         h('div', {className: 'mar-route-cell'},
           h('span', {className: 'mar-route-label'}, '首选执行器'),
           h('strong', {className: preferred ? '' : 'muted'}, preferred?.name || '未配置'),
-          preferred && h('small', null, `${preferred.source} · ${preferred.available ? '可用' : preferred.reason}`)),
+          preferred && h('small', null, [preferred.source, preferred.selected_model || '', preferred.reasoning_effort ? `思考:${preferred.reasoning_effort}` : '', preferred.available ? '可用' : preferred.reason].filter(Boolean).join(' · '))),
         h('div', {className: 'mar-route-cell'},
           h('span', {className: 'mar-route-label'}, '备选顺序'),
           fallbackItems.length
@@ -702,7 +721,36 @@ export function createMainAgentRules(React, glass, Choice) {
           h('span', null, '在工具完成前，API 仍不能读写项目文件夹；CLI 继续使用自身原生目录访问。')))))
   }
 
-  function ExecutorPicker({open, catalog, adding, onClose, onAdd}) {
+  function CliPresetModal({open, baseClis, initial, saving, onClose, onSubmit}) {
+    const [values, setValues] = useState({base_executor_id: '', display_name: '', model: '', reasoning_effort: '', source: '', main_mode: 'code', billing: 'unknown', aesthetic: null, cost: null, intelligence: null})
+    useEffect(() => {
+      if (open) setValues({base_executor_id: initial?.base_executor_id || initial?.id || baseClis[0]?.id || '', display_name: '', model: initial?.selected_model || '', reasoning_effort: initial?.reasoning_effort || '', source: initial?.source || '', main_mode: initial?.main_mode || 'code', billing: initial?.billing || 'unknown', aesthetic: initial?.aesthetic ?? null, cost: initial?.cost ?? null, intelligence: initial?.intelligence ?? null})
+    }, [open, initial, baseClis])
+    useEffect(() => {
+      if (!open) return undefined
+      const close = event => { if (event.key === 'Escape') onClose() }
+      window.addEventListener('keydown', close)
+      return () => window.removeEventListener('keydown', close)
+    }, [open, onClose])
+    if (!open) return null
+    const change = field => value => setValues(current => ({...current, [field]: value}))
+    const currentBase = baseClis.find(item => item.id === values.base_executor_id) || baseClis[0]
+    const models = currentBase?.recommended_models || currentBase?.models || []
+    return h('div', {className: 'mar-picker-backdrop', onMouseDown: event => {if (event.target === event.currentTarget) onClose()}},
+      h('section', {className: 'mar-preset-modal', role: 'dialog', 'aria-modal': 'true', 'aria-label': '新建 CLI 预设'},
+        h('header', {className: 'mar-picker-head'}, h('div', null, h('h2', null, '新建 CLI 预设'), h('p', null, '基于现有 CLI 创建独立的模型与思考强度配置。')), h('button', {type: 'button', className: 'mar-picker-close', onClick: onClose, 'aria-label': '关闭'}, '×')),
+        h('form', {className: 'mar-preset-form', onSubmit: event => {event.preventDefault(); onSubmit(values)}},
+          h('label', null, '底层 CLI', h(Choice, {value: values.base_executor_id, items: baseClis.map(c => ({value: c.id, label: `${c.name}${c.available ? '' : '（未就绪）'}`})), onValueChange: change('base_executor_id')})),
+          h('label', null, '预设名称（必填）', h('input', {type: 'text', maxLength: 120, required: true, value: values.display_name, onChange: event => change('display_name')(event.target.value), placeholder: '例如 Codex · 强推理 或 Claude via Magpie · DeepSeek'})),
+          h('label', null, '模型（可选）', h('input', {type: 'text', maxLength: 200, value: values.model, onChange: event => change('model')(event.target.value), placeholder: '留空跟随 CLI / Magpie 默认，可自由输入模型名或路由组'}), h('div', {className: 'mar-model-chips'}, ...models.map(model => h('button', {key: model, type: 'button', onClick: () => change('model')(model)}, model)))),
+          h('label', null, '思考强度', currentBase?.supports_reasoning_effort ? h(Choice, {value: values.reasoning_effort, items: effortItems(currentBase.reasoning_efforts), onValueChange: change('reasoning_effort')}) : h('small', {className: 'mar-field-hint'}, '该 CLI 暂不支持命令行思考强度参数（将跟随 CLI / Magpie 默认）')),
+          h('label', null, '来源', h('input', {type: 'text', maxLength: 60, value: values.source, onChange: event => change('source')(event.target.value), placeholder: '例如 OpenAI、Anthropic、DeepSeek'})),
+          h('div', {className: 'mar-editor-grid'}, h('label', null, '工作区权限', h(Choice, {value: values.main_mode, items: MODE_ITEMS, onValueChange: change('main_mode')})), h('label', null, '计费方式', h(Choice, {value: values.billing, items: BILLING_ITEMS, onValueChange: change('billing')}))),
+          h('div', {className: 'mar-score-editor'}, ...['aesthetic', 'cost', 'intelligence'].map((field, i) => h('label', {key: field}, ['审美', '成本', '智力'][i], h('input', {type: 'number', min: 1, max: 10, value: values[field] ?? '', placeholder: '可选 1–10', onChange: event => change(field)(event.target.value === '' ? null : Math.max(1, Math.min(10, Number(event.target.value))))})))),
+          h('footer', {className: 'mar-editor-actions'}, h('span', null, ''), h('div', null, h(Button, {type: 'button', size: 'sm', onClick: onClose}, '取消'), h(Button, {type: 'submit', size: 'sm', variant: 'filled', disabled: saving}, saving ? '创建中…' : '创建预设'))))))
+  }
+
+  function ExecutorPicker({open, catalog, adding, onClose, onAdd, onCreatePreset}) {
     useEffect(() => {
       if (!open) return undefined
       const closeOnEscape = event => {
@@ -745,8 +793,8 @@ export function createMainAgentRules(React, glass, Choice) {
             h('div', {className: 'mar-candidate-head'},
               h('strong', null, group.title),
               h('span', null, group.description)),
-            (catalog[group.kind] || []).length
-              ? catalog[group.kind].map(item => {
+            (group.kind === 'cli' ? (catalog[group.kind] || []).filter(item => !item.is_preset) : (catalog[group.kind] || [])).length
+              ? (group.kind === 'cli' ? (catalog[group.kind] || []).filter(item => !item.is_preset) : catalog[group.kind]).map(item => {
                   const detail = item.kind === 'api'
                     ? `${String(item.protocol || '').toUpperCase()} · ${item.models?.length || 0} 个模型`
                     : (item.description || `${item.custom ? '自定义' : '内置'} Harness`)
@@ -761,6 +809,7 @@ export function createMainAgentRules(React, glass, Choice) {
                       h('small', null, detail),
                       h('em', {className: item.available ? 'ready' : ''},
                         item.available ? '本机可调用' : (item.reason || '当前未就绪'))),
+                    item.kind === 'cli' && h('div', {className: 'mar-candidate-actions'}, h(Button, {type: 'button', size: 'sm', onClick: () => onCreatePreset(item)}, '＋ 新建预设')) ,
                     item.added
                       ? h('span', {className: 'mar-added'}, '已加入')
                       : h(Button, {
@@ -834,6 +883,8 @@ export function createMainAgentRules(React, glass, Choice) {
     const [tab, setTab] = useState('capabilities')
     const [savingModules, setSavingModules] = useState(false)
     const [pickerOpen, setPickerOpen] = useState(false)
+    const [presetBase, setPresetBase] = useState(null)
+    const [savingPreset, setSavingPreset] = useState(false)
     const [adding, setAdding] = useState('')
     const [removing, setRemoving] = useState('')
     const [expanded, setExpanded] = useState('')
@@ -880,11 +931,23 @@ export function createMainAgentRules(React, glass, Choice) {
       !== JSON.stringify((data.settings.modules || []).map(modulePayload))
     ), [modules, data.settings.modules])
 
+    function createPreset(item) { setPresetBase(item) }
+
+    async function submitPreset(values) {
+      setSavingPreset(true); setError('')
+      try { await request('/main-agent-rules/cli-presets', {method: 'POST', body: JSON.stringify(values)}); setPresetBase(null); setNotice(`已创建 CLI 预设“${values.display_name}”。`); await load(true) }
+      catch (problem) { setError(problem.message || String(problem)) }
+      finally { setSavingPreset(false) }
+    }
+
     function beginEdit(item) {
       setEditing(keyOf(item))
       setExpanded(keyOf(item))
       setDraft({
         enabled: item.enabled,
+        display_name: item.display_name || '',
+        model: item.selected_model || '',
+        reasoning_effort: item.reasoning_effort || '',
         source: item.source || '',
         billing: item.billing || (item.kind === 'api' ? 'api' : 'unknown'),
         strengths: item.strengths || '',
@@ -907,6 +970,9 @@ export function createMainAgentRules(React, glass, Choice) {
         await request(`/main-agent-rules/${item.kind}/${encodeURIComponent(item.id)}`, {
           method: 'PUT',
           body: JSON.stringify(itemPayload(item, {
+            display_name: values.display_name || '',
+            model: values.model || '',
+            reasoning_effort: values.reasoning_effort || '',
             source: values.source || '',
             billing: values.billing || '',
             strengths: values.strengths || '',
@@ -1122,6 +1188,7 @@ export function createMainAgentRules(React, glass, Choice) {
               onToggle: toggleItem,
               onRemove: removeItem,
               onTest: testCli,
+              onCreatePreset: createPreset,
             }))))
       : null
 
@@ -1230,6 +1297,8 @@ export function createMainAgentRules(React, glass, Choice) {
         adding,
         onClose: () => setPickerOpen(false),
         onAdd: addItem,
-      }))
+        onCreatePreset: createPreset,
+      }),
+      h(CliPresetModal, {open: !!presetBase, baseClis: (data.candidates?.cli || []).filter(item => !item.is_preset), initial: presetBase, saving: savingPreset, onClose: () => setPresetBase(null), onSubmit: submitPreset}))
   }
 }
