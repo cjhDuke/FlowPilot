@@ -1,6 +1,7 @@
 import json
 import sqlite3
 import subprocess
+import threading
 from contextlib import closing, contextmanager
 
 import pytest
@@ -8,6 +9,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import github_issues
+import github_issue_sync
 import github_pr
 import kanban
 import providers
@@ -1017,6 +1019,8 @@ def test_github_board_claim_assigns_current_user_before_worktree(
         }, "acme/demo")
 
     monkeypatch.setattr(github_issues, "update_issue", update_issue)
+    monkeypatch.setattr(github_issues, "pull_issue", lambda conn, repo_path, card_data, remote="upstream":
+        github_issues.normalize_issue(raw, "acme/demo"))
     target = tmp_path / "github-claim-worktree"
     claimed = client.post(f"/api/kanban/{card['id']}/claim", json={
         "path": str(target), "branch": "feat/github-claim",
@@ -1026,6 +1030,108 @@ def test_github_board_claim_assigns_current_user_before_worktree(
     assert saved["status"] == "doing" and saved["assignee"] == "octocat"
     assert (target / "feat-github-claim").is_dir()
     assert updates[0]["status"] == "doing" and updates[0]["assignee"] == "octocat"
+
+
+def test_github_board_claim_rejects_remote_claim_and_refreshes_local(
+    api_service, tmp_path, monkeypatch,
+):
+    client, _ = api_service
+    repo, _ = _claim_repository(tmp_path)
+    client.put("/api/kanban/settings", json={"repo": str(repo), "source": "github"})
+    raw = {
+        "number": 10, "title": "远端已被领取", "body": "", "state": "open",
+        "labels": [{"name": "priority:medium"}], "assignees": [],
+        "html_url": "https://github.com/acme/demo/issues/10",
+        "created_at": "2026-12-17T08:00:00Z",
+        "updated_at": "2026-12-17T09:00:00Z",
+    }
+    monkeypatch.setattr(github_issues, "pull_issues", lambda conn, repo_path, remote="upstream": {
+        "repository": {"full_name": "acme/demo", "html_url": "https://github.com/acme/demo"},
+        "issues": [github_issues.normalize_issue(raw, "acme/demo")],
+    })
+    assert client.post("/api/kanban/github/sync", json={}).status_code == 200
+    card = client.get("/api/kanban", params={"repo": str(repo)}).json()[0]
+    assert card["status"] == "backlog"
+
+    claimed_raw = {
+        **raw,
+        "labels": [{"name": "fp:doing"}, {"name": "priority:medium"}],
+        "assignees": [{"login": "hubot"}],
+        "updated_at": "2026-12-17T10:00:00Z",
+    }
+    monkeypatch.setattr(github_issues, "pull_issue", lambda conn, repo_path, card_data, remote="upstream":
+        github_issues.normalize_issue(claimed_raw, "acme/demo"))
+    monkeypatch.setattr(github_issues, "current_login", lambda conn: "octocat")
+    monkeypatch.setattr(github_issues, "update_issue", lambda *args, **kwargs: pytest.fail("不应写回已被领取的 Issue"))
+
+    target = tmp_path / "blocked-worktree"
+    response = client.post(f"/api/kanban/{card['id']}/claim", json={
+        "path": str(target), "branch": "feat/blocked",
+    })
+    assert response.status_code == 409
+    assert "hubot" in response.json()["detail"]
+    refreshed = client.get("/api/kanban", params={"repo": str(repo)}).json()[0]
+    assert refreshed["status"] == "doing" and refreshed["assignee"] == "hubot"
+    assert not target.exists()
+
+
+def test_github_board_auto_sync_pulls_remote_updates(api_service, tmp_path, monkeypatch):
+    client, _ = api_service
+    repo, _ = _claim_repository(tmp_path)
+    client.put("/api/kanban/settings", json={"repo": str(repo), "source": "github"})
+    raw = {
+        "number": 11, "title": "自动同步", "body": "", "state": "open",
+        "labels": [{"name": "priority:medium"}], "assignees": [],
+        "html_url": "https://github.com/acme/demo/issues/11",
+        "created_at": "2026-12-17T08:00:00Z",
+        "updated_at": "2026-12-17T09:00:00Z",
+    }
+    monkeypatch.setattr(github_issues, "pull_issues", lambda conn, repo_path, remote="upstream": {
+        "repository": {"full_name": "acme/demo", "html_url": "https://github.com/acme/demo"},
+        "issues": [github_issues.normalize_issue(raw, "acme/demo")],
+    })
+    assert client.post("/api/kanban/github/sync", json={}).status_code == 200
+
+    raw.update({
+        "labels": [{"name": "fp:doing"}, {"name": "priority:medium"}],
+        "assignees": [{"login": "hubot"}],
+        "updated_at": "2026-12-17T10:00:00Z",
+    })
+    auto = github_issue_sync.GithubIssueAutoSync(client.app.state.connect, interval=0.05)
+    result = auto.sync_once()
+    assert result["updated"] == 1
+    assert auto.snapshot()["last_result"]["updated"] == 1
+    refreshed = client.get("/api/kanban", params={"repo": str(repo)}).json()[0]
+    assert refreshed["status"] == "doing" and refreshed["assignee"] == "hubot"
+
+
+def test_github_issue_auto_sync_loop_runs_until_stopped(monkeypatch):
+    calls = []
+    done = threading.Event()
+
+    def fake_sync(connect, require_github=True):
+        assert require_github is False
+        calls.append(1)
+        if len(calls) >= 2:
+            done.set()
+        return {"repository": "acme/demo", "imported": 0, "updated": 0,
+                "unchanged": 0, "total": 0, "synced": "2026-12-18T00:00:00+00:00"}
+
+    monkeypatch.setattr(kanban, "sync_github_board", fake_sync)
+    auto = github_issue_sync.GithubIssueAutoSync(object(), interval=0.01).start()
+    try:
+        assert done.wait(2)
+    finally:
+        auto.stop()
+    assert len(calls) >= 2
+    assert auto.snapshot()["enabled"] is False
+
+
+def test_app_factory_enables_auto_sync_status(tmp_path):
+    with TestClient(create_app(tmp_path / "auto-sync.sqlite3", start_auto_sync=True)) as client:
+        status = client.get("/api/kanban/github/auto-sync").json()
+        assert status["enabled"] is True
+        assert status["interval_seconds"] == 30.0
 
 
 def test_github_board_decomposition_creates_issues(api_service, tmp_path, monkeypatch):

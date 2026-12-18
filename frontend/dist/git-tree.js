@@ -3976,6 +3976,7 @@ export function createGitTree(React, glass, request, Choice) {
     const [busy, setBusy] = useState(false)
     const [error, setError] = useState('')
     const [refresh, setRefresh] = useState(0)
+    const [refreshing, setRefreshing] = useState(false)
     const [selectedCommit, setSelectedCommit] = useState('')
     const [notice, setNotice] = useState('')
     const [githubStatus, setGithubStatus] = useState(null)
@@ -4086,7 +4087,10 @@ export function createGitTree(React, glass, request, Choice) {
         }
         setError(String(problem))
       }).finally(() => {
-        if (live) setBusy(false)
+        if (live) {
+          setBusy(false)
+          setRefreshing(false)
+        }
       })
       return () => { live = false }
     }, [path, integration, focusState, scope, refresh])
@@ -4336,8 +4340,16 @@ export function createGitTree(React, glass, request, Choice) {
               : githubStatus?.connected && forkReady
                 ? '查看 Pull Requests 或创建新的 PR'
                 : '配置 GitHub 并管理 Pull Request'}),
-          btn(null, () => setRefresh(value => value + 1), {size: 'sm', icon: icons.refresh,
-            'aria-label': '刷新 Git 信息', title: '刷新 Git 信息'}))),
+          btn(null, () => {
+            if (refreshing) return
+            setRefreshing(true)
+            setRefresh(value => value + 1)
+          }, {
+            size: 'sm', icon: icons.refresh, disabled: refreshing,
+            className: 'git-refresh-btn' + (refreshing ? ' spinning' : ''),
+            'aria-label': '刷新 Git 信息', 'aria-busy': refreshing,
+            title: refreshing ? '正在刷新 Git 信息…' : '刷新 Git 信息',
+          }))),
       (chooser || error) && h('form', {className: 'git-repo-form',
         onSubmit: event => { event.preventDefault(); applyPath() }},
       h('span', {className: 'git-repo-form-icon'}, icons.folder),

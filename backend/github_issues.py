@@ -224,6 +224,20 @@ def pull_issues(conn, repo_path, remote="upstream"):
     return {"repository": info, "issues": cards}
 
 
+def pull_issue(conn, repo_path, card, remote="upstream"):
+    """Fetch the latest remote state of one linked GitHub Issue."""
+    token, _ = _connection(conn)
+    info = _issue_repo_info(repo_path, card, remote)
+    number = int(card.get("github_number") or 0)
+    if number <= 0:
+        raise github_pr.GitHubError("这条需求没有关联 GitHub Issue。", 409, "not_linked")
+    with github_pr._make_client(token) as client:
+        raw = github_pr._request_json(
+            client, "GET", f"{github_pr._repo_path(info)}/issues/{number}", token,
+        )
+    return normalize_issue(raw, info["full_name"])
+
+
 def create_issue(conn, repo_path, card, remote="upstream"):
     token, _ = _connection(conn)
     info = repo_info(repo_path, remote)
