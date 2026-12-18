@@ -240,6 +240,11 @@
 .git-dirty.on{background:#fbece3;color:#9a522c}
 .git-view-tools{display:flex;align-items:center;gap:8px;flex:none}
 .git-view-switch{--lg-segment-track:#657ea42e;--lg-segment-thumb:#ffffffdb}
+.git-refresh-btn.spinning svg{
+  animation:git-refresh-spin .75s linear infinite;transform-origin:50% 50%;
+}
+@keyframes git-refresh-spin{to{transform:rotate(360deg)}}
+@media(prefers-reduced-motion:reduce){.git-refresh-btn.spinning svg{animation:none}}
 .git-repo-form{
   display:flex;align-items:center;gap:6px;padding:5px 6px 5px 11px;
   border:1px solid #ffffffc4;border-radius:25px;background:#f6faffb8;
