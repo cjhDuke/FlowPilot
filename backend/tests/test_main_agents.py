@@ -1,6 +1,7 @@
 import json
 import subprocess
 import threading
+from types import SimpleNamespace
 from time import sleep
 from uuid import uuid4
 
@@ -1652,3 +1653,154 @@ def test_main_agent_sessions_can_be_archived_restored_and_deleted_without_resync
     assert recreated.status_code == 200, recreated.text
     assert recreated.json()["id"] != agent["id"]
     assert recreated.json()["archived"] is False
+
+
+def test_cli_presets_keep_independent_model_effort_source_and_route(tmp_path, monkeypatch):
+    client, _ = service(tmp_path)
+    agents = codex_cli_agents()
+    for agent in agents:
+        agent["category"] = "cli"
+        agent["models"] = ["gpt-5.4", "gpt-5.4-mini"]
+        agent["reasoning_efforts"] = ["low", "high"]
+        agent["supports_reasoning_effort"] = True
+    monkeypatch.setattr(cli_agents, "list_agents", lambda conn=None, probe_versions=False: agents)
+    presets = []
+    for item in [
+        {"base_executor_id":"codex", "display_name":"Codex 强推理", "model":"gpt-5.4", "reasoning_effort":"high", "source":"OpenAI"},
+        {"base_executor_id":"codex", "display_name":"Codex 轻量", "model":"gpt-5.4-mini", "reasoning_effort":"low", "source":"OpenAI"},
+        {"base_executor_id":"child-cli", "display_name":"Child via DeepSeek", "model":"deepseek-chat", "source":"DeepSeek"},
+        {"base_executor_id":"child-cli", "display_name":"Child low effort", "model":"deepseek-chat", "reasoning_effort":"low", "source":"DeepSeek"},
+    ]:
+        response = client.post(f"{WORKBENCH}/main-agent-rules/cli-presets", json=item)
+        assert response.status_code == 200, response.text
+        presets.append(response.json())
+    strong, light, blank, child_low = presets
+    rulebook = client.get(f"{WORKBENCH}/main-agent-rules").json()
+    ids = {item["id"] for item in rulebook["cli"]}
+    assert {p["id"] for p in presets} <= ids
+    assert "gpt-5.4" in strong["invocation"]["write"] and 'model_reasoning_effort="high"' in strong["invocation"]["write"]
+    assert "gpt-5.4-mini" in light["invocation"]["readonly"] and 'model_reasoning_effort="low"' in light["invocation"]["readonly"]
+    assert "--model deepseek-chat" in blank["invocation"]["write"]
+    assert "--effort" not in blank["invocation"]["write"]
+    route = client.put(f"{WORKBENCH}/main-agent-routes/independent_review", json={
+        "permission":"readonly", "preferred":{"kind":"cli", "executor_id":blank["id"]}, "fallbacks":[],
+        "hard_conditions":{"worktree_access":True,"source_differs":True,"min_aesthetic":None}, "expected_output":"审查结论"})
+    assert route.status_code == 200, route.text
+    assert route.json()["preferred_detail"]["source"] == "DeepSeek"
+    root, worktree, branch = repo_with_worktree(tmp_path)
+    requirement_id = insert_claimed_requirement(client, root, worktree, branch)
+    agent = client.post(f"{WORKBENCH}/main-agents/from-requirement/{requirement_id}").json()
+    child_route = client.put(f"{WORKBENCH}/main-agent-routes/implementation_general", json={
+        "permission":"code", "preferred":{"kind":"cli", "executor_id":child_low["id"]}, "fallbacks":[],
+        "hard_conditions":{"worktree_access":True,"source_differs":False,"min_aesthetic":None}, "expected_output":"改动"})
+    assert child_route.status_code == 200, child_route.text
+    with client.app.state.connect() as conn:
+        parent = main_agents._public_agent(conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent["id"],)).fetchone())
+        queued = main_agents._create_subtask(conn, parent, "", {
+            "title":"preset child", "task_type":"implementation_general", "instruction":"implement", "scope":"backend only"})
+        conn.commit()
+    harness_calls = []
+    def run_preset_child(**kwargs):
+        harness_calls.append((kwargs["executor_id"], kwargs["model"], kwargs["reasoning_effort"]))
+        return SimpleNamespace(ok=True, text="done", error="", exit_code=0, commands=[], file_changes=[])
+    monkeypatch.setattr(main_agents.harness, "run_cli_harness", run_preset_child)
+    main_agents._run_subtask(client.app.state.connect, agent["id"], queued["task_id"])
+    assert harness_calls == [("child-cli", "deepseek-chat", "low")]
+    chosen = client.put(f"{WORKBENCH}/main-agents/{agent['id']}/executor", json={"kind":"cli","executor_id":strong["id"]})
+    assert chosen.status_code == 200, chosen.text
+    assert chosen.json()["harness_type"] == "codex_app_server"
+    assert chosen.json()["model"] == "gpt-5.4"
+    assert chosen.json()["reasoning_effort"] == "high"
+    codex_calls = []
+    def run_preset_turn(**kwargs):
+        codex_calls.append((kwargs["model"], kwargs["reasoning_effort"]))
+        kwargs["on_event"]({"type":"thread_ready", "external_session_id":"preset-session", "external_turn_id":""})
+        kwargs["on_event"]({"type":"turn_started", "external_session_id":"preset-session", "external_turn_id":"preset-turn"})
+        kwargs["on_event"]({"type":"agent_message", "text":"完成", "item_id":"preset-reply", "external_session_id":"preset-session", "external_turn_id":"preset-turn"})
+        return {"harness_type":"codex_app_server", "external_session_id":"preset-session", "external_turn_id":"preset-turn", "reply":"完成"}
+    monkeypatch.setattr(codex_main_agent, "run_turn", run_preset_turn)
+    sent = client.post(f"{WORKBENCH}/main-agents/{agent['id']}/messages", json={"content":"test preset model routing"})
+    assert sent.status_code == 202, sent.text
+    wait_for_main_agent(client, agent["id"], replies=1)
+    assert codex_calls == [("gpt-5.4", "high")]
+    overridden = client.put(f"{WORKBENCH}/main-agents/{agent['id']}/executor", json={"kind":"cli","executor_id":strong["id"],"model":"","reasoning_effort":"","override_defaults":True})
+    assert overridden.status_code == 200, overridden.text
+    assert overridden.json()["model"] == ""
+    assert overridden.json()["reasoning_effort"] == ""
+    assert client.delete(f"{WORKBENCH}/main-agent-rules/cli/{strong['id']}").status_code == 409
+    assert client.delete(f"{WORKBENCH}/main-agent-rules/cli/{blank['id']}").status_code == 409
+
+
+def test_cli_third_party_api_custom_key_encrypted_and_resolved(tmp_path, monkeypatch):
+    client, _ = service(tmp_path)
+    monkeypatch.setattr(key_store, "protect_secret", lambda secret, context: ("cipher:" + secret).encode())
+    monkeypatch.setattr(key_store, "unprotect_secret", lambda cipher, context: bytes(cipher).decode().removeprefix("cipher:"))
+    agents = codex_cli_agents()
+    for item in agents:
+        item["category"] = "cli"
+    monkeypatch.setattr(cli_agents, "list_agents", lambda conn=None, probe_versions=False: agents)
+    payload = {
+        "base_executor_id": "child-cli", "display_name": "Custom endpoint",
+        "api_mode": "custom", "api_base_url": "http://127.0.0.1:3425/v1",
+        "api_key": "secret-test-key",
+    }
+    response = client.post(f"{WORKBENCH}/main-agent-rules/cli-presets", json=payload)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["has_api_key"] is True
+    assert body["api_key_hint"] != "secret-test-key"
+    assert "secret-test-key" not in response.text
+    executor_id = body["id"]
+    with client.app.state.connect() as conn:
+        assert main_agents._resolve_cli_api_env(conn, executor_id) == {
+            "OPENAI_API_KEY": "secret-test-key",
+            "OPENAI_BASE_URL": "http://127.0.0.1:3425/v1",
+        }
+    for clear, expected in [(False, True), (True, False)]:
+        updated = client.put(f"{WORKBENCH}/main-agent-rules/cli/{executor_id}", json={
+            "display_name": "Custom endpoint", "model": "", "reasoning_effort": "",
+            "source": "", "billing": "unknown", "strengths": "", "limitations": "",
+            "responsibilities": [], "main_mode": "code", "enabled": True,
+            "api_mode": "custom", "api_profile_id": "",
+            "api_base_url": "http://127.0.0.1:3425/v1", "api_key": None,
+            "clear_api_key": clear,
+        })
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["has_api_key"] is expected
+
+
+def test_task_route_overrides_model_and_effort_for_same_cli(tmp_path, monkeypatch):
+    client, _ = service(tmp_path)
+    agents = codex_cli_agents()
+    for item in agents:
+        item["category"] = "cli"
+        item["models"] = ["gpt-6.3-astra", "gpt-6-luna"]
+        item["reasoning_efforts"] = ["low", "high"]
+        item["supports_reasoning_effort"] = True
+    monkeypatch.setattr(cli_agents, "list_agents", lambda conn=None, probe_versions=False: agents)
+    created = []
+    for name, model, effort in [
+        ("Planning route", "gpt-6.3-astra", "high"),
+        ("Research route", "gpt-6-luna", "low"),
+    ]:
+        result = client.post(f"{WORKBENCH}/main-agent-rules/cli-presets", json={
+            "base_executor_id": "codex", "display_name": name,
+            "model": model, "reasoning_effort": effort,
+        })
+        assert result.status_code == 200, result.text
+        created.append(result.json())
+    for task_type, item in zip(("requirement_planning", "code_research"), created):
+        saved = client.put(f"{WORKBENCH}/main-agent-routes/{task_type}", json={
+            "permission": "readonly", "preferred": {
+                "kind": "cli", "executor_id": item["id"],
+                "model": item["selected_model"], "reasoning_effort": item["reasoning_effort"],
+            }, "fallbacks": [],
+            "hard_conditions": {"worktree_access": True, "source_differs": False, "min_aesthetic": None},
+            "expected_output": "调研结论",
+        })
+        assert saved.status_code == 200, saved.text
+    routes = {item["task_type"]: item for item in client.get(f"{WORKBENCH}/main-agent-rules").json()["routes"]}
+    assert routes["requirement_planning"]["preferred_detail"]["route_model"] == "gpt-6.3-astra"
+    assert routes["requirement_planning"]["preferred_detail"]["route_reasoning_effort"] == "high"
+    assert routes["code_research"]["preferred_detail"]["route_model"] == "gpt-6-luna"
+    assert routes["code_research"]["preferred_detail"]["route_reasoning_effort"] == "low"
