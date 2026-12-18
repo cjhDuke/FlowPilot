@@ -1,3 +1,4 @@
+import {request as agentRequest} from './main-agents.js'
 import {
   COLUMNS, PRIORITIES, PRIORITY_LABELS, STATUS_LABELS,
   agentConnection, claimBranchName, decompositionAgentOptions, decompositionPayload, moveCard,
@@ -122,7 +123,7 @@ export function createKanban(React, glass, request, Choice) {
   const btn = (label, onClick, props = {}) => h(Button, {type: 'button', onClick, ...props}, label)
   const GitHubPR = createGitHubPR(React, glass, request, Choice)
 
-  function Card({card, onEdit, onMove, onClaim, onDispatch, onDragStart, onDragOver, onDrop, dragging, dropBefore, blockedBy = []}) {
+  function Card({card, onEdit, onMove, onClaim, onDispatch, onSession, onDragStart, onDragOver, onDrop, dragging, dropBefore, blockedBy = []}) {
     const repoName = pathName(card.repo)
     return h('article', {
       className: 'kanban-card' + (dragging ? ' dragging' : '') + (dropBefore ? ' drop-before' : ''),
@@ -173,6 +174,10 @@ export function createKanban(React, glass, request, Choice) {
             ? `需先完成 ${blockedBy.join('、')} 才能领取`
             : '先检查 main，再创建分支和 worktree',
           onClick: event => { event.stopPropagation(); onClaim(card)}}, '领取'),
+        card.worktree && card.status === 'doing' && onSession && h('button', {
+          type: 'button', className: 'kanban-claim-btn', title: '打开对应需求的主 Agent',
+          onClick: event => { event.stopPropagation(); onSession(card) }
+        }, '主 Agent'),
         onDispatch && h('button', {
           type: 'button',
           className: 'kanban-claim-btn',
@@ -228,7 +233,7 @@ export function createKanban(React, glass, request, Choice) {
               h('i', {'aria-hidden': true}))))))
   }
 
-  return function Kanban({models, onDispatch, onOpenMainAgent} = {}) {
+  return function Kanban({models, onDispatch, onOpenMainAgent, onGuide, onGit} = {}) {
     const [cards, setCards] = useState(null)
     const [query, setQuery] = useState('')
     const [editing, setEditing] = useState(null)
@@ -290,6 +295,20 @@ export function createKanban(React, glass, request, Choice) {
       })
       return () => { live = false }
     }, [])
+
+    async function openSession(card) {
+      try {
+        const {items} = await agentRequest('/main-agents')
+        const session = items.find(item => item.requirement_id === card.id)
+        if (!session) {
+          setError('未找到对应会话，请在主 Agent 页面检查已归档会话或同步需求。')
+          return
+        }
+        onOpenMainAgent(session.id, Boolean(session.executor_kind))
+      } catch (problem) {
+        setError(problem.message)
+      }
+    }
 
     async function loadGitHubStatus() {
       const query = boardRepo ? '?repo=' + encodeURIComponent(boardRepo) : ''
@@ -618,7 +637,7 @@ export function createKanban(React, glass, request, Choice) {
         rememberClaimMemory(boardRepo, path)
         setNotice(`已领取「${saved.title}」，分支 ${saved.branch} 已创建。工作树位置：${saved.worktree}`)
         setClaiming(null)
-        if (saved.main_agent_id && onOpenMainAgent) onOpenMainAgent(saved.main_agent_id)
+        if (saved.main_agent_id && onOpenMainAgent) onOpenMainAgent(saved.main_agent_id, saved.main_agent_status !== 'needs_selection')
       } catch (problem) {
         setClaimError(String(problem))
       } finally {
@@ -775,6 +794,7 @@ export function createKanban(React, glass, request, Choice) {
           h(SearchField, {className: 'kanban-search', value: query, onValueChange: setQuery,
             placeholder: '搜索需求、负责人或标签…', 'aria-label': '搜索需求'}),
           h('div', {className: 'kanban-toolbar-buttons'},
+            onGuide && btn('领取与交付', onGuide, {size: 'sm'}),
             workflowGroups.length > 0 && h('button', {
               type: 'button',
               className: 'kanban-progress-trigger',
@@ -802,7 +822,7 @@ export function createKanban(React, glass, request, Choice) {
         h('div', {className: 'kanban-cards'},
           grouped[column.id].map(card => h(Card, {key: card.id, card,
             blockedBy: pendingDependencies(card),
-            onEdit: openEdit, onMove: shift, onClaim: openClaim, onDispatch,
+            onEdit: openEdit, onMove: shift, onClaim: openClaim, onDispatch, onSession: onOpenMainAgent && openSession,
             onDragStart, onDragOver: onCardDragOver,
             onDrop: (event, status, before) => onDrop(event, status, before),
             dragging: dragging === card.id,
@@ -936,6 +956,9 @@ export function createKanban(React, glass, request, Choice) {
         h('p', {className: 'kanban-agent-note'},
           '会自动在这个根目录下按分支名创建子文件夹（例如 feat/xxx → feat-xxx）。'
           + '同一项目仓库会记住上一次填写的根目录；如果 main 不一致，将不会创建分支或工作树，需求仍留在“待办”。'),
+        onGit && claimError.includes('本地 main 与') && h('div', {className: 'kanban-claim-repo'},
+          h('span', null, '先核对 main 的上游，再同步主线。若已分叉，请保留本地提交并请组员协助。'),
+          btn('前往 Git 树', onGit, {size: 'sm'})),
         claimError && h('p', {className: 'kanban-error', role: 'alert'}, claimError))),
       h(Modal, {className: 'fp-dialog kanban-dialog kanban-repo-dialog', open: repoOpen,
         title: '需求看板项目路径', closeButton: false, dismissible: !repoBusy,
