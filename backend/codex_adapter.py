@@ -19,7 +19,16 @@ def executable():
             for binary in vendor.glob("codex-win32-*/vendor/*/bin/codex.exe"):
                 if binary.is_file():
                     return str(binary)
-        return shutil.which("codex.exe")
+        binary = shutil.which("codex.exe")
+        local = os.environ.get("LOCALAPPDATA")
+        if binary or not local:
+            return binary
+        # 从资源管理器启动时，Codex 桌面版的版本目录可能不在 PATH 中。
+        root = Path(local) / "OpenAI" / "Codex" / "bin"
+        candidates = [root / "codex.exe", *root.glob("*/codex.exe")]
+        latest = max((p for p in candidates if p.is_file()),
+                     key=lambda p: p.stat().st_mtime_ns, default=None)
+        return str(latest) if latest else None
     return shutil.which("codex")
 
 
