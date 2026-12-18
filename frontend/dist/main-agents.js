@@ -199,7 +199,8 @@ export function createMainAgents(React, glass, Choice) {
           h('span', {title: agent.branch}, '⑂ ', agent.branch),
           h('span', {title: agent.worktree_path}, '▱ ', leafName(agent.worktree_path))),
         agent.last_message?.content && h('p', {className: 'ma-agent-preview'},
-          agent.last_message.content.replace(/\s+/g, ' ').slice(0, 76))),
+          agent.last_message.role === 'tool' ? '工具执行记录' :
+            agent.last_message.content.replace(/[#*`|]/g, '').replace(/\s+/g, ' ').trim().slice(0, 76))),
       h('div', {className: 'ma-agent-actions'},
         archived
           ? h('button', {
@@ -309,6 +310,52 @@ export function createMainAgents(React, glass, Choice) {
         h('span', null, route.delegate_status || '当前会话仍由页面选中的主 Agent 执行器处理。')))
   }
 
+  const actions = {
+    read_file: '读取文件', list_files: '浏览目录', search_code: '搜索代码', run_command: '运行命令',
+    write_file: '写入文件', apply_patch: '修改文件', delegate_task: '派发子任务',
+    wait_tasks: '等待子任务', list_tasks: '查看任务进度', update_context_notes: '更新会话笔记',
+  }
+
+  function describeActivity(event) {
+    const data = event.data || {}
+    const args = data.args || {}
+    const tool = data.tool || data.name
+    const command = data.command || args.command
+    if (command) {
+      const script = String(command)
+      if (/\b(pytest|vitest|npm test|node --test)\b/i.test(script)) return '运行测试'
+      if (/\bgit (status|diff|log)\b/i.test(script)) return '核对 Git 变更'
+      if (/\b(rg|Select-String|grep)\b/i.test(script)) return '搜索代码'
+      if (/\b(Get-Content|read_text|cat)\b/i.test(script)) return '读取文件'
+      if (/\b(Get-ChildItem|ls|dir)\b/i.test(script)) return '浏览目录'
+      return '运行终端命令'
+    }
+    const target = args.title || args.path || args.query
+    const label = actions[tool] || (tool ? '调用工具' : event.title)
+    return [label, target && String(target).slice(0, 64)].filter(Boolean).join(' · ')
+  }
+
+  function EventSummary({events}) {
+    const [open, setOpen] = useState(false)
+    const count = kind => events.filter(e => e.kind === kind).length
+    const failed = e => e.kind === 'error' || e.data?.ok === false ||
+      e.data?.result?.ok === false || (e.data?.exit_code != null && e.data.exit_code !== 0)
+    const errors = events.filter(failed).length
+    return h('details', {className: 'ma-terminal-log ma-run-log', onToggle: e => setOpen(e.currentTarget.open)},
+      h('summary', null,
+        h('strong', null, '执行过程'),
+        h('span', null, '最近 ', events.length, ' 条'),
+        count('tool_call') > 0 && h('span', null, count('tool_call'), ' 次工具调用'),
+        count('command') > 0 && h('span', null, count('command'), ' 条命令'),
+        errors > 0 && h('span', {className: 'ma-terminal-failure'}, errors, ' 条异常')),
+      open && h('div', {className: 'ma-event-list'}, events.slice().reverse().map(ev =>
+        h('details', {key: ev.id, className: 'ma-event-detail'},
+          h('summary', null, failed(ev) && h('span', {className: 'ma-terminal-failure'}, '异常 · '),
+            formatTime(ev.created), ev.actor === 'sub_agent' ? ' · 子 Agent · ' : ' · 主 Agent · ',
+            describeActivity(ev), ev.kind === 'tool_result' ? ' · 结果' : ''),
+          h('pre', null, [ev.title, ev.detail, ev.data?.command].filter(Boolean).join('\n'))))))
+  }
+
   function groupLogMessages(messages) {
     const rows = []
     for (const message of messages) {
@@ -320,12 +367,15 @@ export function createMainAgents(React, glass, Choice) {
         tool_result: '协作工具',
         file_change: '文件修改',
         subtask_summary: '子任务汇总',
+        subtask_status: '子任务动态',
       }[event]
       if (!label && message.role !== 'tool') {
         rows.push(message)
         continue
       }
-      const title = [label || '工具记录', tool].filter(Boolean).join(' · ')
+      const title = event === 'command_call' ? describeActivity({data: message.metadata})
+        : event === 'command_result' && rows.at(-1)?.entries?.at(-1)?.metadata?.event === 'command_call'
+          ? rows.at(-1).logTitle : actions[tool] || label || '工具记录'
       const last = rows.at(-1)
       if (last?.logTitle === title) last.entries.push(message)
       else rows.push({id: message.id, logTitle: title, entries: [message]})
@@ -435,12 +485,15 @@ export function createMainAgents(React, glass, Choice) {
     const [detailLoading, setDetailLoading] = useState(false)
     const [error, setError] = useState('')
     const [notice, setNotice] = useState('')
-    const [draft, setDraft] = useState('')
+    const [drafts, setDrafts] = useState({})
+    const draft = drafts[selectedId] || ''
+    const setDraft = value => setDrafts(items => ({...items, [selectedId]: value}))
     const [sending, setSending] = useState(false)
     const [cancelling, setCancelling] = useState(false)
     const [selectionBusy, setSelectionBusy] = useState('')
     const [syncing, setSyncing] = useState(false)
-    const [eventsExpanded, setEventsExpanded] = useState(false)
+    const conversation = useRef(null)
+    const follow = useRef(true)
     const [rebindOpen, setRebindOpen] = useState(false)
     const [rebindLoading, setRebindLoading] = useState(false)
     const [rebindData, setRebindData] = useState(null)
@@ -519,7 +572,9 @@ export function createMainAgents(React, glass, Choice) {
 
     useEffect(() => {
       if (!selectedId) return
-      setEventsExpanded(false)
+      follow.current = true
+      setDetail(null)
+      setNotice('')
       setRebindOpen(false)
       setRebindPath('')
       setRebindData(null)
@@ -638,6 +693,7 @@ export function createMainAgents(React, glass, Choice) {
       event.preventDefault()
       const content = draft.trim()
       if (!content || !selectedId || sending || selected?.archived) return
+      follow.current = true
       setSending(true)
       setError('')
       try {
@@ -733,19 +789,24 @@ export function createMainAgents(React, glass, Choice) {
       }
     }
 
-    const selected = detail || agents.find(agent => agent.id === selectedId)
+    const selected = (detail?.id === selectedId && detail) || agents.find(agent => agent.id === selectedId)
     const busy = ['queued', 'running'].includes(selected?.status)
     const archived = Boolean(selected?.archived)
     const archivedCount = agents.filter(agent => agent.archived).length
     const activeCount = agents.length - archivedCount
     const visibleAgents = agents.filter(agent => showArchived ? agent.archived : !agent.archived)
-    const packet = detail?.context_packet || selected?.context_packet || {}
+    const packet = selected?.context_packet || {}
     const requirement = packet.requirement || {}
     const workspace = packet.workspace || {}
-    const messages = detail?.messages || []
-    const events = Array.isArray(detail?.events) ? detail.events : []
-    const latestEvent = events.length > 0 ? events[events.length - 1] : null
-    const displayedEvents = eventsExpanded ? events : events.slice(-12)
+    const messages = selected?.messages || []
+    const events = selected?.events || []
+    const currentTurn = messages.findLast(item => item.role === 'user')
+    const latestEvent = events.findLast(item => item.turn_message_id === currentTurn?.id)
+    const lastMessage = messages.at(-1)
+    useEffect(() => {
+      const el = conversation.current
+      if (el && follow.current) el.scrollTop = el.scrollHeight
+    }, [selectedId, view, lastMessage?.id])
     const tasks = Array.isArray(packet.tasks) ? packet.tasks : []
     const apiCards = executors.api || []
     const cliCards = executors.cli || []
@@ -841,7 +902,7 @@ export function createMainAgents(React, glass, Choice) {
               h('header', {className: 'ma-detail-head'},
                 h('div', null,
                   h('span', {className: 'ma-eyebrow'}, `REQUIREMENT ${selected.requirement_id.slice(0, 8).toUpperCase()}`),
-                  h('h2', null, selected.requirement_title),
+                  h('h2', {title: selected.requirement_title}, selected.requirement_title),
                   h('div', {className: 'ma-binding-row'},
                     h('span', {className: 'ma-binding branch', title: selected.branch}, '分支 ', h('strong', null, selected.branch)),
                     h('span', {className: 'ma-binding path', title: selected.worktree_path}, 'Worktree ', h('strong', null, leafName(selected.worktree_path))),
@@ -1015,12 +1076,17 @@ export function createMainAgents(React, glass, Choice) {
                   h('div', null,
                     h('span', {className: 'ma-panel-index'}, '03'),
                     h('h3', null, '主 Agent 会话'),
-                    h('p', null, '会话不会自动开始；选择执行器后保持等待，只有你发送消息才会调用模型或 CLI。')),
+                    view === 'conversation' && selected.executor_kind && h('span', {className: 'ma-runtime-hint'},
+                      modeLabel(selected), ' · ', runStatusOf(selected).label),
+                    h('p', null, '发送后开始执行，点开记录可查看原始输出。')),
                   h('div', {className: 'ma-chat-panel-tools'},
                     h('span', {className: 'ma-message-count'}, messages.length, ' 条消息'),
                     view === 'conversation'
                       && h(Button, {type: 'button', size: 'sm', onClick: () => changeView('setup')}, '执行器配置'))),
-                h('div', {className: 'ma-messages'},
+                h('div', {className: 'ma-messages', ref: conversation, onScroll: e => {
+                  const el = e.currentTarget
+                  follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40
+                }},
                   !messages.length && h('div', {className: 'ma-ready-card'},
                     h('span', {className: 'ma-ready-icon'}, '✓'),
                     h('div', null,
@@ -1032,7 +1098,7 @@ export function createMainAgents(React, glass, Choice) {
                     if (message.entries) return h(ActivityLog, {key: message.id, title: message.logTitle, entries: message.entries})
                     const event = message.metadata?.event || ''
                     if (event === 'route') return h(RouteMessage, {key: message.id, message})
-                    if (['subtask_status', 'cancelled', 'run_error'].includes(event)) {
+                    if (['cancelled', 'run_error'].includes(event)) {
                       return h(ToolEventMessage, {key: message.id, message})
                     }
                     return h('article', {
@@ -1049,51 +1115,7 @@ export function createMainAgents(React, glass, Choice) {
                         ? h(AgentReply, {text: message.content})
                         : h('div', {className: 'ma-message-body'}, message.content))
                   }),
-                  busy && h('div', {className: 'ma-thinking'},
-                    h('i', null), h('i', null), h('i', null),
-                    h('span', null,
-                      selected.run_status === 'cancelling' ? '正在取消外部执行…'
-                        : selected.status === 'queued' ? '已进入执行队列…'
-                          : latestEvent ? `正在执行：${latestEvent.title}`
-                            : selected.harness_type === 'codex_app_server'
-                              ? 'Codex CLI 正在结构化会话中推进，协作工具调用会同步到这里…'
-                              : '主 Agent 正在推进，可能正在派发或等待子 Agent…')),
-                  events.length > 0 && h('section', {className: 'ma-panel ma-event-board'},
-                    h('div', {className: 'ma-event-head'},
-                      h('div', null,
-                        h('span', {className: 'ma-panel-index'}, 'EV'),
-                        h('h3', null, '执行过程'),
-                        h('p', null, `${events.length} 条记录`)),
-                      events.length > 12 && h(Button, {
-                        type: 'button',
-                        size: 'sm',
-                        onClick: () => setEventsExpanded(prev => !prev),
-                      }, eventsExpanded ? '折叠最近 12 条' : `展开全部 (${events.length})`)),
-                    h('div', {className: 'ma-event-list'},
-                      displayedEvents.map(ev => {
-                        const actorLabel = ev.actor === 'sub_agent' ? '子 Agent' : '主 Agent'
-                        const kindMap = {
-                          tool_call: '工具',
-                          tool_result: '结果',
-                          file_change: '文件',
-                          command: '命令',
-                          error: '错误',
-                          progress: '进度',
-                          text: '输出',
-                        }
-                        const kindLabel = kindMap[ev.kind] || ev.kind || '记录'
-                        const detailStr = typeof ev.detail === 'string' ? ev.detail : ev.detail ? JSON.stringify(ev.detail, null, 2) : ''
-                        return h('article', {key: ev.id || `${ev.created}-${ev.title}`, className: `ma-event-item ma-event-kind-${ev.kind || 'text'}`},
-                          h('div', {className: 'ma-event-item-top'},
-                            h('div', {className: 'ma-event-badges'},
-                              h('span', {className: `ma-event-actor ma-event-actor-${ev.actor || 'main'}`}, actorLabel),
-                              h('span', {className: `ma-event-kind ma-event-kind-${ev.kind || 'text'}`}, kindLabel)),
-                            h('span', {className: 'ma-event-time'}, formatTime(ev.created))),
-                          h('strong', {className: 'ma-event-title'}, ev.title),
-                          detailStr && h('details', {className: 'ma-event-detail'},
-                            h('summary', null, '查看详情'),
-                            h('pre', null, detailStr)))
-                      }))),
+                  events.length > 0 && h(EventSummary, {events, key: selectedId}),
                   tasks.length > 0 && h('section', {className: 'ma-task-board'},
                     h('div', {className: 'ma-task-head'},
                       h('strong', null, '子 Agent 任务'),
@@ -1114,9 +1136,16 @@ export function createMainAgents(React, glass, Choice) {
                           h('pre', null, task.error || task.result)))
                     }))),
                 h('form', {className: 'ma-composer', onSubmit: sendMessage},
+                  busy && h('div', {className: 'ma-thinking ma-live', role: 'status'},
+                    h('i', null), h('i', null), h('i', null),
+                    h('span', null, selected.run_status === 'cancelling' ? '正在取消执行'
+                      : selected.status === 'queued' ? '已进入执行队列'
+                      : latestEvent ? (latestEvent.actor === 'sub_agent' ? '子 Agent · ' : '主 Agent · ') + describeActivity(latestEvent)
+                      : lastMessage?.metadata?.event === 'command_call'
+                        ? describeActivity({data: lastMessage.metadata}) : '主 Agent 正在处理任务')),
                   h('textarea', {
                     value: draft,
-                    rows: 3,
+                    rows: 2,
                     maxLength: 12000,
                     disabled: busy || archived || !selected.executor_kind,
                     onChange: event => setDraft(event.target.value),
@@ -1135,7 +1164,7 @@ export function createMainAgents(React, glass, Choice) {
                     'aria-label': '给主 Agent 发送消息',
                   }),
                   h('div', {className: 'ma-composer-foot'},
-                    h('span', null, 'Ctrl / ⌘ + Enter 发送 · 不自动提交 Git'),
+                    h('span', null, draft.length ? draft.length + ' / 12000 · Ctrl + Enter 发送' : 'Enter 换行 · Ctrl / ⌘ + Enter 发送'),
                     h('div', {className: 'ma-composer-actions'},
                       busy && h(Button, {
                         type: 'button',

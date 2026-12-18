@@ -15,6 +15,7 @@
 }
 
 .ma-roster {
+  min-height: 0;
   min-width: 0;
   display: flex;
   flex-direction: column;
@@ -127,6 +128,7 @@
 }
 
 .ma-agent-item {
+  flex-shrink: 0;
   display: block;
   width: 100%;
   min-width: 0;
@@ -1345,6 +1347,68 @@
 .ma-table-scroll tbody tr:nth-child(even) { background: #f7faff; }
 .ma-table-scroll tr > :first-child { min-width: 6em; }
 
+.ma-page { grid-template-rows: minmax(0, 1fr); }
+.ma-view-conversation .ma-workspace { min-height: 0; overflow-y: auto; }
+.ma-view-conversation .ma-chat-panel { min-height: 345px; }
+.ma-view-conversation .ma-head-actions { display: none; }
+.ma-view-conversation .ma-runtime-strip { display: none; }
+.ma-view-conversation .ma-detail-head .ma-binding:not(.branch) { display: none; }
+.ma-view-conversation .ma-detail-head > div:first-child h2 { width: 100%; }
+.ma-view-conversation .ma-head-state small { max-width: 180px; }
+.ma-view-conversation .ma-head-state { min-width: 0; }
+.ma-view-conversation .ma-chat-panel > .ma-panel-head { flex-wrap: wrap; }
+.ma-view-conversation .ma-chat-panel > .ma-panel-head p { display: none; }
+.ma-chat-panel .ma-panel-head > div:first-child { display: flex; align-items: center; flex-wrap: wrap; }
+.ma-chat-panel .ma-panel-head h3 { white-space: nowrap; margin: 0; }
+.ma-chat-panel .ma-panel-head p { flex-basis: 100%; }
+.ma-page .ma-terminal-log > summary::after, .ma-page .ma-event-detail > summary::after { display: none; }
+.ma-run-log .ma-event-detail:has(.ma-terminal-failure) { background: #fff2ed; }
+.ma-run-log .ma-event-list .ma-event-detail { padding: 3px 6px; border-radius: 6px; }
+.ma-run-log .ma-event-list .ma-event-detail summary { font-size: 12px; color: #315a93; font-weight: 500; }
+.ma-view-conversation .ma-runtime-hint { font-size: 11px; color: #526c8d; }
+.ma-runtime-hint { margin-left: 10px; }
+.ma-view-conversation .ma-composer-foot { flex-wrap: wrap; }
+.ma-view-conversation .ma-chat-panel-tools { flex-wrap: wrap; }
+@media(max-width:740px) {
+  .ma-page { grid-template-rows: auto minmax(0, 1fr); }
+  .ma-roster-tip, .ma-view-conversation .ma-agent-actions { display: none; }
+  .ma-view-conversation .ma-detail-head .ma-binding-row { display: none; }
+}
+.ma-view-conversation .ma-detail-head { flex-wrap: wrap; gap: 8px; }
+.ma-view-conversation .ma-detail-head > div:first-child { flex: 1 1 210px; }
+.ma-view-conversation .ma-detail-head h2 { max-width: 100%; }
+.ma-view-conversation .ma-head-state { flex-wrap: wrap; gap: 8px; }
+.ma-view-conversation .ma-head-state small { overflow-wrap: anywhere; }
+.ma-view-conversation .ma-binding-row { min-width: 0; max-width: 100%; flex-wrap: wrap; }
+.ma-chat-panel .ma-composer {
+  flex: none;
+  padding: 9px 12px;
+  background: linear-gradient(120deg, #fff, #f1f6ff);
+  transition: border-color .15s, box-shadow .15s;
+}
+.ma-chat-panel .ma-composer:focus-within {
+  border-color: #87acee;
+  box-shadow: 0 0 0 3px #2563eb12;
+}
+.ma-chat-panel .ma-composer textarea {
+  min-height: 48px;
+  max-height: min(22vh, 180px);
+  field-sizing: content;
+  resize: none;
+  line-height: 1.55;
+  padding: 5px;
+}
+.ma-live { padding: 4px 6px; overflow-wrap: anywhere; }
+.ma-live span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ma-chat-panel .ma-run-log { width: 100%; background: #f5f9ff; border-radius: 12px; border: 1px solid #dce8f8; }
+.ma-run-log > summary { padding: 10px 12px; flex-wrap: wrap; }
+.ma-run-log .ma-event-list { padding: 0 12px 12px; max-height: 235px; overflow: auto; }
+.ma-run-log .ma-event-detail summary { overflow-wrap: anywhere; line-height: 1.6; }
+.ma-messages > .ma-message { flex-shrink: 0; }
+.ma-view-conversation .ma-message-assistant { max-width: min(96%, 940px); background: #f7faff; }
+.ma-view-conversation .ma-message-assistant:has(.ma-table-scroll) { max-width: 100%; }
+.ma-view-conversation .ma-message-user { box-shadow: 0 3px 8px #2563eb16; }
+
 .ma-terminal-log {
   flex: none;
   width: 92%;
@@ -1791,6 +1855,7 @@
     align-items: flex-start;
     flex-direction: column;
   }
+  .ma-view-conversation .ma-detail-head > div:first-child { flex-basis: auto; width: 100%; }
   .ma-view-conversation .ma-detail-head h2 {
     max-width: 100%;
     white-space: normal;
