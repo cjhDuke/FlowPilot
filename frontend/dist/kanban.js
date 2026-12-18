@@ -1,7 +1,7 @@
 import {
   COLUMNS, PRIORITIES, PRIORITY_LABELS, STATUS_LABELS,
   agentConnection, claimBranchName, decompositionAgentOptions, decompositionPayload, moveCard,
-  parseTags, sortCards, visibleCards,
+  kanbanCacheKey, parseTags, sortCards, visibleCards,
 } from './kanban-model.js'
 import {createGitHubPR} from './github-pr.js'
 
@@ -229,8 +229,7 @@ export function createKanban(React, glass, request, Choice) {
   }
 
   return function Kanban({models, onDispatch, onOpenMainAgent} = {}) {
-    const [cards, setCards] = useState(() =>
-      readKanbanCache(readKanbanRepo())?.cards || null)
+    const [cards, setCards] = useState(null)
     const [query, setQuery] = useState('')
     const [editing, setEditing] = useState(null)
     const [confirm, setConfirm] = useState(null)
@@ -261,6 +260,7 @@ export function createKanban(React, glass, request, Choice) {
     const [claimError, setClaimError] = useState('')
     const [dragging, setDragging] = useState('')
     const [drop, setDrop] = useState(null)
+    const boardCacheKey = kanbanCacheKey(boardRepo, boardSource, githubRemote)
     const drag = useRef(null)
     const ignoreClick = useRef(false)
     const mutating = useRef(false)
@@ -327,7 +327,7 @@ export function createKanban(React, glass, request, Choice) {
         setCards([])
         return () => { live = false }
       }
-      const cached = readKanbanCache(boardRepo)
+      const cached = readKanbanCache(boardCacheKey)
       setCards(cached?.cards || null)
       const query = encodeURIComponent(boardRepo)
       async function load(background = false) {
@@ -354,11 +354,11 @@ export function createKanban(React, glass, request, Choice) {
         window.clearInterval(timer)
         window.removeEventListener('focus', focused)
       }
-    }, [boardRepo, boardSource])
+    }, [boardRepo, boardCacheKey])
 
     useEffect(() => {
-      if (boardRepo && Array.isArray(cards)) rememberKanbanCards(boardRepo, cards)
-    }, [boardRepo, cards])
+      if (boardCacheKey && Array.isArray(cards)) rememberKanbanCards(boardCacheKey, cards)
+    }, [boardCacheKey, cards])
 
     useEffect(() => {
       if (!agentId || !agentOptions.some(item => item.value === agentId)) setAgentId(preferredAgent)
@@ -474,11 +474,14 @@ export function createKanban(React, glass, request, Choice) {
         const repo = saved.repo || ''
         const source = saved.source || sourceDraft
         const remote = saved.github_remote || remoteDraft
+        const previousCacheKey = kanbanCacheKey(boardRepo, boardSource, githubRemote)
+        const nextCacheKey = kanbanCacheKey(repo, source, remote)
         setGithubTarget(saved.github_target || null)
         setGithubRemote(remote)
         rememberKanbanRepo(repo)
-        KANBAN_CARDS_CACHE.delete(boardRepo)
-        KANBAN_CARDS_CACHE.delete(repo)
+        KANBAN_CARDS_CACHE.delete(previousCacheKey)
+        KANBAN_CARDS_CACHE.delete(nextCacheKey)
+        setCards(null)
         setBoardSource(source)
         setBoardRepo(repo)
         if (saved.repo) {

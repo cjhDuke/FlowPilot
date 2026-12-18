@@ -40,6 +40,8 @@ const STATUS = {
   queued: {label: '排队中', tone: 'busy'},
   running: {label: '执行中', tone: 'busy'},
   error: {label: '执行失败', tone: 'error'},
+  cancelled: {label: '已取消', tone: 'idle'},
+  timeout: {label: '已超时', tone: 'error'},
   done: {label: '已完成', tone: 'ready'},
   failed: {label: '失败', tone: 'error'},
 }
@@ -66,35 +68,101 @@ function executorSummary(agent) {
   return `${kind} · ${agent.executor_name || agent.executor_id}${model}`
 }
 
+const RUN_STATUS = {
+  idle: {label: '未运行', tone: 'idle'},
+  queued: {label: '排队中', tone: 'busy'},
+  starting: {label: '启动中', tone: 'busy'},
+  running: {label: '运行中', tone: 'busy'},
+  cancelling: {label: '取消中', tone: 'busy'},
+  completed: {label: '已完成', tone: 'ready'},
+  cancelled: {label: '已取消', tone: 'idle'},
+  timeout: {label: '已超时', tone: 'error'},
+  failed: {label: '失败', tone: 'error'},
+}
+
+function runStatusOf(agent) {
+  return RUN_STATUS[agent?.run_status] || {label: agent?.run_status || '未运行', tone: 'idle'}
+}
+
+function harnessLabel(agent) {
+  if (agent?.harness_type === 'codex_app_server') return 'Codex App Server 结构化会话'
+  if (agent?.harness_type === 'api_tools') return 'API 工具调用'
+  if (agent?.harness_type === 'cli_oneshot') return 'CLI 一次性执行'
+  return agent?.executor_kind ? '尚未启动' : '尚未选择'
+}
+
+function modeLabel(agent) {
+  return agent?.execution_mode === 'readonly' ? '只读' : '可在 Worktree 读写'
+}
+
 export function createMainAgents(React, glass, Choice) {
   const h = React.createElement
   const {useCallback, useEffect, useMemo, useRef, useState} = React
   const {Button, SegmentedControl} = glass
 
-  function StatusBadge({agent}) {
-    const state = statusOf(agent)
+  function StatusBadge({agent, archived = false}) {
+    const state = archived ? {label: '已归档', tone: 'idle'} : statusOf(agent)
     return h('span', {className: `ma-status ma-status-${state.tone}`},
       h('i', null), state.label)
   }
 
-  function AgentListItem({agent, active, onSelect}) {
-    return h('button', {
-      type: 'button',
-      className: `ma-agent-item${active ? ' active' : ''}`,
-      onClick: () => onSelect(agent.id),
+  function AgentListItem({
+    agent,
+    active,
+    archived,
+    actionBusy,
+    onSelect,
+    onArchive,
+    onRestore,
+    onDelete,
+  }) {
+    const executing = ['queued', 'running'].includes(agent.status)
+    const disabled = executing || Boolean(actionBusy)
+    return h('article', {
+      className: `ma-agent-item${active ? ' active' : ''}${archived ? ' archived' : ''}`,
+      role: 'listitem',
     },
-      h('div', {className: 'ma-agent-item-top'},
-        h('span', {className: 'ma-agent-orb'}, h('i', null), h('i', null)),
-        h('div', {className: 'ma-agent-item-title'},
-          h('strong', null, agent.requirement_title),
-          h('small', null, agent.requirement_id.slice(0, 8))),
-        h(StatusBadge, {agent})),
-      h('p', {className: 'ma-agent-executor'}, executorSummary(agent)),
-      h('div', {className: 'ma-agent-meta'},
-        h('span', {title: agent.branch}, '⑂ ', agent.branch),
-        h('span', {title: agent.worktree_path}, '▱ ', leafName(agent.worktree_path))),
-      agent.last_message?.content && h('p', {className: 'ma-agent-preview'},
-        agent.last_message.content.replace(/\s+/g, ' ').slice(0, 76)))
+      h('button', {
+        type: 'button',
+        className: 'ma-agent-open',
+        onClick: () => onSelect(agent.id),
+        'aria-current': active ? 'true' : undefined,
+      },
+        h('div', {className: 'ma-agent-item-top'},
+          h('span', {className: 'ma-agent-orb'}, h('i', null), h('i', null)),
+          h('div', {className: 'ma-agent-item-title'},
+            h('strong', null, agent.requirement_title),
+            h('small', null, agent.requirement_id.slice(0, 8))),
+          h(StatusBadge, {agent, archived})),
+        h('p', {className: 'ma-agent-executor'}, executorSummary(agent)),
+        h('div', {className: 'ma-agent-meta'},
+          h('span', {title: agent.branch}, '⑂ ', agent.branch),
+          h('span', {title: agent.worktree_path}, '▱ ', leafName(agent.worktree_path))),
+        agent.last_message?.content && h('p', {className: 'ma-agent-preview'},
+          agent.last_message.content.replace(/\s+/g, ' ').slice(0, 76))),
+      h('div', {className: 'ma-agent-actions'},
+        archived
+          ? h('button', {
+              type: 'button',
+              className: 'ma-agent-action',
+              disabled,
+              title: executing ? '主 Agent 正在执行，暂不能恢复。' : '恢复到会话列表',
+              onClick: () => onRestore(agent),
+            }, actionBusy === 'restore' ? '恢复中…' : '恢复')
+          : h('button', {
+              type: 'button',
+              className: 'ma-agent-action',
+              disabled,
+              title: executing ? '主 Agent 正在执行，暂不能归档。' : '移出会话列表，可随时恢复',
+              onClick: () => onArchive(agent),
+            }, actionBusy === 'archive' ? '归档中…' : '归档'),
+        h('button', {
+          type: 'button',
+          className: 'ma-agent-action danger',
+          disabled,
+          title: executing ? '主 Agent 正在执行，暂不能删除。' : '永久删除这条会话记录',
+          onClick: () => onDelete(agent),
+        }, actionBusy === 'delete' ? '删除中…' : '删除')))
   }
 
   function QuickExecutor({item, active, disabled, busy, onChoose}) {
@@ -167,6 +235,75 @@ export function createMainAgents(React, glass, Choice) {
         h('span', null, route.delegate_status || '当前会话仍由页面选中的主 Agent 执行器处理。')))
   }
 
+  function ToolEventMessage({message}) {
+    const meta = message.metadata || {}
+    const event = meta.event || ''
+    const format = value => {
+      if (typeof value === 'string') return value
+      try { return JSON.stringify(value ?? {}, null, 2) } catch { return String(value ?? '') }
+    }
+    const eventLabel = {
+      tool_call: '协作工具调用',
+      tool_result: '协作工具结果',
+      command_call: 'Codex 终端调用',
+      command_result: 'Codex 终端结果',
+      file_change: 'Codex 文件修改',
+      subtask_status: '子任务状态',
+      subtask_summary: '子任务汇总',
+      cancelled: '执行已取消',
+      run_error: '执行失败',
+    }[event] || '执行事件'
+    const tone = event === 'run_error' || meta.success === false || meta.status === 'failed'
+      ? ' error'
+      : event === 'cancelled' ? ' muted'
+        : event === 'subtask_status' ? ` task-${meta.status || 'queued'}` : ''
+    let detail = ''
+    if (event === 'tool_call') {
+      detail = format(meta.arguments || {})
+    } else if (event === 'tool_result') {
+      detail = format(meta.result ?? message.content)
+    } else if (event === 'command_call') {
+      detail = meta.command || message.content
+    } else if (event === 'command_result') {
+      detail = [
+        meta.command ? `$ ${meta.command}` : '',
+        meta.exit_code == null ? '' : `exit code: ${meta.exit_code}`,
+        message.content || '',
+      ].filter(Boolean).join('\n')
+    } else if (event === 'file_change') {
+      detail = format(meta.changes || [])
+    } else if (event === 'subtask_status') {
+      const subtaskState = {
+        queued: '等待执行',
+        running: '正在执行',
+        done: '已完成',
+        failed: '执行失败',
+      }[meta.status] || meta.status || '状态更新'
+      detail = [
+        meta.title || meta.task_id || '',
+        subtaskState,
+        meta.executor_name || meta.executor_id || '',
+      ].filter(Boolean).join(' · ')
+    } else if (event === 'subtask_summary') {
+      detail = format((meta.tasks || []).map(task => ({
+        task_id: task.task_id,
+        title: task.title,
+        status: task.status,
+        executor: task.executor,
+        result: task.result,
+        error: task.error,
+      })))
+    } else {
+      detail = message.content
+    }
+    return h('article', {className: `ma-tool-event${tone}`},
+      h('div', {className: 'ma-tool-event-head'},
+        h('strong', null,
+          meta.tool ? `${eventLabel} · ${meta.tool}` : eventLabel),
+        h('span', null, formatTime(message.created))),
+      h('pre', null, detail || message.content || '（无内容）'))
+  }
+
   return function MainAgents({
     initialAgentId = '',
     onOpenAgentRules,
@@ -184,6 +321,7 @@ export function createMainAgents(React, glass, Choice) {
     const [notice, setNotice] = useState('')
     const [draft, setDraft] = useState('')
     const [sending, setSending] = useState(false)
+    const [cancelling, setCancelling] = useState(false)
     const [selectionBusy, setSelectionBusy] = useState('')
     const [syncing, setSyncing] = useState(false)
     const [eventsExpanded, setEventsExpanded] = useState(false)
@@ -193,6 +331,8 @@ export function createMainAgents(React, glass, Choice) {
     const [rebindPath, setRebindPath] = useState('')
     const [rebindBusy, setRebindBusy] = useState(false)
     const [deleteBusy, setDeleteBusy] = useState(false)
+    const [showArchived, setShowArchived] = useState(false)
+    const [agentAction, setAgentAction] = useState('')
     const [localView, setLocalView] = useState(initialView)
     const view = controlledView || localView
     const changeView = next => {
@@ -201,6 +341,8 @@ export function createMainAgents(React, glass, Choice) {
     }
     const selectedRef = useRef('')
     selectedRef.current = selectedId
+    const showArchivedRef = useRef(false)
+    showArchivedRef.current = showArchived
 
     const loadExecutors = useCallback(async () => {
       const data = await request('/main-agents/executors')
@@ -213,15 +355,20 @@ export function createMainAgents(React, glass, Choice) {
     const loadAgents = useCallback(async (preferredId = '', silent = false) => {
       if (!silent) setLoading(true)
       try {
-        const data = await request('/main-agents')
+        const data = await request('/main-agents?view=all')
         const items = Array.isArray(data?.items) ? data.items : []
         setAgents(items)
+        if (preferredId && items.some(item => item.id === preferredId && item.archived) && !showArchivedRef.current) {
+          showArchivedRef.current = true
+          setShowArchived(true)
+        }
+        const visible = items.filter(item => showArchivedRef.current ? item.archived : !item.archived)
         const wanted = preferredId || selectedRef.current
-        if (wanted && items.some(item => item.id === wanted)) {
+        if (wanted && visible.some(item => item.id === wanted)) {
           if (wanted !== selectedRef.current) setSelectedId(wanted)
-        } else if (items.length && (!selectedRef.current || !items.some(item => item.id === selectedRef.current))) {
-          setSelectedId(items[0].id)
-        } else if (!items.length) {
+        } else if (visible.length) {
+          setSelectedId(visible[0].id)
+        } else {
           setSelectedId('')
           setDetail(null)
         }
@@ -374,7 +521,7 @@ export function createMainAgents(React, glass, Choice) {
     async function sendMessage(event) {
       event.preventDefault()
       const content = draft.trim()
-      if (!content || !selectedId || sending) return
+      if (!content || !selectedId || sending || selected?.archived) return
       setSending(true)
       setError('')
       try {
@@ -392,8 +539,90 @@ export function createMainAgents(React, glass, Choice) {
       }
     }
 
+    function switchArchiveView(next) {
+      showArchivedRef.current = next
+      setShowArchived(next)
+      const visible = agents.filter(item => next ? item.archived : !item.archived)
+      const nextId = visible.some(item => item.id === selectedRef.current)
+        ? selectedRef.current
+        : visible[0]?.id || ''
+      setSelectedId(nextId)
+      if (nextId !== selectedId) setDetail(null)
+      setError('')
+    }
+
+    async function archiveAgent(agent) {
+      setAgentAction(`archive:${agent.id}`)
+      setError('')
+      try {
+        await request(`/main-agents/${encodeURIComponent(agent.id)}/archive`, {method: 'POST'})
+        setNotice(`已归档“${agent.requirement_title}”；可在“已归档”中恢复。`)
+        await loadAgents()
+      } catch (problem) {
+        setError(problem.message || String(problem))
+      } finally {
+        setAgentAction('')
+      }
+    }
+
+    async function restoreAgent(agent) {
+      setAgentAction(`restore:${agent.id}`)
+      setError('')
+      try {
+        await request(`/main-agents/${encodeURIComponent(agent.id)}/restore`, {method: 'POST'})
+        setNotice(`已恢复“${agent.requirement_title}”。`)
+        await loadAgents()
+      } catch (problem) {
+        setError(problem.message || String(problem))
+      } finally {
+        setAgentAction('')
+      }
+    }
+
+    async function deleteAgent(agent) {
+      const confirmed = window.confirm(
+        `永久删除“${agent.requirement_title}”的主 Agent 会话？\n\n`
+        + '会删除全部消息、子任务记录和会话配置，无法恢复。'
+        + '不会删除需求、分支、Worktree 或其中的文件，之后“同步需求”也不会自动恢复这条会话。'
+      )
+      if (!confirmed) return
+      setAgentAction(`delete:${agent.id}`)
+      setError('')
+      try {
+        await request(`/main-agents/${encodeURIComponent(agent.id)}`, {method: 'DELETE'})
+        if (selectedRef.current === agent.id) setDetail(null)
+        setNotice(`已永久删除“${agent.requirement_title}”的主 Agent 会话。`)
+        await loadAgents()
+      } catch (problem) {
+        setError(problem.message || String(problem))
+      } finally {
+        setAgentAction('')
+      }
+    }
+
+    async function cancelRun() {
+      if (!selectedId || cancelling) return
+      setCancelling(true)
+      setError('')
+      try {
+        const result = await request(`/main-agents/${encodeURIComponent(selectedId)}/cancel`, {
+          method: 'POST',
+        })
+        setNotice(result.cancelled ? '主 Agent 执行已取消。' : '已请求取消，正在等待执行器停止。')
+        await Promise.all([loadDetail(selectedId, true), loadAgents(selectedId, true)])
+      } catch (problem) {
+        setError(problem.message || String(problem))
+      } finally {
+        setCancelling(false)
+      }
+    }
+
     const selected = detail || agents.find(agent => agent.id === selectedId)
     const busy = ['queued', 'running'].includes(selected?.status)
+    const archived = Boolean(selected?.archived)
+    const archivedCount = agents.filter(agent => agent.archived).length
+    const activeCount = agents.length - archivedCount
+    const visibleAgents = agents.filter(agent => showArchived ? agent.archived : !agent.archived)
     const packet = detail?.context_packet || selected?.context_packet || {}
     const requirement = packet.requirement || {}
     const workspace = packet.workspace || {}
@@ -411,7 +640,7 @@ export function createMainAgents(React, glass, Choice) {
           h('div', null,
             h('span', {className: 'ma-eyebrow'}, 'MAIN AGENT'),
             h('h1', null, '主 Agent'),
-            h('p', null, `${agents.length} 个会话${activeAgents ? ` · ${activeAgents} 个执行中` : ''}`)),
+            h('p', null, `${showArchived ? archivedCount : activeCount} 个${showArchived ? '已归档会话' : '会话'}${activeAgents ? ` · ${activeAgents} 个执行中` : ''}`)),
           h(Button, {
             type: 'button',
             size: 'sm',
@@ -420,20 +649,44 @@ export function createMainAgents(React, glass, Choice) {
           }, syncing ? '同步中…' : '同步需求')),
         h('div', {className: 'ma-roster-tip'},
           h('span', null, '①'), ' 领取需求后会绑定分支和 Worktree；选择主 Agent 后即可发送任务。'),
-        h('div', {className: 'ma-agent-list'},
+        h('div', {className: 'ma-roster-tabs', role: 'tablist', 'aria-label': '主 Agent 会话范围'},
+          h('button', {
+            type: 'button',
+            role: 'tab',
+            className: showArchived ? '' : 'active',
+            'aria-selected': !showArchived,
+            onClick: () => switchArchiveView(false),
+          }, '会话 ', h('span', null, activeCount)),
+          h('button', {
+            type: 'button',
+            role: 'tab',
+            className: showArchived ? 'active' : '',
+            'aria-selected': showArchived,
+            onClick: () => switchArchiveView(true),
+          }, '已归档 ', h('span', null, archivedCount))),
+        h('div', {className: 'ma-agent-list', role: 'list'},
           loading
             ? h('div', {className: 'ma-empty'}, '正在读取主 Agent…')
-            : agents.length
-              ? agents.map(agent => h(AgentListItem, {
+            : visibleAgents.length
+              ? visibleAgents.map(agent => h(AgentListItem, {
                   key: agent.id,
                   agent,
                   active: agent.id === selectedId,
+                  archived: showArchived,
+                  actionBusy: agentAction === `${showArchived ? 'restore' : 'archive'}:${agent.id}`
+                    ? (showArchived ? 'restore' : 'archive')
+                    : agentAction === `delete:${agent.id}` ? 'delete' : '',
                   onSelect: setSelectedId,
+                  onArchive: archiveAgent,
+                  onRestore: restoreAgent,
+                  onDelete: deleteAgent,
                 }))
               : h('div', {className: 'ma-empty'},
-                  h('strong', null, '还没有主 Agent'),
-                  h('p', null, '到“协作开发 → 需求看板”领取需求，系统会在这里自动创建会话。'),
-                  h(Button, {type: 'button', size: 'sm', onClick: syncRequirements}, '同步已领取需求')))),
+                  h('strong', null, showArchived ? '还没有已归档会话' : '还没有主 Agent'),
+                  h('p', null, showArchived
+                    ? '归档后的会话会显示在这里，可恢复或永久删除。'
+                    : '到左侧“需求看板”领取需求，系统会在这里自动创建会话。'),
+                  !showArchived && h(Button, {type: 'button', size: 'sm', onClick: syncRequirements}, '同步已领取需求')))),
 
       h('main', {className: 'ma-workspace'},
         h('div', {className: 'ma-viewbar'},
@@ -457,6 +710,9 @@ export function createMainAgents(React, glass, Choice) {
         notice && h('div', {className: 'ma-notice success', role: 'status'},
           h('span', null, notice),
           h('button', {type: 'button', onClick: () => setNotice('')}, '×')),
+        archived && selected && h('div', {className: 'ma-archived-banner', role: 'status'},
+          h('strong', null, '此会话已归档'),
+          h('span', null, '历史消息仍可查看；恢复后才能继续发送消息或切换执行器。')),
         !selected
           ? h('div', {className: 'ma-welcome'},
               h('div', {className: 'ma-welcome-mark'}, 'M'),
@@ -475,7 +731,7 @@ export function createMainAgents(React, glass, Choice) {
                     h('span', {className: 'ma-binding path', title: selected.worktree_path}, 'Worktree ', h('strong', null, leafName(selected.worktree_path))),
                     h('span', {className: 'ma-binding commit', title: selected.base_commit}, '基准 ', h('code', null, selected.base_commit.slice(0, 8))))),
                 h('div', {className: 'ma-head-state'},
-                  h(StatusBadge, {agent: selected}),
+                  h(StatusBadge, {agent: selected, archived}),
                   h('small', null, executorSummary(selected)),
                   h('div', {className: 'ma-head-actions'},
                     h(Button, {type: 'button', size: 'sm', onClick: () => toggleRebind()}, rebindOpen ? '收起换绑' : '换绑 Worktree'),
@@ -534,6 +790,22 @@ export function createMainAgents(React, glass, Choice) {
                         disabled: rebindBusy || !rebindPath.trim(),
                         onClick: () => executeRebind(rebindPath.trim()),
                       }, rebindBusy ? '换绑中…' : '确认换绑'))))),
+              h('section', {className: 'ma-runtime-strip', 'aria-label': '外部 CLI 会话状态'},
+                h('div', {className: 'ma-runtime-cell wide'},
+                  h('span', null, 'Harness'),
+                  h('strong', null, harnessLabel(selected))),
+                h('div', {className: 'ma-runtime-cell'},
+                  h('span', null, '运行模式'),
+                  h('strong', null, modeLabel(selected))),
+                h('div', {className: 'ma-runtime-cell'},
+                  h('span', null, '本次运行'),
+                  h('strong', {className: `ma-run-state ${runStatusOf(selected).tone}`},
+                    runStatusOf(selected).label)),
+                h('div', {className: 'ma-runtime-cell wide'},
+                  h('span', null, '外部 session_id'),
+                  selected.external_session_id
+                    ? h('code', {title: selected.external_session_id}, selected.external_session_id)
+                    : h('em', null, '下一条消息将创建或确认外部会话'))),
               detailLoading && !detail && h('div', {className: 'ma-loading'}, '正在加载已打包的上下文…'),
 
               h('details', {className: 'ma-panel ma-context-panel'},
@@ -589,7 +861,7 @@ export function createMainAgents(React, glass, Choice) {
                             key: item.id,
                             item: {...item, currentModel: selected.executor_kind === 'api' && selected.executor_id === item.id ? selected.model : ''},
                             active: selected.executor_kind === 'api' && selected.executor_id === item.id,
-                            disabled: busy || !!selectionBusy,
+                            disabled: busy || archived || !!selectionBusy,
                             busy: selectionBusy === `api:${item.id}:${selected.model || ''}`,
                             onChoose: chooseExecutor,
                           }))
@@ -604,7 +876,7 @@ export function createMainAgents(React, glass, Choice) {
                             key: item.id,
                             item,
                             active: selected.executor_kind === 'cli' && selected.executor_id === item.id,
-                            disabled: busy || !!selectionBusy,
+                            disabled: busy || archived || !!selectionBusy,
                             busy: selectionBusy === `cli:${item.id}:${item.selected_model || ''}`,
                             onChoose: chooseExecutor,
                           }))
@@ -618,7 +890,7 @@ export function createMainAgents(React, glass, Choice) {
                 h(Button, {
                   type: 'button',
                   variant: 'filled',
-                  disabled: !selected.executor_kind,
+                  disabled: !selected.executor_kind || archived,
                   onClick: () => changeView('conversation'),
                 }, '进入主 Agent 会话')),
 
@@ -640,23 +912,43 @@ export function createMainAgents(React, glass, Choice) {
                       h('p', null, selected.executor_kind
                         ? `当前使用 ${executorSummary(selected)}。发送后主 Agent 会在执行中判断是否拆分任务，按子任务类型派发给子 Agent，并跟踪进度、整合结果。`
                         : '可以从上面的模型 API 或 CLI Harness 中选择，不会自动启动任务。'))),
-                  messages.map(message => message.metadata?.event === 'route'
-                    ? h(RouteMessage, {key: message.id, message})
-                    : h('article', {
-                        key: message.id,
-                        className: `ma-message ma-message-${message.role}`,
-                      },
-                        h('div', {className: 'ma-message-head'},
-                          h('strong', null, message.role === 'user' ? '你' : message.role === 'assistant' ? '主 Agent' : '系统'),
-                          h('span', null, formatTime(message.created))),
-                        h('div', {className: 'ma-message-body'}, message.content))),
+                  messages.map(message => {
+                    const event = message.metadata?.event || ''
+                    if (event === 'route') return h(RouteMessage, {key: message.id, message})
+                    if ([
+                      'tool_call',
+                      'tool_result',
+                      'command_call',
+                      'command_result',
+                      'file_change',
+                      'subtask_status',
+                      'subtask_summary',
+                      'cancelled',
+                      'run_error',
+                    ].includes(event)) {
+                      return h(ToolEventMessage, {key: message.id, message})
+                    }
+                    return h('article', {
+                      key: message.id,
+                      className: `ma-message ma-message-${message.role}`,
+                    },
+                      h('div', {className: 'ma-message-head'},
+                        h('strong', null,
+                          message.role === 'user' ? '你'
+                            : message.role === 'assistant' ? '主 Agent'
+                              : message.role === 'tool' ? '工具' : '系统'),
+                        h('span', null, formatTime(message.created))),
+                      h('div', {className: 'ma-message-body'}, message.content))
+                  }),
                   busy && h('div', {className: 'ma-thinking'},
                     h('i', null), h('i', null), h('i', null),
-                    h('span', null, selected.status === 'queued'
-                      ? '已进入执行队列…'
-                      : latestEvent
-                        ? `正在执行：${latestEvent.title}`
-                        : '主 Agent 正在推进，可能正在派发或等待子 Agent…')),
+                    h('span', null,
+                      selected.run_status === 'cancelling' ? '正在取消外部执行…'
+                        : selected.status === 'queued' ? '已进入执行队列…'
+                          : latestEvent ? `正在执行：${latestEvent.title}`
+                            : selected.harness_type === 'codex_app_server'
+                              ? 'Codex CLI 正在结构化会话中推进，协作工具调用会同步到这里…'
+                              : '主 Agent 正在推进，可能正在派发或等待子 Agent…')),
                   events.length > 0 && h('section', {className: 'ma-panel ma-event-board'},
                     h('div', {className: 'ma-event-head'},
                       h('div', null,
@@ -719,26 +1011,35 @@ export function createMainAgents(React, glass, Choice) {
                     value: draft,
                     rows: 3,
                     maxLength: 12000,
-                    disabled: busy || !selected.executor_kind,
+                    disabled: busy || archived || !selected.executor_kind,
                     onChange: event => setDraft(event.target.value),
                     onKeyDown: event => {
                       if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
                         event.currentTarget.form?.requestSubmit()
                       }
                     },
-                    placeholder: !selected.executor_kind
-                      ? '请先选择 API 模型或 CLI Harness…'
-                      : busy
-                        ? '主 Agent 正在执行上一条消息…'
-                        : '描述你的目标或问题，主 Agent 会自行判断如何推进并按需派发子 Agent…',
+                    placeholder: archived
+                      ? '此会话已归档，请先恢复后再发送消息…'
+                      : !selected.executor_kind
+                        ? '请先选择 API 模型或 CLI Harness…'
+                        : busy
+                          ? '主 Agent 正在执行上一条消息…'
+                          : '描述你的目标或问题，主 Agent 会自行判断如何推进并按需派发子 Agent…',
                     'aria-label': '给主 Agent 发送消息',
                   }),
                   h('div', {className: 'ma-composer-foot'},
                     h('span', null, 'Ctrl / ⌘ + Enter 发送 · 不自动提交 Git'),
-                    h(Button, {
-                      type: 'submit',
-                      variant: 'filled',
-                      disabled: busy || !selected.executor_kind || !draft.trim() || sending,
-                    }, sending ? '发送中…' : busy ? '执行中…' : '发送给主 Agent')))))))
+                    h('div', {className: 'ma-composer-actions'},
+                      busy && h(Button, {
+                        type: 'button',
+                        size: 'sm',
+                        disabled: cancelling || selected.run_status === 'cancelling',
+                        onClick: cancelRun,
+                      }, cancelling || selected.run_status === 'cancelling' ? '取消中…' : '取消执行'),
+                      h(Button, {
+                        type: 'submit',
+                        variant: 'filled',
+                        disabled: busy || archived || !selected.executor_kind || !draft.trim() || sending,
+                      }, sending ? '发送中…' : busy ? '执行中…' : '发送给主 Agent'))))))))
   }
 }

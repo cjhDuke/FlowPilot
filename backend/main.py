@@ -459,9 +459,19 @@ def create_app(database):
             except git_tree.GitError as error:
                 raise HTTPException(422, str(error)) from None
         with connect() as conn:
-            return _kanban_settings_view(kanban.save_board_settings(
+            saved = kanban.save_board_settings(
                 conn, repo, body.source, body.github_remote,
-            ))
+            )
+            if saved["repo"] and saved["source"] == "github":
+                try:
+                    target = github_issues.repo_info(
+                        saved["repo"], saved["github_remote"],
+                    )["full_name"]
+                except (github_pr.GitHubError, git_tree.GitError):
+                    target = ""
+                kanban.set_github_repo(conn, saved["repo"], target)
+                saved["github_repo"] = target
+            return _kanban_settings_view(saved)
 
     @app.post("/api/kanban/{item_id}/suggest-names")
     def suggest_requirement_names(item_id: str, body: kanban.SuggestNamesRequest, request: Request):
@@ -527,7 +537,9 @@ def create_app(database):
             connect, item_id, repo=created["repo"],
             branch=created["branch"], worktree=created["path"], assignee=login or None,
         )
-        main_agent = main_agents.ensure_for_requirement(connect, item_id)
+        main_agent = main_agents.ensure_for_requirement(
+            connect, item_id, allow_dismissed=True,
+        )
         card["main_agent_id"] = main_agent["id"]
         card["main_agent_status"] = main_agent["status"]
         return card

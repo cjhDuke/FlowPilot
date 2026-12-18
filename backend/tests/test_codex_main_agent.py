@@ -1,0 +1,360 @@
+import io
+import json
+from queue import Queue
+import threading
+
+import pytest
+
+import codex_main_agent
+
+
+class KeepOpenBytesIO(io.BytesIO):
+    def close(self):
+        self.flush()
+
+
+class FakeProcess:
+    def __init__(self, stdout, stdin=None):
+        self.stdin = stdin or KeepOpenBytesIO()
+        self.stdout = stdout
+        self.stderr = io.BytesIO()
+        self.pid = None
+
+    def poll(self):
+        return 0
+
+    def wait(self, timeout=None):
+        close = getattr(self.stdout, "close", None)
+        if close:
+            close()
+        return 0
+
+    def terminate(self):
+        pass
+
+    def kill(self):
+        pass
+
+
+def lines(*events):
+    return b"".join(json.dumps(event).encode() + b"\n" for event in events)
+
+
+def thread_result(worktree, *, mode="readonly", thread_id="thread-main"):
+    sandbox = (
+        {"type": "readOnly", "networkAccess": False}
+        if mode == "readonly"
+        else {
+            "type": "workspaceWrite",
+            "writableRoots": [str(worktree)],
+            "networkAccess": False,
+            "excludeTmpdirEnvVar": False,
+            "excludeSlashTmp": False,
+        }
+    )
+    return {
+        "thread": {
+            "id": thread_id,
+            "ephemeral": False,
+            "cwd": str(worktree),
+        },
+        "cwd": str(worktree),
+        "runtimeWorkspaceRoots": [str(worktree)],
+        "approvalPolicy": "never",
+        "sandbox": sandbox,
+    }
+
+
+def test_dynamic_tools_keep_only_existing_function_schemas():
+    tools = codex_main_agent.dynamic_tools([
+        {
+            "type": "function",
+            "function": {
+                "name": "delegate_task",
+                "description": "delegate",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        },
+        {"type": "function", "function": {"name": "delegate_task"}},
+    ])
+    assert tools == [{
+        "type": "function",
+        "name": "delegate_task",
+        "description": "delegate",
+        "inputSchema": {"type": "object", "properties": {}},
+    }]
+
+
+def test_codex_main_turn_uses_dynamic_tools_and_filters_hidden_reasoning(tmp_path):
+    worktree = tmp_path.resolve()
+    script = FakeProcess(io.BytesIO(lines(
+        {"id": 1, "result": {}},
+        {"id": 2, "result": thread_result(worktree)},
+        {"id": 3, "result": {"turn": {"id": "turn-1"}}},
+        {
+            "method": "item/tool/call",
+            "id": 77,
+            "params": {
+                "threadId": "thread-main",
+                "turnId": "turn-1",
+                "callId": "call-1",
+                "namespace": None,
+                "tool": "delegate_task",
+                "arguments": {"title": "子任务"},
+            },
+        },
+        {
+            "method": "item/completed",
+            "params": {
+                "threadId": "thread-main",
+                "turnId": "turn-1",
+                "item": {"type": "reasoning", "id": "r1", "text": "hidden chain"},
+            },
+        },
+        {
+            "method": "item/completed",
+            "params": {
+                "threadId": "thread-main",
+                "turnId": "turn-1",
+                "item": {"type": "agentMessage", "id": "a1", "text": "可见回复"},
+            },
+        },
+        {
+            "method": "turn/completed",
+            "params": {
+                "threadId": "thread-main",
+                "turn": {"id": "turn-1", "status": "completed", "items": []},
+            },
+        },
+    )))
+    events = []
+    tool_calls = []
+    result = codex_main_agent.run_turn(
+        worktree=str(worktree),
+        mode="readonly",
+        developer_instructions="FlowPilot rules",
+        user_input="请派发子任务。",
+        tools=[{
+            "type": "function",
+            "name": "delegate_task",
+            "description": "delegate",
+            "inputSchema": {"type": "object", "properties": {}},
+        }],
+        timeout=5,
+        binary="fake-codex",
+        on_event=events.append,
+        on_tool=lambda name, arguments, call_id, turn_id: (
+            tool_calls.append((name, arguments, call_id, turn_id)),
+            {"ok": True, "task_id": "task-1"},
+        )[1],
+        process_factory=lambda *args, **kwargs: script,
+    )
+    assert result["external_session_id"] == "thread-main"
+    assert result["external_turn_id"] == "turn-1"
+    assert result["reply"] == "可见回复"
+    assert tool_calls == [(
+        "delegate_task", {"title": "子任务"}, "call-1", "turn-1",
+    )]
+    kinds = [event["type"] for event in events]
+    assert "tool_call" in kinds and "tool_result" in kinds
+    assert "agent_message" in kinds
+    assert all(event.get("text") != "hidden chain" for event in events)
+
+    sent = [json.loads(line) for line in script.stdin.getvalue().splitlines()]
+    thread_start = next(item for item in sent if item.get("method") == "thread/start")
+    assert thread_start["params"]["ephemeral"] is False
+    assert thread_start["params"]["sandbox"] == "read-only"
+    assert thread_start["params"]["dynamicTools"][0]["name"] == "delegate_task"
+    turn_start = next(item for item in sent if item.get("method") == "turn/start")
+    assert turn_start["params"]["sandboxPolicy"] == {
+        "type": "readOnly",
+        "networkAccess": False,
+    }
+    assert "additionalContext" not in turn_start["params"]
+    assert sent[-1]["id"] == 77
+    assert sent[-1]["result"]["success"] is True
+
+
+def test_codex_main_turn_resumes_workspace_session_and_enforces_workspace_write(tmp_path):
+    worktree = tmp_path.resolve()
+    script = FakeProcess(io.BytesIO(lines(
+        {"id": 1, "result": {}},
+        {"id": 2, "result": thread_result(
+            worktree, mode="code", thread_id="thread-existing",
+        )},
+        {"id": 3, "result": {"turn": {"id": "turn-2"}}},
+        {
+            "method": "item/completed",
+            "params": {
+                "threadId": "thread-existing",
+                "turnId": "turn-2",
+                "item": {"type": "agentMessage", "id": "a2", "text": "继续完成"},
+            },
+        },
+        {
+            "method": "turn/completed",
+            "params": {
+                "threadId": "thread-existing",
+                "turn": {"id": "turn-2", "status": "completed", "items": []},
+            },
+        },
+    )))
+    result = codex_main_agent.run_turn(
+        worktree=str(worktree),
+        mode="code",
+        developer_instructions="rules",
+        user_input="继续。",
+        tools=[],
+        application_context={"flowpilot_task_routes": "最新路由表"},
+        external_session_id="thread-existing",
+        timeout=5,
+        binary="fake-codex",
+        process_factory=lambda *args, **kwargs: script,
+    )
+    assert result["external_session_id"] == "thread-existing"
+    sent = [json.loads(line) for line in script.stdin.getvalue().splitlines()]
+    resume = next(item for item in sent if item.get("method") == "thread/resume")
+    assert resume["params"]["threadId"] == "thread-existing"
+    assert resume["params"]["cwd"] == str(worktree)
+    assert resume["params"]["sandbox"] == "workspace-write"
+    assert resume["params"]["excludeTurns"] is True
+    turn_start = next(item for item in sent if item.get("method") == "turn/start")
+    assert turn_start["params"]["sandboxPolicy"] == {
+        "type": "workspaceWrite",
+        "writableRoots": [str(worktree)],
+        "networkAccess": False,
+        "excludeTmpdirEnvVar": False,
+        "excludeSlashTmp": False,
+    }
+    assert turn_start["params"]["additionalContext"] == {
+        "flowpilot_task_routes": {
+            "kind": "application",
+            "value": "最新路由表",
+        },
+    }
+
+
+def test_codex_main_turn_reports_resume_failure_without_starting_new_thread(tmp_path):
+    worktree = tmp_path.resolve()
+    script = FakeProcess(io.BytesIO(lines(
+        {"id": 1, "result": {}},
+        {"id": 2, "error": {"code": -32000, "message": "thread not found"}},
+    )))
+    with pytest.raises(codex_main_agent.MainAgentResumeError, match="恢复外部 Codex 会话失败"):
+        codex_main_agent.run_turn(
+            worktree=str(worktree),
+            mode="readonly",
+            developer_instructions="rules",
+            user_input="继续。",
+            tools=[],
+            external_session_id="missing-thread",
+            timeout=5,
+            binary="fake-codex",
+            process_factory=lambda *args, **kwargs: script,
+        )
+    sent = [json.loads(line) for line in script.stdin.getvalue().splitlines()]
+    assert not any(item.get("method") == "thread/start" for item in sent)
+
+
+class BlockingStdout:
+    def __init__(self, initial):
+        self.queue = Queue()
+        self.closed = False
+        for line in initial:
+            self.queue.put(line)
+
+    def feed(self, event):
+        self.queue.put(json.dumps(event).encode() + b"\n")
+
+    def readline(self, limit):
+        line = self.queue.get()
+        return b"" if line is None else line
+
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            self.queue.put(None)
+
+
+class ReactiveStdin:
+    def __init__(self, stdout):
+        self.stdout = stdout
+        self.messages = []
+
+    def write(self, data):
+        message = json.loads(data)
+        self.messages.append(message)
+        if message.get("method") == "turn/interrupt":
+            self.stdout.feed({
+                "method": "turn/completed",
+                "params": {
+                    "threadId": "thread-main",
+                    "turn": {"id": "turn-1", "status": "interrupted", "items": []},
+                },
+            })
+
+    def flush(self):
+        pass
+
+    def close(self):
+        self.stdout.close()
+
+
+def test_codex_main_turn_cancels_with_turn_interrupt(tmp_path):
+    worktree = tmp_path.resolve()
+    stdout = BlockingStdout(lines(
+        {"id": 1, "result": {}},
+        {"id": 2, "result": thread_result(worktree)},
+        {"id": 3, "result": {"turn": {"id": "turn-1"}}},
+    ).splitlines(keepends=True))
+    stdin = ReactiveStdin(stdout)
+    process = FakeProcess(stdout, stdin)
+    cancelled = threading.Event()
+    threading.Timer(0.1, cancelled.set).start()
+
+    with pytest.raises(codex_main_agent.MainAgentCancelled):
+        codex_main_agent.run_turn(
+            worktree=str(worktree),
+            mode="readonly",
+            developer_instructions="rules",
+            user_input="取消测试",
+            tools=[],
+            timeout=5,
+            binary="fake-codex",
+            cancel_check=cancelled.is_set,
+            process_factory=lambda *args, **kwargs: process,
+        )
+    interrupt = next(
+        item for item in stdin.messages if item.get("method") == "turn/interrupt"
+    )
+    assert interrupt["params"] == {
+        "threadId": "thread-main",
+        "turnId": "turn-1",
+    }
+
+
+def test_codex_main_turn_times_out_and_interrupts(tmp_path):
+    worktree = tmp_path.resolve()
+    stdout = BlockingStdout(lines(
+        {"id": 1, "result": {}},
+        {"id": 2, "result": thread_result(worktree)},
+        {"id": 3, "result": {"turn": {"id": "turn-1"}}},
+    ).splitlines(keepends=True))
+    stdin = ReactiveStdin(stdout)
+    process = FakeProcess(stdout, stdin)
+
+    with pytest.raises(codex_main_agent.MainAgentTimeout):
+        codex_main_agent.run_turn(
+            worktree=str(worktree),
+            mode="readonly",
+            developer_instructions="rules",
+            user_input="超时测试",
+            tools=[],
+            timeout=0.05,
+            binary="fake-codex",
+            process_factory=lambda *args, **kwargs: process,
+        )
+    assert any(
+        item.get("method") == "turn/interrupt"
+        for item in stdin.messages
+    )

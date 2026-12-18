@@ -198,6 +198,7 @@ def init(conn):
             repo TEXT NOT NULL DEFAULT '',
             source TEXT NOT NULL DEFAULT 'local',
             github_remote TEXT NOT NULL DEFAULT 'upstream',
+            github_repo TEXT NOT NULL DEFAULT '',
             updated TEXT NOT NULL
         )"""
     )
@@ -208,11 +209,16 @@ def init(conn):
         conn.execute(
             "ALTER TABLE requirement_board ADD COLUMN github_remote TEXT NOT NULL DEFAULT 'upstream'"
         )
+    if "github_repo" not in board_columns:
+        conn.execute(
+            "ALTER TABLE requirement_board ADD COLUMN github_repo TEXT NOT NULL DEFAULT ''"
+        )
     conn.execute(
         """CREATE TABLE IF NOT EXISTS requirement_project (
             repo TEXT PRIMARY KEY,
             source TEXT NOT NULL DEFAULT 'local',
             github_remote TEXT NOT NULL DEFAULT 'upstream',
+            github_repo TEXT NOT NULL DEFAULT '',
             updated TEXT NOT NULL
         )"""
     )
@@ -222,6 +228,10 @@ def init(conn):
     if "github_remote" not in project_columns:
         conn.execute(
             "ALTER TABLE requirement_project ADD COLUMN github_remote TEXT NOT NULL DEFAULT 'upstream'"
+        )
+    if "github_repo" not in project_columns:
+        conn.execute(
+            "ALTER TABLE requirement_project ADD COLUMN github_repo TEXT NOT NULL DEFAULT ''"
         )
     conn.execute("UPDATE requirement SET project_repo=repo WHERE project_repo='' AND repo<>''")
     board = conn.execute("SELECT repo FROM requirement_board WHERE id=1").fetchone()
@@ -329,12 +339,13 @@ def claim_branch(item_id):
 
 def get_board_settings(conn):
     row = conn.execute(
-        "SELECT repo,source,github_remote,updated FROM requirement_board WHERE id=1"
+        "SELECT repo,source,github_remote,github_repo,updated FROM requirement_board WHERE id=1"
     ).fetchone()
     return {
         "repo": row["repo"] if row else "",
         "source": row["source"] if row and row["source"] else "local",
         "github_remote": row["github_remote"] if row and row["github_remote"] else "upstream",
+        "github_repo": row["github_repo"] if row and row["github_repo"] else "",
         "updated": row["updated"] if row else "",
     }
 
@@ -363,7 +374,38 @@ def board_github_remote(conn, repo=""):
     return row["github_remote"] if row and row["github_remote"] else "upstream"
 
 
-def save_board_settings(conn, repo, source=None, github_remote=None):
+def board_github_repo(conn, repo=""):
+    board = get_board_settings(conn)
+    target = str(repo or "").strip() or board["repo"]
+    if target and target == board["repo"]:
+        return board["github_repo"]
+    if not target:
+        return board["github_repo"]
+    row = conn.execute(
+        "SELECT github_repo FROM requirement_project WHERE repo=?", (target,)
+    ).fetchone()
+    return row["github_repo"] if row and row["github_repo"] else ""
+
+
+def set_github_repo(conn, repo, github_repo):
+    target = str(repo or "").strip()
+    if not target:
+        return
+    github_repo = str(github_repo or "").strip()
+    updated = _now()
+    board = get_board_settings(conn)
+    conn.execute(
+        "UPDATE requirement_project SET github_repo=?,updated=? WHERE repo=?",
+        (github_repo, updated, target),
+    )
+    if board["repo"] == target:
+        conn.execute(
+            "UPDATE requirement_board SET github_repo=?,updated=? WHERE id=1",
+            (github_repo, updated),
+        )
+
+
+def save_board_settings(conn, repo, source=None, github_remote=None, github_repo=None):
     board = get_board_settings(conn)
     if source is None:
         if repo and board["repo"] == repo:
@@ -385,24 +427,39 @@ def save_board_settings(conn, repo, source=None, github_remote=None):
             github_remote = row["github_remote"] if row and row["github_remote"] else "upstream"
         else:
             github_remote = board["github_remote"]
+    if github_repo is None:
+        if repo and board["repo"] == repo:
+            github_repo = board["github_repo"]
+        elif repo:
+            row = conn.execute(
+                "SELECT github_repo FROM requirement_project WHERE repo=?", (repo,)
+            ).fetchone()
+            github_repo = row["github_repo"] if row and row["github_repo"] else ""
+        else:
+            github_repo = board["github_repo"]
     updated = _now()
     conn.execute(
-        """INSERT INTO requirement_board(id,repo,source,github_remote,updated) VALUES(1,?,?,?,?)
+        """INSERT INTO requirement_board(id,repo,source,github_remote,github_repo,updated)
+           VALUES(1,?,?,?,?,?)
            ON CONFLICT(id) DO UPDATE SET repo=excluded.repo,source=excluded.source,
-             github_remote=excluded.github_remote,updated=excluded.updated""",
-        (repo, source, github_remote, updated),
+             github_remote=excluded.github_remote,github_repo=excluded.github_repo,
+             updated=excluded.updated""",
+        (repo, source, github_remote, github_repo, updated),
     )
     if repo:
         conn.execute(
-            """INSERT INTO requirement_project(repo,source,github_remote,updated) VALUES(?,?,?,?)
+            """INSERT INTO requirement_project(repo,source,github_remote,github_repo,updated)
+               VALUES(?,?,?,?,?)
                ON CONFLICT(repo) DO UPDATE SET source=excluded.source,
-                 github_remote=excluded.github_remote,updated=excluded.updated""",
-            (repo, source, github_remote, updated),
+                 github_remote=excluded.github_remote,github_repo=excluded.github_repo,
+                 updated=excluded.updated""",
+            (repo, source, github_remote, github_repo, updated),
         )
     return {
         "repo": repo,
         "source": source,
         "github_remote": github_remote,
+        "github_repo": github_repo,
         "updated": updated,
     }
 
@@ -910,6 +967,7 @@ def create_card_record(connect, body):
                 if payload["status"] != "backlog" and not payload["assignee"].strip():
                     payload["assignee"] = github_issues.current_login(conn)
                 card = github_issues.create_issue(conn, repo, payload, remote=remote)
+                set_github_repo(conn, repo, card.get("github_repo"))
             except (github_pr.GitHubError, git_tree.GitError) as error:
                 _raise_github(error)
             item_id = _insert_github_card(conn, card, repo)
@@ -982,11 +1040,39 @@ def register(app, connect):
     def list_cards(repo: str = Query("", max_length=4096)):
         with connect() as conn:
             source = board_source(conn, repo)
+            github_repo = board_github_repo(conn, repo)
+            if source == "github":
+                target_repo = repo.strip() or get_board_settings(conn)["repo"]
+                if not github_repo and target_repo:
+                    try:
+                        github_repo = github_issues.repo_info(
+                            target_repo,
+                            board_github_remote(conn, target_repo),
+                        )["full_name"]
+                    except (github_pr.GitHubError, git_tree.GitError):
+                        github_repo = ""
+                if not github_repo:
+                    return []
             if repo.strip():
+                if source == "github":
+                    rows = conn.execute(
+                        """SELECT * FROM requirement
+                           WHERE project_repo=? AND source='github' AND github_repo=?
+                           ORDER BY position,created,id""",
+                        (repo.strip(), github_repo),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        """SELECT * FROM requirement WHERE project_repo=? AND source=?
+                           ORDER BY position,created,id""",
+                        (repo.strip(), source),
+                    ).fetchall()
+            elif source == "github":
                 rows = conn.execute(
-                    """SELECT * FROM requirement WHERE project_repo=? AND source=?
+                    """SELECT * FROM requirement
+                       WHERE project_repo=? AND source='github' AND github_repo=?
                        ORDER BY position,created,id""",
-                    (repo.strip(), source),
+                    (get_board_settings(conn)["repo"], github_repo),
                 ).fetchall()
             else:
                 rows = conn.execute(
@@ -1100,6 +1186,7 @@ def register(app, connect):
         try:
             with connect() as conn:
                 result = github_issues.pull_issues(conn, repo, remote=remote)
+                set_github_repo(conn, repo, result["repository"].get("full_name"))
                 summary = _save_github_cards(conn, repo, result["issues"])
         except (github_pr.GitHubError, git_tree.GitError) as error:
             _raise_github(error)
