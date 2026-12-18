@@ -389,3 +389,44 @@ def test_extract_memory_endpoint_saves(service, monkeypatch):
     conv = next(m for m in listed if m["content"] == "需求用 R1 编号")
     assert pref["project_id"] is None
     assert conv["project_id"] == project_id
+
+
+def test_duplicate_file_hint_lists_ids_and_says_where_to_reply():
+    from planner import duplicate_file_hint
+    files = [
+        {"id": "aaa111", "name": "需求文档.txt"},
+        {"id": "bbb222", "name": "需求文档.txt"},
+        {"id": "ccc333", "name": "其他.txt"},
+    ]
+    hint = duplicate_file_hint(files)
+    assert "aaa111" in hint and "bbb222" in hint
+    assert "ccc333" not in hint
+    assert "请在下方输入框回复要使用的文件 ID" in hint
+    assert duplicate_file_hint([{"id": "x", "name": "唯一.txt"}]) == ""
+    assert duplicate_file_hint([]) == ""
+
+
+def test_chat_sends_duplicate_hint_to_model(service, monkeypatch):
+    client, path, _ = service
+    client.post(path + "/files", params={"name": "需求.txt"}, content="R1 登录".encode())
+    client.post(path + "/files", params={"name": "需求.txt"}, content="R1 登录".encode())
+    seen = []
+
+    async def stream(connection, key, messages, max_tokens):
+        seen.append(messages)
+        yield "请告诉我要用哪一个。"
+
+    monkeypatch.setattr(providers, "stream_text", stream, raising=False)
+    reply = client.post("/api/chat", headers=AUTH,
+                        json=chat_body("提炼注意事项", project_id=path.rsplit("/", 1)[-1]))
+    assert reply.status_code == 200
+    system = seen[0][0]["content"]
+    assert "请在下方输入框回复要使用的文件 ID" in system
+
+
+def test_messages_explain_next_step():
+    import engine
+    with pytest.raises(ValueError, match="请先在画布上添加至少一个节点"):
+        engine.compile_graph(engine.Workflow(nodes=[], edges=[]))
+    with pytest.raises(ValueError, match="请上传 TXT、MD、Markdown、文本型 PDF、DOCX 或 PPTX"):
+        engine.read_document("a.rar", b"x")

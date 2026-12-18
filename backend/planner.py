@@ -70,7 +70,28 @@ file_id 必须原样复制可用文件的 id。满足各工具输入数量和类
 未指定报告标题时可以根据任务取名。先用用户所给文件名、类型或文档用途匹配项目文件元数据；仅有一个相符文件就绑定其 ID。"""
 INSTRUCTIONS = "你是 FlowPilot 的规划器，只返回一个 JSON 对象，不执行操作。\n" + TOOLS_GUIDE + """
 有多个合理候选或缺少文件时返回 {"status":"clarify","message":"具体问题"}。
+clarify 的 message 必须写清用户下一步怎么做，包含可执行的指示，不要只陈述问题：
+缺文件时说明要附加哪种格式；多个候选时逐个列出候选名称与 ID，并写明「请在下方输入框回复要使用的文件 ID」。
 任一必要操作无法完成则返回 {"status":"unsupported","message":"原因"}。提示使用中文。"""
+
+
+def duplicate_file_hint(files):
+    """同名不同 ID 的文件无法自动判定，给出确定性的操作指引供模型使用。"""
+    by_name = {}
+    for item in files or []:
+        by_name.setdefault(item.get("name", ""), []).append(item.get("id", ""))
+    groups = [(name, ids) for name, ids in by_name.items() if len(ids) > 1]
+    if not groups:
+        return ""
+    lines = ["当前项目存在同名但 ID 不同的文件，无法自动判定读取哪一份："]
+    for name, ids in groups:
+        lines.append("- " + name + "：" + "、".join(ids))
+    lines.append(
+        "遇到这种情况必须返回 clarify，message 按以下结构写：先说明有几个同名文件、所以无法确定读取哪一份；"
+        "再逐个给出文件名与 ID；然后明确写出「请在下方输入框回复要使用的文件 ID」；"
+        "最后提示可以删掉重复上传的那一份，避免以后再次询问。不要只列 ID 而不说明在哪里回复。"
+    )
+    return "\n".join(lines)
 
 
 def generate(api_key, task, files, memory=None):
@@ -78,6 +99,9 @@ def generate(api_key, task, files, memory=None):
     context = format_context(memory)
     if context:
         system += "\n\n" + context
+    hint = duplicate_file_hint(files)
+    if hint:
+        system += "\n\n" + hint
     messages = [
         {"role": "system", "content": system},
         {"role": "user", "content": json.dumps({"task": task, "tools": TOOLS, "files": files}, ensure_ascii=False)},
@@ -227,6 +251,9 @@ async def chat(session, task, history, files, summary=None, memory=None):
 继续处理时结合完整对话历史理解目标与已澄清信息。只有用户明确要求处理文件且信息足够时，先用一句话说明计划，再另起一行写 {PLAN_MARKER}
 紧跟上述草稿 JSON 对象，不要代码围栏或其他结尾。运行必须由用户另行确认。
 一般问答、澄清或无法执行时，只输出自然语言，不要标记或 JSON。"""
+        hint = duplicate_file_hint(files)
+        if hint:
+            instructions += "\n\n" + hint
         task = json.dumps({"task": task, "files": files, "tools": TOOLS}, ensure_ascii=False)
     else:
         instructions += "\n当前未添加文件。需要处理文档时请用户附加 TXT、PDF、MD、Markdown、DOCX 或 PPTX。不要输出工作流。"
@@ -257,7 +284,7 @@ async def chat(session, task, history, files, summary=None, memory=None):
             yield {"type": "delta", "text": prefix}
     if draft is not None:
         if not files:
-            raise ValueError("没有可用文件")
+            raise ValueError("没有可用文件：当前项目下没有已上传的文档，请先上传一份 TXT、文本型 PDF、MD、DOCX 或 PPTX 再重试。")
         reply = validate_reply(_decode_plan("".join(draft)), files)
         completion_tokens = providers.estimate_tokens("".join(draft))
         yield {"type": "done", "status": "draft", "workflow": reply.workflow.model_dump(),

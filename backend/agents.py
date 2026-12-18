@@ -92,10 +92,12 @@ def assess(tool, raw, mode, api_key, role, memory=None):
         result = structured(json.dumps(payload, ensure_ascii=False), instruction, Findings, api_key)
         findings = sorted(result.items, key=lambda item: item.id)
         if [item.id for item in findings] != list(range(1, len(tasks) + 1)):
-            raise ValueError(f"{name}交付的任务编号有遗漏、重复或越界，无法合并。")
+            raise ValueError(f"{name}交付的任务编号有遗漏、重复或越界，无法合并。"
+                             "请重试一次；仍失败请更换模型，或把该节点改为本地规则。")
         for finding, task in zip(findings, tasks):
             if finding.source not in task.source:
-                raise ValueError(f"{name}交付的引用无法在任务原文中定位，无法合并。")
+                raise ValueError(f"{name}交付的引用无法在任务原文中定位，无法合并。"
+                                 "请重试一次；仍失败请更换模型，或把该节点改为本地规则。")
     return Handoff(role=role, tasks=tasks, findings=findings).model_dump_json()
 
 
@@ -107,12 +109,14 @@ def review(inputs):
     answers = {item.role: item for item in map(Handoff.model_validate_json, inputs)}
     risk, tester = answers["risk"], answers["tester"]
     if risk.tasks != tester.tasks:
-        raise ValueError("风险与验收建议的来源任务不同，无法合并。")
+        raise ValueError("风险与验收建议的来源任务不同，无法合并。"
+                         "请确认风险与验收两个节点连接的是同一份任务清单，然后重新运行。")
     n = len(risk.tasks)
     # 逐条对齐：每条任务必须恰好对应一条风险、一条验收，编号连续一致。
     for handoff, label in ((risk, "风险"), (tester, "验收")):
         if [item.id for item in handoff.findings] != list(range(1, n + 1)):
-            raise ValueError(f"{label}评审的任务编号有遗漏、重复或越界，无法合并。")
+            raise ValueError(f"{label}评审的任务编号有遗漏、重复或越界，无法合并。"
+                             "请重试一次；仍失败请更换模型，或把该节点改为本地规则。")
 
     lines = [f"共核对 {n} 项任务，每项均含风险评审和验收设计。"]
     rows = ["| 需求 | 风险 | 验收操作 | 预期结果 |", "| --- | --- | --- | --- |"]
