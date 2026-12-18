@@ -321,6 +321,8 @@ def test_api_main_agent_receives_requirement_workspace_and_executor_roles(tmp_pa
     assert branch in system
     assert "子任务路由表（主 Agent 派发子任务时使用）" in system
     assert "自动派发方式" in system
+    assert "你是本轮主 Agent" in system
+    assert "主动调用 delegate_task" in system
     assert "delegate_task" in system
     assert "已派发子任务" in system
     assert "主 Agent 工作记忆" in system
@@ -517,6 +519,7 @@ def test_main_agent_delegates_subtask_dynamically_and_injects_ledger(tmp_path, m
     assert assistant["metadata"]["delegated_task_ids"] == [task["id"]]
     assert assistant["metadata"]["tool_rounds"] == 3
     assert len(reviewer_calls) == 1
+    assert "主动调用 delegate_task" not in reviewer_calls[0][0]["content"]
     assert "自动派发方式" in main_calls[0]["messages"][0]["content"]
     assert "任务路由只用于给主 Agent 派发的子任务选择执行器" in main_calls[0]["messages"][0]["content"]
     assert "子任务拆分与整合约束" in main_calls[0]["messages"][0]["content"]
@@ -531,6 +534,57 @@ def test_main_agent_delegates_subtask_dynamically_and_injects_ledger(tmp_path, m
         and "方案拆成两步" in item["content"]
         for item in integrated
     )
+
+
+def test_research_reuses_only_identical_dispatch_in_current_turn(monkeypatch):
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    create = Mock(side_effect=[{"ok": False}, {"ok": True, "task_id": "a"},
+                               {"ok": True, "task_id": "b"}])
+    monkeypatch.setattr(main_agents, "_create_subtask", create)
+    worker = Mock()
+    monkeypatch.setattr(main_agents.threading, "Thread", worker)
+    state = {"count": 0, "task_ids": []}
+
+    def dispatch(title, scope):
+        args = {"title": title, "scope": scope, "task_type": "code_research", "instruction": "核对入口"}
+        return main_agents._execute_tool(lambda: nullcontext(Mock()), {"id": "main"}, "turn",
+                                         "delegate_task", json.dumps(args), state)
+
+    assert not dispatch("前端", "frontend")["ok"]
+    assert dispatch("前端", "frontend")["task_id"] == "a"
+    duplicate = dispatch("重新调研前端", "frontend ")
+    assert duplicate["reused"] and duplicate["task_id"] == "a"
+    assert dispatch("后端", "backend")["task_id"] == "b"
+    assert state["task_ids"] == ["a", "b"] and state["count"] == 2
+    assert worker.return_value.start.call_count == 2
+
+
+def test_research_summary_waits_for_all_results_and_preserves_failures(monkeypatch):
+    state = {"task_ids": ["a", "b"], "observed": set()}
+    rows = [
+        {"id": "a", "title": "前端", "task_type": "code_research", "status": "done", "result": "app.jsx:79"},
+        {"id": "b", "title": "后端", "task_type": "code_research", "status": "running"},
+    ]
+    monkeypatch.setattr(main_agents, "_wait_for_task_rows",
+                        lambda conn, agent, ids, *args, **kwargs: [r for r in rows if r["id"] in ids])
+
+    def wait(*ids):
+        return main_agents._execute_tool(None, {"id": "main"}, "turn", "wait_tasks",
+                                         json.dumps({"task_ids": ids}), state)
+
+    assert "next" not in wait("a")
+    pending = wait(None, None)
+    assert [task["task_id"] for task in pending["tasks"]] == ["a", "b"]
+    assert pending["pending"] == ["b"] and "next" not in pending
+    rows[1].update(status="failed", error="读取超时")
+    result = wait("a", "b")
+    assert "600 字" in result["next"]
+    assert result["tasks"][0]["result"] == "app.jsx:79"
+    assert result["tasks"][1]["error"] == "读取超时"
+    rows[1].update(task_type="implementation_general")
+    assert "next" not in wait("a", "b")
 
 
 def test_code_subtask_requires_explicit_feature_scope(tmp_path):
@@ -1009,6 +1063,9 @@ def test_cli_rule_controls_main_agent_execution_mode(tmp_path, monkeypatch):
     assert calls[0]["cwd"] == str(worktree)
     assert "独立代码审查" in calls[0]["prompt"]
     assert "不做视觉实现" in calls[0]["prompt"]
+    assert "你是本轮主 Agent" in calls[0]["prompt"]
+    assert "不能派发子 Agent" in calls[0]["prompt"]
+    assert "主动调用 delegate_task" not in calls[0]["prompt"]
 
 
 def test_main_agent_rebind_workspace_and_delete_session(tmp_path, monkeypatch):
@@ -1328,6 +1385,10 @@ def test_codex_cli_main_agent_routes_subtasks_and_syncs_conversation(tmp_path, m
     assert turn_calls[2]["external_session_id"] == "codex-session-1"
     assert turn_calls[2]["application_context"] is None
     assert turn_calls[2]["user_input"] == "继续整合。"
+    for turn in turn_calls:
+        assert "你是本轮主 Agent" in turn["developer_instructions"]
+        assert "主动调用 delegate_task" in turn["developer_instructions"]
+        assert str(worktree) in turn["developer_instructions"]
     assert detail["external_turn_id"] == "codex-turn-3"
     assert detail["messages"][-1]["content"] == "已在恢复后的外部会话中继续。"
 
@@ -1369,6 +1430,19 @@ def test_codex_cli_main_agent_routes_subtasks_and_syncs_conversation(tmp_path, m
     assert unchanged.status_code == 202, unchanged.text
     wait_for_main_agent(client, agent["id"], replies=5)
     assert turn_calls[4]["application_context"] is None
+
+    for replies, (prompt, dispatch) in enumerate([
+        ("分别调研前端、后端和数据库", True),
+        ("分别调研前后端，不要调用子 Agent", False),
+        ("分析数据库入口", False),
+    ], start=6):
+        response = client.post(f"{WORKBENCH}/main-agents/{agent['id']}/messages", json={"content": prompt})
+        assert response.status_code == 202
+        wait_for_main_agent(client, agent["id"], replies=replies)
+        turn = turn_calls[-1]
+        assert turn["user_input"] == prompt
+        context = turn["application_context"] or {}
+        assert ("delegate_task" in context.get("flowpilot_dispatch", "")) == dispatch
 
 
 def test_codex_cli_resume_failure_is_explicit_and_cancel_keeps_session_stopped(

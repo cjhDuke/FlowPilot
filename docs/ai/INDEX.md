@@ -4,6 +4,12 @@
 
 ## 1. 核心架构与入口
 
+- **调研汇总**：`backend/main_agents.py` 中的 `RESEARCH_SUMMARY` 引导主 Agent 按主题列出证据、影响和建议，默认目标为 600 字以内。多项调研在派发前提示，`wait_tasks` 返回调研结果且本轮任务均已读取后再提醒。用户指定的交付要求优先，保留原始结果与错误。
+
+- **多项代码调研**：支持派发的 API 与 Codex 主会话通过 `_research_dispatch` 判断当前消息是否需要优先拆分只读调研。Codex 仅在本轮首次调用传入调度提示。`_execute_tool` 对本轮范围和指令相同的代码调研复用原任务 ID。
+
+- **主 Agent 每轮提示词**：`backend/main_agents.py` 的 `_context_text` 根据 `_tool_calling_enabled` 注入调度职责。API、通用 CLI 和 Codex 续聊共享该逻辑。支持派发时先检查已有任务，再主动委派可独立验收的工作；未接入工具时由主 Agent 在权限内处理。子任务使用独立的 `_subtask_prompt`。
+
 - **后端入口**：[backend/main.py](file:///c:/Users/DukeChen/Desktop/FlowPilot/backend/main.py)（FastAPI `create_app`、SQLite 持久化、文档工作流引擎、静态前端托管、协作看板与 Git 树/PR 路由挂载）
 - **代码工作台总路由**：[backend/workbench.py](file:///c:/Users/DukeChen/Desktop/FlowPilot/backend/workbench.py)（挂载 `/api/workbench`，统一本机同源 + `X-Workbench-Token` 鉴权）
 - **协作开发与 Git 模块**：`backend/kanban.py`、`backend/git_tree.py`、`backend/git_agent.py`、`backend/github_pr.py`、`backend/git_proxy.py`、`backend/key_store.py`
