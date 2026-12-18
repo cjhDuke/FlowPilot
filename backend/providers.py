@@ -159,17 +159,36 @@ def _decode_completion(content: bytes, anthropic: bool, json_mode: bool) -> dict
                 raise ValueError
             text = "".join(block["text"] for block in blocks if isinstance(block, dict)
                            and block.get("type") == "text" and isinstance(block.get("text"), str))
-            if not text:
+            
+            tool_calls = []
+            for block in blocks:
+                if isinstance(block, dict) and block.get("type") == "tool_use":
+                    tool_calls.append({
+                        "id": block.get("id"),
+                        "type": "function",
+                        "function": {
+                            "name": block.get("name"),
+                            "arguments": json.dumps(block.get("input", {}), ensure_ascii=False),
+                        }
+                    })
+
+            if not text and not tool_calls:
                 raise ValueError
-            if json_mode:
+
+            if json_mode and text:
                 text = _clean_json_fence(text)
                 try:
                     json.loads(text)
                 except (json.JSONDecodeError, TypeError):
                     if data.get("stop_reason") not in ("max_tokens", "length"):
                         raise
+
+            msg_dict: dict[str, Any] = {"role": "assistant", "content": text}
+            if tool_calls:
+                msg_dict["tool_calls"] = tool_calls
+
             return {"id": data.get("id"), "object": "chat.completion", "model": data.get("model", ""),
-                    "choices": [{"index": 0, "message": {"role": "assistant", "content": text},
+                    "choices": [{"index": 0, "message": msg_dict,
                                  "finish_reason": data.get("stop_reason")}],
                     "usage": data.get("usage", {})}
         choices = data.get("choices")
@@ -224,12 +243,75 @@ def _completion_request(connection, api_key, messages, max_tokens, options):
             body["enable_thinking"] = False
         return "chat/completions", body, False
 
+    # Anthropic protocol support for tools & messages conversion
+    anthropic_tools = None
+    tools_arg = req_options.pop("tools", None)
+    if tools_arg and isinstance(tools_arg, list):
+        anthropic_tools = []
+        for t in tools_arg:
+            if isinstance(t, dict) and t.get("type") == "function":
+                fn = t.get("function", {})
+                anthropic_tools.append({
+                    "name": fn.get("name"),
+                    "description": fn.get("description", ""),
+                    "input_schema": fn.get("parameters", {"type": "object", "properties": {}}),
+                })
+    req_options.pop("tool_choice", None)
+
     system = [message["content"] for message in messages if message.get("role") == "system"]
-    conversation = [{"role": message.get("role"), "content": message.get("content")}
-                    for message in messages if message.get("role") != "system"]
-    body = {"model": connection.model, "messages": conversation, "max_tokens": max_tokens, **req_options}
+    
+    converted_messages = []
+    for m in messages:
+        role = m.get("role")
+        if role == "system":
+            continue
+        if role == "assistant":
+            content_blocks = []
+            txt = m.get("content")
+            if txt:
+                content_blocks.append({"type": "text", "text": txt})
+            tool_calls = m.get("tool_calls")
+            if tool_calls and isinstance(tool_calls, list):
+                for tc in tool_calls:
+                    fn = tc.get("function", {})
+                    name = fn.get("name")
+                    try:
+                        args = json.loads(fn.get("arguments", "{}"))
+                    except Exception:
+                        args = {}
+                    content_blocks.append({
+                        "type": "tool_use",
+                        "id": tc.get("id", f"call_{__import__('uuid').uuid4().hex[:8]}"),
+                        "name": name,
+                        "input": args,
+                    })
+            if content_blocks:
+                converted_messages.append({"role": "assistant", "content": content_blocks})
+            else:
+                converted_messages.append({"role": "assistant", "content": ""})
+        elif role == "tool":
+            # Anthropic expects tool results as user messages with tool_result blocks
+            tool_call_id = m.get("tool_call_id")
+            content_str = m.get("content", "")
+            converted_messages.append({
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": tool_call_id,
+                        "content": content_str,
+                    }
+                ]
+            })
+        else:
+            converted_messages.append({"role": role, "content": m.get("content", "")})
+
+    body = {"model": connection.model, "messages": converted_messages, "max_tokens": max_tokens, **req_options}
+    if anthropic_tools:
+        body["tools"] = anthropic_tools
     if system:
         body["system"] = "\n\n".join(system)
+
     response_format = body.pop("response_format", None)
     json_mode = bool(response_format and response_format.get("type") == "json_object")
     if json_mode:

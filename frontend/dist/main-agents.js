@@ -186,6 +186,13 @@ export function createMainAgents(React, glass, Choice) {
     const [sending, setSending] = useState(false)
     const [selectionBusy, setSelectionBusy] = useState('')
     const [syncing, setSyncing] = useState(false)
+    const [eventsExpanded, setEventsExpanded] = useState(false)
+    const [rebindOpen, setRebindOpen] = useState(false)
+    const [rebindLoading, setRebindLoading] = useState(false)
+    const [rebindData, setRebindData] = useState(null)
+    const [rebindPath, setRebindPath] = useState('')
+    const [rebindBusy, setRebindBusy] = useState(false)
+    const [deleteBusy, setDeleteBusy] = useState(false)
     const [localView, setLocalView] = useState(initialView)
     const view = controlledView || localView
     const changeView = next => {
@@ -249,6 +256,10 @@ export function createMainAgents(React, glass, Choice) {
 
     useEffect(() => {
       if (!selectedId) return
+      setEventsExpanded(false)
+      setRebindOpen(false)
+      setRebindPath('')
+      setRebindData(null)
       loadDetail(selectedId)
       const timer = setInterval(() => loadDetail(selectedId, true), 2500)
       return () => clearInterval(timer)
@@ -284,6 +295,63 @@ export function createMainAgents(React, glass, Choice) {
       }
     }
 
+    async function toggleRebind(open) {
+      const nextOpen = open !== undefined ? open : !rebindOpen
+      setRebindOpen(nextOpen)
+      if (nextOpen && selectedId) {
+        setRebindLoading(true)
+        try {
+          const data = await request(`/main-agents/${selectedId}/worktrees`)
+          setRebindData(data)
+        } catch (problem) {
+          setError(problem.message || String(problem))
+        } finally {
+          setRebindLoading(false)
+        }
+      }
+    }
+
+    async function executeRebind(targetPath, targetBranch = '') {
+      if (!selectedId || rebindBusy) return
+      setRebindBusy(true)
+      setError('')
+      try {
+        await request(`/main-agents/${selectedId}/workspace`, {
+          method: 'PUT',
+          body: JSON.stringify({worktree_path: targetPath, branch: targetBranch, repo_root: rebindData?.repo_root || ''}),
+        })
+        setNotice('Worktree 换绑成功。')
+        setRebindOpen(false)
+        await Promise.all([loadDetail(selectedId), loadAgents(selectedId, true)])
+      } catch (problem) {
+        setError(problem.message || String(problem))
+      } finally {
+        setRebindBusy(false)
+      }
+    }
+
+    async function deleteSession(resetRequirement = false) {
+      if (!selectedId || deleteBusy) return
+      const promptText = resetRequirement
+        ? '确定要删除此主 Agent 会话，并将关联需求退回需求池（状态变为 backlog）吗？'
+        : '确定要删除此主 Agent 会话吗？（磁盘上的文件和 Git 分支不会被删除）'
+      if (!window.confirm(promptText)) return
+      setDeleteBusy(true)
+      setError('')
+      try {
+        await request(`/main-agents/${selectedId}${resetRequirement ? '?reset_requirement=true' : ''}`, {
+          method: 'DELETE',
+        })
+        setNotice('主 Agent 会话已删除。')
+        setSelectedId('')
+        setDetail(null)
+        await loadAgents('')
+      } catch (problem) {
+        setError(problem.message || String(problem))
+      } finally {
+        setDeleteBusy(false)
+      }
+    }
     async function chooseExecutor(item, model) {
       if (!selectedId) return
       const key = `${item.kind}:${item.id}:${model || ''}`
@@ -330,6 +398,9 @@ export function createMainAgents(React, glass, Choice) {
     const requirement = packet.requirement || {}
     const workspace = packet.workspace || {}
     const messages = detail?.messages || []
+    const events = Array.isArray(detail?.events) ? detail.events : []
+    const latestEvent = events.length > 0 ? events[events.length - 1] : null
+    const displayedEvents = eventsExpanded ? events : events.slice(-12)
     const tasks = Array.isArray(packet.tasks) ? packet.tasks : []
     const apiCards = executors.api || []
     const cliCards = executors.cli || []
@@ -405,7 +476,64 @@ export function createMainAgents(React, glass, Choice) {
                     h('span', {className: 'ma-binding commit', title: selected.base_commit}, '基准 ', h('code', null, selected.base_commit.slice(0, 8))))),
                 h('div', {className: 'ma-head-state'},
                   h(StatusBadge, {agent: selected}),
-                  h('small', null, executorSummary(selected)))),
+                  h('small', null, executorSummary(selected)),
+                  h('div', {className: 'ma-head-actions'},
+                    h(Button, {type: 'button', size: 'sm', onClick: () => toggleRebind()}, rebindOpen ? '收起换绑' : '换绑 Worktree'),
+                    h(Button, {type: 'button', size: 'sm', variant: 'outline', disabled: deleteBusy, onClick: () => deleteSession(false)}, '删除会话')))),
+              selected.workspace_exists === false && h('div', {className: 'ma-workspace-missing', role: 'alert'},
+                h('div', null,
+                  h('strong', null, '当前绑定的 Worktree 目录已不存在，发送消息将会报错。')),
+                h('div', {className: 'ma-missing-actions'},
+                  h(Button, {type: 'button', size: 'sm', onClick: () => toggleRebind(true)}, '换绑 Worktree'),
+                  h(Button, {type: 'button', size: 'sm', variant: 'outline', disabled: deleteBusy, onClick: () => deleteSession(false)}, '删除会话'),
+                  h(Button, {type: 'button', size: 'sm', variant: 'outline', disabled: deleteBusy, onClick: () => deleteSession(true)}, '删除并退回需求池'))),
+              rebindOpen && h('section', {className: 'ma-panel ma-rebind-panel'},
+                h('div', {className: 'ma-panel-head'},
+                  h('div', null,
+                    h('span', {className: 'ma-panel-index'}, 'WB'),
+                    h('h3', null, '换绑 Worktree'),
+                    h('p', null, '选择本仓库内其他可用的 Git Worktree，或手动输入完整路径。')),
+                  h(Button, {type: 'button', size: 'sm', onClick: () => toggleRebind(false)}, '关闭')),
+                rebindLoading && h('div', {className: 'ma-loading'}, '正在读取仓库内可用 Worktree…'),
+                !rebindLoading && rebindData && h('div', {className: 'ma-rebind-content'},
+                  h('div', {className: 'ma-rebind-list'},
+                    (rebindData.items || []).length
+                      ? (rebindData.items || []).map(item => h('div', {
+                          key: item.worktree_path,
+                          className: `ma-rebind-item${item.is_current ? ' current' : ''}${item.occupied_by_other ? ' occupied' : ''}${!item.exists ? ' missing' : ''}`,
+                        },
+                          h('div', {className: 'ma-rebind-info'},
+                            h('strong', null, leafName(item.worktree_path)),
+                            h('code', null, item.worktree_path),
+                            h('div', {className: 'ma-rebind-tags'},
+                              h('span', null, item.branch || 'detached'),
+                              item.is_current && h('span', {className: 'ma-tag current'}, '当前会话'),
+                              item.occupied_by_other && h('span', {className: 'ma-tag occupied'}, '已被其他会话占用'),
+                              !item.exists && h('span', {className: 'ma-tag missing'}, '目录不存在'))),
+                          h('div', {className: 'ma-rebind-action'},
+                            h(Button, {
+                              type: 'button',
+                              size: 'sm',
+                              variant: item.is_current ? 'outline' : 'filled',
+                              disabled: rebindBusy || item.is_current || item.occupied_by_other || !item.exists,
+                              onClick: () => executeRebind(item.worktree_path, item.branch),
+                            }, item.is_current ? '当前绑定' : '选用此 Worktree'))))
+                      : h('div', {className: 'ma-card-empty'}, '当前仓库没有发现其他可用 Worktree。')),
+                  h('div', {className: 'ma-rebind-manual'},
+                    h('label', null, '或手动输入 Worktree 完整路径：'),
+                    h('div', {className: 'ma-rebind-manual-row'},
+                      h('input', {
+                        type: 'text',
+                        value: rebindPath,
+                        placeholder: '例如 C:\\projects\\my-worktree 或 /path/to/worktree',
+                        disabled: rebindBusy,
+                        onChange: e => setRebindPath(e.target.value),
+                      }),
+                      h(Button, {
+                        type: 'button',
+                        disabled: rebindBusy || !rebindPath.trim(),
+                        onClick: () => executeRebind(rebindPath.trim()),
+                      }, rebindBusy ? '换绑中…' : '确认换绑'))))),
               detailLoading && !detail && h('div', {className: 'ma-loading'}, '正在加载已打包的上下文…'),
 
               h('details', {className: 'ma-panel ma-context-panel'},
@@ -454,7 +582,7 @@ export function createMainAgents(React, glass, Choice) {
                   h('div', {className: 'ma-quick-group'},
                     h('div', {className: 'ma-group-label'},
                       h('span', null, '模型 API'),
-                      h('small', null, '推理与判断')),
+                      h('small', null, '统一 Harness · 读写/命令/调度')),
                     h('div', {className: 'ma-quick-list'},
                       apiCards.length
                         ? apiCards.map(item => h(QuickExecutor, {
@@ -524,20 +652,68 @@ export function createMainAgents(React, glass, Choice) {
                         h('div', {className: 'ma-message-body'}, message.content))),
                   busy && h('div', {className: 'ma-thinking'},
                     h('i', null), h('i', null), h('i', null),
-                    h('span', null, selected.status === 'queued' ? '已进入执行队列…' : '主 Agent 正在推进，可能正在派发或等待子 Agent…')),
+                    h('span', null, selected.status === 'queued'
+                      ? '已进入执行队列…'
+                      : latestEvent
+                        ? `正在执行：${latestEvent.title}`
+                        : '主 Agent 正在推进，可能正在派发或等待子 Agent…')),
+                  events.length > 0 && h('section', {className: 'ma-panel ma-event-board'},
+                    h('div', {className: 'ma-event-head'},
+                      h('div', null,
+                        h('span', {className: 'ma-panel-index'}, 'EV'),
+                        h('h3', null, '执行过程'),
+                        h('p', null, `${events.length} 条记录`)),
+                      events.length > 12 && h(Button, {
+                        type: 'button',
+                        size: 'sm',
+                        onClick: () => setEventsExpanded(prev => !prev),
+                      }, eventsExpanded ? '折叠最近 12 条' : `展开全部 (${events.length})`)),
+                    h('div', {className: 'ma-event-list'},
+                      displayedEvents.map(ev => {
+                        const actorLabel = ev.actor === 'sub_agent' ? '子 Agent' : '主 Agent'
+                        const kindMap = {
+                          tool_call: '工具',
+                          tool_result: '结果',
+                          file_change: '文件',
+                          command: '命令',
+                          error: '错误',
+                          progress: '进度',
+                          text: '输出',
+                        }
+                        const kindLabel = kindMap[ev.kind] || ev.kind || '记录'
+                        const detailStr = typeof ev.detail === 'string' ? ev.detail : ev.detail ? JSON.stringify(ev.detail, null, 2) : ''
+                        return h('article', {key: ev.id || `${ev.created}-${ev.title}`, className: `ma-event-item ma-event-kind-${ev.kind || 'text'}`},
+                          h('div', {className: 'ma-event-item-top'},
+                            h('div', {className: 'ma-event-badges'},
+                              h('span', {className: `ma-event-actor ma-event-actor-${ev.actor || 'main'}`}, actorLabel),
+                              h('span', {className: `ma-event-kind ma-event-kind-${ev.kind || 'text'}`}, kindLabel)),
+                            h('span', {className: 'ma-event-time'}, formatTime(ev.created))),
+                          h('strong', {className: 'ma-event-title'}, ev.title),
+                          detailStr && (detailStr.length > 160
+                            ? h('details', {className: 'ma-event-detail'},
+                                h('summary', null, '查看详情'),
+                                h('pre', null, detailStr))
+                            : h('div', {className: 'ma-event-text'}, detailStr)))
+                      }))),
                   tasks.length > 0 && h('section', {className: 'ma-task-board'},
                     h('div', {className: 'ma-task-head'},
                       h('strong', null, '子 Agent 任务'),
                       h('span', null, `${tasks.length} 个 · 由主 Agent 自动派发`)),
-                    tasks.map(task => h('article', {key: task.id, className: `ma-task ma-task-${task.status}`},
-                      h('div', {className: 'ma-task-row'},
-                        h('strong', null, task.title),
-                        h('span', {className: 'ma-task-status'}, statusOf(task).label),
-                        h('span', {className: 'ma-task-executor'}, task.executor_name || task.executor_id)),
-                      (task.result || task.error) && h('details', {className: 'ma-task-detail'},
-                        h('summary', null, task.error ? '查看失败原因' : '查看子任务结果'),
-                        h('pre', null, task.error || task.result))))),
-                ),
+                    tasks.map(task => {
+                      const fileChangesCount = Array.isArray(task.metadata?.file_changes) ? task.metadata.file_changes.length : (typeof task.metadata?.file_changes === 'number' ? task.metadata.file_changes : 0)
+                      const commandsCount = Array.isArray(task.metadata?.commands) ? task.metadata.commands.length : (typeof task.metadata?.commands === 'number' ? task.metadata.commands : 0)
+                      return h('article', {key: task.id, className: `ma-task ma-task-${task.status}`},
+                        h('div', {className: 'ma-task-row'},
+                          h('strong', null, task.title),
+                          h('span', {className: 'ma-task-status'}, statusOf(task).label),
+                          h('span', {className: 'ma-task-executor'}, task.executor_name || task.executor_id)),
+                        (fileChangesCount > 0 || commandsCount > 0) && h('div', {className: 'ma-task-metrics'},
+                          fileChangesCount > 0 && h('span', {className: 'ma-task-metric-pill'}, `改动 ${fileChangesCount} 个文件`),
+                          commandsCount > 0 && h('span', {className: 'ma-task-metric-pill'}, `执行 ${commandsCount} 条命令`)),
+                        (task.result || task.error) && h('details', {className: 'ma-task-detail'},
+                          h('summary', null, task.error ? '查看失败原因' : '查看子任务结果'),
+                          h('pre', null, task.error || task.result)))
+                    }))),
                 h('form', {className: 'ma-composer', onSubmit: sendMessage},
                   h('textarea', {
                     value: draft,

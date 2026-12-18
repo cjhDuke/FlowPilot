@@ -3,8 +3,10 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import platform
 import re
 import sqlite3
+import sys
 import threading
 import time
 from pathlib import Path
@@ -14,6 +16,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
 import cli_agents
+import harness
 import key_store
 import providers
 import repositories
@@ -115,6 +118,21 @@ CREATE TABLE IF NOT EXISTS wb_main_agent_task(
 );
 CREATE INDEX IF NOT EXISTS idx_wb_main_agent_task_agent
     ON wb_main_agent_task(agent_id, created);
+
+CREATE TABLE IF NOT EXISTS wb_main_agent_event(
+    id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL,
+    turn_message_id TEXT NOT NULL DEFAULT '',
+    task_id TEXT NOT NULL DEFAULT '',
+    actor TEXT NOT NULL DEFAULT 'main_agent',
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT '',
+    data TEXT NOT NULL DEFAULT '{}',
+    created TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_wb_main_agent_event_agent
+    ON wb_main_agent_event(agent_id, created);
 """
 
 ROLE_LABELS = {
@@ -133,12 +151,13 @@ SYSTEM_RULES = """你是绑定到 FlowPilot 需求的“主 Agent”。你是这
 工作规则：
 1. 需求、分支、Worktree 和验收信息已经打包在上下文中；只把该 Worktree 当作本项目工作目录。
 2. 用户没有明确要求时，不要 commit、push、merge、rebase、reset 或删除文件。
-3. 不得声称执行了当前执行器实际无法执行的操作。模型 API 没有终端工具；CLI Harness 才能在当前工作目录读取、修改和运行命令。
+3. 不得声称执行了当前执行器实际无法执行的操作。主 Agent 和子 Agent 均通过 FlowPilot 统一受控 Harness 在当前绑定 Worktree 中读取文件、搜索代码、查看 Diff、修改文件或运行允许的命令；只读模式下不得修改文件。
 4. 你可以用 delegate_task 把子任务派发给子 Agent。每个子任务要选择一个“子任务类型”，系统会按子任务路由表为这个子任务选执行器；这个分类只描述子任务，不是给整条需求贴标签。路由没有可用执行器时，不要假装已经派发，要说明原因和下一步。
 5. 把任务按“可独立交付的功能切片”拆分，不做事无巨细的拆分：一个子任务应是一条完整、可验收的功能或修复闭环（含必要测试与验证），不是单个文件、函数或机械步骤。用 scope 写清这个功能切片的改动范围与验收边界，方便后续验收和整合；有依赖的子任务按顺序派发，互不依赖的功能切片再并行。不要为了拆而拆，无法清晰独立时整体交给一个子 Agent 或主 Agent 自己完成。派发后用 wait_tasks 等待结果；在给出最终答复前先汇总结果，说明成功、失败和未完成的部分。
 6. 用 update_context_notes 维护跨轮工作记忆：记录需求理解、关键决策、已派发子任务的进展和重要事实，供后续对话继续使用。
-7. 如果当前执行器不能调用工具（例如 CLI Harness 或非 OpenAI 协议的 API），不要声称已派发子任务，直接完成你能做的部分并说明限制。
-8. 涉及产品取舍、破坏性操作或超出当前需求范围时，先向用户提出明确问题，不要自行扩大范围。"""
+7. 工具调用要有明确目标并及时收口：获取足够回答用户问题或推进任务的事实后就应直接总结输出，不要无止境细挖无关细节；优先使用 list_files、read_file、search_code 等内置工具，运行命令时须适配当前操作系统环境（Windows 下优先使用 PowerShell 或 Python，不要使用 head、wc、ls、2>/dev/null 等 POSIX 命令）。
+8. 如果当前执行器不支持 FlowPilot 派发工具（例如未接入 MCP 的 CLI），不要声称已派发子任务，直接完成你能做的部分并说明限制。
+9. 涉及产品取舍、破坏性操作或超出当前需求范围时，先向用户提出明确问题，不要自行扩大范围。"""
 
 MAX_TOOL_ROUNDS = 8
 MAX_TASKS_PER_TURN = 8
@@ -350,30 +369,30 @@ TASK_ROUTE_TYPES = {item["task_type"] for item in TASK_ROUTE_SPECS}
 PROJECT_WORKSPACE_TOOL = {
     "id": "project_workspace",
     "name": "项目文件夹工具",
-    "status": "not_implemented",
-    "status_label": "待实现",
+    "status": "ready",
+    "status_label": "已就绪",
     "summary": (
-        "让模型 API、CLI 主 Agent 和后续子 Agent 都通过同一套受控工具访问"
+        "让模型 API、CLI 主 Agent 和后续子 Agent 都通过同一套受控 Harness 工具访问"
         "当前会话绑定的项目文件夹。"
     ),
     "why": (
-        "模型 API 只负责推理，本身不持有文件读写或命令执行能力。"
-        "它不是被禁止访问项目，而是必须由 FlowPilot 提供工具后才能访问。"
+        "模型 API 与 CLI 执行器通过统一 Harness 层共享 Worktree 路径沙箱、只读/可写权限、"
+        "会话级写锁与标准事件审计。"
     ),
     "current_access": [
         {
             "kind": "api",
             "label": "模型 API",
-            "ready": False,
-            "status": "待接入项目文件夹工具",
-            "detail": "当前只接收文本上下文，不能直接 list/read/write 或执行命令。",
+            "ready": True,
+            "status": "已接入统一 Harness 工作区工具",
+            "detail": "通过受控沙箱支持 list/read/search/diff/write/edit 与受控命令执行，并与子任务共用会话级写锁。",
         },
         {
             "kind": "cli",
             "label": "CLI Harness",
             "ready": True,
-            "status": "当前使用 CLI 原生目录访问",
-            "detail": "CLI 在绑定 Worktree 中运行；后续仍需统一目录边界、权限和审计。",
+            "status": "已包装为统一 Harness 适配器",
+            "detail": "CLI 在绑定 Worktree 中运行，输出与文件变更统一记录为标准事件，支持 MCP 的 CLI 可直接派发子任务。",
         },
     ],
     "operations": [
@@ -416,6 +435,78 @@ PROJECT_WORKSPACE_TOOL = {
         },
     ],
 }
+
+
+class WorkspaceRebind(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    worktree_path: str = Field(..., min_length=1, max_length=1000)
+    branch: str = Field("", max_length=300)
+    repo_root: str = Field("", max_length=1000)
+
+
+def _list_repo_worktrees(conn, agent: dict) -> list[dict]:
+    repo_root = str(agent.get("repo_root") or "").strip()
+    if not repo_root or not Path(repo_root).is_dir():
+        return []
+    try:
+        out = repositories._git(Path(repo_root), "worktree", "list", "--porcelain").decode("utf-8", "replace")
+    except Exception:
+        return []
+    
+    worktrees = []
+    current_wt = {}
+    for line in out.splitlines():
+        if line.startswith("worktree "):
+            if current_wt.get("worktree_path"):
+                worktrees.append(current_wt)
+            current_wt = {"worktree_path": line[9:].strip(), "branch": "", "head": ""}
+        elif line.startswith("HEAD "):
+            current_wt["head"] = line[5:].strip()
+        elif line.startswith("branch "):
+            ref = line[7:].strip()
+            if ref.startswith("refs/heads/"):
+                ref = ref[11:]
+            current_wt["branch"] = ref
+    if current_wt.get("worktree_path"):
+        worktrees.append(current_wt)
+
+    occupied_map = {}
+    for row in conn.execute("SELECT id, requirement_id, worktree_path FROM wb_main_agent WHERE id<>?", (agent["id"],)).fetchall():
+        try:
+            resolved_p = str(Path(row["worktree_path"]).resolve())
+            occupied_map[resolved_p] = row["requirement_id"]
+        except Exception:
+            pass
+
+    current_resolved = ""
+    try:
+        current_resolved = str(Path(agent["worktree_path"]).resolve())
+    except Exception:
+        pass
+
+    results = []
+    for wt in worktrees:
+        raw_p = wt["worktree_path"]
+        exists = False
+        resolved_p = raw_p
+        try:
+            p = Path(raw_p).resolve()
+            exists = p.is_dir()
+            resolved_p = str(p)
+        except Exception:
+            pass
+        is_current = bool(current_resolved and resolved_p == current_resolved)
+        occupied_req = occupied_map.get(resolved_p, "")
+        results.append({
+            "worktree_path": raw_p,
+            "branch": wt.get("branch") or "",
+            "head": wt.get("head") or "",
+            "exists": exists,
+            "is_current": is_current,
+            "occupied_by_other": bool(occupied_req),
+            "occupied_requirement_id": occupied_req,
+        })
+    return results
 
 
 class ExecutorChoice(BaseModel):
@@ -798,7 +889,7 @@ def _api_executors(conn, rules: dict | None = None) -> list[dict]:
         rule_fields = _rule_fields(
             rule,
             default_billing="api",
-            default_mode="readonly",
+            default_mode="code",
             default_source=source,
         )
         responsibilities = (
@@ -806,11 +897,13 @@ def _api_executors(conn, rules: dict | None = None) -> list[dict]:
             if rule and rule.get("responsibilities")
             else [
                 "需求澄清、方案规划与任务拆解",
-                "代码与变更的文本审查",
-                "决策比较与下一步指令",
+                "工作区读写、代码修改与命令验证",
+                "子任务自动派发、跟踪与结果整合",
             ]
         )
         enabled = rule_fields["enabled"]
+        protocol = str(profile.get("protocol") or "").lower()
+        can_delegate = protocol in ("openai", "anthropic")
         results.append({
             "kind": "api",
             "id": profile_id,
@@ -827,19 +920,28 @@ def _api_executors(conn, rules: dict | None = None) -> list[dict]:
                 else ""
             ),
             "responsibilities": responsibilities,
-            "worktree_access": False,
+            "worktree_access": True,
+            "can_delegate": can_delegate,
             "workspace_access": {
-                "ready": False,
-                "mode": "tool_required",
+                "ready": True,
+                "mode": "harness",
                 "tool_id": "project_workspace",
-                "label": "待接入项目文件夹工具",
-                "reason": "模型 API 本身不能访问项目；统一项目文件夹工具尚未实现。",
+                "label": "统一 Harness（受控读写/命令）",
+                "reason": "",
             },
-            "route_permissions": ["readonly"],
-            "capabilities": ["模型 API 推理", "不直接读取或修改工作区", "不能自行执行终端命令"],
+            "route_permissions": (
+                ["readonly"]
+                if rule_fields["main_mode"] == "readonly"
+                else ["readonly", "code"]
+            ),
+            "capabilities": [
+                "通过统一 Harness 读取、搜索与修改绑定 Worktree",
+                "执行受控测试与诊断命令（带路径沙箱与写锁）",
+                "支持自动派发并等待子 Agent" if can_delegate else "模型 API 推理",
+            ],
             "invocation": {
-                "readonly": f"{str(profile.get('protocol') or '').upper()} API · 仅返回文本，不访问工作区",
-                "write": "模型 API 不直接写文件；可输出任务说明交给 CLI Harness 执行",
+                "readonly": f"{protocol.upper()} API · 统一 Harness 只读模式",
+                "write": f"{protocol.upper()} API · 统一 Harness 可写模式（带路径沙箱与写锁）",
             },
             **rule_fields,
         })
@@ -898,11 +1000,12 @@ def _cli_executors(conn, rules: dict | None = None) -> list[dict]:
             ),
             "responsibilities": roles,
             "worktree_access": True,
+            "can_delegate": harness.cli_supports_mcp(str(agent.get("id") or "")),
             "workspace_access": {
                 "ready": True,
                 "mode": "cli_native",
                 "tool_id": "project_workspace",
-                "label": "CLI 原生目录访问",
+                "label": "CLI 原生 Harness（已统一适配）",
                 "reason": "",
             },
             "route_permissions": (
@@ -1463,6 +1566,7 @@ def _public_agent(row) -> dict:
     except (TypeError, json.JSONDecodeError):
         context = {}
     data["context_packet"] = context
+    data["workspace_exists"] = bool(data.get("worktree_path") and Path(data["worktree_path"]).is_dir())
     return data
 
 
@@ -1556,9 +1660,72 @@ def _api_protocol(conn, executor_id: str) -> str:
 
 
 def _tool_calling_enabled(conn, agent: dict) -> bool:
-    if agent.get("executor_kind") != "api":
-        return False
-    return _api_protocol(conn, agent.get("executor_id") or "") == "openai"
+    if agent.get("executor_kind") == "api":
+        return _api_protocol(conn, agent.get("executor_id") or "") in ("openai", "anthropic")
+    if agent.get("executor_kind") == "cli":
+        return harness.cli_supports_mcp(agent.get("executor_id") or "")
+    return False
+
+
+def _record_harness_event(connect, event: dict) -> None:
+    if not isinstance(event, dict) or not event.get("agent_id"):
+        return
+    try:
+        with connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO wb_main_agent_event(
+                    id, agent_id, turn_message_id, task_id, actor, kind, title, detail, data, created
+                ) VALUES(?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    str(event.get("id") or uuid4()),
+                    str(event.get("agent_id") or ""),
+                    str(event.get("turn_message_id") or ""),
+                    str(event.get("task_id") or ""),
+                    str(event.get("actor") or "main_agent"),
+                    str(event.get("kind") or "progress"),
+                    str(event.get("title") or "")[:300],
+                    str(event.get("detail") or "")[:4000],
+                    json.dumps(event.get("data") or {}, ensure_ascii=False)[:8000],
+                    str(event.get("created") or now()),
+                ),
+            )
+            conn.commit()
+    except Exception:
+        pass
+
+
+def _agent_events(conn, agent_id: str, *, after_rowid: int = 0, limit: int = 120) -> list[dict]:
+    limit = max(1, min(500, int(limit or 120)))
+    if after_rowid > 0:
+        rows = conn.execute(
+            """
+            SELECT rowid, * FROM wb_main_agent_event
+            WHERE agent_id=? AND rowid>?
+            ORDER BY rowid ASC LIMIT ?
+            """,
+            (agent_id, after_rowid, limit),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """
+            SELECT rowid, * FROM wb_main_agent_event
+            WHERE agent_id=?
+            ORDER BY rowid DESC LIMIT ?
+            """,
+            (agent_id, limit),
+        ).fetchall()
+        rows = list(reversed(rows))
+    items = []
+    for row in rows:
+        item = dict(row)
+        try:
+            item["data"] = json.loads(item.get("data") or "{}")
+        except (TypeError, json.JSONDecodeError):
+            item["data"] = {}
+        items.append(item)
+    return items
 
 
 def _context_summary(agent: dict, conn) -> dict:
@@ -1807,7 +1974,8 @@ SUBAGENT_SYSTEM_RULES = """你是 FlowPilot 的子 Agent，只负责主 Agent �
 工作规则：
 1. 只处理子任务说明里的目标，不擅自扩大范围；需要修改文件时只改任务授权的文件，不提交、推送、合并或删除文件。
 2. 返回结果时写清：做了什么、证据或改动位置、验证方式与结果、未完成项或风险。
-3. 不得声称执行了当前执行器实际无法执行的操作。模型 API 没有终端或文件工具，只能依据任务说明中的材料推理；CLI Harness 才能在 Worktree 中读写文件与运行命令。"""
+3. 不得声称执行了当前执行器实际无法执行的操作。你已通过 FlowPilot 统一受控 Harness 绑定到当前 Worktree，请按权限（只读或可写）真实读取、修改或验证项目，不得越界访问 Worktree 之外的文件。
+4. 工具调用要有明确目标并及时收口；优先使用内置文件与搜索工具，运行命令时须适配当前操作系统环境（Windows 下优先使用 PowerShell 或 Python，不要使用 head、wc、ls 等 POSIX 命令）。"""
 
 
 def _subtask_prompt(agent: dict, task: dict) -> str:
@@ -1839,13 +2007,8 @@ def _subtask_prompt(agent: dict, task: dict) -> str:
     ])
 
 
-_SUBTASK_LOCKS_GUARD = threading.Lock()
-_SUBTASK_WRITE_LOCKS: dict[str, threading.Lock] = {}
-
-
-def _subtask_write_lock(agent_id: str) -> threading.Lock:
-    with _SUBTASK_LOCKS_GUARD:
-        return _SUBTASK_WRITE_LOCKS.setdefault(agent_id, threading.Lock())
+def _subtask_write_lock(agent_id: str) -> threading.RLock:
+    return harness.workspace_write_lock(agent_id)
 
 
 def _run_subtask(connect, agent_id: str, task_id: str) -> None:
@@ -1881,6 +2044,7 @@ def _run_subtask(connect, agent_id: str, task_id: str) -> None:
                 agent = _public_agent(agent_row)
                 prompt = _subtask_prompt(agent, task)
                 status, result, error = "failed", "", ""
+                task_meta: dict = {}
                 try:
                     if task["executor_kind"] == "api":
                         with connect() as api_conn:
@@ -1888,30 +2052,60 @@ def _run_subtask(connect, agent_id: str, task_id: str) -> None:
                                 api_conn,
                                 {"executor_id": task["executor_id"], "model": task["model"]},
                             )
-                        response = providers.complete(
-                            connection,
-                            api_key,
-                            [
+                        sandbox = harness.WorkspaceSandbox(
+                            agent_id=agent_id,
+                            worktree_path=agent["worktree_path"],
+                            mode="readonly" if task["permission"] == "readonly" else "code",
+                            actor="sub_agent",
+                            task_id=task_id,
+                            turn_message_id=str(task.get("turn_message_id") or ""),
+                            scope=str(task.get("scope") or ""),
+                            on_event=lambda ev: _record_harness_event(connect, ev),
+                        )
+                        outcome = harness.run_api_harness(
+                            connection=connection,
+                            api_key=api_key,
+                            messages=[
                                 {"role": "system", "content": SUBAGENT_SYSTEM_RULES},
                                 {"role": "user", "content": prompt},
                             ],
-                            4096,
+                            sandbox=sandbox,
+                            extra_tools=None,
+                            max_rounds=20,
+                            max_tokens=4096,
                         )
-                        result = str(response["choices"][0]["message"].get("content") or "").strip()
+                        task_meta = {
+                            "tool_calls": len(outcome.tool_calls),
+                            "commands": outcome.commands,
+                            "file_changes": outcome.file_changes,
+                            **(outcome.metadata or {}),
+                        }
+                        if not outcome.ok:
+                            raise ValueError(outcome.error or "API 子 Agent 执行失败。")
+                        result = str(outcome.text or "").strip()
                     else:
-                        outcome = cli_agents.execute_cli_agent(
-                            task["executor_id"],
-                            prompt,
-                            agent["worktree_path"],
-                            timeout=600,
-                            conn=conn,
+                        outcome = harness.run_cli_harness(
+                            agent_id=agent_id,
+                            task_id=task_id,
+                            turn_message_id=str(task.get("turn_message_id") or ""),
+                            actor="sub_agent",
+                            executor_id=task["executor_id"],
+                            prompt=prompt,
+                            worktree_path=agent["worktree_path"],
                             mode="readonly" if task["permission"] == "readonly" else "code",
                             model=task["model"],
+                            timeout=600,
+                            conn=conn,
+                            on_event=lambda ev: _record_harness_event(connect, ev),
                         )
-                        result = str(outcome.get("stdout") or "").strip()
-                        exit_code = outcome.get("exit_code")
-                        if exit_code not in (0, None) and not result:
-                            error = f"CLI 子 Agent 退出码 {exit_code}"
+                        task_meta = {
+                            "exit_code": outcome.exit_code,
+                            "commands": outcome.commands,
+                            "file_changes": outcome.file_changes,
+                        }
+                        if not outcome.ok and not outcome.text:
+                            raise ValueError(outcome.error or f"CLI 子 Agent 退出码 {outcome.exit_code}")
+                        result = str(outcome.text or "").strip()
                     if not result:
                         raise ValueError(error or "子 Agent 没有返回文本。")
                     status, error = "done", ""
@@ -1921,10 +2115,14 @@ def _run_subtask(connect, agent_id: str, task_id: str) -> None:
                 conn.execute(
                     """
                     UPDATE wb_main_agent_task
-                    SET status=?, result=?, error=?, finished=?, updated=?
+                    SET status=?, result=?, error=?, metadata=?, finished=?, updated=?
                     WHERE id=?
                     """,
-                    (status, result, error, now(), now(), task_id),
+                    (
+                        status, result, error,
+                        json.dumps(task_meta, ensure_ascii=False),
+                        now(), now(), task_id,
+                    ),
                 )
                 conn.commit()
         finally:
@@ -2116,73 +2314,75 @@ def _merge_usage(total: dict, response: dict) -> None:
 
 def _run_api_main_loop(connect, agent: dict, connection, api_key: str, dialogue: list[dict], message_id: str) -> tuple[str, dict]:
     with connect() as conn:
-        system_content = SYSTEM_RULES + "\n\n" + _context_text(agent, conn)
+        system_content = SYSTEM_RULES + f"\n\n当前运行环境：{platform.system()} ({sys.platform})\n\n" + _context_text(agent, conn)
         tools_enabled = _tool_calling_enabled(conn, agent)
     messages = [{"role": "system", "content": system_content}, *dialogue]
-    tools = _delegation_tools() if tools_enabled else None
+    extra_tools = _delegation_tools() if tools_enabled else None
     turn_state = {"task_ids": [], "count": 0, "observed": set()}
-    usage = {}
-    rounds = 0
-    final = ""
-    while rounds < MAX_TOOL_ROUNDS:
-        rounds += 1
-        options = {"tools": tools, "tool_choice": "auto"} if tools else {}
-        response = providers.complete(connection, api_key, messages, 4096, **options)
-        _merge_usage(usage, response)
-        message = response["choices"][0]["message"]
-        content = str(message.get("content") or "").strip()
-        tool_calls = message.get("tool_calls") or []
-        if not tool_calls:
-            unread_ids = [
-                task_id for task_id in turn_state["task_ids"]
-                if task_id not in turn_state["observed"]
-            ]
-            if unread_ids and rounds < MAX_TOOL_ROUNDS:
-                settled = _wait_for_task_rows(connect, agent["id"], unread_ids, 180)
-                turn_state["observed"].update(
-                    task["id"] for task in settled if task["status"] in ("done", "failed")
-                )
-                turn_state["observed"].update(unread_ids)
-                if content:
-                    messages.append({"role": "assistant", "content": content})
-                summary = json.dumps(
-                    [_task_result_view(task) for task in settled],
-                    ensure_ascii=False,
-                )
-                messages.append({
-                    "role": "user",
-                    "content": (
-                        "FlowPilot 已汇总本次派发的子任务进展（系统自动生成）：\n"
-                        + summary
-                        + "\n这些子任务的结果还没有被你读取。请基于这些结果继续处理，或给出整合后的最终结论；仍在执行的子任务要明确说明。"
-                    ),
-                })
-                continue
-            final = content
-            break
-        messages.append({"role": "assistant", "content": content, "tool_calls": tool_calls})
-        for call in tool_calls:
-            function = call.get("function") or {}
-            result = _execute_tool(
-                connect,
-                agent,
-                message_id,
-                str(function.get("name") or ""),
-                function.get("arguments") or "{}",
-                turn_state,
-            )
-            messages.append({
-                "role": "tool",
-                "tool_call_id": call.get("id") or "",
-                "content": json.dumps(result, ensure_ascii=False),
-            })
-    if not final:
-        raise ValueError("主 Agent 的连续工具调用轮次超过上限，未返回最终答复。")
-    return final, {
-        "tool_rounds": rounds,
+
+    sandbox = harness.WorkspaceSandbox(
+        agent_id=agent["id"],
+        worktree_path=agent["worktree_path"],
+        mode=agent.get("execution_mode") or "code",
+        actor="main_agent",
+        turn_message_id=message_id,
+        on_event=lambda ev: _record_harness_event(connect, ev),
+    )
+
+    def _extra_executor(name: str, args: dict) -> dict:
+        return _execute_tool(
+            connect,
+            agent,
+            message_id,
+            name,
+            json.dumps(args, ensure_ascii=False),
+            turn_state,
+        )
+
+    def _before_finish() -> str | None:
+        unread_ids = [
+            task_id for task_id in turn_state["task_ids"]
+            if task_id not in turn_state["observed"]
+        ]
+        if not unread_ids:
+            return None
+        settled = _wait_for_task_rows(connect, agent["id"], unread_ids, 180)
+        turn_state["observed"].update(
+            task["id"] for task in settled if task["status"] in ("done", "failed")
+        )
+        turn_state["observed"].update(unread_ids)
+        summary = json.dumps(
+            [_task_result_view(task) for task in settled],
+            ensure_ascii=False,
+        )
+        return (
+            "FlowPilot 已汇总本次派发的子任务进展（系统自动生成）：\n"
+            + summary
+            + "\n这些子任务的结果还没有被你读取。请基于这些结果继续处理，或给出整合后的最终结论；仍在执行的子任务要明确说明。"
+        )
+
+    outcome = harness.run_api_harness(
+        connection=connection,
+        api_key=api_key,
+        messages=messages,
+        sandbox=sandbox,
+        extra_tools=extra_tools,
+        extra_tool_executor=_extra_executor if tools_enabled else None,
+        before_finish_check=_before_finish,
+        max_rounds=max(MAX_TOOL_ROUNDS, 32),
+        max_tokens=4096,
+    )
+    if not outcome.ok or not outcome.text:
+        raise ValueError(outcome.error or "主 Agent 的连续工具调用轮次超过上限，未返回最终答复。")
+    meta = outcome.metadata or {}
+    return outcome.text, {
+        "tool_rounds": meta.get("tool_rounds", 1),
         "tools_enabled": tools_enabled,
         "delegated_task_ids": list(turn_state["task_ids"]),
-        "usage": usage,
+        "usage": meta.get("usage", {}),
+        "file_changes": outcome.file_changes,
+        "commands": outcome.commands,
+        "engine": meta.get("engine", "builtin"),
     }
 
 
@@ -2228,30 +2428,54 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                     **loop_meta,
                 }
             else:
-                with connect() as cli_conn:
-                    def on_process(proc):
-                        queue_id = scheduler_module.current_queue_id.get()
-                        if queue_id:
-                            wb_scheduler.register_process(
-                                queue_id, pid=getattr(proc, "pid", None), proc=proc,
-                            )
-
-                    result = cli_agents.execute_cli_agent(
-                        executor_id,
-                        prompt_text,
-                        worktree_path,
-                        timeout=600,
-                        conn=cli_conn,
-                        mode=agent.get("execution_mode") or "code",
-                        model=model,
-                        on_process=on_process,
+                mcp_cfg_path: str | None = None
+                extra_args: list[str] | None = None
+                if harness.cli_supports_mcp(executor_id) and database:
+                    mcp_cfg_path, extra_args = harness.create_mcp_config(
+                        executor_id, database, agent_id, message_id,
                     )
-                content = str(result.get("stdout") or "").strip()
+                try:
+                    with connect() as cli_conn:
+                        def on_process(proc):
+                            queue_id = scheduler_module.current_queue_id.get()
+                            if queue_id:
+                                wb_scheduler.register_process(
+                                    queue_id, pid=getattr(proc, "pid", None), proc=proc,
+                                )
+
+                        outcome = harness.run_cli_harness(
+                            agent_id=agent_id,
+                            task_id="",
+                            turn_message_id=message_id,
+                            actor="main_agent",
+                            executor_id=executor_id,
+                            prompt=prompt_text,
+                            worktree_path=worktree_path,
+                            mode=agent.get("execution_mode") or "code",
+                            model=model,
+                            timeout=600,
+                            conn=cli_conn,
+                            on_event=lambda ev: _record_harness_event(connect, ev),
+                            on_process=on_process,
+                            extra_args=extra_args,
+                        )
+                finally:
+                    if mcp_cfg_path:
+                        try:
+                            Path(mcp_cfg_path).unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                if not outcome.ok and not outcome.text:
+                    raise ValueError(outcome.error or f"CLI 主 Agent 执行失败（exit_code={outcome.exit_code}）")
+                content = str(outcome.text or "").strip()
                 metadata = {
                     "executor_kind": "cli",
                     "executor_id": executor_id,
                     "model": model,
-                    "exit_code": result.get("exit_code"),
+                    "exit_code": outcome.exit_code,
+                    "file_changes": outcome.file_changes,
+                    "commands": outcome.commands,
+                    "mcp_enabled": bool(extra_args),
                 }
             if not content:
                 raise ValueError("主 Agent 没有返回文本。")
@@ -2449,7 +2673,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
             selected = _find_executor(executor_catalog(conn), kind, executor_id)
             if not selected:
                 raise HTTPException(404, "执行器不存在，请刷新规则表。")
-            main_mode = "readonly" if kind == "api" else payload.main_mode
+            main_mode = payload.main_mode
             responsibilities = list(dict.fromkeys(
                 item.strip() for item in payload.responsibilities if item.strip()
             ))[:8]
@@ -2550,7 +2774,170 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
     def sync_main_agents():
         return sync_claimed_requirements(connect)
 
-    @router.post("/main-agents/from-requirement/{requirement_id}")
+    @router.delete("/main-agents/{agent_id}")
+    def delete_main_agent_session(agent_id: str, reset_requirement: bool = False):
+        with connect() as conn:
+            row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, "主 Agent 会话不存在")
+            agent = dict(row)
+            if agent["status"] in ("queued", "running"):
+                raise HTTPException(409, "主 Agent 正在执行，暂不能删除会话。")
+            
+            conn.execute("DELETE FROM wb_main_agent_event WHERE agent_id=?", (agent_id,))
+            conn.execute("DELETE FROM wb_main_agent_task WHERE agent_id=?", (agent_id,))
+            conn.execute("DELETE FROM wb_main_agent_message WHERE agent_id=?", (agent_id,))
+            conn.execute("DELETE FROM wb_main_agent WHERE id=?", (agent_id,))
+
+            req_id = agent.get("requirement_id")
+            if reset_requirement and req_id:
+                try:
+                    conn.execute(
+                        "UPDATE requirement SET status='backlog', branch='', worktree='', updated=? WHERE id=?",
+                        (now(), req_id),
+                    )
+                except Exception:
+                    pass
+
+            conn.commit()
+            return {"deleted": True, "id": agent_id, "reset_requirement": reset_requirement}
+
+    @router.get("/main-agents/{agent_id}/worktrees")
+    def get_main_agent_worktrees(agent_id: str):
+        with connect() as conn:
+            row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, "主 Agent 会话不存在")
+            agent = dict(row)
+            wt_path = agent["worktree_path"]
+            current_exists = bool(wt_path and Path(wt_path).is_dir())
+            return {
+                "current_worktree": wt_path,
+                "current_exists": current_exists,
+                "repo_root": agent["repo_root"],
+                "items": _list_repo_worktrees(conn, agent),
+            }
+
+    @router.put("/main-agents/{agent_id}/workspace")
+    def rebind_main_agent_workspace(agent_id: str, payload: WorkspaceRebind):
+        with connect() as conn:
+            row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, "主 Agent 会话不存在")
+            agent = dict(row)
+            if agent["status"] in ("queued", "running"):
+                raise HTTPException(409, "主 Agent 正在执行，完成后再换绑 Worktree。")
+            
+            try:
+                worktree = Path(payload.worktree_path.strip()).resolve()
+            except Exception:
+                raise HTTPException(409, "无效的 Worktree 路径。")
+            if not worktree.is_dir():
+                raise HTTPException(409, "指定的 Worktree 目录不存在。")
+            
+            try:
+                top = repositories._git(worktree, "rev-parse", "--show-toplevel").decode("utf-8").strip()
+            except Exception:
+                raise HTTPException(409, "指定的路径不是有效的 Git 工作区。")
+            if not top or Path(top).resolve() != worktree:
+                raise HTTPException(409, "指定的路径不是预期的 Worktree 根目录。")
+
+            head_branch = ""
+            try:
+                head_branch = repositories._git(
+                    worktree, "symbolic-ref", "--quiet", "--short", "HEAD", allowed=(0, 1),
+                ).decode("utf-8", "replace").strip()
+            except Exception:
+                pass
+            if not head_branch:
+                try:
+                    head_branch = repositories._git(
+                        worktree, "rev-parse", "--short", "HEAD",
+                    ).decode("utf-8", "replace").strip()
+                except Exception:
+                    head_branch = "HEAD"
+
+            branch_input = payload.branch.strip()
+            if branch_input and branch_input != head_branch:
+                raise HTTPException(409, f"Worktree 当前分支/HEAD 是 {head_branch}，与传入的分支 {branch_input} 不一致。")
+            target_branch = branch_input or head_branch
+
+            repo_root_input = payload.repo_root.strip()
+            if repo_root_input:
+                repo_root = Path(repo_root_input).resolve()
+            else:
+                old_root = Path(agent["repo_root"])
+                repo_root = old_root if old_root.is_dir() else worktree
+
+            # Check occupancy by other agent
+            occ = conn.execute(
+                "SELECT id FROM wb_main_agent WHERE worktree_path=? AND id<>?",
+                (str(worktree), agent_id),
+            ).fetchone()
+            if occ:
+                raise HTTPException(409, "该 Worktree 已被其他主 Agent 会话占用。")
+
+            try:
+                base_commit = repositories._git(
+                    worktree, "rev-parse", "--verify", "HEAD^{commit}",
+                ).decode("ascii").strip()
+            except Exception:
+                raise HTTPException(409, "无法读取 Worktree 的基准提交。")
+
+            # Update context json
+            try:
+                context = json.loads(agent["context_json"] or "{}")
+            except Exception:
+                context = {}
+            if not isinstance(context, dict):
+                context = {}
+            workspace_info = context.get("workspace")
+            if not isinstance(workspace_info, dict):
+                workspace_info = {}
+            workspace_info["repo_root"] = str(repo_root)
+            workspace_info["worktree_path"] = str(worktree)
+            workspace_info["branch"] = target_branch
+            workspace_info["base_commit"] = base_commit
+            context["workspace"] = workspace_info
+
+            new_status = agent["status"]
+            if new_status == "error":
+                new_status = "waiting" if (agent["executor_kind"] and agent["executor_id"]) else "needs_selection"
+
+            timestamp = now()
+            conn.execute(
+                """
+                UPDATE wb_main_agent
+                SET repo_root=?, worktree_path=?, branch=?, base_commit=?, context_json=?,
+                    status=?, last_error='', updated=?
+                WHERE id=?
+                """,
+                (
+                    str(repo_root),
+                    str(worktree),
+                    target_branch,
+                    base_commit,
+                    json.dumps(context, ensure_ascii=False),
+                    new_status,
+                    timestamp,
+                    agent_id,
+                ),
+            )
+
+            req_id = agent.get("requirement_id")
+            if req_id:
+                try:
+                    conn.execute(
+                        "UPDATE requirement SET worktree=?, branch=?, updated=? WHERE id=?",
+                        (str(worktree), target_branch, timestamp, req_id),
+                    )
+                except Exception:
+                    pass
+
+            conn.commit()
+            return _public_agent(conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone())
+
+    @router.post("/main-agents/from-requirement/{requirement_id}", status_code=201)
     def create_main_agent(requirement_id: str):
         return ensure_for_requirement(connect, requirement_id)
 
@@ -2562,8 +2949,17 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
                 raise HTTPException(404, "主 Agent 会话不存在")
             agent = _public_agent(row)
             agent["messages"] = _messages(conn, agent_id)
+            agent["events"] = _agent_events(conn, agent_id, limit=120)
             agent["context_packet"] = _context_summary(agent, conn)
             return agent
+
+    @router.get("/main-agents/{agent_id}/events")
+    def get_main_agent_events(agent_id: str, after_rowid: int = 0, limit: int = 120):
+        with connect() as conn:
+            row = conn.execute("SELECT id FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, "主 Agent 会话不存在")
+            return {"items": _agent_events(conn, agent_id, after_rowid=after_rowid, limit=limit)}
 
     @router.put("/main-agents/{agent_id}/executor")
     def choose_main_agent_executor(agent_id: str, payload: ExecutorChoice):

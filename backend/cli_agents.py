@@ -843,6 +843,7 @@ def execute_cli_agent(
     model: str = "",
     on_output=None,
     on_process=None,
+    extra_args: list[str] | None = None,
 ) -> dict:
     """Execute a CLI agent supporting streaming output, readonly mode, and process callbacks."""
     agent_def = None
@@ -929,6 +930,12 @@ def execute_cli_agent(
                 rendered_args.extend(model_args)
         elif agent_def["id"] != "offline" and agent_def["id"] != "aliyun":
             rendered_args.extend(["--model", model])
+
+    if extra_args:
+        if agent_def["id"] == "codex" and rendered_args and rendered_args[-1] == "-":
+            rendered_args[-1:-1] = extra_args
+        else:
+            rendered_args.extend(extra_args)
 
     stdin_bytes = None
     if input_mode == "stdin":

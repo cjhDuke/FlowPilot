@@ -1,0 +1,149 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+MCP_CAPABLE_CLIS = {"claude", "claudecode", "codex"}
+
+
+def cli_supports_mcp(executor_id: str) -> bool:
+    return executor_id.lower().replace("-", "") in {c.replace("-", "") for c in MCP_CAPABLE_CLIS}
+
+
+def create_mcp_config(executor_id: str, database: str, agent_id: str, turn_message_id: str) -> tuple[str | None, list[str]]:
+    """根据 executor_id 返回启动参数与临时配置文件路径。"""
+    script_path = Path(__file__).resolve()
+    python_exe = sys.executable
+    server_args = [
+        str(script_path),
+        "--db", database,
+        "--agent-id", agent_id,
+        "--turn-id", turn_message_id,
+    ]
+
+    exec_lower = executor_id.lower()
+    if "claude" in exec_lower:
+        mcp_server_def = {
+            "mcpServers": {
+                "flowpilot": {
+                    "command": python_exe,
+                    "args": server_args,
+                }
+            }
+        }
+        fd, cfg_path = tempfile.mkstemp(suffix=".json", prefix="mcp_config_")
+        os_close = os.close if 'os' in globals() else __import__('os').close
+        os_close(fd)
+        with open(cfg_path, "w", encoding="utf-8") as f:
+            json.dump(mcp_server_def, f, ensure_ascii=False)
+        return cfg_path, ["--mcp-config", cfg_path]
+    elif "codex" in exec_lower:
+        return (None, ["-c", f'mcp_servers.flowpilot.command={json.dumps(python_exe)}', "-c", f'mcp_servers.flowpilot.args={json.dumps(server_args)}'])
+    else:
+        return (None, [])
+
+
+# Standalone Stdio MCP Server execution if invoked directly
+if __name__ == "__main__":
+    import argparse
+    import os
+
+    parser = argparse.ArgumentParser(description="FlowPilot Harness Stdio MCP Server")
+    parser.add_argument("--db", required=True, help="SQLite database path")
+    parser.add_argument("--agent-id", default="", help="Agent ID")
+    parser.add_argument("--turn-id", default="", help="Turn Message ID")
+    args = parser.parse_args()
+
+    db_path = args.db
+    agent_id = args.agent_id
+    turn_id = args.turn_id
+
+    backend_dir = str(Path(__file__).resolve().parent.parent)
+    if backend_dir not in sys.path:
+        sys.path.insert(0, backend_dir)
+
+    import main_agents
+
+    tools_list = []
+    delegation_tools = main_agents._delegation_tools()
+    for dt in delegation_tools:
+        fn = dt.get("function", {})
+        tools_list.append({
+            "name": fn.get("name"),
+            "description": fn.get("description"),
+            "inputSchema": fn.get("parameters", {"type": "object", "properties": {}}),
+        })
+
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except Exception:
+            continue
+
+        method = req.get("method")
+        msg_id = req.get("id")
+
+        if method == "initialize":
+            resp = {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "flowpilot-harness-mcp", "version": "1.0.0"},
+                },
+            }
+            sys.stdout.write(json.dumps(resp) + "\n")
+            sys.stdout.flush()
+        elif method == "notifications/initialized":
+            pass
+        elif method == "tools/list":
+            resp = {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {"tools": tools_list},
+            }
+            sys.stdout.write(json.dumps(resp) + "\n")
+            sys.stdout.flush()
+        elif method == "tools/call":
+            params = req.get("params", {})
+            t_name = params.get("name")
+            t_args = params.get("arguments", {})
+
+            result_content = ""
+            try:
+                connect_factory = lambda: sqlite3.connect(db_path)
+                conn = connect_factory()
+                conn.row_factory = sqlite3.Row
+                cur = conn.cursor()
+                cur.execute("SELECT * FROM wb_main_agent WHERE id = ?", (agent_id,))
+                row = cur.fetchone()
+                conn.close()
+
+                if row:
+                    agent = main_agents._public_agent(row)
+                else:
+                    agent = {"id": agent_id, "workspace_path": "."}
+
+                turn_state = {"task_ids": [], "count": 0, "observed": set()}
+                res_dict = main_agents._execute_tool(connect_factory, agent, turn_id, t_name, json.dumps(t_args, ensure_ascii=False), turn_state)
+                result_content = json.dumps(res_dict, ensure_ascii=False)
+            except Exception as e:
+                result_content = json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False)
+
+            resp = {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "content": [{"type": "text", "text": result_content}]
+                },
+            }
+            sys.stdout.write(json.dumps(resp) + "\n")
+            sys.stdout.flush()

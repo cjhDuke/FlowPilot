@@ -44,7 +44,7 @@ function itemPayload(item, overrides = {}) {
     cost: item.cost ?? null,
     intelligence: item.intelligence ?? null,
     responsibilities: item.responsibilities || [],
-    main_mode: item.kind === 'api' ? 'readonly' : (item.main_mode || 'code'),
+    main_mode: item.main_mode || 'code',
     ...overrides,
   }
 }
@@ -200,16 +200,13 @@ export function createMainAgentRules(React, glass, Choice) {
               onValueChange: changed('billing'),
               'aria-label': `${item.name} 计费方式`,
             })),
-          item.kind === 'cli'
-            ? h('label', null, '作为主 Agent 时',
-                h(Choice, {
-                  value: draft.main_mode || 'code',
-                  items: MODE_ITEMS,
-                  onValueChange: changed('main_mode'),
-                  'aria-label': `${item.name} 主 Agent 模式`,
-                }))
-            : h('label', null, '工作区权限',
-                h('div', {className: 'mar-fixed-mode'}, '只读推理 · API 不直接修改文件'))),
+          h('label', null, '工作区权限',
+            h(Choice, {
+              value: draft.main_mode || 'code',
+              items: MODE_ITEMS,
+              onValueChange: changed('main_mode'),
+              'aria-label': `${item.name} 主 Agent 模式`,
+            }))),
         h('label', null, '来源',
           h('input', {
             type: 'text',

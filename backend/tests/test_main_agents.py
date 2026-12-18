@@ -191,8 +191,8 @@ def test_api_main_agent_receives_requirement_workspace_and_executor_roles(tmp_pa
     api_item = next(item for item in catalog["api"] if item["id"] == profile_id)
     assert api_item["available"] is True
     assert "deepseek-test" in api_item["models"]
-    assert api_item["workspace_access"]["ready"] is False
-    assert "统一项目文件夹工具尚未实现" in api_item["workspace_access"]["reason"]
+    assert api_item["workspace_access"]["ready"] is True
+    assert api_item["workspace_access"]["mode"] == "harness"
     assert catalog["cli"] == [], "未手动加入的 CLI 不应出现在主 Agent 选择区"
 
     selected = client.put(
@@ -244,7 +244,7 @@ def test_api_main_agent_receives_requirement_workspace_and_executor_roles(tmp_pa
     assert codex_rule["invocation"]["write"]
     assert codex_rule["workspace_access"]["ready"] is True
     assert rulebook["tools"][0]["id"] == "project_workspace"
-    assert rulebook["tools"][0]["status"] == "not_implemented"
+    assert rulebook["tools"][0]["status"] == "ready"
     assert len(rulebook["tools"][0]["requirements"]) >= 6
     route_saved = client.put(
         f"{WORKBENCH}/main-agent-routes/independent_review",
@@ -328,9 +328,9 @@ def test_api_main_agent_receives_requirement_workspace_and_executor_roles(tmp_pa
     assert "来源：OpenAI" in system
     assert "不能派发子 Agent" not in system
     assert "现有执行器" not in system
-    assert "模型 API 推理" in system
+    assert "通过统一 Harness 读取、搜索与修改绑定 Worktree" in system
     assert "CLI Harness" in system
-    assert "模型 API 没有终端工具" in system
+    assert "FlowPilot 统一受控 Harness" in system
     assert "用户可见页面优先选择审美评分不低于 8" in system
     assert "只读任务使用只读模式" not in system
     assert "需求拆解与文本审查" in system
@@ -521,7 +521,8 @@ def test_main_agent_delegates_subtask_dynamically_and_injects_ledger(tmp_path, m
     assert "可独立交付的功能切片" in main_calls[0]["messages"][0]["content"]
     assert "同一个 Worktree" not in main_calls[0]["messages"][0]["content"]
     tool_names = [tool["function"]["name"] for tool in main_calls[0]["options"]["tools"]]
-    assert set(tool_names) == {"delegate_task", "wait_tasks", "list_tasks", "update_context_notes"}
+    assert {"delegate_task", "wait_tasks", "list_tasks", "update_context_notes"}.issubset(set(tool_names))
+    assert {"list_files", "read_file", "search_code", "git_diff", "run_command"}.issubset(set(tool_names))
     integrated = main_calls[2]["messages"]
     assert any(
         item["role"] == "user" and "FlowPilot 已汇总本次派发的子任务进展" in item["content"]
@@ -795,7 +796,7 @@ def test_task_routes_filter_hard_conditions_and_keep_fallback_order(tmp_path, mo
         )
     assert api_unavailable["selected"] is None
     assert any(
-        "统一项目文件夹工具尚未实现" in item["reason"]
+        "只读" in item["reason"] or "权限" in item["reason"] or "可写" in item["reason"]
         for item in api_unavailable["skipped"]
     )
 
@@ -1006,3 +1007,72 @@ def test_cli_rule_controls_main_agent_execution_mode(tmp_path, monkeypatch):
     assert calls[0]["cwd"] == str(worktree)
     assert "独立代码审查" in calls[0]["prompt"]
     assert "不做视觉实现" in calls[0]["prompt"]
+
+
+def test_main_agent_rebind_workspace_and_delete_session(tmp_path, monkeypatch):
+    client, _ = service(tmp_path)
+    root, worktree, branch = repo_with_worktree(tmp_path)
+    req_id = insert_claimed_requirement(client, root, worktree, branch, "换绑与删除测试")
+
+    res = client.post(f"{WORKBENCH}/main-agents/from-requirement/{req_id}")
+    assert res.status_code == 201, res.text
+    agent = res.json()
+    agent_id = agent["id"]
+    assert agent["workspace_exists"] is True
+
+    # Simulate original worktree directory being deleted/missing
+    # We can create a second valid worktree
+    worktree2 = tmp_path / "worktree2"
+    branch2 = "requirement/branch2"
+    git(root, "worktree", "add", "-b", branch2, str(worktree2), "main")
+
+    # Let's test GET /main-agents/{id}/worktrees when worktree is valid
+    wt_res = client.get(f"{WORKBENCH}/main-agents/{agent_id}/worktrees")
+    assert wt_res.status_code == 200, wt_res.text
+    wt_data = wt_res.json()
+    assert wt_data["current_exists"] is True
+    assert len(wt_data["items"]) >= 2
+
+    # Now remove worktree directory to test workspace_exists is False
+    # In Python, we can't easily delete git worktree files directly without git prune or rmtree, but we can rmtree worktree
+    import shutil
+    shutil.rmtree(worktree)
+
+    detail_res = client.get(f"{WORKBENCH}/main-agents/{agent_id}")
+    assert detail_res.status_code == 200
+    assert detail_res.json()["workspace_exists"] is False
+
+    wt_res2 = client.get(f"{WORKBENCH}/main-agents/{agent_id}/worktrees")
+    assert wt_res2.status_code == 200
+    assert wt_res2.json()["current_exists"] is False
+
+    # Rebind to worktree2
+    rebind_res = client.put(
+        f"{WORKBENCH}/main-agents/{agent_id}/workspace",
+        json={"worktree_path": str(worktree2), "branch": branch2, "repo_root": str(root)},
+    )
+    assert rebind_res.status_code == 200, rebind_res.text
+    updated_agent = rebind_res.json()
+    assert updated_agent["workspace_exists"] is True
+    assert updated_agent["branch"] == branch2
+    assert updated_agent["worktree_path"] == str(worktree2.resolve())
+    assert updated_agent["context_packet"]["workspace"]["worktree_path"] == str(worktree2.resolve())
+
+    # Delete session with reset_requirement=True
+    del_res = client.delete(f"{WORKBENCH}/main-agents/{agent_id}?reset_requirement=true")
+    assert del_res.status_code == 200, del_res.text
+    assert del_res.json()["deleted"] is True
+    assert del_res.json()["reset_requirement"] is True
+
+    # Verify session is deleted
+    assert client.get(f"{WORKBENCH}/main-agents/{agent_id}").status_code == 404
+
+    # Verify requirement status is back to backlog, branch/worktree empty, and worktree2 directory still exists on disk
+    with client.app.state.connect() as conn:
+        req_row = conn.execute("SELECT status, branch, worktree FROM requirement WHERE id=?", (req_id,)).fetchone()
+        assert req_row["status"] == "backlog"
+        assert req_row["branch"] == ""
+        assert req_row["worktree"] == ""
+
+    assert worktree2.is_dir()
+

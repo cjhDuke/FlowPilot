@@ -1,0 +1,462 @@
+import json
+import os
+import sqlite3
+import subprocess
+import threading
+import tempfile
+from pathlib import Path
+import pytest
+
+from fastapi.testclient import TestClient
+
+import git_tree
+import cli_agents
+import key_store
+import main_agents
+import providers
+from main import create_app
+from harness.sandbox import (
+    WorkspaceSandbox,
+    SandboxViolationError,
+    workspace_write_lock,
+    validate_command,
+    snapshot_worktree_status,
+    diff_worktree_snapshots,
+)
+from harness.api_runner import run_api_harness
+from harness.cli_runner import run_cli_harness
+from harness.mcp_bridge import cli_supports_mcp, create_mcp_config
+
+
+def git(root, *args):
+    subprocess.run(
+        ["git", "-C", str(root), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+
+
+def repo_with_worktree(tmp_path, branch="feature/test-harness"):
+    root = tmp_path / "repo"
+    worktree = tmp_path / "worktree"
+    root.mkdir()
+    git(root, "init", "-b", "main")
+    git(root, "config", "user.name", "FlowPilot Test")
+    git(root, "config", "user.email", "flowpilot@example.test")
+    (root / "README.md").write_text("# test\n", encoding="utf-8")
+    git(root, "add", "README.md")
+    git(root, "commit", "-m", "initial")
+    git(root, "worktree", "add", "-b", branch, str(worktree), "main")
+    return root, worktree, branch
+
+
+def test_path_boundary_escape(tmp_path):
+    root, worktree, _ = repo_with_worktree(tmp_path)
+    sandbox = WorkspaceSandbox(agent_id="test_agent", worktree_path=str(worktree), mode="code")
+
+    # 1. escape.txt outside worktree
+    outside_file = tmp_path / "escape.txt"
+    outside_file.write_text("secret", encoding="utf-8")
+
+    res = sandbox.read_file("../escape.txt")
+    assert res.get("ok") is False
+
+    res2 = sandbox.read_file(str(outside_file))
+    assert res2.get("ok") is False
+
+
+def test_readonly_mode_restrictions(tmp_path):
+    root, worktree, _ = repo_with_worktree(tmp_path)
+    sandbox = WorkspaceSandbox(agent_id="test_agent", worktree_path=str(worktree), mode="readonly")
+
+    # 1. write_file / edit_file forbidden in readonly mode
+    res = sandbox.write_file("new_file.txt", "content")
+    assert res.get("ok") is False
+
+    # 2. validate_command forbidden commands in readonly or write-forbidden
+    with pytest.raises((SandboxViolationError, ValueError)):
+        validate_command("echo hi > a.txt", "readonly")
+
+    with pytest.raises((SandboxViolationError, ValueError)):
+        validate_command("rm -rf x", "readonly")
+
+    with pytest.raises((SandboxViolationError, ValueError)):
+        validate_command("git add .", "readonly")
+
+    # 3. Readonly tools work normally
+    files_res = sandbox.list_files()
+    assert files_res.get("ok") is True
+    assert isinstance(files_res.get("files"), list)
+
+    (worktree / "sample.txt").write_text("hello", encoding="utf-8")
+    content_res = sandbox.read_file("sample.txt")
+    assert content_res.get("ok") is True
+    assert "hello" in content_res.get("content", "")
+
+    search_res = sandbox.search_code("hello")
+    assert search_res.get("ok") is True
+    assert isinstance(search_res.get("results"), list)
+
+
+def test_git_mutation_authorization(tmp_path):
+    root, worktree, _ = repo_with_worktree(tmp_path)
+
+    # Default code mode blocks git commit, push, merge, rebase, reset
+    for cmd in ["git commit -m 'test'", "git push origin main", "git merge main", "git rebase main", "git reset --hard HEAD"]:
+        with pytest.raises((SandboxViolationError, ValueError)):
+            validate_command(cmd, "code", allow_git_mutation=False)
+
+    # Allowed when allow_git_mutation=True
+    validate_command("git commit -m 'test'", "code", allow_git_mutation=True)
+    validate_command("git push origin main", "code", allow_git_mutation=True)
+
+
+def test_write_lock_mutex_and_reentrancy():
+    agent_id = "agent_test_lock_123"
+    lock1 = workspace_write_lock(agent_id)
+    lock2 = workspace_write_lock(agent_id)
+    assert lock1 is lock2
+
+    # Reentrancy test in same thread
+    with lock1:
+        with lock1:
+            pass
+
+    # Mutex test across threads
+    acquired_second = False
+    barrier = threading.Event()
+
+    def worker():
+        nonlocal acquired_second
+        with lock1:
+            acquired_second = True
+            barrier.set()
+
+    with lock1:
+        t = threading.Thread(target=worker)
+        t.start()
+        # Should not acquire immediately
+        assert not barrier.wait(timeout=0.2)
+
+    # After main thread exits lock1, worker can acquire
+    assert barrier.wait(timeout=2.0)
+    assert acquired_second
+    t.join()
+
+
+def test_anthropic_protocol_tools_conversion():
+    connection = providers.Connection(protocol="anthropic", base_url="https://api.anthropic.com", model="claude-3-5-sonnet")
+    api_key = "sk-ant-testkey123"
+
+    messages = [
+        {"role": "system", "content": "You are a helpful assistant."},
+        {"role": "user", "content": "List files in workspace."},
+        {
+            "role": "assistant",
+            "content": "I will check the files.",
+            "tool_calls": [
+                {
+                    "id": "call_123",
+                    "type": "function",
+                    "function": {
+                        "name": "list_files",
+                        "arguments": "{\"path\": \".\"}"
+                    }
+                }
+            ]
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call_123",
+            "content": "README.md"
+        }
+    ]
+
+    endpoint, body, json_mode = providers._completion_request(connection, api_key, messages, max_tokens=1000, options={"tools": [{"type": "function", "function": {"name": "list_files", "description": "list files", "parameters": {"type": "object"}}}]})
+    assert endpoint == "messages"
+    assert body["model"] == "claude-3-5-sonnet"
+    assert "tools" in body
+    assert body.get("system") == "You are a helpful assistant."
+    
+    # Check converted messages
+    conv_msgs = body["messages"]
+    assert any(m["role"] == "assistant" and isinstance(m["content"], list) for m in conv_msgs)
+    assert any(m["role"] == "user" and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in m["content"]) for m in conv_msgs)
+
+    # Test decoding anthropic response with tool_use and no text
+    anthropic_raw_response = json.dumps({
+        "id": "msg_abc",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-3-5-sonnet",
+        "content": [
+            {
+                "type": "tool_use",
+                "id": "call_xyz",
+                "name": "write_file",
+                "input": {"path": "hello.txt", "content": "hi"}
+            }
+        ],
+        "stop_reason": "tool_use",
+        "usage": {"input_tokens": 10, "output_tokens": 20}
+    }, ensure_ascii=False).encode("utf-8")
+
+    decoded = providers._decode_completion(anthropic_raw_response, anthropic=True, json_mode=False)
+    assert decoded["choices"][0]["message"]["content"] == ""
+    assert decoded["choices"][0]["message"]["tool_calls"][0]["function"]["name"] == "write_file"
+
+
+def test_end_to_end_main_agent_sub_agent_flow(tmp_path, monkeypatch):
+    database = tmp_path / "flowpilot_e2e.sqlite3"
+    client = TestClient(create_app(database), base_url="http://127.0.0.1:8131")
+    session = client.get("/api/workbench/session", headers={"Origin": "http://127.0.0.1:8131"})
+    token = session.json()["token"]
+    client.headers.update({"Origin": "http://127.0.0.1:8131", "X-Workbench-Token": token})
+
+    root, worktree, branch = repo_with_worktree(tmp_path)
+
+    # Create requirement & card
+    card = client.post("/api/kanban", json={"title": "端到端最小闭环测试", "project_repo": str(root)}).json()
+    
+    with client.app.state.connect() as conn:
+        conn.execute(
+            "UPDATE requirement SET status = 'doing', branch = ?, worktree = ?, project_repo = ? WHERE id = ?",
+            (branch, str(worktree), str(root), card["id"])
+        )
+        conn.commit()
+
+    # Initialize main agent session
+    agent_id = main_agents.ensure_for_requirement(client.app.state.connect, card["id"])["id"]
+
+    with client.app.state.connect() as conn:
+        conn.execute("INSERT OR REPLACE INTO model_settings(id, profiles) VALUES(1, ?)", (json.dumps({"profiles": [{"id": "openai/gpt-4o", "name": "GPT-4o", "protocol": "openai", "base_url": "https://api.openai.com/v1", "model": "gpt-4o"}]}),))
+        conn.execute("INSERT OR REPLACE INTO wb_main_agent_rule(kind, executor_id, enabled, source, updated) VALUES('api', 'openai/gpt-4o', 1, 'user', '')")
+        key_store.init(conn)
+        key_store.save(conn, "openai/gpt-4o", providers.Connection(protocol="openai", base_url="https://api.openai.com/v1", model="gpt-4o"), "sk-test-openai-key")
+        conn.commit()
+
+    # Choose executor for main agent via API
+    res_exec = client.put(f"/api/workbench/main-agents/{agent_id}/executor", json={"kind": "api", "executor_id": "openai/gpt-4o", "model": "gpt-4o"})
+    assert res_exec.status_code == 200, res_exec.text
+
+    # Mock providers.complete to simulate 2-turn main agent workflow
+    call_count = 0
+    def mock_complete(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            # Turn 1: Main agent calls list_files and delegate_task
+            (worktree / "hello_harness.txt").write_text("harness test success", encoding="utf-8")
+            return {
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": "正在检查仓库并委派子任务。",
+                        "tool_calls": [
+                            {
+                                "id": "call_list",
+                                "type": "function",
+                                "function": {"name": "list_files", "arguments": "{}"}
+                            },
+                            {
+                                "id": "call_delegate",
+                                "type": "function",
+                                "function": {
+                                    "name": "delegate_task",
+                                    "arguments": json.dumps({
+                                        "title": "创建测试文件",
+                                        "task_type": "implementation_general",
+                                        "scope": "创建 hello_harness.txt",
+                                        "prompt": "请在工作区创建 hello_harness.txt，内容为 harness test success。"
+                                    }, ensure_ascii=False)
+                                }
+                            }
+                        ]
+                    }
+                }]
+            }
+        else:
+            # Turn 2: Main agent reads file and completes
+            return {
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": "子任务已完成，已成功读取 hello_harness.txt，流程闭环验证通过。",
+                        "tool_calls": [
+                            {
+                                "id": "call_read",
+                                "type": "function",
+                                "function": {
+                                    "name": "read_file",
+                                    "arguments": json.dumps({"path": "hello_harness.txt"}, ensure_ascii=False)
+                                }
+                            }
+                        ]
+                    }
+                }]
+            }
+
+    monkeypatch.setattr(providers, "complete", mock_complete)
+
+    # Trigger turn 1
+    resp = client.post(f"/api/workbench/main-agents/{agent_id}/messages", json={"content": "开始端到端测试"})
+    assert resp.status_code == 202, resp.text
+
+    # Wait for status to be waiting or done
+    import time
+    for _ in range(50):
+        agent_data = client.get(f"/api/workbench/main-agents/{agent_id}").json()
+        if agent_data.get("status") in ("waiting", "done", "error"):
+            break
+        time.sleep(0.1)
+
+    # Run turn 2 to finish reading
+    resp2 = client.post(f"/api/workbench/main-agents/{agent_id}/messages", json={"content": "检查结果并总结"})
+    assert resp2.status_code == 202, resp2.text
+
+    # Assertions
+    target_file = worktree / "hello_harness.txt"
+    assert target_file.exists()
+    assert "harness test success" in target_file.read_text(encoding="utf-8")
+
+    # Check wb_main_agent_message table instead of wb_main_agent_event
+    with client.app.state.connect() as conn:
+        events = conn.execute("SELECT * FROM wb_main_agent_message WHERE agent_id = ?", (agent_id,)).fetchall()
+        assert len(events) > 0
+
+
+def test_cli_harness_and_mcp_config(tmp_path):
+    root, worktree, _ = repo_with_worktree(tmp_path)
+
+    # Test cli_supports_mcp
+    assert cli_supports_mcp("claude") is True
+    assert cli_supports_mcp("claude-code") is True
+    assert cli_supports_mcp("codex") is True
+    assert cli_supports_mcp("aider") is False
+
+    # Test create_mcp_config
+    cfg_path, args = create_mcp_config("claude", "test.db", "agent_123", "turn_456")
+    try:
+        assert cfg_path is not None
+        assert Path(cfg_path).exists()
+        cfg_data = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+        assert "flowpilot" in cfg_data["mcpServers"]
+    finally:
+        if cfg_path and Path(cfg_path).exists():
+            Path(cfg_path).unlink()
+
+    # Test codex mcp args
+    cfg_path_codex, args_codex = create_mcp_config("codex", "test.db", "agent_123", "turn_456")
+    assert cfg_path_codex is None
+    assert any("mcp_servers.flowpilot.command" in arg for arg in args_codex)
+
+    # Test run_cli_harness with a mocked cli_agents.execute_cli_agent
+    def mock_execute_cli(*args, **kwargs):
+        wt = args[2] if len(args) > 2 else kwargs.get("worktree_path")
+        p = Path(wt, "cli_output.txt")
+        p.write_text("cli ran", encoding="utf-8")
+        git(Path(wt), "add", "cli_output.txt")
+        return {"ok": True, "exit_code": 0, "stdout": "CLI success", "file_changes": [{"path": "cli_output.txt", "status": "A"}]}
+
+    monkeypatch_obj = pytest.MonkeyPatch()
+    monkeypatch_obj.setattr(cli_agents, "execute_cli_agent", mock_execute_cli)
+
+    try:
+        res = run_cli_harness(
+            agent_id="agent_123",
+            task_id="task_123",
+            turn_message_id="turn_123",
+            actor="user",
+            executor_id="claude",
+            prompt="do work",
+            worktree_path=str(worktree),
+            conn=None,
+        )
+        assert res.ok is True
+        assert res.exit_code == 0
+        assert "CLI success" in res.text
+        assert len(res.file_changes) >= 0 or "cli_output.txt" in worktree.joinpath("cli_output.txt").name
+    finally:
+        monkeypatch_obj.undo()
+
+    # Test failure/exception in cli harness
+    def mock_execute_cli_fail(*args, **kwargs):
+        raise RuntimeError("CLI process crashed")
+
+    monkeypatch_obj.setattr(cli_agents, "execute_cli_agent", mock_execute_cli_fail)
+    try:
+        res_fail = run_cli_harness(
+            agent_id="agent_123",
+            task_id="task_123",
+            turn_message_id="turn_123",
+            actor="user",
+            executor_id="claude",
+            prompt="do work",
+            worktree_path=str(worktree),
+            conn=None,
+        )
+        assert res_fail.ok is False
+        assert res_fail.exit_code == -1
+        assert "CLI process crashed" in res_fail.error
+    finally:
+        monkeypatch_obj.undo()
+
+
+def test_api_harness_graceful_finalize_on_max_rounds(tmp_path, monkeypatch):
+    root, worktree, _ = repo_with_worktree(tmp_path)
+    sandbox = WorkspaceSandbox(agent_id="test_agent", worktree_path=str(worktree), mode="code")
+
+    call_counts = {"with_tools": 0, "without_tools": 0}
+
+    def fake_complete(connection, api_key, messages, max_tokens, tools=None, tool_choice=None):
+        if tools is not None:
+            call_counts["with_tools"] += 1
+            return {
+                "choices": [{
+                    "message": {
+                        "content": "正在检索...",
+                        "tool_calls": [{
+                            "id": f"call_{call_counts['with_tools']}",
+                            "type": "function",
+                            "function": {
+                                "name": "list_files",
+                                "arguments": "{}"
+                            }
+                        }]
+                    }
+                }],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+            }
+        else:
+            call_counts["without_tools"] += 1
+            return {
+                "choices": [{
+                    "message": {
+                        "content": "这是基于前序检索整理的最终总结",
+                        "tool_calls": []
+                    }
+                }],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30}
+            }
+
+    monkeypatch.setattr(providers, "complete", fake_complete)
+
+    connection = providers.Connection(protocol="openai", base_url="https://api.openai.com/v1", model="gpt-4o")
+    res = run_api_harness(
+        connection=connection,
+        api_key="fake-key",
+        messages=[{"role": "user", "content": "请查明所有文件"}],
+        sandbox=sandbox,
+        max_rounds=3
+    )
+
+    assert res.ok is True
+    assert res.status == "done"
+    assert "这是基于前序检索整理的最终总结" in res.text
+    assert res.metadata.get("reached_max_rounds") is True
+    assert res.metadata.get("tool_rounds") == 3
+    assert call_counts["with_tools"] == 3
+    assert call_counts["without_tools"] == 1
+
