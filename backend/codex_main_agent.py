@@ -205,6 +205,7 @@ def run_turn(
     on_process=None,
     cancel_check=None,
     process_factory=None,
+    env_overrides: dict[str, str] | None = None,
 ) -> dict:
     """Run one structured turn and return after a terminal event or interruption."""
     if mode not in ("readonly", "code"):
@@ -440,13 +441,16 @@ def run_turn(
         raise MainAgentCancelled("主 Agent 执行已取消。")
 
     try:
+        proc_env = os.environ.copy()
+        if env_overrides:
+            proc_env.update({str(k): str(v) for k, v in env_overrides.items() if str(k).strip()})
         process = factory(
             _process_args(executable),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             cwd=worktree_text,
-            env=os.environ.copy(),
+            env=proc_env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if on_process:

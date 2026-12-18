@@ -1729,3 +1729,78 @@ def test_cli_presets_keep_independent_model_effort_source_and_route(tmp_path, mo
     assert overridden.json()["reasoning_effort"] == ""
     assert client.delete(f"{WORKBENCH}/main-agent-rules/cli/{strong['id']}").status_code == 409
     assert client.delete(f"{WORKBENCH}/main-agent-rules/cli/{blank['id']}").status_code == 409
+
+
+def test_cli_third_party_api_custom_key_encrypted_and_resolved(tmp_path, monkeypatch):
+    client, _ = service(tmp_path)
+    monkeypatch.setattr(key_store, "protect_secret", lambda secret, context: ("cipher:" + secret).encode())
+    monkeypatch.setattr(key_store, "unprotect_secret", lambda cipher, context: bytes(cipher).decode().removeprefix("cipher:"))
+    agents = codex_cli_agents()
+    for item in agents:
+        item["category"] = "cli"
+    monkeypatch.setattr(cli_agents, "list_agents", lambda conn=None, probe_versions=False: agents)
+    payload = {
+        "base_executor_id": "child-cli", "display_name": "Custom endpoint",
+        "api_mode": "custom", "api_base_url": "http://127.0.0.1:3425/v1",
+        "api_key": "secret-test-key",
+    }
+    response = client.post(f"{WORKBENCH}/main-agent-rules/cli-presets", json=payload)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["has_api_key"] is True
+    assert body["api_key_hint"] != "secret-test-key"
+    assert "secret-test-key" not in response.text
+    executor_id = body["id"]
+    with client.app.state.connect() as conn:
+        assert main_agents._resolve_cli_api_env(conn, executor_id) == {
+            "OPENAI_API_KEY": "secret-test-key",
+            "OPENAI_BASE_URL": "http://127.0.0.1:3425/v1",
+        }
+    for clear, expected in [(False, True), (True, False)]:
+        updated = client.put(f"{WORKBENCH}/main-agent-rules/cli/{executor_id}", json={
+            "display_name": "Custom endpoint", "model": "", "reasoning_effort": "",
+            "source": "", "billing": "unknown", "strengths": "", "limitations": "",
+            "responsibilities": [], "main_mode": "code", "enabled": True,
+            "api_mode": "custom", "api_profile_id": "",
+            "api_base_url": "http://127.0.0.1:3425/v1", "api_key": None,
+            "clear_api_key": clear,
+        })
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["has_api_key"] is expected
+
+
+def test_task_route_overrides_model_and_effort_for_same_cli(tmp_path, monkeypatch):
+    client, _ = service(tmp_path)
+    agents = codex_cli_agents()
+    for item in agents:
+        item["category"] = "cli"
+        item["models"] = ["gpt-6.3-astra", "gpt-6-luna"]
+        item["reasoning_efforts"] = ["low", "high"]
+        item["supports_reasoning_effort"] = True
+    monkeypatch.setattr(cli_agents, "list_agents", lambda conn=None, probe_versions=False: agents)
+    created = []
+    for name, model, effort in [
+        ("Planning route", "gpt-6.3-astra", "high"),
+        ("Research route", "gpt-6-luna", "low"),
+    ]:
+        result = client.post(f"{WORKBENCH}/main-agent-rules/cli-presets", json={
+            "base_executor_id": "codex", "display_name": name,
+            "model": model, "reasoning_effort": effort,
+        })
+        assert result.status_code == 200, result.text
+        created.append(result.json())
+    for task_type, item in zip(("requirement_planning", "code_research"), created):
+        saved = client.put(f"{WORKBENCH}/main-agent-routes/{task_type}", json={
+            "permission": "readonly", "preferred": {
+                "kind": "cli", "executor_id": item["id"],
+                "model": item["selected_model"], "reasoning_effort": item["reasoning_effort"],
+            }, "fallbacks": [],
+            "hard_conditions": {"worktree_access": True, "source_differs": False, "min_aesthetic": None},
+            "expected_output": "调研结论",
+        })
+        assert saved.status_code == 200, saved.text
+    routes = {item["task_type"]: item for item in client.get(f"{WORKBENCH}/main-agent-rules").json()["routes"]}
+    assert routes["requirement_planning"]["preferred_detail"]["route_model"] == "gpt-6.3-astra"
+    assert routes["requirement_planning"]["preferred_detail"]["route_reasoning_effort"] == "high"
+    assert routes["code_research"]["preferred_detail"]["route_model"] == "gpt-6-luna"
+    assert routes["code_research"]["preferred_detail"]["route_reasoning_effort"] == "low"

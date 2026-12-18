@@ -1736,4 +1736,12 @@
 .mar-preset-form input[type=text],.mar-preset-form input[type=number]{box-sizing:border-box;width:100%;min-width:0;height:38px;padding:8px 10px;border:1px solid rgba(105,139,184,.26);border-radius:9px;outline:0;color:#254a75;background:rgba(255,255,255,.84);font:inherit;font-size:11px}
 .mar-field-hint{color:#768ba5;font-size:9px;font-weight:500;line-height:1.5}
 .mar-candidate-actions{display:flex;flex:none;align-items:center;gap:5px}
+.mar-cli-api-box,.mar-route-model-box{display:grid;gap:9px;padding:11px 12px;border:1px solid rgba(111,142,183,.2);border-radius:12px;background:rgba(239,246,255,.72)}
+.mar-cli-api-box label,.mar-route-model-box .mar-drawer-field{display:grid;gap:5px;color:#557091;font-size:10px;font-weight:700}
+.mar-cli-api-box input[type="text"],.mar-cli-api-box input[type="password"],.mar-route-model-box input[type="text"]{box-sizing:border-box;width:100%;min-width:0;padding:8px 9px;border:1px solid rgba(113,145,187,.28);border-radius:8px;outline:0;color:#294966;background:#fff;font:inherit;font-size:10px}
+.mar-cli-api-box input:focus,.mar-route-model-box input:focus{border-color:rgba(37,99,235,.55);box-shadow:0 0 0 3px rgba(37,99,235,.07)}
+.mar-inline-clear{justify-self:start;padding:4px 8px;border:1px solid rgba(164,74,67,.22);border-radius:7px;color:#a44a43;background:#fff7f5;font:inherit;font-size:9px;cursor:pointer}
+.mar-inline-clear:hover{background:#ffefeb}
+.mar-route-model-box .mar-model-chips{margin-top:0}
+@media(max-width:720px){.mar-cli-api-box,.mar-route-model-box{padding:9px}}
 @media(max-width:720px){.mar-preset-modal{width:100vw;max-height:100dvh;border-radius:0}.mar-preset-form{padding:14px}}

@@ -1,3 +1,4 @@
+import json
 import sqlite3
 import sys
 import tempfile
@@ -179,3 +180,52 @@ def test_profile_persists_reasoning_effort_and_agent_metadata(tmp_path):
     codex = next(agent for agent in cli_agents.list_agents(conn) if agent["id"] == "codex")
     assert codex["models"] and codex["reasoning_efforts"] and codex["supports_reasoning_effort"]
     conn.close()
+
+
+def test_discover_cli_models_reads_local_codex_cache(monkeypatch, tmp_path):
+    home = tmp_path
+    codex_dir = home / ".codex"
+    codex_dir.mkdir()
+    (codex_dir / "models_cache.json").write_text(json.dumps({"models": [
+        {"slug": "local-new", "visibility": "list", "priority": 1},
+        {"slug": "hidden", "visibility": "hide", "priority": 0},
+        {"slug": "local-old", "visibility": "list", "priority": 2},
+    ]}), encoding="utf-8")
+    (codex_dir / "config.toml").write_text('model = "configured"\n', encoding="utf-8")
+    monkeypatch.setattr(cli_agents.Path, "home", lambda: home)
+
+    assert cli_agents.discover_cli_models("codex", ["old-model"]) == [
+        "configured", "local-new", "local-old"
+    ]
+
+
+def test_build_cli_env_overrides_and_execute_passes_env(monkeypatch, tmp_path):
+    expected = {
+        "codex": {"OPENAI_API_KEY": "k", "OPENAI_BASE_URL": "u"},
+        "claude": {"ANTHROPIC_API_KEY": "k", "ANTHROPIC_BASE_URL": "u"},
+        "gemini": {"GEMINI_API_KEY": "k", "GOOGLE_GEMINI_BASE_URL": "u"},
+        "aider": {"OPENAI_API_KEY": "k", "OPENAI_API_BASE": "u", "OPENAI_BASE_URL": "u"},
+    }
+    for cli, env in expected.items():
+        assert cli_agents.build_cli_env_overrides(cli, api_key="k", base_url="u") == env
+
+    import io
+    captured = {}
+
+    class FakeProcess:
+        stdout = io.BytesIO(b"ok\n")
+        stderr = io.BytesIO(b"")
+        stdin = None
+        pid = 123
+        returncode = 0
+        def wait(self, timeout=None): return 0
+        def kill(self): pass
+
+    def fake_popen(args, **kwargs):
+        captured.update(kwargs)
+        return FakeProcess()
+
+    monkeypatch.setattr(cli_agents.shutil, "which", lambda _: "fake-cli")
+    monkeypatch.setattr(cli_agents.subprocess, "Popen", fake_popen)
+    cli_agents.execute_cli_agent("codex", "prompt", str(tmp_path), env_overrides={"OPENAI_API_KEY": "secret"})
+    assert captured["env"]["OPENAI_API_KEY"] == "secret"

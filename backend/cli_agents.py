@@ -6,6 +6,8 @@ import sqlite3
 import subprocess
 import threading
 import tempfile
+import re
+from pathlib import Path
 from datetime import datetime, timezone
 
 try:
@@ -22,7 +24,8 @@ except ImportError:
 BUILTIN_AGENTS = [
     {
         "id": "codex",
-        "models": ["gpt-5.4", "gpt-5.4-mini", "gpt-5.3-codex", "o3"],
+        "models": ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-5.4", "gpt-5.3-codex"],
+        "supports_third_party_api": True, "api_env_map": {"api_key": "OPENAI_API_KEY", "base_url": "OPENAI_BASE_URL"},
         "default_model": "",
         "reasoning_efforts": ["low", "medium", "high", "xhigh"],
         "reasoning_mode": "codex_config",
@@ -41,7 +44,8 @@ BUILTIN_AGENTS = [
     },
     {
         "id": "claude",
-        "models": ["claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5"],
+        "models": ["opus", "sonnet", "haiku", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"],
+        "supports_third_party_api": True, "api_env_map": {"api_key": "ANTHROPIC_API_KEY", "base_url": "ANTHROPIC_BASE_URL"},
         "default_model": "",
         "reasoning_efforts": ["low", "medium", "high", "max"],
         "reasoning_mode": "claude_effort",
@@ -60,7 +64,8 @@ BUILTIN_AGENTS = [
     },
     {
         "id": "gemini",
-        "models": ["gemini-2.5-pro", "gemini-2.5-flash"],
+        "models": ["auto", "gemini-3.1-pro-preview", "gemini-3-flash-preview", "gemini-2.5-pro", "gemini-2.5-flash"],
+        "supports_third_party_api": True, "api_env_map": {"api_key": "GEMINI_API_KEY", "base_url": "GOOGLE_GEMINI_BASE_URL"},
         "default_model": "",
         "reasoning_efforts": [],
         "reasoning_mode": "",
@@ -79,6 +84,7 @@ BUILTIN_AGENTS = [
     },
     {
         "id": "aider",
+        "supports_third_party_api": True, "api_env_map": {"api_key": "OPENAI_API_KEY", "base_url": "OPENAI_API_BASE"},
         "models": [],
         "default_model": "",
         "reasoning_efforts": [],
@@ -98,6 +104,7 @@ BUILTIN_AGENTS = [
     },
     {
         "id": "opencode",
+        "supports_third_party_api": True, "api_env_map": {"api_key": "OPENAI_API_KEY", "base_url": "OPENAI_BASE_URL"},
         "models": [],
         "default_model": "",
         "reasoning_efforts": [],
@@ -117,6 +124,7 @@ BUILTIN_AGENTS = [
     },
     {
         "id": "goose",
+        "supports_third_party_api": True, "api_env_map": {"api_key": "OPENAI_API_KEY", "base_url": "OPENAI_BASE_URL"},
         "models": [],
         "default_model": "",
         "reasoning_efforts": [],
@@ -136,7 +144,8 @@ BUILTIN_AGENTS = [
     },
     {
         "id": "qwen",
-        "models": [],
+        "models": ["qwen3-coder-plus", "qwen3-coder-flash", "qwen-max"],
+        "supports_third_party_api": True, "api_env_map": {"api_key": "OPENAI_API_KEY", "base_url": "OPENAI_BASE_URL"},
         "default_model": "",
         "reasoning_efforts": [],
         "reasoning_mode": "",
@@ -155,6 +164,7 @@ BUILTIN_AGENTS = [
     },
     {
         "id": "cursor",
+        "supports_third_party_api": False, "api_env_map": {},
         "models": [],
         "default_model": "",
         "reasoning_efforts": [],
@@ -174,6 +184,7 @@ BUILTIN_AGENTS = [
     },
     {
         "id": "copilot",
+        "supports_third_party_api": False, "api_env_map": {},
         "models": [],
         "default_model": "",
         "reasoning_efforts": [],
@@ -193,6 +204,7 @@ BUILTIN_AGENTS = [
     },
     {
         "id": "cline",
+        "supports_third_party_api": True, "api_env_map": {"api_key": "OPENAI_API_KEY", "base_url": "OPENAI_BASE_URL"},
         "models": [],
         "default_model": "",
         "reasoning_efforts": [],
@@ -212,6 +224,7 @@ BUILTIN_AGENTS = [
     },
     {
         "id": "aliyun",
+        "supports_third_party_api": False, "api_env_map": {},
         "models": [],
         "default_model": "",
         "reasoning_efforts": [],
@@ -231,6 +244,7 @@ BUILTIN_AGENTS = [
     },
     {
         "id": "offline",
+        "supports_third_party_api": False, "api_env_map": {},
         "models": [],
         "default_model": "",
         "reasoning_efforts": [],
@@ -503,6 +517,69 @@ def is_valid_executor(executor: str, conn=None) -> bool:
     return False
 
 
+def discover_cli_models(agent_id: str, fallback_models: list[str] | None = None) -> list[str]:
+    fallback = list(fallback_models or [])
+    found = []
+    try:
+        if agent_id == "codex":
+            config_model = ""
+            try:
+                match = re.search(r'''(?m)^\s*model\s*=\s*["']([^"']+)["']''', (Path.home() / ".codex" / "config.toml").read_text(encoding="utf-8"))
+                config_model = match.group(1) if match else ""
+            except Exception:
+                pass
+            try:
+                data = json.loads((Path.home() / ".codex" / "models_cache.json").read_text(encoding="utf-8"))
+                models = [m for m in data.get("models", []) if isinstance(m, dict) and m.get("visibility") != "hide"]
+                models.sort(key=lambda m: (m.get("priority", 9999), str(m.get("slug") or m.get("id") or "")))
+                found = [str(m.get("slug") or m.get("id")) for m in models if m.get("slug") or m.get("id")]
+            except Exception:
+                pass
+            if len(found) >= 1:
+                return list(dict.fromkeys(([config_model] if config_model else []) + found))
+            return list(dict.fromkeys(([config_model] if config_model else []) + fallback))
+        if agent_id == "claude":
+            try:
+                data = json.loads((Path.home() / ".claude" / "settings.json").read_text(encoding="utf-8"))
+                if isinstance(data.get("model"), str):
+                    found.append(data["model"])
+                env = data.get("env") or {}
+                if isinstance(env.get("ANTHROPIC_MODEL"), str):
+                    found.append(env["ANTHROPIC_MODEL"])
+            except Exception:
+                pass
+            value = os.environ.get("ANTHROPIC_MODEL")
+            return list(dict.fromkeys([x for x in found + ([value] if value else []) + fallback if x]))
+        if agent_id == "gemini":
+            try:
+                model = json.loads((Path.home() / ".gemini" / "settings.json").read_text(encoding="utf-8")).get("model")
+                value = model if isinstance(model, str) else model.get("name") if isinstance(model, dict) else ""
+                if value:
+                    found.append(value)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return list(dict.fromkeys(found + fallback))
+
+
+def build_cli_env_overrides(agent_id: str, *, api_key: str = "", base_url: str = "", protocol: str = "") -> dict[str, str]:
+    agent = next((b for b in BUILTIN_AGENTS if b["id"] == agent_id), {})
+    env_map = agent.get("api_env_map") or {"api_key": "OPENAI_API_KEY", "base_url": "OPENAI_BASE_URL"}
+    if protocol.lower() == "openai" and agent_id not in ("codex", "gemini", "claude"):
+        env_map = {"api_key": "ANTHROPIC_API_KEY", "base_url": "ANTHROPIC_BASE_URL"}
+    result = {}
+    if api_key.strip() and env_map.get("api_key"):
+        result[env_map["api_key"]] = api_key.strip()
+    if base_url.strip():
+        if env_map.get("base_url"):
+            result[env_map["base_url"]] = base_url.strip()
+        if agent_id == "aider":
+            result["OPENAI_API_BASE"] = base_url.strip()
+            result["OPENAI_BASE_URL"] = base_url.strip()
+    return result
+
+
 def list_agents(conn=None, probe_versions: bool = False) -> list[dict]:
     """List all builtin and custom CLI agents with optional binary path and version probing."""
     should_close = False
@@ -607,7 +684,9 @@ def list_agents(conn=None, probe_versions: bool = False) -> list[dict]:
                 "primary": b.get("primary", False),
                 "input_mode": b["input_mode"],
                 "args_template": b["exec_args"],
-                "models": list(b.get("models") or []),
+                "models": discover_cli_models(b_id, list(b.get("models") or [])),
+                "supports_third_party_api": bool(b.get("supports_third_party_api", True)),
+                "api_env_map": b.get("api_env_map", {"api_key": "OPENAI_API_KEY", "base_url": "OPENAI_BASE_URL"}),
                 "default_model": str(b.get("default_model") or ""),
                 "reasoning_efforts": list(b.get("reasoning_efforts") or []),
                 "supports_reasoning_effort": bool(b.get("reasoning_efforts")),
@@ -678,6 +757,8 @@ def list_agents(conn=None, probe_versions: bool = False) -> list[dict]:
                 "input_mode": c_input_mode,
                 "args_template": args_template,
                 "models": [],
+                "supports_third_party_api": True,
+                "api_env_map": {"api_key": "OPENAI_API_KEY", "base_url": "OPENAI_BASE_URL"},
                 "default_model": "",
                 "reasoning_efforts": ["low", "medium", "high"] if any("{reasoning_effort}" in str(a) for a in args_template) else [],
                 "supports_reasoning_effort": any("{reasoning_effort}" in str(a) for a in args_template),
@@ -812,7 +893,7 @@ def select_best_agent(conn, role_tag: str = "coding", task_kind: str = "code", f
     return (best_agent, best_reason)
 
 
-def test_cli_agent(conn, agent_id: str, timeout: int = 30, *, model="", reasoning_effort="") -> dict:
+def test_cli_agent(conn, agent_id: str, timeout: int = 30, *, model="", reasoning_effort="", env_overrides: dict[str, str] | None = None) -> dict:
     """Test connectivity and execution of a CLI agent."""
     if not is_valid_executor(agent_id, conn):
         raise ValueError(f"非法的执行器 ID: {agent_id}")
@@ -874,6 +955,7 @@ def test_cli_agent(conn, agent_id: str, timeout: int = 30, *, model="", reasonin
             mode="readonly",
             model=resolved_model,
             reasoning_effort=resolved_effort,
+            env_overrides=env_overrides,
             on_output=on_out,
         )
         elapsed_ms = int((time.time() - start_t) * 1000)
@@ -969,6 +1051,7 @@ def execute_cli_agent(
     on_output=None,
     on_process=None,
     extra_args: list[str] | None = None,
+    env_overrides: dict[str, str] | None = None,
 ) -> dict:
     """Execute a CLI agent supporting streaming output, readonly mode, and process callbacks."""
     agent_def = None
@@ -1069,6 +1152,10 @@ def execute_cli_agent(
 
     proc = None
     try:
+        proc_env = None
+        if env_overrides:
+            proc_env = os.environ.copy()
+            proc_env.update({str(k): str(v) for k, v in env_overrides.items() if str(k).strip()})
         proc = subprocess.Popen(
             [binary_path] + rendered_args,
             stdin=subprocess.PIPE if input_mode == "stdin" else subprocess.DEVNULL,
@@ -1076,6 +1163,7 @@ def execute_cli_agent(
             stderr=subprocess.PIPE,
             cwd=cwd,
             creationflags=creationflags,
+            env=proc_env,
         )
 
         if on_process:

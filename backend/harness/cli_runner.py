@@ -25,6 +25,7 @@ def run_cli_harness(
     on_event: Callable[[Any], None] | None = None,
     on_process: Callable[[Any], None] | None = None,
     extra_args: list[str] | None = None,
+    env_overrides: dict[str, str] | None = None,
 ) -> HarnessResult:
     events: list[dict[str, Any]] = []
     tool_calls: list[dict[str, Any]] = []
@@ -85,6 +86,7 @@ def run_cli_harness(
             on_output=_on_output,
             on_process=on_process,
             extra_args=extra_args,
+            env_overrides=env_overrides,
         )
     except Exception as e:
         after_snap = snapshot_worktree_status(worktree_path)
