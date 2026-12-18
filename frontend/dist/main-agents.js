@@ -235,6 +235,48 @@ export function createMainAgents(React, glass, Choice) {
         h('span', null, route.delegate_status || '当前会话仍由页面选中的主 Agent 执行器处理。')))
   }
 
+  function groupLogMessages(messages) {
+    const rows = []
+    for (const message of messages) {
+      const {event, tool} = message.metadata || {}
+      const label = {
+        command_call: '终端记录',
+        command_result: '终端记录',
+        tool_call: '协作工具',
+        tool_result: '协作工具',
+        file_change: '文件修改',
+        subtask_summary: '子任务汇总',
+      }[event]
+      if (!label && message.role !== 'tool') {
+        rows.push(message)
+        continue
+      }
+      const title = [label || '工具记录', tool].filter(Boolean).join(' · ')
+      const last = rows.at(-1)
+      if (last?.logTitle === title) last.entries.push(message)
+      else rows.push({id: message.id, logTitle: title, entries: [message]})
+    }
+    return rows
+  }
+
+  function ActivityLog({title, entries}) {
+    const [expanded, setExpanded] = useState(false)
+    const failures = entries.filter(({metadata = {}}) =>
+      metadata.status === 'failed' || metadata.success === false ||
+      (metadata.exit_code != null && metadata.exit_code !== 0)
+    ).length
+    return h('details', {
+      className: 'ma-terminal-log',
+      onToggle: event => setExpanded(event.currentTarget.open),
+    },
+      h('summary', null,
+        h('strong', null, title),
+        h('span', null, entries.length, ' 条'),
+        failures > 0 && h('span', {className: 'ma-terminal-failure'}, failures, ' 条异常'),
+        h('time', null, formatTime(entries.at(-1).created))),
+      expanded && entries.map(message => h(ToolEventMessage, {key: message.id, message})))
+  }
+
   function ToolEventMessage({message}) {
     const meta = message.metadata || {}
     const event = meta.event || ''
@@ -912,20 +954,11 @@ export function createMainAgents(React, glass, Choice) {
                       h('p', null, selected.executor_kind
                         ? `当前使用 ${executorSummary(selected)}。发送后主 Agent 会在执行中判断是否拆分任务，按子任务类型派发给子 Agent，并跟踪进度、整合结果。`
                         : '可以从上面的模型 API 或 CLI Harness 中选择，不会自动启动任务。'))),
-                  messages.map(message => {
+                  groupLogMessages(messages).map(message => {
+                    if (message.entries) return h(ActivityLog, {key: message.id, title: message.logTitle, entries: message.entries})
                     const event = message.metadata?.event || ''
                     if (event === 'route') return h(RouteMessage, {key: message.id, message})
-                    if ([
-                      'tool_call',
-                      'tool_result',
-                      'command_call',
-                      'command_result',
-                      'file_change',
-                      'subtask_status',
-                      'subtask_summary',
-                      'cancelled',
-                      'run_error',
-                    ].includes(event)) {
+                    if (['subtask_status', 'cancelled', 'run_error'].includes(event)) {
                       return h(ToolEventMessage, {key: message.id, message})
                     }
                     return h('article', {
@@ -981,11 +1014,9 @@ export function createMainAgents(React, glass, Choice) {
                               h('span', {className: `ma-event-kind ma-event-kind-${ev.kind || 'text'}`}, kindLabel)),
                             h('span', {className: 'ma-event-time'}, formatTime(ev.created))),
                           h('strong', {className: 'ma-event-title'}, ev.title),
-                          detailStr && (detailStr.length > 160
-                            ? h('details', {className: 'ma-event-detail'},
-                                h('summary', null, '查看详情'),
-                                h('pre', null, detailStr))
-                            : h('div', {className: 'ma-event-text'}, detailStr)))
+                          detailStr && h('details', {className: 'ma-event-detail'},
+                            h('summary', null, '查看详情'),
+                            h('pre', null, detailStr)))
                       }))),
                   tasks.length > 0 && h('section', {className: 'ma-task-board'},
                     h('div', {className: 'ma-task-head'},

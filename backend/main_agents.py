@@ -173,12 +173,19 @@ SYSTEM_RULES = """你是绑定到 FlowPilot 需求的“主 Agent”。你是这
 1. 需求、分支、Worktree 和验收信息已经打包在上下文中；只把该 Worktree 当作本项目工作目录。
 2. 用户没有明确要求时，不要 commit、push、merge、rebase、reset 或删除文件。
 3. 不得声称执行了当前执行器实际无法执行的操作。主 Agent 和子 Agent 均通过 FlowPilot 统一受控 Harness 在当前绑定 Worktree 中读取文件、搜索代码、查看 Diff、修改文件或运行允许的命令（其中 Codex CLI 主 Agent 通过结构化会话执行）；只读模式下不得修改文件。
-4. 你可以用 delegate_task 把子任务派发给子 Agent。每个子任务要选择一个“子任务类型”，系统会按子任务路由表为这个子任务选执行器；这个分类只描述子任务，不是给整条需求贴标签。路由没有可用执行器时，不要假装已经派发，要说明原因和下一步。
+4. 复杂任务在首次查文件或运行命令前，先说明可独立验收的范围、依赖和派发决定。用户限制优先，遵守派发权限和路由约束。简单问题直接回答。先复用已有证据，只为缺失或冲突的事实补查，不重复全仓扫描。
 5. 把任务按“可独立交付的功能切片”拆分，不做事无巨细的拆分：一个子任务应是一条完整、可验收的功能或修复闭环（含必要测试与验证），不是单个文件、函数或机械步骤。用 scope 写清这个功能切片的改动范围与验收边界，方便后续验收和整合；有依赖的子任务按顺序派发，互不依赖的功能切片再并行。不要为了拆而拆，无法清晰独立时整体交给一个子 Agent 或主 Agent 自己完成。派发后用 wait_tasks 等待结果；在给出最终答复前先汇总结果，说明成功、失败和未完成的部分。
 6. 用 update_context_notes 维护跨轮工作记忆：记录需求理解、关键决策、已派发子任务的进展和重要事实，供后续对话继续使用。
 7. 工具调用要有明确目标并及时收口：获取足够回答用户问题或推进任务的事实后就应直接总结输出，不要无止境细挖无关细节；优先使用 list_files、read_file、search_code 等内置工具，运行命令时须适配当前操作系统环境（Windows 下优先使用 PowerShell 或 Python，不要使用 head、wc、ls、2>/dev/null 等 POSIX 命令）。
 8. 如果当前执行器不支持 FlowPilot 派发工具（例如未接入 MCP 的 CLI），不要声称已派发子任务，直接完成你能做的部分并说明限制。
-9. 涉及产品取舍、破坏性操作或超出当前需求范围时，先向用户提出明确问题，不要自行扩大范围。"""
+9. 涉及产品取舍、破坏性操作或超出当前需求范围时，先向用户提出明确问题，不要自行扩大范围。
+10. 汇总先给结论，再列关键证据、建议和未解决项。合并重复发现，不复述工具日志、分工过程或整篇子报告。用户明确指定的格式、篇幅和交付内容优先。"""
+
+RESEARCH_SUMMARY = (
+    "调研报告默认控制在 600 字以内。完整覆盖用户指定的主题即可：一句总评，每个主题一行，"
+    "包含关键发现、文件路径与行号、影响及建议，最后指出最优先的一步。标明失败或证据不足的部分。"
+    "已有证据足够时直接作答，不再查仓库，不附目录、长代码或重复总结。用户另有具体要求时按其要求。"
+)
 
 MAX_TOOL_ROUNDS = 8
 MAX_TASKS_PER_TURN = 8
@@ -1560,7 +1567,7 @@ def _context_packet(requirement: dict, root: Path, worktree: Path, branch: str, 
             "write_scope": "仅限绑定 Worktree；未经用户明确要求不提交、不推送、不合并。",
         },
         "coordination": {
-            "role": "主 Agent：理解需求、使用任务路由形成执行计划、汇总结果并向用户确认下一步。",
+            "role": "主 Agent：负责需求交付，按权限主动派发独立子任务，跟踪进度、核验并整合成果。",
             "human_gate": "产品取舍、破坏性操作、范围扩张和对外发布必须等待用户确认。",
         },
     }
@@ -1967,15 +1974,17 @@ def _context_text(agent: dict, conn) -> str:
     blocks.extend(["", "## 自动派发方式"])
     if summary.get("tool_calling"):
         blocks.extend([
-            "- 当前主执行器支持工具调用，可以使用 delegate_task、wait_tasks、list_tasks、update_context_notes。",
+            "- 你是本轮主 Agent。在用户授权范围内，你有权自主调度子 Agent，无需等待用户点名或逐项指派。",
+            "- 先核对已派发子任务，进度不明时用 list_tasks 查询，避免重复派发。发现可独立验收的工作且路由可用时，主动调用 delegate_task，不能只列出分工建议。",
+            "- 简单问答、用户要求亲自处理或缺少合适路由时，在现有权限内自行完成。路由受阻时说明原因，不得声称已派发。",
             "- 工具所属 agent_id、Worktree 和权限由 FlowPilot 服务端绑定，不得在参数中自行指定或改写。",
             "- 派发前先判断子任务是否真正独立、边界是否清楚；每个子任务选择一个子任务类型，由系统按路由表决定子 Agent，不要自行编造执行器。",
             "- 派发后继续推进其他工作；需要结果时调用 wait_tasks；最终答复前汇总所有子任务的成功、失败与未完成部分，并整合成结论。",
         ])
     else:
         blocks.extend([
-            "- 当前主执行器不能调用 FlowPilot 工具（自动派发目前仅在 Codex CLI 和 OpenAI 兼容协议的 API 主 Agent 上可用），因此不能派发子 Agent。",
-            "- 直接完成当前执行的范围内能做的工作；不得声称调用了子 Agent。需要实际读写 Worktree 的任务，应让用户切换为 Codex CLI 或支持可写模式的 Harness。",
+            "- 你是本轮主 Agent。当前执行器未接入 FlowPilot 派发工具，不能派发子 Agent。",
+            "- 在当前权限内自行完成工作，说明受限部分，不得声称调用了子 Agent。",
         ])
 
     blocks.extend([
@@ -2464,12 +2473,21 @@ def _execute_tool(connect, agent: dict, message_id: str, name: str, raw_args: st
     if not isinstance(args, dict):
         return {"ok": False, "error": "工具参数必须是 JSON 对象。"}
     if name == "delegate_task":
+        research = str(args.get("task_type") or "").strip() == "code_research"
+        if research:
+            key = tuple(str(args.get(k) or "").strip() for k in ("scope", "instruction"))
+            existing = turn_state.setdefault("research", {}).get(key)
+            if existing:
+                return {"ok": True, "task_id": existing, "reused": True,
+                        "next": "本轮已派发相同调研，请用 wait_tasks 读取原任务结果。"}
         if turn_state["count"] >= MAX_TASKS_PER_TURN:
             return {"ok": False, "error": f"单条消息最多派发 {MAX_TASKS_PER_TURN} 个子任务。"}
         with connect() as conn:
             result = _create_subtask(conn, agent, message_id, args)
             conn.commit()
         if result.get("ok"):
+            if research:
+                turn_state["research"][key] = result["task_id"]
             turn_state["count"] += 1
             turn_state["task_ids"].append(result["task_id"])
             threading.Thread(
@@ -2480,7 +2498,11 @@ def _execute_tool(connect, agent: dict, message_id: str, name: str, raw_args: st
             ).start()
         return result
     if name == "wait_tasks":
-        task_ids = [str(item) for item in (args.get("task_ids") or []) if str(item).strip()]
+        requested = args.get("task_ids") or []
+        task_ids = [item.strip() for item in requested if isinstance(item, str) and item.strip()]
+        if requested and not task_ids:
+            # 模型可能用 null 占位。复用本轮已派发的 ID，避免空结果触发重复查询。
+            task_ids = turn_state["task_ids"]
         try:
             timeout = max(1, min(300, int(args.get("timeout_seconds") or 120)))
         except (TypeError, ValueError):
@@ -2502,11 +2524,15 @@ def _execute_tool(connect, agent: dict, message_id: str, name: str, raw_args: st
         turn_state["observed"].update(
             task["id"] for task in tasks if task["status"] in ("done", "failed")
         )
-        return {
+        response = {
             "ok": True,
             "tasks": [_task_result_view(task) for task in tasks],
             "pending": [task["id"] for task in tasks if task["status"] in ("queued", "running")],
         }
+        if (tasks and all(task["task_type"] == "code_research" for task in tasks)
+                and set(turn_state["task_ids"]).union(task_ids) <= turn_state["observed"]):
+            response["next"] = RESEARCH_SUMMARY
+        return response
     if name == "list_tasks":
         with connect() as conn:
             tasks = _agent_tasks(conn, agent["id"], limit=20)
@@ -2532,10 +2558,30 @@ def _merge_usage(total: dict, response: dict) -> None:
             total[key] = total.get(key, 0) + value
 
 
+def _research_dispatch(content: str) -> str:
+    if not re.search(r"调研|分析|审查|评估|排查|梳理", content):
+        return ""
+    if not re.search(r"分别|各自|逐项|并行|多个方面|多角度", content):
+        return ""
+    if re.search(r"(?:不|勿|禁止|避免|停止).{0,12}(?:派发|委派|分派|分工|并行|子任务|子\s*agent|子智能体)|独自|自己完成", content, re.I):
+        return ""
+    return (
+        "本轮多项调研，先按用户指定的范围拆分。若有至少两项独立的只读代码调研且用户允许，"
+        "在任何终端命令之前立即用 FlowPilot delegate_task 分别派发（code_research，只读路由，最多三项）。"
+        "同一执行器可承担多个独立子会话。每项限定范围，要求只抽查关键文件，给出路径、行号、问题和建议，"
+        "不跑全套测试，每项只交回一两条有依据的发现，约 200 字。全部派发后用一次 wait_tasks 传入全部 task_ids 等待，"
+        "未完成则继续等待原 ID。主 Agent 只核对缺口并直接汇总，不重复子任务调研。"
+        "无可用路由时说明原因并自行处理。"
+        + RESEARCH_SUMMARY
+    )
+
+
 def _run_api_main_loop(connect, agent: dict, connection, api_key: str, dialogue: list[dict], message_id: str) -> tuple[str, dict]:
     with connect() as conn:
         system_content = SYSTEM_RULES + f"\n\n当前运行环境：{platform.system()} ({sys.platform})\n\n" + _context_text(agent, conn)
         tools_enabled = _tool_calling_enabled(conn, agent)
+    if tools_enabled and dialogue:
+        system_content += "\n" + _research_dispatch(dialogue[-1]["content"])
     messages = [{"role": "system", "content": system_content}, *dialogue]
     extra_tools = _delegation_tools() if tools_enabled else None
     turn_state = {"task_ids": [], "count": 0, "observed": set()}
@@ -2644,6 +2690,7 @@ def _run_codex_cli_main_loop(
 ) -> tuple[str, dict]:
     external_session_id = str(agent.get("external_session_id") or "")
     next_input = _codex_initial_input(messages, message_id, external_session_id)
+    dispatch = _research_dispatch(next((m["content"] for m in messages if m.get("id") == message_id), ""))
     delivered_route_signature = (
         _codex_last_route_signature(messages)
         if external_session_id
@@ -2850,6 +2897,8 @@ def _run_codex_cli_main_loop(
         elif route_signature != delivered_route_signature:
             application_context = {"flowpilot_task_routes": route_context_text}
             delivered_route_signature = route_signature
+        if dispatch and rounds == 1:
+            application_context = {**(application_context or {}), "flowpilot_dispatch": dispatch}
         result = codex_main_agent.run_turn(
             worktree=agent["worktree_path"],
             mode=agent.get("execution_mode") or "code",
