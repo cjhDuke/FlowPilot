@@ -40,6 +40,13 @@ def lines(*events):
     return b"".join(json.dumps(event).encode() + b"\n" for event in events)
 
 
+def test_turn_params_optional_reasoning_effort(tmp_path):
+    base = codex_main_agent._turn_params("thread", str(tmp_path), "text", "code", "")
+    explicit = codex_main_agent._turn_params("thread", str(tmp_path), "text", "code", "", reasoning_effort=" high ")
+    assert "effort" not in base
+    assert explicit["effort"] == "high"
+
+
 def thread_result(worktree, *, mode="readonly", thread_id="thread-main"):
     sandbox = (
         {"type": "readOnly", "networkAccess": False}

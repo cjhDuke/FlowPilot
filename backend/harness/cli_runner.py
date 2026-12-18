@@ -19,11 +19,13 @@ def run_cli_harness(
     worktree_path: str,
     mode: str = "code",
     model: str = "",
+    reasoning_effort: str = "",
     timeout: int = 300,
     conn: Any | None = None,
     on_event: Callable[[Any], None] | None = None,
     on_process: Callable[[Any], None] | None = None,
     extra_args: list[str] | None = None,
+    env_overrides: dict[str, str] | None = None,
 ) -> HarnessResult:
     events: list[dict[str, Any]] = []
     tool_calls: list[dict[str, Any]] = []
@@ -80,9 +82,11 @@ def run_cli_harness(
             conn=conn,
             mode=mode,
             model=model,
+            reasoning_effort=reasoning_effort,
             on_output=_on_output,
             on_process=on_process,
             extra_args=extra_args,
+            env_overrides=env_overrides,
         )
     except Exception as e:
         after_snap = snapshot_worktree_status(worktree_path)
