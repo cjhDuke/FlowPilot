@@ -1,11 +1,30 @@
 import io
 import json
+import os
 from queue import Queue
 import threading
 
 import pytest
 
+import codex_adapter
 import codex_main_agent
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows desktop installation")
+def test_desktop_codex_without_path(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setattr(codex_adapter.shutil, "which", lambda name: None)
+    root = tmp_path / "OpenAI" / "Codex" / "bin"
+    assert codex_adapter.executable() is None
+    current = root / "version" / "codex.exe"
+    current.parent.mkdir(parents=True)
+    current.touch()
+    old = root / "codex.exe"
+    old.touch()
+    os.utime(old, (1, 1))
+    assert codex_adapter.executable() == str(current)
+    monkeypatch.setattr(codex_adapter.shutil, "which", lambda name: str(old) if name == "codex.exe" else None)
+    assert codex_adapter.executable() == str(old)
 
 
 class KeepOpenBytesIO(io.BytesIO):

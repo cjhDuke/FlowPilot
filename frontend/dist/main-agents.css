@@ -1299,6 +1299,52 @@
   line-height: 1.65;
 }
 
+.ma-message-assistant:has(.ma-table-scroll) {
+  width: 100%;
+  max-width: 100%;
+}
+
+.ma-report {
+  white-space: normal;
+}
+
+.ma-report :is(h3, h4, h5, h6) {
+  margin: 16px 0 6px;
+  font-size: 1.08em;
+  color: #183c70;
+}
+
+.ma-report > :first-child { margin-top: 0; }
+.ma-report ul { padding-left: 1.4em; margin: 6px 0; list-style: disc; }
+.ma-report li + li { margin-top: 5px; }
+.ma-report code, .ma-report pre {
+  background: #e7eef9;
+  border-radius: 4px;
+  padding: 1px 4px;
+  font: .93em/1.6 Consolas, monospace;
+}
+.ma-report pre { padding: 10px; white-space: pre; overflow-x: auto; }
+
+.ma-table-scroll {
+  margin: 10px 0;
+  overflow-x: auto;
+  border: 1px solid #ccdbee;
+  border-radius: 9px;
+  background: white;
+}
+.ma-table-scroll table { width: 100%; border-collapse: collapse; font-size: .96em; }
+.ma-table-scroll :is(th, td) {
+  min-width: 9em;
+  text-align: left;
+  vertical-align: top;
+  padding: 9px 12px;
+  border: 1px solid #dce6f3;
+  overflow-wrap: anywhere;
+}
+.ma-table-scroll th { background: #e7f0ff; color: #1d4780; }
+.ma-table-scroll tbody tr:nth-child(even) { background: #f7faff; }
+.ma-table-scroll tr > :first-child { min-width: 6em; }
+
 .ma-terminal-log {
   flex: none;
   width: 92%;
