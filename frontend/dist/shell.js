@@ -124,7 +124,10 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     const [destination,show]=useState({})
     const [page,go] = useState(0)
     const [mainAgentTarget,setMainAgentTarget] = useState('')
+    const [mainAgentTab,setMainAgentTab] = useState('main')
+    const [conflictReqId,setConflictReqId] = useState('')
     const [mainAgentView,setMainAgentView] = useState('setup')
+    const openConflictAgent = React.useCallback(cardOrId => { const id=typeof cardOrId==='object'?(cardOrId.requirement_id||cardOrId.id):cardOrId; setConflictReqId(String(id||''));setMainAgentTab('conflict');go(6) }, [])
     const openMainAgent = React.useCallback(id => {
       setMainAgentTarget(String(id || ''))
       setMainAgentView('conversation')
@@ -323,8 +326,8 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
           ),
           codeMounted && h('iframe',{src:'/workbench/?embedded=1',className:'fp-code-frame',title:'代码工作台',allowTransparency:'true',hidden:page!==4,style:{display:page===4?'block':'none'}}),
           page===5 && h('section',{className:'collab-page'},
-            h(Kanban,{models, onDispatch:onDispatchToWorkbench, onOpenMainAgent:openMainAgent})),
-          page===6 && h(MainAgents,{initialAgentId:mainAgentTarget,onOpenAgentRules:()=>go(7),view:mainAgentView,onViewChange:setMainAgentView}),
+            h(Kanban,{models, onDispatch:onDispatchToWorkbench, onOpenMainAgent:openMainAgent,onOpenConflictAgent:openConflictAgent})),
+          page===6 && h(MainAgents,{initialAgentId:mainAgentTarget,onOpenAgentRules:()=>go(7),view:mainAgentView,onViewChange:setMainAgentView,initialTab:mainAgentTab,onTabChange:setMainAgentTab,conflictRequirementId:conflictReqId,onConsumedConflictRequirement:()=>setConflictReqId(''),onOpenKanban:()=>go(5)}),
           page===7 && h(MainAgentRules,{onOpenMainAgents:()=>openMainAgent()}),
           page===8 && h('section',{className:'collab-page'},h(GitTree,{models})),
           !desk && page!==4 && page!==5 && page!==6 && page!==7 && page!==8 && h('main',{key:page,className:'fp-home'+(chatting?' chat-screen':'')},

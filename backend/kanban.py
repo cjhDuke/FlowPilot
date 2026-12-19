@@ -46,6 +46,13 @@ class CardPatch(BaseModel):
     assignee: str | None = Field(default=None, max_length=80)
     tags: list[Tag] | None = Field(default=None, max_length=10)
     position: float | None = None
+    pr_number: int | None = None
+    pr_url: str | None = None
+    pr_title: str | None = None
+    pr_body: str | None = None
+    pr_base: str | None = None
+    pr_head: str | None = None
+    pr_state: str | None = None
 
 
 class ClaimRequest(BaseModel):
@@ -169,6 +176,14 @@ def init(conn):
             github_number INTEGER,
             github_url TEXT NOT NULL DEFAULT '',
             github_updated_at TEXT NOT NULL DEFAULT '',
+            pr_number INTEGER,
+            pr_url TEXT NOT NULL DEFAULT '',
+            pr_title TEXT NOT NULL DEFAULT '',
+            pr_body TEXT NOT NULL DEFAULT '',
+            pr_base TEXT NOT NULL DEFAULT '',
+            pr_head TEXT NOT NULL DEFAULT '',
+            pr_state TEXT NOT NULL DEFAULT '',
+            pr_updated_at TEXT NOT NULL DEFAULT '',
             position REAL NOT NULL DEFAULT 0,
             created TEXT NOT NULL,
             updated TEXT NOT NULL
@@ -178,10 +193,13 @@ def init(conn):
     for name in (
         "project_repo", "repo", "branch", "worktree", "source",
         "github_repo", "github_number", "github_url", "github_updated_at",
+        "pr_number", "pr_url", "pr_title", "pr_body", "pr_base", "pr_head", "pr_state", "pr_updated_at",
     ):
         if name not in columns:
             if name == "github_number":
                 conn.execute("ALTER TABLE requirement ADD COLUMN github_number INTEGER")
+            elif name == "pr_number":
+                conn.execute("ALTER TABLE requirement ADD COLUMN pr_number INTEGER")
             else:
                 conn.execute(f"ALTER TABLE requirement ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
     for name, ddl in (
@@ -285,6 +303,14 @@ def _rebuild_requirement_status_check(conn):
             github_number INTEGER,
             github_url TEXT NOT NULL DEFAULT '',
             github_updated_at TEXT NOT NULL DEFAULT '',
+            pr_number INTEGER,
+            pr_url TEXT NOT NULL DEFAULT '',
+            pr_title TEXT NOT NULL DEFAULT '',
+            pr_body TEXT NOT NULL DEFAULT '',
+            pr_base TEXT NOT NULL DEFAULT '',
+            pr_head TEXT NOT NULL DEFAULT '',
+            pr_state TEXT NOT NULL DEFAULT '',
+            pr_updated_at TEXT NOT NULL DEFAULT '',
             position REAL NOT NULL DEFAULT 0,
             created TEXT NOT NULL,
             updated TEXT NOT NULL
@@ -305,6 +331,34 @@ def _rebuild_requirement_status_check(conn):
 
 def _now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def update_requirement_pr(conn, item_id: str, *, status: str | None = None,
+                          pr_number: int | None = None, pr_url: str = "",
+                          pr_title: str = "", pr_body: str = "", pr_base: str = "",
+                          pr_head: str = "", pr_state: str = "") -> dict | None:
+    row = conn.execute("SELECT * FROM requirement WHERE id=?", (item_id,)).fetchone()
+    if row is None:
+        return None
+    updates = {"pr_number": pr_number, "pr_url": pr_url, "pr_title": pr_title,
+               "pr_body": pr_body, "pr_base": pr_base, "pr_head": pr_head,
+               "pr_state": pr_state, "pr_updated_at": _now(), "updated": _now()}
+    if status in ("backlog", "doing", "ready", "done"):
+        updates["status"] = status
+        current = _row(row)
+        if current.get("source") == "github" and status != current.get("status"):
+            repo = (current.get("project_repo") or current.get("repo") or get_board_settings(conn)["repo"]).strip()
+            remote = board_github_remote(conn, repo)
+            try:
+                synced = github_issues.update_issue(conn, repo, {**current, "status": status}, remote=remote)
+                updates["github_updated_at"] = synced.get("github_updated_at")
+                updates["github_url"] = synced.get("github_url")
+            except Exception:
+                # Local PR acceptance must succeed even when GitHub is unavailable.
+                pass
+    conn.execute("UPDATE requirement SET " + ",".join(f"{key}=?" for key in updates) + " WHERE id=?",
+                 (*updates.values(), item_id))
+    return _row(conn.execute("SELECT * FROM requirement WHERE id=?", (item_id,)).fetchone())
 
 
 def _row(row):
@@ -1008,22 +1062,26 @@ def save_github_cards(conn, repo, cards):
             imported += 1
             continue
         current = _row(existing)
+        effective_status = card["status"]
+        if (current["status"] == "ready" and effective_status == "doing"
+                and (current.get("pr_title") or current.get("pr_number") or current.get("pr_updated_at"))):
+            effective_status = "ready"
         changed = any(
-            current.get(key) != card.get(key)
+            current.get(key) != (effective_status if key == "status" else card.get(key))
             for key in ("title", "detail", "status", "priority", "assignee", "tags",
                         "github_url", "github_updated_at")
         )
         if not changed:
             unchanged += 1
             continue
-        if current["status"] != card["status"]:
+        if current["status"] != effective_status:
             renumber.add(current["status"])
-            renumber.add(card["status"])
+            renumber.add(effective_status)
         conn.execute(
             """UPDATE requirement SET title=?,detail=?,status=?,priority=?,assignee=?,
                tags=?,project_repo=?,github_url=?,github_updated_at=?,updated=? WHERE id=?""",
             (
-                card["title"], card["detail"], card["status"], card["priority"],
+                card["title"], card["detail"], effective_status, card["priority"],
                 card["assignee"], json.dumps(card["tags"], ensure_ascii=False), repo,
                 card.get("github_url", ""), card.get("github_updated_at", ""),
                 card.get("updated") or now, current["id"],
@@ -1142,6 +1200,10 @@ def register(app, connect):
                              else current["assignee"]),
                 "tags": tags,
             }
+            pr_fields = ("pr_number", "pr_url", "pr_title", "pr_body", "pr_base", "pr_head", "pr_state")
+            pr_changed = any(getattr(body, key) is not None for key in pr_fields)
+            pr_values = {key: getattr(body, key) if getattr(body, key) is not None else current.get(key)
+                         for key in pr_fields}
             if current["source"] == "github":
                 github_changed = any(
                     merged[key] != current[key]
@@ -1178,10 +1240,12 @@ def register(app, connect):
             updated = current["updated"] if current["source"] == "github" else _now()
             conn.execute(
                 """UPDATE requirement SET title=?,detail=?,status=?,priority=?,assignee=?,
-                   tags=?,position=?,updated=?,github_url=?,github_updated_at=? WHERE id=?""",
+                   tags=?,position=?,updated=?,github_url=?,github_updated_at=?,pr_number=?,pr_url=?,
+                   pr_title=?,pr_body=?,pr_base=?,pr_head=?,pr_state=?,pr_updated_at=? WHERE id=?""",
                 (merged["title"], merged["detail"], status, merged["priority"], merged["assignee"],
                  json.dumps(merged["tags"], ensure_ascii=False), position, updated,
-                 current.get("github_url", ""), current.get("github_updated_at", ""), item_id),
+                 current.get("github_url", ""), current.get("github_updated_at", ""),
+                 *(pr_values[key] for key in pr_fields), _now() if pr_changed else current.get("pr_updated_at", ""), item_id),
             )
             _renumber(conn, current["status"])
             if status != current["status"]:

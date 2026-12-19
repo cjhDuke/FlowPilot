@@ -20,6 +20,8 @@ from pydantic import BaseModel, ConfigDict, Field
 import cli_agents
 import codex_main_agent
 import harness
+import github_pr
+import kanban
 import key_store
 import providers
 import repositories
@@ -483,6 +485,19 @@ class WorkspaceRebind(BaseModel):
     worktree_path: str = Field(..., min_length=1, max_length=1000)
     branch: str = Field("", max_length=300)
     repo_root: str = Field("", max_length=1000)
+
+
+class AcceptanceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    pr_number: int | None = None
+    pr_url: str = Field(default="", max_length=2048)
+    pr_title: str = Field(default="", max_length=256)
+    pr_body: str = Field(default="", max_length=65536)
+    pr_base: str = Field(default="", max_length=200)
+    pr_head: str = Field(default="", max_length=200)
+    pr_state: str = Field(default="open", max_length=40)
+    create_pr: bool = True
 
 
 def _list_repo_worktrees(conn, agent: dict) -> list[dict]:
@@ -3269,7 +3284,7 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                 base_cli_id = _resolve_cli_base_id(conn, executor_id)
                 if harness.cli_supports_mcp(base_cli_id) and database:
                     mcp_cfg_path, extra_args = harness.create_mcp_config(
-                        base_cli_id, database, agent_id, message_id,
+                        base_cli_id, str(database), agent_id, message_id,
                     )
                 try:
                     with connect() as cli_conn:
@@ -3733,6 +3748,108 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
     @router.post("/main-agents/sync")
     def sync_main_agents():
         return sync_claimed_requirements(connect)
+
+    @router.get("/main-agents/{agent_id}/acceptance-preview")
+    def acceptance_preview(agent_id: str):
+        with connect() as conn:
+            row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, "主 Agent 会话不存在")
+            agent = dict(row)
+            req_row = conn.execute("SELECT * FROM requirement WHERE id=?", (agent["requirement_id"],)).fetchone()
+            if not req_row:
+                raise HTTPException(404, "对应需求不存在")
+            req = dict(req_row)
+            matched = None
+            try:
+                res = github_pr.list_pulls(conn, repo=agent["repo_root"], state="open", per_page=50)
+                pulls = res.get("pulls", []) if isinstance(res, dict) else list(res or [])
+                matched = next((pull for pull in pulls
+                                if (pull.get("head") or {}).get("ref") == agent["branch"]), None)
+            except Exception:
+                matched = None
+            common = {
+                "issue_number": req.get("github_number"),
+                "issue_url": req.get("github_url") or "",
+                "requirement_status": req.get("status") or "",
+            }
+            if matched:
+                return {
+                    "matched": True, "source": "github_pr",
+                    "pr_number": matched.get("number"), "pr_url": matched.get("html_url") or "",
+                    "pr_title": matched.get("title") or "", "pr_body": matched.get("body") or "",
+                    "pr_base": (matched.get("base") or {}).get("ref") or "",
+                    "pr_head": (matched.get("head") or {}).get("ref") or "",
+                    "pr_state": matched.get("state") or "", **common,
+                }
+            issue_prefix = ""
+            if req.get("github_number"):
+                issue_prefix = f"Closes #{req['github_number']}\nIssue: {req.get('github_url') or ''}\n\n"
+            return {
+                "matched": False, "source": "issue",
+                "pr_number": None, "pr_url": req.get("pr_url") or "",
+                "pr_title": req.get("pr_title") or req.get("title") or "",
+                "pr_body": req.get("pr_body") or (issue_prefix + (req.get("detail") or "")),
+                "pr_base": req.get("pr_base") or "main",
+                "pr_head": req.get("pr_head") or agent.get("branch") or "",
+                "pr_state": req.get("pr_state") or "open", **common,
+            }
+
+    @router.post("/main-agents/{agent_id}/accept")
+    def accept_main_agent(agent_id: str, payload: AcceptanceRequest):
+        with connect() as conn:
+            row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, "主 Agent 会话不存在")
+            agent = dict(row)
+            if agent["status"] in ("queued", "running"):
+                raise HTTPException(409, "主 Agent 正在执行，完成后再验收。")
+            values = payload.model_dump(exclude={"create_pr"})
+            if payload.pr_number is None and payload.create_pr:
+                repo = str(agent.get("repo_root") or "").strip()
+                head = payload.pr_head or agent.get("branch") or ""
+                req_row = conn.execute("SELECT * FROM requirement WHERE id=?", (agent["requirement_id"],)).fetchone()
+                req_data = dict(req_row) if req_row else {}
+                req_title = req_data.get("title") or agent.get("requirement_title") or ""
+                if repo and head:
+                    try:
+                        res = github_pr.list_pulls(conn, repo=repo, state="open")
+                        pulls = res.get("pulls", []) if isinstance(res, dict) else list(res or [])
+                        found = next((p for p in pulls if (p.get("head") or {}).get("ref") == head), None)
+                        if found:
+                            values.update(pr_number=found.get("number"), pr_url=found.get("html_url") or "",
+                                          pr_title=found.get("title") or "", pr_body=found.get("body") or "",
+                                          pr_base=(found.get("base") or {}).get("ref") or "",
+                                          pr_head=(found.get("head") or {}).get("ref") or head,
+                                          pr_state=found.get("state") or "open")
+                        else:
+                            created = github_pr.create_pull(conn, github_pr.PullCreate(
+                                repo=repo, head=head, base=payload.pr_base or "main",
+                                title=payload.pr_title or req_title, body=payload.pr_body or "",
+                                push=True, draft=False))
+                            pull = (created or {}).get("pull") or created or {}
+                            values.update(pr_number=pull.get("number"), pr_url=pull.get("html_url") or "",
+                                          pr_title=pull.get("title") or "", pr_body=pull.get("body") or "",
+                                          pr_base=(pull.get("base") or {}).get("ref") or payload.pr_base or "main",
+                                          pr_head=(pull.get("head") or {}).get("ref") or head,
+                                          pr_state=pull.get("state") or "open")
+                    except github_pr.GitHubError as exc:
+                        raise HTTPException(409 if exc.status_code < 500 else 422,
+                                            f"无法创建或查找 GitHub PR：{exc}") from exc
+            payload_values = values
+            req = kanban.update_requirement_pr(
+                conn, agent["requirement_id"], status="ready", **payload_values,
+            )
+            if req is None:
+                raise HTTPException(404, "对应需求不存在")
+            _insert_message(
+                conn, agent_id, "system", "验收通过",
+                {"event": "accepted", "pr_number": payload.pr_number,
+                 "pr_url": payload.pr_url, "pr_title": payload.pr_title},
+            )
+            conn.commit()
+            fresh_agent = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
+            return {"accepted": True, "agent": _public_agent(fresh_agent), "requirement": req}
 
     @router.delete("/main-agents/{agent_id}")
     def delete_main_agent_session(agent_id: str, reset_requirement: bool = False):

@@ -410,7 +410,7 @@ def test_gcm_executable_probe_detaches_stdin(monkeypatch):
     assert calls[0][1]["stdin"] is subprocess.DEVNULL
 
 
-def test_missing_upstream_requires_configuration_and_blocks_pr(service, tmp_path):
+def test_missing_upstream_uses_origin_as_single_repository(service, tmp_path):
     client, _, _, mock = service
     solo_parent = tmp_path / "solo"
     solo_parent.mkdir()
@@ -418,28 +418,32 @@ def test_missing_upstream_requires_configuration_and_blocks_pr(service, tmp_path
     connect(client)
 
     status = client.get("/api/github/status", params={"repo": str(solo)}).json()
-    assert status["repository"] is None
+    assert status["repository"]["full_name"] == "acme/demo"
     assert status["origin_repository"]["full_name"] == "acme/demo"
     assert status["upstream_repository"] is None
-    assert status["upstream_required"] is True
+    assert status["upstream_required"] is False
     assert status["fork"]["is_fork"] is False
     assert status["fork"]["upstream"] is None
     assert status["fork"]["upstream_remote"] == ""
-    assert status["fork"]["upstream_required"] is True
+    assert status["fork"]["upstream_required"] is False
 
-    before = len(mock.calls)
+    mock.set("GET", "/repos/acme/demo/pulls", [])
     response = client.get("/api/github/pulls", params={"repo": str(solo)})
-    assert response.status_code == 409
-    assert "upstream" in response.json()["detail"]
-    assert "原始 GitHub 仓库" in response.json()["detail"]
+    assert response.status_code == 200, response.text
+    assert response.json()["repository"]["full_name"] == "acme/demo"
 
+    mock.set("POST", "/repos/acme/demo/pulls", {
+        "number": 9, "title": "Single repository PR", "body": "", "state": "open",
+        "html_url": "https://github.com/acme/demo/pull/9",
+        "base": {"ref": "main", "repo": {"full_name": "acme/demo"}},
+        "head": {"ref": "feature/one", "repo": {"full_name": "acme/demo"}},
+    })
     created = client.post("/api/github/pulls", json={
         "repo": str(solo), "base": "main", "head": "feature/one",
-        "title": "Should not open", "body": "", "draft": False, "push": False,
+        "title": "Single repository PR", "body": "", "draft": False, "push": False,
     })
-    assert created.status_code == 409
-    assert "upstream" in created.json()["detail"]
-    assert len(mock.calls) == before
+    assert created.status_code == 201, created.text
+    assert mock.calls[-1]["json"]["head"] == "feature/one"
 
 
 def test_configure_upstream_from_url_adds_and_updates_remote(service, tmp_path):

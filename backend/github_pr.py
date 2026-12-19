@@ -263,7 +263,8 @@ def _workspace(repo=None, require_upstream=False):
             }
             upstream_remote = remote
             break
-    if require_upstream and not upstream:
+    target_base = upstream or origin
+    if require_upstream and not target_base:
         raise GitHubError(
             "尚未配置原始 GitHub 仓库（upstream）。"
             "请先添加指向原始 GitHub 仓库的 upstream 远端。",
@@ -276,7 +277,7 @@ def _workspace(repo=None, require_upstream=False):
         "upstream": upstream,
         "upstream_remote": upstream_remote,
         "upstream_url": upstream_url,
-        "base": upstream,
+        "base": target_base,
         "is_fork": bool(upstream),
     }
 
@@ -291,7 +292,7 @@ def _workspace_public(workspace):
         "upstream": workspace["upstream"],
         "base": workspace["base"],
         "head": workspace["origin"],
-        "upstream_required": not workspace["is_fork"],
+        "upstream_required": not bool(workspace["base"]),
     }
 def _repo_path(info) -> str:
     return f"/repos/{quote(info['owner'], safe='')}/{quote(info['name'], safe='')}"
@@ -637,7 +638,7 @@ def connection_status(conn, repo=None):
         "upstream_repository": workspace["upstream"] if workspace else None,
         "fork": _workspace_public(workspace) if workspace else None,
         "upstream_url": workspace["upstream_url"] if workspace else "",
-        "upstream_required": bool(workspace and not workspace["is_fork"]),
+        "upstream_required": bool(workspace and not workspace["base"]),
         "repository_error": repository_error,
         "proxy_enabled": bool(proxy),
         "storage": "windows-dpapi",
@@ -1628,6 +1629,25 @@ def merge_pull(conn, number, body):
         head_sha, merged_sha,
         f"PR #{number} 已合并（{method_label}） · {local_sync.get('message', '')}",
     )
+    worktree_cleanup = {"deleted": False, "reason": "cleanup_failed"}
+    try:
+        import conflict_agent
+        worktree_cleanup = conflict_agent.cleanup_worktree_for_branch(str(base_path), branch=head_ref)
+    except Exception as error:
+        worktree_cleanup = {"deleted": False, "reason": _sanitize_text(error, token, 200)}
+    try:
+        now = datetime.now(timezone.utc).isoformat()
+        conn.execute(
+            "UPDATE requirement SET status='done',updated=? WHERE branch=? OR pr_head=?",
+            (now, head_ref, head_ref),
+        )
+        conn.execute(
+            "UPDATE wb_conflict_session SET status='merged_cleaned',worktree_deleted=?,updated=? WHERE branch=? AND pr_number=?",
+            (1 if worktree_cleanup.get("deleted") else 0, now, head_ref, number),
+        )
+        conn.commit()
+    except Exception:
+        pass
     return {
         "merged": True,
         "number": number,
@@ -1637,6 +1657,7 @@ def merge_pull(conn, number, body):
         "head": head_ref,
         "message": f"Pull Request #{number} 已合并。",
         "local_sync": local_sync,
+        "worktree_cleanup": worktree_cleanup,
         "pull": pull,
     }
 

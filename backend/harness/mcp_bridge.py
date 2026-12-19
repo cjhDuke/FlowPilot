@@ -16,11 +16,11 @@ def cli_supports_mcp(executor_id: str) -> bool:
 
 def create_mcp_config(executor_id: str, database: str, agent_id: str, turn_message_id: str) -> tuple[str | None, list[str]]:
     """根据 executor_id 返回启动参数与临时配置文件路径。"""
-    script_path = Path(__file__).resolve()
+    backend_dir = str(Path(__file__).resolve().parent.parent)
     python_exe = sys.executable
     server_args = [
-        str(script_path),
-        "--db", database,
+        "-m", "harness.mcp_bridge",
+        "--db", str(database),
         "--agent-id", agent_id,
         "--turn-id", turn_message_id,
     ]
@@ -32,6 +32,7 @@ def create_mcp_config(executor_id: str, database: str, agent_id: str, turn_messa
                 "flowpilot": {
                     "command": python_exe,
                     "args": server_args,
+                    "env": {"PYTHONPATH": backend_dir},
                 }
             }
         }
@@ -39,10 +40,10 @@ def create_mcp_config(executor_id: str, database: str, agent_id: str, turn_messa
         os_close = os.close if 'os' in globals() else __import__('os').close
         os_close(fd)
         with open(cfg_path, "w", encoding="utf-8") as f:
-            json.dump(mcp_server_def, f, ensure_ascii=False)
+            json.dump(mcp_server_def, f, ensure_ascii=False, default=str)
         return cfg_path, ["--mcp-config", cfg_path]
     elif "codex" in exec_lower:
-        return (None, ["-c", f'mcp_servers.flowpilot.command={json.dumps(python_exe)}', "-c", f'mcp_servers.flowpilot.args={json.dumps(server_args)}'])
+        return (None, ["-c", f'mcp_servers.flowpilot.command={json.dumps(python_exe, default=str)}', "-c", f'mcp_servers.flowpilot.args={json.dumps(server_args, default=str)}'])
     else:
         return (None, [])
 
