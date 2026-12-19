@@ -483,9 +483,15 @@ def run_turn(
             "selectedCapabilityRoots": [],
             "environments": [],
             "approvalPolicy": "never",
-            "sandbox": "read-only" if mode == "readonly" else "workspace-write",
             "developerInstructions": developer_instructions,
         }
+        if mode == "readonly":
+            common["sandbox"] = "read-only"
+        else:
+            # Codex CLI 0.177.x maps the legacy "workspace-write" SandboxMode to
+            # readOnly on Windows. The named :workspace permission profile is the
+            # supported way to request the same workspace boundary there.
+            common["permissions"] = ":workspace"
         if model:
             common["model"] = model
         if external_session_id:

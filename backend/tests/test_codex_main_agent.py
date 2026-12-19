@@ -242,7 +242,10 @@ def test_codex_main_turn_resumes_workspace_session_and_enforces_workspace_write(
     resume = next(item for item in sent if item.get("method") == "thread/resume")
     assert resume["params"]["threadId"] == "thread-existing"
     assert resume["params"]["cwd"] == str(worktree)
-    assert resume["params"]["sandbox"] == "workspace-write"
+    # Codex 0.177.x 在 Windows 上把旧 sandbox="workspace-write" 降级成 readOnly；
+    # 可写会话改用新版命名权限配置，旧的 sandbox 字段不能再同时提交。
+    assert resume["params"]["permissions"] == ":workspace"
+    assert "sandbox" not in resume["params"]
     assert resume["params"]["excludeTurns"] is True
     turn_start = next(item for item in sent if item.get("method") == "turn/start")
     assert turn_start["params"]["sandboxPolicy"] == {
