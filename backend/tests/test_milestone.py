@@ -194,3 +194,15 @@ def test_delete_referenced_file_reports_and_reupload_relocates(service):
     assert reuploaded.json()["relocated_nodes"] == ["read1"]
     updated = client.get(path + "/workflow").json()
     assert updated["nodes"][0]["params"]["file_id"] == reuploaded.json()["id"]
+
+
+def test_upload_same_name_gets_suffix(service):
+    client, path, _ = service
+    a = client.post(path + "/files", params={"name": "需求样例.txt"}, content=b"first")
+    assert a.json()["name"] == "需求样例.txt"
+    b = client.post(path + "/files", params={"name": "需求样例.txt"}, content=b"second")
+    assert b.json()["name"] == "需求样例(1).txt"
+    c = client.post(path + "/files", params={"name": "需求样例.txt"}, content=b"third")
+    assert c.json()["name"] == "需求样例(2).txt"
+    names = [item["name"] for item in client.get(path + "/files").json()]
+    assert names == ["需求样例.txt", "需求样例(1).txt", "需求样例(2).txt"]

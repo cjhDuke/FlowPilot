@@ -692,7 +692,19 @@ def create_app(database, *, start_auto_sync=False):
         relocated = []
         with connect() as conn:
             row = lookup(conn, "project", key)
-            conn.execute("INSERT INTO asset VALUES(?,?,?,?)", (asset, key, Path(name).name, content))
+            # 同名自动加后缀 (1)(2)…，避免同名文档在后续流程里产生歧义。
+            base = Path(name).name
+            if "." in base:
+                stem, _, ext = base.rpartition(".")
+            else:
+                stem, ext = base, None
+            taken = {r[0] for r in conn.execute("SELECT name FROM asset WHERE project=?", (key,))}
+            final = base
+            counter = 1
+            while final in taken:
+                final = f"{stem}({counter}).{ext}" if ext is not None else f"{stem}({counter})"
+                counter += 1
+            conn.execute("INSERT INTO asset VALUES(?,?,?,?)", (asset, key, final, content))
             # 交接：上传后，把工作流里指向已不存在文件的 read 节点，自动改绑到本次上传的文件。
             try:
                 flow = json.loads(row["flow"]) if row["flow"] else {}
@@ -709,7 +721,7 @@ def create_app(database, *, start_auto_sync=False):
                     changed = True
             if changed:
                 conn.execute("UPDATE project SET flow=? WHERE id=?", (json.dumps(flow, ensure_ascii=False), key))
-        return {"id": asset, "name": Path(name).name, "relocated_nodes": relocated}
+        return {"id": asset, "name": final, "relocated_nodes": relocated}
 
     @app.get("/api/projects/{key}/files")
     def files(key: str):
