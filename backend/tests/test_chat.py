@@ -407,9 +407,16 @@ def test_duplicate_file_hint_lists_ids_and_says_where_to_reply():
 
 
 def test_chat_sends_duplicate_hint_to_model(service, monkeypatch):
-    client, path, _ = service
-    client.post(path + "/files", params={"name": "需求.txt"}, content="R1 登录".encode())
-    client.post(path + "/files", params={"name": "需求.txt"}, content="R1 登录".encode())
+    import sqlite3
+    from contextlib import closing
+    client, path, database = service
+    project_id = path.rsplit("/", 1)[-1]
+    # 直接插入两条同名文件，模拟加后缀功能上线前的历史遗留同名文件（上传路径已不再产生同名）。
+    with closing(sqlite3.connect(database)) as conn, conn:
+        conn.execute("INSERT INTO asset(id, project, name, content) VALUES(?,?,?,?)",
+                     ("dup1", project_id, "需求.txt", "R1 登录".encode()))
+        conn.execute("INSERT INTO asset(id, project, name, content) VALUES(?,?,?,?)",
+                     ("dup2", project_id, "需求.txt", "R1 登录".encode()))
     seen = []
 
     async def stream(connection, key, messages, max_tokens):
@@ -418,7 +425,7 @@ def test_chat_sends_duplicate_hint_to_model(service, monkeypatch):
 
     monkeypatch.setattr(providers, "stream_text", stream, raising=False)
     reply = client.post("/api/chat", headers=AUTH,
-                        json=chat_body("提炼注意事项", project_id=path.rsplit("/", 1)[-1]))
+                        json=chat_body("提炼注意事项", project_id=project_id))
     assert reply.status_code == 200
     system = seen[0][0]["content"]
     assert "请在下方输入框回复要使用的文件 ID" in system

@@ -12,7 +12,7 @@ from test_milestone import service, upload
 
 
 AUTH = {"Authorization": "Bearer ephemeral-test-key"}
-CONFIG = {"protocol": "anthropic", "base_url": "https://gateway.example.com/v1", "model": "test-model"}
+CONFIG = {"protocol": "anthropic", "base_url": "https://gateway.example.com/v1", "model": "test-model", "reasoning_effort": None}
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows DPAPI")
