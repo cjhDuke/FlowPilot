@@ -1,4 +1,4 @@
-import {createConflictAgent} from './conflict-agent.js'
+import {createCliModelField} from './cli-model-field.js'
 let sessionToken = ''
 
 async function ensureToken(force = false) {
@@ -64,8 +64,7 @@ function formatTime(value) {
 
 function executorSummary(agent) {
   if (!agent?.executor_kind) return '尚未选择'
-  const kind = agent.executor_kind === 'api' ? 'API' : 'CLI'
-  return [kind, agent.executor_name || agent.executor_id, agent.model, agent.reasoning_effort ? `思考:${agent.reasoning_effort}` : ''].filter(Boolean).join(' · ')
+  return [agent.executor_name || agent.executor_id, agent.model, agent.reasoning_effort ? `思考 ${agent.reasoning_effort}` : ''].filter(Boolean).join(' · ')
 }
 
 const RUN_STATUS = {
@@ -113,7 +112,6 @@ export function failedEvents(events) {
 }
 
 export function createMainAgents(React, glass, Choice) {
-  const ConflictAgent = createConflictAgent(React, glass, Choice, request)
   const h = React.createElement
   const {useCallback, useEffect, useMemo, useRef, useState} = React
   const {Button, SegmentedControl, Modal, Input} = glass
@@ -208,19 +206,19 @@ export function createMainAgents(React, glass, Choice) {
         'aria-current': active ? 'true' : undefined,
       },
         h('div', {className: 'ma-agent-item-top'},
-          h('span', {className: 'ma-agent-orb'}, h('i', null), h('i', null)),
           h('div', {className: 'ma-agent-item-title'},
-            h('strong', null, agent.requirement_title),
-            h('small', null, agent.requirement_id.slice(0, 8))),
+            h('strong', {title:agent.requirement_title}, agent.requirement_title)),
           h(StatusBadge, {agent, archived})),
-        h('p', {className: 'ma-agent-executor'}, executorSummary(agent)),
-        h('div', {className: 'ma-agent-meta'},
-          h('span', {title: agent.branch}, '⑂ ', agent.branch),
-          h('span', {title: agent.worktree_path}, '▱ ', leafName(agent.worktree_path))),
+        agent.executor_kind && h('p', {className: 'ma-agent-executor'}, executorSummary(agent)),
+
         agent.last_message?.content && h('p', {className: 'ma-agent-preview'},
           agent.last_message.role === 'tool' ? '工具执行记录' :
             agent.last_message.content.replace(/[#*`|]/g, '').replace(/\s+/g, ' ').trim().slice(0, 76))),
-      h('div', {className: 'ma-agent-actions'},
+      h('div', {className:'ma-list-bottom'},
+        h('span', {title:agent.worktree_path}, '分支 · ',agent.branch),
+        h('details', {className:'ma-list-actions'},
+          h('summary', null,'会话操作'),
+          h('div', {className: 'ma-agent-actions'},
         archived
           ? h('button', {
               type: 'button',
@@ -242,44 +240,68 @@ export function createMainAgents(React, glass, Choice) {
           disabled,
           title: executing ? '主 Agent 正在执行，暂不能删除。' : '永久删除这条会话记录',
           onClick: () => onDelete(agent),
-        }, actionBusy === 'delete' ? '删除中…' : '删除')))
+        }, actionBusy === 'delete' ? '删除中…' : '删除')))))
   }
 
-  function QuickExecutor({item, active, disabled, busy, onChoose}) {
-    const isApi = item.kind === 'api'
-    const choose = value => {
-      if (disabled || busy) return
-      if (active && (!isApi || value === item.currentModel)) return
-      onChoose(item, value, item.reasoning_effort || '', false)
+  const CliModelField = createCliModelField(React)
+
+  function SessionSetup({agent, executors, disabled, saving, onChoose, onRules, onBack}) {
+    const options = [...executors.api, ...executors.cli]
+    const current = options.find(item => item.kind === agent.executor_kind && item.id === agent.executor_id)
+    const [picked, setPicked] = useState(null)
+    const selected = picked
+      ? options.find(item => item.kind === picked.kind && item.id === picked.id)
+      : current || options.find(item => item.available)
+    const [draft, setDraft] = useState(null)
+    const isCli = selected?.kind === 'cli'
+    const isCurrent = current && selected === current
+    const model = draft?.model ?? (isCurrent ? agent.model : selected?.selected_model) ?? ''
+    const effort = draft?.effort ?? (isCurrent ? agent.reasoning_effort : selected?.reasoning_effort) ?? ''
+    const apiModel = model || selected?.models?.[0] || ''
+    const unchanged = isCurrent && model === (agent.model || '') && effort === (agent.reasoning_effort || '')
+      && selected.main_mode === agent.execution_mode
+    const pick = item => {
+      if (selected === item) return
+      setPicked({id:item.id, kind:item.kind})
+      setDraft(null)
     }
-    return h('div', {
-      className: `ma-quick-executor${active ? ' active' : ''}${!item.available ? ' unavailable' : ''}`,
-    },
-      h('button', {
-        type: 'button',
-        className: 'ma-quick-main',
-        disabled: disabled || busy || !item.available || active,
-        onClick: () => choose(isApi ? (item.selected_model || item.models?.[0] || '') : (item.selected_model || '')),
-        title: item.reason || item.name,
-      },
-        h('span', {className: `ma-kind-pill ma-kind-${item.kind}`}, isApi ? 'API' : 'CLI'),
-        h('strong', null, item.name),
-        h('span', {className: 'ma-quick-state'}, active ? '当前' : item.available ? '选择' : item.reason)),
-      isApi
-        ? h('div', {className: 'ma-quick-models'},
-            (item.models || []).length
-              ? item.models.map(model => h('button', {
-                  key: model,
-                  type: 'button',
-                  className: `ma-model-chip${active && item.currentModel === model ? ' selected' : ''}`,
-                  disabled: disabled || busy || !item.available,
-                  onClick: () => choose(model),
-                  title: active && item.currentModel === model ? '当前主 Agent 模型' : `使用 ${model}`,
-                }, model))
-              : h('span', {className: 'ma-card-hint'}, '未配置模型'))
-        : h(React.Fragment, null,
-            h('div', {className: 'ma-cli-defaults'}, `模型: ${item.selected_model || '跟随默认'} · 思考: ${item.reasoning_effort || '跟随默认'}`),
-            active && h(CliSessionOverride, {item, disabled, busy, onChoose})))
+    const confirm = () => {
+      if (unchanged) return onBack()
+      onChoose(selected, isCli ? model.trim() : apiModel, isCli ? effort : '', isCli && !!draft)
+    }
+    return h('section', {className:'ma-setup'},
+      h('div', {className:'ma-setup-head'},
+        h('h3', null, agent.executor_kind ? '更换执行器' : '选择主执行器'),
+        onRules && h(Button, {type:'button', onClick:onRules}, '管理执行器规则')),
+      !options.length
+        ? h('div', {className:'ma-setup-none'}, '还没有执行器。请先在规则页添加模型 API 或本机 CLI。')
+        : h('div', {className:'ma-setup-grid'},
+            h('div', {className:'ma-pick-list', role:'group', 'aria-label':'选择主执行器'},
+              ...options.map(item => h('button', {
+                key:`${item.kind}:${item.id}`, type:'button', className:'ma-pick', disabled:!!saving || !item.available,
+                'aria-pressed':item === selected, onClick:()=>pick(item),
+              },
+                h('span', {className:`mar-kind mar-kind-${item.kind}`},item.kind.toUpperCase()),
+                h('span', null, h('strong', null,item.name),
+                  h('small', null, !item.available ? item.reason || '暂不可用' :
+                    [item.main_mode === 'readonly' ? '只读' : '可读写', item === current && '当前使用'].filter(Boolean).join(' · '))),
+                h('i', {'aria-hidden':true})))),
+            selected ? h('div', {className:'ma-setup-fields'},
+              h('h4', null, selected.name),
+              isCli
+                ? h(CliModelField, {models:selected.models, value:model, onChange:value=>{setPicked(selected);setDraft({model:value,effort})}})
+                : h('label', null, '模型', h(Choice, {
+                    'aria-label':'选择 API 模型', items:(selected.models || []).map(value=>({value,label:value})),
+                    value:apiModel, onValueChange:value=>{setPicked(selected);setDraft({model:value,effort:''})}})),
+              isCli && selected.supports_reasoning_effort && h('label', null, '思考强度',
+                h(Choice, {items:[{value:'',label:'跟随 CLI 默认'}, ...(selected.reasoning_efforts || []).map(value=>({value,label:value}))],
+                  'aria-label':'选择思考强度',value:effort,onValueChange:value=>{setPicked(selected);setDraft({model,effort:value})}})),
+              h('div', {className:'ma-setup-confirm'},
+                h('p', null, '只对本会话生效，发送消息后才开始执行。'),
+                h(Button, {type:'button',variant:'filled',onClick:confirm,
+                  disabled: !!saving || (!unchanged && (disabled || !selected.available || (!isCli && !apiModel)))},
+                  saving ? '保存中…' : unchanged ? '返回对话' : '确认并进入对话')))
+            : h('div',{className:'ma-setup-none'},'暂无可用执行器，请在规则页检查启用状态和认证配置。')))
   }
 
   function TaskTrace({agentId, task, messages, close}) {
@@ -396,18 +418,6 @@ export function createMainAgents(React, glass, Choice) {
             h('details', null, h('summary', null, '查看主 Agent 回复'), h(AgentReply, {text: reply.content}))))))
   }
 
-  function CliSessionOverride({item, disabled, busy, onChoose}) {
-    const [model, setModel] = useState(item.currentModel || '')
-    const [effort, setEffort] = useState(item.currentEffort || '')
-    useEffect(() => { setModel(item.currentModel || ''); setEffort(item.currentEffort || '') }, [item.currentModel, item.currentEffort])
-    const efforts = [{value: '', label: '跟随默认'}, ...(item.reasoning_efforts || []).map(value => ({value, label: value}))]
-    return h('div', {className: 'ma-cli-override'},
-      h('input', {type: 'text', value: model, placeholder: '留空跟随 CLI / Magpie 默认', onChange: e => setModel(e.target.value)}),
-      h('div', {className: 'ma-model-chips'}, ...(item.recommended_models || item.models || []).map(value => h('button', {type: 'button', key: value, onClick: () => setModel(value)}, value))),
-      item.supports_reasoning_effort && h(Choice, {items: efforts, value: effort, onValueChange: setEffort}),
-      h(Button, {type: 'button', size: 'sm', disabled: disabled || busy, onClick: () => onChoose(item, model.trim(), effort, true)}, '应用配置'))
-  }
-
   function RouteMessage({message}) {
     const route = message.metadata?.route || {}
     const selected = route.selected || null
@@ -415,7 +425,7 @@ export function createMainAgents(React, glass, Choice) {
     return h('article', {className: `ma-route-event${selected ? '' : ' empty'}`},
       h('div', {className: 'ma-route-event-head'},
         h('div', null,
-          h('span', null, 'ROUTING DECISION'),
+          h('span', null, '子任务分派'),
           h('strong', null, '本次路由')),
         h('span', {className: 'ma-route-source'},
           route.selection_source === 'explicit' ? '用户指定'
@@ -718,7 +728,7 @@ export function createMainAgents(React, glass, Choice) {
 
   return function MainAgents({
     initialAgentId = '',
-    initialTab = 'main', onTabChange, conflictRequirementId = '', onConsumedConflictRequirement, onOpenKanban,
+    onOpenKanban,
     onOpenAgentRules,
     view: controlledView,
     onViewChange,
@@ -726,9 +736,6 @@ export function createMainAgents(React, glass, Choice) {
   } = {}) {
     const [deliveryId, setDeliveryId] = useState('')
     const [agents, setAgents] = useState([])
-    const [tab, setTab] = useState(initialTab)
-    useEffect(() => { setTab(initialTab) }, [initialTab])
-    useEffect(() => { if (conflictRequirementId) { setTab('conflict'); onTabChange?.('conflict') } }, [conflictRequirementId])
     const [selectedId, setSelectedId] = useState('')
     const [detail, setDetail] = useState(null)
     const [executors, setExecutors] = useState({api: [], cli: []})
@@ -767,7 +774,7 @@ export function createMainAgents(React, glass, Choice) {
     const [showArchived, setShowArchived] = useState(false)
     const [agentAction, setAgentAction] = useState('')
     const [localView, setLocalView] = useState(initialView)
-    const view = controlledView || localView
+    const requestedView = controlledView || localView
     const changeView = next => {
       if (onViewChange) onViewChange(next)
       else setLocalView(next)
@@ -849,6 +856,7 @@ export function createMainAgents(React, glass, Choice) {
       setTreeOpen(true)
       setShowTasks(false)
       setDeliveryId('')
+      changeView('conversation')
       loadDetail(selectedId)
       const timer = setInterval(() => loadDetail(selectedId, true), 2500)
       return () => clearInterval(timer)
@@ -967,8 +975,10 @@ export function createMainAgents(React, glass, Choice) {
           method: 'PUT',
           body: JSON.stringify({kind: item.kind, executor_id: item.id, model: model ?? '', reasoning_effort: reasoningEffort ?? '', override_defaults: Boolean(overrideDefaults)}),
         })
-        setNotice(`主 Agent 已切换为 ${item.kind === 'api' ? 'API' : 'CLI'} · ${item.name}${model ? ` · ${model}` : ''}${reasoningEffort ? ` · ${reasoningEffort}` : ''}`)
-        await Promise.all([loadDetail(selectedId), loadAgents(selectedId, true)])
+        if (selectedRef.current !== selectedId) return
+        setNotice('')
+        await Promise.all([loadDetail(selectedId), loadAgents('', true)])
+        if (selectedRef.current === selectedId) changeView('conversation')
       } catch (problem) {
         setError(problem.message || String(problem))
       } finally {
@@ -1027,6 +1037,7 @@ export function createMainAgents(React, glass, Choice) {
     function switchArchiveView(next) {
       showArchivedRef.current = next
       setShowArchived(next)
+      changeView('conversation')
       const visible = agents.filter(item => next ? item.archived : !item.archived)
       const nextId = visible.some(item => item.id === selectedRef.current)
         ? selectedRef.current
@@ -1105,6 +1116,7 @@ export function createMainAgents(React, glass, Choice) {
     const selected = (detail?.id === selectedId && detail) || agents.find(agent => agent.id === selectedId)
     const busy = ['queued', 'running'].includes(selected?.status)
     const archived = Boolean(selected?.archived)
+    const view = selected && !selected.executor_kind && !archived ? 'setup' : requestedView
     const archivedCount = agents.filter(agent => agent.archived).length
     const activeCount = agents.length - archivedCount
     const visibleAgents = agents.filter(agent => showArchived ? agent.archived : !agent.archived)
@@ -1121,13 +1133,13 @@ export function createMainAgents(React, glass, Choice) {
       if (el && follow.current) el.scrollTop = el.scrollHeight
     }, [selectedId, view, lastMessage?.id])
     const tasks = Array.isArray(packet.tasks) ? packet.tasks : []
-    const apiCards = executors.api || []
-    const cliCards = executors.cli || []
     const [treeOpen, setTreeOpen] = useState(true)
+    const [rosterOpen,setRosterOpen] = useState(false)
     const trace = view === 'conversation' && tasks.find(task => task.id === traceId)
     function openThread(id) {
       setTreeOpen(true)
       setTraceId(id)
+      setRosterOpen(false)
       changeView('conversation')
     }
     const activeTasks = tasks.filter(task => ['running', 'queued'].includes(task.status))
@@ -1136,27 +1148,20 @@ export function createMainAgents(React, glass, Choice) {
       requestAnimationFrame(() => board.current?.parentElement.scrollIntoView({block: 'nearest'}))
     }
 
-    return h('div', {className:'ma-tabs-shell'},
-      h('div', {className:'ma-subtab-bar'}, h('div', {className:'ma-subtab-switch', role:'tablist', 'aria-label':'Agent 类型'},
-        h('button', {type:'button', role:'tab', 'aria-selected':tab === 'main', className:tab === 'main' ? 'active' : '', onClick:()=>{setTab('main');onTabChange?.('main')}}, '需求主 Agent'),
-        h('button', {type:'button', role:'tab', 'aria-selected':tab === 'conflict', className:tab === 'conflict' ? 'active' : '', onClick:()=>{setTab('conflict');onTabChange?.('conflict')}}, '冲突合并 Agent'))),
-      h('div', {className:'ma-tabs-content'}, tab === 'conflict'
-        ? h('div', {className:'ma-tabs-page'}, h(ConflictAgent, {initialRequirementId:conflictRequirementId, onConsumedRequirement:onConsumedConflictRequirement}))
-        : h('section', {className: `ma-page ma-view-${view}`},
-      h('aside', {className: 'ma-roster'},
+    return h('section', {className: `ma-page ma-view-${view}`},
+      h('aside', {className: 'ma-roster' + (rosterOpen ? ' expanded' : '')},
         h('div', {className: 'ma-roster-head'},
           h('div', null,
-            h('span', {className: 'ma-eyebrow'}, 'MAIN AGENT'),
             h('h1', null, '主 Agent'),
             h('p', null, `${showArchived ? archivedCount : activeCount} 个${showArchived ? '已归档会话' : '会话'}${activeAgents ? ` · ${activeAgents} 个执行中` : ''}`)),
+          h('button',{className:'ma-show-roster',type:'button','aria-expanded':rosterOpen,
+            onClick:()=>setRosterOpen(open=>!open)},rosterOpen ? '收起列表' : '切换会话'),
           h(Button, {
             type: 'button',
             size: 'sm',
             onClick: syncRequirements,
             disabled: syncing,
           }, syncing ? '同步中…' : '同步需求')),
-        h('div', {className: 'ma-roster-tip'},
-          h('span', null, '①'), ' 领取需求后会绑定分支和 Worktree；选择主 Agent 后即可发送任务。'),
         h('div', {className: 'ma-roster-tabs', role: 'tablist', 'aria-label': '主 Agent 会话范围'},
           h('button', {
             type: 'button',
@@ -1184,7 +1189,7 @@ export function createMainAgents(React, glass, Choice) {
                   actionBusy: agentAction === `${showArchived ? 'restore' : 'archive'}:${agent.id}`
                     ? (showArchived ? 'restore' : 'archive')
                     : agentAction === `delete:${agent.id}` ? 'delete' : '',
-                  onSelect: id => { setTraceId(''); setSelectedId(id) },
+                  onSelect: id => { setTraceId(''); setSelectedId(id); setRosterOpen(false); changeView('conversation') },
                   onArchive: archiveAgent,
                   onRestore: restoreAgent,
                   onDelete: deleteAgent,
@@ -1202,26 +1207,11 @@ export function createMainAgents(React, glass, Choice) {
                   h('strong', null, showArchived ? '还没有已归档会话' : '还没有主 Agent'),
                   h('p', null, showArchived
                     ? '归档后的会话会显示在这里，可恢复或永久删除。'
-                    : '到左侧“需求看板”领取需求，系统会在这里自动创建会话。'),
+                    : '在需求看板领取需求后，会话将显示在这里。'),
                   !showArchived && h(Button, {type: 'button', size: 'sm', onClick: syncRequirements}, '同步已领取需求')))),
 
       trace && h(TaskTrace, {key: trace.id, task: trace, messages, agentId: selected.id, close: () => setTraceId('')}),
       h('main', {className: 'ma-workspace', hidden: Boolean(trace)},
-        h('div', {className: 'ma-viewbar'},
-          h('div', null,
-            h('span', {className: 'ma-eyebrow'}, 'MAIN AGENT WORKSPACE'),
-            h('strong', null, view === 'conversation' ? '主 Agent 对话' : '主 Agent 配置')),
-          h(SegmentedControl, {
-            className: 'ma-view-switch',
-            size: 'md',
-            items: [
-              {value: 'setup', label: '配置'},
-              {value: 'conversation', label: '主 Agent 对话'},
-            ],
-            value: view,
-            onValueChange: changeView,
-            'aria-label': '主 Agent 页面',
-          })),
         error && h('div', {className: 'ma-notice error', role: 'alert'},
           h('span', null, error),
           h('button', {type: 'button', onClick: () => setError('')}, '×')),
@@ -1233,27 +1223,23 @@ export function createMainAgents(React, glass, Choice) {
           h('span', null, '历史消息仍可查看；恢复后才能继续发送消息或切换执行器。')),
         !selected
           ? h('div', {className: 'ma-welcome'},
-              h('div', {className: 'ma-welcome-mark'}, 'M'),
-              h('h2', null, '一个 Worktree，一个主 Agent'),
-              h('p', null, '领取需求后，需求说明、分支和 Worktree 会一起打包。主 Agent 在执行中自行拆解任务，按子任务类型自动派发子 Agent，并整合结果。'),
-              h('div', {className: 'ma-flow-steps'},
-                h('span', null, '领取需求'), h('i', null, '→'), h('span', null, '选择主 Agent'),
-                h('i', null, '→'), h('span', null, '发送任务')))
+              h('div', {className:'ma-welcome-mark'}, h('svg',{width:34,height:34,viewBox:'0 0 24 24',stroke:'currentColor',
+                strokeWidth:1.6,fill:'none',strokeLinejoin:'round'},h('path',{d:'M3 4h18v13H9l-6 4z M7 9h10 M7 13h6'}))),
+              h('h2', null, loading ? '正在读取会话…' : showArchived ? '暂无归档会话' : '从一条需求开始'),
+              !loading && !showArchived && h(React.Fragment,null,
+                h('p', null, '在看板领取需求后，在这里选择执行器并发送任务。'),
+                onOpenKanban && h(Button, {type:'button',variant:'filled',onClick:onOpenKanban}, '打开需求看板')))
           : h(React.Fragment, null,
-              h('header', {className: 'ma-detail-head'},
-                h('div', null,
-                  h('span', {className: 'ma-eyebrow'}, `REQUIREMENT ${selected.requirement_id.slice(0, 8).toUpperCase()}`),
-                  h('h2', {title: selected.requirement_title}, selected.requirement_title),
-                  h('div', {className: 'ma-binding-row'},
-                    h('span', {className: 'ma-binding branch', title: selected.branch}, '分支 ', h('strong', null, selected.branch)),
-                    h('span', {className: 'ma-binding path', title: selected.worktree_path}, 'Worktree ', h('strong', null, leafName(selected.worktree_path))),
-                    h('span', {className: 'ma-binding commit', title: selected.base_commit}, '基准 ', h('code', null, selected.base_commit.slice(0, 8))))),
-                h('div', {className: 'ma-head-state'},
-                  h(StatusBadge, {agent: selected, archived}),
-                  h('small', null, executorSummary(selected)),
-                  h('div', {className: 'ma-head-actions'},
-                    h(Button, {type: 'button', size: 'sm', onClick: () => toggleRebind()}, rebindOpen ? '收起换绑' : '换绑 Worktree'),
-                    h(Button, {type: 'button', size: 'sm', variant: 'outline', disabled: deleteBusy, onClick: () => deleteSession(false)}, '删除会话')))),
+              h('header', {className:'ma-session-head'},
+                h('div', {className:'ma-session-title'},
+                  h('h2', {title:selected.requirement_title},selected.requirement_title),
+                  h('div', {className:'ma-session-meta'},h(StatusBadge, {agent:selected,archived}),
+                    h('span', {title:selected.worktree_path}, selected.branch),
+                    selected.executor_kind && h('span', {title:executorSummary(selected)}, executorSummary(selected)))),
+                (selected.executor_kind || archived) && h(SegmentedControl, {
+                  className:'ma-view-switch',size:'md',items:[{value:'conversation',label:'对话'},{value:'setup',label:'执行器设置'}],
+                  value:view,onValueChange:changeView,'aria-label':'主 Agent 页面',
+                })),
               selected.can_cleanup && h('section', {className: 'ma-panel ma-release'},
                 h('div', null, h('strong', null, '需求已完成'),
                   h('p', null, '清理本地工作树，保留 Git 分支、提交和会话记录。')),
@@ -1320,33 +1306,9 @@ export function createMainAgents(React, glass, Choice) {
                         disabled: rebindBusy || !rebindPath.trim(),
                         onClick: () => executeRebind(rebindPath.trim()),
                       }, rebindBusy ? '换绑中…' : '确认换绑'))))),
-              h('section', {className: 'ma-runtime-strip', 'aria-label': '外部 CLI 会话状态'},
-                h('div', {className: 'ma-runtime-cell wide'},
-                  h('span', null, 'Harness'),
-                  h('strong', null, harnessLabel(selected))),
-                h('div', {className: 'ma-runtime-cell'},
-                  h('span', null, '运行模式'),
-                  h('strong', null, modeLabel(selected))),
-                h('div', {className: 'ma-runtime-cell'},
-                  h('span', null, '本次运行'),
-                  h('strong', {className: `ma-run-state ${runStatusOf(selected).tone}`},
-                    runStatusOf(selected).label)),
-                h('div', {className: 'ma-runtime-cell wide'},
-                  h('span', null, '外部 session_id'),
-                  selected.external_session_id
-                    ? h('code', {title: selected.external_session_id}, selected.external_session_id)
-                    : h('em', null, '下一条消息将创建或确认外部会话'))),
-              detailLoading && !detail && h('div', {className: 'ma-loading'}, '正在加载已打包的上下文…'),
-
-              h('details', {className: 'ma-panel ma-context-panel'},
-                h('summary', {className: 'ma-panel-head ma-context-summary'},
-                  h('div', null,
-                    h('span', {className: 'ma-panel-index'}, '01'),
-                    h('h3', null, '上下文包'),
-                    h('p', null, '发送第一条消息时自动注入；后续每次执行都会刷新子任务路由、执行器能力、任务进展和工作记忆。')),
-                  h('span', {className: 'ma-context-summary-side'},
-                    h('span', {className: 'ma-packed'}, '● 自动注入'),
-                    h('span', {className: 'ma-context-chevron', 'aria-hidden': true}, '⌄'))),
+              detailLoading && !detail && h('div', {className:'ma-loading'}, '正在读取会话…'),
+              h('details', {key:'info-'+selected.id,className:'ma-session-info'},
+                h('summary', null, '需求与工作区',h('span', null, requirement.detail || leafName(selected.worktree_path))),
                 h('div', {className: 'ma-context-grid'},
                   h('article', {className: 'ma-context-card'},
                     h('span', null, '需求'),
@@ -1363,69 +1325,35 @@ export function createMainAgents(React, glass, Choice) {
                   h('article', {className: 'ma-context-card'},
                     h('span', null, '协调边界'),
                     h('strong', null, '主 Agent 拆解、派发并整合结果'),
-                    h('p', null, '子任务类型只用于给子 Agent 选执行器，不是给整条需求贴标签；未明确要求时不提交、不推送、不合并。'),
+                    h('p', null, '子任务按路由分派。未经明确授权，不提交、推送或合并。'),
                     h('p', {className: 'ma-context-branch'}, '已注入 ',
-                      (packet.available_executors || []).length, ' 个执行器能力')))), 
+                      (packet.available_executors || []).length, ' 个执行器能力'))),
 
-              h('section', {className: 'ma-panel ma-executor-panel'},
-                h('div', {className: 'ma-panel-head'},
-                  h('div', null,
-                    h('span', {className: 'ma-panel-index'}, '02'),
-                    h('h3', null, '为这个会话选择主执行器'),
-                    h('p', null, '这里只选择主 Agent 自己使用的模型或 CLI。子 Agent 由主 Agent 在执行中按子任务类型从“任务路由”自动派发，不需要用户预先选择。')),
-                  h('div', {className: 'ma-picker-tools'},
-                    h('span', {className: 'ma-current-executor'}, executorSummary(selected)),
-                    onOpenAgentRules && h(Button, {
-                      type: 'button',
-                      size: 'sm',
-                      onClick: () => onOpenAgentRules(selected.id),
-                    }, '查看调用规则'))),
-                !selected.executor_kind && h('p', {className: 'ma-context-branch'},
-                  apiCards.length || cliCards.length ? '下一步：选择下方的执行器，再进入会话。' : '下一步：打开「查看调用规则」→「手动添加执行器」，加入规则表后回来选择。'),
-                h('div', {className: 'ma-quick-groups'},
-                  h('div', {className: 'ma-quick-group'},
-                    h('div', {className: 'ma-group-label'},
-                      h('span', null, '模型 API'),
-                      h('small', null, '统一 Harness · 读写/命令/调度')),
-                    h('div', {className: 'ma-quick-list'},
-                      apiCards.length
-                        ? apiCards.map(item => h(QuickExecutor, {
-                            key: item.id,
-                            item: {...item, currentModel: selected.executor_kind === 'api' && selected.executor_id === item.id ? selected.model : ''},
-                            active: selected.executor_kind === 'api' && selected.executor_id === item.id,
-                            disabled: busy || archived || !!selectionBusy,
-                            busy: selectionBusy === `api:${item.id}:${selected.model || ''}`,
-                            onChoose: chooseExecutor,
-                          }))
-                        : h('div', {className: 'ma-card-empty'}, '尚未把 API 加入规则表'))),
-                  h('div', {className: 'ma-quick-group'},
-                    h('div', {className: 'ma-group-label'},
-                      h('span', null, 'Harness CLI'),
-                      h('small', null, '在 Worktree 中执行')),
-                    h('div', {className: 'ma-quick-list'},
-                      cliCards.length
-                        ? cliCards.map(item => h(QuickExecutor, {
-                            key: item.id,
-                            item: {...item, currentModel: selected.executor_kind === 'cli' && selected.executor_id === item.id ? selected.model : '', currentEffort: selected.executor_kind === 'cli' && selected.executor_id === item.id ? detail?.reasoning_effort || '' : ''},
-                            active: selected.executor_kind === 'cli' && selected.executor_id === item.id,
-                            disabled: busy || archived || !!selectionBusy,
-                            busy: selectionBusy === `cli:${item.id}:${item.selected_model || ''}`,
-                            onChoose: chooseExecutor,
-                          }))
-                        : h('div', {className: 'ma-card-empty'}, '尚未把 CLI 加入规则表'))))),
-
-              h('section', {className: 'ma-conversation-entry'},
-                h('div', null,
-                  h('span', {className: 'ma-panel-index'}, '03'),
-                  h('h3', null, '主 Agent 会话'),
-                  h('p', null, '左侧会话列表不变，右侧会切换成完整的大对话界面，可查看执行过程并继续发送消息。')),
-                h(Button, {
-                  type: 'button',
-                  variant: 'filled',
-                  disabled: !selected.executor_kind || archived,
-                  onClick: () => changeView('conversation'),
-                }, '进入主 Agent 会话')),
-
+              h('section', {className: 'ma-runtime-strip', 'aria-label': '外部 CLI 会话状态'},
+                h('div', {className: 'ma-runtime-cell wide'},
+                  h('span', null, '执行方式'),
+                  h('strong', null, harnessLabel(selected))),
+                h('div', {className: 'ma-runtime-cell'},
+                  h('span', null, '运行模式'),
+                  h('strong', null, selected.executor_kind ? modeLabel(selected) : '待选择执行器')),
+                h('div', {className: 'ma-runtime-cell'},
+                  h('span', null, '本次运行'),
+                  h('strong', {className: `ma-run-state ${runStatusOf(selected).tone}`},
+                    runStatusOf(selected).label)),
+                h('div', {className: 'ma-runtime-cell wide'},
+                  h('span', null, '外部会话 ID'),
+                  selected.external_session_id
+                    ? h('code', {title: selected.external_session_id}, selected.external_session_id)
+                    : h('em', null, '下一条消息将创建或确认外部会话'))),
+                h('div', {className:'ma-info-actions'},
+                  h('span', null, '需求 ',selected.requirement_id.slice(0,8),' · 基准 ',selected.base_commit.slice(0,8)),
+                  h(Button, {type:'button',size:'sm',onClick:()=>toggleRebind()}, rebindOpen?'收起换绑':'换绑 Worktree'),
+                  h(Button, {type:'button',size:'sm',variant:'outline',disabled:deleteBusy,onClick:()=>deleteSession(false)}, '删除会话'))),
+              view === 'setup' && h(SessionSetup, {
+                key:selected.id, agent:selected,executors,disabled:busy || archived,saving:selectionBusy,
+                onChoose:chooseExecutor,onBack:()=>changeView('conversation'),
+                onRules:onOpenAgentRules && (()=>onOpenAgentRules(selected.id)),
+              }),
               deliveryId === selected.id && h(DeliveryPanel, {
                 agent: selected, close: () => setDeliveryId(''),
                 prepare: prompt => {
@@ -1434,22 +1362,15 @@ export function createMainAgents(React, glass, Choice) {
                   changeView('conversation')
                 },
               }),
-              h('section', {className: 'ma-panel ma-chat-panel'},
+              view === 'conversation' && h('section', {className: 'ma-panel ma-chat-panel'},
                 h('div', {className: 'ma-panel-head'},
-                  h('div', null,
-                    h('span', {className: 'ma-panel-index'}, '03'),
-                    h('h3', null, '主 Agent 会话'),
-                    view === 'conversation' && selected.executor_kind && h('span', {className: 'ma-runtime-hint'},
-                      modeLabel(selected), ' · ', runStatusOf(selected).label),
-                    h('p', null, '发送后开始执行，点开记录可查看原始输出。')),
+                  h('strong', {className:'ma-chat-mode'}, modeLabel(selected)),
                   h('div', {className: 'ma-chat-panel-tools'},
                     tasks.length > 0 && h(Button, {type: 'button', size: 'sm', onClick: expandTasks},
                       '子任务 ', activeTasks.length ? activeTasks.length + ' 执行中' : tasks.length),
                     !archived && selected.workspace_exists && h(Button, {
                       type: 'button', size: 'sm', disabled: busy, onClick: () => setDeliveryId(selected.id),
-                    }, '交付与集成'),
-                    view === 'conversation'
-                      && h(Button, {type: 'button', size: 'sm', onClick: () => changeView('setup')}, '执行器配置'))),
+                    }, '交付与集成'))),
                 acceptedNotice && h('div', {className: 'ma-accept-notice'},
                   h('span', null, '验收已通过，需求已转入待合并并绑定 PR 信息'),
                   h('div', {className: 'ma-accept-notice-actions'},
@@ -1462,10 +1383,8 @@ export function createMainAgents(React, glass, Choice) {
                   !messages.length && h('div', {className: 'ma-ready-card'},
                     h('span', {className: 'ma-ready-icon'}, '✓'),
                     h('div', null,
-                      h('strong', null, selected.executor_kind ? '主 Agent 已准备好，等待你发送' : '请先选择这个主 Agent 的执行方式'),
-                      h('p', null, selected.executor_kind
-                        ? `当前使用 ${executorSummary(selected)}。发送后主 Agent 会在执行中判断是否拆分任务，按子任务类型派发给子 Agent，并跟踪进度、整合结果。`
-                        : '可以从上面的模型 API 或 CLI Harness 中选择，不会自动启动任务。'))),
+                      h('strong', null, archived ? '没有历史消息' : '准备就绪'),
+                      !archived && h('p', null, '已载入需求与工作区。输入第一条消息开始任务。'))),
                   groupLogMessages(messages).map(message => {
                     if (message.report) return h(IntegrationReport, {key: message.id, report: message.report})
                     if (message.entries) return h(ActivityLog, {key: message.id, title: message.logTitle, entries: message.entries})
@@ -1548,7 +1467,7 @@ export function createMainAgents(React, glass, Choice) {
                         ? '请先选择 API 模型或 CLI Harness…'
                         : busy
                           ? '主 Agent 正在执行上一条消息…'
-                          : '描述你的目标或问题，主 Agent 会自行判断如何推进并按需派发子 Agent…',
+                          : '输入任务、问题或验收要求…',
                     'aria-label': '给主 Agent 发送消息',
                   }),
                   h('div', {className: 'ma-composer-foot'},
@@ -1585,6 +1504,6 @@ export function createMainAgents(React, glass, Choice) {
           h('label', null, 'PR 功能描述（将注入冲突合并 Agent 上下文）', h('textarea', {value:acceptForm.pr_body, onChange:e => setAcceptForm({...acceptForm, pr_body:e.target.value})})),
           h('div', {className:'ma-accept-row'},
             h('label', null, '源分支', h(Input, {value:acceptForm.pr_head, onValueChange: value => setAcceptForm({...acceptForm, pr_head:value})})),
-            h('label', null, '目标主分支', h(Input, {value:acceptForm.pr_base, onValueChange: value => setAcceptForm({...acceptForm, pr_base:value})}))))))))
+            h('label', null, '目标主分支', h(Input, {value:acceptForm.pr_base, onValueChange: value => setAcceptForm({...acceptForm, pr_base:value})}))))))
   }
 }

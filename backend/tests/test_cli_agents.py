@@ -170,7 +170,9 @@ def test_build_cli_args_model_effort_routing_and_templates():
     assert build_cli_args(custom, "p", ".") == []
 
 
-def test_profile_persists_reasoning_effort_and_agent_metadata(tmp_path):
+def test_profile_persists_reasoning_effort_and_agent_metadata(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    (tmp_path / "config.toml").write_text('model = "local"', encoding="utf-8")
     path = os.path.join(tmp_path, "profiles.db")
     cli_agents.init_tables(path)
     conn = sqlite3.connect(path)
@@ -178,11 +180,12 @@ def test_profile_persists_reasoning_effort_and_agent_metadata(tmp_path):
     assert stored["reasoning_effort"] == "high"
     assert cli_agents.get_agent_profiles(conn)["codex"]["reasoning_effort"] == "high"
     codex = next(agent for agent in cli_agents.list_agents(conn) if agent["id"] == "codex")
-    assert codex["models"] and codex["reasoning_efforts"] and codex["supports_reasoning_effort"]
+    assert codex["models"] == ["local"] and codex["reasoning_efforts"] and codex["supports_reasoning_effort"]
     conn.close()
 
 
 def test_discover_cli_models_reads_local_codex_cache(monkeypatch, tmp_path):
+    monkeypatch.delenv("CODEX_HOME", raising=False)
     home = tmp_path
     codex_dir = home / ".codex"
     codex_dir.mkdir()
@@ -197,6 +200,60 @@ def test_discover_cli_models_reads_local_codex_cache(monkeypatch, tmp_path):
     assert cli_agents.discover_cli_models("codex", ["old-model"]) == [
         "configured", "local-new", "local-old"
     ]
+
+
+def test_codex_catalog_uses_cli_home_and_refreshes_without_restart(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    (tmp_path / "config.toml").write_text(
+        'model = "chosen"\nmodel_catalog_json = "local.json"\n[profiles.review]\nmodel = "review"\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "models_cache.json").write_text(
+        json.dumps({"models": [{"slug": "chosen"}, {"slug": "cached"}]}), encoding="utf-8"
+    )
+    catalog = tmp_path / "local.json"
+    catalog.write_text(json.dumps({"models": [
+        {"slug": "router/model", "priority": 2}, {"id": "extra", "priority": 1},
+        {"slug": "internal", "visibility": "hide"}, {"id": "   "}, None,
+    ]}), encoding="utf-8-sig")
+    assert cli_agents.discover_cli_models("codex", ["stale"]) == [
+        "chosen", "extra", "router/model", "cached", "review"
+    ]
+    catalog.write_text("{", encoding="utf-8")
+    assert cli_agents.discover_cli_models("codex", ["stale"]) == ["chosen", "cached", "review"]
+
+
+def test_claude_local_models_and_damaged_hooks(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    for key in cli_agents._CLAUDE_MODELS:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("ANTHROPIC_MODEL", "environment")
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({
+        "model": "configured", "availableModels": ["configured", "custom-route"],
+        "env": {"ANTHROPIC_DEFAULT_HAIKU_MODEL": "small", "ANTHROPIC_AUTH_TOKEN": "private"},
+    }), encoding="utf-8")
+    assert cli_agents.discover_cli_models("claude", ["stale"]) == [
+        "environment", "configured", "small", "custom-route"
+    ]
+    path.write_text('{"env":{"ANTHROPIC_MODEL":"route","TOKEN":"private"},"hooks":{,}', encoding="utf-8")
+    assert cli_agents.discover_cli_models("claude") == ["environment", "route"]
+
+
+def test_local_provider_models_and_fallback(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli_agents.Path, "home", lambda: tmp_path)
+    (tmp_path / ".qwen").mkdir()
+    (tmp_path / ".qwen" / "settings.json").write_text(json.dumps({
+        "model": {"name": "default"}, "modelProviders": {"openai": [{"id": "extra"}]}
+    }), encoding="utf-8")
+    assert cli_agents.discover_cli_models("qwen", ["fallback"]) == ["default", "extra"]
+    assert cli_agents.discover_cli_models("gemini", ["fallback"]) == ["fallback"]
+    assert not next(a["models"] for a in cli_agents.list_agents() if a["id"] == "gemini")
+    monkeypatch.setenv("OPENCODE_CONFIG", str(tmp_path / "opencode.json"))
+    (tmp_path / "opencode.json").write_text(json.dumps({
+        "provider": {"vendor": {"models": {"custom": {}, "other": {}}}}
+    }), encoding="utf-8")
+    assert cli_agents.discover_cli_models("opencode") == ["vendor/custom", "vendor/other"]
 
 
 def test_build_cli_env_overrides_and_execute_passes_env(monkeypatch, tmp_path):

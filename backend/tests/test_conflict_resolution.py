@@ -368,3 +368,26 @@ def test_conflict_run_rejects_changed_branch_and_local_edits(tmp_path):
     _git(worktree, "switch", "-c", "different")
     _git(worktree, "commit", "-am", "local changes")
     assert client.post(url, json={}).status_code == 409
+
+def test_conflict_models_follow_harness_catalog_and_preserve_saved_ids(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    (tmp_path / "config.toml").write_text('model_catalog_json = "routes.json"', encoding="utf-8")
+    catalog = tmp_path / "routes.json"
+    catalog.write_text(json.dumps({"models": [{"slug": "local/one"}]}), encoding="utf-8")
+    client = _client(tmp_path)
+    root = "/api/workbench"
+    assert client.put(root + "/conflict-agents/config", json={"cli_id": "codex", "model": "saved"}).is_success
+    assert client.post(root + "/main-agent-rules/cli-presets", json={
+        "base_executor_id": "codex", "display_name": "Local preset", "model": "preset",
+    }).is_success
+
+    def codex_models():
+        response = client.get(root + "/conflict-agents/config")
+        assert response.is_success, response.text
+        return next(row["models"] for row in response.json()["clis"] if row["id"] == "codex")
+
+    assert codex_models() == ["local/one", "preset", "saved"]
+    catalog.write_text(json.dumps({"models": [{"slug": "local/two"}]}), encoding="utf-8")
+    candidates = client.get(root + "/main-agent-rules").json()["candidates"]["cli"]
+    assert next(row for row in candidates if row["id"] == "codex")["models"] == ["local/two", "preset"]
+    assert codex_models() == ["local/two", "preset", "saved"]
