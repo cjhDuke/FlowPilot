@@ -611,6 +611,8 @@ export function createMainAgents(React, glass, Choice) {
     const [syncing, setSyncing] = useState(false)
     const conversation = useRef(null)
     const follow = useRef(true)
+    const [cleanup, setCleanup] = useState(null)
+    const [cleaning, setCleaning] = useState(false)
     const [rebindOpen, setRebindOpen] = useState(false)
     const [rebindLoading, setRebindLoading] = useState(false)
     const [rebindData, setRebindData] = useState(null)
@@ -692,6 +694,7 @@ export function createMainAgents(React, glass, Choice) {
       follow.current = true
       setDetail(null)
       setNotice('')
+      setCleanup(null)
       setRebindOpen(false)
       setRebindPath('')
       setRebindData(null)
@@ -768,6 +771,22 @@ export function createMainAgents(React, glass, Choice) {
       }
     }
 
+    async function releaseWorkspace() {
+      setCleaning(true)
+      setError('')
+      try {
+        await request('/main-agents/' + cleanup.id + '/workspace', {
+          method: 'DELETE', body: JSON.stringify({worktree_path: cleanup.worktree_path, branch: cleanup.branch}),
+        })
+        setCleanup(null)
+        await loadDetail(cleanup.id, true)
+      } catch (problem) {
+        setError(problem.message)
+      } finally {
+        setCleaning(false)
+      }
+    }
+
     async function deleteSession(resetRequirement = false) {
       if (!selectedId || deleteBusy) return
       const promptText = resetRequirement
@@ -812,7 +831,7 @@ export function createMainAgents(React, glass, Choice) {
     async function sendMessage(event) {
       event.preventDefault()
       const content = draft.trim()
-      if (!content || !selectedId || sending || selected?.archived) return
+      if (!content || !selectedId || sending || selected?.archived || selected?.workspace_released) return
       follow.current = true
       setSending(true)
       setError('')
@@ -1055,7 +1074,19 @@ export function createMainAgents(React, glass, Choice) {
                   h('div', {className: 'ma-head-actions'},
                     h(Button, {type: 'button', size: 'sm', onClick: () => toggleRebind()}, rebindOpen ? '收起换绑' : '换绑 Worktree'),
                     h(Button, {type: 'button', size: 'sm', variant: 'outline', disabled: deleteBusy, onClick: () => deleteSession(false)}, '删除会话')))),
-              selected.workspace_exists === false && h('div', {className: 'ma-workspace-missing', role: 'alert'},
+              selected.can_cleanup && h('section', {className: 'ma-panel ma-release'},
+                h('div', null, h('strong', null, '需求已完成'),
+                  h('p', null, '清理本地工作树，保留 Git 分支、提交和会话记录。')),
+                cleanup?.id === selected.id
+                  ? h('div', null,
+                      h('p', null, '将移除 ', cleanup.branch, ' 对应的整个工作目录，无法撤销。'),
+                      h('code', {style: {overflowWrap: 'anywhere'}}, cleanup.worktree_path),
+                      h('div', {className: 'ma-head-actions'},
+                        h(Button, {size: 'sm', disabled: cleaning, onClick: () => setCleanup(null)}, '取消'),
+                        h(Button, {size: 'sm', disabled: busy || cleaning, onClick: releaseWorkspace}, cleaning ? '清理中…' : '确认移除工作树')))
+                  : h(Button, {size: 'sm', variant: 'outline', disabled: busy, onClick: () => setCleanup(selected)}, '清理工作树')),
+              selected.workspace_released && h('div', {className: 'ma-notice success'}, '工作树已清理，分支与会话记录已保留。'),
+              !selected.workspace_released && selected.workspace_exists === false && h('div', {className: 'ma-workspace-missing', role: 'alert'},
                 h('div', null,
                   h('strong', null, '当前绑定的 Worktree 目录已不存在，发送消息将会报错。')),
                 h('div', {className: 'ma-missing-actions'},
@@ -1296,7 +1327,7 @@ export function createMainAgents(React, glass, Choice) {
                     value: draft,
                     rows: 2,
                     maxLength: 12000,
-                    disabled: busy || archived || !selected.executor_kind,
+                    disabled: busy || archived || selected.workspace_released || !selected.executor_kind,
                     onChange: event => setDraft(event.target.value),
                     onKeyDown: event => {
                       if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
@@ -1324,7 +1355,7 @@ export function createMainAgents(React, glass, Choice) {
                       h(Button, {
                         type: 'submit',
                         variant: 'filled',
-                        disabled: busy || archived || !selected.executor_kind || !draft.trim() || sending,
+                        disabled: busy || archived || selected.workspace_released || !selected.executor_kind || !draft.trim() || sending,
                       }, sending ? '发送中…' : busy ? '执行中…' : '发送给主 Agent'))))))))
   }
 }
