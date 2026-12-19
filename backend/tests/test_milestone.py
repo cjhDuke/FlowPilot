@@ -163,7 +163,10 @@ def test_delete_file(service):
     first = upload(client, path, "需求样例.txt")
     second = upload(client, path, "课程资料.pdf")
     assert len(client.get(path + "/files").json()) == 2
-    assert client.delete(path + "/files/" + first).status_code == 204
+    result = client.delete(path + "/files/" + first)
+    assert result.status_code == 200
+    assert result.json()["deleted"] is True
+    assert result.json()["referenced_nodes"] == []
     remaining = client.get(path + "/files").json()
     assert [item["id"] for item in remaining] == [second]
     # 删除不存在的或不属于本项目的文件文件返回 404
@@ -171,3 +174,23 @@ def test_delete_file(service):
     other = client.post("/api/projects", json={"name": "另一个"}).json()["id"]
     third = upload(client, f"/api/projects/{other}", "需求样例.txt")
     assert client.delete(path + "/files/" + third).status_code == 404
+
+
+def test_delete_referenced_file_reports_and_reupload_relocates(service):
+    client, path, _ = service
+    asset = upload(client, path, "需求样例.txt")
+    # 保存一个 read 节点指向该文件的工作流
+    flow = fixture_flow()
+    flow["nodes"][0]["params"]["file_id"] = asset
+    assert client.put(path + "/workflow", json=flow).status_code == 200
+    # 删除被读取节点引用的文件，应报告被引用的节点
+    result = client.delete(path + "/files/" + asset)
+    assert result.status_code == 200
+    assert result.json()["referenced_nodes"] == ["read1"]
+    # 重新上传同名文件，应自动把悬空的 read 节点改绑到新文件
+    reuploaded = client.post(path + "/files", params={"name": "需求样例.txt"},
+                             content=(SAMPLES / "需求样例.txt").read_bytes())
+    assert reuploaded.status_code == 201
+    assert reuploaded.json()["relocated_nodes"] == ["read1"]
+    updated = client.get(path + "/workflow").json()
+    assert updated["nodes"][0]["params"]["file_id"] == reuploaded.json()["id"]

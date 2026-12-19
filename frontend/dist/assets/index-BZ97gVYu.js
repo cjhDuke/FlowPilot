@@ -863,13 +863,13 @@ In order to be iterable, non-array objects must have a [Symbol.iterator]() metho
    const problem=documentError(file);
    if(problem)throw Error(problem);
    const asset=await eS(c,file);
-   p(list=>[...list,asset]);
+   p(list=>[...list,{id:asset.id,name:asset.name}]);
    if(Pe?.data.tool==="read"&&(bind||!Pe.data.params.file_id))Rt("file_id",asset.id);
    if(j&&j.status!=="draft")H(null);
-   W("已上传："+file.name)
+   W(asset.relocated_nodes&&asset.relocated_nodes.length?("已上传："+file.name+"，已自动关联到读取节点"):"已上传："+file.name)
  })
 }
-function removeFile(fileId){if(Z||r)return;qe(async()=>{await Qe(c+"/files/"+fileId,"DELETE");p(list=>list.filter(f=>f.id!==fileId));W("已删除文件")})}
+function removeFile(fileId){if(Z||r)return;qe(async()=>{const res=await Qe(c+"/files/"+fileId,"DELETE");p(list=>list.filter(f=>f.id!==fileId));W(res&&res.referenced_nodes&&res.referenced_nodes.length?"已删除文件；该文档正被流程读取，请重新上传，上传后会自动恢复关联":"已删除文件")})}
 _.useEffect(()=>{
  if(!j||j.status==="draft")return;
  const timer=setTimeout(()=>H(null),8000);

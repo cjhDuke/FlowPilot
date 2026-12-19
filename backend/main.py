@@ -689,10 +689,27 @@ def create_app(database, *, start_auto_sync=False):
                 raise HTTPException(413, "文件不能超过 20 MiB")
             content.extend(chunk)
         asset = uuid4().hex
+        relocated = []
         with connect() as conn:
-            lookup(conn, "project", key)
+            row = lookup(conn, "project", key)
             conn.execute("INSERT INTO asset VALUES(?,?,?,?)", (asset, key, Path(name).name, content))
-        return {"id": asset, "name": Path(name).name}
+            # 交接：上传后，把工作流里指向已不存在文件的 read 节点，自动改绑到本次上传的文件。
+            try:
+                flow = json.loads(row["flow"]) if row["flow"] else {}
+            except (json.JSONDecodeError, TypeError):
+                flow = {}
+            existing = {r[0] for r in conn.execute("SELECT id FROM asset WHERE project=?", (key,))}
+            changed = False
+            for node in flow.get("nodes", []):
+                params = node.get("params") or {}
+                fid = params.get("file_id")
+                if node.get("tool") == "read" and fid and fid not in existing:
+                    params["file_id"] = asset
+                    relocated.append(node["id"])
+                    changed = True
+            if changed:
+                conn.execute("UPDATE project SET flow=? WHERE id=?", (json.dumps(flow, ensure_ascii=False), key))
+        return {"id": asset, "name": Path(name).name, "relocated_nodes": relocated}
 
     @app.get("/api/projects/{key}/files")
     def files(key: str):
@@ -700,14 +717,20 @@ def create_app(database, *, start_auto_sync=False):
             lookup(conn, "project", key)
             return list(map(dict, conn.execute("SELECT id,name FROM asset WHERE project=? ORDER BY rowid", (key,))))
 
-    @app.delete("/api/projects/{key}/files/{file_id}", status_code=204)
+    @app.delete("/api/projects/{key}/files/{file_id}")
     def delete_file(key: str, file_id: str):
         with connect() as conn:
-            lookup(conn, "project", key)
+            row = lookup(conn, "project", key)
             cursor = conn.execute("DELETE FROM asset WHERE id=? AND project=?", (file_id, key))
             if cursor.rowcount == 0:
                 raise HTTPException(404, "文件不存在，请刷新页面后再试。")
-        return Response(status_code=204)
+            try:
+                flow = json.loads(row["flow"]) if row["flow"] else {}
+            except (json.JSONDecodeError, TypeError):
+                flow = {}
+            referenced = [node["id"] for node in flow.get("nodes", [])
+                          if node.get("tool") == "read" and ((node.get("params") or {}).get("file_id")) == file_id]
+        return {"deleted": True, "referenced_nodes": referenced}
 
     @app.post("/api/chat")
     def chat(body: ChatRequest, request: Request):
