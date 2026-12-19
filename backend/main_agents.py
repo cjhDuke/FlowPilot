@@ -574,6 +574,7 @@ class MessageCreate(BaseModel):
 
 
 class TaskRouteConditions(BaseModel):
+    adaptive: bool = False
     model_config = ConfigDict(extra="forbid")
 
     worktree_access: bool = False
@@ -1313,6 +1314,7 @@ def _task_route_map(conn) -> dict[str, dict]:
                 "worktree_access": bool(conditions.get("worktree_access", False)),
                 "source_differs": bool(conditions.get("source_differs", False)),
                 "min_aesthetic": conditions.get("min_aesthetic"),
+                "adaptive": bool(conditions.get("adaptive")),
             },
             "scope_hint": spec["scope_hint"],
             "expected_output": row.get("expected_output") or spec["expected_output"],
@@ -1321,11 +1323,46 @@ def _task_route_map(conn) -> dict[str, dict]:
     return result
 
 
+def _performance(conn):
+    rows = conn.execute("""
+        SELECT task_type, executor_kind, executor_id, model, sum(status='done'), count(*)
+        FROM (SELECT task_type, executor_kind, executor_id, model, status, row_number() OVER (
+            PARTITION BY task_type,executor_kind,executor_id,model ORDER BY rowid DESC
+        ) AS recent FROM wb_main_agent_task WHERE status IN ('done','failed','timeout'))
+        WHERE recent <= 20 GROUP BY task_type,executor_kind,executor_id,model
+    """)
+    return {tuple(row[:4]): (row[4], row[5]) for row in rows}
+
+
+def _capability(item, ref, task_type, history):
+    model = (ref or {}).get("model") or item.get("selected_model") or ""
+    wins, total = history.get((task_type, item["kind"], item["id"], model), (0, 0))
+    intelligence = item.get("intelligence") or 5.5
+    economy = 11 - (item.get("cost") or 5.5)
+    if task_type == "frontend_visual":
+        ability = .55 * (item.get("aesthetic") or 5.5) + .35 * intelligence + .1 * economy
+    elif task_type in ("testing_acceptance", "code_research"):
+        ability = .65 * intelligence + .35 * economy
+    else:
+        ability = .9 * intelligence + .1 * economy
+    # Two successes and two failures as a neutral prior for new models.
+    score = round(6 * ability + 40 * (wins + 2) / (total + 4), 1)
+    return {"name": item["name"], "model": model, "score": score, "wins": wins, "total": total,
+            "available": item.get("available", False)}
+
+
 def _task_routes(conn, catalog: dict | None = None) -> list[dict]:
     catalog = executor_catalog(conn, added_only=True) if catalog is None else catalog
     result = []
+    history = _performance(conn)
     for route in _task_route_map(conn).values():
+        refs = [ref for ref in [route["preferred"], *route["fallbacks"]] if ref]
+        candidates = [(_find_executor(catalog, r["kind"], r["executor_id"]), r) for r in refs]
+        if not refs:
+            candidates = [(item, None) for kind in ("api", "cli") for item in catalog.get(kind, [])]
+        ratings = [_capability(item, ref, route["task_type"], history) for item, ref in candidates if item and item.get("added")]
         result.append({
+            "ratings": sorted(ratings, key=lambda r: -r["score"]),
             **route,
             "preferred_detail": _route_executor_brief(catalog, route.get("preferred")),
             "fallback_details": [
@@ -1425,6 +1462,7 @@ def _resolve_task_route(
     override: dict | None = None,
     current_executor: dict | None = None,
     global_modules: list[dict] | None = None,
+    history: dict | None = None,
 ) -> dict:
     route = routes.get(task_type)
     if not route:
@@ -1515,6 +1553,22 @@ def _resolve_task_route(
             selected_ref = override_ref
             decision_source = "explicit"
             reason = f"用户本次明确指定，且可用并满足路由硬条件；{evidence(selected)}。"
+    refs = [r for r in [effective_route.get("preferred"), *(effective_route.get("fallbacks") or [])] if r]
+    if not selected and (not refs or effective_route["hard_conditions"].get("adaptive")):
+        pool = refs or [
+            {"kind": item["kind"], "executor_id": item["id"]}
+            for group in ("api", "cli") for item in catalog.get(group, [])
+        ]
+        ranked = []
+        for ref in pool:
+            item = evaluate(ref, "评分候选")
+            if item:
+                ranked.append((_capability(item, ref, task_type, history or {}), item, ref))
+        if ranked:
+            rating, selected, selected_ref = max(ranked, key=lambda entry: entry[0]["score"])
+            decision_source = "score"
+            reason = (f"能力评分 {rating['score']} 分，同类任务近期成功 {rating['wins']}/{rating['total']} 次"
+                      f"（无记录按中性值），同分按路由顺序；{evidence(selected)}。")
     if not selected:
         selected = evaluate(effective_route.get("preferred"), "首选执行器")
         if selected:
@@ -1532,37 +1586,11 @@ def _resolve_task_route(
                     f"{evidence(selected)}。"
                 )
                 break
-    if (
-        not selected
-        and not effective_route.get("preferred")
-        and not effective_route.get("fallbacks")
-    ):
-        candidates = [
-            item
-            for group in ("api", "cli")
-            for item in catalog.get(group, [])
-            if not _route_executor_failures(
-                item, effective_route, current_source=current_source,
-            )
-        ]
-        candidates.sort(key=lambda item: (
-            item.get("cost") if isinstance(item.get("cost"), int) else 6,
-            -(item.get("intelligence") if isinstance(item.get("intelligence"), int) else 0),
-            item["name"].casefold(),
-        ))
-        if candidates:
-            selected = candidates[0]
-            decision_source = "score"
-            reason = (
-                "路由尚未配置首选和备选，按成本与智力评分从未显式路由的执行器中排序；"
-                f"{evidence(selected)}；成本 {selected.get('cost') or '未评分'}，"
-                f"智力 {selected.get('intelligence') or '未评分'}。"
-            )
     if not selected:
         reason = "没有符合路由硬条件且可用的执行器；不要擅自改选其他执行器。"
 
     fallback_details = []
-    used = {(selected or {}).get("kind"), (selected or {}).get("id")}
+    used = {((selected or {}).get("kind"), (selected or {}).get("id"))}
     route_order = []
     if effective_route.get("preferred"):
         route_order.append(effective_route["preferred"])
@@ -2027,6 +2055,7 @@ def _route_context_lines(routes: list[dict], *, compact: bool = False) -> list[s
             "来源不同于当前实现者" if conditions.get("source_differs") else "",
         ]
         condition_summary = "、".join(item for item in condition_text if item) or "无"
+        strategy = "动态评分" if conditions.get("adaptive") or not (preferred or fallback_names) else "固定顺序"
         preferred_name = preferred.get("name") or "未配置"
         if preferred and not preferred.get("available", True):
             preferred_name += "（当前不可用）"
@@ -2034,7 +2063,7 @@ def _route_context_lines(routes: list[dict], *, compact: bool = False) -> list[s
             lines.append(
                 f"- {route['task_type']}（{route['title']}，"
                 f"{_route_permission_label(route['permission'])}）："
-                f"首选 {preferred_name}；"
+                f"策略 {strategy}；首选 {preferred_name}；"
                 f"备选 {' → '.join(fallback_names) or '无'}；"
                 f"硬条件 {condition_summary}；"
                 f"预期产物 {route['expected_output']}。"
@@ -2042,7 +2071,7 @@ def _route_context_lines(routes: list[dict], *, compact: bool = False) -> list[s
             continue
         lines.append(
             f"- 子任务类型 {route['task_type']}（{route['title']}）：{_route_permission_label(route['permission'])}；"
-            f"首选 {preferred_name}；"
+            f"策略 {strategy}；首选 {preferred_name}；"
             f"备选 {' → '.join(fallback_names) or '无'}；"
             f"硬条件 {condition_summary}；"
             f"预期产物 {route['expected_output']}。"
@@ -2535,6 +2564,7 @@ def _create_subtask(conn, agent: dict, turn_message_id: str, args: dict) -> dict
         task_type,
         current_executor=agent,
         global_modules=_delegation_settings(conn)["modules"],
+        history=_performance(conn),
     )
     selected = route.get("selected")
     if not selected:

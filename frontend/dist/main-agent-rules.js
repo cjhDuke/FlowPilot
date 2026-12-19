@@ -441,7 +441,7 @@ export function createMainAgentRules(React, glass, Choice) {
             placeholder: '例如：方案与任务拆分',
           })),
         h('div', {className: 'mar-editor-actions'},
-          h('span', null, '严格按 用户指定 → 首选 → 备选 选择；整条路由未配置时才按成本与智力评分兜底。'),
+          h('span', null, '用户指定优先，默认按首选和备选顺序。未指定候选时自动评分。'),
           h('div', null,
             h(Button, {type: 'button', size: 'sm', onClick: onCancel}, '取消'),
             h(Button, {type: 'submit', size: 'sm', variant: 'filled'}, '保存任务路由')))))
@@ -464,7 +464,7 @@ export function createMainAgentRules(React, glass, Choice) {
       h('div', {className: 'mar-section-head'},
         h('div', null,
           h('h2', null, '子任务路由表'),
-          h('p', null, '主 Agent 派发子任务时，按六类子任务的权限、项目文件夹访问、来源和审美硬条件筛选，再按首选到备选顺序确定子 Agent。')),
+          h('p', null, '主 Agent 派发子任务时，按六类子任务的权限、项目文件夹访问、来源和审美硬条件筛选，再按配置顺序或动态能力分选择子 Agent。')),
         h('span', null, `${routes.length} 类任务`)),
       h('div', {className: 'mar-route-list'},
         ...routes.map(route => h(TaskRouteRow, {
@@ -516,6 +516,17 @@ export function createMainAgentRules(React, glass, Choice) {
         h('div', {className: 'mar-route-action'},
           h(Button, {type: 'button', size: 'sm', onClick: () => onEdit(route)}, '编辑路由'))),
       h('div', {className: 'mar-route-row-foot'},
+        h('details', {className: 'mar-rating'},
+          h('summary', null,
+            route.hard_conditions?.adaptive || (!preferred && !fallbackItems.length) ? '动态评分' : '固定顺序',
+            ' · 查看能力分'),
+          h('p', null, '任务能力占 60%，同类任务最近 20 次的完成率占 40%，新模型从中性值起算。派发时先过滤权限、可用性和硬条件。'),
+          !route.ratings?.length && h('p', null, '请先在执行器能力页添加候选。'),
+          ...(route.ratings || []).map((item, i) => h('div', {key: i},
+            h('strong', null, item.score + ' 分'),
+            h('span', null, [item.name, item.model, !item.available && '暂不可用'].filter(Boolean).join(' · ')),
+            h('span', null, item.total ? '完成 ' + item.wins + '/' + item.total : '暂无记录')))),
+
         h('span', null, '允许范围 · ', h('strong', null, route.scope_hint || '按任务说明')),
         h('span', null, '预期产物 · ', h('strong', null, route.expected_output))))
   }
@@ -654,6 +665,11 @@ export function createMainAgentRules(React, glass, Choice) {
                   h('h3', null, '硬条件'),
                   h('p', null, '任何一项不满足，该执行器都不会被选中，也不会被悄悄替换。'))),
               h('div', {className: 'mar-condition-list'},
+                h('label', {className: `mar-condition-card${draft.adaptive ? ' on' : ''}`},
+                  h('input', {type: 'checkbox', checked: !!draft.adaptive,
+                    onChange: event => changed('adaptive')(event.target.checked)}),
+                  h('i', null), h('span', null, h('strong', null, '动态能力评分'),
+                    h('small', null, '在首选和备选中按任务类型和近期表现择优，同分按原顺序。'))),
                 h('label', {className: `mar-condition-card${draft.worktree_access ? ' on' : ''}`},
                   h('input', {
                     type: 'checkbox',
@@ -707,7 +723,7 @@ export function createMainAgentRules(React, glass, Choice) {
 
             h('div', {className: 'mar-drawer-rule-note'},
               h('strong', null, '选择顺序'),
-              h('span', null, '用户指定 → 首选 → 备选；只有整条路由完全未配置时，才按成本与智力评分兜底。'))),
+              h('span', null, '用户指定优先，默认按首选和备选顺序。未指定候选时自动评分。'))),
 
           h('footer', {className: 'mar-route-drawer-foot'},
             h('span', null, '修改会在下一次发送主 Agent 消息时生效。'),
@@ -1162,6 +1178,7 @@ export function createMainAgentRules(React, glass, Choice) {
         })),
         worktree_access: !!route.hard_conditions?.worktree_access,
         source_differs: !!route.hard_conditions?.source_differs,
+        adaptive: !!route.hard_conditions?.adaptive,
         min_aesthetic: route.hard_conditions?.min_aesthetic ?? null,
         expected_output: route.expected_output || '',
       })
@@ -1210,14 +1227,15 @@ export function createMainAgentRules(React, glass, Choice) {
             hard_conditions: {
               worktree_access: !!values.worktree_access,
               source_differs: !!values.source_differs,
+              adaptive: !!values.adaptive,
               min_aesthetic: values.min_aesthetic ?? null,
             },
             expected_output: values.expected_output || '',
           }),
         })
         setNotice(`${route.title} 的任务路由已保存。`)
-        setEditingRoute('')
         await load(true)
+        setEditingRoute('')
       } catch (problem) {
         setError(problem.message || String(problem))
       }

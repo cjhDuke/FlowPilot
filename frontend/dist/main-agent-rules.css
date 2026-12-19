@@ -1745,3 +1745,11 @@
 .mar-route-model-box .mar-model-chips{margin-top:0}
 @media(max-width:720px){.mar-cli-api-box,.mar-route-model-box{padding:9px}}
 @media(max-width:720px){.mar-preset-modal{width:100vw;max-height:100dvh;border-radius:0}.mar-preset-form{padding:14px}}
+
+.mar-route-row-foot:has(.mar-rating[open]) { flex-wrap: wrap; }
+.mar-rating { color: #355f9a; font-size: 11px; }
+.mar-rating summary { cursor: pointer; }
+.mar-rating[open] { flex-basis: 100%; }
+.mar-rating p { margin: 7px 0; line-height: 1.65; }
+.mar-rating > div { display: flex; flex-wrap: wrap; gap: 12px; padding: 6px 10px; background: #ffffffbe; border-radius: 9px; margin-top: 4px; }
+.mar-rating > div > span:last-child { margin-left: auto; }
