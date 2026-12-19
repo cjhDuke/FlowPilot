@@ -41,7 +41,7 @@ def test_pptx_slides_in_presentation_order_with_table_text():
 @pytest.mark.parametrize("name,data,message", [
     ("broken.docx", b"not zip", "损坏"),
     ("empty.docx", package({"word/document.xml": b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body/></w:document>'}), "未读取到文本"),
-    ("legacy.doc", b"binary", "转换"),
+    ("legacy.doc", b"binary", "另存为"),
     ("bad.xml.docx", package({"word/document.xml": b'<!DOCTYPE x [<!ENTITY y "z">]><x/>'}), "DTD"),
     ("utf16.docx", package({"word/document.xml": '<!DOCTYPE x><x/>'.encode("utf-16")}), "DTD"),
     ("utf8.md", b"\xff", "UTF-8"),
