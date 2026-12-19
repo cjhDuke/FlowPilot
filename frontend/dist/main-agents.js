@@ -1167,8 +1167,10 @@ export function createMainAgents(React, glass, Choice) {
                     onOpenAgentRules && h(Button, {
                       type: 'button',
                       size: 'sm',
-                      onClick: onOpenAgentRules,
+                      onClick: () => onOpenAgentRules(selected.id),
                     }, '查看调用规则'))),
+                !selected.executor_kind && h('p', {className: 'ma-context-branch'},
+                  apiCards.length || cliCards.length ? '下一步：选择下方的执行器，再进入会话。' : '下一步：打开「查看调用规则」→「手动添加执行器」，加入规则表后回来选择。'),
                 h('div', {className: 'ma-quick-groups'},
                   h('div', {className: 'ma-quick-group'},
                     h('div', {className: 'ma-group-label'},

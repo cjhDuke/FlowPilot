@@ -17,7 +17,7 @@ const cards = [
 test('sortCards orders by board status then position', () => {
   const sorted = sortCards(cards)
   assert.deepEqual(sorted.map(card => card.id), ['a', 'b', 'c'])
-  assert.deepEqual(COLUMNS.map(column => column.id), ['backlog', 'doing', 'review', 'ready', 'done'])
+  assert.deepEqual(COLUMNS.map(column => column.id), ['backlog', 'doing', 'ready', 'done'])
   assert.deepEqual(sorted.map(card => card.id), [...cards].sort((left, right) =>
     COLUMNS.findIndex(column => column.id === left.status)
     - COLUMNS.findIndex(column => column.id === right.status)

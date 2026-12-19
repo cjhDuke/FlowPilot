@@ -61,7 +61,36 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     h('path',{d:'M4 35V15Q4 4 15 4H37L30 12H16Q12 12 12 16V27ZM16 16H31L24 24H16Z'}))
   const compact=matchMedia('(max-width:740px)')
 
-  function Navigation({page,go,openSettings,proMode}) {
+  const deliverySteps = [
+    ['选择仓库', '需求看板', 5, '先打开「项目仓库」，选中本地 Git 仓库。小组协作时选择 GitHub Issues，确认登录账号后同步需求。', '看板顶部显示正确的项目名，列表中能找到目标需求。'],
+    ['领取需求', '需求看板', 5, '阅读待办卡的要求与依赖。点击「领取」，核对分支名和工作树根目录后确认。工作树是这条需求独立的开发目录。', '卡片进入「开发中」，显示对应分支和目录。若 main 落后，先到 Git 树同步本地主线再回来领取。'],
+    ['配置执行器', 'Agent 规则', 7, '在「执行器能力」中点「手动添加执行器」，将已配置的模型或 CLI 加入规则表。按任务选择只读或可修改权限。', '返回主 Agent，选中对应需求，选择主执行器。只读模式可以分析代码，不能修改文件。'],
+    ['开始协作', '主 Agent', 6, '进入会话，说明目标、允许修改的范围和验收条件。需要分工时，在「任务路由」检查子任务是否有可用执行器。', '发送后查看进度、子任务和最终回复。发现失败时展开详情，修正后再发送。'],
+    ['核对与验收', 'Git 树', 8, '在工作树管理中核对需求分支和路径，逐项查看差异。在对应目录运行项目测试，并按需求手工验证。', '记录测试结果和未解决问题。检查改动中没有密钥、本地数据库或其他需求的文件。'],
+    ['提交与交付', 'Git 树', 8, '确认工作树和分支后提交已验收的文件，推送需求分支。在「PR」里选择需求分支和目标主线，说明需求编号、改动和测试结果。', '打开 PR 核对文件清单，按团队流程移到「待合并」。合并后再同步看板确认「已完成」。'],
+  ]
+
+  function DeliveryGuide({start, close, jump}) {
+    const [index, select] = useState(start)
+    const [title, destination, target, instructions, check] = deliverySteps[index]
+    return h(Modal, {className:'fp-dialog fp-delivery', open:true, title:'从领取到交付',
+      onOpenChange: open => { if (!open) close() },
+      footer:h(React.Fragment,null,
+        btn('上一步',()=>select(index-1),{disabled:!index}),
+        index < deliverySteps.length-1 ? btn('下一步',()=>select(index+1)) : btn('关闭指南',close),
+        btn('前往'+destination,()=>jump(target),{variant:'filled'}))},
+      h('div',{className:'fp-delivery-layout'},
+        h('nav',{'aria-label':'交付步骤'},deliverySteps.map(([name],i)=>
+          h('button',{key:name,type:'button','aria-current':i===index?'step':undefined,onClick:()=>select(i)},
+            h('span',null,'0'+(i+1)),name))),
+        h('section',{'aria-live':'polite'},
+          h('small',null,'步骤 ',index+1,' / ',deliverySteps.length),
+          h('h3',null,title),
+          h('p',null,instructions),
+          h('div',{className:'fp-checkpoint'},h('strong',null,'如何确认'),h('p',null,check)))))
+  }
+
+  function Navigation({page,go,openSettings,proMode,openGuide}) {
     const [mobile,setMobile]=useState(compact.matches)
     useEffect(()=>{
       const resize=()=>setMobile(compact.matches)
@@ -98,7 +127,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
       h(SidebarContent,null,h(SidebarGroup,null,h(SidebarGroupContent,null,
         h(SidebarMenu,null,...activePages.map(item=>h(SidebarMenuItem,{key:item.value},
           h(SidebarMenuButton,{value:item.value},item.icon,h('span',null,item.label)))))))),
-      h(SidebarFooter,null,settingsBtn))
+      h(SidebarFooter,null,btn('使用指南',openGuide,{className:'fp-key',size:'md',icon:icon('list')}),settingsBtn))
   }
 
   return function Shell(props) {
@@ -123,11 +152,13 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     const [switchTo,requestSwitch]=useState(null)
     const [destination,show]=useState({})
     const [page,go] = useState(0)
+    const [guideStep,setGuideStep] = useState(null)
+    const openGuide = () => setGuideStep(({5:1,6:3,7:2,8:4})[page] ?? 0)
     const [mainAgentTarget,setMainAgentTarget] = useState('')
     const [mainAgentView,setMainAgentView] = useState('setup')
-    const openMainAgent = React.useCallback(id => {
+    const openMainAgent = React.useCallback((id,configured=true) => {
       setMainAgentTarget(String(id || ''))
-      setMainAgentView('conversation')
+      setMainAgentView(configured?'conversation':'setup')
       go(6)
     }, [])
     const [railFolded,setRailFolded] = useState(true)
@@ -314,18 +345,19 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     return h('div',{className:'fp-shell'+(desk?' is-desk':''),'data-theme':'light','data-page':page},
       h('canvas',{ref:sky,width:1440,height:900,className:'fp-sky','data-glisse-backdrop':'','aria-hidden':true}),
       h(SidebarProvider,{shortcut:false,breakpoint:0},
-        h(Navigation,{page,go,proMode,openSettings:()=>{setSettingsInitialTab('general');setSettingsOpen(true)}}),
+        h(Navigation,{page,go,proMode,openGuide,openSettings:()=>{setSettingsInitialTab('general');setSettingsOpen(true)}}),
         h(SidebarInset,{className:'fp-inset'},
           // 右上角轻量历史按钮 (仅在非desk非workbench页展示，或按需常驻)
           page===0 && h('div',{className:'fp-top-actions',style:{position:'absolute',top:'20px',right:'24px',zIndex:10}},
+            compact.matches && btn('使用指南',openGuide,{size:'sm'}),
             !chatting && btn(guide.memOpen?'收起记忆':'记忆',()=>{guide.setMemOpen(!guide.memOpen);if(!guide.memOpen)guide.loadMemories()},{size:'sm',variant:'outline'}),
             btn('历史',()=>go(3),{size:'sm',variant:'outline',icon:icon('clock'),title:'查看对话历史'})
           ),
           codeMounted && h('iframe',{src:'/workbench/?embedded=1',className:'fp-code-frame',title:'代码工作台',allowTransparency:'true',hidden:page!==4,style:{display:page===4?'block':'none'}}),
           page===5 && h('section',{className:'collab-page'},
-            h(Kanban,{models, onDispatch:onDispatchToWorkbench, onOpenMainAgent:openMainAgent})),
-          page===6 && h(MainAgents,{initialAgentId:mainAgentTarget,onOpenAgentRules:()=>go(7),view:mainAgentView,onViewChange:setMainAgentView}),
-          page===7 && h(MainAgentRules,{onOpenMainAgents:()=>openMainAgent()}),
+            h(Kanban,{models, onGuide:openGuide, onGit:()=>go(8), onDispatch:onDispatchToWorkbench, onOpenMainAgent:openMainAgent})),
+          page===6 && h(MainAgents,{initialAgentId:mainAgentTarget,onOpenAgentRules:id=>{setMainAgentTarget(id);go(7)},view:mainAgentView,onViewChange:setMainAgentView}),
+          page===7 && h(MainAgentRules,{onOpenMainAgents:()=>openMainAgent(mainAgentTarget,false)}),
           page===8 && h('section',{className:'collab-page'},h(GitTree,{models})),
           !desk && page!==4 && page!==5 && page!==6 && page!==7 && page!==8 && h('main',{key:page,className:'fp-home'+(chatting?' chat-screen':'')},
             page===0 && h(React.Fragment,null,
@@ -474,6 +506,11 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
           btn('返回编辑',()=>{requestSwitch(null);go(1)}),
           btn('放弃编辑并切换',()=>{open(switchTo.id,switchTo.results,true,switchTo.draft);requestSwitch(null)}))},
         h('p',null,'切换项目会丢失当前画布的修改。可以先返回保存，再从“我的项目”打开新任务。')),
+      guideStep!==null && h(DeliveryGuide,{start:guideStep,close:()=>setGuideStep(null),jump:target=>{
+        setGuideStep(null)
+        if(target===6 && page!==6)setMainAgentView('setup')
+        go(target)
+      }}),
       // 统一设置弹窗
       h(UnifiedSettings, {
         open: settingsOpen,
