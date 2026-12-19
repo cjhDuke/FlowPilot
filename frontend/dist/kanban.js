@@ -123,7 +123,7 @@ export function createKanban(React, glass, request, Choice) {
   const btn = (label, onClick, props = {}) => h(Button, {type: 'button', onClick, ...props}, label)
   const GitHubPR = createGitHubPR(React, glass, request, Choice)
 
-  function Card({card, onEdit, onMove, onClaim, onDispatch, onSession, onDragStart, onDragOver, onDrop, dragging, dropBefore, blockedBy = []}) {
+  function Card({card, onEdit, onMove, onClaim, onDispatch, onOpenConflictAgent, onSession, onDragStart, onDragOver, onDrop, dragging, dropBefore, blockedBy = []}) {
     const repoName = pathName(card.repo)
     return h('article', {
       className: 'kanban-card' + (dragging ? ' dragging' : '') + (dropBefore ? ' drop-before' : ''),
@@ -143,6 +143,7 @@ export function createKanban(React, glass, request, Choice) {
     h('div', {className: 'kanban-card-top'},
       h('span', {className: 'kanban-card-meta'},
         h('span', {className: `kanban-priority ${card.priority}`}, PRIORITY_LABELS[card.priority] || '中'),
+        (card.pr_number || card.pr_title || card.pr_url) && h('a', {className:'kanban-pr-badge', href:card.pr_url||undefined, target:card.pr_url?'_blank':undefined, rel:'noopener noreferrer', onClick:event=>event.stopPropagation()}, card.pr_number ? `PR #${card.pr_number}` : 'PR'),
         card.github_url && h('a', {
           className: 'kanban-github-link',
           href: card.github_url, target: '_blank', rel: 'noopener noreferrer',
@@ -168,6 +169,7 @@ export function createKanban(React, glass, request, Choice) {
         card.assignee ? card.assignee.slice(0, 1).toLocaleUpperCase() : '·',
         h('small', null, card.assignee || '未指派')),
       h('div', {className: 'kanban-card-actions'},
+        card.status === 'ready' && h('button',{type:'button',className:'kanban-claim-btn',title:'将此 PR 描述注入冲突合并 Agent 上下文并处理合并冲突',onClick:event=>{event.stopPropagation();onOpenConflictAgent?.(card)}},'PR'),
         card.status === 'backlog' && h('button', {type: 'button', className: 'kanban-claim-btn',
           disabled: blockedBy.length > 0,
           title: blockedBy.length
@@ -233,7 +235,7 @@ export function createKanban(React, glass, request, Choice) {
               h('i', {'aria-hidden': true}))))))
   }
 
-  return function Kanban({models, onDispatch, onOpenMainAgent, onGuide, onGit} = {}) {
+  return function Kanban({models, onDispatch, onOpenMainAgent, onOpenConflictAgent, onGuide, onGit} = {}) {
     const [cards, setCards] = useState(null)
     const [query, setQuery] = useState('')
     const [editing, setEditing] = useState(null)
@@ -822,7 +824,7 @@ export function createKanban(React, glass, request, Choice) {
         h('div', {className: 'kanban-cards'},
           grouped[column.id].map(card => h(Card, {key: card.id, card,
             blockedBy: pendingDependencies(card),
-            onEdit: openEdit, onMove: shift, onClaim: openClaim, onDispatch, onSession: onOpenMainAgent && openSession,
+            onEdit: openEdit, onMove: shift, onClaim: openClaim, onDispatch, onOpenConflictAgent, onSession: onOpenMainAgent && openSession,
             onDragStart, onDragOver: onCardDragOver,
             onDrop: (event, status, before) => onDrop(event, status, before),
             dragging: dragging === card.id,

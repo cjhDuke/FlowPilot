@@ -31,6 +31,7 @@ import maintenance
 import pty_manager
 import collab_hub
 import main_agents
+import conflict_agent
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS wb_repo(id TEXT PRIMARY KEY, root TEXT UNIQUE);
@@ -456,6 +457,7 @@ def register(app, connect, database, lease, adapter=codex_adapter):
     peer_review.register(router, connect, database, wb_scheduler, token)
     parallel.register(router, connect, database, wb_scheduler, token)
     workflow_templates.register(router, connect, database, wb_scheduler, token)
+    conflict_agent.register(router, connect, database, wb_scheduler)
     maintenance.register(router, connect, database, adapter)
     pty_manager.register_routes(app, router, connect, token)
     collab_hub.register_routes(router, connect)

@@ -1,3 +1,4 @@
+import {createConflictAgent} from './conflict-agent.js'
 let sessionToken = ''
 
 async function ensureToken(force = false) {
@@ -95,9 +96,10 @@ function modeLabel(agent) {
 }
 
 export function createMainAgents(React, glass, Choice) {
+  const ConflictAgent = createConflictAgent(React, glass, Choice, request)
   const h = React.createElement
   const {useCallback, useEffect, useMemo, useRef, useState} = React
-  const {Button, SegmentedControl} = glass
+  const {Button, SegmentedControl, Modal, Input} = glass
 
   // 只生成 React 文本和固定标签，不把模型回复作为 HTML 插入页面。
   function inline(text, bold = true) {
@@ -586,12 +588,16 @@ export function createMainAgents(React, glass, Choice) {
 
   return function MainAgents({
     initialAgentId = '',
+    initialTab = 'main', onTabChange, conflictRequirementId = '', onConsumedConflictRequirement, onOpenKanban,
     onOpenAgentRules,
     view: controlledView,
     onViewChange,
     initialView = 'setup',
   } = {}) {
     const [agents, setAgents] = useState([])
+    const [tab, setTab] = useState(initialTab)
+    useEffect(() => { setTab(initialTab) }, [initialTab])
+    useEffect(() => { if (conflictRequirementId) { setTab('conflict'); onTabChange?.('conflict') } }, [conflictRequirementId])
     const [selectedId, setSelectedId] = useState('')
     const [detail, setDetail] = useState(null)
     const [executors, setExecutors] = useState({api: [], cli: []})
@@ -619,6 +625,12 @@ export function createMainAgents(React, glass, Choice) {
     const [rebindPath, setRebindPath] = useState('')
     const [rebindBusy, setRebindBusy] = useState(false)
     const [deleteBusy, setDeleteBusy] = useState(false)
+    const [acceptPreviewBusy, setAcceptPreviewBusy] = useState(false)
+    const [acceptBusy, setAcceptBusy] = useState(false)
+    const [acceptOpen, setAcceptOpen] = useState(false)
+    const [acceptPreview, setAcceptPreview] = useState(null)
+    const [acceptForm, setAcceptForm] = useState({create_pr:true,pr_number:'',pr_url:'',pr_title:'',pr_body:'',pr_head:'',pr_base:'main'})
+    const [acceptedNotice, setAcceptedNotice] = useState(false)
     const [showArchived, setShowArchived] = useState(false)
     const [agentAction, setAgentAction] = useState('')
     const [localView, setLocalView] = useState(initialView)
@@ -695,6 +707,8 @@ export function createMainAgents(React, glass, Choice) {
       setDetail(null)
       setNotice('')
       setCleanup(null)
+      setAcceptedNotice(false)
+      setAcceptOpen(false)
       setRebindOpen(false)
       setRebindPath('')
       setRebindData(null)
@@ -850,6 +864,32 @@ export function createMainAgents(React, glass, Choice) {
       }
     }
 
+    async function openAcceptance() {
+      if (!selectedId || acceptPreviewBusy) return
+      setAcceptPreviewBusy(true); setError('')
+      try {
+        const data = await request(`/main-agents/${encodeURIComponent(selectedId)}/acceptance-preview`)
+        if (selectedRef.current !== selectedId) return
+        setAcceptPreview(data)
+        setAcceptForm({create_pr:!data.matched, pr_number:data.matched ? (data.pr_number ?? '') : '', pr_url:data.pr_url || '', pr_title:data.pr_title || '', pr_body:data.pr_body || '', pr_head:data.pr_head || selected?.branch || '', pr_base:data.pr_base || 'main'})
+        setAcceptOpen(true)
+      } catch (problem) { setError(problem.message || String(problem)) }
+      finally { setAcceptPreviewBusy(false) }
+    }
+
+    async function submitAcceptance(event) {
+      event.preventDefault()
+      if (!selectedId || acceptBusy) return
+      setAcceptBusy(true); setError('')
+      try {
+        const body = {...acceptForm, create_pr:Boolean(acceptForm.create_pr), pr_number:acceptForm.pr_number === '' ? null : Number.parseInt(acceptForm.pr_number, 10)}
+        await request(`/main-agents/${encodeURIComponent(selectedId)}/accept`, {method:'POST', body:JSON.stringify(body)})
+        setAcceptOpen(false); setAcceptedNotice(true)
+        await Promise.all([loadDetail(selectedId), loadAgents(selectedId, true)])
+      } catch (problem) { setError(problem.message || String(problem)) }
+      finally { setAcceptBusy(false) }
+    }
+
     function switchArchiveView(next) {
       showArchivedRef.current = next
       setShowArchived(next)
@@ -962,7 +1002,13 @@ export function createMainAgents(React, glass, Choice) {
       requestAnimationFrame(() => board.current?.parentElement.scrollIntoView({block: 'nearest'}))
     }
 
-    return h('section', {className: `ma-page ma-view-${view}`},
+    return h('div', {className:'ma-tabs-shell'},
+      h('div', {className:'ma-subtab-bar'}, h('div', {className:'ma-subtab-switch', role:'tablist', 'aria-label':'Agent 类型'},
+        h('button', {type:'button', role:'tab', 'aria-selected':tab === 'main', className:tab === 'main' ? 'active' : '', onClick:()=>{setTab('main');onTabChange?.('main')}}, '需求主 Agent'),
+        h('button', {type:'button', role:'tab', 'aria-selected':tab === 'conflict', className:tab === 'conflict' ? 'active' : '', onClick:()=>{setTab('conflict');onTabChange?.('conflict')}}, '冲突合并 Agent'))),
+      h('div', {className:'ma-tabs-content'}, tab === 'conflict'
+        ? h('div', {className:'ma-tabs-page'}, h(ConflictAgent, {initialRequirementId:conflictRequirementId, onConsumedRequirement:onConsumedConflictRequirement}))
+        : h('section', {className: `ma-page ma-view-${view}`},
       h('aside', {className: 'ma-roster'},
         h('div', {className: 'ma-roster-head'},
           h('div', null,
@@ -1259,6 +1305,11 @@ export function createMainAgents(React, glass, Choice) {
                       '子任务 ', activeTasks.length ? activeTasks.length + ' 执行中' : tasks.length),
                     view === 'conversation'
                       && h(Button, {type: 'button', size: 'sm', onClick: () => changeView('setup')}, '执行器配置'))),
+                acceptedNotice && h('div', {className: 'ma-accept-notice'},
+                  h('span', null, '验收已通过，需求已转入待合并并绑定 PR 信息'),
+                  h('div', {className: 'ma-accept-notice-actions'},
+                    h(Button, {type:'button', size:'sm', onClick: () => onOpenKanban?.()}, '前往需求看板'),
+                    h('button', {type:'button', className:'ma-accept-dismiss', 'aria-label':'关闭提示', onClick:() => setAcceptedNotice(false)}, '×'))),
                 h('div', {className: 'ma-messages', ref: conversation, onScroll: e => {
                   const el = e.currentTarget
                   follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40
@@ -1274,6 +1325,15 @@ export function createMainAgents(React, glass, Choice) {
                     if (message.entries) return h(ActivityLog, {key: message.id, title: message.logTitle, entries: message.entries})
                     const event = message.metadata?.event || ''
                     if (event === 'route') return h(RouteMessage, {key: message.id, message})
+                    if (event === 'accepted') {
+                      const meta = message.metadata || {}
+                      const prNumber = meta.pr_number ?? meta.pr?.number
+                      const prTitle = meta.pr_title || meta.pr?.title
+                      const prUrl = meta.pr_url || meta.pr?.html_url || meta.pr?.url
+                      return h('article', {key:message.id, className:'ma-accepted-card'},
+                        h('div', {className:'ma-accepted-card-head'}, h('strong', null, '✓ 已验收通过，需求已转入待合并'), h('span', null, formatTime(message.created))),
+                        (prNumber || prTitle) && h('div', {className:'ma-accepted-pr'}, prNumber && h('strong', null, `PR #${prNumber}`), prTitle && (prUrl ? h('a', {href:prUrl, target:'_blank', rel:'noreferrer'}, prTitle) : h('span', null, prTitle))))
+                    }
                     if (['cancelled', 'run_error'].includes(event)) {
                       return h(ToolEventMessage, {key: message.id, message})
                     }
@@ -1346,6 +1406,9 @@ export function createMainAgents(React, glass, Choice) {
                   h('div', {className: 'ma-composer-foot'},
                     h('span', null, draft.length ? draft.length + ' / 12000 · Ctrl + Enter 发送' : 'Enter 换行 · Ctrl / ⌘ + Enter 发送'),
                     h('div', {className: 'ma-composer-actions'},
+                      !busy && !archived && selected && messages.some(m => m.role === 'assistant') && h(Button, {
+                        type:'button', size:'sm', variant:'outline', disabled:busy || archived || selected.workspace_released || acceptPreviewBusy, onClick:openAcceptance,
+                      }, acceptPreviewBusy ? '加载 PR 信息…' : '验收通过'),
                       busy && h(Button, {
                         type: 'button',
                         size: 'sm',
@@ -1356,6 +1419,24 @@ export function createMainAgents(React, glass, Choice) {
                         type: 'submit',
                         variant: 'filled',
                         disabled: busy || archived || selected.workspace_released || !selected.executor_kind || !draft.trim() || sending,
-                      }, sending ? '发送中…' : busy ? '执行中…' : '发送给主 Agent'))))))))
+                        }, sending ? '发送中…' : busy ? '执行中…' : '发送给主 Agent'))))))),
+      acceptOpen && h(Modal, {open:true, title:'验收通过并转入待合并', closeButton:true, dismissible:true, onOpenChange: open => { if (!open && !acceptBusy) setAcceptOpen(false) }, footer:h('div', {className:'ma-accept-modal-actions'},
+        h(Button, {type:'button', disabled:acceptBusy, onClick:() => setAcceptOpen(false)}, '取消'),
+        h(Button, {type:'submit', form:'ma-accept-form', variant:'filled', disabled:acceptBusy}, acceptBusy ? (acceptForm.create_pr ? '正在创建 PR 并转入待合并…' : '处理中…') : '确认验收通过并转入待合并'))},
+        h('div', {className:'ma-accept-source'}, acceptPreview?.matched
+          ? `已自动匹配当前分支的 GitHub PR #${acceptPreview.pr_number || ''}，确认后将需求转入待合并并绑定此 PR。`
+          : '当前分支未匹配到已有 GitHub PR，请核对或补充 PR 信息。'),
+        h('form', {id:'ma-accept-form', className:'ma-accept-form', onSubmit:submitAcceptance},
+          !acceptPreview?.matched && h('div', {className:'ma-accept-create-pr'},
+            h('label', null, h('input', {type:'checkbox', checked:Boolean(acceptForm.create_pr), onChange:e => setAcceptForm({...acceptForm, create_pr:e.target.checked})}), '自动推送当前分支并在 GitHub 创建 Pull Request'),
+            h('p', null, '开启后将自动 push 当前分支并创建真实 PR，完成后再转入待合并')),
+          h('div', {className:'ma-accept-row'},
+            h('label', null, 'PR 编号（可选）', h(Input, {type:'number', min:'1', value:acceptForm.pr_number, onValueChange: value => setAcceptForm({...acceptForm, pr_number:value})})),
+            h('label', null, 'PR 链接', h(Input, {value:acceptForm.pr_url, onValueChange: value => setAcceptForm({...acceptForm, pr_url:value})}))),
+          h('label', null, 'PR 标题', h(Input, {value:acceptForm.pr_title, onValueChange: value => setAcceptForm({...acceptForm, pr_title:value})})),
+          h('label', null, 'PR 功能描述（将注入冲突合并 Agent 上下文）', h('textarea', {value:acceptForm.pr_body, onChange:e => setAcceptForm({...acceptForm, pr_body:e.target.value})})),
+          h('div', {className:'ma-accept-row'},
+            h('label', null, '源分支', h(Input, {value:acceptForm.pr_head, onValueChange: value => setAcceptForm({...acceptForm, pr_head:value})})),
+            h('label', null, '目标主分支', h(Input, {value:acceptForm.pr_base, onValueChange: value => setAcceptForm({...acceptForm, pr_base:value})}))))))))
   }
 }

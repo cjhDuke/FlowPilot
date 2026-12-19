@@ -111,6 +111,8 @@ class PullMergeRequest(BaseModel):
     commit_message: str = Field(default="", max_length=65536)
     confirm: bool = False
     sync: bool = True
+    expected_head: str = ""
+    expected_base: str = ""
 
 
 def init(conn):
@@ -263,7 +265,8 @@ def _workspace(repo=None, require_upstream=False):
             }
             upstream_remote = remote
             break
-    if require_upstream and not upstream:
+    target_base = upstream or origin
+    if require_upstream and not target_base:
         raise GitHubError(
             "尚未配置原始 GitHub 仓库（upstream）。"
             "请先添加指向原始 GitHub 仓库的 upstream 远端。",
@@ -276,7 +279,7 @@ def _workspace(repo=None, require_upstream=False):
         "upstream": upstream,
         "upstream_remote": upstream_remote,
         "upstream_url": upstream_url,
-        "base": upstream,
+        "base": target_base,
         "is_fork": bool(upstream),
     }
 
@@ -291,7 +294,7 @@ def _workspace_public(workspace):
         "upstream": workspace["upstream"],
         "base": workspace["base"],
         "head": workspace["origin"],
-        "upstream_required": not workspace["is_fork"],
+        "upstream_required": not bool(workspace["base"]),
     }
 def _repo_path(info) -> str:
     return f"/repos/{quote(info['owner'], safe='')}/{quote(info['name'], safe='')}"
@@ -637,7 +640,7 @@ def connection_status(conn, repo=None):
         "upstream_repository": workspace["upstream"] if workspace else None,
         "fork": _workspace_public(workspace) if workspace else None,
         "upstream_url": workspace["upstream_url"] if workspace else "",
-        "upstream_required": bool(workspace and not workspace["is_fork"]),
+        "upstream_required": bool(workspace and not workspace["base"]),
         "repository_error": repository_error,
         "proxy_enabled": bool(proxy),
         "storage": "windows-dpapi",
@@ -1134,7 +1137,7 @@ def list_pulls(conn, repo=None, state="open", page=1, per_page=50, include_check
                 "sort": "updated", "direction": "desc",
             },
         )
-        pulls = [_normalize_pull(item) for item in raw if isinstance(item, dict)] \
+        pulls = [_normalize_pull(item, include_body=True) for item in raw if isinstance(item, dict)] \
             if isinstance(raw, list) else []
         if include_checks and token:
             targets = [
@@ -1596,6 +1599,12 @@ def merge_pull(conn, number, body):
         if raw.get("draft"):
             raise GitHubError("草稿 Pull Request 需先标记为可评审后才能合并。", 409, "draft")
         merge_payload = {"merge_method": body.method}
+        if body.expected_head:
+            head = raw.get("head") or {}
+            if (head.get("ref") != body.expected_head or (raw.get("base") or {}).get("ref") != body.expected_base
+                    or (head.get("repo") or {}).get("full_name", "").casefold() != workspace["origin"]["full_name"].casefold()):
+                raise GitHubError("PR 来源、分支或目标与当前需求不一致。", 409, "branch_mismatch")
+            merge_payload["sha"] = head["sha"]
         if body.commit_title.strip():
             merge_payload["commit_title"] = _sanitize_text(body.commit_title, token, 256)
         if body.commit_message.strip():
@@ -1628,6 +1637,14 @@ def merge_pull(conn, number, body):
         head_sha, merged_sha,
         f"PR #{number} 已合并（{method_label}） · {local_sync.get('message', '')}",
     )
+    # Only the conflict session may opt into cleanup. Branch names alone are not unique.
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='requirement'").fetchone():
+        conn.execute("""
+            UPDATE requirement SET status='done', pr_state='merged', updated=?
+            WHERE pr_number=? AND pr_head=? AND pr_base=?
+              AND COALESCE(NULLIF(repo,''),project_repo)=?
+        """, (datetime.now(timezone.utc).isoformat(), number, head_ref, base_ref, str(base_path)))
+    worktree_cleanup = {"deleted": False, "reason": "not_requested"}
     return {
         "merged": True,
         "number": number,
@@ -1637,6 +1654,7 @@ def merge_pull(conn, number, body):
         "head": head_ref,
         "message": f"Pull Request #{number} 已合并。",
         "local_sync": local_sync,
+        "worktree_cleanup": worktree_cleanup,
         "pull": pull,
     }
 

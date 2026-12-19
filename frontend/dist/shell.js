@@ -67,7 +67,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     ['配置执行器', 'Agent 规则', 7, '在「执行器能力」中点「手动添加执行器」，将已配置的模型或 CLI 加入规则表。按任务选择只读或可修改权限。', '返回主 Agent，选中对应需求，选择主执行器。只读模式可以分析代码，不能修改文件。'],
     ['开始协作', '主 Agent', 6, '进入会话，说明目标、允许修改的范围和验收条件。需要分工时，在「任务路由」检查子任务是否有可用执行器。', '发送后查看进度、子任务和最终回复。发现失败时展开详情，修正后再发送。'],
     ['核对与验收', 'Git 树', 8, '在工作树管理中核对需求分支和路径，逐项查看差异。在对应目录运行项目测试，并按需求手工验证。', '记录测试结果和未解决问题。检查改动中没有密钥、本地数据库或其他需求的文件。'],
-    ['提交与交付', 'Git 树', 8, '确认工作树和分支后提交已验收的文件，推送需求分支。在「PR」里选择需求分支和目标主线，说明需求编号、改动和测试结果。', '打开 PR 核对文件清单，按团队流程移到「待合并」。合并后再同步看板确认「已完成」。'],
+    ['提交与交付', '主 Agent', 6, '在 Git 树提交已验收的文件。回到主 Agent 会话点击「验收通过」，核对需求、分支、完成内容和测试结果，关联已有 PR 或推送并创建 PR。', '在「待合并」卡片点击 PR，进入冲突合并 Agent。核对测试后合并，需求完成后可在主会话清理工作树。'],
   ]
 
   function DeliveryGuide({start, close, jump}) {
@@ -155,8 +155,12 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     const [guideStep,setGuideStep] = useState(null)
     const openGuide = () => setGuideStep(({5:1,6:3,7:2,8:4})[page] ?? 0)
     const [mainAgentTarget,setMainAgentTarget] = useState('')
+    const [mainAgentTab,setMainAgentTab] = useState('main')
+    const [conflictReqId,setConflictReqId] = useState('')
     const [mainAgentView,setMainAgentView] = useState('setup')
+    const openConflictAgent = React.useCallback(cardOrId => { const id=typeof cardOrId==='object'?(cardOrId.requirement_id||cardOrId.id):cardOrId; setConflictReqId(String(id||''));setMainAgentTab('conflict');go(6) }, [])
     const openMainAgent = React.useCallback((id,configured=true) => {
+      setMainAgentTab('main')
       setMainAgentTarget(String(id || ''))
       setMainAgentView(configured?'conversation':'setup')
       go(6)
@@ -355,8 +359,8 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
           ),
           codeMounted && h('iframe',{src:'/workbench/?embedded=1',className:'fp-code-frame',title:'代码工作台',allowTransparency:'true',hidden:page!==4,style:{display:page===4?'block':'none'}}),
           page===5 && h('section',{className:'collab-page'},
-            h(Kanban,{models, onGuide:openGuide, onGit:()=>go(8), onDispatch:onDispatchToWorkbench, onOpenMainAgent:openMainAgent})),
-          page===6 && h(MainAgents,{initialAgentId:mainAgentTarget,onOpenAgentRules:id=>{setMainAgentTarget(id);go(7)},view:mainAgentView,onViewChange:setMainAgentView}),
+            h(Kanban,{models, onOpenConflictAgent:openConflictAgent, onGuide:openGuide, onGit:()=>go(8), onDispatch:onDispatchToWorkbench, onOpenMainAgent:openMainAgent})),
+          page===6 && h(MainAgents,{initialAgentId:mainAgentTarget,onOpenAgentRules:id=>{setMainAgentTarget(id);go(7)},view:mainAgentView,onViewChange:setMainAgentView,initialTab:mainAgentTab,onTabChange:setMainAgentTab,conflictRequirementId:conflictReqId,onConsumedConflictRequirement:()=>setConflictReqId(''),onOpenKanban:()=>go(5)}),
           page===7 && h(MainAgentRules,{onOpenMainAgents:()=>openMainAgent(mainAgentTarget,false)}),
           page===8 && h('section',{className:'collab-page'},h(GitTree,{models})),
           !desk && page!==4 && page!==5 && page!==6 && page!==7 && page!==8 && h('main',{key:page,className:'fp-home'+(chatting?' chat-screen':'')},
@@ -508,7 +512,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
         h('p',null,'切换项目会丢失当前画布的修改。可以先返回保存，再从“我的项目”打开新任务。')),
       guideStep!==null && h(DeliveryGuide,{start:guideStep,close:()=>setGuideStep(null),jump:target=>{
         setGuideStep(null)
-        if(target===6 && page!==6)setMainAgentView('setup')
+        if(target===6){setMainAgentTab('main');setMainAgentView('conversation')}
         go(target)
       }}),
       // 统一设置弹窗

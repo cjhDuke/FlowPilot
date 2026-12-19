@@ -62,16 +62,16 @@ def run_cli_harness(
         # Parse line for events / commands / errors
         s_low = line.lower()
         if "error:" in s_low or "exception" in s_low or "failed" in s_low:
-            _emit("error", f"CLI 错误 ({stream_name})", detail=line[:200])
+            _emit("error", f"CLI 错误 ({stream_name})", detail=line[:200], data={"stream": stream_name, "raw_line": line})
         elif stream_name == "stderr":
-            _emit("progress", "CLI stderr", detail=line[:200])
+            _emit("progress", "CLI stderr", detail=line[:200], data={"stream": stream_name, "raw_line": line})
         else:
             # Check for tool/command prefix
             if "running command" in s_low or "executing" in s_low:
-                _emit("command", "CLI 命令执行", detail=line[:200])
+                _emit("command", "CLI 命令执行", detail=line[:200], data={"stream": stream_name, "raw_line": line})
                 commands.append({"command": line, "exit_code": 0})
             else:
-                _emit("progress", "CLI 输出", detail=line[:200])
+                _emit("progress", "CLI 输出", detail=line[:200], data={"stream": stream_name, "raw_line": line})
 
     try:
         res = cli_agents.execute_cli_agent(
