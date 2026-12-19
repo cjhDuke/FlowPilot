@@ -1821,3 +1821,32 @@ def test_task_route_overrides_model_and_effort_for_same_cli(tmp_path, monkeypatc
     assert routes["requirement_planning"]["preferred_detail"]["route_reasoning_effort"] == "high"
     assert routes["code_research"]["preferred_detail"]["route_model"] == "gpt-6-luna"
     assert routes["code_research"]["preferred_detail"]["route_reasoning_effort"] == "low"
+
+def test_adaptive_routing_honors_constraints_override_and_recent_results(tmp_path):
+    client, _ = service(tmp_path)
+    with client.app.state.connect() as conn:
+        routes = main_agents._task_route_map(conn)
+    a = dict(kind="api", id="a", name="A", available=True, route_permissions=["readonly"],
+             workspace_access={"ready": True}, intelligence=9, aesthetic=4, cost=3, selected_model="alpha")
+    b = dict(a, id="b", name="B", intelligence=7, aesthetic=10, selected_model="beta")
+    route = routes["code_research"]
+    route.update(preferred={"kind": "api", "executor_id": "a"}, fallbacks=[{"kind": "api", "executor_id": "b"}])
+    def pick(**kwargs):
+        return main_agents._resolve_task_route({"api": [a,b]}, routes, "code_research", **kwargs)["selected"]["id"]
+    with client.app.state.connect() as conn:
+        conn.executemany("""
+            INSERT INTO wb_main_agent_task(id,agent_id,title,task_type,instruction,executor_kind,
+                                            executor_id,model,status,created,updated)
+            VALUES(?, 'agent', 'sample', 'code_research', 'review', 'api', ?, ?, ?, '', '')
+        """, [(str(uuid4()), "a", "alpha", status) for status in ["done"] + ["failed"]*20 + ["running"]]
+            + [(str(uuid4()), "b", "beta", "done") for _ in range(12)])
+        history = main_agents._performance(conn)
+    assert history[("code_research", "api", "a", "alpha")] == (0, 20)
+    assert pick(history=history) == "a"
+    route["hard_conditions"]["adaptive"] = True
+    assert pick() == "a"
+    assert pick(history=history) == "b"
+    assert pick(history=history, override=route["preferred"]) == "a"
+    b["available"] = False
+    assert pick(history=history) == "a"
+    assert main_agents._capability(b, None, "frontend_visual", {})["score"] > main_agents._capability(a, None, "frontend_visual", {})["score"]
