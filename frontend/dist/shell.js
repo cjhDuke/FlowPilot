@@ -9,7 +9,8 @@ import {documentError,documentHint,documentTypes} from './documents.js'
 import {useNotice} from './notice.js'
 import {createKanban} from './kanban.js?v=glisse9'
 import {createGitTree} from './git-tree.js?v=glisse9'
-import {createMainAgents} from './main-agents.js'
+import {createConflictAgent} from './conflict-agent.js'
+import {createMainAgents, request as workbenchRequest} from './main-agents.js'
 import {createMainAgentRules} from './main-agent-rules.js'
 import {loadUiSettings, useUiSettings, createUnifiedSettings} from './app-settings.js'
 import {createHomeCode} from './home-code.js'
@@ -24,6 +25,7 @@ const paths = {
   clip:'M20 11 11 20A6 6 0 0 1 3 12L13 2A4 4 0 0 1 19 8L9 18A2 2 0 0 1 6 15L15 6',
   book:'M12 6Q7 3 2 5V20Q7 18 12 21Q17 18 22 20V5Q17 3 12 6V21',
   list:'M4 5h1m4 0h11M4 12h1m4 0h11M4 19h1m4 0h11',
+  merge:'M6 7v10M6 7a2.5 2.5 0 1 1 .01 0M6 22a2.5 2.5 0 1 1 .01 0M18 17a2.5 2.5 0 1 0 .01 0M18 17C18 9 6 15 6 7',
   flow:'M3 3H10V10H3ZM14 14H21V21H14ZM10 6H18V14',
   clock:'M3 12a9 9 0 1 0 0-.1M12 7V12L16 14',
   code:'M8 9l-3 3 3 3M16 9l3 3-3 3M14 6l-4 12',
@@ -53,6 +55,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
   const TrialDialog = createTrialDialog(React,glass,request)
   const Kanban=createKanban(React,glass,request,Choice)
   const GitTree=createGitTree(React,glass,request,Choice)
+  const ConflictAgent=createConflictAgent(React,glass,Choice,workbenchRequest)
   const MainAgents=createMainAgents(React,glass,Choice)
   const MainAgentRules=createMainAgentRules(React,glass,Choice)
   const {useHomeCode, BindRepoModal, HomeCodeThread} = createHomeCode(React, glass, Choice)
@@ -64,7 +67,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
   const deliverySteps = [
     ['选择仓库', '需求看板', 5, '先打开「项目仓库」，选中本地 Git 仓库。小组协作时选择 GitHub Issues，确认登录账号后同步需求。', '看板顶部显示正确的项目名，列表中能找到目标需求。'],
     ['领取需求', '需求看板', 5, '阅读待办卡的要求与依赖。点击「领取」，核对分支名和工作树根目录后确认。工作树是这条需求独立的开发目录。', '卡片进入「开发中」，显示对应分支和目录。落后的 main 会在工作树干净时自动快进。若主线分叉或有本地改动，先到 Git 树处理。'],
-    ['配置执行器', 'Agent 规则', 7, '在「执行器能力」中点「手动添加执行器」，将已配置的模型或 CLI 加入规则表。按任务选择只读或可修改权限。', '返回主 Agent，选中对应需求，选择主执行器。只读模式可以分析代码，不能修改文件。'],
+    ['配置执行器', 'Agent 规则', 7, '在「执行器」中点「添加执行器」，将已配置的模型或 CLI 加入规则表。按任务选择只读或可修改权限。', '返回主 Agent，选中对应需求，选择主执行器。只读模式可以分析代码，不能修改文件。'],
     ['开始协作', '主 Agent', 6, '进入会话，说明目标、允许修改的范围和验收条件。需要分工时，在「任务路由」检查子任务是否有可用执行器。', '发送后查看进度、子任务和最终回复。发现失败时展开详情，修正后再发送。'],
     ['核对与验收', 'Git 树', 8, '在工作树管理中核对需求分支和路径，逐项查看差异。在对应目录运行项目测试，并按需求手工验证。', '记录测试结果和未解决问题。检查改动中没有密钥、本地数据库或其他需求的文件。'],
     ['提交与交付', '主 Agent', 6, '在 Git 树提交已验收的文件。回到主 Agent 会话在「交付与集成」填写完成内容和测试结果并创建 PR。已有 PR 可点「验收通过」绑定。集成人可在独立分支按顺序试合并。', '在「待合并」卡片点击 PR，进入冲突合并 Agent。核对测试后合并，需求完成后可在主会话清理工作树。'],
@@ -92,6 +95,10 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
 
   function Navigation({page,go,openSettings,proMode,openGuide}) {
     const [mobile,setMobile]=useState(compact.matches)
+    const strip=useRef(null)
+    useEffect(()=>{
+      if(mobile) strip.current?.querySelector('[aria-selected=true]')?.scrollIntoView({block:'nearest',inline:'nearest'})
+    },[mobile,page])
     useEffect(()=>{
       const resize=()=>setMobile(compact.matches)
       compact.addEventListener('change',resize)
@@ -99,12 +106,13 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     },[])
 
     // 0: 首页, 1: 流程图, 2: 项目, 3: 对话历史, 4: 协作工作台,
-    // 5: 需求看板, 6: 主 Agent, 7: Agent 规则, 8: Git 树
+    // 5: 需求看板, 6: 主 Agent, 7: Agent 规则, 8: Git 树, 9: 冲突合并 Agent
     const allPages = [
       {value: '8', label: 'Git 树', icon: icon('branch')},
       {value: '5', label: '需求看板', icon: icon('list')},
       {value: '7', label: 'Agent 规则', icon: icon('key')},
       {value: '6', label: '主 Agent', icon: icon('flow')},
+      {value: '9', label: mobile ? '冲突合并' : '冲突合并 Agent', icon: icon('merge')},
       {value: '0', label: '首页', icon: icon('new')},
       {value: '1', label: '流程图', icon: icon('flow')},
       {value: '4', label: '协作工作台', icon: icon('code')},
@@ -121,7 +129,8 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     const settingsBtn = btn(mobile?null:'设置',openSettings,{icon:icon('settings'),size:'md',className:'fp-key',
       title:'统一设置','aria-label':'统一设置'})
 
-    if(mobile) return h('header',{className:'mobile-nav'},brand,h(TabBar,{...nav,items:activePages}),settingsBtn)
+    if(mobile) return h('header',{className:'mobile-nav'},brand,
+      h('div',{ref:strip,className:'mobile-pages'},h(TabBar,{...nav,items:activePages})),settingsBtn)
     return h(Sidebar,{...nav,collapsible:'none',className:'main-nav'},
       h(SidebarHeader,null,h('div',{className:'product'},brand,h('span',null,'FlowPilot'))),
       h(SidebarContent,null,h(SidebarGroup,null,h(SidebarGroupContent,null,
@@ -153,14 +162,12 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     const [destination,show]=useState({})
     const [page,go] = useState(0)
     const [guideStep,setGuideStep] = useState(null)
-    const openGuide = () => setGuideStep(({5:1,6:3,7:2,8:4})[page] ?? 0)
+    const openGuide = () => setGuideStep(({5:1,6:3,7:2,8:4,9:5})[page] ?? 0)
     const [mainAgentTarget,setMainAgentTarget] = useState('')
-    const [mainAgentTab,setMainAgentTab] = useState('main')
     const [conflictReqId,setConflictReqId] = useState('')
-    const [mainAgentView,setMainAgentView] = useState('setup')
-    const openConflictAgent = React.useCallback(cardOrId => { const id=typeof cardOrId==='object'?(cardOrId.requirement_id||cardOrId.id):cardOrId; setConflictReqId(String(id||''));setMainAgentTab('conflict');go(6) }, [])
+    const [mainAgentView,setMainAgentView] = useState('conversation')
+    const openConflictAgent = React.useCallback(cardOrId => { const id=typeof cardOrId==='object'?(cardOrId.requirement_id||cardOrId.id):cardOrId; setConflictReqId(String(id||''));go(9) }, [])
     const openMainAgent = React.useCallback((id,configured=true) => {
-      setMainAgentTab('main')
       setMainAgentTarget(String(id || ''))
       setMainAgentView(configured?'conversation':'setup')
       go(6)
@@ -360,10 +367,13 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
           codeMounted && h('iframe',{src:'/workbench/?embedded=1',className:'fp-code-frame',title:'代码工作台',allowTransparency:'true',hidden:page!==4,style:{display:page===4?'block':'none'}}),
           page===5 && h('section',{className:'collab-page'},
             h(Kanban,{models, onOpenConflictAgent:openConflictAgent, onGuide:openGuide, onGit:()=>go(8), onDispatch:onDispatchToWorkbench, onOpenMainAgent:openMainAgent})),
-          page===6 && h(MainAgents,{initialAgentId:mainAgentTarget,onOpenAgentRules:id=>{setMainAgentTarget(id);go(7)},view:mainAgentView,onViewChange:setMainAgentView,initialTab:mainAgentTab,onTabChange:setMainAgentTab,conflictRequirementId:conflictReqId,onConsumedConflictRequirement:()=>setConflictReqId(''),onOpenKanban:()=>go(5)}),
-          page===7 && h(MainAgentRules,{onOpenMainAgents:()=>openMainAgent(mainAgentTarget,false)}),
+          page===6 && h(MainAgents,{initialAgentId:mainAgentTarget,onOpenAgentRules:id=>{setMainAgentTarget(id);go(7)},view:mainAgentView,onViewChange:setMainAgentView,onOpenKanban:()=>go(5)}),
+          page===7 && h(MainAgentRules,{onOpenMainAgents:()=>openMainAgent(mainAgentTarget,true)}),
           page===8 && h('section',{className:'collab-page'},h(GitTree,{models})),
-          !desk && page!==4 && page!==5 && page!==6 && page!==7 && page!==8 && h('main',{key:page,className:'fp-home'+(chatting?' chat-screen':'')},
+          page===9 && h('div',{className:'ca-page'},h(ConflictAgent,{
+            initialRequirementId:conflictReqId,onConsumedRequirement:()=>setConflictReqId(''),onOpenKanban:()=>go(5)
+          })),
+          !desk && page<4 && h('main',{key:page,className:'fp-home'+(chatting?' chat-screen':'')},
             page===0 && h(React.Fragment,null,
               chatting?h(React.Fragment,null,
                 h('div',{className:'chat-header-minimal',style:{marginBottom:'16px',display:'flex',justifyContent:'space-between',alignItems:'center'}},
@@ -512,7 +522,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
         h('p',null,'切换项目会丢失当前画布的修改。可以先返回保存，再从“我的项目”打开新任务。')),
       guideStep!==null && h(DeliveryGuide,{start:guideStep,close:()=>setGuideStep(null),jump:target=>{
         setGuideStep(null)
-        if(target===6){setMainAgentTab('main');setMainAgentView('conversation')}
+        if(target===6){setMainAgentView('conversation')}
         go(target)
       }}),
       // 统一设置弹窗

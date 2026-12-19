@@ -348,11 +348,19 @@ def register(router: APIRouter, connect, database, wb_scheduler):
         with connect() as conn:
             cfg = _config(conn)
             cfg.pop("api_key_cipher", None)
-            clis = [{"id": a["id"], "name": a.get("name", a["id"]),
-                     "models": cli_agents.discover_cli_models(a["id"], a.get("models", [])),
-                     "reasoning_efforts": a.get("reasoning_efforts", []),
-                     "supports_third_party_api": bool(a.get("supports_third_party_api"))}
-                    for a in cli_agents.BUILTIN_AGENTS]
+            # Use the same registry as the main Agent, including custom Harnesses.
+            clis = []
+            for agent in cli_agents.list_agents(conn):
+                cli_id = agent["id"]
+                models = list(agent["models"])
+                if cfg.get("cli_id") == cli_id and cfg.get("model") and cfg["model"] not in models:
+                    models.append(cfg["model"])
+                clis.append({
+                    "id": cli_id, "name": agent["name"],
+                    "models": models,
+                    "reasoning_efforts": agent["reasoning_efforts"],
+                    "supports_third_party_api": agent["supports_third_party_api"],
+                })
             providers = [{"id":"official","name":"官方默认（本机 CLI 登录/配置）","mode":"official"},
                          {"id":"custom","name":"自定义第三方 API 渠道","mode":"third_party"}]
             try:

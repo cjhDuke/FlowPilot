@@ -1,3 +1,4 @@
+import {createCliModelField} from './cli-model-field.js'
 import {request} from './main-agents.js'
 
 const BILLING_LABELS = {
@@ -110,7 +111,33 @@ export function createMainAgentRules(React, glass, Choice) {
   const {useCallback, useEffect, useMemo, useState} = React
   const {Button} = glass
 
+  const CliModelField = createCliModelField(React)
+  const tabIcons = {
+    capabilities: 'M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z',
+    routes: 'M4 9h6v6H4zM16 3h5v5h-5zM16 16h5v5h-5zM10 12h3V5.5h3M13 12v6.5h3',
+    tools: 'M3 6h7l2 2h9v11H3zM3 11h18',
+  }
+  function RuleDialog({name,onCancel,children}) {
+    const ref = React.useRef(null)
+    useEffect(() => {
+      const dialog = ref.current
+      dialog.showModal()
+      return () => dialog.close()
+    }, [])
+    return h('dialog', {ref, className:'mar-dialog', 'aria-label':`编辑 ${name} 规则`, onCancel},
+      h('header', {className:'mar-picker-head'},
+        h('h2', null, `编辑规则 · ${name}`),
+        h('button', {type:'button', className:'mar-picker-close', 'aria-label':'关闭', onClick:onCancel}, '×')),
+      children)
+  }
+
+  function cliModels(item, draft, profiles) {
+    const provider = draft.api_mode === 'provider' && profiles.find(p => p.id === draft.api_profile_id)
+    return [...new Set([...(provider?.models || []), ...(item?.models || [])])]
+  }
+
   function RuleCard({
+    error,
     item,
     expanded,
     editing,
@@ -130,50 +157,48 @@ export function createMainAgentRules(React, glass, Choice) {
   }) {
     const changed = field => value => onDraft(field, value)
     const invocation = item.invocation || {}
-    const scores = [
-      `审美 ${item.aesthetic || '—'}`,
-      `成本 ${item.cost || '—'}`,
-      `智力 ${item.intelligence || '—'}`,
-    ].join(' · ')
+    const cli = item.kind === 'cli'
+    const apiModels = item.models || []
+    const fact = (label, value, title) => h('div', null, h('dt', null, label), h('dd', {title:title || value}, value))
     return h('article', {
-      className: `mar-card${item.enabled ? '' : ' disabled'}`,
+      className: `mar-card${item.enabled || editing ? '' : ' disabled'}`,
       'data-kind': item.kind,
     },
-      h('div', {className: 'mar-card-head'},
-        h('div', {className: 'mar-identity'},
-          h('span', {className: `mar-kind mar-kind-${item.kind}`}, item.kind === 'api' ? 'API' : 'CLI'),
-          h('div', null,
-            h('strong', null, item.name),
-            h('small', null, item.kind === 'api'
-              ? `${String(item.protocol || '').toUpperCase()} · ${item.models?.length || 0} 个模型`
-              : item.is_preset
-                ? `预设 · 基于 ${item.base_name || item.base_executor_id}${item.version ? ` · ${item.version}` : ''}`
-                : `${item.custom ? '自定义 Harness' : '内置 Harness'}${item.version ? ` · ${item.version}` : ''}`))),
-        h('div', {className: 'mar-head-actions'},
-          h('span', {className: `mar-availability${item.available ? ' ready' : ''}`},
-            item.available ? '可调用' : (item.reason || '未就绪')),
-          h('button', {
-            type: 'button',
-            className: `mar-switch${item.enabled ? ' on' : ''}`,
-            role: 'switch',
-            'aria-checked': item.enabled,
-            onClick: () => onToggle(item),
-          }, h('i', null), item.enabled ? '允许担任' : '已停用'))),
+      h('div', {className:'mar-line'},
+        h('button', {type:'button', className:'mar-ident', onClick:()=>onExpand(item), 'aria-expanded':expanded},
+          h('span', {className:`mar-kind mar-kind-${item.kind}`}, cli ? 'CLI' : 'API'),
+          h('strong', null, item.name),
+          h('span', {className:'mar-caret', 'aria-hidden':true}, expanded ? '⌃' : '⌄')),
+        h('span', {className:'mar-default-model',title:item.selected_model || apiModels.join('、')},
+          item.selected_model || (cli ? '跟随 CLI' : apiModels[0] || '未配置')),
+        h('span', {className:'mar-access'}, item.main_mode === 'readonly' ? '只读' : '可读写'),
+        h('span', {className:`mar-state${item.available ? ' ready' : item.enabled ? ' warn' : ''}`},
+          item.available ? '可用' : item.enabled ? (item.reason || '未就绪') : '已停用'),
+        h('button', {type:'button', role:'switch', className:'mar-enable', 'aria-checked':!!item.enabled,
+          'aria-label':`允许 ${item.name} 担任主 Agent`, onClick:()=>onToggle(item)},
+          h('i', null), h('span',null, item.enabled ? '已启用' : '已停用')),
+        h('div', {className:'mar-row-actions'},
+          h(Button, {type:'button', onClick:()=>onEdit(item)}, '编辑规则'),
+          h('button', {type:'button', className:'mar-text-button', onClick:()=>onExpand(item),
+            'aria-expanded':expanded}, expanded ? '收起详情' : '展开详情'))),
+      expanded && h('div', {className:'mar-more'},
+      h('p', {className:'mar-extra-title'}, cli
+        ? [item.is_preset ? `基于 ${item.base_name || item.base_executor_id} 的预设` : item.custom ? '自定义 Harness' : '内置 Harness',item.version].filter(Boolean).join(' · ')
+        : `${String(item.protocol || '').toUpperCase()} · ${apiModels.length} 个模型`),
+      h('dl', {className:'mar-facts'},
+        fact('来源', item.source || '未标注'),
+        fact('计费方式', moneyLabel(item.billing)),
+        fact('工作区权限', item.main_mode === 'readonly' ? '只读检查' : '可修改 Worktree'),
+        fact('文件访问', item.workspace_access?.label || '项目文件夹不可访问', item.workspace_access?.reason),
+        fact('模型', cli ? item.selected_model || '跟随默认' : apiModels.join('、') || '未配置'),
+        cli && (item.supports_reasoning_effort || item.reasoning_effort) && fact('思考强度', effortLabel(item.reasoning_effort) || '跟随默认'),
+        cli && apiModeSummary(item) && fact('认证渠道', apiModeSummary(item))),
+      h('div', {className:'mar-scores'},
+        ...[['审美',item.aesthetic],['成本',item.cost],['智力',item.intelligence]].map(([label,score]) =>
+          h('div', {key:label}, label, h('strong', null, score || '—'),
+            h('span', {'aria-hidden':true}, h('i', {style:{width:`${(score || 0)*10}%`}}))))),
 
-      h('div', {className: 'mar-compact-meta'},
-        h('span', null, `来源 ${item.source || '未标注'}`),
-        h('span', {
-          className: item.workspace_access?.ready ? 'ready' : 'pending',
-          title: item.workspace_access?.reason || '',
-        }, item.workspace_access?.label || '项目文件夹不可访问'),
-        h('span', null, moneyLabel(item.billing)),
-        h('span', null, item.main_mode === 'readonly' ? '只读' : '可写'),
-        item.kind === 'cli' && h('span', null, `模型 ${item.selected_model || '跟随默认'}`),
-        item.kind === 'cli' && (item.supports_reasoning_effort || item.reasoning_effort) && h('span', null, `思考 ${item.reasoning_effort ? effortLabel(item.reasoning_effort) : '跟随默认'}`),
-        item.kind === 'cli' && apiModeSummary(item) && h('span', null, apiModeSummary(item)),
-        h('span', null, scores)),
-
-      expanded && !editing && h(React.Fragment, null,
+      h(React.Fragment, null,
         h('div', {className: 'mar-detail-grid'},
           h('div', null,
             h('span', null, '擅长'),
@@ -190,17 +215,10 @@ export function createMainAgentRules(React, glass, Choice) {
             h('code', null, invocation.write || '未定义'))),
         h('p', {className: 'mar-card-note'}, item.kind === 'cli'
           ? '参数来自实际 CLI 适配器；主 Agent 会按当前模式选择只读或可写参数。'
-          : 'API 只负责推理；需要修改文件时，由主 Agent 把任务交给可写 Harness。')),
+          : '模型 API 通过统一 Harness 访问工作区，可执行的操作由工作区权限决定。')),
 
-      !editing && h('div', {className: 'mar-card-foot'},
+      h('div', {className: 'mar-card-foot'},
         h('div', {className: 'mar-card-tools'},
-          h('button', {
-            type: 'button',
-            className: 'mar-text-button',
-            onClick: () => onExpand(item),
-            'aria-expanded': expanded,
-          }, expanded ? '收起详情' : '展开详情'),
-          h(Button, {type: 'button', size: 'sm', onClick: () => onEdit(item)}, '编辑规则'),
           item.kind === 'cli' && h(Button, {type: 'button', size: 'sm', onClick: () => onCreatePreset(item)}, '复制为新预设'),
           item.kind === 'cli' && expanded && h(Button, {
             type: 'button',
@@ -213,89 +231,92 @@ export function createMainAgentRules(React, glass, Choice) {
           className: 'mar-remove',
           onClick: () => onRemove(item),
           disabled: removing,
-        }, removing ? '移除中…' : '移除规则')),
+        }, removing ? '移除中…' : '移除规则'))),
 
-      editing && h('form', {
+      editing && h(RuleDialog, {name:item.name, onCancel}, h('form', {
         className: 'mar-editor',
         onSubmit: event => {
           event.preventDefault()
           onSave(item, draft)
         },
       },
-        item.kind === 'cli' && h('label', null, '显示名称', h('input', {type: 'text', maxLength: 120, value: draft.display_name || '', onChange: event => changed('display_name')(event.target.value), placeholder: '留空使用默认名称，例如 Codex · 强推理'})),
-      item.kind === 'cli' && h('label', null, '模型（留空跟随 CLI / Magpie 默认）',
-        h('input', {type: 'text', maxLength: 200, value: draft.model || '', onChange: event => changed('model')(event.target.value), placeholder: '留空跟随 CLI / Magpie 默认，可自由输入模型名或路由组'}),
-        h('div', {className: 'mar-model-chips'}, ...(item.recommended_models || item.models || []).map(model => h('button', {key: model, type: 'button', onClick: () => changed('model')(model)}, model)), draft.model && h('button', {type: 'button', onClick: () => changed('model')('')}, '恢复默认'))),
-      item.kind === 'cli' && h('label', null, '思考强度', item.supports_reasoning_effort
-        ? h(Choice, {value: draft.reasoning_effort || '', items: effortItems(item.reasoning_efforts), onValueChange: changed('reasoning_effort')})
-        : h('small', {className: 'mar-field-hint'}, '该 CLI 暂不支持命令行思考强度参数（将跟随 CLI / Magpie 默认）')),
-      item.kind === 'cli' && item.supports_third_party_api && h('div', {className: 'mar-cli-api-box'},
-        h('label', null, '认证 / API 来源', h(Choice, {value: draft.api_mode || 'official', items: API_MODE_ITEMS, onValueChange: changed('api_mode')})),
-        draft.api_mode === 'provider' && h('label', null, '选择已保存的 API 渠道', h(Choice, {value: draft.api_profile_id || '', items: [{value: '', label: '请选择第三方 API 渠道'}, ...apiProfiles.map(profile => ({value: profile.id, label: `${profile.name} (${String(profile.protocol || '').toUpperCase()}${profile.available ? '' : ' · 未就绪'})`}))], onValueChange: changed('api_profile_id')})),
-        draft.api_mode === 'custom' && h(React.Fragment, null,
-          h('label', null, '第三方 Base URL', h('input', {type: 'text', maxLength: 500, value: draft.api_base_url || '', onChange: event => changed('api_base_url')(event.target.value), placeholder: '例如：https://api.example.com/v1 或 http://127.0.0.1:3425/v1'})),
-          h('label', null, '第三方 API Key', h('input', {type: 'password', maxLength: 500, value: draft.api_key || '', onChange: event => { changed('api_key')(event.target.value); if (event.target.value) changed('clear_api_key')(false) }, placeholder: item.has_api_key && !draft.clear_api_key ? `已加密保存（${item.api_key_hint || '***'}），留空保持不变` : '输入第三方 API Key（本地加密存储）'}),
-            item.has_api_key && !draft.clear_api_key && h('button', {type: 'button', className: 'mar-inline-clear', onClick: () => { changed('clear_api_key')(true); changed('api_key')('') }}, '清除已存密钥'),
-            draft.clear_api_key && h('small', {className: 'mar-field-hint'}, '保存后将清除已存储的 API Key'))),
-        h('small', {className: 'mar-field-hint'}, `${Object.values(item.api_env_map || {}).join(' / ')} 将在运行该 CLI 时注入环境变量；保持“官方登录 / 本机默认”则不注入。`)),
-      h('div', {className: 'mar-editor-grid'},
-          h('label', null, '计费方式',
-            h(Choice, {
-              value: draft.billing || 'unknown',
-              items: BILLING_ITEMS,
-              onValueChange: changed('billing'),
-              'aria-label': `${item.name} 计费方式`,
+        h('div', {className:'mar-editor-body'},
+          item.kind === 'cli' && h('label', null, '显示名称', h('input', {type: 'text', maxLength: 120, value: draft.display_name || '', onChange: event => changed('display_name')(event.target.value), placeholder: '留空使用默认名称，例如 Codex · 强推理'})),
+          item.kind === 'cli' && h(CliModelField, {models:cliModels(item, draft, apiProfiles), value:draft.model, onChange:changed('model'), maxLength:200}),
+          item.kind === 'cli' && h('label', null, '思考强度', item.supports_reasoning_effort
+            ? h(Choice, {value: draft.reasoning_effort || '', items: effortItems(item.reasoning_efforts), onValueChange: changed('reasoning_effort')})
+            : h('small', {className: 'mar-field-hint'}, '该 CLI 暂不支持命令行思考强度参数（将跟随 CLI / Magpie 默认）')),
+          item.kind === 'cli' && item.supports_third_party_api && h('div', {className: 'mar-cli-api-box'},
+            h('label', null, '认证 / API 来源', h(Choice, {value: draft.api_mode || 'official', items: API_MODE_ITEMS, onValueChange: changed('api_mode')})),
+            draft.api_mode === 'provider' && h('label', null, '选择已保存的 API 渠道', h(Choice, {value: draft.api_profile_id || '', items: [{value: '', label: '请选择第三方 API 渠道'}, ...apiProfiles.map(profile => ({value: profile.id, label: `${profile.name} (${String(profile.protocol || '').toUpperCase()}${profile.available ? '' : ' · 未就绪'})`}))], onValueChange: changed('api_profile_id')})),
+            draft.api_mode === 'custom' && h(React.Fragment, null,
+              h('label', null, '第三方 Base URL', h('input', {type: 'text', maxLength: 500, value: draft.api_base_url || '', onChange: event => changed('api_base_url')(event.target.value), placeholder: '例如：https://api.example.com/v1 或 http://127.0.0.1:3425/v1'})),
+              h('label', null, '第三方 API Key', h('input', {type: 'password', maxLength: 500, value: draft.api_key || '', onChange: event => { changed('api_key')(event.target.value); if (event.target.value) changed('clear_api_key')(false) }, placeholder: item.has_api_key && !draft.clear_api_key ? `已加密保存（${item.api_key_hint || '***'}），留空保持不变` : '输入第三方 API Key（本地加密存储）'}),
+                item.has_api_key && !draft.clear_api_key && h('button', {type: 'button', className: 'mar-inline-clear', onClick: () => { changed('clear_api_key')(true); changed('api_key')('') }}, '清除已存密钥'),
+                draft.clear_api_key && h('small', {className: 'mar-field-hint'}, '保存后将清除已存储的 API Key'))),
+            draft.api_mode !== 'official' && h('small', {className: 'mar-field-hint'}, `${Object.values(item.api_env_map || {}).join(' / ')} 将在运行该 CLI 时注入环境变量；保持“官方登录 / 本机默认”则不注入。`)),
+          h('div', {className: 'mar-editor-grid'},
+            h('label', null, '计费方式',
+              h(Choice, {
+                value: draft.billing || 'unknown',
+                items: BILLING_ITEMS,
+                onValueChange: changed('billing'),
+                'aria-label': `${item.name} 计费方式`,
+              })),
+            h('label', null, '工作区权限',
+              h(Choice, {
+                value: draft.main_mode || 'code',
+                items: MODE_ITEMS,
+                onValueChange: changed('main_mode'),
+                'aria-label': `${item.name} 主 Agent 模式`,
+              }))),
+          h('label', null, '来源',
+            h('input', {
+              type: 'text',
+              value: draft.source || '',
+              maxLength: 60,
+              onChange: event => changed('source')(event.target.value),
+              placeholder: '填写实际模型厂商，如 OpenAI、DeepSeek',
             })),
-          h('label', null, '工作区权限',
-            h(Choice, {
-              value: draft.main_mode || 'code',
-              items: MODE_ITEMS,
-              onValueChange: changed('main_mode'),
-              'aria-label': `${item.name} 主 Agent 模式`,
-            }))),
-        h('label', null, '来源',
-          h('input', {
-            type: 'text',
-            value: draft.source || '',
-            maxLength: 60,
-            onChange: event => changed('source')(event.target.value),
-            placeholder: '例如 OpenAI、Anthropic、Google、DeepSeek（走 Magpie 跨厂商时填实际模型厂商）',
-          })),
-        h('div', {className: 'mar-editor-two'},
-          h('label', null, '擅长',
-            h('textarea', {
-              rows: 2,
-              value: draft.strengths || '',
-              onChange: event => changed('strengths')(event.target.value),
-              placeholder: '例如：复杂重构、边界条件排查',
-            })),
-          h('label', null, '不适合',
-            h('textarea', {
-              rows: 2,
-              value: draft.limitations || '',
-              onChange: event => changed('limitations')(event.target.value),
-              placeholder: '例如：不擅长视觉还原、容易忽略回归',
-            }))),
-        h('div', {className: 'mar-score-editor'},
-          ...['aesthetic', 'cost', 'intelligence'].map((field, index) =>
-            h('label', {key: field},
-              ['审美', '成本', '智力'][index],
-              h('input', {
-                type: 'number',
-                min: 1,
-                max: 10,
-                value: draft[field] ?? '',
-                onChange: event => {
-                  const value = event.target.value
-                  changed(field)(value === '' ? null : Math.max(1, Math.min(10, Number(value))))
-                },
-                placeholder: '1–10',
-              })))),
+          h('details', {className:'mar-advanced'},
+            h('summary', null, '能力描述与评分（选填）'),
+          h('div', {className: 'mar-editor-two'},
+            h('label', null, '擅长',
+              h('textarea', {
+                rows: 2,
+                value: draft.strengths || '',
+                onChange: event => changed('strengths')(event.target.value),
+                placeholder: '例如：复杂重构、边界条件排查',
+              })),
+            h('label', null, '不适合',
+              h('textarea', {
+                rows: 2,
+                value: draft.limitations || '',
+                onChange: event => changed('limitations')(event.target.value),
+                placeholder: '例如：不擅长视觉还原、容易忽略回归',
+              }))),
+          h('div', {className: 'mar-score-editor'},
+            ...['aesthetic', 'cost', 'intelligence'].map((field, index) =>
+              h('label', {key: field},
+                ['审美', '成本', '智力'][index],
+                h('input', {
+                  type: 'number',
+                  min: 1,
+                  max: 10,
+                  value: draft[field] ?? '',
+                  onChange: event => {
+                    const value = event.target.value
+                    changed(field)(value === '' ? null : Math.max(1, Math.min(10, Number(value))))
+                  },
+                  placeholder: '1–10',
+                }))))),
+          ),
         h('div', {className: 'mar-editor-actions'},
-          h('span', null, '子任务归属由“任务路由”决定；这里只描述能力、来源、权限和评分。'),
+          error ? h('span', {className:'mar-save-error', role:'alert'}, error)
+            : h('span', null, '用于新会话与子任务分派。'),
           h('div', null,
             h(Button, {type: 'button', size: 'sm', onClick: onCancel}, '取消'),
-            h(Button, {type: 'submit', size: 'sm', variant: 'filled'}, '保存规则')))))
+            h(Button, {type: 'submit', size: 'sm', variant: 'filled'}, '保存规则'))))))
   }
 
   function TaskRouteCard({
@@ -461,11 +482,8 @@ export function createMainAgentRules(React, glass, Choice) {
   }) {
     const editingRoute = routes.find(route => route.task_type === editing)
     return h('section', {className: 'mar-routes-panel'},
-      h('div', {className: 'mar-section-head'},
-        h('div', null,
-          h('h2', null, '子任务路由表'),
-          h('p', null, '主 Agent 派发子任务时，按六类子任务的权限、项目文件夹访问、来源和审美硬条件筛选，再按配置顺序或动态能力分选择子 Agent。')),
-        h('span', null, `${routes.length} 类任务`)),
+      h('div', {className:'mar-route-overview mar-columns','aria-hidden':true},
+        ...['子任务','权限','首选执行器','备选','操作'].map(text=>h('span',{key:text},text))),
       h('div', {className: 'mar-route-list'},
         ...routes.map(route => h(TaskRouteRow, {
           key: route.task_type,
@@ -488,40 +506,28 @@ export function createMainAgentRules(React, glass, Choice) {
     const conditions = routeConditionLabels(route)
     const preferred = route.preferred_detail
     const fallbackItems = route.fallback_details || []
-    return h('article', {className: 'mar-route-row'},
-      h('div', {className: 'mar-route-row-main'},
-        h('div', {className: 'mar-route-summary'},
-          h('div', {className: 'mar-route-summary-head'},
-            h('strong', null, route.title),
-            h('span', {className: `mar-route-permission ${route.permission}`},
-              PERMISSION_LABELS[route.permission] || route.permission)),
-          h('p', null, route.description)),
-        h('div', {className: 'mar-route-cell'},
-          h('span', {className: 'mar-route-label'}, '首选执行器'),
-          h('strong', {className: preferred ? '' : 'muted'}, preferred?.name || '未配置'),
-          preferred && h('small', null, [preferred.source, preferred.selected_model ? (preferred.route_model ? `路由模型:${preferred.route_model}` : preferred.selected_model) : '', preferred.reasoning_effort ? `思考:${preferred.reasoning_effort}` : '', preferred.available ? '可用' : preferred.reason].filter(Boolean).join(' · '))),
-        h('div', {className: 'mar-route-cell'},
-          h('span', {className: 'mar-route-label'}, '备选顺序'),
-          fallbackItems.length
-            ? h('div', {className: 'mar-route-fallbacks'},
-                ...fallbackItems.map((item, index) =>
-                  h('span', {key: `${item.kind}:${item.id}`}, `${index + 1}. ${item.name}`)))
-            : h('strong', {className: 'muted'}, '无备选')),
-        h('div', {className: 'mar-route-cell'},
-          h('span', {className: 'mar-route-label'}, '硬条件'),
-          conditions.length
-            ? h('div', {className: 'mar-route-conditions'},
-                ...conditions.map(item => h('span', {key: item}, item)))
-            : h('strong', {className: 'muted'}, '无额外条件')),
-        h('div', {className: 'mar-route-action'},
-          h(Button, {type: 'button', size: 'sm', onClick: () => onEdit(route)}, '编辑路由'))),
-      h('div', {className: 'mar-route-row-foot'},
+    const [open,setOpen] = useState(false)
+    return h('article', {className:'mar-route-row'},
+      h('div', {className:'mar-route-overview'},
+        h('button', {type:'button', className:'mar-route-name', 'aria-expanded':open, onClick:()=>setOpen(!open)},
+          route.title, h('span', {'aria-hidden':true}, open ? '⌃' : '⌄')),
+        h('span', {className:'mar-access'}, PERMISSION_LABELS[route.permission] || route.permission),
+        h('span', {className:'mar-route-choice'}, preferred?.name || '自动选择'),
+        h('span', {className:'mar-route-backup'}, fallbackItems.length ? fallbackItems.map(i=>i.name).join(' → ') : '—'),
+        h('div', {className:'mar-row-actions'},
+          h(Button, {type:'button', onClick:()=>onEdit(route)}, '编辑路由'),
+          h('button', {type:'button',className:'mar-text-button','aria-expanded':open,onClick:()=>setOpen(!open)}, open ? '收起详情' : '展开详情'))),
+      open && h('div', {className:'mar-route-info'},
+        h('p', null, route.description),
+        preferred && h('p', null, [preferred.source, preferred.route_model || preferred.selected_model,
+          preferred.reasoning_effort, preferred.available ? '可用' : preferred.reason].filter(Boolean).join(' · ')),
+        h('p', null, '硬条件 · ',conditions.join('、') || '无额外条件'),
         h('details', {className: 'mar-rating'},
           h('summary', null,
             route.hard_conditions?.adaptive || (!preferred && !fallbackItems.length) ? '动态评分' : '固定顺序',
             ' · 查看能力分'),
           h('p', null, '任务能力占 60%，同类任务最近 20 次的完成率占 40%，新模型从中性值起算。派发时先过滤权限、可用性和硬条件。'),
-          !route.ratings?.length && h('p', null, '请先在执行器能力页添加候选。'),
+          !route.ratings?.length && h('p', null, '请先添加执行器。'),
           ...(route.ratings || []).map((item, i) => h('div', {key: i},
             h('strong', null, item.score + ' 分'),
             h('span', null, [item.name, item.model, !item.available && '暂不可用'].filter(Boolean).join(' · ')),
@@ -579,7 +585,6 @@ export function createMainAgentRules(React, glass, Choice) {
       },
         h('header', {className: 'mar-route-drawer-head'},
           h('div', null,
-            h('span', {className: 'mar-eyebrow'}, 'TASK ROUTE'),
             h('h2', null, route.title),
             h('p', null, route.description)),
           h('button', {
@@ -600,8 +605,7 @@ export function createMainAgentRules(React, glass, Choice) {
               h('div', {className: 'mar-drawer-section-head'},
                 h('b', null, '01'),
                 h('div', null,
-                  h('h3', null, '权限与首选'),
-                  h('p', null, '权限先过滤执行器能力，再尝试首选执行器。'))),
+                  h('h3', null, '权限与首选'))),
               h('div', {className: 'mar-drawer-field-grid'},
                 h('label', {className: 'mar-drawer-field'},
                   h('span', null, '任务权限'),
@@ -621,8 +625,8 @@ export function createMainAgentRules(React, glass, Choice) {
                   })))),
               preferredExecutor && h('div', {className: 'mar-route-model-box'},
                 preferredExecutor.kind === 'cli' && h(React.Fragment, null,
-                  h('label', {className: 'mar-drawer-field'}, '首选模型（可留空，覆盖执行器默认）', h('input', {type: 'text', value: draft.preferredModel || '', onChange: event => changed('preferredModel')(event.target.value), placeholder: `留空跟随执行器默认（${preferredExecutor.selected_model || 'CLI / Magpie 默认'}）`} ),
-                    h('div', {className: 'mar-model-chips'}, ...(preferredExecutor.recommended_models || preferredExecutor.models || []).map(model => h('button', {key: model, type: 'button', onClick: () => changed('preferredModel')(model)}, model)), draft.preferredModel && h('button', {type: 'button', onClick: () => changed('preferredModel')('')}, '恢复跟随默认'))),
+                  h(CliModelField, {label:'首选模型', models:preferredExecutor.models, value:draft.preferredModel,
+                    onChange:changed('preferredModel'), placeholder:`留空跟随执行器默认（${preferredExecutor.selected_model || 'CLI / Magpie 默认'}）`}),
                   preferredExecutor.supports_reasoning_effort && h('label', {className: 'mar-drawer-field'}, '首选思考强度（可留空）', h(Choice, {value: draft.preferredEffort || '', items: [{value: '', label: `跟随执行器默认（${preferredExecutor.reasoning_effort ? effortLabel(preferredExecutor.reasoning_effort) : 'CLI 默认'}）`}, ...(preferredExecutor.reasoning_efforts || []).map(value => ({value, label: effortLabel(value)}))], onValueChange: changed('preferredEffort')})),
                   h('small', {className: 'mar-field-hint'}, '同一 CLI 可在不同子任务路由中分别指定不同模型与思考强度。')),
                 preferredExecutor.kind === 'api' && h('label', {className: 'mar-drawer-field'}, '首选模型（可留空）', h(Choice, {value: draft.preferredModel || '', items: [{value: '', label: `跟随执行器默认（${preferredExecutor.selected_model || preferredExecutor.models?.[0] || '默认'}）`}, ...(preferredExecutor.models || []).map(model => ({value: model, label: model}))], onValueChange: changed('preferredModel')}))),
@@ -631,8 +635,7 @@ export function createMainAgentRules(React, glass, Choice) {
               h('div', {className: 'mar-drawer-section-head'},
                 h('b', null, '02'),
                 h('div', null,
-                  h('h3', null, '备选顺序'),
-                  h('p', null, '首选不可用或不满足硬条件时，按这里的顺序依次尝试。'))),
+                  h('h3', null, '备选顺序'))),
               (draft.fallbacks || []).length
                 ? h('div', {className: 'mar-route-fallback-list'},
                     ...(draft.fallbacks || []).map((ref, index) => {
@@ -662,8 +665,7 @@ export function createMainAgentRules(React, glass, Choice) {
               h('div', {className: 'mar-drawer-section-head'},
                 h('b', null, '03'),
                 h('div', null,
-                  h('h3', null, '硬条件'),
-                  h('p', null, '任何一项不满足，该执行器都不会被选中，也不会被悄悄替换。'))),
+                  h('h3', null, '筛选条件与评分'))),
               h('div', {className: 'mar-condition-list'},
                 h('label', {className: `mar-condition-card${draft.adaptive ? ' on' : ''}`},
                   h('input', {type: 'checkbox', checked: !!draft.adaptive,
@@ -678,8 +680,7 @@ export function createMainAgentRules(React, glass, Choice) {
                   }),
                   h('i', null),
                   h('span', null,
-                    h('strong', null, '需要访问绑定的项目文件夹'),
-                    h('small', null, 'CLI 当前可用；API 等待统一项目文件夹工具。'))),
+                    h('strong', null, '需要访问当前工作区'))),
                 h('label', {className: `mar-condition-card${draft.source_differs ? ' on' : ''}`},
                   h('input', {
                     type: 'checkbox',
@@ -688,8 +689,7 @@ export function createMainAgentRules(React, glass, Choice) {
                   }),
                   h('i', null),
                   h('span', null,
-                    h('strong', null, '来源不同于当前实现者'),
-                    h('small', null, '例如实现为 OpenAI 时，审查不能继续选 OpenAI。')))),
+                    h('strong', null, '与当前实现者使用不同来源')))),
               h('label', {className: 'mar-drawer-field mar-drawer-number'},
                 h('span', null, '最低审美分'),
                 h('input', {
@@ -709,8 +709,7 @@ export function createMainAgentRules(React, glass, Choice) {
               h('div', {className: 'mar-drawer-section-head'},
                 h('b', null, '04'),
                 h('div', null,
-                  h('h3', null, '预期产物'),
-                  h('p', null, '执行器必须返回什么，才能算完成这项任务。'))),
+                  h('h3', null, '预期产物'))),
               h('label', {className: 'mar-drawer-field'},
                 h('span', null, '交付内容'),
                 h('input', {
@@ -739,13 +738,9 @@ export function createMainAgentRules(React, glass, Choice) {
     return h(React.Fragment, null,
       ...tools.map(tool => h('section', {className: 'mar-tools-panel', key: tool.id},
         h('div', {className: 'mar-section-head'},
-          h('div', null,
-            h('h2', null, tool.name),
-            h('p', null, tool.summary)),
+          h('h2', null, tool.name),
           h('span', {className: `mar-tool-status ${tool.status}`}, tool.status_label || tool.status)),
-        h('div', {className: 'mar-tool-why'},
-          h('strong', null, '为什么 API 现在不能直接访问'),
-          h('p', null, tool.why)),
+
         h('div', {className: 'mar-tool-access'},
           ...(tool.current_access || []).map(item => h('article', {
             className: item.ready ? 'ready' : 'pending',
@@ -758,18 +753,16 @@ export function createMainAgentRules(React, glass, Choice) {
               h('p', null, item.detail))))),
         h('div', {className: 'mar-tool-sections'},
           h('div', null,
-            h('span', {className: 'mar-route-label'}, '计划提供的操作'),
+            h('span', {className: 'mar-route-label'}, '工具操作'),
             h('div', {className: 'mar-tool-chips'},
               ...(tool.operations || []).map(item => h('code', {key: item}, item)))),
-          h('div', null,
-            h('span', {className: 'mar-route-label'}, '接入前必须补齐'),
+          h('details', {className:'mar-advanced'},
+            h('summary', null, '权限与运行条件'),
+            h('p', null, tool.summary), h('p', null, tool.why),
             h('div', {className: 'mar-tool-requirements'},
               ...(tool.requirements || []).map(item => h('article', {key: item.id},
                 h('strong', null, item.title),
-                h('p', null, item.detail)))))),
-        h('div', {className: 'mar-tool-placeholder'},
-          h('strong', null, '当前只登记接口需求，工具实现为空'),
-          h('span', null, '在工具完成前，API 仍不能读写项目文件夹；CLI 继续使用自身原生目录访问。')))))
+                h('p', null, item.detail)))))))))
   }
 
   function CliPresetModal({open, baseClis, apiProfiles = [], initial, saving, onClose, onSubmit}) {
@@ -786,7 +779,7 @@ export function createMainAgentRules(React, glass, Choice) {
     if (!open) return null
     const change = field => value => setValues(current => ({...current, [field]: value}))
     const currentBase = baseClis.find(item => item.id === values.base_executor_id) || baseClis[0]
-    const models = currentBase?.recommended_models || currentBase?.models || []
+    const models = cliModels(currentBase, values, apiProfiles)
     const apiFields = currentBase?.supports_third_party_api ? h('div', {className: 'mar-cli-api-box'},
       h('label', null, '认证 / API 来源', h(Choice, {value: values.api_mode || 'official', items: API_MODE_ITEMS, onValueChange: change('api_mode')})),
       values.api_mode === 'provider' && h('label', null, '选择已保存的 API 渠道', h(Choice, {value: values.api_profile_id || '', items: [{value: '', label: '请选择第三方 API 渠道'}, ...apiProfiles.map(profile => ({value: profile.id, label: `${profile.name} (${String(profile.protocol || '').toUpperCase()}${profile.available ? '' : ' · 未就绪'})`}))], onValueChange: change('api_profile_id')})),
@@ -801,7 +794,7 @@ export function createMainAgentRules(React, glass, Choice) {
           h('label', null, '底层 CLI', h(Choice, {value: values.base_executor_id, items: baseClis.map(c => ({value: c.id, label: `${c.name}${c.available ? '' : '（未就绪）'}`})), onValueChange: change('base_executor_id')})),
           apiFields,
           h('label', null, '预设名称（必填）', h('input', {type: 'text', maxLength: 120, required: true, value: values.display_name, onChange: event => change('display_name')(event.target.value), placeholder: '例如 Codex · 强推理 或 Claude via Magpie · DeepSeek'})),
-          h('label', null, '模型（可选）', h('input', {type: 'text', maxLength: 200, value: values.model, onChange: event => change('model')(event.target.value), placeholder: '留空跟随 CLI / Magpie 默认，可自由输入模型名或路由组'}), h('div', {className: 'mar-model-chips'}, ...models.map(model => h('button', {key: model, type: 'button', onClick: () => change('model')(model)}, model)))),
+          h(CliModelField, {label:'模型（可选）', models, value:values.model, onChange:change('model'), maxLength:200}),
           h('label', null, '思考强度', currentBase?.supports_reasoning_effort ? h(Choice, {value: values.reasoning_effort, items: effortItems(currentBase.reasoning_efforts), onValueChange: change('reasoning_effort')}) : h('small', {className: 'mar-field-hint'}, '该 CLI 暂不支持命令行思考强度参数（将跟随 CLI / Magpie 默认）')),
           h('label', null, '来源', h('input', {type: 'text', maxLength: 60, value: values.source, onChange: event => change('source')(event.target.value), placeholder: '例如 OpenAI、Anthropic、DeepSeek'})),
           h('div', {className: 'mar-editor-grid'}, h('label', null, '工作区权限', h(Choice, {value: values.main_mode, items: MODE_ITEMS, onValueChange: change('main_mode')})), h('label', null, '计费方式', h(Choice, {value: values.billing, items: BILLING_ITEMS, onValueChange: change('billing')}))),
@@ -838,9 +831,8 @@ export function createMainAgentRules(React, glass, Choice) {
       },
         h('header', {className: 'mar-picker-head'},
           h('div', null,
-            h('span', {className: 'mar-eyebrow'}, 'EXECUTOR CANDIDATES'),
             h('h2', null, '手动添加执行器'),
-            h('p', null, '这里只展示已配置或已安装的候选项。加入规则表后，它们才会出现在主 Agent 的选择区。')),
+            h('p', null, '加入规则表后即可配置权限和评分。未就绪的执行器需先完成安装或认证。')),
           h('button', {
             type: 'button',
             className: 'mar-picker-close',
@@ -886,9 +878,8 @@ export function createMainAgentRules(React, glass, Choice) {
     return h('section', {className: 'mar-modules-panel'},
       h('div', {className: 'mar-section-head'},
         h('div', null,
-          h('h2', null, '全局硬约束'),
-          h('p', null, '只保留跨任务的安全与质量约束；具体任务归谁由上方路由表决定，这些模块不再承担任务分配。')),
-        h('span', null, '路由确定后附加')),
+          h('h2', null, '全局硬约束')),
+        h('span', null, '适用于所有子任务')),
       h('div', {className: 'mar-module-grid'},
         ...modules.map(module => h('article', {
           className: `mar-module${module.enabled ? '' : ' disabled'}${module.kind === 'legacy' ? ' legacy' : ''}`,
@@ -944,6 +935,7 @@ export function createMainAgentRules(React, glass, Choice) {
     const [pickerOpen, setPickerOpen] = useState(false)
     const [presetBase, setPresetBase] = useState(null)
     const [savingPreset, setSavingPreset] = useState(false)
+    const [refreshing, setRefreshing] = useState(false)
     const [adding, setAdding] = useState('')
     const [removing, setRemoving] = useState('')
     const [expanded, setExpanded] = useState('')
@@ -978,17 +970,32 @@ export function createMainAgentRules(React, glass, Choice) {
     }, [])
 
     useEffect(() => { load() }, [load])
+    useEffect(() => {
+      if (!notice) return
+      const timer = setTimeout(() => setNotice(''), 3500)
+      return () => clearTimeout(timer)
+    }, [notice])
 
     const all = useMemo(() => [...data.api, ...data.cli], [data.api, data.cli])
-    const stats = useMemo(() => ({
-      api: data.api.length,
-      cli: data.cli.length,
-      allowed: all.filter(item => item.enabled).length,
-    }), [all, data.api.length, data.cli.length])
+    const allowedCount = all.filter(item => item.enabled).length
     const modulesDirty = useMemo(() => (
       JSON.stringify(modules.map(modulePayload))
       !== JSON.stringify((data.settings.modules || []).map(modulePayload))
     ), [modules, data.settings.modules])
+
+    async function refreshModels() {
+      setRefreshing(true)
+      try {
+        const {cli, candidates} = await request('/main-agent-rules')
+        setData(current => ({...current, cli, candidates}))
+        setError('')
+        setNotice('已刷新本机 CLI 模型列表。')
+      } catch (problem) {
+        setError(problem.message)
+      } finally {
+        setRefreshing(false)
+      }
+    }
 
     function createPreset(item) { setPresetBase(item) }
 
@@ -1001,7 +1008,7 @@ export function createMainAgentRules(React, glass, Choice) {
 
     function beginEdit(item) {
       setEditing(keyOf(item))
-      setExpanded(keyOf(item))
+      setError('')
       setDraft({
         enabled: item.enabled,
         display_name: item.display_name || '',
@@ -1241,17 +1248,17 @@ export function createMainAgentRules(React, glass, Choice) {
       }
     }
 
-    const renderGroup = (title, subtitle, items) => items.length
-      ? h('section', {className: 'mar-section'},
-          h('div', {className: 'mar-section-head'},
-            h('div', null,
-              h('h2', null, title),
-              h('p', null, subtitle)),
-            h('span', null, items.length, ' 项')),
-          h('div', {className: 'mar-grid'},
+    const renderExecutors = items => h('section', {className:'mar-directory'},
+          h('div', {className:'mar-directory-head'},
+            h('h2', null, '执行器列表'),
+            h('span', null, `${allowedCount} / ${items.length} 已启用`),
+            h('button', {type:'button', className:'mar-text-button', disabled:refreshing, onClick:refreshModels},
+              refreshing ? '正在读取…' : '刷新 CLI 模型')),
+          h('div', {className:'mar-line mar-columns', 'aria-hidden':true},
+            ...['执行器','默认模型','工作区权限','调用状态','允许担任主 Agent','操作'].map(name=>h('span',{key:name}, name))),
             ...items.map(item => h(RuleCard, {
               key: keyOf(item),
-              item,
+              error, item,
               expanded: expanded === keyOf(item),
               editing: editing === keyOf(item),
               draft,
@@ -1267,81 +1274,57 @@ export function createMainAgentRules(React, glass, Choice) {
               onTest: testCli,
               onCreatePreset: createPreset,
               apiProfiles: data.candidates?.api || [],
-            }))))
-      : null
+            })))
 
     return h('section', {className: 'mar-page'},
       h('header', {className: 'mar-hero'},
         h('div', null,
-          h('span', {className: 'mar-eyebrow'}, 'MAIN AGENT RULEBOOK'),
           h('h1', null, '主 Agent 规则'),
-          h('p', null, '执行器能力只描述“它是什么、能做什么”；具体任务由独立任务路由表决定。未加入规则表的执行器不会被选择，也不会进入路由候选。')),
+          h('p', null, {
+            capabilities:'在这里启用执行器，进入主 Agent 会话后再选择具体模型。',
+            routes:'为每类子任务选择执行器，未指定时按能力评分自动分派。',
+            tools:'查看执行器可用的工作区操作和权限范围。',
+          }[tab])),
         h('div', {className: 'mar-hero-actions'},
           tab === 'capabilities'
             ? h(Button, {
                 type: 'button',
                 variant: 'filled',
                 onClick: () => setPickerOpen(true),
-              }, '＋ 手动添加执行器')
-            : h(Button, {type: 'button', onClick: () => setTab('capabilities')}, '管理执行器能力'),
-          onOpenMainAgents && h(Button, {type: 'button', onClick: onOpenMainAgents}, '打开主 Agent 会话'))),
+              }, '＋ 添加执行器')
+            : h(Button, {type: 'button', onClick: () => setTab('capabilities')}, '管理执行器'),
+          onOpenMainAgents && h(Button, {type: 'button', onClick: onOpenMainAgents}, '前往主 Agent →'))),
 
       error && h('div', {className: 'mar-notice error', role: 'alert'},
         h('span', null, error), h('button', {type: 'button', onClick: () => setError('')}, '×')),
       notice && h('div', {className: 'mar-notice success', role: 'status'},
         h('span', null, notice), h('button', {type: 'button', onClick: () => setNotice('')}, '×')),
 
-      h('div', {className: 'mar-tabs', role: 'tablist', 'aria-label': '主 Agent 规则分层'},
-        h('button', {
-          type: 'button',
-          role: 'tab',
-          className: tab === 'capabilities' ? 'active' : '',
-          'aria-selected': tab === 'capabilities',
-          onClick: () => setTab('capabilities'),
-        },
-          h('strong', null, '执行器能力'),
-          h('span', null, '来源、权限、评分与调用方式')),
-        h('button', {
-          type: 'button',
-          role: 'tab',
-          className: tab === 'routes' ? 'active' : '',
-          'aria-selected': tab === 'routes',
-          onClick: () => setTab('routes'),
-        },
-          h('strong', null, '子任务路由'),
-          h('span', null, '六类子任务的首选、备选与硬条件')),
-        h('button', {
-          type: 'button',
-          role: 'tab',
-          className: tab === 'tools' ? 'active' : '',
-          'aria-selected': tab === 'tools',
-          onClick: () => setTab('tools'),
-        },
-          h('strong', null, '项目工具'),
-          h('span', null, '统一文件夹访问 · 待实现'))),
+      h('div', {className:'mar-toolbar'},
+        h('div', {className:'mar-tabs', role:'tablist', 'aria-label':'主 Agent 规则分层'},
+          ...[['capabilities','执行器'],['routes','子任务路由'],['tools','项目工具']].map(([key,label]) =>
+            h('button', {
+              key, type:'button', role:'tab', className:tab === key ? 'active' : '',
+              'aria-selected':tab === key, onClick:()=>setTab(key),
+            }, h('svg', {viewBox:'0 0 24 24', width:17, height:17, fill:'none', stroke:'currentColor',
+              strokeWidth:1.8, strokeLinejoin:'round', 'aria-hidden':true}, h('path', {d:tabIcons[key]})), label)))),
 
       tab === 'capabilities'
         ? h(React.Fragment, null,
-            h('div', {className: 'mar-counts'},
-              h('span', null, '规则表 ', h('strong', null, all.length), ' 项'),
-              h('span', null, 'API ', h('strong', null, stats.api)),
-              h('span', null, 'CLI ', h('strong', null, stats.cli)),
-              h('span', null, '允许担任主 Agent ', h('strong', null, stats.allowed))),
             loading
               ? h('div', {className: 'mar-loading'}, '正在读取已加入的 API 与 CLI 能力…')
               : h(React.Fragment, null,
                   !all.length && h('section', {className: 'mar-empty'},
                     h('span', {className: 'mar-empty-mark'}, '＋'),
                     h('div', null,
-                      h('strong', null, '规则表还是空的'),
-                      h('p', null, '点击“手动添加执行器”，只把这次团队要用的 API 或 CLI 加进来。')),
+                      h('strong', null, '先添加一个执行器'),
+                      h('p', null, '可以选择已配置的模型 API 或本机 CLI。')),
                     h(Button, {
                       type: 'button',
                       variant: 'filled',
                       onClick: () => setPickerOpen(true),
                     }, '选择执行器')),
-                  renderGroup('模型 API', '推理、规划与文本审查能力；不能直接访问 Worktree。', data.api),
-                  renderGroup('Harness CLI', '能够读取、修改和运行命令；任务归属由“任务路由”页决定。', data.cli)))
+                  !!all.length && renderExecutors(all)))
         : tab === 'routes'
           ? h(React.Fragment, null,
             loading

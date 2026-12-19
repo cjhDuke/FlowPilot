@@ -6,6 +6,7 @@ import sqlite3
 import subprocess
 import threading
 import tempfile
+import tomllib
 import re
 from pathlib import Path
 from datetime import datetime, timezone
@@ -24,7 +25,6 @@ except ImportError:
 BUILTIN_AGENTS = [
     {
         "id": "codex",
-        "models": ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-5.4", "gpt-5.3-codex"],
         "supports_third_party_api": True, "api_env_map": {"api_key": "OPENAI_API_KEY", "base_url": "OPENAI_BASE_URL"},
         "default_model": "",
         "reasoning_efforts": ["low", "medium", "high", "xhigh"],
@@ -44,7 +44,6 @@ BUILTIN_AGENTS = [
     },
     {
         "id": "claude",
-        "models": ["opus", "sonnet", "haiku", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"],
         "supports_third_party_api": True, "api_env_map": {"api_key": "ANTHROPIC_API_KEY", "base_url": "ANTHROPIC_BASE_URL"},
         "default_model": "",
         "reasoning_efforts": ["low", "medium", "high", "max"],
@@ -64,7 +63,6 @@ BUILTIN_AGENTS = [
     },
     {
         "id": "gemini",
-        "models": ["auto", "gemini-3.1-pro-preview", "gemini-3-flash-preview", "gemini-2.5-pro", "gemini-2.5-flash"],
         "supports_third_party_api": True, "api_env_map": {"api_key": "GEMINI_API_KEY", "base_url": "GOOGLE_GEMINI_BASE_URL"},
         "default_model": "",
         "reasoning_efforts": [],
@@ -85,7 +83,6 @@ BUILTIN_AGENTS = [
     {
         "id": "aider",
         "supports_third_party_api": True, "api_env_map": {"api_key": "OPENAI_API_KEY", "base_url": "OPENAI_API_BASE"},
-        "models": [],
         "default_model": "",
         "reasoning_efforts": [],
         "reasoning_mode": "",
@@ -105,7 +102,6 @@ BUILTIN_AGENTS = [
     {
         "id": "opencode",
         "supports_third_party_api": True, "api_env_map": {"api_key": "OPENAI_API_KEY", "base_url": "OPENAI_BASE_URL"},
-        "models": [],
         "default_model": "",
         "reasoning_efforts": [],
         "reasoning_mode": "",
@@ -125,7 +121,6 @@ BUILTIN_AGENTS = [
     {
         "id": "goose",
         "supports_third_party_api": True, "api_env_map": {"api_key": "OPENAI_API_KEY", "base_url": "OPENAI_BASE_URL"},
-        "models": [],
         "default_model": "",
         "reasoning_efforts": [],
         "reasoning_mode": "",
@@ -144,7 +139,6 @@ BUILTIN_AGENTS = [
     },
     {
         "id": "qwen",
-        "models": ["qwen3-coder-plus", "qwen3-coder-flash", "qwen-max"],
         "supports_third_party_api": True, "api_env_map": {"api_key": "OPENAI_API_KEY", "base_url": "OPENAI_BASE_URL"},
         "default_model": "",
         "reasoning_efforts": [],
@@ -165,7 +159,6 @@ BUILTIN_AGENTS = [
     {
         "id": "cursor",
         "supports_third_party_api": False, "api_env_map": {},
-        "models": [],
         "default_model": "",
         "reasoning_efforts": [],
         "reasoning_mode": "",
@@ -185,7 +178,6 @@ BUILTIN_AGENTS = [
     {
         "id": "copilot",
         "supports_third_party_api": False, "api_env_map": {},
-        "models": [],
         "default_model": "",
         "reasoning_efforts": [],
         "reasoning_mode": "",
@@ -205,7 +197,6 @@ BUILTIN_AGENTS = [
     {
         "id": "cline",
         "supports_third_party_api": True, "api_env_map": {"api_key": "OPENAI_API_KEY", "base_url": "OPENAI_BASE_URL"},
-        "models": [],
         "default_model": "",
         "reasoning_efforts": [],
         "reasoning_mode": "",
@@ -225,7 +216,6 @@ BUILTIN_AGENTS = [
     {
         "id": "aliyun",
         "supports_third_party_api": False, "api_env_map": {},
-        "models": [],
         "default_model": "",
         "reasoning_efforts": [],
         "reasoning_mode": "",
@@ -245,7 +235,6 @@ BUILTIN_AGENTS = [
     {
         "id": "offline",
         "supports_third_party_api": False, "api_env_map": {},
-        "models": [],
         "default_model": "",
         "reasoning_efforts": [],
         "reasoning_mode": "",
@@ -517,50 +506,104 @@ def is_valid_executor(executor: str, conn=None) -> bool:
     return False
 
 
-def discover_cli_models(agent_id: str, fallback_models: list[str] | None = None) -> list[str]:
-    fallback = list(fallback_models or [])
-    found = []
+def _model_config(path: Path) -> dict:
+    """A broken local catalog must not prevent loading the other CLIs."""
     try:
-        if agent_id == "codex":
-            config_model = ""
-            try:
-                match = re.search(r'''(?m)^\s*model\s*=\s*["']([^"']+)["']''', (Path.home() / ".codex" / "config.toml").read_text(encoding="utf-8"))
-                config_model = match.group(1) if match else ""
-            except Exception:
-                pass
-            try:
-                data = json.loads((Path.home() / ".codex" / "models_cache.json").read_text(encoding="utf-8"))
-                models = [m for m in data.get("models", []) if isinstance(m, dict) and m.get("visibility") != "hide"]
-                models.sort(key=lambda m: (m.get("priority", 9999), str(m.get("slug") or m.get("id") or "")))
-                found = [str(m.get("slug") or m.get("id")) for m in models if m.get("slug") or m.get("id")]
-            except Exception:
-                pass
-            if len(found) >= 1:
-                return list(dict.fromkeys(([config_model] if config_model else []) + found))
-            return list(dict.fromkeys(([config_model] if config_model else []) + fallback))
-        if agent_id == "claude":
-            try:
-                data = json.loads((Path.home() / ".claude" / "settings.json").read_text(encoding="utf-8"))
-                if isinstance(data.get("model"), str):
-                    found.append(data["model"])
-                env = data.get("env") or {}
-                if isinstance(env.get("ANTHROPIC_MODEL"), str):
-                    found.append(env["ANTHROPIC_MODEL"])
-            except Exception:
-                pass
-            value = os.environ.get("ANTHROPIC_MODEL")
-            return list(dict.fromkeys([x for x in found + ([value] if value else []) + fallback if x]))
-        if agent_id == "gemini":
-            try:
-                model = json.loads((Path.home() / ".gemini" / "settings.json").read_text(encoding="utf-8")).get("model")
-                value = model if isinstance(model, str) else model.get("name") if isinstance(model, dict) else ""
-                if value:
-                    found.append(value)
-            except Exception:
-                pass
-    except Exception:
-        pass
-    return list(dict.fromkeys(found + fallback))
+        raw = path.read_text(encoding="utf-8-sig")
+        data = tomllib.loads(raw) if path.suffix == ".toml" else json.loads(raw)
+        if isinstance(data, list):
+            return {"models": data}
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+
+def _catalog_models(data: dict) -> list[str]:
+    rows = data.get("models", [])
+    if isinstance(rows, dict):
+        rows = list(rows)
+    if not isinstance(rows, list):
+        return []
+    ordered = []
+    for row in rows:
+        if isinstance(row, str):
+            row = {"id": row}
+        if not isinstance(row, dict) or row.get("visibility") == "hide":
+            continue
+        name = row.get("slug") or row.get("id") or row.get("name")
+        priority = row.get("priority")
+        if isinstance(name, str):
+            ordered.append((priority if isinstance(priority, (int, float)) else 9999, name))
+    return [name for _, name in sorted(ordered, key=lambda entry: entry[0])]
+
+
+_CLAUDE_MODELS = ("ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                  "ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL", "ANTHROPIC_SMALL_FAST_MODEL")
+
+
+def _claude_models(path: Path) -> list:
+    data = _model_config(path)
+    env = data.get("env")
+    env = env if isinstance(env, dict) else {}
+    found = [os.getenv(key) for key in _CLAUDE_MODELS]
+    found.extend([data.get("model"), *(env.get(key) for key in _CLAUDE_MODELS)])
+    if isinstance(data.get("availableModels"), list):
+        found.extend(data["availableModels"])
+    # Recover only known model fields if an unrelated section (e.g. hooks) is malformed.
+    if not data and path.is_file():
+        try:
+            raw = path.read_text(encoding="utf-8-sig")
+        except (OSError, ValueError):
+            return found
+        for key in ("model", *_CLAUDE_MODELS):
+            match = re.search(r'"' + key + r'"\s*:\s*"([^"\\\r\n]+)"', raw)
+            if match:
+                found.append(match[1])
+    return found
+
+
+def discover_cli_models(agent_id: str, fallback_models: list[str] | None = None) -> list[str]:
+    home = Path.home()
+    found = []
+    if agent_id == "codex":
+        root = Path(os.getenv("CODEX_HOME") or home / ".codex").expanduser()
+        config = _model_config(root / "config.toml")
+        found.append(config.get("model"))
+        catalog = config.get("model_catalog_json")
+        if isinstance(catalog, str) and catalog.strip() and not catalog.startswith(("//", "\\\\")):
+            found.extend(_catalog_models(_model_config(root / os.path.expanduser(catalog))))
+        found.extend(_catalog_models(_model_config(root / "models_cache.json")))
+        profiles = config.get("profiles")
+        if isinstance(profiles, dict):
+            found.extend(profile.get("model") for profile in profiles.values() if isinstance(profile, dict))
+    elif agent_id == "claude":
+        root = Path(os.getenv("CLAUDE_CONFIG_DIR") or home / ".claude")
+        found.extend(_claude_models(root / "settings.json"))
+        found.extend(_catalog_models(_model_config(root / "models_cache.json")))
+    elif agent_id in {"gemini", "qwen", "copilot", "cline", "cursor"}:
+        root = home / f".{agent_id}"
+        config = _model_config(root / ("config.json" if agent_id == "copilot" else "settings.json"))
+        model = config.get("model")
+        found.append(model.get("name") if isinstance(model, dict) else model)
+        found.extend(_catalog_models(config))
+        providers = config.get("modelProviders")
+        if isinstance(providers, dict):
+            for models in providers.values():
+                found.extend(_catalog_models({"models": models}))
+        found.extend(_catalog_models(_model_config(root / "models_cache.json")))
+    elif agent_id == "opencode":
+        root = Path(os.getenv("XDG_CONFIG_HOME") or home / ".config") / "opencode"
+        config = _model_config(Path(os.getenv("OPENCODE_CONFIG") or root / "opencode.json"))
+        found.extend([config.get("model"), config.get("small_model")])
+        providers = config.get("provider")
+        if isinstance(providers, dict):
+            for provider, spec in providers.items():
+                if isinstance(spec, dict):
+                    found.extend(f"{provider}/{model}" for model in _catalog_models(spec))
+    elif agent_id in {"aider", "goose"}:
+        found.append(os.getenv(f"{agent_id.upper()}_MODEL"))
+    models = [name.strip() for name in found if isinstance(name, str) and name.strip()]
+    return list(dict.fromkeys(models or fallback_models or []))
 
 
 def build_cli_env_overrides(agent_id: str, *, api_key: str = "", base_url: str = "", protocol: str = "") -> dict[str, str]:
@@ -595,7 +638,18 @@ def list_agents(conn=None, probe_versions: bool = False) -> list[dict]:
     profiles = get_agent_profiles(conn)
 
     custom_rows = []
+    saved_models = {}
     if conn is not None:
+        try:
+            for base_id, name in conn.execute("""
+                SELECT COALESCE(NULLIF(base_executor_id, ''), executor_id), model
+                FROM wb_main_agent_rule WHERE kind='cli' AND model != ''
+                ORDER BY executor_id
+            """):
+                saved_models.setdefault(base_id, []).append(name)
+        except sqlite3.OperationalError:
+            # The standalone CLI registry can be used without the rule tables.
+            pass
         try:
             cursor = conn.cursor()
             cursor.execute(
@@ -610,6 +664,12 @@ def list_agents(conn=None, probe_versions: bool = False) -> list[dict]:
                     conn.close()
                 except Exception:
                     pass
+
+    def models_for(agent_id: str) -> list[str]:
+        names = discover_cli_models(agent_id)
+        names.extend(saved_models.get(agent_id, []))
+        names.append(profiles.get(agent_id, {}).get("model_override"))
+        return list(dict.fromkeys(name.strip() for name in names if name and name.strip()))
 
     results = []
 
@@ -684,7 +744,7 @@ def list_agents(conn=None, probe_versions: bool = False) -> list[dict]:
                 "primary": b.get("primary", False),
                 "input_mode": b["input_mode"],
                 "args_template": b["exec_args"],
-                "models": discover_cli_models(b_id, list(b.get("models") or [])),
+                "models": models_for(b_id),
                 "supports_third_party_api": bool(b.get("supports_third_party_api", True)),
                 "api_env_map": b.get("api_env_map", {"api_key": "OPENAI_API_KEY", "base_url": "OPENAI_BASE_URL"}),
                 "default_model": str(b.get("default_model") or ""),
@@ -756,7 +816,7 @@ def list_agents(conn=None, probe_versions: bool = False) -> list[dict]:
                 "primary": False,
                 "input_mode": c_input_mode,
                 "args_template": args_template,
-                "models": [],
+                "models": models_for(c_id),
                 "supports_third_party_api": True,
                 "api_env_map": {"api_key": "OPENAI_API_KEY", "base_url": "OPENAI_BASE_URL"},
                 "default_model": "",
