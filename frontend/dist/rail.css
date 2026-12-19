@@ -49,6 +49,8 @@
 .app .feedback:has([role=alert]){position:fixed;z-index:50;left:50%;bottom:28px;translate:-50% 0;max-width:min(520px,92vw);height:auto;box-shadow:0 6px 24px #263a6026;border-radius:18px;padding:12px 18px;overflow-wrap:anywhere}
 .app .rail .file-row{display:flex;align-items:center;gap:7px;min-width:0;padding:6px 2px;color:#465c7b;font-size:11px}
 .app .rail .file-row>svg{width:14px;height:14px}
+.app .rail .file-row .file-delete{margin-left:auto;flex:none;opacity:0;transition:opacity .12s}
+.app .rail .file-row:hover .file-delete,.app .rail .file-row:focus-within .file-delete{opacity:1}
 @media(max-width:1100px){.app .rail{--rail-pad:9px}.app .navigation,.app .palette,.app .assets{padding-inline:var(--rail-pad)}.app .rail .project-card,.app .rail .tool-btn{gap:6px;padding-inline:6px}}
 @media(prefers-reduced-motion:reduce){.app .rail .project-card,.app .rail .tool-btn{transition:none}}
 .app .rail .rail-icon-action,.app .rail .project-submit{flex:none}

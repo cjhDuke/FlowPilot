@@ -700,6 +700,15 @@ def create_app(database, *, start_auto_sync=False):
             lookup(conn, "project", key)
             return list(map(dict, conn.execute("SELECT id,name FROM asset WHERE project=? ORDER BY rowid", (key,))))
 
+    @app.delete("/api/projects/{key}/files/{file_id}", status_code=204)
+    def delete_file(key: str, file_id: str):
+        with connect() as conn:
+            lookup(conn, "project", key)
+            cursor = conn.execute("DELETE FROM asset WHERE id=? AND project=?", (file_id, key))
+            if cursor.rowcount == 0:
+                raise HTTPException(404, "文件不存在，请刷新页面后再试。")
+        return Response(status_code=204)
+
     @app.post("/api/chat")
     def chat(body: ChatRequest, request: Request):
         session = model_session(request, body.connection)

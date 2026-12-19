@@ -156,3 +156,18 @@ def test_project_boundaries(service):
     assert client.patch(path, json={"name": "新名称"}).status_code == 404
     assert client.put(path + "/workflow", json=flow).status_code == 404
     assert client.delete(path).status_code == 404
+
+
+def test_delete_file(service):
+    client, path, _ = service
+    first = upload(client, path, "需求样例.txt")
+    second = upload(client, path, "课程资料.pdf")
+    assert len(client.get(path + "/files").json()) == 2
+    assert client.delete(path + "/files/" + first).status_code == 204
+    remaining = client.get(path + "/files").json()
+    assert [item["id"] for item in remaining] == [second]
+    # 删除不存在的或不属于本项目的文件文件返回 404
+    assert client.delete(path + "/files/" + first).status_code == 404
+    other = client.post("/api/projects", json={"name": "另一个"}).json()["id"]
+    third = upload(client, f"/api/projects/{other}", "需求样例.txt")
+    assert client.delete(path + "/files/" + third).status_code == 404

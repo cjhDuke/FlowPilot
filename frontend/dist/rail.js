@@ -46,7 +46,7 @@ export function createRail(React, glass, samples, icons) {
       })))
   }
 
-  return function Rail({navigation, files=[], tools={}, busy, sample, add, onUpload, folded, scroll}) {
+  return function Rail({navigation, files=[], tools={}, busy, sample, add, onUpload, onDelete, folded, scroll}) {
     const content=React.useRef(null)
     const [animateOpen,setAnimateOpen]=useState(false)
     React.useLayoutEffect(()=>{
@@ -62,7 +62,7 @@ export function createRail(React, glass, samples, icons) {
       h('div', {className:'rail-content',ref:content},
         h('section', {className:'assets', 'aria-label':'项目文件'},
           h('div', {className:'section-title'}, h('h2', null, '项目文件'), !sample&&h('label', {className:'file-action', title:documentHint}, h(ov), h('span', null, '上传'), h('input', {type:'file', 'aria-label':'上传项目文件', accept:documentTypes, disabled:!!busy, onChange:event=>{const file=event.target.files?.[0];if(file)onUpload(file);event.target.value=''}}))),
-          h('div', {className:'files'}, files.map(file=>h('div', {className:'file-row', title:file.name, key:file.id}, file.name.toLowerCase().endsWith('.pdf')?h(Ov):h(Qc), h('span', null, file.name))), !files.length&&h('p',{className:'subtle'},'MD · TXT · PDF · DOCX · PPTX'))),
+          h('div', {className:'files'}, files.map(file=>h('div', {className:'file-row', title:file.name, key:file.id}, file.name.toLowerCase().endsWith('.pdf')?h(Ov):h(Qc), h('span', null, file.name), !sample&&onDelete&&h(Button, {size:'sm', className:'rail-icon-action file-delete', icon:h(B1), 'aria-label':'删除文件 '+file.name, title:'删除文件', disabled:!!busy, onClick:()=>{if(window.confirm(`删除文件「${file.name}」？`))onDelete(file.id)}}))), !files.length&&h('p',{className:'subtle'},'MD · TXT · PDF · DOCX · PPTX'))),
         h(Projects, {navigation}),
         h('section', {className:'palette', 'aria-label':'工具库'},
           h('div', {className:'section-title'}, h('h2', null, '工具库')),
