@@ -1353,8 +1353,8 @@ def _record_pr(conn, base, action, branch, target, before="", after="", message=
         return
 
 
-def create_pull(conn, body):
-    workspace = _workspace(body.repo, require_upstream=True)
+def create_pull(conn, body, *, workspace=None):
+    workspace = workspace or _workspace(body.repo, require_upstream=True)
     base_path = workspace["path"]
     info = workspace["base"]
     try:

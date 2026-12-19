@@ -570,6 +570,7 @@ class TaskExecutorRef(BaseModel):
 
 
 class MessageCreate(BaseModel):
+    integration: bool = False
     content: str = Field(min_length=1, max_length=12000)
 
 
@@ -3191,7 +3192,8 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
             return
         agent = _public_agent(row)
         messages = _messages(conn, agent_id)
-        if not any(item["id"] == message_id for item in messages):
+        turn = next((item for item in messages if item["id"] == message_id), None)
+        if not turn:
             return
         if not agent.get("executor_kind") or not agent.get("executor_id"):
             with connect() as c2:
@@ -3227,6 +3229,10 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
         worktree_path = agent["worktree_path"]
         assistant_persisted = False
         try:
+            before = None
+            if turn["metadata"].get("integration") and agent["execution_mode"] == "code":
+                import agent_delivery
+                before = agent_delivery.conflict_snapshot(worktree_path)
             if executor_kind == "api":
                 with connect() as api_conn:
                     connection, api_key = _resolve_api_executor(api_conn, agent)
@@ -3324,6 +3330,10 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                 raise codex_main_agent.MainAgentCancelled("主 Agent 执行已取消。")
             metadata["elapsed_ms"] = int((time.monotonic() - started) * 1000)
             with connect() as conn:
+                if before is not None:
+                    report = agent_delivery.integration_report(conn, message_id, worktree_path, before)
+                    conn.execute("UPDATE wb_main_agent_message SET metadata=? WHERE id=?",
+                                 (json.dumps({**turn["metadata"], "report": report}, ensure_ascii=False), message_id))
                 if not assistant_persisted:
                     _insert_message(
                         conn, agent_id, "assistant", content, metadata,
@@ -3416,6 +3426,8 @@ def _validate_selection(conn, payload: ExecutorChoice) -> tuple[str, str, str, s
 
 
 def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
+    import agent_delivery
+    agent_delivery.register(router, connect)
     with connect() as conn:
         init_tables(conn)
         interrupted = conn.execute(
@@ -4055,7 +4067,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
                     agent_id,
                     "user",
                     payload.content.strip(),
-                    "{}",
+                    json.dumps({"integration": True}) if payload.integration else "{}",
                     timestamp,
                 ),
             )
