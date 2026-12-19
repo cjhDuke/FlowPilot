@@ -276,7 +276,8 @@ def _clean_orig_slice(s):
 
 def verify_quote(quote, text):
     if not quote:
-        raise ValueError("模型引用无法在原文定位，未生成报告：" + quote[:80])
+        raise ValueError("模型引用无法在原文定位，未生成报告：" + quote[:80]
+                         + "。请重试一次；仍失败请更换模型，或改用本地规则评审。")
     if quote in text:
         return _clean_orig_slice(quote)
         
@@ -317,7 +318,8 @@ def verify_quote(quote, text):
         orig_end = core_text_spans[idx + len(core_quote) - 1][1]
         return _clean_orig_slice(text[orig_start:orig_end])
         
-    raise ValueError("模型引用无法在原文定位，未生成报告：" + quote[:80])
+    raise ValueError("模型引用无法在原文定位，未生成报告：" + quote[:80]
+                     + "。请重试一次；仍失败请更换模型，或改用本地规则评审。")
 
 
 SUMMARIZE_CHUNK_CHARS = 3500

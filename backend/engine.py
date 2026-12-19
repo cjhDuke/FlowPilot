@@ -96,7 +96,7 @@ def compile_graph(flow):
         nodes[node.id] = node
         parents[node.id], children[node.id] = [], []
     if not nodes:
-        raise ValueError("画布为空")
+        raise ValueError("画布为空，请先在画布上添加至少一个节点再保存或运行。")
     for edge in flow.edges:
         source, target = edge.source, edge.target
         if source not in nodes or target not in nodes:
@@ -116,7 +116,8 @@ def compile_graph(flow):
             if not remaining[child]:
                 ready.append(child)
     if len(order) != len(nodes):
-        raise ValueError("环路阻塞节点：" + "、".join(key for key in nodes if remaining[key]))
+        raise ValueError("环路阻塞节点：" + "、".join(key for key in nodes if remaining[key])
+                         + "。工作流必须无环，请删除这些节点之间形成回路的其中一条连线。")
     for node in order:
         low, high = TOOLS[node.tool]["inputs"]
         if not low <= len(parents[node.id]) <= high:
@@ -143,17 +144,17 @@ def read_document(filename, content):
     elif suffix == "pptx":
         result = extract_pptx(content)
     elif suffix in {"doc", "ppt"}:
-        raise ValueError(f"不支持旧版 {suffix.upper()} 格式，请先转换为 DOCX 或 PPTX")
+        raise ValueError(f"不支持旧版 {suffix.upper()} 格式，请先用 Office/WPS 另存为 DOCX 或 PPTX 后重新上传")
     elif suffix == "pdf":
         try:
             reader = PdfReader(BytesIO(content))
             if reader.is_encrypted:
-                raise ValueError("不支持加密 PDF")
+                raise ValueError("不支持加密 PDF，请先去除文档密码或另存为未加密的 PDF 后重新上传")
             result = "\n".join(page.extract_text() or "" for page in reader.pages)
         except PyPdfError as error:
-            raise ValueError(f"PDF 解析失败：{error}") from error
+            raise ValueError(f"PDF 解析失败：{error}。若这是扫描件或图片版 PDF，请另存为文字版 PDF 或 TXT 后重新上传") from error
     else:
-        raise ValueError("不支持的文档格式")
+        raise ValueError("不支持的文档格式，请上传 TXT、MD、Markdown、文本型 PDF、DOCX 或 PPTX")
     if not result.strip():
         raise ValueError("未读取到文本；请使用非空文本或包含正文内容的文档")
     return result
