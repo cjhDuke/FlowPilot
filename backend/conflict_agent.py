@@ -12,6 +12,7 @@ from pydantic import BaseModel
 
 import cli_agents
 import github_pr
+import git_tree
 import key_store
 import kanban
 from harness.cli_runner import run_cli_harness
@@ -254,7 +255,20 @@ class CompleteBody(BaseModel):
     force: bool = False
 
 
-def _merge_pr(conn, s, method="merge"):
+def _check_workspace(session):
+    root = Path(session["repo_root"]).resolve()
+    try:
+        path, tree = git_tree._worktree_at(root, session["worktree_path"])
+        if (path == root or tree["label"] == "主工作树" or tree["locked"]
+                or tree["branch"] != session["branch"] or tree["branch"] in ("main", "master")
+                or tree["dirty"] != 0 or git_tree._operation_blocker(path)):
+            raise HTTPException(409, "需要干净、未锁定且分支匹配的独立 PR 工作树。")
+        return git_tree._branch_tip(root, tree["branch"])[1]
+    except git_tree.GitError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+def _merge_pr(conn, s, method="merge", *, expected_sha=""):
     if method not in ("merge", "squash", "rebase"):
         raise HTTPException(422, "合并方式必须是 merge、squash 或 rebase")
     if s["status"] in ("queued", "running", "cancelling") or s["pr_state"] == "merged":
@@ -282,9 +296,7 @@ def _merge_pr(conn, s, method="merge"):
         return number
 
     def find_or_create_pull():
-        res = github_pr.list_pulls(conn, repo=repo, state="open")
-        pulls = res.get("pulls", []) if isinstance(res, dict) else list(res or [])
-        found = next((p for p in pulls if (p.get("head") or {}).get("ref") == s.get("branch")), None)
+        found = github_pr.find_branch_pull(conn, repo, s["branch"], s.get("base_branch") or "main")
         if found:
             return save_pull(found)
         created = github_pr.create_pull(conn, github_pr.PullCreate(
@@ -298,14 +310,14 @@ def _merge_pr(conn, s, method="merge"):
         pr_number = find_or_create_pull()
     try:
         merged = github_pr.merge_pull(conn, int(pr_number), github_pr.PullMergeRequest(
-            repo=repo, method=method, confirm=True, expected_head=s["branch"], expected_base=s["base_branch"]))
+            repo=repo, method=method, confirm=True, expected_head=s["branch"], expected_base=s["base_branch"], expected_sha=expected_sha))
     except github_pr.GitHubError as exc:
         message = str(exc)
         if exc.status_code != 404 and "Not Found" not in message and "不存在" not in message:
             raise
         pr_number = find_or_create_pull()
         merged = github_pr.merge_pull(conn, int(pr_number), github_pr.PullMergeRequest(
-            repo=repo, method=method, confirm=True, expected_head=s["branch"], expected_base=s["base_branch"]))
+            repo=repo, method=method, confirm=True, expected_head=s["branch"], expected_base=s["base_branch"], expected_sha=expected_sha))
     cleanup = (merged or {}).get("worktree_cleanup") or {"deleted": False}
     if cfg.get("auto_cleanup_worktree") and not cleanup.get("deleted"):
         cleanup = cleanup_worktree_for_branch(repo, branch=s.get("branch", ""),
@@ -411,6 +423,9 @@ def register(router: APIRouter, connect, database, wb_scheduler):
             if not s: raise HTTPException(404,"冲突会话不存在")
             if s["status"] in ("queued","running"): raise HTTPException(409,"会话正在运行")
             if not s["worktree_path"] or not Path(s["worktree_path"]).is_dir(): raise HTTPException(409,"PR 工作树不存在")
+            if s["pr_state"] == "merged":
+                raise HTTPException(409, "该 PR 已合并。")
+            _check_workspace(s)
             cli=body.cli_id or cfg["cli_id"]; model=body.model if body.model is not None else cfg["model"]; effort=body.reasoning_effort if body.reasoning_effort is not None else cfg["reasoning_effort"]
             s.update(cli_id=cli,model=model,reasoning_effort=effort)
             conn.execute("UPDATE wb_conflict_session SET status='queued',cli_id=?,provider_mode=?,provider_id=?,model=?,reasoning_effort=?,updated=? WHERE id=?",(cli,body.provider_mode or cfg["provider_mode"],body.provider_id or cfg["provider_id"],model,effort,_now(),session_id)); conn.commit()
@@ -479,16 +494,20 @@ def register(router: APIRouter, connect, database, wb_scheduler):
                     status = "cancelled" if cancelled else ("completed" if outcome.ok else "failed")
                     db.execute("UPDATE wb_conflict_session SET status=?,last_error=?,last_output=?,updated=? WHERE id=?",(status,"用户已取消执行" if cancelled else outcome.error or "",text,_now(),session_id)); db.commit()
                     current=_session(db,session_id)
-                    if not cancelled and outcome.ok and _config(db).get("auto_merge_pr"):
+                    if not cancelled and outcome.ok and cfg["auto_merge_pr"] and _config(db).get("auto_merge_pr"):
                         try:
-                            _merge_pr(db, current)
+                            if not cfg["auto_test"] or not cfg["auto_commit_push"]:
+                                raise ValueError("自动合并需要开启测试和提交推送。")
+                            _merge_pr(db, current, expected_sha=_check_workspace(current))
                         except Exception as exc:
                             _add_event(db, session_id, "error", "自动合并 PR 失败", str(exc)[:2000])
                             _message(db, session_id, "system", f"冲突解决已完成，但自动合并 PR 失败：{exc}")
                     elif not cancelled and current.get("pr_number") and current.get("repo_root"):
                         try:
                             pull=github_pr.get_pull(db,int(current["pr_number"]),repo=current["repo_root"])["pull"]
-                            if pull.get("merged") and _config(db)["auto_cleanup_worktree"]: _finish(db,current,force=True)
+                            if (pull.get("merged") and pull["head"]["ref"] == current["branch"]
+                                    and pull["base"]["ref"] == current["base_branch"] and _config(db)["auto_cleanup_worktree"]):
+                                _finish(db,current,force=True)
                         except Exception: pass
             except Exception as exc:
                 with _ACTIVE_LOCK: cancelled = bool(_ACTIVE_RUNS.get(session_id, {}).get("cancelled"))

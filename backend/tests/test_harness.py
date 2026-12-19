@@ -17,6 +17,7 @@ import providers
 from main import create_app
 from harness.sandbox import (
     WorkspaceSandbox,
+    _test_summary,
     SandboxViolationError,
     workspace_write_lock,
     validate_command,
@@ -500,3 +501,64 @@ def test_api_harness_graceful_finalize_on_max_rounds(tmp_path, monkeypatch):
     assert call_counts["with_tools"] == 3
     assert call_counts["without_tools"] == 1
 
+
+
+@pytest.mark.parametrize("ending", ["\n", "\r\n"])
+def test_agent_keeps_source_line_endings(tmp_path, ending):
+    box = WorkspaceSandbox("integration", str(tmp_path), mode="code")
+    path = tmp_path / "金额.py"
+    path.write_bytes(("first" + ending + "old" + ending).encode("utf-8"))
+    result = box.write_file(path.name, "first\r\n金额")
+    assert result["bytes_written"] == path.stat().st_size
+    assert path.read_bytes() == f"first{ending}金额{ending}".encode("utf-8")
+    assert box.edit_file(path.name, "first\n金额", "a\r\nb")["ok"]
+    assert path.read_bytes() == f"a{ending}b{ending}".encode("utf-8")
+    assert box.write_file("new.py", "a\r\nb\n")["ok"]
+    assert (tmp_path / "new.py").read_bytes() == b"a\nb\n"
+
+
+@pytest.mark.parametrize("cmd,output,expected", [
+    ("python -B -m unittest -v", "Ran 5 tests in 0.001s\n\nOK\n", (5, 5)),
+    ("python -m unittest", "Ran 5 tests in 0.2s\n\nFAILED (failures=1, skipped=1)", (3, 5)),
+    ("pytest -q", "=== 1 failed, 3 passed, 2 skipped in 0.2s ===", (3, 6)),
+    ("npm test", "ℹ tests 117\nℹ pass 117\nℹ fail 0", (117, 117)),
+    ("node --test", "ℹ tests 9\nℹ pass 8\nℹ fail 1", (8, 9)),
+])
+def test_command_test_counts(cmd, output, expected):
+    assert _test_summary(cmd, output) == {"passed": expected[0], "total": expected[1]}
+    assert _test_summary("git diff", output) is None
+    assert _test_summary(cmd, "output incomplete") == {}
+
+
+def test_integration_report_tracks_remaining_files_and_latest_test(tmp_path, monkeypatch):
+    import agent_delivery
+
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    main_agents.init_tables(conn)
+    remaining = ["金额.py"]
+    monkeypatch.setattr(agent_delivery, "_unmerged", lambda path: remaining.copy())
+    source = tmp_path / "金额.py"
+    source.write_text("<<<<<<< ours\nA\n=======\nB\n>>>>>>> theirs\n", encoding="utf-8")
+    before = agent_delivery.conflict_snapshot(tmp_path)
+
+    def command(turn, output):
+        data = {"command": "pytest", "tests": _test_summary("pytest", output)}
+        conn.execute("""INSERT INTO wb_main_agent_event(id,agent_id,turn_message_id,kind,data,created)
+                        VALUES(hex(randomblob(16)), 'agent', ?, 'command', ?, '')""",
+                     (turn, json.dumps(data)))
+
+    command("now", "1 failed, 3 passed in 0.04s")
+    command("other", "8 passed in 0.09s")
+    failed = agent_delivery.integration_report(conn, "now", tmp_path, before)
+    assert failed["remaining"] == ["金额.py"]
+    assert failed["test"]["tests"] == {"passed": 3, "total": 4}
+    remaining.clear()
+    source.write_text("A + B\n", encoding="utf-8")
+    command("now", "collection interrupted")
+    report = agent_delivery.integration_report(conn, "now", tmp_path, before)
+    assert report["test"]["tests"] == {}
+    assert report["remaining"] == []
+    assert "-<<<<<<< ours" in report["changes"][0]["diff"]
+    assert "+A + B" in report["changes"][0]["diff"]
+    conn.close()

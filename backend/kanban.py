@@ -57,6 +57,7 @@ class CardPatch(BaseModel):
 
 class ClaimRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    sync_main: bool = False
 
     path: str = Field(default="", max_length=4096)
     branch: str = Field(default="", max_length=200)

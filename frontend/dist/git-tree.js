@@ -4272,7 +4272,7 @@ export function createGitTree(React, glass, request, Choice) {
       }
     }, [path, githubStatus?.connected, forkReady, githubRevision, refresh])
     const prNeedsUpstream = !!githubStatus && !githubStatus.repository_error && !forkReady
-      && (githubStatus.upstream_required || githubStatus.fork)
+      && githubStatus.upstream_required === true
     const integrationItems = useMemo(() => [
       {value: '', label: '自动选择集成分支'},
       ...(topo?.refs || []).filter(item => item.group === 'branch' || item.group === 'remote')
@@ -4329,15 +4329,15 @@ export function createGitTree(React, glass, request, Choice) {
                 : '登录 GitHub',
               'aria-label': 'GitHub 登录状态'}),
           btn(prNeedsUpstream ? '配置原始仓库'
-            : githubStatus?.connected && forkReady && openGithubPullCount
+            : githubStatus?.connected && githubStatus.repository && openGithubPullCount
               ? `PR · ${openGithubPullCount}` : 'PR',
           () => openGitHub('list'),
           {size: 'sm',
-            className: 'gt-pr-trigger' + (githubStatus?.connected && forkReady ? ' on' : '')
+            className: 'gt-pr-trigger' + (githubStatus?.connected && githubStatus.repository ? ' on' : '')
               + (prNeedsUpstream ? ' setup' : ''),
             title: prNeedsUpstream
               ? '尚未配置原始 GitHub 仓库（upstream），点击查看配置方法'
-              : githubStatus?.connected && forkReady
+              : githubStatus?.connected && githubStatus.repository
                 ? '查看 Pull Requests 或创建新的 PR'
                 : '配置 GitHub 并管理 Pull Request'}),
           btn(null, () => {

@@ -84,7 +84,8 @@ def _bind_and_produce_change(client, headers, repo_dir: Path, content: str, goal
     })
     assert start.status_code == 200, start.text
 
-    for _ in range(80):
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
         detail = client.get(f"/api/workbench/changes/{task['id']}", headers=headers).json()
         if detail["status"] in ("produced", "failed"):
             assert detail["status"] == "produced", detail

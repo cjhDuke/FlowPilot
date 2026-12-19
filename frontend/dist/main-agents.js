@@ -95,6 +95,23 @@ function modeLabel(agent) {
   return agent?.execution_mode === 'readonly' ? '只读' : '可在 Worktree 读写'
 }
 
+// 同一次 run_command 先记录退出码，再记录工具结果。按轮次和子任务配对，保留两条原始日志。
+export function failedEvents(events) {
+  const failures = new Set()
+  const previous = new Map()
+  for (const event of events) {
+    const {kind, data} = event
+    const key = JSON.stringify([event.turn_message_id, event.task_id, event.actor])
+    const prior = previous.get(key)
+    previous.set(key, event)
+    if (kind === 'tool_result' && data?.name === 'run_command' && prior?.kind === 'command' &&
+        failures.has(prior) && prior.data?.exit_code === data.result?.exit_code) continue
+    if (kind === 'error' || data?.ok === false || data?.result?.ok === false ||
+        (data?.exit_code != null && data.exit_code !== 0)) failures.add(event)
+  }
+  return failures
+}
+
 export function createMainAgents(React, glass, Choice) {
   const ConflictAgent = createConflictAgent(React, glass, Choice, request)
   const h = React.createElement
@@ -340,7 +357,7 @@ export function createMainAgents(React, glass, Choice) {
       h('div', {className: 'ma-message-head'}, h('strong', null, title), h('span', null, formatTime(at))),
       ...content)
     const calls = events.filter(e => e.kind === 'tool_call').length
-    const failures = events.filter(e => e.kind === 'error' || e.data?.result?.ok === false || (e.data?.exit_code != null && e.data.exit_code !== 0)).length
+    const failures = failedEvents(events).size
     const commands = events.filter(e => e.kind === 'command').length
     return h('main', {className: 'ma-workspace ma-child-thread', 'aria-label': '子 Agent 会话'},
       h('header', {className: 'ma-child-header'},
@@ -454,9 +471,9 @@ export function createMainAgents(React, glass, Choice) {
   function EventSummary({events}) {
     const [open, setOpen] = useState(false)
     const count = kind => events.filter(e => e.kind === kind).length
-    const failed = e => e.kind === 'error' || e.data?.ok === false ||
-      e.data?.result?.ok === false || (e.data?.exit_code != null && e.data.exit_code !== 0)
-    const errors = events.filter(failed).length
+    const failures = failedEvents(events)
+    const failed = e => failures.has(e)
+    const errors = failures.size
     return h('details', {className: 'ma-terminal-log ma-run-log', onToggle: e => setOpen(e.currentTarget.open)},
       h('summary', null,
         h('strong', null, '执行过程'),
@@ -472,9 +489,47 @@ export function createMainAgents(React, glass, Choice) {
           h('pre', null, [ev.title, ev.detail, ev.data?.command].filter(Boolean).join('\n'))))))
   }
 
+  function IntegrationReport({report}) {
+    const {initial, remaining, changes, test} = report
+    const {passed, total} = test?.tests || {}
+    const rate = total ? Math.floor(passed / total * 1000) / 10 : null
+    const status = report.error ? '未能读取 Git 状态'
+      : remaining.length ? '仍有 ' + remaining.length + ' 个冲突文件'
+        : initial ? '已解决 ' + initial + ' 个冲突文件' : '无未合并文件'
+    return h('section', {className: 'ma-integration', 'aria-label': '集成检查'},
+      h('div', {className: 'ma-integration-head'},
+        h('strong', null, '集成检查'),
+        h('span', {className: report.error || remaining.length ? 'is-warning' : 'is-clear'}, status)),
+      report.error && h('p', {className: 'is-warning'}, report.error),
+      remaining?.length > 0 && h('p', null, remaining.join('、')),
+      h('div', {className: 'ma-test-meter'},
+        h('span', null, '最近一次测试'),
+        rate === null ? h('span', null, '没有可统计的测试结果')
+          : h(React.Fragment, null,
+            h('div', {className: 'ma-pass-track', role: 'progressbar', 'aria-label': '测试通过率',
+              'aria-valuenow': passed, 'aria-valuemax': total, 'aria-valuetext': rate + '%'},
+              h('span', {style: {width: (100 * passed / total) + '%'}})),
+            h('strong', null, passed, ' / ', total, ' 通过 · ', rate, '%'))),
+      test && h('code', {className: test.exit_code ? 'is-warning' : ''},
+        test.command, ' · 退出码 ', test.exit_code),
+      changes.length > 0 && h('details', {className: 'ma-terminal-log ma-integration-diff'},
+        h('summary', null, '查看冲突处理前后对比', initial > changes.length && '（仅展示前 10 个文件）'),
+        changes.map(change => h('div', {key: change.path},
+          h('strong', null, change.path),
+          change.diff ? h('pre', null, change.diff.split('\n').map((line, i) =>
+            h('span', {key: i, className: line.startsWith('+') ? 'added' : line.startsWith('-') ? 'removed' : ''}, line, '\n')))
+            : h('p', null, change.error || '文件内容未变化'),
+          change.truncated && h('p', null, '差异过长，仅展示前 6000 个字符。')))))
+  }
+
   function groupLogMessages(messages) {
     const rows = []
+    let reportRow
     for (const message of messages) {
+      if (message.role === 'user') {
+        if (reportRow) rows.push(reportRow)
+        reportRow = message.metadata?.report && {id: message.id + '-report', report: message.metadata.report}
+      }
       const {event, tool} = message.metadata || {}
       const label = {
         command_call: '终端记录',
@@ -496,6 +551,7 @@ export function createMainAgents(React, glass, Choice) {
       if (last?.logTitle === title) last.entries.push(message)
       else rows.push({id: message.id, logTitle: title, entries: [message]})
     }
+    if (reportRow) rows.push(reportRow)
     return rows
   }
 
@@ -586,6 +642,80 @@ export function createMainAgents(React, glass, Choice) {
       h('pre', null, detail || message.content || '（无内容）'))
   }
 
+  function DeliveryPanel({agent, close, prepare}) {
+    const [summary, setSummary] = useState('')
+    const [tests, setTests] = useState('')
+    const [integration, setIntegration] = useState(null)
+    const [picks, setPicks] = useState([])
+    const [pending, setPending] = useState(false)
+    const [problem, setProblem] = useState('')
+    const [created, setCreated] = useState(null)
+    const [batch, setBatch] = useState(null)
+    const url = '/main-agents/' + agent.id
+    async function run(action) {
+      setProblem('')
+      setPending(true)
+      try { await action() } catch (err) { setProblem(err.message) }
+      finally { setPending(false) }
+    }
+    function publish() {
+      run(async () => setCreated(await request(url + '/delivery', {
+        method: 'POST', body: JSON.stringify({branch: agent.branch, summary, tests}),
+      })))
+    }
+    function refresh() {
+      run(async () => {
+        setPicks([])
+        setIntegration(await request(url + '/integration'))
+      })
+    }
+    function stage() {
+      run(async () => setBatch(await request(url + '/integration', {
+        method: 'POST', body: JSON.stringify({branch: agent.branch, pulls: picks}),
+      })))
+    }
+    return h(glass.Modal, {open: true, className: 'fp-dialog ma-delivery',
+      title: integration ? '集成工作台' : '交付需求',
+      onOpenChange: open => { if (!open && !pending) close() },
+      footer: h(React.Fragment, null,
+        h(Button, {size: 'sm', disabled: pending, onClick: close}, '关闭'),
+        batch ? h(Button, {onClick: () => prepare(batch.prompt)}, '交给集成 Agent · 预览任务')
+          : integration ? h(Button, {disabled: pending || !picks.length || !agent.executor_kind || agent.execution_mode !== 'code',
+              onClick: stage}, pending ? '处理中…' : '确认试合并到当前工作树')
+          : !created && h(Button, {onClick: publish, disabled: pending || !summary.trim() || !tests.trim()},
+              pending ? '处理中…' : '验收并推送创建 PR'))},
+      h('div', {className: 'ma-delivery-body'},
+        h('strong', null, agent.requirement_title),
+        h('code', null, agent.branch, ' · ', agent.worktree_path),
+        problem && h('div', {role: 'alert', className: 'ma-notice error'}, problem),
+        batch ? h(React.Fragment, null,
+          ...batch.results.map(r => h('div', {key: r.number}, h('strong', null, '#' + r.number + ' · ' + r.status),
+            h('p', null, r.conflicts.join('、') || r.error))),
+          batch.results.length < picks.length && h('p', null, '已暂停，剩余 PR 尚未应用。'),
+          h('p', null, '结果留在当前工作树。下一步只填入草稿，核对后发送，交给此会话处理冲突并运行测试。'))
+        : integration ? h(React.Fragment, null,
+          h('div', null, h(Button, {size: 'sm', disabled: pending, onClick: () => setIntegration(null)}, '返回交付'),
+            h(Button, {size: 'sm', disabled: pending, onClick: refresh}, '刷新 PR')),
+          h('p', null, integration.repo, ' → main · 仅在干净、与最新 main 一致的独立集成分支上操作。按勾选顺序应用变更并暂存，遇冲突暂停，不提交、不推送。请核对 PR 来源与内容。'),
+          (!agent.executor_kind || agent.execution_mode !== 'code') && h('p', null, '试合并需要先配置可读写的主执行器。'),
+          !integration.pulls.length && h('p', null, '暂无目标为 main 的开放 PR。'),
+          ...integration.pulls.map(pr => {
+            const pos = picks.findIndex(p => p.number === pr.number)
+            const blocked = pr.draft ? '草稿' : !pr.body.trim() ? '缺少描述' : pr.head.ref === agent.branch ? '当前分支' : ''
+            return h('article', {key: pr.number},
+              h('label', null, h('input', {type: 'checkbox', checked: pos >= 0, disabled: pending || !!blocked,
+                onChange: () => setPicks(pos < 0 ? [...picks, {number: pr.number, sha: pr.head.sha}] : picks.filter(p => p.number !== pr.number))}),
+                pos >= 0 && (pos + 1) + '. ', '#' + pr.number + ' ' + pr.title, blocked && ' · ' + blocked),
+              h('details', null, h('summary', null, pr.head.label, ' · ', pr.head.sha.slice(0,8)), h('p', null, pr.body)))
+          }))
+        : created ? h('p', null, '已转入待合并，已创建 PR #', created.number, ' · ', created.html_url)
+        : h(React.Fragment, null,
+          h('p', null, '验收通过后，将已提交的分支推送至 GitHub，自动关联本需求并向 main 创建 PR。功能分支无需提前合并 main。'),
+          h('label', null, '完成内容', h('textarea', {value: summary, disabled: pending, onChange: e => setSummary(e.target.value), placeholder: '说明实现了哪些需求、修改范围和限制'})),
+          h('label', null, '验证情况', h('textarea', {value: tests, disabled: pending, onChange: e => setTests(e.target.value), placeholder: '实际测试命令、结果和未验证项'})),
+          h(Button, {size: 'sm', disabled: pending, onClick: refresh}, '我是集成人 · 查看待集成 PR'))))
+  }
+
   return function MainAgents({
     initialAgentId = '',
     initialTab = 'main', onTabChange, conflictRequirementId = '', onConsumedConflictRequirement, onOpenKanban,
@@ -594,6 +724,7 @@ export function createMainAgents(React, glass, Choice) {
     onViewChange,
     initialView = 'setup',
   } = {}) {
+    const [deliveryId, setDeliveryId] = useState('')
     const [agents, setAgents] = useState([])
     const [tab, setTab] = useState(initialTab)
     useEffect(() => { setTab(initialTab) }, [initialTab])
@@ -609,8 +740,10 @@ export function createMainAgents(React, glass, Choice) {
     const [showTasks, setShowTasks] = useState(false)
     const [notice, setNotice] = useState('')
     const [drafts, setDrafts] = useState({})
-    const draft = drafts[selectedId] || ''
-    const setDraft = value => setDrafts(items => ({...items, [selectedId]: value}))
+    const draft = drafts[selectedId]?.text || ''
+    const setDraft = (text, integration = drafts[selectedId]?.integration) => setDrafts(items => ({
+      ...items, [selectedId]: {text, integration: !!text && integration},
+    }))
     const [sending, setSending] = useState(false)
     const [cancelling, setCancelling] = useState(false)
     const [selectionBusy, setSelectionBusy] = useState('')
@@ -715,6 +848,7 @@ export function createMainAgents(React, glass, Choice) {
       setTraceId('')
       setTreeOpen(true)
       setShowTasks(false)
+      setDeliveryId('')
       loadDetail(selectedId)
       const timer = setInterval(() => loadDetail(selectedId, true), 2500)
       return () => clearInterval(timer)
@@ -852,7 +986,7 @@ export function createMainAgents(React, glass, Choice) {
       try {
         await request(`/main-agents/${selectedId}/messages`, {
           method: 'POST',
-          body: JSON.stringify({content}),
+          body: JSON.stringify({content, integration: drafts[selectedId]?.integration}),
         })
         setDraft('')
         setNotice('消息已发给主 Agent，正在后台执行。')
@@ -1292,6 +1426,14 @@ export function createMainAgents(React, glass, Choice) {
                   onClick: () => changeView('conversation'),
                 }, '进入主 Agent 会话')),
 
+              deliveryId === selected.id && h(DeliveryPanel, {
+                agent: selected, close: () => setDeliveryId(''),
+                prepare: prompt => {
+                  setDraft(draft ? draft + '\n\n' + prompt : prompt, true)
+                  setDeliveryId('')
+                  changeView('conversation')
+                },
+              }),
               h('section', {className: 'ma-panel ma-chat-panel'},
                 h('div', {className: 'ma-panel-head'},
                   h('div', null,
@@ -1303,6 +1445,9 @@ export function createMainAgents(React, glass, Choice) {
                   h('div', {className: 'ma-chat-panel-tools'},
                     tasks.length > 0 && h(Button, {type: 'button', size: 'sm', onClick: expandTasks},
                       '子任务 ', activeTasks.length ? activeTasks.length + ' 执行中' : tasks.length),
+                    !archived && selected.workspace_exists && h(Button, {
+                      type: 'button', size: 'sm', disabled: busy, onClick: () => setDeliveryId(selected.id),
+                    }, '交付与集成'),
                     view === 'conversation'
                       && h(Button, {type: 'button', size: 'sm', onClick: () => changeView('setup')}, '执行器配置'))),
                 acceptedNotice && h('div', {className: 'ma-accept-notice'},
@@ -1322,6 +1467,7 @@ export function createMainAgents(React, glass, Choice) {
                         ? `当前使用 ${executorSummary(selected)}。发送后主 Agent 会在执行中判断是否拆分任务，按子任务类型派发给子 Agent，并跟踪进度、整合结果。`
                         : '可以从上面的模型 API 或 CLI Harness 中选择，不会自动启动任务。'))),
                   groupLogMessages(messages).map(message => {
+                    if (message.report) return h(IntegrationReport, {key: message.id, report: message.report})
                     if (message.entries) return h(ActivityLog, {key: message.id, title: message.logTitle, entries: message.entries})
                     const event = message.metadata?.event || ''
                     if (event === 'route') return h(RouteMessage, {key: message.id, message})
@@ -1349,7 +1495,9 @@ export function createMainAgents(React, glass, Choice) {
                         h('span', null, formatTime(message.created))),
                       message.role === 'assistant'
                         ? h(AgentReply, {text: message.content})
-                        : h('div', {className: 'ma-message-body'}, message.content))
+                        : message.metadata?.integration
+                          ? h('details', {className: 'ma-message-body'}, h('summary', null, '集成任务 · 查看原始要求'), message.content)
+                          : h('div', {className: 'ma-message-body'}, message.content))
                   }),
                   events.length > 0 && h(EventSummary, {events, key: selectedId}),
                   tasks.length > 0 && h('section', {className: 'ma-task-board'},

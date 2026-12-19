@@ -164,6 +164,44 @@ def diff_worktree_snapshots(before: dict[str, str], after: dict[str, str]) -> li
     return changes
 
 
+def _test_summary(command: str, output: str) -> dict | None:
+    # None 表示普通命令，空字典表示测试启动了但没有可用的统计，不沿用上次的数字。
+    if re.search(r"\bunittest\b", command):
+        match = re.search(r"(?m)^Ran (\d+) tests? in .+\n\s*(OK|FAILED)(?: \(([^)]*)\))?\s*$", output)
+        if match:
+            total = int(match[1])
+            other = sum(map(int, re.findall(r"=(\d+)", match[3] or "")))
+            if total >= other and (other or match[2] == "OK"):
+                return {"total": total, "passed": total - other}
+        return {}
+    if re.search(r"\bpytest\b", command):
+        lines = re.findall(r"(?m)^=* *([\d\w ,]+) in [\d.]+s.*$", output)
+        if lines:
+            counts = {k: int(n) for n, k in re.findall(r"(\d+) (\w+)", lines[-1])}
+            total = sum(counts.get(k, 0) for k in ("passed", "failed", "error", "errors", "skipped", "xfailed", "xpassed"))
+            if total:
+                return {"total": total, "passed": counts.get("passed", 0)}
+        return {}
+    if ("--test" in command and "node" in command) or re.search(r"\b(?:npm|pnpm|yarn)\s+(?:run\s+)?test\b", command):
+        counts = dict(re.findall(r"(?m)^[#ℹ] (tests|pass) (\d+)\s*$", output))
+        if "tests" in counts and "pass" in counts:
+            return {"total": int(counts["tests"]), "passed": int(counts["pass"])}
+        return {}
+    return None
+
+
+def _write_source(target: Path, content: str, original: str) -> int:
+    # Python 的默认文本模式会在 Windows 上把 LF 隐式改成 CRLF。
+    first = re.search(r"\r\n|\n|\r", original)
+    newline = first.group() if first else "\n"
+    text = content.replace("\r\n", "\n").replace("\r", "\n")
+    if original.endswith(("\n", "\r")) and text and not text.endswith("\n"):
+        text += "\n"
+    if original.startswith("\ufeff") and not text.startswith("\ufeff"):
+        text = "\ufeff" + text
+    return target.write_bytes(text.replace("\n", newline).encode("utf-8"))
+
+
 class WorkspaceSandbox:
     def __init__(
         self,
@@ -357,14 +395,14 @@ class WorkspaceSandbox:
             target = resolve_workspace_path(self.worktree_path, path, allow_missing=True)
             with workspace_write_lock(self.agent_id):
                 target.parent.mkdir(parents=True, exist_ok=True)
-                with open(target, "w", encoding="utf-8") as f:
-                    f.write(content)
+                original = target.read_bytes().decode("utf-8") if target.exists() else ""
+                size = _write_source(target, content, original)
 
             rel = Path(target).relative_to(Path(self.worktree_path)).as_posix()
             fc = {"path": rel, "action": "write"}
             self.file_changes.append(fc)
-            self._emit("file_change", f"写入文件: {rel}", detail=f"大小: {len(content)} 字节", data=fc)
-            return {"ok": True, "path": rel, "bytes_written": len(content)}
+            self._emit("file_change", f"写入文件: {rel}", detail=f"大小: {size} 字节", data=fc)
+            return {"ok": True, "path": rel, "bytes_written": size}
         except Exception as e:
             return {"ok": False, "error": str(e)}
 
@@ -377,9 +415,9 @@ class WorkspaceSandbox:
                 return {"ok": False, "error": f"文件不存在: {path}"}
 
             with workspace_write_lock(self.agent_id):
-                with open(target, "r", encoding="utf-8", errors="replace") as f:
-                    content = f.read()
-
+                original = target.read_bytes().decode("utf-8")
+                content = original.replace("\r\n", "\n")
+                old_text = old_text.replace("\r\n", "\n")
                 count = content.count(old_text)
                 if count == 0:
                     return {"ok": False, "error": "未找到需要替换的文本 (old_text)"}
@@ -387,8 +425,7 @@ class WorkspaceSandbox:
                     return {"ok": False, "error": f"old_text 匹配到 {count} 处，必须提供足够的上下文使其唯一"}
 
                 new_content = content.replace(old_text, new_text, 1)
-                with open(target, "w", encoding="utf-8") as f:
-                    f.write(new_content)
+                _write_source(target, new_content, original)
 
             rel = Path(target).relative_to(Path(self.worktree_path)).as_posix()
             fc = {"path": rel, "action": "edit"}
@@ -442,6 +479,7 @@ class WorkspaceSandbox:
             else:
                 code, out, err = _do_run()
 
+            tests = _test_summary(command, out[-4096:] + "\n" + err[-4096:])
             if len(out) > 12000:
                 out = out[:12000] + "\n...[stdout truncated]"
             if len(err) > 12000:
@@ -449,7 +487,8 @@ class WorkspaceSandbox:
 
             cmd_info = {"command": command, "exit_code": code}
             self.commands.append(cmd_info)
-            self._emit("command", f"执行命令: {command}", detail=f"退出码: {code}", data={"command": command, "exit_code": code})
+            self._emit("command", f"执行命令: {command}", detail=f"退出码: {code}",
+                       data={**cmd_info, "tests": tests})
 
             return {
                 "ok": code == 0,

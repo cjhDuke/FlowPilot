@@ -2215,7 +2215,7 @@ def create_worktree(repo=None, path="", branch="", create=True, start="HEAD",
             "base_sha": base_sha, "worktree": worktree}
 
 
-def claim_worktree(repo=None, branch="", path=""):
+def claim_worktree(repo=None, branch="", path="", *, sync_main=False):
     """Reuse the normal worktree path after proving main matches its fetched upstream."""
     base = _repo(repo)
     with _repo_lock(_repo_key(base)):
@@ -2233,7 +2233,14 @@ def claim_worktree(repo=None, branch="", path=""):
         if not separator or remote_branch != "main":
             raise GitError(f"本地 main 的上游是 {upstream}，不是 main 分支。")
         remote_name = _remote_name(base, remote_name)
-        fetch_remote(repo=str(base), remote=remote_name, prune=True)
+        if sync_main:
+            try:
+                _sync_branch_locked(base, "main", remote_name, direction="remote-to-local")
+            except GitError as exc:
+                raise GitError(f"本地 main 与 {upstream} 同步失败：{exc}") from exc
+            main_sha = _local_branch_tip(base, "main")
+        else:
+            fetch_remote(repo=str(base), remote=remote_name, prune=True)
         upstream_ref = f"refs/remotes/{remote_name}/main"
         upstream_sha = _text(_run(
             base, ["rev-parse", "--verify", f"{upstream_ref}^{{commit}}"], check=False,
@@ -3084,7 +3091,7 @@ def _sync_branch_locked(base, branch="", remote="origin", direction="both"):
                         f"工作树正处在未完成的 {blocker} 状态，请先继续或回退。",
                     )
                 merged = _run(
-                    target_path, ["merge", "--ff-only", remote_ref],
+                    target_path, ["merge", "--ff-only", "--no-overwrite-ignore", remote_ref],
                     check=False, timeout=120,
                 )
                 if merged.returncode:

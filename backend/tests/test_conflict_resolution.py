@@ -354,3 +354,17 @@ def test_cleanup_refuses_untracked_files_after_merge(tmp_path, monkeypatch):
     assert reply.json()["session"]["pr_state"] == "merged"
     assert not reply.json()["merge"]["worktree_cleanup"]["deleted"]
     assert (worktree / "notes.txt").read_text() == "keep"
+
+
+def test_conflict_run_rejects_changed_branch_and_local_edits(tmp_path):
+    client = _client(tmp_path)
+    root, worktree = _repo(tmp_path)
+    req_id = _requirement(client, root, worktree)
+    session = client.post(f"/api/workbench/conflict-agents/from-requirement/{req_id}").json()["session"]
+    url = f"/api/workbench/conflict-agents/sessions/{session['id']}/run"
+    (worktree / "README.md").write_text("local work")
+    assert client.post(url, json={}).status_code == 409
+    assert (worktree / "README.md").read_text() == "local work"
+    _git(worktree, "switch", "-c", "different")
+    _git(worktree, "commit", "-am", "local changes")
+    assert client.post(url, json={}).status_code == 409

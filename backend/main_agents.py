@@ -586,6 +586,7 @@ class TaskExecutorRef(BaseModel):
 
 
 class MessageCreate(BaseModel):
+    integration: bool = False
     content: str = Field(min_length=1, max_length=12000)
 
 
@@ -3305,7 +3306,8 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
             return
         agent = _public_agent(row)
         messages = _messages(conn, agent_id)
-        if not any(item["id"] == message_id for item in messages):
+        turn = next((item for item in messages if item["id"] == message_id), None)
+        if not turn:
             return
         if not agent.get("executor_kind") or not agent.get("executor_id"):
             with connect() as c2:
@@ -3341,6 +3343,10 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
         worktree_path = agent["worktree_path"]
         assistant_persisted = False
         try:
+            before = None
+            if turn["metadata"].get("integration") and agent["execution_mode"] == "code":
+                import agent_delivery
+                before = agent_delivery.conflict_snapshot(worktree_path)
             if executor_kind == "api":
                 with connect() as api_conn:
                     connection, api_key = _resolve_api_executor(api_conn, agent)
@@ -3438,6 +3444,10 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                 raise codex_main_agent.MainAgentCancelled("主 Agent 执行已取消。")
             metadata["elapsed_ms"] = int((time.monotonic() - started) * 1000)
             with connect() as conn:
+                if before is not None:
+                    report = agent_delivery.integration_report(conn, message_id, worktree_path, before)
+                    conn.execute("UPDATE wb_main_agent_message SET metadata=? WHERE id=?",
+                                 (json.dumps({**turn["metadata"], "report": report}, ensure_ascii=False), message_id))
                 if not assistant_persisted:
                     _insert_message(
                         conn, agent_id, "assistant", content, metadata,
@@ -3530,6 +3540,8 @@ def _validate_selection(conn, payload: ExecutorChoice) -> tuple[str, str, str, s
 
 
 def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
+    import agent_delivery
+    agent_delivery.register(router, connect)
     with connect() as conn:
         init_tables(conn)
         interrupted = conn.execute(
@@ -3861,10 +3873,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
             req = dict(req_row)
             matched = None
             try:
-                res = github_pr.list_pulls(conn, repo=agent["repo_root"], state="open", per_page=50)
-                pulls = res.get("pulls", []) if isinstance(res, dict) else list(res or [])
-                matched = next((pull for pull in pulls
-                                if (pull.get("head") or {}).get("ref") == agent["branch"]), None)
+                matched = github_pr.find_branch_pull(conn, agent["repo_root"], agent["branch"], req.get("pr_base") or "main")
             except Exception:
                 matched = None
             common = {
@@ -3906,18 +3915,18 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
             if (json.loads(agent["context_json"]).get("released_at") or agent["archived_at"]
                     or payload.pr_head and payload.pr_head != agent["branch"]):
                 raise HTTPException(409, "请先确认当前会话与需求分支。")
+            requirement = conn.execute("SELECT * FROM requirement WHERE id=?", (agent["requirement_id"],)).fetchone()
+            if not requirement or requirement["status"] == "done":
+                raise HTTPException(409, "需求不存在或已完成，不能再次验收。")
             values = payload.model_dump(exclude={"create_pr"})
             if payload.pr_number is None and payload.create_pr:
                 repo = str(agent.get("repo_root") or "").strip()
                 head = payload.pr_head or agent.get("branch") or ""
-                req_row = conn.execute("SELECT * FROM requirement WHERE id=?", (agent["requirement_id"],)).fetchone()
-                req_data = dict(req_row) if req_row else {}
+                req_data = dict(requirement)
                 req_title = req_data.get("title") or agent.get("requirement_title") or ""
                 if repo and head:
                     try:
-                        res = github_pr.list_pulls(conn, repo=repo, state="open")
-                        pulls = res.get("pulls", []) if isinstance(res, dict) else list(res or [])
-                        found = next((p for p in pulls if (p.get("head") or {}).get("ref") == head), None)
+                        found = github_pr.find_branch_pull(conn, repo, head, payload.pr_base or "main")
                         if found:
                             values.update(pr_number=found.get("number"), pr_url=found.get("html_url") or "",
                                           pr_title=found.get("title") or "", pr_body=found.get("body") or "",
@@ -3925,9 +3934,17 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
                                           pr_head=(found.get("head") or {}).get("ref") or head,
                                           pr_state=found.get("state") or "open")
                         else:
+                            from conflict_agent import _check_workspace
+                            _check_workspace(agent)
+                            description = payload.pr_body.strip() or req_data["detail"] or req_title
+                            number = req_data.get("github_number")
+                            if number and not re.search(rf"#{number}\b", description):
+                                description = f"Closes #{number}\n\n{description}"
+                            if not number and agent["requirement_id"] not in description:
+                                description = f"看板需求 {agent['requirement_id']} · {req_title}\n\n{description}"
                             created = github_pr.create_pull(conn, github_pr.PullCreate(
                                 repo=repo, head=head, base=payload.pr_base or "main",
-                                title=payload.pr_title or req_title, body=payload.pr_body or "",
+                                title=payload.pr_title or req_title, body=description,
                                 push=True, draft=False))
                             pull = (created or {}).get("pull") or created or {}
                             values.update(pr_number=pull.get("number"), pr_url=pull.get("html_url") or "",
@@ -4322,7 +4339,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
                     agent_id,
                     "user",
                     payload.content.strip(),
-                    "{}",
+                    json.dumps({"integration": True}) if payload.integration else "{}",
                     timestamp,
                 ),
             )

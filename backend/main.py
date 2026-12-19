@@ -570,7 +570,7 @@ def create_app(database, *, start_auto_sync=False):
         try:
             created = git_tree.claim_worktree(
                 repo=repo, branch=body.branch.strip() or kanban.claim_branch(item_id),
-                path=body.path,
+                path=body.path, sync_main=body.sync_main,
             )
         except git_tree.GitError as error:
             if source == "github":

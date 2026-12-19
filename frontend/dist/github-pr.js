@@ -227,7 +227,7 @@ export function createGitHubPR(React, glass, request, Choice) {
     const forkEnabled = !!(fork?.is_fork && upstreamRemote
       && originRemote && upstreamRemote !== originRemote)
     const upstreamRequired = !ignoreUpstream && !!(status && !status.repository_error && !forkEnabled
-      && (status.upstream_required === true || (fork && fork.is_fork !== true)))
+      && status.upstream_required === true)
     const originRepo = fork?.origin || status?.origin_repository || null
     const upstreamRepo = fork?.upstream || status?.upstream_repository || null
 

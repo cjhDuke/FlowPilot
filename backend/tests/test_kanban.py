@@ -541,10 +541,17 @@ def test_claim_requires_matching_main_then_creates_branch_and_worktree(api_servi
     assert next(item for item in client.get("/api/kanban").json()
                 if item["id"] == card["id"])["status"] == "backlog"
 
-    _git(repo, "merge", "--ff-only", "origin/main")
+    original = _git(repo, "rev-parse", "main")
+    readme = repo / "README.md"
+    readme.write_text("local edits", encoding="utf-8")
+    blocked = client.post(f"/api/kanban/{card['id']}/claim", json={"path": str(target), "sync_main": True})
+    assert blocked.status_code == 422 and "未提交" in blocked.json()["detail"]
+    assert _git(repo, "rev-parse", "main") == original and not target.exists()
+    assert readme.read_text(encoding="utf-8") == "local edits"
+    readme.write_text("initial\n", encoding="utf-8")
     target.mkdir(parents=True, exist_ok=True)
     claimed = client.post(f"/api/kanban/{card['id']}/claim", json={
-        "path": str(target), "branch": "feature/agent-named",
+        "path": str(target), "branch": "feature/agent-named", "sync_main": True,
     })
     assert claimed.status_code == 200, claimed.text
     saved = claimed.json()
@@ -554,6 +561,7 @@ def test_claim_requires_matching_main_then_creates_branch_and_worktree(api_servi
     worktree_path = target / "feature-agent-named"
     assert saved["worktree"] == str(worktree_path)
     assert worktree_path.is_dir()
+    assert _git(repo, "rev-parse", "main") == _git(other, "rev-parse", "main")
     assert _git(worktree_path, "rev-parse", "HEAD") == _git(repo, "rev-parse", "main")
     assert _git(worktree_path, "branch", "--show-current") == saved["branch"]
     assert client.post(f"/api/kanban/{card['id']}/claim", json={

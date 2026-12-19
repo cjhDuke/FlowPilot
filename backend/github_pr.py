@@ -113,6 +113,7 @@ class PullMergeRequest(BaseModel):
     sync: bool = True
     expected_head: str = ""
     expected_base: str = ""
+    expected_sha: str = ""
 
 
 def init(conn):
@@ -1170,8 +1171,25 @@ def list_pulls(conn, repo=None, state="open", page=1, per_page=50, include_check
         "state": state,
         "page": page,
         "per_page": per_page,
+        "origin": workspace["origin"]["full_name"],
         "pulls": pulls,
     }
+
+
+def find_branch_pull(conn, repo, branch, base="main"):
+    """Match the fork as well as the branch when several contributors reuse a name."""
+    for page in range(1, MAX_PAGES + 1):
+        result = list_pulls(conn, repo=repo, state="open", page=page, per_page=100)
+        pulls = result["pulls"]
+        origin = result.get("origin", "").casefold()
+        for pull in pulls:
+            head = pull.get("head") or {}
+            if (head.get("ref") == branch and (pull.get("base") or {}).get("ref") == base
+                    and (not origin or (head.get("repo") or "").casefold() == origin)):
+                return pull
+        if len(pulls) < 100:
+            break
+    return None
 
 
 def upstream_branch_status(conn, repo=None, branch="main"):
@@ -1356,8 +1374,8 @@ def _record_pr(conn, base, action, branch, target, before="", after="", message=
         return
 
 
-def create_pull(conn, body):
-    workspace = _workspace(body.repo, require_upstream=True)
+def create_pull(conn, body, *, workspace=None):
+    workspace = workspace or _workspace(body.repo, require_upstream=True)
     base_path = workspace["path"]
     info = workspace["base"]
     try:
@@ -1604,6 +1622,8 @@ def merge_pull(conn, number, body):
             if (head.get("ref") != body.expected_head or (raw.get("base") or {}).get("ref") != body.expected_base
                     or (head.get("repo") or {}).get("full_name", "").casefold() != workspace["origin"]["full_name"].casefold()):
                 raise GitHubError("PR 来源、分支或目标与当前需求不一致。", 409, "branch_mismatch")
+            if body.expected_sha and head.get("sha") != body.expected_sha:
+                raise GitHubError("远端 PR 与本地验证的提交不一致，请重新检查。", 409, "head_changed")
             merge_payload["sha"] = head["sha"]
         if body.commit_title.strip():
             merge_payload["commit_title"] = _sanitize_text(body.commit_title, token, 256)

@@ -123,7 +123,7 @@ def test_claim_packages_requirement_and_creates_waiting_session(tmp_path, monkey
     monkeypatch.setattr(
         git_tree,
         "claim_worktree",
-        lambda repo=None, branch="", path="": {
+        lambda repo=None, branch="", path="", sync_main=False: {
             "repo": str(root),
             "branch": branch,
             "path": str(worktree),
@@ -984,6 +984,67 @@ def test_task_routes_filter_hard_conditions_and_keep_fallback_order(tmp_path, mo
         },
     )
     assert invalid.status_code == 422
+
+
+def test_requirement_pr_and_integration_review(tmp_path, monkeypatch):
+    import agent_delivery
+    import github_pr
+
+    client, _ = service(tmp_path)
+    root, wt, branch = repo_with_worktree(tmp_path, "feat/integration")
+    rid = insert_claimed_requirement(client, root, wt, branch)
+    agent = client.post(f"{WORKBENCH}/main-agents/from-requirement/{rid}").json()
+    url = f"{WORKBENCH}/main-agents/{agent['id']}"
+    with client.app.state.connect() as conn:
+        conn.execute("UPDATE requirement SET github_number=28,github_repo='demo/test' WHERE id=?", (rid,))
+        conn.execute("UPDATE wb_main_agent SET execution_mode='code',executor_kind='api' WHERE id=?", (agent["id"],))
+    git(root, "remote", "add", "origin", str(root))
+    ws = {"path": root, "origin": {"full_name": "demo/test", "remote": "origin"}, "base": None}
+    monkeypatch.setattr(github_pr, "_workspace", lambda repo: ws)
+    sent = []
+    def publish(conn, body, workspace):
+        sent.append(body)
+        return {"number": 42}
+    monkeypatch.setattr(github_pr, "create_pull", publish)
+    body = {"summary": "增加验证", "tests": "通过", "branch": branch}
+    assert client.post(url + "/delivery", json=body).json()["number"] == 42
+    with client.app.state.connect() as conn:
+        card = conn.execute("SELECT status,pr_number,pr_body FROM requirement WHERE id=?", (rid,)).fetchone()
+        assert tuple(card) == ("ready", 42, sent[0].body)
+    assert client.post(url + "/delivery", json=body).status_code == 409
+    assert len(sent) == 1
+    assert "Closes #28" in sent[0].body and "增加验证" in sent[0].body and sent[0].base == "main"
+    def head():
+        return subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"]).decode().strip()
+    base = head()
+    pulls = []
+    for idx, name in enumerate(["README.md", "new.txt", "README.md"], 1):
+        git(root, "switch", "-c", "feature-" + str(idx), "main")
+        (root / name).write_text(str(idx) + "\n", encoding="utf-8")
+        git(root, "add", name)
+        git(root, "commit", "-m", f"feature-{idx}")
+        git(root, "update-ref", f"refs/pull/{idx}/head", "HEAD")
+        pulls.append(dict(number=idx, title=name, draft=False, body=f"需求 {idx}",
+                          base={"sha": base}, head={"sha": head(), "ref": "feature-" + str(idx)}))
+    git(root, "switch", "main")
+    monkeypatch.setattr(agent_delivery, "_list", lambda conn, workspace: pulls)
+    assert len(client.get(url + "/integration").json()["pulls"]) == 3
+    batch = {"branch": branch, "pulls": [{"number": p["number"], "sha": p["head"]["sha"]} for p in pulls]}
+    bad = {"branch": branch, "pulls": [{"number": 1, "sha": "0"*40}]}
+    assert client.post(url + "/integration", json=bad).status_code == 409
+    git(root, "update-ref", "refs/pull/1/head", base)
+    assert client.post(url + "/integration", json=batch).status_code == 409
+    assert not (wt / "new.txt").exists()
+    git(root, "update-ref", "refs/pull/1/head", pulls[0]["head"]["sha"])
+    response = client.post(url + "/integration", json=batch)
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert [r["status"] for r in data["results"]] == ["已应用", "已应用", "存在冲突"], data
+    assert data["results"][-1]["conflicts"] == ["README.md"]
+    assert "需求 3" in data["prompt"] and "集成测试" in data["prompt"]
+    assert (wt / "new.txt").read_text(encoding="utf-8").strip() == "2"
+    assert head() == base and not (root / "new.txt").exists()
+    assert client.post(url + "/integration", json=batch).status_code == 409
 
 
 def test_sync_claimed_requirements_is_visible_for_existing_cards(tmp_path):

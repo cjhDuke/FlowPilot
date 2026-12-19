@@ -1063,3 +1063,24 @@ def test_merge_after_fetch_fast_forwards_local_branch_from_upstream_fork(
     assert git(local, "rev-parse", "main") == upstream_sha
     assert git(fork, "rev-parse", "main") == fork_before
     assert "Fork" in result["message"]
+
+
+def test_requirement_pull_matches_fork_and_guards_tested_sha(service):
+    client, repo, _, mock = service
+    connect(client)
+    pull = raw_pull(55)
+    pull["head"]["repo"]["full_name"] = "fork-user/demo"
+    mock.set("GET", "/repos/acme/demo/pulls", [raw_pull(54), pull])
+    with client.app.state.connect() as conn:
+        found = github_pr.find_branch_pull(conn, repo, "feature/one")
+        assert found["number"] == 55 and found["body"] == pull["body"]
+    mock.set("GET", "/repos/acme/demo/pulls/55", pull)
+    mock.set("PUT", "/repos/acme/demo/pulls/55/merge", {"merged": True, "sha": "d" * 40})
+    payload = {"repo": str(repo), "confirm": True, "sync": False, "expected_head": "feature/one",
+               "expected_base": "main", "expected_sha": "f" * 40}
+    assert client.post("/api/github/pulls/55/merge", json=payload).status_code == 409
+    assert not any(call["method"] == "PUT" for call in mock.calls)
+    payload["expected_sha"] = "a" * 40
+    response = client.post("/api/github/pulls/55/merge", json=payload)
+    assert response.status_code == 200, response.text
+    assert next(call for call in mock.calls if call["method"] == "PUT")["json"]["sha"] == "a" * 40

@@ -634,7 +634,7 @@ export function createKanban(React, glass, request, Choice) {
       setClaimBusy(true)
       setClaimError('')
       try {
-        const saved = await request('/kanban/' + claiming.id + '/claim', 'POST', {path, branch})
+        const saved = await request('/kanban/' + claiming.id + '/claim', 'POST', {path, branch, sync_main: true})
         setCards(items => sortCards(items.map(item => item.id === saved.id ? saved : item)))
         rememberClaimMemory(boardRepo, path)
         setNotice(`已领取「${saved.title}」，分支 ${saved.branch} 已创建。工作树位置：${saved.worktree}`)
@@ -926,7 +926,7 @@ export function createKanban(React, glass, request, Choice) {
       h('form', {id: 'kanban-claim-form', className: 'kanban-form', onSubmit: claim},
         h('p', {className: 'kanban-claim-copy'},
           h('strong', null, claiming?.title || ''),
-          ' 会先获取上游并检查本地 main 与上游 main 是否完全一致；一致后才创建新分支和 worktree，并移到“开发中”。'),
+          ' 会先获取上游 main。如果本地 main 落后且工作树干净，将自动快进，再从最新 main 创建需求分支和工作树。'),
         h('div', {className: 'kanban-claim-repo'},
           h('div', null,
             h('span', null, '看板项目仓库'),
@@ -957,7 +957,7 @@ export function createKanban(React, glass, request, Choice) {
             'aria-label': 'Worktree 根目录'})),
         h('p', {className: 'kanban-agent-note'},
           '会自动在这个根目录下按分支名创建子文件夹（例如 feat/xxx → feat-xxx）。'
-          + '同一项目仓库会记住上一次填写的根目录；如果 main 不一致，将不会创建分支或工作树，需求仍留在“待办”。'),
+          + '同一项目仓库会记住上一次填写的根目录；若 main 无法安全同步，将不会创建分支或工作树，需求仍留在“待办”。'),
         onGit && claimError.includes('本地 main 与') && h('div', {className: 'kanban-claim-repo'},
           h('span', null, '先核对 main 的上游，再同步主线。若已分叉，请保留本地提交并请组员协助。'),
           btn('前往 Git 树', onGit, {size: 'sm'})),
