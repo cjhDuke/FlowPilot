@@ -23,6 +23,7 @@ import harness
 import key_store
 import providers
 import repositories
+import git_tree
 import scheduler as scheduler_module
 
 
@@ -1803,7 +1804,8 @@ def _public_agent(row) -> dict:
     except (TypeError, json.JSONDecodeError):
         context = {}
     data["context_packet"] = context
-    data["workspace_exists"] = bool(data.get("worktree_path") and Path(data["worktree_path"]).is_dir())
+    data["workspace_released"] = bool(context.get("released_at"))
+    data["workspace_exists"] = not data["workspace_released"] and bool(data.get("worktree_path") and Path(data["worktree_path"]).is_dir())
     data["archived"] = bool(data.get("archived_at"))
     return data
 
@@ -3875,6 +3877,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
             workspace_info["branch"] = target_branch
             workspace_info["base_commit"] = base_commit
             context["workspace"] = workspace_info
+            context.pop("released_at", None)
 
             new_status = agent["status"]
             if new_status == "error":
@@ -3917,6 +3920,49 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
     def create_main_agent(requirement_id: str):
         return ensure_for_requirement(connect, requirement_id, allow_dismissed=True)
 
+    @router.delete("/main-agents/{agent_id}/workspace")
+    def cleanup_workspace(agent_id: str, payload: WorkspaceRebind):
+        with connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, "主 Agent 会话不存在")
+            task = conn.execute("SELECT * FROM requirement WHERE id=?", (row["requirement_id"],)).fetchone()
+            if not task or task["status"] != "done":
+                raise HTTPException(409, "仅已完成的需求可以清理工作树。")
+            if row["status"] in ("queued", "running") or conn.execute(
+                "SELECT 1 FROM wb_main_agent_task WHERE agent_id=? AND status IN ('queued','running')", (agent_id,),
+            ).fetchone():
+                raise HTTPException(409, "仍有任务正在执行，请稍后再清理。")
+            target = Path(row["worktree_path"]).resolve()
+            root = Path(row["repo_root"]).resolve()
+            if (not payload.branch or payload.branch != row["branch"] or payload.worktree_path != row["worktree_path"]
+                    or task["branch"] != row["branch"] or Path(task["worktree"]).resolve() != target
+                    or not task["repo"] or Path(task["repo"]).resolve() != root or target == root
+                    or row["branch"] in ("main", "master")):
+                raise HTTPException(409, "工作树绑定已变化或受保护，请刷新后核对。")
+            context = json.loads(row["context_json"])
+            if context.get("released_at"):
+                raise HTTPException(409, "此会话的工作树已清理。")
+            _validate_bound_workspace(dict(task))
+            try:
+                with git_tree._repo_lock(git_tree._repo_key(root)):
+                    _, tree = git_tree._worktree_at(root, str(target))
+                    if tree["branch"] != row["branch"] or tree["label"] == "主工作树" or tree["locked"]:
+                        raise HTTPException(409, "不能清理主工作树、锁定或已切换分支的工作树。")
+                    if tree["dirty"] is None or git_tree._operation_blocker(target):
+                        raise HTTPException(409, "无法确认工作树状态或有未完成的 Git 操作。")
+                    if tree["dirty"] or git_tree._run(target, ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory"]).stdout:
+                        raise HTTPException(409, "存在未提交、未跟踪或忽略的文件，请先备份并处理。")
+                    git_tree._run(root, ["worktree", "remove", str(target)], timeout=120)
+            except git_tree.GitError as exc:
+                raise HTTPException(409, str(exc)) from exc
+            context["released_at"] = now()
+            conn.execute("UPDATE wb_main_agent SET context_json=?,updated=? WHERE id=?",
+                         (json.dumps(context, ensure_ascii=False), now(), agent_id))
+            conn.execute("UPDATE requirement SET worktree='',updated=? WHERE id=?", (now(), row["requirement_id"]))
+            return {"released": True, "branch": row["branch"]}
+
     @router.get("/main-agents/{agent_id}")
     def get_main_agent(agent_id: str):
         with connect() as conn:
@@ -3924,6 +3970,8 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
             if not row:
                 raise HTTPException(404, "主 Agent 会话不存在")
             agent = _public_agent(row)
+            requirement = conn.execute("SELECT status FROM requirement WHERE id=?", (agent["requirement_id"],)).fetchone()
+            agent["can_cleanup"] = bool(requirement and requirement[0] == "done" and agent["workspace_exists"])
             agent["messages"] = _messages(conn, agent_id)
             agent["events"] = _agent_events(conn, agent_id, limit=120)
             agent["context_packet"] = _context_summary(agent, conn)
@@ -4032,6 +4080,8 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
                 raise HTTPException(409, "主 Agent 正在处理上一条消息，请等待完成。")
             if not agent["executor_kind"] or not agent["executor_id"]:
                 raise HTTPException(409, "请先为主 Agent 选择一个 API 模型或 CLI Harness。")
+            if agent.get("workspace_released"):
+                raise HTTPException(409, "工作树已清理，请先换绑。")
             requirement = {"repo": agent["repo_root"], "worktree": agent["worktree_path"], "branch": agent["branch"]}
             _validate_bound_workspace(requirement)
             _, _, _, reasoning_effort, execution_mode, _ = _validate_selection(conn, ExecutorChoice(

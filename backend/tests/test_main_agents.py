@@ -1069,6 +1069,42 @@ def test_cli_rule_controls_main_agent_execution_mode(tmp_path, monkeypatch):
     assert "主动调用 delegate_task" not in calls[0]["prompt"]
 
 
+def test_cleanup_finished_workspace_only(tmp_path):
+    client, _ = service(tmp_path)
+    root, wt, branch = repo_with_worktree(tmp_path)
+    rid = insert_claimed_requirement(client, root, wt, branch)
+    agent = client.post(f"{WORKBENCH}/main-agents/from-requirement/{rid}").json()
+    url = f"{WORKBENCH}/main-agents/{agent['id']}"
+    def remove():
+        return client.request("DELETE", url + "/workspace", json={"branch": branch, "worktree_path": str(wt)})
+    assert remove().status_code == 409
+    with client.app.state.connect() as conn:
+        conn.execute("UPDATE requirement SET status='done' WHERE id=?", (rid,))
+        conn.execute("UPDATE wb_main_agent SET status='running' WHERE id=?", (agent["id"],))
+    assert remove().status_code == 409
+    with client.app.state.connect() as conn:
+        conn.execute("UPDATE wb_main_agent SET status='waiting' WHERE id=?", (agent["id"],))
+    assert client.get(url).json()["can_cleanup"]
+    extra = wt / "untracked.txt"
+    extra.write_text("keep", encoding="utf-8")
+    assert remove().status_code == 409 and extra.is_file()
+    extra.unlink()
+    ignored = wt / "secret.cache"
+    (root / ".git" / "info" / "exclude").write_text("secret.cache", encoding="utf-8")
+    ignored.write_text("keep", encoding="utf-8")
+    assert remove().status_code == 409 and ignored.exists()
+    ignored.unlink()
+    git(root, "worktree", "lock", str(wt))
+    assert remove().status_code == 409
+    git(root, "worktree", "unlock", str(wt))
+    response = remove()
+    assert response.status_code == 200, response.text
+    assert not wt.exists() and root.is_dir()
+    git(root, "show-ref", "--verify", "refs/heads/" + branch)
+    assert client.get(url).json()["workspace_released"]
+    assert remove().status_code == 409
+
+
 def test_main_agent_rebind_workspace_and_delete_session(tmp_path, monkeypatch):
     client, _ = service(tmp_path)
     root, worktree, branch = repo_with_worktree(tmp_path)
