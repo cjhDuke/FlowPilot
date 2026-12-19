@@ -263,6 +263,120 @@ export function createMainAgents(React, glass, Choice) {
             active && h(CliSessionOverride, {item, disabled, busy, onChoose})))
   }
 
+  function TaskTrace({agentId, task, messages, close}) {
+    const [events, setEvents] = useState([])
+    const [snapshot, setSnapshot] = useState(task)
+    const [problem, setProblem] = useState('')
+    const [attempt, retry] = useState(0)
+    const [visible, setVisible] = useState(20)
+    useEffect(() => {
+      let active = true, cursor = 0, timer
+      setEvents([])
+      setProblem('')
+      async function sync() {
+        try {
+          const data = await request('/main-agents/' + agentId + '/tasks/' + task.id + '?after_rowid=' + cursor)
+          if (!active) return
+          setSnapshot(data.task)
+          if (data.events.length) {
+            cursor = data.events.at(-1).rowid
+            setEvents(old => old.concat(data.events))
+          }
+          if (data.more || ['queued', 'running'].includes(data.task.status)) {
+            timer = setTimeout(sync, data.more ? 0 : 2500)
+          }
+        } catch (error) {
+          if (active) setProblem(error.message)
+        }
+      }
+      sync()
+      return () => { active = false; clearTimeout(timer) }
+    }, [agentId, task.id, attempt])
+    const source = messages.find(m => m.id === snapshot.turn_message_id)
+    const reply = messages.find(m => m.role === 'assistant' && m.metadata?.delegated_task_ids?.includes(task.id))
+    const operation = event => {
+      const names = {read_file:'读取文件', search_code:'搜索代码', list_files:'列出目录', run_command:'运行命令', write_file:'写入文件', git_diff:'核对差异'}
+      const tool = event.data?.name || event.data?.tool
+      if (event.kind === 'command') return event.data?.exit_code == null ? '运行命令' : '运行命令 · 退出码 ' + event.data.exit_code
+      if (event.kind === 'progress' && event.title === 'CLI 输出') return '终端输出'
+      if (!names[tool]) return event.title
+      const target = event.data?.args?.path || event.data?.args?.query
+      return [names[tool], target, event.kind === 'tool_result' && (event.data?.result?.ok === false ? '失败' : '返回结果')].filter(Boolean).join(' · ')
+    }
+    const time = value => value && new Date(value).toLocaleTimeString('zh-CN', {hour12: false})
+    const stream = useRef(null)
+    const follow = useRef(!task.finished)
+    useEffect(() => {
+      const el = stream.current
+      if (follow.current) el.scrollTop = el.scrollHeight
+    }, [events.length, snapshot.status, reply?.id])
+    const running = ['running', 'queued'].includes(snapshot.status)
+    const last = events.at(-1)
+    function progressText(event) {
+      if (!event) return snapshot.status === 'queued' ? '已接收任务，等待执行' : '已开始处理，等待第一条操作记录'
+      const done = event.kind === 'tool_result'
+      if (!done && event.kind !== 'tool_call') return operation(event)
+      const call = done ? events.findLast(e => e.kind === 'tool_call') : event
+      const args = call?.data?.args || {}
+      const tool = event.data?.name || event.data?.tool || call?.data?.name
+      const result = event.data?.result
+      const path = args.path && args.path !== '.' ? leafName(args.path) : '工作区'
+      if (result?.ok === false || event.data?.ok === false || event.detail === 'ok=False') return operation(call || event) + '未成功，展开查看详情'
+      if (tool === 'search_code') {
+        const target = args.query ? '“' + String(args.query).slice(0, 48) + '”' : '关键词'
+        if (done && result?.results) return '已在' + path + '搜索' + target + '，返回 ' + result.results.length + ' 处匹配'
+        return (done ? '已在' : '正在') + path + '中搜索' + target
+      }
+      if (tool === 'read_file') {
+        const lines = result?.start_line && result?.end_line ? ' 第 ' + result.start_line + '–' + result.end_line + ' 行' : ''
+        return (done ? '已读取 ' : '正在读取 ') + path + lines
+      }
+      if (tool === 'list_files') return (done ? '已浏览 ' : '正在浏览 ') + path + ' 的目录结构'
+      return (done ? '已完成操作 · ' : '正在执行 · ') + operation(call || event)
+    }
+    const message = (role, title, at, ...content) => h('article', {className: 'ma-message ma-message-' + role},
+      h('div', {className: 'ma-message-head'}, h('strong', null, title), h('span', null, formatTime(at))),
+      ...content)
+    const calls = events.filter(e => e.kind === 'tool_call').length
+    const failures = events.filter(e => e.kind === 'error' || e.data?.result?.ok === false || (e.data?.exit_code != null && e.data.exit_code !== 0)).length
+    const commands = events.filter(e => e.kind === 'command').length
+    return h('main', {className: 'ma-workspace ma-child-thread', 'aria-label': '子 Agent 会话'},
+      h('header', {className: 'ma-child-header'},
+        h(Button, {type: 'button', size: 'sm', onClick: close}, '← 返回主会话'),
+        h('h2', null, snapshot.title), h(StatusBadge, {agent: snapshot})),
+      h('section', {className: 'ma-panel ma-chat-panel'},
+        h('div', {className: 'ma-child-meta'},
+          h('strong', null, '子 Agent'),
+          [snapshot.executor_name || snapshot.executor_id, snapshot.model,
+            snapshot.permission === 'readonly' ? '只读' : '可修改'].filter(Boolean).join(' · ')),
+        h('div', {className: 'ma-messages', ref: stream, onScroll: e => {
+          const el = e.currentTarget
+          follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40
+        }},
+          message('user', '主 Agent · 派发任务', snapshot.created,
+            h('div', {className: 'ma-message-body'}, snapshot.instruction),
+            snapshot.scope && h('details', null, h('summary', null, '查看任务范围'), h('p', null, snapshot.scope)),
+            source && h('details', null, h('summary', null, '查看原始请求'), h('p', null, source.content))),
+          message('assistant', '子 Agent · 执行过程', snapshot.started || snapshot.created,
+            h('div', {role: 'status', 'aria-live': 'polite'}, problem ? '同步已暂停' :
+              running ? progressText(last) : statusOf(snapshot).label,
+              events.length > 0 && ' · ' + events.length + ' 条记录',
+              !problem && running && ' · 自动更新'),
+            problem && h('div', {role: 'alert'}, problem, h(Button, {onClick: () => retry(x => x + 1)}, '重试')),
+            events.length > 0 && h('details', {className: 'ma-child-log'},
+              h('summary', null, [calls && calls + ' 次工具调用', commands && commands + ' 条命令', failures && failures + ' 条异常'].filter(Boolean).join(' · ') || '操作详情'),
+              events.length > visible && h(Button, {size: 'sm', onClick: () => setVisible(n => n + 40)}, '加载更早记录'),
+              h('div', {className: 'ma-trace-events'}, events.slice(-visible).map(event =>
+                h('details', {key: event.id, className: 'ma-trace-' + event.kind},
+                  h('summary', null, h('time', null, time(event.created)), ' ', operation(event)),
+                  h('pre', null, [event.title, event.data?.command, event.detail].filter(Boolean).join('\n'))))))),
+          snapshot.finished && (snapshot.result || snapshot.error) && message('assistant',
+            snapshot.error ? '子 Agent · 执行失败' : '子 Agent · 返回结果', snapshot.finished,
+            h(AgentReply, {text: snapshot.error || snapshot.result})),
+          reply && message('assistant', '主 Agent · 关联回复', reply.created,
+            h('details', null, h('summary', null, '查看主 Agent 回复'), h(AgentReply, {text: reply.content}))))))
+  }
+
   function CliSessionOverride({item, disabled, busy, onChoose}) {
     const [model, setModel] = useState(item.currentModel || '')
     const [effort, setEffort] = useState(item.currentEffort || '')
@@ -484,6 +598,9 @@ export function createMainAgents(React, glass, Choice) {
     const [loading, setLoading] = useState(true)
     const [detailLoading, setDetailLoading] = useState(false)
     const [error, setError] = useState('')
+    const [traceId, setTraceId] = useState('')
+    const board = useRef(null)
+    const [showTasks, setShowTasks] = useState(false)
     const [notice, setNotice] = useState('')
     const [drafts, setDrafts] = useState({})
     const draft = drafts[selectedId] || ''
@@ -578,6 +695,9 @@ export function createMainAgents(React, glass, Choice) {
       setRebindOpen(false)
       setRebindPath('')
       setRebindData(null)
+      setTraceId('')
+      setTreeOpen(true)
+      setShowTasks(false)
       loadDetail(selectedId)
       const timer = setInterval(() => loadDetail(selectedId, true), 2500)
       return () => clearInterval(timer)
@@ -810,6 +930,18 @@ export function createMainAgents(React, glass, Choice) {
     const tasks = Array.isArray(packet.tasks) ? packet.tasks : []
     const apiCards = executors.api || []
     const cliCards = executors.cli || []
+    const [treeOpen, setTreeOpen] = useState(true)
+    const trace = view === 'conversation' && tasks.find(task => task.id === traceId)
+    function openThread(id) {
+      setTreeOpen(true)
+      setTraceId(id)
+      changeView('conversation')
+    }
+    const activeTasks = tasks.filter(task => ['running', 'queued'].includes(task.status))
+    const expandTasks = () => {
+      setShowTasks(true)
+      requestAnimationFrame(() => board.current?.parentElement.scrollIntoView({block: 'nearest'}))
+    }
 
     return h('section', {className: `ma-page ma-view-${view}`},
       h('aside', {className: 'ma-roster'},
@@ -845,19 +977,28 @@ export function createMainAgents(React, glass, Choice) {
           loading
             ? h('div', {className: 'ma-empty'}, '正在读取主 Agent…')
             : visibleAgents.length
-              ? visibleAgents.map(agent => h(AgentListItem, {
-                  key: agent.id,
+              ? visibleAgents.map(agent => h('div', {key: agent.id, style: {flexShrink: 0}},
+                h(AgentListItem, {
                   agent,
                   active: agent.id === selectedId,
                   archived: showArchived,
                   actionBusy: agentAction === `${showArchived ? 'restore' : 'archive'}:${agent.id}`
                     ? (showArchived ? 'restore' : 'archive')
                     : agentAction === `delete:${agent.id}` ? 'delete' : '',
-                  onSelect: setSelectedId,
+                  onSelect: id => { setTraceId(''); setSelectedId(id) },
                   onArchive: archiveAgent,
                   onRestore: restoreAgent,
                   onDelete: deleteAgent,
-                }))
+                }),
+                agent.id === selectedId && tasks.length > 0 && h('div', {className: 'ma-child-tree'},
+                  h('button', {type: 'button', 'aria-expanded': treeOpen, onClick: () => setTreeOpen(open => !open)},
+                    treeOpen ? '⌄ ' : '› ', '子 Agent · ', tasks.length,
+                    activeTasks.length > 0 && ' · ' + activeTasks.length + ' 执行中'),
+                  treeOpen && tasks.slice().reverse().map(task =>
+                    h('button', {type: 'button', key: task.id, className: 'ma-child-link',
+                      'aria-current': trace?.id === task.id ? 'true' : undefined,
+                      onClick: () => openThread(task.id), title: task.title},
+                      h('span', null, task.title), h(StatusBadge, {agent: task}))))))
               : h('div', {className: 'ma-empty'},
                   h('strong', null, showArchived ? '还没有已归档会话' : '还没有主 Agent'),
                   h('p', null, showArchived
@@ -865,7 +1006,8 @@ export function createMainAgents(React, glass, Choice) {
                     : '到左侧“需求看板”领取需求，系统会在这里自动创建会话。'),
                   !showArchived && h(Button, {type: 'button', size: 'sm', onClick: syncRequirements}, '同步已领取需求')))),
 
-      h('main', {className: 'ma-workspace'},
+      trace && h(TaskTrace, {key: trace.id, task: trace, messages, agentId: selected.id, close: () => setTraceId('')}),
+      h('main', {className: 'ma-workspace', hidden: Boolean(trace)},
         h('div', {className: 'ma-viewbar'},
           h('div', null,
             h('span', {className: 'ma-eyebrow'}, 'MAIN AGENT WORKSPACE'),
@@ -1080,7 +1222,8 @@ export function createMainAgents(React, glass, Choice) {
                       modeLabel(selected), ' · ', runStatusOf(selected).label),
                     h('p', null, '发送后开始执行，点开记录可查看原始输出。')),
                   h('div', {className: 'ma-chat-panel-tools'},
-                    h('span', {className: 'ma-message-count'}, messages.length, ' 条消息'),
+                    tasks.length > 0 && h(Button, {type: 'button', size: 'sm', onClick: expandTasks},
+                      '子任务 ', activeTasks.length ? activeTasks.length + ' 执行中' : tasks.length),
                     view === 'conversation'
                       && h(Button, {type: 'button', size: 'sm', onClick: () => changeView('setup')}, '执行器配置'))),
                 h('div', {className: 'ma-messages', ref: conversation, onScroll: e => {
@@ -1117,17 +1260,21 @@ export function createMainAgents(React, glass, Choice) {
                   }),
                   events.length > 0 && h(EventSummary, {events, key: selectedId}),
                   tasks.length > 0 && h('section', {className: 'ma-task-board'},
-                    h('div', {className: 'ma-task-head'},
-                      h('strong', null, '子 Agent 任务'),
-                      h('span', null, `${tasks.length} 个 · 由主 Agent 自动派发`)),
-                    tasks.map(task => {
+                    h('button', {type: 'button', className: 'ma-task-head', ref: board, 'aria-expanded': showTasks, onClick: () => setShowTasks(open => !open)},
+                      h('strong', null, showTasks ? '⌄ 子 Agent 任务' : '› 子 Agent 任务'),
+                      h('span', null, [tasks.length + ' 个任务', activeTasks.length && activeTasks.length + ' 执行中', tasks.filter(t => t.status === 'done').length + ' 已完成', tasks.some(t => t.status === 'failed') && '有失败'].filter(Boolean).join(' · '))),
+                    showTasks && tasks.slice().reverse().map(task => {
                       const fileChangesCount = Array.isArray(task.metadata?.file_changes) ? task.metadata.file_changes.length : (typeof task.metadata?.file_changes === 'number' ? task.metadata.file_changes : 0)
                       const commandsCount = Array.isArray(task.metadata?.commands) ? task.metadata.commands.length : (typeof task.metadata?.commands === 'number' ? task.metadata.commands : 0)
+                      const last = events.findLast(e => e.task_id === task.id)
                       return h('article', {key: task.id, className: `ma-task ma-task-${task.status}`},
-                        h('div', {className: 'ma-task-row'},
+                        h('button', {type: 'button', className: 'ma-task-row ma-open-trace', onClick: () => openThread(task.id)},
                           h('strong', null, task.title),
                           h('span', {className: 'ma-task-status'}, statusOf(task).label),
-                          h('span', {className: 'ma-task-executor'}, task.executor_name || task.executor_id)),
+                          h('span', {className: 'ma-task-executor'}, task.executor_name || task.executor_id),
+                          h('span', {className: 'ma-trace-link'}, '打开会话 ›')),
+                        task.status === 'running' && last && h('small', {className: 'ma-latest-step'},
+                          last.kind === 'command' ? '运行命令' : last.title),
                         (fileChangesCount > 0 || commandsCount > 0) && h('div', {className: 'ma-task-metrics'},
                           fileChangesCount > 0 && h('span', {className: 'ma-task-metric-pill'}, `改动 ${fileChangesCount} 个文件`),
                           commandsCount > 0 && h('span', {className: 'ma-task-metric-pill'}, `执行 ${commandsCount} 条命令`)),

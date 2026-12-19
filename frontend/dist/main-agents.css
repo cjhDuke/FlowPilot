@@ -1545,12 +1545,46 @@
 }
 
 .ma-task-head {
+  border: 0;
+  width: 100%;
+  cursor: pointer;
+  background: transparent;
+  padding: 2px;
   justify-content: space-between;
   color: var(--ma-muted);
   font-size: 10px;
 }
 
-.ma-task-head strong { color: var(--ma-ink); }
+.ma-open-trace {
+  width: 100%; text-align: left; font: inherit; border: 0; padding: 5px 0;
+  background: transparent; color: var(--ma-ink); cursor: pointer;
+}
+.ma-task:has(.ma-open-trace:hover) { border-color: #93b6ee; background: #f6faff; }
+.ma-trace-link { font-size: 11px; color: #2667cd; flex: none; }
+.ma-latest-step { display: block; color: var(--ma-muted); overflow-wrap: anywhere; }
+.ma-child-tree { margin: 4px 0 0 14px; padding-left: 9px; border-left: 1px solid #bfd4f3; }
+.ma-child-tree button { width: 100%; border: 0; padding: 7px 8px; border-radius: 10px; text-align: left; color: #456286; font-size: 12px; background: transparent; cursor: pointer; }
+.ma-child-tree button:hover { background: #f1f6ff; }
+.ma-child-tree button[aria-current] { background: #deecff; color: #164daa; box-shadow: inset 0 0 0 1px #a9cbff; }
+.ma-child-link { display: flex; gap: 5px; align-items: center; justify-content: space-between; }
+.ma-child-link > span:first-child { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.ma-page .ma-workspace[hidden] { display: none; }
+.ma-child-header, .ma-child-meta { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.ma-child-header h2 { font-size: 17px; margin: 0; flex: 1 1 180px; overflow-wrap: anywhere; }
+.ma-child-meta { color: #526d95; font-size: 12px; padding-bottom: 12px; border-bottom: 1px solid #e3ecfa; overflow-wrap: anywhere; }
+.ma-child-meta strong { color: #2554a3; }
+.ma-child-thread .ma-messages > article { flex-shrink: 0; overflow-wrap: anywhere; }
+.ma-child-thread summary { cursor: pointer; font-size: 12px; padding: 5px 0; }
+.ma-child-thread .ma-message-user details { margin-top: 6px; border-top: 1px solid #ffffff44; }
+.ma-child-log, .ma-child-thread .ma-message-assistant summary { color: #305d9a; }
+.ma-trace-events { border-radius: 10px; background: #fff; }
+.ma-trace-events details { padding: 2px 8px; border-bottom: 1px solid #e3ecfa; }
+.ma-trace-events time { color: #5b7191; font-size: 11px; }
+.ma-trace-events pre { margin: 0; white-space: pre-wrap; font-size: 11px; }
+.ma-trace-error summary { color: #ad301f; }
+.ma-task-head strong { color: var(--ma-ink); font-size: 12px; }
+.ma-task-board { flex: none; }
+.ma-task-head:hover strong { color: #2163cb; }
 
 .ma-task {
   padding: 8px 10px;

@@ -20,19 +20,28 @@ def run_api_harness(
     before_finish_check: Callable[[], str | None] | None = None,
     max_rounds: int = 32,
     max_tokens: int = 4096,
+    max_tool_calls: int | None = None,
+    allow_commands: bool = True,
 ) -> HarnessResult:
     all_tools = list(sandbox.tool_schemas())
     if extra_tools:
         all_tools.extend(extra_tools)
+    if not allow_commands:
+        all_tools = [tool for tool in all_tools if tool["function"]["name"] != "run_command"]
 
     current_messages = [dict(m) for m in messages]
     all_tool_calls: list[dict[str, Any]] = []
     all_commands: list[dict[str, Any]] = []
     all_file_changes: list[dict[str, Any]] = []
     total_usage = {}
+    limit = f"工具调用轮次上限（{max_rounds} 轮）"
+    budget_reached = False
 
     try:
         for round_idx in range(max_rounds):
+            if max_tool_calls is not None and len(all_tool_calls) >= max_tool_calls:
+                budget_reached = True
+                break
             if max_rounds >= 4 and round_idx == max_rounds - 2:
                 sandbox._emit("progress", "接近工具调用轮次上限，提示模型收口", detail=f"round={round_idx + 1}/{max_rounds}")
                 current_messages.append({
@@ -94,6 +103,18 @@ def run_api_harness(
                     except Exception:
                         args = {}
 
+                    denial = ""
+                    if max_tool_calls is not None and len(all_tool_calls) >= max_tool_calls:
+                        denial = "工具调用次数已达上限"
+                    elif not allow_commands and name == "run_command":
+                        denial = "本任务禁止运行命令"
+                    if denial:
+                        sandbox._emit("error", denial, detail=name, data={"name": name, "ok": False})
+                        current_messages.append({
+                            "role": "tool", "tool_call_id": tc_id, "name": name,
+                            "content": providers.json.dumps({"ok": False, "error": denial}, ensure_ascii=False),
+                        })
+                        continue
                     all_tool_calls.append({"name": name, "args": args})
 
                     # Execute tool
@@ -156,10 +177,12 @@ def run_api_harness(
                 metadata={"usage": total_usage, "tool_rounds": round_idx + 1, "engine": "builtin"},
             )
 
-        sandbox._emit("progress", "达到工具调用轮次上限，正在汇总最终答复", detail=f"max_rounds={max_rounds}")
+        if budget_reached:
+            limit = f"工具调用次数上限（{max_tool_calls} 次）"
+        sandbox._emit("progress", f"达到{limit}，正在汇总最终答复")
         current_messages.append({
             "role": "user",
-            "content": f"已达到本次工具调用轮次上限（{max_rounds} 轮）。现在不再提供任何工具，请严格基于以上已获取的真实结果，立即整理并输出完整、清晰的最终答复；若仍有未核实项请如实标注。"
+            "content": f"已达到本次{limit}。现在不再提供任何工具，请严格基于以上已获取的真实结果，立即整理并输出完整、清晰的最终答复；若仍有未核实项请如实标注。"
         })
         try:
             resp = providers.complete(connection, api_key, list(current_messages), max_tokens, tools=None)
@@ -179,7 +202,8 @@ def run_api_harness(
                     commands=all_commands,
                     file_changes=all_file_changes,
                     status="done",
-                    metadata={"usage": total_usage, "tool_rounds": max_rounds, "engine": "builtin", "reached_max_rounds": True}
+                    metadata={"usage": total_usage, "tool_rounds": round_idx if budget_reached else max_rounds,
+                              "engine": "builtin", "reached_max_rounds": not budget_reached, "reached_tool_limit": budget_reached}
                 )
         except Exception:
             pass
@@ -192,7 +216,7 @@ def run_api_harness(
             commands=all_commands,
             file_changes=all_file_changes,
             status="failed",
-            error=f"超出最大对话轮数限制 ({max_rounds})",
+            error=f"达到{limit}后未收到最终答复",
         )
     except Exception as e:
         return HarnessResult(

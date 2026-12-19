@@ -52,6 +52,46 @@ def repo_with_worktree(tmp_path, branch="feature/test-harness"):
     return root, worktree, branch
 
 
+def test_search_one_file_preserves_paths_and_boundaries(tmp_path):
+    box = WorkspaceSandbox(agent_id="test", worktree_path=str(tmp_path), mode="readonly")
+    folder = tmp_path / "前端"
+    folder.mkdir()
+    (folder / "main.js").write_text("标题\nafter_rowid\nafter_rowid", encoding="utf-8")
+    (folder / "other.js").write_text("after_rowid", encoding="utf-8")
+    result = box.search_code("AFTER_ROWID", "前端/main.js", max_results=1)
+    assert result["results"] == [{"file": "前端/main.js", "line": 2, "text": "after_rowid"}]
+    assert box.search_code("after_rowid", "前端/main.js", "*.py")["results"] == []
+    assert len(box.search_code("after_rowid", "前端")["results"]) == 3
+    assert not box.search_code("after_rowid", "../outside.js")["ok"]
+
+
+def test_subtask_limits_apply_within_batch_and_across_rounds(tmp_path, monkeypatch):
+    cap, allowed = main_agents._subtask_limits("每个子 Agent 限 2 到 3 次搜索或读取，不运行命令", "最多调用 8 次工具")
+    assert (cap, allowed) == (3, False)
+    assert main_agents._subtask_limits("最多调用 3 次工具且不运行命令") == (3, False)
+    assert main_agents._subtask_limits("检查第 3 行，运行测试") == (None, True)
+    box = WorkspaceSandbox(agent_id="test", worktree_path=str(tmp_path), mode="readonly")
+    batches = iter([["list_files"], ["run_command", "list_files", "list_files", "list_files"]])
+    requests = []
+
+    def complete(connection, key, messages, max_tokens, tools=None, **kwargs):
+        requests.append((tools, messages))
+        if tools is None:
+            return {"choices": [{"message": {"content": "已按限制汇总"}}]}
+        calls = [{"id": f"{len(requests)}-{i}", "function": {"name": name, "arguments": "{}"}}
+                 for i, name in enumerate(next(batches))]
+        return {"choices": [{"message": {"tool_calls": calls}}]}
+
+    monkeypatch.setattr(providers, "complete", complete)
+    result = run_api_harness(None, "", [], box, max_tool_calls=cap, allow_commands=allowed)
+    assert result.ok and result.text == "已按限制汇总"
+    assert [t["name"] for t in box.tool_calls] == ["list_files"] * 3
+    assert not result.commands
+    assert all(t["function"]["name"] != "run_command" for tools, _ in requests if tools for t in tools)
+    assert [e["title"] for e in box.events if e["kind"] == "error"] == ["本任务禁止运行命令", "工具调用次数已达上限"]
+    assert len([m for m in requests[-1][1] if m["role"] == "tool"]) == 5
+
+
 def test_path_boundary_escape(tmp_path):
     root, worktree, _ = repo_with_worktree(tmp_path)
     sandbox = WorkspaceSandbox(agent_id="test_agent", worktree_path=str(worktree), mode="code")
