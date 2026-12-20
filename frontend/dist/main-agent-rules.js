@@ -10,7 +10,7 @@ const BILLING_LABELS = {
 }
 
 const BILLING_ITEMS = Object.entries(BILLING_LABELS).map(([value, label]) => ({value, label}))
-const EFFORT_LABELS = {'': '跟随 CLI / Magpie 默认', low: '低 (low)', medium: '中 (medium)', high: '高 (high)', xhigh: '极高 (xhigh)', max: '最高 (max)'}
+const EFFORT_LABELS = {'': '跟随 CLI 默认', low: '低 (low)', medium: '中 (medium)', high: '高 (high)', xhigh: '极高 (xhigh)', max: '最高 (max)'}
 function effortLabel(value) { return EFFORT_LABELS[value] || value }
 function effortItems(efforts = []) { return [{value: '', label: EFFORT_LABELS['']}, ...efforts.map(value => ({value, label: effortLabel(value)}))] }
 const MODE_ITEMS = [
@@ -29,7 +29,7 @@ const SCORE_ITEMS = Array.from({length: 10}, (_, index) => ({
 }))
 const EMPTY_CANDIDATES = {api: [], cli: []}
 const API_MODE_ITEMS = [
-  {value: 'official', label: '官方登录 / 本机默认（含 Magpie）'},
+  {value: 'official', label: '官方登录 / 本机默认'},
   {value: 'provider', label: '复用第三方 API 渠道（模型与密钥）'},
   {value: 'custom', label: '自定义 Base URL + API Key'},
 ]
@@ -85,7 +85,12 @@ function refFromValue(value) {
 }
 
 function executorLabel(item) {
-  return `${item.kind === 'api' ? 'API' : 'CLI'} · ${item.name}`
+  const model = item.effective_model || item.selected_model || '跟随 CLI 默认'
+  return `${item.kind === 'api' ? 'API' : 'CLI'} · ${item.name} · ${model}`
+}
+
+function routeExecutorModel(item) {
+  return item?.route_model || item?.effective_model || item?.selected_model || '跟随 CLI 默认'
 }
 
 function routeConditionLabels(route) {
@@ -169,8 +174,8 @@ export function createMainAgentRules(React, glass, Choice) {
           h('span', {className:`mar-kind mar-kind-${item.kind}`}, cli ? 'CLI' : 'API'),
           h('strong', null, item.name),
           h('span', {className:'mar-caret', 'aria-hidden':true}, expanded ? '⌃' : '⌄')),
-        h('span', {className:'mar-default-model',title:item.selected_model || apiModels.join('、')},
-          item.selected_model || (cli ? '跟随 CLI' : apiModels[0] || '未配置')),
+        h('span', {className:'mar-default-model',title:cli ? (item.effective_model || '跟随 CLI 默认') : apiModels.join('、')},
+          cli ? (item.effective_model || '跟随 CLI 默认') : apiModels[0] || '未配置'),
         h('span', {className:'mar-access'}, item.main_mode === 'readonly' ? '只读' : '可读写'),
         h('span', {className:`mar-state${item.available ? ' ready' : item.enabled ? ' warn' : ''}`},
           item.available ? '可用' : item.enabled ? (item.reason || '未就绪') : '已停用'),
@@ -190,7 +195,7 @@ export function createMainAgentRules(React, glass, Choice) {
         fact('计费方式', moneyLabel(item.billing)),
         fact('工作区权限', item.main_mode === 'readonly' ? '只读检查' : '可修改 Worktree'),
         fact('文件访问', item.workspace_access?.label || '项目文件夹不可访问', item.workspace_access?.reason),
-        fact('模型', cli ? item.selected_model || '跟随默认' : apiModels.join('、') || '未配置'),
+        fact('模型', cli ? (item.selected_model || (item.effective_model ? `${item.effective_model}（CLI 当前默认）` : '跟随 CLI 默认')) : apiModels.join('、') || '未配置'),
         cli && (item.supports_reasoning_effort || item.reasoning_effort) && fact('思考强度', effortLabel(item.reasoning_effort) || '跟随默认'),
         cli && apiModeSummary(item) && fact('认证渠道', apiModeSummary(item))),
       h('div', {className:'mar-scores'},
@@ -242,10 +247,10 @@ export function createMainAgentRules(React, glass, Choice) {
       },
         h('div', {className:'mar-editor-body'},
           item.kind === 'cli' && h('label', null, '显示名称', h('input', {type: 'text', maxLength: 120, value: draft.display_name || '', onChange: event => changed('display_name')(event.target.value), placeholder: '留空使用默认名称，例如 Codex · 强推理'})),
-          item.kind === 'cli' && h(CliModelField, {models:cliModels(item, draft, apiProfiles), value:draft.model, onChange:changed('model'), maxLength:200}),
+          item.kind === 'cli' && h(CliModelField, {models:cliModels(item, draft, apiProfiles), value:draft.model, onChange:changed('model'), maxLength:200, placeholder:`留空跟随 CLI 当前模型（${item.effective_model || '读取 CLI 配置'}）`}),
           item.kind === 'cli' && h('label', null, '思考强度', item.supports_reasoning_effort
             ? h(Choice, {value: draft.reasoning_effort || '', items: effortItems(item.reasoning_efforts), onValueChange: changed('reasoning_effort')})
-            : h('small', {className: 'mar-field-hint'}, '该 CLI 暂不支持命令行思考强度参数（将跟随 CLI / Magpie 默认）')),
+            : h('small', {className: 'mar-field-hint'}, '该 CLI 暂不支持命令行思考强度参数（将跟随 CLI 默认）')),
           item.kind === 'cli' && item.supports_third_party_api && h('div', {className: 'mar-cli-api-box'},
             h('label', null, '认证 / API 来源', h(Choice, {value: draft.api_mode || 'official', items: API_MODE_ITEMS, onValueChange: changed('api_mode')})),
             draft.api_mode === 'provider' && h('label', null, '选择已保存的 API 渠道', h(Choice, {value: draft.api_profile_id || '', items: [{value: '', label: '请选择第三方 API 渠道'}, ...apiProfiles.map(profile => ({value: profile.id, label: `${profile.name} (${String(profile.protocol || '').toUpperCase()}${profile.available ? '' : ' · 未就绪'})`}))], onValueChange: changed('api_profile_id')})),
@@ -361,13 +366,13 @@ export function createMainAgentRules(React, glass, Choice) {
           h('div', null,
             h('span', {className: 'mar-route-label'}, '首选'),
             h('strong', null, preferred?.name || '未配置'),
-            preferred && h('small', null, [preferred.source, preferred.selected_model ? (preferred.route_model ? `路由模型:${preferred.route_model}` : preferred.selected_model) : '', preferred.reasoning_effort ? `思考:${preferred.reasoning_effort}` : '', preferred.available ? '可用' : preferred.reason].filter(Boolean).join(' · '))),
+            preferred && h('small', null, [preferred.source, routeExecutorModel(preferred), preferred.reasoning_effort ? `思考:${preferred.reasoning_effort}` : '', preferred.available ? '可用' : preferred.reason].filter(Boolean).join(' · '))),
           h('div', null,
             h('span', {className: 'mar-route-label'}, '备选顺序'),
             fallbackItems.length
               ? h('div', {className: 'mar-route-fallbacks'},
                   ...fallbackItems.map((item, index) =>
-                    h('span', {key: `${item.kind}:${item.id}`}, `${index + 1}. ${item.name}`)))
+                    h('span', {key: `${item.kind}:${item.id}`}, `${index + 1}. ${item.name} · ${routeExecutorModel(item)}`)))
               : h('strong', {className: 'muted'}, '无')),
           h('div', null,
             h('span', {className: 'mar-route-label'}, '硬条件'),
@@ -411,7 +416,7 @@ export function createMainAgentRules(React, glass, Choice) {
               const item = executors.find(executor => `${executor.kind}::${executor.id}` === refValue(ref))
               return h('div', {key: refValue(ref)},
                 h('b', null, index + 1),
-                h('span', null, item?.name || ref.executor_id),
+                h('span', null, `${item?.name || ref.executor_id}${item ? ` · ${routeExecutorModel(item)}` : ''}`),
                 h('button', {
                   type: 'button',
                   onClick: () => onRemoveFallback(refValue(ref)),
@@ -512,14 +517,17 @@ export function createMainAgentRules(React, glass, Choice) {
         h('button', {type:'button', className:'mar-route-name', 'aria-expanded':open, onClick:()=>setOpen(!open)},
           route.title, h('span', {'aria-hidden':true}, open ? '⌃' : '⌄')),
         h('span', {className:'mar-access'}, PERMISSION_LABELS[route.permission] || route.permission),
-        h('span', {className:'mar-route-choice'}, preferred?.name || '自动选择'),
-        h('span', {className:'mar-route-backup'}, fallbackItems.length ? fallbackItems.map(i=>i.name).join(' → ') : '—'),
+        preferred
+          ? h('span', {className:'mar-route-choice'},
+              h('strong', null, preferred.name), h('small', null, routeExecutorModel(preferred)))
+          : h('span', {className:'mar-route-choice'}, '自动选择'),
+        h('span', {className:'mar-route-backup'}, fallbackItems.length ? fallbackItems.map(item=>`${item.name} · ${routeExecutorModel(item)}`).join(' → ') : '—'),
         h('div', {className:'mar-row-actions'},
           h(Button, {type:'button', onClick:()=>onEdit(route)}, '编辑路由'),
           h('button', {type:'button',className:'mar-text-button','aria-expanded':open,onClick:()=>setOpen(!open)}, open ? '收起详情' : '展开详情'))),
       open && h('div', {className:'mar-route-info'},
         h('p', null, route.description),
-        preferred && h('p', null, [preferred.source, preferred.route_model || preferred.selected_model,
+        preferred && h('p', null, [preferred.source, routeExecutorModel(preferred),
           preferred.reasoning_effort, preferred.available ? '可用' : preferred.reason].filter(Boolean).join(' · ')),
         h('p', null, '硬条件 · ',conditions.join('、') || '无额外条件'),
         h('details', {className: 'mar-rating'},
@@ -626,7 +634,7 @@ export function createMainAgentRules(React, glass, Choice) {
               preferredExecutor && h('div', {className: 'mar-route-model-box'},
                 preferredExecutor.kind === 'cli' && h(React.Fragment, null,
                   h(CliModelField, {label:'首选模型', models:preferredExecutor.models, value:draft.preferredModel,
-                    onChange:changed('preferredModel'), placeholder:`留空跟随执行器默认（${preferredExecutor.selected_model || 'CLI / Magpie 默认'}）`}),
+                    onChange:changed('preferredModel'), placeholder:`留空跟随执行器默认（${preferredExecutor.effective_model || 'CLI 当前默认'}）`}),
                   preferredExecutor.supports_reasoning_effort && h('label', {className: 'mar-drawer-field'}, '首选思考强度（可留空）', h(Choice, {value: draft.preferredEffort || '', items: [{value: '', label: `跟随执行器默认（${preferredExecutor.reasoning_effort ? effortLabel(preferredExecutor.reasoning_effort) : 'CLI 默认'}）`}, ...(preferredExecutor.reasoning_efforts || []).map(value => ({value, label: effortLabel(value)}))], onValueChange: changed('preferredEffort')})),
                   h('small', {className: 'mar-field-hint'}, '同一 CLI 可在不同子任务路由中分别指定不同模型与思考强度。')),
                 preferredExecutor.kind === 'api' && h('label', {className: 'mar-drawer-field'}, '首选模型（可留空）', h(Choice, {value: draft.preferredModel || '', items: [{value: '', label: `跟随执行器默认（${preferredExecutor.selected_model || preferredExecutor.models?.[0] || '默认'}）`}, ...(preferredExecutor.models || []).map(model => ({value: model, label: model}))], onValueChange: changed('preferredModel')}))),
@@ -644,7 +652,7 @@ export function createMainAgentRules(React, glass, Choice) {
                         h('b', null, index + 1),
                         h('div', null,
                           h('strong', null, item?.name || ref.executor_id),
-                          h('small', null, item?.source || '未标注来源')),
+                          h('small', null, item ? [item.source || '未标注来源', routeExecutorModel(item)].join(' · ') : '模型未知')),
                         h('button', {
                           type: 'button',
                           onClick: () => onRemoveFallback(refValue(ref)),
@@ -791,11 +799,12 @@ export function createMainAgentRules(React, glass, Choice) {
       h('section', {className: 'mar-preset-modal', role: 'dialog', 'aria-modal': 'true', 'aria-label': '新建 CLI 预设'},
         h('header', {className: 'mar-picker-head'}, h('div', null, h('h2', null, '新建 CLI 预设'), h('p', null, '基于现有 CLI 创建独立的模型与思考强度配置。')), h('button', {type: 'button', className: 'mar-picker-close', onClick: onClose, 'aria-label': '关闭'}, '×')),
         h('form', {className: 'mar-preset-form', onSubmit: event => {event.preventDefault(); onSubmit(values)}},
-          h('label', null, '底层 CLI', h(Choice, {value: values.base_executor_id, items: baseClis.map(c => ({value: c.id, label: `${c.name}${c.available ? '' : '（未就绪）'}`})), onValueChange: change('base_executor_id')})),
+          h('label', null, '底层 CLI', h(Choice, {value: values.base_executor_id, items: baseClis.map(c => ({value: c.id, label: `${c.name}${c.effective_model ? ` · ${c.effective_model}` : ''}${c.available ? '' : '（未就绪）'}`})), onValueChange: change('base_executor_id')})),
           apiFields,
-          h('label', null, '预设名称（必填）', h('input', {type: 'text', maxLength: 120, required: true, value: values.display_name, onChange: event => change('display_name')(event.target.value), placeholder: '例如 Codex · 强推理 或 Claude via Magpie · DeepSeek'})),
-          h(CliModelField, {label:'模型（可选）', models, value:values.model, onChange:change('model'), maxLength:200}),
-          h('label', null, '思考强度', currentBase?.supports_reasoning_effort ? h(Choice, {value: values.reasoning_effort, items: effortItems(currentBase.reasoning_efforts), onValueChange: change('reasoning_effort')}) : h('small', {className: 'mar-field-hint'}, '该 CLI 暂不支持命令行思考强度参数（将跟随 CLI / Magpie 默认）')),
+          h('label', null, '预设名称（必填）', h('input', {type: 'text', maxLength: 120, required: true, value: values.display_name, onChange: event => change('display_name')(event.target.value), placeholder: '例如 Codex · 强推理 或 Claude · DeepSeek'})),
+          h(CliModelField, {label:'模型（可选）', models, value:values.model, onChange:change('model'), maxLength:200,
+            placeholder:`留空跟随 CLI 当前模型（${currentBase?.effective_model || '读取 CLI 配置'}）`}),
+          h('label', null, '思考强度', currentBase?.supports_reasoning_effort ? h(Choice, {value: values.reasoning_effort, items: effortItems(currentBase.reasoning_efforts), onValueChange: change('reasoning_effort')}) : h('small', {className: 'mar-field-hint'}, '该 CLI 暂不支持命令行思考强度参数（将跟随 CLI 默认）')),
           h('label', null, '来源', h('input', {type: 'text', maxLength: 60, value: values.source, onChange: event => change('source')(event.target.value), placeholder: '例如 OpenAI、Anthropic、DeepSeek'})),
           h('div', {className: 'mar-editor-grid'}, h('label', null, '工作区权限', h(Choice, {value: values.main_mode, items: MODE_ITEMS, onValueChange: change('main_mode')})), h('label', null, '计费方式', h(Choice, {value: values.billing, items: BILLING_ITEMS, onValueChange: change('billing')}))),
           h('div', {className: 'mar-score-editor'}, ...['aesthetic', 'cost', 'intelligence'].map((field, i) => h('label', {key: field}, ['审美', '成本', '智力'][i], h('input', {type: 'number', min: 1, max: 10, value: values[field] ?? '', placeholder: '可选 1–10', onChange: event => change(field)(event.target.value === '' ? null : Math.max(1, Math.min(10, Number(event.target.value))))})))),
@@ -814,8 +823,7 @@ export function createMainAgentRules(React, glass, Choice) {
 
     if (!open) return null
     const groups = [
-      {kind: 'api', title: '模型 API', description: '已配置的推理入口'},
-      {kind: 'cli', title: 'Harness CLI', description: '本机检测到的执行工具'},
+      {kind: 'cli', title: 'CLI 执行器', description: '可读取、修改并验证项目文件的本机执行工具'},
     ]
     return h('div', {
       className: 'mar-picker-backdrop',
@@ -827,11 +835,11 @@ export function createMainAgentRules(React, glass, Choice) {
         className: 'mar-picker',
         role: 'dialog',
         'aria-modal': 'true',
-        'aria-label': '手动添加执行器',
+        'aria-label': '手动添加 CLI 执行器',
       },
         h('header', {className: 'mar-picker-head'},
           h('div', null,
-            h('h2', null, '手动添加执行器'),
+            h('h2', null, '手动添加 CLI 执行器'),
             h('p', null, '加入规则表后即可配置权限和评分。未就绪的执行器需先完成安装或认证。')),
           h('button', {
             type: 'button',
@@ -848,7 +856,7 @@ export function createMainAgentRules(React, glass, Choice) {
               ? (group.kind === 'cli' ? (catalog[group.kind] || []).filter(item => !item.is_preset) : catalog[group.kind]).map(item => {
                   const detail = item.kind === 'api'
                     ? `${String(item.protocol || '').toUpperCase()} · ${item.models?.length || 0} 个模型`
-                    : (item.description || `${item.custom ? '自定义' : '内置'} Harness`)
+                    : [item.description || `${item.custom ? '自定义' : '内置'} Harness`, `当前模型：${item.effective_model || '跟随 CLI 默认'}`].join(' · ')
                   return h('div', {
                     className: `mar-candidate${item.added ? ' added' : ''}`,
                     key: keyOf(item),
@@ -923,6 +931,7 @@ export function createMainAgentRules(React, glass, Choice) {
     const [data, setData] = useState({
       api: [],
       cli: [],
+      apiProfiles: [],
       candidates: EMPTY_CANDIDATES,
       routes: [],
       tools: [],
@@ -953,8 +962,8 @@ export function createMainAgentRules(React, glass, Choice) {
         const next = await request('/main-agent-rules')
         const nextModules = Array.isArray(next?.settings?.modules) ? next.settings.modules : []
         setData({
-          api: Array.isArray(next?.api) ? next.api : [],
           cli: Array.isArray(next?.cli) ? next.cli : [],
+          apiProfiles: Array.isArray(next?.api_profiles) ? next.api_profiles : [],
           candidates: next?.candidates || EMPTY_CANDIDATES,
           routes: Array.isArray(next?.routes) ? next.routes : [],
           tools: Array.isArray(next?.tools) ? next.tools : [],
@@ -976,7 +985,7 @@ export function createMainAgentRules(React, glass, Choice) {
       return () => clearTimeout(timer)
     }, [notice])
 
-    const all = useMemo(() => [...data.api, ...data.cli], [data.api, data.cli])
+    const all = useMemo(() => [...(data.cli || [])], [data.cli])
     const allowedCount = all.filter(item => item.enabled).length
     const modulesDirty = useMemo(() => (
       JSON.stringify(modules.map(modulePayload))
@@ -986,10 +995,16 @@ export function createMainAgentRules(React, glass, Choice) {
     async function refreshModels() {
       setRefreshing(true)
       try {
-        const {cli, candidates} = await request('/main-agent-rules')
-        setData(current => ({...current, cli, candidates}))
+        const next = await request('/main-agent-rules/cli/refresh-models', {method: 'POST', body: '{}'})
+        setData(current => ({
+          ...current,
+          cli: Array.isArray(next?.cli) ? next.cli : current.cli,
+          apiProfiles: Array.isArray(next?.api_profiles) ? next.api_profiles : current.apiProfiles,
+          candidates: next?.candidates || current.candidates,
+          routes: Array.isArray(next?.routes) ? next.routes : current.routes,
+        }))
         setError('')
-        setNotice('已刷新本机 CLI 模型列表。')
+        setNotice('已刷新 CLI 模型列表。')
       } catch (problem) {
         setError(problem.message)
       } finally {
@@ -1273,7 +1288,7 @@ export function createMainAgentRules(React, glass, Choice) {
               onRemove: removeItem,
               onTest: testCli,
               onCreatePreset: createPreset,
-              apiProfiles: data.candidates?.api || [],
+              apiProfiles: data.apiProfiles,
             })))
 
     return h('section', {className: 'mar-page'},
@@ -1312,13 +1327,13 @@ export function createMainAgentRules(React, glass, Choice) {
       tab === 'capabilities'
         ? h(React.Fragment, null,
             loading
-              ? h('div', {className: 'mar-loading'}, '正在读取已加入的 API 与 CLI 能力…')
+              ? h('div', {className: 'mar-loading'}, '正在读取已加入的 CLI 执行器…')
               : h(React.Fragment, null,
                   !all.length && h('section', {className: 'mar-empty'},
                     h('span', {className: 'mar-empty-mark'}, '＋'),
                     h('div', null,
-                      h('strong', null, '先添加一个执行器'),
-                      h('p', null, '可以选择已配置的模型 API 或本机 CLI。')),
+                      h('strong', null, '先添加一个 CLI 执行器'),
+                      h('p', null, '模型 API 仍可在看板中用于需求拆解、命名等文本任务。')),
                     h(Button, {
                       type: 'button',
                       variant: 'filled',
@@ -1360,6 +1375,6 @@ export function createMainAgentRules(React, glass, Choice) {
         onAdd: addItem,
         onCreatePreset: createPreset,
       }),
-      h(CliPresetModal, {open: !!presetBase, baseClis: (data.candidates?.cli || []).filter(item => !item.is_preset), apiProfiles: data.candidates?.api || [], initial: presetBase, saving: savingPreset, onClose: () => setPresetBase(null), onSubmit: submitPreset}))
+      h(CliPresetModal, {open: !!presetBase, baseClis: (data.candidates?.cli || []).filter(item => !item.is_preset), apiProfiles: data.apiProfiles, initial: presetBase, saving: savingPreset, onClose: () => setPresetBase(null), onSubmit: submitPreset}))
   }
 }

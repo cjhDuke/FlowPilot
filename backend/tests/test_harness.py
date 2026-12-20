@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 
 import git_tree
 import cli_agents
+import codex_main_agent
 import key_store
 import main_agents
 import providers
@@ -278,91 +279,159 @@ def test_end_to_end_main_agent_sub_agent_flow(tmp_path, monkeypatch):
         key_store.save(conn, "openai/gpt-4o", providers.Connection(protocol="openai", base_url="https://api.openai.com/v1", model="gpt-4o"), "sk-test-openai-key")
         conn.commit()
 
-    # Choose executor for main agent via API
+    # Model API remains text-only and cannot be selected as the main executor.
     res_exec = client.put(f"/api/workbench/main-agents/{agent_id}/executor", json={"kind": "api", "executor_id": "openai/gpt-4o", "model": "gpt-4o"})
+    assert res_exec.status_code == 422, res_exec.text
+    assert "不能作为执行器" in res_exec.json()["detail"]
+
+    codex = {
+        "id": "codex",
+        "name": "Codex CLI",
+        "binary": "codex",
+        "installed": True,
+        "custom": False,
+        "version": "test",
+        "description": "CLI test harness",
+        "args_template": ["-"],
+        "readonly_args": ["-"],
+        "models": ["gpt-test"],
+        "profile": {
+            "enabled": True,
+            "preferred_roles": ["coding"],
+            "strengths": {"coding": 8},
+            "model_override": "",
+        },
+    }
+    monkeypatch.setattr(
+        cli_agents,
+        "list_agents",
+        lambda conn=None, probe_versions=False, refresh_models=False: [codex],
+    )
+    saved = client.put(
+        "/api/workbench/main-agent-rules/cli/codex",
+        json={
+            "enabled": True,
+            "source": "OpenAI",
+            "billing": "membership",
+            "strengths": "实现",
+            "limitations": "",
+            "responsibilities": ["实现"],
+            "main_mode": "code",
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    res_exec = client.put(
+        f"/api/workbench/main-agents/{agent_id}/executor",
+        json={"kind": "cli", "executor_id": "codex", "model": ""},
+    )
     assert res_exec.status_code == 200, res_exec.text
 
-    # Mock providers.complete to simulate 2-turn main agent workflow
-    call_count = 0
-    def mock_complete(*args, **kwargs):
-        nonlocal call_count
-        call_count += 1
-        if call_count == 1:
-            # Turn 1: Main agent calls list_files and delegate_task
-            (worktree / "hello_harness.txt").write_text("harness test success", encoding="utf-8")
-            return {
-                "choices": [{
-                    "message": {
-                        "role": "assistant",
-                        "content": "正在检查仓库并委派子任务。",
-                        "tool_calls": [
-                            {
-                                "id": "call_list",
-                                "type": "function",
-                                "function": {"name": "list_files", "arguments": "{}"}
-                            },
-                            {
-                                "id": "call_delegate",
-                                "type": "function",
-                                "function": {
-                                    "name": "delegate_task",
-                                    "arguments": json.dumps({
-                                        "title": "创建测试文件",
-                                        "task_type": "implementation_general",
-                                        "scope": "创建 hello_harness.txt",
-                                        "prompt": "请在工作区创建 hello_harness.txt，内容为 harness test success。"
-                                    }, ensure_ascii=False)
-                                }
-                            }
-                        ]
-                    }
-                }]
+    child_calls = []
+
+    def execute_child(executor, prompt, cwd, timeout=300, conn=None, **kwargs):
+        child_calls.append(executor)
+        (Path(cwd) / "hello_harness.txt").write_text(
+            "harness test success", encoding="utf-8",
+        )
+        return {
+            "ok": True,
+            "exit_code": 0,
+            "stdout": "子任务已创建 hello_harness.txt",
+            "stderr": "",
+        }
+
+    monkeypatch.setattr(cli_agents, "execute_cli_agent", execute_child)
+    turn_count = 0
+
+    def run_turn(**kwargs):
+        nonlocal turn_count
+        turn_count += 1
+        emit = kwargs["on_event"]
+        session_id = kwargs["external_session_id"] or "e2e-session"
+        turn_id = f"e2e-turn-{turn_count}"
+        emit({
+            "type": "thread_ready",
+            "external_session_id": session_id,
+            "external_turn_id": "",
+        })
+        emit({
+            "type": "turn_started",
+            "external_session_id": session_id,
+            "external_turn_id": turn_id,
+        })
+        if turn_count == 1:
+            arguments = {
+                "title": "创建测试文件",
+                "task_type": "implementation_general",
+                "instruction": "在工作区创建 hello_harness.txt。",
+                "scope": "仅创建 hello_harness.txt",
             }
+            emit({
+                "type": "tool_call",
+                "tool": "delegate_task",
+                "arguments": arguments,
+                "call_id": "call-delegate",
+                "external_session_id": session_id,
+                "external_turn_id": turn_id,
+            })
+            result = kwargs["on_tool"](
+                "delegate_task", arguments, "call-delegate", turn_id,
+            )
+            emit({
+                "type": "tool_result",
+                "tool": "delegate_task",
+                "arguments": arguments,
+                "call_id": "call-delegate",
+                "result": result,
+                "success": result.get("ok"),
+                "external_session_id": session_id,
+                "external_turn_id": turn_id,
+            })
+            reply = "正在执行子任务。"
         else:
-            # Turn 2: Main agent reads file and completes
-            return {
-                "choices": [{
-                    "message": {
-                        "role": "assistant",
-                        "content": "子任务已完成，已成功读取 hello_harness.txt，流程闭环验证通过。",
-                        "tool_calls": [
-                            {
-                                "id": "call_read",
-                                "type": "function",
-                                "function": {
-                                    "name": "read_file",
-                                    "arguments": json.dumps({"path": "hello_harness.txt"}, ensure_ascii=False)
-                                }
-                            }
-                        ]
-                    }
-                }]
-            }
+            assert "子任务已创建 hello_harness.txt" in kwargs["user_input"]
+            reply = "子任务已完成，流程闭环验证通过。"
+        emit({
+            "type": "agent_message",
+            "text": reply,
+            "item_id": f"e2e-agent-{turn_count}",
+            "external_session_id": session_id,
+            "external_turn_id": turn_id,
+        })
+        return {
+            "harness_type": "codex_app_server",
+            "external_session_id": session_id,
+            "external_turn_id": turn_id,
+            "reply": reply,
+        }
 
-    monkeypatch.setattr(providers, "complete", mock_complete)
-
-    # Trigger turn 1
+    monkeypatch.setattr(codex_main_agent, "run_turn", run_turn)
     resp = client.post(f"/api/workbench/main-agents/{agent_id}/messages", json={"content": "开始端到端测试"})
     assert resp.status_code == 202, resp.text
 
-    # Wait for status to be waiting or done
     import time
-    for _ in range(50):
+    agent_data = None
+    for _ in range(200):
         agent_data = client.get(f"/api/workbench/main-agents/{agent_id}").json()
-        if agent_data.get("status") in ("waiting", "done", "error"):
+        replies = [
+            item for item in agent_data.get("messages", [])
+            if item.get("role") == "assistant"
+        ]
+        if agent_data.get("status") == "error":
+            raise AssertionError(agent_data.get("last_error"))
+        if agent_data.get("status") == "waiting" and len(replies) >= 2:
             break
         time.sleep(0.1)
-
-    # Run turn 2 to finish reading
-    resp2 = client.post(f"/api/workbench/main-agents/{agent_id}/messages", json={"content": "检查结果并总结"})
-    assert resp2.status_code == 202, resp2.text
+    else:
+        raise AssertionError(agent_data)
 
     # Assertions
     target_file = worktree / "hello_harness.txt"
     assert target_file.exists()
     assert "harness test success" in target_file.read_text(encoding="utf-8")
+    assert child_calls == ["codex"]
+    assert agent_data["messages"][-1]["content"] == "子任务已完成，流程闭环验证通过。"
 
-    # Check wb_main_agent_message table instead of wb_main_agent_event
     with client.app.state.connect() as conn:
         events = conn.execute("SELECT * FROM wb_main_agent_message WHERE agent_id = ?", (agent_id,)).fetchall()
         assert len(events) > 0

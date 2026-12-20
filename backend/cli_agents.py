@@ -562,7 +562,58 @@ def _claude_models(path: Path) -> list:
     return found
 
 
-def discover_cli_models(agent_id: str, fallback_models: list[str] | None = None) -> list[str]:
+_LIVE_MODEL_CACHE: dict[str, list[str]] = {}
+
+
+def _live_cli_models(agent_id: str) -> list[str]:
+    if agent_id != "codex":
+        return []
+    binary = ""
+    if codex_adapter is not None:
+        try:
+            binary = codex_adapter.executable() or ""
+        except Exception:
+            binary = ""
+    if not binary:
+        binary = shutil.which("codex") or ""
+    if not binary:
+        return []
+    try:
+        proc = subprocess.run(
+            [binary, "debug", "models"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            return []
+        payload = json.loads(proc.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
+        return []
+    if isinstance(payload, list):
+        payload = {"models": payload}
+    models = list(dict.fromkeys(_catalog_models(payload))) if isinstance(payload, dict) else []
+    if models:
+        _LIVE_MODEL_CACHE[agent_id] = models
+    return models
+
+
+def discover_cli_models(
+    agent_id: str,
+    fallback_models: list[str] | None = None,
+    *,
+    refresh: bool = False,
+) -> list[str]:
+    if refresh:
+        live = _live_cli_models(agent_id)
+        if live:
+            return list(dict.fromkeys(live))
+    elif agent_id in _LIVE_MODEL_CACHE:
+        return list(_LIVE_MODEL_CACHE[agent_id])
     home = Path.home()
     found = []
     if agent_id == "codex":
@@ -623,7 +674,11 @@ def build_cli_env_overrides(agent_id: str, *, api_key: str = "", base_url: str =
     return result
 
 
-def list_agents(conn=None, probe_versions: bool = False) -> list[dict]:
+def list_agents(
+    conn=None,
+    probe_versions: bool = False,
+    refresh_models: bool = False,
+) -> list[dict]:
     """List all builtin and custom CLI agents with optional binary path and version probing."""
     should_close = False
     if conn is None:
@@ -638,18 +693,7 @@ def list_agents(conn=None, probe_versions: bool = False) -> list[dict]:
     profiles = get_agent_profiles(conn)
 
     custom_rows = []
-    saved_models = {}
     if conn is not None:
-        try:
-            for base_id, name in conn.execute("""
-                SELECT COALESCE(NULLIF(base_executor_id, ''), executor_id), model
-                FROM wb_main_agent_rule WHERE kind='cli' AND model != ''
-                ORDER BY executor_id
-            """):
-                saved_models.setdefault(base_id, []).append(name)
-        except sqlite3.OperationalError:
-            # The standalone CLI registry can be used without the rule tables.
-            pass
         try:
             cursor = conn.cursor()
             cursor.execute(
@@ -666,8 +710,7 @@ def list_agents(conn=None, probe_versions: bool = False) -> list[dict]:
                     pass
 
     def models_for(agent_id: str) -> list[str]:
-        names = discover_cli_models(agent_id)
-        names.extend(saved_models.get(agent_id, []))
+        names = discover_cli_models(agent_id, refresh=refresh_models)
         names.append(profiles.get(agent_id, {}).get("model_override"))
         return list(dict.fromkeys(name.strip() for name in names if name and name.strip()))
 

@@ -168,7 +168,8 @@ def test_api_main_agent_receives_requirement_workspace_and_executor_roles(tmp_pa
     rulebook_before_add = client.get(f"{WORKBENCH}/main-agent-rules").json()
     assert rulebook_before_add["api"] == []
     assert rulebook_before_add["cli"] == []
-    assert any(item["id"] == profile_id for item in rulebook_before_add["candidates"]["api"])
+    assert rulebook_before_add["candidates"]["api"] == []
+    assert any(item["id"] == profile_id for item in rulebook_before_add["api_profiles"])
     assert client.get(f"{WORKBENCH}/main-agents/executors").json() == {"api": [], "cli": []}
 
     configured_api = client.put(
@@ -186,25 +187,19 @@ def test_api_main_agent_receives_requirement_workspace_and_executor_roles(tmp_pa
             "main_mode": "readonly",
         },
     )
-    assert configured_api.status_code == 200, configured_api.text
-    assert configured_api.json()["added"] is True
-    assert configured_api.json()["source"] == "DeepSeek"
+    assert configured_api.status_code == 422
+    assert "不能再加入执行器规则" in configured_api.json()["detail"]
 
-    catalog = client.get(f"{WORKBENCH}/main-agents/executors").json()
-    api_item = next(item for item in catalog["api"] if item["id"] == profile_id)
-    assert api_item["available"] is True
-    assert "deepseek-test" in api_item["models"]
-    assert api_item["workspace_access"]["ready"] is True
-    assert api_item["workspace_access"]["mode"] == "harness"
-    assert catalog["cli"] == [], "未手动加入的 CLI 不应出现在主 Agent 选择区"
-
-    selected = client.put(
+    selected_api = client.put(
         f"{WORKBENCH}/main-agents/{agent['id']}/executor",
         json={"kind": "api", "executor_id": profile_id, "model": "deepseek-lite"},
     )
-    assert selected.status_code == 200, selected.text
-    assert selected.json()["status"] == "waiting"
-    assert selected.json()["model"] == "deepseek-lite"
+    assert selected_api.status_code == 422
+    monkeypatch.setattr(
+        cli_agents,
+        "list_agents",
+        lambda conn=None, probe_versions=False: codex_cli_agents(),
+    )
 
     saved_rules = client.put(
         f"{WORKBENCH}/main-agent-rules/settings",
@@ -237,6 +232,11 @@ def test_api_main_agent_receives_requirement_workspace_and_executor_roles(tmp_pa
     assert saved_cli.json()["billing"] == "membership"
     assert saved_cli.json()["main_mode"] == "readonly"
     assert saved_cli.json()["source"] == "OpenAI"
+    selected = client.put(
+        f"{WORKBENCH}/main-agents/{agent['id']}/executor",
+        json={"kind": "cli", "executor_id": "codex", "model": ""},
+    )
+    assert selected.status_code == 200, selected.text
     rulebook = client.get(f"{WORKBENCH}/main-agent-rules").json()
     assert "审美评分不低于 8" in rulebook["settings"]["delegation_rules"]
     assert "只读任务使用只读模式" not in rulebook["settings"]["delegation_rules"]
@@ -266,25 +266,28 @@ def test_api_main_agent_receives_requirement_workspace_and_executor_roles(tmp_pa
     assert route_saved.status_code == 200, route_saved.text
 
     captured = []
-    connection = providers.Connection(
-        protocol="openai",
-        base_url="https://api.deepseek.com",
-        model="deepseek-lite",
-    )
-    monkeypatch.setattr(
-        main_agents,
-        "_resolve_api_executor",
-        lambda conn, agent_row: (connection, "ephemeral-key"),
-    )
 
-    def complete(conn, api_key, messages, max_tokens, **options):
-        captured.append((conn, api_key, messages, max_tokens))
+    def run_turn(**kwargs):
+        captured.append(kwargs)
+        reply = "已收到需求包，建议先调研后实现。"
+        emit = kwargs["on_event"]
+        emit({"type": "thread_ready", "external_session_id": "api-boundary-session", "external_turn_id": ""})
+        emit({"type": "turn_started", "external_session_id": "api-boundary-session", "external_turn_id": "api-boundary-turn"})
+        emit({
+            "type": "agent_message",
+            "text": reply,
+            "item_id": "api-boundary-reply",
+            "external_session_id": "api-boundary-session",
+            "external_turn_id": "api-boundary-turn",
+        })
         return {
-            "choices": [{"message": {"content": "已收到需求包，建议先调研后实现。"}}],
-            "usage": {"total_tokens": 321},
+            "harness_type": "codex_app_server",
+            "external_session_id": "api-boundary-session",
+            "external_turn_id": "api-boundary-turn",
+            "reply": reply,
         }
 
-    monkeypatch.setattr(providers, "complete", complete)
+    monkeypatch.setattr(codex_main_agent, "run_turn", run_turn)
     sent = client.post(
         f"{WORKBENCH}/main-agents/{agent['id']}/messages",
         json={
@@ -306,46 +309,29 @@ def test_api_main_agent_receives_requirement_workspace_and_executor_roles(tmp_pa
         item for item in reversed(detail["messages"]) if item["role"] == "assistant"
     )
     assert assistant_message["content"].startswith("已收到需求包")
-    assert assistant_message["metadata"]["tools_enabled"] is True
     assert not any(
         item["metadata"].get("event") == "route"
         for item in detail["messages"]
     )
 
-    connection_arg, api_key, messages, max_tokens = captured[0]
-    assert connection_arg.model == "deepseek-lite"
-    assert api_key == "ephemeral-key"
-    assert max_tokens == 4096
-    system = messages[0]["content"]
+    system = captured[0]["developer_instructions"]
     assert "接通主 Agent" in system
     assert str(worktree) in system
     assert branch in system
     assert "子任务路由表（主 Agent 派发子任务时使用）" in system
-    assert "自动派发方式" in system
-    assert "你是本轮主 Agent" in system
-    assert "主动调用 delegate_task" in system
-    assert "delegate_task" in system
     assert "已派发子任务" in system
     assert "主 Agent 工作记忆" in system
     assert "本次路由" not in system
     assert "可选执行器能力" in system
-    assert "来源：DeepSeek" in system
     assert "来源：OpenAI" in system
-    assert "不能派发子 Agent" not in system
-    assert "现有执行器" not in system
-    assert "通过统一 Harness 读取、搜索与修改绑定 Worktree" in system
     assert "CLI Harness" in system
     assert "FlowPilot 统一受控 Harness" in system
     assert "用户可见页面优先选择审美评分不低于 8" in system
     assert "只读任务使用只读模式" not in system
-    assert "需求拆解与文本审查" in system
     assert "复杂代码修改与定位" in system
     assert "不擅长纯视觉判断" in system
     assert "计费：membership" in system
-    assert messages[-1] == {
-        "role": "user",
-        "content": "独立审查当前实现，不要直接提交。",
-    }
+    assert captured[0]["user_input"] == "独立审查当前实现，不要直接提交。"
 
 
 def wait_for_main_agent(client, agent_id, *, replies=1):
@@ -368,55 +354,21 @@ def test_main_agent_delegates_subtask_dynamically_and_injects_ledger(tmp_path, m
     root, worktree, branch = repo_with_worktree(tmp_path)
     requirement_id = insert_claimed_requirement(client, root, worktree, branch)
     agent = client.post(f"{WORKBENCH}/main-agents/from-requirement/{requirement_id}").json()
-    main_profile = configure_api_executor(client, monkeypatch)
-    reviewer_profile = "reviewer-test"
-    settings = client.app.state.connect
-    with settings() as conn:
-        conn.execute(
-            "UPDATE model_settings SET profiles=? WHERE id=1",
-            (json.dumps({
-                "activeId": main_profile,
-                "profiles": [
-                    {
-                        "id": main_profile,
-                        "name": "DeepSeek Test",
-                        "protocol": "openai",
-                        "base_url": "https://api.deepseek.com",
-                        "model": "deepseek-test",
-                        "models": ["deepseek-test"],
-                        "custom": False,
-                    },
-                    {
-                        "id": reviewer_profile,
-                        "name": "Reviewer Test",
-                        "protocol": "openai",
-                        "base_url": "https://api.deepseek.com",
-                        "model": "reviewer-model",
-                        "models": ["reviewer-model"],
-                        "custom": False,
-                    },
-                ],
-            }, ensure_ascii=False),),
-        )
-        conn.commit()
     monkeypatch.setattr(
-        key_store,
-        "list_keys",
-        lambda conn: {
-            main_profile: {"token": "fpkey_main", "protocol": "openai", "base_url": "https://api.deepseek.com"},
-            reviewer_profile: {"token": "fpkey_reviewer", "protocol": "openai", "base_url": "https://api.deepseek.com"},
-        },
+        cli_agents,
+        "list_agents",
+        lambda conn=None, probe_versions=False, refresh_models=False: codex_cli_agents(),
     )
-    for executor_id, source in ((main_profile, "DeepSeek"), (reviewer_profile, "OtherLab")):
+    for executor_id, source in (("codex", "OpenAI"), ("child-cli", "OtherLab")):
         saved = client.put(
-            f"{WORKBENCH}/main-agent-rules/api/{executor_id}",
+            f"{WORKBENCH}/main-agent-rules/cli/{executor_id}",
             json={
                 "enabled": True,
                 "source": source,
-                "billing": "api",
+                "billing": "membership",
                 "intelligence": 8,
                 "responsibilities": ["需求规划"],
-                "main_mode": "readonly",
+                "main_mode": "code",
             },
         )
         assert saved.status_code == 200, saved.text
@@ -424,7 +376,11 @@ def test_main_agent_delegates_subtask_dynamically_and_injects_ledger(tmp_path, m
         f"{WORKBENCH}/main-agent-routes/requirement_planning",
         json={
             "permission": "readonly",
-            "preferred": {"kind": "api", "executor_id": reviewer_profile},
+            "preferred": {
+                "kind": "cli",
+                "executor_id": "child-cli",
+                "model": "reviewer-model",
+            },
             "fallbacks": [],
             "hard_conditions": {
                 "worktree_access": False,
@@ -437,77 +393,105 @@ def test_main_agent_delegates_subtask_dynamically_and_injects_ledger(tmp_path, m
     assert route.status_code == 200, route.text
     selected = client.put(
         f"{WORKBENCH}/main-agents/{agent['id']}/executor",
-        json={"kind": "api", "executor_id": main_profile, "model": "deepseek-test"},
+        json={"kind": "cli", "executor_id": "codex", "model": "gpt-5.2-codex"},
     )
     assert selected.status_code == 200, selected.text
-    monkeypatch.setattr(
-        main_agents,
-        "_resolve_api_executor",
-        lambda conn, row: (
-            providers.Connection(
-                protocol="openai",
-                base_url="https://api.deepseek.com",
-                model=(
-                    "reviewer-model"
-                    if row["executor_id"] == reviewer_profile
-                    else (row.get("model") or "deepseek-test")
-                ),
-            ),
-            f"key-{row['executor_id']}",
-        ),
-    )
 
-    main_calls = []
-    reviewer_calls = []
+    child_calls = []
 
-    def complete(conn, api_key, messages, max_tokens, **options):
-        if conn.model == "reviewer-model":
-            reviewer_calls.append(messages)
-            assert all(t["function"]["name"] != "run_command" for t in options["tools"])
-            assert "最多调用 3 次工具" in messages[-1]["content"]
-            return {
-                "choices": [{"message": {"content": "子 Agent 结论：方案拆成两步，先补测试。"}}],
-                "usage": {"total_tokens": 50},
-            }
-        main_calls.append({"messages": messages, "options": options})
-        if len(main_calls) == 1:
-            return {
-                "choices": [{"message": {
-                    "content": "",
-                    "tool_calls": [{
-                        "id": "call_delegate_1",
-                        "type": "function",
-                        "function": {
-                            "name": "delegate_task",
-                            "arguments": json.dumps({
-                                "title": "拆解实施步骤",
-                                "task_type": "requirement_planning",
-                                "instruction": "根据父需求给出两步实施计划。",
-                                "scope": "只读",
-                            }, ensure_ascii=False),
-                        },
-                    }],
-                }}],
-                "usage": {"total_tokens": 10},
-            }
-        if len(main_calls) == 2:
-            return {
-                "choices": [{"message": {"content": "先给出初步计划，等待子 Agent。"}}],
-                "usage": {"total_tokens": 10},
-            }
+    def execute_child(executor, prompt, cwd, timeout=300, conn=None, *, mode="code", model="", **kwargs):
+        child_calls.append({
+            "executor": executor,
+            "prompt": prompt,
+            "cwd": cwd,
+            "mode": mode,
+            "model": model,
+        })
         return {
-            "choices": [{"message": {"content": "最终答复：已整合子 Agent 的结论。"}}],
-            "usage": {"total_tokens": 10},
+            "stdout": "子 Agent 结论：方案拆成两步，先补测试。",
+            "stderr": "",
+            "exit_code": 0,
+            "ok": True,
         }
 
-    monkeypatch.setattr(providers, "complete", complete)
+    monkeypatch.setattr(cli_agents, "execute_cli_agent", execute_child)
+    main_calls = []
+
+    def run_turn(**kwargs):
+        main_calls.append({
+            "user_input": kwargs["user_input"],
+            "developer_instructions": kwargs["developer_instructions"],
+            "tools": [item["name"] for item in kwargs["tools"]],
+        })
+        emit = kwargs["on_event"]
+        index = len(main_calls)
+        session_id = kwargs["external_session_id"] or "delegate-session"
+        turn_id = f"delegate-turn-{index}"
+        emit({
+            "type": "thread_ready",
+            "external_session_id": session_id,
+            "external_turn_id": "",
+        })
+        emit({
+            "type": "turn_started",
+            "external_session_id": session_id,
+            "external_turn_id": turn_id,
+        })
+        if index == 1:
+            arguments = {
+                "title": "拆解实施步骤",
+                "task_type": "requirement_planning",
+                "instruction": "根据父需求给出两步实施计划。",
+                "scope": "只读",
+            }
+            emit({
+                "type": "tool_call",
+                "tool": "delegate_task",
+                "arguments": arguments,
+                "call_id": "call-delegate-1",
+                "external_session_id": session_id,
+                "external_turn_id": turn_id,
+            })
+            result = kwargs["on_tool"](
+                "delegate_task", arguments, "call-delegate-1", turn_id,
+            )
+            emit({
+                "type": "tool_result",
+                "tool": "delegate_task",
+                "arguments": arguments,
+                "call_id": "call-delegate-1",
+                "result": result,
+                "success": result.get("ok"),
+                "external_session_id": session_id,
+                "external_turn_id": turn_id,
+            })
+            reply = "先给出初步计划，等待子 Agent。"
+        else:
+            assert "FlowPilot 已汇总本次派发的子任务进展" in kwargs["user_input"]
+            assert "子 Agent 结论：方案拆成两步，先补测试。" in kwargs["user_input"]
+            reply = "最终答复：已整合子 Agent 的结论。"
+        emit({
+            "type": "agent_message",
+            "text": reply,
+            "item_id": f"delegate-agent-{index}",
+            "external_session_id": session_id,
+            "external_turn_id": turn_id,
+        })
+        return {
+            "harness_type": "codex_app_server",
+            "external_session_id": session_id,
+            "external_turn_id": turn_id,
+            "reply": reply,
+        }
+
+    monkeypatch.setattr(codex_main_agent, "run_turn", run_turn)
     sent = client.post(
         f"{WORKBENCH}/main-agents/{agent['id']}/messages",
         json={"content": "请推进这个需求。每个子 Agent 最多调用 3 次工具，不运行命令。"},
     )
     assert sent.status_code == 202, sent.text
     assert "route" not in sent.json()
-    detail = wait_for_main_agent(client, agent["id"])
+    detail = wait_for_main_agent(client, agent["id"], replies=2)
     assistant = [
         item for item in detail["messages"] if item["role"] == "assistant"
     ][-1]
@@ -531,26 +515,26 @@ def test_main_agent_delegates_subtask_dynamically_and_injects_ledger(tmp_path, m
     assert task["title"] == "拆解实施步骤"
     assert task["task_type"] == "requirement_planning"
     assert task["status"] == "done"
-    assert task["executor_id"] == reviewer_profile
-    assert task["executor_kind"] == "api"
+    assert task["executor_id"] == "child-cli"
+    assert task["executor_kind"] == "cli"
+    assert task["model"] == "reviewer-model"
     assert "方案拆成两步" in task["result"]
     assert assistant["metadata"]["delegated_task_ids"] == [task["id"]]
-    assert assistant["metadata"]["tool_rounds"] == 3
-    assert len(reviewer_calls) == 1
-    assert "主动调用 delegate_task" not in reviewer_calls[0][0]["content"]
-    assert "自动派发方式" in main_calls[0]["messages"][0]["content"]
-    assert "任务路由只用于给主 Agent 派发的子任务选择执行器" in main_calls[0]["messages"][0]["content"]
-    assert "子任务拆分与整合约束" in main_calls[0]["messages"][0]["content"]
-    assert "可独立交付的功能切片" in main_calls[0]["messages"][0]["content"]
-    assert "同一个 Worktree" not in main_calls[0]["messages"][0]["content"]
-    tool_names = [tool["function"]["name"] for tool in main_calls[0]["options"]["tools"]]
-    assert {"delegate_task", "wait_tasks", "list_tasks", "update_context_notes"}.issubset(set(tool_names))
-    assert {"list_files", "read_file", "search_code", "git_diff", "run_command"}.issubset(set(tool_names))
-    integrated = main_calls[2]["messages"]
-    assert any(
-        item["role"] == "user" and "FlowPilot 已汇总本次派发的子任务进展" in item["content"]
-        and "方案拆成两步" in item["content"]
-        for item in integrated
+    assert len(child_calls) == 1
+    assert child_calls[0]["executor"] == "child-cli"
+    assert child_calls[0]["mode"] == "readonly"
+    assert child_calls[0]["model"] == "reviewer-model"
+    assert child_calls[0]["cwd"] == str(worktree)
+    assert "最多调用 3 次工具" in child_calls[0]["prompt"]
+    assert "禁止运行命令" in child_calls[0]["prompt"]
+    assert "主动调用 delegate_task" not in child_calls[0]["prompt"]
+    assert "自动派发方式" in main_calls[0]["developer_instructions"]
+    assert "任务路由只用于给主 Agent 派发的子任务选择执行器" in main_calls[0]["developer_instructions"]
+    assert "子任务拆分与整合约束" in main_calls[0]["developer_instructions"]
+    assert "可独立交付的功能切片" in main_calls[0]["developer_instructions"]
+    assert "子任务写操作在同一个 Worktree 内按 scope 串行执行" in main_calls[0]["developer_instructions"]
+    assert {"delegate_task", "wait_tasks", "list_tasks", "update_context_notes"}.issubset(
+        set(main_calls[0]["tools"])
     )
 
 
@@ -628,63 +612,70 @@ def test_main_agent_context_notes_are_injected_into_later_turns(tmp_path, monkey
     root, worktree, branch = repo_with_worktree(tmp_path)
     requirement_id = insert_claimed_requirement(client, root, worktree, branch)
     agent = client.post(f"{WORKBENCH}/main-agents/from-requirement/{requirement_id}").json()
-    profile_id = configure_api_executor(client, monkeypatch)
+    monkeypatch.setattr(
+        cli_agents,
+        "list_agents",
+        lambda conn=None, probe_versions=False, refresh_models=False: codex_cli_agents(),
+    )
     saved = client.put(
-        f"{WORKBENCH}/main-agent-rules/api/{profile_id}",
-        json={"enabled": True, "source": "DeepSeek", "main_mode": "readonly"},
+        f"{WORKBENCH}/main-agent-rules/cli/codex",
+        json={
+            "enabled": True,
+            "source": "OpenAI",
+            "billing": "membership",
+            "main_mode": "code",
+        },
     )
     assert saved.status_code == 200, saved.text
     selected = client.put(
         f"{WORKBENCH}/main-agents/{agent['id']}/executor",
-        json={"kind": "api", "executor_id": profile_id, "model": "deepseek-test"},
+        json={"kind": "cli", "executor_id": "codex", "model": ""},
     )
     assert selected.status_code == 200, selected.text
-    monkeypatch.setattr(
-        main_agents,
-        "_resolve_api_executor",
-        lambda conn, row: (
-            providers.Connection(
-                protocol="openai",
-                base_url="https://api.deepseek.com",
-                model=row.get("model") or "deepseek-test",
-            ),
-            "ephemeral-key",
-        ),
-    )
     systems = []
 
-    def complete(conn, api_key, messages, max_tokens, **options):
-        systems.append(messages[0]["content"])
+    def run_turn(**kwargs):
+        systems.append(kwargs["developer_instructions"])
         count = len(systems)
+        emit = kwargs["on_event"]
+        session_id = kwargs["external_session_id"] or "notes-session"
+        turn_id = f"notes-turn-{count}"
+        emit({
+            "type": "thread_ready",
+            "external_session_id": session_id,
+            "external_turn_id": "",
+        })
+        emit({
+            "type": "turn_started",
+            "external_session_id": session_id,
+            "external_turn_id": turn_id,
+        })
         if count == 1:
-            return {
-                "choices": [{"message": {
-                    "content": "",
-                    "tool_calls": [{
-                        "id": "call_notes_1",
-                        "type": "function",
-                        "function": {
-                            "name": "update_context_notes",
-                            "arguments": json.dumps(
-                                {"notes": "已确认采用方案A；下一步先补测试。"},
-                                ensure_ascii=False,
-                            ),
-                        },
-                    }],
-                }}],
-                "usage": {"total_tokens": 5},
-            }
-        if count == 2:
-            return {
-                "choices": [{"message": {"content": "已记录关键决策。"}}],
-                "usage": {"total_tokens": 5},
-            }
+            arguments = {"notes": "已确认采用方案A；下一步先补测试。"}
+            kwargs["on_tool"](
+                "update_context_notes",
+                arguments,
+                "call-notes-1",
+                turn_id,
+            )
+            reply = "已记录关键决策。"
+        else:
+            reply = "继续按方案A推进。"
+        emit({
+            "type": "agent_message",
+            "text": reply,
+            "item_id": f"notes-agent-{count}",
+            "external_session_id": session_id,
+            "external_turn_id": turn_id,
+        })
         return {
-            "choices": [{"message": {"content": "继续按方案A推进。"}}],
-            "usage": {"total_tokens": 5},
+            "harness_type": "codex_app_server",
+            "external_session_id": session_id,
+            "external_turn_id": turn_id,
+            "reply": reply,
         }
 
-    monkeypatch.setattr(providers, "complete", complete)
+    monkeypatch.setattr(codex_main_agent, "run_turn", run_turn)
     first = client.post(
         f"{WORKBENCH}/main-agents/{agent['id']}/messages",
         json={"content": "我们决定采用方案A。"},
@@ -709,51 +700,90 @@ def test_rulebook_is_opt_in_and_blocks_removing_a_selected_executor(tmp_path, mo
     root, worktree, branch = repo_with_worktree(tmp_path)
     requirement_id = insert_claimed_requirement(client, root, worktree, branch)
     agent = client.post(f"{WORKBENCH}/main-agents/from-requirement/{requirement_id}").json()
-    profile_id = configure_api_executor(client, monkeypatch)
+    monkeypatch.setattr(
+        cli_agents,
+        "list_agents",
+        lambda conn=None, probe_versions=False: codex_cli_agents(),
+    )
     payload = {
         "enabled": True,
-        "billing": "api",
-        "strengths": "需求拆解",
-        "limitations": "不能直接修改工作区",
+        "billing": "membership",
+        "strengths": "代码实现",
+        "limitations": "",
         "aesthetic": None,
         "cost": 6,
         "intelligence": 8,
-        "responsibilities": ["规划"],
-        "main_mode": "readonly",
+        "responsibilities": ["实现"],
+        "main_mode": "code",
     }
 
     missing = client.put(
         f"{WORKBENCH}/main-agents/{agent['id']}/executor",
-        json={"kind": "api", "executor_id": profile_id, "model": "deepseek-test"},
+        json={"kind": "cli", "executor_id": "codex", "model": ""},
     )
     assert missing.status_code == 409
     assert "尚未加入" in missing.json()["detail"]
 
-    added = client.put(f"{WORKBENCH}/main-agent-rules/api/{profile_id}", json=payload)
+    added = client.put(f"{WORKBENCH}/main-agent-rules/cli/codex", json=payload)
     assert added.status_code == 200, added.text
     listed = client.get(f"{WORKBENCH}/main-agents/executors").json()
-    assert [item["id"] for item in listed["api"]] == [profile_id]
-    assert listed["cli"] == []
+    assert listed["api"] == []
+    assert [item["id"] for item in listed["cli"]] == ["codex"]
 
-    removed = client.delete(f"{WORKBENCH}/main-agent-rules/api/{profile_id}")
-    assert removed.status_code == 200, removed.text
-    assert client.get(f"{WORKBENCH}/main-agents/executors").json() == {"api": [], "cli": []}
-    candidates = client.get(f"{WORKBENCH}/main-agent-rules").json()["candidates"]
-    assert any(item["id"] == profile_id for item in candidates["api"])
-
-    assert client.put(
-        f"{WORKBENCH}/main-agent-rules/api/{profile_id}",
-        json=payload,
-    ).status_code == 200
     selected = client.put(
         f"{WORKBENCH}/main-agents/{agent['id']}/executor",
-        json={"kind": "api", "executor_id": profile_id, "model": "deepseek-test"},
+        json={"kind": "cli", "executor_id": "codex", "model": ""},
     )
     assert selected.status_code == 200, selected.text
 
-    blocked = client.delete(f"{WORKBENCH}/main-agent-rules/api/{profile_id}")
+    blocked = client.delete(f"{WORKBENCH}/main-agent-rules/cli/codex")
     assert blocked.status_code == 409
     assert "仍被主 Agent 会话选用" in blocked.json()["detail"]
+
+
+def test_cli_model_refresh_replaces_cached_candidates(tmp_path, monkeypatch):
+    client, _ = service(tmp_path)
+    calls = []
+
+    def list_agents(conn=None, probe_versions=False, refresh_models=False):
+        calls.append(refresh_models)
+        agent = codex_cli_agents()[0]
+        agent["models"] = (
+            ["live-first", "live-second"]
+            if refresh_models
+            else ["removed-provider/stale-model"]
+        )
+        return [agent]
+
+    monkeypatch.setattr(cli_agents, "list_agents", list_agents)
+    saved = client.put(
+        f"{WORKBENCH}/main-agent-rules/cli/codex",
+        json={
+            "enabled": True,
+            "source": "OpenAI",
+            "billing": "membership",
+            "main_mode": "code",
+            "model": "",
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    initial = client.get(f"{WORKBENCH}/main-agent-rules").json()
+    initial_codex = next(item for item in initial["cli"] if item["id"] == "codex")
+    assert initial_codex["recommended_models"] == ["removed-provider/stale-model"]
+    assert "removed-provider/stale-model" in initial_codex["models"]
+
+    refreshed = client.post(f"{WORKBENCH}/main-agent-rules/cli/refresh-models")
+    assert refreshed.status_code == 200, refreshed.text
+    assert calls[-1] is True
+    data = refreshed.json()
+    codex = next(item for item in data["cli"] if item["id"] == "codex")
+    assert codex["recommended_models"] == ["live-first", "live-second"]
+    assert codex["models"] == ["live-first", "live-second"]
+    assert codex["effective_model"] == "live-first"
+    assert "removed-provider/stale-model" not in codex["models"]
+    candidate = next(item for item in data["candidates"]["cli"] if item["id"] == "codex")
+    assert candidate["models"] == ["live-first", "live-second"]
+    assert data["api"] == []
 
 
 def test_delegation_rules_are_stored_as_modules(tmp_path):
@@ -785,7 +815,7 @@ def test_task_routes_filter_hard_conditions_and_keep_fallback_order(tmp_path, mo
     client, _ = service(tmp_path)
     profile_id = configure_api_executor(client, monkeypatch)
 
-    def fake_cli(executor_id, name):
+    def fake_cli(executor_id, name, model_override=""):
         return {
             "id": executor_id,
             "name": name,
@@ -796,45 +826,47 @@ def test_task_routes_filter_hard_conditions_and_keep_fallback_order(tmp_path, mo
             "description": f"{name} test harness",
             "args_template": ["--write", "{prompt}"],
             "readonly_args": ["--readonly", "{prompt}"],
+            "models": [model_override] if model_override else [],
             "profile": {
                 "enabled": True,
                 "preferred_roles": ["coding"],
                 "strengths": {"coding": 8},
-                "model_override": "",
+                "model_override": model_override,
             },
         }
 
     monkeypatch.setattr(
         cli_agents,
         "list_agents",
-        lambda conn=None, probe_versions=False: [
-            fake_cli("fake-anthropic", "Anthropic Harness"),
-            fake_cli("fake-openai", "OpenAI Harness"),
+        lambda conn=None, probe_versions=False, refresh_models=False: [
+            fake_cli("fake-anthropic", "Anthropic Harness", "claude-default"),
+            fake_cli("fake-openai", "OpenAI Harness", "gpt-5.2"),
+            fake_cli("fake-readonly", "Readonly Harness"),
         ],
     )
     settings = [
         (
-            "api", profile_id,
-            {"source": "DeepSeek", "aesthetic": 6, "cost": 2, "intelligence": 7,
+            "fake-anthropic",
+            {"source": "Anthropic", "aesthetic": 8, "cost": 6, "intelligence": 8,
+             "main_mode": "code", "model": ""},
+        ),
+        (
+            "fake-openai",
+            {"source": "OpenAI", "aesthetic": 5, "cost": 2, "intelligence": 9,
+             "main_mode": "code", "model": "gpt-5.2"},
+        ),
+        (
+            "fake-readonly",
+            {"source": "ReadonlyLab", "aesthetic": 8, "cost": 2, "intelligence": 9,
              "main_mode": "readonly"},
         ),
-        (
-            "cli", "fake-anthropic",
-            {"source": "Anthropic", "aesthetic": 8, "cost": 6, "intelligence": 8,
-             "main_mode": "code"},
-        ),
-        (
-            "cli", "fake-openai",
-            {"source": "OpenAI", "aesthetic": 5, "cost": 2, "intelligence": 9,
-             "main_mode": "code"},
-        ),
     ]
-    for kind, executor_id, values in settings:
+    for executor_id, values in settings:
         response = client.put(
-            f"{WORKBENCH}/main-agent-rules/{kind}/{executor_id}",
+            f"{WORKBENCH}/main-agent-rules/cli/{executor_id}",
             json={
                 "enabled": True,
-                "billing": "api" if kind == "api" else "membership",
+                "billing": "membership",
                 "strengths": "测试能力",
                 "limitations": "",
                 "responsibilities": [],
@@ -846,7 +878,22 @@ def test_task_routes_filter_hard_conditions_and_keep_fallback_order(tmp_path, mo
     routebook = client.get(f"{WORKBENCH}/main-agent-rules").json()
     assert len(routebook["routes"]) == 6
     assert {item["task_type"] for item in routebook["routes"]} == main_agents.TASK_ROUTE_TYPES
-    api_workspace_route = client.put(
+    assert routebook["api"] == []
+    cli_items = {item["id"]: item for item in routebook["cli"]}
+    assert cli_items["fake-anthropic"]["effective_model"] == "claude-default"
+    assert cli_items["fake-openai"]["selected_model"] == "gpt-5.2"
+    assert cli_items["fake-openai"]["effective_model"] == "gpt-5.2"
+    api_rule = client.put(
+        f"{WORKBENCH}/main-agent-rules/api/{profile_id}",
+        json={
+            "enabled": True,
+            "source": "DeepSeek",
+            "billing": "api",
+            "main_mode": "readonly",
+        },
+    )
+    assert api_rule.status_code == 422
+    api_route = client.put(
         f"{WORKBENCH}/main-agent-routes/implementation_general",
         json={
             "permission": "code",
@@ -860,18 +907,33 @@ def test_task_routes_filter_hard_conditions_and_keep_fallback_order(tmp_path, mo
             "expected_output": "代码与测试结果",
         },
     )
-    assert api_workspace_route.status_code == 200, api_workspace_route.text
+    assert api_route.status_code == 422
+    readonly_route = client.put(
+        f"{WORKBENCH}/main-agent-routes/implementation_general",
+        json={
+            "permission": "code",
+            "preferred": {"kind": "cli", "executor_id": "fake-readonly"},
+            "fallbacks": [],
+            "hard_conditions": {
+                "worktree_access": True,
+                "source_differs": False,
+                "min_aesthetic": None,
+            },
+            "expected_output": "代码与测试结果",
+        },
+    )
+    assert readonly_route.status_code == 200, readonly_route.text
     with client.app.state.connect() as conn:
-        api_unavailable = main_agents._resolve_task_route(
+        readonly_unavailable = main_agents._resolve_task_route(
             main_agents.executor_catalog(conn, added_only=True),
             main_agents._task_route_map(conn),
             "implementation_general",
-            current_executor={"executor_kind": "api", "executor_id": profile_id},
+            current_executor={"executor_kind": "cli", "executor_id": "fake-openai"},
         )
-    assert api_unavailable["selected"] is None
+    assert readonly_unavailable["selected"] is None
     assert any(
-        "只读" in item["reason"] or "权限" in item["reason"] or "可写" in item["reason"]
-        for item in api_unavailable["skipped"]
+        "不满足权限" in item["reason"]
+        for item in readonly_unavailable["skipped"]
     )
 
     frontend_route = client.put(
@@ -893,7 +955,7 @@ def test_task_routes_filter_hard_conditions_and_keep_fallback_order(tmp_path, mo
         f"{WORKBENCH}/main-agent-routes/independent_review",
         json={
             "permission": "readonly",
-            "preferred": {"kind": "api", "executor_id": profile_id},
+            "preferred": {"kind": "cli", "executor_id": "fake-openai"},
             "fallbacks": [{"kind": "cli", "executor_id": "fake-anthropic"}],
             "hard_conditions": {
                 "worktree_access": False,
@@ -904,11 +966,18 @@ def test_task_routes_filter_hard_conditions_and_keep_fallback_order(tmp_path, mo
         },
     )
     assert review_route.status_code == 200, review_route.text
+    routes_with_models = {
+        item["task_type"]: item
+        for item in client.get(f"{WORKBENCH}/main-agent-rules").json()["routes"]
+    }
+    frontend_route_detail = routes_with_models["frontend_visual"]
+    assert frontend_route_detail["preferred_detail"]["effective_model"] == "gpt-5.2"
+    assert frontend_route_detail["fallback_details"][0]["effective_model"] == "claude-default"
 
     with client.app.state.connect() as conn:
         catalog = main_agents.executor_catalog(conn, added_only=True)
         routes = main_agents._task_route_map(conn)
-        current = {"executor_kind": "api", "executor_id": profile_id}
+        current = {"executor_kind": "cli", "executor_id": "fake-openai"}
         frontend = main_agents._resolve_task_route(
             catalog, routes, "frontend_visual", current_executor=current,
         )
@@ -935,12 +1004,15 @@ def test_task_routes_filter_hard_conditions_and_keep_fallback_order(tmp_path, mo
         )
 
     assert frontend["selected"]["id"] == "fake-anthropic"
+    assert frontend["selected"]["selected_model"] == "claude-default"
+    assert frontend["selected"]["effective_model"] == "claude-default"
     assert frontend["selection_source"] == "fallback"
     assert any("审美评分未达到 7" in item["reason"] for item in frontend["skipped"])
     assert review["selected"]["id"] == "fake-anthropic"
     assert review["selection_source"] == "fallback"
     assert any("来源与当前实现者相同" in item["reason"] for item in review["skipped"])
     assert explicit["selected"]["id"] == "fake-anthropic"
+    assert explicit["selected"]["effective_model"] == "claude-default"
     assert explicit["selection_source"] == "explicit"
     assert global_limited["selected"] is None
 
