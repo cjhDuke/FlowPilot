@@ -2,7 +2,7 @@
 // when a CLI has no readable catalog.
 export function createCliModelField(React) {
   const {createElement:h, useState, useId} = React
-  return function CliModelField({label='模型', models=[], value='', onChange, placeholder='留空跟随 CLI / Magpie 默认', maxLength}) {
+  return function CliModelField({label='模型', models=[], value='', onChange, placeholder='留空跟随 CLI 默认', maxLength}) {
     const [open,setOpen] = useState(false)
     const [filter,setFilter] = useState('')
     const id = useId()

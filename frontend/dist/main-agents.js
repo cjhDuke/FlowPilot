@@ -64,7 +64,14 @@ function formatTime(value) {
 
 function executorSummary(agent) {
   if (!agent?.executor_kind) return '尚未选择'
-  return [agent.executor_name || agent.executor_id, agent.model, agent.reasoning_effort ? `思考 ${agent.reasoning_effort}` : ''].filter(Boolean).join(' · ')
+  const model = agent.model || agent.effective_model
+    || agent.context_packet?.main_executor?.effective_model
+    || (agent.executor_kind === 'cli' ? '跟随 CLI 默认' : '')
+  return [agent.executor_name || agent.executor_id, model, agent.reasoning_effort ? `思考 ${agent.reasoning_effort}` : ''].filter(Boolean).join(' · ')
+}
+
+function executorModel(item) {
+  return item?.effective_model || item?.selected_model || '跟随 CLI 默认'
 }
 
 const RUN_STATUS = {
@@ -274,7 +281,7 @@ export function createMainAgents(React, glass, Choice) {
         h('h3', null, agent.executor_kind ? '更换执行器' : '选择主执行器'),
         onRules && h(Button, {type:'button', onClick:onRules}, '管理执行器规则')),
       !options.length
-        ? h('div', {className:'ma-setup-none'}, '还没有执行器。请先在规则页添加模型 API 或本机 CLI。')
+        ? h('div', {className:'ma-setup-none'}, '还没有执行器。请先在规则页添加本机 CLI。')
         : h('div', {className:'ma-setup-grid'},
             h('div', {className:'ma-pick-list', role:'group', 'aria-label':'选择主执行器'},
               ...options.map(item => h('button', {
@@ -284,12 +291,13 @@ export function createMainAgents(React, glass, Choice) {
                 h('span', {className:`mar-kind mar-kind-${item.kind}`},item.kind.toUpperCase()),
                 h('span', null, h('strong', null,item.name),
                   h('small', null, !item.available ? item.reason || '暂不可用' :
-                    [item.main_mode === 'readonly' ? '只读' : '可读写', item === current && '当前使用'].filter(Boolean).join(' · '))),
+                    [executorModel(item), item.main_mode === 'readonly' ? '只读' : '可读写', item === current && '当前使用'].filter(Boolean).join(' · '))),
                 h('i', {'aria-hidden':true})))),
             selected ? h('div', {className:'ma-setup-fields'},
               h('h4', null, selected.name),
               isCli
-                ? h(CliModelField, {models:selected.models, value:model, onChange:value=>{setPicked(selected);setDraft({model:value,effort})}})
+                ? h(CliModelField, {models:selected.models, value:model, onChange:value=>{setPicked(selected);setDraft({model:value,effort})},
+                    placeholder:`留空跟随 CLI 当前模型（${selected.effective_model || '读取 CLI 配置'}）`})
                 : h('label', null, '模型', h(Choice, {
                     'aria-label':'选择 API 模型', items:(selected.models || []).map(value=>({value,label:value})),
                     value:apiModel, onValueChange:value=>{setPicked(selected);setDraft({model:value,effort:''})}})),
@@ -435,13 +443,13 @@ export function createMainAgents(React, glass, Choice) {
       h('div', {className: 'ma-route-grid'},
         h('div', null, h('span', null, '任务类型'), h('strong', null, route.task_title || route.task_type || '未指定')),
         h('div', null, h('span', null, '工作方式'), h('strong', null, route.work_method || '—')),
-        h('div', null, h('span', null, '选用执行器'), h('strong', null, selected?.name || '没有符合规则的执行器')),
+        h('div', null, h('span', null, '选用执行器'), h('strong', null, selected ? `${selected.name} · ${executorModel(selected)}` : '没有符合规则的执行器')),
         h('div', null, h('span', null, '来源'), h('strong', null, selected?.source || '—')),
         h('div', {className: 'wide'}, h('span', null, '选择原因'), h('p', null, route.reason || '—')),
         h('div', {className: 'wide'}, h('span', null, '备用执行器'),
           fallbacks.length
             ? h('div', {className: 'ma-route-fallbacks'},
-                ...fallbacks.map(item => h('span', {key: `${item.kind}:${item.id}`}, item.name)))
+                ...fallbacks.map(item => h('span', {key: `${item.kind}:${item.id}`}, `${item.name} · ${executorModel(item)}`)))
             : h('p', null, '无')),
         (route.skipped || []).length > 0 && h('div', {className: 'wide ma-route-skipped'},
           h('span', null, '未采用'),
@@ -1464,7 +1472,7 @@ export function createMainAgents(React, glass, Choice) {
                     placeholder: archived
                       ? '此会话已归档，请先恢复后再发送消息…'
                       : !selected.executor_kind
-                        ? '请先选择 API 模型或 CLI Harness…'
+                        ? '请先选择 CLI 执行器…'
                         : busy
                           ? '主 Agent 正在执行上一条消息…'
                           : '输入任务、问题或验收要求…',

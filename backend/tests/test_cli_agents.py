@@ -2,6 +2,7 @@ import json
 import sqlite3
 import sys
 import tempfile
+from types import SimpleNamespace
 import pytest
 import os
 
@@ -221,6 +222,89 @@ def test_codex_catalog_uses_cli_home_and_refreshes_without_restart(tmp_path, mon
     ]
     catalog.write_text("{", encoding="utf-8")
     assert cli_agents.discover_cli_models("codex", ["stale"]) == ["chosen", "cached", "review"]
+
+
+def test_discover_cli_models_refresh_prefers_live_codex_catalog(monkeypatch):
+    monkeypatch.setattr(cli_agents, "_LIVE_MODEL_CACHE", {})
+    calls = []
+
+    def fake_run(args, **kwargs):
+        calls.append((args, kwargs))
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({"models": [
+                {"slug": "live-hidden", "visibility": "hide", "priority": 0},
+                {"slug": "live-later", "visibility": "list", "priority": 2},
+                {"slug": "live-first", "visibility": "list", "priority": 1},
+            ]}),
+            stderr="",
+        )
+
+    monkeypatch.setattr(
+        cli_agents,
+        "codex_adapter",
+        SimpleNamespace(executable=lambda: "Codex CLI.exe"),
+    )
+    monkeypatch.setattr(cli_agents.subprocess, "run", fake_run)
+
+    assert cli_agents.discover_cli_models("codex", refresh=True) == [
+        "live-first", "live-later",
+    ]
+    assert calls[0][0] == ["Codex CLI.exe", "debug", "models"]
+    assert calls[0][1]["timeout"] == 10
+    monkeypatch.setattr(
+        cli_agents.subprocess,
+        "run",
+        lambda *args, **kwargs: (_ for _ in ()).throw(OSError("not running")),
+    )
+    assert cli_agents.discover_cli_models("codex") == [
+        "live-first", "live-later",
+    ]
+
+
+def test_discover_cli_models_refresh_falls_back_when_live_probe_fails(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli_agents, "_LIVE_MODEL_CACHE", {})
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    (tmp_path / "config.toml").write_text('model = "configured"\n', encoding="utf-8")
+    (tmp_path / "models_cache.json").write_text(
+        json.dumps({"models": [{"slug": "cached"}]}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        cli_agents.subprocess,
+        "run",
+        lambda *args, **kwargs: (_ for _ in ()).throw(OSError("not running")),
+    )
+
+    assert cli_agents.discover_cli_models("codex", refresh=True) == [
+        "configured", "cached",
+    ]
+
+
+def test_list_agents_does_not_reinject_saved_rule_models(tmp_path, monkeypatch):
+    db_path = os.path.join(tmp_path, "registry.db")
+    cli_agents.init_tables(db_path)
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "CREATE TABLE wb_main_agent_rule("
+        "kind TEXT, executor_id TEXT, base_executor_id TEXT, model TEXT)"
+    )
+    conn.execute(
+        "INSERT INTO wb_main_agent_rule(kind,executor_id,base_executor_id,model) "
+        "VALUES('cli','codex-old','codex','removed-route/model')"
+    )
+    conn.commit()
+    monkeypatch.setattr(
+        cli_agents,
+        "discover_cli_models",
+        lambda agent_id, fallback_models=None, *, refresh=False: ["live-model"],
+    )
+
+    codex = next(
+        agent for agent in cli_agents.list_agents(conn=conn) if agent["id"] == "codex"
+    )
+    assert codex["models"] == ["live-model"]
+    conn.close()
 
 
 def test_claude_local_models_and_damaged_hooks(tmp_path, monkeypatch):

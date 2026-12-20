@@ -1540,6 +1540,8 @@
   font:inherit; font-size:17px; font-weight:650; min-width:0;
 }
 .mar-ident strong, .mar-route-choice, .mar-route-backup { min-width:0; overflow-wrap:anywhere }
+.mar-route-choice strong, .mar-route-choice small { display:block }
+.mar-route-choice small { margin-top:3px; color:#536f91; font-size:13px; font-weight:500; line-height:1.35 }
 .mar-ident:hover, .mar-route-name:hover, .mar-text-button:hover { color:#185bcb }
 .mar-route-name span, .mar-caret { color:#6081a9; font-size:15px }
 .mar-state { color:#536b89; display:flex; align-items:center; gap:8px; font-size:15px }
