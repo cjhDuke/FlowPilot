@@ -1316,6 +1316,7 @@ export function createGitTree(React, glass, request, Choice) {
     const [syncBusy, setSyncBusy] = useState(false)
     const [syncError, setSyncError] = useState('')
     const [syncResult, setSyncResult] = useState(null)
+    const [mainSyncBusy, setMainSyncBusy] = useState(false)
     const [syncRemoteBranches, setSyncRemoteBranches] = useState([])
     const [syncRemoteNotice, setSyncRemoteNotice] = useState('')
     const [worktreeOpen, setWorktreeOpen] = useState(false)
@@ -2694,6 +2695,22 @@ export function createGitTree(React, glass, request, Choice) {
       }
     }
 
+    async function syncMainFromUpstream() {
+      if (mainSyncBusy) return
+      setMainSyncBusy(true)
+      try {
+        const result = await request('/git/fork/sync-main', 'POST', {
+          repo, fork_remote: 'origin', upstream_remote: 'upstream',
+        })
+        onNotify(result.message || 'upstream/main 已同步到 origin/main 与本地 main。')
+        onChanged()
+      } catch (problem) {
+        onNotify(`一键同步 main 失败：${problemText(problem)}`)
+      } finally {
+        setMainSyncBusy(false)
+      }
+    }
+
     async function submitPush(event) {
       event.preventDefault()
       if (!pushForm.branch || !pushForm.remote) {
@@ -2933,6 +2950,10 @@ export function createGitTree(React, glass, request, Choice) {
             localBranches, data.main || data.head?.branch || '',
           )),
           {size: 'sm', title: '将上游仓库同步到个人 Fork（upstream → origin），仅快进，不强推'}),
+        forkReady && btn(mainSyncBusy ? '同步 main 中…' : '一键同步 main',
+          syncMainFromUpstream,
+          {size: 'sm', disabled: mainSyncBusy,
+            title: '将 upstream/main 快进同步到 origin/main 与本地 main，不强推、不 reset'}),
         btn('工作树', () => openWorktrees(), {size: 'sm', icon: icons.folder}),
         h('span', {className: 'gt-action-sep'}),
         btn(conflictLabel,

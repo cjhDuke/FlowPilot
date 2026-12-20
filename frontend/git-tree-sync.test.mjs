@@ -118,6 +118,15 @@ test('git tree exposes worktree branch switching and commit-time gitignore editi
   assert.match(tree, /saveGitignore/)
 })
 
+test('git tree exposes one-click upstream main sync to fork and local main', () => {
+  const tree = readFileSync(new URL('./dist/git-tree.js', import.meta.url), 'utf8')
+
+  assert.match(tree, /一键同步 main/)
+  assert.match(tree, /\/git\/fork\/sync-main/)
+  assert.match(tree, /fork_remote: 'origin', upstream_remote: 'upstream'/)
+  assert.match(tree, /不强推、不 reset/)
+})
+
 test('collaboration views retain their last repository and cached content', () => {
   const tree = readFileSync(new URL('./dist/git-tree.js', import.meta.url), 'utf8')
   const kanban = readFileSync(new URL('./dist/kanban.js', import.meta.url), 'utf8')
