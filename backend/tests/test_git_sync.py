@@ -424,6 +424,112 @@ def test_fork_sync_api_records_operation(fork_repo, tmp_path):
         assert log["entries"][0]["status"] == "success"
 
 
+def test_fork_main_sync_updates_origin_and_local_main_in_one_operation(fork_repo):
+    upstream, fork, local, upstream_writer, _ = fork_repo
+    upstream_sha = commit(
+        upstream_writer, "upstream.txt", "from upstream\n", "upstream change",
+    )
+    git(upstream_writer, "push", "origin", "main")
+
+    result = git_tree.sync_fork_main(
+        repo=str(local), fork_remote="origin", upstream_remote="upstream",
+    )
+
+    assert result["state"] == "synced"
+    assert result["upstream"] == upstream_sha
+    assert result["fork_before"] != upstream_sha
+    assert result["fork_after"] == upstream_sha
+    assert result["local_after"] == upstream_sha
+    assert [step["action"] for step in result["steps"]] == ["fetch", "push", "local"]
+    assert git(fork, "rev-parse", "main") == upstream_sha
+    assert git(local, "rev-parse", "main") == upstream_sha
+    assert git(local, "rev-parse", "origin/main") == upstream_sha
+    assert (local / "upstream.txt").read_text(encoding="utf-8") == "from upstream\n"
+
+    repeated = git_tree.sync_fork_main(
+        repo=str(local), fork_remote="origin", upstream_remote="upstream",
+    )
+    assert repeated["state"] == "up_to_date"
+    assert [step["action"] for step in repeated["steps"]] == ["fetch", "sync"]
+
+
+def test_fork_main_sync_updates_local_main_without_switching_current_worktree(fork_repo):
+    _, fork, local, upstream_writer, _ = fork_repo
+    git(local, "checkout", "-b", "feature/current")
+    feature_before = git(local, "rev-parse", "HEAD")
+    upstream_sha = commit(
+        upstream_writer, "upstream.txt", "from upstream\n", "upstream change",
+    )
+    git(upstream_writer, "push", "origin", "main")
+
+    result = git_tree.sync_fork_main(
+        repo=str(local), fork_remote="origin", upstream_remote="upstream",
+    )
+
+    assert result["local_after"] == upstream_sha
+    assert git(local, "rev-parse", "main") == upstream_sha
+    assert git(local, "rev-parse", "HEAD") == feature_before
+    assert git(local, "branch", "--show-current") == "feature/current"
+    assert git(fork, "rev-parse", "main") == upstream_sha
+
+
+def test_fork_main_sync_preflights_local_and_does_not_push_when_local_diverged(fork_repo):
+    upstream, fork, local, upstream_writer, _ = fork_repo
+    commit(local, "local.txt", "local\n", "local change")
+    commit(upstream_writer, "upstream.txt", "upstream\n", "upstream change")
+    git(upstream_writer, "push", "origin", "main")
+    fork_before = git(fork, "rev-parse", "main")
+    local_before = git(local, "rev-parse", "main")
+
+    with pytest.raises(git_tree.GitError, match="已分叉"):
+        git_tree.sync_fork_main(
+            repo=str(local), fork_remote="origin", upstream_remote="upstream",
+        )
+
+    assert git(fork, "rev-parse", "main") == fork_before
+    assert git(local, "rev-parse", "main") == local_before
+    assert git(upstream, "rev-parse", "main") != fork_before
+
+
+def test_fork_main_sync_rejects_dirty_main_worktree_before_push(fork_repo):
+    _, fork, local, upstream_writer, _ = fork_repo
+    commit(upstream_writer, "upstream.txt", "upstream\n", "upstream change")
+    git(upstream_writer, "push", "origin", "main")
+    fork_before = git(fork, "rev-parse", "main")
+    (local / "README.md").write_text("dirty\n", encoding="utf-8")
+
+    with pytest.raises(git_tree.GitError, match="未提交改动"):
+        git_tree.sync_fork_main(
+            repo=str(local), fork_remote="origin", upstream_remote="upstream",
+        )
+
+    assert git(fork, "rev-parse", "main") == fork_before
+    assert git(local, "rev-parse", "main") == fork_before
+
+
+def test_fork_main_sync_api_records_operation(fork_repo, tmp_path):
+    _, fork, local, upstream_writer, _ = fork_repo
+    upstream_sha = commit(
+        upstream_writer, "upstream.txt", "from upstream\n", "upstream change",
+    )
+    git(upstream_writer, "push", "origin", "main")
+    database = tmp_path / "sync-main.sqlite3"
+
+    with TestClient(create_app(database)) as client:
+        response = client.post("/api/git/fork/sync-main", json={
+            "repo": str(local),
+            "fork_remote": "origin", "upstream_remote": "upstream",
+        })
+        assert response.status_code == 200, response.text
+        assert response.json()["local_after"] == upstream_sha
+        assert git(fork, "rev-parse", "main") == upstream_sha
+        assert git(local, "rev-parse", "main") == upstream_sha
+
+        log = client.get("/api/git/operations/log", params={"repo": str(local)}).json()
+        assert log["entries"][0]["action"] == "sync-main"
+        assert log["entries"][0]["status"] == "success"
+
+
 def test_fork_branches_lists_remote_only_branch_without_touching_local_refs(
     fork_repo, tmp_path,
 ):

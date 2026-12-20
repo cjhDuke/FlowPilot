@@ -212,6 +212,14 @@ class ForkSyncRequest(BaseModel):
     upstream_remote: str = Field(default="upstream", min_length=1, max_length=80)
 
 
+class ForkMainSyncRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    repo: str = Field(default="", max_length=4096)
+    fork_remote: str = Field(default="origin", min_length=1, max_length=80)
+    upstream_remote: str = Field(default="upstream", min_length=1, max_length=80)
+
+
 class CommitOperation(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -3184,6 +3192,164 @@ def sync_fork(repo=None, branch="", fork_remote="origin", upstream_remote="upstr
         )
 
 
+def sync_fork_main(repo=None, fork_remote="origin", upstream_remote="upstream"):
+    base = _repo(repo)
+    with _repo_lock(_repo_key(base)):
+        return _sync_fork_main_locked(
+            base=base, fork_remote=fork_remote, upstream_remote=upstream_remote,
+        )
+
+
+def _sync_fork_main_locked(base, fork_remote="origin", upstream_remote="upstream"):
+    fork_name = _remote_name(base, fork_remote)
+    upstream_name = _remote_name(base, upstream_remote)
+    if fork_name == upstream_name:
+        raise GitError("Fork 远端与上游远端不能相同。")
+    name = "main"
+
+    fetched_upstream = _run(
+        base, ["fetch", "--prune", upstream_name], check=False, timeout=180,
+    )
+    if fetched_upstream.returncode:
+        raise GitError(f"Fetch 上游失败：{_failure_text(fetched_upstream)}")
+    fetched_fork = _run(
+        base, ["fetch", "--prune", fork_name], check=False, timeout=180,
+    )
+    if fetched_fork.returncode:
+        raise GitError(f"Fetch Fork 失败：{_failure_text(fetched_fork)}")
+
+    upstream_ref = f"refs/remotes/{upstream_name}/{name}"
+    fork_ref = f"refs/remotes/{fork_name}/{name}"
+    upstream_sha = _text(_run(
+        base, ["rev-parse", "--verify", f"{upstream_ref}^{{commit}}"], check=False,
+    )).strip()
+    if not upstream_sha:
+        raise GitError(f"上游远端 {upstream_name} 没有分支 {name}。")
+    fork_before = _text(_run(
+        base, ["rev-parse", "--verify", f"{fork_ref}^{{commit}}"], check=False,
+    )).strip()
+    local_ref = f"refs/heads/{name}"
+    local_before = _local_branch_tip(base, name)
+
+    if fork_before and fork_before != upstream_sha:
+        if not _is_ancestor(base, fork_before, upstream_sha):
+            ahead, behind = _branch_relation(base, fork_before, upstream_sha)
+            if ahead and behind:
+                raise GitError(
+                    f"个人 Fork {fork_name}/{name} 与 {upstream_name}/{name} 已分叉，"
+                    f"不能一键同步；未改动本地 {name}。"
+                )
+            if ahead:
+                raise GitError(
+                    f"个人 Fork {fork_name}/{name} 领先 {upstream_name}/{name} "
+                    f"{ahead} 个提交；请通过 Pull Request 提交，未改动本地 {name}。"
+                )
+
+    if local_before and local_before != upstream_sha:
+        if not _is_ancestor(base, local_before, upstream_sha):
+            ahead, behind = _branch_relation(base, local_before, upstream_sha)
+            if ahead and behind:
+                raise GitError(
+                    f"本地 {name} 与 {upstream_name}/{name} 已分叉，"
+                    f"不能快进同步；未改动 {fork_name}/{name} 或本地 {name}。"
+                )
+            raise GitError(
+                f"本地 {name} 领先 {upstream_name}/{name} {ahead} 个提交；"
+                f"未改动 {fork_name}/{name} 或本地 {name}。"
+            )
+        checked_out = _worktree_for(base, name)
+        if checked_out:
+            _require_clean_worktree(
+                base, checked_out["path"], f"本地 {name} ",
+            )
+
+    steps = [{
+        "action": "fetch", "status": "success",
+        "message": f"已更新 {upstream_name} 与 {fork_name} 的远端引用。",
+    }]
+    fork_after = fork_before
+    local_after = local_before
+
+    if fork_before != upstream_sha:
+        action_label = "创建并快进" if not fork_before else "快进"
+        pushed = _run(
+            base,
+            ["push", fork_name, f"{upstream_ref}:refs/heads/{name}"],
+            check=False, timeout=180,
+        )
+        if pushed.returncode:
+            raise GitError(f"推送个人 Fork 失败：{_failure_text(pushed)}")
+        fork_after = upstream_sha
+        steps.append({
+            "action": "push", "status": "success",
+            "message": (
+                f"已{action_label} {fork_name}/{name} 到 {upstream_sha[:7]}"
+                f"（来源：{upstream_name}/{name}）。"
+            ),
+        })
+
+    if local_before != upstream_sha:
+        if not local_before:
+            updated = _run(
+                base, ["update-ref", local_ref, upstream_sha],
+                check=False, timeout=60,
+            )
+            local_message = f"已创建本地 {name} 到 {upstream_sha[:7]}。"
+        else:
+            checked_out = _worktree_for(base, name)
+            if checked_out:
+                target, _ = _require_clean_worktree(
+                    base, checked_out["path"], f"本地 {name} ",
+                )
+                updated = _run(
+                    target, ["merge", "--ff-only", upstream_sha],
+                    check=False, timeout=120,
+                )
+            else:
+                updated = _run(
+                    base, ["update-ref", local_ref, upstream_sha, local_before],
+                    check=False, timeout=60,
+                )
+            local_message = f"已快进本地 {name} 到 {upstream_sha[:7]}。"
+        if updated.returncode:
+            pushed_note = f"{fork_name}/{name} 已更新，但" if fork_after != fork_before else ""
+            raise GitError(
+                f"{pushed_note}更新本地 {name} 失败：{_failure_text(updated)}"
+            )
+        local_after = upstream_sha
+        steps.append({
+            "action": "local", "status": "success", "message": local_message,
+        })
+
+    if fork_after == fork_before and local_after == local_before:
+        steps.append({
+            "action": "sync", "status": "none",
+            "message": f"{upstream_name}/{name}、{fork_name}/{name} 与本地 {name} 已经一致。",
+        })
+        state = "up_to_date"
+        message = f"{upstream_name}/{name}、{fork_name}/{name} 与本地 {name} 已经一致。"
+    else:
+        state = "synced"
+        message = (
+            f"已将 {upstream_name}/{name} 同步到 {fork_name}/{name} 与本地 {name}"
+            f" · {upstream_sha[:7]}。"
+        )
+
+    return {
+        "branch": name,
+        "fork_remote": fork_name,
+        "upstream_remote": upstream_name,
+        "upstream": upstream_sha,
+        "fork_before": fork_before,
+        "fork_after": fork_after,
+        "local_before": local_before,
+        "local_after": local_after,
+        "state": state,
+        "steps": steps,
+        "message": message,
+    }
+
+
 def _remote_heads(base, remote, timeout=60):
     result = _run(base, ["ls-remote", "--heads", remote], check=False, timeout=timeout)
     if result.returncode:
@@ -4077,6 +4243,19 @@ def register(app, connect):
                 upstream_remote=body.upstream_remote,
             ),
             body.branch,
+        )
+
+    @router.post("/fork/sync-main")
+    def api_sync_fork_main(body: ForkMainSyncRequest):
+        return mutation(
+            body.repo, "sync-main",
+            f"{body.upstream_remote} → {body.fork_remote} + local · main",
+            lambda: sync_fork_main(
+                repo=body.repo,
+                fork_remote=body.fork_remote,
+                upstream_remote=body.upstream_remote,
+            ),
+            "main",
         )
 
     @router.post("/commits/action")

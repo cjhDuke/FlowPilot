@@ -9,6 +9,7 @@
 - **最近路径单项清理**：通用下拉选择器支持可选的右键单项移除；Git 树“最近仓库”中右键历史路径并确认即可删除。删除只清理本机历史记录，不删除磁盘仓库，也不影响当前已打开仓库和其他历史项。
 - **PR 读取可中断**：读取 Pull Request 列表、详情或 CI 信息时可直接点击右上角关闭，FlowPilot 会中止原读取请求并立即关闭弹窗；不再等待慢速 GitHub 请求结束后才能退出。
 - **upstream 跟踪引用自动更新**：Git 树先通过轻量 SHA 检查确认 `upstream/main` 的远端提交；只有发现本地 `upstream/main` 跟踪引用真的变化时，才自动 Fetch 上游一次并刷新拓扑。该操作只更新远端跟踪引用，不修改本地分支、当前工作区或 `origin`。
+- **一键同步 main**：Git 树顶栏新增 `一键同步 main`，可将 `upstream/main` 安全快进到 `origin/main` 与本地 `main`。操作先预检 Fork、本地分支与 `main` 工作树状态，领先、分叉、脏工作树或未完成 Git 操作会在推送前停止；全程不强推、不 reset、不切换当前分支。
 
 ## [1.3.0](https://github.com/cjhDuke/FlowPilot/releases/tag/v1.3.0) · 2026-12-15
 
