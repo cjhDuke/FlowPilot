@@ -41,6 +41,13 @@
 .kanban-source-badge.auto{background:#eaf7f0;color:#266245}
 .kanban-search{width:auto;min-width:220px;max-width:none;flex:1 1 280px}
 .kanban-error{margin:0;color:#a12421;font-size:13px;padding:2px 4px}
+.kanban-sync-warning{
+  display:flex;align-items:flex-start;gap:8px;flex-wrap:wrap;margin:0;padding:9px 11px;
+  border:1px solid #e5b45c;border-radius:10px;background:#fff6df;color:#704b08;
+  font-size:12px;line-height:1.55;
+}
+.kanban-sync-warning strong{white-space:nowrap}
+.kanban-sync-warning span{flex:1 1 280px;overflow-wrap:anywhere}
 .kanban-notice{
   margin:0;padding:8px 11px;border-radius:10px;background:#e8f5ec;color:#286344;
   font-size:12px;line-height:1.55;overflow-wrap:anywhere;

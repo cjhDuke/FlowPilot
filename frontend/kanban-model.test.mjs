@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import {
   COLUMNS, agentConnection, claimBranchName, decompositionAgentOptions, decompositionPayload,
-  kanbanCacheKey, moveCard, nextPosition, parseTags, sortCards, suggestedWorktreePath, visibleCards,
+  githubAutoSyncWarning, kanbanCacheKey, moveCard, nextPosition, parseTags, sortCards,
+  suggestedWorktreePath, visibleCards,
 } from './dist/kanban-model.js'
 
 const cards = [
@@ -35,6 +36,25 @@ test('需求看板移除工作台入口并提供可恢复、可清空的回收�
   assert.match(source, /确认清空当前看板的回收站/)
   assert.match(source, /\/kanban\/trash\?repo=.*'DELETE'/)
   assert.match(source, /后续同步时重新出现在看板中/)
+})
+
+test('GitHub 自动同步失败时持续生成可见提醒', () => {
+  assert.equal(githubAutoSyncWarning({last_error: '', interval_seconds: 30}), '')
+  const warning = githubAutoSyncWarning({
+    last_error: 'GitHub 暂时不可用',
+    interval_seconds: 30,
+  })
+  assert.match(warning, /每 30 秒自动同步未成功/)
+  assert.match(warning, /GitHub 暂时不可用/)
+  assert.match(warning, /当前看板可能不是最新数据/)
+  assert.match(warning, /恢复后会自动重试/)
+})
+
+test('需求看板会持续刷新 GitHub 自动同步失败状态', () => {
+  const source = readFileSync(new URL('./dist/kanban.js', import.meta.url), 'utf8')
+  assert.match(source, /AUTO_SYNC_STATUS_REFRESH_MS = 5000/)
+  assert.match(source, /setInterval\(loadAutoSync, AUTO_SYNC_STATUS_REFRESH_MS\)/)
+  assert.match(source, /githubSyncWarning && h\('div', \{className: 'kanban-sync-warning', role: 'alert'\}/)
 })
 
 test('visibleCards searches title, detail, assignee and tags', () => {

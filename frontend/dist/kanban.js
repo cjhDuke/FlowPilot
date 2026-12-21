@@ -2,7 +2,7 @@ import {request as agentRequest} from './main-agents.js'
 import {
   COLUMNS, PRIORITIES, PRIORITY_LABELS, STATUS_LABELS,
   agentConnection, claimBranchName, decompositionAgentOptions, decompositionPayload, moveCard,
-  kanbanCacheKey, parseTags, sortCards, visibleCards,
+  githubAutoSyncWarning, kanbanCacheKey, parseTags, sortCards, visibleCards,
 } from './kanban-model.js'
 import {createGitHubPR} from './github-pr.js'
 
@@ -29,6 +29,7 @@ const CLAIM_WORKTREE_KEY = 'flowpilot.kanban.claimWorktree'
 const KANBAN_REPO_KEY = 'flowpilot.kanban.lastRepo'
 const KANBAN_CACHE_LIMIT = 16
 const KANBAN_CACHE_FRESH_MS = 5000
+const AUTO_SYNC_STATUS_REFRESH_MS = 5000
 const KANBAN_CARDS_CACHE = new Map()
 
 function readKanbanRepo() {
@@ -351,12 +352,24 @@ export function createKanban(React, glass, request, Choice) {
         return undefined
       }
       let live = true
-      request('/kanban/github/auto-sync').then(status => {
-        if (live) setAutoSync(status)
-      }).catch(() => {
-        if (live) setAutoSync(null)
-      })
-      return () => { live = false }
+      async function loadAutoSync() {
+        if (document.hidden) return
+        try {
+          const status = await request('/kanban/github/auto-sync')
+          if (live) setAutoSync(status)
+        } catch {
+          if (live) setAutoSync(null)
+        }
+      }
+      loadAutoSync()
+      const timer = window.setInterval(loadAutoSync, AUTO_SYNC_STATUS_REFRESH_MS)
+      const focused = () => loadAutoSync()
+      window.addEventListener('focus', focused)
+      return () => {
+        live = false
+        window.clearInterval(timer)
+        window.removeEventListener('focus', focused)
+      }
     }, [boardSource, boardRepo])
 
     useEffect(() => {
@@ -427,6 +440,8 @@ export function createKanban(React, glass, request, Choice) {
     const counts = useMemo(() => Object.fromEntries(
       COLUMNS.map(column => [column.id, (cards || []).filter(card => card.status === column.id).length])
     ), [cards])
+    const githubSyncWarning = boardSource === 'github' && autoSync?.enabled
+      ? githubAutoSyncWarning(autoSync) : ''
 
     function pendingDependencies(card) {
       const dependencies = Array.isArray(card?.depends_on) ? card.depends_on : []
@@ -859,6 +874,9 @@ export function createKanban(React, glass, request, Choice) {
               size: 'sm', title: '查看误删的需求并恢复到看板',
             }),
             btn('新建需求', () => openNew(), {variant: 'filled', icon: icons.plus, disabled: !cards})))),
+      githubSyncWarning && h('div', {className: 'kanban-sync-warning', role: 'alert'},
+        h('strong', null, 'GitHub 自动同步失败'),
+        h('span', null, githubSyncWarning)),
       error && !editing && h('p', {className: 'kanban-error', role: 'alert'}, error),
       notice && h('p', {className: 'kanban-notice', role: 'status'}, notice),
       h('div', {className: 'kanban-board'},
