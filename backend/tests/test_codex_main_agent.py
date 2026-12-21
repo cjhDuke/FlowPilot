@@ -66,22 +66,25 @@ def test_turn_params_optional_reasoning_effort(tmp_path):
     assert explicit["effort"] == "high"
 
 
-def thread_result(worktree, *, mode="readonly", thread_id="thread-main"):
-    sandbox = (
-        {"type": "readOnly", "networkAccess": False}
-        if mode == "readonly"
-        else {
+def thread_result(
+    worktree, *, mode="readonly", thread_id="thread-main", ephemeral=False,
+):
+    if mode == "readonly":
+        sandbox = {"type": "readOnly", "networkAccess": False}
+    elif mode == "full":
+        sandbox = {"type": "dangerFullAccess"}
+    else:
+        sandbox = {
             "type": "workspaceWrite",
             "writableRoots": [str(worktree)],
             "networkAccess": False,
             "excludeTmpdirEnvVar": False,
             "excludeSlashTmp": False,
         }
-    )
     return {
         "thread": {
             "id": thread_id,
-            "ephemeral": False,
+            "ephemeral": ephemeral,
             "cwd": str(worktree),
         },
         "cwd": str(worktree),
@@ -109,6 +112,56 @@ def test_dynamic_tools_keep_only_existing_function_schemas():
         "description": "delegate",
         "inputSchema": {"type": "object", "properties": {}},
     }]
+
+
+def test_codex_main_turn_starts_ephemeral_readonly_thread_for_drafts(tmp_path):
+    worktree = tmp_path.resolve()
+    script = FakeProcess(io.BytesIO(lines(
+        {"id": 1, "result": {}},
+        {"id": 2, "result": thread_result(
+            worktree, thread_id="thread-draft", ephemeral=True,
+        )},
+        {"id": 3, "result": {"turn": {"id": "turn-draft"}}},
+        {
+            "method": "item/completed",
+            "params": {
+                "threadId": "thread-draft",
+                "turnId": "turn-draft",
+                "item": {
+                    "type": "agentMessage",
+                    "id": "draft-message",
+                    "text": '{"title":"fix: 真实文案"}',
+                },
+            },
+        },
+        {
+            "method": "turn/completed",
+            "params": {
+                "threadId": "thread-draft",
+                "turn": {"id": "turn-draft", "status": "completed", "items": []},
+            },
+        },
+    )))
+    result = codex_main_agent.run_turn(
+        worktree=str(worktree),
+        mode="readonly",
+        developer_instructions="rules",
+        user_input="根据差异生成文案。",
+        tools=[],
+        external_session_id="",
+        ephemeral=True,
+        timeout=5,
+        binary="fake-codex",
+        process_factory=lambda *args, **kwargs: script,
+    )
+    assert result["reply"] == '{"title":"fix: 真实文案"}'
+    assert result["external_session_id"] == "thread-draft"
+    sent = [json.loads(line) for line in script.stdin.getvalue().splitlines()]
+    start = next(item for item in sent if item.get("method") == "thread/start")
+    assert start["params"]["ephemeral"] is True
+    assert start["params"]["dynamicTools"] == []
+    assert start["params"]["sandbox"] == "read-only"
+    assert not any(item.get("method") == "thread/resume" for item in sent)
 
 
 def test_codex_main_turn_uses_dynamic_tools_and_filters_hidden_reasoning(tmp_path):
@@ -263,6 +316,50 @@ def test_codex_main_turn_resumes_workspace_session_and_enforces_workspace_write(
     }
 
 
+def test_codex_main_turn_resumes_full_access_session(tmp_path):
+    worktree = tmp_path.resolve()
+    script = FakeProcess(io.BytesIO(lines(
+        {"id": 1, "result": {}},
+        {"id": 2, "result": thread_result(
+            worktree, mode="full", thread_id="thread-full",
+        )},
+        {"id": 3, "result": {"turn": {"id": "turn-full"}}},
+        {
+            "method": "item/completed",
+            "params": {
+                "threadId": "thread-full",
+                "turnId": "turn-full",
+                "item": {"type": "agentMessage", "id": "a-full", "text": "已切换完全访问"},
+            },
+        },
+        {
+            "method": "turn/completed",
+            "params": {
+                "threadId": "thread-full",
+                "turn": {"id": "turn-full", "status": "completed", "items": []},
+            },
+        },
+    )))
+    result = codex_main_agent.run_turn(
+        worktree=str(worktree),
+        mode="full",
+        developer_instructions="rules",
+        user_input="重命名分支。",
+        tools=[],
+        external_session_id="thread-full",
+        timeout=5,
+        binary="fake-codex",
+        process_factory=lambda *args, **kwargs: script,
+    )
+    assert result["reply"] == "已切换完全访问"
+    sent = [json.loads(line) for line in script.stdin.getvalue().splitlines()]
+    resume = next(item for item in sent if item.get("method") == "thread/resume")
+    assert resume["params"]["permissions"] == ":danger-full-access"
+    assert "sandbox" not in resume["params"]
+    turn_start = next(item for item in sent if item.get("method") == "turn/start")
+    assert turn_start["params"]["sandboxPolicy"] == {"type": "dangerFullAccess"}
+
+
 def test_codex_main_turn_reports_resume_failure_without_starting_new_thread(tmp_path):
     worktree = tmp_path.resolve()
     script = FakeProcess(io.BytesIO(lines(
@@ -282,6 +379,55 @@ def test_codex_main_turn_reports_resume_failure_without_starting_new_thread(tmp_
             process_factory=lambda *args, **kwargs: script,
         )
     sent = [json.loads(line) for line in script.stdin.getvalue().splitlines()]
+    assert not any(item.get("method") == "thread/start" for item in sent)
+
+
+def test_codex_main_turn_retries_transient_active_writer_on_resume(
+    tmp_path, monkeypatch,
+):
+    worktree = tmp_path.resolve()
+    script = FakeProcess(io.BytesIO(lines(
+        {"id": 1, "result": {}},
+        {"id": 2, "error": {
+            "code": -32000,
+            "message": "thread already has an active writer",
+        }},
+        {"id": 3, "result": thread_result(
+            worktree, mode="readonly", thread_id="thread-retry",
+        )},
+        {"id": 4, "result": {"turn": {"id": "turn-retry"}}},
+        {
+            "method": "item/completed",
+            "params": {
+                "threadId": "thread-retry",
+                "turnId": "turn-retry",
+                "item": {"type": "agentMessage", "id": "a-retry", "text": "恢复成功"},
+            },
+        },
+        {
+            "method": "turn/completed",
+            "params": {
+                "threadId": "thread-retry",
+                "turn": {"id": "turn-retry", "status": "completed", "items": []},
+            },
+        },
+    )))
+    monkeypatch.setattr(codex_main_agent, "sleep", lambda _seconds: None)
+    result = codex_main_agent.run_turn(
+        worktree=str(worktree),
+        mode="readonly",
+        developer_instructions="rules",
+        user_input="继续。",
+        tools=[],
+        external_session_id="thread-retry",
+        timeout=5,
+        binary="fake-codex",
+        process_factory=lambda *args, **kwargs: script,
+    )
+    assert result["reply"] == "恢复成功"
+    sent = [json.loads(line) for line in script.stdin.getvalue().splitlines()]
+    resumes = [item for item in sent if item.get("method") == "thread/resume"]
+    assert len(resumes) == 2
     assert not any(item.get("method") == "thread/start" for item in sent)
 
 

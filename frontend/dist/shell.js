@@ -70,7 +70,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     ['配置执行器', 'Agent 规则', 7, '在「执行器」中点「添加执行器」，将已配置的模型或 CLI 加入规则表。按任务选择只读或可修改权限。', '返回主 Agent，选中对应需求，选择主执行器。只读模式可以分析代码，不能修改文件。'],
     ['开始协作', '主 Agent', 6, '进入会话，说明目标、允许修改的范围和验收条件。需要分工时，在「任务路由」检查子任务是否有可用执行器。', '发送后查看进度、子任务和最终回复。发现失败时展开详情，修正后再发送。'],
     ['核对与验收', 'Git 树', 8, '在工作树管理中核对需求分支和路径，逐项查看差异。在对应目录运行项目测试，并按需求手工验证。', '记录测试结果和未解决问题。检查改动中没有密钥、本地数据库或其他需求的文件。'],
-    ['提交与交付', '主 Agent', 6, '在 Git 树提交已验收的文件。回到主 Agent 会话在「交付与集成」填写完成内容和测试结果并创建 PR。已有 PR 可点「验收通过」绑定。集成人可在独立分支按顺序试合并。', '在「待合并」卡片点击 PR，进入冲突合并 Agent。核对测试后合并，需求完成后可在主会话清理工作树。'],
+    ['提交与交付', '主 Agent', 6, '先在主 Agent 会话点「Commit」：调用该需求绑定的主 Agent 执行器和模型，以当前未提交改动的真实差异为主、最近对话为辅生成提交标题和说明。再点「PR」：综合当前分支相对 main 的全部 commit 与完整代码差异生成标题和正文，写明新增、修改、删除的功能、兼容性与测试结果。分析在临时只读会话中进行，不写入原对话；PR 创建或更新成功后需求自动进入「待合并」。', '在「待合并」卡片点击 PR，进入冲突合并 Agent。核对测试后合并，需求自动进入「已完成」，之后可在主会话清理工作树。'],
   ]
 
   function DeliveryGuide({start, close, jump}) {
@@ -190,18 +190,6 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     const [settingsInitialTab, setSettingsInitialTab] = useState('general')
 
     const picker = useRef(null), sky = useRef(null), codeFrameRef = useRef(null)
-    const cachedRequirement = useRef(null)
-
-    const onDispatchToWorkbench = card => {
-      go(4)
-      const iframe = codeFrameRef.current
-      const payload = { type: 'flowpilot:load-requirement', requirement: card }
-      if (iframe && iframe.contentWindow) {
-        iframe.contentWindow.postMessage(payload, window.location.origin)
-      } else {
-        cachedRequirement.current = payload
-      }
-    }
     React.useLayoutEffect(()=>paintSky(sky.current),[])
     useEffect(()=>installPressMotion(sky.current.parentElement),[])
     const pageRef=useRef(page)
@@ -366,7 +354,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
           ),
           codeMounted && h('iframe',{src:'/workbench/?embedded=1',className:'fp-code-frame',title:'代码工作台',allowTransparency:'true',hidden:page!==4,style:{display:page===4?'block':'none'}}),
           page===5 && h('section',{className:'collab-page'},
-            h(Kanban,{models, onOpenConflictAgent:openConflictAgent, onGuide:openGuide, onGit:()=>go(8), onDispatch:onDispatchToWorkbench, onOpenMainAgent:openMainAgent})),
+            h(Kanban,{models, onOpenConflictAgent:openConflictAgent, onGuide:openGuide, onGit:()=>go(8), onOpenMainAgent:openMainAgent})),
           page===6 && h(MainAgents,{initialAgentId:mainAgentTarget,onOpenAgentRules:id=>{setMainAgentTarget(id);go(7)},view:mainAgentView,onViewChange:setMainAgentView,onOpenKanban:()=>go(5)}),
           page===7 && h(MainAgentRules,{onOpenMainAgents:()=>openMainAgent(mainAgentTarget,true)}),
           page===8 && h('section',{className:'collab-page'},h(GitTree,{models})),

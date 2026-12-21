@@ -943,23 +943,116 @@ def test_github_board_writes_go_through_issue_api(api_service, tmp_path, monkeyp
     pushed = len(updates)
     moved = client.patch(f"/api/kanban/{card['id']}", json={"position": 500})
     assert moved.status_code == 200 and len(updates) == pushed
-    deletes = []
+    closed, reopened = [], []
 
-    def delete_issue(conn, repo_path, card_data, remote="upstream"):
-        deletes.append(card_data)
-        return {"deleted": True, "github_number": card_data["github_number"]}
+    def close_issue(conn, repo_path, card_data, remote="upstream"):
+        closed.append(card_data)
+        return {"state": "closed", "github_number": card_data["github_number"]}
 
-    monkeypatch.setattr(github_issues, "delete_issue", delete_issue)
+    def reopen_issue(conn, repo_path, card_data, remote="upstream"):
+        reopened.append(card_data)
+        return {"state": "open", "github_number": card_data["github_number"]}
+
+    monkeypatch.setattr(github_issues, "close_issue", close_issue)
+    monkeypatch.setattr(github_issues, "reopen_issue", reopen_issue)
     deleted = client.delete(f"/api/kanban/{card['id']}")
     assert deleted.status_code == 204
-    assert deletes[-1]["github_number"] == 5
+    assert closed[-1]["github_number"] == 5
     assert all(
         item["id"] != card["id"]
         for item in client.get("/api/kanban", params={"repo": str(repo)}).json()
     )
+    trash = client.get("/api/kanban/trash", params={"repo": str(repo)}).json()
+    assert [item["id"] for item in trash] == [card["id"]]
+    restored = client.post(f"/api/kanban/{card['id']}/restore")
+    assert restored.status_code == 200, restored.text
+    assert restored.json()["id"] == card["id"]
+    assert reopened[-1]["github_number"] == 5
+    assert any(
+        item["id"] == card["id"]
+        for item in client.get("/api/kanban", params={"repo": str(repo)}).json()
+    )
 
 
-def test_github_issue_delete_failure_keeps_local_card(api_service, tmp_path, monkeypatch):
+def test_clear_trash_only_clears_the_current_local_board(api_service):
+    client, _ = api_service
+    board_a, board_b = "D:/boards/a", "D:/boards/b"
+    kept = client.post("/api/kanban", json={
+        "title": "保留需求", "project_repo": board_a,
+    }).json()
+    removed = [
+        client.post("/api/kanban", json={
+            "title": f"待清空 {index}", "project_repo": board_a,
+        }).json()
+        for index in range(2)
+    ]
+    other = client.post("/api/kanban", json={
+        "title": "另一看板回收站", "project_repo": board_b,
+    }).json()
+    for card in [*removed, other]:
+        assert client.delete(f"/api/kanban/{card['id']}").status_code == 204
+
+    cleared = client.delete("/api/kanban/trash", params={"repo": board_a})
+    assert cleared.status_code == 200
+    assert cleared.json() == {"cleared": 2}
+    assert client.get("/api/kanban/trash", params={"repo": board_a}).json() == []
+    assert [item["id"] for item in client.get(
+        "/api/kanban", params={"repo": board_a},
+    ).json()] == [kept["id"]]
+    assert [item["id"] for item in client.get(
+        "/api/kanban/trash", params={"repo": board_b},
+    ).json()] == [other["id"]]
+
+
+def test_cleared_github_trash_stays_hidden_after_sync(
+    api_service, tmp_path, monkeypatch,
+):
+    client, _ = api_service
+    repo, _ = _claim_repository(tmp_path)
+    client.put("/api/kanban/settings", json={
+        "repo": str(repo), "source": "github",
+    })
+    raw = {
+        "number": 11, "title": "清空后不返回", "body": "", "state": "open",
+        "labels": [{"name": "priority:medium"}], "assignees": [],
+        "html_url": "https://github.com/acme/demo/issues/11",
+        "created_at": "2026-12-21T08:00:00Z",
+        "updated_at": "2026-12-21T09:00:00Z",
+    }
+    monkeypatch.setattr(
+        github_issues,
+        "pull_issues",
+        lambda conn, repo_path, remote="upstream": {
+            "repository": {
+                "full_name": "acme/demo",
+                "html_url": "https://github.com/acme/demo",
+            },
+            "issues": [github_issues.normalize_issue(raw, "acme/demo")],
+        },
+    )
+    monkeypatch.setattr(github_issues, "close_issue", lambda *args, **kwargs: {
+        "state": "closed",
+    })
+    assert client.post("/api/kanban/github/sync", json={}).status_code == 200
+    card = client.get("/api/kanban", params={"repo": str(repo)}).json()[0]
+    assert client.delete(f"/api/kanban/{card['id']}").status_code == 204
+
+    cleared = client.delete("/api/kanban/trash", params={"repo": str(repo)})
+    assert cleared.status_code == 200
+    assert cleared.json() == {"cleared": 1}
+    assert client.get("/api/kanban/trash", params={"repo": str(repo)}).json() == []
+    assert client.post(f"/api/kanban/{card['id']}/restore").status_code == 404
+
+    raw["state"] = "closed"
+    synced = client.post("/api/kanban/github/sync", json={})
+    assert synced.status_code == 200, synced.text
+    assert synced.json()["imported"] == 0
+    assert synced.json()["unchanged"] == 1
+    assert client.get("/api/kanban", params={"repo": str(repo)}).json() == []
+    assert client.get("/api/kanban/trash", params={"repo": str(repo)}).json() == []
+
+
+def test_github_issue_trash_failure_keeps_local_card(api_service, tmp_path, monkeypatch):
     client, _ = api_service
     repo, _ = _claim_repository(tmp_path)
     client.put("/api/kanban/settings", json={"repo": str(repo), "source": "github"})
@@ -980,12 +1073,12 @@ def test_github_issue_delete_failure_keeps_local_card(api_service, tmp_path, mon
     }).json()
 
     def deny(*args, **kwargs):
-        raise github_pr.GitHubError("没有权限删除这个 Issue。", 403, "forbidden")
+        raise github_pr.GitHubError("没有权限关闭这个 Issue。", 403, "forbidden")
 
-    monkeypatch.setattr(github_issues, "delete_issue", deny)
+    monkeypatch.setattr(github_issues, "close_issue", deny)
     response = client.delete(f"/api/kanban/{card['id']}")
     assert response.status_code == 403
-    assert "没有权限删除" in response.json()["detail"]
+    assert "没有权限关闭" in response.json()["detail"]
     stored = client.get("/api/kanban", params={"repo": str(repo)}).json()
     assert any(item["id"] == card["id"] for item in stored)
 

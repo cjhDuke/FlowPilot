@@ -138,6 +138,16 @@ function runStatusOf(agent) {
   return RUN_STATUS[agent?.run_status] || {label: agent?.run_status || '未运行', tone: 'idle'}
 }
 
+function requirementStateOf(agent) {
+  const status = agent?.requirement_status || ''
+  if (status === 'done') return {label: '已完成', tone: 'ready'}
+  if (status === 'ready') return {label: '待合并', tone: 'ready'}
+  if (agent?.local_accepted_at) return {label: '已 Commit，待 PR', tone: 'ready'}
+  if (status === 'doing') return {label: '开发中', tone: 'busy'}
+  if (status === 'backlog') return {label: '待办', tone: 'idle'}
+  return {label: status || '未知', tone: 'idle'}
+}
+
 function harnessLabel(agent) {
   if (agent?.harness_type === 'codex_app_server') return 'Codex App Server 结构化会话'
   if (agent?.harness_type === 'api_tools') return 'API 工具调用'
@@ -146,7 +156,18 @@ function harnessLabel(agent) {
 }
 
 function modeLabel(agent) {
-  return agent?.execution_mode === 'readonly' ? '只读' : '可在 Worktree 读写'
+  return {
+    readonly: '只读',
+    code: '可在 Worktree 读写',
+    full: '完全访问',
+  }[agent?.execution_mode] || '可在 Worktree 读写'
+}
+
+function permissionModes(agent) {
+  if (Array.isArray(agent?.execution_modes) && agent.execution_modes.length) {
+    return agent.execution_modes
+  }
+  return agent?.execution_mode === 'full' ? ['readonly', 'code', 'full'] : ['readonly', 'code']
 }
 
 // 同一次 run_command 先记录退出码，再记录工具结果。按轮次和子任务配对，保留两条原始日志。
@@ -314,7 +335,6 @@ export function createMainAgents(React, glass, Choice) {
     const effort = draft?.effort ?? (isCurrent ? agent.reasoning_effort : selected?.reasoning_effort) ?? ''
     const apiModel = model || selected?.models?.[0] || ''
     const unchanged = isCurrent && model === (agent.model || '') && effort === (agent.reasoning_effort || '')
-      && selected.main_mode === agent.execution_mode
     const pick = item => {
       if (selected === item) return
       setPicked({id:item.id, kind:item.kind})
@@ -555,39 +575,6 @@ export function createMainAgents(React, glass, Choice) {
           h('pre', null, [ev.title, ev.detail, ev.data?.command].filter(Boolean).join('\n'))))))
   }
 
-  function IntegrationReport({report}) {
-    const {initial, remaining, changes, test} = report
-    const {passed, total} = test?.tests || {}
-    const rate = total ? Math.floor(passed / total * 1000) / 10 : null
-    const status = report.error ? '未能读取 Git 状态'
-      : remaining.length ? '仍有 ' + remaining.length + ' 个冲突文件'
-        : initial ? '已解决 ' + initial + ' 个冲突文件' : '无未合并文件'
-    return h('section', {className: 'ma-integration', 'aria-label': '集成检查'},
-      h('div', {className: 'ma-integration-head'},
-        h('strong', null, '集成检查'),
-        h('span', {className: report.error || remaining.length ? 'is-warning' : 'is-clear'}, status)),
-      report.error && h('p', {className: 'is-warning'}, report.error),
-      remaining?.length > 0 && h('p', null, remaining.join('、')),
-      h('div', {className: 'ma-test-meter'},
-        h('span', null, '最近一次测试'),
-        rate === null ? h('span', null, '没有可统计的测试结果')
-          : h(React.Fragment, null,
-            h('div', {className: 'ma-pass-track', role: 'progressbar', 'aria-label': '测试通过率',
-              'aria-valuenow': passed, 'aria-valuemax': total, 'aria-valuetext': rate + '%'},
-              h('span', {style: {width: (100 * passed / total) + '%'}})),
-            h('strong', null, passed, ' / ', total, ' 通过 · ', rate, '%'))),
-      test && h('code', {className: test.exit_code ? 'is-warning' : ''},
-        test.command, ' · 退出码 ', test.exit_code),
-      changes.length > 0 && h('details', {className: 'ma-terminal-log ma-integration-diff'},
-        h('summary', null, '查看冲突处理前后对比', initial > changes.length && '（仅展示前 10 个文件）'),
-        changes.map(change => h('div', {key: change.path},
-          h('strong', null, change.path),
-          change.diff ? h('pre', null, change.diff.split('\n').map((line, i) =>
-            h('span', {key: i, className: line.startsWith('+') ? 'added' : line.startsWith('-') ? 'removed' : ''}, line, '\n')))
-            : h('p', null, change.error || '文件内容未变化'),
-          change.truncated && h('p', null, '差异过长，仅展示前 6000 个字符。')))))
-  }
-
   function groupLogMessages(messages) {
     const rows = []
     let reportRow
@@ -708,80 +695,6 @@ export function createMainAgents(React, glass, Choice) {
       h('pre', null, detail || message.content || '（无内容）'))
   }
 
-  function DeliveryPanel({agent, close, prepare}) {
-    const [summary, setSummary] = useState('')
-    const [tests, setTests] = useState('')
-    const [integration, setIntegration] = useState(null)
-    const [picks, setPicks] = useState([])
-    const [pending, setPending] = useState(false)
-    const [problem, setProblem] = useState('')
-    const [created, setCreated] = useState(null)
-    const [batch, setBatch] = useState(null)
-    const url = '/main-agents/' + agent.id
-    async function run(action) {
-      setProblem('')
-      setPending(true)
-      try { await action() } catch (err) { setProblem(err.message) }
-      finally { setPending(false) }
-    }
-    function publish() {
-      run(async () => setCreated(await request(url + '/delivery', {
-        method: 'POST', body: JSON.stringify({branch: agent.branch, summary, tests}),
-      })))
-    }
-    function refresh() {
-      run(async () => {
-        setPicks([])
-        setIntegration(await request(url + '/integration'))
-      })
-    }
-    function stage() {
-      run(async () => setBatch(await request(url + '/integration', {
-        method: 'POST', body: JSON.stringify({branch: agent.branch, pulls: picks}),
-      })))
-    }
-    return h(glass.Modal, {open: true, className: 'fp-dialog ma-delivery',
-      title: integration ? '集成工作台' : '交付需求',
-      onOpenChange: open => { if (!open && !pending) close() },
-      footer: h(React.Fragment, null,
-        h(Button, {size: 'sm', disabled: pending, onClick: close}, '关闭'),
-        batch ? h(Button, {onClick: () => prepare(batch.prompt)}, '交给集成 Agent · 预览任务')
-          : integration ? h(Button, {disabled: pending || !picks.length || !agent.executor_kind || agent.execution_mode !== 'code',
-              onClick: stage}, pending ? '处理中…' : '确认试合并到当前工作树')
-          : !created && h(Button, {onClick: publish, disabled: pending || !summary.trim() || !tests.trim()},
-              pending ? '处理中…' : '验收并推送创建 PR'))},
-      h('div', {className: 'ma-delivery-body'},
-        h('strong', null, agent.requirement_title),
-        h('code', null, agent.branch, ' · ', agent.worktree_path),
-        problem && h('div', {role: 'alert', className: 'ma-notice error'}, problem),
-        batch ? h(React.Fragment, null,
-          ...batch.results.map(r => h('div', {key: r.number}, h('strong', null, '#' + r.number + ' · ' + r.status),
-            h('p', null, r.conflicts.join('、') || r.error))),
-          batch.results.length < picks.length && h('p', null, '已暂停，剩余 PR 尚未应用。'),
-          h('p', null, '结果留在当前工作树。下一步只填入草稿，核对后发送，交给此会话处理冲突并运行测试。'))
-        : integration ? h(React.Fragment, null,
-          h('div', null, h(Button, {size: 'sm', disabled: pending, onClick: () => setIntegration(null)}, '返回交付'),
-            h(Button, {size: 'sm', disabled: pending, onClick: refresh}, '刷新 PR')),
-          h('p', null, integration.repo, ' → main · 仅在干净、与最新 main 一致的独立集成分支上操作。按勾选顺序应用变更并暂存，遇冲突暂停，不提交、不推送。请核对 PR 来源与内容。'),
-          (!agent.executor_kind || agent.execution_mode !== 'code') && h('p', null, '试合并需要先配置可读写的主执行器。'),
-          !integration.pulls.length && h('p', null, '暂无目标为 main 的开放 PR。'),
-          ...integration.pulls.map(pr => {
-            const pos = picks.findIndex(p => p.number === pr.number)
-            const blocked = pr.draft ? '草稿' : !pr.body.trim() ? '缺少描述' : pr.head.ref === agent.branch ? '当前分支' : ''
-            return h('article', {key: pr.number},
-              h('label', null, h('input', {type: 'checkbox', checked: pos >= 0, disabled: pending || !!blocked,
-                onChange: () => setPicks(pos < 0 ? [...picks, {number: pr.number, sha: pr.head.sha}] : picks.filter(p => p.number !== pr.number))}),
-                pos >= 0 && (pos + 1) + '. ', '#' + pr.number + ' ' + pr.title, blocked && ' · ' + blocked),
-              h('details', null, h('summary', null, pr.head.label, ' · ', pr.head.sha.slice(0,8)), h('p', null, pr.body)))
-          }))
-        : created ? h('p', null, '已转入待合并，已创建 PR #', created.number, ' · ', created.html_url)
-        : h(React.Fragment, null,
-          h('p', null, '验收通过后，将已提交的分支推送至 GitHub，自动关联本需求并向 main 创建 PR。功能分支无需提前合并 main。'),
-          h('label', null, '完成内容', h('textarea', {value: summary, disabled: pending, onChange: e => setSummary(e.target.value), placeholder: '说明实现了哪些需求、修改范围和限制'})),
-          h('label', null, '验证情况', h('textarea', {value: tests, disabled: pending, onChange: e => setTests(e.target.value), placeholder: '实际测试命令、结果和未验证项'})),
-          h(Button, {size: 'sm', disabled: pending, onClick: refresh}, '我是集成人 · 查看待集成 PR'))))
-  }
-
   return function MainAgents({
     initialAgentId = '',
     onOpenKanban,
@@ -790,7 +703,6 @@ export function createMainAgents(React, glass, Choice) {
     onViewChange,
     initialView = 'setup',
   } = {}) {
-    const [deliveryId, setDeliveryId] = useState('')
     const [agents, setAgents] = useState([])
     const [selectedId, setSelectedId] = useState('')
     const [detail, setDetail] = useState(null)
@@ -804,8 +716,8 @@ export function createMainAgents(React, glass, Choice) {
     const [notice, setNotice] = useState('')
     const [drafts, setDrafts] = useState({})
     const draft = drafts[selectedId]?.text || ''
-    const setDraft = (text, integration = drafts[selectedId]?.integration) => setDrafts(items => ({
-      ...items, [selectedId]: {text, integration: !!text && integration},
+    const setDraft = text => setDrafts(items => ({
+      ...items, [selectedId]: {text},
     }))
     const [draftAttachmentsMap, setDraftAttachmentsMap] = useState({})
     const draftAttachments = draftAttachmentsMap[selectedId] || []
@@ -816,6 +728,7 @@ export function createMainAgents(React, glass, Choice) {
     const [sending, setSending] = useState(false)
     const [cancelling, setCancelling] = useState(false)
     const [selectionBusy, setSelectionBusy] = useState('')
+    const [permissionBusy, setPermissionBusy] = useState(false)
     const [syncing, setSyncing] = useState(false)
     const conversation = useRef(null)
     const follow = useRef(true)
@@ -827,12 +740,18 @@ export function createMainAgents(React, glass, Choice) {
     const [rebindPath, setRebindPath] = useState('')
     const [rebindBusy, setRebindBusy] = useState(false)
     const [deleteBusy, setDeleteBusy] = useState(false)
+    const [commitPreviewBusy, setCommitPreviewBusy] = useState(false)
+    const [commitBusy, setCommitBusy] = useState(false)
+    const [commitOpen, setCommitOpen] = useState(false)
+    const [commitForm, setCommitForm] = useState({title:'', body:''})
+    const [commitGeneratedBy, setCommitGeneratedBy] = useState('')
+    const [commitMainWorktree, setCommitMainWorktree] = useState(false)
+    const [commitConfirmed, setCommitConfirmed] = useState(false)
     const [acceptPreviewBusy, setAcceptPreviewBusy] = useState(false)
     const [acceptBusy, setAcceptBusy] = useState(false)
     const [acceptOpen, setAcceptOpen] = useState(false)
     const [acceptPreview, setAcceptPreview] = useState(null)
-    const [acceptForm, setAcceptForm] = useState({create_pr:true,pr_number:'',pr_url:'',pr_title:'',pr_body:'',pr_head:'',pr_base:'main'})
-    const [acceptedNotice, setAcceptedNotice] = useState(false)
+    const [acceptForm, setAcceptForm] = useState({pr_title:'',pr_body:'',pr_head:'',pr_base:'main'})
     const [showArchived, setShowArchived] = useState(false)
     const [agentAction, setAgentAction] = useState('')
     const [localView, setLocalView] = useState(initialView)
@@ -926,15 +845,14 @@ export function createMainAgents(React, glass, Choice) {
       setDragActive(false)
       setPreviewImage(null)
       setCleanup(null)
-      setAcceptedNotice(false)
       setAcceptOpen(false)
+      setCommitOpen(false)
       setRebindOpen(false)
       setRebindPath('')
       setRebindData(null)
       setTraceId('')
       setTreeOpen(true)
       setShowTasks(false)
-      setDeliveryId('')
       changeView('conversation')
       loadDetail(selectedId)
       loadDraftAttachments(selectedId)
@@ -1151,6 +1069,31 @@ export function createMainAgents(React, glass, Choice) {
       }
     }
 
+    async function changePermission(executionMode) {
+      const current = selected?.execution_mode || 'code'
+      if (!selectedId || permissionBusy || !executionMode || executionMode === current) return
+      if (executionMode === 'full' && !window.confirm(
+        '完全访问将允许主 Agent 读取和修改当前 Worktree 以外的文件。确定只为当前会话开启吗？',
+      )) return
+      setPermissionBusy(true)
+      setError('')
+      try {
+        await request(`/main-agents/${selectedId}/permissions`, {
+          method: 'PUT',
+          body: JSON.stringify({execution_mode: executionMode}),
+        })
+        if (selectedRef.current !== selectedId) return
+        setNotice(executionMode === 'full'
+          ? '当前会话已切换为完全访问，下一条消息生效。'
+          : `当前会话已切换为${modeLabel({execution_mode: executionMode})}，下一条消息生效。`)
+        await Promise.all([loadDetail(selectedId), loadAgents('', true)])
+      } catch (problem) {
+        setError(problem.message || String(problem))
+      } finally {
+        setPermissionBusy(false)
+      }
+    }
+
     async function sendMessage(event) {
       event.preventDefault()
       const content = draft.trim()
@@ -1167,7 +1110,6 @@ export function createMainAgents(React, glass, Choice) {
           method: 'POST',
           body: JSON.stringify({
             content,
-            integration: drafts[selectedId]?.integration,
             attachment_ids: readyIds,
           }),
         })
@@ -1182,6 +1124,41 @@ export function createMainAgents(React, glass, Choice) {
       }
     }
 
+    async function openCommit() {
+      if (!selectedId || commitPreviewBusy) return
+      setCommitPreviewBusy(true); setError('')
+      try {
+        const data = await request(`/main-agents/${encodeURIComponent(selectedId)}/commit-preview`)
+        if (selectedRef.current !== selectedId) return
+        setCommitForm({title:data.title || '', body:data.body || ''})
+        setCommitGeneratedBy(data.generated_by || '')
+        setCommitMainWorktree(Boolean(data.main_worktree))
+        setCommitConfirmed(!data.main_worktree)
+        setCommitOpen(true)
+      } catch (problem) { setError(problem.message || String(problem)) }
+      finally { setCommitPreviewBusy(false) }
+    }
+
+    async function submitCommit(event) {
+      event.preventDefault()
+      if (!selectedId || commitBusy || !commitForm.title.trim() || (commitMainWorktree && !commitConfirmed)) return
+      setCommitBusy(true); setError('')
+      try {
+        const data = await request(`/main-agents/${encodeURIComponent(selectedId)}/commit`, {
+          method:'POST',
+          body:JSON.stringify({
+            title:commitForm.title.trim(),
+            body:commitForm.body,
+            confirm_main_worktree:commitMainWorktree && commitConfirmed,
+          }),
+        })
+        setCommitOpen(false)
+        setNotice(`已 Commit ${data.commit?.short || ''}：${data.commit?.subject || commitForm.title.trim()}`)
+        await Promise.all([loadDetail(selectedId), loadAgents(selectedId, true)])
+      } catch (problem) { setError(problem.message || String(problem)) }
+      finally { setCommitBusy(false) }
+    }
+
     async function openAcceptance() {
       if (!selectedId || acceptPreviewBusy) return
       setAcceptPreviewBusy(true); setError('')
@@ -1189,7 +1166,7 @@ export function createMainAgents(React, glass, Choice) {
         const data = await request(`/main-agents/${encodeURIComponent(selectedId)}/acceptance-preview`)
         if (selectedRef.current !== selectedId) return
         setAcceptPreview(data)
-        setAcceptForm({create_pr:!data.matched, pr_number:data.matched ? (data.pr_number ?? '') : '', pr_url:data.pr_url || '', pr_title:data.pr_title || '', pr_body:data.pr_body || '', pr_head:data.pr_head || selected?.branch || '', pr_base:data.pr_base || 'main'})
+        setAcceptForm({pr_title:data.pr_title || '', pr_body:data.pr_body || '', pr_head:data.pr_head || selected?.branch || '', pr_base:data.pr_base || 'main'})
         setAcceptOpen(true)
       } catch (problem) { setError(problem.message || String(problem)) }
       finally { setAcceptPreviewBusy(false) }
@@ -1200,9 +1177,10 @@ export function createMainAgents(React, glass, Choice) {
       if (!selectedId || acceptBusy) return
       setAcceptBusy(true); setError('')
       try {
-        const body = {...acceptForm, create_pr:Boolean(acceptForm.create_pr), pr_number:acceptForm.pr_number === '' ? null : Number.parseInt(acceptForm.pr_number, 10)}
+        const body = {...acceptForm, create_pr:true}
         await request(`/main-agents/${encodeURIComponent(selectedId)}/accept`, {method:'POST', body:JSON.stringify(body)})
-        setAcceptOpen(false); setAcceptedNotice(true)
+        setAcceptOpen(false)
+        setNotice('PR 已创建或更新，需求已进入待合并。')
         await Promise.all([loadDetail(selectedId), loadAgents(selectedId, true)])
       } catch (problem) { setError(problem.message || String(problem)) }
       finally { setAcceptBusy(false) }
@@ -1290,6 +1268,9 @@ export function createMainAgents(React, glass, Choice) {
     const selected = (detail?.id === selectedId && detail) || agents.find(agent => agent.id === selectedId)
     const busy = ['queued', 'running'].includes(selected?.status)
     const archived = Boolean(selected?.archived)
+    const requirementState = requirementStateOf(selected)
+    const waitingForPr = Boolean(selected?.local_accepted_at)
+      && !['ready', 'done'].includes(selected?.requirement_status)
     const view = selected && !selected.executor_kind && !archived ? 'setup' : requestedView
     const archivedCount = agents.filter(agent => agent.archived).length
     const activeCount = agents.length - archivedCount
@@ -1503,13 +1484,29 @@ export function createMainAgents(React, glass, Choice) {
                     h('p', {className: 'ma-context-branch'}, '已注入 ',
                       (packet.available_executors || []).length, ' 个执行器能力'))),
 
-              h('section', {className: 'ma-runtime-strip', 'aria-label': '外部 CLI 会话状态'},
+              h('section', {className: 'ma-runtime-strip', 'aria-label': '需求与 CLI 会话状态'},
+                h('div', {className: 'ma-runtime-cell'},
+                  h('span', null, '需求状态'),
+                  h('strong', {className: `ma-run-state ${requirementState.tone}`},
+                    requirementState.label)),
                 h('div', {className: 'ma-runtime-cell wide'},
                   h('span', null, '执行方式'),
                   h('strong', null, harnessLabel(selected))),
                 h('div', {className: 'ma-runtime-cell'},
-                  h('span', null, '运行模式'),
-                  h('strong', null, selected.executor_kind ? modeLabel(selected) : '待选择执行器')),
+                  h('span', null, '会话权限'),
+                  selected.executor_kind && permissionModes(selected).length > 1
+                    ? h(Choice, {
+                        className: `ma-permission-choice mode-${selected.execution_mode || 'code'}`,
+                        items: permissionModes(selected).map(mode => ({
+                          value: mode,
+                          label: modeLabel({execution_mode: mode}),
+                        })),
+                        value: selected.execution_mode || 'code',
+                        disabled: permissionBusy || busy || archived,
+                        'aria-label': '当前会话权限',
+                        onValueChange: changePermission,
+                      })
+                    : h('strong', null, selected.executor_kind ? modeLabel(selected) : '待选择执行器')),
                 h('div', {className: 'ma-runtime-cell'},
                   h('span', null, '本次运行'),
                   h('strong', {className: `ma-run-state ${runStatusOf(selected).tone}`},
@@ -1528,28 +1525,20 @@ export function createMainAgents(React, glass, Choice) {
                 onChoose:chooseExecutor,onBack:()=>changeView('conversation'),
                 onRules:onOpenAgentRules && (()=>onOpenAgentRules(selected.id)),
               }),
-              deliveryId === selected.id && h(DeliveryPanel, {
-                agent: selected, close: () => setDeliveryId(''),
-                prepare: prompt => {
-                  setDraft(draft ? draft + '\n\n' + prompt : prompt, true)
-                  setDeliveryId('')
-                  changeView('conversation')
-                },
-              }),
               view === 'conversation' && h('section', {className: 'ma-panel ma-chat-panel'},
                 h('div', {className: 'ma-panel-head'},
                   h('strong', {className:'ma-chat-mode'}, modeLabel(selected)),
                   h('div', {className: 'ma-chat-panel-tools'},
                     tasks.length > 0 && h(Button, {type: 'button', size: 'sm', onClick: expandTasks},
-                      '子任务 ', activeTasks.length ? activeTasks.length + ' 执行中' : tasks.length),
-                    !archived && selected.workspace_exists && h(Button, {
-                      type: 'button', size: 'sm', disabled: busy, onClick: () => setDeliveryId(selected.id),
-                    }, '交付与集成'))),
-                acceptedNotice && h('div', {className: 'ma-accept-notice'},
-                  h('span', null, '验收已通过，需求已转入待合并并绑定 PR 信息'),
+                      '子任务 ', activeTasks.length ? activeTasks.length + ' 执行中' : tasks.length))),
+                selected.local_accepted_at && h('div', {className: 'ma-accept-notice'},
+                  h('span', null, waitingForPr
+                    ? '已 Commit 本地改动；可继续 Commit 补充提交，或点击 PR 进入待合并'
+                    : selected.requirement_status === 'ready'
+                      ? 'PR 已提交，需求已进入待合并'
+                      : '已 Commit 本地改动'),
                   h('div', {className: 'ma-accept-notice-actions'},
-                    h(Button, {type:'button', size:'sm', onClick: () => onOpenKanban?.()}, '前往需求看板'),
-                    h('button', {type:'button', className:'ma-accept-dismiss', 'aria-label':'关闭提示', onClick:() => setAcceptedNotice(false)}, '×'))),
+                    h(Button, {type:'button', size:'sm', onClick: () => onOpenKanban?.()}, '前往需求看板'))),
                 h('div', {className: 'ma-messages', ref: conversation, onScroll: e => {
                   const el = e.currentTarget
                   follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40
@@ -1560,17 +1549,31 @@ export function createMainAgents(React, glass, Choice) {
                       h('strong', null, archived ? '没有历史消息' : '准备就绪'),
                       !archived && h('p', null, '已载入需求与工作区。输入第一条消息开始任务。'))),
                   groupLogMessages(messages).map(message => {
-                    if (message.report) return h(IntegrationReport, {key: message.id, report: message.report})
                     if (message.entries) return h(ActivityLog, {key: message.id, title: message.logTitle, entries: message.entries})
                     const event = message.metadata?.event || ''
                     if (event === 'route') return h(RouteMessage, {key: message.id, message})
+                    if (event === 'local_accepted') {
+                      return h('article', {key:message.id, className:'ma-accepted-card'},
+                        h('div', {className:'ma-accepted-card-head'},
+                          h('strong', null, '✓ 本地确认已完成，等待 PR'),
+                          h('span', null, formatTime(message.created))))
+                    }
+                    if (event === 'committed') {
+                      const meta = message.metadata || {}
+                      const commit = meta.commit || {}
+                      return h('article', {key:message.id, className:'ma-accepted-card'},
+                        h('div', {className:'ma-accepted-card-head'},
+                          h('strong', null, `✓ Commit ${commit.short || ''} 已完成`),
+                          h('span', null, formatTime(message.created))),
+                        commit.subject && h('div', {className:'ma-accepted-pr'}, h('span', null, commit.subject)))
+                    }
                     if (event === 'accepted') {
                       const meta = message.metadata || {}
                       const prNumber = meta.pr_number ?? meta.pr?.number
                       const prTitle = meta.pr_title || meta.pr?.title
                       const prUrl = meta.pr_url || meta.pr?.html_url || meta.pr?.url
                       return h('article', {key:message.id, className:'ma-accepted-card'},
-                        h('div', {className:'ma-accepted-card-head'}, h('strong', null, '✓ 已验收通过，需求已转入待合并'), h('span', null, formatTime(message.created))),
+                        h('div', {className:'ma-accepted-card-head'}, h('strong', null, '✓ PR 已提交，需求已进入待合并'), h('span', null, formatTime(message.created))),
                         (prNumber || prTitle) && h('div', {className:'ma-accepted-pr'}, prNumber && h('strong', null, `PR #${prNumber}`), prTitle && (prUrl ? h('a', {href:prUrl, target:'_blank', rel:'noreferrer'}, prTitle) : h('span', null, prTitle))))
                     }
                     if (['cancelled', 'run_error'].includes(event)) {
@@ -1588,9 +1591,7 @@ export function createMainAgents(React, glass, Choice) {
                         h('span', null, formatTime(message.created))),
                       message.role === 'assistant'
                         ? h(AgentReply, {text: message.content})
-                        : message.metadata?.integration
-                          ? h('details', {className: 'ma-message-body'}, h('summary', null, '集成任务 · 查看原始要求'), message.content)
-                          : h('div', {className: 'ma-message-body'}, message.content),
+                        : h('div', {className: 'ma-message-body'}, message.content),
                       Array.isArray(message.metadata?.attachments) && message.metadata.attachments.length > 0 && h('div', {className: 'ma-msg-atts'},
                         message.metadata.attachments.map(att => {
                           const url = attachmentContentUrl(selectedId, att.id)
@@ -1760,9 +1761,18 @@ export function createMainAgents(React, glass, Choice) {
                         h('span', null, draftAttachments.length ? `附件 ${draftAttachments.length}/${MAX_ATTACHMENTS_PER_MESSAGE}` : '上传附件')),
                       h('span', {className: 'ma-composer-tip'}, draft.length ? draft.length + ' / 12000 · Ctrl + Enter 发送' : 'Enter 换行 · Ctrl / ⌘ + Enter 发送')),
                     h('div', {className: 'ma-composer-actions'},
-                      !busy && !archived && selected && messages.some(m => m.role === 'assistant') && h(Button, {
-                        type:'button', size:'sm', variant:'outline', disabled:busy || archived || selected.workspace_released || acceptPreviewBusy, onClick:openAcceptance,
-                      }, acceptPreviewBusy ? '加载 PR 信息…' : '验收通过'),
+                      !busy && !archived && selected && messages.some(m => m.role === 'assistant')
+                        && selected.requirement_status !== 'done' && h(React.Fragment, null,
+                          h(Button, {
+                            type:'button', size:'sm', variant:'outline',
+                            disabled:busy || archived || selected.workspace_released || commitPreviewBusy,
+                            onClick:openCommit,
+                          }, commitPreviewBusy ? '生成 Commit 文案…' : 'Commit'),
+                          h(Button, {
+                            type:'button', size:'sm', variant:'outline',
+                            disabled:busy || archived || selected.workspace_released || acceptPreviewBusy,
+                            onClick:openAcceptance,
+                          }, acceptPreviewBusy ? '生成 PR 文案…' : 'PR')),
                       busy && h(Button, {
                         type: 'button',
                         size: 'sm',
@@ -1787,23 +1797,38 @@ export function createMainAgents(React, glass, Choice) {
       },
         h('div', {className: 'ma-preview-body'},
           h('img', {src: previewImage.url, alt: previewImage.filename}))),
-      acceptOpen && h(Modal, {open:true, title:'验收通过并转入待合并', closeButton:true, dismissible:true, onOpenChange: open => { if (!open && !acceptBusy) setAcceptOpen(false) }, footer:h('div', {className:'ma-accept-modal-actions'},
+      commitOpen && h(Modal, {open:true, title:'Commit 改动', closeButton:true, dismissible:true, onOpenChange: open => { if (!open && !commitBusy) setCommitOpen(false) }, footer:h('div', {className:'ma-accept-modal-actions'},
+        h(Button, {type:'button', disabled:commitBusy, onClick:() => setCommitOpen(false)}, '取消'),
+        h(Button, {type:'submit', form:'ma-commit-form', variant:'filled', disabled:commitBusy || !commitForm.title.trim() || (commitMainWorktree && !commitConfirmed)}, commitBusy ? '提交中…' : '确认 Commit'))},
+        h('div', {className:'ma-accept-source'},
+          `${commitGeneratedBy || '主 Agent'} 已结合最近对话与当前工作树未提交的改动生成 Commit 标题和说明`
+          + '（临时只读分析，不写入原对话），可直接编辑。'),
+        commitMainWorktree && h('div', {className:'ma-commit-warning', role:'alert'},
+          h('strong', null, '当前为仓库主工作树'),
+          h('p', null, '确认后会提交当前工作树中的全部未提交改动，请先在 Git 树核对差异，避免带入无关文件。'),
+          h('label', null,
+            h('input', {type:'checkbox', checked:commitConfirmed, onChange:e => setCommitConfirmed(e.target.checked)}),
+            '我已确认只提交本次需求相关改动')),
+        h('form', {id:'ma-commit-form', className:'ma-accept-form', onSubmit:submitCommit},
+          h('label', null, 'Commit 标题', h(Input, {value:commitForm.title, onValueChange: value => setCommitForm({...commitForm, title:value})})),
+          h('label', null, 'Commit 说明', h('textarea', {rows:10, value:commitForm.body, onChange:e => setCommitForm({...commitForm, body:e.target.value})})),
+          h('p', {className:'ma-accept-source'}, commitMainWorktree
+            ? `将提交仓库主工作树中的全部未提交改动到 ${selected.branch}。`
+            : `提交到 ${selected.branch}，只包含当前需求工作树中的改动。`))),
+      acceptOpen && h(Modal, {open:true, title:acceptPreview?.matched ? '更新并绑定 PR' : '创建 PR', closeButton:true, dismissible:true, onOpenChange: open => { if (!open && !acceptBusy) setAcceptOpen(false) }, footer:h('div', {className:'ma-accept-modal-actions'},
         h(Button, {type:'button', disabled:acceptBusy, onClick:() => setAcceptOpen(false)}, '取消'),
-        h(Button, {type:'submit', form:'ma-accept-form', variant:'filled', disabled:acceptBusy}, acceptBusy ? (acceptForm.create_pr ? '正在创建 PR 并转入待合并…' : '处理中…') : '确认验收通过并转入待合并'))},
-        h('div', {className:'ma-accept-source'}, acceptPreview?.matched
-          ? `已自动匹配当前分支的 GitHub PR #${acceptPreview.pr_number || ''}，确认后将需求转入待合并并绑定此 PR。`
-          : '当前分支未匹配到已有 GitHub PR，请核对或补充 PR 信息。'),
+        h(Button, {type:'submit', form:'ma-accept-form', variant:'filled', disabled:acceptBusy || !acceptForm.pr_title.trim()}, acceptBusy ? '处理中…' : acceptPreview?.matched ? '更新并绑定 PR' : '创建 PR'))},
+        h('div', {className:'ma-accept-source'},
+          `${acceptPreview?.generated_by || '主 Agent'} `
+          + (acceptPreview?.matched
+            ? `已重新读取最近对话与当前分支相对 ${acceptPreview?.pr_base || 'main'} 的全部改动并更新标题与正文`
+            : `已结合最近对话与当前分支相对 ${acceptPreview?.pr_base || 'main'} 的全部改动生成标题和正文，包含背景、改动内容、兼容性说明与验证结果`)
+          + '（临时只读分析，不写入原对话）。'),
+        acceptPreview?.matched && h('div', {className:'ma-accept-source'},
+          `将更新现有 PR #${acceptPreview.pr_number || ''}；确认后推送到 GitHub。`),
         h('form', {id:'ma-accept-form', className:'ma-accept-form', onSubmit:submitAcceptance},
-          !acceptPreview?.matched && h('div', {className:'ma-accept-create-pr'},
-            h('label', null, h('input', {type:'checkbox', checked:Boolean(acceptForm.create_pr), onChange:e => setAcceptForm({...acceptForm, create_pr:e.target.checked})}), '自动推送当前分支并在 GitHub 创建 Pull Request'),
-            h('p', null, '开启后将自动 push 当前分支并创建真实 PR，完成后再转入待合并')),
-          h('div', {className:'ma-accept-row'},
-            h('label', null, 'PR 编号（可选）', h(Input, {type:'number', min:'1', value:acceptForm.pr_number, onValueChange: value => setAcceptForm({...acceptForm, pr_number:value})})),
-            h('label', null, 'PR 链接', h(Input, {value:acceptForm.pr_url, onValueChange: value => setAcceptForm({...acceptForm, pr_url:value})}))),
           h('label', null, 'PR 标题', h(Input, {value:acceptForm.pr_title, onValueChange: value => setAcceptForm({...acceptForm, pr_title:value})})),
-          h('label', null, 'PR 功能描述（将注入冲突合并 Agent 上下文）', h('textarea', {value:acceptForm.pr_body, onChange:e => setAcceptForm({...acceptForm, pr_body:e.target.value})})),
-          h('div', {className:'ma-accept-row'},
-            h('label', null, '源分支', h(Input, {value:acceptForm.pr_head, onValueChange: value => setAcceptForm({...acceptForm, pr_head:value})})),
-            h('label', null, '目标主分支', h(Input, {value:acceptForm.pr_base, onValueChange: value => setAcceptForm({...acceptForm, pr_base:value})}))))))
+          h('label', null, 'PR 正文', h('textarea', {rows:16, value:acceptForm.pr_body, onChange:e => setAcceptForm({...acceptForm, pr_body:e.target.value})})),
+          h('p', {className:'ma-accept-source'}, `源分支 ${acceptForm.pr_head || selected.branch} → ${acceptForm.pr_base || 'main'}；请先 Commit 所有改动，再创建或更新 PR。`))))
   }
 }
