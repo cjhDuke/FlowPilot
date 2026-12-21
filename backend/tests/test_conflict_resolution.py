@@ -93,6 +93,16 @@ def _requirement(client, root, worktree, **fields):
     return card["id"]
 
 
+def _awaiting(client, session_id):
+    with client.app.state.connect() as conn:
+        conn.execute(
+            "UPDATE wb_conflict_session SET status='awaiting_acceptance',"
+            "pr_head_sha='' WHERE id=?",
+            (session_id,),
+        )
+        conn.commit()
+
+
 def test_kanban_pr_fields_and_main_agent_acceptance(tmp_path, monkeypatch):
     client = _client(tmp_path)
     root, worktree = _repo(tmp_path)
@@ -110,7 +120,9 @@ def test_kanban_pr_fields_and_main_agent_acceptance(tmp_path, monkeypatch):
     monkeypatch.setattr(main_agents.github_pr, "list_pulls", lambda *a, **k: {"pulls": [pr]})
     preview = client.get(f"/api/workbench/main-agents/{agent_id}/acceptance-preview").json()
     assert preview["matched"] and preview["source"] == "github_pr"
-    assert preview["pr_number"] == 88 and preview["pr_title"] == "匹配 PR"
+    assert preview["pr_number"] == 88
+    assert preview["pr_title"] == "Requirement title"
+    assert "Closes #73" in preview["pr_body"]
     monkeypatch.setattr(main_agents.github_pr, "list_pulls", lambda *a, **k: {"pulls": []})
     preview = client.get(f"/api/workbench/main-agents/{agent_id}/acceptance-preview").json()
     assert preview["matched"] is False and preview["source"] == "issue"
@@ -145,7 +157,389 @@ def test_acceptance_creates_real_pr_and_saves_details(tmp_path, monkeypatch):
     assert response.status_code == 200, response.text
     req = response.json()["requirement"]
     assert req["pr_number"] == 91 and req["pr_url"] == "https://github.test/pr/91"
+    assert response.json()["agent"]["local_accepted_at"]
     assert calls[0].push and calls[0].head == "feature/conflict"
+
+
+def test_acceptance_draft_uses_main_diff_and_recorded_tests(tmp_path, monkeypatch):
+    client = _client(tmp_path)
+    root, worktree = _repo(tmp_path)
+    (worktree / "feature.txt").write_text("new result\n", encoding="utf-8")
+    _git(worktree, "add", "feature.txt")
+    _git(worktree, "commit", "-m", "feat: 增加真实功能结果")
+    card = client.post("/api/kanban", json={
+        "title": "需求原始标题", "detail": "需求原始描述", "project_repo": str(root),
+    }).json()
+    with client.app.state.connect() as conn:
+        conn.execute(
+            """UPDATE requirement
+               SET status='doing',branch='feature/conflict',worktree=?,project_repo=?,
+                   github_number=73,detail='需求原始描述'
+               WHERE id=?""",
+            (str(worktree), str(root), card["id"]),
+        )
+        conn.commit()
+    agent_id = main_agents.ensure_for_requirement(
+        client.app.state.connect, card["id"],
+    )["id"]
+    with client.app.state.connect() as conn:
+        conn.execute(
+            """INSERT INTO wb_main_agent_event(
+                   id,agent_id,turn_message_id,task_id,actor,kind,title,detail,data,created
+               ) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+            (
+                "test-event", agent_id, "", "", "main_agent", "command",
+                "执行命令: pytest", "退出码: 0",
+                json.dumps({
+                    "command": "python -m pytest backend/tests/test_example.py",
+                    "exit_code": 0,
+                    "tests": {"total": 2, "passed": 2},
+                }),
+                "2026-12-21T00:00:00+00:00",
+            ),
+        )
+        conn.commit()
+
+    monkeypatch.setattr(main_agents.github_pr, "list_pulls", lambda *a, **k: {"pulls": []})
+    preview = client.get(
+        f"/api/workbench/main-agents/{agent_id}/acceptance-preview",
+    ).json()
+    assert preview["pr_title"] == "feat: 增加真实功能结果"
+    assert "## 实现结果" in preview["pr_body"]
+    assert "feat: 增加真实功能结果" in preview["pr_body"]
+    assert "`feature.txt`" in preview["pr_body"]
+    assert "## 测试结果" in preview["pr_body"]
+    assert "通过 2/2" in preview["pr_body"]
+    assert "需求原始描述" not in preview["pr_body"]
+
+    created = []
+    def create(conn, body):
+        created.append(body)
+        return {
+            "pull": {
+                "number": 93, "html_url": "https://github.test/pr/93",
+                "title": body.title, "body": body.body, "state": "open",
+                "base": {"ref": body.base}, "head": {"ref": body.head},
+            },
+        }
+    monkeypatch.setattr(main_agents.github_pr, "create_pull", create)
+    accepted = client.post(
+        f"/api/workbench/main-agents/{agent_id}/accept",
+        json={"create_pr": True},
+    )
+    assert accepted.status_code == 200, accepted.text
+    assert created[0].title == preview["pr_title"]
+    assert created[0].body == preview["pr_body"]
+    assert accepted.json()["requirement"]["status"] == "ready"
+
+
+def test_commit_preview_commits_current_changes_before_pr(tmp_path, monkeypatch):
+    client = _client(tmp_path)
+    root, worktree = _repo(tmp_path)
+    (worktree / "README.md").write_text("seed\nupdated\n", encoding="utf-8")
+    (worktree / "feature.py").write_text(
+        "def build_feature():\n    return 'ok'\n", encoding="utf-8",
+    )
+    card = client.post("/api/kanban", json={
+        "title": "增加构建能力", "detail": "需求原始描述", "project_repo": str(root),
+    }).json()
+    with client.app.state.connect() as conn:
+        conn.execute(
+            """UPDATE requirement
+               SET status='doing',branch='feature/conflict',worktree=?,project_repo=?,
+                   github_number=74
+               WHERE id=?""",
+            (str(worktree), str(root), card["id"]),
+        )
+        conn.commit()
+    agent_id = main_agents.ensure_for_requirement(
+        client.app.state.connect, card["id"],
+    )["id"]
+    with client.app.state.connect() as conn:
+        conn.execute(
+            """INSERT INTO wb_main_agent_event(
+                   id,agent_id,turn_message_id,task_id,actor,kind,title,detail,data,created
+               ) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+            (
+                "commit-test-event", agent_id, "", "", "main_agent", "command",
+                "执行命令: pytest", "退出码: 0",
+                json.dumps({
+                    "command": "python -m pytest tests/test_feature.py",
+                    "exit_code": 0,
+                    "tests": {"total": 4, "passed": 4},
+                }),
+                "2026-12-21T00:00:00+00:00",
+            ),
+        )
+        conn.commit()
+
+    monkeypatch.setattr(main_agents.github_pr, "list_pulls", lambda *a, **k: {"pulls": []})
+    blocked = client.post(
+        f"/api/workbench/main-agents/{agent_id}/accept",
+        json={"create_pr": True},
+    )
+    assert blocked.status_code == 409
+    assert "Commit" in blocked.json()["detail"]
+    blocked_preview = client.get(
+        f"/api/workbench/main-agents/{agent_id}/acceptance-preview",
+    )
+    assert blocked_preview.status_code == 409
+    assert "Commit" in blocked_preview.json()["detail"]
+
+    preview = client.get(
+        f"/api/workbench/main-agents/{agent_id}/commit-preview",
+    )
+    assert preview.status_code == 200, preview.text
+    data = preview.json()
+    assert data["title"] == "feat: 增加构建能力"
+    assert "## 本次改动" in data["body"]
+    assert "完成「增加构建能力」" in data["body"]
+    assert "README.md" not in data["body"]
+    assert "feature.py" not in data["body"]
+    assert "build_feature" not in data["body"]
+    assert "## 新增功能" not in data["body"]
+    assert "## 测试结果" in data["body"]
+    assert "pytest：通过 4/4" in data["body"]
+
+    committed = client.post(
+        f"/api/workbench/main-agents/{agent_id}/commit",
+        json={"title": data["title"], "body": data["body"]},
+    )
+    assert committed.status_code == 200, committed.text
+    commit = committed.json()["commit"]
+    assert len(commit["sha"]) == 40
+    assert committed.json()["agent"]["local_accepted_at"]
+    assert committed.json()["requirement"]["status"] == "doing"
+    status = subprocess.check_output(
+        ["git", "-C", str(worktree), "status", "--porcelain"],
+        text=True,
+    ).strip()
+    assert status == ""
+
+    with client.app.state.connect() as conn:
+        conn.execute(
+            """INSERT INTO wb_main_agent_message(
+                   id,agent_id,role,content,metadata,created
+               ) VALUES(?,?,?,?,?,?)""",
+            (
+                "commit-node-test-result", agent_id, "tool",
+                "ℹ tests 3\nℹ pass 3\nℹ fail 0",
+                json.dumps({
+                    "event": "command_result",
+                    "command": "node --test frontend/example.test.mjs",
+                    "exit_code": 0,
+                }),
+                "2026-12-21T00:00:01+00:00",
+            ),
+        )
+        conn.commit()
+
+    pr_preview = client.get(
+        f"/api/workbench/main-agents/{agent_id}/acceptance-preview",
+    ).json()
+    assert pr_preview["pr_title"] == data["title"]
+    assert "## 新增功能" in pr_preview["pr_body"]
+    assert "## 修改功能" in pr_preview["pr_body"]
+    assert "## 测试结果" in pr_preview["pr_body"]
+    assert "通过 4/4" in pr_preview["pr_body"]
+    assert "通过 3/3" in pr_preview["pr_body"]
+
+
+def test_pr_button_updates_matched_pr_with_main_diff_content(tmp_path, monkeypatch):
+    client = _client(tmp_path)
+    root, worktree = _repo(tmp_path)
+    (worktree / "feature.py").write_text(
+        "def added_feature():\n    return 'new'\n", encoding="utf-8",
+    )
+    _git(worktree, "add", "feature.py")
+    _git(worktree, "commit", "-m", "feat: 新增可交付功能")
+    card = client.post("/api/kanban", json={
+        "title": "需求标题", "project_repo": str(root),
+    }).json()
+    with client.app.state.connect() as conn:
+        conn.execute(
+            """UPDATE requirement
+               SET status='doing',branch='feature/conflict',worktree=?,project_repo=?,
+                   github_number=75
+               WHERE id=?""",
+            (str(worktree), str(root), card["id"]),
+        )
+        conn.commit()
+    agent_id = main_agents.ensure_for_requirement(
+        client.app.state.connect, card["id"],
+    )["id"]
+    existing = {
+        "number": 77, "html_url": "https://github.test/pr/77",
+        "title": "旧 PR 标题", "body": "旧 PR 正文", "state": "open",
+        "base": {"ref": "main"}, "head": {"ref": "feature/conflict"},
+    }
+    monkeypatch.setattr(
+        main_agents.github_pr, "list_pulls",
+        lambda *a, **k: {"pulls": [existing]},
+    )
+    updated = []
+    def update(conn, number, body):
+        updated.append((number, body))
+        return {
+            **existing,
+            "title": body.title,
+            "body": body.body,
+        }
+    monkeypatch.setattr(main_agents.github_pr, "update_pull", update)
+
+    preview = client.get(
+        f"/api/workbench/main-agents/{agent_id}/acceptance-preview",
+    ).json()
+    assert preview["matched"]
+    assert preview["pr_title"] == "feat: 新增可交付功能"
+    assert "added_feature" in preview["pr_body"]
+    accepted = client.post(
+        f"/api/workbench/main-agents/{agent_id}/accept",
+        json={
+            "create_pr": True,
+            "pr_title": preview["pr_title"],
+            "pr_body": preview["pr_body"],
+            "pr_head": "feature/conflict",
+            "pr_base": "main",
+        },
+    )
+    assert accepted.status_code == 200, accepted.text
+    assert updated and updated[0][0] == 77
+    assert updated[0][1].title == preview["pr_title"]
+    assert "added_feature" in updated[0][1].body
+    assert accepted.json()["requirement"]["status"] == "ready"
+
+
+def test_commit_and_pr_allow_bound_main_worktree_after_confirmation(tmp_path, monkeypatch):
+    client = _client(tmp_path)
+    root, _ = _repo(tmp_path)
+    _git(root, "checkout", "-b", "maincopy")
+    (root / "README.md").write_text("seed\nmain worktree edit\n", encoding="utf-8")
+    (root / "backend").mkdir()
+    (root / "backend" / "kanban.py").write_text(
+        "def requirement_state():\n    return 'ok'\n\ndef clear_trash():\n    return True\n",
+        encoding="utf-8",
+    )
+    (root / "backend" / "main_agents.py").write_text(
+        "def open_commit():\n    return True\n\ndef open_acceptance():\n    return True\n",
+        encoding="utf-8",
+    )
+    card = client.post("/api/kanban", json={
+        "title": "允许主工作树提交", "project_repo": str(root),
+    }).json()
+    with client.app.state.connect() as conn:
+        conn.execute(
+            """UPDATE requirement
+               SET status='doing',branch='maincopy',worktree=?,project_repo=?
+               WHERE id=?""",
+            (str(root), str(root), card["id"]),
+        )
+        conn.commit()
+    agent_id = main_agents.ensure_for_requirement(
+        client.app.state.connect, card["id"],
+    )["id"]
+
+    preview = client.get(
+        f"/api/workbench/main-agents/{agent_id}/commit-preview",
+    )
+    assert preview.status_code == 200, preview.text
+    data = preview.json()
+    assert data["main_worktree"] is True
+    assert data["title"] == "feat: 完善 Commit/PR、需求看板状态与回收站"
+    assert "主 Agent 改为 Commit/PR 流程" in data["body"]
+    assert "需求看板完善回收站、恢复与清空操作，同步需求状态。" in data["body"]
+    assert "backend/kanban.py" not in data["body"]
+    assert "backend/main_agents.py" not in data["body"]
+    assert "requirement_state" not in data["body"]
+
+    denied = client.post(
+        f"/api/workbench/main-agents/{agent_id}/commit",
+        json={"title": data["title"], "body": data["body"]},
+    )
+    assert denied.status_code == 409
+    assert "显式确认" in denied.json()["detail"]
+    assert subprocess.check_output(
+        ["git", "-C", str(root), "status", "--porcelain"],
+        text=True,
+    ).strip()
+
+    committed = client.post(
+        f"/api/workbench/main-agents/{agent_id}/commit",
+        json={
+            "title": data["title"],
+            "body": data["body"],
+            "confirm_main_worktree": True,
+        },
+    )
+    assert committed.status_code == 200, committed.text
+    assert committed.json()["requirement"]["status"] == "doing"
+    assert subprocess.check_output(
+        ["git", "-C", str(root), "status", "--porcelain"],
+        text=True,
+    ).strip() == ""
+
+    monkeypatch.setattr(main_agents.github_pr, "list_pulls", lambda *a, **k: {"pulls": []})
+    monkeypatch.setattr(main_agents.github_pr, "create_pull", lambda conn, body: {
+        "pull": {
+            "number": 94, "html_url": "https://github.test/pr/94",
+            "title": body.title, "body": body.body, "state": "open",
+            "base": {"ref": body.base}, "head": {"ref": body.head},
+        },
+    })
+    accepted = client.post(
+        f"/api/workbench/main-agents/{agent_id}/accept",
+        json={"create_pr": True},
+    )
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["requirement"]["status"] == "ready"
+    assert accepted.json()["requirement"]["pr_number"] == 94
+
+
+def test_local_acceptance_stays_doing_until_real_pr_is_submitted(tmp_path, monkeypatch):
+    client = _client(tmp_path)
+    root, worktree = _repo(tmp_path)
+    card = client.post("/api/kanban", json={
+        "title": "先本地验收再提交 PR", "project_repo": str(root),
+    }).json()
+    with client.app.state.connect() as conn:
+        conn.execute(
+            """UPDATE requirement
+               SET status='doing',branch='feature/conflict',worktree=?,project_repo=?
+               WHERE id=?""",
+            (str(worktree), str(root), card["id"]),
+        )
+        conn.commit()
+    agent_id = main_agents.ensure_for_requirement(client.app.state.connect, card["id"])["id"]
+
+    accepted = client.post(
+        f"/api/workbench/main-agents/{agent_id}/accept",
+        json={"create_pr": False},
+    )
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["requirement"]["status"] == "doing"
+    assert accepted.json()["agent"]["local_accepted_at"]
+    with client.app.state.connect() as conn:
+        event = conn.execute(
+            "SELECT metadata FROM wb_main_agent_message WHERE agent_id=? ORDER BY rowid DESC LIMIT 1",
+            (agent_id,),
+        ).fetchone()
+    assert json.loads(event[0])["event"] == "local_accepted"
+
+    monkeypatch.setattr(main_agents.github_pr, "list_pulls", lambda *a, **k: {"pulls": []})
+    monkeypatch.setattr(main_agents.github_pr, "create_pull", lambda conn, body: {
+        "pull": {
+            "number": 92, "html_url": "https://github.test/pr/92",
+            "title": body.title, "body": body.body, "state": "open",
+            "base": {"ref": body.base}, "head": {"ref": body.head},
+        },
+    })
+    submitted = client.post(
+        f"/api/workbench/main-agents/{agent_id}/accept",
+        json={"create_pr": True, "pr_title": "提交真实 PR", "pr_body": "说明"},
+    )
+    assert submitted.status_code == 200, submitted.text
+    assert submitted.json()["requirement"]["status"] == "ready"
+    assert submitted.json()["requirement"]["pr_number"] == 92
 
 
 def test_manual_merge_pr_cleans_worktree_and_completes_requirement(tmp_path, monkeypatch):
@@ -153,6 +547,7 @@ def test_manual_merge_pr_cleans_worktree_and_completes_requirement(tmp_path, mon
     root, worktree = _repo(tmp_path)
     req_id = _requirement(client, root, worktree)
     session = client.post(f"/api/workbench/conflict-agents/from-requirement/{req_id}").json()["session"]
+    _awaiting(client, session["id"])
     client.put("/api/workbench/conflict-agents/config", json={"auto_cleanup_worktree": True})
     calls = []
     monkeypatch.setattr(conflict_agent.github_pr, "merge_pull", lambda conn, number, body: calls.append((number, body.method)) or {"merged": True, "worktree_cleanup": {"deleted": False}, "pull": {"html_url": "https://github.test/pr/42"}})
@@ -170,6 +565,7 @@ def test_manual_merge_replaces_legacy_issue_number_with_real_pr(tmp_path, monkey
     root, worktree = _repo(tmp_path)
     req_id = _requirement(client, root, worktree, pr_number=29, pr_url="")
     session = client.post(f"/api/workbench/conflict-agents/from-requirement/{req_id}").json()["session"]
+    _awaiting(client, session["id"])
     monkeypatch.setattr(conflict_agent.github_pr, "list_pulls", lambda *a, **k: {"pulls": []})
     created, merged = [], []
 
@@ -199,13 +595,21 @@ def test_manual_merge_replaces_legacy_issue_number_with_real_pr(tmp_path, monkey
     assert requirement["status"] == "done" and requirement["pr_number"] == 36
 
 
-def test_auto_merge_pr_config_and_runner(tmp_path, monkeypatch):
+def test_auto_merge_config_no_longer_skips_manual_acceptance(tmp_path, monkeypatch):
     client = _client(tmp_path)
     root, worktree = _repo(tmp_path)
     req_id = _requirement(client, root, worktree)
     saved = client.put("/api/workbench/conflict-agents/config", json={"auto_merge_pr": True, "auto_cleanup_worktree": True})
     assert saved.status_code == 200 and saved.json()["config"]["auto_merge_pr"] == 1
     session = client.post(f"/api/workbench/conflict-agents/from-requirement/{req_id}").json()["session"]
+    tip = subprocess.check_output(
+        ["git", "-C", str(worktree), "rev-parse", "HEAD"], text=True,
+    ).strip()
+    monkeypatch.setattr(conflict_agent.github_pr, "get_pull", lambda *a, **k: {"pull": {
+        "number": 42, "merged": False, "state": "open",
+        "head": {"ref": "feature/conflict", "sha": tip},
+        "base": {"ref": "main"},
+    }})
     monkeypatch.setattr(conflict_agent, "_build_env_overrides", lambda *a, **k: {})
     monkeypatch.setattr(conflict_agent, "run_cli_harness", lambda **kwargs: SimpleNamespace(ok=True, text="solved", error="", status="completed"))
     merges = []
@@ -213,9 +617,9 @@ def test_auto_merge_pr_config_and_runner(tmp_path, monkeypatch):
     client.app.state.workbench_scheduler.enqueue = lambda **kwargs: kwargs["runner"]()
     response = client.post(f"/api/workbench/conflict-agents/sessions/{session['id']}/run", json={})
     assert response.status_code == 202, response.text
-    assert merges == [42]
+    assert merges == []
     state = client.get(f"/api/workbench/conflict-agents/sessions/{session['id']}").json()["session"]
-    assert state["status"] == "merged_cleaned" and not worktree.exists()
+    assert state["status"] == "awaiting_acceptance" and worktree.exists()
 
 
 def test_github_acceptance_status_survives_stale_issue_refresh(tmp_path, monkeypatch):
@@ -347,6 +751,7 @@ def test_cleanup_refuses_untracked_files_after_merge(tmp_path, monkeypatch):
     req_id = _requirement(client, root, worktree)
     client.put("/api/workbench/conflict-agents/config", json={"auto_cleanup_worktree": True})
     session = client.post(f"/api/workbench/conflict-agents/from-requirement/{req_id}").json()["session"]
+    _awaiting(client, session["id"])
     (worktree / "notes.txt").write_text("keep")
     monkeypatch.setattr(github_pr, "merge_pull", lambda *a, **k: {"merged": True})
     reply = client.post(f"/api/workbench/conflict-agents/sessions/{session['id']}/merge", json={})
@@ -391,3 +796,244 @@ def test_conflict_models_follow_harness_catalog_and_preserve_saved_ids(tmp_path,
     candidates = client.get(root + "/main-agent-rules").json()["candidates"]["cli"]
     assert next(row for row in candidates if row["id"] == "codex")["models"] == ["local/two", "preset"]
     assert codex_models() == ["local/two", "preset", "saved"]
+
+
+def _remote_batch_fixture(client, tmp_path, monkeypatch, numbers=(7,), head_repo="me/repo"):
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    root, worktree = _repo(tmp_path)
+    remote = tmp_path / "upstream.git"
+    remote.mkdir()
+    _git(remote, "init", "--bare")
+    _git(root, "remote", "add", "upstream", str(remote))
+    _git(root, "push", "upstream", "refs/heads/main:refs/heads/main")
+    (worktree / "remote-feature.txt").write_text("remote feature\n", encoding="utf-8")
+    _git(worktree, "add", "remote-feature.txt")
+    _git(worktree, "commit", "-m", "remote feature")
+    sha = subprocess.check_output(
+        ["git", "-C", str(worktree), "rev-parse", "HEAD"], text=True,
+    ).strip()
+    pulls = []
+    for number in numbers:
+        _git(root, "push", "upstream", f"{sha}:refs/pull/{number}/head")
+        pulls.append({
+            "number": number,
+            "title": f"Remote PR {number}",
+            "body": "Remote PR body",
+            "state": "open",
+            "merged": False,
+            "html_url": f"https://github.test/pull/{number}",
+            "base": {"ref": "main", "repo": "upstream/repo", "sha": ""},
+            "head": {"ref": f"feature/remote-{number}", "repo": head_repo, "sha": sha},
+            "mergeable_state": "dirty",
+        })
+    workspace = {
+        "path": root,
+        "origin_remote": "origin",
+        "upstream_remote": "upstream",
+        "origin": {"full_name": "me/repo", "remote": "origin", "default_branch": "main"},
+        "upstream": {"full_name": "upstream/repo", "remote": "upstream", "default_branch": "main"},
+        "base": {
+            "full_name": "upstream/repo", "remote": "upstream",
+            "default_branch": "main", "owner": "upstream", "name": "repo",
+        },
+        "is_fork": True,
+    }
+    monkeypatch.setattr(github_pr, "_workspace", lambda repo=None, require_upstream=False: workspace)
+    monkeypatch.setattr(github_pr, "list_pulls", lambda *a, **k: {
+        "repository": workspace["base"], "pulls": pulls,
+    })
+    return root, worktree, pulls, sha
+
+
+def test_remote_pr_batch_creates_dedicated_worktree_and_lists_session(tmp_path, monkeypatch):
+    client = _client(tmp_path)
+    root, _worktree, _pulls, sha = _remote_batch_fixture(client, tmp_path, monkeypatch)
+    queued = []
+    client.app.state.workbench_scheduler.enqueue = lambda **kwargs: queued.append(kwargs) or {"id": "q"}
+
+    response = client.post("/api/workbench/conflict-agents/batches", json={
+        "repo": str(root), "pr_numbers": [7], "instruction": "按 PR 说明处理",
+    })
+    assert response.status_code == 202, response.text
+    data = response.json()
+    session = data["sessions"][0]
+    assert session["source_kind"] == "github_pr"
+    assert session["pr_number"] == 7 and session["pr_head_ref"] == "feature/remote-7"
+    assert session["pr_head_repo"] == "me/repo" and session["base_remote"] == "upstream"
+    assert session["pub_ok"] == 1 and session["batch_order"] == 1
+    assert session["status"] == "queued" and session["worktree_exists"] is True
+    assert Path(session["worktree_path"]).is_dir()
+    assert session["worktree_path"] != str(_worktree)
+    assert session["branch"].startswith("conflict/pr-7")
+    assert subprocess.check_output(
+        ["git", "-C", str(root), "rev-parse", "refs/remotes/upstream/pull/7"], text=True,
+    ).strip() == sha
+    assert queued and queued[0]["summary"].endswith("等待人工验收")
+
+    listing = client.get(
+        "/api/workbench/conflict-agents/pulls", params={"repo": str(root)},
+    )
+    assert listing.status_code == 200, listing.text
+    assert listing.json()["pulls"][0]["conflict_session"]["id"] == session["id"]
+
+
+def test_remote_batch_stops_for_acceptance_then_advances_after_merge(tmp_path, monkeypatch):
+    client = _client(tmp_path)
+    root, _worktree, _pulls, _sha = _remote_batch_fixture(
+        client, tmp_path, monkeypatch, numbers=(7, 8),
+    )
+    requirement = client.post("/api/kanban", json={
+        "title": "远端 PR 关联需求", "project_repo": str(root),
+    }).json()
+    with client.app.state.connect() as conn:
+        conn.execute(
+            """UPDATE requirement
+               SET status='ready',branch='feature/remote-7',pr_number=7,
+                   pr_url='https://github.test/pull/7',pr_head='feature/remote-7'
+               WHERE id=?""",
+            (requirement["id"],),
+        )
+        conn.commit()
+    queued = []
+    client.app.state.workbench_scheduler.enqueue = lambda **kwargs: queued.append(kwargs) or {"id": "q"}
+    monkeypatch.setattr(conflict_agent, "_build_env_overrides", lambda *a, **k: {})
+    monkeypatch.setattr(conflict_agent, "run_cli_harness", lambda **kwargs: SimpleNamespace(
+        ok=True, text="conflict solved and tests passed", error="", status="completed",
+    ))
+
+    def fake_publish(conn, session):
+        tip = conflict_agent._check_workspace(session)
+        conn.execute(
+            """UPDATE wb_conflict_session
+               SET pr_head_sha=?,delivery_pr_number=pr_number,delivery_pr_url=pr_url,
+                   delivery_head=pr_head_ref,updated=? WHERE id=?""",
+            (tip, conflict_agent._now(), session["id"]),
+        )
+        conn.commit()
+        return tip
+
+    monkeypatch.setattr(conflict_agent, "_publish_remote_resolution", fake_publish)
+    merges = []
+    monkeypatch.setattr(
+        conflict_agent.github_pr, "merge_pull",
+        lambda conn, number, body: merges.append(number) or {
+            "merged": True, "worktree_cleanup": {"deleted": False},
+            "pull": {"html_url": f"https://github.test/pull/{number}"},
+        },
+    )
+    created = client.post("/api/workbench/conflict-agents/batches", json={
+        "repo": str(root), "pr_numbers": [7, 8],
+    })
+    assert created.status_code == 202, created.text
+    sessions = created.json()["sessions"]
+    first, second = sessions
+    assert first["kanban_requirement_id"] == requirement["id"]
+    assert second["kanban_requirement_id"] == ""
+
+    queued.pop()["runner"]()
+    state = client.get(
+        f"/api/workbench/conflict-agents/sessions/{first['id']}",
+    ).json()["session"]
+    assert state["status"] == "awaiting_acceptance"
+    assert merges == []
+    assert client.get(
+        f"/api/workbench/conflict-agents/sessions/{second['id']}",
+    ).json()["session"]["status"] == "ready"
+    blocked = client.post(
+        f"/api/workbench/conflict-agents/sessions/{second['id']}/run", json={},
+    )
+    assert blocked.status_code == 409
+    assert "人工验收并合并后" in blocked.json()["detail"]
+
+    accepted = client.post(
+        f"/api/workbench/conflict-agents/sessions/{first['id']}/accept",
+        json={"method": "merge"},
+    )
+    assert accepted.status_code == 200, accepted.text
+    assert merges == [7]
+    with client.app.state.connect() as conn:
+        assert conn.execute(
+            "SELECT status FROM requirement WHERE id=?", (requirement["id"],),
+        ).fetchone()[0] == "done"
+    assert accepted.json()["session"]["status"] == "completed"
+    assert accepted.json()["next_session"]["id"] == second["id"]
+    next_state = client.get(
+        f"/api/workbench/conflict-agents/sessions/{second['id']}",
+    ).json()["session"]
+    assert next_state["status"] == "queued" and next_state["batch"]["status"] == "processing"
+    assert merges == [7]
+
+
+def test_external_fork_uses_maintainer_delivery_pr_and_closes_original(tmp_path, monkeypatch):
+    client = _client(tmp_path)
+    root, _worktree, _pulls, _sha = _remote_batch_fixture(
+        client, tmp_path, monkeypatch, numbers=(7,), head_repo="other/fork",
+    )
+    requirement = client.post("/api/kanban", json={
+        "title": "外部 fork 关联需求", "project_repo": str(root),
+    }).json()
+    with client.app.state.connect() as conn:
+        conn.execute(
+            """UPDATE requirement
+               SET status='ready',pr_number=7,pr_url='https://github.test/pull/7'
+               WHERE id=?""",
+            (requirement["id"],),
+        )
+        conn.commit()
+    client.app.state.workbench_scheduler.enqueue = lambda **kwargs: {"id": "q"}
+    created = client.post("/api/workbench/conflict-agents/batches", json={
+        "repo": str(root), "pr_numbers": [7],
+    })
+    assert created.status_code == 202, created.text
+    session = created.json()["sessions"][0]
+    assert session["pr_head_repo"] == "other/fork" and session["pub_ok"] == 0
+    assert session["kanban_requirement_id"] == requirement["id"]
+
+    published = []
+    monkeypatch.setattr(conflict_agent.github_pr, "create_pull", lambda conn, body: published.append(body) or {
+        "number": 99, "html_url": "https://github.test/pull/99",
+    })
+    with client.app.state.connect() as conn:
+        raw = dict(conn.execute(
+            "SELECT * FROM wb_conflict_session WHERE id=?", (session["id"],),
+        ).fetchone())
+        tip = conflict_agent._publish_remote_resolution(conn, raw)
+        conn.commit()
+        updated = dict(conn.execute(
+            "SELECT * FROM wb_conflict_session WHERE id=?", (session["id"],),
+        ).fetchone())
+    assert tip == updated["pr_head_sha"]
+    assert updated["delivery_pr_number"] == 99
+    assert updated["delivery_head"] == updated["branch"]
+    assert published and published[0].head == updated["branch"] and published[0].push
+
+    merges, closed = [], []
+    monkeypatch.setattr(
+        conflict_agent.github_pr, "merge_pull",
+        lambda conn, number, body: merges.append(number) or {
+            "merged": True, "worktree_cleanup": {"deleted": False}, "pull": {},
+        },
+    )
+    monkeypatch.setattr(
+        conflict_agent.github_pr, "update_pull",
+        lambda conn, number, body: closed.append((number, body.state)) or {"state": body.state},
+    )
+    with client.app.state.connect() as conn:
+        conn.execute(
+            "UPDATE wb_conflict_session SET status='awaiting_acceptance' WHERE id=?",
+            (session["id"],),
+        )
+        conn.commit()
+    accepted = client.post(
+        f"/api/workbench/conflict-agents/sessions/{session['id']}/accept",
+        json={"method": "merge"},
+    )
+    assert accepted.status_code == 200, accepted.text
+    assert merges == [99] and closed == [(7, "closed")]
+    with client.app.state.connect() as conn:
+        linked = conn.execute(
+            "SELECT status,pr_number,pr_url FROM requirement WHERE id=?",
+            (requirement["id"],),
+        ).fetchone()
+    assert tuple(linked) == ("done", 99, "https://github.test/pull/99")

@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS wb_main_agent(
     run_status TEXT NOT NULL DEFAULT 'idle',
     run_started TEXT NOT NULL DEFAULT '',
     run_finished TEXT NOT NULL DEFAULT '',
+    local_accepted_at TEXT NOT NULL DEFAULT '',
     created TEXT NOT NULL,
     updated TEXT NOT NULL
 );
@@ -501,6 +502,14 @@ class AcceptanceRequest(BaseModel):
     create_pr: bool = True
 
 
+class CommitAcceptanceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    title: str = Field(min_length=1, max_length=200)
+    body: str = Field(default="", max_length=12000)
+    confirm_main_worktree: bool = False
+
+
 def _list_repo_worktrees(conn, agent: dict) -> list[dict]:
     repo_root = str(agent.get("repo_root") or "").strip()
     if not repo_root or not Path(repo_root).is_dir():
@@ -586,7 +595,6 @@ class TaskExecutorRef(BaseModel):
 
 
 class MessageCreate(BaseModel):
-    integration: bool = False
     content: str = Field(min_length=1, max_length=12000)
 
 
@@ -698,6 +706,7 @@ def init_tables(conn) -> None:
         "run_status": "TEXT NOT NULL DEFAULT 'idle'",
         "run_started": "TEXT NOT NULL DEFAULT ''",
         "run_finished": "TEXT NOT NULL DEFAULT ''",
+        "local_accepted_at": "TEXT NOT NULL DEFAULT ''",
     }
     for name, definition in runtime_columns.items():
         if name not in columns:
@@ -1853,6 +1862,7 @@ def _public_agent(row) -> dict:
         )
     if not data.get("run_status"):
         data["run_status"] = "idle"
+    data["local_accepted_at"] = data.get("local_accepted_at") or ""
     try:
         context = json.loads(data.pop("context_json", "{}") or "{}")
     except (TypeError, json.JSONDecodeError):
@@ -1864,11 +1874,698 @@ def _public_agent(row) -> dict:
     return data
 
 
+def _attach_requirement_state(conn, agent: dict) -> dict:
+    row = conn.execute(
+        "SELECT status FROM requirement WHERE id=?",
+        (agent.get("requirement_id") or "",),
+    ).fetchone()
+    agent["requirement_status"] = str(row["status"] or "") if row else ""
+    return agent
+
+
 def _public_agent_with_model(conn, row) -> dict:
     agent = _public_agent(row)
     catalog = executor_catalog(conn, added_only=True)
     agent["effective_model"] = _agent_effective_model(catalog, agent)
     return agent
+
+
+def _acceptance_diff_changes(agent: dict, base: str) -> list[dict]:
+    workspace = str(agent.get("worktree_path") or agent.get("repo_root") or "").strip()
+    if not workspace or not Path(workspace).is_dir():
+        return []
+    try:
+        base_ref = git_tree._normalize_ref(base or "main", "目标分支")
+    except git_tree.GitError:
+        base_ref = "main"
+    result = git_tree._run(
+        Path(workspace),
+        [
+            "diff", "--name-status", "--find-renames", "--no-ext-diff", "--no-textconv",
+            f"{base_ref}...HEAD",
+        ],
+        check=False,
+    )
+    if result.returncode:
+        return []
+    changes = []
+    for line in git_tree._text(result).splitlines():
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        code = parts[0].strip()[:1] or "M"
+        path = parts[-1].strip()
+        if not path:
+            continue
+        if code in ("R", "C") and len(parts) >= 3:
+            path = f"{parts[1].strip()} -> {path}"
+        changes.append({"code": code, "path": path})
+    return changes
+
+
+def _acceptance_commits(agent: dict, base: str) -> list[str]:
+    workspace = str(agent.get("worktree_path") or agent.get("repo_root") or "").strip()
+    if not workspace or not Path(workspace).is_dir():
+        return []
+    try:
+        base_ref = git_tree._normalize_ref(base or "main", "目标分支")
+    except git_tree.GitError:
+        base_ref = "main"
+    result = git_tree._run(
+        Path(workspace),
+        ["log", "--no-merges", "--reverse", "--format=%s", f"{base_ref}..HEAD"],
+        check=False,
+    )
+    if result.returncode:
+        return []
+    subjects = []
+    for line in git_tree._text(result).splitlines():
+        subject = line.strip()
+        if subject and subject not in subjects:
+            subjects.append(subject)
+    return subjects
+
+
+def _acceptance_test_results(conn, agent_id: str, limit: int = 12) -> list[dict]:
+    results = []
+    seen = set()
+    test_pattern = re.compile(
+        r"(?i)(?:\bpytest\b|\bunittest\b|\bvitest\b|\bnode\s+--test\b"
+        r"|\b(?:npm|pnpm|yarn)\s+(?:run\s+)?test\b)"
+    )
+
+    def append_result(command, exit_code, tests):
+        command = str(command or "").strip()
+        if not command or command in seen:
+            return
+        seen.add(command)
+        results.append({
+            "command": command,
+            "exit_code": int(exit_code or 0),
+            "tests": tests if isinstance(tests, dict) else None,
+        })
+
+    event_rows = conn.execute(
+        """SELECT data FROM wb_main_agent_event
+           WHERE agent_id=? AND kind='command'
+           ORDER BY rowid DESC LIMIT 120""",
+        (agent_id,),
+    ).fetchall()
+    for row in event_rows:
+        try:
+            data = json.loads(row["data"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            continue
+        tests = data.get("tests")
+        command = data.get("command")
+        if isinstance(tests, dict):
+            append_result(command, data.get("exit_code"), tests)
+        elif test_pattern.search(str(command or "")):
+            append_result(command, data.get("exit_code"), None)
+        else:
+            continue
+        if len(results) >= limit:
+            return results
+
+    message_rows = conn.execute(
+        """SELECT content, metadata FROM wb_main_agent_message
+           WHERE agent_id=? AND metadata<>''
+           ORDER BY rowid DESC LIMIT 100""",
+        (agent_id,),
+    ).fetchall()
+
+    def parse_test_counts(output: str) -> dict | None:
+        text = str(output or "")[-4000:]
+        if not text:
+            return None
+
+        def last_count(pattern: str) -> int:
+            matches = re.findall(pattern, text, re.I)
+            return int(matches[-1]) if matches else 0
+
+        passed = last_count(r"(\d+)\s+passed")
+        failed = last_count(r"(\d+)\s+failed")
+        errors = last_count(r"(\d+)\s+errors?")
+        skipped = last_count(r"(\d+)\s+skipped")
+        if passed or failed or errors:
+            total = passed + failed + errors + skipped
+            return {
+                "total": total,
+                "passed": passed,
+                "failed": failed + errors,
+                "skipped": skipped,
+            }
+
+        node_total = last_count(r"(?m)^[#ℹ]\s*tests\s+(\d+)\s*$")
+        node_passed = last_count(r"(?m)^[#ℹ]\s*pass\s+(\d+)\s*$")
+        node_failed = last_count(r"(?m)^[#ℹ]\s*fail\s+(\d+)\s*$")
+        if node_total:
+            return {
+                "total": node_total,
+                "passed": node_passed,
+                "failed": node_failed,
+                "skipped": max(0, node_total - node_passed - node_failed),
+            }
+
+        unittest_total = last_count(r"Ran\s+(\d+)\s+tests?")
+        if unittest_total:
+            failed_status = bool(re.search(r"(?m)^FAILED(?:\s|\()", text))
+            passed_count = 0 if failed_status else unittest_total
+            return {
+                "total": unittest_total,
+                "passed": passed_count,
+                "failed": unittest_total if failed_status else 0,
+                "skipped": 0,
+            }
+        return None
+
+    for row in message_rows:
+        try:
+            metadata = json.loads(row["metadata"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if not isinstance(metadata, dict):
+            continue
+        if metadata.get("event") == "command_result":
+            command = str(metadata.get("command") or "")
+            if test_pattern.search(command):
+                append_result(
+                    command,
+                    metadata.get("exit_code"),
+                    parse_test_counts(str(row["content"] or "")),
+                )
+                if len(results) >= limit:
+                    return results
+        commands = metadata.get("commands") if isinstance(metadata, dict) else None
+        if not isinstance(commands, list):
+            continue
+        for item in reversed(commands):
+            if isinstance(item, dict):
+                command = item.get("command") or item.get("cmd") or ""
+                exit_code = item.get("exit_code", 0)
+            else:
+                command, exit_code = str(item or ""), 0
+            if test_pattern.search(str(command)):
+                append_result(command, exit_code, None)
+            if len(results) >= limit:
+                return results
+    return results
+
+
+def _test_runner_label(command: str) -> str:
+    lowered = str(command or "").casefold()
+    if "unittest" in lowered:
+        return "unittest"
+    if "pytest" in lowered:
+        return "pytest"
+    if "node --test" in lowered:
+        return "node --test"
+    if "vitest" in lowered:
+        return "vitest"
+    if re.search(r"\b(?:npm|pnpm|yarn)\s+(?:run\s+)?test\b", lowered):
+        return "npm test"
+    return ""
+
+
+def _acceptance_test_summary_lines(conn, agent_id: str) -> list[str]:
+    tests = _acceptance_test_results(conn, agent_id)
+    if not tests:
+        return ["- 未检测到可统计的自动化测试结果。"]
+    selected: dict[str, dict] = {}
+    order: list[str] = []
+    for test in tests:
+        runner = _test_runner_label(test["command"])
+        if not runner:
+            continue
+        total = int((test.get("tests") or {}).get("total") or 0)
+        current = selected.get(runner)
+        if current is None:
+            selected[runner] = test
+            order.append(runner)
+            continue
+        current_total = int((current.get("tests") or {}).get("total") or 0)
+        if total > current_total:
+            selected[runner] = test
+
+    lines = []
+    for runner in order[:3]:
+        test = selected[runner]
+        stats = test.get("tests") or {}
+        total = int(stats.get("total") or 0)
+        passed = int(stats.get("passed") or 0)
+        failed = int(stats.get("failed") or 0)
+        skipped = int(stats.get("skipped") or 0)
+        exit_code = int(test.get("exit_code") or 0)
+        if total:
+            if not failed and total > passed + skipped:
+                failed = total - passed - skipped
+            outcome = f"通过 {passed}/{total}"
+            if failed:
+                outcome += f"，失败 {failed}"
+            if skipped:
+                outcome += f"，跳过 {skipped}"
+        elif exit_code == 0:
+            outcome = "执行成功（未解析到测试统计）"
+        else:
+            outcome = f"执行失败（退出码 {exit_code}）"
+        lines.append(f"- {runner}：{outcome}")
+    return lines or ["- 未检测到可识别的自动化测试结果。"]
+
+
+_SYMBOL_PATTERNS = (
+    re.compile(r"^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\("),
+    re.compile(r"^\s*class\s+([A-Za-z_]\w*)\b"),
+    re.compile(r"^\s*(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\("),
+    re.compile(r"^\s*(?:export\s+)?class\s+([A-Za-z_$][\w$]*)\b"),
+    re.compile(
+        r"^\s*(?:export\s+)?const\s+([A-Za-z_$][\w$]*)\s*=\s*"
+        r"(?:async\s*)?(?:function\b|\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)"
+    ),
+)
+
+
+def _symbol_from_line(value: str) -> str:
+    text = str(value or "").strip()
+    for pattern in _SYMBOL_PATTERNS:
+        match = pattern.match(text)
+        if match:
+            return match.group(1)
+    return ""
+
+
+def _add_symbol(mapping: dict, path: str, name: str) -> None:
+    if not path or not name:
+        return
+    names = mapping.setdefault(path, [])
+    if name not in names:
+        names.append(name)
+
+
+def _diff_symbol_changes(agent: dict, diff_spec: str, entries: list[dict] | None = None) -> dict:
+    workspace = str(agent.get("worktree_path") or agent.get("repo_root") or "").strip()
+    symbols = {"added": {}, "removed": {}, "changed": {}}
+    if not workspace or not Path(workspace).is_dir():
+        return symbols
+    result = git_tree._run(
+        Path(workspace),
+        [
+            "diff", "--unified=0", "--no-ext-diff", "--no-textconv",
+            "--find-renames", diff_spec, "--",
+        ],
+        check=False,
+        timeout=60,
+    )
+    current = ""
+    if result.returncode == 0:
+        for raw in git_tree._text(result).splitlines():
+            if raw.startswith("diff --git "):
+                current = ""
+                continue
+            if raw.startswith("+++ "):
+                candidate = raw[4:].strip()
+                if candidate == "/dev/null":
+                    current = ""
+                else:
+                    current = candidate[2:] if candidate.startswith("b/") else candidate
+                continue
+            if raw.startswith("@@"):
+                context = raw.split("@@", 2)[-1].strip()
+                name = _symbol_from_line(context)
+                if current and name:
+                    _add_symbol(symbols["changed"], current, name)
+                continue
+            if not current or raw.startswith(("+++", "---")):
+                continue
+            if raw.startswith("+"):
+                name = _symbol_from_line(raw[1:])
+                if name:
+                    _add_symbol(symbols["added"], current, name)
+            elif raw.startswith("-"):
+                name = _symbol_from_line(raw[1:])
+                if name:
+                    _add_symbol(symbols["removed"], current, name)
+
+    for entry in entries or []:
+        if not entry.get("untracked"):
+            continue
+        path = str(entry.get("path") or "")
+        root = Path(workspace).resolve()
+        target = (root / path).resolve()
+        if root not in target.parents or not target.is_file() or target.stat().st_size > 256_000:
+            continue
+        try:
+            text = target.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        for line in text.splitlines():
+            name = _symbol_from_line(line)
+            if name:
+                _add_symbol(symbols["added"], path, name)
+
+    for kind in ("added", "removed"):
+        for path, names in symbols[kind].items():
+            changed = symbols["changed"].get(path, [])
+            for name in names:
+                if name in changed:
+                    changed.remove(name)
+    return {
+        kind: {
+            path: sorted(names)
+            for path, names in mapping.items() if names
+        }
+        for kind, mapping in symbols.items()
+    }
+
+
+def _feature_change_sections(changes: list[dict], symbols: dict) -> list[str]:
+    lines = []
+
+    def file_paths(codes: set[str]) -> list[str]:
+        return [item["path"] for item in changes if item["code"] in codes]
+
+    def add_section(title: str, codes: set[str], path_label: str,
+                    symbol_kind: str, symbol_label: str) -> None:
+        lines.extend(["", f"## {title}"])
+        paths = file_paths(codes)
+        if paths:
+            lines.append(f"- {path_label}（{len(paths)}）：" + "、".join(f"`{path}`" for path in paths))
+        for path, names in sorted(symbols.get(symbol_kind, {}).items()):
+            shown = names[:8]
+            suffix = " 等" if len(names) > len(shown) else ""
+            lines.append(
+                f"- `{path}`：{symbol_label} "
+                + "、".join(f"`{name}`" for name in shown) + suffix
+            )
+        if len(lines) == 1 or lines[-1].startswith("## "):
+            lines.append("- 无")
+
+    add_section("新增功能", {"A"}, "新增文件", "added", "新增")
+    add_section(
+        "修改功能",
+        {"M", "R", "C", "T"},
+        "修改文件",
+        "changed",
+        "调整",
+    )
+    add_section("删除功能", {"D"}, "删除文件", "removed", "删除")
+    return lines
+
+
+_CHANGE_SCOPE_RULES = (
+    ("需求看板", ("kanban.py", "kanban.js", "kanban-model")),
+    ("冲突合并", ("conflict_agent", "conflict-agent")),
+    ("主 Agent", ("main_agents", "main-agents")),
+    ("GitHub 同步", ("github_issues.py", "github_pr.py")),
+    ("流程引导", ("shell.js", "collaboration")),
+    ("交付清理", ("agent_delivery.py",)),
+)
+
+
+def _change_scope(path: str) -> str:
+    normalized = str(path or "").replace("\\", "/").casefold()
+    name = Path(normalized).name
+    if ("/tests/" in f"/{normalized}" or "/test_" in normalized
+            or name.startswith("test_") or ".test." in name):
+        return "测试"
+    for label, needles in _CHANGE_SCOPE_RULES:
+        if any(needle in normalized for needle in needles):
+            return label
+    return "其他"
+
+
+def _change_scope_groups(changes: list[dict]) -> dict[str, list[str]]:
+    groups: dict[str, list[str]] = {}
+    for item in changes:
+        display_path = str(item.get("path") or "").split(" -> ")[-1].strip()
+        if not display_path:
+            continue
+        groups.setdefault(_change_scope(display_path), []).append(display_path)
+    return groups
+
+
+def _join_scope_labels(labels: list[str]) -> str:
+    if len(labels) <= 1:
+        return labels[0] if labels else ""
+    if len(labels) == 2:
+        return f"{labels[0]}与{labels[1]}"
+    return "、".join(labels[:-1]) + "与" + labels[-1]
+
+
+def _scope_title_override(requirement_title: str, changes: list[dict]) -> str:
+    groups = _change_scope_groups(changes)
+    scopes = [
+        label
+        for label, _ in _CHANGE_SCOPE_RULES
+        if label in groups and label not in ("测试", "其他", "流程引导")
+    ]
+    if len(scopes) < 2:
+        return ""
+    if requirement_title and all(scope in requirement_title for scope in scopes):
+        return ""
+    return "更新" + _join_scope_labels(scopes[:3])
+
+
+def _commit_feature_phrases(changes: list[dict], symbols: dict) -> list[str]:
+    names = []
+    for kind in ("added", "changed", "removed"):
+        for path, path_names in (symbols.get(kind) or {}).items():
+            if _change_scope(path) == "测试":
+                continue
+            names.extend(str(name).casefold() for name in path_names)
+    joined = " ".join(names)
+    phrases = []
+    if "commit" in joined and ("accept" in joined or "pull" in joined):
+        phrases.append("Commit/PR")
+
+    groups = _change_scope_groups(changes)
+    if "需求看板" in groups:
+        if "status" in joined or "state" in joined:
+            phrases.append("需求看板状态")
+        if "trash" in joined:
+            phrases.append("回收站")
+    if "冲突合并" in groups:
+        phrases.append("冲突合并")
+    if "GitHub 同步" in groups:
+        phrases.append("GitHub 同步")
+    return phrases
+
+
+def _concise_change_summary_lines(
+    changes: list[dict], symbols: dict, requirement_title: str = "",
+    requirement_detail: str = "",
+) -> list[str]:
+    groups = _change_scope_groups(changes)
+    names = []
+    for kind in ("added", "changed", "removed"):
+        for path, path_names in (symbols.get(kind) or {}).items():
+            if _change_scope(path) == "测试":
+                continue
+            names.extend(str(name).casefold() for name in path_names)
+    joined = " ".join(names)
+    detail = str(requirement_detail or "")
+    actions: list[str] = []
+
+    if "commit" in joined and ("accept" in joined or "pull" in joined):
+        if "delivery" in joined or "integrat" in joined:
+            actions.append(
+                "主 Agent 移除交付与集成，改为 Commit/PR 流程，并按真实差异生成提交和 PR 说明。"
+            )
+        else:
+            actions.append("主 Agent 改为 Commit/PR 流程，并按真实差异生成提交和 PR 说明。")
+
+    if "需求看板" in groups:
+        parts = []
+        if "工作台" in detail and any(word in detail for word in ("去掉", "移除", "删除")):
+            parts.append("移除工作台入口")
+        if "trash" in joined:
+            parts.append("完善回收站、恢复与清空操作")
+        if "status" in joined or "state" in joined:
+            parts.append("同步需求状态")
+        if parts:
+            actions.append("需求看板" + "，".join(parts) + "。")
+
+    if "冲突合并" in groups:
+        if any(word in joined for word in ("batch", "remote", "merge", "accept")):
+            actions.append("冲突合并支持接收 PR，人工确认后合并，并自动完成需求。")
+        else:
+            actions.append("更新冲突处理与合并流程。")
+
+    if "GitHub 同步" in groups:
+        if any(word in joined for word in ("close", "reopen", "issue_state")):
+            actions.append("同步 GitHub Issue 的关闭、重开与状态变更。")
+        else:
+            actions.append("更新 GitHub Issue 同步逻辑。")
+
+    if not actions:
+        labels = [label for label in groups if label != "测试"]
+        title = str(requirement_title or "").rstrip("。；;，,")
+        if title:
+            actions.append(f"完成「{title}」。")
+        elif labels:
+            actions.append(f"更新{_join_scope_labels(labels[:3])}相关功能。")
+        elif "测试" in groups:
+            actions.append("补充或调整自动化测试。")
+        else:
+            actions.append("更新本次功能。")
+    return [f"- {action}" for action in actions]
+
+
+def _acceptance_worktree_state(agent: dict) -> tuple[list[dict], list[dict]]:
+    workspace = str(agent.get("worktree_path") or "").strip()
+    if not workspace or not Path(workspace).is_dir():
+        raise HTTPException(409, "绑定工作树不存在，无法读取本次改动。")
+    try:
+        entries = git_tree._status_entries(Path(workspace))
+    except git_tree.GitError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    changes = []
+    for entry in entries:
+        path = entry["path"]
+        if entry.get("old_path"):
+            path = f"{entry['old_path']} -> {path}"
+        changes.append({"code": entry["code"], "path": path})
+    return entries, changes
+
+
+def _acceptance_workspace(agent: dict) -> tuple[Path, dict]:
+    root = Path(str(agent.get("repo_root") or "")).resolve()
+    workspace = Path(str(agent.get("worktree_path") or "")).resolve()
+    if not root.is_dir() or not workspace.is_dir():
+        raise HTTPException(409, "绑定工作树不存在，无法提交或创建 PR。")
+    try:
+        path, tree = git_tree._worktree_at(root, str(workspace))
+    except git_tree.GitError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    branch = str(tree.get("branch") or "")
+    expected = str(agent.get("branch") or "")
+    if tree.get("locked"):
+        raise HTTPException(409, "当前工作树已锁定，请先解锁。")
+    if branch in ("main", "master"):
+        raise HTTPException(409, "不能在 main 或 master 分支提交需求改动。")
+    if branch != expected:
+        raise HTTPException(
+            409,
+            f"当前工作树分支 {branch or 'detached HEAD'} 与需求分支 {expected or '未设置'} 不一致。",
+        )
+    blocker = git_tree._operation_blocker(path)
+    if blocker:
+        raise HTTPException(409, f"工作树存在未完成的 {blocker} 操作，请先处理。")
+    return path, tree
+
+
+def _commit_draft(conn, agent: dict, requirement: dict) -> dict:
+    requirement = dict(requirement or {})
+    entries, changes = _acceptance_worktree_state(agent)
+    if not entries:
+        raise HTTPException(409, "当前工作树没有可提交的改动。")
+    if any(entry.get("conflict") for entry in entries):
+        raise HTTPException(409, "当前工作树仍有未解决冲突，请先处理冲突。")
+    symbols = _diff_symbol_changes(agent, "HEAD", entries)
+    paths = [item["path"] for item in changes]
+    lowered = [path.casefold() for path in paths]
+    if lowered and all(
+            "/tests/" in f"/{path}" or Path(path).name.startswith("test_")
+            for path in lowered):
+        prefix = "test"
+    elif lowered and all(path.endswith((".md", ".txt", ".rst")) for path in lowered):
+        prefix = "docs"
+    elif lowered and all(path.endswith((".css", ".scss", ".less")) for path in lowered):
+        prefix = "style"
+    elif changes and all(item["code"] == "D" for item in changes):
+        prefix = "refactor"
+    else:
+        prefix = "feat"
+    summary = str(requirement.get("title") or agent.get("requirement_title") or "").strip()
+    phrases = _commit_feature_phrases(changes, symbols)
+    if len(phrases) >= 2 and prefix in ("feat", "refactor"):
+        verb = "完善" if prefix == "feat" else "调整"
+        summary = f"{verb} {_join_scope_labels(phrases[:4])}"
+    else:
+        override = _scope_title_override(summary, changes)
+        if override:
+            summary = override
+    if not summary:
+        candidates = [
+            name
+            for kind in ("added", "changed", "removed")
+            for names in symbols.get(kind, {}).values()
+            for name in names
+        ]
+        summary = f"更新 {candidates[0]}" if candidates else f"更新 {Path(paths[0]).name}"
+    title = summary if re.match(r"^[a-z]+(?:\([^)]+\))?:\s", summary, re.I) else f"{prefix}: {summary}"
+    lines = ["## 本次改动"]
+    lines.extend(_concise_change_summary_lines(
+        changes,
+        symbols,
+        requirement_title=summary,
+        requirement_detail=str(requirement.get("detail") or ""),
+    ))
+    lines.extend(["", "## 测试结果"])
+    lines.extend(_acceptance_test_summary_lines(conn, str(agent.get("id") or "")))
+    body = "\n".join(lines).strip()
+    if len(body) > 12000:
+        body = body[:12000].rsplit("\n", 1)[0] + "\n\n> 本次说明较长，已省略超出部分。"
+    main_worktree = (
+        Path(str(agent.get("repo_root") or "")).resolve()
+        == Path(str(agent.get("worktree_path") or "")).resolve()
+    )
+    return {
+        "title": title[:200],
+        "body": body,
+        "changes": changes,
+        "main_worktree": main_worktree,
+    }
+
+
+def _acceptance_pr_draft(conn, agent: dict, requirement: dict) -> dict:
+    requirement = dict(requirement or {})
+    base = str(requirement.get("pr_base") or "main").strip() or "main"
+    try:
+        base_ref = git_tree._normalize_ref(base, "目标分支")
+    except git_tree.GitError:
+        base_ref = "main"
+    requirement_title = str(
+        requirement.get("title") or agent.get("requirement_title") or ""
+    ).strip()
+    changes = _acceptance_diff_changes(agent, base_ref)
+    commits = _acceptance_commits(agent, base_ref)
+    symbols = _diff_symbol_changes(agent, f"{base_ref}...HEAD")
+    title = commits[-1] if commits else ""
+    if not title and changes:
+        title = _scope_title_override(requirement_title, changes)
+        if not title:
+            areas = []
+            for change in changes:
+                area = Path(change["path"]).parts[0] if change["path"] else ""
+                if area and area not in areas and area not in (".", ".."):
+                    areas.append(area)
+            scope = "、".join(areas[:3])
+            title = f"{requirement_title}：更新 {scope}（{len(changes)} 个文件）" if scope else requirement_title
+    if not title:
+        title = requirement_title
+
+    lines = []
+    issue_number = requirement.get("github_number")
+    if issue_number:
+        lines.append(f"Closes #{issue_number}")
+    else:
+        lines.append(f"看板需求：`{requirement.get('id') or agent.get('requirement_id') or ''}`")
+    lines.extend(["", "## 实现结果"])
+    if commits:
+        lines.append(f"- 相对 `{base_ref}` 共 {len(commits)} 次提交，涉及 {len(changes)} 个文件。")
+        lines.extend(f"- {subject}" for subject in commits)
+    elif changes:
+        lines.append(f"- 相对 `{base_ref}` 更新了 {len(changes)} 个文件。")
+    else:
+        lines.append(f"- 当前分支相对 `{base_ref}` 没有已提交代码差异。")
+    lines.extend(_feature_change_sections(changes, symbols))
+    lines.extend(["", "## 测试结果"])
+    lines.extend(_acceptance_test_summary_lines(conn, str(agent.get("id") or "")))
+
+    body = "\n".join(lines).strip()
+    if len(body) > 65000:
+        body = body[:65000].rsplit("\n", 1)[0] + "\n\n> 变更内容较长，已省略超出部分。"
+    return {"title": title[:256], "body": body}
 
 
 def _messages(conn, agent_id: str) -> list[dict]:
@@ -3348,10 +4045,6 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
         try:
             if executor_kind == "api":
                 raise ValueError("模型 API 不能作为主 Agent 执行器，请改选 CLI 执行器。")
-            before = None
-            if turn["metadata"].get("integration") and agent["execution_mode"] == "code":
-                import agent_delivery
-                before = agent_delivery.conflict_snapshot(worktree_path)
             if executor_kind == "api":
                 with connect() as api_conn:
                     connection, api_key = _resolve_api_executor(api_conn, agent)
@@ -3449,10 +4142,6 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                 raise codex_main_agent.MainAgentCancelled("主 Agent 执行已取消。")
             metadata["elapsed_ms"] = int((time.monotonic() - started) * 1000)
             with connect() as conn:
-                if before is not None:
-                    report = agent_delivery.integration_report(conn, message_id, worktree_path, before)
-                    conn.execute("UPDATE wb_main_agent_message SET metadata=? WHERE id=?",
-                                 (json.dumps({**turn["metadata"], "report": report}, ensure_ascii=False), message_id))
                 if not assistant_persisted:
                     _insert_message(
                         conn, agent_id, "assistant", content, metadata,
@@ -3539,8 +4228,6 @@ def _validate_selection(conn, payload: ExecutorChoice) -> tuple[str, str, str, s
 
 
 def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
-    import agent_delivery
-    agent_delivery.register(router, connect)
     with connect() as conn:
         init_tables(conn)
         interrupted = conn.execute(
@@ -3863,6 +4550,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
             items = []
             for row in rows:
                 item = _public_agent(row)
+                _attach_requirement_state(conn, item)
                 item["effective_model"] = _agent_effective_model(catalog, item)
                 last = conn.execute(
                     """
@@ -3879,6 +4567,84 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
     def sync_main_agents():
         return sync_claimed_requirements(connect)
 
+    def _commit_context(conn, agent_id: str):
+        row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "主 Agent 会话不存在")
+        agent = dict(row)
+        try:
+            context = json.loads(agent.get("context_json") or "{}")
+        except (TypeError, json.JSONDecodeError):
+            context = {}
+        if agent["status"] in ("queued", "running"):
+            raise HTTPException(409, "主 Agent 正在执行，完成后再 Commit。")
+        if context.get("released_at") or agent.get("archived_at"):
+            raise HTTPException(409, "请先确认当前工作树未被释放且会话未归档。")
+        requirement = conn.execute(
+            "SELECT * FROM requirement WHERE id=?", (agent["requirement_id"],),
+        ).fetchone()
+        if not requirement:
+            raise HTTPException(404, "对应需求不存在")
+        if requirement["status"] in ("ready", "done"):
+            raise HTTPException(409, "需求已进入待合并或已完成，不能再追加 Commit。")
+        _acceptance_workspace(agent)
+        return agent, requirement
+
+    @router.get("/main-agents/{agent_id}/commit-preview")
+    def commit_preview(agent_id: str):
+        with connect() as conn:
+            agent, requirement = _commit_context(conn, agent_id)
+            return _commit_draft(conn, agent, requirement)
+
+    @router.post("/main-agents/{agent_id}/commit")
+    def commit_main_agent(agent_id: str, payload: CommitAcceptanceRequest):
+        with connect() as conn:
+            agent, requirement = _commit_context(conn, agent_id)
+            main_worktree = (
+                Path(str(agent.get("repo_root") or "")).resolve()
+                == Path(str(agent.get("worktree_path") or "")).resolve()
+            )
+            if main_worktree and not payload.confirm_main_worktree:
+                raise HTTPException(
+                    409,
+                    "当前为仓库主工作树，需要显式确认提交其中全部未提交改动。",
+                )
+            title = payload.title.strip()
+            message = title
+            if payload.body.strip():
+                message += "\n\n" + payload.body.strip()
+            try:
+                with git_tree._repo_lock(git_tree._repo_key(agent["repo_root"])):
+                    result = git_tree.commit_changes(
+                        repo=agent["repo_root"],
+                        path=agent["worktree_path"],
+                        message=message,
+                        all=True,
+                    )
+            except git_tree.GitError as exc:
+                raise HTTPException(409, str(exc)) from exc
+            timestamp = now()
+            conn.execute(
+                """UPDATE wb_main_agent
+                   SET local_accepted_at=CASE WHEN local_accepted_at='' THEN ? ELSE local_accepted_at END,
+                       updated=? WHERE id=?""",
+                (timestamp, timestamp, agent_id),
+            )
+            _insert_message(
+                conn, agent_id, "system", f"Commit {result['short']} 已完成",
+                {"event": "committed", "commit": result},
+            )
+            conn.commit()
+            fresh_agent = conn.execute(
+                "SELECT * FROM wb_main_agent WHERE id=?", (agent_id,),
+            ).fetchone()
+            return {
+                "committed": True,
+                "commit": result,
+                "agent": _public_agent(fresh_agent),
+                "requirement": kanban._row(requirement),
+            }
+
     @router.get("/main-agents/{agent_id}/acceptance-preview")
     def acceptance_preview(agent_id: str):
         with connect() as conn:
@@ -3890,11 +4656,16 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
             if not req_row:
                 raise HTTPException(404, "对应需求不存在")
             req = dict(req_row)
+            entries, _ = _acceptance_worktree_state(agent)
+            if entries:
+                raise HTTPException(409, "当前工作树还有未提交改动，请先点击 Commit。")
+            _acceptance_workspace(agent)
             matched = None
             try:
                 matched = github_pr.find_branch_pull(conn, agent["repo_root"], agent["branch"], req.get("pr_base") or "main")
             except Exception:
                 matched = None
+            draft = _acceptance_pr_draft(conn, agent, req)
             common = {
                 "issue_number": req.get("github_number"),
                 "issue_url": req.get("github_url") or "",
@@ -3904,90 +4675,142 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
                 return {
                     "matched": True, "source": "github_pr",
                     "pr_number": matched.get("number"), "pr_url": matched.get("html_url") or "",
-                    "pr_title": matched.get("title") or "", "pr_body": matched.get("body") or "",
+                    "pr_title": draft["title"], "pr_body": draft["body"],
                     "pr_base": (matched.get("base") or {}).get("ref") or "",
                     "pr_head": (matched.get("head") or {}).get("ref") or "",
                     "pr_state": matched.get("state") or "", **common,
                 }
-            issue_prefix = ""
-            if req.get("github_number"):
-                issue_prefix = f"Closes #{req['github_number']}\nIssue: {req.get('github_url') or ''}\n\n"
             return {
                 "matched": False, "source": "issue",
                 "pr_number": None, "pr_url": req.get("pr_url") or "",
-                "pr_title": req.get("pr_title") or req.get("title") or "",
-                "pr_body": req.get("pr_body") or (issue_prefix + (req.get("detail") or "")),
+                "pr_title": draft["title"],
+                "pr_body": draft["body"],
                 "pr_base": req.get("pr_base") or "main",
                 "pr_head": req.get("pr_head") or agent.get("branch") or "",
                 "pr_state": req.get("pr_state") or "open", **common,
             }
 
+    def _acceptance_pr_values(conn, agent, requirement, payload):
+        values = payload.model_dump(exclude={"create_pr"})
+        if payload.pr_number is None and payload.create_pr:
+            repo = str(agent.get("repo_root") or "").strip()
+            head = payload.pr_head or agent.get("branch") or ""
+            req_data = dict(requirement)
+            req_title = req_data.get("title") or agent.get("requirement_title") or ""
+            entries, _ = _acceptance_worktree_state(agent)
+            if entries:
+                raise HTTPException(409, "当前工作树还有未提交改动，请先点击 Commit。")
+            _acceptance_workspace(agent)
+            if repo and head:
+                try:
+                    found = github_pr.find_branch_pull(conn, repo, head, payload.pr_base or "main")
+                    draft = _acceptance_pr_draft(conn, agent, req_data)
+                    title = payload.pr_title.strip() or draft["title"] or req_title
+                    description = payload.pr_body.strip() or draft["body"]
+                    if found:
+                        updated = github_pr.update_pull(
+                            conn,
+                            int(found["number"]),
+                            github_pr.PullUpdate(
+                                repo=repo,
+                                title=title,
+                                body=description,
+                            ),
+                        )
+                        pull = (updated or {}).get("pull") or updated or found
+                        values.update(
+                            pr_number=pull.get("number") or found.get("number"),
+                            pr_url=pull.get("html_url") or found.get("html_url") or "",
+                            pr_title=pull.get("title") or title,
+                            pr_body=pull.get("body") or description,
+                            pr_base=(pull.get("base") or found.get("base") or {}).get("ref") or payload.pr_base or "main",
+                            pr_head=(pull.get("head") or found.get("head") or {}).get("ref") or head,
+                            pr_state=pull.get("state") or found.get("state") or "open",
+                        )
+                    else:
+                        created = github_pr.create_pull(conn, github_pr.PullCreate(
+                            repo=repo, head=head, base=payload.pr_base or "main",
+                            title=title, body=description,
+                            push=True, draft=False,
+                        ))
+                        pull = (created or {}).get("pull") or created or {}
+                        values.update(
+                            pr_number=pull.get("number"), pr_url=pull.get("html_url") or "",
+                            pr_title=pull.get("title") or "", pr_body=pull.get("body") or "",
+                            pr_base=(pull.get("base") or {}).get("ref") or payload.pr_base or "main",
+                            pr_head=(pull.get("head") or {}).get("ref") or head,
+                            pr_state=pull.get("state") or "open",
+                        )
+                except github_pr.GitHubError as exc:
+                    raise HTTPException(
+                        409 if exc.status_code < 500 else 422,
+                        f"无法创建或查找 GitHub PR：{exc}",
+                    ) from exc
+        if values["pr_number"] is None and not values["pr_url"].strip():
+            raise HTTPException(422, "请填写已有 PR 信息，或开启自动创建 PR。")
+        return values
+
+    def _mark_pr_pending(conn, agent_id, agent, requirement, payload):
+        values = _acceptance_pr_values(conn, agent, requirement, payload)
+        req = kanban.update_requirement_pr(
+            conn, agent["requirement_id"], status="ready", **values,
+        )
+        if req is None:
+            raise HTTPException(404, "对应需求不存在")
+        _insert_message(
+            conn, agent_id, "system", "PR 已提交，需求进入待合并",
+            {"event": "accepted", "pr_number": values["pr_number"],
+             "pr_url": values["pr_url"], "pr_title": values["pr_title"]},
+        )
+        conn.commit()
+        fresh_agent = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
+        return {"accepted": True, "agent": _public_agent(fresh_agent), "requirement": req}
+
+    def _acceptance_context(conn, agent_id, payload):
+        row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "主 Agent 会话不存在")
+        agent = dict(row)
+        if agent["status"] in ("queued", "running"):
+            raise HTTPException(409, "主 Agent 正在执行，完成后再验收。")
+        if (json.loads(agent["context_json"]).get("released_at") or agent["archived_at"]
+                or payload.pr_head and payload.pr_head != agent["branch"]):
+            raise HTTPException(409, "请先确认当前会话与需求分支。")
+        requirement = conn.execute(
+            "SELECT * FROM requirement WHERE id=?", (agent["requirement_id"],),
+        ).fetchone()
+        if not requirement or requirement["status"] == "done":
+            raise HTTPException(409, "需求不存在或已完成，不能再次验收。")
+        return agent, requirement
+
     @router.post("/main-agents/{agent_id}/accept")
     def accept_main_agent(agent_id: str, payload: AcceptanceRequest):
         with connect() as conn:
-            row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
-            if not row:
-                raise HTTPException(404, "主 Agent 会话不存在")
-            agent = dict(row)
-            if agent["status"] in ("queued", "running"):
-                raise HTTPException(409, "主 Agent 正在执行，完成后再验收。")
-            if (json.loads(agent["context_json"]).get("released_at") or agent["archived_at"]
-                    or payload.pr_head and payload.pr_head != agent["branch"]):
-                raise HTTPException(409, "请先确认当前会话与需求分支。")
-            requirement = conn.execute("SELECT * FROM requirement WHERE id=?", (agent["requirement_id"],)).fetchone()
-            if not requirement or requirement["status"] == "done":
-                raise HTTPException(409, "需求不存在或已完成，不能再次验收。")
-            values = payload.model_dump(exclude={"create_pr"})
-            if payload.pr_number is None and payload.create_pr:
-                repo = str(agent.get("repo_root") or "").strip()
-                head = payload.pr_head or agent.get("branch") or ""
-                req_data = dict(requirement)
-                req_title = req_data.get("title") or agent.get("requirement_title") or ""
-                if repo and head:
-                    try:
-                        found = github_pr.find_branch_pull(conn, repo, head, payload.pr_base or "main")
-                        if found:
-                            values.update(pr_number=found.get("number"), pr_url=found.get("html_url") or "",
-                                          pr_title=found.get("title") or "", pr_body=found.get("body") or "",
-                                          pr_base=(found.get("base") or {}).get("ref") or "",
-                                          pr_head=(found.get("head") or {}).get("ref") or head,
-                                          pr_state=found.get("state") or "open")
-                        else:
-                            from conflict_agent import _check_workspace
-                            _check_workspace(agent)
-                            description = payload.pr_body.strip() or req_data["detail"] or req_title
-                            number = req_data.get("github_number")
-                            if number and not re.search(rf"#{number}\b", description):
-                                description = f"Closes #{number}\n\n{description}"
-                            if not number and agent["requirement_id"] not in description:
-                                description = f"看板需求 {agent['requirement_id']} · {req_title}\n\n{description}"
-                            created = github_pr.create_pull(conn, github_pr.PullCreate(
-                                repo=repo, head=head, base=payload.pr_base or "main",
-                                title=payload.pr_title or req_title, body=description,
-                                push=True, draft=False))
-                            pull = (created or {}).get("pull") or created or {}
-                            values.update(pr_number=pull.get("number"), pr_url=pull.get("html_url") or "",
-                                          pr_title=pull.get("title") or "", pr_body=pull.get("body") or "",
-                                          pr_base=(pull.get("base") or {}).get("ref") or payload.pr_base or "main",
-                                          pr_head=(pull.get("head") or {}).get("ref") or head,
-                                          pr_state=pull.get("state") or "open")
-                    except github_pr.GitHubError as exc:
-                        raise HTTPException(409 if exc.status_code < 500 else 422,
-                                            f"无法创建或查找 GitHub PR：{exc}") from exc
-            payload_values = values
-            req = kanban.update_requirement_pr(
-                conn, agent["requirement_id"], status="ready", **payload_values,
+            agent, requirement = _acceptance_context(conn, agent_id, payload)
+            timestamp = now()
+            conn.execute(
+                """UPDATE wb_main_agent
+                   SET local_accepted_at=CASE WHEN local_accepted_at='' THEN ? ELSE local_accepted_at END,
+                       updated=? WHERE id=?""",
+                (timestamp, timestamp, agent_id),
             )
-            if req is None:
-                raise HTTPException(404, "对应需求不存在")
+            has_pr = bool(
+                payload.create_pr or payload.pr_number is not None or payload.pr_url.strip()
+            )
+            if has_pr:
+                return _mark_pr_pending(conn, agent_id, agent, requirement, payload)
             _insert_message(
-                conn, agent_id, "system", "验收通过",
-                {"event": "accepted", "pr_number": values["pr_number"],
-                 "pr_url": values["pr_url"], "pr_title": values["pr_title"]},
+                conn, agent_id, "system", "本地验收通过",
+                {"event": "local_accepted", "requirement_status": "doing"},
             )
             conn.commit()
             fresh_agent = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
-            return {"accepted": True, "agent": _public_agent(fresh_agent), "requirement": req}
+            return {
+                "accepted": True,
+                "local_accepted": True,
+                "agent": _public_agent(fresh_agent),
+                "requirement": kanban._row(requirement),
+            }
 
     @router.delete("/main-agents/{agent_id}")
     def delete_main_agent_session(agent_id: str, reset_requirement: bool = False):
@@ -4213,6 +5036,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
                 raise HTTPException(404, "主 Agent 会话不存在")
             agent = _public_agent_with_model(conn, row)
             requirement = conn.execute("SELECT status FROM requirement WHERE id=?", (agent["requirement_id"],)).fetchone()
+            agent["requirement_status"] = str(requirement["status"] or "") if requirement else ""
             agent["can_cleanup"] = bool(requirement and requirement[0] == "done" and agent["workspace_exists"])
             agent["messages"] = _messages(conn, agent_id)
             agent["events"] = _agent_events(conn, agent_id, limit=120)
@@ -4368,7 +5192,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
                     agent_id,
                     "user",
                     payload.content.strip(),
-                    json.dumps({"integration": True}) if payload.integration else "{}",
+                    "{}",
                     timestamp,
                 ),
             )

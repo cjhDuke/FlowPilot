@@ -187,7 +187,9 @@ def init(conn):
             pr_updated_at TEXT NOT NULL DEFAULT '',
             position REAL NOT NULL DEFAULT 0,
             created TEXT NOT NULL,
-            updated TEXT NOT NULL
+            updated TEXT NOT NULL,
+            deleted_at TEXT NOT NULL DEFAULT '',
+            trash_cleared_at TEXT NOT NULL DEFAULT ''
         )"""
     )
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(requirement)")}
@@ -195,6 +197,7 @@ def init(conn):
         "project_repo", "repo", "branch", "worktree", "source",
         "github_repo", "github_number", "github_url", "github_updated_at",
         "pr_number", "pr_url", "pr_title", "pr_body", "pr_base", "pr_head", "pr_state", "pr_updated_at",
+        "deleted_at", "trash_cleared_at",
     ):
         if name not in columns:
             if name == "github_number":
@@ -314,7 +317,9 @@ def _rebuild_requirement_status_check(conn):
             pr_updated_at TEXT NOT NULL DEFAULT '',
             position REAL NOT NULL DEFAULT 0,
             created TEXT NOT NULL,
-            updated TEXT NOT NULL
+            updated TEXT NOT NULL,
+            deleted_at TEXT NOT NULL DEFAULT '',
+            trash_cleared_at TEXT NOT NULL DEFAULT ''
         )"""
     )
     new_columns = [item["name"] for item in conn.execute("PRAGMA table_info(requirement)")]
@@ -378,13 +383,16 @@ def _row(row):
 
 
 def _next_position(conn, status):
-    value = conn.execute("SELECT COALESCE(MAX(position),0) FROM requirement WHERE status=?", (status,)).fetchone()[0]
+    value = conn.execute(
+        "SELECT COALESCE(MAX(position),0) FROM requirement WHERE status=? AND deleted_at=''",
+        (status,),
+    ).fetchone()[0]
     return float(value) + 1000
 
 
 def _renumber(conn, status):
     rows = conn.execute(
-        "SELECT id FROM requirement WHERE status=? ORDER BY position,created,id", (status,)
+        "SELECT id FROM requirement WHERE status=? AND deleted_at='' ORDER BY position,created,id", (status,)
     ).fetchall()
     for index, row in enumerate(rows, 1):
         conn.execute("UPDATE requirement SET position=? WHERE id=?", (index * 1000.0, row["id"]))
@@ -534,7 +542,9 @@ def list_projects(conn):
 
 
 def require_claimable(conn, item_id):
-    row = conn.execute("SELECT * FROM requirement WHERE id=?", (item_id,)).fetchone()
+    row = conn.execute(
+        "SELECT * FROM requirement WHERE id=? AND deleted_at=''", (item_id,),
+    ).fetchone()
     if row is None:
         raise HTTPException(404, "需求不存在")
     if row["status"] != "backlog":
@@ -554,7 +564,7 @@ def pending_dependencies(conn, card):
     placeholders = ",".join("?" for _ in dependencies)
     rows = conn.execute(
         f"""SELECT plan_key,status FROM requirement
-            WHERE plan_group=? AND plan_key IN ({placeholders})""",
+            WHERE plan_group=? AND plan_key IN ({placeholders}) AND deleted_at=''""",
         (group, *dependencies),
     ).fetchall()
     done = {row["plan_key"] for row in rows if row["status"] == "done"}
@@ -769,13 +779,14 @@ def plan_keys_for_board(conn, body):
     if repo:
         rows = conn.execute(
             """SELECT plan_key FROM requirement
-               WHERE project_repo=? AND source=? AND status<>'done' AND plan_key<>''""",
+               WHERE project_repo=? AND source=? AND status<>'done' AND plan_key<>''
+                 AND deleted_at=''""",
             (repo, source),
         ).fetchall()
     else:
         rows = conn.execute(
             """SELECT plan_key FROM requirement
-               WHERE source=? AND status<>'done' AND plan_key<>''""",
+               WHERE source=? AND status<>'done' AND plan_key<>'' AND deleted_at=''""",
             (source,),
         ).fetchall()
     return sorted({
@@ -1062,6 +1073,9 @@ def save_github_cards(conn, repo, cards):
             renumber.add(card["status"])
             imported += 1
             continue
+        if existing["deleted_at"]:
+            unchanged += 1
+            continue
         current = _row(existing)
         effective_status = card["status"]
         if (current["status"] == "ready" and effective_status == "doing"
@@ -1132,6 +1146,37 @@ def sync_github_board(connect, repo="", *, require_github=True):
 def register(app, connect):
     router = APIRouter(prefix="/api/kanban")
 
+    def trash_scope(conn, repo):
+        project = repo.strip()
+        source = board_source(conn, repo)
+        if source == "github":
+            target_repo = project or get_board_settings(conn)["repo"]
+            github_repo = board_github_repo(conn, repo)
+            if not github_repo and target_repo:
+                try:
+                    github_repo = github_issues.repo_info(
+                        target_repo,
+                        board_github_remote(conn, target_repo),
+                    )["full_name"]
+                except (github_pr.GitHubError, git_tree.GitError):
+                    github_repo = ""
+            if not github_repo:
+                return "", []
+            return (
+                "project_repo=? AND source='github' AND github_repo=? "
+                "AND deleted_at<>'' AND trash_cleared_at=''",
+                [target_repo, github_repo],
+            )
+        if project:
+            return (
+                "project_repo=? AND source=? AND deleted_at<>'' AND trash_cleared_at=''",
+                [project, source],
+            )
+        return (
+            "source=? AND deleted_at<>'' AND trash_cleared_at=''",
+            [source],
+        )
+
     @router.get("")
     def list_cards(repo: str = Query("", max_length=4096)):
         with connect() as conn:
@@ -1154,12 +1199,14 @@ def register(app, connect):
                     rows = conn.execute(
                         """SELECT * FROM requirement
                            WHERE project_repo=? AND source='github' AND github_repo=?
+                             AND deleted_at=''
                            ORDER BY position,created,id""",
                         (repo.strip(), github_repo),
                     ).fetchall()
                 else:
                     rows = conn.execute(
                         """SELECT * FROM requirement WHERE project_repo=? AND source=?
+                           AND deleted_at=''
                            ORDER BY position,created,id""",
                         (repo.strip(), source),
                     ).fetchall()
@@ -1167,12 +1214,13 @@ def register(app, connect):
                 rows = conn.execute(
                     """SELECT * FROM requirement
                        WHERE project_repo=? AND source='github' AND github_repo=?
+                         AND deleted_at=''
                        ORDER BY position,created,id""",
                     (get_board_settings(conn)["repo"], github_repo),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM requirement WHERE source=? ORDER BY position,created,id",
+                    "SELECT * FROM requirement WHERE source=? AND deleted_at='' ORDER BY position,created,id",
                     (source,),
                 ).fetchall()
             return [_row(row) for row in rows]
@@ -1181,10 +1229,38 @@ def register(app, connect):
     def create_card(body: CardCreate):
         return create_card_record(connect, body)
 
+    @router.get("/trash")
+    def list_trash(repo: str = Query("", max_length=4096)):
+        with connect() as conn:
+            clause, params = trash_scope(conn, repo)
+            if not clause:
+                return []
+            rows = conn.execute(
+                f"""SELECT * FROM requirement WHERE {clause}
+                    ORDER BY deleted_at DESC,updated DESC""",
+                params,
+            ).fetchall()
+            return [_row(row) for row in rows]
+
+    @router.delete("/trash")
+    def clear_trash(repo: str = Query("", max_length=4096)):
+        with connect() as conn:
+            clause, params = trash_scope(conn, repo)
+            if not clause:
+                return {"cleared": 0}
+            updated = conn.execute(
+                f"""UPDATE requirement SET trash_cleared_at=?,updated=?
+                    WHERE {clause}""",
+                (_now(), _now(), *params),
+            )
+            return {"cleared": updated.rowcount}
+
     @router.patch("/{item_id}")
     def update_card(item_id: str, body: CardPatch):
         with connect() as conn:
-            row = conn.execute("SELECT * FROM requirement WHERE id=?", (item_id,)).fetchone()
+            row = conn.execute(
+                "SELECT * FROM requirement WHERE id=? AND deleted_at=''", (item_id,),
+            ).fetchone()
             if row is None:
                 raise HTTPException(404, "需求不存在")
             current = _row(row)
@@ -1257,7 +1333,7 @@ def register(app, connect):
     def delete_card(item_id: str):
         with connect() as conn:
             row = conn.execute(
-                "SELECT * FROM requirement WHERE id=?", (item_id,)
+                "SELECT * FROM requirement WHERE id=? AND deleted_at=''", (item_id,)
             ).fetchone()
             if row is None:
                 raise HTTPException(404, "需求不存在")
@@ -1267,13 +1343,44 @@ def register(app, connect):
                 repo = card["project_repo"].strip() or get_board_settings(conn)["repo"]
                 remote = board_github_remote(conn, repo)
                 try:
-                    github_issues.delete_issue(conn, repo, card, remote=remote)
+                    github_issues.close_issue(conn, repo, card, remote=remote)
                 except (github_pr.GitHubError, git_tree.GitError) as error:
                     _raise_github(error)
         with connect() as conn:
-            conn.execute("DELETE FROM requirement WHERE id=?", (item_id,))
+            conn.execute(
+                "UPDATE requirement SET deleted_at=?,trash_cleared_at='',updated=? WHERE id=?",
+                (_now(), _now(), item_id),
+            )
             _renumber(conn, card["status"])
         return Response(status_code=204)
+
+    @router.post("/{item_id}/restore")
+    def restore_card(item_id: str):
+        with connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM requirement WHERE id=? AND deleted_at<>'' AND trash_cleared_at=''",
+                (item_id,),
+            ).fetchone()
+            if row is None:
+                raise HTTPException(404, "回收站中没有这条需求")
+            card = _row(row)
+        if card["source"] == "github" and card["status"] != "done":
+            with connect() as conn:
+                repo = card["project_repo"].strip() or get_board_settings(conn)["repo"]
+                remote = board_github_remote(conn, repo)
+                try:
+                    github_issues.reopen_issue(conn, repo, card, remote=remote)
+                except (github_pr.GitHubError, git_tree.GitError) as error:
+                    _raise_github(error)
+        with connect() as conn:
+            conn.execute(
+                "UPDATE requirement SET deleted_at='',trash_cleared_at='',updated=? WHERE id=?",
+                (_now(), item_id),
+            )
+            _renumber(conn, card["status"])
+            return _row(conn.execute(
+                "SELECT * FROM requirement WHERE id=?", (item_id,),
+            ).fetchone())
 
     @router.post("/github/sync")
     def sync_github_issues(body: SyncRequest | None = None):
