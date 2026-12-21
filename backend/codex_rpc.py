@@ -202,12 +202,14 @@ def offline_session(binary, port, *, timeout=20):
                     proc.wait()
 
 
-def check_main_agent_thread(result, *, mode, cwd):
+def check_main_agent_thread(result, *, mode, cwd, allow_ephemeral=False):
     """Validate the workspace and sandbox of a persistent main-agent thread."""
-    if mode not in ("readonly", "code"):
+    if mode not in ("readonly", "code", "full"):
         raise ProtocolError("主 Agent 权限模式无效")
     thread = result.get("thread") if isinstance(result, dict) else None
-    if not isinstance(thread, dict) or not thread.get("id") or thread.get("ephemeral") is True:
+    if not isinstance(thread, dict) or not thread.get("id"):
+        raise ProtocolError("主 Agent 外部会话未持久化或缺少 session_id")
+    if thread.get("ephemeral") is True and not allow_ephemeral:
         raise ProtocolError("主 Agent 外部会话未持久化或缺少 session_id")
     expected_cwd = Path(cwd).resolve()
     actual_cwd = result.get("cwd") or thread.get("cwd")
@@ -231,7 +233,7 @@ def check_main_agent_thread(result, *, mode, cwd):
     if mode == "readonly":
         if sandbox_type != "readOnly" or sandbox.get("networkAccess") is not False:
             raise ProtocolError("只读主 Agent 的沙箱条件不符合要求")
-    else:
+    elif mode == "code":
         if sandbox_type != "workspaceWrite":
             raise ProtocolError("可写主 Agent 的沙箱条件不符合要求")
         writable = sandbox.get("writableRoots") or []
@@ -241,6 +243,8 @@ def check_main_agent_thread(result, *, mode, cwd):
                     raise ProtocolError("可写主 Agent 的 Worktree 未获得写入范围")
             except OSError:
                 raise ProtocolError("可写主 Agent 的写入范围无效") from None
+    elif sandbox_type != "dangerFullAccess":
+        raise ProtocolError("完全访问主 Agent 的沙箱条件不符合要求")
     return thread["id"]
 
 

@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import {readFileSync} from 'node:fs'
 import {failedEvents} from './dist/main-agents.js'
 
 test('同一次命令失败只统计一次，主子任务交错和重复执行互不干扰', () => {
@@ -12,4 +13,50 @@ test('同一次命令失败只统计一次，主子任务交错和重复执行�
   assert.equal(failedEvents([result]).size, 1)
   assert.equal(failedEvents([command, {...result, turn_message_id: 'next'}]).size, 2)
   assert.equal(failedEvents([{kind: 'error'}, {kind: 'tool_result', data: {result: {ok: false}}}]).size, 2)
+})
+
+test('主 Agent 拆分 Commit 与 PR，并按真实差异生成提交和 PR 内容', () => {
+  const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  assert.match(source, /commit-preview/)
+  assert.match(source, /\/main-agents\/\$\{encodeURIComponent\(selectedId\)\}\/commit/)
+  assert.match(source, /main-agents\/\$\{encodeURIComponent\(selectedId\)\}\/accept/)
+  assert.match(source, /当前工作树未提交的改动/)
+  assert.match(source, /confirm_main_worktree/)
+  assert.match(source, /当前为仓库主工作树/)
+  assert.match(source, /我已确认只提交本次需求相关改动/)
+  assert.match(source, /结合最近对话与当前工作树未提交的改动生成 Commit 标题和说明/)
+  assert.match(source, /临时只读分析，不写入原对话/)
+  assert.match(source, /结合最近对话与当前分支相对/)
+  assert.match(source, /背景、改动内容、兼容性说明与验证结果/)
+  assert.match(source, /requirementStateOf\(selected\)/)
+  assert.doesNotMatch(source, /验收通过/)
+  assert.doesNotMatch(source, /\/submit-pr/)
+  assert.doesNotMatch(source, /setAcceptedNotice/)
+  assert.doesNotMatch(source, /交付与集成/)
+  assert.doesNotMatch(source, /\/delivery/)
+  assert.doesNotMatch(source, /\/integration/)
+})
+
+test('主 Agent 会话可切换完全访问权限并明确提示风险', () => {
+  const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  const css = readFileSync(new URL('./dist/main-agents.css', import.meta.url), 'utf8')
+  assert.match(source, /\/main-agents\/\$\{selectedId\}\/permissions/)
+  assert.match(source, /当前会话权限/)
+  assert.match(source, /完全访问/)
+  assert.match(source, /完全访问将允许主 Agent 读取和修改当前 Worktree 以外的文件/)
+  assert.match(source, /permissionModes\(selected\)/)
+  assert.match(source, /ma-permission-choice mode-\$\{selected\.execution_mode/)
+  assert.match(css, /--lg-field-glass:\s*transparent !important/)
+  assert.match(css, /\.ma-permission-choice\.mode-full/)
+})
+
+test('提交 PR 后仍可继续 Commit 并重新打开完整 PR 预览', () => {
+  const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  assert.match(source, /selected\.requirement_status !== 'done'/)
+  assert.doesNotMatch(source, /!\['ready', 'done'\]\.includes\(selected\.requirement_status\)/)
+  assert.match(source, /async function openAcceptance\(\)/)
+  assert.match(source, /acceptance-preview/)
+  assert.match(source, /generated_by/)
+  assert.match(source, /重新读取最近对话与当前分支相对/)
+  assert.match(source, /将更新现有 PR/)
 })

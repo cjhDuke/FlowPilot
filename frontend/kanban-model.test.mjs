@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import {readFileSync} from 'node:fs'
 import {
   COLUMNS, agentConnection, claimBranchName, decompositionAgentOptions, decompositionPayload,
   kanbanCacheKey, moveCard, nextPosition, parseTags, sortCards, suggestedWorktreePath, visibleCards,
@@ -22,6 +23,18 @@ test('sortCards orders by board status then position', () => {
     COLUMNS.findIndex(column => column.id === left.status)
     - COLUMNS.findIndex(column => column.id === right.status)
     || left.position - right.position).map(card => card.id))
+})
+
+test('需求看板移除工作台入口并提供可恢复、可清空的回收站', () => {
+  const source = readFileSync(new URL('./dist/kanban.js', import.meta.url), 'utf8')
+  assert.doesNotMatch(source, /载入工作台/)
+  assert.match(source, /需求回收站/)
+  assert.match(source, /\/kanban\/' \+ item\.id \+ '\/restore'/)
+  assert.match(source, /移入回收站/)
+  assert.match(source, /清空回收站/)
+  assert.match(source, /确认清空当前看板的回收站/)
+  assert.match(source, /\/kanban\/trash\?repo=.*'DELETE'/)
+  assert.match(source, /后续同步时重新出现在看板中/)
 })
 
 test('visibleCards searches title, detail, assignee and tags', () => {

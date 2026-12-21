@@ -266,44 +266,27 @@ def update_issue(conn, repo_path, card, remote="upstream"):
     return normalize_issue(raw, info["full_name"])
 
 
-def delete_issue(conn, repo_path, card, remote="upstream"):
+def _set_issue_state(conn, repo_path, card, state, remote="upstream"):
     token, _ = _connection(conn)
     info = _issue_repo_info(repo_path, card, remote)
     number = int(card.get("github_number") or 0)
     if number <= 0:
         raise github_pr.GitHubError("这条需求没有关联 GitHub Issue。", 409, "not_linked")
     with github_pr._make_client(token) as client:
-        issue = github_pr._request_json(
-            client, "GET", f"{github_pr._repo_path(info)}/issues/{number}", token,
+        raw = github_pr._request_json(
+            client, "PATCH", f"{github_pr._repo_path(info)}/issues/{number}", token,
+            payload={"state": state},
         )
-        if not isinstance(issue, dict):
-            raise github_pr.GitHubError("GitHub 返回的 Issue 信息无效。", 502, "invalid_response")
-        if issue.get("pull_request"):
-            raise github_pr.GitHubError("这是一个 Pull Request，不是可删除的 Issue。", 409, "not_issue")
-        node_id = str(issue.get("node_id") or "").strip()
-        if not node_id:
-            raise github_pr.GitHubError("GitHub 没有返回这个 Issue 的节点编号。", 502, "invalid_response")
-        result = github_pr._request_json(
-            client, "POST", "/graphql", token,
-            payload={
-                "query": (
-                    "mutation($issueId: ID!) { "
-                    "deleteIssue(input: {issueId: $issueId}) { clientMutationId } "
-                    "}"
-                ),
-                "variables": {"issueId": node_id},
-            },
-        )
-    errors = result.get("errors") if isinstance(result, dict) else None
-    if errors:
-        first = errors[0] if isinstance(errors, list) and errors else errors
-        message = str(first.get("message") if isinstance(first, dict) else first)
-        lowered = message.casefold()
-        if "admin" in lowered or "permission" in lowered or "forbidden" in lowered:
-            raise github_pr.GitHubError(
-                "当前 GitHub 账号没有删除这个 Issue 的管理员权限。", 403, "forbidden",
-            )
-        if "could not resolve" in lowered or "not found" in lowered:
-            raise github_pr.GitHubError("GitHub 上找不到这个 Issue，可能已被删除。", 404, "not_found")
-        raise github_pr.GitHubError(f"GitHub 拒绝删除这个 Issue：{message}", 422, "delete_failed")
-    return {"deleted": True, "github_number": number}
+    if not isinstance(raw, dict):
+        raise github_pr.GitHubError("GitHub 返回的 Issue 信息无效。", 502, "invalid_response")
+    return normalize_issue(raw, info["full_name"])
+
+
+def close_issue(conn, repo_path, card, remote="upstream"):
+    """Move a GitHub issue to the board trash using collaborator write access."""
+    return _set_issue_state(conn, repo_path, card, "closed", remote)
+
+
+def reopen_issue(conn, repo_path, card, remote="upstream"):
+    """Restore a closed GitHub issue from the board trash."""
+    return _set_issue_state(conn, repo_path, card, "open", remote)

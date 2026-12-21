@@ -2,7 +2,7 @@
 export function createCollaboration(React, glass, Kanban, GitTree) {
   const {createElement: h, useState} = React
   const {SegmentedControl} = glass
-  return function Collaboration({models, onDispatchToWorkbench, onOpenMainAgent}) {
+  return function Collaboration({models, onOpenMainAgent}) {
     const [view, setView] = useState('board')
     return h('section', {className: 'collab-page'},
       h('div', {className: 'collab-head'},
@@ -12,7 +12,7 @@ export function createCollaboration(React, glass, Kanban, GitTree) {
           items: [{value: 'board', label: '需求看板'}, {value: 'git', label: 'Git 树'}],
           value: view, onValueChange: setView, 'aria-label': '协作开发视图'})),
       view === 'board'
-        ? h(Kanban, {models, onDispatch: onDispatchToWorkbench, onOpenMainAgent})
+        ? h(Kanban, {models, onOpenMainAgent})
         : h(GitTree, {models}))
   }
 }

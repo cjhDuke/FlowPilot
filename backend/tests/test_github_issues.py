@@ -191,19 +191,17 @@ def test_update_issue_writes_mapped_payload_through_api(monkeypatch):
     assert patch[2]["state"] == "open"
 
 
-def test_delete_issue_calls_github_delete_endpoint(monkeypatch):
+def test_close_and_reopen_issue_use_collaborator_patch(monkeypatch):
     calls = []
 
     def handler(request):
         payload = json.loads(request.content.decode("utf-8")) if request.content else None
         calls.append((request.method, request.url.path, payload))
-        if request.method == "GET" and request.url.path == "/repos/jy-gi/FlowPilot/issues/7":
+        if request.method == "PATCH" and request.url.path == "/repos/jy-gi/FlowPilot/issues/7":
             return httpx.Response(200, json={
-                "number": 7, "node_id": "I_issue_node_7", "title": "待删除",
-            }, request=request)
-        if request.method == "POST" and request.url.path == "/graphql":
-            return httpx.Response(200, json={
-                "data": {"deleteIssue": {"clientMutationId": None}},
+                "number": 7, "title": "可恢复需求", "state": payload["state"],
+                "html_url": "https://github.com/jy-gi/FlowPilot/issues/7",
+                "updated_at": "2026-12-21T00:00:00Z",
             }, request=request)
         return httpx.Response(404, json={"message": "Not Found"}, request=request)
 
@@ -226,25 +224,25 @@ def test_delete_issue_calls_github_delete_endpoint(monkeypatch):
         trust_env=False,
     ))
 
-    result = github_issues.delete_issue(connection, "D:/repo", {
+    card = {
         "github_number": 7, "github_repo": "jy-gi/FlowPilot",
-    })
-    assert result == {"deleted": True, "github_number": 7}
-    assert ("GET", "/repos/jy-gi/FlowPilot/issues/7", None) in calls
-    graphql = next(call for call in calls if call[1] == "/graphql")
-    assert "deleteIssue" in graphql[2]["query"]
-    assert graphql[2]["variables"] == {"issueId": "I_issue_node_7"}
+    }
+    closed = github_issues.close_issue(connection, "D:/repo", card)
+    reopened = github_issues.reopen_issue(connection, "D:/repo", card)
+    assert closed["status"] == "done"
+    assert reopened["status"] == "backlog"
+    assert calls == [
+        ("PATCH", "/repos/jy-gi/FlowPilot/issues/7", {"state": "closed"}),
+        ("PATCH", "/repos/jy-gi/FlowPilot/issues/7", {"state": "open"}),
+    ]
 
 
-def test_delete_issue_reports_graphql_permission_error(monkeypatch):
+def test_issue_state_change_keeps_collaborator_permission_error(monkeypatch):
     def handler(request):
-        if request.method == "GET":
-            return httpx.Response(200, json={
-                "number": 7, "node_id": "I_issue_node_7", "title": "待删除",
-            }, request=request)
-        return httpx.Response(200, json={
-            "errors": [{"message": "Must have admin rights to Repository."}],
-        }, request=request)
+        return httpx.Response(
+            403, json={"message": "Resource not accessible by integration"},
+            request=request,
+        )
 
     connection = sqlite3.connect(":memory:")
     connection.row_factory = sqlite3.Row
@@ -261,8 +259,8 @@ def test_delete_issue_reports_graphql_permission_error(monkeypatch):
         trust_env=False,
     ))
     with pytest.raises(github_pr.GitHubError) as error:
-        github_issues.delete_issue(connection, "D:/repo", {
+        github_issues.close_issue(connection, "D:/repo", {
             "github_number": 7, "github_repo": "jy-gi/FlowPilot",
         })
     assert error.value.status_code == 403
-    assert "管理员权限" in str(error.value)
+    assert "权限" in str(error.value)

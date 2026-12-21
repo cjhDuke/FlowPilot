@@ -123,7 +123,7 @@ export function createKanban(React, glass, request, Choice) {
   const btn = (label, onClick, props = {}) => h(Button, {type: 'button', onClick, ...props}, label)
   const GitHubPR = createGitHubPR(React, glass, request, Choice)
 
-  function Card({card, onEdit, onMove, onClaim, onDispatch, onOpenConflictAgent, onSession, onDragStart, onDragOver, onDrop, dragging, dropBefore, blockedBy = []}) {
+  function Card({card, onEdit, onMove, onClaim, onOpenConflictAgent, onSession, onDragStart, onDragOver, onDrop, dragging, dropBefore, blockedBy = []}) {
     const repoName = pathName(card.repo)
     return h('article', {
       className: 'kanban-card' + (dragging ? ' dragging' : '') + (dropBefore ? ' drop-before' : ''),
@@ -180,12 +180,6 @@ export function createKanban(React, glass, request, Choice) {
           type: 'button', className: 'kanban-claim-btn', title: '打开对应需求的主 Agent',
           onClick: event => { event.stopPropagation(); onSession(card) }
         }, '主 Agent'),
-        onDispatch && h('button', {
-          type: 'button',
-          className: 'kanban-claim-btn',
-          title: '将该需求载入协作工作台发起多 Agent 协作',
-          onClick: event => { event.stopPropagation(); onDispatch(card) }
-        }, '载入工作台'),
         h('span', {className: 'kanban-move'},
           h('button', {type: 'button', title: '移到上一列', 'aria-label': '移到上一列',
             onClick: event => { event.stopPropagation(); onMove(card, -1) }}, icons.arrowLeft),
@@ -235,7 +229,7 @@ export function createKanban(React, glass, request, Choice) {
               h('i', {'aria-hidden': true}))))))
   }
 
-  return function Kanban({models, onDispatch, onOpenMainAgent, onOpenConflictAgent, onGuide, onGit} = {}) {
+  return function Kanban({models, onOpenMainAgent, onOpenConflictAgent, onGuide, onGit} = {}) {
     const [cards, setCards] = useState(null)
     const [query, setQuery] = useState('')
     const [editing, setEditing] = useState(null)
@@ -261,6 +255,13 @@ export function createKanban(React, glass, request, Choice) {
     const [repoError, setRepoError] = useState('')
     const [syncBusy, setSyncBusy] = useState(false)
     const [autoSync, setAutoSync] = useState(null)
+    const [trashOpen, setTrashOpen] = useState(false)
+    const [trash, setTrash] = useState([])
+    const [trashBusy, setTrashBusy] = useState(false)
+    const [restoreBusy, setRestoreBusy] = useState('')
+    const [trashError, setTrashError] = useState('')
+    const [trashClearOpen, setTrashClearOpen] = useState(false)
+    const [trashClearBusy, setTrashClearBusy] = useState(false)
     const [claiming, setClaiming] = useState(null)
     const [claimForm, setClaimForm] = useState({path: '', branch: ''})
     const [claimBusy, setClaimBusy] = useState(false)
@@ -279,7 +280,8 @@ export function createKanban(React, glass, request, Choice) {
       || agentOptions[0]?.value || ''
     const selectedAgent = (profiles || []).find(profile =>
       profile.id === agentId && profile.key && String(profile.model || '').trim())
-    pollingPaused.current = busy || claimBusy || nameBusy || syncBusy || !!editing || !!claiming || !!confirm
+    pollingPaused.current = busy || claimBusy || nameBusy || syncBusy || trashBusy
+      || !!restoreBusy || trashClearBusy || !!editing || !!claiming || !!confirm || trashOpen
 
     useEffect(() => {
       let live = true
@@ -496,6 +498,55 @@ export function createKanban(React, glass, request, Choice) {
         setError(String(problem))
       } finally {
         setSyncBusy(false)
+      }
+    }
+
+    async function openTrash() {
+      setTrashOpen(true)
+      setTrashBusy(true)
+      setTrashError('')
+      setTrashClearOpen(false)
+      try {
+        const items = await request('/kanban/trash?repo=' + encodeURIComponent(boardRepo))
+        setTrash(items)
+      } catch (problem) {
+        setTrashError(String(problem))
+      } finally {
+        setTrashBusy(false)
+      }
+    }
+
+    async function restore(item) {
+      if (!item || restoreBusy) return
+      setRestoreBusy(item.id)
+      setTrashError('')
+      try {
+        const saved = await request('/kanban/' + item.id + '/restore', 'POST')
+        setTrash(items => items.filter(current => current.id !== item.id))
+        setCards(items => sortCards([...(items || []), saved]))
+        setNotice(`已恢复「${saved.title}」`
+          + (saved.source === 'github' && saved.status !== 'done' ? '，GitHub Issue 已重新打开。' : '。'))
+      } catch (problem) {
+        setTrashError(String(problem))
+      } finally {
+        setRestoreBusy('')
+      }
+    }
+
+    async function clearTrash() {
+      if (trashClearBusy) return
+      setTrashClearBusy(true)
+      setTrashError('')
+      try {
+        const result = await request('/kanban/trash?repo=' + encodeURIComponent(boardRepo), 'DELETE')
+        setTrash([])
+        setTrashClearOpen(false)
+        setNotice(`已清空回收站${result?.cleared ? `，共移除 ${result.cleared} 条记录` : ''}。`
+          + 'GitHub Issue 保持关闭状态，不会被删除。')
+      } catch (problem) {
+        setTrashError(String(problem))
+      } finally {
+        setTrashClearBusy(false)
       }
     }
 
@@ -804,6 +855,9 @@ export function createKanban(React, glass, request, Choice) {
               title: '查看各任务的流程进度',
               'aria-label': '查看各任务流程进度',
             }, '流程进度'),
+            boardRepo && btn('回收站', openTrash, {
+              size: 'sm', title: '查看误删的需求并恢复到看板',
+            }),
             btn('新建需求', () => openNew(), {variant: 'filled', icon: icons.plus, disabled: !cards})))),
       error && !editing && h('p', {className: 'kanban-error', role: 'alert'}, error),
       notice && h('p', {className: 'kanban-notice', role: 'status'}, notice),
@@ -824,7 +878,7 @@ export function createKanban(React, glass, request, Choice) {
         h('div', {className: 'kanban-cards'},
           grouped[column.id].map(card => h(Card, {key: card.id, card,
             blockedBy: pendingDependencies(card),
-            onEdit: openEdit, onMove: shift, onClaim: openClaim, onDispatch, onOpenConflictAgent, onSession: onOpenMainAgent && openSession,
+            onEdit: openEdit, onMove: shift, onClaim: openClaim, onOpenConflictAgent, onSession: onOpenMainAgent && openSession,
             onDragStart, onDragOver: onCardDragOver,
             onDrop: (event, status, before) => onDrop(event, status, before),
             dragging: dragging === card.id,
@@ -889,7 +943,7 @@ export function createKanban(React, glass, request, Choice) {
             ? h('a', {href: editing.github_url, target: '_blank', rel: 'noopener noreferrer'},
               `#${editing.github_number}`)
             : `#${editing.github_number}`,
-          '。删除这条需求会同时删除 GitHub 上的这个 Issue，且无法恢复；状态、优先级和负责人会写回 Issue。'),
+          '。移入回收站时会关闭 GitHub Issue，不再需要管理员删除权限；恢复需求时会重新打开这个 Issue。状态、优先级和负责人仍会写回 Issue。'),
         planTasks.length > 1 && h('section', {className: 'kanban-plan-progress', 'aria-label': '工作流程进度'},
           h('div', {className: 'kanban-plan-progress-head'},
             h('strong', null, '工作流程进度')),
@@ -1000,18 +1054,61 @@ export function createKanban(React, glass, request, Choice) {
             : '必须是本机 Git 仓库。新项目路径会加入已有项目列表；领取前仍会校验本地 main 与上游 main。'),
         repoError && h('p', {className: 'kanban-error', role: 'alert'}, repoError))),
       h(Modal, {className: 'fp-dialog kanban-dialog', open: !!confirm,
-        title: confirm?.source === 'github' ? '删除这条 GitHub 需求？' : '删除这条需求？',
+        title: confirm?.source === 'github' ? '将这条 GitHub 需求移入回收站？' : '将这条需求移入回收站？',
         closeButton: false, dismissible: !busy,
         onOpenChange: open => { if (!open) setConfirm(null) },
         footer: h(React.Fragment, null,
           btn('取消', () => setConfirm(null), {disabled: busy}),
-          btn(confirm?.source === 'github' ? '删除 Issue 并移除' : '确认删除', remove,
+          btn('移入回收站', remove,
             {variant: 'filled', loading: busy, className: 'kanban-danger-fill'}))},
       h('p', null, confirm
         ? (confirm.source === 'github'
-          ? `「${confirm.title}」会同时删除 GitHub Issue ${confirm.github_number ? `#${confirm.github_number}` : ''}，删除后不会进入归档，也无法恢复。`
-          : `「${confirm.title}」删除后不会进入归档，也无法恢复。`)
+          ? `「${confirm.title}」会关闭 GitHub Issue ${confirm.github_number ? `#${confirm.github_number}` : ''} 并移入需求回收站。` +
+            '不会永久删除 Issue，可在回收站中恢复并重新打开它。'
+          : `「${confirm.title}」会移入需求回收站，不会永久删除，可随时恢复。`)
         : '')),
+      h(Modal, {className: 'fp-dialog kanban-dialog kanban-trash-dialog', open: trashOpen,
+        title: '需求回收站',
+        onOpenChange: open => {
+          if (!open && !restoreBusy && !trashClearBusy) {
+            setTrashOpen(false)
+            setTrashClearOpen(false)
+          }
+        },
+        footer: trashClearOpen
+          ? h(React.Fragment, null,
+            btn('取消', () => setTrashClearOpen(false), {disabled: trashClearBusy}),
+            btn('确认清空', clearTrash, {
+              variant: 'filled', loading: trashClearBusy, className: 'kanban-danger-fill',
+            }))
+          : h(React.Fragment, null,
+            btn('清空回收站', () => setTrashClearOpen(true), {
+              size: 'sm', className: 'kanban-danger',
+              disabled: trashBusy || !!restoreBusy || !trash.length,
+            }),
+            btn('关闭', () => setTrashOpen(false), {disabled: !!restoreBusy}))},
+      h('div', {className: 'kanban-trash-list'},
+        trashError && h('p', {className: 'kanban-error', role: 'alert'}, trashError),
+        trashClearOpen && h('div', {className: 'kanban-trash-confirm', role: 'alert'},
+          h('strong', null, '确认清空当前看板的回收站？'),
+          h('p', null, '清空后这些记录无法恢复。GitHub Issue 会保持关闭状态，但不会被删除；'
+            + '已清空的 GitHub 需求也不会在后续同步时重新出现在看板中。')),
+        trashBusy && h('p', {className: 'kanban-agent-note'}, '正在读取回收站…'),
+        !trashBusy && !trashError && !trash.length && h('p', {className: 'kanban-agent-note'}, '回收站是空的。'),
+        ...trash.map(item => h('article', {key: item.id, className: 'kanban-trash-item'},
+          h('div', {className: 'kanban-trash-copy'},
+            h('strong', null, item.title),
+            h('span', null,
+              (item.source === 'github'
+                ? `GitHub ${item.github_repo || ''} #${item.github_number || ''}`
+                : '本机需求'),
+              ' · ', item.deleted_at
+                ? new Date(item.deleted_at).toLocaleString('zh-CN', {month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit'})
+                : '')),
+          btn(restoreBusy === item.id ? '恢复中…' : '恢复', () => restore(item), {
+            size: 'sm', variant: 'filled',
+            disabled: !!restoreBusy || trashClearBusy || trashClearOpen,
+          }))))),
       h(GitHubPR, {
         repo: boardRepo, data: null, status: githubModalStatus, open: githubOpen,
         initialView: 'connect', ignoreUpstream: true, onOpenChange: setGithubOpen,
