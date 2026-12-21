@@ -15,6 +15,13 @@ export const PRIORITY_LABELS = Object.fromEntries(PRIORITIES.map(item => [item.v
 export const STATUS_LABELS = Object.fromEntries(COLUMNS.map(item => [item.id, item.label]))
 const STATUS_ORDER = Object.fromEntries(COLUMNS.map((item, index) => [item.id, index]))
 
+export function githubAutoSyncWarning(status) {
+  const error = String(status?.last_error || '').trim()
+  if (!error) return ''
+  const seconds = Math.max(1, Math.round(Number(status?.interval_seconds) || 30))
+  return `每 ${seconds} 秒自动同步未成功：${error}。当前看板可能不是最新数据，恢复后会自动重试。`
+}
+
 export function sortCards(cards) {
   return [...cards].sort((left, right) =>
     (STATUS_ORDER[left.status] ?? 9) - (STATUS_ORDER[right.status] ?? 9)
