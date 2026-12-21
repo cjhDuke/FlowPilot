@@ -15,7 +15,7 @@ export async function request(path, options = {}, retry = true) {
   const token = await ensureToken(false)
   const headers = new Headers(options.headers || {})
   headers.set('X-Workbench-Token', token)
-  if (options.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
+  if (options.body && !(options.body instanceof FormData) && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
   const response = await fetch('/api/workbench' + path, {
     credentials: 'same-origin',
     ...options,
@@ -60,6 +60,54 @@ function formatTime(value) {
   const date = new Date(value)
   if (Number.isNaN(date.getTime())) return ''
   return date.toLocaleString('zh-CN', {month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit'})
+}
+
+const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
+const MAX_ATTACHMENTS_PER_MESSAGE = 10
+const ATTACHMENT_ACCEPT = [
+  '.png', '.jpg', '.jpeg', '.webp', '.gif',
+  '.pdf', '.docx', '.pptx', '.xlsx',
+  '.csv', '.tsv', '.txt', '.md', '.markdown',
+  '.json', '.yaml', '.yml', '.xml', '.log',
+  '.py', '.js', '.jsx', '.ts', '.tsx', '.mjs',
+  '.css', '.html', '.sql', '.sh', '.bat', '.ps1',
+  '.toml', '.ini', '.cfg', '.rst',
+].join(',')
+
+function formatFileSize(bytes) {
+  const value = Number(bytes || 0)
+  if (value < 1024) return `${value} B`
+  if (value < 1024 * 1024) return `${(value / 1024).toFixed(value < 10 * 1024 ? 1 : 0)} KB`
+  return `${(value / (1024 * 1024)).toFixed(1)} MB`
+}
+
+function attachmentBadge(att) {
+  const ext = String(att?.ext || '').replace(/^\./, '').toUpperCase()
+  if (ext) return ext.slice(0, 5)
+  const kind = String(att?.kind || 'file').toUpperCase()
+  return kind.slice(0, 5)
+}
+
+function attachmentSummaryText(att) {
+  const parts = [formatFileSize(att?.size_bytes)]
+  const summary = att?.summary || {}
+  if (att?.kind === 'image' && summary.width && summary.height) {
+    parts.push(`${summary.width}×${summary.height}`)
+  } else if (att?.kind === 'pdf' && summary.page_count) {
+    parts.push(`${summary.page_count} 页`)
+    if (summary.is_scanned_likely) parts.push('可能为扫描件')
+  } else if (att?.kind === 'pptx' && summary.slide_count) {
+    parts.push(`${summary.slide_count} 页幻灯片`)
+  } else if (att?.kind === 'xlsx' && Array.isArray(summary.sheet_names) && summary.sheet_names.length) {
+    parts.push(`${summary.sheet_names.length} 个工作表`)
+  } else if (att?.kind === 'docx' && summary.paragraph_count) {
+    parts.push(`${summary.paragraph_count} 段`)
+  }
+  return parts.filter(Boolean).join(' · ')
+}
+
+function attachmentContentUrl(agentId, attId) {
+  return `/api/workbench/main-agents/${encodeURIComponent(agentId)}/attachments/${encodeURIComponent(attId)}/content`
 }
 
 function executorSummary(agent) {
@@ -759,6 +807,12 @@ export function createMainAgents(React, glass, Choice) {
     const setDraft = (text, integration = drafts[selectedId]?.integration) => setDrafts(items => ({
       ...items, [selectedId]: {text, integration: !!text && integration},
     }))
+    const [draftAttachmentsMap, setDraftAttachmentsMap] = useState({})
+    const draftAttachments = draftAttachmentsMap[selectedId] || []
+    const [attachmentError, setAttachmentError] = useState('')
+    const [dragActive, setDragActive] = useState(false)
+    const [previewImage, setPreviewImage] = useState(null)
+    const fileInputRef = useRef(null)
     const [sending, setSending] = useState(false)
     const [cancelling, setCancelling] = useState(false)
     const [selectionBusy, setSelectionBusy] = useState('')
@@ -849,11 +903,28 @@ export function createMainAgents(React, glass, Choice) {
       return () => { active = false }
     }, [initialAgentId, loadAgents, loadExecutors])
 
+    const loadDraftAttachments = useCallback(async (agentId) => {
+      if (!agentId) return
+      try {
+        const data = await request(`/main-agents/${encodeURIComponent(agentId)}/attachments`)
+        const items = Array.isArray(data?.attachments) ? data.attachments : []
+        if (selectedRef.current === agentId) {
+          setDraftAttachmentsMap(prev => {
+            const pending = (prev[agentId] || []).filter(item => item._uploading)
+            return {...prev, [agentId]: [...items, ...pending]}
+          })
+        }
+      } catch {}
+    }, [])
+
     useEffect(() => {
       if (!selectedId) return
       follow.current = true
       setDetail(null)
       setNotice('')
+      setAttachmentError('')
+      setDragActive(false)
+      setPreviewImage(null)
       setCleanup(null)
       setAcceptedNotice(false)
       setAcceptOpen(false)
@@ -866,9 +937,10 @@ export function createMainAgents(React, glass, Choice) {
       setDeliveryId('')
       changeView('conversation')
       loadDetail(selectedId)
+      loadDraftAttachments(selectedId)
       const timer = setInterval(() => loadDetail(selectedId, true), 2500)
       return () => clearInterval(timer)
-    }, [selectedId, loadDetail])
+    }, [selectedId, loadDetail, loadDraftAttachments])
 
     useEffect(() => {
       const timer = setInterval(() => {
@@ -994,19 +1066,113 @@ export function createMainAgents(React, glass, Choice) {
       }
     }
 
+    async function uploadFiles(fileList) {
+      const targetAgentId = selectedRef.current
+      if (!targetAgentId || !fileList?.length) return
+      if (selected?.archived || selected?.workspace_released) return
+      const files = Array.from(fileList)
+      const existing = draftAttachmentsMap[targetAgentId] || []
+      if (existing.length + files.length > MAX_ATTACHMENTS_PER_MESSAGE) {
+        setAttachmentError(`单条消息最多附加 ${MAX_ATTACHMENTS_PER_MESSAGE} 个文件（当前已有 ${existing.length} 个）。`)
+        return
+      }
+      setAttachmentError('')
+      for (const file of files) {
+        if (file.size === 0) {
+          setAttachmentError(`附件「${file.name}」内容为空。`)
+          continue
+        }
+        if (file.size > MAX_ATTACHMENT_BYTES) {
+          setAttachmentError(`附件「${file.name}」超过单文件大小上限（20 MB）。`)
+          continue
+        }
+        const tempId = `tmp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+        const isImg = /^image\//.test(file.type || '') || /\.(png|jpe?g|webp|gif)$/i.test(file.name || '')
+        const localUrl = isImg ? URL.createObjectURL(file) : ''
+        const optimistic = {
+          id: tempId,
+          filename: file.name || '未命名文件',
+          ext: (file.name || '').includes('.') ? '.' + file.name.split('.').pop().toLowerCase() : '',
+          kind: isImg ? 'image' : 'text',
+          size_bytes: file.size,
+          parse_status: 'uploading',
+          summary: {},
+          error: '',
+          _uploading: true,
+          _localUrl: localUrl,
+        }
+        setDraftAttachmentsMap(prev => ({
+          ...prev,
+          [targetAgentId]: [...(prev[targetAgentId] || []), optimistic],
+        }))
+        try {
+          const form = new FormData()
+          form.append('file', file, file.name || 'attachment')
+          const data = await request(`/main-agents/${encodeURIComponent(targetAgentId)}/attachments`, {
+            method: 'POST',
+            body: form,
+          })
+          const uploaded = data?.attachment || (Array.isArray(data?.attachments) ? data.attachments[0] : null)
+          if (!uploaded) throw new Error('服务器未返回附件信息')
+          setDraftAttachmentsMap(prev => ({
+            ...prev,
+            [targetAgentId]: (prev[targetAgentId] || []).map(item =>
+              item.id === tempId ? uploaded : item
+            ),
+          }))
+        } catch (problem) {
+          setAttachmentError(problem.message || `上传「${file.name}」失败`)
+          setDraftAttachmentsMap(prev => ({
+            ...prev,
+            [targetAgentId]: (prev[targetAgentId] || []).filter(item => item.id !== tempId),
+          }))
+        } finally {
+          if (localUrl) URL.revokeObjectURL(localUrl)
+        }
+      }
+    }
+
+    async function removeDraftAttachment(att) {
+      const targetAgentId = selectedRef.current
+      if (!targetAgentId || !att?.id) return
+      setAttachmentError('')
+      setDraftAttachmentsMap(prev => ({
+        ...prev,
+        [targetAgentId]: (prev[targetAgentId] || []).filter(item => item.id !== att.id),
+      }))
+      if (att._uploading) return
+      try {
+        await request(`/main-agents/${encodeURIComponent(targetAgentId)}/attachments/${encodeURIComponent(att.id)}`, {
+          method: 'DELETE',
+        })
+      } catch (problem) {
+        setAttachmentError(problem.message || '移除附件失败')
+        loadDraftAttachments(targetAgentId)
+      }
+    }
+
     async function sendMessage(event) {
       event.preventDefault()
       const content = draft.trim()
-      if (!content || !selectedId || sending || selected?.archived || selected?.workspace_released) return
+      const currentAtts = draftAttachmentsMap[selectedId] || []
+      const uploading = currentAtts.some(item => item._uploading)
+      const readyIds = currentAtts.filter(item => !item._uploading && item.id).map(item => item.id)
+      if ((!content && readyIds.length === 0) || uploading || !selectedId || sending || selected?.archived || selected?.workspace_released) return
       follow.current = true
       setSending(true)
       setError('')
+      setAttachmentError('')
       try {
         await request(`/main-agents/${selectedId}/messages`, {
           method: 'POST',
-          body: JSON.stringify({content, integration: drafts[selectedId]?.integration}),
+          body: JSON.stringify({
+            content,
+            integration: drafts[selectedId]?.integration,
+            attachment_ids: readyIds,
+          }),
         })
         setDraft('')
+        setDraftAttachmentsMap(prev => ({...prev, [selectedId]: []}))
         setNotice('消息已发给主 Agent，正在后台执行。')
         await Promise.all([loadDetail(selectedId), loadAgents(selectedId, true)])
       } catch (problem) {
@@ -1424,7 +1590,33 @@ export function createMainAgents(React, glass, Choice) {
                         ? h(AgentReply, {text: message.content})
                         : message.metadata?.integration
                           ? h('details', {className: 'ma-message-body'}, h('summary', null, '集成任务 · 查看原始要求'), message.content)
-                          : h('div', {className: 'ma-message-body'}, message.content))
+                          : h('div', {className: 'ma-message-body'}, message.content),
+                      Array.isArray(message.metadata?.attachments) && message.metadata.attachments.length > 0 && h('div', {className: 'ma-msg-atts'},
+                        message.metadata.attachments.map(att => {
+                          const url = attachmentContentUrl(selectedId, att.id)
+                          if (att.kind === 'image') {
+                            return h('button', {
+                              key: att.id,
+                              type: 'button',
+                              className: 'ma-msg-att-img',
+                              title: `点击预览 ${att.filename}`,
+                              onClick: () => setPreviewImage({url, filename: att.filename, meta: attachmentSummaryText(att)}),
+                            },
+                              h('img', {src: url, alt: att.filename, loading: 'lazy'}),
+                              h('span', {className: 'ma-msg-att-img-name'}, att.filename))
+                          }
+                          return h('a', {
+                            key: att.id,
+                            href: url,
+                            download: att.filename,
+                            className: 'ma-msg-att-doc',
+                            title: `下载 ${att.filename}`,
+                          },
+                            h('span', {className: `ma-att-badge ma-att-badge-${att.kind || 'text'}`}, attachmentBadge(att)),
+                            h('div', {className: 'ma-msg-att-doc-info'},
+                              h('strong', null, att.filename),
+                              h('small', null, att.parse_status === 'failed' ? `解析失败：${att.error || '未知错误'}` : attachmentSummaryText(att))))
+                        })))
                   }),
                   events.length > 0 && h(EventSummary, {events, key: selectedId}),
                   tasks.length > 0 && h('section', {className: 'ma-task-board'},
@@ -1450,7 +1642,33 @@ export function createMainAgents(React, glass, Choice) {
                           h('summary', null, task.error ? '查看失败原因' : '查看子任务结果'),
                           h('pre', null, task.error || task.result)))
                     }))),
-                h('form', {className: 'ma-composer', onSubmit: sendMessage},
+                h('form', {
+                  className: `ma-composer${dragActive ? ' ma-composer-drag' : ''}`,
+                  onSubmit: sendMessage,
+                  onDragEnter: event => {
+                    if (busy || archived || selected.workspace_released || !selected.executor_kind) return
+                    event.preventDefault()
+                    setDragActive(true)
+                  },
+                  onDragOver: event => {
+                    if (busy || archived || selected.workspace_released || !selected.executor_kind) return
+                    event.preventDefault()
+                    if (!dragActive) setDragActive(true)
+                  },
+                  onDragLeave: event => {
+                    if (event.currentTarget.contains(event.relatedTarget)) return
+                    setDragActive(false)
+                  },
+                  onDrop: event => {
+                    event.preventDefault()
+                    setDragActive(false)
+                    if (busy || archived || selected.workspace_released || !selected.executor_kind) return
+                    if (event.dataTransfer?.files?.length) {
+                      uploadFiles(event.dataTransfer.files)
+                    }
+                  },
+                },
+                  dragActive && h('div', {className: 'ma-drop-hint'}, '松开以上传附件（支持图片、PDF、DOCX、PPTX、XLSX、TXT 等）'),
                   busy && h('div', {className: 'ma-thinking ma-live', role: 'status'},
                     h('i', null), h('i', null), h('i', null),
                     h('span', null, selected.run_status === 'cancelling' ? '正在取消执行'
@@ -1458,12 +1676,63 @@ export function createMainAgents(React, glass, Choice) {
                       : latestEvent ? (latestEvent.actor === 'sub_agent' ? '子 Agent · ' : '主 Agent · ') + describeActivity(latestEvent)
                       : lastMessage?.metadata?.event === 'command_call'
                         ? describeActivity({data: lastMessage.metadata}) : '主 Agent 正在处理任务')),
+                  attachmentError && h('div', {className: 'ma-att-error', role: 'alert'},
+                    h('span', null, attachmentError),
+                    h('button', {type: 'button', className: 'ma-att-error-close', 'aria-label': '关闭提示', onClick: () => setAttachmentError('')}, '×')),
+                  draftAttachments.length > 0 && h('div', {className: 'ma-att-strip', 'aria-label': '待发送附件'},
+                    draftAttachments.map(att => {
+                      const thumbUrl = att.kind === 'image'
+                        ? (att._localUrl || (!att._uploading ? attachmentContentUrl(selectedId, att.id) : ''))
+                        : ''
+                      const statusText = att._uploading ? '上传中…'
+                        : att.parse_status === 'failed' ? '解析失败'
+                        : attachmentSummaryText(att)
+                      return h('div', {
+                        key: att.id,
+                        className: `ma-att-chip${att._uploading ? ' uploading' : ''}${att.parse_status === 'failed' ? ' failed' : ''}`,
+                        title: att.parse_status === 'failed' ? (att.error || att.filename) : att.filename,
+                      },
+                        thumbUrl
+                          ? h('img', {src: thumbUrl, alt: att.filename, className: 'ma-att-thumb'})
+                          : h('span', {className: `ma-att-badge ma-att-badge-${att.kind || 'text'}`}, attachmentBadge(att)),
+                        h('div', {className: 'ma-att-meta'},
+                          h('span', {className: 'ma-att-name'}, att.filename),
+                          h('small', {className: 'ma-att-sub'}, statusText)),
+                        h('button', {
+                          type: 'button',
+                          className: 'ma-att-remove',
+                          'aria-label': `移除 ${att.filename}`,
+                          onClick: () => removeDraftAttachment(att),
+                        }, '×'))
+                    })),
+                  h('input', {
+                    ref: fileInputRef,
+                    type: 'file',
+                    multiple: true,
+                    accept: ATTACHMENT_ACCEPT,
+                    className: 'ma-file-input-hidden',
+                    onChange: event => {
+                      if (event.target.files?.length) uploadFiles(event.target.files)
+                      event.target.value = ''
+                    },
+                  }),
                   h('textarea', {
                     value: draft,
                     rows: 2,
                     maxLength: 12000,
                     disabled: busy || archived || selected.workspace_released || !selected.executor_kind,
                     onChange: event => setDraft(event.target.value),
+                    onPaste: event => {
+                      const items = Array.from(event.clipboardData?.items || [])
+                      const imageFiles = items
+                        .filter(item => item.kind === 'file' && item.type.startsWith('image/'))
+                        .map(item => item.getAsFile())
+                        .filter(Boolean)
+                      if (imageFiles.length > 0) {
+                        event.preventDefault()
+                        uploadFiles(imageFiles)
+                      }
+                    },
                     onKeyDown: event => {
                       if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
                         event.currentTarget.form?.requestSubmit()
@@ -1475,11 +1744,21 @@ export function createMainAgents(React, glass, Choice) {
                         ? '请先选择 CLI 执行器…'
                         : busy
                           ? '主 Agent 正在执行上一条消息…'
-                          : '输入任务、问题或验收要求…',
+                          : '输入任务、问题或验收要求，支持拖拽或粘贴附件…',
                     'aria-label': '给主 Agent 发送消息',
                   }),
                   h('div', {className: 'ma-composer-foot'},
-                    h('span', null, draft.length ? draft.length + ' / 12000 · Ctrl + Enter 发送' : 'Enter 换行 · Ctrl / ⌘ + Enter 发送'),
+                    h('div', {className: 'ma-composer-left'},
+                      h('button', {
+                        type: 'button',
+                        className: 'ma-attach-btn',
+                        disabled: busy || archived || selected.workspace_released || !selected.executor_kind || draftAttachments.length >= MAX_ATTACHMENTS_PER_MESSAGE,
+                        title: '上传附件（图片、PDF、DOCX、PPTX、XLSX、CSV、TXT，单文件 ≤ 20 MB，最多 10 个）',
+                        onClick: () => fileInputRef.current?.click(),
+                      },
+                        h('span', {className: 'ma-attach-icon', 'aria-hidden': 'true'}, '📎'),
+                        h('span', null, draftAttachments.length ? `附件 ${draftAttachments.length}/${MAX_ATTACHMENTS_PER_MESSAGE}` : '上传附件')),
+                      h('span', {className: 'ma-composer-tip'}, draft.length ? draft.length + ' / 12000 · Ctrl + Enter 发送' : 'Enter 换行 · Ctrl / ⌘ + Enter 发送')),
                     h('div', {className: 'ma-composer-actions'},
                       !busy && !archived && selected && messages.some(m => m.role === 'assistant') && h(Button, {
                         type:'button', size:'sm', variant:'outline', disabled:busy || archived || selected.workspace_released || acceptPreviewBusy, onClick:openAcceptance,
@@ -1493,8 +1772,21 @@ export function createMainAgents(React, glass, Choice) {
                       h(Button, {
                         type: 'submit',
                         variant: 'filled',
-                        disabled: busy || archived || selected.workspace_released || !selected.executor_kind || !draft.trim() || sending,
-                        }, sending ? '发送中…' : busy ? '执行中…' : '发送给主 Agent'))))))),
+                        className: 'ma-send-cobalt',
+                        disabled: busy || archived || selected.workspace_released || !selected.executor_kind || (!draft.trim() && !draftAttachments.some(a => !a._uploading)) || draftAttachments.some(a => a._uploading) || sending,
+                        }, sending ? '发送中…' : draftAttachments.some(a => a._uploading) ? '附件上传中…' : busy ? '执行中…' : '发送给主 Agent'))))))),
+      previewImage && h(Modal, {
+        open: true,
+        title: previewImage.filename || '图片预览',
+        closeButton: true,
+        dismissible: true,
+        onOpenChange: open => { if (!open) setPreviewImage(null) },
+        footer: h('div', {className: 'ma-preview-footer'},
+          h('span', null, previewImage.meta || ''),
+          h('a', {href: previewImage.url, download: previewImage.filename, className: 'ma-preview-download'}, '下载原图')),
+      },
+        h('div', {className: 'ma-preview-body'},
+          h('img', {src: previewImage.url, alt: previewImage.filename}))),
       acceptOpen && h(Modal, {open:true, title:'验收通过并转入待合并', closeButton:true, dismissible:true, onOpenChange: open => { if (!open && !acceptBusy) setAcceptOpen(false) }, footer:h('div', {className:'ma-accept-modal-actions'},
         h(Button, {type:'button', disabled:acceptBusy, onClick:() => setAcceptOpen(false)}, '取消'),
         h(Button, {type:'submit', form:'ma-accept-form', variant:'filled', disabled:acceptBusy}, acceptBusy ? (acceptForm.create_pr ? '正在创建 PR 并转入待合并…' : '处理中…') : '确认验收通过并转入待合并'))},
