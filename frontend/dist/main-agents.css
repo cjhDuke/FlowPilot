@@ -638,6 +638,75 @@
   font-style: normal;
 }
 
+.ma-runtime-cell .ma-permission-choice {
+  --lg-field-glass: transparent !important;
+  --lg-field-glass-active: rgba(57, 117, 223, .08) !important;
+  --lg-field-gain: 1 !important;
+  --lg-field-saturate: 1 !important;
+  display: inline-flex !important;
+  width: auto !important;
+  max-width: 100%;
+  min-width: 0;
+  min-height: 0;
+  height: auto !important;
+  justify-content: flex-start !important;
+  padding: 0 !important;
+  border: 0 !important;
+  outline: 0;
+  border-radius: 4px;
+  background: transparent !important;
+  background-image: none !important;
+  box-shadow: none !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+  color: #254a77;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.5;
+  cursor: pointer;
+}
+
+.ma-runtime-cell .ma-permission-choice::before,
+.ma-runtime-cell .ma-permission-choice::after {
+  display: none !important;
+}
+
+.ma-runtime-cell .ma-permission-choice .choice-value {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.ma-runtime-cell .ma-permission-choice svg {
+  width: 12px !important;
+  height: 12px !important;
+  opacity: .55;
+}
+
+.ma-runtime-cell .ma-permission-choice.mode-full {
+  color: #9a4f12;
+}
+
+.ma-runtime-cell .ma-permission-choice.mode-readonly {
+  color: #526b88;
+}
+
+.ma-runtime-cell .ma-permission-choice:hover:not(:disabled) {
+  background: rgba(57, 117, 223, .08) !important;
+}
+
+.ma-runtime-cell .ma-permission-choice:focus-visible {
+  border-radius: 4px;
+  box-shadow: 0 0 0 2px rgba(57, 117, 223, .28);
+}
+
+.ma-runtime-cell .ma-permission-choice:disabled {
+  color: #71839a;
+  cursor: not-allowed;
+}
+
 .ma-run-state.ready { color: #08765c; }
 .ma-run-state.busy { color: #1f5fc9; }
 .ma-run-state.error { color: #b42318; }

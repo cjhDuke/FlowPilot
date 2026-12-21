@@ -108,7 +108,18 @@ function harnessLabel(agent) {
 }
 
 function modeLabel(agent) {
-  return agent?.execution_mode === 'readonly' ? '只读' : '可在 Worktree 读写'
+  return {
+    readonly: '只读',
+    code: '可在 Worktree 读写',
+    full: '完全访问',
+  }[agent?.execution_mode] || '可在 Worktree 读写'
+}
+
+function permissionModes(agent) {
+  if (Array.isArray(agent?.execution_modes) && agent.execution_modes.length) {
+    return agent.execution_modes
+  }
+  return agent?.execution_mode === 'full' ? ['readonly', 'code', 'full'] : ['readonly', 'code']
 }
 
 // 同一次 run_command 先记录退出码，再记录工具结果。按轮次和子任务配对，保留两条原始日志。
@@ -276,7 +287,6 @@ export function createMainAgents(React, glass, Choice) {
     const effort = draft?.effort ?? (isCurrent ? agent.reasoning_effort : selected?.reasoning_effort) ?? ''
     const apiModel = model || selected?.models?.[0] || ''
     const unchanged = isCurrent && model === (agent.model || '') && effort === (agent.reasoning_effort || '')
-      && selected.main_mode === agent.execution_mode
     const pick = item => {
       if (selected === item) return
       setPicked({id:item.id, kind:item.kind})
@@ -664,6 +674,7 @@ export function createMainAgents(React, glass, Choice) {
     const [sending, setSending] = useState(false)
     const [cancelling, setCancelling] = useState(false)
     const [selectionBusy, setSelectionBusy] = useState('')
+    const [permissionBusy, setPermissionBusy] = useState(false)
     const [syncing, setSyncing] = useState(false)
     const conversation = useRef(null)
     const follow = useRef(true)
@@ -679,6 +690,7 @@ export function createMainAgents(React, glass, Choice) {
     const [commitBusy, setCommitBusy] = useState(false)
     const [commitOpen, setCommitOpen] = useState(false)
     const [commitForm, setCommitForm] = useState({title:'', body:''})
+    const [commitGeneratedBy, setCommitGeneratedBy] = useState('')
     const [commitMainWorktree, setCommitMainWorktree] = useState(false)
     const [commitConfirmed, setCommitConfirmed] = useState(false)
     const [acceptPreviewBusy, setAcceptPreviewBusy] = useState(false)
@@ -900,6 +912,31 @@ export function createMainAgents(React, glass, Choice) {
       }
     }
 
+    async function changePermission(executionMode) {
+      const current = selected?.execution_mode || 'code'
+      if (!selectedId || permissionBusy || !executionMode || executionMode === current) return
+      if (executionMode === 'full' && !window.confirm(
+        '完全访问将允许主 Agent 读取和修改当前 Worktree 以外的文件。确定只为当前会话开启吗？',
+      )) return
+      setPermissionBusy(true)
+      setError('')
+      try {
+        await request(`/main-agents/${selectedId}/permissions`, {
+          method: 'PUT',
+          body: JSON.stringify({execution_mode: executionMode}),
+        })
+        if (selectedRef.current !== selectedId) return
+        setNotice(executionMode === 'full'
+          ? '当前会话已切换为完全访问，下一条消息生效。'
+          : `当前会话已切换为${modeLabel({execution_mode: executionMode})}，下一条消息生效。`)
+        await Promise.all([loadDetail(selectedId), loadAgents('', true)])
+      } catch (problem) {
+        setError(problem.message || String(problem))
+      } finally {
+        setPermissionBusy(false)
+      }
+    }
+
     async function sendMessage(event) {
       event.preventDefault()
       const content = draft.trim()
@@ -929,6 +966,7 @@ export function createMainAgents(React, glass, Choice) {
         const data = await request(`/main-agents/${encodeURIComponent(selectedId)}/commit-preview`)
         if (selectedRef.current !== selectedId) return
         setCommitForm({title:data.title || '', body:data.body || ''})
+        setCommitGeneratedBy(data.generated_by || '')
         setCommitMainWorktree(Boolean(data.main_worktree))
         setCommitConfirmed(!data.main_worktree)
         setCommitOpen(true)
@@ -1290,8 +1328,20 @@ export function createMainAgents(React, glass, Choice) {
                   h('span', null, '执行方式'),
                   h('strong', null, harnessLabel(selected))),
                 h('div', {className: 'ma-runtime-cell'},
-                  h('span', null, '运行模式'),
-                  h('strong', null, selected.executor_kind ? modeLabel(selected) : '待选择执行器')),
+                  h('span', null, '会话权限'),
+                  selected.executor_kind && permissionModes(selected).length > 1
+                    ? h(Choice, {
+                        className: `ma-permission-choice mode-${selected.execution_mode || 'code'}`,
+                        items: permissionModes(selected).map(mode => ({
+                          value: mode,
+                          label: modeLabel({execution_mode: mode}),
+                        })),
+                        value: selected.execution_mode || 'code',
+                        disabled: permissionBusy || busy || archived,
+                        'aria-label': '当前会话权限',
+                        onValueChange: changePermission,
+                      })
+                    : h('strong', null, selected.executor_kind ? modeLabel(selected) : '待选择执行器')),
                 h('div', {className: 'ma-runtime-cell'},
                   h('span', null, '本次运行'),
                   h('strong', {className: `ma-run-state ${runStatusOf(selected).tone}`},
@@ -1434,17 +1484,17 @@ export function createMainAgents(React, glass, Choice) {
                     h('span', null, draft.length ? draft.length + ' / 12000 · Ctrl + Enter 发送' : 'Enter 换行 · Ctrl / ⌘ + Enter 发送'),
                     h('div', {className: 'ma-composer-actions'},
                       !busy && !archived && selected && messages.some(m => m.role === 'assistant')
-                        && !['ready', 'done'].includes(selected.requirement_status) && h(React.Fragment, null,
+                        && selected.requirement_status !== 'done' && h(React.Fragment, null,
                           h(Button, {
                             type:'button', size:'sm', variant:'outline',
                             disabled:busy || archived || selected.workspace_released || commitPreviewBusy,
                             onClick:openCommit,
-                          }, commitPreviewBusy ? '加载 Commit 信息…' : 'Commit'),
+                          }, commitPreviewBusy ? '生成 Commit 文案…' : 'Commit'),
                           h(Button, {
                             type:'button', size:'sm', variant:'outline',
                             disabled:busy || archived || selected.workspace_released || acceptPreviewBusy,
                             onClick:openAcceptance,
-                          }, acceptPreviewBusy ? '加载 PR 信息…' : 'PR')),
+                          }, acceptPreviewBusy ? '生成 PR 文案…' : 'PR')),
                       busy && h(Button, {
                         type: 'button',
                         size: 'sm',
@@ -1459,7 +1509,9 @@ export function createMainAgents(React, glass, Choice) {
       commitOpen && h(Modal, {open:true, title:'Commit 改动', closeButton:true, dismissible:true, onOpenChange: open => { if (!open && !commitBusy) setCommitOpen(false) }, footer:h('div', {className:'ma-accept-modal-actions'},
         h(Button, {type:'button', disabled:commitBusy, onClick:() => setCommitOpen(false)}, '取消'),
         h(Button, {type:'submit', form:'ma-commit-form', variant:'filled', disabled:commitBusy || !commitForm.title.trim() || (commitMainWorktree && !commitConfirmed)}, commitBusy ? '提交中…' : '确认 Commit'))},
-        h('div', {className:'ma-accept-source'}, '已根据当前工作树尚未提交的改动生成 Commit 标题和说明，可直接编辑。'),
+        h('div', {className:'ma-accept-source'},
+          `${commitGeneratedBy || '主 Agent'} 已结合最近对话与当前工作树未提交的改动生成 Commit 标题和说明`
+          + '（临时只读分析，不写入原对话），可直接编辑。'),
         commitMainWorktree && h('div', {className:'ma-commit-warning', role:'alert'},
           h('strong', null, '当前为仓库主工作树'),
           h('p', null, '确认后会提交当前工作树中的全部未提交改动，请先在 Git 树核对差异，避免带入无关文件。'),
@@ -1475,9 +1527,14 @@ export function createMainAgents(React, glass, Choice) {
       acceptOpen && h(Modal, {open:true, title:acceptPreview?.matched ? '更新并绑定 PR' : '创建 PR', closeButton:true, dismissible:true, onOpenChange: open => { if (!open && !acceptBusy) setAcceptOpen(false) }, footer:h('div', {className:'ma-accept-modal-actions'},
         h(Button, {type:'button', disabled:acceptBusy, onClick:() => setAcceptOpen(false)}, '取消'),
         h(Button, {type:'submit', form:'ma-accept-form', variant:'filled', disabled:acceptBusy || !acceptForm.pr_title.trim()}, acceptBusy ? '处理中…' : acceptPreview?.matched ? '更新并绑定 PR' : '创建 PR'))},
-        h('div', {className:'ma-accept-source'}, acceptPreview?.matched
-          ? `已匹配现有 PR #${acceptPreview.pr_number || ''}；将按当前分支相对 ${acceptPreview.pr_base || 'main'} 的真实差异更新标题与正文，并绑定对应需求。`
-          : '已按当前分支相对 main 的真实差异生成 PR 标题和正文，包含新增、修改、删除的功能以及测试概要；确认后推送到 GitHub。'),
+        h('div', {className:'ma-accept-source'},
+          `${acceptPreview?.generated_by || '主 Agent'} `
+          + (acceptPreview?.matched
+            ? `已重新读取最近对话与当前分支相对 ${acceptPreview?.pr_base || 'main'} 的全部改动并更新标题与正文`
+            : `已结合最近对话与当前分支相对 ${acceptPreview?.pr_base || 'main'} 的全部改动生成标题和正文，包含背景、改动内容、兼容性说明与验证结果`)
+          + '（临时只读分析，不写入原对话）。'),
+        acceptPreview?.matched && h('div', {className:'ma-accept-source'},
+          `将更新现有 PR #${acceptPreview.pr_number || ''}；确认后推送到 GitHub。`),
         h('form', {id:'ma-accept-form', className:'ma-accept-form', onSubmit:submitAcceptance},
           h('label', null, 'PR 标题', h(Input, {value:acceptForm.pr_title, onValueChange: value => setAcceptForm({...acceptForm, pr_title:value})})),
           h('label', null, 'PR 正文', h('textarea', {rows:16, value:acceptForm.pr_body, onChange:e => setAcceptForm({...acceptForm, pr_body:e.target.value})})),

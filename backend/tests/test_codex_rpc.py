@@ -169,20 +169,23 @@ def test_subscription_session_environment(monkeypatch):
         codex_adapter.execute("hello")
 
 
-def main_thread_result(*, mode="readonly", cwd="/work", **overrides):
-    sandbox = (
-        {"type": "readOnly", "networkAccess": False}
-        if mode == "readonly"
-        else {
+def main_thread_result(
+    *, mode="readonly", cwd="/work", ephemeral=False, **overrides,
+):
+    if mode == "readonly":
+        sandbox = {"type": "readOnly", "networkAccess": False}
+    elif mode == "full":
+        sandbox = {"type": "dangerFullAccess"}
+    else:
+        sandbox = {
             "type": "workspaceWrite",
             "writableRoots": [cwd],
             "networkAccess": False,
             "excludeTmpdirEnvVar": True,
             "excludeSlashTmp": True,
         }
-    )
     return {
-        "thread": {"id": "thread-main", "ephemeral": False, "cwd": cwd},
+        "thread": {"id": "thread-main", "ephemeral": ephemeral, "cwd": cwd},
         "cwd": cwd,
         "runtimeWorkspaceRoots": [cwd],
         "approvalPolicy": "never",
@@ -198,6 +201,9 @@ def test_main_agent_thread_check_enforces_bound_worktree_and_mode():
     assert check_main_agent_thread(
         main_thread_result(mode="code"), mode="code", cwd="/work",
     ) == "thread-main"
+    assert check_main_agent_thread(
+        main_thread_result(mode="full"), mode="full", cwd="/work",
+    ) == "thread-main"
 
     with pytest.raises(ProtocolError):
         check_main_agent_thread(
@@ -209,10 +215,26 @@ def test_main_agent_thread_check_enforces_bound_worktree_and_mode():
         )
     with pytest.raises(ProtocolError):
         check_main_agent_thread(
+            main_thread_result(mode="code"), mode="full", cwd="/work",
+        )
+    with pytest.raises(ProtocolError):
+        check_main_agent_thread(
             main_thread_result(approvalPolicy="on-request"),
             mode="readonly",
             cwd="/work",
         )
+
+
+def test_main_agent_thread_check_allows_ephemeral_draft_threads_only_explicitly():
+    result = main_thread_result(ephemeral=True)
+    with pytest.raises(ProtocolError):
+        check_main_agent_thread(result, mode="readonly", cwd="/work")
+    assert check_main_agent_thread(
+        result,
+        mode="readonly",
+        cwd="/work",
+        allow_ephemeral=True,
+    ) == "thread-main"
 
 
 def test_main_agent_session_routes_only_explicit_dynamic_tool_requests():

@@ -13,7 +13,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import threading
-from time import monotonic
+from time import monotonic, sleep
 
 import codex_adapter
 from codex_rpc import (
@@ -99,6 +99,8 @@ def _sandbox_policy(worktree: str, mode: str) -> dict:
             "excludeTmpdirEnvVar": False,
             "excludeSlashTmp": False,
         }
+    if mode == "full":
+        return {"type": "dangerFullAccess"}
     raise MainAgentRuntimeError("主 Agent 权限模式无效。")
 
 
@@ -187,6 +189,34 @@ def _turn_params(
     return params
 
 
+def _resume_external_thread(
+    session,
+    params: dict,
+    *,
+    deadline: float,
+) -> dict:
+    attempts = 3
+    for attempt in range(attempts):
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutError("thread/resume 响应超时")
+        try:
+            return session.rpc(
+                "thread/resume",
+                params,
+                timeout=min(60.0, remaining),
+            )
+        except ProtocolError as exc:
+            detail = str(exc).lower()
+            if "already has an active writer" not in detail or attempt + 1 >= attempts:
+                raise
+            remaining = deadline - monotonic()
+            if remaining <= 0.05:
+                raise
+            sleep(min(0.25 * (2 ** attempt), remaining))
+    raise ProtocolError("thread/resume 失败")
+
+
 def run_turn(
     *,
     worktree: str,
@@ -198,6 +228,7 @@ def run_turn(
     external_session_id: str = "",
     model: str = "",
     reasoning_effort: str = "",
+    ephemeral: bool = False,
     timeout: float = DEFAULT_TIMEOUT,
     binary: str = "",
     on_event=None,
@@ -208,7 +239,7 @@ def run_turn(
     env_overrides: dict[str, str] | None = None,
 ) -> dict:
     """Run one structured turn and return after a terminal event or interruption."""
-    if mode not in ("readonly", "code"):
+    if mode not in ("readonly", "code", "full"):
         raise MainAgentRuntimeError("主 Agent 权限模式无效。")
     worktree_path = Path(worktree)
     if not worktree_path.is_dir():
@@ -487,23 +518,25 @@ def run_turn(
         }
         if mode == "readonly":
             common["sandbox"] = "read-only"
-        else:
+        elif mode == "code":
             # Codex CLI 0.177.x maps the legacy "workspace-write" SandboxMode to
             # readOnly on Windows. The named :workspace permission profile is the
             # supported way to request the same workspace boundary there.
             common["permissions"] = ":workspace"
+        else:
+            common["permissions"] = ":danger-full-access"
         if model:
             common["model"] = model
         if external_session_id:
             try:
-                thread_result = session.rpc(
-                    "thread/resume",
+                thread_result = _resume_external_thread(
+                    session,
                     {
                         "threadId": external_session_id,
                         **common,
                         "excludeTurns": True,
                     },
-                    timeout=min(60.0, max(0.05, deadline - monotonic())),
+                    deadline=deadline,
                 )
             except (ProtocolError, TimeoutError) as exc:
                 raise MainAgentResumeError(
@@ -533,13 +566,14 @@ def run_turn(
                 "thread/start",
                 {
                     **common,
-                    "ephemeral": False,
+                    "ephemeral": bool(ephemeral),
                     "dynamicTools": tools,
                 },
                 timeout=min(60.0, max(0.05, deadline - monotonic())),
             )
             thread_id = check_main_agent_thread(
                 thread_result, mode=mode, cwd=worktree_text,
+                allow_ephemeral=ephemeral,
             )
             state["thread_id"] = thread_id
             emit({

@@ -4,6 +4,7 @@ import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
@@ -103,10 +104,79 @@ def _awaiting(client, session_id):
         conn.commit()
 
 
+def _enable_draft_agent(client, agent_id, monkeypatch, *, commit=None, pr=None, calls=None):
+    with client.app.state.connect() as conn:
+        conn.execute(
+            """UPDATE wb_main_agent
+               SET executor_kind='cli', executor_id='codex', executor_name='Codex CLI',
+                   execution_mode='code', status='waiting', last_error='',
+                   external_session_id='thread-original',
+                   external_turn_id='turn-original', updated='2026-12-21T00:00:00+00:00'
+               WHERE id=?""",
+            (agent_id,),
+        )
+        conn.commit()
+    recorded = calls if calls is not None else []
+    commit_reply = commit or {
+        "title": "feat: 根据真实差异生成 Commit 文案",
+        "body": "## 本次改动\n- 根据当前未提交改动的真实差异生成说明。",
+    }
+    pr_reply = pr or {
+        "title": "feat: 根据真实差异生成 PR 文案",
+        "background": "根据需求上下文与分支完整代码差异整理本次改动。",
+        "changes": ["新增并调整了需求相关的真实功能。"],
+        "compatibility": ["未发现明确的破坏性接口或数据格式变更。"],
+    }
+
+    def fake_run_turn(**kwargs):
+        recorded.append(kwargs)
+        prompt_text = str(kwargs.get("user_input") or "")
+        reply = pr_reply if "生成 PR 标题和说明" in prompt_text else commit_reply
+        return {
+            "reply": json.dumps(reply, ensure_ascii=False),
+            "external_session_id": "thread-ephemeral",
+            "external_turn_id": "turn-ephemeral",
+        }
+
+    monkeypatch.setattr(main_agents.codex_main_agent, "run_turn", fake_run_turn)
+    return recorded, commit_reply, pr_reply
+
+
+def _agent_state(client, agent_id):
+    with client.app.state.connect() as conn:
+        row = conn.execute(
+            "SELECT status, external_session_id, external_turn_id FROM wb_main_agent WHERE id=?",
+            (agent_id,),
+        ).fetchone()
+        count = conn.execute(
+            "SELECT COUNT(*) FROM wb_main_agent_message WHERE agent_id=?",
+            (agent_id,),
+        ).fetchone()[0]
+    return dict(row), count
+
+
+def _insert_dialogue(client, agent_id, role, content):
+    with client.app.state.connect() as conn:
+        conn.execute(
+            """INSERT INTO wb_main_agent_message(id,agent_id,role,content,metadata,created)
+               VALUES(?,?,?,?,?,?)""",
+            (
+                str(uuid4()), agent_id, role, content, "{}",
+                "2026-12-21T00:00:00+00:00",
+            ),
+        )
+        conn.commit()
+
+
 def test_kanban_pr_fields_and_main_agent_acceptance(tmp_path, monkeypatch):
     client = _client(tmp_path)
     root, worktree = _repo(tmp_path)
     _git(worktree, "checkout", "-b", "feature/x")
+    (worktree / "feature.py").write_text(
+        "def kanban_pr_field():\n    return 'ok'\n", encoding="utf-8",
+    )
+    _git(worktree, "add", "feature.py")
+    _git(worktree, "commit", "-m", "feat: 增加看板 PR 字段")
     card = client.post("/api/kanban", json={"title": "Requirement title"}).json()
     fields = {"pr_number": 12, "pr_url": "https://github.test/pr/12", "pr_title": "标题", "pr_body": "描述", "pr_base": "main", "pr_head": "feature/x", "pr_state": "open"}
     response = client.patch(f"/api/kanban/{card['id']}", json=fields)
@@ -116,18 +186,33 @@ def test_kanban_pr_fields_and_main_agent_acceptance(tmp_path, monkeypatch):
         conn.execute("UPDATE requirement SET status='doing',branch='feature/x',worktree=?,project_repo=?,github_number=73,github_url='https://github.test/issues/73',detail='Issue requirement details',pr_title='',pr_body='' WHERE id=?", (str(worktree), str(root), card["id"]))
         conn.commit()
     agent_id = main_agents.ensure_for_requirement(client.app.state.connect, card["id"])["id"]
+    calls, _, pr_reply = _enable_draft_agent(client, agent_id, monkeypatch)
+    state_before, count_before = _agent_state(client, agent_id)
     pr = {"number": 88, "html_url": "https://github.test/pr/88", "title": "匹配 PR", "body": "PR 内容", "state": "open", "base": {"ref": "main"}, "head": {"ref": "feature/x"}}
     monkeypatch.setattr(main_agents.github_pr, "list_pulls", lambda *a, **k: {"pulls": [pr]})
     preview = client.get(f"/api/workbench/main-agents/{agent_id}/acceptance-preview").json()
     assert preview["matched"] and preview["source"] == "github_pr"
     assert preview["pr_number"] == 88
-    assert preview["pr_title"] == "Requirement title"
+    assert preview["pr_title"] == pr_reply["title"]
+    assert preview["generated_by"].startswith("Codex CLI")
+    assert "- 需求：Requirement title" in preview["pr_body"]
     assert "Closes #73" in preview["pr_body"]
+    assert "kanban_pr_field" in calls[0]["user_input"]
+    assert "feat: 增加看板 PR 字段" in calls[0]["user_input"]
+    assert calls[0]["ephemeral"] is True
+    assert calls[0]["external_session_id"] == ""
+    assert calls[0]["mode"] == "readonly"
+    assert calls[0]["tools"] == []
     monkeypatch.setattr(main_agents.github_pr, "list_pulls", lambda *a, **k: {"pulls": []})
     preview = client.get(f"/api/workbench/main-agents/{agent_id}/acceptance-preview").json()
     assert preview["matched"] is False and preview["source"] == "issue"
     assert preview["pr_number"] is None
-    assert "Requirement title" in preview["pr_title"] and "Closes #73" in preview["pr_body"]
+    assert preview["pr_title"] == pr_reply["title"]
+    assert "- 需求：Requirement title" in preview["pr_body"]
+    assert "Closes #73" in preview["pr_body"]
+    state_after, count_after = _agent_state(client, agent_id)
+    assert state_after == state_before
+    assert count_after == count_before
     accepted = client.post(f"/api/workbench/main-agents/{agent_id}/accept", json={**{k: preview[k] for k in fields}, "create_pr": False})
     assert accepted.status_code == 200, accepted.text
     assert accepted.json()["requirement"]["status"] == "ready"
@@ -161,20 +246,26 @@ def test_acceptance_creates_real_pr_and_saves_details(tmp_path, monkeypatch):
     assert calls[0].push and calls[0].head == "feature/conflict"
 
 
-def test_acceptance_draft_uses_main_diff_and_recorded_tests(tmp_path, monkeypatch):
+def test_acceptance_preview_calls_ephemeral_main_agent_with_diff_and_dialogue(
+    tmp_path, monkeypatch,
+):
     client = _client(tmp_path)
     root, worktree = _repo(tmp_path)
-    (worktree / "feature.txt").write_text("new result\n", encoding="utf-8")
-    _git(worktree, "add", "feature.txt")
-    _git(worktree, "commit", "-m", "feat: 增加真实功能结果")
+    (worktree / "feature.py").write_text(
+        "def run_cli_only():\n    return True\n",
+        encoding="utf-8",
+    )
+    _git(worktree, "add", "feature.py")
+    _git(worktree, "commit", "-m", "补充执行器能力")
     card = client.post("/api/kanban", json={
-        "title": "需求原始标题", "detail": "需求原始描述", "project_repo": str(root),
+        "title": "仅允许 CLI 作为执行器",
+        "detail": "模型 API 不再作为执行器。",
+        "project_repo": str(root),
     }).json()
     with client.app.state.connect() as conn:
         conn.execute(
             """UPDATE requirement
-               SET status='doing',branch='feature/conflict',worktree=?,project_repo=?,
-                   github_number=73,detail='需求原始描述'
+               SET status='doing',branch='feature/conflict',worktree=?,project_repo=?
                WHERE id=?""",
             (str(worktree), str(root), card["id"]),
         )
@@ -182,6 +273,80 @@ def test_acceptance_draft_uses_main_diff_and_recorded_tests(tmp_path, monkeypatc
     agent_id = main_agents.ensure_for_requirement(
         client.app.state.connect, card["id"],
     )["id"]
+    _insert_dialogue(
+        client, agent_id, "user",
+        "把模型 API 从执行器移除，只保留纯文本用途。",
+    )
+    _insert_dialogue(
+        client, agent_id, "assistant",
+        "已移除 API 执行器，保留需求拆解等纯文本功能。",
+    )
+    calls, _, pr_reply = _enable_draft_agent(client, agent_id, monkeypatch)
+    state_before, count_before = _agent_state(client, agent_id)
+    monkeypatch.setattr(main_agents.github_pr, "list_pulls", lambda *a, **k: {"pulls": []})
+
+    preview = client.get(
+        f"/api/workbench/main-agents/{agent_id}/acceptance-preview",
+    ).json()
+    assert preview["pr_title"] == pr_reply["title"]
+    assert preview["generated_by"].startswith("Codex CLI")
+    body = preview["pr_body"]
+    assert "## 背景" in body
+    assert "- 需求：仅允许 CLI 作为执行器" in body
+    assert "模型 API 不再作为执行器。" in body
+    assert "根据需求上下文与分支完整代码差异整理本次改动。" in body
+    assert "新增并调整了需求相关的真实功能。" in body
+    assert "未发现明确的破坏性接口或数据格式变更。" in body
+    assert "## 改动内容" in body
+    assert "## 兼容性说明" in body
+    assert "## 验证结果" in body
+    assert "未检测到可统计的自动化测试结果。" in body
+
+    call = calls[0]
+    assert call["ephemeral"] is True
+    assert call["external_session_id"] == ""
+    assert call["mode"] == "readonly"
+    assert call["tools"] == []
+    prompt = call["user_input"]
+    assert "feature.py" in prompt
+    assert "run_cli_only" in prompt
+    assert "补充执行器能力" in prompt
+    assert "模型 API 不再作为执行器。" in prompt
+    assert "把模型 API 从执行器移除，只保留纯文本用途。" in prompt
+    assert "已移除 API 执行器，保留需求拆解等纯文本功能。" in prompt
+    assert "代码差异和提交记录是主要事实依据" in prompt
+    assert "最近对话只用于辅助理解背景" in prompt
+    state_after, count_after = _agent_state(client, agent_id)
+    assert state_after == state_before
+    assert count_after == count_before
+
+
+def test_acceptance_draft_uses_main_diff_and_recorded_tests(tmp_path, monkeypatch):
+    client = _client(tmp_path)
+    root, worktree = _repo(tmp_path)
+    (worktree / "feature.txt").write_text("new result\n", encoding="utf-8")
+    _git(worktree, "add", "feature.txt")
+    _git(worktree, "commit", "-m", "feat: 增加真实功能结果")
+    card = client.post("/api/kanban", json={
+        "title": "需求原始标题",
+        "detail": "需求原始描述\n需要兼容旧配置与历史缓存。",
+        "project_repo": str(root),
+    }).json()
+    with client.app.state.connect() as conn:
+        conn.execute(
+            """UPDATE requirement
+               SET status='doing',branch='feature/conflict',worktree=?,project_repo=?,
+                   github_number=73,github_url='https://github.test/issues/73',
+                   detail='需求原始描述
+需要兼容旧配置与历史缓存。'
+               WHERE id=?""",
+            (str(worktree), str(root), card["id"]),
+        )
+        conn.commit()
+    agent_id = main_agents.ensure_for_requirement(
+        client.app.state.connect, card["id"],
+    )["id"]
+    calls, _, pr_draft = _enable_draft_agent(client, agent_id, monkeypatch)
     with client.app.state.connect() as conn:
         conn.execute(
             """INSERT INTO wb_main_agent_event(
@@ -204,13 +369,29 @@ def test_acceptance_draft_uses_main_diff_and_recorded_tests(tmp_path, monkeypatc
     preview = client.get(
         f"/api/workbench/main-agents/{agent_id}/acceptance-preview",
     ).json()
-    assert preview["pr_title"] == "feat: 增加真实功能结果"
-    assert "## 实现结果" in preview["pr_body"]
-    assert "feat: 增加真实功能结果" in preview["pr_body"]
-    assert "`feature.txt`" in preview["pr_body"]
-    assert "## 测试结果" in preview["pr_body"]
-    assert "通过 2/2" in preview["pr_body"]
-    assert "需求原始描述" not in preview["pr_body"]
+    body = preview["pr_body"]
+    assert preview["pr_title"] == pr_draft["title"]
+    headings = ["## 背景", "## 改动内容", "## 兼容性说明", "## 验证结果"]
+    assert [body.index(heading) for heading in headings] == sorted(
+        body.index(heading) for heading in headings
+    )
+    assert "- 需求：需求原始标题" in body
+    assert f"- 看板需求：`{card['id']}`" in body
+    assert "- 关联 Issue：#73（[查看 Issue](https://github.test/issues/73)）" in body
+    assert "需求原始描述" in body
+    assert "需要兼容旧配置与历史缓存。" in body
+    assert "Closes #73" in body
+    assert pr_draft["background"] in body
+    assert f"- {pr_draft['changes'][0]}" in body
+    assert f"- {pr_draft['compatibility'][0]}" in body
+    assert "通过 2/2" in body
+    assert "## 实现结果" not in body
+    assert "## 新增功能" not in body
+    assert "## 测试结果" not in body
+    prompt = calls[0]["user_input"]
+    assert "feature.txt" in prompt
+    assert "new result" in prompt
+    assert "feat: 增加真实功能结果" in prompt
 
     created = []
     def create(conn, body):
@@ -228,6 +409,7 @@ def test_acceptance_draft_uses_main_diff_and_recorded_tests(tmp_path, monkeypatc
         json={"create_pr": True},
     )
     assert accepted.status_code == 200, accepted.text
+    assert len(calls) == 2
     assert created[0].title == preview["pr_title"]
     assert created[0].body == preview["pr_body"]
     assert accepted.json()["requirement"]["status"] == "ready"
@@ -255,6 +437,9 @@ def test_commit_preview_commits_current_changes_before_pr(tmp_path, monkeypatch)
     agent_id = main_agents.ensure_for_requirement(
         client.app.state.connect, card["id"],
     )["id"]
+    calls, commit_reply, pr_reply = _enable_draft_agent(
+        client, agent_id, monkeypatch,
+    )
     with client.app.state.connect() as conn:
         conn.execute(
             """INSERT INTO wb_main_agent_event(
@@ -291,12 +476,17 @@ def test_commit_preview_commits_current_changes_before_pr(tmp_path, monkeypatch)
     )
     assert preview.status_code == 200, preview.text
     data = preview.json()
-    assert data["title"] == "feat: 增加构建能力"
+    assert data["title"] == commit_reply["title"]
     assert "## 本次改动" in data["body"]
-    assert "完成「增加构建能力」" in data["body"]
-    assert "README.md" not in data["body"]
-    assert "feature.py" not in data["body"]
-    assert "build_feature" not in data["body"]
+    assert "根据当前未提交改动的真实差异生成说明。" in data["body"]
+    assert data["generated_by"].startswith("Codex CLI")
+    prompt = calls[0]["user_input"]
+    assert "README.md" in prompt
+    assert "feature.py" in prompt
+    assert "build_feature" in prompt
+    assert calls[0]["ephemeral"] is True
+    assert calls[0]["external_session_id"] == ""
+    assert calls[0]["mode"] == "readonly"
     assert "## 新增功能" not in data["body"]
     assert "## 测试结果" in data["body"]
     assert "pytest：通过 4/4" in data["body"]
@@ -337,12 +527,185 @@ def test_commit_preview_commits_current_changes_before_pr(tmp_path, monkeypatch)
     pr_preview = client.get(
         f"/api/workbench/main-agents/{agent_id}/acceptance-preview",
     ).json()
-    assert pr_preview["pr_title"] == data["title"]
-    assert "## 新增功能" in pr_preview["pr_body"]
-    assert "## 修改功能" in pr_preview["pr_body"]
-    assert "## 测试结果" in pr_preview["pr_body"]
+    assert pr_preview["pr_title"] == pr_reply["title"]
+    assert "## 背景" in pr_preview["pr_body"]
+    assert "## 改动内容" in pr_preview["pr_body"]
+    assert "## 兼容性说明" in pr_preview["pr_body"]
+    assert "## 验证结果" in pr_preview["pr_body"]
+    assert "## 新增功能" not in pr_preview["pr_body"]
+    assert "## 修改功能" not in pr_preview["pr_body"]
+    assert "## 测试结果" not in pr_preview["pr_body"]
+    assert pr_reply["background"] in pr_preview["pr_body"]
+    assert "- 新增并调整了需求相关的真实功能。" in pr_preview["pr_body"]
     assert "通过 4/4" in pr_preview["pr_body"]
     assert "通过 3/3" in pr_preview["pr_body"]
+
+
+def test_commit_draft_uses_real_main_agent_with_full_diff_and_dialogue(
+    tmp_path, monkeypatch,
+):
+    client = _client(tmp_path)
+    root, worktree = _repo(tmp_path)
+    (worktree / "backend").mkdir(exist_ok=True)
+    (worktree / "backend" / "codex_main_agent.py").write_text(
+        "def _sandbox_policy():\n    return 'full'\n\n"
+        "def _resume_external_thread():\n    return True\n",
+        encoding="utf-8",
+    )
+    (worktree / "backend" / "main_agents.py").write_text(
+        "def update_main_agent_permissions():\n    return True\n\n"
+        "def _acceptance_pr_draft():\n    return True\n",
+        encoding="utf-8",
+    )
+    (worktree / "frontend" / "dist").mkdir(parents=True, exist_ok=True)
+    (worktree / "frontend" / "dist" / "main-agents.js").write_text(
+        "function changePermission() { return true }\n",
+        encoding="utf-8",
+    )
+    card = client.post("/api/kanban", json={
+        "title": "修改与同步需求看板",
+        "detail": "这是旧需求标题，不代表本次真实代码改动。",
+        "project_repo": str(root),
+    }).json()
+    with client.app.state.connect() as conn:
+        conn.execute(
+            """UPDATE requirement
+               SET status='doing',branch='feature/conflict',worktree=?,project_repo=?
+               WHERE id=?""",
+            (str(worktree), str(root), card["id"]),
+        )
+        conn.commit()
+    agent_id = main_agents.ensure_for_requirement(
+        client.app.state.connect, card["id"],
+    )["id"]
+    commit_reply = {
+        "title": "fix(agent): 调整权限与验收交互",
+        "body": "## 本次改动\n- 调整主 Agent 权限设置、验收文案和前端交互。",
+    }
+    calls, _, _ = _enable_draft_agent(
+        client, agent_id, monkeypatch, commit=commit_reply,
+    )
+    _insert_dialogue(
+        client, agent_id, "user",
+        "权限 UI 太丑，生成说明时也要参考真实差异。",
+    )
+    state_before, count_before = _agent_state(client, agent_id)
+
+    preview = client.get(
+        f"/api/workbench/main-agents/{agent_id}/commit-preview",
+    ).json()
+    assert preview["title"] == commit_reply["title"]
+    assert "调整主 Agent 权限设置、验收文案和前端交互。" in preview["body"]
+    assert "完成「修改与同步需求看板」" not in preview["body"]
+    prompt = calls[0]["user_input"]
+    for expected in (
+        "backend/codex_main_agent.py",
+        "_sandbox_policy",
+        "_resume_external_thread",
+        "backend/main_agents.py",
+        "update_main_agent_permissions",
+        "_acceptance_pr_draft",
+        "frontend/dist/main-agents.js",
+        "changePermission",
+        "权限 UI 太丑，生成说明时也要参考真实差异。",
+        "代码差异是主要事实依据",
+    ):
+        assert expected in prompt
+    assert "最近对话只用于辅助理解意图" in prompt
+    assert calls[0]["ephemeral"] is True
+    assert calls[0]["external_session_id"] == ""
+    assert calls[0]["mode"] == "readonly"
+    state_after, count_after = _agent_state(client, agent_id)
+    assert state_after == state_before
+    assert count_after == count_before
+
+
+def test_pr_preview_rebuilds_all_branch_changes_after_additional_commit(
+    tmp_path, monkeypatch,
+):
+    client = _client(tmp_path)
+    root, worktree = _repo(tmp_path)
+    (worktree / "first.py").write_text(
+        "def first_change():\n    return 'first'\n",
+        encoding="utf-8",
+    )
+    _git(worktree, "add", "first.py")
+    _git(worktree, "commit", "-m", "feat: 第一轮改动")
+    card = client.post("/api/kanban", json={
+        "title": "持续更新同一个 PR",
+        "detail": "PR 每次打开都应包含分支相对 main 的全部改动。",
+        "project_repo": str(root),
+    }).json()
+    with client.app.state.connect() as conn:
+        conn.execute(
+            """UPDATE requirement
+               SET status='doing',branch='feature/conflict',worktree=?,project_repo=?
+               WHERE id=?""",
+            (str(worktree), str(root), card["id"]),
+        )
+        conn.commit()
+    agent_id = main_agents.ensure_for_requirement(
+        client.app.state.connect, card["id"],
+    )["id"]
+    calls, _, pr_reply = _enable_draft_agent(client, agent_id, monkeypatch)
+    monkeypatch.setattr(main_agents.github_pr, "list_pulls", lambda *a, **k: {"pulls": []})
+
+    def create(conn, body):
+        return {
+            "pull": {
+                "number": 101, "html_url": "https://github.test/pr/101",
+                "title": body.title, "body": body.body, "state": "open",
+                "base": {"ref": body.base}, "head": {"ref": body.head},
+            },
+        }
+
+    monkeypatch.setattr(main_agents.github_pr, "create_pull", create)
+    first_preview = client.get(
+        f"/api/workbench/main-agents/{agent_id}/acceptance-preview",
+    ).json()
+    assert first_preview["pr_title"] == pr_reply["title"]
+    assert "first_change" in calls[0]["user_input"]
+    assert "second_change" not in calls[0]["user_input"]
+    accepted = client.post(
+        f"/api/workbench/main-agents/{agent_id}/accept",
+        json={
+            "create_pr": True,
+            "pr_title": first_preview["pr_title"],
+            "pr_body": first_preview["pr_body"],
+            "pr_head": "feature/conflict",
+            "pr_base": "main",
+        },
+    )
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["requirement"]["status"] == "ready"
+
+    (worktree / "second.py").write_text(
+        "def second_change():\n    return 'second'\n",
+        encoding="utf-8",
+    )
+    second_commit = client.get(
+        f"/api/workbench/main-agents/{agent_id}/commit-preview",
+    )
+    assert second_commit.status_code == 200, second_commit.text
+    committed = client.post(
+        f"/api/workbench/main-agents/{agent_id}/commit",
+        json={
+            "title": second_commit.json()["title"],
+            "body": second_commit.json()["body"],
+        },
+    )
+    assert committed.status_code == 200, committed.text
+    assert committed.json()["requirement"]["status"] == "ready"
+    second_preview = client.get(
+        f"/api/workbench/main-agents/{agent_id}/acceptance-preview",
+    ).json()
+    assert second_preview["pr_title"] == pr_reply["title"]
+    second_prompt = calls[-1]["user_input"]
+    assert "first_change" in second_prompt
+    assert "second_change" in second_prompt
+    assert "feat: 第一轮改动" in second_prompt
+    assert "## 改动内容" in second_preview["pr_body"]
+    assert "## 验证结果" in second_preview["pr_body"]
 
 
 def test_pr_button_updates_matched_pr_with_main_diff_content(tmp_path, monkeypatch):
@@ -368,6 +731,7 @@ def test_pr_button_updates_matched_pr_with_main_diff_content(tmp_path, monkeypat
     agent_id = main_agents.ensure_for_requirement(
         client.app.state.connect, card["id"],
     )["id"]
+    calls, _, pr_reply = _enable_draft_agent(client, agent_id, monkeypatch)
     existing = {
         "number": 77, "html_url": "https://github.test/pr/77",
         "title": "旧 PR 标题", "body": "旧 PR 正文", "state": "open",
@@ -391,8 +755,8 @@ def test_pr_button_updates_matched_pr_with_main_diff_content(tmp_path, monkeypat
         f"/api/workbench/main-agents/{agent_id}/acceptance-preview",
     ).json()
     assert preview["matched"]
-    assert preview["pr_title"] == "feat: 新增可交付功能"
-    assert "added_feature" in preview["pr_body"]
+    assert preview["pr_title"] == pr_reply["title"]
+    assert "added_feature" in calls[0]["user_input"]
     accepted = client.post(
         f"/api/workbench/main-agents/{agent_id}/accept",
         json={
@@ -406,7 +770,7 @@ def test_pr_button_updates_matched_pr_with_main_diff_content(tmp_path, monkeypat
     assert accepted.status_code == 200, accepted.text
     assert updated and updated[0][0] == 77
     assert updated[0][1].title == preview["pr_title"]
-    assert "added_feature" in updated[0][1].body
+    assert pr_reply["background"] in updated[0][1].body
     assert accepted.json()["requirement"]["status"] == "ready"
 
 
@@ -438,6 +802,9 @@ def test_commit_and_pr_allow_bound_main_worktree_after_confirmation(tmp_path, mo
     agent_id = main_agents.ensure_for_requirement(
         client.app.state.connect, card["id"],
     )["id"]
+    calls, commit_reply, pr_reply = _enable_draft_agent(
+        client, agent_id, monkeypatch,
+    )
 
     preview = client.get(
         f"/api/workbench/main-agents/{agent_id}/commit-preview",
@@ -445,12 +812,14 @@ def test_commit_and_pr_allow_bound_main_worktree_after_confirmation(tmp_path, mo
     assert preview.status_code == 200, preview.text
     data = preview.json()
     assert data["main_worktree"] is True
-    assert data["title"] == "feat: 完善 Commit/PR、需求看板状态与回收站"
-    assert "主 Agent 改为 Commit/PR 流程" in data["body"]
-    assert "需求看板完善回收站、恢复与清空操作，同步需求状态。" in data["body"]
-    assert "backend/kanban.py" not in data["body"]
-    assert "backend/main_agents.py" not in data["body"]
-    assert "requirement_state" not in data["body"]
+    assert data["title"] == commit_reply["title"]
+    assert "允许主工作树提交" not in data["title"]
+    assert "根据当前未提交改动的真实差异生成说明。" in data["body"]
+    prompt = calls[0]["user_input"]
+    assert "backend/kanban.py" in prompt
+    assert "requirement_state" in prompt
+    assert "clear_trash" in prompt
+    assert "backend/main_agents.py" in prompt
 
     denied = client.post(
         f"/api/workbench/main-agents/{agent_id}/commit",
@@ -493,6 +862,7 @@ def test_commit_and_pr_allow_bound_main_worktree_after_confirmation(tmp_path, mo
     assert accepted.status_code == 200, accepted.text
     assert accepted.json()["requirement"]["status"] == "ready"
     assert accepted.json()["requirement"]["pr_number"] == 94
+    assert accepted.json()["requirement"]["pr_title"] == pr_reply["title"]
 
 
 def test_local_acceptance_stays_doing_until_real_pr_is_submitted(tmp_path, monkeypatch):

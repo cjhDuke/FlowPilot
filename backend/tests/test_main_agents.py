@@ -1169,6 +1169,81 @@ def test_cli_rule_controls_main_agent_execution_mode(tmp_path, monkeypatch):
     assert "主动调用 delegate_task" not in calls[0]["prompt"]
 
 
+def test_main_agent_can_switch_current_session_to_full_access(tmp_path, monkeypatch):
+    client, _ = service(tmp_path)
+    root, worktree, branch = repo_with_worktree(tmp_path)
+    requirement_id = insert_claimed_requirement(client, root, worktree, branch)
+    agent = client.post(f"{WORKBENCH}/main-agents/from-requirement/{requirement_id}").json()
+    monkeypatch.setattr(
+        cli_agents,
+        "list_agents",
+        lambda conn=None, probe_versions=False, refresh_models=False: codex_cli_agents(),
+    )
+    configured = client.put(
+        f"{WORKBENCH}/main-agent-rules/cli/codex",
+        json={
+            "enabled": True,
+            "source": "OpenAI",
+            "main_mode": "code",
+        },
+    )
+    assert configured.status_code == 200, configured.text
+    selected = client.put(
+        f"{WORKBENCH}/main-agents/{agent['id']}/executor",
+        json={"kind": "cli", "executor_id": "codex", "model": ""},
+    )
+    assert selected.status_code == 200, selected.text
+    assert selected.json()["execution_modes"] == ["readonly", "code", "full"]
+
+    changed = client.put(
+        f"{WORKBENCH}/main-agents/{agent['id']}/permissions",
+        json={"execution_mode": "full"},
+    )
+    assert changed.status_code == 200, changed.text
+    assert changed.json()["execution_mode"] == "full"
+    assert changed.json()["execution_modes"] == ["readonly", "code", "full"]
+
+    modes = []
+
+    def run_turn(**kwargs):
+        modes.append(kwargs["mode"])
+        return {
+            "harness_type": "codex_app_server",
+            "external_session_id": kwargs["external_session_id"] or "full-session",
+            "external_turn_id": "full-turn",
+            "reply": "已按完全访问处理。",
+        }
+
+    monkeypatch.setattr(codex_main_agent, "run_turn", run_turn)
+    sent = client.post(
+        f"{WORKBENCH}/main-agents/{agent['id']}/messages",
+        json={"content": "修改当前分支名。"},
+    )
+    assert sent.status_code == 202, sent.text
+    detail = wait_for_main_agent(client, agent["id"])
+    assert modes == ["full"]
+    assert detail["execution_mode"] == "full"
+
+    restricted = client.put(
+        f"{WORKBENCH}/main-agent-rules/cli/codex",
+        json={
+            "enabled": True,
+            "source": "OpenAI",
+            "main_mode": "readonly",
+        },
+    )
+    assert restricted.status_code == 200, restricted.text
+    detail = client.get(f"{WORKBENCH}/main-agents/{agent['id']}").json()
+    assert detail["execution_modes"] == ["readonly"]
+    assert detail["execution_mode"] == "readonly"
+    rejected = client.put(
+        f"{WORKBENCH}/main-agents/{agent['id']}/permissions",
+        json={"execution_mode": "full"},
+    )
+    assert rejected.status_code == 409
+    assert "规则限制为只读" in rejected.json()["detail"]
+
+
 def test_cleanup_finished_workspace_only(tmp_path):
     client, _ = service(tmp_path)
     root, wt, branch = repo_with_worktree(tmp_path)
