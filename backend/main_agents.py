@@ -3264,9 +3264,15 @@ def _attachment_prompt_items(message: dict, conn=None) -> list[dict]:
     return result
 
 
-def _message_content_with_attachments(item: dict, *, max_per_file: int = 2000, total_budget: int = 6000) -> str:
+def _message_content_with_attachments(
+    item: dict,
+    *,
+    conn=None,
+    max_per_file: int = 2000,
+    total_budget: int = 6000,
+) -> str:
     content = str(item.get("content") or "").strip()
-    meta_attachments = _attachment_prompt_items(item)
+    meta_attachments = _attachment_prompt_items(item, conn=conn)
     if not meta_attachments:
         return content
     formatted = attachments.format_attachments_for_prompt(
@@ -3279,13 +3285,25 @@ def _message_content_with_attachments(item: dict, *, max_per_file: int = 2000, t
         att_id = str(att.get("id") or "").strip()
         kind = str(att.get("kind") or "")
         summary = att.get("summary") or {}
+        internal_path = str(att.get("internal_path") or "").strip()
+        extracted_path = str(att.get("internal_extracted_path") or "").strip()
         if kind == "image":
             dims = ""
             if summary.get("width") and summary.get("height"):
                 dims = f" {summary['width']}x{summary['height']}"
-            hints.append(f"- 图片附件 `{att.get('filename')}` (id={att_id}{dims})：支持多模态直传时已随本轮消息提供视觉内容。")
+            if internal_path:
+                hints.append(
+                    f"- 图片附件 `{att.get('filename')}` (id={att_id}{dims})：本地文件路径 `{internal_path}`。"
+                    "若当前执行器未自动附带多模态图片，请直接用 Read/查看工具读取该绝对路径，无需搜索目录。"
+                )
+            else:
+                hints.append(f"- 图片附件 `{att.get('filename')}` (id={att_id}{dims})：支持多模态直传时已随本轮消息提供视觉内容。")
         elif att_id:
-            hints.append(f"- 文档附件 `{att.get('filename')}` (id={att_id})：如需更多全文内容，请调用 read_attachment(attachment_id=\"{att_id}\", offset=..., limit=...)。")
+            extra_path = f"（完整解析文本路径：`{extracted_path}`）" if extracted_path else ""
+            hints.append(
+                f"- 文档附件 `{att.get('filename')}` (id={att_id}){extra_path}："
+                f"如需更多全文内容，请调用 read_attachment(attachment_id=\"{att_id}\", offset=..., limit=...) 或直接读取解析文本路径。"
+            )
     extra = formatted
     if hints:
         extra = (extra + "\n" + "\n".join(hints)).strip()
@@ -3294,13 +3312,13 @@ def _message_content_with_attachments(item: dict, *, max_per_file: int = 2000, t
     return extra
 
 
-def _recent_dialogue(messages: list[dict], *, max_tokens: int = 12000) -> list[dict]:
+def _recent_dialogue(messages: list[dict], *, max_tokens: int = 12000, conn=None) -> list[dict]:
     selected = []
     used = 0
     for item in reversed(messages):
         if item.get("role") not in ("user", "assistant"):
             continue
-        content = _message_content_with_attachments(item)
+        content = _message_content_with_attachments(item, conn=conn)
         if not content:
             continue
         tokens = providers.estimate_tokens(content)
@@ -3313,7 +3331,7 @@ def _recent_dialogue(messages: list[dict], *, max_tokens: int = 12000) -> list[d
 
 
 def _cli_prompt(agent: dict, conn, messages: list[dict]) -> str:
-    recent = _recent_dialogue(messages, max_tokens=16000)
+    recent = _recent_dialogue(messages, max_tokens=16000, conn=conn)
     transcript = "\n\n".join(
         f"{'用户' if item['role'] == 'user' else '主 Agent'}：\n{item['content']}"
         for item in recent
@@ -3930,12 +3948,12 @@ def _run_api_main_loop(connect, agent: dict, connection, api_key: str, dialogue:
     }
 
 
-def _codex_initial_input(messages: list[dict], message_id: str, external_session_id: str) -> str:
+def _codex_initial_input(messages: list[dict], message_id: str, external_session_id: str, *, conn=None) -> str:
     current = next(
         (item for item in messages if item.get("id") == message_id),
         None,
     )
-    content = _message_content_with_attachments(current or {})
+    content = _message_content_with_attachments(current or {}, conn=conn)
     if external_session_id:
         return content
     prior = [
@@ -3946,7 +3964,7 @@ def _codex_initial_input(messages: list[dict], message_id: str, external_session
         return content
     transcript = "\n\n".join(
         f"{'用户' if item['role'] == 'user' else '主 Agent'}：\n{item['content']}"
-        for item in _recent_dialogue(prior, max_tokens=16000)
+        for item in _recent_dialogue(prior, max_tokens=16000, conn=conn)
     )
     return (
         "## FlowPilot 历史对话\n"
@@ -3967,7 +3985,8 @@ def _run_codex_cli_main_loop(
     on_process=None,
 ) -> tuple[str, dict]:
     external_session_id = str(agent.get("external_session_id") or "")
-    next_input = _codex_initial_input(messages, message_id, external_session_id)
+    with connect() as conn:
+        next_input = _codex_initial_input(messages, message_id, external_session_id, conn=conn)
     dispatch = _research_dispatch(next((m["content"] for m in messages if m.get("id") == message_id), ""))
     delivered_route_signature = (
         _codex_last_route_signature(messages)

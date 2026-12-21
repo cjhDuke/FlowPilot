@@ -110,6 +110,56 @@ function attachmentContentUrl(agentId, attId) {
   return `/api/workbench/main-agents/${encodeURIComponent(agentId)}/attachments/${encodeURIComponent(attId)}/content`
 }
 
+const attachmentBlobCache = new Map()
+const attachmentBlobPending = new Map()
+
+async function fetchAuthorizedBlob(url, retry = true) {
+  const token = await ensureToken(false)
+  const response = await fetch(url, {
+    credentials: 'same-origin',
+    headers: {'X-Workbench-Token': token},
+  })
+  if (response.status === 403 && retry) {
+    sessionToken = ''
+    await ensureToken(true)
+    return fetchAuthorizedBlob(url, false)
+  }
+  if (!response.ok) throw new Error(`加载附件失败（${response.status}）`)
+  return response.blob()
+}
+
+function loadAuthorizedBlobUrl(url) {
+  if (!url) return Promise.resolve('')
+  if (attachmentBlobCache.has(url)) return Promise.resolve(attachmentBlobCache.get(url))
+  if (attachmentBlobPending.has(url)) return attachmentBlobPending.get(url)
+  const task = fetchAuthorizedBlob(url)
+    .then(blob => {
+      const objectUrl = URL.createObjectURL(blob)
+      attachmentBlobCache.set(url, objectUrl)
+      return objectUrl
+    })
+    .finally(() => {
+      attachmentBlobPending.delete(url)
+    })
+  attachmentBlobPending.set(url, task)
+  return task
+}
+
+async function downloadAuthorizedAttachment(url, filename) {
+  const blob = await fetchAuthorizedBlob(url)
+  const objectUrl = URL.createObjectURL(blob)
+  try {
+    const link = document.createElement('a')
+    link.href = objectUrl
+    link.download = filename || 'attachment'
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+  } finally {
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 1000)
+  }
+}
+
 function executorSummary(agent) {
   if (!agent?.executor_kind) return '尚未选择'
   const model = agent.model || agent.effective_model
@@ -695,6 +745,33 @@ export function createMainAgents(React, glass, Choice) {
       h('pre', null, detail || message.content || '（无内容）'))
   }
 
+  function AuthorizedImage({url, localUrl = '', alt = '', className = ''}) {
+    const [src, setSrc] = useState(() => localUrl || attachmentBlobCache.get(url) || '')
+    useEffect(() => {
+      if (localUrl) {
+        setSrc(localUrl)
+        return
+      }
+      if (!url) {
+        setSrc('')
+        return
+      }
+      if (attachmentBlobCache.has(url)) {
+        setSrc(attachmentBlobCache.get(url))
+        return
+      }
+      let cancelled = false
+      loadAuthorizedBlobUrl(url)
+        .then(objectUrl => { if (!cancelled) setSrc(objectUrl) })
+        .catch(() => { if (!cancelled) setSrc('') })
+      return () => { cancelled = true }
+    }, [url, localUrl])
+    if (!src) {
+      return h('span', {className: `ma-img-loading ${className}`.trim(), 'aria-label': alt || '图片加载中'}, 'IMG')
+    }
+    return h('img', {src, alt, className, loading: 'lazy'})
+  }
+
   return function MainAgents({
     initialAgentId = '',
     onOpenKanban,
@@ -856,7 +933,7 @@ export function createMainAgents(React, glass, Choice) {
       changeView('conversation')
       loadDetail(selectedId)
       loadDraftAttachments(selectedId)
-      const timer = setInterval(() => loadDetail(selectedId, true), 2500)
+      const timer = setInterval(() => loadDetail(selectedId, true), 1200)
       return () => clearInterval(timer)
     }, [selectedId, loadDetail, loadDraftAttachments])
 
@@ -1600,18 +1677,18 @@ export function createMainAgents(React, glass, Choice) {
                               key: att.id,
                               type: 'button',
                               className: 'ma-msg-att-img',
-                              title: `点击预览 ${att.filename}`,
+                              title: `点击查看大图 · ${att.filename}`,
                               onClick: () => setPreviewImage({url, filename: att.filename, meta: attachmentSummaryText(att)}),
                             },
-                              h('img', {src: url, alt: att.filename, loading: 'lazy'}),
+                              h(AuthorizedImage, {url, alt: att.filename, className: 'ma-msg-att-img-el'}),
                               h('span', {className: 'ma-msg-att-img-name'}, att.filename))
                           }
-                          return h('a', {
+                          return h('button', {
                             key: att.id,
-                            href: url,
-                            download: att.filename,
+                            type: 'button',
                             className: 'ma-msg-att-doc',
                             title: `下载 ${att.filename}`,
+                            onClick: () => downloadAuthorizedAttachment(url, att.filename).catch(err => setError(err.message || '下载附件失败')),
                           },
                             h('span', {className: `ma-att-badge ma-att-badge-${att.kind || 'text'}`}, attachmentBadge(att)),
                             h('div', {className: 'ma-msg-att-doc-info'},
@@ -1682,8 +1759,8 @@ export function createMainAgents(React, glass, Choice) {
                     h('button', {type: 'button', className: 'ma-att-error-close', 'aria-label': '关闭提示', onClick: () => setAttachmentError('')}, '×')),
                   draftAttachments.length > 0 && h('div', {className: 'ma-att-strip', 'aria-label': '待发送附件'},
                     draftAttachments.map(att => {
-                      const thumbUrl = att.kind === 'image'
-                        ? (att._localUrl || (!att._uploading ? attachmentContentUrl(selectedId, att.id) : ''))
+                      const remoteImgUrl = att.kind === 'image' && !att._uploading
+                        ? attachmentContentUrl(selectedId, att.id)
                         : ''
                       const statusText = att._uploading ? '上传中…'
                         : att.parse_status === 'failed' ? '解析失败'
@@ -1693,8 +1770,8 @@ export function createMainAgents(React, glass, Choice) {
                         className: `ma-att-chip${att._uploading ? ' uploading' : ''}${att.parse_status === 'failed' ? ' failed' : ''}`,
                         title: att.parse_status === 'failed' ? (att.error || att.filename) : att.filename,
                       },
-                        thumbUrl
-                          ? h('img', {src: thumbUrl, alt: att.filename, className: 'ma-att-thumb'})
+                        att.kind === 'image'
+                          ? h(AuthorizedImage, {url: remoteImgUrl, localUrl: att._localUrl || '', alt: att.filename, className: 'ma-att-thumb'})
                           : h('span', {className: `ma-att-badge ma-att-badge-${att.kind || 'text'}`}, attachmentBadge(att)),
                         h('div', {className: 'ma-att-meta'},
                           h('span', {className: 'ma-att-name'}, att.filename),
@@ -1793,10 +1870,14 @@ export function createMainAgents(React, glass, Choice) {
         onOpenChange: open => { if (!open) setPreviewImage(null) },
         footer: h('div', {className: 'ma-preview-footer'},
           h('span', null, previewImage.meta || ''),
-          h('a', {href: previewImage.url, download: previewImage.filename, className: 'ma-preview-download'}, '下载原图')),
+          h('button', {
+            type: 'button',
+            className: 'ma-preview-download',
+            onClick: () => downloadAuthorizedAttachment(previewImage.url, previewImage.filename).catch(err => setError(err.message || '下载原图失败')),
+          }, '下载原图')),
       },
         h('div', {className: 'ma-preview-body'},
-          h('img', {src: previewImage.url, alt: previewImage.filename}))),
+          h(AuthorizedImage, {url: previewImage.url, alt: previewImage.filename, className: 'ma-preview-img'}))),
       commitOpen && h(Modal, {open:true, title:'Commit 改动', closeButton:true, dismissible:true, onOpenChange: open => { if (!open && !commitBusy) setCommitOpen(false) }, footer:h('div', {className:'ma-accept-modal-actions'},
         h(Button, {type:'button', disabled:commitBusy, onClick:() => setCommitOpen(false)}, '取消'),
         h(Button, {type:'submit', form:'ma-commit-form', variant:'filled', disabled:commitBusy || !commitForm.title.trim() || (commitMainWorktree && !commitConfirmed)}, commitBusy ? '提交中…' : '确认 Commit'))},
