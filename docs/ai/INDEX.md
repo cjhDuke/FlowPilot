@@ -8,6 +8,8 @@
 
 - **多项代码调研**：支持派发的 API 与 Codex 主会话通过 `_research_dispatch` 判断当前消息是否需要优先拆分只读调研。Codex 仅在本轮首次调用传入调度提示。`_execute_tool` 对本轮范围和指令相同的代码调研复用原任务 ID。
 
+- **主 Agent 附件上传与读取（Issue #49）**：`backend/attachments.py` 提供受控存储（`<base_dir>/<agent_id>/<attachment_id>/`）、文件名清洗与路径穿越防护、SQLite 表 `wb_main_agent_attachment` 及多格式解析（图片 `Pillow`、PDF `pypdf`、Word `.docx` `python-docx`、PPT `.pptx` `python-pptx`、Excel `.xlsx` `openpyxl`、CSV/TSV、纯文本/代码），单文件上限 20 MB、单条消息最多 10 个附件，旧版 `.doc`/`.ppt`/`.xls` 暂不支持并返回明确提示。`backend/main_agents.py` 新增 `/main-agents/{agent_id}/attachments`（上传/草稿列表）、`/{attachment_id}`（详情预览）、`/{attachment_id}/content`（受控下载/图片 inline + `nosniff`）、`DELETE`（仅草稿可删）；`POST /main-agents/{agent_id}/messages` 支持 `attachment_ids` 及“仅附件无文字”发送并写入 `metadata.attachments`（对外剥离内部盘符路径）。主 Agent 后端上下文（`_recent_dialogue` / `_cli_prompt` / `_codex_initial_input`）传入 `conn` 并通过 `format_attachments_for_prompt` 注入摘要、预览片段及受控本地绝对路径（避免 Claude Code 等外部 CLI 在目录内额外搜索导致延迟）；`backend/codex_main_agent.py` 的 `_turn_params` 支持 `image_paths` 追加 `localImage` 多模态直传，并新增 `read_attachment` 动态工具分页读取大文档。前端位于 `frontend/dist/main-agents.js` + `main-agents.css`（支持按钮多选、拖拽上传、剪贴板粘贴图片、草稿芯片栏与状态/错误提示、基于 `AuthorizedImage` 携带 `X-Workbench-Token` 缓存 ObjectURL 渲染草稿与消息气泡缩略图、点击大图预览弹层与授权下载，并收紧状态轮询至 `1200ms`，视觉对齐 DeepSeek 设计规范）。测试：`backend/tests/test_attachments.py`、`backend/tests/test_main_agent_attachments_api.py`。
+
 - **主 Agent 每轮提示词**：`backend/main_agents.py` 的 `_context_text` 根据 `_tool_calling_enabled` 注入调度职责。API、通用 CLI 和 Codex 续聊共享该逻辑。支持派发时先检查已有任务，再主动委派可独立验收的工作；未接入工具时由主 Agent 在权限内处理。子任务使用独立的 `_subtask_prompt`。
 
 - **后端入口**：[backend/main.py](file:///c:/Users/DukeChen/Desktop/FlowPilot/backend/main.py)（FastAPI `create_app`、SQLite 持久化、文档工作流引擎、静态前端托管、协作看板与 Git 树/PR 路由挂载）
