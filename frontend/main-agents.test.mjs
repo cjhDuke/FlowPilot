@@ -15,6 +15,15 @@ test('同一次命令失败只统计一次，主子任务交错和重复执行�
   assert.equal(failedEvents([{kind: 'error'}, {kind: 'tool_result', data: {result: {ok: false}}}]).size, 2)
 })
 
+test('Codex 运行中的补充消息提示直接接入当前主对话', () => {
+  const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  assert.match(source, /result\.delivery === 'steer'/)
+  assert.match(source, /补充消息已提交，将直接接入当前对话/)
+  assert.match(source, /selected\?\.harness_type === 'codex_app_server'/)
+  assert.match(source, /输入补充消息，将直接接入当前主对话/)
+  assert.match(source, /待接入消息/)
+})
+
 test('主 Agent 拆分 Commit 与 PR，并按真实差异生成提交和 PR 内容', () => {
   const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
   assert.match(source, /commit-preview/)

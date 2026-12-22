@@ -78,6 +78,71 @@ def test_followups_run_in_order_on_the_same_codex_thread(tmp_path, monkeypatch):
     assert detail["pending_messages"] == []
 
 
+def test_followup_is_steered_into_active_codex_turn(tmp_path, monkeypatch):
+    client, path = setup_session(tmp_path, monkeypatch)
+    started, release = threading.Event(), threading.Event()
+    calls = []
+
+    def run_turn(**kwargs):
+        calls.append(kwargs["user_input"])
+        started.set()
+        deadline = monotonic() + 5
+        while monotonic() < deadline:
+            candidate = kwargs["next_steer"]("thread", "turn-1")
+            if candidate:
+                kwargs["on_steered"](
+                    candidate,
+                    "thread",
+                    "turn-1",
+                    {"turnId": "turn-1"},
+                )
+                break
+            sleep(0.01)
+        assert release.wait(5)
+        return {
+            "external_session_id": "thread",
+            "external_turn_id": "turn-1",
+            "reply": "已按补充要求继续。",
+        }
+
+    monkeypatch.setattr(codex_main_agent, "run_turn", run_turn)
+    first = client.post(path + "/messages", json={"content": "第一条"})
+    assert first.status_code == 202, first.text
+    try:
+        assert started.wait(5)
+        response = client.post(path + "/messages", json={"content": "运行中补充"})
+        assert response.status_code == 202, response.text
+        assert response.json()["followup"] is True
+        assert response.json()["delivery"] == "steer"
+        deadline = monotonic() + 5
+        while monotonic() < deadline:
+            detail = client.get(path).json()
+            if any(item["content"] == "运行中补充" for item in detail["messages"]):
+                break
+            sleep(0.02)
+        else:
+            raise AssertionError(detail)
+        assert detail["status"] == "running"
+        assert [item["content"] for item in detail["messages"]] == [
+            "第一条",
+            "运行中补充",
+        ]
+        assert detail["pending_messages"] == []
+        assert len(calls) == 1
+    finally:
+        release.set()
+
+    detail = wait_for_status(client, path, "waiting")
+    assert calls == ["第一条"]
+    assert [item["content"] for item in detail["messages"]] == [
+        "第一条",
+        "运行中补充",
+        "已按补充要求继续。",
+    ]
+    assert detail["messages"][1]["metadata"]["event"] == "steered"
+    assert detail["messages"][1]["metadata"]["external_turn_id"] == "turn-1"
+
+
 def test_cancel_waits_for_runner_and_cancels_pending_messages(tmp_path, monkeypatch):
     client, path = setup_session(tmp_path, monkeypatch)
     started, release = threading.Event(), threading.Event()

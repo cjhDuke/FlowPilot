@@ -4577,6 +4577,55 @@ def _run_codex_cli_main_loop(
             turn_state,
         )
 
+    def next_steer(thread_id: str, turn_id: str) -> dict | None:
+        with connect() as conn:
+            row = followups.next_pending(conn, agent["id"])
+            if not row:
+                return None
+            try:
+                metadata = json.loads(row.get("metadata") or "{}")
+            except (TypeError, json.JSONDecodeError):
+                metadata = {}
+            candidate = {
+                "id": row["id"],
+                "agent_id": agent["id"],
+                "content": row["content"],
+                "metadata": metadata,
+                "created": row["created"],
+            }
+            image_paths = []
+            for att in attachments.list_attachments_for_message(conn, agent["id"], row["id"]):
+                if att.get("kind") == "image" and att.get("parse_status") == "parsed":
+                    path = str(att.get("internal_path") or "").strip()
+                    if path and Path(path).is_file():
+                        image_paths.append(path)
+            return {
+                "id": row["id"],
+                "text": _message_content_with_attachments(candidate, conn=conn),
+                "image_paths": image_paths,
+            }
+
+    def on_steered(candidate: dict, thread_id: str, turn_id: str, _response: dict) -> None:
+        with connect() as conn:
+            followups.complete_steer(
+                conn,
+                agent["id"],
+                str(candidate.get("id") or ""),
+                {
+                    "harness_type": HARNESS_CODEX,
+                    "external_session_id": thread_id,
+                    "external_turn_id": turn_id,
+                    "event": "steered",
+                    "delivery": "steered",
+                },
+            )
+            conn.execute(
+                "UPDATE wb_main_agent SET harness_type=?, external_session_id=?, "
+                "external_turn_id=?, updated=? WHERE id=?",
+                (HARNESS_CODEX, thread_id, turn_id, now(), agent["id"]),
+            )
+            conn.commit()
+
     current_image_paths: list[str] = []
     with connect() as conn:
         for att in attachments.list_attachments_for_message(conn, agent["id"], message_id):
@@ -4624,6 +4673,8 @@ def _run_codex_cli_main_loop(
             on_tool=on_tool,
             on_process=on_process,
             cancel_check=cancel_check,
+            next_steer=next_steer,
+            on_steered=on_steered,
         )
         if cancel_check and cancel_check():
             raise codex_main_agent.MainAgentCancelled("主 Agent 执行已取消。")
@@ -6238,6 +6289,11 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                 "queue_id": queue_id,
                 "status": "queued",
                 "followup": busy,
+                "delivery": (
+                    "steer" if busy and harness_type == HARNESS_CODEX
+                    else "queue" if busy
+                    else "start"
+                ),
             }
 
     def cancel_turns(agent_id: str, expected_queue_id: str = ""):
