@@ -1320,6 +1320,8 @@ def execute_cli_agent(
     full_stdout = "".join(stdout_lines)
     full_stderr = "".join(stderr_lines)
 
+    if executor == "claude" and re.fullmatch(r"Error: Reached max turns \(\d+\)", full_stdout.strip()):
+        raise ValueError(full_stdout.strip())
     if proc.returncode != 0:
         err_excerpt = (full_stderr or full_stdout or "").strip()[:500]
         raise ValueError(f"{agent_name} 执行失败 (code={proc.returncode}): {err_excerpt}")

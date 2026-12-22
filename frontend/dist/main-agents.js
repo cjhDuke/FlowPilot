@@ -159,6 +159,20 @@ export function createMainAgents(React, glass, Choice) {
       .map(cell => cell.trim().replace(/\\\|/g, '|'))
   }
 
+  function MainReply({message, messages}) {
+    const [open, setOpen] = useState(false)
+    const original = message.metadata?.full_reply || message.content
+    const request = messages.slice(0, messages.indexOf(message)).findLast(m => m.role === 'user')
+    const match = request?.content.match(/(?:最多|不超过|限)\s*(\d{1,5})\s*字|(\d{1,5})\s*字(?:以内|之内|以下)/)
+    const limit = Number(match?.[1] || match?.[2]) || 800
+    if (original.length <= limit && !message.metadata?.full_reply) return h(AgentReply, {text: original})
+    const brief = message.metadata?.full_reply ? message.content : original.slice(0, limit - 1).trimEnd() + '…'
+    return h('div', null,
+      h(AgentReply, {text: open ? original : brief}),
+      h('button', {type:'button', className:'ma-task-head', 'aria-expanded':open, onClick:()=>setOpen(!open)},
+        open ? '⌄ 收起完整报告' : '› 查看完整报告与证据 · ' + original.length + ' 字'))
+  }
+
   function AgentReply({text}) {
     const lines = text.split(/\r?\n/)
     const blocks = []
@@ -1425,7 +1439,7 @@ export function createMainAgents(React, glass, Choice) {
                               : message.role === 'tool' ? '工具' : '系统'),
                         h('span', null, formatTime(message.created))),
                       message.role === 'assistant'
-                        ? h(AgentReply, {text: message.content})
+                        ? h(MainReply, {message, messages})
                         : h('div', {className: 'ma-message-body'}, message.content))
                   }),
                   events.length > 0 && h(EventSummary, {events, key: selectedId}),
