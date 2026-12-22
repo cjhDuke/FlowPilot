@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field, StrictBool
 
 import aliyun_adapter
 import codex_adapter
+import worktree_env
 
 
 class WorkspaceCleanupRequest(BaseModel):
@@ -618,6 +619,7 @@ def register(router: APIRouter, connect, database: pathlib.Path, adapter=None):
                         top_level = pathlib.Path(res.stdout.strip()).resolve()
                         # If wpath is a worktree of top_level
                         if wpath != top_level:
+                            worktree_env.unlink_shared_env(wpath)
                             w_res = subprocess.run(
                                 [git_bin, "-C", str(top_level), "worktree", "remove", "--force", str(wpath)],
                                 stdin=subprocess.DEVNULL,
@@ -626,11 +628,14 @@ def register(router: APIRouter, connect, database: pathlib.Path, adapter=None):
                             )
                             if w_res.returncode == 0:
                                 success = True
+                            elif wpath.is_dir():
+                                worktree_env.link_shared_env(top_level, wpath)
                 except Exception:
                     pass
 
             if not success and wpath.is_dir():
                 try:
+                    worktree_env.unlink_shared_env(wpath)
                     shutil.rmtree(wpath)
                     success = True
                 except Exception as e:
