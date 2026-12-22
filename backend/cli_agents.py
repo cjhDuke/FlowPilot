@@ -50,8 +50,8 @@ BUILTIN_AGENTS = [
         "binary": "codex",
         "version_args": ["--version"],
         "primary": True,
-        "exec_args": ["exec", "-s", "workspace-write", "--skip-git-repo-check", "-"],
-        "readonly_args": ["exec", "-s", "read-only", "--skip-git-repo-check", "-"],
+        "exec_args": ["exec", "--json", "-s", "workspace-write", "--skip-git-repo-check", "-"],
+        "readonly_args": ["exec", "--json", "-s", "read-only", "--skip-git-repo-check", "-"],
         "input_mode": "stdin",
         "default_strengths": {"coding": 5, "backend": 5, "bugfix": 5, "testing": 4, "frontend": 4, "planning": 4, "review": 4, "research": 4},
         "default_roles": ["coding", "backend", "bugfix", "testing"],
@@ -1157,6 +1157,307 @@ def build_cli_args(agent_def: dict, prompt: str, cwd: str, *, mode: str = "code"
     return args
 
 
+def _codex_text(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (int, float, bool)):
+        return str(value)
+    if isinstance(value, list):
+        return "\n".join(part for part in (_codex_text(item) for item in value) if part)
+    if isinstance(value, dict):
+        for key in ("text", "message", "content", "summary", "reason"):
+            if key in value:
+                return _codex_text(value[key])
+        return json.dumps(value, ensure_ascii=False)
+    return str(value)
+
+
+def _codex_event(kind: str, title: str, detail: str = "", data: dict | None = None) -> dict:
+    return {
+        "kind": kind,
+        "title": title,
+        "detail": detail,
+        "data": data or {},
+    }
+
+
+def _codex_usage(raw) -> dict:
+    if not isinstance(raw, dict):
+        return {}
+    usage = {}
+    for key in (
+        "input_tokens", "cached_input_tokens", "output_tokens", "total_tokens",
+        "prompt_tokens", "completion_tokens",
+    ):
+        value = raw.get(key)
+        if isinstance(value, int):
+            usage[key] = value
+    if "input_tokens" not in usage and "prompt_tokens" in usage:
+        usage["input_tokens"] = usage["prompt_tokens"]
+    if "output_tokens" not in usage and "completion_tokens" in usage:
+        usage["output_tokens"] = usage["completion_tokens"]
+    if "total_tokens" not in usage and (
+        "input_tokens" in usage or "output_tokens" in usage
+    ):
+        usage["total_tokens"] = usage.get("input_tokens", 0) + usage.get("output_tokens", 0)
+    return usage
+
+
+def _codex_usage_event(usage: dict) -> dict | None:
+    if not usage:
+        return None
+    parts = []
+    if "input_tokens" in usage:
+        parts.append(f"输入 {usage['input_tokens']}")
+    if "output_tokens" in usage:
+        parts.append(f"输出 {usage['output_tokens']}")
+    if usage.get("cached_input_tokens"):
+        parts.append(f"缓存 {usage['cached_input_tokens']}")
+    if "total_tokens" in usage:
+        parts.append(f"合计 {usage['total_tokens']}")
+    return _codex_event("status", "Token 统计", " · ".join(parts), {"usage": usage})
+
+
+def _codex_item_events(lifecycle: str, item: dict) -> tuple[list[dict], str, list[str]]:
+    events: list[dict] = []
+    final_text = ""
+    fatal_errors: list[str] = []
+    item_type = str(item.get("type") or "")
+    item_id = str(item.get("id") or "")
+
+    if item_type == "agent_message":
+        text = _codex_text(item.get("text", item.get("content", ""))).strip()
+        if text and lifecycle == "completed":
+            events.append(_codex_event(
+                "text", "模型消息", text,
+                {"item_id": item_id, "item_type": item_type, "lifecycle": lifecycle},
+            ))
+            final_text = text
+        return events, final_text, fatal_errors
+
+    if item_type == "reasoning":
+        return events, final_text, fatal_errors
+
+    if item_type == "command_execution":
+        command = _codex_text(item.get("command") or "").strip()
+        if lifecycle == "started":
+            events.append(_codex_event(
+                "command", "命令开始", command,
+                {"item_id": item_id, "phase": "started", "command": command},
+            ))
+        elif lifecycle == "completed":
+            exit_code = item.get("exit_code")
+            status = str(item.get("status") or "")
+            output = _codex_text(item.get("aggregated_output") or "").strip()
+            suffix = []
+            if isinstance(exit_code, int):
+                suffix.append(f"退出码 {exit_code}")
+            elif status:
+                suffix.append(status)
+            detail = command
+            if suffix:
+                detail = f"{detail}\n{' · '.join(suffix)}" if detail else " · ".join(suffix)
+            events.append(_codex_event(
+                "command", "命令结束", detail,
+                {
+                    "item_id": item_id, "phase": "completed", "command": command,
+                    "exit_code": exit_code, "status": status,
+                    "output": output[:4000],
+                },
+            ))
+        return events, final_text, fatal_errors
+
+    if item_type == "file_change":
+        if lifecycle != "completed":
+            return events, final_text, fatal_errors
+        raw_changes = item.get("changes") or []
+        changes = []
+        if isinstance(raw_changes, dict):
+            raw_changes = [raw_changes]
+        for change in raw_changes if isinstance(raw_changes, list) else []:
+            if isinstance(change, dict):
+                path = str(change.get("path") or change.get("file") or "").strip()
+                kind = str(change.get("kind") or change.get("type") or "update").strip()
+            else:
+                path = str(change).strip()
+                kind = "update"
+            if path:
+                changes.append({"path": path, "status": kind})
+        detail = "\n".join(f"{item['status']} {item['path']}" for item in changes)
+        events.append(_codex_event(
+            "file_change",
+            "文件变更",
+            detail or str(item.get("status") or ""),
+            {"item_id": item_id, "changes": changes, "status": item.get("status", "")},
+        ))
+        return events, final_text, fatal_errors
+
+    if item_type in ("mcp_tool_call", "web_search"):
+        name = item.get("tool") or item.get("query") or item.get("name") or item_type
+        detail = _codex_text(
+            item.get("arguments") or item.get("query") or item.get("result") or ""
+        ).strip()
+        if lifecycle == "completed":
+            events.append(_codex_event(
+                "tool_call", f"工具调用: {name}", detail[:4000],
+                {"item_id": item_id, "item_type": item_type, "status": item.get("status", "")},
+            ))
+        return events, final_text, fatal_errors
+
+    if item_type == "todo_list":
+        if lifecycle != "completed":
+            return events, final_text, fatal_errors
+        todos = item.get("items") or []
+        lines = []
+        for todo in todos if isinstance(todos, list) else []:
+            if isinstance(todo, dict):
+                text = str(todo.get("text") or todo.get("content") or "").strip()
+                mark = "x" if todo.get("completed") else " "
+                if text:
+                    lines.append(f"[{mark}] {text}")
+        if lines:
+            events.append(_codex_event("progress", "任务清单", "\n".join(lines[:40])))
+        return events, final_text, fatal_errors
+
+    if item_type == "error":
+        if lifecycle != "completed":
+            return events, final_text, fatal_errors
+        message = _codex_text(item.get("message") or item.get("error") or item).strip()
+        if message:
+            events.append(_codex_event("error", "Codex 错误", message, {"fatal": True}))
+            fatal_errors.append(message)
+        return events, final_text, fatal_errors
+
+    return events, final_text, fatal_errors
+
+
+def _parse_codex_object(obj: dict) -> tuple[bool, list[dict], str, list[str], dict]:
+    typ = str(obj.get("type") or "")
+    events: list[dict] = []
+    final_text = ""
+    fatal_errors: list[str] = []
+    usage: dict = {}
+
+    if typ in ("item.started", "item.updated", "item.completed"):
+        item = obj.get("item")
+        if not isinstance(item, dict):
+            return True, events, final_text, fatal_errors, usage
+        lifecycle = typ.split(".", 1)[1]
+        events, final_text, fatal_errors = _codex_item_events(lifecycle, item)
+        return True, events, final_text, fatal_errors, usage
+
+    if typ in ("agent_message", "assistant_message"):
+        text = _codex_text(
+            obj.get("message") or obj.get("text") or obj.get("content") or ""
+        ).strip()
+        if text:
+            events.append(_codex_event("text", "模型消息", text, {"item_type": "agent_message"}))
+            final_text = text
+        return True, events, final_text, fatal_errors, usage
+
+    if typ in ("thread.started", "turn.started"):
+        return True, events, final_text, fatal_errors, usage
+
+    if typ == "turn.completed":
+        usage = _codex_usage(obj.get("usage") or obj.get("token_usage") or {})
+        usage_event = _codex_usage_event(usage)
+        if usage_event:
+            events.append(usage_event)
+        result = _codex_text(obj.get("result") or "").strip()
+        if result:
+            final_text = result
+        return True, events, final_text, fatal_errors, usage
+
+    if typ in ("turn.failed", "error"):
+        raw_error = obj.get("error") or obj.get("message") or obj
+        if isinstance(raw_error, dict):
+            message = _codex_text(
+                raw_error.get("message")
+                or raw_error.get("detail")
+                or raw_error.get("reason")
+                or raw_error
+            ).strip()
+        else:
+            message = _codex_text(raw_error).strip()
+        message = message or "Codex 返回了明确的错误事件"
+        events.append(_codex_event(
+            "error",
+            "Codex 执行失败" if typ == "turn.failed" else "Codex 错误",
+            message,
+            {"fatal": True, "event_type": typ},
+        ))
+        fatal_errors.append(message)
+        return True, events, final_text, fatal_errors, usage
+
+    if typ in ("token_count", "usage"):
+        raw_usage = obj.get("usage") or obj.get("info") or obj
+        if isinstance(raw_usage, dict) and "total_token_usage" in raw_usage:
+            raw_usage = raw_usage.get("total_token_usage")
+        usage = _codex_usage(raw_usage)
+        event = _codex_usage_event(usage)
+        if event:
+            events.append(event)
+        return True, events, final_text, fatal_errors, usage
+
+    return False, events, final_text, fatal_errors, usage
+
+
+def parse_codex_output(stdout: str) -> dict:
+    """Parse ``codex exec --json`` JSONL while remaining safe on plain output."""
+    events: list[dict] = []
+    errors: list[str] = []
+    usage: dict = {}
+    final_text = ""
+    structured = False
+
+    for line in str(stdout or "").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            obj = json.loads(stripped)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(obj, dict):
+            continue
+        recognized, parsed_events, parsed_text, parsed_errors, parsed_usage = _parse_codex_object(obj)
+        if not recognized:
+            continue
+        structured = True
+        events.extend(parsed_events)
+        if parsed_text:
+            final_text = parsed_text
+        for message in parsed_errors:
+            if message and message not in errors:
+                errors.append(message)
+        if parsed_usage:
+            usage = {**usage, **parsed_usage}
+
+    if not structured:
+        final_text = str(stdout or "").strip()
+    return {
+        "structured": structured,
+        "text": final_text,
+        "events": events,
+        "errors": errors,
+        "usage": usage,
+    }
+
+
+def extract_codex_result(stdout: str) -> str:
+    return str(parse_codex_output(stdout).get("text") or "")
+
+
+def diagnostic_tail(text: str, *, max_lines: int = 20, max_chars: int = 2000) -> str:
+    lines = str(text or "").replace("\r\n", "\n").replace("\r", "\n").splitlines()
+    tail = "\n".join(lines[-max_lines:]).strip()
+    if len(tail) > max_chars:
+        tail = tail[-max_chars:]
+    return tail
+
+
 class CliExecutionTimeout(ValueError):
     pass
 
@@ -1257,6 +1558,16 @@ def execute_cli_agent(
     stdout_lines = []
     stderr_lines = []
 
+    def emit_codex_stderr_once(text: str):
+        if agent_def["id"] != "codex" or not on_output:
+            return
+        tail = diagnostic_tail(text)
+        if tail:
+            try:
+                on_output("stderr", tail)
+            except Exception:
+                pass
+
     def reader_thread(stream, stream_name):
         try:
             for line_bytes in stream:
@@ -1265,7 +1576,10 @@ def execute_cli_agent(
                     stdout_lines.append(line_str + "\n")
                 else:
                     stderr_lines.append(line_str + "\n")
-                if on_output:
+                if (
+                    on_output
+                    and not (stream_name == "stderr" and agent_def["id"] == "codex")
+                ):
                     try:
                         on_output(stream_name, line_str)
                     except Exception:
@@ -1327,6 +1641,9 @@ def execute_cli_agent(
                 proc.kill()
             except Exception:
                 pass
+            t_out.join(timeout=1)
+            t_err.join(timeout=1)
+            emit_codex_stderr_once("".join(stderr_lines))
             raise CliExecutionTimeout(f"{agent_name} 执行超时 ({timeout}s)")
 
         t_out.join(timeout=2)
@@ -1339,17 +1656,57 @@ def execute_cli_agent(
 
     full_stdout = "".join(stdout_lines)
     full_stderr = "".join(stderr_lines)
+    codex_output = None
+    result_text = full_stdout.strip()
+    if executor == "codex":
+        codex_output = parse_codex_output(full_stdout)
+        result_text = str(codex_output.get("text") or "").strip()
 
     if executor == "claude" and re.fullmatch(r"Error: Reached max turns \(\d+\)", full_stdout.strip()):
         raise ValueError(full_stdout.strip())
     if proc.returncode != 0:
-        err_excerpt = (full_stderr or full_stdout or "").strip()[:500]
+        explicit_error = (codex_output or {}).get("errors") or []
+        stderr_tail = diagnostic_tail(full_stderr, max_lines=20, max_chars=1200)
+        emit_codex_stderr_once(full_stderr)
+        fallback = result_text if executor == "codex" else full_stdout
+        reason = (
+            str(explicit_error[0])
+            if explicit_error
+            else diagnostic_tail(fallback, max_chars=500)
+        )
+        err_excerpt = "\n".join(
+            part for part in (
+                reason,
+                f"stderr 尾段:\n{stderr_tail}" if stderr_tail else "",
+            ) if part
+        )
         raise ValueError(f"{agent_name} 执行失败 (code={proc.returncode}): {err_excerpt}")
+    if codex_output and codex_output.get("errors"):
+        reason = str(codex_output["errors"][0])
+        stderr_tail = diagnostic_tail(full_stderr)
+        emit_codex_stderr_once(full_stderr)
+        suffix = f"\nstderr 尾段:\n{stderr_tail}" if stderr_tail else ""
+        raise ValueError(f"{agent_name} 执行失败: {reason}{suffix}")
+    if executor == "codex" and not codex_output.get("structured"):
+        emit_codex_stderr_once(full_stderr)
 
-    return {
+    result = {
         "ok": True,
-        "stdout": full_stdout,
-        "stderr": full_stderr,
+        "stdout": result_text if executor == "codex" else full_stdout,
+        "text": result_text,
+        "stderr": (
+            full_stderr
+            if executor != "codex" or not codex_output.get("structured")
+            else ""
+        ),
         "exit_code": proc.returncode,
         "binary": binary_path,
     }
+    if codex_output is not None:
+        result.update({
+            "raw_stdout": full_stdout,
+            "structured": bool(codex_output.get("structured")),
+            "structured_events": codex_output.get("events") or [],
+            "usage": codex_output.get("usage") or {},
+        })
+    return result

@@ -647,3 +647,140 @@ def test_deepseek_effort_reaches_bailian_and_stays_out_of_other_providers(level)
     _, other, _ = providers._completion_request(connection.model_copy(update={"model":"other"}),
                                                  "test-only-credential", [], 256, {})
     assert other["enable_thinking"] is False
+
+
+def test_cli_harness_aggregates_codex_events_and_uses_final_message(tmp_path, monkeypatch):
+    _root, worktree, _branch = repo_with_worktree(tmp_path)
+    raw_lines = [
+        json.dumps({"type": "thread.started", "thread_id": "thread-1"}),
+        json.dumps({"type": "turn.started"}),
+        json.dumps({"type": "item.started", "item": {
+            "id": "cmd-1", "type": "command_execution",
+            "command": "pytest -q", "status": "in_progress",
+        }}),
+        json.dumps({"type": "item.completed", "item": {
+            "id": "cmd-1", "type": "command_execution",
+            "command": "pytest -q", "status": "completed", "exit_code": 0,
+            "aggregated_output": "10 passed",
+        }}),
+        json.dumps({"type": "item.completed", "item": {
+            "id": "cmd-2", "type": "command_execution",
+            "command": "ruff check .", "status": "completed", "exit_code": 0,
+        }}),
+        json.dumps({"type": "item.completed", "item": {
+            "id": "msg-1", "type": "agent_message", "text": "修复完成",
+        }}, ensure_ascii=False),
+        json.dumps({"type": "turn.completed", "usage": {
+            "input_tokens": 100, "output_tokens": 20,
+        }}),
+    ]
+    raw_stdout = "\n".join(raw_lines)
+    parsed = cli_agents.parse_codex_output(raw_stdout)
+
+    def fake_execute(*args, **kwargs):
+        for line in raw_lines:
+            kwargs["on_output"]("stdout", line)
+        kwargs["on_output"]("stderr", "warning: failed test text is model output")
+        return {
+            "ok": True,
+            "exit_code": 0,
+            "stdout": "修复完成",
+            "text": "修复完成",
+            "raw_stdout": raw_stdout,
+            "stderr": "warning: failed test text is model output\n",
+            "structured": True,
+            "structured_events": parsed["events"],
+            "usage": parsed["usage"],
+        }
+
+    monkeypatch.setattr(cli_agents, "execute_cli_agent", fake_execute)
+
+    result = run_cli_harness(
+        agent_id="agent-codex",
+        task_id="task-codex",
+        turn_message_id="turn-codex",
+        actor="conflict_agent",
+        executor_id="codex",
+        prompt="resolve",
+        worktree_path=str(worktree),
+    )
+
+    assert result.ok is True
+    assert result.text == "修复完成"
+    assert "thread.started" not in result.text
+    assert not any(event["kind"] == "error" for event in result.events)
+    command_events = [event for event in result.events if event["kind"] == "command"]
+    assert len(command_events) == 1
+    assert command_events[0]["title"] == "命令执行 × 2"
+    assert len(result.commands) == 2
+    assert result.metadata["structured"] is True
+    assert result.metadata["usage"]["total_tokens"] == 120
+    assert not any(event["title"] == "CLI 日志" for event in result.events)
+
+
+def test_cli_harness_merges_stderr_and_never_uses_error_keywords(tmp_path, monkeypatch):
+    _root, worktree, _branch = repo_with_worktree(tmp_path)
+    stderr_text = "stderr-1\nerror: this is test output\nfailed but not an exit signal\n"
+
+    def fake_execute(*args, **kwargs):
+        for line in stderr_text.splitlines():
+            kwargs["on_output"]("stderr", line)
+        kwargs["on_output"]("stdout", "error: final model text mentions failed tests")
+        return {
+            "ok": True,
+            "exit_code": 0,
+            "stdout": "error: final model text mentions failed tests",
+            "stderr": stderr_text,
+        }
+
+    monkeypatch.setattr(cli_agents, "execute_cli_agent", fake_execute)
+
+    result = run_cli_harness(
+        agent_id="agent-claude",
+        task_id="task-claude",
+        turn_message_id="turn-claude",
+        actor="main_agent",
+        executor_id="claude",
+        prompt="review",
+        worktree_path=str(worktree),
+    )
+
+    assert result.ok is True
+    assert not any(event["kind"] == "error" for event in result.events)
+    logs = [event for event in result.events if event["title"] == "CLI 日志"]
+    assert len(logs) == 1
+    assert logs[0]["data"]["raw"] == stderr_text
+    assert logs[0]["data"]["stream"] == "stderr"
+    assert not any(event["title"] == "CLI stderr" for event in result.events)
+    assert not any(event["title"] == "CLI 输出" for event in result.events)
+
+
+def test_cli_harness_failure_emits_one_log_and_one_error(tmp_path, monkeypatch):
+    _root, worktree, _branch = repo_with_worktree(tmp_path)
+    stderr_text = "first\nsecond\nthird\n"
+
+    def fake_execute(*args, **kwargs):
+        for line in stderr_text.splitlines():
+            kwargs["on_output"]("stderr", line)
+        raise ValueError("执行失败 (code=2): stderr 尾段:\nthird")
+
+    monkeypatch.setattr(cli_agents, "execute_cli_agent", fake_execute)
+
+    result = run_cli_harness(
+        agent_id="agent-claude",
+        task_id="task-claude",
+        turn_message_id="turn-claude",
+        actor="main_agent",
+        executor_id="claude",
+        prompt="review",
+        worktree_path=str(worktree),
+    )
+
+    assert result.ok is False
+    assert result.status == "failed"
+    logs = [event for event in result.events if event["title"] == "CLI 日志"]
+    errors = [event for event in result.events if event["kind"] == "error"]
+    assert len(logs) == 1
+    assert len(errors) == 1
+    assert logs[0]["data"]["raw"] == stderr_text.rstrip("\n")
+    assert "third" in errors[0]["detail"]

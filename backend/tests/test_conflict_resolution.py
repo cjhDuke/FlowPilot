@@ -1114,6 +1114,53 @@ def test_conflict_events_and_stream_json_result(tmp_path, monkeypatch, requireme
     assert [e[0] for e in parsed] == ["tool_call", "text"]
 
 
+def test_conflict_codex_jsonl_result_and_event_data(tmp_path, monkeypatch, requirement_lock_remote):
+    client = _client(tmp_path)
+    root, worktree = _repo(tmp_path)
+    req_id = _requirement(client, root, worktree)
+    session = client.post(f"/api/workbench/conflict-agents/from-requirement/{req_id}").json()["session"]
+    raw = "\n".join(json.dumps(item, ensure_ascii=False) for item in [
+        {"type": "item.completed", "item": {
+            "id": "cmd-1", "type": "command_execution",
+            "command": "pytest -q", "status": "completed", "exit_code": 0,
+        }},
+        {"type": "item.completed", "item": {
+            "id": "msg-1", "type": "agent_message", "text": "Codex 最终总结",
+        }},
+        {"type": "turn.completed", "usage": {
+            "input_tokens": 50, "output_tokens": 10,
+        }},
+    ])
+
+    def fake_harness(**kwargs):
+        return SimpleNamespace(ok=True, text=raw, error="", status="completed")
+
+    monkeypatch.setattr(conflict_agent, "run_cli_harness", fake_harness)
+    client.app.state.workbench_scheduler.enqueue = lambda **kwargs: kwargs["runner"]()
+    resp = client.post(
+        f"/api/workbench/conflict-agents/sessions/{session['id']}/run",
+        json={"cli_id": "codex"},
+    )
+    assert resp.status_code == 202, resp.text
+
+    payload = client.get(f"/api/workbench/conflict-agents/sessions/{session['id']}").json()
+    assert payload["session"]["last_output"] == "Codex 最终总结"
+    assert any(event["kind"] == "text" and event["detail"] == "Codex 最终总结"
+               for event in payload["events"])
+    command_event = next(
+        event for event in payload["events"]
+        if event["kind"] == "command" and "pytest -q" in event["detail"]
+    )
+    command_data = json.loads(command_event["data"])
+    assert command_data.get("exit_code") == 0 or (
+        command_data["items"][0]["data"]["exit_code"] == 0
+    )
+    usage_event = next(event for event in payload["events"] if event["title"] == "Token 统计")
+    usage_data = json.loads(usage_event["data"])
+    usage = usage_data.get("usage") or usage_data["items"][0]["data"]["usage"]
+    assert usage["total_tokens"] == 60
+
+
 def test_conflict_cancel_and_stale_session_recovery(tmp_path):
     client = _client(tmp_path)
     root, worktree = _repo(tmp_path)

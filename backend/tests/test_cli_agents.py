@@ -370,3 +370,184 @@ def test_build_cli_env_overrides_and_execute_passes_env(monkeypatch, tmp_path):
     monkeypatch.setattr(cli_agents.subprocess, "Popen", fake_popen)
     cli_agents.execute_cli_agent("codex", "prompt", str(tmp_path), env_overrides={"OPENAI_API_KEY": "secret"})
     assert captured["env"]["OPENAI_API_KEY"] == "secret"
+
+
+def test_codex_json_output_parser_extracts_events_result_and_usage():
+    lines = [
+        {"type": "thread.started", "thread_id": "thread-1"},
+        {"type": "turn.started"},
+        {
+            "type": "item.started",
+            "item": {
+                "id": "cmd-1",
+                "type": "command_execution",
+                "command": "pytest -q",
+                "status": "in_progress",
+            },
+        },
+        {
+            "type": "item.completed",
+            "item": {
+                "id": "cmd-1",
+                "type": "command_execution",
+                "command": "pytest -q",
+                "status": "completed",
+                "exit_code": 0,
+                "aggregated_output": "10 passed",
+            },
+        },
+        {
+            "type": "item.completed",
+            "item": {
+                "id": "file-1",
+                "type": "file_change",
+                "status": "completed",
+                "changes": [{"path": "backend/app.py", "kind": "update"}],
+            },
+        },
+        {
+            "type": "item.completed",
+            "item": {
+                "id": "msg-1",
+                "type": "agent_message",
+                "text": "修复完成",
+            },
+        },
+        {
+            "type": "turn.completed",
+            "usage": {
+                "input_tokens": 120,
+                "cached_input_tokens": 20,
+                "output_tokens": 30,
+            },
+        },
+    ]
+    raw = "\n".join(json.dumps(item, ensure_ascii=False) for item in lines)
+
+    parsed = cli_agents.parse_codex_output(raw)
+
+    assert parsed["structured"] is True
+    assert parsed["text"] == "修复完成"
+    assert parsed["usage"]["total_tokens"] == 150
+    assert [event["title"] for event in parsed["events"] if event["kind"] == "command"] == [
+        "命令开始", "命令结束",
+    ]
+    assert any(event["kind"] == "file_change" for event in parsed["events"])
+    assert any(event["kind"] == "text" and event["detail"] == "修复完成" for event in parsed["events"])
+    assert any(event["title"] == "Token 统计" for event in parsed["events"])
+    assert cli_agents.extract_codex_result(raw) == "修复完成"
+    assert cli_agents.extract_codex_result("普通文本") == "普通文本"
+
+
+def test_execute_codex_jsonl_returns_final_text_not_raw_json(monkeypatch, tmp_path):
+    import io
+
+    raw = "\n".join(json.dumps(item, ensure_ascii=False) for item in [
+        {"type": "thread.started", "thread_id": "thread-1"},
+        {"type": "item.completed", "item": {
+            "id": "msg-1", "type": "agent_message", "text": "最终回复",
+        }},
+        {"type": "turn.completed", "usage": {"input_tokens": 8, "output_tokens": 2}},
+    ])
+    captured = {}
+
+    class FakeProcess:
+        stdout = io.BytesIO((raw + "\n").encode("utf-8"))
+        stderr = io.BytesIO(b"diagnostic line\n")
+        stdin = None
+        pid = 123
+        returncode = 0
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            pass
+
+    def fake_popen(args, **kwargs):
+        captured["args"] = args
+        return FakeProcess()
+
+    monkeypatch.setattr(cli_agents, "codex_adapter", None)
+    monkeypatch.setattr(cli_agents.shutil, "which", lambda _: "fake-codex")
+    monkeypatch.setattr(cli_agents.subprocess, "Popen", fake_popen)
+
+    streamed = []
+    result = cli_agents.execute_cli_agent(
+        "codex", "prompt", str(tmp_path),
+        on_output=lambda stream, line: streamed.append((stream, line)),
+    )
+
+    assert "--json" in captured["args"]
+    assert result["stdout"] == "最终回复"
+    assert result["text"] == "最终回复"
+    assert result["structured"] is True
+    assert "thread.started" in result["raw_stdout"]
+    assert "thread.started" not in result["stdout"]
+    assert result["structured_events"]
+    assert result["stderr"] == ""
+    assert not any(stream == "stderr" for stream, _line in streamed)
+
+
+def test_execute_codex_explicit_error_event_fails_even_with_zero_exit(monkeypatch, tmp_path):
+    import io
+
+    raw = json.dumps({"type": "error", "message": "quota exceeded"}, ensure_ascii=False) + "\n"
+
+    class FakeProcess:
+        stdout = io.BytesIO(raw.encode("utf-8"))
+        stderr = io.BytesIO(b"")
+        stdin = None
+        pid = 123
+        returncode = 0
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(cli_agents, "codex_adapter", None)
+    monkeypatch.setattr(cli_agents.shutil, "which", lambda _: "fake-codex")
+    monkeypatch.setattr(cli_agents.subprocess, "Popen", lambda *args, **kwargs: FakeProcess())
+
+    with pytest.raises(ValueError, match="quota exceeded"):
+        cli_agents.execute_cli_agent("codex", "prompt", str(tmp_path))
+
+
+def test_execute_failure_uses_stderr_tail(monkeypatch, tmp_path):
+    import io
+
+    stderr_text = "\n".join(f"line-{index}" for index in range(1, 31)) + "\nlast diagnostic\n"
+
+    class FakeProcess:
+        stdout = io.BytesIO(b"")
+        stderr = io.BytesIO(stderr_text.encode("utf-8"))
+        stdin = None
+        pid = 123
+        returncode = 2
+
+        def wait(self, timeout=None):
+            return 2
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(cli_agents, "codex_adapter", None)
+    monkeypatch.setattr(cli_agents.shutil, "which", lambda _: "fake-codex")
+    monkeypatch.setattr(cli_agents.subprocess, "Popen", lambda *args, **kwargs: FakeProcess())
+
+    streamed = []
+    with pytest.raises(ValueError) as excinfo:
+        cli_agents.execute_cli_agent(
+            "codex", "prompt", str(tmp_path),
+            on_output=lambda stream, line: streamed.append((stream, line)),
+        )
+    message = str(excinfo.value)
+    assert "stderr 尾段" in message
+    assert "last diagnostic" in message
+    assert "line-1\n" not in message
+    stderr_events = [line for stream, line in streamed if stream == "stderr"]
+    assert len(stderr_events) == 1
+    assert "last diagnostic" in stderr_events[0]
+    assert "line-1\n" not in stderr_events[0]
