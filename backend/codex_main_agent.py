@@ -198,6 +198,29 @@ def _turn_params(
     return params
 
 
+def _steer_params(
+    thread_id: str,
+    turn_id: str,
+    text: str,
+    *,
+    image_paths: list[str] | None = None,
+    client_message_id: str = "",
+) -> dict:
+    input_items: list[dict] = [{"type": "text", "text": text, "text_elements": []}]
+    for raw_path in image_paths or []:
+        path_text = str(raw_path or "").strip()
+        if path_text and Path(path_text).is_file():
+            input_items.append({"type": "localImage", "path": path_text})
+    params = {
+        "threadId": thread_id,
+        "expectedTurnId": turn_id,
+        "input": input_items,
+    }
+    if client_message_id:
+        params["clientUserMessageId"] = client_message_id
+    return params
+
+
 def _resume_external_thread(
     session,
     params: dict,
@@ -246,6 +269,8 @@ def run_turn(
     on_tool=None,
     on_process=None,
     cancel_check=None,
+    next_steer=None,
+    on_steered=None,
     process_factory=None,
     env_overrides: dict[str, str] | None = None,
 ) -> dict:
@@ -282,6 +307,7 @@ def run_turn(
         "tool_call_ids": set(),
         "cancel_started": 0.0,
         "timeout_started": 0.0,
+        "steer_enabled": bool(next_steer and on_steered),
     }
 
     def current_cancelled() -> bool:
@@ -627,6 +653,38 @@ def run_turn(
             "external_turn_id": turn_id,
         })
 
+        def steer_pending_inputs():
+            if not state["steer_enabled"]:
+                return
+            while state["steer_enabled"] and not current_cancelled():
+                try:
+                    candidate = next_steer(thread_id, turn_id)
+                except Exception:
+                    state["steer_enabled"] = False
+                    return
+                if not candidate:
+                    return
+                try:
+                    response = session.rpc(
+                        "turn/steer",
+                        _steer_params(
+                            thread_id,
+                            turn_id,
+                            str(candidate.get("text") or ""),
+                            image_paths=candidate.get("image_paths"),
+                            client_message_id=str(candidate.get("id") or ""),
+                        ),
+                        timeout=min(10.0, max(0.05, deadline - monotonic())),
+                    )
+                except (ProtocolError, TimeoutError):
+                    state["steer_enabled"] = False
+                    return
+                accepted_turn_id = str((response or {}).get("turnId") or "")
+                if accepted_turn_id and accepted_turn_id != turn_id:
+                    state["steer_enabled"] = False
+                    return
+                on_steered(candidate, thread_id, turn_id, response or {})
+
         completed_turn = None
         while completed_turn is None:
             while pending_notifications:
@@ -654,6 +712,10 @@ def run_turn(
                 )
             if state["timeout_started"] and now - state["timeout_started"] >= TIMEOUT_GRACE_SECONDS:
                 raise MainAgentTimeout(f"Codex CLI 执行超时（{int(timeout)}s）")
+
+            steer_pending_inputs()
+            if pending_notifications:
+                continue
 
             wait_for = min(0.25, max(0.02, deadline - now))
             try:

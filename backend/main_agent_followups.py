@@ -1,5 +1,6 @@
 """Pending inputs and execution settings for requirement-bound main agents."""
 
+import json
 import logging
 import os
 
@@ -39,6 +40,50 @@ def pending_messages(conn, agent_id: str) -> list[dict]:
         "SELECT id, content, created FROM wb_main_agent_followup WHERE agent_id=? ORDER BY rowid",
         (agent_id,),
     )]
+
+
+def next_pending(conn, agent_id: str) -> dict | None:
+    row = conn.execute(
+        "SELECT * FROM wb_main_agent_followup WHERE agent_id=? ORDER BY rowid LIMIT 1",
+        (agent_id,),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def complete_steer(
+    conn,
+    agent_id: str,
+    followup_id: str,
+    metadata: dict | None = None,
+) -> str | None:
+    row = conn.execute(
+        "SELECT * FROM wb_main_agent_followup WHERE id=? AND agent_id=?",
+        (followup_id, agent_id),
+    ).fetchone()
+    if row is None:
+        return None
+    merged = {}
+    try:
+        merged.update(json.loads(row["metadata"] or "{}"))
+    except (TypeError, json.JSONDecodeError):
+        pass
+    merged.update(metadata or {})
+    conn.execute(
+        "INSERT INTO wb_main_agent_message(id, agent_id, role, content, created, metadata) "
+        "VALUES(?,?,'user',?,?,?)",
+        (
+            row["id"],
+            agent_id,
+            row["content"],
+            row["created"],
+            json.dumps(merged, ensure_ascii=False, default=str),
+        ),
+    )
+    conn.execute(
+        "DELETE FROM wb_main_agent_followup WHERE id=? AND agent_id=?",
+        (followup_id, agent_id),
+    )
+    return row["id"]
 
 
 def take_next(conn, agent_id: str) -> str | None:

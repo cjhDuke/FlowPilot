@@ -1306,7 +1306,9 @@ export function createMainAgents(React, glass, Choice) {
         setDrafts(items => ({...items, [selectedId]: {}}))
         setDraftAttachmentsMap(prev => ({...prev, [selectedId]: (prev[selectedId] || []).filter(item => !readyIds.includes(item.id))}))
         if (selectedRef.current === selectedId) {
-          setNotice(result.followup ? '补充消息已排队，将按顺序接续。' : '消息已进入执行队列。')
+          setNotice(result.delivery === 'steer'
+            ? '补充消息已提交，将直接接入当前对话。'
+            : result.followup ? '补充消息已排队，将按顺序接续。' : '消息已进入执行队列。')
         }
       } catch (problem) {
         if (selectedRef.current === selectedId) setError(problem.message || String(problem))
@@ -1499,6 +1501,7 @@ export function createMainAgents(React, glass, Choice) {
     const messages = selected?.messages || []
     const pendingMessages = selected?.pending_messages || []
     const events = selected?.events || []
+    const liveSteer = busy && selected?.harness_type === 'codex_app_server'
     const currentTurn = messages.findLast(item => item.role === 'user')
     const latestEvent = events.findLast(item => item.turn_message_id === currentTurn?.id)
     const lastMessage = messages.at(-1)
@@ -1899,7 +1902,9 @@ export function createMainAgents(React, glass, Choice) {
                 },
                   dragActive && h('div', {className: 'ma-drop-hint'}, '松开以上传附件（支持图片、PDF、DOCX、PPTX、XLSX、TXT 等）'),
                   pendingMessages.length > 0 && h('details', null,
-                    h('summary', null, busy ? `待执行消息（${pendingMessages.length}）` : `待执行消息（${pendingMessages.length}），发送后继续`),
+                    h('summary', null, busy
+                      ? `${liveSteer ? '待接入消息' : '待执行消息'}（${pendingMessages.length}）`
+                      : `待执行消息（${pendingMessages.length}），发送后继续`),
                     h('ol', null, pendingMessages.map(message => h('li', {key: message.id}, message.content)))),
                   busy && h('div', {className: 'ma-thinking ma-live', role: 'status'},
                     h('i', null), h('i', null), h('i', null),
@@ -1976,7 +1981,9 @@ export function createMainAgents(React, glass, Choice) {
                       : !selected.executor_kind
                         ? '请先选择 CLI 执行器…'
                         : busy
-                          ? '输入补充消息，当前执行结束后按顺序处理…'
+                          ? liveSteer
+                            ? '输入补充消息，将直接接入当前主对话…'
+                            : '输入补充消息，当前执行结束后按顺序处理…'
                           : '输入任务、问题或验收要求，支持拖拽或粘贴附件…',
                     'aria-label': '给主 Agent 发送消息',
                   }),

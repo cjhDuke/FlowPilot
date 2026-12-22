@@ -114,6 +114,142 @@ def test_dynamic_tools_keep_only_existing_function_schemas():
     }]
 
 
+def test_steer_params_target_active_turn_and_images(tmp_path):
+    image = tmp_path / "screen.png"
+    image.write_bytes(b"fake-image")
+    params = codex_main_agent._steer_params(
+        "thread-1",
+        "turn-1",
+        "补充要求",
+        image_paths=[str(image)],
+        client_message_id="message-1",
+    )
+    assert params == {
+        "threadId": "thread-1",
+        "expectedTurnId": "turn-1",
+        "clientUserMessageId": "message-1",
+        "input": [
+            {"type": "text", "text": "补充要求", "text_elements": []},
+            {"type": "localImage", "path": str(image)},
+        ],
+    }
+
+
+def test_codex_main_turn_steers_pending_input_into_active_turn(tmp_path):
+    worktree = tmp_path.resolve()
+    script = FakeProcess(io.BytesIO(lines(
+        {"id": 1, "result": {}},
+        {"id": 2, "result": thread_result(worktree)},
+        {"id": 3, "result": {"turn": {"id": "turn-1"}}},
+        {"id": 4, "result": {"turnId": "turn-1"}},
+        {
+            "method": "item/completed",
+            "params": {
+                "threadId": "thread-main",
+                "turnId": "turn-1",
+                "item": {
+                    "type": "agentMessage",
+                    "id": "answer",
+                    "text": "已按补充要求继续。",
+                },
+            },
+        },
+        {
+            "method": "turn/completed",
+            "params": {
+                "threadId": "thread-main",
+                "turn": {"id": "turn-1", "status": "completed", "items": []},
+            },
+        },
+    )))
+    candidates = iter([{
+        "id": "followup-1",
+        "text": "补充要求",
+        "image_paths": [],
+    }])
+    delivered = []
+    result = codex_main_agent.run_turn(
+        worktree=str(worktree),
+        mode="readonly",
+        developer_instructions="rules",
+        user_input="任务",
+        tools=[],
+        timeout=5,
+        binary="fake-codex",
+        process_factory=lambda *args, **kwargs: script,
+        next_steer=lambda thread_id, turn_id: next(candidates, None),
+        on_steered=lambda candidate, thread_id, turn_id, response: delivered.append((
+            candidate["id"], thread_id, turn_id, response["turnId"],
+        )),
+    )
+    assert result["reply"] == "已按补充要求继续。"
+    assert delivered == [("followup-1", "thread-main", "turn-1", "turn-1")]
+    sent = [json.loads(line) for line in script.stdin.getvalue().splitlines()]
+    steer = next(item for item in sent if item.get("method") == "turn/steer")
+    assert steer["params"] == {
+        "threadId": "thread-main",
+        "expectedTurnId": "turn-1",
+        "clientUserMessageId": "followup-1",
+        "input": [
+            {"type": "text", "text": "补充要求", "text_elements": []},
+        ],
+    }
+
+
+def test_codex_main_turn_keeps_pending_input_when_steer_is_rejected(tmp_path):
+    worktree = tmp_path.resolve()
+    script = FakeProcess(io.BytesIO(lines(
+        {"id": 1, "result": {}},
+        {"id": 2, "result": thread_result(worktree)},
+        {"id": 3, "result": {"turn": {"id": "turn-1"}}},
+        {
+            "id": 4,
+            "error": {"code": -32603, "message": "activeTurnNotSteerable"},
+        },
+        {
+            "method": "item/completed",
+            "params": {
+                "threadId": "thread-main",
+                "turnId": "turn-1",
+                "item": {
+                    "type": "agentMessage",
+                    "id": "answer",
+                    "text": "先完成当前任务。",
+                },
+            },
+        },
+        {
+            "method": "turn/completed",
+            "params": {
+                "threadId": "thread-main",
+                "turn": {"id": "turn-1", "status": "completed", "items": []},
+            },
+        },
+    )))
+    candidates = iter([{
+        "id": "followup-1",
+        "text": "补充要求",
+        "image_paths": [],
+    }])
+    delivered = []
+    result = codex_main_agent.run_turn(
+        worktree=str(worktree),
+        mode="readonly",
+        developer_instructions="rules",
+        user_input="任务",
+        tools=[],
+        timeout=5,
+        binary="fake-codex",
+        process_factory=lambda *args, **kwargs: script,
+        next_steer=lambda thread_id, turn_id: next(candidates, None),
+        on_steered=lambda candidate, thread_id, turn_id, response: delivered.append(candidate),
+    )
+    assert result["reply"] == "先完成当前任务。"
+    assert delivered == []
+    sent = [json.loads(line) for line in script.stdin.getvalue().splitlines()]
+    assert len([item for item in sent if item.get("method") == "turn/steer"]) == 1
+
+
 def test_codex_main_turn_starts_ephemeral_readonly_thread_for_drafts(tmp_path):
     worktree = tmp_path.resolve()
     script = FakeProcess(io.BytesIO(lines(
