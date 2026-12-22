@@ -2783,6 +2783,23 @@ def _acceptance_pr_draft(conn, agent: dict, requirement: dict) -> dict:
     }
 
 
+def _live_phase(conn, agent):
+    if agent["status"] != "running" or agent["run_status"] == "cancelling":
+        return
+    rows = conn.execute("""
+        SELECT status FROM wb_main_agent_task WHERE agent_id=? AND turn_message_id=(
+            SELECT id FROM wb_main_agent_message WHERE agent_id=? AND role='user'
+            ORDER BY rowid DESC LIMIT 1
+        )
+    """, (agent["id"], agent["id"])).fetchall()
+    states = {row[0] for row in rows}
+    if states:
+        agent["run_status"] = ("dispatching" if "queued" in states else
+                               "waiting_tasks" if "running" in states else "summarizing")
+    elif agent["run_status"] == "starting" and agent["harness_type"] == HARNESS_CLI_ONESHOT:
+        agent["run_status"] = "running"
+
+
 def _messages(conn, agent_id: str) -> list[dict]:
     rows = conn.execute(
         "SELECT * FROM wb_main_agent_message WHERE agent_id=? ORDER BY rowid ASC",
@@ -4783,6 +4800,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
             items = []
             for row in rows:
                 item = _public_agent(row)
+                _live_phase(conn, item)
                 _attach_requirement_state(conn, item)
                 item["effective_model"] = _agent_effective_model(catalog, item)
                 last = conn.execute(
@@ -5275,6 +5293,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
             requirement = conn.execute("SELECT status FROM requirement WHERE id=?", (agent["requirement_id"],)).fetchone()
             agent["requirement_status"] = str(requirement["status"] or "") if requirement else ""
             agent["can_cleanup"] = bool(requirement and requirement[0] == "done" and agent["workspace_exists"])
+            _live_phase(conn, agent)
             agent["messages"] = _messages(conn, agent_id)
             agent["events"] = _agent_events(conn, agent_id, limit=120)
             agent["context_packet"] = _context_summary(agent, conn)
