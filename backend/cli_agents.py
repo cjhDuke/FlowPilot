@@ -1141,6 +1141,10 @@ def build_cli_args(agent_def: dict, prompt: str, cwd: str, *, mode: str = "code"
     return args
 
 
+class CliExecutionTimeout(ValueError):
+    pass
+
+
 def execute_cli_agent(
     executor: str,
     prompt: str,
@@ -1307,7 +1311,7 @@ def execute_cli_agent(
                 proc.kill()
             except Exception:
                 pass
-            raise ValueError(f"{agent_name} 执行超时 ({timeout}s)")
+            raise CliExecutionTimeout(f"{agent_name} 执行超时 ({timeout}s)")
 
         t_out.join(timeout=2)
         t_err.join(timeout=2)

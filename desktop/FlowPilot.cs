@@ -17,11 +17,11 @@ static class Program
     internal static readonly string Lib = Path.Combine(Root, "desktop", "lib");
 
     [DllImport("user32.dll")]
-    static extern bool SetForegroundWindow(IntPtr window);
+    internal static extern bool SetForegroundWindow(IntPtr window);
     [DllImport("user32.dll")]
-    static extern bool ShowWindowAsync(IntPtr window, int mode);
+    internal static extern bool ShowWindowAsync(IntPtr window, int mode);
     [DllImport("user32.dll")]
-    static extern bool IsIconic(IntPtr window);
+    internal static extern bool IsIconic(IntPtr window);
     [DllImport("user32.dll")]
     static extern bool SetProcessDpiAwarenessContext(IntPtr dpiFlag);
     [DllImport("user32.dll")]
@@ -44,8 +44,11 @@ static class Program
     static void Main()
     {
         EnableHighDpi();
+        string instanceKey = @"Local\FlowPilot.CourseDesktop." + BitConverter.ToString(
+            System.Security.Cryptography.SHA256.Create().ComputeHash(Encoding.UTF8.GetBytes(Root.TrimEnd('\\').ToLowerInvariant()))
+        ).Replace("-", "").Substring(0, 12);
         bool first;
-        using (var mutex = new Mutex(true, @"Local\FlowPilot.CourseDesktop", out first))
+        using (var mutex = new Mutex(true, instanceKey, out first))
         {
             if (!first)
             {
@@ -86,6 +89,9 @@ sealed class Workspace : Form
     readonly StringBuilder errors = new StringBuilder();
     Process host;
     bool closing;
+    NotifyIcon tray;
+    WebView2 webView;
+    string pendingAgentId = "";
 
     internal Workspace()
     {
@@ -95,6 +101,9 @@ sealed class Workspace : Form
         ClientSize = new Size(1170, 780);
         MinimumSize = new Size(640, 480);
         Controls.Add(status);
+        tray = new NotifyIcon { Icon = this.Icon ?? SystemIcons.Application, Text = "FlowPilot", Visible = true };
+        tray.BalloonTipClicked += OnNotificationActivated;
+        tray.DoubleClick += OnNotificationActivated;
         Shown += Open;
     }
 
@@ -121,20 +130,83 @@ sealed class Workspace : Form
                 host.WaitForExit();
                 lock (errors) throw new InvalidOperationException("本地服务未能启动：\n" + errors);
             }
+
+            ThreadPool.QueueUserWorkItem(async delegate {
+                try
+                {
+                    while (!closing)
+                    {
+                        string line = await host.StandardOutput.ReadLineAsync();
+                        if (line == null || closing) break;
+                        if (line.StartsWith("FLOWPILOT_NOTIFY:"))
+                        {
+                            try
+                            {
+                                string payload = line.Substring("FLOWPILOT_NOTIFY:".Length);
+                                string[] parts = payload.Split('\t');
+                                string titleB64 = parts.Length > 0 ? parts[0] : "";
+                                string bodyB64 = parts.Length > 1 ? parts[1] : "";
+                                string level = parts.Length > 2 ? parts[2] : "info";
+                                string agentIdB64 = parts.Length > 3 ? parts[3] : "";
+
+                                string title = Encoding.UTF8.GetString(Convert.FromBase64String(titleB64));
+                                string body = Encoding.UTF8.GetString(Convert.FromBase64String(bodyB64));
+                                string agentId = agentIdB64.Length > 0 ? Encoding.UTF8.GetString(Convert.FromBase64String(agentIdB64)) : "";
+
+                                BeginInvoke((MethodInvoker)delegate {
+                                    if (closing || tray == null) return;
+                                    pendingAgentId = agentId;
+                                    ToolTipIcon tipIcon = ToolTipIcon.Info;
+                                    if (level == "error") tipIcon = ToolTipIcon.Error;
+                                    else if (level == "warning") tipIcon = ToolTipIcon.Warning;
+                                    tray.ShowBalloonTip(8000, title, body, tipIcon);
+                                });
+                            }
+                            catch (Exception) { }
+                        }
+                    }
+                }
+                catch (Exception) { }
+            });
+
             CoreWebView2Environment.SetLoaderDllFolderPath(Program.Lib);
             var env = await CoreWebView2Environment.CreateAsync(null, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "FlowPilot", "WebView2"));
             if (closing) return;
-            var view = new WebView2 { Dock = DockStyle.Fill };
-            Controls.Add(view);
-            await view.EnsureCoreWebView2Async(env);
+            webView = new WebView2 { Dock = DockStyle.Fill };
+            Controls.Add(webView);
+            await webView.EnsureCoreWebView2Async(env);
             if (closing) return;
-            view.CoreWebView2.DownloadStarting += SaveToDownloads;
-            view.BringToFront();
-            view.Source = new Uri(address);
+            webView.CoreWebView2.DownloadStarting += SaveToDownloads;
+            webView.BringToFront();
+            webView.Source = new Uri(address);
         }
         catch (Exception error)
         {
             if (!closing) { status.Text = "工作台启动失败\n\n" + error.Message; status.BringToFront(); }
+        }
+    }
+
+    internal void BringWindowToFront()
+    {
+        if (WindowState == FormWindowState.Minimized)
+            WindowState = FormWindowState.Normal;
+        if (Program.IsIconic(Handle))
+            Program.ShowWindowAsync(Handle, 9);
+        Show();
+        TopMost = true;
+        TopMost = false;
+        Activate();
+        BringToFront();
+        Program.SetForegroundWindow(Handle);
+    }
+
+    void OnNotificationActivated(object sender, EventArgs args)
+    {
+        BringWindowToFront();
+        if (!string.IsNullOrEmpty(pendingAgentId) && webView != null && webView.CoreWebView2 != null)
+        {
+            string escapedId = pendingAgentId.Replace("\\", "\\\\").Replace("'", "\\'");
+            webView.CoreWebView2.ExecuteScriptAsync(string.Format("window.dispatchEvent(new CustomEvent('fp-open-main-agent', {{ detail: {{ agentId: '{0}' }} }}));", escapedId));
         }
     }
 
@@ -146,6 +218,7 @@ sealed class Workspace : Form
     protected override void OnFormClosing(FormClosingEventArgs args)
     {
         closing = true;
+        if (tray != null) { tray.Visible = false; tray.Dispose(); tray = null; }
         if (host != null) host.StandardInput.Close();
         base.OnFormClosing(args);
     }

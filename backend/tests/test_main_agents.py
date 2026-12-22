@@ -1564,7 +1564,7 @@ def test_codex_cli_main_agent_routes_subtasks_and_syncs_conversation(tmp_path, m
     assert "Child CLI" in turn_calls[0]["developer_instructions"]
     assert turn_calls[0]["mode"] == "code"
     assert set(turn_calls[0]["tools"]) == {
-        "delegate_task", "wait_tasks", "list_tasks", "update_context_notes",
+        "delegate_task", "wait_tasks", "list_tasks", "update_context_notes", "read_attachment",
     }
     assert turn_calls[1]["external_session_id"] == "codex-session-1"
     task = detail["context_packet"]["tasks"][0]
@@ -1767,13 +1767,16 @@ def test_codex_cli_resume_failure_is_explicit_and_cancel_keeps_session_stopped(
     assert started.wait(timeout=5)
     cancelled = client.post(f"{WORKBENCH}/main-agents/{agent['id']}/cancel")
     assert cancelled.status_code == 200, cancelled.text
-    assert cancelled.json()["cancelled"] is True
+    assert cancelled.json()["run_status"] == "cancelling"
     detail = client.get(f"{WORKBENCH}/main-agents/{agent['id']}").json()
-    assert detail["status"] == "cancelled"
-    assert detail["run_status"] == "cancelled"
+    assert detail["status"] == "running"
+    assert detail["run_status"] == "cancelling"
     release.set()
-    sleep(0.25)
-    detail = client.get(f"{WORKBENCH}/main-agents/{agent['id']}").json()
+    for _ in range(100):
+        detail = client.get(f"{WORKBENCH}/main-agents/{agent['id']}").json()
+        if detail["status"] == "cancelled":
+            break
+        sleep(0.05)
     assert detail["status"] == "cancelled"
     assert detail["messages"][-1]["metadata"]["event"] == "cancelled"
 
