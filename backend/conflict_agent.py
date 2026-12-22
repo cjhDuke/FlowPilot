@@ -155,18 +155,25 @@ def _messages(conn, sid):
 
 
 def _events(conn, sid, limit=200):
-    return [dict(r) for r in conn.execute("SELECT * FROM wb_conflict_event WHERE session_id=? ORDER BY created DESC,id DESC LIMIT ?", (sid, limit))][::-1]
+    return [dict(r) for r in conn.execute("SELECT * FROM wb_conflict_event WHERE session_id=? ORDER BY created DESC,rowid DESC LIMIT ?", (sid, limit))][::-1]
 
 
-def _add_event(conn, sid, kind, title, detail="", *, commit=True, data=None):
-    conn.execute(
+def _insert_events(conn, sid, events):
+    conn.executemany(
         "INSERT INTO wb_conflict_event(id,session_id,kind,title,detail,data,created) "
         "VALUES(?,?,?,?,?,?,?)",
         (
-            str(uuid4()), sid, kind, title or "", detail or "",
-            json.dumps(data or {}, ensure_ascii=False), _now(),
+            (str(uuid4()), sid, event["kind"], event["title"], event["detail"],
+             json.dumps(event.get("data") or {}, ensure_ascii=False), _now())
+            for event in events
         ),
     )
+
+
+def _add_event(conn, sid, kind, title, detail="", *, commit=True, data=None):
+    _insert_events(conn, sid, [{
+        "kind": kind, "title": title or "", "detail": detail or "", "data": data,
+    }])
     if commit:
         conn.commit()
 
@@ -223,6 +230,39 @@ def _parse_claude_stream_line(line: str):
     if typ == "result":
         return [("result", "执行结果", str(obj.get("result", "")))]
     return []
+
+
+def _cli_output(cli, outcome, events):
+    """Normalize captured harness events and return the unabridged session reply."""
+    text = outcome.text or ""
+    if cli == "codex" and not getattr(outcome, "metadata", {}).get("structured"):
+        parsed = cli_agents.parse_codex_output(text)
+        if parsed["structured"]:
+            events.extend(aggregate_cli_events(parsed["events"]))
+            text = parsed["text"]
+    elif cli == "claude":
+        lines = []
+        records = []
+        for event in events:
+            data = event.get("data") or {}
+            if data.get("stream") != "stderr" and (data.get("raw_line") or event["title"] == "CLI 输出"):
+                lines.append(data.get("raw_line") or event["detail"])
+            else:
+                records.append(event)
+        parsed = []
+        reply = ""
+        for line in lines or text.splitlines():
+            for kind, title, detail in _parse_claude_stream_line(line):
+                if kind == "result":
+                    reply = detail
+                parsed.append({"kind": kind, "title": title, "detail": detail,
+                               "data": {"source": "claude_stream"}})
+        events[:] = records + aggregate_cli_events(parsed)
+        if reply:
+            return reply
+        if parsed or any(line.lstrip().startswith('{"type"') for line in text.splitlines()):
+            return (outcome.error or "执行未返回最终总结。") + "\n\n请展开下方「执行过程」查看详细步骤日志"
+    return text or outcome.error or ""
 
 
 def _message(conn, sid, role, content, metadata=None):
@@ -1123,7 +1163,6 @@ def register(router: APIRouter, connect, database, wb_scheduler):
                         if _ACTIVE_RUNS[session_id]["cancelled"]:
                             return
                     _add_event(db, session_id, "progress", "开始执行冲突合并")
-                    final_result_text = ""
 
                     def on_process(proc):
                         with _ACTIVE_LOCK:
@@ -1141,47 +1180,6 @@ def register(router: APIRouter, connect, database, wb_scheduler):
                                     proc.kill()
                                 except Exception:
                                     pass
-
-                    def on_event(ev):
-                        nonlocal final_result_text
-                        try:
-                            kind = str(ev.get("kind", "progress"))
-                            title = str(ev.get("title", ""))
-                            detail = str(ev.get("detail", ""))
-                            data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
-                            raw = str(data.get("raw_line") or ev.get("detail") or "")
-                            if not detail.strip():
-                                return
-                            if cli == "claude":
-                                parsed_events = _parse_claude_stream_line(raw)
-                                for parsed_kind, parsed_title, parsed_detail in parsed_events:
-                                    if parsed_kind == "result":
-                                        final_result_text = parsed_detail
-                                    with connect() as ev_db:
-                                        _add_event(
-                                            ev_db, session_id, parsed_kind,
-                                            parsed_title, parsed_detail[:6000],
-                                            data={"source": "claude_stream"},
-                                        )
-                                if not parsed_events and kind in (
-                                    "progress", "error", "command", "file_change", "status",
-                                ):
-                                    with connect() as ev_db:
-                                        _add_event(
-                                            ev_db, session_id, kind, title,
-                                            detail[:6000], data=data,
-                                        )
-                            elif kind in (
-                                "text", "command", "file_change", "error", "progress",
-                                "status", "tool_call",
-                            ):
-                                with connect() as ev_db:
-                                    _add_event(
-                                        ev_db, session_id, kind, title,
-                                        detail[:6000], data=data,
-                                    )
-                        except Exception:
-                            pass
 
                     extra_args = (
                         ["--dangerously-skip-permissions", "--output-format", "stream-json", "--verbose"]
@@ -1201,82 +1199,23 @@ def register(router: APIRouter, connect, database, wb_scheduler):
                         return
                     _add_event(db, session_id, "progress", "已识别冲突文件",
                                "\n".join(report["conflicts"]) or "无冲突文件")
+                    events = []
                     prompt = _build_conflict_prompt(s, body.instruction, report)
                     outcome = run_cli_harness(
                         agent_id=cli, task_id=session_id, turn_message_id=str(uuid4()),
                         actor="conflict_agent", executor_id=cli, prompt=prompt,
                         worktree_path=wt, mode="code", model=model,
                         reasoning_effort=effort, conn=db, env_overrides=env,
-                        on_event=on_event, on_process=on_process,
+                        on_event=events.append, include_codex_stderr=True, on_process=on_process,
                         extra_args=extra_args, timeout=900,
                     )
-                    if cli == "codex" and not final_result_text:
-                        metadata = getattr(outcome, "metadata", {}) or {}
-                        if metadata.get("structured"):
-                            final_result_text = str(outcome.text or "").strip()
-                        else:
-                            parsed_codex = cli_agents.parse_codex_output(outcome.text or "")
-                            final_result_text = str(parsed_codex.get("text") or "").strip()
-                            if parsed_codex.get("structured"):
-                                for parsed_event in aggregate_cli_events(
-                                    parsed_codex.get("events") or []
-                                ):
-                                    parsed_detail = str(parsed_event.get("detail") or "")
-                                    if not parsed_detail.strip():
-                                        continue
-                                    with connect() as ev_db:
-                                        _add_event(
-                                            ev_db, session_id,
-                                            str(parsed_event.get("kind") or "progress"),
-                                            str(parsed_event.get("title") or ""),
-                                            parsed_detail[:6000],
-                                            data=parsed_event.get("data") or {},
-                                        )
-                    if cli == "claude" and not final_result_text and outcome.text:
-                        parsed_events = []
-                        for line in outcome.text.splitlines():
-                            parsed_events.extend(_parse_claude_stream_line(line))
-                        for parsed_kind, _, parsed_detail in parsed_events:
-                            if parsed_kind == "result":
-                                final_result_text = parsed_detail
-                        raw_events = [
-                            {
-                                "kind": parsed_kind,
-                                "title": parsed_title,
-                                "detail": parsed_detail,
-                                "data": {"source": "claude_stream"},
-                            }
-                            for parsed_kind, parsed_title, parsed_detail in parsed_events
-                        ]
-                        for parsed_event in aggregate_cli_events(raw_events):
-                            parsed_detail = str(parsed_event.get("detail") or "")
-                            if not parsed_detail.strip():
-                                continue
-                            with connect() as ev_db:
-                                _add_event(
-                                    ev_db, session_id,
-                                    str(parsed_event.get("kind") or "progress"),
-                                    str(parsed_event.get("title") or ""),
-                                    parsed_detail[:6000],
-                                    data=parsed_event.get("data") or {},
-                                )
-                    if cli == "claude" and not final_result_text:
-                        outcome_text = outcome.text or ""
-                        is_stream_json = any(
-                            line.lstrip().startswith('{"type"')
-                            for line in outcome_text.splitlines()
-                        )
-                        text = outcome.error or "执行未返回最终总结。"
-                        if not is_stream_json:
-                            text = outcome_text or outcome.error or ""
-                        if is_stream_json:
-                            text = f"{text}\n\n请展开下方「执行过程」查看详细步骤日志"
-                    else:
-                        text = final_result_text or outcome.text or outcome.error or ""
+                    text = _cli_output(cli, outcome, events)
+                    _insert_events(db, session_id, events)
                     _message(
                         db, session_id, "assistant" if outcome.ok else "system", text,
                         {"status": outcome.status, "error": outcome.error},
                     )
+                    db.commit()
                     with _ACTIVE_LOCK:
                         cancelled = bool(
                             _ACTIVE_RUNS.get(session_id, {}).get("cancelled")

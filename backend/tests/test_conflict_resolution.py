@@ -1161,6 +1161,72 @@ def test_conflict_codex_jsonl_result_and_event_data(tmp_path, monkeypatch, requi
     assert usage["total_tokens"] == 60
 
 
+def test_conflict_event_batch_preserves_order_and_caller_transaction(monkeypatch):
+    import sqlite3
+    from contextlib import closing
+
+    monkeypatch.setattr(conflict_agent, "_now", lambda: "2026-01-01T00:00:00+00:00")
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.row_factory = sqlite3.Row
+        conflict_agent._init(conn)
+        events = [{"kind": "command", "title": "执行命令", "detail": str(i)} for i in range(40)]
+        conflict_agent._insert_events(conn, "s1", events)
+        recent = conflict_agent._events(conn, "s1", limit=3)
+        assert [event["detail"] for event in recent] == ["37", "38", "39"]
+        conn.rollback()
+        assert conflict_agent._events(conn, "s1") == []
+
+
+@pytest.mark.parametrize("exit_code", [0, 2])
+def test_conflict_codex_aggregates_stderr(tmp_path, monkeypatch, requirement_lock_remote, exit_code):
+    import io
+
+    client = _client(tmp_path)
+    root, worktree = _repo(tmp_path)
+    req_id = _requirement(client, root, worktree, pr_number=0)
+    api = "/api/workbench/conflict-agents"
+    client.put(f"{api}/config", json={"auto_commit_push": False}).raise_for_status()
+    sid = client.post(f"{api}/from-requirement/{req_id}").json()["session"]["id"]
+    url = f"{api}/sessions/{sid}"
+    stdout = "\n".join(json.dumps({
+        "type": "item.completed", "item": {"type": "agent_message", "text": text},
+    }) for text in ["处理中", "最终回复"])
+    stderr = "首行\n" + "warning\n" * 2100 + "末尾诊断\n"
+    calls = []
+
+    original = subprocess.Popen
+
+    def popen(args, **kwargs):
+        if args[0] != "fake-codex":
+            return original(args, **kwargs)
+        calls.append(args)
+        return SimpleNamespace(
+            stdin=None, stdout=io.BytesIO(stdout.encode("utf-8")),
+            stderr=io.BytesIO(stderr.encode("utf-8")),
+            wait=lambda timeout: exit_code, returncode=exit_code,
+        )
+
+    cli = conflict_agent.cli_agents
+    monkeypatch.setattr(cli, "codex_adapter", SimpleNamespace(executable=lambda: "fake-codex"))
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    client.app.state.workbench_scheduler.enqueue = lambda **kwargs: kwargs["runner"]()
+    client.post(f"{url}/run", json={"cli_id": "codex"}).raise_for_status()
+    payload = client.get(url).json()
+    assert calls[0][:3] == ["fake-codex", "exec", "--json"]
+    assert payload["session"]["last_output"] == "最终回复"
+    assert payload["session"]["status"] == ("failed" if exit_code else "completed")
+    logs = [event for event in payload["events"] if event["title"] == "CLI 日志"]
+    assert len(logs) == 1
+    data = json.loads(logs[0]["data"])
+    assert data["stream"] == "stderr" and data["truncated"]
+    assert data["raw"].startswith("首行") and logs[0]["detail"].endswith("末尾诊断")
+    if exit_code:
+        assert "末尾诊断" in payload["session"]["last_error"]
+        assert "首行" not in payload["session"]["last_error"]
+    else:
+        assert [m["content"] for m in payload["messages"] if m["role"] == "assistant"] == ["最终回复"]
+
+
 def test_conflict_cancel_and_stale_session_recovery(tmp_path):
     client = _client(tmp_path)
     root, worktree = _repo(tmp_path)

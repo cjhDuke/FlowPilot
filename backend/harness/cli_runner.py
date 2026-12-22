@@ -166,6 +166,7 @@ def run_cli_harness(
     on_process: Callable[[Any], None] | None = None,
     extra_args: list[str] | None = None,
     env_overrides: dict[str, str] | None = None,
+    include_codex_stderr: bool = False,
 ) -> HarnessResult:
     events: list[dict[str, Any]] = []
     tool_calls: list[dict[str, Any]] = []
@@ -246,6 +247,7 @@ def run_cli_harness(
             on_process=on_process,
             extra_args=extra_args,
             env_overrides=env_overrides,
+            include_codex_stderr=include_codex_stderr,
         )
     except Exception as e:
         after_snap = snapshot_worktree_status(worktree_path)
@@ -328,10 +330,7 @@ def run_cli_harness(
             "\n".join(f"{item['status']} {item['path']}" for item in file_changes),
             {"count": len(file_changes), "changes": file_changes},
         )
-    if structured:
-        if not ok:
-            _emit_cli_log(str(raw_stderr), failure=True)
-    else:
+    if include_codex_stderr or not structured or not ok:
         _emit_cli_log(str(raw_stderr), failure=not ok)
     if not ok and not any(event.get("kind") == "error" for event in events):
         error = str(res.get("error") or f"CLI 退出码 {exit_code}")
