@@ -51,6 +51,7 @@ def create_mcp_config(executor_id: str, database: str, agent_id: str, turn_messa
 # Standalone Stdio MCP Server execution if invoked directly
 if __name__ == "__main__":
     import argparse
+    from contextlib import closing, contextmanager
     import os
 
     parser = argparse.ArgumentParser(description="FlowPilot Harness Stdio MCP Server")
@@ -68,6 +69,12 @@ if __name__ == "__main__":
         sys.path.insert(0, backend_dir)
 
     import main_agents
+
+    @contextmanager
+    def connect_factory():
+        with closing(sqlite3.connect(db_path)) as conn, conn:
+            conn.row_factory = sqlite3.Row
+            yield conn
 
     tools_list = []
     delegation_tools = main_agents._delegation_tools()
@@ -120,13 +127,8 @@ if __name__ == "__main__":
 
             result_content = ""
             try:
-                connect_factory = lambda: sqlite3.connect(db_path)
-                conn = connect_factory()
-                conn.row_factory = sqlite3.Row
-                cur = conn.cursor()
-                cur.execute("SELECT * FROM wb_main_agent WHERE id = ?", (agent_id,))
-                row = cur.fetchone()
-                conn.close()
+                with connect_factory() as conn:
+                    row = conn.execute("SELECT * FROM wb_main_agent WHERE id = ?", (agent_id,)).fetchone()
 
                 if row:
                     agent = main_agents._public_agent(row)

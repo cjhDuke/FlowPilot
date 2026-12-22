@@ -29,6 +29,7 @@ class DesktopServer(uvicorn.Server):
 def main():
     if not (ROOT / "frontend" / "dist" / "index.html").is_file():
         raise FileNotFoundError("缺少工作台页面，请先按 README 构建 frontend。")
+    os.environ.setdefault("FLOWPILOT_DESKTOP_BRIDGE", "1")
     server = DesktopServer(uvicorn.Config(app_factory(), log_level="warning", access_log=False))
     def wait_for_close():
         sys.stdin.buffer.read()

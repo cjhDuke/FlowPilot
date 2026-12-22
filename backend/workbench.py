@@ -450,7 +450,7 @@ def register(app, connect, database, lease, adapter=codex_adapter):
     wb_scheduler = scheduler.WorkbenchScheduler(database, app.state.run_workers, lease=uuid4().hex)
     app.state.workbench_scheduler = wb_scheduler
 
-    main_agents.register(router, connect, database, wb_scheduler)
+    cancel_main_agent_turns = main_agents.register(router, connect, database, wb_scheduler)
     main_agent_side_chat.register(router, connect)
     changes.register(router, connect, database, lease, app.state.run_workers)
     checks.register(router, connect)
@@ -478,6 +478,9 @@ def register(app, connect, database, lease, adapter=codex_adapter):
                 request.headers.get("x-workbench-token", "").encode(), token.encode()):
             raise HTTPException(403, "会话已失效，请刷新工作台")
 
-    scheduler.register_scheduler_endpoints(app, connect, database, check_s4_auth, wb_scheduler)
+    scheduler.register_scheduler_endpoints(
+        app, connect, database, check_s4_auth, wb_scheduler,
+        cancel_main_agent_turns=cancel_main_agent_turns,
+    )
     app.include_router(router)
 

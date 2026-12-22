@@ -16,6 +16,7 @@ import threading
 from time import monotonic, sleep
 
 import codex_adapter
+from main_agent_followups import DEFAULT_TIMEOUT
 from codex_rpc import (
     DISABLED,
     MAIN_AGENT_DISABLED,
@@ -26,7 +27,6 @@ from codex_rpc import (
 
 
 HARNESS_TYPE = "codex_app_server"
-DEFAULT_TIMEOUT = 600
 CANCEL_GRACE_SECONDS = 5.0
 TIMEOUT_GRACE_SECONDS = 3.0
 
@@ -172,10 +172,16 @@ def _turn_params(
     model: str,
     application_context: dict[str, str] | None = None,
     reasoning_effort: str = "",
+    image_paths: list[str] | None = None,
 ) -> dict:
+    input_items: list[dict] = [{"type": "text", "text": text, "text_elements": []}]
+    for raw_path in image_paths or []:
+        path_text = str(raw_path or "").strip()
+        if path_text and Path(path_text).is_file():
+            input_items.append({"type": "localImage", "path": path_text})
     params = {
         "threadId": thread_id,
-        "input": [{"type": "text", "text": text, "text_elements": []}],
+        "input": input_items,
         "cwd": worktree,
         "approvalPolicy": "never",
         "sandboxPolicy": _sandbox_policy(worktree, mode),
@@ -231,6 +237,7 @@ def run_turn(
     external_session_id: str = "",
     model: str = "",
     reasoning_effort: str = "",
+    image_paths: list[str] | None = None,
     ephemeral: bool = False,
     conversation_only: bool = False,
     timeout: float = DEFAULT_TIMEOUT,
@@ -603,6 +610,7 @@ def run_turn(
                 model,
                 application_context,
                 reasoning_effort,
+                image_paths=image_paths,
             ),
             timeout=min(60.0, max(0.05, deadline - monotonic())),
         )

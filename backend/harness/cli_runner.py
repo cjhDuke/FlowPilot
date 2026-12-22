@@ -102,6 +102,7 @@ def run_cli_harness(
             status="failed",
             exit_code=-1,
             error=str(e),
+            metadata={"timed_out": True} if isinstance(e, cli_agents.CliExecutionTimeout) else {},
         )
 
     after_snap = snapshot_worktree_status(worktree_path)
