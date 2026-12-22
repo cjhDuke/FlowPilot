@@ -48,7 +48,7 @@ export function createConflictAgent(React, glass, Choice, request) {
     }
   }
 
-  return function ConflictAgent({initialRequirementId = '', onConsumedRequirement, onOpenKanban} = {}) {
+  return function ConflictAgent({initialRequirementId = '', onConsumedRequirement, initialSessionId = '', onConsumedSession, onOpenKanban} = {}) {
     const [config, setConfig] = useState({clis: [], providers: []})
     const [sessions, setSessions] = useState([])
     const [pulls, setPulls] = useState([])
@@ -158,6 +158,25 @@ export function createConflictAgent(React, glass, Choice, request) {
       }).catch(problem => live && setError(problem.message))
       return () => { live = false }
     }, [initialRequirementId])
+
+    useEffect(() => {
+      if (!initialSessionId) return
+      let live = true
+      request(`/conflict-agents/sessions/${encodeURIComponent(initialSessionId)}`)
+        .then(value => {
+          if (!live) return
+          const session = packSession(value)
+          setSelectedId(session.id)
+          setDetail(session)
+          onConsumedSession?.()
+        })
+        .catch(problem => {
+          if (!live) return
+          setError(problem.message)
+          onConsumedSession?.()
+        })
+      return () => { live = false }
+    }, [initialSessionId])
 
     useEffect(() => {
       if (!detail?.id || !running(detail.status)) return
@@ -313,10 +332,6 @@ export function createConflictAgent(React, glass, Choice, request) {
         setDetail(result)
         await refresh()
       } catch (problem) {
-        if (!force && detail?.source_kind !== 'github_pr' && /409|未合并/.test(problem.message)
-            && window.confirm('远端 PR 尚未合并。仍要强制标记完成并清理工作树吗？')) {
-          return complete(true)
-        }
         setError(problem.message)
       }
     }
@@ -537,6 +552,8 @@ export function createConflictAgent(React, glass, Choice, request) {
             h('details', null,
               h('summary', null, 'PR 功能描述'),
               h('p', null, detail.pr_body || '（无 PR 描述）'))),
+          Boolean(detail.repo_lock_held) && h('p', {className: 'ca-notice', role: 'status'},
+            '当前会话持有远端仓库锁。PR 合入 main 后释放，失败或取消可在此会话重试。'),
           detail.status === 'awaiting_acceptance' && h('div', {className: 'ca-accept-card'},
             h('strong', null, '待人工验收'),
             h('p', null, '冲突已处理并完成测试，远端 PR 已更新。确认功能和测试结果后再合并到远端 main。'),

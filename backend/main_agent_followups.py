@@ -1,0 +1,68 @@
+"""Pending inputs and execution settings for requirement-bound main agents."""
+
+import logging
+import os
+
+
+DEFAULT_TIMEOUT = 1800
+TIMEOUT_ENV = "FLOWPILOT_MAIN_AGENT_TIMEOUT"
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS wb_main_agent_followup(
+    id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL REFERENCES wb_main_agent(id) ON DELETE CASCADE,
+    content TEXT NOT NULL,
+    metadata TEXT NOT NULL DEFAULT '{}',
+    created TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_wb_main_agent_followup_agent
+    ON wb_main_agent_followup(agent_id);
+"""
+
+
+def timeout_seconds() -> int:
+    raw = os.environ.get(TIMEOUT_ENV, "")
+    if not raw.strip():
+        return DEFAULT_TIMEOUT
+    try:
+        value = int(raw)
+    except ValueError:
+        value = 0
+    if 1 <= value <= 86400:
+        return value
+    logging.getLogger(__name__).warning("%s must be 1–86400 seconds; using %s", TIMEOUT_ENV, DEFAULT_TIMEOUT)
+    return DEFAULT_TIMEOUT
+
+
+def pending_messages(conn, agent_id: str) -> list[dict]:
+    return [dict(row) for row in conn.execute(
+        "SELECT id, content, created FROM wb_main_agent_followup WHERE agent_id=? ORDER BY rowid",
+        (agent_id,),
+    )]
+
+
+def take_next(conn, agent_id: str) -> str | None:
+    row = conn.execute(
+        "SELECT * FROM wb_main_agent_followup WHERE agent_id=? ORDER BY rowid LIMIT 1",
+        (agent_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    conn.execute(
+        "INSERT INTO wb_main_agent_message(id, agent_id, role, content, created, metadata) VALUES(?,?,'user',?,?,?)",
+        (row["id"], agent_id, row["content"], row["created"], row["metadata"]),
+    )
+    conn.execute("DELETE FROM wb_main_agent_followup WHERE id=?", (row["id"],))
+    return row["id"]
+
+
+def cancel_pending(conn, agent_id: str) -> None:
+    conn.execute(
+        """
+        INSERT INTO wb_main_agent_message(id, agent_id, role, content, metadata, created)
+        SELECT id, agent_id, 'system', content, '{"event":"followup_cancelled"}', created
+        FROM wb_main_agent_followup WHERE agent_id=? ORDER BY rowid
+        """,
+        (agent_id,),
+    )
+    conn.execute("DELETE FROM wb_main_agent_followup WHERE agent_id=?", (agent_id,))

@@ -106,6 +106,7 @@ FlowPilot 采用 **本地优先（Local-First）、单机一体化** 架构，�
 | `key_store.py` | Windows 本机 DPAPI 安全密钥加密与持久化存储。 |
 | `cli_agents.py` | 多 CLI 探测、本机模型发现、参数与环境变量构建。 |
 | `main_agents.py` | 需求主 Agent 会话、执行器能力/预设与子任务路由。 |
+| `attachments.py` | 主 Agent 多格式附件受控存储（`wb_main_agent_attachment`）、图片/PDF/Office/文本解析、摘要注入与分页读取。 |
 | `codex_main_agent.py` | Codex App Server 持久化主 Agent 运行器。 |
 | `conversations.py` | 多轮对话历史持久化与恢复。 |
 | `kanban.py` | 需求看板：待办、开发中、待合并、已完成四列状态，优先级、标签、负责人、位置排序与拖放持久化，可选择 GitHub Issues 作为在线来源。 |

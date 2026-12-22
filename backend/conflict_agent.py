@@ -1,4 +1,5 @@
 """Conflict resolution agent sessions for remote PR batches and requirement PRs."""
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
 import os
@@ -12,11 +13,13 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 import cli_agents
+import conflict_repo_lock
 import github_pr
 import main_agents
 import git_tree
 import key_store
 import kanban
+import main_agents
 from harness.cli_runner import run_cli_harness
 
 SCHEMA = """
@@ -43,6 +46,8 @@ CREATE TABLE IF NOT EXISTS wb_conflict_session (
  delivery_pr_number INTEGER NOT NULL DEFAULT 0, delivery_pr_url TEXT NOT NULL DEFAULT '',
  delivery_head TEXT NOT NULL DEFAULT '', base_remote TEXT NOT NULL DEFAULT '',
  pub_ok INTEGER NOT NULL DEFAULT 0,
+ repo_lock_repo TEXT NOT NULL DEFAULT '', repo_lock_oid TEXT NOT NULL DEFAULT '',
+ repo_lock_held INTEGER NOT NULL DEFAULT 0,
  pr_url TEXT NOT NULL DEFAULT '', pr_title TEXT NOT NULL DEFAULT '', pr_body TEXT NOT NULL DEFAULT '',
  pr_state TEXT NOT NULL DEFAULT 'open', cli_id TEXT NOT NULL DEFAULT '',
  provider_mode TEXT NOT NULL DEFAULT 'official', provider_id TEXT NOT NULL DEFAULT '',
@@ -68,6 +73,7 @@ CREATE TABLE IF NOT EXISTS wb_conflict_batch (
 KEY_PURPOSE = "conflict-agent-api-key-v1"
 _ACTIVE_RUNS: dict[str, dict] = {}
 _ACTIVE_LOCK = threading.Lock()
+_ACCEPTING: set[str] = set()
 
 
 def _now():
@@ -100,6 +106,9 @@ def _init(conn):
         "delivery_head": "TEXT NOT NULL DEFAULT ''",
         "base_remote": "TEXT NOT NULL DEFAULT ''",
         "pub_ok": "INTEGER NOT NULL DEFAULT 0",
+        "repo_lock_repo": "TEXT NOT NULL DEFAULT ''",
+        "repo_lock_oid": "TEXT NOT NULL DEFAULT ''",
+        "repo_lock_held": "INTEGER NOT NULL DEFAULT 0",
     }
     for name, ddl in additions.items():
         if name not in session_columns:
@@ -762,6 +771,43 @@ def _cleanup_session_worktree(conn, session):
     return {"deleted": True, "path": str(target)}
 
 
+def _lock_workspace(session):
+    workspace = github_pr._workspace(session["repo_root"], require_upstream=True)
+    name = workspace["base"]["full_name"].casefold()
+    bound_repo = session.get("repo_lock_repo") or session.get("pr_base_repo") or ""
+    if bound_repo and name != bound_repo.casefold():
+        raise conflict_repo_lock.LockError("目标仓库已变化，请恢复持锁时的 GitHub 远端。")
+    if session["base_branch"] != "main":
+        raise conflict_repo_lock.LockError("冲突处理 Agent 需要目标为 main 的 Pull Request。")
+    return workspace
+
+
+def _acquire_session_lock(conn, session):
+    workspace = _lock_workspace(session)
+    owner = session["repo_lock_oid"]
+    if not owner:
+        owner = conflict_repo_lock.new_owner(workspace["path"], session["id"], session["pr_number"])
+        conn.execute(
+            "UPDATE wb_conflict_session SET repo_lock_repo=?,repo_lock_oid=? WHERE id=?",
+            (workspace["base"]["full_name"].casefold(), owner, session["id"]),
+        )
+        # Persist before the network request so a lost response is recoverable.
+        conn.commit()
+    try:
+        conflict_repo_lock.acquire(workspace, owner, previously_acquired=bool(session["repo_lock_held"]))
+    except conflict_repo_lock.LockNotAcquired:
+        conn.execute(
+            "UPDATE wb_conflict_session SET repo_lock_repo='',repo_lock_oid='' WHERE id=?",
+            (session["id"],),
+        )
+        conn.commit()
+        raise
+    conn.execute("UPDATE wb_conflict_session SET repo_lock_held=1 WHERE id=?", (session["id"],))
+    _add_event(conn, session["id"], "progress", "已取得远端仓库锁",
+               "其他冲突会话需等当前 PR 合入 main。执行失败或取消后，请在本会话重试。")
+    return workspace, owner
+
+
 def _merge_pr(conn, s, method="merge", *, expected_sha=""):
     if method not in ("merge", "squash", "rebase"):
         raise HTTPException(422, "合并方式必须是 merge、squash 或 rebase")
@@ -774,6 +820,13 @@ def _merge_pr(conn, s, method="merge", *, expected_sha=""):
     pr_number = int(s.get("delivery_pr_number") or s.get("pr_number") or 0)
     remote_session = s.get("source_kind") == "github_pr"
     requirement_id = _linked_requirement_id(conn, s)
+    lock_args = {}
+    if s.get("repo_lock_oid"):
+        lock_args = {"conflict_owner": s["repo_lock_oid"], "conflict_repo": s["repo_lock_repo"]}
+        if not expected_sha:
+            expected_sha = s.get("pr_head_sha")
+            if s["status"] == "completed" or not expected_sha:
+                expected_sha = _check_workspace(s)
 
     def save_pull(pull_data):
         pull_data = (pull_data or {}).get("pull") or pull_data or {}
@@ -809,7 +862,10 @@ def _merge_pr(conn, s, method="merge", *, expected_sha=""):
 
     # A number without a URL is often a legacy Issue number. Resolve by branch first.
     if not remote_session and (not pr_number or not s.get("pr_url")):
+        if lock_args and conflict_repo_lock.current(_lock_workspace(s)) != s["repo_lock_oid"]:
+            raise HTTPException(409, "当前会话已失去仓库锁，无法创建交付 PR。")
         pr_number = find_or_create_pull()
+        conn.commit()
     if not pr_number:
         raise HTTPException(409, "当前冲突会话没有可合并的远端 PR。")
     if remote_session:
@@ -822,17 +878,20 @@ def _merge_pr(conn, s, method="merge", *, expected_sha=""):
         merged = github_pr.merge_pull(conn, int(pr_number), github_pr.PullMergeRequest(
             repo=repo, method=method, confirm=True, expected_head=expected_head,
             expected_base=s["base_branch"], expected_sha=expected_sha,
-        ))
+        ), **lock_args)
     except github_pr.GitHubError as exc:
         message = str(exc)
         if remote_session or (exc.status_code != 404 and "Not Found" not in message
                               and "不存在" not in message):
             raise
+        if lock_args and conflict_repo_lock.current(_lock_workspace(s)) != s["repo_lock_oid"]:
+            raise HTTPException(409, "当前会话已失去仓库锁，无法创建交付 PR。")
         pr_number = find_or_create_pull()
+        conn.commit()
         merged = github_pr.merge_pull(conn, int(pr_number), github_pr.PullMergeRequest(
             repo=repo, method=method, confirm=True, expected_head=s["branch"],
             expected_base=s["base_branch"], expected_sha=expected_sha,
-        ))
+        ), **lock_args)
 
     closed_original = False
     if (remote_session and s.get("delivery_pr_number")
@@ -855,7 +914,8 @@ def _merge_pr(conn, s, method="merge", *, expected_sha=""):
     deleted = bool(cleanup.get("deleted"))
     state = "merged_cleaned" if deleted else "completed"
     conn.execute(
-        "UPDATE wb_conflict_session SET pr_state='merged',status=?,worktree_deleted=?,updated=? WHERE id=?",
+        """UPDATE wb_conflict_session SET pr_state='merged',status=?,worktree_deleted=?,updated=?,
+           repo_lock_held=0,repo_lock_oid='',repo_lock_repo='' WHERE id=?""",
         (state, int(deleted), _now(), s["id"]),
     )
     if requirement_id:
@@ -875,6 +935,8 @@ def _merge_pr(conn, s, method="merge", *, expected_sha=""):
         f"人工验收通过，已合并 PR #{pr_number} 到 {s.get('base_branch') or 'main'}；"
         f"工作树{'已清理' if deleted else '保留'}。"
     )
+    if lock_args:
+        detail += "远端仓库锁已释放。"
     if closed_original:
         detail += f"原 fork PR #{s.get('pr_number')} 已关闭。"
     _message(conn, s["id"], "system", detail, {
@@ -903,11 +965,11 @@ def register(router: APIRouter, connect, database, wb_scheduler):
         with connect() as conn:
             cfg = _config(conn)
             cfg.pop("api_key_cipher", None)
-            # Use the same registry as the main Agent, including custom Harnesses.
+            preset_models = main_agents.cli_preset_models(conn)
             clis = []
             for agent in cli_agents.list_agents(conn):
                 cli_id = agent["id"]
-                models = list(agent["models"])
+                models = list(dict.fromkeys([*agent["models"], *preset_models.get(cli_id, [])]))
                 if cfg.get("cli_id") == cli_id and cfg.get("model") and cfg["model"] not in models:
                     models.append(cfg["model"])
                 clis.append({
@@ -957,6 +1019,9 @@ def register(router: APIRouter, connect, database, wb_scheduler):
             _init(conn)
             s = _session(conn, session_id)
             cfg = _config(conn)
+            with _ACTIVE_LOCK:
+                if session_id in _ACTIVE_RUNS or session_id in _ACCEPTING:
+                    raise HTTPException(409, "此会话正在执行或验收，请等待当前操作结束。")
             if not s:
                 raise HTTPException(404, "冲突会话不存在")
             if s["status"] in ("queued", "running"):
@@ -984,13 +1049,23 @@ def register(router: APIRouter, connect, database, wb_scheduler):
             )
             provider_mode = body.provider_mode or s.get("provider_mode") or cfg["provider_mode"]
             provider_id = body.provider_id or s.get("provider_id") or cfg["provider_id"]
-            conn.execute(
+            effective_cfg = {
+                **cfg, "provider_mode": provider_mode, "provider_id": provider_id,
+            }
+            env = _build_env_overrides(conn, cli, effective_cfg)
+            queued = conn.execute(
                 """UPDATE wb_conflict_session
                    SET status='queued',cli_id=?,provider_mode=?,provider_id=?,model=?,
-                       reasoning_effort=?,last_error='',updated=? WHERE id=?""",
+                       reasoning_effort=?,last_error='',updated=? WHERE id=?
+                       AND status NOT IN ('queued','running') AND pr_state!='merged'""",
                 (cli, provider_mode, provider_id, model, effort, _now(), session_id),
             )
-            conn.commit()
+            if not queued.rowcount:
+                raise HTTPException(409, "此会话正在执行或 PR 已合并。")
+            with _ACTIVE_LOCK:
+                if session_id in _ACTIVE_RUNS or session_id in _ACCEPTING:
+                    raise HTTPException(409, "此会话正在执行或验收，请等待当前操作结束。")
+                _ACTIVE_RUNS[session_id] = {"proc": None, "cancelled": False}
             prompt = _build_conflict_prompt(s, body.instruction, cfg["auto_test"], cfg["auto_commit_push"])
             repo, wt = s["repo_root"], s["worktree_path"]
             _message(
@@ -1002,13 +1077,7 @@ def register(router: APIRouter, connect, database, wb_scheduler):
                 conn, session_id, "progress", "已加入执行队列",
                 f"CLI: {cli} · 模型: {model or '默认'} · 思考强度: {effort or '默认'} · 工作树: {wt}",
             )
-            effective_cfg = {
-                **cfg, "provider_mode": provider_mode, "provider_id": provider_id,
-            }
-            env = _build_env_overrides(conn, cli, effective_cfg)
 
-        with _ACTIVE_LOCK:
-            _ACTIVE_RUNS[session_id] = {"proc": None, "cancelled": False}
 
         def runner():
             try:
@@ -1022,6 +1091,10 @@ def register(router: APIRouter, connect, database, wb_scheduler):
                         (_now(), session_id),
                     )
                     db.commit()
+                    workspace, owner = _acquire_session_lock(db, _session(db, session_id))
+                    with _ACTIVE_LOCK:
+                        if _ACTIVE_RUNS[session_id]["cancelled"]:
+                            return
                     _add_event(db, session_id, "progress", "开始执行冲突合并")
                     final_result_text = ""
 
@@ -1125,6 +1198,8 @@ def register(router: APIRouter, connect, database, wb_scheduler):
 
                     try:
                         current = _session(db, session_id)
+                        if conflict_repo_lock.current(workspace) != owner:
+                            raise conflict_repo_lock.LockError("远端仓库锁已变化，无法发布冲突处理结果。")
                         ready_for_acceptance = False
                         if current.get("source_kind") == "github_pr":
                             tip = _publish_remote_resolution(db, current)
@@ -1340,6 +1415,8 @@ def register(router: APIRouter, connect, database, wb_scheduler):
                     (_remote_session_key(workspace, number),),
                 ).fetchone())
                 if existing:
+                    if existing.get("repo_lock_oid"):
+                        raise HTTPException(409, f"PR #{number} 已有锁定流程，请在原会话继续处理。")
                     if existing.get("status") in (
                             "ready", "queued", "running", "awaiting_acceptance"):
                         raise HTTPException(409, f"PR #{number} 已有活动中的冲突会话。")
@@ -1471,7 +1548,8 @@ def register(router: APIRouter, connect, database, wb_scheduler):
                        pr_head_repo=excluded.pr_head_repo,pr_head_sha=excluded.pr_head_sha,
                        pr_base_repo=excluded.pr_base_repo,pr_url=excluded.pr_url,
                        pr_title=excluded.pr_title,pr_body=excluded.pr_body,
-                       pr_state=excluded.pr_state,updated=excluded.updated""",
+                       pr_state=excluded.pr_state,updated=excluded.updated
+                       WHERE wb_conflict_session.repo_lock_oid=''""",
                 (
                     sid, req_id, "requirement", req.get("title") or "", repo,
                     req.get("worktree") or "", data["pr_head"] or branch,
@@ -1529,9 +1607,12 @@ def register(router: APIRouter, connect, database, wb_scheduler):
         with connect() as conn:
             if not _session(conn, session_id): raise HTTPException(404, "冲突会话不存在")
         with _ACTIVE_LOCK:
-            state = _ACTIVE_RUNS.setdefault(session_id, {"proc": None, "cancelled": False})
-            state["cancelled"] = True
-            proc = state.get("proc")
+            if session_id in _ACCEPTING:
+                raise HTTPException(409, "此会话正在验收合并。")
+            state = _ACTIVE_RUNS.get(session_id)
+            if state:
+                state["cancelled"] = True
+            proc = state.get("proc") if state else None
         if proc is not None:
             try: proc.terminate()
             except Exception:
@@ -1547,8 +1628,8 @@ def register(router: APIRouter, connect, database, wb_scheduler):
             _add_event(conn, session_id, "progress", "已取消执行")
             return {"session": _session(conn, session_id), "messages": _messages(conn, session_id), "events": _events(conn, session_id)}
 
-    def _finish(conn, s, force=False):
-        merged = force and s.get("source_kind") != "github_pr"
+    def _finish(conn, s):
+        merged = False
         if not merged and s.get("repo_root"):
             number = int(s.get("delivery_pr_number") or s.get("pr_number") or 0)
             if number:
@@ -1564,6 +1645,22 @@ def register(router: APIRouter, connect, database, wb_scheduler):
                 )
         if not merged:
             raise HTTPException(409, "远端 PR 尚未合并")
+        if s.get("repo_lock_oid"):
+            try:
+                workspace = _lock_workspace(s)
+                head = p.get("head") or {}
+                if (str(head.get("repo") or "").casefold() != workspace["origin"]["full_name"].casefold()
+                        or (s.get("pr_head_sha") and head.get("sha") != s["pr_head_sha"])):
+                    raise HTTPException(409, "已合并 PR 的来源仓库或提交与持锁会话不一致。")
+                conflict_repo_lock.release_after_merge(workspace, s["repo_lock_oid"])
+            except (github_pr.GitHubError, conflict_repo_lock.LockError, git_tree.GitError) as exc:
+                raise HTTPException(getattr(exc, "status_code", 502), f"PR 已合并，仓库锁释放失败：{exc}") from exc
+            conn.execute(
+                """UPDATE wb_conflict_session SET pr_state='merged',repo_lock_held=0,
+                   repo_lock_oid='',repo_lock_repo='' WHERE id=?""",
+                (s["id"],),
+            )
+            _add_event(conn, s["id"], "progress", "已核实 PR 合入 main 并释放远端仓库锁")
         result = _cleanup_session_worktree(conn, s)
         if not result["deleted"]:
             raise HTTPException(409, str(result["reason"]))
@@ -1576,14 +1673,31 @@ def register(router: APIRouter, connect, database, wb_scheduler):
         conn.commit()
         return {"session":_session(conn,s["id"]),"worktree_cleanup":result}
 
+    @contextmanager
+    def _claim_acceptance(session_id):
+        with _ACTIVE_LOCK:
+            if session_id in _ACTIVE_RUNS or session_id in _ACCEPTING:
+                raise HTTPException(409, "此会话正在执行或验收，请等待当前操作结束。")
+            _ACCEPTING.add(session_id)
+        try:
+            yield
+        finally:
+            with _ACTIVE_LOCK:
+                _ACCEPTING.discard(session_id)
+
     @sub.post("/sessions/{session_id}/complete")
     def complete(session_id: str, body: CompleteBody):
-        with connect() as conn:
-            s=_session(conn,session_id)
-            if not s: raise HTTPException(404,"冲突会话不存在")
-            return _finish(conn,s)
+        with _claim_acceptance(session_id), connect() as conn:
+            s = _session(conn, session_id)
+            if not s:
+                raise HTTPException(404, "冲突会话不存在")
+            return _finish(conn, s)
 
     def _accept_session(session_id: str, body: MergeBody):
+        with _claim_acceptance(session_id):
+            return _accept_locked_session(session_id, body)
+
+    def _accept_locked_session(session_id: str, body: MergeBody):
         next_session_id = ""
         next_error = ""
         with connect() as conn:
@@ -1592,8 +1706,8 @@ def register(router: APIRouter, connect, database, wb_scheduler):
                 raise HTTPException(404, "冲突会话不存在")
             try:
                 result = _merge_pr(conn, s, body.method)
-            except github_pr.GitHubError as exc:
-                raise HTTPException(exc.status_code, f"合并 GitHub PR 失败：{exc}") from exc
+            except (github_pr.GitHubError, conflict_repo_lock.LockError, git_tree.GitError) as exc:
+                raise HTTPException(getattr(exc, "status_code", 502), f"合并 GitHub PR 失败：{exc}") from exc
             batch_id = s.get("batch_id") or ""
         if batch_id:
             try:

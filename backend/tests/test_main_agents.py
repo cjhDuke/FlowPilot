@@ -568,6 +568,14 @@ def test_main_agent_delegates_subtask_dynamically_and_injects_ledger(tmp_path, m
     )
 
 
+def test_research_dispatch_matches_multiple_review_targets_and_respects_opt_out():
+    for prompt in ("请只读检查前端草稿、后端队列以及接口风险。", "请审查工作台、Git 树和冲突处理。"):
+        assert "delegate_task" in main_agents._research_dispatch(prompt)
+        assert not main_agents._research_dispatch(prompt + "不要派发子任务。")
+    assert not main_agents._research_dispatch("帮我检查草稿恢复逻辑。")
+    assert not main_agents._research_dispatch("请用一句话解释 Git 暂存区。")
+
+
 def test_research_reuses_only_identical_dispatch_in_current_turn(monkeypatch):
     from contextlib import nullcontext
     from unittest.mock import Mock
@@ -1113,7 +1121,8 @@ def test_sync_claimed_requirements_is_visible_for_existing_cards(tmp_path):
     assert any(entry["id"] == item["id"] for entry in listed)
 
 
-def test_cli_rule_controls_main_agent_execution_mode(tmp_path, monkeypatch):
+@pytest.mark.parametrize("executor_id", ["fake-harness", "claude"])
+def test_cli_rule_controls_main_agent_execution_mode(tmp_path, monkeypatch, executor_id):
     client, _ = service(tmp_path)
     root, worktree, branch = repo_with_worktree(tmp_path)
     requirement_id = insert_claimed_requirement(client, root, worktree, branch)
@@ -1123,9 +1132,9 @@ def test_cli_rule_controls_main_agent_execution_mode(tmp_path, monkeypatch):
         cli_agents,
         "list_agents",
         lambda conn=None, probe_versions=False: [{
-            "id": "fake-harness",
+            "id": executor_id,
             "name": "Fake Harness",
-            "binary": "fake-harness",
+            "binary": executor_id,
             "installed": True,
             "custom": False,
             "version": "1.0",
@@ -1141,7 +1150,7 @@ def test_cli_rule_controls_main_agent_execution_mode(tmp_path, monkeypatch):
         }],
     )
     configured = client.put(
-        f"{WORKBENCH}/main-agent-rules/cli/fake-harness",
+        f"{WORKBENCH}/main-agent-rules/cli/{executor_id}",
         json={
             "enabled": True,
             "billing": "membership",
@@ -1160,12 +1169,14 @@ def test_cli_rule_controls_main_agent_execution_mode(tmp_path, monkeypatch):
 
     selected = client.put(
         f"{WORKBENCH}/main-agents/{agent['id']}/executor",
-        json={"kind": "cli", "executor_id": "fake-harness", "model": ""},
+        json={"kind": "cli", "executor_id": executor_id, "model": ""},
     )
     assert selected.status_code == 200, selected.text
     assert selected.json()["execution_mode"] == "readonly"
 
     calls = []
+    mcp_args = ["--mcp-config", "fake-config.json"]
+    monkeypatch.setattr(main_agents.harness, "create_mcp_config", lambda *_: (None, mcp_args))
 
     def execute(executor, prompt, cwd, timeout=300, conn=None, *, mode="code", **kwargs):
         calls.append({
@@ -1173,6 +1184,7 @@ def test_cli_rule_controls_main_agent_execution_mode(tmp_path, monkeypatch):
             "prompt": prompt,
             "cwd": cwd,
             "mode": mode,
+            "extra_args": kwargs.get("extra_args"),
         })
         return {"stdout": "审查完成", "stderr": "", "exit_code": 0, "ok": True}
 
@@ -1189,14 +1201,19 @@ def test_cli_rule_controls_main_agent_execution_mode(tmp_path, monkeypatch):
             break
         sleep(.05)
     assert detail and detail["messages"][-1]["content"] == "审查完成"
-    assert calls[0]["executor"] == "fake-harness"
+    assert calls[0]["executor"] == executor_id
     assert calls[0]["mode"] == "readonly"
     assert calls[0]["cwd"] == str(worktree)
     assert "独立代码审查" in calls[0]["prompt"]
     assert "不做视觉实现" in calls[0]["prompt"]
     assert "你是本轮主 Agent" in calls[0]["prompt"]
-    assert "不能派发子 Agent" in calls[0]["prompt"]
-    assert "主动调用 delegate_task" not in calls[0]["prompt"]
+    if executor_id == "claude":
+        assert calls[0]["extra_args"] == mcp_args
+        assert "主动调用 delegate_task" in calls[0]["prompt"]
+    else:
+        assert not calls[0]["extra_args"]
+        assert "不能派发子 Agent" in calls[0]["prompt"]
+        assert "主动调用 delegate_task" not in calls[0]["prompt"]
 
 
 def test_main_agent_can_switch_current_session_to_full_access(tmp_path, monkeypatch):
@@ -1639,7 +1656,7 @@ def test_codex_cli_main_agent_routes_subtasks_and_syncs_conversation(tmp_path, m
     assert "Child CLI" in turn_calls[0]["developer_instructions"]
     assert turn_calls[0]["mode"] == "code"
     assert set(turn_calls[0]["tools"]) == {
-        "delegate_task", "wait_tasks", "list_tasks", "update_context_notes",
+        "delegate_task", "wait_tasks", "list_tasks", "update_context_notes", "read_attachment",
     }
     assert turn_calls[1]["external_session_id"] == "codex-session-1"
     task = detail["context_packet"]["tasks"][0]
@@ -1692,8 +1709,11 @@ def test_codex_cli_main_agent_routes_subtasks_and_syncs_conversation(tmp_path, m
     assert turn_calls[2]["user_input"] == "继续整合。"
     for turn in turn_calls:
         assert "你是本轮主 Agent" in turn["developer_instructions"]
-        assert "主动调用 delegate_task" in turn["developer_instructions"]
-        assert str(worktree) in turn["developer_instructions"]
+        instructions = turn["developer_instructions"]
+        assert "主动调用 delegate_task" in instructions
+        assert "简单问答、小改动" in instructions
+        assert "不得通过派发绕过本轮权限或全局硬约束" in instructions
+        assert str(worktree) in instructions
     assert detail["external_turn_id"] == "codex-turn-3"
     assert detail["messages"][-1]["content"] == "已在恢复后的外部会话中继续。"
 
@@ -1740,6 +1760,7 @@ def test_codex_cli_main_agent_routes_subtasks_and_syncs_conversation(tmp_path, m
         ("分别调研前端、后端和数据库", True),
         ("分别调研前后端，不要调用子 Agent", False),
         ("分析数据库入口", False),
+        ("简单回答：当前需求叫什么？", False),
     ], start=6):
         response = client.post(f"{WORKBENCH}/main-agents/{agent['id']}/messages", json={"content": prompt})
         assert response.status_code == 202
@@ -1747,7 +1768,12 @@ def test_codex_cli_main_agent_routes_subtasks_and_syncs_conversation(tmp_path, m
         turn = turn_calls[-1]
         assert turn["user_input"] == prompt
         context = turn["application_context"] or {}
-        assert ("delegate_task" in context.get("flowpilot_dispatch", "")) == dispatch
+        guidance = context.get("flowpilot_dispatch", "")
+        assert bool(guidance) is dispatch
+        if dispatch:
+            assert "首轮先用 FlowPilot delegate_task" in guidance
+            assert "用户限制和路由硬条件优先" in guidance
+            assert "立即" not in guidance
 
 
 def test_codex_cli_resume_failure_is_explicit_and_cancel_keeps_session_stopped(
@@ -1833,13 +1859,16 @@ def test_codex_cli_resume_failure_is_explicit_and_cancel_keeps_session_stopped(
     assert started.wait(timeout=5)
     cancelled = client.post(f"{WORKBENCH}/main-agents/{agent['id']}/cancel")
     assert cancelled.status_code == 200, cancelled.text
-    assert cancelled.json()["cancelled"] is True
+    assert cancelled.json()["run_status"] == "cancelling"
     detail = client.get(f"{WORKBENCH}/main-agents/{agent['id']}").json()
-    assert detail["status"] == "cancelled"
-    assert detail["run_status"] == "cancelled"
+    assert detail["status"] == "running"
+    assert detail["run_status"] == "cancelling"
     release.set()
-    sleep(0.25)
-    detail = client.get(f"{WORKBENCH}/main-agents/{agent['id']}").json()
+    for _ in range(100):
+        detail = client.get(f"{WORKBENCH}/main-agents/{agent['id']}").json()
+        if detail["status"] == "cancelled":
+            break
+        sleep(0.05)
     assert detail["status"] == "cancelled"
     assert detail["messages"][-1]["metadata"]["event"] == "cancelled"
 
@@ -2137,3 +2166,31 @@ def test_adaptive_routing_honors_constraints_override_and_recent_results(tmp_pat
     b["available"] = False
     assert pick(history=history) == "a"
     assert main_agents._capability(b, None, "frontend_visual", {})["score"] > main_agents._capability(a, None, "frontend_visual", {})["score"]
+
+
+def test_mcp_list_tasks_reads_existing_child(tmp_path):
+    import sys
+    from pathlib import Path
+
+    client, database = service(tmp_path)
+    with client.app.state.connect() as conn:
+        conn.execute("""
+            INSERT INTO wb_main_agent(id, requirement_id, requirement_title, repo_root, branch,
+                worktree_path, base_commit, status, context_json, created, updated)
+            VALUES('parent','req','测试',?,'main',?,'base','waiting','{}','','')
+        """, (str(tmp_path), str(tmp_path)))
+        conn.execute("""
+            INSERT INTO wb_main_agent_task(id,agent_id,title,task_type,instruction,executor_kind,
+                executor_id,status,result,created,updated)
+            VALUES('child','parent','检查','code_research','查找','cli','claude','done','已找到','','')
+        """)
+    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_tasks"}}
+    reply = subprocess.run(
+        [sys.executable, "-X", "utf8", "-B", "-m", "harness.mcp_bridge",
+         "--db", str(database), "--agent-id", "parent", "--turn-id", "turn"],
+        cwd=Path(main_agents.__file__).parent, input=json.dumps(request) + "\n",
+        capture_output=True, encoding="utf-8", check=True, timeout=15,
+    )
+    result = json.loads(json.loads(reply.stdout)["result"]["content"][0]["text"])
+    assert result["ok"], result
+    assert [(t["task_id"], t["result"]) for t in result["tasks"]] == [("child", "已找到")]

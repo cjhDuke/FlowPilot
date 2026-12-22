@@ -6,23 +6,30 @@ import hashlib
 import json
 import os
 import platform
+import shlex
 import re
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
+from typing import Literal
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+import attachments
 import cli_agents
 import codex_main_agent
+import desktop_notify
 import harness
 import github_pr
 import kanban
 import key_store
+import main_agent_followups as followups
 import providers
 import repositories
 import git_tree
@@ -184,24 +191,295 @@ ROLE_LABELS = {
     "bugfix": "问题修复",
 }
 
+DANGEROUS_EXECUTABLE_EXTENSIONS = frozenset({
+    ".exe", ".bat", ".cmd", ".com", ".ps1", ".psm1", ".psd1",
+    ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh",
+    ".msi", ".msp", ".scr", ".pif", ".hta", ".cpl", ".reg", ".lnk", ".jar", ".sh",
+})
+
+
+def _is_executable_path(target: Path) -> bool:
+    if target.is_dir():
+        return False
+    return target.suffix.lower() in DANGEROUS_EXECUTABLE_EXTENSIONS
+
+
+def _snapshot_workspace_files(worktree_path: str) -> dict[str, tuple[str, int]]:
+    if not worktree_path:
+        return {}
+    wt = Path(worktree_path)
+    if not wt.is_dir():
+        return {}
+    try:
+        entries = git_tree._status_entries(wt)
+    except Exception:
+        return {}
+    snapshot = {}
+    for entry in entries:
+        if entry.get("code") == "D":
+            continue
+        rel = entry.get("path")
+        if not rel:
+            continue
+        norm_rel = rel.replace("\\", "/")
+        if norm_rel.startswith(".git/") or "/.git/" in norm_rel:
+            continue
+        target = wt / rel
+        if not target.exists():
+            continue
+        try:
+            st = target.stat()
+            snapshot[norm_rel] = (entry.get("code", "M"), st.st_mtime_ns)
+        except OSError:
+            continue
+    return snapshot
+
+
+def _extract_paths_from_text(text: str, worktree_path: str) -> list[Path]:
+    if not text or not worktree_path:
+        return []
+    wt = Path(worktree_path)
+    if not wt.is_dir():
+        return []
+    candidates: list[Path] = []
+
+    # 1. Backtick paths
+    for m in re.finditer(r"`([^`\r\n]+?)`", text):
+        raw = m.group(1).strip()
+        if raw:
+            candidates.append(raw)
+
+    # 2. Markdown links file:// or local paths
+    for m in re.finditer(r"\[[^\]]+\]\(([^)]+)\)", text):
+        href = m.group(1).strip()
+        if href.startswith("file://"):
+            href = href[7:]
+        if href:
+            candidates.append(href)
+
+    # 3. Explicit absolute Windows / POSIX paths or generic tokens
+    # e.g. C:\... or /... or relative paths
+    # We can also scan words or tokens that look like paths
+    for word in re.findall(r'(?:[A-Za-z]:[\\/][^\s`"\'()<>[\]]+|[/\\][^\s`"\'()<>[\]]+|[a-zA-Z0-9_\-./\\]+\.[a-zA-Z0-9_\-]+)', text):
+        candidates.append(word.strip("\"'()[]`"))
+
+    valid_paths: list[Path] = []
+    seen: set[str] = set()
+
+    for raw in candidates:
+        if not raw:
+            continue
+        lower_raw = raw.lower()
+        if lower_raw.startswith(("http://", "https://", "mailto:", "data:", "javascript:")):
+            continue
+        # If it has spaces and isn't an absolute path, it's likely not a pure path
+        if " " in raw and not (Path(raw).is_absolute() or raw.startswith((".", "/", "\\"))):
+            continue
+        try:
+            p = Path(raw)
+            if not p.is_absolute():
+                p = (wt / raw).resolve()
+            else:
+                p = p.resolve()
+            if not p.exists():
+                continue
+            # Check if relative to wt or absolute inside system
+            # Ensure we only add real paths
+            key = str(p).lower()
+            if key not in seen:
+                seen.add(key)
+                valid_paths.append(p)
+        except Exception:
+            continue
+
+    return valid_paths
+
+
+def _collect_turn_deliverables(
+    conn,
+    agent: dict,
+    message_id: str,
+    before_snapshot: dict[str, tuple[str, int]],
+    *,
+    text: str = "",
+    extra_paths: list | None = None,
+) -> list[dict]:
+    worktree_path = agent.get("worktree_path") or ""
+    if not worktree_path:
+        return []
+    wt = Path(worktree_path)
+    if not wt.is_dir():
+        return []
+
+    after_snapshot = _snapshot_workspace_files(worktree_path)
+    raw_deliverables: list[tuple[Path, str]] = []
+
+    # 1. Snapshot diff (created / modified)
+    for rel, (code, mtime) in after_snapshot.items():
+        if rel in before_snapshot:
+            old_code, old_mtime = before_snapshot[rel]
+            if old_mtime != mtime or old_code != code:
+                target = (wt / rel).resolve()
+                if target.exists():
+                    raw_deliverables.append((target, "modified"))
+        else:
+            target = (wt / rel).resolve()
+            if target.exists():
+                raw_deliverables.append((target, "created"))
+
+    # 2. Extra paths (e.g. outcome.file_changes or task metadata file_changes)
+    if extra_paths:
+        for item in extra_paths:
+            p_str = ""
+            if isinstance(item, str):
+                p_str = item
+            elif isinstance(item, dict):
+                p_str = item.get("path") or item.get("file_path") or ""
+            if p_str:
+                try:
+                    p = Path(p_str)
+                    if not p.is_absolute():
+                        p = (wt / p_str).resolve()
+                    else:
+                        p = p.resolve()
+                    if p.exists():
+                        raw_deliverables.append((p, "modified"))
+                except Exception:
+                    pass
+
+    # Also check wb_main_agent_task metadata file_changes for this turn_message_id
+    try:
+        task_rows = conn.execute(
+            "SELECT metadata FROM wb_main_agent_task WHERE agent_id=? AND turn_message_id=?",
+            (agent.get("id"), message_id),
+        ).fetchall()
+        for trow in task_rows:
+            try:
+                mdata = json.loads(trow[0] or "{}")
+                fcs = mdata.get("file_changes") or mdata.get("files")
+                if isinstance(fcs, list):
+                    for fc in fcs:
+                        fc_str = fc.get("path") if isinstance(fc, dict) else str(fc)
+                        if fc_str:
+                            p = Path(fc_str)
+                            if not p.is_absolute():
+                                p = (wt / fc_str).resolve()
+                            else:
+                                p = p.resolve()
+                            if p.exists():
+                                raw_deliverables.append((p, "modified"))
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    # 3. Mentioned paths extracted from text
+    mentioned_paths = _extract_paths_from_text(text, worktree_path)
+    for mp in mentioned_paths:
+        raw_deliverables.append((mp, "mentioned"))
+
+    # Deduplicate and format, max 50 items
+    seen_keys: set[str] = set()
+    deliverables: list[dict] = []
+
+    for target, status in raw_deliverables:
+        try:
+            resolved = target.resolve()
+            key = str(resolved).lower()
+            if key in seen_keys:
+                continue
+            if not resolved.exists():
+                continue
+            seen_keys.add(key)
+
+            # display_path: rel posix if inside worktree else str target
+            display_path = str(resolved)
+            try:
+                rel_p = resolved.relative_to(wt)
+                display_path = rel_p.as_posix()
+            except ValueError:
+                pass
+
+            deliverables.append({
+                "path": str(resolved),
+                "display_path": display_path,
+                "name": resolved.name or str(resolved),
+                "kind": "dir" if resolved.is_dir() else "file",
+                "status": status,
+                "is_executable": _is_executable_path(resolved),
+            })
+            if len(deliverables) >= 50:
+                break
+        except Exception:
+            continue
+
+    return deliverables
+
+
+def _attach_deliverables_to_last_assistant(conn, agent_id: str, deliverables: list[dict]) -> None:
+    if not deliverables:
+        return
+    row = conn.execute(
+        "SELECT id, metadata FROM wb_main_agent_message WHERE agent_id=? AND role='assistant' ORDER BY rowid DESC LIMIT 1",
+        (agent_id,),
+    ).fetchone()
+    if not row:
+        return
+    msg_id, meta_str = row[0], row[1]
+    try:
+        meta = json.loads(meta_str or "{}")
+    except Exception:
+        meta = {}
+    meta["deliverables"] = deliverables
+    conn.execute(
+        "UPDATE wb_main_agent_message SET metadata=? WHERE id=?",
+        (json.dumps(meta, ensure_ascii=False), msg_id),
+    )
+
+
+class DeliverableOpenRequest(BaseModel):
+    path: str = Field(..., min_length=1, max_length=2000)
+    action: Literal["open", "reveal"] = "open"
+    confirm_executable: bool = False
+
+
+def _open_local_path(target: Path, action: str) -> None:
+    CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    norm_path = os.path.normpath(str(target))
+    if sys.platform == "win32":
+        if action == "open":
+            os.startfile(norm_path)
+        elif action == "reveal":
+            if target.is_dir():
+                subprocess.Popen(["explorer.exe", norm_path], stdin=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW)
+            else:
+                subprocess.Popen(["explorer.exe", "/select,", norm_path], stdin=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW)
+        else:
+            os.startfile(norm_path)
+    else:
+        # non-windows fallback
+        opener = "xdg-open" if sys.platform.startswith("linux") else "open"
+        cmd = [opener, norm_path]
+        if action == "reveal" and target.is_dir():
+            cmd = [opener, norm_path]
+        subprocess.Popen(cmd, stdin=subprocess.DEVNULL)
+
 CODEX_EXECUTOR_ID = "codex"
 HARNESS_API = "api_tools"
 HARNESS_CODEX = codex_main_agent.HARNESS_TYPE
 HARNESS_CLI_ONESHOT = "cli_oneshot"
 
-SYSTEM_RULES = """你是绑定到 FlowPilot 需求的“主 Agent”。你是这条需求的负责人：理解需求、决定如何推进、在执行中把可以独立完成的子任务派发给子 Agent、跟踪进度，并把子 Agent 的成果整合成对用户有用的结论。
+SYSTEM_RULES = """你是本轮主 Agent，也是当前 FlowPilot 需求的交付负责人。你决定如何推进，核验完成情况，并向用户交付整合结果。
 
 工作规则：
 1. 需求、分支、Worktree 和验收信息已经打包在上下文中；只把该 Worktree 当作本项目工作目录。
 2. 用户没有明确要求时，不要 commit、push、merge、rebase、reset 或删除文件。
 3. 不得声称执行了当前执行器实际无法执行的操作。主 Agent 和子 Agent 均通过 FlowPilot 统一受控 Harness 在当前绑定 Worktree 中读取文件、搜索代码、查看 Diff、修改文件或运行允许的命令（其中 Codex CLI 主 Agent 通过结构化会话执行）；只读模式下不得修改文件。
-4. 复杂任务在首次查文件或运行命令前，先说明可独立验收的范围、依赖和派发决定。用户限制优先，遵守派发权限和路由约束。简单问题直接回答。先复用已有证据，只为缺失或冲突的事实补查，不重复全仓扫描。
-5. 把任务按“可独立交付的功能切片”拆分，不做事无巨细的拆分：一个子任务应是一条完整、可验收的功能或修复闭环（含必要测试与验证），不是单个文件、函数或机械步骤。用 scope 写清这个功能切片的改动范围与验收边界，方便后续验收和整合；有依赖的子任务按顺序派发，互不依赖的功能切片再并行。不要为了拆而拆，无法清晰独立时整体交给一个子 Agent 或主 Agent 自己完成。派发后用 wait_tasks 等待结果；在给出最终答复前先汇总结果，说明成功、失败和未完成的部分。
-6. 用 update_context_notes 维护跨轮工作记忆：记录需求理解、关键决策、已派发子任务的进展和重要事实，供后续对话继续使用。
-7. 工具调用要有明确目标并及时收口：获取足够回答用户问题或推进任务的事实后就应直接总结输出，不要无止境细挖无关细节；优先使用 list_files、read_file、search_code 等内置工具，运行命令时须适配当前操作系统环境（Windows 下优先使用 PowerShell 或 Python，不要使用 head、wc、ls、2>/dev/null 等 POSIX 命令）。
-8. 如果当前执行器不支持 FlowPilot 派发工具（例如未接入 MCP 的 CLI），不要声称已派发子任务，直接完成你能做的部分并说明限制。
-9. 涉及产品取舍、破坏性操作或超出当前需求范围时，先向用户提出明确问题，不要自行扩大范围。
-10. 汇总先给结论，再列关键证据、建议和未解决项。合并重复发现，不复述工具日志、分工过程或整篇子报告。用户明确指定的格式、篇幅和交付内容优先。"""
+4. 用户仅问候或简单问答时直接回复，不调用工具。用户对派发、并行、文件、命令、时间和交付的限制必须贯穿本轮及其子任务。不得通过派发绕过本轮权限或全局硬约束。
+5. 简单问答、小改动或难以独立验收的工作可以自行完成。先复用已有证据，只为缺失或冲突的事实补查，不重复全仓扫描。
+6. 工具调用要有明确目标并及时收口：获取足够回答用户问题或推进任务的事实后就应直接总结输出，不要无止境细挖无关细节；优先使用 list_files、read_file、search_code 等内置工具，运行命令时须适配当前操作系统环境（Windows 下优先使用 PowerShell 或 Python，不要使用 head、wc、ls、2>/dev/null 等 POSIX 命令）。
+7. 涉及产品取舍、破坏性操作或超出当前需求范围时，先向用户提出明确问题，不要自行扩大范围。
+8. 汇总先给结论，再列关键证据、建议和未解决项。合并重复发现，不复述工具日志、分工过程或整篇子报告。用户明确指定的格式、篇幅和交付内容优先。"""
 
 RESEARCH_SUMMARY = (
     "调研报告默认控制在 600 字以内。完整覆盖用户指定的主题即可：一句总评，每个主题一行，"
@@ -222,10 +500,10 @@ def _delegation_tools() -> list[dict]:
             "function": {
                 "name": "delegate_task",
                 "description": (
-                    "主 Agent 在执行中派发一个子任务给子 Agent。系统按 task_type（子任务类型）"
-                    "从任务路由表选择可用执行器并立即开始执行，返回 task_id；用 wait_tasks 或 "
-                    "list_tasks 获取进度和结果。子任务应是可独立交付的功能切片，不要按单个文件或"
-                    "机械步骤切碎；scope 要写清这个功能切片的改动范围与验收边界。"
+                    "主 Agent 可主动派发可独立验收的代码调研、功能实现或独立审查。"
+                    "系统按 task_type 从路由表选择满足条件的执行器。派发成功后返回 task_id，"
+                    "可用 wait_tasks 或 list_tasks 获取进度和结果。实现任务应是可独立交付的功能切片，"
+                    "在 scope 中写清范围和验收边界。"
                 ),
                 "parameters": {
                     "type": "object",
@@ -238,7 +516,7 @@ def _delegation_tools() -> list[dict]:
                         },
                         "instruction": {
                             "type": "string",
-                            "description": "给子 Agent 的完整说明：背景、目标、约束、允许范围、预期产物和验收方式",
+                            "description": "给子 Agent 的完整说明：背景、目标、适用的用户限制和硬条件、允许范围、预期产物和验收方式",
                         },
                         "scope": {
                             "type": "string",
@@ -292,6 +570,25 @@ def _delegation_tools() -> list[dict]:
                         "notes": {"type": "string", "description": "当前最新的工作记忆全文，最多 4000 字"},
                     },
                     "required": ["notes"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "read_attachment",
+                "description": (
+                    "分页读取当前会话中已上传附件的解析文本内容。适合 PDF、DOCX、PPTX、XLSX、CSV、TXT "
+                    "等大文档；如果附件摘要显示内容被截断，请使用 offset 和 limit 继续读取。"
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "attachment_id": {"type": "string", "description": "附件 ID"},
+                        "offset": {"type": "integer", "description": "起始字符偏移量，默认 0"},
+                        "limit": {"type": "integer", "description": "本次读取的最大字符数，默认 8000"},
+                    },
+                    "required": ["attachment_id"],
                 },
             },
         },
@@ -600,7 +897,8 @@ class TaskExecutorRef(BaseModel):
 
 
 class MessageCreate(BaseModel):
-    content: str = Field(min_length=1, max_length=12000)
+    content: str = Field(default="", max_length=12000)
+    attachment_ids: list[str] = Field(default_factory=list)
     reasoning_effort: str | None = Field(default=None, max_length=40)
 
 
@@ -696,6 +994,8 @@ def now() -> str:
 
 def init_tables(conn) -> None:
     conn.executescript(SCHEMA)
+    attachments.init_attachment_schema(conn)
+    conn.executescript(followups.SCHEMA)
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(wb_main_agent)").fetchall()}
     if "execution_mode" not in columns:
         conn.execute(
@@ -1202,6 +1502,20 @@ def _build_cli_executor_item(agent: dict, rule: dict | None, *, executor_id: str
     return {"kind":"cli", "id":executor_id, "name":name, "description":str(agent.get("description") or ""), "version":str(agent.get("version") or ""), "base_executor_id":base_id, "base_name":str(agent.get("name") or base_id), "is_preset":is_preset, "display_name":display_name, "models":models, "recommended_models":recommended_models, "selected_model":selected_model, "effective_model":effective_model, "reasoning_effort":reasoning_effort, "reasoning_efforts":list(agent.get("reasoning_efforts") or []), "supports_reasoning_effort":bool(agent.get("supports_reasoning_effort")), "supports_third_party_api":bool(agent.get("supports_third_party_api", False)), "api_env_map":dict(agent.get("api_env_map") or {}), "api_mode":api_mode, "api_profile_id":api_profile_id, "api_profile_name":api_profile_name, "api_base_url":str((rule or {}).get("api_base_url") or "").strip(), "has_api_key":bool((rule or {}).get("api_key_cipher")), "api_key_hint":str((rule or {}).get("api_key_hint") or "").strip(), "available":bool(agent.get("installed")) and enabled and roster_enabled, "reason":"已在主 Agent 规则页停用" if not rule_fields["enabled"] else "已在团队配置中禁用" if not roster_enabled else "未安装该 CLI" if not agent.get("installed") else "", "responsibilities":roles, "worktree_access":True, "can_delegate":base_id == "flowpilot-deepseek" or harness.cli_supports_mcp(base_id), "workspace_access":{"ready":True,"mode":"cli_native","tool_id":"project_workspace","label":"CLI 原生 Harness（已统一适配）","reason":""}, "route_permissions":["readonly"] if rule_fields["main_mode"] == "readonly" else ["readonly","code"], "execution_modes":execution_modes, "supports_full_access":base_id == CODEX_EXECUTOR_ID, "strengths":profile.get("strengths") or {}, "notes":str(profile.get("notes") or ""), "capabilities":["在绑定 Worktree 中读取项目文件",("按权限编辑文件，禁止终端命令" if base_id == "flowpilot-deepseek" else "按 Harness 权限修改代码并运行命令"),"返回本次执行结果"] + (["通过结构化会话调用 FlowPilot 协作工具"] if base_id == CODEX_EXECUTOR_ID else []), "custom":bool(agent.get("custom")), "invocation":invocation, **rule_fields}
 
 
+def cli_preset_models(conn, *, rules: dict | None = None) -> dict[str, list[str]]:
+    """Group explicit preset models by their underlying CLI."""
+    rules = _rule_map(conn) if rules is None else rules
+    models: dict[str, list[str]] = {}
+    for (kind, _), rule in sorted(rules.items()):
+        if kind != "cli":
+            continue
+        base_id = str(rule.get("base_executor_id") or "").strip()
+        model = str(rule.get("model") or "").strip()
+        if base_id and model:
+            models.setdefault(base_id, []).append(model)
+    return models
+
+
 def _cli_executors(
     conn,
     rules: dict | None = None,
@@ -1211,6 +1525,7 @@ def _cli_executors(
     rules = _rule_map(conn) if rules is None else rules
     profile_map = {str(p.get("id") or ""): p for p in _profile_settings(conn) if p.get("id")}
     results, base_agents = [], {}
+    preset_models = cli_preset_models(conn, rules=rules)
     agents = (
         cli_agents.list_agents(conn, probe_versions=False, refresh_models=True)
         if refresh_models else cli_agents.list_agents(conn, probe_versions=False)
@@ -1227,6 +1542,7 @@ def _cli_executors(
             is_preset=False,
             profile_map=profile_map,
         )
+        item["models"] = list(dict.fromkeys([*item["models"], *preset_models.get(base_id, [])]))
         if base_id == "flowpilot-deepseek":
             setup = conn.execute("SELECT * FROM wb_deepseek_setup WHERE id=1").fetchone()
             if setup:
@@ -2619,7 +2935,7 @@ def _run_draft_main_agent(conn, agent: dict, rules: str, data: dict) -> str:
     developer_instructions = (
         SYSTEM_RULES
         + "\n\n"
-        + _context_text(agent, conn)
+        + _context_text(agent, conn, delegation_enabled=False)
         + "\n\n## 临时文案生成约束\n"
         + DRAFT_AGENT_RULES
     )
@@ -2803,6 +3119,61 @@ def _acceptance_pr_draft(conn, agent: dict, requirement: dict) -> dict:
         "body": body,
         "generated_by": _draft_agent_label(conn, agent),
     }
+
+
+def _live_phase(conn, agent):
+    if agent["status"] != "running" or agent["run_status"] == "cancelling":
+        return
+    rows = conn.execute("""
+        SELECT status FROM wb_main_agent_task WHERE agent_id=? AND turn_message_id=(
+            SELECT id FROM wb_main_agent_message WHERE agent_id=? AND role='user'
+            ORDER BY rowid DESC LIMIT 1
+        )
+    """, (agent["id"], agent["id"])).fetchall()
+    states = {row[0] for row in rows}
+    if states:
+        agent["run_status"] = ("dispatching" if "queued" in states else
+                               "waiting_tasks" if "running" in states else "summarizing")
+    elif agent["run_status"] == "starting" and agent["harness_type"] == HARNESS_CLI_ONESHOT:
+        agent["run_status"] = "running"
+
+
+def _child_cli_policy(conn, task_id, cap, allow_commands):
+    script = Path(__file__).parent / "harness" / "child_policy.py"
+    command = " ".join(shlex.quote(part) for part in (
+        Path(sys.executable).as_posix(), "-I", "-X", "utf8", "-B", script.as_posix(),
+    ))
+    settings = {"hooks": {"PreToolUse": [{"matcher": ".*", "hooks": [
+        {"type": "command", "command": command},
+    ]}]}}
+    policy = {"database": conn.execute("PRAGMA database_list").fetchone()[2],
+              "task": task_id, "cap": cap, "commands": allow_commands}
+    return ["--settings", json.dumps(settings, ensure_ascii=False)], json.dumps(policy)
+
+
+def _brief_reply(text, request, metadata):
+    match = re.search(r"(?:最多|不超过|限)\s*(\d{1,5})\s*字|(\d{1,5})\s*字(?:以内|之内|以下)", request)
+    if not match:
+        return text
+    limit = int(match[1] or match[2])
+    if not limit or len(text) <= limit:
+        return text
+    metadata["full_reply"] = text
+    # Keep both findings and caveats visible when the model returns a long list.
+    parts = [line.strip() for line in text.splitlines()
+             if re.match(r"^\s*(?:[-*] |\d+[.、] |(?:风险|偏差|结论|未解决|建议)[：:])", line)]
+    if 2 <= len(parts) <= limit // 24:
+        width = (limit - len(parts) + 1) // len(parts)
+        lines = []
+        for line in parts:
+            plain = re.sub(r"（\x60[^）]+）|[*\x60]", "", line)
+            lines.append(plain if len(plain) <= width else plain[:width-1].rstrip() + "…")
+        return "\n".join(lines)
+    preview = text[:limit - 1]
+    end = max(preview.rfind(mark) for mark in "。！？\n")
+    if end >= limit // 2:
+        preview = preview[:end + 1]
+    return preview.rstrip() + "…"
 
 
 def _messages(conn, agent_id: str) -> list[dict]:
@@ -3071,7 +3442,7 @@ def _route_context_lines(routes: list[dict], *, compact: bool = False) -> list[s
     return lines
 
 
-def _context_text(agent: dict, conn) -> str:
+def _context_text(agent: dict, conn, *, delegation_enabled: bool) -> str:
     summary = _context_summary(agent, conn)
     requirement = summary.get("requirement") or {}
     workspace = summary.get("workspace") or {}
@@ -3123,37 +3494,29 @@ def _context_text(agent: dict, conn) -> str:
     else:
         blocks.append("- 尚未选择执行器。")
 
-    blocks.extend([
-        "",
-        "## 子任务路由表（主 Agent 派发子任务时使用）",
-        "任务路由只用于给主 Agent 派发的子任务选择执行器；它不是给整条需求分类，用户也不会预先指定本次任务类型。",
-    ])
-    blocks.extend(_route_context_lines(summary.get("task_routes") or []))
-
     blocks.extend(["", "## 自动派发方式"])
-    if summary.get("tool_calling"):
+    if delegation_enabled:
         blocks.extend([
-            "- 你是本轮主 Agent。在用户授权范围内，你有权自主调度子 Agent，无需等待用户点名或逐项指派。",
-            "- 先核对已派发子任务，进度不明时用 list_tasks 查询，避免重复派发。发现可独立验收的工作且路由可用时，主动调用 delegate_task，不能只列出分工建议。",
-            "- 简单问答、用户要求亲自处理或缺少合适路由时，在现有权限内自行完成。路由受阻时说明原因，不得声称已派发。",
-            "- 工具所属 agent_id、Worktree 和权限由 FlowPilot 服务端绑定，不得在参数中自行指定或改写。",
-            "- 派发前先判断子任务是否真正独立、边界是否清楚；每个子任务选择一个子任务类型，由系统按路由表决定子 Agent，不要自行编造执行器。",
-            "- 派发后继续推进其他工作；需要结果时调用 wait_tasks；最终答复前汇总所有子任务的成功、失败与未完成部分，并整合成结论。",
+            "- 接到复杂任务后，尽早识别可独立验收的工作，如只读代码调研、完整功能切片或独立审查。",
+            "- 在用户授权范围内，合适的路由可用时优先主动调用 delegate_task。无需等用户点名子 Agent 或逐项批准，也无需先把该子任务亲自做完。",
+            "- 简单问答、小改动、用户要求自行处理或缺少合适路由时，在授权范围内直接推进。路由拒绝时说明原因，不绕过硬条件。",
+            "- 先核对已派发的任务，进度不明时用 list_tasks，避免重复派发。传达适用的用户限制和硬约束，由 FlowPilot 绑定 agent_id、Worktree 和权限并按 task_type 选执行器。",
+            "- 派发后继续推进无依赖的工作，需要结果时调用 wait_tasks。最终答复前核验并整合结果，说明失败与未完成部分。",
+            "- 用 update_context_notes 记录需求理解、关键决策、子任务进展和重要事实，供后续对话继续使用。",
+            "",
+            "## 子任务拆分与整合约束",
+            "- 按可独立交付的功能切片划分实现任务，包含必要的测试与验证。scope 写清允许改动或只读查看的范围及验收边界。",
+            "- 有依赖的任务按顺序推进；用户未限制并行时，可并行推进互不依赖的任务。独立审查或验收以已完成的改动为输入。",
+            "",
+            "## 子任务路由表（主 Agent 派发子任务时使用）",
+            "任务路由只用于给主 Agent 派发的子任务选择执行器；根据子任务的实际产物、权限和硬条件选择 task_type。",
         ])
+        blocks.extend(_route_context_lines(summary.get("task_routes") or []))
     else:
         blocks.extend([
-            "- 你是本轮主 Agent。当前执行器未接入 FlowPilot 派发工具，不能派发子 Agent。",
+            "- 本轮未提供 FlowPilot 派发工具，不能派发子 Agent。",
             "- 在当前权限内自行完成工作，说明受限部分，不得声称调用了子 Agent。",
         ])
-
-    blocks.extend([
-        "",
-        "## 子任务拆分与整合约束（派发子任务前必须遵守）",
-        "- 按可独立交付的功能切片拆分：每个子任务是一条完整的功能或修复闭环（实现 + 必要测试 + 验证），不按单个文件、函数或机械步骤切碎。",
-        "- scope 写清这个功能切片允许改动或只读查看的范围、验收边界，方便主 Agent 判断完成情况并整合成果。",
-        "- 有先后依赖的功能切片按顺序派发；互不依赖的功能切片才并行。不要为了拆而拆，无法清晰独立的功能整体交给一个子 Agent 或主 Agent 自己完成。",
-        "- 独立审查、测试与验收放在功能实现完成后派发，指令中说明实现范围与改动内容，不把同一功能重复拆成多个实现子任务。",
-    ])
 
     task_titles = {spec["task_type"]: spec["title"] for spec in TASK_ROUTE_SPECS}
     blocks.extend(["", "## 已派发子任务（最近记录）"])
@@ -3175,8 +3538,8 @@ def _context_text(agent: dict, conn) -> str:
 
     blocks.extend([
         "",
-        "## 主 Agent 工作记忆（由主 Agent 通过 update_context_notes 维护）",
-        summary.get("context_notes") or "暂无。请用 update_context_notes 记录关键决策、进展和重要事实。",
+        "## 主 Agent 工作记忆",
+        summary.get("context_notes") or "暂无。",
     ])
 
     blocks.extend(["", "## 可选执行器能力"])
@@ -3241,13 +3604,83 @@ def _codex_last_route_signature(messages: list[dict]) -> str:
     return ""
 
 
-def _recent_dialogue(messages: list[dict], *, max_tokens: int = 12000) -> list[dict]:
+def _public_attachment(att: dict) -> dict:
+    item = dict(att)
+    item.pop("internal_path", None)
+    item.pop("internal_extracted_path", None)
+    return item
+
+
+def _attachment_prompt_items(message: dict, conn=None) -> list[dict]:
+    meta = message.get("metadata") or {}
+    raw_items = meta.get("attachments") if isinstance(meta, dict) else None
+    result: list[dict] = []
+    if conn is not None and message.get("agent_id") and message.get("id"):
+        rows = attachments.list_attachments_for_message(conn, str(message["agent_id"]), str(message["id"]))
+        if rows:
+            return rows
+    if isinstance(raw_items, list):
+        for entry in raw_items:
+            if isinstance(entry, dict):
+                result.append(entry)
+    return result
+
+
+def _message_content_with_attachments(
+    item: dict,
+    *,
+    conn=None,
+    max_per_file: int = 2000,
+    total_budget: int = 6000,
+) -> str:
+    content = str(item.get("content") or "").strip()
+    meta_attachments = _attachment_prompt_items(item, conn=conn)
+    if not meta_attachments:
+        return content
+    formatted = attachments.format_attachments_for_prompt(
+        meta_attachments,
+        max_per_file=max_per_file,
+        total_budget=total_budget,
+    )
+    hints = []
+    for att in meta_attachments:
+        att_id = str(att.get("id") or "").strip()
+        kind = str(att.get("kind") or "")
+        summary = att.get("summary") or {}
+        internal_path = str(att.get("internal_path") or "").strip()
+        extracted_path = str(att.get("internal_extracted_path") or "").strip()
+        if kind == "image":
+            dims = ""
+            if summary.get("width") and summary.get("height"):
+                dims = f" {summary['width']}x{summary['height']}"
+            if internal_path:
+                hints.append(
+                    f"- 图片附件 `{att.get('filename')}` (id={att_id}{dims})：本地文件路径 `{internal_path}`。"
+                    "若当前执行器未自动附带多模态图片，请直接用 Read/查看工具读取该绝对路径，无需搜索目录。"
+                )
+            else:
+                hints.append(f"- 图片附件 `{att.get('filename')}` (id={att_id}{dims})：支持多模态直传时已随本轮消息提供视觉内容。")
+        elif att_id:
+            extra_path = f"（完整解析文本路径：`{extracted_path}`）" if extracted_path else ""
+            hints.append(
+                f"- 文档附件 `{att.get('filename')}` (id={att_id}){extra_path}："
+                f"如需更多全文内容，请调用 read_attachment(attachment_id=\"{att_id}\", offset=..., limit=...) 或直接读取解析文本路径。"
+            )
+    extra = formatted
+    if hints:
+        extra = (extra + "\n" + "\n".join(hints)).strip()
+    if content:
+        return f"{content}\n\n{extra}" if extra else content
+    return extra
+
+
+def _recent_dialogue(messages: list[dict], *, max_tokens: int = 12000, conn=None) -> list[dict]:
     selected = []
     used = 0
     for item in reversed(messages):
         if item.get("role") not in ("user", "assistant"):
             continue
-        content = str(item.get("content") or "").strip()
+        content = _message_content_with_attachments(item, conn=conn)
         if not content:
             continue
         tokens = providers.estimate_tokens(content)
@@ -3259,8 +3692,8 @@ def _recent_dialogue(messages: list[dict], *, max_tokens: int = 12000) -> list[d
     return selected
 
 
-def _cli_prompt(agent: dict, conn, messages: list[dict]) -> str:
-    recent = _recent_dialogue(messages, max_tokens=16000)
+def _cli_prompt(agent: dict, conn, messages: list[dict], *, delegation_enabled: bool) -> str:
+    recent = _recent_dialogue(messages, max_tokens=16000, conn=conn)
     transcript = "\n\n".join(
         f"{'用户' if item['role'] == 'user' else '主 Agent'}：\n{item['content']}"
         for item in recent
@@ -3268,9 +3701,12 @@ def _cli_prompt(agent: dict, conn, messages: list[dict]) -> str:
     return (
         SYSTEM_RULES
         + "\n\n"
-        + _context_text(agent, conn)
+        + _context_text(agent, conn, delegation_enabled=delegation_enabled)
+        + "\n\n汇总时先给出各方向结论与关键风险，严格遵守用户的字数限制。详细证据保留在子任务中，不重复粘贴。"
         + "\n\n## 最近对话\n"
         + (transcript or "暂无历史对话")
+        + "\n\n## 本轮回复要求\n请仅响应上面「最近对话」中用户的最后一条消息：若用户只是寒暄、测试连通性或简单问答（未明确要求查代码或改文件），严禁调用任何工具或扫描仓库，直接简短回复即可。"
+        + ("\n\n" + _research_dispatch(recent[-1]["content"]) if delegation_enabled and recent and re.search(r"并行|独立调研|分头", recent[-1]["content"]) else "")
     )
 
 
@@ -3376,7 +3812,7 @@ def _subtask_limits(*instructions: str) -> tuple[int | None, bool]:
             allow_commands = False
         for match in re.finditer(
             r"(?:最多|不超过|上限(?:为|是)?|仅限|限)\s*(?:调用工具|使用工具|调用|使用|执行)?\s*"
-            r"(?:\d+\s*[-~～至到]\s*)?(\d{1,6})\s*次\s*(?:工具|调用|搜索|读取|检索|查询)", text,
+            r"(?:\d+\s*[-~～至到]\s*)?(\d{1,6})\s*次\s*(?:只读\s*)?(?:工具|调用|搜索|读取|检索|查询)", text,
         ):
             caps.append(int(match[1]))
         for match in re.finditer(r"工具(?:调用)?(?:次数)?\s*(?:最多|不超过|上限为?|限)\s*(\d{1,6})\s*次", text):
@@ -3475,18 +3911,24 @@ def _run_subtask(connect, agent_id: str, task_id: str) -> None:
                             raise ValueError(outcome.error or "API 子 Agent 执行失败。")
                         result = str(outcome.text or "").strip()
                     else:
+                        base_id = _resolve_cli_base_id(conn, task["executor_id"])
+                        env = _resolve_cli_api_env(conn, task["executor_id"])
+                        extra = []
+                        if base_id == "claude":
+                            extra, policy = _child_cli_policy(conn, task_id, cap, allow_commands)
+                            env = {**env, "FLOWPILOT_CHILD_POLICY": policy}
                         outcome = harness.run_cli_harness(
                             agent_id=agent_id,
                             task_id=task_id,
                             turn_message_id=str(task.get("turn_message_id") or ""),
                             actor="sub_agent",
-                            executor_id=_resolve_cli_base_id(conn, task["executor_id"]),
+                            executor_id=base_id,
                             prompt=prompt,
                             worktree_path=agent["worktree_path"],
                             mode="readonly" if task["permission"] == "readonly" else "code",
                             model=task["model"],
                             reasoning_effort=str(task.get("reasoning_effort") or ""),
-                            env_overrides=_resolve_cli_api_env(conn, task["executor_id"]),
+                            env_overrides=env, extra_args=extra,
                             timeout=600,
                             conn=conn,
                             on_event=lambda ev: _record_harness_event(connect, ev),
@@ -3677,6 +4119,31 @@ def _execute_tool(connect, agent: dict, message_id: str, name: str, raw_args: st
         return {"ok": False, "error": "工具参数不是合法 JSON。"}
     if not isinstance(args, dict):
         return {"ok": False, "error": "工具参数必须是 JSON 对象。"}
+    if name == "read_attachment":
+        attachment_id = str(args.get("attachment_id") or "").strip()
+        if not attachment_id:
+            return {"ok": False, "error": "缺少 attachment_id 参数。"}
+        try:
+            offset = max(0, int(args.get("offset") or 0))
+        except (TypeError, ValueError):
+            offset = 0
+        try:
+            limit = max(1, min(32000, int(args.get("limit") or 8000)))
+        except (TypeError, ValueError):
+            limit = 8000
+        with connect() as conn:
+            record = attachments.get_attachment(conn, agent["id"], attachment_id)
+        if not record:
+            return {"ok": False, "error": "未找到该附件或无权访问。"}
+        result = attachments.read_attachment_text(record, offset=offset, limit=limit)
+        return {
+            "ok": True,
+            "attachment_id": attachment_id,
+            "filename": record.get("filename", ""),
+            "kind": record.get("kind", ""),
+            "parse_status": record.get("parse_status", ""),
+            **result,
+        }
     if name == "delegate_task":
         research = str(args.get("task_type") or "").strip() == "code_research"
         if research:
@@ -3764,27 +4231,40 @@ def _merge_usage(total: dict, response: dict) -> None:
 
 
 def _research_dispatch(content: str) -> str:
-    if not re.search(r"调研|分析|审查|评估|排查|梳理", content):
+    if not re.search(r"调研|分析|审查|评估|排查|梳理|检查|核对|审计", content):
         return ""
-    if not re.search(r"分别|各自|逐项|并行|多个方面|多角度", content):
-        return ""
-    if re.search(r"(?:不|勿|禁止|避免|停止).{0,12}(?:派发|委派|分派|分工|并行|子任务|子\s*agent|子智能体)|独自|自己完成", content, re.I):
+    multiple = re.search(r"分别|各自|逐项|并行|多个方面|多角度|每个模块|跨模块", content)
+    if not multiple:
+        # A list of review targets can be implicit. Ignore trailing output constraints.
+        for sentence in re.split(r"[。！？；\n]", content):
+            parts = re.split(r"、|，?以及|，?同时|，?还有|，?并且", sentence)
+            if sum(len(part.strip()) >= 3 for part in parts) >= 2:
+                break
+        else:
+            return ""
+    if re.search(r"(?:不|勿|禁止|避免|停止|无需|别)[^，。；\n]{0,12}(?:派发|委派|分派|分工|并行|子任务|子\s*agent|子智能体)|独自|自己完成|只需你|仅由你", content, re.I):
         return ""
     return (
-        "本轮多项调研，先按用户指定的范围拆分。若有至少两项独立的只读代码调研且用户允许，"
-        "在任何终端命令之前立即用 FlowPilot delegate_task 分别派发（code_research，只读路由，最多三项）。"
+        "本轮先判断是否存在至少两个互不依赖、可分别验证的只读调研目标。"
+        "若符合且只读路由可用，首轮先用 FlowPilot delegate_task 分别派发（code_research，最多三项），"
+        "再核对汇总，不要先自行扫完整个项目。单一问题、紧密依赖的步骤或仅有多个输出要求时直接处理。"
+        "用户限制和路由硬条件优先。"
         "同一执行器可承担多个独立子会话。每项限定范围，要求只抽查关键文件，给出路径、行号、问题和建议，"
         "不跑全套测试，每项只交回一两条有依据的发现，约 200 字。全部派发后用一次 wait_tasks 传入全部 task_ids 等待，"
         "未完成则继续等待原 ID。主 Agent 只核对缺口并直接汇总，不重复子任务调研。"
-        "无可用路由时说明原因并自行处理。"
+        "无可用路由时说明原因并自行处理。用户另有测试或验收要求时按其要求。"
         + RESEARCH_SUMMARY
     )
 
 
 def _run_api_main_loop(connect, agent: dict, connection, api_key: str, dialogue: list[dict], message_id: str) -> tuple[str, dict]:
     with connect() as conn:
-        system_content = SYSTEM_RULES + f"\n\n当前运行环境：{platform.system()} ({sys.platform})\n\n" + _context_text(agent, conn)
         tools_enabled = _tool_calling_enabled(conn, agent)
+        system_content = (
+            SYSTEM_RULES
+            + f"\n\n当前运行环境：{platform.system()} ({sys.platform})\n\n"
+            + _context_text(agent, conn, delegation_enabled=tools_enabled)
+        )
     if tools_enabled and dialogue:
         system_content += "\n" + _research_dispatch(dialogue[-1]["content"])
     if agent.get("executor_id") == "flowpilot-deepseek":
@@ -3860,12 +4340,12 @@ def _run_api_main_loop(connect, agent: dict, connection, api_key: str, dialogue:
     }
 
 
-def _codex_initial_input(messages: list[dict], message_id: str, external_session_id: str) -> str:
+def _codex_initial_input(messages: list[dict], message_id: str, external_session_id: str, *, conn=None) -> str:
     current = next(
         (item for item in messages if item.get("id") == message_id),
         None,
     )
-    content = str((current or {}).get("content") or "").strip()
+    content = _message_content_with_attachments(current or {}, conn=conn)
     if external_session_id:
         return content
     prior = [
@@ -3876,7 +4356,7 @@ def _codex_initial_input(messages: list[dict], message_id: str, external_session
         return content
     transcript = "\n\n".join(
         f"{'用户' if item['role'] == 'user' else '主 Agent'}：\n{item['content']}"
-        for item in _recent_dialogue(prior, max_tokens=16000)
+        for item in _recent_dialogue(prior, max_tokens=16000, conn=conn)
     )
     return (
         "## FlowPilot 历史对话\n"
@@ -3897,7 +4377,8 @@ def _run_codex_cli_main_loop(
     on_process=None,
 ) -> tuple[str, dict]:
     external_session_id = str(agent.get("external_session_id") or "")
-    next_input = _codex_initial_input(messages, message_id, external_session_id)
+    with connect() as conn:
+        next_input = _codex_initial_input(messages, message_id, external_session_id, conn=conn)
     dispatch = _research_dispatch(next((m["content"] for m in messages if m.get("id") == message_id), ""))
     delivered_route_signature = (
         _codex_last_route_signature(messages)
@@ -3939,7 +4420,8 @@ def _run_codex_cli_main_loop(
                 conn.execute(
                     """
                     UPDATE wb_main_agent
-                    SET harness_type=?, external_session_id=?, run_status='running', updated=?
+                    SET harness_type=?, external_session_id=?,
+                        run_status=CASE WHEN run_status='cancelling' THEN 'cancelling' ELSE 'running' END, updated=?
                     WHERE id=?
                     """,
                     (HARNESS_CODEX, session_id, now(), agent["id"]),
@@ -3973,7 +4455,7 @@ def _run_codex_cli_main_loop(
                     """
                     UPDATE wb_main_agent
                     SET harness_type=?, external_session_id=?, external_turn_id=?,
-                        run_status='running', updated=?
+                        run_status=CASE WHEN run_status='cancelling' THEN 'cancelling' ELSE 'running' END, updated=?
                     WHERE id=?
                     """,
                     (HARNESS_CODEX, session_id, turn_id, now(), agent["id"]),
@@ -4086,13 +4568,21 @@ def _run_codex_cli_main_loop(
             turn_state,
         )
 
+    current_image_paths: list[str] = []
+    with connect() as conn:
+        for att in attachments.list_attachments_for_message(conn, agent["id"], message_id):
+            if att.get("kind") == "image" and att.get("parse_status") == "parsed":
+                img_path = str(att.get("internal_path") or "").strip()
+                if img_path and Path(img_path).is_file():
+                    current_image_paths.append(img_path)
+
     while rounds < MAX_TOOL_ROUNDS:
         rounds += 1
         with connect() as conn:
             developer_instructions = (
                 SYSTEM_RULES
                 + "\n\n"
-                + _context_text(agent, conn)
+                + _context_text(agent, conn, delegation_enabled=True)
                 + "\n\n## FlowPilot 协作工具约束\n"
                 + "- 仅使用服务端提供的四个 FlowPilot 动态工具；不要调用内置多 Agent 工具。\n"
                 + "- delegate_task 的 agent_id、Worktree 和权限均由服务端绑定，不能传入覆盖。\n"
@@ -4118,6 +4608,7 @@ def _run_codex_cli_main_loop(
             external_session_id=external_session_id,
             model=agent.get("model") or "",
             reasoning_effort=agent.get("reasoning_effort") or "",
+            image_paths=current_image_paths if rounds == 1 else None,
             env_overrides=env_overrides,
             timeout=timeout,
             on_event=on_event,
@@ -4125,6 +4616,8 @@ def _run_codex_cli_main_loop(
             on_process=on_process,
             cancel_check=cancel_check,
         )
+        if cancel_check and cancel_check():
+            raise codex_main_agent.MainAgentCancelled("主 Agent 执行已取消。")
         external_session_id = str(result.get("external_session_id") or external_session_id)
         last_turn_id = str(result.get("external_turn_id") or last_turn_id)
         final_reply = str(result.get("reply") or "").strip()
@@ -4230,7 +4723,7 @@ def _run_codex_cli_main_loop(
     return final_reply, final_metadata
 
 
-def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_scheduler) -> None:
+def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_scheduler) -> tuple[str, str, str]:
     started = time.monotonic()
     queue_id = scheduler_module.current_queue_id.get() or ""
 
@@ -4251,41 +4744,17 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
             wb_scheduler.register_process(
                 identifier, pid=getattr(proc, "pid", None), proc=proc,
             )
+            if is_cancelled():
+                wb_scheduler.terminate_process_tree(proc.pid)
 
     with connect() as conn:
         row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
-        if not row:
-            return
         agent = _public_agent(row)
         messages = _messages(conn, agent_id)
-        turn = next((item for item in messages if item["id"] == message_id), None)
-        if not turn:
-            return
+        turn = next(item for item in messages if item["id"] == message_id)
         if "reasoning_effort" in turn["metadata"]:
             agent["reasoning_effort"] = turn["metadata"]["reasoning_effort"]
-        if not agent.get("executor_kind") or not agent.get("executor_id"):
-            with connect() as c2:
-                c2.execute(
-                    """
-                    UPDATE wb_main_agent
-                    SET status='error', run_status='failed', run_finished=?, last_error=?, updated=?
-                    WHERE id=?
-                    """,
-                    (now(), "尚未为主 Agent 选择执行器。", now(), agent_id),
-                )
-            return
-        conn.execute(
-            """
-            UPDATE wb_main_agent
-            SET status='running', run_status='starting', run_started=?, run_finished='',
-                external_turn_id='', last_error='', updated=?
-            WHERE id=?
-            """,
-            (now(), now(), agent_id),
-        )
-        conn.commit()
-        dialogue = _recent_dialogue(messages)
-        prompt_text = _cli_prompt(agent, conn, messages)
+        before_snapshot = _snapshot_workspace_files(agent["worktree_path"])
         executor_kind = agent["executor_kind"]
         executor_id = agent["executor_id"]
         harness_type = (
@@ -4297,6 +4766,10 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
         worktree_path = agent["worktree_path"]
         assistant_persisted = False
         try:
+            if is_cancelled():
+                raise codex_main_agent.MainAgentCancelled("主 Agent 执行已取消。")
+            timeout = followups.timeout_seconds()
+            dialogue = _recent_dialogue(messages)
             if executor_kind == "api":
                 raise ValueError("模型 API 不能作为主 Agent 执行器，请改选 CLI 执行器。")
             if executor_kind == "api":
@@ -4313,10 +4786,6 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                     **loop_meta,
                 }
             elif executor_kind == "cli" and _resolve_cli_base_id(conn, executor_id) == CODEX_EXECUTOR_ID:
-                timeout = max(
-                    1,
-                    int(os.environ.get("FLOWPILOT_MAIN_AGENT_TIMEOUT", "600") or "600"),
-                )
                 content, loop_meta = _run_codex_cli_main_loop(
                     connect,
                     agent,
@@ -4345,26 +4814,21 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                     )
                 try:
                     with connect() as cli_conn:
-                        def on_process(proc):
-                            queue_id = scheduler_module.current_queue_id.get()
-                            if queue_id:
-                                wb_scheduler.register_process(
-                                    queue_id, pid=getattr(proc, "pid", None), proc=proc,
-                                )
-
                         outcome = harness.run_cli_harness(
                             agent_id=agent_id,
                             task_id="",
                             turn_message_id=message_id,
                             actor="main_agent",
                             executor_id=_resolve_cli_base_id(cli_conn, executor_id),
-                            prompt=prompt_text,
+                            prompt=_cli_prompt(
+                                agent, cli_conn, messages, delegation_enabled=bool(extra_args),
+                            ),
                             worktree_path=worktree_path,
                             mode=agent.get("execution_mode") or "code",
                             model=model,
                             reasoning_effort=reasoning_effort,
                             env_overrides=_resolve_cli_api_env(cli_conn, executor_id),
-                            timeout=600,
+                            timeout=timeout,
                             conn=cli_conn,
                             on_event=lambda ev: _record_harness_event(connect, ev),
                             on_process=on_process,
@@ -4376,6 +4840,8 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                             Path(mcp_cfg_path).unlink(missing_ok=True)
                         except OSError:
                             pass
+                if not outcome.ok and getattr(outcome, "metadata", {}).get("timed_out"):
+                    raise TimeoutError(outcome.error)
                 if not outcome.ok and not outcome.text:
                     raise ValueError(outcome.error or f"CLI 主 Agent 执行失败（exit_code={outcome.exit_code}）")
                 content = str(outcome.text or "").strip()
@@ -4395,21 +4861,35 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
             if is_cancelled():
                 raise codex_main_agent.MainAgentCancelled("主 Agent 执行已取消。")
             metadata["elapsed_ms"] = int((time.monotonic() - started) * 1000)
+            deliverables = _collect_turn_deliverables(
+                connect, agent, message_id, before_snapshot,
+                text=content, extra_paths=metadata.get("file_changes"),
+            )
+            if deliverables:
+                metadata["deliverables"] = deliverables
             with connect() as conn:
                 if not assistant_persisted:
-                    _insert_message(
-                        conn, agent_id, "assistant", content, metadata,
-                    )
-                conn.execute(
-                    """
-                    UPDATE wb_main_agent
-                    SET status='waiting', run_status='completed', run_finished=?,
-                        last_error='', updated=?
-                    WHERE id=?
-                    """,
-                    (now(), now(), agent_id),
-                )
-                conn.commit()
+                    content = _brief_reply(content, turn["content"], metadata)
+                if deliverables:
+                    if assistant_persisted:
+                        _attach_deliverables_to_last_assistant(conn, agent_id, deliverables)
+                    else:
+                        _insert_message(
+                            conn, agent_id, "assistant", content, metadata,
+                        )
+                else:
+                    if not assistant_persisted:
+                        _insert_message(
+                            conn, agent_id, "assistant", content, metadata,
+                        )
+            desktop_notify.notify_main_agent_finished(
+                agent.get("requirement_title") or agent_id,
+                "completed",
+                summary=content,
+                deliverables=deliverables,
+                agent_id=agent_id,
+            )
+            return "waiting", "completed", ""
         except Exception as exc:
             cancelled = isinstance(exc, codex_main_agent.MainAgentCancelled) or is_cancelled()
             timed_out = isinstance(
@@ -4422,6 +4902,9 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                 else "timeout" if timed_out
                 else "failed"
             )
+            deliverables = _collect_turn_deliverables(
+                connect, agent, message_id, before_snapshot, text="",
+            )
             metadata = {
                 "executor_kind": executor_kind,
                 "executor_id": executor_id,
@@ -4432,6 +4915,8 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                 "resume_failed": resume_failed,
                 "elapsed_ms": int((time.monotonic() - started) * 1000),
             }
+            if deliverables:
+                metadata["deliverables"] = deliverables
             with connect() as conn:
                 if cancelled:
                     content = "主 Agent 执行已取消。"
@@ -4448,15 +4933,14 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                 _insert_message(
                     conn, agent_id, "system", content, metadata,
                 )
-                conn.execute(
-                    """
-                    UPDATE wb_main_agent
-                    SET status=?, run_status=?, run_finished=?, last_error=?, updated=?
-                    WHERE id=?
-                    """,
-                    (status, run_status, now(), last_error, now(), agent_id),
-                )
-                conn.commit()
+            desktop_notify.notify_main_agent_finished(
+                agent.get("requirement_title") or agent_id,
+                run_status,
+                summary=content,
+                deliverables=deliverables,
+                agent_id=agent_id,
+            )
+            return status, run_status, last_error
 
 
 def _validate_selection(
@@ -4503,7 +4987,52 @@ def _validate_selection(
     return payload.kind, selected["name"], model, reasoning_effort, execution_mode, base_executor_id
 
 
-def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
+def register(router: APIRouter, connect, database: str, wb_scheduler):
+    # Serialize queue handoff, submits and cancellation. Execution happens outside this lock.
+    turn_lock = threading.Lock()
+
+    def finish_turns(conn, agent_id, status, run_status, error):
+        conn.execute(
+            """
+            UPDATE wb_main_agent
+            SET status=?, run_status=?, run_finished=?, last_error=?, updated=?
+            WHERE id=?
+            """,
+            (status, run_status, now(), error, now(), agent_id),
+        )
+
+    def finish_cancelled(conn, agent_id, reported=False):
+        followups.cancel_pending(conn, agent_id)
+        if not reported:
+            _insert_message(conn, agent_id, "system", "主 Agent 执行已取消。", {"event": "cancelled"})
+        finish_turns(conn, agent_id, "cancelled", "cancelled", "")
+
+    def drain_turns(agent_id):
+        queue_id = scheduler_module.current_queue_id.get()
+        status, run_status, error = "waiting", "completed", ""
+        while True:
+            with turn_lock, connect() as conn:
+                session = conn.execute("SELECT queue_id FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
+                if not session or session["queue_id"] != queue_id:
+                    return
+                if wb_scheduler.is_cancelled(queue_id):
+                    finish_cancelled(conn, agent_id, reported=run_status == "cancelled")
+                    return
+                message_id = followups.take_next(conn, agent_id)
+                if message_id is None:
+                    finish_turns(conn, agent_id, status, run_status, error)
+                    return
+                conn.execute(
+                    """
+                    UPDATE wb_main_agent
+                    SET status='running', run_status='starting', run_started=?, run_finished='',
+                        external_turn_id='', last_error='', updated=?
+                    WHERE id=?
+                    """,
+                    (now(), now(), agent_id),
+                )
+            status, run_status, error = _execute_turn(connect, database, agent_id, message_id, wb_scheduler)
+
     with connect() as conn:
         init_tables(conn)
         interrupted = conn.execute(
@@ -4828,6 +5357,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
             items = []
             for row in rows:
                 item = _public_agent(row)
+                _live_phase(conn, item)
                 _attach_requirement_state(conn, item)
                 item["effective_model"] = _agent_effective_model(catalog, item)
                 last = conn.execute(
@@ -5320,7 +5850,9 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
             requirement = conn.execute("SELECT status FROM requirement WHERE id=?", (agent["requirement_id"],)).fetchone()
             agent["requirement_status"] = str(requirement["status"] or "") if requirement else ""
             agent["can_cleanup"] = bool(requirement and requirement[0] == "done" and agent["workspace_exists"])
+            _live_phase(conn, agent)
             agent["messages"] = _messages(conn, agent_id)
+            agent["pending_messages"] = followups.pending_messages(conn, agent_id)
             agent["events"] = _agent_events(conn, agent_id, limit=120)
             agent["context_packet"] = _context_summary(agent, conn)
             agent["effective_model"] = (
@@ -5500,17 +6032,136 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
                 conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone(),
             )
 
+    @router.post("/main-agents/{agent_id}/attachments", status_code=201)
+    async def upload_main_agent_attachments(
+        agent_id: str,
+        file: UploadFile | None = File(default=None),
+        files: list[UploadFile] | None = File(default=None),
+    ):
+        uploads: list[UploadFile] = []
+        if file is not None:
+            uploads.append(file)
+        if files:
+            uploads.extend(files)
+        if not uploads:
+            raise HTTPException(400, "请选择要上传的附件。")
+        if len(uploads) > attachments.MAX_ATTACHMENTS_PER_MESSAGE:
+            raise HTTPException(400, f"单次最多上传 {attachments.MAX_ATTACHMENTS_PER_MESSAGE} 个附件。")
+
+        with connect() as conn:
+            row = conn.execute("SELECT id FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, "主 Agent 会话不存在")
+
+        saved_items: list[dict] = []
+        for upload in uploads:
+            raw_name = str(upload.filename or "").strip()
+            if not raw_name:
+                raise HTTPException(400, "附件文件名不能为空。")
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = await upload.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > attachments.MAX_FILE_SIZE_BYTES:
+                    raise HTTPException(
+                        413,
+                        f"附件「{raw_name}」超过单文件大小上限（{attachments.MAX_FILE_SIZE_BYTES // (1024 * 1024)} MB）。",
+                    )
+                chunks.append(chunk)
+            content_bytes = b"".join(chunks)
+            if total == 0:
+                raise HTTPException(400, f"附件「{raw_name}」内容为空。")
+            try:
+                with connect() as conn:
+                    item = attachments.save_and_parse_attachment(
+                        conn,
+                        agent_id=agent_id,
+                        filename=raw_name,
+                        content_bytes=content_bytes,
+                        content_type=upload.content_type,
+                    )
+                    conn.commit()
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from None
+            saved_items.append(_public_attachment(item))
+        return {
+            "attachments": saved_items,
+            "attachment": saved_items[0] if saved_items else None,
+        }
+
+    @router.get("/main-agents/{agent_id}/attachments")
+    def get_main_agent_draft_attachments(agent_id: str):
+        with connect() as conn:
+            row = conn.execute("SELECT id FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, "主 Agent 会话不存在")
+            items = [_public_attachment(item) for item in attachments.list_draft_attachments(conn, agent_id)]
+        return {"attachments": items}
+
+    @router.get("/main-agents/{agent_id}/attachments/{attachment_id}")
+    def get_main_agent_attachment_detail(agent_id: str, attachment_id: str):
+        with connect() as conn:
+            item = attachments.get_attachment(conn, agent_id, attachment_id)
+        if not item:
+            raise HTTPException(404, "附件不存在")
+        preview = attachments.read_attachment_text(item, offset=0, limit=attachments.MAX_INLINE_TEXT_CHARS)
+        public = _public_attachment(item)
+        public["preview_text"] = preview.get("text", "")
+        return {"attachment": public}
+
+    @router.get("/main-agents/{agent_id}/attachments/{attachment_id}/content")
+    def get_main_agent_attachment_content(agent_id: str, attachment_id: str):
+        with connect() as conn:
+            item = attachments.get_attachment(conn, agent_id, attachment_id)
+        if not item:
+            raise HTTPException(404, "附件不存在")
+        storage_path = Path(str(item.get("internal_path") or "")).resolve()
+        base_dir = attachments._get_base_dir().resolve()
+        if not storage_path.is_file() or not storage_path.is_relative_to(base_dir):
+            raise HTTPException(404, "附件文件不存在")
+        is_image = item.get("kind") == "image"
+        disposition = "inline" if is_image else "attachment"
+        return FileResponse(
+            path=str(storage_path),
+            media_type=str(item.get("mime_type") or "application/octet-stream"),
+            filename=str(item.get("filename") or storage_path.name),
+            content_disposition_type=disposition,
+            headers={"X-Content-Type-Options": "nosniff"},
+        )
+
+    @router.delete("/main-agents/{agent_id}/attachments/{attachment_id}")
+    def delete_main_agent_draft_attachment(agent_id: str, attachment_id: str):
+        with connect() as conn:
+            existing = attachments.get_attachment(conn, agent_id, attachment_id)
+            if not existing:
+                raise HTTPException(404, "附件不存在")
+            if existing.get("message_id"):
+                raise HTTPException(409, "该附件已随消息发送，不能删除。")
+            deleted = attachments.delete_attachment(conn, agent_id, attachment_id, only_draft=True)
+            conn.commit()
+        if not deleted:
+            raise HTTPException(404, "附件不存在或已删除")
+        return {"deleted": True, "id": attachment_id}
+
     @router.post("/main-agents/{agent_id}/messages", status_code=202)
     def send_main_agent_message(agent_id: str, payload: MessageCreate):
-        with connect() as conn:
+        content = (payload.content or "").strip()
+        attachment_ids = [str(item).strip() for item in (payload.attachment_ids or []) if str(item).strip()]
+        if not content and not attachment_ids:
+            raise HTTPException(400, "请输入消息内容或至少上传一个附件。")
+        with turn_lock, connect() as conn:
             row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
             if not row:
                 raise HTTPException(404, "主 Agent 会话不存在")
             agent = dict(row)
             if agent["archived_at"]:
                 raise HTTPException(409, "主 Agent 会话已归档，请先恢复后再发送消息。")
-            if agent["status"] in ("queued", "running"):
-                raise HTTPException(409, "主 Agent 正在处理上一条消息，请等待完成。")
+            busy = agent["status"] in ("queued", "running")
+            if agent["run_status"] == "cancelling" or (busy and wb_scheduler.is_cancelled(agent["queue_id"])):
+                raise HTTPException(409, "主 Agent 正在取消执行，请稍后发送。")
             if not agent["executor_kind"] or not agent["executor_id"]:
                 raise HTTPException(409, "请先为主 Agent 选择一个 CLI 执行器。")
             if agent.get("workspace_released"):
@@ -5535,58 +6186,58 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
             )
             message_id = str(uuid4())
             timestamp = now()
+            bound_attachments: list[dict] = []
+            if attachment_ids:
+                try:
+                    bound_attachments = attachments.bind_attachments_to_message(
+                        conn, agent_id, attachment_ids, message_id
+                    )
+                except ValueError as exc:
+                    raise HTTPException(400, str(exc)) from None
+            metadata: dict = {"reasoning_effort": reasoning_effort}
+            if bound_attachments:
+                metadata["attachments"] = [_public_attachment(item) for item in bound_attachments]
+            queue_id = agent["queue_id"]
+            if not busy:
+                queue_item = wb_scheduler.enqueue(
+                    kind="main_agent",
+                    item_id=agent_id,
+                    repository_id=agent["repository_id"] or "main-agent",
+                    runner=lambda: drain_turns(agent_id),
+                    attempt_id=message_id,
+                    exclusive_write=False,
+                    request_id=message_id,
+                    summary=f"主 Agent：{agent['requirement_title']}",
+                )
+                queue_id = queue_item["id"]
+                conn.execute(
+                    """
+                    UPDATE wb_main_agent
+                    SET execution_mode=?, harness_type=?, status='queued', run_status='queued',
+                        run_started='', run_finished='', external_turn_id='', last_error='', updated=?, queue_id=?
+                    WHERE id=?
+                    """,
+                    (execution_mode, harness_type, timestamp, queue_id, agent_id),
+                )
             conn.execute(
-                """
-                INSERT INTO wb_main_agent_message(id, agent_id, role, content, metadata, created)
-                VALUES(?,?,?,?,?,?)
-                """,
-                (
-                    message_id,
-                    agent_id,
-                    "user",
-                    payload.content.strip(),
-                    json.dumps({"reasoning_effort": reasoning_effort}),
-                    timestamp,
-                ),
-            )
-            conn.execute(
-                """
-                UPDATE wb_main_agent
-                SET execution_mode=?, harness_type=?, status='queued', run_status='queued',
-                    run_started='', run_finished='', external_turn_id='', last_error='', updated=?
-                WHERE id=?
-                """,
-                (execution_mode, harness_type, timestamp, agent_id),
-            )
-            conn.commit()
-        queue_item = wb_scheduler.enqueue(
-            kind="main_agent",
-            item_id=agent_id,
-            repository_id=agent["repository_id"] or "main-agent",
-            runner=lambda: _execute_turn(connect, database, agent_id, message_id, wb_scheduler),
-            attempt_id=message_id,
-            exclusive_write=False,
-            request_id=message_id,
-            summary=f"主 Agent：{agent['requirement_title']}",
-        )
-        with connect() as conn:
-            conn.execute(
-                "UPDATE wb_main_agent SET queue_id=?, updated=? WHERE id=?",
-                (queue_item.get("id") or "", now(), agent_id),
+                "INSERT INTO wb_main_agent_followup(id, agent_id, content, created, metadata) VALUES(?,?,?,?,?)",
+                (message_id, agent_id, content, timestamp, json.dumps(metadata, ensure_ascii=False)),
             )
             conn.commit()
             return {
                 "message_id": message_id,
-                "queue_id": queue_item.get("id") or "",
+                "queue_id": queue_id,
                 "status": "queued",
+                "followup": busy,
             }
 
-    @router.post("/main-agents/{agent_id}/cancel")
-    def cancel_main_agent(agent_id: str):
-        with connect() as conn:
+    def cancel_turns(agent_id: str, expected_queue_id: str = ""):
+        with turn_lock, connect() as conn:
             row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
             if not row:
                 raise HTTPException(404, "主 Agent 会话不存在")
+            if expected_queue_id and (row["queue_id"] != expected_queue_id or row["status"] not in ("queued", "running")):
+                raise HTTPException(409, "这次主 Agent 排队任务已结束。")
             if row["status"] not in ("queued", "running"):
                 return {
                     "cancelled": False,
@@ -5594,51 +6245,130 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
                     "run_status": row["run_status"],
                 }
             original_status = row["status"]
-        try:
-            queue_result = wb_scheduler.request_cancel("main_agent", agent_id)
-        except ValueError as exc:
-            raise HTTPException(409, str(exc)) from None
-        queue_status = str(queue_result.get("status") or "")
-        cancelled = queue_status in ("cancelled", "stopped_dispatch")
-        with connect() as conn:
-            timestamp = now()
+            req_title = row["requirement_title"] or agent_id
+            if row["run_status"] == "cancelling":
+                return {"cancelled": False, "status": row["status"], "run_status": "cancelling"}
+            try:
+                queue_result = wb_scheduler.request_cancel("main_agent", row["queue_id"])
+            except ValueError as exc:
+                raise HTTPException(409, str(exc)) from None
+            cancelled = queue_result["status"] == "stopped_dispatch"
             if cancelled:
-                conn.execute(
-                    """
-                    UPDATE wb_main_agent
-                    SET status='cancelled', run_status='cancelled', run_finished=?,
-                        last_error='', updated=?
-                    WHERE id=?
-                    """,
-                    (timestamp, timestamp, agent_id),
-                )
-                if original_status == "queued":
-                    _insert_message(
-                        conn,
-                        agent_id,
-                        "system",
-                        "主 Agent 执行已取消。",
-                        {
-                            "event": "cancelled",
-                            "executor_kind": row["executor_kind"],
-                            "executor_id": row["executor_id"],
-                            "harness_type": row["harness_type"],
-                            "external_session_id": row["external_session_id"],
-                        },
-                    )
+                finish_cancelled(conn, agent_id)
             else:
                 conn.execute(
                     "UPDATE wb_main_agent SET run_status='cancelling', updated=? WHERE id=?",
-                    (timestamp, agent_id),
+                    (now(), agent_id),
                 )
-            conn.commit()
             current = conn.execute(
                 "SELECT status, run_status FROM wb_main_agent WHERE id=?",
                 (agent_id,),
             ).fetchone()
+            if cancelled and original_status == "queued":
+                desktop_notify.notify_main_agent_finished(
+                    req_title,
+                    "cancelled",
+                    summary="主 Agent 执行已取消。",
+                    agent_id=agent_id,
+                )
+            return {
+                "cancelled": cancelled,
+                "status": current["status"],
+                "run_status": current["run_status"],
+                "queue": queue_result,
+            }
+
+    @router.post("/main-agents/{agent_id}/cancel")
+    def cancel_main_agent(agent_id: str):
+        return cancel_turns(agent_id)
+
+    @router.post("/main-agents/{agent_id}/deliverables/open")
+    def open_main_agent_deliverable(agent_id: str, payload: DeliverableOpenRequest):
+        with connect() as conn:
+            row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, "主 Agent 会话不存在")
+            worktree_path = row["worktree_path"]
+            repo_root = row["repo_root"]
+
+        path_raw = payload.path.strip()
+        if not path_raw:
+            raise HTTPException(422, "路径不能为空")
+
+        wt = Path(worktree_path) if worktree_path else None
+        rr = Path(repo_root) if repo_root else None
+
+        p = Path(path_raw)
+        if not p.is_absolute() and wt and wt.is_dir():
+            target = (wt / path_raw).resolve()
+        else:
+            try:
+                target = p.resolve()
+            except Exception:
+                raise HTTPException(404, "路径无效")
+
+        # Whitelist validation
+        allowed = False
+        if wt and wt.is_dir():
+            try:
+                target.relative_to(wt.resolve())
+                allowed = True
+            except ValueError:
+                pass
+        if not allowed and rr and rr.is_dir():
+            try:
+                target.relative_to(rr.resolve())
+                allowed = True
+            except ValueError:
+                pass
+
+        if not allowed:
+            # Check message metadata deliverables
+            with connect() as conn:
+                m_rows = conn.execute(
+                    "SELECT metadata FROM wb_main_agent_message WHERE agent_id=?",
+                    (agent_id,),
+                ).fetchall()
+                for m_row in m_rows:
+                    try:
+                        mdata = json.loads(m_row[0] or "{}")
+                        dls = mdata.get("deliverables")
+                        if isinstance(dls, list):
+                            for dl in dls:
+                                if isinstance(dl, dict) and dl.get("path"):
+                                    if Path(dl["path"]).resolve() == target:
+                                        allowed = True
+                                        break
+                    except Exception:
+                        pass
+                    if allowed:
+                        break
+
+        if not allowed:
+            raise HTTPException(403, "路径不在白名单内")
+
+        if not target.exists():
+            raise HTTPException(404, "目标路径不存在")
+
+        is_exec = _is_executable_path(target)
+        if payload.action == "open" and target.is_file() and is_exec and not payload.confirm_executable:
+            raise HTTPException(
+                409,
+                "该文件为可执行文件或脚本，存在安全风险，请确认后再打开，或在文件资源管理器中查看。",
+            )
+
+        try:
+            _open_local_path(target, payload.action)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1155:
+                raise HTTPException(422, "系统未配置该文件类型的默认打开方式，请右键选择“在文件资源管理器中打开”。")
+            raise HTTPException(500, f"打开文件失败: {exc}")
+
         return {
-            "cancelled": cancelled,
-            "status": current["status"],
-            "run_status": current["run_status"],
-            "queue": queue_result,
+            "ok": True,
+            "action": payload.action,
+            "path": str(target),
+            "is_executable": is_exec,
         }
+
+    return cancel_turns
