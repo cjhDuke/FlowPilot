@@ -1,4 +1,5 @@
 import {createCliModelField} from './cli-model-field.js'
+import {createMainAgentSideChat} from './main-agent-side-chat.js'
 let sessionToken = ''
 
 async function ensureToken(force = false) {
@@ -143,6 +144,7 @@ export function createMainAgents(React, glass, Choice) {
   const h = React.createElement
   const {useCallback, useEffect, useMemo, useRef, useState} = React
   const {Button, SegmentedControl, Modal, Input} = glass
+  const SideChat = createMainAgentSideChat(React, glass, request, AgentReply)
 
   // 只生成 React 文本和固定标签，不把模型回复作为 HTML 插入页面。
   function inline(text, bold = true) {
@@ -649,6 +651,7 @@ export function createMainAgents(React, glass, Choice) {
 
   return function MainAgents({
     initialAgentId = '',
+    sideChatApiReady = false,
     onOpenKanban,
     onOpenAgentRules,
     view: controlledView,
@@ -663,6 +666,7 @@ export function createMainAgents(React, glass, Choice) {
     const [detailLoading, setDetailLoading] = useState(false)
     const [error, setError] = useState('')
     const [traceId, setTraceId] = useState('')
+    const [sideChatId, setSideChatId] = useState('')
     const board = useRef(null)
     const [showTasks, setShowTasks] = useState(false)
     const [notice, setNotice] = useState('')
@@ -769,6 +773,7 @@ export function createMainAgents(React, glass, Choice) {
     }, [initialAgentId, loadAgents, loadExecutors])
 
     useEffect(() => {
+      setSideChatId('')
       if (!selectedId) return
       follow.current = true
       setDetail(null)
@@ -1226,6 +1231,10 @@ export function createMainAgents(React, glass, Choice) {
                   h('div', {className:'ma-session-meta'},h(StatusBadge, {agent:selected,archived}),
                     h('span', {title:selected.worktree_path}, selected.branch),
                     selected.executor_kind && h('span', {title:executorSummary(selected)}, executorSummary(selected)))),
+                !archived && h(Button, {
+                  type: 'button', size: 'sm', 'aria-haspopup': 'dialog',
+                  onClick: () => setSideChatId(selected.id),
+                }, '侧边聊天'),
                 (selected.executor_kind || archived) && h(SegmentedControl, {
                   className:'ma-view-switch',size:'md',items:[{value:'conversation',label:'对话'},{value:'setup',label:'执行器设置'}],
                   value:view,onValueChange:changeView,'aria-label':'主 Agent 页面',
@@ -1506,6 +1515,9 @@ export function createMainAgents(React, glass, Choice) {
                         variant: 'filled',
                         disabled: busy || archived || selected.workspace_released || !selected.executor_kind || !draft.trim() || sending,
                         }, sending ? '发送中…' : busy ? '执行中…' : '发送给主 Agent'))))))),
+      selected && sideChatId === selected.id && !archived && h(SideChat, {
+        key: selected.id, agent: selected, apiReady: sideChatApiReady, onClose: () => setSideChatId(''),
+      }),
       commitOpen && h(Modal, {open:true, title:'Commit 改动', closeButton:true, dismissible:true, onOpenChange: open => { if (!open && !commitBusy) setCommitOpen(false) }, footer:h('div', {className:'ma-accept-modal-actions'},
         h(Button, {type:'button', disabled:commitBusy, onClick:() => setCommitOpen(false)}, '取消'),
         h(Button, {type:'submit', form:'ma-commit-form', variant:'filled', disabled:commitBusy || !commitForm.title.trim() || (commitMainWorktree && !commitConfirmed)}, commitBusy ? '提交中…' : '确认 Commit'))},

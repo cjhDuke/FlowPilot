@@ -31,6 +31,7 @@ import maintenance
 import pty_manager
 import collab_hub
 import main_agents
+import main_agent_side_chat
 import conflict_agent
 
 SCHEMA = """
@@ -450,6 +451,7 @@ def register(app, connect, database, lease, adapter=codex_adapter):
     app.state.workbench_scheduler = wb_scheduler
 
     main_agents.register(router, connect, database, wb_scheduler)
+    main_agent_side_chat.register(router, connect)
     changes.register(router, connect, database, lease, app.state.run_workers)
     checks.register(router, connect)
     check_snapshot.register(router, connect)
