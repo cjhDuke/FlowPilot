@@ -2,11 +2,9 @@ import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { createGlisse } from '/vendor/glisse.js'
 import * as runtime from 'react/jsx-runtime'
 import * as dom from 'react-dom'
-import { createControls } from '/controls.js'
 
 const glass = createGlisse(React, runtime, dom)
 const { Button } = glass
-const { Choice } = createControls(React, glass, dom.createPortal, () => null)
 
 const statusLabels = {
   draft: '草稿', running: '运行中', queued: '排队中', produced: '等你验收',
@@ -53,20 +51,6 @@ export function Overview({ token, call, onOpenProject, onOpenTask, onOpenChange 
       if (pollRef.current) clearInterval(pollRef.current)
     }
   }, [loadOverview])
-
-  async function handleConcurrencyChange(v) {
-    try {
-      await call('/scheduler/config', token, {
-        method: 'PUT',
-        body: JSON.stringify({ max_concurrency: Number(v) })
-      })
-      await loadOverview()
-      setActionMessage('并发上限已更新至 ' + v)
-      setTimeout(() => setActionMessage(''), 3000)
-    } catch (e) {
-      setError(e.message || '更新并发上限失败')
-    }
-  }
 
   async function handleCancelQueue(qId) {
     try {
@@ -123,13 +107,16 @@ export function Overview({ token, call, onOpenProject, onOpenTask, onOpenChange 
     })
   }
 
-  const runningCount = overviewData?.running_count || 0
-  const queuedCount = overviewData?.queued_count || 0
+  const schedulerData = overviewData?.scheduler || {}
+  const runningCount = overviewData?.running_count ?? schedulerData.running_count ?? 0
+  const queuedCount = overviewData?.queued_count ?? schedulerData.queued_count ?? 0
   const inbox = overviewData?.inbox || []
   const queue = overviewData?.queue || []
   const projects = overviewData?.projects || []
-  const recentResults = overviewData?.recent_results || []
-  const maxConcurrency = String(overviewData?.max_concurrency || 2)
+  const recentResults = overviewData?.recent_results || overviewData?.recent || []
+  const maxConcurrency = String(
+    overviewData?.max_concurrency ?? schedulerData.max_concurrency ?? 5
+  )
 
   return (
     <div className="fp-ov-root" aria-label="任务总览视图">
@@ -141,22 +128,9 @@ export function Overview({ token, call, onOpenProject, onOpenTask, onOpenChange 
           <span className="fp-metric-badge running">运行中: <strong>{runningCount}</strong></span>
           <span className="fp-metric-badge queued">排队中: <strong>{queuedCount}</strong></span>
           <span className="fp-metric-badge inbox">待处理收件箱: <strong>{inbox.length}</strong></span>
+          <span className="fp-metric-badge concurrency">全局并发上限: <strong>{maxConcurrency}</strong></span>
         </div>
         <div className="fp-ov-controls">
-          <label className="fp-ov-choice-label">
-            全局并发上限
-            <Choice
-              aria-label="全局并发上限"
-              value={maxConcurrency}
-              onChange={handleConcurrencyChange}
-              items={[
-                { value: '1', label: '并发 1' },
-                { value: '2', label: '并发 2' },
-                { value: '3', label: '并发 3' },
-                { value: '4', label: '并发 4' }
-              ]}
-            />
-          </label>
           <Button size="sm" onClick={loadOverview} disabled={loading}>
             {loading ? '刷新中…' : '刷新'}
           </Button>
@@ -278,11 +252,11 @@ export function Overview({ token, call, onOpenProject, onOpenTask, onOpenChange 
                 <div key={p.id || idx} className="fp-project-card" onClick={() => onOpenProject?.(p.id)}>
                   <div className="fp-proj-title">{p.name || p.id}</div>
                   <div className="fp-proj-stats">
-                    <span>运行: {p.running_count || 0}</span>
-                    <span>排队: {p.queued_count || 0}</span>
-                    <span>待验收: {p.inbox_count || 0}</span>
+                    <span>运行: {p.running_count ?? p.running ?? 0}</span>
+                    <span>排队: {p.queued_count ?? p.queued ?? 0}</span>
+                    <span>待验收: {p.inbox_count ?? p.pending_review ?? 0}</span>
                   </div>
-                  {p.write_lock_blocked && <div className="fp-lock-badge">写锁阻塞</div>}
+                  {(p.write_lock_blocked || p.write_blocked) && <div className="fp-lock-badge">写锁阻塞</div>}
                 </div>
               ))}
             </div>

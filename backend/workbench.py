@@ -5,6 +5,7 @@ import json
 import re
 import secrets
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from time import time
 from typing import Literal
 from uuid import UUID, uuid4
@@ -447,7 +448,9 @@ def register(app, connect, database, lease, adapter=codex_adapter):
         app.state.run_workers.submit(worker, key, attempt, task["goal"], task["acceptance"], json.loads(task["files"]), prompt, files, selected, capabilities, task["root"], head)
         return {"id": attempt}
 
-    wb_scheduler = scheduler.WorkbenchScheduler(database, app.state.run_workers, lease=uuid4().hex)
+    scheduler_workers = ThreadPoolExecutor(max_workers=scheduler.MAX_CONCURRENCY)
+    app.state.scheduler_workers = scheduler_workers
+    wb_scheduler = scheduler.WorkbenchScheduler(database, scheduler_workers, lease=uuid4().hex)
     app.state.workbench_scheduler = wb_scheduler
 
     cancel_main_agent_turns = main_agents.register(router, connect, database, wb_scheduler)

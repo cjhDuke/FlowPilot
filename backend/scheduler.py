@@ -19,6 +19,11 @@ from fastapi import FastAPI, HTTPException, Request
 current_queue_id: contextvars.ContextVar[str | None] = contextvars.ContextVar("current_queue_id", default=None)
 current_scheduler: contextvars.ContextVar[Any | None] = contextvars.ContextVar("current_scheduler", default=None)
 
+DEFAULT_CONCURRENCY = 5
+MIN_CONCURRENCY = 1
+MAX_CONCURRENCY = 15
+
+
 def init_scheduler_tables(db_path: Path):
     db_path.parent.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(db_path) as conn:
@@ -45,17 +50,17 @@ def init_scheduler_tables(db_path: Path):
             root TEXT UNIQUE
         );
         """)
-        conn.execute("""
+        conn.execute(f"""
         CREATE TABLE IF NOT EXISTS wb_scheduler_config (
             id INTEGER PRIMARY KEY CHECK(id=1),
-            max_concurrency INTEGER NOT NULL DEFAULT 2,
+            max_concurrency INTEGER NOT NULL DEFAULT {DEFAULT_CONCURRENCY},
             updated TEXT NOT NULL
         );
         """)
         now_str = datetime.now(timezone.utc).isoformat()
-        conn.execute("""
+        conn.execute(f"""
         INSERT OR IGNORE INTO wb_scheduler_config (id, max_concurrency, updated)
-        VALUES (1, 2, ?);
+        VALUES (1, {DEFAULT_CONCURRENCY}, ?);
         """, (now_str,))
 
         conn.execute("""
@@ -102,7 +107,7 @@ class WorkbenchScheduler:
             conn.row_factory = sqlite3.Row
             row = conn.execute("SELECT max_concurrency, updated FROM wb_scheduler_config WHERE id=1").fetchone()
             if not row:
-                return {"max_concurrency": 2, "updated": ""}
+                return {"max_concurrency": DEFAULT_CONCURRENCY, "updated": ""}
             return {"max_concurrency": row["max_concurrency"], "updated": row["updated"]}
 
     def reconcile_on_startup(self):
@@ -154,8 +159,10 @@ class WorkbenchScheduler:
             conn.commit()
 
     def set_config(self, max_concurrency: int) -> dict:
-        if not (1 <= max_concurrency <= 4):
-            raise ValueError("max_concurrency must be between 1 and 4")
+        if not (MIN_CONCURRENCY <= max_concurrency <= MAX_CONCURRENCY):
+            raise ValueError(
+                f"max_concurrency must be between {MIN_CONCURRENCY} and {MAX_CONCURRENCY}"
+            )
         now_str = datetime.now(timezone.utc).isoformat()
         with self._lock, sqlite3.connect(self.db_path) as conn:
             conn.execute(
@@ -534,18 +541,29 @@ class WorkbenchScheduler:
 def build_overview(db_path: Path) -> dict:
     if not db_path.exists():
         return {
-            "scheduler": {"enabled": True, "max_concurrency": 2, "running_count": 0, "queued_count": 0, "uncertain_count": 0},
+            "scheduler": {
+                "enabled": True,
+                "max_concurrency": DEFAULT_CONCURRENCY,
+                "running_count": 0,
+                "queued_count": 0,
+                "uncertain_count": 0,
+            },
+            "max_concurrency": DEFAULT_CONCURRENCY,
+            "running_count": 0,
+            "queued_count": 0,
+            "uncertain_count": 0,
             "projects": [],
             "queue": [],
             "inbox": [],
-            "recent": []
+            "recent": [],
+            "recent_results": [],
         }
 
     with sqlite3.connect(db_path) as conn:
         conn.row_factory = sqlite3.Row
         
         cfg = conn.execute("SELECT max_concurrency FROM wb_scheduler_config WHERE id=1").fetchone()
-        max_c = cfg["max_concurrency"] if cfg else 2
+        max_c = cfg["max_concurrency"] if cfg else DEFAULT_CONCURRENCY
         
         running_count = conn.execute("SELECT COUNT(*) FROM wb_queue WHERE status='running'").fetchone()[0]
         queued_count = conn.execute("SELECT COUNT(*) FROM wb_queue WHERE status='queued'").fetchone()[0]
@@ -586,10 +604,14 @@ def build_overview(db_path: Path) -> dict:
                 "root": r_root,
                 "branch": p_dict.get("branch", ""),
                 "running": running,
+                "running_count": running,
                 "queued": queued,
+                "queued_count": queued,
                 "pending_review": pending_review + draft_changes,
+                "inbox_count": pending_review + draft_changes,
                 "interrupted": interrupted_changes + interrupted_tasks,
-                "write_blocked": write_blocked > 0
+                "write_blocked": write_blocked > 0,
+                "write_lock_blocked": write_blocked > 0,
             })
 
         queue_items = []
@@ -623,6 +645,8 @@ def build_overview(db_path: Path) -> dict:
                     "started": r["started"],
                     "created": r["created"],
                     "summary": goal,
+                    "goal": goal,
+                    "title": goal,
                 })
 
         inbox = []
@@ -709,8 +733,23 @@ def build_overview(db_path: Path) -> dict:
                     "started": r["started"],
                     "ended": r["ended"],
                     "summary": r["summary"],
+                    "goal": r["summary"],
+                    "title": r["summary"],
                     "error": r["error"],
                 })
+
+        return {
+            "scheduler": scheduler_info,
+            "max_concurrency": max_c,
+            "running_count": running_count,
+            "queued_count": queued_count,
+            "uncertain_count": uncertain_count,
+            "projects": projects,
+            "queue": queue_items,
+            "inbox": inbox,
+            "recent": recent,
+            "recent_results": recent,
+        }
 
 def _is_pid_alive(pid: int | None) -> bool | None:
     if not pid or int(pid) <= 0:
@@ -766,7 +805,9 @@ class ResolveRequest(BaseModel):
 
 
 class SetConfigRequest(BaseModel):
-    max_concurrency: int = Field(..., ge=1, le=4)
+    max_concurrency: int = Field(
+        ..., ge=MIN_CONCURRENCY, le=MAX_CONCURRENCY
+    )
 
 
 def register_scheduler_endpoints(

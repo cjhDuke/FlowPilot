@@ -20,11 +20,11 @@
 
 ### S4 多项目任务队列、取消与中断恢复
 
-`backend/scheduler.py` 实现持久化调度队列（`wb_scheduler_config` 默认并发上限 2，范围 1–4；`wb_queue` 记录任务排队、运行、取消与中断恢复状态）及同仓库 `exclusive_write` 写锁。首次升级自动在原库旁创建 `<库名>.pre-s4-*.sqlite3` 备份。
+`backend/scheduler.py` 实现持久化调度队列（`wb_scheduler_config` 默认并发上限 5，范围 1–15；`wb_queue` 记录任务排队、运行、取消与中断恢复状态）及同仓库 `exclusive_write` 写锁。首次升级自动在原库旁创建 `<库名>.pre-s4-*.sqlite3` 备份。
 
 相对 `/api/workbench` 的核心接口：`GET /overview`、`PUT /scheduler/config`、`POST /tasks/{id}/cancel`、`POST /changes/{id}/checks/runs/{run_id}/cancel`、`POST /queue/{id}/cancel`、`POST /items/{kind}/{id}/resolve`、`GET /items/{kind}/{id}/handoff`。
 
-支持四态取消（`stopped_dispatch` / `cancelling` / `cancelled` / `cancel_uncertain`）、Windows 进程树终止、启动时按 PID 存活核对且绝不自动重跑写入任务，以及前端 `frontend/workbench/overview.jsx` “任务总览”页。
+支持四态取消（`stopped_dispatch` / `cancelling` / `cancelled` / `cancel_uncertain`）、Windows 进程树终止、启动时按 PID 存活核对且绝不自动重跑写入任务；全局并发上限在 `frontend/dist/main-agents.js` 的“主 Agent”页面直接调节，`frontend/workbench/overview.jsx` “任务总览”页只读展示当前值。
 
 ### S3.1 项目清单与候选快照
 
@@ -96,7 +96,7 @@ FlowPilot 采用 **本地优先（Local-First）、单机一体化** 架构，�
 | 模块文件 | 核心职责 |
 | :--- | :--- |
 | `main.py` | FastAPI 应用工厂 (`create_app` / `app_factory`)、SQLite 持久化、并发步骤执行器 (`execute_steps`)、运行租约防重入、内置 4 套回放示例与静态前端托管。 |
-| `scheduler.py` | 多项目持久化任务队列（`wb_queue`、`wb_scheduler_config`）、全局并发上限控制（1–4）、同仓库写独占锁、四态取消与 Windows 进程树终止、启动中断恢复及脱敏交接摘要（支持 `analyze` / `change` / `check` / `peer_review` / `workstream`）。 |
+| `scheduler.py` | 多项目持久化任务队列（`wb_queue`、`wb_scheduler_config`）、全局并发上限控制（1–15）、同仓库写独占锁、四态取消与 Windows 进程树终止、启动中断恢复及脱敏交接摘要（支持 `analyze` / `change` / `check` / `peer_review` / `workstream`）。 |
 | `parallel_git.py` / `parallel_planner.py` / `parallel.py` | S6 同一需求并行开发：DAG 方案拆分与范围重叠预警、独立多 worktree 并发写与范围越界拦截、三路合并独立集成与冲突归因、桥接 `wb_change` 复用 S3/S5 验收审查、有限返工停机保护（轮次/时长/无进展）及部分/全部本地分支交付。 |
 | `engine.py` | 工作流契约模型 (`Contract` / `Workflow`)、DAG 拓扑编译与校验 (`compile_graph`)、12 项工具目录 (`tool_catalog`) 与节点执行分发 (`evaluate`)。 |
 | `agents.py` | 多角色评审 Agent（需求识别 `identify`、风险评估 `risk`、验收标准 `acceptance`、综合评审 `review`），采用结构化交接对象通信，不共享自由聊天历史。 |

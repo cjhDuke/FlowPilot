@@ -1,11 +1,12 @@
 import sqlite3
+import threading
 import time
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from fastapi.testclient import TestClient
 
 import pytest
-from main import app_factory
+from main import create_app
 import scheduler
 
 def test_scheduler_config_and_migration(tmp_path: Path):
@@ -24,14 +25,14 @@ def test_scheduler_config_and_migration(tmp_path: Path):
 
     # Verify config
     cfg = sch.get_config()
-    assert cfg["max_concurrency"] == 2
+    assert cfg["max_concurrency"] == 5
 
     # Test set_config valid & invalid
     updated = sch.set_config(3)
     assert updated["max_concurrency"] == 3
 
     with pytest.raises(ValueError):
-        sch.set_config(5)
+        sch.set_config(16)
     with pytest.raises(ValueError):
         sch.set_config(0)
 
@@ -72,3 +73,65 @@ def test_idempotent_request_id(tmp_path: Path):
     r2 = sch.enqueue("analyze", "item1", "repoA", lambda: None, request_id="same_req", summary="S1")
 
     assert r1["id"] == r2["id"]
+
+
+def test_scheduler_config_is_returned_in_overview_and_updates(tmp_path: Path):
+    db_path = tmp_path / "overview.sqlite3"
+    app = create_app(db_path)
+    client = TestClient(app, base_url="http://127.0.0.1")
+    try:
+        token = client.get("/api/workbench/session").json()["token"]
+        headers = {"Origin": "http://127.0.0.1", "X-Workbench-Token": token}
+
+        initial = client.get("/api/workbench/overview", headers=headers)
+        assert initial.status_code == 200
+        assert initial.json()["max_concurrency"] == 5
+        assert initial.json()["scheduler"]["max_concurrency"] == 5
+
+        updated = client.put(
+            "/api/workbench/scheduler/config",
+            json={"max_concurrency": 15},
+            headers=headers,
+        )
+        assert updated.status_code == 200
+        assert updated.json()["max_concurrency"] == 15
+
+        overview = client.get("/api/workbench/overview", headers=headers)
+        assert overview.status_code == 200
+        assert overview.json()["max_concurrency"] == 15
+        assert overview.json()["scheduler"]["max_concurrency"] == 15
+
+        invalid = client.put(
+            "/api/workbench/scheduler/config",
+            json={"max_concurrency": 16},
+            headers=headers,
+        )
+        assert invalid.status_code == 422
+    finally:
+        client.close()
+        app.state.scheduler_workers.shutdown(wait=False)
+        app.state.run_workers.shutdown(wait=False)
+
+
+def test_scheduler_runs_fifteen_tasks_when_configured_to_fifteen(tmp_path: Path):
+    db_path = tmp_path / "concurrency.sqlite3"
+    app = create_app(db_path)
+    scheduler_under_test = app.state.workbench_scheduler
+    started = [threading.Event() for _ in range(15)]
+    release = threading.Event()
+    try:
+        scheduler_under_test.set_config(15)
+        for index in range(15):
+            scheduler_under_test.enqueue(
+                kind="test",
+                item_id=f"item_{index}",
+                repository_id=f"repo_{index}",
+                runner=lambda i=index: (started[i].set(), release.wait(10)),
+                summary=f"task {index}",
+            )
+
+        assert all(event.wait(5) for event in started)
+    finally:
+        release.set()
+        app.state.scheduler_workers.shutdown(wait=True)
+        app.state.run_workers.shutdown(wait=False)
