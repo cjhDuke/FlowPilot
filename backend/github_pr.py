@@ -22,6 +22,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
 
 import git_proxy
+import conflict_repo_lock
 import git_tree
 import key_store
 
@@ -240,7 +241,8 @@ def _default_branch(base, remote):
 def _workspace(repo=None, require_upstream=False):
     base = git_tree._repo(repo)
     remote_names = git_tree._remote_names(base)
-    origin = parse_github_remote(git_tree._remote_url(base, "origin"))
+    origin_url = git_tree._remote_url(base, "origin")
+    origin = parse_github_remote(origin_url)
     if not origin:
         raise GitHubError(
             "当前仓库的 origin 不是 GitHub 地址，无法使用 Pull Request 功能。",
@@ -266,7 +268,7 @@ def _workspace(repo=None, require_upstream=False):
             }
             upstream_remote = remote
             break
-    target_base = upstream or origin
+    target_base = {**(upstream or origin), "git_url": upstream_url if upstream else origin_url}
     if require_upstream and not target_base:
         raise GitHubError(
             "尚未配置原始 GitHub 仓库（upstream）。"
@@ -285,6 +287,10 @@ def _workspace(repo=None, require_upstream=False):
     }
 
 
+def _public_repo(info):
+    return {key: value for key, value in info.items() if key != "git_url"}
+
+
 def _workspace_public(workspace):
     return {
         "is_fork": workspace["is_fork"],
@@ -293,7 +299,7 @@ def _workspace_public(workspace):
         "upstream_url": workspace["upstream_url"],
         "origin": workspace["origin"],
         "upstream": workspace["upstream"],
-        "base": workspace["base"],
+        "base": _public_repo(workspace["base"]),
         "head": workspace["origin"],
         "upstream_required": not bool(workspace["base"]),
     }
@@ -636,7 +642,7 @@ def connection_status(conn, repo=None):
         "connected": connected,
         "needs_reconnect": configured and not connected,
         "account": account,
-        "repository": workspace["base"] if workspace else None,
+        "repository": _public_repo(workspace["base"]) if workspace else None,
         "origin_repository": workspace["origin"] if workspace else None,
         "upstream_repository": workspace["upstream"] if workspace else None,
         "fork": _workspace_public(workspace) if workspace else None,
@@ -1167,7 +1173,7 @@ def list_pulls(conn, repo=None, state="open", page=1, per_page=50, include_check
                     if pull["number"] in summaries:
                         pull["checks"] = summaries[pull["number"]]
     return {
-        "repository": info,
+        "repository": _public_repo(info),
         "state": state,
         "page": page,
         "per_page": per_page,
@@ -1226,7 +1232,7 @@ def upstream_branch_status(conn, repo=None, branch="main"):
     origin_differs = bool(origin_sha and origin_sha != remote_sha)
     local_differs = bool(local_sha and local_sha != remote_sha)
     return {
-        "repository": info,
+        "repository": _public_repo(info),
         "remote": remote,
         "branch": name,
         "sha": remote_sha,
@@ -1312,7 +1318,7 @@ def get_pull(conn, number, repo=None):
         results.get("combined_status", ({"state": "", "statuses": []}, ""))[0],
     )
     return {
-        "repository": info,
+        "repository": _public_repo(info),
         "pull": pull,
         "commits": commits,
         "files": files,
@@ -1336,7 +1342,7 @@ def get_pull_checks(conn, number, repo=None):
         pull = _normalize_pull(raw)
         checks, warnings = _fetch_checks(client, token, pull, info)
     return {
-        "repository": info,
+        "repository": _public_repo(info),
         "number": pull["number"],
         "pull": {
             "number": pull["number"],
@@ -1597,24 +1603,27 @@ def _sync_after_merge(repo, branch):
         }
 
 
-def merge_pull(conn, number, body):
+def merge_pull(conn, number, body, *, conflict_owner='', conflict_repo=''):
     if not isinstance(number, int) or number < 1:
         raise GitHubError("Pull Request 编号不合法。", 422, "invalid_number")
     if not body.confirm:
         raise GitHubError("请先确认合并 Pull Request。", 409, "confirmation_required")
     workspace = _workspace(body.repo, require_upstream=True)
     base_path, info = workspace["path"], workspace["base"]
+    if conflict_owner and conflict_repo != info["full_name"].casefold():
+        raise GitHubError("目标仓库已变化，请恢复持锁时的 GitHub 远端。", 409, "conflict_lock_repo")
     token = _read_connection(conn)
     path = f"{_repo_path(info)}/pulls/{number}"
     with _make_client(token) as client:
         raw = _request_json(client, "GET", path, token)
         if not isinstance(raw, dict):
             raise GitHubError("GitHub 返回的 Pull Request 信息不完整。", 502, "invalid_response")
-        if raw.get("merged"):
+        already_merged = bool(raw.get("merged"))
+        if already_merged and not conflict_owner:
             raise GitHubError(f"PR #{number} 已经合并。", 409, "already_merged")
-        if raw.get("state") != "open":
+        if not already_merged and raw.get("state") != "open":
             raise GitHubError("只有打开的 Pull Request 可以合并。", 409, "not_open")
-        if raw.get("draft"):
+        if not already_merged and raw.get("draft"):
             raise GitHubError("草稿 Pull Request 需先标记为可评审后才能合并。", 409, "draft")
         merge_payload = {"merge_method": body.method}
         if body.expected_head:
@@ -1629,9 +1638,36 @@ def merge_pull(conn, number, body):
             merge_payload["commit_title"] = _sanitize_text(body.commit_title, token, 256)
         if body.commit_message.strip():
             merge_payload["commit_message"] = body.commit_message.rstrip()
-        result = _request_json(client, "PUT", f"{path}/merge", token, payload=merge_payload)
-    if not isinstance(result, dict) or not result.get("merged"):
-        raise GitHubError("GitHub 没有确认这次 Pull Request 合并。", 502, "merge_unconfirmed")
+        merge_confirmed = already_merged
+        try:
+            if conflict_owner and (
+                (raw.get("base") or {}).get("ref") != "main" or not body.expected_head
+            ):
+                raise GitHubError("持锁会话必须验收合并到目标仓库的 main。", 409, "conflict_lock_base")
+            if already_merged:
+                result = {"merged": True, "sha": raw.get("merge_commit_sha")}
+            else:
+                if conflict_owner and conflict_repo_lock.current(workspace) != conflict_owner:
+                    raise GitHubError("当前会话已失去仓库锁，无法合并。", 409, "conflict_lock_lost")
+                if not conflict_owner:
+                    ref = conflict_repo_lock.REF.removeprefix("refs/")
+                    refs = _request_json(client, "GET", f"{_repo_path(info)}/git/matching-refs/{ref}", token)
+                    if not isinstance(refs, list):
+                        raise GitHubError("无法确认远端仓库锁状态。", 502, "conflict_lock")
+                    if any(entry.get("ref") == conflict_repo_lock.REF for entry in refs):
+                        raise GitHubError(
+                            "该仓库的冲突处理会话正在持锁，请在持锁会话中验收合并。",
+                            409, "conflict_lock_held",
+                        )
+                result = _request_json(client, "PUT", f"{path}/merge", token, payload=merge_payload)
+            if not isinstance(result, dict) or not result.get("merged"):
+                raise GitHubError("GitHub 没有确认这次 Pull Request 合并。", 502, "merge_unconfirmed")
+            merge_confirmed = True
+            if conflict_owner:
+                conflict_repo_lock.release_after_merge(workspace, conflict_owner)
+        except (conflict_repo_lock.LockError, git_tree.GitError) as exc:
+            action = "PR 已合并，仓库锁释放失败，请重新验收重试" if merge_confirmed else "远端仓库锁操作失败"
+            raise GitHubError(f"{action}：{exc}", getattr(exc, "status_code", 502), "conflict_lock") from exc
     base_ref = str((raw.get("base") or {}).get("ref") or "")
     head_ref = str((raw.get("head") or {}).get("ref") or "")
     head_sha = str((raw.get("head") or {}).get("sha") or "")

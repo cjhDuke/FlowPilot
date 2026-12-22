@@ -44,10 +44,10 @@ test('主 Agent 会话可切换完全访问权限并明确提示风险', () => {
   assert.match(source, /当前会话权限/)
   assert.match(source, /完全访问/)
   assert.match(source, /完全访问将允许主 Agent 读取和修改当前 Worktree 以外的文件/)
-  assert.match(source, /permissionModes\(selected\)/)
+  assert.match(source, /permissionModes = selected\?\.execution_modes/)
   assert.match(source, /ma-permission-choice mode-\$\{selected\.execution_mode/)
-  assert.match(css, /--lg-field-glass:\s*transparent !important/)
-  assert.match(css, /\.ma-permission-choice\.mode-full/)
+  assert.match(source, /完全访问可读写 Worktree 外的文件/)
+  assert.match(css, /\.ma-composer-settings \.mode-full/)
 })
 
 test('提交 PR 后仍可继续 Commit 并重新打开完整 PR 预览', () => {

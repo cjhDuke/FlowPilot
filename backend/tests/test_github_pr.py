@@ -97,6 +97,8 @@ def service(tmp_path, monkeypatch):
     add_fork_remotes(repo)
     database = tmp_path / "github.sqlite3"
     mock = GitHubMock()
+    for owner in ("acme", "fork-user"):
+        mock.set("GET", f"/repos/{owner}/demo/git/matching-refs/tags/flowpilot/conflict-agent-lock", [])
     mock.set("GET", "/user", {
         "login": "tester",
         "name": "FlowPilot Tester",
@@ -655,6 +657,7 @@ def test_fork_pull_detail_checks_use_head_repository(service):
 def test_fork_merge_targets_upstream_repository(service, monkeypatch):
     client, repo, _, mock = service
     add_fork_remotes(repo)
+    assert github_pr._workspace(repo)["base"]["git_url"] == "https://github.com/acme/demo.git"
     connect(client)
     mock.set("GET", "/repos/acme/demo/pulls/34", raw_pull(34))
     mock.set("PUT", "/repos/acme/demo/pulls/34/merge", {

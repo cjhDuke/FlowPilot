@@ -9,6 +9,7 @@ import {documentError,documentHint,documentTypes} from './documents.js'
 import {useNotice} from './notice.js'
 import {createKanban} from './kanban.js?v=glisse9'
 import {createGitTree} from './git-tree.js?v=glisse9'
+import {createCollaborationMap} from './collaboration-map.js'
 import {createConflictAgent} from './conflict-agent.js'
 import {createConflictFeedback} from './conflict-chat.js'
 import {createMainAgents, request as workbenchRequest} from './main-agents.js'
@@ -56,6 +57,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
   const TrialDialog = createTrialDialog(React,glass,request)
   const Kanban=createKanban(React,glass,request,Choice)
   const GitTree=createGitTree(React,glass,request,Choice)
+  const CollaborationMap=createCollaborationMap(React,glass,workbenchRequest)
   const ConflictAgent=createConflictAgent(React,glass,Choice,workbenchRequest)
   const {useConflictSessions, ReviewNotice}=createConflictFeedback(React,glass,workbenchRequest)
   const MainAgents=createMainAgents(React,glass,Choice)
@@ -170,12 +172,27 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     const [conflictSessionId,setConflictSessionId] = useState('')
     const conflictSessions=useConflictSessions(page===9)
     const [mainAgentView,setMainAgentView] = useState('conversation')
-    const openConflictAgent = React.useCallback(cardOrId => { const id=typeof cardOrId==='object'?(cardOrId.requirement_id||cardOrId.id):cardOrId; setConflictReqId(String(id||''));go(9) }, [])
+    const openConflictAgent = React.useCallback(cardOrId => { const id=typeof cardOrId==='object'?(cardOrId.requirement_id||cardOrId.id):cardOrId; setConflictSessionId('');setConflictReqId(String(id||''));go(9) }, [])
+    const openConflictSession = React.useCallback(id => {
+      setConflictReqId('')
+      setConflictSessionId(id)
+      go(9)
+    }, [])
     const openMainAgent = React.useCallback((id,configured=true) => {
       setMainAgentTarget(String(id || ''))
       setMainAgentView(configured?'conversation':'setup')
       go(6)
     }, [])
+
+    useEffect(() => {
+      const onCustomEvent = e => {
+        if (e.detail?.agentId) {
+          openMainAgent(e.detail.agentId, true)
+        }
+      }
+      window.addEventListener('fp-open-main-agent', onCustomEvent)
+      return () => window.removeEventListener('fp-open-main-agent', onCustomEvent)
+    }, [openMainAgent])
     const [railFolded,setRailFolded] = useState(true)
     const railScroll = useRef({content:0,projects:0})
     const [modal,setModal] = useState('')
@@ -242,10 +259,12 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     }
 
     const desk = page === 1
-    const [codeMounted, setCodeMounted] = useState(page === 4)
+    const [collaborationView,setCollaborationView] = useState('map')
+    const showCode = page === 4 && collaborationView === 'code'
+    const [codeMounted, setCodeMounted] = useState(false)
     useEffect(() => {
-      if (page === 4) setCodeMounted(true)
-    }, [page])
+      if (showCode) setCodeMounted(true)
+    }, [showCode])
 
     const chatting=page===0 && (guide.turns.length>0 || homeCode.activeRun)
     const blocked=busy || nav.managing || guide.busy
@@ -356,10 +375,17 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
             !chatting && btn(guide.memOpen?'收起记忆':'记忆',()=>{guide.setMemOpen(!guide.memOpen);if(!guide.memOpen)guide.loadMemories()},{size:'sm',variant:'outline'}),
             btn('历史',()=>go(3),{size:'sm',variant:'outline',icon:icon('clock'),title:'查看对话历史'})
           ),
-          codeMounted && h('iframe',{src:'/workbench/?embedded=1',className:'fp-code-frame',title:'代码工作台',allowTransparency:'true',hidden:page!==4,style:{display:page===4?'block':'none'}}),
+          (page===4 || codeMounted) && h('section',{className:'collab-page collab-workbench',hidden:page!==4},
+            page===4 && h('div',{className:'collab-head'},
+              h('div',{className:'collab-title'},h('h1',null,'协作工作台')),
+              h(glass.SegmentedControl,{className:'collab-switch',size:'lg',
+                items:[{value:'map',label:'协作流程'},{value:'code',label:'代码工作台'}],
+                value:collaborationView,onValueChange:setCollaborationView,'aria-label':'协作工作台视图'})),
+            page===4 && !showCode && h(CollaborationMap,{onOpenMainAgent:openMainAgent,onOpenConflictSession:openConflictSession}),
+            codeMounted && h('iframe',{src:'/workbench/?embedded=1',className:'fp-code-frame',title:'代码工作台',allowTransparency:'true',hidden:!showCode})),
           page===5 && h('section',{className:'collab-page'},
             h(Kanban,{models, onOpenConflictAgent:openConflictAgent, onGuide:openGuide, onGit:()=>go(8), onOpenMainAgent:openMainAgent})),
-          page===6 && h(MainAgents,{initialAgentId:mainAgentTarget,onOpenAgentRules:id=>{setMainAgentTarget(id);go(7)},view:mainAgentView,onViewChange:setMainAgentView,onOpenKanban:()=>go(5)}),
+          page===6 && h(MainAgents,{initialAgentId:mainAgentTarget,sideChatApiReady:Boolean(profile?.model && profile?.key),onSessionChange:setMainAgentTarget,onOpenAgentRules:id=>{setMainAgentTarget(id);go(7)},view:mainAgentView,onViewChange:setMainAgentView,onOpenKanban:()=>go(5)}),
           page===7 && h(MainAgentRules,{onOpenMainAgents:()=>openMainAgent(mainAgentTarget,true)}),
           page===8 && h('section',{className:'collab-page'},h(GitTree,{models})),
           page===9 && h('div',{className:'ca-page'},h(ConflictAgent,{

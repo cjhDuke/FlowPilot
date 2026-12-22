@@ -322,10 +322,6 @@ export function createConflictAgent(React, glass, Choice, request) {
         if (version === selection.current) setDetail(result)
         await refresh()
       } catch (problem) {
-        if (!force && detail?.source_kind !== 'github_pr' && /409|未合并/.test(problem.message)
-            && window.confirm('远端 PR 尚未合并。仍要强制标记完成并清理工作树吗？')) {
-          return complete(true)
-        }
         setError(problem.message)
       }
     }
@@ -364,7 +360,10 @@ export function createConflictAgent(React, glass, Choice, request) {
       const next = config.clis.find(item => item.id === value)
       setCli(value)
       setManual(false)
-      if (!next?.models?.includes(model)) setModel('')
+      if (value === 'flowpilot-deepseek') {
+        setProvider('official')
+        setModel('deepseek-v4.1-flash')
+      } else if (!next?.models?.includes(model)) setModel('')
       if (!next?.reasoning_efforts?.includes(effort)) setEffort('')
     }
     const models = [...new Set([...(currentCli?.models || []), model].filter(Boolean))]
@@ -413,7 +412,8 @@ export function createConflictAgent(React, glass, Choice, request) {
       h('div', {className: 'ca-config'},
         h('div', {className: 'ca-config-grid'},
           field('本地 CLI', options(config.clis), cli, changeCli),
-          field('供应商', options(config.providers), provider, setProvider),
+          field('供应商', options(config.providers.map(item => cli === 'flowpilot-deepseek' && item.id === 'official'
+            ? {...item, name:'百炼 · 使用已绑定密钥'} : item)), provider, setProvider),
           modelField,
           field('思考强度', [
             {value: '', label: '默认'},
@@ -547,6 +547,8 @@ export function createConflictAgent(React, glass, Choice, request) {
             h('details', null,
               h('summary', null, 'PR 功能描述'),
               h('p', null, detail.pr_body || '（无 PR 描述）'))),
+          Boolean(detail.repo_lock_held) && h('p', {className: 'ca-notice', role: 'status'},
+            '当前会话持有远端仓库锁。PR 合入 main 后释放，失败或取消可在此会话重试。'),
           detail.status === 'awaiting_acceptance' && h('div', {className: 'ca-accept-card', role: 'status'},
             h('strong', null, '冲突已处理，等待人工验收'),
             h('p', null, '远端 PR 已更新。请查看 Agent 回复和执行记录，核对变更与测试结果后再合并。'),
