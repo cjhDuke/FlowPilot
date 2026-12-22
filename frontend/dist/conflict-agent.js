@@ -1,4 +1,5 @@
 import {conflictRunning as running, createConflictChat} from './conflict-chat.js'
+import {createConflictTestTriage} from './conflict-test-triage.js'
 
 export function conflictStatusLabel(status) {
   return {
@@ -26,8 +27,10 @@ export function createConflictAgent(React, glass, Choice, request) {
   const {useEffect, useRef, useState} = React
   const {Button} = glass
   const ConflictChat = createConflictChat(React, glass)
+  const ConflictTestTriage = createConflictTestTriage(React, Button)
   const packSession = res => ({
     ...(res?.session || res || {}),
+    triage: res?.triage ?? res?.session?.triage ?? null,
     messages: res?.messages || res?.session?.messages || [],
     events: res?.events || res?.session?.events || [],
   })
@@ -67,6 +70,7 @@ export function createConflictAgent(React, glass, Choice, request) {
     const [busy, setBusy] = useState(false)
     const [stopping, setStopping] = useState(false)
     const [merging, setMerging] = useState(false)
+    const [followupBusy, setFollowupBusy] = useState(false)
     const currentCli = config.clis?.find(item => item.id === cli) || config.clis?.[0]
     const currentProvider = config.providers?.find(item => item.id === provider) || config.providers?.[0]
 
@@ -83,6 +87,22 @@ export function createConflictAgent(React, glass, Choice, request) {
         setSelectedId(value.id)
       } catch (problem) {
         if (version === selection.current) setError(problem.message)
+      }
+    }
+    const createFollowup = async fingerprint => {
+      const id = detail.id
+      setFollowupBusy(true)
+      setError('')
+      try {
+        await request(`/conflict-agents/sessions/${encodeURIComponent(id)}/failures/${encodeURIComponent(fingerprint)}/followup`, {
+          method: 'POST',
+        })
+        const fresh = packSession(await request(`/conflict-agents/sessions/${encodeURIComponent(id)}`))
+        setDetail(current => current?.id === id ? fresh : current)
+      } catch (err) {
+        setError(err.message)
+      } finally {
+        setFollowupBusy(false)
       }
     }
     const refreshPulls = async () => {
@@ -385,7 +405,7 @@ export function createConflictAgent(React, glass, Choice, request) {
           {value: null, label: '手动输入模型名…'},
         ], model, value => value === null ? setManual(true) : setModel(value))
     const canAccept = detail && !running(detail.status)
-      && ['awaiting_acceptance', 'completed'].includes(detail.status)
+      && (detail.status === 'awaiting_acceptance' || (!detail.triage && detail.status === 'completed'))
       && detail.pr_state !== 'merged' && detail.status !== 'merged_cleaned'
     const canComplete = detail && !running(detail.status) && !detail.worktree_deleted
       && (detail.source_kind !== 'github_pr'
@@ -432,7 +452,7 @@ export function createConflictAgent(React, glass, Choice, request) {
             h('button', {type: 'button', onClick: () => setClearKey(true)}, '清空 API Key')),
         h('div', {className: 'ca-config-foot'},
           h('div', {className: 'ca-checks'}, [
-            ['解决后自动测试', autoTest, setAutoTest],
+            ['自动选测改动文件', autoTest, setAutoTest],
             ['测试通过后 commit 并 push 更新 PR', autoPush, setAutoPush],
             ['人工验收合并后自动清理冲突工作树', autoCleanup, setAutoCleanup],
           ].map(([label, value, set]) => h('label', {key: label},
@@ -569,6 +589,9 @@ export function createConflictAgent(React, glass, Choice, request) {
             h('strong', null, '执行失败'),
             h('p', null, detail.last_error),
             h('small', null, '可切换模型或 CLI 后重新执行。')),
+          h(ConflictTestTriage, {
+            report: detail.triage, disabled: followupBusy || running(detail.status), onFollowup: createFollowup,
+          }),
           h(ConflictChat, {
             key: detail.id, session: detail, draft: drafts[detail.id] || '',
             onDraft: value => setDrafts(prev => ({...prev, [detail.id]: value})),

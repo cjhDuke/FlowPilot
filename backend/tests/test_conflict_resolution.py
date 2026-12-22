@@ -1072,7 +1072,7 @@ def test_conflict_config_context_run_and_cleanup(tmp_path, monkeypatch, requirem
     assert run.status_code == 202, run.text
     call = captured
     assert "PR 冲突标题" in call["prompt"] and "PR 描述中的验收要求" in call["prompt"]
-    assert "运行项目相关测试" in call["prompt"] and "git commit 并 git push" in call["prompt"]
+    assert "运行项目相关测试" in call["prompt"] and "禁止执行 git commit" in call["prompt"]
     assert call["model"] == "run-model" and call["reasoning_effort"] == "medium"
     assert call["env_overrides"] == {"TEST_KEY": "yes"}
     assert call["env_cfg"]["provider_id"] == "override"

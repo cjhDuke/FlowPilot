@@ -32,3 +32,33 @@ test('conflict agent UI uses PR batches and explicit acceptance before merge', (
   assert.match(source, /验收通过并合并 PR/)
   assert.doesNotMatch(source, /测试推送后自动合并 PR 到主分支/)
 })
+
+import {createConflictTestTriage} from './dist/conflict-test-triage.js'
+
+test('only an unrelated baseline failure offers a follow-up action', () => {
+  const h = (tag, props, ...children) => ({tag, props, children})
+  const Button = Symbol('Button')
+  const Triage = createConflictTestTriage({createElement: h}, Button)
+  const clicked = []
+  const result = Triage({
+    report: {status: 'failed', base: '1234567890abcdef', conflicts: [], planned: 1, tests: [{
+      file: 'test_sample.py', status: 'failed', failures: [
+        {id: 'new', kind: 'new', case: 'regression'},
+        {id: 'old', kind: 'unrelated', case: 'existing'},
+        {id: 'saved', kind: 'unrelated', case: 'tracked', requirement_id: 'card'},
+      ],
+    }]},
+    onFollowup: id => clicked.push(id),
+  })
+  function walk(node) {
+    if (Array.isArray(node)) return node.flatMap(walk)
+    if (!node || typeof node !== 'object') return []
+    return [node, ...walk(node.children)]
+  }
+  const nodes = walk(result)
+  const actions = nodes.filter(node => node.tag === Button)
+  assert.equal(actions.length, 1)
+  actions[0].props.onClick()
+  assert.deepEqual(clicked, ['old'])
+  assert.ok(nodes.some(node => node.children.includes('已转需求待办')))
+})

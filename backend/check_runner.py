@@ -215,7 +215,7 @@ def _kill_tree(proc):
         proc.kill()
 
 
-def run(root: str, commit: str, item: dict, description: dict) -> dict:
+def run(root: str, commit: str, item: dict, description: dict, *, on_process=None) -> dict:
     started, ended = _now(), ""
     cwd = ""
     output = ""
@@ -251,10 +251,13 @@ def run(root: str, commit: str, item: dict, description: dict) -> dict:
                 argv[0] = current["program"]
                 env = {k: os.environ[k] for k in _ENV_KEYS if os.environ.get(k)}
                 env["PYTHONDONTWRITEBYTECODE"] = "1"
+                env["PYTHONIOENCODING"] = "utf-8"
                 proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                         shell=False, start_new_session=(os.name != "nt"),
                                         creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW) if os.name == "nt" else 0)
+                if on_process:
+                    on_process(proc)
                 try:
                     import scheduler
                     q_id = scheduler.current_queue_id.get()
