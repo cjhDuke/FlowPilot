@@ -539,6 +539,25 @@ def test_fork_status_and_list_pulls_target_upstream(service):
     assert any(call["path"] == "/repos/acme/demo/pulls" for call in mock.calls)
 
 
+def test_upstream_branch_detects_missing_tracking_ref(tmp_path, monkeypatch):
+    repo = make_repo(tmp_path)
+    add_fork_remotes(repo)
+    head = git(repo, "rev-parse", "HEAD")
+    mock = GitHubMock()
+    mock.set("GET", "/repos/acme/demo/branches/main", {"commit": {"sha": head}})
+    monkeypatch.setattr(github_pr, "_read_connection", lambda _: TOKEN)
+    monkeypatch.setattr(github_pr, "_make_client", lambda _: httpx.Client(
+        base_url=github_pr.API_ROOT, transport=httpx.MockTransport(mock),
+    ))
+
+    body = github_pr.upstream_branch_status(None, repo=str(repo))
+
+    assert body["upstream_sha"] == ""
+    assert body["updated"] and body["remote_changed"]
+    assert not body["local_differs"]
+    assert not git(repo, "for-each-ref", "refs/remotes/upstream/main")
+
+
 def test_upstream_branch_reports_new_main_commit_without_changing_local_refs(service):
     client, repo, _, mock = service
     connect(client)
