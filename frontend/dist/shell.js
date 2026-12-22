@@ -10,6 +10,7 @@ import {useNotice} from './notice.js'
 import {createKanban} from './kanban.js?v=glisse9'
 import {createGitTree} from './git-tree.js?v=glisse9'
 import {createConflictAgent} from './conflict-agent.js'
+import {createConflictFeedback} from './conflict-chat.js'
 import {createMainAgents, request as workbenchRequest} from './main-agents.js'
 import {createMainAgentRules} from './main-agent-rules.js'
 import {loadUiSettings, useUiSettings, createUnifiedSettings} from './app-settings.js'
@@ -56,6 +57,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
   const Kanban=createKanban(React,glass,request,Choice)
   const GitTree=createGitTree(React,glass,request,Choice)
   const ConflictAgent=createConflictAgent(React,glass,Choice,workbenchRequest)
+  const {useConflictSessions, ReviewNotice}=createConflictFeedback(React,glass,workbenchRequest)
   const MainAgents=createMainAgents(React,glass,Choice)
   const MainAgentRules=createMainAgentRules(React,glass,Choice)
   const {useHomeCode, BindRepoModal, HomeCodeThread} = createHomeCode(React, glass, Choice)
@@ -165,6 +167,8 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     const openGuide = () => setGuideStep(({5:1,6:3,7:2,8:4,9:5})[page] ?? 0)
     const [mainAgentTarget,setMainAgentTarget] = useState('')
     const [conflictReqId,setConflictReqId] = useState('')
+    const [conflictSessionId,setConflictSessionId] = useState('')
+    const conflictSessions=useConflictSessions(page===9)
     const [mainAgentView,setMainAgentView] = useState('conversation')
     const openConflictAgent = React.useCallback(cardOrId => { const id=typeof cardOrId==='object'?(cardOrId.requirement_id||cardOrId.id):cardOrId; setConflictReqId(String(id||''));go(9) }, [])
     const openMainAgent = React.useCallback((id,configured=true) => {
@@ -359,7 +363,9 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
           page===7 && h(MainAgentRules,{onOpenMainAgents:()=>openMainAgent(mainAgentTarget,true)}),
           page===8 && h('section',{className:'collab-page'},h(GitTree,{models})),
           page===9 && h('div',{className:'ca-page'},h(ConflictAgent,{
-            initialRequirementId:conflictReqId,onConsumedRequirement:()=>setConflictReqId(''),onOpenKanban:()=>go(5)
+            initialRequirementId:conflictReqId,onConsumedRequirement:()=>setConflictReqId(''),
+            initialSessionId:conflictSessionId,onConsumedSession:()=>setConflictSessionId(''),
+            sessionIndex:conflictSessions,onOpenKanban:()=>go(5)
           })),
           !desk && page<4 && h('main',{key:page,className:'fp-home'+(chatting?' chat-screen':'')},
             page===0 && h(React.Fragment,null,
@@ -539,6 +545,11 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
         h('div',{className:'fp-run-status',role:'status'},
           btn({running:'后台运行中 · 查看进度',failed:'任务失败 · 查看并重试',retry:'查询运行状态',done:'任务完成 · 查看结果'}[guide.step],
             ()=>go(0),{variant:'filled'})),
+      h(ReviewNotice,{sessions:conflictSessions.sessions,onOpen:id=>{
+        setConflictReqId('')
+        setConflictSessionId(id)
+        go(9)
+      }}),
       !modal && error && h('div',{role:'alert',className:'fp-warning'},error,btn('关闭',()=>fail(''))),
       h(TrialDialog,{open:trial,close:()=>setTrial(false),refresh:nav.refresh,openProject:open}),
       h(Modal,{className:'fp-dialog',open:!!modal,onOpenChange:open=>{if(!open)close()},size:'lg',
