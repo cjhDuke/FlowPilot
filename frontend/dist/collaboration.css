@@ -2,6 +2,7 @@
 [data-page="5"] .fp-home,
 [data-page="8"] .fp-home{padding:0;height:100dvh;overflow:hidden}
 
+[data-page="4"] .fp-inset,
 [data-page="5"] .fp-inset,
 [data-page="8"] .fp-inset{height:100dvh;min-height:0;overflow:hidden}
 .collab-page{
@@ -17,6 +18,56 @@
 .collab-title p{margin:5px 0 0;color:var(--muted);font-size:13px}
 .collab-switch{--lg-segment-track:#657ea42e;--lg-segment-thumb:#ffffffdb;flex:none}
 .collab-page>.kanban-view,.collab-page>.git-view{min-height:0;flex:1}
+
+.collab-workbench[hidden],.collab-workbench>.fp-code-frame[hidden]{display:none}
+.collab-workbench>.fp-code-frame{flex:1;min-height:0;height:auto}
+.collab-map{flex:1;min-height:0;overflow:auto;color:var(--navy)}
+.collab-map-toolbar.kanban-toolbar{flex-direction:row;align-items:center;justify-content:space-between;margin-bottom:12px}
+.collab-map-layout{display:grid;grid-template-columns:minmax(170px,1fr) minmax(0,3fr);gap:14px;align-items:start}
+.collab-map-worktrees,.collab-map-detail{display:grid;gap:8px;min-width:0}
+.collab-map-worktrees button,.collab-map-flow,.collab-map-related{
+  border:1px solid #ffffffbd;border-radius:14px;background:#f7fbffb8;color:inherit;
+}
+.collab-map-worktrees button{
+  display:grid;grid-template-columns:minmax(0,1fr);gap:4px;min-width:0;padding:10px;text-align:left;font:inherit;cursor:pointer;
+}
+.collab-map-worktrees button>*{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left}
+.collab-map-worktrees button[aria-current]{border-color:#6c96dc;background:#e8f2ff}
+.collab-map-worktrees button:focus-visible{outline:2px solid #245cba;outline-offset:1px}
+.collab-map h2,.collab-map h3,.collab-map h4,.collab-map p{margin:0;overflow-wrap:anywhere}
+.collab-map>p,.collab-map-flow>p{padding:6px 0}
+.collab-map h2{font-size:17px}
+.collab-map h3{font-size:15px}
+.collab-map h4{font-size:13px}
+.collab-map small,.collab-map-path,.collab-map-branches{
+  display:block;color:var(--muted);font-size:12px;overflow-wrap:anywhere;
+}
+.collab-map-flow,.collab-map-related{padding:12px}
+.collab-map-flow header,.collab-map-related,.collab-map-children li{
+  display:flex;align-items:center;gap:8px 12px;flex-wrap:wrap;
+}
+.collab-map-flow header>div,.collab-map-related>span,.collab-map-children li>div{flex:1;min-width:0;overflow-wrap:anywhere}
+.collab-map-status{
+  padding:3px 8px;border-radius:999px;background:#e9eef7;color:#435776;font-size:12px;white-space:nowrap;
+}
+.collab-map-status[data-tone="busy"]{background:#e8f1ff;color:#2058a6}
+.collab-map-status[data-tone="ready"]{background:#e8f5ec;color:#286344}
+.collab-map-status[data-tone="error"]{background:#fbe9e5;color:#a33c2c}
+.collab-map-status[data-tone="setup"]{background:#fff1df;color:#88511a}
+.collab-map-children{margin:12px 0 0 9px;padding-left:13px;border-left:2px solid #9bb4da}
+.collab-map-children ul{list-style:none;display:grid;gap:5px;margin:6px 0 0;padding:0}
+.collab-map-children li{position:relative;padding:6px 8px;border-radius:8px;background:#edf4fd;font-size:13px}
+.collab-map-children li::before{content:"";position:absolute;left:-13px;width:13px;border-top:2px solid #9bb4da}
+.collab-map-children p{padding-top:5px;color:var(--muted);font-size:13px}
+.collab-map-stages{display:flex;flex-wrap:wrap;gap:6px;list-style:none;margin:5px 0 0;padding:0}
+.collab-map-stages li{display:flex;align-items:center;gap:6px;color:#60738f;font-size:12px}
+.collab-map-stages li+li::before{content:"";width:12px;border-top:2px solid #9bb4da}
+.collab-map-stages span{padding:4px 8px;border-radius:8px;background:#eaf0f9}
+.collab-map-stages [aria-current]{background:#d8e8ff;color:#214e92;font-weight:600}
+@media(max-width:740px){
+  .collab-workbench{padding-top:82px}
+  .collab-map-layout{grid-template-columns:minmax(0,1fr)}
+}
 
 /* Requirement board */
 .kanban-view{display:flex;flex-direction:column;gap:12px;min-height:0}
@@ -1608,3 +1659,11 @@
   .github-fork-node{grid-template-columns:minmax(0,1fr)}
   .github-fork-node .git-link{grid-column:1;grid-row:auto;justify-self:start}
 }
+
+.collab-map-children li details{width:100%;min-width:0;overflow-wrap:anywhere}
+.collab-map-children li summary{cursor:pointer;display:flex;align-items:center;gap:10px}
+.collab-map-children li summary::before{content:'›';font-size:18px;color:#3566ad}
+.collab-map-children li details[open]>summary::before{transform:rotate(90deg)}
+.collab-map-children li summary strong{flex:1;min-width:0}
+.collab-map-children li pre{white-space:pre-wrap;max-height:340px;overflow:auto;font:inherit;line-height:1.65;background:#ffffffa8;border-radius:8px;padding:12px}
+.collab-map-children li>details[open]+small{display:none}

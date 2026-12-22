@@ -22,9 +22,9 @@ export function setDraftText(id, text) {
   update(id, {...getDraft(id), text})
 }
 
-export function beginDraftSend(id) {
+export function beginDraftSend(id, hasAttachments = false) {
   const draft = getDraft(id)
-  if (draft.sending || !draft.text.trim()) return null
+  if (draft.sending || (!hasAttachments && !draft.text.trim())) return null
   const submitted = {...draft, sending: true}
   update(id, submitted)
   return submitted

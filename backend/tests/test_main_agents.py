@@ -1546,7 +1546,7 @@ def test_codex_cli_main_agent_routes_subtasks_and_syncs_conversation(tmp_path, m
     assert "Child CLI" in turn_calls[0]["developer_instructions"]
     assert turn_calls[0]["mode"] == "code"
     assert set(turn_calls[0]["tools"]) == {
-        "delegate_task", "wait_tasks", "list_tasks", "update_context_notes",
+        "delegate_task", "wait_tasks", "list_tasks", "update_context_notes", "read_attachment",
     }
     assert turn_calls[1]["external_session_id"] == "codex-session-1"
     task = detail["context_packet"]["tasks"][0]

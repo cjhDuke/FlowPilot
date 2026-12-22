@@ -8,17 +8,22 @@ import os
 import platform
 import re
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
+from typing import Literal
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+import attachments
 import cli_agents
 import codex_main_agent
+import desktop_notify
 import harness
 import github_pr
 import kanban
@@ -180,6 +185,279 @@ ROLE_LABELS = {
     "bugfix": "问题修复",
 }
 
+DANGEROUS_EXECUTABLE_EXTENSIONS = frozenset({
+    ".exe", ".bat", ".cmd", ".com", ".ps1", ".psm1", ".psd1",
+    ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh",
+    ".msi", ".msp", ".scr", ".pif", ".hta", ".cpl", ".reg", ".lnk", ".jar", ".sh",
+})
+
+
+def _is_executable_path(target: Path) -> bool:
+    if target.is_dir():
+        return False
+    return target.suffix.lower() in DANGEROUS_EXECUTABLE_EXTENSIONS
+
+
+def _snapshot_workspace_files(worktree_path: str) -> dict[str, tuple[str, int]]:
+    if not worktree_path:
+        return {}
+    wt = Path(worktree_path)
+    if not wt.is_dir():
+        return {}
+    try:
+        entries = git_tree._status_entries(wt)
+    except Exception:
+        return {}
+    snapshot = {}
+    for entry in entries:
+        if entry.get("code") == "D":
+            continue
+        rel = entry.get("path")
+        if not rel:
+            continue
+        norm_rel = rel.replace("\\", "/")
+        if norm_rel.startswith(".git/") or "/.git/" in norm_rel:
+            continue
+        target = wt / rel
+        if not target.exists():
+            continue
+        try:
+            st = target.stat()
+            snapshot[norm_rel] = (entry.get("code", "M"), st.st_mtime_ns)
+        except OSError:
+            continue
+    return snapshot
+
+
+def _extract_paths_from_text(text: str, worktree_path: str) -> list[Path]:
+    if not text or not worktree_path:
+        return []
+    wt = Path(worktree_path)
+    if not wt.is_dir():
+        return []
+    candidates: list[Path] = []
+
+    # 1. Backtick paths
+    for m in re.finditer(r"`([^`\r\n]+?)`", text):
+        raw = m.group(1).strip()
+        if raw:
+            candidates.append(raw)
+
+    # 2. Markdown links file:// or local paths
+    for m in re.finditer(r"\[[^\]]+\]\(([^)]+)\)", text):
+        href = m.group(1).strip()
+        if href.startswith("file://"):
+            href = href[7:]
+        if href:
+            candidates.append(href)
+
+    # 3. Explicit absolute Windows / POSIX paths or generic tokens
+    # e.g. C:\... or /... or relative paths
+    # We can also scan words or tokens that look like paths
+    for word in re.findall(r'(?:[A-Za-z]:[\\/][^\s`"\'()<>[\]]+|[/\\][^\s`"\'()<>[\]]+|[a-zA-Z0-9_\-./\\]+\.[a-zA-Z0-9_\-]+)', text):
+        candidates.append(word.strip("\"'()[]`"))
+
+    valid_paths: list[Path] = []
+    seen: set[str] = set()
+
+    for raw in candidates:
+        if not raw:
+            continue
+        lower_raw = raw.lower()
+        if lower_raw.startswith(("http://", "https://", "mailto:", "data:", "javascript:")):
+            continue
+        # If it has spaces and isn't an absolute path, it's likely not a pure path
+        if " " in raw and not (Path(raw).is_absolute() or raw.startswith((".", "/", "\\"))):
+            continue
+        try:
+            p = Path(raw)
+            if not p.is_absolute():
+                p = (wt / raw).resolve()
+            else:
+                p = p.resolve()
+            if not p.exists():
+                continue
+            # Check if relative to wt or absolute inside system
+            # Ensure we only add real paths
+            key = str(p).lower()
+            if key not in seen:
+                seen.add(key)
+                valid_paths.append(p)
+        except Exception:
+            continue
+
+    return valid_paths
+
+
+def _collect_turn_deliverables(
+    conn,
+    agent: dict,
+    message_id: str,
+    before_snapshot: dict[str, tuple[str, int]],
+    *,
+    text: str = "",
+    extra_paths: list | None = None,
+) -> list[dict]:
+    worktree_path = agent.get("worktree_path") or ""
+    if not worktree_path:
+        return []
+    wt = Path(worktree_path)
+    if not wt.is_dir():
+        return []
+
+    after_snapshot = _snapshot_workspace_files(worktree_path)
+    raw_deliverables: list[tuple[Path, str]] = []
+
+    # 1. Snapshot diff (created / modified)
+    for rel, (code, mtime) in after_snapshot.items():
+        if rel in before_snapshot:
+            old_code, old_mtime = before_snapshot[rel]
+            if old_mtime != mtime or old_code != code:
+                target = (wt / rel).resolve()
+                if target.exists():
+                    raw_deliverables.append((target, "modified"))
+        else:
+            target = (wt / rel).resolve()
+            if target.exists():
+                raw_deliverables.append((target, "created"))
+
+    # 2. Extra paths (e.g. outcome.file_changes or task metadata file_changes)
+    if extra_paths:
+        for item in extra_paths:
+            p_str = ""
+            if isinstance(item, str):
+                p_str = item
+            elif isinstance(item, dict):
+                p_str = item.get("path") or item.get("file_path") or ""
+            if p_str:
+                try:
+                    p = Path(p_str)
+                    if not p.is_absolute():
+                        p = (wt / p_str).resolve()
+                    else:
+                        p = p.resolve()
+                    if p.exists():
+                        raw_deliverables.append((p, "modified"))
+                except Exception:
+                    pass
+
+    # Also check wb_main_agent_task metadata file_changes for this turn_message_id
+    try:
+        task_rows = conn.execute(
+            "SELECT metadata FROM wb_main_agent_task WHERE agent_id=? AND turn_message_id=?",
+            (agent.get("id"), message_id),
+        ).fetchall()
+        for trow in task_rows:
+            try:
+                mdata = json.loads(trow[0] or "{}")
+                fcs = mdata.get("file_changes") or mdata.get("files")
+                if isinstance(fcs, list):
+                    for fc in fcs:
+                        fc_str = fc.get("path") if isinstance(fc, dict) else str(fc)
+                        if fc_str:
+                            p = Path(fc_str)
+                            if not p.is_absolute():
+                                p = (wt / fc_str).resolve()
+                            else:
+                                p = p.resolve()
+                            if p.exists():
+                                raw_deliverables.append((p, "modified"))
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    # 3. Mentioned paths extracted from text
+    mentioned_paths = _extract_paths_from_text(text, worktree_path)
+    for mp in mentioned_paths:
+        raw_deliverables.append((mp, "mentioned"))
+
+    # Deduplicate and format, max 50 items
+    seen_keys: set[str] = set()
+    deliverables: list[dict] = []
+
+    for target, status in raw_deliverables:
+        try:
+            resolved = target.resolve()
+            key = str(resolved).lower()
+            if key in seen_keys:
+                continue
+            if not resolved.exists():
+                continue
+            seen_keys.add(key)
+
+            # display_path: rel posix if inside worktree else str target
+            display_path = str(resolved)
+            try:
+                rel_p = resolved.relative_to(wt)
+                display_path = rel_p.as_posix()
+            except ValueError:
+                pass
+
+            deliverables.append({
+                "path": str(resolved),
+                "display_path": display_path,
+                "name": resolved.name or str(resolved),
+                "kind": "dir" if resolved.is_dir() else "file",
+                "status": status,
+                "is_executable": _is_executable_path(resolved),
+            })
+            if len(deliverables) >= 50:
+                break
+        except Exception:
+            continue
+
+    return deliverables
+
+
+def _attach_deliverables_to_last_assistant(conn, agent_id: str, deliverables: list[dict]) -> None:
+    if not deliverables:
+        return
+    row = conn.execute(
+        "SELECT id, metadata FROM wb_main_agent_message WHERE agent_id=? AND role='assistant' ORDER BY rowid DESC LIMIT 1",
+        (agent_id,),
+    ).fetchone()
+    if not row:
+        return
+    msg_id, meta_str = row[0], row[1]
+    try:
+        meta = json.loads(meta_str or "{}")
+    except Exception:
+        meta = {}
+    meta["deliverables"] = deliverables
+    conn.execute(
+        "UPDATE wb_main_agent_message SET metadata=? WHERE id=?",
+        (json.dumps(meta, ensure_ascii=False), msg_id),
+    )
+
+
+class DeliverableOpenRequest(BaseModel):
+    path: str = Field(..., min_length=1, max_length=2000)
+    action: Literal["open", "reveal"] = "open"
+    confirm_executable: bool = False
+
+
+def _open_local_path(target: Path, action: str) -> None:
+    CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    norm_path = os.path.normpath(str(target))
+    if sys.platform == "win32":
+        if action == "open":
+            os.startfile(norm_path)
+        elif action == "reveal":
+            if target.is_dir():
+                subprocess.Popen(["explorer.exe", norm_path], stdin=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW)
+            else:
+                subprocess.Popen(["explorer.exe", "/select,", norm_path], stdin=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW)
+        else:
+            os.startfile(norm_path)
+    else:
+        # non-windows fallback
+        opener = "xdg-open" if sys.platform.startswith("linux") else "open"
+        cmd = [opener, norm_path]
+        if action == "reveal" and target.is_dir():
+            cmd = [opener, norm_path]
+        subprocess.Popen(cmd, stdin=subprocess.DEVNULL)
+
 CODEX_EXECUTOR_ID = "codex"
 HARNESS_API = "api_tools"
 HARNESS_CODEX = codex_main_agent.HARNESS_TYPE
@@ -191,7 +469,7 @@ SYSTEM_RULES = """你是绑定到 FlowPilot 需求的“主 Agent”。你是这
 1. 需求、分支、Worktree 和验收信息已经打包在上下文中；只把该 Worktree 当作本项目工作目录。
 2. 用户没有明确要求时，不要 commit、push、merge、rebase、reset 或删除文件。
 3. 不得声称执行了当前执行器实际无法执行的操作。主 Agent 和子 Agent 均通过 FlowPilot 统一受控 Harness 在当前绑定 Worktree 中读取文件、搜索代码、查看 Diff、修改文件或运行允许的命令（其中 Codex CLI 主 Agent 通过结构化会话执行）；只读模式下不得修改文件。
-4. 复杂任务在首次查文件或运行命令前，先说明可独立验收的范围、依赖和派发决定。用户限制优先，遵守派发权限和路由约束。简单问题直接回答。先复用已有证据，只为缺失或冲突的事实补查，不重复全仓扫描。
+4. 严格以用户本轮最新消息为唯一触发指令：如果用户只是打招呼（如“你好”）、确认状态或提出简单问题，且未明确要求调研代码或修改文件，严禁调用任何工具、严禁扫描仓库或提前开工，直接简短回复并询问下一步。复杂任务在首次查文件或运行命令前，先说明可独立验收的范围、依赖和派发决定。用户限制优先，遵守派发权限和路由约束。先复用已有证据，只为缺失或冲突的事实补查，不重复全仓扫描。
 5. 把任务按“可独立交付的功能切片”拆分，不做事无巨细的拆分：一个子任务应是一条完整、可验收的功能或修复闭环（含必要测试与验证），不是单个文件、函数或机械步骤。用 scope 写清这个功能切片的改动范围与验收边界，方便后续验收和整合；有依赖的子任务按顺序派发，互不依赖的功能切片再并行。不要为了拆而拆，无法清晰独立时整体交给一个子 Agent 或主 Agent 自己完成。派发后用 wait_tasks 等待结果；在给出最终答复前先汇总结果，说明成功、失败和未完成的部分。
 6. 用 update_context_notes 维护跨轮工作记忆：记录需求理解、关键决策、已派发子任务的进展和重要事实，供后续对话继续使用。
 7. 工具调用要有明确目标并及时收口：获取足够回答用户问题或推进任务的事实后就应直接总结输出，不要无止境细挖无关细节；优先使用 list_files、read_file、search_code 等内置工具，运行命令时须适配当前操作系统环境（Windows 下优先使用 PowerShell 或 Python，不要使用 head、wc、ls、2>/dev/null 等 POSIX 命令）。
@@ -288,6 +566,25 @@ def _delegation_tools() -> list[dict]:
                         "notes": {"type": "string", "description": "当前最新的工作记忆全文，最多 4000 字"},
                     },
                     "required": ["notes"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "read_attachment",
+                "description": (
+                    "分页读取当前会话中已上传附件的解析文本内容。适合 PDF、DOCX、PPTX、XLSX、CSV、TXT "
+                    "等大文档；如果附件摘要显示内容被截断，请使用 offset 和 limit 继续读取。"
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "attachment_id": {"type": "string", "description": "附件 ID"},
+                        "offset": {"type": "integer", "description": "起始字符偏移量，默认 0"},
+                        "limit": {"type": "integer", "description": "本次读取的最大字符数，默认 8000"},
+                    },
+                    "required": ["attachment_id"],
                 },
             },
         },
@@ -596,7 +893,8 @@ class TaskExecutorRef(BaseModel):
 
 
 class MessageCreate(BaseModel):
-    content: str = Field(min_length=1, max_length=12000)
+    content: str = Field(default="", max_length=12000)
+    attachment_ids: list[str] = Field(default_factory=list)
     reasoning_effort: str | None = Field(default=None, max_length=40)
 
 
@@ -692,6 +990,7 @@ def now() -> str:
 
 def init_tables(conn) -> None:
     conn.executescript(SCHEMA)
+    attachments.init_attachment_schema(conn)
     conn.executescript(followups.SCHEMA)
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(wb_main_agent)").fetchall()}
     if "execution_mode" not in columns:
@@ -1199,6 +1498,20 @@ def _build_cli_executor_item(agent: dict, rule: dict | None, *, executor_id: str
     return {"kind":"cli", "id":executor_id, "name":name, "description":str(agent.get("description") or ""), "version":str(agent.get("version") or ""), "base_executor_id":base_id, "base_name":str(agent.get("name") or base_id), "is_preset":is_preset, "display_name":display_name, "models":models, "recommended_models":recommended_models, "selected_model":selected_model, "effective_model":effective_model, "reasoning_effort":reasoning_effort, "reasoning_efforts":list(agent.get("reasoning_efforts") or []), "supports_reasoning_effort":bool(agent.get("supports_reasoning_effort")), "supports_third_party_api":bool(agent.get("supports_third_party_api", False)), "api_env_map":dict(agent.get("api_env_map") or {}), "api_mode":api_mode, "api_profile_id":api_profile_id, "api_profile_name":api_profile_name, "api_base_url":str((rule or {}).get("api_base_url") or "").strip(), "has_api_key":bool((rule or {}).get("api_key_cipher")), "api_key_hint":str((rule or {}).get("api_key_hint") or "").strip(), "available":bool(agent.get("installed")) and enabled and roster_enabled, "reason":"已在主 Agent 规则页停用" if not rule_fields["enabled"] else "已在团队配置中禁用" if not roster_enabled else "未安装该 CLI" if not agent.get("installed") else "", "responsibilities":roles, "worktree_access":True, "can_delegate":harness.cli_supports_mcp(base_id), "workspace_access":{"ready":True,"mode":"cli_native","tool_id":"project_workspace","label":"CLI 原生 Harness（已统一适配）","reason":""}, "route_permissions":["readonly"] if rule_fields["main_mode"] == "readonly" else ["readonly","code"], "execution_modes":execution_modes, "supports_full_access":base_id == CODEX_EXECUTOR_ID, "strengths":profile.get("strengths") or {}, "notes":str(profile.get("notes") or ""), "capabilities":["在绑定 Worktree 中读取项目文件","按 Harness 权限修改代码并运行命令","返回本次执行结果"] + (["通过结构化会话调用 FlowPilot 协作工具"] if base_id == CODEX_EXECUTOR_ID else []), "custom":bool(agent.get("custom")), "invocation":invocation, **rule_fields}
 
 
+def cli_preset_models(conn, *, rules: dict | None = None) -> dict[str, list[str]]:
+    """Group explicit preset models by their underlying CLI."""
+    rules = _rule_map(conn) if rules is None else rules
+    models: dict[str, list[str]] = {}
+    for (kind, _), rule in sorted(rules.items()):
+        if kind != "cli":
+            continue
+        base_id = str(rule.get("base_executor_id") or "").strip()
+        model = str(rule.get("model") or "").strip()
+        if base_id and model:
+            models.setdefault(base_id, []).append(model)
+    return models
+
+
 def _cli_executors(
     conn,
     rules: dict | None = None,
@@ -1208,6 +1521,7 @@ def _cli_executors(
     rules = _rule_map(conn) if rules is None else rules
     profile_map = {str(p.get("id") or ""): p for p in _profile_settings(conn) if p.get("id")}
     results, base_agents = [], {}
+    preset_models = cli_preset_models(conn, rules=rules)
     agents = (
         cli_agents.list_agents(conn, probe_versions=False, refresh_models=True)
         if refresh_models else cli_agents.list_agents(conn, probe_versions=False)
@@ -1217,7 +1531,15 @@ def _cli_executors(
         if base_id in {"offline", "aliyun"}:
             continue
         base_agents[base_id] = agent
-        results.append(_build_cli_executor_item(agent, rules.get(("cli", base_id)), executor_id=base_id, is_preset=False, profile_map=profile_map))
+        item = _build_cli_executor_item(
+            agent,
+            rules.get(("cli", base_id)),
+            executor_id=base_id,
+            is_preset=False,
+            profile_map=profile_map,
+        )
+        item["models"] = list(dict.fromkeys([*item["models"], *preset_models.get(base_id, [])]))
+        results.append(item)
     for (kind, exec_id), rule in rules.items():
         base_id = str(rule.get("base_executor_id") or "").strip()
         if kind == "cli" and base_id and base_id in base_agents:
@@ -2786,6 +3108,23 @@ def _acceptance_pr_draft(conn, agent: dict, requirement: dict) -> dict:
     }
 
 
+def _live_phase(conn, agent):
+    if agent["status"] != "running" or agent["run_status"] == "cancelling":
+        return
+    rows = conn.execute("""
+        SELECT status FROM wb_main_agent_task WHERE agent_id=? AND turn_message_id=(
+            SELECT id FROM wb_main_agent_message WHERE agent_id=? AND role='user'
+            ORDER BY rowid DESC LIMIT 1
+        )
+    """, (agent["id"], agent["id"])).fetchall()
+    states = {row[0] for row in rows}
+    if states:
+        agent["run_status"] = ("dispatching" if "queued" in states else
+                               "waiting_tasks" if "running" in states else "summarizing")
+    elif agent["run_status"] == "starting" and agent["harness_type"] == HARNESS_CLI_ONESHOT:
+        agent["run_status"] = "running"
+
+
 def _messages(conn, agent_id: str) -> list[dict]:
     rows = conn.execute(
         "SELECT * FROM wb_main_agent_message WHERE agent_id=? ORDER BY rowid ASC",
@@ -3222,13 +3561,83 @@ def _codex_last_route_signature(messages: list[dict]) -> str:
     return ""
 
 
-def _recent_dialogue(messages: list[dict], *, max_tokens: int = 12000) -> list[dict]:
+def _public_attachment(att: dict) -> dict:
+    item = dict(att)
+    item.pop("internal_path", None)
+    item.pop("internal_extracted_path", None)
+    return item
+
+
+def _attachment_prompt_items(message: dict, conn=None) -> list[dict]:
+    meta = message.get("metadata") or {}
+    raw_items = meta.get("attachments") if isinstance(meta, dict) else None
+    result: list[dict] = []
+    if conn is not None and message.get("agent_id") and message.get("id"):
+        rows = attachments.list_attachments_for_message(conn, str(message["agent_id"]), str(message["id"]))
+        if rows:
+            return rows
+    if isinstance(raw_items, list):
+        for entry in raw_items:
+            if isinstance(entry, dict):
+                result.append(entry)
+    return result
+
+
+def _message_content_with_attachments(
+    item: dict,
+    *,
+    conn=None,
+    max_per_file: int = 2000,
+    total_budget: int = 6000,
+) -> str:
+    content = str(item.get("content") or "").strip()
+    meta_attachments = _attachment_prompt_items(item, conn=conn)
+    if not meta_attachments:
+        return content
+    formatted = attachments.format_attachments_for_prompt(
+        meta_attachments,
+        max_per_file=max_per_file,
+        total_budget=total_budget,
+    )
+    hints = []
+    for att in meta_attachments:
+        att_id = str(att.get("id") or "").strip()
+        kind = str(att.get("kind") or "")
+        summary = att.get("summary") or {}
+        internal_path = str(att.get("internal_path") or "").strip()
+        extracted_path = str(att.get("internal_extracted_path") or "").strip()
+        if kind == "image":
+            dims = ""
+            if summary.get("width") and summary.get("height"):
+                dims = f" {summary['width']}x{summary['height']}"
+            if internal_path:
+                hints.append(
+                    f"- 图片附件 `{att.get('filename')}` (id={att_id}{dims})：本地文件路径 `{internal_path}`。"
+                    "若当前执行器未自动附带多模态图片，请直接用 Read/查看工具读取该绝对路径，无需搜索目录。"
+                )
+            else:
+                hints.append(f"- 图片附件 `{att.get('filename')}` (id={att_id}{dims})：支持多模态直传时已随本轮消息提供视觉内容。")
+        elif att_id:
+            extra_path = f"（完整解析文本路径：`{extracted_path}`）" if extracted_path else ""
+            hints.append(
+                f"- 文档附件 `{att.get('filename')}` (id={att_id}){extra_path}："
+                f"如需更多全文内容，请调用 read_attachment(attachment_id=\"{att_id}\", offset=..., limit=...) 或直接读取解析文本路径。"
+            )
+    extra = formatted
+    if hints:
+        extra = (extra + "\n" + "\n".join(hints)).strip()
+    if content:
+        return f"{content}\n\n{extra}" if extra else content
+    return extra
+
+
+def _recent_dialogue(messages: list[dict], *, max_tokens: int = 12000, conn=None) -> list[dict]:
     selected = []
     used = 0
     for item in reversed(messages):
         if item.get("role") not in ("user", "assistant"):
             continue
-        content = str(item.get("content") or "").strip()
+        content = _message_content_with_attachments(item, conn=conn)
         if not content:
             continue
         tokens = providers.estimate_tokens(content)
@@ -3241,7 +3650,7 @@ def _recent_dialogue(messages: list[dict], *, max_tokens: int = 12000) -> list[d
 
 
 def _cli_prompt(agent: dict, conn, messages: list[dict]) -> str:
-    recent = _recent_dialogue(messages, max_tokens=16000)
+    recent = _recent_dialogue(messages, max_tokens=16000, conn=conn)
     transcript = "\n\n".join(
         f"{'用户' if item['role'] == 'user' else '主 Agent'}：\n{item['content']}"
         for item in recent
@@ -3252,6 +3661,7 @@ def _cli_prompt(agent: dict, conn, messages: list[dict]) -> str:
         + _context_text(agent, conn)
         + "\n\n## 最近对话\n"
         + (transcript or "暂无历史对话")
+        + "\n\n## 本轮回复要求\n请仅响应上面「最近对话」中用户的最后一条消息：若用户只是寒暄、测试连通性或简单问答（未明确要求查代码或改文件），严禁调用任何工具或扫描仓库，直接简短回复即可。"
     )
 
 
@@ -3653,6 +4063,31 @@ def _execute_tool(connect, agent: dict, message_id: str, name: str, raw_args: st
         return {"ok": False, "error": "工具参数不是合法 JSON。"}
     if not isinstance(args, dict):
         return {"ok": False, "error": "工具参数必须是 JSON 对象。"}
+    if name == "read_attachment":
+        attachment_id = str(args.get("attachment_id") or "").strip()
+        if not attachment_id:
+            return {"ok": False, "error": "缺少 attachment_id 参数。"}
+        try:
+            offset = max(0, int(args.get("offset") or 0))
+        except (TypeError, ValueError):
+            offset = 0
+        try:
+            limit = max(1, min(32000, int(args.get("limit") or 8000)))
+        except (TypeError, ValueError):
+            limit = 8000
+        with connect() as conn:
+            record = attachments.get_attachment(conn, agent["id"], attachment_id)
+        if not record:
+            return {"ok": False, "error": "未找到该附件或无权访问。"}
+        result = attachments.read_attachment_text(record, offset=offset, limit=limit)
+        return {
+            "ok": True,
+            "attachment_id": attachment_id,
+            "filename": record.get("filename", ""),
+            "kind": record.get("kind", ""),
+            "parse_status": record.get("parse_status", ""),
+            **result,
+        }
     if name == "delegate_task":
         research = str(args.get("task_type") or "").strip() == "code_research"
         if research:
@@ -3833,12 +4268,12 @@ def _run_api_main_loop(connect, agent: dict, connection, api_key: str, dialogue:
     }
 
 
-def _codex_initial_input(messages: list[dict], message_id: str, external_session_id: str) -> str:
+def _codex_initial_input(messages: list[dict], message_id: str, external_session_id: str, *, conn=None) -> str:
     current = next(
         (item for item in messages if item.get("id") == message_id),
         None,
     )
-    content = str((current or {}).get("content") or "").strip()
+    content = _message_content_with_attachments(current or {}, conn=conn)
     if external_session_id:
         return content
     prior = [
@@ -3849,7 +4284,7 @@ def _codex_initial_input(messages: list[dict], message_id: str, external_session
         return content
     transcript = "\n\n".join(
         f"{'用户' if item['role'] == 'user' else '主 Agent'}：\n{item['content']}"
-        for item in _recent_dialogue(prior, max_tokens=16000)
+        for item in _recent_dialogue(prior, max_tokens=16000, conn=conn)
     )
     return (
         "## FlowPilot 历史对话\n"
@@ -3870,7 +4305,8 @@ def _run_codex_cli_main_loop(
     on_process=None,
 ) -> tuple[str, dict]:
     external_session_id = str(agent.get("external_session_id") or "")
-    next_input = _codex_initial_input(messages, message_id, external_session_id)
+    with connect() as conn:
+        next_input = _codex_initial_input(messages, message_id, external_session_id, conn=conn)
     dispatch = _research_dispatch(next((m["content"] for m in messages if m.get("id") == message_id), ""))
     delivered_route_signature = (
         _codex_last_route_signature(messages)
@@ -4060,6 +4496,14 @@ def _run_codex_cli_main_loop(
             turn_state,
         )
 
+    current_image_paths: list[str] = []
+    with connect() as conn:
+        for att in attachments.list_attachments_for_message(conn, agent["id"], message_id):
+            if att.get("kind") == "image" and att.get("parse_status") == "parsed":
+                img_path = str(att.get("internal_path") or "").strip()
+                if img_path and Path(img_path).is_file():
+                    current_image_paths.append(img_path)
+
     while rounds < MAX_TOOL_ROUNDS:
         rounds += 1
         with connect() as conn:
@@ -4092,6 +4536,7 @@ def _run_codex_cli_main_loop(
             external_session_id=external_session_id,
             model=agent.get("model") or "",
             reasoning_effort=agent.get("reasoning_effort") or "",
+            image_paths=current_image_paths if rounds == 1 else None,
             env_overrides=env_overrides,
             timeout=timeout,
             on_event=on_event,
@@ -4237,6 +4682,7 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
         turn = next(item for item in messages if item["id"] == message_id)
         if "reasoning_effort" in turn["metadata"]:
             agent["reasoning_effort"] = turn["metadata"]["reasoning_effort"]
+        before_snapshot = _snapshot_workspace_files(agent["worktree_path"])
         executor_kind = agent["executor_kind"]
         executor_id = agent["executor_id"]
         harness_type = (
@@ -4342,11 +4788,32 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
             if is_cancelled():
                 raise codex_main_agent.MainAgentCancelled("主 Agent 执行已取消。")
             metadata["elapsed_ms"] = int((time.monotonic() - started) * 1000)
-            if not assistant_persisted:
-                with connect() as conn:
-                    _insert_message(
-                        conn, agent_id, "assistant", content, metadata,
-                    )
+            deliverables = _collect_turn_deliverables(
+                connect, agent, message_id, before_snapshot,
+                text=content, extra_paths=metadata.get("file_changes"),
+            )
+            if deliverables:
+                metadata["deliverables"] = deliverables
+            with connect() as conn:
+                if deliverables:
+                    if assistant_persisted:
+                        _attach_deliverables_to_last_assistant(conn, agent_id, deliverables)
+                    else:
+                        _insert_message(
+                            conn, agent_id, "assistant", content, metadata,
+                        )
+                else:
+                    if not assistant_persisted:
+                        _insert_message(
+                            conn, agent_id, "assistant", content, metadata,
+                        )
+            desktop_notify.notify_main_agent_finished(
+                agent.get("requirement_title") or agent_id,
+                "completed",
+                summary=content,
+                deliverables=deliverables,
+                agent_id=agent_id,
+            )
             return "waiting", "completed", ""
         except Exception as exc:
             cancelled = isinstance(exc, codex_main_agent.MainAgentCancelled) or is_cancelled()
@@ -4360,6 +4827,9 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                 else "timeout" if timed_out
                 else "failed"
             )
+            deliverables = _collect_turn_deliverables(
+                connect, agent, message_id, before_snapshot, text="",
+            )
             metadata = {
                 "executor_kind": executor_kind,
                 "executor_id": executor_id,
@@ -4370,6 +4840,8 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                 "resume_failed": resume_failed,
                 "elapsed_ms": int((time.monotonic() - started) * 1000),
             }
+            if deliverables:
+                metadata["deliverables"] = deliverables
             with connect() as conn:
                 if cancelled:
                     content = "主 Agent 执行已取消。"
@@ -4386,6 +4858,13 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                 _insert_message(
                     conn, agent_id, "system", content, metadata,
                 )
+            desktop_notify.notify_main_agent_finished(
+                agent.get("requirement_title") or agent_id,
+                run_status,
+                summary=content,
+                deliverables=deliverables,
+                agent_id=agent_id,
+            )
             return status, run_status, last_error
 
 
@@ -4797,6 +5276,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             items = []
             for row in rows:
                 item = _public_agent(row)
+                _live_phase(conn, item)
                 _attach_requirement_state(conn, item)
                 item["effective_model"] = _agent_effective_model(catalog, item)
                 last = conn.execute(
@@ -5289,6 +5769,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             requirement = conn.execute("SELECT status FROM requirement WHERE id=?", (agent["requirement_id"],)).fetchone()
             agent["requirement_status"] = str(requirement["status"] or "") if requirement else ""
             agent["can_cleanup"] = bool(requirement and requirement[0] == "done" and agent["workspace_exists"])
+            _live_phase(conn, agent)
             agent["messages"] = _messages(conn, agent_id)
             agent["pending_messages"] = followups.pending_messages(conn, agent_id)
             agent["events"] = _agent_events(conn, agent_id, limit=120)
@@ -5463,11 +5944,126 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                 conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone(),
             )
 
+    @router.post("/main-agents/{agent_id}/attachments", status_code=201)
+    async def upload_main_agent_attachments(
+        agent_id: str,
+        file: UploadFile | None = File(default=None),
+        files: list[UploadFile] | None = File(default=None),
+    ):
+        uploads: list[UploadFile] = []
+        if file is not None:
+            uploads.append(file)
+        if files:
+            uploads.extend(files)
+        if not uploads:
+            raise HTTPException(400, "请选择要上传的附件。")
+        if len(uploads) > attachments.MAX_ATTACHMENTS_PER_MESSAGE:
+            raise HTTPException(400, f"单次最多上传 {attachments.MAX_ATTACHMENTS_PER_MESSAGE} 个附件。")
+
+        with connect() as conn:
+            row = conn.execute("SELECT id FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, "主 Agent 会话不存在")
+
+        saved_items: list[dict] = []
+        for upload in uploads:
+            raw_name = str(upload.filename or "").strip()
+            if not raw_name:
+                raise HTTPException(400, "附件文件名不能为空。")
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = await upload.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > attachments.MAX_FILE_SIZE_BYTES:
+                    raise HTTPException(
+                        413,
+                        f"附件「{raw_name}」超过单文件大小上限（{attachments.MAX_FILE_SIZE_BYTES // (1024 * 1024)} MB）。",
+                    )
+                chunks.append(chunk)
+            content_bytes = b"".join(chunks)
+            if total == 0:
+                raise HTTPException(400, f"附件「{raw_name}」内容为空。")
+            try:
+                with connect() as conn:
+                    item = attachments.save_and_parse_attachment(
+                        conn,
+                        agent_id=agent_id,
+                        filename=raw_name,
+                        content_bytes=content_bytes,
+                        content_type=upload.content_type,
+                    )
+                    conn.commit()
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from None
+            saved_items.append(_public_attachment(item))
+        return {
+            "attachments": saved_items,
+            "attachment": saved_items[0] if saved_items else None,
+        }
+
+    @router.get("/main-agents/{agent_id}/attachments")
+    def get_main_agent_draft_attachments(agent_id: str):
+        with connect() as conn:
+            row = conn.execute("SELECT id FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, "主 Agent 会话不存在")
+            items = [_public_attachment(item) for item in attachments.list_draft_attachments(conn, agent_id)]
+        return {"attachments": items}
+
+    @router.get("/main-agents/{agent_id}/attachments/{attachment_id}")
+    def get_main_agent_attachment_detail(agent_id: str, attachment_id: str):
+        with connect() as conn:
+            item = attachments.get_attachment(conn, agent_id, attachment_id)
+        if not item:
+            raise HTTPException(404, "附件不存在")
+        preview = attachments.read_attachment_text(item, offset=0, limit=attachments.MAX_INLINE_TEXT_CHARS)
+        public = _public_attachment(item)
+        public["preview_text"] = preview.get("text", "")
+        return {"attachment": public}
+
+    @router.get("/main-agents/{agent_id}/attachments/{attachment_id}/content")
+    def get_main_agent_attachment_content(agent_id: str, attachment_id: str):
+        with connect() as conn:
+            item = attachments.get_attachment(conn, agent_id, attachment_id)
+        if not item:
+            raise HTTPException(404, "附件不存在")
+        storage_path = Path(str(item.get("internal_path") or "")).resolve()
+        base_dir = attachments._get_base_dir().resolve()
+        if not storage_path.is_file() or not storage_path.is_relative_to(base_dir):
+            raise HTTPException(404, "附件文件不存在")
+        is_image = item.get("kind") == "image"
+        disposition = "inline" if is_image else "attachment"
+        return FileResponse(
+            path=str(storage_path),
+            media_type=str(item.get("mime_type") or "application/octet-stream"),
+            filename=str(item.get("filename") or storage_path.name),
+            content_disposition_type=disposition,
+            headers={"X-Content-Type-Options": "nosniff"},
+        )
+
+    @router.delete("/main-agents/{agent_id}/attachments/{attachment_id}")
+    def delete_main_agent_draft_attachment(agent_id: str, attachment_id: str):
+        with connect() as conn:
+            existing = attachments.get_attachment(conn, agent_id, attachment_id)
+            if not existing:
+                raise HTTPException(404, "附件不存在")
+            if existing.get("message_id"):
+                raise HTTPException(409, "该附件已随消息发送，不能删除。")
+            deleted = attachments.delete_attachment(conn, agent_id, attachment_id, only_draft=True)
+            conn.commit()
+        if not deleted:
+            raise HTTPException(404, "附件不存在或已删除")
+        return {"deleted": True, "id": attachment_id}
+
     @router.post("/main-agents/{agent_id}/messages", status_code=202)
     def send_main_agent_message(agent_id: str, payload: MessageCreate):
-        content = payload.content.strip()
-        if not content:
-            raise HTTPException(422, "请输入消息内容。")
+        content = (payload.content or "").strip()
+        attachment_ids = [str(item).strip() for item in (payload.attachment_ids or []) if str(item).strip()]
+        if not content and not attachment_ids:
+            raise HTTPException(400, "请输入消息内容或至少上传一个附件。")
         with turn_lock, connect() as conn:
             row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
             if not row:
@@ -5502,6 +6098,17 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             )
             message_id = str(uuid4())
             timestamp = now()
+            bound_attachments: list[dict] = []
+            if attachment_ids:
+                try:
+                    bound_attachments = attachments.bind_attachments_to_message(
+                        conn, agent_id, attachment_ids, message_id
+                    )
+                except ValueError as exc:
+                    raise HTTPException(400, str(exc)) from None
+            metadata: dict = {"reasoning_effort": reasoning_effort}
+            if bound_attachments:
+                metadata["attachments"] = [_public_attachment(item) for item in bound_attachments]
             queue_id = agent["queue_id"]
             if not busy:
                 queue_item = wb_scheduler.enqueue(
@@ -5526,8 +6133,9 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                 )
             conn.execute(
                 "INSERT INTO wb_main_agent_followup(id, agent_id, content, created, metadata) VALUES(?,?,?,?,?)",
-                (message_id, agent_id, content, timestamp, json.dumps({"reasoning_effort": reasoning_effort})),
+                (message_id, agent_id, content, timestamp, json.dumps(metadata, ensure_ascii=False)),
             )
+            conn.commit()
             return {
                 "message_id": message_id,
                 "queue_id": queue_id,
@@ -5548,6 +6156,8 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                     "status": row["status"],
                     "run_status": row["run_status"],
                 }
+            original_status = row["status"]
+            req_title = row["requirement_title"] or agent_id
             if row["run_status"] == "cancelling":
                 return {"cancelled": False, "status": row["status"], "run_status": "cancelling"}
             try:
@@ -5566,6 +6176,13 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                 "SELECT status, run_status FROM wb_main_agent WHERE id=?",
                 (agent_id,),
             ).fetchone()
+            if cancelled and original_status == "queued":
+                desktop_notify.notify_main_agent_finished(
+                    req_title,
+                    "cancelled",
+                    summary="主 Agent 执行已取消。",
+                    agent_id=agent_id,
+                )
             return {
                 "cancelled": cancelled,
                 "status": current["status"],
@@ -5576,5 +6193,94 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
     @router.post("/main-agents/{agent_id}/cancel")
     def cancel_main_agent(agent_id: str):
         return cancel_turns(agent_id)
+
+    @router.post("/main-agents/{agent_id}/deliverables/open")
+    def open_main_agent_deliverable(agent_id: str, payload: DeliverableOpenRequest):
+        with connect() as conn:
+            row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, "主 Agent 会话不存在")
+            worktree_path = row["worktree_path"]
+            repo_root = row["repo_root"]
+
+        path_raw = payload.path.strip()
+        if not path_raw:
+            raise HTTPException(422, "路径不能为空")
+
+        wt = Path(worktree_path) if worktree_path else None
+        rr = Path(repo_root) if repo_root else None
+
+        p = Path(path_raw)
+        if not p.is_absolute() and wt and wt.is_dir():
+            target = (wt / path_raw).resolve()
+        else:
+            try:
+                target = p.resolve()
+            except Exception:
+                raise HTTPException(404, "路径无效")
+
+        # Whitelist validation
+        allowed = False
+        if wt and wt.is_dir():
+            try:
+                target.relative_to(wt.resolve())
+                allowed = True
+            except ValueError:
+                pass
+        if not allowed and rr and rr.is_dir():
+            try:
+                target.relative_to(rr.resolve())
+                allowed = True
+            except ValueError:
+                pass
+
+        if not allowed:
+            # Check message metadata deliverables
+            with connect() as conn:
+                m_rows = conn.execute(
+                    "SELECT metadata FROM wb_main_agent_message WHERE agent_id=?",
+                    (agent_id,),
+                ).fetchall()
+                for m_row in m_rows:
+                    try:
+                        mdata = json.loads(m_row[0] or "{}")
+                        dls = mdata.get("deliverables")
+                        if isinstance(dls, list):
+                            for dl in dls:
+                                if isinstance(dl, dict) and dl.get("path"):
+                                    if Path(dl["path"]).resolve() == target:
+                                        allowed = True
+                                        break
+                    except Exception:
+                        pass
+                    if allowed:
+                        break
+
+        if not allowed:
+            raise HTTPException(403, "路径不在白名单内")
+
+        if not target.exists():
+            raise HTTPException(404, "目标路径不存在")
+
+        is_exec = _is_executable_path(target)
+        if payload.action == "open" and target.is_file() and is_exec and not payload.confirm_executable:
+            raise HTTPException(
+                409,
+                "该文件为可执行文件或脚本，存在安全风险，请确认后再打开，或在文件资源管理器中查看。",
+            )
+
+        try:
+            _open_local_path(target, payload.action)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1155:
+                raise HTTPException(422, "系统未配置该文件类型的默认打开方式，请右键选择“在文件资源管理器中打开”。")
+            raise HTTPException(500, f"打开文件失败: {exc}")
+
+        return {
+            "ok": True,
+            "action": payload.action,
+            "path": str(target),
+            "is_executable": is_exec,
+        }
 
     return cancel_turns
