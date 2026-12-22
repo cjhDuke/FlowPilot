@@ -48,7 +48,7 @@ export function createConflictAgent(React, glass, Choice, request) {
     }
   }
 
-  return function ConflictAgent({initialRequirementId = '', onConsumedRequirement, onOpenKanban} = {}) {
+  return function ConflictAgent({initialRequirementId = '', onConsumedRequirement, initialSessionId = '', onConsumedSession, onOpenKanban} = {}) {
     const [config, setConfig] = useState({clis: [], providers: []})
     const [sessions, setSessions] = useState([])
     const [pulls, setPulls] = useState([])
@@ -158,6 +158,25 @@ export function createConflictAgent(React, glass, Choice, request) {
       }).catch(problem => live && setError(problem.message))
       return () => { live = false }
     }, [initialRequirementId])
+
+    useEffect(() => {
+      if (!initialSessionId) return
+      let live = true
+      request(`/conflict-agents/sessions/${encodeURIComponent(initialSessionId)}`)
+        .then(value => {
+          if (!live) return
+          const session = packSession(value)
+          setSelectedId(session.id)
+          setDetail(session)
+          onConsumedSession?.()
+        })
+        .catch(problem => {
+          if (!live) return
+          setError(problem.message)
+          onConsumedSession?.()
+        })
+      return () => { live = false }
+    }, [initialSessionId])
 
     useEffect(() => {
       if (!detail?.id || !running(detail.status)) return

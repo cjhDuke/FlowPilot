@@ -47,7 +47,7 @@ const STATUS = {
   failed: {label: '失败', tone: 'error'},
 }
 
-function statusOf(agent) {
+export function statusOf(agent) {
   return STATUS[agent?.status] || {label: agent?.status || '未知', tone: 'idle'}
 }
 
@@ -176,6 +176,9 @@ const RUN_STATUS = {
   idle: {label: '未运行', tone: 'idle'},
   queued: {label: '排队中', tone: 'busy'},
   starting: {label: '启动中', tone: 'busy'},
+  dispatching: {label: '派发中', tone: 'busy'},
+  waiting_tasks: {label: '等待子任务', tone: 'busy'},
+  summarizing: {label: '汇总中', tone: 'busy'},
   running: {label: '运行中', tone: 'busy'},
   cancelling: {label: '取消中', tone: 'busy'},
   completed: {label: '已完成', tone: 'ready'},
@@ -184,7 +187,7 @@ const RUN_STATUS = {
   failed: {label: '失败', tone: 'error'},
 }
 
-function runStatusOf(agent) {
+export function runStatusOf(agent) {
   return RUN_STATUS[agent?.run_status] || {label: agent?.run_status || '未运行', tone: 'idle'}
 }
 
