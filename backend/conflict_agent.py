@@ -16,6 +16,7 @@ import github_pr
 import git_tree
 import key_store
 import kanban
+import main_agents
 from harness.cli_runner import run_cli_harness
 
 SCHEMA = """
@@ -894,11 +895,11 @@ def register(router: APIRouter, connect, database, wb_scheduler):
         with connect() as conn:
             cfg = _config(conn)
             cfg.pop("api_key_cipher", None)
-            # Use the same registry as the main Agent, including custom Harnesses.
+            preset_models = main_agents.cli_preset_models(conn)
             clis = []
             for agent in cli_agents.list_agents(conn):
                 cli_id = agent["id"]
-                models = list(agent["models"])
+                models = list(dict.fromkeys([*agent["models"], *preset_models.get(cli_id, [])]))
                 if cfg.get("cli_id") == cli_id and cfg.get("model") and cfg["model"] not in models:
                     models.append(cfg["model"])
                 clis.append({

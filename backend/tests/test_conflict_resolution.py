@@ -1145,27 +1145,48 @@ def test_conflict_run_rejects_changed_branch_and_local_edits(tmp_path):
     assert client.post(url, json={}).status_code == 409
 
 def test_conflict_models_follow_harness_catalog_and_preserve_saved_ids(tmp_path, monkeypatch):
+    monkeypatch.setattr(conflict_agent.cli_agents, "_LIVE_MODEL_CACHE", {})
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
     (tmp_path / "config.toml").write_text('model_catalog_json = "routes.json"', encoding="utf-8")
     catalog = tmp_path / "routes.json"
     catalog.write_text(json.dumps({"models": [{"slug": "local/one"}]}), encoding="utf-8")
     client = _client(tmp_path)
     root = "/api/workbench"
-    assert client.put(root + "/conflict-agents/config", json={"cli_id": "codex", "model": "saved"}).is_success
-    assert client.post(root + "/main-agent-rules/cli-presets", json={
-        "base_executor_id": "codex", "display_name": "Local preset", "model": "preset",
-    }).is_success
-
-    def codex_models():
-        response = client.get(root + "/conflict-agents/config")
+    config_url = root + "/conflict-agents/config"
+    assert client.put(config_url, json={"cli_id": "codex", "model": "saved"}).is_success
+    for cli_id, name, model in [
+        ("codex", "Local preset", "preset"),
+        ("codex", "Duplicate preset", "preset"),
+        ("claude", "Claude preset", "claude-only"),
+    ]:
+        response = client.post(root + "/main-agent-rules/cli-presets", json={
+            "base_executor_id": cli_id, "display_name": name, "model": model,
+        })
         assert response.is_success, response.text
-        return next(row["models"] for row in response.json()["clis"] if row["id"] == "codex")
 
-    assert codex_models() == ["local/one", "preset", "saved"]
+    def conflict_models():
+        response = client.get(config_url)
+        assert response.is_success, response.text
+        return {row["id"]: row["models"] for row in response.json()["clis"]}
+
+    def main_codex():
+        response = client.get(root + "/main-agent-rules")
+        assert response.is_success, response.text
+        return next(row for row in response.json()["candidates"]["cli"] if row["id"] == "codex")
+
+    models = conflict_models()
+    assert models["codex"] == ["local/one", "preset", "saved"]
+    assert models["claude"] == ["claude-only"]
+    assert main_codex()["recommended_models"] == ["local/one"]
+
     catalog.write_text(json.dumps({"models": [{"slug": "local/two"}]}), encoding="utf-8")
-    candidates = client.get(root + "/main-agent-rules").json()["candidates"]["cli"]
-    assert next(row for row in candidates if row["id"] == "codex")["models"] == ["local/two", "preset"]
-    assert codex_models() == ["local/two", "preset", "saved"]
+    assert main_codex()["models"] == ["local/two", "preset"]
+    assert conflict_models()["codex"] == ["local/two", "preset", "saved"]
+
+    catalog.write_text(json.dumps({"models": [{"slug": "local/two"}, {"slug": "preset"}]}), encoding="utf-8")
+    assert client.put(config_url, json={"model": "preset"}).is_success
+    assert conflict_models()["codex"] == ["local/two", "preset"]
 
 
 def _remote_batch_fixture(client, tmp_path, monkeypatch, numbers=(7,), head_repo="me/repo"):

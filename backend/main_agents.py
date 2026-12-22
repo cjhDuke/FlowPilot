@@ -1495,6 +1495,20 @@ def _build_cli_executor_item(agent: dict, rule: dict | None, *, executor_id: str
     return {"kind":"cli", "id":executor_id, "name":name, "description":str(agent.get("description") or ""), "version":str(agent.get("version") or ""), "base_executor_id":base_id, "base_name":str(agent.get("name") or base_id), "is_preset":is_preset, "display_name":display_name, "models":models, "recommended_models":recommended_models, "selected_model":selected_model, "effective_model":effective_model, "reasoning_effort":reasoning_effort, "reasoning_efforts":list(agent.get("reasoning_efforts") or []), "supports_reasoning_effort":bool(agent.get("supports_reasoning_effort")), "supports_third_party_api":bool(agent.get("supports_third_party_api", False)), "api_env_map":dict(agent.get("api_env_map") or {}), "api_mode":api_mode, "api_profile_id":api_profile_id, "api_profile_name":api_profile_name, "api_base_url":str((rule or {}).get("api_base_url") or "").strip(), "has_api_key":bool((rule or {}).get("api_key_cipher")), "api_key_hint":str((rule or {}).get("api_key_hint") or "").strip(), "available":bool(agent.get("installed")) and enabled and roster_enabled, "reason":"已在主 Agent 规则页停用" if not rule_fields["enabled"] else "已在团队配置中禁用" if not roster_enabled else "未安装该 CLI" if not agent.get("installed") else "", "responsibilities":roles, "worktree_access":True, "can_delegate":harness.cli_supports_mcp(base_id), "workspace_access":{"ready":True,"mode":"cli_native","tool_id":"project_workspace","label":"CLI 原生 Harness（已统一适配）","reason":""}, "route_permissions":["readonly"] if rule_fields["main_mode"] == "readonly" else ["readonly","code"], "execution_modes":execution_modes, "supports_full_access":base_id == CODEX_EXECUTOR_ID, "strengths":profile.get("strengths") or {}, "notes":str(profile.get("notes") or ""), "capabilities":["在绑定 Worktree 中读取项目文件","按 Harness 权限修改代码并运行命令","返回本次执行结果"] + (["通过结构化会话调用 FlowPilot 协作工具"] if base_id == CODEX_EXECUTOR_ID else []), "custom":bool(agent.get("custom")), "invocation":invocation, **rule_fields}
 
 
+def cli_preset_models(conn, *, rules: dict | None = None) -> dict[str, list[str]]:
+    """Group explicit preset models by their underlying CLI."""
+    rules = _rule_map(conn) if rules is None else rules
+    models: dict[str, list[str]] = {}
+    for (kind, _), rule in sorted(rules.items()):
+        if kind != "cli":
+            continue
+        base_id = str(rule.get("base_executor_id") or "").strip()
+        model = str(rule.get("model") or "").strip()
+        if base_id and model:
+            models.setdefault(base_id, []).append(model)
+    return models
+
+
 def _cli_executors(
     conn,
     rules: dict | None = None,
@@ -1504,6 +1518,7 @@ def _cli_executors(
     rules = _rule_map(conn) if rules is None else rules
     profile_map = {str(p.get("id") or ""): p for p in _profile_settings(conn) if p.get("id")}
     results, base_agents = [], {}
+    preset_models = cli_preset_models(conn, rules=rules)
     agents = (
         cli_agents.list_agents(conn, probe_versions=False, refresh_models=True)
         if refresh_models else cli_agents.list_agents(conn, probe_versions=False)
@@ -1513,7 +1528,15 @@ def _cli_executors(
         if base_id in {"offline", "aliyun"}:
             continue
         base_agents[base_id] = agent
-        results.append(_build_cli_executor_item(agent, rules.get(("cli", base_id)), executor_id=base_id, is_preset=False, profile_map=profile_map))
+        item = _build_cli_executor_item(
+            agent,
+            rules.get(("cli", base_id)),
+            executor_id=base_id,
+            is_preset=False,
+            profile_map=profile_map,
+        )
+        item["models"] = list(dict.fromkeys([*item["models"], *preset_models.get(base_id, [])]))
+        results.append(item)
     for (kind, exec_id), rule in rules.items():
         base_id = str(rule.get("base_executor_id") or "").strip()
         if kind == "cli" and base_id and base_id in base_agents:
