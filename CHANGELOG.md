@@ -2,6 +2,7 @@
 
 ## 未发布
 
+- **冲突处理 Agent 会话归档/删除、延迟工作树与上下文续聊（#89）**：新增冲突处理会话的归档/恢复（`POST /sessions/{id}/archive|restore`）与安全删除（`DELETE /sessions/{id}`），前端侧边栏区分活跃与已归档折叠区并在待验收队列中排除已归档会话；删除时校验运行态与远端仓库锁（持锁需二次确认 `force_release_lock=true` 释放），远端 PR 会话联动清理临时工作树与 `conflict/pr-*` 分支，需求会话保留原开发工作树。工作树升级为 C2 策略（批次后续条延迟创建、历史目录丢失执行前自动重建自愈、清理同步回收临时分支）。上下文升级为分层结构化 Prompt（超长 PR 描述截断、冲突块数与暂存快照注入、`context_summary` 滚动记忆、注入与事件去重）并打通 Codex/Claude `external_session_id` 续聊及失效自动回退。
 - **工作树共享测试环境**：创建或领取 Worktree 时自动把主仓库的 `.venv` 与 `node_modules` 以目录联接（Windows Junction，其他平台为符号链接）挂入新工作树，已存在的目录保持不动；清理或删除工作树时只移除联接，不删除主仓库依赖；检查运行器导出临时提交副本时同样复用共享环境。
 - **主 Agent 附件上传与多格式读取（#49）**：主 Agent 对话新增附件上传、解析与读取能力，支持图片（PNG/JPG/JPEG/WEBP/GIF/BMP）、PDF、新版 Office（`.docx` / `.pptx` / `.xlsx`）、CSV/TSV 及纯文本/代码文件（单文件 ≤ 20 MB、单条消息 ≤ 10 个；旧版 `.doc` / `.ppt` / `.xls` 提示另存为新版）。前端支持按钮多选、拖拽上传、剪贴板粘贴图片、草稿芯片预览与删除、仅附件发送、消息气泡图片缩略图及点击大图预览/原图下载；后端支持 Codex App Server `localImage` 多模态直传、其他 CLI 直传受控本地路径减少目录检索耗时，并提供 `read_attachment` 动态工具分页读取长文档。
 - **多 CLI 执行器预设、模型/思考强度路由与第三方 API 支持（#18）**：支持 Codex、Claude Code、Gemini CLI、Qwen Code 等多 CLI 执行器配置模型与思考强度，支持同 CLI 创建多个独立预设并按预设试跑；子任务路由支持首选执行器的路由级模型/思考强度覆盖；支持本机 CLI 最新模型自动发现及留空透传以兼容 Magpie 等本地代理网关；支持 CLI 配置第三方 API（官方登录、复用已有渠道或自定义 Base URL + 本地 DPAPI 加密 API Key），执行时安全注入子进程环境变量且不落盘明文或记录日志。
