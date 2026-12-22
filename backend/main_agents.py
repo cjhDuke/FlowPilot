@@ -112,6 +112,11 @@ CREATE TABLE IF NOT EXISTS wb_main_agent_settings(
     updated TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS wb_deepseek_setup(
+    id INTEGER PRIMARY KEY CHECK(id=1),
+    default_mode TEXT NOT NULL, as_main INTEGER NOT NULL,
+    as_child INTEGER NOT NULL, auto_route INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS wb_main_agent_route(
     task_type TEXT PRIMARY KEY,
     permission TEXT NOT NULL,
@@ -596,6 +601,7 @@ class TaskExecutorRef(BaseModel):
 
 class MessageCreate(BaseModel):
     content: str = Field(min_length=1, max_length=12000)
+    reasoning_effort: str | None = Field(default=None, max_length=40)
 
 
 class MainAgentPermissionsUpdate(BaseModel):
@@ -1193,7 +1199,7 @@ def _build_cli_executor_item(agent: dict, rule: dict | None, *, executor_id: str
     roles = (rule or {}).get("responsibilities") or default_roles
     roster_enabled = bool(profile.get("enabled", True))
     execution_modes = _main_execution_modes(base_id, rule_fields["main_mode"])
-    return {"kind":"cli", "id":executor_id, "name":name, "description":str(agent.get("description") or ""), "version":str(agent.get("version") or ""), "base_executor_id":base_id, "base_name":str(agent.get("name") or base_id), "is_preset":is_preset, "display_name":display_name, "models":models, "recommended_models":recommended_models, "selected_model":selected_model, "effective_model":effective_model, "reasoning_effort":reasoning_effort, "reasoning_efforts":list(agent.get("reasoning_efforts") or []), "supports_reasoning_effort":bool(agent.get("supports_reasoning_effort")), "supports_third_party_api":bool(agent.get("supports_third_party_api", False)), "api_env_map":dict(agent.get("api_env_map") or {}), "api_mode":api_mode, "api_profile_id":api_profile_id, "api_profile_name":api_profile_name, "api_base_url":str((rule or {}).get("api_base_url") or "").strip(), "has_api_key":bool((rule or {}).get("api_key_cipher")), "api_key_hint":str((rule or {}).get("api_key_hint") or "").strip(), "available":bool(agent.get("installed")) and enabled and roster_enabled, "reason":"已在主 Agent 规则页停用" if not rule_fields["enabled"] else "已在团队配置中禁用" if not roster_enabled else "未安装该 CLI" if not agent.get("installed") else "", "responsibilities":roles, "worktree_access":True, "can_delegate":harness.cli_supports_mcp(base_id), "workspace_access":{"ready":True,"mode":"cli_native","tool_id":"project_workspace","label":"CLI 原生 Harness（已统一适配）","reason":""}, "route_permissions":["readonly"] if rule_fields["main_mode"] == "readonly" else ["readonly","code"], "execution_modes":execution_modes, "supports_full_access":base_id == CODEX_EXECUTOR_ID, "strengths":profile.get("strengths") or {}, "notes":str(profile.get("notes") or ""), "capabilities":["在绑定 Worktree 中读取项目文件","按 Harness 权限修改代码并运行命令","返回本次执行结果"] + (["通过结构化会话调用 FlowPilot 协作工具"] if base_id == CODEX_EXECUTOR_ID else []), "custom":bool(agent.get("custom")), "invocation":invocation, **rule_fields}
+    return {"kind":"cli", "id":executor_id, "name":name, "description":str(agent.get("description") or ""), "version":str(agent.get("version") or ""), "base_executor_id":base_id, "base_name":str(agent.get("name") or base_id), "is_preset":is_preset, "display_name":display_name, "models":models, "recommended_models":recommended_models, "selected_model":selected_model, "effective_model":effective_model, "reasoning_effort":reasoning_effort, "reasoning_efforts":list(agent.get("reasoning_efforts") or []), "supports_reasoning_effort":bool(agent.get("supports_reasoning_effort")), "supports_third_party_api":bool(agent.get("supports_third_party_api", False)), "api_env_map":dict(agent.get("api_env_map") or {}), "api_mode":api_mode, "api_profile_id":api_profile_id, "api_profile_name":api_profile_name, "api_base_url":str((rule or {}).get("api_base_url") or "").strip(), "has_api_key":bool((rule or {}).get("api_key_cipher")), "api_key_hint":str((rule or {}).get("api_key_hint") or "").strip(), "available":bool(agent.get("installed")) and enabled and roster_enabled, "reason":"已在主 Agent 规则页停用" if not rule_fields["enabled"] else "已在团队配置中禁用" if not roster_enabled else "未安装该 CLI" if not agent.get("installed") else "", "responsibilities":roles, "worktree_access":True, "can_delegate":base_id == "flowpilot-deepseek" or harness.cli_supports_mcp(base_id), "workspace_access":{"ready":True,"mode":"cli_native","tool_id":"project_workspace","label":"CLI 原生 Harness（已统一适配）","reason":""}, "route_permissions":["readonly"] if rule_fields["main_mode"] == "readonly" else ["readonly","code"], "execution_modes":execution_modes, "supports_full_access":base_id == CODEX_EXECUTOR_ID, "strengths":profile.get("strengths") or {}, "notes":str(profile.get("notes") or ""), "capabilities":["在绑定 Worktree 中读取项目文件",("按权限编辑文件，禁止终端命令" if base_id == "flowpilot-deepseek" else "按 Harness 权限修改代码并运行命令"),"返回本次执行结果"] + (["通过结构化会话调用 FlowPilot 协作工具"] if base_id == CODEX_EXECUTOR_ID else []), "custom":bool(agent.get("custom")), "invocation":invocation, **rule_fields}
 
 
 def _cli_executors(
@@ -1214,7 +1220,21 @@ def _cli_executors(
         if base_id in {"offline", "aliyun"}:
             continue
         base_agents[base_id] = agent
-        results.append(_build_cli_executor_item(agent, rules.get(("cli", base_id)), executor_id=base_id, is_preset=False, profile_map=profile_map))
+        item = _build_cli_executor_item(
+            agent,
+            rules.get(("cli", base_id)),
+            executor_id=base_id,
+            is_preset=False,
+            profile_map=profile_map,
+        )
+        if base_id == "flowpilot-deepseek":
+            setup = conn.execute("SELECT * FROM wb_deepseek_setup WHERE id=1").fetchone()
+            if setup:
+                item.update(as_main=bool(setup["as_main"]), as_child=bool(setup["as_child"]),
+                            default_mode=setup["default_mode"])
+                if not setup["as_child"]:
+                    item["route_permissions"] = []
+        results.append(item)
     for (kind, exec_id), rule in rules.items():
         base_id = str(rule.get("base_executor_id") or "").strip()
         if kind == "cli" and base_id and base_id in base_agents:
@@ -1431,6 +1451,8 @@ def _route_executor_failures(
     failures = []
     if not item.get("available"):
         failures.append(item.get("reason") or "当前不可用")
+    if not item.get("as_child", True):
+        failures.append("未启用子 Agent 执行")
     permissions = item.get("route_permissions") or []
     permission = route.get("permission") or "readonly"
     if permission in ("readonly", "code") and permission not in permissions:
@@ -2886,7 +2908,7 @@ def _tool_calling_enabled(conn, agent: dict) -> bool:
         return _api_protocol(conn, agent.get("executor_id") or "") in ("openai", "anthropic")
     if agent.get("executor_kind") == "cli":
         executor_id = str(agent.get("executor_id") or "")
-        return executor_id == CODEX_EXECUTOR_ID or harness.cli_supports_mcp(executor_id)
+        return executor_id in (CODEX_EXECUTOR_ID, "flowpilot-deepseek") or harness.cli_supports_mcp(executor_id)
     return False
 
 
@@ -3580,6 +3602,11 @@ def _create_subtask(conn, agent: dict, turn_message_id: str, args: dict) -> dict
             "error": "这个子任务类型当前没有可用执行器，未派发。" + str(route.get("reason") or ""),
             "task_type": task_type,
         }
+    if agent.get("executor_id") == "flowpilot-deepseek":
+        if selected["id"] != "flowpilot-deepseek":
+            return {"ok": False, "error": "DeepSeek 会话只能派发给 DeepSeek 执行器。"}
+        if agent.get("execution_mode") == "readonly" and route.get("permission") != "readonly":
+            return {"ok": False, "error": "当前会话只允许派发只读任务。"}
     if str(route.get("permission") or "readonly") == "code" and not scope:
         return {
             "ok": False,
@@ -3760,6 +3787,8 @@ def _run_api_main_loop(connect, agent: dict, connection, api_key: str, dialogue:
         tools_enabled = _tool_calling_enabled(conn, agent)
     if tools_enabled and dialogue:
         system_content += "\n" + _research_dispatch(dialogue[-1]["content"])
+    if agent.get("executor_id") == "flowpilot-deepseek":
+        system_content += "\n不允许执行终端命令。只在绑定工作树内操作。回复先给结论，严格遵守本轮字数限制。"
     messages = [{"role": "system", "content": system_content}, *dialogue]
     extra_tools = _delegation_tools() if tools_enabled else None
     turn_state = {"task_ids": [], "count": 0, "observed": set()}
@@ -3813,6 +3842,7 @@ def _run_api_main_loop(connect, agent: dict, connection, api_key: str, dialogue:
         extra_tools=extra_tools,
         extra_tool_executor=_extra_executor if tools_enabled else None,
         before_finish_check=_before_finish,
+        allow_commands=agent.get("executor_id") != "flowpilot-deepseek",
         max_rounds=max(MAX_TOOL_ROUNDS, 32),
         max_tokens=4096,
     )
@@ -4231,6 +4261,8 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
         turn = next((item for item in messages if item["id"] == message_id), None)
         if not turn:
             return
+        if "reasoning_effort" in turn["metadata"]:
+            agent["reasoning_effort"] = turn["metadata"]["reasoning_effort"]
         if not agent.get("executor_kind") or not agent.get("executor_id"):
             with connect() as c2:
                 c2.execute(
@@ -4432,6 +4464,7 @@ def _validate_selection(
     payload: ExecutorChoice,
     *,
     requested_execution_mode: str = "",
+    turn_reasoning_effort: str | None = None,
 ) -> tuple[str, str, str, str, str, str]:
     if payload.kind == "api":
         raise HTTPException(
@@ -4442,6 +4475,8 @@ def _validate_selection(
     selected = _find_executor(catalog, payload.kind, payload.executor_id)
     if not selected:
         raise HTTPException(409, "该执行器尚未加入主 Agent 规则表，请先到“Agent 规则”手动添加。")
+    if not selected.get("as_main", True):
+        raise HTTPException(409, "未启用主 Agent 执行。")
     if not selected["available"]:
         raise HTTPException(409, selected.get("reason") or "所选主 Agent 执行器当前不可用。")
     if payload.override_defaults:
@@ -4450,11 +4485,19 @@ def _validate_selection(
     else:
         model = (payload.model or "").strip() or selected.get("selected_model") or ""
         reasoning_effort = (payload.reasoning_effort or "").strip() or selected.get("reasoning_effort") or ""
+    if turn_reasoning_effort is not None:
+        if not selected.get("supports_reasoning_effort") or turn_reasoning_effort not in (
+            selected.get("reasoning_efforts") or []
+        ):
+            raise HTTPException(422, "当前执行器不支持所选思考强度。")
+        reasoning_effort = turn_reasoning_effort
     base_executor_id = selected.get("base_executor_id") or _base_cli_id(payload.executor_id)
     execution_mode = selected.get("main_mode") or "code"
     available_modes = selected.get("execution_modes") or _main_execution_modes(
         base_executor_id, execution_mode,
     )
+    if not requested_execution_mode and payload.executor_id == "flowpilot-deepseek":
+        requested_execution_mode = selected.get("default_mode", "readonly")
     if requested_execution_mode and requested_execution_mode in available_modes:
         execution_mode = requested_execution_mode
     return payload.kind, selected["name"], model, reasoning_effort, execution_mode, base_executor_id
@@ -4751,7 +4794,9 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
     @router.get("/main-agents/executors")
     def list_main_agent_executors():
         with connect() as conn:
-            return executor_catalog(conn, added_only=True)
+            catalog = executor_catalog(conn, added_only=True)
+            catalog["cli"] = [item for item in catalog["cli"] if item.get("as_main", True)]
+            return catalog
 
     @router.get("/main-agents/task-routes")
     def list_main_agent_task_routes():
@@ -5409,7 +5454,14 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
                 raise HTTPException(409, "主 Agent 会话已归档，请先恢复后再切换执行器。")
             if agent["status"] in ("queued", "running"):
                 raise HTTPException(409, "主 Agent 正在执行，完成后再切换执行器。")
-            kind, name, model, reasoning_effort, execution_mode, base_executor_id = _validate_selection(conn, payload)
+            same_executor = agent["executor_kind"] == payload.kind and agent["executor_id"] == payload.executor_id
+            current_mode = agent["execution_mode"]
+            kind, name, model, reasoning_effort, execution_mode, base_executor_id = _validate_selection(
+                conn,
+                payload,
+                requested_execution_mode=(current_mode if same_executor or (agent["executor_id"] and current_mode == "readonly")
+                                          else ""),
+            )
             selection_changed = any((
                 agent["executor_kind"] != kind,
                 agent["executor_id"] != payload.executor_id,
@@ -5472,11 +5524,11 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
                     executor_id=agent["executor_id"],
                     model=agent["model"],
                     reasoning_effort=agent.get("reasoning_effort") or "",
+                    override_defaults=True,
                 ),
                 requested_execution_mode=str(agent.get("execution_mode") or ""),
+                turn_reasoning_effort=payload.reasoning_effort,
             )
-            agent["reasoning_effort"] = reasoning_effort
-            agent["execution_mode"] = execution_mode
             harness_type = (
                 agent.get("harness_type")
                 or _harness_type_for(agent["executor_kind"], agent["executor_id"], _resolve_cli_base_id(conn, agent["executor_id"]) if agent["executor_kind"] == "cli" else "")
@@ -5493,7 +5545,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
                     agent_id,
                     "user",
                     payload.content.strip(),
-                    "{}",
+                    json.dumps({"reasoning_effort": reasoning_effort}),
                     timestamp,
                 ),
             )

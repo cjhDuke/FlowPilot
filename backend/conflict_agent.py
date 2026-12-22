@@ -13,6 +13,7 @@ from pydantic import BaseModel
 
 import cli_agents
 import github_pr
+import main_agents
 import git_tree
 import key_store
 import kanban
@@ -245,6 +246,14 @@ def _build_env_overrides(conn, cli_id, cfg):
             secret = key_store.unprotect_secret(bytes(cipher), KEY_PURPOSE)
         except Exception:
             secret = ""
+    if cli_id == "flowpilot-deepseek" and cfg.get("provider_mode") != "third_party":
+        try:
+            env = main_agents._resolve_cli_api_env(conn, cli_id)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        if not env.get("FP_DS_KEY") or not env.get("FP_DS_URL"):
+            raise HTTPException(422, "请在模型与密钥中完成百炼 DeepSeek 快速接入。")
+        return env
     if not base and not secret:
         try:
             row = conn.execute("SELECT * FROM wb_main_agent_rule WHERE kind='cli' AND executor_id=?", (cli_id,)).fetchone()

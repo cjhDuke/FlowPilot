@@ -237,7 +237,10 @@ def _completion_request(connection, api_key, messages, max_tokens, options):
         body = {"model": connection.model, "messages": messages, token_field: max_tokens, "stream": False, **req_options}
         hostname = urlsplit(connection.base_url).hostname or ""
         path = urlsplit(connection.base_url).path
-        if hostname == "api.deepseek.com":
+        if (hostname.endswith(".maas.aliyuncs.com") and connection.model == "deepseek-v4.1-flash"
+                and connection.reasoning_effort in ("low", "high", "max")):
+            body.update(enable_thinking=True, reasoning_effort=connection.reasoning_effort)
+        elif hostname == "api.deepseek.com":
             body["thinking"] = {"type": "disabled"}
         elif (hostname.endswith("aliyuncs.com") or hostname.endswith("qianwenaiapi.com") or "/compatible-mode" in path) and "enable_thinking" not in req_options:
             body["enable_thinking"] = False

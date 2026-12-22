@@ -354,7 +354,10 @@ export function createConflictAgent(React, glass, Choice, request) {
       const next = config.clis.find(item => item.id === value)
       setCli(value)
       setManual(false)
-      if (!next?.models?.includes(model)) setModel('')
+      if (value === 'flowpilot-deepseek') {
+        setProvider('official')
+        setModel('deepseek-v4.1-flash')
+      } else if (!next?.models?.includes(model)) setModel('')
       if (!next?.reasoning_efforts?.includes(effort)) setEffort('')
     }
     const models = [...new Set([...(currentCli?.models || []), model].filter(Boolean))]
@@ -404,7 +407,8 @@ export function createConflictAgent(React, glass, Choice, request) {
       h('div', {className: 'ca-config'},
         h('div', {className: 'ca-config-grid'},
           field('本地 CLI', options(config.clis), cli, changeCli),
-          field('供应商', options(config.providers), provider, setProvider),
+          field('供应商', options(config.providers.map(item => cli === 'flowpilot-deepseek' && item.id === 'official'
+            ? {...item, name:'百炼 · 使用已绑定密钥'} : item)), provider, setProvider),
           modelField,
           field('思考强度', [
             {value: '', label: '默认'},
