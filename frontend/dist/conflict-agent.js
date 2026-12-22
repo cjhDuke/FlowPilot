@@ -1,3 +1,5 @@
+import {createConflictTestTriage} from './conflict-test-triage.js'
+
 export function conflictStatusLabel(status) {
   return {
     draft: '待执行',
@@ -23,8 +25,10 @@ export function createConflictAgent(React, glass, Choice, request) {
   const h = React.createElement
   const {useEffect, useState} = React
   const {Button} = glass
+  const ConflictTestTriage = createConflictTestTriage(React, Button)
   const packSession = res => ({
     ...(res?.session || res || {}),
+    triage: res?.triage ?? res?.session?.triage ?? null,
     messages: res?.messages || res?.session?.messages || [],
     events: res?.events || res?.session?.events || [],
   })
@@ -77,6 +81,7 @@ export function createConflictAgent(React, glass, Choice, request) {
     const [instruction, setInstruction] = useState('')
     const [busy, setBusy] = useState(false)
     const [merging, setMerging] = useState(false)
+    const [followupBusy, setFollowupBusy] = useState(false)
     const [eventsExpanded, setEventsExpanded] = useState(false)
     const [elapsed, setElapsed] = useState(0)
     const currentCli = config.clis?.find(item => item.id === cli) || config.clis?.[0]
@@ -92,6 +97,22 @@ export function createConflictAgent(React, glass, Choice, request) {
       ))
       setDetail(value)
       setSelectedId(value.id)
+    }
+    const createFollowup = async fingerprint => {
+      const id = detail.id
+      setFollowupBusy(true)
+      setError('')
+      try {
+        await request(`/conflict-agents/sessions/${encodeURIComponent(id)}/failures/${encodeURIComponent(fingerprint)}/followup`, {
+          method: 'POST',
+        })
+        const fresh = packSession(await request(`/conflict-agents/sessions/${encodeURIComponent(id)}`))
+        setDetail(current => current?.id === id ? fresh : current)
+      } catch (err) {
+        setError(err.message)
+      } finally {
+        setFollowupBusy(false)
+      }
     }
     const refreshPulls = async () => {
       setPullBusy(true)
@@ -379,7 +400,7 @@ export function createConflictAgent(React, glass, Choice, request) {
     const visibleEvents = eventsExpanded ? events : events.slice(-15)
     const latest = events.at(-1)
     const canAccept = detail && !running(detail.status)
-      && ['awaiting_acceptance', 'completed'].includes(detail.status)
+      && (detail.status === 'awaiting_acceptance' || (!detail.triage && detail.status === 'completed'))
       && detail.pr_state !== 'merged' && detail.status !== 'merged_cleaned'
     const canComplete = detail && !running(detail.status) && !detail.worktree_deleted
       && (detail.source_kind !== 'github_pr'
@@ -423,7 +444,7 @@ export function createConflictAgent(React, glass, Choice, request) {
             h('button', {type: 'button', onClick: () => setClearKey(true)}, '清空 API Key')),
         h('div', {className: 'ca-config-foot'},
           h('div', {className: 'ca-checks'}, [
-            ['解决后自动测试', autoTest, setAutoTest],
+            ['自动选测改动文件', autoTest, setAutoTest],
             ['测试通过后 commit 并 push 更新 PR', autoPush, setAutoPush],
             ['人工验收合并后自动清理冲突工作树', autoCleanup, setAutoCleanup],
           ].map(([label, value, set]) => h('label', {key: label},
@@ -569,6 +590,9 @@ export function createConflictAgent(React, glass, Choice, request) {
             h(Button, {
               type: 'button', variant: 'filled', onClick: cancel,
             }, '停止执行')),
+          h(ConflictTestTriage, {
+            report: detail.triage, disabled: followupBusy || running(detail.status), onFollowup: createFollowup,
+          }),
           events.length > 0 && h('section', {className: 'ca-events'},
             h('div', {className: 'ca-events-head'},
               h('strong', null, '执行过程'),
