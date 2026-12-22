@@ -579,6 +579,40 @@ export function createMainAgents(React, glass, Choice) {
         h('span', null, route.delegate_status || '当前会话仍由页面选中的主 Agent 执行器处理。')))
   }
 
+  function DeliverablesCard({items, onOpen, onContextMenu, onReveal}) {
+    if (!Array.isArray(items) || !items.length) return null
+    return h('div', {className: 'ma-deliverables'},
+      h('div', {className: 'ma-deliverables-head'},
+        h('strong', null, `交付产物（${items.length}）`),
+        h('span', null, '点击直接打开 · 右键在文件资源管理器中打开')),
+      h('div', {className: 'ma-deliverables-list'},
+        ...items.map((item, idx) => {
+          const statusKind = item.status === 'created' ? '新增' : item.status === 'modified' ? '修改' : '产物'
+          const isDir = item.kind === 'dir' || item.kind === 'directory' || item.is_directory
+          return h('div', {key: item.path || idx, className: 'ma-deliverable-row'},
+            h('button', {
+              type: 'button',
+              className: 'ma-deliverable-item',
+              title: item.path,
+              onClick: () => onOpen(item),
+              onContextMenu: e => onContextMenu(e, item),
+            },
+              h('span', {className: 'ma-deliverable-icon', 'aria-hidden': true}, isDir ? '📁' : '📄'),
+              h('div', {className: 'ma-deliverable-info'},
+                h('strong', null, item.name || leafName(item.path)),
+                h('code', null, item.display_path || item.path)),
+              h('div', {className: 'ma-deliverable-tags'},
+                item.is_executable && h('span', {className: 'ma-deliverable-exec-tag'}, '可执行'),
+                h('span', {className: 'ma-deliverable-tag'}, statusKind))),
+            h('button', {
+              type: 'button',
+              className: 'ma-deliverable-reveal',
+              title: '在文件资源管理器中打开',
+              onClick: e => { e.stopPropagation(); onReveal(item) },
+            }, '资源管理器'))
+        })))
+  }
+
   const actions = {
     read_file: '读取文件', list_files: '浏览目录', search_code: '搜索代码', run_command: '运行命令',
     write_file: '写入文件', apply_patch: '修改文件', delegate_task: '派发子任务',
@@ -830,6 +864,58 @@ export function createMainAgents(React, glass, Choice) {
     const [acceptPreview, setAcceptPreview] = useState(null)
     const [acceptForm, setAcceptForm] = useState({pr_title:'',pr_body:'',pr_head:'',pr_base:'main'})
     const [showArchived, setShowArchived] = useState(false)
+    const [deliverableMenu, setDeliverableMenu] = useState(null)
+
+    async function openDeliverable(item, action = 'open') {
+      if (!selectedId || !item?.path) return
+      if (action === 'open' && item.is_executable) {
+        const confirmed = window.confirm(
+          `安全提示：“${item.name || leafName(item.path)}”属于可执行文件或脚本。\n\n路径：${item.path}\n\n直接打开可能会执行该程序。确认要直接打开吗？\n（取消后可右键选择“在文件资源管理器中打开”）`
+        )
+        if (!confirmed) return
+      }
+      setDeliverableMenu(null)
+      try {
+        const res = await request(`/main-agents/${encodeURIComponent(selectedId)}/deliverables/open`, {
+          method: 'POST',
+          body: JSON.stringify({
+            path: item.path,
+            action,
+            confirm_executable: Boolean(action === 'open' && item.is_executable),
+          }),
+        })
+        const name = item.name || leafName(item.path)
+        if (action === 'reveal') {
+          setNotice(`已在文件资源管理器中打开：${name}`)
+        } else {
+          setNotice(`已打开：${name}`)
+        }
+      } catch (problem) {
+        setError(problem.message || String(problem))
+      }
+    }
+
+    function openDeliverableMenu(event, item) {
+      event.preventDefault()
+      event.stopPropagation()
+      const x = Math.min(event.clientX, window.innerWidth - 220)
+      const y = Math.min(event.clientY, window.innerHeight - 150)
+      setDeliverableMenu({x, y, item})
+    }
+
+    useEffect(() => {
+      if (!deliverableMenu) return
+      const closeMenu = () => setDeliverableMenu(null)
+      const onKeyDown = e => { if (e.key === 'Escape') setDeliverableMenu(null) }
+      window.addEventListener('click', closeMenu)
+      window.addEventListener('scroll', closeMenu, true)
+      window.addEventListener('keydown', onKeyDown)
+      return () => {
+        window.removeEventListener('click', closeMenu)
+        window.removeEventListener('scroll', closeMenu, true)
+        window.removeEventListener('keydown', onKeyDown)
+      }
+    }, [deliverableMenu])
     const [agentAction, setAgentAction] = useState('')
     const [localView, setLocalView] = useState(initialView)
     const requestedView = controlledView || localView
@@ -1345,6 +1431,19 @@ export function createMainAgents(React, glass, Choice) {
     const selected = (detail?.id === selectedId && detail) || agents.find(agent => agent.id === selectedId)
     const busy = ['queued', 'running'].includes(selected?.status)
     const archived = Boolean(selected?.archived)
+    useEffect(() => {
+      if (detail?.id === selectedId && !busy && (
+        notice === '消息已发给主 Agent，正在后台执行。'
+        || notice === '已请求取消，正在等待执行器停止。'
+      )) {
+        setNotice('')
+      }
+    }, [detail?.id, selectedId, busy, notice])
+    useEffect(() => {
+      if (!notice || notice === '消息已发给主 Agent，正在后台执行。' || notice === '已请求取消，正在等待执行器停止。') return
+      const timer = setTimeout(() => setNotice(''), 4500)
+      return () => clearTimeout(timer)
+    }, [notice])
     const requirementState = requirementStateOf(selected)
     const waitingForPr = Boolean(selected?.local_accepted_at)
       && !['ready', 'done'].includes(selected?.requirement_status)
@@ -1654,8 +1753,17 @@ export function createMainAgents(React, glass, Choice) {
                         (prNumber || prTitle) && h('div', {className:'ma-accepted-pr'}, prNumber && h('strong', null, `PR #${prNumber}`), prTitle && (prUrl ? h('a', {href:prUrl, target:'_blank', rel:'noreferrer'}, prTitle) : h('span', null, prTitle))))
                     }
                     if (['cancelled', 'run_error'].includes(event)) {
-                      return h(ToolEventMessage, {key: message.id, message})
+                      const deliverables = message.metadata?.deliverables || []
+                      return h(React.Fragment, {key: message.id},
+                        h(ToolEventMessage, {message}),
+                        deliverables.length > 0 && h(DeliverablesCard, {
+                          items: deliverables,
+                          onOpen: item => openDeliverable(item, 'open'),
+                          onContextMenu: openDeliverableMenu,
+                          onReveal: item => openDeliverable(item, 'reveal'),
+                        }))
                     }
+                    const deliverables = message.metadata?.deliverables || []
                     return h('article', {
                       key: message.id,
                       className: `ma-message ma-message-${message.role}`,
@@ -1667,7 +1775,14 @@ export function createMainAgents(React, glass, Choice) {
                               : message.role === 'tool' ? '工具' : '系统'),
                         h('span', null, formatTime(message.created))),
                       message.role === 'assistant'
-                        ? h(AgentReply, {text: message.content})
+                        ? h(React.Fragment, null,
+                            h(AgentReply, {text: message.content}),
+                            deliverables.length > 0 && h(DeliverablesCard, {
+                              items: deliverables,
+                              onOpen: item => openDeliverable(item, 'open'),
+                              onContextMenu: openDeliverableMenu,
+                              onReveal: item => openDeliverable(item, 'reveal'),
+                            }))
                         : h('div', {className: 'ma-message-body'}, message.content),
                       Array.isArray(message.metadata?.attachments) && message.metadata.attachments.length > 0 && h('div', {className: 'ma-msg-atts'},
                         message.metadata.attachments.map(att => {
@@ -1910,6 +2025,31 @@ export function createMainAgents(React, glass, Choice) {
         h('form', {id:'ma-accept-form', className:'ma-accept-form', onSubmit:submitAcceptance},
           h('label', null, 'PR 标题', h(Input, {value:acceptForm.pr_title, onValueChange: value => setAcceptForm({...acceptForm, pr_title:value})})),
           h('label', null, 'PR 正文', h('textarea', {rows:16, value:acceptForm.pr_body, onChange:e => setAcceptForm({...acceptForm, pr_body:e.target.value})})),
-          h('p', {className:'ma-accept-source'}, `源分支 ${acceptForm.pr_head || selected.branch} → ${acceptForm.pr_base || 'main'}；请先 Commit 所有改动，再创建或更新 PR。`))))
+          h('p', {className:'ma-accept-source'}, `源分支 ${acceptForm.pr_head || selected.branch} → ${acceptForm.pr_base || 'main'}；请先 Commit 所有改动，再创建或更新 PR。`))),
+      deliverableMenu && h('div', {
+        className: 'ma-context-menu',
+        role: 'menu',
+        style: {left: deliverableMenu.x + 'px', top: deliverableMenu.y + 'px'},
+      },
+        h('button', {
+          type: 'button',
+          role: 'menuitem',
+          onClick: () => openDeliverable(deliverableMenu.item, 'open'),
+        }, deliverableMenu.item.is_executable ? '直接打开（需安全确认）' : '直接打开'),
+        h('button', {
+          type: 'button',
+          role: 'menuitem',
+          onClick: () => openDeliverable(deliverableMenu.item, 'reveal'),
+        }, '在文件资源管理器中打开'),
+        h('button', {
+          type: 'button',
+          role: 'menuitem',
+          onClick: () => {
+            const path = deliverableMenu.item.path
+            navigator.clipboard?.writeText(path)
+            setNotice('已复制路径：' + path)
+            setDeliverableMenu(null)
+          },
+        }, '复制完整路径')))
   }
 }
