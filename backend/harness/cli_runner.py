@@ -166,6 +166,7 @@ def run_cli_harness(
     on_process: Callable[[Any], None] | None = None,
     extra_args: list[str] | None = None,
     env_overrides: dict[str, str] | None = None,
+    resume_session_id: str = "",
 ) -> HarnessResult:
     events: list[dict[str, Any]] = []
     tool_calls: list[dict[str, Any]] = []
@@ -246,6 +247,7 @@ def run_cli_harness(
             on_process=on_process,
             extra_args=extra_args,
             env_overrides=env_overrides,
+            resume_session_id=resume_session_id,
         )
     except Exception as e:
         after_snap = snapshot_worktree_status(worktree_path)
@@ -343,6 +345,17 @@ def run_cli_harness(
     }
     if raw_stderr and (not structured or not ok):
         metadata["stderr_tail"] = _tail(raw_stderr, max_lines=20, max_chars=1200)
+    external_session_id = str(res.get("external_session_id") or "")
+    if not external_session_id and executor_id == "claude":
+        for line in str(raw_stdout or "").splitlines():
+            try:
+                item = __import__("json").loads(line)
+                if item.get("session_id"):
+                    external_session_id = str(item["session_id"])
+            except Exception:
+                pass
+    if external_session_id:
+        metadata["external_session_id"] = external_session_id
 
     return HarnessResult(
         ok=ok,
