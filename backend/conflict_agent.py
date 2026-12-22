@@ -315,7 +315,7 @@ PR 完整功能描述：\n{session.get('pr_body','')}
 1. FlowPilot 已准备目标分支 {report['base']} 的合并，请解决这些冲突并保留两边有效功能：\n{conflict_files}
 2. 如果有上次阻断的用例，请修复本次新增或与冲突相关的问题。不要修改既有无关失败。\n{failed}
 3. {"使用文件工具编辑冲突文件，FlowPilot 将自动暂存本轮修改的文件，不要执行命令。" if session.get("cli_id") == "flowpilot-deepseek" else "用 git add -- <已解决的冲突文件> 逐一暂存解决结果。重试时只明确暂存修复本次阻断用例所需的文件。禁止使用 git add -A、git add . 或暂存无关文件。确认 git diff --name-only --diff-filter=U 没有输出。"}
-4. 保留未提交的解决结果，禁止执行 git commit、push、reset 或另起合并。FlowPilot 会对暂存区运行项目相关测试、对照基线，并在验证通过后按配置交付。
+4. 仅负责解决冲突并暂存，禁止自行运行任何测试（包括 npm test、全量 pytest）或浏览器探针。禁止执行 git commit、push、reset 或另起合并。由 FlowPilot 统一对暂存区运行项目相关测试、对照基线，并按配置交付。
 5. 汇总冲突文件、解决思路和已修复的问题。"""
 
 

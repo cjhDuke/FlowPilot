@@ -1474,6 +1474,7 @@ def test_external_fork_uses_maintainer_delivery_pr_and_closes_original(tmp_path,
     updated = detail["session"]
     assert updated["status"] == "awaiting_acceptance" and updated["repo_lock_held"]
     assert _sha != updated["pr_head_sha"]
+    assert detail["triage"]["summary"] == "无关联自动化测试，需人工确认"
     assert updated["pr_head_sha"] == conflict_agent.git_tree._head(Path(updated["worktree_path"]))["sha"]
     assert updated["delivery_pr_number"] == 99
     assert updated["delivery_head"] == updated["branch"]

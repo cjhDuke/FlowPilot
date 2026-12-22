@@ -12,6 +12,8 @@ import re
 from pathlib import Path
 from datetime import datetime, timezone
 
+from process_tree import managed_process
+
 try:
     import codex_adapter
 except ImportError:
@@ -1587,13 +1589,12 @@ def execute_cli_agent(
         except Exception:
             pass
 
-    proc = None
     try:
         proc_env = None
         if env_overrides:
             proc_env = os.environ.copy()
             proc_env.update({str(k): str(v) for k, v in env_overrides.items() if str(k).strip()})
-        proc = subprocess.Popen(
+        with managed_process(
             [binary_path] + rendered_args,
             stdin=subprocess.PIPE if input_mode == "stdin" else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
@@ -1601,46 +1602,36 @@ def execute_cli_agent(
             cwd=cwd,
             creationflags=creationflags,
             env=proc_env,
-        )
-
-        if on_process:
-            try:
-                on_process(proc)
-            except Exception:
-                pass
-
-        if input_mode == "stdin" and proc.stdin:
-            try:
-                proc.stdin.write(stdin_bytes)
-                proc.stdin.flush()
-            except Exception:
-                pass
-            finally:
+        ) as proc:
+            if on_process:
                 try:
-                    proc.stdin.close()
+                    on_process(proc)
                 except Exception:
                     pass
 
-        t_out = threading.Thread(target=reader_thread, args=(proc.stdout, "stdout"), daemon=True)
-        t_err = threading.Thread(target=reader_thread, args=(proc.stderr, "stderr"), daemon=True)
-        t_out.start()
-        t_err.start()
+            if input_mode == "stdin" and proc.stdin:
+                try:
+                    proc.stdin.write(stdin_bytes)
+                    proc.stdin.flush()
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        proc.stdin.close()
+                    except Exception:
+                        pass
 
-        try:
-            proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            # Kill process tree on Windows/Unix
+            t_out = threading.Thread(target=reader_thread, args=(proc.stdout, "stdout"), daemon=True)
+            t_err = threading.Thread(target=reader_thread, args=(proc.stderr, "stderr"), daemon=True)
+            t_out.start()
+            t_err.start()
             try:
-                if os.name == "nt":
-                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, creationflags=creationflags)
-                else:
-                    proc.kill()
-            except Exception:
-                pass
-            try:
-                proc.kill()
-            except Exception:
-                pass
+                proc.wait(timeout=timeout)
+                timed_out = False
+            except subprocess.TimeoutExpired:
+                timed_out = True
+
+        if timed_out:
             t_out.join(timeout=1)
             t_err.join(timeout=1)
             emit_codex_stderr_once("".join(stderr_lines))
