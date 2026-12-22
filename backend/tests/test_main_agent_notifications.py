@@ -478,3 +478,33 @@ def test_main_agent_final_state_notifications(tmp_path, monkeypatch):
         assert row is not None
         meta = json.loads(row["metadata"])
         assert any(item["name"] == "deliverable_note.md" for item in meta.get("deliverables", []))
+
+
+def test_open_local_path_windows(tmp_path, monkeypatch):
+    sample_file = tmp_path / "dir with space" / "demo_result.md"
+    sample_file.parent.mkdir(parents=True, exist_ok=True)
+    sample_file.write_text("hello", encoding="utf-8")
+
+    started = []
+    popens = []
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(os, "startfile", lambda p: started.append(p), raising=False)
+    monkeypatch.setattr(
+        subprocess,
+        "Popen",
+        lambda cmd, **kwargs: popens.append((cmd, kwargs)),
+    )
+
+    main_agents._open_local_path(sample_file, "open")
+    assert started == [os.path.normpath(str(sample_file))]
+
+    main_agents._open_local_path(sample_file, "reveal")
+    assert len(popens) == 1
+    assert popens[0][0] == ["explorer.exe", "/select,", os.path.normpath(str(sample_file))]
+    assert popens[0][1].get("stdin") == subprocess.DEVNULL
+
+    main_agents._open_local_path(sample_file.parent, "reveal")
+    assert len(popens) == 2
+    assert popens[1][0] == ["explorer.exe", os.path.normpath(str(sample_file.parent))]
+    assert popens[1][1].get("stdin") == subprocess.DEVNULL

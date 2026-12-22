@@ -1189,6 +1189,19 @@ export function createMainAgents(React, glass, Choice) {
     const selected = (detail?.id === selectedId && detail) || agents.find(agent => agent.id === selectedId)
     const busy = ['queued', 'running'].includes(selected?.status)
     const archived = Boolean(selected?.archived)
+    useEffect(() => {
+      if (detail?.id === selectedId && !busy && (
+        notice === '消息已发给主 Agent，正在后台执行。'
+        || notice === '已请求取消，正在等待执行器停止。'
+      )) {
+        setNotice('')
+      }
+    }, [detail?.id, selectedId, busy, notice])
+    useEffect(() => {
+      if (!notice || notice === '消息已发给主 Agent，正在后台执行。' || notice === '已请求取消，正在等待执行器停止。') return
+      const timer = setTimeout(() => setNotice(''), 4500)
+      return () => clearTimeout(timer)
+    }, [notice])
     const requirementState = requirementStateOf(selected)
     const waitingForPr = Boolean(selected?.local_accepted_at)
       && !['ready', 'done'].includes(selected?.requirement_status)

@@ -8,6 +8,7 @@ import os
 import platform
 import re
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -435,22 +436,23 @@ class DeliverableOpenRequest(BaseModel):
 
 def _open_local_path(target: Path, action: str) -> None:
     CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    norm_path = os.path.normpath(str(target))
     if sys.platform == "win32":
         if action == "open":
-            os.startfile(str(target))
+            os.startfile(norm_path)
         elif action == "reveal":
             if target.is_dir():
-                subprocess.Popen(["explorer.exe", str(target)], stdin=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW)
+                subprocess.Popen(["explorer.exe", norm_path], stdin=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW)
             else:
-                subprocess.Popen(["explorer.exe", f"/select,{target}"], stdin=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW)
+                subprocess.Popen(["explorer.exe", "/select,", norm_path], stdin=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW)
         else:
-            os.startfile(str(target))
+            os.startfile(norm_path)
     else:
         # non-windows fallback
         opener = "xdg-open" if sys.platform.startswith("linux") else "open"
-        cmd = [opener, str(target)]
+        cmd = [opener, norm_path]
         if action == "reveal" and target.is_dir():
-            cmd = [opener, str(target)]
+            cmd = [opener, norm_path]
         subprocess.Popen(cmd, stdin=subprocess.DEVNULL)
 
 CODEX_EXECUTOR_ID = "codex"
@@ -5993,6 +5995,8 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
         try:
             _open_local_path(target, payload.action)
         except OSError as exc:
+            if getattr(exc, "winerror", None) == 1155:
+                raise HTTPException(422, "系统未配置该文件类型的默认打开方式，请右键选择“在文件资源管理器中打开”。")
             raise HTTPException(500, f"打开文件失败: {exc}")
 
         return {
