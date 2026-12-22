@@ -16,9 +16,11 @@ from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+import attachments
 import cli_agents
 import codex_main_agent
 import desktop_notify
@@ -566,6 +568,25 @@ def _delegation_tools() -> list[dict]:
                 },
             },
         },
+        {
+            "type": "function",
+            "function": {
+                "name": "read_attachment",
+                "description": (
+                    "分页读取当前会话中已上传附件的解析文本内容。适合 PDF、DOCX、PPTX、XLSX、CSV、TXT "
+                    "等大文档；如果附件摘要显示内容被截断，请使用 offset 和 limit 继续读取。"
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "attachment_id": {"type": "string", "description": "附件 ID"},
+                        "offset": {"type": "integer", "description": "起始字符偏移量，默认 0"},
+                        "limit": {"type": "integer", "description": "本次读取的最大字符数，默认 8000"},
+                    },
+                    "required": ["attachment_id"],
+                },
+            },
+        },
     ]
 
 DEFAULT_DELEGATION_RULES = """1. 只读任务使用只读模式；需要修改文件的任务使用可写模式，并在任务说明中限定允许修改的文件。
@@ -871,7 +892,8 @@ class TaskExecutorRef(BaseModel):
 
 
 class MessageCreate(BaseModel):
-    content: str = Field(min_length=1, max_length=12000)
+    content: str = Field(default="", max_length=12000)
+    attachment_ids: list[str] = Field(default_factory=list)
 
 
 class MainAgentPermissionsUpdate(BaseModel):
@@ -966,6 +988,7 @@ def now() -> str:
 
 def init_tables(conn) -> None:
     conn.executescript(SCHEMA)
+    attachments.init_attachment_schema(conn)
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(wb_main_agent)").fetchall()}
     if "execution_mode" not in columns:
         conn.execute(
@@ -3495,13 +3518,83 @@ def _codex_last_route_signature(messages: list[dict]) -> str:
     return ""
 
 
-def _recent_dialogue(messages: list[dict], *, max_tokens: int = 12000) -> list[dict]:
+def _public_attachment(att: dict) -> dict:
+    item = dict(att)
+    item.pop("internal_path", None)
+    item.pop("internal_extracted_path", None)
+    return item
+
+
+def _attachment_prompt_items(message: dict, conn=None) -> list[dict]:
+    meta = message.get("metadata") or {}
+    raw_items = meta.get("attachments") if isinstance(meta, dict) else None
+    result: list[dict] = []
+    if conn is not None and message.get("agent_id") and message.get("id"):
+        rows = attachments.list_attachments_for_message(conn, str(message["agent_id"]), str(message["id"]))
+        if rows:
+            return rows
+    if isinstance(raw_items, list):
+        for entry in raw_items:
+            if isinstance(entry, dict):
+                result.append(entry)
+    return result
+
+
+def _message_content_with_attachments(
+    item: dict,
+    *,
+    conn=None,
+    max_per_file: int = 2000,
+    total_budget: int = 6000,
+) -> str:
+    content = str(item.get("content") or "").strip()
+    meta_attachments = _attachment_prompt_items(item, conn=conn)
+    if not meta_attachments:
+        return content
+    formatted = attachments.format_attachments_for_prompt(
+        meta_attachments,
+        max_per_file=max_per_file,
+        total_budget=total_budget,
+    )
+    hints = []
+    for att in meta_attachments:
+        att_id = str(att.get("id") or "").strip()
+        kind = str(att.get("kind") or "")
+        summary = att.get("summary") or {}
+        internal_path = str(att.get("internal_path") or "").strip()
+        extracted_path = str(att.get("internal_extracted_path") or "").strip()
+        if kind == "image":
+            dims = ""
+            if summary.get("width") and summary.get("height"):
+                dims = f" {summary['width']}x{summary['height']}"
+            if internal_path:
+                hints.append(
+                    f"- 图片附件 `{att.get('filename')}` (id={att_id}{dims})：本地文件路径 `{internal_path}`。"
+                    "若当前执行器未自动附带多模态图片，请直接用 Read/查看工具读取该绝对路径，无需搜索目录。"
+                )
+            else:
+                hints.append(f"- 图片附件 `{att.get('filename')}` (id={att_id}{dims})：支持多模态直传时已随本轮消息提供视觉内容。")
+        elif att_id:
+            extra_path = f"（完整解析文本路径：`{extracted_path}`）" if extracted_path else ""
+            hints.append(
+                f"- 文档附件 `{att.get('filename')}` (id={att_id}){extra_path}："
+                f"如需更多全文内容，请调用 read_attachment(attachment_id=\"{att_id}\", offset=..., limit=...) 或直接读取解析文本路径。"
+            )
+    extra = formatted
+    if hints:
+        extra = (extra + "\n" + "\n".join(hints)).strip()
+    if content:
+        return f"{content}\n\n{extra}" if extra else content
+    return extra
+
+
+def _recent_dialogue(messages: list[dict], *, max_tokens: int = 12000, conn=None) -> list[dict]:
     selected = []
     used = 0
     for item in reversed(messages):
         if item.get("role") not in ("user", "assistant"):
             continue
-        content = str(item.get("content") or "").strip()
+        content = _message_content_with_attachments(item, conn=conn)
         if not content:
             continue
         tokens = providers.estimate_tokens(content)
@@ -3514,7 +3607,7 @@ def _recent_dialogue(messages: list[dict], *, max_tokens: int = 12000) -> list[d
 
 
 def _cli_prompt(agent: dict, conn, messages: list[dict]) -> str:
-    recent = _recent_dialogue(messages, max_tokens=16000)
+    recent = _recent_dialogue(messages, max_tokens=16000, conn=conn)
     transcript = "\n\n".join(
         f"{'用户' if item['role'] == 'user' else '主 Agent'}：\n{item['content']}"
         for item in recent
@@ -3927,6 +4020,31 @@ def _execute_tool(connect, agent: dict, message_id: str, name: str, raw_args: st
         return {"ok": False, "error": "工具参数不是合法 JSON。"}
     if not isinstance(args, dict):
         return {"ok": False, "error": "工具参数必须是 JSON 对象。"}
+    if name == "read_attachment":
+        attachment_id = str(args.get("attachment_id") or "").strip()
+        if not attachment_id:
+            return {"ok": False, "error": "缺少 attachment_id 参数。"}
+        try:
+            offset = max(0, int(args.get("offset") or 0))
+        except (TypeError, ValueError):
+            offset = 0
+        try:
+            limit = max(1, min(32000, int(args.get("limit") or 8000)))
+        except (TypeError, ValueError):
+            limit = 8000
+        with connect() as conn:
+            record = attachments.get_attachment(conn, agent["id"], attachment_id)
+        if not record:
+            return {"ok": False, "error": "未找到该附件或无权访问。"}
+        result = attachments.read_attachment_text(record, offset=offset, limit=limit)
+        return {
+            "ok": True,
+            "attachment_id": attachment_id,
+            "filename": record.get("filename", ""),
+            "kind": record.get("kind", ""),
+            "parse_status": record.get("parse_status", ""),
+            **result,
+        }
     if name == "delegate_task":
         research = str(args.get("task_type") or "").strip() == "code_research"
         if research:
@@ -4107,12 +4225,12 @@ def _run_api_main_loop(connect, agent: dict, connection, api_key: str, dialogue:
     }
 
 
-def _codex_initial_input(messages: list[dict], message_id: str, external_session_id: str) -> str:
+def _codex_initial_input(messages: list[dict], message_id: str, external_session_id: str, *, conn=None) -> str:
     current = next(
         (item for item in messages if item.get("id") == message_id),
         None,
     )
-    content = str((current or {}).get("content") or "").strip()
+    content = _message_content_with_attachments(current or {}, conn=conn)
     if external_session_id:
         return content
     prior = [
@@ -4123,7 +4241,7 @@ def _codex_initial_input(messages: list[dict], message_id: str, external_session
         return content
     transcript = "\n\n".join(
         f"{'用户' if item['role'] == 'user' else '主 Agent'}：\n{item['content']}"
-        for item in _recent_dialogue(prior, max_tokens=16000)
+        for item in _recent_dialogue(prior, max_tokens=16000, conn=conn)
     )
     return (
         "## FlowPilot 历史对话\n"
@@ -4144,7 +4262,8 @@ def _run_codex_cli_main_loop(
     on_process=None,
 ) -> tuple[str, dict]:
     external_session_id = str(agent.get("external_session_id") or "")
-    next_input = _codex_initial_input(messages, message_id, external_session_id)
+    with connect() as conn:
+        next_input = _codex_initial_input(messages, message_id, external_session_id, conn=conn)
     dispatch = _research_dispatch(next((m["content"] for m in messages if m.get("id") == message_id), ""))
     delivered_route_signature = (
         _codex_last_route_signature(messages)
@@ -4333,6 +4452,14 @@ def _run_codex_cli_main_loop(
             turn_state,
         )
 
+    current_image_paths: list[str] = []
+    with connect() as conn:
+        for att in attachments.list_attachments_for_message(conn, agent["id"], message_id):
+            if att.get("kind") == "image" and att.get("parse_status") == "parsed":
+                img_path = str(att.get("internal_path") or "").strip()
+                if img_path and Path(img_path).is_file():
+                    current_image_paths.append(img_path)
+
     while rounds < MAX_TOOL_ROUNDS:
         rounds += 1
         with connect() as conn:
@@ -4365,6 +4492,7 @@ def _run_codex_cli_main_loop(
             external_session_id=external_session_id,
             model=agent.get("model") or "",
             reasoning_effort=agent.get("reasoning_effort") or "",
+            image_paths=current_image_paths if rounds == 1 else None,
             env_overrides=env_overrides,
             timeout=timeout,
             on_event=on_event,
@@ -5766,8 +5894,126 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
                 conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone(),
             )
 
+    @router.post("/main-agents/{agent_id}/attachments", status_code=201)
+    async def upload_main_agent_attachments(
+        agent_id: str,
+        file: UploadFile | None = File(default=None),
+        files: list[UploadFile] | None = File(default=None),
+    ):
+        uploads: list[UploadFile] = []
+        if file is not None:
+            uploads.append(file)
+        if files:
+            uploads.extend(files)
+        if not uploads:
+            raise HTTPException(400, "请选择要上传的附件。")
+        if len(uploads) > attachments.MAX_ATTACHMENTS_PER_MESSAGE:
+            raise HTTPException(400, f"单次最多上传 {attachments.MAX_ATTACHMENTS_PER_MESSAGE} 个附件。")
+
+        with connect() as conn:
+            row = conn.execute("SELECT id FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, "主 Agent 会话不存在")
+
+        saved_items: list[dict] = []
+        for upload in uploads:
+            raw_name = str(upload.filename or "").strip()
+            if not raw_name:
+                raise HTTPException(400, "附件文件名不能为空。")
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = await upload.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > attachments.MAX_FILE_SIZE_BYTES:
+                    raise HTTPException(
+                        413,
+                        f"附件「{raw_name}」超过单文件大小上限（{attachments.MAX_FILE_SIZE_BYTES // (1024 * 1024)} MB）。",
+                    )
+                chunks.append(chunk)
+            content_bytes = b"".join(chunks)
+            if total == 0:
+                raise HTTPException(400, f"附件「{raw_name}」内容为空。")
+            try:
+                with connect() as conn:
+                    item = attachments.save_and_parse_attachment(
+                        conn,
+                        agent_id=agent_id,
+                        filename=raw_name,
+                        content_bytes=content_bytes,
+                        content_type=upload.content_type,
+                    )
+                    conn.commit()
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from None
+            saved_items.append(_public_attachment(item))
+        return {
+            "attachments": saved_items,
+            "attachment": saved_items[0] if saved_items else None,
+        }
+
+    @router.get("/main-agents/{agent_id}/attachments")
+    def get_main_agent_draft_attachments(agent_id: str):
+        with connect() as conn:
+            row = conn.execute("SELECT id FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, "主 Agent 会话不存在")
+            items = [_public_attachment(item) for item in attachments.list_draft_attachments(conn, agent_id)]
+        return {"attachments": items}
+
+    @router.get("/main-agents/{agent_id}/attachments/{attachment_id}")
+    def get_main_agent_attachment_detail(agent_id: str, attachment_id: str):
+        with connect() as conn:
+            item = attachments.get_attachment(conn, agent_id, attachment_id)
+        if not item:
+            raise HTTPException(404, "附件不存在")
+        preview = attachments.read_attachment_text(item, offset=0, limit=attachments.MAX_INLINE_TEXT_CHARS)
+        public = _public_attachment(item)
+        public["preview_text"] = preview.get("text", "")
+        return {"attachment": public}
+
+    @router.get("/main-agents/{agent_id}/attachments/{attachment_id}/content")
+    def get_main_agent_attachment_content(agent_id: str, attachment_id: str):
+        with connect() as conn:
+            item = attachments.get_attachment(conn, agent_id, attachment_id)
+        if not item:
+            raise HTTPException(404, "附件不存在")
+        storage_path = Path(str(item.get("internal_path") or "")).resolve()
+        base_dir = attachments._get_base_dir().resolve()
+        if not storage_path.is_file() or not storage_path.is_relative_to(base_dir):
+            raise HTTPException(404, "附件文件不存在")
+        is_image = item.get("kind") == "image"
+        disposition = "inline" if is_image else "attachment"
+        return FileResponse(
+            path=str(storage_path),
+            media_type=str(item.get("mime_type") or "application/octet-stream"),
+            filename=str(item.get("filename") or storage_path.name),
+            content_disposition_type=disposition,
+            headers={"X-Content-Type-Options": "nosniff"},
+        )
+
+    @router.delete("/main-agents/{agent_id}/attachments/{attachment_id}")
+    def delete_main_agent_draft_attachment(agent_id: str, attachment_id: str):
+        with connect() as conn:
+            existing = attachments.get_attachment(conn, agent_id, attachment_id)
+            if not existing:
+                raise HTTPException(404, "附件不存在")
+            if existing.get("message_id"):
+                raise HTTPException(409, "该附件已随消息发送，不能删除。")
+            deleted = attachments.delete_attachment(conn, agent_id, attachment_id, only_draft=True)
+            conn.commit()
+        if not deleted:
+            raise HTTPException(404, "附件不存在或已删除")
+        return {"deleted": True, "id": attachment_id}
+
     @router.post("/main-agents/{agent_id}/messages", status_code=202)
     def send_main_agent_message(agent_id: str, payload: MessageCreate):
+        cleaned_content = (payload.content or "").strip()
+        attachment_ids = [str(item).strip() for item in (payload.attachment_ids or []) if str(item).strip()]
+        if not cleaned_content and not attachment_ids:
+            raise HTTPException(400, "请输入消息内容或至少上传一个附件。")
         with connect() as conn:
             row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
             if not row:
@@ -5801,6 +6047,17 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
             )
             message_id = str(uuid4())
             timestamp = now()
+            bound_attachments: list[dict] = []
+            if attachment_ids:
+                try:
+                    bound_attachments = attachments.bind_attachments_to_message(
+                        conn, agent_id, attachment_ids, message_id
+                    )
+                except ValueError as exc:
+                    raise HTTPException(400, str(exc)) from None
+            metadata: dict = {}
+            if bound_attachments:
+                metadata["attachments"] = [_public_attachment(item) for item in bound_attachments]
             conn.execute(
                 """
                 INSERT INTO wb_main_agent_message(id, agent_id, role, content, metadata, created)
@@ -5810,8 +6067,8 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
                     message_id,
                     agent_id,
                     "user",
-                    payload.content.strip(),
-                    "{}",
+                    cleaned_content,
+                    json.dumps(metadata, ensure_ascii=False),
                     timestamp,
                 ),
             )
