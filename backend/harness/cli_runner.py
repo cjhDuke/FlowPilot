@@ -53,6 +53,12 @@ def run_cli_harness(
             except Exception:
                 pass
 
+    if executor_id == "flowpilot-deepseek" and conn is not None:
+        env_overrides = {**(env_overrides or {}),
+                         "FP_DS_DB": conn.execute("PRAGMA database_list").fetchone()[2],
+                         "FP_DS_AGENT": agent_id, "FP_DS_TASK": task_id, "FP_DS_TURN": turn_message_id,
+                         "FP_DS_ACTOR": actor}
+
     before_snap = snapshot_worktree_status(worktree_path)
 
     output_lines: list[str] = []

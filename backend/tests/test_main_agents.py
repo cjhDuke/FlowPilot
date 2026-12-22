@@ -60,6 +60,35 @@ def service(tmp_path):
     return client, database
 
 
+def test_deepseek_setup(tmp_path, monkeypatch):
+    client, database = service(tmp_path)
+    profile = dict(id="custom-ds", name="百炼", protocol="openai", custom=True,
+                   base_url="https://demo.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+                   model="deepseek-v4.1-flash", models=["deepseek-v4.1-flash"])
+    body = dict(settings=dict(activeId=profile["id"], profiles=[profile]), setup={"effort": "max"})
+    url = "/api/settings/deepseek"
+    auth = {"Authorization": "Bearer demo-only"}
+    monkeypatch.setattr(key_store, "_protect", lambda data, entropy: data[::-1])
+    monkeypatch.setattr(key_store, "_unprotect", lambda data, entropy: data[::-1])
+    monkeypatch.setattr(providers, "complete", lambda *args: {"choices": [{"message": {"content": ""}}]})
+    assert client.put(url, json=body, headers=auth).status_code == 502
+    assert client.get("/api/settings/keys").json() == {}
+    monkeypatch.setattr(providers, "complete", lambda *args: {"choices": [{"message": {"content": "OK"}}]})
+    assert client.put(url, json=body, headers=auth).status_code == 204
+    assert client.get(url).json()["setup"]["effort"] == "max"
+    with client.app.state.connect() as conn:
+        import conflict_agent
+        env = conflict_agent._build_env_overrides(conn, "flowpilot-deepseek", {"provider_mode": "official"})
+        assert env["FP_DS_KEY"] == "demo-only" and env["FP_DS_URL"] == profile["base_url"]
+        assert conn.execute("SELECT count(*) FROM wb_main_agent_route WHERE preferred_id='flowpilot-deepseek'").fetchone()[0]
+        choice = main_agents.ExecutorChoice(kind="cli", executor_id="flowpilot-deepseek")
+        assert main_agents._validate_selection(conn, choice)[3:5] == ("max", "readonly")
+    token = client.get("/api/settings/keys").json()["custom-ds"]["token"]
+    body["setup"].update(as_main=False)
+    assert client.put(url, json=body, headers={"Authorization": "Bearer " + token}).status_code == 204
+    assert client.get(f"{WORKBENCH}/main-agents/executors").json()["cli"] == []
+
+
 def insert_claimed_requirement(client, root, worktree, branch, title="接通主 Agent"):
     with client.app.state.connect() as conn:
         requirement_id = str(uuid4())
@@ -1260,6 +1289,69 @@ def test_main_agent_can_switch_current_session_to_full_access(tmp_path, monkeypa
     )
     assert rejected.status_code == 409
     assert "规则限制为只读" in rejected.json()["detail"]
+
+
+@pytest.mark.parametrize("executor_id", ["codex", "child-cli"])
+def test_main_chat_reasoning_effort_applies_to_one_turn(tmp_path, monkeypatch, executor_id):
+    agents = codex_cli_agents()
+    executor = next(item for item in agents if item["id"] == executor_id)
+    executor.update(supports_reasoning_effort=True, reasoning_efforts=["low", "high"])
+    monkeypatch.setattr(cli_agents, "list_agents", lambda *args, **kwargs: agents)
+    client, _ = service(tmp_path)
+    root, worktree, branch = repo_with_worktree(tmp_path)
+    requirement_id = insert_claimed_requirement(client, root, worktree, branch)
+    agent = client.post(f"{WORKBENCH}/main-agents/from-requirement/{requirement_id}").json()
+    session = f"{WORKBENCH}/main-agents/{agent['id']}"
+    for item in agents:
+        rule = client.put(
+            f"{WORKBENCH}/main-agent-rules/cli/{item['id']}",
+            json={"enabled": True, "main_mode": "code", "reasoning_effort": "low"},
+        )
+        assert rule.status_code == 200, rule.text
+    choice = {"kind": "cli", "executor_id": executor_id}
+    selected = client.put(f"{session}/executor", json=choice)
+    assert selected.json()["reasoning_effort"] == "low"
+    changed = client.put(f"{session}/permissions", json={"execution_mode": "readonly"})
+    assert changed.json()["execution_mode"] == "readonly"
+    other_executor = next(item["id"] for item in agents if item["id"] != executor_id)
+    switched = client.put(f"{session}/executor", json={**choice, "executor_id": other_executor})
+    assert switched.json()["execution_mode"] == "readonly"
+    reselected = client.put(f"{session}/executor", json=choice)
+    assert reselected.json()["execution_mode"] == "readonly"
+
+    calls = []
+
+    def codex_turn(**kwargs):
+        calls.append((kwargs["mode"], kwargs["reasoning_effort"], kwargs["external_session_id"]))
+        return {
+            "harness_type": "codex_app_server",
+            "external_session_id": "effort-session",
+            "external_turn_id": "",
+            "reply": "完成",
+        }
+
+    def cli_turn(**kwargs):
+        calls.append((kwargs["mode"], kwargs["reasoning_effort"], ""))
+        return SimpleNamespace(ok=True, text="完成", error="", exit_code=0, commands=[], file_changes=[])
+
+    monkeypatch.setattr(codex_main_agent, "run_turn", codex_turn)
+    monkeypatch.setattr(main_agents.harness, "run_cli_harness", cli_turn)
+    rejected = client.post(f"{session}/messages", json={"content": "非法强度", "reasoning_effort": "max"})
+    assert rejected.status_code == 422
+    assert client.get(session).json()["messages"] == []
+
+    sent = client.post(f"{session}/messages", json={"content": "本轮用高强度。", "reasoning_effort": "high"})
+    assert sent.status_code == 202, sent.text
+    wait_for_main_agent(client, agent["id"])
+    sent = client.post(f"{session}/messages", json={"content": "本轮沿用默认。"})
+    assert sent.status_code == 202, sent.text
+    detail = wait_for_main_agent(client, agent["id"], replies=2)
+    assert calls == [
+        ("readonly", "high", ""),
+        ("readonly", "low", "effort-session" if executor_id == "codex" else ""),
+    ]
+    assert detail["reasoning_effort"] == "low"
+    assert detail["execution_mode"] == "readonly"
 
 
 def test_cleanup_finished_workspace_only(tmp_path):

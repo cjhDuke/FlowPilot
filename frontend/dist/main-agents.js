@@ -213,17 +213,13 @@ function harnessLabel(agent) {
 function modeLabel(agent) {
   return {
     readonly: '只读',
-    code: '可在 Worktree 读写',
+    code: 'Worktree 读写',
     full: '完全访问',
   }[agent?.execution_mode] || '可在 Worktree 读写'
 }
 
-function permissionModes(agent) {
-  if (Array.isArray(agent?.execution_modes) && agent.execution_modes.length) {
-    return agent.execution_modes
-  }
-  return agent?.execution_mode === 'full' ? ['readonly', 'code', 'full'] : ['readonly', 'code']
-}
+const EFFORT_NAMES = {minimal: '极低', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最高'}
+const effortName = value => EFFORT_NAMES[value] || value
 
 // 同一次 run_command 先记录退出码，再记录工具结果。按轮次和子任务配对，保留两条原始日志。
 export function failedEvents(events) {
@@ -855,6 +851,7 @@ export function createMainAgents(React, glass, Choice) {
     const [dragActive, setDragActive] = useState(false)
     const [previewImage, setPreviewImage] = useState(null)
     const fileInputRef = useRef(null)
+    const [drafts, setDrafts] = useState({})
     const [cancelling, setCancelling] = useState(false)
     const [selectionBusy, setSelectionBusy] = useState('')
     const [permissionBusy, setPermissionBusy] = useState(false)
@@ -1258,9 +1255,9 @@ export function createMainAgents(React, glass, Choice) {
 
     async function changePermission(executionMode) {
       const current = selected?.execution_mode || 'code'
-      if (!selectedId || permissionBusy || !executionMode || executionMode === current) return
+      if (!selectedId || chatSettingsDisabled || !permissionModes.includes(executionMode) || executionMode === current) return
       if (executionMode === 'full' && !window.confirm(
-        '完全访问将允许主 Agent 读取和修改当前 Worktree 以外的文件。确定只为当前会话开启吗？',
+        '完全访问将允许主 Agent 读取和修改当前 Worktree 以外的文件。确定为当前会话开启，直到手动切换权限吗？',
       )) return
       setPermissionBusy(true)
       setError('')
@@ -1283,11 +1280,12 @@ export function createMainAgents(React, glass, Choice) {
 
     async function sendMessage(event) {
       event.preventDefault()
+      if (needsExecutor) return
       const content = draft.trim()
       const currentAtts = draftAttachmentsMap[selectedId] || []
       const uploading = currentAtts.some(item => item._uploading)
       const readyIds = currentAtts.filter(item => !item._uploading && item.id).map(item => item.id)
-      if ((!content && readyIds.length === 0) || uploading || !selectedId || sending || selected?.archived || selected?.workspace_released) return
+      if (needsExecutor || permissionBusy || selectionBusy || (!content && readyIds.length === 0) || uploading || !selectedId || sending || selected?.archived || selected?.workspace_released) return
       if (!selectedId || !selected?.executor_kind || archived || selected.workspace_released || cancelling
           || selected.run_status === 'cancelling') return
       const submitted = beginDraftSend(selectedId, readyIds.length > 0)
@@ -1301,10 +1299,11 @@ export function createMainAgents(React, glass, Choice) {
           method: 'POST',
           body: JSON.stringify({
             content,
-            attachment_ids: readyIds,
+            attachment_ids: readyIds, reasoning_effort: turnEffort || undefined,
           }),
         })
         accepted = true
+        setDrafts(items => ({...items, [selectedId]: {}}))
         setDraftAttachmentsMap(prev => ({...prev, [selectedId]: (prev[selectedId] || []).filter(item => !readyIds.includes(item.id))}))
         if (selectedRef.current === selectedId) {
           setNotice(result.followup ? '补充消息已排队，将按顺序接续。' : '消息已进入执行队列。')
@@ -1474,6 +1473,19 @@ export function createMainAgents(React, glass, Choice) {
       const timer = setTimeout(() => setNotice(''), 4500)
       return () => clearTimeout(timer)
     }, [notice])
+    const currentExecutor = executors[selected?.executor_kind]?.find(item => item.id === selected.executor_id)
+    const needsExecutor = !currentExecutor || currentExecutor.available === false
+    const permissionModes = selected?.execution_modes || currentExecutor?.execution_modes || []
+    const openSetup = () => {
+      if (!executors.cli.length && onOpenAgentRules) onOpenAgentRules(selected.id)
+      else changeView('setup')
+    }
+    const effortLevels = currentExecutor?.supports_reasoning_effort ? currentExecutor.reasoning_efforts || [] : []
+    const draftEffort = drafts[selectedId]
+    const turnEffort = draftEffort?.executorId === selected?.executor_id && effortLevels.includes(draftEffort?.effort)
+      ? draftEffort.effort : ''
+    const chatSettingsDisabled = busy || archived || sending || permissionBusy || Boolean(selectionBusy)
+      || selected?.workspace_released || !selected?.executor_kind
     const requirementState = requirementStateOf(selected)
     const waitingForPr = Boolean(selected?.local_accepted_at)
       && !['ready', 'done'].includes(selected?.requirement_status)
@@ -1705,19 +1717,7 @@ export function createMainAgents(React, glass, Choice) {
                   h('strong', null, harnessLabel(selected))),
                 h('div', {className: 'ma-runtime-cell'},
                   h('span', null, '会话权限'),
-                  selected.executor_kind && permissionModes(selected).length > 1
-                    ? h(Choice, {
-                        className: `ma-permission-choice mode-${selected.execution_mode || 'code'}`,
-                        items: permissionModes(selected).map(mode => ({
-                          value: mode,
-                          label: modeLabel({execution_mode: mode}),
-                        })),
-                        value: selected.execution_mode || 'code',
-                        disabled: permissionBusy || busy || archived,
-                        'aria-label': '当前会话权限',
-                        onValueChange: changePermission,
-                      })
-                    : h('strong', null, selected.executor_kind ? modeLabel(selected) : '待选择执行器')),
+                  h('strong', null, selected.executor_kind ? modeLabel(selected) : '待选择执行器')),
                 h('div', {className: 'ma-runtime-cell'},
                   h('span', null, '本次运行'),
                   h('strong', {className: `ma-run-state ${runStatusOf(selected).tone}`},
@@ -1980,6 +1980,42 @@ export function createMainAgents(React, glass, Choice) {
                           : '输入任务、问题或验收要求，支持拖拽或粘贴附件…',
                     'aria-label': '给主 Agent 发送消息',
                   }),
+                  selected.executor_kind && h('div', {className: 'ma-composer-settings'},
+                    h('div', null,
+                      h('span', null, '本轮思考强度'),
+                      needsExecutor || !effortLevels.length ? h(Button, {
+                        type:'button', size:'sm', variant:'outline', disabled:archived || busy,
+                        onClick:openSetup, title:'配置支持思考强度的 CLI 执行器',
+                      }, needsExecutor ? '配置执行器 ↗' : '当前不支持 · 更换 ↗') : h(Choice, {
+                        items: [
+                          {value: '', label: selected.reasoning_effort
+                            ? `会话默认（${effortName(selected.reasoning_effort)}）` : 'CLI 默认'},
+                          ...effortLevels.map(value => ({value, label: effortName(value)})),
+                        ],
+                        value: turnEffort,
+                        disabled: chatSettingsDisabled,
+                        'aria-label': '本轮思考强度',
+                        onValueChange: effort => setDrafts(items => ({
+                          ...items, [selectedId]: {...items[selectedId], effort, executorId: selected.executor_id},
+                        })),
+                      })),
+                    h('div', null,
+                      h('span', null, '会话权限'),
+                      !needsExecutor && permissionModes.length > 1 ? h(Choice, {
+                        className: `ma-permission-choice mode-${selected.execution_mode || 'code'}`,
+                        items: permissionModes.map(mode => ({value: mode, label: modeLabel({execution_mode: mode})})),
+                        value: selected.execution_mode || 'code',
+                        disabled: chatSettingsDisabled,
+                        'aria-label': '当前会话权限',
+                        onValueChange: changePermission,
+                      }) : h(Button, {
+                        type:'button', size:'sm', variant:'outline', disabled:archived || busy,
+                        title:'在 Agent 规则中查看允许的权限', onClick:()=>onOpenAgentRules ? onOpenAgentRules(selected.id) : openSetup(),
+                      }, modeLabel(selected) + ' ↗')),
+                    needsExecutor && !archived && h('small', {role:'status'},
+                      !executors.cli.length ? '尚未添加 CLI，配置后可发送消息。' : '当前执行器不可用，请重新选择。'),
+                    selected.execution_mode === 'full' && h('span', {className: 'ma-permission-warning', role: 'status'},
+                      '完全访问可读写 Worktree 外的文件')),
                   h('div', {className: 'ma-composer-foot'},
                     h('div', {className: 'ma-composer-left'},
                       h('button', {
@@ -2016,7 +2052,7 @@ export function createMainAgents(React, glass, Choice) {
                         type: 'submit',
                         variant: 'filled',
                         className: 'ma-send-cobalt',
-                        disabled: cancelling || selected.run_status === 'cancelling' || archived || selected.workspace_released || !selected.executor_kind || (!draft.trim() && !draftAttachments.some(a => !a._uploading)) || draftAttachments.some(a => a._uploading) || sending,
+                        disabled: needsExecutor || permissionBusy || Boolean(selectionBusy) || cancelling || selected.run_status === 'cancelling' || archived || selected.workspace_released || !selected.executor_kind || (!draft.trim() && !draftAttachments.some(a => !a._uploading)) || draftAttachments.some(a => a._uploading) || sending,
                         }, sending ? '发送中…' : draftAttachments.some(a => a._uploading) ? '附件上传中…' : busy ? '发送补充消息' : '发送给主 Agent'))))))),
       previewImage && h(Modal, {
         open: true,

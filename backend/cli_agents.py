@@ -2,6 +2,7 @@
 import json
 import os
 import shutil
+import sys
 import sqlite3
 import subprocess
 import threading
@@ -22,7 +23,22 @@ except ImportError:
     aliyun_adapter = None
 
 
+_DEEPSEEK_ARGS = ["-I", "-B", "-X", "utf8", str(Path(__file__).with_name("deepseek_cli.py").resolve()),
+                  "--model", "{model}", "--effort", "{reasoning_effort}"]
+
 BUILTIN_AGENTS = [
+    {
+        "id": "flowpilot-deepseek", "name": "DeepSeek CLI · 百炼",
+        "category": "cli", "binary": sys.executable, "input_mode": "stdin",
+        "exec_args": [*_DEEPSEEK_ARGS, "--mode", "code"],
+        "readonly_args": [*_DEEPSEEK_ARGS, "--mode", "readonly"],
+        "supports_third_party_api": True,
+        "api_env_map": {"api_key": "FP_DS_KEY", "base_url": "FP_DS_URL"},
+        "default_model": "deepseek-v4.1-flash", "reasoning_efforts": ["low", "high", "max"],
+        "default_strengths": {"coding": 4, "research": 5, "review": 4},
+        "default_roles": ["research", "coding", "review"],
+        "description": "使用已保存的百炼 DeepSeek 渠道，仅访问绑定工作树，不运行终端命令。",
+    },
     {
         "id": "codex",
         "supports_third_party_api": True, "api_env_map": {"api_key": "OPENAI_API_KEY", "base_url": "OPENAI_BASE_URL"},
@@ -660,7 +676,7 @@ def discover_cli_models(
 def build_cli_env_overrides(agent_id: str, *, api_key: str = "", base_url: str = "", protocol: str = "") -> dict[str, str]:
     agent = next((b for b in BUILTIN_AGENTS if b["id"] == agent_id), {})
     env_map = agent.get("api_env_map") or {"api_key": "OPENAI_API_KEY", "base_url": "OPENAI_BASE_URL"}
-    if protocol.lower() == "openai" and agent_id not in ("codex", "gemini", "claude"):
+    if protocol.lower() == "openai" and agent_id not in ("codex", "gemini", "claude", "flowpilot-deepseek"):
         env_map = {"api_key": "ANTHROPIC_API_KEY", "base_url": "ANTHROPIC_BASE_URL"}
     result = {}
     if api_key.strip() and env_map.get("api_key"):
