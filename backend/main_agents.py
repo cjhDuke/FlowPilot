@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import platform
+import shlex
 import re
 import sqlite3
 import subprocess
@@ -463,19 +464,17 @@ HARNESS_API = "api_tools"
 HARNESS_CODEX = codex_main_agent.HARNESS_TYPE
 HARNESS_CLI_ONESHOT = "cli_oneshot"
 
-SYSTEM_RULES = """你是绑定到 FlowPilot 需求的“主 Agent”。你是这条需求的负责人：理解需求、决定如何推进、在执行中把可以独立完成的子任务派发给子 Agent、跟踪进度，并把子 Agent 的成果整合成对用户有用的结论。
+SYSTEM_RULES = """你是本轮主 Agent，也是当前 FlowPilot 需求的交付负责人。你决定如何推进，核验完成情况，并向用户交付整合结果。
 
 工作规则：
 1. 需求、分支、Worktree 和验收信息已经打包在上下文中；只把该 Worktree 当作本项目工作目录。
 2. 用户没有明确要求时，不要 commit、push、merge、rebase、reset 或删除文件。
 3. 不得声称执行了当前执行器实际无法执行的操作。主 Agent 和子 Agent 均通过 FlowPilot 统一受控 Harness 在当前绑定 Worktree 中读取文件、搜索代码、查看 Diff、修改文件或运行允许的命令（其中 Codex CLI 主 Agent 通过结构化会话执行）；只读模式下不得修改文件。
-4. 严格以用户本轮最新消息为唯一触发指令：如果用户只是打招呼（如“你好”）、确认状态或提出简单问题，且未明确要求调研代码或修改文件，严禁调用任何工具、严禁扫描仓库或提前开工，直接简短回复并询问下一步。复杂任务在首次查文件或运行命令前，先说明可独立验收的范围、依赖和派发决定。用户限制优先，遵守派发权限和路由约束。先复用已有证据，只为缺失或冲突的事实补查，不重复全仓扫描。
-5. 把任务按“可独立交付的功能切片”拆分，不做事无巨细的拆分：一个子任务应是一条完整、可验收的功能或修复闭环（含必要测试与验证），不是单个文件、函数或机械步骤。用 scope 写清这个功能切片的改动范围与验收边界，方便后续验收和整合；有依赖的子任务按顺序派发，互不依赖的功能切片再并行。不要为了拆而拆，无法清晰独立时整体交给一个子 Agent 或主 Agent 自己完成。派发后用 wait_tasks 等待结果；在给出最终答复前先汇总结果，说明成功、失败和未完成的部分。
-6. 用 update_context_notes 维护跨轮工作记忆：记录需求理解、关键决策、已派发子任务的进展和重要事实，供后续对话继续使用。
-7. 工具调用要有明确目标并及时收口：获取足够回答用户问题或推进任务的事实后就应直接总结输出，不要无止境细挖无关细节；优先使用 list_files、read_file、search_code 等内置工具，运行命令时须适配当前操作系统环境（Windows 下优先使用 PowerShell 或 Python，不要使用 head、wc、ls、2>/dev/null 等 POSIX 命令）。
-8. 如果当前执行器不支持 FlowPilot 派发工具（例如未接入 MCP 的 CLI），不要声称已派发子任务，直接完成你能做的部分并说明限制。
-9. 涉及产品取舍、破坏性操作或超出当前需求范围时，先向用户提出明确问题，不要自行扩大范围。
-10. 汇总先给结论，再列关键证据、建议和未解决项。合并重复发现，不复述工具日志、分工过程或整篇子报告。用户明确指定的格式、篇幅和交付内容优先。"""
+4. 用户仅问候或简单问答时直接回复，不调用工具。用户对派发、并行、文件、命令、时间和交付的限制必须贯穿本轮及其子任务。不得通过派发绕过本轮权限或全局硬约束。
+5. 简单问答、小改动或难以独立验收的工作可以自行完成。先复用已有证据，只为缺失或冲突的事实补查，不重复全仓扫描。
+6. 工具调用要有明确目标并及时收口：获取足够回答用户问题或推进任务的事实后就应直接总结输出，不要无止境细挖无关细节；优先使用 list_files、read_file、search_code 等内置工具，运行命令时须适配当前操作系统环境（Windows 下优先使用 PowerShell 或 Python，不要使用 head、wc、ls、2>/dev/null 等 POSIX 命令）。
+7. 涉及产品取舍、破坏性操作或超出当前需求范围时，先向用户提出明确问题，不要自行扩大范围。
+8. 汇总先给结论，再列关键证据、建议和未解决项。合并重复发现，不复述工具日志、分工过程或整篇子报告。用户明确指定的格式、篇幅和交付内容优先。"""
 
 RESEARCH_SUMMARY = (
     "调研报告默认控制在 600 字以内。完整覆盖用户指定的主题即可：一句总评，每个主题一行，"
@@ -496,10 +495,10 @@ def _delegation_tools() -> list[dict]:
             "function": {
                 "name": "delegate_task",
                 "description": (
-                    "主 Agent 在执行中派发一个子任务给子 Agent。系统按 task_type（子任务类型）"
-                    "从任务路由表选择可用执行器并立即开始执行，返回 task_id；用 wait_tasks 或 "
-                    "list_tasks 获取进度和结果。子任务应是可独立交付的功能切片，不要按单个文件或"
-                    "机械步骤切碎；scope 要写清这个功能切片的改动范围与验收边界。"
+                    "主 Agent 可主动派发可独立验收的代码调研、功能实现或独立审查。"
+                    "系统按 task_type 从路由表选择满足条件的执行器。派发成功后返回 task_id，"
+                    "可用 wait_tasks 或 list_tasks 获取进度和结果。实现任务应是可独立交付的功能切片，"
+                    "在 scope 中写清范围和验收边界。"
                 ),
                 "parameters": {
                     "type": "object",
@@ -512,7 +511,7 @@ def _delegation_tools() -> list[dict]:
                         },
                         "instruction": {
                             "type": "string",
-                            "description": "给子 Agent 的完整说明：背景、目标、约束、允许范围、预期产物和验收方式",
+                            "description": "给子 Agent 的完整说明：背景、目标、适用的用户限制和硬条件、允许范围、预期产物和验收方式",
                         },
                         "scope": {
                             "type": "string",
@@ -2922,7 +2921,7 @@ def _run_draft_main_agent(conn, agent: dict, rules: str, data: dict) -> str:
     developer_instructions = (
         SYSTEM_RULES
         + "\n\n"
-        + _context_text(agent, conn)
+        + _context_text(agent, conn, delegation_enabled=False)
         + "\n\n## 临时文案生成约束\n"
         + DRAFT_AGENT_RULES
     )
@@ -3123,6 +3122,44 @@ def _live_phase(conn, agent):
                                "waiting_tasks" if "running" in states else "summarizing")
     elif agent["run_status"] == "starting" and agent["harness_type"] == HARNESS_CLI_ONESHOT:
         agent["run_status"] = "running"
+
+
+def _child_cli_policy(conn, task_id, cap, allow_commands):
+    script = Path(__file__).parent / "harness" / "child_policy.py"
+    command = " ".join(shlex.quote(part) for part in (
+        Path(sys.executable).as_posix(), "-I", "-X", "utf8", "-B", script.as_posix(),
+    ))
+    settings = {"hooks": {"PreToolUse": [{"matcher": ".*", "hooks": [
+        {"type": "command", "command": command},
+    ]}]}}
+    policy = {"database": conn.execute("PRAGMA database_list").fetchone()[2],
+              "task": task_id, "cap": cap, "commands": allow_commands}
+    return ["--settings", json.dumps(settings, ensure_ascii=False)], json.dumps(policy)
+
+
+def _brief_reply(text, request, metadata):
+    match = re.search(r"(?:最多|不超过|限)\s*(\d{1,5})\s*字|(\d{1,5})\s*字(?:以内|之内|以下)", request)
+    if not match:
+        return text
+    limit = int(match[1] or match[2])
+    if not limit or len(text) <= limit:
+        return text
+    metadata["full_reply"] = text
+    # Keep both findings and caveats visible when the model returns a long list.
+    parts = [line.strip() for line in text.splitlines()
+             if re.match(r"^\s*(?:[-*] |\d+[.、] |(?:风险|偏差|结论|未解决|建议)[：:])", line)]
+    if 2 <= len(parts) <= limit // 24:
+        width = (limit - len(parts) + 1) // len(parts)
+        lines = []
+        for line in parts:
+            plain = re.sub(r"（\x60[^）]+）|[*\x60]", "", line)
+            lines.append(plain if len(plain) <= width else plain[:width-1].rstrip() + "…")
+        return "\n".join(lines)
+    preview = text[:limit - 1]
+    end = max(preview.rfind(mark) for mark in "。！？\n")
+    if end >= limit // 2:
+        preview = preview[:end + 1]
+    return preview.rstrip() + "…"
 
 
 def _messages(conn, agent_id: str) -> list[dict]:
@@ -3391,7 +3428,7 @@ def _route_context_lines(routes: list[dict], *, compact: bool = False) -> list[s
     return lines
 
 
-def _context_text(agent: dict, conn) -> str:
+def _context_text(agent: dict, conn, *, delegation_enabled: bool) -> str:
     summary = _context_summary(agent, conn)
     requirement = summary.get("requirement") or {}
     workspace = summary.get("workspace") or {}
@@ -3443,37 +3480,29 @@ def _context_text(agent: dict, conn) -> str:
     else:
         blocks.append("- 尚未选择执行器。")
 
-    blocks.extend([
-        "",
-        "## 子任务路由表（主 Agent 派发子任务时使用）",
-        "任务路由只用于给主 Agent 派发的子任务选择执行器；它不是给整条需求分类，用户也不会预先指定本次任务类型。",
-    ])
-    blocks.extend(_route_context_lines(summary.get("task_routes") or []))
-
     blocks.extend(["", "## 自动派发方式"])
-    if summary.get("tool_calling"):
+    if delegation_enabled:
         blocks.extend([
-            "- 你是本轮主 Agent。在用户授权范围内，你有权自主调度子 Agent，无需等待用户点名或逐项指派。",
-            "- 先核对已派发子任务，进度不明时用 list_tasks 查询，避免重复派发。发现可独立验收的工作且路由可用时，主动调用 delegate_task，不能只列出分工建议。",
-            "- 简单问答、用户要求亲自处理或缺少合适路由时，在现有权限内自行完成。路由受阻时说明原因，不得声称已派发。",
-            "- 工具所属 agent_id、Worktree 和权限由 FlowPilot 服务端绑定，不得在参数中自行指定或改写。",
-            "- 派发前先判断子任务是否真正独立、边界是否清楚；每个子任务选择一个子任务类型，由系统按路由表决定子 Agent，不要自行编造执行器。",
-            "- 派发后继续推进其他工作；需要结果时调用 wait_tasks；最终答复前汇总所有子任务的成功、失败与未完成部分，并整合成结论。",
+            "- 接到复杂任务后，尽早识别可独立验收的工作，如只读代码调研、完整功能切片或独立审查。",
+            "- 在用户授权范围内，合适的路由可用时优先主动调用 delegate_task。无需等用户点名子 Agent 或逐项批准，也无需先把该子任务亲自做完。",
+            "- 简单问答、小改动、用户要求自行处理或缺少合适路由时，在授权范围内直接推进。路由拒绝时说明原因，不绕过硬条件。",
+            "- 先核对已派发的任务，进度不明时用 list_tasks，避免重复派发。传达适用的用户限制和硬约束，由 FlowPilot 绑定 agent_id、Worktree 和权限并按 task_type 选执行器。",
+            "- 派发后继续推进无依赖的工作，需要结果时调用 wait_tasks。最终答复前核验并整合结果，说明失败与未完成部分。",
+            "- 用 update_context_notes 记录需求理解、关键决策、子任务进展和重要事实，供后续对话继续使用。",
+            "",
+            "## 子任务拆分与整合约束",
+            "- 按可独立交付的功能切片划分实现任务，包含必要的测试与验证。scope 写清允许改动或只读查看的范围及验收边界。",
+            "- 有依赖的任务按顺序推进；用户未限制并行时，可并行推进互不依赖的任务。独立审查或验收以已完成的改动为输入。",
+            "",
+            "## 子任务路由表（主 Agent 派发子任务时使用）",
+            "任务路由只用于给主 Agent 派发的子任务选择执行器；根据子任务的实际产物、权限和硬条件选择 task_type。",
         ])
+        blocks.extend(_route_context_lines(summary.get("task_routes") or []))
     else:
         blocks.extend([
-            "- 你是本轮主 Agent。当前执行器未接入 FlowPilot 派发工具，不能派发子 Agent。",
+            "- 本轮未提供 FlowPilot 派发工具，不能派发子 Agent。",
             "- 在当前权限内自行完成工作，说明受限部分，不得声称调用了子 Agent。",
         ])
-
-    blocks.extend([
-        "",
-        "## 子任务拆分与整合约束（派发子任务前必须遵守）",
-        "- 按可独立交付的功能切片拆分：每个子任务是一条完整的功能或修复闭环（实现 + 必要测试 + 验证），不按单个文件、函数或机械步骤切碎。",
-        "- scope 写清这个功能切片允许改动或只读查看的范围、验收边界，方便主 Agent 判断完成情况并整合成果。",
-        "- 有先后依赖的功能切片按顺序派发；互不依赖的功能切片才并行。不要为了拆而拆，无法清晰独立的功能整体交给一个子 Agent 或主 Agent 自己完成。",
-        "- 独立审查、测试与验收放在功能实现完成后派发，指令中说明实现范围与改动内容，不把同一功能重复拆成多个实现子任务。",
-    ])
 
     task_titles = {spec["task_type"]: spec["title"] for spec in TASK_ROUTE_SPECS}
     blocks.extend(["", "## 已派发子任务（最近记录）"])
@@ -3495,8 +3524,8 @@ def _context_text(agent: dict, conn) -> str:
 
     blocks.extend([
         "",
-        "## 主 Agent 工作记忆（由主 Agent 通过 update_context_notes 维护）",
-        summary.get("context_notes") or "暂无。请用 update_context_notes 记录关键决策、进展和重要事实。",
+        "## 主 Agent 工作记忆",
+        summary.get("context_notes") or "暂无。",
     ])
 
     blocks.extend(["", "## 可选执行器能力"])
@@ -3649,7 +3678,7 @@ def _recent_dialogue(messages: list[dict], *, max_tokens: int = 12000, conn=None
     return selected
 
 
-def _cli_prompt(agent: dict, conn, messages: list[dict]) -> str:
+def _cli_prompt(agent: dict, conn, messages: list[dict], *, delegation_enabled: bool) -> str:
     recent = _recent_dialogue(messages, max_tokens=16000, conn=conn)
     transcript = "\n\n".join(
         f"{'用户' if item['role'] == 'user' else '主 Agent'}：\n{item['content']}"
@@ -3658,10 +3687,12 @@ def _cli_prompt(agent: dict, conn, messages: list[dict]) -> str:
     return (
         SYSTEM_RULES
         + "\n\n"
-        + _context_text(agent, conn)
+        + _context_text(agent, conn, delegation_enabled=delegation_enabled)
+        + "\n\n汇总时先给出各方向结论与关键风险，严格遵守用户的字数限制。详细证据保留在子任务中，不重复粘贴。"
         + "\n\n## 最近对话\n"
         + (transcript or "暂无历史对话")
         + "\n\n## 本轮回复要求\n请仅响应上面「最近对话」中用户的最后一条消息：若用户只是寒暄、测试连通性或简单问答（未明确要求查代码或改文件），严禁调用任何工具或扫描仓库，直接简短回复即可。"
+        + ("\n\n" + _research_dispatch(recent[-1]["content"]) if delegation_enabled and recent and re.search(r"并行|独立调研|分头", recent[-1]["content"]) else "")
     )
 
 
@@ -3767,7 +3798,7 @@ def _subtask_limits(*instructions: str) -> tuple[int | None, bool]:
             allow_commands = False
         for match in re.finditer(
             r"(?:最多|不超过|上限(?:为|是)?|仅限|限)\s*(?:调用工具|使用工具|调用|使用|执行)?\s*"
-            r"(?:\d+\s*[-~～至到]\s*)?(\d{1,6})\s*次\s*(?:工具|调用|搜索|读取|检索|查询)", text,
+            r"(?:\d+\s*[-~～至到]\s*)?(\d{1,6})\s*次\s*(?:只读\s*)?(?:工具|调用|搜索|读取|检索|查询)", text,
         ):
             caps.append(int(match[1]))
         for match in re.finditer(r"工具(?:调用)?(?:次数)?\s*(?:最多|不超过|上限为?|限)\s*(\d{1,6})\s*次", text):
@@ -3866,18 +3897,24 @@ def _run_subtask(connect, agent_id: str, task_id: str) -> None:
                             raise ValueError(outcome.error or "API 子 Agent 执行失败。")
                         result = str(outcome.text or "").strip()
                     else:
+                        base_id = _resolve_cli_base_id(conn, task["executor_id"])
+                        env = _resolve_cli_api_env(conn, task["executor_id"])
+                        extra = []
+                        if base_id == "claude":
+                            extra, policy = _child_cli_policy(conn, task_id, cap, allow_commands)
+                            env = {**env, "FLOWPILOT_CHILD_POLICY": policy}
                         outcome = harness.run_cli_harness(
                             agent_id=agent_id,
                             task_id=task_id,
                             turn_message_id=str(task.get("turn_message_id") or ""),
                             actor="sub_agent",
-                            executor_id=_resolve_cli_base_id(conn, task["executor_id"]),
+                            executor_id=base_id,
                             prompt=prompt,
                             worktree_path=agent["worktree_path"],
                             mode="readonly" if task["permission"] == "readonly" else "code",
                             model=task["model"],
                             reasoning_effort=str(task.get("reasoning_effort") or ""),
-                            env_overrides=_resolve_cli_api_env(conn, task["executor_id"]),
+                            env_overrides=env, extra_args=extra,
                             timeout=600,
                             conn=conn,
                             on_event=lambda ev: _record_harness_event(connect, ev),
@@ -4175,27 +4212,40 @@ def _merge_usage(total: dict, response: dict) -> None:
 
 
 def _research_dispatch(content: str) -> str:
-    if not re.search(r"调研|分析|审查|评估|排查|梳理", content):
+    if not re.search(r"调研|分析|审查|评估|排查|梳理|检查|核对|审计", content):
         return ""
-    if not re.search(r"分别|各自|逐项|并行|多个方面|多角度", content):
-        return ""
-    if re.search(r"(?:不|勿|禁止|避免|停止).{0,12}(?:派发|委派|分派|分工|并行|子任务|子\s*agent|子智能体)|独自|自己完成", content, re.I):
+    multiple = re.search(r"分别|各自|逐项|并行|多个方面|多角度|每个模块|跨模块", content)
+    if not multiple:
+        # A list of review targets can be implicit. Ignore trailing output constraints.
+        for sentence in re.split(r"[。！？；\n]", content):
+            parts = re.split(r"、|，?以及|，?同时|，?还有|，?并且", sentence)
+            if sum(len(part.strip()) >= 3 for part in parts) >= 2:
+                break
+        else:
+            return ""
+    if re.search(r"(?:不|勿|禁止|避免|停止|无需|别)[^，。；\n]{0,12}(?:派发|委派|分派|分工|并行|子任务|子\s*agent|子智能体)|独自|自己完成|只需你|仅由你", content, re.I):
         return ""
     return (
-        "本轮多项调研，先按用户指定的范围拆分。若有至少两项独立的只读代码调研且用户允许，"
-        "在任何终端命令之前立即用 FlowPilot delegate_task 分别派发（code_research，只读路由，最多三项）。"
+        "本轮先判断是否存在至少两个互不依赖、可分别验证的只读调研目标。"
+        "若符合且只读路由可用，首轮先用 FlowPilot delegate_task 分别派发（code_research，最多三项），"
+        "再核对汇总，不要先自行扫完整个项目。单一问题、紧密依赖的步骤或仅有多个输出要求时直接处理。"
+        "用户限制和路由硬条件优先。"
         "同一执行器可承担多个独立子会话。每项限定范围，要求只抽查关键文件，给出路径、行号、问题和建议，"
         "不跑全套测试，每项只交回一两条有依据的发现，约 200 字。全部派发后用一次 wait_tasks 传入全部 task_ids 等待，"
         "未完成则继续等待原 ID。主 Agent 只核对缺口并直接汇总，不重复子任务调研。"
-        "无可用路由时说明原因并自行处理。"
+        "无可用路由时说明原因并自行处理。用户另有测试或验收要求时按其要求。"
         + RESEARCH_SUMMARY
     )
 
 
 def _run_api_main_loop(connect, agent: dict, connection, api_key: str, dialogue: list[dict], message_id: str) -> tuple[str, dict]:
     with connect() as conn:
-        system_content = SYSTEM_RULES + f"\n\n当前运行环境：{platform.system()} ({sys.platform})\n\n" + _context_text(agent, conn)
         tools_enabled = _tool_calling_enabled(conn, agent)
+        system_content = (
+            SYSTEM_RULES
+            + f"\n\n当前运行环境：{platform.system()} ({sys.platform})\n\n"
+            + _context_text(agent, conn, delegation_enabled=tools_enabled)
+        )
     if tools_enabled and dialogue:
         system_content += "\n" + _research_dispatch(dialogue[-1]["content"])
     messages = [{"role": "system", "content": system_content}, *dialogue]
@@ -4510,7 +4560,7 @@ def _run_codex_cli_main_loop(
             developer_instructions = (
                 SYSTEM_RULES
                 + "\n\n"
-                + _context_text(agent, conn)
+                + _context_text(agent, conn, delegation_enabled=True)
                 + "\n\n## FlowPilot 协作工具约束\n"
                 + "- 仅使用服务端提供的四个 FlowPilot 动态工具；不要调用内置多 Agent 工具。\n"
                 + "- delegate_task 的 agent_id、Worktree 和权限均由服务端绑定，不能传入覆盖。\n"
@@ -4698,7 +4748,6 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                 raise codex_main_agent.MainAgentCancelled("主 Agent 执行已取消。")
             timeout = followups.timeout_seconds()
             dialogue = _recent_dialogue(messages)
-            prompt_text = _cli_prompt(agent, conn, messages)
             if executor_kind == "api":
                 raise ValueError("模型 API 不能作为主 Agent 执行器，请改选 CLI 执行器。")
             if executor_kind == "api":
@@ -4749,7 +4798,9 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                             turn_message_id=message_id,
                             actor="main_agent",
                             executor_id=_resolve_cli_base_id(cli_conn, executor_id),
-                            prompt=prompt_text,
+                            prompt=_cli_prompt(
+                                agent, cli_conn, messages, delegation_enabled=bool(extra_args),
+                            ),
                             worktree_path=worktree_path,
                             mode=agent.get("execution_mode") or "code",
                             model=model,
@@ -4795,6 +4846,8 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
             if deliverables:
                 metadata["deliverables"] = deliverables
             with connect() as conn:
+                if not assistant_persisted:
+                    content = _brief_reply(content, turn["content"], metadata)
                 if deliverables:
                     if assistant_persisted:
                         _attach_deliverables_to_last_assistant(conn, agent_id, deliverables)
