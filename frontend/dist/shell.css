@@ -243,6 +243,91 @@
   font-weight: 500;
   font-size: 13px;
 }
+.model-multi-section {
+  min-width: 0;
+  margin: 12px 0;
+  padding: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.03);
+}
+.model-multi-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+  margin-bottom: 8px;
+}
+.model-multi-title {
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.45;
+}
+.model-multi-count {
+  flex: 0 0 auto;
+  font-size: 12px;
+  line-height: 1.5;
+  opacity: 0.7;
+  white-space: nowrap;
+}
+.model-multi-search {
+  margin-bottom: 8px;
+}
+.model-multi-search .lg-input {
+  width: 100%;
+  max-width: none;
+}
+.model-multi-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  max-height: 150px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+.model-multi-list label.model-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 3px 4px;
+  border-radius: 4px;
+  color: #192b48;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.45;
+  cursor: pointer;
+}
+.model-multi-list label.model-option:hover {
+  background: #edf4ff;
+}
+.model-multi-list input[type="checkbox"] {
+  flex: 0 0 16px;
+  width: 16px;
+  height: 16px;
+  min-width: 16px;
+  margin: 0;
+  padding: 0;
+  accent-color: #3874e9;
+}
+.model-option-name {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.model-option-default {
+  flex: 0 0 auto;
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.1);
+  font-size: 11px;
+  line-height: 1.5;
+  opacity: 0.7;
+  white-space: nowrap;
+}
 .home-code-thread-card {
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.05);
   transition: all 0.2s ease;
