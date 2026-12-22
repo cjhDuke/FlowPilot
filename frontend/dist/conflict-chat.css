@@ -6,7 +6,7 @@
 .ca-chat-log { flex-shrink: 0; margin-block: 0; font-size: 13px }
 .ca-chat-log summary { cursor: pointer }
 .ca-chat-log .ca-event { margin-top: 6px }
-.ca-accept-card .ca-actions { align-items: center; margin-top: 8px }
+
 .ca-batch-instruction {
   flex: 1;
   min-width: min(14rem, 100%);
@@ -25,4 +25,57 @@
 @media (max-width: 600px) {
   .ca-review-notice { right: 12px; bottom: 78px }
   .fp-run-status + .ca-review-notice { bottom: 130px }
+}
+
+.ca-heading { margin-bottom: 16px }
+.ca-heading h1 { font-size: 23px }
+.ca-workspace { align-items: start }
+.ca-detail { padding: 20px 24px; background: rgba(255,255,255,.94) }
+.ca-summary, .ca-detail .ca-chat {
+  padding: 0; border: 0; background: none; box-shadow: none; backdrop-filter: none;
+}
+.ca-title, .ca-review { display: flex; align-items: center; flex-wrap: wrap; gap: 10px }
+.ca-title strong { flex: 1 1 230px; font-size: 17px }
+.ca-title span { font-size: 12px; font-weight: 600 }
+.ca-title .ca-state-awaiting_acceptance, .ca-sessions .ca-state-awaiting_acceptance { color: #16664d }
+.ca-state-failed, .ca-sessions .ca-state-failed { color: #b13333 }
+.ca-summary .ca-branch { margin: 5px 0 14px; font: 12px/1.5 Consolas, monospace; color: #58728f }
+.ca-review { padding: 10px 14px; background: #eef9f4; color: #146342; border-radius: 10px }
+.ca-review strong { margin-right: auto; font-size: 14px }
+.ca-detail a { color: #2359b5; text-underline-offset: 3px; font-size: 13px }
+.ca-review a { margin-right: 4px }
+.ca-info { margin: 8px 0 12px; display: flex; flex-wrap: wrap; gap: 0 24px }
+.ca-info > .ca-fold + .ca-fold { border-top: none }
+.ca-info:has(> details[open]) { display: block }
+.ca-info:has(> details[open]) > .ca-fold + .ca-fold { border-top: 1px solid #e9eef5 }
+.ca-info > details { min-width: 0 }
+.ca-info > .ca-fold > summary span { margin-left: 6px }
+.ca-info pre { white-space: pre-wrap; overflow-wrap: anywhere }
+.ca-fold { color: #37516e; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere }
+.ca-fold + .ca-fold { border-top: 1px solid #e9eef5 }
+.ca-fold > summary { cursor: pointer; padding: 8px 2px; font-weight: 550; color: #274466 }
+.ca-fold > summary:hover { color: #265fba }
+.ca-fold > summary::marker { color: #7e94af; font-size: 11px }
+.ca-fold > summary span { margin-left: 12px; font-weight: 400; color: #58728f }
+.ca-fold[open] { padding-bottom: 8px }
+.ca-fold p { margin: 4px 0 8px; white-space: pre-wrap }
+.ca-fold.ca-warning > summary, .ca-fold.ca-warning > summary span { color: #a54d08 }
+.ca-fold .ca-actions { margin: 8px 0 }
+.ca-fold input { border: 1px solid #cad6e6; min-width: 0; border-radius: 8px; padding: 7px 10px }
+.ca-detail .ca-chat { margin: 0; gap: 0 }
+.ca-chat .ma-panel-head { padding: 12px 0 4px; border-top: 1px solid #e0e8f1 }
+.ca-chat .ca-thread { min-height: 0; padding: 8px 0; gap: 8px; background: none }
+.ca-chat .ma-message { padding: 10px 14px; box-shadow: none }
+.ca-chat .ma-message-assistant { background: #f4f7fc; border: none }
+.ca-chat .ma-message-head { margin-bottom: 4px }
+.ca-chat .ma-message-body { font-size: 14px; line-height: 1.65 }
+.ca-chat .ca-chat-log { flex-shrink: 0; margin-top: 4px }
+.ca-chat .ca-retry { border-top: 1px solid #e9eef5 }
+.ca-chat .ca-retry > summary { color: #255bad }
+@media(max-width: 760px) {
+  .ca-detail { padding: 14px }
+  .ca-workspace { grid-template-columns: minmax(0,1fr) }
+  .ca-sessions { max-height: 160px }
+  .ca-review strong { flex-basis: 100% }
+  .ca-checks label { white-space: normal }
 }

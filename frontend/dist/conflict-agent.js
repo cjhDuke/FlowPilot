@@ -38,6 +38,8 @@ export function createConflictAgent(React, glass, Choice, request) {
     initialRequirementId, onConsumedRequirement, initialSessionId, onConsumedSession,
     onOpenKanban, sessionIndex: {sessions, refresh, problem: listError},
   }) {
+    const [panel, setPanel] = useState(null)
+    const openPanel = panel ?? (sessions.length ? '' : 'pulls')
     const [config, setConfig] = useState({clis: [], providers: []})
     const [pulls, setPulls] = useState([])
     const [pullRepo, setPullRepo] = useState('')
@@ -70,6 +72,9 @@ export function createConflictAgent(React, glass, Choice, request) {
     const [busy, setBusy] = useState(false)
     const [stopping, setStopping] = useState(false)
     const [merging, setMerging] = useState(false)
+    const [lockBusy, setLockBusy] = useState(false)
+    const [actor, setActor] = useState('')
+    const [reason, setReason] = useState('')
     const [followupBusy, setFollowupBusy] = useState(false)
     const currentCli = config.clis?.find(item => item.id === cli) || config.clis?.[0]
     const currentProvider = config.providers?.find(item => item.id === provider) || config.providers?.[0]
@@ -85,6 +90,9 @@ export function createConflictAgent(React, glass, Choice, request) {
         revealResult.current = reveal
         setDetail(value)
         setSelectedId(value.id)
+        setPanel('')
+        setActor('')
+        setReason('')
       } catch (problem) {
         if (version === selection.current) setError(problem.message)
       }
@@ -316,6 +324,36 @@ export function createConflictAgent(React, glass, Choice, request) {
         setBusy(false)
       }
     }
+    const lock = detail?.lock
+    const lockRequest = async action => {
+      const id = detail.id
+      const version = selection.current
+      const url = `/conflict-agents/sessions/${encodeURIComponent(id)}/lock`
+      const title = action === 'release' ? '手动释放' : '接管并重新处理'
+      if (action && !window.confirm(
+        `确认${title} PR #${lock.pr || '?'} 的仓库锁？旧执行将失效。\n操作者：${actor}\n原因：${reason}`
+      )) return
+      setLockBusy(true)
+      setError('')
+      try {
+        if (action) {
+          await request(`${url}/${action}`, {
+            method: 'POST',
+            body: JSON.stringify({oid: lock.oid, actor: actor.trim(), reason: reason.trim(), confirm: true}),
+          })
+          setReason('')
+          if (version === selection.current) await load(id)
+          await refresh()
+        } else {
+          const value = await request(url)
+          setDetail(prev => prev?.id === id ? {...prev, lock: value.lock} : prev)
+        }
+      } catch (problem) {
+        setError(problem.message)
+      } finally {
+        setLockBusy(false)
+      }
+    }
     const cancel = async () => {
       const version = selection.current
       setStopping(true)
@@ -369,6 +407,7 @@ export function createConflictAgent(React, glass, Choice, request) {
         if (version === selection.current && value.next_session?.id) await load(value.next_session.id)
         await Promise.all([refresh(), refreshPulls()])
       } catch (problem) {
+        if (version === selection.current) await load(detail.id)
         setError(problem.message)
       } finally {
         setMerging(false)
@@ -405,7 +444,7 @@ export function createConflictAgent(React, glass, Choice, request) {
           {value: null, label: '手动输入模型名…'},
         ], model, value => value === null ? setManual(true) : setModel(value))
     const canAccept = detail && !running(detail.status)
-      && (detail.status === 'awaiting_acceptance' || (!detail.triage && detail.status === 'completed'))
+      && detail.status === 'awaiting_acceptance'
       && detail.pr_state !== 'merged' && detail.status !== 'merged_cleaned'
     const canComplete = detail && !running(detail.status) && !detail.worktree_deleted
       && (detail.source_kind !== 'github_pr'
@@ -420,16 +459,17 @@ export function createConflictAgent(React, glass, Choice, request) {
 
     return h('section', {className: 'ca-root'},
       h('header', {className: 'ca-heading'},
-        h('div', null,
-          h('h1', null, '冲突合并 Agent'),
-          h('p', null, '批量处理远端开放 PR；每条测试并推送后停在人工验收，验收通过后才合并到远端 main。')),
-        h(Button, {
-          type: 'button', onClick: reloadModels, disabled: refreshing || !cli,
-        }, refreshing ? '正在读取…' : '刷新 CLI 模型')),
+        h('h1', null, '冲突合并 Agent'),
+        h('div', {className: 'ca-actions'},
+          [['config', '执行器配置'], ['pulls', '远端 PR']].map(([id, label]) =>
+            h(Button, {key: id, type: 'button', size: 'sm', 'aria-expanded': openPanel === id,
+              onClick: () => setPanel(openPanel === id ? '' : id)},
+            label, openPanel === id ? '  ▴' : '  ▾')))),
+      notice && h('p', {className: 'ca-notice', role: 'status'}, notice),
       error && !detail && h('p', {className: 'ca-error', role: 'alert'}, error),
       listError && h('p', {className: 'ca-error', role: 'alert'}, listError,
         ' ', h(Button, {type: 'button', size: 'sm', onClick: refresh}, '重试刷新会话')),
-      h('div', {className: 'ca-config'},
+      openPanel === 'config' && h('div', {className: 'ca-config'},
         h('div', {className: 'ca-config-grid'},
           field('本地 CLI', options(config.clis), cli, changeCli),
           field('供应商', options(config.providers.map(item => cli === 'flowpilot-deepseek' && item.id === 'official'
@@ -462,8 +502,9 @@ export function createConflictAgent(React, glass, Choice, request) {
             }), label))),
           h('div', {className: 'ca-save'},
             h(Button, {type: 'button', size: 'sm', onClick: saveClick}, '保存配置'),
-            notice && h('span', {role: 'status'}, notice)))),
-      h('section', {className: 'ca-pulls'},
+            h(Button, {type: 'button', size: 'sm', onClick: reloadModels, disabled: refreshing || !cli},
+              refreshing ? '正在读取…' : '刷新 CLI 模型')))),
+      openPanel === 'pulls' && h('section', {className: 'ca-pulls'},
         h('div', {className: 'ca-pulls-head'},
           h('div', null,
             h('strong', null, '远端开放 PR'),
@@ -526,10 +567,10 @@ export function createConflictAgent(React, glass, Choice, request) {
           h('strong', null,
             `${session.pr_number ? 'PR #' + session.pr_number + ' · ' : ''}`
             + `${session.pr_title || session.requirement_title || session.title || '未命名 PR'}`),
-          h('small', null,
-            `${session.branch || ''} · ${conflictStatusLabel(session.status)}`
-            + (session.batch ? ` · 批次 ${session.batch_position}/${session.batch_total}` : '')
-            + ` · ${session.worktree_deleted ? '工作树已清理' : '工作树保留'}`)))),
+          h('small', {className: 'ca-state-' + session.status},
+            conflictStatusLabel(session.status),
+            session.batch_total > 1 && ` · 批次 ${session.batch_position}/${session.batch_total}`,
+            session.worktree_deleted ? ' · 工作树已清理' : '')))),
         !detail && cli && h('div', {
           className: 'ca-welcome', style: {gridColumn: sessions.length ? 'auto' : '1 / -1'},
         },
@@ -543,42 +584,17 @@ export function createConflictAgent(React, glass, Choice, request) {
           }, '打开需求看板')),
         detail && h('article', {className: 'ca-detail', ref: detailPane, tabIndex: -1},
           h('div', {className: 'ca-summary'},
-            h('strong', null,
-              detail.pr_url
-                ? h('a', {
-                    href: detail.pr_url, target: '_blank', rel: 'noreferrer',
-                  }, `PR #${detail.pr_number || '—'}`)
-                : `PR #${detail.pr_number || '—'}`,
-              ' · ', detail.pr_title || ''),
-            h('p', null,
-              `${detail.pr_head_repo ? detail.pr_head_repo + ':' : ''}`
-              + `${detail.pr_head_ref || detail.branch || ''} → ${detail.base_branch || 'main'}`),
-            detail.delivery_pr_number
-              && detail.delivery_pr_number !== detail.pr_number
-              && h('p', null, '交付 PR：',
-                detail.delivery_pr_url
-                  ? h('a', {
-                      href: detail.delivery_pr_url, target: '_blank', rel: 'noreferrer',
-                    }, `#${detail.delivery_pr_number}`)
-                  : `#${detail.delivery_pr_number}`),
-            h('code', null,
-              `${detail.worktree_path || ''} · `
-              + `${detail.worktree_deleted || detail.worktree_exists === false ? '已删除' : '存在'}`),
-            h('details', null,
-              h('summary', null, 'PR 功能描述'),
-              h('p', null, detail.pr_body || '（无 PR 描述）'))),
-          Boolean(detail.repo_lock_held) && h('p', {className: 'ca-notice', role: 'status'},
-            '当前会话持有远端仓库锁。PR 合入 main 后释放，失败或取消可在此会话重试。'),
-          detail.status === 'awaiting_acceptance' && h('div', {className: 'ca-accept-card', role: 'status'},
-            h('strong', null, detail.triage?.status === 'skipped' ? '无需解决冲突，等待人工验收' : '冲突已处理，等待人工验收'),
-            h('p', null, '请查看执行记录，核对 PR 变更与提交前检查结果后再合并。'),
-            h('div', {className: 'ca-actions'},
+            h('div', {className: 'ca-title'},
+              h('strong', null, `PR #${detail.pr_number || '—'} · ${detail.pr_title || detail.requirement_title || ''}`),
+              h('span', {className: 'ca-state-' + detail.status}, conflictStatusLabel(detail.status))),
+            h('p', {className: 'ca-branch'}, `${detail.pr_head_ref || detail.branch || ''} → ${detail.base_branch || 'main'}`),
+            canAccept && h('div', {className: 'ca-review'},
+              h('strong', {role: 'status'}, detail.triage?.status === 'skipped' ? '无需解决冲突' : '冲突已处理'),
               (detail.delivery_pr_url || detail.pr_url) && h('a', {
                 href: detail.delivery_pr_url || detail.pr_url, target: '_blank', rel: 'noreferrer',
               }, `查看 PR #${detail.delivery_pr_number || detail.pr_number}`),
-              canAccept && h(Button, {
-                type: 'button', variant: 'filled', disabled: merging || busy, onClick: accept,
-              }, merging ? '合并中…' : '验收通过并合并 PR'))),
+              h(Button, {type: 'button', variant: 'filled', disabled: merging || busy, onClick: accept},
+                merging ? '合并中…' : '验收通过并合并 PR'))),
           (detail.status === 'completed' || detail.status === 'merged_cleaned')
             && h('p', {className: 'ca-notice', role: 'status'},
               detail.pr_state === 'merged'
@@ -588,23 +604,51 @@ export function createConflictAgent(React, glass, Choice, request) {
           detail.status === 'failed' && detail.last_error && h('div', {className: 'ca-error-card'},
             h('strong', null, '执行失败'),
             h('p', null, detail.last_error)),
-          h(ConflictTestTriage, {
-            report: detail.triage, disabled: followupBusy || running(detail.status), onFollowup: createFollowup,
-          }),
+          h('div', {className: 'ca-info', key: 'info-' + detail.id},
+            h(ConflictTestTriage, {
+              report: detail.triage, disabled: followupBusy || running(detail.status), onFollowup: createFollowup,
+            }),
+            h('details', {className: 'ca-fold'},
+              h('summary', null, 'PR 详情与工作树'),
+              h('div', {className: 'ca-pr-info'},
+                detail.pr_url && h('a', {href: detail.pr_url, target: '_blank', rel: 'noreferrer'},
+                  `${detail.pr_head_repo || ''} #${detail.pr_number}`),
+                !!detail.delivery_pr_number && detail.delivery_pr_number !== detail.pr_number &&
+                  h('p', null, '交付 PR ', detail.delivery_pr_url
+                    ? h('a', {href: detail.delivery_pr_url, target: '_blank', rel: 'noreferrer'}, '#' + detail.delivery_pr_number)
+                    : '#' + detail.delivery_pr_number),
+                h('p', null, detail.pr_body || '（无 PR 描述）'),
+                h('code', null, detail.worktree_path || '', detail.worktree_deleted || detail.worktree_exists === false ? ' · 已删除' : ''))),
+            h('details', {className: 'ca-fold' + (lock?.lost ? ' ca-warning' : ''), key: String(!!lock?.lost), open: !!lock?.lost},
+              h('summary', null, '仓库锁', h('span', null, lock ? (lock.lost ? '已失联' : `使用中 · ${lock.phase}`) : '本会话未持锁')),
+              h(Button, {type: 'button', size: 'sm', disabled: lockBusy, onClick: () => lockRequest()},
+                lockBusy ? '查询中…' : '刷新远端锁'),
+              lock && h('p', {role: 'status'},
+                `PR #${lock.pr || '?'} · ${lock.phase} · 会话 ${lock.session_id} · v${lock.version || 0}`,
+                h('br'), `获取：${lock.acquired ? new Date(lock.acquired).toLocaleString() : '未知'}`,
+                ` · 最近续期：${lock.renewed ? new Date(lock.renewed).toLocaleString() : '未知'}`,
+                lock.lost ? '。续期已中断，请核实后释放或接管。'
+                  : lock.session_id !== detail.id && '。请等待该阶段结束后重试。'),
+              lock && (lock.lost || (lock.local && lock.phase === '冲突处理')) && h('div', {className: 'ca-actions'},
+                h('input', {'aria-label': '操作者', placeholder: '操作者', value: actor,
+                  onChange: e => setActor(e.target.value)}),
+                h('input', {'aria-label': '操作原因', placeholder: '操作原因', value: reason,
+                  onChange: e => setReason(e.target.value)}),
+                h(Button, {type: 'button', disabled: lockBusy || !actor.trim() || !reason.trim(),
+                  onClick: () => lockRequest('release')}, '手动释放'),
+                lock.lost && !executing && !batchBlocked && h(Button, {
+                  type: 'button', disabled: lockBusy || !actor.trim() || !reason.trim(),
+                  onClick: () => lockRequest('takeover'),
+                }, '接管并重新处理')))),
           h(ConflictChat, {
             key: detail.id, session: detail, draft: drafts[detail.id] || '',
             onDraft: value => setDrafts(prev => ({...prev, [detail.id]: value})),
             onRun: run, onStop: cancel, busy: busy || merging, stopping,
             blocked: batchBlocked, error,
           }),
-          h('div', {className: 'ca-actions'},
-            canAccept && detail.status !== 'awaiting_acceptance' && h(Button, {
-              type: 'button', variant: 'filled',
-              disabled: running(detail.status) || merging, onClick: accept,
-            }, merging ? '合并中…' : '验收通过并合并 PR'),
+          canComplete && h('div', {className: 'ca-actions'},
             h(Button, {
               type: 'button',
-              disabled: !canComplete,
               onClick: () => window.confirm(
                 '核对远端合并状态并清理工作树 ' + detail.worktree_path
                 + '？分支和提交将保留。'

@@ -24,17 +24,17 @@ def connect():
 
 def run_conflict(model, key, prompt, sid, turn, mode):
     import conflict_agent as conflict
-    if not hasattr(conflict, "triage") or not hasattr(conflict, "_acquire_session_lock"):
-        raise ValueError("DeepSeek 冲突处理需要仓库锁及冲突测试模块。")
+    version = int(os.environ["FP_CONFLICT_VERSION"])
     triage = conflict.triage
 
     def check_session(db):
         row = db.execute("SELECT * FROM wb_conflict_session WHERE id=?", (sid,)).fetchone()
         if (not row or mode != "code" or row["cli_id"] != "flowpilot-deepseek"
                 or row["status"] != "running" or not row["repo_lock_held"]
-                or Path(row["worktree_path"]).resolve() != Path.cwd()):
+                or row["repo_lock_version"] != version or not row["repo_lock_cli_path"]
+                or Path(row["repo_lock_cli_path"]).resolve() != Path.cwd()):
             raise ValueError("冲突会话、仓库锁或工作树已变化。")
-        return row
+        return conflict.conflict_lease.check(db, conflict._lock_workspace(dict(row)), sid, version)
 
     with connect() as db:
         session = check_session(db)
@@ -47,7 +47,18 @@ def run_conflict(model, key, prompt, sid, turn, mode):
             with connect() as db:
                 conflict._add_event(db, sid, event["kind"], event["title"], ma._redact(event["detail"])[:1000])
 
-    sandbox = harness.WorkspaceSandbox(
+    class ConflictSandbox(harness.WorkspaceSandbox):
+        def write_file(self, path, content):
+            with connect() as db:
+                check_session(db)
+            return super().write_file(path, content)
+
+        def edit_file(self, path, old_text, new_text):
+            with connect() as db:
+                check_session(db)
+            return super().edit_file(path, old_text, new_text)
+
+    sandbox = ConflictSandbox(
         agent_id=sid, task_id=sid, turn_message_id=turn, actor="conflict_agent",
         worktree_path=str(Path.cwd()), mode=mode, on_event=record,
     )
@@ -66,6 +77,8 @@ def run_conflict(model, key, prompt, sid, turn, mode):
     if changed - allowed:
         raise ValueError("拒绝暂存范围外的改动：" + "、".join(sorted(changed - allowed)))
     if changed:
+        with connect() as db:
+            check_session(db)
         triage._git(Path.cwd(), "--literal-pathspecs", "add", "--", *sorted(changed))
     return outcome.text
 
