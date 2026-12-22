@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import {
   COLUMNS, agentConnection, claimBranchName, decompositionAgentOptions, decompositionPayload,
-  githubAutoSyncWarning, kanbanCacheKey, moveCard, nextPosition, parseTags, sortCards,
+  githubAutoSyncWarning, kanbanCacheKey, kanbanPrDetails, moveCard, nextPosition, parseTags, sortCards,
   suggestedWorktreePath, visibleCards,
 } from './dist/kanban-model.js'
 
@@ -36,6 +36,16 @@ test('需求看板移除工作台入口并提供可恢复、可清空的回收�
   assert.match(source, /确认清空当前看板的回收站/)
   assert.match(source, /\/kanban\/trash\?repo=.*'DELETE'/)
   assert.match(source, /后续同步时重新出现在看板中/)
+})
+
+test('待合并详情使用关联 PR 的编号、标题和原始多行说明，缺失时不混用 Issue 内容', () => {
+  const issue = {github_number: 90, title: '需求标题', detail: '需求说明'}
+  const body = '  第一行\n\n- 第二行 <示例>'
+  assert.deepEqual(kanbanPrDetails({...issue, pr_number: 123, pr_title: '修复看板', pr_body: body}),
+    {heading: 'PR #123', title: '修复看板', body})
+  assert.deepEqual(kanbanPrDetails({...issue, pr_url: 'https://example.test/org/repo/pull/124', pr_body: '  '}),
+    {heading: 'PR #124', title: '暂无 PR 标题', body: '暂无 PR 说明'})
+  assert.equal(kanbanPrDetails(issue).heading, 'PR 详情（暂无编号）')
 })
 
 test('GitHub 自动同步失败时持续生成可见提醒', () => {
