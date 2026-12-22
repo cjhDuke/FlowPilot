@@ -207,18 +207,18 @@ export function createModelSettings(React,glass,Choice,request) {
         h('div',{className:'model-field-row'},field('API Key','key',stored?'已加密保存，输入新密钥可替换':p.clearKey?'保存后清除密钥':'输入 API Key','password'),
           btn('获取模型',()=>probe('models'),{loading:pending==='models'})),
 
-        allCandidateModels.length > 0 && h('div',{className:'model-multi-section',style:{margin:'12px 0',padding:'10px',background:'rgba(255,255,255,0.03)',borderRadius:'8px',border:'1px solid rgba(255,255,255,0.08)'}},
-          h('div',{style:{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:'8px'}},
-            h('span',{style:{fontSize:'13px',fontWeight:'600'}},'启用模型（可多选，勾选后可在首页对话框直接切换）'),
-            h('span',{style:{fontSize:'12px',opacity:0.7}},'已选 ' + (p.models || []).length + ' 个')
+        allCandidateModels.length > 0 && h('div',{className:'model-multi-section'},
+          h('div',{className:'model-multi-head'},
+            h('span',{className:'model-multi-title'},'启用模型（可多选，勾选后可在首页对话框直接切换）'),
+            h('span',{className:'model-multi-count'},'已选 ' + (p.models || []).length + ' 个')
           ),
-          allCandidateModels.length > 6 && h('div',{style:{marginBottom:'8px'}},
+          allCandidateModels.length > 6 && h('div',{className:'model-multi-search'},
             h(Input,{placeholder:'搜索模型...',value:modelSearch,onValueChange:setModelSearch})
           ),
-          h('div',{style:{maxHeight:'150px',overflowY:'auto',display:'flex',flexDirection:'column',gap:'4px'}},
+          h('div',{className:'model-multi-list'},
             filteredCandidateModels.map(mId => {
               const selected = (p.models || []).includes(mId)
-              return h('label',{key:mId,style:{display:'flex',alignItems:'center',gap:'8px',fontSize:'13px',cursor:'pointer',padding:'2px 4px',borderRadius:'4px'}},
+              return h('label',{key:mId,className:'model-option'},
                 h('input',{type:'checkbox',checked:selected,onChange:e => {
                   const checked = e.target.checked
                   let nextModels = checked ? [...new Set([...(p.models || []), mId])] : (p.models || []).filter(id => id !== mId)
@@ -231,8 +231,8 @@ export function createModelSettings(React,glass,Choice,request) {
                   }
                   patch({models: nextModels, model: nextModel})
                 }}),
-                h('span',{style:{flex:1}},mId),
-                p.model === mId && h('span',{style:{fontSize:'11px',opacity:0.7,background:'rgba(255,255,255,0.1)',padding:'1px 4px',borderRadius:'3px'}},'默认')
+                h('span',{className:'model-option-name'},mId),
+                p.model === mId && h('span',{className:'model-option-default'},'默认')
               )
             })
           )

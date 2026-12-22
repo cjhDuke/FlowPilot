@@ -96,6 +96,19 @@ module.exports=async (p,url,shot)=>{
       {models:modelNames}:{ok:true,model:'model-b'}})
   })
   await button('获取模型').click()
+  const modelRows=panel.locator('.model-multi-list label.model-option')
+  await modelRows.first().waitFor()
+  assert.ok(await modelRows.count() >= 40, 'fetched models should appear in the enabled-model list')
+  const modelRowLayout=await modelRows.first().evaluate(row=>{
+    const rowBox=row.getBoundingClientRect()
+    const checkBox=row.querySelector('input[type="checkbox"]').getBoundingClientRect()
+    const nameBox=row.querySelector('.model-option-name').getBoundingClientRect()
+    return {rowWidth:rowBox.width,checkBoxWidth:checkBox.width,nameWidth:nameBox.width}
+  })
+  assert.ok(modelRowLayout.checkBoxWidth >= 14 && modelRowLayout.checkBoxWidth <= 20,
+    'model checkbox must keep a compact hit box')
+  assert.ok(modelRowLayout.nameWidth > modelRowLayout.rowWidth * 0.6,
+    'model name must use the row width instead of being squeezed right')
   const modelsChoice=panel.getByRole('combobox',{name:'可选模型',exact:true})
   await modelsChoice.click()
   const modelsMenu=p.getByRole('listbox',{name:'可选模型',exact:true})
