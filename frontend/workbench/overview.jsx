@@ -2,11 +2,9 @@ import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { createGlisse } from '/vendor/glisse.js'
 import * as runtime from 'react/jsx-runtime'
 import * as dom from 'react-dom'
-import { createControls } from '/controls.js'
 
 const glass = createGlisse(React, runtime, dom)
 const { Button } = glass
-const { Choice } = createControls(React, glass, dom.createPortal, () => null)
 
 const statusLabels = {
   draft: '草稿', running: '运行中', queued: '排队中', produced: '等你验收',
@@ -53,20 +51,6 @@ export function Overview({ token, call, onOpenProject, onOpenTask, onOpenChange 
       if (pollRef.current) clearInterval(pollRef.current)
     }
   }, [loadOverview])
-
-  async function handleConcurrencyChange(v) {
-    try {
-      const res = await call('/scheduler/config', token, {
-        method: 'PUT',
-        body: JSON.stringify({ max_concurrency: Number(v) })
-      })
-      await loadOverview()
-      setActionMessage('并发上限已更新至 ' + (res?.max_concurrency ?? v))
-      setTimeout(() => setActionMessage(''), 3000)
-    } catch (e) {
-      setError(e.message || '更新并发上限失败')
-    }
-  }
 
   async function handleCancelQueue(qId) {
     try {
@@ -131,7 +115,7 @@ export function Overview({ token, call, onOpenProject, onOpenTask, onOpenChange 
   const projects = overviewData?.projects || []
   const recentResults = overviewData?.recent_results || overviewData?.recent || []
   const maxConcurrency = String(
-    overviewData?.max_concurrency ?? schedulerData.max_concurrency ?? 2
+    overviewData?.max_concurrency ?? schedulerData.max_concurrency ?? 5
   )
 
   return (
@@ -144,22 +128,9 @@ export function Overview({ token, call, onOpenProject, onOpenTask, onOpenChange 
           <span className="fp-metric-badge running">运行中: <strong>{runningCount}</strong></span>
           <span className="fp-metric-badge queued">排队中: <strong>{queuedCount}</strong></span>
           <span className="fp-metric-badge inbox">待处理收件箱: <strong>{inbox.length}</strong></span>
+          <span className="fp-metric-badge concurrency">全局并发上限: <strong>{maxConcurrency}</strong></span>
         </div>
         <div className="fp-ov-controls">
-          <label className="fp-ov-choice-label">
-            全局并发上限
-            <Choice
-              aria-label="全局并发上限"
-              value={maxConcurrency}
-              onValueChange={handleConcurrencyChange}
-              items={[
-                { value: '1', label: '并发 1' },
-                { value: '2', label: '并发 2' },
-                { value: '3', label: '并发 3' },
-                { value: '4', label: '并发 4' }
-              ]}
-            />
-          </label>
           <Button size="sm" onClick={loadOverview} disabled={loading}>
             {loading ? '刷新中…' : '刷新'}
           </Button>

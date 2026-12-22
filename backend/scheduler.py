@@ -19,9 +19,9 @@ from fastapi import FastAPI, HTTPException, Request
 current_queue_id: contextvars.ContextVar[str | None] = contextvars.ContextVar("current_queue_id", default=None)
 current_scheduler: contextvars.ContextVar[Any | None] = contextvars.ContextVar("current_scheduler", default=None)
 
-DEFAULT_CONCURRENCY = 2
+DEFAULT_CONCURRENCY = 5
 MIN_CONCURRENCY = 1
-MAX_CONCURRENCY = 4
+MAX_CONCURRENCY = 15
 
 
 def init_scheduler_tables(db_path: Path):

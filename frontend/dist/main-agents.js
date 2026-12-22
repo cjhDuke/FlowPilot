@@ -3,6 +3,11 @@ import {subscribeDrafts, getDraft, setDraftText, beginDraftSend, finishDraftSend
 import {createMainAgentSideChat} from './main-agent-side-chat.js'
 let sessionToken = ''
 
+const CONCURRENCY_OPTIONS = Array.from({length: 15}, (_, index) => {
+  const value = String(index + 1)
+  return {value, label: '并发 ' + value}
+})
+
 async function ensureToken(force = false) {
   if (sessionToken && !force) return sessionToken
   const response = await fetch('/api/workbench/session', {credentials: 'same-origin'})
@@ -835,6 +840,10 @@ export function createMainAgents(React, glass, Choice) {
     const [agents, setAgents] = useState([])
     const [selectedId, setSelectedId] = useState('')
     const [detail, setDetail] = useState(null)
+    const [concurrencyLimit, setConcurrencyLimit] = useState(5)
+    const [concurrencyLoading, setConcurrencyLoading] = useState(true)
+    const [concurrencySaving, setConcurrencySaving] = useState(false)
+    const [concurrencyError, setConcurrencyError] = useState('')
     const [executors, setExecutors] = useState({api: [], cli: []})
     const [loading, setLoading] = useState(true)
     const [detailLoading, setDetailLoading] = useState(false)
@@ -951,6 +960,41 @@ export function createMainAgents(React, glass, Choice) {
       })
     }, [])
 
+    const loadConcurrency = useCallback(async () => {
+      setConcurrencyLoading(true)
+      try {
+        const data = await request('/scheduler/config')
+        const value = Number(data?.max_concurrency)
+        setConcurrencyLimit(Number.isInteger(value) && value >= 1 && value <= 15 ? value : 5)
+        setConcurrencyError('')
+      } catch (problem) {
+        setConcurrencyError(problem.message || '读取调度并发上限失败')
+      } finally {
+        setConcurrencyLoading(false)
+      }
+    }, [])
+
+    async function updateConcurrencyLimit(value) {
+      const next = Number(value)
+      if (!Number.isInteger(next) || next < 1 || next > 15 || next === concurrencyLimit || concurrencySaving) return
+      setConcurrencySaving(true)
+      setConcurrencyError('')
+      try {
+        const data = await request('/scheduler/config', {
+          method: 'PUT',
+          body: JSON.stringify({max_concurrency: next}),
+        })
+        const saved = Number(data?.max_concurrency)
+        const resolved = Number.isInteger(saved) && saved >= 1 && saved <= 15 ? saved : next
+        setConcurrencyLimit(resolved)
+        setNotice(`全局并发上限已更新为 ${resolved}。`)
+      } catch (problem) {
+        setConcurrencyError(problem.message || '更新调度并发上限失败')
+      } finally {
+        setConcurrencySaving(false)
+      }
+    }
+
     const loadAgents = useCallback(async (preferredId = '', silent = false) => {
       if (!silent) setLoading(true)
       try {
@@ -1000,6 +1044,10 @@ export function createMainAgents(React, glass, Choice) {
       })
       return () => { active = false }
     }, [initialAgentId, loadAgents, loadExecutors])
+
+    useEffect(() => {
+      loadConcurrency()
+    }, [loadConcurrency])
 
     const loadDraftAttachments = useCallback(async (agentId) => {
       if (!agentId) return
@@ -1536,6 +1584,19 @@ export function createMainAgents(React, glass, Choice) {
             onClick: syncRequirements,
             disabled: syncing,
           }, syncing ? '同步中…' : '同步需求')),
+        h('section', {className: 'ma-concurrency-control', 'aria-label': '调度器并发上限'},
+          h('div', {className: 'ma-concurrency-head'},
+            h('div', {className: 'ma-concurrency-copy'},
+              h('strong', null, '调度并发上限'),
+              h('span', null, '主 Agent 与子任务共用 · 最高 15')),
+            h(Choice, {
+              'aria-label': '全局并发上限',
+              value: String(concurrencyLimit),
+              items: CONCURRENCY_OPTIONS,
+              disabled: concurrencyLoading || concurrencySaving,
+              onValueChange: updateConcurrencyLimit,
+            })),
+          concurrencyError && h('p', {className: 'ma-concurrency-error', role: 'alert'}, concurrencyError)),
         h('div', {className: 'ma-roster-tabs', role: 'tablist', 'aria-label': '主 Agent 会话范围'},
           h('button', {
             type: 'button',
