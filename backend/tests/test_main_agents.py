@@ -1740,13 +1740,16 @@ def test_codex_cli_resume_failure_is_explicit_and_cancel_keeps_session_stopped(
     assert started.wait(timeout=5)
     cancelled = client.post(f"{WORKBENCH}/main-agents/{agent['id']}/cancel")
     assert cancelled.status_code == 200, cancelled.text
-    assert cancelled.json()["cancelled"] is True
+    assert cancelled.json()["run_status"] == "cancelling"
     detail = client.get(f"{WORKBENCH}/main-agents/{agent['id']}").json()
-    assert detail["status"] == "cancelled"
-    assert detail["run_status"] == "cancelled"
+    assert detail["status"] == "running"
+    assert detail["run_status"] == "cancelling"
     release.set()
-    sleep(0.25)
-    detail = client.get(f"{WORKBENCH}/main-agents/{agent['id']}").json()
+    for _ in range(100):
+        detail = client.get(f"{WORKBENCH}/main-agents/{agent['id']}").json()
+        if detail["status"] == "cancelled":
+            break
+        sleep(0.05)
     assert detail["status"] == "cancelled"
     assert detail["messages"][-1]["metadata"]["event"] == "cancelled"
 

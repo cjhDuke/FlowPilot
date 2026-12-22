@@ -1,4 +1,5 @@
 import {createCliModelField} from './cli-model-field.js'
+import {subscribeDrafts, getDraft, setDraftText, beginDraftSend, finishDraftSend} from './main-agent-drafts.js'
 let sessionToken = ''
 
 async function ensureToken(force = false) {
@@ -649,6 +650,7 @@ export function createMainAgents(React, glass, Choice) {
 
   return function MainAgents({
     initialAgentId = '',
+    onSessionChange,
     onOpenKanban,
     onOpenAgentRules,
     view: controlledView,
@@ -666,12 +668,7 @@ export function createMainAgents(React, glass, Choice) {
     const board = useRef(null)
     const [showTasks, setShowTasks] = useState(false)
     const [notice, setNotice] = useState('')
-    const [drafts, setDrafts] = useState({})
-    const draft = drafts[selectedId]?.text || ''
-    const setDraft = text => setDrafts(items => ({
-      ...items, [selectedId]: {text},
-    }))
-    const [sending, setSending] = useState(false)
+    const {text: draft, sending} = React.useSyncExternalStore(subscribeDrafts, () => getDraft(selectedId))
     const [cancelling, setCancelling] = useState(false)
     const [selectionBusy, setSelectionBusy] = useState('')
     const [permissionBusy, setPermissionBusy] = useState(false)
@@ -761,12 +758,17 @@ export function createMainAgents(React, glass, Choice) {
     }, [])
 
     useEffect(() => {
+      if (initialAgentId && initialAgentId === selectedRef.current) return
       let active = true
       Promise.all([loadExecutors(), loadAgents(initialAgentId)]).catch(problem => {
         if (active) setError(problem.message || String(problem))
       })
       return () => { active = false }
     }, [initialAgentId, loadAgents, loadExecutors])
+
+    useEffect(() => {
+      if (selectedId) onSessionChange?.(selectedId)
+    }, [selectedId, onSessionChange])
 
     useEffect(() => {
       if (!selectedId) return
@@ -939,24 +941,28 @@ export function createMainAgents(React, glass, Choice) {
 
     async function sendMessage(event) {
       event.preventDefault()
-      const content = draft.trim()
-      if (!content || !selectedId || sending || selected?.archived || selected?.workspace_released) return
+      if (!selectedId || !selected?.executor_kind || archived || selected.workspace_released || cancelling
+          || selected.run_status === 'cancelling') return
+      const submitted = beginDraftSend(selectedId)
+      if (!submitted) return
       follow.current = true
-      setSending(true)
       setError('')
+      let accepted = false
       try {
-        await request(`/main-agents/${selectedId}/messages`, {
+        const result = await request(`/main-agents/${encodeURIComponent(selectedId)}/messages`, {
           method: 'POST',
-          body: JSON.stringify({content}),
+          body: JSON.stringify({content: submitted.text.trim()}),
         })
-        setDraft('')
-        setNotice('消息已发给主 Agent，正在后台执行。')
-        await Promise.all([loadDetail(selectedId), loadAgents(selectedId, true)])
+        accepted = true
+        if (selectedRef.current === selectedId) {
+          setNotice(result.followup ? '补充消息已排队，将按顺序接续。' : '消息已进入执行队列。')
+        }
       } catch (problem) {
-        setError(problem.message || String(problem))
+        if (selectedRef.current === selectedId) setError(problem.message || String(problem))
       } finally {
-        setSending(false)
+        finishDraftSend(selectedId, submitted, accepted)
       }
+      if (accepted) await Promise.all([loadDetail(selectedId, true), loadAgents('', true)])
     }
 
     async function openCommit() {
@@ -1114,6 +1120,7 @@ export function createMainAgents(React, glass, Choice) {
     const requirement = packet.requirement || {}
     const workspace = packet.workspace || {}
     const messages = selected?.messages || []
+    const pendingMessages = selected?.pending_messages || []
     const events = selected?.events || []
     const currentTurn = messages.findLast(item => item.role === 'user')
     const latestEvent = events.findLast(item => item.turn_message_id === currentTurn?.id)
@@ -1121,7 +1128,7 @@ export function createMainAgents(React, glass, Choice) {
     useEffect(() => {
       const el = conversation.current
       if (el && follow.current) el.scrollTop = el.scrollHeight
-    }, [selectedId, view, lastMessage?.id])
+    }, [selectedId, view, lastMessage?.id, pendingMessages.at(-1)?.id])
     const tasks = Array.isArray(packet.tasks) ? packet.tasks : []
     const [treeOpen, setTreeOpen] = useState(true)
     const [rosterOpen,setRosterOpen] = useState(false)
@@ -1420,7 +1427,8 @@ export function createMainAgents(React, glass, Choice) {
                     },
                       h('div', {className: 'ma-message-head'},
                         h('strong', null,
-                          message.role === 'user' ? '你'
+                          event === 'followup_cancelled' ? '已取消发送'
+                            : message.role === 'user' ? '你'
                             : message.role === 'assistant' ? '主 Agent'
                               : message.role === 'tool' ? '工具' : '系统'),
                         h('span', null, formatTime(message.created))),
@@ -1453,6 +1461,9 @@ export function createMainAgents(React, glass, Choice) {
                           h('pre', null, task.error || task.result)))
                     }))),
                 h('form', {className: 'ma-composer', onSubmit: sendMessage},
+                  pendingMessages.length > 0 && h('details', null,
+                    h('summary', null, busy ? `待执行消息（${pendingMessages.length}）` : `待执行消息（${pendingMessages.length}），发送后继续`),
+                    h('ol', null, pendingMessages.map(message => h('li', {key: message.id}, message.content)))),
                   busy && h('div', {className: 'ma-thinking ma-live', role: 'status'},
                     h('i', null), h('i', null), h('i', null),
                     h('span', null, selected.run_status === 'cancelling' ? '正在取消执行'
@@ -1464,10 +1475,11 @@ export function createMainAgents(React, glass, Choice) {
                     value: draft,
                     rows: 2,
                     maxLength: 12000,
-                    disabled: busy || archived || selected.workspace_released || !selected.executor_kind,
-                    onChange: event => setDraft(event.target.value),
+                    disabled: archived || selected.workspace_released || !selected.executor_kind,
+                    onChange: event => setDraftText(selectedId, event.target.value),
                     onKeyDown: event => {
-                      if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+                      if (!event.nativeEvent.isComposing && (event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+                        event.preventDefault()
                         event.currentTarget.form?.requestSubmit()
                       }
                     },
@@ -1476,7 +1488,7 @@ export function createMainAgents(React, glass, Choice) {
                       : !selected.executor_kind
                         ? '请先选择 CLI 执行器…'
                         : busy
-                          ? '主 Agent 正在执行上一条消息…'
+                          ? '输入补充消息，当前执行结束后按顺序处理…'
                           : '输入任务、问题或验收要求…',
                     'aria-label': '给主 Agent 发送消息',
                   }),
@@ -1500,12 +1512,13 @@ export function createMainAgents(React, glass, Choice) {
                         size: 'sm',
                         disabled: cancelling || selected.run_status === 'cancelling',
                         onClick: cancelRun,
+                        title: '取消当前执行及待执行消息',
                       }, cancelling || selected.run_status === 'cancelling' ? '取消中…' : '取消执行'),
                       h(Button, {
                         type: 'submit',
                         variant: 'filled',
-                        disabled: busy || archived || selected.workspace_released || !selected.executor_kind || !draft.trim() || sending,
-                        }, sending ? '发送中…' : busy ? '执行中…' : '发送给主 Agent'))))))),
+                        disabled: cancelling || selected.run_status === 'cancelling' || archived || selected.workspace_released || !selected.executor_kind || !draft.trim() || sending,
+                        }, sending ? '发送中…' : busy ? '发送补充消息' : '发送给主 Agent'))))))),
       commitOpen && h(Modal, {open:true, title:'Commit 改动', closeButton:true, dismissible:true, onOpenChange: open => { if (!open && !commitBusy) setCommitOpen(false) }, footer:h('div', {className:'ma-accept-modal-actions'},
         h(Button, {type:'button', disabled:commitBusy, onClick:() => setCommitOpen(false)}, '取消'),
         h(Button, {type:'submit', form:'ma-commit-form', variant:'filled', disabled:commitBusy || !commitForm.title.trim() || (commitMainWorktree && !commitConfirmed)}, commitBusy ? '提交中…' : '确认 Commit'))},
