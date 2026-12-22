@@ -6,7 +6,7 @@ import pytest
 
 import conflict_agent
 import conflict_test_triage as triage
-from test_conflict_resolution import _client, _git, _repo, _requirement
+from test_conflict_resolution import _client, _git, _repo, _requirement, requirement_lock_remote
 
 
 def _write(root, name, content):
@@ -14,7 +14,7 @@ def _write(root, name, content):
 
 
 @pytest.mark.parametrize("failure", ["new", "related", "unrelated"])
-def test_conflict_tests_gate_commit_and_record_followup(tmp_path, monkeypatch, failure):
+def test_conflict_tests_gate_commit_and_record_followup(tmp_path, monkeypatch, failure, requirement_lock_remote):
     client = _client(tmp_path)
     root, worktree = _repo(tmp_path)
     expected_core = 3 if failure != "related" else 4

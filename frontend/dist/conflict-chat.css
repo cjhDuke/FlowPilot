@@ -1,0 +1,28 @@
+.ca-chat { --ma-ink: #173253; --ma-muted: #556f90; margin-block: 12px }
+.ca-chat .ca-thread { min-height: 8rem; max-height: min(48vh, 32rem) }
+.ca-chat .ma-composer textarea { margin: 0 }
+.ca-chat .ma-message time { font-variant-numeric: tabular-nums }
+.ca-chat .ma-message-system { color: #375775; border-color: #d4e2ef; background: #f1f7fc }
+.ca-chat-log { flex-shrink: 0; margin-block: 0; font-size: 13px }
+.ca-chat-log summary { cursor: pointer }
+.ca-chat-log .ca-event { margin-top: 6px }
+.ca-accept-card .ca-actions { align-items: center; margin-top: 8px }
+.ca-batch-instruction {
+  flex: 1;
+  min-width: min(14rem, 100%);
+  padding: 8px 10px;
+  border: 1px solid #b9c7d9;
+  border-radius: 9px;
+  font: inherit;
+}
+.ca-review-notice {
+  position: fixed;
+  right: 24px;
+  bottom: 22px;
+  z-index: 25;
+}
+.fp-run-status + .ca-review-notice { bottom: 74px }
+@media (max-width: 600px) {
+  .ca-review-notice { right: 12px; bottom: 78px }
+  .fp-run-status + .ca-review-notice { bottom: 130px }
+}

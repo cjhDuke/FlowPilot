@@ -774,7 +774,9 @@ def register_scheduler_endpoints(
     connect_fn: Callable,
     db_path: Path,
     check_auth: Callable,
-    scheduler: WorkbenchScheduler
+    scheduler: WorkbenchScheduler,
+    *,
+    cancel_main_agent_turns: Callable | None = None,
 ):
     @app.get("/api/workbench/overview")
     def get_overview(request: Request = None):
@@ -815,7 +817,10 @@ def register_scheduler_endpoints(
             row = conn.execute("SELECT kind, item_id FROM wb_queue WHERE id=?", (queue_id,)).fetchone()
             if not row:
                 raise HTTPException(404, "Queue item not found")
-            return scheduler.request_cancel(row["kind"], row["item_id"])
+        if row["kind"] == "main_agent" and cancel_main_agent_turns:
+            result = cancel_main_agent_turns(row["item_id"], queue_id)
+            return result.get("queue") or {"id": queue_id, "status": result["run_status"]}
+        return scheduler.request_cancel(row["kind"], row["item_id"])
 
     register_recovery_endpoints(app, connect_fn, lambda: scheduler, check_auth=check_auth)
 

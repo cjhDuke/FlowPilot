@@ -1,14 +1,19 @@
+from concurrent.futures import ThreadPoolExecutor
 import json
 import subprocess
 import os
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
+import httpx
+import pytest
 
 import conflict_agent
+import conflict_repo_lock
 import kanban
 import main_agents
 import github_pr
@@ -24,7 +29,10 @@ def test_workspace_uses_origin_without_upstream(monkeypatch, tmp_path):
     monkeypatch.setattr(github_pr, "parse_github_remote", lambda url: origin.copy())
     monkeypatch.setattr(github_pr, "_default_branch", lambda base, remote: "main")
     workspace = github_pr._workspace(tmp_path, require_upstream=True)
-    assert workspace["base"] == origin | {"remote": "origin", "default_branch": "main"}
+    assert workspace["base"] == origin | {
+        "remote": "origin", "default_branch": "main", "git_url": "https://github.com/owner/repo.git",
+    }
+    assert "git_url" not in github_pr._workspace_public(workspace)["base"]
     assert workspace["is_fork"] is False
 
 
@@ -83,6 +91,19 @@ def _repo(tmp_path):
     _git(root, "commit", "-m", "seed")
     _git(root, "worktree", "add", "-b", "feature/conflict", str(worktree), "main")
     return root, worktree
+
+
+@pytest.fixture
+def requirement_lock_remote(tmp_path, monkeypatch):
+    remote = tmp_path / "锁.git"
+    remote.mkdir()
+    _git(remote, "init", "--bare")
+    monkeypatch.setattr(github_pr, "_workspace", lambda repo, require_upstream=False: {
+        "path": Path(repo),
+        "origin": {"full_name": "owner/repo"},
+        "base": {"full_name": "owner/repo", "owner": "owner", "name": "repo", "git_url": str(remote)},
+    })
+    return remote
 
 
 def _requirement(client, root, worktree, **fields):
@@ -965,7 +986,7 @@ def test_manual_merge_replaces_legacy_issue_number_with_real_pr(tmp_path, monkey
     assert requirement["status"] == "done" and requirement["pr_number"] == 36
 
 
-def test_auto_merge_config_no_longer_skips_manual_acceptance(tmp_path, monkeypatch):
+def test_auto_merge_config_no_longer_skips_manual_acceptance(tmp_path, monkeypatch, requirement_lock_remote):
     client = _client(tmp_path)
     root, worktree = _repo(tmp_path)
     req_id = _requirement(client, root, worktree)
@@ -1021,7 +1042,7 @@ def test_github_acceptance_status_survives_stale_issue_refresh(tmp_path, monkeyp
         assert conn.execute("SELECT status FROM requirement WHERE id=?", (card["id"],)).fetchone()[0] == "done"
 
 
-def test_conflict_config_context_run_and_cleanup(tmp_path, monkeypatch):
+def test_conflict_config_context_run_and_cleanup(tmp_path, monkeypatch, requirement_lock_remote):
     client = _client(tmp_path)
     root, worktree = _repo(tmp_path)
     req_id = _requirement(client, root, worktree)
@@ -1058,7 +1079,7 @@ def test_conflict_config_context_run_and_cleanup(tmp_path, monkeypatch):
     protected = conflict_agent.cleanup_worktree_for_branch(str(root), worktree_path=str(root))
     assert not protected["deleted"] and protected["reason"] == "main_repo_protected"
     monkeypatch.setattr(github_pr, "get_pull", lambda *a, **k: {"pull": {
-        "merged": True, "head": {"ref": "feature/conflict"}, "base": {"ref": "main"}}})
+        "merged": True, "head": {"ref": "feature/conflict", "repo": "owner/repo"}, "base": {"ref": "main"}}})
     completed = client.post(f"/api/workbench/conflict-agents/sessions/{session['id']}/complete", json={"force": True})
     assert completed.status_code == 200, completed.text
     assert not worktree.exists() and root.is_dir()
@@ -1068,7 +1089,7 @@ def test_conflict_config_context_run_and_cleanup(tmp_path, monkeypatch):
     assert client.get("/api/kanban").json()[0]["status"] == "done"
 
 
-def test_conflict_events_and_stream_json_result(tmp_path, monkeypatch):
+def test_conflict_events_and_stream_json_result(tmp_path, monkeypatch, requirement_lock_remote):
     client = _client(tmp_path)
     root, worktree = _repo(tmp_path)
     req_id = _requirement(client, root, worktree)
@@ -1145,27 +1166,48 @@ def test_conflict_run_rejects_changed_branch_and_local_edits(tmp_path):
     assert client.post(url, json={}).status_code == 409
 
 def test_conflict_models_follow_harness_catalog_and_preserve_saved_ids(tmp_path, monkeypatch):
+    monkeypatch.setattr(conflict_agent.cli_agents, "_LIVE_MODEL_CACHE", {})
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
     (tmp_path / "config.toml").write_text('model_catalog_json = "routes.json"', encoding="utf-8")
     catalog = tmp_path / "routes.json"
     catalog.write_text(json.dumps({"models": [{"slug": "local/one"}]}), encoding="utf-8")
     client = _client(tmp_path)
     root = "/api/workbench"
-    assert client.put(root + "/conflict-agents/config", json={"cli_id": "codex", "model": "saved"}).is_success
-    assert client.post(root + "/main-agent-rules/cli-presets", json={
-        "base_executor_id": "codex", "display_name": "Local preset", "model": "preset",
-    }).is_success
-
-    def codex_models():
-        response = client.get(root + "/conflict-agents/config")
+    config_url = root + "/conflict-agents/config"
+    assert client.put(config_url, json={"cli_id": "codex", "model": "saved"}).is_success
+    for cli_id, name, model in [
+        ("codex", "Local preset", "preset"),
+        ("codex", "Duplicate preset", "preset"),
+        ("claude", "Claude preset", "claude-only"),
+    ]:
+        response = client.post(root + "/main-agent-rules/cli-presets", json={
+            "base_executor_id": cli_id, "display_name": name, "model": model,
+        })
         assert response.is_success, response.text
-        return next(row["models"] for row in response.json()["clis"] if row["id"] == "codex")
 
-    assert codex_models() == ["local/one", "preset", "saved"]
+    def conflict_models():
+        response = client.get(config_url)
+        assert response.is_success, response.text
+        return {row["id"]: row["models"] for row in response.json()["clis"]}
+
+    def main_codex():
+        response = client.get(root + "/main-agent-rules")
+        assert response.is_success, response.text
+        return next(row for row in response.json()["candidates"]["cli"] if row["id"] == "codex")
+
+    models = conflict_models()
+    assert models["codex"] == ["local/one", "preset", "saved"]
+    assert models["claude"] == ["claude-only"]
+    assert main_codex()["recommended_models"] == ["local/one"]
+
     catalog.write_text(json.dumps({"models": [{"slug": "local/two"}]}), encoding="utf-8")
-    candidates = client.get(root + "/main-agent-rules").json()["candidates"]["cli"]
-    assert next(row for row in candidates if row["id"] == "codex")["models"] == ["local/two", "preset"]
-    assert codex_models() == ["local/two", "preset", "saved"]
+    assert main_codex()["models"] == ["local/two", "preset"]
+    assert conflict_models()["codex"] == ["local/two", "preset", "saved"]
+
+    catalog.write_text(json.dumps({"models": [{"slug": "local/two"}, {"slug": "preset"}]}), encoding="utf-8")
+    assert client.put(config_url, json={"model": "preset"}).is_success
+    assert conflict_models()["codex"] == ["local/two", "preset"]
 
 
 def _remote_batch_fixture(client, tmp_path, monkeypatch, numbers=(7,), head_repo="me/repo"):
@@ -1205,7 +1247,7 @@ def _remote_batch_fixture(client, tmp_path, monkeypatch, numbers=(7,), head_repo
         "upstream": {"full_name": "upstream/repo", "remote": "upstream", "default_branch": "main"},
         "base": {
             "full_name": "upstream/repo", "remote": "upstream",
-            "default_branch": "main", "owner": "upstream", "name": "repo",
+            "default_branch": "main", "owner": "upstream", "name": "repo", "git_url": str(remote),
         },
         "is_fork": True,
     }
@@ -1285,13 +1327,17 @@ def test_remote_batch_stops_for_acceptance_then_advances_after_merge(tmp_path, m
 
     monkeypatch.setattr(conflict_agent, "_publish_remote_resolution", fake_publish)
     merges = []
-    monkeypatch.setattr(
-        conflict_agent.github_pr, "merge_pull",
-        lambda conn, number, body: merges.append(number) or {
+
+    def fake_merge(conn, number, body, *, conflict_owner, conflict_repo):
+        assert conflict_repo == "upstream/repo"
+        conflict_repo_lock.release_after_merge(github_pr._workspace(body.repo), conflict_owner)
+        merges.append(number)
+        return {
             "merged": True, "worktree_cleanup": {"deleted": False},
             "pull": {"html_url": f"https://github.test/pull/{number}"},
-        },
-    )
+        }
+
+    monkeypatch.setattr(conflict_agent.github_pr, "merge_pull", fake_merge)
     created = client.post("/api/workbench/conflict-agents/batches", json={
         "repo": str(root), "pr_numbers": [7, 8],
     })
@@ -1351,7 +1397,12 @@ def test_external_fork_uses_maintainer_delivery_pr_and_closes_original(tmp_path,
             (requirement["id"],),
         )
         conn.commit()
-    client.app.state.workbench_scheduler.enqueue = lambda **kwargs: {"id": "q"}
+    queued = []
+    client.app.state.workbench_scheduler.enqueue = lambda **kwargs: queued.append(kwargs)
+    monkeypatch.setattr(conflict_agent, "_build_env_overrides", lambda *args: {})
+    monkeypatch.setattr(conflict_agent, "run_cli_harness", lambda **kwargs: SimpleNamespace(
+        ok=True, text="solved", error="", status="completed",
+    ))
     created = client.post("/api/workbench/conflict-agents/batches", json={
         "repo": str(root), "pr_numbers": [7],
     })
@@ -1364,37 +1415,27 @@ def test_external_fork_uses_maintainer_delivery_pr_and_closes_original(tmp_path,
     monkeypatch.setattr(conflict_agent.github_pr, "create_pull", lambda conn, body: published.append(body) or {
         "number": 99, "html_url": "https://github.test/pull/99",
     })
-    with client.app.state.connect() as conn:
-        raw = dict(conn.execute(
-            "SELECT * FROM wb_conflict_session WHERE id=?", (session["id"],),
-        ).fetchone())
-        tip = conflict_agent._publish_remote_resolution(conn, raw)
-        conn.commit()
-        updated = dict(conn.execute(
-            "SELECT * FROM wb_conflict_session WHERE id=?", (session["id"],),
-        ).fetchone())
-    assert tip == updated["pr_head_sha"]
+    queued.pop()["runner"]()
+    updated = client.get(f"/api/workbench/conflict-agents/sessions/{session['id']}").json()["session"]
+    assert updated["status"] == "awaiting_acceptance" and updated["repo_lock_held"]
+    assert _sha == updated["pr_head_sha"]
     assert updated["delivery_pr_number"] == 99
     assert updated["delivery_head"] == updated["branch"]
     assert published and published[0].head == updated["branch"] and published[0].push
 
     merges, closed = [], []
-    monkeypatch.setattr(
-        conflict_agent.github_pr, "merge_pull",
-        lambda conn, number, body: merges.append(number) or {
-            "merged": True, "worktree_cleanup": {"deleted": False}, "pull": {},
-        },
-    )
+    def fake_merge(conn, number, body, *, conflict_owner, conflict_repo):
+        assert conflict_repo == "upstream/repo"
+        assert conflict_repo_lock.current(github_pr._workspace(body.repo)) == conflict_owner
+        conflict_repo_lock.release_after_merge(github_pr._workspace(body.repo), conflict_owner)
+        merges.append(number)
+        return {"merged": True, "worktree_cleanup": {"deleted": False}, "pull": {}}
+
+    monkeypatch.setattr(conflict_agent.github_pr, "merge_pull", fake_merge)
     monkeypatch.setattr(
         conflict_agent.github_pr, "update_pull",
         lambda conn, number, body: closed.append((number, body.state)) or {"state": body.state},
     )
-    with client.app.state.connect() as conn:
-        conn.execute(
-            "UPDATE wb_conflict_session SET status='awaiting_acceptance' WHERE id=?",
-            (session["id"],),
-        )
-        conn.commit()
     accepted = client.post(
         f"/api/workbench/conflict-agents/sessions/{session['id']}/accept",
         json={"method": "merge"},
@@ -1407,3 +1448,153 @@ def test_external_fork_uses_maintainer_delivery_pr_and_closes_original(tmp_path,
             (requirement["id"],),
         ).fetchone()
     assert tuple(linked) == ("done", 99, "https://github.test/pull/99")
+
+
+def test_repo_lock_survives_agent_failure_and_retries_release(tmp_path, monkeypatch, requirement_lock_remote):
+    first_path, second_path = tmp_path / "first", tmp_path / "second"
+    for path in (first_path, second_path):
+        path.mkdir()
+    first, second = _client(first_path), _client(second_path)
+    first_repo, first_tree = _repo(first_path)
+    second_repo, second_tree = _repo(second_path)
+    prefix = "/api/workbench/conflict-agents"
+    first_id = first.post(f"{prefix}/from-requirement/{_requirement(first, first_repo, first_tree)}").json()["session"]["id"]
+    second_id = second.post(f"{prefix}/from-requirement/{_requirement(second, second_repo, second_tree)}").json()["session"]["id"]
+    workspace = github_pr._workspace(first_repo)
+    tip = conflict_agent.git_tree._head(first_tree)["sha"]
+    paths = []
+    agent_ok = False
+
+    def harness_run(**kwargs):
+        paths.append(Path(kwargs["worktree_path"]).resolve())
+        return SimpleNamespace(ok=agent_ok, text="agent", error="" if agent_ok else "test failure", status="completed")
+
+    monkeypatch.setattr(conflict_agent, "_build_env_overrides", lambda *args: {})
+    monkeypatch.setattr(conflict_agent, "run_cli_harness", harness_run)
+    for client in (first, second):
+        client.app.state.workbench_scheduler.enqueue = lambda **kwargs: kwargs["runner"]()
+    monkeypatch.setattr(github_pr, "_read_connection", lambda conn: "")
+    monkeypatch.setattr(github_pr, "_sync_after_merge", lambda *args: {})
+    merged = False
+    allow_merge = False
+    put_count = 0
+
+    def fake_api(request):
+        nonlocal merged, put_count
+        if request.method == "PUT":
+            put_count += 1
+            assert conflict_repo_lock.current(workspace) == owner
+            if not allow_merge:
+                return httpx.Response(409, json={"message": "checks pending"})
+            assert json.loads(request.content)["sha"] == tip
+            merged = True
+            return httpx.Response(200, json={"merged": True, "sha": "f" * 40})
+        if "/git/matching-refs/" in request.url.path:
+            return httpx.Response(200, json=[{"ref": conflict_repo_lock.REF}] if conflict_repo_lock.current(workspace) else [])
+        if request.url.path.endswith("/pulls/42"):
+            return httpx.Response(200, json={
+                "number": 42, "state": "closed" if merged else "open", "merged": merged,
+                "head": {"ref": "feature/conflict", "sha": tip, "repo": {"full_name": "owner/repo"}},
+                "base": {"ref": "main", "repo": {"full_name": "owner/repo"}},
+            })
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    monkeypatch.setattr(github_pr, "_make_client", lambda token: httpx.Client(
+        base_url="https://api.github.test", transport=httpx.MockTransport(fake_api), trust_env=False,
+    ))
+
+    def run(client, sid):
+        response = client.post(f"{prefix}/sessions/{sid}/run", json={})
+        assert response.status_code == 202, response.text
+        return client.get(f"{prefix}/sessions/{sid}").json()["session"]
+
+    first_attempt = run(first, first_id)
+    owner = conflict_repo_lock.current(workspace)
+    assert first_attempt["status"] == "failed" and first_attempt["repo_lock_held"] and owner
+    other = run(second, second_id)
+    assert other["status"] == "failed" and "持锁" in other["last_error"]
+    assert not other["repo_lock_oid"] and paths == [first_tree.resolve()]
+    bypass = second.post("/api/github/pulls/42/merge", json={"repo": str(second_repo), "confirm": True})
+    assert bypass.status_code == 409 and put_count == 0
+
+    restarted = _client(first_path)
+    restarted.app.state.workbench_scheduler.enqueue = lambda **kwargs: kwargs["runner"]()
+    agent_ok = True
+    assert run(restarted, first_id)["status"] == "awaiting_acceptance"
+    assert conflict_repo_lock.current(workspace) == owner
+    accept_url = f"{prefix}/sessions/{first_id}/accept"
+    assert restarted.post(accept_url, json={}).status_code == 409
+    assert conflict_repo_lock.current(workspace) == owner
+
+    allow_merge = True
+    release = conflict_repo_lock.release_after_merge
+
+    def reject_release(*args):
+        raise conflict_repo_lock.LockError("模拟 Git hook 拒绝删除", 502)
+
+    monkeypatch.setattr(conflict_repo_lock, "release_after_merge", reject_release)
+    failed_release = restarted.post(accept_url, json={})
+    assert failed_release.status_code == 502 and "PR 已合并" in failed_release.json()["detail"]
+    assert conflict_repo_lock.current(workspace) == owner
+    monkeypatch.setattr(conflict_repo_lock, "release_after_merge", release)
+    accepted = restarted.post(accept_url, json={})
+    assert accepted.status_code == 200, accepted.text
+    assert put_count == 2 and not accepted.json()["session"]["repo_lock_held"]
+    assert not conflict_repo_lock.current(workspace)
+    assert run(second, second_id)["repo_lock_held"]
+
+
+def test_repo_lock_git_hooks_and_compare_and_swap(tmp_path, monkeypatch, requirement_lock_remote):
+    other = tmp_path / "second"
+    other.mkdir()
+    first_path, _ = _repo(tmp_path)
+    second_path, _ = _repo(other)
+    first = github_pr._workspace(first_path)
+    second = github_pr._workspace(second_path)
+    first_owner = conflict_repo_lock.new_owner(first_path, "first", 42)
+    second_owner = conflict_repo_lock.new_owner(second_path, "second", 43)
+
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    hook = hooks / "pre-push"
+    hook.write_bytes(b"#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    _git(first_path, "config", "core.hooksPath", str(hooks))
+    with pytest.raises(conflict_repo_lock.LockNotAcquired):
+        conflict_repo_lock.acquire(first, first_owner)
+    assert not conflict_repo_lock.current(first)
+    _git(first_path, "config", "--unset", "core.hooksPath")
+
+    push = conflict_repo_lock._push
+    race = threading.Barrier(2)
+
+    def competing_push(*args):
+        race.wait(timeout=10)
+        return push(*args)
+
+    def acquire(workspace, owner):
+        try:
+            conflict_repo_lock.acquire(workspace, owner)
+        except conflict_repo_lock.LockNotAcquired:
+            return None
+        return workspace, owner
+
+    monkeypatch.setattr(conflict_repo_lock, "_push", competing_push)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = [pool.submit(acquire, first, first_owner), pool.submit(acquire, second, second_owner)]
+        winners = [result for task in results if (result := task.result())]
+    assert len(winners) == 1
+    winner, owner = winners[0]
+    successor, next_owner = (second, second_owner) if owner == first_owner else (first, first_owner)
+    assert conflict_repo_lock.current(winner) == owner
+
+    def replace_before_stale_delete(workspace, expected, source):
+        assert push(winner, owner, "").returncode == 0
+        assert push(successor, "", next_owner).returncode == 0
+        stale_delete = push(workspace, expected, source)
+        assert stale_delete.returncode != 0
+        return stale_delete
+
+    monkeypatch.setattr(conflict_repo_lock, "_push", replace_before_stale_delete)
+    conflict_repo_lock.release_after_merge(winner, owner)
+    assert conflict_repo_lock.current(successor) == next_owner

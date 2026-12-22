@@ -211,7 +211,7 @@ def test_codex_main_turn_uses_dynamic_tools_and_filters_hidden_reasoning(tmp_pat
     result = codex_main_agent.run_turn(
         worktree=str(worktree),
         mode="readonly",
-        developer_instructions="FlowPilot rules",
+        developer_instructions="你是本轮主 Agent，可以主动调用 delegate_task。",
         user_input="请派发子任务。",
         tools=[{
             "type": "function",
@@ -244,6 +244,7 @@ def test_codex_main_turn_uses_dynamic_tools_and_filters_hidden_reasoning(tmp_pat
     assert thread_start["params"]["ephemeral"] is False
     assert thread_start["params"]["sandbox"] == "read-only"
     assert thread_start["params"]["dynamicTools"][0]["name"] == "delegate_task"
+    assert thread_start["params"]["developerInstructions"] == "你是本轮主 Agent，可以主动调用 delegate_task。"
     turn_start = next(item for item in sent if item.get("method") == "turn/start")
     assert turn_start["params"]["sandboxPolicy"] == {
         "type": "readOnly",
@@ -281,7 +282,7 @@ def test_codex_main_turn_resumes_workspace_session_and_enforces_workspace_write(
     result = codex_main_agent.run_turn(
         worktree=str(worktree),
         mode="code",
-        developer_instructions="rules",
+        developer_instructions="你是本轮主 Agent，可以主动调用 delegate_task。",
         user_input="继续。",
         tools=[],
         application_context={"flowpilot_task_routes": "最新路由表"},
@@ -300,6 +301,7 @@ def test_codex_main_turn_resumes_workspace_session_and_enforces_workspace_write(
     assert resume["params"]["permissions"] == ":workspace"
     assert "sandbox" not in resume["params"]
     assert resume["params"]["excludeTurns"] is True
+    assert resume["params"]["developerInstructions"] == "你是本轮主 Agent，可以主动调用 delegate_task。"
     turn_start = next(item for item in sent if item.get("method") == "turn/start")
     assert turn_start["params"]["sandboxPolicy"] == {
         "type": "workspaceWrite",
@@ -533,3 +535,49 @@ def test_codex_main_turn_times_out_and_interrupts(tmp_path):
         item.get("method") == "turn/interrupt"
         for item in stdin.messages
     )
+
+@pytest.mark.parametrize("ephemeral", [True, False])
+def test_conversation_only_checks_thread_and_disables_action_features(tmp_path, ephemeral):
+    from codex_rpc import ProtocolError
+
+    workspace = tmp_path.resolve()
+    process = FakeProcess(io.BytesIO(lines(
+        {"id": 1, "result": {}},
+        {"id": 2, "result": thread_result(workspace, ephemeral=ephemeral)},
+        {"id": 3, "result": {"turn": {"id": "turn-side"}}},
+        {"method": "turn/completed", "params": {
+            "threadId": "thread-main",
+            "turn": {"id": "turn-side", "status": "completed", "items": [
+                {"type": "agentMessage", "id": "message-side", "text": "临时答复"},
+            ]},
+        }},
+    )))
+    captured = {}
+
+    def make_process(args, **kwargs):
+        captured["args"] = args
+        return process
+
+    def run():
+        return codex_main_agent.run_turn(
+            worktree=str(workspace), mode="readonly", developer_instructions="仅回答",
+            user_input="测试", tools=[], ephemeral=True, conversation_only=True,
+            binary="fake-codex", process_factory=make_process, timeout=5,
+        )
+
+    if ephemeral:
+        assert run()["reply"] == "临时答复"
+    else:
+        with pytest.raises(ProtocolError, match="临时线程"):
+            run()
+
+    args = captured["args"]
+    disabled = {args[i + 1] for i, arg in enumerate(args) if arg == "--disable"}
+    assert {"memories", "shell_tool", "unified_exec", "hooks", "plugins", "multi_agent"} <= disabled
+    assert "mcp_servers={}" in args
+    sent = [json.loads(line) for line in process.stdin.getvalue().splitlines()]
+    assert not any(item.get("method") == "thread/resume" for item in sent)
+    start = next(item for item in sent if item.get("method") == "thread/start")
+    assert start["params"]["ephemeral"] is True
+    assert start["params"]["dynamicTools"] == []
+    assert any(item.get("method") == "turn/start" for item in sent) == ephemeral

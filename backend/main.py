@@ -9,6 +9,7 @@ from graphlib import TopologicalSorter
 from pathlib import Path
 from time import perf_counter, time
 from typing import Literal
+from urllib.parse import urlsplit
 from uuid import UUID, uuid4, uuid5
 
 import httpx
@@ -160,6 +161,33 @@ class SavedProfile(providers.Connection):
     name: str = Field(min_length=1, max_length=100)
     models: list[str] = Field(max_length=5000)
     custom: bool
+
+
+class DeepSeekSetup(Contract):
+    effort: Literal["low", "high", "max"] = "high"
+    default_mode: Literal["readonly", "code"] = "readonly"
+    as_main: bool = True
+    as_child: bool = True
+    auto_route: bool = True
+
+
+def install_deepseek(conn, profile_id, setup):
+    stamp = main_agents.now()
+    conn.execute("""INSERT INTO wb_main_agent_rule
+        (kind,executor_id,display_name,model,enabled,source,main_mode,updated,intelligence,
+         reasoning_effort,api_mode,api_profile_id)
+        VALUES ('cli','flowpilot-deepseek','DeepSeek CLI · 百炼','deepseek-v4.1-flash',
+                1,'DeepSeek','code',?,9,?,'provider',?)
+        ON CONFLICT(kind,executor_id) DO UPDATE SET enabled=1,model=excluded.model,
+        reasoning_effort=excluded.reasoning_effort,api_mode='provider',
+        api_profile_id=excluded.api_profile_id,updated=excluded.updated""",
+        (stamp, setup.effort, profile_id))
+    conn.execute("INSERT OR REPLACE INTO wb_deepseek_setup VALUES(1,?,?,?,?)",
+                 (setup.default_mode, setup.as_main, setup.as_child, setup.auto_route))
+    if setup.auto_route:
+        conn.execute("""UPDATE wb_main_agent_route SET preferred_kind='cli',
+                       preferred_id='flowpilot-deepseek',updated=?
+                       WHERE preferred_id='' AND fallbacks='[]'""", (stamp,))
 
 
 class ModelSettings(Contract):
@@ -420,22 +448,56 @@ def create_app(database, *, start_auto_sync=False):
 
     @app.put("/api/settings/models", status_code=204)
     def save_models(settings: ModelSettings, request: Request, clear_key: bool = False):
+        return persist_models(settings, request, clear_key)
+
+    @app.get("/api/settings/deepseek")
+    def deepseek_settings():
+        with connect() as conn:
+            rule = conn.execute("""SELECT api_profile_id,reasoning_effort FROM wb_main_agent_rule
+                WHERE kind='cli' AND executor_id='flowpilot-deepseek'""").fetchone()
+            row = conn.execute("SELECT * FROM wb_deepseek_setup WHERE id=1").fetchone()
+            options = DeepSeekSetup()
+            if row:
+                options = DeepSeekSetup(default_mode=row["default_mode"], as_main=bool(row["as_main"]),
+                                        as_child=bool(row["as_child"]), auto_route=bool(row["auto_route"]))
+            if rule and rule["reasoning_effort"] in ("low", "high", "max"):
+                options.effort = rule["reasoning_effort"]
+            return {"profile_id": rule["api_profile_id"] if rule else "", "setup": options}
+
+    @app.put("/api/settings/deepseek", status_code=204)
+    def save_deepseek(settings: ModelSettings, setup: DeepSeekSetup, request: Request):
+        if not (setup.as_main or setup.as_child) or (setup.auto_route and not setup.as_child):
+            raise HTTPException(422, "请选择执行器用途，自动路由需要启用子 Agent。")
+        return persist_models(settings, request, False, setup)
+
+    def persist_models(settings, request, clear_key, setup=None):
         if settings.activeId not in {p.id for p in settings.profiles}:
             raise HTTPException(422, "当前供应商不存在。")
         if len({p.id for p in settings.profiles}) != len(settings.profiles):
             raise HTTPException(422, "供应商编号重复。")
+        active = next(p for p in settings.profiles if p.id == settings.activeId)
+        if setup:
+            url = urlsplit(active.base_url)
+            if (active.protocol != "openai" or active.model != "deepseek-v4.1-flash"
+                    or url.scheme != "https" or not (url.hostname or "").endswith(".maas.aliyuncs.com")
+                    or url.path.rstrip("/") != "/compatible-mode/v1"):
+                raise HTTPException(422, "请使用百炼工作空间的兼容地址和 DeepSeek V4.1 Flash。")
+            test_connection(ProviderRequest(connection=active), request)
         with connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             key_store.prune(conn, settings.profiles)
-            active = next(p for p in settings.profiles if p.id == settings.activeId)
             if clear_key:
                 key_store.delete(conn, active.id)
-            elif request.headers.get("Authorization"):
+            elif request.headers.get("Authorization") and not (
+                setup and request.headers["Authorization"].split()[-1].startswith("fpkey_")
+            ):
                 try:
                     key_store.save(conn, active.id, active, request_model_key(request))
                 except key_store.KeyStoreError:
                     raise HTTPException(500, "Windows 无法加密保存密钥，请重试。") from None
             conn.execute("INSERT OR REPLACE INTO model_settings VALUES(1,?)", (settings.model_dump_json(),))
+            if setup:
+                install_deepseek(conn, active.id, setup)
         return Response(status_code=204)
 
     @app.post("/api/providers/models")

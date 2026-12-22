@@ -631,3 +631,19 @@ def test_integration_report_tracks_remaining_files_and_latest_test(tmp_path, mon
     assert "-<<<<<<< ours" in report["changes"][0]["diff"]
     assert "+A + B" in report["changes"][0]["diff"]
     conn.close()
+
+@pytest.mark.parametrize("level", ["low", "high", "max"])
+def test_deepseek_effort_reaches_bailian_and_stays_out_of_other_providers(level):
+    cli = next(c for c in cli_agents.BUILTIN_AGENTS if c["id"] == "flowpilot-deepseek")
+    args = cli_agents.build_cli_args(cli, "test", ".", mode="readonly",
+                                     model="deepseek-v4.1-flash", reasoning_effort=level)
+    assert args[args.index("--mode") + 1] == "readonly"
+    assert args[args.index("--effort") + 1] == level
+    connection = providers.Connection(protocol="openai", model="deepseek-v4.1-flash",
+        base_url="https://sample.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+        reasoning_effort=level)
+    _, body, _ = providers._completion_request(connection, "test-only-credential", [], 256, {})
+    assert body["reasoning_effort"] == level and body["enable_thinking"] is True
+    _, other, _ = providers._completion_request(connection.model_copy(update={"model":"other"}),
+                                                 "test-only-credential", [], 256, {})
+    assert other["enable_thinking"] is False

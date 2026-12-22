@@ -220,6 +220,10 @@
   flex-direction: column;
   gap: 16px;
 }
+.deepseek-setup {display:grid;gap:12px}
+.deepseek-setup label {display:grid;gap:5px;font-size:14px}
+.deepseek-setup label>.lg-input {width:100%;max-width:none}
+.deepseek-setup small {color:#445674;line-height:1.5}
 .model-settings-form-container {
   display: flex;
   flex-direction: column;

@@ -91,6 +91,8 @@ def run_api_harness(
             assistant_msg = {"role": "assistant", "content": content}
             if tool_calls:
                 assistant_msg["tool_calls"] = tool_calls
+                if message.get("reasoning_content"):
+                    assistant_msg["reasoning_content"] = message["reasoning_content"]
             current_messages.append(assistant_msg)
 
             if tool_calls:
