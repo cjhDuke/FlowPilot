@@ -21,7 +21,7 @@ import git_tree
 import key_store
 import kanban
 import main_agents
-from harness.cli_runner import run_cli_harness
+from harness.cli_runner import aggregate_cli_events, run_cli_harness
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS wb_conflict_agent_config (
@@ -63,7 +63,8 @@ CREATE TABLE IF NOT EXISTS wb_conflict_message (
 );
 CREATE TABLE IF NOT EXISTS wb_conflict_event (
  id TEXT PRIMARY KEY, session_id TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'progress',
- title TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '', created TEXT NOT NULL
+ title TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '',
+ data TEXT NOT NULL DEFAULT '{}', created TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS wb_conflict_batch (
  id TEXT PRIMARY KEY, repo_root TEXT NOT NULL DEFAULT '', instruction TEXT NOT NULL DEFAULT '',
@@ -114,6 +115,11 @@ def _init(conn):
     for name, ddl in additions.items():
         if name not in session_columns:
             conn.execute(f"ALTER TABLE wb_conflict_session ADD COLUMN {name} {ddl}")
+    event_columns = {
+        row[1] for row in conn.execute("PRAGMA table_info(wb_conflict_event)")
+    }
+    if "data" not in event_columns:
+        conn.execute("ALTER TABLE wb_conflict_event ADD COLUMN data TEXT NOT NULL DEFAULT '{}'")
     conn.execute("INSERT OR IGNORE INTO wb_conflict_agent_config(id,updated) VALUES(1,?)", (_now(),))
 
 
@@ -152,9 +158,15 @@ def _events(conn, sid, limit=200):
     return [dict(r) for r in conn.execute("SELECT * FROM wb_conflict_event WHERE session_id=? ORDER BY created DESC,id DESC LIMIT ?", (sid, limit))][::-1]
 
 
-def _add_event(conn, sid, kind, title, detail="", *, commit=True):
-    conn.execute("INSERT INTO wb_conflict_event(id,session_id,kind,title,detail,created) VALUES(?,?,?,?,?,?)",
-                 (str(uuid4()), sid, kind, title or "", detail or "", _now()))
+def _add_event(conn, sid, kind, title, detail="", *, commit=True, data=None):
+    conn.execute(
+        "INSERT INTO wb_conflict_event(id,session_id,kind,title,detail,data,created) "
+        "VALUES(?,?,?,?,?,?,?)",
+        (
+            str(uuid4()), sid, kind, title or "", detail or "",
+            json.dumps(data or {}, ensure_ascii=False), _now(),
+        ),
+    )
     if commit:
         conn.commit()
 
@@ -1136,21 +1148,38 @@ def register(router: APIRouter, connect, database, wb_scheduler):
                             kind = str(ev.get("kind", "progress"))
                             title = str(ev.get("title", ""))
                             detail = str(ev.get("detail", ""))
-                            raw = str((ev.get("data") or {}).get("raw_line") or ev.get("detail") or "")
+                            data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+                            raw = str(data.get("raw_line") or ev.get("detail") or "")
                             if not detail.strip():
                                 return
                             if cli == "claude":
-                                for parsed_kind, parsed_title, parsed_detail in _parse_claude_stream_line(raw):
+                                parsed_events = _parse_claude_stream_line(raw)
+                                for parsed_kind, parsed_title, parsed_detail in parsed_events:
                                     if parsed_kind == "result":
                                         final_result_text = parsed_detail
                                     with connect() as ev_db:
                                         _add_event(
                                             ev_db, session_id, parsed_kind,
-                                            parsed_title, parsed_detail[:2000],
+                                            parsed_title, parsed_detail[:6000],
+                                            data={"source": "claude_stream"},
                                         )
-                            elif kind in ("command", "file_change", "error", "progress"):
+                                if not parsed_events and kind in (
+                                    "progress", "error", "command", "file_change", "status",
+                                ):
+                                    with connect() as ev_db:
+                                        _add_event(
+                                            ev_db, session_id, kind, title,
+                                            detail[:6000], data=data,
+                                        )
+                            elif kind in (
+                                "text", "command", "file_change", "error", "progress",
+                                "status", "tool_call",
+                            ):
                                 with connect() as ev_db:
-                                    _add_event(ev_db, session_id, kind, title, detail[:2000])
+                                    _add_event(
+                                        ev_db, session_id, kind, title,
+                                        detail[:6000], data=data,
+                                    )
                         except Exception:
                             pass
 
@@ -1181,11 +1210,56 @@ def register(router: APIRouter, connect, database, wb_scheduler):
                         on_event=on_event, on_process=on_process,
                         extra_args=extra_args, timeout=900,
                     )
+                    if cli == "codex" and not final_result_text:
+                        metadata = getattr(outcome, "metadata", {}) or {}
+                        if metadata.get("structured"):
+                            final_result_text = str(outcome.text or "").strip()
+                        else:
+                            parsed_codex = cli_agents.parse_codex_output(outcome.text or "")
+                            final_result_text = str(parsed_codex.get("text") or "").strip()
+                            if parsed_codex.get("structured"):
+                                for parsed_event in aggregate_cli_events(
+                                    parsed_codex.get("events") or []
+                                ):
+                                    parsed_detail = str(parsed_event.get("detail") or "")
+                                    if not parsed_detail.strip():
+                                        continue
+                                    with connect() as ev_db:
+                                        _add_event(
+                                            ev_db, session_id,
+                                            str(parsed_event.get("kind") or "progress"),
+                                            str(parsed_event.get("title") or ""),
+                                            parsed_detail[:6000],
+                                            data=parsed_event.get("data") or {},
+                                        )
                     if cli == "claude" and not final_result_text and outcome.text:
+                        parsed_events = []
                         for line in outcome.text.splitlines():
-                            for parsed_kind, _, parsed_detail in _parse_claude_stream_line(line):
-                                if parsed_kind == "result":
-                                    final_result_text = parsed_detail
+                            parsed_events.extend(_parse_claude_stream_line(line))
+                        for parsed_kind, _, parsed_detail in parsed_events:
+                            if parsed_kind == "result":
+                                final_result_text = parsed_detail
+                        raw_events = [
+                            {
+                                "kind": parsed_kind,
+                                "title": parsed_title,
+                                "detail": parsed_detail,
+                                "data": {"source": "claude_stream"},
+                            }
+                            for parsed_kind, parsed_title, parsed_detail in parsed_events
+                        ]
+                        for parsed_event in aggregate_cli_events(raw_events):
+                            parsed_detail = str(parsed_event.get("detail") or "")
+                            if not parsed_detail.strip():
+                                continue
+                            with connect() as ev_db:
+                                _add_event(
+                                    ev_db, session_id,
+                                    str(parsed_event.get("kind") or "progress"),
+                                    str(parsed_event.get("title") or ""),
+                                    parsed_detail[:6000],
+                                    data=parsed_event.get("data") or {},
+                                )
                     if cli == "claude" and not final_result_text:
                         outcome_text = outcome.text or ""
                         is_stream_json = any(
