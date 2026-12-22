@@ -835,8 +835,9 @@ def _merge_pr(conn, s, method="merge", *, expected_sha=""):
     repo = s["repo_root"]
     report = triage.load(conn, s["id"], repo)
     if report:
-        if s["status"] != "awaiting_acceptance" or report["status"] != "passed" or not s["pr_head_sha"]:
-            raise HTTPException(409, "冲突测试通过并推送后才能验收合并。")
+        if (s["status"] != "awaiting_acceptance" or not s["pr_head_sha"]
+                or report["status"] not in ("passed", "skipped", "manual")):
+            raise HTTPException(409, "请先完成冲突处理和提交前检查，再验收合并。")
         expected_sha = s["pr_head_sha"]
     pr_number = int(s.get("delivery_pr_number") or s.get("pr_number") or 0)
     remote_session = s.get("source_kind") == "github_pr"
@@ -1079,7 +1080,6 @@ def register(router: APIRouter, connect, database, wb_scheduler):
             effective_cfg = {
                 **cfg, "provider_mode": provider_mode, "provider_id": provider_id,
             }
-            env = _build_env_overrides(conn, cli, effective_cfg)
             queued = conn.execute(
                 """UPDATE wb_conflict_session
                    SET status='queued',cli_id=?,provider_mode=?,provider_id=?,model=?,
@@ -1194,6 +1194,28 @@ def register(router: APIRouter, connect, database, wb_scheduler):
                     _check_workspace(s, resume)
                     _add_event(db, session_id, "progress", "准备合并", s.get("base_branch") or "main")
                     report = resume or triage.prepare(s)
+                    if (not resume and not report["conflicts"] and s.get("pr_number")
+                            and (not s["pr_head_sha"] or s["pr_head_sha"] == report["head"])
+                            and git_tree._is_ancestor(Path(wt), report["base"], report["head"])):
+                        # A clean workspace at this exact tip also rules out a pending merge.
+                        tip = (_check_workspace(s) if s["source_kind"] == "github_pr"
+                               else _requirement_pushed_tip(db, s))
+                        if tip != report["head"]:
+                            raise RuntimeError("PR 工作树已变化，请重新同步。")
+                        if is_cancelled():
+                            return
+                        text = "无需解决冲突"
+                        report.update(status="skipped", planned=0, summary=text)
+                        db.execute(
+                            "UPDATE wb_conflict_session SET status='awaiting_acceptance',"
+                            "pr_head_sha=?,last_error='',last_output=?,updated=? WHERE id=?",
+                            (tip, text, _now(), session_id),
+                        )
+                        _mark_batch(db, session_id, "waiting_acceptance")
+                        triage.save(db, session_id, report)
+                        _add_event(db, session_id, "progress", text, "PR 已包含目标基线，跳过 Agent 和提交前测试。")
+                        _message(db, session_id, "system", text + "，请人工验收。", {"event": "awaiting_acceptance"})
+                        return
                     previous_tests = report["tests"]
                     report["status"] = "resolving"
                     triage.save(db, session_id, report)
@@ -1202,6 +1224,7 @@ def register(router: APIRouter, connect, database, wb_scheduler):
                     _add_event(db, session_id, "progress", "已识别冲突文件",
                                "\n".join(report["conflicts"]) or "无冲突文件")
                     prompt = _build_conflict_prompt(s, body.instruction, report)
+                    env = _build_env_overrides(db, cli, effective_cfg)
                     outcome = run_cli_harness(
                         agent_id=cli, task_id=session_id, turn_message_id=str(uuid4()),
                         actor="conflict_agent", executor_id=cli, prompt=prompt,
