@@ -10,7 +10,7 @@ import {
   preferredRepoPath,
   removeRecentPath,
   switchableBranches,
-  upstreamFetchKey,
+  watchUpstreamMain,
 } from './dist/git-tree.js'
 
 test('branch sync options include remote-only branches with a clear label', () => {
@@ -91,19 +91,142 @@ test('recent repositories are removed from a right-click confirmation without vi
   assert.match(tree, /只删除历史记录，不会删除磁盘目录/)
 })
 
-test('automatic upstream fetch is keyed only by a changed remote SHA', () => {
-  const changed = {
-    remote_changed: true,
-    remote: 'upstream',
-    branch: 'main',
-    sha: 'a'.repeat(40),
+function pollingBrowser() {
+  const timers = new Map()
+  const focus = new Set()
+  let now = 0
+  return {
+    Date: {now: () => now},
+    setTimeout: (callback, delay) => { timers.set(callback, now + delay); return callback },
+    clearTimeout: callback => timers.delete(callback),
+    addEventListener: (_, callback) => focus.add(callback),
+    removeEventListener: (_, callback) => focus.delete(callback),
+    focus: () => { for (const callback of focus) callback() },
+    tick: (elapsed = 60_000) => {
+      now += elapsed
+      for (const [callback, due] of [...timers]) {
+        if (due > now) continue
+        timers.delete(callback)
+        callback()
+      }
+    },
+  }
+}
+
+const changedMain = {remote: 'upstream', sha: 'a'.repeat(40), remote_changed: true}
+const flushPolling = () => new Promise(resolve => setImmediate(resolve))
+
+test('a delayed first poll and a focus event do not skip the next minute', async () => {
+  const browser = pollingBrowser()
+  let requests = 0
+  const stop = watchUpstreamMain(async () => {
+    requests++
+    return {remote_changed: false}
+  }, 'repo', {isCurrent: () => true, onStatus: () => {}}, browser)
+  await flushPolling()
+  browser.tick(60_012)
+  await flushPolling()
+  browser.tick(59_988)
+  browser.focus()
+  assert.equal(requests, 2)
+  browser.tick(12)
+  assert.equal(requests, 3)
+  stop()
+  await flushPolling()
+  browser.tick()
+  assert.equal(requests, 3)
+})
+
+test('upstream main polls automatically and retries the same SHA without overlapping requests', async () => {
+  const browser = pollingBrowser()
+  const repo = 'D:/软件项目'
+  const calls = []
+  const events = []
+  let rejectFetch
+  const stop = watchUpstreamMain(async (path, method, body) => {
+    calls.push({path, method, body})
+    if (!method) {
+      if (calls.length === 1) throw new Error('status unavailable')
+      return {...changedMain, remote_changed: !events.includes('fetched')}
+    }
+    if (!rejectFetch) return new Promise((_, reject) => { rejectFetch = reject })
+  }, repo, {
+    isCurrent: () => true,
+    onStatus: () => events.push('current'),
+    onFetch: () => events.push('fetch'),
+    onFetched: () => events.push('fetched'),
+    onFetchError: (_, problem) => events.push(problem.message),
+  }, browser)
+  try {
+    await flushPolling()
+    browser.focus()
+    assert.equal(calls.length, 1)
+    browser.tick()
+    await flushPolling()
+    browser.tick()
+    browser.focus()
+    assert.equal(calls.length, 3)
+    assert.equal(new URL(calls[1].path, 'http://localhost').searchParams.get('repo'), repo)
+    assert.deepEqual(calls[2], {path: '/git/fetch', method: 'POST', body: {
+      repo, remote: 'upstream', prune: false, expected_main_sha: changedMain.sha,
+    }})
+
+    rejectFetch(new Error('fetch failed'))
+    await flushPolling()
+    browser.tick()
+    await flushPolling()
+    browser.focus()
+    assert.deepEqual(events, ['fetch', 'fetch failed', 'fetch', 'fetched'])
+    assert.equal(calls.length, 5)
+    browser.tick()
+    await flushPolling()
+    assert.equal(calls.length, 6)
+    assert.equal(events.at(-1), 'current')
+  } finally {
+    stop()
+  }
+})
+
+test('switching repositories ignores an old probe and old fetch completion', async () => {
+  const browser = pollingBrowser()
+  const events = []
+  const posts = []
+  let resolveProbe
+  let resolveFetch
+  let current = 'A'
+  function watch(repo) {
+    return watchUpstreamMain(async (path, method, body) => {
+      if (!method) {
+        if (repo === 'A') return new Promise(resolve => { resolveProbe = resolve })
+        return changedMain
+      }
+      posts.push(body.repo)
+      if (repo === 'B') return new Promise(resolve => { resolveFetch = resolve })
+    }, repo, {
+      isCurrent: () => current === repo,
+      onStatus: () => events.push('status ' + repo),
+      onFetch: () => events.push('fetch ' + repo),
+      onFetched: () => events.push('fetched ' + repo),
+      onFetchError: () => assert.fail('unexpected fetch error'),
+    }, browser)
   }
 
-  assert.equal(upstreamFetchKey({...changed, remote_changed: false}, 'D:/repo'), '')
-  assert.equal(upstreamFetchKey(changed, 'D:/repo'),
-    upstreamFetchKey({...changed}, 'D:/repo'))
-  assert.notEqual(upstreamFetchKey(changed, 'D:/repo'),
-    upstreamFetchKey({...changed, sha: 'b'.repeat(40)}, 'D:/repo'))
+  const stopA = watch('A')
+  current = 'B'
+  const stopB = watch('B')
+  resolveProbe(changedMain)
+  await flushPolling()
+  stopA()
+  current = 'C'
+  stopB()
+  const stopC = watch('C')
+  resolveFetch()
+  await flushPolling()
+  stopC()
+  browser.tick()
+  browser.focus()
+  assert.deepEqual(posts, ['B', 'C'])
+  assert.deepEqual(events, ['fetch B', 'fetch C', 'fetched C'])
 })
 
 test('git tree exposes worktree branch switching and commit-time gitignore editing', () => {

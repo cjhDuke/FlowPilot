@@ -1,5 +1,6 @@
 import sqlite3
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from pathlib import Path
 
@@ -814,6 +815,43 @@ def test_selected_commit_handles_rename_and_keeps_other_changes(repository):
     assert "main.txt" not in tracked
     assert git(repo, "diff", "--name-only") == "README.md"
     assert git(repo, "diff", "--cached", "--name-only") == ""
+
+
+def test_auto_fetch_main_updates_missing_ref_once_across_worktrees(repository, tmp_path, monkeypatch):
+    repo, linked = repository
+    remote = tmp_path / "上游仓库"
+    git(tmp_path, "clone", "--no-local", str(repo), str(remote))
+    (remote / "upstream.txt").write_text("updated", encoding="utf-8")
+    git(remote, "add", "upstream.txt")
+    git(remote, "-c", "user.name=FlowPilot Test", "-c", "user.email=test@example.com",
+        "commit", "-m", "upstream main")
+    expected = git(remote, "rev-parse", "refs/heads/main")
+    local_main = git(repo, "rev-parse", "refs/heads/main")
+    git(repo, "remote", "add", "-t", "other", "upstream", str(remote))
+    git(repo, "config", "fetch.prune", "true")
+    feature = git(repo, "rev-parse", "refs/heads/feature/topology")
+    git(repo, "update-ref", "refs/remotes/upstream/old", feature)
+    fetches = []
+    run = git_tree._run
+
+    def count_fetch(base, args, **kwargs):
+        if args[0] == "fetch":
+            fetches.append(base)
+        return run(base, args, **kwargs)
+
+    monkeypatch.setattr(git_tree, "_run", count_fetch)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(
+            lambda path: git_tree.fetch_remote(str(path), "upstream", expected_main_sha=expected),
+            [repo, linked],
+        ))
+
+    assert len(fetches) == 1
+    assert all(result["remote"] == "upstream" and not result["prune"] for result in results)
+    assert git(repo, "rev-parse", "refs/remotes/upstream/main") == expected
+    assert git(repo, "rev-parse", "refs/remotes/upstream/old") == feature
+    assert git(repo, "rev-parse", "refs/heads/main") == local_main
+    assert not (repo / "upstream.txt").exists()
 
 
 def test_fetch_push_and_sync_with_local_remote(repository, tmp_path):

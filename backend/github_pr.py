@@ -1228,7 +1228,7 @@ def upstream_branch_status(conn, repo=None, branch="main"):
     remote_sha = str(commit.get("sha") or "") if isinstance(commit, dict) else ""
     if not remote_sha:
         raise GitHubError("GitHub 没有返回 upstream 分支的最新提交。", 502, "invalid_response")
-    remote_changed = bool(tracking_sha and tracking_sha != remote_sha)
+    remote_changed = tracking_sha != remote_sha
     origin_differs = bool(origin_sha and origin_sha != remote_sha)
     local_differs = bool(local_sha and local_sha != remote_sha)
     return {

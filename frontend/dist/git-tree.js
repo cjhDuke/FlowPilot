@@ -37,6 +37,7 @@ const INTEGRATION_PREFIX = 'flowpilot.git.integration:'
 const AGENT_PREFIX = 'flowpilot.git.agentAssist:'
 const AGENT_SESSION_PREFIX = 'flowpilot.git.agentSession:'
 const FOCUS_LIMIT = 64
+const UPSTREAM_POLL_MS = 60_000
 const TOPOLOGY_CACHE_LIMIT = 24
 const TOPOLOGY_CACHE_TTL = 30_000
 const TOPOLOGY_CACHE = new Map()
@@ -179,10 +180,60 @@ export function removeRecentPath(recent, path) {
   return (Array.isArray(recent) ? recent : []).filter(item => item !== path)
 }
 
-export function upstreamFetchKey(info, repo = '') {
-  if (!info?.remote_changed || !info?.sha) return ''
-  return [repo || '__current__', info.remote || 'upstream', info.branch || 'main', info.sha]
-    .join('\u0001')
+export function watchUpstreamMain(request, repo, {isCurrent, onStatus, onFetch, onFetched,
+  onFetchError}, browser = window) {
+  let stopped = false
+  let checking = false
+  let timer
+  let nextCheckAt = 0
+  const active = () => !stopped && isCurrent()
+
+  async function check() {
+    if (!active() || checking) return
+    const now = browser.Date.now()
+    browser.clearTimeout(timer)
+    if (now < nextCheckAt) {
+      timer = browser.setTimeout(check, nextCheckAt - now)
+      return
+    }
+    checking = true
+    nextCheckAt = now + UPSTREAM_POLL_MS
+    try {
+      let result
+      try {
+        result = await request('/github/upstream-branch' + withRepo(repo, {branch: 'main'}))
+      } catch {
+        // Keep the last known status and retry on the next poll.
+        return
+      }
+      if (!active()) return
+      if (!result.remote_changed || !result.sha) {
+        onStatus(result)
+        return
+      }
+      onFetch(result)
+      try {
+        await request('/git/fetch', 'POST', {
+          repo, remote: result.remote || 'upstream', prune: false, expected_main_sha: result.sha,
+        })
+      } catch (problem) {
+        if (active()) onFetchError(result, problem)
+        return
+      }
+      if (active()) onFetched(result)
+    } finally {
+      checking = false
+      if (active()) timer = browser.setTimeout(check, Math.max(0, nextCheckAt - browser.Date.now()))
+    }
+  }
+
+  check()
+  browser.addEventListener('focus', check)
+  return () => {
+    stopped = true
+    browser.clearTimeout(timer)
+    browser.removeEventListener('focus', check)
+  }
 }
 
 function forgetRecent(path) {
@@ -4010,8 +4061,10 @@ export function createGitTree(React, glass, request, Choice) {
     const [githubIgnoreUpstream, setGithubIgnoreUpstream] = useState(false)
     const [upstreamUpdate, setUpstreamUpdate] = useState(null)
     const dataKey = useRef([path, integration].join('|'))
+    const lastTopology = useRef(topo)
     const upstreamNotified = useRef('')
-    const upstreamFetchAttempted = useRef('')
+    const repoSelection = useRef(0)
+    const selection = repoSelection.current
 
     function githubStatusFailure(problem) {
       return {
@@ -4031,7 +4084,7 @@ export function createGitTree(React, glass, request, Choice) {
       } catch (problem) {
         status = githubStatusFailure(problem)
       }
-      setGithubStatus(status)
+      if (repoSelection.current === selection) setGithubStatus(status)
       return status
     }
 
@@ -4056,6 +4109,7 @@ export function createGitTree(React, glass, request, Choice) {
       const cached = readTopologyCache(cacheKey)
       const hasCached = !!cached?.data
       setError('')
+      if (cached?.data || dataKey.current !== identity) lastTopology.current = cached?.data || null
       if (cached?.data) setTopo(cached.data)
       if (dataKey.current !== identity) {
         dataKey.current = identity
@@ -4080,6 +4134,7 @@ export function createGitTree(React, glass, request, Choice) {
         integration, branches: focus, scope,
       })).then(graph => {
         if (!live) return
+        lastTopology.current = graph
         setTopo(graph)
         rememberTopologyCache(cacheKey, graph)
         setChooser(false)
@@ -4118,15 +4173,25 @@ export function createGitTree(React, glass, request, Choice) {
 
     useEffect(() => {
       let live = true
+      let retryTimer
       setGithubPulls([])
       setGithubStatus(null)
-      request('/github/status' + withRepo(path)).then(status => {
-        if (live) setGithubStatus(status)
-      }).catch(problem => {
-        if (live) setGithubStatus(githubStatusFailure(problem))
-      })
-      return () => { live = false }
-    }, [path])
+      async function checkStatus() {
+        try {
+          const status = await request('/github/status' + withRepo(path))
+          if (live && repoSelection.current === selection) setGithubStatus(status)
+        } catch (problem) {
+          if (!live || repoSelection.current !== selection) return
+          setGithubStatus(githubStatusFailure(problem))
+          retryTimer = window.setTimeout(checkStatus, UPSTREAM_POLL_MS)
+        }
+      }
+      checkStatus()
+      return () => {
+        live = false
+        window.clearTimeout(retryTimer)
+      }
+    }, [path, selection])
 
     useEffect(() => {
       let live = true
@@ -4171,6 +4236,12 @@ export function createGitTree(React, glass, request, Choice) {
       setDraft(next)
       setCustomPath(false)
       if (path === next) setRefresh(v => v + 1)
+      else {
+        repoSelection.current += 1
+        setGithubStatus(null)
+        setUpstreamUpdate(null)
+        setNotice('')
+      }
       setIntegration(readIntegration(key))
       setFocusState(readFocus(key) || {mode: 'solo', branches: []})
       setScope('all')
@@ -4227,71 +4298,42 @@ export function createGitTree(React, glass, request, Choice) {
     }, [topo])
     const upstreamHint = upstreamUpdate || localMainDifference
     useEffect(() => {
-      let live = true
-      if (!githubStatus?.connected || !forkReady) {
-        setUpstreamUpdate(null)
-        upstreamNotified.current = ''
-        upstreamFetchAttempted.current = ''
-        return () => { live = false }
-      }
-      async function checkUpstream() {
-        try {
-          const result = await request('/github/upstream-branch'
-            + withRepo(path, {branch: 'main'}))
-          if (!live) return
-          if (result.updated) {
-            const fetchKey = upstreamFetchKey(result, path)
-            if (fetchKey && upstreamFetchAttempted.current !== fetchKey) {
-              upstreamFetchAttempted.current = fetchKey
-              const remote = result.remote || 'upstream'
-              const branch = result.branch || 'main'
-              setNotice(`检测到 ${remote}/${branch} 已更新，正在自动 Fetch 远端跟踪引用…`)
-              try {
-                await request('/git/fetch', 'POST', {
-                  repo: path, remote, prune: false,
-                })
-                if (!live) return
-                setUpstreamUpdate(null)
-                upstreamNotified.current = ''
-                setNotice(`已自动 Fetch ${remote}：${remote}/${branch} `
-                  + `${result.short || result.sha.slice(0, 7)} 已更新到远端跟踪引用，`
-                  + '本地分支和工作区未改动。')
-                setRefresh(value => value + 1)
-              } catch (problem) {
-                if (live) {
-                  setNotice(`检测到 ${remote}/${branch} 已更新，但自动 Fetch 失败：`
-                    + `${problemText(problem)}。点击顶部提示可前往 Fork 同步。`)
-                }
-              }
-              return
-            }
-            if (!result.remote_changed) upstreamFetchAttempted.current = ''
-            setUpstreamUpdate(result)
-            const signature = [result.sha, result.remote_changed,
-              result.origin_differs, result.local_differs].join(':')
-            if (upstreamNotified.current !== signature) {
-              upstreamNotified.current = signature
-              setNotice(`upstream/main 提示：${upstreamUpdateSummary(result)}。`
-                + '点击顶部提示可前往 Fork 同步。')
-            }
-          } else {
-            upstreamFetchAttempted.current = ''
-            setUpstreamUpdate(null)
-            upstreamNotified.current = ''
+      upstreamNotified.current = ''
+      setUpstreamUpdate(null)
+      if (!githubStatus?.connected || !forkReady) return
+      return watchUpstreamMain(request, path, {
+        isCurrent: () => repoSelection.current === selection,
+        onStatus(result) {
+          const refs = lastTopology.current?.refs
+          const tracking = refs?.find(ref => ref.group === 'remote'
+            && ref.name === 'upstream/main')
+          if (refs && (tracking?.sha || '') !== result.upstream_sha) {
+            setRefresh(value => value + 1)
           }
-        } catch {
-          if (live) setUpstreamUpdate(null)
-        }
-      }
-      checkUpstream()
-      const timer = window.setInterval(checkUpstream, 60000)
-      window.addEventListener('focus', checkUpstream)
-      return () => {
-        live = false
-        window.clearInterval(timer)
-        window.removeEventListener('focus', checkUpstream)
-      }
-    }, [path, githubStatus?.connected, forkReady, githubRevision, refresh])
+          setUpstreamUpdate(result.updated ? result : null)
+          const signature = result.updated
+            ? [result.sha, result.origin_differs, result.local_differs].join(':') : ''
+          if (signature && upstreamNotified.current !== signature) {
+            setNotice(`upstream/main 提示：${upstreamUpdateSummary(result)}。`
+              + '点击顶部提示可前往 Fork 同步。')
+          }
+          upstreamNotified.current = signature
+        },
+        onFetch(result) {
+          setUpstreamUpdate(result)
+          setNotice(`检测到 ${result.remote}/main 已更新，正在自动 Fetch 远端跟踪引用…`)
+        },
+        onFetched(result) {
+          setUpstreamUpdate(null)
+          setNotice(`已自动 Fetch ${result.remote}：${result.remote}/main 远端跟踪引用已刷新。`)
+          setRefresh(value => value + 1)
+        },
+        onFetchError(result, problem) {
+          setNotice(`检测到 ${result.remote}/main 已更新，但自动 Fetch 失败：`
+            + `${problemText(problem)}。将按轮询间隔重试。`)
+        },
+      })
+    }, [path, selection, githubStatus?.connected, forkReady])
     const prNeedsUpstream = !!githubStatus && !githubStatus.repository_error && !forkReady
       && githubStatus.upstream_required === true
     const integrationItems = useMemo(() => [

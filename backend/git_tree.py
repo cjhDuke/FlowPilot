@@ -182,6 +182,7 @@ class FetchRequest(BaseModel):
     repo: str = Field(default="", max_length=4096)
     remote: str = Field(default="origin", min_length=1, max_length=80)
     prune: bool = True
+    expected_main_sha: str = Field(default="", pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})?$")
 
 
 class PushRequest(BaseModel):
@@ -2949,14 +2950,24 @@ def checkout_branch(repo=None, branch="", path="", carry_changes=False):
     }
 
 
-def fetch_remote(repo=None, remote="origin", prune=True):
+def fetch_remote(repo=None, remote="origin", prune=True, expected_main_sha=""):
     base = _repo(repo)
-    remote_name = _remote_name(base, remote)
-    args = ["fetch"] + (["--prune"] if prune else []) + [remote_name]
-    result = _run(base, args, check=False, timeout=180)
-    if result.returncode:
-        raise GitError(f"Fetch 失败：{_failure_text(result)}")
-    return {"remote": remote_name, "prune": prune, "message": _failure_text(result)}
+    with _repo_lock(_repo_key(base)):
+        remote_name = _remote_name(base, remote)
+        if expected_main_sha:
+            tracking_ref = f"refs/remotes/{remote_name}/main"
+            current = _run(base, ["rev-parse", "--verify", tracking_ref], check=False)
+            if _text(current).strip() == expected_main_sha:
+                return {"remote": remote_name, "prune": False, "message": "远端跟踪引用已更新。"}
+            args = ["fetch", "--no-prune", "--no-tags", "--no-write-fetch-head",
+                    "--refmap=", remote_name, f"+refs/heads/main:{tracking_ref}"]
+            prune = False
+        else:
+            args = ["fetch"] + (["--prune"] if prune else []) + [remote_name]
+        result = _run(base, args, check=False, timeout=180)
+        if result.returncode:
+            raise GitError(f"Fetch 失败：{_failure_text(result)}")
+        return {"remote": remote_name, "prune": prune, "message": _failure_text(result)}
 
 
 def push_branch(repo=None, branch="", remote="origin", set_upstream=True, force=False):
@@ -4193,7 +4204,8 @@ def register(app, connect):
     def api_fetch(body: FetchRequest):
         return mutation(body.repo, "fetch", body.remote,
                         lambda: fetch_remote(repo=body.repo, remote=body.remote,
-                                             prune=body.prune))
+                                             prune=body.prune,
+                                             expected_main_sha=body.expected_main_sha))
 
     @router.get("/remotes/branches")
     def api_remote_branches(
