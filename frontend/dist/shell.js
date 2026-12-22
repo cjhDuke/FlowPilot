@@ -172,6 +172,16 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
       setMainAgentView(configured?'conversation':'setup')
       go(6)
     }, [])
+
+    useEffect(() => {
+      const onCustomEvent = e => {
+        if (e.detail?.agentId) {
+          openMainAgent(e.detail.agentId, true)
+        }
+      }
+      window.addEventListener('fp-open-main-agent', onCustomEvent)
+      return () => window.removeEventListener('fp-open-main-agent', onCustomEvent)
+    }, [openMainAgent])
     const [railFolded,setRailFolded] = useState(true)
     const railScroll = useRef({content:0,projects:0})
     const [modal,setModal] = useState('')

@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException
@@ -19,6 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 import cli_agents
 import codex_main_agent
+import desktop_notify
 import harness
 import github_pr
 import kanban
@@ -178,6 +180,278 @@ ROLE_LABELS = {
     "review": "独立审查",
     "bugfix": "问题修复",
 }
+
+DANGEROUS_EXECUTABLE_EXTENSIONS = frozenset({
+    ".exe", ".bat", ".cmd", ".com", ".ps1", ".psm1", ".psd1",
+    ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh",
+    ".msi", ".msp", ".scr", ".pif", ".hta", ".cpl", ".reg", ".lnk", ".jar", ".sh",
+})
+
+
+def _is_executable_path(target: Path) -> bool:
+    if target.is_dir():
+        return False
+    return target.suffix.lower() in DANGEROUS_EXECUTABLE_EXTENSIONS
+
+
+def _snapshot_workspace_files(worktree_path: str) -> dict[str, tuple[str, int]]:
+    if not worktree_path:
+        return {}
+    wt = Path(worktree_path)
+    if not wt.is_dir():
+        return {}
+    try:
+        entries = git_tree._status_entries(wt)
+    except Exception:
+        return {}
+    snapshot = {}
+    for entry in entries:
+        if entry.get("code") == "D":
+            continue
+        rel = entry.get("path")
+        if not rel:
+            continue
+        norm_rel = rel.replace("\\", "/")
+        if norm_rel.startswith(".git/") or "/.git/" in norm_rel:
+            continue
+        target = wt / rel
+        if not target.exists():
+            continue
+        try:
+            st = target.stat()
+            snapshot[norm_rel] = (entry.get("code", "M"), st.st_mtime_ns)
+        except OSError:
+            continue
+    return snapshot
+
+
+def _extract_paths_from_text(text: str, worktree_path: str) -> list[Path]:
+    if not text or not worktree_path:
+        return []
+    wt = Path(worktree_path)
+    if not wt.is_dir():
+        return []
+    candidates: list[Path] = []
+
+    # 1. Backtick paths
+    for m in re.finditer(r"`([^`\r\n]+?)`", text):
+        raw = m.group(1).strip()
+        if raw:
+            candidates.append(raw)
+
+    # 2. Markdown links file:// or local paths
+    for m in re.finditer(r"\[[^\]]+\]\(([^)]+)\)", text):
+        href = m.group(1).strip()
+        if href.startswith("file://"):
+            href = href[7:]
+        if href:
+            candidates.append(href)
+
+    # 3. Explicit absolute Windows / POSIX paths or generic tokens
+    # e.g. C:\... or /... or relative paths
+    # We can also scan words or tokens that look like paths
+    for word in re.findall(r'(?:[A-Za-z]:[\\/][^\s`"\'()<>[\]]+|[/\\][^\s`"\'()<>[\]]+|[a-zA-Z0-9_\-./\\]+\.[a-zA-Z0-9_\-]+)', text):
+        candidates.append(word.strip("\"'()[]`"))
+
+    valid_paths: list[Path] = []
+    seen: set[str] = set()
+
+    for raw in candidates:
+        if not raw:
+            continue
+        lower_raw = raw.lower()
+        if lower_raw.startswith(("http://", "https://", "mailto:", "data:", "javascript:")):
+            continue
+        # If it has spaces and isn't an absolute path, it's likely not a pure path
+        if " " in raw and not (Path(raw).is_absolute() or raw.startswith((".", "/", "\\"))):
+            continue
+        try:
+            p = Path(raw)
+            if not p.is_absolute():
+                p = (wt / raw).resolve()
+            else:
+                p = p.resolve()
+            if not p.exists():
+                continue
+            # Check if relative to wt or absolute inside system
+            # Ensure we only add real paths
+            key = str(p).lower()
+            if key not in seen:
+                seen.add(key)
+                valid_paths.append(p)
+        except Exception:
+            continue
+
+    return valid_paths
+
+
+def _collect_turn_deliverables(
+    conn,
+    agent: dict,
+    message_id: str,
+    before_snapshot: dict[str, tuple[str, int]],
+    *,
+    text: str = "",
+    extra_paths: list | None = None,
+) -> list[dict]:
+    worktree_path = agent.get("worktree_path") or ""
+    if not worktree_path:
+        return []
+    wt = Path(worktree_path)
+    if not wt.is_dir():
+        return []
+
+    after_snapshot = _snapshot_workspace_files(worktree_path)
+    raw_deliverables: list[tuple[Path, str]] = []
+
+    # 1. Snapshot diff (created / modified)
+    for rel, (code, mtime) in after_snapshot.items():
+        if rel in before_snapshot:
+            old_code, old_mtime = before_snapshot[rel]
+            if old_mtime != mtime or old_code != code:
+                target = (wt / rel).resolve()
+                if target.exists():
+                    raw_deliverables.append((target, "modified"))
+        else:
+            target = (wt / rel).resolve()
+            if target.exists():
+                raw_deliverables.append((target, "created"))
+
+    # 2. Extra paths (e.g. outcome.file_changes or task metadata file_changes)
+    if extra_paths:
+        for item in extra_paths:
+            p_str = ""
+            if isinstance(item, str):
+                p_str = item
+            elif isinstance(item, dict):
+                p_str = item.get("path") or item.get("file_path") or ""
+            if p_str:
+                try:
+                    p = Path(p_str)
+                    if not p.is_absolute():
+                        p = (wt / p_str).resolve()
+                    else:
+                        p = p.resolve()
+                    if p.exists():
+                        raw_deliverables.append((p, "modified"))
+                except Exception:
+                    pass
+
+    # Also check wb_main_agent_task metadata file_changes for this turn_message_id
+    try:
+        task_rows = conn.execute(
+            "SELECT metadata FROM wb_main_agent_task WHERE agent_id=? AND turn_message_id=?",
+            (agent.get("id"), message_id),
+        ).fetchall()
+        for trow in task_rows:
+            try:
+                mdata = json.loads(trow[0] or "{}")
+                fcs = mdata.get("file_changes") or mdata.get("files")
+                if isinstance(fcs, list):
+                    for fc in fcs:
+                        fc_str = fc.get("path") if isinstance(fc, dict) else str(fc)
+                        if fc_str:
+                            p = Path(fc_str)
+                            if not p.is_absolute():
+                                p = (wt / fc_str).resolve()
+                            else:
+                                p = p.resolve()
+                            if p.exists():
+                                raw_deliverables.append((p, "modified"))
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    # 3. Mentioned paths extracted from text
+    mentioned_paths = _extract_paths_from_text(text, worktree_path)
+    for mp in mentioned_paths:
+        raw_deliverables.append((mp, "mentioned"))
+
+    # Deduplicate and format, max 50 items
+    seen_keys: set[str] = set()
+    deliverables: list[dict] = []
+
+    for target, status in raw_deliverables:
+        try:
+            resolved = target.resolve()
+            key = str(resolved).lower()
+            if key in seen_keys:
+                continue
+            if not resolved.exists():
+                continue
+            seen_keys.add(key)
+
+            # display_path: rel posix if inside worktree else str target
+            display_path = str(resolved)
+            try:
+                rel_p = resolved.relative_to(wt)
+                display_path = rel_p.as_posix()
+            except ValueError:
+                pass
+
+            deliverables.append({
+                "path": str(resolved),
+                "display_path": display_path,
+                "name": resolved.name or str(resolved),
+                "kind": "dir" if resolved.is_dir() else "file",
+                "status": status,
+                "is_executable": _is_executable_path(resolved),
+            })
+            if len(deliverables) >= 50:
+                break
+        except Exception:
+            continue
+
+    return deliverables
+
+
+def _attach_deliverables_to_last_assistant(conn, agent_id: str, deliverables: list[dict]) -> None:
+    if not deliverables:
+        return
+    row = conn.execute(
+        "SELECT id, metadata FROM wb_main_agent_message WHERE agent_id=? AND role='assistant' ORDER BY rowid DESC LIMIT 1",
+        (agent_id,),
+    ).fetchone()
+    if not row:
+        return
+    msg_id, meta_str = row[0], row[1]
+    try:
+        meta = json.loads(meta_str or "{}")
+    except Exception:
+        meta = {}
+    meta["deliverables"] = deliverables
+    conn.execute(
+        "UPDATE wb_main_agent_message SET metadata=? WHERE id=?",
+        (json.dumps(meta, ensure_ascii=False), msg_id),
+    )
+
+
+class DeliverableOpenRequest(BaseModel):
+    path: str = Field(..., min_length=1, max_length=2000)
+    action: Literal["open", "reveal"] = "open"
+    confirm_executable: bool = False
+
+
+def _open_local_path(target: Path, action: str) -> None:
+    CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    if sys.platform == "win32":
+        if action == "open":
+            os.startfile(str(target))
+        elif action == "reveal":
+            if target.is_dir():
+                subprocess.Popen(["explorer.exe", str(target)], stdin=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW)
+            else:
+                subprocess.Popen(["explorer.exe", f"/select,{target}"], stdin=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW)
+        else:
+            os.startfile(str(target))
+    else:
+        # non-windows fallback
+        opener = "xdg-open" if sys.platform.startswith("linux") else "open"
+        cmd = [opener, str(target)]
+        if action == "reveal" and target.is_dir():
+            cmd = [opener, str(target)]
+        subprocess.Popen(cmd, stdin=subprocess.DEVNULL)
 
 CODEX_EXECUTOR_ID = "codex"
 HARNESS_API = "api_tools"
@@ -4231,6 +4505,8 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
         turn = next((item for item in messages if item["id"] == message_id), None)
         if not turn:
             return
+        worktree_path = agent["worktree_path"]
+        before_snapshot = _snapshot_workspace_files(worktree_path)
         if not agent.get("executor_kind") or not agent.get("executor_id"):
             with connect() as c2:
                 c2.execute(
@@ -4241,6 +4517,12 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                     """,
                     (now(), "尚未为主 Agent 选择执行器。", now(), agent_id),
                 )
+            desktop_notify.notify_main_agent_finished(
+                agent.get("requirement_title") or agent_id,
+                "failed",
+                summary="尚未为主 Agent 选择执行器。",
+                agent_id=agent_id,
+            )
             return
         conn.execute(
             """
@@ -4363,11 +4645,25 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
             if is_cancelled():
                 raise codex_main_agent.MainAgentCancelled("主 Agent 执行已取消。")
             metadata["elapsed_ms"] = int((time.monotonic() - started) * 1000)
+            deliverables = _collect_turn_deliverables(
+                connect, agent, message_id, before_snapshot,
+                text=content, extra_paths=metadata.get("file_changes"),
+            )
+            if deliverables:
+                metadata["deliverables"] = deliverables
             with connect() as conn:
-                if not assistant_persisted:
-                    _insert_message(
-                        conn, agent_id, "assistant", content, metadata,
-                    )
+                if deliverables:
+                    if assistant_persisted:
+                        _attach_deliverables_to_last_assistant(conn, agent_id, deliverables)
+                    else:
+                        _insert_message(
+                            conn, agent_id, "assistant", content, metadata,
+                        )
+                else:
+                    if not assistant_persisted:
+                        _insert_message(
+                            conn, agent_id, "assistant", content, metadata,
+                        )
                 conn.execute(
                     """
                     UPDATE wb_main_agent
@@ -4378,6 +4674,13 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                     (now(), now(), agent_id),
                 )
                 conn.commit()
+            desktop_notify.notify_main_agent_finished(
+                agent.get("requirement_title") or agent_id,
+                "completed",
+                summary=content,
+                deliverables=deliverables,
+                agent_id=agent_id,
+            )
         except Exception as exc:
             cancelled = isinstance(exc, codex_main_agent.MainAgentCancelled) or is_cancelled()
             timed_out = isinstance(
@@ -4390,6 +4693,9 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                 else "timeout" if timed_out
                 else "failed"
             )
+            deliverables = _collect_turn_deliverables(
+                connect, agent, message_id, before_snapshot, text="",
+            )
             metadata = {
                 "executor_kind": executor_kind,
                 "executor_id": executor_id,
@@ -4400,6 +4706,8 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                 "resume_failed": resume_failed,
                 "elapsed_ms": int((time.monotonic() - started) * 1000),
             }
+            if deliverables:
+                metadata["deliverables"] = deliverables
             with connect() as conn:
                 if cancelled:
                     content = "主 Agent 执行已取消。"
@@ -4425,6 +4733,13 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                     (status, run_status, now(), last_error, now(), agent_id),
                 )
                 conn.commit()
+            desktop_notify.notify_main_agent_finished(
+                agent.get("requirement_title") or agent_id,
+                run_status,
+                summary=content,
+                deliverables=deliverables,
+                agent_id=agent_id,
+            )
 
 
 def _validate_selection(
@@ -5542,6 +5857,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
                     "run_status": row["run_status"],
                 }
             original_status = row["status"]
+            req_title = row["requirement_title"] or agent_id
         try:
             queue_result = wb_scheduler.request_cancel("main_agent", agent_id)
         except ValueError as exc:
@@ -5584,9 +5900,103 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
                 "SELECT status, run_status FROM wb_main_agent WHERE id=?",
                 (agent_id,),
             ).fetchone()
+        if cancelled and original_status == "queued":
+            desktop_notify.notify_main_agent_finished(
+                req_title,
+                "cancelled",
+                summary="主 Agent 执行已取消。",
+                agent_id=agent_id,
+            )
         return {
             "cancelled": cancelled,
             "status": current["status"],
             "run_status": current["run_status"],
             "queue": queue_result,
+        }
+
+    @router.post("/main-agents/{agent_id}/deliverables/open")
+    def open_main_agent_deliverable(agent_id: str, payload: DeliverableOpenRequest):
+        with connect() as conn:
+            row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, "主 Agent 会话不存在")
+            worktree_path = row["worktree_path"]
+            repo_root = row["repo_root"]
+
+        path_raw = payload.path.strip()
+        if not path_raw:
+            raise HTTPException(422, "路径不能为空")
+
+        wt = Path(worktree_path) if worktree_path else None
+        rr = Path(repo_root) if repo_root else None
+
+        p = Path(path_raw)
+        if not p.is_absolute() and wt and wt.is_dir():
+            target = (wt / path_raw).resolve()
+        else:
+            try:
+                target = p.resolve()
+            except Exception:
+                raise HTTPException(404, "路径无效")
+
+        # Whitelist validation
+        allowed = False
+        if wt and wt.is_dir():
+            try:
+                target.relative_to(wt.resolve())
+                allowed = True
+            except ValueError:
+                pass
+        if not allowed and rr and rr.is_dir():
+            try:
+                target.relative_to(rr.resolve())
+                allowed = True
+            except ValueError:
+                pass
+
+        if not allowed:
+            # Check message metadata deliverables
+            with connect() as conn:
+                m_rows = conn.execute(
+                    "SELECT metadata FROM wb_main_agent_message WHERE agent_id=?",
+                    (agent_id,),
+                ).fetchall()
+                for m_row in m_rows:
+                    try:
+                        mdata = json.loads(m_row[0] or "{}")
+                        dls = mdata.get("deliverables")
+                        if isinstance(dls, list):
+                            for dl in dls:
+                                if isinstance(dl, dict) and dl.get("path"):
+                                    if Path(dl["path"]).resolve() == target:
+                                        allowed = True
+                                        break
+                    except Exception:
+                        pass
+                    if allowed:
+                        break
+
+        if not allowed:
+            raise HTTPException(403, "路径不在白名单内")
+
+        if not target.exists():
+            raise HTTPException(404, "目标路径不存在")
+
+        is_exec = _is_executable_path(target)
+        if payload.action == "open" and target.is_file() and is_exec and not payload.confirm_executable:
+            raise HTTPException(
+                409,
+                "该文件为可执行文件或脚本，存在安全风险，请确认后再打开，或在文件资源管理器中查看。",
+            )
+
+        try:
+            _open_local_path(target, payload.action)
+        except OSError as exc:
+            raise HTTPException(500, f"打开文件失败: {exc}")
+
+        return {
+            "ok": True,
+            "action": payload.action,
+            "path": str(target),
+            "is_executable": is_exec,
         }
