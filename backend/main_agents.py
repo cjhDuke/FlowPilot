@@ -33,6 +33,7 @@ import main_agent_followups as followups
 import providers
 import repositories
 import git_tree
+import worktree_env
 import scheduler as scheduler_module
 
 
@@ -2056,9 +2057,17 @@ def remove_clean_worktree(conn, root, target, branch):
                 raise HTTPException(409, "不能清理主工作树、锁定或已切换分支的工作树。")
             if tree["dirty"] is None or git_tree._operation_blocker(target):
                 raise HTTPException(409, "无法确认工作树状态或有未完成的 Git 操作。")
-            if tree["dirty"] or git_tree._run(target, ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory"]).stdout:
+            ignored = git_tree._run(
+                target, ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory"],
+            ).stdout
+            if tree["dirty"] or worktree_env.unexpected_ignored(target, ignored):
                 raise HTTPException(409, "存在未提交、未跟踪或忽略的文件，请先备份并处理。")
-            git_tree._run(root, ["worktree", "remove", str(target)], timeout=120)
+            worktree_env.unlink_shared_env(target)
+            try:
+                git_tree._run(root, ["worktree", "remove", str(target)], timeout=120)
+            except git_tree.GitError:
+                worktree_env.link_shared_env(root, target)
+                raise
     except git_tree.GitError as exc:
         raise HTTPException(409, str(exc)) from exc
 

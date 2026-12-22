@@ -18,6 +18,8 @@ import tempfile
 import threading
 from datetime import datetime, timezone
 
+import worktree_env
+
 _OUTPUT_LIMIT = 16_000
 _ENV_KEYS = ("PATH", "PATHEXT", "SystemRoot", "WINDIR", "COMSPEC", "HOME", "USERPROFILE",
              "LANG", "LC_ALL", "TMP", "TEMP", "VIRTUAL_ENV")
@@ -240,6 +242,7 @@ def run(root: str, commit: str, item: dict, description: dict, *, on_process=Non
                 checkout = Path(temp) / "source"
                 checkout.mkdir()
                 _export(str(Path(root).resolve()), commit, checkout)
+                worktree_env.link_shared_env(root, checkout)
                 relative_cwd = item.get("cwd", ".")
                 if not _safe_member(relative_cwd) and relative_cwd != ".":
                     raise ValueError("检查工作目录不安全。")
@@ -314,6 +317,7 @@ def run(root: str, commit: str, item: dict, description: dict, *, on_process=Non
             _kill_tree(proc)
         if temp:
             try:
+                worktree_env.unlink_shared_env(Path(temp) / "source")
                 shutil.rmtree(temp)
             except OSError as exc:
                 reason += f" 临时目录清理失败：{temp}（{exc.strerror or '未知原因'}）。"

@@ -17,6 +17,7 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 
 import git_proxy
+import worktree_env
 
 ROOT = Path(__file__).resolve().parent.parent
 REF_PATTERN = re.compile(r"^[\w][\w./@^~+:-]*$")
@@ -2218,10 +2219,11 @@ def create_worktree(repo=None, path="", branch="", create=True, start="HEAD",
                      if item.get("path")
                      and os.path.normcase(str(Path(item["path"]).resolve()))
                      == os.path.normcase(str(target))), {})
+    shared_env = worktree_env.link_shared_env(repo_path, target)
     _save_worktree_base(conn, _repo_key(repo_path), target, base_name)
     return {"path": str(target), "branch": name, "mode": selected,
             "start": start, "start_sha": commit, "base": base_name,
-            "base_sha": base_sha, "worktree": worktree}
+            "base_sha": base_sha, "worktree": worktree, "shared_env": shared_env}
 
 
 def claim_worktree(repo=None, branch="", path="", *, sync_main=False):
@@ -2298,9 +2300,11 @@ def delete_worktree(repo=None, path="", force=False):
         raise GitError("工作树已锁定，请先在 Git 中解锁后再删除。")
     if worktree.get("dirty") and not force:
         raise GitError(f"工作树有 {worktree['dirty']} 个未提交改动，确认不再需要后可强制删除。")
+    worktree_env.unlink_shared_env(target)
     args = ["worktree", "remove"] + (["--force"] if force else []) + [str(target)]
     result = _run(base, args, check=False, timeout=120)
     if result.returncode:
+        worktree_env.link_shared_env(base, target)
         raise GitError(_failure_text(result))
     _run(base, ["worktree", "prune"], check=False)
     return {"path": str(target), "branch": worktree.get("branch", "")}
