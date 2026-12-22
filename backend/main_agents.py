@@ -28,6 +28,7 @@ import harness
 import github_pr
 import kanban
 import key_store
+import main_agent_followups as followups
 import providers
 import repositories
 import git_tree
@@ -894,6 +895,7 @@ class TaskExecutorRef(BaseModel):
 class MessageCreate(BaseModel):
     content: str = Field(default="", max_length=12000)
     attachment_ids: list[str] = Field(default_factory=list)
+    reasoning_effort: str | None = Field(default=None, max_length=40)
 
 
 class MainAgentPermissionsUpdate(BaseModel):
@@ -989,6 +991,7 @@ def now() -> str:
 def init_tables(conn) -> None:
     conn.executescript(SCHEMA)
     attachments.init_attachment_schema(conn)
+    conn.executescript(followups.SCHEMA)
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(wb_main_agent)").fetchall()}
     if "execution_mode" not in columns:
         conn.execute(
@@ -4345,7 +4348,8 @@ def _run_codex_cli_main_loop(
                 conn.execute(
                     """
                     UPDATE wb_main_agent
-                    SET harness_type=?, external_session_id=?, run_status='running', updated=?
+                    SET harness_type=?, external_session_id=?,
+                        run_status=CASE WHEN run_status='cancelling' THEN 'cancelling' ELSE 'running' END, updated=?
                     WHERE id=?
                     """,
                     (HARNESS_CODEX, session_id, now(), agent["id"]),
@@ -4379,7 +4383,7 @@ def _run_codex_cli_main_loop(
                     """
                     UPDATE wb_main_agent
                     SET harness_type=?, external_session_id=?, external_turn_id=?,
-                        run_status='running', updated=?
+                        run_status=CASE WHEN run_status='cancelling' THEN 'cancelling' ELSE 'running' END, updated=?
                     WHERE id=?
                     """,
                     (HARNESS_CODEX, session_id, turn_id, now(), agent["id"]),
@@ -4540,6 +4544,8 @@ def _run_codex_cli_main_loop(
             on_process=on_process,
             cancel_check=cancel_check,
         )
+        if cancel_check and cancel_check():
+            raise codex_main_agent.MainAgentCancelled("主 Agent 执行已取消。")
         external_session_id = str(result.get("external_session_id") or external_session_id)
         last_turn_id = str(result.get("external_turn_id") or last_turn_id)
         final_reply = str(result.get("reply") or "").strip()
@@ -4645,7 +4651,7 @@ def _run_codex_cli_main_loop(
     return final_reply, final_metadata
 
 
-def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_scheduler) -> None:
+def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_scheduler) -> tuple[str, str, str]:
     started = time.monotonic()
     queue_id = scheduler_module.current_queue_id.get() or ""
 
@@ -4666,47 +4672,17 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
             wb_scheduler.register_process(
                 identifier, pid=getattr(proc, "pid", None), proc=proc,
             )
+            if is_cancelled():
+                wb_scheduler.terminate_process_tree(proc.pid)
 
     with connect() as conn:
         row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
-        if not row:
-            return
         agent = _public_agent(row)
         messages = _messages(conn, agent_id)
-        turn = next((item for item in messages if item["id"] == message_id), None)
-        if not turn:
-            return
-        worktree_path = agent["worktree_path"]
-        before_snapshot = _snapshot_workspace_files(worktree_path)
-        if not agent.get("executor_kind") or not agent.get("executor_id"):
-            with connect() as c2:
-                c2.execute(
-                    """
-                    UPDATE wb_main_agent
-                    SET status='error', run_status='failed', run_finished=?, last_error=?, updated=?
-                    WHERE id=?
-                    """,
-                    (now(), "尚未为主 Agent 选择执行器。", now(), agent_id),
-                )
-            desktop_notify.notify_main_agent_finished(
-                agent.get("requirement_title") or agent_id,
-                "failed",
-                summary="尚未为主 Agent 选择执行器。",
-                agent_id=agent_id,
-            )
-            return
-        conn.execute(
-            """
-            UPDATE wb_main_agent
-            SET status='running', run_status='starting', run_started=?, run_finished='',
-                external_turn_id='', last_error='', updated=?
-            WHERE id=?
-            """,
-            (now(), now(), agent_id),
-        )
-        conn.commit()
-        dialogue = _recent_dialogue(messages)
-        prompt_text = _cli_prompt(agent, conn, messages)
+        turn = next(item for item in messages if item["id"] == message_id)
+        if "reasoning_effort" in turn["metadata"]:
+            agent["reasoning_effort"] = turn["metadata"]["reasoning_effort"]
+        before_snapshot = _snapshot_workspace_files(agent["worktree_path"])
         executor_kind = agent["executor_kind"]
         executor_id = agent["executor_id"]
         harness_type = (
@@ -4718,6 +4694,11 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
         worktree_path = agent["worktree_path"]
         assistant_persisted = False
         try:
+            if is_cancelled():
+                raise codex_main_agent.MainAgentCancelled("主 Agent 执行已取消。")
+            timeout = followups.timeout_seconds()
+            dialogue = _recent_dialogue(messages)
+            prompt_text = _cli_prompt(agent, conn, messages)
             if executor_kind == "api":
                 raise ValueError("模型 API 不能作为主 Agent 执行器，请改选 CLI 执行器。")
             if executor_kind == "api":
@@ -4734,10 +4715,6 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                     **loop_meta,
                 }
             elif executor_kind == "cli" and _resolve_cli_base_id(conn, executor_id) == CODEX_EXECUTOR_ID:
-                timeout = max(
-                    1,
-                    int(os.environ.get("FLOWPILOT_MAIN_AGENT_TIMEOUT", "600") or "600"),
-                )
                 content, loop_meta = _run_codex_cli_main_loop(
                     connect,
                     agent,
@@ -4766,13 +4743,6 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                     )
                 try:
                     with connect() as cli_conn:
-                        def on_process(proc):
-                            queue_id = scheduler_module.current_queue_id.get()
-                            if queue_id:
-                                wb_scheduler.register_process(
-                                    queue_id, pid=getattr(proc, "pid", None), proc=proc,
-                                )
-
                         outcome = harness.run_cli_harness(
                             agent_id=agent_id,
                             task_id="",
@@ -4785,7 +4755,7 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                             model=model,
                             reasoning_effort=reasoning_effort,
                             env_overrides=_resolve_cli_api_env(cli_conn, executor_id),
-                            timeout=600,
+                            timeout=timeout,
                             conn=cli_conn,
                             on_event=lambda ev: _record_harness_event(connect, ev),
                             on_process=on_process,
@@ -4797,6 +4767,8 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                             Path(mcp_cfg_path).unlink(missing_ok=True)
                         except OSError:
                             pass
+                if not outcome.ok and getattr(outcome, "metadata", {}).get("timed_out"):
+                    raise TimeoutError(outcome.error)
                 if not outcome.ok and not outcome.text:
                     raise ValueError(outcome.error or f"CLI 主 Agent 执行失败（exit_code={outcome.exit_code}）")
                 content = str(outcome.text or "").strip()
@@ -4835,16 +4807,6 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                         _insert_message(
                             conn, agent_id, "assistant", content, metadata,
                         )
-                conn.execute(
-                    """
-                    UPDATE wb_main_agent
-                    SET status='waiting', run_status='completed', run_finished=?,
-                        last_error='', updated=?
-                    WHERE id=?
-                    """,
-                    (now(), now(), agent_id),
-                )
-                conn.commit()
             desktop_notify.notify_main_agent_finished(
                 agent.get("requirement_title") or agent_id,
                 "completed",
@@ -4852,6 +4814,7 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                 deliverables=deliverables,
                 agent_id=agent_id,
             )
+            return "waiting", "completed", ""
         except Exception as exc:
             cancelled = isinstance(exc, codex_main_agent.MainAgentCancelled) or is_cancelled()
             timed_out = isinstance(
@@ -4895,15 +4858,6 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                 _insert_message(
                     conn, agent_id, "system", content, metadata,
                 )
-                conn.execute(
-                    """
-                    UPDATE wb_main_agent
-                    SET status=?, run_status=?, run_finished=?, last_error=?, updated=?
-                    WHERE id=?
-                    """,
-                    (status, run_status, now(), last_error, now(), agent_id),
-                )
-                conn.commit()
             desktop_notify.notify_main_agent_finished(
                 agent.get("requirement_title") or agent_id,
                 run_status,
@@ -4911,6 +4865,7 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                 deliverables=deliverables,
                 agent_id=agent_id,
             )
+            return status, run_status, last_error
 
 
 def _validate_selection(
@@ -4918,6 +4873,7 @@ def _validate_selection(
     payload: ExecutorChoice,
     *,
     requested_execution_mode: str = "",
+    turn_reasoning_effort: str | None = None,
 ) -> tuple[str, str, str, str, str, str]:
     if payload.kind == "api":
         raise HTTPException(
@@ -4936,6 +4892,12 @@ def _validate_selection(
     else:
         model = (payload.model or "").strip() or selected.get("selected_model") or ""
         reasoning_effort = (payload.reasoning_effort or "").strip() or selected.get("reasoning_effort") or ""
+    if turn_reasoning_effort is not None:
+        if not selected.get("supports_reasoning_effort") or turn_reasoning_effort not in (
+            selected.get("reasoning_efforts") or []
+        ):
+            raise HTTPException(422, "当前执行器不支持所选思考强度。")
+        reasoning_effort = turn_reasoning_effort
     base_executor_id = selected.get("base_executor_id") or _base_cli_id(payload.executor_id)
     execution_mode = selected.get("main_mode") or "code"
     available_modes = selected.get("execution_modes") or _main_execution_modes(
@@ -4946,7 +4908,52 @@ def _validate_selection(
     return payload.kind, selected["name"], model, reasoning_effort, execution_mode, base_executor_id
 
 
-def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
+def register(router: APIRouter, connect, database: str, wb_scheduler):
+    # Serialize queue handoff, submits and cancellation. Execution happens outside this lock.
+    turn_lock = threading.Lock()
+
+    def finish_turns(conn, agent_id, status, run_status, error):
+        conn.execute(
+            """
+            UPDATE wb_main_agent
+            SET status=?, run_status=?, run_finished=?, last_error=?, updated=?
+            WHERE id=?
+            """,
+            (status, run_status, now(), error, now(), agent_id),
+        )
+
+    def finish_cancelled(conn, agent_id, reported=False):
+        followups.cancel_pending(conn, agent_id)
+        if not reported:
+            _insert_message(conn, agent_id, "system", "主 Agent 执行已取消。", {"event": "cancelled"})
+        finish_turns(conn, agent_id, "cancelled", "cancelled", "")
+
+    def drain_turns(agent_id):
+        queue_id = scheduler_module.current_queue_id.get()
+        status, run_status, error = "waiting", "completed", ""
+        while True:
+            with turn_lock, connect() as conn:
+                session = conn.execute("SELECT queue_id FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
+                if not session or session["queue_id"] != queue_id:
+                    return
+                if wb_scheduler.is_cancelled(queue_id):
+                    finish_cancelled(conn, agent_id, reported=run_status == "cancelled")
+                    return
+                message_id = followups.take_next(conn, agent_id)
+                if message_id is None:
+                    finish_turns(conn, agent_id, status, run_status, error)
+                    return
+                conn.execute(
+                    """
+                    UPDATE wb_main_agent
+                    SET status='running', run_status='starting', run_started=?, run_finished='',
+                        external_turn_id='', last_error='', updated=?
+                    WHERE id=?
+                    """,
+                    (now(), now(), agent_id),
+                )
+            status, run_status, error = _execute_turn(connect, database, agent_id, message_id, wb_scheduler)
+
     with connect() as conn:
         init_tables(conn)
         interrupted = conn.execute(
@@ -5764,6 +5771,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
             agent["can_cleanup"] = bool(requirement and requirement[0] == "done" and agent["workspace_exists"])
             _live_phase(conn, agent)
             agent["messages"] = _messages(conn, agent_id)
+            agent["pending_messages"] = followups.pending_messages(conn, agent_id)
             agent["events"] = _agent_events(conn, agent_id, limit=120)
             agent["context_packet"] = _context_summary(agent, conn)
             agent["effective_model"] = (
@@ -6052,19 +6060,20 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
 
     @router.post("/main-agents/{agent_id}/messages", status_code=202)
     def send_main_agent_message(agent_id: str, payload: MessageCreate):
-        cleaned_content = (payload.content or "").strip()
+        content = (payload.content or "").strip()
         attachment_ids = [str(item).strip() for item in (payload.attachment_ids or []) if str(item).strip()]
-        if not cleaned_content and not attachment_ids:
+        if not content and not attachment_ids:
             raise HTTPException(400, "请输入消息内容或至少上传一个附件。")
-        with connect() as conn:
+        with turn_lock, connect() as conn:
             row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
             if not row:
                 raise HTTPException(404, "主 Agent 会话不存在")
             agent = dict(row)
             if agent["archived_at"]:
                 raise HTTPException(409, "主 Agent 会话已归档，请先恢复后再发送消息。")
-            if agent["status"] in ("queued", "running"):
-                raise HTTPException(409, "主 Agent 正在处理上一条消息，请等待完成。")
+            busy = agent["status"] in ("queued", "running")
+            if agent["run_status"] == "cancelling" or (busy and wb_scheduler.is_cancelled(agent["queue_id"])):
+                raise HTTPException(409, "主 Agent 正在取消执行，请稍后发送。")
             if not agent["executor_kind"] or not agent["executor_id"]:
                 raise HTTPException(409, "请先为主 Agent 选择一个 CLI 执行器。")
             if agent.get("workspace_released"):
@@ -6078,11 +6087,11 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
                     executor_id=agent["executor_id"],
                     model=agent["model"],
                     reasoning_effort=agent.get("reasoning_effort") or "",
+                    override_defaults=True,
                 ),
                 requested_execution_mode=str(agent.get("execution_mode") or ""),
+                turn_reasoning_effort=payload.reasoning_effort,
             )
-            agent["reasoning_effort"] = reasoning_effort
-            agent["execution_mode"] = execution_mode
             harness_type = (
                 agent.get("harness_type")
                 or _harness_type_for(agent["executor_kind"], agent["executor_id"], _resolve_cli_base_id(conn, agent["executor_id"]) if agent["executor_kind"] == "cli" else "")
@@ -6097,61 +6106,50 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
                     )
                 except ValueError as exc:
                     raise HTTPException(400, str(exc)) from None
-            metadata: dict = {}
+            metadata: dict = {"reasoning_effort": reasoning_effort}
             if bound_attachments:
                 metadata["attachments"] = [_public_attachment(item) for item in bound_attachments]
+            queue_id = agent["queue_id"]
+            if not busy:
+                queue_item = wb_scheduler.enqueue(
+                    kind="main_agent",
+                    item_id=agent_id,
+                    repository_id=agent["repository_id"] or "main-agent",
+                    runner=lambda: drain_turns(agent_id),
+                    attempt_id=message_id,
+                    exclusive_write=False,
+                    request_id=message_id,
+                    summary=f"主 Agent：{agent['requirement_title']}",
+                )
+                queue_id = queue_item["id"]
+                conn.execute(
+                    """
+                    UPDATE wb_main_agent
+                    SET execution_mode=?, harness_type=?, status='queued', run_status='queued',
+                        run_started='', run_finished='', external_turn_id='', last_error='', updated=?, queue_id=?
+                    WHERE id=?
+                    """,
+                    (execution_mode, harness_type, timestamp, queue_id, agent_id),
+                )
             conn.execute(
-                """
-                INSERT INTO wb_main_agent_message(id, agent_id, role, content, metadata, created)
-                VALUES(?,?,?,?,?,?)
-                """,
-                (
-                    message_id,
-                    agent_id,
-                    "user",
-                    cleaned_content,
-                    json.dumps(metadata, ensure_ascii=False),
-                    timestamp,
-                ),
-            )
-            conn.execute(
-                """
-                UPDATE wb_main_agent
-                SET execution_mode=?, harness_type=?, status='queued', run_status='queued',
-                    run_started='', run_finished='', external_turn_id='', last_error='', updated=?
-                WHERE id=?
-                """,
-                (execution_mode, harness_type, timestamp, agent_id),
-            )
-            conn.commit()
-        queue_item = wb_scheduler.enqueue(
-            kind="main_agent",
-            item_id=agent_id,
-            repository_id=agent["repository_id"] or "main-agent",
-            runner=lambda: _execute_turn(connect, database, agent_id, message_id, wb_scheduler),
-            attempt_id=message_id,
-            exclusive_write=False,
-            request_id=message_id,
-            summary=f"主 Agent：{agent['requirement_title']}",
-        )
-        with connect() as conn:
-            conn.execute(
-                "UPDATE wb_main_agent SET queue_id=?, updated=? WHERE id=?",
-                (queue_item.get("id") or "", now(), agent_id),
+                "INSERT INTO wb_main_agent_followup(id, agent_id, content, created, metadata) VALUES(?,?,?,?,?)",
+                (message_id, agent_id, content, timestamp, json.dumps(metadata, ensure_ascii=False)),
             )
             conn.commit()
             return {
                 "message_id": message_id,
-                "queue_id": queue_item.get("id") or "",
+                "queue_id": queue_id,
                 "status": "queued",
+                "followup": busy,
             }
 
-    @router.post("/main-agents/{agent_id}/cancel")
-    def cancel_main_agent(agent_id: str):
-        with connect() as conn:
+    def cancel_turns(agent_id: str, expected_queue_id: str = ""):
+        with turn_lock, connect() as conn:
             row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
             if not row:
                 raise HTTPException(404, "主 Agent 会话不存在")
+            if expected_queue_id and (row["queue_id"] != expected_queue_id or row["status"] not in ("queued", "running")):
+                raise HTTPException(409, "这次主 Agent 排队任务已结束。")
             if row["status"] not in ("queued", "running"):
                 return {
                     "cancelled": False,
@@ -6160,61 +6158,41 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
                 }
             original_status = row["status"]
             req_title = row["requirement_title"] or agent_id
-        try:
-            queue_result = wb_scheduler.request_cancel("main_agent", agent_id)
-        except ValueError as exc:
-            raise HTTPException(409, str(exc)) from None
-        queue_status = str(queue_result.get("status") or "")
-        cancelled = queue_status in ("cancelled", "stopped_dispatch")
-        with connect() as conn:
-            timestamp = now()
+            if row["run_status"] == "cancelling":
+                return {"cancelled": False, "status": row["status"], "run_status": "cancelling"}
+            try:
+                queue_result = wb_scheduler.request_cancel("main_agent", row["queue_id"])
+            except ValueError as exc:
+                raise HTTPException(409, str(exc)) from None
+            cancelled = queue_result["status"] == "stopped_dispatch"
             if cancelled:
-                conn.execute(
-                    """
-                    UPDATE wb_main_agent
-                    SET status='cancelled', run_status='cancelled', run_finished=?,
-                        last_error='', updated=?
-                    WHERE id=?
-                    """,
-                    (timestamp, timestamp, agent_id),
-                )
-                if original_status == "queued":
-                    _insert_message(
-                        conn,
-                        agent_id,
-                        "system",
-                        "主 Agent 执行已取消。",
-                        {
-                            "event": "cancelled",
-                            "executor_kind": row["executor_kind"],
-                            "executor_id": row["executor_id"],
-                            "harness_type": row["harness_type"],
-                            "external_session_id": row["external_session_id"],
-                        },
-                    )
+                finish_cancelled(conn, agent_id)
             else:
                 conn.execute(
                     "UPDATE wb_main_agent SET run_status='cancelling', updated=? WHERE id=?",
-                    (timestamp, agent_id),
+                    (now(), agent_id),
                 )
-            conn.commit()
             current = conn.execute(
                 "SELECT status, run_status FROM wb_main_agent WHERE id=?",
                 (agent_id,),
             ).fetchone()
-        if cancelled and original_status == "queued":
-            desktop_notify.notify_main_agent_finished(
-                req_title,
-                "cancelled",
-                summary="主 Agent 执行已取消。",
-                agent_id=agent_id,
-            )
-        return {
-            "cancelled": cancelled,
-            "status": current["status"],
-            "run_status": current["run_status"],
-            "queue": queue_result,
-        }
+            if cancelled and original_status == "queued":
+                desktop_notify.notify_main_agent_finished(
+                    req_title,
+                    "cancelled",
+                    summary="主 Agent 执行已取消。",
+                    agent_id=agent_id,
+                )
+            return {
+                "cancelled": cancelled,
+                "status": current["status"],
+                "run_status": current["run_status"],
+                "queue": queue_result,
+            }
+
+    @router.post("/main-agents/{agent_id}/cancel")
+    def cancel_main_agent(agent_id: str):
+        return cancel_turns(agent_id)
 
     @router.post("/main-agents/{agent_id}/deliverables/open")
     def open_main_agent_deliverable(agent_id: str, payload: DeliverableOpenRequest):
@@ -6304,3 +6282,5 @@ def register(router: APIRouter, connect, database: str, wb_scheduler) -> None:
             "path": str(target),
             "is_executable": is_exec,
         }
+
+    return cancel_turns

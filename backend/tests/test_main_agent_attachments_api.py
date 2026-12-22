@@ -242,6 +242,10 @@ def test_send_message_with_attachments_only_and_bound_protection(env):
 
     # Persisted metadata.attachments has safe fields
     with connect() as conn:
+        assert not main_agents._messages(conn, "agent-1")
+        pending = main_agents.followups.pending_messages(conn, "agent-1")
+        assert [row["id"] for row in pending] == [r_msg.json()["message_id"]]
+        assert main_agents.followups.take_next(conn, "agent-1") == pending[0]["id"]
         msgs = main_agents._messages(conn, "agent-1")
     assert len(msgs) == 1
     meta_atts = msgs[0]["metadata"]["attachments"]

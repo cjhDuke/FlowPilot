@@ -16,6 +16,7 @@ import threading
 from time import monotonic, sleep
 
 import codex_adapter
+from main_agent_followups import DEFAULT_TIMEOUT
 from codex_rpc import (
     MAIN_AGENT_DISABLED,
     MainAgentSession,
@@ -25,7 +26,6 @@ from codex_rpc import (
 
 
 HARNESS_TYPE = "codex_app_server"
-DEFAULT_TIMEOUT = 600
 CANCEL_GRACE_SECONDS = 5.0
 TIMEOUT_GRACE_SECONDS = 3.0
 

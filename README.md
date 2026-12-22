@@ -135,6 +135,10 @@ npm ci
 
 - **主 Agent 附件上传与读取（#49）**：主 Agent 对话框支持通过“上传附件”按钮多选、拖拽文件入框或剪贴板粘贴图片上传附件，支持仅发送附件（无须额外输入文字）。支持常用图片（`.png` / `.jpg` / `.jpeg` / `.webp` / `.gif` / `.bmp`）、PDF（`.pdf`）、新版 Office 文档（`.docx` / `.pptx` / `.xlsx`）、表格数据（`.csv` / `.tsv`）及常见纯文本/代码文件；旧版 `.doc` / `.ppt` / `.xls` 暂不支持，上传时返回明确转换提示。默认限制单文件不超过 20 MB、单条消息最多 10 个附件。图片在草稿栏和消息气泡中展示缩略图，点击可放大预览并下载原图；执行时 Codex App Server 通过 `localImage` 多模态直传图片，Claude Code 等其他 CLI 直接获得受控本地路径读取图片/解析文本；文档自动提取结构化正文并在上下文注入摘要，大文档可通过 `read_attachment` 动态工具分页读取。
 
+主 Agent 执行时可以发送补充消息。同一会话的消息依次执行，取消执行会同时取消尚未开始的补充消息。服务重启后，已排队的消息会保留，在该会话下次发送时按原顺序继续。未发送草稿按会话保留在当前浏览器标签页的内存中，刷新或关闭标签页后清除。
+
+主 Agent 的每次 CLI 调用默认可运行 1800 秒。可在启动 FlowPilot 前设置环境变量 `FLOWPILOT_MAIN_AGENT_TIMEOUT`，接受 1 到 86400 秒的整数。例如在 PowerShell 中运行 `$env:FLOWPILOT_MAIN_AGENT_TIMEOUT = '3600'`。
+
 分支的负责人、开发状态和备注保存在本机 `git_branch_note` 表，操作日志保存在 `git_operation_log` 表。所有写操作必须由用户在确认弹窗或明确按钮中触发；FlowPilot 不会在后台自动拉取、提交、推送或改写历史。
 
 Git 网络操作（Fetch、Push、同步和批量集成中的远端步骤）会自动沿用本机代理：优先使用 `FLOWPILOT_GIT_PROXY`，其次读取 `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`，未设置时读取 Windows 系统代理（`ProxyEnable` / `ProxyServer`）。检测到代理后，FlowPilot 会把代理参数直接传给 Git 子进程，并忽略 `ProxyOverride` 与 `NO_PROXY` 的直连绕过规则，确保 Git 流量走代理；模型 API 保持原有连接方式。设置 `FLOWPILOT_GIT_PROXY=direct` 可临时关闭 Git 代理。
