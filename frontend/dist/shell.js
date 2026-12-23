@@ -16,6 +16,7 @@ import {createMainAgents, request as workbenchRequest} from './main-agents.js'
 import {createMainAgentRules} from './main-agent-rules.js'
 import {loadUiSettings, useUiSettings, createUnifiedSettings} from './app-settings.js'
 import {createHomeCode} from './home-code.js'
+import {createPanorama} from './panorama.js'
 
 const paths = {
   play:'M8 5.8a1 1 0 0 1 1.5-.87l10 6.2a1 1 0 0 1 0 1.74l-10 6.2A1 1 0 0 1 8 18.2Z',
@@ -56,6 +57,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
   const {useGuide,Guide,MemoryPanel}=createGuide(React,glass,request,upload)
   const TrialDialog = createTrialDialog(React,glass,request)
   const Kanban=createKanban(React,glass,request,Choice)
+  const Panorama=createPanorama(React,request)
   const GitTree=createGitTree(React,glass,request,Choice)
   const CollaborationMap=createCollaborationMap(React,glass,workbenchRequest)
   const ConflictAgent=createConflictAgent(React,glass,Choice,workbenchRequest)
@@ -109,7 +111,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
       return ()=>compact.removeEventListener('change',resize)
     },[])
 
-    // 0: 首页, 1: 流程图, 2: 项目, 3: 对话历史, 4: 协作工作台,
+    // 0: 首页, 1: 项目编辑器, 10: 需求分析, 2: 项目, 3: 对话历史, 4: 协作工作台,
     // 5: 需求看板, 6: 主 Agent, 7: Agent 规则, 8: Git 树, 9: 冲突合并 Agent
     const allPages = [
       {value: '8', label: 'Git 树', icon: icon('branch')},
@@ -119,7 +121,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
       {value: '9', label: mobile ? '冲突合并' : '冲突合并 Agent', icon: icon('merge')},
       {value: '4', label: '协作工作台', icon: icon('code')},
       {value: '0', label: '首页', icon: icon('new')},
-      {value: '1', label: '流程图', icon: icon('flow')},
+      {value: '10', label: '需求分析', icon: icon('flow')},
       {value: '2', label: '项目', icon: icon('folder')},
       {value: '3', label: '对话历史', icon: icon('clock')}
     ]
@@ -128,7 +130,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
       ? allPages
       : allPages.filter(item => item.value !== '3')
 
-    const nav={value:String(page),onValueChange:v=>go(Number(v)),'aria-label':'主导航'}
+    const nav={value:String(page===1?2:page),onValueChange:v=>go(Number(v)),'aria-label':'主导航'}
     const brand=btn(null,()=>go(0),{className:'fp-brand',icon:logo,title:'FlowPilot','aria-label':'FlowPilot',tint:'#4176e6'})
     const settingsBtn = btn(mobile?null:'设置',openSettings,{icon:icon('settings'),size:'md',className:'fp-key',
       title:'统一设置','aria-label':'统一设置'})
@@ -365,6 +367,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
             !chatting && btn(guide.memOpen?'收起记忆':'记忆',()=>{guide.setMemOpen(!guide.memOpen);if(!guide.memOpen)guide.loadMemories()},{size:'sm',variant:'outline'}),
             btn('历史',()=>go(3),{size:'sm',variant:'outline',icon:icon('clock'),title:'查看对话历史'})
           ),
+          page===10 && h(Panorama,{profile,go,settings:()=>{setSettingsInitialTab('models');setSettingsOpen(true)}}),
           page===4 && h('section',{className:'collab-page collab-workbench'},
             h('div',{className:'collab-head'},
               h('div',{className:'collab-title'},h('h1',null,'协作工作台'))),
