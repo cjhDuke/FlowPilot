@@ -1458,6 +1458,85 @@ def test_main_agent_rebind_workspace_and_delete_session(tmp_path, monkeypatch):
     assert worktree2.is_dir()
 
 
+def test_main_agent_syncs_renamed_branch_and_worktree_for_commit_and_pr(tmp_path, monkeypatch):
+    client, _ = service(tmp_path)
+    root, worktree, branch = repo_with_worktree(tmp_path)
+    req_id = insert_claimed_requirement(client, root, worktree, branch, "自动同步绑定")
+    created = client.post(f"{WORKBENCH}/main-agents/from-requirement/{req_id}")
+    assert created.status_code in (200, 201), created.text
+    agent_id = created.json()["id"]
+
+    renamed_branch = "requirement/main-agent-binding-sync"
+    moved_worktree = tmp_path / "renamed-worktree"
+    git(worktree, "branch", "-m", branch, renamed_branch)
+    worktree.rename(moved_worktree)
+    with client.app.state.connect() as conn:
+        conn.execute(
+            "UPDATE requirement SET title=?, detail=? WHERE id=?",
+            ("自动同步后的需求", "需求和绑定说明都应刷新。", req_id),
+        )
+        conn.commit()
+    (moved_worktree / "synced.txt").write_text("rename sync\n", encoding="utf-8")
+
+    refreshed = client.get(f"{WORKBENCH}/main-agents/{agent_id}")
+    assert refreshed.status_code == 200, refreshed.text
+    agent = refreshed.json()
+    assert agent["branch"] == renamed_branch
+    assert agent["worktree_path"] == str(moved_worktree.resolve())
+    assert agent["requirement_title"] == "自动同步后的需求"
+    assert agent["context_packet"]["requirement"]["detail"] == "需求和绑定说明都应刷新。"
+    assert agent["context_packet"]["workspace"]["branch"] == renamed_branch
+    assert agent["context_packet"]["workspace"]["worktree_path"] == str(moved_worktree.resolve())
+    with client.app.state.connect() as conn:
+        requirement = conn.execute(
+            "SELECT branch, worktree FROM requirement WHERE id=?",
+            (req_id,),
+        ).fetchone()
+        assert requirement["branch"] == renamed_branch
+        assert requirement["worktree"] == str(moved_worktree.resolve())
+
+    committed = client.post(
+        f"{WORKBENCH}/main-agents/{agent_id}/commit",
+        json={"title": "feat(test): 同步改名后的工作区", "body": "验证 Commit 使用新分支。"},
+    )
+    assert committed.status_code == 200, committed.text
+    assert committed.json()["agent"]["branch"] == renamed_branch
+
+    created_pulls = []
+
+    def find_branch_pull(*args, **kwargs):
+        return None
+
+    def create_pull(conn, payload):
+        created_pulls.append(payload)
+        return {
+            "number": 17,
+            "html_url": "https://example.test/pull/17",
+            "title": payload.title,
+            "body": payload.body,
+            "base": {"ref": payload.base},
+            "head": {"ref": payload.head},
+            "state": "open",
+        }
+
+    monkeypatch.setattr(main_agents.github_pr, "find_branch_pull", find_branch_pull)
+    monkeypatch.setattr(main_agents.github_pr, "create_pull", create_pull)
+    accepted = client.post(
+        f"{WORKBENCH}/main-agents/{agent_id}/accept",
+        json={
+            "create_pr": True,
+            "pr_title": "feat(test): 同步改名后的工作区",
+            "pr_body": "## 本次改动\n- 验证 PR 使用同步后的分支。",
+            "pr_base": "main",
+            "pr_head": renamed_branch,
+        },
+    )
+    assert accepted.status_code == 200, accepted.text
+    assert created_pulls[0].head == renamed_branch
+    assert created_pulls[0].push is True
+    assert accepted.json()["requirement"]["pr_head"] == renamed_branch
+
+
 def codex_cli_agents():
     return [
         {
