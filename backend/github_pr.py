@@ -40,6 +40,7 @@ REPO_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
 MAX_PAGES = 100
 MAX_COMMITS = 100
 MAX_FILES = 100
+PATCH_LIMIT = 12000
 MAX_REVIEWS = 100
 MAX_COMMENTS = 200
 MAX_LIST_CHECKS = 20
@@ -954,6 +955,7 @@ def _normalize_commit(raw):
 
 def _normalize_file(raw):
     raw = raw if isinstance(raw, dict) else {}
+    patch = str(raw.get("patch") or "")
     return {
         "filename": str(raw.get("filename") or ""),
         "previous_filename": str(raw.get("previous_filename") or ""),
@@ -962,7 +964,8 @@ def _normalize_file(raw):
         "deletions": int(raw.get("deletions") or 0),
         "changes": int(raw.get("changes") or 0),
         "blob_url": str(raw.get("blob_url") or ""),
-        "patch": str(raw.get("patch") or "")[:12000],
+        "patch": patch[:PATCH_LIMIT],
+        "patch_truncated": len(patch) > PATCH_LIMIT,
     }
 
 

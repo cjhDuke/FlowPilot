@@ -3,7 +3,8 @@ export const conflictRunning = status => status === 'queued' || status === 'runn
 
 export function conflictReviewable(session) {
   const batch = session.batch
-  return session.status === 'awaiting_acceptance' && session.pr_state !== 'merged'
+  return session.status === 'awaiting_acceptance'
+    && !['merged', 'closed'].includes(session.pr_state)
     && (!batch || (batch.merge_mode !== 'auto' && batch.status === 'waiting_acceptance'
       && (!batch.current_session_id || batch.current_session_id === session.id)))
 }
