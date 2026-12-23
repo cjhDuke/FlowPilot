@@ -85,9 +85,9 @@ async function run() {
     await page.waitForSelector('.collab-page')
     assert.equal(await page.locator('.fp-shell').getAttribute('data-page'), '8')
     await page.locator('.main-nav').getByText(guideName, { exact: true }).click()
-    await page.locator('.fp-guide-hero-actions').getByRole('button', { name: '从首页开始' }).click()
-    await page.waitForSelector('.fp-home')
-    assert.equal(await page.locator('.fp-shell').getAttribute('data-page'), '0')
+    await page.locator('.fp-guide-hero-actions').getByRole('button', { name: '打开 Git 树' }).click()
+    await page.waitForSelector('.collab-page')
+    assert.equal(await page.locator('.fp-shell').getAttribute('data-page'), '8')
 
     await page.locator('.main-nav').getByText(guideName, { exact: true }).click()
     await page.setViewportSize({ width: 390, height: 844 })

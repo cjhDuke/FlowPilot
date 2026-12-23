@@ -209,7 +209,7 @@ export function createModelSettings(React,glass,Choice,request) {
 
         allCandidateModels.length > 0 && h('div',{className:'model-multi-section'},
           h('div',{className:'model-multi-head'},
-            h('span',{className:'model-multi-title'},'启用模型（可多选，勾选后可在首页对话框直接切换）'),
+            h('span',{className:'model-multi-title'},'启用模型（可多选，勾选后可在任务配置中直接切换）'),
             h('span',{className:'model-multi-count'},'已选 ' + (p.models || []).length + ' 个')
           ),
           allCandidateModels.length > 6 && h('div',{className:'model-multi-search'},
