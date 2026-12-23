@@ -1556,6 +1556,27 @@ def _cli_executors(
         base_id = str(rule.get("base_executor_id") or "").strip()
         if kind == "cli" and base_id and base_id in base_agents:
             results.append(_build_cli_executor_item(base_agents[base_id], rule, executor_id=exec_id, is_preset=True, profile_map=profile_map))
+    route_models: dict[str, list[str]] = {}
+    for item in results:
+        if item.get("kind") != "cli":
+            continue
+        base_id = str(item.get("base_executor_id") or item.get("id") or "")
+        models = route_models.setdefault(base_id, [])
+        for model in [
+            *(item.get("models") or []),
+            item.get("selected_model"),
+            item.get("effective_model"),
+        ]:
+            value = str(model or "").strip()
+            if value and value not in models:
+                models.append(value)
+    for item in results:
+        base_id = str(item.get("base_executor_id") or item.get("id") or "")
+        item["route_models"] = (
+            list(route_models.get(base_id) or [])
+            if item.get("kind") == "cli"
+            else list(item.get("models") or [])
+        )
     results.sort(key=lambda item: (not item["available"], not item["custom"], item["name"].casefold()))
     return results
 
@@ -5182,21 +5203,42 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             raise HTTPException(422, "预期产物不能为空。")
         with connect() as conn:
             catalog = executor_catalog(conn, added_only=True)
-            preferred = payload.preferred.model_dump() if payload.preferred else None
-            fallbacks = [item.model_dump() for item in payload.fallbacks]
+            def normalized_ref(item: TaskExecutorRef | None) -> dict | None:
+                if not item:
+                    return None
+                return {
+                    "kind": item.kind,
+                    "executor_id": item.executor_id.strip(),
+                    "model": item.model.strip(),
+                    "reasoning_effort": item.reasoning_effort.strip(),
+                }
+
+            def ref_key(item: dict) -> tuple[str, str, str, str]:
+                return (
+                    item["kind"],
+                    item["executor_id"],
+                    item["model"],
+                    item["reasoning_effort"],
+                )
+
+            preferred = normalized_ref(payload.preferred)
+            fallbacks = [
+                item
+                for item in (normalized_ref(fallback) for fallback in payload.fallbacks)
+                if item
+            ]
             refs = ([preferred] if preferred else []) + fallbacks
             seen = set()
             for ref in refs:
                 key = (ref["kind"], ref["executor_id"])
-                if key in seen and ref is not preferred:
-                    raise HTTPException(422, "备选执行器不能重复。")
-                if ref is not preferred and preferred and key == (
-                    preferred["kind"], preferred["executor_id"],
-                ):
-                    raise HTTPException(422, "首选执行器不能再出现在备选列表中。")
+                duplicate_key = ref_key(ref)
+                if duplicate_key in seen and ref is not preferred:
+                    raise HTTPException(422, "备选路由不能重复同一执行器、模型与思考强度。")
+                if ref is not preferred and preferred and duplicate_key == ref_key(preferred):
+                    raise HTTPException(422, "首选路由不能再以相同模型和思考强度出现在备选列表中。")
                 if not _find_executor(catalog, *key):
                     raise HTTPException(422, "任务路由只能引用已加入规则表的执行器。")
-                seen.add(key)
+                seen.add(duplicate_key)
             conditions = payload.hard_conditions.model_dump()
             conn.execute(
                 """

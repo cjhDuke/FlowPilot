@@ -914,23 +914,29 @@
 }
 
 .mar-route-drawer .mar-route-fallback-list > div {
-  display: flex;
+  display: grid;
   width: 100%;
-  align-items: center;
-  gap: 9px;
-  padding: 8px 10px;
+  gap: 10px;
+  padding: 10px;
   border: 1px solid rgba(108, 141, 183, .18);
   border-radius: 10px;
   background: #f8fbff;
 }
 
-.mar-route-drawer .mar-route-fallback-list > div > b {
+.mar-route-fallback-head {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.mar-route-fallback-head > b {
   width: 21px;
   height: 21px;
+  flex: none;
   font-size: 14px;
 }
 
-.mar-route-drawer .mar-route-fallback-list > div > div {
+.mar-route-fallback-head > div {
   flex: 1;
   min-width: 0;
 }
@@ -950,7 +956,7 @@
   font-size: 14px;
 }
 
-.mar-route-drawer .mar-route-fallback-list button {
+.mar-route-drawer .mar-route-fallback-list .mar-route-fallback-remove {
   width: 24px;
   height: 24px;
   flex: none;
@@ -959,8 +965,15 @@
   font-size: 15px;
 }
 
-.mar-route-drawer .mar-route-fallback-list button:hover {
+.mar-route-drawer .mar-route-fallback-list .mar-route-fallback-remove:hover {
   background: #fff0ed;
+}
+
+.mar-route-fallback-config {
+  display: grid;
+  gap: 10px;
+  padding-top: 9px;
+  border-top: 1px solid rgba(122, 151, 188, .14);
 }
 
 .mar-drawer-empty {

@@ -91,3 +91,14 @@ test('主 Agent 标题栏可打开当前工作树，交付文件不再单列资�
   assert.doesNotMatch(source, /ma-deliverable-reveal|onReveal/)
   assert.match(source, /openDeliverable\(deliverableMenu\.item, 'reveal'\)/)
 })
+
+test('子任务路由将执行器和模型分开配置，并保留备选模型', () => {
+  const source = readFileSync(new URL('./dist/main-agent-rules.js', import.meta.url), 'utf8')
+  assert.match(source, /function routeExecutorLabel\(item\)/)
+  assert.match(source, /function routeModelOptions\(item\)/)
+  assert.match(source, /执行器与模型独立配置；模型不受主 Agent 当前模型限制/)
+  assert.match(source, /models:\s*routeModelOptions\(preferredExecutor\)/)
+  assert.match(source, /label: '备用模型'/)
+  assert.match(source, /reasoning_effort: ref\.reasoning_effort \|\| ''/)
+  assert.match(source, /onRemoveFallback\(index\)/)
+})
