@@ -67,8 +67,22 @@ class BoardSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     repo: str = Field(default="", max_length=4096)
+    init_git: bool = False
     source: Literal["local", "github"] | None = None
     github_remote: Literal["upstream", "origin"] | None = None
+
+
+class PickFolderRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    initial_path: str = Field(default="", max_length=4096)
+    title: str = Field(default="", max_length=120)
+
+
+class InspectFolderRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    path: str = Field(min_length=1, max_length=4096)
 
 
 class SyncRequest(BaseModel):

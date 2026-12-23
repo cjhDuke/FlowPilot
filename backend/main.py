@@ -545,6 +545,27 @@ def create_app(database, *, start_auto_sync=False):
         with connect() as conn:
             return _kanban_settings_view(kanban.get_board_settings(conn))
 
+    @app.post("/api/kanban/projects/pick-folder")
+    def pick_kanban_project_folder(body: kanban.PickFolderRequest | None = None):
+        try:
+            picked = git_tree.pick_folder_dialog(
+                title=(body.title if body and body.title else "选择或新建项目文件夹"),
+                initial_dir=body.initial_path if body else "",
+            )
+            if not picked:
+                return {"cancelled": True, "path": "", "selected_path": "",
+                        "is_git_repo": False, "is_empty": False}
+            return {"cancelled": False, **git_tree.inspect_project_folder(picked)}
+        except git_tree.GitError as error:
+            raise HTTPException(422, str(error)) from None
+
+    @app.post("/api/kanban/projects/inspect")
+    def inspect_kanban_project_folder(body: kanban.InspectFolderRequest):
+        try:
+            return git_tree.inspect_project_folder(body.path)
+        except git_tree.GitError as error:
+            raise HTTPException(422, str(error)) from None
+
     @app.get("/api/kanban/projects")
     def kanban_projects():
         with connect() as conn:
@@ -555,7 +576,8 @@ def create_app(database, *, start_auto_sync=False):
         repo = body.repo.strip()
         if repo:
             try:
-                repo = git_tree.overview(repo)["path"]
+                repo = (git_tree.init_repository(repo)["path"] if body.init_git
+                        else git_tree.overview(repo)["path"])
             except git_tree.GitError as error:
                 raise HTTPException(422, str(error)) from None
         with connect() as conn:

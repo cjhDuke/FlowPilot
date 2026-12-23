@@ -494,6 +494,181 @@ def _repo(repo=None):
     return path
 
 
+def inspect_project_folder(repo: str) -> dict:
+    value = str(repo or "").strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
+        value = value[1:-1].strip()
+    if not value or "\x00" in value:
+        raise GitError("仓库路径不合法。")
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        path = ROOT / path
+    try:
+        path = path.resolve()
+    except OSError as error:
+        raise GitError("无法解析这个文件夹路径。") from error
+    if not path.is_dir():
+        return {"path": str(path), "selected_path": str(path), "exists": False,
+                "is_git_repo": False, "is_empty": False}
+    result = _run(path, ["rev-parse", "--show-toplevel"], check=False)
+    top = _text(result).strip()
+    if result.returncode == 0 and top:
+        return {"path": str(Path(top)), "selected_path": str(path), "exists": True,
+                "is_git_repo": True, "is_empty": False}
+    try:
+        is_empty = not any(path.iterdir())
+    except OSError:
+        is_empty = False
+    return {"path": str(path), "selected_path": str(path), "exists": True,
+            "is_git_repo": False, "is_empty": is_empty}
+
+
+def init_repository(repo: str, initial_branch: str = "main") -> dict:
+    value = str(repo or "").strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
+        value = value[1:-1].strip()
+    if not value or "\x00" in value:
+        raise GitError("仓库路径不合法。")
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        path = ROOT / path
+    try:
+        path = path.resolve()
+    except OSError as error:
+        raise GitError("无法解析这个文件夹路径。") from error
+    if path.exists() and not path.is_dir():
+        raise GitError("目标路径已存在且不是文件夹。")
+    if not path.exists():
+        if not path.parent.is_dir():
+            raise GitError("文件夹不存在，且上级目录不可用。")
+        path.mkdir(parents=False, exist_ok=True)
+    result = _run(path, ["rev-parse", "--show-toplevel"], check=False)
+    if result.returncode == 0 and _text(result).strip():
+        return {**overview(str(path)), "initialized": False}
+    init_result = _run(path, ["init", "-b", initial_branch], check=False)
+    if init_result.returncode:
+        _run(path, ["init"], check=True)
+    return {**overview(str(path)), "initialized": True}
+
+
+def pick_folder_dialog(title: str = "选择或新建项目文件夹", initial_dir: str = "") -> str:
+    if os.name != "nt":
+        raise GitError("当前系统暂不支持直接打开文件资源管理器，请手动输入路径。")
+    script = r'''[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$title = $env:FLOWPILOT_PICK_TITLE
+$initial = $env:FLOWPILOT_PICK_DIR
+$selected = ''
+try {
+  Add-Type -TypeDefinition @"
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+
+public static class FlowPilotFolderPicker {
+    [ComImport, Guid("DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7")]
+    private class FileOpenDialog {}
+
+    [ComImport, Guid("D57C7288-D4AD-4768-BE02-9D969532D960"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IFileOpenDialog {
+        [PreserveSig] int Show(IntPtr hwnd);
+        void SetFileTypes(uint c, IntPtr p);
+        void SetFileTypeIndex(uint i);
+        void GetFileTypeIndex(out uint i);
+        void Advise(IntPtr p, out uint c);
+        void Unadvise(uint c);
+        void SetOptions(uint o);
+        void GetOptions(out uint o);
+        void SetDefaultFolder(IShellItem p);
+        void SetFolder(IShellItem p);
+        void GetFolder(out IShellItem p);
+        void GetCurrentSelection(out IShellItem p);
+        void SetFileName([MarshalAs(UnmanagedType.LPWStr)] string n);
+        void GetFileName(out IntPtr n);
+        void SetTitle([MarshalAs(UnmanagedType.LPWStr)] string t);
+        void SetOkButtonLabel([MarshalAs(UnmanagedType.LPWStr)] string t);
+        void SetFileNameLabel([MarshalAs(UnmanagedType.LPWStr)] string t);
+        void GetResult(out IShellItem p);
+    }
+
+    [ComImport, Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IShellItem {
+        void BindToHandler(IntPtr b, ref Guid g, ref Guid i, out IntPtr p);
+        void GetParent(out IShellItem p);
+        void GetDisplayName(uint f, out IntPtr p);
+        void GetAttributes(uint m, out uint a);
+        void Compare(IShellItem i, uint h, out int o);
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = true)]
+    private static extern int SHCreateItemFromParsingName(string pszPath, IntPtr pbc, ref Guid riid, out IShellItem ppv);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+
+    public static string Show(string title, string initialDir) {
+        var dialog = (IFileOpenDialog)new FileOpenDialog();
+        try {
+            dialog.SetOptions(0x20u | 0x40u); // FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM
+            if (!string.IsNullOrEmpty(title)) dialog.SetTitle(title);
+            if (!string.IsNullOrEmpty(initialDir) && Directory.Exists(initialDir)) {
+                Guid shellItemGuid = new Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE");
+                IShellItem initialItem;
+                if (SHCreateItemFromParsingName(initialDir, IntPtr.Zero, ref shellItemGuid, out initialItem) == 0 && initialItem != null) {
+                    dialog.SetFolder(initialItem);
+                    Marshal.ReleaseComObject(initialItem);
+                }
+            }
+            IntPtr owner = GetForegroundWindow();
+            if (dialog.Show(owner) != 0) return string.Empty;
+            IShellItem resultItem;
+            dialog.GetResult(out resultItem);
+            if (resultItem == null) return string.Empty;
+            try {
+                IntPtr ptr;
+                resultItem.GetDisplayName(0x80058000u, out ptr);
+                try {
+                    return Marshal.PtrToStringUni(ptr) ?? string.Empty;
+                } finally {
+                    Marshal.FreeCoTaskMem(ptr);
+                }
+            } finally {
+                Marshal.ReleaseComObject(resultItem);
+            }
+        } finally {
+            Marshal.ReleaseComObject(dialog);
+        }
+    }
+}
+"@
+  $selected = [FlowPilotFolderPicker]::Show($title, $initial)
+} catch {
+  Add-Type -AssemblyName System.Windows.Forms
+  $f = New-Object System.Windows.Forms.FolderBrowserDialog
+  $f.Description = $title; $f.ShowNewFolderButton = $true
+  if ($initial -and (Test-Path -LiteralPath $initial -PathType Container)) { $f.SelectedPath = $initial }
+  $owner = New-Object System.Windows.Forms.Form; $owner.TopMost = $true
+  if ($f.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { $selected = $f.SelectedPath }
+  $owner.Dispose(); $f.Dispose()
+}
+[Console]::Write($selected)
+'''
+    env = dict(os.environ)
+    env["FLOWPILOT_PICK_TITLE"] = title
+    env["FLOWPILOT_PICK_DIR"] = initial_dir
+    try:
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-STA", "-Command", script],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
+            errors="replace", env=env, timeout=180,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise GitError("无法打开文件夹选择器。") from error
+    if result.returncode:
+        raise GitError(result.stderr.strip() or "无法打开文件夹选择器。")
+    return result.stdout.strip()
+
+
 def _repo_key(base):
     common = _text(_run(base, ["rev-parse", "--git-common-dir"], check=False)).strip()
     if not common:

@@ -3,6 +3,19 @@ import {
   forgetRecent, readLastRepo, readRecent, rememberLastRepo, rememberRecent, preloadTopology,
 } from './git-tree.js?v=glisse9'
 
+const pathValue = item => typeof item === 'string' ? item : item?.repo || item?.path || ''
+export function mergeProjectPaths(recent = [], known = [], currentRepo = '') {
+  return [...new Set([currentRepo, ...recent, ...known].map(pathValue).map(value => value.trim()).filter(Boolean))]
+}
+export function canRemoveProjectPath(value, recent = [], known = [], currentRepo = '') {
+  const target = pathValue(value)
+  return Boolean(target && recent.map(pathValue).includes(target) && !known.map(pathValue).includes(target) && target !== currentRepo)
+}
+export function projectPathAction(inspectResult) {
+  if (!inspectResult || inspectResult.exists === false || inspectResult.is_missing) return 'missing'
+  return inspectResult.is_git_repo ? 'bind' : 'confirm_init'
+}
+
 export function createProjectSettings(React, glass, request, Choice) {
   const {createElement: h, useEffect, useState, useRef, useCallback} = React
   const {Button, Modal, Input} = glass
@@ -15,7 +28,12 @@ export function createProjectSettings(React, glass, request, Choice) {
     const [recent, setRecent] = useState(readRecent)
     const [known, setKnown] = useState([])
     const [busy, setBusy] = useState(false)
+    const [picking, setPicking] = useState(false)
     const [error, setError] = useState('')
+    const [menuOpen, setMenuOpen] = useState(false)
+    const [pendingInit, setPendingInit] = useState(null)
+    const locked = busy || picking
+    const wrap = useRef(null)
     useEffect(() => {
       let live = true
       request('/kanban/projects').then(data => {
@@ -23,49 +41,106 @@ export function createProjectSettings(React, glass, request, Choice) {
       }).catch(() => {}) // Manual entry remains available.
       return () => { live = false }
     }, [])
-    const paths = [...new Set([...recent, ...known, project.repo].filter(Boolean))]
+    const paths = mergeProjectPaths(recent, known, project.repo)
+    useEffect(() => {
+      if (!menuOpen) return
+      const outside = event => { if (!wrap.current?.contains(event.target)) setMenuOpen(false) }
+      const escape = event => { if (event.key === 'Escape') setMenuOpen(false) }
+      document.addEventListener('pointerdown', outside)
+      document.addEventListener('keydown', escape)
+      return () => { document.removeEventListener('pointerdown', outside); document.removeEventListener('keydown', escape) }
+    }, [menuOpen])
+    function changeRepo(value) {
+      setRepo(value)
+      if (pendingInit && pendingInit.path !== value.trim()) setPendingInit(null)
+    }
+    async function commit(targetPath, initGit = false) {
+      const saved = await request('/kanban/settings', 'PUT', {
+        repo: targetPath, source, github_remote: remote, init_git: initGit,
+      })
+      rememberLastRepo(saved.repo)
+      rememberRecent(saved.repo)
+      onSave(saved)
+    }
+    async function browse() {
+      if (locked) return
+      setPicking(true)
+      setError('')
+      try {
+        const res = await request('/kanban/projects/pick-folder', 'POST', {
+          initial_path: repo.trim(), title: '选择或新建项目文件夹',
+        })
+        if (res.cancelled) return
+        changeRepo(res.path || '')
+        if (res.is_git_repo) setPendingInit(null)
+        else setPendingInit({path: res.path, isEmpty: Boolean(res.is_empty)})
+      } catch (problem) {
+        setError(String(problem))
+      } finally {
+        setPicking(false)
+      }
+    }
     async function save(event) {
       event.preventDefault()
-      if (busy) return
+      if (locked) return
       setBusy(true)
       setError('')
       try {
-        const saved = await request('/kanban/settings', 'PUT', {
-          repo: repo.trim(), source, github_remote: remote,
-        })
-        rememberLastRepo(saved.repo)
-        rememberRecent(saved.repo)
-        onSave(saved)
+        const target = repo.trim()
+        if (!target) { await commit('', false); return }
+        if (pendingInit?.path === target) { setError('请先确认初始化该 Git 项目。'); setBusy(false); return }
+        const inspected = await request('/kanban/projects/inspect', 'POST', {path: target})
+        const action = projectPathAction(inspected)
+        if (action === 'missing') { setError('找不到该文件夹，请检查项目路径。'); setBusy(false); return }
+        if (action === 'confirm_init') {
+          setPendingInit({path: target, isEmpty: Boolean(inspected.is_empty)})
+          setBusy(false)
+          return
+        }
+        await commit(target, false)
       } catch (problem) {
         setError(String(problem))
         setBusy(false)
       }
     }
     return h(Modal, {open: true, title: '项目设置', className: 'fp-dialog kanban-dialog kanban-repo-dialog',
-      dismissible: !busy, closeButton: false, onOpenChange: open => { if (!open && !busy) onClose() },
+      dismissible: !locked, closeButton: false, onOpenChange: open => { if (!open && !locked) onClose() },
       footer: h(React.Fragment, null,
-        h(Button, {onClick: onClose, disabled: busy}, '取消'),
+        h(Button, {onClick: onClose, disabled: locked}, '取消'),
         h(Button, {type: 'submit', form: 'project-settings', variant: 'filled', loading: busy,
-          disabled: busy || (!project.repo && !repo.trim())}, repo.trim() ? '保存项目' : '解除绑定'))},
+          disabled: locked || (!project.repo && !repo.trim())}, repo.trim() ? '保存项目' : '解除绑定'))},
       h('form', {id: 'project-settings', className: 'kanban-form', onSubmit: save},
         h('p', {className: 'kanban-claim-copy'}, 'Git 树和需求看板共用此仓库。切换项目会同时更新两个页面。'),
-        paths.length > 0 && h('label', null, '最近仓库与已有项目',
-          h(Choice, {disabled: busy, items: paths.map(value => ({value, label: value,
-            removable: recent.includes(value) && !known.includes(value) && value !== project.repo})),
-            value: paths.includes(repo) ? repo : '', placeholder: '选择已有项目', onValueChange: setRepo,
-            onItemRemove: value => {
-              if (window.confirm('从最近仓库中移除 ' + value + '？只删除历史记录，不会删除磁盘目录。')) {
-                setRecent(forgetRecent(value))
-              }
-            }, 'aria-label': '已有项目'})),
-        h('label', null, '本地 Git 仓库',
-          h(Input, {value: repo, maxLength: 4096, disabled: busy, onValueChange: setRepo,
-            placeholder: '输入仓库文件夹路径', 'aria-label': '项目仓库路径'})),
-        h('label', null, '需求来源', h(Choice, {disabled: busy, value: source, onValueChange: setSource,
+        h('section', {className: 'project-path-field'},
+          h('div', {className: 'project-path-head'}, h('strong', null, '项目路径'),
+            h(Button, {type: 'button', size: 'md', loading: picking, disabled: locked, onClick: browse}, '浏览 / 新建')),
+          h('div', {className: 'project-path-combo', ref: wrap},
+            h('div', {className: 'project-path-row'},
+              h(Input, {value: repo, maxLength: 4096, disabled: locked, onValueChange: changeRepo,
+                placeholder: '输入项目文件夹路径', 'aria-label': '项目路径'}),
+              paths.length > 0 && h(Button, {type: 'button', className: 'project-recent-toggle', disabled: locked,
+                'aria-expanded': menuOpen, onClick: () => setMenuOpen(!menuOpen)}, '最近项目 (' + paths.length + ')⌄')),
+            menuOpen && h('div', {className: 'project-recent-menu', role: 'listbox', 'aria-label': '最近项目'},
+              ...paths.map(value => h('div', {className: 'project-recent-item' + (value === repo.trim() ? ' is-current' : ''), key: value},
+                h('button', {type: 'button', title: value, onClick: () => { changeRepo(value); setMenuOpen(false) }},
+                  h('span', null, value), value === repo.trim() && h('span', {'aria-hidden': true}, '✓')),
+                canRemoveProjectPath(value, recent, known, project.repo) && h('button', {type: 'button', className: 'project-recent-remove',
+                  'aria-label': '从最近项目移除 ' + value, onClick: () => {
+                    if (window.confirm('从最近项目中移除 ' + value + '？只删除历史记录，不会删除磁盘目录。')) setRecent(forgetRecent(value))
+                  }, onContextMenu: event => { event.preventDefault(); if (window.confirm('从最近项目中移除 ' + value + '？只删除历史记录，不会删除磁盘目录。')) setRecent(forgetRecent(value)) }}, '移除'))))),
+          pendingInit && h('div', {className: 'project-init-confirm'},
+            h('p', null, `所选文件夹（${pendingInit.path}）${pendingInit.isEmpty ? '为空' : '包含已有文件'}，还不是 Git 仓库。是否确认初始化为新 Git 项目？`),
+            h('div', null,
+              h(Button, {type: 'button', disabled: locked, onClick: () => setPendingInit(null)}, '取消'),
+              h(Button, {type: 'button', variant: 'filled', loading: busy, disabled: locked, onClick: async () => {
+                setBusy(true); setError('')
+                try { await commit(pendingInit.path, true) } catch (problem) { setError(String(problem)); setBusy(false) }
+              }}, '确认初始化并绑定')))),
+        h('label', null, '需求来源', h(Choice, {disabled: locked, value: source, onValueChange: setSource,
           items: [{value: 'local', label: '本机（SQLite）'}, {value: 'github', label: 'GitHub Issues'}],
           'aria-label': '需求来源'})),
         source === 'github' && h('label', null, 'Issue 仓库', h(Choice, {
-          value: remote, disabled: busy, onValueChange: setRemote, 'aria-label': 'Issue 仓库远端',
+          value: remote, disabled: locked, onValueChange: setRemote, 'aria-label': 'Issue 仓库远端',
           items: [{value: 'upstream', label: 'upstream · 原始仓库'}, {value: 'origin', label: 'origin · 当前远端'}],
         })),
         error && h('p', {className: 'kanban-error', role: 'alert'}, error)))
