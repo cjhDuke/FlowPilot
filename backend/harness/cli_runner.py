@@ -234,6 +234,8 @@ def run_cli_harness(
             stdout_lines.append(line)
 
     _emit("progress", "CLI 执行", f"{executor_id} · {mode}")
+    conflict_codex = actor == "conflict_agent" and executor_id == "codex"
+    codex_options = {"conflict_codex": True} if conflict_codex else {}
     try:
         res = cli_agents.execute_cli_agent(
             executor_id,
@@ -250,6 +252,7 @@ def run_cli_harness(
             env_overrides=env_overrides,
             resume_session_id=resume_session_id,
             include_codex_stderr=include_codex_stderr,
+            **codex_options,
         )
     except Exception as e:
         after_snap = snapshot_worktree_status(worktree_path)
@@ -261,7 +264,7 @@ def run_cli_harness(
         structured_events: list[dict[str, Any]] = []
         result_text = raw_stdout.strip()
         if executor_id == "codex":
-            codex_parsed = cli_agents.parse_codex_output(raw_stdout)
+            codex_parsed = cli_agents.parse_codex_output(raw_stdout, **codex_options)
             result_text = str(codex_parsed.get("text") or "").strip()
             structured_events = list(codex_parsed.get("events") or [])
         commands = _commands_from_events(structured_events)
@@ -280,6 +283,8 @@ def run_cli_harness(
         if isinstance(e, cli_agents.CliExecutionTimeout):
             metadata["timed_out"] = True
         if codex_parsed:
+            if conflict_codex and codex_parsed.get("session_id"):
+                metadata["external_session_id"] = codex_parsed["session_id"]
             metadata["structured"] = bool(codex_parsed.get("structured"))
             metadata["usage"] = codex_parsed.get("usage") or {}
         return HarnessResult(
@@ -312,7 +317,7 @@ def run_cli_harness(
     structured = bool(res.get("structured", bool(structured_events)))
     usage = res.get("usage") if isinstance(res.get("usage"), dict) else {}
     if executor_id == "codex" and not structured_events:
-        parsed = cli_agents.parse_codex_output(str(raw_stdout or ""))
+        parsed = cli_agents.parse_codex_output(str(raw_stdout or ""), **codex_options)
         structured_events = list(parsed.get("events") or [])
         structured = structured or bool(parsed.get("structured"))
         usage = usage or parsed.get("usage") or {}

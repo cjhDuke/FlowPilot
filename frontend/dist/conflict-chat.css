@@ -7,6 +7,25 @@
 .ca-chat-log summary { cursor: pointer }
 .ca-chat-log .ca-event { margin-top: 6px }
 
+.ca-mode, .ca-mode label, .ca-progress-head {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
+}
+.ca-mode label { cursor: pointer; padding: 7px 10px; border-radius: 8px; font-size: 13px }
+.ca-mode input { margin: 0; accent-color: #265fba }
+.ca-mode label:has(:checked) { background: #e8f1ff; color: #214f98; font-weight: 600 }
+.ca-mode-hint { margin: 8px 0; color: #526986; font-size: 13px }
+.ca-progress {
+  margin-bottom: 14px; padding: 12px 14px 4px; border-radius: 12px;
+  background: #f2f6fc; color: #294b72; font-size: 14px; overflow-wrap: anywhere;
+}
+.ca-progress-head strong { margin-right: auto }
+.ca-progress small { display: block; margin-top: 6px; color: #526986 }
+.ca-progress .ca-error, .ca-error-card p { white-space: pre-wrap; overflow-wrap: anywhere }
+.ca-result {
+  display: grid; grid-template-columns: repeat(auto-fit,minmax(min(145px,100%),1fr));
+  gap: 4px 12px; border-top: 1px solid #dbe5f1; padding: 8px 0;
+}
+.ca-result .ca-state-failed { grid-column: 1/-1; white-space: pre-wrap }
 .ca-batch-instruction {
   flex: 1;
   min-width: min(14rem, 100%);
