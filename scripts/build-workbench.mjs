@@ -51,3 +51,33 @@ try {
 } finally {
   await rm(stage, {recursive:true, force:true})
 }
+
+// Second build: collab-flow bundle (only when collab-flow sources exist)
+const collabEntry = join(frontend, 'collab-flow', 'index.jsx')
+const hasCollabFlow = await lstat(collabEntry).then(s => s.isFile()).catch(() => false)
+if (hasCollabFlow) {
+  try {
+    const collabCssPath = join(frontend, 'collab-flow', 'styles.css')
+    const collabOutput = await build({
+      entryPoints: [collabEntry],
+      bundle: true,
+      format: 'esm',
+      minify: true,
+      legalComments: 'inline',
+      logLevel: 'silent',
+      write: false
+    })
+    const xyflowCssPath = createRequire(import.meta.url).resolve('@xyflow/react/dist/style.css')
+    const combinedCss = [
+      await readFile(xyflowCssPath, 'utf8'),
+      await readFile(collabCssPath, 'utf8')
+    ].join('\n')
+
+    await writeFile(join(dist, 'collab-flow.js'), collabOutput.outputFiles[0].text, 'utf8')
+    await writeFile(join(dist, 'collab-flow.css'), combinedCss, 'utf8')
+    console.log('已成功构建 /frontend/dist/collab-flow.js 与 collab-flow.css')
+  } catch (err) {
+    console.error('构建 collab-flow 失败:', err)
+    process.exit(1)
+  }
+}
