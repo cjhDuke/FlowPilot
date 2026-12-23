@@ -95,12 +95,8 @@ def _require_auto_tests(report):
     if report.get("planned", len(tests)) != len(tests):
         raise RuntimeError("测试计划尚未全部执行，请人工确认。")
     for test in tests:
-        if test.get("status") == "passed":
-            continue
-        failures = test.get("failures")
-        if (test.get("status") != "deferred" or not failures or any(
-                f.get("kind") not in ("related", "unrelated") for f in failures)):
-            raise RuntimeError(f"{test['file']} 缺少有效结果或无法确认失败归属，请人工检查。")
+        if test.get("status") != "passed" or test.get("timed_out"):
+            raise RuntimeError(f"{test['file']} 未通过验证，请人工检查。")
 
 
 def _repairable(report):
@@ -1539,6 +1535,11 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                         with _ACTIVE_LOCK:
                             return bool(_ACTIVE_RUNS.get(session_id, {}).get("cancelled"))
 
+                    def record_test(report, title, detail):
+                        triage.save(db, session_id, report)
+                        if title:
+                            _add_event(db, session_id, "progress", title, detail)
+
                     def finish_unchanged(report, version):
                         text = "无需解决冲突"
                         updated = db.execute(
@@ -1563,8 +1564,7 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                                 triage.save(db, session_id, unchanged)
                                 try:
                                     triage.verify(s, unchanged, select_optional=True,
-                                                  event=lambda title, detail: _add_event(
-                                                      db, session_id, "progress", title, detail),
+                                                  event=lambda title, detail: record_test(unchanged, title, detail),
                                                   on_process=on_process, cancelled=is_cancelled)
                                 except RuntimeError:
                                     triage.save(db, session_id, unchanged)
@@ -1629,22 +1629,22 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                         current = lease.check(db)
 
                         def test_event(title, detail):
-                            triage.save(db, session_id, report)
-                            _add_event(db, session_id, "progress", title, detail)
+                            record_test(report, title, detail)
 
                         for attempt in range(3):
                             _check_batch_active(db, s)
                             try:
                                 tree = triage.verify(
                                     current, report,
-                                    select_optional=bool(cfg["auto_test"] or cfg["auto_commit_push"]),
+                                    select_optional=bool(automatic or cfg["auto_test"] or cfg["auto_commit_push"]),
+                                    automatic=automatic,
                                     event=test_event, on_process=on_process, cancelled=is_cancelled,
                                 )
                                 if automatic:
                                     _require_auto_tests(report)
                                 break
                             except (RuntimeError, git_tree.GitError):
-                                repair = s.get("batch_id") and attempt < 2 and _repairable(report)
+                                repair = not automatic and s.get("batch_id") and attempt < 2 and _repairable(report)
                                 triage.save(db, session_id, report)
                                 if not repair or is_cancelled():
                                     blocked = [f"{t['file']} · {t.get('reason') or '无法确认失败归属'}"

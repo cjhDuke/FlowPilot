@@ -295,6 +295,69 @@ test('only an unrelated baseline failure offers a follow-up action', () => {
   assert.ok(nodes.some(node => node.children.includes('已转需求待办')))
 })
 
+test('test triage shows selection reasons, live progress, timeouts and retained attempts', () => {
+  const h = (tag, props, ...children) => ({
+    tag, props,
+    children: children.flatMap(child => Array.isArray(child) ? child : [child]),
+  })
+  const Triage = createConflictTestTriage({createElement: h}, 'button')
+  const report = {
+    status: 'testing',
+    planned: 3,
+    tests: [
+      {
+        file: 'frontend/a.test.mjs', status: 'running', selection_reason: '直接改动测试文件',
+        timeout: 120, elapsed_seconds: 73.4, completed_cases: 8, attempt: 2, cached: false,
+        attempts: [
+          {
+            status: 'blocked', timed_out: true, timeout: 120, elapsed_seconds: 120,
+            completed_cases: 11, output: '第一次尝试的最后输出',
+          },
+        ],
+      },
+      {
+        file: 'backend/test_b.py', status: 'passed', selection_reason: '后端源码名称匹配',
+        timeout: 600, elapsed_seconds: 55, completed_cases: 42, attempt: 1, cached: true,
+      },
+      {
+        file: 'backend/test_c.py', status: 'blocked', timed_out: true,
+        selection_reason: '前端测试内容引用', reason: '放宽预算后仍超时，需人工确认。',
+        timeout: 1200, elapsed_seconds: 2400, completed_cases: 100, attempt: 2, cached: false,
+        output: '最后一次尝试的尾部输出',
+        attempts: [
+          {
+            status: 'blocked', timed_out: true, timeout: 1200, elapsed_seconds: 1200,
+            completed_cases: 50, output: '第一次尝试的尾部输出',
+          },
+          {
+            status: 'blocked', timed_out: true, timeout: 2400, elapsed_seconds: 2400,
+            completed_cases: 100, output: '第二次尝试的尾部输出',
+          },
+        ],
+      },
+    ],
+  }
+  const result = Triage({report, disabled: false, onFollowup() {}})
+  function walk(node) {
+    if (Array.isArray(node)) return node.flatMap(walk)
+    if (!node || typeof node !== 'object') return []
+    return [node, ...walk(node.children)]
+  }
+  const text = walk(result)
+    .flatMap(node => Array.isArray(node.children) ? node.children : [node.children])
+    .filter(value => typeof value === 'string')
+    .join(' ')
+  assert.equal(result.props.open, true)
+  for (const value of [
+    '当前文件：frontend/a.test.mjs', '2/3 项完成', '已用 73.4 秒', '已完成 8 个用例',
+    '选测原因：直接改动测试文件', '第 2 次尝试', '时限 120 秒', '已复用',
+    '选测原因：后端源码名称匹配', '复用已通过结果',
+    '选测原因：前端测试内容引用', '超时，需人工确认', '时限 1200 秒',
+    '第 2 次尝试', '尝试记录（2）', '第一次尝试的尾部输出',
+    '第二次尝试的尾部输出', '查看最后输出', '最后一次尝试的尾部输出',
+  ]) assert.ok(text.includes(value), value)
+})
+
 import {createConflictChat} from './dist/conflict-chat.js'
 
 test('conflict log expands stderr and keeps diagnostics after truncation', () => {
