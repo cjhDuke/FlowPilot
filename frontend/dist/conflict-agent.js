@@ -1,5 +1,6 @@
 import {conflictRunning as running, createConflictChat, conflictReviewable} from './conflict-chat.js'
 import {createConflictTestTriage} from './conflict-test-triage.js'
+import {createGitHubPR} from './github-pr.js'
 
 export function conflictStatusLabel(status) {
   return {
@@ -38,12 +39,30 @@ export function prHeadLabel(pull) {
   return `${repo}${head.ref || '未知分支'} → ${base.ref || 'main'}`
 }
 
-export function createConflictAgent(React, glass, Choice, request) {
+export function conflictPrDetailTarget(session) {
+  if (!session) return null
+  const delivery = Number(session.delivery_pr_number || 0)
+  const number = delivery || Number(session.pr_number || 0)
+  const url = delivery ? session.delivery_pr_url : session.pr_url
+  if (!number || !url) return null
+  return {number, repo: session.repo_root || ''}
+}
+
+export function conflictPrMergeReady(session, prDialog) {
+  const target = conflictPrDetailTarget(session)
+  if (!target || !prDialog || Number(prDialog.number) !== target.number) return false
+  return conflictReviewable(session)
+}
+
+export function createConflictAgent(React, glass, Choice, request, githubRequest) {
   const h = React.createElement
   const {useEffect, useRef, useState} = React
   const {Button} = glass
   const ConflictChat = createConflictChat(React, glass)
   const ConflictTestTriage = createConflictTestTriage(React, Button)
+  const GitHubPR = githubRequest
+    ? createGitHubPR(React, glass, githubRequest, Choice)
+    : null
   const packSession = res => ({
     ...(res?.session || res || {}),
     batch_summary: res?.batch_summary ?? res?.session?.batch_summary ?? [],
@@ -74,6 +93,9 @@ export function createConflictAgent(React, glass, Choice, request) {
     const [selectedId, setSelectedId] = useState('')
     const [showArchived, setShowArchived] = useState(false)
     const [detail, setDetail] = useState(null)
+    const [prDialog, setPrDialog] = useState(null)
+    const [prStatus, setPrStatus] = useState(null)
+    const prLoad = useRef(0)
     const selection = useRef(0)
     const loading = useRef(null)
     const detailPane = useRef(null)
@@ -540,6 +562,71 @@ export function createConflictAgent(React, glass, Choice, request) {
         setMerging(false)
       }
     }
+    const fetchPrStatus = async repo => {
+      const query = repo ? `?repo=${encodeURIComponent(repo)}` : ''
+      try {
+        return await githubRequest(`/github/status${query}`)
+      } catch (problem) {
+        return {
+          configured: false, connected: false, needs_reconnect: false,
+          account: null, repository: null, origin_repository: null,
+          upstream_repository: null, fork: null, upstream_url: '',
+          upstream_required: false, proxy_enabled: false,
+          repository_error: problem?.message || String(problem),
+          storage: 'windows-dpapi',
+        }
+      }
+    }
+    const openPrDetail = (number, repo = '') => {
+      if (!GitHubPR || !number) return
+      const version = ++prLoad.current
+      const target = Number(number)
+      setPrStatus(null)
+      setPrDialog({number: target, repo: String(repo || '')})
+      fetchPrStatus(repo).then(status => {
+        if (version === prLoad.current) setPrStatus(status)
+      })
+    }
+    const refreshPrStatus = async repo => {
+      const status = await fetchPrStatus(repo)
+      setPrStatus(status)
+      return status
+    }
+    const mergeFromPrDetail = async ({method}) => {
+      if (!detail?.id) throw new Error('当前没有可验收合并的冲突会话。')
+      const version = selection.current
+      const value = await request(
+        `/conflict-agents/sessions/${encodeURIComponent(detail.id)}/accept`,
+        {method: 'POST', body: JSON.stringify({method})}
+      )
+      if (version === selection.current && value.session) {
+        setDetail(packSession(value))
+        const mergedNumber = value.merge?.number || detail.delivery_pr_number || detail.pr_number || ''
+        setNotice(
+          `PR #${mergedNumber} 已合并到远端主分支`
+          + (value.next_session ? '，下一条冲突处理已开始。'
+            : value.next_error ? `；下一条未启动：${value.next_error}` : '')
+        )
+        setTimeout(() => setNotice(''), 5000)
+      }
+      await Promise.all([refresh?.(), refreshPulls?.()])
+      if (version === selection.current && value.next_session?.id) {
+        await load(value.next_session.id, false, true)
+      }
+      return value.merge || {message: 'Pull Request 已合并。', local_sync: {message: ''}}
+    }
+    const handlePrChanged = change => {
+      if (change?.number && prDialog?.number === change.number) {
+        if (change.type === 'state') {
+          setDetail(previous => previous ? {...previous, pr_state: change.state} : previous)
+        } else if (change.type === 'edit') {
+          setDetail(previous => previous ? {
+            ...previous, pr_title: change.title, pr_body: change.body,
+          } : previous)
+        }
+      }
+      refresh?.()
+    }
 
     const options = rows => (rows || []).map(item => ({value: item.id, label: item.name}))
     const changeCli = value => {
@@ -571,6 +658,16 @@ export function createConflictAgent(React, glass, Choice, request) {
           {value: null, label: '手动输入模型名…'},
         ], model, value => value === null ? setManual(true) : setModel(value))
     const canAccept = detail && conflictReviewable(detail)
+    const prTarget = conflictPrDetailTarget(detail)
+    const prDialogMatchesSession = Boolean(
+      prDialog && prTarget && prDialog.number === prTarget.number
+    )
+    const prMergeEnabled = conflictPrMergeReady(detail, prDialog)
+    const prMergeDisabledReason = prMergeEnabled
+      ? ''
+      : prDialogMatchesSession
+        ? '请先完成当前冲突处理、测试和推送，再从冲突会话中验收合并。'
+        : '请从对应的冲突处理会话完成测试和推送后，再验收合并。'
     const canComplete = detail && !running(detail.status) && !detail.worktree_deleted
       && (detail.source_kind !== 'github_pr'
         || detail.pr_state === 'merged' || detail.status === 'merged_cleaned')
@@ -599,6 +696,24 @@ export function createConflictAgent(React, glass, Choice, request) {
             h(Button, {key: id, type: 'button', size: 'sm', 'aria-expanded': openPanel === id,
               onClick: () => setPanel(openPanel === id ? '' : id)},
             label, openPanel === id ? '  ▴' : '  ▾')))),
+      prDialog && GitHubPR && h(GitHubPR, {
+        repo: prDialog.repo,
+        status: prStatus,
+        open: true,
+        initialView: 'detail',
+        initialNumber: prDialog.number,
+        mergeHandler: prMergeEnabled ? mergeFromPrDetail : undefined,
+        mergeDisabledReason: prMergeDisabledReason,
+        onOpenChange: open => {
+          if (open) return
+          prLoad.current++
+          setPrDialog(null)
+          setPrStatus(null)
+        },
+        onStatusRefresh: () => refreshPrStatus(prDialog.repo),
+        onChanged: handlePrChanged,
+        onNotify: message => setNotice(message),
+      }),
       notice && h('p', {className: 'ca-notice', role: 'status'}, notice),
       issue && h('div', {className: 'ca-error', role: 'alert'},
         `PR #${issue.pr_number} 批次待处理 · `, issue.batch.last_error || issue.last_error || conflictStatusLabel(issue.batch.status),
@@ -656,24 +771,31 @@ export function createConflictAgent(React, glass, Choice, request) {
         pullError && h('p', {className: 'ca-error', role: 'alert'}, pullError),
         pulls.length > 0
           ? h('div', {className: 'ca-pull-list'}, pulls.map(pull =>
-              h('label', {
+              h('div', {
                 key: pull.number,
                 className: `ca-pull-row${selectedPulls.includes(pull.number) ? ' selected' : ''}`,
               },
-              h('input', {
-                type: 'checkbox',
-                checked: selectedPulls.includes(pull.number),
-                onChange: event => togglePull(pull.number, event.target.checked),
-              }),
-              h('span', {className: 'ca-pull-main'},
-                h('strong', null, `PR #${pull.number} · ${pull.title || ''}`),
-                h('small', null, prHeadLabel(pull))),
-              h('span', {
-                className: 'ca-pull-badge'
-                  + (pull.mergeable_state === 'dirty' ? ' conflict' : ''),
-              }, pull.conflict_session
-                ? conflictStatusLabel(pull.conflict_session.status)
-                : pull.mergeable_state === 'dirty' ? '有冲突' : '开放'))))
+              h('label', {className: 'ca-pull-select'},
+                h('input', {
+                  type: 'checkbox',
+                  checked: selectedPulls.includes(pull.number),
+                  onChange: event => togglePull(pull.number, event.target.checked),
+                }),
+                h('span', {className: 'ca-pull-main'},
+                  h('strong', null, `PR #${pull.number} · ${pull.title || ''}`),
+                  h('small', null, prHeadLabel(pull)))),
+              h('span', {className: 'ca-pull-actions'},
+                h('span', {
+                  className: 'ca-pull-badge'
+                    + (pull.mergeable_state === 'dirty' ? ' conflict' : ''),
+                }, pull.conflict_session
+                  ? conflictStatusLabel(pull.conflict_session.status)
+                  : pull.mergeable_state === 'dirty' ? '有冲突' : '开放'),
+                h(Button, {
+                  type: 'button', size: 'sm',
+                  disabled: !GitHubPR,
+                  onClick: () => openPrDetail(pull.number, pullRepo.trim()),
+                }, '查看详情')))))
           : pullRepo && h('p', {className: 'ca-pull-empty'}, '点击“同步远端开放 PR”读取列表。'),
         h('div', {className: 'ca-batch-bar'},
           h('div', {className: 'ca-mode', role: 'radiogroup', 'aria-label': '合并模式'},
@@ -762,12 +884,20 @@ export function createConflictAgent(React, glass, Choice, request) {
           h('div', {className: 'ca-summary'},
             h('div', {className: 'ca-title'},
               h('strong', null, `PR #${detail.pr_number || '—'} · ${detail.pr_title || detail.requirement_title || ''}`),
+              prTarget && h(Button, {
+                type: 'button', size: 'sm', disabled: !GitHubPR,
+                onClick: () => openPrDetail(prTarget.number, prTarget.repo),
+              }, '查看 PR 详情'),
               h('span', {className: 'ca-state-' + detail.status}, conflictStatusLabel(detail.status))),
             h('p', {className: 'ca-branch'}, `${detail.pr_head_ref || detail.branch || ''} → ${detail.base_branch || 'main'}`),
             detail.external_session_id && h('span', {className: 'ca-session-badge'}, '支持续聊'),
             detail.context_summary && h('details', {className: 'ca-memory'}, h('summary', null, '工作记忆摘要'), h('p', null, detail.context_summary)),
             canAccept && h('div', {className: 'ca-review'},
               h('strong', {role: 'status'}, detail.triage?.conflicts?.length === 0 ? '无冲突' : '待人工验收'),
+              prTarget && h(Button, {
+                type: 'button', size: 'sm', disabled: !GitHubPR,
+                onClick: () => openPrDetail(prTarget.number, prTarget.repo),
+              }, 'PR 详情与处理'),
               (detail.delivery_pr_url || detail.pr_url) && h('a', {
                 href: detail.delivery_pr_url || detail.pr_url, target: '_blank', rel: 'noreferrer',
               }, `查看 PR #${detail.delivery_pr_number || detail.pr_number}`),
@@ -790,6 +920,10 @@ export function createConflictAgent(React, glass, Choice, request) {
             h('details', {className: 'ca-fold'},
               h('summary', null, 'PR 详情与工作树'),
               h('div', {className: 'ca-pr-info'},
+                prTarget && h(Button, {
+                  type: 'button', size: 'sm', disabled: !GitHubPR,
+                  onClick: () => openPrDetail(prTarget.number, prTarget.repo),
+                }, '打开 PR 处理面板'),
                 detail.pr_url && h('a', {href: detail.pr_url, target: '_blank', rel: 'noreferrer'},
                   `${detail.pr_head_repo || ''} #${detail.pr_number}`),
                 !!detail.delivery_pr_number && detail.delivery_pr_number !== detail.pr_number &&

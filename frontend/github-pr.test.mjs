@@ -1,7 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import {readFileSync} from 'node:fs'
 
-import {createReadAborters, defaultForkSyncBranch, forkBranchOptions} from './dist/github-pr.js'
+import {
+  createReadAborters,
+  defaultForkSyncBranch,
+  diffRows,
+  forkBranchOptions,
+} from './dist/github-pr.js'
 
 test('fork sync branch options include remote-only branches', () => {
   const names = forkBranchOptions({
@@ -46,4 +52,31 @@ test('PR read aborters cancel closing reads and superseded filters', () => {
   assert.equal(reads.finish('list', first), false)
   reads.abortAll()
   assert.equal(second.signal.aborted, true)
+})
+
+test('PR diff rows classify headers, hunks and changed lines', () => {
+  assert.deepEqual(diffRows('@@ -1 +1 @@\n-old\n+new\n context'), [
+    {kind: 'hunk', text: '@@ -1 +1 @@'},
+    {kind: 'del', text: '-old'},
+    {kind: 'add', text: '+new'},
+    {kind: 'context', text: ' context'},
+  ])
+  assert.deepEqual(diffRows('diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py'), [
+    {kind: 'meta', text: 'diff --git a/a.py b/a.py'},
+    {kind: 'meta', text: '--- a/a.py'},
+    {kind: 'meta', text: '+++ b/a.py'},
+  ])
+  assert.deepEqual(diffRows(''), [])
+})
+
+test('PR detail renders per-file diff and supports guarded merge handlers', () => {
+  const source = readFileSync(
+    new URL('./dist/github-pr.js', import.meta.url),
+    'utf8',
+  )
+  assert.match(source, /diffRows\(file\.patch\)/)
+  assert.match(source, /github-pr-diff-line/)
+  assert.match(source, /patch_truncated/)
+  assert.match(source, /mergeHandler/)
+  assert.match(source, /mergeDisabledReason/)
 })

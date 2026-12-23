@@ -41,6 +41,19 @@ function problemText(problem) {
   return String(problem?.message || problem || '').replace(/^Error:\s*/, '')
 }
 
+export function diffRows(patch) {
+  const text = String(patch || '')
+  if (!text) return []
+  return text.split(/\r?\n/).map(line => {
+    let kind = 'context'
+    if (line.startsWith('@@')) kind = 'hunk'
+    else if (/^(diff --git |index |--- |\+\+\+ |\\ )/.test(line)) kind = 'meta'
+    else if (line.startsWith('+')) kind = 'add'
+    else if (line.startsWith('-')) kind = 'del'
+    return {kind, text: line}
+  })
+}
+
 export function createReadAborters() {
   const active = new Map()
   return {
@@ -170,6 +183,7 @@ export function createGitHubPR(React, glass, request, Choice) {
     repo, data, status, open, initialView = 'list', initialBranch = '',
     initialNumber = 0, ignoreUpstream = false,
     onOpenChange, onStatusRefresh, onChanged, onNotify,
+    mergeHandler, mergeDisabledReason = '',
   }) {
     const [view, setView] = useState('loading')
     const [queued, setQueued] = useState(null)
@@ -771,7 +785,10 @@ export function createGitHubPR(React, glass, request, Choice) {
         setEditing(false)
         setNotice('Pull Request 已更新。')
         await openDetail(selectedNumber, true)
-        onChanged?.()
+        onChanged?.({
+          type: 'edit', number: selectedNumber,
+          title: editForm.title.trim(), body: editForm.body,
+        })
       } catch (problem) {
         setError(problemText(problem))
       } finally {
@@ -790,7 +807,7 @@ export function createGitHubPR(React, glass, request, Choice) {
         setNotice(next === 'closed' ? `已关闭 PR #${selectedNumber}。`
           : `已重新打开 PR #${selectedNumber}。`)
         await onStatusRefresh?.()
-        onChanged?.()
+        onChanged?.({type: 'state', number: selectedNumber, state: next})
         await openDetail(selectedNumber, true)
       } catch (problem) {
         setError(problemText(problem))
@@ -815,6 +832,7 @@ export function createGitHubPR(React, glass, request, Choice) {
         setComment('')
         setNotice('评论已发布。')
         await openDetail(selectedNumber, true)
+        onChanged?.({type: 'comment', number: selectedNumber})
       } catch (problem) {
         setError(problemText(problem))
       } finally {
@@ -828,9 +846,11 @@ export function createGitHubPR(React, glass, request, Choice) {
       setBusy(true)
       setError('')
       try {
-        const result = await request(`/github/pulls/${selectedNumber}/merge`, 'POST', {
-          repo, method: mergeMethod, confirm: mergeConfirm, sync: true,
-        })
+        const result = mergeHandler
+          ? await mergeHandler({number: selectedNumber, method: mergeMethod, repo})
+          : await request(`/github/pulls/${selectedNumber}/merge`, 'POST', {
+            repo, method: mergeMethod, confirm: mergeConfirm, sync: true,
+          })
         setMergeResult(result)
         setMergeOpen(false)
         setMergeConfirm(false)
@@ -839,7 +859,7 @@ export function createGitHubPR(React, glass, request, Choice) {
         onNotify?.(`PR #${selectedNumber} 已合并${local}`)
         await onStatusRefresh?.()
         await openDetail(selectedNumber, true)
-        onChanged?.()
+        onChanged?.({type: 'merge', number: selectedNumber})
       } catch (problem) {
         setError(problemText(problem))
       } finally {
@@ -1082,7 +1102,8 @@ export function createGitHubPR(React, glass, request, Choice) {
       const checks = detail.checks || {}
       const checkMeta = ciMeta(ciState(checks))
       const checkSummaryText = ciSummaryText(checks)
-      const mergeBlocked = pull.mergeable === false
+      const mergeBlocked = !!mergeDisabledReason
+        || pull.mergeable === false
         || ['dirty', 'blocked'].includes(pull.mergeable_state)
       const canMerge = pull.state === 'open' && !pull.draft && !pull.merged && !mergeBlocked
       return h('div', {className: 'github-pr-body'},
@@ -1113,7 +1134,10 @@ export function createGitHubPR(React, glass, request, Choice) {
               {size: 'sm', disabled: locked}),
             pull.state === 'open' && !pull.merged && btn(mergeOpen ? '收起合并' : '合并 PR',
               () => { setMergeOpen(value => !value); setMergeConfirm(false) },
-              {size: 'sm', variant: canMerge ? 'filled' : undefined, disabled: locked}))),
+              {size: 'sm', variant: canMerge ? 'filled' : undefined,
+                disabled: locked || !!mergeDisabledReason}))),
+        pull.state === 'open' && !pull.merged && mergeDisabledReason
+          && h('p', {className: 'git-op-warning'}, mergeDisabledReason),
         notice && h('p', {className: 'github-pr-notice', role: 'status'}, notice),
         error && h('p', {className: 'git-error', role: 'alert'}, error),
         mergeResult && h('section', {className: `github-pr-merge-result ${
@@ -1145,7 +1169,8 @@ export function createGitHubPR(React, glass, request, Choice) {
             ? h('p', {className: 'git-op-warning'}, '草稿 PR 需要先在 GitHub 标记为可评审，才能合并。')
             : h(React.Fragment, null,
               mergeBlocked && h('p', {className: 'git-op-warning danger'},
-                '当前 PR 存在冲突、分支保护限制或尚未满足合并条件，GitHub 可能拒绝合并。'),
+                mergeDisabledReason
+                  || '当前 PR 存在冲突、分支保护限制或尚未满足合并条件，GitHub 可能拒绝合并。'),
               h('label', null, '合并方式',
                 h(Choice, {items: MERGE_METHODS, value: mergeMethod,
                   onValueChange: setMergeMethod, disabled: busy,
@@ -1224,13 +1249,34 @@ export function createGitHubPR(React, glass, request, Choice) {
           h('header', null, h('strong', null, '修改文件'),
             h('span', {className: 'github-pr-muted'},
               `${(detail.files || []).length}${detail.files_truncated ? '+' : ''} 个`)),
-          ...(detail.files || []).map(file => h('div', {key: file.filename,
-            className: 'github-pr-file-row'},
-          h('code', {title: file.filename}, file.filename),
-          h('span', {className: `gh-file-status ${file.status}`},
-            FILE_STATUS[file.status] || file.status),
-          h('small', {className: 'add'}, `+${file.additions || 0}`),
-          h('small', {className: 'del'}, `-${file.deletions || 0}`)))),
+          ...(detail.files || []).map((file, index) => {
+            const rows = diffRows(file.patch)
+            return h('details', {
+              key: `${file.filename}-${index}`,
+              className: 'github-pr-file-card',
+              open: index === 0,
+            },
+            h('summary', {className: 'github-pr-file-row'},
+              h('code', {title: file.filename}, file.filename),
+              h('span', {className: `gh-file-status ${file.status}`},
+                FILE_STATUS[file.status] || file.status),
+              h('small', {className: 'add'}, `+${file.additions || 0}`),
+              h('small', {className: 'del'}, `-${file.deletions || 0}`),
+              h('span', {className: 'github-pr-file-toggle'},
+                rows.length ? '展开 / 收起 diff' : '无文本 diff')),
+            rows.length > 0
+              ? h('pre', {className: 'github-pr-diff'}, rows.map((row, rowIndex) =>
+                  h('span', {
+                    key: rowIndex,
+                    className: `github-pr-diff-line ${row.kind}`,
+                  }, row.text || ' ')))
+              : h('p', {className: 'github-pr-muted'},
+                  'GitHub 未返回该文件的文本 diff，可能是二进制文件、文件过大或被折叠。'),
+            file.patch_truncated && h('p', {className: 'git-op-warning'},
+              '该文件 diff 较长，已截断显示；请打开 GitHub 查看完整改动。'))
+          }),
+          detail.files_truncated && h('p', {className: 'github-pr-muted'},
+            'GitHub 仅返回前 100 个修改文件，更多文件请打开 GitHub 查看。')),
         h('section', {className: 'github-pr-section'},
           h('header', null, h('strong', null, '讨论'),
             h('span', {className: 'github-pr-muted'}, `${(detail.comments || []).length} 条`)),

@@ -62,7 +62,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
   const Panorama=createPanorama(React,request)
   const GitTree=createGitTree(React,glass,request,Choice)
   const CollaborationMap=createCollaborationMap(React,glass,workbenchRequest)
-  const ConflictAgent=createConflictAgent(React,glass,Choice,workbenchRequest)
+  const ConflictAgent=createConflictAgent(React,glass,Choice,workbenchRequest,request)
   const {useConflictSessions, ReviewNotice}=createConflictFeedback(React,glass,workbenchRequest)
   const MainAgents=createMainAgents(React,glass,Choice)
   const MainAgentRules=createMainAgentRules(React,glass,Choice)
