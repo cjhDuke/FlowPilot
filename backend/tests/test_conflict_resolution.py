@@ -1366,7 +1366,7 @@ def test_conflict_codex_aggregates_stderr(tmp_path, monkeypatch, requirement_loc
     client.app.state.workbench_scheduler.enqueue = lambda **kwargs: kwargs["runner"]()
     client.post(f"{url}/run", json={"cli_id": "codex"}).raise_for_status()
     payload = client.get(url).json()
-    assert calls[0][:3] == ["fake-codex", "exec", "--json"]
+    assert calls[0][:5] == ["fake-codex", "-a", "never", "exec", "--json"]
     assert payload["session"]["last_output"] == "最终回复"
     assert payload["session"]["status"] == ("failed" if exit_code else "completed")
     logs = [event for event in payload["events"] if event["title"] == "CLI 日志"]

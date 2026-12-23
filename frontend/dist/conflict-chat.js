@@ -1,9 +1,15 @@
 import {createAgentReply} from './agent-reply.js'
 export const conflictRunning = status => status === 'queued' || status === 'running'
 
+export function conflictReviewable(session) {
+  const batch = session.batch
+  return session.status === 'awaiting_acceptance' && session.pr_state !== 'merged'
+    && (!batch || (batch.merge_mode !== 'auto' && batch.status === 'waiting_acceptance'
+      && (!batch.current_session_id || batch.current_session_id === session.id)))
+}
+
 export function conflictReviewQueue(sessions) {
-  return sessions.filter(session =>
-    !session.archived && session.status === 'awaiting_acceptance' && session.pr_state !== 'merged')
+  return sessions.filter(session => !session.archived && conflictReviewable(session))
 }
 
 export function createConflictFeedback(React, {Button}, request) {
@@ -28,7 +34,7 @@ export function createConflictFeedback(React, {Button}, request) {
     useEffect(() => {
       if (open) refresh()
     }, [open, refresh])
-    const active = sessions.some(session => conflictRunning(session.status))
+    const active = sessions.some(session => conflictRunning(session.status) || session.batch?.status === 'processing')
     useEffect(() => {
       if (!active) return
       let timer
@@ -44,6 +50,11 @@ export function createConflictFeedback(React, {Button}, request) {
   }
 
   function ReviewNotice({sessions, onOpen}) {
+    const issue = sessions.find(item => !item.archived && item.batch?.current_session_id === item.id
+      && ['paused', 'failed'].includes(item.batch.status))
+    if (issue) return h('div', {className: 'ca-review-notice', role: 'alert'},
+      h(Button, {type: 'button', variant: 'filled', onClick: () => onOpen(issue.id)},
+        `PR #${issue.pr_number} 批次待处理 · 查看原因`))
     const pending = conflictReviewQueue(sessions)
     const first = pending[0]
     return h('div', {className: 'ca-review-notice', role: 'status'},
@@ -161,10 +172,10 @@ export function createConflictChat(React, {Button}) {
       h('div', {className: 'ma-composer-foot'},
         h('span', null),
         h('div', {className: 'ma-composer-actions'},
-          running
+          running && !onStop ? null : running
             ? h(Button, {type: 'button', disabled: stopping, onClick: onStop}, '停止执行')
             : h(Button, {type: 'submit', variant: 'filled', disabled},
-                busy ? '正在发送…' : blocked ? '等待前一条验收并合并'
+                busy ? '正在发送…' : blocked ? '由批次控制'
                   : session.status === 'awaiting_acceptance' ? '重新处理并测试'
                     : session.status === 'failed' || session.status === 'cancelled' ? '重新执行'
                       : '开始解决冲突'))))))

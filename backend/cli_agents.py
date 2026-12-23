@@ -1411,7 +1411,15 @@ def _parse_codex_object(obj: dict) -> tuple[bool, list[dict], str, list[str], di
     return False, events, final_text, fatal_errors, usage
 
 
-def parse_codex_output(stdout: str) -> dict:
+_CONFIG_WARNING = re.compile(
+    r"^(?:warning:\s*)?(?:config(?:uration)?[ _-]warnings?\b|"
+    r"under-development features enabled:|(?:the )?`[^\n`]+` is deprecated\b|"
+    r"project config\.toml files are disabled\b|配置警告)",
+    re.IGNORECASE,
+)
+
+
+def parse_codex_output(stdout: str, *, conflict_codex: bool = False) -> dict:
     """Parse ``codex exec --json`` JSONL while remaining safe on plain output."""
     events: list[dict] = []
     errors: list[str] = []
@@ -1419,6 +1427,8 @@ def parse_codex_output(stdout: str) -> dict:
     final_text = ""
     structured = False
     session_id = ""
+    config_warning = False
+    completed = False
 
     for line in str(stdout or "").splitlines():
         stripped = line.strip()
@@ -1436,6 +1446,16 @@ def parse_codex_output(stdout: str) -> dict:
         if not recognized:
             continue
         structured = True
+        if conflict_codex:
+            typ = obj.get("type")
+            if typ == "turn.completed":
+                completed = True
+            if typ != "turn.failed" and parsed_errors and _CONFIG_WARNING.match(parsed_errors[0]):
+                config_warning = True
+                parsed_events = [_codex_event("progress", "Codex 配置警告", parsed_errors[0])]
+                parsed_errors = []
+            if typ == "turn.failed":
+                errors.insert(0, parsed_errors[0])
         events.extend(parsed_events)
         if parsed_text:
             final_text = parsed_text
@@ -1448,6 +1468,7 @@ def parse_codex_output(stdout: str) -> dict:
     if not structured:
         final_text = str(stdout or "").strip()
     return {
+        **({"warning_only": True} if config_warning and not (completed or final_text or errors) else {}),
         "structured": structured,
         "text": final_text,
         "events": events,
@@ -1489,6 +1510,7 @@ def execute_cli_agent(
     env_overrides: dict[str, str] | None = None,
     resume_session_id: str = "",
     include_codex_stderr: bool = False,
+    conflict_codex: bool = False,
 ) -> dict:
     """Execute a CLI agent supporting streaming output, readonly mode, and process callbacks."""
     agent_def = None
@@ -1533,7 +1555,20 @@ def execute_cli_agent(
     if agent_def["id"] in ("aliyun", "offline"):
         rendered_args = []
     else:
-        rendered_args = build_cli_args(agent_def, actual_prompt, cwd, mode=mode, model=model, reasoning_effort=reasoning_effort, extra_args=extra_args, resume_session_id=resume_session_id)
+        scoped = executor == "codex" and conflict_codex
+        rendered_args = build_cli_args(
+            agent_def, actual_prompt, cwd, mode=mode, model=model, reasoning_effort=reasoning_effort,
+            extra_args=extra_args, resume_session_id="" if scoped else resume_session_id,
+        )
+        if scoped:
+            # Approval is a root option. Sandbox belongs to exec, not resume.
+            if resume_session_id:
+                pos = rendered_args.index("-s")
+                rendered_args = [
+                    "exec", *rendered_args[pos:pos + 2], "resume",
+                    *rendered_args[1:pos], *rendered_args[pos + 2:-1], resume_session_id, "-",
+                ]
+            rendered_args[:0] = ["-a", "never"]
 
     if agent_def["id"] == "aliyun" or agent_def["id"] == "offline":
         stdout_msg = f"[{agent_name}] 模拟执行成功 ({mode}): {actual_prompt}"
@@ -1661,11 +1696,29 @@ def execute_cli_agent(
     codex_output = None
     result_text = full_stdout.strip()
     if executor == "codex":
-        codex_output = parse_codex_output(full_stdout)
+        codex_output = parse_codex_output(full_stdout, conflict_codex=conflict_codex)
         result_text = str(codex_output.get("text") or "").strip()
 
     if executor == "claude" and re.fullmatch(r"Error: Reached max turns \(\d+\)", full_stdout.strip()):
         raise ValueError(full_stdout.strip())
+    if conflict_codex and codex_output and (
+        proc.returncode != 0 or codex_output["errors"] or codex_output.get("warning_only")
+    ):
+        lines = [line.strip() for line in full_stderr.splitlines()
+                 if line.strip() and not _CONFIG_WARNING.match(line.strip())]
+        fatal = [line for line in lines if re.search(r"\b(?:error|fatal)\b", line, re.I)]
+        reason = next(iter(codex_output["errors"]), "") or diagnostic_tail(
+            "\n".join(fatal or lines) or result_text, max_chars=1200
+        )
+        if not reason and codex_output.get("warning_only"):
+            reason = "Codex 仅返回配置警告，未收到执行结果"
+        return {
+            "ok": False, "exit_code": proc.returncode,
+            "error": f"{agent_name} 执行失败 (code={proc.returncode}): {reason or '未返回错误详情'}",
+            "text": result_text, "raw_stdout": full_stdout, "stderr": full_stderr,
+            "structured": codex_output["structured"], "structured_events": codex_output["events"],
+            "usage": codex_output["usage"], "external_session_id": codex_output["session_id"],
+        }
     if proc.returncode != 0:
         explicit_error = (codex_output or {}).get("errors") or []
         stderr_tail = diagnostic_tail(full_stderr, max_lines=20, max_chars=1200)

@@ -1,4 +1,4 @@
-import {conflictRunning as running, createConflictChat} from './conflict-chat.js'
+import {conflictRunning as running, createConflictChat, conflictReviewable} from './conflict-chat.js'
 import {createConflictTestTriage} from './conflict-test-triage.js'
 
 export function conflictStatusLabel(status) {
@@ -7,12 +7,28 @@ export function conflictStatusLabel(status) {
     ready: '待执行',
     queued: '排队中',
     running: '执行中',
+    processing: '处理中',
+    waiting_acceptance: '待人工验收',
+    paused: '已暂停',
+    terminated: '已终止',
+    skipped: '已跳过',
+    merged: '已合并',
+    pending: '待处理',
     awaiting_acceptance: '待人工验收',
     completed: '已处理',
     failed: '失败',
     cancelled: '已取消',
     merged_cleaned: '已合并清理',
   }[status] || status || '待执行'
+}
+
+const modes = {manual: '逐条人工验收', auto: '自动合并'}
+const actionNames = {pause: '暂停', resume: '恢复', retry: '重试', skip: '跳过', terminate: '终止批次'}
+const actions = {
+  processing: ['pause', 'terminate'],
+  waiting_acceptance: ['skip', 'terminate'],
+  paused: ['resume', 'retry', 'skip', 'terminate'],
+  failed: ['retry', 'skip', 'terminate'],
 }
 
 export function prHeadLabel(pull) {
@@ -30,6 +46,7 @@ export function createConflictAgent(React, glass, Choice, request) {
   const ConflictTestTriage = createConflictTestTriage(React, Button)
   const packSession = res => ({
     ...(res?.session || res || {}),
+    batch_summary: res?.batch_summary ?? res?.session?.batch_summary ?? [],
     triage: res?.triage ?? res?.session?.triage ?? null,
     messages: res?.messages || res?.session?.messages || [],
     events: res?.events || res?.session?.events || [],
@@ -48,10 +65,14 @@ export function createConflictAgent(React, glass, Choice, request) {
     const [pullError, setPullError] = useState('')
     const [pullBusy, setPullBusy] = useState(false)
     const [batchBusy, setBatchBusy] = useState(false)
+    const [mergeMode, setMergeMode] = useState('manual')
+    const [pending, setPending] = useState(null)
+    const [pollError, setPollError] = useState('')
     const [selectedId, setSelectedId] = useState('')
     const [showArchived, setShowArchived] = useState(false)
     const [detail, setDetail] = useState(null)
     const selection = useRef(0)
+    const loading = useRef(null)
     const detailPane = useRef(null)
     const revealResult = useRef(false)
     const [error, setError] = useState('')
@@ -80,14 +101,18 @@ export function createConflictAgent(React, glass, Choice, request) {
     const currentCli = config.clis?.find(item => item.id === cli) || config.clis?.[0]
     const currentProvider = config.providers?.find(item => item.id === provider) || config.providers?.[0]
 
-    const load = async (id, reveal = false) => {
+    const load = async (id, reveal = false, followBatch = false) => {
       const version = ++selection.current
+      loading.current = version
+      setPollError('')
       setError('')
       try {
         const value = packSession(await request(
           `/conflict-agents/sessions/${encodeURIComponent(id)}`
         ))
         if (version !== selection.current) return
+        const next = value.batch?.current_session_id
+        if (followBatch && next && next !== value.id) return load(next, reveal)
         revealResult.current = reveal
         setDetail(value)
         setSelectedId(value.id)
@@ -96,6 +121,8 @@ export function createConflictAgent(React, glass, Choice, request) {
         setReason('')
       } catch (problem) {
         if (version === selection.current) setError(problem.message)
+      } finally {
+        if (loading.current === version) loading.current = null
       }
     }
     const createFollowup = async fingerprint => {
@@ -189,32 +216,54 @@ export function createConflictAgent(React, glass, Choice, request) {
     }, [detail])
 
     const executing = running(detail?.status)
-    const listedStatus = sessions.find(item => item.id === selectedId)?.status
+    const batch = detail?.batch
+    const listed = sessions.find(item => item.id === selectedId)
+    const processing = batch?.status === 'processing'
+    const watching = executing || running(listed?.status) || processing || listed?.batch?.status === 'processing'
     useEffect(() => {
-      if (!selectedId || (!executing && !running(listedStatus))) return
+      if (!selectedId || !watching || batchBusy || merging || busy) return
       let live = true
       let timer
       const poll = async () => {
+        if (loading.current === selection.current) {
+          timer = setTimeout(poll, 1500)
+          return
+        }
         const version = selection.current
         try {
-          const value = packSession(await request(
+          let value = packSession(await request(
             `/conflict-agents/sessions/${encodeURIComponent(selectedId)}`
           ))
-          if (live && version === selection.current) {
-            setDetail(prev => prev?.id === selectedId ? value : prev)
+          if (!live) return
+          const next = value.batch?.current_session_id
+          if (version === selection.current && next && next !== selectedId
+            && batch?.current_session_id === selectedId) {
+            value = packSession(await request(`/conflict-agents/sessions/${encodeURIComponent(next)}`))
           }
-          if (!running(value.status)) {
-            if (executing) await refresh()
-            return
+          if (live && version === selection.current) {
+            setPollError('')
+            if (value.id !== selectedId) {
+              selection.current++
+              setSelectedId(value.id)
+              setActor('')
+              setReason('')
+            }
+            setDetail(value)
+            const done = !running(value.status) && value.batch?.status !== 'processing'
+            if (done || value.id !== selectedId) {
+              await refresh()
+              if (value.batch && pulls.length) await refreshPulls()
+              return
+            }
           }
         } catch (problem) {
-          if (live && version === selection.current) setError(problem.message)
+          if (live && version === selection.current) setPollError(problem.message)
         }
         if (live) timer = setTimeout(poll, 1500)
       }
       poll()
       return () => { live = false; clearTimeout(timer) }
-    }, [selectedId, executing, running(listedStatus)])
+    }, [selectedId, watching, processing, batch?.current_session_id, batchBusy, merging, busy])
 
     const save = async (showNotice = true) => {
       setError('')
@@ -263,6 +312,7 @@ export function createConflictAgent(React, glass, Choice, request) {
         setError('批量处理前请开启自动测试和“测试通过后 commit 并 push”。')
         return
       }
+      const version = selection.current
       setBatchBusy(true)
       setError('')
       try {
@@ -275,6 +325,7 @@ export function createConflictAgent(React, glass, Choice, request) {
           body: JSON.stringify({
             repo: pullRepo.trim(),
             pr_numbers: ordered,
+            merge_mode: mergeMode,
             instruction: batchInstruction.trim(),
             cli_id: cli,
             provider_mode: currentProvider?.mode || currentProvider?.provider_mode || 'official',
@@ -285,13 +336,36 @@ export function createConflictAgent(React, glass, Choice, request) {
         })
         setSelectedPulls([])
         setBatchInstruction('')
-        setNotice(`已创建 ${result.sessions?.length || ordered.length} 条冲突处理会话；每条测试推送后都会停下来等待人工验收。`)
+        setMergeMode('manual')
+        setNotice(`已创建 ${ordered.length} 条冲突处理会话 · ${modes[mergeMode]}`)
         setTimeout(() => setNotice(''), 5000)
-        const first = result.sessions?.find(item => item.id === result.session_id) || result.sessions?.[0]
-        if (first) await load(first.id)
+        const first = result.session_id || result.batch?.current_session_id || result.sessions?.[0]?.id
+        if (first && version === selection.current) await load(first, false, true)
         await Promise.all([refresh(), refreshPulls()])
       } catch (problem) {
         setError(problem.message)
+      } finally {
+        setBatchBusy(false)
+      }
+    }
+    const control = async action => {
+      if (batchBusy || merging || !actions[batch.status]?.includes(action)) return
+      if (action === 'terminate' && !window.confirm('终止整个批次？已完成的处理将保留。')) return
+      if (action === 'skip' && !window.confirm(`跳过当前 PR #${detail.pr_number} 并继续批次？`)) return
+      const version = ++selection.current
+      setBatchBusy(true)
+      setError('')
+      try {
+        const result = await request(`/conflict-agents/batches/${encodeURIComponent(batch.id)}/${action}`,
+          {method: 'POST', body: '{}'})
+        setPending(processing && result.batch.status === 'processing' ? {id: batch.id, action} : null)
+        if (version === selection.current) {
+          setDetail(prev => ({...prev, batch: result.batch}))
+          await load(result.session_id || result.batch.current_session_id || detail.id, false, true)
+        }
+        await Promise.all([refresh(), refreshPulls()])
+      } catch (problem) {
+        if (version === selection.current) setError(problem.message)
       } finally {
         setBatchBusy(false)
       }
@@ -435,7 +509,7 @@ export function createConflictAgent(React, glass, Choice, request) {
             : value.next_error ? `；下一条未启动：${value.next_error}` : '')
         )
         setTimeout(() => setNotice(''), 5000)
-        if (version === selection.current && value.next_session?.id) await load(value.next_session.id)
+        if (version === selection.current && value.next_session?.id) await load(value.next_session.id, false, true)
         await Promise.all([refresh(), refreshPulls()])
       } catch (problem) {
         if (version === selection.current) await load(detail.id)
@@ -474,19 +548,26 @@ export function createConflictAgent(React, glass, Choice, request) {
           ...models.map(value => ({value, label: value})),
           {value: null, label: '手动输入模型名…'},
         ], model, value => value === null ? setManual(true) : setModel(value))
-    const canAccept = detail && !running(detail.status)
-      && detail.status === 'awaiting_acceptance'
-      && detail.pr_state !== 'merged' && detail.status !== 'merged_cleaned'
+    const canAccept = detail && conflictReviewable(detail)
     const canComplete = detail && !running(detail.status) && !detail.worktree_deleted
       && (detail.source_kind !== 'github_pr'
         || detail.pr_state === 'merged' || detail.status === 'merged_cleaned')
-    const batchBlocked = detail?.batch
-      && ['processing', 'waiting_acceptance'].includes(detail.batch.status)
-      && detail.batch.current_session_id
-      && detail.batch.current_session_id !== detail.id
+    const other = batch?.current_session_id && batch.current_session_id !== selectedId
+    const batchBlocked = batch && (other || !['waiting_acceptance', 'failed'].includes(batch.status))
+    const protectedSession = executing || batchBusy || merging || !!actions[batch?.status]
+    const pendingAction = processing && pending && pending.id === batch.id && pending.action
+    const settling = executing && !other && ['paused', 'terminated'].includes(batch?.status)
+    useEffect(() => {
+      if (pending && !processing && pending.id === batch?.id) setPending(null)
+    }, [processing, batch?.id, pending])
+    const needsHelp = ['paused', 'failed'].includes(batch?.status)
+    const currentRow = detail?.batch_summary.find(row => row.pr_number === detail.pr_number)
+    const diagnostic = batch?.last_error || (!other && (detail?.last_error || currentRow?.last_error))
     const activeBatch = sessions.find(item =>
-      item.batch && ['processing', 'waiting_acceptance'].includes(item.batch.status)
+      item.batch && actions[item.batch.status] && item.batch.current_session_id === item.id
     )
+    const issue = sessions.find(item => !item.archived && item.batch && item.batch.id !== batch?.id
+      && item.batch.current_session_id === item.id && ['failed', 'paused'].includes(item.batch.status))
 
     return h('section', {className: 'ca-root'},
       h('header', {className: 'ca-heading'},
@@ -497,7 +578,11 @@ export function createConflictAgent(React, glass, Choice, request) {
               onClick: () => setPanel(openPanel === id ? '' : id)},
             label, openPanel === id ? '  ▴' : '  ▾')))),
       notice && h('p', {className: 'ca-notice', role: 'status'}, notice),
-      error && !detail && h('p', {className: 'ca-error', role: 'alert'}, error),
+      issue && h('div', {className: 'ca-error', role: 'alert'},
+        `PR #${issue.pr_number} 批次待处理 · `, issue.batch.last_error || issue.last_error || conflictStatusLabel(issue.batch.status),
+        h(Button, {type: 'button', size: 'sm', onClick: () => load(issue.id)}, '查看当前 PR')),
+      error && h('p', {className: 'ca-error', role: 'alert'}, error),
+      pollError && h('p', {className: 'ca-error', role: 'alert'}, '刷新失败，正在重试 · ', pollError),
       listError && h('p', {className: 'ca-error', role: 'alert'}, listError,
         ' ', h(Button, {type: 'button', size: 'sm', onClick: refresh}, '重试刷新会话')),
       openPanel === 'config' && h('div', {className: 'ca-config'},
@@ -574,10 +659,11 @@ export function createConflictAgent(React, glass, Choice, request) {
                 : pull.mergeable_state === 'dirty' ? '有冲突' : '开放'))))
           : h('p', {className: 'ca-pull-empty'}, '点击“同步远端开放 PR”读取列表。'),
         h('div', {className: 'ca-batch-bar'},
-          h('span', null,
-            activeBatch
-              ? `批次 ${activeBatch.batch_position}/${activeBatch.batch_total} · PR #${activeBatch.pr_number} · ${conflictStatusLabel(activeBatch.status)}`
-              : `已按勾选顺序选择 ${selectedPulls.length} 条；每条都会先停在“待人工验收”。`),
+          h('div', {className: 'ca-mode', role: 'radiogroup', 'aria-label': '合并模式'},
+            Object.entries(modes).map(([value, label]) => h('label', {key: value},
+              h('input', {type: 'radio', name: 'merge_mode', value, checked: mergeMode === value,
+                disabled: batchBusy, onChange: () => setMergeMode(value)}), label))),
+          h('span', null, `已按勾选顺序选择 ${selectedPulls.length} 条`),
           selectedPulls.length > 0 && h('input', {
             className: 'ca-batch-instruction', value: batchInstruction,
             'aria-label': '批次补充说明', placeholder: '批次补充说明（可选）',
@@ -587,7 +673,14 @@ export function createConflictAgent(React, glass, Choice, request) {
             type: 'button', variant: 'filled',
             disabled: !selectedPulls.length || batchBusy || !autoTest || !autoPush,
             onClick: startBatch,
-          }, batchBusy ? '正在创建批次…' : '开始批量处理'))),
+          }, batchBusy ? '处理中…' : '开始批量处理')),
+        h('p', {className: 'ca-mode-hint'}, !autoTest || !autoPush
+          ? '请在执行器配置中开启自动测试和自动提交推送。'
+          : mergeMode === 'auto'
+            ? '测试通过或仅有既有失败且远端允许时，将自动合并到目标分支并继续下一条。异常时暂停。'
+            : '每条 PR 测试推送后等待人工验收，确认合并后继续下一条。'),
+        activeBatch && h(Button, {type: 'button', size: 'sm', onClick: () => load(activeBatch.id)},
+          `查看当前批次 · PR #${activeBatch.pr_number} · ${conflictStatusLabel(activeBatch.batch.status)}`)),
       h('div', {className: 'ca-workspace'},
         !!sessions.length && h('aside', {className: 'ca-sessions'},
           ...sessions.filter(session => !session.archived).map(session =>
@@ -601,6 +694,9 @@ export function createConflictAgent(React, glass, Choice, request) {
             + `${session.pr_title || session.requirement_title || session.title || '未命名 PR'}`),
           h('small', {className: 'ca-state-' + session.status},
             conflictStatusLabel(session.status),
+            session.batch?.current_session_id === session.id && !!actions[session.batch.status]
+              && conflictStatusLabel(session.status) !== conflictStatusLabel(session.batch.status)
+              && ` · ${conflictStatusLabel(session.batch.status)}`,
             session.batch_total > 1 && ` · 批次 ${session.batch_position}/${session.batch_total}`,
             session.worktree_deleted ? ' · 工作树已清理' : ''))),
           h('button', {type: 'button', className: 'ca-archive-toggle', 'aria-expanded': showArchived, onClick: () => setShowArchived(value => !value)}, `${showArchived ? '收起' : '展开'}已归档（${sessions.filter(session => session.archived).length}）`),
@@ -620,6 +716,32 @@ export function createConflictAgent(React, glass, Choice, request) {
             type: 'button', size: 'sm', onClick: onOpenKanban,
           }, '打开需求看板')),
         detail && h('article', {className: 'ca-detail', ref: detailPane, tabIndex: -1},
+          batch && h('section', {className: 'ca-progress', 'aria-label': '批次进度'},
+            h('div', {className: 'ca-progress-head'},
+              h('strong', {role: 'status'}, modes[batch.merge_mode] || modes.manual,
+                ' · ', batch.status === 'completed' ? '批次已完成' : conflictStatusLabel(batch.status),
+                detail.batch_total && ` · 第 ${detail.batch_position}/${detail.batch_total} 条`),
+              other && actions[batch.status]
+                ? h(Button, {type: 'button', size: 'sm', onClick: () => load(batch.current_session_id)}, '查看当前 PR')
+                : (actions[batch.status] || []).map(action => h(Button, {
+                    type: 'button', size: 'sm', key: action,
+                    disabled: batchBusy || merging || busy || !!pendingAction || (settling && action !== 'terminate'),
+                    onClick: () => control(action),
+                  }, actionNames[action]))),
+            settling && h('small', {role: 'status'}, '等待当前操作到达安全点并释放仓库锁。'),
+            processing && h('small', {role: 'status'}, pendingAction
+              ? `已请求${actionNames[pendingAction]}，等待安全点生效。` : '暂停或终止将在安全点生效。'),
+            needsHelp && h('p', {role: 'alert', className: 'ca-error'},
+              '批次待人工处理 · ', diagnostic || '请检查当前 PR 的测试结果和执行记录。'),
+            h('details', {className: 'ca-fold', key: batch.id + batch.status, open: needsHelp || !actions[batch.status]},
+              h('summary', null, `批次摘要（${detail.batch_summary.length}）`),
+              !detail.batch_summary.length && h('small', null, '暂无批次摘要'),
+              detail.batch_summary.map(row => h('div', {key: row.pr_number, className: 'ca-result'},
+                h('strong', null, `PR #${row.pr_number} · ${conflictStatusLabel(row.status)}`),
+                h('span', null, row.conflicts?.length ? '冲突文件 · ' + row.conflicts.join('、')
+                  : ['pending', 'queued', 'draft', 'ready', 'skipped'].includes(row.status) ? '未记录冲突' : '无冲突'),
+                h('span', null, row.test_result || '暂无测试结果'),
+                row.last_error && h('span', {className: 'ca-state-failed'}, '需关注 · ', row.last_error))))),
           h('div', {className: 'ca-summary'},
             h('div', {className: 'ca-title'},
               h('strong', null, `PR #${detail.pr_number || '—'} · ${detail.pr_title || detail.requirement_title || ''}`),
@@ -628,11 +750,11 @@ export function createConflictAgent(React, glass, Choice, request) {
             detail.external_session_id && h('span', {className: 'ca-session-badge'}, '支持续聊'),
             detail.context_summary && h('details', {className: 'ca-memory'}, h('summary', null, '工作记忆摘要'), h('p', null, detail.context_summary)),
             canAccept && h('div', {className: 'ca-review'},
-              h('strong', {role: 'status'}, detail.triage?.status === 'skipped' ? '无需解决冲突' : '冲突已处理'),
+              h('strong', {role: 'status'}, detail.triage?.conflicts?.length === 0 ? '无冲突' : '待人工验收'),
               (detail.delivery_pr_url || detail.pr_url) && h('a', {
                 href: detail.delivery_pr_url || detail.pr_url, target: '_blank', rel: 'noreferrer',
               }, `查看 PR #${detail.delivery_pr_number || detail.pr_number}`),
-              h(Button, {type: 'button', variant: 'filled', disabled: merging || busy, onClick: accept},
+              h(Button, {type: 'button', variant: 'filled', disabled: merging || busy || batchBusy, onClick: accept},
                 merging ? '合并中…' : '验收通过并合并 PR'))),
           (detail.status === 'completed' || detail.status === 'merged_cleaned')
             && h('p', {className: 'ca-notice', role: 'status'},
@@ -640,7 +762,8 @@ export function createConflictAgent(React, glass, Choice, request) {
                 ? `PR 已合并${detail.worktree_deleted ? '，工作树已清理' : ''}。`
                 : '本地冲突处理已完成。请查看 Agent 回复和执行记录。'),
           detail.status === 'cancelled' && h('p', {className: 'ca-notice', role: 'status'}, '已停止冲突处理。'),
-          detail.status === 'failed' && detail.last_error && h('div', {className: 'ca-error-card'},
+          detail.status === 'failed' && detail.last_error && (!needsHelp || diagnostic !== detail.last_error)
+            && h('div', {className: 'ca-error-card', role: 'alert'},
             h('strong', null, '执行失败'),
             h('p', null, detail.last_error)),
           h('div', {className: 'ca-info', key: 'info-' + detail.id},
@@ -682,12 +805,12 @@ export function createConflictAgent(React, glass, Choice, request) {
           h(ConflictChat, {
             key: detail.id, session: detail, draft: drafts[detail.id] || '',
             onDraft: value => setDrafts(prev => ({...prev, [detail.id]: value})),
-            onRun: run, onStop: cancel, busy: busy || merging, stopping,
-            blocked: batchBlocked, error,
+            onRun: run, onStop: processing || settling ? null : cancel, busy: busy || merging || batchBusy, stopping,
+            blocked: batchBlocked,
           }),
           h('div', {className: 'ca-actions'},
-            h(Button, {type: 'button', disabled: running(detail.status), onClick: () => archive(Boolean(detail.archived))}, detail.archived ? '恢复对话' : '归档对话'),
-            h(Button, {type: 'button', disabled: running(detail.status), onClick: () => window.confirm(
+            h(Button, {type: 'button', disabled: protectedSession, onClick: () => archive(Boolean(detail.archived))}, detail.archived ? '恢复对话' : '归档对话'),
+            h(Button, {type: 'button', disabled: protectedSession, onClick: () => window.confirm(
               `确定删除此对话？${detail.source_kind === 'github_pr' ? '远端 PR 会话会同步清理临时工作树与临时分支。' : '需求会话会保留需求工作树。'}`
             ) && deleteConversation(false)}, '删除对话'),
             canComplete && h(Button, {
