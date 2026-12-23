@@ -2138,6 +2138,132 @@ def test_task_route_overrides_model_and_effort_for_same_cli(tmp_path, monkeypatc
     assert routes["code_research"]["preferred_detail"]["route_model"] == "gpt-6-luna"
     assert routes["code_research"]["preferred_detail"]["route_reasoning_effort"] == "low"
 
+
+def test_task_route_executor_and_model_are_independent_from_main_agent(tmp_path, monkeypatch):
+    client, _ = service(tmp_path)
+    agents = codex_cli_agents()
+    for item in agents:
+        item["category"] = "cli"
+        item["models"] = ["gpt-main", "gpt-route", "gpt-fallback", "gpt-preset"]
+        item["reasoning_efforts"] = ["low", "high"]
+        item["supports_reasoning_effort"] = True
+    monkeypatch.setattr(cli_agents, "list_agents", lambda conn=None, probe_versions=False: agents)
+
+    rule = client.put(
+        f"{WORKBENCH}/main-agent-rules/cli/codex",
+        json={
+            "enabled": True,
+            "model": "gpt-main",
+            "source": "OpenAI",
+            "main_mode": "code",
+        },
+    )
+    assert rule.status_code == 200, rule.text
+    preset = client.post(
+        f"{WORKBENCH}/main-agent-rules/cli-presets",
+        json={
+            "base_executor_id": "codex",
+            "display_name": "Codex preset",
+            "model": "gpt-preset",
+        },
+    )
+    assert preset.status_code == 200, preset.text
+
+    saved = client.put(
+        f"{WORKBENCH}/main-agent-routes/code_research",
+        json={
+            "permission": "readonly",
+            "preferred": {
+                "kind": "cli",
+                "executor_id": "codex",
+                "model": "gpt-route",
+                "reasoning_effort": "high",
+            },
+            "fallbacks": [{
+                "kind": "cli",
+                "executor_id": "codex",
+                "model": "gpt-fallback",
+                "reasoning_effort": "low",
+            }],
+            "hard_conditions": {
+                "worktree_access": True,
+                "source_differs": False,
+                "min_aesthetic": None,
+            },
+            "expected_output": "调研结论",
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    saved_route = saved.json()
+    assert saved_route["preferred"]["executor_id"] == "codex"
+    assert saved_route["preferred"]["model"] == "gpt-route"
+    assert saved_route["fallbacks"][0]["executor_id"] == "codex"
+    assert saved_route["fallbacks"][0]["model"] == "gpt-fallback"
+    duplicate = client.put(
+        f"{WORKBENCH}/main-agent-routes/code_research",
+        json={
+            "permission": "readonly",
+            "preferred": {
+                "kind": "cli",
+                "executor_id": "codex",
+                "model": "gpt-route",
+                "reasoning_effort": "high",
+            },
+            "fallbacks": [{
+                "kind": "cli",
+                "executor_id": "codex",
+                "model": "gpt-route",
+                "reasoning_effort": "high",
+            }],
+            "hard_conditions": {"worktree_access": True},
+            "expected_output": "调研结论",
+        },
+    )
+    assert duplicate.status_code == 422
+
+    rules = client.get(f"{WORKBENCH}/main-agent-rules").json()
+    codex_rule = next(item for item in rules["cli"] if item["id"] == "codex")
+    assert codex_rule["selected_model"] == "gpt-main"
+    assert "gpt-preset" in codex_rule["route_models"]
+
+    with client.app.state.connect() as conn:
+        catalog = main_agents.executor_catalog(conn, added_only=True)
+        resolved = main_agents._resolve_task_route(
+            catalog,
+            main_agents._task_route_map(conn),
+            "code_research",
+            current_executor={"executor_kind": "cli", "executor_id": "codex"},
+            global_modules=main_agents._delegation_settings(conn)["modules"],
+            history=main_agents._performance(conn),
+        )
+        assert resolved["selected"]["id"] == "codex"
+        assert resolved["selected"]["selected_model"] == "gpt-route"
+        assert resolved["selected"]["reasoning_effort"] == "high"
+
+        created = main_agents._create_subtask(
+            conn,
+            {
+                "id": "parent-agent",
+                "executor_id": "codex",
+                "execution_mode": "code",
+            },
+            "turn-1",
+            {
+                "title": "独立模型路由",
+                "task_type": "code_research",
+                "instruction": "检查实现并返回结果。",
+                "scope": "只读",
+            },
+        )
+        assert created["ok"] is True, created
+        task = conn.execute(
+            "SELECT model, reasoning_effort FROM wb_main_agent_task WHERE id=?",
+            (created["task_id"],),
+        ).fetchone()
+        assert task["model"] == "gpt-route"
+        assert task["reasoning_effort"] == "high"
+
+
 def test_adaptive_routing_honors_constraints_override_and_recent_results(tmp_path):
     client, _ = service(tmp_path)
     with client.app.state.connect() as conn:

@@ -84,9 +84,25 @@ function refFromValue(value) {
   return kind && executor_id ? {kind, executor_id} : null
 }
 
+function routeRefKey(ref) {
+  return [
+    refValue(ref),
+    String(ref?.model || '').trim(),
+    String(ref?.reasoning_effort || '').trim(),
+  ].join('::')
+}
+
 function executorLabel(item) {
   const model = item.effective_model || item.selected_model || '跟随 CLI 默认'
   return `${item.kind === 'api' ? 'API' : 'CLI'} · ${item.name} · ${model}`
+}
+
+function routeExecutorLabel(item) {
+  return `${item.kind === 'api' ? 'API' : 'CLI'} · ${item.name}`
+}
+
+function routeModelOptions(item) {
+  return Array.isArray(item?.route_models) ? item.route_models : (item?.models || [])
 }
 
 function routeExecutorModel(item) {
@@ -342,7 +358,7 @@ export function createMainAgentRules(React, glass, Choice) {
     const fallbackItems = route.fallback_details || []
     const executorItems = [
       {value: '', label: '不指定'},
-      ...executors.map(item => ({value: `${item.kind}::${item.id}`, label: executorLabel(item)})),
+      ...executors.map(item => ({value: `${item.kind}::${item.id}`, label: routeExecutorLabel(item)})),
     ]
     const used = new Set([
       draft.preferredValue || '',
@@ -352,7 +368,7 @@ export function createMainAgentRules(React, glass, Choice) {
       {value: '', label: '添加备选执行器…'},
       ...executors
         .filter(item => !used.has(`${item.kind}::${item.id}`))
-        .map(item => ({value: `${item.kind}::${item.id}`, label: executorLabel(item)})),
+        .map(item => ({value: `${item.kind}::${item.id}`, label: routeExecutorLabel(item)})),
     ]
     return h('article', {className: `mar-route-card${editing ? ' editing' : ''}`},
       h('div', {className: 'mar-route-main'},
@@ -564,20 +580,36 @@ export function createMainAgentRules(React, glass, Choice) {
     }, [onCancel])
 
     const changed = field => value => onDraft(field, value)
+    const updateFallback = (index, patch) => onDraft(
+      'fallbacks',
+      (draft.fallbacks || []).map((item, itemIndex) => (
+        itemIndex === index ? {...item, ...patch} : item
+      )),
+    )
     const preferredExecutor = executors.find(item => `${item.kind}::${item.id}` === (draft.preferredValue || ''))
     const executorItems = [
       {value: '', label: '不指定'},
-      ...executors.map(item => ({value: `${item.kind}::${item.id}`, label: executorLabel(item)})),
+      ...executors.map(item => ({value: `${item.kind}::${item.id}`, label: routeExecutorLabel(item)})),
     ]
+    const preferredRef = {
+      ...(refFromValue(draft.preferredValue) || {}),
+      model: draft.preferredModel || '',
+      reasoning_effort: draft.preferredEffort || '',
+    }
     const used = new Set([
-      draft.preferredValue || '',
-      ...(draft.fallbacks || []).map(refValue),
-    ].filter(Boolean))
+      preferredRef,
+      ...(draft.fallbacks || []),
+    ].filter(ref => refValue(ref)).map(routeRefKey))
     const fallbackOptions = [
       {value: '', label: '选择一个执行器加入备选…'},
       ...executors
-        .filter(item => !used.has(`${item.kind}::${item.id}`))
-        .map(item => ({value: `${item.kind}::${item.id}`, label: executorLabel(item)})),
+        .filter(item => !used.has(routeRefKey({
+          kind: item.kind,
+          executor_id: item.id,
+          model: '',
+          reasoning_effort: '',
+        })))
+        .map(item => ({value: `${item.kind}::${item.id}`, label: routeExecutorLabel(item)})),
     ]
     return h('div', {
       className: 'mar-route-drawer-backdrop',
@@ -633,10 +665,10 @@ export function createMainAgentRules(React, glass, Choice) {
                   })))),
               preferredExecutor && h('div', {className: 'mar-route-model-box'},
                 preferredExecutor.kind === 'cli' && h(React.Fragment, null,
-                  h(CliModelField, {label:'首选模型', models:preferredExecutor.models, value:draft.preferredModel,
+                  h(CliModelField, {label:'首选模型', models:routeModelOptions(preferredExecutor), value:draft.preferredModel,
                     onChange:changed('preferredModel'), placeholder:`留空跟随执行器默认（${preferredExecutor.effective_model || 'CLI 当前默认'}）`}),
                   preferredExecutor.supports_reasoning_effort && h('label', {className: 'mar-drawer-field'}, '首选思考强度（可留空）', h(Choice, {value: draft.preferredEffort || '', items: [{value: '', label: `跟随执行器默认（${preferredExecutor.reasoning_effort ? effortLabel(preferredExecutor.reasoning_effort) : 'CLI 默认'}）`}, ...(preferredExecutor.reasoning_efforts || []).map(value => ({value, label: effortLabel(value)}))], onValueChange: changed('preferredEffort')})),
-                  h('small', {className: 'mar-field-hint'}, '同一 CLI 可在不同子任务路由中分别指定不同模型与思考强度。')),
+                  h('small', {className: 'mar-field-hint'}, '执行器与模型独立配置；模型不受主 Agent 当前模型限制，可输入列表外的模型标识。')),
                 preferredExecutor.kind === 'api' && h('label', {className: 'mar-drawer-field'}, '首选模型（可留空）', h(Choice, {value: draft.preferredModel || '', items: [{value: '', label: `跟随执行器默认（${preferredExecutor.selected_model || preferredExecutor.models?.[0] || '默认'}）`}, ...(preferredExecutor.models || []).map(model => ({value: model, label: model}))], onValueChange: changed('preferredModel')}))),
 
             h('section', {className: 'mar-drawer-section'},
@@ -648,16 +680,45 @@ export function createMainAgentRules(React, glass, Choice) {
                 ? h('div', {className: 'mar-route-fallback-list'},
                     ...(draft.fallbacks || []).map((ref, index) => {
                       const item = executors.find(executor => `${executor.kind}::${executor.id}` === refValue(ref))
-                      return h('div', {key: refValue(ref)},
-                        h('b', null, index + 1),
-                        h('div', null,
-                          h('strong', null, item?.name || ref.executor_id),
-                          h('small', null, item ? [item.source || '未标注来源', routeExecutorModel(item)].join(' · ') : '模型未知')),
-                        h('button', {
-                          type: 'button',
-                          onClick: () => onRemoveFallback(refValue(ref)),
-                          'aria-label': `移除备选 ${item?.name || ref.executor_id}`,
-                        }, '×'))
+                      const model = String(ref.model || '').trim() || routeExecutorModel(item)
+                      return h('div', {key: `${routeRefKey(ref)}::${index}`, className: 'mar-route-fallback-item'},
+                        h('div', {className: 'mar-route-fallback-head'},
+                          h('b', null, index + 1),
+                          h('div', null,
+                            h('strong', null, item?.name || ref.executor_id),
+                            h('small', null, item ? [item.source || '未标注来源', model].filter(Boolean).join(' · ') : '模型未知')),
+                          h('button', {
+                            type: 'button',
+                            className: 'mar-route-fallback-remove',
+                            onClick: () => onRemoveFallback(index),
+                            'aria-label': `移除备选 ${item?.name || ref.executor_id}`,
+                          }, '×')),
+                        item && h('div', {className: 'mar-route-fallback-config'},
+                          item.kind === 'cli' && h(React.Fragment, null,
+                            h(CliModelField, {
+                              label: '备用模型',
+                              models: routeModelOptions(item),
+                              value: ref.model || '',
+                              onChange: value => updateFallback(index, {model: value}),
+                              maxLength: 200,
+                              placeholder: `留空跟随执行器默认（${item.effective_model || 'CLI 当前默认'}）`,
+                            }),
+                            item.supports_reasoning_effort && h('label', {className: 'mar-drawer-field'},
+                              h('span', null, '备用思考强度（可留空）'),
+                              h(Choice, {
+                                value: ref.reasoning_effort || '',
+                                items: [{value: '', label: `跟随执行器默认（${item.reasoning_effort ? effortLabel(item.reasoning_effort) : 'CLI 默认'}）`},
+                                  ...(item.reasoning_efforts || []).map(value => ({value, label: effortLabel(value)}))],
+                                onValueChange: value => updateFallback(index, {reasoning_effort: value}),
+                              }))),
+                          item.kind === 'api' && h('label', {className: 'mar-drawer-field'},
+                            h('span', null, '备用模型（可留空）'),
+                            h(Choice, {
+                              value: ref.model || '',
+                              items: [{value: '', label: `跟随执行器默认（${item.selected_model || item.models?.[0] || '默认'}）`},
+                                ...(item.models || []).map(value => ({value, label: value}))],
+                              onValueChange: value => updateFallback(index, {model: value}),
+                            }))))
                     }))
                 : h('div', {className: 'mar-drawer-empty'}, '还没有备选执行器。'),
               fallbackOptions.length > 1 && h(Choice, {
@@ -1197,6 +1258,8 @@ export function createMainAgentRules(React, glass, Choice) {
         fallbacks: (route.fallbacks || []).map(ref => ({
           kind: ref.kind,
           executor_id: ref.executor_id,
+          model: ref.model || '',
+          reasoning_effort: ref.reasoning_effort || '',
         })),
         worktree_access: !!route.hard_conditions?.worktree_access,
         source_differs: !!route.hard_conditions?.source_differs,
@@ -1214,7 +1277,13 @@ export function createMainAgentRules(React, glass, Choice) {
           preferredValue: value,
           preferredModel: '',
           preferredEffort: '',
-          fallbacks: (current.fallbacks || []).filter(ref => refValue(ref) !== value),
+          fallbacks: (current.fallbacks || []).filter(ref => (
+            routeRefKey(ref) !== routeRefKey({
+              ...(refFromValue(value) || {}),
+              model: '',
+              reasoning_effort: '',
+            })
+          )),
         }
       })
     }
@@ -1223,17 +1292,26 @@ export function createMainAgentRules(React, glass, Choice) {
       const ref = refFromValue(value)
       if (!ref) return
       setRouteDraft(current => {
-        if (refValue(ref) === current.preferredValue) return current
-        if ((current.fallbacks || []).some(item => refValue(item) === refValue(ref))) return current
-        return {...current, fallbacks: [...(current.fallbacks || []), ref]}
+        const candidate = {...ref, model: '', reasoning_effort: ''}
+        const preferred = {
+          ...(refFromValue(current.preferredValue) || {}),
+          model: current.preferredModel || '',
+          reasoning_effort: current.preferredEffort || '',
+        }
+        if (preferred && routeRefKey(preferred) === routeRefKey(candidate)) return current
+        if ((current.fallbacks || []).some(item => routeRefKey(item) === routeRefKey(candidate))) return current
+        return {...current, fallbacks: [...(current.fallbacks || []), candidate]}
       })
     }
 
-    function removeRouteFallback(value) {
-      setRouteDraft(current => ({
-        ...current,
-        fallbacks: (current.fallbacks || []).filter(item => refValue(item) !== value),
-      }))
+    function removeRouteFallback(target) {
+      setRouteDraft(current => {
+        const fallbacks = current.fallbacks || []
+        if (typeof target === 'number') {
+          return {...current, fallbacks: fallbacks.filter((_, index) => index !== target)}
+        }
+        return {...current, fallbacks: fallbacks.filter(item => refValue(item) !== target)}
+      })
     }
 
     async function saveRoute(route, values) {
@@ -1245,7 +1323,12 @@ export function createMainAgentRules(React, glass, Choice) {
           body: JSON.stringify({
             permission: values.permission || 'readonly',
             preferred: (() => { const base = refFromValue(values.preferredValue); return base ? {...base, model: (values.preferredModel || '').trim(), reasoning_effort: (values.preferredEffort || '').trim()} : null })(),
-            fallbacks: values.fallbacks || [],
+            fallbacks: (values.fallbacks || []).map(ref => ({
+              kind: ref.kind,
+              executor_id: ref.executor_id,
+              model: String(ref.model || '').trim(),
+              reasoning_effort: String(ref.reasoning_effort || '').trim(),
+            })),
             hard_conditions: {
               worktree_access: !!values.worktree_access,
               source_differs: !!values.source_differs,
