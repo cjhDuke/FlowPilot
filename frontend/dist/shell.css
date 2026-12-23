@@ -340,3 +340,6 @@
 .fp-inline-notice {
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.03);
 }
+.main-nav .fp-project,.main-nav .fp-account{max-width:100%;min-width:0;overflow:hidden}
+.main-nav :is(.fp-project,.fp-account) span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.main-nav .fp-account.connected svg{color:#168452}
