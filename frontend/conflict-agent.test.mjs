@@ -74,3 +74,38 @@ test('only an unrelated baseline failure offers a follow-up action', () => {
   assert.deepEqual(clicked, ['old'])
   assert.ok(nodes.some(node => node.children.includes('已转需求待办')))
 })
+
+import {createConflictChat} from './dist/conflict-chat.js'
+
+test('conflict log expands stderr and keeps diagnostics after truncation', () => {
+  const logs = []
+  const Chat = createConflictChat({
+    createElement(tag, props, ...children) {
+      if (tag === 'details' && props.className === 'ca-event') logs.push(children.at(-1))
+      return {tag, children}
+    },
+    useEffect() {}, useRef: () => ({}), useState: value => [value],
+  }, {Button: 'button'})
+  const events = [false, true].map(truncated => ({
+    title: 'CLI 日志', detail: '末尾诊断',
+    data: JSON.stringify({stream: 'stderr', raw: '首行\n第二行', truncated}),
+  }))
+  Chat({session: {messages: [], events}})
+  assert.equal(logs[0].children[0], '首行\n第二行')
+  assert.match(logs[1].children[0], /^首行\n第二行\n.*已截断.*\n末尾诊断$/)
+})
+
+test('冲突助手复用安全的 Markdown 渲染，用户输入保持原文', () => {
+  const h = (tag, props, ...children) =>
+    typeof tag === 'function' ? tag(props) : {tag, children}
+  const Chat = createConflictChat({
+    createElement: h, useEffect() {}, useRef: () => ({}), useState: value => [value],
+  }, {Button: 'button'})
+  const content = '**修复** `price` <img>\n|文件|结果|\n|---|---|\n|price.py|通过|'
+  const result = JSON.stringify(Chat({session: {events: [], messages: [
+    {role:'assistant', content}, {role:'user', content:'**原文**'},
+  ]}}))
+  for (const tag of ['strong', 'code', 'table']) assert.ok(result.includes('"tag":"' + tag + '"'))
+  assert.ok(result.includes('**原文**') && !result.includes('**修复**'))
+  assert.ok(!result.includes('"tag":"img"'))
+})

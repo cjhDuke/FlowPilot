@@ -1488,6 +1488,7 @@ def execute_cli_agent(
     extra_args: list[str] | None = None,
     env_overrides: dict[str, str] | None = None,
     resume_session_id: str = "",
+    include_codex_stderr: bool = False,
 ) -> dict:
     """Execute a CLI agent supporting streaming output, readonly mode, and process callbacks."""
     agent_def = None
@@ -1573,10 +1574,10 @@ def execute_cli_agent(
     def emit_codex_stderr_once(text: str):
         if agent_def["id"] != "codex" or not on_output:
             return
-        tail = diagnostic_tail(text)
-        if tail:
+        log = text if include_codex_stderr else diagnostic_tail(text)
+        if log:
             try:
-                on_output("stderr", tail)
+                on_output("stderr", log)
             except Exception:
                 pass
 
@@ -1697,7 +1698,7 @@ def execute_cli_agent(
         "text": result_text,
         "stderr": (
             full_stderr
-            if executor != "codex" or not codex_output.get("structured")
+            if include_codex_stderr or executor != "codex" or not codex_output.get("structured")
             else ""
         ),
         "exit_code": proc.returncode,
