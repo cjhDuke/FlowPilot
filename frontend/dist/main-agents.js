@@ -600,7 +600,7 @@ export function createMainAgents(React, glass, Choice) {
         h('span', null, route.delegate_status || '当前会话仍由页面选中的主 Agent 执行器处理。')))
   }
 
-  function DeliverablesCard({items, onOpen, onContextMenu, onReveal}) {
+  function DeliverablesCard({items, onOpen, onContextMenu}) {
     if (!Array.isArray(items) || !items.length) return null
     return h('div', {className: 'ma-deliverables'},
       h('div', {className: 'ma-deliverables-head'},
@@ -624,13 +624,7 @@ export function createMainAgents(React, glass, Choice) {
                 h('code', null, item.display_path || item.path)),
               h('div', {className: 'ma-deliverable-tags'},
                 item.is_executable && h('span', {className: 'ma-deliverable-exec-tag'}, '可执行'),
-                h('span', {className: 'ma-deliverable-tag'}, statusKind))),
-            h('button', {
-              type: 'button',
-              className: 'ma-deliverable-reveal',
-              title: '在文件资源管理器中打开',
-              onClick: e => { e.stopPropagation(); onReveal(item) },
-            }, '资源管理器'))
+                h('span', {className: 'ma-deliverable-tag'}, statusKind))))
         })))
   }
 
@@ -1674,6 +1668,10 @@ export function createMainAgents(React, glass, Choice) {
                   h('div', {className:'ma-session-meta'},h(StatusBadge, {agent:selected,archived}),
                     h('span', {title:selected.worktree_path}, selected.branch),
                     selected.executor_kind && h('span', {title:executorSummary(selected)}, executorSummary(selected)))),
+                selected.workspace_exists && h(Button, {
+                  type: 'button', size: 'sm', title: `在文件资源管理器中打开工作树：${selected.worktree_path}`,
+                  onClick: () => openDeliverable({path: selected.worktree_path}, 'reveal'),
+                }, '打开资源管理器'),
                 !archived && h(Button, {
                   type: 'button', size: 'sm', 'aria-haspopup': 'dialog',
                   onClick: () => setSideChatId(selected.id),
@@ -1859,7 +1857,6 @@ export function createMainAgents(React, glass, Choice) {
                           items: deliverables,
                           onOpen: item => openDeliverable(item, 'open'),
                           onContextMenu: openDeliverableMenu,
-                          onReveal: item => openDeliverable(item, 'reveal'),
                         }))
                     }
                     const deliverables = message.metadata?.deliverables || []
@@ -1881,7 +1878,6 @@ export function createMainAgents(React, glass, Choice) {
                               items: deliverables,
                               onOpen: item => openDeliverable(item, 'open'),
                               onContextMenu: openDeliverableMenu,
-                              onReveal: item => openDeliverable(item, 'reveal'),
                             }))
                         : h('div', {className: 'ma-message-body'}, message.content),
                       Array.isArray(message.metadata?.attachments) && message.metadata.attachments.length > 0 && h('div', {className: 'ma-msg-atts'},
