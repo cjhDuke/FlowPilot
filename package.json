@@ -9,6 +9,7 @@
     "build": "node scripts/build-workbench.mjs",
     "test": "node --test frontend/*.test.mjs",
     "smoke": "node frontend/ui-smoke.cjs && node frontend/ui-smoke.cjs --guided",
+    "smoke:guide": "node frontend/usage-guide-smoke.cjs",
     "preview:test": "npm run build && node frontend/workbench-smoke.cjs"
   },
   "devDependencies": {

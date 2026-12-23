@@ -227,6 +227,7 @@
 .ma-status-setup { color: #9a5c08; background: #fff3d8; }
 .ma-status-ready { color: #08765c; background: #dff7ef; }
 .ma-status-busy { color: #1f5fc9; background: #e3efff; }
+.ma-status-merge { color: #6941c6; background: #eee7ff; box-shadow: inset 0 0 0 1px #d9ceff; }
 .ma-status-error { color: #b42318; background: #fee9e7; }
 .ma-status-idle { color: #64748b; background: #eef2f7; }
 
@@ -646,6 +647,7 @@
 
 .ma-run-state.ready { color: #08765c; }
 .ma-run-state.busy { color: #1f5fc9; }
+.ma-run-state.merge { color: #6941c6; }
 .ma-run-state.error { color: #b42318; }
 .ma-run-state.idle { color: #64748b; }
 

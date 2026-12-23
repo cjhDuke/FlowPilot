@@ -57,9 +57,37 @@ const STATUS = {
 
 export function statusOf(agent) {
   if (agent?.status === 'done' && agent?.requirement_status === 'ready') {
-    return {label: '待合并', tone: 'busy'}
+    return {label: '待合并', tone: 'merge'}
   }
   return STATUS[agent?.status] || {label: agent?.status || '未知', tone: 'idle'}
+}
+
+export function orderAgentsForDisplay(agents) {
+  const priority = agent => {
+    if (agent?.status === 'waiting') return 2
+    if (agent?.status === 'done' && agent?.requirement_status === 'ready') return 0
+    return 1
+  }
+  return (Array.isArray(agents) ? agents : [])
+    .map((agent, index) => ({agent, index}))
+    .sort((left, right) => {
+      return priority(right.agent) - priority(left.agent) || left.index - right.index
+    })
+    .map(item => item.agent)
+}
+
+export function chooseAgentId(agents, {
+  preferredId = '',
+  selectedId = '',
+  showArchived = false,
+  silent = false,
+} = {}) {
+  const visible = orderAgentsForDisplay((Array.isArray(agents) ? agents : [])
+    .filter(agent => showArchived ? agent.archived : !agent.archived))
+  const wanted = preferredId || selectedId
+  if (wanted && visible.some(agent => agent.id === wanted)) return wanted
+  if (silent && selectedId) return selectedId
+  return visible[0]?.id || ''
 }
 
 export function orderMessagesChronologically(messages) {
@@ -219,7 +247,7 @@ export function runStatusOf(agent) {
 function requirementStateOf(agent) {
   const status = agent?.requirement_status || ''
   if (status === 'done') return {label: '已完成', tone: 'ready'}
-  if (status === 'ready') return {label: '待合并', tone: 'ready'}
+  if (status === 'ready') return {label: '待合并', tone: 'merge'}
   if (agent?.local_accepted_at) return {label: '已 Commit，待 PR', tone: 'ready'}
   if (status === 'doing') return {label: '开发中', tone: 'busy'}
   if (status === 'backlog') return {label: '待办', tone: 'idle'}
@@ -1018,14 +1046,14 @@ export function createMainAgents(React, glass, Choice) {
           showArchivedRef.current = true
           setShowArchived(true)
         }
-        const visible = items.filter(item => showArchivedRef.current ? item.archived : !item.archived)
-        const wanted = preferredId || selectedRef.current
-        if (wanted && visible.some(item => item.id === wanted)) {
-          if (wanted !== selectedRef.current) setSelectedId(wanted)
-        } else if (visible.length) {
-          setSelectedId(visible[0].id)
-        } else {
-          setSelectedId('')
+        const nextId = chooseAgentId(items, {
+          preferredId,
+          selectedId: selectedRef.current,
+          showArchived: showArchivedRef.current,
+          silent,
+        })
+        if (nextId !== selectedRef.current) setSelectedId(nextId)
+        if (!nextId) {
           setDetail(null)
         }
         setError('')
@@ -1444,7 +1472,7 @@ export function createMainAgents(React, glass, Choice) {
       showArchivedRef.current = next
       setShowArchived(next)
       changeView('conversation')
-      const visible = agents.filter(item => next ? item.archived : !item.archived)
+      const visible = orderAgentsForDisplay(agents.filter(item => next ? item.archived : !item.archived))
       const nextId = visible.some(item => item.id === selectedRef.current)
         ? selectedRef.current
         : visible[0]?.id || ''
@@ -1554,7 +1582,7 @@ export function createMainAgents(React, glass, Choice) {
     const view = selected && !selected.executor_kind && !archived ? 'setup' : requestedView
     const archivedCount = agents.filter(agent => agent.archived).length
     const activeCount = agents.length - archivedCount
-    const visibleAgents = agents.filter(agent => showArchived ? agent.archived : !agent.archived)
+    const visibleAgents = orderAgentsForDisplay(agents.filter(agent => showArchived ? agent.archived : !agent.archived))
     const packet = selected?.context_packet || {}
     const requirement = packet.requirement || {}
     const workspace = packet.workspace || {}
