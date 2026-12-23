@@ -339,7 +339,7 @@ def _list_repo_files(repo_root: str, base_commit: str, limit: int = 200) -> list
 
 
 def generate_plan_with_tool(repo_root: str, base_commit: str, goal: str, acceptance: str, planner_tool: str = "offline", *, db_path: str = "", default_executor: str = "codex", auto_route: bool = False, planner_model: str = "", default_model: str = "") -> dict:
-    """Generate plan using specified planner tool: offline, auto, aliyun, codex, claude, gemini, etc."""
+    """Generate plan using specified planner tool: offline, auto, aliyun, codex, claude, agy, etc."""
     repo_files = _list_repo_files(repo_root, base_commit)
 
     resolved_tool = planner_tool
@@ -356,7 +356,7 @@ def generate_plan_with_tool(repo_root: str, base_commit: str, goal: str, accepta
         if resolved_tool == "auto":
             if conn:
                 best_planner, _ = cli_agents.select_best_agent(conn, role_tag="planning", task_kind="readonly", fallback="offline")
-                resolved_tool = best_planner if best_planner in ("codex", "claude", "gemini", "aliyun") else "offline"
+                resolved_tool = best_planner if best_planner in ("codex", "claude", "agy", "aliyun") else "offline"
             else:
                 resolved_tool = "offline"
 
@@ -421,7 +421,7 @@ def generate_plan_with_tool(repo_root: str, base_commit: str, goal: str, accepta
             )
             candidates = [resolved_tool]
             if planner_tool == "auto" and conn:
-                for alt in ("codex", "claude", "gemini"):
+                for alt in ("codex", "claude", "agy"):
                     if alt not in candidates:
                         agents_info = {a["id"]: a for a in cli_agents.list_agents(conn, probe_versions=False)}
                         ai = agents_info.get(alt)

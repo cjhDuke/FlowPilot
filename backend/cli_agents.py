@@ -6,6 +6,7 @@ import sys
 import sqlite3
 import subprocess
 import threading
+import time
 import tempfile
 import tomllib
 import re
@@ -80,22 +81,23 @@ BUILTIN_AGENTS = [
         "color": "#cc785c",
     },
     {
-        "id": "gemini",
-        "supports_third_party_api": True, "api_env_map": {"api_key": "GEMINI_API_KEY", "base_url": "GOOGLE_GEMINI_BASE_URL"},
+        "id": "agy",
+        "supports_third_party_api": False,
+        "api_env_map": {},
         "default_model": "",
-        "reasoning_efforts": [],
-        "reasoning_mode": "",
-        "name": "Gemini CLI",
+        "reasoning_efforts": ["low", "medium", "high", "xhigh", "max"],
+        "reasoning_mode": "agy_effort",
+        "name": "Antigravity CLI",
         "category": "cli",
-        "binary": "gemini",
+        "binary": "agy",
         "version_args": ["--version"],
         "primary": True,
-        "exec_args": ["-p", "{prompt}", "--yolo"],
-        "readonly_args": ["-p", "{prompt}"],
+        "exec_args": ["-p", "{prompt}", "--mode", "accept-edits", "--dangerously-skip-permissions"],
+        "readonly_args": ["-p", "{prompt}", "--mode", "plan", "--sandbox"],
         "input_mode": "arg",
         "default_strengths": {"frontend": 5, "research": 5, "planning": 4, "coding": 4, "review": 4, "backend": 3, "testing": 4, "bugfix": 3},
         "default_roles": ["frontend", "research", "planning"],
-        "description": "Google Gemini CLI",
+        "description": "Google Antigravity CLI (agy)",
         "color": "#4285f4",
     },
     {
@@ -581,9 +583,59 @@ def _claude_models(path: Path) -> list:
 
 
 _LIVE_MODEL_CACHE: dict[str, list[str]] = {}
+_WHICH_CACHE: dict[tuple[str, str, int], tuple[float, str | None]] = {}
+_WHICH_CACHE_TTL = 15.0
+
+
+def _cached_which(binary_name: str) -> str | None:
+    if not binary_name:
+        return None
+    key = (binary_name, os.environ.get("PATH", ""), id(shutil.which))
+    now_ts = time.monotonic()
+    cached = _WHICH_CACHE.get(key)
+    if cached is not None and (now_ts - cached[0]) < _WHICH_CACHE_TTL:
+        return cached[1]
+    resolved = shutil.which(binary_name)
+    _WHICH_CACHE[key] = (now_ts, resolved)
+    return resolved
+
+
+def invalidate_probe_cache() -> None:
+    _WHICH_CACHE.clear()
 
 
 def _live_cli_models(agent_id: str) -> list[str]:
+    if agent_id == "agy":
+        binary = shutil.which("agy") or ""
+        if not binary:
+            return []
+        try:
+            proc = subprocess.run(
+                [binary, "models"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=20,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if proc.returncode != 0 or not proc.stdout:
+                return []
+        except (OSError, subprocess.SubprocessError):
+            return []
+        models = []
+        for line in proc.stdout.splitlines():
+            raw = line.strip()
+            if not raw:
+                continue
+            model_id = raw.split("\t", 1)[0].strip()
+            if model_id:
+                models.append(model_id)
+        models = list(dict.fromkeys(models))
+        if models:
+            _LIVE_MODEL_CACHE[agent_id] = models
+        return models
     if agent_id != "codex":
         return []
     binary = ""
@@ -649,7 +701,13 @@ def discover_cli_models(
         root = Path(os.getenv("CLAUDE_CONFIG_DIR") or home / ".claude")
         found.extend(_claude_models(root / "settings.json"))
         found.extend(_catalog_models(_model_config(root / "models_cache.json")))
-    elif agent_id in {"gemini", "qwen", "copilot", "cline", "cursor"}:
+    elif agent_id == "agy":
+        root = home / ".gemini" / "antigravity-cli"
+        config = _model_config(root / "settings.json")
+        model = config.get("model")
+        found.append(model.get("name") if isinstance(model, dict) else model)
+        found.extend(_catalog_models(config))
+    elif agent_id in {"qwen", "copilot", "cline", "cursor"}:
         root = home / f".{agent_id}"
         config = _model_config(root / ("config.json" if agent_id == "copilot" else "settings.json"))
         model = config.get("model")
@@ -678,7 +736,7 @@ def discover_cli_models(
 def build_cli_env_overrides(agent_id: str, *, api_key: str = "", base_url: str = "", protocol: str = "") -> dict[str, str]:
     agent = next((b for b in BUILTIN_AGENTS if b["id"] == agent_id), {})
     env_map = agent.get("api_env_map") or {"api_key": "OPENAI_API_KEY", "base_url": "OPENAI_BASE_URL"}
-    if protocol.lower() == "openai" and agent_id not in ("codex", "gemini", "claude", "flowpilot-deepseek"):
+    if protocol.lower() == "openai" and agent_id not in ("codex", "agy", "claude", "flowpilot-deepseek"):
         env_map = {"api_key": "ANTHROPIC_API_KEY", "base_url": "ANTHROPIC_BASE_URL"}
     result = {}
     if api_key.strip() and env_map.get("api_key"):
@@ -727,6 +785,9 @@ def list_agents(
                 except Exception:
                     pass
 
+    if refresh_models:
+        invalidate_probe_cache()
+
     def models_for(agent_id: str) -> list[str]:
         names = discover_cli_models(agent_id, refresh=refresh_models)
         names.append(profiles.get(agent_id, {}).get("model_override"))
@@ -749,11 +810,11 @@ def list_agents(
             except Exception:
                 binary_path = None
             if not binary_path and binary_name:
-                binary_path = shutil.which(binary_name)
+                binary_path = _cached_which(binary_name)
             installed = bool(binary_path)
         else:
             if binary_name:
-                binary_path = shutil.which(binary_name)
+                binary_path = _cached_which(binary_name)
                 installed = bool(binary_path)
 
         version = ""
@@ -889,8 +950,8 @@ def list_agents(
             }
         )
 
-    # Sort primary=True agents to the front: codex, claude, gemini
-    primary_order = {"codex": 0, "claude": 1, "gemini": 2}
+    # Sort primary=True agents to the front: codex, claude, agy
+    primary_order = {"codex": 0, "claude": 1, "agy": 2}
     def sort_key(item):
         is_pri = item.get("primary", False)
         p_id = item["id"]
@@ -1148,7 +1209,7 @@ def build_cli_args(agent_def: dict, prompt: str, cwd: str, *, mode: str = "code"
                 args[-1:-1] = insertion
             else:
                 args.extend(insertion)
-        elif agent_def.get("reasoning_mode") == "claude_effort" or agent_def.get("id") == "claude":
+        elif agent_def.get("reasoning_mode") in ("claude_effort", "agy_effort") or agent_def.get("id") in ("claude", "agy"):
             args.extend(["--effort", effort])
 
     if extra_args:

@@ -599,7 +599,7 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
 
   // Ready primary agents count
   const readyPrimary = useMemo(() => {
-    const mainIds = ['codex', 'claude', 'gemini'];
+    const mainIds = ['codex', 'claude', 'agy'];
     return mainIds.filter(id => {
       const a = cliAgents.find(ag => ag.id === id);
       return a && a.installed && a.enabled !== false;
@@ -736,7 +736,7 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
     setDispatching(true);
     try {
       const cliIds = new Set((cliAgents || []).map((a) => a.id));
-      const isDirectTool = ['auto', 'offline', 'codex', 'claude', 'gemini', 'aliyun'].includes(plannerProvider)
+      const isDirectTool = ['auto', 'offline', 'codex', 'claude', 'agy', 'aliyun'].includes(plannerProvider)
         || plannerProvider.startsWith('custom:')
         || cliIds.has(plannerProvider);
       const resolvedPlannerTool = isDirectTool ? plannerProvider : 'aliyun';
@@ -791,7 +791,7 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
           body: JSON.stringify({
             repository_id: repoId,
             goal: goalText.trim() || '自定义协作方案',
-            planner_tool: ['auto', 'offline', 'codex', 'claude', 'gemini', 'aliyun'].includes(plannerProvider) ? plannerProvider : 'auto',
+            planner_tool: ['auto', 'offline', 'codex', 'claude', 'agy', 'aliyun'].includes(plannerProvider) ? plannerProvider : 'auto',
             planner_provider: plannerProvider,
             planner_model: plannerModel,
           })
@@ -810,7 +810,7 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
       const newWs = {
         key: newKey,
         ws_key: newKey,
-        name: `${matchedAgent?.name || (agentId === 'claude' ? 'Claude' : agentId === 'gemini' ? 'Gemini' : 'Codex')} 子任务`,
+        name: `${matchedAgent?.name || (agentId === 'claude' ? 'Claude' : agentId === 'agy' ? 'Antigravity' : 'Codex')} 子任务`,
         brief: (goalText.trim() || '新增并行子任务').slice(0, 15),
         goal: goalText.trim() || '新增并行子任务',
         task_kind: taskKind,
@@ -1196,7 +1196,7 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
       return [
         { value: 'codex', label: 'Codex CLI' },
         { value: 'claude', label: 'Claude Code CLI' },
-        { value: 'gemini', label: 'Gemini CLI' },
+        { value: 'agy', label: 'Antigravity CLI' },
       ];
     }
     return items;
@@ -1425,7 +1425,7 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
           <h2>主力三剑客</h2>
         </div>
         <div className="fw-cli-list">
-          {['codex', 'claude', 'gemini'].map(id => {
+          {['codex', 'claude', 'agy'].map(id => {
             const agent = cliAgents.find(a => a.id === id) || { id, name: id.toUpperCase(), installed: true };
             const isInstalled = agent.installed !== false;
             return (
@@ -1458,13 +1458,13 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
           <h2>更多 CLI 列表</h2>
         </div>
         <div className="fw-cli-list">
-          {cliAgents.filter(a => !['codex', 'claude', 'gemini'].includes(a.id)).map(a => (
+          {cliAgents.filter(a => !['codex', 'claude', 'agy'].includes(a.id)).map(a => (
             <div key={a.id} className="fw-cli-item" onClick={() => handleAddWorkstream(a.id, 'code')} style={{ cursor: 'pointer' }}>
               <span className="text-xs font-medium">{a.name || a.id}</span>
               <span className="text-[10px] text-muted">{a.installed ? '可用' : '未就绪'}</span>
             </div>
           ))}
-          {cliAgents.filter(a => !['codex', 'claude', 'gemini'].includes(a.id)).length === 0 && (
+          {cliAgents.filter(a => !['codex', 'claude', 'agy'].includes(a.id)).length === 0 && (
             <div className="text-muted text-xs">无其他自定义 CLI</div>
           )}
         </div>

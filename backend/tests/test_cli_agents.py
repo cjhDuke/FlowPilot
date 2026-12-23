@@ -13,7 +13,7 @@ def test_list_agents_builtin():
     agents = cli_agents.list_agents(probe_versions=False)
     ids = [a["id"] for a in agents]
     expected = [
-        "codex", "claude", "gemini", "aider", "opencode",
+        "codex", "claude", "agy", "aider", "opencode",
         "goose", "qwen", "cursor", "copilot", "cline",
         "aliyun", "offline"
     ]
@@ -164,8 +164,8 @@ def test_build_cli_args_model_effort_routing_and_templates():
     assert codex.index('model_reasoning_effort="high"') < codex.index("-")
     claude = build_cli_args(defs["claude"] , "p", ".", model="deepseek-chat", reasoning_effort="high")
     assert claude[-4:] == ["--model", "deepseek-chat", "--effort", "high"]
-    gemini = build_cli_args(defs["gemini"], "p", ".", model="gemini-2.5-pro", reasoning_effort="high")
-    assert gemini[-2:] == ["--model", "gemini-2.5-pro"]
+    agy = build_cli_args(defs["agy"], "p", ".", model="gemini-4-neon-high", reasoning_effort="high")
+    assert agy[-4:] == ["--model", "gemini-4-neon-high", "--effort", "high"]
     custom = {"id": "custom:x", "exec_args": ["--model", "{model}", "--effort", "{reasoning_effort}"]}
     assert build_cli_args(custom, "p", ".", model="m", reasoning_effort="high") == ["--model", "m", "--effort", "high"]
     assert build_cli_args(custom, "p", ".") == []
@@ -331,8 +331,9 @@ def test_local_provider_models_and_fallback(tmp_path, monkeypatch):
         "model": {"name": "default"}, "modelProviders": {"openai": [{"id": "extra"}]}
     }), encoding="utf-8")
     assert cli_agents.discover_cli_models("qwen", ["fallback"]) == ["default", "extra"]
-    assert cli_agents.discover_cli_models("gemini", ["fallback"]) == ["fallback"]
-    assert not next(a["models"] for a in cli_agents.list_agents() if a["id"] == "gemini")
+    monkeypatch.delitem(cli_agents._LIVE_MODEL_CACHE, "agy", raising=False)
+    assert cli_agents.discover_cli_models("agy", ["fallback"]) == ["fallback"]
+    assert not next(a["models"] for a in cli_agents.list_agents() if a["id"] == "agy")
     monkeypatch.setenv("OPENCODE_CONFIG", str(tmp_path / "opencode.json"))
     (tmp_path / "opencode.json").write_text(json.dumps({
         "provider": {"vendor": {"models": {"custom": {}, "other": {}}}}
@@ -344,7 +345,7 @@ def test_build_cli_env_overrides_and_execute_passes_env(monkeypatch, tmp_path):
     expected = {
         "codex": {"OPENAI_API_KEY": "k", "OPENAI_BASE_URL": "u"},
         "claude": {"ANTHROPIC_API_KEY": "k", "ANTHROPIC_BASE_URL": "u"},
-        "gemini": {"GEMINI_API_KEY": "k", "GOOGLE_GEMINI_BASE_URL": "u"},
+        "agy": {"OPENAI_API_KEY": "k", "OPENAI_BASE_URL": "u"},
         "aider": {"OPENAI_API_KEY": "k", "OPENAI_API_BASE": "u", "OPENAI_BASE_URL": "u"},
     }
     for cli, env in expected.items():
@@ -551,3 +552,30 @@ def test_execute_failure_uses_stderr_tail(monkeypatch, tmp_path):
     assert len(stderr_events) == 1
     assert "last diagnostic" in stderr_events[0]
     assert "line-1\n" not in stderr_events[0]
+
+
+def test_live_cli_models_agy_parses_tab_output(monkeypatch):
+    monkeypatch.delitem(cli_agents._LIVE_MODEL_CACHE, "agy", raising=False)
+    monkeypatch.setattr(cli_agents.shutil, "which", lambda name: "fake-agy.exe" if name == "agy" else None)
+
+    captured = {}
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["stdin"] = kwargs.get("stdin")
+        return SimpleNamespace(
+            returncode=0,
+            stdout=(
+                "gemini-4-neon-high\tGemini Neon (High)\n"
+                "claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)\n"
+                "gemini-4-neon-high\tGemini Neon (High)\n"
+                "\n"
+            ),
+        )
+
+    monkeypatch.setattr(cli_agents.subprocess, "run", fake_run)
+    models = cli_agents.discover_cli_models("agy", refresh=True)
+    assert captured["cmd"] == ["fake-agy.exe", "models"]
+    assert captured["stdin"] == cli_agents.subprocess.DEVNULL
+    assert models == ["gemini-4-neon-high", "claude-sonnet-5-5-medium"]
+    assert cli_agents._LIVE_MODEL_CACHE["agy"] == ["gemini-4-neon-high", "claude-sonnet-5-5-medium"]

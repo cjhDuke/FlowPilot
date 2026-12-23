@@ -354,7 +354,7 @@ def register_routes(app, router, connect, token):
             cli_bin = _shutil.which(payload.agent)
             if cli_bin:
                 command = f'"{cli_bin}"'
-                if payload.model and payload.agent in ("codex", "claude", "gemini"):
+                if payload.model and payload.agent in ("codex", "claude", "agy"):
                     command += f" --model {payload.model}"
             else:
                 command = None

@@ -4,15 +4,29 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import subprocess
+import threading
+
+import process_tree
 
 SHARED_DIRS = (".venv", "node_modules")
 PYTHON_CACHE_DIRS = ("__pycache__", ".pytest_cache")
 PYTHON_CACHE_SUFFIXES = (".pyc", ".pyo")
 REMOVAL_LIST_LIMIT = 8
+SAFE_GIT_PREFIX = (
+    "git",
+    "--no-optional-locks",
+    "-c", "core.fsmonitor=false",
+    "-c", "core.quotepath=false",
+)
 
 
 class WorktreeRemovalError(RuntimeError):
     """Raised when the worktree state cannot be inspected safely."""
+
+    def __init__(self, message: str, *, timed_out: bool = False, tree_terminated: bool = False):
+        super().__init__(message)
+        self.timed_out = timed_out
+        self.tree_terminated = tree_terminated
 
 
 class PythonCacheCleanupError(RuntimeError):
@@ -131,14 +145,36 @@ def is_shared_env_path(worktree, value: str) -> bool:
     return _is_link(Path(worktree) / parts[0])
 
 
-def _git_paths(worktree, *args: str) -> list[str]:
-    result = subprocess.run(
-        ["git", "-C", str(worktree), *args],
-        capture_output=True,
-        timeout=60,
-        check=False,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
+def _run_safe_git(
+    worktree,
+    *args: str,
+    timeout: float = 30,
+    cancel_event: threading.Event | None = None,
+) -> process_tree.ManagedRunResult:
+    cmd = [*SAFE_GIT_PREFIX, "-C", str(worktree), *args]
+    try:
+        return process_tree.run_managed(
+            cmd,
+            timeout=timeout,
+            cancel_event=cancel_event,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise WorktreeRemovalError(
+            f"检查工作树状态超时（超过 {int(timeout)} 秒），已终止 Git 进程树，未执行删除。",
+            timed_out=True,
+            tree_terminated=bool(getattr(exc, "tree_terminated", True)),
+        ) from exc
+    except FileNotFoundError as exc:
+        raise WorktreeRemovalError("未找到 Git，无法检查工作树状态。") from exc
+
+
+def _git_paths(
+    worktree,
+    *args: str,
+    timeout: float = 30,
+    cancel_event: threading.Event | None = None,
+) -> list[str]:
+    result = _run_safe_git(worktree, *args, timeout=timeout, cancel_event=cancel_event)
     if result.returncode:
         detail = (
             result.stderr or result.stdout
@@ -153,16 +189,17 @@ def _git_paths(worktree, *args: str) -> list[str]:
     ]
 
 
-def _status_paths(worktree) -> tuple[list[str], list[str]]:
-    records = subprocess.run(
-        [
-            "git", "-C", str(worktree), "status", "--porcelain=v1", "-z",
-            "--untracked-files=all",
-        ],
-        capture_output=True,
-        timeout=60,
-        check=False,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+def _status_paths(
+    worktree,
+    *,
+    timeout: float = 30,
+    cancel_event: threading.Event | None = None,
+) -> tuple[list[str], list[str]]:
+    records = _run_safe_git(
+        worktree,
+        "status", "--porcelain=v1", "-z", "-unormal",
+        timeout=timeout,
+        cancel_event=cancel_event,
     )
     if records.returncode:
         detail = (
@@ -195,10 +232,17 @@ def _status_paths(worktree) -> tuple[list[str], list[str]]:
     return sorted(set(uncommitted)), sorted(set(untracked))
 
 
-def inspect_removal(worktree) -> dict[str, list[str]]:
+def inspect_removal(
+    worktree,
+    *,
+    timeout: float = 30,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, list[str]]:
     """Classify content that prevents removing a worktree safely."""
     tree = Path(worktree)
-    uncommitted, untracked = _status_paths(tree)
+    uncommitted, untracked = _status_paths(
+        tree, timeout=timeout, cancel_event=cancel_event,
+    )
     blocked_untracked = [
         path for path in untracked
         if not (
@@ -210,6 +254,8 @@ def inspect_removal(worktree) -> dict[str, list[str]]:
         tree,
         "ls-files", "--others", "--ignored", "--exclude-standard",
         "--directory", "-z",
+        timeout=timeout,
+        cancel_event=cancel_event,
     )
     blocked_ignored = [
         path for path in ignored
@@ -316,16 +362,13 @@ def remove_python_caches(worktree) -> list[str]:
 def link_worktrees(main_repo) -> dict[str, list[str]]:
     """Link shared environments into every existing worktree of a repository."""
     main = Path(main_repo).resolve()
-    result = subprocess.run(
-        ["git", "-C", str(main), "worktree", "list", "--porcelain"],
-        capture_output=True, text=True, encoding="utf-8", errors="replace",
-        timeout=30, check=False,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
+    result = _run_safe_git(main, "worktree", "list", "--porcelain", timeout=30)
     if result.returncode:
-        raise RuntimeError(result.stderr.strip() or "无法读取工作树列表。")
+        raise RuntimeError(
+            result.stderr.decode("utf-8", "replace").strip() or "无法读取工作树列表。"
+        )
     linked = {}
-    for line in result.stdout.splitlines():
+    for line in result.stdout.decode("utf-8", "replace").splitlines():
         if not line.startswith("worktree "):
             continue
         path = Path(line[len("worktree "):])

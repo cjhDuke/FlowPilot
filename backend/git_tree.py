@@ -17,6 +17,7 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 
 import git_proxy
+import process_tree
 import worktree_env
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -356,6 +357,21 @@ class ReflogRestore(BaseModel):
 class GitError(RuntimeError):
     """A local Git command could not complete."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        timed_out: bool = False,
+        tree_terminated: bool = False,
+        status_code: int = 400,
+        detail: dict | None = None,
+    ):
+        super().__init__(message)
+        self.timed_out = timed_out
+        self.tree_terminated = tree_terminated
+        self.status_code = status_code
+        self.detail = detail
+
 
 def init(conn):
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(git_branch_note)")}
@@ -503,7 +519,7 @@ def _remote_names(base):
             if line.strip()]
 
 
-def _run(base, args, check=True, timeout=20, env=None):
+def _run(base, args, check=True, timeout=20, env=None, cancel_event=None):
     proxy, direct = git_proxy.proxy_settings()
     proc_env = git_proxy.subprocess_environment(proxy, direct=direct)
     if proc_env is None:
@@ -512,19 +528,25 @@ def _run(base, args, check=True, timeout=20, env=None):
         proc_env = dict(proc_env)
     if env:
         proc_env.update(env)
+    argv = [
+        "git", "--no-optional-locks", "-C", str(base), "-c", "core.fsmonitor=false",
+        "-c", "core.quotepath=false", *git_proxy.config_args(proxy, direct), *args,
+    ]
     try:
-        result = subprocess.run(
-            ["git", "--no-optional-locks", "-C", str(base), "-c", "core.fsmonitor=false",
-             "-c", "core.quotepath=false", *git_proxy.config_args(proxy, direct), *args],
-            capture_output=True,
-            stdin=subprocess.DEVNULL,
+        result = process_tree.run_managed(
+            argv,
             timeout=timeout,
             env=proc_env,
+            cancel_event=cancel_event,
         )
     except FileNotFoundError as error:
         raise GitError("未找到 Git，请先安装 Git 并加入 PATH。") from error
     except subprocess.TimeoutExpired as error:
-        raise GitError("Git 操作超时，请稍后重试。") from error
+        raise GitError(
+            "Git 操作超时，已终止完整进程树，请稍后重试。",
+            timed_out=True,
+            tree_terminated=bool(getattr(error, "tree_terminated", True)),
+        ) from error
     if check and result.returncode:
         lines = result.stderr.decode("utf-8", "replace").strip().splitlines()
         raise GitError(lines[-1] if lines else "Git 操作失败。")
@@ -2289,37 +2311,57 @@ def claim_worktree(repo=None, branch="", path="", *, sync_main=False):
         return created
 
 
-def delete_worktree(repo=None, path="", force=False):
-    base = _repo(repo)
-    target, worktree = _worktree_at(base, path)
-    if not worktree:
-        raise GitError("找不到这个工作树。")
-    if worktree.get("label") == "主工作树":
-        raise GitError("不能删除主工作树。")
-    if worktree.get("locked"):
-        raise GitError("工作树已锁定，请先在 Git 中解锁后再删除。")
-    if not force:
-        try:
-            issues = worktree_env.inspect_removal(target)
-        except worktree_env.WorktreeRemovalError as exc:
-            raise GitError(str(exc)) from exc
-        if worktree_env.has_removal_blockers(issues):
-            raise GitError(worktree_env.format_removal_issues(issues))
-        try:
-            worktree_env.remove_python_caches(target)
-        except worktree_env.PythonCacheCleanupError as exc:
-            raise GitError(str(exc)) from exc
+def _is_recoverable_orphan_worktree(base: Path, target: Path) -> bool:
+    if not target.is_dir() or os.path.normcase(str(target)) == os.path.normcase(str(base)):
+        return False
+    for name in worktree_env.SHARED_DIRS:
+        link_path = target / name
+        if worktree_env._is_link(link_path):
+            try:
+                if os.path.normcase(str(link_path.resolve())) == os.path.normcase(str((base / name).resolve())):
+                    return True
+            except OSError:
+                continue
+    return False
+
+
+def _resolve_worktree_for_delete(base: Path, path: str) -> tuple[Path, dict | None]:
     try:
-        worktree_env.unlink_shared_env_for_removal(target, base)
-    except worktree_env.WorktreeRemovalError as exc:
-        raise GitError(str(exc)) from exc
-    args = ["worktree", "remove"] + (["--force"] if force else []) + [str(target)]
-    result = _run(base, args, check=False, timeout=120)
-    if result.returncode:
-        worktree_env.link_shared_env(base, target)
-        raise GitError(_failure_text(result))
-    _run(base, ["worktree", "prune"], check=False)
-    return {"path": str(target), "branch": worktree.get("branch", "")}
+        return _worktree_at(base, path)
+    except GitError as exc:
+        if "不是当前仓库的工作树" not in str(exc) or not path:
+            raise
+        target = _target_path(base, path)
+        if _is_recoverable_orphan_worktree(base, target):
+            return target, None
+        raise
+
+
+def delete_worktree(repo=None, path="", force=False):
+    import worktree_ops
+
+    base = _repo(repo)
+    target, worktree = _resolve_worktree_for_delete(base, path)
+    if not worktree and not (target.exists() or worktree_env._is_link(target)):
+        raise GitError("找不到这个工作树。")
+    try:
+        return worktree_ops.run_worktree_delete_sync(
+            entry="git_tree",
+            repo=str(base),
+            worktree_path=str(target),
+            branch=(worktree or {}).get("branch", ""),
+            force=bool(force),
+        )
+    except worktree_ops.WorktreeBusyError as exc:
+        raise GitError(str(exc), status_code=409, detail=exc.active_job) from exc
+    except worktree_ops.WorktreeOpError as exc:
+        raise GitError(
+            str(exc),
+            timed_out=exc.timed_out,
+            tree_terminated=exc.tree_terminated,
+            status_code=503 if exc.timed_out else (exc.status_code or 422),
+            detail=exc.state,
+        ) from exc
 
 
 def sync_worktree(repo=None, path="", remote="origin"):
@@ -4032,7 +4074,9 @@ def _guard(call):
         return call()
     except GitError as error:
         message = str(error)
-        status = 503 if "未找到 Git" in message or "超时" in message else 422
+        if getattr(error, "status_code", 400) == 409:
+            raise HTTPException(409, message) from error
+        status = 503 if (getattr(error, "timed_out", False) or "未找到 Git" in message or "超时" in message) else 422
         raise HTTPException(status, message) from error
 
 
@@ -4133,9 +4177,105 @@ def register(app, connect):
 
     @router.post("/worktrees/delete")
     def api_delete_worktree(body: WorktreeDeleteRequest):
-        return mutation(body.repo, "worktree-delete", body.path,
-                        lambda: delete_worktree(repo=body.repo, path=body.path,
-                                                force=body.force))
+        def run():
+            base = _repo(body.repo)
+            key = _repo_key(base)
+            head = _head(base)
+            before = head["sha"]
+            branch = head["branch"]
+            snapshot = _ref_snapshot(base)
+            try:
+                result = delete_worktree(
+                    repo=body.repo, path=body.path, force=body.force,
+                )
+            except Exception as error:
+                with connect() as conn:
+                    _record(conn, key, "worktree-delete", "failed", branch, body.path, before, "",
+                            snapshot, str(error))
+                raise
+            after = _head(base)["sha"]
+            message = str(result.get("message") or "") if isinstance(result, dict) else ""
+            with connect() as conn:
+                _record(conn, key, "worktree-delete", "success", branch, body.path, before, after,
+                        snapshot, message)
+            return result
+        return _guard(run)
+
+    @router.post("/worktrees/delete/start", status_code=202)
+    def api_start_delete_worktree(body: WorktreeDeleteRequest):
+        import worktree_ops
+
+        def run():
+            base = _repo(body.repo)
+            target, worktree = _resolve_worktree_for_delete(base, body.path)
+            if not worktree and not (target.exists() or worktree_env._is_link(target)):
+                raise GitError("找不到这个工作树。")
+            key = _repo_key(base)
+            head = _head(base)
+            before = head["sha"]
+            head_branch = head["branch"]
+            snapshot = _ref_snapshot(base)
+
+            def _record_completion(job):
+                snap = job.to_dict()
+                outcome = "success" if snap["status"] == "succeeded" else snap["status"]
+                after = _head(base)["sha"] if outcome == "success" else ""
+                msg = snap.get("error") or ""
+                with connect() as conn:
+                    _record(
+                        conn, key, "worktree-delete", outcome, head_branch, str(target),
+                        before, after, snapshot, msg,
+                    )
+
+            try:
+                return worktree_ops.start_worktree_delete_job(
+                    entry="git_tree",
+                    repo=str(base),
+                    worktree_path=str(target),
+                    branch=(worktree or {}).get("branch", ""),
+                    force=bool(body.force),
+                    on_complete=_record_completion,
+                )
+            except worktree_ops.WorktreeBusyError as exc:
+                raise HTTPException(409, str(exc)) from exc
+            except worktree_ops.WorktreeOpError as exc:
+                raise GitError(str(exc), status_code=exc.status_code) from exc
+
+        return _guard(run)
+
+    @router.get("/worktrees/delete/jobs")
+    def api_list_delete_worktree_jobs(
+        repo: str = Query("", max_length=4096),
+        path: str = Query("", max_length=4096),
+        active_only: bool = False,
+    ):
+        import worktree_ops
+
+        return {
+            "items": worktree_ops.list_worktree_jobs(
+                repo=repo, worktree_path=path, active_only=active_only,
+            )
+        }
+
+    @router.get("/worktrees/delete/jobs/{job_id}")
+    def api_get_delete_worktree_job(job_id: str):
+        import worktree_ops
+
+        job = worktree_ops.get_worktree_job(job_id)
+        if not job:
+            raise HTTPException(404, "未找到对应的工作树删除任务。")
+        return job
+
+    @router.post("/worktrees/delete/jobs/{job_id}/cancel")
+    def api_cancel_delete_worktree_job(job_id: str):
+        import worktree_ops
+
+        try:
+            return worktree_ops.cancel_worktree_job(job_id)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except worktree_ops.WorktreeCancelRejectedError as exc:
+            raise HTTPException(409, str(exc)) from exc
 
     @router.post("/worktrees/sync")
     def api_sync_worktree(body: WorktreeSyncRequest):

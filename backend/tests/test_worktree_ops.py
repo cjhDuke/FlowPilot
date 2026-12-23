@@ -1,0 +1,247 @@
+"""Regression tests for Issue #119: safe worktree removal, process-tree timeout,
+cross-entry mutex, cancellation boundaries, detached HEAD, and partial-state recovery.
+"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+
+import pytest
+
+import git_tree
+import process_tree
+import worktree_env
+import worktree_ops
+
+
+def _git(repo: Path, *args: str) -> str:
+    res = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert res.returncode == 0, res.stderr
+    return res.stdout.strip()
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Path:
+    r = tmp_path / "repo"
+    r.mkdir()
+    _git(r, "init", "-b", "main")
+    _git(r, "config", "user.name", "FlowPilot Test")
+    _git(r, "config", "user.email", "test@example.com")
+    (r / ".gitignore").write_text(".venv/\nnode_modules/\n", encoding="utf-8")
+    (r / "README.md").write_text("hello\n", encoding="utf-8")
+    _git(r, "add", ".gitignore", "README.md")
+    _git(r, "commit", "-m", "init")
+    (r / ".venv").mkdir()
+    (r / ".venv" / "marker.txt").write_text("shared", encoding="utf-8")
+    return r
+
+
+def test_process_tree_run_managed_kills_child_tree_on_timeout():
+    """Timeout must kill both wrapper and child processes without hanging pipes."""
+    script = (
+        "import subprocess, sys, time; "
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+        "print(p.pid, flush=True); "
+        "time.sleep(30)"
+    )
+    t0 = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired) as caught:
+        process_tree.run_managed([sys.executable, "-c", script], timeout=0.6)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 5.0
+    assert getattr(caught.value, "tree_terminated", False) is True
+
+
+def test_process_tree_run_managed_honors_cancel_event():
+    cancel = threading.Event()
+    threading.Timer(0.25, cancel.set).start()
+    t0 = time.monotonic()
+    with pytest.raises(process_tree.ProcessCancelledError) as caught:
+        process_tree.run_managed(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            timeout=10,
+            cancel_event=cancel,
+        )
+    assert time.monotonic() - t0 < 3.0
+    assert caught.value.tree_terminated is True
+
+
+def test_detached_head_worktree_can_be_deleted(repo: Path, tmp_path: Path):
+    target = tmp_path / "wt-detached"
+    git_tree.create_worktree(str(repo), path=str(target), mode="detached", start="HEAD")
+    assert target.is_dir()
+
+    result = git_tree.delete_worktree(str(repo), path=str(target))
+    assert not target.exists()
+    state = worktree_ops.inspect_worktree_state(repo, target)
+    assert state["partial_state"] == "removed"
+    assert state["dir_exists"] is False
+    assert state["git_registered"] is False
+    assert (repo / ".venv" / "marker.txt").is_file()
+    assert result["path"] == str(target.resolve())
+
+
+def test_locked_worktree_remains_protected_even_with_force(repo: Path, tmp_path: Path):
+    target = tmp_path / "wt-locked"
+    git_tree.create_worktree(str(repo), path=str(target), branch="feat/locked", create=True, start="HEAD")
+    _git(repo, "worktree", "lock", str(target))
+    try:
+        with pytest.raises(git_tree.GitError) as caught:
+            git_tree.delete_worktree(str(repo), path=str(target), force=True)
+        assert "锁定" in str(caught.value)
+        assert target.is_dir()
+    finally:
+        _git(repo, "worktree", "unlock", str(target))
+
+
+def test_cross_entry_mutex_blocks_concurrent_operations(repo: Path, tmp_path: Path, monkeypatch):
+    target = tmp_path / "wt-mutex"
+    git_tree.create_worktree(str(repo), path=str(target), branch="feat/mutex", create=True, start="HEAD")
+
+    entered = threading.Event()
+    release = threading.Event()
+    orig_inspect = worktree_env.inspect_removal
+
+    def slow_inspect(path, **kwargs):
+        entered.set()
+        release.wait(timeout=5)
+        return orig_inspect(path, **kwargs)
+
+    monkeypatch.setattr(worktree_env, "inspect_removal", slow_inspect)
+
+    job = worktree_ops.start_worktree_delete_job(
+        entry="git_tree",
+        repo=str(repo),
+        worktree_path=str(target),
+        branch="feat/mutex",
+    )
+    assert entered.wait(timeout=5)
+
+    with pytest.raises(worktree_ops.WorktreeBusyError) as caught:
+        worktree_ops.start_worktree_delete_job(
+            entry="main_agent",
+            repo=str(repo),
+            worktree_path=str(target),
+            branch="feat/mutex",
+        )
+    assert "工作树管理" in str(caught.value)
+    assert caught.value.active_job["job_id"] == job["job_id"]
+
+    release.set()
+    for _ in range(100):
+        cur = worktree_ops.get_worktree_job(job["job_id"])
+        if cur and cur["status"] != "running":
+            break
+        time.sleep(0.05)
+    final = worktree_ops.get_worktree_job(job["job_id"])
+    assert final and final["status"] == "succeeded"
+
+
+def test_cancel_before_physical_delete_preserves_directory(repo: Path, tmp_path: Path, monkeypatch):
+    target = tmp_path / "wt-cancel"
+    git_tree.create_worktree(str(repo), path=str(target), branch="feat/cancel", create=True, start="HEAD")
+
+    entered = threading.Event()
+
+    def slow_inspect(path, *, timeout=30, cancel_event=None):
+        entered.set()
+        while cancel_event is not None and not cancel_event.is_set():
+            time.sleep(0.02)
+        raise process_tree.ProcessCancelledError(["git", "status"], tree_terminated=True)
+
+    monkeypatch.setattr(worktree_env, "inspect_removal", slow_inspect)
+
+    job = worktree_ops.start_worktree_delete_job(
+        entry="main_agent",
+        repo=str(repo),
+        worktree_path=str(target),
+        branch="feat/cancel",
+    )
+    assert entered.wait(timeout=5)
+    cancelled = worktree_ops.cancel_worktree_job(job["job_id"])
+    assert cancelled["status"] == "cancelled"
+    assert cancelled["tree_terminated"] is True
+    assert target.is_dir()
+    assert worktree_ops.inspect_worktree_state(repo, target)["partial_state"] == "active"
+
+
+def test_partial_deletion_dir_only_and_git_only_recovery(repo: Path, tmp_path: Path):
+    # Case 1: dir_only (Git registration gone, orphaned dir with shared .venv link remains)
+    orphan = tmp_path / "wt-orphan"
+    orphan.mkdir()
+    worktree_env.link_shared_env(repo, orphan)
+    state1 = worktree_ops.inspect_worktree_state(repo, orphan)
+    assert state1["partial_state"] == "dir_only"
+
+    res1 = git_tree.delete_worktree(str(repo), path=str(orphan))
+    assert res1.get("recovered") is True
+    assert not orphan.exists()
+    assert (repo / ".venv" / "marker.txt").is_file()
+
+    # Case 2: git_only (dir removed externally, Git worktree entry remains)
+    ghost = tmp_path / "wt-ghost"
+    git_tree.create_worktree(str(repo), path=str(ghost), branch="feat/ghost", create=True, start="HEAD")
+    worktree_env.unlink_shared_env(ghost)
+    worktree_ops._remove_dir_safely(ghost)
+    state2 = worktree_ops.inspect_worktree_state(repo, ghost)
+    assert state2["partial_state"] == "git_only"
+
+    res2 = git_tree.delete_worktree(str(repo), path=str(ghost))
+    assert res2.get("recovered") is True
+    assert worktree_ops.inspect_worktree_state(repo, ghost)["partial_state"] == "removed"
+
+
+def test_db_writes_not_blocked_during_worktree_check(repo: Path, tmp_path: Path, monkeypatch):
+    """Ensure SQLite database accepts concurrent writes while worktree check runs."""
+    db_file = tmp_path / "test.sqlite3"
+    conn = sqlite3.connect(db_file)
+    conn.execute("CREATE TABLE probe (id INTEGER PRIMARY KEY, val TEXT)")
+    conn.commit()
+    conn.close()
+
+    target = tmp_path / "wt-db"
+    git_tree.create_worktree(str(repo), path=str(target), branch="feat/db", create=True, start="HEAD")
+
+    entered = threading.Event()
+    release = threading.Event()
+    orig_inspect = worktree_env.inspect_removal
+
+    def slow_inspect(path, **kwargs):
+        entered.set()
+        release.wait(timeout=5)
+        return orig_inspect(path, **kwargs)
+
+    monkeypatch.setattr(worktree_env, "inspect_removal", slow_inspect)
+
+    job = worktree_ops.start_worktree_delete_job(
+        entry="main_agent",
+        repo=str(repo),
+        worktree_path=str(target),
+        branch="feat/db",
+    )
+    assert entered.wait(timeout=5)
+
+    # Concurrent write must succeed immediately with short timeout
+    c2 = sqlite3.connect(db_file, timeout=0.5)
+    c2.execute("BEGIN IMMEDIATE")
+    c2.execute("INSERT INTO probe(val) VALUES ('ok')")
+    c2.commit()
+    c2.close()
+
+    release.set()
+    for _ in range(100):
+        cur = worktree_ops.get_worktree_job(job["job_id"])
+        if cur and cur["status"] != "running":
+            break
+        time.sleep(0.05)
+    assert worktree_ops.get_worktree_job(job["job_id"])["status"] == "succeeded"

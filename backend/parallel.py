@@ -230,7 +230,7 @@ class CreatePlanRequest(BaseModel, extra="forbid"):
     @field_validator("planner_tool")
     @classmethod
     def validate_planner_tool(cls, v: str) -> str:
-        if v in ("offline", "auto", "codex", "claude", "gemini", "aliyun") or cli_agents.is_valid_executor(v):
+        if v in ("offline", "auto", "codex", "claude", "agy", "aliyun") or cli_agents.is_valid_executor(v):
             return v
         raise ValueError(f"不支持的规划器: {v}")
     max_rework_rounds: int = Field(default=2, ge=1, le=5)
@@ -1008,7 +1008,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler, token: str
                 if value is not None:
                     plan["data"][field] = value
             if req.planner_tool is not None:
-                if req.planner_tool not in ("offline", "auto", "codex", "claude", "gemini", "aliyun") and not cli_agents.is_valid_executor(req.planner_tool):
+                if req.planner_tool not in ("offline", "auto", "codex", "claude", "agy", "aliyun") and not cli_agents.is_valid_executor(req.planner_tool):
                     raise HTTPException(400, f"不支持的规划器: {req.planner_tool}")
                 plan["data"]["planner_tool"] = req.planner_tool
 
