@@ -2,6 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import subprocess
 import os
+import sqlite3
 import sys
 import threading
 from pathlib import Path
@@ -17,6 +18,7 @@ import conflict_repo_lock
 import kanban
 import main_agents
 import github_pr
+import github_issues
 import harness
 from main import create_app
 
@@ -272,6 +274,129 @@ def test_acceptance_creates_real_pr_and_saves_details(tmp_path, monkeypatch):
     assert response.json()["agent"]["local_accepted_at"]
     assert response.json()["agent"]["status"] == "done"
     assert calls[0].push and calls[0].head == "feature/conflict"
+
+
+def test_pr_acceptance_releases_sqlite_lock_during_pr_creation(tmp_path, monkeypatch):
+    client = _client(tmp_path)
+    root, worktree = _repo(tmp_path)
+    card = client.post(
+        "/api/kanban",
+        json={"title": "Concurrent PR", "project_repo": str(root)},
+    ).json()
+    with client.app.state.connect() as conn:
+        conn.execute(
+            """UPDATE requirement
+               SET status='doing',branch='feature/conflict',worktree=?,project_repo=?
+               WHERE id=?""",
+            (str(worktree), str(root), card["id"]),
+        )
+        conn.commit()
+    agent_id = main_agents.ensure_for_requirement(
+        client.app.state.connect, card["id"],
+    )["id"]
+    monkeypatch.setattr(main_agents.github_pr, "list_pulls", lambda *a, **k: {"pulls": []})
+    creating = threading.Event()
+    release = threading.Event()
+
+    def create(conn, body):
+        creating.set()
+        assert release.wait(5)
+        return {
+            "pull": {
+                "number": 101,
+                "html_url": "https://github.test/pr/101",
+                "title": body.title,
+                "body": body.body,
+                "state": "open",
+                "base": {"ref": body.base},
+                "head": {"ref": body.head},
+            },
+        }
+
+    monkeypatch.setattr(main_agents.github_pr, "create_pull", create)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(
+            client.post,
+            f"/api/workbench/main-agents/{agent_id}/accept",
+            json={"pr_title": "Feature", "pr_body": "Closes #73"},
+        )
+        assert creating.wait(5)
+        try:
+            with sqlite3.connect(tmp_path / "conflict.sqlite3", timeout=0.2) as other:
+                other.execute(
+                    "UPDATE requirement SET detail=? WHERE id=?",
+                    ("concurrent write", card["id"]),
+                )
+                other.commit()
+        finally:
+            release.set()
+        response = future.result(timeout=10)
+    assert response.status_code == 200, response.text
+
+
+def test_pr_acceptance_releases_sqlite_lock_during_issue_sync(tmp_path, monkeypatch):
+    client = _client(tmp_path)
+    root, worktree = _repo(tmp_path)
+    card = client.post(
+        "/api/kanban",
+        json={"title": "Concurrent issue sync", "project_repo": str(root)},
+    ).json()
+    with client.app.state.connect() as conn:
+        conn.execute(
+            """UPDATE requirement
+               SET status='doing',source='github',branch='feature/conflict',
+                   worktree=?,project_repo=?,github_number=73,
+                   github_url='https://github.test/issues/73'
+               WHERE id=?""",
+            (str(worktree), str(root), card["id"]),
+        )
+        conn.commit()
+    agent_id = main_agents.ensure_for_requirement(
+        client.app.state.connect, card["id"],
+    )["id"]
+    monkeypatch.setattr(main_agents.github_pr, "list_pulls", lambda *a, **k: {"pulls": []})
+    monkeypatch.setattr(main_agents.github_pr, "create_pull", lambda conn, body: {
+        "pull": {
+            "number": 102,
+            "html_url": "https://github.test/pr/102",
+            "title": body.title,
+            "body": body.body,
+            "state": "open",
+            "base": {"ref": body.base},
+            "head": {"ref": body.head},
+        },
+    })
+    syncing = threading.Event()
+    release = threading.Event()
+
+    def sync_issue(conn, repo, current, remote="upstream"):
+        syncing.set()
+        assert release.wait(5)
+        return {
+            "github_updated_at": "2026-12-23T00:00:00+00:00",
+            "github_url": "https://github.test/issues/73?synced=1",
+        }
+
+    monkeypatch.setattr(github_issues, "update_issue", sync_issue)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(
+            client.post,
+            f"/api/workbench/main-agents/{agent_id}/accept",
+            json={"pr_title": "Feature", "pr_body": "Closes #73"},
+        )
+        assert syncing.wait(5)
+        try:
+            with sqlite3.connect(tmp_path / "conflict.sqlite3", timeout=0.2) as other:
+                other.execute(
+                    "UPDATE requirement SET detail=? WHERE id=?",
+                    ("concurrent write", card["id"]),
+                )
+                other.commit()
+        finally:
+            release.set()
+        response = future.result(timeout=10)
+    assert response.status_code == 200, response.text
+    assert response.json()["requirement"]["github_url"].endswith("?synced=1")
 
 
 def test_acceptance_preview_calls_ephemeral_main_agent_with_diff_and_dialogue(

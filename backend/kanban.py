@@ -342,7 +342,9 @@ def _now():
 def update_requirement_pr(conn, item_id: str, *, status: str | None = None,
                           pr_number: int | None = None, pr_url: str = "",
                           pr_title: str = "", pr_body: str = "", pr_base: str = "",
-                          pr_head: str = "", pr_state: str = "") -> dict | None:
+                          pr_head: str = "", pr_state: str = "",
+                          sync_github: bool = True,
+                          github_synced: dict | None = None) -> dict | None:
     row = conn.execute("SELECT * FROM requirement WHERE id=?", (item_id,)).fetchone()
     if row is None:
         return None
@@ -353,15 +355,18 @@ def update_requirement_pr(conn, item_id: str, *, status: str | None = None,
         updates["status"] = status
         current = _row(row)
         if current.get("source") == "github" and status != current.get("status"):
-            repo = (current.get("project_repo") or current.get("repo") or get_board_settings(conn)["repo"]).strip()
-            remote = board_github_remote(conn, repo)
-            try:
-                synced = github_issues.update_issue(conn, repo, {**current, "status": status}, remote=remote)
+            synced = github_synced or {}
+            if sync_github:
+                repo = (current.get("project_repo") or current.get("repo") or get_board_settings(conn)["repo"]).strip()
+                remote = board_github_remote(conn, repo)
+                try:
+                    synced = github_issues.update_issue(conn, repo, {**current, "status": status}, remote=remote)
+                except Exception:
+                    # Local PR acceptance must succeed even when GitHub is unavailable.
+                    synced = {}
+            if synced:
                 updates["github_updated_at"] = synced.get("github_updated_at")
                 updates["github_url"] = synced.get("github_url")
-            except Exception:
-                # Local PR acceptance must succeed even when GitHub is unavailable.
-                pass
     conn.execute("UPDATE requirement SET " + ",".join(f"{key}=?" for key in updates) + " WHERE id=?",
                  (*updates.values(), item_id))
     return _row(conn.execute("SELECT * FROM requirement WHERE id=?", (item_id,)).fetchone())
