@@ -6372,9 +6372,16 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                     message = "当前执行器规则不允许使用该权限。"
                 raise HTTPException(409, message)
             if (agent.get("execution_mode") or "code") != requested_mode:
+                next_status = "done" if agent["status"] == "done" else "waiting"
                 conn.execute(
-                    "UPDATE wb_main_agent SET execution_mode=?, updated=? WHERE id=?",
-                    (requested_mode, now(), agent_id),
+                    """
+                    UPDATE wb_main_agent
+                    SET execution_mode=?, status=?, run_status='idle', last_error='',
+                        external_session_id='', external_turn_id='',
+                        run_started='', run_finished='', updated=?
+                    WHERE id=?
+                    """,
+                    (requested_mode, next_status, now(), agent_id),
                 )
                 conn.commit()
             return _public_agent_with_model(
@@ -6596,6 +6603,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                 agent.get("harness_type")
                 or _harness_type_for(agent["executor_kind"], agent["executor_id"], _resolve_cli_base_id(conn, agent["executor_id"]) if agent["executor_kind"] == "cli" else "")
             )
+            mode_changed = execution_mode != (agent.get("execution_mode") or "code")
             message_id = str(uuid4())
             timestamp = now()
             bound_attachments: list[dict] = []
@@ -6626,10 +6634,18 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                     """
                     UPDATE wb_main_agent
                     SET execution_mode=?, harness_type=?, status='queued', run_status='queued',
-                        run_started='', run_finished='', external_turn_id='', last_error='', updated=?, queue_id=?
+                        run_started='', run_finished='', external_session_id=?, external_turn_id='',
+                        last_error='', updated=?, queue_id=?
                     WHERE id=?
                     """,
-                    (execution_mode, harness_type, timestamp, queue_id, agent_id),
+                    (
+                        execution_mode,
+                        harness_type,
+                        "" if mode_changed else (agent.get("external_session_id") or ""),
+                        timestamp,
+                        queue_id,
+                        agent_id,
+                    ),
                 )
             conn.execute(
                 "INSERT INTO wb_main_agent_followup(id, agent_id, content, created, metadata) VALUES(?,?,?,?,?)",
