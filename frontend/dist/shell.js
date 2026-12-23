@@ -117,9 +117,9 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
       {value: '7', label: 'Agent 规则', icon: icon('key')},
       {value: '6', label: '主 Agent', icon: icon('flow')},
       {value: '9', label: mobile ? '冲突合并' : '冲突合并 Agent', icon: icon('merge')},
+      {value: '4', label: '协作工作台', icon: icon('code')},
       {value: '0', label: '首页', icon: icon('new')},
       {value: '1', label: '流程图', icon: icon('flow')},
-      {value: '4', label: '协作工作台', icon: icon('code')},
       {value: '2', label: '项目', icon: icon('folder')},
       {value: '3', label: '对话历史', icon: icon('clock')}
     ]
@@ -207,7 +207,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     const [settingsOpen, setSettingsOpen] = useState(false)
     const [settingsInitialTab, setSettingsInitialTab] = useState('general')
 
-    const picker = useRef(null), sky = useRef(null), codeFrameRef = useRef(null)
+    const picker = useRef(null), sky = useRef(null)
     React.useLayoutEffect(()=>paintSky(sky.current),[])
     useEffect(()=>installPressMotion(sky.current.parentElement),[])
     const pageRef=useRef(page)
@@ -256,13 +256,6 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     }
 
     const desk = page === 1
-    const [collaborationView,setCollaborationView] = useState('map')
-    const showCode = page === 4 && collaborationView === 'code'
-    const [codeMounted, setCodeMounted] = useState(false)
-    useEffect(() => {
-      if (showCode) setCodeMounted(true)
-    }, [showCode])
-
     const chatting=page===0 && (guide.turns.length>0 || homeCode.activeRun)
     const blocked=busy || nav.managing || guide.busy
     const locked=blocked || !!guide.plan || guide.step==='share'
@@ -372,14 +365,12 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
             !chatting && btn(guide.memOpen?'收起记忆':'记忆',()=>{guide.setMemOpen(!guide.memOpen);if(!guide.memOpen)guide.loadMemories()},{size:'sm',variant:'outline'}),
             btn('历史',()=>go(3),{size:'sm',variant:'outline',icon:icon('clock'),title:'查看对话历史'})
           ),
-          (page===4 || codeMounted) && h('section',{className:'collab-page collab-workbench',hidden:page!==4},
-            page===4 && h('div',{className:'collab-head'},
-              h('div',{className:'collab-title'},h('h1',null,'协作工作台')),
-              h(glass.SegmentedControl,{className:'collab-switch',size:'lg',
-                items:[{value:'map',label:'协作流程'},{value:'code',label:'代码工作台'}],
-                value:collaborationView,onValueChange:setCollaborationView,'aria-label':'协作工作台视图'})),
-            page===4 && !showCode && h(CollaborationMap,{onOpenMainAgent:openMainAgent,onOpenConflictSession:openConflictSession}),
-            codeMounted && h('iframe',{src:'/workbench/?embedded=1',className:'fp-code-frame',title:'代码工作台',allowTransparency:'true',hidden:!showCode})),
+          page===4 && h('section',{className:'collab-page collab-workbench'},
+            h('div',{className:'collab-head'},
+              h('div',{className:'collab-title'},h('h1',null,'协作工作台'))),
+            h(CollaborationMap,{
+              onOpenMainAgent:openMainAgent,onOpenConflictSession:openConflictSession,
+              Choice,onKanban:()=>go(5),onGit:()=>go(8),onAgents:()=>go(6),onConflicts:()=>go(9)})),
           page===5 && h('section',{className:'collab-page'},
             h(Kanban,{models, onGuide:openGuide, onGit:()=>go(8), onOpenMainAgent:openMainAgent})),
           page===6 && h(MainAgents,{initialAgentId:mainAgentTarget,sideChatApiReady:Boolean(profile?.model && profile?.key),onSessionChange:setMainAgentTarget,onOpenAgentRules:id=>{setMainAgentTarget(id);go(7)},view:mainAgentView,onViewChange:setMainAgentView,onOpenKanban:()=>go(5)}),
