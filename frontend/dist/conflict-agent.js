@@ -574,7 +574,7 @@ export function createConflictAgent(React, glass, Choice, request) {
             h('strong', null, sessions.length ? '选择一个合并会话' : '暂无合并会话'),
             h('p', null, sessions.length
               ? '从列表打开会话，查看 PR 详情和执行记录。'
-              : '从上方同步远端 PR 并勾选批次，或从需求看板进入已有 PR。')),
+              : '打开「远端 PR」，同步后选择需要处理的 PR。')),
           onOpenKanban && h(Button, {
             type: 'button', size: 'sm', onClick: onOpenKanban,
           }, '打开需求看板')),

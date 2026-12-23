@@ -74,7 +74,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     ['配置执行器', 'Agent 规则', 7, '在「执行器」中点「添加执行器」，将已配置的模型或 CLI 加入规则表。按任务选择只读或可修改权限。', '返回主 Agent，选中对应需求，选择主执行器。只读模式可以分析代码，不能修改文件。'],
     ['开始协作', '主 Agent', 6, '进入会话，说明目标、允许修改的范围和验收条件。需要分工时，在「任务路由」检查子任务是否有可用执行器。', '发送后查看进度、子任务和最终回复。发现失败时展开详情，修正后再发送。'],
     ['核对与验收', 'Git 树', 8, '在工作树管理中核对需求分支和路径，逐项查看差异。在对应目录运行项目测试，并按需求手工验证。', '记录测试结果和未解决问题。检查改动中没有密钥、本地数据库或其他需求的文件。'],
-    ['提交与交付', '主 Agent', 6, '先在主 Agent 会话点「Commit」：调用该需求绑定的主 Agent 执行器和模型，以当前未提交改动的真实差异为主、最近对话为辅生成提交标题和说明。再点「PR」：综合当前分支相对 main 的全部 commit 与完整代码差异生成标题和正文，写明新增、修改、删除的功能、兼容性与测试结果。分析在临时只读会话中进行，不写入原对话；PR 创建或更新成功后需求自动进入「待合并」。', '在「待合并」卡片点击 PR，进入冲突合并 Agent。核对测试后合并，需求自动进入「已完成」，之后可在主会话清理工作树。'],
+    ['提交与交付', '主 Agent', 6, '先在主 Agent 会话点「Commit」：调用该需求绑定的主 Agent 执行器和模型，以当前未提交改动的真实差异为主、最近对话为辅生成提交标题和说明。再点「PR」：综合当前分支相对 main 的全部 commit 与完整代码差异生成标题和正文，写明新增、修改、删除的功能、兼容性与测试结果。分析在临时只读会话中进行，不写入原对话；PR 创建或更新成功后需求自动进入「待合并」。', '在「待合并」卡片点击「PR」，查看 PR 编号、标题和说明。需要处理冲突时，在「冲突合并 Agent」点击「同步远端开放 PR」。核对测试后合并，需求自动进入「已完成」，之后可在主会话清理工作树。'],
   ]
 
   function DeliveryGuide({start, close, jump}) {
@@ -168,13 +168,10 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     const [guideStep,setGuideStep] = useState(null)
     const openGuide = () => setGuideStep(({5:1,6:3,7:2,8:4,9:5})[page] ?? 0)
     const [mainAgentTarget,setMainAgentTarget] = useState('')
-    const [conflictReqId,setConflictReqId] = useState('')
     const [conflictSessionId,setConflictSessionId] = useState('')
     const conflictSessions=useConflictSessions(page===9)
     const [mainAgentView,setMainAgentView] = useState('conversation')
-    const openConflictAgent = React.useCallback(cardOrId => { const id=typeof cardOrId==='object'?(cardOrId.requirement_id||cardOrId.id):cardOrId; setConflictSessionId('');setConflictReqId(String(id||''));go(9) }, [])
     const openConflictSession = React.useCallback(id => {
-      setConflictReqId('')
       setConflictSessionId(id)
       go(9)
     }, [])
@@ -384,12 +381,11 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
             page===4 && !showCode && h(CollaborationMap,{onOpenMainAgent:openMainAgent,onOpenConflictSession:openConflictSession}),
             codeMounted && h('iframe',{src:'/workbench/?embedded=1',className:'fp-code-frame',title:'代码工作台',allowTransparency:'true',hidden:!showCode})),
           page===5 && h('section',{className:'collab-page'},
-            h(Kanban,{models, onOpenConflictAgent:openConflictAgent, onGuide:openGuide, onGit:()=>go(8), onOpenMainAgent:openMainAgent})),
+            h(Kanban,{models, onGuide:openGuide, onGit:()=>go(8), onOpenMainAgent:openMainAgent})),
           page===6 && h(MainAgents,{initialAgentId:mainAgentTarget,sideChatApiReady:Boolean(profile?.model && profile?.key),onSessionChange:setMainAgentTarget,onOpenAgentRules:id=>{setMainAgentTarget(id);go(7)},view:mainAgentView,onViewChange:setMainAgentView,onOpenKanban:()=>go(5)}),
           page===7 && h(MainAgentRules,{onOpenMainAgents:()=>openMainAgent(mainAgentTarget,true)}),
           page===8 && h('section',{className:'collab-page'},h(GitTree,{models})),
           page===9 && h('div',{className:'ca-page'},h(ConflictAgent,{
-            initialRequirementId:conflictReqId,onConsumedRequirement:()=>setConflictReqId(''),
             initialSessionId:conflictSessionId,onConsumedSession:()=>setConflictSessionId(''),
             sessionIndex:conflictSessions,onOpenKanban:()=>go(5)
           })),
@@ -571,11 +567,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
         h('div',{className:'fp-run-status',role:'status'},
           btn({running:'后台运行中 · 查看进度',failed:'任务失败 · 查看并重试',retry:'查询运行状态',done:'任务完成 · 查看结果'}[guide.step],
             ()=>go(0),{variant:'filled'})),
-      h(ReviewNotice,{sessions:conflictSessions.sessions,onOpen:id=>{
-        setConflictReqId('')
-        setConflictSessionId(id)
-        go(9)
-      }}),
+      page!==9 && h(ReviewNotice,{sessions:conflictSessions.sessions,onOpen:openConflictSession}),
       !modal && error && h('div',{role:'alert',className:'fp-warning'},error,btn('关闭',()=>fail(''))),
       h(TrialDialog,{open:trial,close:()=>setTrial(false),refresh:nav.refresh,openProject:open}),
       h(Modal,{className:'fp-dialog',open:!!modal,onOpenChange:open=>{if(!open)close()},size:'lg',
