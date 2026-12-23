@@ -434,6 +434,165 @@ export function createMainAgents(React, glass, Choice) {
         open ? '⌄ 收起完整报告' : '› 查看完整报告与证据 · ' + original.length + ' 字'))
   }
 
+  function UserInputRequestCard({request, disabled, onAnswer}) {
+    const questions = (Array.isArray(request?.questions) ? request.questions : [])
+      .filter(question => question && question.id && question.question)
+    const [selected, setSelected] = useState({})
+    const [draftValues, setDraftValues] = useState({})
+    const [submitting, setSubmitting] = useState(false)
+    const [submitted, setSubmitted] = useState(false)
+    const answered = submitted || (request?.status && request.status !== 'pending')
+    const ready = questions.every(question =>
+      String(selected[question.id] ?? draftValues[question.id] ?? '').trim()
+    )
+    if (!questions.length) return null
+
+    async function submitAnswers(override = {}) {
+      if (disabled || submitting || submitted || !ready) return
+      const answers = {}
+      for (const question of questions) {
+        const value = String(
+          override[question.id] ?? selected[question.id] ?? draftValues[question.id] ?? ''
+        ).trim()
+        if (value) answers[question.id] = [value]
+      }
+      if (!Object.keys(answers).length) return
+      setSubmitting(true)
+      try {
+        const sent = await onAnswer(request.id || request.prompt_id, answers)
+        if (sent) setSubmitted(true)
+      } finally {
+        setSubmitting(false)
+      }
+    }
+
+    function chooseOption(question, option) {
+      if (disabled || submitting) return
+      const value = typeof option === 'string' ? option : String(option?.label || '')
+      if (!value) return
+      setSelected(current => ({...current, [question.id]: value}))
+      setDraftValues(current => ({...current, [question.id]: ''}))
+      if (questions.length === 1) submitAnswers({[question.id]: value})
+    }
+
+    function setFreeValue(question, value) {
+      setDraftValues(current => ({...current, [question.id]: value}))
+      setSelected(current => ({...current, [question.id]: ''}))
+    }
+
+    return h('article', {
+      className: `ma-question-card${answered ? ' ma-question-card-answered' : ''}`,
+      'aria-label': '主 Agent 请求选择',
+    },
+      h('div', {className: 'ma-question-card-head'},
+        h('strong', null, answered ? '已提交选择' : '主 Agent 需要你选择'),
+        answered && h('span', null, '主 Agent 将继续执行')),
+      questions.map(question => {
+        const options = Array.isArray(question.options) ? question.options : []
+        const current = selected[question.id] || draftValues[question.id] || ''
+        return h('section', {className: 'ma-question-item', key: question.id},
+          question.header && h('small', {className: 'ma-question-header'}, question.header),
+          h('div', {className: 'ma-question-title'}, question.question),
+          options.length > 0 && h('div', {className: 'ma-question-options'}, options.map(option => {
+            const label = typeof option === 'string' ? option : String(option?.label || '')
+            const description = typeof option === 'string' ? '' : String(option?.description || '')
+            if (!label) return null
+            return h('button', {
+              key: label,
+              type: 'button',
+              className: `ma-question-option${current === label ? ' selected' : ''}`,
+              disabled: disabled || submitting || submitted,
+              onClick: () => chooseOption(question, option),
+            },
+              h('strong', null, label),
+              description && h('span', null, description))
+          })),
+          (!options.length || question.is_other) && h('div', {className: 'ma-question-free'},
+            h('input', {
+              type: question.is_secret ? 'password' : 'text',
+              value: draftValues[question.id] || '',
+              disabled: disabled || submitting || submitted,
+              maxLength: 4000,
+              placeholder: options.length ? '其他（请输入）' : '输入你的回答',
+              'aria-label': question.question,
+              onChange: event => setFreeValue(question, event.target.value),
+              onKeyDown: event => {
+                if (event.key === 'Enter' && !event.shiftKey) {
+                  event.preventDefault()
+                  submitAnswers({[question.id]: event.currentTarget.value})
+                }
+              },
+            }),
+            questions.length === 1 && h(Button, {
+              type: 'button',
+              size: 'sm',
+              variant: 'outline',
+              disabled: disabled || submitting || submitted || !String(current).trim(),
+              onClick: () => submitAnswers(),
+            }, submitting ? '提交中…' : '提交')))
+      }),
+      questions.length > 1 && h('div', {className: 'ma-question-submit'},
+        h(Button, {
+          type: 'button',
+          size: 'sm',
+          variant: 'filled',
+          className: 'ma-send-cobalt',
+          disabled: disabled || submitting || submitted || !ready,
+          onClick: () => submitAnswers(),
+        }, submitting ? '提交中…' : '提交选择')))
+  }
+
+  function AsyncQuestionChoices({questions, disabled, busy, interactive, onChoose}) {
+    const items = (Array.isArray(questions) ? questions : []).map(question => ({
+      title: String(question?.title || question?.question || '').trim(),
+      options: (Array.isArray(question?.options) ? question.options : [])
+        .map(option => typeof option === 'string' ? option : String(option?.label || ''))
+        .filter(Boolean),
+    })).filter(question => question.title && question.options.length)
+    const [selected, setSelected] = useState({})
+    const [submitted, setSubmitted] = useState(false)
+    if (!items.length) return null
+    const ready = items.every((_, index) => Boolean(selected[index]))
+    const locked = disabled || busy || submitted || !interactive
+
+    async function submitChoices(choices = selected) {
+      if (locked || !items.every((_, index) => Boolean(choices[index]))) return
+      const content = items.length === 1
+        ? choices[0]
+        : items.map((question, index) => `${question.title}：${choices[index]}`).join('\n')
+      const sent = await onChoose(content)
+      if (sent) setSubmitted(true)
+    }
+
+    function choose(index, value) {
+      if (locked) return
+      const next = {...selected, [index]: value}
+      setSelected(next)
+      if (items.length === 1) submitChoices(next)
+    }
+
+    return h('section', {className: 'ma-async-questions', 'aria-label': '主 Agent 提供的选项'},
+      items.map((question, index) => h('div', {className: 'ma-question-item', key: index},
+        h('div', {className: 'ma-question-title'}, question.title),
+        h('div', {className: 'ma-question-options'}, question.options.map(option =>
+          h('button', {
+            key: option,
+            type: 'button',
+            className: `ma-question-option${selected[index] === option ? ' selected' : ''}`,
+            disabled: locked,
+            onClick: () => choose(index, option),
+          }, h('strong', null, option)))))),
+      items.length > 1 && h('div', {className: 'ma-question-submit'},
+        h(Button, {
+          type: 'button',
+          size: 'sm',
+          variant: 'filled',
+          className: 'ma-send-cobalt',
+          disabled: locked || !ready,
+          onClick: () => submitChoices(),
+        }, busy ? '发送中…' : submitted ? '已发送' : '发送选择')))
+  }
+
   function StatusBadge({agent, archived = false}) {
     const state = archived ? {label: '已归档', tone: 'idle'} : activityOf(agent)
     return h('span', {className: `ma-status ma-status-${state.tone}`},
@@ -1193,6 +1352,8 @@ export function createMainAgents(React, glass, Choice) {
     const fileInputRef = useRef(null)
     const [drafts, setDrafts] = useState({})
     const [cancelling, setCancelling] = useState(false)
+    const [answeringQuestion, setAnsweringQuestion] = useState('')
+    const [quickReplyBusy, setQuickReplyBusy] = useState('')
     const [selectionBusy, setSelectionBusy] = useState('')
     const [permissionBusy, setPermissionBusy] = useState(false)
     const [syncing, setSyncing] = useState(false)
@@ -1851,6 +2012,52 @@ export function createMainAgents(React, glass, Choice) {
       if (accepted) await Promise.all([loadDetail(selectedId, true), loadAgents('', true)])
     }
 
+    async function answerUserInput(promptId, answers) {
+      if (!selectedId || !promptId || answeringQuestion) return false
+      const agentId = selectedId
+      setAnsweringQuestion(promptId)
+      setError('')
+      try {
+        await request(
+          `/main-agents/${encodeURIComponent(agentId)}/user-input/${encodeURIComponent(promptId)}/answer`,
+          {method: 'POST', body: JSON.stringify({answers})},
+        )
+        if (selectedRef.current === agentId) setNotice('已提交选择，主 Agent 将继续执行。')
+        await Promise.all([loadDetail(agentId, true), loadAgents('', true)])
+        return true
+      } catch (problem) {
+        if (selectedRef.current === agentId) setError(problem.message || String(problem))
+        return false
+      } finally {
+        setAnsweringQuestion('')
+      }
+    }
+
+    async function sendQuickReply(content) {
+      if (!selectedId || !selected || archived || selected.workspace_released || !content || quickReplyBusy) return false
+      const agentId = selectedId
+      setQuickReplyBusy(content)
+      setError('')
+      try {
+        const result = await request(`/main-agents/${encodeURIComponent(agentId)}/messages`, {
+          method: 'POST',
+          body: JSON.stringify({content}),
+        })
+        if (selectedRef.current === agentId) {
+          setNotice(result.delivery === 'steer'
+            ? '已选择选项，并同步到当前主 Agent 对话。'
+            : '已选择选项并发送给主 Agent。')
+        }
+        await Promise.all([loadDetail(agentId, true), loadAgents('', true)])
+        return true
+      } catch (problem) {
+        if (selectedRef.current === agentId) setError(problem.message || String(problem))
+        return false
+      } finally {
+        setQuickReplyBusy('')
+      }
+    }
+
     async function openCommit() {
       if (!selectedId) return
       const agentId = selectedId
@@ -2217,7 +2424,10 @@ export function createMainAgents(React, glass, Choice) {
     const messages = selected?.messages || []
     const orderedMessages = orderMessagesChronologically(messages)
     const pendingMessages = selected?.pending_messages || []
+    const pendingQuestions = selected?.pending_questions || []
     const events = selected?.events || []
+    const groupedMessages = groupLogMessages(orderedMessages, events)
+    const lastUserMessageIndex = groupedMessages.findLastIndex(item => item.role === 'user')
     const liveSteer = busy && selected?.harness_type === 'codex_app_server'
     const currentTurn = orderedMessages.findLast(item => item.role === 'user')
     const latestEvent = events.findLast(item => item.turn_message_id === currentTurn?.id)
@@ -2225,7 +2435,7 @@ export function createMainAgents(React, glass, Choice) {
     useEffect(() => {
       const el = conversation.current
       if (el && follow.current) el.scrollTop = el.scrollHeight
-    }, [selectedId, view, lastMessage?.id, pendingMessages.at(-1)?.id])
+    }, [selectedId, view, lastMessage?.id, pendingMessages.at(-1)?.id, pendingQuestions.at(-1)?.id])
     const tasks = Array.isArray(packet.tasks) ? packet.tasks : []
     const [treeOpen, setTreeOpen] = useState(true)
     const [rosterOpen,setRosterOpen] = useState(false)
@@ -2573,7 +2783,7 @@ export function createMainAgents(React, glass, Choice) {
                     h('div', null,
                       h('strong', null, archived ? '没有历史消息' : '准备就绪'),
                       !archived && h('p', null, '已载入需求与工作区。输入第一条消息开始任务。'))),
-                  groupLogMessages(orderedMessages, events).map(message => {
+                  groupedMessages.map((message, messageIndex) => {
                     if (message.events) return h(TimelineEventLog, {key: message.id, events: message.events})
                     if (message.entries) return h(ActivityLog, {key: message.id, title: message.logTitle, entries: message.entries})
                     const event = message.metadata?.event || ''
@@ -2636,6 +2846,13 @@ export function createMainAgents(React, glass, Choice) {
                       message.role === 'assistant'
                         ? h(React.Fragment, null,
                             h(MainReply, {message, messages: orderedMessages}),
+                            h(AsyncQuestionChoices, {
+                              questions: message.metadata?.questions,
+                              disabled: archived || selected.workspace_released,
+                              busy: Boolean(quickReplyBusy),
+                              interactive: messageIndex > lastUserMessageIndex && !archived,
+                              onChoose: sendQuickReply,
+                            }),
                             deliverables.length > 0 && h(DeliverablesCard, {
                               items: deliverables,
                               onOpen: item => openDeliverable(item, 'open'),
@@ -2669,6 +2886,12 @@ export function createMainAgents(React, glass, Choice) {
                               h('small', null, att.parse_status === 'failed' ? `解析失败：${att.error || '未知错误'}` : attachmentSummaryText(att))))
                         })))
                   }),
+                  pendingQuestions.map(request => h(UserInputRequestCard, {
+                    key: request.id || request.prompt_id,
+                    request,
+                    disabled: archived || selected.workspace_released || Boolean(answeringQuestion),
+                    onAnswer: answerUserInput,
+                  })),
                 ),
                 h('form', {
                   className: `ma-composer${dragActive ? ' ma-composer-drag' : ''}`,

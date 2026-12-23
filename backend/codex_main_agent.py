@@ -14,10 +14,12 @@ import shutil
 import subprocess
 import threading
 from time import monotonic, sleep
+from uuid import uuid4
 
 import codex_adapter
 from main_agent_followups import DEFAULT_TIMEOUT
 from codex_rpc import (
+    DEFERRED_SERVER_REQUEST,
     DISABLED,
     MAIN_AGENT_DISABLED,
     MainAgentSession,
@@ -87,6 +89,94 @@ def dynamic_tools(function_tools: list[dict]) -> list[dict]:
             "inputSchema": function.get("parameters") or {"type": "object", "properties": {}},
         })
     return result
+
+
+def _user_input_options(raw) -> list[dict]:
+    options = []
+    for item in raw if isinstance(raw, list) else []:
+        if isinstance(item, dict):
+            label = str(item.get("label") or "").strip()
+            description = str(item.get("description") or "").strip()
+        else:
+            label = str(item or "").strip()
+            description = ""
+        if not label:
+            continue
+        options.append({
+            "label": label[:500],
+            "description": description[:1000],
+        })
+        if len(options) >= 12:
+            break
+    return options
+
+
+def _user_input_questions(raw) -> list[dict]:
+    questions = []
+    seen = set()
+    for index, item in enumerate(raw if isinstance(raw, list) else []):
+        if not isinstance(item, dict):
+            continue
+        question_id = str(item.get("id") or f"question-{index + 1}").strip()[:160]
+        text = str(item.get("question") or item.get("title") or "").strip()[:4000]
+        if not question_id or question_id in seen or not text:
+            continue
+        seen.add(question_id)
+        questions.append({
+            "id": question_id,
+            "header": str(item.get("header") or "").strip()[:300],
+            "question": text,
+            "is_other": bool(item.get("isOther", item.get("is_other", True))),
+            "is_secret": bool(item.get("isSecret", item.get("is_secret", False))),
+            "options": _user_input_options(item.get("options")),
+        })
+        if len(questions) >= 20:
+            break
+    return questions
+
+
+def _async_user_input_questions(raw) -> list[dict]:
+    questions = []
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or item.get("question") or "").strip()[:4000]
+        if not title:
+            continue
+        options = []
+        for option in item.get("options") if isinstance(item.get("options"), list) else []:
+            label = str(option.get("label") if isinstance(option, dict) else option or "").strip()
+            if label and label not in options:
+                options.append(label[:500])
+            if len(options) >= 12:
+                break
+        questions.append({"title": title, "options": options})
+        if len(questions) >= 20:
+            break
+    return questions
+
+
+def _user_input_answer_map(questions: list[dict], raw) -> dict[str, list[str]]:
+    source = raw if isinstance(raw, dict) else {}
+    answers: dict[str, list[str]] = {}
+    for question in questions:
+        value = source.get(question["id"])
+        if isinstance(value, dict):
+            value = value.get("answers")
+        if isinstance(value, str):
+            value = [value]
+        if not isinstance(value, list):
+            continue
+        cleaned = []
+        for item in value:
+            text = str(item or "").strip()
+            if text and text not in cleaned:
+                cleaned.append(text[:4000])
+            if len(cleaned) >= 10:
+                break
+        if cleaned:
+            answers[question["id"]] = cleaned
+    return answers
 
 
 def _sandbox_policy(worktree: str, mode: str) -> dict:
@@ -271,6 +361,7 @@ def run_turn(
     cancel_check=None,
     next_steer=None,
     on_steered=None,
+    next_user_input_answer=None,
     process_factory=None,
     env_overrides: dict[str, str] | None = None,
 ) -> dict:
@@ -308,6 +399,7 @@ def run_turn(
         "cancel_started": 0.0,
         "timeout_started": 0.0,
         "steer_enabled": bool(next_steer and on_steered),
+        "pending_inputs": {},
     }
 
     def current_cancelled() -> bool:
@@ -328,8 +420,92 @@ def run_turn(
             "success": success,
         })
 
+    def finish_pending_input(prompt_id, answers, reason, *, send_response=True):
+        pending = state["pending_inputs"].pop(prompt_id, None)
+        if not pending:
+            return
+        normalized = _user_input_answer_map(pending["questions"], answers)
+        if send_response:
+            session.respond_server_request(
+                pending["request_id"],
+                {
+                    "answers": {
+                        question_id: {"answers": values}
+                        for question_id, values in normalized.items()
+                    },
+                },
+            )
+        emit({
+            "type": "user_input_resolved",
+            "prompt_id": prompt_id,
+            "answers": normalized,
+            "reason": reason,
+            "item_id": pending["item_id"],
+            "external_session_id": pending["thread_id"],
+            "external_turn_id": pending["turn_id"],
+        })
+
+    def resolve_pending_inputs():
+        for prompt_id in list(state["pending_inputs"]):
+            if next_user_input_answer is None:
+                continue
+            candidate = next_user_input_answer(prompt_id)
+            if candidate is not None:
+                finish_pending_input(prompt_id, candidate, "answered")
+
+    def cancel_pending_inputs(reason, *, send_response=True):
+        for prompt_id in list(state["pending_inputs"]):
+            finish_pending_input(
+                prompt_id,
+                {},
+                reason,
+                send_response=send_response,
+            )
+
     def handle_server_request(event):
         method = event.get("method")
+        if method == "item/tool/requestUserInput":
+            params = event.get("params") or {}
+            thread_id = str(params.get("threadId") or "")
+            turn_id = str(params.get("turnId") or "")
+            item_id = str(params.get("itemId") or "")
+            questions = _user_input_questions(params.get("questions"))
+            if not questions:
+                raise ProtocolError("用户选项请求缺少有效问题。")
+            if thread_id != state["thread_id"]:
+                raise ProtocolError("用户选项请求不属于当前外部会话。")
+            if state["turn_id"] and turn_id != state["turn_id"]:
+                raise ProtocolError("用户选项请求不属于当前回合。")
+            if not turn_id:
+                raise ProtocolError("用户选项请求缺少回合标识。")
+            if not state["turn_id"]:
+                state["turn_id"] = turn_id
+            prompt_id = uuid4().hex
+            state["pending_inputs"][prompt_id] = {
+                "request_id": event.get("id"),
+                "thread_id": thread_id,
+                "turn_id": turn_id,
+                "item_id": item_id,
+                "questions": questions,
+            }
+            emit({
+                "type": "user_input_request",
+                "prompt_id": prompt_id,
+                "item_id": item_id,
+                "questions": questions,
+                "is_blocking": bool(params.get("isBlocking", True)),
+                "external_session_id": thread_id,
+                "external_turn_id": turn_id,
+            })
+            if next_user_input_answer is None:
+                finish_pending_input(
+                    prompt_id,
+                    {},
+                    "unavailable",
+                    send_response=False,
+                )
+                return {"answers": {}}
+            return DEFERRED_SERVER_REQUEST
         if method != "item/tool/call":
             raise ProtocolError(f"拒绝未授权的 Codex 服务端请求：{method or 'unknown'}")
         params = event.get("params") or {}
@@ -382,16 +558,19 @@ def run_turn(
     def emit_agent_item(item, turn_id):
         item_id = str(item.get("id") or "")
         text = str(item.get("text") or "").strip()
-        if not text or (item_id and item_id in state["seen_agent_items"]):
+        questions = _async_user_input_questions(item.get("questions"))
+        if (not text and not questions) or (item_id and item_id in state["seen_agent_items"]):
             return
         if item_id:
             state["seen_agent_items"].add(item_id)
-        state["reply"] = text
+        if text:
+            state["reply"] = text
         emit({
             "type": "agent_message",
             "text": text,
             "item_id": item_id,
             "phase": item.get("phase") or "",
+            "questions": questions,
             "external_session_id": state["thread_id"],
             "external_turn_id": turn_id,
         })
@@ -401,6 +580,18 @@ def run_turn(
         params = event.get("params") or {}
         if params.get("threadId") and params["threadId"] != state["thread_id"]:
             raise MainAgentTurnError("Codex 事件不属于当前外部会话。")
+        if method == "serverRequest/resolved":
+            request_id = params.get("requestId")
+            for prompt_id, pending in list(state["pending_inputs"].items()):
+                if pending["request_id"] == request_id:
+                    finish_pending_input(
+                        prompt_id,
+                        {},
+                        "server",
+                        send_response=False,
+                    )
+                    break
+            return None
         if method == "error":
             if params.get("turnId") and params["turnId"] != state["turn_id"]:
                 raise MainAgentTurnError("Codex 错误事件不属于当前回合。")
@@ -493,6 +684,7 @@ def run_turn(
             for item in turn.get("items") or []:
                 if item.get("type") == "agentMessage":
                     emit_agent_item(item, turn_id)
+            cancel_pending_inputs("expired", send_response=False)
             if state["timeout_started"]:
                 raise MainAgentTimeout(f"Codex CLI 执行超时（{int(timeout)}s）")
             if current_cancelled() or state["cancel_started"]:
@@ -652,6 +844,7 @@ def run_turn(
             "external_session_id": thread_id,
             "external_turn_id": turn_id,
         })
+        resolve_pending_inputs()
 
         def steer_pending_inputs():
             if not state["steer_enabled"]:
@@ -687,6 +880,7 @@ def run_turn(
 
         completed_turn = None
         while completed_turn is None:
+            resolve_pending_inputs()
             while pending_notifications:
                 outcome = process_notification(pending_notifications.popleft())
                 if outcome is not None:
@@ -698,6 +892,7 @@ def run_turn(
             now = monotonic()
             if current_cancelled() and not state["cancel_started"]:
                 state["cancel_started"] = now
+                cancel_pending_inputs("cancelled")
                 session.request_async(
                     "turn/interrupt",
                     {"threadId": thread_id, "turnId": turn_id},
@@ -706,6 +901,7 @@ def run_turn(
                 raise MainAgentCancelled("主 Agent 执行已取消。")
             if now >= deadline and not state["timeout_started"]:
                 state["timeout_started"] = now
+                cancel_pending_inputs("expired")
                 session.request_async(
                     "turn/interrupt",
                     {"threadId": thread_id, "turnId": turn_id},
@@ -714,6 +910,7 @@ def run_turn(
                 raise MainAgentTimeout(f"Codex CLI 执行超时（{int(timeout)}s）")
 
             steer_pending_inputs()
+            resolve_pending_inputs()
             if pending_notifications:
                 continue
 
@@ -752,5 +949,6 @@ def run_turn(
     except TimeoutError as exc:
         raise MainAgentTimeout(f"Codex CLI 执行超时（{int(timeout)}s）") from exc
     finally:
+        cancel_pending_inputs("expired", send_response=False)
         if process is not None:
             _stop_process(process)

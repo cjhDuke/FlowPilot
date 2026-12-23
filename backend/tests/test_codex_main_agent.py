@@ -704,6 +704,105 @@ def test_codex_main_turn_times_out_and_interrupts(tmp_path):
         for item in stdin.messages
     )
 
+
+def test_codex_main_turn_syncs_user_choice_and_keeps_inline_question_options(tmp_path):
+    worktree = tmp_path.resolve()
+    script = FakeProcess(io.BytesIO(lines(
+        {"id": 1, "result": {}},
+        {"id": 2, "result": thread_result(worktree)},
+        {"id": 3, "result": {"turn": {"id": "turn-1"}}},
+        {
+            "method": "item/tool/requestUserInput",
+            "id": 88,
+            "params": {
+                "threadId": "thread-main",
+                "turnId": "turn-1",
+                "itemId": "question-1",
+                "isBlocking": True,
+                "questions": [{
+                    "id": "scope",
+                    "header": "修改范围",
+                    "question": "要修改哪些页面？",
+                    "isOther": False,
+                    "isSecret": False,
+                    "options": [
+                        {"label": "仅当前页面", "description": "只改当前页"},
+                        {"label": "全部页面", "description": "同步所有页面"},
+                    ],
+                }],
+            },
+        },
+        {
+            "method": "item/completed",
+            "params": {
+                "threadId": "thread-main",
+                "turnId": "turn-1",
+                "item": {
+                    "type": "agentMessage",
+                    "id": "answer-1",
+                    "text": "已按你的选择继续。",
+                    "questions": [{
+                        "title": "视觉风格",
+                        "options": ["简洁", "丰富"],
+                    }],
+                },
+            },
+        },
+        {
+            "method": "turn/completed",
+            "params": {
+                "threadId": "thread-main",
+                "turn": {"id": "turn-1", "status": "completed", "items": []},
+            },
+        },
+    )))
+    events = []
+    polls = 0
+
+    def next_answer(_prompt_id):
+        nonlocal polls
+        polls += 1
+        return None if polls == 1 else {"scope": ["全部页面"]}
+
+    result = codex_main_agent.run_turn(
+        worktree=str(worktree),
+        mode="readonly",
+        developer_instructions="rules",
+        user_input="请处理页面样式。",
+        tools=[],
+        timeout=5,
+        binary="fake-codex",
+        on_event=events.append,
+        next_user_input_answer=next_answer,
+        process_factory=lambda *args, **kwargs: script,
+    )
+
+    request_event = next(event for event in events if event["type"] == "user_input_request")
+    assert request_event["questions"][0]["options"][0] == {
+        "label": "仅当前页面",
+        "description": "只改当前页",
+    }
+    resolved = next(event for event in events if event["type"] == "user_input_resolved")
+    assert resolved["reason"] == "answered"
+    assert resolved["answers"] == {"scope": ["全部页面"]}
+    agent_message = next(
+        event for event in events
+        if event["type"] == "agent_message" and event.get("text")
+    )
+    assert agent_message["questions"] == [{
+        "title": "视觉风格",
+        "options": ["简洁", "丰富"],
+    }]
+    assert result["reply"] == "已按你的选择继续。"
+
+    sent = [json.loads(line) for line in script.stdin.getvalue().splitlines()]
+    response = next(item for item in sent if item.get("id") == 88)
+    assert response == {
+        "id": 88,
+        "result": {"answers": {"scope": {"answers": ["全部页面"]}}},
+    }
+
+
 @pytest.mark.parametrize("ephemeral", [True, False])
 def test_conversation_only_checks_thread_and_disables_action_features(tmp_path, ephemeral):
     from codex_rpc import ProtocolError
