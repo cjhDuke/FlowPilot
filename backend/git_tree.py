@@ -18,6 +18,7 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 
 import git_proxy
+import process_tree
 import worktree_env
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -357,6 +358,21 @@ class ReflogRestore(BaseModel):
 class GitError(RuntimeError):
     """A local Git command could not complete."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        timed_out: bool = False,
+        tree_terminated: bool = False,
+        status_code: int = 400,
+        detail: dict | None = None,
+    ):
+        super().__init__(message)
+        self.timed_out = timed_out
+        self.tree_terminated = tree_terminated
+        self.status_code = status_code
+        self.detail = detail
+
 
 def init(conn):
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(git_branch_note)")}
@@ -504,7 +520,7 @@ def _remote_names(base):
             if line.strip()]
 
 
-def _run(base, args, check=True, timeout=20, env=None):
+def _run(base, args, check=True, timeout=20, env=None, cancel_event=None):
     proxy, direct = git_proxy.proxy_settings()
     proc_env = git_proxy.subprocess_environment(proxy, direct=direct)
     if proc_env is None:
@@ -513,19 +529,25 @@ def _run(base, args, check=True, timeout=20, env=None):
         proc_env = dict(proc_env)
     if env:
         proc_env.update(env)
+    argv = [
+        "git", "--no-optional-locks", "-C", str(base), "-c", "core.fsmonitor=false",
+        "-c", "core.quotepath=false", *git_proxy.config_args(proxy, direct), *args,
+    ]
     try:
-        result = subprocess.run(
-            ["git", "--no-optional-locks", "-C", str(base), "-c", "core.fsmonitor=false",
-             "-c", "core.quotepath=false", *git_proxy.config_args(proxy, direct), *args],
-            capture_output=True,
-            stdin=subprocess.DEVNULL,
+        result = process_tree.run_managed(
+            argv,
             timeout=timeout,
             env=proc_env,
+            cancel_event=cancel_event,
         )
     except FileNotFoundError as error:
         raise GitError("未找到 Git，请先安装 Git 并加入 PATH。") from error
     except subprocess.TimeoutExpired as error:
-        raise GitError("Git 操作超时，请稍后重试。") from error
+        raise GitError(
+            "Git 操作超时，已终止完整进程树，请稍后重试。",
+            timed_out=True,
+            tree_terminated=bool(getattr(error, "tree_terminated", True)),
+        ) from error
     if check and result.returncode:
         lines = result.stderr.decode("utf-8", "replace").strip().splitlines()
         raise GitError(lines[-1] if lines else "Git 操作失败。")
@@ -547,19 +569,22 @@ def _github_web(url):
     return ""
 
 
-def _refs(base):
-    fmt = "%(refname)\t%(objectname)\t%(objecttype)\t%(*objectname)"
+def _refs_with_upstream(base):
+    fmt = "%(refname)\t%(objectname)\t%(objecttype)\t%(*objectname)\t%(upstream:short)"
     output = _text(_run(base, ["for-each-ref", f"--format={fmt}",
                                "refs/heads", "refs/remotes", "refs/tags"]))
     refs = []
+    upstreams = {}
     for line in output.splitlines():
         if not line.strip():
             continue
-        refname, sha, kind, peeled = (line.split("\t") + ["", "", "", ""])[:4]
+        refname, sha, kind, peeled, upstream = (line.split("\t") + ["", "", "", "", ""])[:5]
         if refname.endswith("/HEAD"):
             continue
         if refname.startswith("refs/heads/"):
             name, group = refname[len("refs/heads/"):], "branch"
+            if upstream:
+                upstreams[name] = upstream
         elif refname.startswith("refs/remotes/"):
             name, group = refname[len("refs/remotes/"):], "remote"
         elif refname.startswith("refs/tags/"):
@@ -569,7 +594,12 @@ def _refs(base):
         commit = peeled if kind == "tag" and peeled else sha
         refs.append({"name": name, "group": group, "sha": commit, "short": commit[:7]})
     order = {"branch": 0, "remote": 1, "tag": 2}
-    return sorted(refs, key=lambda item: (order[item["group"]], item["name"].casefold()))
+    return sorted(refs, key=lambda item: (order[item["group"]], item["name"].casefold())), upstreams
+
+
+def _refs(base):
+    refs, _ = _refs_with_upstream(base)
+    return refs
 
 
 def _head(base):
@@ -578,15 +608,27 @@ def _head(base):
     return {"sha": sha, "short": sha[:7], "branch": branch, "detached": not branch}
 
 
-def overview(repo=None):
+def _overview_with_upstreams(repo=None):
     base = _repo(repo)
     top = Path(_text(_run(base, ["rev-parse", "--show-toplevel"])).strip())
-    refs = _refs(top)
+    refs, upstreams = _refs_with_upstream(top)
     head = _head(top)
-    dirty = len([line for line in _text(_run(top, ["status", "--porcelain=v1"])).splitlines() if line])
+    worktrees = _worktrees(top)
+    top_resolved = str(top.resolve()).casefold()
+    dirty = None
+    for wt in worktrees:
+        wt_path = wt.get("path", "")
+        if wt_path and not wt.get("bare"):
+            try:
+                if str(Path(wt_path).resolve()).casefold() == top_resolved:
+                    dirty = wt.get("dirty")
+                    break
+            except OSError:
+                pass
+    if dirty is None:
+        dirty = _status(top, str(top)) or 0
     ahead = behind = 0
-    upstream = _text(_run(top, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
-                          check=False)).strip()
+    upstream = upstreams.get(head["branch"], "") if head.get("branch") else ""
     if upstream:
         counts = _text(_run(top, ["rev-list", "--left-right", "--count",
                                   f"HEAD...{upstream}"], check=False)).split()
@@ -600,14 +642,19 @@ def overview(repo=None):
         "key": _repo_key(top),
         "head": head,
         "refs": refs,
-        "worktrees": _worktrees(top),
+        "worktrees": worktrees,
         "dirty": dirty,
         "ahead": ahead,
         "behind": behind,
         "remote": _github_web(remote),
         "remotes": remotes,
         "upstream": upstream,
-    }
+    }, upstreams
+
+
+def overview(repo=None):
+    info, _ = _overview_with_upstreams(repo)
+    return info
 
 
 def _decorations(value):
@@ -816,7 +863,7 @@ def _worktrees(base):
 def _status(base, path):
     if not path or not Path(path).is_dir():
         return None
-    result = _run(Path(path), ["status", "--porcelain=v1"], check=False)
+    result = _run(Path(path), ["status", "--porcelain=v1", "-unormal"], check=False)
     return len([line for line in _text(result).splitlines() if line]) if result.returncode == 0 else None
 
 
@@ -1096,7 +1143,37 @@ _OPERATION_MARKERS = (
 )
 
 
+def _resolve_git_dir(path):
+    try:
+        git_path = Path(path) / ".git"
+        if not git_path.exists():
+            return None
+        if git_path.is_dir():
+            return git_path
+        if git_path.is_file():
+            content = git_path.read_text("utf-8", errors="ignore")
+            for line in content.splitlines():
+                line = line.strip()
+                if line.startswith("gitdir:"):
+                    target = line[7:].strip()
+                    git_dir = Path(target)
+                    if not git_dir.is_absolute():
+                        git_dir = (Path(path) / git_dir).resolve()
+                    if git_dir.is_dir():
+                        return git_dir
+    except Exception:
+        pass
+    return None
+
+
 def _operation_kind(path):
+    git_dir = _resolve_git_dir(path)
+    if git_dir is not None and git_dir.is_dir():
+        for marker, kind, label in _OPERATION_MARKERS:
+            if (git_dir / marker).exists():
+                return kind, label
+        return "", ""
+
     args = ["rev-parse"]
     for marker, _, _ in _OPERATION_MARKERS:
         args.extend(["--git-path", marker])
@@ -2293,37 +2370,59 @@ def claim_worktree(repo=None, branch="", path="", *, sync_main=False):
         return created
 
 
-def delete_worktree(repo=None, path="", force=False):
-    base = _repo(repo)
-    target, worktree = _worktree_at(base, path)
-    if not worktree:
-        raise GitError("找不到这个工作树。")
-    if worktree.get("label") == "主工作树":
-        raise GitError("不能删除主工作树。")
-    if worktree.get("locked"):
-        raise GitError("工作树已锁定，请先在 Git 中解锁后再删除。")
-    if not force:
-        try:
-            issues = worktree_env.inspect_removal(target)
-        except worktree_env.WorktreeRemovalError as exc:
-            raise GitError(str(exc)) from exc
-        if worktree_env.has_removal_blockers(issues):
-            raise GitError(worktree_env.format_removal_issues(issues))
-        try:
-            worktree_env.remove_python_caches(target)
-        except worktree_env.PythonCacheCleanupError as exc:
-            raise GitError(str(exc)) from exc
+def _is_recoverable_orphan_worktree(base: Path, target: Path) -> bool:
+    if not target.is_dir() or os.path.normcase(str(target)) == os.path.normcase(str(base)):
+        return False
+    if worktree_env.repo_linked_entries(target, base):
+        return True
+    for name in worktree_env.SHARED_DIRS:
+        link_path = target / name
+        if worktree_env._is_link(link_path):
+            try:
+                if os.path.normcase(str(link_path.resolve())) == os.path.normcase(str((base / name).resolve())):
+                    return True
+            except OSError:
+                continue
+    return False
+
+
+def _resolve_worktree_for_delete(base: Path, path: str) -> tuple[Path, dict | None]:
     try:
-        worktree_env.unlink_shared_env_for_removal(target, base)
-    except worktree_env.WorktreeRemovalError as exc:
-        raise GitError(str(exc)) from exc
-    args = ["worktree", "remove"] + (["--force"] if force else []) + [str(target)]
-    result = _run(base, args, check=False, timeout=120)
-    if result.returncode:
-        worktree_env.link_shared_env(base, target)
-        raise GitError(_failure_text(result))
-    _run(base, ["worktree", "prune"], check=False)
-    return {"path": str(target), "branch": worktree.get("branch", "")}
+        return _worktree_at(base, path)
+    except GitError as exc:
+        if "不是当前仓库的工作树" not in str(exc) or not path:
+            raise
+        target = _target_path(base, path)
+        if _is_recoverable_orphan_worktree(base, target):
+            return target, None
+        raise
+
+
+def delete_worktree(repo=None, path="", force=False):
+    import worktree_ops
+
+    base = _repo(repo)
+    target, worktree = _resolve_worktree_for_delete(base, path)
+    if not worktree and not (target.exists() or worktree_env._is_link(target)):
+        raise GitError("找不到这个工作树。")
+    try:
+        return worktree_ops.run_worktree_delete_sync(
+            entry="git_tree",
+            repo=str(base),
+            worktree_path=str(target),
+            branch=(worktree or {}).get("branch", ""),
+            force=bool(force),
+        )
+    except worktree_ops.WorktreeBusyError as exc:
+        raise GitError(str(exc), status_code=409, detail=exc.active_job) from exc
+    except worktree_ops.WorktreeOpError as exc:
+        raise GitError(
+            str(exc),
+            timed_out=exc.timed_out,
+            tree_terminated=exc.tree_terminated,
+            status_code=503 if exc.timed_out else (exc.status_code or 422),
+            detail=exc.state,
+        ) from exc
 
 
 def sync_worktree(repo=None, path="", remote="origin"):
@@ -3831,7 +3930,7 @@ def _topology_counts(base, left, right):
 
 def topology(conn, repo=None, integration="", branch="", scope="all", branches=None):
     base = _repo(repo)
-    info = overview(base)
+    info, upstreams = _overview_with_upstreams(base)
     scope = str(scope or "all").strip()
     if scope not in {"all", "unmerged"}:
         raise GitError("拓扑筛选范围不合法。")
@@ -3865,13 +3964,6 @@ def topology(conn, repo=None, integration="", branch="", scope="all", branches=N
         if ref["name"] != main and ref["name"].split("/", 1)[-1] != main
         and ref["sha"] in merged_tips
     ]
-    tracking = {}
-    for line in _text(_run(base, [
-        "for-each-ref", "--format=%(refname:short)%09%(upstream:short)", "refs/heads",
-    ])).splitlines():
-        name, _, upstream = line.partition("\t")
-        if upstream:
-            tracking[name] = upstream
     tips = {ref["name"]: ref["sha"] for ref in local + remote}
     output = _text(_run(base, [
         "log", "--first-parent", "--max-count=10",
@@ -3896,20 +3988,6 @@ def topology(conn, repo=None, integration="", branch="", scope="all", branches=N
     repo_key = info["key"]
     notes = _notes(conn, repo_key)
     bases = _worktree_bases(conn, repo_key)
-    for worktree in worktrees:
-        path = worktree.get("path", "")
-        worktree["base"] = bases.get(path, "") or main
-        branch_note = notes.get(worktree.get("branch", ""), {})
-        worktree["agent"] = branch_note.get("agent", "")
-        worktree["status"] = branch_note.get("status", "")
-        worktree["note"] = branch_note.get("note", "")
-        worktree["operation"] = ""
-        worktree["ahead"] = worktree["behind"] = 0
-        if not path or worktree.get("bare") or not worktree.get("head"):
-            continue
-        kind, _ = _operation_kind(Path(path))
-        worktree["operation"] = kind
-        worktree["behind"], worktree["ahead"] = _topology_counts(base, main_sha, worktree["head"])
 
     def build_lane(entry):
         index, item = entry
@@ -3919,7 +3997,7 @@ def topology(conn, repo=None, integration="", branch="", scope="all", branches=N
         merged = ahead == 0
         fork = tip if merged else _text(_run(base, ["merge-base", main_sha, tip], check=False)).strip()
         worktree = next((wt for wt in worktrees if wt.get("branch") == name), None)
-        upstream = tracking.get(name, "")
+        upstream = upstreams.get(name, "") if item["group"] == "branch" else ""
         up_ahead = up_behind = 0
         if upstream in tips:
             up_ahead, up_behind = _topology_counts(base, tip, tips[upstream])
@@ -3961,6 +4039,28 @@ def topology(conn, repo=None, integration="", branch="", scope="all", branches=N
             lanes = list(pool.map(build_lane, entries))
     else:
         lanes = []
+    lane_by_branch = {lane["branch"]: lane for lane in lanes}
+    for worktree in worktrees:
+        path = worktree.get("path", "")
+        worktree["base"] = bases.get(path, "") or main
+        branch_note = notes.get(worktree.get("branch", ""), {})
+        worktree["agent"] = branch_note.get("agent", "")
+        worktree["status"] = branch_note.get("status", "")
+        worktree["note"] = branch_note.get("note", "")
+        worktree["operation"] = ""
+        worktree["ahead"] = worktree["behind"] = 0
+        if not path or worktree.get("bare") or not worktree.get("head"):
+            continue
+        kind, _ = _operation_kind(Path(path))
+        worktree["operation"] = kind
+        if worktree["head"] == main_sha:
+            continue
+        matched_lane = lane_by_branch.get(worktree.get("branch", ""))
+        if matched_lane and matched_lane["sha"] == worktree["head"]:
+            worktree["behind"] = matched_lane["behind"]
+            worktree["ahead"] = matched_lane["ahead"]
+        else:
+            worktree["behind"], worktree["ahead"] = _topology_counts(base, main_sha, worktree["head"])
     lanes.sort(key=lambda lane: (lane["merged"], -lane["ahead"], lane["branch"].casefold()))
     all_lanes = lanes
     merged_local_refs = [lane["branch"] for lane in lanes if lane["merged"]]
@@ -4051,7 +4151,9 @@ def _guard(call):
         return call()
     except GitError as error:
         message = str(error)
-        status = 503 if "未找到 Git" in message or "超时" in message else 422
+        if getattr(error, "status_code", 400) == 409:
+            raise HTTPException(409, message) from error
+        status = 503 if (getattr(error, "timed_out", False) or "未找到 Git" in message or "超时" in message) else 422
         raise HTTPException(status, message) from error
 
 
@@ -4152,9 +4254,105 @@ def register(app, connect):
 
     @router.post("/worktrees/delete")
     def api_delete_worktree(body: WorktreeDeleteRequest):
-        return mutation(body.repo, "worktree-delete", body.path,
-                        lambda: delete_worktree(repo=body.repo, path=body.path,
-                                                force=body.force))
+        def run():
+            base = _repo(body.repo)
+            key = _repo_key(base)
+            head = _head(base)
+            before = head["sha"]
+            branch = head["branch"]
+            snapshot = _ref_snapshot(base)
+            try:
+                result = delete_worktree(
+                    repo=body.repo, path=body.path, force=body.force,
+                )
+            except Exception as error:
+                with connect() as conn:
+                    _record(conn, key, "worktree-delete", "failed", branch, body.path, before, "",
+                            snapshot, str(error))
+                raise
+            after = _head(base)["sha"]
+            message = str(result.get("message") or "") if isinstance(result, dict) else ""
+            with connect() as conn:
+                _record(conn, key, "worktree-delete", "success", branch, body.path, before, after,
+                        snapshot, message)
+            return result
+        return _guard(run)
+
+    @router.post("/worktrees/delete/start", status_code=202)
+    def api_start_delete_worktree(body: WorktreeDeleteRequest):
+        import worktree_ops
+
+        def run():
+            base = _repo(body.repo)
+            target, worktree = _resolve_worktree_for_delete(base, body.path)
+            if not worktree and not (target.exists() or worktree_env._is_link(target)):
+                raise GitError("找不到这个工作树。")
+            key = _repo_key(base)
+            head = _head(base)
+            before = head["sha"]
+            head_branch = head["branch"]
+            snapshot = _ref_snapshot(base)
+
+            def _record_completion(job):
+                snap = job.to_dict()
+                outcome = "success" if snap["status"] == "succeeded" else snap["status"]
+                after = _head(base)["sha"] if outcome == "success" else ""
+                msg = snap.get("error") or ""
+                with connect() as conn:
+                    _record(
+                        conn, key, "worktree-delete", outcome, head_branch, str(target),
+                        before, after, snapshot, msg,
+                    )
+
+            try:
+                return worktree_ops.start_worktree_delete_job(
+                    entry="git_tree",
+                    repo=str(base),
+                    worktree_path=str(target),
+                    branch=(worktree or {}).get("branch", ""),
+                    force=bool(body.force),
+                    on_complete=_record_completion,
+                )
+            except worktree_ops.WorktreeBusyError as exc:
+                raise HTTPException(409, str(exc)) from exc
+            except worktree_ops.WorktreeOpError as exc:
+                raise GitError(str(exc), status_code=exc.status_code) from exc
+
+        return _guard(run)
+
+    @router.get("/worktrees/delete/jobs")
+    def api_list_delete_worktree_jobs(
+        repo: str = Query("", max_length=4096),
+        path: str = Query("", max_length=4096),
+        active_only: bool = False,
+    ):
+        import worktree_ops
+
+        return {
+            "items": worktree_ops.list_worktree_jobs(
+                repo=repo, worktree_path=path, active_only=active_only,
+            )
+        }
+
+    @router.get("/worktrees/delete/jobs/{job_id}")
+    def api_get_delete_worktree_job(job_id: str):
+        import worktree_ops
+
+        job = worktree_ops.get_worktree_job(job_id)
+        if not job:
+            raise HTTPException(404, "未找到对应的工作树删除任务。")
+        return job
+
+    @router.post("/worktrees/delete/jobs/{job_id}/cancel")
+    def api_cancel_delete_worktree_job(job_id: str):
+        import worktree_ops
+
+        try:
+            return worktree_ops.cancel_worktree_job(job_id)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except worktree_ops.WorktreeCancelRejectedError as exc:
+            raise HTTPException(409, str(exc)) from exc
 
     @router.post("/worktrees/sync")
     def api_sync_worktree(body: WorktreeSyncRequest):

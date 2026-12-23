@@ -37,7 +37,7 @@ export function TeamDrawer({ open, onClose, cliAgents = [], token, call, Choice,
     />
   ))
 
-  const mainThreeIds = ['codex', 'claude', 'gemini']
+  const mainThreeIds = ['codex', 'claude', 'agy']
   const mainAgents = mainThreeIds
     .map(id => cliAgents.find(a => a.id === id))
     .filter(Boolean)

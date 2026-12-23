@@ -440,7 +440,7 @@ export function createMainAgents(React, glass, Choice) {
 
   const CliModelField = createCliModelField(React)
 
-  function SessionSetup({agent, executors, disabled, saving, onChoose, onRules, onBack}) {
+  function SessionSetup({agent, executors, disabled, saving, onChoose, onRules, onBack, onRefreshModels, refreshingCliId = ''}) {
     const options = [...executors.api, ...executors.cli]
     const current = options.find(item => item.kind === agent.executor_kind && item.id === agent.executor_id)
     const [picked, setPicked] = useState(null)
@@ -449,6 +449,13 @@ export function createMainAgents(React, glass, Choice) {
       : current || options.find(item => item.available)
     const [draft, setDraft] = useState(null)
     const isCli = selected?.kind === 'cli'
+    const selectedBaseId = selected ? (selected.base_executor_id || selected.id) : ''
+    const isRefreshingModels = Boolean(isCli && selectedBaseId && refreshingCliId === selectedBaseId)
+    useEffect(() => {
+      if (isCli && selected?.available && onRefreshModels) {
+        onRefreshModels(selected, false)
+      }
+    }, [isCli, selected?.id, selected?.available, onRefreshModels])
     const isCurrent = current && selected === current
     const model = draft?.model ?? (isCurrent ? agent.model : selected?.selected_model) ?? ''
     const effort = draft?.effort ?? (isCurrent ? agent.reasoning_effort : selected?.reasoning_effort) ?? ''
@@ -483,8 +490,14 @@ export function createMainAgents(React, glass, Choice) {
             selected ? h('div', {className:'ma-setup-fields'},
               h('h4', null, selected.name),
               isCli
-                ? h(CliModelField, {models:selected.models, value:model, onChange:value=>{setPicked(selected);setDraft({model:value,effort})},
-                    placeholder:`留空跟随 CLI 当前模型（${selected.effective_model || '读取 CLI 配置'}）`})
+                ? h(CliModelField, {
+                    models:selected.models, value:model,
+                    onChange:value=>{setPicked(selected);setDraft({model:value,effort})},
+                    onOpen:()=>onRefreshModels?.(selected, false),
+                    onRefresh:()=>onRefreshModels?.(selected, true),
+                    refreshing:isRefreshingModels,
+                    placeholder:`留空跟随 CLI 当前模型（${selected.effective_model || '读取 CLI 配置'}）`,
+                  })
                 : h('label', null, '模型', h(Choice, {
                     'aria-label':'选择 API 模型', items:(selected.models || []).map(value=>({value,label:value})),
                     value:apiModel, onValueChange:value=>{setPicked(selected);setDraft({model:value,effort:''})}})),
@@ -972,6 +985,9 @@ export function createMainAgents(React, glass, Choice) {
     const follow = useRef(true)
     const [cleanup, setCleanup] = useState(null)
     const [cleaning, setCleaning] = useState(false)
+    const [cleanupJob, setCleanupJob] = useState(null)
+    const [cancellingCleanup, setCancellingCleanup] = useState(false)
+    const seenCleanupJobs = useRef(new Set())
     const [rebindOpen, setRebindOpen] = useState(false)
     const [rebindLoading, setRebindLoading] = useState(false)
     const [rebindData, setRebindData] = useState(null)
@@ -1058,12 +1074,51 @@ export function createMainAgents(React, glass, Choice) {
     const showArchivedRef = useRef(false)
     showArchivedRef.current = showArchived
 
+    const [refreshingCliId, setRefreshingCliId] = useState('')
+    const cliRefreshedAt = useRef({})
+    const cliRefreshInFlight = useRef(new Set())
+
     const loadExecutors = useCallback(async () => {
       const data = await request('/main-agents/executors')
       setExecutors({
         api: Array.isArray(data?.api) ? data.api : [],
         cli: Array.isArray(data?.cli) ? data.cli : [],
       })
+    }, [])
+
+    const refreshExecutorModels = useCallback(async (item, force = false) => {
+      if (!item || item.kind !== 'cli' || !item.available) return
+      const baseId = item.base_executor_id || item.id
+      if (!baseId || cliRefreshInFlight.current.has(baseId)) return
+      const lastTs = cliRefreshedAt.current[baseId] || 0
+      const hasModels = Array.isArray(item.models) && item.models.length > 1
+      if (!force && hasModels && (Date.now() - lastTs) < 300000) return
+      cliRefreshInFlight.current.add(baseId)
+      setRefreshingCliId(baseId)
+      try {
+        const res = await request(`/main-agent-rules/cli/${encodeURIComponent(item.id)}/refresh-models`, {
+          method: 'POST',
+        })
+        cliRefreshedAt.current[baseId] = Date.now()
+        const freshModels = Array.isArray(res?.models) ? res.models : null
+        if (freshModels) {
+          setExecutors(prev => ({
+            ...prev,
+            cli: (prev.cli || []).map(entry => {
+              const entryBase = entry.base_executor_id || entry.id
+              if (entryBase !== baseId) return entry
+              return {
+                ...entry,
+                models: freshModels,
+                effective_model: (entry.id === item.id && res?.effective_model) ? res.effective_model : entry.effective_model,
+              }
+            }),
+          }))
+        }
+      } catch {} finally {
+        cliRefreshInFlight.current.delete(baseId)
+        setRefreshingCliId(cur => (cur === baseId ? '' : cur))
+      }
     }, [])
 
     const loadConcurrency = useCallback(async () => {
@@ -1153,7 +1208,7 @@ export function createMainAgents(React, glass, Choice) {
         const data = await request('/main-agents/' + encodeURIComponent(agentId))
         if (mainAgentCache.acceptDetail(token, data) && selectedRef.current === agentId) setDetail(data)
       } catch (problem) {
-        if (selectedRef.current === agentId && mainAgentCache.isDetailRequestCurrent(token)) setError(problem.message || String(problem))
+        if (!silent && selectedRef.current === agentId && mainAgentCache.isDetailRequestCurrent(token)) setError(problem.message || String(problem))
       } finally {
         if (detailsInFlight.current.get(agentId) === token) {
           detailsInFlight.current.delete(agentId)
@@ -1193,6 +1248,30 @@ export function createMainAgents(React, glass, Choice) {
       if (selectedId) onSessionChange?.(selectedId)
     }, [selectedId, onSessionChange])
 
+    const refreshCleanupJob = useCallback(async (agentId) => {
+      if (!agentId) return
+      try {
+        const data = await request(`/main-agents/${encodeURIComponent(agentId)}/workspace/cleanup`)
+        if (selectedRef.current !== agentId) return
+        const job = data?.active || data?.latest || null
+        setCleanupJob(job)
+        setCleaning(Boolean(job && job.status === 'running'))
+        if (job && job.status !== 'running' && !seenCleanupJobs.current.has(job.job_id)) {
+          seenCleanupJobs.current.add(job.job_id)
+          if (job.status === 'succeeded') {
+            setCleanup(null)
+            setNotice('工作树已清理，分支、提交和会话记录已保留。')
+            loadDetail(agentId, true)
+            loadAgents('', true)
+          } else if (job.status === 'cancelled') {
+            setNotice('已取消清理工作树，未删除目录。')
+          } else if (job.status === 'failed') {
+            setError(job.error || '工作树清理失败')
+          }
+        }
+      } catch {}
+    }, [loadDetail, loadAgents])
+
     useEffect(() => {
       setSideChatId('')
       if (!selectedId) return
@@ -1204,6 +1283,8 @@ export function createMainAgents(React, glass, Choice) {
       setDragActive(false)
       setPreviewImage(null)
       setCleanup(null)
+      setCleanupJob(null)
+      setCleaning(false)
       setRebindOpen(false)
       setRebindPath('')
       setRebindData(null)
@@ -1212,12 +1293,33 @@ export function createMainAgents(React, glass, Choice) {
       changeView('conversation')
       loadDetail(selectedId)
       loadDraftAttachments(selectedId)
+      refreshCleanupJob(selectedId)
+    }, [selectedId, loadDetail, loadDraftAttachments, refreshCleanupJob])
+
+    const selectedIsActive = Boolean(
+      detail && ['queued', 'running'].includes(detail.status)
+    )
+    useEffect(() => {
+      if (!selectedId) return
+      const intervalMs = selectedIsActive ? 1500 : 6000
       const timer = setInterval(() => {
-        if (document.hidden || detailsInFlight.current.has(selectedId)) return
+        if (detailsInFlight.current.has(selectedId) || (typeof document !== 'undefined' && document.hidden)) return
         loadDetail(selectedId, true)
-      }, 1200)
+      }, intervalMs)
       return () => clearInterval(timer)
-    }, [selectedId, loadDetail, loadDraftAttachments])
+    }, [selectedId, selectedIsActive, loadDetail])
+
+    useEffect(() => {
+      if (!selectedId || !cleaning) return
+      const timer = setInterval(() => refreshCleanupJob(selectedId), 700)
+      return () => clearInterval(timer)
+    }, [selectedId, cleaning, refreshCleanupJob])
+
+    useEffect(() => {
+      if (requestedView === 'setup') {
+        loadExecutors().catch(() => {})
+      }
+    }, [requestedView, loadExecutors])
 
     useEffect(() => {
       if (!selectedId) return
@@ -1229,23 +1331,20 @@ export function createMainAgents(React, glass, Choice) {
       }
     }, [selectedId, previewRevision])
 
-    useEffect(() => {
-      const timer = setInterval(() => {
-        if (!document.hidden && !listInFlight.current) loadAgents('', true)
-      }, 3500)
-      const executorsTimer = setInterval(() => {
-        if (!document.hidden) loadExecutors().catch(() => {})
-      }, 30000)
-      return () => {
-        clearInterval(timer)
-        clearInterval(executorsTimer)
-      }
-    }, [loadAgents, loadExecutors])
 
     const activeAgents = useMemo(
       () => agents.filter(agent => ['queued', 'running'].includes(agent.status)).length,
       [agents],
     )
+
+    useEffect(() => {
+      const intervalMs = activeAgents > 0 ? 4000 : 12000
+      const timer = setInterval(() => {
+        if (listInFlight.current || (typeof document !== 'undefined' && document.hidden)) return
+        loadAgents('', true)
+      }, intervalMs)
+      return () => clearInterval(timer)
+    }, [activeAgents, loadAgents])
 
     async function syncRequirements() {
       setSyncing(true)
@@ -1300,18 +1399,41 @@ export function createMainAgents(React, glass, Choice) {
     }
 
     async function releaseWorkspace() {
+      if (!cleanup || cleaning) return
       setCleaning(true)
       setError('')
       try {
-        await request('/main-agents/' + cleanup.id + '/workspace', {
-          method: 'DELETE', body: JSON.stringify({worktree_path: cleanup.worktree_path, branch: cleanup.branch}),
+        const started = await request('/main-agents/' + encodeURIComponent(cleanup.id) + '/workspace/cleanup', {
+          method: 'POST',
+          body: JSON.stringify({worktree_path: cleanup.worktree_path, branch: cleanup.branch}),
         })
-        setCleanup(null)
-        await loadDetail(cleanup.id, true)
+        setCleanupJob(started)
+        setCleaning(started?.status === 'running')
       } catch (problem) {
-        setError(problem.message)
-      } finally {
+        setError(problem.message || String(problem))
         setCleaning(false)
+      }
+    }
+
+    async function cancelCleanup() {
+      if (!cleanupJob?.job_id || !selectedId || cancellingCleanup) return
+      setCancellingCleanup(true)
+      setError('')
+      try {
+        const updated = await request(
+          `/main-agents/${encodeURIComponent(selectedId)}/workspace/cleanup/${encodeURIComponent(cleanupJob.job_id)}/cancel`,
+          {method: 'POST', body: JSON.stringify({})},
+        )
+        setCleanupJob(updated)
+        setCleaning(updated?.status === 'running')
+        if (updated?.status === 'cancelled') {
+          seenCleanupJobs.current.add(updated.job_id)
+          setNotice('已取消清理工作树，未删除目录。')
+        }
+      } catch (problem) {
+        setError(problem.message || String(problem))
+      } finally {
+        setCancellingCleanup(false)
       }
     }
 
@@ -1346,14 +1468,18 @@ export function createMainAgents(React, glass, Choice) {
       setSelectionBusy(key)
       setError('')
       try {
-        await request(`/main-agents/${selectedId}/executor`, {
+        const updated = await request(`/main-agents/${selectedId}/executor`, {
           method: 'PUT',
           body: JSON.stringify({kind: item.kind, executor_id: item.id, model: model ?? '', reasoning_effort: reasoningEffort ?? '', override_defaults: Boolean(overrideDefaults)}),
         })
         if (selectedRef.current !== selectedId) return
         setNotice('')
-        await Promise.all([loadDetail(selectedId), loadAgents('', true)])
-        if (selectedRef.current === selectedId) changeView('conversation')
+        if (updated && typeof updated === 'object') {
+          setDetail(prev => (prev && prev.id === selectedId ? {...prev, ...updated} : prev))
+          setAgents(prev => prev.map(agent => (agent.id === selectedId ? {...agent, ...updated} : agent)))
+        }
+        changeView('conversation')
+        loadDetail(selectedId, true).catch(() => {})
       } catch (problem) {
         setError(problem.message || String(problem))
       } finally {
@@ -1897,14 +2023,27 @@ export function createMainAgents(React, glass, Choice) {
               selected.can_cleanup && h('section', {className: 'ma-panel ma-release'},
                 h('div', null, h('strong', null, '需求已完成'),
                   h('p', null, '清理本地工作树，保留 Git 分支、提交和会话记录。')),
-                cleanup?.id === selected.id
+                cleaning && cleanupJob?.status === 'running'
                   ? h('div', null,
-                      h('p', null, '将移除 ', cleanup.branch, ' 对应的整个工作目录，无法撤销。'),
-                      h('code', {style: {overflowWrap: 'anywhere'}}, cleanup.worktree_path),
+                      h('p', {role: 'status'},
+                        cleanupJob.cancelable
+                          ? `正在${cleanupJob.phase_label || '检查工作树'}… 尚未开始物理删除，可点击“取消”终止清理任务。`
+                          : `正在${cleanupJob.phase_label || '删除工作树'}… 已进入物理删除阶段，暂不可中断，可先查看其他内容。`),
                       h('div', {className: 'ma-head-actions'},
-                        h(Button, {size: 'sm', disabled: cleaning, onClick: () => setCleanup(null)}, '取消'),
-                        h(Button, {size: 'sm', disabled: busy || cleaning, onClick: releaseWorkspace}, cleaning ? '清理中…' : '确认移除工作树')))
-                  : h(Button, {size: 'sm', variant: 'outline', disabled: busy, onClick: () => setCleanup(selected)}, '清理工作树')),
+                        cleanupJob.cancelable && h(Button, {
+                          size: 'sm',
+                          disabled: cancellingCleanup,
+                          onClick: cancelCleanup,
+                        }, cancellingCleanup ? '取消中…' : '取消清理'),
+                        h(Button, {size: 'sm', disabled: true}, `${cleanupJob.phase_label || '清理中'}…`)))
+                  : cleanup?.id === selected.id
+                    ? h('div', null,
+                        h('p', null, '将移除 ', cleanup.branch, ' 对应的整个工作目录，无法撤销。'),
+                        h('code', {style: {overflowWrap: 'anywhere'}}, cleanup.worktree_path),
+                        h('div', {className: 'ma-head-actions'},
+                          h(Button, {size: 'sm', disabled: cleaning, onClick: () => setCleanup(null)}, '取消'),
+                          h(Button, {size: 'sm', disabled: busy || cleaning, onClick: releaseWorkspace}, '确认移除工作树')))
+                    : h(Button, {size: 'sm', variant: 'outline', disabled: busy || cleaning, onClick: () => setCleanup(selected)}, '清理工作树')),
               selected.workspace_released && h('div', {className: 'ma-notice success'}, '工作树已清理，分支与会话记录已保留。'),
               !selected.workspace_released && selected.workspace_exists === false && h('div', {className: 'ma-workspace-missing', role: 'alert'},
                 h('div', null,
@@ -2011,6 +2150,8 @@ export function createMainAgents(React, glass, Choice) {
                 key:selected.id, agent:selected,executors,disabled:busy || archived,saving:selectionBusy,
                 onChoose:chooseExecutor,onBack:()=>changeView('conversation'),
                 onRules:onOpenAgentRules && (()=>onOpenAgentRules(selected.id)),
+                onRefreshModels:refreshExecutorModels,
+                refreshingCliId,
               }),
               view === 'conversation' && h('section', {className: 'ma-panel ma-chat-panel'},
                 h('div', {className: 'ma-panel-head'},

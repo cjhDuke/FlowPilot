@@ -268,6 +268,17 @@ test('collaboration views retain their last repository and cached content', () =
   assert.match(kanban, /rememberKanbanCards/)
 })
 
+test('git-tree createGitTree hooks and topology refreshDeleteJobsRef', () => {
+  const tree = readFileSync(new URL('./dist/git-tree.js', import.meta.url), 'utf8')
+  const match = tree.match(/const\s+\{([^}]+)\}\s*=\s*React/)
+  assert.ok(match, 'React destructuring found')
+  const destructured = match[1]
+  for (const hook of ['useCallback', 'useEffect', 'useMemo', 'useRef', 'useState']) {
+    assert.match(destructured, new RegExp(`\\b${hook}\\b`))
+  }
+  assert.match(tree, /refreshDeleteJobsRef\.current\s*\(\s*\)/)
+})
+
 test('topology preloading shares requests and separates repositories and focus', async () => {
   const calls = []
   const request = async url => {

@@ -415,7 +415,7 @@ function statusLabel(status) {
 }
 
 export function createGitTree(React, glass, request, Choice) {
-  const {createElement: h, useEffect, useMemo, useRef, useState} = React
+  const {createElement: h, useCallback, useEffect, useMemo, useRef, useState} = React
   const {Button, Input, Modal, SearchField, SegmentedControl} = glass
   const GitHubPR = createGitHubPR(React, glass, request, Choice)
   const glyph = path => h('svg', {viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
@@ -1399,6 +1399,9 @@ export function createGitTree(React, glass, request, Choice) {
     const [syncRemoteNotice, setSyncRemoteNotice] = useState('')
     const [worktreeOpen, setWorktreeOpen] = useState(false)
     const [worktreeAction, setWorktreeAction] = useState(null)
+    const [deleteJobs, setDeleteJobs] = useState([])
+    const [cancellingJobId, setCancellingJobId] = useState('')
+    const seenFinishedJobs = useRef(new Set())
     const [switchOpen, setSwitchOpen] = useState(false)
     const [switchTree, setSwitchTree] = useState(null)
     const [switchBranch, setSwitchBranch] = useState('')
@@ -2860,22 +2863,101 @@ export function createGitTree(React, glass, request, Choice) {
       }
     }
 
+    const runningDeleteJobs = useMemo(
+      () => deleteJobs.filter(job => job.status === 'running'),
+      [deleteJobs],
+    )
+    const findDeleteJobForPath = useCallback(targetPath => {
+      const needle = String(targetPath || '').toLowerCase()
+      if (!needle) return null
+      return deleteJobs.find(job => String(job.path || '').toLowerCase() === needle && job.status === 'running')
+        || deleteJobs.find(job => String(job.path || '').toLowerCase() === needle)
+        || null
+    }, [deleteJobs])
+
+    const refreshDeleteJobs = useCallback(async () => {
+      try {
+        const query = repo ? `?repo=${encodeURIComponent(repo)}` : ''
+        const res = await request(`/git/worktrees/delete/jobs${query}`)
+        const items = Array.isArray(res?.items) ? res.items : []
+        setDeleteJobs(items)
+        for (const job of items) {
+          if (job.status === 'running' || seenFinishedJobs.current.has(job.job_id)) continue
+          seenFinishedJobs.current.add(job.job_id)
+          if (job.status === 'succeeded') {
+            const branch = job.branch || ''
+            if (branch && focusMode !== 'all') {
+              onFocus(focusKeepingBranch({mode: focusMode, branches: focus}, branch))
+            }
+            onNotify(`已删除工作树 ${job.path}`
+              + (branch ? `；分支 ${branch} 仍保留，已继续显示在 Git 树中` : ''))
+            setWorktreeAction(current => (
+              current?.kind === 'delete'
+                && String(current.worktree?.path || '').toLowerCase() === String(job.path || '').toLowerCase()
+                ? null : current
+            ))
+            onChanged()
+          } else if (job.status === 'cancelled') {
+            onNotify(`已取消删除工作树 ${job.path}，未删除目录`)
+            setActionError('')
+          } else if (job.status === 'failed') {
+            const msg = job.error || '工作树删除失败'
+            setActionError(msg)
+            onNotify(`删除工作树失败：${msg}`)
+          }
+        }
+      } catch {}
+    }, [repo, focusMode, focus, onFocus, onNotify, onChanged])
+
+    const refreshDeleteJobsRef = useRef(refreshDeleteJobs)
+    refreshDeleteJobsRef.current = refreshDeleteJobs
+
+    useEffect(() => {
+      refreshDeleteJobsRef.current()
+    }, [repo])
+
+    useEffect(() => {
+      if (!worktreeOpen && !runningDeleteJobs.length) return
+      refreshDeleteJobs()
+      if (!runningDeleteJobs.length) return
+      const timer = setInterval(refreshDeleteJobs, 700)
+      return () => clearInterval(timer)
+    }, [worktreeOpen, runningDeleteJobs.length, refreshDeleteJobs])
+
+    async function cancelDeleteJob(job) {
+      if (!job?.job_id || cancellingJobId === job.job_id) return
+      setCancellingJobId(job.job_id)
+      setActionError('')
+      try {
+        await request(`/git/worktrees/delete/jobs/${encodeURIComponent(job.job_id)}/cancel`, 'POST', {})
+        await refreshDeleteJobs()
+      } catch (problem) {
+        setActionError(problemText(problem))
+      } finally {
+        setCancellingJobId('')
+      }
+    }
+
     async function submitWorktree(event) {
       event.preventDefault()
+      if (worktreeAction?.kind === 'delete') {
+        const existing = findDeleteJobForPath(worktreeAction.worktree.path)
+        if (existing && existing.status === 'running') return
+        setActionError('')
+        try {
+          const started = await request('/git/worktrees/delete/start', 'POST', {
+            repo, path: worktreeAction.worktree.path, force: worktreeForm.force,
+          })
+          setDeleteJobs(prev => [started, ...prev.filter(item => item.job_id !== started.job_id)])
+        } catch (problem) {
+          setActionError(problemText(problem))
+        }
+        return
+      }
       setActionBusy(true)
       setActionError('')
       try {
-        if (worktreeAction?.kind === 'delete') {
-          const result = await request('/git/worktrees/delete', 'POST', {
-            repo, path: worktreeAction.worktree.path, force: worktreeForm.force,
-          })
-          const branch = result.branch || worktreeAction.worktree.branch || ''
-          if (branch && focusMode !== 'all') {
-            onFocus(focusKeepingBranch({mode: focusMode, branches: focus}, branch))
-          }
-          onNotify(`已删除工作树 ${result.path}`
-            + (branch ? `；分支 ${branch} 仍保留，已继续显示在 Git 树中` : ''))
-        } else if (worktreeAction?.kind === 'sync') {
+        if (worktreeAction?.kind === 'sync') {
           const result = await request('/git/worktrees/sync', 'POST', {
             repo, path: worktreeAction.worktree.path, remote: worktreeForm.remote,
           })
@@ -3045,6 +3127,25 @@ export function createGitTree(React, glass, request, Choice) {
           className: 'gt-view-trigger' + (viewAdjusted ? ' gt-filter-on' : ''),
           icon: icons.sliders, 'aria-expanded': viewOpen,
           title: '统一设置关注分支、提交范围和拓扑精简'})),
+      !worktreeOpen && runningDeleteJobs.length > 0 && h('div', {
+        className: 'gt-worktree-bg-banner',
+        role: 'status',
+        style: {
+          display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap',
+          padding: '8px 14px', margin: '0 14px 8px', borderRadius: '10px',
+          background: 'rgba(59, 130, 246, 0.08)', border: '1px solid rgba(59, 130, 246, 0.25)',
+          fontSize: '13px',
+        },
+      },
+      runningDeleteJobs.map(job => h(React.Fragment, {key: job.job_id},
+        h('span', null, `后台正在删除工作树 ${job.branch || job.path}：${job.phase_label || '处理中'}…`),
+        btn('查看状态', () => {
+          const wt = worktrees.find(item => String(item.path || '').toLowerCase() === String(job.path || '').toLowerCase())
+          if (wt) setWorktreeAction({kind: 'delete', worktree: wt})
+          setWorktreeOpen(true)
+        }, {size: 'sm'}),
+        job.cancelable && btn(cancellingJobId === job.job_id ? '取消中…' : '取消删除',
+          () => cancelDeleteJob(job), {size: 'sm', disabled: cancellingJobId === job.job_id})))),
       h(Graph, {repo, data, page, setPage, onSelect: onSelectCommit, onEdit: openEditor,
         onManage: openManager, onContext: setMenu,
         filtered: focus.length > 0 || scope === 'unmerged',
@@ -3790,8 +3891,8 @@ export function createGitTree(React, glass, request, Choice) {
         actionError && h('p', {className: 'git-error', role: 'alert'}, actionError))),
       h(Modal, {className: 'fp-dialog git-worktree-dialog', open: worktreeOpen,
         title: '工作树管理', closeButton: true,
-        onOpenChange: open => { if (!open && !actionBusy) setWorktreeOpen(false) },
-        footer: btn('关闭', () => setWorktreeOpen(false), {disabled: actionBusy})},
+        onOpenChange: open => { if (!open) setWorktreeOpen(false) },
+        footer: btn('关闭', () => setWorktreeOpen(false))},
       h('p', {className: 'gt-current-worktree-note'},
         '“主工作树”是 Git 固定的原始检出目录；“当前工作树”是 FlowPilot 正在打开和操作的工作树，可在下面切换。'),
       h('div', {className: 'gt-worktree-list'},
@@ -3842,9 +3943,13 @@ export function createGitTree(React, glass, request, Choice) {
                     title: 'Fetch 并快进到分支的远端上游'}),
                   item.label !== '主工作树' && btn(item.locked ? '解锁' : '锁定',
                     () => toggleWorktreeLock(item), {size: 'sm', disabled: actionBusy}),
-                  item.label !== '主工作树' && btn('删除工作树',
-                    () => openWorktreeAction('delete', item),
-                    {size: 'sm', className: 'gt-danger'})))))
+                  item.label !== '主工作树' && (() => {
+                    const rowJob = findDeleteJobForPath(item.path)
+                    const rowDeleting = rowJob && rowJob.status === 'running'
+                    return btn(rowDeleting ? `删除中（${rowJob.phase_label}）` : '删除工作树',
+                      () => openWorktreeAction('delete', item),
+                      {size: 'sm', className: 'gt-danger'})
+                  })()))))
         })),
       h('div', {className: 'gt-worktree-actions gt-worktree-tools'},
         btn('多工作树集成…', () => { setWorktreeOpen(false); openIntegrate() }, {size: 'sm',
@@ -3881,22 +3986,49 @@ export function createGitTree(React, glass, request, Choice) {
             h('p', {className: 'git-op-warning'},
               '工作树有独立提交且与目标分支分叉时，必须明确选择 Rebase 或 Merge；'
               + '不会用 Reset 覆盖提交或未提交文件。')),
-          worktreeAction.kind === 'delete' && h('label', {className: 'git-force'},
-            h('input', {type: 'checkbox', checked: worktreeForm.force,
-              disabled: actionBusy,
-              onChange: event => setWorktreeForm({...worktreeForm, force: event.target.checked})}),
-            '强制删除有未提交改动的工作树'),
+          worktreeAction.kind === 'delete' && (() => {
+            const activeJob = findDeleteJobForPath(worktreeAction.worktree.path)
+            const deleting = Boolean(activeJob && activeJob.status === 'running')
+            return h(React.Fragment, null,
+              h('label', {className: 'git-force'},
+                h('input', {type: 'checkbox', checked: worktreeForm.force,
+                  disabled: actionBusy || deleting,
+                  onChange: event => setWorktreeForm({...worktreeForm, force: event.target.checked})}),
+                '强制删除有未提交改动的工作树'),
+              deleting && h('p', {className: 'git-op-warning', role: 'status'},
+                activeJob.cancelable
+                  ? `正在${activeJob.phase_label}… 尚未开始物理删除，可点击“取消”终止任务，或直接关闭弹窗在后台运行。`
+                  : `正在${activeJob.phase_label}… 已进入物理删除阶段，暂不可中断；您可以先关闭弹窗查看其他内容。`))
+          })(),
           actionError && h('p', {className: 'git-error', role: 'alert'}, actionError),
-          h('div', {className: 'gt-menu-actions'},
-            btn('取消', () => setWorktreeAction(null), {size: 'sm'}),
-            h(Button, {type: 'submit', size: 'sm', loading: actionBusy,
-              variant: worktreeAction.kind === 'delete' ? 'glass' : 'filled',
-              destructive: worktreeAction.kind === 'delete',
-              disabled: actionBusy
-                || (worktreeAction.kind === 'sync' && !remotes.length)
-                || (worktreeAction.kind === 'sync-target' && !worktreeForm.source)},
-              worktreeAction.kind === 'sync' ? '确认同步'
-                : worktreeAction.kind === 'sync-target' ? '开始同步' : '删除工作树')))
+          (() => {
+            const activeJob = worktreeAction.kind === 'delete'
+              ? findDeleteJobForPath(worktreeAction.worktree.path) : null
+            const deleting = Boolean(activeJob && activeJob.status === 'running')
+            const cancelDisabled = deleting && (!activeJob.cancelable || cancellingJobId === activeJob.job_id)
+            return h('div', {className: 'gt-menu-actions'},
+              btn(
+                deleting ? (cancellingJobId === activeJob.job_id ? '取消中…' : '取消') : '取消',
+                () => {
+                  if (deleting) {
+                    if (activeJob.cancelable) cancelDeleteJob(activeJob)
+                  } else {
+                    setWorktreeAction(null)
+                    setActionError('')
+                  }
+                },
+                {size: 'sm', disabled: cancelDisabled},
+              ),
+              h(Button, {type: 'submit', size: 'sm', loading: actionBusy || deleting,
+                variant: worktreeAction.kind === 'delete' ? 'glass' : 'filled',
+                destructive: worktreeAction.kind === 'delete',
+                disabled: actionBusy || deleting
+                  || (worktreeAction.kind === 'sync' && !remotes.length)
+                  || (worktreeAction.kind === 'sync-target' && !worktreeForm.source)},
+                worktreeAction.kind === 'sync' ? '确认同步'
+                  : worktreeAction.kind === 'sync-target' ? '开始同步'
+                    : deleting ? `${activeJob.phase_label}…` : '删除工作树'))
+          })())
         : h('form', {className: 'git-operation-form gt-worktree-create', onSubmit: submitWorktree},
           h('h3', null, '新建工作树'),
           h(SegmentedControl, {className: 'gt-worktree-modes', items: [
@@ -4134,9 +4266,12 @@ export function createGitTree(React, glass, request, Choice) {
         if (next !== focusState
             && (next.mode !== focusMode
               || next.branches.join('\u0001') !== focus.join('\u0001'))) {
+          const nextSet = new Set(next.branches || [])
+          const allShown = next.mode === 'all'
+            || (focus.length === 0 && (graph.lanes || []).every(lane => nextSet.has(lane.branch)))
           rememberTopologyCache(
             topologyCacheKey(path, integration, next.branches || [], scope),
-            graph, 0,
+            graph, allShown ? Date.now() : 0,
           )
           setFocusState(next)
           writeFocus(path || '__current__', next)
