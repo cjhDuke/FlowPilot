@@ -11,8 +11,38 @@ import codex_rpc
 import repositories
 
 
+def _windows_service_image_path(service_name):
+    try:
+        import winreg
+        key_path = rf"SYSTEM\CurrentControlSet\Services\{service_name}"
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path) as key:
+            image_path, _ = winreg.QueryValueEx(key, "ImagePath")
+    except (ImportError, OSError):
+        return None
+    image_path = str(image_path).strip()
+    if image_path.startswith('"'):
+        end = image_path.find('"', 1)
+        return image_path[1:end] if end != -1 else image_path[1:]
+    return image_path.split()[0] if image_path else None
+
+
+def _desktop_runtime_executable():
+    service = _windows_service_image_path("CodexSandboxService.OpenAI.Codex")
+    if not service:
+        return None
+    try:
+        runtime = Path(service).with_name("codex.exe")
+        return str(runtime) if runtime.is_file() else None
+    except OSError:
+        return None
+
+
 def executable():
     if os.name == "nt":
+        # 桌面端更新后，旧 PATH 中的独立 CLI 可能无法连接新版沙箱服务。
+        desktop = _desktop_runtime_executable()
+        if desktop:
+            return desktop
         shim = shutil.which("codex.cmd")
         if shim:
             vendor = Path(shim).parent / "node_modules/@openai/codex/node_modules/@openai"
