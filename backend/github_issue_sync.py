@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 from datetime import datetime, timezone
 
+import github_pr
 import kanban
 
 DEFAULT_INTERVAL_SECONDS = 30.0
@@ -82,6 +83,10 @@ class GithubIssueAutoSync:
 
     def _run(self):
         while not self._stop.is_set():
+            try:
+                github_pr.sync_requirement_pr_states(self.connect)
+            except Exception:
+                pass
             self.sync_once()
             self._stop.wait(self.interval)
 

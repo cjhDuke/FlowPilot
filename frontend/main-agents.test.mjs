@@ -281,7 +281,12 @@ test('只有已合并、已完成且空闲的目标进入工作树和对话清�
     can_clear_conversation: true,
   }
   assert.equal(isCompletedConversation(conversation), true)
-  assert.equal(isCompletedConversation({...conversation, workspace_released: false}), false)
+  assert.equal(isCompletedConversation({
+    ...conversation,
+    workspace_exists: false,
+    workspace_released: false,
+  }), true)
+  assert.equal(isCompletedConversation({...conversation, status: 'running'}), false)
 })
 
 test('主 Agent 提供单次直接清除和带一次确认的批量清除入口', () => {
@@ -291,6 +296,7 @@ test('主 Agent 提供单次直接清除和带一次确认的批量清除入口'
   assert.match(source, /移除工作树目录及 Git 工作树登记/)
   assert.match(source, /对话记录不可恢复/)
   assert.doesNotMatch(source, /确认移除工作树/)
+  assert.match(source, /preview: previewPromptFor\(agent\.id\),\s+clearing: cleaning \|\| Boolean\(batchCleanup\),/)
   assert.match(source, /\/main-agents\/cleanup\/worktrees/)
   assert.match(source, /\/main-agents\/cleanup\/conversations/)
 })

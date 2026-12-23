@@ -99,8 +99,6 @@ export function isCompletedConversation(agent) {
   return Boolean(
     agent?.can_clear_conversation
     && agent?.requirement_status === 'done'
-    && agent?.requirement_pr_state === 'merged'
-    && agent?.workspace_released
     && !['queued', 'running'].includes(agent?.status)
     && !agent?.cleanup_active
   )
@@ -3006,7 +3004,7 @@ export function createMainAgents(React, glass, Choice) {
                   active: agent.id === selectedId,
                   archived: showArchived,
                   preview: previewPromptFor(agent.id),
-                  clearing,
+                  clearing: cleaning || Boolean(batchCleanup),
                   actionBusy: agentActions[agent.id] || '',
                   onSelect: selectAgent,
                   onArchive: archiveAgent,
