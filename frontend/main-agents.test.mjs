@@ -4,7 +4,10 @@ import {readFileSync} from 'node:fs'
 import {
   activityOf,
   chooseAgentId,
+  currentSubtaskStatus,
   failedEvents,
+  groupSubtaskStatusMessages,
+  indexSubtaskTasks,
   isCompletedConversation,
   isCompletedWorkspace,
   orderAgentsForDisplay,
@@ -69,6 +72,58 @@ test('会话页不再把执行过程和子 Agent 固定挂在底部', () => {
   assert.doesNotMatch(source, /className: 'ma-task-board'/)
   assert.doesNotMatch(source, /ma-chat-panel-tools/)
   assert.match(css, /\.ma-subtask-event/)
+})
+
+test('子任务当前状态优先任务表，缺失任务记录时回退最新历史快照', () => {
+  const queued = {id: 'queued', metadata: {event: 'subtask_status', task_id: 'task-a', status: 'queued'}}
+  const running = {id: 'running', metadata: {event: 'subtask_status', task_id: 'task-a', status: 'running'}}
+  const done = {id: 'done', metadata: {event: 'subtask_status', task_id: 'task-a', status: 'done'}}
+
+  assert.equal(currentSubtaskStatus({id: 'task-a', status: 'done'}, [queued, running, done]), 'done')
+  assert.equal(currentSubtaskStatus({id: 'task-a', status: 'done'}, [running]), 'done')
+  assert.equal(currentSubtaskStatus(null, [queued, running]), 'running')
+  assert.equal(currentSubtaskStatus({id: 'task-a'}, [queued, running]), 'running')
+  assert.equal(currentSubtaskStatus(null, []), 'queued')
+})
+
+test('同一 task_id 的子任务状态只聚合为一个当前入口，历史变化保留为一组时间线', () => {
+  const status = (id, task_id, value, created) => ({
+    id, created, metadata: {event: 'subtask_status', task_id, status: value},
+  })
+  const messages = [
+    status('a-queued', 'task-a', 'queued', '2026-12-24T01:00:00Z'),
+    {id: 'unrelated', metadata: {event: 'run_error'}},
+    status('a-running', 'task-a', 'running', '2026-12-24T01:01:00Z'),
+    status('a-done', 'task-a', 'done', '2026-12-24T01:02:00Z'),
+    status('b-running', 'task-b', 'running', '2026-12-24T01:03:00Z'),
+    status('legacy', '', 'failed', '2026-12-24T01:04:00Z'),
+  ]
+
+  const groups = groupSubtaskStatusMessages(messages)
+  assert.equal(groups.length, 3)
+  assert.deepEqual(groups[0].messages.map(item => item.id), ['a-queued', 'a-running', 'a-done'])
+  assert.equal(groups[0].latest.id, 'a-done')
+  assert.equal(groups[1].taskId, 'task-b')
+  assert.equal(groups[2].taskId, '')
+
+  const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  assert.match(source, /groupSubtaskStatusMessages\(messages\)/)
+  assert.match(source, /subtask\?\.latest === message/)
+  assert.match(source, /history: subtask\.messages/)
+  assert.match(source, /currentSubtaskStatus\(task, \[message\]\)/)
+  assert.doesNotMatch(source, /meta\.status \|\| task\?\.status/)
+})
+
+test('超出最近任务列表的子任务仍使用后端任务表当前状态', () => {
+  const recent = [{id: 'task-new', status: 'running'}]
+  const states = {
+    'task-old': {id: 'task-old', title: '旧任务', status: 'done', error: ''},
+    'task-new': {id: 'task-new', title: '新任务', status: 'failed', error: '不应覆盖'},
+  }
+  const index = indexSubtaskTasks(recent, states)
+  assert.equal(index.get('task-new').status, 'running')
+  assert.equal(index.get('task-old').status, 'done')
+  assert.equal(index.get('task-old').title, '旧任务')
 })
 
 test('Codex 运行中的补充消息提示直接接入当前主对话', () => {

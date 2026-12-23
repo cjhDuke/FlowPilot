@@ -28,6 +28,7 @@ MAX_CONCURRENCY = 15
 TERMINAL_QUEUE_STATUSES = (
     "completed",
     "failed",
+    "timeout",
     "cancelled",
     "stopped_dispatch",
     "interrupted",
@@ -111,7 +112,9 @@ class WorkbenchScheduler:
         self._lock = threading.RLock()
         self._runners: dict[str, Callable[[], None]] = {}
         self._procs: dict[str, dict] = {}  # queue_id -> {pid, proc, stop_fn, reliable}
+        self._active_workers: set[str] = set()
         self._terminal_listeners: list[Callable[[dict], None]] = []
+        self._terminal_callback: Callable[..., None] | None = None
         self._terminal_events: queue.Queue = queue.Queue()
         self._terminal_thread = threading.Thread(
             target=self._run_terminal_listeners,
@@ -127,10 +130,35 @@ class WorkbenchScheduler:
             if listener not in self._terminal_listeners:
                 self._terminal_listeners.append(listener)
 
+    def set_terminal_callback(self, callback: Callable[..., None] | None):
+        with self._lock:
+            self._terminal_callback = callback
+
+    def is_queue_active(self, queue_id: str) -> bool:
+        with self._lock:
+            return queue_id in self._active_workers
+
     def _run_terminal_listeners(self):
         while True:
             payload = self._terminal_events.get()
-            for listener in list(self._terminal_listeners):
+            with self._lock:
+                callback = self._terminal_callback
+                listeners = list(self._terminal_listeners)
+            if callback:
+                try:
+                    callback(
+                        str(payload.get("kind") or ""),
+                        str(payload.get("item_id") or ""),
+                        str(payload.get("id") or ""),
+                        str(payload.get("status") or ""),
+                        str(payload.get("error") or ""),
+                    )
+                except Exception:
+                    logging.getLogger(__name__).exception(
+                        "Failed to run queue terminal callback for %s",
+                        payload.get("id"),
+                    )
+            for listener in listeners:
                 try:
                     listener(dict(payload))
                 except Exception:
@@ -139,17 +167,93 @@ class WorkbenchScheduler:
                         payload.get("id"),
                     )
 
-    def _notify_terminal(self, queue_row: dict | None):
-        if not queue_row:
+    def _notify_terminal(
+        self,
+        queue_row: dict | None = None,
+        kind: str = "",
+        item_id: str = "",
+        queue_id: str = "",
+        status: str = "",
+        error: str = "",
+    ):
+        if isinstance(queue_row, dict):
+            payload = dict(queue_row)
+        else:
+            payload = {
+                "kind": kind or "",
+                "item_id": item_id or "",
+                "id": queue_id or "",
+                "status": status or "",
+                "error": error or "",
+            }
+        if str(payload.get("status") or "") not in TERMINAL_QUEUE_STATUSES:
             return
-        if str(queue_row.get("status") or "") not in TERMINAL_QUEUE_STATUSES:
-            return
-        self._terminal_events.put(dict(queue_row))
+        self._terminal_events.put(payload)
 
     def _terminal_result(self, row) -> dict:
         result = dict(row) if row else {}
         self._notify_terminal(result)
         return result
+
+    def _retry_database(self, operation: Callable[[], Any], attempts: int = 4):
+        last_error = None
+        for attempt in range(attempts):
+            try:
+                return operation()
+            except sqlite3.OperationalError as exc:
+                message = str(exc).lower()
+                code = getattr(exc, "sqlite_errorcode", None)
+                busy_codes = {
+                    getattr(sqlite3, "SQLITE_BUSY", 5),
+                    getattr(sqlite3, "SQLITE_LOCKED", 6),
+                }
+                if "locked" not in message and "busy" not in message and code not in busy_codes:
+                    raise
+                last_error = exc
+                if attempt + 1 < attempts:
+                    time.sleep(0.03 * (2 ** attempt))
+        if last_error is not None:
+            raise last_error
+
+    def _cleanup_process(self, queue_id: str, *, terminate: bool = False) -> bool:
+        with self._lock:
+            info = self._procs.get(queue_id)
+        if not info:
+            return True
+        if not terminate:
+            with self._lock:
+                self._procs.pop(queue_id, None)
+            return True
+        stop_fn = info.get("stop_fn")
+        proc = info.get("proc")
+        pid = info.get("pid")
+        stopped = True
+        try:
+            if stop_fn:
+                stop_fn()
+        except Exception:
+            pass
+        try:
+            if proc and hasattr(proc, "terminate") and getattr(proc, "poll", lambda: None)() is None:
+                proc.terminate()
+                if hasattr(proc, "wait"):
+                    try:
+                        proc.wait(timeout=2)
+                    except Exception:
+                        pass
+        except Exception:
+            stopped = False
+        if proc and hasattr(proc, "poll") and proc.poll() is None:
+            stopped = False
+        if pid:
+            try:
+                stopped = self.terminate_process_tree(pid) and stopped
+            except Exception:
+                stopped = False
+        if stopped:
+            with self._lock:
+                self._procs.pop(queue_id, None)
+        return stopped
 
     def get_config(self) -> dict:
         with self._lock, sqlite3.connect(self.db_path) as conn:
@@ -549,11 +653,16 @@ class WorkbenchScheduler:
                         continue
 
                     now_str = datetime.now(timezone.utc).isoformat()
-                    conn.execute(
-                        "UPDATE wb_queue SET status='running', lease=?, started=?, wait_reason='' WHERE id=?",
-                        (self.lease, now_str, q_id)
-                    )
-                    conn.commit()
+                    self._active_workers.add(q_id)
+                    try:
+                        conn.execute(
+                            "UPDATE wb_queue SET status='running', lease=?, started=?, wait_reason='' WHERE id=?",
+                            (self.lease, now_str, q_id)
+                        )
+                        conn.commit()
+                    except Exception:
+                        self._active_workers.discard(q_id)
+                        raise
 
                     running_count += 1
                     if is_exclusive:
@@ -561,41 +670,105 @@ class WorkbenchScheduler:
 
                     runner = self._runners.pop(q_id)
 
-                    def make_wrapper(qid, run_fn, sched):
+                    def make_wrapper(qid, run_fn, sched, kind, item_id):
                         def wrapper():
                             token_qid = current_queue_id.set(qid)
                             token_sched = current_scheduler.set(sched)
+                            final_status = "completed"
+                            err_msg = ""
                             try:
                                 run_fn()
-                                final_status = "completed"
-                                err_msg = ""
+                            except TimeoutError as e:
+                                final_status = "timeout"
+                                err_msg = str(e)
                             except Exception as e:
                                 final_status = "failed"
                                 err_msg = str(e)
                             finally:
                                 current_queue_id.reset(token_qid)
                                 current_scheduler.reset(token_sched)
-                            
+
+                            should_terminate = final_status in ("failed", "timeout")
+                            try:
+                                should_terminate = should_terminate or sched.is_cancelled(qid)
+                            except Exception:
+                                pass
+                            cleanup_ok = self._cleanup_process(
+                                qid, terminate=should_terminate,
+                            )
+                            if should_terminate and not cleanup_ok:
+                                final_status = "cancel_uncertain"
+                                err_msg = (
+                                    f"{err_msg}；清理失败，无法确认子进程已退出。"
+                                    if err_msg else "清理失败，无法确认子进程已退出。"
+                                )
                             ended_str = datetime.now(timezone.utc).isoformat()
-                            updated = None
-                            with self._lock, sqlite3.connect(self.db_path) as c_inner:
-                                c_inner.row_factory = sqlite3.Row
-                                cur = c_inner.cursor()
-                                cur.execute("SELECT status FROM wb_queue WHERE id=?", (qid,))
-                                row = cur.fetchone()
-                                if row and row[0] not in ("cancelling", "cancelled", "cancel_uncertain", "stopped_dispatch"):
+                            effective_status = final_status
+                            effective_error = err_msg
+
+                            def finish_queue_row():
+                                nonlocal effective_status, effective_error
+                                with self._lock, sqlite3.connect(self.db_path) as c_inner:
+                                    cur = c_inner.cursor()
+                                    cur.execute("SELECT status, error FROM wb_queue WHERE id=?", (qid,))
+                                    row = cur.fetchone()
+                                    if not row:
+                                        return
+                                    current_status = row[0]
+                                    current_error = row[1] or ""
+                                    if current_status == "cancelling":
+                                        if final_status == "cancel_uncertain":
+                                            status_to_store = "cancel_uncertain"
+                                            error_to_store = err_msg
+                                        else:
+                                            status_to_store = "cancelled"
+                                            error_to_store = ""
+                                    elif current_status in (
+                                        "completed", "failed", "timeout", "cancelled",
+                                        "cancel_uncertain", "stopped_dispatch",
+                                    ):
+                                        effective_status = current_status
+                                        effective_error = current_error
+                                        return
+                                    else:
+                                        status_to_store = final_status
+                                        error_to_store = err_msg
                                     c_inner.execute(
                                         "UPDATE wb_queue SET status=?, error=?, ended=? WHERE id=?",
-                                        (final_status, err_msg, ended_str, qid)
+                                        (status_to_store, error_to_store, ended_str, qid)
                                     )
                                     c_inner.commit()
-                                    updated = c_inner.execute("SELECT * FROM wb_queue WHERE id=?", (qid,)).fetchone()
-                            if updated:
-                                self._notify_terminal(dict(updated))
-                            self.dispatch()
+                                    effective_status = status_to_store
+                                    effective_error = error_to_store
+
+                            try:
+                                self._retry_database(finish_queue_row)
+                            finally:
+                                try:
+                                    with self._lock:
+                                        self._active_workers.discard(qid)
+                                    self._notify_terminal({
+                                        "id": qid,
+                                        "kind": kind,
+                                        "item_id": item_id,
+                                        "status": effective_status,
+                                        "error": effective_error,
+                                    })
+                                finally:
+                                    try:
+                                        self.dispatch()
+                                    except Exception:
+                                        pass
                         return wrapper
 
-                    self.workers.submit(make_wrapper(q_id, runner, self))
+                    try:
+                        self.workers.submit(
+                            make_wrapper(q_id, runner, self, item["kind"], item["item_id"])
+                        )
+                    except Exception:
+                        with self._lock:
+                            self._active_workers.discard(q_id)
+                        raise
 
 
 def build_overview(db_path: Path) -> dict:

@@ -1493,6 +1493,13 @@ button.ma-subtask-event-main { cursor: pointer; }
 .ma-subtask-event-executor { flex: none; max-width: 34%; color: #7186a1; font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ma-subtask-event time { display: block; padding: 0 11px 8px; color: var(--ma-muted); font-size: 10px; }
 .ma-subtask-event-error { margin: 0 11px 9px; padding: 8px; border-radius: 8px; color: #9f2f24; background: #fff2ed; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11px; }
+.ma-subtask-history { margin: 0 11px 8px; border-top: 1px solid rgba(79, 132, 202, .14); }
+.ma-subtask-history summary { padding: 7px 0 3px; color: #7186a1; cursor: pointer; font-size: 10px; }
+.ma-subtask-history-list { display: grid; gap: 4px; margin: 4px 0 5px; padding: 0 0 0 17px; list-style: disc; }
+.ma-subtask-history-list li { color: #7186a1; font-size: 10px; line-height: 1.45; }
+.ma-subtask-history-list time { display: inline; padding: 0; }
+.ma-subtask-history-state { margin-left: 6px; color: #3b5f8f; font-weight: 600; }
+.ma-subtask-history-error { display: block; color: #a3281c; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 .ma-task-executor {
   flex: none;

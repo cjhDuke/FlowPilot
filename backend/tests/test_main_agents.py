@@ -2679,6 +2679,7 @@ def test_main_agent_exposes_pending_question_and_accepts_option_answer(tmp_path)
             ),
         )
         conn.commit()
+    client.app.state.workbench_scheduler._active_workers.add("q-question")
 
     detail = client.get(f"{WORKBENCH}/main-agents/{agent['id']}").json()
     assert detail["pending_questions"][0]["id"] == "prompt-1"

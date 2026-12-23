@@ -100,6 +100,42 @@ export function isCompletedConversation(agent) {
   )
 }
 
+export function currentSubtaskStatus(task, messages = []) {
+  if (task?.status) return task.status
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const status = messages[index]?.metadata?.status
+    if (status) return status
+  }
+  return 'queued'
+}
+
+export function groupSubtaskStatusMessages(messages = []) {
+  const groups = new Map()
+  for (const [index, message] of messages.entries()) {
+    const metadata = message?.metadata || {}
+    if (metadata.event !== 'subtask_status') continue
+    const taskId = metadata.task_id ? String(metadata.task_id) : ''
+    const key = taskId ? `task:${taskId}` : `message:${message.id ?? index}`
+    const group = groups.get(key) || {key, taskId, messages: []}
+    group.messages.push(message)
+    groups.set(key, group)
+  }
+  return [...groups.values()].map(group => ({
+    ...group,
+    latest: group.messages.at(-1),
+  }))
+}
+
+export function indexSubtaskTasks(tasks = [], taskStates = {}) {
+  const index = new Map((Array.isArray(tasks) ? tasks : [])
+    .filter(task => task?.id)
+    .map(task => [String(task.id), task]))
+  for (const [id, state] of Object.entries(taskStates || {})) {
+    if (!index.has(id) && state) index.set(id, {...state, id})
+  }
+  return index
+}
+
 export function orderAgentsForDisplay(agents) {
   const priority = agent => {
     if (agent?.status === 'waiting') return 2
@@ -984,6 +1020,10 @@ export function createMainAgents(React, glass, Choice) {
     const logEvents = new Set([
       'command_call', 'command_result', 'tool_call', 'tool_result', 'file_change',
     ])
+    const subtaskByMessage = new Map()
+    for (const subtask of groupSubtaskStatusMessages(messages)) {
+      for (const message of subtask.messages) subtaskByMessage.set(message, subtask)
+    }
     const representedTurns = new Set()
     let activeTurn = ''
     for (const message of messages) {
@@ -1020,7 +1060,10 @@ export function createMainAgents(React, glass, Choice) {
       }
       const {event, tool} = message.metadata || {}
       if (event === 'subtask_status') {
-        rows.push(message)
+        const subtask = subtaskByMessage.get(message)
+        if (subtask?.latest === message) {
+          rows.push({id: `subtask-${subtask.key}`, subtask})
+        }
         continue
       }
       const label = {
@@ -1135,12 +1178,23 @@ export function createMainAgents(React, glass, Choice) {
       h('pre', null, detail || message.content || '（无内容）'))
   }
 
-  function SubtaskStatusEvent({message, task, onOpen}) {
+  function SubtaskStatusEvent({message, history, task, onOpen}) {
     const meta = message.metadata || {}
-    const status = meta.status || task?.status || 'queued'
-    const title = meta.title || task?.title || '子任务'
-    const executor = meta.executor_name || meta.executor_id
-      || task?.executor_name || task?.executor_id || ''
+    const status = currentSubtaskStatus(task, [message])
+    const title = task?.title || meta.title || '子任务'
+    const executor = task?.executor_name || task?.executor_id
+      || meta.executor_name || meta.executor_id || ''
+    const error = ['failed', 'error', 'timeout'].includes(status)
+      ? task?.error || meta.error || ''
+      : ''
+    const transitionLabel = {
+      queued: '加入队列',
+      running: '开始执行',
+      done: '完成',
+      failed: '失败',
+      cancelled: '已取消',
+      timeout: '超时',
+    }
     const body = h(React.Fragment, null,
       h('span', {className: 'ma-subtask-event-actor'}, '子 Agent'),
       h('strong', null, title),
@@ -1155,7 +1209,18 @@ export function createMainAgents(React, glass, Choice) {
             onClick: () => onOpen(task.id),
           }, body)
         : h('div', {className: 'ma-subtask-event-main'}, body),
-      meta.error && h('pre', {className: 'ma-subtask-event-error'}, meta.error),
+      error && h('pre', {className: 'ma-subtask-event-error'}, error),
+      history.length > 0 && h('details', {className: 'ma-subtask-history'},
+        h('summary', null, `历史状态 · ${history.length} 条`),
+        h('ol', {className: 'ma-subtask-history-list'}, history.map((item, index) => {
+          const itemMeta = item.metadata || {}
+          const itemStatus = itemMeta.status || 'queued'
+          return h('li', {key: item.id || `${message.id || 'subtask'}-history-${index}`},
+            h('time', null, formatTime(item.created)),
+            h('span', {className: 'ma-subtask-history-state'},
+              transitionLabel[itemStatus] || statusOf({status: itemStatus}).label),
+            itemMeta.error && h('span', {className: 'ma-subtask-history-error'}, itemMeta.error))
+        }))),
       h('time', null, formatTime(message.created)))
   }
 
@@ -2437,16 +2502,23 @@ export function createMainAgents(React, glass, Choice) {
       if (el && follow.current) el.scrollTop = el.scrollHeight
     }, [selectedId, view, lastMessage?.id, pendingMessages.at(-1)?.id, pendingQuestions.at(-1)?.id])
     const tasks = Array.isArray(packet.tasks) ? packet.tasks : []
+    const taskStates = packet.task_states && typeof packet.task_states === 'object'
+      ? packet.task_states
+      : {}
+    const taskIndex = indexSubtaskTasks(tasks, taskStates)
+    const rosterTasks = Object.keys(taskStates).length
+      ? Object.keys(taskStates).map(id => taskIndex.get(id)).filter(Boolean)
+      : tasks
     const [treeOpen, setTreeOpen] = useState(true)
     const [rosterOpen,setRosterOpen] = useState(false)
-    const trace = view === 'conversation' && tasks.find(task => task.id === traceId)
+    const trace = view === 'conversation' && taskIndex.get(traceId)
     function openThread(id) {
       setTreeOpen(true)
       setTraceId(id)
       setRosterOpen(false)
       changeView('conversation')
     }
-    const activeTasks = tasks.filter(task => ['running', 'queued'].includes(task.status))
+    const activeTasks = rosterTasks.filter(task => ['running', 'queued'].includes(task.status))
 
     return h('section', {className: `ma-page ma-view-${view}`},
       h('aside', {className: 'ma-roster' + (rosterOpen ? ' expanded' : '')},
@@ -2541,11 +2613,11 @@ export function createMainAgents(React, glass, Choice) {
                   onClearWorkspace: clearAgentWorkspace,
                   onClearConversation: clearAgentConversation,
                 }),
-                agent.id === selectedId && tasks.length > 0 && h('div', {className: 'ma-child-tree'},
+                agent.id === selectedId && rosterTasks.length > 0 && h('div', {className: 'ma-child-tree'},
                   h('button', {type: 'button', 'aria-expanded': treeOpen, onClick: () => setTreeOpen(open => !open)},
-                    treeOpen ? '⌄ ' : '› ', '子 Agent · ', tasks.length,
+                    treeOpen ? '⌄ ' : '› ', '子 Agent · ', rosterTasks.length,
                     activeTasks.length > 0 && ' · ' + activeTasks.length + ' 执行中'),
-                  treeOpen && tasks.slice().reverse().map(task =>
+                  treeOpen && rosterTasks.slice().reverse().map(task =>
                     h('button', {type: 'button', key: task.id, className: 'ma-child-link',
                       'aria-current': trace?.id === task.id ? 'true' : undefined,
                       onClick: () => openThread(task.id), title: task.title},
@@ -2784,18 +2856,22 @@ export function createMainAgents(React, glass, Choice) {
                       h('strong', null, archived ? '没有历史消息' : '准备就绪'),
                       !archived && h('p', null, '已载入需求与工作区。输入第一条消息开始任务。'))),
                   groupedMessages.map((message, messageIndex) => {
-                    if (message.events) return h(TimelineEventLog, {key: message.id, events: message.events})
-                    if (message.entries) return h(ActivityLog, {key: message.id, title: message.logTitle, entries: message.entries})
-                    const event = message.metadata?.event || ''
-                    if (event === 'subtask_status') {
-                      const task = tasks.find(item => item.id === message.metadata?.task_id)
+                    if (message.subtask) {
+                      const subtask = message.subtask
+                      const task = subtask.taskId
+                        ? taskIndex.get(subtask.taskId)
+                        : null
                       return h(SubtaskStatusEvent, {
                         key: message.id,
-                        message,
+                        message: subtask.latest,
+                        history: subtask.messages,
                         task,
                         onOpen: openThread,
                       })
                     }
+                    if (message.events) return h(TimelineEventLog, {key: message.id, events: message.events})
+                    if (message.entries) return h(ActivityLog, {key: message.id, title: message.logTitle, entries: message.entries})
+                    const event = message.metadata?.event || ''
                     if (event === 'route') return h(RouteMessage, {key: message.id, message})
                     if (event === 'local_accepted') {
                       return h('article', {key:message.id, className:'ma-accepted-card'},
