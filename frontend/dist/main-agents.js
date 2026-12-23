@@ -78,6 +78,28 @@ export function statusOf(agent) {
   return STATUS[agent?.status] || {label: agent?.status || '未知', tone: 'idle'}
 }
 
+export function isCompletedWorkspace(agent) {
+  return Boolean(
+    agent?.can_cleanup
+    && agent?.requirement_status === 'done'
+    && agent?.requirement_pr_state === 'merged'
+    && agent?.workspace_exists
+    && !['queued', 'running'].includes(agent?.status)
+    && !agent?.cleanup_active
+  )
+}
+
+export function isCompletedConversation(agent) {
+  return Boolean(
+    agent?.can_clear_conversation
+    && agent?.requirement_status === 'done'
+    && agent?.requirement_pr_state === 'merged'
+    && agent?.workspace_released
+    && !['queued', 'running'].includes(agent?.status)
+    && !agent?.cleanup_active
+  )
+}
+
 export function orderAgentsForDisplay(agents) {
   const priority = agent => {
     if (agent?.status === 'waiting') return 2
@@ -380,14 +402,17 @@ export function createMainAgents(React, glass, Choice) {
     active,
     archived,
     actionBusy,
+    clearing,
     preview,
     onSelect,
     onArchive,
     onRestore,
     onDelete,
+    onClearWorkspace,
+    onClearConversation,
   }) {
     const executing = ['queued', 'running'].includes(agent.status)
-    const disabled = executing || Boolean(actionBusy)
+    const disabled = executing || Boolean(actionBusy) || Boolean(clearing)
     return h('article', {
       className: `ma-agent-item${active ? ' active' : ''}${archived ? ' archived' : ''}`,
       role: 'listitem',
@@ -429,7 +454,21 @@ export function createMainAgents(React, glass, Choice) {
               title: executing ? '主 Agent 正在执行，暂不能归档。' : '移出会话列表，可随时恢复',
               onClick: () => onArchive(agent),
             }, actionBusy === 'archive' ? '归档中…' : '归档'),
-        h('button', {
+        agent.can_cleanup && isCompletedWorkspace(agent) && h('button', {
+          type: 'button',
+          className: 'ma-agent-action',
+          disabled,
+          title: '移除工作树目录及 Git 登记，删除全部本地内容，保留分支',
+          onClick: () => onClearWorkspace(agent),
+        }, '清除工作树'),
+        agent.can_clear_conversation && isCompletedConversation(agent) && h('button', {
+          type: 'button',
+          className: 'ma-agent-action danger',
+          disabled,
+          title: '对话记录不可恢复',
+          onClick: () => onClearConversation(agent),
+        }, actionBusy === 'clear' ? '清除中…' : '清除对话'),
+        !isCompletedConversation(agent) && h('button', {
           type: 'button',
           className: 'ma-agent-action danger',
           disabled,
@@ -983,11 +1022,11 @@ export function createMainAgents(React, glass, Choice) {
     const [syncing, setSyncing] = useState(false)
     const conversation = useRef(null)
     const follow = useRef(true)
-    const [cleanup, setCleanup] = useState(null)
     const [cleaning, setCleaning] = useState(false)
     const [cleanupJob, setCleanupJob] = useState(null)
     const [cancellingCleanup, setCancellingCleanup] = useState(false)
     const seenCleanupJobs = useRef(new Set())
+    const [batchCleanup, setBatchCleanup] = useState('')
     const [rebindOpen, setRebindOpen] = useState(false)
     const [rebindLoading, setRebindLoading] = useState(false)
     const [rebindData, setRebindData] = useState(null)
@@ -1259,7 +1298,6 @@ export function createMainAgents(React, glass, Choice) {
         if (job && job.status !== 'running' && !seenCleanupJobs.current.has(job.job_id)) {
           seenCleanupJobs.current.add(job.job_id)
           if (job.status === 'succeeded') {
-            setCleanup(null)
             setNotice('工作树已清理，分支、提交和会话记录已保留。')
             loadDetail(agentId, true)
             loadAgents('', true)
@@ -1282,7 +1320,6 @@ export function createMainAgents(React, glass, Choice) {
       setAttachmentError('')
       setDragActive(false)
       setPreviewImage(null)
-      setCleanup(null)
       setCleanupJob(null)
       setCleaning(false)
       setRebindOpen(false)
@@ -1398,16 +1435,17 @@ export function createMainAgents(React, glass, Choice) {
       }
     }
 
-    async function releaseWorkspace() {
-      if (!cleanup || cleaning) return
+    async function releaseWorkspace(target = selected) {
+      if (!target?.can_cleanup || cleaning || !isCompletedWorkspace(target)) return
+      const agentId = target.id
       setCleaning(true)
       setError('')
       try {
-        const started = await request('/main-agents/' + encodeURIComponent(cleanup.id) + '/workspace/cleanup', {
+        const started = await request('/main-agents/' + encodeURIComponent(agentId) + '/workspace/cleanup', {
           method: 'POST',
-          body: JSON.stringify({worktree_path: cleanup.worktree_path, branch: cleanup.branch}),
+          body: JSON.stringify({worktree_path: target.worktree_path, branch: target.branch}),
         })
-        setCleanupJob(started)
+        if (selectedRef.current === agentId) setCleanupJob(started)
         setCleaning(started?.status === 'running')
       } catch (problem) {
         setError(problem.message || String(problem))
@@ -1826,6 +1864,118 @@ export function createMainAgents(React, glass, Choice) {
       }
     }
 
+    async function clearAgentWorkspace(agent) {
+      if (!isCompletedWorkspace(agent) || cleaning) return
+      if (selectedRef.current === agent.id) {
+        await releaseWorkspace(agent)
+        return
+      }
+      setCleaning(true)
+      setError('')
+      try {
+        await request(`/main-agents/${encodeURIComponent(agent.id)}/workspace`, {
+          method: 'DELETE',
+          body: JSON.stringify({
+            worktree_path: agent.worktree_path,
+            branch: agent.branch,
+          }),
+        })
+        setNotice(`已清除“${agent.requirement_title}”的工作树，分支已保留。`)
+        await loadAgents(selectedId, true)
+      } catch (problem) {
+        setError(problem.message || String(problem))
+      } finally {
+        setCleaning(false)
+      }
+    }
+
+    async function clearAgentConversation(agent) {
+      if (!isCompletedConversation(agent)) return
+      setAgentAction(`clear:${agent.id}`)
+      setError('')
+      try {
+        await request(`/main-agents/${encodeURIComponent(agent.id)}/conversation`, {
+          method: 'DELETE',
+        })
+        if (selectedRef.current === agent.id) setDetail(null)
+        setNotice(`已清除“${agent.requirement_title}”的对话。`)
+        applyAgents(mainAgentCache.removeAgent(agent.id) || [])
+      } catch (problem) {
+        setError(problem.message || String(problem))
+      } finally {
+        setAgentAction('')
+      }
+    }
+
+    async function cleanupCompletedWorktrees() {
+      const targets = agents.filter(isCompletedWorkspace)
+      if (!targets.length || batchCleanup) return
+      const confirmed = window.confirm(
+        `将清除 ${targets.length} 个已完成工作树：移除工作树目录及 Git 工作树登记，删除全部本地内容（包括未提交改动、未跟踪文件、data/、.trash/ 和缓存），保留 Git 分支。\n\n确认一次处理全部目标吗？`
+      )
+      if (!confirmed) return
+      setBatchCleanup('worktrees')
+      setError('')
+      try {
+        const data = await request('/main-agents/cleanup/worktrees', {
+          method: 'POST',
+          body: JSON.stringify({
+            items: targets.map(agent => ({
+              agent_id: agent.id,
+              worktree_path: agent.worktree_path,
+              branch: agent.branch,
+            })),
+          }),
+        })
+        const failed = (data?.items || []).filter(item => !item.ok)
+        await loadAgents(selectedId, true)
+        if (selectedId) await loadDetail(selectedId, true)
+        setNotice(`已清除 ${data?.succeeded || 0} 个已完成工作树。`)
+        if (failed.length) {
+          setError(`${failed.length} 个工作树未清除：${failed[0].error || '未知原因'}`)
+        }
+      } catch (problem) {
+        setError(problem.message || String(problem))
+      } finally {
+        setBatchCleanup('')
+      }
+    }
+
+    async function cleanupCompletedConversations() {
+      const targets = agents.filter(isCompletedConversation)
+      if (!targets.length || batchCleanup) return
+      const confirmed = window.confirm(
+        `将清除 ${targets.length} 个已完成对话，对话记录不可恢复。\n\n确认一次清除全部目标吗？`
+      )
+      if (!confirmed) return
+      setBatchCleanup('conversations')
+      setError('')
+      try {
+        const data = await request('/main-agents/cleanup/conversations', {
+          method: 'POST',
+          body: JSON.stringify({
+            items: targets.map(agent => ({agent_id: agent.id})),
+          }),
+        })
+        const deletedIds = new Set(
+          (data?.items || []).filter(item => item.ok).map(item => item.agent_id)
+        )
+        const failed = (data?.items || []).filter(item => !item.ok)
+        for (const agentId of deletedIds) mainAgentCache.removeAgent(agentId)
+        const selectedDeleted = deletedIds.has(selectedRef.current)
+        if (selectedDeleted) setDetail(null)
+        await loadAgents(selectedDeleted ? '' : selectedId, !selectedDeleted)
+        setNotice(`已清除 ${data?.succeeded || 0} 个已完成对话。`)
+        if (failed.length) {
+          setError(`${failed.length} 个对话未清除：${failed[0].error || '未知原因'}`)
+        }
+      } catch (problem) {
+        setError(problem.message || String(problem))
+      } finally {
+        setBatchCleanup('')
+      }
+    }
+
     async function cancelRun() {
       if (!selectedId || cancelling) return
       setCancelling(true)
@@ -1879,6 +2029,8 @@ export function createMainAgents(React, glass, Choice) {
     const archivedCount = agents.filter(agent => agent.archived).length
     const activeCount = agents.length - archivedCount
     const visibleAgents = orderAgentsForDisplay(agents.filter(agent => showArchived ? agent.archived : !agent.archived))
+    const completedWorkspaceTargets = agents.filter(isCompletedWorkspace)
+    const completedConversationTargets = agents.filter(isCompletedConversation)
     const packet = selected?.context_packet || {}
     const requirement = packet.requirement || {}
     const workspace = packet.workspace || {}
@@ -1948,6 +2100,28 @@ export function createMainAgents(React, glass, Choice) {
             'aria-selected': showArchived,
             onClick: () => switchArchiveView(true),
           }, '已归档 ', h('span', null, archivedCount))),
+        (completedWorkspaceTargets.length > 0 || completedConversationTargets.length > 0) && h('section', {
+          className: 'ma-batch-cleanup',
+          'aria-label': '批量清除已完成内容',
+        },
+          completedWorkspaceTargets.length > 0 && h(Button, {
+            type: 'button',
+            size: 'sm',
+            variant: 'outline',
+            disabled: Boolean(batchCleanup),
+            onClick: cleanupCompletedWorktrees,
+          }, batchCleanup === 'worktrees'
+            ? '清除工作树中…'
+            : `一键清除已完成工作树（${completedWorkspaceTargets.length}）`),
+          completedConversationTargets.length > 0 && h(Button, {
+            type: 'button',
+            size: 'sm',
+            variant: 'outline',
+            disabled: Boolean(batchCleanup),
+            onClick: cleanupCompletedConversations,
+          }, batchCleanup === 'conversations'
+            ? '清除对话中…'
+            : `一键清除已完成对话（${completedConversationTargets.length}）`)),
         h('div', {className: 'ma-agent-list', role: 'list'},
           loading
             ? h('div', {className: 'ma-empty'}, '正在读取主 Agent…')
@@ -1958,13 +2132,17 @@ export function createMainAgents(React, glass, Choice) {
                   active: agent.id === selectedId,
                   archived: showArchived,
                   preview: previewPromptFor(agent.id),
+                  clearing,
                   actionBusy: agentAction === `${showArchived ? 'restore' : 'archive'}:${agent.id}`
                     ? (showArchived ? 'restore' : 'archive')
-                    : agentAction === `delete:${agent.id}` ? 'delete' : '',
+                    : agentAction === `delete:${agent.id}` ? 'delete'
+                    : agentAction === `clear:${agent.id}` ? 'clear' : '',
                   onSelect: selectAgent,
                   onArchive: archiveAgent,
                   onRestore: restoreAgent,
                   onDelete: deleteAgent,
+                  onClearWorkspace: clearAgentWorkspace,
+                  onClearConversation: clearAgentConversation,
                 }),
                 agent.id === selectedId && tasks.length > 0 && h('div', {className: 'ma-child-tree'},
                   h('button', {type: 'button', 'aria-expanded': treeOpen, onClick: () => setTreeOpen(open => !open)},
@@ -2021,8 +2199,8 @@ export function createMainAgents(React, glass, Choice) {
                   value:view,onValueChange:changeView,'aria-label':'主 Agent 页面',
                 })),
               selected.can_cleanup && h('section', {className: 'ma-panel ma-release'},
-                h('div', null, h('strong', null, '需求已完成'),
-                  h('p', null, '清理本地工作树，保留 Git 分支、提交和会话记录。')),
+                h('div', null, h('strong', null, '已完成工作树'),
+                  h('p', null, '清除后移除目录及 Git 工作树登记，删除全部本地内容，保留 Git 分支。')),
                 cleaning && cleanupJob?.status === 'running'
                   ? h('div', null,
                       h('p', {role: 'status'},
@@ -2036,15 +2214,22 @@ export function createMainAgents(React, glass, Choice) {
                           onClick: cancelCleanup,
                         }, cancellingCleanup ? '取消中…' : '取消清理'),
                         h(Button, {size: 'sm', disabled: true}, `${cleanupJob.phase_label || '清理中'}…`)))
-                  : cleanup?.id === selected.id
-                    ? h('div', null,
-                        h('p', null, '将移除 ', cleanup.branch, ' 对应的整个工作目录，无法撤销。'),
-                        h('code', {style: {overflowWrap: 'anywhere'}}, cleanup.worktree_path),
-                        h('div', {className: 'ma-head-actions'},
-                          h(Button, {size: 'sm', disabled: cleaning, onClick: () => setCleanup(null)}, '取消'),
-                          h(Button, {size: 'sm', disabled: busy || cleaning, onClick: releaseWorkspace}, '确认移除工作树')))
-                    : h(Button, {size: 'sm', variant: 'outline', disabled: busy || cleaning, onClick: () => setCleanup(selected)}, '清理工作树')),
+                  : h(Button, {
+                      size: 'sm',
+                      variant: 'outline',
+                      disabled: busy || cleaning,
+                      onClick: () => releaseWorkspace(selected),
+                    }, '清除工作树')),
               selected.workspace_released && h('div', {className: 'ma-notice success'}, '工作树已清理，分支与会话记录已保留。'),
+              selected.workspace_released && selected.can_clear_conversation && h('section', {className: 'ma-panel ma-release'},
+                h('div', null, h('strong', null, '已完成对话'),
+                  h('p', null, '对应工作树已经删除。清除后对话记录不可恢复。')),
+                h(Button, {
+                  size: 'sm',
+                  variant: 'outline',
+                  disabled: busy || deleteBusy,
+                  onClick: () => clearAgentConversation(selected),
+                }, agentAction === `clear:${selected.id}` ? '清除中…' : '清除对话')),
               !selected.workspace_released && selected.workspace_exists === false && h('div', {className: 'ma-workspace-missing', role: 'alert'},
                 h('div', null,
                   h('strong', null, '当前绑定的 Worktree 目录已不存在，发送消息将会报错。')),

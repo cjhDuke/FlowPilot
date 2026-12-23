@@ -115,6 +115,18 @@
   box-shadow: 0 2px 7px rgba(42, 83, 139, .1);
 }
 
+.ma-batch-cleanup {
+  display: grid;
+  gap: 6px;
+  margin: 0 0 12px;
+}
+
+.ma-batch-cleanup button {
+  width: 100%;
+  justify-content: center;
+  white-space: normal;
+}
+
 .ma-agent-list {
   min-height: 0;
   display: flex;
@@ -2293,7 +2305,7 @@ button.ma-subtask-event-main { cursor: pointer; }
 }
 @media (max-width:740px) {
   .ma-roster { padding:10px 14px 8px; max-height:300px; height:auto }
-  .ma-roster:not(.expanded) :is(.ma-agent-list,.ma-roster-tabs) { display:none }
+  .ma-roster:not(.expanded) :is(.ma-agent-list,.ma-roster-tabs,.ma-batch-cleanup) { display:none }
   .ma-show-roster { display:block; margin-left:auto; border:none; background:none; font:inherit; font-size:14px; color:#225fb3 }
   .ma-view-conversation .ma-chat-panel > .ma-panel-head { flex-direction:row; align-items:center }
   .ma-composer-foot > span { display:none }
