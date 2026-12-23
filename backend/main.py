@@ -323,6 +323,7 @@ def create_app(database, *, start_auto_sync=False):
     def connect():
         with closing(sqlite3.connect(database)) as conn, conn:
             conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=5000")
             conn.execute("PRAGMA foreign_keys=ON")
             yield conn
 
@@ -334,6 +335,7 @@ def create_app(database, *, start_auto_sync=False):
             return claim_locks.setdefault(item_id, threading.Lock())
 
     with connect() as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(SCHEMA)
         key_store.init(conn)
         conversations.init(conn)

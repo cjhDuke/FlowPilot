@@ -436,6 +436,11 @@ def test_main_agent_final_state_notifications(tmp_path, monkeypatch):
     import codex_main_agent
     import harness
 
+    monkeypatch.setattr(
+        main_agents,
+        "_validate_selection",
+        lambda *args, **kwargs: ("cli", "Claude", "", "low", "code", "claude"),
+    )
     with client.app.state.connect() as conn:
         conn.execute(
             "UPDATE wb_main_agent SET executor_kind='cli', executor_id='claude', harness_type='cli_oneshot', status='waiting' WHERE id=?",

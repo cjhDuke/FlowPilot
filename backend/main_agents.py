@@ -22,6 +22,9 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 import attachments
+import main_agent_outputs
+import main_agent_timeline as timeline
+import main_agent_workspaces
 import cli_agents
 import codex_main_agent
 import desktop_notify
@@ -1043,6 +1046,8 @@ def init_tables(conn) -> None:
     conn.executescript(SCHEMA)
     attachments.init_attachment_schema(conn)
     conn.executescript(followups.SCHEMA)
+    main_agent_outputs.init_tables(conn)
+    timeline.init_tables(conn)
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(wb_main_agent)").fetchall()}
     if "execution_mode" not in columns:
         conn.execute(
@@ -1156,6 +1161,14 @@ def _insert_message(
     message_id: str = "",
 ) -> str:
     identifier = message_id or str(uuid4())
+    content, metadata = main_agent_outputs.capture_message(
+        conn,
+        agent_id,
+        identifier,
+        role,
+        str(content or ""),
+        metadata,
+    )
     conn.execute(
         """
         INSERT INTO wb_main_agent_message(id,agent_id,role,content,metadata,created)
@@ -1165,7 +1178,7 @@ def _insert_message(
             identifier,
             agent_id,
             role,
-            str(content or ""),
+            content,
             json.dumps(metadata or {}, ensure_ascii=False, default=str),
             now(),
         ),
@@ -2540,7 +2553,43 @@ def _agent_effective_model(catalog: dict, agent: dict) -> str:
     return str((selected or {}).get("effective_model") or "")
 
 
-def _public_agent(row) -> dict:
+def _same_workspace_path(left: object, right: object) -> bool:
+    left_text = str(left or "").strip()
+    right_text = str(right or "").strip()
+    if not left_text or not right_text:
+        return False
+    return os.path.normcase(os.path.abspath(left_text)) == os.path.normcase(
+        os.path.abspath(right_text)
+    )
+
+
+def _cached_workspace_exists(row, context: dict | None = None) -> bool:
+    if context is None:
+        try:
+            context = json.loads(str(row.get("context_json") or "{}"))
+        except (TypeError, json.JSONDecodeError):
+            context = {}
+    if not isinstance(context, dict):
+        context = {}
+    if context.get("released_at"):
+        return False
+    path = str(row["worktree_path"] or "")
+    if not path:
+        return False
+    workspace = context.get("workspace")
+    if not isinstance(workspace, dict):
+        return True
+    cached = workspace.get("exists")
+    if (
+        isinstance(cached, bool)
+        and _same_workspace_path(workspace.get("exists_for_path"), path)
+        and str(workspace.get("exists_for_branch") or "") == str(row["branch"] or "")
+    ):
+        return cached
+    return True
+
+
+def _public_agent(row, *, workspace_exists: bool | None = None) -> dict:
     data = dict(row)
     data["reasoning_effort"] = row["reasoning_effort"] if "reasoning_effort" in row.keys() else ""
     if not data.get("harness_type"):
@@ -2556,7 +2605,16 @@ def _public_agent(row) -> dict:
         context = {}
     data["context_packet"] = context
     data["workspace_released"] = bool(context.get("released_at"))
-    data["workspace_exists"] = not data["workspace_released"] and bool(data.get("worktree_path") and Path(data["worktree_path"]).is_dir())
+    if workspace_exists is None:
+        workspace_exists = not data["workspace_released"] and bool(
+            data.get("worktree_path") and Path(data["worktree_path"]).is_dir()
+        )
+    data["workspace_exists"] = bool(workspace_exists and not data["workspace_released"])
+    workspace = context.get("workspace") if isinstance(context, dict) else {}
+    if isinstance(workspace, dict):
+        data["workspace_state"] = str(workspace.get("status") or "")
+        data["workspace_checked_at"] = str(workspace.get("checked_at") or "")
+        data["workspace_error"] = str(workspace.get("error") or "")
     data["archived"] = bool(data.get("archived_at"))
     return data
 
@@ -3991,7 +4049,7 @@ def _messages(conn, agent_id: str) -> list[dict]:
             item["metadata"] = json.loads(item.get("metadata") or "{}")
         except (TypeError, json.JSONDecodeError):
             item["metadata"] = {}
-        result.append(item)
+        result.append(main_agent_outputs.summarize(item))
     return result
 
 
@@ -4167,8 +4225,21 @@ def _tool_calling_enabled(conn, agent: dict) -> bool:
 def _record_harness_event(connect, event: dict) -> None:
     if not isinstance(event, dict) or not event.get("agent_id"):
         return
+    identifier = str(event.get("id") or uuid4())
+    title = str(event.get("title") or "")[:300]
+    detail = str(event.get("detail") or "")
+    data = event.get("data") or {}
     try:
         with connect() as conn:
+            detail, data = main_agent_outputs.capture_event(
+                conn,
+                str(event.get("agent_id") or ""),
+                identifier,
+                str(event.get("kind") or "progress"),
+                detail,
+                data,
+                title=title,
+            )
             conn.execute(
                 """
                 INSERT OR REPLACE INTO wb_main_agent_event(
@@ -4176,15 +4247,15 @@ def _record_harness_event(connect, event: dict) -> None:
                 ) VALUES(?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
-                    str(event.get("id") or uuid4()),
+                    identifier,
                     str(event.get("agent_id") or ""),
                     str(event.get("turn_message_id") or ""),
                     str(event.get("task_id") or ""),
                     str(event.get("actor") or "main_agent"),
                     str(event.get("kind") or "progress"),
-                    str(event.get("title") or "")[:300],
-                    str(event.get("detail") or "")[:4000],
-                    json.dumps(event.get("data") or {}, ensure_ascii=False)[:8000],
+                    title,
+                    str(detail or "")[:4000],
+                    json.dumps(data or {}, ensure_ascii=False)[:8000],
                     str(event.get("created") or now()),
                 ),
             )
@@ -4230,7 +4301,7 @@ def _agent_events(conn, agent_id: str, *, after_rowid: int = 0, limit: int = 120
             item["data"] = json.loads(item.get("data") or "{}")
         except (TypeError, json.JSONDecodeError):
             item["data"] = {}
-        items.append(item)
+        items.append(main_agent_outputs.summarize(item))
     return items
 
 
@@ -5786,7 +5857,6 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
         turn = next(item for item in messages if item["id"] == message_id)
         if "reasoning_effort" in turn["metadata"]:
             agent["reasoning_effort"] = turn["metadata"]["reasoning_effort"]
-        before_snapshot = _snapshot_workspace_files(agent["worktree_path"])
         executor_kind = agent["executor_kind"]
         executor_id = agent["executor_id"]
         harness_type = (
@@ -5797,9 +5867,45 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
         reasoning_effort = str(agent.get("reasoning_effort") or "").strip()
         worktree_path = agent["worktree_path"]
         assistant_persisted = False
+        before_snapshot: dict[str, tuple[str, int]] | None = None
         try:
             if is_cancelled():
                 raise codex_main_agent.MainAgentCancelled("主 Agent 执行已取消。")
+            try:
+                (
+                    _,
+                    _,
+                    validated_model,
+                    validated_effort,
+                    validated_mode,
+                    _,
+                ) = _validate_selection(
+                    conn,
+                    ExecutorChoice(
+                        kind=executor_kind,
+                        executor_id=executor_id,
+                        model=model,
+                        reasoning_effort=reasoning_effort,
+                        override_defaults=True,
+                    ),
+                    requested_execution_mode=str(agent.get("execution_mode") or ""),
+                )
+            except HTTPException as exc:
+                raise ValueError(f"执行器校验失败：{exc.detail}") from exc
+            model = validated_model
+            reasoning_effort = validated_effort
+            agent["execution_mode"] = validated_mode
+            try:
+                _validate_bound_workspace(
+                    {
+                        "repo": agent.get("repo_root") or "",
+                        "worktree": worktree_path,
+                        "branch": agent.get("branch") or "",
+                    }
+                )
+            except HTTPException as exc:
+                raise ValueError(f"工作区校验失败：{exc.detail}") from exc
+            before_snapshot = _snapshot_workspace_files(worktree_path)
             timeout = followups.timeout_seconds()
             dialogue = _recent_dialogue(messages)
             if executor_kind == "api":
@@ -5944,8 +6050,12 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                 else "timeout" if timed_out
                 else "failed"
             )
-            deliverables = _collect_turn_deliverables(
-                connect, agent, message_id, before_snapshot, text="",
+            deliverables = (
+                _collect_turn_deliverables(
+                    connect, agent, message_id, before_snapshot, text="",
+                )
+                if before_snapshot is not None
+                else []
             )
             metadata = {
                 "executor_kind": executor_kind,
@@ -6052,8 +6162,17 @@ def _validate_selection(
 
 
 def register(router: APIRouter, connect, database: str, wb_scheduler):
-    # Serialize queue handoff, submits and cancellation. Execution happens outside this lock.
-    turn_lock = threading.Lock()
+    # Serialize only one session's queue handoff, submits and cancellation.
+    turn_locks_guard = threading.Lock()
+    turn_locks: dict[str, threading.RLock] = {}
+
+    def turn_lock_for(agent_id: str) -> threading.RLock:
+        with turn_locks_guard:
+            turn_lock = turn_locks.get(agent_id)
+            if turn_lock is None:
+                turn_lock = threading.RLock()
+                turn_locks[agent_id] = turn_lock
+            return turn_lock
 
     def finish_turns(conn, agent_id, status, run_status, error):
         _expire_user_input(conn, agent_id, "expired")
@@ -6092,7 +6211,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
         error: str = "",
     ) -> tuple[bool, bool, dict]:
         def operation():
-            with turn_lock, connect() as conn:
+            with turn_lock_for(agent_id), connect() as conn:
                 row = conn.execute(
                     "SELECT * FROM wb_main_agent WHERE id=?",
                     (agent_id,),
@@ -6159,7 +6278,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
         owns_queue = True
         try:
             while True:
-                with turn_lock, connect() as conn:
+                with turn_lock_for(agent_id), connect() as conn:
                     session = conn.execute(
                         "SELECT queue_id FROM wb_main_agent WHERE id=?",
                         (agent_id,),
@@ -6585,14 +6704,15 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
         if view not in ("active", "archived", "all"):
             raise HTTPException(422, "会话列表范围只能是 active、archived 或 all。")
         with connect() as conn:
-            counts = {
-                "active": conn.execute(
-                    "SELECT COUNT(*) FROM wb_main_agent WHERE archived_at=''"
-                ).fetchone()[0],
-                "archived": conn.execute(
-                    "SELECT COUNT(*) FROM wb_main_agent WHERE archived_at<>''"
-                ).fetchone()[0],
-            }
+            count_row = conn.execute(
+                """
+                SELECT
+                    COALESCE(SUM(CASE WHEN archived_at='' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN archived_at<>'' THEN 1 ELSE 0 END), 0)
+                FROM wb_main_agent
+                """
+            ).fetchone()
+            counts = {"active": count_row[0], "archived": count_row[1]}
             where = (
                 " WHERE archived_at=''" if view == "active"
                 else " WHERE archived_at<>''" if view == "archived"
@@ -6601,25 +6721,117 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             rows = conn.execute(
                 f"SELECT * FROM wb_main_agent{where} ORDER BY updated DESC, created DESC"
             ).fetchall()
-            catalog = executor_catalog(conn, added_only=True)
+            rule_models = {
+                (row["kind"], row["executor_id"]): str(row["model"] or "").strip()
+                for row in conn.execute(
+                    "SELECT kind, executor_id, model FROM wb_main_agent_rule"
+                ).fetchall()
+            }
+            requirement_ids = sorted({
+                str(row["requirement_id"] or "") for row in rows
+                if str(row["requirement_id"] or "")
+            })
+            requirement_states = {}
+            if requirement_ids:
+                placeholders = ",".join("?" for _ in requirement_ids)
+                requirement_states = {
+                    row["id"]: {
+                        "status": str(row["status"] or ""),
+                        "pr_state": str(row["pr_state"] or ""),
+                    }
+                    for row in conn.execute(
+                        f"SELECT id, status, pr_state FROM requirement WHERE id IN ({placeholders})",
+                        requirement_ids,
+                    ).fetchall()
+                }
+            agent_ids = [str(row["id"]) for row in rows]
+            active_task_agents = set()
+            if agent_ids:
+                placeholders = ",".join("?" for _ in agent_ids)
+                active_task_agents = {
+                    str(row["agent_id"])
+                    for row in conn.execute(
+                        f"""
+                        SELECT DISTINCT agent_id
+                        FROM wb_main_agent_task
+                        WHERE agent_id IN ({placeholders})
+                          AND status IN ('queued', 'running')
+                        """,
+                        agent_ids,
+                    ).fetchall()
+                }
+            last_messages = {}
+            if agent_ids:
+                placeholders = ",".join("?" for _ in agent_ids)
+                last_rows = conn.execute(
+                    f"""
+                    SELECT m.agent_id, m.role, m.content, m.created
+                    FROM wb_main_agent_message m
+                    JOIN (
+                        SELECT agent_id, MAX(rowid) AS rowid
+                        FROM wb_main_agent_message
+                        WHERE agent_id IN ({placeholders})
+                        GROUP BY agent_id
+                    ) latest ON latest.rowid=m.rowid
+                    """,
+                    agent_ids,
+                ).fetchall()
+                last_messages = {
+                    row["agent_id"]: {
+                        "role": row["role"],
+                        "content": main_agent_outputs._preview(
+                            str(row["content"] or ""), 300,
+                        ),
+                        "created": row["created"],
+                    }
+                    for row in last_rows
+                }
             items = []
             for row in rows:
-                row = _reconcile_agent_workspace(conn, row, allow_git_scan=False)
                 row = _reconcile_main_agent_queue_state(conn, row, wb_scheduler)
-                item = _public_agent(row)
+                try:
+                    context = json.loads(str(row["context_json"] or "{}"))
+                except (TypeError, json.JSONDecodeError):
+                    context = {}
+                item = _public_agent(
+                    row,
+                    workspace_exists=_cached_workspace_exists(row, context),
+                )
+                item.pop("context_packet", None)
+                item.pop("context_json", None)
+                item.pop("context_notes", None)
                 item["queue_status"] = _agent_queue_status(conn, item)
                 _live_phase(conn, item)
-                _attach_cleanup_state(conn, item)
-                item["effective_model"] = _agent_effective_model(catalog, item)
-                last = conn.execute(
-                    """
-                    SELECT role, content, created FROM wb_main_agent_message
-                    WHERE agent_id=? ORDER BY rowid DESC LIMIT 1
-                    """,
-                    (item["id"],),
-                ).fetchone()
-                item["last_message"] = dict(last) if last else None
+                requirement_state = requirement_states.get(
+                    item["requirement_id"], {},
+                )
+                item["requirement_status"] = requirement_state.get("status", "")
+                item["requirement_pr_state"] = requirement_state.get("pr_state", "")
+                active = (
+                    item["status"] in ("queued", "running")
+                    or item["id"] in active_task_agents
+                )
+                completed = (
+                    item["requirement_status"] == "done"
+                    and item["requirement_pr_state"] == "merged"
+                )
+                item["cleanup_active"] = active
+                item["can_cleanup"] = bool(
+                    completed and item["workspace_exists"] and not active
+                )
+                item["can_clear_conversation"] = bool(
+                    completed and item.get("workspace_released") and not active
+                )
+                item["effective_model"] = (
+                    str(item.get("model") or "").strip()
+                    or rule_models.get(
+                        (str(item.get("executor_kind") or ""), str(item.get("executor_id") or "")),
+                        "",
+                    )
+                )
+                item["last_message"] = last_messages.get(item["id"])
                 items.append(item)
+            main_agent_workspaces.request_calibration(connect, rows)
             return {"items": items, "counts": counts}
 
     @router.post("/main-agents/sync")
@@ -7048,10 +7260,10 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
             if not row:
                 raise HTTPException(404, "主 Agent 会话不存在")
-            agent = _reconcile_agent_workspace(conn, row)
+            agent = dict(row)
             if _agent_has_active_execution(conn, agent_id, agent["status"]):
                 raise HTTPException(409, "主 Agent 正在执行，完成后再删除。")
-            
+            main_agent_outputs.cleanup_agent(conn, agent_id)
             attachments.delete_agent_attachments(conn, agent_id)
             conn.execute("DELETE FROM wb_main_agent_event WHERE agent_id=?", (agent_id,))
             conn.execute("DELETE FROM wb_main_agent_task WHERE agent_id=?", (agent_id,))
@@ -7356,6 +7568,12 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
         except worktree_ops.WorktreeCancelRejectedError as exc:
             raise HTTPException(409, str(exc)) from exc
 
+    @router.get("/main-agents/{agent_id}/timeline")
+    def get_timeline(agent_id: str, cursor: str = "", before: int = 0,
+                     before_event: int = 0, limit: int = 40):
+        with connect() as conn:
+            return timeline.read(conn, agent_id, cursor, before, before_event, limit)
+
     @router.get("/main-agents/{agent_id}")
     def get_main_agent(agent_id: str, reconcile: bool = False):
         with connect() as conn:
@@ -7398,7 +7616,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
         prompt_id: str,
         payload: UserInputAnswerPayload,
     ):
-        with turn_lock, connect() as conn:
+        with turn_lock_for(agent_id), connect() as conn:
             agent_row = conn.execute(
                 "SELECT * FROM wb_main_agent WHERE id=?",
                 (agent_id,),
@@ -7450,6 +7668,16 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                 "answered": timestamp,
             }
 
+    @router.get("/main-agents/{agent_id}/outputs/{output_id}")
+    def get_main_agent_output(agent_id: str, output_id: str, offset: int = 0, limit: int = 20000):
+        with connect() as conn:
+            output = main_agent_outputs.read_output(
+                conn, agent_id, output_id, offset=offset, limit=limit,
+            )
+        if not output:
+            raise HTTPException(404, "工具输出原文不存在或已清理")
+        return output
+
     @router.get("/main-agents/{agent_id}/tasks/{task_id}")
     def get_subtask_progress(agent_id: str, task_id: str, after_rowid: int = 0):
         with connect() as conn:
@@ -7476,10 +7704,14 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                     (timestamp, timestamp, agent_id),
                 )
                 conn.commit()
-            return _public_agent_with_model(
-                conn,
-                conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
-            )
+            return _archive_state(conn, agent_id)
+
+    def _archive_state(conn, agent_id):
+        item = dict(conn.execute(
+            "SELECT id, archived_at, updated FROM wb_main_agent WHERE id=?", (agent_id,)
+        ).fetchone())
+        item["archived"] = bool(item["archived_at"])
+        return item
 
     @router.post("/main-agents/{agent_id}/restore")
     def restore_main_agent(agent_id: str):
@@ -7493,11 +7725,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                     (now(), agent_id),
                 )
                 conn.commit()
-            return _public_agent_with_model(
-                conn,
-                conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone(),
-                catalog=catalog,
-            )
+            return _archive_state(conn, agent_id)
 
     @router.put("/main-agents/{agent_id}/permissions")
     def update_main_agent_permissions(
@@ -7745,111 +7973,163 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
         attachment_ids = [str(item).strip() for item in (payload.attachment_ids or []) if str(item).strip()]
         if not content and not attachment_ids:
             raise HTTPException(400, "请输入消息内容或至少上传一个附件。")
-        with turn_lock, connect() as conn:
-            row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
-            if not row:
-                raise HTTPException(404, "主 Agent 会话不存在")
-            row = _reconcile_main_agent_queue_state(conn, row, wb_scheduler)
-            agent = _reconcile_agent_workspace(conn, row)
-            if agent["archived_at"]:
-                raise HTTPException(409, "主 Agent 会话已归档，请先恢复后再发送消息。")
-            conn.commit()
-            busy = agent["status"] in ("queued", "running")
-            active_queue_id = str(agent.get("queue_id") or "")
-            if (
-                not busy
-                and active_queue_id
-                and hasattr(wb_scheduler, "is_queue_active")
-                and wb_scheduler.is_queue_active(active_queue_id)
-            ):
-                raise HTTPException(409, "主 Agent 正在收尾上一次执行，请稍后发送。")
-            if agent["run_status"] == "cancelling" or (busy and wb_scheduler.is_cancelled(agent["queue_id"])):
-                raise HTTPException(409, "主 Agent 正在取消执行，请稍后发送。")
-            if not agent["executor_kind"] or not agent["executor_id"]:
-                raise HTTPException(409, "请先为主 Agent 选择一个 CLI 执行器。")
-            if agent.get("workspace_released"):
-                raise HTTPException(409, "工作树已清理，请先换绑。")
-            requirement = {"repo": agent["repo_root"], "worktree": agent["worktree_path"], "branch": agent["branch"]}
-            _validate_bound_workspace(requirement)
-            _, _, _, reasoning_effort, execution_mode, _ = _validate_selection(
-                conn,
-                ExecutorChoice(
-                    kind=agent["executor_kind"],
-                    executor_id=agent["executor_id"],
-                    model=agent["model"],
-                    reasoning_effort=agent.get("reasoning_effort") or "",
-                    override_defaults=True,
-                ),
-                requested_execution_mode=str(agent.get("execution_mode") or ""),
-                turn_reasoning_effort=payload.reasoning_effort,
-            )
-            harness_type = (
-                agent.get("harness_type")
-                or _harness_type_for(agent["executor_kind"], agent["executor_id"], _resolve_cli_base_id(conn, agent["executor_id"]) if agent["executor_kind"] == "cli" else "")
-            )
-            mode_changed = execution_mode != (agent.get("execution_mode") or "code")
-            message_id = str(uuid4())
-            timestamp = now()
-            bound_attachments: list[dict] = []
-            if attachment_ids:
+        message_id = str(uuid4())
+        timestamp = now()
+        with turn_lock_for(agent_id):
+            queue_id = ""
+            with connect() as conn:
+                row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
+                if not row:
+                    raise HTTPException(404, "主 Agent 会话不存在")
+                row = _reconcile_main_agent_queue_state(conn, row, wb_scheduler)
+                agent = dict(row)
+                if agent["archived_at"]:
+                    raise HTTPException(409, "主 Agent 会话已归档，请先恢复后再发送消息。")
+                conn.commit()
+                busy = agent["status"] in ("queued", "running")
+                active_queue_id = str(agent.get("queue_id") or "")
+                if (
+                    not busy
+                    and active_queue_id
+                    and hasattr(wb_scheduler, "is_queue_active")
+                    and wb_scheduler.is_queue_active(active_queue_id)
+                ):
+                    raise HTTPException(409, "主 Agent 正在收尾上一次执行，请稍后发送。")
+                if agent["run_status"] == "cancelling" or (busy and wb_scheduler.is_cancelled(agent["queue_id"])):
+                    raise HTTPException(409, "主 Agent 正在取消执行，请稍后发送。")
+                if not agent["executor_kind"] or not agent["executor_id"]:
+                    raise HTTPException(409, "请先为主 Agent 选择一个 CLI 执行器。")
                 try:
-                    bound_attachments = attachments.bind_attachments_to_message(
-                        conn, agent_id, attachment_ids, message_id
+                    context = json.loads(agent.get("context_json") or "{}")
+                except (TypeError, json.JSONDecodeError):
+                    context = {}
+                if isinstance(context, dict) and context.get("released_at"):
+                    raise HTTPException(409, "工作树已清理，请先换绑。")
+                base_executor_id = (
+                    _resolve_cli_base_id(conn, agent["executor_id"])
+                    if agent["executor_kind"] == "cli"
+                    else ""
+                )
+                harness_type = agent.get("harness_type") or _harness_type_for(
+                    agent["executor_kind"],
+                    agent["executor_id"],
+                    base_executor_id,
+                )
+                stored_rule = None
+                if agent["executor_kind"] == "cli":
+                    stored_rule = conn.execute(
+                        "SELECT reasoning_effort FROM wb_main_agent_rule WHERE kind='cli' AND executor_id=?",
+                        (agent["executor_id"],),
+                    ).fetchone()
+                reasoning_effort = (
+                    payload.reasoning_effort.strip()
+                    if payload.reasoning_effort is not None
+                    else (
+                        str(agent.get("reasoning_effort") or "").strip()
+                        or str((stored_rule["reasoning_effort"] if stored_rule else "") or "").strip()
+                        or "low"
                     )
-                except ValueError as exc:
-                    raise HTTPException(400, str(exc)) from None
-            metadata: dict = {"reasoning_effort": reasoning_effort}
-            if bound_attachments:
-                metadata["attachments"] = [_public_attachment(item) for item in bound_attachments]
-            queue_id = agent["queue_id"]
-            if not busy:
-                queue_item = wb_scheduler.enqueue(
-                    kind="main_agent",
-                    item_id=agent_id,
-                    repository_id=agent["repository_id"] or "main-agent",
-                    runner=lambda: drain_turns(agent_id),
-                    attempt_id=message_id,
-                    exclusive_write=False,
-                    request_id=message_id,
-                    summary=f"主 Agent：{agent['requirement_title']}",
                 )
-                queue_id = queue_item["id"]
+                if payload.reasoning_effort is not None:
+                    catalog = executor_catalog(conn, added_only=True)
+                    selected = _find_executor(
+                        catalog, agent["executor_kind"], agent["executor_id"],
+                    )
+                    requested_effort = payload.reasoning_effort.strip()
+                    if selected and (
+                        not selected.get("supports_reasoning_effort")
+                        or requested_effort not in (selected.get("reasoning_efforts") or [])
+                    ):
+                        raise HTTPException(422, "当前执行器不支持所选思考强度。")
+                if not busy:
+                    queue_id = scheduler_module.new_queue_id()
+                    conn.execute(
+                        """
+                        UPDATE wb_main_agent
+                        SET execution_mode=?, harness_type=?, status='queued', run_status='queued',
+                            run_started='', run_finished='', external_turn_id='', last_error='',
+                            updated=?, queue_id=?
+                        WHERE id=? AND archived_at='' AND status NOT IN ('queued','running')
+                        """,
+                        (
+                            agent.get("execution_mode") or "code",
+                            harness_type,
+                            timestamp,
+                            queue_id,
+                            agent_id,
+                        ),
+                    )
+                    if conn.execute("SELECT changes()").fetchone()[0] != 1:
+                        raise HTTPException(409, "会话状态已变化，请刷新后重新发送。")
+                else:
+                    queue_id = str(agent.get("queue_id") or "")
+                bound_attachments: list[dict] = []
+                if attachment_ids:
+                    try:
+                        bound_attachments = attachments.bind_attachments_to_message(
+                            conn, agent_id, attachment_ids, message_id
+                        )
+                    except ValueError as exc:
+                        raise HTTPException(400, str(exc)) from None
+                metadata: dict = {"reasoning_effort": reasoning_effort}
+                if bound_attachments:
+                    metadata["attachments"] = [_public_attachment(item) for item in bound_attachments]
                 conn.execute(
-                    """
-                    UPDATE wb_main_agent
-                    SET execution_mode=?, harness_type=?, status='queued', run_status='queued',
-                        run_started='', run_finished='', external_session_id=?, external_turn_id='',
-                        last_error='', updated=?, queue_id=?
-                    WHERE id=?
-                    """,
-                    (
-                        execution_mode,
-                        harness_type,
-                        "" if mode_changed else (agent.get("external_session_id") or ""),
-                        timestamp,
-                        queue_id,
-                        agent_id,
-                    ),
+                    "INSERT INTO wb_main_agent_followup(id, agent_id, content, created, metadata) VALUES(?,?,?,?,?)",
+                    (message_id, agent_id, content, timestamp, json.dumps(metadata, ensure_ascii=False)),
                 )
-            conn.execute(
-                "INSERT INTO wb_main_agent_followup(id, agent_id, content, created, metadata) VALUES(?,?,?,?,?)",
-                (message_id, agent_id, content, timestamp, json.dumps(metadata, ensure_ascii=False)),
-            )
-            conn.commit()
-            return {
-                "message_id": message_id,
-                "queue_id": queue_id,
-                "status": "queued",
-                "followup": busy,
-                "delivery": (
-                    "steer" if busy and harness_type == HARNESS_CODEX
-                    else "queue" if busy
-                    else "start"
-                ),
-            }
+                conn.commit()
+            if not busy:
+                try:
+                    wb_scheduler.enqueue(
+                        kind="main_agent",
+                        item_id=agent_id,
+                        repository_id=agent["repository_id"] or "main-agent",
+                        runner=lambda: drain_turns(agent_id),
+                        queue_id=queue_id,
+                        attempt_id=message_id,
+                        exclusive_write=False,
+                        request_id=message_id,
+                        summary=f"主 Agent：{agent['requirement_title']}",
+                    )
+                except Exception as exc:
+                    error = _redact(str(exc) or exc.__class__.__name__)
+                    with connect() as conn:
+                        conn.execute(
+                            """
+                            UPDATE wb_main_agent
+                            SET status='error', run_status='failed', last_error=?,
+                                queue_id='', updated=?
+                            WHERE id=?
+                            """,
+                            (error, now(), agent_id),
+                        )
+                        _insert_message(
+                            conn,
+                            agent_id,
+                            "system",
+                            f"消息已保存，但启动执行失败：{error}",
+                            {"event": "enqueue_error"},
+                        )
+                        conn.commit()
+                    raise HTTPException(
+                        503,
+                        f"消息已保存（{message_id}），但启动执行失败：{error}",
+                    ) from exc
+        return {
+            "message_id": message_id,
+            "queue_id": queue_id,
+            "status": "queued",
+            "followup": busy,
+            "delivery": (
+                "steer" if busy and harness_type == HARNESS_CODEX
+                else "queue" if busy
+                else "start"
+            ),
+        }
 
     def cancel_turns(agent_id: str, expected_queue_id: str = ""):
-        with turn_lock, connect() as conn:
+        with turn_lock_for(agent_id), connect() as conn:
             row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
             if not row:
                 raise HTTPException(404, "主 Agent 会话不存在")
