@@ -2,7 +2,7 @@ import {request as agentRequest} from './main-agents.js'
 import {
   COLUMNS, PRIORITIES, PRIORITY_LABELS, STATUS_LABELS,
   agentConnection, claimBranchName, decompositionAgentOptions, decompositionPayload, moveCard,
-  githubAutoSyncWarning, kanbanCacheKey, parseTags, sortCards, visibleCards,
+  githubAutoSyncWarning, kanbanCacheKey, kanbanPrDetails, parseTags, sortCards, visibleCards,
 } from './kanban-model.js'
 import {createGitHubPR} from './github-pr.js'
 
@@ -124,7 +124,7 @@ export function createKanban(React, glass, request, Choice) {
   const btn = (label, onClick, props = {}) => h(Button, {type: 'button', onClick, ...props}, label)
   const GitHubPR = createGitHubPR(React, glass, request, Choice)
 
-  function Card({card, onEdit, onMove, onClaim, onOpenConflictAgent, onSession, onDragStart, onDragOver, onDrop, dragging, dropBefore, blockedBy = []}) {
+  function Card({card, onEdit, onMove, onClaim, onOpenPr, onSession, onDragStart, onDragOver, onDrop, dragging, dropBefore, blockedBy = []}) {
     const repoName = pathName(card.repo)
     return h('article', {
       className: 'kanban-card' + (dragging ? ' dragging' : '') + (dropBefore ? ' drop-before' : ''),
@@ -132,7 +132,7 @@ export function createKanban(React, glass, request, Choice) {
       'aria-label': `编辑需求 ${card.title}`,
       onClick: () => onEdit(card),
       onKeyDown: event => {
-        if (event.key === 'Enter' || event.key === ' ') {
+        if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) {
           event.preventDefault()
           onEdit(card)
         }
@@ -170,7 +170,10 @@ export function createKanban(React, glass, request, Choice) {
         card.assignee ? card.assignee.slice(0, 1).toLocaleUpperCase() : '·',
         h('small', null, card.assignee || '未指派')),
       h('div', {className: 'kanban-card-actions'},
-        card.status === 'ready' && h('button',{type:'button',className:'kanban-claim-btn',title:'将此 PR 描述注入冲突合并 Agent 上下文并处理合并冲突',onClick:event=>{event.stopPropagation();onOpenConflictAgent?.(card)}},'PR'),
+        card.status === 'ready' && h('button', {
+          type: 'button', className: 'kanban-claim-btn', title: '查看 PR 详情', 'aria-haspopup': 'dialog',
+          onClick: event => { event.stopPropagation(); onOpenPr(card) },
+        }, 'PR'),
         card.status === 'backlog' && h('button', {type: 'button', className: 'kanban-claim-btn',
           disabled: blockedBy.length > 0,
           title: blockedBy.length
@@ -230,10 +233,11 @@ export function createKanban(React, glass, request, Choice) {
               h('i', {'aria-hidden': true}))))))
   }
 
-  return function Kanban({models, onOpenMainAgent, onOpenConflictAgent, onGuide, onGit} = {}) {
+  return function Kanban({models, onOpenMainAgent, onGuide, onGit} = {}) {
     const [cards, setCards] = useState(null)
     const [query, setQuery] = useState('')
     const [editing, setEditing] = useState(null)
+    const [prDetails, setPrDetails] = useState(null)
     const [confirm, setConfirm] = useState(null)
     const [busy, setBusy] = useState(false)
     const [action, setAction] = useState('')
@@ -282,7 +286,7 @@ export function createKanban(React, glass, request, Choice) {
     const selectedAgent = (profiles || []).find(profile =>
       profile.id === agentId && profile.key && String(profile.model || '').trim())
     pollingPaused.current = busy || claimBusy || nameBusy || syncBusy || trashBusy
-      || !!restoreBusy || trashClearBusy || !!editing || !!claiming || !!confirm || trashOpen
+      || !!restoreBusy || trashClearBusy || !!editing || !!prDetails || !!claiming || !!confirm || trashOpen
 
     useEffect(() => {
       let live = true
@@ -896,7 +900,8 @@ export function createKanban(React, glass, request, Choice) {
         h('div', {className: 'kanban-cards'},
           grouped[column.id].map(card => h(Card, {key: card.id, card,
             blockedBy: pendingDependencies(card),
-            onEdit: openEdit, onMove: shift, onClaim: openClaim, onOpenConflictAgent, onSession: onOpenMainAgent && openSession,
+            onEdit: openEdit, onMove: shift, onClaim: openClaim, onOpenPr: card => setPrDetails(kanbanPrDetails(card)),
+            onSession: onOpenMainAgent && openSession,
             onDragStart, onDragOver: onCardDragOver,
             onDrop: (event, status, before) => onDrop(event, status, before),
             dragging: dragging === card.id,
@@ -905,6 +910,12 @@ export function createKanban(React, glass, request, Choice) {
             !boardRepo ? '请先选择项目仓库'
               : cards === null ? '正在读取当前项目需求…'
               : query ? '没有匹配的需求' : '暂无需求，点击 + 新建'))))),
+      h(Modal, {className: 'fp-dialog kanban-dialog', open: !!prDetails, title: prDetails?.heading,
+        onOpenChange: open => { if (!open) setPrDetails(null) },
+        footer: btn('关闭', () => setPrDetails(null))},
+      h('div', {className: 'kanban-form'},
+        h('div', {className: 'github-pr-hero-title'}, h('strong', null, prDetails?.title)),
+        h('pre', {className: 'github-pr-description'}, prDetails?.body))),
       h(Modal, {className: 'fp-dialog kanban-dialog', open: !!editing, title: dialogTitle,
         closeButton: false, dismissible: !busy,
         onOpenChange: open => { if (!open) close() },

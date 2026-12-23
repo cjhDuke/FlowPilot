@@ -49,6 +49,7 @@ export function createConflictAgent(React, glass, Choice, request) {
     const [pullBusy, setPullBusy] = useState(false)
     const [batchBusy, setBatchBusy] = useState(false)
     const [selectedId, setSelectedId] = useState('')
+    const [showArchived, setShowArchived] = useState(false)
     const [detail, setDetail] = useState(null)
     const selection = useRef(0)
     const detailPane = useRef(null)
@@ -383,6 +384,36 @@ export function createConflictAgent(React, glass, Choice, request) {
         setError(problem.message)
       }
     }
+    const archive = async restore => {
+      if (!detail || running(detail.status)) return
+      try {
+        const action = restore ? 'restore' : 'archive'
+        const value = packSession(await request(
+          `/conflict-agents/sessions/${encodeURIComponent(detail.id)}/${action}`,
+          {method: 'POST', body: '{}'},
+        ))
+        setDetail(value)
+        await refresh()
+      } catch (problem) { setError(problem.message) }
+    }
+    const deleteConversation = async forceRelease => {
+      if (!detail || running(detail.status)) return
+      try {
+        await request(`/conflict-agents/sessions/${encodeURIComponent(detail.id)}${forceRelease ? '?force_release_lock=true' : ''}`, {method: 'DELETE'})
+        selection.current++
+        setDetail(null)
+        setSelectedId('')
+        setError('')
+        await Promise.all([refresh(), refreshPulls()])
+      } catch (problem) {
+        if (!forceRelease && String(problem.message).includes('仓库锁')
+          && window.confirm('此会话仍持有远端仓库锁。强制释放锁并删除对话？')) {
+          await deleteConversation(true)
+          return
+        }
+        setError(problem.message)
+      }
+    }
     const accept = async () => {
       if (!detail || merging || running(detail.status)) return
       const version = selection.current
@@ -558,7 +589,8 @@ export function createConflictAgent(React, glass, Choice, request) {
             onClick: startBatch,
           }, batchBusy ? '正在创建批次…' : '开始批量处理'))),
       h('div', {className: 'ca-workspace'},
-        !!sessions.length && h('aside', {className: 'ca-sessions'}, sessions.map(session =>
+        !!sessions.length && h('aside', {className: 'ca-sessions'},
+          ...sessions.filter(session => !session.archived).map(session =>
           h('button', {
             type: 'button', key: session.id,
             className: session.id === selectedId ? 'active' : '',
@@ -570,7 +602,12 @@ export function createConflictAgent(React, glass, Choice, request) {
           h('small', {className: 'ca-state-' + session.status},
             conflictStatusLabel(session.status),
             session.batch_total > 1 && ` · 批次 ${session.batch_position}/${session.batch_total}`,
-            session.worktree_deleted ? ' · 工作树已清理' : '')))),
+            session.worktree_deleted ? ' · 工作树已清理' : ''))),
+          h('button', {type: 'button', className: 'ca-archive-toggle', 'aria-expanded': showArchived, onClick: () => setShowArchived(value => !value)}, `${showArchived ? '收起' : '展开'}已归档（${sessions.filter(session => session.archived).length}）`),
+          showArchived && sessions.filter(session => session.archived).map(session => h('button', {
+            type: 'button', key: session.id, className: session.id === selectedId ? 'active' : '', onClick: () => load(session.id),
+          }, h('strong', null, `${session.pr_number ? 'PR #' + session.pr_number + ' · ' : ''}${session.pr_title || session.requirement_title || session.title || '未命名会话'}`),
+          h('small', null, `${session.branch || ''} · ${conflictStatusLabel(session.status)} · 已归档`)))),
         !detail && cli && h('div', {
           className: 'ca-welcome', style: {gridColumn: sessions.length ? 'auto' : '1 / -1'},
         },
@@ -578,7 +615,7 @@ export function createConflictAgent(React, glass, Choice, request) {
             h('strong', null, sessions.length ? '选择一个合并会话' : '暂无合并会话'),
             h('p', null, sessions.length
               ? '从列表打开会话，查看 PR 详情和执行记录。'
-              : '从上方同步远端 PR 并勾选批次，或从需求看板进入已有 PR。')),
+              : '打开「远端 PR」，同步后选择需要处理的 PR。')),
           onOpenKanban && h(Button, {
             type: 'button', size: 'sm', onClick: onOpenKanban,
           }, '打开需求看板')),
@@ -588,6 +625,8 @@ export function createConflictAgent(React, glass, Choice, request) {
               h('strong', null, `PR #${detail.pr_number || '—'} · ${detail.pr_title || detail.requirement_title || ''}`),
               h('span', {className: 'ca-state-' + detail.status}, conflictStatusLabel(detail.status))),
             h('p', {className: 'ca-branch'}, `${detail.pr_head_ref || detail.branch || ''} → ${detail.base_branch || 'main'}`),
+            detail.external_session_id && h('span', {className: 'ca-session-badge'}, '支持续聊'),
+            detail.context_summary && h('details', {className: 'ca-memory'}, h('summary', null, '工作记忆摘要'), h('p', null, detail.context_summary)),
             canAccept && h('div', {className: 'ca-review'},
               h('strong', {role: 'status'}, detail.triage?.status === 'skipped' ? '无需解决冲突' : '冲突已处理'),
               (detail.delivery_pr_url || detail.pr_url) && h('a', {
@@ -618,7 +657,7 @@ export function createConflictAgent(React, glass, Choice, request) {
                     ? h('a', {href: detail.delivery_pr_url, target: '_blank', rel: 'noreferrer'}, '#' + detail.delivery_pr_number)
                     : '#' + detail.delivery_pr_number),
                 h('p', null, detail.pr_body || '（无 PR 描述）'),
-                h('code', null, detail.worktree_path || '', detail.worktree_deleted || detail.worktree_exists === false ? ' · 已删除' : ''))),
+                h('code', null, detail.worktree_path || '', detail.worktree_deleted ? ' · 工作树已清理' : !detail.worktree_path ? '工作树待按需创建' : detail.worktree_exists === false ? ' · 工作树缺失（执行时自动重建）' : ''))),
             h('details', {className: 'ca-fold' + (lock?.lost ? ' ca-warning' : ''), key: String(!!lock?.lost), open: !!lock?.lost},
               h('summary', null, '仓库锁', h('span', null, lock ? (lock.lost ? '已失联' : `使用中 · ${lock.phase}`) : '本会话未持锁')),
               h(Button, {type: 'button', size: 'sm', disabled: lockBusy, onClick: () => lockRequest()},
@@ -646,8 +685,12 @@ export function createConflictAgent(React, glass, Choice, request) {
             onRun: run, onStop: cancel, busy: busy || merging, stopping,
             blocked: batchBlocked, error,
           }),
-          canComplete && h('div', {className: 'ca-actions'},
-            h(Button, {
+          h('div', {className: 'ca-actions'},
+            h(Button, {type: 'button', disabled: running(detail.status), onClick: () => archive(Boolean(detail.archived))}, detail.archived ? '恢复对话' : '归档对话'),
+            h(Button, {type: 'button', disabled: running(detail.status), onClick: () => window.confirm(
+              `确定删除此对话？${detail.source_kind === 'github_pr' ? '远端 PR 会话会同步清理临时工作树与临时分支。' : '需求会话会保留需求工作树。'}`
+            ) && deleteConversation(false)}, '删除对话'),
+            canComplete && h(Button, {
               type: 'button',
               onClick: () => window.confirm(
                 '核对远端合并状态并清理工作树 ' + detail.worktree_path

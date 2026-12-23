@@ -1,8 +1,9 @@
+import {createAgentReply} from './agent-reply.js'
 export const conflictRunning = status => status === 'queued' || status === 'running'
 
 export function conflictReviewQueue(sessions) {
   return sessions.filter(session =>
-    session.status === 'awaiting_acceptance' && session.pr_state !== 'merged')
+    !session.archived && session.status === 'awaiting_acceptance' && session.pr_state !== 'merged')
 }
 
 export function createConflictFeedback(React, {Button}, request) {
@@ -15,7 +16,7 @@ export function createConflictFeedback(React, {Button}, request) {
     const refresh = useCallback(async () => {
       const version = ++issued.current
       try {
-        const result = await request('/conflict-agents/sessions')
+        const result = await request('/conflict-agents/sessions?include_archived=1')
         if (version === issued.current) {
           setSessions(result.sessions)
           setProblem('')
@@ -57,10 +58,18 @@ export function createConflictFeedback(React, {Button}, request) {
 
 export function createConflictChat(React, {Button}) {
   const {createElement: h, useEffect, useRef, useState} = React
+  const AgentReply = createAgentReply(React)
   const timeLabel = value => value && new Date(value).toLocaleTimeString('zh-CN', {hour12: false})
   const kindLabels = {
     tool_call: '工具', tool_result: '结果', command: '命令', file_change: '文件',
     thinking: '思考', error: '错误', result: '结果', text: '输出',
+  }
+
+  function eventDetail(event) {
+    const data = typeof event.data === 'string' ? JSON.parse(event.data) : event.data
+    if (data?.stream !== 'stderr' || !data.raw) return event.detail
+    if (!data.truncated) return data.raw
+    return [data.raw, '…（日志已截断，以下为末尾诊断）', event.detail].join('\n')
   }
 
   function messageBody(message) {
@@ -82,6 +91,15 @@ export function createConflictChat(React, {Button}) {
     const [expanded, setExpanded] = useState(false)
     const {messages, events} = session
     const last = events.at(-1)
+    const waiting = session.status === 'awaiting_acceptance'
+    const history = []
+    const visible = messages.filter(message => {
+      if (message.role !== 'system' || !message.metadata) return true
+      const meta = typeof message.metadata === 'string' ? JSON.parse(message.metadata) : message.metadata
+      if (!['pr_context_injected', 'awaiting_acceptance'].includes(meta.event)) return true
+      history.push(message)
+      return false
+    })
     const running = conflictRunning(session.status)
     const disabled = busy || running || blocked || session.pr_state === 'merged'
       || session.status === 'merged_cleaned'
@@ -95,16 +113,19 @@ export function createConflictChat(React, {Button}) {
         const el = event.currentTarget
         follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40
       }},
-      ...messages.map(message => h('article', {
+      ...visible.map(message => h('article', {
         key: message.id, className: 'ma-message ma-message-' + message.role,
       },
       h('div', {className: 'ma-message-head'},
         h('strong', null, message.role === 'user' ? '你'
           : message.role === 'assistant' ? '冲突合并 Agent' : '系统'),
         h('time', null, timeLabel(message.created))),
-      h('div', {className: 'ma-message-body'}, messageBody(message)))),
-      events.length > 0 && h('details', {className: 'ca-events ca-chat-log'},
-        h('summary', null, `执行过程 · ${events.length} 条记录`),
+      message.role === 'assistant'
+        ? h(AgentReply, {text: message.content})
+        : h('div', {className: 'ma-message-body'}, messageBody(message)))),
+      (events.length > 0 || history.length > 0) && h('details', {className: 'ca-fold ca-chat-log'},
+        h('summary', null, events.length ? `执行过程 · ${events.length} 条记录` : '系统消息'),
+        history.map(item => h('p', {key: item.id}, timeLabel(item.created), ' · ', messageBody(item))),
         events.length > 15 && h(Button, {type: 'button', size: 'sm',
           onClick: () => setExpanded(value => !value),
         }, expanded ? '仅显示最近 15 条' : '展开全部记录'),
@@ -112,7 +133,11 @@ export function createConflictChat(React, {Button}) {
           h('details', {key: event.id, className: 'ca-event'},
             h('summary', null, [timeLabel(event.created), kindLabels[event.kind], event.title]
               .filter(Boolean).join(' · ')),
-            event.detail && h('pre', null, event.detail))))),
+            event.detail && h('pre', null, eventDetail(event)))))),
+      error && h('p', {className: 'ca-error', role: 'alert'}, error),
+      session.pr_state !== 'merged' && session.status !== 'merged_cleaned' &&
+      h(waiting ? 'details' : 'div', {className: waiting ? 'ca-fold ca-retry' : 'ca-input'},
+      waiting && h('summary', null, '补充说明并重新处理'),
       h('form', {className: 'ma-composer', onSubmit: event => {
         event.preventDefault()
         if (!disabled) onRun()
@@ -133,7 +158,6 @@ export function createConflictChat(React, {Button}) {
           }
         },
       }),
-      error && h('p', {className: 'ca-error', role: 'alert'}, error),
       h('div', {className: 'ma-composer-foot'},
         h('span', null),
         h('div', {className: 'ma-composer-actions'},
@@ -143,6 +167,6 @@ export function createConflictChat(React, {Button}) {
                 busy ? '正在发送…' : blocked ? '等待前一条验收并合并'
                   : session.status === 'awaiting_acceptance' ? '重新处理并测试'
                     : session.status === 'failed' || session.status === 'cancelled' ? '重新执行'
-                      : '开始解决冲突')))))
+                      : '开始解决冲突'))))))
   }
 }

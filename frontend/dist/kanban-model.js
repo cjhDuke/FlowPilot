@@ -15,6 +15,15 @@ export const PRIORITY_LABELS = Object.fromEntries(PRIORITIES.map(item => [item.v
 export const STATUS_LABELS = Object.fromEntries(COLUMNS.map(item => [item.id, item.label]))
 const STATUS_ORDER = Object.fromEntries(COLUMNS.map((item, index) => [item.id, index]))
 
+export function kanbanPrDetails(card) {
+  const number = card.pr_number ?? card.pr_url?.match(/\/pull\/(\d+)(?:[/?#]|$)/)?.[1]
+  return {
+    heading: number ? `PR #${number}` : 'PR 详情（暂无编号）',
+    title: card.pr_title?.trim() || '暂无 PR 标题',
+    body: card.pr_body?.trim() ? card.pr_body : '暂无 PR 说明',
+  }
+}
+
 export function githubAutoSyncWarning(status) {
   const error = String(status?.last_error || '').trim()
   if (!error) return ''
