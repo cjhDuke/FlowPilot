@@ -30,6 +30,14 @@ def _git(repo: Path, *args: str) -> str:
     return res.stdout.strip()
 
 
+def _link_directory(source: Path, target: Path) -> None:
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(source), str(target))
+    else:
+        os.symlink(source, target, target_is_directory=True)
+
+
 @pytest.fixture
 def repo(tmp_path: Path) -> Path:
     r = tmp_path / "repo"
@@ -89,6 +97,37 @@ def test_detached_head_worktree_can_be_deleted(repo: Path, tmp_path: Path):
     assert state["git_registered"] is False
     assert (repo / ".venv" / "marker.txt").is_file()
     assert result["path"] == str(target.resolve())
+
+
+def test_active_worktree_data_link_is_removed_without_touching_repo(repo: Path, tmp_path: Path):
+    data = repo / "data"
+    data.mkdir()
+    (data / "keep.txt").write_text("important", encoding="utf-8")
+    target = tmp_path / "wt-data-link"
+    git_tree.create_worktree(str(repo), path=str(target), branch="feat/data-link", create=True, start="HEAD")
+    _link_directory(data, target / "data")
+
+    git_tree.delete_worktree(str(repo), path=str(target))
+
+    state = worktree_ops.inspect_worktree_state(repo, target)
+    assert not target.exists()
+    assert state["git_registered"] is False
+    assert (data / "keep.txt").read_text(encoding="utf-8") == "important"
+
+
+def test_dir_only_data_link_is_recovered_safely(repo: Path, tmp_path: Path):
+    data = repo / "data"
+    data.mkdir()
+    (data / "keep.txt").write_text("important", encoding="utf-8")
+    orphan = tmp_path / "wt-orphan-data-link"
+    orphan.mkdir()
+    _link_directory(data, orphan / "data")
+
+    result = git_tree.delete_worktree(str(repo), path=str(orphan))
+
+    assert result.get("recovered") is True
+    assert not orphan.exists()
+    assert (data / "keep.txt").read_text(encoding="utf-8") == "important"
 
 
 def test_locked_worktree_remains_protected_even_with_force(repo: Path, tmp_path: Path):

@@ -58,6 +58,32 @@ def _create_link(source: Path, target: Path) -> None:
         os.symlink(source, target, target_is_directory=True)
 
 
+def _points_into_repo(link_path: Path, main_repo: Path) -> bool:
+    if not _is_link(link_path):
+        return False
+    try:
+        resolved = os.path.normcase(str(link_path.resolve()))
+        norm_main = os.path.normcase(str(main_repo.resolve()))
+        return resolved == norm_main or resolved.startswith(norm_main + os.sep)
+    except OSError:
+        return False
+
+
+def repo_linked_entries(worktree, main_repo) -> list[tuple[str, Path]]:
+    tree = Path(worktree)
+    main = Path(main_repo)
+    if not tree.is_dir():
+        return []
+    entries = []
+    for child in tree.iterdir():
+        if _is_link(child) and _points_into_repo(child, main):
+            try:
+                entries.append((child.name, child.resolve()))
+            except OSError:
+                continue
+    return entries
+
+
 def link_shared_env(main_repo, worktree) -> list[str]:
     """Link missing shared environments from the main checkout into a worktree."""
     main = Path(main_repo).resolve()
@@ -103,12 +129,38 @@ def unlink_shared_env(worktree, *, strict: bool = False) -> list[str]:
 
 
 def unlink_shared_env_for_removal(worktree, main_repo) -> list[str]:
-    """Remove shared-environment links, restoring them if unlinking is incomplete."""
+    """Unlink shared and repository-targeting entries, rolling back on failure."""
+    tree = Path(worktree)
+    candidates: dict[str, tuple[Path, Path | None]] = {}
+    for name in SHARED_DIRS:
+        link_path = tree / name
+        if _is_link(link_path):
+            try:
+                resolved = link_path.resolve()
+            except OSError:
+                resolved = Path(main_repo) / name
+            candidates[os.path.normcase(str(link_path))] = (link_path, resolved)
+    for name, resolved in repo_linked_entries(tree, main_repo):
+        link_path = tree / name
+        candidates[os.path.normcase(str(link_path))] = (link_path, resolved)
+    removed: list[tuple[Path, Path | None]] = []
     try:
-        return unlink_shared_env(worktree, strict=True)
-    except WorktreeRemovalError:
-        link_shared_env(main_repo, worktree)
-        raise
+        for link_path, resolved in candidates.values():
+            if os.name == "nt" and (link_path.is_dir() or getattr(link_path, "is_junction", lambda: False)()):
+                os.rmdir(link_path)
+            else:
+                os.unlink(link_path)
+            removed.append((link_path, resolved))
+    except OSError as error:
+        for link_path, resolved in removed:
+            if resolved is None:
+                continue
+            try:
+                _create_link(resolved, link_path)
+            except OSError:
+                pass
+        raise WorktreeRemovalError(f"无法解除链接 {link_path}（{error}）") from error
+    return [link_path.name for link_path, _ in removed]
 
 
 def unexpected_ignored(worktree, raw: bytes) -> list[str]:
@@ -140,7 +192,7 @@ def is_shared_env_path(worktree, value: str) -> bool:
     parts = [
         part for part in str(value or "").replace("\\", "/").split("/") if part
     ]
-    if not parts or parts[0] not in SHARED_DIRS:
+    if not parts or (parts[0] not in SHARED_DIRS and parts[0] != "data"):
         return False
     return _is_link(Path(worktree) / parts[0])
 

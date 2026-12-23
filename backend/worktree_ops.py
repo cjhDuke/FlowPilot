@@ -227,17 +227,20 @@ def _describe_partial_state(state: dict[str, Any]) -> str:
     return "（真实状态：工作目录与 Git worktree 登记均已移除）"
 
 
-def _inspect_orphaned_dir_blockers(target: Path) -> list[str]:
+def _inspect_orphaned_dir_blockers(target: Path, base: Path | None = None) -> list[str]:
     """Check whether an orphaned directory contains anything besides shared links and Python caches."""
     blockers: list[str] = []
     if not target.is_dir():
         return blockers
+    repo_links = {name for name, _ in worktree_env.repo_linked_entries(target, base)} if base is not None else set()
     for root, dirs, files in os.walk(target, topdown=True, followlinks=False):
         root_path = Path(root)
         keep_dirs: list[str] = []
         for name in sorted(dirs):
             child = root_path / name
             rel = child.relative_to(target).as_posix()
+            if rel in repo_links:
+                continue
             if worktree_env.is_shared_env_path(target, rel) or worktree_env.is_python_cache_path(rel):
                 continue
             if worktree_env._is_link(child):
@@ -248,6 +251,8 @@ def _inspect_orphaned_dir_blockers(target: Path) -> list[str]:
         for name in sorted(files):
             child = root_path / name
             rel = child.relative_to(target).as_posix()
+            if rel in repo_links:
+                continue
             if worktree_env.is_python_cache_path(rel) or worktree_env.is_shared_env_path(target, rel):
                 continue
             blockers.append(rel)
@@ -266,6 +271,21 @@ def _remove_dir_safely(target: Path) -> None:
         return
     if not target.exists():
         return
+
+    for root, dirs, files in os.walk(target, topdown=True, followlinks=False):
+        root_path = Path(root)
+        for name in list(dirs):
+            child = root_path / name
+            if worktree_env._is_link(child):
+                dirs.remove(name)
+                if os.name == "nt":
+                    os.rmdir(child)
+                else:
+                    os.unlink(child)
+        for name in files:
+            child = root_path / name
+            if worktree_env._is_link(child):
+                os.unlink(child)
 
     def _on_error(func, path, exc_info):
         try:
@@ -368,7 +388,7 @@ def _run_removal_pipeline(
         if partial == "dir_only":
             # Git registration already gone, orphaned directory remains.
             if not job.force:
-                blockers = _inspect_orphaned_dir_blockers(target)
+                blockers = _inspect_orphaned_dir_blockers(target, base)
                 if blockers:
                     shown = blockers[:worktree_env.REMOVAL_LIST_LIMIT]
                     lines = ["检测到残留工作树目录（已不在 Git 登记中），但包含以下文件，未强制删除："]

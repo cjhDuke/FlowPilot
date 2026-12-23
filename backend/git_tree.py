@@ -568,19 +568,22 @@ def _github_web(url):
     return ""
 
 
-def _refs(base):
-    fmt = "%(refname)\t%(objectname)\t%(objecttype)\t%(*objectname)"
+def _refs_with_upstream(base):
+    fmt = "%(refname)\t%(objectname)\t%(objecttype)\t%(*objectname)\t%(upstream:short)"
     output = _text(_run(base, ["for-each-ref", f"--format={fmt}",
                                "refs/heads", "refs/remotes", "refs/tags"]))
     refs = []
+    upstreams = {}
     for line in output.splitlines():
         if not line.strip():
             continue
-        refname, sha, kind, peeled = (line.split("\t") + ["", "", "", ""])[:4]
+        refname, sha, kind, peeled, upstream = (line.split("\t") + ["", "", "", "", ""])[:5]
         if refname.endswith("/HEAD"):
             continue
         if refname.startswith("refs/heads/"):
             name, group = refname[len("refs/heads/"):], "branch"
+            if upstream:
+                upstreams[name] = upstream
         elif refname.startswith("refs/remotes/"):
             name, group = refname[len("refs/remotes/"):], "remote"
         elif refname.startswith("refs/tags/"):
@@ -590,7 +593,12 @@ def _refs(base):
         commit = peeled if kind == "tag" and peeled else sha
         refs.append({"name": name, "group": group, "sha": commit, "short": commit[:7]})
     order = {"branch": 0, "remote": 1, "tag": 2}
-    return sorted(refs, key=lambda item: (order[item["group"]], item["name"].casefold()))
+    return sorted(refs, key=lambda item: (order[item["group"]], item["name"].casefold())), upstreams
+
+
+def _refs(base):
+    refs, _ = _refs_with_upstream(base)
+    return refs
 
 
 def _head(base):
@@ -599,15 +607,27 @@ def _head(base):
     return {"sha": sha, "short": sha[:7], "branch": branch, "detached": not branch}
 
 
-def overview(repo=None):
+def _overview_with_upstreams(repo=None):
     base = _repo(repo)
     top = Path(_text(_run(base, ["rev-parse", "--show-toplevel"])).strip())
-    refs = _refs(top)
+    refs, upstreams = _refs_with_upstream(top)
     head = _head(top)
-    dirty = len([line for line in _text(_run(top, ["status", "--porcelain=v1"])).splitlines() if line])
+    worktrees = _worktrees(top)
+    top_resolved = str(top.resolve()).casefold()
+    dirty = None
+    for wt in worktrees:
+        wt_path = wt.get("path", "")
+        if wt_path and not wt.get("bare"):
+            try:
+                if str(Path(wt_path).resolve()).casefold() == top_resolved:
+                    dirty = wt.get("dirty")
+                    break
+            except OSError:
+                pass
+    if dirty is None:
+        dirty = _status(top, str(top)) or 0
     ahead = behind = 0
-    upstream = _text(_run(top, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
-                          check=False)).strip()
+    upstream = upstreams.get(head["branch"], "") if head.get("branch") else ""
     if upstream:
         counts = _text(_run(top, ["rev-list", "--left-right", "--count",
                                   f"HEAD...{upstream}"], check=False)).split()
@@ -621,14 +641,19 @@ def overview(repo=None):
         "key": _repo_key(top),
         "head": head,
         "refs": refs,
-        "worktrees": _worktrees(top),
+        "worktrees": worktrees,
         "dirty": dirty,
         "ahead": ahead,
         "behind": behind,
         "remote": _github_web(remote),
         "remotes": remotes,
         "upstream": upstream,
-    }
+    }, upstreams
+
+
+def overview(repo=None):
+    info, _ = _overview_with_upstreams(repo)
+    return info
 
 
 def _decorations(value):
@@ -837,7 +862,7 @@ def _worktrees(base):
 def _status(base, path):
     if not path or not Path(path).is_dir():
         return None
-    result = _run(Path(path), ["status", "--porcelain=v1"], check=False)
+    result = _run(Path(path), ["status", "--porcelain=v1", "-unormal"], check=False)
     return len([line for line in _text(result).splitlines() if line]) if result.returncode == 0 else None
 
 
@@ -1117,7 +1142,37 @@ _OPERATION_MARKERS = (
 )
 
 
+def _resolve_git_dir(path):
+    try:
+        git_path = Path(path) / ".git"
+        if not git_path.exists():
+            return None
+        if git_path.is_dir():
+            return git_path
+        if git_path.is_file():
+            content = git_path.read_text("utf-8", errors="ignore")
+            for line in content.splitlines():
+                line = line.strip()
+                if line.startswith("gitdir:"):
+                    target = line[7:].strip()
+                    git_dir = Path(target)
+                    if not git_dir.is_absolute():
+                        git_dir = (Path(path) / git_dir).resolve()
+                    if git_dir.is_dir():
+                        return git_dir
+    except Exception:
+        pass
+    return None
+
+
 def _operation_kind(path):
+    git_dir = _resolve_git_dir(path)
+    if git_dir is not None and git_dir.is_dir():
+        for marker, kind, label in _OPERATION_MARKERS:
+            if (git_dir / marker).exists():
+                return kind, label
+        return "", ""
+
     for marker, kind, label in _OPERATION_MARKERS:
         raw = _text(_run(path, ["rev-parse", "--git-path", marker], check=False)).strip()
         if not raw:
@@ -2314,6 +2369,8 @@ def claim_worktree(repo=None, branch="", path="", *, sync_main=False):
 def _is_recoverable_orphan_worktree(base: Path, target: Path) -> bool:
     if not target.is_dir() or os.path.normcase(str(target)) == os.path.normcase(str(base)):
         return False
+    if worktree_env.repo_linked_entries(target, base):
+        return True
     for name in worktree_env.SHARED_DIRS:
         link_path = target / name
         if worktree_env._is_link(link_path):
@@ -3855,9 +3912,19 @@ def _ancestor_set_many(base, shas, limit=8000):
     return {line.strip() for line in output.splitlines() if line.strip()}
 
 
+def _merged_refnames(base, main_sha):
+    if not main_sha:
+        return set()
+    output = _text(_run(base, [
+        "for-each-ref", f"--merged={main_sha}", "--format=%(refname)",
+        "refs/heads", "refs/remotes",
+    ], check=False))
+    return {line.strip() for line in output.splitlines() if line.strip()}
+
+
 def topology(conn, repo=None, integration="", branch="", scope="all", branches=None):
     base = _repo(repo)
-    info = overview(base)
+    info, upstreams = _overview_with_upstreams(base)
     scope = str(scope or "all").strip()
     if scope not in {"all", "unmerged"}:
         raise GitError("拓扑筛选范围不合法。")
@@ -3880,12 +3947,12 @@ def topology(conn, repo=None, integration="", branch="", scope="all", branches=N
     local = [item for item in branches if item["group"] == "branch"]
     remote = [item for item in branches if item["group"] == "remote"]
     main, main_sha = _integration_ref(info, integration)
+    merged_refs = _merged_refnames(base, main_sha)
     mainline = []
     merged_remote_refs = [
         ref["name"] for ref in remote
         if ref["name"] != main and ref["name"].split("/", 1)[-1] != main
-        and _run(base, ["merge-base", "--is-ancestor", ref["sha"], main_sha],
-                 check=False).returncode == 0
+        and f"refs/remotes/{ref['name']}" in merged_refs
     ]
     output = _text(_run(base, [
         "log", "--first-parent", "--max-count=10",
@@ -3910,38 +3977,27 @@ def topology(conn, repo=None, integration="", branch="", scope="all", branches=N
     repo_key = info["key"]
     notes = _notes(conn, repo_key)
     bases = _worktree_bases(conn, repo_key)
-    for worktree in worktrees:
-        path = worktree.get("path", "")
-        worktree["base"] = bases.get(path, "") or main
-        branch_note = notes.get(worktree.get("branch", ""), {})
-        worktree["agent"] = branch_note.get("agent", "")
-        worktree["status"] = branch_note.get("status", "")
-        worktree["note"] = branch_note.get("note", "")
-        worktree["operation"] = ""
-        worktree["ahead"] = worktree["behind"] = 0
-        if not path or worktree.get("bare") or not worktree.get("head"):
-            continue
-        kind, _ = _operation_kind(Path(path))
-        worktree["operation"] = kind
-        counts = _text(_run(base, [
-            "rev-list", "--left-right", "--count", f"{main_sha}...{worktree['head']}",
-        ], check=False)).split()
-        if len(counts) == 2 and all(value.isdigit() for value in counts):
-            worktree["behind"], worktree["ahead"] = map(int, counts)
 
     def build_lane(entry):
         index, item = entry
         name = item["name"]
         tip = item["sha"]
-        fork = _text(_run(base, ["merge-base", main_sha, tip], check=False)).strip()
-        counts = _text(_run(base, ["rev-list", "--left-right", "--count", f"{main_sha}...{tip}"],
-                             check=False)).split()
-        behind, ahead = (map(int, counts) if len(counts) == 2 and all(v.isdigit() for v in counts)
-                         else (0, 0))
-        merged = _run(base, ["merge-base", "--is-ancestor", tip, main_sha], check=False).returncode == 0
+        refname = f"refs/heads/{name}" if item["group"] == "branch" else f"refs/remotes/{name}"
+        if tip == main_sha:
+            fork = main_sha
+            behind = ahead = 0
+            merged = True
+            lane_commits = []
+        else:
+            fork = _text(_run(base, ["merge-base", main_sha, tip], check=False)).strip()
+            counts = _text(_run(base, ["rev-list", "--left-right", "--count", f"{main_sha}...{tip}"],
+                                 check=False)).split()
+            behind, ahead = (map(int, counts) if len(counts) == 2 and all(v.isdigit() for v in counts)
+                             else (0, 0))
+            merged = (refname in merged_refs) or (ahead == 0 and bool(fork))
+            lane_commits = _branch_commits(base, main_sha, tip) if ahead > 0 else []
         worktree = next((wt for wt in worktrees if wt.get("branch") == name), None)
-        upstream = _text(_run(base, ["rev-parse", "--abbrev-ref", "--symbolic-full-name",
-                                     f"{name}@{{upstream}}"], check=False)).strip()
+        upstream = upstreams.get(name, "") if item["group"] == "branch" else ""
         up_ahead = up_behind = 0
         if upstream:
             up_counts = _text(_run(base, ["rev-list", "--left-right", "--count",
@@ -3975,7 +4031,7 @@ def topology(conn, repo=None, integration="", branch="", scope="all", branches=N
             "up_ahead": up_ahead,
             "up_behind": up_behind,
             "pointers": pointers,
-            "commits": _branch_commits(base, main_sha, tip),
+            "commits": lane_commits,
         }
 
     entries = [(index, item) for index, item in enumerate(local) if item["name"] != main]
@@ -3984,6 +4040,32 @@ def topology(conn, repo=None, integration="", branch="", scope="all", branches=N
             lanes = list(pool.map(build_lane, entries))
     else:
         lanes = []
+    lane_by_branch = {lane["branch"]: lane for lane in lanes}
+    for worktree in worktrees:
+        path = worktree.get("path", "")
+        worktree["base"] = bases.get(path, "") or main
+        branch_note = notes.get(worktree.get("branch", ""), {})
+        worktree["agent"] = branch_note.get("agent", "")
+        worktree["status"] = branch_note.get("status", "")
+        worktree["note"] = branch_note.get("note", "")
+        worktree["operation"] = ""
+        worktree["ahead"] = worktree["behind"] = 0
+        if not path or worktree.get("bare") or not worktree.get("head"):
+            continue
+        kind, _ = _operation_kind(Path(path))
+        worktree["operation"] = kind
+        if worktree["head"] == main_sha:
+            continue
+        matched_lane = lane_by_branch.get(worktree.get("branch", ""))
+        if matched_lane and matched_lane["sha"] == worktree["head"]:
+            worktree["behind"] = matched_lane["behind"]
+            worktree["ahead"] = matched_lane["ahead"]
+        else:
+            counts = _text(_run(base, [
+                "rev-list", "--left-right", "--count", f"{main_sha}...{worktree['head']}",
+            ], check=False)).split()
+            if len(counts) == 2 and all(value.isdigit() for value in counts):
+                worktree["behind"], worktree["ahead"] = map(int, counts)
     lanes.sort(key=lambda lane: (lane["merged"], -lane["ahead"], lane["branch"].casefold()))
     all_lanes = lanes
     merged_local_refs = [lane["branch"] for lane in lanes if lane["merged"]]

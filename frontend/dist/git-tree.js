@@ -388,7 +388,7 @@ function statusLabel(status) {
 }
 
 export function createGitTree(React, glass, request, Choice) {
-  const {createElement: h, useEffect, useMemo, useRef, useState} = React
+  const {createElement: h, useCallback, useEffect, useMemo, useRef, useState} = React
   const {Button, Input, Modal, SearchField, SegmentedControl} = glass
   const GitHubPR = createGitHubPR(React, glass, request, Choice)
   const glyph = path => h('svg', {viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
@@ -2882,6 +2882,13 @@ export function createGitTree(React, glass, request, Choice) {
       } catch {}
     }, [repo, focusMode, focus, onFocus, onNotify, onChanged])
 
+    const refreshDeleteJobsRef = useRef(refreshDeleteJobs)
+    refreshDeleteJobsRef.current = refreshDeleteJobs
+
+    useEffect(() => {
+      refreshDeleteJobsRef.current()
+    }, [repo])
+
     useEffect(() => {
       if (!worktreeOpen && !runningDeleteJobs.length) return
       refreshDeleteJobs()
@@ -4267,9 +4274,12 @@ export function createGitTree(React, glass, request, Choice) {
         if (next !== focusState
             && (next.mode !== focusMode
               || next.branches.join('\u0001') !== focus.join('\u0001'))) {
+          const nextSet = new Set(next.branches || [])
+          const allShown = next.mode === 'all'
+            || (focus.length === 0 && (graph.lanes || []).every(lane => nextSet.has(lane.branch)))
           rememberTopologyCache(
             topologyCacheKey(path, integration, next.branches || [], scope),
-            graph, 0,
+            graph, allShown ? Date.now() : 0,
           )
           setFocusState(next)
           writeFocus(path || '__current__', next)
