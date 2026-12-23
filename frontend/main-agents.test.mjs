@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
-import {failedEvents} from './dist/main-agents.js'
+import {failedEvents, statusOf} from './dist/main-agents.js'
 
 test('同一次命令失败只统计一次，主子任务交错和重复执行互不干扰', () => {
   const command = {kind: 'command', data: {exit_code: 2}}
@@ -81,6 +81,18 @@ test('提交 PR 后仍可继续 Commit 并重新打开完整 PR 预览', () => {
   assert.match(source, /generated_by/)
   assert.match(source, /重新读取最近对话与当前分支相对/)
   assert.match(source, /将更新现有 PR/)
+})
+
+test('PR 提交后显示待合并，后续新对话完成仍切回等待发送', () => {
+  assert.deepEqual(statusOf({status: 'done', requirement_status: 'ready'}), {
+    label: '待合并', tone: 'busy',
+  })
+  assert.deepEqual(statusOf({status: 'done', requirement_status: 'done'}), {
+    label: '已完成', tone: 'ready',
+  })
+  assert.deepEqual(statusOf({status: 'waiting', requirement_status: 'ready'}), {
+    label: '等待发送', tone: 'ready',
+  })
 })
 
 test('主 Agent 标题栏可打开当前工作树，交付文件不再单列资源管理器按钮', () => {

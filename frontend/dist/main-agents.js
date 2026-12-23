@@ -56,6 +56,9 @@ const STATUS = {
 }
 
 export function statusOf(agent) {
+  if (agent?.status === 'done' && agent?.requirement_status === 'ready') {
+    return {label: '待合并', tone: 'busy'}
+  }
   return STATUS[agent?.status] || {label: agent?.status || '未知', tone: 'idle'}
 }
 

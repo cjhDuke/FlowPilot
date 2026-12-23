@@ -5676,6 +5676,11 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
         )
         if req is None:
             raise HTTPException(404, "对应需求不存在")
+        timestamp = now()
+        conn.execute(
+            "UPDATE wb_main_agent SET status='done', updated=? WHERE id=?",
+            (timestamp, agent_id),
+        )
         _insert_message(
             conn, agent_id, "system", "PR 已提交，需求进入待合并",
             {"event": "accepted", "pr_number": values["pr_number"],
@@ -6109,11 +6114,12 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                 (agent.get("execution_mode") or "code") != execution_mode,
             ))
             harness_type = _harness_type_for(kind, payload.executor_id, base_executor_id)
+            next_status = "done" if agent["status"] == "done" else "waiting"
             conn.execute(
                 """
                 UPDATE wb_main_agent
                 SET executor_kind=?, executor_id=?, executor_name=?, model=?, reasoning_effort=?, execution_mode=?,
-                    harness_type=?, status='waiting', run_status='idle', last_error='', updated=?,
+                    harness_type=?, status=?, run_status='idle', last_error='', updated=?,
                     external_session_id=?, external_turn_id=?, run_started=?, run_finished=?
                 WHERE id=?
                 """,
@@ -6125,6 +6131,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                     reasoning_effort,
                     execution_mode,
                     harness_type,
+                    next_status,
                     now(),
                     "" if selection_changed else (agent.get("external_session_id") or ""),
                     "" if selection_changed else (agent.get("external_turn_id") or ""),
