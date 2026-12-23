@@ -6,6 +6,14 @@ import {
   conflictStatusLabel,
   prHeadLabel,
 } from './dist/conflict-agent.js'
+import {conflictReviewQueue} from './dist/conflict-chat.js'
+
+test('review queue excludes archived sessions', () => {
+  assert.deepEqual(conflictReviewQueue([
+    {id: 'active', status: 'awaiting_acceptance', pr_state: 'open'},
+    {id: 'archived', archived: 1, status: 'awaiting_acceptance', pr_state: 'open'},
+  ]).map(session => session.id), ['active'])
+})
 
 test('remote PR batch exposes the manual acceptance gate', () => {
   assert.equal(conflictStatusLabel('awaiting_acceptance'), '待人工验收')
@@ -31,6 +39,10 @@ test('conflict agent UI uses PR batches and explicit acceptance before merge', (
   assert.match(source, /\/accept/)
   assert.match(source, /验收通过并合并 PR/)
   assert.doesNotMatch(source, /测试推送后自动合并 PR 到主分支/)
+  assert.match(source, /归档对话/)
+  assert.match(source, /恢复对话/)
+  assert.match(source, /删除对话/)
+  assert.match(source, /force_release_lock=true/)
 })
 
 import {createConflictTestTriage} from './dist/conflict-test-triage.js'

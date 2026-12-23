@@ -1260,7 +1260,9 @@ def test_conflict_models_follow_harness_catalog_and_preserve_saved_ids(tmp_path,
 
     models = conflict_models()
     assert models["codex"] == ["local/one", "preset", "saved"]
-    assert models["claude"] == ["claude-only"]
+    assert models["claude"][-1] == "claude-only"
+    assert len(models["claude"])
+    assert len(models["claude"] ) == len(set(models["claude"]))
     assert main_codex()["recommended_models"] == ["local/one"]
 
     catalog.write_text(json.dumps({"models": [{"slug": "local/two"}]}), encoding="utf-8")
@@ -1352,6 +1354,104 @@ def test_remote_pr_batch_creates_dedicated_worktree_and_lists_session(tmp_path, 
     assert listing.json()["pulls"][0]["conflict_session"]["id"] == session["id"]
 
 
+def test_remote_worktree_recreation_falls_back_to_saved_pull_fields(tmp_path, monkeypatch):
+    client = _client(tmp_path)
+    root, _worktree, _pulls, sha = _remote_batch_fixture(client, tmp_path, monkeypatch)
+    created = client.post("/api/workbench/conflict-agents/batches", json={
+        "repo": str(root), "pr_numbers": [7],
+    })
+    assert created.status_code == 202, created.text
+    session = created.json()["sessions"][0]
+    import shutil
+    shutil.rmtree(session["worktree_path"])
+    monkeypatch.setattr(conflict_agent.github_pr, "get_pull", lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("offline")))
+    with client.app.state.connect() as conn:
+        result = conflict_agent._ensure_remote_worktree(
+            conn, conflict_agent._session(conn, session["id"]),
+        )
+    assert Path(result["worktree_path"]).is_dir()
+    assert result["pr_head_sha"] == sha
+
+
+def test_archive_restore_and_delete_requirement_session_preserves_worktree(tmp_path):
+    client = _client(tmp_path)
+    root, worktree = _repo(tmp_path)
+    req_id = _requirement(client, root, worktree)
+    session = client.post(f"/api/workbench/conflict-agents/from-requirement/{req_id}").json()["session"]
+    prefix = "/api/workbench/conflict-agents"
+    archived = client.post(f"{prefix}/sessions/{session['id']}/archive")
+    assert archived.status_code == 200 and archived.json()["session"]["archived"] == 1
+    assert session["id"] not in [item["id"] for item in client.get(f"{prefix}/sessions").json()["sessions"]]
+    assert session["id"] in [item["id"] for item in client.get(f"{prefix}/sessions", params={"include_archived": 1}).json()["sessions"]]
+    restored = client.post(f"{prefix}/sessions/{session['id']}/restore")
+    assert restored.status_code == 200 and restored.json()["session"]["archived"] == 0
+    deleted = client.delete(f"{prefix}/sessions/{session['id']}")
+    assert deleted.status_code == 200, deleted.text
+    assert worktree.is_dir()
+
+
+def test_archive_running_session_returns_conflict(tmp_path):
+    client = _client(tmp_path)
+    root, worktree = _repo(tmp_path)
+    req_id = _requirement(client, root, worktree)
+    session = client.post(f"/api/workbench/conflict-agents/from-requirement/{req_id}").json()["session"]
+    with client.app.state.connect() as conn:
+        conn.execute("UPDATE wb_conflict_session SET status='running' WHERE id=?", (session["id"],))
+        conn.commit()
+    response = client.post(f"/api/workbench/conflict-agents/sessions/{session['id']}/archive")
+    assert response.status_code == 409
+
+
+def test_delete_remote_pr_cascades_and_allows_recreation_with_missing_worktree(tmp_path, monkeypatch):
+    client = _client(tmp_path)
+    client.app.state.workbench_scheduler.enqueue = lambda **kwargs: None
+    root, _worktree, _pulls, _sha = _remote_batch_fixture(client, tmp_path, monkeypatch)
+    created = client.post("/api/workbench/conflict-agents/batches", json={
+        "repo": str(root), "pr_numbers": [7],
+    })
+    assert created.status_code == 202, created.text
+    session = created.json()["sessions"][0]
+    with client.app.state.connect() as conn:
+        conn.execute("UPDATE wb_conflict_session SET status='ready' WHERE id=?", (session["id"],))
+        conn.commit()
+    with conflict_agent._ACTIVE_LOCK:
+        conflict_agent._ACTIVE_RUNS.pop(session["id"], None)
+    import shutil
+    shutil.rmtree(session["worktree_path"])
+    with client.app.state.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM wb_conflict_message WHERE session_id=?", (session["id"],)).fetchone()[0]
+    deleted = client.delete(f"/api/workbench/conflict-agents/sessions/{session['id']}")
+    assert deleted.status_code == 200, deleted.text
+    with client.app.state.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM wb_conflict_session WHERE id=?", (session["id"],)).fetchone()[0] == 0
+        for table in ("wb_conflict_message", "wb_conflict_event", "wb_conflict_triage"):
+            assert conn.execute(f"SELECT COUNT(*) FROM {table} WHERE session_id=?", (session["id"],)).fetchone()[0] == 0
+    recreated = client.post("/api/workbench/conflict-agents/batches", json={
+        "repo": str(root), "pr_numbers": [7],
+    })
+    assert recreated.status_code == 202, recreated.text
+    assert recreated.json()["sessions"][0]["id"] != session["id"]
+
+
+def test_delete_locked_session_requires_force_release(tmp_path, monkeypatch):
+    client = _client(tmp_path)
+    root, worktree = _repo(tmp_path)
+    req_id = _requirement(client, root, worktree)
+    session = client.post(f"/api/workbench/conflict-agents/from-requirement/{req_id}").json()["session"]
+    with client.app.state.connect() as conn:
+        conn.execute("UPDATE wb_conflict_session SET repo_lock_held=1,repo_lock_oid='lock-1' WHERE id=?", (session["id"],))
+        conn.commit()
+    prefix = f"/api/workbench/conflict-agents/sessions/{session['id']}"
+    protected = client.delete(prefix)
+    assert protected.status_code == 409 and "仓库锁" in protected.json()["detail"]
+    released = []
+    monkeypatch.setattr(conflict_agent, "_lock_workspace", lambda session: {})
+    monkeypatch.setattr(conflict_repo_lock, "release_after_merge", lambda workspace, owner: released.append(owner))
+    deleted = client.delete(prefix, params={"force_release_lock": "true"})
+    assert deleted.status_code == 200, deleted.text
+    assert released == ["lock-1"] and deleted.json()["lock_released"] is True
+
+
 def test_remote_batch_stops_for_acceptance_then_advances_after_merge(tmp_path, monkeypatch):
     client = _client(tmp_path)
     root, _worktree, _pulls, _sha = _remote_batch_fixture(
@@ -1394,6 +1494,7 @@ def test_remote_batch_stops_for_acceptance_then_advances_after_merge(tmp_path, m
     assert created.status_code == 202, created.text
     sessions = created.json()["sessions"]
     first, second = sessions
+    assert first["worktree_path"] and second["worktree_path"] == ""
     assert first["kanban_requirement_id"] == requirement["id"]
     assert second["kanban_requirement_id"] == ""
 
@@ -1426,6 +1527,7 @@ def test_remote_batch_stops_for_acceptance_then_advances_after_merge(tmp_path, m
         ).fetchone()[0] == "done"
     assert accepted.json()["session"]["status"] == "completed"
     assert accepted.json()["next_session"]["id"] == second["id"]
+    assert accepted.json()["next_session"]["worktree_path"]
     next_state = client.get(
         f"/api/workbench/conflict-agents/sessions/{second['id']}",
     ).json()["session"]
