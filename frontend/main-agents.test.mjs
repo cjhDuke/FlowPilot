@@ -2,12 +2,33 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import {
+  activityOf,
   chooseAgentId,
   failedEvents,
   orderAgentsForDisplay,
   orderMessagesChronologically,
+  runStatusOf,
   statusOf,
 } from './dist/main-agents.js'
+
+test('左侧状态、输入区提示与队列状态保持一致', () => {
+  assert.deepEqual(activityOf({status: 'queued', run_status: 'queued', queue_status: 'queued'}), {
+    key: 'queued', busy: true, cancelling: false, label: '排队中', tone: 'busy', hint: '已进入执行队列，等待空闲执行位',
+  })
+  assert.deepEqual(activityOf({status: 'running', run_status: 'cancelling', queue_status: 'cancelling'}), {
+    key: 'cancelling', busy: true, cancelling: true, label: '取消中', tone: 'busy', hint: '正在取消执行',
+  })
+  assert.equal(activityOf({status: 'running', run_status: 'running', queue_status: 'completed'}).busy, false)
+  assert.equal(activityOf({status: 'running', run_status: 'running', queue_status: 'failed'}).label, '执行失败')
+  assert.equal(activityOf({status: 'waiting', run_status: 'completed', queue_status: 'completed'}).busy, false)
+  assert.equal(runStatusOf({status: 'running', run_status: 'idle', queue_status: 'running'}).label, '运行中')
+  assert.equal(runStatusOf({status: 'queued', run_status: 'queued', queue_status: 'completed'}).label, '已完成')
+  const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  assert.match(source, /const state = archived \? \{label: '已归档', tone: 'idle'\} : activityOf\(agent\)/)
+  assert.match(source, /const selectedActivity = activityOf\(selected\)/)
+  assert.match(source, /selectedActivity\.key === 'queued' \? '已进入执行队列'/)
+  assert.match(source, /cancellingNow \? '取消中…' : '取消执行'/)
+})
 
 test('同一次命令失败只统计一次，主子任务交错和重复执行互不干扰', () => {
   const command = {kind: 'command', data: {exit_code: 2}}
