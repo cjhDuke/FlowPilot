@@ -1406,6 +1406,38 @@
 .ma-task-failed .ma-task-status { color: #a3281c; background: #fdeceb; }
 .ma-task-running .ma-task-status { color: #1d57b8; background: #e2edff; }
 
+.ma-subtask-event {
+  flex: none;
+  align-self: flex-start;
+  width: min(92%, 760px);
+  overflow: hidden;
+  border: 1px solid rgba(79, 132, 202, .22);
+  border-radius: 12px;
+  background: linear-gradient(145deg, rgba(248, 252, 255, .98), rgba(240, 247, 255, .94));
+}
+
+.ma-subtask-event-main {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: 100%;
+  padding: 9px 11px;
+  border: 0;
+  color: var(--ma-ink);
+  background: transparent;
+  font: inherit;
+  text-align: left;
+}
+
+button.ma-subtask-event-main { cursor: pointer; }
+.ma-subtask-event-main:hover { background: rgba(89, 132, 194, .07); }
+.ma-subtask-event-main strong { flex: 1 1 140px; min-width: 0; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ma-subtask-event-actor { flex: none; padding: 2px 7px; border-radius: 999px; color: #08705a; background: #dcf6ee; font-size: 10px; font-weight: 700; }
+.ma-subtask-event-executor { flex: none; max-width: 34%; color: #7186a1; font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ma-subtask-event time { display: block; padding: 0 11px 8px; color: var(--ma-muted); font-size: 10px; }
+.ma-subtask-event-error { margin: 0 11px 9px; padding: 8px; border-radius: 8px; color: #9f2f24; background: #fff2ed; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11px; }
+
 .ma-task-executor {
   flex: none;
   max-width: 34%;

@@ -27,6 +27,7 @@ import codex_main_agent
 import desktop_notify
 import harness
 import github_pr
+import github_issues
 import kanban
 import key_store
 import main_agent_followups as followups
@@ -5559,7 +5560,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                 "pr_state": req.get("pr_state") or "open", **common,
             }
 
-    def _acceptance_pr_values(conn, agent, requirement, payload):
+    def _acceptance_pr_values(connect, agent, requirement, payload):
         values = payload.model_dump(exclude={"create_pr"})
         if payload.pr_number is None and payload.create_pr:
             repo = str(agent.get("repo_root") or "").strip()
@@ -5572,23 +5573,28 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             _acceptance_workspace(agent)
             if repo and head:
                 try:
-                    found = github_pr.find_branch_pull(conn, repo, head, payload.pr_base or "main")
+                    with connect() as conn:
+                        found = github_pr.find_branch_pull(
+                            conn, repo, head, payload.pr_base or "main",
+                        )
                     title = payload.pr_title.strip()
                     description = payload.pr_body.strip()
                     if not title or not description:
-                        draft = _acceptance_pr_draft(conn, agent, req_data)
+                        with connect() as conn:
+                            draft = _acceptance_pr_draft(conn, agent, req_data)
                         title = title or draft["title"] or req_title
                         description = description or draft["body"]
                     if found:
-                        updated = github_pr.update_pull(
-                            conn,
-                            int(found["number"]),
-                            github_pr.PullUpdate(
-                                repo=repo,
-                                title=title,
-                                body=description,
-                            ),
-                        )
+                        with connect() as conn:
+                            updated = github_pr.update_pull(
+                                conn,
+                                int(found["number"]),
+                                github_pr.PullUpdate(
+                                    repo=repo,
+                                    title=title,
+                                    body=description,
+                                ),
+                            )
                         pull = (updated or {}).get("pull") or updated or found
                         values.update(
                             pr_number=pull.get("number") or found.get("number"),
@@ -5600,11 +5606,15 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                             pr_state=pull.get("state") or found.get("state") or "open",
                         )
                     else:
-                        created = github_pr.create_pull(conn, github_pr.PullCreate(
-                            repo=repo, head=head, base=payload.pr_base or "main",
-                            title=title, body=description,
-                            push=True, draft=False,
-                        ))
+                        with connect() as conn:
+                            created = github_pr.create_pull(
+                                conn,
+                                github_pr.PullCreate(
+                                    repo=repo, head=head, base=payload.pr_base or "main",
+                                    title=title, body=description,
+                                    push=True, draft=False,
+                                ),
+                            )
                         pull = (created or {}).get("pull") or created or {}
                         values.update(
                             pr_number=pull.get("number"), pr_url=pull.get("html_url") or "",
@@ -5622,10 +5632,31 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             raise HTTPException(422, "请填写已有 PR 信息，或开启自动创建 PR。")
         return values
 
-    def _mark_pr_pending(conn, agent_id, agent, requirement, payload):
-        values = _acceptance_pr_values(conn, agent, requirement, payload)
+    def _acceptance_github_issue_sync(connect, requirement):
+        row = dict(requirement or {})
+        if row.get("source") != "github" or row.get("status") == "ready":
+            return {}
+        repo = str(row.get("project_repo") or row.get("repo") or "").strip()
+        try:
+            with connect() as conn:
+                repo = repo or kanban.get_board_settings(conn)["repo"]
+                remote = kanban.board_github_remote(conn, repo)
+                synced = github_issues.update_issue(
+                    conn, repo, {**row, "status": "ready"}, remote=remote,
+                )
+            return synced if isinstance(synced, dict) else {}
+        except Exception:
+            # Local PR acceptance must succeed even when GitHub is unavailable.
+            return {}
+
+    def _mark_pr_pending(conn, agent_id, agent, requirement, values, github_synced=None):
         req = kanban.update_requirement_pr(
-            conn, agent["requirement_id"], status="ready", **values,
+            conn,
+            agent["requirement_id"],
+            status="ready",
+            sync_github=False,
+            github_synced=github_synced or {},
+            **values,
         )
         if req is None:
             raise HTTPException(404, "对应需求不存在")
@@ -5659,6 +5690,20 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
     def accept_main_agent(agent_id: str, payload: AcceptanceRequest):
         with connect() as conn:
             agent, requirement = _acceptance_context(conn, agent_id, payload)
+            agent = dict(agent)
+            requirement = dict(requirement)
+        has_pr = bool(
+            payload.create_pr or payload.pr_number is not None or payload.pr_url.strip()
+        )
+        values = None
+        github_synced = {}
+        if has_pr:
+            values = _acceptance_pr_values(connect, agent, requirement, payload)
+            github_synced = _acceptance_github_issue_sync(connect, requirement)
+
+        # Git push and GitHub requests are done; keep this write transaction short.
+        with connect() as conn:
+            agent, requirement = _acceptance_context(conn, agent_id, payload)
             timestamp = now()
             conn.execute(
                 """UPDATE wb_main_agent
@@ -5666,11 +5711,15 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                        updated=? WHERE id=?""",
                 (timestamp, timestamp, agent_id),
             )
-            has_pr = bool(
-                payload.create_pr or payload.pr_number is not None or payload.pr_url.strip()
-            )
             if has_pr:
-                return _mark_pr_pending(conn, agent_id, agent, requirement, payload)
+                return _mark_pr_pending(
+                    conn,
+                    agent_id,
+                    agent,
+                    requirement,
+                    values,
+                    github_synced,
+                )
             _insert_message(
                 conn, agent_id, "system", "本地验收通过",
                 {"event": "local_accepted", "requirement_status": "doing"},

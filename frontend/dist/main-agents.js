@@ -59,6 +59,20 @@ export function statusOf(agent) {
   return STATUS[agent?.status] || {label: agent?.status || '未知', tone: 'idle'}
 }
 
+export function orderMessagesChronologically(messages) {
+  const items = (Array.isArray(messages) ? messages : []).map((message, index) => {
+    const stamp = Date.parse(message?.created || '')
+    return {message, index, stamp: Number.isFinite(stamp) ? stamp : null}
+  })
+  items.sort((left, right) => {
+    if (left.stamp != null && right.stamp != null && left.stamp !== right.stamp) {
+      return left.stamp - right.stamp
+    }
+    return left.index - right.index
+  })
+  return items.map(item => item.message)
+}
+
 function leafName(value) {
   return String(value || '').replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean).at(-1) || '未命名'
 }
@@ -594,36 +608,74 @@ export function createMainAgents(React, glass, Choice) {
     return [label, target && String(target).slice(0, 64)].filter(Boolean).join(' · ')
   }
 
-  function EventSummary({events}) {
+  function TimelineEventLog({events}) {
     const [open, setOpen] = useState(false)
-    const count = kind => events.filter(e => e.kind === kind).length
     const failures = failedEvents(events)
-    const failed = e => failures.has(e)
-    const errors = failures.size
-    return h('details', {className: 'ma-terminal-log ma-run-log', onToggle: e => setOpen(e.currentTarget.open)},
+    const count = kind => events.filter(event => event.kind === kind).length
+    return h('details', {
+      className: 'ma-terminal-log ma-run-log',
+      onToggle: event => setOpen(event.currentTarget.open),
+    },
       h('summary', null,
         h('strong', null, '执行过程'),
-        h('span', null, '最近 ', events.length, ' 条'),
-        count('tool_call') > 0 && h('span', null, count('tool_call'), ' 次工具调用'),
+        h('span', null, events.length, ' 条'),
         count('command') > 0 && h('span', null, count('command'), ' 条命令'),
-        errors > 0 && h('span', {className: 'ma-terminal-failure'}, errors, ' 条异常')),
-      open && h('div', {className: 'ma-event-list'}, events.slice().reverse().map(ev =>
-        h('details', {key: ev.id, className: 'ma-event-detail'},
-          h('summary', null, failed(ev) && h('span', {className: 'ma-terminal-failure'}, '异常 · '),
-            formatTime(ev.created), ev.actor === 'sub_agent' ? ' · 子 Agent · ' : ' · 主 Agent · ',
-            describeActivity(ev), ev.kind === 'tool_result' ? ' · 结果' : ''),
-          h('pre', null, [ev.title, ev.detail, ev.data?.command].filter(Boolean).join('\n'))))))
+        count('tool_call') > 0 && h('span', null, count('tool_call'), ' 次工具调用'),
+        failures.size > 0 && h('span', {className: 'ma-terminal-failure'}, failures.size, ' 条异常')),
+      open && h('div', {className: 'ma-event-list'}, events.map(event =>
+        h('details', {key: event.id, className: 'ma-event-detail'},
+          h('summary', null,
+            failures.has(event) && h('span', {className: 'ma-terminal-failure'}, '异常 · '),
+            formatTime(event.created), ' · ',
+            event.actor === 'sub_agent' ? '子 Agent · ' : '主 Agent · ',
+            describeActivity(event),
+            event.kind === 'tool_result' ? ' · 结果' : ''),
+          h('pre', null, [event.title, event.detail, event.data?.command].filter(Boolean).join('\n'))))))
   }
 
-  function groupLogMessages(messages) {
+  function groupLogMessages(messages, events = []) {
+    const logEvents = new Set([
+      'command_call', 'command_result', 'tool_call', 'tool_result', 'file_change',
+    ])
+    const representedTurns = new Set()
+    let activeTurn = ''
+    for (const message of messages) {
+      if (message.role === 'user') {
+        activeTurn = message.id
+      } else if (activeTurn && logEvents.has(message.metadata?.event)) {
+        representedTurns.add(activeTurn)
+      }
+    }
+    const eventsByTurn = new Map()
+    for (const event of events) {
+      if (event.actor !== 'main_agent' || !event.turn_message_id) continue
+      const items = eventsByTurn.get(event.turn_message_id) || []
+      items.push(event)
+      eventsByTurn.set(event.turn_message_id, items)
+    }
+
     const rows = []
     let reportRow
     for (const message of messages) {
+      const appendTurnEvents = () => {
+        if (message.role !== 'user') return
+        const turnEvents = eventsByTurn.get(message.id)
+        if (!turnEvents?.length || representedTurns.has(message.id)) return
+        rows.push({
+          id: 'events-' + message.id,
+          logTitle: '执行过程',
+          events: turnEvents,
+        })
+      }
       if (message.role === 'user') {
         if (reportRow) rows.push(reportRow)
         reportRow = message.metadata?.report && {id: message.id + '-report', report: message.metadata.report}
       }
       const {event, tool} = message.metadata || {}
+      if (event === 'subtask_status') {
+        rows.push(message)
+        continue
+      }
       const label = {
         command_call: '终端记录',
         command_result: '终端记录',
@@ -635,6 +687,7 @@ export function createMainAgents(React, glass, Choice) {
       }[event]
       if (!label && message.role !== 'tool') {
         rows.push(message)
+        appendTurnEvents()
         continue
       }
       const title = event === 'command_call' ? describeActivity({data: message.metadata})
@@ -735,6 +788,30 @@ export function createMainAgents(React, glass, Choice) {
       h('pre', null, detail || message.content || '（无内容）'))
   }
 
+  function SubtaskStatusEvent({message, task, onOpen}) {
+    const meta = message.metadata || {}
+    const status = meta.status || task?.status || 'queued'
+    const title = meta.title || task?.title || '子任务'
+    const executor = meta.executor_name || meta.executor_id
+      || task?.executor_name || task?.executor_id || ''
+    const body = h(React.Fragment, null,
+      h('span', {className: 'ma-subtask-event-actor'}, '子 Agent'),
+      h('strong', null, title),
+      h('span', {className: 'ma-task-status'}, statusOf({status}).label),
+      executor && h('span', {className: 'ma-subtask-event-executor'}, executor),
+      task && h('span', {className: 'ma-trace-link'}, '打开会话 ›'))
+    return h('article', {className: `ma-subtask-event ma-task-${status}`},
+      task
+        ? h('button', {
+            type: 'button',
+            className: 'ma-subtask-event-main',
+            onClick: () => onOpen(task.id),
+          }, body)
+        : h('div', {className: 'ma-subtask-event-main'}, body),
+      meta.error && h('pre', {className: 'ma-subtask-event-error'}, meta.error),
+      h('time', null, formatTime(message.created)))
+  }
+
   function AuthorizedImage({url, localUrl = '', alt = '', className = ''}) {
     const [src, setSrc] = useState(() => localUrl || attachmentBlobCache.get(url) || '')
     useEffect(() => {
@@ -785,8 +862,6 @@ export function createMainAgents(React, glass, Choice) {
     const [error, setError] = useState('')
     const [traceId, setTraceId] = useState('')
     const [sideChatId, setSideChatId] = useState('')
-    const board = useRef(null)
-    const [showTasks, setShowTasks] = useState(false)
     const [notice, setNotice] = useState('')
     const {text: draft, sending} = React.useSyncExternalStore(subscribeDrafts, () => getDraft(selectedId))
     const [draftAttachmentsMap, setDraftAttachmentsMap] = useState({})
@@ -1019,7 +1094,6 @@ export function createMainAgents(React, glass, Choice) {
       setRebindData(null)
       setTraceId('')
       setTreeOpen(true)
-      setShowTasks(false)
       changeView('conversation')
       loadDetail(selectedId)
       loadDraftAttachments(selectedId)
@@ -1482,12 +1556,13 @@ export function createMainAgents(React, glass, Choice) {
     const requirement = packet.requirement || {}
     const workspace = packet.workspace || {}
     const messages = selected?.messages || []
+    const orderedMessages = orderMessagesChronologically(messages)
     const pendingMessages = selected?.pending_messages || []
     const events = selected?.events || []
     const liveSteer = busy && selected?.harness_type === 'codex_app_server'
-    const currentTurn = messages.findLast(item => item.role === 'user')
+    const currentTurn = orderedMessages.findLast(item => item.role === 'user')
     const latestEvent = events.findLast(item => item.turn_message_id === currentTurn?.id)
-    const lastMessage = messages.at(-1)
+    const lastMessage = orderedMessages.at(-1)
     useEffect(() => {
       const el = conversation.current
       if (el && follow.current) el.scrollTop = el.scrollHeight
@@ -1503,10 +1578,6 @@ export function createMainAgents(React, glass, Choice) {
       changeView('conversation')
     }
     const activeTasks = tasks.filter(task => ['running', 'queued'].includes(task.status))
-    const expandTasks = () => {
-      setShowTasks(true)
-      requestAnimationFrame(() => board.current?.parentElement.scrollIntoView({block: 'nearest'}))
-    }
 
     return h('section', {className: `ma-page ma-view-${view}`},
       h('aside', {className: 'ma-roster' + (rosterOpen ? ' expanded' : '')},
@@ -1741,10 +1812,7 @@ export function createMainAgents(React, glass, Choice) {
               }),
               view === 'conversation' && h('section', {className: 'ma-panel ma-chat-panel'},
                 h('div', {className: 'ma-panel-head'},
-                  h('strong', {className:'ma-chat-mode'}, modeLabel(selected)),
-                  h('div', {className: 'ma-chat-panel-tools'},
-                    tasks.length > 0 && h(Button, {type: 'button', size: 'sm', onClick: expandTasks},
-                      '子任务 ', activeTasks.length ? activeTasks.length + ' 执行中' : tasks.length))),
+                  h('strong', {className:'ma-chat-mode'}, modeLabel(selected))),
                 selected.local_accepted_at && h('div', {className: 'ma-accept-notice'},
                   h('span', null, waitingForPr
                     ? '已 Commit 本地改动；可继续 Commit 补充提交，或点击 PR 进入待合并'
@@ -1757,14 +1825,24 @@ export function createMainAgents(React, glass, Choice) {
                   const el = e.currentTarget
                   follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40
                 }},
-                  !messages.length && h('div', {className: 'ma-ready-card'},
+                  !orderedMessages.length && h('div', {className: 'ma-ready-card'},
                     h('span', {className: 'ma-ready-icon'}, '✓'),
                     h('div', null,
                       h('strong', null, archived ? '没有历史消息' : '准备就绪'),
                       !archived && h('p', null, '已载入需求与工作区。输入第一条消息开始任务。'))),
-                  groupLogMessages(messages).map(message => {
+                  groupLogMessages(orderedMessages, events).map(message => {
+                    if (message.events) return h(TimelineEventLog, {key: message.id, events: message.events})
                     if (message.entries) return h(ActivityLog, {key: message.id, title: message.logTitle, entries: message.entries})
                     const event = message.metadata?.event || ''
+                    if (event === 'subtask_status') {
+                      const task = tasks.find(item => item.id === message.metadata?.task_id)
+                      return h(SubtaskStatusEvent, {
+                        key: message.id,
+                        message,
+                        task,
+                        onOpen: openThread,
+                      })
+                    }
                     if (event === 'route') return h(RouteMessage, {key: message.id, message})
                     if (event === 'local_accepted') {
                       return h('article', {key:message.id, className:'ma-accepted-card'},
@@ -1814,7 +1892,7 @@ export function createMainAgents(React, glass, Choice) {
                         h('span', null, formatTime(message.created))),
                       message.role === 'assistant'
                         ? h(React.Fragment, null,
-                            h(MainReply, {message, messages}),
+                            h(MainReply, {message, messages: orderedMessages}),
                             deliverables.length > 0 && h(DeliverablesCard, {
                               items: deliverables,
                               onOpen: item => openDeliverable(item, 'open'),
@@ -1848,30 +1926,7 @@ export function createMainAgents(React, glass, Choice) {
                               h('small', null, att.parse_status === 'failed' ? `解析失败：${att.error || '未知错误'}` : attachmentSummaryText(att))))
                         })))
                   }),
-                  events.length > 0 && h(EventSummary, {events, key: selectedId}),
-                  tasks.length > 0 && h('section', {className: 'ma-task-board'},
-                    h('button', {type: 'button', className: 'ma-task-head', ref: board, 'aria-expanded': showTasks, onClick: () => setShowTasks(open => !open)},
-                      h('strong', null, showTasks ? '⌄ 子 Agent 任务' : '› 子 Agent 任务'),
-                      h('span', null, [tasks.length + ' 个任务', activeTasks.length && activeTasks.length + ' 执行中', tasks.filter(t => t.status === 'done').length + ' 已完成', tasks.some(t => t.status === 'failed') && '有失败'].filter(Boolean).join(' · '))),
-                    showTasks && tasks.slice().reverse().map(task => {
-                      const fileChangesCount = Array.isArray(task.metadata?.file_changes) ? task.metadata.file_changes.length : (typeof task.metadata?.file_changes === 'number' ? task.metadata.file_changes : 0)
-                      const commandsCount = Array.isArray(task.metadata?.commands) ? task.metadata.commands.length : (typeof task.metadata?.commands === 'number' ? task.metadata.commands : 0)
-                      const last = events.findLast(e => e.task_id === task.id)
-                      return h('article', {key: task.id, className: `ma-task ma-task-${task.status}`},
-                        h('button', {type: 'button', className: 'ma-task-row ma-open-trace', onClick: () => openThread(task.id)},
-                          h('strong', null, task.title),
-                          h('span', {className: 'ma-task-status'}, statusOf(task).label),
-                          h('span', {className: 'ma-task-executor'}, task.executor_name || task.executor_id),
-                          h('span', {className: 'ma-trace-link'}, '打开会话 ›')),
-                        task.status === 'running' && last && h('small', {className: 'ma-latest-step'},
-                          last.kind === 'command' ? '运行命令' : last.title),
-                        (fileChangesCount > 0 || commandsCount > 0) && h('div', {className: 'ma-task-metrics'},
-                          fileChangesCount > 0 && h('span', {className: 'ma-task-metric-pill'}, `改动 ${fileChangesCount} 个文件`),
-                          commandsCount > 0 && h('span', {className: 'ma-task-metric-pill'}, `执行 ${commandsCount} 条命令`)),
-                        (task.result || task.error) && h('details', {className: 'ma-task-detail'},
-                          h('summary', null, task.error ? '查看失败原因' : '查看子任务结果'),
-                          h('pre', null, task.error || task.result)))
-                    }))),
+                ),
                 h('form', {
                   className: `ma-composer${dragActive ? ' ma-composer-drag' : ''}`,
                   onSubmit: sendMessage,

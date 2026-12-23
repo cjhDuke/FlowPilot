@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
-import {failedEvents} from './dist/main-agents.js'
+import {failedEvents, orderMessagesChronologically} from './dist/main-agents.js'
 
 test('同一次命令失败只统计一次，主子任务交错和重复执行互不干扰', () => {
   const command = {kind: 'command', data: {exit_code: 2}}
@@ -13,6 +13,32 @@ test('同一次命令失败只统计一次，主子任务交错和重复执行�
   assert.equal(failedEvents([result]).size, 1)
   assert.equal(failedEvents([command, {...result, turn_message_id: 'next'}]).size, 2)
   assert.equal(failedEvents([{kind: 'error'}, {kind: 'tool_result', data: {result: {ok: false}}}]).size, 2)
+})
+
+test('主 Agent 消息按时间稳定排序，命令和输出保持发生顺序', () => {
+  const messages = [
+    {id: 'late', created: '2026-12-23T10:00:03+00:00'},
+    {id: 'tie-a', created: '2026-12-23T10:00:02+00:00'},
+    {id: 'first', created: '2026-12-23T10:00:01+00:00'},
+    {id: 'tie-b', created: '2026-12-23T10:00:02+00:00'},
+  ]
+  assert.deepEqual(orderMessagesChronologically(messages).map(item => item.id), [
+    'first', 'tie-a', 'tie-b', 'late',
+  ])
+})
+
+test('会话页不再把执行过程和子 Agent 固定挂在底部', () => {
+  const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  const css = readFileSync(new URL('./dist/main-agents.css', import.meta.url), 'utf8')
+  assert.match(source, /groupLogMessages\(orderedMessages, events\)\.map/)
+  assert.match(source, /orderMessagesChronologically\(messages\)/)
+  assert.match(source, /h\(TimelineEventLog/)
+  assert.match(source, /event === 'subtask_status'/)
+  assert.match(source, /h\(SubtaskStatusEvent/)
+  assert.doesNotMatch(source, /h\(EventSummary/)
+  assert.doesNotMatch(source, /className: 'ma-task-board'/)
+  assert.doesNotMatch(source, /ma-chat-panel-tools/)
+  assert.match(css, /\.ma-subtask-event/)
 })
 
 test('Codex 运行中的补充消息提示直接接入当前主对话', () => {
