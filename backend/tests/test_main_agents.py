@@ -2534,3 +2534,210 @@ def test_mcp_list_tasks_reads_existing_child(tmp_path):
     result = json.loads(json.loads(reply.stdout)["result"]["content"][0]["text"])
     assert result["ok"], result
     assert [(t["task_id"], t["result"]) for t in result["tasks"]] == [("child", "已找到")]
+
+
+def test_main_agent_exposes_pending_question_and_accepts_option_answer(tmp_path):
+    client, _ = service(tmp_path)
+    root, worktree, branch = repo_with_worktree(tmp_path, branch="requirement/question-options")
+    requirement_id = insert_claimed_requirement(
+        client, root, worktree, branch, title="主 Agent 选项",
+    )
+    agent = client.post(
+        f"{WORKBENCH}/main-agents/from-requirement/{requirement_id}",
+    ).json()
+    questions = [{
+        "id": "scope",
+        "header": "修改范围",
+        "question": "要修改哪些页面？",
+        "is_other": False,
+        "is_secret": False,
+        "options": [
+            {"label": "仅当前页面", "description": "只改当前页"},
+            {"label": "全部页面", "description": "同步所有页面"},
+        ],
+    }]
+    with client.app.state.connect() as conn:
+        conn.execute(
+            """
+            UPDATE wb_main_agent
+            SET status='running', run_status='running'
+            WHERE id=?
+            """,
+            (agent["id"],),
+        )
+        conn.execute(
+            """
+            INSERT INTO wb_main_agent_user_input(
+                id, agent_id, turn_message_id, external_session_id,
+                external_turn_id, item_id, questions, answers,
+                status, created, answered
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                "prompt-1",
+                agent["id"],
+                "turn-message-1",
+                "thread-1",
+                "turn-1",
+                "question-item-1",
+                json.dumps(questions, ensure_ascii=False),
+                "{}",
+                "pending",
+                "2026-12-24T00:00:00+00:00",
+                "",
+            ),
+        )
+        conn.commit()
+
+    detail = client.get(f"{WORKBENCH}/main-agents/{agent['id']}").json()
+    assert detail["pending_questions"][0]["id"] == "prompt-1"
+    assert detail["pending_questions"][0]["questions"][0]["options"][0]["label"] == "仅当前页面"
+    assert detail["user_input_requests"][0]["status"] == "pending"
+
+    url = f"{WORKBENCH}/main-agents/{agent['id']}/user-input/prompt-1/answer"
+    invalid = client.post(url, json={"answers": {"scope": ["不存在的选项"]}})
+    assert invalid.status_code == 422
+    empty = client.post(url, json={"answers": {}})
+    assert empty.status_code == 422
+
+    answered = client.post(url, json={"answers": {"scope": ["全部页面"]}})
+    assert answered.status_code == 200, answered.text
+    assert answered.json()["answers"] == {"scope": ["全部页面"]}
+    assert client.post(url, json={"answers": {"scope": ["全部页面"]}}).status_code == 409
+
+    detail = client.get(f"{WORKBENCH}/main-agents/{agent['id']}").json()
+    assert detail["pending_questions"] == []
+    request_state = detail["user_input_requests"][0]
+    assert request_state["status"] == "answered"
+    assert request_state["answers"] == {"scope": ["全部页面"]}
+
+
+def test_codex_user_choice_round_trip_through_main_agent_api(tmp_path, monkeypatch):
+    client, _ = service(tmp_path)
+    root, worktree, branch = repo_with_worktree(tmp_path, branch="requirement/question-round-trip")
+    requirement_id = insert_claimed_requirement(
+        client, root, worktree, branch, title="Codex 选项回传",
+    )
+    agent = client.post(
+        f"{WORKBENCH}/main-agents/from-requirement/{requirement_id}",
+    ).json()
+    monkeypatch.setattr(
+        cli_agents,
+        "list_agents",
+        lambda conn=None, probe_versions=False: codex_cli_agents(),
+    )
+    rule = client.put(
+        f"{WORKBENCH}/main-agent-rules/cli/codex",
+        json={
+            "enabled": True,
+            "source": "OpenAI",
+            "billing": "membership",
+            "strengths": "实现",
+            "limitations": "",
+            "intelligence": 8,
+            "responsibilities": ["实现"],
+            "main_mode": "code",
+        },
+    )
+    assert rule.status_code == 200, rule.text
+    selected = client.put(
+        f"{WORKBENCH}/main-agents/{agent['id']}/executor",
+        json={"kind": "cli", "executor_id": "codex", "model": ""},
+    )
+    assert selected.status_code == 200, selected.text
+
+    received_answers = []
+    questions = [{
+        "id": "scope",
+        "header": "修改范围",
+        "question": "要修改哪些页面？",
+        "is_other": False,
+        "is_secret": False,
+        "options": [
+            {"label": "仅当前页面", "description": "只改当前页"},
+            {"label": "全部页面", "description": "同步所有页面"},
+        ],
+    }]
+
+    def run_turn(**kwargs):
+        emit = kwargs["on_event"]
+        emit({
+            "type": "thread_ready",
+            "external_session_id": "thread-choice",
+            "external_turn_id": "",
+        })
+        emit({
+            "type": "turn_started",
+            "external_session_id": "thread-choice",
+            "external_turn_id": "turn-choice",
+        })
+        emit({
+            "type": "user_input_request",
+            "prompt_id": "prompt-choice",
+            "item_id": "item-choice",
+            "questions": questions,
+            "is_blocking": True,
+            "external_session_id": "thread-choice",
+            "external_turn_id": "turn-choice",
+        })
+        answer = None
+        for _ in range(200):
+            answer = kwargs["next_user_input_answer"]("prompt-choice")
+            if answer is not None:
+                break
+            sleep(0.05)
+        received_answers.append(answer)
+        emit({
+            "type": "user_input_resolved",
+            "prompt_id": "prompt-choice",
+            "item_id": "item-choice",
+            "answers": answer or {},
+            "reason": "answered" if answer is not None else "expired",
+            "external_session_id": "thread-choice",
+            "external_turn_id": "turn-choice",
+        })
+        emit({
+            "type": "agent_message",
+            "text": "已按选择继续。",
+            "item_id": "agent-choice",
+            "questions": [],
+            "external_session_id": "thread-choice",
+            "external_turn_id": "turn-choice",
+        })
+        return {
+            "harness_type": "codex_app_server",
+            "external_session_id": "thread-choice",
+            "external_turn_id": "turn-choice",
+            "reply": "已按选择继续。",
+        }
+
+    monkeypatch.setattr(codex_main_agent, "run_turn", run_turn)
+    sent = client.post(
+        f"{WORKBENCH}/main-agents/{agent['id']}/messages",
+        json={"content": "请处理页面样式。"},
+    )
+    assert sent.status_code == 202, sent.text
+
+    detail = {}
+    for _ in range(200):
+        detail = client.get(f"{WORKBENCH}/main-agents/{agent['id']}").json()
+        if detail.get("pending_questions"):
+            break
+        sleep(0.05)
+    assert detail["pending_questions"][0]["id"] == "prompt-choice"
+
+    answered = client.post(
+        f"{WORKBENCH}/main-agents/{agent['id']}/user-input/prompt-choice/answer",
+        json={"answers": {"scope": ["全部页面"]}},
+    )
+    assert answered.status_code == 200, answered.text
+    for _ in range(200):
+        if received_answers:
+            break
+        sleep(0.05)
+    assert received_answers == [{"scope": ["全部页面"]}]
+
+    detail = wait_for_main_agent(client, agent["id"], replies=1)
+    assert detail["pending_questions"] == []
+    assert detail["user_input_requests"][0]["status"] == "answered"
+    assert detail["user_input_requests"][0]["answers"] == {"scope": ["全部页面"]}

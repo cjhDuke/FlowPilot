@@ -29,6 +29,9 @@ class ProtocolError(RuntimeError):
     pass
 
 
+DEFERRED_SERVER_REQUEST = object()
+
+
 def check_thread(result, *, expected_provider="fixture", codex_home=None):
     thread = result.get("thread", {})
     policy = result.get("sandbox", {})
@@ -347,11 +350,19 @@ class MainAgentSession:
         except Exception as exc:
             self._send_error(request_id, -32603, str(exc))
             raise ProtocolError("处理服务端请求失败") from exc
+        if response is DEFERRED_SERVER_REQUEST:
+            return None
         if not isinstance(response, dict):
             self._send_error(request_id, -32603, "服务端请求响应格式无效")
             raise ProtocolError("服务端请求响应格式无效")
         self.send({"id": request_id, "result": response})
         return response
+
+    def respond_server_request(self, request_id, result):
+        if not isinstance(result, dict):
+            raise ProtocolError("服务端请求响应格式无效")
+        self.send({"id": request_id, "result": result})
+        return result
 
     def rpc(self, method, params, *, timeout=120):
         self.number += 1

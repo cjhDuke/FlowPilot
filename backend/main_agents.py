@@ -90,6 +90,22 @@ CREATE TABLE IF NOT EXISTS wb_main_agent_message(
 CREATE INDEX IF NOT EXISTS idx_wb_main_agent_message_agent
     ON wb_main_agent_message(agent_id, created);
 
+CREATE TABLE IF NOT EXISTS wb_main_agent_user_input(
+    id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL,
+    turn_message_id TEXT NOT NULL DEFAULT '',
+    external_session_id TEXT NOT NULL DEFAULT '',
+    external_turn_id TEXT NOT NULL DEFAULT '',
+    item_id TEXT NOT NULL DEFAULT '',
+    questions TEXT NOT NULL DEFAULT '[]',
+    answers TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'pending',
+    created TEXT NOT NULL,
+    answered TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_wb_main_agent_user_input_agent
+    ON wb_main_agent_user_input(agent_id, created);
+
 CREATE TABLE IF NOT EXISTS wb_main_agent_rule(
     kind TEXT NOT NULL,
     executor_id TEXT NOT NULL,
@@ -903,6 +919,12 @@ class MessageCreate(BaseModel):
     content: str = Field(default="", max_length=12000)
     attachment_ids: list[str] = Field(default_factory=list)
     reasoning_effort: str | None = Field(default=None, max_length=40)
+
+
+class UserInputAnswerPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    answers: dict[str, list[str]] = Field(default_factory=dict)
 
 
 class MainAgentPermissionsUpdate(BaseModel):
@@ -3474,6 +3496,84 @@ def _messages(conn, agent_id: str) -> list[dict]:
     return result
 
 
+def _json_value(raw, fallback):
+    if isinstance(raw, (dict, list)):
+        return raw
+    try:
+        value = json.loads(raw or "")
+    except (TypeError, json.JSONDecodeError):
+        return fallback
+    return value if isinstance(value, type(fallback)) else fallback
+
+
+def _public_user_input_request(row) -> dict:
+    item = dict(row)
+    item["questions"] = _json_value(item.get("questions"), [])
+    item["answers"] = _json_value(item.get("answers"), {})
+    item["prompt_id"] = item.get("id") or ""
+    return item
+
+
+def _user_input_requests(conn, agent_id: str, *, limit: int = 80) -> list[dict]:
+    rows = conn.execute(
+        """
+        SELECT * FROM wb_main_agent_user_input
+        WHERE agent_id=?
+        ORDER BY rowid DESC LIMIT ?
+        """,
+        (agent_id, max(1, min(int(limit), 200))),
+    ).fetchall()
+    return [_public_user_input_request(row) for row in reversed(rows)]
+
+
+def _expire_user_input(conn, agent_id: str, status: str = "expired") -> None:
+    conn.execute(
+        "UPDATE wb_main_agent_user_input SET status=? WHERE agent_id=? AND status='pending'",
+        (status, agent_id),
+    )
+
+
+def _validated_user_answers(questions: list[dict], provided) -> dict[str, list[str]]:
+    if not isinstance(provided, dict):
+        raise ValueError("回答格式无效。")
+    known = {
+        str(question.get("id") or ""): question
+        for question in questions
+        if isinstance(question, dict) and question.get("id")
+    }
+    if any(str(question_id) not in known for question_id in provided):
+        raise ValueError("回答包含未知的问题。")
+    normalized: dict[str, list[str]] = {}
+    for question_id, question in known.items():
+        raw_values = provided.get(question_id, [])
+        if not isinstance(raw_values, list):
+            raise ValueError("每个问题都需要使用选项列表回答。")
+        values = []
+        for raw_value in raw_values:
+            value = str(raw_value or "").strip()
+            if not value:
+                continue
+            if len(value) > 4000:
+                raise ValueError("单项回答不能超过 4000 个字符。")
+            if value not in values:
+                values.append(value)
+            if len(values) >= 10:
+                break
+        options = {
+            str(option.get("label") or "")
+            for option in question.get("options") or []
+            if isinstance(option, dict) and option.get("label")
+        }
+        is_other = bool(question.get("is_other", True))
+        if options and not is_other and any(value not in options for value in values):
+            raise ValueError("请选择提供的选项。")
+        if values:
+            normalized[question_id] = values
+    if any(question_id not in normalized for question_id in known):
+        raise ValueError("请回答所有问题。")
+    return normalized
+
+
 def _latest_route_resolution(conn, agent_id: str) -> dict:
     rows = conn.execute(
         """
@@ -4756,8 +4856,69 @@ def _run_codex_cli_main_loop(
                         "event": "agent_message",
                         "item_id": str(event.get("item_id") or ""),
                         "phase": str(event.get("phase") or ""),
+                        "questions": event.get("questions") or [],
                     },
                 )
+            elif kind == "user_input_request":
+                prompt_id = str(event.get("prompt_id") or "")
+                if not prompt_id:
+                    return
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO wb_main_agent_user_input(
+                        id, agent_id, turn_message_id, external_session_id,
+                        external_turn_id, item_id, questions, answers,
+                        status, created, answered
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        prompt_id,
+                        agent["id"],
+                        message_id,
+                        session_id,
+                        turn_id,
+                        str(event.get("item_id") or ""),
+                        json.dumps(event.get("questions") or [], ensure_ascii=False),
+                        "{}",
+                        "pending",
+                        now(),
+                        "",
+                    ),
+                )
+            elif kind == "user_input_resolved":
+                prompt_id = str(event.get("prompt_id") or "")
+                if not prompt_id:
+                    return
+                reason = str(event.get("reason") or "expired")
+                status = {
+                    "answered": "answered",
+                    "cancelled": "cancelled",
+                }.get(reason, "expired")
+                answers = json.dumps(
+                    event.get("answers") if isinstance(event.get("answers"), dict) else {},
+                    ensure_ascii=False,
+                    default=str,
+                )
+                timestamp = now()
+                if status == "answered":
+                    conn.execute(
+                        """
+                        UPDATE wb_main_agent_user_input
+                        SET status='answered', answers=?, answered=?
+                        WHERE id=? AND agent_id=? AND status='pending'
+                        """,
+                        (answers, timestamp, prompt_id, agent["id"]),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE wb_main_agent_user_input
+                        SET status=CASE WHEN status='answered' THEN 'answered' ELSE ? END,
+                            answered=CASE WHEN answered='' THEN ? ELSE answered END
+                        WHERE id=? AND agent_id=?
+                        """,
+                        (status, timestamp, prompt_id, agent["id"]),
+                    )
             elif kind == "tool_call":
                 _insert_message(
                     conn,
@@ -4838,6 +4999,23 @@ def _run_codex_cli_main_loop(
             else:
                 return
             conn.commit()
+
+    def next_user_input_answer(prompt_id: str) -> dict | None:
+        with connect() as conn:
+            row = conn.execute(
+                """
+                SELECT answers FROM wb_main_agent_user_input
+                WHERE id=? AND agent_id=? AND status='answered'
+                """,
+                (prompt_id, agent["id"]),
+            ).fetchone()
+        if not row:
+            return None
+        try:
+            answers = json.loads(row["answers"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            return None
+        return answers if isinstance(answers, dict) else None
 
     def on_tool(name: str, arguments: dict, call_id: str, turn_id: str) -> dict:
         if name not in tool_names:
@@ -4949,6 +5127,7 @@ def _run_codex_cli_main_loop(
             cancel_check=cancel_check,
             next_steer=next_steer,
             on_steered=on_steered,
+            next_user_input_answer=next_user_input_answer,
         )
         if cancel_check and cancel_check():
             raise codex_main_agent.MainAgentCancelled("主 Agent 执行已取消。")
@@ -5258,6 +5437,11 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
             if deliverables:
                 metadata["deliverables"] = deliverables
             with connect() as conn:
+                _expire_user_input(
+                    conn,
+                    agent_id,
+                    "cancelled" if cancelled else "expired",
+                )
                 if cancelled:
                     content = "主 Agent 执行已取消。"
                     status = "cancelled"
@@ -5340,6 +5524,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
     turn_lock = threading.Lock()
 
     def finish_turns(conn, agent_id, status, run_status, error):
+        _expire_user_input(conn, agent_id, "expired")
         conn.execute(
             """
             UPDATE wb_main_agent
@@ -5351,6 +5536,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
 
     def finish_cancelled(conn, agent_id, reported=False):
         followups.cancel_pending(conn, agent_id)
+        _expire_user_input(conn, agent_id, "cancelled")
         if not reported:
             _insert_message(conn, agent_id, "system", "主 Agent 执行已取消。", {"event": "cancelled"})
         finish_turns(conn, agent_id, "cancelled", "cancelled", "")
@@ -5387,6 +5573,9 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             "SELECT id FROM wb_main_agent WHERE status IN ('queued','running')"
         ).fetchall()
         if interrupted:
+            conn.execute(
+                "UPDATE wb_main_agent_user_input SET status='expired' WHERE status='pending'"
+            )
             conn.execute(
                 """
                 UPDATE wb_main_agent
@@ -6080,6 +6269,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             
             conn.execute("DELETE FROM wb_main_agent_event WHERE agent_id=?", (agent_id,))
             conn.execute("DELETE FROM wb_main_agent_task WHERE agent_id=?", (agent_id,))
+            conn.execute("DELETE FROM wb_main_agent_user_input WHERE agent_id=?", (agent_id,))
             conn.execute("DELETE FROM wb_main_agent_message WHERE agent_id=?", (agent_id,))
             conn.execute("DELETE FROM wb_main_agent WHERE id=?", (agent_id,))
 
@@ -6400,6 +6590,11 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             _live_phase(conn, agent)
             agent["messages"] = _messages(conn, agent_id)
             agent["pending_messages"] = followups.pending_messages(conn, agent_id)
+            input_requests = _user_input_requests(conn, agent_id)
+            agent["user_input_requests"] = input_requests
+            agent["pending_questions"] = [
+                item for item in input_requests if item.get("status") == "pending"
+            ]
             agent["events"] = _agent_events(conn, agent_id, limit=120)
             agent["context_packet"] = _context_summary(agent, conn, catalog=catalog)
             agent["effective_model"] = (
@@ -6416,6 +6611,64 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             if not row:
                 raise HTTPException(404, "主 Agent 会话不存在")
             return {"items": _agent_events(conn, agent_id, after_rowid=after_rowid, limit=limit)}
+
+    @router.post("/main-agents/{agent_id}/user-input/{prompt_id}/answer")
+    def answer_main_agent_user_input(
+        agent_id: str,
+        prompt_id: str,
+        payload: UserInputAnswerPayload,
+    ):
+        with turn_lock, connect() as conn:
+            agent_row = conn.execute(
+                "SELECT * FROM wb_main_agent WHERE id=?",
+                (agent_id,),
+            ).fetchone()
+            if not agent_row:
+                raise HTTPException(404, "主 Agent 会话不存在")
+            prompt_row = conn.execute(
+                """
+                SELECT * FROM wb_main_agent_user_input
+                WHERE id=? AND agent_id=?
+                """,
+                (prompt_id, agent_id),
+            ).fetchone()
+            if not prompt_row:
+                raise HTTPException(404, "该用户选项请求不存在。")
+            if prompt_row["status"] != "pending":
+                raise HTTPException(409, "该用户选项请求已回答或已失效。")
+            if agent_row["status"] != "running" or agent_row["run_status"] == "cancelling":
+                _expire_user_input(conn, agent_id, "expired")
+                conn.commit()
+                raise HTTPException(409, "主 Agent 当前未等待这个选项请求。")
+            questions = _json_value(prompt_row["questions"], [])
+            try:
+                answers = _validated_user_answers(questions, payload.answers)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from None
+            timestamp = now()
+            updated = conn.execute(
+                """
+                UPDATE wb_main_agent_user_input
+                SET status='answered', answers=?, answered=?
+                WHERE id=? AND agent_id=? AND status='pending'
+                """,
+                (
+                    json.dumps(answers, ensure_ascii=False, default=str),
+                    timestamp,
+                    prompt_id,
+                    agent_id,
+                ),
+            )
+            if updated.rowcount != 1:
+                conn.rollback()
+                raise HTTPException(409, "该用户选项请求已回答或已失效。")
+            conn.commit()
+            return {
+                "id": prompt_id,
+                "status": "answered",
+                "answers": answers,
+                "answered": timestamp,
+            }
 
     @router.get("/main-agents/{agent_id}/tasks/{task_id}")
     def get_subtask_progress(agent_id: str, task_id: str, after_rowid: int = 0):
