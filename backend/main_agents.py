@@ -2096,21 +2096,252 @@ def _validate_bound_workspace(requirement: dict) -> tuple[Path, Path, str]:
     return root, worktree, branch
 
 
+def _git_resolved_path(path: Path, option: str) -> str:
+    value = repositories._git(path, "rev-parse", option).decode("utf-8", "replace").strip()
+    target = Path(value)
+    if not target.is_absolute():
+        target = path / target
+    return str(target.resolve())
+
+
+def _path_key(value: str | Path) -> str:
+    if not str(value):
+        return ""
+    try:
+        return os.path.normcase(str(Path(value).resolve()))
+    except (OSError, ValueError):
+        return os.path.normcase(str(value))
+
+
+def _worktree_snapshot(path: Path) -> dict | None:
+    try:
+        resolved = path.resolve()
+        if not resolved.is_dir():
+            return None
+        top = repositories._git(resolved, "rev-parse", "--show-toplevel").decode(
+            "utf-8", "replace",
+        ).strip()
+        if not top or _path_key(top) != _path_key(resolved):
+            return None
+        branch = repositories._git(
+            resolved, "symbolic-ref", "--quiet", "--short", "HEAD", allowed=(0, 1),
+        ).decode("utf-8", "replace").strip()
+        if not branch:
+            return None
+        return {
+            "path": resolved,
+            "branch": branch,
+            "git_dir": _git_resolved_path(resolved, "--absolute-git-dir"),
+            "common_dir": _git_resolved_path(resolved, "--git-common-dir"),
+        }
+    except Exception:
+        return None
+
+
+def _worktree_candidates(root: Path, old_path: Path) -> list[Path]:
+    candidates: dict[str, Path] = {}
+    try:
+        output = repositories._git(root, "worktree", "list", "--porcelain").decode(
+            "utf-8", "replace",
+        )
+        for line in output.splitlines():
+            if line.startswith("worktree "):
+                path = Path(line[9:].strip())
+                candidates[_path_key(path)] = path
+    except Exception:
+        pass
+    parent = old_path.parent
+    try:
+        if parent.is_dir():
+            for path in parent.iterdir():
+                if path.is_dir() and (path / ".git").exists():
+                    candidates[_path_key(path)] = path
+    except OSError:
+        pass
+    return list(candidates.values())
+
+
+def _live_agent_workspace(conn, agent: dict, context: dict) -> dict | None:
+    root = Path(str(agent.get("repo_root") or "")).resolve()
+    old_path = Path(str(agent.get("worktree_path") or "")).resolve()
+    if not root.is_dir() or not str(agent.get("worktree_path") or "").strip():
+        return None
+    try:
+        root_common = _git_resolved_path(root, "--git-common-dir")
+    except Exception:
+        return None
+
+    current = _worktree_snapshot(old_path)
+    if current and _path_key(current["common_dir"]) == _path_key(root_common):
+        return current
+
+    requirement_id = str(agent.get("requirement_id") or "")
+    occupied = set()
+    for row in conn.execute(
+        "SELECT worktree_path FROM wb_main_agent WHERE id<>?",
+        (agent.get("id") or "",),
+    ).fetchall():
+        if row["worktree_path"]:
+            occupied.add(_path_key(row["worktree_path"]))
+    for row in conn.execute(
+        "SELECT worktree FROM requirement WHERE id<>?",
+        (requirement_id,),
+    ).fetchall():
+        if row["worktree"]:
+            occupied.add(_path_key(row["worktree"]))
+
+    candidates = []
+    for path in _worktree_candidates(root, old_path):
+        snapshot = _worktree_snapshot(path)
+        if not snapshot:
+            continue
+        if _path_key(snapshot["common_dir"]) != _path_key(root_common):
+            continue
+        if _path_key(snapshot["path"]) in occupied:
+            continue
+        candidates.append(snapshot)
+    if not candidates:
+        return None
+
+    workspace = context.get("workspace") if isinstance(context.get("workspace"), dict) else {}
+    expected_git_dir = str(workspace.get("git_dir") or "").strip()
+    if not expected_git_dir:
+        expected_git_dir = str((Path(root_common) / "worktrees" / old_path.name).resolve())
+    identity_matches = [
+        item for item in candidates
+        if _path_key(item["git_dir"]) == _path_key(expected_git_dir)
+    ]
+    if len(identity_matches) == 1:
+        return identity_matches[0]
+
+    branch_matches = [
+        item for item in candidates
+        if item["branch"] == str(agent.get("branch") or "")
+    ]
+    if len(branch_matches) == 1:
+        return branch_matches[0]
+    return None
+
+
+def _requirement_context(requirement: dict) -> dict:
+    tags = requirement.get("tags") or []
+    if isinstance(tags, str):
+        try:
+            tags = json.loads(tags)
+        except (TypeError, json.JSONDecodeError):
+            tags = []
+    return {
+        "id": requirement.get("id") or "",
+        "title": requirement.get("title") or "",
+        "detail": requirement.get("detail") or "",
+        "priority": requirement.get("priority") or "medium",
+        "tags": tags if isinstance(tags, list) else [],
+        "acceptance_basis": requirement.get("detail") or "",
+    }
+
+
+def _reconcile_agent_workspace(conn, row) -> dict:
+    agent = dict(row)
+    try:
+        context = json.loads(agent.get("context_json") or "{}")
+    except (TypeError, json.JSONDecodeError):
+        context = {}
+    if not isinstance(context, dict):
+        context = {}
+
+    requirement_row = conn.execute(
+        "SELECT * FROM requirement WHERE id=?",
+        (agent.get("requirement_id") or "",),
+    ).fetchone()
+    requirement = dict(requirement_row) if requirement_row else None
+    live = None
+    if not context.get("released_at") and not agent.get("archived_at"):
+        live = _live_agent_workspace(conn, agent, context)
+
+    original_context = json.loads(json.dumps(context))
+    if requirement:
+        context["requirement"] = _requirement_context(requirement)
+    workspace = context.get("workspace")
+    if not isinstance(workspace, dict):
+        workspace = {}
+    if live:
+        if (_path_key(live["path"]) != _path_key(agent.get("worktree_path") or "")
+                and not Path(str(agent.get("worktree_path") or "")).is_dir()):
+            try:
+                with git_tree._repo_lock(git_tree._repo_key(str(Path(agent["repo_root"]).resolve()))):
+                    git_tree._run(
+                        str(Path(agent["repo_root"]).resolve()),
+                        ["worktree", "repair", str(live["path"])],
+                        check=False,
+                    )
+            except Exception:
+                pass
+        workspace.update({
+            "repo_root": str(Path(str(agent.get("repo_root") or "")).resolve()),
+            "worktree_path": str(live["path"]),
+            "branch": live["branch"],
+            "git_dir": live["git_dir"],
+        })
+        context["workspace"] = workspace
+
+    requirement_binding_changed = bool(
+        requirement and live and (
+            requirement.get("branch") != live["branch"]
+            or _path_key(requirement.get("worktree") or "") != _path_key(live["path"])
+        )
+    )
+    if context == original_context and not requirement_binding_changed:
+        return agent
+
+    timestamp = now()
+    updates = {
+        "requirement_title": (requirement or {}).get("title") or agent.get("requirement_title") or "",
+        "worktree_path": str(live["path"]) if live else agent.get("worktree_path") or "",
+        "branch": live["branch"] if live else agent.get("branch") or "",
+        "context_json": json.dumps(context, ensure_ascii=False),
+    }
+    conn.execute(
+        """UPDATE wb_main_agent
+           SET requirement_title=?, worktree_path=?, branch=?, context_json=?, updated=?
+           WHERE id=?""",
+        (
+            updates["requirement_title"],
+            updates["worktree_path"],
+            updates["branch"],
+            updates["context_json"],
+            timestamp,
+            agent["id"],
+        ),
+    )
+    if requirement and live:
+        conn.execute(
+            """UPDATE requirement SET branch=?, worktree=?, updated=?
+               WHERE id=? AND (branch<>? OR worktree<>?)""",
+            (
+                live["branch"],
+                str(live["path"]),
+                timestamp,
+                requirement["id"],
+                live["branch"],
+                str(live["path"]),
+            ),
+        )
+    conn.commit()
+    return dict(conn.execute(
+        "SELECT * FROM wb_main_agent WHERE id=?",
+        (agent["id"],),
+    ).fetchone())
+
+
 def _context_packet(requirement: dict, root: Path, worktree: Path, branch: str, base_commit: str) -> dict:
     return {
-        "requirement": {
-            "id": requirement["id"],
-            "title": requirement["title"],
-            "detail": requirement.get("detail") or "",
-            "priority": requirement.get("priority") or "medium",
-            "tags": requirement.get("tags") or [],
-            "acceptance_basis": requirement.get("detail") or "",
-        },
+        "requirement": _requirement_context(requirement),
         "workspace": {
             "repo_root": str(root),
             "worktree_path": str(worktree),
             "branch": branch,
             "base_commit": base_commit,
+            "git_dir": _git_resolved_path(worktree, "--absolute-git-dir"),
             "write_scope": "仅限绑定 Worktree；未经用户明确要求不提交、不推送、不合并。",
         },
         "coordination": {
@@ -2130,7 +2361,7 @@ def ensure_for_requirement(
             (requirement_id,),
         ).fetchone()
         if existing:
-            return _public_agent(existing)
+            return _public_agent(_reconcile_agent_workspace(conn, existing))
         dismissed = conn.execute(
             "SELECT 1 FROM wb_main_agent_dismissed WHERE requirement_id=?",
             (requirement_id,),
@@ -4942,6 +5173,12 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                         _insert_message(
                             conn, agent_id, "assistant", content, metadata,
                         )
+                current = conn.execute(
+                    "SELECT * FROM wb_main_agent WHERE id=?",
+                    (agent_id,),
+                ).fetchone()
+                if current:
+                    _reconcile_agent_workspace(conn, current)
             desktop_notify.notify_main_agent_finished(
                 agent.get("requirement_title") or agent_id,
                 "completed",
@@ -4993,6 +5230,12 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                 _insert_message(
                     conn, agent_id, "system", content, metadata,
                 )
+                current = conn.execute(
+                    "SELECT * FROM wb_main_agent WHERE id=?",
+                    (agent_id,),
+                ).fetchone()
+                if current:
+                    _reconcile_agent_workspace(conn, current)
             desktop_notify.notify_main_agent_finished(
                 agent.get("requirement_title") or agent_id,
                 run_status,
@@ -5416,6 +5659,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             catalog = executor_catalog(conn, added_only=True)
             items = []
             for row in rows:
+                row = _reconcile_agent_workspace(conn, row)
                 item = _public_agent(row)
                 _live_phase(conn, item)
                 _attach_requirement_state(conn, item)
@@ -5439,7 +5683,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
         row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
         if not row:
             raise HTTPException(404, "主 Agent 会话不存在")
-        agent = dict(row)
+        agent = _reconcile_agent_workspace(conn, row)
         try:
             context = json.loads(agent.get("context_json") or "{}")
         except (TypeError, json.JSONDecodeError):
@@ -5519,7 +5763,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
             if not row:
                 raise HTTPException(404, "主 Agent 会话不存在")
-            agent = dict(row)
+            agent = _reconcile_agent_workspace(conn, row)
             req_row = conn.execute("SELECT * FROM requirement WHERE id=?", (agent["requirement_id"],)).fetchone()
             if not req_row:
                 raise HTTPException(404, "对应需求不存在")
@@ -5555,7 +5799,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                 "pr_title": draft["title"],
                 "pr_body": draft["body"],
                 "pr_base": req.get("pr_base") or "main",
-                "pr_head": req.get("pr_head") or agent.get("branch") or "",
+                "pr_head": agent.get("branch") or req.get("pr_head") or "",
                 "pr_state": req.get("pr_state") or "open", **common,
             }
 
@@ -5563,7 +5807,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
         values = payload.model_dump(exclude={"create_pr"})
         if payload.pr_number is None and payload.create_pr:
             repo = str(agent.get("repo_root") or "").strip()
-            head = payload.pr_head or agent.get("branch") or ""
+            head = agent.get("branch") or ""
             req_data = dict(requirement)
             req_title = req_data.get("title") or agent.get("requirement_title") or ""
             entries, _ = _acceptance_worktree_state(agent)
@@ -5642,11 +5886,12 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
         row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
         if not row:
             raise HTTPException(404, "主 Agent 会话不存在")
-        agent = dict(row)
+        agent = _reconcile_agent_workspace(conn, row)
         if agent["status"] in ("queued", "running"):
             raise HTTPException(409, "主 Agent 正在执行，完成后再验收。")
         if (json.loads(agent["context_json"]).get("released_at") or agent["archived_at"]
-                or payload.pr_head and payload.pr_head != agent["branch"]):
+                or (payload.pr_number is not None and payload.pr_head
+                    and payload.pr_head != agent["branch"])):
             raise HTTPException(409, "请先确认当前会话与需求分支。")
         requirement = conn.execute(
             "SELECT * FROM requirement WHERE id=?", (agent["requirement_id"],),
@@ -5690,7 +5935,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
             if not row:
                 raise HTTPException(404, "主 Agent 会话不存在")
-            agent = dict(row)
+            agent = _reconcile_agent_workspace(conn, row)
             if agent["status"] in ("queued", "running"):
                 raise HTTPException(409, "主 Agent 正在执行，完成后再删除。")
             
@@ -5734,7 +5979,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
             if not row:
                 raise HTTPException(404, "主 Agent 会话不存在")
-            agent = dict(row)
+            agent = _reconcile_agent_workspace(conn, row)
             wt_path = agent["worktree_path"]
             current_exists = bool(wt_path and Path(wt_path).is_dir())
             return {
@@ -5824,6 +6069,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             workspace_info["worktree_path"] = str(worktree)
             workspace_info["branch"] = target_branch
             workspace_info["base_commit"] = base_commit
+            workspace_info["git_dir"] = _git_resolved_path(worktree, "--absolute-git-dir")
             context["workspace"] = workspace_info
             context.pop("released_at", None)
 
@@ -5878,6 +6124,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             task = conn.execute("SELECT * FROM requirement WHERE id=?", (row["requirement_id"],)).fetchone()
             if not task or task["status"] != "done":
                 raise HTTPException(409, "仅已完成的需求可以清理工作树。")
+            row = _reconcile_agent_workspace(conn, row)
             if row["status"] in ("queued", "running") or conn.execute(
                 "SELECT 1 FROM wb_main_agent_task WHERE agent_id=? AND status IN ('queued','running')", (agent_id,),
             ).fetchone():
@@ -5906,7 +6153,9 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
             if not row:
                 raise HTTPException(404, "主 Agent 会话不存在")
-            agent = _public_agent_with_model(conn, row)
+            agent = _public_agent_with_model(
+                conn, _reconcile_agent_workspace(conn, row),
+            )
             requirement = conn.execute("SELECT status FROM requirement WHERE id=?", (agent["requirement_id"],)).fetchone()
             agent["requirement_status"] = str(requirement["status"] or "") if requirement else ""
             agent["can_cleanup"] = bool(requirement and requirement[0] == "done" and agent["workspace_exists"])
@@ -6216,7 +6465,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
             if not row:
                 raise HTTPException(404, "主 Agent 会话不存在")
-            agent = dict(row)
+            agent = _reconcile_agent_workspace(conn, row)
             if agent["archived_at"]:
                 raise HTTPException(409, "主 Agent 会话已归档，请先恢复后再发送消息。")
             busy = agent["status"] in ("queued", "running")
