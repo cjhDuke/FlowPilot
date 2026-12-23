@@ -279,6 +279,14 @@ test('git-tree createGitTree hooks and topology refreshDeleteJobsRef', () => {
   assert.match(tree, /refreshDeleteJobsRef\.current\s*\(\s*\)/)
 })
 
+test('git tree worktree manager supports batch delete with selection', () => {
+  const tree = readFileSync(new URL('./dist/git-tree.js', import.meta.url), 'utf8')
+  assert.match(tree, /\/git\/worktrees\/delete\/batch/)
+  assert.match(tree, /批量删除工作树/)
+  assert.match(tree, /选择全部可删除工作树/)
+  assert.match(tree, /submitBatchDelete/)
+})
+
 test('topology preloading shares requests and separates repositories and focus', async () => {
   const calls = []
   const request = async url => {

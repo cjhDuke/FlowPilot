@@ -1,5 +1,8 @@
+from pathlib import Path
 import sqlite3
 import subprocess
+import sys
+import types
 
 import pytest
 from fastapi import HTTPException
@@ -235,6 +238,73 @@ def test_remove_python_caches_reports_failed_path(
     assert caught.value.path == "__pycache__"
     assert "拒绝访问" in caught.value.reason
     assert target.is_dir()
+
+
+def test_repair_windows_access_grants_via_codex_sandbox(tmp_path, monkeypatch):
+    worktree = tmp_path / "wt"
+    cache = worktree / ".pytest_cache"
+    cache.mkdir(parents=True)
+    monkeypatch.setattr(worktree_env, "_WINDOWS", True)
+    monkeypatch.setenv("USERNAME", "desktop")
+    monkeypatch.setenv("USERDOMAIN", "PC")
+    monkeypatch.setitem(
+        sys.modules,
+        "codex_adapter",
+        types.SimpleNamespace(executable=lambda: r"C:\codex\codex.exe"),
+    )
+    captured = {}
+
+    def fake_run(args, **kwargs):
+        captured["args"] = args
+        captured["cwd"] = kwargs.get("cwd")
+        return types.SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(worktree_env, "_collect_denied_paths", lambda target, limit=32: [Path(target)])
+    monkeypatch.setattr(worktree_env.subprocess, "run", fake_run)
+
+    assert worktree_env.repair_windows_access(cache, worktree) is True
+    assert "sandbox" in captured["args"]
+    assert captured["cwd"] == str(worktree)
+    assert "icacls" in captured["args"][-1]
+    assert "PC\\desktop" in captured["args"][-1]
+
+
+def test_remove_python_caches_retries_after_acl_repair(repository, tmp_path, monkeypatch):
+    repo = repository
+    target = tmp_path / "topic-cache-acl"
+    git_tree.create_worktree(
+        str(repo), path=str(target), branch="topic/cache-acl",
+        create=True, start="HEAD",
+    )
+    (target / ".pytest_cache").mkdir()
+    (target / ".pytest_cache" / "README.md").write_text("cache", encoding="utf-8")
+
+    real_remove = worktree_env._remove_path_safely
+    attempts = {"count": 0}
+    cache_path = target / ".pytest_cache"
+
+    def flaky_remove(path):
+        if Path(path) == cache_path:
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise PermissionError("拒绝访问")
+        real_remove(path)
+
+    repaired = {"count": 0}
+
+    def fake_repair(path, worktree=None):
+        repaired["count"] += 1
+        return True
+
+    monkeypatch.setattr(worktree_env, "_remove_path_safely", flaky_remove)
+    monkeypatch.setattr(worktree_env, "repair_windows_access", fake_repair)
+
+    removed = worktree_env.remove_python_caches(target)
+
+    assert ".pytest_cache" in removed
+    assert repaired["count"] == 1
+    assert attempts["count"] == 2
+    assert not (target / ".pytest_cache").exists()
 
 
 def test_git_tree_delete_cleans_caches_and_blocks_other_content(

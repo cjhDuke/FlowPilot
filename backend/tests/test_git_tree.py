@@ -1,5 +1,6 @@
 import sqlite3
 import subprocess
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -1291,3 +1292,52 @@ def test_api_batch_preview_does_not_mutate(repository, service):
         assert preview.json()["ok"] is True
         assert preview.json()["steps"][0]["command"]
         assert git(repo, "rev-parse", "main") == main_before
+
+
+def test_api_batch_delete_worktrees_starts_jobs_and_reports_failures(
+    repository, service, tmp_path,
+):
+    repo, worktree = repository
+    extra = tmp_path / "batch-extra"
+    git(repo, "worktree", "add", "-b", "batch/extra", str(extra), "main")
+    missing = tmp_path / "missing-worktree"
+
+    with service() as client:
+        empty = client.post("/api/git/worktrees/delete/batch", json={
+            "repo": str(repo), "paths": [],
+        })
+        assert empty.status_code == 422
+
+        response = client.post("/api/git/worktrees/delete/batch", json={
+            "repo": str(repo),
+            "paths": [str(worktree), str(extra), str(worktree), str(missing)],
+            "force": False,
+        })
+        assert response.status_code == 202
+        body = response.json()
+        assert body["started"] == 2
+        assert body["failed"] == 1
+        assert len(body["items"]) == 3
+        jobs = [item["job"] for item in body["items"] if item["ok"]]
+        failed = [item for item in body["items"] if not item["ok"]]
+        assert failed[0]["path"] == str(missing)
+        assert "工作树" in failed[0]["error"]
+
+        deadline = time.time() + 30
+        statuses = []
+        while time.time() < deadline:
+            statuses = [
+                client.get(
+                    f"/api/git/worktrees/delete/jobs/{job['job_id']}"
+                ).json()["status"]
+                for job in jobs
+            ]
+            if all(status in ("succeeded", "failed", "cancelled") for status in statuses):
+                break
+            time.sleep(0.1)
+        assert statuses and all(status == "succeeded" for status in statuses)
+        assert not worktree.exists()
+        assert not extra.exists()
+        branches = git(repo, "branch", "--format=%(refname:short)").splitlines()
+        assert "feature/topology" in branches
+        assert "batch/extra" in branches

@@ -42,7 +42,8 @@ def test_model_settings_survive_restart_without_credentials(service):
     client, _, db = service
     path = "/api/settings/models"
     assert client.get(path).json() is None
-    profile = dict(CONFIG, id="gateway", name="Gateway", models=["test-model"], custom=True)
+    profile = dict(CONFIG, id="gateway", name="Gateway", models=["test-model"],
+                   availableModels=["test-model"], custom=True)
     payload = {"activeId": "gateway", "profiles": [profile]}
     assert client.put(path, json=payload).status_code == 204
     unsafe = dict(payload, profiles=[dict(profile, key="ephemeral-test-key")])
@@ -50,6 +51,20 @@ def test_model_settings_survive_restart_without_credentials(service):
     with TestClient(create_app(db)) as restarted:
         assert restarted.get(path).json() == payload
     assert b"ephemeral-test-key" not in db.read_bytes()
+
+
+def test_model_settings_allow_no_enabled_models_and_keep_candidates(service):
+    client, _, db = service
+    path = "/api/settings/models"
+    profile = dict(CONFIG, id="gateway", name="Gateway", model="", models=[],
+                   availableModels=["model-a", "model-b"], custom=True)
+    payload = {"activeId": "gateway", "profiles": [profile]}
+    assert client.put(path, json=payload).status_code == 204
+    with TestClient(create_app(db)) as restarted:
+        body = restarted.get(path).json()
+        assert body == payload
+        assert body["profiles"][0]["models"] == []
+        assert body["profiles"][0]["availableModels"] == ["model-a", "model-b"]
 
 
 def test_provider_tools_use_selected_connection_without_project_data(service, monkeypatch):

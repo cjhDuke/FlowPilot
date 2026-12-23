@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import {readFileSync} from 'node:fs'
 import {loadProfiles, saveProfiles, newProfile, editProfile, validateProfile, connectionFor} from './dist/model-profiles.js'
 
 const KEY = 'flowpilot.modelProfiles'
@@ -15,7 +16,9 @@ test('defaults are fixed presets and only DeepSeek starts with models', () => {
   assert.equal(profiles[0].model, 'deepseek-flash')
   assert.equal(profiles[0].protocol, 'openai')
   assert.deepEqual(profiles[0].models, ['deepseek-flash', 'deepseek-v4-pro'])
+  assert.deepEqual(profiles[0].availableModels, ['deepseek-flash', 'deepseek-v4-pro'])
   assert.deepEqual(profiles[1].models, [])
+  assert.deepEqual(profiles[1].availableModels, [])
 })
 
 test('save/load persists only approved config, never keys or extension data', () => {
@@ -54,14 +57,31 @@ test('corrupt or disabled storage falls back safely', () => {
 })
 
 test('connection edits invalidate credentials and model selection atomically', () => {
-  const p = {...newProfile(), key: 'secret', model: 'm', models: ['m']}
+  const p = {...newProfile(), key: 'secret', model: 'm', models: ['m'], availableModels: ['m', 'n']}
   const changed = editProfile(p, {base_url: 'https://new.example/v1', key: 'reused', model: 'also-reused'})
   assert.equal(changed.key, '')
   assert.equal(changed.model, '')
   assert.deepEqual(changed.models, [])
+  assert.deepEqual(changed.availableModels, [])
   const renamed = editProfile(p, {name: 'Other'})
   assert.equal(renamed.key, 'secret')
   assert.deepEqual(renamed.models, ['m'])
+  assert.deepEqual(renamed.availableModels, ['m', 'n'])
+})
+
+test('available models persist separately from enabled models', () => {
+  const s = storage()
+  const state = loadProfiles(s)
+  const custom = {...newProfile(), id: 'custom-pool', name: 'Pool',
+    base_url: 'https://example.com/v1', model: '', models: [],
+    availableModels: ['a', 'b', 'a']}
+  state.profiles.push(custom)
+  state.activeId = custom.id
+  saveProfiles(s, state)
+  const restored = loadProfiles(s).profiles.at(-1)
+  assert.equal(restored.model, '')
+  assert.deepEqual(restored.models, [])
+  assert.deepEqual(restored.availableModels, ['a', 'b'])
 })
 
 test('validation enforces names, URL, key, and action requirements', () => {
@@ -81,4 +101,13 @@ test('validation enforces names, URL, key, and action requirements', () => {
 test('connectionFor trims whitespace and trailing slashes', () => {
   assert.deepEqual(connectionFor({protocol: 'openai', base_url: ' https://api.deepseek.com/v1/// ', model: ' m '}),
     {protocol: 'openai', base_url: 'https://api.deepseek.com/v1', model: 'm'})
+})
+
+test('model settings drop Bailian quick start and support clear-all then manual checks', () => {
+  const source = readFileSync(new URL('./dist/model-settings.js', import.meta.url), 'utf8')
+  assert.doesNotMatch(source, /百炼 DeepSeek 快速接入/)
+  assert.doesNotMatch(source, /quickStart/)
+  assert.match(source, /availableModels/)
+  assert.match(source, /全部取消/)
+  assert.match(source, /已选 /)
 })

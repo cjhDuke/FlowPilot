@@ -162,6 +162,7 @@ class SavedProfile(providers.Connection):
     id: str = Field(min_length=1, max_length=100)
     name: str = Field(min_length=1, max_length=100)
     models: list[str] = Field(max_length=5000)
+    availableModels: list[str] = Field(default_factory=list, max_length=5000)
     custom: bool
 
 

@@ -33,7 +33,7 @@ export function createModelSettings(React,glass,Choice,request) {
     },[])
     const {profiles,activeId}=state
     const active=profiles.find(p=>p.id===activeId)
-    function commit(profile,remove=false,explicit=false,setup=null) {
+    function commit(profile,remove=false,explicit=false) {
       const next=remove?profiles.filter(p=>p.id!==profile.id):
         profiles.some(p=>p.id===profile.id)?profiles.map(p=>p.id===profile.id?profile:p):[...profiles,profile]
       const updated={profiles:next,activeId:remove?(activeId===profile.id?next[0].id:activeId):profile.id}
@@ -43,8 +43,7 @@ export function createModelSettings(React,glass,Choice,request) {
       const fresh=explicit&&profile.key&&!profile.key.startsWith('fpkey_')
       if(!explicit){set(updated);edit(null)}
       const write=saves.current.then(async()=>{
-        if(setup)await request('/settings/deepseek','PUT',{settings:JSON.parse(data),setup},profile.key)
-        else await request('/settings/models'+(explicit&&profile.clearKey&&!fresh?'?clear_key=true':''),'PUT',
+        await request('/settings/models'+(explicit&&profile.clearKey&&!fresh?'?clear_key=true':''),'PUT',
           JSON.parse(data),fresh?profile.key:undefined)
         try{storage()?.setItem('flowpilot.modelProfiles',data)}catch{}
         if(explicit){
@@ -77,20 +76,6 @@ export function createModelSettings(React,glass,Choice,request) {
     const {profiles,draft,edit,commit}=models
     const p = draft || models.active
     const [pending,setPending]=useState('')
-    const [setup,setSetup]=useState(null)
-    const dsModel='deepseek-v4.1-flash'
-    async function quickStart(){
-      setPending('setup')
-      try{
-        const data=await request('/settings/deepseek')
-        const current=profiles.find(item=>item.id===data.profile_id&&item.protocol==='openai'&&item.custom)
-          ||profiles.find(item=>item.custom&&item.protocol==='openai'&&item.models.includes(dsModel)&&/\.maas\.aliyuncs\.com\//i.test(item.base_url))
-        const base=current||{...newProfile(),name:'阿里云百炼 · DeepSeek'}
-        change({...base,model:dsModel,models:[...new Set([dsModel,...base.models])]})
-        setSetup(data.setup)
-      }catch(error){fail(error.message)}
-      finally{setPending('')}
-    }
     const [note,notify]=useState(null)
     const [deleting,askDelete]=useState(false)
     const [fetchedModels,setFetchedModels]=useState([])
@@ -100,28 +85,32 @@ export function createModelSettings(React,glass,Choice,request) {
     const busy=!!pending
     const existing=profiles.some(item=>item.id===p.id)
     const change=next=>{notify(null);askDelete(false);edit(next)}
-    const patch=fields=>{
-      const next=editProfile(p,fields)
-      change(setup?{...next,model:dsModel,models:next.models.length?next.models:[dsModel]}:next)
-    }
+    const patch=fields=>change(editProfile(p,fields))
     const fail=text=>notify({error:true,text})
 
-    const allCandidateModels = [...new Set([...(p.models || []), ...fetchedModels])]
+    const allCandidateModels = [...new Set([
+      ...(p.availableModels || []), ...(p.models || []), ...fetchedModels,
+      ...(p.model ? [p.model] : []),
+    ])]
     const filteredCandidateModels = allCandidateModels.filter(m => m.toLowerCase().includes(modelSearch.toLowerCase()))
 
     async function save(e) {
       if(e&&e.preventDefault)e.preventDefault()
       if(busy)return
-      const problem=validateProfile(p,profiles,setup?'test':'save')
+      const problem=validateProfile(p,profiles,'save')
       if(problem)return fail(problem)
       const saved={...p,...connectionFor(p),name:p.name.trim()}
       saved.models=modelIds(saved)
+      saved.availableModels=[...new Set([
+        ...(p.availableModels || []), ...(fetchedModels || []), ...saved.models,
+        ...(saved.model ? [saved.model] : []),
+      ])]
       if (!saved.model && saved.models.length > 0) {
         saved.model = saved.models[0]
       }
       setPending('save')
       try{
-        const res = await commit(saved,false,true,setup)
+        const res = await commit(saved,false,true)
         onSave && onSave(res)
         close && close()
       }
@@ -132,11 +121,6 @@ export function createModelSettings(React,glass,Choice,request) {
       if(inFlight.current)return
       const problem=validateProfile(p,profiles,action)
       if(problem)return fail(problem)
-      if(setup){
-        const url=new URL(connectionFor(p).base_url)
-        if(!url.hostname.endsWith('.maas.aliyuncs.com')||url.pathname!=='/compatible-mode/v1')
-          return fail('请填写百炼工作空间的 OpenAI 兼容地址。')
-      }
       inFlight.current=true
       setPending(action);notify(null)
       try {
@@ -145,10 +129,11 @@ export function createModelSettings(React,glass,Choice,request) {
           const ids=[...new Set(data.models)]
           if(!ids.length)return fail('没有获取到模型，请手动填写模型 ID。')
           setFetchedModels(ids)
-          const curModels = p.models && p.models.length > 0 ? p.models : ids
-          const firstModel = p.model || curModels[0] || ids[0]
-          edit({...p, models: curModels, model: firstModel})
-          notify({text:'获取到 '+ids.length+' 个模型，请勾选启用。'})
+          const availableModels=[...new Set([
+            ...(p.availableModels || []), ...(p.models || []), ...(p.model ? [p.model] : []), ...ids,
+          ])]
+          edit({...p, availableModels, models: p.models || [], model: p.model || ''})
+          notify({text:'获取到 '+ids.length+' 个模型，请在下方手动勾选启用。'})
         } else notify({text:'连接成功，'+data.model+' 已返回文本。'})
       } catch(error) {
         const reason=error.message?.startsWith('[')?'请检查接口地址和格式。':error.message
@@ -160,38 +145,8 @@ export function createModelSettings(React,glass,Choice,request) {
       h(Input,{type,autoComplete:'off',disabled:busy,'aria-label':label,placeholder,
         value:key==='key'&&stored?'':p[key],onValueChange:v=>patch({[key]:key==='key'?v.trim():v})}))
     const btn=(text,onClick,props={})=>h(Button,{type:'button',size:'md',disabled:busy,onClick,...props},text)
-    if(setup){
-      const choice=(label,key,items)=>h('label',null,label,h(Choice,{
-        'aria-label':label,disabled:busy,value:setup[key],items:items.map(([value,label])=>({value,label})),
-        onValueChange:value=>setSetup({...setup,[key]:value})}))
-      const check=(label,key)=>h('label',{style:{display:'flex',alignItems:'center',gap:8}},
-        h('input',{type:'checkbox',style:{accentColor:'#3874e9',width:16,height:16,flex:'0 0 16px',margin:0},checked:setup[key],
-          disabled:busy||(key==='auto_route'&&!setup.as_child),
-          onChange:e=>{
-            const next={...setup,[key]:e.target.checked}
-            if(!next.as_child)next.auto_route=false
-            setSetup(next)
-          }}),label)
-      return h('div',{className:'model-settings-form-container'},
-        h('form',{id:'model-form',onSubmit:save,className:'deepseek-setup'},
-          h('strong',null,'阿里云百炼 · DeepSeek V4.1 Flash'),
-          field('Base URL','base_url','粘贴百炼的 OpenAI 兼容地址（以 /compatible-mode/v1 结尾）'),
-          field('API Key','key',stored?'本机已加密保存，留空沿用':'输入自己的百炼密钥','password'),
-          h('div',{className:'provider-fields'},
-            choice('默认思考强度','effort',[['low','低'],['high','高'],['max','最高']]),
-            choice('默认权限','default_mode',[['readonly','只读'],['code','工作区修改']])),
-          check('注册为主 Agent 执行器','as_main'),check('允许作为子 Agent 执行器','as_child'),
-          check('自动配置空白子任务路由','auto_route'),
-          h('small',null,'测试和保存各会发送一次简短请求，可能产生少量费用。密钥仅在本机加密保存。'),
-          note&&h('div',{role:note.error?'alert':'status'},note.text),
-          h('div',{className:'model-settings-footer-actions',style:{display:'flex',justifyContent:'flex-end',gap:10}},
-            btn('返回',()=>{setSetup(null);change(models.active)}),
-            btn('测试连接',()=>probe('test'),{loading:pending==='test'}),
-            btn('保存并启用',save,{disabled:busy||(!setup.as_main&&!setup.as_child),variant:'filled',loading:pending==='save'}))))
-    }
     return h('div',{className:'model-settings-form-container'},
       h('form',{id:'model-form',onSubmit:save},
-        btn('百炼 DeepSeek 快速接入',quickStart,{loading:pending==='setup'}),
         h('div',{className:'model-field-row'},
           h('label',null,'供应商',h(Choice,{'aria-label':'配置供应商',disabled:busy,value:p.id,
             items:providerItems(profiles),placeholder:'新供应商',
@@ -209,20 +164,36 @@ export function createModelSettings(React,glass,Choice,request) {
 
         allCandidateModels.length > 0 && h('div',{className:'model-multi-section'},
           h('div',{className:'model-multi-head'},
-            h('span',{className:'model-multi-title'},'启用模型（可多选，勾选后可在任务配置中直接切换）'),
-            h('span',{className:'model-multi-count'},'已选 ' + (p.models || []).length + ' 个')
+            h('div',{className:'model-multi-heading'},
+              h('span',{className:'model-multi-title'},'启用模型'),
+              h('small',{className:'model-multi-hint'},'可多选，勾选后可在任务配置中直接切换')),
+            h('div',{className:'model-multi-side'},
+              h('span',{className:'model-multi-count'},
+                '已选 ' + (p.models || []).length + ' / ' + allCandidateModels.length),
+              h('div',{className:'model-multi-actions'},
+                h('button',{type:'button',className:'model-multi-action',disabled:busy,
+                  onClick:()=>{
+                    const next=[...new Set([...(p.models || []), ...filteredCandidateModels])]
+                    patch({models:next, model:p.model || next[0] || ''})
+                  }},'全选'),
+                h('button',{type:'button',className:'model-multi-action',
+                  disabled:busy || !(p.models || []).length,
+                  onClick:()=>patch({models:[], model:''})},'全部取消')))
           ),
           allCandidateModels.length > 6 && h('div',{className:'model-multi-search'},
-            h(Input,{placeholder:'搜索模型...',value:modelSearch,onValueChange:setModelSearch})
+            h(Input,{placeholder:'搜索模型…',value:modelSearch,onValueChange:setModelSearch,
+              'aria-label':'搜索模型'})
           ),
           h('div',{className:'model-multi-list'},
+            !filteredCandidateModels.length && h('div',{className:'model-multi-empty'},'没有匹配的模型'),
             filteredCandidateModels.map(mId => {
               const selected = (p.models || []).includes(mId)
-              return h('label',{key:mId,className:'model-option'},
+              return h('label',{key:mId,className:'model-option' + (selected ? ' selected' : '')},
                 h('input',{type:'checkbox',checked:selected,onChange:e => {
                   const checked = e.target.checked
-                  let nextModels = checked ? [...new Set([...(p.models || []), mId])] : (p.models || []).filter(id => id !== mId)
-                  if (!nextModels.length && checked) nextModels = [mId]
+                  const nextModels = checked
+                    ? [...new Set([...(p.models || []), mId])]
+                    : (p.models || []).filter(id => id !== mId)
                   let nextModel = p.model
                   if (!checked && p.model === mId) {
                     nextModel = nextModels[0] || ''
@@ -249,7 +220,11 @@ export function createModelSettings(React,glass,Choice,request) {
               const trimmed = manualModelInput.trim()
               if(!trimmed)return
               const nextModels = [...new Set([...(p.models || []), trimmed])]
-              patch({models: nextModels, model: p.model || trimmed})
+              patch({
+                models: nextModels,
+                availableModels: [...new Set([...(p.availableModels || []), trimmed])],
+                model: p.model || trimmed,
+              })
               setManualModelInput('')
             })
           )

@@ -1401,6 +1401,11 @@ export function createGitTree(React, glass, request, Choice) {
     const [worktreeAction, setWorktreeAction] = useState(null)
     const [deleteJobs, setDeleteJobs] = useState([])
     const [cancellingJobId, setCancellingJobId] = useState('')
+    const [worktreeSelected, setWorktreeSelected] = useState([])
+    const [batchDeleteOpen, setBatchDeleteOpen] = useState(false)
+    const [batchDeleteForce, setBatchDeleteForce] = useState(false)
+    const [batchDeleteBusy, setBatchDeleteBusy] = useState(false)
+    const [batchDeleteError, setBatchDeleteError] = useState('')
     const seenFinishedJobs = useRef(new Set())
     const [switchOpen, setSwitchOpen] = useState(false)
     const [switchTree, setSwitchTree] = useState(null)
@@ -1512,6 +1517,11 @@ export function createGitTree(React, glass, request, Choice) {
     const availableBranchItems = availableBranches.map(name => ({value: name, label: name}))
     const integrationCandidates = worktrees.filter(item => item.head && !item.locked
       && item.dirty === 0 && !item.operation)
+    const deletableWorktrees = worktrees.filter(item => item.label !== '主工作树')
+    const selectedWorktreeSet = new Set(worktreeSelected)
+    const selectedWorktrees = deletableWorktrees.filter(item => selectedWorktreeSet.has(item.path))
+    const allWorktreesSelected = deletableWorktrees.length > 0
+      && selectedWorktrees.length === deletableWorktrees.length
     const managedTree = managing
       ? worktrees.find(item => item.branch === managing.branch) : null
     const syncLane = data.lanes.find(item => item.branch === syncForm.branch)
@@ -2044,6 +2054,8 @@ export function createGitTree(React, glass, request, Choice) {
 
     function openWorktreeAction(kind, worktree) {
       setWorktreeAction({kind, worktree})
+      setBatchDeleteOpen(false)
+      setBatchDeleteError('')
       setWorktreeForm(old => ({...old, force: false,
         source: worktree.base && worktree.base !== worktree.branch
           ? worktree.base : data.main || '', strategy: 'auto',
@@ -2917,6 +2929,12 @@ export function createGitTree(React, glass, request, Choice) {
     }, [repo])
 
     useEffect(() => {
+      setWorktreeSelected([])
+      setBatchDeleteOpen(false)
+      setBatchDeleteError('')
+    }, [repo])
+
+    useEffect(() => {
       if (!worktreeOpen && !runningDeleteJobs.length) return
       refreshDeleteJobs()
       if (!runningDeleteJobs.length) return
@@ -2935,6 +2953,66 @@ export function createGitTree(React, glass, request, Choice) {
         setActionError(problemText(problem))
       } finally {
         setCancellingJobId('')
+      }
+    }
+
+    function toggleWorktreeSelected(targetPath, checked) {
+      setWorktreeSelected(previous => checked
+        ? (previous.includes(targetPath) ? previous : [...previous, targetPath])
+        : previous.filter(item => item !== targetPath))
+    }
+
+    function toggleAllWorktrees(checked) {
+      setWorktreeSelected(checked ? deletableWorktrees.map(item => item.path) : [])
+    }
+
+    function openBatchDelete() {
+      if (!selectedWorktrees.length) return
+      setWorktreeAction(null)
+      setActionError('')
+      setBatchDeleteError('')
+      setBatchDeleteForce(false)
+      setBatchDeleteOpen(true)
+    }
+
+    async function submitBatchDelete(event) {
+      event.preventDefault()
+      if (!selectedWorktrees.length || batchDeleteBusy) return
+      setBatchDeleteBusy(true)
+      setBatchDeleteError('')
+      setActionError('')
+      try {
+        const result = await request('/git/worktrees/delete/batch', 'POST', {
+          repo,
+          paths: selectedWorktrees.map(item => item.path),
+          force: batchDeleteForce,
+        })
+        const items = Array.isArray(result?.items) ? result.items : []
+        const startedJobs = items
+          .filter(item => item.ok && item.job?.job_id)
+          .map(item => item.job)
+        const failures = items.filter(item => !item.ok)
+        if (startedJobs.length) {
+          setDeleteJobs(previous => [
+            ...startedJobs,
+            ...previous.filter(item => !startedJobs.some(job => job.job_id === item.job_id)),
+          ])
+          const startedPaths = new Set(items.filter(item => item.ok).map(item => item.path))
+          setWorktreeSelected(previous => previous.filter(item => !startedPaths.has(item)))
+          onNotify(`已开始删除 ${startedJobs.length} 个工作树，分支会保留`)
+        }
+        if (failures.length) {
+          const message = failures
+            .map(item => `${item.path}（${item.error || '未知错误'}）`)
+            .join('；')
+          setBatchDeleteError(`${failures.length} 个工作树未能开始删除：${message}`)
+          onNotify(`批量删除：${startedJobs.length} 个已开始，${failures.length} 个失败`)
+        }
+        if (!failures.length) setBatchDeleteOpen(false)
+      } catch (problem) {
+        setBatchDeleteError(problemText(problem))
+      } finally {
+        setBatchDeleteBusy(false)
       }
     }
 
@@ -3891,10 +3969,33 @@ export function createGitTree(React, glass, request, Choice) {
         actionError && h('p', {className: 'git-error', role: 'alert'}, actionError))),
       h(Modal, {className: 'fp-dialog git-worktree-dialog', open: worktreeOpen,
         title: '工作树管理', closeButton: true,
-        onOpenChange: open => { if (!open) setWorktreeOpen(false) },
+        onOpenChange: open => {
+          if (!open) {
+            setWorktreeOpen(false)
+            setBatchDeleteOpen(false)
+            setBatchDeleteError('')
+          }
+        },
         footer: btn('关闭', () => setWorktreeOpen(false))},
       h('p', {className: 'gt-current-worktree-note'},
         '“主工作树”是 Git 固定的原始检出目录；“当前工作树”是 FlowPilot 正在打开和操作的工作树，可在下面切换。'),
+      h('div', {className: 'gt-worktree-batchbar'},
+        h('label', {className: 'gt-worktree-selectall'},
+          h('input', {type: 'checkbox', checked: allWorktreesSelected,
+            disabled: !deletableWorktrees.length,
+            onChange: event => toggleAllWorktrees(event.target.checked),
+            'aria-label': '选择全部可删除工作树'}),
+          h('span', null, `选择可删除工作树（${selectedWorktrees.length}/${deletableWorktrees.length}）`)),
+        btn(batchDeleteOpen ? '收起批量删除' : `批量删除所选（${selectedWorktrees.length}）`, () => {
+          if (batchDeleteOpen) {
+            setBatchDeleteOpen(false)
+            setBatchDeleteError('')
+          } else {
+            openBatchDelete()
+          }
+        }, {size: 'sm', className: 'gt-danger',
+          disabled: !selectedWorktrees.length && !batchDeleteOpen,
+          title: '批量移除所选工作树目录和 Git 工作树登记，保留分支'})),
       h('div', {className: 'gt-worktree-list'},
         worktrees.map(item => {
           const current = item.path === data.path
@@ -3905,6 +4006,11 @@ export function createGitTree(React, glass, request, Choice) {
           ].filter(Boolean).join(' · ')
           return h('div', {className: 'gt-worktree-row', key: item.path},
             h('div', {className: 'gt-worktree-meta'},
+              item.label !== '主工作树' && h('label', {className: 'gt-worktree-select'},
+                h('input', {type: 'checkbox', checked: selectedWorktreeSet.has(item.path),
+                  disabled: Boolean(findDeleteJobForPath(item.path)?.status === 'running'),
+                  onChange: event => toggleWorktreeSelected(item.path, event.target.checked)}),
+                h('span', null, '选择此工作树')),
               h('div', {className: 'gt-worktree-title'},
                 h('strong', null, item.label),
                 h('code', {className: 'gt-worktree-branch'},
@@ -3954,6 +4060,35 @@ export function createGitTree(React, glass, request, Choice) {
       h('div', {className: 'gt-worktree-actions gt-worktree-tools'},
         btn('多工作树集成…', () => { setWorktreeOpen(false); openIntegrate() }, {size: 'sm',
           icon: icons.branch, disabled: !integrationCandidates.length})),
+      batchDeleteOpen && h('form', {className: 'git-operation-form gt-worktree-confirm',
+        onSubmit: submitBatchDelete},
+        h('h3', null, `批量删除工作树（${selectedWorktrees.length}）`),
+        h('div', {className: 'gt-worktree-batch-list'},
+          selectedWorktrees.map(item => h('div', {className: 'gt-worktree-batch-item', key: item.path},
+            h('strong', null, item.label),
+            h('code', {className: 'gt-worktree-branch'},
+              item.detached ? '分离 HEAD' : item.branch || '分离 HEAD'),
+            item.dirty > 0 && h('span', {className: 'gt-worktree-tag warn'},
+              `${item.dirty} 个未提交`),
+            item.locked && h('span', {className: 'gt-worktree-tag danger'}, '已锁定'),
+            h('small', null, item.path)))),
+        h('label', {className: 'git-force'},
+          h('input', {type: 'checkbox', checked: batchDeleteForce,
+            disabled: batchDeleteBusy,
+            onChange: event => setBatchDeleteForce(event.target.checked)}),
+          '强制删除有未提交改动的工作树'),
+        h('p', {className: 'git-op-note'},
+          '移除所选工作树的目录和 Git 工作树登记，分支会保留。未勾选强制时，有未提交改动或已锁定的工作树会跳过并提示原因。'),
+        batchDeleteError && h('p', {className: 'git-error', role: 'alert'}, batchDeleteError),
+        h('div', {className: 'gt-menu-actions'},
+          btn('取消', () => {
+            setBatchDeleteOpen(false)
+            setBatchDeleteError('')
+          }, {size: 'sm', disabled: batchDeleteBusy}),
+          h(Button, {type: 'submit', size: 'sm', loading: batchDeleteBusy,
+            variant: 'glass', destructive: true,
+            disabled: batchDeleteBusy || !selectedWorktrees.length},
+          `确认删除 ${selectedWorktrees.length} 个工作树`))),
       worktreeAction
         ? h('form', {className: 'git-operation-form gt-worktree-confirm', onSubmit: submitWorktree},
           h('h3', null, worktreeAction.kind === 'sync' ? '同步上游'
