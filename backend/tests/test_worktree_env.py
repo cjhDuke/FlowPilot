@@ -82,6 +82,11 @@ def test_remove_clean_worktree_accepts_shared_env(repository, tmp_path):
     git_tree.create_worktree(
         str(repo), path=str(target), branch="topic/clean", create=True, start="HEAD",
     )
+    (target / "__pycache__").mkdir()
+    (target / "__pycache__" / "module.cpython-311.pyc").write_bytes(b"bytecode")
+    (target / ".pytest_cache").mkdir()
+    (target / ".pytest_cache" / "README.md").write_text("cache", encoding="utf-8")
+    (target / "stray.pyc").write_bytes(b"bytecode")
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
     conn.executescript("""
@@ -109,10 +114,156 @@ def test_remove_clean_worktree_still_blocks_other_ignored_files(repository, tmp_
         CREATE TABLE wb_main_agent_task (agent_id TEXT, status TEXT);
     """)
 
-    with pytest.raises(HTTPException, match="存在未提交、未跟踪或忽略的文件"):
+    with pytest.raises(HTTPException) as caught:
         main_agents.remove_clean_worktree(conn, str(repo), str(target), "topic/ignored")
 
+    message = str(caught.value.detail)
+    assert "其他忽略文件（1 项）" in message
+    assert "- local-only.txt" in message
     assert (target / "local-only.txt").is_file()
+
+
+def test_remove_clean_worktree_lists_blockers_by_category_and_keeps_caches(
+    repository, tmp_path,
+):
+    repo = repository
+    (repo / ".git" / "info" / "exclude").write_text(
+        "ignored-*\n", encoding="utf-8",
+    )
+    target = tmp_path / "topic-many"
+    git_tree.create_worktree(
+        str(repo), path=str(target), branch="topic/many",
+        create=True, start="HEAD",
+    )
+    (target / "README.md").write_text("changed\n", encoding="utf-8")
+    for index in range(10):
+        (target / f"untracked-{index:02d}.txt").write_text(
+            "keep\n", encoding="utf-8",
+        )
+    for index in range(9):
+        (target / f"ignored-{index:02d}.txt").write_text(
+            "keep\n", encoding="utf-8",
+        )
+    (target / "__pycache__").mkdir()
+    (target / "__pycache__" / "module.pyc").write_bytes(b"bytecode")
+    (target / ".pytest_cache").mkdir()
+    (target / ".pytest_cache" / "meta.json").write_text("{}", encoding="utf-8")
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript("""
+        CREATE TABLE wb_main_agent (id TEXT PRIMARY KEY, worktree_path TEXT, status TEXT);
+        CREATE TABLE wb_main_agent_task (agent_id TEXT, status TEXT);
+    """)
+
+    with pytest.raises(HTTPException) as caught:
+        main_agents.remove_clean_worktree(
+            conn, str(repo), str(target), "topic/many",
+        )
+
+    message = str(caught.value.detail)
+    assert "未提交改动（1 项）" in message
+    assert "- README.md" in message
+    assert "未跟踪文件（10 项）" in message
+    assert "- untracked-00.txt" in message
+    assert "- untracked-07.txt" in message
+    assert "其余 2 项未列出" in message
+    assert "其他忽略文件（9 项）" in message
+    assert "- ignored-00.txt" in message
+    assert "其余 1 项未列出" in message
+    assert (target / "__pycache__" / "module.pyc").is_file()
+    assert (target / ".pytest_cache" / "meta.json").is_file()
+    assert (repo / "node_modules" / "demo" / "index.js").is_file()
+
+
+def test_remove_clean_worktree_stops_when_cache_cleanup_fails(
+    repository, tmp_path, monkeypatch,
+):
+    repo = repository
+    target = tmp_path / "topic-cache-error"
+    git_tree.create_worktree(
+        str(repo), path=str(target), branch="topic/cache-error",
+        create=True, start="HEAD",
+    )
+    (target / "__pycache__").mkdir()
+    (target / "__pycache__" / "module.pyc").write_bytes(b"bytecode")
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript("""
+        CREATE TABLE wb_main_agent (id TEXT PRIMARY KEY, worktree_path TEXT, status TEXT);
+        CREATE TABLE wb_main_agent_task (agent_id TEXT, status TEXT);
+    """)
+
+    def fail_cleanup(_target):
+        raise worktree_env.PythonCacheCleanupError(
+            "__pycache__/module.pyc", "文件被占用",
+        )
+
+    monkeypatch.setattr(worktree_env, "remove_python_caches", fail_cleanup)
+    with pytest.raises(HTTPException) as caught:
+        main_agents.remove_clean_worktree(
+            conn, str(repo), str(target), "topic/cache-error",
+        )
+
+    message = str(caught.value.detail)
+    assert "已停止移除工作树" in message
+    assert "__pycache__/module.pyc" in message
+    assert "文件被占用" in message
+    assert target.is_dir()
+    assert (target / "node_modules").is_dir()
+    assert (repo / "node_modules" / "demo" / "index.js").is_file()
+
+
+def test_remove_python_caches_reports_failed_path(
+    repository, tmp_path, monkeypatch,
+):
+    repo = repository
+    target = tmp_path / "topic-cache-path"
+    git_tree.create_worktree(
+        str(repo), path=str(target), branch="topic/cache-path",
+        create=True, start="HEAD",
+    )
+    (target / "__pycache__").mkdir()
+    (target / "__pycache__" / "module.pyc").write_bytes(b"bytecode")
+
+    def fail_on_cache(_path):
+        raise PermissionError("拒绝访问")
+
+    monkeypatch.setattr(worktree_env, "_remove_path_safely", fail_on_cache)
+    with pytest.raises(worktree_env.PythonCacheCleanupError) as caught:
+        worktree_env.remove_python_caches(target)
+
+    assert caught.value.path == "__pycache__"
+    assert "拒绝访问" in caught.value.reason
+    assert target.is_dir()
+
+
+def test_git_tree_delete_cleans_caches_and_blocks_other_content(
+    repository, tmp_path,
+):
+    repo = repository
+    clean = tmp_path / "topic-tree-clean"
+    git_tree.create_worktree(
+        str(repo), path=str(clean), branch="topic/tree-clean",
+        create=True, start="HEAD",
+    )
+    (clean / "__pycache__").mkdir()
+    (clean / "__pycache__" / "module.pyc").write_bytes(b"bytecode")
+    git_tree.delete_worktree(str(repo), path=str(clean))
+    assert not clean.exists()
+
+    blocked = tmp_path / "topic-tree-blocked"
+    git_tree.create_worktree(
+        str(repo), path=str(blocked), branch="topic/tree-blocked",
+        create=True, start="HEAD",
+    )
+    (blocked / "local-only.txt").write_text("keep\n", encoding="utf-8")
+    with pytest.raises(git_tree.GitError) as caught:
+        git_tree.delete_worktree(str(repo), path=str(blocked))
+
+    message = str(caught.value)
+    assert "其他忽略文件（1 项）" in message
+    assert "- local-only.txt" in message
+    assert blocked.is_dir()
 
 
 def test_link_worktrees_backfills_existing_worktrees(repository, tmp_path):

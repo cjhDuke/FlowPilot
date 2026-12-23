@@ -477,7 +477,13 @@
   box-shadow: 0 8px 24px rgba(32, 64, 112, .12);
 }
 
-.ma-notice.error { color: #9f2118; background: #fff0ee; border: 1px solid #f4c4bf; }
+.ma-notice.error {
+  color: #9f2118;
+  background: #fff0ee;
+  border: 1px solid #f4c4bf;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .ma-notice.success { color: #075e4d; background: #ecfbf6; border: 1px solid #b9eadb; }
 
 .ma-notice button {

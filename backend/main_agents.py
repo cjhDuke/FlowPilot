@@ -2055,19 +2055,24 @@ def remove_clean_worktree(conn, root, target, branch):
             _, tree = git_tree._worktree_at(root, str(target))
             if tree["branch"] != branch or tree["label"] == "主工作树" or tree["locked"]:
                 raise HTTPException(409, "不能清理主工作树、锁定或已切换分支的工作树。")
-            if tree["dirty"] is None or git_tree._operation_blocker(target):
+            if git_tree._operation_blocker(target):
                 raise HTTPException(409, "无法确认工作树状态或有未完成的 Git 操作。")
-            ignored = git_tree._run(
-                target, ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory"],
-            ).stdout
-            if tree["dirty"] or worktree_env.unexpected_ignored(target, ignored):
-                raise HTTPException(409, "存在未提交、未跟踪或忽略的文件，请先备份并处理。")
-            worktree_env.unlink_shared_env(target)
+            issues = worktree_env.inspect_removal(target)
+            if worktree_env.has_removal_blockers(issues):
+                raise HTTPException(
+                    409, worktree_env.format_removal_issues(issues),
+                )
+            worktree_env.remove_python_caches(target)
+            worktree_env.unlink_shared_env_for_removal(target, root)
             try:
                 git_tree._run(root, ["worktree", "remove", str(target)], timeout=120)
             except git_tree.GitError:
                 worktree_env.link_shared_env(root, target)
                 raise
+    except worktree_env.PythonCacheCleanupError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except worktree_env.WorktreeRemovalError as exc:
+        raise HTTPException(409, str(exc)) from exc
     except git_tree.GitError as exc:
         raise HTTPException(409, str(exc)) from exc
 
