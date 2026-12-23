@@ -945,12 +945,145 @@ export function createMainAgents(React, glass, Choice) {
     return h('img', {src, alt, className, loading: 'lazy'})
   }
 
+  function CollabWorkbenchView({
+    currentAgentId = '',
+    onOpenMainAgent,
+    onOpenConflictSession,
+    onOpenKanban,
+    onOpenGit,
+    onBackToConversation,
+  }) {
+    const containerRef = useRef(null)
+    const instanceRef = useRef(null)
+    const [snapshot, setSnapshot] = useState({
+      mainAgents: [],
+      conflicts: [],
+      overview: null,
+      loading: true,
+      errors: [],
+    })
+    const [revision, setRevision] = useState(0)
+    const triggerRefresh = React.useCallback(() => setRevision(v => v + 1), [])
+
+    useEffect(() => {
+      let stopped = false
+      let timer = null
+      let cache = new Map()
+      async function poll() {
+        const errors = []
+        async function read(path, label) {
+          try { return await request(path) }
+          catch (err) {
+            errors.push(`${label} · ${err?.message || String(err)}`)
+            return null
+          }
+        }
+        const [mainRes, conflictRes, overview] = await Promise.all([
+          read('/main-agents?view=all', '主 Agent'),
+          read('/conflict-agents/sessions?include_archived=true', '冲突会话'),
+          read('/overview', '代码任务'),
+        ])
+        const rows = [
+          ...(mainRes?.items || []).map(data => ({kind: 'main', data})),
+          ...(conflictRes?.sessions || []).map(data => ({kind: 'conflict', data})),
+        ]
+        let index = 0
+        async function worker() {
+          while (!stopped && index < rows.length) {
+            const row = rows[index++]
+            const d = row.data
+            const key = `${row.kind}:${d.id}`
+            const prev = cache.get(key)
+            const signature = JSON.stringify([d.updated, d.status, d.run_status, d.pr_state, d.requirement_status])
+            const active = ['running', 'queued'].includes(d.status) || ['running', 'queued'].includes(d.run_status)
+            if (!active && prev?.signature === signature && Date.now() - prev.loaded < 60000) {
+              row.data = prev.data
+              row.signature = prev.signature
+              row.loaded = prev.loaded
+              continue
+            }
+            const basePath = row.kind === 'main' ? '/main-agents/' : '/conflict-agents/sessions/'
+            const detailData = await read(basePath + encodeURIComponent(d.id), d.requirement_title || d.pr_title || d.id)
+            if (detailData) {
+              row.data = {...d, ...(detailData.session || {}), ...detailData}
+              row.signature = signature
+              row.loaded = Date.now()
+            }
+          }
+        }
+        await Promise.all(Array.from({length: 4}, worker))
+        if (stopped) return
+        cache = new Map(rows.map(row => [`${row.kind}:${row.data.id}`, row]))
+        setSnapshot({
+          mainAgents: rows.filter(r => r.kind === 'main').map(r => r.data),
+          conflicts: rows.filter(r => r.kind === 'conflict').map(r => r.data),
+          overview: overview || {},
+          loading: false,
+          errors,
+        })
+        timer = setTimeout(poll, 4000)
+      }
+      poll()
+      return () => {
+        stopped = true
+        clearTimeout(timer)
+      }
+    }, [revision])
+
+    const latestPropsRef = useRef(null)
+    latestPropsRef.current = {
+      mainAgents: snapshot.mainAgents,
+      conflicts: snapshot.conflicts,
+      overview: snapshot.overview,
+      loading: snapshot.loading,
+      errors: snapshot.errors,
+      currentAgentId,
+      onOpenMainAgent,
+      onOpenConflictSession,
+      onOpenKanban,
+      onOpenGit,
+      onRefresh: triggerRefresh,
+      onBackToConversation,
+    }
+
+    useEffect(() => {
+      let cancelled = false
+      import('./collab-flow.js')
+        .then(mod => {
+          if (cancelled || !containerRef.current || !mod?.mountCollabFlow) return
+          instanceRef.current = mod.mountCollabFlow(containerRef.current, latestPropsRef.current)
+        })
+        .catch(err => {
+          if (!cancelled) {
+            setSnapshot(prev => ({
+              ...prev,
+              loading: false,
+              errors: [...prev.errors, `协作工作台加载失败 · ${err?.message || String(err)}`],
+            }))
+          }
+        })
+      return () => {
+        cancelled = true
+        instanceRef.current?.unmount?.()
+        instanceRef.current = null
+      }
+    }, [])
+
+    useEffect(() => {
+      instanceRef.current?.update?.(latestPropsRef.current)
+    }, [snapshot, currentAgentId, onOpenMainAgent, onOpenConflictSession, onOpenKanban, onOpenGit, triggerRefresh, onBackToConversation])
+
+    return h('div', {className: 'ma-collab-stage', ref: containerRef})
+  }
+
   return function MainAgents({
     initialAgentId = '',
     onSessionChange,
     sideChatApiReady = false,
     onOpenKanban,
     onOpenAgentRules,
+    onOpenConflictSession,
+    onOpenGit,
     view: controlledView,
     onViewChange,
     initialView = 'setup',
@@ -1875,7 +2008,9 @@ export function createMainAgents(React, glass, Choice) {
     const requirementState = requirementStateOf(selected)
     const waitingForPr = Boolean(selected?.local_accepted_at)
       && !['ready', 'done'].includes(selected?.requirement_status)
-    const view = selected && !selected.executor_kind && !archived ? 'setup' : requestedView
+    const view = requestedView === 'collab'
+      ? 'collab'
+      : (selected && !selected.executor_kind && !archived ? 'setup' : requestedView)
     const archivedCount = agents.filter(agent => agent.archived).length
     const activeCount = agents.length - archivedCount
     const visibleAgents = orderAgentsForDisplay(agents.filter(agent => showArchived ? agent.archived : !agent.archived))
@@ -1914,12 +2049,19 @@ export function createMainAgents(React, glass, Choice) {
             h('p', null, `${showArchived ? archivedCount : activeCount} 个${showArchived ? '已归档会话' : '会话'}${activeAgents ? ` · ${activeAgents} 个执行中` : ''}`)),
           h('button',{className:'ma-show-roster',type:'button','aria-expanded':rosterOpen,
             onClick:()=>setRosterOpen(open=>!open)},rosterOpen ? '收起列表' : '切换会话'),
-          h(Button, {
-            type: 'button',
-            size: 'sm',
-            onClick: syncRequirements,
-            disabled: syncing,
-          }, syncing ? '同步中…' : '同步需求')),
+          h('div', {className: 'ma-roster-head-actions'},
+            h(Button, {
+              type: 'button',
+              size: 'sm',
+              variant: 'outline',
+              onClick: () => changeView('collab'),
+            }, '协作工作台'),
+            h(Button, {
+              type: 'button',
+              size: 'sm',
+              onClick: syncRequirements,
+              disabled: syncing,
+            }, syncing ? '同步中…' : '同步需求'))),
         h('section', {className: 'ma-concurrency-control', 'aria-label': '调度器并发上限'},
           h('div', {className: 'ma-concurrency-head'},
             h('div', {className: 'ma-concurrency-copy'},
@@ -1984,6 +2126,34 @@ export function createMainAgents(React, glass, Choice) {
 
       trace && h(TaskTrace, {key: trace.id, task: trace, messages, agentId: selected.id, close: () => setTraceId('')}),
       h('main', {className: 'ma-workspace', hidden: Boolean(trace)},
+        view === 'collab'
+          ? h(React.Fragment, null,
+              h('div', {className: 'ma-collab-top-switch'},
+                h(SegmentedControl, {
+                  className: 'ma-view-switch',
+                  size: 'md',
+                  items: [
+                    {value: 'conversation', label: '对话'},
+                    {value: 'collab', label: '协作工作台'},
+                    ...(selected && (selected.executor_kind || archived) ? [{value: 'setup', label: '执行器设置'}] : []),
+                  ],
+                  value: view,
+                  onValueChange: changeView,
+                  'aria-label': '主 Agent 页面',
+                })),
+              h(CollabWorkbenchView, {
+                currentAgentId: selectedId,
+                onOpenMainAgent: (agentId, configured = true) => {
+                  if (agentId) setSelectedId(String(agentId))
+                  setTraceId('')
+                  changeView(configured ? 'conversation' : 'setup')
+                },
+                onOpenConflictSession,
+                onOpenKanban,
+                onOpenGit,
+                onBackToConversation: () => changeView('conversation'),
+              }))
+          : h(React.Fragment, null,
         error && h('div', {className: 'ma-notice error', role: 'alert'},
           h('span', null, error),
           h('button', {type: 'button', onClick: () => setError('')}, '×')),
@@ -2017,7 +2187,7 @@ export function createMainAgents(React, glass, Choice) {
                   onClick: () => setSideChatId(selected.id),
                 }, '侧边聊天'),
                 (selected.executor_kind || archived) && h(SegmentedControl, {
-                  className:'ma-view-switch',size:'md',items:[{value:'conversation',label:'对话'},{value:'setup',label:'执行器设置'}],
+                  className:'ma-view-switch',size:'md',items:[{value:'conversation',label:'对话'},{value:'collab',label:'协作工作台'},{value:'setup',label:'执行器设置'}],
                   value:view,onValueChange:changeView,'aria-label':'主 Agent 页面',
                 })),
               selected.can_cleanup && h('section', {className: 'ma-panel ma-release'},
@@ -2456,7 +2626,7 @@ export function createMainAgents(React, glass, Choice) {
                         variant: 'filled',
                         className: 'ma-send-cobalt',
                         disabled: needsExecutor || permissionBusy || Boolean(selectionBusy) || cancelling || selected.run_status === 'cancelling' || archived || selected.workspace_released || !selected.executor_kind || (!draft.trim() && !draftAttachments.some(a => !a._uploading)) || draftAttachments.some(a => a._uploading) || sending,
-                        }, sending ? '发送中…' : draftAttachments.some(a => a._uploading) ? '附件上传中…' : busy ? '发送补充消息' : '发送给主 Agent'))))))),
+                        }, sending ? '发送中…' : draftAttachments.some(a => a._uploading) ? '附件上传中…' : busy ? '发送补充消息' : '发送给主 Agent')))))))),
       previewImage && h(Modal, {
         open: true,
         title: previewImage.filename || '图片预览',

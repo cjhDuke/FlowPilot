@@ -10,9 +10,8 @@ import {documentError,documentHint,documentTypes} from './documents.js'
 import {useNotice} from './notice.js'
 import {createKanban} from './kanban.js?v=glisse9'
 import {createGitTree} from './git-tree.js?v=glisse9'
-import {createCollaborationMap} from './collaboration-map.js'
-import {createConflictAgent} from './conflict-agent.js'
 import {createConflictFeedback} from './conflict-chat.js'
+import {createConflictAgent} from './conflict-agent.js'
 import {createMainAgents, request as workbenchRequest} from './main-agents.js'
 import {createMainAgentRules} from './main-agent-rules.js'
 import {loadUiSettings, useUiSettings, createUnifiedSettings} from './app-settings.js'
@@ -62,7 +61,6 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
   const Kanban=createKanban(React,glass,request,Choice)
   const Panorama=createPanorama(React,request)
   const GitTree=createGitTree(React,glass,request,Choice)
-  const CollaborationMap=createCollaborationMap(React,glass,workbenchRequest)
   const ConflictAgent=createConflictAgent(React,glass,Choice,workbenchRequest,request)
   const {useConflictSessions, ReviewNotice}=createConflictFeedback(React,glass,workbenchRequest)
   const MainAgents=createMainAgents(React,glass,Choice)
@@ -86,7 +84,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
       return ()=>compact.removeEventListener('change',resize)
     },[])
 
-    // 0: 首页, 1: 流程图, 11: 需求分析, 3: 对话历史, 4: 协作工作台,
+    // 0: 首页, 1: 流程图, 11: 需求分析, 3: 对话历史,
     // 5: 需求看板, 6: 主 Agent, 7: Agent 规则, 8: Git 树, 9: 冲突合并 Agent, 10: 使用指南
     const allPages = [
       {value: '8', label: 'Git 树', icon: icon('branch')},
@@ -94,7 +92,6 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
       {value: '7', label: 'Agent 规则', icon: icon('key')},
       {value: '6', label: '主 Agent', icon: icon('flow')},
       {value: '9', label: mobile ? '冲突合并' : '冲突合并 Agent', icon: icon('merge')},
-      {value: '4', label: '协作工作台', icon: icon('code')},
       {value: '0', label: '首页', icon: icon('new')},
       {value: '1', label: '流程图', icon: icon('flow')},
       {value: '11', label: '需求分析', icon: icon('flow')},
@@ -164,9 +161,9 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
       setConflictSessionId(id)
       go(9)
     }, [])
-    const openMainAgent = React.useCallback((id,configured=true) => {
+    const openMainAgent = React.useCallback((id,configured=true,view='') => {
       setMainAgentTarget(String(id || ''))
-      setMainAgentView(configured?'conversation':'setup')
+      setMainAgentView(view || (configured?'conversation':'setup'))
       go(6)
     }, [])
 
@@ -334,15 +331,9 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
             btn('历史',()=>go(3),{size:'sm',variant:'outline',icon:icon('clock'),title:'查看对话历史'})
           ),
           page===11 && h(Panorama,{profile,go,settings:()=>{setSettingsInitialTab('models');setSettingsOpen(true)}}),
-          page===4 && h('section',{className:'collab-page collab-workbench'},
-            h('div',{className:'collab-head'},
-              h('div',{className:'collab-title'},h('h1',null,'协作工作台'))),
-            h(CollaborationMap,{
-              onOpenMainAgent:openMainAgent,onOpenConflictSession:openConflictSession,
-              Choice,onKanban:()=>go(5),onGit:()=>go(8),onAgents:()=>go(6),onConflicts:()=>go(9)})),
           page===5 && h('section',{className:'collab-page'},
             workspace.project && h(Kanban,{project:workspace.project, models, onGuide:openGuide, onGit:()=>go(8), onOpenMainAgent:openMainAgent})),
-          page===6 && h(MainAgents,{initialAgentId:mainAgentTarget,sideChatApiReady:Boolean(profile?.model && profile?.key),onSessionChange:setMainAgentTarget,onOpenAgentRules:id=>{setMainAgentTarget(id);go(7)},view:mainAgentView,onViewChange:setMainAgentView,onOpenKanban:()=>go(5)}),
+          page===6 && h(MainAgents,{initialAgentId:mainAgentTarget,sideChatApiReady:Boolean(profile?.model && profile?.key),onSessionChange:setMainAgentTarget,onOpenAgentRules:id=>{setMainAgentTarget(id);go(7)},view:mainAgentView,onViewChange:setMainAgentView,onOpenKanban:()=>go(5),onOpenConflictSession:openConflictSession,onOpenGit:()=>go(8)}),
           page===7 && h(MainAgentRules,{onOpenMainAgents:()=>openMainAgent(mainAgentTarget,true)}),
           page===8 && h('section',{className:'collab-page'},
             workspace.repo ? h(GitTree,{key:workspace.repo, models, path:workspace.repo,
