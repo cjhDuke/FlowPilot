@@ -2298,9 +2298,21 @@ def delete_worktree(repo=None, path="", force=False):
         raise GitError("不能删除主工作树。")
     if worktree.get("locked"):
         raise GitError("工作树已锁定，请先在 Git 中解锁后再删除。")
-    if worktree.get("dirty") and not force:
-        raise GitError(f"工作树有 {worktree['dirty']} 个未提交改动，确认不再需要后可强制删除。")
-    worktree_env.unlink_shared_env(target)
+    if not force:
+        try:
+            issues = worktree_env.inspect_removal(target)
+        except worktree_env.WorktreeRemovalError as exc:
+            raise GitError(str(exc)) from exc
+        if worktree_env.has_removal_blockers(issues):
+            raise GitError(worktree_env.format_removal_issues(issues))
+        try:
+            worktree_env.remove_python_caches(target)
+        except worktree_env.PythonCacheCleanupError as exc:
+            raise GitError(str(exc)) from exc
+    try:
+        worktree_env.unlink_shared_env_for_removal(target, base)
+    except worktree_env.WorktreeRemovalError as exc:
+        raise GitError(str(exc)) from exc
     args = ["worktree", "remove"] + (["--force"] if force else []) + [str(target)]
     result = _run(base, args, check=False, timeout=120)
     if result.returncode:

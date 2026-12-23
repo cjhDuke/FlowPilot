@@ -6,6 +6,24 @@ from pathlib import Path
 import subprocess
 
 SHARED_DIRS = (".venv", "node_modules")
+PYTHON_CACHE_DIRS = ("__pycache__", ".pytest_cache")
+PYTHON_CACHE_SUFFIXES = (".pyc", ".pyo")
+REMOVAL_LIST_LIMIT = 8
+
+
+class WorktreeRemovalError(RuntimeError):
+    """Raised when the worktree state cannot be inspected safely."""
+
+
+class PythonCacheCleanupError(RuntimeError):
+    """Raised when a known-safe Python cache cannot be removed."""
+
+    def __init__(self, path: str, reason: str):
+        self.path = path
+        self.reason = reason
+        super().__init__(
+            f"清理 Python 缓存失败，已停止移除工作树：{path}（{reason}）"
+        )
 
 
 def _is_link(path: Path) -> bool:
@@ -45,7 +63,7 @@ def link_shared_env(main_repo, worktree) -> list[str]:
     return linked
 
 
-def unlink_shared_env(worktree) -> list[str]:
+def unlink_shared_env(worktree, *, strict: bool = False) -> list[str]:
     """Remove shared environment links without touching the linked directories."""
     tree = Path(worktree)
     removed = []
@@ -60,21 +78,239 @@ def unlink_shared_env(worktree) -> list[str]:
                 os.rmdir(target)
             else:
                 os.unlink(target)
-        except OSError:
+        except OSError as error:
+            if strict:
+                raise WorktreeRemovalError(
+                    f"无法解除共享环境链接 {target}（{error}）"
+                ) from error
             continue
         removed.append(name)
     return removed
 
 
+def unlink_shared_env_for_removal(worktree, main_repo) -> list[str]:
+    """Remove shared-environment links, restoring them if unlinking is incomplete."""
+    try:
+        return unlink_shared_env(worktree, strict=True)
+    except WorktreeRemovalError:
+        link_shared_env(main_repo, worktree)
+        raise
+
+
 def unexpected_ignored(worktree, raw: bytes) -> list[str]:
     """Filter shared environment links out of ignored-file listings."""
     tree = Path(worktree)
-    shared = {name for name in SHARED_DIRS if _is_link(tree / name)}
     entries = raw.decode("utf-8", "replace").splitlines()
     return [
         entry for entry in entries
-        if entry.strip() and entry.strip().rstrip("/").replace("\\", "/") not in shared
+        if entry.strip()
+        and not is_python_cache_path(entry.strip())
+        and not is_shared_env_path(tree, entry.strip())
     ]
+
+
+def is_python_cache_path(value: str) -> bool:
+    """Return whether a worktree-relative path is regenerable Python cache."""
+    parts = [
+        part for part in str(value or "").replace("\\", "/").split("/") if part
+    ]
+    if any(part in PYTHON_CACHE_DIRS for part in parts):
+        return True
+    if not parts:
+        return False
+    return Path(parts[-1]).suffix.lower() in PYTHON_CACHE_SUFFIXES
+
+
+def is_shared_env_path(worktree, value: str) -> bool:
+    """Return whether a path belongs to a linked shared test environment."""
+    parts = [
+        part for part in str(value or "").replace("\\", "/").split("/") if part
+    ]
+    if not parts or parts[0] not in SHARED_DIRS:
+        return False
+    return _is_link(Path(worktree) / parts[0])
+
+
+def _git_paths(worktree, *args: str) -> list[str]:
+    result = subprocess.run(
+        ["git", "-C", str(worktree), *args],
+        capture_output=True,
+        timeout=60,
+        check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if result.returncode:
+        detail = (
+            result.stderr or result.stdout
+        ).decode("utf-8", "replace").strip()
+        raise WorktreeRemovalError(
+            f"无法检查工作树状态：{detail or 'Git 命令执行失败。'}"
+        )
+    return [
+        item.decode("utf-8", "replace")
+        for item in result.stdout.split(b"\0")
+        if item
+    ]
+
+
+def _status_paths(worktree) -> tuple[list[str], list[str]]:
+    records = subprocess.run(
+        [
+            "git", "-C", str(worktree), "status", "--porcelain=v1", "-z",
+            "--untracked-files=all",
+        ],
+        capture_output=True,
+        timeout=60,
+        check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if records.returncode:
+        detail = (
+            records.stderr or records.stdout
+        ).decode("utf-8", "replace").strip()
+        raise WorktreeRemovalError(
+            f"无法检查工作树状态：{detail or 'Git 命令执行失败。'}"
+        )
+    chunks = records.stdout.split(b"\0")
+    uncommitted: list[str] = []
+    untracked: list[str] = []
+    cursor = 0
+    while cursor < len(chunks):
+        record = chunks[cursor]
+        cursor += 1
+        if not record:
+            continue
+        if len(record) < 4 or record[2:3] != b" ":
+            raise WorktreeRemovalError(
+                "Git 返回了无法解析的工作树状态。"
+            )
+        code = record[:2].decode("ascii", "replace")
+        if "R" in code or "C" in code:
+            cursor += 1
+        path = record[3:].decode("utf-8", "replace")
+        if code == "??":
+            untracked.append(path)
+        else:
+            uncommitted.append(path)
+    return sorted(set(uncommitted)), sorted(set(untracked))
+
+
+def inspect_removal(worktree) -> dict[str, list[str]]:
+    """Classify content that prevents removing a worktree safely."""
+    tree = Path(worktree)
+    uncommitted, untracked = _status_paths(tree)
+    blocked_untracked = [
+        path for path in untracked
+        if not (
+            is_python_cache_path(path)
+            or is_shared_env_path(tree, path)
+        )
+    ]
+    ignored = _git_paths(
+        tree,
+        "ls-files", "--others", "--ignored", "--exclude-standard",
+        "--directory", "-z",
+    )
+    blocked_ignored = [
+        path for path in ignored
+        if not (
+            is_python_cache_path(path)
+            or is_shared_env_path(tree, path)
+        )
+    ]
+    return {
+        "uncommitted": uncommitted,
+        "untracked": sorted(set(blocked_untracked)),
+        "ignored": sorted(set(blocked_ignored)),
+    }
+
+
+def has_removal_blockers(issues: dict[str, list[str]]) -> bool:
+    return any(issues.get(name) for name in ("uncommitted", "untracked", "ignored"))
+
+
+def format_removal_issues(
+    issues: dict[str, list[str]],
+    limit: int = REMOVAL_LIST_LIMIT,
+) -> str:
+    """Format protected paths by category without producing an unbounded message."""
+    labels = (
+        ("uncommitted", "未提交改动"),
+        ("untracked", "未跟踪文件"),
+        ("ignored", "其他忽略文件"),
+    )
+    lines = ["存在受保护内容，无法安全移除工作树："]
+    for key, label in labels:
+        paths = issues.get(key) or []
+        if not paths:
+            continue
+        lines.append(f"{label}（{len(paths)} 项）：")
+        for path in paths[:limit]:
+            lines.append(f"- {path}")
+        remaining = len(paths) - limit
+        if remaining > 0:
+            lines.append(f"- 其余 {remaining} 项未列出")
+    return "\n".join(lines)
+
+
+def _remove_path_safely(path: Path) -> None:
+    if _is_link(path):
+        if os.name == "nt":
+            os.rmdir(path)
+        else:
+            os.unlink(path)
+        return
+    if path.is_dir():
+        with os.scandir(path) as entries:
+            children = [Path(entry.path) for entry in entries]
+        for child in children:
+            _remove_path_safely(child)
+        os.rmdir(path)
+        return
+    os.unlink(path)
+
+
+def remove_python_caches(worktree) -> list[str]:
+    """Remove only regenerable Python cache paths from a worktree."""
+    tree = Path(worktree)
+    if not tree.is_dir():
+        return []
+    cache_dirs: list[Path] = []
+    bytecode_files: list[Path] = []
+    for root, directories, files in os.walk(tree, topdown=True, followlinks=False):
+        root_path = Path(root)
+        retained: list[str] = []
+        for name in sorted(directories):
+            child = root_path / name
+            if name in PYTHON_CACHE_DIRS:
+                cache_dirs.append(child)
+                continue
+            if name == ".git" or _is_link(child):
+                continue
+            retained.append(name)
+        directories[:] = retained
+        for name in sorted(files):
+            if Path(name).suffix.lower() in PYTHON_CACHE_SUFFIXES:
+                bytecode_files.append(root_path / name)
+    removed: list[str] = []
+    for path in sorted(cache_dirs) + sorted(bytecode_files):
+        if not path.exists() and not _is_link(path):
+            continue
+        try:
+            relative = path.relative_to(tree).as_posix()
+        except ValueError:
+            relative = str(path)
+        try:
+            _remove_path_safely(path)
+        except OSError as error:
+            failed = Path(getattr(error, "filename", "") or path)
+            try:
+                failed_relative = failed.relative_to(tree).as_posix()
+            except ValueError:
+                failed_relative = relative
+            raise PythonCacheCleanupError(failed_relative, str(error)) from error
+        removed.append(relative)
+    return removed
 
 
 def link_worktrees(main_repo) -> dict[str, list[str]]:

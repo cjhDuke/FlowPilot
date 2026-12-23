@@ -319,7 +319,7 @@
 .git-repo-form .lg-input{background:#ffffffa8;max-width:none;width:100%}
 .git-repo-form .lg-input.git-repo-input{flex:1 1 280px;width:auto}
 .git-repo-form .git-repo-recent{width:min(280px,52vw);max-width:280px;flex:0 1 280px;min-width:170px}
-.git-error{margin:2px 3px;color:#a12421;font-size:13px}
+.git-error{margin:2px 3px;color:#a12421;font-size:13px;white-space:pre-wrap;overflow-wrap:anywhere}
 .git-empty{margin:0;padding:22px 14px;color:#65758d;font-size:13px;text-align:center}
 .git-empty strong{display:block;color:var(--navy);font-size:15px;margin-bottom:5px}
 
