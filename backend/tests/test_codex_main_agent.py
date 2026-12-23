@@ -14,6 +14,7 @@ import codex_main_agent
 def test_desktop_codex_without_path(tmp_path, monkeypatch):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     monkeypatch.setattr(codex_adapter.shutil, "which", lambda name: None)
+    monkeypatch.setattr(codex_adapter, "_windows_service_image_path", lambda name: None)
     root = tmp_path / "OpenAI" / "Codex" / "bin"
     assert codex_adapter.executable() is None
     current = root / "version" / "codex.exe"
@@ -25,6 +26,31 @@ def test_desktop_codex_without_path(tmp_path, monkeypatch):
     assert codex_adapter.executable() == str(current)
     monkeypatch.setattr(codex_adapter.shutil, "which", lambda name: str(old) if name == "codex.exe" else None)
     assert codex_adapter.executable() == str(old)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows desktop installation")
+def test_desktop_runtime_preferred_over_path_codex(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    old_path = tmp_path / "old" / "codex.exe"
+    old_path.parent.mkdir(parents=True)
+    old_path.touch()
+    monkeypatch.setattr(
+        codex_adapter.shutil, "which",
+        lambda name: str(old_path) if name == "codex.exe" else None,
+    )
+
+    resources = tmp_path / "desktop" / "app" / "resources"
+    resources.mkdir(parents=True)
+    service = resources / "codex-windows-sandbox-service.exe"
+    service.touch()
+    current = resources / "codex.exe"
+    current.touch()
+    monkeypatch.setattr(
+        codex_adapter, "_windows_service_image_path",
+        lambda name: str(service),
+    )
+
+    assert codex_adapter.executable() == str(current)
 
 
 class KeepOpenBytesIO(io.BytesIO):
