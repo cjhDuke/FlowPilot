@@ -350,7 +350,7 @@ export function createMainAgents(React, glass, Choice) {
 
   const CliModelField = createCliModelField(React)
 
-  function SessionSetup({agent, executors, disabled, saving, onChoose, onRules, onBack}) {
+  function SessionSetup({agent, executors, disabled, saving, onChoose, onRules, onBack, onRefreshModels, refreshingCliId = ''}) {
     const options = [...executors.api, ...executors.cli]
     const current = options.find(item => item.kind === agent.executor_kind && item.id === agent.executor_id)
     const [picked, setPicked] = useState(null)
@@ -359,6 +359,13 @@ export function createMainAgents(React, glass, Choice) {
       : current || options.find(item => item.available)
     const [draft, setDraft] = useState(null)
     const isCli = selected?.kind === 'cli'
+    const selectedBaseId = selected ? (selected.base_executor_id || selected.id) : ''
+    const isRefreshingModels = Boolean(isCli && selectedBaseId && refreshingCliId === selectedBaseId)
+    useEffect(() => {
+      if (isCli && selected?.available && onRefreshModels) {
+        onRefreshModels(selected, false)
+      }
+    }, [isCli, selected?.id, selected?.available, onRefreshModels])
     const isCurrent = current && selected === current
     const model = draft?.model ?? (isCurrent ? agent.model : selected?.selected_model) ?? ''
     const effort = draft?.effort ?? (isCurrent ? agent.reasoning_effort : selected?.reasoning_effort) ?? ''
@@ -393,8 +400,14 @@ export function createMainAgents(React, glass, Choice) {
             selected ? h('div', {className:'ma-setup-fields'},
               h('h4', null, selected.name),
               isCli
-                ? h(CliModelField, {models:selected.models, value:model, onChange:value=>{setPicked(selected);setDraft({model:value,effort})},
-                    placeholder:`留空跟随 CLI 当前模型（${selected.effective_model || '读取 CLI 配置'}）`})
+                ? h(CliModelField, {
+                    models:selected.models, value:model,
+                    onChange:value=>{setPicked(selected);setDraft({model:value,effort})},
+                    onOpen:()=>onRefreshModels?.(selected, false),
+                    onRefresh:()=>onRefreshModels?.(selected, true),
+                    refreshing:isRefreshingModels,
+                    placeholder:`留空跟随 CLI 当前模型（${selected.effective_model || '读取 CLI 配置'}）`,
+                  })
                 : h('label', null, '模型', h(Choice, {
                     'aria-label':'选择 API 模型', items:(selected.models || []).map(value=>({value,label:value})),
                     value:apiModel, onValueChange:value=>{setPicked(selected);setDraft({model:value,effort:''})}})),
@@ -970,12 +983,51 @@ export function createMainAgents(React, glass, Choice) {
     const showArchivedRef = useRef(false)
     showArchivedRef.current = showArchived
 
+    const [refreshingCliId, setRefreshingCliId] = useState('')
+    const cliRefreshedAt = useRef({})
+    const cliRefreshInFlight = useRef(new Set())
+
     const loadExecutors = useCallback(async () => {
       const data = await request('/main-agents/executors')
       setExecutors({
         api: Array.isArray(data?.api) ? data.api : [],
         cli: Array.isArray(data?.cli) ? data.cli : [],
       })
+    }, [])
+
+    const refreshExecutorModels = useCallback(async (item, force = false) => {
+      if (!item || item.kind !== 'cli' || !item.available) return
+      const baseId = item.base_executor_id || item.id
+      if (!baseId || cliRefreshInFlight.current.has(baseId)) return
+      const lastTs = cliRefreshedAt.current[baseId] || 0
+      const hasModels = Array.isArray(item.models) && item.models.length > 1
+      if (!force && hasModels && (Date.now() - lastTs) < 300000) return
+      cliRefreshInFlight.current.add(baseId)
+      setRefreshingCliId(baseId)
+      try {
+        const res = await request(`/main-agent-rules/cli/${encodeURIComponent(item.id)}/refresh-models`, {
+          method: 'POST',
+        })
+        cliRefreshedAt.current[baseId] = Date.now()
+        const freshModels = Array.isArray(res?.models) ? res.models : null
+        if (freshModels) {
+          setExecutors(prev => ({
+            ...prev,
+            cli: (prev.cli || []).map(entry => {
+              const entryBase = entry.base_executor_id || entry.id
+              if (entryBase !== baseId) return entry
+              return {
+                ...entry,
+                models: freshModels,
+                effective_model: (entry.id === item.id && res?.effective_model) ? res.effective_model : entry.effective_model,
+              }
+            }),
+          }))
+        }
+      } catch {} finally {
+        cliRefreshInFlight.current.delete(baseId)
+        setRefreshingCliId(cur => (cur === baseId ? '' : cur))
+      }
     }, [])
 
     const loadConcurrency = useCallback(async () => {
@@ -1914,6 +1966,8 @@ export function createMainAgents(React, glass, Choice) {
                 key:selected.id, agent:selected,executors,disabled:busy || archived,saving:selectionBusy,
                 onChoose:chooseExecutor,onBack:()=>changeView('conversation'),
                 onRules:onOpenAgentRules && (()=>onOpenAgentRules(selected.id)),
+                onRefreshModels:refreshExecutorModels,
+                refreshingCliId,
               }),
               view === 'conversation' && h('section', {className: 'ma-panel ma-chat-panel'},
                 h('div', {className: 'ma-panel-head'},

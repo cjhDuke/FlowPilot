@@ -5424,6 +5424,26 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                 "routes": _task_routes(conn, catalog),
             }
 
+    @router.post("/main-agent-rules/cli/{executor_id}/refresh-models")
+    def refresh_single_main_agent_cli_models(executor_id: str):
+        with connect() as conn:
+            rules = _rule_map(conn)
+            rule = rules.get(("cli", executor_id)) or {}
+            base_id = str(rule.get("base_executor_id") or executor_id).strip()
+        cli_agents.refresh_single_cli_models(base_id)
+        with connect() as conn:
+            catalog = executor_catalog(conn, added_only=False)
+            item = _find_executor(catalog, "cli", executor_id) or _find_executor(catalog, "cli", base_id)
+            if not item:
+                raise HTTPException(404, "未找到对应的 CLI 执行器。")
+            return {
+                "executor_id": executor_id,
+                "base_executor_id": base_id,
+                "models": list(item.get("models") or []),
+                "effective_model": item.get("effective_model") or "",
+                "item": item,
+            }
+
     @router.put("/main-agent-rules/settings")
     def update_main_agent_rules_settings(payload: DelegationSettings):
         if payload.modules is None and payload.delegation_rules is None:

@@ -165,7 +165,8 @@ def test_build_cli_args_model_effort_routing_and_templates():
     claude = build_cli_args(defs["claude"] , "p", ".", model="deepseek-chat", reasoning_effort="high")
     assert claude[-4:] == ["--model", "deepseek-chat", "--effort", "high"]
     agy = build_cli_args(defs["agy"], "p", ".", model="gemini-4-neon-high", reasoning_effort="high")
-    assert agy[-4:] == ["--model", "gemini-4-neon-high", "--effort", "high"]
+    assert agy[-2:] == ["--model", "gemini-4-neon-high"]
+    assert "--effort" not in agy
     custom = {"id": "custom:x", "exec_args": ["--model", "{model}", "--effort", "{reasoning_effort}"]}
     assert build_cli_args(custom, "p", ".", model="m", reasoning_effort="high") == ["--model", "m", "--effort", "high"]
     assert build_cli_args(custom, "p", ".") == []
@@ -264,6 +265,7 @@ def test_discover_cli_models_refresh_prefers_live_codex_catalog(monkeypatch):
 
 def test_discover_cli_models_refresh_falls_back_when_live_probe_fails(tmp_path, monkeypatch):
     monkeypatch.setattr(cli_agents, "_LIVE_MODEL_CACHE", {})
+    monkeypatch.setattr(cli_agents, "_MODEL_CACHE_FILE", tmp_path / "no_cache.json")
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
     (tmp_path / "config.toml").write_text('model = "configured"\n', encoding="utf-8")
     (tmp_path / "models_cache.json").write_text(
@@ -332,6 +334,7 @@ def test_local_provider_models_and_fallback(tmp_path, monkeypatch):
     }), encoding="utf-8")
     assert cli_agents.discover_cli_models("qwen", ["fallback"]) == ["default", "extra"]
     monkeypatch.delitem(cli_agents._LIVE_MODEL_CACHE, "agy", raising=False)
+    monkeypatch.setattr(cli_agents, "_MODEL_CACHE_FILE", tmp_path / "no_cache.json")
     assert cli_agents.discover_cli_models("agy", ["fallback"]) == ["fallback"]
     assert not next(a["models"] for a in cli_agents.list_agents() if a["id"] == "agy")
     monkeypatch.setenv("OPENCODE_CONFIG", str(tmp_path / "opencode.json"))
@@ -554,8 +557,10 @@ def test_execute_failure_uses_stderr_tail(monkeypatch, tmp_path):
     assert "line-1\n" not in stderr_events[0]
 
 
-def test_live_cli_models_agy_parses_tab_output(monkeypatch):
+def test_live_cli_models_agy_parses_tab_output(tmp_path, monkeypatch):
     monkeypatch.delitem(cli_agents._LIVE_MODEL_CACHE, "agy", raising=False)
+    cache_file = tmp_path / "cli_models_cache.json"
+    monkeypatch.setattr(cli_agents, "_MODEL_CACHE_FILE", cache_file)
     monkeypatch.setattr(cli_agents.shutil, "which", lambda name: "fake-agy.exe" if name == "agy" else None)
 
     captured = {}
@@ -566,6 +571,7 @@ def test_live_cli_models_agy_parses_tab_output(monkeypatch):
         return SimpleNamespace(
             returncode=0,
             stdout=(
+                "Fetching available models...\n"
                 "gemini-4-neon-high\tGemini Neon (High)\n"
                 "claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)\n"
                 "gemini-4-neon-high\tGemini Neon (High)\n"
@@ -579,3 +585,46 @@ def test_live_cli_models_agy_parses_tab_output(monkeypatch):
     assert captured["stdin"] == cli_agents.subprocess.DEVNULL
     assert models == ["gemini-4-neon-high", "claude-sonnet-5-5-medium"]
     assert cli_agents._LIVE_MODEL_CACHE["agy"] == ["gemini-4-neon-high", "claude-sonnet-5-5-medium"]
+    # Simulate restart: clear memory cache and verify disk cache restores models immediately
+    monkeypatch.delitem(cli_agents._LIVE_MODEL_CACHE, "agy", raising=False)
+    assert cli_agents.discover_cli_models("agy", refresh=False) == [
+        "gemini-4-neon-high", "claude-sonnet-5-5-medium",
+    ]
+
+
+def test_build_cli_args_agy_resolves_model_and_effort_without_conflict(tmp_path, monkeypatch):
+    agy_def = next(item for item in cli_agents.BUILTIN_AGENTS if item["id"] == "agy")
+    monkeypatch.setattr(cli_agents, "_MODEL_CACHE_FILE", tmp_path / "cache.json")
+    monkeypatch.setitem(cli_agents._LIVE_MODEL_CACHE, "agy", [
+        "gemini-helium-low", "gemini-helium-medium", "gemini-helium-high", "gemini-helium-xhigh",
+        "claude-opus-5-5-low", "claude-opus-5-5-high",
+        "gemini-pro-orchestrator-neon",
+    ])
+
+    # Matching suffix: keep model, omit redundant --effort
+    args1 = cli_agents.build_cli_args(
+        agy_def, "hi", str(tmp_path), model="gemini-helium-low", reasoning_effort="low",
+    )
+    assert "--model" in args1 and "gemini-helium-low" in args1
+    assert "--effort" not in args1
+
+    # Different effort: rewrite suffix to valid variant, never pass conflicting --effort
+    args2 = cli_agents.build_cli_args(
+        agy_def, "hi", str(tmp_path), model="gemini-helium-low", reasoning_effort="high",
+    )
+    assert "--model" in args2 and "gemini-helium-high" in args2
+    assert "--effort" not in args2
+
+    # Orchestrator has no effort variants: omit --effort
+    args3 = cli_agents.build_cli_args(
+        agy_def, "hi", str(tmp_path), model="gemini-pro-orchestrator-neon", reasoning_effort="high",
+    )
+    assert "--model" in args3 and "gemini-pro-orchestrator-neon" in args3
+    assert "--effort" not in args3
+
+    # No explicit model: --effort is passed directly
+    args4 = cli_agents.build_cli_args(
+        agy_def, "hi", str(tmp_path), model="", reasoning_effort="high",
+    )
+    assert "--model" not in args4
+    assert "--effort" in args4 and "high" in args4
