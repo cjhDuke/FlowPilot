@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 
 from fastapi import HTTPException
 
@@ -98,6 +99,26 @@ def _selected_tests(path, tree, tests, sources):
     return selected.intersection(tests)
 
 
+def _area(name):
+    if name.startswith("frontend/"):
+        return "node"
+    if name.startswith("backend/") or name.endswith(".py"):
+        return "pytest"
+    if _code(name) or name.endswith((".css", ".html")) or name in ("package.json", "package-lock.json"):
+        return "node"
+    return ""
+
+
+def _npm_test():
+    # The runner rejects Windows batch wrappers. Invoke npm's Node entry point directly.
+    npm = shutil.which("npm")
+    if npm and Path(npm).suffix.lower() == ".cmd":
+        script = Path(npm).parent / "node_modules/npm/bin/npm-cli.js"
+        if script.is_file():
+            return ["node", str(script), "test"]
+    return ["npm", "test"]
+
+
 def _failure_keys(kind, result):
     output = result["output"].replace("\r\n", "\n")
     if kind == "pytest":
@@ -157,46 +178,63 @@ def verify(session, report, *, select_optional, event, on_process, cancelled):
     tests = sorted(name for name in original | candidate | previous if _test_kind(name))
     conflicts = report["conflicts"]
     required = set()
-    unmatched = []
+    unmatched = set()
     for source in conflicts:
+        area = _area(source)
         associated = _selected_tests(path, tree, tests, [source])
+        if area:
+            associated = {name for name in associated if _test_kind(name) == area}
         required.update(associated)
-        if _code(source) and not associated:
-            unmatched.append(source)
-    if unmatched:
-        # An unmapped code conflict must not silently skip the available suites.
-        required.update(tests)
-    optional = _selected_tests(path, tree, tests, changed) if select_optional else set()
-    selected = required | (optional if select_optional else set())
+        if area and not associated:
+            unmatched.add(area)
+    optional = _selected_tests(path, tree, tests, changed - set(conflicts)) if select_optional else set()
+    selected = required | optional
+    if select_optional:
+        unmatched.update({_area(name) for name in changed} - {_test_kind(name) for name in selected})
+    suites = {}
+    if "node" in unmatched and "package.json" in candidate:
+        package = json.loads(_git(path, "show", f"{tree}:package.json"))
+        if package.get("scripts", {}).get("test"):
+            suites["npm test"] = "node"
+    if "pytest" in unmatched:
+        suites["pytest"] = "pytest"
+    # A suite replaces individual invocations, but never hides a removed test.
+    selected = {name for name in selected if name not in candidate or _test_kind(name) not in suites.values()}
+    selected.update(suites)
+    required = (required & selected) | suites.keys()
     report["tests"] = []
     report["planned"] = len(selected)
-    event("测试计划", f"冲突必跑 {len(required)} 个文件，按改动选测 {len(selected - required)} 个文件。")
-    if (unmatched or (select_optional and any(_code(name) for name in changed))) and not selected:
-        raise RuntimeError("找不到与改动关联的 pytest 或 Node 测试，无法完成提交前验证。")
+    event("测试计划", f"必跑 {len(required)} 项，按改动选测 {len(selected - required)} 项。")
 
     for name in sorted(selected, key=lambda item: (item not in required, item)):
         if cancelled():
             raise RuntimeError("用户已取消执行。")
-        kind = _test_kind(name)
-        args = (["python", "-m", "pytest", "-q", "-r", "fE", "./" + name]
-                if kind == "pytest" else ["node", "--test", "--test-reporter=tap", "./" + name])
+        kind = suites.get(name) or _test_kind(name)
+        if kind == "pytest":
+            args = ["python", "-m", "pytest", "-q", "-r", "fE"]
+            if name not in suites:
+                args.append("./" + name)
+        else:
+            args = _npm_test() if name in suites else ["node", "--test", "--test-reporter=tap", "./" + name]
         entry = {"file": name, "required": name in required, "failures": []}
         report["tests"].append(entry)
         event("运行测试", f"{len(report['tests'])}/{len(selected)} · {name}")
-        if name not in candidate:
+        if name not in suites and name not in candidate:
             entry.update(status="blocked", reason="测试文件在合并结果中已移除。")
             continue
-        item = {"argv": args, "kind": "test", "timeout": 90}
+        item = {"argv": args, "kind": "test", "timeout": 900 if name in suites else 90}
         description = check_runner.describe(item)
         result = check_runner.run(str(path), tree, item, description, on_process=on_process)
         entry.update(status=result["status"], reason=result["reason"])
+        if result.get("no_tests"):
+            entry["status"] = "skipped"
         if result["status"] != "failed":
             continue
         event("对照目标分支", f"{name} · {base[:12]}")
         if cancelled():
             raise RuntimeError("用户已取消执行。")
         baseline = (check_runner.run(str(path), base, item, description, on_process=on_process)
-                    if name in original else None)
+                    if name in original or name in suites else None)
         entry["baseline"] = baseline["status"] if baseline else "missing"
         current = _failure_keys(kind, result)
         old = _failure_keys(kind, baseline) if baseline and baseline["status"] == "failed" else {}
@@ -217,10 +255,12 @@ def verify(session, report, *, select_optional, event, on_process, cancelled):
     report["status"] = "failed" if blocked else "passed"
     failures = [f for test in report["tests"] for f in test["failures"]]
     report["summary"] = (
-        f"{len(blocked)} 个文件阻断，"
+        f"{len(blocked)} 项阻断，"
         f"{sum(f['kind'] == 'related' for f in failures)} 项既有相关失败，"
         f"{sum(f['kind'] == 'unrelated' for f in failures)} 项既有无关失败。"
     )
+    if all(t["status"] == "skipped" for t in report["tests"]):
+        report.update(status="manual", summary="无关联自动化测试，需人工确认")
     event("测试归属判定完成", report["summary"])
     if blocked:
         raise RuntimeError("提交前测试未通过，请修复或停止。\n" + "\n".join(blocked))

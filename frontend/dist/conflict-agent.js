@@ -609,8 +609,8 @@ export function createConflictAgent(React, glass, Choice, request) {
           Boolean(detail.repo_lock_held) && h('p', {className: 'ca-notice', role: 'status'},
             '当前会话持有远端仓库锁。PR 合入 main 后释放，失败或取消可在此会话重试。'),
           detail.status === 'awaiting_acceptance' && h('div', {className: 'ca-accept-card', role: 'status'},
-            h('strong', null, '冲突已处理，等待人工验收'),
-            h('p', null, '远端 PR 已更新。请查看 Agent 回复和执行记录，核对变更与测试结果后再合并。'),
+            h('strong', null, detail.triage?.status === 'skipped' ? '无需解决冲突，等待人工验收' : '冲突已处理，等待人工验收'),
+            h('p', null, '请查看执行记录，核对 PR 变更与提交前检查结果后再合并。'),
             h('div', {className: 'ca-actions'},
               (detail.delivery_pr_url || detail.pr_url) && h('a', {
                 href: detail.delivery_pr_url || detail.pr_url, target: '_blank', rel: 'noreferrer',
@@ -626,8 +626,7 @@ export function createConflictAgent(React, glass, Choice, request) {
           detail.status === 'cancelled' && h('p', {className: 'ca-notice', role: 'status'}, '已停止冲突处理。'),
           detail.status === 'failed' && detail.last_error && h('div', {className: 'ca-error-card'},
             h('strong', null, '执行失败'),
-            h('p', null, detail.last_error),
-            h('small', null, '可切换模型或 CLI 后重新执行。')),
+            h('p', null, detail.last_error)),
           h(ConflictTestTriage, {
             report: detail.triage, disabled: followupBusy || running(detail.status), onFollowup: createFollowup,
           }),

@@ -13,6 +13,66 @@ def _write(root, name, content):
     (root / name).write_text(content, encoding="utf-8")
 
 
+@pytest.mark.parametrize("case", ["mixed", "empty", "failed"])
+def test_unmapped_conflicts_use_area_suites(tmp_path, monkeypatch, case):
+    root, worktree = _repo(tmp_path)
+    files = ["backend/service.py"]
+    (root / "backend").mkdir()
+    if case == "mixed":
+        (root / "frontend").mkdir()
+        files.append("frontend/theme.css")
+        _write(root, "package.json", '{"scripts":{"test":"node --test"}}')
+        _write(root, "frontend/other.test.mjs", "throw Error('unrelated file')\n")
+        # Exercise the Windows npm entry point without relying on a global npm install.
+        script = tmp_path / "node_modules/npm/bin/npm-cli.js"
+        script.parent.mkdir(parents=True)
+        script.write_text("require('node:test')('npm test', () => require('node:assert').equal(process.argv[2], 'test'))",
+                          encoding="utf-8")
+        which = triage.shutil.which
+        monkeypatch.setattr(triage.shutil, "which", lambda name, **kw: (
+            str(tmp_path / "npm.cmd") if name == "npm" else which(name, **kw)
+        ))
+    if case != "empty":
+        _write(root, "test_other.py", """from pathlib import Path
+def test_value():
+    assert '4' not in Path('backend/service.py').read_text(encoding='utf-8')
+""")
+    for name in files:
+        _write(root, name, "value = 0\n")
+    _git(root, "add", ".")
+    _git(root, "commit", "-m", "fixtures")
+    _git(worktree, "merge", "--ff-only", "main")
+    for name in files:
+        _write(root, name, "value = 1\n")
+        _write(worktree, name, "value = 2\n")
+    _git(root, "commit", "-am", "base")
+    _git(worktree, "commit", "-am", "feature")
+    session = {"worktree_path": str(worktree)}
+    report = triage.prepare(session)
+    assert report["conflicts"] == files
+    for name in files:
+        _write(worktree, name, f"value = {4 if case == 'failed' else 3}\n")
+    _git(worktree, "add", "--", *files)
+
+    def verify():
+        triage.verify(session, report, select_optional=True, event=lambda *_: None,
+                      on_process=None, cancelled=lambda: False)
+
+    if case == "failed":
+        with pytest.raises(RuntimeError, match="提交前测试未通过"):
+            verify()
+        assert report["tests"][0]["failures"][0]["kind"] == "new"
+    else:
+        verify()
+    if case == "empty":
+        assert report["status"] == "manual"
+        assert report["summary"] == "无关联自动化测试，需人工确认"
+    elif case == "mixed":
+        assert report["status"] == "passed"
+        assert [t["status"] for t in report["tests"]] == ["passed", "passed"]
+    assert [t["file"] for t in report["tests"]] == (["npm test", "pytest"] if case == "mixed" else ["pytest"])
+
+
 @pytest.mark.parametrize("failure", ["new", "related", "unrelated"])
 def test_conflict_tests_gate_commit_and_record_followup(tmp_path, monkeypatch, failure, requirement_lock_remote):
     client = _client(tmp_path)
