@@ -2538,7 +2538,11 @@ def sync_claimed_requirements(connect) -> dict:
             items.append(ensure_for_requirement(connect, row["id"]))
         except HTTPException as exc:
             errors.append({"requirement_id": row["id"], "error": str(exc.detail)})
-    return {"items": items, "errors": errors}
+    try:
+        pr_sync = github_pr.sync_requirement_pr_states(connect)
+    except Exception as error:
+        pr_sync = {"checked": 0, "updated": 0, "errors": [{"error": str(error)}]}
+    return {"items": items, "errors": errors, "pr_sync": pr_sync}
 
 
 def _agent_effective_model(catalog: dict, agent: dict) -> str:
@@ -2655,18 +2659,25 @@ def _agent_has_active_execution(conn, agent_id: str, status: str = "") -> bool:
 def _attach_cleanup_state(conn, agent: dict) -> dict:
     _attach_requirement_state(conn, agent)
     active = _agent_has_active_execution(conn, agent["id"], agent.get("status") or "")
-    completed = (
-        agent.get("requirement_status") == "done"
-        and agent.get("requirement_pr_state") == "merged"
-    )
-    agent["cleanup_active"] = active
-    agent["can_cleanup"] = bool(
-        completed and agent.get("workspace_exists") and not active
-    )
-    agent["can_clear_conversation"] = bool(
-        completed and agent.get("workspace_released") and not active
-    )
+    agent.update(_cleanup_flags(agent, active))
     return agent
+
+
+def _cleanup_flags(agent: dict, active: bool) -> dict:
+    done = str(agent.get("requirement_status") or "") == "done"
+    merged = done and str(agent.get("requirement_pr_state") or "") == "merged"
+    workspace_exists = bool(agent.get("workspace_exists"))
+    protected_root = _same_workspace_path(
+        agent.get("worktree_path"), agent.get("repo_root"),
+    )
+    workspace_cleanable = bool(workspace_exists and not protected_root)
+    released_or_absent = bool(agent.get("workspace_released")) or not workspace_cleanable
+    return {
+        "cleanup_active": active,
+        "workspace_cleanable": workspace_cleanable,
+        "can_cleanup": bool(merged and workspace_cleanable and not active),
+        "can_clear_conversation": bool(done and released_or_absent and not active),
+    }
 
 
 def _public_agent_with_model(conn, row, *, catalog: dict | None = None) -> dict:
@@ -6811,17 +6822,15 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                     item["status"] in ("queued", "running")
                     or item["id"] in active_task_agents
                 )
-                completed = (
-                    item["requirement_status"] == "done"
-                    and item["requirement_pr_state"] == "merged"
-                )
-                item["cleanup_active"] = active
-                item["can_cleanup"] = bool(
-                    completed and item["workspace_exists"] and not active
-                )
-                item["can_clear_conversation"] = bool(
-                    completed and item.get("workspace_released") and not active
-                )
+                if (item["requirement_status"] == "done"
+                        and item["requirement_pr_state"] == "merged"
+                        and not active):
+                    item["workspace_exists"] = bool(
+                        not item.get("workspace_released")
+                        and item.get("worktree_path")
+                        and Path(item["worktree_path"]).is_dir()
+                    )
+                item.update(_cleanup_flags(item, active))
                 item["effective_model"] = (
                     str(item.get("model") or "").strip()
                     or rule_models.get(
@@ -7151,15 +7160,24 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                 "SELECT status, pr_state FROM requirement WHERE id=?",
                 (row["requirement_id"],),
             ).fetchone()
-            if not _requirement_is_merged_done(task):
-                raise HTTPException(409, "仅 PR 已合并且状态为完成的主 Agent 对话可以清除。")
+            if not task or task["status"] != "done":
+                raise HTTPException(409, "仅状态为已完成的主 Agent 对话可以清除。")
             if _agent_has_active_execution(conn, agent_id, row["status"]):
                 raise HTTPException(409, "对话仍有任务正在执行，请稍后再清除。")
             try:
                 context = json.loads(row["context_json"] or "{}")
             except (TypeError, json.JSONDecodeError):
                 context = {}
-            if not isinstance(context, dict) or not context.get("released_at"):
+            if not isinstance(context, dict):
+                context = {}
+            released = bool(context.get("released_at"))
+            workspace_cleanable = bool(
+                not released
+                and row["worktree_path"]
+                and Path(row["worktree_path"]).is_dir()
+                and not _same_workspace_path(row["worktree_path"], row["repo_root"])
+            )
+            if workspace_cleanable:
                 raise HTTPException(409, "对应工作树尚未删除，不能清除对话。")
 
             attachments.delete_agent_attachments(conn, agent_id)

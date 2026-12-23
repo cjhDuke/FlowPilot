@@ -1201,6 +1201,77 @@ def find_branch_pull(conn, repo, branch, base="main"):
     return None
 
 
+def sync_requirement_pr_states(connect) -> dict:
+    """Backfill merged/closed PR state for requirements linked to GitHub PRs."""
+    with connect() as conn:
+        if not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='requirement'",
+        ).fetchone():
+            return {"checked": 0, "updated": 0, "errors": []}
+        rows = conn.execute(
+            """
+            SELECT id, pr_number,
+                   COALESCE(NULLIF(repo, ''), project_repo) AS repo_root
+            FROM requirement
+            WHERE pr_number IS NOT NULL AND pr_number > 0
+              AND COALESCE(deleted_at, '') = ''
+              AND COALESCE(pr_state, '') NOT IN ('merged', 'closed')
+            """,
+        ).fetchall()
+    grouped = {}
+    for row in rows:
+        repo = str(row[2] or "").strip()
+        if repo:
+            grouped.setdefault(repo, []).append(row)
+    checked = 0
+    updated = 0
+    errors = []
+    for repo, targets in grouped.items():
+        wanted = {int(row[1]): str(row[0]) for row in targets}
+        found = {}
+        try:
+            with connect() as conn:
+                for page in range(1, MAX_PAGES + 1):
+                    result = list_pulls(
+                        conn, repo=repo, state="all", page=page, per_page=100,
+                    )
+                    pulls = result.get("pulls") or []
+                    for pull in pulls:
+                        number = int(pull.get("number") or 0)
+                        if number not in wanted:
+                            continue
+                        merged = bool(pull.get("merged") or pull.get("merged_at"))
+                        state = "merged" if merged else (
+                            "closed" if pull.get("state") == "closed" else "open"
+                        )
+                        if state in ("merged", "closed"):
+                            found[number] = (
+                                state,
+                                str(pull.get("merged_at") or pull.get("updated_at") or ""),
+                            )
+                    if len(pulls) < 100 or len(found) == len(wanted):
+                        break
+        except (GitHubError, git_tree.GitError, OSError) as error:
+            errors.append({"repo": repo, "error": str(error)})
+            continue
+        if not found:
+            continue
+        with connect() as conn:
+            for number, (state, stamp) in found.items():
+                cursor = conn.execute(
+                    """
+                    UPDATE requirement
+                    SET pr_state=?, pr_updated_at=?
+                    WHERE id=? AND COALESCE(pr_state, '') NOT IN ('merged', 'closed')
+                    """,
+                    (state, stamp or _now(), wanted[number]),
+                )
+                updated += cursor.rowcount
+            conn.commit()
+        checked += len(found)
+    return {"checked": checked, "updated": updated, "errors": errors}
+
+
 def upstream_branch_status(conn, repo=None, branch="main"):
     name = git_tree._normalize_ref(branch, "upstream 分支")
     workspace = _workspace(repo, require_upstream=True)

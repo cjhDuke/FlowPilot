@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 import git_tree
 import cli_agents
 import codex_main_agent
+import github_pr
 import key_store
 import main_agents
 import providers
@@ -1528,6 +1529,110 @@ def test_cleanup_finished_workspace_removes_local_files_and_keeps_branch(tmp_pat
     git(root, "show-ref", "--verify", "refs/heads/" + branch)
     assert client.get(url).json()["workspace_released"]
     assert remove().status_code == 409
+
+
+def test_external_pr_merge_is_synced_before_cleanup_eligibility(tmp_path, monkeypatch):
+    client, _ = service(tmp_path)
+    root, worktree, branch = repo_with_worktree(tmp_path)
+    requirement_id = insert_claimed_requirement(client, root, worktree, branch)
+    agent = client.post(
+        f"{WORKBENCH}/main-agents/from-requirement/{requirement_id}",
+    ).json()
+    with client.app.state.connect() as conn:
+        conn.execute(
+            """
+            UPDATE requirement
+            SET status='done', pr_number=154, pr_state='open'
+            WHERE id=?
+            """,
+            (requirement_id,),
+        )
+        conn.commit()
+
+    def fake_list_pulls(conn, repo=None, state="open", page=1, per_page=50, **kwargs):
+        assert page == 1
+        return {
+            "pulls": [{
+                "number": 154,
+                "state": "closed",
+                "merged": False,
+                "merged_at": "2026-12-23T18:50:08Z",
+                "updated_at": "2026-12-23T18:50:08Z",
+            }],
+        }
+
+    monkeypatch.setattr(github_pr, "list_pulls", fake_list_pulls)
+    synced = client.post(f"{WORKBENCH}/main-agents/sync")
+    assert synced.status_code == 200, synced.text
+    assert synced.json()["pr_sync"]["updated"] == 1
+    with client.app.state.connect() as conn:
+        state = conn.execute(
+            "SELECT pr_state FROM requirement WHERE id=?",
+            (requirement_id,),
+        ).fetchone()["pr_state"]
+    assert state == "merged"
+    detail = client.get(f"{WORKBENCH}/main-agents/{agent['id']}").json()
+    assert detail["can_cleanup"] is True
+    assert detail["can_clear_conversation"] is False
+
+
+def test_protected_root_and_missing_workspace_only_allow_conversation_cleanup(tmp_path):
+    root, worktree, branch = repo_with_worktree(tmp_path)
+    protected = main_agents._cleanup_flags({
+        "requirement_status": "done",
+        "requirement_pr_state": "merged",
+        "workspace_exists": True,
+        "workspace_released": False,
+        "worktree_path": str(root),
+        "repo_root": str(root),
+    }, False)
+    assert protected["workspace_cleanable"] is False
+    assert protected["can_cleanup"] is False
+    assert protected["can_clear_conversation"] is True
+    missing = main_agents._cleanup_flags({
+        "requirement_status": "done",
+        "requirement_pr_state": "open",
+        "workspace_exists": False,
+        "workspace_released": False,
+        "worktree_path": str(worktree),
+        "repo_root": str(root),
+    }, False)
+    assert missing["workspace_cleanable"] is False
+    assert missing["can_cleanup"] is False
+    assert missing["can_clear_conversation"] is True
+
+
+def test_list_detects_missing_worktree_instead_of_trusting_cache(tmp_path):
+    client, _ = service(tmp_path)
+    root, worktree, branch = repo_with_worktree(tmp_path)
+    requirement_id = insert_claimed_requirement(client, root, worktree, branch)
+    agent = client.post(
+        f"{WORKBENCH}/main-agents/from-requirement/{requirement_id}",
+    ).json()
+    missing = tmp_path / "already-removed-worktree"
+    with client.app.state.connect() as conn:
+        conn.execute(
+            """
+            UPDATE requirement
+            SET status='done', pr_number=154, pr_state='merged', worktree=?
+            WHERE id=?
+            """,
+            (str(missing), requirement_id),
+        )
+        conn.execute(
+            """
+            UPDATE wb_main_agent
+            SET status='waiting', worktree_path=?
+            WHERE id=?
+            """,
+            (str(missing), agent["id"]),
+        )
+        conn.commit()
+    items = client.get(f"{WORKBENCH}/main-agents?view=all").json()["items"]
+    item = next(row for row in items if row["id"] == agent["id"])
+    assert item["workspace_exists"] is False
+    assert item["can_cleanup"] is False
+    assert item["can_clear_conversation"] is True
 
 
 def test_batch_cleanup_is_bound_to_confirmed_targets_and_isolates_failures(tmp_path):
