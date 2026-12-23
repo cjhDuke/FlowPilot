@@ -3420,6 +3420,322 @@ def _live_phase(conn, agent):
         agent["run_status"] = "running"
 
 
+_ACTIVE_QUEUE_STATES = {"queued", "running", "cancelling"}
+_TERMINAL_QUEUE_STATES = {
+    "completed", "failed", "timeout", "cancelled", "stopped_dispatch",
+    "interrupted", "uncertain",
+}
+
+
+def _is_database_locked(exc: Exception) -> bool:
+    message = str(exc).lower()
+    code = getattr(exc, "sqlite_errorcode", None)
+    busy_codes = {
+        getattr(sqlite3, "SQLITE_BUSY", 5),
+        getattr(sqlite3, "SQLITE_LOCKED", 6),
+    }
+    return "locked" in message or "busy" in message or code in busy_codes
+
+
+def _retry_sqlite_operation(operation, *, attempts: int = 4, base_delay: float = 0.03):
+    last_error = None
+    for attempt in range(attempts):
+        try:
+            return operation()
+        except sqlite3.OperationalError as exc:
+            if not _is_database_locked(exc):
+                raise
+            last_error = exc
+            if attempt + 1 < attempts:
+                time.sleep(base_delay * (2 ** attempt))
+    if last_error is not None:
+        raise last_error
+    return None
+
+
+def _queue_terminal_outcome(queue_status: str, error: str = "") -> dict:
+    reason = _redact(str(error or "").strip())
+    if queue_status in ("cancelled", "stopped_dispatch"):
+        return {
+            "status": "cancelled",
+            "run_status": "cancelled",
+            "last_error": "",
+            "content": "主 Agent 执行已取消。",
+            "event": "cancelled",
+        }
+    if queue_status == "timeout":
+        message = f"主 Agent 执行超时：{reason or '执行队列已超时。'}"
+        return {
+            "status": "error",
+            "run_status": "timeout",
+            "last_error": reason or "执行队列已超时。",
+            "content": message,
+            "event": "run_error",
+        }
+    if queue_status == "completed":
+        return {
+            "status": "waiting",
+            "run_status": "completed",
+            "last_error": "",
+            "content": "",
+            "event": "",
+        }
+    reason = reason or "执行队列异常结束。"
+    return {
+        "status": "error",
+        "run_status": "failed",
+        "last_error": reason,
+        "content": f"主 Agent 执行失败：{reason}",
+        "event": "run_error",
+    }
+
+
+def _has_terminal_message(conn, agent_id: str) -> bool:
+    latest_user = conn.execute(
+        """
+        SELECT rowid FROM wb_main_agent_message
+        WHERE agent_id=? AND role='user'
+        ORDER BY rowid DESC LIMIT 1
+        """,
+        (agent_id,),
+    ).fetchone()
+    after_rowid = latest_user[0] if latest_user else 0
+    rows = conn.execute(
+        """
+        SELECT metadata FROM wb_main_agent_message
+        WHERE agent_id=? AND rowid>? AND role='system'
+        ORDER BY rowid DESC
+        """,
+        (agent_id, after_rowid),
+    ).fetchall()
+    for row in rows:
+        try:
+            metadata = json.loads(row["metadata"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if metadata.get("event") in ("run_error", "cancelled"):
+            return True
+    return False
+
+
+def _apply_queue_terminal_state(
+    conn,
+    agent_id: str,
+    queue_id: str,
+    queue_status: str,
+    error: str = "",
+) -> tuple[bool, bool, dict]:
+    row = conn.execute(
+        "SELECT * FROM wb_main_agent WHERE id=?",
+        (agent_id,),
+    ).fetchone()
+    if not row or row["status"] not in ("queued", "running"):
+        return False, False, {}
+    if queue_id and row["queue_id"] and row["queue_id"] != queue_id:
+        return False, False, {}
+    outcome = _queue_terminal_outcome(queue_status, error)
+    if outcome["run_status"] in ("failed", "timeout", "cancelled"):
+        followups.cancel_pending(conn, agent_id)
+    inserted = False
+    if outcome["content"] and not _has_terminal_message(conn, agent_id):
+        _insert_message(
+            conn,
+            agent_id,
+            "system",
+            outcome["content"],
+            {
+                "event": outcome["event"],
+                "queue_id": queue_id,
+                "queue_status": queue_status,
+                "error": outcome["last_error"],
+            },
+        )
+        inserted = True
+    timestamp = now()
+    conn.execute(
+        """
+        UPDATE wb_main_agent
+        SET status=?, run_status=?, run_finished=?, last_error=?,
+            queue_id=CASE WHEN ?<>'' THEN ? ELSE queue_id END,
+            updated=?
+        WHERE id=?
+        """,
+        (
+            outcome["status"],
+            outcome["run_status"],
+            timestamp,
+            outcome["last_error"],
+            queue_id,
+            queue_id,
+            timestamp,
+            agent_id,
+        ),
+    )
+    conn.commit()
+    return True, inserted, outcome
+
+
+def _reconcile_main_agent_queue_state(conn, row, wb_scheduler=None) -> dict:
+    agent = dict(row)
+    if agent.get("status") not in ("queued", "running"):
+        if wb_scheduler is not None and hasattr(wb_scheduler, "is_queue_active"):
+            queue_id = str(agent.get("queue_id") or "")
+            if queue_id and not wb_scheduler.is_queue_active(queue_id):
+                try:
+                    queue = conn.execute(
+                        "SELECT * FROM wb_queue WHERE id=? AND kind='main_agent' AND item_id=?",
+                        (queue_id, agent["id"]),
+                    ).fetchone()
+                except sqlite3.OperationalError as exc:
+                    if "no such table" in str(exc).lower() or _is_database_locked(exc):
+                        return agent
+                    raise
+                if queue and queue["status"] in ("running", "cancelling"):
+                    run_status = str(agent.get("run_status") or "")
+                    if run_status == "cancelled":
+                        queue_status = "cancelled"
+                        queue_error = ""
+                    elif run_status == "timeout":
+                        queue_status = "timeout"
+                        queue_error = str(agent.get("last_error") or "")
+                    elif agent.get("status") == "waiting" or run_status == "completed":
+                        queue_status = "completed"
+                        queue_error = ""
+                    else:
+                        queue_status = "failed"
+                        queue_error = str(
+                            agent.get("last_error")
+                            or "主 Agent 执行已结束，但队列未记录终态。"
+                        )
+                    try:
+                        conn.execute(
+                            """
+                            UPDATE wb_queue
+                            SET status=?, error=?,
+                                ended=CASE WHEN ended='' THEN ? ELSE ended END
+                            WHERE id=? AND status IN ('running', 'cancelling')
+                            """,
+                            (queue_status, queue_error, now(), queue_id),
+                        )
+                        conn.commit()
+                    except sqlite3.OperationalError as exc:
+                        if _is_database_locked(exc):
+                            conn.rollback()
+                            return agent
+                        raise
+        return agent
+    queue = None
+    stale_running_queue = False
+    try:
+        if agent.get("queue_id"):
+            queue = conn.execute(
+                "SELECT * FROM wb_queue WHERE id=? AND kind='main_agent' AND item_id=?",
+                (agent["queue_id"], agent["id"]),
+            ).fetchone()
+        if queue is None:
+            queue = conn.execute(
+                """
+                SELECT * FROM wb_queue
+                WHERE kind='main_agent' AND item_id=?
+                ORDER BY created DESC LIMIT 1
+                """,
+                (agent["id"],),
+            ).fetchone()
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            return agent
+        if not _is_database_locked(exc):
+            raise
+        return agent
+
+    if queue is None:
+        queue_status, queue_id, error = "failed", "", "未找到主 Agent 对应的执行队列。"
+    else:
+        queue_status = str(queue["status"] or "")
+        queue_id = str(queue["id"] or "")
+        error = str(queue["error"] or "")
+        if agent.get("queue_id") != queue_id:
+            agent["queue_id"] = queue_id
+        if queue_status == "cancel_uncertain":
+            return agent
+        if wb_scheduler is not None and hasattr(wb_scheduler, "is_queue_active"):
+            if wb_scheduler.is_queue_active(queue_id):
+                return agent
+            if queue_status == "queued":
+                return agent
+            if queue_status in ("running", "cancelling"):
+                if queue["cancel_requested"]:
+                    queue_status = "cancelled"
+                    error = ""
+                else:
+                    queue_status = "failed"
+                    error = "执行线程已结束，但队列未记录终态。"
+                stale_running_queue = True
+        elif queue_status in _ACTIVE_QUEUE_STATES:
+            return agent
+        if queue_status not in _TERMINAL_QUEUE_STATES:
+            queue_status = "failed"
+
+    outcome = _queue_terminal_outcome(queue_status, error)
+    try:
+        if stale_running_queue and queue_id:
+            conn.execute(
+                """
+                UPDATE wb_queue
+                SET status=?, error=?, ended=CASE WHEN ended='' THEN ? ELSE ended END
+                WHERE id=? AND status IN ('running', 'cancelling')
+                """,
+                (queue_status, error, now(), queue_id),
+            )
+        changed, inserted, applied = _apply_queue_terminal_state(
+            conn, agent["id"], queue_id, queue_status, error,
+        )
+        if changed and inserted and outcome["run_status"] in ("failed", "timeout", "cancelled"):
+            try:
+                desktop_notify.notify_main_agent_finished(
+                    agent.get("requirement_title") or agent["id"],
+                    outcome["run_status"],
+                    summary=outcome["content"],
+                    agent_id=agent["id"],
+                )
+            except Exception:
+                pass
+        if changed:
+            fresh = conn.execute(
+                "SELECT * FROM wb_main_agent WHERE id=?",
+                (agent["id"],),
+            ).fetchone()
+            if fresh:
+                return dict(fresh)
+        if applied:
+            return {
+                **agent,
+                "status": outcome["status"],
+                "run_status": outcome["run_status"],
+                "last_error": outcome["last_error"],
+            }
+    except sqlite3.OperationalError as exc:
+        if not _is_database_locked(exc):
+            raise
+        try:
+            conn.rollback()
+        except sqlite3.Error:
+            pass
+        return {
+            **agent,
+            "status": outcome["status"],
+            "run_status": outcome["run_status"],
+            "last_error": outcome["last_error"],
+            "run_finished": agent.get("run_finished") or now(),
+        }
+    return {
+        **agent,
+        "status": outcome["status"],
+        "run_status": outcome["run_status"],
+        "last_error": outcome["last_error"],
+    }
+
+
 def _child_cli_policy(conn, task_id, cap, allow_commands):
     script = Path(__file__).parent / "harness" / "child_policy.py"
     command = " ".join(shlex.quote(part) for part in (
@@ -3645,6 +3961,26 @@ def _context_summary(agent: dict, conn, *, catalog: dict | None = None) -> dict:
     summary["task_routes"] = _task_routes(conn, catalog)
     summary["context_notes"] = agent.get("context_notes") or ""
     summary["tasks"] = _agent_tasks(conn, agent.get("id", ""), limit=20, result_chars=6000)
+    summary["task_states"] = {
+        row["id"]: {
+            "id": row["id"],
+            "title": row["title"],
+            "status": row["status"],
+            "error": row["error"],
+            "executor_kind": row["executor_kind"],
+            "executor_id": row["executor_id"],
+            "turn_message_id": row["turn_message_id"],
+        }
+        for row in conn.execute(
+            """
+            SELECT id, title, status, error, executor_kind, executor_id, turn_message_id
+            FROM wb_main_agent_task
+            WHERE agent_id=?
+            ORDER BY rowid ASC
+            """,
+            (agent.get("id", ""),),
+        ).fetchall()
+    }
     summary["tool_calling"] = _tool_calling_enabled(conn, agent)
     summary["available_executors"] = [
         {
@@ -5201,27 +5537,31 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
             )
             if deliverables:
                 metadata["deliverables"] = deliverables
-            with connect() as conn:
-                if not assistant_persisted:
-                    content = _brief_reply(content, turn["content"], metadata)
-                if deliverables:
-                    if assistant_persisted:
-                        _attach_deliverables_to_last_assistant(conn, agent_id, deliverables)
-                    else:
+            if not assistant_persisted:
+                content = _brief_reply(content, turn["content"], metadata)
+
+            def persist_success():
+                with connect() as conn:
+                    if deliverables:
+                        if assistant_persisted:
+                            _attach_deliverables_to_last_assistant(conn, agent_id, deliverables)
+                        else:
+                            _insert_message(
+                                conn, agent_id, "assistant", content, metadata,
+                            )
+                    elif not assistant_persisted:
                         _insert_message(
                             conn, agent_id, "assistant", content, metadata,
                         )
-                else:
-                    if not assistant_persisted:
-                        _insert_message(
-                            conn, agent_id, "assistant", content, metadata,
-                        )
-                current = conn.execute(
-                    "SELECT * FROM wb_main_agent WHERE id=?",
-                    (agent_id,),
-                ).fetchone()
-                if current:
-                    _reconcile_agent_workspace(conn, current)
+                    current = conn.execute(
+                        "SELECT * FROM wb_main_agent WHERE id=?",
+                        (agent_id,),
+                    ).fetchone()
+                    if current:
+                        _reconcile_agent_workspace(conn, current)
+                    conn.commit()
+
+            _retry_sqlite_operation(persist_success)
             desktop_notify.notify_main_agent_finished(
                 agent.get("requirement_title") or agent_id,
                 "completed",
@@ -5257,28 +5597,37 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
             }
             if deliverables:
                 metadata["deliverables"] = deliverables
-            with connect() as conn:
-                if cancelled:
-                    content = "主 Agent 执行已取消。"
-                    status = "cancelled"
-                    last_error = ""
-                elif timed_out:
-                    content = f"主 Agent 执行超时：{error}"
-                    status = "error"
-                    last_error = error
-                else:
-                    content = f"主 Agent 执行失败：{error}"
-                    status = "error"
-                    last_error = error
-                _insert_message(
-                    conn, agent_id, "system", content, metadata,
-                )
-                current = conn.execute(
-                    "SELECT * FROM wb_main_agent WHERE id=?",
-                    (agent_id,),
-                ).fetchone()
-                if current:
-                    _reconcile_agent_workspace(conn, current)
+            if cancelled:
+                content = "主 Agent 执行已取消。"
+                status = "cancelled"
+                last_error = ""
+            elif timed_out:
+                content = f"主 Agent 执行超时：{error}"
+                status = "error"
+                last_error = error
+            else:
+                content = f"主 Agent 执行失败：{error}"
+                status = "error"
+                last_error = error
+
+            def persist_failure():
+                with connect() as conn:
+                    _insert_message(
+                        conn, agent_id, "system", content, metadata,
+                    )
+                    current = conn.execute(
+                        "SELECT * FROM wb_main_agent WHERE id=?",
+                        (agent_id,),
+                    ).fetchone()
+                    if current:
+                        _reconcile_agent_workspace(conn, current)
+                    conn.commit()
+
+            try:
+                _retry_sqlite_operation(persist_failure)
+            except sqlite3.OperationalError as persist_error:
+                if not _is_database_locked(persist_error):
+                    raise
             desktop_notify.notify_main_agent_finished(
                 agent.get("requirement_title") or agent_id,
                 run_status,
@@ -5355,31 +5704,158 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             _insert_message(conn, agent_id, "system", "主 Agent 执行已取消。", {"event": "cancelled"})
         finish_turns(conn, agent_id, "cancelled", "cancelled", "")
 
+    def terminal_message(status: str, run_status: str, error: str) -> tuple[str, dict]:
+        if run_status == "cancelled":
+            return "主 Agent 执行已取消。", {"event": "cancelled"}
+        if run_status == "timeout":
+            reason = error or "执行超时。"
+            return f"主 Agent 执行超时：{reason}", {"event": "run_error", "error": reason}
+        if run_status == "failed":
+            reason = error or "执行异常。"
+            return f"主 Agent 执行失败：{reason}", {"event": "run_error", "error": reason}
+        return "", {}
+
+    def persist_terminal(
+        agent_id: str,
+        queue_id: str,
+        status: str,
+        run_status: str,
+        error: str = "",
+    ) -> tuple[bool, bool, dict]:
+        def operation():
+            with turn_lock, connect() as conn:
+                row = conn.execute(
+                    "SELECT * FROM wb_main_agent WHERE id=?",
+                    (agent_id,),
+                ).fetchone()
+                if not row or row["status"] not in ("queued", "running"):
+                    return False, False, {}
+                if queue_id and row["queue_id"] and row["queue_id"] != queue_id:
+                    return False, False, {}
+                if run_status in ("failed", "timeout", "cancelled"):
+                    followups.cancel_pending(conn, agent_id)
+                content, metadata = terminal_message(status, run_status, error)
+                inserted = False
+                if content and not _has_terminal_message(conn, agent_id):
+                    _insert_message(conn, agent_id, "system", content, metadata)
+                    inserted = True
+                finish_turns(conn, agent_id, status, run_status, error)
+                conn.commit()
+                return True, inserted, {
+                    "requirement_title": row["requirement_title"],
+                    "agent_id": agent_id,
+                    "content": content,
+                }
+
+        return _retry_sqlite_operation(operation)
+
+    def sync_terminal_from_queue(
+        kind: str,
+        item_id: str,
+        queue_id: str,
+        queue_status: str,
+        error: str = "",
+    ):
+        if kind != "main_agent":
+            return
+        outcome = _queue_terminal_outcome(queue_status, error)
+        changed, inserted, meta = persist_terminal(
+            item_id,
+            queue_id,
+            outcome["status"],
+            outcome["run_status"],
+            outcome["last_error"],
+        )
+        if changed and inserted and outcome["run_status"] in ("failed", "timeout", "cancelled"):
+            desktop_notify.notify_main_agent_finished(
+                meta.get("requirement_title") or item_id,
+                outcome["run_status"],
+                summary=meta.get("content") or outcome["content"],
+                agent_id=item_id,
+            )
+
+    if hasattr(wb_scheduler, "set_terminal_callback"):
+        wb_scheduler.set_terminal_callback(sync_terminal_from_queue)
+
     def drain_turns(agent_id):
         queue_id = scheduler_module.current_queue_id.get()
         status, run_status, error = "waiting", "completed", ""
-        while True:
-            with turn_lock, connect() as conn:
-                session = conn.execute("SELECT queue_id FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
-                if not session or session["queue_id"] != queue_id:
-                    return
-                if wb_scheduler.is_cancelled(queue_id):
-                    finish_cancelled(conn, agent_id, reported=run_status == "cancelled")
-                    return
-                message_id = followups.take_next(conn, agent_id)
-                if message_id is None:
-                    finish_turns(conn, agent_id, status, run_status, error)
-                    return
-                conn.execute(
-                    """
-                    UPDATE wb_main_agent
-                    SET status='running', run_status='starting', run_started=?, run_finished='',
-                        external_turn_id='', last_error='', updated=?
-                    WHERE id=?
-                    """,
-                    (now(), now(), agent_id),
+        pending_exception = None
+        owns_queue = True
+        try:
+            while True:
+                with turn_lock, connect() as conn:
+                    session = conn.execute(
+                        "SELECT queue_id FROM wb_main_agent WHERE id=?",
+                        (agent_id,),
+                    ).fetchone()
+                    if not session or session["queue_id"] != queue_id:
+                        owns_queue = False
+                        break
+                    if wb_scheduler.is_cancelled(queue_id):
+                        status, run_status, error = "cancelled", "cancelled", ""
+                        break
+                    message_id = followups.take_next(conn, agent_id)
+                    if message_id is None:
+                        break
+                    conn.execute(
+                        """
+                        UPDATE wb_main_agent
+                        SET status='running', run_status='starting', run_started=?, run_finished='',
+                            external_turn_id='', last_error='', updated=?
+                        WHERE id=?
+                        """,
+                        (now(), now(), agent_id),
+                    )
+                    conn.commit()
+                status, run_status, error = _execute_turn(
+                    connect, database, agent_id, message_id, wb_scheduler,
                 )
-            status, run_status, error = _execute_turn(connect, database, agent_id, message_id, wb_scheduler)
+                if run_status in ("failed", "timeout"):
+                    if run_status == "timeout":
+                        pending_exception = TimeoutError(error or "主 Agent 执行超时。")
+                    else:
+                        pending_exception = RuntimeError(error or "主 Agent 执行失败。")
+                    break
+                if run_status == "cancelled":
+                    break
+        except Exception as exc:
+            try:
+                cancelled_now = bool(wb_scheduler.is_cancelled(queue_id))
+            except Exception:
+                cancelled_now = False
+            if cancelled_now:
+                status, run_status, error = "cancelled", "cancelled", ""
+            else:
+                status = "error"
+                run_status = "timeout" if isinstance(
+                    exc, (codex_main_agent.MainAgentTimeout, TimeoutError),
+                ) else "failed"
+                error = _redact(str(exc) or exc.__class__.__name__)
+            pending_exception = exc
+        finally:
+            if owns_queue:
+                try:
+                    if wb_scheduler.is_cancelled(queue_id):
+                        status, run_status, error = "cancelled", "cancelled", ""
+                except Exception:
+                    pass
+                try:
+                    changed, inserted, meta = persist_terminal(
+                        agent_id, queue_id, status, run_status, error,
+                    )
+                    if changed and inserted and run_status in ("failed", "timeout", "cancelled"):
+                        desktop_notify.notify_main_agent_finished(
+                            meta.get("requirement_title") or agent_id,
+                            run_status,
+                            summary=meta.get("content") or error,
+                            agent_id=agent_id,
+                        )
+                except Exception as persist_error:
+                    if pending_exception is None:
+                        pending_exception = persist_error
+        if pending_exception is not None and run_status != "cancelled":
+            raise pending_exception
 
     with connect() as conn:
         init_tables(conn)
@@ -5746,6 +6222,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             items = []
             for row in rows:
                 row = _reconcile_agent_workspace(conn, row, allow_git_scan=False)
+                row = _reconcile_main_agent_queue_state(conn, row, wb_scheduler)
                 item = _public_agent(row)
                 _live_phase(conn, item)
                 _attach_requirement_state(conn, item)
@@ -5849,6 +6326,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
             if not row:
                 raise HTTPException(404, "主 Agent 会话不存在")
+            row = _reconcile_main_agent_queue_state(conn, row, wb_scheduler)
             agent = _reconcile_agent_workspace(conn, row)
             req_row = conn.execute("SELECT * FROM requirement WHERE id=?", (agent["requirement_id"],)).fetchone()
             if not req_row:
@@ -6389,6 +6867,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             if not row:
                 raise HTTPException(404, "主 Agent 会话不存在")
             catalog = executor_catalog(conn, added_only=True)
+            row = _reconcile_main_agent_queue_state(conn, row, wb_scheduler)
             agent = _public_agent_with_model(
                 conn,
                 _reconcile_agent_workspace(conn, row, allow_git_scan=reconcile),
@@ -6716,10 +7195,19 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
             if not row:
                 raise HTTPException(404, "主 Agent 会话不存在")
+            row = _reconcile_main_agent_queue_state(conn, row, wb_scheduler)
             agent = _reconcile_agent_workspace(conn, row)
             if agent["archived_at"]:
                 raise HTTPException(409, "主 Agent 会话已归档，请先恢复后再发送消息。")
             busy = agent["status"] in ("queued", "running")
+            active_queue_id = str(agent.get("queue_id") or "")
+            if (
+                not busy
+                and active_queue_id
+                and hasattr(wb_scheduler, "is_queue_active")
+                and wb_scheduler.is_queue_active(active_queue_id)
+            ):
+                raise HTTPException(409, "主 Agent 正在收尾上一次执行，请稍后发送。")
             if agent["run_status"] == "cancelling" or (busy and wb_scheduler.is_cancelled(agent["queue_id"])):
                 raise HTTPException(409, "主 Agent 正在取消执行，请稍后发送。")
             if not agent["executor_kind"] or not agent["executor_id"]:
@@ -6810,30 +7298,101 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
             if not row:
                 raise HTTPException(404, "主 Agent 会话不存在")
-            if expected_queue_id and (row["queue_id"] != expected_queue_id or row["status"] not in ("queued", "running")):
-                raise HTTPException(409, "这次主 Agent 排队任务已结束。")
+            row = _reconcile_main_agent_queue_state(conn, row, wb_scheduler)
+
+            def queue_row(queue_id: str = ""):
+                try:
+                    if queue_id:
+                        found = conn.execute(
+                            """
+                            SELECT * FROM wb_queue
+                            WHERE id=? AND kind='main_agent' AND item_id=?
+                            """,
+                            (queue_id, agent_id),
+                        ).fetchone()
+                    else:
+                        found = conn.execute(
+                            """
+                            SELECT * FROM wb_queue
+                            WHERE kind='main_agent' AND item_id=?
+                            ORDER BY created DESC LIMIT 1
+                            """,
+                            (agent_id,),
+                        ).fetchone()
+                    return dict(found) if found else None
+                except sqlite3.OperationalError as exc:
+                    if "no such table" in str(exc).lower():
+                        return None
+                    raise
+
+            expected_queue = queue_row(expected_queue_id) if expected_queue_id else None
+            if expected_queue_id and row.get("queue_id") != expected_queue_id:
+                return {
+                    "cancelled": False,
+                    "already_finished": True,
+                    "status": row["status"],
+                    "run_status": row["run_status"],
+                    "queue": expected_queue,
+                }
             if row["status"] not in ("queued", "running"):
                 return {
                     "cancelled": False,
+                    "already_finished": True,
                     "status": row["status"],
                     "run_status": row["run_status"],
+                    "queue": expected_queue or queue_row(),
                 }
             original_status = row["status"]
             req_title = row["requirement_title"] or agent_id
             if row["run_status"] == "cancelling":
-                return {"cancelled": False, "status": row["status"], "run_status": "cancelling"}
+                return {
+                    "cancelled": False,
+                    "already_finished": False,
+                    "status": row["status"],
+                    "run_status": "cancelling",
+                    "queue": expected_queue or queue_row(row.get("queue_id") or ""),
+                }
+            active_queue_id = row.get("queue_id") or ""
+            if not active_queue_id:
+                active = queue_row()
+                if active and active.get("status") in _ACTIVE_QUEUE_STATES:
+                    active_queue_id = str(active.get("id") or "")
+            if not active_queue_id:
+                return {
+                    "cancelled": False,
+                    "already_finished": True,
+                    "status": row["status"],
+                    "run_status": row["run_status"],
+                    "queue": expected_queue or queue_row(),
+                }
             try:
-                queue_result = wb_scheduler.request_cancel("main_agent", row["queue_id"])
-            except ValueError as exc:
-                raise HTTPException(409, str(exc)) from None
+                queue_result = wb_scheduler.request_cancel("main_agent", active_queue_id)
+            except ValueError:
+                fresh = _reconcile_main_agent_queue_state(
+                    conn,
+                    conn.execute(
+                        "SELECT * FROM wb_main_agent WHERE id=?",
+                        (agent_id,),
+                    ).fetchone(),
+                    wb_scheduler,
+                )
+                return {
+                    "cancelled": False,
+                    "already_finished": fresh["status"] not in ("queued", "running"),
+                    "status": fresh["status"],
+                    "run_status": fresh["run_status"],
+                    "queue": queue_row(active_queue_id) or queue_row(),
+                }
             cancelled = queue_result["status"] == "stopped_dispatch"
             if cancelled:
                 finish_cancelled(conn, agent_id)
+                conn.commit()
             else:
                 conn.execute(
                     "UPDATE wb_main_agent SET run_status='cancelling', updated=? WHERE id=?",
                     (now(), agent_id),
                 )
+                conn.commit()
             current = conn.execute(
                 "SELECT status, run_status FROM wb_main_agent WHERE id=?",
                 (agent_id,),
@@ -6847,6 +7406,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                 )
             return {
                 "cancelled": cancelled,
+                "already_finished": False,
                 "status": current["status"],
                 "run_status": current["run_status"],
                 "queue": queue_result,

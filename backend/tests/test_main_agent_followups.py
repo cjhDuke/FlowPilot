@@ -1,4 +1,5 @@
 import threading
+import sqlite3
 from time import monotonic, sleep
 
 from fastapi import APIRouter
@@ -39,6 +40,21 @@ def wait_for_status(client, path, status):
             return detail
         sleep(0.02)
     raise AssertionError(detail)
+
+
+def wait_for_queue_status(connect, queue_id, status):
+    deadline = monotonic() + 5
+    row = None
+    while monotonic() < deadline:
+        with connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM wb_queue WHERE id=?",
+                (queue_id,),
+            ).fetchone()
+        if row and row["status"] == status:
+            return dict(row)
+        sleep(0.02)
+    raise AssertionError(dict(row) if row else None)
 
 
 def test_followups_run_in_order_on_the_same_codex_thread(tmp_path, monkeypatch):
@@ -163,6 +179,10 @@ def test_cancel_waits_for_runner_and_cancels_pending_messages(tmp_path, monkeypa
         result = client.post(path + "/cancel")
         assert result.status_code == 200, result.text
         assert result.json()["run_status"] == "cancelling"
+        repeated = client.post(path + "/cancel")
+        assert repeated.status_code == 200, repeated.text
+        assert repeated.json()["cancelled"] is False
+        assert repeated.json()["run_status"] in ("cancelling", "cancelled")
         assert client.post(path + "/messages", json={"content": "禁止抢跑"}).status_code == 409
     finally:
         release.set()
@@ -185,11 +205,213 @@ def test_oneshot_timeout_with_partial_output_is_reported_as_timeout(tmp_path, mo
         raise cli_agents.CliExecutionTimeout("测试 CLI 超时")
 
     monkeypatch.setattr(cli_agents, "execute_cli_agent", execute)
-    assert client.post(path + "/messages", json={"content": "执行任务"}).status_code == 202
+    created = client.post(path + "/messages", json={"content": "执行任务"})
+    assert created.status_code == 202, created.text
+    queue = wait_for_queue_status(
+        client.app.state.connect, created.json()["queue_id"], "timeout",
+    )
+    assert "测试 CLI 超时" in queue["error"]
     detail = wait_for_status(client, path, "error")
     assert observed == [2400]
     assert detail["run_status"] == "timeout"
     assert detail["messages"][-1]["content"] == "主 Agent 执行超时：测试 CLI 超时"
+
+
+def test_queue_failure_cleans_pending_messages_and_allows_new_queue(tmp_path, monkeypatch):
+    client, path = setup_session(tmp_path, monkeypatch)
+    started, release = threading.Event(), threading.Event()
+
+    def fail_after_lock(*args, **kwargs):
+        started.set()
+        assert release.wait(5)
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(main_agents, "_execute_turn", fail_after_lock)
+    first = client.post(path + "/messages", json={"content": "会失败的执行"})
+    assert first.status_code == 202, first.text
+    first_queue_id = first.json()["queue_id"]
+    assert started.wait(5)
+    pending = client.post(path + "/messages", json={"content": "未消费的补充消息"})
+    assert pending.status_code == 202, pending.text
+    assert pending.json()["followup"] is True
+    release.set()
+
+    failed_queue = wait_for_queue_status(
+        client.app.state.connect, first_queue_id, "failed",
+    )
+    assert "database is locked" in failed_queue["error"]
+    detail = wait_for_status(client, path, "error")
+    assert detail["run_status"] == "failed"
+    assert "database is locked" in detail["last_error"]
+    assert detail["pending_messages"] == []
+    assert any(
+        item["metadata"].get("event") == "followup_cancelled"
+        and item["content"] == "未消费的补充消息"
+        for item in detail["messages"]
+    )
+    assert any(
+        item["metadata"].get("event") == "run_error"
+        and "database is locked" in item["content"]
+        for item in detail["messages"]
+    )
+
+    monkeypatch.setattr(
+        main_agents,
+        "_execute_turn",
+        lambda *args, **kwargs: ("waiting", "completed", ""),
+    )
+    resumed = client.post(path + "/messages", json={"content": "重新发送"})
+    assert resumed.status_code == 202, resumed.text
+    assert resumed.json()["queue_id"] != first_queue_id
+    assert resumed.json()["followup"] is False
+    detail = wait_for_status(client, path, "waiting")
+    assert detail["run_status"] == "completed"
+    assert detail["pending_messages"] == []
+
+
+def test_cancel_reconciles_terminal_queue_and_is_idempotent(tmp_path, monkeypatch):
+    client, path = setup_session(tmp_path, monkeypatch)
+    with client.app.state.connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO wb_queue(
+                id, kind, item_id, repository_id, status, error, created, ended
+            ) VALUES(?, 'main_agent', 'agent', 'repo', 'failed', ?, ?, ?)
+            """,
+            ("q_failed", "执行器异常退出", "2026-12-24T00:00:00+00:00", "2026-12-24T00:01:00+00:00"),
+        )
+        conn.execute(
+            """
+            UPDATE wb_main_agent
+            SET status='running', run_status='running', queue_id='q_failed',
+                last_error=''
+            WHERE id='agent'
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO wb_main_agent_followup(id, agent_id, content, created)
+            VALUES('unused-followup', 'agent', '不应残留', '')
+            """
+        )
+        conn.commit()
+
+    cancelled = client.post(path + "/cancel")
+    assert cancelled.status_code == 200, cancelled.text
+    payload = cancelled.json()
+    assert payload["cancelled"] is False
+    assert payload["already_finished"] is True
+    assert payload["status"] == "error"
+    assert payload["run_status"] == "failed"
+    assert payload["queue"]["status"] == "failed"
+
+    detail = client.get(path).json()
+    assert detail["status"] == "error"
+    assert detail["run_status"] == "failed"
+    assert detail["last_error"] == "执行器异常退出"
+    assert detail["pending_messages"] == []
+    assert any(
+        item["metadata"].get("event") == "run_error"
+        and "执行器异常退出" in item["content"]
+        for item in detail["messages"]
+    )
+
+    repeated = client.post(path + "/cancel")
+    assert repeated.status_code == 200, repeated.text
+    assert repeated.json()["already_finished"] is True
+    queue_repeated = client.post(f"{WORKBENCH}/queue/q_failed/cancel")
+    assert queue_repeated.status_code == 200, queue_repeated.text
+    assert queue_repeated.json()["status"] == "failed"
+
+
+def test_query_reconciles_running_queue_without_active_worker(tmp_path, monkeypatch):
+    client, path = setup_session(tmp_path, monkeypatch)
+    with client.app.state.connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO wb_queue(
+                id, kind, item_id, repository_id, status, created, started
+            ) VALUES('q_orphaned', 'main_agent', 'agent', 'repo', 'running', ?, ?)
+            """,
+            ("2026-12-24T00:00:00+00:00", "2026-12-24T00:00:01+00:00"),
+        )
+        conn.execute(
+            """
+            UPDATE wb_main_agent
+            SET status='running', run_status='running', queue_id='q_orphaned'
+            WHERE id='agent'
+            """
+        )
+        conn.commit()
+
+    detail = client.get(path).json()
+    assert detail["status"] == "error"
+    assert detail["run_status"] == "failed"
+    assert "未记录终态" in detail["last_error"]
+    with client.app.state.connect() as conn:
+        queue = conn.execute(
+            "SELECT status, error FROM wb_queue WHERE id='q_orphaned'",
+        ).fetchone()
+    assert queue["status"] == "failed"
+    assert "未记录终态" in queue["error"]
+
+
+def test_context_exposes_current_state_for_tasks_beyond_recent_list(tmp_path, monkeypatch):
+    client, path = setup_session(tmp_path, monkeypatch)
+    with client.app.state.connect() as conn:
+        for index in range(21):
+            conn.execute(
+                """
+                INSERT INTO wb_main_agent_task(
+                    id, agent_id, title, task_type, instruction,
+                    executor_kind, executor_id, status, error, created, updated
+                ) VALUES(?, 'agent', ?, 'testing', '测试任务', 'cli', 'codex', ?, ?, ?, ?)
+                """,
+                (
+                    f"task-{index:02d}",
+                    f"任务 {index}",
+                    "done" if index == 0 else "queued",
+                    "旧任务失败原因" if index == 0 else "",
+                    f"2026-12-24T00:{index:02d}:00+00:00",
+                    f"2026-12-24T00:{index:02d}:00+00:00",
+                ),
+            )
+        conn.commit()
+
+    packet = client.get(path).json()["context_packet"]
+    assert len(packet["tasks"]) == 20
+    assert "task-00" not in {task["id"] for task in packet["tasks"]}
+    assert len(packet["task_states"]) == 21
+    assert packet["task_states"]["task-00"]["status"] == "done"
+    assert packet["task_states"]["task-00"]["error"] == "旧任务失败原因"
+
+
+def test_database_lock_retry_is_bounded_and_recovers(monkeypatch):
+    attempts = []
+
+    def transient():
+        attempts.append(1)
+        if len(attempts) < 3:
+            raise sqlite3.OperationalError("database is locked")
+        return "ok"
+
+    monkeypatch.setattr(main_agents.time, "sleep", lambda _seconds: None)
+    assert main_agents._retry_sqlite_operation(transient) == "ok"
+    assert len(attempts) == 3
+
+    attempts.clear()
+
+    def exhausted():
+        attempts.append(1)
+        raise sqlite3.OperationalError("database is locked")
+
+    try:
+        main_agents._retry_sqlite_operation(exhausted, attempts=3)
+    except sqlite3.OperationalError:
+        pass
+    else:
+        raise AssertionError("database lock should fail after bounded retries")
+    assert len(attempts) == 3
 
 
 def test_workbench_cancel_stops_before_dispatch(tmp_path, monkeypatch):
