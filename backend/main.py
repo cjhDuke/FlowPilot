@@ -32,6 +32,7 @@ import github_issues
 import github_issue_sync
 import github_pr
 import kanban
+import panorama
 import main_agents
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -330,6 +331,7 @@ def create_app(database, *, start_auto_sync=False):
         conversations.init(conn)
         memory.init(conn)
         kanban.init(conn)
+        panorama.init(conn)
         main_agents.init_tables(conn)
         git_tree.init(conn)
         github_pr.init(conn)
@@ -376,6 +378,7 @@ def create_app(database, *, start_auto_sync=False):
     conversations.register(app, connect)
     memory.register(app, connect)
     kanban.register(app, connect)
+    panorama.register(app, connect, model_session, provider_error)
 
     @app.get("/api/kanban/github/auto-sync")
     def github_auto_sync_status(request: Request):

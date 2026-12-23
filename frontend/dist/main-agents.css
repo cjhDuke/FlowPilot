@@ -266,6 +266,42 @@
   font-size: 13px !important;
 }
 
+.ma-agent-preview-prompt {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 9px;
+  padding: 7px 9px;
+  border: 1px solid rgba(37, 99, 235, .2);
+  border-radius: 10px;
+  color: #1d56ad;
+  background: rgba(234, 243, 255, .9);
+  font-size: 12px;
+  font-weight: 650;
+  line-height: 1.4;
+  white-space: normal;
+}
+
+.ma-agent-preview-prompt i {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.ma-agent-preview-prompt.ready {
+  border-color: rgba(8, 118, 92, .2);
+  color: #08765c;
+  background: rgba(223, 247, 239, .92);
+}
+
+.ma-agent-preview-prompt.error {
+  border-color: rgba(180, 35, 24, .22);
+  color: #b42318;
+  background: rgba(254, 233, 231, .92);
+}
+
 .ma-agent-actions {
   display: flex;
   justify-content: flex-end;

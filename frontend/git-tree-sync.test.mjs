@@ -7,6 +7,8 @@ import {
   branchSyncItems,
   defaultSyncBranch,
   ignoreCandidateFiles,
+  loadTopology,
+  preloadTopology,
   preferredRepoPath,
   removeRecentPath,
   switchableBranches,
@@ -83,12 +85,12 @@ test('removing one recent repository keeps every other history item', () => {
 
 test('recent repositories are removed from a right-click confirmation without visible buttons', () => {
   const controls = readFileSync(new URL('./dist/controls.js', import.meta.url), 'utf8')
-  const tree = readFileSync(new URL('./dist/git-tree.js', import.meta.url), 'utf8')
+  const project = readFileSync(new URL('./dist/project-settings.js', import.meta.url), 'utf8')
 
   assert.match(controls, /onContextMenu:onItemRemove/)
   assert.doesNotMatch(controls, /fp-option-remove|'×'/)
-  assert.match(tree, /window\.confirm/)
-  assert.match(tree, /只删除历史记录，不会删除磁盘目录/)
+  assert.match(project, /window\.confirm/)
+  assert.match(project, /只删除历史记录，不会删除磁盘目录/)
 })
 
 function pollingBrowser() {
@@ -256,7 +258,42 @@ test('collaboration views retain their last repository and cached content', () =
   assert.match(tree, /LAST_REPO_KEY/)
   assert.match(tree, /TOPOLOGY_CACHE/)
   assert.match(tree, /rememberTopologyCache/)
-  assert.match(kanban, /KANBAN_REPO_KEY/)
+  const project = readFileSync(new URL('./dist/project-settings.js', import.meta.url), 'utf8')
+  assert.match(project, /request\('\/kanban\/settings', 'PUT'/)
+  assert.match(project, /request\('\/github\/status'/)
+  for (const view of [kanban, tree]) {
+    assert.doesNotMatch(view, /gh-account-chip|GitHub 登录状态|\/github\/status|kanban-repo-form|git-repo-form/)
+  }
   assert.match(kanban, /KANBAN_CARDS_CACHE/)
   assert.match(kanban, /rememberKanbanCards/)
+})
+
+test('topology preloading shares requests and separates repositories and focus', async () => {
+  const calls = []
+  const request = async url => {
+    calls.push(url)
+    return {name: url}
+  }
+  preloadTopology(request, 'A')
+  await loadTopology(request, 'A', '', [], 'all')
+  preloadTopology(request, 'A')
+  assert.equal(calls.length, 1)
+  await Promise.all([
+    loadTopology(request, 'B', '', [], 'all'),
+    loadTopology(request, 'A', '', ['main'], 'all'),
+  ])
+  assert.equal(calls.length, 3)
+})
+
+test('a superseded topology request cannot evict a newer pending refresh', async () => {
+  const jobs = []
+  const request = () => new Promise(resolve => jobs.push(resolve))
+  const load = force => loadTopology(request, 'C', '', [], 'all', force)
+  const first = load(false)
+  const refresh = load(true)
+  jobs[0]({name: 'stale'})
+  await first
+  assert.equal(load(false), refresh)
+  jobs[1]({name: 'fresh'})
+  assert.deepEqual(await refresh, {name: 'fresh'})
 })

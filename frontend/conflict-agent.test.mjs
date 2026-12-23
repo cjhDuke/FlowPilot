@@ -12,7 +12,7 @@ import {
 import {conflictReviewable, conflictReviewQueue, createConflictFeedback} from './dist/conflict-chat.js'
 
 // Drive component callbacks with persistent hook slots, without a browser or network.
-function batchPage(request, initialSessionId) {
+function batchPage(request, initialSessionId, projectRepo = 'D:/项目 A') {
   const slots = [], effects = []
   let index, tree
   const React = {
@@ -34,7 +34,6 @@ function batchPage(request, initialSessionId) {
   }
   const Page = createConflictAgent(React, {Button: 'button'}, 'select', async (path, options) => {
     if (path.endsWith('/config')) return {clis: [], providers: []}
-    if (path.endsWith('/pulls')) return {pulls: [{number: 4}]}
     return request(path, options)
   })
   function walk(node) {
@@ -43,10 +42,11 @@ function batchPage(request, initialSessionId) {
   }
   function render() {
     index = 0
-    tree = walk(Page({initialSessionId, sessionIndex: {sessions: [], refresh: async () => {}}}))
+    tree = walk(Page({projectRepo, initialSessionId, sessionIndex: {sessions: [], refresh: async () => {}}}))
     effects.splice(0).forEach(run => run())
   }
   return {
+    project(repo) { projectRepo = repo },
     select(id) { initialSessionId = id },
     async draw() {
       render()
@@ -60,10 +60,45 @@ function batchPage(request, initialSessionId) {
   }
 }
 
+test('远端 PR 跟随项目切换，忽略旧请求并清空已选 PR', async t => {
+  const calls = []
+  let finish
+  const page = batchPage(path => {
+    calls.push(path)
+    if (calls.length === 2) return new Promise(resolve => { finish = resolve })
+    return {pulls: [{number: 4}], repository: {full_name: 'demo/A'}}
+  }, '', '')
+  t.after(page.close)
+  await page.draw()
+  assert.equal(page.button('同步远端开放 PR').disabled, true)
+  await page.button('同步远端开放 PR').onClick()
+  assert.deepEqual(calls, [])
+  page.project('D:/项目 A')
+  await page.draw()
+  await page.button('同步远端开放 PR').onClick()
+  await page.draw()
+  assert.match(page.text(), /demo\/A/)
+  page.input('checkbox').onChange({target: {checked: true}})
+  await page.draw()
+  assert.equal(page.button('开始批量处理').disabled, false)
+  const pending = page.button('同步远端开放 PR').onClick()
+  page.project('D:/B')
+  await page.draw()
+  finish({pulls: [{number: 4}], repository: {full_name: 'demo/A'}})
+  await pending
+  await page.draw()
+  assert.match(page.text(), /D:\/B/)
+  assert.doesNotMatch(page.text(), /demo\/A/)
+  assert.equal(page.button('开始批量处理').disabled, true)
+  await page.button('同步远端开放 PR').onClick()
+  assert.equal(calls.at(-1), '/conflict-agents/pulls?repo=D%3A%2FB')
+})
+
 test('批次创建默认逐条验收，自动合并仅对本次生效', async t => {
   t.mock.timers.enable({apis: ['setTimeout']})
   const sent = []
   const page = batchPage((path, options) => {
+    if (path === '/conflict-agents/pulls?repo=' + encodeURIComponent('D:/项目 A')) return {pulls: [{number: 4}]}
     assert.equal(path, '/conflict-agents/batches')
     sent.push(JSON.parse(options.body))
     return {}
@@ -79,6 +114,7 @@ test('批次创建默认逐条验收，自动合并仅对本次生效', async t 
     assert.equal(page.button('开始批量处理').disabled, false)
     await page.button('开始批量处理').onClick()
     assert.equal(sent.at(-1).merge_mode, mode)
+    assert.equal(sent.at(-1).repo, 'D:/项目 A')
     assert.deepEqual(sent.at(-1).pr_numbers, [4])
   }
   await page.draw()
