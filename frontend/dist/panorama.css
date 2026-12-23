@@ -1,0 +1,54 @@
+.pna{--line:#d6e1ed;--accent:#295ec4;color:#21334c;font:14px/1.55 system-ui,sans-serif;display:flex;flex-direction:column;height:100dvh;min-width:0;padding:22px;gap:14px;box-sizing:border-box}
+.pna *{box-sizing:border-box}
+.pna header,.pna-row,.pna-tools,.pna-note,.pna-version{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.pna header>div{margin-right:auto;min-width:0}
+.pna h1,.pna h2{font-size:21px;margin:0;letter-spacing:.02em}
+.pna small{display:block;color:#596e88;font-size:12px}
+.pna header small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:32vw}
+.pna button,.pna select,.pna input,.pna textarea{font:inherit;color:inherit;border:1px solid var(--line);background:white;border-radius:9px;padding:7px 11px;min-width:0}
+.pna button{cursor:pointer;font-size:13px;font-weight:500;transition:background .15s}
+.pna button:hover:enabled,.pna button.active{background:#e7efff;color:var(--accent)}
+.pna button:disabled{opacity:.5;cursor:default}
+.pna button.primary{background:var(--accent);color:white;border-color:transparent}
+.pna button.primary:hover:enabled{background:#214da3;color:white}
+.pna .danger{color:#ad3a33}
+.pna .model{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pna-note{padding:8px 14px;background:#fff5d9;color:#73541c;border-radius:12px;overflow:auto;max-height:120px}
+.pna-body{display:grid;grid-template-columns:minmax(0,1fr) clamp(315px,29vw,420px);flex:1;min-height:0;gap:14px}
+.pna-map,.pna fieldset{border:1px solid var(--line);border-radius:18px;display:flex;flex-direction:column;min-height:0;min-width:0;margin:0;padding:0;overflow:hidden;background:rgba(255,255,255,.92);box-shadow:0 5px 26px #2b568309}
+.pna-map{background:#f7faff radial-gradient(#d6e0ef 1px,transparent 1px) 0 0/18px 18px}
+.pna-space{min-height:0;flex:1;position:relative}
+.pna-tools{padding:12px;max-height:25%;overflow:auto}
+.pna-empty{height:100%;display:grid;place-content:center;justify-items:center;text-align:center;padding:18px;color:#455e80}
+.pna-empty p{margin:6px 0 18px}
+.pna-tree{height:42px;width:108px;border:2px solid #8daee0;border-bottom:none;position:relative;margin:20px 0 32px;border-radius:14px 14px 0 0}
+.pna-tree i{position:absolute;background:#e1edff;border:2px solid #8daee0;border-radius:8px;width:48px;height:28px;left:calc(50% - 24px);top:-14px}
+.pna-tree i+i{background:white;left:-24px;top:29px}
+.pna-tree i:last-child{left:calc(100% - 24px)}
+.pna fieldset{padding:14px;gap:12px;overflow-wrap:anywhere}
+.pna fieldset nav{display:flex;background:#f1f5fa;padding:4px;border-radius:11px}
+.pna fieldset nav button{flex:1;background:none;border:none}
+.pna fieldset nav button.active{background:white;box-shadow:0 2px 6px #23446715}
+.pna-scroll,.pna-form{flex:1;overflow:auto;min-height:0;padding:2px 4px}
+.pna article,.pna-msg{padding:14px;border-radius:14px;background:#f2f6fc;margin-bottom:12px;white-space:pre-wrap}
+.pna article strong{font-size:16px}
+.pna article b{display:block;font-size:12px;color:#536e91}
+.pna article p,.pna-impact{margin:12px 0}
+.pna-space{container-type:inline-size}
+@container (max-width:600px){.pna-space .pnc-canvas-tip{display:none}}
+.pna .user{margin-left:22px;background:#e3edff;color:#1f4c9f}
+.pna-compose{border:1px solid #bdcce2;border-radius:14px;padding:10px}
+.pna textarea,.pna-form input:not([type=checkbox]),.pna-form select{width:100%;resize:vertical;display:block}
+.pna-compose textarea{border:none;padding:4px}
+.pna-compose small,.pna article small,.pna article button{margin-top:8px}
+.pna-form label,.pna-form details,.pna-version,.pna-link{display:block;margin:12px 0}
+.pna-form .pna-row label{flex:1}
+.pna .pna-check{display:flex;gap:8px;align-items:center}
+.pna .pna-check input{flex:none;accent-color:var(--accent)}
+.pna-link{border-left:3px solid #82a6dc;padding-left:10px;font-size:12px}
+@media(max-width:950px){
+ .pna{height:auto;min-height:100dvh;padding:10px}
+ .pna-body{grid-template-columns:1fr;grid-template-rows:55dvh 68dvh}
+ .pna header small{max-width:70vw}
+ .fp-inset:has(.pna){overflow:auto;height:100dvh}
+}
