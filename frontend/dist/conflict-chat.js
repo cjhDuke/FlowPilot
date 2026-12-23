@@ -2,7 +2,7 @@ export const conflictRunning = status => status === 'queued' || status === 'runn
 
 export function conflictReviewQueue(sessions) {
   return sessions.filter(session =>
-    session.status === 'awaiting_acceptance' && session.pr_state !== 'merged')
+    !session.archived && session.status === 'awaiting_acceptance' && session.pr_state !== 'merged')
 }
 
 export function createConflictFeedback(React, {Button}, request) {
@@ -15,7 +15,7 @@ export function createConflictFeedback(React, {Button}, request) {
     const refresh = useCallback(async () => {
       const version = ++issued.current
       try {
-        const result = await request('/conflict-agents/sessions')
+        const result = await request('/conflict-agents/sessions?include_archived=1')
         if (version === issued.current) {
           setSessions(result.sessions)
           setProblem('')

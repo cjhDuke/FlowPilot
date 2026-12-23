@@ -1107,7 +1107,7 @@ def test_cli_agent(conn, agent_id: str, timeout: int = 30, *, model="", reasonin
             pass
 
 
-def build_cli_args(agent_def: dict, prompt: str, cwd: str, *, mode: str = "code", model: str = "", reasoning_effort: str = "", extra_args: list[str] | None = None) -> list[str]:
+def build_cli_args(agent_def: dict, prompt: str, cwd: str, *, mode: str = "code", model: str = "", reasoning_effort: str = "", extra_args: list[str] | None = None, resume_session_id: str = "") -> list[str]:
     template = agent_def.get("readonly_args", agent_def.get("exec_args", [])) if mode == "readonly" else agent_def.get("exec_args", [])
     args = [str(arg).replace("{prompt}", prompt).replace("{cwd}", cwd) for arg in template]
 
@@ -1154,6 +1154,11 @@ def build_cli_args(agent_def: dict, prompt: str, cwd: str, *, mode: str = "code"
             args[-1:-1] = extra_args
         else:
             args.extend(extra_args)
+    if resume_session_id:
+        if agent_def.get("id") == "claude":
+            args.extend(["--resume", resume_session_id])
+        elif agent_def.get("id") == "codex" and args and args[0] == "exec":
+            args = ["exec", "resume", resume_session_id, *args[1:]]
     return args
 
 
@@ -1411,6 +1416,7 @@ def parse_codex_output(stdout: str) -> dict:
     usage: dict = {}
     final_text = ""
     structured = False
+    session_id = ""
 
     for line in str(stdout or "").splitlines():
         stripped = line.strip()
@@ -1422,6 +1428,8 @@ def parse_codex_output(stdout: str) -> dict:
             continue
         if not isinstance(obj, dict):
             continue
+        if obj.get("type") == "thread.started" and obj.get("thread_id"):
+            session_id = str(obj["thread_id"])
         recognized, parsed_events, parsed_text, parsed_errors, parsed_usage = _parse_codex_object(obj)
         if not recognized:
             continue
@@ -1443,6 +1451,7 @@ def parse_codex_output(stdout: str) -> dict:
         "events": events,
         "errors": errors,
         "usage": usage,
+        "session_id": session_id,
     }
 
 
@@ -1476,6 +1485,7 @@ def execute_cli_agent(
     on_process=None,
     extra_args: list[str] | None = None,
     env_overrides: dict[str, str] | None = None,
+    resume_session_id: str = "",
 ) -> dict:
     """Execute a CLI agent supporting streaming output, readonly mode, and process callbacks."""
     agent_def = None
@@ -1520,7 +1530,7 @@ def execute_cli_agent(
     if agent_def["id"] in ("aliyun", "offline"):
         rendered_args = []
     else:
-        rendered_args = build_cli_args(agent_def, actual_prompt, cwd, mode=mode, model=model, reasoning_effort=reasoning_effort, extra_args=extra_args)
+        rendered_args = build_cli_args(agent_def, actual_prompt, cwd, mode=mode, model=model, reasoning_effort=reasoning_effort, extra_args=extra_args, resume_session_id=resume_session_id)
 
     if agent_def["id"] == "aliyun" or agent_def["id"] == "offline":
         stdout_msg = f"[{agent_name}] 模拟执行成功 ({mode}): {actual_prompt}"
@@ -1708,5 +1718,14 @@ def execute_cli_agent(
             "structured": bool(codex_output.get("structured")),
             "structured_events": codex_output.get("events") or [],
             "usage": codex_output.get("usage") or {},
+            "external_session_id": codex_output.get("session_id") or "",
         })
+    elif executor == "claude":
+        for line in full_stdout.splitlines():
+            try:
+                obj = json.loads(line)
+                if obj.get("session_id"):
+                    result["external_session_id"] = str(obj["session_id"])
+            except Exception:
+                pass
     return result
