@@ -1,10 +1,15 @@
 const STORAGE_KEY = 'flowpilot.modelProfiles'
 const PRESETS = [
-  {id: 'deepseek', name: 'DeepSeek', protocol: 'openai', base_url: 'https://api.deepseek.com', model: 'deepseek-flash', models: ['deepseek-flash', 'deepseek-v4-pro'], custom: false},
-  {id: 'openai', name: 'OpenAI', protocol: 'openai', base_url: 'https://api.openai.com/v1', model: '', models: [], custom: false},
-  {id: 'anthropic', name: 'Anthropic', protocol: 'anthropic', base_url: 'https://api.anthropic.com/v1', model: '', models: [], custom: false},
+  {id: 'deepseek', name: 'DeepSeek', protocol: 'openai', base_url: 'https://api.deepseek.com', model: 'deepseek-flash', models: ['deepseek-flash', 'deepseek-v4-pro'], availableModels: ['deepseek-flash', 'deepseek-v4-pro'], custom: false},
+  {id: 'openai', name: 'OpenAI', protocol: 'openai', base_url: 'https://api.openai.com/v1', model: '', models: [], availableModels: [], custom: false},
+  {id: 'anthropic', name: 'Anthropic', protocol: 'anthropic', base_url: 'https://api.anthropic.com/v1', model: '', models: [], availableModels: [], custom: false},
 ]
-const copy = p => ({...p, models: [...p.models], key: ''})
+const copy = p => ({...p, models: [...p.models], availableModels: [...(p.availableModels || [])], key: ''})
+
+function cleanModelList(list) {
+  if (!Array.isArray(list)) return []
+  return [...new Set(list.filter(m => typeof m === 'string' && m.trim()).map(m => m.trim()))]
+}
 
 function safeBaseUrl(value) {
   if (typeof value !== 'string' || !value.trim()) return false
@@ -18,7 +23,9 @@ function validStoredProfile(p) {
   return p && typeof p === 'object' && typeof p.id === 'string' && p.id &&
     typeof p.name === 'string' && ['openai', 'anthropic'].includes(p.protocol) &&
     safeBaseUrl(p.base_url) && typeof p.model === 'string' && Array.isArray(p.models) &&
-    p.models.every(m => typeof m === 'string')
+    p.models.every(m => typeof m === 'string') &&
+    (p.availableModels === undefined ||
+      (Array.isArray(p.availableModels) && p.availableModels.every(m => typeof m === 'string')))
 }
 
 export function loadProfiles(storage) {
@@ -37,9 +44,12 @@ export function loadProfiles(storage) {
         const base = profiles[presetIndex]
         base.model = item.model
         base.models = [...new Set(item.models)]
+        base.availableModels = cleanModelList([...item.models, ...(item.availableModels || [])])
       } else if (item.custom === true && !profiles.some(p => p.id === item.id || p.name.trim().toLocaleLowerCase() === item.name.trim().toLocaleLowerCase())) {
         profiles.push({id: item.id, name: item.name, protocol: item.protocol, base_url: item.base_url,
-          model: item.model, models: [...new Set(item.models)], key: '', custom: true})
+          model: item.model, models: [...new Set(item.models)],
+          availableModels: cleanModelList([...item.models, ...(item.availableModels || [])]),
+          key: '', custom: true})
       }
     }
     if (typeof saved.activeId === 'string' && profiles.some(p => p.id === saved.activeId)) activeId = saved.activeId
@@ -58,7 +68,9 @@ export function saveProfiles(storage, state) {
       return preset ? p.protocol === preset.protocol && p.base_url === preset.base_url && p.name === preset.name
         : p.custom === true && !PRESETS.some(x => x.name.trim().toLocaleLowerCase() === p.name.trim().toLocaleLowerCase())
     }).map(p => ({id: p.id, name: p.name, protocol: p.protocol, base_url: p.base_url,
-      model: p.model, models: [...new Set(p.models)], custom: PRESETS.some(x => x.id === p.id) ? false : true}))
+      model: p.model, models: [...new Set(p.models)],
+      availableModels: cleanModelList([...(p.availableModels || []), ...p.models]),
+      custom: PRESETS.some(x => x.id === p.id) ? false : true}))
     const activeId = profiles.some(p => p.id === state.activeId) ? state.activeId : 'deepseek'
     storage.setItem(STORAGE_KEY, JSON.stringify({profiles, activeId}))
   } catch { /* Storage may be disabled or full. */ }
@@ -66,15 +78,16 @@ export function saveProfiles(storage, state) {
 
 export function newProfile() {
   return {id: `custom-${globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`}`,
-    name: '', protocol: 'openai', base_url: '', model: '', models: [], key: '', custom: true}
+    name: '', protocol: 'openai', base_url: '', model: '', models: [], availableModels: [], key: '', custom: true}
 }
 
 export function editProfile(profile, patch) {
   const changedConnection = (Object.hasOwn(patch, 'base_url') && patch.base_url !== profile.base_url) ||
     (Object.hasOwn(patch, 'protocol') && patch.protocol !== profile.protocol)
   return changedConnection
-    ? {...profile, ...patch, key: '', model: '', models: []}
-    : {...profile, ...patch, models: patch.models ? [...patch.models] : [...profile.models]}
+    ? {...profile, ...patch, key: '', model: '', models: [], availableModels: []}
+    : {...profile, ...patch, models: patch.models ? [...patch.models] : [...profile.models],
+      availableModels: patch.availableModels ? [...patch.availableModels] : [...(profile.availableModels || [])]}
 }
 
 export function validateProfile(profile, profiles, action) {

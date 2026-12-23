@@ -261,7 +261,18 @@ def _inspect_orphaned_dir_blockers(target: Path, base: Path | None = None) -> li
     return blockers
 
 
-def _remove_dir_safely(target: Path) -> None:
+def _directory_removal_error(exc: OSError, state: dict[str, Any]) -> str:
+    if isinstance(exc, PermissionError):
+        return (
+            f"清理残留目录失败：{exc}"
+            "（存在由 Codex 沙箱等账户锁定或当前用户无权访问的文件，自动修复权限未成功；"
+            "请以管理员身份运行 FlowPilot 后重试）"
+            + _describe_partial_state(state)
+        )
+    return f"清理残留目录失败：{exc}{_describe_partial_state(state)}"
+
+
+def _remove_dir_safely(target: Path, *, _allow_acl_repair: bool = True) -> None:
     """Remove a directory tree after shared environment links have already been unlinked."""
     if worktree_env._is_link(target):
         if os.name == "nt":
@@ -294,7 +305,12 @@ def _remove_dir_safely(target: Path) -> None:
         except OSError:
             raise exc_info[1]
 
-    shutil.rmtree(target, onerror=_on_error)
+    try:
+        shutil.rmtree(target, onerror=_on_error)
+    except PermissionError:
+        if not _allow_acl_repair or not worktree_env.repair_windows_access(target, target):
+            raise
+        _remove_dir_safely(target, _allow_acl_repair=False)
 
 
 def _set_phase(job: WorktreeJob, phase: str) -> None:
@@ -406,7 +422,7 @@ def _run_removal_pipeline(
                 with job.lock:
                     job.worktree_state = after_state
                 raise WorktreeOpError(
-                    f"清理残留目录失败：{exc}{_describe_partial_state(after_state)}",
+                    _directory_removal_error(exc, after_state),
                     status_code=409,
                     state=after_state,
                 ) from exc
@@ -475,6 +491,22 @@ def _run_removal_pipeline(
             git_tree._run(base, ["worktree", "prune"], check=False, timeout=30)
 
         after_state = inspect_worktree_state(base, target)
+        if after_state["dir_exists"] and not after_state["git_registered"]:
+            # Git 在 Windows 上可能已经移除工作树登记，却因权限或占用删除目录失败。
+            _set_phase(job, "removing_worktree")
+            try:
+                worktree_env.unlink_shared_env_for_removal(target, base)
+                _remove_dir_safely(target)
+            except OSError as exc:
+                after_state = inspect_worktree_state(base, target)
+                with job.lock:
+                    job.worktree_state = after_state
+                raise WorktreeOpError(
+                    _directory_removal_error(exc, after_state),
+                    status_code=409,
+                    state=after_state,
+                ) from exc
+            after_state = inspect_worktree_state(base, target)
         with job.lock:
             job.worktree_state = after_state
         if after_state["dir_exists"] or after_state["git_registered"]:

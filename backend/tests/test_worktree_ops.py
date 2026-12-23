@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -238,6 +239,65 @@ def test_partial_deletion_dir_only_and_git_only_recovery(repo: Path, tmp_path: P
     res2 = git_tree.delete_worktree(str(repo), path=str(ghost))
     assert res2.get("recovered") is True
     assert worktree_ops.inspect_worktree_state(repo, ghost)["partial_state"] == "removed"
+
+
+def test_remove_dir_safely_retries_after_acl_repair(tmp_path: Path, monkeypatch):
+    target = tmp_path / "wt-acl"
+    (target / ".pytest_cache").mkdir(parents=True)
+    (target / ".pytest_cache" / "README.md").write_text("cache", encoding="utf-8")
+
+    real_rmtree = worktree_ops.shutil.rmtree
+    calls = {"count": 0}
+
+    def flaky_rmtree(path, *args, **kwargs):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise PermissionError("拒绝访问")
+        return real_rmtree(path, *args, **kwargs)
+
+    repaired: list[Path] = []
+    monkeypatch.setattr(worktree_ops.shutil, "rmtree", flaky_rmtree)
+    monkeypatch.setattr(
+        worktree_env,
+        "repair_windows_access",
+        lambda path, worktree=None: repaired.append(path) or True,
+    )
+
+    worktree_ops._remove_dir_safely(target)
+
+    assert repaired == [target]
+    assert calls["count"] == 2
+    assert not target.exists()
+
+
+def test_git_remove_leaving_orphan_dir_is_cleaned(repo: Path, tmp_path: Path, monkeypatch):
+    target = tmp_path / "wt-leftover"
+    git_tree.create_worktree(
+        str(repo), path=str(target), branch="feat/leftover", create=True, start="HEAD",
+    )
+    original_run = git_tree._run
+
+    def fake_run(base, args, **kwargs):
+        if list(args)[:2] == ["worktree", "remove"]:
+            gitfile = target / ".git"
+            if gitfile.exists():
+                line = gitfile.read_text(encoding="utf-8").strip()
+                if line.startswith("gitdir:"):
+                    admin = Path(line.split(":", 1)[1].strip())
+                    if not admin.is_absolute():
+                        admin = (target / admin).resolve()
+                    shutil.rmtree(admin, ignore_errors=True)
+                gitfile.unlink()
+            return subprocess.CompletedProcess(list(args), 0, b"", b"")
+        return original_run(base, args, **kwargs)
+
+    monkeypatch.setattr(git_tree, "_run", fake_run)
+
+    result = git_tree.delete_worktree(str(repo), path=str(target), force=True)
+
+    assert result["path"] == str(target.resolve())
+    assert not target.exists()
+    assert worktree_ops.inspect_worktree_state(repo, target)["partial_state"] == "removed"
 
 
 def test_db_writes_not_blocked_during_worktree_check(repo: Path, tmp_path: Path, monkeypatch):

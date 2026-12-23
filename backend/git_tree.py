@@ -102,6 +102,14 @@ class WorktreeDeleteRequest(BaseModel):
     force: bool = False
 
 
+class WorktreeBatchDeleteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    repo: str = Field(default="", max_length=4096)
+    paths: list[str] = Field(default_factory=list, max_length=200)
+    force: bool = False
+
+
 class WorktreeSyncRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -4507,45 +4515,89 @@ def register(app, connect):
             return result
         return _guard(run)
 
-    @router.post("/worktrees/delete/start", status_code=202)
-    def api_start_delete_worktree(body: WorktreeDeleteRequest):
+    def _start_worktree_delete(repo, path, force):
         import worktree_ops
 
-        def run():
-            base = _repo(body.repo)
-            target, worktree = _resolve_worktree_for_delete(base, body.path)
-            if not worktree and not (target.exists() or worktree_env._is_link(target)):
-                raise GitError("找不到这个工作树。")
-            key = _repo_key(base)
-            head = _head(base)
-            before = head["sha"]
-            head_branch = head["branch"]
-            snapshot = _ref_snapshot(base)
+        base = _repo(repo)
+        target, worktree = _resolve_worktree_for_delete(base, path)
+        if not worktree and not (target.exists() or worktree_env._is_link(target)):
+            raise GitError("找不到这个工作树。")
+        key = _repo_key(base)
+        head = _head(base)
+        before = head["sha"]
+        head_branch = head["branch"]
+        snapshot = _ref_snapshot(base)
 
-            def _record_completion(job):
-                snap = job.to_dict()
-                outcome = "success" if snap["status"] == "succeeded" else snap["status"]
-                after = _head(base)["sha"] if outcome == "success" else ""
-                msg = snap.get("error") or ""
-                with connect() as conn:
-                    _record(
-                        conn, key, "worktree-delete", outcome, head_branch, str(target),
-                        before, after, snapshot, msg,
-                    )
-
-            try:
-                return worktree_ops.start_worktree_delete_job(
-                    entry="git_tree",
-                    repo=str(base),
-                    worktree_path=str(target),
-                    branch=(worktree or {}).get("branch", ""),
-                    force=bool(body.force),
-                    on_complete=_record_completion,
+        def _record_completion(job):
+            snap = job.to_dict()
+            outcome = "success" if snap["status"] == "succeeded" else snap["status"]
+            after = _head(base)["sha"] if outcome == "success" else ""
+            msg = snap.get("error") or ""
+            with connect() as conn:
+                _record(
+                    conn, key, "worktree-delete", outcome, head_branch, str(target),
+                    before, after, snapshot, msg,
                 )
-            except worktree_ops.WorktreeBusyError as exc:
-                raise HTTPException(409, str(exc)) from exc
-            except worktree_ops.WorktreeOpError as exc:
-                raise GitError(str(exc), status_code=exc.status_code) from exc
+
+        try:
+            return worktree_ops.start_worktree_delete_job(
+                entry="git_tree",
+                repo=str(base),
+                worktree_path=str(target),
+                branch=(worktree or {}).get("branch", ""),
+                force=bool(force),
+                on_complete=_record_completion,
+            )
+        except worktree_ops.WorktreeBusyError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except worktree_ops.WorktreeOpError as exc:
+            raise GitError(str(exc), status_code=exc.status_code) from exc
+
+    @router.post("/worktrees/delete/start", status_code=202)
+    def api_start_delete_worktree(body: WorktreeDeleteRequest):
+        return _guard(lambda: _start_worktree_delete(body.repo, body.path, body.force))
+
+    @router.post("/worktrees/delete/batch", status_code=202)
+    def api_start_batch_delete_worktrees(body: WorktreeBatchDeleteRequest):
+        def run():
+            import worktree_ops
+
+            if not body.paths:
+                raise GitError("请选择要删除的工作树。")
+            paths = []
+            seen = set()
+            for raw in body.paths:
+                value = str(raw or "").strip()
+                if not value:
+                    continue
+                norm = os.path.normcase(str(Path(value).expanduser().resolve()))
+                if norm in seen:
+                    continue
+                seen.add(norm)
+                paths.append(value)
+            results = []
+            for path in paths:
+                try:
+                    job = _start_worktree_delete(body.repo, path, body.force)
+                    results.append({"path": path, "ok": True, "job": job})
+                except HTTPException as exc:
+                    results.append({
+                        "path": path,
+                        "ok": False,
+                        "error": exc.detail if isinstance(exc.detail, str) else "工作树删除失败",
+                    })
+                except GitError as exc:
+                    results.append({"path": path, "ok": False, "error": str(exc)})
+                except (worktree_ops.WorktreeBusyError, worktree_ops.WorktreeOpError) as exc:
+                    results.append({"path": path, "ok": False, "error": str(exc)})
+            started = sum(1 for item in results if item["ok"])
+            return {
+                "items": results,
+                "started": started,
+                "failed": len(results) - started,
+            }
+
+        return _guard(run)
 
         return _guard(run)
 

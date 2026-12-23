@@ -864,6 +864,14 @@
   border-radius:12px;background:#eef4fde8}
 .gt-worktree-more-menu .lg-button{box-shadow:none!important;background:#ffffffd9!important}
 .gt-worktree-tools{margin-top:10px;justify-content:flex-start}
+.gt-worktree-batchbar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px}
+.gt-worktree-selectall{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--navy)}
+.gt-worktree-select{display:inline-flex;align-items:center;gap:5px;font-size:11px;color:#5a708c;cursor:pointer}
+.gt-worktree-batchbar .gt-danger{color:#a13e32}
+.gt-worktree-batch-list{display:grid;gap:5px;max-height:180px;overflow:auto;padding:8px 10px;
+  border-radius:10px;background:#ffffffb8;border:1px solid #e3ecf8}
+.gt-worktree-batch-item{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:12px;color:var(--navy)}
+.gt-worktree-batch-item small{flex-basis:100%;color:#667a95;font-size:11px;overflow-wrap:anywhere}
 .gt-worktree-confirm,.gt-worktree-create{
   margin-top:14px;padding-top:14px;border-top:1px solid #dbe7f5;
 }

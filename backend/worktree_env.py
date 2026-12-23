@@ -50,6 +50,89 @@ def _is_link(path: Path) -> bool:
         return False
 
 
+_WINDOWS = os.name == "nt"
+
+
+def _collect_denied_paths(target: Path, limit: int = 32) -> list[Path]:
+    """Return paths the current user cannot enumerate (typically sandbox-owned)."""
+    denied: list[Path] = []
+    pending = [target]
+    while pending and len(denied) < limit:
+        current = pending.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            pending.append(Path(entry.path))
+                    except OSError:
+                        continue
+        except PermissionError:
+            denied.append(current)
+        except OSError:
+            continue
+    return denied
+
+
+def _windows_principal() -> str:
+    user = os.environ.get("USERNAME", "").strip()
+    domain = os.environ.get("USERDOMAIN", "").strip()
+    if not user:
+        return ""
+    return f"{domain}\\{user}" if domain else user
+
+
+def _grant_windows_access_with_sandbox(paths: list[Path], cwd: Path) -> bool:
+    if not _WINDOWS or not paths:
+        return False
+    principal = _windows_principal()
+    if not principal:
+        return False
+    try:
+        import codex_adapter
+        binary = codex_adapter.executable()
+    except Exception:
+        binary = None
+    if not binary:
+        return False
+    script = " & ".join(
+        f'icacls "{path}" /grant "{principal}:(OI)(CI)F" /T /C /Q'
+        for path in paths
+    )
+    try:
+        result = subprocess.run(
+            [binary, "sandbox", "cmd", "/c", script],
+            cwd=str(cwd),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=120,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
+
+
+def repair_windows_access(target, worktree=None) -> bool:
+    """Best-effort ACL repair for files locked to the Codex Windows sandbox account.
+
+    Codex sandbox directories (for example ``.pytest_cache``) are owned by the
+    sandbox account and can deny the desktop user access, making cleanup fail
+    with PermissionError on every retry. The sandbox account can grant the
+    current user access again through the Codex CLI sandbox runner.
+    """
+    if not _WINDOWS:
+        return False
+    target_path = Path(target)
+    cwd = Path(worktree) if worktree else target_path
+    if not cwd.is_dir():
+        cwd = cwd.parent
+    denied = _collect_denied_paths(target_path)
+    if not denied:
+        denied = [target_path]
+    return _grant_windows_access_with_sandbox(denied, cwd)
+
+
 def _create_link(source: Path, target: Path) -> None:
     if os.name == "nt":
         import _winapi
@@ -399,7 +482,13 @@ def remove_python_caches(worktree) -> list[str]:
         except ValueError:
             relative = str(path)
         try:
-            _remove_path_safely(path)
+            try:
+                _remove_path_safely(path)
+            except PermissionError:
+                if not repair_windows_access(path, tree):
+                    raise
+                if _is_link(path) or path.exists():
+                    _remove_path_safely(path)
         except OSError as error:
             failed = Path(getattr(error, "filename", "") or path)
             try:
