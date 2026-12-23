@@ -92,7 +92,7 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
     if _git(path, "rev-parse", "HEAD").strip() != head:
         raise RuntimeError("Agent 改变了 HEAD，无法验证未提交的合并结果。")
     if _paths(path, "diff", "--name-only", "--diff-filter=U", "-z"):
-        raise RuntimeError("仍有 Git 冲突未标记为已解决，请逐个检查并使用 git add -- 暂存。")
+        raise RuntimeError("仍有未解决的冲突，请检查冲突内容后重新处理，FlowPilot 将统一暂存。")
     if git_tree._operation_blocker(path) not in ("", "合并"):
         raise RuntimeError("工作树存在其他未结束的 Git 操作。")
     ancestor = git_tree._is_ancestor(path, base, head)
@@ -138,7 +138,7 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
     results = conflict_checks.execute(str(path), tree, jobs, event=event, on_process=on_process,
                                       cancelled=cancelled, automatic=automatic)
     for entry, item in jobs:
-        if automatic or entry["status"] != "failed":
+        if entry["status"] != "failed":
             continue
         name = entry["file"]
         kind = suites.get(name) or _test_kind(name)

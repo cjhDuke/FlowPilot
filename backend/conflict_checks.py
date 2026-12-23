@@ -3,7 +3,6 @@ from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from contextvars import copy_context
 import json
 from queue import SimpleQueue
-from threading import Event
 import time
 
 import check_runner
@@ -36,10 +35,6 @@ def execute(root, tree, jobs, *, event, on_process, cancelled, automatic):
     fingerprint = conflict_cache.fingerprint(root)
     updates = SimpleQueue()
     successes = []
-    stop = Event()
-
-    def interrupted():
-        return stop.is_set() or cancelled()
 
     def run(index, item):
         def publish(title="", **fields):
@@ -65,7 +60,7 @@ def execute(root, tree, jobs, *, event, on_process, cancelled, automatic):
                         completed_cases=count, output=output[-4000:])
 
             result = check_runner.run(root, tree, dict(item, timeout=timeout), description,
-                                      on_process=on_process, progress=progress, cancelled=interrupted)
+                                      on_process=on_process, progress=progress, cancelled=cancelled)
             attempts.append(_snapshot(result, timeout))
             if result["status"] == "passed":
                 attempts[-1].pop("output", None)
@@ -81,15 +76,15 @@ def execute(root, tree, jobs, *, event, on_process, cancelled, automatic):
             entry.update(fields)
             event(title, f"{entry['file']} · {entry['timeout']} 秒")
 
-    # Submit only free slots so a failure cannot start another wave of checks.
+    # Submit only free slots while preserving all selected checks in the plan.
     pending = {}
     results = {}
     cursor = 0
     with ThreadPoolExecutor(max_workers=2, thread_name_prefix="conflict-test") as pool:
-        while pending or (not stop.is_set() and cursor < len(jobs)):
+        while pending or cursor < len(jobs):
             if cancelled():
                 raise RuntimeError("用户已取消执行。")
-            while not stop.is_set() and cursor < len(jobs) and len(pending) < 2:
+            while cursor < len(jobs) and len(pending) < 2:
                 entry, item = jobs[cursor]
                 future = pool.submit(copy_context().run, run, cursor, item)
                 pending[future] = cursor
@@ -110,8 +105,6 @@ def execute(root, tree, jobs, *, event, on_process, cancelled, automatic):
                     entry.pop("output", None)
                     if not cached and key:
                         successes.append((key, result))
-                if automatic and entry["status"] != "passed":
-                    stop.set()
                 event("验证结果复用" if cached else "测试结束", entry["file"] + " · " + entry["reason"])
     for entry, _ in jobs[cursor:]:
         entry.update(status="skipped", reason="前序检查未通过，未启动。")

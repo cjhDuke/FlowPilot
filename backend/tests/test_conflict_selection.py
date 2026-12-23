@@ -170,6 +170,29 @@ def test_conflict_content_reference_avoids_suite(tmp_path):
     assert reasons == {"backend/test_integration.py": "内容引用"}
 
 
+def test_conflict_required_and_scoped_changes_are_selected_together(tmp_path):
+    root, result = _plan(
+        tmp_path,
+        {
+            "backend/test_core.py": "from core import value\n",
+            "backend/test_helper.py": "from helper import value\n",
+        },
+        {
+            "backend/core.py": "value = 2\n",
+            "backend/helper.py": "value = 2\n",
+        },
+        conflicts=["backend/core.py"],
+    )
+    _, _, _, required, selected, suites, reasons = result
+    assert suites == {}
+    assert required == {"backend/test_core.py"}
+    assert selected == {"backend/test_core.py", "backend/test_helper.py"}
+    assert reasons == {
+        "backend/test_core.py": "名称匹配、内容引用",
+        "backend/test_helper.py": "名称匹配、内容引用",
+    }
+
+
 def test_select_optional_false_ignores_unrelated_changed_files(tmp_path):
     root, result = _plan(
         tmp_path,

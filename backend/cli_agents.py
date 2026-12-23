@@ -1569,7 +1569,8 @@ def _parse_codex_object(obj: dict) -> tuple[bool, list[dict], str, list[str], di
 
 
 _CONFIG_WARNING = re.compile(
-    r"^(?:warning:\s*)?(?:config(?:uration)?[ _-]warnings?\b|"
+    r"^(?:(?:\[warn(?:ing)?\]|warn(?:ing)?:)\s*)?(?:config(?:uration)?[ _-]warnings?\b|"
+    r"(?:experimental|unstable) features enabled:|"
     r"under-development features enabled:|(?:the )?`[^\n`]+` is deprecated\b|"
     r"project config\.toml files are disabled\b|配置警告)",
     re.IGNORECASE,
@@ -1607,7 +1608,9 @@ def parse_codex_output(stdout: str, *, conflict_codex: bool = False) -> dict:
             typ = obj.get("type")
             if typ == "turn.completed":
                 completed = True
-            if typ != "turn.failed" and parsed_errors and _CONFIG_WARNING.match(parsed_errors[0]):
+            if typ == "error" and parsed_errors and (
+                    _CONFIG_WARNING.match(parsed_errors[0])
+                    or str(obj.get("severity", "")).lower() in ("warning", "warn")):
                 config_warning = True
                 parsed_events = [_codex_event("progress", "Codex 配置警告", parsed_errors[0])]
                 parsed_errors = []

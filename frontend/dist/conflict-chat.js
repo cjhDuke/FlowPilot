@@ -1,6 +1,14 @@
 import {createAgentReply} from './agent-reply.js'
 export const conflictRunning = status => status === 'queued' || status === 'running'
 
+export function conflictLive(session) {
+  if (!session || session.archived) return false
+  return ['queued', 'running', 'awaiting_acceptance', 'failed', 'paused', 'cancelling']
+    .includes(session.status)
+    || ['processing', 'waiting_acceptance', 'failed', 'paused']
+      .includes(session.batch?.status)
+}
+
 export function conflictReviewable(session) {
   const batch = session.batch
   return session.status === 'awaiting_acceptance'
@@ -36,17 +44,18 @@ export function createConflictFeedback(React, {Button}, request) {
       if (open) refresh()
     }, [open, refresh])
     const active = sessions.some(session => conflictRunning(session.status) || session.batch?.status === 'processing')
+    const live = sessions.some(conflictLive)
     useEffect(() => {
-      if (!active) return
+      if (!live || (!open && !active)) return
       let timer
-      let live = true
+      let connected = true
       const poll = async () => {
         await refresh()
-        if (live) timer = setTimeout(poll, 1500)
+        if (connected) timer = setTimeout(poll, active ? 1500 : 3000)
       }
-      timer = setTimeout(poll, 1500)
-      return () => { live = false; clearTimeout(timer) }
-    }, [active, refresh])
+      timer = setTimeout(poll, active ? 1500 : 3000)
+      return () => { connected = false; clearTimeout(timer) }
+    }, [open, active, live, refresh])
     return {sessions, refresh, problem}
   }
 

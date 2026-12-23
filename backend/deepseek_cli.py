@@ -72,14 +72,10 @@ def run_conflict(model, key, prompt, sid, turn, mode):
         check_session(db)
     changed = {item["path"] for item in sandbox.file_changes}
     allowed = set(report["conflicts"])
-    if any(test["status"] == "failed" for test in report["tests"]):
+    if report.get("feedback") or any(test["status"] == "failed" for test in report["tests"]):
         allowed.update(triage._paths(Path.cwd(), "diff", "--name-only", "-z", report["base"], report["head"]))
     if changed - allowed:
         raise ValueError("拒绝暂存范围外的改动：" + "、".join(sorted(changed - allowed)))
-    if changed:
-        with connect() as db:
-            check_session(db)
-        triage._git(Path.cwd(), "--literal-pathspecs", "add", "--", *sorted(changed))
     return outcome.text
 
 

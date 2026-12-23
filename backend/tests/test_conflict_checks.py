@@ -1,4 +1,5 @@
 import threading
+import time
 
 import pytest
 
@@ -55,18 +56,27 @@ def test_only_timeouts_retry(monkeypatch, outcomes):
         assert entry["status"] == outcomes[-1]
 
 
-def test_limits_concurrency_and_stops_queue(monkeypatch):
-    barrier = threading.Barrier(2)
+def test_limits_concurrency_without_skipping_automatic_checks(monkeypatch):
+    lock = threading.Lock()
     calls = []
+    active = 0
+    peak = 0
 
     def run(*args, **kw):
-        calls.append(1)
-        barrier.wait(timeout=5)
+        nonlocal active, peak
+        with lock:
+            calls.append(1)
+            active += 1
+            peak = max(peak, active)
+        time.sleep(0.05)
+        with lock:
+            active -= 1
         return dict(status="failed", reason="failed")
 
     entries, _ = _execute(monkeypatch, run, 5)
-    assert len(calls) == 2
-    assert [entry["status"] for entry in entries] == ["failed"] * 2 + ["skipped"] * 3
+    assert len(calls) == 5
+    assert peak == 2
+    assert [entry["status"] for entry in entries] == ["failed"] * 5
 
 
 def test_real_timeout_saves_partial_output(monkeypatch):
@@ -111,6 +121,64 @@ def test_passes_are_reused_only_with_stable_inputs(tmp_path, monkeypatch):
     versions = iter(["v2", "v3"])
     monkeypatch.setattr(checks.conflict_cache, "fingerprint", lambda root: next(versions))
     assert verify()["status"] == "blocked"
+
+
+def test_automatic_queue_caches_only_passed_results(monkeypatch):
+    cached = {}
+    calls = []
+    puts = []
+    monkeypatch.setattr(checks.conflict_cache, "fingerprint", lambda root: "stable")
+    monkeypatch.setattr(checks.conflict_cache, "key",
+                        lambda root, tree, item, description, fingerprint: item["argv"][1])
+    monkeypatch.setattr(checks.conflict_cache, "get", cached.get)
+
+    def put(key, result):
+        puts.append(key)
+        cached[key] = result
+        return True
+
+    monkeypatch.setattr(checks.conflict_cache, "put", put)
+    monkeypatch.setattr(check_runner, "describe", lambda item: {})
+
+    def run(root, tree, item, description, **kwargs):
+        name = item["argv"][1]
+        calls.append(name)
+        if name == "timeout":
+            return dict(status="blocked", reason="timeout", output="partial",
+                        timed_out=True, completed_cases=1, elapsed_seconds=1)
+        return dict(status="passed" if name == "pass" else "failed", reason=name,
+                    output="1 passed" if name == "pass" else "failed",
+                    timed_out=False, completed_cases=1, elapsed_seconds=1)
+
+    monkeypatch.setattr(check_runner, "run", run)
+
+    def execute():
+        jobs = [
+            ({"file": f"test_{name}.py", "timeout": 1},
+             {"kind": "test", "timeout": 1, "argv": ["python", name]})
+            for name in ("pass", "failed", "timeout")
+        ]
+        checks.execute(".", "tree", jobs, event=lambda *_: None, on_process=None,
+                       cancelled=lambda: False, automatic=True)
+        return {entry["file"]: entry for entry, _ in jobs}
+
+    first = execute()
+    assert calls.count("pass") == 1
+    assert calls.count("failed") == 1
+    assert calls.count("timeout") == 2
+    assert puts == ["pass"]
+    assert {name: test["status"] for name, test in first.items()} == {
+        "test_pass.py": "passed", "test_failed.py": "failed", "test_timeout.py": "blocked",
+    }
+
+    calls.clear()
+    second = execute()
+    assert calls.count("pass") == 0
+    assert calls.count("failed") == 1
+    assert calls.count("timeout") == 2
+    assert second["test_pass.py"]["cached"] is True
+    assert second["test_failed.py"]["cached"] is False
+    assert second["test_timeout.py"]["cached"] is False
 
 
 def test_auto_report_persists_manual_timeout_and_project_limit(tmp_path, monkeypatch):
