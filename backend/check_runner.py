@@ -11,7 +11,6 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -19,6 +18,7 @@ import threading
 from datetime import datetime, timezone
 
 import worktree_env
+from process_tree import managed_process
 
 _OUTPUT_LIMIT = 16_000
 _ENV_KEYS = ("PATH", "PATHEXT", "SystemRoot", "WINDIR", "COMSPEC", "HOME", "USERPROFILE",
@@ -173,7 +173,9 @@ def _test_counts(argv, output):
     if executable in {"pytest", "py.test"} or (executable.startswith("python") and argv[1:3] == ["-m", "pytest"]):
         matches = re.findall(r"(?m)(\d+) passed(?:,\s*[^\n]*)?(?:\s+in\s+[\d.]+s)?\s*$", output)
         return int(matches[-1]) if matches else None
-    if "--test" in argv and Path(argv[0]).name.lower().startswith("node"):
+    npm_test = (Path(argv[0]).name in ("npm", "npm-cli.js") and argv[1:] == ["test"]
+                or executable == "node" and len(argv) == 3 and Path(argv[1]).name == "npm-cli.js" and argv[2] == "test")
+    if npm_test or ("--test" in argv and Path(argv[0]).name.lower().startswith("node")):
         # Node 24 emits spec reporter ℹ lines or TAP # lines.
         passes = re.findall(r"(?m)^# pass (\d+)\s*$", output)
         if passes:
@@ -201,22 +203,6 @@ def _failure_ids(argv, output):
                               for value in found if value.strip() and not value.startswith("failing tests:")))
 
 
-def _kill_tree(proc):
-    if os.name == "nt":
-        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, shell=False)
-    else:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-    try:
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-
-
 def run(root: str, commit: str, item: dict, description: dict, *, on_process=None) -> dict:
     started, ended = _now(), ""
     cwd = ""
@@ -224,8 +210,8 @@ def run(root: str, commit: str, item: dict, description: dict, *, on_process=Non
     exit_code = None
     failures = []
     status, reason = "blocked", "检查未能安全启动。"
+    no_tests = False
     temp = None
-    proc = None
     try:
         if item.get("kind") == "manual":
             status, reason = "skipped", "人工检查不由运行器执行。"
@@ -237,6 +223,7 @@ def run(root: str, commit: str, item: dict, description: dict, *, on_process=Non
                 status, reason = "blocked", "程序或运行环境与描述时不一致。"
             elif not current["program"]:
                 status, reason = "blocked", "找不到检查程序。"
+                no_tests = item.get("kind") == "test"
             else:
                 temp = tempfile.mkdtemp(prefix="flowpilot-check-")
                 checkout = Path(temp) / "source"
@@ -255,33 +242,27 @@ def run(root: str, commit: str, item: dict, description: dict, *, on_process=Non
                 env = {k: os.environ[k] for k in _ENV_KEYS if os.environ.get(k)}
                 env["PYTHONDONTWRITEBYTECODE"] = "1"
                 env["PYTHONIOENCODING"] = "utf-8"
-                proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                        shell=False, start_new_session=(os.name != "nt"),
-                                        creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW) if os.name == "nt" else 0)
-                if on_process:
-                    on_process(proc)
-                try:
-                    import scheduler
-                    q_id = scheduler.current_queue_id.get()
-                    sched = scheduler.current_scheduler.get()
-                    if q_id and sched:
-                        def stop_fn():
-                            try:
-                                _kill_tree(proc)
-                            except Exception:
-                                pass
-                        sched.register_process(q_id, pid=proc.pid, proc=proc, stop_fn=stop_fn, reliable=True)
-                except Exception:
-                    pass
-                capture = _TailCapture(proc.stdout)
-                capture.start()
-                timed_out = False
-                try:
-                    proc.wait(timeout=item.get("timeout", 60))
-                except subprocess.TimeoutExpired:
-                    timed_out = True
-                    _kill_tree(proc)
+                flags = (subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW) if os.name == "nt" else 0
+                with managed_process(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                     creationflags=flags) as proc:
+                    if on_process:
+                        on_process(proc)
+                    try:
+                        import scheduler
+                        q_id = scheduler.current_queue_id.get()
+                        sched = scheduler.current_scheduler.get()
+                        if q_id and sched:
+                            sched.register_process(q_id, pid=proc.pid, proc=proc, stop_fn=proc.kill, reliable=True)
+                    except Exception:
+                        pass
+                    capture = _TailCapture(proc.stdout)
+                    capture.start()
+                    timed_out = False
+                    try:
+                        proc.wait(timeout=item.get("timeout", 60))
+                    except subprocess.TimeoutExpired:
+                        timed_out = True
                 raw = capture.finish()
                 output = _redact(raw.decode("utf-8", "replace"))
                 exit_code = proc.returncode
@@ -290,6 +271,7 @@ def run(root: str, commit: str, item: dict, description: dict, *, on_process=Non
                 elif exit_code != 0:
                     if item.get("kind") == "test" and "pytest" in " ".join(argv) and exit_code == 5:
                         status, reason = "blocked", "pytest 未收集到测试用例。"
+                        no_tests = True
                     elif item.get("kind") == "test" and re.search(
                             r"(?i)(no module named|modulenotfounderror|cannot find module|err_module_not_found|command not found)", output):
                         status, reason = "blocked", "测试依赖或运行程序缺失。"
@@ -302,6 +284,7 @@ def run(root: str, commit: str, item: dict, description: dict, *, on_process=Non
                         status, reason = "blocked", "无法识别测试通过用例数，拒绝判定通过。"
                     elif count <= 0:
                         status, reason = "blocked", "未发现实际通过的测试用例。"
+                        no_tests = True
                     else:
                         status, reason = "passed", f"测试通过 {count} 个用例。"
                 else:
@@ -313,8 +296,6 @@ def run(root: str, commit: str, item: dict, description: dict, *, on_process=Non
     except (ValueError, OSError) as exc:
         status, reason = "blocked", str(exc) or "无法安全准备检查副本。"
     finally:
-        if proc is not None and proc.poll() is None:
-            _kill_tree(proc)
         if temp:
             try:
                 worktree_env.unlink_shared_env(Path(temp) / "source")
@@ -326,4 +307,4 @@ def run(root: str, commit: str, item: dict, description: dict, *, on_process=Non
         ended = _now()
     return {"status": status, "reason": reason, "output": output,
             "exit_code": exit_code, "started": started, "ended": ended,
-            "cwd": cwd, "failures": failures}
+            "cwd": cwd, "failures": failures, "no_tests": no_tests}

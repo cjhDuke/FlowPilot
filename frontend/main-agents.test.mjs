@@ -82,3 +82,12 @@ test('提交 PR 后仍可继续 Commit 并重新打开完整 PR 预览', () => {
   assert.match(source, /重新读取最近对话与当前分支相对/)
   assert.match(source, /将更新现有 PR/)
 })
+
+test('主 Agent 标题栏可打开当前工作树，交付文件不再单列资源管理器按钮', () => {
+  const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  const header = source.slice(source.indexOf("className:'ma-session-head'"), source.indexOf('selected.can_cleanup'))
+  assert.match(header, /selected\.workspace_exists && h\(Button/)
+  assert.match(header, /openDeliverable\(\{path: selected\.worktree_path\}, 'reveal'\)/)
+  assert.doesNotMatch(source, /ma-deliverable-reveal|onReveal/)
+  assert.match(source, /openDeliverable\(deliverableMenu\.item, 'reveal'\)/)
+})

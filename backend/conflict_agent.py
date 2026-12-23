@@ -55,6 +55,9 @@ CREATE TABLE IF NOT EXISTS wb_conflict_session (
  model TEXT NOT NULL DEFAULT '', reasoning_effort TEXT NOT NULL DEFAULT '',
  status TEXT NOT NULL DEFAULT 'ready', last_error TEXT NOT NULL DEFAULT '',
  last_output TEXT NOT NULL DEFAULT '', worktree_deleted INTEGER NOT NULL DEFAULT 0,
+ archived INTEGER NOT NULL DEFAULT 0, archived_at TEXT NOT NULL DEFAULT '',
+ context_summary TEXT NOT NULL DEFAULT '', external_session_id TEXT NOT NULL DEFAULT '',
+ external_session_cli TEXT NOT NULL DEFAULT '',
  created TEXT NOT NULL, updated TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS wb_conflict_message (
@@ -111,6 +114,11 @@ def _init(conn):
         "repo_lock_repo": "TEXT NOT NULL DEFAULT ''",
         "repo_lock_oid": "TEXT NOT NULL DEFAULT ''",
         "repo_lock_held": "INTEGER NOT NULL DEFAULT 0",
+        "archived": "INTEGER NOT NULL DEFAULT 0",
+        "archived_at": "TEXT NOT NULL DEFAULT ''",
+        "context_summary": "TEXT NOT NULL DEFAULT ''",
+        "external_session_id": "TEXT NOT NULL DEFAULT ''",
+        "external_session_cli": "TEXT NOT NULL DEFAULT ''",
     }
     for name, ddl in additions.items():
         if name not in session_columns:
@@ -334,7 +342,54 @@ def _build_env_overrides(conn, cli_id, cfg):
     return env
 
 
-def _build_conflict_prompt(session, user_instruction, report):
+def _clip_text(text, limit):
+    value = str(text or "")
+    return value if len(value) <= limit else value[:limit].rstrip() + "\n…（已截断）"
+
+
+def _collect_workspace_snapshot(session, report, resume):
+    root = Path(session.get("worktree_path") or ".")
+    conflicts = []
+    for name in report.get("conflicts") or []:
+        count = 0
+        try:
+            content = (root / name).read_text(encoding="utf-8", errors="replace")
+            count = content.count("<<<<<<<")
+        except OSError:
+            pass
+        conflicts.append(f"{name}（{count} 处冲突）")
+    stat = ""
+    try:
+        result = git_tree._run(root, ["diff", "--cached", "--stat"], check=False)
+        stat = git_tree._text(result).strip()
+    except Exception:
+        pass
+    blocked = _clip_text(session.get("last_error") or "", 800)
+    return "\n".join([
+        "冲突文件：" + ("；".join(conflicts) or "无"),
+        "已暂存改动：" + (stat or "无"),
+        "上一轮阻断原因：" + (blocked or "无"),
+    ])
+
+
+def _recent_dialogue_snippet(conn, session_id, limit=4, max_chars=500):
+    if conn is None:
+        return ""
+    rows = conn.execute("SELECT role,content FROM wb_conflict_message WHERE session_id=? AND role IN ('user','assistant') ORDER BY created DESC,id DESC LIMIT ?", (session_id, limit)).fetchall()
+    return "\n".join(f"{r['role']}: {_clip_text(r['content'], max_chars)}" for r in reversed(rows))
+
+
+def _update_context_summary(conn, session_id, instruction, assistant_text, report, error_text=""):
+    old = conn.execute("SELECT context_summary FROM wb_conflict_session WHERE id=?", (session_id,)).fetchone()
+    parts = [str((old[0] if old else "") or ""), "本轮指令：" + str(instruction or ""),
+             "冲突文件：" + ", ".join(report.get("conflicts") or []),
+             "测试状态：" + ", ".join(f"{x.get('file')}: {x.get('status')}" for x in report.get("tests") or []),
+             "错误/阻断：" + str(error_text or "无"), "Agent 结论：" + str(assistant_text or "")]
+    summary = _clip_text("\n".join(x for x in parts if x), 1800)
+    conn.execute("UPDATE wb_conflict_session SET context_summary=?,updated=? WHERE id=?", (summary, _now(), session_id))
+
+
+def _build_conflict_prompt(session, user_instruction, report, *, conn=None, resume=None):
     conflict_files = "\n".join(report["conflicts"]) or "无"
     failed = "\n".join(
         f"{test['file']} · {failure['case']} · {failure['detail']}"
@@ -345,18 +400,25 @@ def _build_conflict_prompt(session, user_instruction, report):
 需求标题：{session.get('requirement_title','')}
 PR 编号：{session.get('pr_number') or ''}
 PR 标题：{session.get('pr_title','')}
-PR 完整功能描述：\n{session.get('pr_body','')}
+PR 完整功能描述：\n{_clip_text(session.get('pr_body',''), 1500)}
 当前本地冲突工作分支：{session.get('branch','')}
 远端 PR 源仓库与分支：{session.get('pr_head_repo') or '当前 origin'} · {session.get('pr_head_ref') or session.get('branch','')}
 目标远程主分支：{session.get('base_branch') or 'main'}
+工作区快照：\n{_collect_workspace_snapshot(session, report, resume)}
+滚动工作记忆：\n{session.get('context_summary') or '无'}
+最近对话：\n{_recent_dialogue_snippet(conn, session.get('id','')) or '无'}
 用户补充指令：\n{user_instruction or '无'}
 
 步骤：
 1. FlowPilot 已准备目标分支 {report['base']} 的合并，请解决这些冲突并保留两边有效功能：\n{conflict_files}
 2. 如果有上次阻断的用例，请修复本次新增或与冲突相关的问题。不要修改既有无关失败。\n{failed}
 3. {"使用文件工具编辑冲突文件，FlowPilot 将自动暂存本轮修改的文件，不要执行命令。" if session.get("cli_id") == "flowpilot-deepseek" else "用 git add -- <已解决的冲突文件> 逐一暂存解决结果。重试时只明确暂存修复本次阻断用例所需的文件。禁止使用 git add -A、git add . 或暂存无关文件。确认 git diff --name-only --diff-filter=U 没有输出。"}
-4. 保留未提交的解决结果，禁止执行 git commit、push、reset 或另起合并。FlowPilot 会对暂存区运行项目相关测试、对照基线，并在验证通过后按配置交付。
+4. 仅负责解决冲突并暂存，禁止自行运行任何测试（包括 npm test、全量 pytest）或浏览器探针。禁止执行 git commit、push、reset 或另起合并。由 FlowPilot 统一对暂存区运行项目相关测试、对照基线，并按配置交付。
 5. 汇总冲突文件、解决思路和已修复的问题。"""
+
+
+def _build_conflict_followup_prompt(session, user_instruction, report, *, resume=None):
+    return f"本轮补充指令：\n{user_instruction or '继续处理'}\n\n最新工作区快照：\n{_collect_workspace_snapshot(session, report, resume)}\n\n继续解决冲突并修复相关阻断测试。仅暂存相关文件，禁止 git add -A、git add .、commit、push 或 reset。"
 
 
 class ConfigBody(BaseModel):
@@ -583,7 +645,7 @@ def _fetch_pull_head(root, workspace, pull):
     return remote, ref, tip, expected_sha or tip
 
 
-def _create_remote_session(conn, repo, pull, cfg):
+def _create_remote_session(conn, repo, pull, cfg, *, lazy=False):
     workspace = github_pr._workspace(repo, require_upstream=True)
     root = Path(workspace["path"]).resolve()
     number = int(pull["number"])
@@ -598,27 +660,34 @@ def _create_remote_session(conn, repo, pull, cfg):
         if existing.get("status") == "awaiting_acceptance":
             raise HTTPException(409, f"PR #{number} 正在等待人工验收，请先处理验收。")
         if not existing.get("worktree_path") or not Path(existing["worktree_path"]).is_dir():
-            raise HTTPException(409, f"PR #{number} 的历史冲突工作树已不存在，请先清理旧会话。")
-        _check_workspace(existing)
+            conn.execute("UPDATE wb_conflict_session SET worktree_path='',worktree_deleted=0,external_session_id='',external_session_cli='' WHERE id=?", (existing["id"],))
+        else:
+            _check_workspace(existing)
         return existing["id"]
 
     head = pull.get("head") or {}
     base = pull.get("base") or {}
-    remote, _ref, tip, _expected = _fetch_pull_head(root, workspace, pull)
+    remote = workspace.get("upstream_remote") or workspace.get("origin_remote") or "upstream"
+    tip = str((pull.get("head") or {}).get("sha") or "")
     base_branch = (
         git_tree._normalize_ref(base.get("ref") or workspace["base"].get("default_branch") or "main")
     )
-    branch = _unique_conflict_branch(root, number)
-    path = _unique_worktree_path(root, pull)
-    created = git_tree.create_worktree(
+    branch = ""
+    path = ""
+    if not lazy:
+        remote, _ref, tip, _expected = _fetch_pull_head(root, workspace, pull)
+        branch = _unique_conflict_branch(root, number)
+        worktree_path = _unique_worktree_path(root, pull)
+        created = git_tree.create_worktree(
         repo=str(root),
-        path=str(path),
+        path=str(worktree_path),
         branch=branch,
         mode="branch",
         start=tip,
         base=base_branch,
         conn=conn,
-    )
+        )
+        path = created["path"]
     origin_name = str(workspace["origin"].get("full_name") or "").casefold()
     head_repo = str(head.get("repo") or "")
     writable_head = bool(origin_name and head_repo.casefold() == origin_name)
@@ -634,7 +703,7 @@ def _create_remote_session(conn, repo, pull, cfg):
                cli_id,provider_mode,provider_id,model,reasoning_effort,status,created,updated
            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
-            sid, key, "github_pr", title, str(root), created["path"], branch,
+            sid, key, "github_pr", title, str(root), path, branch,
             base_branch, number, str(head.get("ref") or ""), head_repo, tip,
             str(base.get("repo") or workspace["base"].get("full_name") or ""),
             remote, int(writable_head), str(pull.get("html_url") or ""), title, body,
@@ -654,6 +723,42 @@ def _create_remote_session(conn, repo, pull, cfg):
         {"event": "pr_context_injected"},
     )
     return sid
+
+
+def _ensure_remote_worktree(conn, session):
+    if session.get("source_kind") != "github_pr":
+        return session
+    if session.get("worktree_path") and Path(session["worktree_path"]).is_dir():
+        return session
+    workspace = github_pr._workspace(session["repo_root"], require_upstream=True)
+    try:
+        pull = github_pr.get_pull(
+            conn, int(session["pr_number"]), repo=session["repo_root"],
+        )["pull"]
+    except Exception:
+        pull = {
+            "number": int(session["pr_number"]),
+            "head": {
+                "ref": session.get("pr_head_ref") or f"pr-{session['pr_number']}",
+                "sha": session.get("pr_head_sha") or "",
+                "repo": session.get("pr_head_repo") or "",
+            },
+            "base": {"ref": session.get("base_branch") or "main"},
+        }
+    root = Path(workspace["path"]).resolve()
+    git_tree._run(root, ["worktree", "prune"], check=False)
+    remote, _ref, tip, _expected = _fetch_pull_head(root, workspace, pull)
+    branch = _unique_conflict_branch(root, session["pr_number"])
+    path = _unique_worktree_path(root, pull)
+    created = git_tree.create_worktree(repo=str(root), path=str(path), branch=branch, mode="branch", start=tip, base=session.get("base_branch") or "main", conn=conn)
+    try:
+        import worktree_env
+        worktree_env.link_worktrees(root)
+    except Exception:
+        pass
+    conn.execute("UPDATE wb_conflict_session SET worktree_path=?,branch=?,pr_head_sha=?,worktree_deleted=0,external_session_id='',external_session_cli='',updated=? WHERE id=?", (created["path"], branch, tip, _now(), session["id"]))
+    _add_event(conn, session["id"], "progress", "已按需准备冲突工作树")
+    return _session(conn, session["id"])
 
 
 def _remote_head_matches(conn, session, local_tip=""):
@@ -824,6 +929,14 @@ def _cleanup_session_worktree(conn, session):
         "UPDATE wb_conflict_session SET worktree_deleted=1,updated=? WHERE id=?",
         (_now(), session["id"]),
     )
+    if session.get("source_kind") == "github_pr":
+        branch = str(session.get("branch") or "")
+        if branch.startswith("conflict/pr-"):
+            git_tree._run(root, ["branch", "-D", branch], check=False)
+        conn.execute(
+            "UPDATE wb_conflict_session SET external_session_id='',external_session_cli='' WHERE id=?",
+            (session["id"],),
+        )
     return {"deleted": True, "path": str(target)}
 
 
@@ -875,8 +988,9 @@ def _merge_pr(conn, s, method="merge", *, expected_sha=""):
     repo = s["repo_root"]
     report = triage.load(conn, s["id"], repo)
     if report:
-        if s["status"] != "awaiting_acceptance" or report["status"] != "passed" or not s["pr_head_sha"]:
-            raise HTTPException(409, "冲突测试通过并推送后才能验收合并。")
+        if (s["status"] != "awaiting_acceptance" or not s["pr_head_sha"]
+                or report["status"] not in ("passed", "skipped", "manual")):
+            raise HTTPException(409, "请先完成冲突处理和提交前检查，再验收合并。")
         expected_sha = s["pr_head_sha"]
     pr_number = int(s.get("delivery_pr_number") or s.get("pr_number") or 0)
     remote_session = s.get("source_kind") == "github_pr"
@@ -1087,16 +1201,19 @@ def register(router: APIRouter, connect, database, wb_scheduler):
                 raise HTTPException(404, "冲突会话不存在")
             if s["status"] in ("queued", "running"):
                 raise HTTPException(409, "会话正在运行")
-            if not s["worktree_path"] or not Path(s["worktree_path"]).is_dir():
-                raise HTTPException(409, "PR 工作树不存在")
-            if s["pr_state"] == "merged":
-                raise HTTPException(409, "该 PR 已合并。")
             if s.get("batch_id"):
                 batch = _dict(conn.execute(
                     "SELECT * FROM wb_conflict_batch WHERE id=?", (s["batch_id"],),
                 ).fetchone())
                 if batch and batch.get("current_session_id") != session_id:
                     raise HTTPException(409, "同批次必须等当前 PR 人工验收并合并后，才能处理下一条。")
+            if s["source_kind"] == "github_pr" and (not s["worktree_path"] or not Path(s["worktree_path"]).is_dir()):
+                s = _ensure_remote_worktree(conn, s)
+                wt = s["worktree_path"]
+            if not s["worktree_path"] or not Path(s["worktree_path"]).is_dir():
+                raise HTTPException(409, "PR 工作树不存在")
+            if s["pr_state"] == "merged":
+                raise HTTPException(409, "该 PR 已合并。")
             if s.get("source_kind") == "github_pr" and not cfg.get("auto_commit_push"):
                 raise HTTPException(409, "远端 PR 批量处理需要开启“测试通过后 commit 并 push”。")
             if s.get("batch_id") and not cfg.get("auto_test"):
@@ -1119,7 +1236,6 @@ def register(router: APIRouter, connect, database, wb_scheduler):
             effective_cfg = {
                 **cfg, "provider_mode": provider_mode, "provider_id": provider_id,
             }
-            env = _build_env_overrides(conn, cli, effective_cfg)
             queued = conn.execute(
                 """UPDATE wb_conflict_session
                    SET status='queued',cli_id=?,provider_mode=?,provider_id=?,model=?,
@@ -1192,6 +1308,28 @@ def register(router: APIRouter, connect, database, wb_scheduler):
                     _check_workspace(s, resume)
                     _add_event(db, session_id, "progress", "准备合并", s.get("base_branch") or "main")
                     report = resume or triage.prepare(s)
+                    if (not resume and not report["conflicts"] and s.get("pr_number")
+                            and (not s["pr_head_sha"] or s["pr_head_sha"] == report["head"])
+                            and git_tree._is_ancestor(Path(wt), report["base"], report["head"])):
+                        # A clean workspace at this exact tip also rules out a pending merge.
+                        tip = (_check_workspace(s) if s["source_kind"] == "github_pr"
+                               else _requirement_pushed_tip(db, s))
+                        if tip != report["head"]:
+                            raise RuntimeError("PR 工作树已变化，请重新同步。")
+                        if is_cancelled():
+                            return
+                        text = "无需解决冲突"
+                        report.update(status="skipped", planned=0, summary=text)
+                        db.execute(
+                            "UPDATE wb_conflict_session SET status='awaiting_acceptance',"
+                            "pr_head_sha=?,last_error='',last_output=?,updated=? WHERE id=?",
+                            (tip, text, _now(), session_id),
+                        )
+                        _mark_batch(db, session_id, "waiting_acceptance")
+                        triage.save(db, session_id, report)
+                        _add_event(db, session_id, "progress", text, "PR 已包含目标基线，跳过 Agent 和提交前测试。")
+                        _message(db, session_id, "system", text + "，请人工验收。", {"event": "awaiting_acceptance"})
+                        return
                     previous_tests = report["tests"]
                     report["status"] = "resolving"
                     triage.save(db, session_id, report)
@@ -1199,8 +1337,14 @@ def register(router: APIRouter, connect, database, wb_scheduler):
                         return
                     _add_event(db, session_id, "progress", "已识别冲突文件",
                                "\n".join(report["conflicts"]) or "无冲突文件")
+                    session_key = f"{cli}|{model}|{effort}|{wt}"
+                    can_resume = bool(cli in ("codex", "claude") and s.get("external_session_id")
+                                      and s.get("external_session_cli") == session_key)
+                    prompt = (_build_conflict_followup_prompt(s, body.instruction, report, resume=resume)
+                              if can_resume else _build_conflict_prompt(
+                                  s, body.instruction, report, conn=db, resume=resume))
+                    env = _build_env_overrides(db, cli, effective_cfg)
                     events = []
-                    prompt = _build_conflict_prompt(s, body.instruction, report)
                     outcome = run_cli_harness(
                         agent_id=cli, task_id=session_id, turn_message_id=str(uuid4()),
                         actor="conflict_agent", executor_id=cli, prompt=prompt,
@@ -1208,7 +1352,36 @@ def register(router: APIRouter, connect, database, wb_scheduler):
                         reasoning_effort=effort, conn=db, env_overrides=env,
                         on_event=events.append, include_codex_stderr=True, on_process=on_process,
                         extra_args=extra_args, timeout=900,
+                        resume_session_id=s.get("external_session_id", "") if can_resume else "",
                     )
+                    error_lower = str(outcome.error or "").casefold()
+                    if (can_resume and not outcome.ok and not is_cancelled()
+                            and any(word in error_lower for word in ("session", "thread", "resume", "not found", "expired", "invalid"))):
+                        db.execute("UPDATE wb_conflict_session SET external_session_id='',external_session_cli='' WHERE id=?", (session_id,))
+                        _add_event(db, session_id, "progress", "外部会话已失效，回退完整上下文重试")
+                        prompt = _build_conflict_prompt(s, body.instruction, report, conn=db, resume=resume)
+                        outcome = run_cli_harness(
+                            agent_id=cli, task_id=session_id, turn_message_id=str(uuid4()),
+                            actor="conflict_agent", executor_id=cli, prompt=prompt,
+                            worktree_path=wt, mode="code", model=model,
+                            reasoning_effort=effort, conn=db, env_overrides=env,
+                            on_event=events.append, include_codex_stderr=True, on_process=on_process, extra_args=extra_args,
+                            timeout=900,
+                        )
+                    metadata = getattr(outcome, "metadata", {}) or {}
+                    new_external_id = str(metadata.get("external_session_id") or "")
+                    if cli == "claude" and not new_external_id:
+                        for line in (outcome.text or "").splitlines():
+                            try:
+                                obj = json.loads(line)
+                            except (TypeError, ValueError):
+                                continue
+                            new_external_id = str(obj.get("session_id") or obj.get("sessionId") or "")
+                            if new_external_id:
+                                break
+                    if new_external_id:
+                        db.execute("UPDATE wb_conflict_session SET external_session_id=?,external_session_cli=? WHERE id=?", (new_external_id, session_key, session_id))
+                    db.commit()
                     text = _cli_output(cli, outcome, events)
                     _insert_events(db, session_id, events)
                     _message(
@@ -1229,6 +1402,8 @@ def register(router: APIRouter, connect, database, wb_scheduler):
                         _mark_batch(db, session_id, "failed", "用户已取消当前 PR")
                         db.commit()
                         return
+                    _update_context_summary(db, session_id, body.instruction, text, report, outcome.error or "")
+                    db.commit()
                     if not outcome.ok:
                         db.execute(
                             "UPDATE wb_conflict_session SET status='failed',last_error=?,"
@@ -1432,11 +1607,11 @@ def register(router: APIRouter, connect, database, wb_scheduler):
             return result
 
     @sub.get("/sessions")
-    def list_sessions():
+    def list_sessions(include_archived: bool = False):
         with connect() as conn:
             _init(conn)
             _reconcile_stale_sessions(conn)
-            rows = conn.execute("SELECT id FROM wb_conflict_session ORDER BY updated DESC").fetchall()
+            rows = conn.execute("SELECT id FROM wb_conflict_session" + ("" if include_archived else " WHERE archived=0") + " ORDER BY updated DESC").fetchall()
             return {"sessions": [_session(conn, r[0]) for r in rows]}
 
     @sub.post("/batches", status_code=202)
@@ -1495,13 +1670,22 @@ def register(router: APIRouter, connect, database, wb_scheduler):
                     if existing.get("batch_id") and existing.get("batch") and (
                             existing.get("batch") or {}).get("status") in ("processing", "waiting_acceptance"):
                         raise HTTPException(409, f"PR #{number} 已在另一个活动批次中。")
-                    if not existing.get("worktree_path") or not Path(existing["worktree_path"]).is_dir():
-                        raise HTTPException(409, f"PR #{number} 的历史冲突工作树已不存在，请先清理旧会话。")
-                    local_tip = _check_workspace(existing)
-                    remote, _ref, tip, _expected = _fetch_pull_head(
-                        Path(workspace["path"]), workspace, pull,
-                    )
-                    if local_tip == (existing.get("pr_head_sha") or ""):
+                    missing_tree = not existing.get("worktree_path") or not Path(existing["worktree_path"]).is_dir()
+                    if missing_tree:
+                        conn.execute(
+                            """UPDATE wb_conflict_session SET worktree_path='',branch='',worktree_deleted=0,
+                               external_session_id='',external_session_cli='' WHERE id=?""",
+                            (existing["id"],),
+                        )
+                        local_tip = ""
+                        tip = str((pull.get("head") or {}).get("sha") or "")
+                        remote = workspace.get("upstream_remote") or workspace.get("origin_remote") or "upstream"
+                    else:
+                        local_tip = _check_workspace(existing)
+                        remote, _ref, tip, _expected = _fetch_pull_head(
+                            Path(workspace["path"]), workspace, pull,
+                        )
+                    if not missing_tree and local_tip == (existing.get("pr_head_sha") or ""):
                         git_tree._run(
                             Path(existing["worktree_path"]),
                             ["reset", "--hard", tip],
@@ -1532,7 +1716,7 @@ def register(router: APIRouter, connect, database, wb_scheduler):
                     )
                     session_id = existing["id"]
                 else:
-                    session_id = _create_remote_session(conn, body.repo or None, pull, cfg)
+                    session_id = _create_remote_session(conn, body.repo or None, pull, cfg, lazy=(order > 1))
                     conn.execute(
                         "UPDATE wb_conflict_session SET batch_id=?,batch_order=?,updated=? WHERE id=?",
                         (batch_id, order, now, session_id),
@@ -1635,14 +1819,17 @@ def register(router: APIRouter, connect, database, wb_scheduler):
             session = _dict(conn.execute(
                 "SELECT * FROM wb_conflict_session WHERE requirement_id=?", (req_id,),
             ).fetchone())
-            _message(
-                conn, session["id"], "system",
-                json.dumps({
+            pr_context = json.dumps({
                     "title": session["pr_title"], "body": session["pr_body"],
                     "base": session["base_branch"], "head": session["branch"],
-                }, ensure_ascii=False),
-                {"event": "pr_context_injected"},
-            )
+                }, ensure_ascii=False)
+            recent_context = conn.execute(
+                "SELECT content FROM wb_conflict_message WHERE session_id=? AND role='system' "
+                "AND metadata LIKE '%pr_context_injected%' ORDER BY created DESC,id DESC LIMIT 1",
+                (session["id"],),
+            ).fetchone()
+            if not recent_context or recent_context[0] != pr_context:
+                _message(conn, session["id"], "system", pr_context, {"event": "pr_context_injected"})
             conn.commit()
             return {
                 "session": _session(conn, session["id"]),
@@ -1650,6 +1837,87 @@ def register(router: APIRouter, connect, database, wb_scheduler):
                 "events": _events(conn, session["id"]),
                 "triage": triage.load(conn, session["id"], session["repo_root"]),
             }
+
+    @sub.post("/sessions/{session_id}/archive")
+    def archive_session(session_id: str):
+        with connect() as conn:
+            _init(conn)
+            s = _session(conn, session_id)
+            if not s:
+                raise HTTPException(404, "冲突会话不存在")
+            with _ACTIVE_LOCK:
+                active = session_id in _ACTIVE_RUNS or session_id in _ACCEPTING
+            if active or s["status"] in ("queued", "running", "cancelling"):
+                raise HTTPException(409, "会话正在执行，请停止后再归档。")
+            conn.execute("UPDATE wb_conflict_session SET archived=1,archived_at=?,updated=? WHERE id=?", (_now(), _now(), session_id))
+            conn.commit()
+            return {"session": _session(conn, session_id)}
+
+    @sub.post("/sessions/{session_id}/restore")
+    def restore_session(session_id: str):
+        with connect() as conn:
+            _init(conn)
+            if not _session(conn, session_id):
+                raise HTTPException(404, "冲突会话不存在")
+            conn.execute("UPDATE wb_conflict_session SET archived=0,archived_at='',updated=? WHERE id=?", (_now(), session_id))
+            conn.commit()
+            return {"session": _session(conn, session_id)}
+
+    @sub.delete("/sessions/{session_id}")
+    def delete_session(session_id: str, cleanup_worktree: bool = True, force_release_lock: bool = False):
+        with connect() as conn:
+            _init(conn)
+            s = _session(conn, session_id)
+            if not s:
+                raise HTTPException(404, "冲突会话不存在")
+            with _ACTIVE_LOCK:
+                active = session_id in _ACTIVE_RUNS or session_id in _ACCEPTING
+            if active or s["status"] in ("queued", "running", "cancelling"):
+                raise HTTPException(409, "请先停止会话后再删除。")
+            lock_released = False
+            if s.get("repo_lock_held") and s.get("pr_state") != "merged" and s.get("repo_lock_oid"):
+                if not force_release_lock:
+                    raise HTTPException(409, "该会话仍持有远端仓库锁，请先完成合并，或勾选强制释放锁后再删除。")
+                try:
+                    conflict_repo_lock.release_after_merge(_lock_workspace(s), s["repo_lock_oid"])
+                    lock_released = True
+                except Exception as exc:
+                    raise HTTPException(502, f"释放远端仓库锁失败：{exc}") from exc
+            cleanup_result = {"deleted": False, "reason": "cleanup_disabled"}
+            if s.get("source_kind") == "requirement":
+                cleanup_result = {"deleted": False, "reason": "requirement_worktree_preserved"}
+            elif cleanup_worktree and s.get("source_kind") == "github_pr":
+                target = Path(s.get("worktree_path") or ".").resolve()
+                root = Path(s["repo_root"]).resolve()
+                if target != root and s.get("worktree_path"):
+                    if target.exists():
+                        cleanup_result = _cleanup_session_worktree(conn, s)
+                        if not cleanup_result.get("deleted") and "flowpilot-conflict" in str(target):
+                            git_tree._run(root, ["worktree", "remove", "--force", str(target)], check=False)
+                            git_tree._run(root, ["worktree", "prune"], check=False)
+                            cleanup_result = {"deleted": True, "path": str(target)}
+                    else:
+                        git_tree._run(root, ["worktree", "prune"], check=False)
+                        cleanup_result = {"deleted": True, "path": str(target)}
+                    if str(s.get("branch") or "").startswith("conflict/pr-"):
+                        git_tree._run(root, ["branch", "-D", s["branch"]], check=False)
+            batch_id = s.get("batch_id") or ""
+            if conn.in_transaction:
+                conn.commit()
+            conn.execute("BEGIN IMMEDIATE")
+            if batch_id:
+                remaining = conn.execute("SELECT id,status FROM wb_conflict_session WHERE batch_id=? AND id!=? ORDER BY batch_order", (batch_id, session_id)).fetchall()
+                batch = conn.execute("SELECT current_session_id FROM wb_conflict_batch WHERE id=?", (batch_id,)).fetchone()
+                if batch and batch[0] == session_id:
+                    next_id = next((r[0] for r in remaining if r[1] not in ("done", "merged")), "")
+                    conn.execute("UPDATE wb_conflict_batch SET current_session_id=?,status=CASE WHEN ?='' THEN 'cancelled' ELSE status END,updated=? WHERE id=?", (next_id, next_id, _now(), batch_id))
+                if not remaining:
+                    conn.execute("DELETE FROM wb_conflict_batch WHERE id=?", (batch_id,))
+            for table in ("wb_conflict_message", "wb_conflict_event", "wb_conflict_triage"):
+                conn.execute(f"DELETE FROM {table} WHERE session_id=?", (session_id,))
+            conn.execute("DELETE FROM wb_conflict_session WHERE id=?", (session_id,))
+            conn.commit()
+            return {"deleted": True, "session_id": session_id, "worktree_cleanup": cleanup_result, "lock_released": lock_released}
 
     @sub.get("/sessions/{session_id}")
     def get_session(session_id: str):

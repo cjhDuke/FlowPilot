@@ -2711,23 +2711,6 @@
   color: #c2410c;
   font-weight: 600;
 }
-.ma-deliverable-reveal {
-  background: transparent;
-  border: 1px solid rgba(132, 163, 204, .3);
-  border-radius: 6px;
-  padding: 5px 8px;
-  font-size: 11px;
-  color: #3b5980;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: all .15s ease;
-  flex: none;
-}
-.ma-deliverable-reveal:hover {
-  background: rgba(37, 99, 235, .08);
-  border-color: #2563eb;
-  color: #2563eb;
-}
 .ma-context-menu {
   position: fixed;
   z-index: 2000;
@@ -2760,3 +2743,5 @@
   background: #f0f6ff;
   color: #2563eb;
 }
+
+.ca-sessions .ca-archive-toggle{display:block;text-align:left;border:0;background:transparent;color:#37688d;font-weight:650;padding:9px 4px}.ca-session-badge{display:inline-flex;margin:0 0 8px;padding:3px 9px;border-radius:99px;background:#e6f2ff;color:#28628e;font-size:11px}.ca-memory{margin:8px 0;padding:10px 12px;border:1px solid rgba(117,145,184,.22);border-radius:10px;background:#f7faff;color:#465f80}.ca-memory summary{cursor:pointer;font-weight:650}.ca-memory p{white-space:pre-wrap;overflow-wrap:anywhere}

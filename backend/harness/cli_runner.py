@@ -166,6 +166,7 @@ def run_cli_harness(
     on_process: Callable[[Any], None] | None = None,
     extra_args: list[str] | None = None,
     env_overrides: dict[str, str] | None = None,
+    resume_session_id: str = "",
     include_codex_stderr: bool = False,
 ) -> HarnessResult:
     events: list[dict[str, Any]] = []
@@ -247,6 +248,7 @@ def run_cli_harness(
             on_process=on_process,
             extra_args=extra_args,
             env_overrides=env_overrides,
+            resume_session_id=resume_session_id,
             include_codex_stderr=include_codex_stderr,
         )
     except Exception as e:
@@ -342,6 +344,17 @@ def run_cli_harness(
     }
     if raw_stderr and (not structured or not ok):
         metadata["stderr_tail"] = _tail(raw_stderr, max_lines=20, max_chars=1200)
+    external_session_id = str(res.get("external_session_id") or "")
+    if not external_session_id and executor_id == "claude":
+        for line in str(raw_stdout or "").splitlines():
+            try:
+                item = __import__("json").loads(line)
+                if item.get("session_id"):
+                    external_session_id = str(item["session_id"])
+            except Exception:
+                pass
+    if external_session_id:
+        metadata["external_session_id"] = external_session_id
 
     return HarnessResult(
         ok=ok,
