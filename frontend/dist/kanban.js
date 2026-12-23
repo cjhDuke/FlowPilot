@@ -4,17 +4,8 @@ import {
   agentConnection, claimBranchName, decompositionAgentOptions, decompositionPayload, moveCard,
   githubAutoSyncWarning, kanbanCacheKey, kanbanPrDetails, parseTags, sortCards, visibleCards,
 } from './kanban-model.js'
-import {createGitHubPR} from './github-pr.js'
 
 const STATUS_ITEMS = COLUMNS.map(item => ({value: item.id, label: item.label}))
-const SOURCE_ITEMS = [
-  {value: 'local', label: '本机（SQLite）'},
-  {value: 'github', label: 'GitHub Issues（在线同步）'},
-]
-const GITHUB_REMOTE_ITEMS = [
-  {value: 'upstream', label: 'upstream · 原始仓库'},
-  {value: 'origin', label: 'origin · 当前远端'},
-]
 
 function comparePlanKeys(left, right) {
   const leftMatch = /^(\d+)([A-Z]+)$/.exec(String(left || ''))
@@ -26,26 +17,11 @@ function comparePlanKeys(left, right) {
   return String(left || '').localeCompare(String(right || ''), 'en', {numeric: true})
 }
 const CLAIM_WORKTREE_KEY = 'flowpilot.kanban.claimWorktree'
-const KANBAN_REPO_KEY = 'flowpilot.kanban.lastRepo'
 const KANBAN_CACHE_LIMIT = 16
 const KANBAN_CACHE_FRESH_MS = 5000
 const AUTO_SYNC_STATUS_REFRESH_MS = 5000
 const KANBAN_CARDS_CACHE = new Map()
 
-function readKanbanRepo() {
-  try {
-    return localStorage.getItem(KANBAN_REPO_KEY) || ''
-  } catch {
-    return ''
-  }
-}
-
-function rememberKanbanRepo(repo) {
-  try {
-    if (repo) localStorage.setItem(KANBAN_REPO_KEY, repo)
-    else localStorage.removeItem(KANBAN_REPO_KEY)
-  } catch { /* The server setting remains the source of truth. */ }
-}
 
 function readKanbanCache(repo) {
   if (!repo) return null
@@ -53,6 +29,7 @@ function readKanbanCache(repo) {
 }
 
 function rememberKanbanCards(repo, cards) {
+  if (KANBAN_CARDS_CACHE.get(repo)?.cards === cards) return
   if (!repo || !Array.isArray(cards)) return
   KANBAN_CARDS_CACHE.set(repo, {cards, at: Date.now()})
   while (KANBAN_CARDS_CACHE.size > KANBAN_CACHE_LIMIT) {
@@ -122,7 +99,6 @@ export function createKanban(React, glass, request, Choice) {
     folder: glyph('M3 6Q3 4 5 4H9L12 7H19Q21 7 21 9V18Q21 20 19 20H5Q3 20 3 18Z'),
   }
   const btn = (label, onClick, props = {}) => h(Button, {type: 'button', onClick, ...props}, label)
-  const GitHubPR = createGitHubPR(React, glass, request, Choice)
 
   function Card({card, onEdit, onMove, onClaim, onOpenPr, onSession, onDragStart, onDragOver, onDrop, dragging, dropBefore, blockedBy = []}) {
     const repoName = pathName(card.repo)
@@ -233,8 +209,29 @@ export function createKanban(React, glass, request, Choice) {
               h('i', {'aria-hidden': true}))))))
   }
 
-  return function Kanban({models, onOpenMainAgent, onGuide, onGit} = {}) {
-    const [cards, setCards] = useState(null)
+  // The standalone workbench also embeds this view without the desktop shell.
+  return function Kanban(props) {
+    const [fallback, setFallback] = useState(null)
+    useEffect(() => {
+      if (props.project) return
+      let live = true
+      request('/kanban/settings').then(value => {
+        if (live) setFallback(value)
+      }).catch(error => {
+        if (live) setFallback({error: String(error)})
+      })
+      return () => { live = false }
+    }, [props.project])
+    const project = props.project || fallback
+    if (!project) return null
+    if (project.error) return h('p', {role: 'alert'}, project.error)
+    return h(Board, {...props, project, key: kanbanCacheKey(project.repo, project.source, project.github_remote)})
+  }
+
+  function Board({models, onOpenMainAgent, onGuide, onGit, project}) {
+    const {repo: boardRepo = '', source: boardSource = 'local', github_remote: githubRemote = 'upstream'} = project
+    const boardCacheKey = kanbanCacheKey(boardRepo, boardSource, githubRemote)
+    const [cards, setCards] = useState(() => readKanbanCache(boardCacheKey)?.cards || null)
     const [query, setQuery] = useState('')
     const [editing, setEditing] = useState(null)
     const [prDetails, setPrDetails] = useState(null)
@@ -244,20 +241,8 @@ export function createKanban(React, glass, request, Choice) {
     const [error, setError] = useState('')
     const [notice, setNotice] = useState('')
     const [agentId, setAgentId] = useState('')
-    const [boardRepo, setBoardRepo] = useState(readKanbanRepo)
-    const [boardSource, setBoardSource] = useState('local')
-    const [githubTarget, setGithubTarget] = useState(null)
-    const [githubRemote, setGithubRemote] = useState('upstream')
-    const [githubOpen, setGithubOpen] = useState(false)
-    const [githubStatus, setGithubStatus] = useState(null)
-    const [projects, setProjects] = useState([])
-    const [repoOpen, setRepoOpen] = useState(false)
+    const [githubTarget, setGithubTarget] = useState(project.github_target || null)
     const [progressOpen, setProgressOpen] = useState(false)
-    const [repoDraft, setRepoDraft] = useState('')
-    const [sourceDraft, setSourceDraft] = useState('local')
-    const [remoteDraft, setRemoteDraft] = useState('upstream')
-    const [repoBusy, setRepoBusy] = useState(false)
-    const [repoError, setRepoError] = useState('')
     const [syncBusy, setSyncBusy] = useState(false)
     const [autoSync, setAutoSync] = useState(null)
     const [trashOpen, setTrashOpen] = useState(false)
@@ -274,7 +259,6 @@ export function createKanban(React, glass, request, Choice) {
     const [claimError, setClaimError] = useState('')
     const [dragging, setDragging] = useState('')
     const [drop, setDrop] = useState(null)
-    const boardCacheKey = kanbanCacheKey(boardRepo, boardSource, githubRemote)
     const drag = useRef(null)
     const ignoreClick = useRef(false)
     const mutating = useRef(false)
@@ -288,22 +272,6 @@ export function createKanban(React, glass, request, Choice) {
     pollingPaused.current = busy || claimBusy || nameBusy || syncBusy || trashBusy
       || !!restoreBusy || trashClearBusy || !!editing || !!prDetails || !!claiming || !!confirm || trashOpen
 
-    useEffect(() => {
-      let live = true
-      Promise.all([request('/kanban/settings'), request('/kanban/projects')]).then(([settings, known]) => {
-        if (!live) return
-        const repo = settings?.repo || ''
-        rememberKanbanRepo(repo)
-        setBoardRepo(repo)
-        setBoardSource(settings?.source || 'local')
-        setGithubTarget(settings?.github_target || null)
-        setGithubRemote(settings?.github_remote || 'upstream')
-        setProjects([...new Set((known?.items || []).filter(item => typeof item === 'string' && item))])
-      }).catch(problem => {
-        if (live) setError(String(problem))
-      })
-      return () => { live = false }
-    }, [])
 
     async function openSession(card) {
       try {
@@ -319,36 +287,6 @@ export function createKanban(React, glass, request, Choice) {
       }
     }
 
-    async function loadGitHubStatus() {
-      const query = boardRepo ? '?repo=' + encodeURIComponent(boardRepo) : ''
-      try {
-        const status = await request('/github/status' + query)
-        setGithubStatus(status)
-        return status
-      } catch (problem) {
-        const failed = {
-          configured: false, connected: false, needs_reconnect: false,
-          account: null, repository: null, repository_error: String(problem),
-        }
-        setGithubStatus(failed)
-        return failed
-      }
-    }
-
-    useEffect(() => {
-      let live = true
-      const query = boardRepo ? '?repo=' + encodeURIComponent(boardRepo) : ''
-      request('/github/status' + query).then(status => {
-        if (live) setGithubStatus(status)
-      }).catch(problem => {
-        if (!live) return
-        setGithubStatus({
-          configured: false, connected: false, needs_reconnect: false,
-          account: null, repository: null, repository_error: String(problem),
-        })
-      })
-      return () => { live = false }
-    }, [boardRepo])
 
     useEffect(() => {
       if (boardSource !== 'github' || !boardRepo) {
@@ -459,8 +397,7 @@ export function createKanban(React, glass, request, Choice) {
 
     function openNew(status = 'backlog') {
       if (!boardRepo) {
-        openRepo()
-        setNotice('请先选择或添加项目，再新建需求。')
+        setNotice('请先在侧栏设置项目，再新建需求。')
         return
       }
       setEditing(emptyForm(status))
@@ -478,8 +415,7 @@ export function createKanban(React, glass, request, Choice) {
 
     function openClaim(card) {
       if (!boardRepo) {
-        openRepo()
-        setNotice('请先设置需求看板项目路径，再领取需求。')
+        setNotice('请先在侧栏设置项目，再领取需求。')
         return
       }
       setClaiming(card)
@@ -489,15 +425,6 @@ export function createKanban(React, glass, request, Choice) {
       })
       setClaimError('')
       setNotice('')
-    }
-
-    function openRepo() {
-      setRepoDraft(boardRepo)
-      setSourceDraft(boardSource)
-      setRemoteDraft(githubRemote)
-      setRepoError('')
-      setNotice('')
-      setRepoOpen(true)
     }
 
     async function syncGithub(targetRepo = boardRepo) {
@@ -566,49 +493,6 @@ export function createKanban(React, glass, request, Choice) {
         setTrashError(String(problem))
       } finally {
         setTrashClearBusy(false)
-      }
-    }
-
-    async function saveRepo(event) {
-      event.preventDefault()
-      if (repoBusy) return
-      setRepoBusy(true)
-      setRepoError('')
-      try {
-        const saved = await request('/kanban/settings', 'PUT',
-          {repo: repoDraft.trim(), source: sourceDraft, github_remote: remoteDraft})
-        const repo = saved.repo || ''
-        const source = saved.source || sourceDraft
-        const remote = saved.github_remote || remoteDraft
-        const previousCacheKey = kanbanCacheKey(boardRepo, boardSource, githubRemote)
-        const nextCacheKey = kanbanCacheKey(repo, source, remote)
-        setGithubTarget(saved.github_target || null)
-        setGithubRemote(remote)
-        rememberKanbanRepo(repo)
-        KANBAN_CARDS_CACHE.delete(previousCacheKey)
-        KANBAN_CARDS_CACHE.delete(nextCacheKey)
-        setCards(null)
-        setBoardSource(source)
-        setBoardRepo(repo)
-        if (saved.repo) {
-          setProjects(current => [saved.repo, ...current.filter(item => item !== saved.repo)])
-        }
-        setEditing(null)
-        setClaiming(null)
-        setQuery('')
-        setError(saved.github_target_error || '')
-        setRepoOpen(false)
-        setNotice(saved.repo
-          ? `已切换到项目：${saved.repo}（${source === 'github'
-            ? `GitHub Issues${saved.github_target?.full_name
-              ? ' · ' + saved.github_target.full_name + '（' + remote + '）' : ''}`
-            : '本机'}）`
-          : '已清除当前项目。')
-        if (source === 'github' && repo) await syncGithub(repo)
-      } catch (problem) {
-        setRepoError(String(problem))
-      } finally {
-        setRepoBusy(false)
       }
     }
 
@@ -694,7 +578,7 @@ export function createKanban(React, glass, request, Choice) {
       const path = claimForm.path.trim()
       const branch = claimForm.branch.trim()
       if (!boardRepo) {
-        setClaimError('请先设置需求看板项目路径。')
+        setClaimError('请先在侧栏设置项目。')
         return
       }
       if (!branch) {
@@ -811,9 +695,6 @@ export function createKanban(React, glass, request, Choice) {
         done: ordered.filter(item => item.status === 'done').length,
       }
     })
-    const githubModalStatus = githubStatus
-      ? {...githubStatus, fork: null, upstream_required: false}
-      : null
     return h('section', {className: 'kanban-view'},
       h('div', {className: 'kanban-toolbar'},
         h('div', {className: 'kanban-toolbar-row'},
@@ -824,24 +705,7 @@ export function createKanban(React, glass, request, Choice) {
               ? '拖动卡片调整阶段，状态与负责人写回 GitHub Issues。'
               : '拖动卡片调整阶段，数据保存在本机。')),
           h('div', {className: 'kanban-toolbar-context'},
-            btn(boardRepo ? `项目仓库 · ${boardName}` : '项目仓库 · 未设置', openRepo, {
-              className: 'kanban-repo-btn', icon: icons.folder,
-              title: boardRepo || '设置需求看板项目路径', 'aria-label': '设置需求看板项目路径'}),
-            btn(
-              h('span', {className: 'gh-account-chip-content'},
-                h('span', {className: 'gh-account-dot', 'aria-hidden': true}),
-                githubStatus?.connected && githubStatus.account?.avatar_url
-                  && h('img', {src: githubStatus.account.avatar_url, alt: ''}),
-                githubStatus?.connected
-                  ? `@${githubStatus.account?.login || 'GitHub'}`
-                  : githubStatus?.needs_reconnect ? '重新登录 GitHub' : '连接 GitHub'),
-              () => { setGithubOpen(true); loadGitHubStatus() },
-              {size: 'sm',
-                className: 'gh-account-chip' + (githubStatus?.connected ? ' on' : ''),
-                title: githubStatus?.connected
-                  ? 'GitHub 已登录，点击查看账号与登录设置'
-                  : '登录 GitHub',
-                'aria-label': 'GitHub 登录状态'}),
+            boardRepo && h('strong', {title: boardRepo}, boardName),
             boardRepo && h('span', {
               className: 'kanban-source-badge ' + boardSource,
               title: boardSource === 'github'
@@ -907,7 +771,7 @@ export function createKanban(React, glass, request, Choice) {
             dragging: dragging === card.id,
             dropBefore: drop?.before === card.id})),
           !grouped[column.id].length && h('p', {className: 'kanban-empty'},
-            !boardRepo ? '请先选择项目仓库'
+            !boardRepo ? '请先在侧栏设置项目'
               : cards === null ? '正在读取当前项目需求…'
               : query ? '没有匹配的需求' : '暂无需求，点击 + 新建'))))),
       h(Modal, {className: 'fp-dialog kanban-dialog', open: !!prDetails, title: prDetails?.heading,
@@ -1013,9 +877,7 @@ export function createKanban(React, glass, request, Choice) {
         h('div', {className: 'kanban-claim-repo'},
           h('div', null,
             h('span', null, '看板项目仓库'),
-            h('code', {title: boardRepo}, boardRepo)),
-          btn('更改', () => { setClaiming(null); openRepo() }, {size: 'sm',
-            disabled: claimBusy || nameBusy, 'aria-label': '更改看板项目路径'})),
+            h('code', {title: boardRepo}, boardRepo))),
         h('section', {className: 'kanban-agent-box', 'aria-label': 'Agent 生成名称'},
           h('div', {className: 'kanban-agent-head'},
             h('strong', null, 'Agent 生成名称'),
@@ -1045,43 +907,6 @@ export function createKanban(React, glass, request, Choice) {
           h('span', null, '先核对 main 的上游，再同步主线。若已分叉，请保留本地提交并请组员协助。'),
           btn('前往 Git 树', onGit, {size: 'sm'})),
         claimError && h('p', {className: 'kanban-error', role: 'alert'}, claimError))),
-      h(Modal, {className: 'fp-dialog kanban-dialog kanban-repo-dialog', open: repoOpen,
-        title: '需求看板项目路径', closeButton: false, dismissible: !repoBusy,
-        onOpenChange: open => { if (!open && !repoBusy) { setRepoOpen(false); setRepoError('') } },
-        footer: h(React.Fragment, null,
-          btn('取消', () => { setRepoOpen(false); setRepoError('') }, {disabled: repoBusy}),
-          h(Button, {type: 'submit', form: 'kanban-repo-form', variant: 'filled', loading: repoBusy,
-            disabled: repoBusy}, '切换并加载需求'))},
-      h('form', {id: 'kanban-repo-form', className: 'kanban-form', onSubmit: saveRepo},
-        h('p', {className: 'kanban-claim-copy'},
-          '每个项目仓库对应一块独立需求看板。切换后会立即读取该项目的需求，'
-          + '新建和领取也只作用于当前项目。GitHub 模式以 Issue 为线上真源，本地只缓存并保存工作树等执行信息；'
-          + '切换来源只改变显示与写入目标，不会删除另一种来源的本机需求。'),
-        h('label', null, '需求来源',
-          h(Choice, {items: SOURCE_ITEMS, value: sourceDraft, disabled: repoBusy,
-            onValueChange: setSourceDraft, 'aria-label': '需求来源'})),
-        sourceDraft === 'github' && h('label', null, 'Issue 仓库',
-          h(Choice, {items: GITHUB_REMOTE_ITEMS, value: remoteDraft, disabled: repoBusy,
-            onValueChange: setRemoteDraft, 'aria-label': 'Issue 仓库远端'})),
-        projects.length > 0 && h('label', null, '已有项目看板',
-          h(Choice, {items: [
-            ...projects.map(item => ({
-              value: item,
-              label: pathName(item) ? `${pathName(item)} · ${item}` : item,
-            })),
-            {value: '__custom__', label: '输入其他项目路径…'},
-          ], value: projects.includes(repoDraft) ? repoDraft : '__custom__',
-          onValueChange: value => setRepoDraft(value === '__custom__' ? '' : value),
-          'aria-label': '已有项目看板'})),
-        h('label', null, '项目仓库路径',
-          h(Input, {value: repoDraft, maxLength: 4096,
-            onValueChange: setRepoDraft, placeholder: '例如：D:\\GithubProjects\\FlowPilot',
-            'aria-label': '看板项目仓库路径'})),
-        h('p', {className: 'kanban-agent-note'},
-          sourceDraft === 'github'
-            ? '需要先在“项目与 Git → GitHub”连接账号。同步与写回使用上面选择的远端（upstream 或 origin）；所选远端不存在或不是 GitHub 地址时会提示切换。同步会把仓库中的 Issue 映射为需求，状态写入 fp:* 标签，优先级写入 priority:* 标签。'
-            : '必须是本机 Git 仓库。新项目路径会加入已有项目列表；领取前仍会校验本地 main 与上游 main。'),
-        repoError && h('p', {className: 'kanban-error', role: 'alert'}, repoError))),
       h(Modal, {className: 'fp-dialog kanban-dialog', open: !!confirm,
         title: confirm?.source === 'github' ? '将这条 GitHub 需求移入回收站？' : '将这条需求移入回收站？',
         closeButton: false, dismissible: !busy,
@@ -1137,13 +962,6 @@ export function createKanban(React, glass, request, Choice) {
           btn(restoreBusy === item.id ? '恢复中…' : '恢复', () => restore(item), {
             size: 'sm', variant: 'filled',
             disabled: !!restoreBusy || trashClearBusy || trashClearOpen,
-          }))))),
-      h(GitHubPR, {
-        repo: boardRepo, data: null, status: githubModalStatus, open: githubOpen,
-        initialView: 'connect', ignoreUpstream: true, onOpenChange: setGithubOpen,
-        onStatusRefresh: loadGitHubStatus,
-        onChanged: () => { loadGitHubStatus() },
-        onNotify: setNotice,
-      }))
+          }))))))
   }
 }

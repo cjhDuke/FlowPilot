@@ -1,3 +1,4 @@
+import {createProjectSettings} from './project-settings.js'
 import {createRunActions} from './run-actions.js'
 import {createModelSettings} from './model-settings.js'
 import {connectionFor} from './model-profiles.js'
@@ -16,6 +17,8 @@ import {createMainAgents, request as workbenchRequest} from './main-agents.js'
 import {createMainAgentRules} from './main-agent-rules.js'
 import {loadUiSettings, useUiSettings, createUnifiedSettings} from './app-settings.js'
 import {createHomeCode} from './home-code.js'
+import {createUsageGuide} from './usage-guide.js'
+import {createPanorama} from './panorama.js'
 
 const paths = {
   play:'M8 5.8a1 1 0 0 1 1.5-.87l10 6.2a1 1 0 0 1 0 1.74l-10 6.2A1 1 0 0 1 8 18.2Z',
@@ -37,7 +40,7 @@ const paths = {
 
 export function createShell(React, Workspace, samples, request, upload, glass, Choice) {
   const {createElement:h, useState, useRef, useEffect} = React
-  const {Button, Glass, Modal, Input, SearchField, SidebarProvider, Sidebar, SidebarInset,
+  const {Button, Glass, Modal, SidebarProvider, Sidebar, SidebarInset,
     SidebarMenu, SidebarMenuItem, SidebarMenuButton, SidebarHeader, SidebarContent, SidebarGroup,
     SidebarGroupContent, SidebarFooter, TabBar} = glass
   const icon = name => h('svg',{viewBox:'0 0 24 24',fill:'none',stroke:'currentColor',
@@ -55,49 +58,23 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
   const RunActions=createRunActions(React,glass)
   const {useGuide,Guide,MemoryPanel}=createGuide(React,glass,request,upload)
   const TrialDialog = createTrialDialog(React,glass,request)
+  const useProjectSettings = createProjectSettings(React, glass, request, Choice)
   const Kanban=createKanban(React,glass,request,Choice)
+  const Panorama=createPanorama(React,request)
   const GitTree=createGitTree(React,glass,request,Choice)
   const CollaborationMap=createCollaborationMap(React,glass,workbenchRequest)
-  const ConflictAgent=createConflictAgent(React,glass,Choice,workbenchRequest)
+  const ConflictAgent=createConflictAgent(React,glass,Choice,workbenchRequest,request)
   const {useConflictSessions, ReviewNotice}=createConflictFeedback(React,glass,workbenchRequest)
   const MainAgents=createMainAgents(React,glass,Choice)
   const MainAgentRules=createMainAgentRules(React,glass,Choice)
   const {useHomeCode, BindRepoModal, HomeCodeThread} = createHomeCode(React, glass, Choice)
+  const UsageGuide=createUsageGuide(React,glass)
 
   const logo = h('svg',{viewBox:'0 0 40 40',fill:'currentColor','aria-hidden':true},
     h('path',{d:'M4 35V15Q4 4 15 4H37L30 12H16Q12 12 12 16V27ZM16 16H31L24 24H16Z'}))
   const compact=matchMedia('(max-width:740px)')
 
-  const deliverySteps = [
-    ['选择仓库', '需求看板', 5, '先打开「项目仓库」，选中本地 Git 仓库。小组协作时选择 GitHub Issues，确认登录账号后同步需求。', '看板顶部显示正确的项目名，列表中能找到目标需求。'],
-    ['领取需求', '需求看板', 5, '阅读待办卡的要求与依赖。点击「领取」，核对分支名和工作树根目录后确认。工作树是这条需求独立的开发目录。', '卡片进入「开发中」，显示对应分支和目录。落后的 main 会在工作树干净时自动快进。若主线分叉或有本地改动，先到 Git 树处理。'],
-    ['配置执行器', 'Agent 规则', 7, '在「执行器」中点「添加执行器」，将已配置的模型或 CLI 加入规则表。按任务选择只读或可修改权限。', '返回主 Agent，选中对应需求，选择主执行器。只读模式可以分析代码，不能修改文件。'],
-    ['开始协作', '主 Agent', 6, '进入会话，说明目标、允许修改的范围和验收条件。需要分工时，在「任务路由」检查子任务是否有可用执行器。', '发送后查看进度、子任务和最终回复。发现失败时展开详情，修正后再发送。'],
-    ['核对与验收', 'Git 树', 8, '在工作树管理中核对需求分支和路径，逐项查看差异。在对应目录运行项目测试，并按需求手工验证。', '记录测试结果和未解决问题。检查改动中没有密钥、本地数据库或其他需求的文件。'],
-    ['提交与交付', '主 Agent', 6, '先在主 Agent 会话点「Commit」：调用该需求绑定的主 Agent 执行器和模型，以当前未提交改动的真实差异为主、最近对话为辅生成提交标题和说明。再点「PR」：综合当前分支相对 main 的全部 commit 与完整代码差异生成标题和正文，写明新增、修改、删除的功能、兼容性与测试结果。分析在临时只读会话中进行，不写入原对话；PR 创建或更新成功后需求自动进入「待合并」。', '在「待合并」卡片点击「PR」，查看 PR 编号、标题和说明。需要处理冲突时，在「冲突合并 Agent」点击「同步远端开放 PR」。核对测试后合并，需求自动进入「已完成」，之后可在主会话清理工作树。'],
-  ]
-
-  function DeliveryGuide({start, close, jump}) {
-    const [index, select] = useState(start)
-    const [title, destination, target, instructions, check] = deliverySteps[index]
-    return h(Modal, {className:'fp-dialog fp-delivery', open:true, title:'从领取到交付',
-      onOpenChange: open => { if (!open) close() },
-      footer:h(React.Fragment,null,
-        btn('上一步',()=>select(index-1),{disabled:!index}),
-        index < deliverySteps.length-1 ? btn('下一步',()=>select(index+1)) : btn('关闭指南',close),
-        btn('前往'+destination,()=>jump(target),{variant:'filled'}))},
-      h('div',{className:'fp-delivery-layout'},
-        h('nav',{'aria-label':'交付步骤'},deliverySteps.map(([name],i)=>
-          h('button',{key:name,type:'button','aria-current':i===index?'step':undefined,onClick:()=>select(i)},
-            h('span',null,'0'+(i+1)),name))),
-        h('section',{'aria-live':'polite'},
-          h('small',null,'步骤 ',index+1,' / ',deliverySteps.length),
-          h('h3',null,title),
-          h('p',null,instructions),
-          h('div',{className:'fp-checkpoint'},h('strong',null,'如何确认'),h('p',null,check)))))
-  }
-
-  function Navigation({page,go,openSettings,proMode,openGuide}) {
+  function Navigation({workspace,page,go,openSettings,proMode,openGuide}) {
     const [mobile,setMobile]=useState(compact.matches)
     const strip=useRef(null)
     useEffect(()=>{
@@ -109,8 +86,8 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
       return ()=>compact.removeEventListener('change',resize)
     },[])
 
-    // 0: 首页, 1: 流程图, 2: 项目, 3: 对话历史, 4: 协作工作台,
-    // 5: 需求看板, 6: 主 Agent, 7: Agent 规则, 8: Git 树, 9: 冲突合并 Agent
+    // 0: 首页, 1: 流程图, 11: 需求分析, 3: 对话历史, 4: 协作工作台,
+    // 5: 需求看板, 6: 主 Agent, 7: Agent 规则, 8: Git 树, 9: 冲突合并 Agent, 10: 使用指南
     const allPages = [
       {value: '8', label: 'Git 树', icon: icon('branch')},
       {value: '5', label: '需求看板', icon: icon('list')},
@@ -120,8 +97,9 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
       {value: '4', label: '协作工作台', icon: icon('code')},
       {value: '0', label: '首页', icon: icon('new')},
       {value: '1', label: '流程图', icon: icon('flow')},
-      {value: '2', label: '项目', icon: icon('folder')},
-      {value: '3', label: '对话历史', icon: icon('clock')}
+      {value: '11', label: '需求分析', icon: icon('flow')},
+      {value: '3', label: '对话历史', icon: icon('clock')},
+      {value: '10', label: '使用指南', icon: icon('book')}
     ]
 
     const activePages = proMode
@@ -133,14 +111,26 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     const settingsBtn = btn(mobile?null:'设置',openSettings,{icon:icon('settings'),size:'md',className:'fp-key',
       title:'统一设置','aria-label':'统一设置'})
 
+    const {project, repo, status} = workspace
+    const projectName = repo.split(/[\\/]/).pop()
+    const projectBtn = btn(mobile ? null : projectName || '项目设置', () => workspace.open(), {
+      className:'fp-key fp-project', size:'md', icon:icon('folder'), disabled:!project,
+      'aria-label':'项目设置', title:repo ? '项目设置 · ' + repo : '项目设置'})
+    const account = !status ? '检查 GitHub…' : status.unavailable ? 'GitHub 状态未知'
+      : status.connected ? '@' + (status.account?.login || 'GitHub')
+      : status.needs_reconnect ? '重新登录 GitHub' : '连接 GitHub'
+    const accountBtn = btn(mobile ? null : account, workspace.openAccount, {
+      className:'fp-key fp-account' + (status?.connected ? ' connected' : ''),
+      size:'md', icon:icon('key'), title:account, 'aria-label':'GitHub 登录状态 · ' + account})
+
     if(mobile) return h('header',{className:'mobile-nav'},brand,
-      h('div',{ref:strip,className:'mobile-pages'},h(TabBar,{...nav,items:activePages})),settingsBtn)
+      h('div',{ref:strip,className:'mobile-pages'},h(TabBar,{...nav,items:activePages})),projectBtn,accountBtn,settingsBtn)
     return h(Sidebar,{...nav,collapsible:'none',className:'main-nav'},
-      h(SidebarHeader,null,h('div',{className:'product'},brand,h('span',null,'FlowPilot'))),
+      h(SidebarHeader,null,h('div',{className:'product'},brand,h('span',null,'FlowPilot')),projectBtn),
       h(SidebarContent,null,h(SidebarGroup,null,h(SidebarGroupContent,null,
         h(SidebarMenu,null,...activePages.map(item=>h(SidebarMenuItem,{key:item.value},
           h(SidebarMenuButton,{value:item.value},item.icon,h('span',null,item.label)))))))),
-      h(SidebarFooter,null,btn('使用指南',openGuide,{className:'fp-key',size:'md',icon:icon('list')}),settingsBtn))
+      h(SidebarFooter,null,accountBtn,settingsBtn))
   }
 
   return function Shell(props) {
@@ -165,8 +155,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     const [switchTo,requestSwitch]=useState(null)
     const [destination,show]=useState({})
     const [page,go] = useState(0)
-    const [guideStep,setGuideStep] = useState(null)
-    const openGuide = () => setGuideStep(({5:1,6:3,7:2,8:4,9:5})[page] ?? 0)
+    const openGuide = () => go(10)
     const [mainAgentTarget,setMainAgentTarget] = useState('')
     const [conflictSessionId,setConflictSessionId] = useState('')
     const conflictSessions=useConflictSessions(page===9)
@@ -192,14 +181,12 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     }, [openMainAgent])
     const [railFolded,setRailFolded] = useState(true)
     const railScroll = useRef({content:0,projects:0})
-    const [modal,setModal] = useState('')
     const [replaceDraft,askReplace] = useState(null)
     const [task,setTask] = useState('')
     const [file,setFile] = useState(null)
-    const [query,search] = useState('')
-    const [name,rename] = useState('')
     const [busy,wait] = useState(false)
     const [error,fail] = useNotice(React)
+    const workspace = useProjectSettings(fail)
     const [trial,setTrial] = useState(false)
     const [recent,setRecent] = useState({})
     
@@ -280,7 +267,6 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
       if(!e.repeat)start()
     }
 
-    const close=()=>{if(!busy){setModal('');fail('')}}
     useEffect(()=>{ window.scrollTo(0,0) },[page])
 
     function open(id,results=false,confirmed=false,draft=null) {
@@ -291,7 +277,6 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
       go(1)
     }
 
-    function blank(){fail('');rename('');setModal('blank')}
 
     function start() {
       if(blocked||guide.step==='retry')return
@@ -315,18 +300,6 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
       requestAnimationFrame(()=>input.current?.focus())
     }
 
-    async function create(event) {
-      event.preventDefault()
-      if(busy || !name.trim()) return
-      wait(true)
-      try {
-        const project=await request('/projects','POST',{name:name.trim()})
-        await nav.refresh()
-        open(project.id)
-        setModal('')
-      }catch(err){fail(String(err))}
-      finally{wait(false)}
-    }
 
     function chooseFile(event) {
       const f=event.target.files[0]
@@ -337,10 +310,6 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
       fail('');setFile(f)
     }
 
-    const projects=[...nav.projects].reverse().filter(p=>page!==2||p.name.toLowerCase().includes(query.trim().toLowerCase()))
-    const rows=page===2?projects:projects.slice(0,3)
-    const row=(id,title,note,sample=false)=>h('button',{key:id,className:'fp-row',onClick:()=>open(id),disabled:blocked},
-      icon(sample?'clock':'folder'),h('span',{title},title),note && h('small',null,note),h('span',{className:'row-arrow','aria-hidden':true},'›'))
     const heading = (title,action) => h('div',{className:'fp-heading'},h('h2',null,title),action)
 
     // Repo choice items for the Home dropdown
@@ -357,14 +326,14 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     return h('div',{className:'fp-shell'+(desk?' is-desk':''),'data-theme':'light','data-page':page},
       h('canvas',{ref:sky,width:1440,height:900,className:'fp-sky','data-glisse-backdrop':'','aria-hidden':true}),
       h(SidebarProvider,{shortcut:false,breakpoint:0},
-        h(Navigation,{page,go,proMode,openGuide,openSettings:()=>{setSettingsInitialTab('general');setSettingsOpen(true)}}),
+        h(Navigation,{workspace,page,go,proMode,openGuide,openSettings:()=>{setSettingsInitialTab('general');setSettingsOpen(true)}}),
         h(SidebarInset,{className:'fp-inset'},
           // 右上角轻量历史按钮 (仅在非desk非workbench页展示，或按需常驻)
           page===0 && h('div',{className:'fp-top-actions',style:{position:'absolute',top:'20px',right:'24px',zIndex:10}},
-            compact.matches && btn('使用指南',openGuide,{size:'sm'}),
             !chatting && btn(guide.memOpen?'收起记忆':'记忆',()=>{guide.setMemOpen(!guide.memOpen);if(!guide.memOpen)guide.loadMemories()},{size:'sm',variant:'outline'}),
             btn('历史',()=>go(3),{size:'sm',variant:'outline',icon:icon('clock'),title:'查看对话历史'})
           ),
+          page===11 && h(Panorama,{profile,go,settings:()=>{setSettingsInitialTab('models');setSettingsOpen(true)}}),
           page===4 && h('section',{className:'collab-page collab-workbench'},
             h('div',{className:'collab-head'},
               h('div',{className:'collab-title'},h('h1',null,'协作工作台'))),
@@ -372,14 +341,19 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
               onOpenMainAgent:openMainAgent,onOpenConflictSession:openConflictSession,
               Choice,onKanban:()=>go(5),onGit:()=>go(8),onAgents:()=>go(6),onConflicts:()=>go(9)})),
           page===5 && h('section',{className:'collab-page'},
-            h(Kanban,{models, onGuide:openGuide, onGit:()=>go(8), onOpenMainAgent:openMainAgent})),
+            workspace.project && h(Kanban,{project:workspace.project, models, onGuide:openGuide, onGit:()=>go(8), onOpenMainAgent:openMainAgent})),
           page===6 && h(MainAgents,{initialAgentId:mainAgentTarget,sideChatApiReady:Boolean(profile?.model && profile?.key),onSessionChange:setMainAgentTarget,onOpenAgentRules:id=>{setMainAgentTarget(id);go(7)},view:mainAgentView,onViewChange:setMainAgentView,onOpenKanban:()=>go(5)}),
           page===7 && h(MainAgentRules,{onOpenMainAgents:()=>openMainAgent(mainAgentTarget,true)}),
-          page===8 && h('section',{className:'collab-page'},h(GitTree,{models})),
+          page===8 && h('section',{className:'collab-page'},
+            workspace.repo ? h(GitTree,{key:workspace.repo, models, path:workspace.repo,
+              githubStatus:workspace.status, loadGitHubStatus:workspace.refresh, onOpenPath:workspace.open})
+              : h('p',{className:'git-empty'},workspace.project ? '请先在侧栏的项目设置中选择 Git 仓库。' : '正在读取项目…')),
           page===9 && h('div',{className:'ca-page'},h(ConflictAgent,{
+            projectRepo:workspace.repo,
             initialSessionId:conflictSessionId,onConsumedSession:()=>setConflictSessionId(''),
             sessionIndex:conflictSessions,onOpenKanban:()=>go(5)
           })),
+          page===10 && h(UsageGuide,{onNavigate:go}),
           !desk && page<4 && h('main',{key:page,className:'fp-home'+(chatting?' chat-screen':'')},
             page===0 && h(React.Fragment,null,
               chatting?h(React.Fragment,null,
@@ -500,13 +474,6 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
                   h('button',{type:'button',className:'fp-row',disabled:blocked,onClick:()=>resumeChat(item.id)},
                     icon('clock'),h('span',null,item.title),h('small',null,new Date(item.updated).toLocaleString('zh-CN',{hour12:false}))),
                   item.project_id&&btn('打开项目',()=>open(item.project_id),{size:'sm',disabled:blocked})))),
-            page===2&&h(React.Fragment,null,
-              heading('我的项目',btn('新建项目',blank,{size:'md',icon:icon('new'),disabled:blocked})),
-              h(SearchField,{className:'fp-search',placeholder:'搜索项目…','aria-label':'搜索我的项目',value:query,onValueChange:search}),
-              ...rows.map(p=>row(p.id,p.name,p.id===nav.selected?'当前项目':'')),
-              !rows.length && h('p',null,query?'没有匹配的项目':'还没有项目。'),
-              heading('示例回放'),
-              ...['team','course','requirements','branches'].map(id=>row(id,samples[id].name,'',true)))
           ),
           h('div',{className:'fp-work',inert:desk?undefined:'','aria-hidden':!desk},
             h(Workspace,{...props,RunActions,unsaved,apiKey:profile.key,connection:connectionFor(profile),providerName:profile.name,
@@ -526,12 +493,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
         footer:h(React.Fragment,null,
           btn('返回编辑',()=>{requestSwitch(null);go(1)}),
           btn('放弃编辑并切换',()=>{open(switchTo.id,switchTo.results,true,switchTo.draft);requestSwitch(null)}))},
-        h('p',null,'切换项目会丢失当前画布的修改。可以先返回保存，再从“我的项目”打开新任务。')),
-      guideStep!==null && h(DeliveryGuide,{start:guideStep,close:()=>setGuideStep(null),jump:target=>{
-        setGuideStep(null)
-        if(target===6){setMainAgentView('conversation')}
-        go(target)
-      }}),
+        h('p',null,'切换项目会丢失当前画布的修改。可以先返回保存，再切换任务。')),
       // 统一设置弹窗
       h(UnifiedSettings, {
         open: settingsOpen,
@@ -559,14 +521,8 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
           btn({running:'后台运行中 · 查看进度',failed:'任务失败 · 查看并重试',retry:'查询运行状态',done:'任务完成 · 查看结果'}[guide.step],
             ()=>go(0),{variant:'filled'})),
       page!==9 && h(ReviewNotice,{sessions:conflictSessions.sessions,onOpen:openConflictSession}),
-      !modal && error && h('div',{role:'alert',className:'fp-warning'},error,btn('关闭',()=>fail(''))),
+      error && h('div',{role:'alert',className:'fp-warning'},error,btn('关闭',()=>fail(''))),
       h(TrialDialog,{open:trial,close:()=>setTrial(false),refresh:nav.refresh,openProject:open}),
-      h(Modal,{className:'fp-dialog',open:!!modal,onOpenChange:open=>{if(!open)close()},size:'lg',
-        closeButton:false,dismissible:!busy,title:'新建项目',
-        footer:h(React.Fragment,null,btn('取消',close,{disabled:busy}),
-          h(Button,{type:'submit',form:'fp-project-form',variant:'filled',loading:busy,disabled:!name.trim()},'创建'))},
-        h('form',{id:'fp-project-form',onSubmit:create},
-          h(Input,{placeholder:'项目名称','aria-label':'新项目名称',maxLength:100,value:name,onValueChange:rename}),
-          error && h('p',{role:'alert',style:{color:'#dc2626',marginTop:'8px'}},error))))
+      workspace.dialogs)
   }
 }

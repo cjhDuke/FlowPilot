@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from datetime import datetime, timezone
 
 import worktree_env
@@ -30,13 +31,21 @@ class _TailCapture:
     def __init__(self, pipe):
         self.pipe = pipe
         self.data = bytearray()
+        self.completed = 0
+        self.partial = b""
         self.thread = threading.Thread(target=self._read, daemon=True)
 
     def _read(self):
         while True:
-            chunk = self.pipe.read(4096)
+            chunk = self.pipe.read1(4096)
             if not chunk:
                 break
+            lines = (self.partial + chunk).split(b"\n")
+            self.partial = lines.pop()[-4096:]
+            for line in lines:
+                if (line.startswith((b"ok ", b"not ok ", "✔ ".encode(), "✖ ".encode()))
+                        or (b"::" in line and re.search(rb" (PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\b", line))):
+                    self.completed += 1
             self.data.extend(chunk)
             if len(self.data) > _OUTPUT_LIMIT:
                 del self.data[:-_OUTPUT_LIMIT]
@@ -171,7 +180,7 @@ def _redact(text):
 def _test_counts(argv, output):
     executable = Path(argv[0]).stem.lower()
     if executable in {"pytest", "py.test"} or (executable.startswith("python") and argv[1:3] == ["-m", "pytest"]):
-        matches = re.findall(r"(?m)(\d+) passed(?:,\s*[^\n]*)?(?:\s+in\s+[\d.]+s)?\s*$", output)
+        matches = re.findall(r"(?m)(\d+) passed(?:,\s*[^\n]*)?(?:\s+in\s+[\d.]+s(?: \([\d:]+\))?)?\s*=*\s*$", output)
         return int(matches[-1]) if matches else None
     npm_test = (Path(argv[0]).name in ("npm", "npm-cli.js") and argv[1:] == ["test"]
                 or executable == "node" and len(argv) == 3 and Path(argv[1]).name == "npm-cli.js" and argv[2] == "test")
@@ -203,7 +212,12 @@ def _failure_ids(argv, output):
                               for value in found if value.strip() and not value.startswith("failing tests:")))
 
 
-def run(root: str, commit: str, item: dict, description: dict, *, on_process=None) -> dict:
+def run(root: str, commit: str, item: dict, description: dict, *, on_process=None,
+        progress=None, cancelled=None) -> dict:
+    start_time = time.monotonic()
+    timed_out = False
+    interrupted = False
+    completed = 0
     started, ended = _now(), ""
     cwd = ""
     output = ""
@@ -242,6 +256,8 @@ def run(root: str, commit: str, item: dict, description: dict, *, on_process=Non
                 env = {k: os.environ[k] for k in _ENV_KEYS if os.environ.get(k)}
                 env["PYTHONDONTWRITEBYTECODE"] = "1"
                 env["PYTHONIOENCODING"] = "utf-8"
+                if progress:
+                    env["PYTHONUNBUFFERED"] = "1"
                 flags = (subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW) if os.name == "nt" else 0
                 with managed_process(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -258,15 +274,29 @@ def run(root: str, commit: str, item: dict, description: dict, *, on_process=Non
                         pass
                     capture = _TailCapture(proc.stdout)
                     capture.start()
-                    timed_out = False
-                    try:
-                        proc.wait(timeout=item.get("timeout", 60))
-                    except subprocess.TimeoutExpired:
-                        timed_out = True
+                    deadline = time.monotonic() + item.get("timeout", 60)
+                    while proc.poll() is None:
+                        if cancelled and cancelled():
+                            interrupted = True
+                            break
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            timed_out = True
+                            break
+                        try:
+                            proc.wait(timeout=min(1, remaining))
+                        except subprocess.TimeoutExpired:
+                            if progress:
+                                progress(capture.completed, _redact(bytes(capture.data).decode("utf-8", "replace")))
                 raw = capture.finish()
+                completed = capture.completed
                 output = _redact(raw.decode("utf-8", "replace"))
+                if item.get("kind") == "test":
+                    completed = max(completed, _test_counts(argv, output) or 0)
                 exit_code = proc.returncode
-                if timed_out:
+                if interrupted:
+                    status, reason = "blocked", "验证已停止，已终止整个进程树。"
+                elif timed_out:
                     status, reason = "blocked", "检查超时，已终止整个进程树。"
                 elif exit_code != 0:
                     if item.get("kind") == "test" and "pytest" in " ".join(argv) and exit_code == 5:
@@ -306,5 +336,7 @@ def run(root: str, commit: str, item: dict, description: dict, *, on_process=Non
                     status = "blocked"
         ended = _now()
     return {"status": status, "reason": reason, "output": output,
+            "timed_out": timed_out, "completed_cases": completed,
+            "elapsed_seconds": round(time.monotonic() - start_time, 2),
             "exit_code": exit_code, "started": started, "ended": ended,
             "cwd": cwd, "failures": failures, "no_tests": no_tests}

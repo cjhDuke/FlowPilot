@@ -5,12 +5,14 @@ import {readFileSync} from 'node:fs'
 import {
   createConflictAgent,
   conflictStatusLabel,
+  conflictPrDetailTarget,
+  conflictPrMergeReady,
   prHeadLabel,
 } from './dist/conflict-agent.js'
-import {conflictReviewQueue, createConflictFeedback} from './dist/conflict-chat.js'
+import {conflictReviewable, conflictReviewQueue, createConflictFeedback} from './dist/conflict-chat.js'
 
 // Drive component callbacks with persistent hook slots, without a browser or network.
-function batchPage(request, initialSessionId) {
+function batchPage(request, initialSessionId, projectRepo = 'D:/项目 A') {
   const slots = [], effects = []
   let index, tree
   const React = {
@@ -32,7 +34,6 @@ function batchPage(request, initialSessionId) {
   }
   const Page = createConflictAgent(React, {Button: 'button'}, 'select', async (path, options) => {
     if (path.endsWith('/config')) return {clis: [], providers: []}
-    if (path.endsWith('/pulls')) return {pulls: [{number: 4}]}
     return request(path, options)
   })
   function walk(node) {
@@ -41,10 +42,11 @@ function batchPage(request, initialSessionId) {
   }
   function render() {
     index = 0
-    tree = walk(Page({initialSessionId, sessionIndex: {sessions: [], refresh: async () => {}}}))
+    tree = walk(Page({projectRepo, initialSessionId, sessionIndex: {sessions: [], refresh: async () => {}}}))
     effects.splice(0).forEach(run => run())
   }
   return {
+    project(repo) { projectRepo = repo },
     select(id) { initialSessionId = id },
     async draw() {
       render()
@@ -58,10 +60,45 @@ function batchPage(request, initialSessionId) {
   }
 }
 
+test('远端 PR 跟随项目切换，忽略旧请求并清空已选 PR', async t => {
+  const calls = []
+  let finish
+  const page = batchPage(path => {
+    calls.push(path)
+    if (calls.length === 2) return new Promise(resolve => { finish = resolve })
+    return {pulls: [{number: 4}], repository: {full_name: 'demo/A'}}
+  }, '', '')
+  t.after(page.close)
+  await page.draw()
+  assert.equal(page.button('同步远端开放 PR').disabled, true)
+  await page.button('同步远端开放 PR').onClick()
+  assert.deepEqual(calls, [])
+  page.project('D:/项目 A')
+  await page.draw()
+  await page.button('同步远端开放 PR').onClick()
+  await page.draw()
+  assert.match(page.text(), /demo\/A/)
+  page.input('checkbox').onChange({target: {checked: true}})
+  await page.draw()
+  assert.equal(page.button('开始批量处理').disabled, false)
+  const pending = page.button('同步远端开放 PR').onClick()
+  page.project('D:/B')
+  await page.draw()
+  finish({pulls: [{number: 4}], repository: {full_name: 'demo/A'}})
+  await pending
+  await page.draw()
+  assert.match(page.text(), /D:\/B/)
+  assert.doesNotMatch(page.text(), /demo\/A/)
+  assert.equal(page.button('开始批量处理').disabled, true)
+  await page.button('同步远端开放 PR').onClick()
+  assert.equal(calls.at(-1), '/conflict-agents/pulls?repo=D%3A%2FB')
+})
+
 test('批次创建默认逐条验收，自动合并仅对本次生效', async t => {
   t.mock.timers.enable({apis: ['setTimeout']})
   const sent = []
   const page = batchPage((path, options) => {
+    if (path === '/conflict-agents/pulls?repo=' + encodeURIComponent('D:/项目 A')) return {pulls: [{number: 4}]}
     assert.equal(path, '/conflict-agents/batches')
     sent.push(JSON.parse(options.body))
     return {}
@@ -77,6 +114,7 @@ test('批次创建默认逐条验收，自动合并仅对本次生效', async t 
     assert.equal(page.button('开始批量处理').disabled, false)
     await page.button('开始批量处理').onClick()
     assert.equal(sent.at(-1).merge_mode, mode)
+    assert.equal(sent.at(-1).repo, 'D:/项目 A')
     assert.deepEqual(sent.at(-1).pr_numbers, [4])
   }
   await page.draw()
@@ -177,6 +215,37 @@ test('remote PR labels keep the fork repository beside its branch', () => {
   )
 })
 
+test('conflict PR detail target prefers the delivery pull and ignores issue numbers', () => {
+  assert.deepEqual(conflictPrDetailTarget({
+    pr_number: 4, pr_url: 'https://github.com/acme/demo/pull/4',
+    repo_root: 'D:/repo',
+  }), {number: 4, repo: 'D:/repo'})
+  assert.deepEqual(conflictPrDetailTarget({
+    pr_number: 4, pr_url: 'https://github.com/acme/demo/pull/4',
+    delivery_pr_number: 9, delivery_pr_url: 'https://github.com/acme/demo/pull/9',
+    repo_root: 'D:/repo',
+  }), {number: 9, repo: 'D:/repo'})
+  assert.equal(conflictPrDetailTarget({pr_number: 4, pr_url: ''}), null)
+  assert.equal(conflictPrDetailTarget(null), null)
+})
+
+test('closed pull requests are no longer reviewable for merge', () => {
+  assert.equal(conflictReviewable({
+    id: 'closed', status: 'awaiting_acceptance', pr_state: 'closed',
+  }), false)
+})
+
+test('PR modal merge is bound to the selected reviewable conflict session', () => {
+  const session = {
+    id: 'ready', status: 'awaiting_acceptance', pr_state: 'open',
+    pr_number: 4, pr_url: 'https://github.com/acme/demo/pull/4',
+  }
+  assert.equal(conflictPrMergeReady(session, {number: 4}), true)
+  assert.equal(conflictPrMergeReady(session, {number: 5}), false)
+  assert.equal(conflictPrMergeReady({...session, status: 'running'}, {number: 4}), false)
+  assert.equal(conflictPrMergeReady({...session, pr_state: 'closed'}, {number: 4}), false)
+})
+
 test('conflict agent UI uses PR batches and explicit acceptance before merge', () => {
   const source = readFileSync(
     new URL('./dist/conflict-agent.js', import.meta.url),
@@ -185,6 +254,10 @@ test('conflict agent UI uses PR batches and explicit acceptance before merge', (
   assert.match(source, /\/conflict-agents\/batches/)
   assert.match(source, /\/accept/)
   assert.match(source, /验收通过并合并 PR/)
+  assert.match(source, /createGitHubPR/)
+  assert.match(source, /查看 PR 详情/)
+  assert.match(source, /PR 详情与处理/)
+  assert.match(source, /mergeFromPrDetail/)
   assert.doesNotMatch(source, /测试推送后自动合并 PR 到主分支/)
   assert.match(source, /归档对话/)
   assert.match(source, /恢复对话/)
@@ -220,6 +293,69 @@ test('only an unrelated baseline failure offers a follow-up action', () => {
   actions[0].props.onClick()
   assert.deepEqual(clicked, ['old'])
   assert.ok(nodes.some(node => node.children.includes('已转需求待办')))
+})
+
+test('test triage shows selection reasons, live progress, timeouts and retained attempts', () => {
+  const h = (tag, props, ...children) => ({
+    tag, props,
+    children: children.flatMap(child => Array.isArray(child) ? child : [child]),
+  })
+  const Triage = createConflictTestTriage({createElement: h}, 'button')
+  const report = {
+    status: 'testing',
+    planned: 3,
+    tests: [
+      {
+        file: 'frontend/a.test.mjs', status: 'running', selection_reason: '直接改动测试文件',
+        timeout: 120, elapsed_seconds: 73.4, completed_cases: 8, attempt: 2, cached: false,
+        attempts: [
+          {
+            status: 'blocked', timed_out: true, timeout: 120, elapsed_seconds: 120,
+            completed_cases: 11, output: '第一次尝试的最后输出',
+          },
+        ],
+      },
+      {
+        file: 'backend/test_b.py', status: 'passed', selection_reason: '后端源码名称匹配',
+        timeout: 600, elapsed_seconds: 55, completed_cases: 42, attempt: 1, cached: true,
+      },
+      {
+        file: 'backend/test_c.py', status: 'blocked', timed_out: true,
+        selection_reason: '前端测试内容引用', reason: '放宽预算后仍超时，需人工确认。',
+        timeout: 1200, elapsed_seconds: 2400, completed_cases: 100, attempt: 2, cached: false,
+        output: '最后一次尝试的尾部输出',
+        attempts: [
+          {
+            status: 'blocked', timed_out: true, timeout: 1200, elapsed_seconds: 1200,
+            completed_cases: 50, output: '第一次尝试的尾部输出',
+          },
+          {
+            status: 'blocked', timed_out: true, timeout: 2400, elapsed_seconds: 2400,
+            completed_cases: 100, output: '第二次尝试的尾部输出',
+          },
+        ],
+      },
+    ],
+  }
+  const result = Triage({report, disabled: false, onFollowup() {}})
+  function walk(node) {
+    if (Array.isArray(node)) return node.flatMap(walk)
+    if (!node || typeof node !== 'object') return []
+    return [node, ...walk(node.children)]
+  }
+  const text = walk(result)
+    .flatMap(node => Array.isArray(node.children) ? node.children : [node.children])
+    .filter(value => typeof value === 'string')
+    .join(' ')
+  assert.equal(result.props.open, true)
+  for (const value of [
+    '当前文件：frontend/a.test.mjs', '2/3 项完成', '已用 73.4 秒', '已完成 8 个用例',
+    '选测原因：直接改动测试文件', '第 2 次尝试', '时限 120 秒', '已复用',
+    '选测原因：后端源码名称匹配', '复用已通过结果',
+    '选测原因：前端测试内容引用', '超时，需人工确认', '时限 1200 秒',
+    '第 2 次尝试', '尝试记录（2）', '第一次尝试的尾部输出',
+    '第二次尝试的尾部输出', '查看最后输出', '最后一次尝试的尾部输出',
+  ]) assert.ok(text.includes(value), value)
 })
 
 import {createConflictChat} from './dist/conflict-chat.js'

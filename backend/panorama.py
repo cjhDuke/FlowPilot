@@ -1,0 +1,284 @@
+"""Project-scoped planning snapshots. Only explicit publication writes to Kanban."""
+import json
+from graphlib import CycleError, TopologicalSorter
+from typing import Literal
+from uuid import uuid4
+
+import httpx
+from fastapi import HTTPException, Request
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+
+import kanban
+import providers
+
+
+class Node(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, allow_inf_nan=False)
+    id: str = Field(pattern=r"^[\w.-]{1,64}$")
+    title: str = Field(min_length=1, max_length=200)
+    kind: Literal["goal", "module", "requirement"]
+    parentId: str = ""
+    dependsOn: list[str] = Field(default_factory=list, max_length=200)
+    priority: Literal["high", "medium", "low"] = "medium"
+    status: Literal["pending", "deferred", "excluded", "confirmed"] = "pending"
+    scope: str = Field(default="", max_length=1500)
+    objective: str = Field(default="", max_length=1500)
+    acceptance: str = Field(default="", max_length=1500)
+    x: float | None = None
+    y: float | None = None
+
+
+class Action(BaseModel):
+    repo: str
+    revision: int
+    action: Literal["edit", "chat", "confirm", "sync", "undo"]
+    nodes: list[Node] = Field(default_factory=list, max_length=200)
+    ids: list[str] = Field(default_factory=list, max_length=200)
+    text: str = Field(default="", max_length=12000)
+    focus: str = ""
+    connection: providers.Connection | None = None
+    document: dict[str, str] | None = None
+
+
+def init(conn):
+    conn.execute("""CREATE TABLE IF NOT EXISTS panorama (
+        repo TEXT, revision INTEGER, action TEXT, created TEXT, snapshot TEXT,
+        PRIMARY KEY(repo,revision))""")
+
+
+def check(ok, reason):
+    if not ok:
+        raise HTTPException(422, reason)
+
+
+def index(nodes):
+    return {n["id"]: n for n in nodes}
+
+
+def schedule(nodes):
+    items = index(nodes)
+    check(len(nodes) == len(items) <= 200, "节点编号重复或超过 200 项")
+    check(not nodes or sum(n["kind"] == "goal" for n in nodes) == 1, "请保留一个项目目标")
+    graph = {}
+    for key, node in items.items():
+        parent = node["parentId"]
+        if node["kind"] == "goal":
+            check(not parent, "项目目标不能有上级")
+        else:
+            check(parent in items and items[parent]["kind"] != "requirement", "请指定有效的上级目标或模块")
+        deps = node["dependsOn"]
+        check(not deps or (node["kind"] == "requirement" and len(set(deps)) == len(deps)
+                           and all(d in items and items[d]["kind"] == "requirement" for d in deps)),
+              "依赖必须指向不同的具体需求")
+        graph[key] = deps + ([parent] if parent else [])
+    try:
+        for key in TopologicalSorter(graph).static_order():
+            node = items[key]
+            node["stage"] = 1 + max((items[d]["stage"] for d in node["dependsOn"]), default=0)
+    except CycleError:
+        raise HTTPException(422, "层级或依赖存在循环，请调整连线") from None
+
+
+def affected(before, after):
+    old, new = index(before), index(after)
+    keys = set(old) | set(new)
+    def content(n):
+        return {k: v for k, v in n.items() if k not in ("x", "y", "stage")}
+    changed = {k for k in keys if content(old.get(k, {})) != content(new.get(k, {}))}
+    impacted = set(changed)
+    while True:
+        more = {n["id"] for n in before + after if n["parentId"] in impacted
+                or impacted.intersection(n["dependsOn"])} - impacted
+        if not more:
+            return sorted(changed), sorted(impacted)
+        impacted.update(more)
+
+
+def revise(state, nodes, ai=False):
+    before = state["nodes"]
+    old = index(before)
+    schedule(nodes)
+    for node in nodes:
+        prev = old.get(node["id"], {})
+        if ai:
+            for field in ("x", "y"):
+                node[field] = prev.get(field)
+        if node["status"] == "confirmed" or (ai and prev.get("status") == "confirmed"
+                                              and node["status"] == "pending"):
+            node["status"] = prev.get("status", "pending")
+    changed, impacted = affected(before, nodes)
+    for node in nodes:
+        if node["id"] in impacted and node["status"] == "confirmed":
+            node["status"] = "pending"
+    new = index(nodes)
+    for key in state["links"]:
+        check(new.get(key, {}).get("kind") == "requirement",
+              "已同步需求需保留关联，请改为暂缓或已排除。已有卡片不会自动撤回。")
+    # Retain outstanding impact across follow-up questions and layout-only edits.
+    outstanding = {k for k in state["impacted"] if k in new}
+    outstanding.update(k for k in impacted if k in new and
+                       (k in state["links"] or old.get(k, {}).get("status") == "confirmed"))
+    state.update(nodes=nodes, changed=changed, impacted=sorted(outstanding),
+                 removed=[old[k]["title"] for k in changed if k not in new])
+
+
+def confirm(state, ids):
+    items = index(state["nodes"])
+    check(ids, "请选择需要确认的需求")
+    for key in ids:
+        n = items.get(key)
+        check(n and n["kind"] == "requirement" and n["status"] == "pending", "仅可确认待澄清的具体需求")
+        check(all(n[f] for f in ("scope", "objective", "acceptance")), f"{n['title']} 缺少范围、目标或验收标准")
+        n["status"] = "confirmed"
+    state["changed"] = ids
+
+
+def describe(items, node):
+    path = []
+    parent = node["parentId"]
+    while parent:
+        path.append(items[parent]["title"])
+        parent = items[parent]["parentId"]
+    return "\n\n".join([" / ".join(reversed(path)), "功能范围\n" + node["scope"],
+                        "实现目标\n" + node["objective"], "验收标准\n" + node["acceptance"]])
+
+
+def publish(conn, state):
+    repo = state["repo"]
+    check(kanban.board_source(conn, repo) == "local", "当前是 GitHub 看板。请在本地看板规划并同步，未创建远程 Issue。")
+    items = index(state["nodes"])
+    ready = [n for n in items.values() if n["status"] == "confirmed" and n["kind"] == "requirement"]
+    check(ready, "尚无已确认的需求")
+    links = state["links"]
+    for n in ready:
+        check(all(items[d]["status"] == "confirmed" for d in n["dependsOn"]),
+              f"{n['title']} 的前置需求尚未确认")
+        links.setdefault(n["id"], {"id": uuid4().hex, "key": f"R{len(links)+1}"})
+    now = kanban._now()
+    changed = []
+    ordered = sorted(ready, key=lambda n: n["stage"])
+    for n in ordered:
+        link = links[n["id"]]
+        detail = describe(items, n)
+        check(len(detail) <= 5000, "层级路径或详情过长，请缩短后再同步")
+        fields = dict(title=n["title"], detail=detail, priority=n["priority"], stage=n["stage"],
+                      depends_on=json.dumps([links[d]["key"] for d in n["dependsOn"]]))
+        if "published" in link:
+            row = conn.execute("SELECT * FROM requirement WHERE id=? AND deleted_at=''", (link["id"],)).fetchone()
+            check(row and all(row[k] == v for k, v in link["published"].items()),
+                  "看板卡片已被修改或移除，未覆盖看板内容")
+            if fields == link["published"]:
+                continue
+            conn.execute("""UPDATE requirement SET title=?,detail=?,priority=?,stage=?,depends_on=?,updated=?
+                            WHERE id=?""", (*fields.values(), now, link["id"]))
+            conn.execute("UPDATE wb_main_agent SET requirement_title=? WHERE requirement_id=?",
+                         (n["title"], link["id"]))
+        else:
+            conn.execute("""INSERT INTO requirement
+                (title,detail,priority,stage,depends_on,id,status,plan_group,plan_key,project_repo,position,created,updated)
+                VALUES (?,?,?,?,?,?,'backlog',?,?,?,?,?,?)""",
+                         (*fields.values(), link["id"], state["group"], link["key"], repo,
+                          kanban._next_position(conn, "backlog"), now, now))
+        changed.append(n["id"])
+        link["published"] = fields
+        link["acceptance"] = n["acceptance"]
+    if changed:
+        # Reuse only this plan's backlog slots. Preserve other projects and active tasks.
+        slots = {r["id"]: r["position"] for r in conn.execute(
+            "SELECT id,position FROM requirement WHERE plan_group=? AND status='backlog' AND deleted_at=''",
+            (state["group"],))}
+        ids = [links[n["id"]]["id"] for n in ordered if links[n["id"]]["id"] in slots]
+        conn.executemany("UPDATE requirement SET position=? WHERE id=?",
+                         zip(sorted(slots[key] for key in ids), ids))
+    state.update(changed=changed, impacted=[key for key in state["impacted"]
+                                          if key in items and items[key]["kind"] == "requirement"
+                                          and items[key]["status"] != "confirmed"],
+                 removed=[], undo=None)
+
+
+def read(conn, repo, revision=None):
+    row = conn.execute("SELECT snapshot FROM panorama WHERE repo=? AND revision<=? ORDER BY revision DESC LIMIT 1",
+                       (repo, revision if revision is not None else 2**62)).fetchone()
+    if row:
+        return json.loads(row[0])
+    return dict(repo=repo, revision=0, nodes=[], links={}, messages=[], changed=[], impacted=[],
+                removed=[], group=uuid4().hex[:12], undo=None)
+
+
+def view(conn, state):
+    cards = {}
+    for key, link in state["links"].items():
+        card = conn.execute("""SELECT r.id,r.status,COALESCE(NULLIF(a.worktree_path,''),r.worktree) AS worktree,
+                              r.deleted_at,a.id AS agent
+                              FROM requirement r LEFT JOIN wb_main_agent a ON r.id=a.requirement_id
+                              WHERE r.id=?""", (link["id"],)).fetchone()
+        if card:
+            cards[key] = dict(card, tasks=[dict(t) for t in conn.execute(
+                "SELECT title,status FROM wb_main_agent_task WHERE agent_id=?", (card["agent"],))])
+    history = [dict(r) for r in conn.execute(
+        "SELECT revision,action,created FROM panorama WHERE repo=? ORDER BY revision DESC", (state["repo"],))]
+    return dict(state, cards=cards, history=history, source=kanban.board_source(conn, state["repo"]))
+
+
+def current(conn, body=None):
+    repo = kanban.get_board_settings(conn)["repo"]
+    state = read(conn, repo)
+    if body and (repo != body.repo or state["revision"] != body.revision):
+        raise HTTPException(409, "看板项目或版本已变化，请刷新后重试")
+    return state
+
+
+def register(app, connect, model_session, provider_error):
+    @app.get("/api/panorama")
+    def get_plan(revision: int | None = None):
+        with connect() as conn:
+            state = current(conn)
+            return view(conn, state if revision is None else read(conn, state["repo"], revision))
+
+    @app.post("/api/panorama")
+    def update_plan(body: Action, request: Request):
+        if body.action == "chat":
+            with connect() as conn:
+                snapshot = current(conn, body)
+            from panorama_ai import analyze
+            check(body.text.strip() or body.document, "请输入需求或选择文档")
+            session = model_session(request, body.connection)
+            try:
+                answer = analyze(session, snapshot["nodes"], snapshot["messages"], body.text,
+                                 body.focus, body.document)
+                proposal = TypeAdapter(list[Node]).validate_python(answer["nodes"])
+            except ValidationError:
+                raise HTTPException(422, "模型返回的需求节点格式有误，请重试") from None
+            except (httpx.HTTPError, providers.ProviderError) as error:
+                raise HTTPException(502, provider_error(error)) from None
+            except ValueError as error:
+                raise HTTPException(422, str(error)) from None
+        with connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            state = current(conn, body)
+            if body.action == "undo":
+                check(state["undo"] is not None, "没有可撤销的更改")
+                previous = read(conn, body.repo, state["undo"])
+                previous["changed"], previous["impacted"] = affected(state["nodes"], previous["nodes"])
+                state = previous
+            else:
+                state["undo"] = body.revision
+                if body.action == "confirm":
+                    confirm(state, body.ids)
+                elif body.action == "sync":
+                    publish(conn, state)
+                    if not state["changed"]:
+                        return view(conn, current(conn, body)) | {"changed": []}
+                elif body.action == "edit":
+                    revise(state, [n.model_dump() for n in body.nodes])
+                else:
+                    revise(state, [n.model_dump() for n in proposal], True)
+                    label = (body.document or {}).get("name", "")
+                    state["messages"] = (state["messages"] + [
+                        dict(role="user", content=(label + "\n" + body.text).strip()),
+                        dict(role="assistant", content=answer["reply"])])[-30:]
+            state["revision"] = body.revision + 1
+            conn.execute("INSERT INTO panorama VALUES (?,?,?,?,?)",
+                         (body.repo, state["revision"], body.action, kanban._now(),
+                          json.dumps(state, ensure_ascii=False)))
+            return view(conn, state)

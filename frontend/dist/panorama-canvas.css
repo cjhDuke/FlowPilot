@@ -1,0 +1,621 @@
+.pnc-root {
+  --pnc-ink: #17223b;
+  --pnc-muted: #68768f;
+  --pnc-line: #c7d2e2;
+  --pnc-blue: #426edb;
+  --pnc-blue-soft: #eaf0ff;
+  --pnc-green: #25836a;
+  --pnc-green-soft: #e7f6f1;
+  --pnc-amber: #a66a14;
+  --pnc-amber-soft: #fff3dd;
+  --pnc-orange: #e87529;
+  position: relative;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  color: var(--pnc-ink);
+  font-family: inherit;
+  background-color: #f5f8fc;
+  background-image:
+    radial-gradient(circle at 14% 12%, rgba(92, 135, 223, 0.1), transparent 30%),
+    radial-gradient(circle at 88% 82%, rgba(74, 164, 141, 0.07), transparent 28%),
+    linear-gradient(rgba(92, 112, 146, 0.055) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(92, 112, 146, 0.055) 1px, transparent 1px);
+  background-size: auto, auto, 24px 24px, 24px 24px;
+  isolation: isolate;
+}
+
+.pnc-root *,
+.pnc-root *::before,
+.pnc-root *::after {
+  box-sizing: border-box;
+}
+
+.pnc-viewport {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+
+.pnc-root.is-panning .pnc-viewport {
+  cursor: grabbing;
+}
+
+.pnc-world {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transform-origin: 0 0;
+  will-change: transform;
+}
+
+.pnc-layer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.pnc-stage-layer {
+  z-index: 0;
+}
+
+.pnc-wire-layer {
+  z-index: 1;
+}
+
+.pnc-stage-bg {
+  fill: rgba(255, 255, 255, 0.2);
+  stroke: rgba(117, 136, 167, 0.1);
+  stroke-width: 1;
+}
+
+.pnc-stage-bg.is-parallel {
+  fill: rgba(234, 240, 255, 0.26);
+  stroke: rgba(83, 117, 198, 0.12);
+}
+
+.pnc-stage-rule {
+  stroke: rgba(146, 161, 185, 0.17);
+  stroke-width: 1;
+  stroke-dasharray: 3 8;
+}
+
+.pnc-stage-chip {
+  fill: rgba(255, 255, 255, 0.88);
+  stroke: rgba(157, 171, 193, 0.3);
+  stroke-width: 1;
+}
+
+.pnc-stage-chip.is-parallel {
+  fill: rgba(237, 243, 255, 0.95);
+  stroke: rgba(66, 110, 219, 0.2);
+}
+
+.pnc-stage-dot {
+  fill: #8b9ab1;
+}
+
+.pnc-stage-band:has(.is-parallel) .pnc-stage-dot {
+  fill: var(--pnc-blue);
+}
+
+.pnc-stage-text {
+  fill: #5f6e86;
+  font-size: 12px;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+}
+
+.pnc-tree-link,
+.pnc-dependency-link {
+  fill: none;
+  vector-effect: non-scaling-stroke;
+  transition: stroke 160ms ease, stroke-width 160ms ease, opacity 160ms ease;
+}
+
+.pnc-tree-link {
+  stroke: #becbdb;
+  stroke-width: 1.8;
+}
+
+.pnc-tree-link.is-related {
+  stroke: #7897d6;
+  stroke-width: 2.4;
+}
+
+.pnc-dependency-link {
+  stroke: #7890b1;
+  stroke-width: 1.8;
+  stroke-dasharray: 6 5;
+  opacity: 0.78;
+}
+
+.pnc-dependency-link.is-related {
+  stroke: var(--pnc-blue);
+  stroke-width: 2.4;
+  opacity: 1;
+}
+
+.pnc-dependency-link.is-changed {
+  stroke: var(--pnc-orange);
+  stroke-width: 2.4;
+  opacity: 1;
+}
+
+.pnc-arrow-head {
+  fill: #7890b1;
+}
+
+.pnc-arrow-head.is-active {
+  fill: var(--pnc-blue);
+}
+
+.pnc-arrow-head.is-changed {
+  fill: var(--pnc-orange);
+}
+
+.pnc-node {
+  position: absolute;
+  z-index: 2;
+  width: 224px;
+  height: 104px;
+  padding: 15px 15px 13px 17px;
+  overflow: hidden;
+  color: var(--pnc-ink);
+  background:
+    linear-gradient(145deg, rgba(255, 255, 255, 0.98), rgba(250, 252, 255, 0.96));
+  border: 1px solid #d9e1ed;
+  border-radius: 16px;
+  box-shadow:
+    0 1px 2px rgba(30, 49, 78, 0.05),
+    0 8px 24px rgba(49, 69, 102, 0.09);
+  cursor: grab;
+  outline: none;
+  transition:
+    border-color 150ms ease,
+    box-shadow 150ms ease,
+    opacity 150ms ease;
+}
+
+.pnc-node:hover {
+  border-color: #aebbd0;
+  box-shadow:
+    0 2px 3px rgba(30, 49, 78, 0.06),
+    0 12px 30px rgba(49, 69, 102, 0.14);
+}
+
+.pnc-node:focus-visible {
+  box-shadow:
+    0 0 0 3px rgba(66, 110, 219, 0.23),
+    0 12px 30px rgba(49, 69, 102, 0.14);
+}
+
+.pnc-node.is-selected {
+  border-color: var(--pnc-blue);
+  box-shadow:
+    0 0 0 3px rgba(66, 110, 219, 0.15),
+    0 15px 34px rgba(47, 86, 177, 0.2);
+}
+
+.pnc-node.is-dragging {
+  z-index: 5;
+  cursor: grabbing;
+  box-shadow:
+    0 0 0 4px rgba(66, 110, 219, 0.13),
+    0 20px 44px rgba(37, 60, 105, 0.23);
+}
+
+.pnc-node.is-locked {
+  cursor: default;
+}
+
+.pnc-node[data-status="excluded"] {
+  opacity: 0.58;
+  border-style: dashed;
+  background: #f3f5f8;
+}
+
+.pnc-node[data-status="deferred"] {
+  background: linear-gradient(145deg, #fffdfa, #fff8ee);
+}
+
+.pnc-node[data-status="confirmed"] {
+  border-color: #c8e0d8;
+}
+
+.pnc-node[data-status="confirmed"].is-selected {
+  border-color: var(--pnc-blue);
+}
+
+.pnc-node.is-changed {
+  border-color: #ee985d;
+  animation: pnc-change-glow 2.2s ease-in-out infinite;
+}
+
+.pnc-priority-rail {
+  position: absolute;
+  top: 17px;
+  bottom: 17px;
+  left: 0;
+  width: 3px;
+  background: #e3a347;
+  border-radius: 0 4px 4px 0;
+}
+
+.pnc-node[data-priority="high"] .pnc-priority-rail {
+  background: #e16c4f;
+}
+
+.pnc-node[data-priority="low"] .pnc-priority-rail {
+  background: #829bc4;
+}
+
+.pnc-kind-mark {
+  position: absolute;
+  top: 15px;
+  left: 16px;
+  display: grid;
+  width: 28px;
+  height: 28px;
+  place-items: center;
+  color: #496ba9;
+  font-size: 12px;
+  font-weight: 750;
+  background: #edf2fc;
+  border: 1px solid rgba(82, 115, 179, 0.12);
+  border-radius: 9px;
+}
+
+.pnc-kind-mark.is-goal {
+  color: #8d611d;
+  background: #fff3dc;
+  border-color: rgba(166, 106, 20, 0.13);
+}
+
+.pnc-kind-mark.is-module {
+  color: #326d83;
+  background: #e8f5f9;
+  border-color: rgba(50, 109, 131, 0.12);
+}
+
+.pnc-node-main {
+  display: flex;
+  min-width: 0;
+  height: 100%;
+  padding-left: 40px;
+  flex-direction: column;
+}
+
+.pnc-node-heading {
+  display: flex;
+  min-height: 20px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pnc-kind-label {
+  color: var(--pnc-muted);
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.08em;
+}
+
+.pnc-change-flag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: #b15a1f;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.pnc-change-flag i {
+  width: 6px;
+  height: 6px;
+  background: var(--pnc-orange);
+  border-radius: 50%;
+  box-shadow: 0 0 0 3px rgba(232, 117, 41, 0.13);
+}
+
+.pnc-node-title {
+  display: -webkit-box;
+  margin-top: 3px;
+  overflow: hidden;
+  color: #1b2942;
+  font-size: 14px;
+  font-weight: 680;
+  line-height: 1.35;
+  letter-spacing: -0.01em;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.pnc-node-meta {
+  display: flex;
+  min-width: 0;
+  margin-top: auto;
+  align-items: center;
+  gap: 6px;
+}
+
+.pnc-status,
+.pnc-stage-label,
+.pnc-priority {
+  display: inline-flex;
+  height: 20px;
+  align-items: center;
+  white-space: nowrap;
+  font-size: 10px;
+  font-weight: 650;
+  line-height: 1;
+  border-radius: 7px;
+}
+
+.pnc-status {
+  padding: 0 7px;
+  color: #3e5f9b;
+  background: #ebf1fd;
+}
+
+.pnc-status.is-confirmed {
+  color: var(--pnc-green);
+  background: var(--pnc-green-soft);
+}
+
+.pnc-status.is-deferred {
+  color: var(--pnc-amber);
+  background: var(--pnc-amber-soft);
+}
+
+.pnc-status.is-excluded {
+  color: #657084;
+  background: #e9edf2;
+}
+
+.pnc-stage-label {
+  color: #79859a;
+}
+
+.pnc-priority {
+  margin-left: auto;
+  padding: 0 5px;
+  color: #788398;
+  background: #f0f3f8;
+}
+
+.pnc-priority.is-high {
+  color: #b6543e;
+  background: #fff0eb;
+}
+
+.pnc-priority.is-medium {
+  color: #996a25;
+  background: #fff5e4;
+}
+
+.pnc-controls {
+  position: absolute;
+  z-index: 10;
+  top: 16px;
+  right: 16px;
+  display: flex;
+  height: 40px;
+  align-items: center;
+  padding: 4px;
+  background: rgba(255, 255, 255, 0.9);
+  border: 1px solid rgba(174, 187, 207, 0.56);
+  border-radius: 12px;
+  box-shadow: 0 8px 24px rgba(42, 62, 92, 0.11);
+  backdrop-filter: blur(14px);
+}
+
+.pnc-controls button {
+  height: 30px;
+  color: #42516a;
+  font: inherit;
+  background: transparent;
+  border: 0;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: color 130ms ease, background-color 130ms ease;
+}
+
+.pnc-controls button:hover {
+  color: #234fa9;
+  background: #edf2fc;
+}
+
+.pnc-controls button:focus-visible {
+  outline: 2px solid rgba(66, 110, 219, 0.62);
+  outline-offset: 1px;
+}
+
+.pnc-icon-button {
+  width: 30px;
+  padding: 0;
+  font-size: 20px !important;
+  line-height: 1;
+}
+
+.pnc-zoom-value {
+  width: 47px;
+  color: #536078;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+  text-align: center;
+}
+
+.pnc-control-divider {
+  width: 1px;
+  height: 20px;
+  margin: 0 4px;
+  background: #dde4ee;
+}
+
+.pnc-fit-button {
+  display: inline-flex;
+  padding: 0 9px !important;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px !important;
+  font-weight: 650;
+}
+
+.pnc-legend {
+  position: absolute;
+  z-index: 9;
+  bottom: 16px;
+  left: 16px;
+  display: flex;
+  height: 34px;
+  align-items: center;
+  gap: 12px;
+  padding: 0 12px;
+  color: #6d7a90;
+  font-size: 10px;
+  font-weight: 600;
+  background: rgba(255, 255, 255, 0.86);
+  border: 1px solid rgba(181, 192, 209, 0.48);
+  border-radius: 11px;
+  box-shadow: 0 5px 18px rgba(45, 62, 91, 0.07);
+  backdrop-filter: blur(12px);
+}
+
+.pnc-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.pnc-legend-line {
+  display: inline-block;
+  width: 18px;
+  height: 0;
+  border-top: 2px solid #b2c0d3;
+}
+
+.pnc-legend-line.is-dependency {
+  border-top-color: #7890b1;
+  border-top-style: dashed;
+}
+
+.pnc-legend-dot {
+  width: 7px;
+  height: 7px;
+  background: #6d8fdb;
+  border-radius: 50%;
+}
+
+.pnc-legend-dot.is-confirmed {
+  background: #3e9a81;
+}
+
+.pnc-legend-dot.is-deferred {
+  background: #d09239;
+}
+
+.pnc-legend-separator {
+  width: 1px;
+  height: 16px;
+  background: #dce3ed;
+}
+
+.pnc-canvas-tip {
+  position: absolute;
+  z-index: 8;
+  bottom: 18px;
+  right: 12px;
+  padding: 7px 11px;
+  color: #718097;
+  font-size: 10px;
+  font-weight: 550;
+  white-space: nowrap;
+  background: rgba(245, 248, 252, 0.78);
+  border-radius: 9px;
+  backdrop-filter: blur(8px);
+}
+
+.pnc-busy-pill {
+  position: absolute;
+  z-index: 12;
+  top: 17px;
+  left: 50%;
+  display: inline-flex;
+  height: 34px;
+  padding: 0 13px;
+  align-items: center;
+  gap: 7px;
+  color: #315aa9;
+  font-size: 11px;
+  font-weight: 650;
+  background: rgba(240, 245, 255, 0.94);
+  border: 1px solid rgba(66, 110, 219, 0.2);
+  border-radius: 11px;
+  box-shadow: 0 8px 24px rgba(54, 82, 143, 0.12);
+  transform: translateX(-50%);
+}
+
+.pnc-busy-pill i {
+  width: 11px;
+  height: 11px;
+  border: 2px solid rgba(66, 110, 219, 0.24);
+  border-top-color: var(--pnc-blue);
+  border-radius: 50%;
+  animation: pnc-spin 800ms linear infinite;
+}
+
+@keyframes pnc-change-glow {
+  0%,
+  100% {
+    box-shadow:
+      0 0 0 2px rgba(232, 117, 41, 0.09),
+      0 9px 26px rgba(194, 104, 40, 0.12);
+  }
+  50% {
+    box-shadow:
+      0 0 0 5px rgba(232, 117, 41, 0.14),
+      0 11px 30px rgba(194, 104, 40, 0.17);
+  }
+}
+
+@keyframes pnc-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (max-width: 720px) {
+  .pnc-canvas-tip,
+  .pnc-legend {
+    display: none;
+  }
+
+  .pnc-controls {
+    top: 10px;
+    right: 10px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pnc-node,
+  .pnc-tree-link,
+  .pnc-dependency-link,
+  .pnc-controls button {
+    transition: none;
+  }
+
+  .pnc-node.is-changed,
+  .pnc-busy-pill i {
+    animation: none;
+  }
+}

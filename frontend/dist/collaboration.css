@@ -1465,6 +1465,29 @@
   color:#375271;font:10.5px/1.5 Consolas,monospace;
 }
 .github-pr-file-row small{font-size:10px;white-space:nowrap}
+.github-pr-file-card{
+  border:1px solid #e3edf8;border-radius:10px;background:#fbfdff;overflow:hidden;
+}
+.github-pr-file-card+.github-pr-file-card{margin-top:6px}
+.github-pr-file-card>summary{list-style:none;cursor:pointer}
+.github-pr-file-card>summary::-webkit-details-marker{display:none}
+.github-pr-file-card>.github-pr-file-row{
+  grid-template-columns:minmax(0,1fr) auto auto auto auto;border-radius:0;
+}
+.github-pr-file-toggle{
+  padding:2px 6px;border-radius:6px;background:#eef4fb;color:#37649d;
+  font-size:9.5px;white-space:nowrap;
+}
+.github-pr-diff{
+  margin:0;padding:9px 0;border-top:1px solid #e3edf8;background:#fff;
+  color:#334d6d;font:10.5px/1.55 Consolas,"Courier New",monospace;
+  overflow:auto;max-height:360px;white-space:pre;
+}
+.github-pr-diff-line{display:block;min-width:max-content;padding:0 10px}
+.github-pr-diff-line.add{background:#ecf8ef;color:#206b3f}
+.github-pr-diff-line.del{background:#fff0ed;color:#a53e32}
+.github-pr-diff-line.hunk{background:#edf4ff;color:#2d5ca6;font-weight:600}
+.github-pr-diff-line.meta{background:#f5f7fa;color:#6a7d94}
 .gh-file-status{padding:1px 6px;border-radius:999px;background:#edf2f8;color:#5d7189;font-size:9.5px;white-space:nowrap}
 .gh-file-status.added{background:#e8f5ed;color:#2f7250}
 .gh-file-status.removed{background:#fbe9e6;color:#a13e32}

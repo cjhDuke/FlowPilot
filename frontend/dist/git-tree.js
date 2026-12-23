@@ -137,7 +137,7 @@ function upstreamUpdateSummary(info) {
   ].filter(Boolean).join(' · ')
 }
 
-function readRecent() {
+export function readRecent() {
   try {
     const value = JSON.parse(localStorage.getItem(RECENT_KEY) || '[]')
     return Array.isArray(value) ? value.filter(item => typeof item === 'string').slice(0, 6) : []
@@ -146,7 +146,7 @@ function readRecent() {
   }
 }
 
-function rememberRecent(path) {
+export function rememberRecent(path) {
   if (!path) return readRecent()
   const next = [path, ...readRecent().filter(item => item !== path)].slice(0, 6)
   try {
@@ -157,7 +157,7 @@ function rememberRecent(path) {
   return next
 }
 
-function readLastRepo() {
+export function readLastRepo() {
   let stored = ''
   try {
     stored = localStorage.getItem(LAST_REPO_KEY) || ''
@@ -167,7 +167,7 @@ function readLastRepo() {
   return preferredRepoPath(stored, readRecent())
 }
 
-function rememberLastRepo(path) {
+export function rememberLastRepo(path) {
   try {
     if (path) localStorage.setItem(LAST_REPO_KEY, path)
     else localStorage.removeItem(LAST_REPO_KEY)
@@ -236,7 +236,7 @@ export function watchUpstreamMain(request, repo, {isCurrent, onStatus, onFetch, 
   }
 }
 
-function forgetRecent(path) {
+export function forgetRecent(path) {
   const next = removeRecentPath(readRecent(), path)
   try {
     if (next.length) localStorage.setItem(RECENT_KEY, JSON.stringify(next))
@@ -376,6 +376,33 @@ function rememberTopologyCache(key, data, at = Date.now()) {
   TOPOLOGY_CACHE.set(key, {data, at})
   while (TOPOLOGY_CACHE.size > TOPOLOGY_CACHE_LIMIT) {
     TOPOLOGY_CACHE.delete(TOPOLOGY_CACHE.keys().next().value)
+  }
+}
+
+const pendingTopology = new Map()
+
+export function loadTopology(request, path, integration, focus, scope, force = false) {
+  const key = topologyCacheKey(path, integration, focus, scope)
+  if (!force && pendingTopology.has(key)) return pendingTopology.get(key)
+  const pending = request('/git/topology' + withRepo(path, {
+    integration, branches: focus, scope,
+  })).then(graph => {
+    if (pendingTopology.get(key) === pending) rememberTopologyCache(key, graph)
+    return graph
+  }).finally(() => {
+    if (pendingTopology.get(key) === pending) pendingTopology.delete(key)
+  })
+  pendingTopology.set(key, pending)
+  return pending
+}
+
+export function preloadTopology(request, path) {
+  if (!path) return
+  const integration = readIntegration(path)
+  const focus = readFocus(path)?.branches || []
+  const cached = readTopologyCache(topologyCacheKey(path, integration, focus, 'all'))
+  if (!cached || Date.now() - cached.at >= TOPOLOGY_CACHE_TTL) {
+    loadTopology(request, path, integration, focus, 'all').catch(() => {})
   }
 }
 
@@ -4159,18 +4186,13 @@ export function createGitTree(React, glass, request, Choice) {
           + '确认后才执行真实操作。'))))
   }
 
-  return function GitTree({models}) {
+  return function GitTree({models, path, githubStatus, loadGitHubStatus, onOpenPath}) {
     const [mode, setMode] = useState('topology')
-    const [path, setPath] = useState(readLastRepo)
     const [integration, setIntegration] = useState(
       () => readIntegration(path || '__current__'))
     const [focusState, setFocusState] = useState(() =>
       readFocus(path || '__current__') || {mode: 'solo', branches: []})
     const [scope, setScope] = useState('all')
-    const [chooser, setChooser] = useState(false)
-    const [customPath, setCustomPath] = useState(false)
-    const [draft, setDraft] = useState(path)
-    const [recent, setRecent] = useState(readRecent)
     const [topo, setTopo] = useState(() => {
       const key = topologyCacheKey(
         path, integration, focusState?.branches || [], scope,
@@ -4183,7 +4205,6 @@ export function createGitTree(React, glass, request, Choice) {
     const [refreshing, setRefreshing] = useState(false)
     const [selectedCommit, setSelectedCommit] = useState('')
     const [notice, setNotice] = useState('')
-    const [githubStatus, setGithubStatus] = useState(null)
     const [githubPulls, setGithubPulls] = useState([])
     const [githubOpen, setGithubOpen] = useState(false)
     const [githubInitialView, setGithubInitialView] = useState('list')
@@ -4195,30 +4216,6 @@ export function createGitTree(React, glass, request, Choice) {
     const dataKey = useRef([path, integration].join('|'))
     const lastTopology = useRef(topo)
     const upstreamNotified = useRef('')
-    const repoSelection = useRef(0)
-    const selection = repoSelection.current
-
-    function githubStatusFailure(problem) {
-      return {
-        configured: false, connected: false, needs_reconnect: false,
-        account: null, repository: null,
-        origin_repository: null, upstream_repository: null, fork: null,
-        upstream_url: '', upstream_required: false,
-        repository_error: problemText(problem),
-        proxy_enabled: false, storage: 'windows-dpapi',
-      }
-    }
-
-    async function loadGitHubStatus() {
-      let status
-      try {
-        status = await request('/github/status' + withRepo(path))
-      } catch (problem) {
-        status = githubStatusFailure(problem)
-      }
-      if (repoSelection.current === selection) setGithubStatus(status)
-      return status
-    }
 
     function openGitHub(view = 'list', options = {}) {
       setGithubInitialView(view)
@@ -4250,7 +4247,6 @@ export function createGitTree(React, glass, request, Choice) {
       }
       if (cached?.data && refresh === 0
           && Date.now() - cached.at < TOPOLOGY_CACHE_TTL) {
-        setChooser(false)
         setBusy(false)
         const next = reconcileFocus(focusState, cached.data)
         if (next !== focusState
@@ -4262,14 +4258,10 @@ export function createGitTree(React, glass, request, Choice) {
         return undefined
       }
       setBusy(true)
-      request('/git/topology' + withRepo(path, {
-        integration, branches: focus, scope,
-      })).then(graph => {
+      loadTopology(request, path, integration, focus, scope, refresh > 0).then(graph => {
         if (!live) return
         lastTopology.current = graph
         setTopo(graph)
-        rememberTopologyCache(cacheKey, graph)
-        setChooser(false)
         const next = reconcileFocus(focusState, graph)
         if (next !== focusState
             && (next.mode !== focusMode
@@ -4306,27 +4298,6 @@ export function createGitTree(React, glass, request, Choice) {
       return () => { live = false }
     }, [path, integration, focusState, scope, refresh])
 
-    useEffect(() => {
-      let live = true
-      let retryTimer
-      setGithubPulls([])
-      setGithubStatus(null)
-      async function checkStatus() {
-        try {
-          const status = await request('/github/status' + withRepo(path))
-          if (live && repoSelection.current === selection) setGithubStatus(status)
-        } catch (problem) {
-          if (!live || repoSelection.current !== selection) return
-          setGithubStatus(githubStatusFailure(problem))
-          retryTimer = window.setTimeout(checkStatus, UPSTREAM_POLL_MS)
-        }
-      }
-      checkStatus()
-      return () => {
-        live = false
-        window.clearTimeout(retryTimer)
-      }
-    }, [path, selection])
 
     useEffect(() => {
       let live = true
@@ -4365,25 +4336,6 @@ export function createGitTree(React, glass, request, Choice) {
       return () => window.clearTimeout(timer)
     }, [notice])
 
-    function applyPath(value) {
-      const next = String(value ?? draft).trim()
-      const key = next || '__current__'
-      setDraft(next)
-      setCustomPath(false)
-      if (path === next) setRefresh(v => v + 1)
-      else {
-        repoSelection.current += 1
-        setGithubStatus(null)
-        setUpstreamUpdate(null)
-        setNotice('')
-      }
-      setIntegration(readIntegration(key))
-      setFocusState(readFocus(key) || {mode: 'solo', branches: []})
-      setScope('all')
-      setPath(next)
-      rememberLastRepo(next)
-      setRecent(rememberRecent(next))
-    }
 
     function chooseIntegration(value) {
       setIntegration(value)
@@ -4400,14 +4352,6 @@ export function createGitTree(React, glass, request, Choice) {
     const openGithubPullCount = githubPulls.filter(
       pull => pull.state === 'open' && !pull.merged,
     ).length
-    const recentItems = useMemo(() => [
-      ...recent.map(item => ({
-        value: item,
-        label: item.length > 58 ? `…${item.slice(-56)}` : item,
-        removable: true,
-      })),
-      {value: '__manual__', label: '输入其他路径…', removable: false},
-    ], [recent])
     const localMainDifference = useMemo(() => {
       const refs = new Map((topo?.refs || [])
         .filter(ref => ref.group === 'branch' || ref.group === 'remote')
@@ -4437,7 +4381,7 @@ export function createGitTree(React, glass, request, Choice) {
       setUpstreamUpdate(null)
       if (!githubStatus?.connected || !forkReady) return
       return watchUpstreamMain(request, path, {
-        isCurrent: () => repoSelection.current === selection,
+        isCurrent: () => true,
         onStatus(result) {
           const refs = lastTopology.current?.refs
           const tracking = refs?.find(ref => ref.group === 'remote'
@@ -4468,7 +4412,7 @@ export function createGitTree(React, glass, request, Choice) {
             + `${problemText(problem)}。将按轮询间隔重试。`)
         },
       })
-    }, [path, selection, githubStatus?.connected, forkReady])
+    }, [path, githubStatus?.connected, forkReady])
     const prNeedsUpstream = !!githubStatus && !githubStatus.repository_error && !forkReady
       && githubStatus.upstream_required === true
     const integrationItems = useMemo(() => [
@@ -4480,12 +4424,7 @@ export function createGitTree(React, glass, request, Choice) {
     return h('section', {className: 'git-view'},
       h('div', {className: 'git-view-head'},
         h('div', {className: 'git-repo-line'},
-          btn(topo?.name ? topo.name + '  ▾' : (busy ? '正在读取仓库…' : '选择仓库'),
-            () => {
-              setChooser(!chooser)
-              setCustomPath(false)
-            },
-            {icon: icons.folder, title: topo?.path || '打开仓库', 'aria-expanded': chooser}),
+          h('strong', {title: path}, topo?.name || path.split(/[\\/]/).pop()),
 
           topo && h('span', {className: 'git-integration'},
             h(Choice, {items: integrationItems, value: integration,
@@ -4511,21 +4450,6 @@ export function createGitTree(React, glass, request, Choice) {
             {value: 'topology', label: '开发拓扑'},
             {value: 'history', label: '提交历史'},
           ], value: mode, onValueChange: setMode}),
-          btn(
-            h('span', {className: 'gh-account-chip-content'},
-              h('span', {className: 'gh-account-dot', 'aria-hidden': true}),
-              githubStatus?.connected && githubStatus.account?.avatar_url
-                && h('img', {src: githubStatus.account.avatar_url, alt: ''}),
-              githubStatus?.connected
-                ? `@${githubStatus.account?.login || 'GitHub'}`
-                : githubStatus?.needs_reconnect ? '重新登录 GitHub' : '连接 GitHub'),
-            () => openGitHub('connect', {loginOnly: true}),
-            {size: 'sm',
-              className: 'gh-account-chip' + (githubStatus?.connected ? ' on' : ''),
-              title: githubStatus?.connected
-                ? 'GitHub 已登录，点击查看账号与登录设置'
-                : '登录 GitHub',
-              'aria-label': 'GitHub 登录状态'}),
           btn(prNeedsUpstream ? '配置原始仓库'
             : githubStatus?.connected && githubStatus.repository && openGithubPullCount
               ? `PR · ${openGithubPullCount}` : 'PR',
@@ -4548,36 +4472,6 @@ export function createGitTree(React, glass, request, Choice) {
             'aria-label': '刷新 Git 信息', 'aria-busy': refreshing,
             title: refreshing ? '正在刷新 Git 信息…' : '刷新 Git 信息',
           }))),
-      (chooser || error) && h('form', {className: 'git-repo-form',
-        onSubmit: event => { event.preventDefault(); applyPath() }},
-      h('span', {className: 'git-repo-form-icon'}, icons.folder),
-      (customPath || recent.length === 0) && h(Input, {
-        className: 'git-repo-input', value: draft, onValueChange: setDraft,
-        autoFocus: true, placeholder: topo?.path || '输入任意 Git 仓库或 worktree 文件夹路径',
-        'aria-label': '仓库文件夹路径'}),
-      !customPath && recent.length > 0 && h(Choice, {
-        className: 'git-repo-recent', items: recentItems,
-        value: recent.includes(path) ? path : '',
-        placeholder: '选择最近仓库',
-        onValueChange: value => {
-          if (value === '__manual__') {
-            setCustomPath(true)
-            setDraft(path || '')
-          } else {
-            applyPath(value)
-          }
-        },
-        onItemRemove: value => {
-          if (!window.confirm(`确定从最近仓库中移除该路径吗？\n\n${value}\n\n`
-            + '只删除历史记录，不会删除磁盘目录，也不会切换当前仓库。')) return
-          setRecent(forgetRecent(value))
-          if (draft === value) setDraft('')
-        },
-        'aria-label': '最近仓库',
-      }),
-      (customPath || recent.length === 0) && h(Button, {
-        type: 'submit', variant: 'filled', size: 'md',
-      }, '打开')),
       error && h('p', {className: 'git-error', role: 'alert'}, error),
       notice && h('p', {className: 'git-notice', role: 'status'}, notice),
       busy && !topo && h('p', {className: 'git-empty'}, '正在读取仓库拓扑…'),
@@ -4585,7 +4479,7 @@ export function createGitTree(React, glass, request, Choice) {
         repo: path, data: topo,
         focus: focusState?.branches || [], focusMode: focusState?.mode || 'solo', scope,
         onFocus: chooseFocus, onScope: setScope,
-        onChanged: () => setRefresh(value => value + 1), onNotify: setNotice, onOpenPath: applyPath,
+        onChanged: () => setRefresh(value => value + 1), onNotify: setNotice, onOpenPath,
         selectedCommit, onSelectCommit: setSelectedCommit, models,
         githubPulls, onOpenGitHub: openGitHub,
         originRepoName: githubStatus?.origin_repository?.full_name || '',

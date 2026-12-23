@@ -51,14 +51,16 @@ def batch(tmp_path_factory, monkeypatch):
 
 def passed(session, report, **kw):
     tree = ca.triage._git(session["worktree_path"], "write-tree").strip()
-    report.update(status="passed", tree=tree, summary="既有失败", tests=[
-        {"file": "test.py", "status": "deferred", "failures": [{"id": "old", "kind": "related"}]},
+    report.update(status="passed", tree=tree, summary="通过", tests=[
+        {"file": "test.py", "status": "passed", "failures": []},
     ])
     kw["event"]("验证完成", report["summary"])
     return tree
 
 
 @pytest.mark.parametrize("test", [
+    {"status": "deferred", "failures": [{"kind": "related"}]},
+    {"status": "passed", "timed_out": True},
     {"status": "blocked"}, {"status": "skipped"}, {"status": "deferred", "failures": []},
     {"status": "deferred", "failures": [{"kind": "unknown"}]},
 ])
@@ -96,7 +98,7 @@ def test_pause_resume_retry_and_terminate(batch, monkeypatch):
     assert not batch.jobs and not batch.merged
 
 
-def test_repair_budget(batch, monkeypatch):
+def test_auto_failure_stops_without_repair(batch, monkeypatch):
     calls = []
 
     def fail(session, report, **kw):
@@ -112,7 +114,7 @@ def test_repair_budget(batch, monkeypatch):
     monkeypatch.setattr(ca, "run_cli_harness", repair)
     monkeypatch.setattr(ca, "_build_env_overrides", lambda *a: {})
     batch.jobs.pop()()
-    assert len(calls) == 2 and all("test_x" in p for p in calls), batch.detail()
+    assert not calls, batch.detail()
     assert batch.detail()["session"]["last_error"] == "新增失败"
     assert not batch.merged and not batch.jobs
 

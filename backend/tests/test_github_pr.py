@@ -743,12 +743,23 @@ def test_pull_detail_collects_commits_files_reviews_comments_and_checks(service)
     assert detail["commits"][0]["short"] == "c" * 7
     assert detail["commits"][0]["author"]["login"] == "alice"
     assert detail["files"][0]["filename"] == "frontend/dist/git-tree.js"
+    assert detail["files"][0]["patch"] == "@@ -1 +1 @@"
+    assert detail["files"][0]["patch_truncated"] is False
     assert detail["reviews"][0]["state"] == "APPROVED"
     assert [item["kind"] for item in detail["comments"]] == ["issue", "review"]
     assert detail["comments"][1]["path"] == "README.md"
     assert detail["checks"]["state"] == "success"
     assert detail["checks"]["statuses"][0]["context"] == "ci/test"
     assert detail["warnings"]
+
+
+def test_normalize_file_marks_truncated_patch():
+    file = github_pr._normalize_file({
+        "filename": "large.txt",
+        "patch": "x" * (github_pr.PATCH_LIMIT + 1),
+    })
+    assert len(file["patch"]) == github_pr.PATCH_LIMIT
+    assert file["patch_truncated"] is True
 
 
 def test_pull_checks_endpoint_returns_ci_feedback_summary(service):

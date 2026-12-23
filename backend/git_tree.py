@@ -9,6 +9,7 @@ import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 from uuid import uuid4
@@ -1173,8 +1174,11 @@ def _operation_kind(path):
                 return kind, label
         return "", ""
 
-    for marker, kind, label in _OPERATION_MARKERS:
-        raw = _text(_run(path, ["rev-parse", "--git-path", marker], check=False)).strip()
+    args = ["rev-parse"]
+    for marker, _, _ in _OPERATION_MARKERS:
+        args.extend(["--git-path", marker])
+    paths = _text(_run(path, args, check=False)).splitlines()
+    for raw, (_, kind, label) in zip(paths, _OPERATION_MARKERS):
         if not raw:
             continue
         marker_path = Path(raw)
@@ -3820,7 +3824,7 @@ def _branch_commits(base, main, branch):
     output = _text(_run(base, [
         "log", "--max-count=6",
         "--pretty=format:%H%x1f%h%x1f%P%x1f%an%x1f%aI%x1f%s%x1e",
-        f"{main}..{branch}",
+        f"{main}..{branch}", "--",
     ], check=False))
     rows = []
     for record in output.split("\x1e"):
@@ -3912,14 +3916,16 @@ def _ancestor_set_many(base, shas, limit=8000):
     return {line.strip() for line in output.splitlines() if line.strip()}
 
 
-def _merged_refnames(base, main_sha):
-    if not main_sha:
-        return set()
-    output = _text(_run(base, [
-        "for-each-ref", f"--merged={main_sha}", "--format=%(refname)",
-        "refs/heads", "refs/remotes",
-    ], check=False))
-    return {line.strip() for line in output.splitlines() if line.strip()}
+# Only cache immutable commit comparisons. Branch names, workspace state,
+# notes and upstream bindings are resolved again on every refresh.
+@lru_cache(maxsize=1024)
+def _topology_counts(base, left, right):
+    if left == right:
+        return 0, 0
+    counts = _text(_run(base, [
+        "rev-list", "--left-right", "--count", f"{left}...{right}", "--",
+    ])).split()
+    return int(counts[0]), int(counts[1])
 
 
 def topology(conn, repo=None, integration="", branch="", scope="all", branches=None):
@@ -3947,13 +3953,18 @@ def topology(conn, repo=None, integration="", branch="", scope="all", branches=N
     local = [item for item in branches if item["group"] == "branch"]
     remote = [item for item in branches if item["group"] == "remote"]
     main, main_sha = _integration_ref(info, integration)
-    merged_refs = _merged_refnames(base, main_sha)
     mainline = []
+    # One reachability walk covers all remotes. Use object IDs so a ref
+    # moving during the request cannot change the identity of a snapshot.
+    merged_tips = set(_text(_run(base, [
+        "for-each-ref", "--merged", main_sha, "--format=%(objectname)", "refs/remotes",
+    ])).splitlines())
     merged_remote_refs = [
         ref["name"] for ref in remote
         if ref["name"] != main and ref["name"].split("/", 1)[-1] != main
-        and f"refs/remotes/{ref['name']}" in merged_refs
+        and ref["sha"] in merged_tips
     ]
+    tips = {ref["name"]: ref["sha"] for ref in local + remote}
     output = _text(_run(base, [
         "log", "--first-parent", "--max-count=10",
         "--pretty=format:%H%x1f%h%x1f%P%x1f%an%x1f%aI%x1f%s%x1e", main,
@@ -3982,28 +3993,16 @@ def topology(conn, repo=None, integration="", branch="", scope="all", branches=N
         index, item = entry
         name = item["name"]
         tip = item["sha"]
-        refname = f"refs/heads/{name}" if item["group"] == "branch" else f"refs/remotes/{name}"
-        if tip == main_sha:
-            fork = main_sha
-            behind = ahead = 0
-            merged = True
-            lane_commits = []
-        else:
-            fork = _text(_run(base, ["merge-base", main_sha, tip], check=False)).strip()
-            counts = _text(_run(base, ["rev-list", "--left-right", "--count", f"{main_sha}...{tip}"],
-                                 check=False)).split()
-            behind, ahead = (map(int, counts) if len(counts) == 2 and all(v.isdigit() for v in counts)
-                             else (0, 0))
-            merged = (refname in merged_refs) or (ahead == 0 and bool(fork))
-            lane_commits = _branch_commits(base, main_sha, tip) if ahead > 0 else []
+        behind, ahead = _topology_counts(base, main_sha, tip)
+        merged = ahead == 0
+        fork = tip if merged else _text(_run(base, ["merge-base", main_sha, tip], check=False)).strip()
         worktree = next((wt for wt in worktrees if wt.get("branch") == name), None)
         upstream = upstreams.get(name, "") if item["group"] == "branch" else ""
         up_ahead = up_behind = 0
-        if upstream:
-            up_counts = _text(_run(base, ["rev-list", "--left-right", "--count",
-                                          f"{name}...{upstream}"], check=False)).split()
-            if len(up_counts) == 2 and all(value.isdigit() for value in up_counts):
-                up_ahead, up_behind = map(int, up_counts)
+        if upstream in tips:
+            up_ahead, up_behind = _topology_counts(base, tip, tips[upstream])
+        else:
+            upstream = ""
         pointers = [
             ref for ref in branches
             if ref["sha"] == tip
@@ -4031,7 +4030,7 @@ def topology(conn, repo=None, integration="", branch="", scope="all", branches=N
             "up_ahead": up_ahead,
             "up_behind": up_behind,
             "pointers": pointers,
-            "commits": lane_commits,
+            "commits": [] if merged else _branch_commits(base, main_sha, tip),
         }
 
     entries = [(index, item) for index, item in enumerate(local) if item["name"] != main]
@@ -4061,11 +4060,7 @@ def topology(conn, repo=None, integration="", branch="", scope="all", branches=N
             worktree["behind"] = matched_lane["behind"]
             worktree["ahead"] = matched_lane["ahead"]
         else:
-            counts = _text(_run(base, [
-                "rev-list", "--left-right", "--count", f"{main_sha}...{worktree['head']}",
-            ], check=False)).split()
-            if len(counts) == 2 and all(value.isdigit() for value in counts):
-                worktree["behind"], worktree["ahead"] = map(int, counts)
+            worktree["behind"], worktree["ahead"] = _topology_counts(base, main_sha, worktree["head"])
     lanes.sort(key=lambda lane: (lane["merged"], -lane["ahead"], lane["branch"].casefold()))
     all_lanes = lanes
     merged_local_refs = [lane["branch"] for lane in lanes if lane["merged"]]

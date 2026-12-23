@@ -21,6 +21,21 @@
 .ca-progress-head strong { margin-right: auto }
 .ca-progress small { display: block; margin-top: 6px; color: #526986 }
 .ca-progress .ca-error, .ca-error-card p { white-space: pre-wrap; overflow-wrap: anywhere }
+.ca-test-overview {
+  display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px;
+  margin: 8px 0; padding: 9px 11px; border-radius: 9px;
+  background: #eef4fb; color: #294b72;
+}
+.ca-test-overview > span, .ca-test-overview small { color: #58728f; font-size: 12px }
+.ca-test-overview small { flex-basis: 100%; font-variant-numeric: tabular-nums }
+.ca-test-meta, .ca-test-reason { display: block; font-variant-numeric: tabular-nums }
+.ca-test-reason { color: #8a4b10 }
+.ca-test-attempts { margin: 8px 0; padding: 8px 10px; border-left: 3px solid #c8d7e8; background: #f7f9fc }
+.ca-test-attempt + .ca-test-attempt { margin-top: 10px; padding-top: 10px; border-top: 1px solid #dce6f1 }
+.ca-test-attempt small { display: block; color: #58728f; font-variant-numeric: tabular-nums }
+.ca-test-attempt pre, .ca-test-output pre {
+  max-height: 15rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
+}
 .ca-result {
   display: grid; grid-template-columns: repeat(auto-fit,minmax(min(145px,100%),1fr));
   gap: 4px 12px; border-top: 1px solid #dbe5f1; padding: 8px 0;

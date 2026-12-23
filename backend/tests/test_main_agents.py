@@ -1291,6 +1291,141 @@ def test_main_agent_can_switch_current_session_to_full_access(tmp_path, monkeypa
     assert "规则限制为只读" in rejected.json()["detail"]
 
 
+@pytest.mark.parametrize("target_mode", ["full", "readonly"])
+def test_main_agent_permission_switch_resets_codex_session_and_keeps_history(
+    tmp_path, monkeypatch, target_mode,
+):
+    client, _ = service(tmp_path)
+    root, worktree, branch = repo_with_worktree(tmp_path)
+    requirement_id = insert_claimed_requirement(client, root, worktree, branch)
+    agent = client.post(f"{WORKBENCH}/main-agents/from-requirement/{requirement_id}").json()
+    monkeypatch.setattr(
+        cli_agents,
+        "list_agents",
+        lambda conn=None, probe_versions=False, refresh_models=False: codex_cli_agents(),
+    )
+    configured = client.put(
+        f"{WORKBENCH}/main-agent-rules/cli/codex",
+        json={
+            "enabled": True,
+            "source": "OpenAI",
+            "main_mode": "code",
+        },
+    )
+    assert configured.status_code == 200, configured.text
+    selected = client.put(
+        f"{WORKBENCH}/main-agents/{agent['id']}/executor",
+        json={"kind": "cli", "executor_id": "codex", "model": ""},
+    )
+    assert selected.status_code == 200, selected.text
+    calls = []
+
+    def run_turn(**kwargs):
+        calls.append(kwargs)
+        index = len(calls)
+        return {
+            "harness_type": "codex_app_server",
+            "external_session_id": kwargs["external_session_id"] or f"thread-{index}",
+            "external_turn_id": f"turn-{index}",
+            "reply": f"回复{index}",
+        }
+
+    monkeypatch.setattr(codex_main_agent, "run_turn", run_turn)
+    first = client.post(
+        f"{WORKBENCH}/main-agents/{agent['id']}/messages",
+        json={"content": "第一条消息"},
+    )
+    assert first.status_code == 202, first.text
+    detail = wait_for_main_agent(client, agent["id"])
+    assert detail["external_session_id"] == "thread-1"
+
+    changed = client.put(
+        f"{WORKBENCH}/main-agents/{agent['id']}/permissions",
+        json={"execution_mode": target_mode},
+    )
+    assert changed.status_code == 200, changed.text
+    changed_detail = changed.json()
+    assert changed_detail["execution_mode"] == target_mode
+    assert changed_detail["external_session_id"] == ""
+    assert changed_detail["external_turn_id"] == ""
+    assert changed_detail["status"] == "waiting"
+    assert changed_detail["run_status"] == "idle"
+
+    second = client.post(
+        f"{WORKBENCH}/main-agents/{agent['id']}/messages",
+        json={"content": "第二条消息"},
+    )
+    assert second.status_code == 202, second.text
+    detail = wait_for_main_agent(client, agent["id"], replies=2)
+    assert len(calls) == 2
+    assert calls[0]["mode"] == "code"
+    assert calls[0]["external_session_id"] == ""
+    assert calls[1]["mode"] == target_mode
+    assert calls[1]["external_session_id"] == ""
+    assert "第一条消息" in calls[1]["user_input"]
+    assert "回复1" in calls[1]["user_input"]
+    assert "第二条消息" in calls[1]["user_input"]
+    assert detail["external_session_id"] == "thread-2"
+
+
+def test_main_agent_rule_mode_change_resets_codex_session_before_send(tmp_path, monkeypatch):
+    client, _ = service(tmp_path)
+    root, worktree, branch = repo_with_worktree(tmp_path)
+    requirement_id = insert_claimed_requirement(client, root, worktree, branch)
+    agent = client.post(f"{WORKBENCH}/main-agents/from-requirement/{requirement_id}").json()
+    monkeypatch.setattr(
+        cli_agents,
+        "list_agents",
+        lambda conn=None, probe_versions=False, refresh_models=False: codex_cli_agents(),
+    )
+    assert client.put(
+        f"{WORKBENCH}/main-agent-rules/cli/codex",
+        json={"enabled": True, "source": "OpenAI", "main_mode": "code"},
+    ).status_code == 200
+    assert client.put(
+        f"{WORKBENCH}/main-agents/{agent['id']}/executor",
+        json={"kind": "cli", "executor_id": "codex", "model": ""},
+    ).status_code == 200
+    calls = []
+
+    def run_turn(**kwargs):
+        calls.append(kwargs)
+        index = len(calls)
+        return {
+            "harness_type": "codex_app_server",
+            "external_session_id": kwargs["external_session_id"] or f"thread-{index}",
+            "external_turn_id": f"turn-{index}",
+            "reply": f"回复{index}",
+        }
+
+    monkeypatch.setattr(codex_main_agent, "run_turn", run_turn)
+    assert client.post(
+        f"{WORKBENCH}/main-agents/{agent['id']}/messages",
+        json={"content": "第一条消息"},
+    ).status_code == 202
+    wait_for_main_agent(client, agent["id"])
+    assert client.put(
+        f"{WORKBENCH}/main-agent-rules/cli/codex",
+        json={"enabled": True, "source": "OpenAI", "main_mode": "readonly"},
+    ).status_code == 200
+    detail = client.get(f"{WORKBENCH}/main-agents/{agent['id']}").json()
+    assert detail["execution_mode"] == "readonly"
+    assert detail["external_session_id"] == "thread-1"
+
+    sent = client.post(
+        f"{WORKBENCH}/main-agents/{agent['id']}/messages",
+        json={"content": "规则修改后的消息"},
+    )
+    assert sent.status_code == 202, sent.text
+    detail = wait_for_main_agent(client, agent["id"], replies=2)
+    assert calls[1]["mode"] == "readonly"
+    assert calls[1]["external_session_id"] == ""
+    assert "第一条消息" in calls[1]["user_input"]
+    assert "规则修改后的消息" in calls[1]["user_input"]
+    assert detail["execution_mode"] == "readonly"
+    assert detail["external_session_id"] == "thread-2"
+
+
 @pytest.mark.parametrize("executor_id", ["codex", "child-cli"])
 def test_main_chat_reasoning_effort_applies_to_one_turn(tmp_path, monkeypatch, executor_id):
     agents = codex_cli_agents()

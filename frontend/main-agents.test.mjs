@@ -1,7 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
-import {failedEvents, orderMessagesChronologically, statusOf} from './dist/main-agents.js'
+import {
+  chooseAgentId,
+  failedEvents,
+  orderAgentsForDisplay,
+  orderMessagesChronologically,
+  statusOf,
+} from './dist/main-agents.js'
 
 test('同一次命令失败只统计一次，主子任务交错和重复执行互不干扰', () => {
   const command = {kind: 'command', data: {exit_code: 2}}
@@ -111,7 +117,7 @@ test('提交 PR 后仍可继续 Commit 并重新打开完整 PR 预览', () => {
 
 test('PR 提交后显示待合并，后续新对话完成仍切回等待发送', () => {
   assert.deepEqual(statusOf({status: 'done', requirement_status: 'ready'}), {
-    label: '待合并', tone: 'busy',
+    label: '待合并', tone: 'merge',
   })
   assert.deepEqual(statusOf({status: 'done', requirement_status: 'done'}), {
     label: '已完成', tone: 'ready',
@@ -119,6 +125,40 @@ test('PR 提交后显示待合并，后续新对话完成仍切回等待发送',
   assert.deepEqual(statusOf({status: 'waiting', requirement_status: 'ready'}), {
     label: '等待发送', tone: 'ready',
   })
+})
+
+test('等待发送置顶、待合并置底，其余会话保持原有顺序', () => {
+  const agents = [
+    {id: 'running', status: 'running', requirement_status: 'doing'},
+    {id: 'merge-a', status: 'done', requirement_status: 'ready'},
+    {id: 'done', status: 'done', requirement_status: 'done'},
+    {id: 'merge-b', status: 'done', requirement_status: 'ready'},
+    {id: 'waiting-a', status: 'waiting', requirement_status: 'ready'},
+    {id: 'waiting-b', status: 'waiting', requirement_status: 'doing'},
+  ]
+  assert.deepEqual(orderAgentsForDisplay(agents).map(agent => agent.id), [
+    'waiting-a', 'waiting-b', 'running', 'done', 'merge-a', 'merge-b',
+  ])
+  assert.deepEqual(agents.map(agent => agent.id), [
+    'running', 'merge-a', 'done', 'merge-b', 'waiting-a', 'waiting-b',
+  ])
+})
+
+test('静默轮询保留当前选择，只有首次加载或主动操作才回退到第一项', () => {
+  const agents = [
+    {id: 'first', status: 'running'},
+    {id: 'second', status: 'running'},
+  ]
+  const reordered = [
+    {id: 'first', status: 'running'},
+    {id: 'second', status: 'waiting'},
+  ]
+  assert.equal(chooseAgentId(reordered, {selectedId: 'first', silent: true}), 'first')
+  assert.equal(chooseAgentId(agents, {selectedId: 'second', silent: true}), 'second')
+  assert.equal(chooseAgentId([agents[0]], {selectedId: 'second', silent: true}), 'second')
+  assert.equal(chooseAgentId(agents, {selectedId: 'missing', silent: false}), 'first')
+  assert.equal(chooseAgentId(agents, {selectedId: '', silent: true}), 'first')
+  assert.equal(chooseAgentId([], {selectedId: 'second', silent: false}), '')
 })
 
 test('主 Agent 标题栏可打开当前工作树，交付文件不再单列资源管理器按钮', () => {
