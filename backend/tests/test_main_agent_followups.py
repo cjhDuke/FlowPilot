@@ -248,3 +248,189 @@ def test_timeout_configuration_defaults_and_rejects_invalid_values(monkeypatch):
     for value in ("oops", "0", "86401"):
         monkeypatch.setenv(main_agent_followups.TIMEOUT_ENV, value)
         assert main_agent_followups.timeout_seconds() == 1800
+
+
+def test_followup_while_busy_keeps_active_queue_id(tmp_path, monkeypatch):
+    client, path = setup_session(tmp_path, monkeypatch)
+    started, release = threading.Event(), threading.Event()
+
+    def run_turn(**kwargs):
+        started.set()
+        assert release.wait(5)
+        return {"reply": "完成", "external_session_id": "thread"}
+
+    monkeypatch.setattr(codex_main_agent, "run_turn", run_turn)
+    first = client.post(path + "/messages", json={"content": "第一轮"})
+    assert first.status_code == 202, first.text
+    queue_id = first.json()["queue_id"]
+    try:
+        assert started.wait(5)
+        second = client.post(path + "/messages", json={"content": "补充消息"})
+        assert second.status_code == 202, second.text
+        assert second.json()["followup"] is True
+        assert second.json()["queue_id"] == queue_id
+        with client.app.state.connect() as conn:
+            session = conn.execute(
+                "SELECT queue_id, status FROM wb_main_agent WHERE id='agent'"
+            ).fetchone()
+            assert session["queue_id"] == queue_id
+            assert session["status"] == "running"
+            count = conn.execute(
+                "SELECT COUNT(*) FROM wb_queue WHERE kind='main_agent' AND item_id='agent'"
+            ).fetchone()[0]
+            assert count == 1
+    finally:
+        release.set()
+    detail = wait_for_status(client, path, "waiting")
+    assert detail["queue_id"] == queue_id
+
+
+def test_queue_terminal_failure_syncs_session_status(tmp_path, monkeypatch):
+    client, path = setup_session(tmp_path, monkeypatch)
+
+    def crash(*args, **kwargs):
+        raise RuntimeError("队列执行异常")
+
+    monkeypatch.setattr(main_agent_followups, "take_next", crash)
+    response = client.post(path + "/messages", json={"content": "触发失败"})
+    assert response.status_code == 202, response.text
+    queue_id = response.json()["queue_id"]
+    deadline = monotonic() + 5
+    while monotonic() < deadline:
+        with client.app.state.connect() as conn:
+            session = conn.execute(
+                "SELECT status, run_status, last_error FROM wb_main_agent WHERE id='agent'"
+            ).fetchone()
+            queue = conn.execute(
+                "SELECT status, error FROM wb_queue WHERE id=?", (queue_id,)
+            ).fetchone()
+        if session["status"] == "error":
+            break
+        sleep(0.02)
+    assert session["status"] == "error"
+    assert session["run_status"] == "failed"
+    assert queue["status"] == "failed"
+    assert "队列执行异常" in (session["last_error"] or "")
+
+
+def test_queue_cancel_syncs_session_state(tmp_path, monkeypatch):
+    client, path = setup_session(tmp_path, monkeypatch)
+    scheduler = client.app.state.workbench_scheduler
+    with client.app.state.connect() as conn:
+        conn.execute(
+            "UPDATE wb_main_agent SET status='queued', run_status='queued', queue_id='q_cancel' "
+            "WHERE id='agent'"
+        )
+        conn.execute(
+            """
+            INSERT INTO wb_queue(
+                id, kind, item_id, attempt_id, repository_id, exclusive_write,
+                status, wait_reason, lease, cancel_reliable, created, summary, error, request_id
+            ) VALUES(
+                'q_cancel', 'main_agent', 'agent', 'm', 'main-agent', 0,
+                'running', '', '', 1, '2026-12-23T00:00:00+00:00', '取消同步测试', '', ''
+            )
+            """
+        )
+        conn.commit()
+    result = scheduler.request_cancel("main_agent", "agent")
+    assert result["status"] == "cancelled"
+    deadline = monotonic() + 5
+    while monotonic() < deadline:
+        with client.app.state.connect() as conn:
+            session = conn.execute(
+                "SELECT status, run_status FROM wb_main_agent WHERE id='agent'"
+            ).fetchone()
+        if session["status"] == "cancelled":
+            break
+        sleep(0.02)
+    assert session["status"] == "cancelled"
+    assert session["run_status"] == "cancelled"
+
+
+def test_cancel_stale_busy_session_settles_cancelled(tmp_path, monkeypatch):
+    for index, queue_status in enumerate(("completed", "failed", "cancelled", None)):
+        case = tmp_path / str(index)
+        case.mkdir()
+        client, path = setup_session(case, monkeypatch)
+        with client.app.state.connect() as conn:
+            conn.execute(
+                "UPDATE wb_main_agent SET status='queued', run_status='queued', queue_id='q_stale' "
+                "WHERE id='agent'"
+            )
+            if queue_status is not None:
+                conn.execute(
+                    """
+                    INSERT INTO wb_queue(
+                        id, kind, item_id, attempt_id, repository_id, exclusive_write,
+                        status, wait_reason, lease, cancel_reliable, created, summary, error, request_id
+                    ) VALUES(
+                        'q_stale', 'main_agent', 'agent', 'm', 'main-agent', 0, ?,
+                        '', '', 1, '2026-12-23T00:00:00+00:00', '残留状态', '残留错误', ''
+                    )
+                    """,
+                    (queue_status,),
+                )
+            conn.commit()
+        response = client.post(path + "/cancel")
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["cancelled"] is True
+        assert body["status"] == "cancelled"
+        assert body["run_status"] == "cancelled"
+        detail = client.get(path).json()
+        assert detail["status"] == "cancelled"
+        assert detail["run_status"] == "cancelled"
+
+
+def test_startup_reconciles_sessions_with_terminal_queue(tmp_path, monkeypatch):
+    client, _ = setup_session(tmp_path, monkeypatch)
+    connect = client.app.state.connect
+    scheduler = client.app.state.workbench_scheduler
+    with connect() as conn:
+        conn.execute(
+            "UPDATE wb_main_agent SET status='queued', run_status='queued', queue_id='q_done' "
+            "WHERE id='agent'"
+        )
+        conn.execute(
+            """
+            INSERT INTO wb_main_agent(
+                id, requirement_id, requirement_title, repo_root, branch, worktree_path,
+                base_commit, executor_kind, executor_id, status, run_status, queue_id,
+                context_json, created, updated
+            ) VALUES(
+                'agent-failed', 'req-failed', '失败会话', ?, 'main', ?, 'base', 'cli', 'codex',
+                'running', 'running', 'q_failed', '{}', '', ''
+            )
+            """,
+            (str(tmp_path), str(tmp_path / "failed-worktree")),
+        )
+        conn.executemany(
+            """
+            INSERT INTO wb_queue(
+                id, kind, item_id, attempt_id, repository_id, exclusive_write,
+                status, wait_reason, lease, cancel_reliable, created, summary, error, request_id
+            ) VALUES(
+                ?, 'main_agent', ?, 'm', 'main-agent', 0, ?, '', '', 1,
+                '2026-12-23T00:00:00+00:00', '启动核对', ?, ''
+            )
+            """,
+            [
+                ("q_done", "agent", "completed", ""),
+                ("q_failed", "agent-failed", "failed", "子进程异常退出"),
+            ],
+        )
+        conn.commit()
+    main_agents.register(APIRouter(), connect, str(tmp_path / "main-agents.sqlite3"), scheduler)
+    with connect() as conn:
+        done = conn.execute(
+            "SELECT status, run_status FROM wb_main_agent WHERE id='agent'"
+        ).fetchone()
+        failed = conn.execute(
+            "SELECT status, run_status, last_error FROM wb_main_agent WHERE id='agent-failed'"
+        ).fetchone()
+    assert done["status"] == "waiting"
+    assert done["run_status"] == "completed"
+    assert failed["status"] == "error"
+    assert failed["run_status"] == "failed"
+    assert "子进程异常退出" in (failed["last_error"] or "")

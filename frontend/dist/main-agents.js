@@ -213,7 +213,50 @@ const RUN_STATUS = {
 }
 
 export function runStatusOf(agent) {
-  return RUN_STATUS[agent?.run_status] || {label: agent?.run_status || '未运行', tone: 'idle'}
+  const queueStatus = agent?.queue_status || ''
+  const runStatus = agent?.run_status || ''
+  const status = agent?.status || ''
+  if (queueStatus === 'cancelling') return RUN_STATUS.cancelling
+  if (queueStatus && !QUEUE_BUSY_STATUSES.has(queueStatus) && ['queued', 'running'].includes(runStatus)) {
+    if (queueStatus === 'completed') return RUN_STATUS.completed
+    if (['cancelled', 'stopped_dispatch'].includes(queueStatus)) return RUN_STATUS.cancelled
+    return RUN_STATUS.failed
+  }
+  if (queueStatus === 'queued' && !['running', 'cancelling'].includes(runStatus)) return RUN_STATUS.queued
+  if (queueStatus === 'running' && (!runStatus || ['idle', 'queued'].includes(runStatus))) return RUN_STATUS.running
+  if (!runStatus && status === 'queued') return RUN_STATUS.queued
+  return RUN_STATUS[runStatus] || {label: runStatus || '未运行', tone: 'idle'}
+}
+
+const QUEUE_BUSY_STATUSES = new Set(['queued', 'running', 'cancelling'])
+const QUEUE_TERMINAL_VIEW = {
+  completed: {key: 'waiting', label: '等待发送', tone: 'ready', hint: ''},
+  cancelled: {key: 'cancelled', label: '已取消', tone: 'idle', hint: ''},
+  stopped_dispatch: {key: 'cancelled', label: '已取消', tone: 'idle', hint: ''},
+  failed: {key: 'error', label: '执行失败', tone: 'error', hint: ''},
+  interrupted: {key: 'error', label: '执行失败', tone: 'error', hint: ''},
+  uncertain: {key: 'error', label: '执行失败', tone: 'error', hint: ''},
+  cancel_uncertain: {key: 'error', label: '执行失败', tone: 'error', hint: ''},
+}
+
+export function activityOf(agent) {
+  const status = agent?.status || ''
+  const runStatus = agent?.run_status || ''
+  const queueStatus = agent?.queue_status || ''
+  if (runStatus === 'cancelling' || queueStatus === 'cancelling') {
+    return {key: 'cancelling', busy: true, cancelling: true, label: '取消中', tone: 'busy', hint: '正在取消执行'}
+  }
+  if (queueStatus && QUEUE_TERMINAL_VIEW[queueStatus] && ['queued', 'running'].includes(status)) {
+    return {...QUEUE_TERMINAL_VIEW[queueStatus], busy: false, cancelling: false}
+  }
+  if (queueStatus === 'queued' || status === 'queued') {
+    return {key: 'queued', busy: true, cancelling: false, label: '排队中', tone: 'busy', hint: '已进入执行队列，等待空闲执行位'}
+  }
+  if (queueStatus === 'running' || status === 'running') {
+    return {key: 'running', busy: true, cancelling: false, label: '执行中', tone: 'busy', hint: '主 Agent 正在处理任务'}
+  }
+  const badge = statusOf(agent)
+  return {key: status || 'idle', busy: false, cancelling: false, label: badge.label, tone: badge.tone, hint: ''}
 }
 
 function requirementStateOf(agent) {
@@ -283,7 +326,7 @@ export function createMainAgents(React, glass, Choice) {
   }
 
   function StatusBadge({agent, archived = false}) {
-    const state = archived ? {label: '已归档', tone: 'idle'} : statusOf(agent)
+    const state = archived ? {label: '已归档', tone: 'idle'} : activityOf(agent)
     return h('span', {className: `ma-status ma-status-${state.tone}`},
       h('i', null), state.label)
   }
@@ -298,7 +341,7 @@ export function createMainAgents(React, glass, Choice) {
     onRestore,
     onDelete,
   }) {
-    const executing = ['queued', 'running'].includes(agent.status)
+    const executing = activityOf(agent).busy
     const disabled = executing || Boolean(actionBusy)
     return h('article', {
       className: `ma-agent-item${active ? ' active' : ''}${archived ? ' archived' : ''}`,
@@ -1113,7 +1156,7 @@ export function createMainAgents(React, glass, Choice) {
     }, [loadAgents, loadExecutors])
 
     const activeAgents = useMemo(
-      () => agents.filter(agent => ['queued', 'running'].includes(agent.status)).length,
+      () => agents.filter(agent => activityOf(agent).busy).length,
       [agents],
     )
 
@@ -1347,7 +1390,7 @@ export function createMainAgents(React, glass, Choice) {
       const readyIds = currentAtts.filter(item => !item._uploading && item.id).map(item => item.id)
       if (needsExecutor || permissionBusy || selectionBusy || (!content && readyIds.length === 0) || uploading || !selectedId || sending || selected?.archived || selected?.workspace_released) return
       if (!selectedId || !selected?.executor_kind || archived || selected.workspace_released || cancelling
-          || selected.run_status === 'cancelling') return
+          || activityOf(selected).cancelling) return
       const submitted = beginDraftSend(selectedId, readyIds.length > 0)
       if (!submitted) return
       follow.current = true
@@ -1520,7 +1563,9 @@ export function createMainAgents(React, glass, Choice) {
     }
 
     const selected = (detail?.id === selectedId && detail) || agents.find(agent => agent.id === selectedId)
-    const busy = ['queued', 'running'].includes(selected?.status)
+    const selectedActivity = activityOf(selected)
+    const busy = selectedActivity.busy
+    const cancellingNow = cancelling || selectedActivity.cancelling
     const archived = Boolean(selected?.archived)
     useEffect(() => {
       if (detail?.id === selectedId && !busy && (
@@ -1934,12 +1979,12 @@ export function createMainAgents(React, glass, Choice) {
                   className: `ma-composer${dragActive ? ' ma-composer-drag' : ''}`,
                   onSubmit: sendMessage,
                   onDragEnter: event => {
-                    if (cancelling || selected.run_status === 'cancelling' || archived || selected.workspace_released || !selected.executor_kind) return
+                    if (cancellingNow || archived || selected.workspace_released || !selected.executor_kind) return
                     event.preventDefault()
                     setDragActive(true)
                   },
                   onDragOver: event => {
-                    if (cancelling || selected.run_status === 'cancelling' || archived || selected.workspace_released || !selected.executor_kind) return
+                    if (cancellingNow || archived || selected.workspace_released || !selected.executor_kind) return
                     event.preventDefault()
                     if (!dragActive) setDragActive(true)
                   },
@@ -1950,7 +1995,7 @@ export function createMainAgents(React, glass, Choice) {
                   onDrop: event => {
                     event.preventDefault()
                     setDragActive(false)
-                    if (cancelling || selected.run_status === 'cancelling' || archived || selected.workspace_released || !selected.executor_kind) return
+                    if (cancellingNow || archived || selected.workspace_released || !selected.executor_kind) return
                     if (event.dataTransfer?.files?.length) {
                       uploadFiles(event.dataTransfer.files)
                     }
@@ -1964,8 +2009,8 @@ export function createMainAgents(React, glass, Choice) {
                     h('ol', null, pendingMessages.map(message => h('li', {key: message.id}, message.content)))),
                   busy && h('div', {className: 'ma-thinking ma-live', role: 'status'},
                     h('i', null), h('i', null), h('i', null),
-                    h('span', null, selected.run_status === 'cancelling' ? '正在取消执行'
-                      : selected.status === 'queued' ? '已进入执行队列'
+                    h('span', null, selectedActivity.cancelling ? '正在取消执行'
+                      : selectedActivity.key === 'queued' ? '已进入执行队列'
                       : latestEvent ? (latestEvent.actor === 'sub_agent' ? '子 Agent · ' : '主 Agent · ') + describeActivity(latestEvent)
                       : lastMessage?.metadata?.event === 'command_call'
                         ? describeActivity({data: lastMessage.metadata}) : '主 Agent 正在处理任务')),
@@ -2084,7 +2129,7 @@ export function createMainAgents(React, glass, Choice) {
                       h('button', {
                         type: 'button',
                         className: 'ma-attach-btn',
-                        disabled: cancelling || selected.run_status === 'cancelling' || archived || selected.workspace_released || !selected.executor_kind || draftAttachments.length >= MAX_ATTACHMENTS_PER_MESSAGE,
+                        disabled: cancellingNow || archived || selected.workspace_released || !selected.executor_kind || draftAttachments.length >= MAX_ATTACHMENTS_PER_MESSAGE,
                         title: '上传附件（图片、PDF、DOCX、PPTX、XLSX、CSV、TXT，单文件 ≤ 20 MB，最多 10 个）',
                         onClick: () => fileInputRef.current?.click(),
                       },
@@ -2107,15 +2152,15 @@ export function createMainAgents(React, glass, Choice) {
                       busy && h(Button, {
                         type: 'button',
                         size: 'sm',
-                        disabled: cancelling || selected.run_status === 'cancelling',
+                        disabled: cancellingNow,
                         onClick: cancelRun,
                         title: '取消当前执行及待执行消息',
-                      }, cancelling || selected.run_status === 'cancelling' ? '取消中…' : '取消执行'),
+                      }, cancellingNow ? '取消中…' : '取消执行'),
                       h(Button, {
                         type: 'submit',
                         variant: 'filled',
                         className: 'ma-send-cobalt',
-                        disabled: needsExecutor || permissionBusy || Boolean(selectionBusy) || cancelling || selected.run_status === 'cancelling' || archived || selected.workspace_released || !selected.executor_kind || (!draft.trim() && !draftAttachments.some(a => !a._uploading)) || draftAttachments.some(a => a._uploading) || sending,
+                        disabled: needsExecutor || permissionBusy || Boolean(selectionBusy) || cancellingNow || archived || selected.workspace_released || !selected.executor_kind || (!draft.trim() && !draftAttachments.some(a => !a._uploading)) || draftAttachments.some(a => a._uploading) || sending,
                         }, sending ? '发送中…' : draftAttachments.some(a => a._uploading) ? '附件上传中…' : busy ? '发送补充消息' : '发送给主 Agent'))))))),
       previewImage && h(Modal, {
         open: true,

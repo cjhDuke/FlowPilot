@@ -1,4 +1,5 @@
 import json
+import logging
 import re
 import sqlite3
 import threading
@@ -8,6 +9,7 @@ import os
 import signal
 import subprocess
 import contextvars
+import queue
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,6 +24,16 @@ current_scheduler: contextvars.ContextVar[Any | None] = contextvars.ContextVar("
 DEFAULT_CONCURRENCY = 5
 MIN_CONCURRENCY = 1
 MAX_CONCURRENCY = 15
+
+TERMINAL_QUEUE_STATUSES = (
+    "completed",
+    "failed",
+    "cancelled",
+    "stopped_dispatch",
+    "interrupted",
+    "uncertain",
+    "cancel_uncertain",
+)
 
 
 def init_scheduler_tables(db_path: Path):
@@ -99,8 +111,45 @@ class WorkbenchScheduler:
         self._lock = threading.RLock()
         self._runners: dict[str, Callable[[], None]] = {}
         self._procs: dict[str, dict] = {}  # queue_id -> {pid, proc, stop_fn, reliable}
+        self._terminal_listeners: list[Callable[[dict], None]] = []
+        self._terminal_events: queue.Queue = queue.Queue()
+        self._terminal_thread = threading.Thread(
+            target=self._run_terminal_listeners,
+            name="flowpilot-queue-terminal",
+            daemon=True,
+        )
+        self._terminal_thread.start()
         init_scheduler_tables(db_path)
         self.reconcile_on_startup()
+
+    def add_terminal_listener(self, listener: Callable[[dict], None]):
+        with self._lock:
+            if listener not in self._terminal_listeners:
+                self._terminal_listeners.append(listener)
+
+    def _run_terminal_listeners(self):
+        while True:
+            payload = self._terminal_events.get()
+            for listener in list(self._terminal_listeners):
+                try:
+                    listener(dict(payload))
+                except Exception:
+                    logging.getLogger(__name__).exception(
+                        "Failed to run queue terminal listener for %s",
+                        payload.get("id"),
+                    )
+
+    def _notify_terminal(self, queue_row: dict | None):
+        if not queue_row:
+            return
+        if str(queue_row.get("status") or "") not in TERMINAL_QUEUE_STATUSES:
+            return
+        self._terminal_events.put(dict(queue_row))
+
+    def _terminal_result(self, row) -> dict:
+        result = dict(row) if row else {}
+        self._notify_terminal(result)
+        return result
 
     def get_config(self) -> dict:
         with self._lock, sqlite3.connect(self.db_path) as conn:
@@ -133,6 +182,8 @@ class WorkbenchScheduler:
                         """,
                         (now_str, qid)
                     )
+                    updated = conn.execute("SELECT * FROM wb_queue WHERE id=?", (qid,)).fetchone()
+                    self._notify_terminal(dict(updated) if updated else None)
                 elif status in ("running", "cancelling"):
                     alive = _is_pid_alive(pid)
                     if alive is True or (alive is None and exclusive):
@@ -156,6 +207,8 @@ class WorkbenchScheduler:
                             """,
                             (now_str, err_msg, qid)
                         )
+                    updated = conn.execute("SELECT * FROM wb_queue WHERE id=?", (qid,)).fetchone()
+                    self._notify_terminal(dict(updated) if updated else None)
             conn.commit()
 
     def set_config(self, max_concurrency: int) -> dict:
@@ -293,7 +346,7 @@ class WorkbenchScheduler:
                     self._runners.pop(queue_id, None)
                     self.dispatch()
                     updated = conn.execute("SELECT * FROM wb_queue WHERE id=?", (queue_id,)).fetchone()
-                    return dict(updated)
+                    return self._terminal_result(updated)
 
                 elif status in ("running", "cancelling"):
                     cancel_reliable = row["cancel_reliable"] == 1
@@ -312,7 +365,7 @@ class WorkbenchScheduler:
                         conn.commit()
                         self.dispatch()
                         updated = conn.execute("SELECT * FROM wb_queue WHERE id=?", (queue_id,)).fetchone()
-                        return dict(updated)
+                        return self._terminal_result(updated)
 
                     # Reliable cancel
                     conn.execute(
@@ -354,7 +407,7 @@ class WorkbenchScheduler:
                         self._procs.pop(queue_id, None)
                         self.dispatch()
                         updated = conn.execute("SELECT * FROM wb_queue WHERE id=?", (queue_id,)).fetchone()
-                        return dict(updated)
+                        return self._terminal_result(updated)
                     else:
                         err_msg = "取消超时，无法确认子进程已终止，已降级为 cancel_uncertain，保留写锁。"
                         conn.execute(
@@ -368,10 +421,10 @@ class WorkbenchScheduler:
                         conn.commit()
                         self.dispatch()
                         updated = conn.execute("SELECT * FROM wb_queue WHERE id=?", (queue_id,)).fetchone()
-                        return dict(updated)
+                        return self._terminal_result(updated)
 
                 updated = conn.execute("SELECT * FROM wb_queue WHERE id=?", (queue_id,)).fetchone()
-                return dict(updated)
+                return self._terminal_result(updated)
 
     def request_cancel_by_queue_id(self, queue_id: str) -> dict:
         with sqlite3.connect(self.db_path) as conn:
@@ -477,6 +530,8 @@ class WorkbenchScheduler:
                             (datetime.now(timezone.utc).isoformat(), q_id)
                         )
                         conn.commit()
+                        updated = conn.execute("SELECT * FROM wb_queue WHERE id=?", (q_id,)).fetchone()
+                        self._notify_terminal(dict(updated) if updated else None)
                         continue
 
                     wait_reason = ""
@@ -522,7 +577,9 @@ class WorkbenchScheduler:
                                 current_scheduler.reset(token_sched)
                             
                             ended_str = datetime.now(timezone.utc).isoformat()
+                            updated = None
                             with self._lock, sqlite3.connect(self.db_path) as c_inner:
+                                c_inner.row_factory = sqlite3.Row
                                 cur = c_inner.cursor()
                                 cur.execute("SELECT status FROM wb_queue WHERE id=?", (qid,))
                                 row = cur.fetchone()
@@ -532,6 +589,9 @@ class WorkbenchScheduler:
                                         (final_status, err_msg, ended_str, qid)
                                     )
                                     c_inner.commit()
+                                    updated = c_inner.execute("SELECT * FROM wb_queue WHERE id=?", (qid,)).fetchone()
+                            if updated:
+                                self._notify_terminal(dict(updated))
                             self.dispatch()
                         return wrapper
 
