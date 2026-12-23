@@ -91,7 +91,7 @@ async function check() {
     await page.getByText('pytest -q', {exact: true}).waitFor()
     assert.equal(submissions, 1)
 
-    await page.getByText('首页', {exact: true}).first().click()
+    await page.locator('.fp-brand').click()
     await page.getByRole('heading', {name: '冲突合并 Agent'}).waitFor({state: 'detached'})
     session.status = 'awaiting_acceptance'
     messages.push({id: 'message-2', role: 'assistant', content: '已解决冲突，回归通过'})
