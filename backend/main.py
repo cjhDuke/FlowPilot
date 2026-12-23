@@ -2,6 +2,7 @@ import json
 import os
 import re
 import sqlite3
+import threading
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import asynccontextmanager, closing, contextmanager
@@ -325,6 +326,13 @@ def create_app(database, *, start_auto_sync=False):
             conn.execute("PRAGMA foreign_keys=ON")
             yield conn
 
+    claim_locks = {}
+    claim_locks_guard = threading.Lock()
+
+    def claim_lock(item_id: str):
+        with claim_locks_guard:
+            return claim_locks.setdefault(item_id, threading.Lock())
+
     with connect() as conn:
         conn.executescript(SCHEMA)
         key_store.init(conn)
@@ -590,8 +598,12 @@ def create_app(database, *, start_auto_sync=False):
 
     @app.post("/api/kanban/{item_id}/claim")
     def claim_requirement(item_id: str, body: kanban.ClaimRequest):
+        with claim_lock(item_id):
+            return _claim_requirement(item_id, body)
+
+    def _claim_requirement(item_id: str, body: kanban.ClaimRequest):
         with connect() as conn:
-            card = kanban.require_claimable(conn, item_id)
+            card = kanban.require_claim_candidate(conn, item_id)
             pending = kanban.pending_dependencies(conn, card)
             if pending:
                 raise HTTPException(
@@ -604,6 +616,10 @@ def create_app(database, *, start_auto_sync=False):
         repo = card.get("project_repo") or board["repo"]
         if not repo:
             raise HTTPException(409, "这条需求还没有绑定项目仓库。")
+        resuming = card["status"] == "doing"
+        requested_branch = body.branch.strip() or kanban.claim_branch(item_id)
+        if resuming and card.get("branch"):
+            requested_branch = card["branch"]
         login = ""
         if source == "github":
             if not card.get("github_number"):
@@ -617,37 +633,68 @@ def create_app(database, *, start_auto_sync=False):
                 raise HTTPException(error.status_code, str(error)) from None
             except git_tree.GitError as error:
                 raise HTTPException(422, str(error)) from None
-            if latest.get("status") != "backlog" or latest.get("assignee"):
-                owner = str(latest.get("assignee") or "").strip()
+            local_owner = str(card.get("assignee") or "").strip()
+            if resuming and local_owner and local_owner != login:
+                raise HTTPException(409, f"这条需求已由 @{local_owner} 领取。")
+            owner = str(latest.get("assignee") or "").strip()
+            remote_doing_mine = latest.get("status") == "doing" and owner == login
+            remote_unclaimed = latest.get("status") == "backlog" and not owner
+            if not remote_unclaimed and not remote_doing_mine:
                 message = f"这条 GitHub 需求已被 @{owner} 领取。" if owner else "这条 GitHub 需求已被处理。"
                 raise HTTPException(409, message)
-            try:
-                with connect() as conn:
-                    claimed = github_issues.update_issue(
-                        conn, repo, {**card, **latest, "status": "doing", "assignee": login}, remote=remote,
-                    )
-            except github_pr.GitHubError as error:
-                raise HTTPException(error.status_code, str(error)) from None
-            except git_tree.GitError as error:
-                raise HTTPException(422, str(error)) from None
-            if claimed.get("assignee") != login or claimed.get("status") != "doing":
-                raise HTTPException(409, "这条 GitHub 需求已被其他成员领取。")
-        try:
-            created = git_tree.claim_worktree(
-                repo=repo, branch=body.branch.strip() or kanban.claim_branch(item_id),
-                path=body.path, sync_main=body.sync_main,
-            )
-        except git_tree.GitError as error:
-            if source == "github":
+            if remote_unclaimed:
                 try:
                     with connect() as conn:
-                        github_issues.update_issue(conn, repo, card, remote=remote)
-                except (github_pr.GitHubError, git_tree.GitError):
-                    pass
+                        claimed = github_issues.update_issue(
+                            conn, repo,
+                            {**card, **latest, "status": "doing", "assignee": login},
+                            remote=remote,
+                        )
+                except github_pr.GitHubError as error:
+                    raise HTTPException(error.status_code, str(error)) from None
+                except git_tree.GitError as error:
+                    raise HTTPException(422, str(error)) from None
+                if claimed.get("assignee") != login or claimed.get("status") != "doing":
+                    raise HTTPException(409, "这条 GitHub 需求已被其他成员领取。")
+
+        def rollback_github_issue():
+            if source != "github":
+                return
+            try:
+                with connect() as conn:
+                    github_issues.update_issue(conn, repo, card, remote=remote)
+            except (github_pr.GitHubError, git_tree.GitError):
+                pass
+
+        claim_path = body.path
+        if resuming and card.get("worktree"):
+            claim_path = str(Path(card["worktree"]).parent)
+        try:
+            created = git_tree.claim_worktree(
+                repo=repo, branch=requested_branch,
+                path=claim_path, sync_main=body.sync_main,
+            )
+        except git_tree.GitError as error:
+            rollback_github_issue()
             raise HTTPException(422, str(error)) from None
+        with connect() as conn:
+            occupied = conn.execute(
+                """SELECT 1 FROM requirement
+                   WHERE id<>? AND deleted_at='' AND worktree=?
+                     AND status IN ('doing','ready','done')
+                   UNION ALL
+                   SELECT 1 FROM wb_main_agent
+                   WHERE requirement_id<>? AND worktree_path=?
+                   LIMIT 1""",
+                (item_id, created["path"], item_id, created["path"]),
+            ).fetchone()
+        if occupied:
+            rollback_github_issue()
+            raise HTTPException(409, "这个 Worktree 已绑定另一条需求。")
         card = kanban.complete_claim(
             connect, item_id, repo=created["repo"],
             branch=created["branch"], worktree=created["path"], assignee=login or None,
+            allow_resume=True,
         )
         main_agent = main_agents.ensure_for_requirement(
             connect, item_id, allow_dismissed=True,

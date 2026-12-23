@@ -2308,7 +2308,7 @@ def create_worktree(repo=None, path="", branch="", create=True, start="HEAD",
 
 
 def claim_worktree(repo=None, branch="", path="", *, sync_main=False):
-    """Reuse the normal worktree path after proving main matches its fetched upstream."""
+    """Create the claimed worktree, or resume the same branch/worktree on retry."""
     base = _repo(repo)
     with _repo_lock(_repo_key(base)):
         name = _branch_name(base, branch)
@@ -2357,10 +2357,64 @@ def claim_worktree(repo=None, branch="", path="", *, sync_main=False):
             except OSError as error:
                 raise GitError(f"无法创建 Worktree 根目录 {root}。") from error
             target_path = str(root / _safe_slug(name))
-        created = create_worktree(
-            repo=str(base), path=target_path, branch=name, create=True,
-            start=main_sha, mode="branch", base="main",
+        target = Path(target_path).resolve() if str(target_path or "").strip() else None
+        worktrees = _worktrees(base)
+        existing_branch = _local_branch_tip(base, name)
+        existing_for_branch = next(
+            (
+                item for item in worktrees
+                if item.get("branch") == name and not item.get("bare")
+            ),
+            None,
         )
+        if existing_for_branch:
+            existing_path = Path(existing_for_branch["path"]).resolve()
+            if target is not None and os.path.normcase(str(existing_path)) != os.path.normcase(str(target)):
+                raise GitError(
+                    f"这个分支已经在另一个工作树中检出：{existing_path}。"
+                )
+            base_name, base_sha = _integration_ref(overview(base), "main")
+            return {
+                "repo": str(base),
+                "path": str(existing_path),
+                "branch": name,
+                "mode": "existing",
+                "start": "main",
+                "start_sha": existing_branch or main_sha,
+                "base": base_name,
+                "base_sha": base_sha,
+                "worktree": existing_for_branch,
+                "shared_env": None,
+                "reused": True,
+            }
+        if existing_branch:
+            created = create_worktree(
+                repo=str(base), path=str(target) if target is not None else "",
+                branch=name, create=True, start=main_sha, mode="existing", base="main",
+            )
+            created["reused"] = True
+        else:
+            if target is not None:
+                occupied = next(
+                    (
+                        item for item in worktrees
+                        if item.get("path")
+                        and not item.get("bare")
+                        and os.path.normcase(str(Path(item["path"]).resolve()))
+                        == os.path.normcase(str(target))
+                    ),
+                    None,
+                )
+                if occupied:
+                    owner = occupied.get("branch") or "未知分支"
+                    raise GitError(
+                        f"Worktree 目标目录已经由分支 {owner} 使用，请更换分支名或根目录。"
+                    )
+            created = create_worktree(
+                repo=str(base), path=str(target) if target is not None else "",
+                branch=name, create=True, start=main_sha, mode="branch", base="main",
+            )
+            created["reused"] = False
         created.update({
             "repo": str(base),
             "main_sha": main_sha,
