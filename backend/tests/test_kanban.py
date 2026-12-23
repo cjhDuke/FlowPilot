@@ -3,6 +3,7 @@ import sqlite3
 import subprocess
 import threading
 from contextlib import closing, contextmanager
+from pathlib import Path
 
 import pytest
 from fastapi import FastAPI
@@ -11,6 +12,7 @@ from fastapi.testclient import TestClient
 import github_issues
 import github_issue_sync
 import github_pr
+import git_tree
 import kanban
 import providers
 from main import create_app
@@ -564,9 +566,71 @@ def test_claim_requires_matching_main_then_creates_branch_and_worktree(api_servi
     assert _git(repo, "rev-parse", "main") == _git(other, "rev-parse", "main")
     assert _git(worktree_path, "rev-parse", "HEAD") == _git(repo, "rev-parse", "main")
     assert _git(worktree_path, "branch", "--show-current") == saved["branch"]
-    assert client.post(f"/api/kanban/{card['id']}/claim", json={
+    repeated = client.post(f"/api/kanban/{card['id']}/claim", json={
         "path": str(target),
-    }).status_code == 409
+    })
+    assert repeated.status_code == 200, repeated.text
+    assert repeated.json()["main_agent_id"] == saved["main_agent_id"]
+    assert repeated.json()["branch"] == saved["branch"]
+    assert repeated.json()["worktree"] == saved["worktree"]
+    other_card = client.post("/api/kanban", json={
+        "title": "不能占用其他需求的 Worktree", "project_repo": str(repo),
+    }).json()
+    conflict = client.post(f"/api/kanban/{other_card['id']}/claim", json={
+        "path": str(target), "branch": "feature/agent-named",
+    })
+    assert conflict.status_code == 409
+    assert "已绑定另一条需求" in conflict.json()["detail"]
+    stored = next(
+        item for item in client.get("/api/kanban").json()
+        if item["id"] == other_card["id"]
+    )
+    assert stored["status"] == "backlog"
+
+
+def test_claim_resumes_existing_branch_and_worktree_without_session(api_service, tmp_path):
+    client, _ = api_service
+    repo, _ = _claim_repository(tmp_path)
+    assert client.put("/api/kanban/settings", json={"repo": str(repo)}).status_code == 200
+    card = client.post("/api/kanban", json={
+        "title": "恢复半领取需求", "project_repo": str(repo),
+    }).json()
+    target = tmp_path / "claim-resume"
+    branch = "feature/claim-resume"
+    first = client.post(f"/api/kanban/{card['id']}/claim", json={
+        "path": str(target), "branch": branch, "sync_main": True,
+    })
+    assert first.status_code == 200, first.text
+    saved = first.json()
+    worktree_path = Path(saved["worktree"])
+    assert worktree_path.is_dir()
+
+    with client.app.state.connect() as conn:
+        conn.execute("DELETE FROM wb_main_agent WHERE id=?", (saved["main_agent_id"],))
+        conn.execute(
+            """UPDATE requirement
+               SET status='doing',assignee='octocat',repo='',branch='',worktree=''
+               WHERE id=?""",
+            (card["id"],),
+        )
+        conn.commit()
+
+    resumed = client.post(f"/api/kanban/{card['id']}/claim", json={
+        "path": str(target), "branch": branch, "sync_main": True,
+    })
+    assert resumed.status_code == 200, resumed.text
+    result = resumed.json()
+    assert result["status"] == "doing"
+    assert result["branch"] == branch
+    assert result["worktree"] == str(worktree_path)
+    assert result["main_agent_id"]
+    assert worktree_path.is_dir()
+    with client.app.state.connect() as conn:
+        count = conn.execute(
+            "SELECT COUNT(*) FROM wb_main_agent WHERE requirement_id=?",
+            (card["id"],),
+        ).fetchone()[0]
+    assert count == 1
 
 
 def test_boards_switch_by_project_and_keep_empty_projects(api_service, tmp_path):
@@ -1131,6 +1195,86 @@ def test_github_board_claim_assigns_current_user_before_worktree(
     assert saved["status"] == "doing" and saved["assignee"] == "octocat"
     assert (target / "feat-github-claim").is_dir()
     assert updates[0]["status"] == "doing" and updates[0]["assignee"] == "octocat"
+
+
+def test_github_board_claim_resumes_current_users_partial_claim(
+    api_service, tmp_path, monkeypatch,
+):
+    client, _ = api_service
+    repo, _ = _claim_repository(tmp_path)
+    assert client.put(
+        "/api/kanban/settings", json={"repo": str(repo), "source": "github"},
+    ).status_code == 200
+    raw = {
+        "number": 11, "title": "恢复已领取的 GitHub 需求", "body": "",
+        "state": "open",
+        "labels": [{"name": "priority:medium"}], "assignees": [],
+        "html_url": "https://github.com/acme/demo/issues/11",
+        "created_at": "2026-12-17T08:00:00Z",
+        "updated_at": "2026-12-17T09:00:00Z",
+    }
+    monkeypatch.setattr(
+        github_issues,
+        "pull_issues",
+        lambda conn, repo_path, remote="upstream": {
+            "repository": {
+                "full_name": "acme/demo",
+                "html_url": "https://github.com/acme/demo",
+            },
+            "issues": [github_issues.normalize_issue(raw, "acme/demo")],
+        },
+    )
+    assert client.post("/api/kanban/github/sync", json={}).status_code == 200
+    card = client.get("/api/kanban", params={"repo": str(repo)}).json()[0]
+
+    claimed_raw = {
+        **raw,
+        "labels": [{"name": "fp:doing"}, {"name": "priority:medium"}],
+        "assignees": [{"login": "octocat"}],
+        "updated_at": "2026-12-17T10:00:00Z",
+    }
+    monkeypatch.setattr(
+        github_issues,
+        "pull_issue",
+        lambda conn, repo_path, card_data, remote="upstream":
+            github_issues.normalize_issue(claimed_raw, "acme/demo"),
+    )
+    monkeypatch.setattr(github_issues, "current_login", lambda conn: "octocat")
+    updates = []
+    monkeypatch.setattr(
+        github_issues,
+        "update_issue",
+        lambda conn, repo_path, card_data, remote="upstream":
+            updates.append(card_data) or github_issues.normalize_issue(
+                claimed_raw, "acme/demo",
+            ),
+    )
+
+    target = tmp_path / "github-resume"
+    branch = "feat/github-resume"
+    existing = git_tree.claim_worktree(
+        repo=str(repo), branch=branch, path=str(target), sync_main=False,
+    )
+    with client.app.state.connect() as conn:
+        conn.execute(
+            """UPDATE requirement
+               SET status='doing',assignee='octocat',repo='',branch='',worktree=''
+               WHERE id=?""",
+            (card["id"],),
+        )
+        conn.commit()
+
+    resumed = client.post(f"/api/kanban/{card['id']}/claim", json={
+        "path": str(target), "branch": branch,
+    })
+    assert resumed.status_code == 200, resumed.text
+    saved = resumed.json()
+    assert saved["status"] == "doing"
+    assert saved["assignee"] == "octocat"
+    assert saved["branch"] == branch
+    assert saved["worktree"] == existing["path"]
+    assert saved["main_agent_id"]
+    assert updates == []
 
 
 def test_github_board_claim_rejects_remote_claim_and_refreshes_local(

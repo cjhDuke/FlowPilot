@@ -571,6 +571,17 @@ def require_claimable(conn, item_id):
     return _row(row)
 
 
+def require_claim_candidate(conn, item_id):
+    row = conn.execute(
+        "SELECT * FROM requirement WHERE id=? AND deleted_at=''", (item_id,),
+    ).fetchone()
+    if row is None:
+        raise HTTPException(404, "需求不存在")
+    if row["status"] not in ("backlog", "doing"):
+        raise HTTPException(409, "只有待办中的需求可以领取")
+    return _row(row)
+
+
 def pending_dependencies(conn, card):
     dependencies = [
         str(key).strip()
@@ -590,13 +601,20 @@ def pending_dependencies(conn, card):
     return [key for key in dependencies if key not in done]
 
 
-def complete_claim(connect, item_id, repo, branch, worktree, assignee=None):
+def complete_claim(connect, item_id, repo, branch, worktree, assignee=None, *,
+                   allow_resume=False):
     with connect() as conn:
         row = conn.execute("SELECT * FROM requirement WHERE id=?", (item_id,)).fetchone()
         if row is None:
             raise HTTPException(404, "需求不存在")
-        if row["status"] != "backlog":
+        if row["status"] != "backlog" and not (
+            allow_resume and row["status"] == "doing"
+        ):
             raise HTTPException(409, "这条需求已经被领取")
+        if allow_resume and row["status"] == "doing" and assignee is not None:
+            owner = str(row["assignee"] or "").strip()
+            if owner and owner != assignee:
+                raise HTTPException(409, f"这条需求已由 @{owner} 领取")
         conn.execute(
             """UPDATE requirement SET status='doing',assignee=?,repo=?,branch=?,worktree=?,
                position=?,updated=?
