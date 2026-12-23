@@ -126,15 +126,17 @@ export function buildOverviewGraph(mainAgents = [], conflicts = [], options = {}
   });
 
   const cardWidth = 304;
-  const cardHeight = 136;
-  const gapX = 52;
-  const gapY = 44;
-  const cols = 3;
+  const cardHeight = 164;
+  const gapX = 110;
+  const gapY = 92;
+  const cols = Math.min(3, Math.max(1, list.length));
 
   const nodes = list.map((agent, index) => {
     const col = index % cols;
     const row = Math.floor(index / cols);
-    const x = col * (cardWidth + gapX);
+    const itemsInRow = Math.min(cols, list.length - row * cols);
+    const rowWidth = itemsInRow * cardWidth + (itemsInRow - 1) * gapX;
+    const x = -rowWidth / 2 + col * (cardWidth + gapX);
     const y = row * (cardHeight + gapY);
 
     const tasks = agent.context_packet?.tasks || agent.tasks || [];
@@ -164,8 +166,107 @@ export function buildOverviewGraph(mainAgents = [], conflicts = [], options = {}
   return { nodes, edges: [] };
 }
 
+function taskTimestamp(task, fallbackIndex) {
+  const raw = task?.created || task?.created_at || task?.started || task?.started_at || task?.timestamp;
+  const parsed = raw ? Date.parse(raw) : NaN;
+  return Number.isFinite(parsed) ? parsed : fallbackIndex;
+}
+
+function taskDependencies(task) {
+  const deps = [];
+  const rawList = task?.depends_on || task?.dependsOn || task?.dependencies || [];
+  if (Array.isArray(rawList)) {
+    rawList.forEach(dep => {
+      if (dep !== null && dep !== undefined && dep !== '') deps.push(String(dep));
+    });
+  }
+  const parent = task?.parent_task_id || task?.parentId;
+  if (parent !== null && parent !== undefined && parent !== '') {
+    deps.push(String(parent));
+  }
+  return [...new Set(deps)];
+}
+
+/**
+ * Computes topological layers (Kahn's algorithm) for sub-tasks.
+ * Falls back to explicit stage / chronological order when no dependency links exist.
+ */
+function computeTaskTopologyLayers(tasks) {
+  const indexed = tasks.map((task, idx) => ({
+    task,
+    idx,
+    id: String(task?.id || `task-${idx}`),
+    ts: taskTimestamp(task, idx),
+  }));
+  const byId = new Map(indexed.map(item => [item.id, item]));
+  const inDegree = new Map(indexed.map(item => [item.id, 0]));
+  const dependents = new Map(indexed.map(item => [item.id, []]));
+  const validParents = new Map(indexed.map(item => [item.id, []]));
+
+  for (const item of indexed) {
+    const deps = taskDependencies(item.task).filter(depId => depId !== item.id && byId.has(depId));
+    validParents.set(item.id, deps);
+    inDegree.set(item.id, deps.length);
+    for (const depId of deps) {
+      dependents.get(depId).push(item.id);
+    }
+  }
+
+  const layerOf = new Map();
+  const queue = indexed
+    .filter(item => inDegree.get(item.id) === 0)
+    .sort((a, b) => a.ts - b.ts || a.idx - b.idx)
+    .map(item => item.id);
+
+  for (const id of queue) {
+    const rawStage = Number(byId.get(id)?.task?.stage);
+    layerOf.set(id, Number.isFinite(rawStage) && rawStage > 0 ? Math.round(rawStage) - 1 : 0);
+  }
+
+  const visited = new Set();
+  while (queue.length > 0) {
+    const currentId = queue.shift();
+    if (visited.has(currentId)) continue;
+    visited.add(currentId);
+    const currentLayer = layerOf.get(currentId) || 0;
+
+    for (const nextId of dependents.get(currentId) || []) {
+      const nextLayer = Math.max(layerOf.get(nextId) ?? 0, currentLayer + 1);
+      layerOf.set(nextId, nextLayer);
+      const remaining = (inDegree.get(nextId) || 1) - 1;
+      inDegree.set(nextId, remaining);
+      if (remaining <= 0) {
+        queue.push(nextId);
+      }
+    }
+  }
+
+  // Handle any cyclic tasks safely by placing them at the end in chronological order
+  const maxLayer = layerOf.size > 0 ? Math.max(...layerOf.values()) : 0;
+  for (const item of indexed) {
+    if (!layerOf.has(item.id)) {
+      layerOf.set(item.id, maxLayer + 1);
+    }
+  }
+
+  const layerMap = new Map();
+  for (const item of indexed) {
+    const layer = layerOf.get(item.id) || 0;
+    if (!layerMap.has(layer)) layerMap.set(layer, []);
+    layerMap.get(layer).push(item);
+  }
+
+  const sortedLayerKeys = [...layerMap.keys()].sort((a, b) => a - b);
+  const layers = sortedLayerKeys.map(k =>
+    layerMap.get(k).sort((a, b) => a.ts - b.ts || a.idx - b.idx)
+  );
+
+  return { layers, validParents };
+}
+
 /**
  * Builds focused flow graph for a single main agent and its downstream sub-agents & conflict sessions.
+ * Uses smooth bezier curves ('default') and generous topological spacing.
  */
 export function buildFocusedFlowGraph(mainAgent, relatedConflicts = []) {
   if (!mainAgent) return { nodes: [], edges: [] };
@@ -173,7 +274,12 @@ export function buildFocusedFlowGraph(mainAgent, relatedConflicts = []) {
   const nodes = [];
   const edges = [];
 
-  // Root main agent node at top center (300, 0)
+  const mainCardW = 304;
+  const subCardW = 288;
+  const subGapX = 96;
+  const layerGapY = 260;
+  const maxColsPerRow = 4;
+
   const mainState = normalizeMainState(mainAgent);
   const tasks = mainAgent.context_packet?.tasks || mainAgent.tasks || [];
   const totalTasks = tasks.length;
@@ -181,10 +287,11 @@ export function buildFocusedFlowGraph(mainAgent, relatedConflicts = []) {
   const doneTasks = tasks.filter(t => normalizeSubTaskState(t).tone === 'done').length;
   const failedTasks = tasks.filter(t => normalizeSubTaskState(t).tone === 'failed').length;
 
+  // Root main agent centered at x = 0 axis
   nodes.push({
     id: 'main:' + mainAgent.id,
     type: 'mainAgentNode',
-    position: { x: 300, y: 0 },
+    position: { x: -mainCardW / 2, y: 0 },
     data: {
       agent: mainAgent,
       stateInfo: mainState,
@@ -195,76 +302,96 @@ export function buildFocusedFlowGraph(mainAgent, relatedConflicts = []) {
     }
   });
 
-  let currentY = 180;
+  let currentY = layerGapY;
 
   if (tasks.length === 0 && relatedConflicts.length === 0) {
-    // Empty flow node
+    const emptyW = 288;
     nodes.push({
       id: 'empty:' + mainAgent.id,
       type: 'emptyFlowNode',
-      position: { x: 300, y: currentY },
+      position: { x: -emptyW / 2, y: currentY },
       data: { agent: mainAgent }
     });
     edges.push({
       id: `e-main-empty-${mainAgent.id}`,
       source: 'main:' + mainAgent.id,
       target: 'empty:' + mainAgent.id,
-      type: 'smoothstep',
-      animated: false
+      type: 'default',
+      animated: false,
+      style: { stroke: '#94a3b8', strokeWidth: 1.8 }
     });
   } else {
-    // Layer 1: Sub-agents / tasks
-    const subCols = 4;
-    const subCardW = 280;
-    const subCardH = 130;
-    const subGapX = 40;
-    const subRowGap = 168;
+    const { layers, validParents } = computeTaskTopologyLayers(tasks);
+    const hasOutgoing = new Set();
 
-    tasks.forEach((task, idx) => {
-      const col = idx % subCols;
-      const row = Math.floor(idx / subCols);
-      const startX = 50;
-      const x = startX + col * (subCardW + subGapX);
-      const y = currentY + row * subRowGap;
+    for (const layerItems of layers) {
+      const subRows = Math.ceil(layerItems.length / maxColsPerRow);
+      for (let r = 0; r < subRows; r++) {
+        const slice = layerItems.slice(r * maxColsPerRow, (r + 1) * maxColsPerRow);
+        const rowWidth = slice.length * subCardW + (slice.length - 1) * subGapX;
+        slice.forEach((item, colIdx) => {
+          const x = -rowWidth / 2 + colIdx * (subCardW + subGapX);
+          const y = currentY + r * layerGapY;
+          const subState = normalizeSubTaskState(item.task);
 
-      const subState = normalizeSubTaskState(task);
-      const taskId = task.id || `task-${idx}`;
+          nodes.push({
+            id: 'sub:' + item.id,
+            type: 'subAgentNode',
+            position: { x, y },
+            data: {
+              task: item.task,
+              stateInfo: subState,
+              parentAgent: mainAgent
+            }
+          });
 
-      nodes.push({
-        id: 'sub:' + taskId,
-        type: 'subAgentNode',
-        position: { x, y },
-        data: {
-          task,
-          stateInfo: subState,
-          parentAgent: mainAgent
-        }
-      });
+          const isRunning = subState.tone === 'running';
+          const isFailed = subState.tone === 'failed';
+          const isDone = subState.tone === 'done';
+          const edgeStyle = {
+            stroke: isFailed ? '#ef4444' : (isRunning ? '#3b82f6' : (isDone ? '#10b981' : '#94a3b8')),
+            strokeWidth: isRunning ? 2.4 : 1.8
+          };
 
-      const isRunning = subState.tone === 'running';
-      const isFailed = subState.tone === 'failed';
-      edges.push({
-        id: `e-main-sub-${taskId}`,
-        source: 'main:' + mainAgent.id,
-        target: 'sub:' + taskId,
-        type: 'smoothstep',
-        animated: isRunning,
-        style: {
-          stroke: isFailed ? '#ef4444' : (isRunning ? '#3b82f6' : '#94a3b8'),
-          strokeWidth: isRunning ? 2.5 : 1.7
-        }
-      });
-    });
-
-    if (tasks.length > 0) {
-      const totalSubRows = Math.ceil(tasks.length / subCols);
-      currentY += totalSubRows * subRowGap + 40;
+          const parents = validParents.get(item.id) || [];
+          if (parents.length > 0) {
+            parents.forEach(depId => {
+              hasOutgoing.add(depId);
+              edges.push({
+                id: `e-sub-${depId}-sub-${item.id}`,
+                source: 'sub:' + depId,
+                target: 'sub:' + item.id,
+                type: 'default',
+                animated: isRunning,
+                style: edgeStyle
+              });
+            });
+          } else {
+            edges.push({
+              id: `e-main-sub-${item.id}`,
+              source: 'main:' + mainAgent.id,
+              target: 'sub:' + item.id,
+              type: 'default',
+              animated: isRunning,
+              style: edgeStyle
+            });
+          }
+        });
+      }
+      currentY += subRows * layerGapY;
     }
 
-    // Layer 2: Conflict sessions if any
+    // Bottom layer: Conflict sessions centered horizontally
     if (relatedConflicts.length > 0) {
+      const confCardW = 300;
+      const confGapX = 96;
+      const confRowWidth = relatedConflicts.length * confCardW + (relatedConflicts.length - 1) * confGapX;
+      const leafTasks = tasks.length > 0
+        ? tasks.map((t, idx) => String(t?.id || `task-${idx}`)).filter(id => !hasOutgoing.has(id))
+        : [];
+
       relatedConflicts.forEach((conf, idx) => {
-        const x = 120 + idx * 340;
+        const x = -confRowWidth / 2 + idx * (confCardW + confGapX);
         const y = currentY;
         const confState = normalizeConflictState(conf);
         const confId = conf.id || `conf-${idx}`;
@@ -279,14 +406,32 @@ export function buildFocusedFlowGraph(mainAgent, relatedConflicts = []) {
           }
         });
 
-        edges.push({
-          id: `e-main-conf-${confId}`,
-          source: 'main:' + mainAgent.id,
-          target: 'conflict:' + confId,
-          type: 'smoothstep',
-          animated: confState.tone === 'running',
-          style: { stroke: '#f59e0b', strokeWidth: 2 }
-        });
+        const edgeStyle = {
+          stroke: confState.tone === 'merged' ? '#10b981' : (confState.tone === 'running' ? '#3b82f6' : '#f59e0b'),
+          strokeWidth: 2
+        };
+
+        if (leafTasks.length > 0 && leafTasks.length <= 4) {
+          leafTasks.forEach(leafId => {
+            edges.push({
+              id: `e-sub-${leafId}-conf-${confId}`,
+              source: 'sub:' + leafId,
+              target: 'conflict:' + confId,
+              type: 'default',
+              animated: confState.tone === 'running',
+              style: edgeStyle
+            });
+          });
+        } else {
+          edges.push({
+            id: `e-main-conf-${confId}`,
+            source: 'main:' + mainAgent.id,
+            target: 'conflict:' + confId,
+            type: 'default',
+            animated: confState.tone === 'running',
+            style: edgeStyle
+          });
+        }
       });
     }
   }

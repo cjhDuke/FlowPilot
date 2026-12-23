@@ -85,13 +85,29 @@ function CollabFlowInner({
     setEdges(calculatedEdges);
   }, [calculatedNodes, calculatedEdges, setNodes, setEdges, onOpenMainAgent, onBackToConversation]);
 
-  // Fit view on layout change or focus toggle
+  const [layoutEpoch, setLayoutEpoch] = useState(0);
+  const hasInitialFitRef = useRef(false);
+
+  // Fit view with comfortable maxZoom so initial overview & focused views are not overly enlarged
+  const fitCanvas = useCallback((duration = 300) => {
+    const isFocused = Boolean(focusedAgentId);
+    fitView({
+      padding: isFocused ? 0.3 : 0.28,
+      maxZoom: isFocused ? 0.78 : 0.74,
+      minZoom: 0.2,
+      duration,
+    });
+  }, [focusedAgentId, fitView]);
+
+  // Fit view on layout change, focus toggle, or first data arrival
   useEffect(() => {
+    if (calculatedNodes.length === 0) return;
     const timer = setTimeout(() => {
-      fitView({ padding: 0.2, duration: 300 });
-    }, 50);
+      fitCanvas(hasInitialFitRef.current ? 300 : 0);
+      hasInitialFitRef.current = true;
+    }, 60);
     return () => clearTimeout(timer);
-  }, [focusedAgentId, filterMode, fitView]);
+  }, [focusedAgentId, filterMode, layoutEpoch, calculatedNodes.length === 0, fitCanvas]);
 
   // Handle node drag stop to save manual position
   const handleNodeDragStop = useCallback((event, node) => {
@@ -129,11 +145,15 @@ function CollabFlowInner({
     }
   }, [activeDrawer]);
 
-  // Re-layout action
+  // Re-layout action: reset manual dragged positions and re-fit smoothly
   const handleReLayout = useCallback(() => {
     manualPosRef.current = {};
-    fitView({ padding: 0.2, duration: 400 });
-  }, [fitView]);
+    setNodes(prev => prev.map(n => {
+      const calc = calculatedNodes.find(c => c.id === n.id);
+      return calc ? { ...n, position: calc.position } : n;
+    }));
+    setLayoutEpoch(v => v + 1);
+  }, [calculatedNodes, setNodes]);
 
   // Top status stats
   const runningCount = mainAgents.filter(a => normalizeMainState(a).tone === 'running').length;
@@ -204,6 +224,9 @@ function CollabFlowInner({
           onPaneClick={handlePaneClick}
           nodeTypes={nodeTypes}
           fitView
+          fitViewOptions={{ padding: 0.28, maxZoom: 0.74, minZoom: 0.2 }}
+          minZoom={0.18}
+          maxZoom={1.6}
           panOnDrag
           zoomOnScroll
           nodesDraggable

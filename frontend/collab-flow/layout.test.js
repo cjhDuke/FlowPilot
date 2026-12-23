@@ -53,4 +53,27 @@ test('buildFocusedFlowGraph produces root main agent and downstream subagents', 
   assert.equal(nodes[0].data.focused, true);
   assert.equal(nodes[1].type, 'subAgentNode');
   assert.ok(edges.length >= 2);
+  assert.ok(edges.every(e => e.type === 'default'), 'all edges should use smooth bezier curves');
+});
+
+test('buildFocusedFlowGraph orders dependent tasks topologically with generous spacing', () => {
+  const agent = {
+    id: 2,
+    status: 'running',
+    title: 'Pipeline',
+    context_packet: {
+      tasks: [
+        { id: 't2', status: 'queued', title: 'Step 2', depends_on: ['t1'] },
+        { id: 't1', status: 'done', title: 'Step 1' },
+        { id: 't3', status: 'queued', title: 'Step 3', depends_on: ['t2'] }
+      ]
+    }
+  };
+  const { nodes, edges } = buildFocusedFlowGraph(agent, []);
+  const byId = new Map(nodes.map(n => [n.id, n]));
+  assert.ok(byId.get('sub:t1').position.y > byId.get('main:2').position.y + 200);
+  assert.ok(byId.get('sub:t2').position.y > byId.get('sub:t1').position.y + 200);
+  assert.ok(byId.get('sub:t3').position.y > byId.get('sub:t2').position.y + 200);
+  assert.ok(edges.some(e => e.source === 'sub:t1' && e.target === 'sub:t2' && e.type === 'default'));
+  assert.ok(edges.some(e => e.source === 'sub:t2' && e.target === 'sub:t3' && e.type === 'default'));
 });
