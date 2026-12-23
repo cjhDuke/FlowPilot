@@ -242,6 +242,7 @@ def test_kanban_pr_fields_and_main_agent_acceptance(tmp_path, monkeypatch):
     accepted = client.post(f"/api/workbench/main-agents/{agent_id}/accept", json={**{k: preview[k] for k in fields}, "create_pr": False})
     assert accepted.status_code == 200, accepted.text
     assert accepted.json()["requirement"]["status"] == "ready"
+    assert accepted.json()["agent"]["status"] == "done"
     assert {key: accepted.json()["requirement"][key] for key in fields} == {key: preview[key] for key in fields}
     with client.app.state.connect() as conn:
         event = conn.execute("SELECT metadata FROM wb_main_agent_message WHERE agent_id=? ORDER BY rowid DESC LIMIT 1", (agent_id,)).fetchone()
@@ -269,6 +270,7 @@ def test_acceptance_creates_real_pr_and_saves_details(tmp_path, monkeypatch):
     req = response.json()["requirement"]
     assert req["pr_number"] == 91 and req["pr_url"] == "https://github.test/pr/91"
     assert response.json()["agent"]["local_accepted_at"]
+    assert response.json()["agent"]["status"] == "done"
     assert calls[0].push and calls[0].head == "feature/conflict"
 
 
