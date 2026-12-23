@@ -2,7 +2,9 @@ import {createAgentReply} from './agent-reply.js'
 import {createCliModelField} from './cli-model-field.js'
 import {subscribeDrafts, getDraft, setDraftText, beginDraftSend, finishDraftSend} from './main-agent-drafts.js'
 import {createMainAgentSideChat} from './main-agent-side-chat.js'
+import {createMainAgentCache} from './main-agent-cache.js'
 let sessionToken = ''
+const mainAgentCache = createMainAgentCache()
 
 const CONCURRENCY_OPTIONS = Array.from({length: 15}, (_, index) => {
   const value = String(index + 1)
@@ -852,7 +854,7 @@ export function createMainAgents(React, glass, Choice) {
     onViewChange,
     initialView = 'setup',
   } = {}) {
-    const [agents, setAgents] = useState([])
+    const [agents, setAgents] = useState(() => mainAgentCache.getAgents() || [])
     const [selectedId, setSelectedId] = useState('')
     const [detail, setDetail] = useState(null)
     const [concurrencyLimit, setConcurrencyLimit] = useState(5)
@@ -860,7 +862,7 @@ export function createMainAgents(React, glass, Choice) {
     const [concurrencySaving, setConcurrencySaving] = useState(false)
     const [concurrencyError, setConcurrencyError] = useState('')
     const [executors, setExecutors] = useState({api: [], cli: []})
-    const [loading, setLoading] = useState(true)
+    const [loading, setLoading] = useState(() => !mainAgentCache.getAgents())
     const [detailLoading, setDetailLoading] = useState(false)
     const [error, setError] = useState('')
     const [traceId, setTraceId] = useState('')
@@ -1008,44 +1010,64 @@ export function createMainAgents(React, glass, Choice) {
       }
     }
 
-    const loadAgents = useCallback(async (preferredId = '', silent = false) => {
-      if (!silent) setLoading(true)
-      try {
-        const data = await request('/main-agents?view=all')
-        const items = Array.isArray(data?.items) ? data.items : []
-        setAgents(items)
-        if (preferredId && items.some(item => item.id === preferredId && item.archived) && !showArchivedRef.current) {
-          showArchivedRef.current = true
-          setShowArchived(true)
-        }
-        const visible = items.filter(item => showArchivedRef.current ? item.archived : !item.archived)
-        const wanted = preferredId || selectedRef.current
-        if (wanted && visible.some(item => item.id === wanted)) {
-          if (wanted !== selectedRef.current) setSelectedId(wanted)
-        } else if (visible.length) {
-          setSelectedId(visible[0].id)
-        } else {
-          setSelectedId('')
-          setDetail(null)
-        }
-        setError('')
-      } catch (problem) {
-        if (!silent) setError(problem.message || String(problem))
-      } finally {
-        if (!silent) setLoading(false)
+    const applyAgents = useCallback((items, preferredId = '') => {
+      setAgents(items)
+      if (preferredId && items.some(item => item.id === preferredId && item.archived) && !showArchivedRef.current) {
+        showArchivedRef.current = true
+        setShowArchived(true)
+      }
+      const visible = items.filter(item => showArchivedRef.current ? item.archived : !item.archived)
+      const wanted = preferredId || selectedRef.current
+      if (wanted && visible.some(item => item.id === wanted)) {
+        if (wanted !== selectedRef.current) setSelectedId(wanted)
+      } else if (visible.length) {
+        setSelectedId(visible[0].id)
+      } else {
+        setSelectedId('')
+        setDetail(null)
       }
     }, [])
 
+    const listInFlight = useRef(null)
+    const detailsInFlight = useRef(new Map())
+    const loadAgents = useCallback(async (preferredId = '', silent = false) => {
+      const cached = mainAgentCache.getAgents()
+      if (cached && !silent && (!preferredId || cached.some(item => item.id === preferredId))) {
+        applyAgents(cached, preferredId)
+      } else if (!silent) setLoading(true)
+      const token = mainAgentCache.beginListRequest()
+      listInFlight.current = token
+      try {
+        const data = await request('/main-agents?view=all')
+        const items = Array.isArray(data?.items) ? data.items : []
+        if (mainAgentCache.acceptList(token, items)) {
+          applyAgents(items, preferredId)
+          setError('')
+        }
+      } catch (problem) {
+        if (!silent && mainAgentCache.isListRequestCurrent(token)) setError(problem.message || String(problem))
+      } finally {
+        if (listInFlight.current === token) listInFlight.current = null
+        if (!silent) setLoading(false)
+      }
+    }, [applyAgents])
+
     const loadDetail = useCallback(async (agentId, silent = false) => {
       if (!agentId) return
-      if (!silent) setDetailLoading(true)
+      const cached = mainAgentCache.getDetail(agentId)
+      if (!silent) setDetailLoading(!cached)
+      const token = mainAgentCache.beginDetailRequest(agentId)
+      detailsInFlight.current.set(agentId, token)
       try {
         const data = await request('/main-agents/' + encodeURIComponent(agentId))
-        if (selectedRef.current === agentId) setDetail(data)
+        if (mainAgentCache.acceptDetail(token, data) && selectedRef.current === agentId) setDetail(data)
       } catch (problem) {
-        setError(problem.message || String(problem))
+        if (selectedRef.current === agentId && mainAgentCache.isDetailRequestCurrent(token)) setError(problem.message || String(problem))
       } finally {
-        if (!silent) setDetailLoading(false)
+        if (detailsInFlight.current.get(agentId) === token) {
+          detailsInFlight.current.delete(agentId)
+          if (selectedRef.current === agentId) setDetailLoading(false)
+        }
       }
     }, [])
 
@@ -1084,7 +1106,8 @@ export function createMainAgents(React, glass, Choice) {
       setSideChatId('')
       if (!selectedId) return
       follow.current = true
-      setDetail(null)
+      const cached = mainAgentCache.getDetail(selectedId)
+      setDetail(cached)
       setNotice('')
       setAttachmentError('')
       setDragActive(false)
@@ -1100,16 +1123,24 @@ export function createMainAgents(React, glass, Choice) {
       changeView('conversation')
       loadDetail(selectedId)
       loadDraftAttachments(selectedId)
-      const timer = setInterval(() => loadDetail(selectedId, true), 1200)
+      const timer = setInterval(() => {
+        if (document.hidden || detailsInFlight.current.has(selectedId)) return
+        loadDetail(selectedId, true)
+      }, 1200)
       return () => clearInterval(timer)
     }, [selectedId, loadDetail, loadDraftAttachments])
 
     useEffect(() => {
       const timer = setInterval(() => {
-        loadAgents('', true)
-        loadExecutors().catch(() => {})
+        if (!document.hidden && !listInFlight.current) loadAgents('', true)
       }, 3500)
-      return () => clearInterval(timer)
+      const executorsTimer = setInterval(() => {
+        if (!document.hidden) loadExecutors().catch(() => {})
+      }, 30000)
+      return () => {
+        clearInterval(timer)
+        clearInterval(executorsTimer)
+      }
     }, [loadAgents, loadExecutors])
 
     const activeAgents = useMemo(
@@ -1200,7 +1231,7 @@ export function createMainAgents(React, glass, Choice) {
         setNotice('主 Agent 会话已删除。')
         setSelectedId('')
         setDetail(null)
-        await loadAgents('')
+        applyAgents(mainAgentCache.removeAgent(selectedId) || [])
       } catch (problem) {
         setError(problem.message || String(problem))
       } finally {
@@ -1459,7 +1490,8 @@ export function createMainAgents(React, glass, Choice) {
       try {
         await request(`/main-agents/${encodeURIComponent(agent.id)}/archive`, {method: 'POST'})
         setNotice(`已归档“${agent.requirement_title}”；可在“已归档”中恢复。`)
-        await loadAgents()
+        const updated = mainAgentCache.updateAgent(agent.id, {archived: true})
+        if (updated) applyAgents(updated)
       } catch (problem) {
         setError(problem.message || String(problem))
       } finally {
@@ -1473,7 +1505,8 @@ export function createMainAgents(React, glass, Choice) {
       try {
         await request(`/main-agents/${encodeURIComponent(agent.id)}/restore`, {method: 'POST'})
         setNotice(`已恢复“${agent.requirement_title}”。`)
-        await loadAgents()
+        const updated = mainAgentCache.updateAgent(agent.id, {archived: false})
+        if (updated) applyAgents(updated)
       } catch (problem) {
         setError(problem.message || String(problem))
       } finally {
@@ -1494,7 +1527,7 @@ export function createMainAgents(React, glass, Choice) {
         await request(`/main-agents/${encodeURIComponent(agent.id)}`, {method: 'DELETE'})
         if (selectedRef.current === agent.id) setDetail(null)
         setNotice(`已永久删除“${agent.requirement_title}”的主 Agent 会话。`)
-        await loadAgents()
+        applyAgents(mainAgentCache.removeAgent(agent.id) || [])
       } catch (problem) {
         setError(problem.message || String(problem))
       } finally {

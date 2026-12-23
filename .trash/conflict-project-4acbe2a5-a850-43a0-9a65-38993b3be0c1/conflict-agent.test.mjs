@@ -1,0 +1,258 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {readFileSync} from 'node:fs'
+
+import {
+  createConflictAgent,
+  conflictStatusLabel,
+  prHeadLabel,
+} from './dist/conflict-agent.js'
+import {conflictReviewQueue, createConflictFeedback} from './dist/conflict-chat.js'
+
+// Drive component callbacks with persistent hook slots, without a browser or network.
+function batchPage(request, initialSessionId) {
+  const slots = [], effects = []
+  let index, tree
+  const React = {
+    createElement: (tag, props, ...children) => ({tag, props, children}),
+    useState(initial) {
+      const i = index++
+      if (!(i in slots)) slots[i] = initial
+      return [slots[i], value => { slots[i] = typeof value === 'function' ? value(slots[i]) : value }]
+    },
+    useRef(initial) { return React.useState({current: initial})[0] },
+    useEffect(fn, deps) {
+      const i = index++
+      if (!slots[i] || deps.some((dep, k) => dep !== slots[i].deps[k])) {
+        slots[i]?.cleanup?.()
+        slots[i] = {deps}
+        effects.push(() => { slots[i].cleanup = fn() })
+      }
+    },
+  }
+  const Page = createConflictAgent(React, {Button: 'button'}, 'select', async (path, options) => {
+    if (path.endsWith('/config')) return {clis: [], providers: []}
+    if (path.endsWith('/pulls')) return {pulls: [{number: 4}]}
+    return request(path, options)
+  })
+  function walk(node) {
+    if (Array.isArray(node)) return node.flatMap(walk)
+    return node?.children ? [node, ...walk(node.children)] : []
+  }
+  function render() {
+    index = 0
+    tree = walk(Page({initialSessionId, sessionIndex: {sessions: [], refresh: async () => {}}}))
+    effects.splice(0).forEach(run => run())
+  }
+  return {
+    select(id) { initialSessionId = id },
+    async draw() {
+      render()
+      await new Promise(resolve => setImmediate(resolve))
+      render()
+    },
+    input: value => tree.find(n => n.tag === 'input' && (n.props.value === value || n.props.type === value)).props,
+    button: text => tree.find(n => n.tag === 'button' && n.children.includes(text))?.props,
+    text: () => tree.flatMap(n => n.children).filter(s => typeof s === 'string').join(' '),
+    close: () => slots.forEach(slot => slot?.cleanup?.()),
+  }
+}
+
+test('批次创建默认逐条验收，自动合并仅对本次生效', async t => {
+  t.mock.timers.enable({apis: ['setTimeout']})
+  const sent = []
+  const page = batchPage((path, options) => {
+    assert.equal(path, '/conflict-agents/batches')
+    sent.push(JSON.parse(options.body))
+    return {}
+  })
+  await page.draw()
+  await page.button('同步远端开放 PR').onClick()
+  for (const mode of ['manual', 'auto']) {
+    await page.draw()
+    assert.equal(page.input('manual').checked, true)
+    page.input('checkbox').onChange({target: {checked: true}})
+    if (mode === 'auto') page.input(mode).onChange()
+    await page.draw()
+    assert.equal(page.button('开始批量处理').disabled, false)
+    await page.button('开始批量处理').onClick()
+    assert.equal(sent.at(-1).merge_mode, mode)
+    assert.deepEqual(sent.at(-1).pr_numbers, [4])
+  }
+  await page.draw()
+  assert.equal(page.input('manual').checked, true)
+})
+
+test('批次控制按状态开放，保留错误和摘要，重试后切换到返回会话', async t => {
+  let status = 'failed'
+  const calls = []
+  const page = batchPage((path, options) => {
+    const batch = {id: 'a/b', status, current_session_id: status === 'completed' ? 'two' : 'one', merge_mode: 'auto'}
+    if (options) {
+      calls.push([path, options.method])
+      status = 'completed'
+      return {batch: {...batch, status}, session_id: 'two'}
+    }
+    const id = path.split('/').at(-1)
+    return {session: {id, batch, pr_number: id === 'one' ? 4 : 5, status, last_error: '缺少有效测试'},
+      batch_summary: [{pr_number: 4, conflicts: ['a.py'], status: 'failed', test_result: '无法验证', last_error: '缺少有效测试'}]}
+  }, 'one')
+  t.after(page.close)
+  await page.draw()
+  for (const value of ['缺少有效测试', 'a.py', '无法验证', '批次待人工处理']) assert.ok(page.text().includes(value))
+  assert.ok(page.button('跳过') && page.button('终止批次') && !page.button('暂停'))
+  await page.button('重试').onClick()
+  await page.draw()
+  assert.deepEqual(calls, [['/conflict-agents/batches/a%2Fb/retry', 'POST']])
+  assert.match(page.text(), /PR #5/)
+  assert.ok(!page.button('跳过') && !page.button('终止批次'))
+})
+
+test('单条完成后继续跟踪批次，自动切换到暂停的 PR', async t => {
+  let reads = 0
+  const page = batchPage(path => {
+    const id = path.split('/').at(-1)
+    const batch = {id: 'b', status: id === 'one' ? 'processing' : 'paused',
+      current_session_id: ++reads === 1 ? 'one' : 'two', merge_mode: 'auto'}
+    return {session: {id, batch, status: 'completed', pr_number: id === 'one' ? 1 : 2}}
+  }, 'one')
+  t.after(page.close)
+  await page.draw()
+  assert.ok(page.button('暂停') && !page.button('跳过'))
+  await page.draw()
+  assert.match(page.text(), /PR #2/)
+  assert.ok(page.button('恢复') && page.button('跳过'))
+})
+
+test('旧轮询迟到时保留用户手动选择的会话', async t => {
+  const delayed = Promise.withResolvers()
+  let reads = 0
+  const page = batchPage(path => {
+    if (path.endsWith('/history')) return {session: {id: 'history', status: 'completed', pr_number: 9}}
+    if (++reads === 1) return {session: {id: 'one', status: 'running', pr_number: 1,
+      batch: {status: 'processing', current_session_id: 'one'}}}
+    return delayed.promise
+  }, 'one')
+  t.after(page.close)
+  await page.draw()
+  assert.equal(reads, 2)
+  page.select('history')
+  await page.draw()
+  delayed.resolve({session: {id: 'one', status: 'completed', batch: {current_session_id: 'two'}}})
+  await page.draw()
+  assert.equal(reads, 2)
+  assert.match(page.text(), /PR #9/)
+})
+
+test('自动合并不弹人工验收，批次异常通知打开当前 PR', () => {
+  const session = {id: 's', status: 'awaiting_acceptance',
+    batch: {current_session_id: 's', merge_mode: 'auto', status: 'processing'}}
+  assert.deepEqual(conflictReviewQueue([session]), [])
+  const {ReviewNotice} = createConflictFeedback({createElement: (tag, props, child) => ({props, child})}, {})
+  session.batch.status = 'paused'
+  const notice = ReviewNotice({sessions: [session], onOpen: id => id})
+  assert.equal(notice.props.role, 'alert')
+  assert.equal(notice.child.props.onClick(), 's')
+})
+
+test('review queue excludes archived sessions', () => {
+  assert.deepEqual(conflictReviewQueue([
+    {id: 'active', status: 'awaiting_acceptance', pr_state: 'open'},
+    {id: 'archived', archived: 1, status: 'awaiting_acceptance', pr_state: 'open'},
+  ]).map(session => session.id), ['active'])
+})
+
+test('remote PR batch exposes the manual acceptance gate', () => {
+  assert.equal(conflictStatusLabel('awaiting_acceptance'), '待人工验收')
+  assert.equal(conflictStatusLabel('queued'), '排队中')
+})
+
+test('remote PR labels keep the fork repository beside its branch', () => {
+  assert.equal(
+    prHeadLabel({
+      head: {repo: 'other/fork', ref: 'feature/fix'},
+      base: {ref: 'main'},
+    }),
+    'other/fork:feature/fix → main',
+  )
+})
+
+test('conflict agent UI uses PR batches and explicit acceptance before merge', () => {
+  const source = readFileSync(
+    new URL('./dist/conflict-agent.js', import.meta.url),
+    'utf8',
+  )
+  assert.match(source, /\/conflict-agents\/batches/)
+  assert.match(source, /\/accept/)
+  assert.match(source, /验收通过并合并 PR/)
+  assert.doesNotMatch(source, /测试推送后自动合并 PR 到主分支/)
+  assert.match(source, /归档对话/)
+  assert.match(source, /恢复对话/)
+  assert.match(source, /删除对话/)
+  assert.match(source, /force_release_lock=true/)
+})
+
+import {createConflictTestTriage} from './dist/conflict-test-triage.js'
+
+test('only an unrelated baseline failure offers a follow-up action', () => {
+  const h = (tag, props, ...children) => ({tag, props, children})
+  const Button = Symbol('Button')
+  const Triage = createConflictTestTriage({createElement: h}, Button)
+  const clicked = []
+  const result = Triage({
+    report: {status: 'failed', base: '1234567890abcdef', conflicts: [], planned: 1, tests: [{
+      file: 'test_sample.py', status: 'failed', failures: [
+        {id: 'new', kind: 'new', case: 'regression'},
+        {id: 'old', kind: 'unrelated', case: 'existing'},
+        {id: 'saved', kind: 'unrelated', case: 'tracked', requirement_id: 'card'},
+      ],
+    }]},
+    onFollowup: id => clicked.push(id),
+  })
+  function walk(node) {
+    if (Array.isArray(node)) return node.flatMap(walk)
+    if (!node || typeof node !== 'object') return []
+    return [node, ...walk(node.children)]
+  }
+  const nodes = walk(result)
+  const actions = nodes.filter(node => node.tag === Button)
+  assert.equal(actions.length, 1)
+  actions[0].props.onClick()
+  assert.deepEqual(clicked, ['old'])
+  assert.ok(nodes.some(node => node.children.includes('已转需求待办')))
+})
+
+import {createConflictChat} from './dist/conflict-chat.js'
+
+test('conflict log expands stderr and keeps diagnostics after truncation', () => {
+  const logs = []
+  const Chat = createConflictChat({
+    createElement(tag, props, ...children) {
+      if (tag === 'details' && props.className === 'ca-event') logs.push(children.at(-1))
+      return {tag, children}
+    },
+    useEffect() {}, useRef: () => ({}), useState: value => [value],
+  }, {Button: 'button'})
+  const events = [false, true].map(truncated => ({
+    title: 'CLI 日志', detail: '末尾诊断',
+    data: JSON.stringify({stream: 'stderr', raw: '首行\n第二行', truncated}),
+  }))
+  Chat({session: {messages: [], events}})
+  assert.equal(logs[0].children[0], '首行\n第二行')
+  assert.match(logs[1].children[0], /^首行\n第二行\n.*已截断.*\n末尾诊断$/)
+})
+
+test('冲突助手复用安全的 Markdown 渲染，用户输入保持原文', () => {
+  const h = (tag, props, ...children) =>
+    typeof tag === 'function' ? tag(props) : {tag, children}
+  const Chat = createConflictChat({
+    createElement: h, useEffect() {}, useRef: () => ({}), useState: value => [value],
+  }, {Button: 'button'})
+  const content = '**修复** `price` <img>\n|文件|结果|\n|---|---|\n|price.py|通过|'
+  const result = JSON.stringify(Chat({session: {events: [], messages: [
+    {role:'assistant', content}, {role:'user', content:'**原文**'},
+  ]}}))
+  for (const tag of ['strong', 'code', 'table']) assert.ok(result.includes('"tag":"' + tag + '"'))
+  assert.ok(result.includes('**原文**') && !result.includes('**修复**'))
+  assert.ok(!result.includes('"tag":"img"'))
+})

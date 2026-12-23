@@ -52,6 +52,7 @@ export function createConflictAgent(React, glass, Choice, request) {
     events: res?.events || res?.session?.events || [],
   })
   return function ConflictAgent({
+    projectRepo = '',
     initialRequirementId, onConsumedRequirement, initialSessionId, onConsumedSession,
     onOpenKanban, sessionIndex: {sessions, refresh, problem: listError},
   }) {
@@ -59,7 +60,9 @@ export function createConflictAgent(React, glass, Choice, request) {
     const openPanel = panel ?? (sessions.length ? '' : 'pulls')
     const [config, setConfig] = useState({clis: [], providers: []})
     const [pulls, setPulls] = useState([])
-    const [pullRepo, setPullRepo] = useState('')
+    const pullRepo = projectRepo.trim()
+    const currentRepo = useRef(pullRepo)
+    const pullRequest = useRef(0)
     const [pullRepoLabel, setPullRepoLabel] = useState('')
     const [selectedPulls, setSelectedPulls] = useState([])
     const [pullError, setPullError] = useState('')
@@ -141,19 +144,36 @@ export function createConflictAgent(React, glass, Choice, request) {
         setFollowupBusy(false)
       }
     }
+    useEffect(() => {
+      currentRepo.current = pullRepo
+      setPulls([])
+      setPullRepoLabel('')
+      setSelectedPulls([])
+      setBatchInstruction('')
+      setMergeMode('manual')
+      setPullError('')
+      setPullBusy(false)
+      return () => {
+        currentRepo.current = ''
+        pullRequest.current++
+      }
+    }, [pullRepo])
+
     const refreshPulls = async () => {
+      if (!pullRepo || currentRepo.current !== pullRepo) return
+      const version = ++pullRequest.current
       setPullBusy(true)
       setPullError('')
       try {
-        const query = pullRepo.trim() ? `?repo=${encodeURIComponent(pullRepo.trim())}` : ''
-        const data = await request(`/conflict-agents/pulls${query}`)
+        const data = await request(`/conflict-agents/pulls?repo=${encodeURIComponent(pullRepo)}`)
+        if (version !== pullRequest.current) return
         setPulls(data.pulls || [])
         setPullRepoLabel(data.repository?.full_name || data.repo || '')
         setSelectedPulls(ids => ids.filter(id => (data.pulls || []).some(pull => pull.number === id)))
       } catch (problem) {
-        setPullError(problem.message)
+        if (version === pullRequest.current) setPullError(problem.message)
       } finally {
-        setPullBusy(false)
+        if (version === pullRequest.current) setPullBusy(false)
       }
     }
     const reloadModels = async () => {
@@ -307,7 +327,7 @@ export function createConflictAgent(React, glass, Choice, request) {
         : ids.filter(id => id !== number))
     }
     const startBatch = async () => {
-      if (!selectedPulls.length || batchBusy) return
+      if (!pullRepo || currentRepo.current !== pullRepo || !selectedPulls.length || batchBusy) return
       if (!autoTest || !autoPush) {
         setError('批量处理前请开启自动测试和“测试通过后 commit 并 push”。')
         return
@@ -317,13 +337,14 @@ export function createConflictAgent(React, glass, Choice, request) {
       setError('')
       try {
         await save(false)
+        if (currentRepo.current !== pullRepo) return
         const ordered = selectedPulls.filter(
           number => pulls.some(pull => pull.number === number)
         )
         const result = await request('/conflict-agents/batches', {
           method: 'POST',
           body: JSON.stringify({
-            repo: pullRepo.trim(),
+            repo: pullRepo,
             pr_numbers: ordered,
             merge_mode: mergeMode,
             instruction: batchInstruction.trim(),
@@ -334,6 +355,7 @@ export function createConflictAgent(React, glass, Choice, request) {
             reasoning_effort: effort,
           }),
         })
+        if (currentRepo.current !== pullRepo) return refresh()
         setSelectedPulls([])
         setBatchInstruction('')
         setMergeMode('manual')
@@ -564,7 +586,7 @@ export function createConflictAgent(React, glass, Choice, request) {
     const currentRow = detail?.batch_summary.find(row => row.pr_number === detail.pr_number)
     const diagnostic = batch?.last_error || (!other && (detail?.last_error || currentRow?.last_error))
     const activeBatch = sessions.find(item =>
-      item.batch && actions[item.batch.status] && item.batch.current_session_id === item.id
+      pullRepo && item.repo_root === pullRepo && item.batch && actions[item.batch.status] && item.batch.current_session_id === item.id
     )
     const issue = sessions.find(item => !item.archived && item.batch && item.batch.id !== batch?.id
       && item.batch.current_session_id === item.id && ['failed', 'paused'].includes(item.batch.status))
@@ -624,17 +646,12 @@ export function createConflictAgent(React, glass, Choice, request) {
         h('div', {className: 'ca-pulls-head'},
           h('div', null,
             h('strong', null, '远端开放 PR'),
-            h('p', null, pullRepoLabel
-              ? `当前仓库：${pullRepoLabel}`
-              : '填写本地仓库路径后同步 GitHub 上当前开放的 PR。')),
+            h('p', {title: pullRepo, style: {overflowWrap: 'anywhere'}}, pullRepo
+              ? `当前项目：${pullRepo}${pullRepoLabel ? ' · ' + pullRepoLabel : ''}`
+              : '请先在侧栏的「项目设置」中选择 Git 仓库。')),
           h('div', {className: 'ca-pulls-tools'},
-            h('input', {
-              value: pullRepo, placeholder: '仓库路径（留空使用当前 FlowPilot 仓库）',
-              'aria-label': '远端 PR 仓库路径',
-              onChange: event => setPullRepo(event.target.value),
-            }),
             h(Button, {
-              type: 'button', size: 'sm', onClick: refreshPulls, disabled: pullBusy,
+              type: 'button', size: 'sm', onClick: refreshPulls, disabled: !pullRepo || pullBusy,
             }, pullBusy ? '同步中…' : '同步远端开放 PR'))),
         pullError && h('p', {className: 'ca-error', role: 'alert'}, pullError),
         pulls.length > 0
@@ -657,7 +674,7 @@ export function createConflictAgent(React, glass, Choice, request) {
               }, pull.conflict_session
                 ? conflictStatusLabel(pull.conflict_session.status)
                 : pull.mergeable_state === 'dirty' ? '有冲突' : '开放'))))
-          : h('p', {className: 'ca-pull-empty'}, '点击“同步远端开放 PR”读取列表。'),
+          : pullRepo && h('p', {className: 'ca-pull-empty'}, '点击“同步远端开放 PR”读取列表。'),
         h('div', {className: 'ca-batch-bar'},
           h('div', {className: 'ca-mode', role: 'radiogroup', 'aria-label': '合并模式'},
             Object.entries(modes).map(([value, label]) => h('label', {key: value},
@@ -671,7 +688,7 @@ export function createConflictAgent(React, glass, Choice, request) {
           }),
           h(Button, {
             type: 'button', variant: 'filled',
-            disabled: !selectedPulls.length || batchBusy || !autoTest || !autoPush,
+            disabled: !pullRepo || !selectedPulls.length || batchBusy || !autoTest || !autoPush,
             onClick: startBatch,
           }, batchBusy ? '处理中…' : '开始批量处理')),
         h('p', {className: 'ca-mode-hint'}, !autoTest || !autoPush
