@@ -228,6 +228,8 @@ def test_send_message_with_attachments_only_and_bound_protection(env):
     assert r_empty.status_code == 400
 
     with patch.object(main_agents, "_validate_bound_workspace"), patch.object(
+        main_agents, "_reconcile_agent_workspace", side_effect=lambda _conn, row: dict(row)
+    ), patch.object(
         main_agents, "_validate_selection", return_value=("cli", "codex", "gpt-test", "", "code", {})
     ):
         r_msg = client.post(
