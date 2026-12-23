@@ -540,6 +540,33 @@ def delete_attachment(
     return True
 
 
+def delete_agent_attachments(
+    conn: sqlite3.Connection,
+    agent_id: str,
+    base_dir: str | Path | None = None,
+) -> int:
+    """Delete every attachment record and stored file for one agent."""
+    rows = conn.execute(
+        "SELECT id, storage_path FROM wb_main_agent_attachment WHERE agent_id=?",
+        (agent_id,),
+    ).fetchall()
+    base = _get_base_dir(base_dir).resolve()
+    for row in rows:
+        storage_path = str(row[1] or "")
+        if storage_path:
+            attachment_dir = Path(storage_path).parent
+            try:
+                if attachment_dir.resolve().is_relative_to(base) and attachment_dir.exists():
+                    shutil.rmtree(attachment_dir, ignore_errors=True)
+            except Exception:
+                pass
+        conn.execute(
+            "DELETE FROM wb_main_agent_attachment WHERE id=? AND agent_id=?",
+            (row[0], agent_id),
+        )
+    return len(rows)
+
+
 def read_attachment_text(
     record: dict,
     offset: int = 0,

@@ -1489,7 +1489,7 @@ def test_main_chat_reasoning_effort_applies_to_one_turn(tmp_path, monkeypatch, e
     assert detail["execution_mode"] == "readonly"
 
 
-def test_cleanup_finished_workspace_only(tmp_path):
+def test_cleanup_finished_workspace_removes_local_files_and_keeps_branch(tmp_path):
     client, _ = service(tmp_path)
     root, wt, branch = repo_with_worktree(tmp_path)
     rid = insert_claimed_requirement(client, root, wt, branch)
@@ -1499,7 +1499,10 @@ def test_cleanup_finished_workspace_only(tmp_path):
         return client.request("DELETE", url + "/workspace", json={"branch": branch, "worktree_path": str(wt)})
     assert remove().status_code == 409
     with client.app.state.connect() as conn:
-        conn.execute("UPDATE requirement SET status='done' WHERE id=?", (rid,))
+        conn.execute("UPDATE requirement SET status='ready', pr_state='open' WHERE id=?", (rid,))
+    assert client.get(url).json()["can_cleanup"] is False
+    with client.app.state.connect() as conn:
+        conn.execute("UPDATE requirement SET status='done', pr_state='merged' WHERE id=?", (rid,))
         conn.execute("UPDATE wb_main_agent SET status='running' WHERE id=?", (agent["id"],))
     assert remove().status_code == 409
     with client.app.state.connect() as conn:
@@ -1507,13 +1510,15 @@ def test_cleanup_finished_workspace_only(tmp_path):
     assert client.get(url).json()["can_cleanup"]
     extra = wt / "untracked.txt"
     extra.write_text("keep", encoding="utf-8")
-    assert remove().status_code == 409 and extra.is_file()
-    extra.unlink()
     ignored = wt / "secret.cache"
     (root / ".git" / "info" / "exclude").write_text("secret.cache", encoding="utf-8")
     ignored.write_text("keep", encoding="utf-8")
-    assert remove().status_code == 409 and ignored.exists()
-    ignored.unlink()
+    cache = wt / ".pytest_cache" / "state"
+    cache.parent.mkdir()
+    cache.write_text("keep", encoding="utf-8")
+    for folder in ("data", ".trash"):
+        (wt / folder).mkdir()
+        (wt / folder / "local.txt").write_text("keep", encoding="utf-8")
     git(root, "worktree", "lock", str(wt))
     assert remove().status_code == 409
     git(root, "worktree", "unlock", str(wt))
@@ -1523,6 +1528,80 @@ def test_cleanup_finished_workspace_only(tmp_path):
     git(root, "show-ref", "--verify", "refs/heads/" + branch)
     assert client.get(url).json()["workspace_released"]
     assert remove().status_code == 409
+
+
+def test_batch_cleanup_is_bound_to_confirmed_targets_and_isolates_failures(tmp_path):
+    client, _ = service(tmp_path)
+    root, first_wt, first_branch = repo_with_worktree(tmp_path)
+    second_wt = tmp_path / "worktree-second"
+    second_branch = "requirement/second-cleanup"
+    git(root, "worktree", "add", "-b", second_branch, str(second_wt), "main")
+    first_rid = insert_claimed_requirement(client, root, first_wt, first_branch, "已完成需求")
+    second_rid = insert_claimed_requirement(client, root, second_wt, second_branch, "待合并需求")
+    first_agent = client.post(f"{WORKBENCH}/main-agents/from-requirement/{first_rid}").json()
+    second_agent = client.post(f"{WORKBENCH}/main-agents/from-requirement/{second_rid}").json()
+    with client.app.state.connect() as conn:
+        conn.execute(
+            "UPDATE requirement SET status='done',pr_state='merged' WHERE id=?", (first_rid,),
+        )
+        conn.execute(
+            "UPDATE requirement SET status='ready',pr_state='open' WHERE id=?", (second_rid,),
+        )
+    (first_wt / "data").mkdir()
+    (first_wt / "data" / "local.txt").write_text("local", encoding="utf-8")
+    (second_wt / "untracked.txt").write_text("pending", encoding="utf-8")
+
+    before_workspace = client.delete(
+        f"{WORKBENCH}/main-agents/{first_agent['id']}/conversation",
+    )
+    assert before_workspace.status_code == 409
+    worktree_batch = client.post(
+        f"{WORKBENCH}/main-agents/cleanup/worktrees",
+        json={"items": [
+            {
+                "agent_id": first_agent["id"],
+                "worktree_path": str(first_wt),
+                "branch": first_branch,
+            },
+            {
+                "agent_id": second_agent["id"],
+                "worktree_path": str(second_wt),
+                "branch": second_branch,
+            },
+        ]},
+    )
+    assert worktree_batch.status_code == 200, worktree_batch.text
+    payload = worktree_batch.json()
+    assert payload["succeeded"] == 1 and payload["failed"] == 1
+    assert not first_wt.exists() and second_wt.is_dir()
+    git(root, "show-ref", "--verify", "refs/heads/" + first_branch)
+    git(root, "show-ref", "--verify", "refs/heads/" + second_branch)
+    assert client.get(f"{WORKBENCH}/main-agents/{first_agent['id']}").json()["workspace_released"]
+
+    with client.app.state.connect() as conn:
+        conn.execute(
+            "UPDATE wb_main_agent SET status='running' WHERE id=?", (first_agent["id"],),
+        )
+    assert client.delete(
+        f"{WORKBENCH}/main-agents/{first_agent['id']}/conversation",
+    ).status_code == 409
+    with client.app.state.connect() as conn:
+        conn.execute(
+            "UPDATE wb_main_agent SET status='waiting' WHERE id=?", (first_agent["id"],),
+        )
+
+    conversation_batch = client.post(
+        f"{WORKBENCH}/main-agents/cleanup/conversations",
+        json={"items": [
+            {"agent_id": first_agent["id"]},
+            {"agent_id": second_agent["id"]},
+        ]},
+    )
+    assert conversation_batch.status_code == 200, conversation_batch.text
+    result = conversation_batch.json()
+    assert result["succeeded"] == 1 and result["failed"] == 1
+    assert client.get(f"{WORKBENCH}/main-agents/{first_agent['id']}").status_code == 404
+    assert client.get(f"{WORKBENCH}/main-agents/{second_agent['id']}").status_code == 200
 
 
 def test_main_agent_rebind_workspace_and_delete_session(tmp_path, monkeypatch):

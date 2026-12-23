@@ -794,6 +794,28 @@ class WorkspaceRebind(BaseModel):
     repo_root: str = Field("", max_length=1000)
 
 
+class CleanupWorktreeTarget(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    agent_id: str = Field(..., min_length=1, max_length=200)
+    worktree_path: str = Field(..., min_length=1, max_length=1000)
+    branch: str = Field(..., min_length=1, max_length=300)
+
+
+class BatchWorktreeCleanupRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    items: list[CleanupWorktreeTarget] = Field(..., min_length=1, max_length=500)
+
+
+class CleanupConversationTarget(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    agent_id: str = Field(..., min_length=1, max_length=200)
+
+
+class BatchConversationCleanupRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    items: list[CleanupConversationTarget] = Field(..., min_length=1, max_length=500)
+
+
 class AcceptanceRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -2519,10 +2541,51 @@ def _public_agent(row) -> dict:
 
 def _attach_requirement_state(conn, agent: dict) -> dict:
     row = conn.execute(
-        "SELECT status FROM requirement WHERE id=?",
+        "SELECT status, pr_state FROM requirement WHERE id=?",
         (agent.get("requirement_id") or "",),
     ).fetchone()
     agent["requirement_status"] = str(row["status"] or "") if row else ""
+    agent["requirement_pr_state"] = str(row["pr_state"] or "") if row else ""
+    return agent
+
+
+def _requirement_is_merged_done(requirement) -> bool:
+    return bool(
+        requirement
+        and str(requirement["status"] or "") == "done"
+        and str(requirement["pr_state"] or "") == "merged"
+    )
+
+
+def _agent_has_active_execution(conn, agent_id: str, status: str = "") -> bool:
+    if status in ("queued", "running"):
+        return True
+    row = conn.execute(
+        "SELECT status FROM wb_main_agent WHERE id=?", (agent_id,),
+    ).fetchone()
+    if row and row["status"] in ("queued", "running"):
+        return True
+    return bool(conn.execute(
+        """SELECT 1 FROM wb_main_agent_task
+           WHERE agent_id=? AND status IN ('queued','running') LIMIT 1""",
+        (agent_id,),
+    ).fetchone())
+
+
+def _attach_cleanup_state(conn, agent: dict) -> dict:
+    _attach_requirement_state(conn, agent)
+    active = _agent_has_active_execution(conn, agent["id"], agent.get("status") or "")
+    completed = (
+        agent.get("requirement_status") == "done"
+        and agent.get("requirement_pr_state") == "merged"
+    )
+    agent["cleanup_active"] = active
+    agent["can_cleanup"] = bool(
+        completed and agent.get("workspace_exists") and not active
+    )
+    agent["can_clear_conversation"] = bool(
+        completed and agent.get("workspace_released") and not active
+    )
     return agent
 
 
@@ -5959,7 +6022,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                     else ""
                 )
                 _live_phase(conn, item)
-                _attach_requirement_state(conn, item)
+                _attach_cleanup_state(conn, item)
                 item["effective_model"] = _agent_effective_model(catalog, item)
                 last = conn.execute(
                     """
@@ -6279,6 +6342,118 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                 "requirement": kanban._row(requirement),
             }
 
+    def _clear_completed_conversation(agent_id: str) -> dict:
+        with connect() as conn:
+            row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, "主 Agent 会话不存在")
+            task = conn.execute(
+                "SELECT status, pr_state FROM requirement WHERE id=?",
+                (row["requirement_id"],),
+            ).fetchone()
+            if not _requirement_is_merged_done(task):
+                raise HTTPException(409, "仅 PR 已合并且状态为完成的主 Agent 对话可以清除。")
+            if _agent_has_active_execution(conn, agent_id, row["status"]):
+                raise HTTPException(409, "对话仍有任务正在执行，请稍后再清除。")
+            try:
+                context = json.loads(row["context_json"] or "{}")
+            except (TypeError, json.JSONDecodeError):
+                context = {}
+            if not isinstance(context, dict) or not context.get("released_at"):
+                raise HTTPException(409, "对应工作树尚未删除，不能清除对话。")
+
+            attachments.delete_agent_attachments(conn, agent_id)
+            conn.execute("DELETE FROM wb_main_agent_event WHERE agent_id=?", (agent_id,))
+            conn.execute("DELETE FROM wb_main_agent_task WHERE agent_id=?", (agent_id,))
+            conn.execute("DELETE FROM wb_main_agent_message WHERE agent_id=?", (agent_id,))
+            conn.execute("DELETE FROM wb_main_agent WHERE id=?", (agent_id,))
+            requirement_id = str(row["requirement_id"] or "")
+            if requirement_id:
+                conn.execute(
+                    """
+                    INSERT INTO wb_main_agent_dismissed(requirement_id,worktree_path,deleted_at)
+                    VALUES(?,?,?)
+                    ON CONFLICT(requirement_id) DO UPDATE SET
+                        worktree_path=excluded.worktree_path,
+                        deleted_at=excluded.deleted_at
+                    """,
+                    (requirement_id, row["worktree_path"] or "", now()),
+                )
+            conn.commit()
+            return {
+                "deleted": True,
+                "agent_id": agent_id,
+                "requirement_id": requirement_id,
+            }
+
+    @router.delete("/main-agents/{agent_id}/conversation")
+    def clear_completed_conversation(agent_id: str):
+        return _clear_completed_conversation(agent_id)
+
+    @router.post("/main-agents/cleanup/worktrees")
+    def batch_cleanup_worktrees(body: BatchWorktreeCleanupRequest):
+        results = []
+        for item in body.items:
+            try:
+                spec = _prepare_cleanup_target(
+                    item.agent_id,
+                    WorkspaceRebind(
+                        worktree_path=item.worktree_path,
+                        branch=item.branch,
+                    ),
+                )
+                _delete_workspace_target(spec)
+                results.append({
+                    "agent_id": item.agent_id,
+                    "worktree_path": item.worktree_path,
+                    "branch": item.branch,
+                    "ok": True,
+                })
+            except HTTPException as exc:
+                message = exc.detail if isinstance(exc.detail, str) else "工作树清除失败"
+                results.append({
+                    "agent_id": item.agent_id,
+                    "worktree_path": item.worktree_path,
+                    "branch": item.branch,
+                    "ok": False,
+                    "error": message,
+                })
+            except (worktree_ops.WorktreeBusyError, worktree_ops.WorktreeOpError) as exc:
+                results.append({
+                    "agent_id": item.agent_id,
+                    "worktree_path": item.worktree_path,
+                    "branch": item.branch,
+                    "ok": False,
+                    "error": str(exc),
+                })
+        succeeded = sum(1 for item in results if item["ok"])
+        return {
+            "items": results,
+            "succeeded": succeeded,
+            "failed": len(results) - succeeded,
+        }
+
+    @router.post("/main-agents/cleanup/conversations")
+    def batch_cleanup_conversations(body: BatchConversationCleanupRequest):
+        results = []
+        for item in body.items:
+            try:
+                result = _clear_completed_conversation(item.agent_id)
+                results.append({"agent_id": item.agent_id, "ok": True, **result})
+            except HTTPException as exc:
+                message = exc.detail if isinstance(exc.detail, str) else "对话清除失败"
+                results.append({
+                    "agent_id": item.agent_id,
+                    "ok": False,
+                    "error": message,
+                })
+        succeeded = sum(1 for item in results if item["ok"])
+        return {
+            "items": results,
+            "succeeded": succeeded,
+            "failed": len(results) - succeeded,
+        }
+
     @router.delete("/main-agents/{agent_id}")
     def delete_main_agent_session(agent_id: str, reset_requirement: bool = False):
         with connect() as conn:
@@ -6286,9 +6461,10 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             if not row:
                 raise HTTPException(404, "主 Agent 会话不存在")
             agent = _reconcile_agent_workspace(conn, row)
-            if agent["status"] in ("queued", "running"):
+            if _agent_has_active_execution(conn, agent_id, agent["status"]):
                 raise HTTPException(409, "主 Agent 正在执行，完成后再删除。")
             
+            attachments.delete_agent_attachments(conn, agent_id)
             conn.execute("DELETE FROM wb_main_agent_event WHERE agent_id=?", (agent_id,))
             conn.execute("DELETE FROM wb_main_agent_task WHERE agent_id=?", (agent_id,))
             conn.execute("DELETE FROM wb_main_agent_message WHERE agent_id=?", (agent_id,))
@@ -6470,11 +6646,9 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             if not row:
                 raise HTTPException(404, "主 Agent 会话不存在")
             task = conn.execute("SELECT * FROM requirement WHERE id=?", (row["requirement_id"],)).fetchone()
-            if not task or task["status"] != "done":
-                raise HTTPException(409, "仅已完成的需求可以清理工作树。")
-            if row["status"] in ("queued", "running") or conn.execute(
-                "SELECT 1 FROM wb_main_agent_task WHERE agent_id=? AND status IN ('queued','running')", (agent_id,),
-            ).fetchone():
+            if not _requirement_is_merged_done(task):
+                raise HTTPException(409, "仅 PR 已合并且状态为已完成的需求可以清除工作树。")
+            if _agent_has_active_execution(conn, agent_id, row["status"]):
                 raise HTTPException(409, "仍有任务正在执行，请稍后再清理。")
             target = Path(row["worktree_path"]).resolve()
             root = Path(row["repo_root"]).resolve()
@@ -6525,26 +6699,29 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             return {"released": True, "branch": branch}
         return _on_success
 
-    @router.delete("/main-agents/{agent_id}/workspace")
-    def cleanup_workspace(agent_id: str, payload: WorkspaceRebind):
-        spec = _prepare_cleanup_target(agent_id, payload)
+    def _delete_workspace_target(spec: dict) -> dict:
         state = worktree_ops.inspect_worktree_state(spec["root"], spec["target"])
         if state["partial_state"] == "active":
             _validate_bound_workspace(spec["task"])
+        return worktree_ops.run_worktree_delete_sync(
+            entry="main_agent",
+            repo=spec["root"],
+            worktree_path=spec["target"],
+            branch=spec["branch"],
+            force=True,
+            agent_id=spec["agent_id"],
+            expected_branch=spec["branch"],
+            require_clean_operation=False,
+            on_success=_commit_workspace_released(
+                spec["agent_id"], spec["requirement_id"], spec["branch"],
+            ),
+        )
+
+    @router.delete("/main-agents/{agent_id}/workspace")
+    def cleanup_workspace(agent_id: str, payload: WorkspaceRebind):
+        spec = _prepare_cleanup_target(agent_id, payload)
         try:
-            return worktree_ops.run_worktree_delete_sync(
-                entry="main_agent",
-                repo=spec["root"],
-                worktree_path=spec["target"],
-                branch=spec["branch"],
-                force=False,
-                agent_id=agent_id,
-                expected_branch=spec["branch"],
-                require_clean_operation=True,
-                on_success=_commit_workspace_released(
-                    agent_id, spec["requirement_id"], spec["branch"],
-                ),
-            )
+            return _delete_workspace_target(spec)
         except worktree_ops.WorktreeBusyError as exc:
             raise HTTPException(409, str(exc)) from exc
         except worktree_ops.WorktreeOpError as exc:
@@ -6553,19 +6730,16 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
     @router.post("/main-agents/{agent_id}/workspace/cleanup", status_code=202)
     def start_cleanup_workspace(agent_id: str, payload: WorkspaceRebind):
         spec = _prepare_cleanup_target(agent_id, payload)
-        state = worktree_ops.inspect_worktree_state(spec["root"], spec["target"])
-        if state["partial_state"] == "active":
-            _validate_bound_workspace(spec["task"])
         try:
             return worktree_ops.start_worktree_delete_job(
                 entry="main_agent",
                 repo=spec["root"],
                 worktree_path=spec["target"],
                 branch=spec["branch"],
-                force=False,
+                force=True,
                 agent_id=agent_id,
                 expected_branch=spec["branch"],
-                require_clean_operation=True,
+                require_clean_operation=False,
                 on_success=_commit_workspace_released(
                     agent_id, spec["requirement_id"], spec["branch"],
                 ),
@@ -6603,10 +6777,8 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             row = _reconcile_agent_workspace(conn, row, allow_git_scan=reconcile)
             row, _ = reconcile_main_agent_queue_state(conn, row)
             agent = _public_agent_with_model(conn, row, catalog=catalog)
-            requirement = conn.execute("SELECT status FROM requirement WHERE id=?", (agent["requirement_id"],)).fetchone()
-            agent["requirement_status"] = str(requirement["status"] or "") if requirement else ""
-            agent["can_cleanup"] = bool(requirement and requirement[0] == "done" and agent["workspace_exists"])
             _live_phase(conn, agent)
+            _attach_cleanup_state(conn, agent)
             agent["messages"] = _messages(conn, agent_id)
             agent["pending_messages"] = followups.pending_messages(conn, agent_id)
             agent["events"] = _agent_events(conn, agent_id, limit=120)

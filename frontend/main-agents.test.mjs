@@ -5,6 +5,8 @@ import {
   activityOf,
   chooseAgentId,
   failedEvents,
+  isCompletedConversation,
+  isCompletedWorkspace,
   orderAgentsForDisplay,
   orderMessagesChronologically,
   runStatusOf,
@@ -189,6 +191,42 @@ test('主 Agent 标题栏可打开当前工作树，交付文件不再单列资�
   assert.match(header, /openDeliverable\(\{path: selected\.worktree_path\}, 'reveal'\)/)
   assert.doesNotMatch(source, /ma-deliverable-reveal|onReveal/)
   assert.match(source, /openDeliverable\(deliverableMenu\.item, 'reveal'\)/)
+})
+
+test('只有已合并、已完成且空闲的目标进入工作树和对话清除范围', () => {
+  const workspace = {
+    can_cleanup: true,
+    requirement_status: 'done',
+    requirement_pr_state: 'merged',
+    workspace_exists: true,
+    workspace_released: false,
+    status: 'waiting',
+  }
+  assert.equal(isCompletedWorkspace(workspace), true)
+  assert.equal(isCompletedConversation(workspace), false)
+  assert.equal(isCompletedWorkspace({...workspace, requirement_status: 'ready'}), false)
+  assert.equal(isCompletedWorkspace({...workspace, requirement_pr_state: 'open'}), false)
+  assert.equal(isCompletedWorkspace({...workspace, status: 'running'}), false)
+  const conversation = {
+    ...workspace,
+    can_cleanup: false,
+    workspace_exists: false,
+    workspace_released: true,
+    can_clear_conversation: true,
+  }
+  assert.equal(isCompletedConversation(conversation), true)
+  assert.equal(isCompletedConversation({...conversation, workspace_released: false}), false)
+})
+
+test('主 Agent 提供单次直接清除和带一次确认的批量清除入口', () => {
+  const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  assert.match(source, /一键清除已完成工作树/)
+  assert.match(source, /一键清除已完成对话/)
+  assert.match(source, /移除工作树目录及 Git 工作树登记/)
+  assert.match(source, /对话记录不可恢复/)
+  assert.doesNotMatch(source, /确认移除工作树/)
+  assert.match(source, /\/main-agents\/cleanup\/worktrees/)
+  assert.match(source, /\/main-agents\/cleanup\/conversations/)
 })
 
 test('子任务路由将执行器和模型分开配置，并保留备选模型', () => {
