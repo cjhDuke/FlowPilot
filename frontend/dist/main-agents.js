@@ -1,4 +1,10 @@
 import {createAgentReply} from './agent-reply.js'
+import {createVirtualRow, mergeTimeline} from './main-agent-timeline.js'
+const timelines = new Map()
+let cachedAgentList = []
+let cachedAgentListReady = false
+const agentListGate = {revision: 0, issued: 0, applied: 0}
+let catalogPromise, catalogUntil = 0
 import {createCliModelField} from './cli-model-field.js'
 import {subscribeDrafts, getDraft, setDraftText, beginDraftSend, finishDraftSend} from './main-agent-drafts.js'
 import {createMainAgentSideChat} from './main-agent-side-chat.js'
@@ -60,6 +66,101 @@ export function statusOf(agent) {
     return {label: '待合并', tone: 'busy'}
   }
   return STATUS[agent?.status] || {label: agent?.status || '未知', tone: 'idle'}
+}
+
+export function updateAgentArchived(items, agentId, archived, patch = {}) {
+  const nextArchived = Boolean(archived)
+  return (Array.isArray(items) ? items : []).map(item => {
+    if (item.id !== agentId) return item
+    return {
+      ...item,
+      archived: nextArchived,
+      archived_at: nextArchived
+        ? String(patch.archived_at ?? item.archived_at ?? '')
+        : '',
+      ...(patch.updated !== undefined ? {updated: patch.updated} : {}),
+    }
+  })
+}
+
+export function removeAgentById(items, agentId) {
+  return (Array.isArray(items) ? items : []).filter(item => item.id !== agentId)
+}
+
+export function restoreAgentAt(items, index, agent) {
+  const remaining = removeAgentById(items, agent.id)
+  const target = Number.isInteger(index) ? index : remaining.length
+  const at = Math.max(0, Math.min(target, remaining.length))
+  return [...remaining.slice(0, at), agent, ...remaining.slice(at)]
+}
+
+export function sessionsForTab(items, archived) {
+  const rank = item => {
+    if (item.status === 'waiting') return -1
+    if (item.status !== 'done') return 0
+    return item.requirement_status === 'ready' ? 1 : 2
+  }
+  return (Array.isArray(items) ? items : [])
+    .filter(item => Boolean(item.archived) === Boolean(archived))
+    .sort((a, b) => rank(a) - rank(b))
+}
+
+export function nextSelectionAfterListChange(before, after, selectedId, archived) {
+  if (!selectedId) return ''
+  const afterVisible = sessionsForTab(after, archived)
+  if (afterVisible.some(item => item.id === selectedId)) return selectedId
+  const beforeVisible = sessionsForTab(before, archived)
+  const index = beforeVisible.findIndex(item => item.id === selectedId)
+  if (index < 0) return selectedId
+  if (!afterVisible.length) return ''
+  return afterVisible[Math.min(index, afterVisible.length - 1)].id
+}
+
+export function mergeAgentList(current, incoming, preserveOrder = true) {
+  const currentItems = Array.isArray(current) ? current : []
+  const incomingItems = Array.isArray(incoming) ? incoming : []
+  if (!preserveOrder) return incomingItems.slice()
+  const freshById = new Map(incomingItems.map(item => [item.id, item]))
+  const merged = []
+  const knownIds = new Set()
+  for (const item of currentItems) {
+    knownIds.add(item.id)
+    const fresh = freshById.get(item.id)
+    if (fresh) merged.push({...item, ...fresh})
+  }
+  for (const item of incomingItems) {
+    if (!knownIds.has(item.id)) merged.push(item)
+  }
+  return merged
+}
+
+export function beginAgentListRequest(gate) {
+  gate.issued += 1
+  return {revision: gate.revision, requestId: gate.issued}
+}
+
+export function invalidateAgentListRequests(gate) {
+  gate.revision += 1
+}
+
+export function acceptAgentListResponse(gate, request) {
+  if (!request || request.revision !== gate.revision || request.requestId <= gate.applied) {
+    return false
+  }
+  gate.applied = request.requestId
+  return true
+}
+
+export function canRestoreAgentSelection(current, expected) {
+  return current.selectionRevision === expected.selectionRevision
+    && current.tab === expected.tab
+    && current.selectedId === expected.selectedId
+}
+
+export function clampListScroll(value, scrollHeight, clientHeight) {
+  const target = Number.isFinite(Number(value)) ? Number(value) : 0
+  const limit = Math.max(0, Number(scrollHeight || 0) - Number(clientHeight || 0))
+  return Math.max(0, Math.min(target, limit))
 }
 
 export function orderMessagesChronologically(messages) {
@@ -261,7 +362,24 @@ export function failedEvents(events) {
   return failures
 }
 
+export function outputReference(item) {
+  const candidates = [item?.output, item?.metadata?.output, item?.data?.output]
+  return candidates.find(reference =>
+    reference && typeof reference === 'object' && reference.id && reference.has_raw !== false
+  ) || null
+}
+
+export function appendOutputText(current, page) {
+  return String(current || '') + String(page?.text || '')
+}
+
+export function outputPageUrl(agentId, reference, offset = 0, limit = 20000) {
+  return `/main-agents/${encodeURIComponent(agentId)}/outputs/${encodeURIComponent(reference?.id || '')}` +
+    `?offset=${Math.max(0, Number(offset) || 0)}&limit=${Math.max(1, Number(limit) || 20000)}`
+}
+
 export function createMainAgents(React, glass, Choice) {
+  const VirtualRow = createVirtualRow(React)
   const h = React.createElement
   const {useCallback, useEffect, useMemo, useRef, useState} = React
   const {Button, SegmentedControl, Modal, Input} = glass
@@ -515,7 +633,7 @@ export function createMainAgents(React, glass, Choice) {
               h('div', {className: 'ma-trace-events'}, events.slice(-visible).map(event =>
                 h('details', {key: event.id, className: 'ma-trace-' + event.kind},
                   h('summary', null, h('time', null, time(event.created)), ' ', operation(event)),
-                  h('pre', null, [event.title, event.data?.command, event.detail].filter(Boolean).join('\n'))))))),
+                  h(OutputText, {item: event, text: logEventText(event)})))))) ,
           snapshot.finished && (snapshot.result || snapshot.error) && message('assistant',
             snapshot.error ? '子 Agent · 执行失败' : '子 Agent · 返回结果', snapshot.finished,
             h(AgentReply, {text: snapshot.error || snapshot.result})),
@@ -611,6 +729,95 @@ export function createMainAgents(React, glass, Choice) {
     return [label, target && String(target).slice(0, 64)].filter(Boolean).join(' · ')
   }
 
+  function formatOutputValue(value) {
+    if (typeof value === 'string') return value
+    try { return JSON.stringify(value ?? {}, null, 2) } catch { return String(value ?? '') }
+  }
+
+  function logEventText(event) {
+    return [
+      event.title,
+      event.data?.command,
+      event.detail,
+      event.data?.result == null ? '' : formatOutputValue(event.data.result),
+    ].filter(Boolean).join('\n')
+  }
+
+  function OutputText({item, text}) {
+    const reference = outputReference(item)
+    const [open, setOpen] = useState(false)
+    const [content, setContent] = useState('')
+    const [nextOffset, setNextOffset] = useState(0)
+    const [totalChars, setTotalChars] = useState(Number(reference?.chars) || 0)
+    const [hasMore, setHasMore] = useState(false)
+    const [busy, setBusy] = useState(false)
+    const [problem, setProblem] = useState('')
+    const revision = useRef(0)
+
+    useEffect(() => {
+      revision.current += 1
+      setOpen(false)
+      setContent('')
+      setNextOffset(0)
+      setTotalChars(Number(reference?.chars) || 0)
+      setHasMore(false)
+      setBusy(false)
+      setProblem('')
+    }, [reference?.id])
+
+    useEffect(() => () => { revision.current += 1 }, [])
+
+    async function load(append = false) {
+      if (!reference?.id) return
+      const currentRevision = revision.current
+      const offset = append ? nextOffset : 0
+      setBusy(true)
+      setProblem('')
+      try {
+        const page = await request(outputPageUrl(selectedId, reference, offset, 20000))
+        if (revision.current !== currentRevision) return
+        setContent(current => append ? appendOutputText(current, page) : String(page?.text || ''))
+        setNextOffset(Number(page?.next_offset) || 0)
+        setTotalChars(Number(page?.total_chars) || 0)
+        setHasMore(Boolean(page?.has_more))
+      } catch (error) {
+        if (revision.current === currentRevision) {
+          setProblem(error?.message || String(error))
+        }
+      } finally {
+        if (revision.current === currentRevision) setBusy(false)
+      }
+    }
+
+    function toggle() {
+      const next = !open
+      setOpen(next)
+      if (next && !content && !busy) load(false)
+    }
+
+    return h('div', {className: 'ma-output-view'},
+      h('pre', null, text || '（无内容）'),
+      reference && h('div', {className: 'ma-output-actions'},
+        h('button', {
+          type: 'button',
+          className: 'ma-output-toggle',
+          'aria-expanded': open,
+          onClick: toggle,
+        }, open ? '收起原文' : busy ? '正在读取原文…' : `查看原文${totalChars ? ` · ${totalChars} 字` : ''}`)),
+      open && h('div', {className: 'ma-output-raw'},
+        busy && !content && h('div', {className: 'ma-output-loading'}, '正在读取原文…'),
+        content && h('pre', null, content),
+        !busy && !content && !problem && h('div', {className: 'ma-output-empty'}, '（原文为空）'),
+        problem && h('div', {className: 'ma-output-error', role: 'alert'},
+          problem,
+          h('button', {type: 'button', onClick: () => load(Boolean(content))}, '重试')),
+        hasMore && !busy && h('button', {
+          type: 'button',
+          className: 'ma-output-more',
+          onClick: () => load(true),
+        }, `加载更多${totalChars ? `（已载入 ${nextOffset} / ${totalChars} 字）` : ''}`)))
+  }
+
   function TimelineEventLog({events}) {
     const [open, setOpen] = useState(false)
     const failures = failedEvents(events)
@@ -633,7 +840,7 @@ export function createMainAgents(React, glass, Choice) {
             event.actor === 'sub_agent' ? '子 Agent · ' : '主 Agent · ',
             describeActivity(event),
             event.kind === 'tool_result' ? ' · 结果' : ''),
-          h('pre', null, [event.title, event.detail, event.data?.command].filter(Boolean).join('\n'))))))
+          h(OutputText, {item: event, text: logEventText(event)})))))
   }
 
   function groupLogMessages(messages, events = []) {
@@ -788,7 +995,7 @@ export function createMainAgents(React, glass, Choice) {
         h('strong', null,
           meta.tool ? `${eventLabel} · ${meta.tool}` : eventLabel),
         h('span', null, formatTime(message.created))),
-      h('pre', null, detail || message.content || '（无内容）'))
+      h(OutputText, {item: message, text: detail || message.content || '（无内容）'}))
   }
 
   function SubtaskStatusEvent({message, task, onOpen}) {
@@ -852,15 +1059,17 @@ export function createMainAgents(React, glass, Choice) {
     onViewChange,
     initialView = 'setup',
   } = {}) {
-    const [agents, setAgents] = useState([])
+    const [agents, setAgents] = useState(() => cachedAgentList.slice())
     const [selectedId, setSelectedId] = useState('')
+    const [agentActions, setAgentActions] = useState({})
+    const deleteBusy = Boolean(selectedId && agentActions[selectedId] === 'delete')
     const [detail, setDetail] = useState(null)
     const [concurrencyLimit, setConcurrencyLimit] = useState(5)
     const [concurrencyLoading, setConcurrencyLoading] = useState(true)
     const [concurrencySaving, setConcurrencySaving] = useState(false)
     const [concurrencyError, setConcurrencyError] = useState('')
     const [executors, setExecutors] = useState({api: [], cli: []})
-    const [loading, setLoading] = useState(true)
+    const [loading, setLoading] = useState(!cachedAgentListReady)
     const [detailLoading, setDetailLoading] = useState(false)
     const [error, setError] = useState('')
     const [traceId, setTraceId] = useState('')
@@ -879,6 +1088,8 @@ export function createMainAgents(React, glass, Choice) {
     const [permissionBusy, setPermissionBusy] = useState(false)
     const [syncing, setSyncing] = useState(false)
     const conversation = useRef(null)
+    const refreshing = useRef(new Set())
+    const [paging, setPaging] = useState(false)
     const follow = useRef(true)
     const [cleanup, setCleanup] = useState(null)
     const [cleaning, setCleaning] = useState(false)
@@ -887,7 +1098,6 @@ export function createMainAgents(React, glass, Choice) {
     const [rebindData, setRebindData] = useState(null)
     const [rebindPath, setRebindPath] = useState('')
     const [rebindBusy, setRebindBusy] = useState(false)
-    const [deleteBusy, setDeleteBusy] = useState(false)
     const [commitPreviewBusy, setCommitPreviewBusy] = useState(false)
     const [commitBusy, setCommitBusy] = useState(false)
     const [commitOpen, setCommitOpen] = useState(false)
@@ -953,20 +1163,68 @@ export function createMainAgents(React, glass, Choice) {
         window.removeEventListener('keydown', onKeyDown)
       }
     }, [deliverableMenu])
-    const [agentAction, setAgentAction] = useState('')
     const [localView, setLocalView] = useState(initialView)
     const requestedView = controlledView || localView
     const changeView = next => {
       if (onViewChange) onViewChange(next)
       else setLocalView(next)
     }
+    const agentsRef = useRef([])
+    agentsRef.current = agents
+    const listRef = useRef(null)
+    const scrollByTabRef = useRef({active: 0, archived: 0})
+    const selectedByTabRef = useRef({active: '', archived: ''})
+    const hadCachedListRef = useRef(cachedAgentListReady)
+    const selectionVersionRef = useRef(0)
+    const listGateRef = useRef(agentListGate)
+    const pendingAgentActionsRef = useRef(new Set())
     const selectedRef = useRef('')
     selectedRef.current = selectedId
     const showArchivedRef = useRef(false)
     showArchivedRef.current = showArchived
 
+    function commitAgents(update) {
+      const current = agentsRef.current
+      const next = typeof update === 'function' ? update(current) : update
+      agentsRef.current = Array.isArray(next) ? next : []
+      cachedAgentList = agentsRef.current.slice()
+      cachedAgentListReady = true
+      setAgents(agentsRef.current)
+      return agentsRef.current
+    }
+
+    function commitSelection(next) {
+      const tab = showArchivedRef.current ? 'archived' : 'active'
+      selectedRef.current = next
+      selectedByTabRef.current[tab] = next || ''
+      setSelectedId(next)
+    }
+
+    function setAgentAction(agentId, action) {
+      setAgentActions(current => {
+        const next = {...current}
+        if (action) next[agentId] = action
+        else delete next[agentId]
+        return next
+      })
+    }
+
+    function rememberListScroll() {
+      const list = listRef.current
+      if (!list) return
+      const tab = showArchivedRef.current ? 'archived' : 'active'
+      scrollByTabRef.current[tab] = list.scrollTop
+    }
+
     const loadExecutors = useCallback(async () => {
-      const data = await request('/main-agents/executors')
+      if (!catalogPromise || Date.now() >= catalogUntil) {
+        catalogUntil = Date.now() + 30000
+        catalogPromise = request('/main-agents/executors').catch(error => {
+          catalogPromise = null
+          throw error
+        })
+      }
+      const data = await catalogPromise
       setExecutors({
         api: Array.isArray(data?.api) ? data.api : [],
         cli: Array.isArray(data?.cli) ? data.cli : [],
@@ -1009,45 +1267,104 @@ export function createMainAgents(React, glass, Choice) {
     }
 
     const loadAgents = useCallback(async (preferredId = '', silent = false) => {
-      if (!silent) setLoading(true)
+      if (pendingAgentActionsRef.current.size) return
+      const gate = listGateRef.current
+      const listRequest = beginAgentListRequest(gate)
+      const softRefresh = silent || hadCachedListRef.current
+      if (!softRefresh) setLoading(true)
       try {
         const data = await request('/main-agents?view=all')
         const items = Array.isArray(data?.items) ? data.items : []
-        setAgents(items)
+        if (!acceptAgentListResponse(gate, listRequest)) return
+        const before = agentsRef.current
+        const merged = mergeAgentList(before, items, softRefresh)
+        commitAgents(merged)
+        const selectedBefore = selectedRef.current
         if (preferredId && items.some(item => item.id === preferredId && item.archived) && !showArchivedRef.current) {
           showArchivedRef.current = true
           setShowArchived(true)
         }
-        const visible = items.filter(item => showArchivedRef.current ? item.archived : !item.archived)
-        const wanted = preferredId || selectedRef.current
-        if (wanted && visible.some(item => item.id === wanted)) {
-          if (wanted !== selectedRef.current) setSelectedId(wanted)
-        } else if (visible.length) {
-          setSelectedId(visible[0].id)
+        const visible = sessionsForTab(merged, showArchivedRef.current)
+        if (softRefresh) {
+          const nextSelected = !selectedBefore
+            ? (
+                preferredId && visible.some(item => item.id === preferredId)
+                  ? preferredId
+                  : visible[0]?.id || ''
+              )
+            : nextSelectionAfterListChange(
+                before,
+                merged,
+                selectedBefore,
+                showArchivedRef.current,
+              )
+          if (nextSelected !== selectedBefore) {
+            commitSelection(nextSelected)
+            setDetail(null)
+          }
         } else {
-          setSelectedId('')
-          setDetail(null)
+          const wanted = preferredId || selectedBefore
+          const nextSelected = wanted && visible.some(item => item.id === wanted)
+            ? wanted
+            : visible[0]?.id || ''
+          if (nextSelected !== selectedBefore) commitSelection(nextSelected)
+          if (!nextSelected || nextSelected !== selectedBefore) setDetail(null)
+          setError('')
         }
-        setError('')
       } catch (problem) {
-        if (!silent) setError(problem.message || String(problem))
+        if (!softRefresh) setError(problem.message || String(problem))
       } finally {
-        if (!silent) setLoading(false)
+        if (!softRefresh) setLoading(false)
+        hadCachedListRef.current = false
       }
     }, [])
 
     const loadDetail = useCallback(async (agentId, silent = false) => {
-      if (!agentId) return
-      if (!silent) setDetailLoading(true)
+      if (!agentId || refreshing.current.has(agentId)) return
+      refreshing.current.add(agentId)
+      if (!silent && !timelines.has(agentId)) setDetailLoading(true)
       try {
-        const data = await request('/main-agents/' + encodeURIComponent(agentId))
-        if (selectedRef.current === agentId) setDetail(data)
+        let more
+        do {
+          const cursor = timelines.get(agentId)?.cursor || ''
+          const data = await request('/main-agents/' + encodeURIComponent(agentId) + '/timeline?cursor=' + encodeURIComponent(cursor))
+          if (!data || selectedRef.current !== agentId || cursor !== (timelines.get(agentId)?.cursor || '')) return
+          const next = mergeTimeline(timelines.get(agentId), data)
+          timelines.set(agentId, next)
+          setDetail(next)
+          more = data.more
+        } while (more)
       } catch (problem) {
-        setError(problem.message || String(problem))
+        if (selectedRef.current === agentId) setError(problem.message || String(problem))
       } finally {
-        if (!silent) setDetailLoading(false)
+        refreshing.current.delete(agentId)
+        if (selectedRef.current === agentId) setDetailLoading(false)
       }
     }, [])
+
+    async function loadEarlier() {
+      const page = timelines.get(selectedId)
+      if (!page || paging) return
+      setPaging(true)
+      try {
+        const query = new URLSearchParams({before:page.before || 0, before_event:page.before_event || 0})
+        const older = await request('/main-agents/' + encodeURIComponent(selectedId) + '/timeline?' + query)
+        if (selectedRef.current !== selectedId || !timelines.has(selectedId)) return
+        const el = conversation.current
+        const height = el?.scrollHeight
+        follow.current = false
+        const next = mergeTimeline(timelines.get(selectedId), older)
+        timelines.set(selectedId, next)
+        setDetail(next)
+        requestAnimationFrame(() => {
+          if (el && el === conversation.current) el.scrollTop += el.scrollHeight - height
+        })
+      } catch (problem) {
+        setError(problem.message)
+      } finally {
+        setPaging(false)
+      }
+    }
 
     useEffect(() => {
       if (initialAgentId && initialAgentId === selectedRef.current) return
@@ -1084,7 +1401,7 @@ export function createMainAgents(React, glass, Choice) {
       setSideChatId('')
       if (!selectedId) return
       follow.current = true
-      setDetail(null)
+      setDetail(timelines.get(selectedId) || null)
       setNotice('')
       setAttachmentError('')
       setDragActive(false)
@@ -1100,7 +1417,9 @@ export function createMainAgents(React, glass, Choice) {
       changeView('conversation')
       loadDetail(selectedId)
       loadDraftAttachments(selectedId)
-      const timer = setInterval(() => loadDetail(selectedId, true), 1200)
+      const timer = setInterval(() => {
+        if (!document.hidden) loadDetail(selectedId, true)
+      }, 1200)
       return () => clearInterval(timer)
     }, [selectedId, loadDetail, loadDraftAttachments])
 
@@ -1187,25 +1506,17 @@ export function createMainAgents(React, glass, Choice) {
 
     async function deleteSession(resetRequirement = false) {
       if (!selectedId || deleteBusy) return
+      const agent = agentsRef.current.find(item => item.id === selectedId)
+      if (!agent) return
       const promptText = resetRequirement
         ? '确定要删除此主 Agent 会话，并将关联需求退回需求池（状态变为 backlog）吗？'
         : '确定要删除此主 Agent 会话吗？（磁盘上的文件和 Git 分支不会被删除）'
       if (!window.confirm(promptText)) return
-      setDeleteBusy(true)
-      setError('')
-      try {
-        await request(`/main-agents/${selectedId}${resetRequirement ? '?reset_requirement=true' : ''}`, {
-          method: 'DELETE',
-        })
-        setNotice('主 Agent 会话已删除。')
-        setSelectedId('')
-        setDetail(null)
-        await loadAgents('')
-      } catch (problem) {
-        setError(problem.message || String(problem))
-      } finally {
-        setDeleteBusy(false)
-      }
+      await removeAgentRecord(
+        agent,
+        resetRequirement,
+        resetRequirement ? '主 Agent 会话已删除，关联需求已退回需求池。' : '主 Agent 会话已删除。',
+      )
     }
     async function chooseExecutor(item, model, reasoningEffort, overrideDefaults = false) {
       if (!selectedId) return
@@ -1441,43 +1752,150 @@ export function createMainAgents(React, glass, Choice) {
     }
 
     function switchArchiveView(next) {
+      if (next === showArchivedRef.current) {
+        changeView('conversation')
+        return
+      }
+      rememberListScroll()
+      selectionVersionRef.current += 1
+      const visible = sessionsForTab(agentsRef.current, next)
+      const cached = selectedByTabRef.current[next ? 'archived' : 'active']
+      const nextId = visible.some(item => item.id === cached)
+        ? cached
+        : visible[0]?.id || ''
       showArchivedRef.current = next
       setShowArchived(next)
       changeView('conversation')
-      const visible = agents.filter(item => next ? item.archived : !item.archived)
-      const nextId = visible.some(item => item.id === selectedRef.current)
-        ? selectedRef.current
-        : visible[0]?.id || ''
-      setSelectedId(nextId)
+      commitSelection(nextId)
       if (nextId !== selectedId) setDetail(null)
       setError('')
     }
 
-    async function archiveAgent(agent) {
-      setAgentAction(`archive:${agent.id}`)
+    function restoreSelectionAfterFailure({
+      selectionRevision,
+      tabBefore,
+      selectionAfter,
+      selectionBefore,
+    }) {
+      const canRestore = canRestoreAgentSelection(
+        {
+          selectionRevision: selectionVersionRef.current,
+          tab: showArchivedRef.current,
+          selectedId: selectedRef.current,
+        },
+        {
+          selectionRevision,
+          tab: tabBefore,
+          selectedId: selectionAfter,
+        },
+      )
+      if (!canRestore) return
+      commitSelection(selectionBefore)
+    }
+
+    async function changeAgentArchive(agent, nextArchived) {
+      if (!agent || pendingAgentActionsRef.current.has(agent.id)) return
+      const before = agentsRef.current
+      const index = before.findIndex(item => item.id === agent.id)
+      const previous = before[index]
+      if (!previous) return
+      const kind = nextArchived ? 'archive' : 'restore'
+      const tabBefore = showArchivedRef.current
+      const selectionBefore = selectedRef.current
+      const selectionRevision = selectionVersionRef.current
+      pendingAgentActionsRef.current.add(agent.id)
+      setAgentAction(agent.id, kind)
+      rememberListScroll()
       setError('')
+      invalidateAgentListRequests(listGateRef.current)
+      const after = updateAgentArchived(before, agent.id, nextArchived)
+      commitAgents(after)
+      const selectionAfter = nextSelectionAfterListChange(before, after, selectionBefore, tabBefore)
+      if (selectionAfter !== selectionBefore) {
+        commitSelection(selectionAfter)
+        setDetail(null)
+      }
       try {
-        await request(`/main-agents/${encodeURIComponent(agent.id)}/archive`, {method: 'POST'})
-        setNotice(`已归档“${agent.requirement_title}”；可在“已归档”中恢复。`)
-        await loadAgents()
+        const result = await request(
+          `/main-agents/${encodeURIComponent(agent.id)}/${kind}`,
+          {method: 'POST'},
+        )
+        commitAgents(updateAgentArchived(
+          agentsRef.current,
+          agent.id,
+          nextArchived,
+          {archived_at: result?.archived_at, updated: result?.updated},
+        ))
+        setNotice(nextArchived
+          ? `已归档“${agent.requirement_title}”；可在“已归档”中恢复。`
+          : `已恢复“${agent.requirement_title}”。`)
       } catch (problem) {
+        invalidateAgentListRequests(listGateRef.current)
+        commitAgents(restoreAgentAt(agentsRef.current, index, previous))
+        restoreSelectionAfterFailure({
+          selectionRevision,
+          tabBefore,
+          selectionAfter,
+          selectionBefore,
+        })
         setError(problem.message || String(problem))
       } finally {
-        setAgentAction('')
+        invalidateAgentListRequests(listGateRef.current)
+        pendingAgentActionsRef.current.delete(agent.id)
+        setAgentAction(agent.id, '')
       }
     }
 
-    async function restoreAgent(agent) {
-      setAgentAction(`restore:${agent.id}`)
+    function archiveAgent(agent) {
+      return changeAgentArchive(agent, true)
+    }
+
+    function restoreAgent(agent) {
+      return changeAgentArchive(agent, false)
+    }
+
+    async function removeAgentRecord(agent, resetRequirement = false, noticeText = '') {
+      if (!agent || pendingAgentActionsRef.current.has(agent.id)) return
+      const before = agentsRef.current
+      const index = before.findIndex(item => item.id === agent.id)
+      const previous = before[index]
+      if (!previous) return
+      const tabBefore = showArchivedRef.current
+      const selectionBefore = selectedRef.current
+      const selectionRevision = selectionVersionRef.current
+      pendingAgentActionsRef.current.add(agent.id)
+      setAgentAction(agent.id, 'delete')
+      rememberListScroll()
       setError('')
+      invalidateAgentListRequests(listGateRef.current)
+      const after = removeAgentById(before, agent.id)
+      commitAgents(after)
+      const selectionAfter = nextSelectionAfterListChange(before, after, selectionBefore, tabBefore)
+      if (selectionAfter !== selectionBefore) {
+        commitSelection(selectionAfter)
+        setDetail(null)
+      }
       try {
-        await request(`/main-agents/${encodeURIComponent(agent.id)}/restore`, {method: 'POST'})
-        setNotice(`已恢复“${agent.requirement_title}”。`)
-        await loadAgents()
+        await request(
+          `/main-agents/${encodeURIComponent(agent.id)}${resetRequirement ? '?reset_requirement=true' : ''}`,
+          {method: 'DELETE'},
+        )
+        timelines.delete(agent.id)
+        setNotice(noticeText || '主 Agent 会话已删除。')
       } catch (problem) {
+        invalidateAgentListRequests(listGateRef.current)
+        commitAgents(restoreAgentAt(agentsRef.current, index, previous))
+        restoreSelectionAfterFailure({
+          selectionRevision,
+          tabBefore,
+          selectionAfter,
+          selectionBefore,
+        })
         setError(problem.message || String(problem))
       } finally {
-        setAgentAction('')
+        invalidateAgentListRequests(listGateRef.current)
+        pendingAgentActionsRef.current.delete(agent.id)
+        setAgentAction(agent.id, '')
       }
     }
 
@@ -1488,18 +1906,11 @@ export function createMainAgents(React, glass, Choice) {
         + '不会删除需求、分支、Worktree 或其中的文件，之后“同步需求”也不会自动恢复这条会话。'
       )
       if (!confirmed) return
-      setAgentAction(`delete:${agent.id}`)
-      setError('')
-      try {
-        await request(`/main-agents/${encodeURIComponent(agent.id)}`, {method: 'DELETE'})
-        if (selectedRef.current === agent.id) setDetail(null)
-        setNotice(`已永久删除“${agent.requirement_title}”的主 Agent 会话。`)
-        await loadAgents()
-      } catch (problem) {
-        setError(problem.message || String(problem))
-      } finally {
-        setAgentAction('')
-      }
+      await removeAgentRecord(
+        agent,
+        false,
+        `已永久删除“${agent.requirement_title}”的主 Agent 会话。`,
+      )
     }
 
     async function cancelRun() {
@@ -1519,7 +1930,10 @@ export function createMainAgents(React, glass, Choice) {
       }
     }
 
-    const selected = (detail?.id === selectedId && detail) || agents.find(agent => agent.id === selectedId)
+    const listSelected = agents.find(agent => agent.id === selectedId)
+    const selected = detail?.id === selectedId
+      ? (listSelected ? {...listSelected, ...detail} : detail)
+      : listSelected
     const busy = ['queued', 'running'].includes(selected?.status)
     const archived = Boolean(selected?.archived)
     useEffect(() => {
@@ -1554,12 +1968,23 @@ export function createMainAgents(React, glass, Choice) {
     const view = selected && !selected.executor_kind && !archived ? 'setup' : requestedView
     const archivedCount = agents.filter(agent => agent.archived).length
     const activeCount = agents.length - archivedCount
-    const visibleAgents = agents.filter(agent => showArchived ? agent.archived : !agent.archived)
+    const visibleAgents = sessionsForTab(agents, showArchived)
+    const visibleAgentOrder = visibleAgents.map(agent => agent.id).join('\u0000')
+    React.useLayoutEffect(() => {
+      const list = listRef.current
+      if (!list) return
+      const tab = showArchived ? 'archived' : 'active'
+      list.scrollTop = clampListScroll(
+        scrollByTabRef.current[tab],
+        list.scrollHeight,
+        list.clientHeight,
+      )
+    }, [showArchived, visibleAgentOrder])
     const packet = selected?.context_packet || {}
     const requirement = packet.requirement || {}
     const workspace = packet.workspace || {}
     const messages = selected?.messages || []
-    const orderedMessages = orderMessagesChronologically(messages)
+    const orderedMessages = useMemo(() => orderMessagesChronologically(messages), [messages])
     const pendingMessages = selected?.pending_messages || []
     const events = selected?.events || []
     const liveSteer = busy && selected?.harness_type === 'codex_app_server'
@@ -1624,7 +2049,12 @@ export function createMainAgents(React, glass, Choice) {
             'aria-selected': showArchived,
             onClick: () => switchArchiveView(true),
           }, '已归档 ', h('span', null, archivedCount))),
-        h('div', {className: 'ma-agent-list', role: 'list'},
+        h('div', {
+          className: 'ma-agent-list',
+          role: 'list',
+          ref: listRef,
+          onScroll: rememberListScroll,
+        },
           loading
             ? h('div', {className: 'ma-empty'}, '正在读取主 Agent…')
             : visibleAgents.length
@@ -1633,10 +2063,14 @@ export function createMainAgents(React, glass, Choice) {
                   agent,
                   active: agent.id === selectedId,
                   archived: showArchived,
-                  actionBusy: agentAction === `${showArchived ? 'restore' : 'archive'}:${agent.id}`
-                    ? (showArchived ? 'restore' : 'archive')
-                    : agentAction === `delete:${agent.id}` ? 'delete' : '',
-                  onSelect: id => { setTraceId(''); setSelectedId(id); setRosterOpen(false); changeView('conversation') },
+                  actionBusy: agentActions[agent.id] || '',
+                  onSelect: id => {
+                    selectionVersionRef.current += 1
+                    setTraceId('')
+                    commitSelection(id)
+                    setRosterOpen(false)
+                    changeView('conversation')
+                  },
                   onArchive: archiveAgent,
                   onRestore: restoreAgent,
                   onDelete: deleteAgent,
@@ -1782,7 +2216,7 @@ export function createMainAgents(React, glass, Choice) {
                     h('strong', null, '主 Agent 拆解、派发并整合结果'),
                     h('p', null, '子任务按路由分派。未经明确授权，不提交、推送或合并。'),
                     h('p', {className: 'ma-context-branch'}, '已注入 ',
-                      (packet.available_executors || []).length, ' 个执行器能力'))),
+                      executors.cli.length, ' 个执行器能力'))),
 
               h('section', {className: 'ma-runtime-strip', 'aria-label': '需求与 CLI 会话状态'},
                 h('div', {className: 'ma-runtime-cell'},
@@ -1828,12 +2262,16 @@ export function createMainAgents(React, glass, Choice) {
                   const el = e.currentTarget
                   follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40
                 }},
+                  (selected.before || selected.before_event) ? h('button', {
+                    type:'button', onClick:loadEarlier, disabled:paging, style:{flex:'none'},
+                  }, paging ? '正在读取…' : '加载更早记录') : null,
                   !orderedMessages.length && h('div', {className: 'ma-ready-card'},
                     h('span', {className: 'ma-ready-icon'}, '✓'),
                     h('div', null,
                       h('strong', null, archived ? '没有历史消息' : '准备就绪'),
                       !archived && h('p', null, '已载入需求与工作区。输入第一条消息开始任务。'))),
-                  groupLogMessages(orderedMessages, events).map(message => {
+                  groupLogMessages(orderedMessages, events).map((item, index, rows) => {
+                    const render = message => {
                     if (message.events) return h(TimelineEventLog, {key: message.id, events: message.events})
                     if (message.entries) return h(ActivityLog, {key: message.id, title: message.logTitle, entries: message.entries})
                     const event = message.metadata?.event || ''
@@ -1928,6 +2366,10 @@ export function createMainAgents(React, glass, Choice) {
                               h('strong', null, att.filename),
                               h('small', null, att.parse_status === 'failed' ? `解析失败：${att.error || '未知错误'}` : attachmentSummaryText(att))))
                         })))
+                    }
+                    return index < rows.length - 15
+                      ? h(VirtualRow, {key:item.id, item, render})
+                      : render(item)
                   }),
                 ),
                 h('form', {

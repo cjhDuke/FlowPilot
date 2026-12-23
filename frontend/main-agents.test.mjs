@@ -1,7 +1,21 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
-import {failedEvents, orderMessagesChronologically, statusOf} from './dist/main-agents.js'
+import {
+  acceptAgentListResponse,
+  beginAgentListRequest,
+  canRestoreAgentSelection,
+  clampListScroll,
+  failedEvents,
+  invalidateAgentListRequests,
+  mergeAgentList,
+  nextSelectionAfterListChange,
+  orderMessagesChronologically,
+  removeAgentById,
+  restoreAgentAt,
+  statusOf,
+  updateAgentArchived,
+} from './dist/main-agents.js'
 
 test('同一次命令失败只统计一次，主子任务交错和重复执行互不干扰', () => {
   const command = {kind: 'command', data: {exit_code: 2}}
@@ -139,4 +153,104 @@ test('子任务路由将执行器和模型分开配置，并保留备选模型',
   assert.match(source, /label: '备用模型'/)
   assert.match(source, /reasoning_effort: ref\.reasoning_effort \|\| ''/)
   assert.match(source, /onRemoveFallback\(index\)/)
+})
+
+test('会话归档与恢复只修改目标摘要，不夹带详情字段', () => {
+  const items = [
+    {id: 'a', archived: false, archived_at: '', title: 'A', last_message: {content: 'keep'}},
+    {id: 'b', archived: true, archived_at: 'before', title: 'B'},
+  ]
+  const archived = updateAgentArchived(items, 'a', true, {
+    archived_at: '2026-12-24T01:02:03Z',
+    updated: '2026-12-24T01:02:03Z',
+    messages: [{id: 'must-not-enter-summary'}],
+  })
+  assert.equal(archived[0].archived, true)
+  assert.equal(archived[0].archived_at, '2026-12-24T01:02:03Z')
+  assert.equal(archived[0].updated, '2026-12-24T01:02:03Z')
+  assert.equal(archived[0].messages, undefined)
+  assert.equal(archived[1], items[1])
+  const restored = updateAgentArchived(archived, 'a', false)
+  assert.equal(restored[0].archived, false)
+  assert.equal(restored[0].archived_at, '')
+})
+
+test('删除当前会话选择相邻会话，失败按原位置恢复', () => {
+  const before = [
+    {id: 'a', archived: false},
+    {id: 'b', archived: false},
+    {id: 'c', archived: false},
+  ]
+  const after = removeAgentById(before, 'b')
+  assert.equal(nextSelectionAfterListChange(before, after, 'b', false), 'c')
+  assert.equal(nextSelectionAfterListChange(before, after, 'a', false), 'a')
+  const restored = restoreAgentAt(after, 1, before[1])
+  assert.deepEqual(restored.map(item => item.id), ['a', 'b', 'c'])
+  const lastRemoved = removeAgentById(before, 'c')
+  assert.equal(nextSelectionAfterListChange(before, lastRemoved, 'c', false), 'b')
+  const only = [{id: 'only', archived: false}]
+  assert.equal(nextSelectionAfterListChange(only, [], 'only', false), '')
+})
+
+test('归档当前会话后从已归档列表邻选，恢复后保持用户最新选择', () => {
+  const before = [
+    {id: 'a', archived: true},
+    {id: 'b', archived: true},
+    {id: 'c', archived: false},
+  ]
+  const after = updateAgentArchived(before, 'a', false)
+  assert.equal(nextSelectionAfterListChange(before, after, 'a', true), 'b')
+  const expected = {selectionRevision: 4, tab: true, selectedId: 'b'}
+  assert.equal(canRestoreAgentSelection({...expected}, expected), true)
+  assert.equal(canRestoreAgentSelection({...expected, selectedId: 'c'}, expected), false)
+  assert.equal(canRestoreAgentSelection({...expected, tab: false}, expected), false)
+  assert.equal(canRestoreAgentSelection({...expected, selectionRevision: 5}, expected), false)
+})
+
+test('静默列表合并保留现有顺序，新增会话追加且不覆盖页面状态', () => {
+  const current = [
+    {id: 'a', status: 'running', archived: false},
+    {id: 'removed', status: 'waiting', archived: false},
+  ]
+  const incoming = [
+    {id: 'new', status: 'waiting', archived: false},
+    {id: 'a', status: 'done', archived: false},
+  ]
+  assert.deepEqual(
+    mergeAgentList(current, incoming, true).map(item => [item.id, item.status]),
+    [['a', 'done'], ['new', 'waiting']],
+  )
+})
+
+test('列表旧响应和乱序响应不会覆盖更新后的列表', () => {
+  const gate = {revision: 0, issued: 0, applied: 0}
+  const oldRequest = beginAgentListRequest(gate)
+  invalidateAgentListRequests(gate)
+  const freshRequest = beginAgentListRequest(gate)
+  assert.equal(acceptAgentListResponse(gate, oldRequest), false)
+  assert.equal(acceptAgentListResponse(gate, freshRequest), true)
+
+  const first = beginAgentListRequest(gate)
+  const second = beginAgentListRequest(gate)
+  assert.equal(acceptAgentListResponse(gate, second), true)
+  assert.equal(acceptAgentListResponse(gate, first), false)
+})
+
+test('会话操作不再重载完整列表，滚动缓存会限制在有效范围', () => {
+  const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  const actions = source.slice(
+    source.indexOf('function switchArchiveView'),
+    source.indexOf('async function cancelRun'),
+  )
+  assert.doesNotMatch(actions, /loadAgents\(/)
+  assert.match(actions, /updateAgentArchived\(before, agent\.id, nextArchived\)/)
+  assert.match(actions, /removeAgentById\(before, agent\.id\)/)
+  assert.match(actions, /restoreAgentAt\(agentsRef\.current, index, previous\)/)
+  assert.match(actions, /canRestoreAgentSelection\(/)
+  assert.match(source, /scrollByTabRef/)
+  assert.match(source, /selectedByTabRef/)
+  assert.match(source, /pendingAgentActionsRef\.current\.size/)
+  assert.equal(clampListScroll(360, 1000, 240), 360)
+  assert.equal(clampListScroll(900, 1000, 240), 760)
+  assert.equal(clampListScroll(-20, 1000, 240), 0)
 })

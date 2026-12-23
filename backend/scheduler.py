@@ -24,6 +24,10 @@ MIN_CONCURRENCY = 1
 MAX_CONCURRENCY = 15
 
 
+def new_queue_id() -> str:
+    return f"q_{uuid.uuid4().hex[:12]}"
+
+
 def init_scheduler_tables(db_path: Path):
     db_path.parent.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(db_path) as conn:
@@ -388,6 +392,7 @@ class WorkbenchScheduler:
         repository_id: str,
         runner: Callable[[], None],
         *,
+        queue_id: str = "",
         attempt_id: str = "",
         exclusive_write: bool = False,
         request_id: str = "",
@@ -405,7 +410,7 @@ class WorkbenchScheduler:
                     if existing:
                         return dict(existing)
 
-                queue_id = f"q_{uuid.uuid4().hex[:12]}"
+                queue_id = str(queue_id or "").strip() or new_queue_id()
                 created_str = datetime.now(timezone.utc).isoformat()
                 exclusive_int = 1 if exclusive_write else 0
                 cancel_rel_int = 1 if cancel_reliable else 0
