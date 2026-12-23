@@ -1,4 +1,5 @@
 """A single remote Git reference serializes conflict sessions across clones."""
+import json
 from uuid import uuid4
 
 import git_tree
@@ -18,7 +19,7 @@ class LockNotAcquired(LockError):
     """The remote ref was checked and did not contain our ownership value."""
 
 
-def new_owner(path, session_id, pr_number):
+def new_owner(path, session_id, pr_number, metadata=None):
     tree = git_tree._text(git_tree._run(
         path, ["hash-object", "-w", "-t", "tree", "--stdin"],
     )).strip()
@@ -26,16 +27,20 @@ def new_owner(path, session_id, pr_number):
         "-c", "user.name=FlowPilot", "-c", "user.email=flowpilot@localhost",
         "-c", "commit.gpgsign=false", "commit-tree", tree,
         "-m", f"FlowPilot conflict lock {uuid4()}",
-        "-m", f"Session: {session_id}\nOriginal PR: {pr_number or 'unassigned'}",
+        "-m", json.dumps(metadata or {"session_id": session_id, "pr": pr_number}),
     ])).strip()
 
 
-def current(workspace):
+def remote_refs(workspace, *refs):
     result = git_tree._run(
-        workspace["path"], ["ls-remote", "--refs", workspace["base"]["git_url"], REF],
+        workspace["path"], ["ls-remote", "--refs", workspace["base"]["git_url"], *refs],
         timeout=25, env=_GIT_ENV,
     )
-    return git_tree._text(result).partition("\t")[0].strip()
+    return {name: oid for oid, name in (line.split("\t", 1) for line in git_tree._text(result).splitlines())}
+
+
+def current(workspace, ref=REF):
+    return remote_refs(workspace, ref).get(ref, "")
 
 
 def _push(workspace, expected, source):
@@ -46,31 +51,60 @@ def _push(workspace, expected, source):
 
 
 def acquire(workspace, owner, *, previously_acquired=False):
-    existing = current(workspace)
-    if existing == owner:
-        return
     if previously_acquired:
+        if current(workspace) == owner:
+            return
         raise LockError("当前会话的仓库锁已变化。请核对远端 PR 和锁状态后再继续。")
-    if existing:
-        raise LockNotAcquired("该仓库已有冲突处理会话持锁，请等待对方完成并合并后重试。")
+    # The empty expected oid makes creation atomic even when another client races us.
     result = _push(workspace, "", owner)
+    if not result.returncode:
+        return
     actual = current(workspace)
     if actual == owner:
         return
     if actual:
-        raise LockNotAcquired("该仓库已有冲突处理会话持锁，请等待对方完成并合并后重试。")
-    detail = _failure(workspace, result) if result.returncode else "远端未确认锁引用，请检查 Git 远端配置。"
+        raise LockNotAcquired("该仓库已有冲突处理会话持锁，请等待处理或合并阶段结束后重试。")
+    detail = _failure(workspace, result)
     raise LockNotAcquired(f"无法取得远端仓库锁：{detail}", 502)
+
+
+def describe(workspace, oid):
+    path = workspace["path"]
+    args = ["show", "-s", "--format=%b", oid]
+    result = git_tree._run(path, args, check=False)
+    if result.returncode:
+        git_tree._run(path, ["fetch", "--no-tags", "--no-write-fetch-head", "--",
+                             workspace["base"]["git_url"], REF], timeout=25, env=_GIT_ENV)
+        result = git_tree._run(path, args)
+    message = git_tree._text(result)
+    if message.startswith("Session: "):  # Pre-lease FlowPilot lock
+        return {"session_id": message.splitlines()[0][9:], "phase": "旧版锁"}
+    try:
+        data = json.loads(message)
+    except ValueError as exc:
+        raise LockError("无法识别远端锁记录。") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("session_id"), str):
+        raise LockError("无效的远端锁记录。")
+    return data
+
+
+def replace(workspace, expected, source):
+    result = _push(workspace, expected, source)
+    if result.returncode:
+        raise LockError("仓库锁已变化或更新失败：" + _failure(workspace, result))
 
 
 def release_after_merge(workspace, owner):
     # A retry may observe a successor after our previous deletion succeeded.
     if current(workspace) != owner:
-        return
+        return False
     result = _push(workspace, owner, "")
-    if current(workspace) == owner:
-        detail = _failure(workspace, result) if result.returncode else "远端仍保留当前锁引用。"
+    if result.returncode:
+        if current(workspace) != owner:
+            return False
+        detail = _failure(workspace, result)
         raise LockError(f"删除远端锁引用失败：{detail}", 502)
+    return True
 
 
 def _failure(workspace, result):

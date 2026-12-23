@@ -131,7 +131,7 @@ def test_widget():
 
     if failure == "unrelated":
         def edit_without_staging(**kwargs):
-            _write(worktree, "core.py", "value = 3\n")
+            _write(Path(kwargs["worktree_path"]), "core.py", "value = 3\n")
             return SimpleNamespace(ok=True, text="已编辑，尚未暂存", error="", status="completed")
 
         monkeypatch.setattr(conflict_agent, "run_cli_harness", edit_without_staging)
@@ -183,8 +183,9 @@ def test_widget():
 
         def repair(**kwargs):
             assert "test_core.py" in kwargs["prompt"]
-            _write(worktree, "core.py", f"value = {expected_core}\n")
-            _git(worktree, "add", "--", "core.py")
+            checkout = Path(kwargs["worktree_path"])
+            _write(checkout, "core.py", f"value = {expected_core}\n")
+            _git(checkout, "add", "--", "core.py")
             return SimpleNamespace(ok=True, text="已修复 core", error="", status="completed")
 
         monkeypatch.setattr(conflict_agent, "run_cli_harness", repair)

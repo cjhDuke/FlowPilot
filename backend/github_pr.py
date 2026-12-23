@@ -1380,7 +1380,7 @@ def _record_pr(conn, base, action, branch, target, before="", after="", message=
         return
 
 
-def create_pull(conn, body, *, workspace=None):
+def create_pull(conn, body, *, workspace=None, conflict_guard=None):
     workspace = workspace or _workspace(body.repo, require_upstream=True)
     base_path = workspace["path"]
     info = workspace["base"]
@@ -1399,6 +1399,8 @@ def create_pull(conn, body, *, workspace=None):
     if body.push:
         with git_tree._repo_lock(git_tree._repo_key(base_path)):
             try:
+                if conflict_guard:
+                    conflict_guard()
                 git_tree.push_branch(
                     repo=str(base_path), branch=head_branch,
                     remote=workspace["origin_remote"],
@@ -1420,6 +1422,8 @@ def create_pull(conn, body, *, workspace=None):
         payload["head"] = head_branch
     try:
         with _make_client(token) as client:
+            if conflict_guard:
+                conflict_guard()
             raw = _request_json(
                 client, "POST", f"{_repo_path(info)}/pulls", token, payload=payload,
             )
@@ -1603,14 +1607,14 @@ def _sync_after_merge(repo, branch):
         }
 
 
-def merge_pull(conn, number, body, *, conflict_owner='', conflict_repo=''):
+def merge_pull(conn, number, body, *, conflict_guard=None, conflict_repo=''):
     if not isinstance(number, int) or number < 1:
         raise GitHubError("Pull Request 编号不合法。", 422, "invalid_number")
     if not body.confirm:
         raise GitHubError("请先确认合并 Pull Request。", 409, "confirmation_required")
     workspace = _workspace(body.repo, require_upstream=True)
     base_path, info = workspace["path"], workspace["base"]
-    if conflict_owner and conflict_repo != info["full_name"].casefold():
+    if conflict_guard and conflict_repo != info["full_name"].casefold():
         raise GitHubError("目标仓库已变化，请恢复持锁时的 GitHub 远端。", 409, "conflict_lock_repo")
     token = _read_connection(conn)
     path = f"{_repo_path(info)}/pulls/{number}"
@@ -1619,7 +1623,7 @@ def merge_pull(conn, number, body, *, conflict_owner='', conflict_repo=''):
         if not isinstance(raw, dict):
             raise GitHubError("GitHub 返回的 Pull Request 信息不完整。", 502, "invalid_response")
         already_merged = bool(raw.get("merged"))
-        if already_merged and not conflict_owner:
+        if already_merged and not conflict_guard:
             raise GitHubError(f"PR #{number} 已经合并。", 409, "already_merged")
         if not already_merged and raw.get("state") != "open":
             raise GitHubError("只有打开的 Pull Request 可以合并。", 409, "not_open")
@@ -1638,18 +1642,17 @@ def merge_pull(conn, number, body, *, conflict_owner='', conflict_repo=''):
             merge_payload["commit_title"] = _sanitize_text(body.commit_title, token, 256)
         if body.commit_message.strip():
             merge_payload["commit_message"] = body.commit_message.rstrip()
-        merge_confirmed = already_merged
         try:
-            if conflict_owner and (
+            if conflict_guard and (
                 (raw.get("base") or {}).get("ref") != "main" or not body.expected_head
             ):
                 raise GitHubError("持锁会话必须验收合并到目标仓库的 main。", 409, "conflict_lock_base")
             if already_merged:
                 result = {"merged": True, "sha": raw.get("merge_commit_sha")}
             else:
-                if conflict_owner and conflict_repo_lock.current(workspace) != conflict_owner:
-                    raise GitHubError("当前会话已失去仓库锁，无法合并。", 409, "conflict_lock_lost")
-                if not conflict_owner:
+                if conflict_guard:
+                    conflict_guard()
+                else:
                     ref = conflict_repo_lock.REF.removeprefix("refs/")
                     refs = _request_json(client, "GET", f"{_repo_path(info)}/git/matching-refs/{ref}", token)
                     if not isinstance(refs, list):
@@ -1662,12 +1665,8 @@ def merge_pull(conn, number, body, *, conflict_owner='', conflict_repo=''):
                 result = _request_json(client, "PUT", f"{path}/merge", token, payload=merge_payload)
             if not isinstance(result, dict) or not result.get("merged"):
                 raise GitHubError("GitHub 没有确认这次 Pull Request 合并。", 502, "merge_unconfirmed")
-            merge_confirmed = True
-            if conflict_owner:
-                conflict_repo_lock.release_after_merge(workspace, conflict_owner)
         except (conflict_repo_lock.LockError, git_tree.GitError) as exc:
-            action = "PR 已合并，仓库锁释放失败，请重新验收重试" if merge_confirmed else "远端仓库锁操作失败"
-            raise GitHubError(f"{action}：{exc}", getattr(exc, "status_code", 502), "conflict_lock") from exc
+            raise GitHubError(f"远端仓库锁操作失败：{exc}", getattr(exc, "status_code", 502), "conflict_lock") from exc
     base_ref = str((raw.get("base") or {}).get("ref") or "")
     head_ref = str((raw.get("head") or {}).get("ref") or "")
     head_sha = str((raw.get("head") or {}).get("sha") or "")
