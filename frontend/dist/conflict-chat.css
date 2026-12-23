@@ -41,6 +41,8 @@
   gap: 4px 12px; border-top: 1px solid #dbe5f1; padding: 8px 0;
 }
 .ca-result .ca-state-failed { grid-column: 1/-1; white-space: pre-wrap }
+.ca-batch-stage { color: #235b9f; font-weight: 550 }
+.ca-batch-lock { color: #75520b }
 .ca-batch-instruction {
   flex: 1;
   min-width: min(14rem, 100%);
@@ -68,16 +70,57 @@
 .ca-summary, .ca-detail .ca-chat {
   padding: 0; border: 0; background: none; box-shadow: none; backdrop-filter: none;
 }
-.ca-title, .ca-review { display: flex; align-items: center; flex-wrap: wrap; gap: 10px }
+.ca-title { display: flex; align-items: center; flex-wrap: wrap; gap: 10px }
 .ca-title strong { flex: 1 1 230px; font-size: 17px }
 .ca-title span { font-size: 12px; font-weight: 600 }
 .ca-title .ca-state-awaiting_acceptance, .ca-sessions .ca-state-awaiting_acceptance { color: #16664d }
 .ca-state-failed, .ca-sessions .ca-state-failed { color: #b13333 }
 .ca-summary .ca-branch { margin: 5px 0 14px; font: 12px/1.5 Consolas, monospace; color: #58728f }
-.ca-review { padding: 10px 14px; background: #eef9f4; color: #146342; border-radius: 10px }
-.ca-review strong { margin-right: auto; font-size: 14px }
+.ca-review {
+  margin: 8px 0 4px; padding: 16px; border: 1px solid #cce4d8; border-radius: 12px;
+  background: #f1f9f5; color: #183f34;
+}
+.ca-review-head, .ca-review-launch, .ca-review-actions, .ca-review-tests li > div {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px 10px;
+}
+.ca-review-head > div { margin-right: auto }
+.ca-review-head strong { display: block; font-size: 15px }
+.ca-review-head small, .ca-review-launch small { display: block; margin-top: 2px; color: #58728f }
+.ca-review-block {
+  margin-top: 12px; padding: 12px 14px; border: 1px solid #d7e8df;
+  border-radius: 9px; background: rgba(255,255,255,.78);
+}
+.ca-review-block h3 { margin: 0 0 6px; font-size: 13px; color: #214f44 }
+.ca-review-block p { margin: 0; white-space: pre-wrap; line-height: 1.65 }
+.ca-conflict-files { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 9px }
+.ca-conflict-files span { color: #58728f; font-size: 12px }
+.ca-conflict-files code {
+  padding: 2px 6px; border-radius: 5px; background: #e6f0ea; color: #294b3f;
+  white-space: normal; overflow-wrap: anywhere;
+}
+.ca-review-tests { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none }
+.ca-review-tests li { padding: 9px 10px; border-radius: 8px; background: #f6f9fb }
+.ca-review-tests li > div strong { margin-right: auto; overflow-wrap: anywhere }
+.ca-review-tests li > small { display: block; margin-top: 3px; color: #58728f }
+.ca-review-tests .ca-test-passed { color: #16664d; font-weight: 600 }
+.ca-review-tests .ca-test-pending { color: #9a4c09; font-weight: 600 }
+.ca-review-tests .ca-test-failure { color: #a33737 }
+.ca-review-launch {
+  margin-top: 12px; padding: 11px 13px; border-radius: 9px; background: #e7f2fa;
+}
+.ca-review-launch > div { margin-right: auto }
+.ca-review-launch > p { flex-basis: 100%; margin: 2px 0 0; color: #315978 }
+.ca-review-actions { margin-top: 12px }
+.ca-review-return {
+  display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: end; gap: 8px;
+  margin-top: 12px; padding-top: 12px; border-top: 1px solid #d3e3da;
+}
+.ca-review-return label { grid-column: 1/-1; font-size: 13px; font-weight: 600 }
+.ca-review-return textarea {
+  width: 100%; min-width: 0; resize: vertical; padding: 8px 10px;
+  border: 1px solid #b9cbd7; border-radius: 8px; font: inherit;
+}
 .ca-detail a { color: #2359b5; text-underline-offset: 3px; font-size: 13px }
-.ca-review a { margin-right: 4px }
 .ca-info { margin: 8px 0 12px; display: flex; flex-wrap: wrap; gap: 0 24px }
 .ca-info > .ca-fold + .ca-fold { border-top: none }
 .ca-info:has(> details[open]) { display: block }
@@ -110,6 +153,8 @@
   .ca-detail { padding: 14px }
   .ca-workspace { grid-template-columns: minmax(0,1fr) }
   .ca-sessions { max-height: 160px }
-  .ca-review strong { flex-basis: 100% }
+  .ca-review { padding: 12px }
+  .ca-review-head > div, .ca-review-launch > div { flex-basis: 100% }
+  .ca-review-return { grid-template-columns: minmax(0,1fr) }
   .ca-checks label { white-space: normal }
 }

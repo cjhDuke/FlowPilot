@@ -44,6 +44,17 @@ def invoke(monkeypatch, tmp_path):
     return run
 
 
+@pytest.mark.parametrize("event", [
+    {"type": "error", "severity": "warning", "message": "optional feature unavailable"},
+    {"type": "error", "message": "[WARN] Configuration warning: old setting"},
+])
+def test_nonfatal_diagnostics_require_successful_turn(invoke, event):
+    assert invoke(event, MESSAGE, {"type": "turn.completed"})[0].ok
+    assert not invoke(event)[0].ok
+    assert not invoke(event, MESSAGE, code=1)[0].ok
+    assert not invoke(event, MESSAGE, {"type": "turn.failed", "message": "failed"})[0].ok
+
+
 def test_warning_and_success(invoke):
     result, args = invoke(START, WARNING, MESSAGE, {"type": "turn.completed"}, stderr="WARN config")
     assert result.ok and result.text == MESSAGE["message"]

@@ -1,5 +1,6 @@
 """Keep CLI writes in a per-run clone with no push remote until the lease is checked."""
 from contextlib import contextmanager
+import filecmp
 from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
@@ -47,10 +48,18 @@ def isolated(db, lease, session, report):
 def _apply(db, lease, path, clone, report, before):
     if _git(clone, "rev-parse", "HEAD").strip() != report["head"]:
         raise RuntimeError("Agent 改变了 HEAD，拒绝写回。")
-    if _paths(clone, "diff", "--name-only", "--diff-filter=U", "-z"):
-        raise RuntimeError("仍有 Git 冲突未标记为已解决，请逐个检查并使用 git add -- 暂存。")
-    if _paths(clone, "diff", "--name-only", "-z"):
-        raise RuntimeError("有未暂存的已跟踪文件，拒绝写回。")
+    # Only stage tracked edits in the isolated copy. Never sweep up local drafts.
+    unresolved = _paths(clone, "diff", "--name-only", "--diff-filter=U", "-z")
+    for name in unresolved:
+        src, dst = path / name, clone / name
+        if (src.is_symlink() or dst.is_symlink() or not src.is_file()
+                or (dst.exists() and (not dst.is_file() or filecmp.cmp(src, dst, shallow=False)))):
+            raise RuntimeError(f"{name} 未标记为已解决，无法确认冲突处理结果。")
+    edits = unresolved | _paths(clone, "diff", "--no-renames", "--name-only", "-z")
+    if edits:
+        lease.check(db)
+        _git(clone, "--literal-pathspecs", "add", "--", *sorted(edits))
+    _git(clone, "diff", "--cached", "--check")
     tree = _git(clone, "write-tree").strip()
     names = _changed(clone) | _changed(path) | _paths(path, "diff", "--name-only", "--diff-filter=U", "-z")
     if not names:

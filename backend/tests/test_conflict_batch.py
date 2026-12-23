@@ -71,6 +71,49 @@ def test_invalid_results_never_auto_merge(test):
         ca._require_auto_tests(report)
 
 
+def test_manual_feedback_runs_agent_even_without_new_conflicts(tmp_path, monkeypatch):
+    client = _client(tmp_path)
+    root, _, _, _ = _remote_batch_fixture(client, tmp_path, monkeypatch)
+    jobs, prompts = [], []
+    client.app.state.workbench_scheduler.enqueue = lambda **kw: jobs.append(kw["runner"])
+    monkeypatch.setattr(ca.triage, "verify", passed)
+    monkeypatch.setattr(ca, "_build_env_overrides", lambda *a: {})
+
+    def agent(**kw):
+        prompts.append(kw["prompt"])
+        return SimpleNamespace(ok=True, text="已复核", status="completed", error="")
+
+    monkeypatch.setattr(ca, "run_cli_harness", agent)
+    created = client.post(API + "/batches", json={"repo": str(root), "pr_numbers": [7]})
+    url = API + "/sessions/" + created.json()["session_id"]
+    jobs.pop()()
+    assert client.get(url).json()["session"]["status"] == "awaiting_acceptance"
+    assert not prompts
+    client.post(url + "/run", json={"instruction": "保留搜索入口"}).raise_for_status()
+    jobs.pop()()
+    assert len(prompts) == 1 and "保留搜索入口" in prompts[0]
+    assert client.get(url).json()["session"]["status"] == "awaiting_acceptance"
+
+
+def test_verified_baseline_failure_does_not_block():
+    ca._require_auto_tests({"status": "passed", "tree": "abc", "tests": [
+        {"file": "old.py", "status": "deferred", "baseline": "failed",
+         "failures": [{"kind": "related"}]},
+    ]})
+
+
+def test_merge_retry_keeps_verified_candidate(batch, monkeypatch):
+    monkeypatch.setattr(ca.triage, "verify", passed)
+    batch.pulls[0]["mergeable_state"] = "blocked"
+    batch.jobs.pop()()
+    assert "blocked" in batch.detail()["session"]["last_error"]
+    batch.pulls[0]["mergeable_state"] = "clean"
+    monkeypatch.setattr(ca.triage, "verify", lambda *a, **kw: pytest.fail("不应重复验证相同提交"))
+    assert batch.action("retry") == "processing"
+    batch.jobs.pop()()
+    assert batch.merged == [7], batch.detail()
+
+
 def test_auto_advance_then_skip_missing_tests(batch, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(ca.triage, "verify", passed)
@@ -98,7 +141,7 @@ def test_pause_resume_retry_and_terminate(batch, monkeypatch):
     assert not batch.jobs and not batch.merged
 
 
-def test_auto_failure_stops_without_repair(batch, monkeypatch):
+def test_auto_failure_stops_after_two_repairs(batch, monkeypatch):
     calls = []
 
     def fail(session, report, **kw):
@@ -114,7 +157,8 @@ def test_auto_failure_stops_without_repair(batch, monkeypatch):
     monkeypatch.setattr(ca, "run_cli_harness", repair)
     monkeypatch.setattr(ca, "_build_env_overrides", lambda *a: {})
     batch.jobs.pop()()
-    assert not calls, batch.detail()
+    assert len(calls) == 2, batch.detail()
+    assert all("test_x" in prompt and "禁止暂存" in prompt for prompt in calls)
     assert batch.detail()["session"]["last_error"] == "新增失败"
     assert not batch.merged and not batch.jobs
 

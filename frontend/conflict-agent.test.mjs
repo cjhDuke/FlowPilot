@@ -4,6 +4,8 @@ import {readFileSync} from 'node:fs'
 
 import {
   createConflictAgent,
+  conflictCandidateUrl,
+  conflictStageLabel,
   conflictStatusLabel,
   conflictPrDetailTarget,
   conflictPrMergeReady,
@@ -55,6 +57,7 @@ function batchPage(request, initialSessionId, projectRepo = 'D:/项目 A') {
     },
     input: value => tree.find(n => n.tag === 'input' && (n.props.value === value || n.props.type === value)).props,
     button: text => tree.find(n => n.tag === 'button' && n.children.includes(text))?.props,
+    nodes: () => tree,
     text: () => tree.flatMap(n => n.children).filter(s => typeof s === 'string').join(' '),
     close: () => slots.forEach(slot => slot?.cleanup?.()),
   }
@@ -160,6 +163,39 @@ test('单条完成后继续跟踪批次，自动切换到暂停的 PR', async t 
   await page.draw()
   assert.match(page.text(), /PR #2/)
   assert.ok(page.button('恢复') && page.button('跳过'))
+})
+
+test('验收启动当前候选并带上说明退回修复', async t => {
+  const calls = []
+  const page = batchPage((path, options) => {
+    if (options) {
+      calls.push([path, JSON.parse(options.body)])
+      return {message: '候选已启动', status: 'queued', events: []}
+    }
+    return {session: {id: 'one', status: 'awaiting_acceptance', pr_number: 9, last_output: '保留双方功能',
+      batch: {id: 'b', merge_mode: 'manual', status: 'waiting_acceptance', current_session_id: 'one'}},
+      triage: {conflicts: ['core.py'], tests: [{file: 'test_core.py', status: 'passed'}]}}
+  }, 'one')
+  t.after(page.close)
+  await page.draw()
+  assert.match(page.text(), /保留双方功能/)
+  assert.match(page.text(), /test_core.py/)
+  assert.ok(page.button('跳过此 PR'))
+  await page.button('启动候选版本').onClick()
+  await page.draw()
+  assert.match(calls[0][0], /one\/launch$/)
+  const feedback = page.nodes().find(n => n.props?.['aria-label'] === '退回修复说明')
+  feedback.props.onChange({target: {value: '恢复搜索'}})
+  await page.draw()
+  await page.button('退回修复并重跑').onClick()
+  assert.match(calls[1][0], /one\/run$/)
+  assert.equal(calls[1][1].instruction, '恢复搜索')
+})
+
+test('候选入口限本机，失败状态优先于旧测试进度', () => {
+  assert.equal(conflictCandidateUrl('http://127.0.0.1:8131'), 'http://127.0.0.1:8131/')
+  assert.equal(conflictCandidateUrl('https://example.org'), '')
+  assert.equal(conflictStageLabel({status: 'failed', triage: {status: 'testing'}}), '失败待处理')
 })
 
 test('旧轮询迟到时保留用户手动选择的会话', async t => {

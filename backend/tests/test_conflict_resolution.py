@@ -1544,7 +1544,9 @@ def test_remote_pr_batch_creates_dedicated_worktree_and_lists_session(tmp_path_f
     assert session["pr_number"] == 7 and session["pr_head_ref"] == "feature/remote-7"
     assert session["pr_head_repo"] == "me/repo" and session["base_remote"] == "upstream"
     assert session["pub_ok"] == 1 and session["batch_order"] == 1
-    assert session["status"] == "queued" and session["worktree_exists"] is True
+    assert session["status"] == "queued" and not session["worktree_exists"]
+    with client.app.state.connect() as conn:
+        session = conflict_agent._ensure_remote_worktree(conn, session)
     assert Path(session["worktree_path"]).is_dir()
     assert session["worktree_path"] != str(_worktree)
     assert session["branch"].startswith("conflict/pr-7")
@@ -1562,14 +1564,14 @@ def test_remote_pr_batch_creates_dedicated_worktree_and_lists_session(tmp_path_f
 
 def test_remote_worktree_recreation_falls_back_to_saved_pull_fields(tmp_path, monkeypatch):
     client = _client(tmp_path)
+    client.app.state.workbench_scheduler.enqueue = lambda **kwargs: None
     root, _worktree, _pulls, sha = _remote_batch_fixture(client, tmp_path, monkeypatch)
     created = client.post("/api/workbench/conflict-agents/batches", json={
         "repo": str(root), "pr_numbers": [7],
     })
     assert created.status_code == 202, created.text
     session = created.json()["sessions"][0]
-    import shutil
-    shutil.rmtree(session["worktree_path"])
+    assert not session["worktree_path"]
     monkeypatch.setattr(conflict_agent.github_pr, "get_pull", lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("offline")))
     with client.app.state.connect() as conn:
         result = conflict_agent._ensure_remote_worktree(
@@ -1622,8 +1624,7 @@ def test_delete_remote_pr_cascades_and_allows_recreation_with_missing_worktree(t
         conn.commit()
     with conflict_agent._ACTIVE_LOCK:
         conflict_agent._ACTIVE_RUNS.pop(session["id"], None)
-    import shutil
-    shutil.rmtree(session["worktree_path"])
+    assert not session["worktree_path"]
     with client.app.state.connect() as conn:
         assert conn.execute("SELECT COUNT(*) FROM wb_conflict_message WHERE session_id=?", (session["id"],)).fetchone()[0]
     deleted = client.delete(f"/api/workbench/conflict-agents/sessions/{session['id']}")
@@ -1702,7 +1703,7 @@ def test_remote_batch_stops_for_acceptance_then_advances_after_merge(tmp_path_fa
     assert created.status_code == 202, created.text
     sessions = created.json()["sessions"]
     first, second = sessions
-    assert first["worktree_path"] and second["worktree_path"] == ""
+    assert first["worktree_path"] == second["worktree_path"] == ""
     assert first["kanban_requirement_id"] == requirement["id"]
     assert second["kanban_requirement_id"] == ""
 
@@ -1716,6 +1717,11 @@ def test_remote_batch_stops_for_acceptance_then_advances_after_merge(tmp_path_fa
     assert state["status"] == "awaiting_acceptance"
     assert state["batch"]["status"] == "waiting_acceptance"
     assert state["pr_head_sha"] == _sha and state["last_output"] == "无需解决冲突"
+    monkeypatch.setattr(conflict_agent.conflict_preview, "launch",
+                        lambda s: {"message": "已启动", "url": "http://127.0.0.1:8181/"})
+    prefix = "/api/workbench/conflict-agents/sessions/"
+    assert client.post(prefix + first["id"] + "/launch").json()["message"] == "已启动"
+    assert client.post(prefix + second["id"] + "/launch").status_code == 409
     assert merges == []
     assert not state["repo_lock_held"] and not conflict_repo_lock.current(github_pr._workspace(root))
     assert client.get(
@@ -1739,7 +1745,7 @@ def test_remote_batch_stops_for_acceptance_then_advances_after_merge(tmp_path_fa
         ).fetchone()[0] == "done"
     assert accepted.json()["session"]["status"] == "completed"
     assert accepted.json()["next_session"]["id"] == second["id"]
-    assert accepted.json()["next_session"]["worktree_path"]
+    assert not accepted.json()["next_session"]["worktree_path"]
     next_state = client.get(
         f"/api/workbench/conflict-agents/sessions/{second['id']}",
     ).json()["session"]

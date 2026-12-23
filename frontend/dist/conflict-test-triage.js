@@ -1,18 +1,23 @@
+const labels = {
+  passed: '通过', blocked: '无法验证', failed: '阻断提交', deferred: '既有失败，不阻断',
+  pending: '待执行', queued: '排队中', running: '运行中',
+  resolving: '正在处理冲突', testing: '正在验证',
+  new: '新增失败', related: '既有相关失败', unrelated: '既有无关失败',
+  missing: '无此测试文件', skipped: '未运行', repairing: '正在修复', unknown: '归属未知',
+}
+
+export function conflictTestStatusLabel(test) {
+  return test?.timed_out ? '超时，需人工确认' : labels[test?.status] || '执行中'
+}
+
 export function createConflictTestTriage(React, Button) {
   const h = React.createElement
-  const labels = {
-    passed: '通过', blocked: '无法验证', failed: '阻断提交', deferred: '既有失败，不阻断',
-    pending: '待执行', queued: '排队中', running: '运行中',
-    resolving: '正在处理冲突', testing: '正在验证',
-    new: '新增失败', related: '既有相关失败', unrelated: '既有无关失败',
-    missing: '无此测试文件', skipped: '未运行', repairing: '正在修复', unknown: '归属未知',
-  }
   const finished = status => !['pending', 'queued', 'running'].includes(status)
   const seconds = value => {
     const number = Number(value)
     return Number.isFinite(number) ? `${Number.isInteger(number) ? number : number.toFixed(1)} 秒` : ''
   }
-  const statusLabel = test => test.timed_out ? '超时，需人工确认' : labels[test.status] || '执行中'
+  const statusLabel = conflictTestStatusLabel
   const attemptStatus = attempt => attempt.timed_out ? '超时' : labels[attempt.status] || attempt.status || '执行中'
 
   return function ConflictTestTriage({report, disabled, onFollowup}) {
