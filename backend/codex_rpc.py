@@ -18,11 +18,11 @@ from agents import AnalysisReport
 
 DISABLED = """shell_tool unified_exec apps plugins hooks multi_agent multi_agent_v2
 memories in_app_browser code_mode_host sleep_tool shell_snapshot incremental_tools
-incremental_tools_legacy incremental_tools_legacy_gcp""".split()
+incremental_tools_legacy""".split()
 
 MAIN_AGENT_DISABLED = """multi_agent multi_agent_v2 in_app_browser apps plugins hooks
 memories sleep_tool incremental_tools incremental_tools_legacy
-incremental_tools_legacy_gcp""".split()
+""".split()
 
 
 class ProtocolError(RuntimeError):
