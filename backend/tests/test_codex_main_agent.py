@@ -10,6 +10,12 @@ import codex_adapter
 import codex_main_agent
 
 
+def test_main_agent_process_args_omit_removed_codex_feature():
+    args = codex_main_agent._process_args("codex")
+
+    assert "incremental_tools_legacy_gcp" not in args
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows desktop installation")
 def test_desktop_codex_without_path(tmp_path, monkeypatch):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
