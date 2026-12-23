@@ -2,7 +2,7 @@
 from contextlib import nullcontext
 import hashlib
 import json
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import re
 import shutil
 
@@ -11,7 +11,8 @@ from fastapi import HTTPException
 import check_runner
 import git_tree
 import kanban
-import repositories
+import conflict_checks
+from conflict_selection import plan, _test_kind, _git, _paths
 
 
 SCHEMA = """
@@ -23,14 +24,6 @@ CREATE TABLE IF NOT EXISTS wb_conflict_followup (
  PRIMARY KEY(repo, fingerprint)
 );
 """
-
-
-def _git(path, *args):
-    return git_tree._run(path, list(args), timeout=120).stdout.decode("utf-8")
-
-
-def _paths(path, *args):
-    return set(_git(path, *args).split("\0")) - {""}
 
 
 def prepare(session):
@@ -50,63 +43,6 @@ def prepare(session):
     if result.returncode and not conflicts:
         raise RuntimeError(git_tree._failure_text(result))
     return {"base": base, "head": head, "conflicts": conflicts, "status": "resolving", "tests": []}
-
-
-def _test_kind(name):
-    path = PurePosixPath(name)
-    if path.suffix == ".py" and (path.stem.startswith("test_") or path.stem.endswith("_test")):
-        return "pytest"
-    if re.search(r"\.(?:test|spec)\.[cm]?js$", path.name):
-        return "node"
-    return ""
-
-
-def _stem(path):
-    name = PurePosixPath(path).stem.lower().removeprefix("test_").removesuffix("_test")
-    return re.sub(r"[-_.]", "_", name.removesuffix(".test").removesuffix(".spec"))
-
-
-def _matches(source, test):
-    stem = _stem(source)
-    test_stem = _stem(test)
-    return source == test or bool(stem and f"_{stem}_" in f"_{test_stem}_")
-
-
-def _code(path):
-    return PurePosixPath(path).suffix.lower() in {
-        ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx",
-    }
-
-
-def _selected_tests(path, tree, tests, sources):
-    selected = {test for test in tests if any(_matches(source, test) for source in sources)}
-    patterns = set()
-    for source in sources:
-        file = PurePosixPath(source)
-        if file.suffix == ".py" and file.stem != "__init__":
-            patterns.update((f"import {file.stem}", f"from {file.stem} import"))
-        elif _code(source):
-            patterns.add(f"/{file.name}")
-    if patterns:
-        matches = repositories._git(
-            str(path), "grep", "-l", "-z", "-I", "-F", "-f", "-", tree,
-            "--", "*.py", "*.js", "*.mjs", "*.cjs",
-            input_bytes="\n".join(sorted(patterns)).encode("utf-8"), allowed=(0, 1),
-        )
-        selected.update(
-            name.decode("utf-8").partition(":")[2] for name in matches.split(b"\0") if name
-        )
-    return selected.intersection(tests)
-
-
-def _area(name):
-    if name.startswith("frontend/"):
-        return "node"
-    if name.startswith("backend/") or name.endswith(".py"):
-        return "pytest"
-    if _code(name) or name.endswith((".css", ".html")) or name in ("package.json", "package-lock.json"):
-        return "node"
-    return ""
 
 
 def _npm_test():
@@ -150,7 +86,7 @@ def _failure_keys(kind, result):
     return cases if count and len(cases) == int(count[1]) else {}
 
 
-def verify(session, report, *, select_optional, event, on_process, cancelled):
+def verify(session, report, *, select_optional, event, on_process, cancelled, automatic=False):
     path = Path(session["worktree_path"])
     base, head = report["base"], report["head"]
     if _git(path, "rev-parse", "HEAD").strip() != head:
@@ -171,70 +107,58 @@ def verify(session, report, *, select_optional, event, on_process, cancelled):
     tree = _git(path, "write-tree").strip()
     report.pop("summary", None)
     report.update(tree=tree, status="testing")
-    changed = _paths(path, "diff", "--name-only", "--no-renames", "-z", base, tree)
-    original = _paths(path, "ls-tree", "-r", "--name-only", "-z", base)
-    candidate = _paths(path, "ls-tree", "-r", "--name-only", "-z", tree)
-    previous = _paths(path, "ls-tree", "-r", "--name-only", "-z", head)
-    tests = sorted(name for name in original | candidate | previous if _test_kind(name))
-    conflicts = report["conflicts"]
-    required = set()
-    unmatched = set()
-    for source in conflicts:
-        area = _area(source)
-        associated = _selected_tests(path, tree, tests, [source])
-        if area:
-            associated = {name for name in associated if _test_kind(name) == area}
-        required.update(associated)
-        if area and not associated:
-            unmatched.add(area)
-    optional = _selected_tests(path, tree, tests, changed - set(conflicts)) if select_optional else set()
-    selected = required | optional
-    if select_optional:
-        unmatched.update({_area(name) for name in changed} - {_test_kind(name) for name in selected})
-    suites = {}
-    if "node" in unmatched and "package.json" in candidate:
-        package = json.loads(_git(path, "show", f"{tree}:package.json"))
-        if package.get("scripts", {}).get("test"):
-            suites["npm test"] = "node"
-    if "pytest" in unmatched:
-        suites["pytest"] = "pytest"
-    # A suite replaces individual invocations, but never hides a removed test.
-    selected = {name for name in selected if name not in candidate or _test_kind(name) not in suites.values()}
-    selected.update(suites)
-    required = (required & selected) | suites.keys()
-    report["tests"] = []
-    report["planned"] = len(selected)
-    event("测试计划", f"必跑 {len(required)} 项，按改动选测 {len(selected - required)} 项。")
+    changed, original, candidate, required, selected, suites, reasons = plan(
+        path, tree, base, head, report["conflicts"], select_optional)
+    report.update(tests=[], planned=len(selected))
+    try:
+        config = conflict_checks.CONFIG
+        limits = conflict_checks.budgets(_git(path, "show", f"{base}:{config}") if config in original else "{}")
+    except ValueError as exc:
+        report.update(status="blocked", summary=f"项目测试配置无效：{exc}")
+        raise RuntimeError(report["summary"]) from exc
 
+    jobs = []
     for name in sorted(selected, key=lambda item: (item not in required, item)):
-        if cancelled():
-            raise RuntimeError("用户已取消执行。")
         kind = suites.get(name) or _test_kind(name)
         if kind == "pytest":
-            args = ["python", "-m", "pytest", "-q", "-r", "fE"]
+            args = ["python", "-m", "pytest", "-v", "-r", "fE", "--color=no"]
             if name not in suites:
                 args.append("./" + name)
         else:
             args = _npm_test() if name in suites else ["node", "--test", "--test-reporter=tap", "./" + name]
-        entry = {"file": name, "required": name in required, "failures": []}
+        timeout = limits["suite" if name in suites else "backend" if kind == "pytest" else "frontend"]
+        entry = {"file": name, "required": name in required, "failures": [], "status": "pending",
+                 "selection_reason": reasons[name], "timeout": timeout}
         report["tests"].append(entry)
-        event("运行测试", f"{len(report['tests'])}/{len(selected)} · {name}")
         if name not in suites and name not in candidate:
             entry.update(status="blocked", reason="测试文件在合并结果中已移除。")
             continue
-        item = {"argv": args, "kind": "test", "timeout": 900 if name in suites else 90}
-        description = check_runner.describe(item)
-        result = check_runner.run(str(path), tree, item, description, on_process=on_process)
-        entry.update(status=result["status"], reason=result["reason"])
-        if result.get("no_tests"):
-            entry["status"] = "skipped"
-        if result["status"] != "failed":
+        jobs.append((entry, {"argv": args, "kind": "test", "timeout": timeout}))
+    event("测试计划", f"必跑 {len(required)} 项，按改动选测 {len(selected - required)} 项。")
+    results = conflict_checks.execute(str(path), tree, jobs, event=event, on_process=on_process,
+                                      cancelled=cancelled, automatic=automatic)
+    for entry, item in jobs:
+        if automatic or entry["status"] != "failed":
             continue
+        name = entry["file"]
+        kind = suites.get(name) or _test_kind(name)
+        result = results[name]
         event("对照目标分支", f"{name} · {base[:12]}")
         if cancelled():
             raise RuntimeError("用户已取消执行。")
-        baseline = (check_runner.run(str(path), base, item, description, on_process=on_process)
-                    if name in original or name in suites else None)
+        baseline = None
+        if name in original or name in suites:
+            comparison = {"file": name, "timeout": item["timeout"], "status": "pending"}
+            entry["comparison"] = comparison
+            baseline = conflict_checks.execute(
+                str(path), base, [(comparison, item)], event=event, on_process=on_process,
+                cancelled=cancelled, automatic=False,
+            )[name]
+            if comparison["status"] == "blocked":
+                baseline = comparison
+            if comparison.get("timed_out"):
+                entry.update(status="blocked", timed_out=True, reason="基线测试重试仍超时，需人工确认。")
+                continue
         entry["baseline"] = baseline["status"] if baseline else "missing"
         current = _failure_keys(kind, result)
         old = _failure_keys(kind, baseline) if baseline and baseline["status"] == "failed" else {}
@@ -259,6 +183,8 @@ def verify(session, report, *, select_optional, event, on_process, cancelled):
         f"{sum(f['kind'] == 'related' for f in failures)} 项既有相关失败，"
         f"{sum(f['kind'] == 'unrelated' for f in failures)} 项既有无关失败。"
     )
+    if any(t.get("timed_out") for t in report["tests"]):
+        report.update(status="manual", summary="测试重试仍超时，需人工确认。" + report["summary"])
     if all(t["status"] == "skipped" for t in report["tests"]):
         report.update(status="manual", summary="无关联自动化测试，需人工确认")
     event("测试归属判定完成", report["summary"])
