@@ -12,17 +12,17 @@ export function createUsageGuide(React, glass) {
   ]
 
   const shortcuts = [
-    { page: 5, icon: '▤', title: '需求看板', description: '领取需求，把任务推进到开发与待合并。' },
-    { page: 7, icon: '⌘', title: 'Agent 规则', description: '配置可用执行器及其读写权限。' },
-    { page: 8, icon: '⑂', title: 'Git 树', description: '查看分支、工作树、改动和差异。' },
-    { page: 6, icon: '◎', title: '主 Agent', description: '让主 Agent 规划、分派并整合子任务。' }
+    { page: 5, icon: '▤', title: '需求看板', description: '领取需求并推进开发。' },
+    { page: 7, icon: '⌘', title: 'Agent 规则', description: '配置执行器与权限。' },
+    { page: 8, icon: '⑂', title: 'Git 树', description: '查看分支与差异。' },
+    { page: 6, icon: '◎', title: '主 Agent', description: '规划并分派子任务。' }
   ]
 
   const route = [
-    ['01', '准备', '绑定仓库与执行器'],
+    ['01', '准备', '绑定仓库与模型'],
     ['02', '发起', '说明目标与边界'],
-    ['03', '协作', '分派、执行与追踪'],
-    ['04', '交付', '验证、提交与 PR']
+    ['03', '协作', '分派与推进'],
+    ['04', '交付', '验证与提交']
   ]
 
   function StepHeading({ number, title, children }) {
@@ -95,29 +95,29 @@ export function createUsageGuide(React, glass) {
 
     const start = h('section', { id: 'usage-start', className: 'fp-guide-section' },
       h(StepHeading, { number: '02', title: '清楚地说出任务' },
-        '好的任务说明应包含目标、范围、约束和验收标准，而不是只写“帮我改一下”。'),
+        '明确目标、范围、约束与验收标准。'),
       h('div', { className: 'fp-guide-two-col' },
         h('div', { className: 'fp-guide-panel' },
-          h('h3', null, '在保留的协作入口发起'),
+          h('h3', null, '在协作入口发起'),
           h('ul', null,
-            h('li', null, h('b', null, '需求分析：'), '先确定项目目标和范围，再把确认后的需求同步到需求看板。'),
-            h('li', null, h('b', null, '需求看板：'), '管理待办与任务拆解，按需求在独立工作树中推进开发。'),
-            h('li', null, h('b', null, '主 Agent：'), '说明目标、范围、写权限和验收条件，组织调研、实现与审查。'))),
+            h('li', null, h('b', null, '需求分析：'), '确定目标并同步看板。'),
+            h('li', null, h('b', null, '需求看板：'), '管理待办与独立工作树。'),
+            h('li', null, h('b', null, '主 Agent：'), '说明目标与验收条件。'))),
         h('div', { className: 'fp-guide-prompt-example' },
           h('span', null, '推荐写法'),
-          h('p', null, '目标：修复登录页在窄屏下按钮溢出的问题。'),
-          h('p', null, '范围：只修改登录页样式与对应测试，不改接口。'),
-          h('p', null, '约束：保留现有视觉风格，不新增依赖。'),
-          h('p', null, '验收：375px 宽度无横向滚动，现有测试通过。'))),
+          h('p', null, '目标：修复登录页按钮溢出。'),
+          h('p', null, '范围：仅改登录页样式与测试。'),
+          h('p', null, '约束：保留视觉风格，不加依赖。'),
+          h('p', null, '验收：375px 宽度无滚动，测试通过。'))),
       h('div', { className: 'fp-guide-tip' },
-        h('b', null, '涉及写入或外发前'),
-        h('span', null, 'FlowPilot 会先展示计划或确认范围。核对仓库、文件、执行器和发送内容后再确认，不要把密钥、数据库或无关文件放进任务范围。')))
+        h('b', null, '涉及写入前'),
+        h('span', null, '核对范围与密钥，确保无无关文件入内。')))
 
     const flowItems = [
-      ['领取需求', '在“需求看板”打开待办卡片，核对目标、分支名和工作树根目录后领取。每条需求在独立工作树中开发，互不影响。'],
-      ['配置执行路线', '在“主 Agent”中确认执行器、模型和权限；需要拆分工作时，检查任务路由是否给每类子任务分配了合适的执行器。'],
-      ['发送明确的协作指令', '说明目标、允许修改的路径、必须遵守的约束和验证方式。需要调研、实现、审查时，可以让主 Agent 并行处理互不依赖的部分。'],
-      ['跟踪并处理结果', '查看子任务状态、运行日志和最终回复。失败时先看具体错误与影响范围，再补充指令重试，不要直接扩大修改范围。']
+      ['领取需求', '在“需求看板”领取待办卡片，在独立工作树中开发。'],
+      ['配置路线', '在“主 Agent”核对执行器与权限。'],
+      ['发送指令', '说明目标、路径与验收条件。'],
+      ['跟踪结果', '查看日志，按需重试。']
     ]
 
     const collaborate = h('section', { id: 'usage-collaborate', className: 'fp-guide-section' },
@@ -131,10 +131,10 @@ export function createUsageGuide(React, glass) {
         h(Shortcut, { key: item.page, ...item, onNavigate }))))
 
     const deliveryCards = [
-      ['检查', '在 Git 树查看分支与差异', '打开“Git 树”，核对需求对应分支、工作树路径和每个文件的改动。确认没有把密钥、本地数据或无关文件带入变更。'],
-      ['验证', '运行检查并人工复核', '执行项目测试和需求验收步骤。失败时查看失败日志，退回修改并重新验证；不要仅凭 Agent 的文字总结判断通过。'],
-      ['提交', '在主 Agent 会话生成 Commit', '确认差异和测试结果后，再让主 Agent 基于当前真实差异生成提交信息。提交前核对暂存范围，避免夹带其他工作。'],
-      ['交付', '创建或更新 PR', '在主 Agent 中创建 PR，写清功能变化、兼容性和测试结果。远端分支有冲突时，进入“冲突合并 Agent”同步并处理。']
+      ['检查', '查看 Git 树与差异', '核对改动范围与分支。'],
+      ['验证', '运行测试复核', '确保测试通过与验收达成。'],
+      ['提交', '生成 Commit', '基于真实差异生成提交。'],
+      ['交付', '创建 PR', '提交 PR 或处理合并冲突。']
     ]
 
     const endShortcuts = [

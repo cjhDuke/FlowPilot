@@ -20,7 +20,7 @@
 .fp-options [role=option] span{overflow-wrap:anywhere}
 .fp-options [role=option] .fp-option-label{min-width:0;flex:1}
 .fp-options [role=option] svg{flex:none}
-.fp-options [aria-selected=true]{color:#164da9;font-weight:600}
+.fp-options [aria-selected=true]{color:#164da9;font-weight: 500}
 .fp-options [data-highlight=true]{background:#dbeaff}
 /* Keep the model list visibly scrollable even on overlay-scrollbar systems. */
 @supports selector(::-webkit-scrollbar){
@@ -79,3 +79,5 @@
 }
 @media(max-width:650px){.app .assign .fp-choice{flex-basis:100%}}
 @media(prefers-reduced-motion:reduce){.fp-shell .fp-options{animation:none}}
+
+.fp-choice { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

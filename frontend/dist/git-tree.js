@@ -3826,7 +3826,7 @@ export function createGitTree(React, glass, request, Choice) {
           h(Choice, {items: remoteItems, value: fetchForm.remote, disabled: actionBusy,
             onValueChange: value => setFetchForm({...fetchForm, remote: value}),
             'aria-label': 'Fetch 远端'}))
-          : h('p', {className: 'git-op-warning'}, '当前仓库没有配置远端，请先添加远端地址。'),
+          : h('p', {className: 'git-op-warning'}, '未配置远端仓库。'),
         h('label', {className: 'git-force'},
           h('input', {type: 'checkbox', checked: fetchForm.prune,
             disabled: actionBusy,
@@ -3857,7 +3857,7 @@ export function createGitTree(React, glass, request, Choice) {
           h(Choice, {items: remoteItems, value: pushForm.remote, disabled: actionBusy,
             onValueChange: value => setPushForm({...pushForm, remote: value}),
             'aria-label': '推送远端'}))
-          : h('p', {className: 'git-op-warning'}, '当前仓库没有配置远端，请先添加远端地址。'),
+          : h('p', {className: 'git-op-warning'}, '未配置远端仓库。'),
         h('label', {className: 'git-force'},
           h('input', {type: 'checkbox', checked: pushForm.force,
             disabled: actionBusy,
@@ -3911,7 +3911,7 @@ export function createGitTree(React, glass, request, Choice) {
             setSyncResult(null)
             setSyncError('')
           }, 'aria-label': '分支同步远端'}))
-        : h('p', {className: 'git-op-warning'}, '当前仓库没有配置远端，请先添加远端地址。'),
+        : h('p', {className: 'git-op-warning'}, '未配置远端仓库。'),
       syncRemoteNotice && h('p', {className: 'git-op-warning'}, syncRemoteNotice),
       h('label', null, '同步方式',
         h(Choice, {items: SYNC_DIRECTION_ITEMS, value: syncForm.direction,
@@ -4104,7 +4104,7 @@ export function createGitTree(React, glass, request, Choice) {
               h(Choice, {items: remoteItems, value: worktreeForm.remote, disabled: actionBusy,
                 onValueChange: value => setWorktreeForm({...worktreeForm, remote: value}),
                 'aria-label': '同步远端'}))
-            : h('p', {className: 'git-op-warning'}, '当前仓库没有配置远端，无法同步上游。')),
+            : h('p', {className: 'git-op-warning'}, '未配置远端，无法同步。')),
           worktreeAction.kind === 'sync-target' && h(React.Fragment, null,
             h('label', null, '目标分支',
               h(Choice, {items: branchItems, value: worktreeForm.source, disabled: actionBusy,
@@ -4201,7 +4201,7 @@ export function createGitTree(React, glass, request, Choice) {
               onValueChange: value => setWorktreeForm({...worktreeForm, branch: value}),
               'aria-label': '已有本地分支', placeholder: '选择未被工作树占用的分支'})),
           worktreeForm.mode === 'existing' && !availableBranchItems.length
-            && h('p', {className: 'git-op-warning'}, '所有本地分支都已被工作树占用。'),
+            && h('p', {className: 'git-op-warning'}, '本地分支均已被工作树占用。'),
           h('label', null, '工作树路径（可留空）',
             h(Input, {value: worktreeForm.path,
               onValueChange: value => setWorktreeForm({...worktreeForm, path: value}),
@@ -4577,9 +4577,9 @@ export function createGitTree(React, glass, request, Choice) {
           'upstream/main 提示 · ', h('span', null,
             upstreamUpdateSummary(upstreamHint))),
           topo && h('span', {className: 'git-dirty' + (topo.dirty ? ' on' : '')},
-            topo.dirty ? `${topo.dirty} 个未提交文件` : '工作区干净'),
+            topo.dirty ? `${topo.dirty} 改动` : '干净'),
           topo?.worktrees?.length > 0 && h('span', {className: 'git-upstream'},
-            `${topo.worktrees.length} 个工作树`)),
+            `${topo.worktrees.length} 工作树`)),
         h('div', {className: 'git-view-tools'},
           h(SegmentedControl, {className: 'git-view-switch', items: [
             {value: 'topology', label: '开发拓扑'},

@@ -18,7 +18,7 @@ function attachment(file){
   })
 }
 
-export function createPanorama(React,request){
+export function createPanorama(React,request,Choice){
   const {createElement:h,useState,useEffect,useRef}=React
   const Canvas=createPanoramaCanvas(React)
   const option=([value,label])=>h('option',{key:value,value},label)
@@ -28,14 +28,20 @@ export function createPanorama(React,request){
     const [draft,set]=useState(node)
     const update=(key,value)=>set({...draft,[key]:value})
     const control=key=>({value:draft[key]||'',onChange:e=>update(key,e.target.value)})
-    const select=(key,label,values)=>h('label',null,label,h('select',control(key),Object.entries(values).map(option)))
+    const select=(key,label,values)=>{
+      if(Choice){
+        const items = Object.entries(values).map(([value,label])=>({value,label}))
+        return h('label',null,label,h(Choice,{items,value:draft[key]||'',onValueChange:v=>update(key,v),'aria-label':label}))
+      }
+      return h('label',null,label,h('select',{value:draft[key]||'',onChange:e=>update(key,e.target.value)},Object.entries(values).map(option)))
+    }
     const parents=nodes.filter(n=>n.kind!=='requirement'&&n.id!==draft.id)
     const deps=nodes.filter(n=>n.kind==='requirement'&&n.id!==draft.id)
     return h('div',{className:'pna-form'},
       h('strong',null,kinds[node.kind]),
-      h('label',null,'名称',h('input',{...control('title'),autoFocus:true,maxLength:200})),
+      h('label',null,'名称',h('input',{value:draft.title||'',onChange:e=>update('title',e.target.value),autoFocus:true,maxLength:200})),
       node.kind!=='goal'&&select('parentId','所属目标或模块',Object.fromEntries(parents.map(n=>[n.id,n.title]))),
-      ...Object.entries(fields).map(([key,label])=>h('label',{key},label,h('textarea',{...control(key),rows:3,maxLength:1500}))),
+      ...Object.entries(fields).map(([key,label])=>h('label',{key},label,h('textarea',{value:draft[key]||'',onChange:e=>update(key,e.target.value),rows:3,maxLength:1500}))),
       node.kind==='requirement'&&h(React.Fragment,null,
         h('div',{className:'pna-row'},select('priority','优先级',priorities),
           select('status','状态',Object.fromEntries(Object.entries(statuses).filter(([k])=>k!=='confirmed'||node.status===k)))),
@@ -73,7 +79,7 @@ export function createPanorama(React,request){
         const result=await request('/panorama','POST',{repo:plan.repo,revision:plan.revision,action,...extra},action==='chat'?profile.key:undefined)
         setPlan(result);choose([]);edit(null)
         if(action==='chat'){write('');attach(null)}
-        if(action==='sync')tell('看板已同步，更新 '+result.changed.length+' 张卡片')
+        if(action==='sync')tell('看板已同步，更新 '+result.changed.length+' 项卡片')
         if(action==='confirm')tell('已确认 '+extra.ids.length+' 项需求')
         if(action==='undo')tell('已撤销上一步')
         return true

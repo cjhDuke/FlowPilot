@@ -1,6 +1,6 @@
 /* Existing ReactFlow and desktop defaults stay below Glisse's injected sheet. */
 @import url("./assets/index-Dyx_olRY.css") layer(workbench);
-:root {
+:root { --ds-primary: #4176e6; --ds-primary-tint: #c0d0ee; --ds-navy: #152443; --ds-canvas: #f9f8f8; --ds-surface: #ffffff; --ds-glass: #ebf2f9; --ds-pill-fill: #e9eef7; --ds-ink: #1e232c; --ds-ink-strong: #121c31; --ds-ink-muted: #575757; --ds-ink-soft: #81858c; --ds-hairline: #eae9e9; --ds-pill-border: #c3ccd9; --ds-chip-border: #bac5d6; --ds-radius-sm: 10px; --ds-radius-md: 12px; --ds-radius-lg: 16px; --ds-radius-chip: 18px; --ds-radius-xl: 24px; --ds-radius-pill: 9999px; 
   --navy:#152443;--paper:#f9f8f8;--action:#17181c;--send:#4176e6;
   --accent:var(--action);--purple:var(--action);--wash:#e9eef7;
   --line:#e0e7f080;--soft:#f1f4fa;--muted:#546177;--text:#1e232c;
@@ -17,7 +17,7 @@
 }
 .fp-sky{position:fixed;inset:0;width:100%;height:100%;z-index:-1;pointer-events:none}
 .fp-shell .fp-inset{min-width:0}
-.product{display:flex;align-items:center;gap:6px;font-size:16px;font-weight:600;letter-spacing:-.6px;white-space:nowrap}
+.product{display:flex;align-items:center;gap:6px;font-size:16px;font-weight: 500;letter-spacing:-.6px;white-space:nowrap}
 .main-nav [data-lg-sidebar-row]>span,.main-nav .fp-key{font-size:15px;line-height:1.35;white-space:nowrap}
 .main-nav{--lg-sidebar-glass:#ecf4ff78}
 .fp-work[aria-hidden=true]{position:absolute;inset:0;visibility:hidden;opacity:0;overflow:hidden;pointer-events:none}
@@ -69,7 +69,7 @@
 .fp-try:hover{background:#ffffff58}
 .fp-try:focus-visible,.trial-download:focus-visible{outline:2px solid #245cba;outline-offset:3px}
 .fp-try strong,.fp-try small{display:block;line-height:1.55}
-.fp-try strong{font-size:16px;font-weight:600}
+.fp-try strong{font-size:16px;font-weight: 500}
 .fp-try small{font-size:13px;color:#405370}
 .fp-play{display:grid;place-items:center;width:42px;height:42px;border-radius:50%;background:#245bc5;color:white;box-shadow:0 3px 8px #21467b24}
 .fp-play svg{width:22px;height:22px;fill:currentColor}
@@ -94,10 +94,10 @@
 .trial-dialog .trial-source{margin:0 0 16px;color:#24529e;font-size:13px}
 .trial-plan ol{padding:0;list-style:none;counter-reset:step}
 .trial-plan li{display:flex;align-items:baseline;gap:12px;margin:14px 0;font-size:15px}
-.trial-plan li::before{counter-increment:step;content:counter(step);flex:none;width:24px;text-align:center;background:#dbe9ff;color:#214d94;font-size:13px;line-height:24px;border-radius:50%;font-weight:600}
+.trial-plan li::before{counter-increment:step;content:counter(step);flex:none;width:24px;text-align:center;background:#dbe9ff;color:#214d94;font-size:13px;line-height:24px;border-radius:50%;font-weight: 500}
 .trial-plan .trial-note{border-top:1px solid #43649b29;padding-top:14px;margin:18px 0 0;font-size:13px}
 .trial-report details{border-top:1px solid #43649b29;margin-top:10px}
-.trial-report summary{display:flex;align-items:center;gap:8px;list-style:none;font-size:15px;font-weight:600;line-height:1.6;cursor:pointer;padding:12px 16px 2px 0}
+.trial-report summary{display:flex;align-items:center;gap:8px;list-style:none;font-size:15px;font-weight: 500;line-height:1.6;cursor:pointer;padding:12px 16px 2px 0}
 .trial-report details p{margin:8px 0}
 .trial-download{display:inline-flex;align-items:center;justify-content:center;padding:0 18px;min-height:40px;background:#245bc5;border-radius:24px;color:white;text-decoration:none;font-size:15px;font-weight:500}
 .trial-download:hover{background:#174a9b}
@@ -124,7 +124,7 @@
 @media(prefers-reduced-motion:reduce){.chat-text.streaming::after,.chat-wait::after{animation:none}}
 .chat-error,.chat-wait{color:#374d6b;margin:4px 0;font-size:15px}
 .chat-summary{margin:8px 0;padding:10px 14px;border:1px solid #ffffffbd;background:#f7faffad;border-radius:14px;font-size:14px;color:#344864}
-.chat-summary summary{cursor:pointer;font-weight:600;color:#374d6b}
+.chat-summary summary{cursor:pointer;font-weight: 500;color:#374d6b}
 .chat-summary p{white-space:pre-wrap;margin:8px 0 0}
 .chat-memory{margin:8px 0;padding:12px 14px;border:1px solid #ffffffbd;background:#f7faffad;border-radius:14px;font-size:14px;color:#344864}
 .chat-memory>strong{display:block;font-size:14px;color:#374d6b;margin-bottom:8px}
@@ -140,7 +140,7 @@
 .memory-list li{display:flex;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid #ffffff80}
 .memory-list li.memory-conflict{border-left:3px solid #e05555;padding-left:8px;background:#fdecec;border-radius:6px}
 .memory-list li.memory-conflict .memory-text{color:#b02a2a}
-.memory-conflict-badge{flex:none;font-size:12px;font-weight:600;color:#c0392b;background:#ffe3e3;padding:2px 8px;border-radius:999px}
+.memory-conflict-badge{flex:none;font-size:12px;font-weight: 500;color:#c0392b;background:#ffe3e3;padding:2px 8px;border-radius:999px}
 .memory-tag{flex:none;font-size:12px;padding:2px 8px;border-radius:999px;background:#e9eef7;color:#374d6b}
 .memory-text{flex:1;word-break:break-all}
 .memory-add{display:flex;gap:8px;margin-top:10px;align-items:center}
@@ -264,7 +264,7 @@
 .model-multi-title {
   min-width: 0;
   font-size: 14px;
-  font-weight: 600;
+  font-weight: 500;
   line-height: 1.45;
   color: #16294a;
 }
@@ -409,3 +409,7 @@
 .main-nav .fp-project,.main-nav .fp-account{max-width:100%;min-width:0;overflow:hidden}
 .main-nav :is(.fp-project,.fp-account) span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .main-nav .fp-account.connected svg{color:#168452}
+
+@media(max-width:740px){.mobile-nav{grid-template-columns:44px minmax(0,1fr) 40px 40px 40px;gap:4px;padding-inline:8px}}
+@media(max-width:355px){.mobile-nav{grid-template-columns:minmax(0,1fr) 36px 36px 36px}}
+.fp-dialog button { white-space: nowrap; }

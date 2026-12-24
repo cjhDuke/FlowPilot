@@ -199,9 +199,7 @@ export function createMainAgentRules(React, glass, Choice) {
           'aria-label':`允许 ${item.name} 担任主 Agent`, onClick:()=>onToggle(item)},
           h('i', null), h('span',null, item.enabled ? '已启用' : '已停用')),
         h('div', {className:'mar-row-actions'},
-          h(Button, {type:'button', onClick:()=>onEdit(item)}, '编辑规则'),
-          h('button', {type:'button', className:'mar-text-button', onClick:()=>onExpand(item),
-            'aria-expanded':expanded}, expanded ? '收起详情' : '展开详情'))),
+          h(Button, {type:'button', onClick:()=>onEdit(item)}, '编辑规则'))),
       expanded && h('div', {className:'mar-more'},
       h('p', {className:'mar-extra-title'}, cli
         ? [item.is_preset ? `基于 ${item.base_name || item.base_executor_id} 的预设` : item.custom ? '自定义 Harness' : '内置 Harness',item.version].filter(Boolean).join(' · ')
@@ -275,7 +273,7 @@ export function createMainAgentRules(React, glass, Choice) {
               h('label', null, '第三方 API Key', h('input', {type: 'password', maxLength: 500, value: draft.api_key || '', onChange: event => { changed('api_key')(event.target.value); if (event.target.value) changed('clear_api_key')(false) }, placeholder: item.has_api_key && !draft.clear_api_key ? `已加密保存（${item.api_key_hint || '***'}），留空保持不变` : '输入第三方 API Key（本地加密存储）'}),
                 item.has_api_key && !draft.clear_api_key && h('button', {type: 'button', className: 'mar-inline-clear', onClick: () => { changed('clear_api_key')(true); changed('api_key')('') }}, '清除已存密钥'),
                 draft.clear_api_key && h('small', {className: 'mar-field-hint'}, '保存后将清除已存储的 API Key'))),
-            draft.api_mode !== 'official' && h('small', {className: 'mar-field-hint'}, `${Object.values(item.api_env_map || {}).join(' / ')} 将在运行该 CLI 时注入环境变量；保持“官方登录 / 本机默认”则不注入。`)),
+            draft.api_mode !== 'official' && h('small', {className: 'mar-field-hint'}, `${Object.values(item.api_env_map || {}).join(' / ')} 运行时自动注入；留空沿用本机默认。`)),
           h('div', {className: 'mar-editor-grid'},
             h('label', null, '计费方式',
               h(Choice, {
@@ -483,7 +481,7 @@ export function createMainAgentRules(React, glass, Choice) {
             placeholder: '例如：方案与任务拆分',
           })),
         h('div', {className: 'mar-editor-actions'},
-          h('span', null, '用户指定优先，默认按首选和备选顺序。未指定候选时自动评分。'),
+          h('span', null, '默认按首选与备选顺序，未指定时自动评分。'),
           h('div', null,
             h(Button, {type: 'button', size: 'sm', onClick: onCancel}, '取消'),
             h(Button, {type: 'submit', size: 'sm', variant: 'filled'}, '保存任务路由')))))
@@ -539,8 +537,7 @@ export function createMainAgentRules(React, glass, Choice) {
           : h('span', {className:'mar-route-choice'}, '自动选择'),
         h('span', {className:'mar-route-backup'}, fallbackItems.length ? fallbackItems.map(item=>`${item.name} · ${routeExecutorModel(item)}`).join(' → ') : '—'),
         h('div', {className:'mar-row-actions'},
-          h(Button, {type:'button', onClick:()=>onEdit(route)}, '编辑路由'),
-          h('button', {type:'button',className:'mar-text-button','aria-expanded':open,onClick:()=>setOpen(!open)}, open ? '收起详情' : '展开详情'))),
+          h(Button, {type:'button', onClick:()=>onEdit(route)}, '编辑路由'))),
       open && h('div', {className:'mar-route-info'},
         h('p', null, route.description),
         preferred && h('p', null, [preferred.source, routeExecutorModel(preferred),
@@ -550,7 +547,7 @@ export function createMainAgentRules(React, glass, Choice) {
           h('summary', null,
             route.hard_conditions?.adaptive || (!preferred && !fallbackItems.length) ? '动态评分' : '固定顺序',
             ' · 查看能力分'),
-          h('p', null, '任务能力占 60%，同类任务最近 20 次的完成率占 40%，新模型从中性值起算。派发时先过滤权限、可用性和硬条件。'),
+          h('p', null, '能力占 60% · 近期完成率占 40%，按权限与硬条件过滤。'),
           !route.ratings?.length && h('p', null, '请先添加执行器。'),
           ...(route.ratings || []).map((item, i) => h('div', {key: i},
             h('strong', null, item.score + ' 分'),
@@ -791,7 +788,7 @@ export function createMainAgentRules(React, glass, Choice) {
 
             h('div', {className: 'mar-drawer-rule-note'},
               h('strong', null, '选择顺序'),
-              h('span', null, '用户指定优先，默认按首选和备选顺序。未指定候选时自动评分。'))),
+              h('span', null, '按首选与备选顺序分派'))),
 
           h('footer', {className: 'mar-route-drawer-foot'},
             h('span', null, '修改会在下一次发送主 Agent 消息时生效。'),
@@ -855,7 +852,7 @@ export function createMainAgentRules(React, glass, Choice) {
       values.api_mode === 'custom' && h(React.Fragment, null,
         h('label', null, '第三方 Base URL', h('input', {type: 'text', maxLength: 500, value: values.api_base_url || '', onChange: event => change('api_base_url')(event.target.value), placeholder: '例如：https://api.example.com/v1 或 http://127.0.0.1:3425/v1'})),
         h('label', null, '第三方 API Key', h('input', {type: 'password', maxLength: 500, value: values.api_key || '', onChange: event => change('api_key')(event.target.value), placeholder: '输入第三方 API Key（本地加密存储）'}))),
-      h('small', {className: 'mar-field-hint'}, `${Object.values(currentBase.api_env_map || {}).join(' / ')} 将在运行该 CLI 时注入环境变量；保持官方登录 / 本机默认则不注入。`)) : null
+      h('small', {className: 'mar-field-hint'}, `${Object.values(currentBase.api_env_map || {}).join(' / ')} 运行时自动注入；留空沿用本机默认。`)) : null
     return h('div', {className: 'mar-picker-backdrop', onMouseDown: event => {if (event.target === event.currentTarget) onClose()}},
       h('section', {className: 'mar-preset-modal', role: 'dialog', 'aria-modal': 'true', 'aria-label': '新建 CLI 预设'},
         h('header', {className: 'mar-picker-head'}, h('div', null, h('h2', null, '新建 CLI 预设'), h('p', null, '基于现有 CLI 创建独立的模型与思考强度配置。')), h('button', {type: 'button', className: 'mar-picker-close', onClick: onClose, 'aria-label': '关闭'}, '×')),

@@ -47,3 +47,9 @@
 .ma-side-chat .ma-composer-actions {
   justify-content: flex-end;
 }
+
+
+/* Added for Phase 2B button overflow & alignment prevention */
+.side-chat-header button, .side-chat-footer button, .side-chat-card button { white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.side-chat-input-row { display: flex; align-items: center; }
+.side-chat-message, .side-chat-bubble { overflow-wrap: anywhere; }

@@ -1,7 +1,7 @@
 .mar-page {
-  --mar-ink: #173253;
-  --mar-muted: #536e90;
-  --mar-line: rgba(116, 145, 183, .24);
+  --mar-ink: var(--navy, #152443);
+  --mar-muted: var(--muted, #546177);
+  --mar-line: var(--line, #e0e7f080);
   height: 100dvh;
   box-sizing: border-box;
   padding: 26px clamp(18px, 3.5vw, 52px) 42px;
@@ -83,7 +83,7 @@
   gap: 3px;
   border: 1px solid #cadbf1;
   border-radius: 16px;
-  background: #e6effbba;
+  background: rgba(255, 255, 255, 0.88);
 }
 .mar-tabs button {
   justify-content: center;
@@ -99,7 +99,7 @@
 .mar-tabs button:hover { color: #205ac0 }
 .mar-tabs button.active {
   color: #205bc0;
-  font-weight: 650;
+  font-weight: 500;
   background: #fff;
   box-shadow: 0 2px 7px #2c568b1a;
 }
@@ -206,7 +206,7 @@
   color: #486589;
   background: #ebf3ff;
   font-size: 14px;
-  font-weight: 600;
+  font-weight: 500;
 }
 
 .mar-kind {
@@ -283,7 +283,7 @@
   margin-bottom: 2px;
   color: #7488a3;
   font-size: 14px;
-  font-weight: 700;
+  font-weight: 500;
   letter-spacing: .05em;
 }
 
@@ -313,7 +313,7 @@
 .mar-invoke-label {
   color: #647b98;
   font-size: 14px;
-  font-weight: 700;
+  font-weight: 500;
 }
 
 .mar-invocation code {
@@ -344,7 +344,7 @@
   background: transparent;
   cursor: pointer;
   font-size: 14px;
-  font-weight: 600;
+  font-weight: 500;
 }
 
 .mar-text-button:hover { color: #1e5eb6; }
@@ -390,7 +390,7 @@
   gap: 4px;
   color: #5d7595;
   font-size: 14px;
-  font-weight: 700;
+  font-weight: 500;
 }
 
 .mar-editor textarea,
@@ -416,7 +416,7 @@
   color: #496887;
   background: rgba(232, 242, 254, .78);
   font-size: 14px;
-  font-weight: 600;
+  font-weight: 500;
 }
 
 .mar-editor textarea:focus,
@@ -602,7 +602,7 @@
   color: #6e50a8;
   background: #efe8ff;
   font-size: 14px;
-  font-weight: 700;
+  font-weight: 500;
 }
 
 .mar-route-permission.code { color: #08765c; background: #dff7ef; }
@@ -645,7 +645,7 @@
   margin-bottom: 3px;
   color: #7387a1;
   font-size: 14px;
-  font-weight: 700;
+  font-weight: 500;
 }
 
 .mar-route-columns strong.muted {
@@ -703,7 +703,7 @@
   gap: 4px;
   color: #5d7595;
   font-size: 14px;
-  font-weight: 700;
+  font-weight: 500;
 }
 
 .mar-route-fallback-editor {
@@ -763,7 +763,7 @@
   border: 1px solid rgba(113, 145, 187, .2);
   border-radius: 8px;
   background: white;
-  font-weight: 600;
+  font-weight: 500;
 }
 
 .mar-check input {
@@ -885,7 +885,7 @@
   gap: 5px;
   color: #557091;
   font-size: 14px;
-  font-weight: 700;
+  font-weight: 500;
 }
 
 .mar-route-drawer input[type="text"],
@@ -1148,7 +1148,7 @@
   color: #8a5a17;
   background: #fff0d7;
   font-size: 14px;
-  font-weight: 700;
+  font-weight: 500;
 }
 
 .mar-section-head > .mar-tool-status.ready { color: #08765c; background: #dff7ee }
@@ -1389,7 +1389,7 @@
   flex: none;
   color: #098168;
   font-size: 14px;
-  font-weight: 700;
+  font-weight: 500;
 }
 
 .mar-candidate-empty {
@@ -1475,12 +1475,12 @@
 
 .mar-preset-modal{display:flex;width:min(560px,96vw);max-height:min(92dvh,820px);margin:auto;flex-direction:column;overflow:hidden;border:1px solid rgba(130,174,220,.32);border-radius:18px;color:var(--mar-ink);background:radial-gradient(circle at 90% 0,rgba(195,219,255,.42),transparent 22rem),rgba(248,252,255,.96);box-shadow:0 24px 70px rgba(25,52,88,.24);backdrop-filter:blur(18px)}
 .mar-preset-form{display:grid;min-height:0;gap:12px;padding:16px 20px 20px;overflow-y:auto}
-.mar-preset-form>label{display:grid;min-width:0;gap:5px;color:#557091;font-size:14px;font-weight:700}
+.mar-preset-form>label{display:grid;min-width:0;gap:5px;color:#557091;font-size:14px;font-weight: 500}
 .mar-preset-form input[type=text],.mar-preset-form input[type=number]{box-sizing:border-box;width:100%;min-width:0;height:38px;padding:8px 10px;border:1px solid rgba(105,139,184,.26);border-radius:9px;outline:0;color:#254a75;background:rgba(255,255,255,.84);font:inherit;font-size:14px}
 .mar-field-hint{color:#768ba5;font-size:14px;font-weight:500;line-height:1.5}
 .mar-candidate-actions{display:flex;flex:none;align-items:center;gap:5px}
 .mar-cli-api-box,.mar-route-model-box{display:grid;gap:9px;padding:11px 12px;border:1px solid rgba(111,142,183,.2);border-radius:12px;background:rgba(239,246,255,.72)}
-.mar-cli-api-box label,.mar-route-model-box .mar-drawer-field{display:grid;gap:5px;color:#557091;font-size:14px;font-weight:700}
+.mar-cli-api-box label,.mar-route-model-box .mar-drawer-field{display:grid;gap:5px;color:#557091;font-size:14px;font-weight: 500}
 .mar-cli-api-box input[type="text"],.mar-cli-api-box input[type="password"],.mar-route-model-box input[type="text"]{box-sizing:border-box;width:100%;min-width:0;padding:8px 9px;border:1px solid rgba(113,145,187,.28);border-radius:8px;outline:0;color:#294966;background:#fff;font:inherit;font-size:14px}
 .mar-cli-api-box input:focus,.mar-route-model-box input:focus{border-color:rgba(37,99,235,.55);box-shadow:0 0 0 3px rgba(37,99,235,.07)}
 .mar-inline-clear{justify-self:start;padding:4px 8px;border:1px solid rgba(164,74,67,.22);border-radius:7px;color:#a44a43;background:#fff7f5;font:inherit;font-size:14px;cursor:pointer}
@@ -1505,11 +1505,11 @@
 .mar-route-row-foot { flex-wrap: wrap; gap: 8px 14px }
 .mar-editor-body label, .mar-editor-body input[type=text], .mar-editor-body textarea,
 .mar-editor-body input[type=number], .mar-preset-form label, .mar-preset-form input[type=text] { font-size: 13px }
-.mar-editor-body label, .mar-preset-form label { color: #425e82; font-weight: 600; gap: 6px }
+.mar-editor-body label, .mar-preset-form label { color: #425e82; font-weight: 500; gap: 6px }
 .mar-editor-body input[type=text], .mar-editor-body input[type=number], .mar-editor-body textarea { padding: 9px 11px }
 .cli-model-field { display: grid; gap: 6px; min-width: 0; color: #425e82; font-size: 13px }
 .cli-model-label, .cli-model-input { display: flex; align-items: center; justify-content: space-between; gap: 8px }
-.cli-model-label label { font-weight: 600 }
+.cli-model-label label { font-weight: 500 }
 .cli-model-field button { background: none; border: none; cursor: pointer; color: #205db7; font: inherit; font-size: 12px }
 .cli-model-input input { min-width: 0; flex: 1 }
 .cli-model-input button { flex: none; border-radius: 10px; background: #e2edff; padding: 10px 12px }
@@ -1545,12 +1545,12 @@
   font-size:16px; border-top:1px solid #deE8f7; overflow-wrap:anywhere;
 }
 .mar-route-overview { grid-template-columns:minmax(0,1.32fr) .62fr 1fr 1fr 182px; padding-block:15px }
-.mar-columns { color:#506987; background:#edf4fd; padding-block:13px; font-weight:600; font-size:14px }
+.mar-columns { color:#506987; background:#edf4fd; padding-block:13px; font-weight: 500; font-size:14px }
 .mar-route-overview.mar-columns { border-radius:16px 16px 0 0; border:0 }
 .mar-columns span:last-child { text-align:center }
 .mar-ident, .mar-route-name, .mar-enable {
   justify-content:flex-start; border:0; background:none; color:#193758; padding:0; text-align:left; cursor:pointer; white-space:normal;
-  font:inherit; font-size:17px; font-weight:650; min-width:0;
+  font:inherit; font-size:17px; font-weight: 500; min-width:0;
 }
 .mar-ident strong, .mar-route-choice, .mar-route-backup { min-width:0; overflow-wrap:anywhere }
 .mar-route-choice strong, .mar-route-choice small { display:block }
@@ -1573,7 +1573,7 @@
 .mar-route-info > span { display:block; margin-top:8px }
 .mar-route-info .mar-rating { font-size:15px }
 .mar-advanced { border-top:1px solid #dbe5f4; padding-top:14px }
-.mar-advanced summary { font-size:16px; color:#2158a0; cursor:pointer; font-weight:600 }
+.mar-advanced summary { font-size:16px; color:#2158a0; cursor:pointer; font-weight: 500 }
 .mar-advanced[open] summary, .mar-advanced .mar-editor-two { margin-bottom:14px }
 .mar-advanced p { font-size:15px; line-height:1.6 }
 .mar-dialog .mar-editor-actions > span {font-size:14px}
@@ -1611,3 +1611,8 @@
   .mar-facts { grid-template-columns:1fr }
 }
 @media(max-width:540px) { .mar-page .mar-tabs button { font-size:14px } }
+
+
+/* Added for Phase 2B button overflow & alignment prevention */
+.mar-line, .mar-row-actions, .mar-candidate { align-items: center; gap: 10px; }
+.mar-row-actions button, .mar-line button, .mar-candidate button { white-space: nowrap; flex-shrink: 0; }

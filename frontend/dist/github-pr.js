@@ -1197,35 +1197,36 @@ export function createGitHubPR(React, glass, request, Choice) {
                   {size: 'sm', disabled: checksBusy,
                     title: '重新获取当前 PR 的 CI 检查结果'}))),
             checksError && h('p', {className: 'git-error', role: 'alert'}, checksError),
-            (checks.runs || []).map((run, index) => {
-              const state = checkRunState(run)
-              const elapsed = checkDurationText(run.started_at, run.completed_at)
-              const meta = [run.app || '', checkDetailLabel(run), elapsed]
-                .filter(Boolean).join(' · ')
-              const link = run.html_url || run.details_url
-              return h('div', {key: 'run-' + index, className: 'github-pr-check-row'},
-                h('span', {className: `gh-check-dot ${ciTone(state)}`}),
-                h('span', null,
-                  h('b', null, run.name || 'Check'),
-                  meta && h('small', null, meta)),
-                link && h('a', {href: link, target: '_blank',
-                  rel: 'noreferrer', className: 'git-link'}, '查看详情'))
-            }),
-            (checks.statuses || []).map((item, index) => {
-              const state = statusContextState(item)
-              const meta = [item.description || '', statusDetailLabel(item)]
-                .filter(Boolean).join(' · ')
-              return h('div', {key: 'status-' + index, className: 'github-pr-check-row'},
-                h('span', {className: `gh-check-dot ${ciTone(state)}`}),
-                h('span', null,
-                  h('b', null, item.context || 'Status'),
-                  meta && h('small', null, meta)),
-                item.target_url && h('a', {href: item.target_url, target: '_blank',
-                  rel: 'noreferrer', className: 'git-link'}, '查看详情'))
-            }),
+            ((checks.runs || []).length > 0 || (checks.statuses || []).length > 0) && h('details', {className: 'github-pr-ci-details'},
+              h('summary', null, `查看 ${(checks.runs || []).length + (checks.statuses || []).length} 项检查明细`),
+              (checks.runs || []).map((run, index) => {
+                const state = checkRunState(run)
+                const elapsed = checkDurationText(run.started_at, run.completed_at)
+                const meta = [run.app || '', checkDetailLabel(run), elapsed]
+                  .filter(Boolean).join(' · ')
+                const link = run.html_url || run.details_url
+                return h('div', {key: 'run-' + index, className: 'github-pr-check-row'},
+                  h('span', {className: `gh-check-dot ${ciTone(state)}`}),
+                  h('span', null,
+                    h('b', null, run.name || 'Check'),
+                    meta && h('small', null, meta)),
+                  link && h('a', {href: link, target: '_blank',
+                    rel: 'noreferrer', className: 'git-link'}, '查看详情'))
+              }),
+              (checks.statuses || []).map((item, index) => {
+                const state = statusContextState(item)
+                const meta = [item.description || '', statusDetailLabel(item)]
+                  .filter(Boolean).join(' · ')
+                return h('div', {key: 'status-' + index, className: 'github-pr-check-row'},
+                  h('span', {className: `gh-check-dot ${ciTone(state)}`}),
+                  h('span', null,
+                    h('b', null, item.context || 'Status'),
+                    meta && h('small', null, meta)),
+                  item.target_url && h('a', {href: item.target_url, target: '_blank',
+                    rel: 'noreferrer', className: 'git-link'}, '查看详情'))
+              })),
             !(checks.runs || []).length && !(checks.statuses || []).length && !checksError
-              && h('p', {className: 'github-pr-muted'},
-                '尚未收到 CI 检查结果。请确认仓库已配置 GitHub Actions/Checks，或当前 GitHub 授权可以读取检查信息。')),
+              && h('p', {className: 'github-pr-muted'}, '暂无 CI 检查结果。')),
           h('section', {className: 'github-pr-section'},
             h('header', null, h('strong', null, '评审'),
               h('span', {className: 'github-pr-muted'}, `${(detail.reviews || []).length} 条`)),

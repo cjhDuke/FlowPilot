@@ -70,7 +70,7 @@
   align-items: center;
   color: #3263b5;
   font-size: 12px;
-  font-weight: 700;
+  font-weight: 500;
   letter-spacing: .14em;
 }
 
@@ -186,7 +186,7 @@
   padding: 4px 10px 8px;
   color: #72829a;
   font-size: 11px;
-  font-weight: 700;
+  font-weight: 500;
   letter-spacing: .08em;
 }
 
@@ -220,7 +220,7 @@
 .fp-guide-toc button[aria-current] {
   color: #174ca2;
   background: #dfecff;
-  font-weight: 650;
+  font-weight: 500;
 }
 
 .fp-guide-toc button[aria-current] span {
@@ -255,7 +255,7 @@
   border: 1px solid #ffffffd9;
   border-radius: 24px;
   background: #ffffffbf;
-  box-shadow: 0 12px 34px #3d60900d;
+  box-shadow: 0 12px 34px #3d609a0d;
   backdrop-filter: blur(12px);
 }
 
@@ -276,7 +276,7 @@
   color: #255eb8;
   background: #e4efff;
   font-size: 12px;
-  font-weight: 700;
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
 }
 
@@ -318,7 +318,7 @@
   color: #3265b6;
   background: #e6f0ff;
   font-size: 11px;
-  font-weight: 650;
+  font-weight: 500;
 }
 
 .fp-guide-action-card h3,
@@ -416,7 +416,7 @@
 .fp-guide-prompt-example > span {
   color: #3265b6;
   font-size: 11px;
-  font-weight: 700;
+  font-weight: 500;
   letter-spacing: .08em;
 }
 
@@ -454,7 +454,7 @@
   color: #275bad;
   background: #e3efff;
   font-size: 12px;
-  font-weight: 700;
+  font-weight: 500;
 }
 
 .fp-guide-flow-list p { margin-top: 4px; }
@@ -534,7 +534,7 @@
   padding: 13px 38px 13px 14px;
   color: #294262;
   font-size: 13px;
-  font-weight: 600;
+  font-weight: 500;
   line-height: 1.55;
   cursor: pointer;
   list-style: none;
@@ -569,7 +569,7 @@
   .fp-guide-shortcuts-end { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 
-@media (max-width: 800px) {
+@media (max-width: 768px) {
   [data-page="10"] .fp-inset { height: calc(100dvh - 76px); }
   .fp-guide-page { padding: 14px 12px 36px; }
   .fp-guide-hero { padding: 22px 18px; border-radius: 22px; }

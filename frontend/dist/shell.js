@@ -43,7 +43,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
   const UnifiedSettings = createUnifiedSettings(React, glass, ModelSettingsForm)
   const useProjectSettings = createProjectSettings(React, glass, request, Choice)
   const Kanban=createKanban(React,glass,request,Choice)
-  const Panorama=createPanorama(React,request)
+  const Panorama=createPanorama(React,request,Choice)
   const GitTree=createGitTree(React,glass,request,Choice)
   const ConflictAgent=createConflictAgent(React,glass,Choice,workbenchRequest,request)
   const {useConflictSessions, ReviewNotice}=createConflictFeedback(React,glass,workbenchRequest)
@@ -159,7 +159,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
       h(SidebarProvider,{shortcut:false,breakpoint:0},
         h(Navigation,{workspace,page,go,openSettings:()=>setSettingsOpen(true)}),
         h(SidebarInset,{className:'fp-inset'},
-          page===11 && h(Panorama,{profile,go,settings:()=>setSettingsOpen(true)}),
+          page===11 && h(Panorama,{profile,go,settings:()=>setSettingsOpen(true),Choice}),
           page===5 && h('section',{className:'collab-page'},
             workspace.project && h(Kanban,{project:workspace.project, models, onGuide:openGuide, onGit:()=>go(8), onOpenMainAgent:openMainAgent})),
           page===6 && h(MainAgents,{initialAgentId:mainAgentTarget,sideChatApiReady:Boolean(profile?.model && profile?.key),onSessionChange:setMainAgentTarget,onOpenAgentRules:id=>{setMainAgentTarget(id);go(7)},view:mainAgentView,onViewChange:setMainAgentView,onOpenKanban:()=>go(5),onOpenConflictSession:openConflictSession,onOpenGit:()=>go(8)}),

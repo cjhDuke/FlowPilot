@@ -109,7 +109,7 @@
 .pnc-stage-text {
   fill: #5f6e86;
   font-size: 12px;
-  font-weight: 650;
+  font-weight: 500;
   letter-spacing: 0.02em;
 }
 
@@ -267,7 +267,7 @@
   place-items: center;
   color: #496ba9;
   font-size: 12px;
-  font-weight: 750;
+  font-weight: 500;
   background: #edf2fc;
   border: 1px solid rgba(82, 115, 179, 0.12);
   border-radius: 9px;
@@ -304,7 +304,7 @@
 .pnc-kind-label {
   color: var(--pnc-muted);
   font-size: 11px;
-  font-weight: 650;
+  font-weight: 500;
   letter-spacing: 0.08em;
 }
 
@@ -314,7 +314,7 @@
   gap: 4px;
   color: #b15a1f;
   font-size: 10px;
-  font-weight: 700;
+  font-weight: 500;
 }
 
 .pnc-change-flag i {
@@ -331,7 +331,7 @@
   overflow: hidden;
   color: #1b2942;
   font-size: 14px;
-  font-weight: 680;
+  font-weight: 500;
   line-height: 1.35;
   letter-spacing: -0.01em;
   -webkit-box-orient: vertical;
@@ -354,7 +354,7 @@
   align-items: center;
   white-space: nowrap;
   font-size: 10px;
-  font-weight: 650;
+  font-weight: 500;
   line-height: 1;
   border-radius: 7px;
 }
@@ -450,7 +450,7 @@
   color: #536078;
   font-size: 11px;
   font-variant-numeric: tabular-nums;
-  font-weight: 700;
+  font-weight: 500;
   text-align: center;
 }
 
@@ -467,7 +467,7 @@
   align-items: center;
   gap: 5px;
   font-size: 11px !important;
-  font-weight: 650;
+  font-weight: 500;
 }
 
 .pnc-legend {
@@ -482,7 +482,7 @@
   padding: 0 12px;
   color: #6d7a90;
   font-size: 10px;
-  font-weight: 600;
+  font-weight: 500;
   background: rgba(255, 255, 255, 0.86);
   border: 1px solid rgba(181, 192, 209, 0.48);
   border-radius: 11px;
@@ -538,7 +538,7 @@
   padding: 7px 11px;
   color: #718097;
   font-size: 10px;
-  font-weight: 550;
+  font-weight: 500;
   white-space: nowrap;
   background: rgba(245, 248, 252, 0.78);
   border-radius: 9px;
@@ -557,7 +557,7 @@
   gap: 7px;
   color: #315aa9;
   font-size: 11px;
-  font-weight: 650;
+  font-weight: 500;
   background: rgba(240, 245, 255, 0.94);
   border: 1px solid rgba(66, 110, 219, 0.2);
   border-radius: 11px;
@@ -571,7 +571,7 @@
   border: 2px solid rgba(66, 110, 219, 0.24);
   border-top-color: var(--pnc-blue);
   border-radius: 50%;
-  animation: pnc-spin 800ms linear infinite;
+  animation: pnc-spin 600ms linear infinite;
 }
 
 @keyframes pnc-change-glow {

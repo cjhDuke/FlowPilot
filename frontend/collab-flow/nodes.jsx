@@ -31,7 +31,7 @@ export function MainAgentNode({ data }) {
       <div className="fw-node-footer">
         {focused ? (
           <div className="fw-focused-badge-row" onClick={(e) => e.stopPropagation()}>
-            <div className="fw-focused-tip-line" style={{ fontSize: '11px', color: '#2563eb', fontWeight: 600, marginBottom: '4px' }}>
+            <div className="fw-focused-tip-line" style={{ fontSize: '11px', color: '#2563eb', fontWeight: 500, marginBottom: '4px' }}>
               再次点击返回总览
             </div>
             <span className="fw-subtask-capsule">
@@ -67,7 +67,7 @@ export function MainAgentNode({ data }) {
               >
                 ⚙
               </button>
-              <span className="fw-expand-hint">点击展开流程</span>
+              <span className="fw-expand-hint" title="展开流程">展开</span>
             </div>
           </div>
         )}

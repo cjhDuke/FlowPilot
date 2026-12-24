@@ -747,7 +747,7 @@ svg.react-flow__connectionline {
 }
 
 .react-flow__edge.selected .react-flow__edge-path {
-  stroke: #0f172a;
+  stroke: var(--navy, #152443);
   stroke-width: 2.8;
 }
 
@@ -825,13 +825,13 @@ svg.react-flow__connectionline {
 }
 
 .cf-btn.primary:hover {
-  background: #0f172a;
+  background: var(--navy, #152443);
 }
 
 .cf-btn.active {
-  background: #3b82f6;
+  background: var(--send, #4176e6);
   color: #ffffff;
-  border-color: #3b82f6;
+  border-color: var(--send, #4176e6);
 }
 
 .cf-icon-btn {
@@ -856,14 +856,14 @@ svg.react-flow__connectionline {
 /* Summary text */
 .cf-summary-text {
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 500;
   color: #334155;
 }
 
 .cf-focused-title {
   font-size: 13px;
-  font-weight: 700;
-  color: #0f172a;
+  font-weight: 500;
+  color: var(--navy, #152443);
   max-width: 240px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -890,12 +890,12 @@ svg.react-flow__connectionline {
 }
 
 .flow-node:hover, .flow-node.selected {
-  border-color: #3b82f6;
+  border-color: var(--send, #4176e6);
   box-shadow: 0 16px 40px rgba(59, 130, 246, 0.18);
 }
 
 .flow-node.focused {
-  border: 2px solid #3b82f6;
+  border: 2px solid var(--send, #4176e6);
   box-shadow: 0 20px 48px rgba(59, 130, 246, 0.25);
   background: rgba(255, 255, 255, 0.98);
 }
@@ -914,7 +914,7 @@ svg.react-flow__connectionline {
   border-radius: 999px;
   padding: 3px 10px;
   font-size: 11px;
-  font-weight: 600;
+  font-weight: 500;
   background: #f1f5f9;
   color: #475569;
 }
@@ -924,7 +924,7 @@ svg.react-flow__connectionline {
   color: #2563eb;
 }
 .dot.running {
-  background: #3b82f6;
+  background: var(--send, #4176e6);
   animation: cf-pulse 1.5s infinite;
 }
 
@@ -962,7 +962,7 @@ svg.react-flow__connectionline {
 
 .fw-type-pill {
   font-size: 10px;
-  font-weight: 600;
+  font-weight: 500;
   padding: 2px 8px;
   border-radius: 999px;
   background: #e2e8f0;
@@ -972,8 +972,8 @@ svg.react-flow__connectionline {
 .conflict-pill { background: #fef3c7; color: #d97706; }
 
 .fw-node-title {
-  font-weight: 650;
-  color: #0f172a;
+  font-weight: 500;
+  color: var(--navy, #152443);
   margin-bottom: 6px;
   display: -webkit-box;
   -webkit-line-clamp: 2;
@@ -1054,7 +1054,7 @@ svg.react-flow__connectionline {
   font-size: 11px;
   color: #475569;
 }
-.fw-icon-btn:hover { background: #e2e8f0; color: #0f172a; }
+.fw-icon-btn:hover { background: #e2e8f0; color: var(--navy, #152443); }
 
 .fw-expand-hint {
   font-size: 10px;
@@ -1078,7 +1078,7 @@ svg.react-flow__connectionline {
 }
 .fw-mini-btn:hover { background: #e2e8f0; border-color: #94a3b8; }
 .fw-mini-btn.primary { background: #1e293b; color: #ffffff; border-color: #1e293b; }
-.fw-mini-btn.primary:hover { background: #0f172a; }
+.fw-mini-btn.primary:hover { background: var(--navy, #152443); }
 
 .fw-click-hint {
   font-size: 10px;
@@ -1094,7 +1094,7 @@ svg.react-flow__connectionline {
   width: 320px;
 }
 .fw-empty-icon { font-size: 28px; margin-bottom: 6px; }
-.fw-empty-title { font-weight: 650; color: #334155; margin-bottom: 4px; }
+.fw-empty-title { font-weight: 500; color: #334155; margin-bottom: 4px; }
 .fw-empty-sub { font-size: 11px; color: #64748b; }
 
 /* Drawers (Inspector, Timeline, Code Tasks) */
@@ -1132,8 +1132,8 @@ svg.react-flow__connectionline {
 
 .cf-drawer-title {
   font-size: 16px;
-  font-weight: 700;
-  color: #0f172a;
+  font-weight: 500;
+  color: var(--navy, #152443);
 }
 
 .cf-drawer-body {
@@ -1148,7 +1148,7 @@ svg.react-flow__connectionline {
 
 .cf-section-title {
   font-size: 12px;
-  font-weight: 700;
+  font-weight: 500;
   text-transform: uppercase;
   letter-spacing: 0.05em;
   color: #64748b;
@@ -1156,7 +1156,7 @@ svg.react-flow__connectionline {
 }
 
 .cf-code-block {
-  background: #0f172a;
+  background: var(--navy, #152443);
   color: #e2e8f0;
   border-radius: 10px;
   padding: 12px;
@@ -1189,7 +1189,7 @@ svg.react-flow__connectionline {
   width: 14px;
   height: 14px;
   border-radius: 50%;
-  background: #3b82f6;
+  background: var(--send, #4176e6);
   border: 3px solid #eff6ff;
   flex: none;
   z-index: 1;

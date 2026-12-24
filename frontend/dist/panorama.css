@@ -1,21 +1,21 @@
-.pna{--line:#d6e1ed;--accent:#295ec4;color:#21334c;font:14px/1.55 system-ui,sans-serif;display:flex;flex-direction:column;height:100dvh;min-width:0;padding:22px;gap:14px;box-sizing:border-box}
+.pna{--line:var(--ds-hairline,#eae9e9);--accent:var(--send,#4176e6);color:var(--text,#1e232c);font:14px/1.55 inherit;display:flex;flex-direction:column;height:100dvh;min-width:0;padding:22px;gap:14px;box-sizing:border-box}
 .pna *{box-sizing:border-box}
 .pna header,.pna-row,.pna-tools,.pna-note,.pna-version{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .pna header>div{margin-right:auto;min-width:0}
 .pna h1,.pna h2{font-size:21px;margin:0;letter-spacing:.02em}
 .pna small{display:block;color:#596e88;font-size:12px}
 .pna header small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:32vw}
-.pna button,.pna select,.pna input,.pna textarea{font:inherit;color:inherit;border:1px solid var(--line);background:white;border-radius:9px;padding:7px 11px;min-width:0}
-.pna button{cursor:pointer;font-size:13px;font-weight:500;transition:background .15s}
-.pna button:hover:enabled,.pna button.active{background:#e7efff;color:var(--accent)}
+.pna button,.pna select,.pna input,.pna textarea{font:inherit;color:inherit;border:1px solid var(--ds-pill-border,#c3ccd9);background:var(--ds-surface,#ffffff);border-radius:10px;padding:7px 12px;min-width:0}
+.pna button{cursor:pointer;font-size:13px;font-weight:500;border-radius:9999px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%;transition:background .15s}
+.pna button:hover:enabled,.pna button.active{background:var(--ds-pill-fill,#e9eef7);color:var(--accent)}
 .pna button:disabled{opacity:.5;cursor:default}
-.pna button.primary{background:var(--accent);color:white;border-color:transparent}
-.pna button.primary:hover:enabled{background:#214da3;color:white}
+.pna button.primary{background:var(--accent);color:#ffffff;border-color:transparent}
+.pna button.primary:hover:enabled{background:#3566cf;color:#ffffff}
 .pna .danger{color:#ad3a33}
 .pna .model{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pna-note{padding:8px 14px;background:#fff5d9;color:#73541c;border-radius:12px;overflow:auto;max-height:120px}
 .pna-body{display:grid;grid-template-columns:minmax(0,1fr) clamp(315px,29vw,420px);flex:1;min-height:0;gap:14px}
-.pna-map,.pna fieldset{border:1px solid var(--line);border-radius:18px;display:flex;flex-direction:column;min-height:0;min-width:0;margin:0;padding:0;overflow:hidden;background:rgba(255,255,255,.92);box-shadow:0 5px 26px #2b568309}
+.pna-map,.pna fieldset{border:1px solid var(--ds-pill-border,#c3ccd9);border-radius:16px;display:flex;flex-direction:column;min-height:0;min-width:0;margin:0;padding:0;overflow:hidden;background:rgba(255,255,255,.92)}
 .pna-map{background:#f7faff radial-gradient(#d6e0ef 1px,transparent 1px) 0 0/18px 18px}
 .pna-space{min-height:0;flex:1;position:relative}
 .pna-tools{padding:12px;max-height:25%;overflow:auto}
@@ -47,8 +47,8 @@
 .pna .pna-check input{flex:none;accent-color:var(--accent)}
 .pna-link{border-left:3px solid #82a6dc;padding-left:10px;font-size:12px}
 @media(max-width:950px){
- .pna{height:auto;min-height:100dvh;padding:10px}
- .pna-body{grid-template-columns:1fr;grid-template-rows:55dvh 68dvh}
+ .pna{height:auto;min-height:100dvh;padding:12px}
+ .pna-body{grid-template-columns:1fr;grid-template-rows:minmax(320px,50dvh) auto}
  .pna header small{max-width:70vw}
  .fp-inset:has(.pna){overflow:auto;height:100dvh}
 }

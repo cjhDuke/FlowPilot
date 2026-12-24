@@ -12,7 +12,7 @@
 }
 .ca-mode label { cursor: pointer; padding: 7px 10px; border-radius: 8px; font-size: 13px }
 .ca-mode input { margin: 0; accent-color: #265fba }
-.ca-mode label:has(:checked) { background: #e8f1ff; color: #214f98; font-weight: 600 }
+.ca-mode label:has(:checked) { background: #e8f1ff; color: #214f98; font-weight: 500 }
 .ca-mode-hint { margin: 8px 0; color: #526986; font-size: 13px }
 .ca-progress {
   margin-bottom: 14px; padding: 12px 14px 4px; border-radius: 12px;
@@ -41,7 +41,7 @@
   gap: 4px 12px; border-top: 1px solid #dbe5f1; padding: 8px 0;
 }
 .ca-result .ca-state-failed { grid-column: 1/-1; white-space: pre-wrap }
-.ca-batch-stage { color: #235b9f; font-weight: 550 }
+.ca-batch-stage { color: #235b9f; font-weight: 500 }
 .ca-batch-lock { color: #75520b }
 .ca-batch-instruction {
   flex: 1;
@@ -72,7 +72,7 @@
 }
 .ca-title { display: flex; align-items: center; flex-wrap: wrap; gap: 10px }
 .ca-title strong { flex: 1 1 230px; font-size: 17px }
-.ca-title span { font-size: 12px; font-weight: 600 }
+.ca-title span { font-size: 12px; font-weight: 500 }
 .ca-title .ca-state-awaiting_acceptance, .ca-sessions .ca-state-awaiting_acceptance { color: #16664d }
 .ca-state-failed, .ca-sessions .ca-state-failed { color: #b13333 }
 .ca-summary .ca-branch { margin: 5px 0 14px; font: 12px/1.5 Consolas, monospace; color: #58728f }
@@ -102,8 +102,8 @@
 .ca-review-tests li { padding: 9px 10px; border-radius: 8px; background: #f6f9fb }
 .ca-review-tests li > div strong { margin-right: auto; overflow-wrap: anywhere }
 .ca-review-tests li > small { display: block; margin-top: 3px; color: #58728f }
-.ca-review-tests .ca-test-passed { color: #16664d; font-weight: 600 }
-.ca-review-tests .ca-test-pending { color: #9a4c09; font-weight: 600 }
+.ca-review-tests .ca-test-passed { color: #16664d; font-weight: 500 }
+.ca-review-tests .ca-test-pending { color: #9a4c09; font-weight: 500 }
 .ca-review-tests .ca-test-failure { color: #a33737 }
 .ca-review-launch {
   margin-top: 12px; padding: 11px 13px; border-radius: 9px; background: #e7f2fa;
@@ -115,7 +115,7 @@
   display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: end; gap: 8px;
   margin-top: 12px; padding-top: 12px; border-top: 1px solid #d3e3da;
 }
-.ca-review-return label { grid-column: 1/-1; font-size: 13px; font-weight: 600 }
+.ca-review-return label { grid-column: 1/-1; font-size: 13px; font-weight: 500 }
 .ca-review-return textarea {
   width: 100%; min-width: 0; resize: vertical; padding: 8px 10px;
   border: 1px solid #b9cbd7; border-radius: 8px; font: inherit;
@@ -130,7 +130,7 @@
 .ca-info pre { white-space: pre-wrap; overflow-wrap: anywhere }
 .ca-fold { color: #37516e; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere }
 .ca-fold + .ca-fold { border-top: 1px solid #e9eef5 }
-.ca-fold > summary { cursor: pointer; padding: 8px 2px; font-weight: 550; color: #274466 }
+.ca-fold > summary { cursor: pointer; padding: 8px 2px; font-weight: 500; color: #274466 }
 .ca-fold > summary:hover { color: #265fba }
 .ca-fold > summary::marker { color: #7e94af; font-size: 11px }
 .ca-fold > summary span { margin-left: 12px; font-weight: 400; color: #58728f }
