@@ -240,11 +240,15 @@ export function createModelSettings(React,glass,Choice,request) {
         ),
 
         note&&h('div',{role:note.error?'alert':'status'},note.text)),
-      h('div',{className:'model-settings-footer-actions',style:{marginTop:'20px',display:'flex',justifyContent:'flex-end',gap:'10px'}},
-        p.custom&&existing&&btn(deleting?'确认移除':'移除配置',()=>deleting?commit(p,true):askDelete(true)),
-        stored&&btn('清除密钥',()=>patch({key:'',clearKey:true})),
-        btn('取消',close),
-        btn('保存并使用',save,{type:'button',variant:'filled'})
+      h('div',{className:'model-settings-footer-actions'},
+        h('div',{className:'model-settings-footer-danger'},
+          p.custom&&existing&&btn(deleting?'确认移除':'移除配置',()=>deleting?commit(p,true):askDelete(true),{className:'fp-btn-danger'}),
+          stored&&btn('清除密钥',()=>patch({key:'',clearKey:true}),{className:'fp-btn-danger'})
+        ),
+        h('div',{className:'model-settings-footer-primary'},
+          btn('取消',close),
+          btn('保存并使用',save,{type:'button',variant:'filled'})
+        )
       )
     )
   }

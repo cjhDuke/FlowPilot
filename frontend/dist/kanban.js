@@ -138,26 +138,29 @@ export function createKanban(React, glass, request, Choice) {
     card.detail && h('p', {className: 'kanban-card-detail'}, card.detail),
     card.worktree && h('div', {className: 'kanban-worktree'},
       h('span', null, [repoName, card.branch || '已领取'].filter(Boolean).join(' · ')),
-      h('code', {title: card.worktree}, card.worktree)),
+      h('code', {title: card.worktree}, pathName(card.worktree))),
     card.tags?.length > 0 && h('div', {className: 'kanban-tags'},
       ...card.tags.map(tag => h('span', {key: tag}, tag))),
-    h('div', {className: 'kanban-card-foot'},
-      h('span', {className: 'kanban-assignee', title: card.assignee || '未指派'},
+    h('div', {className: 'kanban-card-foot', style: {flexWrap: 'nowrap', alignItems: 'center', justifyContent: 'space-between', gap: '6px'}},
+      h('span', {className: 'kanban-assignee', title: card.assignee || '未指派', style: {flex: '1 1 auto', minWidth: 0, overflow: 'hidden'}},
         card.assignee ? card.assignee.slice(0, 1).toLocaleUpperCase() : '·',
         h('small', null, card.assignee || '未指派')),
-      h('div', {className: 'kanban-card-actions'},
+      h('div', {className: 'kanban-card-actions', style: {flex: '0 0 auto', flexWrap: 'nowrap', width: 'auto', marginLeft: 0, gap: '4px'}},
         card.status === 'ready' && h('button', {
           type: 'button', className: 'kanban-claim-btn', title: '查看 PR 详情', 'aria-haspopup': 'dialog',
+          style: {whiteSpace: 'nowrap'},
           onClick: event => { event.stopPropagation(); onOpenPr(card) },
         }, 'PR'),
         card.status === 'backlog' && h('button', {type: 'button', className: 'kanban-claim-btn',
           disabled: blockedBy.length > 0,
+          style: {whiteSpace: 'nowrap'},
           title: blockedBy.length
             ? `需先完成 ${blockedBy.join('、')} 才能领取`
             : '先检查 main，再创建分支和 worktree',
           onClick: event => { event.stopPropagation(); onClaim(card)}}, '领取'),
         card.worktree && card.status === 'doing' && onSession && h('button', {
           type: 'button', className: 'kanban-claim-btn', title: '打开对应需求的主 Agent',
+          style: {whiteSpace: 'nowrap'},
           onClick: event => { event.stopPropagation(); onSession(card) }
         }, '主 Agent'),
         h('span', {className: 'kanban-move'},
@@ -775,6 +778,7 @@ export function createKanban(React, glass, request, Choice) {
               : cards === null ? '正在读取当前项目需求…'
               : query ? '没有匹配的需求' : '暂无需求，点击 + 新建'))))),
       h(Modal, {className: 'fp-dialog kanban-dialog', open: !!prDetails, title: prDetails?.heading,
+        closeButton: true,
         onOpenChange: open => { if (!open) setPrDetails(null) },
         footer: btn('关闭', () => setPrDetails(null))},
       h('div', {className: 'kanban-form'},
@@ -809,10 +813,9 @@ export function createKanban(React, glass, request, Choice) {
               h(Choice, {items: agentOptions, value: agentId, disabled: busy,
                 onValueChange: setAgentId, 'aria-label': '拆解 Agent'}))
             : h('p', {className: 'kanban-agent-note'},
-              '请先在“模型与密钥”中为要使用的 Agent 配置模型和 API Key。'),
+              '请先在「模型与密钥」配置模型与密钥。'),
           agentOptions.length > 0 && h('p', {className: 'kanban-agent-note'},
-            '按真实、可操作、容易复现和验收的功能点把需求拆成子需求，不事无巨细地切碎；每条只写一句简明易懂的需求和一句怎么验收。每条之后单独领取并创建自己的 worktree。只发送当前标题、说明与标签；'
-            + '拆解结果直接写入“待办”，不保存原需求或对话上下文。')),
+            '拆解结果将写入「待办」。')),
         h('div', {className: 'kanban-form-grid'},
           h('label', null, '状态',
             h(Choice, {items: STATUS_ITEMS, value: editing?.status || 'backlog',
@@ -836,7 +839,7 @@ export function createKanban(React, glass, request, Choice) {
             ? h('a', {href: editing.github_url, target: '_blank', rel: 'noopener noreferrer'},
               `#${editing.github_number}`)
             : `#${editing.github_number}`,
-          '。移入回收站时会关闭 GitHub Issue，不再需要管理员删除权限；恢复需求时会重新打开这个 Issue。状态、优先级和负责人仍会写回 Issue。'),
+          '（移入回收站会关闭 Issue，恢复时重新打开）。'),
         planTasks.length > 1 && h('section', {className: 'kanban-plan-progress', 'aria-label': '工作流程进度'},
           h('div', {className: 'kanban-plan-progress-head'},
             h('strong', null, '工作流程进度')),
@@ -846,7 +849,7 @@ export function createKanban(React, glass, request, Choice) {
           }})),
         error && h('p', {className: 'kanban-error', role: 'alert'}, error))),
       h(Modal, {className: 'fp-dialog kanban-dialog kanban-progress-dialog', open: progressOpen,
-        title: '流程进度', onOpenChange: setProgressOpen,
+        title: '流程进度', closeButton: true, onOpenChange: setProgressOpen,
         footer: h(React.Fragment, null, btn('关闭', () => setProgressOpen(false)))},
       h('div', {className: 'kanban-form'},
         !workflowGroups.length && h('p', {className: 'kanban-agent-note'}, '暂无拆解生成的流程任务。'),
@@ -873,11 +876,11 @@ export function createKanban(React, glass, request, Choice) {
       h('form', {id: 'kanban-claim-form', className: 'kanban-form', onSubmit: claim},
         h('p', {className: 'kanban-claim-copy'},
           h('strong', null, claiming?.title || ''),
-          ' 会先获取上游 main。如果本地 main 落后且工作树干净，将自动快进，再从最新 main 创建需求分支和工作树。'),
+          ' 将同步上游 main 后创建分支与工作树。'),
         h('div', {className: 'kanban-claim-repo'},
           h('div', null,
             h('span', null, '看板项目仓库'),
-            h('code', {title: boardRepo}, boardRepo))),
+            h('code', {title: boardRepo}, pathName(boardRepo)))),
         h('section', {className: 'kanban-agent-box', 'aria-label': 'Agent 生成名称'},
           h('div', {className: 'kanban-agent-head'},
             h('strong', null, 'Agent 生成名称'),
@@ -886,11 +889,11 @@ export function createKanban(React, glass, request, Choice) {
             ? h(Choice, {items: agentOptions, value: agentId, disabled: claimBusy || nameBusy,
               onValueChange: setAgentId, 'aria-label': '命名 Agent'})
             : h('p', {className: 'kanban-agent-note'},
-              '请先在“模型与密钥”中为要使用的 Agent 配置模型和 API Key。'),
+              '请先在「模型与密钥」配置模型与密钥。'),
           agentOptions.length > 0 && h(Button, {type: 'button', size: 'md', onClick: suggestNames,
             loading: nameBusy, disabled: claimBusy || nameBusy || !selectedAgent}, 'Agent 生成名称'),
           agentOptions.length > 0 && h('p', {className: 'kanban-agent-note'},
-            '只发送当前需求的标题和说明，生成分支名；工作树目录会按分支名自动创建，结果仍可手动修改。')),
+            '仅发送标题与说明生成分支名，可手动修改。')),
         h('label', null, '分支名称',
           h(Input, {value: claimForm.branch, maxLength: 200,
             onValueChange: value => setClaimForm({...claimForm, branch: value}),
@@ -901,10 +904,9 @@ export function createKanban(React, glass, request, Choice) {
             placeholder: '例如：D:\\GithubProjects\\worktrees\\flowpilot',
             'aria-label': 'Worktree 根目录'})),
         h('p', {className: 'kanban-agent-note'},
-          '会自动在这个根目录下按分支名创建子文件夹（例如 feat/xxx → feat-xxx）。'
-          + '同一项目仓库会记住上一次填写的根目录；若 main 无法安全同步，将不会创建分支或工作树，需求仍留在“待办”。'),
+          '将在该目录下按分支名创建子文件夹，并按项目记住。'),
         onGit && claimError.includes('本地 main 与') && h('div', {className: 'kanban-claim-repo'},
-          h('span', null, '先核对 main 的上游，再同步主线。若已分叉，请保留本地提交并请组员协助。'),
+          h('span', null, '请先核对 main 上游并同步主线。'),
           btn('前往 Git 树', onGit, {size: 'sm'})),
         claimError && h('p', {className: 'kanban-error', role: 'alert'}, claimError))),
       h(Modal, {className: 'fp-dialog kanban-dialog', open: !!confirm,
@@ -917,12 +919,11 @@ export function createKanban(React, glass, request, Choice) {
             {variant: 'filled', loading: busy, className: 'kanban-danger-fill'}))},
       h('p', null, confirm
         ? (confirm.source === 'github'
-          ? `「${confirm.title}」会关闭 GitHub Issue ${confirm.github_number ? `#${confirm.github_number}` : ''} 并移入需求回收站。` +
-            '不会永久删除 Issue，可在回收站中恢复并重新打开它。'
-          : `「${confirm.title}」会移入需求回收站，不会永久删除，可随时恢复。`)
+          ? `「${confirm.title}」将关闭 Issue ${confirm.github_number ? `#${confirm.github_number}` : ''} 并移入回收站，可随时恢复。`
+          : `「${confirm.title}」将移入回收站，可随时恢复。`)
         : '')),
       h(Modal, {className: 'fp-dialog kanban-dialog kanban-trash-dialog', open: trashOpen,
-        title: '需求回收站',
+        title: '需求回收站', closeButton: true,
         onOpenChange: open => {
           if (!open && !restoreBusy && !trashClearBusy) {
             setTrashOpen(false)
@@ -945,8 +946,7 @@ export function createKanban(React, glass, request, Choice) {
         trashError && h('p', {className: 'kanban-error', role: 'alert'}, trashError),
         trashClearOpen && h('div', {className: 'kanban-trash-confirm', role: 'alert'},
           h('strong', null, '确认清空当前看板的回收站？'),
-          h('p', null, '清空后这些记录无法恢复。GitHub Issue 会保持关闭状态，但不会被删除；'
-            + '已清空的 GitHub 需求也不会在后续同步时重新出现在看板中。')),
+          h('p', null, '清空后无法恢复；已关闭的 GitHub Issue 不会在后续同步时重新出现在看板中。')),
         trashBusy && h('p', {className: 'kanban-agent-note'}, '正在读取回收站…'),
         !trashBusy && !trashError && !trash.length && h('p', {className: 'kanban-agent-note'}, '回收站是空的。'),
         ...trash.map(item => h('article', {key: item.id, className: 'kanban-trash-item'},

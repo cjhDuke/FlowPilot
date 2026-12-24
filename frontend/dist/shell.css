@@ -415,60 +415,106 @@
 .fp-dialog button { white-space: nowrap; }
 
 
-/* === DeepSeek UI Unification Layer (Visual Polish, Modals & Controls) === */
-.lg-modal-backdrop,
-.lg-dialog-backdrop,
-dialog::backdrop {
-  background: rgba(15, 23, 42, 0.28) !important;
-  backdrop-filter: blur(4px);
+/* === DeepSeek UI Unification Layer (Glisse-native Modals & Form Controls) === */
+.lg-dialog-scrim,
+.lg-sheet-scrim {
+  background: rgba(15, 28, 52, 0.28) !important;
+  backdrop-filter: blur(5px);
 }
 .fp-dialog {
-  --lg-glass: rgba(255, 255, 255, 0.98) !important;
-  --lg-surface-radius: 20px;
+  --lg-glass: rgba(246, 250, 255, 0.96);
+  --lg-modal-radius: 20px;
 }
-.fp-dialog .lg-modal-panel,
-.fp-dialog .lg-sheet-panel,
-.fp-dialog [role="dialog"] {
-  max-height: calc(100dvh - 48px);
+.fp-dialog .lg-modal-card.lg-dialog-card.lg-glass {
   border-radius: 20px !important;
-  border: 1px solid var(--ds-hairline, #eae9e9) !important;
-  box-shadow: 0 20px 56px rgba(15, 23, 42, 0.14) !important;
+  border: 1px solid rgba(195, 204, 217, 0.75) !important;
+  box-shadow: 0 22px 60px rgba(15, 28, 52, 0.16) !important;
+  background: rgba(246, 250, 255, 0.96) !important;
 }
-.fp-dialog .lg-modal-header,
-.fp-dialog .lg-sheet-header {
-  position: sticky;
-  top: 0;
-  z-index: 6;
-  background: #ffffff !important;
-  border-bottom: 1px solid var(--ds-hairline, #eae9e9);
-  padding: 16px 20px 12px;
+.fp-dialog .lg-modal-bar.lg-sheet-bar {
+  position: relative !important;
+  inset: auto !important;
+  flex: none;
+  min-height: 52px;
+  padding: 12px 20px !important;
+  background: transparent !important;
+  border-bottom: 1px solid rgba(195, 204, 217, 0.45);
+  align-items: center;
 }
-.fp-dialog .lg-modal-footer,
-.fp-dialog .lg-sheet-footer {
-  position: sticky;
-  bottom: 0;
-  z-index: 5;
-  background: #ffffff !important;
-  border-top: 1px solid var(--ds-hairline, #eae9e9);
-  padding: 12px 20px;
+.fp-dialog .lg-modal-bar .lg-sheet-title {
+  font-size: 16px !important;
+  font-weight: 500 !important;
+  line-height: 24px !important;
+  color: var(--navy, #152443);
+}
+.fp-dialog .lg-modal-card:has(>.lg-modal-bar) .lg-modal-scroll {
+  --lg-edge-top-size: 0px !important;
+  overscroll-behavior: contain;
+  background: transparent !important;
+}
+.fp-dialog .lg-modal-card:has(>.lg-modal-bar) .lg-modal-body {
+  padding: 18px 20px !important;
+  scroll-padding-top: 16px !important;
+  background: transparent !important;
+}
+.model-settings-footer-actions {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid rgba(195, 204, 217, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.model-settings-footer-danger,
+.model-settings-footer-primary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.model-settings-footer-primary {
+  margin-left: auto;
+}
+.fp-btn-danger,
+.fp-dialog .fp-btn-danger {
+  color: #b42318 !important;
+  --lg-foreground: #b42318;
+}
+.fp-btn-danger:hover:not(:disabled),
+.fp-dialog .fp-btn-danger:hover:not(:disabled) {
+  background: rgba(180, 35, 24, 0.08) !important;
+  color: #912018 !important;
+}
+.fp-dialog .lg-modal-footer {
+  padding: 12px 20px 16px !important;
+  background: transparent !important;
+  border-top: 1px solid rgba(195, 204, 217, 0.45);
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  gap: 8px;
+  gap: 10px;
 }
 .fp-dialog .lg-input,
-.fp-dialog input[type="text"],
-.fp-dialog input[type="password"],
-.fp-dialog input[type="url"],
-.fp-dialog input[type="number"],
-.fp-dialog textarea {
-  border-radius: 10px !important;
+.fp-dialog textarea,
+.fp-dialog .fp-choice {
+  --lg-field-glass: #ffffff;
+  background: #ffffff !important;
+  border: 1px solid #d0dbe8 !important;
+  border-radius: 12px !important;
+  box-shadow: none !important;
+  color: var(--text, #1e232c);
 }
-.fp-shell button:disabled:not(.fp-brand):not(.git-refresh-btn) {
-  opacity: 0.72 !important;
-  background: #eef2f7 !important;
-  color: #7c8594 !important;
-  border-color: #dde4ee !important;
+.fp-dialog textarea {
+  resize: none !important;
+  padding: 10px 12px !important;
+}
+.fp-dialog .lg-input:focus-within,
+.fp-dialog textarea:focus {
+  border-color: var(--send, #4176e6) !important;
+  box-shadow: 0 0 0 3px rgba(65, 118, 230, 0.14) !important;
+  outline: none;
 }
 .project-path-head {
   display: flex;
@@ -487,13 +533,4 @@ dialog::backdrop {
   margin: 0 0 8px !important;
   color: var(--ds-ink-muted, #575757);
   font-size: 13px;
-}
-
-.fp-dialog :has(> .lg-sheet-title) {
-  position: sticky;
-  top: 0;
-  z-index: 10;
-  background: #ffffff !important;
-  border-bottom: 1px solid var(--ds-hairline, #eae9e9);
-  padding-bottom: 10px;
 }

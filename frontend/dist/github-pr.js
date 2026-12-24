@@ -1009,36 +1009,37 @@ export function createGitHubPR(React, glass, request, Choice) {
 
     function listView() {
       return h('div', {className: 'github-pr-body'},
-        forkSummary(),
-        h('div', {className: 'github-pr-toolbar'},
-          h('div', {className: 'github-pr-account'},
-            h('span', {className: 'gh-state open'}, '已连接'),
-            h('strong', null, '@' + (status?.account?.login || 'GitHub')),
-            repoName && h('code', null, repoName)),
-          h('div', {className: 'github-pr-toolbar-actions'},
-            btn('连接设置', () => { setError(''); setView('connect') },
-              {size: 'sm', disabled: locked}),
-            forkEnabled && btn('Fork 同步', () => {
-              setError('')
-              setForkError('')
-              setForkResult(null)
-              setView('fork')
-            }, {size: 'sm', disabled: locked,
-              title: '将上游仓库同步到个人 Fork（上游 → origin）'}),
-            btn('创建 PR', () => beginCreate(data?.head?.branch || ''),
-              {size: 'sm', disabled: locked || !repository}),
-            btn(listBusy ? '刷新中…' : '刷新', () => loadList(filter),
-              {size: 'sm', disabled: listBusy}))),
-        h('div', {className: 'github-pr-filter-row'},
-          h(SegmentedControl, {
-            items: [
-              {value: 'open', label: '打开'},
-              {value: 'closed', label: '已关闭'},
-              {value: 'all', label: '全部'},
-            ],
-            value: filter, onValueChange: changeFilter,
-            'aria-label': 'Pull Request 状态筛选',
-          })),
+        h('div', {className: 'github-pr-sticky-top'},
+          forkSummary(),
+          h('div', {className: 'github-pr-toolbar'},
+            h('div', {className: 'github-pr-account'},
+              h('span', {className: 'gh-state open'}, '已连接'),
+              h('strong', null, '@' + (status?.account?.login || 'GitHub')),
+              repoName && h('code', null, repoName)),
+            h('div', {className: 'github-pr-toolbar-actions'},
+              btn('连接设置', () => { setError(''); setView('connect') },
+                {size: 'sm', disabled: locked}),
+              forkEnabled && btn('Fork 同步', () => {
+                setError('')
+                setForkError('')
+                setForkResult(null)
+                setView('fork')
+              }, {size: 'sm', disabled: locked,
+                title: '将上游仓库同步到个人 Fork（上游 → origin）'}),
+              btn('创建 PR', () => beginCreate(data?.head?.branch || ''),
+                {size: 'sm', disabled: locked || !repository}),
+              btn(listBusy ? '刷新中…' : '刷新', () => loadList(filter),
+                {size: 'sm', disabled: listBusy}))),
+          h('div', {className: 'github-pr-filter-row'},
+            h(SegmentedControl, {
+              items: [
+                {value: 'open', label: '打开'},
+                {value: 'closed', label: '已关闭'},
+                {value: 'all', label: '全部'},
+              ],
+              value: filter, onValueChange: changeFilter,
+              'aria-label': 'Pull Request 状态筛选',
+            }))),
         notice && h('p', {className: 'github-pr-notice', role: 'status'}, notice),
         error && h('p', {className: 'git-error', role: 'alert'}, error),
         listBusy && !listLoaded
@@ -1054,6 +1055,9 @@ export function createGitHubPR(React, glass, request, Choice) {
                 ...listItems.map(pr => {
                   const ci = pr.checks ? ciMeta(ciState(pr.checks)) : null
                   const ciText = pr.checks ? ciSummaryText(pr.checks) : ''
+                  const hasStats = (pr.commits || 0) > 0 || (pr.changed_files || 0) > 0
+                    || (pr.additions || 0) > 0 || (pr.deletions || 0) > 0
+                  const hasLabels = (pr.labels || []).length > 0
                   return h('article', {key: pr.number, className: 'github-pr-card'},
                   h('div', {className: 'github-pr-card-row'},
                     h('button', {type: 'button', className: 'github-pr-card-main',
@@ -1066,11 +1070,11 @@ export function createGitHubPR(React, glass, request, Choice) {
                     h('div', {className: 'github-pr-card-meta'},
                       `@${pr.user?.login || 'unknown'} · ${pr.head?.ref || '?'} → ${pr.base?.ref || '?'}`
                       + ` · ${dateText(pr.updated_at)}`),
-                    h('div', {className: 'github-pr-card-stats'},
-                      h('span', null, `${pr.commits || 0} 个提交`),
-                      h('span', null, `${pr.changed_files || 0} 个文件`),
-                      h('span', {className: 'add'}, `+${pr.additions || 0}`),
-                      h('span', {className: 'del'}, `-${pr.deletions || 0}`),
+                    (hasStats || hasLabels) && h('div', {className: 'github-pr-card-stats'},
+                      hasStats && h('span', null, `${pr.commits || 0} 个提交`),
+                      hasStats && h('span', null, `${pr.changed_files || 0} 个文件`),
+                      hasStats && h('span', {className: 'add'}, `+${pr.additions || 0}`),
+                      hasStats && h('span', {className: 'del'}, `-${pr.deletions || 0}`),
                       ...(pr.labels || []).slice(0, 3).map(label =>
                         h('em', {key: label.name, className: 'github-pr-label'}, label.name)))),
                     pr.html_url && h('a', {className: 'git-link github-pr-open-link',
@@ -1089,8 +1093,7 @@ export function createGitHubPR(React, glass, request, Choice) {
           h('p', {className: 'git-error', role: 'alert'}, detailError),
           h('div', {className: 'github-pr-detail-actions'},
             btn('返回列表', () => { setView('list'); loadList(filter) }),
-            btn('重新连接', () => setView('connect')),
-            btn('关闭', closeDialog)))
+            btn('重新连接', () => setView('connect'))))
       }
       if (!detail?.pull) {
         return h('div', {className: 'github-pr-body'},
@@ -1120,9 +1123,12 @@ export function createGitHubPR(React, glass, request, Choice) {
           h('div', {className: 'github-pr-hero-meta'},
             h(UserLine, {user: pull.user, time: pull.created_at}),
             h('span', null, `${pull.head?.ref || '?'} → ${pull.base?.ref || '?'}`),
-            h('span', null, `${pull.commits || 0} 个提交 · ${pull.changed_files || 0} 个文件`),
-            h('span', {className: 'add'}, `+${pull.additions || 0}`),
-            h('span', {className: 'del'}, `-${pull.deletions || 0}`)),
+            ((pull.commits || 0) > 0 || (pull.changed_files || 0) > 0
+              || (pull.additions || 0) > 0 || (pull.deletions || 0) > 0)
+              && h(React.Fragment, null,
+                h('span', null, `${pull.commits || 0} 个提交 · ${pull.changed_files || 0} 个文件`),
+                h('span', {className: 'add'}, `+${pull.additions || 0}`),
+                h('span', {className: 'del'}, `-${pull.deletions || 0}`))),
           h('div', {className: 'github-pr-detail-buttons'},
             pull.state === 'open' && !pull.merged && btn(editing ? '收起编辑' : '编辑标题与描述',
               () => setEditing(value => !value), {size: 'sm', disabled: locked}),
@@ -1458,25 +1464,20 @@ export function createGitHubPR(React, glass, request, Choice) {
 
     let footer = null
     if (upstreamRequired) {
-      footer = h(React.Fragment, null,
-        btn('关闭', closeDialog, {disabled: busy}),
-        h(Button, {type: 'submit', form: 'github-upstream-configure-form', variant: 'filled',
-          loading: busy, disabled: busy || !upstreamUrl.trim()}, '保存并配置'))
+      footer = h(Button, {type: 'submit', form: 'github-upstream-configure-form', variant: 'filled',
+        loading: busy, disabled: busy || !upstreamUrl.trim()}, '保存并配置')
     } else if (view === 'connect') {
       if (loginPending) {
-        footer = h(React.Fragment, null,
-          btn('取消登录', () => cancelLogin(), {disabled: busy}))
+        footer = btn('取消登录', () => cancelLogin(), {disabled: busy})
       } else {
         const loggedIn = !!status?.connected
-        footer = h(React.Fragment, null,
-          btn('关闭', closeDialog, {disabled: busy}),
-          h(Button, {
-            type: 'button', variant: 'filled', loading: busy, disabled: busy,
-            onClick: () => beginLogin({
-              force: loggedIn,
-              username: loggedIn ? (status?.account?.login || '') : '',
-            }),
-          }, loggedIn ? '重新登录 GitHub' : '使用 GitHub 登录'))
+        footer = h(Button, {
+          type: 'button', variant: 'filled', loading: busy, disabled: busy,
+          onClick: () => beginLogin({
+            force: loggedIn,
+            username: loggedIn ? (status?.account?.login || '') : '',
+          }),
+        }, loggedIn ? '重新登录 GitHub' : '使用 GitHub 登录')
       }
     } else if (view === 'create') {
       footer = h(React.Fragment, null,
@@ -1487,18 +1488,13 @@ export function createGitHubPR(React, glass, request, Choice) {
             || createForm.base === createForm.head || !createForm.title.trim()},
         createForm.push ? '推送并创建 PR' : '创建 Pull Request'))
     } else if (view === 'fork') {
-      footer = h(React.Fragment, null,
-        btn('关闭', closeDialog, {disabled: closeBlocked}),
-        h(Button, {type: 'submit', form: 'github-fork-sync-form', variant: 'filled',
-          loading: forkBusy, disabled: forkBusy || !forkEnabled || !forkBranch},
-        '从上游同步到 Fork'))
+      footer = h(Button, {type: 'submit', form: 'github-fork-sync-form', variant: 'filled',
+        loading: forkBusy, disabled: forkBusy || !forkEnabled || !forkBranch},
+      '从上游同步到 Fork')
     } else if (view === 'detail') {
-      footer = h(React.Fragment, null,
-        btn('返回列表', () => { setView('list'); loadList(filter) }, {disabled: locked}),
-        btn('关闭', closeDialog, {disabled: closeBlocked}))
+      footer = btn('返回列表', () => { setView('list'); loadList(filter) }, {disabled: locked})
     } else {
-      footer = h(React.Fragment, null,
-        btn('关闭', closeDialog, {disabled: closeBlocked}))
+      footer = null
     }
 
     return h(Modal, {

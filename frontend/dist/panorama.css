@@ -12,11 +12,12 @@
 .pna button.primary{background:var(--accent);color:#ffffff;border-color:transparent}
 .pna button.primary:hover:enabled{background:#3566cf;color:#ffffff}
 .pna .danger{color:#ad3a33}
-.pna .model{flex:0 1 auto;max-width:220px;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pna .model{flex:0 1 auto;max-width:190px;min-width:108px;display:inline-flex;align-items:center;justify-content:space-between;gap:6px;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pna .model::after{content:"";flex:none;width:6px;height:6px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(45deg);margin:-2px 2px 0 2px;opacity:.72}
 .pna-note{padding:8px 14px;background:#fff5d9;color:#73541c;border-radius:12px;overflow:auto;max-height:120px}
 .pna-body{display:grid;grid-template-columns:minmax(0,1fr) clamp(315px,29vw,420px);flex:1;min-height:0;gap:14px}
-.pna-map,.pna fieldset{border:1px solid var(--ds-pill-border,#c3ccd9);border-radius:16px;display:flex;flex-direction:column;min-height:0;min-width:0;margin:0;padding:0;overflow:hidden;background:rgba(255,255,255,.92)}
-.pna-map{background:#f7faff radial-gradient(#d6e0ef 1px,transparent 1px) 0 0/18px 18px}
+.pna-map,.pna fieldset{border:1px solid rgba(195,204,217,.65);border-radius:16px;display:flex;flex-direction:column;min-height:0;min-width:0;margin:0;padding:0;overflow:hidden;background:rgba(255,255,255,.86);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px)}
+.pna-map{background:radial-gradient(rgba(148,173,210,.36) 1px,transparent 1px) 0 0/20px 20px;backdrop-filter:none;-webkit-backdrop-filter:none}
 .pna-space{min-height:0;flex:1;position:relative}
 .pna-tools{padding:12px;max-height:25%;overflow:auto}
 .pna-empty{height:100%;display:grid;place-content:center;justify-items:center;text-align:center;padding:18px;color:#455e80}

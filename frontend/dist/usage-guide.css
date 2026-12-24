@@ -28,10 +28,12 @@
   align-items: center;
   overflow: hidden;
   padding: clamp(20px, 3vw, 32px);
-  border: 1px solid var(--ds-hairline, #eae9e9);
+  border: 1px solid rgba(195, 204, 217, 0.65);
   border-radius: 20px;
-  background: rgba(255, 255, 255, 0.94);
-  box-shadow: 0 4px 18px rgba(21, 36, 67, 0.04);
+  background: rgba(255, 255, 255, 0.86);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: 0 6px 22px rgba(21, 36, 67, 0.05);
 }
 
 .fp-guide-hero-copy {
@@ -61,7 +63,8 @@
   letter-spacing: -.02em;
   white-space: normal;
   overflow: visible;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
+  word-break: normal;
   text-overflow: clip;
 }
 
@@ -152,15 +155,19 @@
   top: 0;
   z-index: 4;
   display: flex;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 6px;
   overflow-x: auto;
+  scrollbar-width: none;
   padding: 8px 12px;
-  border: 1px solid var(--ds-hairline, #eae9e9);
+  border: 1px solid rgba(195, 204, 217, 0.65);
   border-radius: 9999px;
-  background: rgba(255, 255, 255, 0.94);
+  background: rgba(255, 255, 255, 0.86);
   backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
 }
+.fp-guide-toc::-webkit-scrollbar { display: none; }
 .fp-guide-toc-title,
 .fp-guide-toc .fp-guide-back-top { display: none; }
 .fp-guide-toc button { flex: none; width: auto; padding: 6px 12px; border-radius: 9999px; white-space: nowrap; }
@@ -234,13 +241,16 @@
 }
 
 .fp-guide-section {
-  scroll-margin-top: 18px;
+  scroll-margin-top: 68px;
   padding: clamp(20px, 2.6vw, 30px);
-  border: 1px solid #ffffffd9;
-  border-radius: 24px;
-  background: #ffffffbf;
-  box-shadow: 0 12px 34px #3d609a0d;
+  border: 1px solid rgba(195, 204, 217, 0.65);
+  border-radius: 20px;
+  background: rgba(255, 255, 255, 0.86);
+  box-shadow: 0 8px 26px rgba(21, 36, 67, 0.05);
   backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 
 .fp-guide-section-head {
@@ -591,4 +601,9 @@
 @media (prefers-reduced-motion: reduce) {
   .fp-guide-page { scroll-behavior: auto; }
   .fp-guide-shortcuts button { transition: none; }
+}
+
+.fp-guide-toc button {
+  width: auto !important;
+  flex: 0 0 auto !important;
 }

@@ -101,6 +101,12 @@ export function conflictLockLabel(value) {
 }
 
 const modes = {manual: '逐条人工验收', auto: '自动合并'}
+function displayRepoName(value) {
+  const clean = String(value || '').trim().replace(/[\\/]+$/, '')
+  if (!clean) return ''
+  const parts = clean.split(/[\\/]/).filter(Boolean)
+  return parts.length > 2 || clean.length > 28 ? (parts.at(-1) || clean) : clean
+}
 const actionNames = {pause: '暂停', resume: '恢复', retry: '重试', skip: '跳过', terminate: '终止批次'}
 const actions = {
   processing: ['pause', 'terminate'],
@@ -433,7 +439,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
     const startBatch = async () => {
       if (!pullRepo || currentRepo.current !== pullRepo || !selectedPulls.length || batchBusy) return
       if (!autoTest || !autoPush) {
-        setError('批量处理前请开启自动测试和“测试通过后 commit 并 push”。')
+        setError('批量处理前请开启自动测试与自动提交推送。')
         return
       }
       const version = selection.current
@@ -889,8 +895,8 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
         h('div', {className: 'ca-config-foot'},
           h('div', {className: 'ca-checks'}, [
             ['自动选测改动文件', autoTest, setAutoTest],
-            ['测试通过后 commit 并 push 更新 PR', autoPush, setAutoPush],
-            ['人工验收合并后自动清理冲突工作树', autoCleanup, setAutoCleanup],
+            ['通过后自动提交并推送', autoPush, setAutoPush],
+            ['自动清理已合并工作树', autoCleanup, setAutoCleanup],
           ].map(([label, value, set]) => h('label', {key: label},
             h('input', {
               type: 'checkbox', checked: value,
@@ -904,8 +910,8 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
         h('div', {className: 'ca-pulls-head'},
           h('div', null,
             h('strong', null, '远端开放 PR'),
-            h('p', {title: pullRepo, style: {overflowWrap: 'anywhere'}}, pullRepo
-              ? `当前项目：${pullRepo}${pullRepoLabel ? ' · ' + pullRepoLabel : ''}`
+            h('p', {className: 'ca-pull-repo', title: pullRepo}, pullRepo
+              ? `当前项目：${displayRepoName(pullRepo)}${pullRepoLabel ? ' · ' + pullRepoLabel : ''}`
               : '请先在侧栏的「项目设置」中选择 Git 仓库。')),
           h('div', {className: 'ca-pulls-tools'},
             h(Button, {
@@ -993,7 +999,9 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
             h('strong', null, sessions.length ? '选择一个合并会话' : '暂无合并会话'),
             h('p', null, sessions.length
               ? '从列表打开会话，查看 PR 详情和执行记录。'
-              : '打开「远端 PR」，同步后选择需要处理的 PR。')),
+              : openPanel === 'pulls'
+                ? '选择一个远端 PR 或需求即可开始合并。'
+                : '点击上方「远端 PR」同步并选择待处理 PR。')),
           onOpenKanban && h(Button, {
             type: 'button', size: 'sm', onClick: onOpenKanban,
           }, '打开需求看板')),

@@ -10,9 +10,7 @@
   height: 100dvh;
   color: var(--ma-ink);
   overflow: hidden;
-  background:
-    radial-gradient(circle at 72% 8%, rgba(173, 207, 255, .34), transparent 31rem),
-    linear-gradient(145deg, rgba(246, 250, 255, .96), rgba(235, 244, 255, .92));
+  background: transparent;
 }
 
 .ma-roster {
@@ -387,9 +385,18 @@
 }
 
 .ma-view-switch {
-  --lg-segment-track: #dbe7f7;
+  --lg-segment-track: rgba(219, 231, 247, 0.85);
   --lg-segment-thumb: #ffffff;
+  --lg-segment-label: #152443;
+  --lg-foreground: #152443;
+  --lg-muted: #546177;
+  color: #152443;
   flex: none;
+}
+.ma-view-switch button,
+.ma-view-switch [role="radio"],
+.ma-view-switch .lg-tab-label {
+  color: #152443;
 }
 
 .ma-chat-panel-tools {
@@ -2236,7 +2243,21 @@ button.ma-subtask-event-main { cursor: pointer; }
 .ma-list-bottom { display:flex; justify-content:space-between; align-items:baseline; gap:8px; margin:8px 2px 2px; color:#56708e; font-size:14px }
 .ma-list-bottom > span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
 .ma-list-actions { flex:none }
-.ma-list-actions summary { cursor:pointer; color:#305991; font-size:14px; text-align:right }
+.ma-list-actions summary {
+  list-style: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  color: #305991;
+  font-size: 13px;
+  text-align: right;
+  white-space: nowrap;
+}
+.ma-list-actions summary::-webkit-details-marker { display: none; }
+.ma-list-actions summary::after {
+  margin-left: 2px;
+}
 .ma-show-roster { display:none }
 .ma-agent-action, .ma-status, .ma-roster-tabs button span { font-size:13px }
 .ma-roster-tabs button, .ma-roster-head p, .ma-empty p, .ma-composer-foot > span { font-size:14px }
@@ -2261,10 +2282,29 @@ button.ma-subtask-event-main { cursor: pointer; }
 .ma-session-info, .ma-setup {
   border-radius:18px; border:1px solid #d2e0f2; background:#ffffffcf; box-shadow:0 9px 28px #315d9009;
 }
-.ma-session-info summary { cursor:pointer; padding:15px 20px; font-size:16px; font-weight: 500; color:#28466d }
+.ma-session-info summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  padding: 7px 14px;
+  font-size: 13px;
+  font-weight: 500;
+  color: #28466d;
+}
+.ma-session-info summary::-webkit-details-marker { display: none; }
 .ma-session-info summary span {
-  display:inline-block; vertical-align:bottom; margin-left:16px; font-size:15px; font-weight:400; color:#586f90;
-  white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:calc(100% - 160px)
+  display: inline-block;
+  min-width: 0;
+  flex: 1 1 auto;
+  margin-left: 4px;
+  font-size: 12px;
+  font-weight: 400;
+  color: #586f90;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .ma-session-info[open] summary span { display:none }
 .ma-session-info .ma-context-grid { padding:0 18px 16px; gap:12px }
@@ -2861,6 +2901,7 @@ button.ma-subtask-event-main { cursor: pointer; }
 
 .ma-page.ma-view-collab {
   grid-template-columns: minmax(0, 1fr);
+  background: transparent;
 }
 
 .ma-page.ma-view-collab .ma-roster {
@@ -2877,6 +2918,7 @@ button.ma-subtask-event-main { cursor: pointer; }
   position: relative;
   display: flex;
   flex-direction: column;
+  background: transparent;
 }
 
 .ma-collab-stage {
@@ -2885,16 +2927,22 @@ button.ma-subtask-event-main { cursor: pointer; }
   width: 100%;
   height: 100%;
   position: relative;
+  background: transparent;
 }
 
 .ma-collab-top-switch {
-  position: relative;
-  display: flex;
-  justify-content: center;
-  padding: 10px 16px 6px;
-  flex-shrink: 0;
-  z-index: 25;
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 30;
   pointer-events: auto;
+  white-space: nowrap;
+  --lg-segment-track: rgba(219, 231, 247, 0.9);
+  --lg-segment-thumb: #ffffff;
+  --lg-segment-label: #152443;
+  --lg-foreground: #152443;
+  --lg-muted: #546177;
 }
 
 .ma-question-card,
@@ -3032,56 +3080,134 @@ button.ma-subtask-event-main { cursor: pointer; }
 .ma-shell {
   background: transparent;
 }
+.ma-roster {
+  padding: 14px 12px 12px !important;
+  background: rgba(255, 255, 255, 0.78) !important;
+  backdrop-filter: blur(12px) !important;
+  -webkit-backdrop-filter: blur(12px) !important;
+  border-right: 1px solid rgba(195, 204, 217, 0.65) !important;
+}
+.ma-roster h1 {
+  font-size: 20px !important;
+  margin: 0 0 2px !important;
+}
+.ma-concurrency-control {
+  margin: 10px 0 4px !important;
+  padding: 7px 10px !important;
+  gap: 4px !important;
+  background: rgba(255, 255, 255, 0.86) !important;
+  backdrop-filter: blur(12px) !important;
+  -webkit-backdrop-filter: blur(12px) !important;
+  border: 1px solid rgba(195, 204, 217, 0.65) !important;
+  box-shadow: 0 2px 10px rgba(21, 36, 67, 0.04) !important;
+}
+.ma-concurrency-head {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 8px !important;
+}
+.ma-concurrency-copy strong {
+  font-size: 13px !important;
+}
+.ma-concurrency-copy span {
+  font-size: 11px !important;
+}
+.ma-concurrency-control .fp-choice {
+  width: auto !important;
+  min-width: 88px !important;
+  height: 30px !important;
+  padding-inline: 10px 8px !important;
+  font-size: 12px !important;
+  flex: none !important;
+}
+.ma-roster-tabs {
+  margin: 8px 0 8px !important;
+}
 .ma-list-panel,
 .ma-panel,
-.ma-card {
-  background: rgba(255, 255, 255, 0.94) !important;
-  border: 1px solid var(--ds-hairline, #eae9e9) !important;
+.ma-card,
+.ma-session-info,
+.ma-setup {
+  background: rgba(255, 255, 255, 0.86) !important;
+  backdrop-filter: blur(12px) !important;
+  -webkit-backdrop-filter: blur(12px) !important;
+  border: 1px solid rgba(195, 204, 217, 0.65) !important;
   border-radius: 16px !important;
-  box-shadow: 0 2px 10px rgba(21, 36, 67, 0.04) !important;
+  box-shadow: 0 4px 16px rgba(21, 36, 67, 0.05) !important;
+}
+.ma-view-conversation .ma-workspace {
+  gap: 6px !important;
+  padding: 10px clamp(12px, 1.8vw, 22px) 12px !important;
+  overflow: hidden !important;
+}
+.ma-view-conversation .ma-session-head {
+  padding: 2px 2px 4px !important;
+  gap: 8px 10px !important;
+}
+.ma-view-conversation .ma-session-title h2 {
+  margin: 0 0 3px !important;
+  font-size: 18px !important;
+  line-height: 1.25 !important;
+}
+.ma-view-conversation .ma-session-meta {
+  font-size: 12px !important;
+  gap: 4px 10px !important;
 }
 .ma-chat-panel {
   display: flex;
   flex-direction: column;
-  flex: 1 1 auto !important;
-  min-height: 360px !important;
+  flex: 1 1 0 !important;
+  min-height: 0 !important;
 }
 .ma-thread {
-  flex: 1 1 auto !important;
-  min-height: 240px !important;
-}
-.ma-composer textarea {
-  min-height: 48px !important;
-  max-height: 132px !important;
+  flex: 1 1 0 !important;
+  min-height: 0 !important;
 }
 .ma-runtime-strip,
 .ma-session-info {
-  padding-block: 6px !important;
-  margin-block: 4px !important;
+  padding-block: 0 !important;
+  margin-block: 0 !important;
 }
 .ma-collab-stage {
-  padding-inline: 12px;
+  padding-inline: 0;
   box-sizing: border-box;
 }
 
 .ma-view-conversation .ma-chat-panel {
-  padding: 12px 16px 10px !important;
+  padding: 8px 14px 8px !important;
+  min-height: 0 !important;
+}
+.ma-view-conversation .ma-chat-panel > .ma-panel-head {
+  margin-bottom: 4px !important;
+  padding: 0 !important;
 }
 .ma-view-conversation .ma-messages {
   flex: 1 1 0 !important;
-  min-height: 220px !important;
-  overflow-y: auto;
+  min-height: 0 !important;
+  overflow-y: auto !important;
+  padding: 6px 4px 10px !important;
+  gap: 10px !important;
 }
 .ma-view-conversation .ma-composer {
   padding: 8px 12px !important;
-  margin-top: 6px !important;
+  margin-top: 4px !important;
 }
 .ma-view-conversation .ma-composer textarea {
   min-height: 44px !important;
   max-height: 108px !important;
+  padding: 4px 6px !important;
+}
+.ma-view-conversation .ma-composer-settings {
+  margin-top: 4px !important;
+  gap: 6px 12px !important;
+  font-size: 12px !important;
+}
+.ma-view-conversation .ma-composer-foot {
+  margin-top: 4px !important;
 }
 .ma-view-conversation .ma-workspace-done,
 .ma-view-conversation .ma-workspace-missing {
-  padding: 8px 12px !important;
-  margin-block: 4px !important;
+  padding: 6px 12px !important;
+  margin-block: 2px !important;
 }

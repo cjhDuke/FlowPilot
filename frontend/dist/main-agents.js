@@ -2930,12 +2930,6 @@ export function createMainAgents(React, glass, Choice) {
             h(Button, {
               type: 'button',
               size: 'sm',
-              variant: 'outline',
-              onClick: () => changeView('collab'),
-            }, '协作工作台'),
-            h(Button, {
-              type: 'button',
-              size: 'sm',
               onClick: syncRequirements,
               disabled: syncing,
             }, syncing ? '同步中…' : '同步需求'))),

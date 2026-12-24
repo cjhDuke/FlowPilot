@@ -429,7 +429,7 @@
 }
 .git-branch-context-name{
   padding:1px 6px;border-radius:6px;background:#e5effd;color:#24518b;
-  font:600 11px/1.55 "Cascadia Code",Consolas,monospace;white-space:normal;
+  font:500 11px/1.55 "Cascadia Code",Consolas,monospace;white-space:normal;
   overflow-wrap:anywhere;
 }
 .git-branch-context-note{min-width:0;overflow-wrap:anywhere}
@@ -629,7 +629,7 @@
 .gt-pin b{font-size:15px}
 .gt-dot.adjacent i{box-shadow:0 0 0 5px #5580c94d}
 .gt-fold{position:absolute;transform:translate(-50%,-50%);border:2px solid var(--track);color:var(--track);
- background:#fff;min-width:36px;padding:3px 6px;font:bold 12px/1.2 Consolas,monospace;border-radius:14px;cursor:pointer}
+ background:#fff;min-width:36px;padding:3px 6px;font:500 12px/1.2 Consolas,monospace;border-radius:14px;cursor:pointer}
 .gt-fold:hover{background:var(--track);color:white}
 .gt-children{display:flex;flex-wrap:wrap;align-items:center;gap:5px;margin-bottom:6px}
 .gt-dialog .git-detail{max-height:55vh}
@@ -690,7 +690,7 @@
   background:#e8f1ffe8;color:#2862c4;flex:none}
 .git-commit-branch-icon svg{width:17px;height:17px}
 .git-commit-branch-copy{display:grid;gap:2px;min-width:0}
-.git-commit-branch-copy code{font:600 15px/1.4 "Cascadia Code",Consolas,monospace;
+.git-commit-branch-copy code{font:500 15px/1.4 "Cascadia Code",Consolas,monospace;
   color:#1f59bd;overflow-wrap:anywhere}
 .git-commit-branch-copy span{font-size:12px;color:#687b94;overflow-wrap:anywhere}
 .git-commit-worktree{display:flex;align-items:center;gap:7px;min-width:0}
@@ -705,7 +705,7 @@
 .git-ignore-editor{display:grid;gap:8px;padding:10px;border:1px solid #d5e3f5;
   border-radius:14px;background:#f6faff;min-width:0}
 .git-ignore-editor-head{display:flex;align-items:baseline;justify-content:space-between;gap:10px}
-.git-ignore-editor-head strong{font:600 13px/1.4 "Cascadia Code",Consolas,monospace;color:#1f59bd}
+.git-ignore-editor-head strong{font:500 13px/1.4 "Cascadia Code",Consolas,monospace;color:#1f59bd}
 .git-ignore-editor-head small{font-size:11px;color:#70829a;overflow-wrap:anywhere;text-align:right}
 .git-ignore-text{width:100%;min-height:150px;max-height:32dvh;resize:vertical;
   font:13px/1.55 "Cascadia Code",Consolas,monospace;background:#fff}
@@ -1417,7 +1417,7 @@
 .github-pr-hero-title strong{font-size:17px;line-height:1.4;color:#172f52;overflow-wrap:anywhere}
 .github-pr-number{
   padding:2px 8px;border-radius:8px;background:#e8f1ff;color:var(--send, #4176e6);
-  font:600 12px/1.5 Consolas,monospace;
+  font:500 12px/1.5 Consolas,monospace;
 }
 .github-pr-hero-meta{display:flex;align-items:center;gap:9px;flex-wrap:wrap;font-size:11.5px;color:#5d7391}
 .github-pr-hero-meta>span:not(.add):not(.del){overflow-wrap:anywhere}
@@ -1806,47 +1806,295 @@
 
 
 /* === DeepSeek UI Unification Overrides (Git Tree, Kanban, PR & Conflict) === */
-.kanban-toolbar {
-  background: rgba(255, 255, 255, 0.92) !important;
-  border: 1px solid var(--ds-hairline, #eae9e9) !important;
+
+/* 1. Strict typography weight ceiling (<= 500) */
+:is(.collab-page, .git-view, .kanban-view, .github-pr-dialog, .gt-dialog, .gt-view-panel, .gt-context-menu) :is(h1, h2, h3, h4, strong, b, th) {
+  font-weight: 500;
+}
+
+/* 2. Unified pale-blue sky + translucent glass surface tokens */
+.kanban-toolbar,
+.kanban-card,
+.git-view-head,
+.git-panel,
+.git-detail,
+.gt-cards,
+.gt-view-panel {
+  background: rgba(255, 255, 255, 0.86) !important;
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(195, 204, 217, 0.65) !important;
   border-radius: 16px !important;
-  padding: 12px 16px !important;
-  box-shadow: 0 2px 10px rgba(21, 36, 67, 0.04) !important;
+  box-shadow: 0 4px 16px rgba(21, 36, 67, 0.05) !important;
+}
+
+/* 3. Kanban toolbar: clean 2-row left/right alignment, no stray blank space */
+.kanban-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 14px !important;
+}
+.kanban-toolbar-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.kanban-toolbar-row + .kanban-toolbar-row {
+  padding-top: 8px;
+  border-top: 1px solid rgba(195, 204, 217, 0.42);
+}
+.kanban-summary {
+  flex: 1 1 240px;
+  min-width: 0;
 }
 .kanban-toolbar-context,
 .kanban-toolbar-buttons {
-  margin-left: 0 !important;
-  justify-content: flex-start !important;
+  margin-left: auto !important;
+  justify-content: flex-end !important;
+  flex-wrap: wrap;
+  gap: 8px;
 }
-.kanban-toolbar-row {
-  justify-content: space-between;
+.kanban-search {
+  flex: 1 1 260px;
+  min-width: 200px;
+  max-width: 460px;
 }
 .kanban-card {
-  background: #ffffff !important;
-  border: 1px solid var(--ds-hairline, #eae9e9) !important;
-  border-radius: 14px !important;
-  box-shadow: 0 1px 4px rgba(21, 36, 67, 0.04) !important;
+  padding: 12px 13px 10px;
+  box-shadow: 0 3px 12px rgba(21, 36, 67, 0.04) !important;
 }
+.kanban-card:hover {
+  border-color: rgba(65, 118, 230, 0.35) !important;
+  box-shadow: 0 6px 18px rgba(21, 36, 67, 0.07) !important;
+}
+/* Kanban card footer: single-row space-between for assignee + [Main Agent] [<] [>] */
 .kanban-card-foot {
   display: flex !important;
   align-items: center !important;
   justify-content: space-between !important;
+  flex-wrap: nowrap !important;
+  gap: 8px !important;
+  margin-top: 9px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(195, 204, 217, 0.38);
+  min-width: 0;
+}
+.kanban-assignee {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.kanban-assignee small {
+  max-width: none;
+}
+.kanban-card-actions {
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
+  gap: 5px;
+  margin-left: auto;
+}
+.kanban-card-actions .kanban-move {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: 0;
+  flex: none;
+}
+.kanban-card-foot .kanban-claim-btn {
+  white-space: nowrap;
+  flex: none;
+  padding: 0 9px;
+}
+
+/* 4. Git view header & floating actionbar: airy, balanced, baseline dropdown unclipped */
+.git-view-head {
+  padding: 8px 14px !important;
+  gap: 10px 14px;
+}
+.git-repo-line {
+  gap: 8px;
+  flex: 1 1 320px;
+}
+.git-integration {
+  width: auto;
+  min-width: 210px;
+  max-width: 268px;
+  flex: 0 1 auto;
+}
+.git-integration .fp-choice {
+  width: 100%;
+  min-width: 210px;
+}
+.git-head {
+  background: rgba(65, 118, 230, 0.1);
+  color: #4176e6;
+  font-weight: 500;
+}
+.git-upstream,
+.git-dirty {
+  border: 1px solid rgba(195, 204, 217, 0.45);
+}
+.gt-actionbar {
+  position: absolute;
+  z-index: 20;
+  top: 12px;
+  left: 16px;
+  max-width: calc(100% - 32px);
+  padding: 4px 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.86);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(195, 204, 217, 0.65);
+  box-shadow: 0 4px 14px rgba(21, 36, 67, 0.06);
+}
+.gt-actionbar button {
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.gt-key {
+  top: 56px;
+  left: 20px;
+}
+.gt-controls,
+.gt-tools,
+.gt-browser {
+  background: rgba(255, 255, 255, 0.86);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(195, 204, 217, 0.65);
+  box-shadow: 0 4px 14px rgba(21, 36, 67, 0.06);
+}
+
+/* 5. Branch & worktree floating panel: never covered by top toolbar, no right clipping */
+.gt-cards {
+  position: absolute;
+  z-index: 35 !important;
+  top: 62px;
+  right: 16px;
+  bottom: 72px;
+  width: min(352px, calc(100% - 32px));
+  max-height: calc(100% - 134px);
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 12px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 8px;
+}
+.gt-cards-head {
+  position: sticky;
+  top: -12px;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: -12px -12px 2px;
+  padding: 10px 12px;
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(12px);
+  border-bottom: 1px solid rgba(195, 204, 217, 0.45);
+}
+.gt-cards-head > div {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+}
+.gt-cards-head strong {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--navy, #152443);
+}
+.gt-cards-head small {
+  font-size: 10.5px;
+  color: #667a95;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.gt-card {
+  min-width: 0;
+  background: rgba(247, 250, 255, 0.85);
+  border: 1px solid rgba(195, 204, 217, 0.55);
+  border-radius: 14px;
+  padding: 10px 11px;
+  gap: 7px;
+  overflow: hidden;
+}
+.gt-card.selected {
+  border-color: rgba(65, 118, 230, 0.55);
+  background: rgba(235, 242, 255, 0.72);
+}
+.gt-card > div,
+.gt-card .gt-name,
+.gt-card .gt-wt {
+  min-width: 0;
+}
+.gt-card .gt-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.gt-card .gt-hash {
+  flex: none;
+  max-width: 88px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+.gt-wt {
+  width: 100%;
+  min-width: 0;
+  overflow: hidden;
+}
+.gt-wt span {
+  min-width: 0;
+  overflow: hidden;
+}
+.gt-wt b,
+.gt-wt small {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.gt-card-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
   flex-wrap: wrap;
   gap: 6px;
+  padding-top: 2px;
 }
-.git-view-head {
-  background: rgba(255, 255, 255, 0.92) !important;
-  border: 1px solid var(--ds-hairline, #eae9e9) !important;
-  border-radius: 16px !important;
-  padding: 10px 14px !important;
-  box-shadow: 0 2px 10px rgba(21, 36, 67, 0.04) !important;
+.gt-card-actions button,
+.gt-card-actions .lg-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  min-height: 26px;
+  padding: 0 9px;
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex: 0 0 auto;
+  border-radius: 999px;
 }
 .git-panel {
-  z-index: 30 !important;
-  background: rgba(255, 255, 255, 0.96) !important;
-  border: 1px solid var(--ds-hairline, #eae9e9) !important;
-  border-radius: 16px !important;
-  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.1) !important;
+  z-index: 30;
 }
 .git-panel * {
   min-width: 0;
@@ -1858,16 +2106,80 @@
   white-space: nowrap;
   display: block;
 }
-.git-detail {
-  background: #ffffff !important;
-  border: 1px solid var(--ds-hairline, #eae9e9) !important;
-  border-radius: 16px !important;
-  padding: 16px !important;
-  box-shadow: 0 2px 10px rgba(21, 36, 67, 0.04) !important;
+
+/* 6. View settings popover: capped height so it never covers the bottom-right button */
+.gt-view-panel {
+  z-index: 70 !important;
+  max-height: min(68dvh, 520px) !important;
+  overflow-y: auto;
+  overflow-x: hidden;
 }
-.git-history-list,
-.git-graph-row {
+
+/* 7. Commit history mode: single-line truncated subject, zero horizontal scrollbar */
+.git-history {
+  overflow: hidden;
+}
+.git-graph-scroll {
+  overflow-y: auto;
   overflow-x: hidden !important;
+}
+.git-graph.history {
+  width: 100%;
+  min-width: 0 !important;
+}
+.git-graph-row {
+  grid-template-columns: var(--git-graph-width) minmax(0, 1fr) auto;
+  overflow: hidden !important;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+.git-row-main {
+  min-width: 0;
+  overflow: hidden;
+}
+.git-row-subject {
+  min-width: 0;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+  white-space: nowrap !important;
+}
+.git-row-refs {
+  max-width: 240px;
+  overflow: hidden;
+}
+.git-detail {
+  padding: 16px !important;
+  border-radius: 16px !important;
+}
+
+/* 8. GitHub PR dialog: sticky filter/toolbar & clean aligned footer */
+.github-pr-body {
+  padding-top: 0;
+}
+.github-pr-sticky-top {
+  position: sticky;
+  top: 0;
+  z-index: 6;
+  display: grid;
+  gap: 8px;
+  padding: 8px 0 8px;
+  background: rgba(246, 250, 255, 0.94);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border-bottom: 1px solid rgba(195, 204, 217, 0.45);
+}
+.github-pr-dialog .lg-modal-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.github-pr-dialog .lg-modal-footer .lg-button,
+.git-action-dialog .lg-modal-footer .lg-button {
+  flex: 0 0 auto;
+  min-width: 76px;
+  white-space: nowrap;
 }
 .github-pr-ci-details {
   margin-top: 8px;
@@ -1878,9 +2190,57 @@
   color: var(--send, #4176e6);
   padding: 4px 0;
 }
+
+/* 9. Conflict / merge checkboxes wrap cleanly without hitting the right edge */
 .ca-config-checks,
 .ca-options-row {
   display: flex;
   flex-wrap: wrap;
   gap: 8px 16px;
+  min-width: 0;
+}
+.git-force,
+.gt-agent-toggle,
+.github-pr-check-option {
+  max-width: 100%;
+  box-sizing: border-box;
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+}
+.gt-conflict-body .git-force,
+.git-operation-form .git-force {
+  display: flex !important;
+  align-items: flex-start;
+  justify-content: flex-start;
+  gap: 8px !important;
+  width: 100%;
+  white-space: normal;
+  line-height: 1.5;
+}
+
+/* Mobile / narrow viewport safeguards */
+@media (max-width: 640px) {
+  .git-integration {
+    min-width: 150px;
+    max-width: 100%;
+  }
+  .kanban-card-foot {
+    flex-wrap: wrap !important;
+  }
+  .gt-cards {
+    top: 56px;
+    right: 10px;
+    bottom: 68px;
+    width: calc(100% - 20px);
+    max-height: calc(100% - 124px);
+  }
+}
+
+.gt-cards > * {
+  flex-shrink: 0;
+}
+.gt-cards .gt-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }

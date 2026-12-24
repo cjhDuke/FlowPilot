@@ -331,8 +331,7 @@ export function createMainAgentRules(React, glass, Choice) {
                 }))))),
           ),
         h('div', {className: 'mar-editor-actions'},
-          error ? h('span', {className:'mar-save-error', role:'alert'}, error)
-            : h('span', null, '用于新会话与子任务分派。'),
+          error && h('span', {className:'mar-save-error', role:'alert'}, error),
           h('div', null,
             h(Button, {type: 'button', size: 'sm', onClick: onCancel}, '取消'),
             h(Button, {type: 'submit', size: 'sm', variant: 'filled'}, '保存规则'))))))
@@ -784,14 +783,9 @@ export function createMainAgentRules(React, glass, Choice) {
                   value: draft.expected_output || '',
                   onChange: event => changed('expected_output')(event.target.value),
                   placeholder: '例如：方案与任务拆分',
-                }))),
-
-            h('div', {className: 'mar-drawer-rule-note'},
-              h('strong', null, '选择顺序'),
-              h('span', null, '按首选与备选顺序分派'))),
+                })))),
 
           h('footer', {className: 'mar-route-drawer-foot'},
-            h('span', null, '修改会在下一次发送主 Agent 消息时生效。'),
             h('div', null,
               h(Button, {type: 'button', onClick: onCancel}, '取消'),
               h(Button, {type: 'submit', variant: 'filled'}, '保存任务路由'))))))
@@ -866,7 +860,7 @@ export function createMainAgentRules(React, glass, Choice) {
           h('label', null, '来源', h('input', {type: 'text', maxLength: 60, value: values.source, onChange: event => change('source')(event.target.value), placeholder: '例如 OpenAI、Anthropic、DeepSeek'})),
           h('div', {className: 'mar-editor-grid'}, h('label', null, '工作区权限', h(Choice, {value: values.main_mode, items: MODE_ITEMS, onValueChange: change('main_mode')})), h('label', null, '计费方式', h(Choice, {value: values.billing, items: BILLING_ITEMS, onValueChange: change('billing')}))),
           h('div', {className: 'mar-score-editor'}, ...['aesthetic', 'cost', 'intelligence'].map((field, i) => h('label', {key: field}, ['审美', '成本', '智力'][i], h('input', {type: 'number', min: 1, max: 10, value: values[field] ?? '', placeholder: '可选 1–10', onChange: event => change(field)(event.target.value === '' ? null : Math.max(1, Math.min(10, Number(event.target.value))))})))),
-          h('footer', {className: 'mar-editor-actions'}, h('span', null, ''), h('div', null, h(Button, {type: 'button', size: 'sm', onClick: onClose}, '取消'), h(Button, {type: 'submit', size: 'sm', variant: 'filled', disabled: saving}, saving ? '创建中…' : '创建预设'))))))
+          h('footer', {className: 'mar-editor-actions'}, h('div', null, h(Button, {type: 'button', size: 'sm', onClick: onClose}, '取消'), h(Button, {type: 'submit', size: 'sm', variant: 'filled', disabled: saving}, saving ? '创建中…' : '创建预设'))))))
   }
 
   function ExecutorPicker({open, catalog, adding, onClose, onAdd, onCreatePreset}) {
@@ -922,20 +916,24 @@ export function createMainAgentRules(React, glass, Choice) {
                     h('span', {className: `mar-kind mar-kind-${item.kind}`},
                       item.kind === 'api' ? 'API' : 'CLI'),
                     h('div', {className: 'mar-candidate-copy'},
-                      h('strong', null, item.name),
+                      h('div', {className: 'mar-candidate-title'},
+                        h('strong', null, item.name),
+                        item.added && h('span', {className: 'mar-added'}, '已加入')),
                       h('small', null, detail),
                       h('em', {className: item.available ? 'ready' : ''},
                         item.available ? '本机可调用' : (item.reason || '当前未就绪'))),
-                    item.kind === 'cli' && h('div', {className: 'mar-candidate-actions'}, h(Button, {type: 'button', size: 'sm', onClick: () => onCreatePreset(item)}, '＋ 新建预设')) ,
-                    item.added
-                      ? h('span', {className: 'mar-added'}, '已加入')
-                      : h(Button, {
-                          type: 'button',
-                          size: 'sm',
-                          variant: 'filled',
-                          disabled: !!adding,
-                          onClick: () => onAdd(item),
-                        }, adding === keyOf(item) ? '添加中…' : '加入规则表'))
+                    h('div', {className: 'mar-candidate-actions'},
+                      item.kind === 'cli' && h('button', {
+                        type: 'button',
+                        className: 'mar-btn-ghost',
+                        onClick: () => onCreatePreset(item),
+                      }, '＋ 新建预设'),
+                      !item.added && h('button', {
+                        type: 'button',
+                        className: 'mar-btn-outline',
+                        disabled: !!adding,
+                        onClick: () => onAdd(item),
+                      }, adding === keyOf(item) ? '添加中…' : '加入规则表')))
                 })
               : h('p', {className: 'mar-candidate-empty'}, '当前没有检测到可添加的项。'))))))
   }
@@ -944,8 +942,8 @@ export function createMainAgentRules(React, glass, Choice) {
     return h('section', {className: 'mar-modules-panel'},
       h('div', {className: 'mar-section-head'},
         h('div', null,
-          h('h2', null, '全局硬约束')),
-        h('span', null, '适用于所有子任务')),
+          h('h2', null, '全局硬约束'),
+          h('p', null, '适用于所有子任务'))),
       h('div', {className: 'mar-module-grid'},
         ...modules.map(module => h('article', {
           className: `mar-module${module.enabled ? '' : ' disabled'}${module.kind === 'legacy' ? ' legacy' : ''}`,

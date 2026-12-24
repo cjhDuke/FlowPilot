@@ -1235,8 +1235,13 @@ export function createGitTree(React, glass, request, Choice) {
       preview.reason && h('p', {className: 'git-op-warning'}, preview.reason),
       previewError && h('p', {className: 'git-error', role: 'alert'}, previewError),
       previewBusy && h('p', {className: 'gt-virtual-busy'}, '正在执行 Git 操作…')),
-      panel && h('div', {className: 'gt-cards'},
-        h('div', {className: 'gt-caption'}, '全部本地分支与工作树 · 点击定位 · 点击编号查看提交'),
+      panel && h('div', {className: 'gt-cards', role: 'region', 'aria-label': '分支与工作树'},
+        h('div', {className: 'gt-cards-head'},
+          h('div', null,
+            h('strong', null, '分支与工作树'),
+            h('small', null, '点击定位 · 点击编号查看提交')),
+          btn(null, () => setPanel(false), {size: 'sm', icon: icons.close,
+            'aria-label': '关闭分支与工作树面板'})),
         branches.map(card),
         data.worktrees.filter(w => !branches.some(l => l.branch === w.branch)
           && !foldedNames.has(w.branch)).map(w =>
@@ -1780,11 +1785,12 @@ export function createGitTree(React, glass, request, Choice) {
       const spaceAbove = rect.top - 18
       const openAbove = spaceBelow < 360 && spaceAbove > spaceBelow
       const available = openAbove ? spaceAbove : spaceBelow
+      const viewportCap = Math.min(520, Math.round(window.innerHeight * 0.68))
       setViewAnchor({
         left,
         top: openAbove ? null : rect.bottom + 8,
         bottom: openAbove ? window.innerHeight - rect.top + 8 : null,
-        maxHeight: `${Math.max(180, Math.min(720, available))}px`,
+        maxHeight: `${Math.max(180, Math.min(viewportCap, available))}px`,
       })
       setViewOpen(value => !value)
     }
@@ -3210,8 +3216,8 @@ export function createGitTree(React, glass, request, Choice) {
         role: 'status',
         style: {
           display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap',
-          padding: '8px 14px', margin: '0 14px 8px', borderRadius: '10px',
-          background: 'rgba(59, 130, 246, 0.08)', border: '1px solid rgba(59, 130, 246, 0.25)',
+          padding: '8px 14px', margin: '0 14px 8px', borderRadius: '12px',
+          background: 'rgba(65, 118, 230, 0.08)', border: '1px solid rgba(65, 118, 230, 0.22)',
           fontSize: '13px',
         },
       },
