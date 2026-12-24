@@ -43,7 +43,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
   const UnifiedSettings = createUnifiedSettings(React, glass, ModelSettingsForm)
   const useProjectSettings = createProjectSettings(React, glass, request, Choice)
   const Kanban=createKanban(React,glass,request,Choice)
-  const Panorama=createPanorama(React,request,Choice)
+  const Panorama=createPanorama(React,request,Choice,glass)
   const GitTree=createGitTree(React,glass,request,Choice)
   const ConflictAgent=createConflictAgent(React,glass,Choice,workbenchRequest,request)
   const {useConflictSessions, ReviewNotice}=createConflictFeedback(React,glass,workbenchRequest)

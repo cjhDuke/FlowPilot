@@ -3211,3 +3211,37 @@ button.ma-subtask-event-main { cursor: pointer; }
   padding: 6px 12px !important;
   margin-block: 2px !important;
 }
+
+.ma-session-info summary {
+  white-space: nowrap !important;
+  overflow: hidden;
+}
+.ma-session-info-title {
+  flex: 0 0 auto !important;
+  white-space: nowrap !important;
+  font-weight: 500;
+  color: var(--navy, #152443);
+}
+.ma-roster-head {
+  flex-wrap: wrap !important;
+  gap: 8px !important;
+}
+.ma-roster-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: nowrap;
+  width: 100%;
+  flex: 1 0 100%;
+}
+.ma-roster-head-actions > * {
+  flex: 1 1 0;
+  min-width: 0;
+}
+.ma-roster-segmented {
+  width: 100%;
+  margin: 8px 0 10px;
+  --lg-segment-label: #152443;
+  --lg-foreground: #152443;
+  --lg-segment-thumb: #ffffff;
+}

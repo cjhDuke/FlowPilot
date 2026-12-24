@@ -522,7 +522,7 @@
   align-items: center;
   gap: 12px 14px;
   padding: 14px 20px;
-  grid-template-columns: minmax(150px, 1.35fr) minmax(120px, 1.1fr) minmax(68px, 0.52fr) minmax(76px, 0.65fr) 108px auto;
+  grid-template-columns: minmax(180px, 1.4fr) minmax(160px, 1.2fr) 92px 88px 112px 96px;
   font-size: 14px;
   border-top: 1px solid var(--mar-hairline);
 }
@@ -542,8 +542,11 @@
 }
 
 .mar-ident {
-  display: inline-flex;
+  display: flex;
   align-items: center;
+  justify-content: flex-start;
+  justify-self: start;
+  width: 100%;
   gap: 10px;
   min-width: 0;
   padding: 0;
@@ -2136,4 +2139,10 @@
     max-height: 100dvh;
     border-radius: 0;
   }
+}
+
+.mar-tabs-segmented {
+  --lg-segment-label: #152443;
+  --lg-foreground: #152443;
+  --lg-segment-thumb: #ffffff;
 }

@@ -2930,6 +2930,12 @@ export function createMainAgents(React, glass, Choice) {
             h(Button, {
               type: 'button',
               size: 'sm',
+              variant: view === 'collab' ? 'filled' : undefined,
+              onClick: () => changeView('collab'),
+            }, '协作工作台'),
+            h(Button, {
+              type: 'button',
+              size: 'sm',
               onClick: syncRequirements,
               disabled: syncing,
             }, syncing ? '同步中…' : '同步需求'))),
@@ -2946,21 +2952,33 @@ export function createMainAgents(React, glass, Choice) {
               onValueChange: updateConcurrencyLimit,
             })),
           concurrencyError && h('p', {className: 'ma-concurrency-error', role: 'alert'}, concurrencyError)),
-        h('div', {className: 'ma-roster-tabs', role: 'tablist', 'aria-label': '主 Agent 会话范围'},
-          h('button', {
-            type: 'button',
-            role: 'tab',
-            className: showArchived ? '' : 'active',
-            'aria-selected': !showArchived,
-            onClick: () => switchArchiveView(false),
-          }, '会话 ', h('span', null, activeCount)),
-          h('button', {
-            type: 'button',
-            role: 'tab',
-            className: showArchived ? 'active' : '',
-            'aria-selected': showArchived,
-            onClick: () => switchArchiveView(true),
-          }, '已归档 ', h('span', null, archivedCount))),
+        SegmentedControl
+          ? h(SegmentedControl, {
+              className: 'ma-roster-segmented',
+              size: 'md',
+              'aria-label': '主 Agent 会话范围',
+              value: showArchived ? 'archived' : 'active',
+              onValueChange: value => switchArchiveView(value === 'archived'),
+              items: [
+                {value: 'active', label: `会话 ${activeCount}`},
+                {value: 'archived', label: `已归档 ${archivedCount}`},
+              ],
+            })
+          : h('div', {className: 'ma-roster-tabs', role: 'tablist', 'aria-label': '主 Agent 会话范围'},
+              h('button', {
+                type: 'button',
+                role: 'tab',
+                className: showArchived ? '' : 'active',
+                'aria-selected': !showArchived,
+                onClick: () => switchArchiveView(false),
+              }, '会话 ', h('span', null, activeCount)),
+              h('button', {
+                type: 'button',
+                role: 'tab',
+                className: showArchived ? 'active' : '',
+                'aria-selected': showArchived,
+                onClick: () => switchArchiveView(true),
+              }, '已归档 ', h('span', null, archivedCount))),
         (completedWorkspaceTargets.length > 0 || completedConversationTargets.length > 0) && h('section', {
           className: 'ma-batch-cleanup',
           'aria-label': '批量清除已完成内容',
@@ -3180,7 +3198,9 @@ export function createMainAgents(React, glass, Choice) {
                       }, rebindBusy ? '换绑中…' : '确认换绑'))))),
               detailLoading && !detail && h('div', {className:'ma-loading'}, '正在读取会话…'),
               h('details', {key:'info-'+selected.id,className:'ma-session-info'},
-                h('summary', null, '需求与工作区',h('span', null, requirement.detail || leafName(selected.worktree_path))),
+                h('summary', null,
+                  h('strong', {className: 'ma-session-info-title'}, '需求与工作区'),
+                  h('span', null, requirement.detail || leafName(selected.worktree_path))),
                 h('div', {className: 'ma-context-grid'},
                   h('article', {className: 'ma-context-card'},
                     h('span', null, '需求'),

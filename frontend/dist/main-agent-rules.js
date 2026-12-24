@@ -130,7 +130,7 @@ function modulePayload(module) {
 export function createMainAgentRules(React, glass, Choice) {
   const h = React.createElement
   const {useCallback, useEffect, useMemo, useState} = React
-  const {Button} = glass
+  const {Button, SegmentedControl} = glass
 
   const CliModelField = createCliModelField(React)
   const tabIcons = {
@@ -1394,13 +1394,25 @@ export function createMainAgentRules(React, glass, Choice) {
         h('span', null, notice), h('button', {type: 'button', onClick: () => setNotice('')}, '×')),
 
       h('div', {className:'mar-toolbar'},
-        h('div', {className:'mar-tabs', role:'tablist', 'aria-label':'主 Agent 规则分层'},
-          ...[['capabilities','执行器'],['routes','子任务路由'],['tools','项目工具']].map(([key,label]) =>
-            h('button', {
-              key, type:'button', role:'tab', className:tab === key ? 'active' : '',
-              'aria-selected':tab === key, onClick:()=>setTab(key),
-            }, h('svg', {viewBox:'0 0 24 24', width:17, height:17, fill:'none', stroke:'currentColor',
-              strokeWidth:1.8, strokeLinejoin:'round', 'aria-hidden':true}, h('path', {d:tabIcons[key]})), label)))),
+        SegmentedControl
+          ? h(SegmentedControl, {
+              className: 'mar-tabs-segmented',
+              size: 'lg',
+              'aria-label': '主 Agent 规则分层',
+              value: tab,
+              onValueChange: setTab,
+              items: [
+                {value: 'capabilities', label: '执行器'},
+                {value: 'routes', label: '子任务路由'},
+                {value: 'tools', label: '项目工具'},
+              ],
+            })
+          : h('div', {className:'mar-tabs', role:'tablist', 'aria-label':'主 Agent 规则分层'},
+              ...[['capabilities','执行器'],['routes','子任务路由'],['tools','项目工具']].map(([key,label]) =>
+                h('button', {
+                  key, type:'button', role:'tab', className:tab === key ? 'active' : '',
+                  'aria-selected':tab === key, onClick:()=>setTab(key),
+                }, label)))),
 
       tab === 'capabilities'
         ? h(React.Fragment, null,

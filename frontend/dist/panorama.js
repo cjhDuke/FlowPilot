@@ -18,8 +18,9 @@ function attachment(file){
   })
 }
 
-export function createPanorama(React,request,Choice){
+export function createPanorama(React,request,Choice,glass){
   const {createElement:h,useState,useEffect,useRef}=React
+  const SegmentedControl = glass?.SegmentedControl
   const Canvas=createPanoramaCanvas(React)
   const option=([value,label])=>h('option',{key:value,value},label)
   const button=(label,onClick,disabled=false,className='')=>h('button',{type:'button',onClick,disabled,className},label)
@@ -171,7 +172,16 @@ export function createPanorama(React,request,Choice){
           editing?h(Editor,{node:editing,nodes,save,cancel:()=>edit(null),
             remove:nodes.some(n=>n.id===editing.id)&&!plan.links[editing.id]?()=>act('edit',{nodes:nodes.filter(n=>n.id!==editing.id)}):null}):
           h(React.Fragment,null,
-            h('nav',null,['对话','详情','确认','历史'].map(t=>h('button',{key:t,disabled:!!past&&t!=='历史',className:t===tab?'active':'',onClick:()=>setTab(t)},t))),
+            SegmentedControl
+              ? h(SegmentedControl, {
+                  className: 'pna-tabs-segmented',
+                  size: 'md',
+                  'aria-label': '需求分析视图',
+                  value: tab,
+                  onValueChange: v => { if (!(past && v !== '历史')) setTab(v) },
+                  items: ['对话','详情','确认','历史'].map(t => ({value: t, label: t, disabled: !!past && t !== '历史'})),
+                })
+              : h('nav',null,['对话','详情','确认','历史'].map(t=>h('button',{key:t,disabled:!!past&&t!=='历史',className:t===tab?'active':'',onClick:()=>setTab(t)},t))),
             tab==='对话'?messages:tab==='确认'?review:tab==='历史'?history:
               h('div',{className:'pna-scroll'},focus?h(React.Fragment,null,details(focus),
                 h('div',{className:'pna-row'},button('编辑',()=>edit(focus)),button('局部讨论',()=>setTab('对话')),

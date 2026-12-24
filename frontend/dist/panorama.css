@@ -53,3 +53,10 @@
  .pna header small{max-width:70vw}
  .fp-inset:has(.pna){overflow:auto;height:100dvh}
 }
+
+.pna-tabs-segmented {
+  width: 100%;
+  --lg-segment-label: #152443;
+  --lg-foreground: #152443;
+  --lg-segment-thumb: #ffffff;
+}
