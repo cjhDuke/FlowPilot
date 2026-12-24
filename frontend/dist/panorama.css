@@ -12,7 +12,7 @@
 .pna button.primary{background:var(--accent);color:#ffffff;border-color:transparent}
 .pna button.primary:hover:enabled{background:#3566cf;color:#ffffff}
 .pna .danger{color:#ad3a33}
-.pna .model{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pna .model{flex:0 1 auto;max-width:220px;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pna-note{padding:8px 14px;background:#fff5d9;color:#73541c;border-radius:12px;overflow:auto;max-height:120px}
 .pna-body{display:grid;grid-template-columns:minmax(0,1fr) clamp(315px,29vw,420px);flex:1;min-height:0;gap:14px}
 .pna-map,.pna fieldset{border:1px solid var(--ds-pill-border,#c3ccd9);border-radius:16px;display:flex;flex-direction:column;min-height:0;min-width:0;margin:0;padding:0;overflow:hidden;background:rgba(255,255,255,.92)}
@@ -38,7 +38,7 @@
 @container (max-width:600px){.pna-space .pnc-canvas-tip{display:none}}
 .pna .user{margin-left:22px;background:#e3edff;color:#1f4c9f}
 .pna-compose{border:1px solid #bdcce2;border-radius:14px;padding:10px}
-.pna textarea,.pna-form input:not([type=checkbox]),.pna-form select{width:100%;resize:vertical;display:block}
+.pna textarea,.pna-form input:not([type=checkbox]),.pna-form select{width:100%;resize:none;display:block}
 .pna-compose textarea{border:none;padding:4px}
 .pna-compose small,.pna article small,.pna article button{margin-top:8px}
 .pna-form label,.pna-form details,.pna-version,.pna-link{display:block;margin:12px 0}

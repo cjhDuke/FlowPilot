@@ -413,3 +413,87 @@
 @media(max-width:740px){.mobile-nav{grid-template-columns:44px minmax(0,1fr) 40px 40px 40px;gap:4px;padding-inline:8px}}
 @media(max-width:355px){.mobile-nav{grid-template-columns:minmax(0,1fr) 36px 36px 36px}}
 .fp-dialog button { white-space: nowrap; }
+
+
+/* === DeepSeek UI Unification Layer (Visual Polish, Modals & Controls) === */
+.lg-modal-backdrop,
+.lg-dialog-backdrop,
+dialog::backdrop {
+  background: rgba(15, 23, 42, 0.28) !important;
+  backdrop-filter: blur(4px);
+}
+.fp-dialog {
+  --lg-glass: rgba(255, 255, 255, 0.98) !important;
+  --lg-surface-radius: 20px;
+}
+.fp-dialog .lg-modal-panel,
+.fp-dialog .lg-sheet-panel,
+.fp-dialog [role="dialog"] {
+  max-height: calc(100dvh - 48px);
+  border-radius: 20px !important;
+  border: 1px solid var(--ds-hairline, #eae9e9) !important;
+  box-shadow: 0 20px 56px rgba(15, 23, 42, 0.14) !important;
+}
+.fp-dialog .lg-modal-header,
+.fp-dialog .lg-sheet-header {
+  position: sticky;
+  top: 0;
+  z-index: 6;
+  background: #ffffff !important;
+  border-bottom: 1px solid var(--ds-hairline, #eae9e9);
+  padding: 16px 20px 12px;
+}
+.fp-dialog .lg-modal-footer,
+.fp-dialog .lg-sheet-footer {
+  position: sticky;
+  bottom: 0;
+  z-index: 5;
+  background: #ffffff !important;
+  border-top: 1px solid var(--ds-hairline, #eae9e9);
+  padding: 12px 20px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.fp-dialog .lg-input,
+.fp-dialog input[type="text"],
+.fp-dialog input[type="password"],
+.fp-dialog input[type="url"],
+.fp-dialog input[type="number"],
+.fp-dialog textarea {
+  border-radius: 10px !important;
+}
+.fp-shell button:disabled:not(.fp-brand):not(.git-refresh-btn) {
+  opacity: 0.72 !important;
+  background: #eef2f7 !important;
+  color: #7c8594 !important;
+  border-color: #dde4ee !important;
+}
+.project-path-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.project-path-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.kanban-claim-copy {
+  margin: 0 0 8px !important;
+  color: var(--ds-ink-muted, #575757);
+  font-size: 13px;
+}
+
+.fp-dialog :has(> .lg-sheet-title) {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  background: #ffffff !important;
+  border-bottom: 1px solid var(--ds-hairline, #eae9e9);
+  padding-bottom: 10px;
+}

@@ -126,8 +126,7 @@ export function createPanorama(React,request,Choice){
           if(f){const err=documentError(f);fail(err||'');attach(err?null:f)}
         }}),
         h('div',{className:'pna-row'},h('span',{title:documentHint},button('＋ 文档',()=>upload.current.click())),
-          button(profile?.model||'设置模型',settings,false,'model'),button('发送',send,!text.trim()&&!file,'primary')),
-        h('small',null,'发送时将把文档内容和需求交给所选模型。')))
+          button(profile?.model||'设置模型',settings,false,'model'),button('发送',send,!text.trim()&&!file,'primary'))))
     const review=h('div',{className:'pna-scroll'},
       impact.length>0&&h('article',null,h('strong',null,'影响分析 · '+impact.length+' 项'),
         impact.map(n=>h('div',{key:n.id,className:'pna-impact'},n.title,
@@ -167,8 +166,7 @@ export function createPanorama(React,request,Choice){
             onSelect:id=>{if(!editing){pick(id);if(!past&&id)setTab('详情')}},
             onMove:(id,x,y)=>{if(!locked)act('edit',{nodes:nodes.map(n=>n.id===id?{...n,x,y}:n)})}}):
             h('div',{className:'pna-empty'},h('div',{className:'pna-tree','aria-hidden':true},h('i'),h('i'),h('i')),
-              h('h2',null,'先确定项目目标'),h('p',null,'在对话中描述想法，或手动创建第一个节点。'),
-              button('创建项目目标',()=>add('goal'),locked)))),
+              h('h2',null,'先确定项目目标'),h('p',null,'在对话中描述想法，或手动创建第一个节点。')))),
         h('fieldset',{disabled:busy},
           editing?h(Editor,{node:editing,nodes,save,cancel:()=>edit(null),
             remove:nodes.some(n=>n.id===editing.id)&&!plan.links[editing.id]?()=>act('edit',{nodes:nodes.filter(n=>n.id!==editing.id)}):null}):

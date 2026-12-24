@@ -1049,9 +1049,7 @@ export function createGitHubPR(React, glass, request, Choice) {
             : !listItems.length
               ? h('div', {className: 'github-pr-empty'},
                 h('strong', null, filter === 'open' ? '没有打开的 Pull Request' : '没有匹配的 Pull Request'),
-                h('p', null, '可以从功能分支创建 PR，FlowPilot 会在需要时先安全推送分支。'),
-                repository && btn('创建第一个 Pull Request', () => beginCreate(data?.head?.branch || ''),
-                  {size: 'sm', variant: 'filled', disabled: locked}))
+                h('p', null, '可点击右上角「创建 PR」从当前分支发起。'))
               : h('div', {className: 'github-pr-list'},
                 ...listItems.map(pr => {
                   const ci = pr.checks ? ciMeta(ciState(pr.checks)) : null

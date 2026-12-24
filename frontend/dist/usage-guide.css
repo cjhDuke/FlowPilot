@@ -9,15 +9,13 @@
   overflow-y: auto;
   overscroll-behavior: contain;
   box-sizing: border-box;
-  padding: clamp(22px, 3.2vw, 42px) clamp(16px, 3.4vw, 48px) 56px;
+  padding: clamp(20px, 2.8vw, 36px) clamp(16px, 3vw, 40px) 48px;
   color: var(--navy);
-  background:
-    radial-gradient(circle at 92% 3%, #dfeeff80 0, transparent 26rem),
-    radial-gradient(circle at 2% 64%, #eee9ff70 0, transparent 24rem);
+  background: transparent;
 }
 
 .fp-guide-shell {
-  width: min(1180px, 100%);
+  width: min(1120px, 100%);
   margin: 0 auto;
 }
 
@@ -25,15 +23,15 @@
   position: relative;
   isolation: isolate;
   display: grid;
-  grid-template-columns: minmax(0, 1.3fr) minmax(300px, .7fr);
-  gap: clamp(22px, 4vw, 54px);
+  grid-template-columns: minmax(0, 1.3fr) minmax(260px, .7fr);
+  gap: clamp(18px, 3vw, 40px);
   align-items: center;
   overflow: hidden;
-  padding: clamp(24px, 4vw, 48px);
-  border: 1px solid #ffffffdf;
-  border-radius: 28px;
-  background: linear-gradient(135deg, #f9fcfff0 0%, #e9f3ffec 56%, #f4f0ffec 100%);
-  box-shadow: 0 18px 50px #4267a01a, inset 0 1px 0 #ffffffe8;
+  padding: clamp(20px, 3vw, 32px);
+  border: 1px solid var(--ds-hairline, #eae9e9);
+  border-radius: 20px;
+  background: rgba(255, 255, 255, 0.94);
+  box-shadow: 0 4px 18px rgba(21, 36, 67, 0.04);
 }
 
 .fp-guide-hero-copy {
@@ -42,44 +40,25 @@
 
 .fp-guide-hero::before,
 .fp-guide-hero::after {
-  position: absolute;
-  z-index: -1;
-  border-radius: 999px;
-  content: "";
-  filter: blur(2px);
-}
-
-.fp-guide-hero::before {
-  top: -110px;
-  right: -80px;
-  width: 290px;
-  height: 290px;
-  background: #c8dcff70;
-}
-
-.fp-guide-hero::after {
-  bottom: -130px;
-  left: 38%;
-  width: 240px;
-  height: 240px;
-  background: #ded6ff5c;
+  display: none;
+  content: none;
 }
 
 .fp-guide-eyebrow {
   display: inline-flex;
   align-items: center;
-  color: #3263b5;
+  color: var(--send, #4176e6);
   font-size: 12px;
   font-weight: 500;
-  letter-spacing: .14em;
+  letter-spacing: .12em;
 }
 
 .fp-guide-hero h1 {
   max-width: 720px;
-  margin: 12px 0 14px;
-  color: #172b4b;
-  font: 600 clamp(30px, 4.2vw, 48px)/1.2 Montserrat, "Microsoft YaHei UI", sans-serif;
-  letter-spacing: -.035em;
+  margin: 10px 0 12px;
+  color: var(--navy, #152443);
+  font: 400 clamp(26px, 3.4vw, 40px)/1.25 Montserrat, "Microsoft YaHei UI", sans-serif;
+  letter-spacing: -.02em;
   white-space: normal;
   overflow: visible;
   overflow-wrap: anywhere;
@@ -141,9 +120,9 @@
   font-variant-numeric: tabular-nums;
 }
 
-.fp-guide-route-step:nth-child(2) > strong { color: #6b4eb8; background: #ece7ff; }
-.fp-guide-route-step:nth-child(3) > strong { color: #a25c16; background: #fff0d9; }
-.fp-guide-route-step:nth-child(4) > strong { color: #087468; background: #dff5ef; }
+.fp-guide-route-step:nth-child(2) > strong,
+.fp-guide-route-step:nth-child(3) > strong,
+.fp-guide-route-step:nth-child(4) > strong { color: var(--navy, #152443); background: var(--wash, #e9eef7); }
 
 .fp-guide-route-step b,
 .fp-guide-route-step small {
@@ -163,24 +142,29 @@
 
 .fp-guide-layout {
   display: grid;
-  grid-template-columns: 184px minmax(0, 1fr);
-  gap: clamp(16px, 2.4vw, 30px);
-  align-items: start;
-  margin-top: 24px;
+  grid-template-columns: 1fr;
+  gap: 16px;
+  margin-top: 18px;
 }
 
 .fp-guide-toc {
   position: sticky;
   top: 0;
-  display: grid;
-  gap: 5px;
-  padding: 12px;
-  border: 1px solid #ffffffd4;
-  border-radius: 20px;
-  background: #ffffffa8;
-  box-shadow: 0 10px 30px #3c60920d;
-  backdrop-filter: blur(14px);
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  padding: 8px 12px;
+  border: 1px solid var(--ds-hairline, #eae9e9);
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(12px);
 }
+.fp-guide-toc-title,
+.fp-guide-toc .fp-guide-back-top { display: none; }
+.fp-guide-toc button { flex: none; width: auto; padding: 6px 12px; border-radius: 9999px; white-space: nowrap; }
+.fp-guide-toc button span { display: none; }
 
 .fp-guide-toc-title {
   padding: 4px 10px 8px;
@@ -564,7 +548,7 @@
 @media (max-width: 1060px) {
   .fp-guide-hero { grid-template-columns: 1fr; }
   .fp-guide-route { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .fp-guide-layout { grid-template-columns: 164px minmax(0, 1fr); }
+  .fp-guide-layout { grid-template-columns: 1fr; }
   .fp-guide-shortcuts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .fp-guide-shortcuts-end { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }

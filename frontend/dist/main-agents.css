@@ -2888,10 +2888,11 @@ button.ma-subtask-event-main { cursor: pointer; }
 }
 
 .ma-collab-top-switch {
-  position: absolute;
-  top: 14px;
-  left: 50%;
-  transform: translateX(-50%);
+  position: relative;
+  display: flex;
+  justify-content: center;
+  padding: 10px 16px 6px;
+  flex-shrink: 0;
   z-index: 25;
   pointer-events: auto;
 }
@@ -3025,3 +3026,62 @@ button.ma-subtask-event-main { cursor: pointer; }
 .header-btn, .sidebar-btn, .card-action-btn, .modal-btn { white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 .chat-input-area, .input-row { display: flex; align-items: center; }
 .message-bubble, .message-content { overflow-wrap: anywhere; }
+
+
+/* === DeepSeek UI Unification Overrides (Main Agents & Collab Stage) === */
+.ma-shell {
+  background: transparent;
+}
+.ma-list-panel,
+.ma-panel,
+.ma-card {
+  background: rgba(255, 255, 255, 0.94) !important;
+  border: 1px solid var(--ds-hairline, #eae9e9) !important;
+  border-radius: 16px !important;
+  box-shadow: 0 2px 10px rgba(21, 36, 67, 0.04) !important;
+}
+.ma-chat-panel {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto !important;
+  min-height: 360px !important;
+}
+.ma-thread {
+  flex: 1 1 auto !important;
+  min-height: 240px !important;
+}
+.ma-composer textarea {
+  min-height: 48px !important;
+  max-height: 132px !important;
+}
+.ma-runtime-strip,
+.ma-session-info {
+  padding-block: 6px !important;
+  margin-block: 4px !important;
+}
+.ma-collab-stage {
+  padding-inline: 12px;
+  box-sizing: border-box;
+}
+
+.ma-view-conversation .ma-chat-panel {
+  padding: 12px 16px 10px !important;
+}
+.ma-view-conversation .ma-messages {
+  flex: 1 1 0 !important;
+  min-height: 220px !important;
+  overflow-y: auto;
+}
+.ma-view-conversation .ma-composer {
+  padding: 8px 12px !important;
+  margin-top: 6px !important;
+}
+.ma-view-conversation .ma-composer textarea {
+  min-height: 44px !important;
+  max-height: 108px !important;
+}
+.ma-view-conversation .ma-workspace-done,
+.ma-view-conversation .ma-workspace-missing {
+  padding: 8px 12px !important;
+  margin-block: 4px !important;
+}

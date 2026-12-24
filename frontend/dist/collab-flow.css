@@ -1205,3 +1205,9 @@ svg.react-flow__connectionline {
   color: #94a3b8;
   margin-bottom: 2px;
 }
+
+.cf-toolbar,
+.cf-header-bar {
+  flex-wrap: wrap !important;
+  gap: 8px !important;
+}

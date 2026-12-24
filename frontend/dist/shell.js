@@ -74,7 +74,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
       {value: '5', label: '需求看板', icon: icon('list')},
       {value: '7', label: 'Agent 规则', icon: icon('key')},
       {value: '6', label: '主 Agent', icon: icon('flow')},
-      {value: '9', label: mobile ? '冲突合并' : '冲突合并 Agent', icon: icon('merge')},
+      {value: '9', label: '冲突合并', icon: icon('merge')},
       {value: '11', label: '需求分析', icon: icon('flow')},
       {value: '10', label: '使用指南', icon: icon('book')}
     ]

@@ -1803,3 +1803,84 @@
 /* Added for Phase 2B button overflow & alignment prevention */
 .git-action-dialog .lg-modal-footer .lg-button, .kanban-card-foot .btn, .github-pr-dialog .lg-modal-footer button { flex: 0 1 auto; min-width: 80px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; align-items: center; gap: 8px; }
 .lg-modal-footer, .kanban-card-foot { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; align-items: center; }
+
+
+/* === DeepSeek UI Unification Overrides (Git Tree, Kanban, PR & Conflict) === */
+.kanban-toolbar {
+  background: rgba(255, 255, 255, 0.92) !important;
+  border: 1px solid var(--ds-hairline, #eae9e9) !important;
+  border-radius: 16px !important;
+  padding: 12px 16px !important;
+  box-shadow: 0 2px 10px rgba(21, 36, 67, 0.04) !important;
+}
+.kanban-toolbar-context,
+.kanban-toolbar-buttons {
+  margin-left: 0 !important;
+  justify-content: flex-start !important;
+}
+.kanban-toolbar-row {
+  justify-content: space-between;
+}
+.kanban-card {
+  background: #ffffff !important;
+  border: 1px solid var(--ds-hairline, #eae9e9) !important;
+  border-radius: 14px !important;
+  box-shadow: 0 1px 4px rgba(21, 36, 67, 0.04) !important;
+}
+.kanban-card-foot {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.git-view-head {
+  background: rgba(255, 255, 255, 0.92) !important;
+  border: 1px solid var(--ds-hairline, #eae9e9) !important;
+  border-radius: 16px !important;
+  padding: 10px 14px !important;
+  box-shadow: 0 2px 10px rgba(21, 36, 67, 0.04) !important;
+}
+.git-panel {
+  z-index: 30 !important;
+  background: rgba(255, 255, 255, 0.96) !important;
+  border: 1px solid var(--ds-hairline, #eae9e9) !important;
+  border-radius: 16px !important;
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.1) !important;
+}
+.git-panel * {
+  min-width: 0;
+}
+.git-panel code,
+.git-panel .wt-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  display: block;
+}
+.git-detail {
+  background: #ffffff !important;
+  border: 1px solid var(--ds-hairline, #eae9e9) !important;
+  border-radius: 16px !important;
+  padding: 16px !important;
+  box-shadow: 0 2px 10px rgba(21, 36, 67, 0.04) !important;
+}
+.git-history-list,
+.git-graph-row {
+  overflow-x: hidden !important;
+}
+.github-pr-ci-details {
+  margin-top: 8px;
+}
+.github-pr-ci-details summary {
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--send, #4176e6);
+  padding: 4px 0;
+}
+.ca-config-checks,
+.ca-options-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}

@@ -897,7 +897,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
               onChange: event => set(event.target.checked),
             }), label))),
           h('div', {className: 'ca-save'},
-            h(Button, {type: 'button', size: 'sm', onClick: saveClick}, '保存配置'),
+            h(Button, {type: 'button', size: 'sm', variant: 'filled', onClick: saveClick}, '保存配置'),
             h(Button, {type: 'button', size: 'sm', onClick: reloadModels, disabled: refreshing || !cli},
               refreshing ? '正在读取…' : '刷新 CLI 模型')))),
       openPanel === 'pulls' && h('section', {className: 'ca-pulls'},

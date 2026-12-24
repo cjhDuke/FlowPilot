@@ -781,7 +781,7 @@ export function createKanban(React, glass, request, Choice) {
         h('div', {className: 'github-pr-hero-title'}, h('strong', null, prDetails?.title)),
         h('pre', {className: 'github-pr-description'}, prDetails?.body))),
       h(Modal, {className: 'fp-dialog kanban-dialog', open: !!editing, title: dialogTitle,
-        closeButton: false, dismissible: !busy,
+        closeButton: true, dismissible: !busy,
         onOpenChange: open => { if (!open) close() },
         footer: h(React.Fragment, null,
           editing?.id && btn('删除', () => setConfirm(editing), {className: 'kanban-danger', disabled: busy}),
@@ -860,7 +860,7 @@ export function createKanban(React, glass, request, Choice) {
             setNotice('')
           }}))))),
       h(Modal, {className: 'fp-dialog kanban-dialog kanban-claim-dialog', open: !!claiming,
-        title: '领取需求', closeButton: false, dismissible: !claimBusy && !nameBusy,
+        title: '领取需求', closeButton: true, dismissible: !claimBusy && !nameBusy,
         onOpenChange: open => {
           if (!open && !claimBusy && !nameBusy) { setClaiming(null); setClaimError('') }
         },
@@ -909,7 +909,7 @@ export function createKanban(React, glass, request, Choice) {
         claimError && h('p', {className: 'kanban-error', role: 'alert'}, claimError))),
       h(Modal, {className: 'fp-dialog kanban-dialog', open: !!confirm,
         title: confirm?.source === 'github' ? '将这条 GitHub 需求移入回收站？' : '将这条需求移入回收站？',
-        closeButton: false, dismissible: !busy,
+        closeButton: true, dismissible: !busy,
         onOpenChange: open => { if (!open) setConfirm(null) },
         footer: h(React.Fragment, null,
           btn('取消', () => setConfirm(null), {disabled: busy}),

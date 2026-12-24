@@ -7,12 +7,17 @@
 .ca-chat-log summary { cursor: pointer }
 .ca-chat-log .ca-event { margin-top: 6px }
 
-.ca-mode, .ca-mode label, .ca-progress-head {
+.ca-mode, .ca-progress-head {
   display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
 }
-.ca-mode label { cursor: pointer; padding: 7px 10px; border-radius: 8px; font-size: 13px }
-.ca-mode input { margin: 0; accent-color: #265fba }
-.ca-mode label:has(:checked) { background: #e8f1ff; color: #214f98; font-weight: 500 }
+.ca-mode label {
+  display: inline-flex; flex-direction: row; align-items: center; gap: 8px;
+  cursor: pointer; padding: 7px 14px; border-radius: 9999px; font-size: 13px;
+  border: 1px solid var(--ds-pill-border, #c3ccd9); background: #ffffff;
+  color: var(--text, #1e232c); white-space: nowrap;
+}
+.ca-mode input { margin: 0; width: 15px; height: 15px; flex: 0 0 auto; accent-color: var(--send, #4176e6) }
+.ca-mode label:has(:checked) { background: var(--ds-primary-tint, #c0d0ee); border-color: var(--send, #4176e6); color: var(--send, #4176e6); font-weight: 500 }
 .ca-mode-hint { margin: 8px 0; color: #526986; font-size: 13px }
 .ca-progress {
   margin-bottom: 14px; padding: 12px 14px 4px; border-radius: 12px;

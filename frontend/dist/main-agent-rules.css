@@ -1616,3 +1616,44 @@
 /* Added for Phase 2B button overflow & alignment prevention */
 .mar-line, .mar-row-actions, .mar-candidate { align-items: center; gap: 10px; }
 .mar-row-actions button, .mar-line button, .mar-candidate button { white-space: nowrap; flex-shrink: 0; }
+
+
+/* === DeepSeek UI Unification Overrides (Agent Rules) === */
+.mar-card,
+.mar-route-row,
+.mar-tool-card,
+.mar-constraints {
+  background: rgba(255, 255, 255, 0.94) !important;
+  border: 1px solid var(--ds-hairline, #eae9e9) !important;
+  border-radius: 16px !important;
+  box-shadow: 0 2px 10px rgba(21, 36, 67, 0.04) !important;
+}
+.mar-kind,
+.mar-kind-cli,
+.mar-kind-api {
+  background: var(--wash, #e9eef7) !important;
+  color: var(--navy, #152443) !important;
+  border: 1px solid var(--ds-pill-border, #c3ccd9) !important;
+}
+.mar-candidate {
+  display: grid !important;
+  grid-template-columns: minmax(0, 1fr) auto !important;
+  align-items: center !important;
+  gap: 12px !important;
+}
+.mar-candidate-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.mar-dialog,
+.mar-route-drawer,
+.mar-preset-modal,
+.mar-picker {
+  background: rgba(255, 255, 255, 0.98) !important;
+  border: 1px solid var(--ds-hairline, #eae9e9) !important;
+  border-radius: 20px !important;
+  box-shadow: 0 20px 56px rgba(15, 23, 42, 0.14) !important;
+}
