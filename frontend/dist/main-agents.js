@@ -12,9 +12,11 @@ import {
   beginPreview,
   clearPreview,
   closePreview,
+  consumeCompletedPreviewNotices,
   failPreview,
   failPreviewSubmit,
   finishPreview,
+  finishPreviewSubmit,
   getPreview,
   getPreviewRevision,
   startPreviewSubmit,
@@ -561,14 +563,23 @@ export function previewPromptFor(agentId) {
   const messages = []
   const tones = []
   for (const [label, state] of states) {
-    if (state.generating) {
+    if (state.submitting) {
+      messages.push(`${label} 提交中`)
+      tones.push('busy')
+    } else if (state.generating) {
       messages.push(`${label} 文案生成中`)
       tones.push('busy')
-    } else if (state.error && state.attention) {
-      messages.push(`${label} 文案生成失败`)
+    } else if (state.completed && state.attention) {
+      messages.push(`${label} 已提交成功，点击查看`)
+      tones.push('ready')
+    } else if (state.attention && state.errorKind === 'submit') {
+      messages.push(`${label} 提交失败，点击重试`)
+      tones.push('error')
+    } else if (state.attention && state.error) {
+      messages.push(`${label} 文案生成失败，点击查看`)
       tones.push('error')
     } else if (state.ready && state.attention) {
-      messages.push(`${label} 文案已生成`)
+      messages.push(`${label} 文案已生成，点击查看`)
       tones.push('ready')
     }
   }
@@ -576,20 +587,22 @@ export function previewPromptFor(agentId) {
   const tone = tones.includes('error') ? 'error' : tones.includes('ready') ? 'ready' : 'busy'
   return {
     tone,
-    label: messages.join(' · ') + (tone === 'ready' ? '，点击查看' : ''),
+    label: messages.join(' · '),
   }
 }
 
 export function activateReadyPreview(agentId) {
   const entries = ['commit', 'accept'].map(kind => ({kind, state: getPreview(kind, agentId)}))
   const candidates = entries
-    .filter(entry => entry.state.ready && (entry.state.open || entry.state.attention))
+    .filter(entry => entry.state.ready && !entry.state.completed && !entry.state.submitting
+      && (entry.state.open || entry.state.attention))
     .sort((left, right) => Number(right.state.open) - Number(left.state.open)
       || (right.state.completedAt || 0) - (left.state.completedAt || 0))
   const target = candidates[0]
   if (!target) return null
   for (const entry of entries) {
-    if (entry.state.ready && entry.state.open !== (entry.kind === target.kind)) {
+    if (entry.state.ready && !entry.state.completed && !entry.state.submitting
+        && entry.state.open !== (entry.kind === target.kind)) {
       updatePreview(entry.kind, agentId, {open: entry.kind === target.kind})
     }
   }
@@ -1842,6 +1855,7 @@ export function createMainAgents(React, glass, Choice) {
     const commitConfirmed = Boolean(commitPreviewState.confirmed)
     const acceptPreviewBusy = acceptPreviewState.generating
     const acceptBusy = acceptPreviewState.submitting
+    const previewSubmitting = commitBusy || acceptBusy
     const acceptOpen = acceptPreviewState.ready && acceptPreviewState.open
     const acceptPreview = acceptPreviewState.preview || null
     const acceptForm = acceptPreviewState.form || {pr_title:'',pr_body:'',pr_head:'',pr_base:'main'}
@@ -1921,6 +1935,11 @@ export function createMainAgents(React, glass, Choice) {
     const pendingAgentActionsRef = useRef(new Set())
     const selectedRef = useRef('')
     selectedRef.current = selectedId
+    const mountedRef = useRef(true)
+    useEffect(() => {
+      mountedRef.current = true
+      return () => { mountedRef.current = false }
+    }, [])
     const showArchivedRef = useRef(false)
     showArchivedRef.current = showArchived
 
@@ -2258,13 +2277,19 @@ export function createMainAgents(React, glass, Choice) {
 
     useEffect(() => {
       if (!selectedId) return
+      if (requestedView !== 'collab') {
+        const completedNotices = consumeCompletedPreviewNotices(selectedId)
+        if (completedNotices.length) {
+          setNotice(completedNotices.map(item => item.notice).join('；'))
+        }
+      }
       for (const kind of ['commit', 'accept']) {
         const preview = getPreview(kind, selectedId)
         if (preview.ready && preview.open && preview.attention) {
           acknowledgePreview(kind, selectedId)
         }
       }
-    }, [selectedId, previewRevision])
+    }, [selectedId, previewRevision, requestedView])
 
 
     const activeAgents = useMemo(
@@ -2521,7 +2546,7 @@ export function createMainAgents(React, glass, Choice) {
       const currentAtts = draftAttachmentsMap[selectedId] || []
       const uploading = currentAtts.some(item => item._uploading)
       const readyIds = currentAtts.filter(item => !item._uploading && item.id).map(item => item.id)
-      if (needsExecutor || permissionBusy || selectionBusy || (!content && readyIds.length === 0) || uploading || !selectedId || sending || selected?.archived || selected?.workspace_released) return
+      if (needsExecutor || permissionBusy || selectionBusy || previewSubmitting || (!content && readyIds.length === 0) || uploading || !selectedId || sending || selected?.archived || selected?.workspace_released) return
       if (!selectedId || !selected?.executor_kind || archived || selected.workspace_released || cancelling
           || activityOf(selected).cancelling) return
       const submitted = beginDraftSend(selectedId, readyIds.length > 0)
@@ -2609,10 +2634,17 @@ export function createMainAgents(React, glass, Choice) {
     async function openCommit() {
       if (!selectedId) return
       const agentId = selectedId
+      const current = getPreview('commit', agentId)
+      if (current.generating || current.submitting) return
+      if (current.ready && current.errorKind === 'submit') {
+        setError('')
+        updatePreview('commit', agentId, {open: true})
+        return
+      }
       if (!beginPreview('commit', agentId)) return
       setError('')
       try {
-        const data = await request(`/main-agents/${encodeURIComponent(selectedId)}/commit-preview`)
+        const data = await request(`/main-agents/${encodeURIComponent(agentId)}/commit-preview`)
         const other = getPreview('accept', agentId)
         finishPreview('commit', agentId, {
           form: {title:data.title || '', body:data.body || ''},
@@ -2632,44 +2664,52 @@ export function createMainAgents(React, glass, Choice) {
       }
     }
 
-    async function submitCommit(event) {
+    function submitCommit(event) {
       event.preventDefault()
       if (!selectedId) return
       const agentId = selectedId
       const preview = getPreview('commit', agentId)
+      if (getPreview('accept', agentId).submitting) return
       const form = preview.form || {title:'', body:''}
       if (!preview.ready || preview.submitting || !form.title.trim()
           || (preview.mainWorktree && !preview.confirmed) || !startPreviewSubmit('commit', agentId)) return
       setError('')
-      try {
-        const data = await request(`/main-agents/${encodeURIComponent(selectedId)}/commit`, {
-          method:'POST',
-          body:JSON.stringify({
-            title:form.title.trim(),
-            body:form.body,
-            confirm_main_worktree:preview.mainWorktree && preview.confirmed,
-          }),
-        })
-        clearPreview('commit', agentId)
-        if (selectedRef.current === agentId) {
-          setNotice(`已 Commit ${data.commit?.short || ''}：${data.commit?.subject || form.title.trim()}`)
-          await Promise.all([loadDetail(agentId), loadAgents(agentId, true)])
-        }
-      } catch (problem) {
+      const title = form.title.trim()
+      request(`/main-agents/${encodeURIComponent(agentId)}/commit`, {
+        method:'POST',
+        body:JSON.stringify({
+          title,
+          body:form.body,
+          confirm_main_worktree:preview.mainWorktree && preview.confirmed,
+        }),
+      }).then(data => {
+        const notice = `已 Commit ${data.commit?.short || ''}：${data.commit?.subject || title}`
+        finishPreviewSubmit('commit', agentId, {notice})
+        if (!mountedRef.current) return
+        Promise.allSettled([loadDetail(agentId), loadAgents(agentId, true)])
+      }, problem => {
         const message = problem.message || String(problem)
         failPreviewSubmit('commit', agentId, message)
-        if (selectedRef.current === agentId) setError(message)
-      }
+        if (mountedRef.current && selectedRef.current === agentId) setError(message)
+      })
     }
 
     async function openAcceptance() {
       if (!selectedId) return
       const agentId = selectedId
+      if (getPreview('commit', agentId).submitting) return
+      const current = getPreview('accept', agentId)
+      if (current.generating || current.submitting) return
+      if (current.ready && current.errorKind === 'submit') {
+        setError('')
+        updatePreview('accept', agentId, {open: true})
+        return
+      }
       const branch = selected?.branch || ''
       if (!beginPreview('accept', agentId)) return
       setError('')
       try {
-        const data = await request(`/main-agents/${encodeURIComponent(selectedId)}/acceptance-preview`)
+        const data = await request(`/main-agents/${encodeURIComponent(agentId)}/acceptance-preview`)
         const other = getPreview('commit', agentId)
         finishPreview('accept', agentId, {
           preview: data,
@@ -2692,27 +2732,27 @@ export function createMainAgents(React, glass, Choice) {
       }
     }
 
-    async function submitAcceptance(event) {
+    function submitAcceptance(event) {
       event.preventDefault()
       if (!selectedId) return
       const agentId = selectedId
       const preview = getPreview('accept', agentId)
+      if (getPreview('commit', agentId).submitting) return
       const form = preview.form || {pr_title:'',pr_body:'',pr_head:'',pr_base:'main'}
       if (!preview.ready || preview.submitting || !form.pr_title.trim() || !startPreviewSubmit('accept', agentId)) return
       setError('')
-      try {
-        const body = {...form, create_pr:true}
-        await request(`/main-agents/${encodeURIComponent(selectedId)}/accept`, {method:'POST', body:JSON.stringify(body)})
-        clearPreview('accept', agentId)
-        if (selectedRef.current === agentId) {
-          setNotice('PR 已创建或更新，需求已进入待合并。')
-          await Promise.all([loadDetail(agentId), loadAgents(agentId, true)])
-        }
-      } catch (problem) {
-        const message = problem.message || String(problem)
-        failPreviewSubmit('accept', agentId, message)
-        if (selectedRef.current === agentId) setError(message)
-      }
+      const body = {...form, create_pr:true}
+      request(`/main-agents/${encodeURIComponent(agentId)}/accept`, {method:'POST', body:JSON.stringify(body)})
+        .then(() => {
+          const notice = 'PR 已创建或更新，需求已进入待合并。'
+          finishPreviewSubmit('accept', agentId, {notice})
+          if (!mountedRef.current) return
+          Promise.allSettled([loadDetail(agentId), loadAgents(agentId, true)])
+        }, problem => {
+          const message = problem.message || String(problem)
+          failPreviewSubmit('accept', agentId, message)
+          if (mountedRef.current && selectedRef.current === agentId) setError(message)
+        })
     }
 
     function selectAgent(agentId) {
@@ -3709,6 +3749,8 @@ export function createMainAgents(React, glass, Choice) {
                       ? '此会话已归档，请先恢复后再发送消息…'
                       : !selected.executor_kind
                         ? '请先选择 CLI 执行器…'
+                        : previewSubmitting
+                          ? '正在后台提交 Commit/PR，完成后可继续发送消息…'
                         : busy
                           ? liveSteer
                             ? '输入补充消息，将直接接入当前主对话…'
@@ -3773,14 +3815,14 @@ export function createMainAgents(React, glass, Choice) {
                         && selected.requirement_status !== 'done' && h(React.Fragment, null,
                           h(Button, {
                             type:'button', size:'sm', variant:'outline',
-                            disabled:busy || archived || selected.workspace_released || commitPreviewBusy,
+                            disabled:busy || archived || selected.workspace_released || commitPreviewBusy || commitBusy || acceptBusy,
                             onClick:openCommit,
-                          }, commitPreviewBusy ? '生成 Commit 文案…' : 'Commit'),
+                          }, commitPreviewBusy ? '生成 Commit 文案…' : commitBusy ? 'Commit 提交中…' : 'Commit'),
                           h(Button, {
                             type:'button', size:'sm', variant:'outline',
-                            disabled:busy || archived || selected.workspace_released || acceptPreviewBusy,
+                            disabled:busy || archived || selected.workspace_released || acceptPreviewBusy || acceptBusy || commitBusy,
                             onClick:openAcceptance,
-                          }, acceptPreviewBusy ? '生成 PR 文案…' : 'PR')),
+                          }, acceptPreviewBusy ? '生成 PR 文案…' : acceptBusy ? 'PR 提交中…' : 'PR')),
                       busy && h(Button, {
                         type: 'button',
                         size: 'sm',
@@ -3792,8 +3834,8 @@ export function createMainAgents(React, glass, Choice) {
                         type: 'submit',
                         variant: 'filled',
                         className: 'ma-send-cobalt',
-                        disabled: needsExecutor || permissionBusy || Boolean(selectionBusy) || cancellingNow || archived || selected.workspace_released || !selected.executor_kind || (!draft.trim() && !draftAttachments.some(a => !a._uploading)) || draftAttachments.some(a => a._uploading) || sending,
-                        }, sending ? '发送中…' : draftAttachments.some(a => a._uploading) ? '附件上传中…' : busy ? (liveSteer ? '直接接续发送' : '发送补充消息') : '发送给主 Agent'
+                        disabled: needsExecutor || permissionBusy || Boolean(selectionBusy) || cancellingNow || archived || selected.workspace_released || !selected.executor_kind || previewSubmitting || (!draft.trim() && !draftAttachments.some(a => !a._uploading)) || draftAttachments.some(a => a._uploading) || sending,
+                        }, sending ? '发送中…' : draftAttachments.some(a => a._uploading) ? '附件上传中…' : previewSubmitting ? '后台提交中…' : busy ? (liveSteer ? '直接接续发送' : '发送补充消息') : '发送给主 Agent'
                 )))))))),
       previewImage && h(Modal, {
         className: 'fp-dialog ma-preview-dialog',
@@ -3816,11 +3858,13 @@ export function createMainAgents(React, glass, Choice) {
         key: selected.id, agent: selected, apiReady: sideChatApiReady, onClose: () => setSideChatId(''),
       }),
       commitOpen && h(Modal, {className:'fp-dialog ma-commit-dialog', open:true, title:'Commit 改动', closeButton:true, dismissible:true, onOpenChange: open => { if (!open) closePreview('commit', selectedId) }, footer:h('div', {className:'ma-accept-modal-actions'},
-        h(Button, {type:'button', disabled:commitBusy, onClick:() => closePreview('commit', selectedId)}, '取消'),
-        h(Button, {type:'submit', form:'ma-commit-form', variant:'filled', disabled:commitBusy || !commitForm.title.trim() || (commitMainWorktree && !commitConfirmed)}, commitBusy ? '提交中…' : '确认 Commit'))},
+        h(Button, {type:'button', onClick:() => closePreview('commit', selectedId)}, '取消'),
+        h(Button, {type:'submit', form:'ma-commit-form', variant:'filled', disabled:commitBusy || acceptBusy || !commitForm.title.trim() || (commitMainWorktree && !commitConfirmed)}, commitBusy ? '提交中…' : '确认 Commit'))},
         h('div', {className:'ma-accept-source'},
           `${commitGeneratedBy || '主 Agent'} 已结合最近对话与当前工作树未提交的改动生成 Commit 标题和说明`
           + '（临时只读分析，不写入原对话），可直接编辑。'),
+        commitPreviewState.errorKind === 'submit' && commitPreviewState.error
+          && h('div', {className:'ma-submit-error', role:'alert'}, commitPreviewState.error),
         commitMainWorktree && h('div', {className:'ma-commit-warning', role:'alert'},
           h('strong', null, '当前为仓库主工作树'),
           h('p', null, '确认后会提交当前工作树中的全部未提交改动，请先在 Git 树核对差异，避免带入无关文件。'),
@@ -3834,8 +3878,8 @@ export function createMainAgents(React, glass, Choice) {
             ? `将提交仓库主工作树中的全部未提交改动到 ${selected.branch}。`
             : `提交到 ${selected.branch}，只包含当前需求工作树中的改动。`))),
       acceptOpen && h(Modal, {className:'fp-dialog ma-accept-dialog', open:true, title:acceptPreview?.matched ? '更新并绑定 PR' : '创建 PR', closeButton:true, dismissible:true, onOpenChange: open => { if (!open) closePreview('accept', selectedId) }, footer:h('div', {className:'ma-accept-modal-actions'},
-        h(Button, {type:'button', disabled:acceptBusy, onClick:() => closePreview('accept', selectedId)}, '取消'),
-        h(Button, {type:'submit', form:'ma-accept-form', variant:'filled', disabled:acceptBusy || !acceptForm.pr_title.trim()}, acceptBusy ? '处理中…' : acceptPreview?.matched ? '更新并绑定 PR' : '创建 PR'))},
+        h(Button, {type:'button', onClick:() => closePreview('accept', selectedId)}, '取消'),
+        h(Button, {type:'submit', form:'ma-accept-form', variant:'filled', disabled:acceptBusy || commitBusy || !acceptForm.pr_title.trim()}, acceptBusy ? '提交中…' : acceptPreview?.matched ? '更新并绑定 PR' : '创建 PR'))},
         h('div', {className:'ma-accept-source'},
           `${acceptPreview?.generated_by || '主 Agent'} `
           + (acceptPreview?.matched
@@ -3844,6 +3888,8 @@ export function createMainAgents(React, glass, Choice) {
           + '（临时只读分析，不写入原对话）。'),
         acceptPreview?.matched && h('div', {className:'ma-accept-source'},
           `将更新现有 PR #${acceptPreview.pr_number || ''}；确认后推送到 GitHub。`),
+        acceptPreviewState.errorKind === 'submit' && acceptPreviewState.error
+          && h('div', {className:'ma-submit-error', role:'alert'}, acceptPreviewState.error),
         h('form', {id:'ma-accept-form', className:'ma-accept-form', onSubmit:submitAcceptance},
           h('label', null, 'PR 标题', h(Input, {value:acceptForm.pr_title, onValueChange: value => updatePreview('accept', selectedId, state => ({form:{...(state.form || {}), pr_title:value}}))})),
           h('label', null, 'PR 正文', h('textarea', {rows:16, value:acceptForm.pr_body, onChange:e => updatePreview('accept', selectedId, state => ({form:{...(state.form || {}), pr_body:e.target.value}}))})),
