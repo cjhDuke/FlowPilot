@@ -1,5 +1,7 @@
+import json
 import threading
 import sqlite3
+from types import SimpleNamespace
 from time import monotonic, sleep
 
 from fastapi import APIRouter
@@ -840,3 +842,149 @@ def test_startup_reconciles_sessions_with_terminal_queue(tmp_path, monkeypatch):
     assert failed["status"] == "error"
     assert failed["run_status"] == "failed"
     assert "子进程异常退出" in (failed["last_error"] or "")
+
+
+def _insert_subtask(connect, task_id, status):
+    with connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO wb_main_agent_task(
+                id, agent_id, turn_message_id, title, task_type, instruction,
+                permission, executor_kind, executor_id, executor_name, status,
+                created, started, updated
+            ) VALUES(?, 'agent', 'turn-1', ?, 'code_research', '只读调研',
+                     'readonly', 'cli', 'codex', 'Codex CLI', ?,
+                     '2026-12-26T00:00:00+00:00', ?, '2026-12-26T00:00:00+00:00')
+            """,
+            (
+                task_id,
+                f"残留任务 {task_id}",
+                status,
+                "2026-12-26T00:00:00+00:00" if status == "running" else "",
+            ),
+        )
+        conn.commit()
+
+
+def _subtask_statuses(connect, task_id):
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT metadata FROM wb_main_agent_message WHERE agent_id='agent' ORDER BY rowid",
+        ).fetchall()
+    statuses = []
+    for row in rows:
+        try:
+            metadata = json.loads(row["metadata"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if metadata.get("event") == "subtask_status" and metadata.get("task_id") == task_id:
+            statuses.append(metadata.get("status"))
+    return statuses
+
+
+def test_stale_subtasks_reconcile_on_startup_read_and_wait(tmp_path, monkeypatch):
+    client, path = setup_session(tmp_path, monkeypatch)
+    connect = client.app.state.connect
+    scheduler = client.app.state.workbench_scheduler
+    _insert_subtask(connect, "task-stale-startup", "running")
+
+    main_agents.register(APIRouter(), connect, str(tmp_path / "main-agents.sqlite3"), scheduler)
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT status, error, finished FROM wb_main_agent_task WHERE id='task-stale-startup'",
+        ).fetchone()
+    assert row["status"] == "failed"
+    assert "未回写" in row["error"]
+    assert row["finished"]
+    assert _subtask_statuses(connect, "task-stale-startup") == ["failed"]
+
+    _insert_subtask(connect, "task-stale-read", "running")
+    detail = client.get(path).json()
+    task = next(item for item in detail["context_packet"]["tasks"] if item["id"] == "task-stale-read")
+    assert task["status"] == "failed"
+
+    _insert_subtask(connect, "task-stale-wait", "queued")
+    tasks = main_agents._wait_for_task_rows(
+        connect, "agent", ["task-stale-wait"], timeout=2.0,
+    )
+    assert tasks[0]["status"] == "failed"
+
+
+def test_cancelling_main_agent_terminates_and_settles_running_subtask(tmp_path, monkeypatch):
+    client, _ = setup_session(tmp_path, monkeypatch)
+    connect = client.app.state.connect
+    _insert_subtask(connect, "task-live", "queued")
+    started, killed = threading.Event(), threading.Event()
+
+    class FakeProcess:
+        def poll(self):
+            return 1 if killed.is_set() else None
+
+        def kill(self):
+            killed.set()
+
+    def fake_harness(**kwargs):
+        kwargs["on_process"](FakeProcess())
+        started.set()
+        assert killed.wait(5), "取消主 Agent 后子任务进程仍未终止"
+        return SimpleNamespace(
+            ok=False, text="", error="已终止", exit_code=-1, commands=[], file_changes=[],
+        )
+
+    monkeypatch.setattr(main_agents.harness, "run_cli_harness", fake_harness)
+    worker = threading.Thread(
+        target=main_agents._run_subtask,
+        args=(connect, "agent", "task-live"),
+        daemon=True,
+    )
+    worker.start()
+    try:
+        assert started.wait(5)
+        assert main_agents._subtask_is_active("task-live")
+        with connect() as conn:
+            changed = main_agents._cancel_agent_subtasks(conn, "agent")
+            conn.commit()
+        assert changed in (0, 1)
+        assert killed.wait(5)
+        worker.join(5)
+        assert not worker.is_alive()
+    finally:
+        killed.set()
+        worker.join(2)
+
+    assert not main_agents._subtask_is_active("task-live")
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT status, error, finished FROM wb_main_agent_task WHERE id='task-live'",
+        ).fetchone()
+    assert row["status"] == "cancelled"
+    assert "已取消" in row["error"]
+    assert row["finished"]
+    assert _subtask_statuses(connect, "task-live") == ["running", "cancelled"]
+
+
+def test_terminal_main_agent_queue_state_cascades_to_subtasks(tmp_path, monkeypatch):
+    client, _ = setup_session(tmp_path, monkeypatch)
+    connect = client.app.state.connect
+    _insert_subtask(connect, "task-cascade", "running")
+    with connect() as conn:
+        conn.execute(
+            """
+            UPDATE wb_main_agent
+            SET status='running', run_status='running', queue_id='q-cancel'
+            WHERE id='agent'
+            """,
+        )
+        conn.commit()
+        changed, _, outcome = main_agents._apply_queue_terminal_state(
+            conn, "agent", "q-cancel", "cancelled",
+        )
+        conn.commit()
+    assert changed is True
+    assert outcome["run_status"] == "cancelled"
+    with connect() as conn:
+        task = conn.execute(
+            "SELECT status, error FROM wb_main_agent_task WHERE id='task-cascade'",
+        ).fetchone()
+    assert task["status"] == "cancelled"
+    assert "已取消" in task["error"]
