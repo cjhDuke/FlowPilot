@@ -1,6 +1,7 @@
 import os
 import time
 import sys
+import subprocess
 import sqlite3
 import pytest
 from pathlib import Path
@@ -115,3 +116,115 @@ def test_cancel_uncertain_exclusive_write_block(sched, test_db):
     with sqlite3.connect(test_db) as conn:
         row = conn.execute("SELECT wait_reason FROM wb_queue WHERE id=?", (res2["id"],)).fetchone()
         assert "无法确认停止的写任务" in row[0]
+
+
+def test_dead_uncertain_process_releases_blocked_task(sched, test_db):
+    old_process = subprocess.Popen(
+        [sys.executable, "-c", "pass"],
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    old_process.wait(timeout=5)
+    with sqlite3.connect(test_db) as conn:
+        conn.execute(
+            """
+            INSERT INTO wb_queue (
+                id, kind, item_id, repository_id, status, pid, error, created, ended
+            ) VALUES (
+                'q_old', 'main_agent', 'agent_old', 'repo_dead', 'cancel_uncertain',
+                ?, '原任务执行失败；清理失败，无法确认子进程已退出。',
+                '2026-01-01T00:00:00Z', '2026-01-01T00:01:00Z'
+            )
+            """,
+            (old_process.pid,),
+        )
+        conn.commit()
+
+    executed = []
+    result = sched.enqueue(
+        kind="main_agent",
+        item_id="agent_new",
+        repository_id="repo_dead",
+        runner=lambda: executed.append(True),
+        summary="继续主 Agent",
+    )
+    deadline = time.time() + 5
+    while not executed and time.time() < deadline:
+        time.sleep(0.05)
+
+    assert executed == [True]
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        with sqlite3.connect(test_db) as conn:
+            new_row = conn.execute(
+                "SELECT status FROM wb_queue WHERE id=?", (result["id"],)
+            ).fetchone()
+        if new_row and new_row[0] == "completed":
+            break
+        time.sleep(0.05)
+    with sqlite3.connect(test_db) as conn:
+        conn.row_factory = sqlite3.Row
+        old_row = conn.execute("SELECT * FROM wb_queue WHERE id='q_old'").fetchone()
+        new_row = conn.execute(
+            "SELECT status FROM wb_queue WHERE id=?", (result["id"],)
+        ).fetchone()
+    assert old_row["status"] == "failed"
+    assert "已确认原进程退出，自动解除同仓库阻塞" in old_row["error"]
+    assert old_row["lease"] == ""
+    assert new_row["status"] == "completed"
+
+
+def test_alive_uncertain_process_releases_task_after_exit(sched, test_db):
+    old_process = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    try:
+        with sqlite3.connect(test_db) as conn:
+            conn.execute(
+                """
+                INSERT INTO wb_queue (
+                    id, kind, item_id, repository_id, status, pid, error, created, ended
+                ) VALUES (
+                    'q_old_alive', 'main_agent', 'agent_old', 'repo_alive',
+                    'cancel_uncertain', ?, '清理失败，无法确认子进程已退出。',
+                    '2026-01-01T00:00:00Z', '2026-01-01T00:01:00Z'
+                )
+                """,
+                (old_process.pid,),
+            )
+            conn.commit()
+
+        executed = []
+        result = sched.enqueue(
+            kind="main_agent",
+            item_id="agent_new",
+            repository_id="repo_alive",
+            runner=lambda: executed.append(True),
+            summary="继续主 Agent",
+        )
+        time.sleep(0.4)
+        assert not executed
+        with sqlite3.connect(test_db) as conn:
+            row = conn.execute(
+                "SELECT status, wait_reason FROM wb_queue WHERE id=?",
+                (result["id"],),
+            ).fetchone()
+        assert row[0] == "queued"
+        assert "无法确认停止" in row[1]
+
+        old_process.terminate()
+        old_process.wait(timeout=5)
+        deadline = time.time() + 5
+        while not executed and time.time() < deadline:
+            time.sleep(0.05)
+
+        assert executed == [True]
+        with sqlite3.connect(test_db) as conn:
+            row = conn.execute(
+                "SELECT status FROM wb_queue WHERE id='q_old_alive'"
+            ).fetchone()
+        assert row[0] == "failed"
+    finally:
+        if old_process.poll() is None:
+            old_process.terminate()
+            old_process.wait(timeout=5)

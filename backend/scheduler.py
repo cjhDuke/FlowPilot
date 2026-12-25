@@ -117,6 +117,7 @@ class WorkbenchScheduler:
         self._runners: dict[str, Callable[[], None]] = {}
         self._procs: dict[str, dict] = {}  # queue_id -> {pid, proc, stop_fn, reliable}
         self._active_workers: set[str] = set()
+        self._uncertain_reconciler: threading.Thread | None = None
         self._terminal_listeners: list[Callable[[dict], None]] = []
         self._terminal_callback: Callable[..., None] | None = None
         self._terminal_events: queue.Queue = queue.Queue()
@@ -258,6 +259,98 @@ class WorkbenchScheduler:
             with self._lock:
                 self._procs.pop(queue_id, None)
         return stopped
+
+    def reconcile_uncertain_processes(self) -> int:
+        now_str = datetime.now(timezone.utc).isoformat()
+        released: list[dict] = []
+        with self._lock, sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                """
+                SELECT * FROM wb_queue
+                WHERE status IN ('cancel_uncertain', 'uncertain')
+                  AND pid IS NOT NULL AND pid > 0
+                """
+            ).fetchall()
+            for row in rows:
+                if _is_pid_alive(row["pid"]) is not False:
+                    continue
+                previous_status = row["status"]
+                if previous_status == "cancel_uncertain":
+                    next_status = "cancelled" if row["cancel_requested"] else "failed"
+                else:
+                    next_status = "interrupted"
+                note = "已确认原进程退出，自动解除同仓库阻塞。"
+                previous_error = str(row["error"] or "").strip()
+                error = f"{previous_error}；{note}" if previous_error else note
+                updated = conn.execute(
+                    """
+                    UPDATE wb_queue
+                    SET status=?, wait_reason='', lease='', error=?,
+                        ended=CASE WHEN ended='' THEN ? ELSE ended END
+                    WHERE id=? AND status=?
+                    """,
+                    (next_status, error, now_str, row["id"], previous_status),
+                )
+                if updated.rowcount != 1:
+                    continue
+                self._procs.pop(row["id"], None)
+                released.append({
+                    "id": row["id"],
+                    "kind": row["kind"],
+                    "item_id": row["item_id"],
+                    "status": next_status,
+                    "error": error,
+                })
+            conn.commit()
+        for item in released:
+            self._notify_terminal(item)
+        return len(released)
+
+    def _run_uncertain_reconciler(self):
+        current = threading.current_thread()
+        try:
+            while True:
+                try:
+                    released = self.reconcile_uncertain_processes()
+                    if released:
+                        self.dispatch()
+                    with self._lock:
+                        with sqlite3.connect(self.db_path) as conn:
+                            pending = conn.execute(
+                                """
+                                SELECT 1 FROM wb_queue
+                                WHERE status IN ('cancel_uncertain', 'uncertain')
+                                  AND pid IS NOT NULL AND pid > 0
+                                LIMIT 1
+                                """
+                            ).fetchone()
+                        if pending is None:
+                            if self._uncertain_reconciler is current:
+                                self._uncertain_reconciler = None
+                            return
+                except Exception:
+                    logging.getLogger(__name__).exception(
+                        "Failed to reconcile uncertain queue processes"
+                    )
+                    return
+                time.sleep(0.5)
+        finally:
+            with self._lock:
+                if self._uncertain_reconciler is current:
+                    self._uncertain_reconciler = None
+
+    def _ensure_uncertain_reconciler(self):
+        with self._lock:
+            if self._uncertain_reconciler and self._uncertain_reconciler.is_alive():
+                return
+            thread = threading.Thread(
+                target=self._run_uncertain_reconciler,
+                name="flowpilot-uncertain-reconciler",
+                daemon=True,
+            )
+            self._uncertain_reconciler = thread
+            thread.start()
 
     def get_config(self) -> dict:
         with self._lock, sqlite3.connect(self.db_path) as conn:
@@ -597,6 +690,7 @@ class WorkbenchScheduler:
 
     def dispatch(self):
         import os
+        self.reconcile_uncertain_processes()
         queue_enabled = os.environ.get("FLOWPILOT_QUEUE", "1") != "0"
 
         with self._lock:
@@ -627,6 +721,14 @@ class WorkbenchScheduler:
                 queued_items = conn.execute(
                     "SELECT * FROM wb_queue WHERE status='queued' ORDER BY created ASC"
                 ).fetchall()
+                has_uncertain_process = conn.execute(
+                    """
+                    SELECT 1 FROM wb_queue
+                    WHERE status IN ('cancel_uncertain', 'uncertain')
+                      AND pid IS NOT NULL AND pid > 0
+                    LIMIT 1
+                    """
+                ).fetchone() is not None
 
                 for item in queued_items:
                     q_id = item["id"]
@@ -774,6 +876,8 @@ class WorkbenchScheduler:
                         with self._lock:
                             self._active_workers.discard(q_id)
                         raise
+                if has_uncertain_process:
+                    self._ensure_uncertain_reconciler()
 
 
 def build_overview(db_path: Path) -> dict:
