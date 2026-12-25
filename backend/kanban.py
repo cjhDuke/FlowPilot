@@ -18,6 +18,7 @@ import git_tree
 import providers
 
 Status = Literal["backlog", "doing", "ready", "done"]
+StoredStatus = Literal["backlog", "doing", "ready", "done", "pending_review"]
 Priority = Literal["high", "medium", "low"]
 Tag = Annotated[str, Field(min_length=1, max_length=30)]
 MAX_DECOMPOSITION_ITEMS = 50
@@ -41,7 +42,7 @@ class CardPatch(BaseModel):
 
     title: str | None = Field(default=None, min_length=1, max_length=200)
     detail: str | None = Field(default=None, max_length=5000)
-    status: Status | None = None
+    status: StoredStatus | None = None
     priority: Priority | None = None
     assignee: str | None = Field(default=None, max_length=80)
     tags: list[Tag] | None = Field(default=None, max_length=10)
@@ -174,7 +175,7 @@ def init(conn):
             id TEXT PRIMARY KEY,
             title TEXT NOT NULL,
             detail TEXT NOT NULL DEFAULT '',
-            status TEXT NOT NULL CHECK(status IN ('backlog','doing','ready','done')),
+            status TEXT NOT NULL CHECK(status IN ('backlog','doing','ready','done','pending_review')),
             priority TEXT NOT NULL CHECK(priority IN ('high','medium','low')),
             assignee TEXT NOT NULL DEFAULT '',
             tags TEXT NOT NULL DEFAULT '[]',
@@ -295,7 +296,9 @@ def _rebuild_requirement_status_check(conn):
         "SELECT sql FROM sqlite_master WHERE type='table' AND name='requirement'"
     ).fetchone()
     sql = str(row["sql"] or "") if row else ""
-    if not sql or "CHECK" not in sql.upper() or ("'review'" not in sql and "'ready'" in sql):
+    if not sql or "CHECK" not in sql.upper():
+        return
+    if "'pending_review'" in sql and "'review'" not in sql:
         return
     old_columns = [item["name"] for item in conn.execute("PRAGMA table_info(requirement)")]
     conn.execute("ALTER TABLE requirement RENAME TO requirement_legacy")
@@ -304,7 +307,7 @@ def _rebuild_requirement_status_check(conn):
             id TEXT PRIMARY KEY,
             title TEXT NOT NULL,
             detail TEXT NOT NULL DEFAULT '',
-            status TEXT NOT NULL CHECK(status IN ('backlog','doing','ready','done')),
+            status TEXT NOT NULL CHECK(status IN ('backlog','doing','ready','done','pending_review')),
             priority TEXT NOT NULL CHECK(priority IN ('high','medium','low')),
             assignee TEXT NOT NULL DEFAULT '',
             tags TEXT NOT NULL DEFAULT '[]',
@@ -566,6 +569,8 @@ def require_claimable(conn, item_id):
     ).fetchone()
     if row is None:
         raise HTTPException(404, "需求不存在")
+    if row["status"] == "pending_review":
+        raise HTTPException(409, "待审核需求通过评审后才能领取")
     if row["status"] != "backlog":
         raise HTTPException(409, "只有待办中的需求可以领取")
     return _row(row)
@@ -577,9 +582,34 @@ def require_claim_candidate(conn, item_id):
     ).fetchone()
     if row is None:
         raise HTTPException(404, "需求不存在")
+    if row["status"] == "pending_review":
+        raise HTTPException(409, "待审核需求通过评审后才能领取")
     if row["status"] not in ("backlog", "doing"):
         raise HTTPException(409, "只有待办中的需求可以领取")
     return _row(row)
+
+
+def check_review_permission(conn, repo="", card=None):
+    target = str(repo or "").strip()
+    if not target and card is not None:
+        target = str(card.get("project_repo") or "").strip()
+    if not target:
+        target = get_board_settings(conn)["repo"]
+    remote = board_github_remote(conn, target)
+    github_repo = str((card or {}).get("github_repo") or "").strip()
+    if not github_repo:
+        github_repo = board_github_repo(conn, target)
+    return github_issues.review_permission(
+        conn, github_repo, repo_path=target, remote=remote,
+    )
+
+
+def require_review_permission(conn, card):
+    result = check_review_permission(conn, card=card)
+    if not result.get("allowed"):
+        reason = str(result.get("reason") or "").strip() or github_issues.REVIEW_DENIED_REASON
+        raise HTTPException(403, reason)
+    return result
 
 
 def pending_dependencies(conn, card):
@@ -607,6 +637,8 @@ def complete_claim(connect, item_id, repo, branch, worktree, assignee=None, *,
         row = conn.execute("SELECT * FROM requirement WHERE id=?", (item_id,)).fetchone()
         if row is None:
             raise HTTPException(404, "需求不存在")
+        if row["status"] == "pending_review":
+            raise HTTPException(409, "待审核需求通过评审后才能领取")
         if row["status"] != "backlog" and not (
             allow_resume and row["status"] == "doing"
         ):
@@ -1292,6 +1324,19 @@ def register(app, connect):
             )
             return {"cleared": updated.rowcount}
 
+    @router.get("/review-permission")
+    def get_review_permission(repo: str = Query("", max_length=4096)):
+        with connect() as conn:
+            if board_source(conn, repo) != "github":
+                return {
+                    "allowed": False,
+                    "login": "",
+                    "permission": "",
+                    "role_name": "",
+                    "reason": "当前需求池不是 GitHub 模式，不能进行需求评审。",
+                }
+            return check_review_permission(conn, repo=repo)
+
     @router.patch("/{item_id}")
     def update_card(item_id: str, body: CardPatch):
         with connect() as conn:
@@ -1302,6 +1347,14 @@ def register(app, connect):
                 raise HTTPException(404, "需求不存在")
             current = _row(row)
             status = body.status or current["status"]
+            if status == "pending_review" and current["status"] != "pending_review":
+                raise HTTPException(409, "不能手动将需求移入待审核。")
+            if current["status"] == "pending_review" and status != "pending_review":
+                if status != "backlog":
+                    raise HTTPException(409, "待审核需求只能通过评审进入待办。")
+                if current["source"] != "github":
+                    raise HTTPException(409, "只有 GitHub 来源的待审核需求可以评审。")
+                require_review_permission(conn, current)
             tags = current["tags"] if body.tags is None else list(
                 dict.fromkeys(tag.strip() for tag in body.tags if tag.strip())
             )
@@ -1324,7 +1377,7 @@ def register(app, connect):
                     for key in ("title", "detail", "status", "priority", "assignee", "tags")
                 )
                 if github_changed:
-                    if merged["status"] != "backlog" and not merged["assignee"]:
+                    if merged["status"] not in ("backlog", "pending_review") and not merged["assignee"]:
                         try:
                             merged["assignee"] = github_issues.current_login(conn)
                         except (github_pr.GitHubError, git_tree.GitError) as error:
@@ -1365,6 +1418,55 @@ def register(app, connect):
             if status != current["status"]:
                 _renumber(conn, status)
             return _row(conn.execute("SELECT * FROM requirement WHERE id=?", (item_id,)).fetchone())
+
+    @router.post("/{item_id}/approve")
+    def approve_card(item_id: str):
+        with connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM requirement WHERE id=? AND deleted_at=''", (item_id,),
+            ).fetchone()
+            if row is None:
+                raise HTTPException(404, "需求不存在")
+            card = _row(row)
+            if card["status"] != "pending_review":
+                raise HTTPException(409, "只有待审核中的需求可以通过评审。")
+            if card["source"] != "github":
+                raise HTTPException(409, "只有 GitHub 来源的待审核需求可以通过评审。")
+            require_review_permission(conn, card)
+            repo = card["project_repo"].strip() or get_board_settings(conn)["repo"]
+            remote = board_github_remote(conn, repo)
+            try:
+                synced = github_issues.update_issue(
+                    conn, repo, {**card, "status": "backlog", "assignee": ""}, remote=remote,
+                )
+            except (github_pr.GitHubError, git_tree.GitError) as error:
+                _raise_github(error)
+            if not isinstance(synced, dict):
+                raise HTTPException(502, "GitHub 返回的 Issue 信息无效。")
+            synced_tags = synced.get("tags") if isinstance(synced.get("tags"), list) else card["tags"]
+            detail = synced["detail"] if isinstance(synced.get("detail"), str) else card["detail"]
+            position = _next_position(conn, "backlog")
+            conn.execute(
+                """UPDATE requirement SET title=?,detail=?,status='backlog',priority=?,assignee=?,
+                   tags=?,position=?,updated=?,github_url=?,github_updated_at=? WHERE id=?""",
+                (
+                    synced.get("title") or card["title"],
+                    detail,
+                    synced.get("priority") or card["priority"],
+                    str(synced.get("assignee") or ""),
+                    json.dumps(synced_tags, ensure_ascii=False),
+                    position,
+                    synced.get("updated") or _now(),
+                    synced.get("github_url") or card.get("github_url", ""),
+                    synced.get("github_updated_at") or "",
+                    item_id,
+                ),
+            )
+            _renumber(conn, "pending_review")
+            _renumber(conn, "backlog")
+            return _row(conn.execute(
+                "SELECT * FROM requirement WHERE id=?", (item_id,),
+            ).fetchone())
 
     @router.delete("/{item_id}", status_code=204)
     def delete_card(item_id: str):
