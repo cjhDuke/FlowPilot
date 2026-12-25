@@ -1,3 +1,4 @@
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -46,7 +47,10 @@ def batch(tmp_path_factory, monkeypatch):
     def detail():
         return client.get(API + "/sessions/" + sid).json()
 
-    return SimpleNamespace(jobs=jobs, merged=merged, detail=detail, action=action, pulls=pulls)
+    return SimpleNamespace(
+        jobs=jobs, merged=merged, detail=detail, action=action, pulls=pulls,
+        client=client, sid=sid,
+    )
 
 
 def passed(session, report, **kw):
@@ -74,13 +78,13 @@ def test_invalid_results_never_auto_merge(test):
 def test_manual_feedback_runs_agent_even_without_new_conflicts(tmp_path, monkeypatch):
     client = _client(tmp_path)
     root, _, _, _ = _remote_batch_fixture(client, tmp_path, monkeypatch)
-    jobs, prompts = [], []
+    jobs, calls = [], []
     client.app.state.workbench_scheduler.enqueue = lambda **kw: jobs.append(kw["runner"])
     monkeypatch.setattr(ca.triage, "verify", passed)
     monkeypatch.setattr(ca, "_build_env_overrides", lambda *a: {})
 
     def agent(**kw):
-        prompts.append(kw["prompt"])
+        calls.append(kw)
         return SimpleNamespace(ok=True, text="已复核", status="completed", error="")
 
     monkeypatch.setattr(ca, "run_cli_harness", agent)
@@ -88,10 +92,25 @@ def test_manual_feedback_runs_agent_even_without_new_conflicts(tmp_path, monkeyp
     url = API + "/sessions/" + created.json()["session_id"]
     jobs.pop()()
     assert client.get(url).json()["session"]["status"] == "awaiting_acceptance"
-    assert not prompts
+    assert not calls
+    session = client.get(url).json()["session"]
+    with client.app.state.connect() as conn:
+        conn.execute(
+            "UPDATE wb_conflict_session SET external_session_id=?,external_session_cli=? WHERE id=?",
+            (
+                "thread-manual",
+                f"codex|old-model|high|{session['worktree_path']}|third_party|custom",
+                session["id"],
+            ),
+        )
+        conn.commit()
     client.post(url + "/run", json={"instruction": "保留搜索入口"}).raise_for_status()
     jobs.pop()()
-    assert len(prompts) == 1 and "保留搜索入口" in prompts[0]
+    assert len(calls) == 1
+    assert calls[0]["resume_session_id"] == "thread-manual"
+    prompt = calls[0]["prompt"]
+    assert "保留搜索入口" in prompt and "最新工作区快照" in prompt
+    assert "PR 完整功能描述" not in prompt and "滚动工作记忆" not in prompt
     assert client.get(url).json()["session"]["status"] == "awaiting_acceptance"
 
 
@@ -150,15 +169,30 @@ def test_auto_failure_stops_after_two_repairs(batch, monkeypatch):
         raise RuntimeError("新增失败")
 
     def repair(**kw):
-        calls.append(kw["prompt"])
+        calls.append(kw)
         return SimpleNamespace(ok=True, status="completed", text="修复", error="")
 
+    with batch.client.app.state.connect() as conn:
+        worktree = conn.execute(
+            "SELECT worktree_path FROM wb_conflict_session WHERE id=?", (batch.sid,),
+        ).fetchone()[0]
+        conn.execute(
+            "UPDATE wb_conflict_session SET external_session_id=?,external_session_cli=? WHERE id=?",
+            ("thread-before-auto-repair", f"codex|{worktree}", batch.sid),
+        )
+        conn.commit()
     monkeypatch.setattr(ca.triage, "verify", fail)
     monkeypatch.setattr(ca, "run_cli_harness", repair)
     monkeypatch.setattr(ca, "_build_env_overrides", lambda *a: {})
     batch.jobs.pop()()
     assert len(calls) == 2, batch.detail()
-    assert all("test_x" in prompt and "禁止暂存" in prompt for prompt in calls)
+    assert all(call["resume_session_id"] == "" for call in calls)
+    assert all(
+        "test_x" in call["prompt"] and "禁止暂存" in call["prompt"]
+        and "PR 完整功能描述" in call["prompt"] and "滚动工作记忆" in call["prompt"]
+        for call in calls
+    )
+    assert batch.detail()["session"]["external_session_id"] == ""
     assert batch.detail()["session"]["last_error"] == "新增失败"
     assert not batch.merged and not batch.jobs
 
@@ -203,6 +237,86 @@ def test_expired_thread_restores_context_once(tmp_path, monkeypatch, requirement
     for _ in range(2):
         client.post(url + "/run", json={"cli_id": "codex"}).raise_for_status()
     assert [call["resume_session_id"] for call in calls] == ["", "old", ""]
+    assert "滚动工作记忆" not in calls[1]["prompt"]
+    assert "PR 完整功能描述" not in calls[1]["prompt"]
+    assert "最新工作区快照" in calls[1]["prompt"]
     assert "滚动工作记忆" in calls[-1]["prompt"]
-    session = client.get(url).json()["session"]
+    payload = client.get(url).json()
+    session = payload["session"]
     assert session["last_error"] == "真实错误" and not session["external_session_id"]
+    fallback_messages = [
+        message for message in payload["messages"]
+        if json.loads(message["metadata"] or "{}").get("event") == "session_resume_fallback"
+    ]
+    assert len(fallback_messages) == 1
+    assert "无法恢复" in fallback_messages[0]["content"]
+    assert any(event["title"] == "原会话无法恢复，回退完整上下文重试"
+               for event in payload["events"])
+
+
+def test_external_session_matches_cli_and_worktree_only():
+    worktree = r"D:\repo\worktree"
+    assert ca._external_session_matches("codex|" + worktree, "codex", worktree)
+    assert ca._external_session_matches(
+        f"codex|old-model|high|{worktree}|third_party|custom", "codex", worktree,
+    )
+    assert not ca._external_session_matches("claude|" + worktree, "codex", worktree)
+    assert not ca._external_session_matches("codex|other", "codex", worktree)
+
+
+def test_running_followup_is_queued_and_consumed_in_same_session(
+    tmp_path, monkeypatch, requirement_lock_remote,
+):
+    client = _client(tmp_path)
+    root, worktree = _repo(tmp_path)
+    _advance_base(root)
+    requirement = _requirement(client, root, worktree)
+    sid = client.post(f"{API}/from-requirement/{requirement}").json()["session"]["id"]
+    url = f"{API}/sessions/{sid}"
+    jobs, calls = [], []
+    client.app.state.workbench_scheduler.enqueue = lambda **kw: jobs.append(kw["runner"])
+    monkeypatch.setattr(ca, "_build_env_overrides", lambda *a: {})
+
+    def stop_after_agent(*args, **kwargs):
+        raise RuntimeError("停止测试")
+
+    def cli(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(
+            ok=True, status="completed", text=f"完成-{len(calls)}", error="",
+            metadata={"external_session_id": "thread-1"},
+        )
+
+    monkeypatch.setattr(ca.triage, "verify", stop_after_agent)
+    monkeypatch.setattr(ca, "run_cli_harness", cli)
+    first = client.post(url + "/run", json={"instruction": "先处理", "cli_id": "codex"})
+    assert first.status_code == 202, first.text
+    assert first.json()["status"] == "queued"
+    with ca._ACTIVE_LOCK:
+        ca._ACTIVE_RUNS[sid]["accepting_followups"] = False
+    closing = client.post(url + "/run", json={"instruction": "收尾时消息"})
+    assert closing.status_code == 409
+    assert client.get(url).json()["session"]["pending_messages"] == []
+    with ca._ACTIVE_LOCK:
+        ca._ACTIVE_RUNS[sid]["accepting_followups"] = True
+    follow = client.post(url + "/run", json={"instruction": "运行中补充"})
+    assert follow.status_code == 202, follow.text
+    assert follow.json()["followup"] is True
+    assert [item["content"] for item in follow.json()["pending_messages"]] == ["运行中补充"]
+    assert client.get(url).json()["session"]["pending_messages"][0]["content"] == "运行中补充"
+    jobs.pop()()
+    assert len(calls) == 2
+    assert calls[0]["resume_session_id"] == ""
+    assert "先处理" in calls[0]["prompt"] and "PR 完整功能描述" in calls[0]["prompt"]
+    assert calls[1]["resume_session_id"] == "thread-1"
+    assert "运行中补充" in calls[1]["prompt"] and "最新工作区快照" in calls[1]["prompt"]
+    assert "PR 完整功能描述" not in calls[1]["prompt"]
+    assert "滚动工作记忆" not in calls[1]["prompt"]
+    detail = client.get(url).json()
+    assert detail["session"]["pending_messages"] == []
+    follow_messages = [
+        message for message in detail["messages"] if "运行中补充" in message["content"]
+    ]
+    assert len(follow_messages) == 1
+    assert json.loads(follow_messages[0]["metadata"])["event"] == "followup"
+    assert any(event["title"] == "应用运行中补充消息" for event in detail["events"])
