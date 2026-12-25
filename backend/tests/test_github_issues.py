@@ -25,6 +25,27 @@ def make_issue(**overrides):
     return issue
 
 
+def connected_db(login="octocat"):
+    connection = sqlite3.connect(":memory:")
+    connection.row_factory = sqlite3.Row
+    github_pr.init(connection)
+    connection.execute(
+        "INSERT INTO github_connection(id,login,name,avatar_url,ciphertext,updated) "
+        "VALUES(1,?,'','',?, '2026-12-17T00:00:00Z')",
+        (login, b"token"),
+    )
+    return connection
+
+
+def mock_github(monkeypatch, handler):
+    monkeypatch.setattr(github_pr, "_read_connection", lambda conn: "token")
+    monkeypatch.setattr(github_pr, "_make_client", lambda token=None: httpx.Client(
+        base_url=github_pr.API_ROOT,
+        transport=httpx.MockTransport(handler),
+        trust_env=False,
+    ))
+
+
 def test_repo_info_uses_selected_remote(tmp_path):
     repo = tmp_path / "demo"
     repo.mkdir()
@@ -80,14 +101,30 @@ def test_normalize_issue_maps_owner_status_priority_and_labels():
     assert card["tags"] == ["UI", "Git"]
 
 
-def test_normalize_issue_derives_unclaimed_and_done_states():
-    assert github_issues.normalize_issue(make_issue(), "acme/demo")["priority"] == "high"
+def test_normalize_issue_derives_pending_review_approved_and_done_states():
+    default = github_issues.normalize_issue(make_issue(), "acme/demo")
+    assert default["priority"] == "high"
+    assert default["status"] == "pending_review"
+
     unclaimed = github_issues.normalize_issue(
         make_issue(body="没有模板字段", labels=[{"name": "fp:doing"}]),
         "acme/demo",
     )
-    assert unclaimed["status"] == "backlog"
+    assert unclaimed["status"] == "pending_review"
     assert unclaimed["priority"] == "medium"
+
+    approved = github_issues.normalize_issue(
+        make_issue(labels=[{"name": "fp:approved"}, {"name": "fp:doing"}]),
+        "acme/demo",
+    )
+    assert approved["status"] == "backlog"
+    assert approved["tags"] == []
+
+    legacy_unassigned = github_issues.normalize_issue(
+        make_issue(labels=[{"name": "fp:review"}]),
+        "acme/demo",
+    )
+    assert legacy_unassigned["status"] == "pending_review"
 
     claimed = github_issues.normalize_issue(
         make_issue(assignees=[{"login": "octocat"}]),
@@ -95,8 +132,30 @@ def test_normalize_issue_derives_unclaimed_and_done_states():
     )
     assert claimed["status"] == "doing"
 
+    claimed_approved = github_issues.normalize_issue(
+        make_issue(labels=[{"name": "fp:approved"}], assignees=[{"login": "octocat"}]),
+        "acme/demo",
+    )
+    assert claimed_approved["status"] == "doing"
+
+    claimed_doing = github_issues.normalize_issue(
+        make_issue(labels=[{"name": "fp:doing"}], assignees=[{"login": "octocat"}]),
+        "acme/demo",
+    )
+    assert claimed_doing["status"] == "doing"
+
+    claimed_ready = github_issues.normalize_issue(
+        make_issue(labels=[{"name": "fp:ready"}], assignees=[{"login": "octocat"}]),
+        "acme/demo",
+    )
+    assert claimed_ready["status"] == "ready"
+
     closed = github_issues.normalize_issue(
-        make_issue(state="closed", assignees=[{"login": "octocat"}]),
+        make_issue(
+            state="closed",
+            labels=[{"name": "fp:approved"}],
+            assignees=[{"login": "octocat"}],
+        ),
         "acme/demo",
     )
     assert closed["status"] == "done"
@@ -127,10 +186,30 @@ def test_issue_payload_mirrors_state_priority_owner_and_tags():
 
     unclaimed = github_issues.issue_payload({
         "title": "未领取", "detail": "", "status": "backlog",
-        "priority": "medium", "assignee": "octocat", "tags": [],
+        "priority": "medium", "assignee": "octocat",
+        "tags": ["UI", "fp:doing", "fp:review", "fp:approved"],
     })
     assert unclaimed["assignees"] == []
-    assert unclaimed["labels"] == ["priority:medium"]
+    assert unclaimed["labels"] == ["fp:approved", "priority:medium", "UI"]
+
+    pending = github_issues.issue_payload({
+        "title": "待审核", "detail": "说明", "status": "pending_review",
+        "priority": "high", "assignee": "octocat", "tags": ["UI", "fp:approved"],
+    })
+    assert pending == {
+        "title": "待审核",
+        "body": "说明",
+        "labels": ["priority:high", "UI"],
+        "state": "open",
+        "assignees": [],
+    }
+
+    doing = github_issues.issue_payload({
+        "title": "开发中", "detail": "", "status": "doing",
+        "priority": "medium", "assignee": "octocat", "tags": [],
+    })
+    assert doing["labels"] == ["fp:doing", "priority:medium"]
+    assert doing["assignees"] == ["octocat"]
 
     done = github_issues.issue_payload({
         "title": "完成", "detail": "", "status": "done",
@@ -191,6 +270,51 @@ def test_update_issue_writes_mapped_payload_through_api(monkeypatch):
     assert patch[2]["state"] == "open"
 
 
+def test_update_issue_writes_approved_label_for_backlog(monkeypatch):
+    calls = []
+    created_labels = []
+
+    def handler(request):
+        payload = json.loads(request.content.decode("utf-8")) if request.content else None
+        calls.append((request.method, request.url.path, payload))
+        if request.method == "GET" and request.url.path.endswith("/labels"):
+            return httpx.Response(200, json=[
+                {"name": "priority:medium"},
+                {"name": "UI"},
+            ], request=request)
+        if request.method == "POST" and request.url.path.endswith("/labels"):
+            created_labels.append(payload)
+            return httpx.Response(201, json={"name": payload["name"]}, request=request)
+        if request.method == "PATCH" and request.url.path == "/repos/acme/demo/issues/8":
+            return httpx.Response(200, json=make_issue(
+                number=8,
+                title=payload["title"],
+                body=payload["body"],
+                labels=[{"name": name} for name in payload["labels"]],
+                assignees=[],
+                updated_at="2026-12-17T10:00:00Z",
+            ), request=request)
+        return httpx.Response(404, json={"message": "Not Found"}, request=request)
+
+    connection = connected_db()
+    mock_github(monkeypatch, handler)
+    card = github_issues.update_issue(connection, "D:/repo", {
+        "title": "待审核需求", "detail": "说明", "status": "backlog",
+        "priority": "medium", "assignee": "", "tags": ["UI"],
+        "github_number": 8, "github_repo": "acme/demo",
+    })
+
+    assert card["status"] == "backlog"
+    assert card["assignee"] == ""
+    patch = next(call for call in calls if call[0] == "PATCH")
+    assert patch[2]["labels"] == ["fp:approved", "priority:medium", "UI"]
+    assert patch[2]["assignees"] == []
+    assert created_labels == [{
+        "name": "fp:approved",
+        "color": github_issues.LABEL_COLORS["fp:approved"],
+    }]
+
+
 def test_close_and_reopen_issue_use_collaborator_patch(monkeypatch):
     calls = []
 
@@ -200,6 +324,7 @@ def test_close_and_reopen_issue_use_collaborator_patch(monkeypatch):
         if request.method == "PATCH" and request.url.path == "/repos/jy-gi/FlowPilot/issues/7":
             return httpx.Response(200, json={
                 "number": 7, "title": "可恢复需求", "state": payload["state"],
+                "labels": [{"name": "fp:approved"}],
                 "html_url": "https://github.com/jy-gi/FlowPilot/issues/7",
                 "updated_at": "2026-12-21T00:00:00Z",
             }, request=request)
@@ -264,3 +389,124 @@ def test_issue_state_change_keeps_collaborator_permission_error(monkeypatch):
         })
     assert error.value.status_code == 403
     assert "权限" in str(error.value)
+
+
+@pytest.mark.parametrize(
+    ("login", "full_name", "permission", "role_name", "allowed"),
+    [
+        ("octocat", "acme/demo", "write", "write", True),
+        ("octocat", "acme/demo", "admin", "admin", True),
+        ("octocat", "acme/demo", "maintain", "maintain", True),
+        ("octocat", "acme/demo", "write", "maintain", True),
+        ("octocat", "acme/demo", "read", "triage", False),
+        ("octocat", "acme/demo", "read", "read", False),
+        ("octocat", "acme/demo", "none", "none", False),
+        ("acme", "acme/demo", "read", "read", True),
+    ],
+)
+def test_review_permission_checks_connected_account_role(
+    monkeypatch, login, full_name, permission, role_name, allowed,
+):
+    requested = []
+
+    def handler(request):
+        requested.append(request.url.path)
+        return httpx.Response(200, json={
+            "permission": permission,
+            "role_name": role_name,
+            "user": {"login": login},
+        }, request=request)
+
+    connection = connected_db(login)
+    mock_github(monkeypatch, handler)
+    result = github_issues.review_permission(connection, full_name)
+
+    assert set(result) == {"allowed", "login", "permission", "role_name", "reason"}
+    assert result["allowed"] is allowed
+    assert result["login"] == login
+    assert result["permission"] == permission
+    assert result["role_name"] == role_name
+    owner, _, name = full_name.partition("/")
+    assert requested == [f"/repos/{owner}/{name}/collaborators/{login}/permission"]
+    if allowed:
+        assert "评审" in result["reason"]
+    else:
+        assert result["reason"] == "仅仓库 owner 或具备写入权限的 collaborator 可通过评审"
+
+
+def test_review_permission_resolves_repository_from_path(monkeypatch):
+    def handler(request):
+        assert request.url.path == "/repos/acme/demo/collaborators/octocat/permission"
+        return httpx.Response(200, json={
+            "permission": "write", "role_name": "write",
+        }, request=request)
+
+    monkeypatch.setattr(github_issues, "repo_info", lambda repo, remote="upstream": {
+        "owner": "acme", "name": "demo", "full_name": "acme/demo",
+    })
+    connection = connected_db()
+    mock_github(monkeypatch, handler)
+    result = github_issues.review_permission(connection, "", repo_path="D:/repo", remote="origin")
+    assert result["allowed"] is True
+
+
+def test_review_permission_denies_when_github_is_not_connected():
+    connection = sqlite3.connect(":memory:")
+    connection.row_factory = sqlite3.Row
+    result = github_issues.review_permission(connection, "acme/demo")
+    assert result["allowed"] is False
+    assert result["login"] == ""
+    assert "请先连接 GitHub" in result["reason"]
+
+    github_pr.init(connection)
+    result = github_issues.review_permission(connection, "acme/demo")
+    assert result["allowed"] is False
+    assert "请先连接 GitHub" in result["reason"]
+
+
+def test_review_permission_denies_when_collaborator_not_found(monkeypatch):
+    def handler(request):
+        return httpx.Response(404, json={"message": "Not Found"}, request=request)
+
+    connection = connected_db()
+    mock_github(monkeypatch, handler)
+    result = github_issues.review_permission(connection, "acme/demo")
+    assert result["allowed"] is False
+    assert result["reason"] == "仅仓库 owner 或具备写入权限的 collaborator 可通过评审"
+
+
+def test_review_permission_falls_back_to_repository_permissions(monkeypatch):
+    requested = []
+
+    def handler(request):
+        requested.append(request.url.path)
+        if "/collaborators/" in request.url.path:
+            return httpx.Response(404, json={"message": "Not Found"}, request=request)
+        return httpx.Response(200, json={
+            "owner": {"login": "acme"},
+            "permissions": {"admin": True, "maintain": True, "push": True, "pull": True},
+        }, request=request)
+
+    connection = connected_db("org-owner")
+    mock_github(monkeypatch, handler)
+    result = github_issues.review_permission(connection, "acme/demo")
+
+    assert result["allowed"] is True
+    assert result["permission"] == "admin"
+    assert result["role_name"] == "admin"
+    assert requested == [
+        "/repos/acme/demo/collaborators/org-owner/permission",
+        "/repos/acme/demo",
+    ]
+
+
+def test_review_permission_denies_when_permission_cannot_be_confirmed(monkeypatch):
+    def handler(request):
+        return httpx.Response(502, json={"message": "Bad Gateway"}, request=request)
+
+    connection = connected_db()
+    mock_github(monkeypatch, handler)
+    result = github_issues.review_permission(connection, "acme/demo")
+    assert result["allowed"] is False
+    assert result["login"] == "octocat"
+    assert "无法确认 GitHub 评审权限" in result["reason"]

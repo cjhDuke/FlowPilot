@@ -1,8 +1,9 @@
 import {request as agentRequest} from './main-agents.js'
 import {
   COLUMNS, PRIORITIES, PRIORITY_LABELS, STATUS_LABELS,
-  agentConnection, claimBranchName, decompositionAgentOptions, decompositionPayload, moveCard,
-  githubAutoSyncWarning, kanbanCacheKey, kanbanPrDetails, parseTags, sortCards, visibleCards,
+  agentConnection, boardCards, claimBranchName, decompositionAgentOptions, decompositionPayload,
+  moveCard, githubAutoSyncWarning, kanbanCacheKey, kanbanPrDetails, parseTags, pendingReviewCards,
+  sortCards, visibleCards,
 } from './kanban-model.js'
 
 const STATUS_ITEMS = COLUMNS.map(item => ({value: item.id, label: item.label}))
@@ -252,6 +253,11 @@ export function createKanban(React, glass, request, Choice) {
     const [trashError, setTrashError] = useState('')
     const [trashClearOpen, setTrashClearOpen] = useState(false)
     const [trashClearBusy, setTrashClearBusy] = useState(false)
+    const [reviewOpen, setReviewOpen] = useState(false)
+    const [reviewPermission, setReviewPermission] = useState(null)
+    const [reviewBusy, setReviewBusy] = useState('')
+    const [reviewError, setReviewError] = useState('')
+    const [reviewQuery, setReviewQuery] = useState('')
     const [claiming, setClaiming] = useState(null)
     const [claimForm, setClaimForm] = useState({path: '', branch: ''})
     const [claimBusy, setClaimBusy] = useState(false)
@@ -271,6 +277,7 @@ export function createKanban(React, glass, request, Choice) {
       profile.id === agentId && profile.key && String(profile.model || '').trim())
     pollingPaused.current = busy || claimBusy || nameBusy || syncBusy || trashBusy
       || !!restoreBusy || trashClearBusy || !!editing || !!prDetails || !!claiming || !!confirm || trashOpen
+      || reviewOpen
 
 
     async function openSession(card) {
@@ -358,6 +365,12 @@ export function createKanban(React, glass, request, Choice) {
     }, [agentId, preferredAgent, agentOptions])
 
     const filtered = useMemo(() => visibleCards(cards || [], query), [cards, query])
+    const pendingReview = useMemo(() => pendingReviewCards(cards || []), [cards])
+    const visibleReview = useMemo(
+      () => visibleCards(pendingReview, reviewQuery),
+      [pendingReview, reviewQuery],
+    )
+    const visibleBoardCount = useMemo(() => boardCards(cards || []).length, [cards])
     const grouped = useMemo(() => Object.fromEntries(COLUMNS.map(column => {
       const entries = filtered.filter(card => card.status === column.id)
       if (column.id !== 'backlog') return [column.id, entries]
@@ -459,6 +472,49 @@ export function createKanban(React, glass, request, Choice) {
         setTrashError(String(problem))
       } finally {
         setTrashBusy(false)
+      }
+    }
+
+    async function openReview() {
+      setReviewOpen(true)
+      setReviewError('')
+      setReviewQuery('')
+      setReviewPermission({loading: true})
+      if (boardSource !== 'github' || !boardRepo) {
+        setReviewPermission({
+          allowed: false,
+          reason: '仅 GitHub 需求池支持待审核流程与评审权限校验。',
+        })
+        return
+      }
+      try {
+        const permission = await request(
+          '/kanban/review-permission?repo=' + encodeURIComponent(boardRepo),
+        )
+        setReviewPermission({...permission, loading: false})
+      } catch (problem) {
+        setReviewPermission({
+          allowed: false,
+          reason: '无法确认 GitHub 评审权限：' + String(problem),
+        })
+      }
+    }
+
+    async function approveReview(card) {
+      if (!card || reviewBusy) return
+      setReviewBusy(card.id)
+      setReviewError('')
+      try {
+        const saved = await request('/kanban/' + card.id + '/approve', 'POST')
+        setCards(items => sortCards([
+          ...(items || []).filter(item => item.id !== saved.id),
+          saved,
+        ]))
+        setNotice(`已通过「${saved.title}」的评审，需求已加入待办。`)
+      } catch (problem) {
+        setReviewError(String(problem))
+      } finally {
+        setReviewBusy('')
       }
     }
 
@@ -695,12 +751,23 @@ export function createKanban(React, glass, request, Choice) {
         done: ordered.filter(item => item.status === 'done').length,
       }
     })
+    const reviewAllowed = reviewPermission?.allowed === true
+    const reviewPermissionText = reviewPermission?.loading
+      ? '正在确认当前 GitHub 账号的评审权限…'
+      : reviewAllowed
+        ? `当前账号 @${reviewPermission.login || 'GitHub 用户'} 可评审`
+          + (reviewPermission.role_name ? `（${reviewPermission.role_name}）` : '')
+          + '，通过后会加入待办。'
+        : reviewPermission?.reason
+          || '仅仓库 owner 或具备写入权限的 collaborator 可通过评审。'
     return h('section', {className: 'kanban-view'},
       h('div', {className: 'kanban-toolbar'},
         h('div', {className: 'kanban-toolbar-row'},
           h('div', {className: 'kanban-summary'},
             h('strong', null, !boardRepo ? '尚未选择项目'
-              : cards === null ? '正在读取…' : `${cards.length} 条需求`),
+              : cards === null ? '正在读取…'
+                : `${visibleBoardCount} 条需求`
+                  + (pendingReview.length ? ` · ${pendingReview.length} 条待审核` : '')),
             h('span', null, boardSource === 'github'
               ? '拖动卡片调整阶段，状态与负责人写回 GitHub Issues。'
               : '拖动卡片调整阶段，数据保存在本机。')),
@@ -738,6 +805,16 @@ export function createKanban(React, glass, request, Choice) {
               title: '查看各任务的流程进度',
               'aria-label': '查看各任务流程进度',
             }, '流程进度'),
+            (boardSource === 'github' || pendingReview.length > 0) && h('button', {
+              type: 'button',
+              className: 'kanban-review-trigger' + (pendingReview.length ? ' has-items' : ''),
+              onClick: openReview,
+              'aria-haspopup': 'dialog',
+              'aria-label': `查看待审核需求，共 ${pendingReview.length} 条`,
+              title: '查看尚未加入待办的 GitHub Issue，并评审是否加入待办',
+            },
+            h('span', null, '待审核需求'),
+            h('b', null, pendingReview.length)),
             boardRepo && btn('回收站', openTrash, {
               size: 'sm', title: '查看误删的需求并恢复到看板',
             }),
@@ -921,6 +998,70 @@ export function createKanban(React, glass, request, Choice) {
             '不会永久删除 Issue，可在回收站中恢复并重新打开它。'
           : `「${confirm.title}」会移入需求回收站，不会永久删除，可随时恢复。`)
         : '')),
+      h(Modal, {className: 'fp-dialog kanban-dialog kanban-review-dialog', open: reviewOpen,
+        title: '待审核需求', closeButton: false, dismissible: !reviewBusy,
+        onOpenChange: open => {
+          if (!open && !reviewBusy) { setReviewOpen(false); setReviewError('') }
+        },
+        footer: h(React.Fragment, null,
+          h('span', {className: 'kanban-review-count'},
+            visibleReview.length === pendingReview.length
+              ? `共 ${pendingReview.length} 条`
+              : `显示 ${visibleReview.length} / 共 ${pendingReview.length} 条`),
+          btn(reviewBusy ? '处理中…' : '关闭', () => {
+            if (!reviewBusy) { setReviewOpen(false); setReviewError('') }
+          }, {disabled: !!reviewBusy}))},
+      h('div', {className: 'kanban-review-body'},
+        h('div', {
+          className: 'kanban-review-permission ' + (reviewAllowed ? 'allowed' : 'denied'),
+          role: 'status',
+        },
+          h('span', {className: 'kanban-review-permission-dot', 'aria-hidden': true}),
+          h('span', null, reviewPermissionText)),
+        pendingReview.length > 0 && h(SearchField, {
+          className: 'kanban-search kanban-review-search',
+          value: reviewQuery,
+          onValueChange: setReviewQuery,
+          placeholder: '搜索待审核需求的标题、描述、负责人或标签…',
+          'aria-label': '搜索待审核需求',
+        }),
+        reviewError && h('p', {className: 'kanban-error', role: 'alert'}, reviewError),
+        !visibleReview.length && h('div', {className: 'kanban-review-empty'},
+          h('strong', null, pendingReview.length ? '没有匹配的待审核需求' : '没有待审核需求'),
+          h('p', null, pendingReview.length
+            ? '可以调整搜索条件，或清空搜索后查看全部待审核需求。'
+            : '新的未评审 GitHub Issue 会在同步后出现在这里。')),
+        visibleReview.length > 0 && h('div', {className: 'kanban-review-list'},
+          ...(visibleReview.map(card => h('article', {key: card.id, className: 'kanban-review-item'},
+            h('div', {className: 'kanban-review-item-main'},
+              h('div', {className: 'kanban-review-meta'},
+                h('span', {className: `kanban-priority ${card.priority}`},
+                  PRIORITY_LABELS[card.priority] || '中'),
+                card.github_url
+                  ? h('a', {
+                    className: 'kanban-github-link', href: card.github_url, target: '_blank',
+                    rel: 'noopener noreferrer',
+                  }, `Issue #${card.github_number}`)
+                  : h('span', {className: 'kanban-review-issue'},
+                    `Issue #${card.github_number || '—'}`),
+                card.updated && h('span', {className: 'kanban-updated'},
+                  new Date(card.updated).toLocaleDateString('zh-CN',
+                    {month: '2-digit', day: '2-digit'}))),
+              h('strong', {className: 'kanban-review-title'}, card.title),
+              card.tags?.length > 0 && h('div', {className: 'kanban-tags'},
+                ...card.tags.map(tag => h('span', {key: tag}, tag))),
+              h(Button, {
+                type: 'button', size: 'sm', variant: 'filled',
+                loading: reviewBusy === card.id,
+                disabled: !reviewAllowed || !!reviewBusy,
+                title: reviewAllowed ? '通过评审后进入待办，之后可以领取' : reviewPermissionText,
+                'aria-label': `通过「${card.title}」的评审`,
+                onClick: () => approveReview(card),
+              }, '通过评审')),
+            h('div', {className: 'kanban-review-description'},
+              h('span', {className: 'kanban-review-description-label'}, '需求描述'),
+              h('p', {className: card.detail ? '' : 'is-empty'},
+                card.detail || '未填写需求描述')))))))),
       h(Modal, {className: 'fp-dialog kanban-dialog kanban-trash-dialog', open: trashOpen,
         title: '需求回收站',
         onOpenChange: open => {
