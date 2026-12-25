@@ -99,7 +99,7 @@ test('子 Agent 事件按 task_id 聚合，并在主会话展示进度与最终�
   const css = readFileSync(new URL('./dist/main-agents.css', import.meta.url), 'utf8')
   assert.match(source, /const subtaskEvents = groupSubagentEvents\(events\)/)
   assert.match(source, /events: subtaskEvents\.get\(String\(subtask\.taskId \|\| ''\)\) \|\| \[\]/)
-  assert.match(source, /h\(TimelineEventLog, \{events: progressEvents\}\)/)
+  assert.match(source, /h\(TimelineEventLog, \{events: progressEvents, agentId\}\)/)
   assert.match(source, /className: 'ma-subtask-result'/)
   assert.match(css, /\.ma-subtask-progress/)
   assert.match(css, /\.ma-subtask-result/)

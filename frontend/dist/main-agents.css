@@ -2649,25 +2649,52 @@
   cursor: pointer;
 }
 
-.ma-output-raw {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  min-width: 0;
-  padding: 10px;
-  border: 1px solid var(--ma-line);
-  border-radius: 12px;
-  background: #fff;
+.ma-output-dialog.fp-dialog {
+  --lg-modal-width: min(960px, 94vw);
 }
 
-.ma-output-raw pre {
-  max-height: 260px;
+.ma-output-dialog-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.ma-output-dialog-pre {
+  height: min(58vh, 560px);
+  min-height: 220px;
   margin: 0;
+  padding: 12px 14px;
   overflow: auto;
+  border-radius: 12px;
   color: var(--ma-ink);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   font: 12px/1.55 Consolas, monospace;
+}
+
+.ma-output-dialog-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  min-width: 0;
+}
+
+.ma-output-dialog-status {
+  flex: 1;
+  min-width: 0;
+  color: var(--ma-muted);
+  font-size: 12px;
+  text-align: left;
+}
+
+.ma-output-dialog-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
 }
 
 .ma-output-loading,
@@ -2692,6 +2719,22 @@
   color: var(--ma-blue);
   font-size: 12px;
   cursor: pointer;
+}
+
+@media (max-width: 640px) {
+  .ma-output-dialog-pre {
+    height: min(50vh, 420px);
+    min-height: 180px;
+  }
+
+  .ma-output-dialog-footer {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .ma-output-dialog-actions {
+    flex-wrap: wrap;
+  }
 }
 
 .ma-context-menu {
@@ -4878,7 +4921,7 @@ button.ma-subtask-event-main {
 }
 
 .ma-output-view > pre,
-.ma-output-raw {
+.ma-output-dialog-pre {
   border: 1px solid rgba(255, 255, 255, .56);
   border-radius: 10px;
   background-color: rgba(255, 255, 255, .44);

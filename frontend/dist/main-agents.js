@@ -1109,7 +1109,7 @@ export function createMainAgents(React, glass, Choice) {
               h('div', {className: 'ma-trace-events'}, events.slice(-visible).map(event =>
                 h('details', {key: event.id, className: 'ma-trace-' + event.kind},
                   h('summary', null, h('time', null, time(event.created)), ' ', operation(event)),
-                  h(OutputText, {item: event, text: logEventText(event)})))))) ,
+                  h(OutputText, {item: event, text: logEventText(event), agentId, title: operation(event)})))))) ,
           snapshot.finished && (snapshot.result || snapshot.error) && message('assistant',
             snapshot.error ? '子 Agent · 执行失败' : '子 Agent · 返回结果', snapshot.finished,
             h(AgentReply, {text: snapshot.error || snapshot.result})),
@@ -1219,7 +1219,7 @@ export function createMainAgents(React, glass, Choice) {
     ].filter(Boolean).join('\n')
   }
 
-  function OutputText({item, text}) {
+  function OutputText({item, text, agentId, title = '查看原文'}) {
     const reference = outputReference(item)
     const [open, setOpen] = useState(false)
     const [content, setContent] = useState('')
@@ -1228,6 +1228,7 @@ export function createMainAgents(React, glass, Choice) {
     const [hasMore, setHasMore] = useState(false)
     const [busy, setBusy] = useState(false)
     const [problem, setProblem] = useState('')
+    const [copyState, setCopyState] = useState('')
     const revision = useRef(0)
 
     useEffect(() => {
@@ -1239,18 +1240,20 @@ export function createMainAgents(React, glass, Choice) {
       setHasMore(false)
       setBusy(false)
       setProblem('')
+      setCopyState('')
     }, [reference?.id])
 
     useEffect(() => () => { revision.current += 1 }, [])
 
     async function load(append = false) {
-      if (!reference?.id) return
+      if (!reference?.id || !agentId) return
       const currentRevision = revision.current
       const offset = append ? nextOffset : 0
+      setCopyState('')
       setBusy(true)
       setProblem('')
       try {
-        const page = await request(outputPageUrl(selectedId, reference, offset, 20000))
+        const page = await request(outputPageUrl(agentId, reference, offset, 20000))
         if (revision.current !== currentRevision) return
         setContent(current => append ? appendOutputText(current, page) : String(page?.text || ''))
         setNextOffset(Number(page?.next_offset) || 0)
@@ -1271,6 +1274,22 @@ export function createMainAgents(React, glass, Choice) {
       if (next && !content && !busy) load(false)
     }
 
+    async function copyLoaded() {
+      try {
+        if (!navigator.clipboard?.writeText) throw new Error('clipboard unavailable')
+        await navigator.clipboard.writeText(content)
+        setCopyState('copied')
+      } catch {
+        setCopyState('failed')
+      }
+    }
+
+    const status = copyState === 'copied' ? '已复制已载入内容'
+      : copyState === 'failed' ? '复制失败，请手动选择文本复制'
+        : busy ? (content ? '正在继续读取…' : '正在读取原文…')
+          : nextOffset > 0 ? `已载入 ${nextOffset} / ${totalChars} 字`
+            : totalChars ? `共 ${totalChars} 字` : '原文'
+
     return h('div', {className: 'ma-output-view'},
       h('pre', null, text || '（无内容）'),
       reference && h('div', {className: 'ma-output-actions'},
@@ -1280,21 +1299,45 @@ export function createMainAgents(React, glass, Choice) {
           'aria-expanded': open,
           onClick: toggle,
         }, open ? '收起原文' : busy ? '正在读取原文…' : `查看原文${totalChars ? ` · ${totalChars} 字` : ''}`)),
-      open && h('div', {className: 'ma-output-raw'},
-        busy && !content && h('div', {className: 'ma-output-loading'}, '正在读取原文…'),
-        content && h('pre', null, content),
-        !busy && !content && !problem && h('div', {className: 'ma-output-empty'}, '（原文为空）'),
-        problem && h('div', {className: 'ma-output-error', role: 'alert'},
-          problem,
-          h('button', {type: 'button', onClick: () => load(Boolean(content))}, '重试')),
-        hasMore && !busy && h('button', {
-          type: 'button',
-          className: 'ma-output-more',
-          onClick: () => load(true),
-        }, `加载更多${totalChars ? `（已载入 ${nextOffset} / ${totalChars} 字）` : ''}`)))
+      reference && open && h(Modal, {
+        className: 'fp-dialog ma-output-dialog',
+        open: true,
+        title: title || '查看原文',
+        closeButton: true,
+        dismissible: true,
+        onOpenChange: next => { if (!next) setOpen(false) },
+        footer: h('div', {className: 'ma-output-dialog-footer'},
+          h('span', {className: 'ma-output-dialog-status'}, status),
+          h('div', {className: 'ma-output-dialog-actions'},
+            hasMore && h(Button, {
+              type: 'button',
+              size: 'sm',
+              disabled: busy,
+              onClick: () => load(true),
+            }, busy ? '正在加载…' : '加载更多'),
+            h(Button, {
+              type: 'button',
+              size: 'sm',
+              disabled: !content || busy,
+              onClick: copyLoaded,
+            }, hasMore ? '复制已载入' : '复制原文'),
+            h(Button, {
+              type: 'button',
+              size: 'sm',
+              variant: 'filled',
+              onClick: () => setOpen(false),
+            }, '关闭'))),
+      },
+        h('div', {className: 'ma-output-dialog-body'},
+          busy && !content && h('div', {className: 'ma-output-loading'}, '正在读取原文…'),
+          content && h('pre', {className: 'ma-output-dialog-pre', tabIndex: 0}, content),
+          !busy && !content && !problem && h('div', {className: 'ma-output-empty'}, '（原文为空）'),
+          problem && h('div', {className: 'ma-output-error', role: 'alert'},
+            problem,
+            h('button', {type: 'button', onClick: () => load(Boolean(content))}, '重试')))))
   }
 
-  function TimelineEventLog({events}) {
+  function TimelineEventLog({events, agentId}) {
     const [open, setOpen] = useState(false)
     const failures = failedEvents(events)
     const count = kind => events.filter(event => event.kind === kind).length
@@ -1316,7 +1359,7 @@ export function createMainAgents(React, glass, Choice) {
             event.actor === 'sub_agent' ? '子 Agent · ' : '主 Agent · ',
             describeActivity(event),
             event.kind === 'tool_result' ? ' · 结果' : ''),
-          h(OutputText, {item: event, text: logEventText(event)})))))
+          h(OutputText, {item: event, text: logEventText(event), agentId, title: describeActivity(event)})))))
   }
 
   function groupLogMessages(messages, events = []) {
@@ -1399,7 +1442,7 @@ export function createMainAgents(React, glass, Choice) {
     return rows
   }
 
-  function ActivityLog({title, entries}) {
+  function ActivityLog({title, entries, agentId}) {
     const [expanded, setExpanded] = useState(false)
     const failures = entries.filter(({metadata = {}}) =>
       metadata.status === 'failed' || metadata.success === false ||
@@ -1414,10 +1457,10 @@ export function createMainAgents(React, glass, Choice) {
         h('span', null, entries.length, ' 条'),
         failures > 0 && h('span', {className: 'ma-terminal-failure'}, failures, ' 条异常'),
         h('time', null, formatTime(entries.at(-1).created))),
-      expanded && entries.map(message => h(ToolEventMessage, {key: message.id, message})))
+      expanded && entries.map(message => h(ToolEventMessage, {key: message.id, message, agentId})))
   }
 
-  function ToolEventMessage({message}) {
+  function ToolEventMessage({message, agentId}) {
     const meta = message.metadata || {}
     const event = meta.event || ''
     const format = value => {
@@ -1483,10 +1526,10 @@ export function createMainAgents(React, glass, Choice) {
         h('strong', null,
           meta.tool ? `${eventLabel} · ${meta.tool}` : eventLabel),
         h('span', null, formatTime(message.created))),
-      h(OutputText, {item: message, text: detail || message.content || '（无内容）'}))
+      h(OutputText, {item: message, text: detail || message.content || '（无内容）', agentId, title: eventLabel}))
   }
 
-  function SubtaskStatusEvent({message, history, task, events = [], onOpen}) {
+  function SubtaskStatusEvent({message, history, task, events = [], onOpen, agentId}) {
     const meta = message.metadata || {}
     const status = currentSubtaskStatus(task, [message])
     const title = task?.title || meta.title || '子任务'
@@ -1538,7 +1581,7 @@ export function createMainAgents(React, glass, Choice) {
       latestEvent && h('div', {className: 'ma-subtask-progress'},
         h('span', null, running ? '实时进度' : '最后一步'),
         h('p', null, eventLine(latestEvent))),
-      progressEvents.length > 0 && h(TimelineEventLog, {events: progressEvents}),
+      progressEvents.length > 0 && h(TimelineEventLog, {events: progressEvents, agentId}),
       resultText && h('details', {className: 'ma-subtask-result'},
         h('summary', null,
           h('strong', null, status === 'failed' ? '失败详情' : '返回内容'),
@@ -1548,6 +1591,8 @@ export function createMainAgents(React, glass, Choice) {
           resultEvent && outputReference(resultEvent) && h(OutputText, {
             item: resultEvent,
             text: logEventText(resultEvent),
+            agentId,
+            title: '子任务返回内容',
           }))),
       error && h('pre', {className: 'ma-subtask-event-error'}, error),
       history.length > 0 && h('details', {className: 'ma-subtask-history'},
@@ -3443,10 +3488,11 @@ export function createMainAgents(React, glass, Choice) {
                           task,
                           events: message.events || [],
                           onOpen: openThread,
+                          agentId: selectedId,
                         })
                       }
-                    if (message.events) return h(TimelineEventLog, {key: message.id, events: message.events})
-                    if (message.entries) return h(ActivityLog, {key: message.id, title: message.logTitle, entries: message.entries})
+                    if (message.events) return h(TimelineEventLog, {key: message.id, events: message.events, agentId: selectedId})
+                    if (message.entries) return h(ActivityLog, {key: message.id, title: message.logTitle, entries: message.entries, agentId: selectedId})
                     const event = message.metadata?.event || ''
                     if (event === 'route') return h(RouteMessage, {key: message.id, message})
                     if (event === 'local_accepted') {
@@ -3476,7 +3522,7 @@ export function createMainAgents(React, glass, Choice) {
                     if (['cancelled', 'run_error'].includes(event)) {
                       const deliverables = message.metadata?.deliverables || []
                       return h(React.Fragment, {key: message.id},
-                        h(ToolEventMessage, {message}),
+                        h(ToolEventMessage, {message, agentId: selectedId}),
                         deliverables.length > 0 && h(DeliverablesCard, {
                           items: deliverables,
                           onOpen: item => openDeliverable(item, 'open'),
