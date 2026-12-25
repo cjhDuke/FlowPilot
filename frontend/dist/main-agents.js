@@ -1674,7 +1674,6 @@ export function createMainAgents(React, glass, Choice) {
   return function MainAgents({
     initialAgentId = '',
     onSessionChange,
-    sideChatApiReady = false,
     onOpenKanban,
     onOpenAgentRules,
     onOpenConflictSession,
@@ -2107,7 +2106,6 @@ export function createMainAgents(React, glass, Choice) {
     }, [loadDetail, loadAgents])
 
     useEffect(() => {
-      setSideChatId('')
       if (!selectedId) return
       follow.current = true
       setDetail(timelines.get(selectedId) || null)
@@ -2916,6 +2914,14 @@ export function createMainAgents(React, glass, Choice) {
     const busy = selectedActivity.busy
     const cancellingNow = cancelling || selectedActivity.cancelling
     const archived = Boolean(selected?.archived)
+    const sideChatAvailable = Boolean(
+      selected
+      && selected.harness_type === 'codex_app_server'
+      && !selected.workspace_released
+      && selected.workspace_exists !== false
+      && !archived
+    )
+    const sideChatOpen = Boolean(selected && sideChatId === selected.id && !archived)
     useEffect(() => {
       if (detail?.id === selectedId && !busy && (
         notice === '消息已发给主 Agent，正在后台执行。'
@@ -3001,7 +3007,7 @@ export function createMainAgents(React, glass, Choice) {
     }
     const activeTasks = rosterTasks.filter(task => ['running', 'queued'].includes(task.status))
 
-    return h('section', {className: `ma-page ma-view-${view}`},
+    return h('section', {className: `ma-page ma-view-${view}${sideChatOpen ? ' ma-side-chat-open' : ''}`},
       h('aside', {className: 'ma-roster' + (rosterOpen ? ' expanded' : '')},
         h('div', {className: 'ma-roster-head'},
           h('div', null,
@@ -3161,9 +3167,14 @@ export function createMainAgents(React, glass, Choice) {
                   onClick: () => openDeliverable({path: selected.worktree_path}, 'reveal'),
                 }, '打开资源管理器'),
                 !archived && h(Button, {
-                  type: 'button', size: 'sm', 'aria-haspopup': 'dialog',
-                  onClick: () => setSideChatId(selected.id),
-                }, '侧边聊天'),
+                  type: 'button', size: 'sm', 'aria-controls': 'main-agent-side-chat',
+                  'aria-pressed': sideChatId === selected.id,
+                  disabled: !sideChatAvailable,
+                  title: sideChatAvailable
+                    ? '在右侧打开或收起侧边聊天'
+                    : '侧边聊天仅支持可用的 Codex CLI 主 Agent',
+                  onClick: () => setSideChatId(current => current === selected.id ? '' : selected.id),
+                }, sideChatId === selected.id ? '收起侧边聊天' : '侧边聊天'),
                 (selected.executor_kind || archived) && h(SegmentedControl, {
                   className:'ma-view-switch',size:'md',items:[{value:'conversation',label:'对话'},{value:'collab',label:'协作工作台'},{value:'setup',label:'执行器设置'}],
                   value:view,onValueChange:changeView,'aria-label':'主 Agent 页面',
@@ -3667,8 +3678,10 @@ export function createMainAgents(React, glass, Choice) {
       },
         h('div', {className: 'ma-preview-body'},
           h(AuthorizedImage, {url: previewImage.url, alt: previewImage.filename, className: 'ma-preview-img'}))),
-      selected && sideChatId === selected.id && !archived && h(SideChat, {
-        key: selected.id, agent: selected, apiReady: sideChatApiReady, onClose: () => setSideChatId(''),
+      sideChatOpen && h(SideChat, {
+        key: selected.id, agent: selected, onClose: () => setSideChatId(current => (
+          current === selected.id ? '' : current
+        )),
       }),
       commitOpen && h(Modal, {open:true, title:'Commit 改动', closeButton:true, dismissible:true, onOpenChange: open => { if (!open) closePreview('commit', selectedId) }, footer:h('div', {className:'ma-accept-modal-actions'},
         h(Button, {type:'button', disabled:commitBusy, onClick:() => closePreview('commit', selectedId)}, '取消'),

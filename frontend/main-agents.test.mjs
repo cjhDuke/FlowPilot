@@ -571,6 +571,26 @@ test('侧边聊天与冲突对话同样使用 Enter 发送，Shift + Enter 换�
   }
 })
 
+test('侧边聊天移除 API 模式并改为非模态持久面板', () => {
+  const sideChat = readFileSync(new URL('./dist/main-agent-side-chat.js', import.meta.url), 'utf8')
+  const sideChatCss = readFileSync(new URL('./dist/main-agent-side-chat.css', import.meta.url), 'utf8')
+  const mainAgents = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  const shell = readFileSync(new URL('./dist/shell.js', import.meta.url), 'utf8')
+  assert.doesNotMatch(sideChat, /\bModal\b|apiReady|SegmentedControl|已选模型 API|value: 'api'/)
+  assert.doesNotMatch(sideChat, /history: messages\.slice/)
+  assert.match(sideChat, /return h\('aside'/)
+  assert.match(sideChat, /subscribeSideChats/)
+  assert.match(sideChat, /loadHistory\(agent\.id, request\)/)
+  assert.match(sideChat, /body: JSON\.stringify\(\{content\}\)/)
+  assert.doesNotMatch(mainAgents, /sideChatApiReady|setSideChatId\(''\)/)
+  assert.doesNotMatch(shell, /sideChatApiReady/)
+  assert.match(mainAgents, /ma-side-chat-open/)
+  assert.match(mainAgents, /setSideChatId\(current => current === selected\.id \? '' : selected\.id\)/)
+  assert.match(sideChatCss, /\.ma-page\.ma-side-chat-open/)
+  assert.doesNotMatch(sideChatCss, /\.lg-modal/)
+  assert.match(sideChatCss, /position: fixed/)
+})
+
 test('运行中待发送消息区分直接接入与等待本轮结束的排队消息', () => {
   assert.equal(pendingSummaryLabel([], true, true), '')
   assert.equal(pendingSummaryLabel([{delivery: 'queue'}], true, true), '排队消息（1），本轮结束后发送')

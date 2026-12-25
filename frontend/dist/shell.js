@@ -162,7 +162,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
           page===11 && h(Panorama,{profile,go,settings:()=>setSettingsOpen(true)}),
           page===5 && h('section',{className:'collab-page'},
             workspace.project && h(Kanban,{project:workspace.project, models, onGuide:openGuide, onGit:()=>go(8), onOpenMainAgent:openMainAgent})),
-          page===6 && h(MainAgents,{initialAgentId:mainAgentTarget,sideChatApiReady:Boolean(profile?.model && profile?.key),onSessionChange:setMainAgentTarget,onOpenAgentRules:id=>{setMainAgentTarget(id);go(7)},view:mainAgentView,onViewChange:setMainAgentView,onOpenKanban:()=>go(5),onOpenConflictSession:openConflictSession,onOpenGit:()=>go(8)}),
+          page===6 && h(MainAgents,{initialAgentId:mainAgentTarget,onSessionChange:setMainAgentTarget,onOpenAgentRules:id=>{setMainAgentTarget(id);go(7)},view:mainAgentView,onViewChange:setMainAgentView,onOpenKanban:()=>go(5),onOpenConflictSession:openConflictSession,onOpenGit:()=>go(8)}),
           page===7 && h(MainAgentRules,{onOpenMainAgents:()=>openMainAgent(mainAgentTarget,true)}),
           page===8 && h('section',{className:'collab-page'},
             workspace.repo ? h(GitTree,{key:workspace.repo, models, path:workspace.repo,

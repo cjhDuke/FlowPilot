@@ -94,6 +94,23 @@ CREATE TABLE IF NOT EXISTS wb_main_agent_message(
 CREATE INDEX IF NOT EXISTS idx_wb_main_agent_message_agent
     ON wb_main_agent_message(agent_id, created);
 
+CREATE TABLE IF NOT EXISTS wb_main_agent_side_chat(
+    agent_id TEXT PRIMARY KEY,
+    context_json TEXT NOT NULL DEFAULT '{}',
+    created TEXT NOT NULL,
+    updated TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS wb_main_agent_side_chat_message(
+    id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    created TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_wb_main_agent_side_chat_message_agent
+    ON wb_main_agent_side_chat_message(agent_id, created);
+
 CREATE TABLE IF NOT EXISTS wb_main_agent_user_input(
     id TEXT PRIMARY KEY,
     agent_id TEXT NOT NULL,
@@ -7242,6 +7259,8 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             conn.execute("DELETE FROM wb_main_agent_event WHERE agent_id=?", (agent_id,))
             conn.execute("DELETE FROM wb_main_agent_task WHERE agent_id=?", (agent_id,))
             conn.execute("DELETE FROM wb_main_agent_message WHERE agent_id=?", (agent_id,))
+            conn.execute("DELETE FROM wb_main_agent_side_chat_message WHERE agent_id=?", (agent_id,))
+            conn.execute("DELETE FROM wb_main_agent_side_chat WHERE agent_id=?", (agent_id,))
             conn.execute("DELETE FROM wb_main_agent WHERE id=?", (agent_id,))
             requirement_id = str(row["requirement_id"] or "")
             if requirement_id:
@@ -7345,6 +7364,8 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             conn.execute("DELETE FROM wb_main_agent_task WHERE agent_id=?", (agent_id,))
             conn.execute("DELETE FROM wb_main_agent_user_input WHERE agent_id=?", (agent_id,))
             conn.execute("DELETE FROM wb_main_agent_message WHERE agent_id=?", (agent_id,))
+            conn.execute("DELETE FROM wb_main_agent_side_chat_message WHERE agent_id=?", (agent_id,))
+            conn.execute("DELETE FROM wb_main_agent_side_chat WHERE agent_id=?", (agent_id,))
             conn.execute("DELETE FROM wb_main_agent WHERE id=?", (agent_id,))
 
             req_id = agent.get("requirement_id")
