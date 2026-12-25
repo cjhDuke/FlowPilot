@@ -124,6 +124,36 @@ def test_harness_event_data_is_summarized_and_full_payload_is_on_demand(tmp_path
     assert '"exit_code": 1' in raw
 
 
+def test_long_subagent_text_result_keeps_full_output_for_lazy_reading(tmp_path):
+    connect = _database(tmp_path)
+    full_text = "子 Agent 结论开头\n" + ("内" * 2400) + "\n子 Agent 结论结尾"
+    main_agents._record_harness_event(connect, {
+        "id": "subtask-result-test",
+        "agent_id": "agent-1",
+        "task_id": "task-1",
+        "turn_message_id": "turn-1",
+        "actor": "sub_agent",
+        "kind": "text",
+        "title": "子任务结果",
+        "detail": full_text,
+        "data": {"event": "subtask_result"},
+    })
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM wb_main_agent_event WHERE id=?",
+            ("subtask-result-test",),
+        ).fetchone()
+        data = json.loads(row["data"])
+        assert len(row["detail"]) < 1000
+        assert data["has_raw_output"] is True
+        assert data["output"]["stored"] is True
+        output_id = data["output_id"]
+
+    raw = _read_all(connect, "agent-1", output_id)
+    assert raw.startswith(full_text)
+    assert '"event": "subtask_result"' in raw
+
+
 def test_cli_event_command_output_is_restored_once_from_data_output(tmp_path):
     connect = _database(tmp_path)
     output = "command-head\n" + ("c" * 5000) + "\ncommand-tail"

@@ -10,6 +10,7 @@ import {
   clampListScroll,
   currentSubtaskStatus,
   failedEvents,
+  groupSubagentEvents,
   groupSubtaskStatusMessages,
   indexSubtaskTasks,
   invalidateAgentListRequests,
@@ -23,8 +24,34 @@ import {
   restoreAgentAt,
   runStatusOf,
   statusOf,
+  subtaskResultText,
   updateAgentArchived,
 } from './dist/main-agents.js'
+
+test('子 Agent 事件按 task_id 聚合，并在主会话展示进度与最终内容', () => {
+  const events = [
+    {id: 'main', actor: 'main_agent', task_id: 'task-a', kind: 'text', detail: '主 Agent'},
+    {id: 'queued', actor: 'sub_agent', task_id: 'task-a', kind: 'progress', detail: '开始检索'},
+    {id: 'answer', actor: 'sub_agent', task_id: 'task-a', kind: 'text', detail: '子 Agent 最终结论'},
+    {id: 'other', actor: 'sub_agent', task_id: 'task-b', kind: 'progress', detail: '另一个任务'},
+    {id: 'orphan', actor: 'sub_agent', kind: 'progress', detail: '缺少 task_id'},
+  ]
+  const groups = groupSubagentEvents(events)
+  assert.deepEqual(groups.get('task-a').map(event => event.id), ['queued', 'answer'])
+  assert.deepEqual(groups.get('task-b').map(event => event.id), ['other'])
+  assert.equal(groups.has(''), false)
+  assert.equal(subtaskResultText({result: '任务表结果'}, groups.get('task-a')), '子 Agent 最终结论')
+  assert.equal(subtaskResultText({result: '任务表结果'}, []), '任务表结果')
+
+  const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  const css = readFileSync(new URL('./dist/main-agents.css', import.meta.url), 'utf8')
+  assert.match(source, /const subtaskEvents = groupSubagentEvents\(events\)/)
+  assert.match(source, /events: subtaskEvents\.get\(String\(subtask\.taskId \|\| ''\)\) \|\| \[\]/)
+  assert.match(source, /h\(TimelineEventLog, \{events: progressEvents\}\)/)
+  assert.match(source, /className: 'ma-subtask-result'/)
+  assert.match(css, /\.ma-subtask-progress/)
+  assert.match(css, /\.ma-subtask-result/)
+})
 
 test('左侧状态、输入区提示与队列状态保持一致', () => {
   assert.deepEqual(activityOf({status: 'queued', run_status: 'queued', queue_status: 'queued'}), {

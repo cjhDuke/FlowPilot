@@ -33,6 +33,7 @@ _EVENT_OUTPUT_KINDS = {
     "command_result",
     "error",
     "file_change",
+    "text",
 }
 _RAW_MESSAGE_FIELDS = (
     "result",
