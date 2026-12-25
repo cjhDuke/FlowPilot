@@ -1,4 +1,5 @@
 import {request as agentRequest} from './main-agents.js'
+import {createConfirmDialog, createConfirmController} from './confirm-dialog.js'
 import {
   COLUMNS, PRIORITIES, PRIORITY_LABELS, STATUS_LABELS,
   agentConnection, claimBranchName, decompositionAgentOptions, decompositionPayload, moveCard,
@@ -6,6 +7,25 @@ import {
 } from './kanban-model.js'
 
 const STATUS_ITEMS = COLUMNS.map(item => ({value: item.id, label: item.label}))
+const PRIORITY_FILTER_ITEMS = [
+  {value: '', label: '全部优先级'},
+  {value: 'high', label: '高优先级'},
+  {value: 'medium', label: '中优先级'},
+  {value: 'low', label: '低优先级'},
+]
+
+function onMenuKey(event) {
+  const items = Array.from(event.currentTarget.querySelectorAll('[role="menuitem"]'))
+    .filter(node => !node.disabled)
+  if (!items.length) return
+  const index = items.indexOf(document.activeElement)
+  let next = -1
+  if (event.key === 'ArrowDown') next = (index + 1 + items.length) % items.length
+  else if (event.key === 'ArrowUp') next = (index - 1 + items.length) % items.length
+  else if (event.key === 'Home') next = 0
+  else if (event.key === 'End') next = items.length - 1
+  if (next >= 0) { event.preventDefault(); items[next].focus() }
+}
 
 function comparePlanKeys(left, right) {
   const leftMatch = /^(\d+)([A-Z]+)$/.exec(String(left || ''))
@@ -88,6 +108,8 @@ function fromCard(card) {
 export function createKanban(React, glass, request, Choice) {
   const {createElement: h, useEffect, useMemo, useRef, useState} = React
   const {Button, Input, Modal, SearchField} = glass
+  const ConfirmDialog = createConfirmDialog(React, glass)
+  const useConfirmDialog = createConfirmController(React, ConfirmDialog)
   const glyph = path => h('svg', {viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
     strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true},
   h('path', {d: path}))
@@ -97,6 +119,9 @@ export function createKanban(React, glass, request, Choice) {
     arrowRight: glyph('M9 5l7 7-7 7'),
     edit: glyph('M4 20h4L19 9l-4-4L4 16ZM14 6l4 4'),
     folder: glyph('M3 6Q3 4 5 4H9L12 7H19Q21 7 21 9V18Q21 20 19 20H5Q3 20 3 18Z'),
+    refresh: glyph('M20 11a8 8 0 1 0-2.3 6M20 4v7h-7'),
+    more: h('svg', {viewBox: '0 0 24 24', fill: 'currentColor', 'aria-hidden': true},
+      h('circle', {cx: 5, cy: 12, r: 1.65}), h('circle', {cx: 12, cy: 12, r: 1.65}), h('circle', {cx: 19, cy: 12, r: 1.65})),
   }
   const btn = (label, onClick, props = {}) => h(Button, {type: 'button', onClick, ...props}, label)
 
@@ -104,15 +129,7 @@ export function createKanban(React, glass, request, Choice) {
     const repoName = pathName(card.repo)
     return h('article', {
       className: 'kanban-card' + (dragging ? ' dragging' : '') + (dropBefore ? ' drop-before' : ''),
-      draggable: true, tabIndex: 0, role: 'button',
-      'aria-label': `编辑需求 ${card.title}`,
-      onClick: () => onEdit(card),
-      onKeyDown: event => {
-        if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) {
-          event.preventDefault()
-          onEdit(card)
-        }
-      },
+      draggable: true,
       onDragStart: event => onDragStart(event, card),
       onDragOver: event => onDragOver(event, card),
       onDrop: event => onDrop(event, card.status, card.id),
@@ -129,38 +146,41 @@ export function createKanban(React, glass, request, Choice) {
         }, `#${card.github_number}`)),
       h('span', {className: 'kanban-updated'}, new Date(card.updated).toLocaleDateString('zh-CN',
         {month: '2-digit', day: '2-digit'}))),
-    h('strong', {className: 'kanban-card-title'}, card.title),
+    h('button', {
+      type: 'button',
+      className: 'kanban-card-title-btn',
+      title: card.title,
+      'aria-label': `编辑需求 ${card.title}`,
+      onClick: () => onEdit(card),
+    }, h('span', {className: 'kanban-card-title'}, card.title)),
     (card.plan_key || card.stage > 1 || card.depends_on?.length > 0) && h('div', {className: 'kanban-plan-meta'},
       card.plan_key && h('span', {className: 'kanban-plan-key'}, card.plan_key),
       !card.depends_on?.length && h('span', {className: 'kanban-plan-parallel'}, '可并行'),
       card.depends_on?.length > 0 && h('span', {className: 'kanban-plan-deps'},
         `需先完成 ${card.depends_on.join('、')}`)),
     card.detail && h('p', {className: 'kanban-card-detail'}, card.detail),
-    card.worktree && h('div', {className: 'kanban-worktree'},
+    card.worktree && h('div', {className: 'kanban-worktree', title: card.worktree},
       h('span', null, [repoName, card.branch || '已领取'].filter(Boolean).join(' · ')),
-      h('code', {title: card.worktree}, pathName(card.worktree))),
+      h('code', null, pathName(card.worktree))),
     card.tags?.length > 0 && h('div', {className: 'kanban-tags'},
       ...card.tags.map(tag => h('span', {key: tag}, tag))),
-    h('div', {className: 'kanban-card-foot', style: {flexWrap: 'nowrap', alignItems: 'center', justifyContent: 'space-between', gap: '6px'}},
-      h('span', {className: 'kanban-assignee', title: card.assignee || '未指派', style: {flex: '1 1 auto', minWidth: 0, overflow: 'hidden'}},
+    h('div', {className: 'kanban-card-foot'},
+      h('span', {className: 'kanban-assignee', title: card.assignee || '未指派'},
         card.assignee ? card.assignee.slice(0, 1).toLocaleUpperCase() : '·',
         h('small', null, card.assignee || '未指派')),
-      h('div', {className: 'kanban-card-actions', style: {flex: '0 0 auto', flexWrap: 'nowrap', width: 'auto', marginLeft: 0, gap: '4px'}},
+      h('div', {className: 'kanban-card-actions'},
         card.status === 'ready' && h('button', {
           type: 'button', className: 'kanban-claim-btn', title: '查看 PR 详情', 'aria-haspopup': 'dialog',
-          style: {whiteSpace: 'nowrap'},
           onClick: event => { event.stopPropagation(); onOpenPr(card) },
         }, 'PR'),
-        card.status === 'backlog' && h('button', {type: 'button', className: 'kanban-claim-btn',
+        card.status === 'backlog' && h('button', {type: 'button', className: 'kanban-claim-btn is-primary',
           disabled: blockedBy.length > 0,
-          style: {whiteSpace: 'nowrap'},
           title: blockedBy.length
             ? `需先完成 ${blockedBy.join('、')} 才能领取`
             : '先检查 main，再创建分支和 worktree',
           onClick: event => { event.stopPropagation(); onClaim(card)}}, '领取'),
         card.worktree && card.status === 'doing' && onSession && h('button', {
-          type: 'button', className: 'kanban-claim-btn', title: '打开对应需求的主 Agent',
-          style: {whiteSpace: 'nowrap'},
+          type: 'button', className: 'kanban-claim-btn is-agent', title: '打开对应需求的主 Agent',
           onClick: event => { event.stopPropagation(); onSession(card) }
         }, '主 Agent'),
         h('span', {className: 'kanban-move'},
@@ -231,14 +251,16 @@ export function createKanban(React, glass, request, Choice) {
     return h(Board, {...props, project, key: kanbanCacheKey(project.repo, project.source, project.github_remote)})
   }
 
-  function Board({models, onOpenMainAgent, onGuide, onGit, project}) {
+  function Board({models, onOpenMainAgent, onGuide, onGit, onOpenConflict, project}) {
     const {repo: boardRepo = '', source: boardSource = 'local', github_remote: githubRemote = 'upstream'} = project
     const boardCacheKey = kanbanCacheKey(boardRepo, boardSource, githubRemote)
+    const [confirm, confirmDialog] = useConfirmDialog()
+    const [confirming, setConfirming] = useState(false)
     const [cards, setCards] = useState(() => readKanbanCache(boardCacheKey)?.cards || null)
     const [query, setQuery] = useState('')
+    const [priorityFilter, setPriorityFilter] = useState('')
     const [editing, setEditing] = useState(null)
     const [prDetails, setPrDetails] = useState(null)
-    const [confirm, setConfirm] = useState(null)
     const [busy, setBusy] = useState(false)
     const [action, setAction] = useState('')
     const [error, setError] = useState('')
@@ -253,7 +275,6 @@ export function createKanban(React, glass, request, Choice) {
     const [trashBusy, setTrashBusy] = useState(false)
     const [restoreBusy, setRestoreBusy] = useState('')
     const [trashError, setTrashError] = useState('')
-    const [trashClearOpen, setTrashClearOpen] = useState(false)
     const [trashClearBusy, setTrashClearBusy] = useState(false)
     const [claiming, setClaiming] = useState(null)
     const [claimForm, setClaimForm] = useState({path: '', branch: ''})
@@ -262,10 +283,14 @@ export function createKanban(React, glass, request, Choice) {
     const [claimError, setClaimError] = useState('')
     const [dragging, setDragging] = useState('')
     const [drop, setDrop] = useState(null)
+    const [moreOpen, setMoreOpen] = useState(false)
+    const [morePos, setMorePos] = useState({left: 0, top: 0, maxHeight: 360})
     const drag = useRef(null)
     const ignoreClick = useRef(false)
     const mutating = useRef(false)
     const pollingPaused = useRef(false)
+    const moreTrigger = useRef(null)
+    const moreMenu = useRef(null)
     const profiles = models?.profiles
     const agentOptions = useMemo(() => decompositionAgentOptions(profiles), [profiles])
     const preferredAgent = agentOptions.find(item => item.value === models?.active?.id)?.value
@@ -273,7 +298,7 @@ export function createKanban(React, glass, request, Choice) {
     const selectedAgent = (profiles || []).find(profile =>
       profile.id === agentId && profile.key && String(profile.model || '').trim())
     pollingPaused.current = busy || claimBusy || nameBusy || syncBusy || trashBusy
-      || !!restoreBusy || trashClearBusy || !!editing || !!prDetails || !!claiming || !!confirm || trashOpen
+      || !!restoreBusy || trashClearBusy || !!editing || !!prDetails || !!claiming || confirming || trashOpen
 
 
     async function openSession(card) {
@@ -360,7 +385,53 @@ export function createKanban(React, glass, request, Choice) {
       if (!agentId || !agentOptions.some(item => item.value === agentId)) setAgentId(preferredAgent)
     }, [agentId, preferredAgent, agentOptions])
 
-    const filtered = useMemo(() => visibleCards(cards || [], query), [cards, query])
+    useEffect(() => {
+      if (!moreOpen) return undefined
+      const close = event => {
+        if (moreMenu.current?.contains(event.target) || moreTrigger.current?.contains(event.target)) return
+        setMoreOpen(false)
+      }
+      const key = event => {
+        if (event.key === 'Escape') {
+          setMoreOpen(false)
+          moreTrigger.current?.focus?.()
+        }
+      }
+      const reposition = () => setMoreOpen(false)
+      const frame = window.requestAnimationFrame(() => {
+        moreMenu.current?.querySelector('[role="menuitem"]:not([disabled])')?.focus()
+      })
+      document.addEventListener('pointerdown', close, true)
+      document.addEventListener('keydown', key)
+      window.addEventListener('resize', reposition)
+      return () => {
+        window.cancelAnimationFrame(frame)
+        document.removeEventListener('pointerdown', close, true)
+        document.removeEventListener('keydown', key)
+        window.removeEventListener('resize', reposition)
+      }
+    }, [moreOpen])
+
+    function openMore(event) {
+      const trigger = event.currentTarget
+      moreTrigger.current = trigger
+      if (moreOpen) {
+        setMoreOpen(false)
+        return
+      }
+      const rect = trigger.getBoundingClientRect()
+      const width = Math.min(232, window.innerWidth - 24)
+      setMorePos({
+        left: Math.max(12, Math.min(rect.right - width, window.innerWidth - width - 12)),
+        top: rect.bottom + 8,
+        maxHeight: Math.max(180, Math.min(360, window.innerHeight - rect.bottom - 20)),
+      })
+      setMoreOpen(true)
+    }
+
+    const filtered = useMemo(() => visibleCards(cards || [], query)
+      .filter(card => !priorityFilter || card.priority === priorityFilter),
+    [cards, query, priorityFilter])
     const grouped = useMemo(() => Object.fromEntries(COLUMNS.map(column => {
       const entries = filtered.filter(card => card.status === column.id)
       if (column.id !== 'backlog') return [column.id, entries]
@@ -454,7 +525,6 @@ export function createKanban(React, glass, request, Choice) {
       setTrashOpen(true)
       setTrashBusy(true)
       setTrashError('')
-      setTrashClearOpen(false)
       try {
         const items = await request('/kanban/trash?repo=' + encodeURIComponent(boardRepo))
         setTrash(items)
@@ -483,15 +553,23 @@ export function createKanban(React, glass, request, Choice) {
     }
 
     async function clearTrash() {
-      if (trashClearBusy) return
+      if (trashClearBusy || !trash.length) return
+      setConfirming(true)
+      const ok = await confirm({
+        title: '确认清空当前看板的回收站？',
+        message: '当前看板回收站中的需求将被永久移除；已关闭的 GitHub Issue 不会在后续同步时重新出现在看板中。',
+        confirmLabel: '确认清空',
+        cancelLabel: '取消',
+        danger: true,
+      })
+      setConfirming(false)
+      if (!ok) return
       setTrashClearBusy(true)
       setTrashError('')
       try {
         const result = await request('/kanban/trash?repo=' + encodeURIComponent(boardRepo), 'DELETE')
         setTrash([])
-        setTrashClearOpen(false)
-        setNotice(`已清空回收站${result?.cleared ? `，共移除 ${result.cleared} 条记录` : ''}。`
-          + 'GitHub Issue 保持关闭状态，不会被删除。')
+        setNotice(`已清空回收站${result?.cleared ? `，共移除 ${result.cleared} 条记录` : ''}。`)
       } catch (problem) {
         setTrashError(String(problem))
       } finally {
@@ -557,18 +635,37 @@ export function createKanban(React, glass, request, Choice) {
       }
     }
 
-    async function remove() {
-      if (!confirm || busy) return
+    async function removeEditing() {
+      const target = editing
+      if (!target?.id || busy) return
+      setEditing(null)
+      setConfirming(true)
+      const ok = await confirm({
+        title: target.source === 'github' ? '将这条 GitHub 需求移入回收站？' : '将这条需求移入回收站？',
+        message: h('span', {className: 'kanban-confirm-copy'},
+          target.source === 'github'
+            ? `「${target.title}」将关闭 Issue ${target.github_number ? `#${target.github_number}` : ''} 并移入回收站，可随时恢复。`
+            : `「${target.title}」将移入回收站，可随时恢复。`),
+        confirmLabel: '移入回收站',
+        cancelLabel: '取消',
+        danger: true,
+      })
+      setConfirming(false)
+      if (!ok) {
+        setEditing(target)
+        return
+      }
       setBusy(true)
       setAction('delete')
       setError('')
       try {
-        await request('/kanban/' + confirm.id, 'DELETE')
-        setCards(items => items.filter(item => item.id !== confirm.id))
-        setConfirm(null)
-        setEditing(null)
+        await request('/kanban/' + target.id, 'DELETE')
+        setCards(items => (items || []).filter(item => item.id !== target.id))
+        setEditing(current => (current?.id === target.id ? null : current))
+        setNotice(`已将「${target.title}」移入回收站。`)
       } catch (problem) {
         setError(String(problem))
+        setEditing(current => current || target)
       } finally {
         setBusy(false)
         setAction('')
@@ -698,53 +795,63 @@ export function createKanban(React, glass, request, Choice) {
         done: ordered.filter(item => item.status === 'done').length,
       }
     })
+    const menuItem = (label, action, props = {}) => h('button', {
+      type: 'button', role: 'menuitem', className: 'gt-menu-item', ...props,
+      onClick: () => { setMoreOpen(false); action?.() },
+    }, label)
+    const sourceLabel = boardSource === 'github'
+      ? (githubTarget?.full_name ? `GitHub · ${githubTarget.full_name}` : 'GitHub Issues')
+      : '本机'
     return h('section', {className: 'kanban-view'},
-      h('div', {className: 'kanban-toolbar'},
-        h('div', {className: 'kanban-toolbar-row'},
-          h('div', {className: 'kanban-summary'},
-            h('strong', null, !boardRepo ? '尚未选择项目'
-              : cards === null ? '正在读取…' : `${cards.length} 条需求`),
-            h('span', null, boardSource === 'github'
-              ? '拖动卡片调整阶段，状态与负责人写回 GitHub Issues。'
-              : '拖动卡片调整阶段，数据保存在本机。')),
-          h('div', {className: 'kanban-toolbar-context'},
-            boardRepo && h('strong', {title: boardRepo}, boardName),
+      h('header', {className: 'kanban-head'},
+        h('div', {className: 'kanban-head-main'},
+          h('h1', {className: 'kanban-title'}, '需求看板'),
+          h('div', {className: 'kanban-head-status'},
+            boardRepo && h('span', {className: 'kanban-repo', title: boardRepo}, boardName),
             boardRepo && h('span', {
-              className: 'kanban-source-badge ' + boardSource,
+              className: 'kanban-source ' + boardSource,
               title: boardSource === 'github'
                 ? (githubTarget ? `Issue 仓库：${githubTarget.full_name}（${githubTarget.remote || githubRemote}）` : '')
-                : '',
-            },
-              boardSource === 'github'
-                ? (githubTarget?.full_name
-                  ? `GitHub · ${githubTarget.full_name} · ${githubRemote}`
-                  : 'GitHub Issues')
-                : '本机'),
+                : '需求数据保存在本机',
+            }, sourceLabel),
             boardRepo && boardSource === 'github' && autoSync?.enabled && h('span', {
-              className: 'kanban-source-badge auto',
+              className: 'kanban-sync-state' + (autoSync.last_error ? ' is-warning' : ''),
               title: `每 ${Math.round(autoSync.interval_seconds)} 秒自动从 GitHub Issues 拉取最新需求`
                 + (autoSync.last_error ? `；上次同步失败：${autoSync.last_error}` : ''),
-            }, `自动同步 · 每 ${Math.round(autoSync.interval_seconds)} 秒`),
-            boardRepo && boardSource === 'github' && btn(syncBusy ? '同步中…' : '同步 GitHub', () => syncGithub(), {
-              disabled: syncBusy, title: autoSync?.enabled
-                ? '也可点击立即从 GitHub Issues 拉取最新需求'
-                : '从 GitHub Issues 拉取最新需求'}))),
-        h('div', {className: 'kanban-toolbar-row kanban-toolbar-actions'},
-          h(SearchField, {className: 'kanban-search', value: query, onValueChange: setQuery,
-            placeholder: '搜索需求、负责人或标签…', 'aria-label': '搜索需求'}),
-          h('div', {className: 'kanban-toolbar-buttons'},
-            onGuide && btn('领取与交付', onGuide, {size: 'sm'}),
-            workflowGroups.length > 0 && h('button', {
-              type: 'button',
-              className: 'kanban-progress-trigger',
-              onClick: () => setProgressOpen(true),
-              title: '查看各任务的流程进度',
-              'aria-label': '查看各任务流程进度',
-            }, '流程进度'),
-            boardRepo && btn('回收站', openTrash, {
-              size: 'sm', title: '查看误删的需求并恢复到看板',
-            }),
-            btn('新建需求', () => openNew(), {variant: 'filled', icon: icons.plus, disabled: !cards})))),
+            }, autoSync.last_error ? '自动同步异常' : '自动同步'),
+            h('span', {className: 'kanban-count'},
+              !boardRepo ? '尚未选择项目' : cards === null ? '正在读取…' : `${cards.length} 条需求`))),
+        h('div', {className: 'kanban-head-actions'},
+          boardRepo && boardSource === 'github' && btn('同步 GitHub', () => syncGithub(), {
+            size: 'md', className: 'kanban-secondary-btn', disabled: syncBusy, loading: syncBusy,
+            icon: icons.refresh, title: autoSync?.enabled
+              ? '也可点击立即从 GitHub Issues 拉取最新需求'
+              : '从 GitHub Issues 拉取最新需求'}),
+          h('button', {
+            type: 'button', className: 'kanban-more-btn', onClick: openMore,
+            'aria-label': '更多操作', 'aria-haspopup': 'menu', 'aria-expanded': moreOpen, title: '更多操作',
+          }, icons.more),
+          btn('新建需求', () => openNew(), {
+            variant: 'filled', size: 'md', className: 'kanban-primary-btn',
+            icon: icons.plus, disabled: !cards,
+          }))),
+      moreOpen && h('div', {
+        ref: moreMenu, className: 'gt-context-menu kanban-more-menu', role: 'menu',
+        'aria-label': '看板更多操作', onKeyDown: onMenuKey,
+        style: {left: morePos.left, top: morePos.top, maxHeight: morePos.maxHeight},
+      },
+        onGuide && menuItem('领取与交付', onGuide),
+        menuItem('流程进度', () => setProgressOpen(true), {title: '查看各任务的流程进度'}),
+        onOpenConflict && menuItem('冲突合并', onOpenConflict, {title: '进入冲突合并页'}),
+        boardRepo && menuItem('回收站', openTrash, {title: '查看误删的需求并恢复到看板'})),
+      h('div', {className: 'kanban-tools'},
+        h(SearchField, {className: 'kanban-search', value: query, onValueChange: setQuery,
+          placeholder: '搜索需求、负责人或标签…', 'aria-label': '搜索需求'}),
+        h('div', {className: 'kanban-tools-side'},
+          h('div', {className: 'kanban-priority-filter'},
+            h(Choice, {items: PRIORITY_FILTER_ITEMS, value: priorityFilter,
+              onValueChange: setPriorityFilter, 'aria-label': '按优先级筛选'})),
+          (query || priorityFilter) && h('span', {className: 'kanban-filter-count'}, `${filtered.length} 条`))),
       githubSyncWarning && h('div', {className: 'kanban-sync-warning', role: 'alert'},
         h('strong', null, 'GitHub 自动同步失败'),
         h('span', null, githubSyncWarning)),
@@ -757,12 +864,11 @@ export function createKanban(React, glass, request, Choice) {
           'data-status': column.id,
           onDragOver: event => onColumnDragOver(event, column.id),
           onDrop: event => onDrop(event, column.id)},
-        h('header', {className: 'kanban-column-head'},
+        h('header', {className: 'kanban-column-head', title: column.hint},
           h('span', {className: 'kanban-dot ' + column.id}),
-          h('strong', null, column.label),
-          h('small', null, counts[column.id] ?? 0),
-          h('span', {className: 'kanban-column-hint'}, column.hint),
-          btn(null, () => openNew(column.id), {size: 'sm', icon: icons.plus,
+          h('span', {className: 'kanban-column-title'}, column.label),
+          h('span', {className: 'kanban-column-count'}, counts[column.id] ?? 0),
+          btn(null, () => openNew(column.id), {size: 'sm', icon: icons.plus, className: 'kanban-column-add',
             'aria-label': `在${column.label}中新建需求`, title: `在${column.label}中新建需求`})),
         h('div', {className: 'kanban-cards'},
           grouped[column.id].map(card => h(Card, {key: card.id, card,
@@ -776,11 +882,11 @@ export function createKanban(React, glass, request, Choice) {
           !grouped[column.id].length && h('p', {className: 'kanban-empty'},
             !boardRepo ? '请先在侧栏设置项目'
               : cards === null ? '正在读取当前项目需求…'
-              : query ? '没有匹配的需求' : '暂无需求，点击 + 新建'))))),
+              : query || priorityFilter ? '没有匹配的需求' : '暂无需求，点击 + 新建'))))),
       h(Modal, {className: 'fp-dialog kanban-dialog', open: !!prDetails, title: prDetails?.heading,
         closeButton: true,
         onOpenChange: open => { if (!open) setPrDetails(null) },
-        footer: btn('关闭', () => setPrDetails(null))},
+        footer: btn('关闭', () => setPrDetails(null), {size: 'md'})},
       h('div', {className: 'kanban-form'},
         h('div', {className: 'github-pr-hero-title'}, h('strong', null, prDetails?.title)),
         h('pre', {className: 'github-pr-description'}, prDetails?.body))),
@@ -788,12 +894,12 @@ export function createKanban(React, glass, request, Choice) {
         closeButton: true, dismissible: !busy,
         onOpenChange: open => { if (!open) close() },
         footer: h(React.Fragment, null,
-          editing?.id && btn('删除', () => setConfirm(editing), {className: 'kanban-danger', disabled: busy}),
-          btn('取消', close, {disabled: busy}),
-          !editing?.id && h(Button, {type: 'button', onClick: decompose, disabled: busy
+          editing?.id && btn('删除', removeEditing, {size: 'md', className: 'fp-btn-danger', disabled: busy}),
+          btn('取消', close, {size: 'md', disabled: busy}),
+          !editing?.id && h(Button, {type: 'button', size: 'md', onClick: decompose, disabled: busy
             || !editing?.title?.trim() || !selectedAgent, loading: busy && action === 'decompose'},
           'Agent 拆解到待办'),
-          h(Button, {type: 'submit', form: 'kanban-form', variant: 'filled', loading: busy,
+          h(Button, {type: 'submit', form: 'kanban-form', variant: 'filled', size: 'md', loading: busy,
             disabled: busy || !editing?.title?.trim()}, '保存'))},
       h('form', {id: 'kanban-form', className: 'kanban-form', onSubmit: save},
         h('label', null, '标题',
@@ -850,9 +956,9 @@ export function createKanban(React, glass, request, Choice) {
         error && h('p', {className: 'kanban-error', role: 'alert'}, error))),
       h(Modal, {className: 'fp-dialog kanban-dialog kanban-progress-dialog', open: progressOpen,
         title: '流程进度', closeButton: true, onOpenChange: setProgressOpen,
-        footer: h(React.Fragment, null, btn('关闭', () => setProgressOpen(false)))},
+        footer: btn('关闭', () => setProgressOpen(false), {size: 'md'})},
       h('div', {className: 'kanban-form'},
-        !workflowGroups.length && h('p', {className: 'kanban-agent-note'}, '暂无拆解生成的流程任务。'),
+        !workflowGroups.length && h('div', {className: 'kanban-empty kanban-progress-empty'}, '暂无流程记录'),
         ...workflowGroups.map(group => h('section', {
           key: group.id, className: 'kanban-progress-group',
         },
@@ -869,8 +975,9 @@ export function createKanban(React, glass, request, Choice) {
         },
         footer: h(React.Fragment, null,
           btn('取消', () => { setClaiming(null); setClaimError('') },
-            {disabled: claimBusy || nameBusy}),
-          h(Button, {type: 'submit', form: 'kanban-claim-form', variant: 'filled', loading: claimBusy,
+            {size: 'md', disabled: claimBusy || nameBusy}),
+          h(Button, {type: 'submit', form: 'kanban-claim-form', variant: 'filled', size: 'md',
+            loading: claimBusy,
             disabled: claimBusy || nameBusy || !boardRepo || !claimForm.branch.trim()},
           '确认领取'))},
       h('form', {id: 'kanban-claim-form', className: 'kanban-form', onSubmit: claim},
@@ -907,46 +1014,22 @@ export function createKanban(React, glass, request, Choice) {
           '将在该目录下按分支名创建子文件夹，并按项目记住。'),
         onGit && claimError.includes('本地 main 与') && h('div', {className: 'kanban-claim-repo'},
           h('span', null, '请先核对 main 上游并同步主线。'),
-          btn('前往 Git 树', onGit, {size: 'sm'})),
+          btn('前往 Git 树', onGit, {size: 'md'})),
         claimError && h('p', {className: 'kanban-error', role: 'alert'}, claimError))),
-      h(Modal, {className: 'fp-dialog kanban-dialog', open: !!confirm,
-        title: confirm?.source === 'github' ? '将这条 GitHub 需求移入回收站？' : '将这条需求移入回收站？',
-        closeButton: true, dismissible: !busy,
-        onOpenChange: open => { if (!open) setConfirm(null) },
-        footer: h(React.Fragment, null,
-          btn('取消', () => setConfirm(null), {disabled: busy}),
-          btn('移入回收站', remove,
-            {variant: 'filled', loading: busy, className: 'kanban-danger-fill'}))},
-      h('p', null, confirm
-        ? (confirm.source === 'github'
-          ? `「${confirm.title}」将关闭 Issue ${confirm.github_number ? `#${confirm.github_number}` : ''} 并移入回收站，可随时恢复。`
-          : `「${confirm.title}」将移入回收站，可随时恢复。`)
-        : '')),
+      confirmDialog,
       h(Modal, {className: 'fp-dialog kanban-dialog kanban-trash-dialog', open: trashOpen,
         title: '需求回收站', closeButton: true,
         onOpenChange: open => {
-          if (!open && !restoreBusy && !trashClearBusy) {
-            setTrashOpen(false)
-            setTrashClearOpen(false)
-          }
+          if (!open && !restoreBusy && !trashClearBusy) setTrashOpen(false)
         },
-        footer: trashClearOpen
-          ? h(React.Fragment, null,
-            btn('取消', () => setTrashClearOpen(false), {disabled: trashClearBusy}),
-            btn('确认清空', clearTrash, {
-              variant: 'filled', loading: trashClearBusy, className: 'kanban-danger-fill',
-            }))
-          : h(React.Fragment, null,
-            btn('清空回收站', () => setTrashClearOpen(true), {
-              size: 'sm', className: 'kanban-danger',
-              disabled: trashBusy || !!restoreBusy || !trash.length,
-            }),
-            btn('关闭', () => setTrashOpen(false), {disabled: !!restoreBusy}))},
+        footer: h(React.Fragment, null,
+          btn('清空回收站', clearTrash, {
+            size: 'md', className: 'fp-btn-danger',
+            disabled: trashBusy || !!restoreBusy || trashClearBusy || !trash.length,
+          }),
+          btn('关闭', () => setTrashOpen(false), {size: 'md', disabled: !!restoreBusy}))},
       h('div', {className: 'kanban-trash-list'},
         trashError && h('p', {className: 'kanban-error', role: 'alert'}, trashError),
-        trashClearOpen && h('div', {className: 'kanban-trash-confirm', role: 'alert'},
-          h('strong', null, '确认清空当前看板的回收站？'),
-          h('p', null, '清空后无法恢复；已关闭的 GitHub Issue 不会在后续同步时重新出现在看板中。')),
         trashBusy && h('p', {className: 'kanban-agent-note'}, '正在读取回收站…'),
         !trashBusy && !trashError && !trash.length && h('p', {className: 'kanban-agent-note'}, '回收站是空的。'),
         ...trash.map(item => h('article', {key: item.id, className: 'kanban-trash-item'},
@@ -960,8 +1043,8 @@ export function createKanban(React, glass, request, Choice) {
                 ? new Date(item.deleted_at).toLocaleString('zh-CN', {month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit'})
                 : '')),
           btn(restoreBusy === item.id ? '恢复中…' : '恢复', () => restore(item), {
-            size: 'sm', variant: 'filled',
-            disabled: !!restoreBusy || trashClearBusy || trashClearOpen,
+            size: 'md', className: 'kanban-secondary-btn',
+            disabled: !!restoreBusy || trashClearBusy,
           }))))))
   }
 }

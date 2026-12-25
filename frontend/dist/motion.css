@@ -25,11 +25,10 @@
 
 /* The stage stays fixed. Only its contents spring in. */
 .fp-home,.is-desk .fp-work,.app .agent-board,.app .canvas{animation:fp-fade 180ms var(--settle)}
-.fp-home :is(h1,.fp-prompt,.fp-examples,.fp-heading,.fp-search){
+.fp-home :is(h1,.fp-prompt,.fp-heading){
   animation:fp-enter var(--travel) var(--spring) backwards
 }
 .fp-home .fp-prompt{animation-delay:35ms}
-.fp-home .fp-examples{animation-delay:70ms}
 .fp-home:has(.fp-prompt) .fp-heading{animation-delay:100ms}
 .fp-home .fp-row,.is-desk .agent-card{
   animation:fp-row-in var(--panel) var(--spring) backwards;
@@ -65,7 +64,7 @@
   transition:translate var(--panel) var(--spring),background-color 170ms,color 170ms,border-color 170ms,box-shadow 200ms,opacity 170ms
 }
 /* The prompt's rounded surface owns the text field's focus indicator. */
-.fp-shell :focus-visible:not([class*="lg-"],.lg-input input,.fp-prompt textarea){outline:2px solid #567bbd;outline-offset:2px}
+.fp-shell :focus-visible:not([class*="lg-"],.lg-input input,.fp-prompt textarea,.ma-composer textarea,.ma-side-chat textarea,.kanban-textarea,.pna-compose textarea){outline:2px solid rgba(65,118,230,.45);outline-offset:2px}
 @media(hover:hover) and (prefers-reduced-motion:no-preference){
  .fp-shell :is(.file-action,.report-link):not(:disabled):hover:not(:active){translate:0 -3px}
 }

@@ -70,9 +70,12 @@ export function createUsageGuide(React, glass) {
       const root = pageRef.current
       const target = root?.querySelector('#' + id)
       if (!root || !target) return
-      const top = root.scrollTop + target.getBoundingClientRect().top - root.getBoundingClientRect().top - 22
+      const toc = root.querySelector('.fp-guide-toc-dock') || root.querySelector('.fp-guide-toc')
+      const stickyTop = toc ? (parseFloat(getComputedStyle(toc).top) || 0) : 0
+      const offset = stickyTop + (toc?.getBoundingClientRect().height || 48) + 16
+      const top = root.scrollTop + target.getBoundingClientRect().top - root.getBoundingClientRect().top - offset
       setActive(id)
-      root.scrollTo({ top, behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' })
+      root.scrollTo({ top: Math.max(0, top), behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' })
     }
 
     const prepare = h('section', { id: 'usage-prepare', className: 'fp-guide-section' },
@@ -172,14 +175,12 @@ export function createUsageGuide(React, glass) {
 
     const hero = h('header', { className: 'fp-guide-hero' },
       h('div', { className: 'fp-guide-hero-copy' },
-        h('span', { className: 'fp-guide-eyebrow' }, 'FLOWPILOT 使用指南'),
         h('h1', { id: 'usage-guide-title' }, '把一条需求，稳妥地送到可审查的交付'),
         h('p', { className: 'fp-guide-lead' },
-          'FlowPilot 把对话、需求、Agent、Git 分支与工作树放在同一条工作流里。按下面的四个阶段操作，你可以在不干扰原仓库的前提下完成分析、修改和验收。'),
+          '对话、需求、Agent、Git 分支与工作树在同一条工作流里；默认只读、写操作先确认，修改进入独立工作树。'),
         h('div', { className: 'fp-guide-hero-actions' },
           h(Button, { variant: 'filled', onClick: () => onNavigate?.(8) }, '打开 Git 树'),
-          h(Button, { onClick: () => jump('usage-prepare') }, '先完成准备')),
-        h('p', { className: 'fp-guide-principle' }, '默认只读 · 写操作先确认 · 修改进入独立工作树 · 提交与 PR 由你决定')),
+          h(Button, { onClick: () => jump('usage-prepare') }, '先完成准备'))),
       h('div', { className: 'fp-guide-route', 'aria-label': '使用流程' }, route.map(([number, title, description]) =>
         h('div', { key: number, className: 'fp-guide-route-step' },
           h('strong', null, number),
@@ -193,14 +194,13 @@ export function createUsageGuide(React, glass) {
           key: section.id,
           'aria-current': active === section.id ? 'location' : undefined,
           onClick: () => jump(section.id)
-        }, h('span', null, section.number), section.label)),
-      h('button', { type: 'button', className: 'fp-guide-back-top', onClick: () => jump('usage-guide-title') }, '回到顶部 ↑'))
+        }, h('span', null, section.number), section.label)))
 
     return h('section', { className: 'fp-guide-page', ref: pageRef, 'aria-labelledby': 'usage-guide-title' },
       h('div', { className: 'fp-guide-shell' },
         hero,
         h('div', { className: 'fp-guide-layout' },
-          nav,
+          h('div', { className: 'fp-guide-toc-dock' }, nav),
           h('div', { className: 'fp-guide-content' }, prepare, start, collaborate, deliver, faq))))
   }
 }

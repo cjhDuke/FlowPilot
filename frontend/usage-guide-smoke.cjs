@@ -47,13 +47,17 @@ async function run() {
     await page.waitForSelector('.main-nav [data-lg-sidebar-row]')
 
     const guideName = '使用指南'
-    const labels = await page.locator('.main-nav [data-lg-sidebar-row]').allInnerTexts()
-    assert.ok(labels.some(text => text.trim() === guideName), '主导航应包含使用指南')
-    assert.equal(labels.findIndex(text => text.trim() === guideName), labels.length - 1, '使用指南应位于主导航最下方')
-    const footerLabels = await page.locator('.main-nav .fp-key').allInnerTexts()
-    assert.ok(!footerLabels.some(text => text.trim() === guideName), '旧的侧栏底部使用指南入口应移除')
+    const navLabels = (await page.locator('.main-nav [data-lg-sidebar-row]').allInnerTexts()).map(text => text.trim())
+    assert.deepEqual(navLabels, ['Git 树', '需求看板', 'Agent 规则', '主 Agent', '需求分析'], '桌面主导航应为 5 项')
+    assert.ok(!navLabels.includes(guideName), '使用指南不应再作为主导航项')
+    const guideKey = page.locator('.main-nav .fp-guide-key')
+    assert.equal(await guideKey.count(), 1, '桌面侧栏底部应有使用指南按钮')
+    assert.equal((await guideKey.innerText()).trim(), guideName)
+    assert.ok(await guideKey.evaluate(element => element.classList.contains('fp-key')), '使用指南应复用侧栏底部 .fp-key 样式')
+    const footerLabels = (await page.locator('.main-nav .fp-key').allInnerTexts()).map(text => text.trim())
+    assert.ok(footerLabels.includes(guideName), '使用指南应位于侧栏底部 .fp-key 入口')
 
-    await page.locator('.main-nav').getByText(guideName, { exact: true }).click()
+    await guideKey.click()
     await page.waitForSelector('.fp-guide-page')
     assert.equal(await page.locator('.fp-shell').getAttribute('data-page'), '10')
     assert.equal(await page.locator('.fp-guide-section').count(), 5)
@@ -61,6 +65,7 @@ async function run() {
     assert.equal(await page.locator('.fp-guide-faq-list details').count(), 5)
     assert.match(await page.locator('#usage-guide-title').innerText(), /需求|交付|一条|稳妥/)
     assert.equal(await page.locator('#usage-guide-title').evaluate(element => getComputedStyle(element).whiteSpace), 'normal')
+    assert.equal(await page.locator('.fp-guide-back-top').count(), 0, '不应保留已失效的回到顶部按钮')
     const heroOverflow = await page.locator('.fp-guide-hero').evaluate(element => {
       const bounds = element.getBoundingClientRect()
       return [...element.children].map(child => {
@@ -70,6 +75,27 @@ async function run() {
     })
     assert.ok(heroOverflow.every(box => box.left <= 1 && box.right <= 1),
       '指南首屏内容不应超出容器: ' + JSON.stringify(heroOverflow))
+
+    async function assertTocLayout(label) {
+      const toc = await page.locator('.fp-guide-toc').evaluate(element => {
+        const rect = element.getBoundingClientRect()
+        const host = element.closest('.fp-guide-page').getBoundingClientRect()
+        return {
+          left: rect.left,
+          right: rect.right,
+          hostLeft: host.left,
+          hostRight: host.right,
+          viewport: window.innerWidth,
+          overflowX: getComputedStyle(element).overflowX
+        }
+      })
+      assert.ok(toc.left >= toc.hostLeft - 1 && toc.right <= toc.hostRight + 1 && toc.right <= toc.viewport + 1,
+        `${label}目录不应横向溢出: ` + JSON.stringify(toc))
+      assert.ok(['auto', 'scroll'].includes(toc.overflowX), `${label}目录应支持内部横向滚动: ` + toc.overflowX)
+      return toc
+    }
+
+    await assertTocLayout('桌面')
     if (process.env.FLOWPILOT_GUIDE_SHOTS) {
       fs.mkdirSync(process.env.FLOWPILOT_GUIDE_SHOTS, { recursive: true })
       await page.waitForTimeout(250)
@@ -77,32 +103,73 @@ async function run() {
     }
 
     const before = await page.locator('.fp-guide-page').evaluate(element => element.scrollTop)
-    await page.locator('.fp-guide-toc').getByRole('button', { name: /04/ }).click()
-    await page.waitForTimeout(450)
+    await page.evaluate(() => { delete window.__guideScrollStable })
+    await page.locator('.fp-guide-toc').getByRole('button', { name: /验证交付/ }).click()
+    await page.waitForFunction(() => {
+      const root = document.querySelector('.fp-guide-page')
+      if (!root || root.scrollTop <= 0) return false
+      const current = root.scrollTop
+      const stable = window.__guideScrollStable === current
+      window.__guideScrollStable = current
+      return stable
+    }, null, { timeout: 4000 })
     assert.ok(await page.locator('.fp-guide-page').evaluate(element => element.scrollTop) > before)
+    const jumpLayout = await page.evaluate(() => {
+      const root = document.querySelector('.fp-guide-page')
+      const target = document.querySelector('#usage-deliver')
+      const toc = document.querySelector('.fp-guide-toc')
+      return {
+        targetTop: target.getBoundingClientRect().top,
+        tocBottom: toc.getBoundingClientRect().bottom,
+        rootTop: root.getBoundingClientRect().top
+      }
+    })
+    assert.ok(jumpLayout.targetTop >= jumpLayout.tocBottom - 1,
+      '目录跳转后章节标题不应被吸顶目录遮挡: ' + JSON.stringify(jumpLayout))
 
     await page.locator('.fp-guide-shortcuts-end').getByRole('button', { name: /Git/ }).click()
     await page.waitForSelector('.collab-page')
     assert.equal(await page.locator('.fp-shell').getAttribute('data-page'), '8')
-    await page.locator('.main-nav').getByText(guideName, { exact: true }).click()
+    await page.locator('.main-nav .fp-guide-key').click()
+    await page.waitForSelector('.fp-guide-page')
     await page.locator('.fp-guide-hero-actions').getByRole('button', { name: '打开 Git 树' }).click()
     await page.waitForSelector('.collab-page')
     assert.equal(await page.locator('.fp-shell').getAttribute('data-page'), '8')
 
-    await page.locator('.main-nav').getByText(guideName, { exact: true }).click()
-    await page.setViewportSize({ width: 390, height: 844 })
-    await page.waitForTimeout(250)
-    await page.locator('.mobile-pages').getByRole('tab', { name: guideName, exact: true }).click()
+    await page.locator('.main-nav .fp-guide-key').click()
     await page.waitForSelector('.fp-guide-page')
-    const overflow = await page.locator('.fp-guide-page').evaluate(element => ({
-      scrollWidth: element.scrollWidth,
-      clientWidth: element.clientWidth
-    }))
-    assert.ok(overflow.scrollWidth <= overflow.clientWidth + 1, '移动端指南页不应横向溢出: ' + JSON.stringify(overflow))
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.waitForSelector('.mobile-pages [role=tab]')
+    await page.waitForTimeout(250)
+    const mobileTabs = (await page.locator('.mobile-pages [role=tab]').allInnerTexts()).map(text => text.trim())
+    assert.equal(mobileTabs.at(-1), guideName, '移动端 TabBar 最后一项应为使用指南')
+    assert.equal(mobileTabs.filter(text => text === guideName).length, 1, '移动端 TabBar 只应有一个使用指南标签')
+
+    await page.locator('.mobile-pages [role=tab]').first().click()
+    await page.waitForSelector('.collab-page')
+    assert.equal(await page.locator('.fp-shell').getAttribute('data-page'), '8')
+    await page.locator('.mobile-pages [role=tab]').last().click()
+    await page.waitForSelector('.fp-guide-page')
+    assert.equal(await page.locator('.fp-shell').getAttribute('data-page'), '10')
+
+    async function assertMobileLayout(width) {
+      const overflow = await page.locator('.fp-guide-page').evaluate(element => ({
+        scrollWidth: element.scrollWidth,
+        clientWidth: element.clientWidth
+      }))
+      assert.ok(overflow.scrollWidth <= overflow.clientWidth + 1,
+        `${width}px 移动端指南页不应横向溢出: ` + JSON.stringify(overflow))
+      await assertTocLayout(`${width}px 移动端`)
+    }
+
+    await assertMobileLayout(390)
     if (process.env.FLOWPILOT_GUIDE_SHOTS) {
       await page.waitForTimeout(250)
       await page.screenshot({ path: path.join(process.env.FLOWPILOT_GUIDE_SHOTS, 'usage-guide-mobile.png') })
     }
+    await page.setViewportSize({ width: 360, height: 800 })
+    await page.waitForTimeout(250)
+    await assertMobileLayout(360)
     assert.deepEqual(errors, [])
     console.log('PASS: 使用指南独立页面、导航入口、快捷跳转与移动端布局')
   } finally {

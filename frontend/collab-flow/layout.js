@@ -127,9 +127,10 @@ export function buildOverviewGraph(mainAgents = [], conflicts = [], options = {}
 
   const cardWidth = 304;
   const cardHeight = 164;
-  const gapX = 110;
-  const gapY = 92;
-  const cols = Math.min(3, Math.max(1, list.length));
+  const gapX = options.gapX ?? 110;
+  const gapY = options.gapY ?? 92;
+  const maxCols = Math.max(1, options.columns ?? 3);
+  const cols = Math.min(maxCols, Math.max(1, list.length));
 
   const nodes = list.map((agent, index) => {
     const col = index % cols;
@@ -267,8 +268,9 @@ function computeTaskTopologyLayers(tasks) {
 /**
  * Builds focused flow graph for a single main agent and its downstream sub-agents & conflict sessions.
  * Uses smooth bezier curves ('default') and generous topological spacing.
+ * Supports optional compact options (e.g. single-column mobile layout) without changing defaults.
  */
-export function buildFocusedFlowGraph(mainAgent, relatedConflicts = []) {
+export function buildFocusedFlowGraph(mainAgent, relatedConflicts = [], options = {}) {
   if (!mainAgent) return { nodes: [], edges: [] };
 
   const nodes = [];
@@ -276,9 +278,10 @@ export function buildFocusedFlowGraph(mainAgent, relatedConflicts = []) {
 
   const mainCardW = 304;
   const subCardW = 288;
-  const subGapX = 96;
-  const layerGapY = 260;
-  const maxColsPerRow = 4;
+  const subGapX = options.gapX ?? 96;
+  const layerGapY = options.layerGapY ?? 260;
+  const maxColsPerRow = Math.max(1, options.maxColsPerRow ?? 4);
+  const conflictColumns = Math.max(1, options.conflictColumns ?? relatedConflicts.length);
 
   const mainState = normalizeMainState(mainAgent);
   const tasks = mainAgent.context_packet?.tasks || mainAgent.tasks || [];
@@ -318,7 +321,7 @@ export function buildFocusedFlowGraph(mainAgent, relatedConflicts = []) {
       target: 'empty:' + mainAgent.id,
       type: 'default',
       animated: false,
-      style: { stroke: '#94a3b8', strokeWidth: 1.8 }
+      style: { stroke: '#7b8aa3', strokeWidth: 1.8 }
     });
   } else {
     const { layers, validParents } = computeTaskTopologyLayers(tasks);
@@ -349,7 +352,7 @@ export function buildFocusedFlowGraph(mainAgent, relatedConflicts = []) {
           const isFailed = subState.tone === 'failed';
           const isDone = subState.tone === 'done';
           const edgeStyle = {
-            stroke: isFailed ? '#ef4444' : (isRunning ? '#3b82f6' : (isDone ? '#10b981' : '#94a3b8')),
+            stroke: isFailed ? '#c4453d' : (isRunning ? '#4176e6' : (isDone ? '#1f7a5c' : '#7b8aa3')),
             strokeWidth: isRunning ? 2.4 : 1.8
           };
 
@@ -385,14 +388,18 @@ export function buildFocusedFlowGraph(mainAgent, relatedConflicts = []) {
     if (relatedConflicts.length > 0) {
       const confCardW = 300;
       const confGapX = 96;
-      const confRowWidth = relatedConflicts.length * confCardW + (relatedConflicts.length - 1) * confGapX;
+      const confCols = Math.min(conflictColumns, relatedConflicts.length);
       const leafTasks = tasks.length > 0
         ? tasks.map((t, idx) => String(t?.id || `task-${idx}`)).filter(id => !hasOutgoing.has(id))
         : [];
 
       relatedConflicts.forEach((conf, idx) => {
-        const x = -confRowWidth / 2 + idx * (confCardW + confGapX);
-        const y = currentY;
+        const confRow = Math.floor(idx / confCols);
+        const confCol = idx % confCols;
+        const itemsInRow = Math.min(confCols, relatedConflicts.length - confRow * confCols);
+        const confRowWidth = itemsInRow * confCardW + (itemsInRow - 1) * confGapX;
+        const x = -confRowWidth / 2 + confCol * (confCardW + confGapX);
+        const y = currentY + confRow * layerGapY;
         const confState = normalizeConflictState(conf);
         const confId = conf.id || `conf-${idx}`;
 
@@ -407,7 +414,7 @@ export function buildFocusedFlowGraph(mainAgent, relatedConflicts = []) {
         });
 
         const edgeStyle = {
-          stroke: confState.tone === 'merged' ? '#10b981' : (confState.tone === 'running' ? '#3b82f6' : '#f59e0b'),
+          stroke: confState.tone === 'merged' ? '#1f7a5c' : (confState.tone === 'running' ? '#4176e6' : '#9a6a12'),
           strokeWidth: 2
         };
 

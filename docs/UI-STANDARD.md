@@ -8,7 +8,7 @@
 
 [任务首页](preview/s0/home-wide.png)和[任务详情](preview/s0/detail-wide.png)由 `frontend/workbench/app.jsx` 维护。独立页面只创建一个 React 渲染根和一个 Glisse 实例，直接加载原有 sky.js、press.js、motion.css、Glisse 和 Inter。页面之间共用天空画布。
 
-左侧导航直接提供 **Git 树**、**需求看板**、**Agent 规则**与**主 Agent**，其中 Git 树和需求看板各自独立成页，不再共用页内切换。Git 树用 `SegmentedControl` 在“开发拓扑 / 提交历史”之间切换。保持天空背景、胶囊切换、浅玻璃面板与白底阅读区，不新增第二套视觉语言。信息架构、文案、PR/CI反馈及异步保护严格遵循团队标准。
+左侧导航直接提供 **Git 树**、**需求看板**、**Agent 规则**、**主 Agent** 与 **需求分析**五项，其中 Git 树和需求看板各自独立成页，不再共用页内切换；桌面版「使用指南」常驻侧栏底部，移动顶栏提供六个页签并支持横向滚动。Git 树用 `SegmentedControl` 在“开发拓扑 / 提交历史”之间切换。保持天空背景、胶囊切换、浅玻璃面板与白底阅读区，不新增第二套视觉语言。信息架构、文案、PR/CI反馈及异步保护严格遵循团队标准。
 
 ## 操作顺序
 
@@ -17,7 +17,7 @@
 
 - [对话历史](preview/guided/history.png)与工作台共用主导航。点击首问可继续对话，关联项目另设打开按钮。输入框下方不常驻重复说明。
 - [新建任务](preview/guided/home.png)默认进入对话，可以直接提问或添加文件。“需求评审”和“原文转报告”可离线使用。画布从“编辑工作流”或“高级编辑”进入。
-- **协作开发**的需求看板固定四列，列头显示色点、数量与简短说明；卡片展示优先级、标题、说明、标签、负责人和左右移动按钮。拖动只改变列与顺序，不改标题或说明。Git 树顶部保留仓库名、HEAD、上游领先/落后、未提交文件与 worktree 数量；路径框允许打开任意本地仓库或链接 worktree，最近路径、集成分支和关注集合按仓库保存在浏览器本机。开发拓扑按真实父子关系从左到右绘制，主线与开发分支分色。工作树标在检出的提交上。顶栏只保留一个“视图设置”入口，不再并列“显示设置”“关注分支”“全部提交”三套控件；浮层内按“关注分支 / 提交范围 / 拓扑精简”三段组织：关注分支提供“单人开发 / 远端协作 / 全部分支”胶囊预设、本地/远端逐项复选和默认集合动态刷新，关注项始终优先保留，远端标签随关注项展示；提交范围在关注分支的祖先集合内选择“全部提交 / 仅未合并”；拓扑精简提供“隐藏未关注的已合并侧枝”和“折叠连续历史提交”，只影响显示，偏好保存在浏览器本机，“全部分支”模式下保留全部历史侧枝并禁用侧枝精简，“仅未合并”范围已移除已合并侧枝。浮层固定在顶栏入口下方并按视口约束，支持 Esc/点击外部关闭和“恢复默认”，不再与右下角设置面板重叠。同一提交上的多个引用聚合成一个 `main · origin/main · +N` 标签。右下角“分支与工作树”面板可定位分支和共同祖先，并在分支卡片上执行 Merge、Rebase、删除、Checkout、Push、Cherry-pick 和 Revert；提交详情提供“从此提交新建分支”。worktree 面板支持切换、同步、锁定、解锁和删除。冲突面板沿用玻璃弹窗，以 Agent 辅助为主操作区：模型选择直接复用“模型与密钥”，一次按钮完成分析、修改、校验、暂存和继续 Git 操作，展示真实执行阶段、修改摘要与测试状态，不展示内部 JSON；手动三方对比默认折叠，展开后按共同祖先、当前 HEAD 版本、待应用的原始提交和当前工作区四栏展示，文件级采用 HEAD/原始提交、标记解决与继续、中止放在同一弹窗，跳过收进“更多操作”。操作记录与批量操作使用同一套白底列表、绿色成功、暖色失败/阻塞的状态色，不引入新的视觉体系。提交历史左列是提交图与引用标签，右列固定显示提交详情、文件统计和 diff；窄屏改为上下排列。所有写操作必须经过确认弹窗或明确按钮。
+- **协作开发**的需求看板固定四列，列头显示色点、数量与简短说明；卡片展示优先级、标题、说明、标签、负责人和左右移动按钮。拖动只改变列与顺序，不改标题或说明。Git 树顶部保留仓库名、HEAD、上游领先/落后、未提交文件与 worktree 数量；路径框允许打开任意本地仓库或链接 worktree，最近路径、集成分支和关注集合按仓库保存在浏览器本机。开发拓扑按真实父子关系从左到右绘制，主线与开发分支分色。工作树标在检出的提交上。顶栏只保留一个“视图设置”入口，不再并列“显示设置”“关注分支”“全部提交”三套控件；浮层内按“关注分支 / 提交范围 / 拓扑精简”三段组织：关注分支提供“单人开发 / 远端协作 / 全部分支”胶囊预设、本地/远端逐项复选和默认集合动态刷新，关注项始终优先保留，远端标签随关注项展示；提交范围在关注分支的祖先集合内选择“全部提交 / 仅未合并”；拓扑精简提供“隐藏未关注的已合并侧枝”和“折叠连续历史提交”，只影响显示，偏好保存在浏览器本机，“全部分支”模式下保留全部历史侧枝并禁用侧枝精简，“仅未合并”范围已移除已合并侧枝。浮层固定在顶栏入口下方并按视口约束，支持 Esc/点击外部关闭和“恢复默认”，不再与右下角设置面板重叠。同一提交上的多个引用聚合成一个 `main · origin/main · +N` 标签。右下角“分支与工作树”面板可定位分支和共同祖先，并在分支卡片上执行 Merge、Rebase、删除、Checkout、Push、Cherry-pick 和 Revert；提交详情提供“从此提交新建分支”。worktree 面板支持切换、同步、锁定、解锁和删除。冲突面板沿用玻璃弹窗，以 Agent 辅助为主操作区：模型选择直接复用“模型与密钥”，一次按钮完成分析、修改、校验、暂存和继续 Git 操作，展示真实执行阶段、修改摘要与测试状态，不展示内部 JSON；手动三方对比默认折叠，展开后按共同祖先、当前 HEAD 版本、待应用的原始提交和当前工作区四栏展示，文件级采用 HEAD/原始提交、标记解决与继续、中止放在同一弹窗，跳过收进“更多操作”。操作记录与批量操作使用同一套浅玻璃列表、绿色成功、暖色失败/阻塞的状态色，不引入新的视觉体系。提交历史左列是提交图与引用标签，右列固定显示提交详情、文件统计和 diff；窄屏改为上下排列。所有写操作必须经过确认弹窗或明确按钮。
 - [连续对话](preview/guided/chat.png)和[窄屏布局](preview/guided/chat-phone.png)在同一页显示问答。回复按实际到达的增量显示，上滚阅读时暂停跟随。澄清、失败说明和[文件计划](preview/guided/chat-plan.png)都在消息内呈现，用户确认后才执行。
 - [模型设置](preview/guided/provider.png)提供供应商预设和[自定义接口](preview/guided/provider-custom.png)。获取模型和测试连接分别由用户触发，后者提示可能产生费用。执行计划外发正文前展示模型、服务地址和内容范围。更改基础地址或协议会清空密钥和模型。已保存密钥仅显示占位提示，可替换或清除。
 - [预览计划](preview/guided/guide-confirm.png)可以返回修改，执行成功后自动展示[报告及下载](preview/guided/guide-results.png)。没有报告时默认显示步骤日志。首页切换项目时提示处理未保存的画布改动。
@@ -41,7 +41,7 @@
 | 节点、工具、协作、队列、日志 | [paper.css](../frontend/dist/paper.css) 中的 `.flow-node`、`.agent-card`、`.inspector`、`.log-panel` |
 | 切换、按压、展开、减少动态效果 | [motion.css](../frontend/dist/motion.css) 的变量和关键帧，原生按钮按压见 [press.js](../frontend/dist/press.js) |
 
-原工作台样式由 shell.css 引入并放在低优先级的 workbench 层。外壳样式依次加载 shell、motion、paper、rail、controls、collaboration，Glisse 自动注入自己的样式。[toolbar.js](../frontend/dist/toolbar.js) 管理三视图、详情和更多操作。[sky.js](../frontend/dist/sky.js) 在外壳首次挂载时绘制一张固定天空，视图切换时复用。旧的 studio.css 不参与当前加载。新增页面使用 `fp-` 前缀，工作台样式限定在 `.app` 内，协作页样式限定在 `.collab-page`、`.kanban-*` 和 `.git-*`。新增动效集中放在 motion.css。避免向所有按钮或输入框无条件写入颜色。
+原工作台样式由 shell.css 引入并放在低优先级的 workbench 层。外壳样式依次加载 shell、usage-guide、panorama、motion、paper、rail、controls、collaboration、collab-flow、main-agents、main-agent-side-chat、conflict-chat、main-agent-rules，最后加载全局统一层 `unify.css`；Glisse 自动注入自己的样式。[toolbar.js](../frontend/dist/toolbar.js) 管理三视图、详情和更多操作。[sky.js](../frontend/dist/sky.js) 在外壳首次挂载时绘制一张固定天空，视图切换时复用。旧的 studio.css 不参与当前加载。新增页面使用 `fp-` 前缀，工作台样式限定在 `.app` 内，协作页样式限定在 `.collab-page`、`.kanban-*` 和 `.git-*`。新增动效集中放在 motion.css。`unify.css` 在第三轮统一提供玻璃材质兜底（按钮、输入、弹窗等），但仍不覆盖协作、主 Agent、规则或需求分析页各自的布局宽度与内边距；页面可通过 `--ui-btn-*` 和 `--ui-glass-*` 变量调节材质，不要用扁平纯色覆盖。
 
 当前运行包只有已编译的桌面 React 入口。在其挂载处通过 `createShell(React, Workspace, samples, request, upload, glass)` 接入外壳。更新运行包时需同时迁移以下接点。
 
@@ -64,7 +64,7 @@
 | 画布与输入 | 节点和团队列表各自用一层 `Glass`。保留 React Flow 的拖拽、连线和定位。多行任务输入保留原生 textarea，用同级 `.prompt-surface` 做背景 |
 | 内容区 | 报告、长日志、表格和参数使用高对比度浅底。列表内部不逐项包玻璃，避免折射影响连续阅读 |
 
-`sky.js` 在固定的同源 `canvas[data-glisse-backdrop]` 上一次绘制云、曲面和网格，供镜片采样。切换工作台时复用同一块画布。避免重复滤镜、用 overflow 裁掉镜片边缘或给已有玻璃的控件再加 Glass。通过组件的 size、tint、variant 和 `--lg-*` 变量调节。圆角交给玻璃本身。移动导航将浅色放在 `--lg-tab-well`，保持 `--lg-tab-selection` 透明，以免覆盖选中文字。
+`sky.js` 在固定的同源 `canvas[data-glisse-backdrop]` 上一次绘制云、曲面和网格，供镜片采样。切换工作台时复用同一块画布。避免重复滤镜、用 overflow 裁掉镜片边缘或给已有玻璃的控件再加 Glass。通过组件的 size、tint、variant 和 `--lg-*` 变量调节。圆角交给玻璃本身。移动导航保留玻璃轨道与白色玻璃选中滑块（`--lg-tab-selection` 为半透明白，选中文字由 `--lg-tab-selected` #2453b8 呈现）；不要隐藏 `.lg-tab-bar-glass` 或 `.lg-tab-lens`，也不要隐藏 `.lg-drawn`。
 
 例如在已有外壳中增加可拖动的子视图时，共享父级状态即可。
 
@@ -92,20 +92,56 @@ h(glass.SegmentedControl, {
 - [工具栏展开状态](preview/glisse/controls/rail-selection.png) 由当前窗口的 Shell 持有。切换项目或示例、添加节点时保留展开状态与滚动位置，用户点「工具」手动收起。结果页和专注模式暂时隐藏工具栏，返回编辑时恢复之前的状态。新窗口默认收起。
 - 工作流节点 ID 只用于状态关联、接口与导出。连线使用节点名，仅重名时加序号。卡片只保留名称、状态和有区分意义的参数。耗时放在队列与日志，重复的本地模式、工具说明、示例标记和成功提示不常驻。
 - 文件名、当前项目、异常、只读限制、外部调用和费用确认必须保留。不要对所有 small、code 或用户文件正文做批量隐藏。
-- 主导航文字 15px，品牌 16px，图标与名称单行排列。工具栏分组标题 14px。导航固定名称不截断，超长的用户项目名和文件名可省略并提供完整标题。
+- 主导航文字 14px，品牌 16px，图标与名称单行排列。工具栏分组标题 14px。移动页签标签不小于 11px，不截断。导航固定名称不截断，超长的用户项目名和文件名可省略并提供完整标题。
 
 ## 视觉与布局
 
 | 元素 | 实现 |
 | --- | --- |
-| 底色 | --paper #f9f8f8，天空参考 #becfea，64px 细网格。天空画布按 1440 × 900 设计，节点采用浅玻璃，报告白底，分隔线 --line #e0e7f080 |
+| 底色 | --paper #f9f8f8，天空参考 #becfea，64px 细网格。天空画布按 1440 × 900 设计，节点与面板使用浅玻璃，报告阅读区保持高对比浅底，分隔线 --line #e0e7f080 |
 | 动作与文字 | --action #17181c 用于主要操作，--send #4176e6 用于发送、品牌和选中提示，--navy #152443 用于标题，--muted #546177 用于次要内容。运行状态需配文字或图标 |
-| 导航 | 桌面侧栏宽 148px，五项导航单行排列；1000px 及以下收窄到 140px。740px 及以下切到 76px 顶栏，导航组水平居中，五项标签收窄到 `clamp(42px,12.2vw,62px)` |
+| 导航 | 桌面侧栏宽 148px，五项主导航单行排列，底部为账号、使用指南与设置三个文字按钮；1000px 及以下收窄到 140px。740px 及以下切到 76px 顶栏：六个页签（含使用指南）横向滚动不重叠，标签 `clamp(56px,17vw,80px)` 且字号不小于 11px、不截断；选中态为浅蓝玻璃（`rgba(232,240,253,.65)` + 白色高光内缘）+ 深蓝字 #2453b8；355px 及以下隐藏品牌图标 |
 | 工作区 | 宽屏两侧等宽，视图居中。930px 及以下切换器独占第二行，500px 及以下工具和详情收为图标。详情宽 288px，工具栏宽 224px，默认均收起。885px 及以下详情移至画布下方 |
 | 排版 | 标题优先 Montserrat，正文优先 DM Sans，缺失时回退到随包 Inter 和系统中文字体。新建标题 27–50px、字重 400，项目标题 17px，操作与正文 13–15px，辅助内容 11–12px |
-| 间距与圆角 | 间距优先 4、8、12、16、24、32px。主要按钮与视图切换使用胶囊形，节点 18px、协作列表 24px、任务框 30px 圆角。列表项用细线分隔 |
+| 间距与圆角 | 间距优先 4、8、12、16、24、32px。主要按钮与视图切换使用胶囊形，表单与列表项 8–12px、节点 18px、协作列表 24px、任务框 30px 圆角。列表项用细线分隔 |
 
 视图单选组用 aria-checked，侧栏用 aria-current，窄屏标签用 aria-selected。保留键盘焦点提示、Esc 关闭以及按钮禁用反馈。结果和流程共享项目状态，切换时不要重新挂载整个工作台。
+
+## 第二轮统一设计约定（第三轮已恢复液态玻璃）
+
+> 第三轮（见下节）已取代本轮的纯白表面、扁平按钮与 `backdrop-filter:none` 规则；本节的字体、字重、圆角层级、间距、文案、交互与测试选择器约定继续有效。
+
+第二轮以 DeepSeek 式克制界面为目标：减少玻璃叠玻璃、彩色渐变和重阴影，统一页头、面板、按钮、表单与弹窗层级，同时保留既有功能、接口、文案、测试选择器与 aria 属性。全局兜底集中在 `frontend/dist/unify.css`，在 `index.html` 中最后加载（位于 `main-agent-rules.css` 之后），只写低特异性规则，不覆盖 `.collab-page`、`.mar-page`、`.ma-page`、`.pna`、`.fp-guide-page` 等页面自身布局。
+
+- **页头**：每页只保留一个清晰标题，`h1` 使用 Montserrat 400、28px、行高 1.2（移动 24px），可配 13–14px 副标题；右侧最多一个黑色主按钮、一个次级按钮和图标/更多按钮，不再并列一排等权胶囊，不重复品牌、入口、装饰标签或常驻说明。
+- **表面令牌**：在 `.fp-shell` 上定义 `--ui-surface: rgba(255,255,255,.88)`、`--ui-border: rgba(23,24,28,.08)`、`--ui-shadow: 0 8px 24px rgba(21,36,67,.06)`、`--ui-radius: 18px`、`--ui-radius-sm: 12px`、`--ui-ink: #1e232c`、`--ui-muted: #546177`、`--ui-soft: #7b879c`、`--ui-danger: #c4453d`，并映射旧 `--line`、`--muted` 等变量。内容面板使用 .88 白面、1px 细边、轻阴影与 18px 圆角；内部卡片和输入框 12px；按钮与标签使用 9999px 胶囊；列表行以细线分隔，不给每行套白卡。
+- **颜色与层级**：墨色 #1e232c、次要 #546177、弱化 #7b879c；主按钮用黑色 `--action #17181c`；品牌蓝 #4176e6 只用于品牌、发送、选中、焦点与链接；危险色只用低饱和 #c4453d，实心红仅用于确认弹窗的危险确认按钮。禁止渐变按钮和装饰性彩色徽标，状态可用色点配文字。
+- **排版与尺寸**：标题与展示字体 Montserrat 400，正文 DM Sans；`strong/b/th` 与标题字重不超过 500，禁止 600/650/700。正文 14px/1.55，辅助 12px 且最小 11px（不出现 10px），按钮 13px/500。桌面内容内边距 24px，≤1024px 为 16px，≤740px 为 12px；面板间距 16px。按钮高 34–36px，纯图标按钮 34px 方形；390/360px 无横向溢出，操作区可换行或收起。
+- **控件与弹窗**：统一设置弹窗（`app-settings.js` + `model-settings.js`）保留 `fp-dialog model-settings unified-settings-dialog` 类，标题「模型与密钥」、一行副标题、单一滚动区域和底部粘性操作栏；表单行标签与字段对齐，模型多选列表限高 260px 内部滚动，行内操作按钮 30–32px，页脚按钮 36px。项目设置弹窗与「最近项目」菜单使用白色 18px 圆角，行高 40px，路径操作按钮 30px，Esc 只关闭菜单。确认弹窗由 `confirm-dialog.js` 统一渲染：标题 18px/500，正文 14px/1.6 且使用 `--ui-muted`，取消为次级按钮、确认为黑色主按钮，`danger` 时确认按钮为 #c4453d；保留 `fp-confirm-message`、`fp-confirm-actions`、`fp-btn-danger-fill` 与 `createConfirmDialog`/`createConfirmController` API。所有下拉继续使用 `controls.js` 的 `Choice`，弹窗内选项挂在最近 dialog，选中态浅蓝底 #e8f0fd + 深蓝字 #2453b8 + 勾选图标，列表最高 260px。
+- **焦点与滚动条**：全局 `:focus-visible` 使用 2px `rgba(65,118,230,.45)`，继续排除输入框内部 textarea 以免双框；滚动条统一 8px 细条。优先通过提升选择器特异性覆盖 Glisse 注入样式，不新增 `!important`；已确认零引用的旧首页/聊天死样式应清理。
+
+## 第三轮：恢复 Glisse 液态玻璃（覆盖第二轮纯白/扁平规则）
+
+第三轮恢复项目原本的 Glisse 液态玻璃视觉语言：页面、面板、卡片、弹窗、抽屉、菜单、侧栏、移动顶栏、Tab、分段控件、所有按钮、下拉框（Choice 与原生 select）、复选框、单选框、开关、滑块与输入框均使用半透明玻璃 + `backdrop-filter` + 高光内缘 + 柔和阴影，让天空、云层与点格透出。第二轮的纯白 `.88/.96/.98` 表面、`#f2f4f7` 扁平按钮、`background-image:none`、`backdrop-filter:none` 与隐藏 `.lg-drawn` 的规则全部废弃；保留第二轮的字体（标题 Montserrat 400、正文 DM Sans 14px/1.55、辅助 ≥11px、字重 ≤500）、圆角层级、间距、布局尺寸、功能、可访问性与测试选择器。
+
+### 全局玻璃令牌（`.fp-shell`，`frontend/dist/unify.css`）
+
+- 表面：`--ui-glass-strong: rgba(249,252,255,.72)`（侧栏、弹窗、浮层）、`--ui-glass: rgba(250,252,255,.62)`（卡片/面板）、`--ui-glass-soft: rgba(255,255,255,.44)`（轻玻璃）、`--ui-glass-input: rgba(255,255,255,.58)`（输入与 Choice）、`--ui-glass-rim/hairline/border/hover/selected` 与 `--ui-glass-selected-ink: #2453b8`。
+- 模糊与光影：`--ui-blur: blur(24px) saturate(1.6)`、`--ui-blur-sm: blur(14px) saturate(1.5)`、`--ui-blur-xs: blur(10px) saturate(1.4)`、`--ui-glass-shadow: 0 10px 30px rgba(21,36,67,.10), 0 1px 2px rgba(21,36,67,.05)`、`--ui-glass-shadow-lg: 0 24px 60px rgba(21,36,67,.18), 0 2px 6px rgba(21,36,67,.06)`、`--ui-glass-inset: inset 0 1px 0 rgba(255,255,255,.82), inset 0 0 0 .5px rgba(255,255,255,.5)`、`--ui-focus-ring: 0 0 0 3px rgba(65,118,230,.16)`。
+- Glisse 映射：`--lg-glass`、`--lg-blur`、`--lg-field-glass`、`--lg-field-shine: .8`、`--lg-rim-shine: .78`、`--lg-saturate`、`--lg-gain`、`--lg-sidebar-glass`、`--lg-selection`、`--lg-highlight`、`--lg-tab-selection: rgba(255,255,255,.72)`、`--lg-tab-selected: #2453b8`、`--lg-segment-track/thumb/lens`、`--lg-on/off/track/rail`、`--lg-destructive`、`--lg-surface`、`--lg-shadow` 等。禁止改写或删除 `--lg-rim`，不要隐藏 `.lg-drawn`，不要把 `.lg-glass` 的 `background-image` 覆盖为 `none`。
+- 页面面板块可直接复用 `.fp-glass-panel` / `.fp-glass-card` / `.fp-glass-soft` 或上述令牌，保持 `rgba` 透明度，禁止整块 `#fff` / 近白不透明底。
+
+### 按钮、弹窗与公共控件
+
+- **所有按钮**：`.fp-shell .lg-button.lg-glass`（除 `.fp-choice` 专用触发器）统一为白色半透明玻璃胶囊（`rgba(255,255,255,.56)` + 14px blur + 高光内缘 + 轻投影）；尺寸保持 34px 默认、30px 紧凑、38px 大号、图标按钮 34/30px 方形、9999px 圆角。`data-variant="filled"` 为深色玻璃（`color-mix(..., 88%, transparent)` + 顶部高光）；`.fp-btn-danger` / `.fp-btn-danger-fill` 为红色玻璃（约 `rgba(196,69,61,.86/.88)`，白字）；悬停/按压只改变透明度与高光，不回到纯色。页面需要自定义按钮底色时使用 `--ui-btn-bg` / `--ui-btn-bg-hover` / `--ui-btn-bg-active` / `--ui-btn-blur` / `--ui-btn-shadow`，不要写扁平纯色。
+- **弹窗**：`.fp-dialog .lg-modal-card.lg-dialog-card.lg-glass` 为约 `rgba(250,252,255,.74)` + `blur(28px) saturate(1.6)` + 白色高光内缘 + `0 24px 60px rgba(21,36,67,.18)`，保留 Glisse 折射边；标题栏与底栏为更轻的 `rgba(255,255,255,.32/.28)` 玻璃条并带 blur 与白色分隔内缘；关闭按钮玻璃圆形。弹窗内按钮、输入框、textarea、Choice、状态/错误提示、模型多选区域、粘性底栏、最近项目菜单与初始化确认面板全部为玻璃材质。覆盖 `collaboration.css` 中第二轮遗留的 `!important` 纯白弹窗/输入/Choice/危险按钮时，在 `unify.css` 用更高特异性并保留 `!important`，同时恢复 `background-image: var(--lg-rim, none)` 与 `.lg-drawn`、`.lg-sheet-close>.lg-drawn`。弹窗打开后自动聚焦的 `.lg-modal-body`（`tabindex=-1`）不得显示浏览器默认黑色焦点框，统一 `.lg-modal-body:focus,.lg-modal-body:focus-visible{outline:0}`。
+- **Choice 与下拉**：`controls.css` 中触发器为 38px / 12px 圆角的半透明白玻璃（`rgba(255,255,255,.58)` + 14px blur + 高光内缘），展开/聚焦为品牌蓝描边 + 3px 焦点环；`.fp-options` 浮层为 `rgba(249,252,255,.74)` + 24px blur + 高光内缘 + 18px 阴影，`16px` 内边距 6px；选项圆角 8px、14px/400，悬停白色玻璃，选中/键盘高亮为 `rgba(232,240,253,.72)` + `#2453b8` 文字 + 勾选图标（字重保持 400，不用 500）。
+- **全局原生控件**：原生 checkbox/radio 为玻璃井（半透明白 + 8px blur + 内高光），选中为品牌蓝玻璃 + 白色勾/圆点；原生 range 为玻璃轨道 + 蓝色进度 + 玻璃滑块；Glisse `.lg-checkbox/.lg-radio/.lg-switch/.lg-slider` 与页面 `role="switch"`（如 `.mar-enable i` / `.mar-module-toggle`）同样补齐玻璃轨道、填充与滑块。原生 input/textarea/select 在无其他皮肤时使用 `--ui-glass-input` 玻璃兜底。
+- **侧栏与移动导航**：`.main-nav` 面板为 `rgba(249,252,255,.72)` + 24px blur + 白色高光内缘 + 0 14px 36px 阴影；普通行悬停白色玻璃，选中行为浅蓝玻璃 `rgba(232,240,253,.65)` + 白色内缘 + 左侧 #2453b8 指示条与文字；品牌、底部 `.fp-key/.fp-project/.fp-account` 全部为玻璃胶囊。移动顶栏为 `rgba(249,252,255,.7)` + 24px blur 玻璃条；页签轨道 `.lg-tab-bar-glass` 与选中白色玻璃滑块 `.lg-tab-lens` 必须显示，选中文字 #2453b8，不再用扁平 `#e8f0fd` 药丸替代。移动端 6 个页签在 `.mobile-pages` 内横向滚动：左右 12px 内边距与 `scroll-padding-inline`、两端 16px 渐隐遮罩、`scroll-snap-type:x mandatory` 且 `.lg-tab{scroll-snap-align:center}`，页签宽度 `clamp(60px,17vw,80px)`；停止滚动时只露出相邻页签的玻璃边缘，不把标签裁成单字碎片。`.mobile-pages .lg-tab-bar` 使用 `touch-action:pan-x pan-y`，触屏横向滑动交给滚动条而不是 Glisse 镜片拖拽。
+- **点格画布**：协作工作台（`collab-flow`）画布需与需求分析（`panorama`）一致，使用具有液态玻璃效果的点格背景（浅玻璃底 + 点格 + 高光/透出天空），页面 agent 在自己的 `collab-flow.css` 中实现，不改动此处基础令牌。
+- **对齐、溢出与换行**：新增/修复玻璃样式时同时检查按钮图标与文字不溢出、按钮组基线对齐、窄屏操作区可换行或收起、标题/标签单行省略而非过度换行、相邻元素不重叠；不得改变既有 1440/390/360px 响应式断点与布局尺寸。验收用 Playwright（Edge headless）在 1440 与 390px 检查主界面、设置/项目/确认弹窗、Choice 展开、侧栏与移动导航的计算样式、截图、零 console error 与无横向溢出；并运行 `frontend/navigation-settings.test.mjs`、`project-settings.test.mjs`、`git-tree-sync.test.mjs`、`model-profiles.test.mjs` 等既有回归。
+
+
 
 ## 弹性动效
 

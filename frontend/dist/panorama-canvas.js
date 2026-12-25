@@ -4,6 +4,9 @@ const NODE_WIDTH = 224
 const NODE_HEIGHT = 104
 const NODE_GAP_X = 34
 const STAGE_GAP_Y = 176
+const STAGE_CHIP_X = 26
+const STAGE_CHIP_WIDTH = 102
+const STAGE_CHIP_PARALLEL_WIDTH = 158
 const MIN_ZOOM = 0.2
 const MAX_ZOOM = 2.4
 
@@ -124,6 +127,7 @@ function createAutoLayout(nodes) {
       y: rowIndex * STAGE_GAP_Y,
       count,
       parallel: count > 1,
+      ids: group.map(node => node.id),
     })
   })
 
@@ -500,6 +504,18 @@ export function createPanoramaCanvas(React) {
     const markerId = `pnc-arrow-${uid}`
     const markerActiveId = `pnc-arrow-active-${uid}`
     const markerChangedId = `pnc-arrow-changed-${uid}`
+    // Anchor each stage chip to the left edge of its row. Rows are centered in
+    // the stage band, so a fixed world x=26 leaves the chip stranded far left of
+    // the nodes and clipped by the initial viewport fit on sparse canvases.
+    const stageRows = useMemo(() => layout.rows.map(row => {
+      let rowLeft = Infinity
+      for (const id of row.ids) {
+        const node = positionedMap.get(id)
+        if (node) rowLeft = Math.min(rowLeft, node.x)
+      }
+      const chipX = Number.isFinite(rowLeft) ? Math.max(STAGE_CHIP_X, rowLeft) : STAGE_CHIP_X
+      return { ...row, chipX }
+    }), [layout.rows, positionedMap])
     const stageWidth = Math.max(
       layout.width,
       ...positionedNodes.map(node => node.x + NODE_WIDTH),
@@ -539,7 +555,7 @@ export function createPanoramaCanvas(React) {
             viewBox: `0 0 ${stageWidth} ${stageHeight}`,
             'aria-hidden': 'true',
           },
-            layout.rows.map(row => h('g', { key: `stage-${row.stage}`, className: 'pnc-stage-band' },
+            stageRows.map(row => h('g', { key: `stage-${row.stage}`, className: 'pnc-stage-band' },
               h('rect', {
                 x: 0,
                 y: row.y - 48,
@@ -555,9 +571,9 @@ export function createPanoramaCanvas(React) {
                 y2: row.y + NODE_HEIGHT + 29,
                 className: 'pnc-stage-rule',
               }),
-              h('g', { transform: `translate(26 ${row.y - 29})` },
+              h('g', { transform: `translate(${row.chipX} ${row.y - 29})` },
                 h('rect', {
-                  width: row.parallel ? 158 : 102,
+                  width: row.parallel ? STAGE_CHIP_PARALLEL_WIDTH : STAGE_CHIP_WIDTH,
                   height: 26,
                   rx: 13,
                   className: row.parallel ? 'pnc-stage-chip is-parallel' : 'pnc-stage-chip',
