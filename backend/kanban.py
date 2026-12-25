@@ -9,13 +9,16 @@ from datetime import datetime, timezone
 from typing import Annotated, Literal
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException, Query, Response
+from fastapi import APIRouter, File, HTTPException, Query, Response, UploadFile
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 import github_issues
 import github_pr
 import git_tree
 import providers
+import attachments
+import requirement_attachments
 
 Status = Literal["backlog", "doing", "ready", "done"]
 Priority = Literal["high", "medium", "low"]
@@ -287,6 +290,7 @@ def init(conn):
                 "UPDATE requirement SET project_repo=? WHERE project_repo=''",
                 (repos[0],),
             )
+    requirement_attachments.init(conn)
     conn.commit()
 
 
@@ -399,6 +403,19 @@ def _row(row):
     item["depends_on"] = depends_on if isinstance(depends_on, list) else []
     item["stage"] = int(item.get("stage") or 1)
     return item
+
+
+def _with_attachments(conn, item):
+    item = dict(item)
+    item["attachments"] = requirement_attachments.list_for_requirement(conn, item["id"])
+    return item
+
+
+def _attach_lists(conn, items):
+    grouped = requirement_attachments.list_for_requirements(conn, [item["id"] for item in items])
+    for item in items:
+        item["attachments"] = grouped.get(item["id"], [])
+    return items
 
 
 def _next_position(conn, status):
@@ -624,7 +641,10 @@ def complete_claim(connect, item_id, repo, branch, worktree, assignee=None, *,
         )
         _renumber(conn, "backlog")
         _renumber(conn, "doing")
-        return _row(conn.execute("SELECT * FROM requirement WHERE id=?", (item_id,)).fetchone())
+        return _with_attachments(
+            conn,
+            _row(conn.execute("SELECT * FROM requirement WHERE id=?", (item_id,)).fetchone()),
+        )
 
 
 def _reply_content(result):
@@ -1260,11 +1280,162 @@ def register(app, connect):
                     "SELECT * FROM requirement WHERE source=? AND deleted_at='' ORDER BY position,created,id",
                     (source,),
                 ).fetchall()
-            return [_row(row) for row in rows]
+            return _attach_lists(conn, [_row(row) for row in rows])
 
     @router.post("", status_code=201)
     def create_card(body: CardCreate):
-        return create_card_record(connect, body)
+        card = create_card_record(connect, body)
+        card["attachments"] = []
+        return card
+
+    @router.get("/{item_id}/attachments")
+    def list_attachments(item_id: str):
+        with connect() as conn:
+            row = conn.execute(
+                "SELECT id FROM requirement WHERE id=? AND deleted_at=''",
+                (item_id,),
+            ).fetchone()
+            if row is None:
+                raise HTTPException(404, "需求不存在")
+            items = requirement_attachments.list_for_requirement(conn, item_id)
+            count = len(items)
+        return {
+            "attachments": items,
+            "count": count,
+            "max_attachments": requirement_attachments.MAX_ATTACHMENTS_PER_REQUIREMENT,
+            "max_file_size": attachments.MAX_FILE_SIZE_BYTES,
+        }
+
+    @router.post("/{item_id}/attachments", status_code=201)
+    async def upload_attachments(
+        item_id: str,
+        file: UploadFile | None = File(default=None),
+        files: list[UploadFile] | None = File(default=None),
+    ):
+        uploads: list[UploadFile] = []
+        if file is not None:
+            uploads.append(file)
+        if files:
+            uploads.extend(files)
+        if not uploads:
+            raise HTTPException(400, "请选择要上传的附件。")
+        if len(uploads) > requirement_attachments.MAX_FILES_PER_UPLOAD:
+            raise HTTPException(
+                400,
+                f"单次最多上传 {requirement_attachments.MAX_FILES_PER_UPLOAD} 个附件。",
+            )
+
+        with connect() as conn:
+            row = conn.execute(
+                "SELECT id FROM requirement WHERE id=? AND deleted_at=''",
+                (item_id,),
+            ).fetchone()
+            if row is None:
+                raise HTTPException(404, "需求不存在")
+            current_count = requirement_attachments.count_for_requirement(conn, item_id)
+        if current_count + len(uploads) > requirement_attachments.MAX_ATTACHMENTS_PER_REQUIREMENT:
+            remaining = max(
+                0,
+                requirement_attachments.MAX_ATTACHMENTS_PER_REQUIREMENT - current_count,
+            )
+            raise HTTPException(
+                400,
+                f"每条需求最多保留 {requirement_attachments.MAX_ATTACHMENTS_PER_REQUIREMENT} 个附件，"
+                f"当前还可上传 {remaining} 个。",
+            )
+
+        payloads: list[tuple[str, bytes]] = []
+        batch_bytes = 0
+        for upload in uploads:
+            raw_name = str(upload.filename or "").strip()
+            if not raw_name:
+                raise HTTPException(400, "附件文件名不能为空。")
+            chunks: list[bytes] = []
+            file_bytes = 0
+            while True:
+                chunk = await upload.read(1024 * 1024)
+                if not chunk:
+                    break
+                file_bytes += len(chunk)
+                batch_bytes += len(chunk)
+                if file_bytes > attachments.MAX_FILE_SIZE_BYTES:
+                    limit = attachments.MAX_FILE_SIZE_BYTES // (1024 * 1024)
+                    raise HTTPException(413, f"附件「{raw_name}」超过单文件大小上限（{limit} MB）。")
+                if batch_bytes > requirement_attachments.MAX_UPLOAD_BATCH_BYTES:
+                    limit = requirement_attachments.MAX_UPLOAD_BATCH_BYTES // (1024 * 1024)
+                    raise HTTPException(413, f"单次上传总量不能超过 {limit} MB。")
+                chunks.append(chunk)
+            if file_bytes == 0:
+                raise HTTPException(400, f"附件「{raw_name}」内容为空。")
+            payloads.append((raw_name, b"".join(chunks)))
+
+        try:
+            with connect() as conn:
+                row = conn.execute(
+                    "SELECT id FROM requirement WHERE id=? AND deleted_at=''",
+                    (item_id,),
+                ).fetchone()
+                if row is None:
+                    raise HTTPException(404, "需求不存在")
+                saved = requirement_attachments.save_many(conn, item_id, payloads)
+        except requirement_attachments.AttachmentTooLarge as exc:
+            raise HTTPException(413, str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        return {
+            "attachments": saved,
+            "attachment": saved[0] if saved else None,
+        }
+
+    @router.get("/{item_id}/attachments/{attachment_id}/content")
+    def get_attachment_content(
+        item_id: str,
+        attachment_id: str,
+        download: bool = Query(False),
+    ):
+        with connect() as conn:
+            parent = conn.execute(
+                "SELECT id FROM requirement WHERE id=?",
+                (item_id,),
+            ).fetchone()
+            if parent is None:
+                raise HTTPException(404, "需求不存在")
+            record = requirement_attachments.get_record(conn, item_id, attachment_id)
+        if record is None:
+            raise HTTPException(404, "附件不存在")
+        path = requirement_attachments.content_path(record)
+        if path is None:
+            raise HTTPException(404, "附件文件不存在")
+        disposition = (
+            "inline"
+            if not download and record.get("kind") in requirement_attachments.INLINE_KINDS
+            else "attachment"
+        )
+        return FileResponse(
+            path=str(path),
+            media_type=str(record.get("mime_type") or "application/octet-stream"),
+            filename=str(record.get("filename") or path.name),
+            content_disposition_type=disposition,
+            headers={
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "private, max-age=300",
+            },
+        )
+
+    @router.delete("/{item_id}/attachments/{attachment_id}")
+    def delete_attachment(item_id: str, attachment_id: str):
+        with connect() as conn:
+            parent = conn.execute(
+                "SELECT id FROM requirement WHERE id=? AND deleted_at=''",
+                (item_id,),
+            ).fetchone()
+            if parent is None:
+                raise HTTPException(404, "需求不存在")
+            record = requirement_attachments.delete_record(conn, item_id, attachment_id)
+        if record is None:
+            raise HTTPException(404, "附件不存在")
+        requirement_attachments.remove_file(record)
+        return {"deleted": True, "id": attachment_id}
 
     @router.get("/trash")
     def list_trash(repo: str = Query("", max_length=4096)):
@@ -1277,20 +1448,32 @@ def register(app, connect):
                     ORDER BY deleted_at DESC,updated DESC""",
                 params,
             ).fetchall()
-            return [_row(row) for row in rows]
+            return _attach_lists(conn, [_row(row) for row in rows])
 
     @router.delete("/trash")
     def clear_trash(repo: str = Query("", max_length=4096)):
+        removed_files: list[dict] = []
         with connect() as conn:
             clause, params = trash_scope(conn, repo)
             if not clause:
                 return {"cleared": 0}
+            rows = conn.execute(
+                f"SELECT id FROM requirement WHERE {clause}",
+                params,
+            ).fetchall()
+            removed_files = requirement_attachments.delete_for_requirements(
+                conn,
+                [str(row["id"]) for row in rows],
+            )
             updated = conn.execute(
                 f"""UPDATE requirement SET trash_cleared_at=?,updated=?
                     WHERE {clause}""",
                 (_now(), _now(), *params),
             )
-            return {"cleared": updated.rowcount}
+            cleared = updated.rowcount
+        for record in removed_files:
+            requirement_attachments.remove_file(record)
+        return {"cleared": cleared}
 
     @router.patch("/{item_id}")
     def update_card(item_id: str, body: CardPatch):
@@ -1364,7 +1547,10 @@ def register(app, connect):
             _renumber(conn, current["status"])
             if status != current["status"]:
                 _renumber(conn, status)
-            return _row(conn.execute("SELECT * FROM requirement WHERE id=?", (item_id,)).fetchone())
+            return _with_attachments(
+                conn,
+                _row(conn.execute("SELECT * FROM requirement WHERE id=?", (item_id,)).fetchone()),
+            )
 
     @router.delete("/{item_id}", status_code=204)
     def delete_card(item_id: str):
@@ -1415,9 +1601,12 @@ def register(app, connect):
                 (_now(), item_id),
             )
             _renumber(conn, card["status"])
-            return _row(conn.execute(
-                "SELECT * FROM requirement WHERE id=?", (item_id,),
-            ).fetchone())
+            return _with_attachments(
+                conn,
+                _row(conn.execute(
+                    "SELECT * FROM requirement WHERE id=?", (item_id,),
+                ).fetchone()),
+            )
 
     @router.post("/github/sync")
     def sync_github_issues(body: SyncRequest | None = None):

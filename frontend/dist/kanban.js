@@ -65,8 +65,24 @@ function pathName(value) {
   return String(value || '').split(/[\\/]/).filter(Boolean).at(-1) || ''
 }
 
+const MAX_REQUIREMENT_ATTACHMENTS = 20
+const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
+const ATTACHMENT_ACCEPT = [
+  '.png', '.jpg', '.jpeg', '.webp', '.gif', '.pdf', '.docx', '.pptx', '.xlsx',
+  '.csv', '.tsv', '.txt', '.md', '.markdown', '.json', '.yaml', '.yml', '.xml',
+  '.log', '.py', '.js', '.jsx', '.ts', '.tsx', '.mjs', '.css', '.html', '.sql',
+  '.sh', '.bat', '.ps1', '.toml', '.ini', '.cfg', '.rst',
+].join(',')
+
+function formatFileSize(bytes) {
+  const value = Number(bytes || 0)
+  if (value < 1024) return `${value} B`
+  if (value < 1024 * 1024) return `${(value / 1024).toFixed(value < 10 * 1024 ? 1 : 0)} KB`
+  return `${(value / 1024 / 1024).toFixed(value < 10 * 1024 * 1024 ? 1 : 0)} MB`
+}
+
 function emptyForm(status = 'backlog') {
-  return {title: '', detail: '', status, priority: 'medium', assignee: '', tags: ''}
+  return {title: '', detail: '', status, priority: 'medium', assignee: '', tags: '', attachments: []}
 }
 
 function fromCard(card) {
@@ -82,6 +98,7 @@ function fromCard(card) {
     priority: card.priority,
     assignee: card.assignee || '',
     tags: (card.tags || []).join('，'),
+    attachments: Array.isArray(card.attachments) ? card.attachments : [],
   }
 }
 
@@ -97,11 +114,19 @@ export function createKanban(React, glass, request, Choice) {
     arrowRight: glyph('M9 5l7 7-7 7'),
     edit: glyph('M4 20h4L19 9l-4-4L4 16ZM14 6l4 4'),
     folder: glyph('M3 6Q3 4 5 4H9L12 7H19Q21 7 21 9V18Q21 20 19 20H5Q3 20 3 18Z'),
+    paperclip: glyph('M20 11 11 20A6 6 0 0 1 3 12L13 2A4 4 0 0 1 19 8L9 18A2 2 0 0 1 6 15L15 6'),
+    upload: glyph('M12 16V4M7 9l5-5 5 5M4 20h16'),
+    download: glyph('M12 4v12M7 11l5 5 5-5M4 20h16'),
+    file: glyph('M6 3h8l4 4v14H6ZM14 3v5h5'),
+    trash: glyph('M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6'),
   }
   const btn = (label, onClick, props = {}) => h(Button, {type: 'button', onClick, ...props}, label)
 
-  function Card({card, onEdit, onMove, onClaim, onOpenPr, onSession, onDragStart, onDragOver, onDrop, dragging, dropBefore, blockedBy = []}) {
+  function Card({card, onEdit, onMove, onClaim, onOpenPr, onSession, onViewAttachment, onDragStart, onDragOver, onDrop, dragging, dropBefore, blockedBy = []}) {
     const repoName = pathName(card.repo)
+    const attachments = Array.isArray(card.attachments) ? card.attachments : []
+    const images = attachments.filter(item => item.kind === 'image')
+    const files = attachments.filter(item => item.kind !== 'image')
     return h('article', {
       className: 'kanban-card' + (dragging ? ' dragging' : '') + (dropBefore ? ' drop-before' : ''),
       draggable: true, tabIndex: 0, role: 'button',
@@ -127,8 +152,14 @@ export function createKanban(React, glass, request, Choice) {
           title: `在 GitHub 打开 Issue #${card.github_number}`,
           onClick: event => event.stopPropagation(),
         }, `#${card.github_number}`)),
-      h('span', {className: 'kanban-updated'}, new Date(card.updated).toLocaleDateString('zh-CN',
-        {month: '2-digit', day: '2-digit'}))),
+      h('span', {className: 'kanban-card-side'},
+        attachments.length > 0 && h('span', {
+          className: 'kanban-attachment-count',
+          title: `${attachments.length} 个附件`,
+          'aria-label': `${attachments.length} 个附件`,
+        }, icons.paperclip, attachments.length),
+        h('span', {className: 'kanban-updated'}, new Date(card.updated).toLocaleDateString('zh-CN',
+          {month: '2-digit', day: '2-digit'})))),
     h('strong', {className: 'kanban-card-title'}, card.title),
     (card.plan_key || card.stage > 1 || card.depends_on?.length > 0) && h('div', {className: 'kanban-plan-meta'},
       card.plan_key && h('span', {className: 'kanban-plan-key'}, card.plan_key),
@@ -136,6 +167,33 @@ export function createKanban(React, glass, request, Choice) {
       card.depends_on?.length > 0 && h('span', {className: 'kanban-plan-deps'},
         `需先完成 ${card.depends_on.join('、')}`)),
     card.detail && h('p', {className: 'kanban-card-detail'}, card.detail),
+    attachments.length > 0 && h('div', {className: 'kanban-card-attachments'},
+      images.length > 0 && h('div', {className: 'kanban-card-image-grid'},
+        ...images.slice(0, 4).map((attachment, index) => h('button', {
+          key: attachment.id,
+          type: 'button',
+          className: 'kanban-card-image',
+          title: `查看图片：${attachment.filename}`,
+          'aria-label': `查看图片：${attachment.filename}`,
+          draggable: false,
+          onClick: event => {
+            event.stopPropagation()
+            onViewAttachment(card, attachment)
+          },
+        },
+        h('img', {src: attachment.url, alt: attachment.filename, loading: 'lazy', draggable: false}),
+        index === 3 && images.length > 4 && h('span', {className: 'kanban-card-image-more'},
+          `+${images.length - 4}`)))),
+      files.length > 0 && h('div', {className: 'kanban-card-files'},
+        ...files.slice(0, 3).map(attachment => h('a', {
+          key: attachment.id,
+          className: 'kanban-card-file',
+          href: attachment.url + '?download=1',
+          download: attachment.filename,
+          title: `下载附件：${attachment.filename}`,
+          onClick: event => event.stopPropagation(),
+        }, icons.file, h('span', null, attachment.filename))),
+        files.length > 3 && h('span', {className: 'kanban-card-file-more'}, `+${files.length - 3}`))),
     card.worktree && h('div', {className: 'kanban-worktree'},
       h('span', null, [repoName, card.branch || '已领取'].filter(Boolean).join(' · ')),
       h('code', {title: card.worktree}, card.worktree)),
@@ -259,18 +317,39 @@ export function createKanban(React, glass, request, Choice) {
     const [claimError, setClaimError] = useState('')
     const [dragging, setDragging] = useState('')
     const [drop, setDrop] = useState(null)
+    const [attachmentBusy, setAttachmentBusy] = useState(false)
+    const [attachmentError, setAttachmentError] = useState('')
+    const [attachmentDrop, setAttachmentDrop] = useState(false)
+    const [viewer, setViewer] = useState(null)
     const drag = useRef(null)
     const ignoreClick = useRef(false)
     const mutating = useRef(false)
     const pollingPaused = useRef(false)
+    const uploadInput = useRef(null)
     const profiles = models?.profiles
     const agentOptions = useMemo(() => decompositionAgentOptions(profiles), [profiles])
     const preferredAgent = agentOptions.find(item => item.value === models?.active?.id)?.value
       || agentOptions[0]?.value || ''
     const selectedAgent = (profiles || []).find(profile =>
       profile.id === agentId && profile.key && String(profile.model || '').trim())
-    pollingPaused.current = busy || claimBusy || nameBusy || syncBusy || trashBusy
-      || !!restoreBusy || trashClearBusy || !!editing || !!prDetails || !!claiming || !!confirm || trashOpen
+    pollingPaused.current = busy || attachmentBusy || claimBusy || nameBusy || syncBusy || trashBusy
+      || !!restoreBusy || trashClearBusy || !!editing || !!prDetails || !!claiming || !!confirm
+      || !!viewer || trashOpen
+
+    useEffect(() => {
+      if (!viewer) return undefined
+      function onKeyDown(event) {
+        if (event.key === 'ArrowLeft' && viewer.images.length > 1) {
+          event.preventDefault()
+          stepViewer(-1)
+        } else if (event.key === 'ArrowRight' && viewer.images.length > 1) {
+          event.preventDefault()
+          stepViewer(1)
+        }
+      }
+      window.addEventListener('keydown', onKeyDown)
+      return () => window.removeEventListener('keydown', onKeyDown)
+    }, [viewer])
 
 
     async function openSession(card) {
@@ -402,6 +481,8 @@ export function createKanban(React, glass, request, Choice) {
       }
       setEditing(emptyForm(status))
       setAgentId(preferredAgent)
+      setAttachmentError('')
+      setAttachmentDrop(false)
       setError('')
       setNotice('')
     }
@@ -409,8 +490,141 @@ export function createKanban(React, glass, request, Choice) {
     function openEdit(card) {
       if (ignoreClick.current) return
       setEditing(fromCard(card))
+      setAttachmentError('')
+      setAttachmentDrop(false)
       setError('')
       setNotice('')
+    }
+
+    function openAttachmentViewer(card, attachment, returnLabel = '返回看板') {
+      const images = (card.attachments || []).filter(item => item.kind === 'image')
+      const index = images.findIndex(item => item.id === attachment.id)
+      if (index < 0) return
+      setViewer({cardTitle: card.title, images, index, returnLabel})
+    }
+
+    function stepViewer(delta) {
+      setViewer(current => current?.images?.length
+        ? {
+            ...current,
+            index: (current.index + delta + current.images.length) % current.images.length,
+          }
+        : current)
+    }
+
+    async function uploadAttachments(fileList) {
+      const files = Array.from(fileList || [])
+      if (!files.length || attachmentBusy) return
+      if (!editing?.id) {
+        setAttachmentError('请先保存需求，再上传附件。')
+        return
+      }
+      const currentAttachments = Array.isArray(editing.attachments) ? editing.attachments : []
+      if (files.length > 10) {
+        setAttachmentError('单次最多上传 10 个附件。')
+        return
+      }
+      if (currentAttachments.length + files.length > MAX_REQUIREMENT_ATTACHMENTS) {
+        setAttachmentError(`每条需求最多保留 ${MAX_REQUIREMENT_ATTACHMENTS} 个附件，`
+          + `当前还可上传 ${Math.max(0, MAX_REQUIREMENT_ATTACHMENTS - currentAttachments.length)} 个。`)
+        return
+      }
+      const oversized = files.find(file => file.size > MAX_ATTACHMENT_BYTES)
+      if (oversized) {
+        setAttachmentError(`附件「${oversized.name}」超过单文件大小上限（20 MB）。`)
+        return
+      }
+      const empty = files.find(file => file.size === 0)
+      if (empty) {
+        setAttachmentError(`附件「${empty.name}」内容为空。`)
+        return
+      }
+      const targetId = editing.id
+      setAttachmentBusy(true)
+      setAttachmentError('')
+      try {
+        const form = new FormData()
+        for (const file of files) form.append('files', file)
+        const response = await fetch('/api/kanban/' + encodeURIComponent(targetId) + '/attachments', {
+          method: 'POST',
+          credentials: 'same-origin',
+          body: form,
+        })
+        let data = null
+        try { data = await response.json() } catch { /* The error response may be empty. */ }
+        if (!response.ok) {
+          const detail = data?.detail
+          throw Error(typeof detail === 'string'
+            ? detail
+            : detail ? JSON.stringify(detail) : `上传失败（${response.status}）`)
+        }
+        const items = Array.isArray(data?.attachments) ? data.attachments : []
+        if (!items.length) throw Error('服务端未返回已上传的附件。')
+        setEditing(current => current?.id === targetId
+          ? {...current, attachments: [...(current.attachments || []), ...items]}
+          : current)
+        setCards(current => current?.map(card => card.id === targetId
+          ? {...card, attachments: [...(card.attachments || []), ...items]}
+          : card) || current)
+        setNotice(`已上传 ${items.length} 个附件。`)
+      } catch (problem) {
+        setAttachmentError(problem?.message || String(problem))
+      } finally {
+        setAttachmentBusy(false)
+      }
+    }
+
+    function handleAttachmentInput(event) {
+      const files = Array.from(event.target.files || [])
+      event.target.value = ''
+      uploadAttachments(files)
+    }
+
+    function handleAttachmentDrop(event) {
+      event.preventDefault()
+      event.stopPropagation()
+      setAttachmentDrop(false)
+      if (attachmentBusy) return
+      uploadAttachments(event.dataTransfer?.files || [])
+    }
+
+    function handleAttachmentPaste(event) {
+      const itemFiles = Array.from(event.clipboardData?.items || [])
+        .filter(item => item.kind === 'file')
+        .map(item => item.getAsFile())
+        .filter(Boolean)
+      const files = itemFiles.length
+        ? itemFiles
+        : Array.from(event.clipboardData?.files || [])
+      if (!files.length) return
+      event.preventDefault()
+      uploadAttachments(files)
+    }
+
+    async function removeAttachment(attachment) {
+      if (!editing?.id || attachmentBusy) return
+      if (!window.confirm(`确定删除附件「${attachment.filename}」吗？`)) return
+      const targetId = editing.id
+      setAttachmentBusy(true)
+      setAttachmentError('')
+      try {
+        await request(
+          '/kanban/' + encodeURIComponent(targetId)
+            + '/attachments/' + encodeURIComponent(attachment.id),
+          'DELETE',
+        )
+        setEditing(current => current?.id === targetId
+          ? {...current, attachments: (current.attachments || []).filter(item => item.id !== attachment.id)}
+          : current)
+        setCards(current => current?.map(card => card.id === targetId
+          ? {...card, attachments: (card.attachments || []).filter(item => item.id !== attachment.id)}
+          : card) || current)
+        setNotice(`已删除附件「${attachment.filename}」。`)
+      } catch (problem) {
+        setAttachmentError(problem?.message || String(problem))
+      } finally {
+        setAttachmentBusy(false)
+      }
     }
 
     function openClaim(card) {
@@ -497,7 +711,12 @@ export function createKanban(React, glass, request, Choice) {
     }
 
     function close() {
-      if (!busy) { setEditing(null); setError('') }
+      if (!busy && !attachmentBusy) {
+        setEditing(null)
+        setAttachmentError('')
+        setAttachmentDrop(false)
+        setError('')
+      }
     }
 
     function payload() {
@@ -515,7 +734,7 @@ export function createKanban(React, glass, request, Choice) {
 
     async function save(event) {
       event.preventDefault()
-      if (!editing || busy || !editing.title.trim()) return
+      if (!editing || busy || attachmentBusy || !editing.title.trim()) return
       setBusy(true)
       setAction('save')
       setError('')
@@ -524,7 +743,9 @@ export function createKanban(React, glass, request, Choice) {
           ? await request('/kanban/' + editing.id, 'PATCH', payload())
           : await request('/kanban', 'POST', payload())
         setCards(items => sortCards(editing.id
-          ? items.map(item => item.id === saved.id ? saved : item)
+          ? items.map(item => item.id === saved.id
+            ? {...saved, attachments: editing.attachments || saved.attachments || []}
+            : item)
           : [...items, saved]))
         setEditing(null)
       } catch (problem) {
@@ -672,6 +893,107 @@ export function createKanban(React, glass, request, Choice) {
       window.setTimeout(() => { ignoreClick.current = false }, 180)
     }
 
+    function renderAttachmentManager() {
+      if (!editing?.id) {
+        return h('p', {className: 'kanban-attachment-note'}, '保存需求后即可上传图片和附件。')
+      }
+      const attachments = Array.isArray(editing.attachments) ? editing.attachments : []
+      const limitReached = attachments.length >= MAX_REQUIREMENT_ATTACHMENTS
+      const hasFiles = event => Array.from(event.dataTransfer?.types || []).includes('Files')
+      return h('section', {
+        className: 'kanban-attachment-box' + (attachmentDrop ? ' drag-active' : ''),
+        'aria-label': '需求附件',
+        onDragEnter: event => {
+          if (!hasFiles(event)) return
+          event.preventDefault()
+          setAttachmentDrop(true)
+        },
+        onDragOver: event => {
+          if (!hasFiles(event)) return
+          event.preventDefault()
+          event.dataTransfer.dropEffect = 'copy'
+          setAttachmentDrop(true)
+        },
+        onDragLeave: event => {
+          if (!event.currentTarget.contains(event.relatedTarget)) setAttachmentDrop(false)
+        },
+        onDrop: handleAttachmentDrop,
+      },
+      h('div', {className: 'kanban-attachment-head'},
+        h('div', {className: 'kanban-attachment-title'},
+          h('strong', null, '附件'),
+          h('span', null, `${attachments.length} / ${MAX_REQUIREMENT_ATTACHMENTS}`)),
+        h('div', {className: 'kanban-attachment-actions'},
+          h('input', {
+            ref: uploadInput,
+            type: 'file',
+            multiple: true,
+            accept: ATTACHMENT_ACCEPT,
+            style: {display: 'none'},
+            onChange: handleAttachmentInput,
+            'aria-label': '选择附件',
+          }),
+          h('button', {
+            type: 'button',
+            className: 'kanban-upload-btn',
+            disabled: attachmentBusy || limitReached,
+            onClick: () => uploadInput.current?.click(),
+          }, icons.upload, h('span', null, attachmentBusy ? '上传中…' : '上传附件')))),
+      h('p', {className: 'kanban-attachment-hint'},
+        '支持图片、PDF、Office 文档与文本文件；单文件不超过 20 MB，最多 20 个。支持拖拽或粘贴图片。'),
+      attachments.length > 0
+        ? h('div', {className: 'kanban-attachment-list'},
+          ...attachments.map(attachmentsItem => h('div', {
+            key: attachmentsItem.id,
+            className: 'kanban-attachment-item',
+          },
+          attachmentsItem.kind === 'image'
+            ? h('button', {
+                type: 'button',
+                className: 'kanban-attachment-thumb',
+                title: `放大查看：${attachmentsItem.filename}`,
+                'aria-label': `放大查看图片：${attachmentsItem.filename}`,
+                onClick: () => openAttachmentViewer(editing, attachmentsItem, '返回编辑'),
+              }, h('img', {src: attachmentsItem.url, alt: attachmentsItem.filename, loading: 'lazy'}))
+            : h('span', {className: 'kanban-attachment-icon'}, icons.file),
+          h('div', {className: 'kanban-attachment-info'},
+            attachmentsItem.kind === 'image'
+              ? h('button', {
+                  type: 'button',
+                  className: 'kanban-attachment-name',
+                  title: `放大查看：${attachmentsItem.filename}`,
+                  onClick: () => openAttachmentViewer(editing, attachmentsItem, '返回编辑'),
+                }, attachmentsItem.filename)
+              : h('a', {
+                  className: 'kanban-attachment-name',
+                  href: attachmentsItem.url + '?download=1',
+                  download: attachmentsItem.filename,
+                  title: `下载附件：${attachmentsItem.filename}`,
+                }, attachmentsItem.filename),
+            h('span', null, formatFileSize(attachmentsItem.size_bytes)
+              + (attachmentsItem.summary?.width
+                ? ` · ${attachmentsItem.summary.width}×${attachmentsItem.summary.height}`
+                : ''))),
+          h('a', {
+            className: 'kanban-attachment-download',
+            href: attachmentsItem.url + '?download=1',
+            download: attachmentsItem.filename,
+            title: '下载附件',
+            'aria-label': `下载附件：${attachmentsItem.filename}`,
+          }, icons.download),
+          h('button', {
+            type: 'button',
+            className: 'kanban-attachment-remove',
+            disabled: attachmentBusy,
+            title: '删除附件',
+            'aria-label': `删除附件：${attachmentsItem.filename}`,
+            onClick: () => removeAttachment(attachmentsItem),
+          }, icons.trash))))
+        : h('p', {className: 'kanban-attachment-empty'},
+          attachmentBusy ? '正在上传附件…' : '还没有附件。'),
+      attachmentError && h('p', {className: 'kanban-attachment-error', role: 'alert'}, attachmentError))
+    }
+
     const dialogTitle = editing?.id ? '编辑需求' : '新建需求'
     const boardName = pathName(boardRepo)
     const planTasks = editing?.plan_group
@@ -765,6 +1087,7 @@ export function createKanban(React, glass, request, Choice) {
           grouped[column.id].map(card => h(Card, {key: card.id, card,
             blockedBy: pendingDependencies(card),
             onEdit: openEdit, onMove: shift, onClaim: openClaim, onOpenPr: card => setPrDetails(kanbanPrDetails(card)),
+            onViewAttachment: openAttachmentViewer,
             onSession: onOpenMainAgent && openSession,
             onDragStart, onDragOver: onCardDragOver,
             onDrop: (event, status, before) => onDrop(event, status, before),
@@ -780,18 +1103,53 @@ export function createKanban(React, glass, request, Choice) {
       h('div', {className: 'kanban-form'},
         h('div', {className: 'github-pr-hero-title'}, h('strong', null, prDetails?.title)),
         h('pre', {className: 'github-pr-description'}, prDetails?.body))),
+      h(Modal, {
+        className: 'fp-dialog kanban-dialog kanban-image-viewer-dialog',
+        open: !!viewer,
+        title: viewer?.images?.[viewer.index]?.filename || '图片预览',
+        onOpenChange: open => { if (!open) setViewer(null) },
+        footer: viewer && h(React.Fragment, null,
+          viewer.images.length > 1 && btn('上一张', () => stepViewer(-1), {icon: icons.arrowLeft}),
+          viewer.images.length > 1 && btn('下一张', () => stepViewer(1), {icon: icons.arrowRight}),
+          h('a', {
+            className: 'kanban-viewer-download',
+            href: (viewer.images[viewer.index]?.url || '') + '?download=1',
+            download: viewer.images[viewer.index]?.filename || '',
+          }, icons.download, '下载原图'),
+          btn(viewer.returnLabel || '返回', () => setViewer(null))),
+      },
+      viewer && h('div', {className: 'kanban-image-viewer'},
+        h('div', {className: 'kanban-image-viewer-meta'},
+          h('span', null, viewer.cardTitle),
+          viewer.images.length > 1 && h('span', null, `${viewer.index + 1} / ${viewer.images.length}`)),
+        h('div', {className: 'kanban-image-viewer-stage'},
+          h('img', {
+            src: viewer.images[viewer.index]?.url,
+            alt: viewer.images[viewer.index]?.filename || '',
+            draggable: false,
+          })),
+        viewer.images.length > 1 && h('div', {className: 'kanban-image-viewer-thumbs'},
+          ...viewer.images.map((image, index) => h('button', {
+            key: image.id,
+            type: 'button',
+            className: 'kanban-image-viewer-thumb' + (index === viewer.index ? ' active' : ''),
+            'aria-label': `查看第 ${index + 1} 张图片：${image.filename}`,
+            onClick: () => setViewer({...viewer, index}),
+          }, h('img', {src: image.url, alt: '', loading: 'lazy'})))))),
       h(Modal, {className: 'fp-dialog kanban-dialog', open: !!editing, title: dialogTitle,
-        closeButton: false, dismissible: !busy,
+        closeButton: false, dismissible: !(busy || attachmentBusy),
         onOpenChange: open => { if (!open) close() },
         footer: h(React.Fragment, null,
-          editing?.id && btn('删除', () => setConfirm(editing), {className: 'kanban-danger', disabled: busy}),
-          btn('取消', close, {disabled: busy}),
-          !editing?.id && h(Button, {type: 'button', onClick: decompose, disabled: busy
+          editing?.id && btn('删除', () => setConfirm(editing), {
+            className: 'kanban-danger', disabled: busy || attachmentBusy,
+          }),
+          btn('取消', close, {disabled: busy || attachmentBusy}),
+          !editing?.id && h(Button, {type: 'button', onClick: decompose, disabled: busy || attachmentBusy
             || !editing?.title?.trim() || !selectedAgent, loading: busy && action === 'decompose'},
           'Agent 拆解到待办'),
           h(Button, {type: 'submit', form: 'kanban-form', variant: 'filled', loading: busy,
-            disabled: busy || !editing?.title?.trim()}, '保存'))},
-      h('form', {id: 'kanban-form', className: 'kanban-form', onSubmit: save},
+            disabled: busy || attachmentBusy || !editing?.title?.trim()}, '保存'))},
+      h('form', {id: 'kanban-form', className: 'kanban-form', onSubmit: save, onPaste: handleAttachmentPaste},
         h('label', null, '标题',
           h(Input, {value: editing?.title || '', maxLength: 200,
             onValueChange: value => setEditing({...editing, title: value}),
@@ -829,6 +1187,7 @@ export function createKanban(React, glass, request, Choice) {
           h(Input, {value: editing?.tags || '', maxLength: 300,
             onValueChange: value => setEditing({...editing, tags: value}),
             placeholder: '用逗号分隔，例如：UI、Git、评审', 'aria-label': '需求标签'})),
+        renderAttachmentManager(),
         editing?.source === 'github' && h('p', {className: 'kanban-agent-note'},
           '来自 GitHub ',
           editing.github_repo ? `${editing.github_repo} ` : '',
@@ -841,7 +1200,7 @@ export function createKanban(React, glass, request, Choice) {
           h('div', {className: 'kanban-plan-progress-head'},
             h('strong', null, '工作流程进度')),
           h(FlowBoard, {tracks: planTracks, activeId: editing.id, onSelect: task => {
-            setEditing({...task, tags: task.tags || []})
+            setEditing({...task, tags: task.tags || [], attachments: task.attachments || []})
             setError('')
           }})),
         error && h('p', {className: 'kanban-error', role: 'alert'}, error))),
