@@ -21,6 +21,7 @@ if str(BACKEND_DIR) not in sys.path:
 import attachments  # noqa: E402
 import codex_main_agent  # noqa: E402
 import main_agents  # noqa: E402
+import requirement_attachments  # noqa: E402
 
 
 class _DummyScheduler:
@@ -316,3 +317,76 @@ def test_codex_turn_params_local_image_and_read_attachment_tool(env):
         {},
     )
     assert res_cross["ok"] is False
+
+
+def test_requirement_attachments_are_part_of_packaged_requirement_context(env, monkeypatch):
+    monkeypatch.setattr(requirement_attachments, "_get_base_dir", lambda: env["att_dir"])
+    spec_text = "# 验收规范\n\n" + ("附件里的验收步骤。" * 400)
+    with env["connect"]() as conn:
+        saved = requirement_attachments.save_many(
+            conn,
+            "req-1",
+            [
+                ("验收规范.md", spec_text.encode("utf-8")),
+                ("界面草图.png", _png_bytes(80, 48)),
+            ],
+        )
+        other = requirement_attachments.save_many(
+            conn,
+            "req-2",
+            [("其他需求.txt", b"REQ_TWO_ONLY")],
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM wb_main_agent WHERE id='agent-1'").fetchone()
+        agent = main_agents._public_agent(row)
+        agent["context_packet"] = {
+            "requirement": {
+                "id": "req-1",
+                "title": "测试需求",
+                "detail": "这是需求正文。",
+                "priority": "high",
+                "tags": ["附件"],
+            },
+            "workspace": {},
+        }
+        context = main_agents._context_text(agent, conn, delegation_enabled=False)
+        requirement_image_paths = requirement_attachments.image_paths_for_requirement(conn, "req-1")
+
+    requirement_start = context.index("## 已打包需求")
+    detail_index = context.index("这是需求正文。")
+    attachment_index = context.index("### 需求附件")
+    workspace_index = context.index("## 绑定工作区")
+    assert requirement_start < detail_index < attachment_index < workspace_index
+    assert "验收规范.md" in context
+    assert "附件里的验收步骤。" in context
+    assert "界面草图.png" in context
+    assert "80x48" in context
+    assert "read_attachment" in context
+    assert "REQ_TWO_ONLY" not in context
+    assert "其他需求.txt" not in context
+    assert len(requirement_image_paths) == 1
+    assert Path(requirement_image_paths[0]).name == "界面草图.png"
+
+    markdown_attachment = next(item for item in saved if item["filename"] == "验收规范.md")
+    result = main_agents._execute_tool(
+        env["connect"],
+        {"id": "agent-1", "requirement_id": "req-1"},
+        "msg-1",
+        "read_attachment",
+        json.dumps({"attachment_id": markdown_attachment["id"], "offset": 10, "limit": 12}),
+        {},
+    )
+    assert result["ok"] is True
+    assert result["text"] == spec_text[10:22]
+    assert result["has_more"] is True
+
+    denied = main_agents._execute_tool(
+        env["connect"],
+        {"id": "agent-2", "requirement_id": "req-2"},
+        "msg-2",
+        "read_attachment",
+        json.dumps({"attachment_id": markdown_attachment["id"]}),
+        {},
+    )
+    assert denied["ok"] is False
+    assert other[0]["id"] != markdown_attachment["id"]
