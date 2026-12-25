@@ -8064,6 +8064,35 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             raise HTTPException(404, "附件不存在或已删除")
         return {"deleted": True, "id": attachment_id}
 
+    @router.delete("/main-agents/{agent_id}/pending-messages/{message_id}")
+    def cancel_main_agent_pending_message(agent_id: str, message_id: str):
+        with turn_lock_for(agent_id), connect() as conn:
+            if not conn.execute(
+                "SELECT 1 FROM wb_main_agent WHERE id=?",
+                (agent_id,),
+            ).fetchone():
+                raise HTTPException(404, "主 Agent 会话不存在")
+            linked_attachments = attachments.list_attachments_for_message(
+                conn, agent_id, message_id,
+            )
+            try:
+                cancelled = followups.cancel_queued(conn, agent_id, message_id)
+            except ValueError as exc:
+                raise HTTPException(409, str(exc)) from None
+            if cancelled is None:
+                raise HTTPException(404, "排队消息不存在或已开始执行。")
+            for item in linked_attachments:
+                attachments.delete_attachment(
+                    conn, agent_id, item["id"], only_draft=False,
+                )
+            conn.commit()
+            pending = followups.pending_messages(conn, agent_id)
+        return {
+            "cancelled": True,
+            "id": message_id,
+            "pending_messages": pending,
+        }
+
     @router.post("/main-agents/{agent_id}/messages", status_code=202)
     def send_main_agent_message(agent_id: str, payload: MessageCreate):
         content = (payload.content or "").strip()

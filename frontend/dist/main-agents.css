@@ -2368,6 +2368,68 @@ button.ma-subtask-event-main { cursor: pointer; }
   background:#e9eef7;
   box-shadow:0 0 0 3px rgba(65, 118, 230, 0.14);
 }
+.ma-pending {
+  margin:4px 0 8px;
+  padding:7px 10px;
+  border:1px solid #d7e4f4;
+  border-radius:12px;
+  background:#f8fbff;
+  color:#365471;
+  font-size:12px;
+}
+.ma-pending > summary {
+  cursor:pointer;
+  font-weight:600;
+}
+.ma-pending-list {
+  display:grid;
+  gap:6px;
+  margin:8px 0 0;
+  padding:0;
+  list-style:none;
+}
+.ma-pending-item {
+  display:flex;
+  align-items:flex-start;
+  justify-content:space-between;
+  gap:10px;
+  padding:7px 9px;
+  border:1px solid #e0e9f5;
+  border-radius:9px;
+  background:#fff;
+}
+.ma-pending-text {
+  flex:1;
+  min-width:0;
+  line-height:1.5;
+  white-space:pre-wrap;
+  overflow-wrap:anywhere;
+}
+.ma-pending-tag {
+  display:inline-block;
+  margin-right:6px;
+  padding:1px 6px;
+  border-radius:99px;
+  background:#e7f0ff;
+  color:#2f62b7;
+  font-size:11px;
+  font-style:normal;
+  font-weight:600;
+  vertical-align:1px;
+}
+.ma-pending-cancel {
+  flex:none;
+  padding:3px 8px;
+  border:1px solid #d8c2c0;
+  border-radius:7px;
+  background:#fff7f6;
+  color:#9f2f28;
+  font:inherit;
+  font-size:11px;
+  cursor:pointer;
+}
+.ma-pending-cancel:hover:not(:disabled) { background:#feeceb }
+.ma-pending-cancel:disabled { opacity:.55; cursor:default }
 .ma-drop-hint {
   position:absolute;
   inset:6px;

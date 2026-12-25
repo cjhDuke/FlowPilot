@@ -90,7 +90,7 @@ export function createMainAgentSideChat(React, {Button}, request, AgentReply) {
   return function MainAgentSideChat({agent, onClose}) {
     const state = useSyncExternalStore(subscribeSideChats, () => getState(agent.id))
     const transcript = useRef(null)
-    const available = agent.harness_type === 'codex_app_server'
+    const available = agent.executor_kind === 'cli'
       && !agent.workspace_released && agent.workspace_exists !== false
 
     useEffect(() => {
@@ -132,8 +132,8 @@ export function createMainAgentSideChat(React, {Button}, request, AgentReply) {
         }, '×')),
       h('p', {className: 'ma-side-chat-note'},
         available
-          ? '已继承创建时的主对话上下文；仅只读查看工作区，不影响主对话。'
-          : '当前主 Agent 未使用可用的 Codex CLI 工作树，无法使用侧边聊天。'),
+          ? `已继承创建时的主对话上下文；由${agent.executor_name || '当前 CLI'}只读查看工作区，不影响主对话。`
+          : '当前主 Agent 未使用可用的 CLI 工作树，无法使用侧边聊天。'),
       h('div', {
         className: 'ma-messages ma-side-chat-transcript',
         role: 'log',

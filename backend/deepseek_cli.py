@@ -83,6 +83,36 @@ def run_conflict(model, key, prompt, sid, turn, mode):
     return outcome.text
 
 
+def run_standalone_readonly(model, key, prompt, worktree):
+    sandbox = harness.WorkspaceSandbox(
+        agent_id="side-chat",
+        worktree_path=str(Path(worktree).resolve()),
+        mode="readonly",
+        actor="side_chat",
+    )
+    outcome = harness.run_api_harness(
+        model,
+        key,
+        [
+            {
+                "role": "system",
+                "content": (
+                    "你是 FlowPilot 的只读侧边聊天助手。只回答用户问题，"
+                    "需要时可只读查看当前工作树文件；不得修改文件或运行写命令。"
+                ),
+            },
+            {"role": "user", "content": prompt},
+        ],
+        sandbox,
+        max_rounds=8,
+        max_tokens=4096,
+        allow_commands=False,
+    )
+    if not outcome.ok or not outcome.text:
+        raise ValueError(outcome.error or "DeepSeek CLI 只读侧聊未返回结果。")
+    return outcome.text
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", choices=["readonly", "code"], default="readonly")
@@ -96,6 +126,9 @@ def main():
     if not key or endpoint.scheme != "https" or not (endpoint.hostname or "").endswith(".maas.aliyuncs.com"):
         raise ValueError("请在 DeepSeek CLI 规则中绑定已保存密钥的百炼工作空间。")
     model = providers.Connection(protocol="openai", base_url=url, model=args.model, reasoning_effort=args.effort)
+    if os.getenv("FLOWPILOT_HARNESS_STANDALONE") == "1" and args.mode == "readonly":
+        worktree = os.getenv("FLOWPILOT_HARNESS_WORKTREE") or str(Path.cwd())
+        return run_standalone_readonly(model, key, prompt, worktree)
     aid = os.getenv("FP_DS_AGENT", "")
     tid = os.getenv("FP_DS_TASK", "")
     turn = os.getenv("FP_DS_TURN", "")

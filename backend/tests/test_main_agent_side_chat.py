@@ -6,7 +6,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import pytest
 
-import codex_main_agent
+import harness
 import main_agent_side_chat
 import main_agents
 
@@ -36,17 +36,26 @@ def side_chat(tmp_path, monkeypatch):
     main_agent_side_chat.register(app.router, lambda: nullcontext(db))
     calls = []
 
-    def run_turn(**kwargs):
+    def run_cli_harness(**kwargs):
         calls.append(kwargs)
-        return {"reply": f"侧聊回复 {len(calls)}", "external_session_id": "transient-thread"}
+        return harness.HarnessResult(
+            ok=True,
+            text=f"侧聊回复 {len(calls)}",
+            status="done",
+            exit_code=0,
+        )
 
-    monkeypatch.setattr(codex_main_agent, "run_turn", run_turn)
+    monkeypatch.setattr(harness, "run_cli_harness", run_cli_harness)
     with TestClient(app) as client:
         yield client, db, calls
     db.close()
 
 
 PATH = "/main-agents/a/side-chat"
+
+
+def _prompt_payload(prompt: str) -> dict:
+    return json.loads(prompt[prompt.index('{"requirement_title"'):])
 
 
 def test_side_chat_persists_isolated_turns_and_freezes_main_context(side_chat):
@@ -103,18 +112,27 @@ def test_side_chat_persists_isolated_turns_and_freezes_main_context(side_chat):
         "用中文回答", "侧聊回复 1", "继续细化", "侧聊回复 2",
     ]
 
+    worktree = db.execute(
+        "SELECT worktree_path FROM wb_main_agent WHERE id='a'"
+    ).fetchone()[0]
     for call in calls:
+        assert call["executor_id"] == "codex"
+        assert call["actor"] == "side_chat"
+        assert call["task_id"] == ""
+        assert call["turn_message_id"] == ""
         assert call["mode"] == "readonly"
-        assert call["ephemeral"] is True
-        assert call["tools"] == []
-        assert not call.get("conversation_only")
-        assert not call.get("external_session_id")
+        assert call["bind_runtime"] is False
+        assert call["worktree_path"] == worktree
         assert call["model"] == "test-model"
         assert call["reasoning_effort"] == "high"
-        assert "main-session" not in call["user_input"]
+        assert callable(call["on_process"])
+        assert "on_event" not in call
+        assert main_agent_side_chat.SIDE_CHAT_RULES in call["prompt"]
+        assert "只读" in call["prompt"]
+        assert "main-session" not in call["prompt"]
 
-    first_payload = json.loads(calls[0]["user_input"])
-    second_payload = json.loads(calls[1]["user_input"])
+    first_payload = _prompt_payload(calls[0]["prompt"])
+    second_payload = _prompt_payload(calls[1]["prompt"])
     assert first_payload["requirement_title"] == "中文需求"
     assert first_payload["content"] == "用中文回答"
     assert first_payload["side_chat_history"] == []
@@ -124,7 +142,7 @@ def test_side_chat_persists_isolated_turns_and_freezes_main_context(side_chat):
     assert "仅主会话的工作记忆" in first_payload["main_context"]["context_text"]
     assert "中文需求" in first_payload["main_context"]["context_text"]
     assert second_payload["main_context"] == first_payload["main_context"]
-    assert "侧聊创建后新增的主会话消息" not in calls[1]["user_input"]
+    assert "侧聊创建后新增的主会话消息" not in calls[1]["prompt"]
     assert second_payload["side_chat_history"] == [
         {"role": "user", "content": "用中文回答"},
         {"role": "assistant", "content": "侧聊回复 1"},
@@ -141,30 +159,108 @@ def test_side_chat_removes_api_mode_and_rejects_invalid_requests(side_chat):
     }).status_code == 422
     assert client.post("/main-agents/missing/side-chat", json={"content": "问题"}).status_code == 404
     assert client.get("/main-agents/missing/side-chat").status_code == 404
-    db.execute("UPDATE wb_main_agent SET executor_id='agy' WHERE id='a'")
+    db.execute("UPDATE wb_main_agent SET executor_kind='api', executor_id='aliyun' WHERE id='a'")
     assert client.post(PATH, json={"content": "问题"}).status_code == 409
-    db.execute("UPDATE wb_main_agent SET executor_id='codex', archived_at='now' WHERE id='a'")
+    db.execute(
+        "UPDATE wb_main_agent SET executor_kind='offline', executor_id='offline' WHERE id='a'"
+    )
+    assert client.post(PATH, json={"content": "问题"}).status_code == 409
+    db.execute(
+        "UPDATE wb_main_agent SET executor_kind='cli', executor_id='codex', archived_at='now' WHERE id='a'"
+    )
     assert client.post(PATH, json={"content": "问题"}).status_code == 409
     assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("executor_id", "expected_base"),
+    [
+        ("codex@local", "codex"),
+        ("claude@local", "claude"),
+        ("agy@local", "agy"),
+        ("flowpilot-deepseek", "flowpilot-deepseek"),
+        ("custom:demo", "custom:demo"),
+    ],
+)
+def test_side_chat_uses_generic_cli_harness_for_any_cli(side_chat, executor_id, expected_base):
+    client, db, calls = side_chat
+    db.execute("UPDATE wb_main_agent SET executor_id=? WHERE id='a'", (executor_id,))
+    db.commit()
+
+    response = client.post(PATH, json={"content": "测试通用 CLI"})
+    assert response.status_code == 200, response.text
+    assert response.json() == {"reply": "侧聊回复 1"}
+    assert len(calls) == 1
+    call = calls[0]
+    assert call["executor_id"] == expected_base
+    assert call["mode"] == "readonly"
+    assert call["bind_runtime"] is False
 
 
 def test_side_chat_can_retry_after_runtime_error_without_partial_messages(side_chat, monkeypatch):
     client, db, run_calls = side_chat
     before_side = list(db.iterdump())
-    run_turn = codex_main_agent.run_turn
+    ok_runner = harness.run_cli_harness
 
     def fail(**kwargs):
-        raise codex_main_agent.MainAgentTurnError("执行失败，api_key=private-value")
+        return harness.HarnessResult(
+            ok=False,
+            text="",
+            status="failed",
+            exit_code=1,
+            error="执行失败，api_key=private-value",
+        )
 
-    monkeypatch.setattr(codex_main_agent, "run_turn", fail)
+    monkeypatch.setattr(harness, "run_cli_harness", fail)
     response = client.post(PATH, json={"content": "问题"})
     assert response.status_code == 502
     assert "private-value" not in response.text
     assert list(db.iterdump()) == before_side
 
-    monkeypatch.setattr(codex_main_agent, "run_turn", run_turn)
+    monkeypatch.setattr(harness, "run_cli_harness", ok_runner)
     assert client.post(PATH, json={"content": "问题"}).json() == {"reply": "侧聊回复 1"}
     assert len(run_calls) == 1
     assert db.execute(
         "SELECT COUNT(*) FROM wb_main_agent_side_chat_message WHERE agent_id='a'"
     ).fetchone()[0] == 2
+
+
+def test_side_chat_returns_timeout_without_saving(side_chat, monkeypatch):
+    client, db, _ = side_chat
+    before_side = list(db.iterdump())
+
+    def timeout(**kwargs):
+        return harness.HarnessResult(
+            ok=False,
+            text="",
+            status="failed",
+            exit_code=-1,
+            error="CLI 执行超时 (1s)",
+            metadata={"timed_out": True},
+        )
+
+    monkeypatch.setattr(harness, "run_cli_harness", timeout)
+    response = client.post(PATH, json={"content": "问题"})
+    assert response.status_code == 504
+    assert list(db.iterdump()) == before_side
+
+
+def test_deepseek_side_chat_runs_readonly_sandbox(tmp_path, monkeypatch):
+    import deepseek_cli
+
+    captured = {}
+
+    def fake_run_api_harness(connection, api_key, messages, sandbox, **kwargs):
+        captured.update({
+            "messages": messages,
+            "sandbox": sandbox,
+            **kwargs,
+        })
+        return harness.HarnessResult(ok=True, text="只读答复")
+
+    monkeypatch.setattr(deepseek_cli.harness, "run_api_harness", fake_run_api_harness)
+    reply = deepseek_cli.run_standalone_readonly(None, "test-key", "只读问题", str(tmp_path))
+    assert reply == "只读答复"
+    assert captured["sandbox"].mode == "readonly"
+    assert captured["allow_commands"] is False
+    assert captured["messages"][-1] == {"role": "user", "content": "只读问题"}

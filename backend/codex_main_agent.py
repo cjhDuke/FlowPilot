@@ -19,7 +19,6 @@ from uuid import uuid4
 import codex_adapter
 from codex_rpc import (
     DEFERRED_SERVER_REQUEST,
-    DISABLED,
     MAIN_AGENT_DISABLED,
     MainAgentSession,
     ProtocolError,
@@ -194,7 +193,7 @@ def _sandbox_policy(worktree: str, mode: str) -> dict:
     raise MainAgentRuntimeError("主 Agent 权限模式无效。")
 
 
-def _process_args(binary: str, *, conversation_only: bool = False) -> list[str]:
+def _process_args(binary: str) -> list[str]:
     args = [
         binary,
         "app-server",
@@ -203,9 +202,7 @@ def _process_args(binary: str, *, conversation_only: bool = False) -> list[str]:
         "-c",
         "mcp_servers={}",
     ]
-    if conversation_only:
-        args.extend(["-c", "project_doc_max_bytes=0"])
-    for feature in (DISABLED if conversation_only else MAIN_AGENT_DISABLED):
+    for feature in MAIN_AGENT_DISABLED:
         args.extend(["--disable", feature])
     return args
 
@@ -352,7 +349,6 @@ def run_turn(
     reasoning_effort: str = "",
     image_paths: list[str] | None = None,
     ephemeral: bool = False,
-    conversation_only: bool = False,
     timeout: float | None = None,
     binary: str = "",
     on_event=None,
@@ -366,8 +362,6 @@ def run_turn(
     env_overrides: dict[str, str] | None = None,
 ) -> dict:
     """Run one structured turn and return after a terminal event or interruption."""
-    if conversation_only and (mode != "readonly" or not ephemeral or external_session_id or tools):
-        raise MainAgentRuntimeError("侧边聊天需要独立的临时只读会话。")
     if mode not in ("readonly", "code", "full"):
         raise MainAgentRuntimeError("主 Agent 权限模式无效。")
     worktree_path = Path(worktree)
@@ -712,7 +706,7 @@ def run_turn(
         if env_overrides:
             proc_env.update({str(k): str(v) for k, v in env_overrides.items() if str(k).strip()})
         process = factory(
-            _process_args(executable, conversation_only=conversation_only),
+            _process_args(executable),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -811,8 +805,6 @@ def run_turn(
                 thread_result, mode=mode, cwd=worktree_text,
                 allow_ephemeral=ephemeral,
             )
-            if conversation_only and thread_result["thread"].get("ephemeral") is not True:
-                raise ProtocolError("Codex 未确认侧边聊天使用临时线程。")
             if current_cancelled():
                 raise MainAgentCancelled("主 Agent 执行已取消。")
             state["thread_id"] = thread_id

@@ -1714,6 +1714,7 @@ export function createMainAgents(React, glass, Choice) {
     const fileInputRef = useRef(null)
     const [drafts, setDrafts] = useState({})
     const [cancelling, setCancelling] = useState(false)
+    const [cancellingPendingId, setCancellingPendingId] = useState('')
     const [answeringQuestion, setAnsweringQuestion] = useState('')
     const [quickReplyBusy, setQuickReplyBusy] = useState('')
     const [selectionBusy, setSelectionBusy] = useState('')
@@ -2445,6 +2446,26 @@ export function createMainAgents(React, glass, Choice) {
       if (accepted) await Promise.all([loadDetail(selectedId, true), loadAgents('', true)])
     }
 
+    async function cancelPendingMessage(message) {
+      if (!selectedId || !message?.id || message.delivery !== 'queue' || cancellingPendingId) return
+      const agentId = selectedId
+      const messageId = message.id
+      setCancellingPendingId(messageId)
+      setError('')
+      try {
+        await request(
+          `/main-agents/${encodeURIComponent(agentId)}/pending-messages/${encodeURIComponent(messageId)}`,
+          {method: 'DELETE'},
+        )
+        if (selectedRef.current === agentId) setNotice('已撤销这条排队消息。')
+      } catch (problem) {
+        if (selectedRef.current === agentId) setError(problem.message || String(problem))
+      } finally {
+        if (selectedRef.current === agentId) await loadDetail(agentId, true)
+        setCancellingPendingId('')
+      }
+    }
+
     async function answerUserInput(promptId, answers) {
       if (!selectedId || !promptId || answeringQuestion) return false
       const agentId = selectedId
@@ -2914,9 +2935,11 @@ export function createMainAgents(React, glass, Choice) {
     const busy = selectedActivity.busy
     const cancellingNow = cancelling || selectedActivity.cancelling
     const archived = Boolean(selected?.archived)
+    const currentExecutor = executors[selected?.executor_kind]?.find(item => item.id === selected.executor_id)
     const sideChatAvailable = Boolean(
       selected
-      && selected.harness_type === 'codex_app_server'
+      && selected.executor_kind === 'cli'
+      && currentExecutor?.available !== false
       && !selected.workspace_released
       && selected.workspace_exists !== false
       && !archived
@@ -2935,7 +2958,6 @@ export function createMainAgents(React, glass, Choice) {
       const timer = setTimeout(() => setNotice(''), 4500)
       return () => clearTimeout(timer)
     }, [notice])
-    const currentExecutor = executors[selected?.executor_kind]?.find(item => item.id === selected.executor_id)
     const needsExecutor = !currentExecutor || currentExecutor.available === false
     const permissionModes = selected?.execution_modes || currentExecutor?.execution_modes || []
     const openSetup = () => {
@@ -3172,7 +3194,7 @@ export function createMainAgents(React, glass, Choice) {
                   disabled: !sideChatAvailable,
                   title: sideChatAvailable
                     ? '在右侧打开或收起侧边聊天'
-                    : '侧边聊天仅支持可用的 Codex CLI 主 Agent',
+                    : '侧边聊天需要可用且绑定工作树的 CLI 主 Agent',
                   onClick: () => setSideChatId(current => current === selected.id ? '' : selected.id),
                 }, sideChatId === selected.id ? '收起侧边聊天' : '侧边聊天'),
                 (selected.executor_kind || archived) && h(SegmentedControl, {
@@ -3492,10 +3514,26 @@ export function createMainAgents(React, glass, Choice) {
                   },
                 },
                   dragActive && h('div', {className: 'ma-drop-hint'}, '松开以上传附件（支持图片、PDF、DOCX、PPTX、XLSX、TXT 等）'),
-                  pendingMessages.length > 0 && h('details', null,
+                  pendingMessages.length > 0 && h('details', {className: 'ma-pending'},
                     h('summary', null, pendingSummaryLabel(pendingMessages, busy, liveSteer)),
-                    h('ol', null, pendingMessages.map(message => h('li', {key: message.id},
-                      message.delivery === 'queue' ? '排队 · ' : '', message.content)))),
+                    h('ol', {className: 'ma-pending-list'}, pendingMessages.map(message => h('li', {
+                      key: message.id,
+                      className: 'ma-pending-item',
+                    },
+                      h('span', {className: 'ma-pending-text'},
+                        message.delivery === 'queue' && h('em', {className: 'ma-pending-tag'}, '排队'),
+                        message.content || '仅附件消息'),
+                      message.delivery === 'queue' && h('button', {
+                        type: 'button',
+                        className: 'ma-pending-cancel',
+                        disabled: Boolean(cancellingPendingId) || archived || selected.workspace_released,
+                        'aria-label': '撤销这条排队消息',
+                        onClick: event => {
+                          event.preventDefault()
+                          event.stopPropagation()
+                          cancelPendingMessage(message)
+                        },
+                      }, cancellingPendingId === message.id ? '撤销中…' : '撤销'))))),
                   busy && h('div', {className: 'ma-thinking ma-live', role: 'status'},
                     h('i', null), h('i', null), h('i', null),
                     h('span', null, selectedActivity.cancelling ? '正在取消执行'
