@@ -1,12 +1,7 @@
-"""Pending inputs and execution settings for requirement-bound main agents."""
+"""Pending inputs for requirement-bound main agents."""
 
 import json
-import logging
-import os
 
-
-DEFAULT_TIMEOUT = 1800
-TIMEOUT_ENV = "FLOWPILOT_MAIN_AGENT_TIMEOUT"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS wb_main_agent_followup(
@@ -21,33 +16,39 @@ CREATE INDEX IF NOT EXISTS idx_wb_main_agent_followup_agent
 """
 
 
-def timeout_seconds() -> int:
-    raw = os.environ.get(TIMEOUT_ENV, "")
-    if not raw.strip():
-        return DEFAULT_TIMEOUT
-    try:
-        value = int(raw)
-    except ValueError:
-        value = 0
-    if 1 <= value <= 86400:
-        return value
-    logging.getLogger(__name__).warning("%s must be 1–86400 seconds; using %s", TIMEOUT_ENV, DEFAULT_TIMEOUT)
-    return DEFAULT_TIMEOUT
-
-
 def pending_messages(conn, agent_id: str) -> list[dict]:
-    return [dict(row) for row in conn.execute(
-        "SELECT id, content, created FROM wb_main_agent_followup WHERE agent_id=? ORDER BY rowid",
+    items = []
+    rows = conn.execute(
+        "SELECT id, content, created, metadata FROM wb_main_agent_followup "
+        "WHERE agent_id=? ORDER BY rowid",
         (agent_id,),
-    )]
+    )
+    for row in rows:
+        item = {"id": row["id"], "content": row["content"], "created": row["created"]}
+        try:
+            metadata = json.loads(row["metadata"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            metadata = {}
+        if isinstance(metadata, dict) and metadata.get("delivery") == "queue":
+            item["delivery"] = "queue"
+        items.append(item)
+    return items
 
 
 def next_pending(conn, agent_id: str) -> dict | None:
-    row = conn.execute(
-        "SELECT * FROM wb_main_agent_followup WHERE agent_id=? ORDER BY rowid LIMIT 1",
+    rows = conn.execute(
+        "SELECT * FROM wb_main_agent_followup WHERE agent_id=? ORDER BY rowid",
         (agent_id,),
-    ).fetchone()
-    return dict(row) if row else None
+    )
+    for row in rows:
+        try:
+            metadata = json.loads(row["metadata"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            metadata = {}
+        if isinstance(metadata, dict) and metadata.get("delivery") == "queue":
+            continue
+        return dict(row)
+    return None
 
 
 def complete_steer(

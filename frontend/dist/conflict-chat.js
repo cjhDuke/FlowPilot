@@ -170,13 +170,13 @@ export function createConflictChat(React, {Button}) {
             : [session.cli_id, session.model, last?.title || '正在处理冲突'].filter(Boolean).join(' · '))),
       h('textarea', {
         rows: 2, value: draft, disabled, 'aria-label': '给冲突合并 Agent 补充说明',
-        placeholder: '补充测试命令或合并要求（可选）',
+        placeholder: '补充测试命令或合并要求（可选，Enter 发送，Shift+Enter 换行）',
         onChange: event => onDraft(event.target.value),
         onKeyDown: event => {
-          if ((event.ctrlKey || event.metaKey) && event.key === 'Enter' && !event.nativeEvent.isComposing) {
-            event.preventDefault()
-            event.currentTarget.form?.requestSubmit()
-          }
+          if (event.key !== 'Enter' || event.shiftKey || event.altKey
+            || event.nativeEvent.isComposing || event.keyCode === 229) return
+          event.preventDefault()
+          event.currentTarget.form?.requestSubmit()
         },
       }),
       h('div', {className: 'ma-composer-foot'},

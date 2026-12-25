@@ -944,6 +944,7 @@ class MessageCreate(BaseModel):
     content: str = Field(default="", max_length=12000)
     attachment_ids: list[str] = Field(default_factory=list)
     reasoning_effort: str | None = Field(default=None, max_length=40)
+    delivery: str = Field(default="", pattern="^(|steer|queue)$")
 
 
 class UserInputAnswerPayload(BaseModel):
@@ -5356,7 +5357,7 @@ def _run_codex_cli_main_loop(
     message_id: str,
     messages: list[dict],
     *,
-    timeout: float,
+    timeout: float | None = None,
     cancel_check=None,
     on_process=None,
 ) -> tuple[str, dict]:
@@ -5917,7 +5918,6 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
             except HTTPException as exc:
                 raise ValueError(f"工作区校验失败：{exc.detail}") from exc
             before_snapshot = _snapshot_workspace_files(worktree_path)
-            timeout = followups.timeout_seconds()
             dialogue = _recent_dialogue(messages)
             if executor_kind == "api":
                 raise ValueError("模型 API 不能作为主 Agent 执行器，请改选 CLI 执行器。")
@@ -5940,7 +5940,7 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                     agent,
                     message_id,
                     messages,
-                    timeout=timeout,
+                    timeout=None,
                     cancel_check=is_cancelled,
                     on_process=on_process,
                 )
@@ -5977,7 +5977,7 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                             model=model,
                             reasoning_effort=reasoning_effort,
                             env_overrides=_resolve_cli_api_env(cli_conn, executor_id),
-                            timeout=timeout,
+                            timeout=None,
                             conn=cli_conn,
                             on_event=lambda ev: _record_harness_event(connect, ev),
                             on_process=on_process,
@@ -8081,6 +8081,12 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                         raise HTTPException(409, "会话状态已变化，请刷新后重新发送。")
                 else:
                     queue_id = str(agent.get("queue_id") or "")
+                if not busy:
+                    delivery = "start"
+                elif harness_type == HARNESS_CODEX and payload.delivery != "queue":
+                    delivery = "steer"
+                else:
+                    delivery = "queue"
                 bound_attachments: list[dict] = []
                 if attachment_ids:
                     try:
@@ -8090,6 +8096,8 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                     except ValueError as exc:
                         raise HTTPException(400, str(exc)) from None
                 metadata: dict = {"reasoning_effort": reasoning_effort}
+                if delivery == "queue":
+                    metadata["delivery"] = "queue"
                 if bound_attachments:
                     metadata["attachments"] = [_public_attachment(item) for item in bound_attachments]
                 conn.execute(
@@ -8139,11 +8147,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             "queue_id": queue_id,
             "status": "queued",
             "followup": busy,
-            "delivery": (
-                "steer" if busy and harness_type == HARNESS_CODEX
-                else "queue" if busy
-                else "start"
-            ),
+            "delivery": delivery,
         }
 
     def cancel_turns(agent_id: str, expected_queue_id: str = ""):

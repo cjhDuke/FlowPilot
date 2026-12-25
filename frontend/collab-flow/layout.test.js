@@ -1,6 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert';
-import { normalizeMainState, normalizeSubTaskState, normalizeConflictState, matchRelatedConflicts, buildOverviewGraph, buildFocusedFlowGraph } from './layout.js';
+import {
+  normalizeMainState,
+  normalizeSubTaskState,
+  normalizeConflictState,
+  matchRelatedConflicts,
+  buildOverviewGraph,
+  buildFocusedFlowGraph,
+  buildExpandedGraph,
+  calculateInitialViewport,
+  getGraphBounds,
+} from './layout.js';
 
 test('normalizeMainState correctly classifies states', () => {
   assert.deepEqual(normalizeMainState({ status: 'running' }), { tone: 'running', label: '执行中' });
@@ -76,4 +86,98 @@ test('buildFocusedFlowGraph orders dependent tasks topologically with generous s
   assert.ok(byId.get('sub:t3').position.y > byId.get('sub:t2').position.y + 200);
   assert.ok(edges.some(e => e.source === 'sub:t1' && e.target === 'sub:t2' && e.type === 'default'));
   assert.ok(edges.some(e => e.source === 'sub:t2' && e.target === 'sub:t3' && e.type === 'default'));
+});
+
+test('calculateInitialViewport chooses zoom from layout and actual canvas size', () => {
+  const agents = [
+    { id: 1, status: 'running', title: 'One' },
+    { id: 2, status: 'done', title: 'Two' },
+    { id: 3, status: 'waiting', title: 'Three' },
+  ];
+  const overview = buildOverviewGraph(agents, []);
+  const smallCanvas = calculateInitialViewport(overview.nodes, { width: 600, height: 400 }, { maxZoom: 1 });
+  const largeCanvas = calculateInitialViewport(overview.nodes, { width: 1600, height: 1000 }, { maxZoom: 1 });
+  assert.equal(smallCanvas.fitted, true);
+  assert.equal(largeCanvas.fitted, true);
+  assert.ok(smallCanvas.zoom > 0 && smallCanvas.zoom <= 1);
+  assert.ok(largeCanvas.zoom > smallCanvas.zoom, 'larger canvas should use a larger zoom for the same layout');
+  assert.ok(Number.isFinite(smallCanvas.x) && Number.isFinite(smallCanvas.y));
+
+  const expandedAgents = agents.map(agent => ({
+    ...agent,
+    context_packet: {
+      tasks: Array.from({ length: 8 }, (_, index) => ({
+        id: `t-${agent.id}-${index}`,
+        status: index === 0 ? 'running' : 'done',
+        title: `Task ${index}`,
+      })),
+    },
+  }));
+  const expanded = buildExpandedGraph(expandedAgents, []);
+  const expandedViewport = calculateInitialViewport(expanded.nodes, { width: 1200, height: 720 }, { maxZoom: 1 });
+  const overviewViewport = calculateInitialViewport(
+    buildOverviewGraph(expandedAgents, []).nodes,
+    { width: 1200, height: 720 },
+    { maxZoom: 1 },
+  );
+  assert.equal(expandedViewport.fitted, true);
+  assert.ok(expandedViewport.zoom < overviewViewport.zoom, 'dense expanded layout should zoom out further');
+});
+
+test('buildExpandedGraph shows every main agent and all of its subagents at once', () => {
+  const agents = [
+    {
+      id: 1,
+      status: 'running',
+      title: 'Main One',
+      context_packet: {
+        tasks: [
+          { id: 't1', status: 'running', title: 'Sub 1' },
+          { id: 't2', status: 'done', title: 'Sub 2', depends_on: ['t1'] },
+        ],
+      },
+    },
+    {
+      id: 2,
+      status: 'waiting',
+      title: 'Main Two',
+      context_packet: {
+        tasks: [{ id: 't1', status: 'queued', title: 'Shared task id' }],
+      },
+    },
+  ];
+  const conflicts = [{ id: 'c1', requirement_id: undefined, title: 'Conflict' }];
+  const { nodes, edges } = buildExpandedGraph(agents, conflicts);
+
+  const mainNodes = nodes.filter(node => node.type === 'mainAgentNode');
+  const subNodes = nodes.filter(node => node.type === 'subAgentNode');
+  assert.equal(mainNodes.length, 2);
+  assert.equal(subNodes.length, 3, 'all subagents across all main agents should be present');
+  assert.ok(mainNodes.every(node => node.data.expandedAll === true));
+  assert.equal(new Set(subNodes.map(node => node.id)).size, 3, 'task node ids must stay unique across groups');
+  assert.ok(edges.some(edge => edge.source === 'main:1' && edge.target === 'sub:1:t1'));
+  assert.ok(edges.some(edge => edge.source === 'sub:1:t1' && edge.target === 'sub:1:t2'));
+  assert.ok(edges.some(edge => edge.source === 'main:2' && edge.target === 'sub:2:t1'));
+
+  const nodeIds = new Set(nodes.map(node => node.id));
+  assert.ok(edges.every(edge => nodeIds.has(edge.source) && nodeIds.has(edge.target)));
+
+  const groupBounds = (agentId) => getGraphBounds(nodes.filter(node =>
+    node.id === `main:${agentId}` || node.id.startsWith(`sub:${agentId}:`)));
+  const first = groupBounds(1);
+  const second = groupBounds(2);
+  const separated = first.maxX < second.minX || second.maxX < first.minX
+    || first.maxY < second.minY || second.maxY < first.minY;
+  assert.ok(separated, 'main agent groups should not overlap');
+});
+
+test('buildExpandedGraph handles agents without tasks and empty input safely', () => {
+  assert.deepEqual(buildExpandedGraph([], []), { nodes: [], edges: [] });
+  const { nodes, edges } = buildExpandedGraph([
+    { id: 1, status: 'idle', title: 'No Tasks' },
+    { id: 2, status: 'done', title: 'Also Empty' },
+  ], []);
+  assert.equal(nodes.length, 2);
+  assert.equal(edges.length, 0);
+  assert.ok(nodes.every(node => node.type === 'mainAgentNode'));
 });

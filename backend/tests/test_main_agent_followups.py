@@ -59,7 +59,6 @@ def wait_for_queue_status(connect, queue_id, status):
 
 def test_followups_run_in_order_on_the_same_codex_thread(tmp_path, monkeypatch):
     client, path = setup_session(tmp_path, monkeypatch)
-    monkeypatch.setenv(main_agent_followups.TIMEOUT_ENV, "2001")
     started, release = threading.Event(), threading.Event()
     calls = []
 
@@ -87,7 +86,11 @@ def test_followups_run_in_order_on_the_same_codex_thread(tmp_path, monkeypatch):
     finally:
         release.set()
     detail = wait_for_status(client, path, "waiting")
-    assert calls == [("第一条", "", 2001, "low"), ("补充二", "thread", 2001, "high"), ("补充三", "thread", 2001, "low")]
+    assert calls == [
+        ("第一条", "", None, "low"),
+        ("补充二", "thread", None, "high"),
+        ("补充三", "thread", None, "low"),
+    ]
     assert [item["content"] for item in detail["messages"]] == [
         "第一条", "回复 第一条", "补充二", "回复 补充二", "补充三", "回复 补充三",
     ]
@@ -159,6 +162,196 @@ def test_followup_is_steered_into_active_codex_turn(tmp_path, monkeypatch):
     assert detail["messages"][1]["metadata"]["external_turn_id"] == "turn-1"
 
 
+def test_explicit_queue_waits_for_current_codex_turn_and_runs_in_order(tmp_path, monkeypatch):
+    client, path = setup_session(tmp_path, monkeypatch)
+    started, release = threading.Event(), threading.Event()
+    calls = []
+    steer_checks = []
+
+    def run_turn(**kwargs):
+        calls.append(kwargs["user_input"])
+        if kwargs["user_input"] == "第一条":
+            started.set()
+            assert release.wait(5)
+            steer_checks.append(kwargs["next_steer"]("thread", "turn-1"))
+        return {"external_session_id": "thread", "reply": f"回复 {kwargs['user_input']}"}
+
+    monkeypatch.setattr(codex_main_agent, "run_turn", run_turn)
+    first = client.post(path + "/messages", json={"content": "第一条"})
+    assert first.status_code == 202, first.text
+    try:
+        assert started.wait(5)
+        for content in ("排队一", "排队二"):
+            response = client.post(path + "/messages", json={"content": content, "delivery": "queue"})
+            assert response.status_code == 202, response.text
+            assert response.json()["followup"] is True
+            assert response.json()["delivery"] == "queue"
+            assert response.json()["queue_id"] == first.json()["queue_id"]
+        detail = client.get(path).json()
+        assert [item["content"] for item in detail["pending_messages"]] == ["排队一", "排队二"]
+        assert [item.get("delivery") for item in detail["pending_messages"]] == ["queue", "queue"]
+        assert len(calls) == 1
+    finally:
+        release.set()
+    detail = wait_for_status(client, path, "waiting")
+    assert steer_checks == [None]
+    assert calls == ["第一条", "排队一", "排队二"]
+    assert [item["content"] for item in detail["messages"]] == [
+        "第一条", "回复 第一条", "排队一", "回复 排队一", "排队二", "回复 排队二",
+    ]
+    assert detail["pending_messages"] == []
+
+
+def test_explicit_steer_skips_queued_rows_and_joins_active_codex_turn(tmp_path, monkeypatch):
+    client, path = setup_session(tmp_path, monkeypatch)
+    started, release = threading.Event(), threading.Event()
+    calls = []
+    steered_ids = []
+
+    def run_turn(**kwargs):
+        calls.append(kwargs["user_input"])
+        if kwargs["user_input"] == "第一条":
+            started.set()
+            deadline = monotonic() + 5
+            while monotonic() < deadline:
+                candidate = kwargs["next_steer"]("thread", "turn-1")
+                if candidate:
+                    steered_ids.append(candidate["id"])
+                    kwargs["on_steered"](
+                        candidate,
+                        "thread",
+                        "turn-1",
+                        {"turnId": "turn-1"},
+                    )
+                    break
+                sleep(0.01)
+            assert release.wait(5)
+        return {
+            "external_session_id": "thread",
+            "external_turn_id": "turn-1",
+            "reply": f"回复 {kwargs['user_input']}",
+        }
+
+    monkeypatch.setattr(codex_main_agent, "run_turn", run_turn)
+    first = client.post(path + "/messages", json={"content": "第一条"})
+    assert first.status_code == 202, first.text
+    try:
+        assert started.wait(5)
+        queued = client.post(path + "/messages", json={"content": "先排队", "delivery": "queue"})
+        assert queued.status_code == 202, queued.text
+        assert queued.json()["delivery"] == "queue"
+        steered = client.post(path + "/messages", json={"content": "显式接续", "delivery": "steer"})
+        assert steered.status_code == 202, steered.text
+        assert steered.json()["followup"] is True
+        assert steered.json()["delivery"] == "steer"
+        assert steered.json()["queue_id"] == first.json()["queue_id"]
+        deadline = monotonic() + 5
+        while monotonic() < deadline:
+            detail = client.get(path).json()
+            if any(item["content"] == "显式接续" for item in detail["messages"]):
+                break
+            sleep(0.02)
+        else:
+            raise AssertionError(detail)
+        assert [item["content"] for item in detail["pending_messages"]] == ["先排队"]
+        assert detail["pending_messages"][0].get("delivery") == "queue"
+        assert [item["content"] for item in detail["messages"]] == ["第一条", "显式接续"]
+        assert not any(item["content"] == "先排队" for item in detail["messages"])
+    finally:
+        release.set()
+    detail = wait_for_status(client, path, "waiting")
+    assert len(steered_ids) == 1
+    assert calls == ["第一条", "先排队"]
+    assert [item["content"] for item in detail["messages"]] == [
+        "第一条", "显式接续", "回复 第一条", "先排队", "回复 先排队",
+    ]
+    steered_message = next(item for item in detail["messages"] if item["content"] == "显式接续")
+    assert steered_message["metadata"]["event"] == "steered"
+    queued_message = next(item for item in detail["messages"] if item["content"] == "先排队")
+    assert queued_message["metadata"]["delivery"] == "queue"
+    assert detail["pending_messages"] == []
+
+
+def test_idle_queue_and_steer_requests_start_immediately(tmp_path, monkeypatch):
+    client, path = setup_session(tmp_path, monkeypatch)
+    calls = []
+
+    def run_turn(**kwargs):
+        calls.append(kwargs["user_input"])
+        return {"external_session_id": "thread", "reply": f"回复 {kwargs['user_input']}"}
+
+    monkeypatch.setattr(codex_main_agent, "run_turn", run_turn)
+    for content, delivery in (("空闲排队", "queue"), ("空闲直发", "steer"), ("空闲默认", "")):
+        response = client.post(path + "/messages", json={"content": content, "delivery": delivery})
+        assert response.status_code == 202, response.text
+        assert response.json()["followup"] is False
+        assert response.json()["delivery"] == "start"
+        wait_for_status(client, path, "waiting")
+    assert calls == ["空闲排队", "空闲直发", "空闲默认"]
+
+    invalid = client.post(path + "/messages", json={"content": "非法模式", "delivery": "later"})
+    assert invalid.status_code == 422
+
+
+def test_non_codex_busy_steer_downgrades_to_queue_and_runs_in_order(tmp_path, monkeypatch):
+    client, path = setup_session(tmp_path, monkeypatch, executor="test-cli")
+    started, release = threading.Event(), threading.Event()
+    calls = []
+    monkeypatch.setattr(main_agents.harness, "cli_supports_mcp", lambda executor: False)
+
+    def run_cli_harness(**kwargs):
+        with client.app.state.connect() as conn:
+            content = conn.execute(
+                "SELECT content FROM wb_main_agent_message WHERE id=?",
+                (kwargs["turn_message_id"],),
+            ).fetchone()["content"]
+        calls.append(content)
+        if len(calls) == 1:
+            started.set()
+            assert release.wait(5)
+        return main_agents.harness.HarnessResult(ok=True, text=f"回复 {content}")
+
+    monkeypatch.setattr(main_agents.harness, "run_cli_harness", run_cli_harness)
+    first = client.post(path + "/messages", json={"content": "第一条"})
+    assert first.status_code == 202, first.text
+    assert first.json()["delivery"] == "start"
+    try:
+        assert started.wait(5)
+        for content, delivery in (("显式直发", "steer"), ("显式排队", "queue"), ("默认补发", "")):
+            response = client.post(path + "/messages", json={"content": content, "delivery": delivery})
+            assert response.status_code == 202, response.text
+            assert response.json()["followup"] is True
+            assert response.json()["delivery"] == "queue"
+            assert response.json()["queue_id"] == first.json()["queue_id"]
+    finally:
+        release.set()
+    detail = wait_for_status(client, path, "waiting")
+    assert calls == ["第一条", "显式直发", "显式排队", "默认补发"]
+    assert detail["pending_messages"] == []
+
+
+def test_queue_marker_only_skips_in_next_pending_not_take_next(tmp_path, monkeypatch):
+    client, _path = setup_session(tmp_path, monkeypatch)
+    with client.app.state.connect() as conn:
+        conn.executemany(
+            "INSERT INTO wb_main_agent_followup(id, agent_id, content, created, metadata) "
+            "VALUES(?, 'agent', ?, '', ?)",
+            [
+                ("queue-1", "排队一", '{"delivery": "queue"}'),
+                ("queue-2", "排队二", '{"delivery": "queue"}'),
+                ("steer-1", "接续一", "{}"),
+            ],
+        )
+        assert main_agent_followups.next_pending(conn, "agent")["id"] == "steer-1"
+        assert main_agent_followups.take_next(conn, "agent") == "queue-1"
+        assert main_agent_followups.next_pending(conn, "agent")["id"] == "steer-1"
+        assert main_agent_followups.take_next(conn, "agent") == "queue-2"
+        assert main_agent_followups.next_pending(conn, "agent")["id"] == "steer-1"
+        assert main_agent_followups.take_next(conn, "agent") == "steer-1"
+        assert main_agent_followups.next_pending(conn, "agent") is None
+        conn.commit()
+
+
 def test_cancel_waits_for_runner_and_cancels_pending_messages(tmp_path, monkeypatch):
     client, path = setup_session(tmp_path, monkeypatch)
     started, release = threading.Event(), threading.Event()
@@ -195,7 +388,6 @@ def test_cancel_waits_for_runner_and_cancels_pending_messages(tmp_path, monkeypa
 
 def test_oneshot_timeout_with_partial_output_is_reported_as_timeout(tmp_path, monkeypatch):
     client, path = setup_session(tmp_path, monkeypatch, executor="test-cli")
-    monkeypatch.setenv(main_agent_followups.TIMEOUT_ENV, "2400")
     monkeypatch.setattr(main_agents.harness, "cli_supports_mcp", lambda executor: False)
     observed = []
 
@@ -212,7 +404,7 @@ def test_oneshot_timeout_with_partial_output_is_reported_as_timeout(tmp_path, mo
     )
     assert "测试 CLI 超时" in queue["error"]
     detail = wait_for_status(client, path, "error")
-    assert observed == [2400]
+    assert observed == [None]
     assert detail["run_status"] == "timeout"
     assert detail["messages"][-1]["content"] == "主 Agent 执行超时：测试 CLI 超时"
 
@@ -462,14 +654,6 @@ def test_restart_retains_pending_inputs_in_order(tmp_path, monkeypatch):
     detail = wait_for_status(client, path, "waiting")
     assert calls == ["重启前的补充", "重启前的第二条补充", "重启后的新消息"]
     assert not detail["pending_messages"]
-
-
-def test_timeout_configuration_defaults_and_rejects_invalid_values(monkeypatch):
-    monkeypatch.delenv(main_agent_followups.TIMEOUT_ENV, raising=False)
-    assert main_agent_followups.timeout_seconds() == 1800
-    for value in ("oops", "0", "86401"):
-        monkeypatch.setenv(main_agent_followups.TIMEOUT_ENV, value)
-        assert main_agent_followups.timeout_seconds() == 1800
 
 
 def test_followup_while_busy_keeps_active_queue_id(tmp_path, monkeypatch):
