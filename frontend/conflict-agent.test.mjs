@@ -119,6 +119,8 @@ test('批次创建默认逐条验收，自动合并仅对本次生效', async t 
     assert.equal(sent.at(-1).merge_mode, mode)
     assert.equal(sent.at(-1).repo, 'D:/项目 A')
     assert.deepEqual(sent.at(-1).pr_numbers, [4])
+    assert.equal(sent.at(-1).watch_new_prs, false)
+    assert.equal(sent.at(-1).parallel_prepare, false)
   }
   await page.draw()
   assert.equal(page.input('manual').checked, true)

@@ -25,6 +25,10 @@ export function conflictStatusLabel(status) {
     failed: '失败',
     cancelled: '已取消',
     merged_cleaned: '已合并清理',
+    waiting: '等待处理',
+    awaiting: '待验收',
+    abandoned: '已放弃',
+    watching: '持续发现新 PR',
   }[status] || status || '待执行'
 }
 
@@ -104,6 +108,7 @@ const modes = {manual: '逐条人工验收', auto: '自动合并'}
 const actionNames = {pause: '暂停', resume: '恢复', retry: '重试', skip: '跳过', terminate: '终止批次'}
 const actions = {
   processing: ['pause', 'terminate'],
+  watching: ['pause', 'terminate'],
   waiting_acceptance: ['skip', 'terminate'],
   paused: ['resume', 'retry', 'skip', 'terminate'],
   failed: ['retry', 'skip', 'terminate'],
@@ -165,6 +170,8 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
     const [pullBusy, setPullBusy] = useState(false)
     const [batchBusy, setBatchBusy] = useState(false)
     const [mergeMode, setMergeMode] = useState('manual')
+    const [watchNewPrs, setWatchNewPrs] = useState(false)
+    const [parallelPrepare, setParallelPrepare] = useState(false)
     const [pending, setPending] = useState(null)
     const [pollError, setPollError] = useState('')
     const [selectedId, setSelectedId] = useState('')
@@ -253,6 +260,8 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       setSelectedPulls([])
       setBatchInstruction('')
       setMergeMode('manual')
+      setWatchNewPrs(false)
+      setParallelPrepare(false)
       setPullError('')
       setPullBusy(false)
       return () => {
@@ -431,7 +440,8 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
         : ids.filter(id => id !== number))
     }
     const startBatch = async () => {
-      if (!pullRepo || currentRepo.current !== pullRepo || !selectedPulls.length || batchBusy) return
+      if (!pullRepo || currentRepo.current !== pullRepo
+        || (!selectedPulls.length && !watchNewPrs) || batchBusy) return
       if (!autoTest || !autoPush) {
         setError('批量处理前请开启自动测试和“测试通过后 commit 并 push”。')
         return
@@ -457,13 +467,18 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
             provider_id: provider,
             model,
             reasoning_effort: effort,
+            watch_new_prs: watchNewPrs,
+            parallel_prepare: parallelPrepare,
           }),
         })
         if (currentRepo.current !== pullRepo) return refresh()
         setSelectedPulls([])
         setBatchInstruction('')
         setMergeMode('manual')
-        setNotice(`已创建 ${ordered.length} 条冲突处理会话 · ${modes[mergeMode]}`)
+        setWatchNewPrs(false)
+        setParallelPrepare(false)
+        setNotice(`已创建 ${ordered.length} 条冲突处理会话 · ${modes[mergeMode]}`
+          + (watchNewPrs ? ' · 持续发现后续 PR' : ''))
         setTimeout(() => setNotice(''), 5000)
         const first = result.session_id || result.batch?.current_session_id || result.sessions?.[0]?.id
         if (first && version === selection.current) await load(first, false, true)
@@ -942,7 +957,8 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
                   className: 'ca-pull-badge'
                     + (pull.mergeable_state === 'dirty' ? ' conflict' : ''),
                 }, pull.conflict_session
-                  ? conflictStatusLabel(pull.conflict_session.status)
+                  ? conflictStatusLabel(
+                    pull.conflict_session.lifecycle_state || pull.conflict_session.status)
                   : pull.mergeable_state === 'dirty' ? '有冲突' : '开放'),
                 h(Button, {
                   type: 'button', size: 'sm',
@@ -956,6 +972,14 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
               h('input', {type: 'radio', name: 'merge_mode', value, checked: mergeMode === value,
                 disabled: batchBusy, onChange: () => setMergeMode(value)}), label))),
           h('span', null, `已按勾选顺序选择 ${selectedPulls.length} 条`),
+          h('label', {className: 'ca-batch-option'},
+            h('input', {type: 'checkbox', checked: watchNewPrs,
+              disabled: batchBusy, onChange: event => setWatchNewPrs(event.target.checked)}),
+            '持续发现后续 PR'),
+          h('label', {className: 'ca-batch-option'},
+            h('input', {type: 'checkbox', checked: parallelPrepare,
+              disabled: batchBusy, onChange: event => setParallelPrepare(event.target.checked)}),
+            '并行准备独立工作树'),
           selectedPulls.length > 0 && h('input', {
             className: 'ca-batch-instruction', value: batchInstruction,
             'aria-label': '批次补充说明', placeholder: '批次补充说明（可选）',
@@ -963,7 +987,8 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
           }),
           h(Button, {
             type: 'button', variant: 'filled',
-            disabled: !pullRepo || !selectedPulls.length || batchBusy || !autoTest || !autoPush,
+            disabled: !pullRepo || (!selectedPulls.length && !watchNewPrs)
+              || batchBusy || !autoTest || !autoPush,
             onClick: startBatch,
           }, batchBusy ? '处理中…' : '开始批量处理')),
         h('p', {className: 'ca-mode-hint'}, !autoTest || !autoPush
@@ -1025,6 +1050,10 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
             settling && h('small', {role: 'status'}, '等待当前操作到达安全点并释放仓库锁。'),
             processing && h('small', {role: 'status'}, pendingAction
               ? `已请求${actionNames[pendingAction]}，等待安全点生效。` : '暂停或终止将在安全点生效。'),
+            detail.integration && h('small', {className: 'ca-integration-tree',
+              title: detail.integration.worktree_path},
+              `唯一集成工作树 · ${detail.integration.branch} · `
+              + `${String(detail.integration.head_sha || '').slice(0, 12) || '等待首次同步'}`),
             needsHelp && h('p', {role: 'alert', className: 'ca-error'},
               '批次待人工处理 · ', diagnostic || '请检查当前 PR 的测试结果和执行记录。'),
             h('details', {className: 'ca-fold', key: batch.id + batch.status, open: needsHelp || !actions[batch.status]},
@@ -1035,9 +1064,15 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
                   item.batch?.id === batch.id && item.pr_number === row.pr_number)
                 const state = {...related, ...row, triage: related?.triage || row.triage}
                 return h('article', {key: row.pr_number, className: 'ca-result'},
-                  h('strong', null, `PR #${row.pr_number} · ${conflictStatusLabel(row.status)}`),
+                  h('strong', null, `PR #${row.pr_number} · `
+                    + (row.lifecycle_label || conflictStatusLabel(row.status))),
                   h('span', {className: 'ca-batch-stage'}, '处理阶段 · ', conflictStageLabel(state)),
                   h('span', {className: 'ca-batch-lock'}, conflictLockLabel(state)),
+                  row.lifecycle_state === 'merged' || row.lifecycle_state === 'abandoned'
+                    ? h('span', null, row.worktree_retained
+                      ? '独立工作树保留'
+                      : '独立工作树已清理（分支与恢复引用已保留）')
+                    : null,
                   h('span', null, row.conflicts?.length ? '冲突文件 · ' + row.conflicts.join('、')
                     : ['pending', 'queued', 'draft', 'ready', 'skipped'].includes(row.status) ? '未记录冲突' : '无冲突'),
                   h('span', null, row.test_result || '暂无测试结果'),

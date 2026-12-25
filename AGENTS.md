@@ -13,7 +13,7 @@ FlowPilot 是本地优先、单机一体化应用：Windows 桌面壳或浏览�
 | 需求、看板与 Git | `backend/kanban.py`、`git_tree.py`、`git_proxy.py`、`github_issues.py`、`github_pr.py` | 需求状态、领取与工作树、提交图和冲突操作、GitHub Issues/PR 同步。Git 写操作集中在 `git_tree.py`，网络代理只作用于 Git 子进程。 |
 | 主 Agent 与执行器 | `backend/main_agents.py`、`codex_main_agent.py`、`codex_rpc.py`、`cli_agents.py`、`backend/harness/` | 会话上下文、执行器能力、子任务路由、Codex App Server、通用 CLI 沙箱和动态协作工具。主 Agent 路由从 `main_agents.py` 查起。 |
 | 代码工作台 | `backend/workbench.py`、`repositories.py`、`changes.py`、`change_files.py`、`change_git.py`、`checks.py`、`verification.py`、`scheduler.py`、`peer_review.py` | `/api/workbench` 统一入口，覆盖仓库绑定、只读分析、隔离修改、候选快照、检查与验收、任务队列、独立审查和工作树交付。 |
-| 并行与冲突处理 | `backend/parallel.py`、`parallel_planner.py`、`parallel_git.py`、`conflict_agent.py`、`collab_hub.py`、`pty_manager.py` | 多工作树并行开发、三路集成与返工、冲突会话、人工决策、差异批注和实时终端。 |
+| 并行与冲突处理 | `backend/parallel.py`、`parallel_planner.py`、`parallel_git.py`、`conflict_agent.py`、`pr_integration.py`、`collab_hub.py`、`pty_manager.py` | 多工作树并行开发、三路集成与返工、冲突会话、多 PR 调度、顺序集成、人工决策、差异批注和实时终端。 |
 | 维护与恢复 | `backend/maintenance.py`、`worktree_ops.py`、`worktree_env.py`、`process_tree.py`、`scripts/recovery.py` | 备份、诊断脱敏、受控清理、共享依赖联接和进程树终止。 |
 | 前端 | `frontend/dist/`、`frontend/workbench/`、`frontend/collab-flow/` | `frontend/dist/` 是实际静态根目录，外壳、首页、看板等独立模块在此维护；工作台和协作流图由源码构建到 `frontend/dist/`。 |
 | 桌面与脚本 | `desktop/FlowPilot.cs`、`desktop/host.py`、`scripts/` | 桌面壳启动本机服务，`scripts/setup.ps1`、`dev.ps1`、`build.ps1` 负责环境、开发和桌面构建。 |
@@ -27,6 +27,7 @@ FlowPilot 是本地优先、单机一体化应用：Windows 桌面壳或浏览�
 - **权限与外发**：本机密钥、CLI API Key 和 GitHub 凭据使用 Windows DPAPI 保存，接口、日志和页面不得返回明文。涉及文档正文或仓库内容外发的模型/CLI 调用，必须经过展示范围、确认摘要和 `allow_external` 校验。
 - **契约与状态**：请求和工作流参数使用 Pydantic 严格校验；状态使用集中枚举和显式转换。写接口应支持幂等键或操作编号，并发修改冲突时拒绝静默覆盖；失败、取消和未验证必须如实记录，不能伪造成功或测试通过。
 - **工作树与 Git 安全**：Git 子进程使用参数数组和 `shell=False`，路径与引用必须校验。写操作前检查工作树是否干净、锁定或存在未完成操作；禁止擅自强推、reset、覆盖历史或清理非本任务工作树。`.venv`、`node_modules` 等共享联接在清理时只能解除链接，不能删除目标目录。
+- **多 PR 集成安全**：每条待处理 PR 使用独立工作树，不同 PR 的文件、测试和会话互不共用；每个仓库/目标分支使用一个长期集成工作树顺序合入。验收合并前必须重新同步目标分支，并核对已验证目录树、PR 头提交和当前批次归属；目标分支变化后不得沿用旧验证。只有确认合入或明确放弃且任务空闲、没有未保存改动时才能清理工作树，清理前保存恢复引用并保留分支、提交和会话记录。
 - **验证可追溯**：候选修改、项目检查、独立审查和人工接受必须绑定当前提交与内容。代码或基线变化后，旧证据不得继续冒充有效；缺少测试、CLI 或审查时必须标记阻塞或待运行。并行集成前基于最新目标分支重新验证。
 - **工作流与交接**：执行或保存工作流前必须通过 `compile_graph`；Agent 之间通过明确的数据结构交接，不拼接无限制的聊天历史。新增工具同步更新 `tool_catalog()` 和对应测试。
 - **模块边界**：各领域负责自身校验、持久化和状态转换，跨模块通过服务或适配器交互，不直接读写其他模块的内部表。外部系统（GitHub、CLI、模型）放在可替换适配层后；新能力优先独立模块或清晰扩展点，避免继续膨胀超大文件。
@@ -55,6 +56,7 @@ FlowPilot 是本地优先、单机一体化应用：Windows 桌面壳或浏览�
 3. 由独立审查与项目 checks 验证 PR 头提交；后续提交会使旧审查或旧检查失效，必须重跑受影响项。必选检查失败或结果不完整时不得进入待合并。
 4. 集成前同步最新目标分支；只在授权范围内使用仓库约定的 Merge/Rebase 流程。发生冲突时保留可恢复状态，解决后重跑验证，再做普通合并；禁止 force-push 或改写共享历史。
 5. 满足检查与审查要求后由授权集成者或冲突合并 Agent 完成合并，更新需求状态为完成并回写关联 Issue。PR、分支和工作树清理必须有明确授权，清理前核对运行状态、锁定状态和未提交改动。
+6. 批量处理远端 PR 时允许按需创建独立冲突工作树并并行准备，但最终验收与合入必须串行；并行准备不得占用最终集成锁。合入一条 PR 后，尚未处理的 PR 必须针对新的目标分支重新验证。
 
 ## 验证方式
 
