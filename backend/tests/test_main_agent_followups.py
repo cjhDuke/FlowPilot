@@ -1075,6 +1075,41 @@ def test_terminal_main_agent_queue_state_cascades_to_subtasks(tmp_path, monkeypa
     assert "已取消" in task["error"]
 
 
+def test_subtask_timeout_defaults_and_env_override(monkeypatch):
+    monkeypatch.delenv("FLOWPILOT_SUBTASK_TIMEOUT", raising=False)
+    assert main_agents._subtask_timeout_seconds() == 1800
+    monkeypatch.setenv("FLOWPILOT_SUBTASK_TIMEOUT", "900")
+    assert main_agents._subtask_timeout_seconds() == 900
+    monkeypatch.setenv("FLOWPILOT_SUBTASK_TIMEOUT", "0")
+    assert main_agents._subtask_timeout_seconds() is None
+    monkeypatch.setenv("FLOWPILOT_SUBTASK_TIMEOUT", "not-a-number")
+    assert main_agents._subtask_timeout_seconds() == 1800
+
+
+def test_run_subtask_uses_configured_timeout(tmp_path, monkeypatch):
+    client, _ = setup_session(tmp_path, monkeypatch)
+    connect = client.app.state.connect
+    _insert_subtask(connect, "task-timeout-env", "queued")
+    seen = {}
+
+    def fake_harness(**kwargs):
+        seen["timeout"] = kwargs["timeout"]
+        return SimpleNamespace(
+            ok=True, text="完成", error="", exit_code=0,
+            commands=[], file_changes=[], metadata={},
+        )
+
+    monkeypatch.setattr(main_agents.harness, "run_cli_harness", fake_harness)
+    monkeypatch.delenv("FLOWPILOT_SUBTASK_TIMEOUT", raising=False)
+    main_agents._run_subtask(connect, "agent", "task-timeout-env")
+    assert seen["timeout"] == 1800
+    with connect() as conn:
+        task = conn.execute(
+            "SELECT status FROM wb_main_agent_task WHERE id='task-timeout-env'",
+        ).fetchone()
+    assert task["status"] == "done"
+
+
 def test_wait_for_task_rows_yields_to_pending_steer_message(tmp_path, monkeypatch):
     client, _ = setup_session(tmp_path, monkeypatch)
     connect = client.app.state.connect
