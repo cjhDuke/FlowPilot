@@ -68,18 +68,91 @@ function pathName(value) {
 
 const MAX_REQUIREMENT_ATTACHMENTS = 20
 const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
+const MAX_ATTACHMENT_BATCH_BYTES = 80 * 1024 * 1024
+const MAX_FILES_PER_UPLOAD = 10
+const LEGACY_OFFICE_EXTENSIONS = new Set(['.doc', '.ppt', '.xls'])
 const ATTACHMENT_ACCEPT = [
   '.png', '.jpg', '.jpeg', '.webp', '.gif', '.pdf', '.docx', '.pptx', '.xlsx',
   '.csv', '.tsv', '.txt', '.md', '.markdown', '.json', '.yaml', '.yml', '.xml',
   '.log', '.py', '.js', '.jsx', '.ts', '.tsx', '.mjs', '.css', '.html', '.sql',
   '.sh', '.bat', '.ps1', '.toml', '.ini', '.cfg', '.rst',
 ].join(',')
+const ATTACHMENT_EXTENSIONS = new Set(ATTACHMENT_ACCEPT.split(','))
+const IMAGE_ATTACHMENT_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif'])
+const PASTE_EXTENSIONS = {
+  'image/png': '.png',
+  'image/jpeg': '.jpg',
+  'image/webp': '.webp',
+  'image/gif': '.gif',
+  'application/pdf': '.pdf',
+  'text/plain': '.txt',
+  'text/markdown': '.md',
+}
 
 function formatFileSize(bytes) {
   const value = Number(bytes || 0)
   if (value < 1024) return `${value} B`
   if (value < 1024 * 1024) return `${(value / 1024).toFixed(value < 10 * 1024 ? 1 : 0)} KB`
   return `${(value / 1024 / 1024).toFixed(value < 10 * 1024 * 1024 ? 1 : 0)} MB`
+}
+
+function attachmentExtension(filename) {
+  const match = /\.([^./\\\s]+)$/.exec(String(filename || '').trim())
+  return match ? `.${match[1].toLowerCase()}` : ''
+}
+
+export function withAttachmentName(file) {
+  if (!file) return file
+  const name = String(file.name || '').trim()
+  if (name && attachmentExtension(name)) return file
+  const extension = PASTE_EXTENSIONS[file.type] || ''
+  return new File(
+    [file],
+    (name || '粘贴的附件') + extension,
+    {type: file.type || 'application/octet-stream'},
+  )
+}
+
+export function validateAttachmentSelection(files, existingCount, existingBytes = 0) {
+  if (files.length > MAX_FILES_PER_UPLOAD) {
+    return `单次最多上传 ${MAX_FILES_PER_UPLOAD} 个附件。`
+  }
+  if (existingCount + files.length > MAX_REQUIREMENT_ATTACHMENTS) {
+    return `每条需求最多保留 ${MAX_REQUIREMENT_ATTACHMENTS} 个附件，`
+      + `当前还可上传 ${Math.max(0, MAX_REQUIREMENT_ATTACHMENTS - existingCount)} 个。`
+  }
+  const oversized = files.find(file => file.size > MAX_ATTACHMENT_BYTES)
+  if (oversized) return `附件「${oversized.name}」超过单文件大小上限（20 MB）。`
+  const empty = files.find(file => file.size === 0)
+  if (empty) return `附件「${empty.name}」内容为空。`
+  for (const file of files) {
+    const extension = attachmentExtension(file.name)
+    if (LEGACY_OFFICE_EXTENSIONS.has(extension)) {
+      return '暂不支持旧版 Office 格式（.doc/.ppt/.xls），请另存为新版格式后上传。'
+    }
+    if (!ATTACHMENT_EXTENSIONS.has(extension)) {
+      return `不支持的文件类型：${extension || '无扩展名'}。`
+    }
+  }
+  const totalBytes = existingBytes + files.reduce((sum, file) => sum + file.size, 0)
+  if (totalBytes > MAX_ATTACHMENT_BATCH_BYTES) {
+    return '单次上传总量不能超过 80 MB。'
+  }
+  return ''
+}
+
+function buildPendingAttachment(file, sequence) {
+  const filename = String(file.name || '').trim() || '未命名附件'
+  const kind = IMAGE_ATTACHMENT_EXTENSIONS.has(attachmentExtension(filename)) ? 'image' : 'file'
+  return {
+    id: `pending-${sequence}`,
+    pending: true,
+    file,
+    filename,
+    size_bytes: file.size,
+    kind,
+    previewUrl: kind === 'image' ? URL.createObjectURL(file) : '',
+  }
 }
 
 function emptyForm(status = 'backlog') {
@@ -326,12 +399,15 @@ export function createKanban(React, glass, request, Choice) {
     const [attachmentBusy, setAttachmentBusy] = useState(false)
     const [attachmentError, setAttachmentError] = useState('')
     const [attachmentDrop, setAttachmentDrop] = useState(false)
+    const [pendingAttachments, setPendingAttachments] = useState([])
     const [viewer, setViewer] = useState(null)
     const drag = useRef(null)
     const ignoreClick = useRef(false)
     const mutating = useRef(false)
     const pollingPaused = useRef(false)
     const uploadInput = useRef(null)
+    const pendingAttachmentsRef = useRef([])
+    const pendingSequence = useRef(0)
     const profiles = models?.profiles
     const agentOptions = useMemo(() => decompositionAgentOptions(profiles), [profiles])
     const preferredAgent = agentOptions.find(item => item.value === models?.active?.id)?.value
@@ -357,6 +433,41 @@ export function createKanban(React, glass, request, Choice) {
       return () => window.removeEventListener('keydown', onKeyDown)
     }, [viewer])
 
+    useEffect(() => () => {
+      for (const item of pendingAttachmentsRef.current) {
+        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl)
+      }
+      pendingAttachmentsRef.current = []
+    }, [])
+
+    function replacePendingAttachments(next) {
+      pendingAttachmentsRef.current = next
+      setPendingAttachments(next)
+    }
+
+    function clearPendingAttachments() {
+      for (const item of pendingAttachmentsRef.current) {
+        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl)
+      }
+      replacePendingAttachments([])
+    }
+
+    function addPendingAttachments(files) {
+      const created = files.map(file => {
+        pendingSequence.current += 1
+        return buildPendingAttachment(file, pendingSequence.current)
+      })
+      replacePendingAttachments([...pendingAttachmentsRef.current, ...created])
+    }
+
+    function removePendingAttachment(attachmentId) {
+      const target = pendingAttachmentsRef.current.find(item => item.id === attachmentId)
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl)
+      replacePendingAttachments(
+        pendingAttachmentsRef.current.filter(item => item.id !== attachmentId),
+      )
+      setAttachmentError('')
+    }
 
     async function openSession(card) {
       try {
@@ -491,6 +602,7 @@ export function createKanban(React, glass, request, Choice) {
         setNotice('请先在侧栏设置项目，再新建需求。')
         return
       }
+      clearPendingAttachments()
       setEditing(emptyForm(status))
       setAgentId(preferredAgent)
       setAttachmentError('')
@@ -501,6 +613,7 @@ export function createKanban(React, glass, request, Choice) {
 
     function openEdit(card) {
       if (ignoreClick.current) return
+      clearPendingAttachments()
       setEditing(fromCard(card))
       setAttachmentError('')
       setAttachmentDrop(false)
@@ -524,31 +637,60 @@ export function createKanban(React, glass, request, Choice) {
         : current)
     }
 
+    function openPendingAttachmentViewer(attachment) {
+      const images = pendingAttachmentsRef.current
+        .filter(item => item.kind === 'image')
+        .map(item => ({
+          id: item.id,
+          kind: 'image',
+          filename: item.filename,
+          size_bytes: item.size_bytes,
+          url: item.previewUrl,
+          pending: true,
+        }))
+      const index = images.findIndex(item => item.id === attachment.id)
+      if (index < 0) return
+      setViewer({
+        cardTitle: editing?.title?.trim() || '新建需求',
+        images,
+        index,
+        returnLabel: '返回新建',
+      })
+    }
+
+    async function readKanbanResponse(response, fallbackLabel = '请求') {
+      let data = null
+      try { data = await response.json() } catch { /* The error response may be empty. */ }
+      if (!response.ok) {
+        const detail = data?.detail
+        const error = new Error(typeof detail === 'string'
+          ? detail
+          : detail ? JSON.stringify(detail) : `${fallbackLabel}失败（${response.status}）`)
+        error.status = response.status
+        throw error
+      }
+      return data
+    }
+
     async function uploadAttachments(fileList) {
-      const files = Array.from(fileList || [])
-      if (!files.length || attachmentBusy) return
+      const files = Array.from(fileList || []).filter(Boolean).map(withAttachmentName)
+      if (!files.length || attachmentBusy || busy || !editing) return
       if (!editing?.id) {
-        setAttachmentError('请先保存需求，再上传附件。')
+        const pending = pendingAttachmentsRef.current
+        const pendingBytes = pending.reduce((sum, item) => sum + Number(item.size_bytes || 0), 0)
+        const invalid = validateAttachmentSelection(files, pending.length, pendingBytes)
+        if (invalid) {
+          setAttachmentError(invalid)
+          return
+        }
+        setAttachmentError('')
+        addPendingAttachments(files)
         return
       }
       const currentAttachments = Array.isArray(editing.attachments) ? editing.attachments : []
-      if (files.length > 10) {
-        setAttachmentError('单次最多上传 10 个附件。')
-        return
-      }
-      if (currentAttachments.length + files.length > MAX_REQUIREMENT_ATTACHMENTS) {
-        setAttachmentError(`每条需求最多保留 ${MAX_REQUIREMENT_ATTACHMENTS} 个附件，`
-          + `当前还可上传 ${Math.max(0, MAX_REQUIREMENT_ATTACHMENTS - currentAttachments.length)} 个。`)
-        return
-      }
-      const oversized = files.find(file => file.size > MAX_ATTACHMENT_BYTES)
-      if (oversized) {
-        setAttachmentError(`附件「${oversized.name}」超过单文件大小上限（20 MB）。`)
-        return
-      }
-      const empty = files.find(file => file.size === 0)
-      if (empty) {
-        setAttachmentError(`附件「${empty.name}」内容为空。`)
+      const invalid = validateAttachmentSelection(files, currentAttachments.length)
+      if (invalid) {
+        setAttachmentError(invalid)
         return
       }
       const targetId = editing.id
@@ -562,14 +704,7 @@ export function createKanban(React, glass, request, Choice) {
           credentials: 'same-origin',
           body: form,
         })
-        let data = null
-        try { data = await response.json() } catch { /* The error response may be empty. */ }
-        if (!response.ok) {
-          const detail = data?.detail
-          throw Error(typeof detail === 'string'
-            ? detail
-            : detail ? JSON.stringify(detail) : `上传失败（${response.status}）`)
-        }
+        const data = await readKanbanResponse(response, '上传')
         const items = Array.isArray(data?.attachments) ? data.attachments : []
         if (!items.length) throw Error('服务端未返回已上传的附件。')
         setEditing(current => current?.id === targetId
@@ -596,7 +731,7 @@ export function createKanban(React, glass, request, Choice) {
       event.preventDefault()
       event.stopPropagation()
       setAttachmentDrop(false)
-      if (attachmentBusy) return
+      if (attachmentBusy || busy || !editing) return
       uploadAttachments(event.dataTransfer?.files || [])
     }
 
@@ -614,7 +749,11 @@ export function createKanban(React, glass, request, Choice) {
     }
 
     async function removeAttachment(attachment) {
-      if (!editing?.id || attachmentBusy) return
+      if (attachmentBusy || busy) return
+      if (!editing?.id) {
+        removePendingAttachment(attachment.id)
+        return
+      }
       if (!window.confirm(`确定删除附件「${attachment.filename}」吗？`)) return
       const targetId = editing.id
       setAttachmentBusy(true)
@@ -767,6 +906,7 @@ export function createKanban(React, glass, request, Choice) {
 
     function close() {
       if (!busy && !attachmentBusy) {
+        clearPendingAttachments()
         setEditing(null)
         setAttachmentError('')
         setAttachmentDrop(false)
@@ -790,21 +930,53 @@ export function createKanban(React, glass, request, Choice) {
     async function save(event) {
       event.preventDefault()
       if (!editing || busy || attachmentBusy || !editing.title.trim()) return
+      const targetId = editing.id
+      const pending = targetId ? [] : [...pendingAttachmentsRef.current]
       setBusy(true)
       setAction('save')
       setError('')
+      setAttachmentError('')
       try {
-        const saved = editing.id
-          ? await request('/kanban/' + editing.id, 'PATCH', payload())
-          : await request('/kanban', 'POST', payload())
-        setCards(items => sortCards(editing.id
+        let saved
+        if (!targetId && pending.length) {
+          const form = new FormData()
+          form.append('payload', JSON.stringify(payload()))
+          for (const item of pending) {
+            form.append('files', item.file, item.filename)
+          }
+          const response = await fetch('/api/kanban/create-with-attachments', {
+            method: 'POST',
+            credentials: 'same-origin',
+            body: form,
+          })
+          const data = await readKanbanResponse(response, '创建需求')
+          if (!data || typeof data.id !== 'string') {
+            throw Error('服务端未返回已创建的需求。')
+          }
+          saved = {...data, attachments: Array.isArray(data.attachments) ? data.attachments : []}
+        } else if (targetId) {
+          saved = await request('/kanban/' + targetId, 'PATCH', payload())
+        } else {
+          const data = await request('/kanban', 'POST', payload())
+          saved = {...data, attachments: Array.isArray(data?.attachments) ? data.attachments : []}
+        }
+        setCards(items => sortCards(targetId
           ? items.map(item => item.id === saved.id
             ? {...saved, attachments: editing.attachments || saved.attachments || []}
             : item)
-          : [...items, saved]))
+          : [...(items || []), saved]))
+        if (pending.length) {
+          clearPendingAttachments()
+          setNotice(`已新建需求并上传 ${saved.attachments.length} 个附件。`)
+        }
         setEditing(null)
       } catch (problem) {
-        setError(String(problem))
+        const message = problem?.message || String(problem)
+        if (pending.length && (problem?.status === 400 || problem?.status === 413)) {
+          setAttachmentError(message)
+        } else {
+          setError(message)
+        }
       } finally {
         setBusy(false)
         setAction('')
@@ -812,7 +984,11 @@ export function createKanban(React, glass, request, Choice) {
     }
 
     async function decompose() {
-      if (!editing || editing.id || busy || !editing.title.trim() || !selectedAgent) return
+      if (!editing || editing.id || busy || attachmentBusy || !editing.title.trim() || !selectedAgent) return
+      if (pendingAttachmentsRef.current.length) {
+        setError('待上传附件只能随需求保存一并上传，请先移除附件，或直接点击“保存”。')
+        return
+      }
       setBusy(true)
       setAction('decompose')
       setError('')
@@ -949,22 +1125,25 @@ export function createKanban(React, glass, request, Choice) {
     }
 
     function renderAttachmentManager() {
-      if (!editing?.id) {
-        return h('p', {className: 'kanban-attachment-note'}, '保存需求后即可上传图片和附件。')
-      }
-      const attachments = Array.isArray(editing.attachments) ? editing.attachments : []
-      const limitReached = attachments.length >= MAX_REQUIREMENT_ATTACHMENTS
+      const isDraft = !editing?.id
+      const serverAttachments = isDraft || !Array.isArray(editing.attachments)
+        ? [] : editing.attachments
+      const pending = isDraft ? pendingAttachments : []
+      const attachments = isDraft ? pending : serverAttachments
+      const totalCount = serverAttachments.length + pending.length
+      const limitReached = totalCount >= MAX_REQUIREMENT_ATTACHMENTS
+      const locked = busy || attachmentBusy
       const hasFiles = event => Array.from(event.dataTransfer?.types || []).includes('Files')
       return h('section', {
         className: 'kanban-attachment-box' + (attachmentDrop ? ' drag-active' : ''),
         'aria-label': '需求附件',
         onDragEnter: event => {
-          if (!hasFiles(event)) return
+          if (!hasFiles(event) || locked) return
           event.preventDefault()
           setAttachmentDrop(true)
         },
         onDragOver: event => {
-          if (!hasFiles(event)) return
+          if (!hasFiles(event) || locked) return
           event.preventDefault()
           event.dataTransfer.dropEffect = 'copy'
           setAttachmentDrop(true)
@@ -977,7 +1156,8 @@ export function createKanban(React, glass, request, Choice) {
       h('div', {className: 'kanban-attachment-head'},
         h('div', {className: 'kanban-attachment-title'},
           h('strong', null, '附件'),
-          h('span', null, `${attachments.length} / ${MAX_REQUIREMENT_ATTACHMENTS}`)),
+            h('span', {'aria-live': 'polite'},
+              `${totalCount} / ${MAX_REQUIREMENT_ATTACHMENTS}`)),
         h('div', {className: 'kanban-attachment-actions'},
           h('input', {
             ref: uploadInput,
@@ -991,61 +1171,83 @@ export function createKanban(React, glass, request, Choice) {
           h('button', {
             type: 'button',
             className: 'kanban-upload-btn',
-            disabled: attachmentBusy || limitReached,
+              disabled: locked || limitReached,
+              'aria-describedby': 'kanban-attachment-hint',
             onClick: () => uploadInput.current?.click(),
-          }, icons.upload, h('span', null, attachmentBusy ? '上传中…' : '上传附件')))),
-      h('p', {className: 'kanban-attachment-hint'},
-        '支持图片、PDF、Office 文档与文本文件；单文件不超过 20 MB，最多 20 个。支持拖拽或粘贴图片。'),
+            }, icons.upload, h('span', null, isDraft
+              ? '添加附件'
+              : attachmentBusy ? '上传中…' : '上传附件')))),
+      h('p', {className: 'kanban-attachment-hint', id: 'kanban-attachment-hint'},
+        isDraft
+          ? '保存前可预览、移除，保存时一并上传。支持图片、PDF、Office 与文本；单文件不超过 20 MB，最多 20 个，可拖拽或粘贴。'
+          : '支持图片、PDF、Office 文档与文本文件；单文件不超过 20 MB，最多 20 个。支持拖拽或粘贴图片。'),
       attachments.length > 0
         ? h('div', {className: 'kanban-attachment-list'},
-          ...attachments.map(attachmentsItem => h('div', {
-            key: attachmentsItem.id,
-            className: 'kanban-attachment-item',
-          },
-          attachmentsItem.kind === 'image'
-            ? h('button', {
-                type: 'button',
-                className: 'kanban-attachment-thumb',
-                title: `放大查看：${attachmentsItem.filename}`,
-                'aria-label': `放大查看图片：${attachmentsItem.filename}`,
-                onClick: () => openAttachmentViewer(editing, attachmentsItem, '返回编辑'),
-              }, h('img', {src: attachmentsItem.url, alt: attachmentsItem.filename, loading: 'lazy'}))
-            : h('span', {className: 'kanban-attachment-icon'}, icons.file),
-          h('div', {className: 'kanban-attachment-info'},
+          ...attachments.map(attachmentsItem => {
+            const isPending = Boolean(attachmentsItem.pending)
+            const previewUrl = attachmentsItem.previewUrl || attachmentsItem.url
+            const openPreview = () => isPending
+              ? openPendingAttachmentViewer(attachmentsItem)
+              : openAttachmentViewer(editing, attachmentsItem, '返回编辑')
+            return h('div', {
+              key: attachmentsItem.id,
+              className: 'kanban-attachment-item',
+            },
             attachmentsItem.kind === 'image'
               ? h('button', {
                   type: 'button',
-                  className: 'kanban-attachment-name',
+                  className: 'kanban-attachment-thumb',
                   title: `放大查看：${attachmentsItem.filename}`,
-                  onClick: () => openAttachmentViewer(editing, attachmentsItem, '返回编辑'),
-                }, attachmentsItem.filename)
-              : h('a', {
-                  className: 'kanban-attachment-name',
-                  href: attachmentsItem.url + '?download=1',
-                  download: attachmentsItem.filename,
-                  title: `下载附件：${attachmentsItem.filename}`,
-                }, attachmentsItem.filename),
-            h('span', null, formatFileSize(attachmentsItem.size_bytes)
-              + (attachmentsItem.summary?.width
-                ? ` · ${attachmentsItem.summary.width}×${attachmentsItem.summary.height}`
-                : ''))),
-          h('a', {
-            className: 'kanban-attachment-download',
-            href: attachmentsItem.url + '?download=1',
-            download: attachmentsItem.filename,
-            title: '下载附件',
-            'aria-label': `下载附件：${attachmentsItem.filename}`,
-          }, icons.download),
-          h('button', {
-            type: 'button',
-            className: 'kanban-attachment-remove',
-            disabled: attachmentBusy,
-            title: '删除附件',
-            'aria-label': `删除附件：${attachmentsItem.filename}`,
-            onClick: () => removeAttachment(attachmentsItem),
-          }, icons.trash))))
+                  'aria-label': `放大查看图片：${attachmentsItem.filename}`,
+                  onClick: openPreview,
+                }, h('img', {src: previewUrl, alt: attachmentsItem.filename, loading: 'lazy'}))
+              : h('span', {className: 'kanban-attachment-icon'}, icons.file),
+            h('div', {className: 'kanban-attachment-info'},
+              attachmentsItem.kind === 'image'
+                ? h('button', {
+                    type: 'button',
+                    className: 'kanban-attachment-name',
+                    title: `放大查看：${attachmentsItem.filename}`,
+                    onClick: openPreview,
+                  }, attachmentsItem.filename)
+                : isPending
+                  ? h('span', {
+                      className: 'kanban-attachment-name',
+                      title: attachmentsItem.filename,
+                    }, attachmentsItem.filename)
+                  : h('a', {
+                      className: 'kanban-attachment-name',
+                      href: attachmentsItem.url + '?download=1',
+                      download: attachmentsItem.filename,
+                      title: `下载附件：${attachmentsItem.filename}`,
+                    }, attachmentsItem.filename),
+              h('span', null, formatFileSize(attachmentsItem.size_bytes)
+                + (attachmentsItem.summary?.width
+                  ? ` · ${attachmentsItem.summary.width}×${attachmentsItem.summary.height}`
+                  : '')
+                + (isPending ? ' · 待上传' : ''))),
+            !isPending && h('a', {
+              className: 'kanban-attachment-download',
+              href: attachmentsItem.url + '?download=1',
+              download: attachmentsItem.filename,
+              title: '下载附件',
+              'aria-label': `下载附件：${attachmentsItem.filename}`,
+            }, icons.download),
+            h('button', {
+              type: 'button',
+              className: 'kanban-attachment-remove',
+              disabled: locked,
+              title: isPending ? '移除待上传附件' : '删除附件',
+              'aria-label': isPending
+                ? `移除待上传附件：${attachmentsItem.filename}`
+                : `删除附件：${attachmentsItem.filename}`,
+              onClick: () => removeAttachment(attachmentsItem),
+            }, icons.trash))
+          }))
         : h('p', {className: 'kanban-attachment-empty'},
-          attachmentBusy ? '正在上传附件…' : '还没有附件。'),
+          isDraft
+            ? '还没有待上传附件，可选择、拖拽或粘贴文件。'
+            : attachmentBusy ? '正在上传附件…' : '还没有附件。'),
       attachmentError && h('p', {className: 'kanban-attachment-error', role: 'alert'}, attachmentError))
     }
 
@@ -1189,7 +1391,8 @@ export function createKanban(React, glass, request, Choice) {
           viewer.images.length > 1 && btn('下一张', () => stepViewer(1), {icon: icons.arrowRight}),
           h('a', {
             className: 'kanban-viewer-download',
-            href: (viewer.images[viewer.index]?.url || '') + '?download=1',
+            href: (viewer.images[viewer.index]?.url || '')
+              + (viewer.images[viewer.index]?.pending ? '' : '?download=1'),
             download: viewer.images[viewer.index]?.filename || '',
           }, icons.download, '下载原图'),
           btn(viewer.returnLabel || '返回', () => setViewer(null))),
@@ -1221,7 +1424,10 @@ export function createKanban(React, glass, request, Choice) {
           }),
           btn('取消', close, {disabled: busy || attachmentBusy}),
           !editing?.id && h(Button, {type: 'button', onClick: decompose, disabled: busy || attachmentBusy
-            || !editing?.title?.trim() || !selectedAgent, loading: busy && action === 'decompose'},
+            || pendingAttachments.length > 0 || !editing?.title?.trim() || !selectedAgent,
+          title: pendingAttachments.length
+            ? '有附件时请直接保存需求，Agent 拆解不会上传附件' : undefined,
+          loading: busy && action === 'decompose'},
           'Agent 拆解到待办'),
           h(Button, {type: 'submit', form: 'kanban-form', variant: 'filled', loading: busy,
             disabled: busy || attachmentBusy || !editing?.title?.trim()}, '保存'))},

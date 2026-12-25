@@ -64,7 +64,7 @@ export function createPanorama(React,request){
     const locked=busy||!!past||!!editing
     const impact=nodes.filter(n=>visible.impacted.includes(n.id)&&n.kind==='requirement')
     async function act(action,extra={}){
-      if(busy)return
+      if(busy)return false
       wait(true);fail('');tell('')
       try{
         if(action==='chat'){
@@ -77,7 +77,7 @@ export function createPanorama(React,request){
         if(action==='confirm')tell('已确认 '+extra.ids.length+' 项需求')
         if(action==='undo')tell('已撤销上一步')
         return true
-      }catch(e){fail(e.message)}finally{wait(false)}
+      }catch(e){fail(e.message);return false}finally{wait(false)}
     }
     function add(kind){
       const parent=focus?.kind==='requirement'?focus.parentId:focus?.id
@@ -159,7 +159,7 @@ export function createPanorama(React,request){
             !!impact.length&&!past&&button('复核影响 · '+impact.length,()=>setTab('确认'),locked)),
           h('div',{className:'pna-space'},nodes.length?h(Canvas,{nodes,selectedId:selected,changed:visible.changed,busy,readOnly:!!past||!!editing,
             onSelect:id=>{if(!editing){pick(id);if(!past&&id)setTab('详情')}},
-            onMove:(id,x,y)=>{if(!locked)act('edit',{nodes:nodes.map(n=>n.id===id?{...n,x,y}:n)})}}):
+            onMove:(id,x,y)=>{if(!locked)return act('edit',{nodes:nodes.map(n=>n.id===id?{...n,x,y}:n)})}}):
             h('div',{className:'pna-empty'},h('div',{className:'pna-tree','aria-hidden':true},h('i'),h('i'),h('i')),
               h('h2',null,'先确定项目目标'),h('p',null,'在对话中描述想法，或手动创建第一个节点。'),
               button('创建项目目标',()=>add('goal'),locked)))),

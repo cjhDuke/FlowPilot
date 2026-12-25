@@ -9,9 +9,9 @@ from datetime import datetime, timezone
 from typing import Annotated, Literal
 from uuid import uuid4
 
-from fastapi import APIRouter, File, HTTPException, Query, Response, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Query, Response, UploadFile
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 import github_issues
 import github_pr
@@ -1143,37 +1143,69 @@ def _insert_github_card(conn, card, repo, position=None):
 
 def create_card_record(connect, body):
     with connect() as conn:
-        board = get_board_settings(conn)
-        repo = body.project_repo.strip() or board["repo"]
-        if board_source(conn, repo) == "github":
-            if not repo:
-                raise HTTPException(409, "请先为需求看板设置项目仓库，再创建 GitHub 需求。")
-            payload = body.model_dump()
-            remote = board_github_remote(conn, repo)
-            try:
-                if payload["status"] != "backlog" and not payload["assignee"].strip():
-                    payload["assignee"] = github_issues.current_login(conn)
-                card = github_issues.create_issue(conn, repo, payload, remote=remote)
-                set_github_repo(conn, repo, card.get("github_repo"))
-            except (github_pr.GitHubError, git_tree.GitError) as error:
-                _raise_github(error)
-            item_id = _insert_github_card(conn, card, repo)
-            _renumber(conn, card["status"])
-            return _row(conn.execute("SELECT * FROM requirement WHERE id=?", (item_id,)).fetchone())
-        now = _now()
-        tag_list = list(dict.fromkeys(tag.strip() for tag in body.tags if tag.strip()))
-        item_id = uuid4().hex
-        position = _next_position(conn, body.status)
-        conn.execute(
-            """INSERT INTO requirement
-               (id,title,detail,status,priority,assignee,tags,project_repo,position,created,updated)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
-            (item_id, body.title.strip(), body.detail.strip(), body.status, body.priority,
-             body.assignee.strip(), json.dumps(tag_list, ensure_ascii=False),
-             body.project_repo.strip(), position, now, now),
-        )
-        _renumber(conn, body.status)
+        return _create_card_record(conn, body)
+
+
+def _create_card_record(conn, body):
+    board = get_board_settings(conn)
+    repo = body.project_repo.strip() or board["repo"]
+    if board_source(conn, repo) == "github":
+        if not repo:
+            raise HTTPException(409, "请先为需求看板设置项目仓库，再创建 GitHub 需求。")
+        payload = body.model_dump()
+        remote = board_github_remote(conn, repo)
+        try:
+            if payload["status"] != "backlog" and not payload["assignee"].strip():
+                payload["assignee"] = github_issues.current_login(conn)
+            card = github_issues.create_issue(conn, repo, payload, remote=remote)
+            set_github_repo(conn, repo, card.get("github_repo"))
+        except (github_pr.GitHubError, git_tree.GitError) as error:
+            _raise_github(error)
+        item_id = _insert_github_card(conn, card, repo)
+        _renumber(conn, card["status"])
         return _row(conn.execute("SELECT * FROM requirement WHERE id=?", (item_id,)).fetchone())
+    now = _now()
+    tag_list = list(dict.fromkeys(tag.strip() for tag in body.tags if tag.strip()))
+    item_id = uuid4().hex
+    position = _next_position(conn, body.status)
+    conn.execute(
+        """INSERT INTO requirement
+           (id,title,detail,status,priority,assignee,tags,project_repo,position,created,updated)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+        (item_id, body.title.strip(), body.detail.strip(), body.status, body.priority,
+         body.assignee.strip(), json.dumps(tag_list, ensure_ascii=False),
+         body.project_repo.strip(), position, now, now),
+    )
+    _renumber(conn, body.status)
+    return _row(conn.execute("SELECT * FROM requirement WHERE id=?", (item_id,)).fetchone())
+
+
+async def _read_attachment_uploads(uploads: list[UploadFile]) -> list[tuple[str, bytes]]:
+    payloads: list[tuple[str, bytes]] = []
+    batch_bytes = 0
+    for upload in uploads:
+        raw_name = str(upload.filename or "").strip()
+        if not raw_name:
+            raise HTTPException(400, "附件文件名不能为空。")
+        chunks: list[bytes] = []
+        file_bytes = 0
+        while True:
+            chunk = await upload.read(1024 * 1024)
+            if not chunk:
+                break
+            file_bytes += len(chunk)
+            batch_bytes += len(chunk)
+            if file_bytes > attachments.MAX_FILE_SIZE_BYTES:
+                limit = attachments.MAX_FILE_SIZE_BYTES // (1024 * 1024)
+                raise HTTPException(413, f"附件「{raw_name}」超过单文件大小上限（{limit} MB）。")
+            if batch_bytes > requirement_attachments.MAX_UPLOAD_BATCH_BYTES:
+                limit = requirement_attachments.MAX_UPLOAD_BATCH_BYTES // (1024 * 1024)
+                raise HTTPException(413, f"单次上传总量不能超过 {limit} MB。")
+            chunks.append(chunk)
+        if file_bytes == 0:
+            raise HTTPException(400, f"附件「{raw_name}」内容为空。")
+        payloads.append((raw_name, b"".join(chunks)))
+    return payloads
 
 
 def save_github_cards(conn, repo, cards):
@@ -1350,6 +1382,61 @@ def register(app, connect):
         card["attachments"] = []
         return card
 
+    @router.post("/create-with-attachments", status_code=201)
+    async def create_card_with_attachments(
+        payload: str = Form(...),
+        file: UploadFile | None = File(default=None),
+        files: list[UploadFile] | None = File(default=None),
+    ):
+        try:
+            body = CardCreate.model_validate_json(payload)
+        except ValidationError as exc:
+            detail = exc.errors()[0].get("msg", "需求信息无效。") if exc.errors() else "需求信息无效。"
+            raise HTTPException(422, detail) from None
+
+        uploads: list[UploadFile] = []
+        if file is not None:
+            uploads.append(file)
+        if files:
+            uploads.extend(files)
+
+        prepared: list[tuple[dict, bytes]] = []
+        if uploads:
+            if len(uploads) > requirement_attachments.MAX_ATTACHMENTS_PER_REQUIREMENT:
+                raise HTTPException(
+                    400,
+                    f"每条需求最多保留 {requirement_attachments.MAX_ATTACHMENTS_PER_REQUIREMENT} 个附件。",
+                )
+            payloads = await _read_attachment_uploads(uploads)
+            try:
+                prepared = requirement_attachments.validate_uploads(
+                    payloads,
+                    existing_count=0,
+                    max_files=requirement_attachments.MAX_ATTACHMENTS_PER_REQUIREMENT,
+                )
+            except requirement_attachments.AttachmentTooLarge as exc:
+                raise HTTPException(413, str(exc)) from None
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from None
+
+        stored: list[dict] = []
+        try:
+            with connect() as conn:
+                card = _create_card_record(conn, body)
+                if prepared:
+                    stored = requirement_attachments.persist_validated(
+                        conn,
+                        card["id"],
+                        prepared,
+                    )
+                card = dict(card)
+                card["attachments"] = requirement_attachments.public_items(stored)
+        except Exception:
+            for record in stored:
+                requirement_attachments.remove_file(record)
+            raise
+        return card
+
     @router.get("/{item_id}/attachments")
     def list_attachments(item_id: str):
         with connect() as conn:
@@ -1406,30 +1493,7 @@ def register(app, connect):
                 f"当前还可上传 {remaining} 个。",
             )
 
-        payloads: list[tuple[str, bytes]] = []
-        batch_bytes = 0
-        for upload in uploads:
-            raw_name = str(upload.filename or "").strip()
-            if not raw_name:
-                raise HTTPException(400, "附件文件名不能为空。")
-            chunks: list[bytes] = []
-            file_bytes = 0
-            while True:
-                chunk = await upload.read(1024 * 1024)
-                if not chunk:
-                    break
-                file_bytes += len(chunk)
-                batch_bytes += len(chunk)
-                if file_bytes > attachments.MAX_FILE_SIZE_BYTES:
-                    limit = attachments.MAX_FILE_SIZE_BYTES // (1024 * 1024)
-                    raise HTTPException(413, f"附件「{raw_name}」超过单文件大小上限（{limit} MB）。")
-                if batch_bytes > requirement_attachments.MAX_UPLOAD_BATCH_BYTES:
-                    limit = requirement_attachments.MAX_UPLOAD_BATCH_BYTES // (1024 * 1024)
-                    raise HTTPException(413, f"单次上传总量不能超过 {limit} MB。")
-                chunks.append(chunk)
-            if file_bytes == 0:
-                raise HTTPException(400, f"附件「{raw_name}」内容为空。")
-            payloads.append((raw_name, b"".join(chunks)))
+        payloads = await _read_attachment_uploads(uploads)
 
         try:
             with connect() as conn:
