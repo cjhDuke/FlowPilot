@@ -530,6 +530,52 @@ def test_fork_main_sync_api_records_operation(fork_repo, tmp_path):
         assert log["entries"][0]["status"] == "success"
 
 
+def test_claim_worktree_syncs_fork_origin_and_local_main_from_upstream(fork_repo):
+    upstream, fork, local, upstream_writer, _ = fork_repo
+    upstream_sha = commit(
+        upstream_writer, "upstream.txt", "from upstream\n", "upstream change",
+    )
+    git(upstream_writer, "push", "origin", "main")
+    fork_before = git(fork, "rev-parse", "main")
+    local_before = git(local, "rev-parse", "main")
+    assert fork_before != upstream_sha and local_before != upstream_sha
+
+    created = git_tree.claim_worktree(
+        repo=str(local), branch="feat/sync-claim",
+        path=str(local.parent / "claim-sync"), sync_main=True,
+    )
+
+    assert git(fork, "rev-parse", "main") == upstream_sha
+    assert git(local, "rev-parse", "main") == upstream_sha
+    assert git(local, "rev-parse", "origin/main") == upstream_sha
+    assert git(created["path"], "rev-parse", "HEAD") == upstream_sha
+    assert git(created["path"], "show", "HEAD:upstream.txt") == "from upstream"
+    assert created["main_sha"] == upstream_sha
+    assert created["upstream"] == "upstream/main"
+    assert created["upstream_sha"] == upstream_sha
+
+
+def test_claim_worktree_does_not_write_when_fork_main_diverged(fork_repo):
+    upstream, fork, local, upstream_writer, fork_writer = fork_repo
+    commit(upstream_writer, "upstream.txt", "upstream\n", "upstream change")
+    git(upstream_writer, "push", "origin", "main")
+    commit(fork_writer, "fork.txt", "fork\n", "fork change")
+    git(fork_writer, "push", "origin", "main")
+    fork_before = git(fork, "rev-parse", "main")
+    local_before = git(local, "rev-parse", "main")
+    target = local.parent / "claim-diverged"
+
+    with pytest.raises(git_tree.GitError, match="已分叉"):
+        git_tree.claim_worktree(
+            repo=str(local), branch="feat/sync-claim",
+            path=str(target), sync_main=True,
+        )
+
+    assert git(fork, "rev-parse", "main") == fork_before
+    assert git(local, "rev-parse", "main") == local_before
+    assert not target.exists()
+
+
 def test_fork_branches_lists_remote_only_branch_without_touching_local_refs(
     fork_repo, tmp_path,
 ):
