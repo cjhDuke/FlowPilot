@@ -1,5 +1,5 @@
 import {createAgentReply} from './agent-reply.js'
-import {createVirtualRow, mergeTimeline} from './main-agent-timeline.js'
+import {createVirtualRow, fetchTimelinePages, mergeTimeline} from './main-agent-timeline.js'
 const timelines = new Map()
 let cachedAgentList = []
 let cachedAgentListReady = false
@@ -1611,7 +1611,14 @@ export function createMainAgents(React, glass, Choice) {
     const [executors, setExecutors] = useState({api: [], cli: []})
     const [loading, setLoading] = useState(!cachedAgentListReady)
     const [detailLoading, setDetailLoading] = useState(false)
-    const [error, setError] = useState('')
+    const [error, setErrorState] = useState('')
+    const errorRef = useRef('')
+    const setError = useCallback((message = '') => {
+      const next = message ? String(message) : ''
+      errorRef.current = next
+      setErrorState(next)
+    }, [])
+    const lastTimelineError = useRef('')
     const [traceId, setTraceId] = useState('')
     const [sideChatId, setSideChatId] = useState('')
     const [notice, setNotice] = useState('')
@@ -1915,23 +1922,28 @@ export function createMainAgents(React, glass, Choice) {
       refreshing.current.add(agentId)
       if (!silent && !timelines.has(agentId)) setDetailLoading(true)
       try {
-        let more
-        do {
-          const cursor = timelines.get(agentId)?.cursor || ''
-          const data = await request('/main-agents/' + encodeURIComponent(agentId) + '/timeline?cursor=' + encodeURIComponent(cursor))
-          if (!data || selectedRef.current !== agentId || cursor !== (timelines.get(agentId)?.cursor || '')) return
-          const next = mergeTimeline(timelines.get(agentId), data)
-          timelines.set(agentId, next)
-          setDetail(next)
-          more = data.more
-        } while (more)
+        await fetchTimelinePages(
+          timelines.get(agentId) || {},
+          cursor => request('/main-agents/' + encodeURIComponent(agentId) + '/timeline?cursor=' + encodeURIComponent(cursor)),
+          next => {
+            timelines.set(agentId, next)
+            if (selectedRef.current === agentId) setDetail(next)
+          },
+        )
+        const previousError = lastTimelineError.current
+        lastTimelineError.current = ''
+        if (previousError && errorRef.current === previousError) setError('')
       } catch (problem) {
-        if (selectedRef.current === agentId) setError(problem.message || String(problem))
+        const message = problem.message || String(problem)
+        if (selectedRef.current === agentId && lastTimelineError.current !== message) {
+          lastTimelineError.current = message
+          setError(message)
+        }
       } finally {
         refreshing.current.delete(agentId)
         if (selectedRef.current === agentId) setDetailLoading(false)
       }
-    }, [])
+    }, [setError])
 
     async function loadEarlier() {
       const page = timelines.get(selectedId)

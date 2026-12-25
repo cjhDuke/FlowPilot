@@ -25,6 +25,54 @@ import {
   statusOf,
   updateAgentArchived,
 } from './dist/main-agents.js'
+import {fetchTimelinePages} from './dist/main-agent-timeline.js'
+
+test('时间线增量请求失败后清空旧游标并完整重载', async () => {
+  const cursors = []
+  const rendered = []
+  const previous = {
+    cursor: 'old-cursor',
+    messages: [{id: 'stale'}],
+    events: [{id: 'old-event'}],
+    status: 'running',
+  }
+  const timeline = await fetchTimelinePages(previous, async cursor => {
+    cursors.push(cursor)
+    if (cursor) throw new Error('请求失败（500）')
+    return {
+      cursor: 'fresh-cursor',
+      messages: [{id: 'current'}],
+      events: [],
+      status: 'running',
+    }
+  }, page => rendered.push(page))
+
+  assert.deepEqual(cursors, ['old-cursor', ''])
+  assert.deepEqual(rendered[0].messages.map(item => item.id), ['stale'])
+  assert.equal(rendered[0].cursor, '')
+  assert.deepEqual(timeline.messages.map(item => item.id), ['current'])
+  assert.deepEqual(timeline.events, [])
+  assert.equal(timeline.cursor, 'fresh-cursor')
+})
+
+test('时间线完整重载也失败时只重试一次并保留原始错误', async () => {
+  const cursors = []
+  await assert.rejects(
+    fetchTimelinePages({cursor: 'old-cursor', messages: [{id: 'stale'}]}, async cursor => {
+      cursors.push(cursor)
+      throw new Error('请求失败（500）')
+    }),
+    /请求失败（500）/,
+  )
+  assert.deepEqual(cursors, ['old-cursor', ''])
+})
+
+test('主 Agent 时间线轮询会抑制重复错误并自动清除已恢复错误', () => {
+  const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  assert.match(source, /fetchTimelinePages\(/)
+  assert.match(source, /lastTimelineError\.current !== message/)
+  assert.match(source, /errorRef\.current === previousError/)
+})
 
 test('左侧状态、输入区提示与队列状态保持一致', () => {
   assert.deepEqual(activityOf({status: 'queued', run_status: 'queued', queue_status: 'queued'}), {
