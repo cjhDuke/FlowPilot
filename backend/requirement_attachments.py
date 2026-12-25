@@ -333,6 +333,13 @@ def delete_for_requirements(
 
 
 def remove_file(record: dict) -> None:
+    requirement_id = str(record.get("requirement_id") or "").strip()
+    attachment_id = str(record.get("id") or "").strip()
+    if requirement_id and attachment_id:
+        try:
+            _remove_cache_file(_extracted_cache_path(requirement_id, attachment_id))
+        except (OSError, ValueError):
+            pass
     raw_path = str(record.get("storage_path") or "").strip()
     if raw_path:
         _remove_file(Path(raw_path))
@@ -350,3 +357,139 @@ def content_path(record: dict) -> Path | None:
     if not target.is_relative_to(base) or not target.is_file():
         return None
     return target
+
+
+def _extracted_cache_path(requirement_id: str, attachment_id: str) -> Path:
+    owner = hashlib.sha256(requirement_id.encode("utf-8")).hexdigest()[:24]
+    return _safe_resolve(_get_base_dir(), "_extracted", owner, f"{attachment_id}.txt")
+
+
+def _remove_cache_file(path: Path) -> None:
+    try:
+        base = _get_base_dir()
+        target = path.resolve()
+        if not target.is_relative_to(base):
+            return
+        target.unlink(missing_ok=True)
+        parent = target.parent
+        if parent.is_relative_to(base) and parent != base:
+            parent.rmdir()
+    except OSError:
+        pass
+
+
+def _extract_prompt_text(record: dict, file_path: Path) -> tuple[str, str, str]:
+    cache_path = _extracted_cache_path(
+        str(record.get("requirement_id") or ""),
+        str(record.get("id") or ""),
+    )
+    try:
+        if cache_path.is_file() and cache_path.stat().st_mtime_ns >= file_path.stat().st_mtime_ns:
+            with cache_path.open("r", encoding="utf-8") as handle:
+                preview = handle.read(attachments.MAX_INLINE_TEXT_CHARS)
+            return str(cache_path), preview, ""
+    except (OSError, UnicodeError):
+        pass
+
+    extracted, _, error = attachments.parse_attachment_file(
+        file_path,
+        str(record.get("ext") or ""),
+        str(record.get("kind") or ""),
+    )
+    if error:
+        return "", "", error
+    if not extracted:
+        return "", "", ""
+
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = cache_path.with_name(f".{cache_path.name}.{uuid4().hex}.tmp")
+    try:
+        temporary.write_text(extracted, encoding="utf-8")
+        os.replace(temporary, cache_path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return str(cache_path), extracted[:attachments.MAX_INLINE_TEXT_CHARS], ""
+
+
+def _prompt_item(row: sqlite3.Row | dict) -> dict:
+    raw = dict(row)
+    item = _public_item(raw)
+    file_path = content_path(raw)
+    if file_path is None:
+        item["internal_path"] = ""
+        item["error"] = "附件文件不存在或不可读取。"
+        return item
+
+    item["internal_path"] = str(file_path)
+    if raw.get("kind") == "image":
+        return item
+
+    extracted_path, preview, error = _extract_prompt_text(raw, file_path)
+    if extracted_path:
+        item["preview_text"] = preview
+    if error:
+        item["error"] = error
+    return item
+
+
+def prompt_items_for_requirement(conn: sqlite3.Connection, requirement_id: str) -> list[dict]:
+    if not requirement_id:
+        return []
+    rows = conn.execute(
+        """SELECT * FROM requirement_attachment
+           WHERE requirement_id=? ORDER BY created,rowid""",
+        (requirement_id,),
+    ).fetchall()
+    return [_prompt_item(row) for row in rows]
+
+
+def image_paths_for_requirement(conn: sqlite3.Connection, requirement_id: str) -> list[str]:
+    if not requirement_id:
+        return []
+    rows = conn.execute(
+        """SELECT * FROM requirement_attachment
+           WHERE requirement_id=? AND kind='image' ORDER BY created,rowid""",
+        (requirement_id,),
+    ).fetchall()
+    paths: list[str] = []
+    for row in rows:
+        file_path = content_path(dict(row))
+        if file_path is not None:
+            paths.append(str(file_path))
+    return paths
+
+
+def read_prompt_text(
+    conn: sqlite3.Connection,
+    requirement_id: str,
+    attachment_id: str,
+    *,
+    offset: int = 0,
+    limit: int = 8000,
+) -> dict | None:
+    row = conn.execute(
+        """SELECT * FROM requirement_attachment
+           WHERE id=? AND requirement_id=?""",
+        (attachment_id, requirement_id),
+    ).fetchone()
+    if row is None:
+        return None
+
+    raw = dict(row)
+    file_path = content_path(raw)
+    error = ""
+    if file_path is None:
+        error = "附件文件不存在或不可读取。"
+    elif raw.get("kind") != "image":
+        extracted_path, _, error = _extract_prompt_text(raw, file_path)
+        if extracted_path:
+            raw["internal_extracted_path"] = extracted_path
+    result = attachments.read_attachment_text(raw, offset=offset, limit=limit)
+    return {
+        "attachment_id": attachment_id,
+        "filename": raw.get("filename", ""),
+        "kind": raw.get("kind", ""),
+        "parse_status": "failed" if error else "parsed",
+        "parse_error": error,
+        **result,
+    }
