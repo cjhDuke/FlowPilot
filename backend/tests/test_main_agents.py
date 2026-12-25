@@ -1830,6 +1830,16 @@ def test_batch_cleanup_is_bound_to_confirmed_targets_and_isolates_failures(tmp_p
         conn.execute(
             "UPDATE wb_main_agent SET status='running' WHERE id=?", (first_agent["id"],),
         )
+        conn.execute(
+            """INSERT INTO wb_main_agent_side_chat(agent_id, context_json, created, updated)
+               VALUES(?, '{}', 'now', 'now')""",
+            (first_agent["id"],),
+        )
+        conn.execute(
+            """INSERT INTO wb_main_agent_side_chat_message(id, agent_id, role, content, created)
+               VALUES('side-message', ?, 'user', '侧边聊天记录', 'now')""",
+            (first_agent["id"],),
+        )
     assert client.delete(
         f"{WORKBENCH}/main-agents/{first_agent['id']}/conversation",
     ).status_code == 409
@@ -1848,6 +1858,15 @@ def test_batch_cleanup_is_bound_to_confirmed_targets_and_isolates_failures(tmp_p
     assert conversation_batch.status_code == 200, conversation_batch.text
     result = conversation_batch.json()
     assert result["succeeded"] == 1 and result["failed"] == 1
+    with client.app.state.connect() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM wb_main_agent_side_chat WHERE agent_id=?",
+            (first_agent["id"],),
+        ).fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT COUNT(*) FROM wb_main_agent_side_chat_message WHERE agent_id=?",
+            (first_agent["id"],),
+        ).fetchone()[0] == 0
     assert client.get(f"{WORKBENCH}/main-agents/{first_agent['id']}").status_code == 404
     assert client.get(f"{WORKBENCH}/main-agents/{second_agent['id']}").status_code == 200
 
@@ -1901,6 +1920,18 @@ def test_main_agent_rebind_workspace_and_delete_session(tmp_path, monkeypatch):
     assert updated_agent["worktree_path"] == str(worktree2.resolve())
     assert updated_agent["context_packet"]["workspace"]["worktree_path"] == str(worktree2.resolve())
 
+    with client.app.state.connect() as conn:
+        conn.execute(
+            """INSERT INTO wb_main_agent_side_chat(agent_id, context_json, created, updated)
+               VALUES(?, '{}', 'now', 'now')""",
+            (agent_id,),
+        )
+        conn.execute(
+            """INSERT INTO wb_main_agent_side_chat_message(id, agent_id, role, content, created)
+               VALUES('delete-side-message', ?, 'user', '侧边聊天记录', 'now')""",
+            (agent_id,),
+        )
+
     # Delete session with reset_requirement=True
     del_res = client.delete(f"{WORKBENCH}/main-agents/{agent_id}?reset_requirement=true")
     assert del_res.status_code == 200, del_res.text
@@ -1909,6 +1940,13 @@ def test_main_agent_rebind_workspace_and_delete_session(tmp_path, monkeypatch):
 
     # Verify session is deleted
     assert client.get(f"{WORKBENCH}/main-agents/{agent_id}").status_code == 404
+    with client.app.state.connect() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM wb_main_agent_side_chat WHERE agent_id=?", (agent_id,),
+        ).fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT COUNT(*) FROM wb_main_agent_side_chat_message WHERE agent_id=?", (agent_id,),
+        ).fetchone()[0] == 0
 
     # Verify requirement status is back to backlog, branch/worktree empty, and worktree2 directory still exists on disk
     with client.app.state.connect() as conn:

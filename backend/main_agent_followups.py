@@ -102,6 +102,32 @@ def take_next(conn, agent_id: str) -> str | None:
     return row["id"]
 
 
+def cancel_queued(conn, agent_id: str, followup_id: str) -> dict | None:
+    row = conn.execute(
+        "SELECT * FROM wb_main_agent_followup WHERE id=? AND agent_id=?",
+        (followup_id, agent_id),
+    ).fetchone()
+    if row is None:
+        return None
+    try:
+        metadata = json.loads(row["metadata"] or "{}")
+    except (TypeError, json.JSONDecodeError):
+        metadata = {}
+    if not isinstance(metadata, dict) or metadata.get("delivery") != "queue":
+        raise ValueError("只有排队等待执行的消息可以撤销。")
+    deleted = conn.execute(
+        "DELETE FROM wb_main_agent_followup WHERE id=? AND agent_id=?",
+        (followup_id, agent_id),
+    )
+    if deleted.rowcount != 1:
+        return None
+    return {
+        "id": row["id"],
+        "content": row["content"],
+        "created": row["created"],
+    }
+
+
 def cancel_pending(conn, agent_id: str) -> None:
     conn.execute(
         """

@@ -1914,7 +1914,6 @@ export function createMainAgents(React, glass, Choice) {
   return function MainAgents({
     initialAgentId = '',
     onSessionChange,
-    sideChatApiReady = false,
     onOpenKanban,
     onOpenAgentRules,
     onOpenConflictSession,
@@ -1957,6 +1956,7 @@ export function createMainAgents(React, glass, Choice) {
     const fileInputRef = useRef(null)
     const [drafts, setDrafts] = useState({})
     const [cancelling, setCancelling] = useState(false)
+    const [cancellingPendingId, setCancellingPendingId] = useState('')
     const [answeringQuestion, setAnsweringQuestion] = useState('')
     const [quickReplyBusy, setQuickReplyBusy] = useState('')
     const [selectionBusy, setSelectionBusy] = useState('')
@@ -2355,7 +2355,6 @@ export function createMainAgents(React, glass, Choice) {
     }, [loadDetail, loadAgents])
 
     useEffect(() => {
-      setSideChatId('')
       if (!selectedId) return
       follow.current = true
       setDetail(timelines.get(selectedId) || null)
@@ -2705,6 +2704,26 @@ export function createMainAgents(React, glass, Choice) {
         finishDraftSend(selectedId, submitted, accepted)
       }
       if (accepted) await Promise.all([loadDetail(selectedId, true), loadAgents('', true)])
+    }
+
+    async function cancelPendingMessage(message) {
+      if (!selectedId || !message?.id || message.delivery !== 'queue' || cancellingPendingId) return
+      const agentId = selectedId
+      const messageId = message.id
+      setCancellingPendingId(messageId)
+      setError('')
+      try {
+        await request(
+          `/main-agents/${encodeURIComponent(agentId)}/pending-messages/${encodeURIComponent(messageId)}`,
+          {method: 'DELETE'},
+        )
+        if (selectedRef.current === agentId) setNotice('已撤销这条排队消息。')
+      } catch (problem) {
+        if (selectedRef.current === agentId) setError(problem.message || String(problem))
+      } finally {
+        if (selectedRef.current === agentId) await loadDetail(agentId, true)
+        setCancellingPendingId('')
+      }
     }
 
     async function answerUserInput(promptId, answers) {
@@ -3191,6 +3210,16 @@ export function createMainAgents(React, glass, Choice) {
     const busy = selectedActivity.busy
     const cancellingNow = cancelling || selectedActivity.cancelling
     const archived = Boolean(selected?.archived)
+    const currentExecutor = executors[selected?.executor_kind]?.find(item => item.id === selected.executor_id)
+    const sideChatAvailable = Boolean(
+      selected
+      && selected.executor_kind === 'cli'
+      && currentExecutor?.available !== false
+      && !selected.workspace_released
+      && selected.workspace_exists !== false
+      && !archived
+    )
+    const sideChatOpen = Boolean(selected && sideChatId === selected.id && !archived)
     useEffect(() => {
       if (detail?.id === selectedId && !busy && (
         notice === '消息已发给主 Agent，正在后台执行。'
@@ -3204,7 +3233,6 @@ export function createMainAgents(React, glass, Choice) {
       const timer = setTimeout(() => setNotice(''), 4500)
       return () => clearTimeout(timer)
     }, [notice])
-    const currentExecutor = executors[selected?.executor_kind]?.find(item => item.id === selected.executor_id)
     const needsExecutor = !currentExecutor || currentExecutor.available === false
     const permissionModes = selected?.execution_modes || currentExecutor?.execution_modes || []
     const openSetup = () => {
@@ -3276,7 +3304,7 @@ export function createMainAgents(React, glass, Choice) {
     }
     const activeTasks = rosterTasks.filter(task => ['running', 'queued'].includes(task.status))
 
-    return h('section', {className: `ma-page ma-view-${view}`},
+    return h('section', {className: `ma-page ma-view-${view}${sideChatOpen ? ' ma-side-chat-open' : ''}`},
       h('aside', {className: 'ma-roster' + (rosterOpen ? ' expanded' : '')},
         h('div', {className: 'ma-roster-head'},
           h('div', {className: 'ma-roster-heading'},
@@ -3459,8 +3487,14 @@ export function createMainAgents(React, glass, Choice) {
                     value:view,onValueChange:changeView,'aria-label':'主 Agent 页面',
                   }),
                   !archived && h('button', {
-                    type: 'button', className: 'ma-icon-btn', 'aria-label': '侧边聊天', title: '侧边聊天', 'aria-haspopup': 'dialog',
-                    onClick: () => setSideChatId(selected.id),
+                    type: 'button', className: 'ma-icon-btn', 'aria-label': '侧边聊天',
+                    'aria-controls': 'main-agent-side-chat',
+                    'aria-pressed': sideChatId === selected.id,
+                    disabled: !sideChatAvailable,
+                    title: sideChatAvailable
+                      ? '在右侧打开或收起侧边聊天'
+                      : '侧边聊天需要可用且绑定工作树的 CLI 主 Agent',
+                    onClick: () => setSideChatId(current => current === selected.id ? '' : selected.id),
                   }, Icon(CHAT_ICON)),
                   h('details', {className: 'ma-head-more', ref: headMoreRef},
                     h('summary', {'aria-label': '更多操作', title: '更多操作'}, Icon(MORE_ICON)),
@@ -3783,10 +3817,26 @@ export function createMainAgents(React, glass, Choice) {
                   },
                 },
                   dragActive && h('div', {className: 'ma-drop-hint'}, '松开以上传附件（支持图片、PDF、DOCX、PPTX、XLSX、TXT 等）'),
-                  pendingMessages.length > 0 && h('details', null,
+                  pendingMessages.length > 0 && h('details', {className: 'ma-pending'},
                     h('summary', null, pendingSummaryLabel(pendingMessages, busy, liveSteer)),
-                    h('ol', null, pendingMessages.map(message => h('li', {key: message.id},
-                      message.delivery === 'queue' ? '排队 · ' : '', message.content)))),
+                    h('ol', {className: 'ma-pending-list'}, pendingMessages.map(message => h('li', {
+                      key: message.id,
+                      className: 'ma-pending-item',
+                    },
+                      h('span', {className: 'ma-pending-text'},
+                        message.delivery === 'queue' && h('em', {className: 'ma-pending-tag'}, '排队'),
+                        message.content || '仅附件消息'),
+                      message.delivery === 'queue' && h('button', {
+                        type: 'button',
+                        className: 'ma-pending-cancel',
+                        disabled: Boolean(cancellingPendingId) || archived || selected.workspace_released,
+                        'aria-label': '撤销这条排队消息',
+                        onClick: event => {
+                          event.preventDefault()
+                          event.stopPropagation()
+                          cancelPendingMessage(message)
+                        },
+                      }, cancellingPendingId === message.id ? '撤销中…' : '撤销'))))),
                   busy && h('div', {className: 'ma-thinking ma-live', role: 'status'},
                     h('i', null), h('i', null), h('i', null),
                     h('span', null, selectedActivity.cancelling ? '正在取消执行'
@@ -3970,8 +4020,10 @@ export function createMainAgents(React, glass, Choice) {
       },
         h('div', {className: 'ma-preview-body'},
           h(AuthorizedImage, {url: previewImage.url, alt: previewImage.filename, className: 'ma-preview-img'}))),
-      selected && sideChatId === selected.id && !archived && h(SideChat, {
-        key: selected.id, agent: selected, apiReady: sideChatApiReady, onClose: () => setSideChatId(''),
+      sideChatOpen && h(SideChat, {
+        key: selected.id, agent: selected, onClose: () => setSideChatId(current => (
+          current === selected.id ? '' : current
+        )),
       }),
       commitOpen && h(Modal, {className:'fp-dialog ma-commit-dialog', open:true, title:'Commit 改动', closeButton:true, dismissible:true, onOpenChange: open => { if (!open) closePreview('commit', selectedId) }, footer:h('div', {className:'ma-accept-modal-actions'},
         h(Button, {type:'button', disabled:commitBusy, onClick:() => closePreview('commit', selectedId)}, '取消'),

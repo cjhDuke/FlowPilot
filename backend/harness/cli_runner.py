@@ -185,6 +185,7 @@ def run_cli_harness(
     env_overrides: dict[str, str] | None = None,
     resume_session_id: str = "",
     include_codex_stderr: bool = False,
+    bind_runtime: bool = True,
 ) -> HarnessResult:
     events: list[dict[str, Any]] = []
     tool_calls: list[dict[str, Any]] = []
@@ -282,11 +283,19 @@ def run_cli_harness(
             {"stream": "stderr", **_raw_log(stderr_text)},
         )
 
-    if executor_id == "flowpilot-deepseek" and conn is not None:
-        env_overrides = {**(env_overrides or {}),
-                         "FP_DS_DB": conn.execute("PRAGMA database_list").fetchone()[2],
-                         "FP_DS_AGENT": agent_id, "FP_DS_TASK": task_id, "FP_DS_TURN": turn_message_id,
-                         "FP_DS_ACTOR": actor}
+    if bind_runtime:
+        if executor_id == "flowpilot-deepseek" and conn is not None:
+            env_overrides = {**(env_overrides or {}),
+                             "FP_DS_DB": conn.execute("PRAGMA database_list").fetchone()[2],
+                             "FP_DS_AGENT": agent_id, "FP_DS_TASK": task_id, "FP_DS_TURN": turn_message_id,
+                             "FP_DS_ACTOR": actor}
+    else:
+        env_overrides = {
+            **(env_overrides or {}),
+            "FLOWPILOT_HARNESS_STANDALONE": "1",
+            "FLOWPILOT_HARNESS_MODE": str(mode or ""),
+            "FLOWPILOT_HARNESS_WORKTREE": str(worktree_path or ""),
+        }
 
     if conn is not None:
         sqlite_runtime.release_write_transaction(conn, f"启动 CLI 执行器 {executor_id}")

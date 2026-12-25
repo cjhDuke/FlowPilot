@@ -698,6 +698,38 @@ test('侧边聊天与冲突对话同样使用 Enter 发送，Shift + Enter 换�
   }
 })
 
+test('侧边聊天移除 API 模式并改为非模态持久面板', () => {
+  const sideChat = readFileSync(new URL('./dist/main-agent-side-chat.js', import.meta.url), 'utf8')
+  const sideChatCss = readFileSync(new URL('./dist/main-agent-side-chat.css', import.meta.url), 'utf8')
+  const mainAgents = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  const shell = readFileSync(new URL('./dist/shell.js', import.meta.url), 'utf8')
+  assert.doesNotMatch(sideChat, /\bModal\b|apiReady|SegmentedControl|已选模型 API|value: 'api'/)
+  assert.doesNotMatch(sideChat, /history: messages\.slice/)
+  assert.match(sideChat, /return h\('aside'/)
+  assert.match(sideChat, /subscribeSideChats/)
+  assert.match(sideChat, /loadHistory\(agent\.id, request\)/)
+  assert.match(sideChat, /body: JSON\.stringify\(\{content\}\)/)
+  assert.doesNotMatch(mainAgents, /sideChatApiReady|setSideChatId\(''\)/)
+  assert.doesNotMatch(shell, /sideChatApiReady/)
+  assert.match(mainAgents, /ma-side-chat-open/)
+  assert.match(mainAgents, /setSideChatId\(current => current === selected\.id \? '' : selected\.id\)/)
+  assert.match(sideChatCss, /\.ma-page\.ma-side-chat-open/)
+  assert.doesNotMatch(sideChatCss, /\.lg-modal/)
+  assert.match(sideChatCss, /position: fixed/)
+})
+
+test('侧边聊天按 CLI 执行器开放而不限定 Codex', () => {
+  const sideChat = readFileSync(new URL('./dist/main-agent-side-chat.js', import.meta.url), 'utf8')
+  const mainAgents = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  assert.doesNotMatch(sideChat, /codex_app_server|Codex CLI/i)
+  assert.match(sideChat, /agent\.executor_kind === 'cli'/)
+  assert.doesNotMatch(mainAgents, /sideChatAvailable[\s\S]{0,300}codex_app_server/)
+  assert.doesNotMatch(mainAgents, /侧边聊天仅支持.*Codex/)
+  assert.match(mainAgents, /selected\.executor_kind === 'cli'/)
+  assert.match(mainAgents, /currentExecutor\?\.available !== false/)
+  assert.match(mainAgents, /侧边聊天需要可用且绑定工作树的 CLI 主 Agent/)
+})
+
 test('运行中待发送消息区分直接接入与等待本轮结束的排队消息', () => {
   assert.equal(pendingSummaryLabel([], true, true), '')
   assert.equal(pendingSummaryLabel([{delivery: 'queue'}], true, true), '排队消息（1），本轮结束后发送')
@@ -705,4 +737,17 @@ test('运行中待发送消息区分直接接入与等待本轮结束的排队�
   assert.equal(pendingSummaryLabel([{}, {}], true, true), '待接入消息（2）')
   assert.equal(pendingSummaryLabel([{}], true, false), '待执行消息（1）')
   assert.equal(pendingSummaryLabel([{}], false, false), '待执行消息（1），发送后继续')
+})
+
+test('排队消息可单条撤销且不会替换输入框内容', () => {
+  const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  const css = readFileSync(new URL('./dist/main-agents.css', import.meta.url), 'utf8')
+  assert.match(source, /pending-messages\/\$\{encodeURIComponent\(messageId\)\}/)
+  assert.match(source, /message\.delivery === 'queue' && h\('button'/)
+  assert.match(source, /className: 'ma-pending-cancel'/)
+  assert.match(source, /method: 'DELETE'/)
+  assert.match(source, /已撤销这条排队消息/)
+  assert.doesNotMatch(source, /setDraftText\([^\n]*message\.content/)
+  assert.match(css, /\.ma-pending-item/)
+  assert.match(css, /\.ma-pending-cancel/)
 })

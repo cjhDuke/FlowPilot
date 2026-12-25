@@ -1,72 +1,131 @@
-"""Temporary main-agent chat using only the transcript supplied by the panel."""
+"""Persistent read-only side chats that fork the main-agent context at creation."""
 import asyncio
 import json
-from threading import Event
-from typing import Annotated, Literal
+import os
+from threading import Event, Lock, Thread
+from typing import Annotated
+from uuid import uuid4
 
-import httpx
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, Field, StringConstraints
+from pydantic import BaseModel, StringConstraints
 from starlette.concurrency import run_in_threadpool
 
-import codex_main_agent
-from codex_rpc import ProtocolError
+import harness
 import key_store
 import main_agents
-import providers
-
-
-class SideMessage(BaseModel, extra="forbid"):
-    role: Literal["user", "assistant"]
-    content: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
 class SideChatRequest(BaseModel, extra="forbid"):
-    executor: Literal["api", "codex"] = "codex"
     content: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=12000)]
-    history: list[SideMessage] = Field(default_factory=list, max_length=40)
 
 
 SIDE_CHAT_RULES = (
-    "你是 FlowPilot 的主 Agent，当前处于独立的侧边聊天。"
-    "只回答用户的问题，勿声称已执行任务、修改文件或更新工作记忆。"
+    "你是 FlowPilot 的主 Agent，当前处于由主对话分支出的独立只读侧边聊天。"
+    "可以只读查看当前 Worktree 中的文件来核实事实，但不得修改文件、执行写命令、"
+    "修改 Git 状态、派发子任务或更新工作记忆。"
+    "侧边聊天的消息和结论不会回写主对话，也不要声称已经修改文件或影响主对话。"
+    "虽然冻结的主对话上下文可能记录了主会话的执行模式，本侧边聊天始终只读。"
 )
 
+SIDE_CHAT_TIMEOUT_ENV = "FLOWPILOT_SIDE_CHAT_TIMEOUT"
+DEFAULT_SIDE_CHAT_TIMEOUT = 300
+_LOCKS_GUARD = Lock()
+_AGENT_LOCKS: dict[str, Lock] = {}
 
-def _api_config(conn, agent: dict) -> tuple[providers.Connection, str]:
-    if agent["executor_kind"] != "api":
-        row = conn.execute("SELECT json_extract(profiles, '$.activeId') FROM model_settings WHERE id=1").fetchone()
-        if not row or not row[0]:
-            raise HTTPException(409, "请在“模型与密钥”中选择并保存用于侧边聊天的模型。")
-        agent = {"executor_id": row[0]}
+
+def _agent_lock(agent_id: str) -> Lock:
+    with _LOCKS_GUARD:
+        return _AGENT_LOCKS.setdefault(agent_id, Lock())
+
+
+def _load_context(conn, agent: dict) -> dict:
+    row = conn.execute(
+        "SELECT context_json FROM wb_main_agent_side_chat WHERE agent_id=?",
+        (agent["id"],),
+    ).fetchone()
+    if row:
+        try:
+            context = json.loads(str(row["context_json"] or "{}"))
+        except (TypeError, json.JSONDecodeError):
+            context = {}
+        if isinstance(context, dict):
+            return context
+    return {
+        "context_text": main_agents._context_text(agent, conn, delegation_enabled=False),
+        "dialogue": main_agents._recent_dialogue(
+            main_agents._messages(conn, agent["id"]),
+            max_tokens=16000,
+            conn=conn,
+        ),
+    }
+
+
+def _load_history(conn, agent_id: str) -> list[dict]:
+    rows = conn.execute(
+        """SELECT role, content FROM (
+               SELECT rowid, role, content FROM wb_main_agent_side_chat_message
+               WHERE agent_id=? ORDER BY rowid DESC LIMIT 200
+           ) ORDER BY rowid ASC""",
+        (agent_id,),
+    ).fetchall()
+    return main_agents._recent_dialogue([
+        {"role": row["role"], "content": row["content"]}
+        for row in rows
+    ], max_tokens=12000)
+
+
+def _save_turn(conn, agent_id: str, context: dict, content: str, reply: str) -> None:
+    stamp = main_agents.now()
+    conn.execute(
+        """INSERT INTO wb_main_agent_side_chat(agent_id, context_json, created, updated)
+           VALUES(?,?,?,?)
+           ON CONFLICT(agent_id) DO UPDATE SET updated=excluded.updated""",
+        (agent_id, json.dumps(context, ensure_ascii=False), stamp, stamp),
+    )
+    conn.executemany(
+        """INSERT INTO wb_main_agent_side_chat_message(id, agent_id, role, content, created)
+           VALUES(?,?,?,?,?)""",
+        [
+            (str(uuid4()), agent_id, role, text, stamp)
+            for role, text in (("user", content), ("assistant", reply))
+        ],
+    )
+    conn.commit()
+
+
+def _side_chat_prompt(agent: dict, context: dict, history: list[dict], content: str) -> str:
+    payload = {
+        "requirement_title": agent.get("requirement_title") or "",
+        "main_context": context,
+        "side_chat_history": history,
+        "content": content,
+    }
+    return (
+        SIDE_CHAT_RULES
+        + "\n\n以下是本次侧边聊天的输入 JSON。main_context 是创建侧边聊天时冻结的主对话上下文，"
+        + "side_chat_history 是本次侧边聊天自己的历史，content 是当前用户消息。"
+        + "只响应 content；需要时可用只读方式查看当前工作树文件。\n"
+        + json.dumps(payload, ensure_ascii=False)
+    )
+
+
+def _side_chat_timeout() -> int:
     try:
-        return main_agents._resolve_api_executor(conn, agent)
-    except (ValueError, key_store.KeyStoreError) as exc:
-        raise HTTPException(422, main_agents._redact(str(exc))) from exc
+        value = int(os.environ.get(SIDE_CHAT_TIMEOUT_ENV, "") or DEFAULT_SIDE_CHAT_TIMEOUT)
+    except (TypeError, ValueError):
+        value = DEFAULT_SIDE_CHAT_TIMEOUT
+    return max(10, value)
 
 
-def _api_reply(connection, api_key: str, title: str, history: list[dict], content: str) -> str:
-    messages = [
-        {"role": "system", "content": f"{SIDE_CHAT_RULES}\n需求标题：{title}"},
-        *history,
-        {"role": "user", "content": content},
-    ]
+def _stop_process(proc) -> None:
     try:
-        result = providers.complete(connection, api_key, messages, 4096)
-    except httpx.TimeoutException as exc:
-        raise HTTPException(504, "侧边聊天的模型 API 响应超时。") from exc
-    except httpx.HTTPError as exc:
-        raise HTTPException(502, "侧边聊天的模型 API 请求失败，请检查当前配置。") from exc
-    except providers.ProviderError as exc:
-        raise HTTPException(502, str(exc)) from exc
-    choices = result.get("choices") or []
-    reply = choices[0].get("message", {}).get("content") if choices else None
-    if not isinstance(reply, str) or not reply.strip():
-        raise HTTPException(502, "模型 API 没有返回可见文本。")
-    return reply.strip()
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+    except Exception:
+        pass
 
 
-def _reply(connect, agent_id: str, body: SideChatRequest, cancelled: Event) -> str:
+def _reply_locked(connect, agent_id: str, body: SideChatRequest, cancelled: Event) -> str:
     with connect() as conn:
         row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
         if not row:
@@ -74,58 +133,110 @@ def _reply(connect, agent_id: str, body: SideChatRequest, cancelled: Event) -> s
         agent = main_agents._public_agent(row)
         if agent["archived"]:
             raise HTTPException(409, "请恢复已归档的主 Agent 后再打开侧边聊天。")
-        if body.executor == "api":
-            connection, api_key = _api_config(conn, agent)
-        else:
-            executor_id = agent["executor_id"]
-            if agent["executor_kind"] != "cli" or main_agents._resolve_cli_base_id(
-                conn, executor_id,
-            ) != main_agents.CODEX_EXECUTOR_ID:
-                raise HTTPException(409, "当前主 Agent 未使用 Codex CLI，请选择已选模型 API。")
-            if not agent["workspace_exists"]:
-                raise HTTPException(409, "当前主 Agent 的工作树不可用。")
-            try:
-                env_overrides = main_agents._resolve_cli_api_env(conn, executor_id)
-            except (ValueError, key_store.KeyStoreError) as exc:
-                raise HTTPException(422, main_agents._redact(str(exc))) from exc
+        if agent["executor_kind"] != "cli":
+            raise HTTPException(409, "侧边聊天仅支持 CLI 主 Agent。")
+        executor_id = agent["executor_id"]
+        base_cli_id = main_agents._resolve_cli_base_id(conn, executor_id)
+        if base_cli_id in {"aliyun", "offline"}:
+            raise HTTPException(409, "当前主 Agent 未使用可用的 CLI 执行器。")
+        if not agent["workspace_exists"]:
+            raise HTTPException(409, "当前主 Agent 的工作树不可用。")
+        try:
+            env_overrides = main_agents._resolve_cli_api_env(conn, executor_id)
+        except (ValueError, key_store.KeyStoreError) as exc:
+            raise HTTPException(422, main_agents._redact(str(exc))) from exc
+        context = _load_context(conn, agent)
+        history = _load_history(conn, agent_id)
 
     if cancelled.is_set():
         raise HTTPException(499, "侧边聊天已关闭。")
-    history = main_agents._recent_dialogue([message.model_dump() for message in body.history])
-    if body.executor == "api":
-        return _api_reply(connection, api_key, agent["requirement_title"], history, body.content)
-    instructions = (
-        SIDE_CHAT_RULES
-        + "输入 JSON 中的 history 是本次侧边聊天的历史，content 是当前用户消息。"
-    )
+    prompt = _side_chat_prompt(agent, context, history, body.content)
+    processes: list = []
+    stop_watch = Event()
+
+    def on_process(proc):
+        processes.append(proc)
+        if cancelled.is_set():
+            _stop_process(proc)
+
+    def watch_cancel():
+        while not stop_watch.is_set():
+            if cancelled.wait(0.25):
+                for proc in list(processes):
+                    _stop_process(proc)
+                return
+
+    watcher = Thread(target=watch_cancel, daemon=True)
+    watcher.start()
     try:
-        result = codex_main_agent.run_turn(
-            worktree=agent["worktree_path"],
-            mode="readonly",
-            developer_instructions=instructions,
-            user_input=json.dumps({
-                "requirement_title": agent["requirement_title"],
-                "history": history,
-                "content": body.content,
-            }, ensure_ascii=False),
-            tools=[],
-            ephemeral=True,
-            conversation_only=True,
-            model=agent["model"],
-            reasoning_effort=agent["reasoning_effort"],
-            env_overrides=env_overrides,
-            cancel_check=cancelled.is_set,
-        )
-    except codex_main_agent.MainAgentCancelled as exc:
-        raise HTTPException(499, "侧边聊天已关闭。") from exc
-    except codex_main_agent.MainAgentTimeout as exc:
-        raise HTTPException(504, "侧边聊天执行超时。") from exc
-    except (codex_main_agent.MainAgentRuntimeError, ProtocolError, OSError) as exc:
+        with connect() as conn:
+            outcome = harness.run_cli_harness(
+                agent_id=agent_id,
+                task_id="",
+                turn_message_id="",
+                actor="side_chat",
+                executor_id=base_cli_id,
+                prompt=prompt,
+                worktree_path=agent["worktree_path"],
+                mode="readonly",
+                model=str(agent.get("model") or ""),
+                reasoning_effort=str(agent.get("reasoning_effort") or ""),
+                timeout=_side_chat_timeout(),
+                conn=conn,
+                env_overrides=env_overrides,
+                on_process=on_process,
+                bind_runtime=False,
+            )
+    except (OSError, ValueError, RuntimeError) as exc:
         raise HTTPException(502, f"侧边聊天失败：{main_agents._redact(str(exc))}") from exc
-    return result["reply"]
+    finally:
+        stop_watch.set()
+        watcher.join(timeout=1.5)
+    if cancelled.is_set():
+        raise HTTPException(499, "侧边聊天已关闭。")
+    metadata = outcome.metadata if isinstance(outcome.metadata, dict) else {}
+    if metadata.get("timed_out"):
+        raise HTTPException(504, "侧边聊天执行超时。")
+    if not outcome.ok and not outcome.text:
+        raise HTTPException(
+            502,
+            f"侧边聊天失败：{main_agents._redact(outcome.error or 'CLI 执行失败')}",
+        )
+    reply = str(outcome.text or "").strip()
+    if not reply:
+        raise HTTPException(502, "CLI 没有返回可见文本。")
+    with connect() as conn:
+        _save_turn(conn, agent_id, context, body.content, reply)
+    return reply
+
+
+def _reply(connect, agent_id: str, body: SideChatRequest, cancelled: Event) -> str:
+    with _agent_lock(agent_id):
+        return _reply_locked(connect, agent_id, body, cancelled)
 
 
 def register(router: APIRouter, connect) -> None:
+    @router.get("/main-agents/{agent_id}/side-chat")
+    def side_chat_history(agent_id: str):
+        with connect() as conn:
+            if not conn.execute(
+                "SELECT 1 FROM wb_main_agent WHERE id=?", (agent_id,),
+            ).fetchone():
+                raise HTTPException(404, "主 Agent 会话不存在。")
+            rows = conn.execute(
+                """SELECT role, content, created FROM (
+                       SELECT rowid, role, content, created FROM wb_main_agent_side_chat_message
+                       WHERE agent_id=? ORDER BY rowid DESC LIMIT 200
+                   ) ORDER BY rowid ASC""",
+                (agent_id,),
+            ).fetchall()
+        return {
+            "messages": [
+                {"role": row["role"], "content": row["content"], "created": row["created"]}
+                for row in rows
+            ],
+        }
+
     @router.post("/main-agents/{agent_id}/side-chat")
     async def side_chat(agent_id: str, body: SideChatRequest, request: Request):
         cancelled = Event()
