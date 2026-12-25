@@ -1,24 +1,34 @@
-# FlowPilot
+# FlowPilot · 本地优先的多 Agent 代码工作台
 
-FlowPilot 是本地优先的多 Agent 代码工作台与文档工作流应用。文档、任务记录和密钥配置默认保存在本机，桌面端与浏览器共用同一套 FastAPI 服务；既可完成文档评审、原文提炼和报告生成，也可完成需求管理、隔离开发、测试验收与 PR 合并。
+FlowPilot 是运行在本机的多 Agent 代码协作工作台。它把需求分析、需求看板、主 Agent 与子 Agent、Git 分支、独立 Worktree、测试验收、Commit/PR 和冲突合并放在同一条工作流中。
 
-![FlowPilot 任务确认界面](docs/preview/guided/guide-confirm.png)
+默认只读；写操作先确认；代码修改进入独立 Worktree；Commit、Push、PR 与合并由你决定。项目数据保存在本机 SQLite，密钥通过 Windows DPAPI 加密保存，服务默认只监听 `127.0.0.1`。当前版本以仓库 [`VERSION`](VERSION) 为准。
 
-## 核心能力
+![FlowPilot 主 Agent 工作区](docs/preview/readme/main-agent.png)
 
-- **文档工作流**：读取 TXT、Markdown、PDF、Word、PowerPoint，按确认后的 DAG 流程生成 Markdown 报告。
-- **多 Agent 协作**：主 Agent 拆分可独立交付的子任务，按执行器能力派发、跟踪并整合结果。
-- **本地代码工作台**：在独立 worktree 中分析、修改、检查和审查代码，支持并行开发、冲突处理与本地交付。
-- **需求与 Git 协作**：使用看板管理需求，查看 Git 树，同步 GitHub Issues/PR，并在明确确认后执行写操作。
-- **模型与数据安全**：支持 DeepSeek、OpenAI、Anthropic、兼容端点及多 CLI；密钥通过 Windows DPAPI 保存在本机，外发内容执行前确认。
+## 核心模块
+
+| 模块 | 主要能力 |
+| --- | --- |
+| 需求分析 | 先梳理项目目标、范围和优先级，再将确认后的需求同步到需求看板。 |
+| 需求看板 | 管理待办、开发中、待合并、已完成四列；支持优先级、标签、依赖、附件、GitHub Issues 和领取需求。 |
+| 主 Agent | 绑定需求对应的分支与 Worktree，选择 CLI 执行器，派发子任务并整合结果；支持附件、时间线、验收、Commit 和 PR。 |
+| Agent 规则 | 配置可用 CLI、模型与思考强度、只读/可写权限、能力评分、子任务路由和全局硬约束。 |
+| Git 树 | 查看提交拓扑、分支、Worktree 和差异；执行受控的分支同步、Merge、Rebase、Push、PR 与 Reflog 恢复。 |
+| 冲突合并 Agent | 持续发现并逐条处理待合并 PR，每条按需使用独立工作树；最终在长期集成工作树中核对最新目标分支、已验证目录树和 PR 头提交后顺序合入，清理工作树时保留分支、提交、恢复引用和会话记录。 |
+| 使用指南 | 应用内置的完整操作说明，覆盖准备、发起任务、协作推进、验证交付和常见问题。 |
+
+后端同时保留 DAG 文档工作流引擎、变更快照、检查清单、独立审查和并行集成能力；当前主导航以需求和代码交付流程为主。
 
 ## 快速开始
 
-### 1. 准备环境
+### 环境要求
 
-Windows 10/11、Python 3.12+、Node.js 22+、Git；桌面模式还需 Microsoft Edge 与 WebView2 Runtime。
+- Windows 10 / 11，Python 3.12+、Node.js 22+、Git
+- 桌面端需要 Microsoft Edge 与 WebView2 Runtime
+- 以下启动与构建命令以 Windows PowerShell 为例
 
-### 2. 安装
+### 安装依赖
 
 ```powershell
 git clone https://github.com/cjhDuke/FlowPilot.git
@@ -27,50 +37,96 @@ cd FlowPilot
 npm ci
 ```
 
-### 3. 启动
+### 启动桌面端
 
-**桌面端**
+首次构建或更新源码后执行：
 
 ```powershell
 .\scripts\build.ps1
 .\FlowPilot.exe
 ```
 
-**浏览器开发模式**
+构建脚本会先构建 `frontend/dist/workbench/`，再生成根目录 `FlowPilot.exe`。
+
+### 启动浏览器开发模式
 
 ```powershell
 .\scripts\dev.ps1
 ```
 
-打开 `http://127.0.0.1:8000/`。修改 `frontend/workbench/` 或 `frontend/collab-flow/` 后，先运行 `npm run build` 再刷新。
+打开终端输出的本地地址。主检出默认使用 `http://127.0.0.1:8000/`；关联 Worktree 会自动选择空闲端口，并使用独立数据库。
+
+修改 `frontend/workbench/` 或 `frontend/collab-flow/` 后运行 `npm run build`。需要使用隔离数据演练时，可运行 `.\scripts\preview.ps1`。
 
 ## 完成第一项任务
 
-1. 打开 **新建任务**，选择 **需求评审** 或 **原文转报告**，点击 **添加文件**。
-2. 点击 **预览计划**，核对步骤、输入和模型去向；只在必要时调整工作流。
-3. 点击 **确认并运行**，完成后查看结果并点击 **下载报告**。
+### 1. 绑定项目和执行器
 
-![上传文档并预览计划](docs/preview/guided/chat-plan.png)
+1. 点击左上角项目名称，在 **项目设置** 中选择包含 `.git` 的本地仓库。
+2. 打开左下角 **设置 → 模型与密钥**，配置供应商、模型和密钥；密钥只以 DPAPI 密文保存在本机。
+3. 打开 **Agent 规则**，确认存在可用 CLI 执行器，并按任务需要选择只读或可写工作区权限。
+4. 首次绑定仓库后，建议先在主 Agent 中提一个只读问题，确认文件读取正常。
 
-![查看并下载报告](docs/preview/guided/guide-results.png)
+### 2. 建立并领取需求
 
-需求评审和原文转报告可使用本地规则，无需密钥。涉及在线模型时，先在 **模型与密钥** 中完成配置；只有确认后的内容才会发送给对应供应商。
+在 **需求分析** 中整理目标与范围，或直接在 **需求看板** 新建需求。需求说明应包含目标、范围、约束和验收标准。
 
-## 主要入口
+待办卡片点击 **领取** 后，FlowPilot 会核对本地 `main` 与远端 `main`，再创建任务分支和独立 Worktree，并自动生成对应的主 Agent 会话。
 
-| 入口 | 用途 |
-| --- | --- |
-| 新建任务 | 对话、需求评审、原文转报告和任务计划确认 |
-| 工作台 | 查看流程、执行进度、报告和历史运行 |
-| 主 Agent | 管理需求会话、执行器、子任务和交付结果 |
-| 协作开发 | 需求看板、Git 树、worktree、PR 与冲突处理 |
-| 模型与密钥 | 配置供应商、模型和本机加密凭据 |
+![FlowPilot 需求看板](docs/preview/readme/kanban.png)
+
+### 3. 让主 Agent 推进
+
+1. 在 **主 Agent** 中选择执行器、模型、思考强度和本轮会话权限。
+2. 发送明确指令：说明目标、允许修改的路径、不得触碰的范围和验证方式。
+3. 需要拆分工作时，主 Agent 可按“可独立交付的功能切片”派发子任务；同一 Worktree 的写任务会串行执行，避免互相覆盖。
+4. 在会话中查看子任务状态、命令结果、失败原因和最终回复；失败时先修正配置或任务说明，再重试。
+
+### 4. 验证、提交与交付
+
+1. 在 **Git 树** 中核对分支、Worktree、未提交文件和真实差异，确认没有夹带密钥、数据库或无关文件。
+2. 运行项目测试和需求验收步骤。没有有效证据、必选检查失败或结果过期时，不要接受交付。
+3. 在主 Agent 中基于真实差异生成 Commit，再创建或更新 PR。
+4. PR 落后于主线或存在冲突时，进入 **冲突合并 Agent** 同步、处理并重新验证，之后再合并。
+
+## 内置使用指南
+
+左侧 **使用指南** 给出了完整的四阶段流程、推荐任务写法和常见问题，适合首次使用者按页面操作。
+
+![FlowPilot 使用指南](docs/preview/readme/usage-guide.png)
+
+## 本地数据与安全边界
+
+- **本机服务**：服务仅绑定 `127.0.0.1`；主数据库默认位于 `data/flowpilot.sqlite3`，关联 Worktree 使用各自独立的数据库。
+- **密钥保护**：模型、CLI 第三方 API 和 GitHub 凭据通过 Windows DPAPI 保存；接口、日志和页面不返回明文。
+- **明确授权**：涉及外部模型、CLI 执行、代码修改、测试命令、提交、推送或合并前，FlowPilot 会展示执行范围并等待确认。
+- **Worktree 隔离**：修改不会直接覆盖原仓库当前工作区；验收接受后只交付到任务分支，不会自动发布或合入主线。
+- **可恢复 Git 操作**：写操作前检查工作树状态；禁止强推和静默覆盖历史，并提供操作记录、Reflog 与冲突恢复入口。
+
+## 项目结构
+
+```text
+FlowPilot/
+├── backend/             # FastAPI、SQLite、Agent、Git/Worktree、冲突处理与测试
+├── frontend/
+│   ├── dist/            # 实际静态页面与独立前端模块
+│   ├── workbench/       # 工作台预览源码，构建到 dist/workbench
+│   └── collab-flow/     # 协作流图源码，构建到 dist/collab-flow*
+├── desktop/             # Windows WebView2 桌面壳与本地服务启动器
+├── scripts/             # 环境、启动、构建、恢复与发布检查
+├── docs/                # 架构、UI、权限、协作与长期计划
+├── examples/            # 示例需求与演示资料
+└── VERSION              # 产品版本
+```
 
 ## 开发与验证
 
 ```powershell
-# 后端单元测试
+# 后端全部测试
 .\.venv\Scripts\python.exe -m pytest -q
+
+# 后端定向测试（按改动选择）
+.\.venv\Scripts\python.exe -m pytest -q backend/tests/test_workbench.py backend/tests/test_main_agents.py
 
 # 前端单元测试
 npm test
@@ -78,17 +134,20 @@ npm test
 # 工作台构建与浏览器冒烟
 npm run preview:test
 
-# 首页、引导流程与桌面冒烟
+# 首页、使用指南与桌面冒烟
 npm run smoke
+npm run smoke:guide
 .\desktop\smoke.ps1
 ```
 
-架构、设计边界、协作流程和更完整的验证说明见 [AGENTS.md](AGENTS.md)。
+外部 GitHub、模型和 CLI 调用在自动化测试中使用 mock/fake，不依赖真实密钥和公网。提交前应运行与改动范围对应的测试，并核对完整 diff。
 
 ## 文档导航
 
+- [开发导航与协作约束](AGENTS.md)
 - [系统架构与后端规范](docs/ARCHITECTURE.md)
 - [界面与交互规范](docs/UI-STANDARD.md)
 - [权限与数据流说明](docs/DATA-FLOW-AND-PERMISSIONS.md)
+- [构建与协作贡献规范](docs/FlowPilot构建与协作贡献规范.md)
 - [升级、备份与发布](docs/MIGRATION-AND-RELEASE.md)
 - [更新日志](CHANGELOG.md)
