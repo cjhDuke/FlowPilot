@@ -4,6 +4,7 @@ export const COLUMNS = [
   { id: 'ready', label: '待合并', hint: '等待检查与合入' },
   { id: 'done', label: '已完成', hint: '已交付' },
 ]
+export const PENDING_REVIEW_STATUS = 'pending_review'
 
 export const PRIORITIES = [
   { value: 'high', label: '高' },
@@ -37,6 +38,20 @@ export function sortCards(cards) {
     || Number(left.position) - Number(right.position)
     || String(left.created).localeCompare(String(right.created))
     || String(left.id).localeCompare(String(right.id)))
+}
+
+export function pendingReviewCards(cards = []) {
+  return (Array.isArray(cards) ? cards : [])
+    .filter(card => card?.status === PENDING_REVIEW_STATUS)
+    .sort((left, right) =>
+      Number(left.position) - Number(right.position)
+      || String(right.updated || '').localeCompare(String(left.updated || ''))
+      || String(left.id).localeCompare(String(right.id)))
+}
+
+export function boardCards(cards = []) {
+  return (Array.isArray(cards) ? cards : [])
+    .filter(card => card?.status !== PENDING_REVIEW_STATUS && STATUS_ORDER[card?.status] !== undefined)
 }
 
 export function visibleCards(cards, query = '') {

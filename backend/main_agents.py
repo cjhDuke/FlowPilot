@@ -4843,6 +4843,13 @@ def _run_subtask(connect, agent_id: str, task_id: str) -> None:
                 prompt = _subtask_prompt(agent, task)
                 status, result, error = "failed", "", ""
                 task_meta: dict = {}
+                executor_events: list[dict] = []
+
+                def record_event(ev):
+                    if isinstance(ev, dict):
+                        executor_events.append(ev)
+                    _record_harness_event(connect, ev)
+
                 try:
                     if task["executor_kind"] == "api":
                         raise ValueError("模型 API 不能作为子任务执行器，请改派 CLI 执行器。")
@@ -4869,7 +4876,7 @@ def _run_subtask(connect, agent_id: str, task_id: str) -> None:
                             task_id=task_id,
                             turn_message_id=str(task.get("turn_message_id") or ""),
                             scope=str(task.get("scope") or ""),
-                            on_event=lambda ev: _record_harness_event(connect, ev),
+                            on_event=record_event,
                         )
                         outcome = harness.run_api_harness(
                             connection=connection,
@@ -4915,7 +4922,7 @@ def _run_subtask(connect, agent_id: str, task_id: str) -> None:
                             env_overrides=env, extra_args=extra,
                             timeout=600,
                             conn=conn,
-                            on_event=lambda ev: _record_harness_event(connect, ev),
+                            on_event=record_event,
                         )
                         task_meta = {
                             "exit_code": outcome.exit_code,
@@ -4930,6 +4937,54 @@ def _run_subtask(connect, agent_id: str, task_id: str) -> None:
                     status, error = "done", ""
                 except Exception as exc:
                     status, error = "failed", _redact(str(exc) or exc.__class__.__name__)
+                full_result = result.strip()
+                if status == "done" and full_result:
+                    has_text = any(
+                        isinstance(ev, dict)
+                        and str(ev.get("kind") or "") == "text"
+                        and str(ev.get("detail") or "").strip() == full_result
+                        for ev in executor_events
+                    )
+                    if not has_text:
+                        _record_harness_event(connect, {
+                            "id": f"subtask-result-{task_id}",
+                            "agent_id": agent_id,
+                            "task_id": task_id,
+                            "turn_message_id": str(task.get("turn_message_id") or ""),
+                            "actor": "sub_agent",
+                            "kind": "text",
+                            "title": "子任务结果",
+                            "detail": full_result,
+                            "data": {
+                                "event": "subtask_result",
+                                "executor_kind": str(task.get("executor_kind") or ""),
+                                "executor_id": str(task.get("executor_id") or ""),
+                            },
+                        })
+                elif status == "failed" and error:
+                    has_error = any(
+                        isinstance(ev, dict)
+                        and str(ev.get("kind") or "") == "error"
+                        and error in str(ev.get("detail") or "")
+                        for ev in executor_events
+                    )
+                    if not has_error:
+                        _record_harness_event(connect, {
+                            "id": f"subtask-error-{task_id}",
+                            "agent_id": agent_id,
+                            "task_id": task_id,
+                            "turn_message_id": str(task.get("turn_message_id") or ""),
+                            "actor": "sub_agent",
+                            "kind": "error",
+                            "title": "子任务执行失败",
+                            "detail": error,
+                            "data": {
+                                "event": "subtask_error",
+                                "fatal": True,
+                                "executor_kind": str(task.get("executor_kind") or ""),
+                                "executor_id": str(task.get("executor_id") or ""),
+                            },
+                        })
                 result = result[:MAX_TASK_RESULT_CHARS]
                 conn.execute(
                     """

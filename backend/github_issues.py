@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import re
+import sqlite3
 from urllib.parse import quote
 
 import github_pr
 import git_tree
 
 
+APPROVED_LABEL = "fp:approved"
 STATE_LABELS = {
     "doing": "fp:doing",
     "ready": "fp:ready",
@@ -21,10 +23,13 @@ LABEL_COLORS = {
     "fp:doing": "1f6feb",
     "fp:review": "d29922",
     "fp:ready": "8250df",
+    "fp:approved": "2da44e",
     "priority:high": "cf222e",
     "priority:medium": "57606a",
     "priority:low": "8c959f",
 }
+REVIEW_WRITE_PERMISSIONS = {"write", "maintain", "admin", "owner"}
+REVIEW_DENIED_REASON = "仅仓库 owner 或具备写入权限的 collaborator 可通过评审"
 MAX_PAGES = 20
 MAX_TAGS = 10
 MAX_TAG_LENGTH = 30
@@ -106,9 +111,9 @@ def _priority(labels, body):
 def _status(state, labels, assignee):
     if state == "closed":
         return "done"
-    if not assignee:
-        return "backlog"
     folded = {label.casefold() for label in labels}
+    if not assignee:
+        return "backlog" if APPROVED_LABEL.casefold() in folded else "pending_review"
     if "fp:review" in folded:
         return "ready"
     for candidate in ("ready", "doing"):
@@ -153,7 +158,9 @@ def issue_payload(card):
     status = card.get("status") or "backlog"
     assignee = str(card.get("assignee") or "").strip()
     labels = [PRIORITY_LABELS.get(card.get("priority"), PRIORITY_LABELS["medium"])]
-    if status in STATE_LABELS:
+    if status == "backlog":
+        labels.insert(0, APPROVED_LABEL)
+    elif status in STATE_LABELS:
         labels.insert(0, STATE_LABELS[status])
     for tag in card.get("tags") or []:
         name = str(tag).strip()
@@ -164,7 +171,7 @@ def issue_payload(card):
         "body": str(card.get("detail") or ""),
         "labels": labels,
         "state": "closed" if status == "done" else "open",
-        "assignees": [assignee] if assignee and status != "backlog" else [],
+        "assignees": [assignee] if assignee and status not in ("backlog", "pending_review") else [],
     }
 
 
@@ -201,6 +208,119 @@ def current_login(conn):
     if not login:
         raise github_pr.GitHubError("GitHub 账号信息不完整，请重新连接 GitHub。", 409, "reconnect")
     return login
+
+
+def _connection_optional(conn):
+    try:
+        token, login = _connection(conn)
+        return token, login, ""
+    except (github_pr.GitHubError, sqlite3.Error) as error:
+        login = ""
+        try:
+            row = conn.execute("SELECT login FROM github_connection WHERE id=1").fetchone()
+            login = str(row["login"] or "").strip() if row else ""
+        except sqlite3.Error:
+            login = ""
+        message = "请先连接 GitHub。" if isinstance(error, sqlite3.Error) else str(error)
+        return "", login, message
+
+
+def review_permission(conn, full_name="", *, repo_path="", remote="upstream"):
+    """Confirm whether the connected GitHub account may approve requirements."""
+    result = {
+        "allowed": False,
+        "login": "",
+        "permission": "",
+        "role_name": "",
+        "reason": "",
+    }
+    token, login, connection_error = _connection_optional(conn)
+    result["login"] = login
+    if connection_error or not token:
+        result["reason"] = f"无法确认 GitHub 评审权限：{connection_error or '请先连接 GitHub。'}"
+        return result
+    if not login:
+        result["reason"] = "GitHub 账号信息不完整，请重新连接 GitHub 后再评审。"
+        return result
+
+    target = str(full_name or "").strip()
+    owner, name = "", ""
+    if target:
+        owner, _, name = target.partition("/")
+    elif repo_path:
+        try:
+            info = repo_info(repo_path, remote)
+            owner, name = info["owner"], info["name"]
+        except (github_pr.GitHubError, git_tree.GitError) as error:
+            result["reason"] = f"无法确认当前看板关联的 GitHub 仓库：{error}"
+            return result
+    if not owner or not name or "/" in name:
+        result["reason"] = "无法确认当前看板关联的 GitHub 仓库，不能验证评审权限。"
+        return result
+
+    info = {"owner": owner, "name": name, "full_name": f"{owner}/{name}"}
+    try:
+        with github_pr._make_client(token) as client:
+            try:
+                raw = github_pr._request_json(
+                    client, "GET",
+                    f"{github_pr._repo_path(info)}/collaborators/{quote(login, safe='')}/permission",
+                    token,
+                )
+            except github_pr.GitHubError as error:
+                if error.status_code not in (403, 404):
+                    raise
+                try:
+                    repository = github_pr._request_json(
+                        client, "GET", github_pr._repo_path(info), token,
+                    )
+                except github_pr.GitHubError as repository_error:
+                    if repository_error.status_code in (403, 404):
+                        result["reason"] = REVIEW_DENIED_REASON
+                    else:
+                        result["reason"] = f"无法确认 GitHub 评审权限：{repository_error}"
+                    return result
+                permissions = (
+                    repository.get("permissions")
+                    if isinstance(repository, dict) and isinstance(repository.get("permissions"), dict)
+                    else {}
+                )
+                inferred = ""
+                for key, role in (("admin", "admin"), ("maintain", "maintain"), ("push", "write")):
+                    if permissions.get(key):
+                        inferred = role
+                        break
+                is_owner = login.casefold() == owner.casefold()
+                raw = {
+                    "permission": inferred or ("admin" if is_owner else ""),
+                    "role_name": "owner" if is_owner else inferred,
+                }
+    except github_pr.GitHubError as error:
+        result["reason"] = f"无法确认 GitHub 评审权限：{error}"
+        return result
+    if not isinstance(raw, dict):
+        result["reason"] = "无法确认 GitHub 评审权限：GitHub 返回的权限信息无效。"
+        return result
+
+    permission = str(raw.get("permission") or "").strip().lower()
+    role_name = str(raw.get("role_name") or "").strip().lower()
+    result["permission"] = permission
+    result["role_name"] = role_name
+    is_owner = login.casefold() == owner.casefold()
+    allowed = (
+        is_owner
+        or permission in REVIEW_WRITE_PERMISSIONS
+        or role_name in REVIEW_WRITE_PERMISSIONS
+    )
+    result["allowed"] = allowed
+    if allowed:
+        result["reason"] = (
+            "当前账号是仓库 owner，可通过评审。"
+            if is_owner else "当前账号具备仓库写权限，可通过评审。"
+        )
+    else:
+        result["reason"] = REVIEW_DENIED_REASON
+    return result
 
 
 def pull_issues(conn, repo_path, remote="upstream"):

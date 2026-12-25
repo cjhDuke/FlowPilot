@@ -718,6 +718,95 @@ def test_cli_harness_aggregates_codex_events_and_uses_final_message(tmp_path, mo
     assert not any(event["title"] == "CLI 日志" for event in result.events)
 
 
+def test_cli_harness_streams_codex_events_before_process_returns(tmp_path, monkeypatch):
+    _root, worktree, _branch = repo_with_worktree(tmp_path)
+    raw_lines = [
+        json.dumps({"type": "thread.started", "thread_id": "stream-thread"}),
+        json.dumps({"type": "item.started", "item": {
+            "id": "cmd-stream",
+            "type": "command_execution",
+            "command": "pytest -q",
+            "status": "in_progress",
+        }}),
+        json.dumps({"type": "item.completed", "item": {
+            "id": "cmd-stream",
+            "type": "command_execution",
+            "command": "pytest -q",
+            "status": "completed",
+            "exit_code": 0,
+            "aggregated_output": "10 passed",
+        }}),
+        json.dumps({"type": "item.completed", "item": {
+            "id": "msg-stream",
+            "type": "agent_message",
+            "text": "流式完成",
+        }}, ensure_ascii=False),
+        json.dumps({"type": "turn.completed", "usage": {
+            "input_tokens": 10,
+            "output_tokens": 5,
+        }}),
+    ]
+    parsed = cli_agents.parse_codex_output("\n".join(raw_lines))
+    observed_before_return = []
+    emissions = []
+
+    def fake_execute(*args, **kwargs):
+        for line in raw_lines:
+            kwargs["on_output"]("stdout", line)
+        observed_before_return.extend(
+            event for event in emissions
+            if event.get("task_id") == "task-stream"
+        )
+        return {
+            "ok": True,
+            "exit_code": 0,
+            "stdout": "流式完成",
+            "raw_stdout": "\n".join(raw_lines),
+            "structured": True,
+            "structured_events": parsed["events"],
+            "usage": parsed["usage"],
+            "external_session_id": parsed["session_id"],
+        }
+
+    monkeypatch.setattr(cli_agents, "execute_cli_agent", fake_execute)
+
+    result = run_cli_harness(
+        agent_id="agent-stream",
+        task_id="task-stream",
+        turn_message_id="turn-stream",
+        actor="sub_agent",
+        executor_id="codex",
+        prompt="stream",
+        worktree_path=str(worktree),
+        on_event=emissions.append,
+    )
+
+    assert result.ok is True
+    assert any(
+        event["kind"] == "command" and event["data"].get("phase") == "started"
+        for event in observed_before_return
+    )
+    assert any(
+        event["kind"] == "text" and event["detail"] == "流式完成"
+        for event in observed_before_return
+    )
+    emitted_commands = [
+        event for event in emissions
+        if event["kind"] == "command"
+        and event["data"].get("item_id") == "cmd-stream"
+    ]
+    assert [event["data"].get("phase") for event in emitted_commands] == ["started", "completed"]
+    assert len([
+        event for event in result.events
+        if event["kind"] == "command"
+    ]) == 1
+    assert len([
+        event for event in emissions
+        if event["kind"] == "text" and event["detail"] == "流式完成"
+    ]) == 1
+    assert result.metadata["external_session_id"] == "stream-thread"
+
+
 def test_cli_harness_merges_stderr_and_never_uses_error_keywords(tmp_path, monkeypatch):
     _root, worktree, _branch = repo_with_worktree(tmp_path)
     stderr_text = "stderr-1\nerror: this is test output\nfailed but not an exit signal\n"

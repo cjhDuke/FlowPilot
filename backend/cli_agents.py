@@ -1577,65 +1577,98 @@ _CONFIG_WARNING = re.compile(
 )
 
 
-def parse_codex_output(stdout: str, *, conflict_codex: bool = False) -> dict:
-    """Parse ``codex exec --json`` JSONL while remaining safe on plain output."""
-    events: list[dict] = []
-    errors: list[str] = []
-    usage: dict = {}
-    final_text = ""
-    structured = False
-    session_id = ""
-    config_warning = False
-    completed = False
+class CodexOutputParser:
+    """Incrementally parse ``codex exec --json`` JSONL output line by line."""
 
-    for line in str(stdout or "").splitlines():
-        stripped = line.strip()
+    def __init__(self, *, conflict_codex: bool = False) -> None:
+        self.conflict_codex = conflict_codex
+        self.events: list[dict] = []
+        self.errors: list[str] = []
+        self.usage: dict = {}
+        self.final_text = ""
+        self.structured = False
+        self.session_id = ""
+        self.config_warning = False
+        self.completed = False
+
+    def feed_line(self, line: str) -> dict:
+        """Parse one line and return only the fields newly discovered on it."""
+        parsed = {
+            "recognized": False,
+            "structured": False,
+            "events": [],
+            "text": "",
+            "errors": [],
+            "usage": {},
+            "session_id": "",
+        }
+        stripped = str(line or "").strip()
         if not stripped:
-            continue
+            return parsed
         try:
             obj = json.loads(stripped)
         except (TypeError, ValueError):
-            continue
+            return parsed
         if not isinstance(obj, dict):
-            continue
+            return parsed
         if obj.get("type") == "thread.started" and obj.get("thread_id"):
-            session_id = str(obj["thread_id"])
-        recognized, parsed_events, parsed_text, parsed_errors, parsed_usage = _parse_codex_object(obj)
+            self.session_id = str(obj["thread_id"])
+            parsed["session_id"] = self.session_id
+        recognized, events, final_text, errors, usage = _parse_codex_object(obj)
         if not recognized:
-            continue
-        structured = True
-        if conflict_codex:
+            return parsed
+        self.structured = True
+        parsed["recognized"] = True
+        parsed["structured"] = True
+        if self.conflict_codex:
             typ = obj.get("type")
             if typ == "turn.completed":
-                completed = True
-            if typ == "error" and parsed_errors and (
-                    _CONFIG_WARNING.match(parsed_errors[0])
+                self.completed = True
+            if typ == "error" and errors and (
+                    _CONFIG_WARNING.match(errors[0])
                     or str(obj.get("severity", "")).lower() in ("warning", "warn")):
-                config_warning = True
-                parsed_events = [_codex_event("progress", "Codex 配置警告", parsed_errors[0])]
-                parsed_errors = []
-            if typ == "turn.failed":
-                errors.insert(0, parsed_errors[0])
-        events.extend(parsed_events)
-        if parsed_text:
-            final_text = parsed_text
-        for message in parsed_errors:
-            if message and message not in errors:
-                errors.append(message)
-        if parsed_usage:
-            usage = {**usage, **parsed_usage}
+                self.config_warning = True
+                events = [_codex_event("progress", "Codex 配置警告", errors[0])]
+                errors = []
+            if typ == "turn.failed" and errors:
+                self.errors.insert(0, errors[0])
+        self.events.extend(events)
+        if final_text:
+            self.final_text = final_text
+        for message in errors:
+            if message and message not in self.errors:
+                self.errors.append(message)
+        if usage:
+            self.usage = {**self.usage, **usage}
+        parsed["events"] = list(events)
+        parsed["text"] = final_text
+        parsed["errors"] = list(errors)
+        parsed["usage"] = dict(usage)
+        return parsed
 
-    if not structured:
-        final_text = str(stdout or "").strip()
-    return {
-        **({"warning_only": True} if config_warning and not (completed or final_text or errors) else {}),
-        "structured": structured,
-        "text": final_text,
-        "events": events,
-        "errors": errors,
-        "usage": usage,
-        "session_id": session_id,
-    }
+    def result(self) -> dict:
+        result = {
+            "structured": self.structured,
+            "text": self.final_text,
+            "events": list(self.events),
+            "errors": list(self.errors),
+            "usage": dict(self.usage),
+            "session_id": self.session_id,
+        }
+        if self.config_warning and not (self.completed or self.final_text or self.errors):
+            result["warning_only"] = True
+        return result
+
+
+def parse_codex_output(stdout: str, *, conflict_codex: bool = False) -> dict:
+    """Parse ``codex exec --json`` JSONL while remaining safe on plain output."""
+    parser = CodexOutputParser(conflict_codex=conflict_codex)
+    for line in str(stdout or "").splitlines():
+        parser.feed_line(line)
+    result = parser.result()
+    if not result["structured"]:
+        result["text"] = str(stdout or "").strip()
+    return result
 
 
 def extract_codex_result(stdout: str) -> str:

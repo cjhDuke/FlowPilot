@@ -529,6 +529,17 @@ def test_main_agent_delegates_subtask_dynamically_and_injects_ledger(tmp_path, m
     assert assistant["content"] == "最终答复：已整合子 Agent 的结论。"
     task = detail["context_packet"]["tasks"][0]
     path = f"{WORKBENCH}/main-agents/{agent['id']}/tasks/{task['id']}"
+    timeline = client.get(f"{WORKBENCH}/main-agents/{agent['id']}/timeline").json()
+    result_events = [
+        event for event in timeline.get("events", [])
+        if event.get("task_id") == task["id"]
+        and event.get("actor") == "sub_agent"
+        and event.get("kind") == "text"
+    ]
+    assert any(
+        "方案拆成两步" in str(event.get("detail") or "")
+        for event in result_events
+    )
     with client.app.state.connect() as conn:
         conn.executemany(
             "INSERT INTO wb_main_agent_event(id,agent_id,task_id,kind,created) VALUES(?,?,?,?,?)",
@@ -541,6 +552,10 @@ def test_main_agent_delegates_subtask_dynamically_and_injects_ledger(tmp_path, m
     page = client.get(path, params={"after_rowid": first["events"][-1]["rowid"]}).json()
     assert page["events"][-1]["id"] == "step-100"
     assert all(e["task_id"] == task["id"] for e in first["events"] + page["events"])
+    assert any(
+        e.get("actor") == "sub_agent" and e.get("kind") == "text"
+        for e in first["events"] + page["events"]
+    )
     assert page["task"]["result"] == task["result"]
     assert client.get(path.replace(agent["id"], "wrong-agent")).status_code == 404
     assert task["title"] == "拆解实施步骤"
