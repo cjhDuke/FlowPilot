@@ -514,6 +514,41 @@ def test_cli_harness_and_mcp_config(tmp_path):
         monkeypatch_obj.undo()
 
 
+def test_cli_harness_bind_runtime_false_uses_generic_standalone_env(tmp_path, monkeypatch):
+    _root, worktree, _ = repo_with_worktree(tmp_path)
+    captured = {}
+
+    def fake_execute(executor, prompt, cwd, **kwargs):
+        captured.update({"executor": executor, "cwd": cwd, **kwargs})
+        return {"ok": True, "exit_code": 0, "stdout": "ok"}
+
+    monkeypatch.setattr(cli_agents, "execute_cli_agent", fake_execute)
+    conn = sqlite3.connect(":memory:")
+    try:
+        result = run_cli_harness(
+            agent_id="agent_123",
+            task_id="task_123",
+            turn_message_id="turn_123",
+            actor="side_chat",
+            executor_id="flowpilot-deepseek",
+            prompt="只读问题",
+            worktree_path=str(worktree),
+            mode="readonly",
+            conn=conn,
+            bind_runtime=False,
+        )
+    finally:
+        conn.close()
+
+    assert result.ok is True
+    env = captured["env_overrides"]
+    assert env["FLOWPILOT_HARNESS_STANDALONE"] == "1"
+    assert env["FLOWPILOT_HARNESS_MODE"] == "readonly"
+    assert env["FLOWPILOT_HARNESS_WORKTREE"] == str(worktree)
+    assert "FP_DS_AGENT" not in env
+    assert "FP_DS_DB" not in env
+
+
 def test_api_harness_graceful_finalize_on_max_rounds(tmp_path, monkeypatch):
     root, worktree, _ = repo_with_worktree(tmp_path)
     sandbox = WorkspaceSandbox(agent_id="test_agent", worktree_path=str(worktree), mode="code")

@@ -63,5 +63,5 @@ test('日志原文通过弹窗预览并按会话分页读取', () => {
   assert.match(source, /h\(TimelineEventLog, \{key: message\.id, events: message\.events, agentId: selectedId\}\)/)
   assert.match(source, /h\(ActivityLog, \{key: message\.id, title: message\.logTitle, entries: message\.entries, agentId: selectedId\}\)/)
   assert.match(source, /h\(ToolEventMessage, \{message, agentId: selectedId\}\)/)
-  assert.match(source, /h\(OutputText, \{item: event, text: logEventText\(event\), agentId, title: operation\(event\)\}\)/)
+  assert.match(source, /h\(OutputText, \{item: event, text: traceEventText\(event\)\}\)/)
 })

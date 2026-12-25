@@ -60,6 +60,24 @@
   z-index: 0;
 }
 
+.pnc-column-band {
+  fill: rgba(235, 242, 255, 0.38);
+  stroke: rgba(108, 137, 190, 0.16);
+  stroke-width: 1;
+  stroke-dasharray: 4 8;
+}
+
+.pnc-column-band.is-alt {
+  fill: rgba(231, 244, 239, 0.3);
+  stroke: rgba(72, 137, 114, 0.14);
+}
+
+.pnc-column-band.is-direct,
+.pnc-column-band.is-unassigned {
+  fill: rgba(248, 244, 236, 0.32);
+  stroke: rgba(165, 139, 94, 0.15);
+}
+
 .pnc-wire-layer {
   z-index: 1;
 }
@@ -104,6 +122,24 @@
   fill: #5f6e86;
   font-size: 12px;
   font-weight: 500;
+  letter-spacing: 0.02em;
+}
+
+.pnc-branch-header-bg {
+  fill: rgba(255, 255, 255, 0.92);
+  stroke: rgba(157, 171, 193, 0.34);
+  stroke-width: 1;
+}
+
+.pnc-branch-header.is-unassigned .pnc-branch-header-bg {
+  fill: rgba(250, 247, 241, 0.94);
+  stroke: rgba(173, 147, 104, 0.34);
+}
+
+.pnc-branch-header-text {
+  fill: #5f6e86;
+  font-size: 11px;
+  font-weight: 700;
   letter-spacing: 0.02em;
 }
 

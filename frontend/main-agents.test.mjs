@@ -5,6 +5,7 @@ import {
   DEFAULT_MAIN_AGENT_PROMPT,
   acceptAgentListResponse,
   activityOf,
+  appendTraceEvents,
   beginAgentListRequest,
   canRestoreAgentSelection,
   chooseAgentId,
@@ -29,9 +30,11 @@ import {
   shouldFillSuggestedPrompt,
   statusOf,
   subtaskResultText,
+  traceEventLabel,
+  traceEventText,
   updateAgentArchived,
 } from './dist/main-agents.js'
-import {fetchTimelinePages} from './dist/main-agent-timeline.js'
+import {fetchTimelinePages, mergeTimeline} from './dist/main-agent-timeline.js'
 
 test('时间线增量请求失败后清空旧游标并完整重载', async () => {
   const cursors = []
@@ -103,6 +106,130 @@ test('子 Agent 事件按 task_id 聚合，并在主会话展示进度与最终�
   assert.match(source, /className: 'ma-subtask-result'/)
   assert.match(css, /\.ma-subtask-progress/)
   assert.match(css, /\.ma-subtask-result/)
+})
+
+test('子 Agent 会话同步工具调用与返回输出，并在进入后直接展示执行时间线', () => {
+  const merged = appendTraceEvents(
+    [{id: 'event-a', kind: 'progress', detail: '开始检索'}],
+    [
+      {id: 'event-a', kind: 'progress', detail: '重复事件'},
+      {
+        id: 'event-b',
+        kind: 'command',
+        data: {
+          phase: 'completed',
+          command: 'pytest -q',
+          exit_code: 0,
+          output: '10 passed',
+        },
+      },
+    ],
+  )
+  assert.deepEqual(merged.map(event => event.id), ['event-a', 'event-b'])
+  assert.equal(merged[0].detail, '开始检索')
+
+  assert.equal(traceEventLabel({kind: 'command', data: {phase: 'started'}}), '命令开始')
+  assert.equal(traceEventLabel({kind: 'command', data: {phase: 'completed'}}), '命令结束')
+  assert.equal(traceEventLabel({kind: 'tool_call', data: {tool: 'read_file'}}), '工具调用 · read_file')
+  assert.equal(traceEventLabel({kind: 'tool_result', data: {tool: 'read_file'}}), '工具返回 · read_file')
+
+  const command = traceEventText({
+    kind: 'command',
+    data: {
+      phase: 'completed',
+      command: 'pytest -q',
+      exit_code: 0,
+      output: '10 passed',
+    },
+  })
+  assert.match(command, /\$ pytest -q/)
+  assert.match(command, /exit code: 0/)
+  assert.match(command, /10 passed/)
+
+  const toolResult = traceEventText({
+    kind: 'tool_result',
+    data: {tool: 'read_file', result: {ok: true, text: '文件内容'}},
+  })
+  assert.match(toolResult, /"ok": true/)
+  assert.match(toolResult, /文件内容/)
+
+  const aggregated = traceEventText({
+    kind: 'command',
+    data: {
+      count: 2,
+      items: [
+        {
+          title: '命令结束',
+          detail: 'pytest -q',
+          data: {
+            phase: 'completed',
+            command: 'pytest -q',
+            exit_code: 0,
+            output: '10 passed',
+          },
+        },
+        {
+          title: '命令结束',
+          detail: 'ruff check .',
+          data: {
+            phase: 'completed',
+            command: 'ruff check .',
+            exit_code: 1,
+            output: 'E501 line too long',
+          },
+        },
+      ],
+    },
+  })
+  assert.match(aggregated, /\$ pytest -q/)
+  assert.match(aggregated, /10 passed/)
+  assert.match(aggregated, /\$ ruff check \./)
+  assert.match(aggregated, /exit code: 1/)
+  assert.match(aggregated, /E501 line too long/)
+  assert.equal(
+    traceEventLabel({kind: 'tool_call', title: '工具调用: read_file', data: {}}),
+    '工具调用 · read_file',
+  )
+
+  const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  const css = readFileSync(new URL('./dist/main-agents.css', import.meta.url), 'utf8')
+  assert.match(source, /appendTraceEvents\(old, incoming\)/)
+  assert.match(source, /cache: 'no-store'/)
+  assert.match(source, /const hasMore = Boolean\(data\.more && incoming\.length\)/)
+  assert.match(source, /const displayed = events\.slice\(-visible\)/)
+  assert.match(source, /className: 'ma-child-timeline'/)
+  assert.match(source, /h\(OutputText, \{item: event, text: traceEventText\(event\)\}\)/)
+  assert.doesNotMatch(source, /className: 'ma-child-log'/)
+  assert.match(css, /\.ma-child-timeline/)
+  assert.match(css, /\.ma-trace-empty/)
+})
+
+test('时间线保留完整 task_states，历史子任务不会从会话树消失', () => {
+  const merged = mergeTimeline(
+    {context_packet: {tasks: [{id: 'old-task'}], task_states: {oldTask: {id: 'old-task', status: 'running'}}}},
+    {
+      tasks: [{id: 'new-task'}],
+      task_states: {
+        'old-task': {id: 'old-task', status: 'done'},
+        'new-task': {id: 'new-task', status: 'running'},
+      },
+    },
+  )
+  assert.deepEqual(merged.context_packet.tasks, [{id: 'new-task'}])
+  assert.equal(merged.context_packet.task_states['old-task'].status, 'done')
+  assert.equal(merged.context_packet.task_states['new-task'].status, 'running')
+
+  const unchanged = mergeTimeline(merged, {status: 'running'})
+  assert.equal(unchanged.context_packet.task_states['old-task'].status, 'done')
+})
+
+test('协作工作台子 Agent 可进入主 Agent 子会话查看执行过程', () => {
+  const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  const collab = readFileSync(new URL('./collab-flow/index.jsx', import.meta.url), 'utf8')
+  assert.match(source, /onOpenSubAgent: \(agentId, taskId\)/)
+  assert.match(source, /pendingTraceRef\.current = String\(taskId\)/)
+  assert.match(collab, /parentAgent: node\.data\?\.parentAgent/)
+  assert.match(collab, /进入子会话/)
 })
 
 test('左侧状态、输入区提示与队列状态保持一致', () => {
@@ -227,8 +354,8 @@ test('Codex 运行中的补充消息提示直接接入当前主对话', () => {
 test('主 Agent 拆分 Commit 与 PR，并按真实差异生成提交和 PR 内容', () => {
   const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
   assert.match(source, /commit-preview/)
-  assert.match(source, /\/main-agents\/\$\{encodeURIComponent\(selectedId\)\}\/commit/)
-  assert.match(source, /main-agents\/\$\{encodeURIComponent\(selectedId\)\}\/accept/)
+  assert.match(source, /\/main-agents\/\$\{encodeURIComponent\(agentId\)\}\/commit/)
+  assert.match(source, /main-agents\/\$\{encodeURIComponent\(agentId\)\}\/accept/)
   assert.match(source, /当前工作树未提交的改动/)
   assert.match(source, /confirm_main_worktree/)
   assert.match(source, /当前为仓库主工作树/)
@@ -244,6 +371,75 @@ test('主 Agent 拆分 Commit 与 PR，并按真实差异生成提交和 PR 内�
   assert.doesNotMatch(source, /交付与集成/)
   assert.doesNotMatch(source, /\/delivery/)
   assert.doesNotMatch(source, /\/integration/)
+})
+
+test('Commit 与 PR 后台提交、完成提示、失败重试和防并发形成闭环', () => {
+  const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  const shell = readFileSync(new URL('./dist/shell.js', import.meta.url), 'utf8')
+  const css = readFileSync(new URL('./dist/main-agents.css', import.meta.url), 'utf8')
+  const commitSubmit = source.slice(
+    source.indexOf('function submitCommit('),
+    source.indexOf('async function openAcceptance('),
+  )
+  const acceptSubmit = source.slice(
+    source.indexOf('function submitAcceptance('),
+    source.indexOf('function selectAgent('),
+  )
+
+  assert.match(commitSubmit, /startPreviewSubmit\('commit', agentId\)/)
+  assert.match(commitSubmit, /getPreview\('accept', agentId\)\.submitting/)
+  assert.doesNotMatch(commitSubmit, /await request/)
+  assert.doesNotMatch(commitSubmit, /clearPreview/)
+  assert.match(commitSubmit, /finishPreviewSubmit\('commit', agentId, \{notice\}\)/)
+  assert.match(commitSubmit, /failPreviewSubmit\('commit', agentId, message\)/)
+  assert.match(commitSubmit, /mountedRef\.current/)
+  assert.match(commitSubmit, /Promise\.allSettled\(\[loadDetail\(agentId\), loadAgents\(agentId, true\)\]\)/)
+
+  assert.match(acceptSubmit, /startPreviewSubmit\('accept', agentId\)/)
+  assert.match(acceptSubmit, /getPreview\('commit', agentId\)\.submitting/)
+  assert.doesNotMatch(acceptSubmit, /await request/)
+  assert.doesNotMatch(acceptSubmit, /clearPreview/)
+  assert.match(acceptSubmit, /finishPreviewSubmit\('accept', agentId, \{notice\}\)/)
+  assert.match(acceptSubmit, /failPreviewSubmit\('accept', agentId, message\)/)
+  assert.match(acceptSubmit, /mountedRef\.current/)
+
+  assert.match(source, /consumeCompletedPreviewNotices\(selectedId\)/)
+  assert.match(source, /setNotice\(completedNotices\.map\(item => item\.notice\)\.join\('；'\)\)/)
+  assert.match(source, /if \(requestedView !== 'collab'\) \{[\s\S]*?consumeCompletedPreviewNotices\(selectedId\)/)
+  assert.match(source, /entry\.state\.ready && !entry\.state\.completed && !entry\.state\.submitting/)
+  assert.match(source, /const previewSubmitting = commitBusy \|\| acceptBusy/)
+  assert.match(source, /previewSubmitting \|\| \(!content && readyIds\.length === 0\)/)
+  assert.match(source, /正在后台提交 Commit\/PR，完成后可继续发送消息/)
+  assert.match(source, /previewSubmitting \? '后台提交中…'/)
+
+  assert.match(source, /if \(current\.ready && current\.errorKind === 'submit'\) \{[\s\S]*?updatePreview\('commit', agentId, \{open: true\}\)/)
+  assert.match(source, /if \(current\.ready && current\.errorKind === 'submit'\) \{[\s\S]*?updatePreview\('accept', agentId, \{open: true\}\)/)
+  assert.match(source, /commitPreviewState\.errorKind === 'submit' && commitPreviewState\.error/)
+  assert.match(source, /acceptPreviewState\.errorKind === 'submit' && acceptPreviewState\.error/)
+  assert.match(source, /className:'ma-submit-error'/)
+
+  assert.match(source, /disabled:busy \|\| archived \|\| selected\.workspace_released \|\| commitPreviewBusy \|\| commitBusy \|\| acceptBusy/)
+  assert.match(source, /disabled:busy \|\| archived \|\| selected\.workspace_released \|\| acceptPreviewBusy \|\| acceptBusy \|\| commitBusy/)
+  assert.match(source, /commitPreviewBusy \? '生成 Commit 文案…' : commitBusy \? 'Commit 提交中…' : 'Commit'/)
+  assert.match(source, /acceptPreviewBusy \? '生成 PR 文案…' : acceptBusy \? 'PR 提交中…' : 'PR'/)
+  assert.match(source, /commitBusy \? '提交中…' : '确认 Commit'/)
+  assert.match(source, /acceptBusy \? '提交中…' : acceptPreview\?\.matched/)
+
+  assert.match(shell, /import \{subscribePreviewEvents\} from '\.\/main-agent-previews\.js'/)
+  assert.match(shell, /subscribePreviewEvents\(event => \{[\s\S]*?if \(page === 6 && mainAgentView !== 'collab'\) return[\s\S]*?setPreviewNotice\(\{\.\.\.event\}\)/)
+  assert.match(shell, /previewNotice && page!==6 && h\('div'/)
+  assert.match(shell, /fp-agent-notice ' \+ \(previewNotice\.tone === 'error' \? 'error' : 'success'\)/)
+  assert.match(shell, /openMainAgent\(target, true\)/)
+  assert.match(shell, /setPreviewNotice\(null\)/)
+  assert.match(shell, /fp-agent-notice-close/)
+  assert.match(shell, /aria-label':'关闭提示'/)
+  assert.match(css, /\.ma-submit-error\s*\{/)
+  assert.match(css, /\.fp-agent-notice\s*\{/)
+  assert.match(css, /\.fp-agent-notice\.success\s*\{/)
+  assert.match(css, /\.fp-agent-notice\.error\s*\{/)
+  assert.match(css, /\.fp-agent-notice-main\s*\{/)
+  assert.match(css, /\.fp-agent-notice-close\s*\{/)
+  assert.match(css, /bottom: 132px/)
 })
 
 test('主 Agent 会话可切换完全访问权限并明确提示风险', () => {
@@ -571,6 +767,38 @@ test('侧边聊天与冲突对话同样使用 Enter 发送，Shift + Enter 换�
   }
 })
 
+test('侧边聊天移除 API 模式并改为非模态持久面板', () => {
+  const sideChat = readFileSync(new URL('./dist/main-agent-side-chat.js', import.meta.url), 'utf8')
+  const sideChatCss = readFileSync(new URL('./dist/main-agent-side-chat.css', import.meta.url), 'utf8')
+  const mainAgents = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  const shell = readFileSync(new URL('./dist/shell.js', import.meta.url), 'utf8')
+  assert.doesNotMatch(sideChat, /\bModal\b|apiReady|SegmentedControl|已选模型 API|value: 'api'/)
+  assert.doesNotMatch(sideChat, /history: messages\.slice/)
+  assert.match(sideChat, /return h\('aside'/)
+  assert.match(sideChat, /subscribeSideChats/)
+  assert.match(sideChat, /loadHistory\(agent\.id, request\)/)
+  assert.match(sideChat, /body: JSON\.stringify\(\{content\}\)/)
+  assert.doesNotMatch(mainAgents, /sideChatApiReady|setSideChatId\(''\)/)
+  assert.doesNotMatch(shell, /sideChatApiReady/)
+  assert.match(mainAgents, /ma-side-chat-open/)
+  assert.match(mainAgents, /setSideChatId\(current => current === selected\.id \? '' : selected\.id\)/)
+  assert.match(sideChatCss, /\.ma-page\.ma-side-chat-open/)
+  assert.doesNotMatch(sideChatCss, /\.lg-modal/)
+  assert.match(sideChatCss, /position: fixed/)
+})
+
+test('侧边聊天按 CLI 执行器开放而不限定 Codex', () => {
+  const sideChat = readFileSync(new URL('./dist/main-agent-side-chat.js', import.meta.url), 'utf8')
+  const mainAgents = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  assert.doesNotMatch(sideChat, /codex_app_server|Codex CLI/i)
+  assert.match(sideChat, /agent\.executor_kind === 'cli'/)
+  assert.doesNotMatch(mainAgents, /sideChatAvailable[\s\S]{0,300}codex_app_server/)
+  assert.doesNotMatch(mainAgents, /侧边聊天仅支持.*Codex/)
+  assert.match(mainAgents, /selected\.executor_kind === 'cli'/)
+  assert.match(mainAgents, /currentExecutor\?\.available !== false/)
+  assert.match(mainAgents, /侧边聊天需要可用且绑定工作树的 CLI 主 Agent/)
+})
+
 test('运行中待发送消息区分直接接入与等待本轮结束的排队消息', () => {
   assert.equal(pendingSummaryLabel([], true, true), '')
   assert.equal(pendingSummaryLabel([{delivery: 'queue'}], true, true), '排队消息（1），本轮结束后发送')
@@ -578,4 +806,17 @@ test('运行中待发送消息区分直接接入与等待本轮结束的排队�
   assert.equal(pendingSummaryLabel([{}, {}], true, true), '待接入消息（2）')
   assert.equal(pendingSummaryLabel([{}], true, false), '待执行消息（1）')
   assert.equal(pendingSummaryLabel([{}], false, false), '待执行消息（1），发送后继续')
+})
+
+test('排队消息可单条撤销且不会替换输入框内容', () => {
+  const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  const css = readFileSync(new URL('./dist/main-agents.css', import.meta.url), 'utf8')
+  assert.match(source, /pending-messages\/\$\{encodeURIComponent\(messageId\)\}/)
+  assert.match(source, /message\.delivery === 'queue' && h\('button'/)
+  assert.match(source, /className: 'ma-pending-cancel'/)
+  assert.match(source, /method: 'DELETE'/)
+  assert.match(source, /已撤销这条排队消息/)
+  assert.doesNotMatch(source, /setDraftText\([^\n]*message\.content/)
+  assert.match(css, /\.ma-pending-item/)
+  assert.match(css, /\.ma-pending-cancel/)
 })

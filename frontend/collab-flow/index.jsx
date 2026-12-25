@@ -47,6 +47,7 @@ function CollabFlowInner({
   errors = [],
   currentAgentId = '',
   onOpenMainAgent,
+  onOpenSubAgent,
   onOpenConflictSession,
   onOpenKanban,
   onOpenGit,
@@ -361,7 +362,11 @@ function CollabFlowInner({
         manualPosRef.current = {};
       }
     } else if (node.type === 'subAgentNode') {
-      setSelectedInspectorItem({ type: 'sub', data: node.data?.task });
+      setSelectedInspectorItem({
+        type: 'sub',
+        data: node.data?.task,
+        parentAgent: node.data?.parentAgent,
+      });
       setActiveDrawer('inspector');
     } else if (node.type === 'conflictAgentNode') {
       setSelectedInspectorItem({ type: 'conflict', data: node.data?.conflict });
@@ -714,6 +719,18 @@ function CollabFlowInner({
                         }}
                       >
                         打开冲突会话
+                      </button>
+                    </div>
+                  )}
+
+                  {type === 'sub' && item?.id && selectedInspectorItem.parentAgent?.id && onOpenSubAgent && (
+                    <div className="cf-drawer-action-row">
+                      <button
+                        type="button"
+                        className="cf-btn primary cf-drawer-action"
+                        onClick={() => onOpenSubAgent(selectedInspectorItem.parentAgent.id, item.id)}
+                      >
+                        进入子会话
                       </button>
                     </div>
                   )}

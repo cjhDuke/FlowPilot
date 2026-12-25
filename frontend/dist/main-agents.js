@@ -12,9 +12,11 @@ import {
   beginPreview,
   clearPreview,
   closePreview,
+  consumeCompletedPreviewNotices,
   failPreview,
   failPreviewSubmit,
   finishPreview,
+  finishPreviewSubmit,
   getPreview,
   getPreviewRevision,
   startPreviewSubmit,
@@ -176,6 +178,143 @@ export function subtaskResultText(task, events = []) {
     .reverse()
     .find(event => event?.kind === 'text' && String(event.detail || '').trim())
   return String(resultEvent?.detail || task?.result || '')
+}
+
+export function appendTraceEvents(current = [], incoming = []) {
+  const merged = Array.isArray(current) ? current.slice() : []
+  const seen = new Set(merged.map(event => event?.id).filter(Boolean))
+  for (const event of Array.isArray(incoming) ? incoming : []) {
+    if (!event) continue
+    if (event.id) {
+      if (seen.has(event.id)) continue
+      seen.add(event.id)
+    }
+    merged.push(event)
+  }
+  return merged
+}
+
+function formatTraceValue(value) {
+  if (typeof value === 'string') return value
+  try { return JSON.stringify(value ?? {}, null, 2) } catch { return String(value ?? '') }
+}
+
+function traceEventItems(event = {}) {
+  const items = event.data?.items
+  return Array.isArray(items) ? items.filter(item => item && typeof item === 'object') : []
+}
+
+function traceOutputValue(output) {
+  if (output == null || output === '') return ''
+  const reference = output && typeof output === 'object' && output.id && output.has_raw !== false
+  return reference ? '' : formatTraceValue(output)
+}
+
+function traceToolName(event = {}) {
+  const data = event.data || {}
+  if (data.tool || data.name) return String(data.tool || data.name)
+  const match = String(event.title || '').match(/[:：]\s*(.+)$/)
+  return match ? match[1].trim() : ''
+}
+
+export function traceEventLabel(event = {}) {
+  const data = event.data || {}
+  const tool = traceToolName(event)
+  if (event.kind === 'command') {
+    if (data.phase === 'started') return '命令开始'
+    if (data.phase === 'completed') return '命令结束'
+    return '终端命令'
+  }
+  if (event.kind === 'tool_call') return tool ? `工具调用 · ${tool}` : '工具调用'
+  if (event.kind === 'tool_result') return tool ? `工具返回 · ${tool}` : '工具返回'
+  if (event.kind === 'file_change') return '文件变更'
+  if (event.kind === 'error') return event.title || '执行异常'
+  if (event.kind === 'text') return event.title || '模型输出'
+  if (event.kind === 'progress') return event.title || '执行进度'
+  return event.title || event.kind || '执行记录'
+}
+
+export function traceEventText(event = {}) {
+  const data = event.data || {}
+  const detail = String(event.detail || '')
+  if (event.kind === 'command') {
+    const items = traceEventItems(event)
+    if (items.length) {
+      return items.map(item => {
+        const itemData = item.data || {}
+        const command = String(itemData.command || item.detail || '').trim()
+        const lines = []
+        if (command) lines.push('$ ' + command)
+        if (itemData.phase === 'completed') {
+          if (itemData.exit_code != null) lines.push('exit code: ' + itemData.exit_code)
+          const output = traceOutputValue(itemData.output)
+          if (output) lines.push(output)
+        } else if (itemData.phase === 'started') {
+          lines.push('命令正在执行…')
+        }
+        return lines.join('\n')
+      }).filter(Boolean).join('\n\n') || detail || event.title || ''
+    }
+    const command = String(data.command || detail || '').trim()
+    const lines = []
+    if (command) lines.push('$ ' + command)
+    if (data.phase === 'completed') {
+      if (data.exit_code != null) lines.push('exit code: ' + data.exit_code)
+      const output = traceOutputValue(data.output)
+      if (output) lines.push(output)
+    } else if (data.phase === 'started') {
+      lines.push('命令正在执行…')
+    }
+    return lines.join('\n') || detail || event.title || ''
+  }
+  if (event.kind === 'tool_call') {
+    const items = traceEventItems(event)
+    if (items.length) {
+      return items.map(item => {
+        const itemData = item.data || {}
+        const requested = itemData.args ?? itemData.arguments
+        return [item.detail, requested == null ? '' : formatTraceValue(requested)].filter(Boolean).join('\n')
+      }).filter(Boolean).join('\n\n') || detail || event.title || ''
+    }
+    return [detail, formatTraceValue(data.args ?? data.arguments ?? {})].filter(Boolean).join('\n')
+  }
+  if (event.kind === 'tool_result') {
+    const items = traceEventItems(event)
+    if (items.length) {
+      return items.map(item => {
+        const itemData = item.data || {}
+        return [item.detail, itemData.result == null ? '' : formatTraceValue(itemData.result)].filter(Boolean).join('\n')
+      }).filter(Boolean).join('\n\n') || detail || event.title || ''
+    }
+    return [detail, data.result == null ? '' : formatTraceValue(data.result)].filter(Boolean).join('\n')
+  }
+  if (event.kind === 'file_change') {
+    const changes = Array.isArray(data.changes) ? data.changes : []
+    if (changes.length) {
+      return changes.map(change =>
+        [change?.status || change?.kind || 'changed', change?.path || change?.file || ''].filter(Boolean).join(' ')
+      ).join('\n')
+    }
+    return detail || event.title || ''
+  }
+  return detail || event.title || ''
+}
+
+function traceEventTone(event = {}) {
+  const data = event.data || {}
+  if (
+    event.kind === 'error'
+    || data.fatal
+    || data.ok === false
+    || (event.kind === 'command' && data.exit_code != null && data.exit_code !== 0)
+    || (event.kind === 'tool_result' && data.result?.ok === false)
+  ) return ' error'
+  if (event.kind === 'command') {
+    if (data.phase === 'started') return ' task-running'
+    if (data.phase === 'completed' && data.exit_code === 0) return ' task-done'
+  }
+  if (event.kind === 'progress' && event.title === 'CLI 执行') return ' task-running'
+  return ''
 }
 
 export function indexSubtaskTasks(tasks = [], taskStates = {}) {
@@ -561,14 +700,23 @@ export function previewPromptFor(agentId) {
   const messages = []
   const tones = []
   for (const [label, state] of states) {
-    if (state.generating) {
+    if (state.submitting) {
+      messages.push(`${label} 提交中`)
+      tones.push('busy')
+    } else if (state.generating) {
       messages.push(`${label} 文案生成中`)
       tones.push('busy')
-    } else if (state.error && state.attention) {
-      messages.push(`${label} 文案生成失败`)
+    } else if (state.completed && state.attention) {
+      messages.push(`${label} 已提交成功，点击查看`)
+      tones.push('ready')
+    } else if (state.attention && state.errorKind === 'submit') {
+      messages.push(`${label} 提交失败，点击重试`)
+      tones.push('error')
+    } else if (state.attention && state.error) {
+      messages.push(`${label} 文案生成失败，点击查看`)
       tones.push('error')
     } else if (state.ready && state.attention) {
-      messages.push(`${label} 文案已生成`)
+      messages.push(`${label} 文案已生成，点击查看`)
       tones.push('ready')
     }
   }
@@ -576,20 +724,22 @@ export function previewPromptFor(agentId) {
   const tone = tones.includes('error') ? 'error' : tones.includes('ready') ? 'ready' : 'busy'
   return {
     tone,
-    label: messages.join(' · ') + (tone === 'ready' ? '，点击查看' : ''),
+    label: messages.join(' · '),
   }
 }
 
 export function activateReadyPreview(agentId) {
   const entries = ['commit', 'accept'].map(kind => ({kind, state: getPreview(kind, agentId)}))
   const candidates = entries
-    .filter(entry => entry.state.ready && (entry.state.open || entry.state.attention))
+    .filter(entry => entry.state.ready && !entry.state.completed && !entry.state.submitting
+      && (entry.state.open || entry.state.attention))
     .sort((left, right) => Number(right.state.open) - Number(left.state.open)
       || (right.state.completedAt || 0) - (left.state.completedAt || 0))
   const target = candidates[0]
   if (!target) return null
   for (const entry of entries) {
-    if (entry.state.ready && entry.state.open !== (entry.kind === target.kind)) {
+    if (entry.state.ready && !entry.state.completed && !entry.state.submitting
+        && entry.state.open !== (entry.kind === target.kind)) {
       updatePreview(entry.kind, agentId, {open: entry.kind === target.kind})
     }
   }
@@ -1009,24 +1159,36 @@ export function createMainAgents(React, glass, Choice) {
     const [problem, setProblem] = useState('')
     const [attempt, retry] = useState(0)
     const [visible, setVisible] = useState(20)
+    const [loading, setLoading] = useState(true)
     useEffect(() => {
       let active = true, cursor = 0, timer
       setEvents([])
       setProblem('')
+      setLoading(true)
       async function sync() {
         try {
-          const data = await request('/main-agents/' + agentId + '/tasks/' + task.id + '?after_rowid=' + cursor)
+          const data = await request(
+            '/main-agents/' + encodeURIComponent(agentId) + '/tasks/' + encodeURIComponent(task.id) + '?after_rowid=' + cursor,
+            {cache: 'no-store'},
+          )
           if (!active) return
+          setLoading(false)
           setSnapshot(data.task)
-          if (data.events.length) {
-            cursor = data.events.at(-1).rowid
-            setEvents(old => old.concat(data.events))
+          const incoming = Array.isArray(data.events) ? data.events : []
+          if (incoming.length) {
+            const lastRowid = Number(incoming.at(-1)?.rowid)
+            if (Number.isFinite(lastRowid) && lastRowid > cursor) cursor = lastRowid
+            setEvents(old => appendTraceEvents(old, incoming))
           }
-          if (data.more || ['queued', 'running'].includes(data.task.status)) {
-            timer = setTimeout(sync, data.more ? 0 : 2500)
+          const hasMore = Boolean(data.more && incoming.length)
+          if (hasMore || ['queued', 'running'].includes(data.task?.status)) {
+            timer = setTimeout(sync, hasMore ? 0 : 1200)
           }
         } catch (error) {
-          if (active) setProblem(error.message)
+          if (active) {
+            setLoading(false)
+            setProblem(error?.message || String(error))
+          }
         }
       }
       sync()
@@ -1034,15 +1196,6 @@ export function createMainAgents(React, glass, Choice) {
     }, [agentId, task.id, attempt])
     const source = messages.find(m => m.id === snapshot.turn_message_id)
     const reply = messages.find(m => m.role === 'assistant' && m.metadata?.delegated_task_ids?.includes(task.id))
-    const operation = event => {
-      const names = {read_file:'读取文件', search_code:'搜索代码', list_files:'列出目录', run_command:'运行命令', write_file:'写入文件', git_diff:'核对差异'}
-      const tool = event.data?.name || event.data?.tool
-      if (event.kind === 'command') return event.data?.exit_code == null ? '运行命令' : '运行命令 · 退出码 ' + event.data.exit_code
-      if (event.kind === 'progress' && event.title === 'CLI 输出') return '终端输出'
-      if (!names[tool]) return event.title
-      const target = event.data?.args?.path || event.data?.args?.query
-      return [names[tool], target, event.kind === 'tool_result' && (event.data?.result?.ok === false ? '失败' : '返回结果')].filter(Boolean).join(' · ')
-    }
     const time = value => value && new Date(value).toLocaleTimeString('zh-CN', {hour12: false})
     const stream = useRef(null)
     const follow = useRef(!task.finished)
@@ -1054,32 +1207,25 @@ export function createMainAgents(React, glass, Choice) {
     const last = events.at(-1)
     function progressText(event) {
       if (!event) return snapshot.status === 'queued' ? '已接收任务，等待执行' : '已开始处理，等待第一条操作记录'
-      const done = event.kind === 'tool_result'
-      if (!done && event.kind !== 'tool_call') return operation(event)
-      const call = done ? events.findLast(e => e.kind === 'tool_call') : event
-      const args = call?.data?.args || {}
-      const tool = event.data?.name || event.data?.tool || call?.data?.name
-      const result = event.data?.result
-      const path = args.path && args.path !== '.' ? leafName(args.path) : '工作区'
-      if (result?.ok === false || event.data?.ok === false || event.detail === 'ok=False') return operation(call || event) + '未成功，展开查看详情'
-      if (tool === 'search_code') {
-        const target = args.query ? '“' + String(args.query).slice(0, 48) + '”' : '关键词'
-        if (done && result?.results) return '已在' + path + '搜索' + target + '，返回 ' + result.results.length + ' 处匹配'
-        return (done ? '已在' : '正在') + path + '中搜索' + target
-      }
-      if (tool === 'read_file') {
-        const lines = result?.start_line && result?.end_line ? ' 第 ' + result.start_line + '–' + result.end_line + ' 行' : ''
-        return (done ? '已读取 ' : '正在读取 ') + path + lines
-      }
-      if (tool === 'list_files') return (done ? '已浏览 ' : '正在浏览 ') + path + ' 的目录结构'
-      return (done ? '已完成操作 · ' : '正在执行 · ') + operation(call || event)
+      const label = traceEventLabel(event)
+      const text = traceEventText(event).replace(/\s+/g, ' ').trim()
+      return text ? `${label} · ${text.slice(0, 120)}${text.length > 120 ? '…' : ''}` : label
     }
     const message = (role, title, at, ...content) => h('article', {className: 'ma-message ma-message-' + role},
       h('div', {className: 'ma-message-head'}, h('strong', null, title), h('span', null, formatTime(at))),
       ...content)
     const calls = events.filter(e => e.kind === 'tool_call').length
+    const toolResults = events.filter(e => e.kind === 'tool_result').length
     const failures = failedEvents(events).size
     const commands = events.filter(e => e.kind === 'command').length
+    const displayed = events.slice(-visible)
+    const summary = [
+      calls && `${calls} 次工具调用`,
+      toolResults && `${toolResults} 条工具返回`,
+      commands && `${commands} 条命令`,
+      failures && `${failures} 条异常`,
+      `${events.length} 条记录`,
+    ].filter(Boolean).join(' · ')
     return h('main', {className: 'ma-workspace ma-child-thread', 'aria-label': '子 Agent 会话'},
       h('header', {className: 'ma-child-header'},
         h(Button, {type: 'button', size: 'sm', onClick: close}, '← 返回主会话'),
@@ -1099,17 +1245,26 @@ export function createMainAgents(React, glass, Choice) {
             source && h('details', null, h('summary', null, '查看原始请求'), h('p', null, source.content))),
           message('assistant', '子 Agent · 执行过程', snapshot.started || snapshot.created,
             h('div', {role: 'status', 'aria-live': 'polite'}, problem ? '同步已暂停' :
-              running ? progressText(last) : statusOf(snapshot).label,
-              events.length > 0 && ' · ' + events.length + ' 条记录',
+              loading && events.length === 0 ? '正在同步执行过程…' :
+                running ? progressText(last) : statusOf(snapshot).label,
+              events.length > 0 && ' · ' + summary,
               !problem && running && ' · 自动更新'),
             problem && h('div', {role: 'alert'}, problem, h(Button, {onClick: () => retry(x => x + 1)}, '重试')),
-            events.length > 0 && h('details', {className: 'ma-child-log'},
-              h('summary', null, [calls && calls + ' 次工具调用', commands && commands + ' 条命令', failures && failures + ' 条异常'].filter(Boolean).join(' · ') || '操作详情'),
-              events.length > visible && h(Button, {size: 'sm', onClick: () => setVisible(n => n + 40)}, '加载更早记录'),
-              h('div', {className: 'ma-trace-events'}, events.slice(-visible).map(event =>
-                h('details', {key: event.id, className: 'ma-trace-' + event.kind},
-                  h('summary', null, h('time', null, time(event.created)), ' ', operation(event)),
-                  h(OutputText, {item: event, text: logEventText(event), agentId, title: operation(event)})))))) ,
+            events.length > visible && h(Button, {
+              size: 'sm',
+              onClick: () => setVisible(n => n + 40),
+            }, `加载更早记录（已显示最近 ${displayed.length} / ${events.length} 条）`),
+            !loading && events.length === 0 && h('div', {className: 'ma-trace-empty'},
+              snapshot.status === 'queued' ? '已接收任务，等待执行。' : '执行开始后，工具调用、命令和输出会同步显示在这里。'),
+            displayed.length > 0 && h('div', {className: 'ma-child-timeline'}, displayed.map(event =>
+              h('article', {
+                key: event.id || `${event.kind || 'event'}-${event.rowid || event.created}`,
+                className: `ma-tool-event ma-trace-event${traceEventTone(event)}`,
+              },
+                h('div', {className: 'ma-tool-event-head'},
+                  h('strong', null, traceEventLabel(event)),
+                  h('span', null, time(event.created))),
+                h(OutputText, {item: event, text: traceEventText(event)}))))),
           snapshot.finished && (snapshot.result || snapshot.error) && message('assistant',
             snapshot.error ? '子 Agent · 执行失败' : '子 Agent · 返回结果', snapshot.finished,
             h(AgentReply, {text: snapshot.error || snapshot.result})),
@@ -1639,6 +1794,7 @@ export function createMainAgents(React, glass, Choice) {
   function CollabWorkbenchView({
     currentAgentId = '',
     onOpenMainAgent,
+    onOpenSubAgent,
     onOpenConflictSession,
     onOpenKanban,
     onOpenGit,
@@ -1730,6 +1886,7 @@ export function createMainAgents(React, glass, Choice) {
       errors: snapshot.errors,
       currentAgentId,
       onOpenMainAgent,
+      onOpenSubAgent,
       onOpenConflictSession,
       onOpenKanban,
       onOpenGit,
@@ -1762,7 +1919,7 @@ export function createMainAgents(React, glass, Choice) {
 
     useEffect(() => {
       instanceRef.current?.update?.(latestPropsRef.current)
-    }, [snapshot, currentAgentId, onOpenMainAgent, onOpenConflictSession, onOpenKanban, onOpenGit, triggerRefresh, onBackToConversation])
+    }, [snapshot, currentAgentId, onOpenMainAgent, onOpenSubAgent, onOpenConflictSession, onOpenKanban, onOpenGit, triggerRefresh, onBackToConversation])
 
     return h('div', {className: 'ma-collab-stage', ref: containerRef})
   }
@@ -1770,7 +1927,6 @@ export function createMainAgents(React, glass, Choice) {
   return function MainAgents({
     initialAgentId = '',
     onSessionChange,
-    sideChatApiReady = false,
     onOpenKanban,
     onOpenAgentRules,
     onOpenConflictSession,
@@ -1801,6 +1957,7 @@ export function createMainAgents(React, glass, Choice) {
     }, [])
     const lastTimelineError = useRef('')
     const [traceId, setTraceId] = useState('')
+    const pendingTraceRef = useRef('')
     const [sideChatId, setSideChatId] = useState('')
     const [notice, setNotice] = useState('')
     const {text: draft, sending} = React.useSyncExternalStore(subscribeDrafts, () => getDraft(selectedId))
@@ -1812,6 +1969,7 @@ export function createMainAgents(React, glass, Choice) {
     const fileInputRef = useRef(null)
     const [drafts, setDrafts] = useState({})
     const [cancelling, setCancelling] = useState(false)
+    const [cancellingPendingId, setCancellingPendingId] = useState('')
     const [answeringQuestion, setAnsweringQuestion] = useState('')
     const [quickReplyBusy, setQuickReplyBusy] = useState('')
     const [selectionBusy, setSelectionBusy] = useState('')
@@ -1842,6 +2000,7 @@ export function createMainAgents(React, glass, Choice) {
     const commitConfirmed = Boolean(commitPreviewState.confirmed)
     const acceptPreviewBusy = acceptPreviewState.generating
     const acceptBusy = acceptPreviewState.submitting
+    const previewSubmitting = commitBusy || acceptBusy
     const acceptOpen = acceptPreviewState.ready && acceptPreviewState.open
     const acceptPreview = acceptPreviewState.preview || null
     const acceptForm = acceptPreviewState.form || {pr_title:'',pr_body:'',pr_head:'',pr_base:'main'}
@@ -1921,6 +2080,11 @@ export function createMainAgents(React, glass, Choice) {
     const pendingAgentActionsRef = useRef(new Set())
     const selectedRef = useRef('')
     selectedRef.current = selectedId
+    const mountedRef = useRef(true)
+    useEffect(() => {
+      mountedRef.current = true
+      return () => { mountedRef.current = false }
+    }, [])
     const showArchivedRef = useRef(false)
     showArchivedRef.current = showArchived
 
@@ -2210,7 +2374,6 @@ export function createMainAgents(React, glass, Choice) {
     }, [loadDetail, loadAgents])
 
     useEffect(() => {
-      setSideChatId('')
       if (!selectedId) return
       follow.current = true
       setDetail(timelines.get(selectedId) || null)
@@ -2223,7 +2386,9 @@ export function createMainAgents(React, glass, Choice) {
       setRebindOpen(false)
       setRebindPath('')
       setRebindData(null)
-      setTraceId('')
+      const pendingTrace = pendingTraceRef.current
+      pendingTraceRef.current = ''
+      setTraceId(pendingTrace)
       setTreeOpen(true)
       changeView('conversation')
       loadDetail(selectedId)
@@ -2258,13 +2423,19 @@ export function createMainAgents(React, glass, Choice) {
 
     useEffect(() => {
       if (!selectedId) return
+      if (requestedView !== 'collab') {
+        const completedNotices = consumeCompletedPreviewNotices(selectedId)
+        if (completedNotices.length) {
+          setNotice(completedNotices.map(item => item.notice).join('；'))
+        }
+      }
       for (const kind of ['commit', 'accept']) {
         const preview = getPreview(kind, selectedId)
         if (preview.ready && preview.open && preview.attention) {
           acknowledgePreview(kind, selectedId)
         }
       }
-    }, [selectedId, previewRevision])
+    }, [selectedId, previewRevision, requestedView])
 
 
     const activeAgents = useMemo(
@@ -2521,7 +2692,7 @@ export function createMainAgents(React, glass, Choice) {
       const currentAtts = draftAttachmentsMap[selectedId] || []
       const uploading = currentAtts.some(item => item._uploading)
       const readyIds = currentAtts.filter(item => !item._uploading && item.id).map(item => item.id)
-      if (needsExecutor || permissionBusy || selectionBusy || (!content && readyIds.length === 0) || uploading || !selectedId || sending || selected?.archived || selected?.workspace_released) return
+      if (needsExecutor || permissionBusy || selectionBusy || previewSubmitting || (!content && readyIds.length === 0) || uploading || !selectedId || sending || selected?.archived || selected?.workspace_released) return
       if (!selectedId || !selected?.executor_kind || archived || selected.workspace_released || cancelling
           || activityOf(selected).cancelling) return
       const submitted = beginDraftSend(selectedId, readyIds.length > 0)
@@ -2558,6 +2729,26 @@ export function createMainAgents(React, glass, Choice) {
         finishDraftSend(selectedId, submitted, accepted)
       }
       if (accepted) await Promise.all([loadDetail(selectedId, true), loadAgents('', true)])
+    }
+
+    async function cancelPendingMessage(message) {
+      if (!selectedId || !message?.id || message.delivery !== 'queue' || cancellingPendingId) return
+      const agentId = selectedId
+      const messageId = message.id
+      setCancellingPendingId(messageId)
+      setError('')
+      try {
+        await request(
+          `/main-agents/${encodeURIComponent(agentId)}/pending-messages/${encodeURIComponent(messageId)}`,
+          {method: 'DELETE'},
+        )
+        if (selectedRef.current === agentId) setNotice('已撤销这条排队消息。')
+      } catch (problem) {
+        if (selectedRef.current === agentId) setError(problem.message || String(problem))
+      } finally {
+        if (selectedRef.current === agentId) await loadDetail(agentId, true)
+        setCancellingPendingId('')
+      }
     }
 
     async function answerUserInput(promptId, answers) {
@@ -2609,10 +2800,17 @@ export function createMainAgents(React, glass, Choice) {
     async function openCommit() {
       if (!selectedId) return
       const agentId = selectedId
+      const current = getPreview('commit', agentId)
+      if (current.generating || current.submitting) return
+      if (current.ready && current.errorKind === 'submit') {
+        setError('')
+        updatePreview('commit', agentId, {open: true})
+        return
+      }
       if (!beginPreview('commit', agentId)) return
       setError('')
       try {
-        const data = await request(`/main-agents/${encodeURIComponent(selectedId)}/commit-preview`)
+        const data = await request(`/main-agents/${encodeURIComponent(agentId)}/commit-preview`)
         const other = getPreview('accept', agentId)
         finishPreview('commit', agentId, {
           form: {title:data.title || '', body:data.body || ''},
@@ -2632,44 +2830,52 @@ export function createMainAgents(React, glass, Choice) {
       }
     }
 
-    async function submitCommit(event) {
+    function submitCommit(event) {
       event.preventDefault()
       if (!selectedId) return
       const agentId = selectedId
       const preview = getPreview('commit', agentId)
+      if (getPreview('accept', agentId).submitting) return
       const form = preview.form || {title:'', body:''}
       if (!preview.ready || preview.submitting || !form.title.trim()
           || (preview.mainWorktree && !preview.confirmed) || !startPreviewSubmit('commit', agentId)) return
       setError('')
-      try {
-        const data = await request(`/main-agents/${encodeURIComponent(selectedId)}/commit`, {
-          method:'POST',
-          body:JSON.stringify({
-            title:form.title.trim(),
-            body:form.body,
-            confirm_main_worktree:preview.mainWorktree && preview.confirmed,
-          }),
-        })
-        clearPreview('commit', agentId)
-        if (selectedRef.current === agentId) {
-          setNotice(`已 Commit ${data.commit?.short || ''}：${data.commit?.subject || form.title.trim()}`)
-          await Promise.all([loadDetail(agentId), loadAgents(agentId, true)])
-        }
-      } catch (problem) {
+      const title = form.title.trim()
+      request(`/main-agents/${encodeURIComponent(agentId)}/commit`, {
+        method:'POST',
+        body:JSON.stringify({
+          title,
+          body:form.body,
+          confirm_main_worktree:preview.mainWorktree && preview.confirmed,
+        }),
+      }).then(data => {
+        const notice = `已 Commit ${data.commit?.short || ''}：${data.commit?.subject || title}`
+        finishPreviewSubmit('commit', agentId, {notice})
+        if (!mountedRef.current) return
+        Promise.allSettled([loadDetail(agentId), loadAgents(agentId, true)])
+      }, problem => {
         const message = problem.message || String(problem)
         failPreviewSubmit('commit', agentId, message)
-        if (selectedRef.current === agentId) setError(message)
-      }
+        if (mountedRef.current && selectedRef.current === agentId) setError(message)
+      })
     }
 
     async function openAcceptance() {
       if (!selectedId) return
       const agentId = selectedId
+      if (getPreview('commit', agentId).submitting) return
+      const current = getPreview('accept', agentId)
+      if (current.generating || current.submitting) return
+      if (current.ready && current.errorKind === 'submit') {
+        setError('')
+        updatePreview('accept', agentId, {open: true})
+        return
+      }
       const branch = selected?.branch || ''
       if (!beginPreview('accept', agentId)) return
       setError('')
       try {
-        const data = await request(`/main-agents/${encodeURIComponent(selectedId)}/acceptance-preview`)
+        const data = await request(`/main-agents/${encodeURIComponent(agentId)}/acceptance-preview`)
         const other = getPreview('commit', agentId)
         finishPreview('accept', agentId, {
           preview: data,
@@ -2692,31 +2898,32 @@ export function createMainAgents(React, glass, Choice) {
       }
     }
 
-    async function submitAcceptance(event) {
+    function submitAcceptance(event) {
       event.preventDefault()
       if (!selectedId) return
       const agentId = selectedId
       const preview = getPreview('accept', agentId)
+      if (getPreview('commit', agentId).submitting) return
       const form = preview.form || {pr_title:'',pr_body:'',pr_head:'',pr_base:'main'}
       if (!preview.ready || preview.submitting || !form.pr_title.trim() || !startPreviewSubmit('accept', agentId)) return
       setError('')
-      try {
-        const body = {...form, create_pr:true}
-        await request(`/main-agents/${encodeURIComponent(selectedId)}/accept`, {method:'POST', body:JSON.stringify(body)})
-        clearPreview('accept', agentId)
-        if (selectedRef.current === agentId) {
-          setNotice('PR 已创建或更新，需求已进入待合并。')
-          await Promise.all([loadDetail(agentId), loadAgents(agentId, true)])
-        }
-      } catch (problem) {
-        const message = problem.message || String(problem)
-        failPreviewSubmit('accept', agentId, message)
-        if (selectedRef.current === agentId) setError(message)
-      }
+      const body = {...form, create_pr:true}
+      request(`/main-agents/${encodeURIComponent(agentId)}/accept`, {method:'POST', body:JSON.stringify(body)})
+        .then(() => {
+          const notice = 'PR 已创建或更新，需求已进入待合并。'
+          finishPreviewSubmit('accept', agentId, {notice})
+          if (!mountedRef.current) return
+          Promise.allSettled([loadDetail(agentId), loadAgents(agentId, true)])
+        }, problem => {
+          const message = problem.message || String(problem)
+          failPreviewSubmit('accept', agentId, message)
+          if (mountedRef.current && selectedRef.current === agentId) setError(message)
+        })
     }
 
     function selectAgent(agentId) {
       selectionVersionRef.current += 1
+      pendingTraceRef.current = ''
       setTraceId('')
       commitSelection(agentId)
       setRosterOpen(false)
@@ -3043,6 +3250,16 @@ export function createMainAgents(React, glass, Choice) {
     const busy = selectedActivity.busy
     const cancellingNow = cancelling || selectedActivity.cancelling
     const archived = Boolean(selected?.archived)
+    const currentExecutor = executors[selected?.executor_kind]?.find(item => item.id === selected.executor_id)
+    const sideChatAvailable = Boolean(
+      selected
+      && selected.executor_kind === 'cli'
+      && currentExecutor?.available !== false
+      && !selected.workspace_released
+      && selected.workspace_exists !== false
+      && !archived
+    )
+    const sideChatOpen = Boolean(selected && sideChatId === selected.id && !archived)
     useEffect(() => {
       if (detail?.id === selectedId && !busy && (
         notice === '消息已发给主 Agent，正在后台执行。'
@@ -3056,7 +3273,6 @@ export function createMainAgents(React, glass, Choice) {
       const timer = setTimeout(() => setNotice(''), 4500)
       return () => clearTimeout(timer)
     }, [notice])
-    const currentExecutor = executors[selected?.executor_kind]?.find(item => item.id === selected.executor_id)
     const needsExecutor = !currentExecutor || currentExecutor.available === false
     const permissionModes = selected?.execution_modes || currentExecutor?.execution_modes || []
     const openSetup = () => {
@@ -3128,7 +3344,7 @@ export function createMainAgents(React, glass, Choice) {
     }
     const activeTasks = rosterTasks.filter(task => ['running', 'queued'].includes(task.status))
 
-    return h('section', {className: `ma-page ma-view-${view}`},
+    return h('section', {className: `ma-page ma-view-${view}${sideChatOpen ? ' ma-side-chat-open' : ''}`},
       h('aside', {className: 'ma-roster' + (rosterOpen ? ' expanded' : '')},
         h('div', {className: 'ma-roster-head'},
           h('div', {className: 'ma-roster-heading'},
@@ -3258,6 +3474,16 @@ export function createMainAgents(React, glass, Choice) {
                   setTraceId('')
                   changeView(configured ? 'conversation' : 'setup')
                 },
+                onOpenSubAgent: (agentId, taskId) => {
+                  if (!agentId || !taskId) return
+                  const sameAgent = String(selectedRef.current || '') === String(agentId)
+                  if (!sameAgent) pendingTraceRef.current = String(taskId)
+                  selectionVersionRef.current += 1
+                  if (!sameAgent) commitSelection(String(agentId))
+                  setTraceId(String(taskId))
+                  setTreeOpen(true)
+                  changeView('conversation')
+                },
                 onOpenConflictSession,
                 onOpenKanban,
                 onOpenGit,
@@ -3301,8 +3527,14 @@ export function createMainAgents(React, glass, Choice) {
                     value:view,onValueChange:changeView,'aria-label':'主 Agent 页面',
                   }),
                   !archived && h('button', {
-                    type: 'button', className: 'ma-icon-btn', 'aria-label': '侧边聊天', title: '侧边聊天', 'aria-haspopup': 'dialog',
-                    onClick: () => setSideChatId(selected.id),
+                    type: 'button', className: 'ma-icon-btn', 'aria-label': '侧边聊天',
+                    'aria-controls': 'main-agent-side-chat',
+                    'aria-pressed': sideChatId === selected.id,
+                    disabled: !sideChatAvailable,
+                    title: sideChatAvailable
+                      ? '在右侧打开或收起侧边聊天'
+                      : '侧边聊天需要可用且绑定工作树的 CLI 主 Agent',
+                    onClick: () => setSideChatId(current => current === selected.id ? '' : selected.id),
                   }, Icon(CHAT_ICON)),
                   h('details', {className: 'ma-head-more', ref: headMoreRef},
                     h('summary', {'aria-label': '更多操作', title: '更多操作'}, Icon(MORE_ICON)),
@@ -3625,10 +3857,26 @@ export function createMainAgents(React, glass, Choice) {
                   },
                 },
                   dragActive && h('div', {className: 'ma-drop-hint'}, '松开以上传附件（支持图片、PDF、DOCX、PPTX、XLSX、TXT 等）'),
-                  pendingMessages.length > 0 && h('details', null,
+                  pendingMessages.length > 0 && h('details', {className: 'ma-pending'},
                     h('summary', null, pendingSummaryLabel(pendingMessages, busy, liveSteer)),
-                    h('ol', null, pendingMessages.map(message => h('li', {key: message.id},
-                      message.delivery === 'queue' ? '排队 · ' : '', message.content)))),
+                    h('ol', {className: 'ma-pending-list'}, pendingMessages.map(message => h('li', {
+                      key: message.id,
+                      className: 'ma-pending-item',
+                    },
+                      h('span', {className: 'ma-pending-text'},
+                        message.delivery === 'queue' && h('em', {className: 'ma-pending-tag'}, '排队'),
+                        message.content || '仅附件消息'),
+                      message.delivery === 'queue' && h('button', {
+                        type: 'button',
+                        className: 'ma-pending-cancel',
+                        disabled: Boolean(cancellingPendingId) || archived || selected.workspace_released,
+                        'aria-label': '撤销这条排队消息',
+                        onClick: event => {
+                          event.preventDefault()
+                          event.stopPropagation()
+                          cancelPendingMessage(message)
+                        },
+                      }, cancellingPendingId === message.id ? '撤销中…' : '撤销'))))),
                   busy && h('div', {className: 'ma-thinking ma-live', role: 'status'},
                     h('i', null), h('i', null), h('i', null),
                     h('span', null, selectedActivity.cancelling ? '正在取消执行'
@@ -3709,6 +3957,8 @@ export function createMainAgents(React, glass, Choice) {
                       ? '此会话已归档，请先恢复后再发送消息…'
                       : !selected.executor_kind
                         ? '请先选择 CLI 执行器…'
+                        : previewSubmitting
+                          ? '正在后台提交 Commit/PR，完成后可继续发送消息…'
                         : busy
                           ? liveSteer
                             ? '输入补充消息，将直接接入当前主对话…'
@@ -3773,14 +4023,14 @@ export function createMainAgents(React, glass, Choice) {
                         && selected.requirement_status !== 'done' && h(React.Fragment, null,
                           h(Button, {
                             type:'button', size:'sm', variant:'outline',
-                            disabled:busy || archived || selected.workspace_released || commitPreviewBusy,
+                            disabled:busy || archived || selected.workspace_released || commitPreviewBusy || commitBusy || acceptBusy,
                             onClick:openCommit,
-                          }, commitPreviewBusy ? '生成 Commit 文案…' : 'Commit'),
+                          }, commitPreviewBusy ? '生成 Commit 文案…' : commitBusy ? 'Commit 提交中…' : 'Commit'),
                           h(Button, {
                             type:'button', size:'sm', variant:'outline',
-                            disabled:busy || archived || selected.workspace_released || acceptPreviewBusy,
+                            disabled:busy || archived || selected.workspace_released || acceptPreviewBusy || acceptBusy || commitBusy,
                             onClick:openAcceptance,
-                          }, acceptPreviewBusy ? '生成 PR 文案…' : 'PR')),
+                          }, acceptPreviewBusy ? '生成 PR 文案…' : acceptBusy ? 'PR 提交中…' : 'PR')),
                       busy && h(Button, {
                         type: 'button',
                         size: 'sm',
@@ -3792,8 +4042,8 @@ export function createMainAgents(React, glass, Choice) {
                         type: 'submit',
                         variant: 'filled',
                         className: 'ma-send-cobalt',
-                        disabled: needsExecutor || permissionBusy || Boolean(selectionBusy) || cancellingNow || archived || selected.workspace_released || !selected.executor_kind || (!draft.trim() && !draftAttachments.some(a => !a._uploading)) || draftAttachments.some(a => a._uploading) || sending,
-                        }, sending ? '发送中…' : draftAttachments.some(a => a._uploading) ? '附件上传中…' : busy ? (liveSteer ? '直接接续发送' : '发送补充消息') : '发送给主 Agent'
+                        disabled: needsExecutor || permissionBusy || Boolean(selectionBusy) || cancellingNow || archived || selected.workspace_released || !selected.executor_kind || previewSubmitting || (!draft.trim() && !draftAttachments.some(a => !a._uploading)) || draftAttachments.some(a => a._uploading) || sending,
+                        }, sending ? '发送中…' : draftAttachments.some(a => a._uploading) ? '附件上传中…' : previewSubmitting ? '后台提交中…' : busy ? (liveSteer ? '直接接续发送' : '发送补充消息') : '发送给主 Agent'
                 )))))))),
       previewImage && h(Modal, {
         className: 'fp-dialog ma-preview-dialog',
@@ -3812,15 +4062,19 @@ export function createMainAgents(React, glass, Choice) {
       },
         h('div', {className: 'ma-preview-body'},
           h(AuthorizedImage, {url: previewImage.url, alt: previewImage.filename, className: 'ma-preview-img'}))),
-      selected && sideChatId === selected.id && !archived && h(SideChat, {
-        key: selected.id, agent: selected, apiReady: sideChatApiReady, onClose: () => setSideChatId(''),
+      sideChatOpen && h(SideChat, {
+        key: selected.id, agent: selected, onClose: () => setSideChatId(current => (
+          current === selected.id ? '' : current
+        )),
       }),
       commitOpen && h(Modal, {className:'fp-dialog ma-commit-dialog', open:true, title:'Commit 改动', closeButton:true, dismissible:true, onOpenChange: open => { if (!open) closePreview('commit', selectedId) }, footer:h('div', {className:'ma-accept-modal-actions'},
-        h(Button, {type:'button', disabled:commitBusy, onClick:() => closePreview('commit', selectedId)}, '取消'),
-        h(Button, {type:'submit', form:'ma-commit-form', variant:'filled', disabled:commitBusy || !commitForm.title.trim() || (commitMainWorktree && !commitConfirmed)}, commitBusy ? '提交中…' : '确认 Commit'))},
+        h(Button, {type:'button', onClick:() => closePreview('commit', selectedId)}, '取消'),
+        h(Button, {type:'submit', form:'ma-commit-form', variant:'filled', disabled:commitBusy || acceptBusy || !commitForm.title.trim() || (commitMainWorktree && !commitConfirmed)}, commitBusy ? '提交中…' : '确认 Commit'))},
         h('div', {className:'ma-accept-source'},
           `${commitGeneratedBy || '主 Agent'} 已结合最近对话与当前工作树未提交的改动生成 Commit 标题和说明`
           + '（临时只读分析，不写入原对话），可直接编辑。'),
+        commitPreviewState.errorKind === 'submit' && commitPreviewState.error
+          && h('div', {className:'ma-submit-error', role:'alert'}, commitPreviewState.error),
         commitMainWorktree && h('div', {className:'ma-commit-warning', role:'alert'},
           h('strong', null, '当前为仓库主工作树'),
           h('p', null, '确认后会提交当前工作树中的全部未提交改动，请先在 Git 树核对差异，避免带入无关文件。'),
@@ -3834,8 +4088,8 @@ export function createMainAgents(React, glass, Choice) {
             ? `将提交仓库主工作树中的全部未提交改动到 ${selected.branch}。`
             : `提交到 ${selected.branch}，只包含当前需求工作树中的改动。`))),
       acceptOpen && h(Modal, {className:'fp-dialog ma-accept-dialog', open:true, title:acceptPreview?.matched ? '更新并绑定 PR' : '创建 PR', closeButton:true, dismissible:true, onOpenChange: open => { if (!open) closePreview('accept', selectedId) }, footer:h('div', {className:'ma-accept-modal-actions'},
-        h(Button, {type:'button', disabled:acceptBusy, onClick:() => closePreview('accept', selectedId)}, '取消'),
-        h(Button, {type:'submit', form:'ma-accept-form', variant:'filled', disabled:acceptBusy || !acceptForm.pr_title.trim()}, acceptBusy ? '处理中…' : acceptPreview?.matched ? '更新并绑定 PR' : '创建 PR'))},
+        h(Button, {type:'button', onClick:() => closePreview('accept', selectedId)}, '取消'),
+        h(Button, {type:'submit', form:'ma-accept-form', variant:'filled', disabled:acceptBusy || commitBusy || !acceptForm.pr_title.trim()}, acceptBusy ? '提交中…' : acceptPreview?.matched ? '更新并绑定 PR' : '创建 PR'))},
         h('div', {className:'ma-accept-source'},
           `${acceptPreview?.generated_by || '主 Agent'} `
           + (acceptPreview?.matched
@@ -3844,6 +4098,8 @@ export function createMainAgents(React, glass, Choice) {
           + '（临时只读分析，不写入原对话）。'),
         acceptPreview?.matched && h('div', {className:'ma-accept-source'},
           `将更新现有 PR #${acceptPreview.pr_number || ''}；确认后推送到 GitHub。`),
+        acceptPreviewState.errorKind === 'submit' && acceptPreviewState.error
+          && h('div', {className:'ma-submit-error', role:'alert'}, acceptPreviewState.error),
         h('form', {id:'ma-accept-form', className:'ma-accept-form', onSubmit:submitAcceptance},
           h('label', null, 'PR 标题', h(Input, {value:acceptForm.pr_title, onValueChange: value => updatePreview('accept', selectedId, state => ({form:{...(state.form || {}), pr_title:value}}))})),
           h('label', null, 'PR 正文', h('textarea', {rows:16, value:acceptForm.pr_body, onChange:e => updatePreview('accept', selectedId, state => ({form:{...(state.form || {}), pr_body:e.target.value}}))})),

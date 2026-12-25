@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { validateAttachmentSelection, withAttachmentName } from './dist/kanban.js'
 
 const source = readFileSync(new URL('./dist/kanban.js', import.meta.url), 'utf8')
 const styles = readFileSync(new URL('./dist/collaboration.css', import.meta.url), 'utf8')
@@ -17,6 +18,51 @@ test('需求看板支持附件上传、删除、图片缩略图和大图查看',
   assert.match(source, /btn\(viewer\.returnLabel \|\| '返回'/)
   assert.match(source, /\/attachments\/' \+ encodeURIComponent\(attachment\.id\)/)
   assert.match(source, /\?download=1/)
+})
+
+test('新建需求可以暂存、移除附件并随需求原子创建上传', () => {
+  assert.match(source, /\/api\/kanban\/create-with-attachments/)
+  assert.match(source, /form\.append\('payload', JSON\.stringify\(payload\(\)\)\)/)
+  assert.match(source, /form\.append\('files', item\.file, item\.filename\)/)
+  assert.match(source, /const \[pendingAttachments, setPendingAttachments\] = useState\(\[\]\)/)
+  assert.match(source, /function clearPendingAttachments\(\)/)
+  assert.match(source, /pendingAttachmentsRef\.current/)
+  assert.match(source, /保存前可预览、移除，保存时一并上传/)
+  assert.match(source, /pendingAttachments\.length > 0/)
+  assert.match(source, /if \(!editing\?\.id\) \{\s*removePendingAttachment\(attachment\.id\)/)
+  assert.match(source, /clearPendingAttachments\(\)\s*setEditing\(null\)/)
+})
+
+test('附件前端口径与后端限制一致并处理粘贴文件名称', () => {
+  const file = (name, size = 1) => ({name, size})
+
+  assert.equal(validateAttachmentSelection([file('REPORT.PDF')], 0), '')
+  assert.match(validateAttachmentSelection([file('legacy.doc')], 0), /旧版 Office/)
+  assert.match(validateAttachmentSelection([file('payload.exe')], 0), /不支持的文件类型/)
+  assert.match(validateAttachmentSelection([file('empty.txt', 0)], 0), /内容为空/)
+  assert.match(
+    validateAttachmentSelection([file('large.txt', 20 * 1024 * 1024 + 1)], 0),
+    /超过单文件大小上限/,
+  )
+  assert.match(
+    validateAttachmentSelection(Array.from({length: 11}, (_, index) => file(`${index}.txt`)), 0),
+    /单次最多上传 10 个附件/,
+  )
+  assert.match(validateAttachmentSelection([file('overflow.txt')], 20), /最多保留 20 个附件/)
+  assert.match(
+    validateAttachmentSelection(
+      [file('first.txt', 15 * 1024 * 1024), file('second.txt', 15 * 1024 * 1024)],
+      0,
+      60 * 1024 * 1024,
+    ),
+    /单次上传总量不能超过 80 MB/,
+  )
+
+  const pasted = new File([new Uint8Array([1, 2, 3])], '截图', {type: 'image/png'})
+  const renamed = withAttachmentName(pasted)
+  assert.equal(renamed.name, '截图.png')
+  assert.equal(renamed.type, 'image/png')
+  assert.equal(withAttachmentName(new File(['text'], '说明.txt')).name, '说明.txt')
 })
 
 test('需求附件样式覆盖卡片缩略图、上传区和大图预览', () => {

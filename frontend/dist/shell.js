@@ -8,6 +8,7 @@ import {createGitTree} from './git-tree.js?v=glisse9'
 import {createConflictFeedback} from './conflict-chat.js'
 import {createConflictAgent} from './conflict-agent.js'
 import {createMainAgents, request as workbenchRequest} from './main-agents.js'
+import {subscribePreviewEvents} from './main-agent-previews.js'
 import {createMainAgentRules} from './main-agent-rules.js'
 import {createUnifiedSettings} from './app-settings.js'
 import {createUsageGuide} from './usage-guide.js'
@@ -127,6 +128,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     const [conflictSessionId,setConflictSessionId] = useState('')
     const conflictSessions=useConflictSessions(page===9)
     const [mainAgentView,setMainAgentView] = useState('conversation')
+    const [previewNotice,setPreviewNotice] = useState(null)
     const openConflictSession = React.useCallback(id => {
       setConflictSessionId(id)
       go(9)
@@ -146,6 +148,13 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
       window.addEventListener('fp-open-main-agent', onCustomEvent)
       return () => window.removeEventListener('fp-open-main-agent', onCustomEvent)
     }, [openMainAgent])
+    useEffect(() => subscribePreviewEvents(event => {
+      if (page === 6 && mainAgentView !== 'collab') return
+      setPreviewNotice({...event})
+    }), [page, mainAgentView])
+    useEffect(() => {
+      if (page === 6 && mainAgentView !== 'collab') setPreviewNotice(null)
+    }, [page, mainAgentView])
     const [error,fail] = useNotice(React)
     const workspace = useProjectSettings(fail)
     const [settingsOpen, setSettingsOpen] = useState(false)
@@ -174,7 +183,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
           page===11 && h(Panorama,{profile,go,settings:()=>setSettingsOpen(true),Choice}),
           page===5 && h('section',{className:'collab-page'},
             workspace.project && h(Kanban,{project:workspace.project, models, onGuide:openGuide, onGit:()=>go(8), onOpenMainAgent:openMainAgent, onOpenConflict:()=>go(9)})),
-          page===6 && h(MainAgents,{initialAgentId:mainAgentTarget,sideChatApiReady:Boolean(profile?.model && profile?.key),onSessionChange:setMainAgentTarget,onOpenAgentRules:id=>{setMainAgentTarget(id);go(7)},view:mainAgentView,onViewChange:setMainAgentView,onOpenKanban:()=>go(5),onOpenConflictSession:openConflictSession,onOpenGit:()=>go(8)}),
+          page===6 && h(MainAgents,{initialAgentId:mainAgentTarget,onSessionChange:setMainAgentTarget,onOpenAgentRules:id=>{setMainAgentTarget(id);go(7)},view:mainAgentView,onViewChange:setMainAgentView,onOpenKanban:()=>go(5),onOpenConflictSession:openConflictSession,onOpenGit:()=>go(8)}),
           page===7 && h(MainAgentRules,{onOpenMainAgents:()=>openMainAgent(mainAgentTarget,true)}),
           page===8 && h('section',{className:'collab-page'},
             workspace.repo ? h(GitTree,{key:workspace.repo, models, path:workspace.repo,
@@ -194,6 +203,27 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
         models
       }),
       page!==9 && h(ReviewNotice,{sessions:conflictSessions.sessions,onOpen:openConflictSession}),
+      previewNotice && page!==6 && h('div', {
+        className:'fp-agent-notice ' + (previewNotice.tone === 'error' ? 'error' : 'success'),
+        role: previewNotice.tone === 'error' ? 'alert' : 'status',
+      },
+        h('button', {
+          type:'button',
+          className:'fp-agent-notice-main',
+          title:'点击返回主 Agent 查看',
+          onClick:() => {
+            const target = previewNotice.agentId
+            setPreviewNotice(null)
+            if (target) openMainAgent(target, true)
+          },
+        }, h('i', {'aria-hidden':true}), h('span', null, previewNotice.message)),
+        h('button', {
+          type:'button',
+          className:'fp-agent-notice-close',
+          'aria-label':'关闭提示',
+          title:'关闭',
+          onClick:() => setPreviewNotice(null),
+        }, '×')),
       error && h('div',{role:'alert',className:'fp-warning'},error,btn('关闭',()=>fail(''))),
       workspace.dialogs)
   }

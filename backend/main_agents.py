@@ -95,6 +95,23 @@ CREATE TABLE IF NOT EXISTS wb_main_agent_message(
 CREATE INDEX IF NOT EXISTS idx_wb_main_agent_message_agent
     ON wb_main_agent_message(agent_id, created);
 
+CREATE TABLE IF NOT EXISTS wb_main_agent_side_chat(
+    agent_id TEXT PRIMARY KEY,
+    context_json TEXT NOT NULL DEFAULT '{}',
+    created TEXT NOT NULL,
+    updated TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS wb_main_agent_side_chat_message(
+    id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    created TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_wb_main_agent_side_chat_message_agent
+    ON wb_main_agent_side_chat_message(agent_id, created);
+
 CREATE TABLE IF NOT EXISTS wb_main_agent_user_input(
     id TEXT PRIMARY KEY,
     agent_id TEXT NOT NULL,
@@ -4332,17 +4349,8 @@ def _agent_events(conn, agent_id: str, *, after_rowid: int = 0, limit: int = 120
     return items
 
 
-def _context_summary(agent: dict, conn, *, catalog: dict | None = None) -> dict:
-    if catalog is None:
-        catalog = executor_catalog(conn, added_only=True)
-    settings = _delegation_settings(conn)
-    summary = dict(agent.get("context_packet") or {})
-    summary["main_executor"] = _main_executor_context(agent, catalog)
-    summary["delegation_rules"] = settings["delegation_rules"]
-    summary["task_routes"] = _task_routes(conn, catalog)
-    summary["context_notes"] = agent.get("context_notes") or ""
-    summary["tasks"] = _agent_tasks(conn, agent.get("id", ""), limit=20, result_chars=6000)
-    summary["task_states"] = {
+def _task_states(conn, agent_id: str) -> dict:
+    return {
         row["id"]: {
             "id": row["id"],
             "title": row["title"],
@@ -4359,9 +4367,22 @@ def _context_summary(agent: dict, conn, *, catalog: dict | None = None) -> dict:
             WHERE agent_id=?
             ORDER BY rowid ASC
             """,
-            (agent.get("id", ""),),
+            (agent_id,),
         ).fetchall()
     }
+
+
+def _context_summary(agent: dict, conn, *, catalog: dict | None = None) -> dict:
+    if catalog is None:
+        catalog = executor_catalog(conn, added_only=True)
+    settings = _delegation_settings(conn)
+    summary = dict(agent.get("context_packet") or {})
+    summary["main_executor"] = _main_executor_context(agent, catalog)
+    summary["delegation_rules"] = settings["delegation_rules"]
+    summary["task_routes"] = _task_routes(conn, catalog)
+    summary["context_notes"] = agent.get("context_notes") or ""
+    summary["tasks"] = _agent_tasks(conn, agent.get("id", ""), limit=20, result_chars=6000)
+    summary["task_states"] = _task_states(conn, agent.get("id", ""))
     summary["tool_calling"] = _tool_calling_enabled(conn, agent)
     summary["available_executors"] = [
         {
@@ -5247,6 +5268,14 @@ def _run_subtask(connect, agent_id: str, task_id: str) -> None:
         _release_active_subtask(task_id, entry)
 
 
+def _pending_user_steer(conn, agent_id: str) -> bool:
+    try:
+        pending = followups.pending_messages(conn, agent_id)
+    except sqlite3.OperationalError:
+        return False
+    return any(item.get("delivery") != "queue" for item in pending)
+
+
 def _wait_for_task_rows(
     connect,
     agent_id: str,
@@ -5257,6 +5286,7 @@ def _wait_for_task_rows(
     deadline = time.monotonic() + max(0.0, timeout)
     while True:
         tasks = []
+        user_message_pending = False
         if task_ids:
             placeholders = ",".join("?" for _ in task_ids)
             with connect() as conn:
@@ -5266,10 +5296,13 @@ def _wait_for_task_rows(
                     f"SELECT * FROM wb_main_agent_task WHERE agent_id=? AND id IN ({placeholders}) ORDER BY rowid ASC",
                     (agent_id, *task_ids),
                 ).fetchall()
+                user_message_pending = _pending_user_steer(conn, agent_id)
             tasks = [_public_task(row) for row in rows]
         if not any(item["status"] in ("queued", "running") for item in tasks):
             return tasks
         if cancel_check and cancel_check():
+            return tasks
+        if user_message_pending:
             return tasks
         if time.monotonic() >= deadline:
             return tasks
@@ -5525,7 +5558,17 @@ def _execute_tool(connect, agent: dict, message_id: str, name: str, raw_args: st
             "tasks": [_task_result_view(task) for task in tasks],
             "pending": [task["id"] for task in tasks if task["status"] in ("queued", "running")],
         }
-        if (tasks and all(task["task_type"] == "code_research" for task in tasks)
+        user_message_pending = False
+        if callable(connect):
+            with connect() as conn:
+                user_message_pending = _pending_user_steer(conn, agent["id"])
+        if user_message_pending:
+            response["user_message_pending"] = True
+            response["next"] = (
+                "检测到用户补充消息待接入，已提前结束等待；请先阅读并回应用户消息，"
+                "再决定是否继续等待这些子任务。"
+            )
+        elif (tasks and all(task["task_type"] == "code_research" for task in tasks)
                 and set(turn_state["task_ids"]).union(task_ids) <= turn_state["observed"]):
             response["next"] = RESEARCH_SUMMARY
         return response
@@ -7555,6 +7598,8 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             conn.execute("DELETE FROM wb_main_agent_event WHERE agent_id=?", (agent_id,))
             conn.execute("DELETE FROM wb_main_agent_task WHERE agent_id=?", (agent_id,))
             conn.execute("DELETE FROM wb_main_agent_message WHERE agent_id=?", (agent_id,))
+            conn.execute("DELETE FROM wb_main_agent_side_chat_message WHERE agent_id=?", (agent_id,))
+            conn.execute("DELETE FROM wb_main_agent_side_chat WHERE agent_id=?", (agent_id,))
             conn.execute("DELETE FROM wb_main_agent WHERE id=?", (agent_id,))
             requirement_id = str(row["requirement_id"] or "")
             if requirement_id:
@@ -7658,6 +7703,8 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             conn.execute("DELETE FROM wb_main_agent_task WHERE agent_id=?", (agent_id,))
             conn.execute("DELETE FROM wb_main_agent_user_input WHERE agent_id=?", (agent_id,))
             conn.execute("DELETE FROM wb_main_agent_message WHERE agent_id=?", (agent_id,))
+            conn.execute("DELETE FROM wb_main_agent_side_chat_message WHERE agent_id=?", (agent_id,))
+            conn.execute("DELETE FROM wb_main_agent_side_chat WHERE agent_id=?", (agent_id,))
             conn.execute("DELETE FROM wb_main_agent WHERE id=?", (agent_id,))
 
             req_id = agent.get("requirement_id")
@@ -8359,6 +8406,35 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
         if not deleted:
             raise HTTPException(404, "附件不存在或已删除")
         return {"deleted": True, "id": attachment_id}
+
+    @router.delete("/main-agents/{agent_id}/pending-messages/{message_id}")
+    def cancel_main_agent_pending_message(agent_id: str, message_id: str):
+        with turn_lock_for(agent_id), connect() as conn:
+            if not conn.execute(
+                "SELECT 1 FROM wb_main_agent WHERE id=?",
+                (agent_id,),
+            ).fetchone():
+                raise HTTPException(404, "主 Agent 会话不存在")
+            linked_attachments = attachments.list_attachments_for_message(
+                conn, agent_id, message_id,
+            )
+            try:
+                cancelled = followups.cancel_queued(conn, agent_id, message_id)
+            except ValueError as exc:
+                raise HTTPException(409, str(exc)) from None
+            if cancelled is None:
+                raise HTTPException(404, "排队消息不存在或已开始执行。")
+            for item in linked_attachments:
+                attachments.delete_attachment(
+                    conn, agent_id, item["id"], only_draft=False,
+                )
+            conn.commit()
+            pending = followups.pending_messages(conn, agent_id)
+        return {
+            "cancelled": True,
+            "id": message_id,
+            "pending_messages": pending,
+        }
 
     @router.post("/main-agents/{agent_id}/messages", status_code=202)
     def send_main_agent_message(agent_id: str, payload: MessageCreate):
