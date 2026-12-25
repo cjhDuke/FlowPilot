@@ -7,11 +7,18 @@ function mergeRows(current = [], incoming, edits) {
 }
 
 export function mergeTimeline(previous = {}, delta) {
-  const {messages, events, edits, tasks, context_packet, more, ...status} = delta
+  const {messages, events, edits, tasks, task_states, context_packet, more, ...status} = delta
   const packet = context_packet ? {...previous.context_packet, ...context_packet} : previous.context_packet || {}
+  const nextPacket = (tasks || task_states || context_packet)
+    ? {
+        ...packet,
+        ...(tasks ? {tasks} : {}),
+        ...(task_states ? {task_states} : {}),
+      }
+    : previous.context_packet || packet
   return {
     ...previous, ...status,
-    context_packet: tasks ? {...packet, tasks} : packet,
+    context_packet: nextPacket,
     messages: mergeRows(previous.messages, messages, edits),
     events: mergeRows(previous.events, events),
   }

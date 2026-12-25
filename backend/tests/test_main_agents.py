@@ -540,6 +540,8 @@ def test_main_agent_delegates_subtask_dynamically_and_injects_ledger(tmp_path, m
         "方案拆成两步" in str(event.get("detail") or "")
         for event in result_events
     )
+    assert timeline["task_states"][task["id"]]["status"] == "done"
+    assert timeline["task_states"][task["id"]]["title"] == "拆解实施步骤"
     with client.app.state.connect() as conn:
         conn.executemany(
             "INSERT INTO wb_main_agent_event(id,agent_id,task_id,kind,created) VALUES(?,?,?,?,?)",
@@ -582,6 +584,132 @@ def test_main_agent_delegates_subtask_dynamically_and_injects_ledger(tmp_path, m
     assert {"delegate_task", "wait_tasks", "list_tasks", "update_context_notes"}.issubset(
         set(main_calls[0]["tools"])
     )
+
+
+def test_running_subtask_streams_tool_progress_before_completion(tmp_path, monkeypatch):
+    client, _ = service(tmp_path)
+    root, worktree, branch = repo_with_worktree(tmp_path)
+    requirement_id = insert_claimed_requirement(client, root, worktree, branch)
+    agent = client.post(f"{WORKBENCH}/main-agents/from-requirement/{requirement_id}").json()
+    monkeypatch.setattr(
+        cli_agents,
+        "list_agents",
+        lambda conn=None, probe_versions=False, refresh_models=False: codex_cli_agents(),
+    )
+    saved = client.put(
+        f"{WORKBENCH}/main-agent-rules/cli/codex",
+        json={
+            "enabled": True,
+            "source": "OpenAI",
+            "billing": "membership",
+            "intelligence": 8,
+            "responsibilities": ["代码调研"],
+            "main_mode": "code",
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    route = client.put(
+        f"{WORKBENCH}/main-agent-routes/code_research",
+        json={
+            "permission": "readonly",
+            "preferred": {"kind": "cli", "executor_id": "codex"},
+            "fallbacks": [],
+            "hard_conditions": {
+                "worktree_access": False,
+                "source_differs": False,
+                "min_aesthetic": None,
+            },
+            "expected_output": "执行过程",
+        },
+    )
+    assert route.status_code == 200, route.text
+    with client.app.state.connect() as conn:
+        parent = main_agents._public_agent(conn.execute(
+            "SELECT * FROM wb_main_agent WHERE id=?",
+            (agent["id"],),
+        ).fetchone())
+        created = main_agents._create_subtask(conn, parent, "", {
+            "title": "实时执行过程",
+            "task_type": "code_research",
+            "instruction": "检查代码并返回结论。",
+            "scope": "只读",
+        })
+        conn.commit()
+    assert created["ok"] is True, created
+    task_id = created["task_id"]
+    started = threading.Event()
+    release = threading.Event()
+
+    def execute_child(executor, prompt, cwd, timeout=300, conn=None, *, on_output=None, **kwargs):
+        assert executor == "codex"
+        assert on_output is not None
+        on_output("stdout", json.dumps({
+            "type": "thread.started",
+            "thread_id": "live-thread",
+        }))
+        on_output("stdout", json.dumps({
+            "type": "item.started",
+            "item": {
+                "id": "cmd-live",
+                "type": "command_execution",
+                "command": "Get-ChildItem",
+                "status": "in_progress",
+            },
+        }))
+        on_output("stdout", json.dumps({
+            "type": "item.completed",
+            "item": {
+                "id": "cmd-live",
+                "type": "command_execution",
+                "command": "Get-ChildItem",
+                "status": "completed",
+                "exit_code": 0,
+                "aggregated_output": "file-a.txt\nfile-b.txt",
+            },
+        }))
+        started.set()
+        assert release.wait(timeout=10)
+        return {
+            "ok": True,
+            "exit_code": 0,
+            "stdout": "完成",
+            "raw_stdout": "",
+            "structured": False,
+            "structured_events": [],
+        }
+
+    monkeypatch.setattr(cli_agents, "execute_cli_agent", execute_child)
+    worker = threading.Thread(
+        target=main_agents._run_subtask,
+        args=(client.app.state.connect, agent["id"], task_id),
+        daemon=True,
+    )
+    worker.start()
+    try:
+        assert started.wait(timeout=10)
+        path = f"{WORKBENCH}/main-agents/{agent['id']}/tasks/{task_id}"
+        progress = client.get(path).json()
+        assert progress["task"]["status"] == "running"
+        events = progress["events"]
+        assert any(
+            event["kind"] == "command" and event["data"].get("phase") == "started"
+            for event in events
+        )
+        completed = next(
+            event for event in events
+            if event["kind"] == "command" and event["data"].get("phase") == "completed"
+        )
+        assert "file-a.txt" in str(completed["data"].get("output") or "")
+        cursor = events[-1]["rowid"]
+        assert client.get(path, params={"after_rowid": cursor}).json()["events"] == []
+        release.set()
+        worker.join(timeout=10)
+        final = client.get(path).json()
+        assert final["task"]["status"] == "done"
+        assert final["events"][-1]["kind"] == "text"
+    finally:
+        release.set()
+        worker.join(timeout=10)
 
 
 def test_research_dispatch_matches_multiple_review_targets_and_respects_opt_out():

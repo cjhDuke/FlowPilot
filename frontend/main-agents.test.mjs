@@ -5,6 +5,7 @@ import {
   DEFAULT_MAIN_AGENT_PROMPT,
   acceptAgentListResponse,
   activityOf,
+  appendTraceEvents,
   beginAgentListRequest,
   canRestoreAgentSelection,
   chooseAgentId,
@@ -29,9 +30,11 @@ import {
   shouldFillSuggestedPrompt,
   statusOf,
   subtaskResultText,
+  traceEventLabel,
+  traceEventText,
   updateAgentArchived,
 } from './dist/main-agents.js'
-import {fetchTimelinePages} from './dist/main-agent-timeline.js'
+import {fetchTimelinePages, mergeTimeline} from './dist/main-agent-timeline.js'
 
 test('时间线增量请求失败后清空旧游标并完整重载', async () => {
   const cursors = []
@@ -103,6 +106,130 @@ test('子 Agent 事件按 task_id 聚合，并在主会话展示进度与最终�
   assert.match(source, /className: 'ma-subtask-result'/)
   assert.match(css, /\.ma-subtask-progress/)
   assert.match(css, /\.ma-subtask-result/)
+})
+
+test('子 Agent 会话同步工具调用与返回输出，并在进入后直接展示执行时间线', () => {
+  const merged = appendTraceEvents(
+    [{id: 'event-a', kind: 'progress', detail: '开始检索'}],
+    [
+      {id: 'event-a', kind: 'progress', detail: '重复事件'},
+      {
+        id: 'event-b',
+        kind: 'command',
+        data: {
+          phase: 'completed',
+          command: 'pytest -q',
+          exit_code: 0,
+          output: '10 passed',
+        },
+      },
+    ],
+  )
+  assert.deepEqual(merged.map(event => event.id), ['event-a', 'event-b'])
+  assert.equal(merged[0].detail, '开始检索')
+
+  assert.equal(traceEventLabel({kind: 'command', data: {phase: 'started'}}), '命令开始')
+  assert.equal(traceEventLabel({kind: 'command', data: {phase: 'completed'}}), '命令结束')
+  assert.equal(traceEventLabel({kind: 'tool_call', data: {tool: 'read_file'}}), '工具调用 · read_file')
+  assert.equal(traceEventLabel({kind: 'tool_result', data: {tool: 'read_file'}}), '工具返回 · read_file')
+
+  const command = traceEventText({
+    kind: 'command',
+    data: {
+      phase: 'completed',
+      command: 'pytest -q',
+      exit_code: 0,
+      output: '10 passed',
+    },
+  })
+  assert.match(command, /\$ pytest -q/)
+  assert.match(command, /exit code: 0/)
+  assert.match(command, /10 passed/)
+
+  const toolResult = traceEventText({
+    kind: 'tool_result',
+    data: {tool: 'read_file', result: {ok: true, text: '文件内容'}},
+  })
+  assert.match(toolResult, /"ok": true/)
+  assert.match(toolResult, /文件内容/)
+
+  const aggregated = traceEventText({
+    kind: 'command',
+    data: {
+      count: 2,
+      items: [
+        {
+          title: '命令结束',
+          detail: 'pytest -q',
+          data: {
+            phase: 'completed',
+            command: 'pytest -q',
+            exit_code: 0,
+            output: '10 passed',
+          },
+        },
+        {
+          title: '命令结束',
+          detail: 'ruff check .',
+          data: {
+            phase: 'completed',
+            command: 'ruff check .',
+            exit_code: 1,
+            output: 'E501 line too long',
+          },
+        },
+      ],
+    },
+  })
+  assert.match(aggregated, /\$ pytest -q/)
+  assert.match(aggregated, /10 passed/)
+  assert.match(aggregated, /\$ ruff check \./)
+  assert.match(aggregated, /exit code: 1/)
+  assert.match(aggregated, /E501 line too long/)
+  assert.equal(
+    traceEventLabel({kind: 'tool_call', title: '工具调用: read_file', data: {}}),
+    '工具调用 · read_file',
+  )
+
+  const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  const css = readFileSync(new URL('./dist/main-agents.css', import.meta.url), 'utf8')
+  assert.match(source, /appendTraceEvents\(old, incoming\)/)
+  assert.match(source, /cache: 'no-store'/)
+  assert.match(source, /const hasMore = Boolean\(data\.more && incoming\.length\)/)
+  assert.match(source, /const displayed = events\.slice\(-visible\)/)
+  assert.match(source, /className: 'ma-child-timeline'/)
+  assert.match(source, /h\(OutputText, \{item: event, text: traceEventText\(event\)\}\)/)
+  assert.doesNotMatch(source, /className: 'ma-child-log'/)
+  assert.match(css, /\.ma-child-timeline/)
+  assert.match(css, /\.ma-trace-empty/)
+})
+
+test('时间线保留完整 task_states，历史子任务不会从会话树消失', () => {
+  const merged = mergeTimeline(
+    {context_packet: {tasks: [{id: 'old-task'}], task_states: {oldTask: {id: 'old-task', status: 'running'}}}},
+    {
+      tasks: [{id: 'new-task'}],
+      task_states: {
+        'old-task': {id: 'old-task', status: 'done'},
+        'new-task': {id: 'new-task', status: 'running'},
+      },
+    },
+  )
+  assert.deepEqual(merged.context_packet.tasks, [{id: 'new-task'}])
+  assert.equal(merged.context_packet.task_states['old-task'].status, 'done')
+  assert.equal(merged.context_packet.task_states['new-task'].status, 'running')
+
+  const unchanged = mergeTimeline(merged, {status: 'running'})
+  assert.equal(unchanged.context_packet.task_states['old-task'].status, 'done')
+})
+
+test('协作工作台子 Agent 可进入主 Agent 子会话查看执行过程', () => {
+  const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  const collab = readFileSync(new URL('./collab-flow/index.jsx', import.meta.url), 'utf8')
+  assert.match(source, /onOpenSubAgent: \(agentId, taskId\)/)
+  assert.match(source, /pendingTraceRef\.current = String\(taskId\)/)
+  assert.match(collab, /parentAgent: node\.data\?\.parentAgent/)
+  assert.match(collab, /进入子会话/)
 })
 
 test('左侧状态、输入区提示与队列状态保持一致', () => {

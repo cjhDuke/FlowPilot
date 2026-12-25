@@ -134,6 +134,7 @@ def read(conn, agent_id, cursor="", before=0, before_event=0, limit=40):
             result["edits"] = [_decode(row) for row in edits]
     if not cursor or tasks != task_revision:
         result["tasks"] = agents._agent_tasks(conn, agent_id, limit=20, result_chars=500)
+        result["task_states"] = agents._task_states(conn, agent_id)
         if "status" not in result:
             result.update(dict(conn.execute(
                 "SELECT status,run_status,harness_type FROM wb_main_agent WHERE id=?", (agent_id,)

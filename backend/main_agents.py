@@ -4319,17 +4319,8 @@ def _agent_events(conn, agent_id: str, *, after_rowid: int = 0, limit: int = 120
     return items
 
 
-def _context_summary(agent: dict, conn, *, catalog: dict | None = None) -> dict:
-    if catalog is None:
-        catalog = executor_catalog(conn, added_only=True)
-    settings = _delegation_settings(conn)
-    summary = dict(agent.get("context_packet") or {})
-    summary["main_executor"] = _main_executor_context(agent, catalog)
-    summary["delegation_rules"] = settings["delegation_rules"]
-    summary["task_routes"] = _task_routes(conn, catalog)
-    summary["context_notes"] = agent.get("context_notes") or ""
-    summary["tasks"] = _agent_tasks(conn, agent.get("id", ""), limit=20, result_chars=6000)
-    summary["task_states"] = {
+def _task_states(conn, agent_id: str) -> dict:
+    return {
         row["id"]: {
             "id": row["id"],
             "title": row["title"],
@@ -4346,9 +4337,22 @@ def _context_summary(agent: dict, conn, *, catalog: dict | None = None) -> dict:
             WHERE agent_id=?
             ORDER BY rowid ASC
             """,
-            (agent.get("id", ""),),
+            (agent_id,),
         ).fetchall()
     }
+
+
+def _context_summary(agent: dict, conn, *, catalog: dict | None = None) -> dict:
+    if catalog is None:
+        catalog = executor_catalog(conn, added_only=True)
+    settings = _delegation_settings(conn)
+    summary = dict(agent.get("context_packet") or {})
+    summary["main_executor"] = _main_executor_context(agent, catalog)
+    summary["delegation_rules"] = settings["delegation_rules"]
+    summary["task_routes"] = _task_routes(conn, catalog)
+    summary["context_notes"] = agent.get("context_notes") or ""
+    summary["tasks"] = _agent_tasks(conn, agent.get("id", ""), limit=20, result_chars=6000)
+    summary["task_states"] = _task_states(conn, agent.get("id", ""))
     summary["tool_calling"] = _tool_calling_enabled(conn, agent)
     summary["available_executors"] = [
         {
