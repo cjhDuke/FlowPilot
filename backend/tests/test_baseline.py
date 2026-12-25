@@ -2,7 +2,7 @@ import importlib.util
 import re
 from pathlib import Path
 
-from main import create_app
+from main import app_factory, create_app
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -12,6 +12,17 @@ def test_product_and_api_versions(tmp_path):
     releases = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     assert version == re.search(r"^## \[(\d+\.\d+\.\d+)\]", releases, re.M)[1]
     assert create_app(tmp_path / "api.db").version == "0.4"
+
+
+def test_app_factory_keeps_desktop_handshake_stdout_clean(monkeypatch, capsys, tmp_path):
+    monkeypatch.setenv("FLOWPILOT_DB", str(tmp_path / "desktop.db"))
+    monkeypatch.setenv("FLOWPILOT_GITHUB_AUTO_SYNC", "0")
+
+    app_factory()
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "[FlowPilot]" in captured.err
 
 
 def test_desktop_defaults_to_workbench_with_legacy_fallback(monkeypatch, tmp_path):

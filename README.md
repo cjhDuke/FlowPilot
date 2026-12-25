@@ -39,9 +39,13 @@ npm ci
 
 ### 启动桌面端
 
-首次构建或更新源码后执行：
+安装好环境要求后，可以直接双击项目根目录的 `启动FlowPilot.cmd`。启动器会定位自己所在的项目目录，并自动完成缺失的 Python 环境初始化、Node.js 依赖安装、构建和桌面端启动，不依赖固定盘符或用户名。
+
+也可以手动执行：
 
 ```powershell
+.\scripts\setup.ps1
+npm ci
 .\scripts\build.ps1
 .\FlowPilot.exe
 ```

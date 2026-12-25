@@ -2,6 +2,7 @@ import json
 import os
 import re
 import sqlite3
+import sys
 import threading
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
@@ -1111,5 +1112,5 @@ def app_factory():
         "0", "false", "off", "no",
     }
     database = runtime_isolation.resolve_app_database()
-    print(f"[FlowPilot] 启动数据库 (Database): {database}", flush=True)
+    print(f"[FlowPilot] 启动数据库 (Database): {database}", file=sys.stderr, flush=True)
     return create_app(database, start_auto_sync=enabled)
