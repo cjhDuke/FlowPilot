@@ -1073,3 +1073,102 @@ def test_terminal_main_agent_queue_state_cascades_to_subtasks(tmp_path, monkeypa
         ).fetchone()
     assert task["status"] == "cancelled"
     assert "已取消" in task["error"]
+
+
+def test_wait_for_task_rows_yields_to_pending_steer_message(tmp_path, monkeypatch):
+    client, _ = setup_session(tmp_path, monkeypatch)
+    connect = client.app.state.connect
+    _insert_subtask(connect, "task-steer-wait", "running")
+    main_agents._register_active_subtask("task-steer-wait", "agent")
+    try:
+        with connect() as conn:
+            conn.execute(
+                "INSERT INTO wb_main_agent_followup(id, agent_id, content, created, metadata) "
+                "VALUES('follow-steer','agent','先回我这条','2026-12-26T00:00:01+00:00','{}')",
+            )
+            conn.commit()
+        began = monotonic()
+        tasks = main_agents._wait_for_task_rows(
+            connect, "agent", ["task-steer-wait"], timeout=10.0,
+        )
+        assert monotonic() - began < 2.0
+        assert tasks[0]["status"] == "running"
+    finally:
+        main_agents._release_active_subtask("task-steer-wait")
+
+
+def test_wait_for_task_rows_ignores_queued_message(tmp_path, monkeypatch):
+    client, _ = setup_session(tmp_path, monkeypatch)
+    connect = client.app.state.connect
+    _insert_subtask(connect, "task-queue-wait", "running")
+    main_agents._register_active_subtask("task-queue-wait", "agent")
+    try:
+        with connect() as conn:
+            conn.execute(
+                "INSERT INTO wb_main_agent_followup(id, agent_id, content, created, metadata) "
+                "VALUES('follow-queue','agent','排队消息','2026-12-26T00:00:01+00:00',?)",
+                (json.dumps({"delivery": "queue"}),),
+            )
+            conn.commit()
+        began = monotonic()
+        tasks = main_agents._wait_for_task_rows(
+            connect, "agent", ["task-queue-wait"], timeout=0.5,
+        )
+        assert monotonic() - began >= 0.4
+        assert tasks[0]["status"] == "running"
+    finally:
+        main_agents._release_active_subtask("task-queue-wait")
+
+
+def test_wait_tasks_returns_early_when_user_message_arrives(tmp_path, monkeypatch):
+    client, path = setup_session(tmp_path, monkeypatch)
+    connect = client.app.state.connect
+    _insert_subtask(connect, "task-wait-live", "running")
+    main_agents._register_active_subtask("task-wait-live", "agent")
+    started = threading.Event()
+    wait_results = []
+    steered = []
+
+    def run_turn(**kwargs):
+        if kwargs["user_input"] == "第一条":
+            started.set()
+            wait_results.append(kwargs["on_tool"](
+                "wait_tasks",
+                {"task_ids": ["task-wait-live"], "timeout_seconds": 20},
+                "call-1",
+                "turn-1",
+            ))
+            deadline = monotonic() + 5
+            while monotonic() < deadline:
+                candidate = kwargs["next_steer"]("thread", "turn-1")
+                if candidate:
+                    steered.append(candidate["text"])
+                    kwargs["on_steered"](
+                        candidate, "thread", "turn-1", {"turnId": "turn-1"},
+                    )
+                    break
+                sleep(0.01)
+        return {
+            "external_session_id": "thread",
+            "external_turn_id": "turn-1",
+            "reply": "收到补充。",
+        }
+
+    monkeypatch.setattr(codex_main_agent, "run_turn", run_turn)
+    try:
+        first = client.post(path + "/messages", json={"content": "第一条"})
+        assert first.status_code == 202, first.text
+        assert started.wait(5)
+        began = monotonic()
+        followup = client.post(path + "/messages", json={"content": "先回我这条"})
+        assert followup.status_code == 202, followup.text
+        assert followup.json()["delivery"] == "steer"
+        detail = wait_for_status(client, path, "waiting")
+        assert monotonic() - began < 5
+        assert wait_results and wait_results[0].get("user_message_pending") is True
+        assert steered == ["先回我这条"]
+        assert [item["content"] for item in detail["messages"]] == [
+            "第一条", "先回我这条", "收到补充。",
+        ]
+    finally:
+        main_agents._release_active_subtask("task-wait-live")

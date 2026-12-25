@@ -5252,6 +5252,14 @@ def _run_subtask(connect, agent_id: str, task_id: str) -> None:
         _release_active_subtask(task_id, entry)
 
 
+def _pending_user_steer(conn, agent_id: str) -> bool:
+    try:
+        pending = followups.pending_messages(conn, agent_id)
+    except sqlite3.OperationalError:
+        return False
+    return any(item.get("delivery") != "queue" for item in pending)
+
+
 def _wait_for_task_rows(
     connect,
     agent_id: str,
@@ -5262,6 +5270,7 @@ def _wait_for_task_rows(
     deadline = time.monotonic() + max(0.0, timeout)
     while True:
         tasks = []
+        user_message_pending = False
         if task_ids:
             placeholders = ",".join("?" for _ in task_ids)
             with connect() as conn:
@@ -5271,10 +5280,13 @@ def _wait_for_task_rows(
                     f"SELECT * FROM wb_main_agent_task WHERE agent_id=? AND id IN ({placeholders}) ORDER BY rowid ASC",
                     (agent_id, *task_ids),
                 ).fetchall()
+                user_message_pending = _pending_user_steer(conn, agent_id)
             tasks = [_public_task(row) for row in rows]
         if not any(item["status"] in ("queued", "running") for item in tasks):
             return tasks
         if cancel_check and cancel_check():
+            return tasks
+        if user_message_pending:
             return tasks
         if time.monotonic() >= deadline:
             return tasks
@@ -5530,7 +5542,17 @@ def _execute_tool(connect, agent: dict, message_id: str, name: str, raw_args: st
             "tasks": [_task_result_view(task) for task in tasks],
             "pending": [task["id"] for task in tasks if task["status"] in ("queued", "running")],
         }
-        if (tasks and all(task["task_type"] == "code_research" for task in tasks)
+        user_message_pending = False
+        if callable(connect):
+            with connect() as conn:
+                user_message_pending = _pending_user_steer(conn, agent["id"])
+        if user_message_pending:
+            response["user_message_pending"] = True
+            response["next"] = (
+                "检测到用户补充消息待接入，已提前结束等待；请先阅读并回应用户消息，"
+                "再决定是否继续等待这些子任务。"
+            )
+        elif (tasks and all(task["task_type"] == "code_research" for task in tasks)
                 and set(turn_state["task_ids"]).union(task_ids) <= turn_state["observed"]):
             response["next"] = RESEARCH_SUMMARY
         return response
