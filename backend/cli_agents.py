@@ -1577,6 +1577,70 @@ _CONFIG_WARNING = re.compile(
 )
 
 
+def _is_codex_config_warning(text) -> bool:
+    value = str(text or "").strip()
+    if not value:
+        return False
+    if _CONFIG_WARNING.match(value):
+        return True
+    config = re.search(
+        r"config(?:uration)?|setting|option|key|field|配置|设置",
+        value,
+        re.IGNORECASE,
+    )
+    ignored = bool(
+        re.search(
+            r"\b(?:ignor(?:e|ed|ing)|skip(?:ped|ping)?)\b|忽略",
+            value,
+            re.IGNORECASE,
+        )
+        and not re.search(
+            r"\bnot\s+(?:ignor(?:e|ed|ing)|skip(?:ped|ping)?)\b|(?:不|未)忽略",
+            value,
+            re.IGNORECASE,
+        )
+    )
+    unknown = re.search(
+        r"unrecognized|unknown|unsupported|unused|not (?:recognized|supported|found)|"
+        r"不识别|未知",
+        value,
+        re.IGNORECASE,
+    )
+    if not (config and unknown):
+        return False
+    if ignored:
+        return True
+    return bool(
+        re.search(
+            r"(?:^|[\s:\[])(?:warn(?:ing)?|警告)(?:[\s:\]]|$)|\[warn(?:ing)?\]",
+            value,
+            re.IGNORECASE,
+        )
+    )
+
+
+def _codex_error_severity(obj: dict) -> str:
+    item = obj.get("item") if isinstance(obj.get("item"), dict) else {}
+    return str(obj.get("severity") or item.get("severity") or "").strip().lower()
+
+
+def _codex_stderr_error(stderr: str) -> str:
+    for raw in str(stderr or "").splitlines():
+        line = raw.strip()
+        if not line or _is_codex_config_warning(line):
+            continue
+        if re.match(
+            r"^(?:[^:\n]{1,48}:\s*)?(?:\[error\]|error\s*[:：]|fatal\s*[:：]|"
+            r"panic\s*[:：]|exception\s*[:：])",
+            line,
+            re.IGNORECASE,
+        ):
+            return line
+        if re.search(r"(?:^|[\s:\[])(?:warn(?:ing)?|警告)(?:[\s:\]]|$)", line, re.IGNORECASE):
+            continue
+    return ""
+
+
 class CodexOutputParser:
     """Incrementally parse ``codex exec --json`` JSONL output line by line."""
 
@@ -1624,14 +1688,29 @@ class CodexOutputParser:
             typ = obj.get("type")
             if typ == "turn.completed":
                 self.completed = True
-            if typ == "error" and errors and (
-                    _CONFIG_WARNING.match(errors[0])
-                    or str(obj.get("severity", "")).lower() in ("warning", "warn")):
-                self.config_warning = True
-                events = [_codex_event("progress", "Codex 配置警告", errors[0])]
-                errors = []
-            if typ == "turn.failed" and errors:
-                self.errors.insert(0, errors[0])
+            if typ == "turn.failed":
+                if errors:
+                    self.errors.insert(0, errors[0])
+            elif errors:
+                severity_warning = _codex_error_severity(obj) in ("warning", "warn")
+                ignored_warnings = [
+                    message for message in errors
+                    if _is_codex_config_warning(message) or severity_warning
+                ]
+                if ignored_warnings:
+                    self.config_warning = True
+                    warning_set = set(ignored_warnings)
+                    events = [
+                        _codex_event("progress", "Codex 配置警告", event.get("detail") or "")
+                        if event.get("kind") == "error"
+                        and (event.get("detail") or "") in warning_set
+                        else event
+                        for event in events
+                    ]
+                    errors = [
+                        message for message in errors
+                        if message not in warning_set
+                    ]
         self.events.extend(events)
         if final_text:
             self.final_text = final_text
@@ -1649,6 +1728,7 @@ class CodexOutputParser:
     def result(self) -> dict:
         result = {
             "structured": self.structured,
+            "completed": self.completed,
             "text": self.final_text,
             "events": list(self.events),
             "errors": list(self.errors),
@@ -1667,7 +1747,14 @@ def parse_codex_output(stdout: str, *, conflict_codex: bool = False) -> dict:
         parser.feed_line(line)
     result = parser.result()
     if not result["structured"]:
-        result["text"] = str(stdout or "").strip()
+        text = str(stdout or "").strip()
+        if conflict_codex and text:
+            plain = [line.strip() for line in text.splitlines() if line.strip()]
+            if plain and all(_is_codex_config_warning(line) for line in plain):
+                text = ""
+                if not (result["completed"] or result["errors"]):
+                    result["warning_only"] = True
+        result["text"] = text
     return result
 
 
@@ -1894,17 +1981,25 @@ def execute_cli_agent(
 
     if executor == "claude" and re.fullmatch(r"Error: Reached max turns \(\d+\)", full_stdout.strip()):
         raise ValueError(full_stdout.strip())
+    completed = bool((codex_output or {}).get("completed"))
+    has_result = completed or bool(result_text)
+    stderr_error = _codex_stderr_error(full_stderr) if conflict_codex else ""
     if conflict_codex and codex_output and (
         proc.returncode != 0 or codex_output["errors"] or codex_output.get("warning_only")
+        or stderr_error or not has_result
     ):
         lines = [line.strip() for line in full_stderr.splitlines()
-                 if line.strip() and not _CONFIG_WARNING.match(line.strip())]
+                 if line.strip() and not _is_codex_config_warning(line.strip())]
         fatal = [line for line in lines if re.search(r"\b(?:error|fatal)\b", line, re.I)]
-        reason = next(iter(codex_output["errors"]), "") or diagnostic_tail(
-            "\n".join(fatal or lines) or result_text, max_chars=1200
+        reason = (
+            next(iter(codex_output["errors"]), "")
+            or stderr_error
+            or diagnostic_tail("\n".join(fatal or lines) or result_text, max_chars=1200)
         )
         if not reason and codex_output.get("warning_only"):
             reason = "Codex 仅返回配置警告，未收到执行结果"
+        if not reason and not has_result:
+            reason = "Codex 未返回正常执行结果"
         return {
             "ok": False, "exit_code": proc.returncode,
             "error": f"{agent_name} 执行失败 (code={proc.returncode}): {reason or '未返回错误详情'}",
