@@ -1,16 +1,81 @@
 ﻿param(
-    [int]$Port = 8000
+    [int]$Port = 0,
+    [string]$Database = "",
+    [switch]$DryRun
 )
 $ErrorActionPreference = "Stop"
-Set-Location "$PSScriptRoot/.."
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+Set-Location $repoRoot
 
-if (-not (Test-Path ".venv\Scripts\uvicorn.exe")) {
+function Get-FreeTcpPort {
+    $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
+    try {
+        $listener.Start()
+        return ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
+    } finally {
+        $listener.Stop()
+    }
+}
+
+if ($Port -lt 0 -or $Port -gt 65535) {
+    throw "Port must be between 1 and 65535."
+}
+
+if (-not $DryRun -and -not (Test-Path ".venv\Scripts\uvicorn.exe")) {
     Write-Host "Virtual environment not initialized. Running scripts/setup.ps1..." -ForegroundColor Yellow
     & "$PSScriptRoot\setup.ps1"
 }
 
-Write-Host "=== Starting FlowPilot Local Studio ===" -ForegroundColor Cyan
+$python = Join-Path $repoRoot ".venv\Scripts\python.exe"
+if (-not (Test-Path $python)) {
+    $python = "python"
+}
+$resolverArgs = @((Join-Path $repoRoot "backend\runtime_isolation.py"), "--json")
+if (-not [string]::IsNullOrWhiteSpace($Database)) {
+    $resolverArgs += @("--database", $Database)
+}
+$previousErrorAction = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+try {
+    $resolverOutput = & $python @resolverArgs 2>&1
+    $resolverExit = $LASTEXITCODE
+} finally {
+    $ErrorActionPreference = $previousErrorAction
+}
+if ($resolverExit -ne 0) {
+    $message = ($resolverOutput | ForEach-Object { $_.ToString() } | Out-String).Trim()
+    throw "Refusing to start FlowPilot: $message"
+}
+$resolved = ($resolverOutput | Out-String) | ConvertFrom-Json
+$dbPath = [string]$resolved.database
+$isLinked = [bool]$resolved.linked
+
+if ($Port -eq 0) {
+    if ($isLinked) {
+        $Port = Get-FreeTcpPort
+    } else {
+        $Port = 8000
+    }
+}
+
+$mode = if ($isLinked) { "linked worktree" } else { "main checkout" }
+Write-Host "=== Starting FlowPilot Local Studio ($mode) ===" -ForegroundColor Cyan
+Write-Host "Database: $dbPath" -ForegroundColor Green
 Write-Host "Local Host URL: http://127.0.0.1:$Port/" -ForegroundColor Green
+
+if ($DryRun) {
+    Write-Output "LINKED=$isLinked"
+    Write-Output "PORT=$Port"
+    Write-Output "DATABASE=$dbPath"
+    exit 0
+}
+
+$dbParent = Split-Path -Parent $dbPath
+if ($dbParent -and -not (Test-Path $dbParent)) {
+    New-Item -ItemType Directory -Force -Path $dbParent | Out-Null
+}
+$env:FLOWPILOT_DB = $dbPath
+
 Write-Host "Task preview: npm run build, then open http://127.0.0.1:$Port/workbench/" -ForegroundColor Yellow
 Write-Host "Press Ctrl+C to stop." -ForegroundColor Yellow
 

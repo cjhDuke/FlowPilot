@@ -20,6 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field
 import git_proxy
 import process_tree
 import worktree_env
+import sqlite_runtime
 
 ROOT = Path(__file__).resolve().parent.parent
 REF_PATTERN = re.compile(r"^[\w][\w./@^~+:-]*$")
@@ -2206,6 +2207,7 @@ def _audit(conn, repo, action, target, call, branch=""):
     before = head["sha"]
     branch = branch or head["branch"]
     snapshot = _ref_snapshot(base)
+    sqlite_runtime.release_write_transaction(conn, f"Git 操作 {action}")
     try:
         result = call()
     except Exception as error:

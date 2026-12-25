@@ -37,6 +37,7 @@ import main_agent_followups as followups
 import providers
 import repositories
 import git_tree
+import sqlite_runtime
 import worktree_env
 import worktree_ops
 import scheduler as scheduler_module
@@ -3488,6 +3489,7 @@ def _run_draft_main_agent(conn, agent: dict, rules: str, data: dict) -> str:
         env_overrides = _resolve_cli_api_env(conn, executor_id)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from None
+    sqlite_runtime.release_write_transaction(conn, "启动主 Agent 文案生成")
     try:
         if base_cli_id == CODEX_EXECUTOR_ID:
             result = codex_main_agent.run_turn(
@@ -5919,6 +5921,7 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
             before_snapshot = _snapshot_workspace_files(worktree_path)
             timeout = followups.timeout_seconds()
             dialogue = _recent_dialogue(messages)
+            sqlite_runtime.release_write_transaction(conn, "启动主 Agent 执行器")
             if executor_kind == "api":
                 raise ValueError("模型 API 不能作为主 Agent 执行器，请改选 CLI 执行器。")
             if executor_kind == "api":

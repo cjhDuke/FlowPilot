@@ -8,6 +8,7 @@ from uuid import uuid4
 
 import conflict_repo_lock as remote
 import git_tree
+import sqlite_runtime
 
 INTERVAL = 30
 TIMEOUT = 120
@@ -67,6 +68,7 @@ def inspect(workspace):
 
 def check(db, workspace, sid, version):
     s = row(db, sid)
+    sqlite_runtime.release_write_transaction(db, "校验远端仓库锁")
     if (not s["repo_lock_held"] or s["repo_lock_version"] != version
             or s["status"] == "cancelled" or expired(s["repo_lock_renewed"])
             or remote.current(workspace) != s["repo_lock_oid"]):
@@ -101,6 +103,7 @@ def release(db, workspace, sid, version, reason):
         oid = s["repo_lock_oid"]
         if not oid or version != s["repo_lock_version"]:
             return
+        sqlite_runtime.release_write_transaction(db, "释放远端仓库锁")
         try:
             released = remote.release_after_merge(workspace, oid)
             if not released and s["repo_lock_held"]:
@@ -164,6 +167,7 @@ class Lease:
             stamp = self.acquired = now()
             s.update(repo_lock_version=self.version, repo_lock_phase=phase,
                      repo_lock_acquired=stamp, repo_lock_renewed=stamp)
+            sqlite_runtime.release_write_transaction(db, "获取远端仓库锁")
             owner = remote.new_owner(self.workspace["path"], sid, s["pr_number"], metadata(s))
             # Keep the candidate for recovery even if the push response is lost.
             db.execute("""UPDATE wb_conflict_session SET repo_lock_repo=?,repo_lock_oid=?,
@@ -185,6 +189,7 @@ class Lease:
             if expected_oid and s["repo_lock_oid"] != expected_oid:
                 raise remote.LockError("锁引用已变化，请刷新后重试。")
             s.update(repo_lock_renewed=now(), repo_lock_phase=phase or s["repo_lock_phase"])
+            sqlite_runtime.release_write_transaction(db, "续期远端仓库锁")
             oid = remote.new_owner(self.workspace["path"], self.sid, s["pr_number"], metadata(s))
             remote.replace(self.workspace, s["repo_lock_oid"], oid)
             db.execute("""UPDATE wb_conflict_session SET repo_lock_oid=?,repo_lock_renewed=?,
