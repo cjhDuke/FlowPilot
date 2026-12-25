@@ -35,17 +35,33 @@ test('原文分页按后端 next_offset 顺序拼接且不重复摘要', () => {
 })
 
 
-test('日志组件只在用户展开后请求原文，并在展开区域分页显示', () => {
+test('日志原文通过弹窗预览并按会话分页读取', () => {
   const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
   const outputText = source.slice(
     source.indexOf('function OutputText('),
     source.indexOf('function TimelineEventLog('),
   )
+  assert.match(outputText, /function OutputText\(\{item, text, agentId, title = '查看原文'\}\)/)
   assert.match(outputText, /if \(next && !content && !busy\) load\(false\)/)
-  assert.match(outputText, /onClick: toggle/)
-  assert.match(outputText, /open && h\('div', \{className: 'ma-output-raw'\}/)
+  assert.match(outputText, /outputPageUrl\(agentId, reference, offset, 20000\)/)
+  assert.doesNotMatch(outputText, /selectedId/)
+  assert.match(outputText, /open && h\(Modal, \{/)
+  assert.match(outputText, /className: 'fp-dialog ma-output-dialog'/)
+  assert.match(outputText, /className: 'ma-output-dialog-pre'/)
   assert.match(outputText, /onClick: \(\) => load\(true\)/)
-  assert.match(outputText, /outputPageUrl\(selectedId, reference, offset, 20000\)/)
-  assert.match(source, /function TimelineEventLog[\s\S]*h\(OutputText, \{item: event/)
-  assert.match(source, /function ToolEventMessage[\s\S]*h\(OutputText, \{item: message/)
+  assert.match(outputText, /navigator\.clipboard\.writeText\(content\)/)
+  assert.match(outputText, /onClick: copyLoaded/)
+  assert.doesNotMatch(outputText, /ma-output-raw/)
+  assert.match(source, /function TimelineEventLog\(\{events, agentId\}\)/)
+  assert.match(source, /h\(OutputText, \{item: event, text: logEventText\(event\), agentId, title: describeActivity\(event\)\}\)/)
+  assert.match(source, /function ActivityLog\(\{title, entries, agentId\}\)/)
+  assert.match(source, /h\(ToolEventMessage, \{key: message\.id, message, agentId\}\)/)
+  assert.match(source, /function ToolEventMessage\(\{message, agentId\}\)/)
+  assert.match(source, /h\(OutputText, \{item: message, text: detail \|\| message\.content \|\| '（无内容）', agentId, title: eventLabel\}\)/)
+  assert.match(source, /function SubtaskStatusEvent\(\{message, history, task, events = \[\], onOpen, agentId\}\)/)
+  assert.match(source, /h\(SubtaskStatusEvent, \{[\s\S]*?agentId: selectedId,[\s\S]*?\}\)/)
+  assert.match(source, /h\(TimelineEventLog, \{key: message\.id, events: message\.events, agentId: selectedId\}\)/)
+  assert.match(source, /h\(ActivityLog, \{key: message\.id, title: message\.logTitle, entries: message\.entries, agentId: selectedId\}\)/)
+  assert.match(source, /h\(ToolEventMessage, \{message, agentId: selectedId\}\)/)
+  assert.match(source, /h\(OutputText, \{item: event, text: logEventText\(event\), agentId, title: operation\(event\)\}\)/)
 })
