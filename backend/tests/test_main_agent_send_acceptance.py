@@ -5,7 +5,13 @@ from fastapi.testclient import TestClient
 
 import main_agents
 import scheduler as scheduler_module
-from test_main_agents import BASE, WORKBENCH, repo_with_worktree, service
+from test_main_agents import (
+    BASE,
+    WORKBENCH,
+    insert_claimed_requirement,
+    repo_with_worktree,
+    service,
+)
 
 
 def insert_session(client, agent_id, repo_root, worktree_path, branch):
@@ -238,3 +244,141 @@ def test_unconfigured_executor_fails_during_execution_and_keeps_message(tmp_path
     ]
     assert errors
     assert "执行器校验失败" in errors[-1]
+
+
+def configure_codex_agent(client, monkeypatch, root, worktree, branch):
+    requirement_id = insert_claimed_requirement(client, root, worktree, branch)
+    agent = client.post(
+        f"{WORKBENCH}/main-agents/from-requirement/{requirement_id}",
+    ).json()
+    selected = client.put(
+        f"{WORKBENCH}/main-agents/{agent['id']}/executor",
+        json={"kind": "cli", "executor_id": "codex"},
+    )
+    assert selected.status_code == 200, selected.text
+    monkeypatch.setattr(
+        main_agents.codex_main_agent,
+        "run_turn",
+        lambda **kwargs: {
+            "reply": "已按补充要求继续改动。",
+            "external_session_id": "resume-session",
+            "external_turn_id": "resume-turn",
+        },
+    )
+    return requirement_id, agent["id"], f"{WORKBENCH}/main-agents/{agent['id']}"
+
+
+def test_continue_after_pr_returns_requirement_to_doing_and_allows_commit_pr(tmp_path, monkeypatch):
+    monkeypatch.setattr(main_agents.desktop_notify, "notify_main_agent_finished", lambda *args, **kwargs: None)
+    allow_selection(monkeypatch)
+    client, _ = service(tmp_path)
+    root, worktree, branch = repo_with_worktree(tmp_path)
+    requirement_id, _, path = configure_codex_agent(client, monkeypatch, root, worktree, branch)
+    pr_fields = {
+        "pr_number": 12,
+        "pr_url": "https://github.test/pull/12",
+        "pr_title": "首次 PR",
+        "pr_body": "首次 PR 说明",
+        "pr_base": "main",
+        "pr_head": branch,
+        "pr_state": "open",
+    }
+
+    submitted = client.post(path + "/accept", json={**pr_fields, "create_pr": False})
+    assert submitted.status_code == 200, submitted.text
+    assert submitted.json()["requirement"]["status"] == "ready"
+    assert submitted.json()["agent"]["status"] == "done"
+    assert submitted.json()["agent"]["local_accepted_at"]
+
+    sent = client.post(path + "/messages", json={"content": "PR 之后继续改一点"})
+    assert sent.status_code == 202, sent.text
+
+    with client.app.state.connect() as conn:
+        requirement = dict(conn.execute(
+            "SELECT status, pr_number, pr_url, pr_state FROM requirement WHERE id=?",
+            (requirement_id,),
+        ).fetchone())
+    assert requirement["status"] == "doing"
+    assert requirement["pr_number"] == 12
+    assert requirement["pr_url"] == pr_fields["pr_url"]
+    assert requirement["pr_state"] == "open"
+
+    detail = wait_for_terminal(client, path)
+    assert detail["status"] == "waiting"
+    assert detail["requirement_status"] == "doing"
+    assert detail["local_accepted_at"] == ""
+    assert detail["can_cleanup"] is False
+
+    (worktree / "resume.txt").write_text("PR 之后继续开发\n", encoding="utf-8")
+    committed = client.post(path + "/commit", json={"title": "fix: PR 之后继续开发"})
+    assert committed.status_code == 200, committed.text
+    assert committed.json()["agent"]["local_accepted_at"]
+
+    accepted = client.post(
+        path + "/accept",
+        json={**pr_fields, "pr_body": "继续开发后的 PR 说明", "create_pr": False},
+    )
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["requirement"]["status"] == "ready"
+    assert accepted.json()["agent"]["status"] == "done"
+
+
+def test_continue_after_merged_pr_clears_closed_pr_link_and_syncs_issue(tmp_path, monkeypatch):
+    monkeypatch.setattr(main_agents.desktop_notify, "notify_main_agent_finished", lambda *args, **kwargs: None)
+    allow_selection(monkeypatch)
+    client, _ = service(tmp_path)
+    root, worktree, branch = repo_with_worktree(tmp_path)
+    requirement_id, agent_id, path = configure_codex_agent(client, monkeypatch, root, worktree, branch)
+    with client.app.state.connect() as conn:
+        conn.execute(
+            """UPDATE requirement
+               SET status='done', source='github', github_number=73,
+                   github_repo='acme/demo', github_url='https://github.test/issues/73',
+                   pr_number=21, pr_url='https://github.test/pull/21',
+                   pr_title='已合并 PR', pr_body='旧 PR 说明', pr_base='main',
+                   pr_head=?, pr_state='merged'
+               WHERE id=?""",
+            (branch, requirement_id),
+        )
+        conn.execute(
+            """UPDATE wb_main_agent
+               SET status='done', local_accepted_at='2026-12-26T00:00:00+00:00'
+               WHERE id=?""",
+            (agent_id,),
+        )
+        conn.commit()
+
+    synced = []
+
+    def fake_update_issue(conn, repo, card, *, remote):
+        synced.append({"repo": repo, "status": card["status"]})
+        return {
+            "github_url": "https://github.test/issues/73?synced=1",
+            "github_updated_at": "2026-12-26T01:00:00+00:00",
+        }
+
+    monkeypatch.setattr(main_agents.github_issues, "update_issue", fake_update_issue)
+    sent = client.post(path + "/messages", json={"content": "在已合并 PR 基础上继续改"})
+    assert sent.status_code == 202, sent.text
+
+    detail = wait_for_terminal(client, path)
+    assert detail["status"] == "waiting"
+    assert detail["requirement_status"] == "doing"
+    assert detail["local_accepted_at"] == ""
+
+    with client.app.state.connect() as conn:
+        requirement = dict(conn.execute(
+            """SELECT status, pr_number, pr_url, pr_title, pr_body, pr_base, pr_head,
+                      pr_state, github_url, github_updated_at
+               FROM requirement WHERE id=?""",
+            (requirement_id,),
+        ).fetchone())
+    assert requirement["status"] == "doing"
+    assert requirement["pr_number"] is None
+    assert requirement["pr_url"] == ""
+    assert requirement["pr_title"] == ""
+    assert requirement["pr_body"] == ""
+    assert requirement["pr_state"] == ""
+    assert requirement["github_url"] == "https://github.test/issues/73?synced=1"
+    assert requirement["github_updated_at"] == "2026-12-26T01:00:00+00:00"
+    assert synced == [{"repo": str(root), "status": "doing"}]
