@@ -395,6 +395,34 @@ def update_requirement_pr(conn, item_id: str, *, status: str | None = None,
     return _row(conn.execute("SELECT * FROM requirement WHERE id=?", (item_id,)).fetchone())
 
 
+def reopen_requirement_for_development(conn, item_id: str) -> dict | None:
+    """Pull a PR-stage requirement back to development when the main agent continues."""
+    row = conn.execute("SELECT * FROM requirement WHERE id=?", (item_id,)).fetchone()
+    if row is None:
+        return None
+    current = _row(row)
+    previous = str(current.get("status") or "")
+    if previous not in ("ready", "done"):
+        return current
+    updates = {
+        "status": "doing",
+        "position": _next_position(conn, "doing"),
+        "updated": _now(),
+    }
+    if str(current.get("pr_state") or "") in ("merged", "closed"):
+        updates.update(
+            pr_number=None, pr_url="", pr_title="", pr_body="",
+            pr_base="", pr_head="", pr_state="", pr_updated_at="",
+        )
+    conn.execute(
+        "UPDATE requirement SET " + ",".join(f"{key}=?" for key in updates) + " WHERE id=?",
+        (*updates.values(), item_id),
+    )
+    _renumber(conn, previous)
+    _renumber(conn, "doing")
+    return _row(conn.execute("SELECT * FROM requirement WHERE id=?", (item_id,)).fetchone())
+
+
 def _row(row):
     item = dict(row)
     try:
