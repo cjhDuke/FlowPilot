@@ -130,6 +130,25 @@ export function groupSubtaskStatusMessages(messages = []) {
   }))
 }
 
+export function groupSubagentEvents(events = []) {
+  const groups = new Map()
+  for (const event of Array.isArray(events) ? events : []) {
+    if (event?.actor !== 'sub_agent' || !event.task_id) continue
+    const taskId = String(event.task_id)
+    const items = groups.get(taskId) || []
+    items.push(event)
+    groups.set(taskId, items)
+  }
+  return groups
+}
+
+export function subtaskResultText(task, events = []) {
+  const resultEvent = [...(Array.isArray(events) ? events : [])]
+    .reverse()
+    .find(event => event?.kind === 'text' && String(event.detail || '').trim())
+  return String(resultEvent?.detail || task?.result || '')
+}
+
 export function indexSubtaskTasks(tasks = [], taskStates = {}) {
   const index = new Map((Array.isArray(tasks) ? tasks : [])
     .filter(task => task?.id)
@@ -1245,6 +1264,7 @@ export function createMainAgents(React, glass, Choice) {
       items.push(event)
       eventsByTurn.set(event.turn_message_id, items)
     }
+    const subtaskEvents = groupSubagentEvents(events)
 
     const rows = []
     let reportRow
@@ -1267,7 +1287,11 @@ export function createMainAgents(React, glass, Choice) {
       if (event === 'subtask_status') {
         const subtask = subtaskByMessage.get(message)
         if (subtask?.latest === message) {
-          rows.push({id: `subtask-${subtask.key}`, subtask})
+          rows.push({
+            id: `subtask-${subtask.key}`,
+            subtask,
+            events: subtaskEvents.get(String(subtask.taskId || '')) || [],
+          })
         }
         continue
       }
@@ -1383,7 +1407,7 @@ export function createMainAgents(React, glass, Choice) {
       h(OutputText, {item: message, text: detail || message.content || '（无内容）'}))
   }
 
-  function SubtaskStatusEvent({message, history, task, onOpen}) {
+  function SubtaskStatusEvent({message, history, task, events = [], onOpen}) {
     const meta = message.metadata || {}
     const status = currentSubtaskStatus(task, [message])
     const title = task?.title || meta.title || '子任务'
@@ -1392,6 +1416,24 @@ export function createMainAgents(React, glass, Choice) {
     const error = ['failed', 'error', 'timeout'].includes(status)
       ? task?.error || meta.error || ''
       : ''
+    const resultEvent = [...events].reverse().find(event =>
+      event?.kind === 'text' && String(event.detail || '').trim()
+    )
+    const resultText = subtaskResultText(task, events)
+    const progressEvents = resultEvent
+      ? events.filter(event => event !== resultEvent)
+      : events
+    const latestEvent = progressEvents.at(-1)
+    const running = ['queued', 'running'].includes(status)
+    const eventLine = event => {
+      if (!event) return ''
+      if (event.kind === 'text') return String(event.detail || event.title || '').replace(/\s+/g, ' ').slice(0, 180)
+      if (event.kind === 'progress' && event.detail) {
+        return `${event.title || '进度'} · ${event.detail}`.replace(/\s+/g, ' ').slice(0, 180)
+      }
+      return describeActivity(event)
+    }
+    const resultPreview = resultText.replace(/\s+/g, ' ').slice(0, 120)
     const transitionLabel = {
       queued: '加入队列',
       running: '开始执行',
@@ -1414,6 +1456,20 @@ export function createMainAgents(React, glass, Choice) {
             onClick: () => onOpen(task.id),
           }, body)
         : h('div', {className: 'ma-subtask-event-main'}, body),
+      latestEvent && h('div', {className: 'ma-subtask-progress'},
+        h('span', null, running ? '实时进度' : '最后一步'),
+        h('p', null, eventLine(latestEvent))),
+      progressEvents.length > 0 && h(TimelineEventLog, {events: progressEvents}),
+      resultText && h('details', {className: 'ma-subtask-result'},
+        h('summary', null,
+          h('strong', null, status === 'failed' ? '失败详情' : '返回内容'),
+          resultPreview && h('span', null, resultPreview)),
+        h('div', {className: 'ma-subtask-result-body'},
+          h(AgentReply, {text: resultText}),
+          resultEvent && outputReference(resultEvent) && h(OutputText, {
+            item: resultEvent,
+            text: logEventText(resultEvent),
+          }))),
       error && h('pre', {className: 'ma-subtask-event-error'}, error),
       history.length > 0 && h('details', {className: 'ma-subtask-history'},
         h('summary', null, `历史状态 · ${history.length} 条`),
@@ -3285,6 +3341,7 @@ export function createMainAgents(React, glass, Choice) {
                           message: subtask.latest,
                           history: subtask.messages,
                           task,
+                          events: message.events || [],
                           onOpen: openThread,
                         })
                       }
