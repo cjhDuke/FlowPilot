@@ -36,6 +36,7 @@ if (-not (Test-Path -LiteralPath $compiler)) { throw "C# compiler not found: $co
 if (-not (Test-Path -LiteralPath $source)) { throw "Desktop source not found: $source" }
 $icon = Join-Path $PSScriptRoot 'FlowPilot.ico'
 $stagedOutput = Join-Path $project ('.FlowPilot-' + [Guid]::NewGuid().ToString('N') + '.exe')
+$backupDirectory = Join-Path $project 'data\.desktop-build'
 $productVersion = (Get-Content -LiteralPath (Join-Path $project 'VERSION') -Raw).Trim()
 if ($productVersion -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected a numeric product version in VERSION.' }
 $versionSource = [IO.Path]::ChangeExtension($stagedOutput, '.cs')
@@ -52,7 +53,30 @@ try {
     [IO.File]::WriteAllText($versionSource, $attributes)
     & $compiler @cscArgs $versionSource
     if ($LASTEXITCODE -ne 0) { throw "Compiler exit: $LASTEXITCODE" }
-    Move-Item -LiteralPath $stagedOutput -Destination $output -Force
+    $backupOutput = $null
+    if (Test-Path -LiteralPath $output) {
+        New-Item -ItemType Directory -Path $backupDirectory -Force | Out-Null
+        Get-ChildItem -LiteralPath $backupDirectory -Filter 'FlowPilot-*.exe' -File | ForEach-Object {
+            try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop } catch { }
+        }
+        $backupOutput = Join-Path $backupDirectory ('FlowPilot-' + [Guid]::NewGuid().ToString('N') + '.exe')
+        try {
+            Move-Item -LiteralPath $output -Destination $backupOutput -ErrorAction Stop
+        } catch {
+            throw "Unable to replace FlowPilot.exe. Close any process using it in an unsupported way and try again: $($_.Exception.Message)"
+        }
+        try {
+            Move-Item -LiteralPath $stagedOutput -Destination $output -ErrorAction Stop
+        } catch {
+            if (-not (Test-Path -LiteralPath $output) -and (Test-Path -LiteralPath $backupOutput)) {
+                Move-Item -LiteralPath $backupOutput -Destination $output -ErrorAction SilentlyContinue
+            }
+            throw
+        }
+        try { Remove-Item -LiteralPath $backupOutput -Force -ErrorAction Stop } catch { }
+    } else {
+        Move-Item -LiteralPath $stagedOutput -Destination $output -ErrorAction Stop
+    }
     Write-Host "Built: $output"
 } finally {
     if (Test-Path -LiteralPath $versionSource) { Remove-Item -LiteralPath $versionSource -Force }
