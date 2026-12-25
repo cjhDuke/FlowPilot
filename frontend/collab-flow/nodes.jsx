@@ -3,7 +3,7 @@ import React from 'react';
 import { Handle, Position } from '@xyflow/react';
 
 export function MainAgentNode({ data }) {
-  const { agent, stateInfo, subtaskStats, conflictCount, focused, isCurrent } = data || {};
+  const { agent, stateInfo, subtaskStats, conflictCount, focused, expandedAll, isCurrent } = data || {};
   const requirementTitle = agent?.requirement_title || agent?.title || agent?.goal || agent?.name || `主 Agent #${agent?.id || '?'}`;
   const executorName = agent?.executor_name || agent?.executor_id || agent?.executor || '未选执行器';
   const modelName = agent?.effective_model || agent?.model || '';
@@ -67,7 +67,7 @@ export function MainAgentNode({ data }) {
               >
                 ⚙
               </button>
-              <span className="fw-expand-hint">点击展开流程</span>
+              <span className="fw-expand-hint">{expandedAll ? '点击聚焦此组' : '点击展开流程'}</span>
             </div>
           </div>
         )}

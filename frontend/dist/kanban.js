@@ -363,7 +363,7 @@ export function createKanban(React, glass, request, Choice) {
         const {items} = await agentRequest('/main-agents')
         const session = items.find(item => item.requirement_id === card.id)
         if (!session) {
-          setError('未找到对应会话，请在主 Agent 页面检查已归档会话或同步需求。')
+          setError('未找到对应会话，请在主 Agent 页面检查已归档会话。')
           return
         }
         onOpenMainAgent(session.id, Boolean(session.executor_kind))

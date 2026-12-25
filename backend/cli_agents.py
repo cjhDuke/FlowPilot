@@ -1691,7 +1691,7 @@ def execute_cli_agent(
     executor: str,
     prompt: str,
     cwd: str,
-    timeout: int = 300,
+    timeout: int | None = 300,
     conn=None,
     *,
     mode: str = "code",

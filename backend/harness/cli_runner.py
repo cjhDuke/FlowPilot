@@ -176,7 +176,7 @@ def run_cli_harness(
     mode: str = "code",
     model: str = "",
     reasoning_effort: str = "",
-    timeout: int = 300,
+    timeout: int | None = 300,
     conn: Any | None = None,
     on_event: Callable[[Any], None] | None = None,
     on_process: Callable[[Any], None] | None = None,

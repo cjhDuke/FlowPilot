@@ -3,7 +3,7 @@ import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react'
 import { createRoot } from 'react-dom/client';
 import { ReactFlow, ReactFlowProvider, Background, Controls, MiniMap, useNodesState, useEdgesState, useReactFlow } from '@xyflow/react';
 
-import { normalizeMainState, normalizeSubTaskState, normalizeConflictState, matchRelatedConflicts, buildOverviewGraph, buildFocusedFlowGraph } from './layout.js';
+import { normalizeMainState, normalizeSubTaskState, normalizeConflictState, matchRelatedConflicts, buildOverviewGraph, buildFocusedFlowGraph, buildExpandedGraph, calculateInitialViewport } from './layout.js';
 import { MainAgentNode, SubAgentNode, ConflictAgentNode, EmptyFlowNode } from './nodes.jsx';
 
 const nodeTypes = {
@@ -27,14 +27,25 @@ function CollabFlowInner({
   onRefresh,
   onBackToConversation
 }) {
-  const { fitView } = useReactFlow();
+  const { setViewport } = useReactFlow();
+  const rootRef = useRef(null);
   const [focusedAgentId, setFocusedAgentId] = useState('');
+  const [isExpandedAll, setIsExpandedAll] = useState(false);
   const [filterMode, setFilterMode] = useState('all'); // 'all' | 'active'
   const [showMiniMap, setShowMiniMap] = useState(false);
   const [activeDrawer, setActiveDrawer] = useState(null); // 'inspector' | 'timeline' | 'code' | null
   const [selectedInspectorItem, setSelectedInspectorItem] = useState(null); // { type, data }
+  const [canvasSize, setCanvasSize] = useState({ width: 0, height: 0 });
+  const [flowReady, setFlowReady] = useState(false);
 
   const manualPosRef = useRef({});
+  const latestNodesRef = useRef([]);
+  const isDraggingRef = useRef(false);
+  const pendingFitRef = useRef(null);
+  const hasInitialFitRef = useRef(false);
+  const fitTimerRef = useRef(null);
+  const viewModeRef = useRef('overview');
+  const canvasSizeRef = useRef({ width: 0, height: 0 });
 
   // Find currently focused agent
   const focusedAgent = useMemo(() => {
@@ -42,15 +53,25 @@ function CollabFlowInner({
     return mainAgents.find(a => String(a.id) === String(focusedAgentId)) || null;
   }, [mainAgents, focusedAgentId]);
 
+  useEffect(() => {
+    if (focusedAgentId && !focusedAgent && !loading) {
+      setFocusedAgentId('');
+    }
+  }, [focusedAgentId, focusedAgent, loading]);
+
+  const viewMode = focusedAgent ? 'focused' : (isExpandedAll ? 'expanded' : 'overview');
+
   // Build graph nodes & edges
   const { nodes: calculatedNodes, edges: calculatedEdges } = useMemo(() => {
     if (focusedAgent) {
       const related = matchRelatedConflicts(focusedAgent, conflicts);
       return buildFocusedFlowGraph(focusedAgent, related);
-    } else {
-      return buildOverviewGraph(mainAgents, conflicts, { filterMode, currentAgentId });
     }
-  }, [focusedAgent, mainAgents, conflicts, filterMode, currentAgentId]);
+    if (isExpandedAll) {
+      return buildExpandedGraph(mainAgents, conflicts, { filterMode, currentAgentId });
+    }
+    return buildOverviewGraph(mainAgents, conflicts, { filterMode, currentAgentId });
+  }, [focusedAgent, isExpandedAll, mainAgents, conflicts, filterMode, currentAgentId]);
 
   const [nodes, setNodes, onNodesChange] = useNodesState([]);
   const [edges, setEdges, onEdgesStateChange] = useEdgesState([]);
@@ -81,38 +102,125 @@ function CollabFlowInner({
       };
     });
 
+    latestNodesRef.current = updatedNodes;
     setNodes(updatedNodes);
     setEdges(calculatedEdges);
   }, [calculatedNodes, calculatedEdges, setNodes, setEdges, onOpenMainAgent, onBackToConversation]);
 
-  const [layoutEpoch, setLayoutEpoch] = useState(0);
-  const hasInitialFitRef = useRef(false);
-
-  // Fit view with comfortable maxZoom so initial overview & focused views are not overly enlarged
-  const fitCanvas = useCallback((duration = 300) => {
-    const isFocused = Boolean(focusedAgentId);
-    fitView({
-      padding: isFocused ? 0.3 : 0.28,
-      maxZoom: isFocused ? 0.78 : 0.74,
-      minZoom: 0.2,
-      duration,
-    });
-  }, [focusedAgentId, fitView]);
-
-  // Fit view on layout change, focus toggle, or first data arrival
+  // Keep manual drag positions available when the canvas is resized
   useEffect(() => {
-    if (calculatedNodes.length === 0) return;
-    const timer = setTimeout(() => {
-      fitCanvas(hasInitialFitRef.current ? 300 : 0);
-      hasInitialFitRef.current = true;
-    }, 60);
-    return () => clearTimeout(timer);
-  }, [focusedAgentId, filterMode, layoutEpoch, calculatedNodes.length === 0, fitCanvas]);
+    latestNodesRef.current = nodes;
+  }, [nodes]);
 
-  // Handle node drag stop to save manual position
-  const handleNodeDragStop = useCallback((event, node) => {
-    manualPosRef.current[node.id] = node.position;
+  // Measure the real canvas container so the initial zoom adapts to the available space
+  useEffect(() => {
+    const element = rootRef.current;
+    if (!element) return undefined;
+
+    const measure = () => {
+      const rect = element.getBoundingClientRect();
+      const width = Math.round(rect.width);
+      const height = Math.round(rect.height);
+      setCanvasSize(prev => (prev.width === width && prev.height === height ? prev : { width, height }));
+    };
+
+    measure();
+    window.addEventListener('resize', measure);
+    if (typeof ResizeObserver === 'undefined') {
+      return () => window.removeEventListener('resize', measure);
+    }
+
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', measure);
+    };
   }, []);
+
+  useEffect(() => {
+    viewModeRef.current = viewMode;
+    canvasSizeRef.current = canvasSize;
+  }, [viewMode, canvasSize]);
+
+  useEffect(() => () => {
+    if (fitTimerRef.current) clearTimeout(fitTimerRef.current);
+  }, []);
+
+  const [layoutEpoch, setLayoutEpoch] = useState(0);
+
+  // Fit using estimated node sizes and real canvas dimensions instead of a fixed maxZoom/padding
+  const fitCanvas = useCallback((duration = 0) => {
+    if (!flowReady) return false;
+    const sourceNodes = latestNodesRef.current;
+    if (!sourceNodes || sourceNodes.length === 0) return false;
+
+    const mode = viewModeRef.current;
+    const maxZoom = mode === 'focused' ? 0.98 : (mode === 'expanded' ? 0.96 : 1.08);
+    const viewport = calculateInitialViewport(sourceNodes, canvasSizeRef.current, {
+      minZoom: 0.08,
+      maxZoom,
+    });
+    if (!viewport.fitted) return false;
+
+    setViewport({ x: viewport.x, y: viewport.y, zoom: viewport.zoom }, { duration });
+    hasInitialFitRef.current = true;
+    return true;
+  }, [flowReady, setViewport]);
+
+  const scheduleFit = useCallback((duration, delay = 90) => {
+    if (fitTimerRef.current) {
+      clearTimeout(fitTimerRef.current);
+      fitTimerRef.current = null;
+    }
+    fitTimerRef.current = setTimeout(() => {
+      fitTimerRef.current = null;
+      if (isDraggingRef.current) {
+        pendingFitRef.current = duration;
+        return;
+      }
+      fitCanvas(duration);
+    }, delay);
+  }, [fitCanvas]);
+
+  const hasNodes = calculatedNodes.length > 0;
+
+  // Re-fit on first data arrival, expand/focus/filter switches, re-layout and canvas resize
+  useEffect(() => {
+    if (!flowReady || !hasNodes) return undefined;
+    if (canvasSize.width < 80 || canvasSize.height < 80) return undefined;
+
+    const firstFit = !hasInitialFitRef.current;
+    scheduleFit(firstFit ? 0 : 280, firstFit ? 60 : 90);
+
+    return () => {
+      if (fitTimerRef.current) {
+        clearTimeout(fitTimerRef.current);
+        fitTimerRef.current = null;
+      }
+    };
+  }, [flowReady, hasNodes, viewMode, focusedAgentId, filterMode, layoutEpoch, canvasSize.width, canvasSize.height, scheduleFit]);
+
+  const fitViewOptions = useMemo(() => ({
+    padding: 40,
+    minZoom: 0.08,
+    maxZoom: viewMode === 'focused' ? 0.98 : (viewMode === 'expanded' ? 0.96 : 1.08),
+  }), [viewMode]);
+
+  // Avoid jumping while a node is being dragged; defer any pending fit until drag ends
+  const handleNodeDragStart = useCallback(() => {
+    isDraggingRef.current = true;
+  }, []);
+
+  const handleNodeDragStop = useCallback((event, node) => {
+    isDraggingRef.current = false;
+    manualPosRef.current[node.id] = node.position;
+    if (pendingFitRef.current !== null) {
+      const duration = pendingFitRef.current;
+      pendingFitRef.current = null;
+      scheduleFit(duration, 60);
+    }
+  }, [scheduleFit]);
 
   // Handle node click
   const handleNodeClick = useCallback((event, node) => {
@@ -120,7 +228,7 @@ function CollabFlowInner({
       const agentId = node.data?.agent?.id;
       if (!agentId) return;
 
-      if (focusedAgentId === String(agentId)) {
+      if (focusedAgent && String(focusedAgent.id) === String(agentId)) {
         // Toggle back to overview
         setFocusedAgentId('');
         manualPosRef.current = {};
@@ -136,7 +244,7 @@ function CollabFlowInner({
       setSelectedInspectorItem({ type: 'conflict', data: node.data?.conflict });
       setActiveDrawer('inspector');
     }
-  }, [focusedAgentId]);
+  }, [focusedAgent]);
 
   // Handle pane click
   const handlePaneClick = useCallback(() => {
@@ -155,10 +263,38 @@ function CollabFlowInner({
     setLayoutEpoch(v => v + 1);
   }, [calculatedNodes, setNodes]);
 
+  const isExpandedOverview = isExpandedAll && !focusedAgent;
+
+  const handleFilterChange = useCallback((nextMode) => {
+    manualPosRef.current = {};
+    setFilterMode(nextMode);
+  }, []);
+
+  const handleExpandAllToggle = useCallback(() => {
+    manualPosRef.current = {};
+    if (isExpandedOverview) {
+      setIsExpandedAll(false);
+      return;
+    }
+    setFocusedAgentId('');
+    setIsExpandedAll(true);
+  }, [isExpandedOverview]);
+
   // Top status stats
   const runningCount = mainAgents.filter(a => normalizeMainState(a).tone === 'running').length;
   const waitCount = mainAgents.filter(a => normalizeMainState(a).tone === 'user').length;
   const failedCount = mainAgents.filter(a => normalizeMainState(a).tone === 'failed').length;
+
+  const totalSubtaskCount = useMemo(() => mainAgents.reduce((total, agent) => {
+    const tasks = Array.isArray(agent?.context_packet?.tasks)
+      ? agent.context_packet.tasks
+      : (Array.isArray(agent?.tasks) ? agent.tasks : []);
+    return total + tasks.length;
+  }, 0), [mainAgents]);
+
+  const expandToggleTitle = isExpandedOverview
+    ? '收起全部子 Agent，恢复总览'
+    : `展开全部主 Agent 的子 Agent${totalSubtaskCount > 0 ? `（共 ${totalSubtaskCount} 个）` : ''}`;
 
   // Timeline events collection
   const timelineEvents = useMemo(() => {
@@ -188,7 +324,7 @@ function CollabFlowInner({
   }, [mainAgents]);
 
   return (
-    <div className="cf-root">
+    <div className="cf-root" ref={rootRef}>
       <div className="cf-canvas-container">
         {mainAgents.length === 0 && !loading ? (
           <div className="cf-empty-center-card" style={{
@@ -220,12 +356,13 @@ function CollabFlowInner({
           onNodesChange={onNodesChange}
           onEdgesChange={onEdgesStateChange}
           onNodeClick={handleNodeClick}
+          onNodeDragStart={handleNodeDragStart}
           onNodeDragStop={handleNodeDragStop}
           onPaneClick={handlePaneClick}
+          onInit={() => setFlowReady(true)}
           nodeTypes={nodeTypes}
-          fitView
-          fitViewOptions={{ padding: 0.28, maxZoom: 0.74, minZoom: 0.2 }}
-          minZoom={0.18}
+          fitViewOptions={fitViewOptions}
+          minZoom={0.08}
           maxZoom={1.6}
           panOnDrag
           zoomOnScroll
@@ -238,88 +375,105 @@ function CollabFlowInner({
         </ReactFlow>
       </div>
 
-      {/* Top-Left Glass Pill */}
-      <div className="cf-glass-pill cf-top-left">
-        {focusedAgent ? (
-          <>
-            <button 
-              className="cf-btn primary"
-              onClick={() => { setFocusedAgentId(''); manualPosRef.current = {}; }}
-            >
-              ← 返回全部主 Agent
-            </button>
-            <span className="cf-focused-title" title={focusedAgent.requirement_title || focusedAgent.title}>
-              {focusedAgent.requirement_title || focusedAgent.title || `主 Agent #${focusedAgent.id}`}
-            </span>
-            <button 
-              className="cf-btn"
-              onClick={() => onOpenMainAgent && onOpenMainAgent(focusedAgent.id, focusedAgent.status !== 'needs_selection')}
-            >
-              进入对话
-            </button>
-          </>
-        ) : (
-          <>
-            <span className="cf-summary-text">
-              主 Agent {mainAgents.length} · 运行中 {runningCount} · 待办 {waitCount} · 失败 {failedCount}
-            </span>
-            <div style={{ display: 'flex', gap: '4px' }}>
+      <div className="cf-top-bar">
+        {/* Top-Left Glass Pill */}
+        <div className="cf-glass-pill cf-top-left">
+          {focusedAgent ? (
+            <>
               <button 
-                className={`cf-btn ${filterMode === 'all' ? 'active' : ''}`}
-                onClick={() => setFilterMode('all')}
+                className="cf-btn primary"
+                onClick={() => { setFocusedAgentId(''); manualPosRef.current = {}; }}
               >
-                全部
+                ← 返回全部主 Agent
+              </button>
+              <span className="cf-focused-title" title={focusedAgent.requirement_title || focusedAgent.title}>
+                {focusedAgent.requirement_title || focusedAgent.title || `主 Agent #${focusedAgent.id}`}
+              </span>
+              <button
+                className="cf-btn cf-expand-toggle"
+                onClick={handleExpandAllToggle}
+                title={expandToggleTitle}
+              >
+                展开全部子 Agent
               </button>
               <button 
-                className={`cf-btn ${filterMode === 'active' ? 'active' : ''}`}
-                onClick={() => setFilterMode('active')}
+                className="cf-btn"
+                onClick={() => onOpenMainAgent && onOpenMainAgent(focusedAgent.id, focusedAgent.status !== 'needs_selection')}
               >
-                仅活跃
+                进入对话
               </button>
-            </div>
-          </>
-        )}
-      </div>
+            </>
+          ) : (
+            <>
+              <span className="cf-summary-text">
+                主 Agent {mainAgents.length} · 运行中 {runningCount} · 待办 {waitCount} · 失败 {failedCount}
+              </span>
+              <div className="cf-filter-group">
+                <button
+                  className={`cf-btn ${filterMode === 'all' ? 'active' : ''}`}
+                  onClick={() => handleFilterChange('all')}
+                >
+                  全部
+                </button>
+                <button
+                  className={`cf-btn ${filterMode === 'active' ? 'active' : ''}`}
+                  onClick={() => handleFilterChange('active')}
+                >
+                  仅活跃
+                </button>
+              </div>
+              <button
+                className={`cf-btn cf-expand-toggle ${isExpandedOverview ? 'is-expanded' : ''}`}
+                onClick={handleExpandAllToggle}
+                title={expandToggleTitle}
+                aria-pressed={isExpandedOverview}
+              >
+                {isExpandedOverview ? '收起子 Agent' : '展开全部子 Agent'}
+              </button>
+            </>
+          )}
+        </div>
 
-      {/* Top-Right Glass Pill */}
-      <div className="cf-glass-pill cf-top-right">
-        <button className="cf-btn" onClick={handleReLayout} title="重新排版">
-          重新排版
-        </button>
-        <button className="cf-btn" onClick={onRefresh} title="刷新">
-          刷新
-        </button>
-        <button 
-          className={`cf-btn ${showMiniMap ? 'active' : ''}`}
-          onClick={() => setShowMiniMap(!showMiniMap)}
-          title="切换小地图"
-        >
-          小地图
-        </button>
-        <button 
-          className={`cf-btn ${activeDrawer === 'timeline' ? 'active' : ''}`}
-          onClick={() => setActiveDrawer(activeDrawer === 'timeline' ? null : 'timeline')}
-          title="时间线与日志"
-        >
-          时间线
-        </button>
-        <button 
-          className={`cf-btn ${activeDrawer === 'code' ? 'active' : ''}`}
-          onClick={() => setActiveDrawer(activeDrawer === 'code' ? null : 'code')}
-          title="代码任务"
-        >
-          代码任务
-        </button>
-        {onOpenKanban && (
-          <button className="cf-btn" onClick={onOpenKanban} title="Kanban 看板">
-            看板
+        {/* Top-Right Glass Pill */}
+        <div className="cf-glass-pill cf-top-right">
+          <button className="cf-btn" onClick={handleReLayout} title="重新排版">
+            重新排版
           </button>
-        )}
-        {onOpenGit && (
-          <button className="cf-btn" onClick={onOpenGit} title="Git 冲突">
-            Git
+          <button className="cf-btn" onClick={onRefresh} title="刷新">
+            刷新
           </button>
-        )}
+          <button
+            className={`cf-btn ${showMiniMap ? 'active' : ''}`}
+            onClick={() => setShowMiniMap(!showMiniMap)}
+            title="切换小地图"
+          >
+            小地图
+          </button>
+          <button
+            className={`cf-btn ${activeDrawer === 'timeline' ? 'active' : ''}`}
+            onClick={() => setActiveDrawer(activeDrawer === 'timeline' ? null : 'timeline')}
+            title="时间线与日志"
+          >
+            时间线
+          </button>
+          <button
+            className={`cf-btn ${activeDrawer === 'code' ? 'active' : ''}`}
+            onClick={() => setActiveDrawer(activeDrawer === 'code' ? null : 'code')}
+            title="代码任务"
+          >
+            代码任务
+          </button>
+          {onOpenKanban && (
+            <button className="cf-btn" onClick={onOpenKanban} title="Kanban 看板">
+              看板
+            </button>
+          )}
+          {onOpenGit && (
+            <button className="cf-btn" onClick={onOpenGit} title="Git 冲突">
+              Git
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Bottom-Left Legend */}

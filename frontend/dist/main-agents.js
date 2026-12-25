@@ -31,6 +31,34 @@ const CONCURRENCY_OPTIONS = Array.from({length: 15}, (_, index) => {
   return {value, label: '并发 ' + value}
 })
 
+export const DEFAULT_MAIN_AGENT_PROMPT = '实现需求，可以积极派发子agent'
+
+export function composerSendMode(event) {
+  if (!event || event.key !== 'Enter' || event.repeat) return ''
+  if (event.shiftKey || event.altKey) return ''
+  if (event.nativeEvent?.isComposing || event.keyCode === 229) return ''
+  return event.ctrlKey || event.metaKey ? 'queue' : 'steer'
+}
+
+export function shouldFillSuggestedPrompt(event, draft = '', busy = false) {
+  if (!event || event.key !== 'Tab' || event.repeat) return false
+  if (event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return false
+  if (event.nativeEvent?.isComposing || busy) return false
+  return !String(draft || '').trim()
+}
+
+export function pendingSummaryLabel(pendingMessages = [], busy = false, liveSteer = false) {
+  const list = Array.isArray(pendingMessages) ? pendingMessages : []
+  if (!list.length) return ''
+  if (!busy) return `待执行消息（${list.length}），发送后继续`
+  if (!liveSteer) return `待执行消息（${list.length}）`
+  const queued = list.filter(item => item?.delivery === 'queue').length
+  const steer = list.length - queued
+  if (queued && !steer) return `排队消息（${list.length}），本轮结束后发送`
+  if (queued && steer) return `待发送消息（${list.length}）· 排队 ${queued}`
+  return `待接入消息（${list.length}）`
+}
+
 async function ensureToken(force = false) {
   if (sessionToken && !force) return sessionToken
   const response = await fetch('/api/workbench/session', {credentials: 'same-origin'})
@@ -1691,7 +1719,6 @@ export function createMainAgents(React, glass, Choice) {
     const [quickReplyBusy, setQuickReplyBusy] = useState('')
     const [selectionBusy, setSelectionBusy] = useState('')
     const [permissionBusy, setPermissionBusy] = useState(false)
-    const [syncing, setSyncing] = useState(false)
     const conversation = useRef(null)
     const refreshing = useRef(new Set())
     const [paging, setPaging] = useState(false)
@@ -2151,23 +2178,6 @@ export function createMainAgents(React, glass, Choice) {
       return () => clearInterval(timer)
     }, [activeAgents, loadAgents])
 
-    async function syncRequirements() {
-      setSyncing(true)
-      setError('')
-      try {
-        const data = await request('/main-agents/sync', {method: 'POST'})
-        const items = Array.isArray(data?.items) ? data.items : []
-        const errors = Array.isArray(data?.errors) ? data.errors : []
-        setNotice(`已同步 ${items.length} 条已领取需求${errors.length ? `，${errors.length} 条需要处理` : ''}`)
-        await loadAgents(items[0]?.id || '')
-        if (errors.length) setError(errors.map(item => item.error).join('；'))
-      } catch (problem) {
-        setError(problem.message || String(problem))
-      } finally {
-        setSyncing(false)
-      }
-    }
-
     async function toggleRebind(open) {
       const nextOpen = open !== undefined ? open : !rebindOpen
       setRebindOpen(nextOpen)
@@ -2392,8 +2402,7 @@ export function createMainAgents(React, glass, Choice) {
       }
     }
 
-    async function sendMessage(event) {
-      event.preventDefault()
+    async function sendMessage(delivery = 'steer') {
       if (needsExecutor) return
       const content = draft.trim()
       const currentAtts = draftAttachmentsMap[selectedId] || []
@@ -2413,7 +2422,9 @@ export function createMainAgents(React, glass, Choice) {
           method: 'POST',
           body: JSON.stringify({
             content,
-            attachment_ids: readyIds, reasoning_effort: turnEffort || undefined,
+            attachment_ids: readyIds,
+            reasoning_effort: turnEffort || undefined,
+            delivery: delivery === 'queue' ? 'queue' : 'steer',
           }),
         })
         accepted = true
@@ -2422,7 +2433,11 @@ export function createMainAgents(React, glass, Choice) {
         if (selectedRef.current === selectedId) {
           setNotice(result.delivery === 'steer'
             ? '补充消息已提交，将直接接入当前对话。'
-            : result.followup ? '补充消息已排队，将按顺序接续。' : '消息已进入执行队列。')
+            : result.delivery === 'queue' && busy
+              ? delivery === 'queue'
+                ? '补充消息已加入排队队列，将在本轮执行结束后发送。'
+                : '补充消息已排队，将按顺序接续。'
+              : '消息已进入执行队列。')
         }
       } catch (problem) {
         if (selectedRef.current === selectedId) setError(problem.message || String(problem))
@@ -2759,7 +2774,7 @@ export function createMainAgents(React, glass, Choice) {
       const confirmed = window.confirm(
         `永久删除“${agent.requirement_title}”的主 Agent 会话？\n\n`
         + '会删除全部消息、子任务记录和会话配置，无法恢复。'
-        + '不会删除需求、分支、Worktree 或其中的文件，之后“同步需求”也不会自动恢复这条会话。'
+        + '不会删除需求、分支、Worktree 或其中的文件，之后也不会自动恢复这条会话。'
       )
       if (!confirmed) return
       await removeAgentRecord(
@@ -2993,20 +3008,7 @@ export function createMainAgents(React, glass, Choice) {
             h('h1', null, '主 Agent'),
             h('p', null, `${showArchived ? archivedCount : activeCount} 个${showArchived ? '已归档会话' : '会话'}${activeAgents ? ` · ${activeAgents} 个执行中` : ''}`)),
           h('button',{className:'ma-show-roster',type:'button','aria-expanded':rosterOpen,
-            onClick:()=>setRosterOpen(open=>!open)},rosterOpen ? '收起列表' : '切换会话'),
-          h('div', {className: 'ma-roster-head-actions'},
-            h(Button, {
-              type: 'button',
-              size: 'sm',
-              variant: 'outline',
-              onClick: () => changeView('collab'),
-            }, '协作工作台'),
-            h(Button, {
-              type: 'button',
-              size: 'sm',
-              onClick: syncRequirements,
-              disabled: syncing,
-            }, syncing ? '同步中…' : '同步需求'))),
+            onClick:()=>setRosterOpen(open=>!open)},rosterOpen ? '收起列表' : '切换会话')),
         h('section', {className: 'ma-concurrency-control', 'aria-label': '调度器并发上限'},
           h('div', {className: 'ma-concurrency-head'},
             h('div', {className: 'ma-concurrency-copy'},
@@ -3094,8 +3096,8 @@ export function createMainAgents(React, glass, Choice) {
                   h('strong', null, showArchived ? '还没有已归档会话' : '还没有主 Agent'),
                   h('p', null, showArchived
                     ? '归档后的会话会显示在这里，可恢复或永久删除。'
-                    : '在需求看板领取需求后，会话将显示在这里。'),
-                  !showArchived && h(Button, {type: 'button', size: 'sm', onClick: syncRequirements}, '同步已领取需求')))),
+                    : '在需求看板领取需求后，会话将显示在这里。'
+                )))),
 
       trace && h(TaskTrace, {key: trace.id, task: trace, messages, agentId: selected.id, close: () => setTraceId('')}),
       h('main', {className: 'ma-workspace', hidden: Boolean(trace)},
@@ -3451,7 +3453,10 @@ export function createMainAgents(React, glass, Choice) {
                 ),
                 h('form', {
                   className: `ma-composer${dragActive ? ' ma-composer-drag' : ''}`,
-                  onSubmit: sendMessage,
+                  onSubmit: event => {
+                    event.preventDefault()
+                    sendMessage('steer')
+                  },
                   onDragEnter: event => {
                     if (cancellingNow || archived || selected.workspace_released || !selected.executor_kind) return
                     event.preventDefault()
@@ -3477,10 +3482,9 @@ export function createMainAgents(React, glass, Choice) {
                 },
                   dragActive && h('div', {className: 'ma-drop-hint'}, '松开以上传附件（支持图片、PDF、DOCX、PPTX、XLSX、TXT 等）'),
                   pendingMessages.length > 0 && h('details', null,
-                    h('summary', null, busy
-                      ? `${liveSteer ? '待接入消息' : '待执行消息'}（${pendingMessages.length}）`
-                      : `待执行消息（${pendingMessages.length}），发送后继续`),
-                    h('ol', null, pendingMessages.map(message => h('li', {key: message.id}, message.content)))),
+                    h('summary', null, pendingSummaryLabel(pendingMessages, busy, liveSteer)),
+                    h('ol', null, pendingMessages.map(message => h('li', {key: message.id},
+                      message.delivery === 'queue' ? '排队 · ' : '', message.content)))),
                   busy && h('div', {className: 'ma-thinking ma-live', role: 'status'},
                     h('i', null), h('i', null), h('i', null),
                     h('span', null, selectedActivity.cancelling ? '正在取消执行'
@@ -3546,9 +3550,15 @@ export function createMainAgents(React, glass, Choice) {
                       }
                     },
                     onKeyDown: event => {
-                      if (!event.nativeEvent.isComposing && (event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+                      const sendMode = composerSendMode(event)
+                      if (sendMode) {
                         event.preventDefault()
-                        event.currentTarget.form?.requestSubmit()
+                        sendMessage(sendMode)
+                        return
+                      }
+                      if (shouldFillSuggestedPrompt(event, draft, busy)) {
+                        event.preventDefault()
+                        setDraftText(selectedId, DEFAULT_MAIN_AGENT_PROMPT)
                       }
                     },
                     placeholder: archived
@@ -3559,7 +3569,7 @@ export function createMainAgents(React, glass, Choice) {
                           ? liveSteer
                             ? '输入补充消息，将直接接入当前主对话…'
                             : '输入补充消息，当前执行结束后按顺序处理…'
-                          : '输入任务、问题或验收要求，支持拖拽或粘贴附件…',
+                          : DEFAULT_MAIN_AGENT_PROMPT,
                     'aria-label': '给主 Agent 发送消息',
                   }),
                   selected.executor_kind && h('div', {className: 'ma-composer-settings'},
@@ -3609,7 +3619,11 @@ export function createMainAgents(React, glass, Choice) {
                       },
                         h('span', {className: 'ma-attach-icon', 'aria-hidden': 'true'}, '📎'),
                         h('span', null, draftAttachments.length ? `附件 ${draftAttachments.length}/${MAX_ATTACHMENTS_PER_MESSAGE}` : '上传附件')),
-                      h('span', {className: 'ma-composer-tip'}, draft.length ? draft.length + ' / 12000 · Ctrl + Enter 发送' : 'Enter 换行 · Ctrl / ⌘ + Enter 发送')),
+                      h('span', {className: 'ma-composer-tip'}, draft.length
+                        ? draft.length + ' / 12000 · Enter 发送 · Ctrl + Enter 排队'
+                        : busy
+                          ? liveSteer ? 'Enter 直接接续 · Ctrl + Enter 本轮结束后发送' : 'Enter 发送 · Ctrl + Enter 本轮结束后发送'
+                          : 'Tab 填入建议 · Enter 发送 · Ctrl + Enter 排队')),
                     h('div', {className: 'ma-composer-actions'},
                       !busy && !archived && selected && messages.some(m => m.role === 'assistant')
                         && selected.requirement_status !== 'done' && h(React.Fragment, null,
@@ -3635,7 +3649,8 @@ export function createMainAgents(React, glass, Choice) {
                         variant: 'filled',
                         className: 'ma-send-cobalt',
                         disabled: needsExecutor || permissionBusy || Boolean(selectionBusy) || cancellingNow || archived || selected.workspace_released || !selected.executor_kind || (!draft.trim() && !draftAttachments.some(a => !a._uploading)) || draftAttachments.some(a => a._uploading) || sending,
-                        }, sending ? '发送中…' : draftAttachments.some(a => a._uploading) ? '附件上传中…' : busy ? '发送补充消息' : '发送给主 Agent')))))))),
+                        }, sending ? '发送中…' : draftAttachments.some(a => a._uploading) ? '附件上传中…' : busy ? (liveSteer ? '直接接续发送' : '发送补充消息') : '发送给主 Agent'
+                )))))))),
       previewImage && h(Modal, {
         open: true,
         title: previewImage.filename || '图片预览',
