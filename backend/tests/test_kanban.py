@@ -502,6 +502,51 @@ def _claim_repository(tmp_path):
     return repo, remote
 
 
+def _fork_claim_repository(tmp_path):
+    upstream = tmp_path / "fork-upstream.git"
+    created = subprocess.run(
+        ["git", "init", "--bare", "-b", "main", str(upstream)],
+        capture_output=True, text=True, encoding="utf-8",
+    )
+    assert created.returncode == 0, created.stderr
+    seed = tmp_path / "fork-seed"
+    seeded = subprocess.run(
+        ["git", "clone", str(upstream), str(seed)],
+        capture_output=True, text=True, encoding="utf-8",
+    )
+    assert seeded.returncode == 0, seeded.stderr
+    _git(seed, "config", "user.name", "FlowPilot Test")
+    _git(seed, "config", "user.email", "test@example.com")
+    (seed / "README.md").write_text("initial\n", encoding="utf-8")
+    _git(seed, "add", "README.md")
+    _git(seed, "commit", "-m", "initial")
+    _git(seed, "push", "-u", "origin", "main")
+    fork = tmp_path / "fork.git"
+    forked = subprocess.run(
+        ["git", "clone", "--bare", str(upstream), str(fork)],
+        capture_output=True, text=True, encoding="utf-8",
+    )
+    assert forked.returncode == 0, forked.stderr
+    repo = tmp_path / "fork-demo"
+    cloned = subprocess.run(
+        ["git", "clone", str(fork), str(repo)],
+        capture_output=True, text=True, encoding="utf-8",
+    )
+    assert cloned.returncode == 0, cloned.stderr
+    _git(repo, "config", "user.name", "FlowPilot Test")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "remote", "add", "upstream", str(upstream))
+    writer = tmp_path / "fork-upstream-writer"
+    writable = subprocess.run(
+        ["git", "clone", str(upstream), str(writer)],
+        capture_output=True, text=True, encoding="utf-8",
+    )
+    assert writable.returncode == 0, writable.stderr
+    _git(writer, "config", "user.name", "FlowPilot Test")
+    _git(writer, "config", "user.email", "test@example.com")
+    return repo, fork, writer
+
+
 def test_claim_requires_matching_main_then_creates_branch_and_worktree(api_service, tmp_path):
     client, _ = api_service
     repo, remote = _claim_repository(tmp_path)
@@ -631,6 +676,38 @@ def test_claim_resumes_existing_branch_and_worktree_without_session(api_service,
             (card["id"],),
         ).fetchone()[0]
     assert count == 1
+
+
+def test_claim_syncs_fork_origin_and_local_main_from_upstream(api_service, tmp_path):
+    client, _ = api_service
+    repo, fork, writer = _fork_claim_repository(tmp_path)
+    assert client.put("/api/kanban/settings", json={"repo": str(repo)}).status_code == 200
+    card = client.post("/api/kanban", json={
+        "title": "Fork 领取同步 main", "project_repo": str(repo),
+    }).json()
+    (writer / "upstream.txt").write_text("from upstream\n", encoding="utf-8")
+    _git(writer, "add", "upstream.txt")
+    _git(writer, "commit", "-m", "upstream change")
+    _git(writer, "push", "origin", "main")
+    upstream_sha = _git(writer, "rev-parse", "HEAD")
+    assert _git(fork, "rev-parse", "main") != upstream_sha
+    assert _git(repo, "rev-parse", "main") != upstream_sha
+    target = tmp_path / "fork-claim-worktree"
+
+    claimed = client.post(f"/api/kanban/{card['id']}/claim", json={
+        "path": str(target), "branch": "feat/fork-sync-claim", "sync_main": True,
+    })
+
+    assert claimed.status_code == 200, claimed.text
+    saved = claimed.json()
+    assert saved["status"] == "doing"
+    assert _git(fork, "rev-parse", "main") == upstream_sha
+    assert _git(repo, "rev-parse", "main") == upstream_sha
+    assert _git(repo, "rev-parse", "origin/main") == upstream_sha
+    assert _git(saved["worktree"], "rev-parse", "HEAD") == upstream_sha
+    assert (Path(saved["worktree"]) / "upstream.txt").read_text(
+        encoding="utf-8",
+    ) == "from upstream\n"
 
 
 def test_boards_switch_by_project_and_keep_empty_projects(api_service, tmp_path):

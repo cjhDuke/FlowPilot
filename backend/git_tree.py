@@ -2500,24 +2500,35 @@ def claim_worktree(repo=None, branch="", path="", *, sync_main=False):
         main_sha = _local_branch_tip(base, "main")
         if not main_sha:
             raise GitError("本地没有 main 分支，无法领取需求。")
-        upstream = _text(_run(
-            base, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "main@{upstream}"],
-            check=False,
-        )).strip()
-        if not upstream:
-            raise GitError("本地 main 没有设置上游分支，无法确认是否一致。")
-        remote_name, separator, remote_branch = upstream.partition("/")
-        if not separator or remote_branch != "main":
-            raise GitError(f"本地 main 的上游是 {upstream}，不是 main 分支。")
-        remote_name = _remote_name(base, remote_name)
-        if sync_main:
+        remotes = set(_remote_names(base))
+        is_fork = {"origin", "upstream"} <= remotes
+        if is_fork and sync_main:
             try:
-                _sync_branch_locked(base, "main", remote_name, direction="remote-to-local")
+                _sync_fork_main_locked(base)
             except GitError as exc:
-                raise GitError(f"本地 main 与 {upstream} 同步失败：{exc}") from exc
+                raise GitError(f"本地 main 与 upstream/main 同步失败：{exc}") from exc
             main_sha = _local_branch_tip(base, "main")
+            remote_name = "upstream"
+            upstream = "upstream/main"
         else:
-            fetch_remote(repo=str(base), remote=remote_name, prune=True)
+            upstream = _text(_run(
+                base, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "main@{upstream}"],
+                check=False,
+            )).strip()
+            if not upstream:
+                raise GitError("本地 main 没有设置上游分支，无法确认是否一致。")
+            remote_name, separator, remote_branch = upstream.partition("/")
+            if not separator or remote_branch != "main":
+                raise GitError(f"本地 main 的上游是 {upstream}，不是 main 分支。")
+            remote_name = _remote_name(base, remote_name)
+            if sync_main:
+                try:
+                    _sync_branch_locked(base, "main", remote_name, direction="remote-to-local")
+                except GitError as exc:
+                    raise GitError(f"本地 main 与 {upstream} 同步失败：{exc}") from exc
+                main_sha = _local_branch_tip(base, "main")
+            else:
+                fetch_remote(repo=str(base), remote=remote_name, prune=True)
         upstream_ref = f"refs/remotes/{remote_name}/main"
         upstream_sha = _text(_run(
             base, ["rev-parse", "--verify", f"{upstream_ref}^{{commit}}"], check=False,
