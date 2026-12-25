@@ -5,11 +5,13 @@ export function truncateBrief(text, maxLen = 15) {
   return cleaned.length <= maxLen ? cleaned : `${cleaned.slice(0, Math.max(0, maxLen - 1))}…`;
 }
 
-export function computeTopologyLayout(plan) {
+export function computeTopologyLayout(plan, options = {}) {
   const positions = {}, layers = {};
   if (!plan) return { positions, layers };
   const workstreams = Array.isArray(plan.workstreams) ? plan.workstreams : [];
+  const compact = Boolean(options && options.compact);
   const COL_GAP = 370, ROW_GAP = 250, START_X = 60, CENTER_Y = 300;
+  const COMPACT_X = 20, COMPACT_START_Y = 20, COMPACT_ROW_GAP = 320;
   const keys = workstreams.map((ws, i) => ws.ws_key || ws.id || `idx_${i}`);
   const known = new Set(keys), adjacency = new Map(keys.map(k => [k, []]));
   const indegree = new Map(keys.map(k => [k, 0]));
@@ -47,5 +49,19 @@ export function computeTopologyLayout(plan) {
   const verifyLayer = maxExecuteLayer + 1;
   layers['node-verify'] = verifyLayer;
   positions['node-verify'] = { x: START_X + verifyLayer * COL_GAP, y: CENTER_Y };
+
+  if (compact) {
+    // Narrow viewports: one readable vertical column (assign -> execute layers -> verify)
+    // laid out in flow coordinates for zoom = 1.0, so cards stay full-width and titles legible.
+    const sortedLayers = [...groups.keys()].sort((a, b) => a - b);
+    const ordered = ['node-assign'];
+    sortedLayers.forEach(layer => {
+      groups.get(layer).forEach(key => ordered.push(`node-ws-${key}`));
+    });
+    ordered.push('node-verify');
+    ordered.forEach((id, index) => {
+      positions[id] = { x: COMPACT_X, y: COMPACT_START_Y + index * COMPACT_ROW_GAP };
+    });
+  }
   return { positions, layers };
 }

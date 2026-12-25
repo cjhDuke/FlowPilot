@@ -1,7 +1,7 @@
 // frontend/collab-flow/index.jsx
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { createRoot } from 'react-dom/client';
-import { ReactFlow, ReactFlowProvider, Background, Controls, MiniMap, useNodesState, useEdgesState, useReactFlow } from '@xyflow/react';
+import { ReactFlow, ReactFlowProvider, Controls, MiniMap, useNodesState, useEdgesState, useReactFlow } from '@xyflow/react';
 
 import { normalizeMainState, normalizeSubTaskState, normalizeConflictState, matchRelatedConflicts, buildOverviewGraph, buildFocusedFlowGraph, buildExpandedGraph, calculateInitialViewport } from './layout.js';
 import { MainAgentNode, SubAgentNode, ConflictAgentNode, EmptyFlowNode } from './nodes.jsx';
@@ -12,6 +12,32 @@ const nodeTypes = {
   conflictAgentNode: ConflictAgentNode,
   emptyFlowNode: EmptyFlowNode
 };
+
+const typeLabels = { main: '主 Agent', sub: '子 Agent', conflict: '冲突会话' };
+
+const COMPACT_QUERY = '(max-width: 740px)';
+
+function nodeCardWidth(node) {
+  if (node?.type === 'mainAgentNode') return 304;
+  if (node?.type === 'conflictAgentNode') return 300;
+  return 288;
+}
+
+function inspectorMeta(item, type) {
+  if (!item) return [];
+  const state = type === 'main' ? normalizeMainState(item)
+    : type === 'sub' ? normalizeSubTaskState(item)
+      : normalizeConflictState(item);
+  const rows = [['状态', state.label]];
+  const executor = item.executor_name || item.executor_id || item.executor || item.cli_id;
+  if (executor) rows.push(['执行器', executor]);
+  const model = item.model || item.effective_model;
+  if (model) rows.push(['模型', model]);
+  const branch = item.branch || item.branch_name || item.pr_head_ref;
+  if (branch) rows.push(['分支', [branch, item.base_branch].filter(Boolean).join(' → ')]);
+  if (type === 'conflict' && (item.pr_number || item.pr)) rows.push(['PR', `#${item.pr_number || item.pr}`]);
+  return rows;
+}
 
 function CollabFlowInner({
   mainAgents = [],
@@ -27,14 +53,21 @@ function CollabFlowInner({
   onRefresh,
   onBackToConversation
 }) {
-  const { setViewport } = useReactFlow();
+  const { fitView, setViewport } = useReactFlow();
   const rootRef = useRef(null);
+  const [compactViewport, setCompactViewport] = useState(() => (
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia(COMPACT_QUERY).matches
+      : false
+  ));
   const [focusedAgentId, setFocusedAgentId] = useState('');
   const [isExpandedAll, setIsExpandedAll] = useState(false);
-  const [filterMode, setFilterMode] = useState('all'); // 'all' | 'active'
+  const [filterMode, setFilterMode] = useState('all');
   const [showMiniMap, setShowMiniMap] = useState(false);
-  const [activeDrawer, setActiveDrawer] = useState(null); // 'inspector' | 'timeline' | 'code' | null
-  const [selectedInspectorItem, setSelectedInspectorItem] = useState(null); // { type, data }
+  const [activeDrawer, setActiveDrawer] = useState(null);
+  const [selectedInspectorItem, setSelectedInspectorItem] = useState(null);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const moreRef = useRef(null);
   const [canvasSize, setCanvasSize] = useState({ width: 0, height: 0 });
   const [flowReady, setFlowReady] = useState(false);
 
@@ -47,7 +80,19 @@ function CollabFlowInner({
   const viewModeRef = useRef('overview');
   const canvasSizeRef = useRef({ width: 0, height: 0 });
 
-  // Find currently focused agent
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return undefined;
+    const query = window.matchMedia(COMPACT_QUERY);
+    const handleChange = () => setCompactViewport(query.matches);
+    handleChange();
+    if (query.addEventListener) query.addEventListener('change', handleChange);
+    else if (query.addListener) query.addListener(handleChange);
+    return () => {
+      if (query.removeEventListener) query.removeEventListener('change', handleChange);
+      else if (query.removeListener) query.removeListener(handleChange);
+    };
+  }, []);
+
   const focusedAgent = useMemo(() => {
     if (!focusedAgentId) return null;
     return mainAgents.find(a => String(a.id) === String(focusedAgentId)) || null;
@@ -65,24 +110,40 @@ function CollabFlowInner({
   const { nodes: calculatedNodes, edges: calculatedEdges } = useMemo(() => {
     if (focusedAgent) {
       const related = matchRelatedConflicts(focusedAgent, conflicts);
+      if (compactViewport) {
+        return buildFocusedFlowGraph(focusedAgent, related, {
+          maxColsPerRow: 1,
+          conflictColumns: 1,
+          gapX: 64,
+          layerGapY: 224,
+        });
+      }
       return buildFocusedFlowGraph(focusedAgent, related);
     }
     if (isExpandedAll) {
-      return buildExpandedGraph(mainAgents, conflicts, { filterMode, currentAgentId });
+      return buildExpandedGraph(mainAgents, conflicts, {
+        filterMode,
+        currentAgentId,
+        ...(compactViewport ? { maxColsPerRow: 1, conflictColsPerRow: 1, layerGapY: 224, maxRowWidth: 1 } : {}),
+      });
     }
-    return buildOverviewGraph(mainAgents, conflicts, { filterMode, currentAgentId });
-  }, [focusedAgent, isExpandedAll, mainAgents, conflicts, filterMode, currentAgentId]);
+    return buildOverviewGraph(mainAgents, conflicts, {
+      filterMode,
+      currentAgentId,
+      ...(compactViewport ? { columns: 1, gapY: 56 } : {}),
+    });
+  }, [focusedAgent, isExpandedAll, mainAgents, conflicts, filterMode, currentAgentId, compactViewport]);
 
   const [nodes, setNodes, onNodesChange] = useNodesState([]);
   const [edges, setEdges, onEdgesStateChange] = useEdgesState([]);
+  const calculatedNodesRef = useRef(calculatedNodes);
+  calculatedNodesRef.current = calculatedNodes;
 
-  // Merge calculated positions with manual drag positions
   useEffect(() => {
     const updatedNodes = calculatedNodes.map(node => {
       const manual = manualPosRef.current[node.id];
       const pos = manual || node.position;
 
-      // Inject callbacks into data
       const extraData = {
         ...node.data,
         onOpenConversation: (agent) => {
@@ -106,6 +167,8 @@ function CollabFlowInner({
     setNodes(updatedNodes);
     setEdges(calculatedEdges);
   }, [calculatedNodes, calculatedEdges, setNodes, setEdges, onOpenMainAgent, onBackToConversation]);
+
+  const [layoutEpoch, setLayoutEpoch] = useState(0);
 
   // Keep manual drag positions available when the canvas is resized
   useEffect(() => {
@@ -147,14 +210,52 @@ function CollabFlowInner({
     if (fitTimerRef.current) clearTimeout(fitTimerRef.current);
   }, []);
 
-  const [layoutEpoch, setLayoutEpoch] = useState(0);
-
-  // Fit using estimated node sizes and real canvas dimensions instead of a fixed maxZoom/padding
+  // Fit the graph to the canvas. Narrow (compact) screens use a near 1:1 readable view
+  // positioned below the toolbar; wider screens derive zoom from node estimates and canvas size.
   const fitCanvas = useCallback((duration = 0) => {
     if (!flowReady) return false;
-    const sourceNodes = latestNodesRef.current;
-    if (!sourceNodes || sourceNodes.length === 0) return false;
+    const currentNodes = calculatedNodesRef.current || [];
+    if (!currentNodes.length && !(latestNodesRef.current || []).length) return false;
 
+    if (compactViewport && currentNodes.length > 0) {
+      const rootEl = rootRef.current;
+      const flowEl = rootEl?.querySelector('.react-flow');
+      const rect = flowEl?.getBoundingClientRect();
+      if (rootEl && rect && rect.width > 40 && rect.height > 40) {
+        let minX = Infinity;
+        let minY = Infinity;
+        let maxRight = -Infinity;
+        currentNodes.forEach(node => {
+          const w = nodeCardWidth(node);
+          const pos = manualPosRef.current?.[node.id] || node.position;
+          const x = Number(pos?.x) || 0;
+          const y = Number(pos?.y) || 0;
+          minX = Math.min(minX, x);
+          minY = Math.min(minY, y);
+          maxRight = Math.max(maxRight, x + w);
+        });
+        const graphWidth = Math.max(1, maxRight - minX);
+        const sideMargin = 10;
+        const fitZoom = (rect.width - sideMargin * 2) / graphWidth;
+        const zoom = Math.min(1, Math.max(0.72, fitZoom));
+        const toolbarEl = rootEl.querySelector('.cf-toolbar');
+        let topOffset = 76;
+        if (toolbarEl) {
+          const toolbarRect = toolbarEl.getBoundingClientRect();
+          topOffset = Math.round(toolbarRect.bottom - rect.top + 14);
+        }
+        topOffset = Math.max(24, Math.min(topOffset, Math.max(24, rect.height - 140)));
+        const x = Math.round((rect.width - graphWidth * zoom) / 2 - minX * zoom);
+        const y = Math.round(topOffset - minY * zoom);
+        setViewport({ x, y, zoom }, { duration });
+        hasInitialFitRef.current = true;
+        return true;
+      }
+    }
+
+    const sourceNodes = (latestNodesRef.current && latestNodesRef.current.length)
+      ? latestNodesRef.current
+      : currentNodes;
     const mode = viewModeRef.current;
     const maxZoom = mode === 'focused' ? 0.98 : (mode === 'expanded' ? 0.96 : 1.08);
     const viewport = calculateInitialViewport(sourceNodes, canvasSizeRef.current, {
@@ -166,7 +267,7 @@ function CollabFlowInner({
     setViewport({ x: viewport.x, y: viewport.y, zoom: viewport.zoom }, { duration });
     hasInitialFitRef.current = true;
     return true;
-  }, [flowReady, setViewport]);
+  }, [flowReady, compactViewport, setViewport]);
 
   const scheduleFit = useCallback((duration, delay = 90) => {
     if (fitTimerRef.current) {
@@ -184,11 +285,25 @@ function CollabFlowInner({
   }, [fitCanvas]);
 
   const hasNodes = calculatedNodes.length > 0;
+  const fitInputsRef = useRef('');
 
-  // Re-fit on first data arrival, expand/focus/filter switches, re-layout and canvas resize
+  // Re-fit on first data arrival, expand/focus/filter switches, re-layout and canvas resize.
+  // On narrow screens only width changes trigger a re-fit so mobile URL-bar height jitter does not jump the view.
   useEffect(() => {
     if (!flowReady || !hasNodes) return undefined;
     if (canvasSize.width < 80 || canvasSize.height < 80) return undefined;
+
+    const nextSignature = [
+      viewMode,
+      focusedAgentId,
+      filterMode,
+      layoutEpoch,
+      compactViewport ? 'compact' : 'wide',
+      Math.round(canvasSize.width),
+      compactViewport ? '' : Math.round(canvasSize.height),
+    ].join('|');
+    if (nextSignature === fitInputsRef.current) return undefined;
+    fitInputsRef.current = nextSignature;
 
     const firstFit = !hasInitialFitRef.current;
     scheduleFit(firstFit ? 0 : 280, firstFit ? 60 : 90);
@@ -199,13 +314,13 @@ function CollabFlowInner({
         fitTimerRef.current = null;
       }
     };
-  }, [flowReady, hasNodes, viewMode, focusedAgentId, filterMode, layoutEpoch, canvasSize.width, canvasSize.height, scheduleFit]);
+  }, [flowReady, hasNodes, viewMode, focusedAgentId, filterMode, layoutEpoch, canvasSize.width, canvasSize.height, compactViewport, scheduleFit]);
 
   const fitViewOptions = useMemo(() => ({
     padding: 40,
-    minZoom: 0.08,
+    minZoom: compactViewport ? 0.18 : 0.08,
     maxZoom: viewMode === 'focused' ? 0.98 : (viewMode === 'expanded' ? 0.96 : 1.08),
-  }), [viewMode]);
+  }), [compactViewport, viewMode]);
 
   // Avoid jumping while a node is being dragged; defer any pending fit until drag ends
   const handleNodeDragStart = useCallback(() => {
@@ -222,6 +337,15 @@ function CollabFlowInner({
     }
   }, [scheduleFit]);
 
+  useEffect(() => {
+    if (!moreOpen) return undefined;
+    const handleOutside = event => {
+      if (!moreRef.current?.contains(event.target)) setMoreOpen(false);
+    };
+    document.addEventListener('pointerdown', handleOutside);
+    return () => document.removeEventListener('pointerdown', handleOutside);
+  }, [moreOpen]);
+
   // Handle node click
   const handleNodeClick = useCallback((event, node) => {
     if (node.type === 'mainAgentNode') {
@@ -233,7 +357,6 @@ function CollabFlowInner({
         setFocusedAgentId('');
         manualPosRef.current = {};
       } else {
-        // Focus this agent
         setFocusedAgentId(String(agentId));
         manualPosRef.current = {};
       }
@@ -246,14 +369,13 @@ function CollabFlowInner({
     }
   }, [focusedAgent]);
 
-  // Handle pane click
   const handlePaneClick = useCallback(() => {
+    setMoreOpen(false);
     if (activeDrawer === 'inspector') {
       setActiveDrawer(null);
     }
   }, [activeDrawer]);
 
-  // Re-layout action: reset manual dragged positions and re-fit smoothly
   const handleReLayout = useCallback(() => {
     manualPosRef.current = {};
     setNodes(prev => prev.map(n => {
@@ -318,32 +440,38 @@ function CollabFlowInner({
         });
       }
     });
-    // Sort descending by timestamp/date if possible
     evs.sort((a, b) => new Date(b.timestamp || 0) - new Date(a.timestamp || 0));
     return evs.slice(0, 60);
   }, [mainAgents]);
 
+  const focusAll = () => {
+    setFocusedAgentId('');
+    manualPosRef.current = {};
+  };
+
+  const openFocusedConversation = () => {
+    if (focusedAgent && onOpenMainAgent) {
+      onOpenMainAgent(focusedAgent.id, focusedAgent.status !== 'needs_selection');
+    }
+  };
+
   return (
-    <div className="cf-root" ref={rootRef}>
+    <div className="cf-root collab-page" ref={rootRef}>
       <div className="cf-canvas-container">
         {mainAgents.length === 0 && !loading ? (
-          <div className="cf-empty-center-card" style={{
-            position: 'absolute', top: '50%', left: '50%', transform: 'translate(-50%, -50%)',
-            background: 'rgba(255, 255, 255, 0.9)', backdropFilter: 'blur(12px)',
-            padding: '32px', borderRadius: '16px', boxShadow: '0 10px 25px rgba(0,0,0,0.08)',
-            textAlign: 'center', zIndex: 10, border: '1px solid rgba(226, 232, 240, 0.8)'
-          }}>
-            <div style={{ fontSize: '36px', marginBottom: '12px' }}>✨</div>
-            <div style={{ fontSize: '18px', fontWeight: 700, color: '#0f172a', marginBottom: '8px' }}>暂无主 Agent 会话</div>
-            <div style={{ fontSize: '13px', color: '#64748b', marginBottom: '20px' }}>点击下方按钮打开需求看板开始创建与管理协作流</div>
+          <div className="cf-empty-card">
+            <div className="cf-empty-icon" aria-hidden="true">
+              <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                <circle cx="6" cy="12" r="2.4" />
+                <circle cx="18" cy="6" r="2.4" />
+                <circle cx="18" cy="18" r="2.4" />
+                <path d="M8.3 11.1 15.7 6.9M8.3 12.9l7.4 4.2" />
+              </svg>
+            </div>
+            <div className="cf-empty-title">暂无主 Agent 会话</div>
+            <p className="cf-empty-desc">从需求看板创建会话后，这里会展示协作流程。</p>
             {onOpenKanban && (
-              <button 
-                onClick={onOpenKanban}
-                style={{
-                  background: '#2563eb', color: '#fff', border: 'none', padding: '10px 20px',
-                  borderRadius: '8px', fontWeight: 600, cursor: 'pointer', boxShadow: '0 4px 12px rgba(37,99,235,0.2)'
-                }}
-              >
+              <button type="button" className="cf-btn primary cf-empty-action" onClick={onOpenKanban}>
                 打开需求看板
               </button>
             )}
@@ -361,68 +489,80 @@ function CollabFlowInner({
           onPaneClick={handlePaneClick}
           onInit={() => setFlowReady(true)}
           nodeTypes={nodeTypes}
-          fitViewOptions={fitViewOptions}
-          minZoom={0.08}
+          fitViewOptions={compactViewport
+            ? { padding: 16, maxZoom: 1, minZoom: 0.18 }
+            : fitViewOptions}
+          minZoom={compactViewport ? 0.18 : 0.08}
           maxZoom={1.6}
           panOnDrag
           zoomOnScroll
           nodesDraggable
           elementsSelectable
         >
-          <Background gap={24} size={1.2} />
           <Controls position="bottom-right" />
-          {showMiniMap && <MiniMap position="bottom-right" zoomable pannable />}
+          {showMiniMap && (
+            <MiniMap
+              position="bottom-right"
+              zoomable
+              pannable
+              bgColor="transparent"
+              maskColor="rgba(21, 36, 67, .07)"
+              nodeColor="rgba(65, 118, 230, .55)"
+              nodeStrokeColor="rgba(255, 255, 255, .9)"
+              nodeStrokeWidth={2}
+              nodeBorderRadius={5}
+            />
+          )}
         </ReactFlow>
       </div>
 
-      <div className="cf-top-bar">
-        {/* Top-Left Glass Pill */}
+      <div className="cf-toolbar">
         <div className="cf-glass-pill cf-top-left">
           {focusedAgent ? (
             <>
-              <button 
-                className="cf-btn primary"
-                onClick={() => { setFocusedAgentId(''); manualPosRef.current = {}; }}
-              >
-                ← 返回全部主 Agent
+              <button type="button" className="cf-btn primary" onClick={focusAll}>
+                返回全部主 Agent
               </button>
               <span className="cf-focused-title" title={focusedAgent.requirement_title || focusedAgent.title}>
                 {focusedAgent.requirement_title || focusedAgent.title || `主 Agent #${focusedAgent.id}`}
               </span>
               <button
+                type="button"
                 className="cf-btn cf-expand-toggle"
                 onClick={handleExpandAllToggle}
                 title={expandToggleTitle}
               >
                 展开全部子 Agent
               </button>
-              <button 
-                className="cf-btn"
-                onClick={() => onOpenMainAgent && onOpenMainAgent(focusedAgent.id, focusedAgent.status !== 'needs_selection')}
-              >
+              <button type="button" className="cf-btn" onClick={openFocusedConversation}>
                 进入对话
               </button>
             </>
           ) : (
             <>
               <span className="cf-summary-text">
-                主 Agent {mainAgents.length} · 运行中 {runningCount} · 待办 {waitCount} · 失败 {failedCount}
+                主 Agent {mainAgents.length} · 运行 {runningCount} · 待办 {waitCount} · 失败 {failedCount}
               </span>
-              <div className="cf-filter-group">
+              <div className="cf-filter-group" role="group" aria-label="主 Agent 筛选">
                 <button
+                  type="button"
                   className={`cf-btn ${filterMode === 'all' ? 'active' : ''}`}
+                  aria-pressed={filterMode === 'all'}
                   onClick={() => handleFilterChange('all')}
                 >
                   全部
                 </button>
                 <button
+                  type="button"
                   className={`cf-btn ${filterMode === 'active' ? 'active' : ''}`}
+                  aria-pressed={filterMode === 'active'}
                   onClick={() => handleFilterChange('active')}
                 >
                   仅活跃
                 </button>
               </div>
               <button
+                type="button"
                 className={`cf-btn cf-expand-toggle ${isExpandedOverview ? 'is-expanded' : ''}`}
                 onClick={handleExpandAllToggle}
                 title={expandToggleTitle}
@@ -434,155 +574,199 @@ function CollabFlowInner({
           )}
         </div>
 
-        {/* Top-Right Glass Pill */}
-        <div className="cf-glass-pill cf-top-right">
-          <button className="cf-btn" onClick={handleReLayout} title="重新排版">
-            重新排版
+        <div className="cf-glass-pill cf-top-right" role="toolbar" aria-label="协作工作台操作">
+          <button type="button" className="cf-icon-btn" onClick={handleReLayout} title="重新排版" aria-label="重新排版">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <rect x="3" y="3" width="7" height="7" rx="1.5" />
+              <rect x="14" y="14" width="7" height="7" rx="1.5" />
+              <path d="M10 6.5h4.5A1.5 1.5 0 0 1 16 8v6" />
+            </svg>
           </button>
-          <button className="cf-btn" onClick={onRefresh} title="刷新">
-            刷新
+          <button type="button" className="cf-icon-btn" onClick={onRefresh} title="刷新" aria-label="刷新">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M20 11a8 8 0 1 0-2.3 5.7" />
+              <path d="M20 4v7h-7" />
+            </svg>
           </button>
           <button
-            className={`cf-btn ${showMiniMap ? 'active' : ''}`}
-            onClick={() => setShowMiniMap(!showMiniMap)}
-            title="切换小地图"
-          >
-            小地图
-          </button>
-          <button
+            type="button"
             className={`cf-btn ${activeDrawer === 'timeline' ? 'active' : ''}`}
+            aria-pressed={activeDrawer === 'timeline'}
             onClick={() => setActiveDrawer(activeDrawer === 'timeline' ? null : 'timeline')}
             title="时间线与日志"
           >
             时间线
           </button>
           <button
+            type="button"
             className={`cf-btn ${activeDrawer === 'code' ? 'active' : ''}`}
+            aria-pressed={activeDrawer === 'code'}
             onClick={() => setActiveDrawer(activeDrawer === 'code' ? null : 'code')}
             title="代码任务"
           >
             代码任务
           </button>
-          {onOpenKanban && (
-            <button className="cf-btn" onClick={onOpenKanban} title="Kanban 看板">
-              看板
+          <div className={`cf-more ${moreOpen ? 'open' : ''}`} ref={moreRef}>
+            <button
+              type="button"
+              className="cf-icon-btn"
+              aria-label="更多操作"
+              title="更多操作"
+              aria-expanded={moreOpen}
+              aria-haspopup="menu"
+              onClick={() => setMoreOpen(open => !open)}
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+                <path d="M5 12h.01M12 12h.01M19 12h.01" />
+              </svg>
             </button>
-          )}
-          {onOpenGit && (
-            <button className="cf-btn" onClick={onOpenGit} title="Git 冲突">
-              Git
-            </button>
-          )}
+            {moreOpen && (
+              <div className="cf-more-menu" role="menu">
+                <button
+                  type="button"
+                  role="menuitemcheckbox"
+                  aria-checked={showMiniMap}
+                  className={`cf-more-item ${showMiniMap ? 'active' : ''}`}
+                  onClick={() => { setShowMiniMap(!showMiniMap); setMoreOpen(false); }}
+                >
+                  {showMiniMap ? '隐藏小地图' : '显示小地图'}
+                </button>
+                {onOpenKanban && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="cf-more-item"
+                    onClick={() => { setMoreOpen(false); onOpenKanban(); }}
+                  >
+                    打开需求看板
+                  </button>
+                )}
+                {onOpenGit && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="cf-more-item"
+                    onClick={() => { setMoreOpen(false); onOpenGit(); }}
+                  >
+                    打开 Git 页
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       </div>
 
       {/* Bottom-Left Legend */}
       <div className="cf-glass-pill cf-bottom-left">
-        <span>图例: </span>
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', marginLeft: '6px' }}><span className="dot running" /> 执行中</span>
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', marginLeft: '10px' }}><span className="dot user" /> 等待用户</span>
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', marginLeft: '10px' }}><span className="dot failed" /> 失败</span>
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', marginLeft: '10px' }}><span className="dot done" /> 已完成</span>
+        <span className="cf-legend-item"><span className="dot running" /> 执行中</span>
+        <span className="cf-legend-item"><span className="dot user" /> 等待用户</span>
+        <span className="cf-legend-item"><span className="dot failed" /> 失败</span>
+        <span className="cf-legend-item"><span className="dot blocked" /> 冲突</span>
+        <span className="cf-legend-item"><span className="dot done" /> 已完成</span>
       </div>
 
-      {/* Right Drawer (Inspector / Timeline / Code Tasks) */}
       {activeDrawer && (
         <div className="cf-drawer">
           <div className="cf-drawer-header">
             <div className="cf-drawer-title">
-              {activeDrawer === 'inspector' && '节点详情与日志'}
-              {activeDrawer === 'timeline' && '并行时间线与交互事件'}
-              {activeDrawer === 'code' && '代码任务与项目概览'}
+              {activeDrawer === 'inspector' && '节点详情'}
+              {activeDrawer === 'timeline' && '时间线'}
+              {activeDrawer === 'code' && '代码任务'}
             </div>
-            <button className="cf-icon-btn" onClick={() => setActiveDrawer(null)}>✕</button>
+            <button type="button" className="cf-icon-btn" aria-label="关闭详情" onClick={() => setActiveDrawer(null)}>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
+                <path d="M6 6l12 12M18 6 6 18" />
+              </svg>
+            </button>
           </div>
           <div className="cf-drawer-body">
-            {activeDrawer === 'inspector' && selectedInspectorItem && (
-              <div>
-                {selectedInspectorItem.type === 'main' && (
-                  <div style={{ marginBottom: '16px' }}>
-                    <button 
-                      className="cf-btn primary"
-                      style={{ width: '100%', justifyContent: 'center', padding: '10px', fontWeight: 600 }}
-                      onClick={() => {
-                        const item = selectedInspectorItem.data;
-                        if (onOpenMainAgent) onOpenMainAgent(item.id, item.status !== 'needs_selection');
-                      }}
-                    >
-                      进入对话
-                    </button>
-                  </div>
-                )}
-
-                {selectedInspectorItem.type === 'conflict' && (
-                  <div style={{ marginBottom: '16px' }}>
-                    <button 
-                      className="cf-btn primary"
-                      style={{ width: '100%', justifyContent: 'center', padding: '10px', fontWeight: 600, background: '#d97706' }}
-                      onClick={() => {
-                        const item = selectedInspectorItem.data;
-                        if (onOpenConflictSession) onOpenConflictSession(item.id);
-                      }}
-                    >
-                      打开冲突会话
-                    </button>
-                  </div>
-                )}
-
-                <div className="cf-section-block">
-                  <div className="cf-section-title">基本信息 ({selectedInspectorItem.type})</div>
-                  <div style={{ fontWeight: 650, fontSize: '15px', marginBottom: '8px' }}>
-                    {selectedInspectorItem.data.title || selectedInspectorItem.data.requirement_title || selectedInspectorItem.data.name || '详情'}
-                  </div>
-                  <div style={{ fontSize: '13px', color: '#475569', lineHeight: '1.5' }}>
-                    {selectedInspectorItem.data.instruction || selectedInspectorItem.data.description || selectedInspectorItem.data.branch_flow || selectedInspectorItem.data.prompt || '暂无详细说明。'}
-                  </div>
-                </div>
-
-                {(selectedInspectorItem.data.error || selectedInspectorItem.data.last_error) && (
-                  <div className="cf-section-block">
-                    <div className="cf-section-title" style={{ color: '#dc2626' }}>错误信息</div>
-                    <div className="cf-code-block" style={{ background: '#fef2f2', color: '#991b1b', border: '1px solid #fca5a5' }}>
-                      {selectedInspectorItem.data.error || selectedInspectorItem.data.last_error}
+            {activeDrawer === 'inspector' && selectedInspectorItem && (() => {
+              const item = selectedInspectorItem.data;
+              const type = selectedInspectorItem.type;
+              const description = item.instruction || item.description || item.branch_flow || item.prompt || '';
+              const meta = inspectorMeta(item, type);
+              const error = item.error || item.last_error;
+              const outcome = item.result || item.summary || item.output;
+              return (
+                <div>
+                  {type === 'main' && (
+                    <div className="cf-drawer-action-row">
+                      <button
+                        type="button"
+                        className="cf-btn primary cf-drawer-action"
+                        onClick={() => {
+                          if (onOpenMainAgent) onOpenMainAgent(item.id, item.status !== 'needs_selection');
+                        }}
+                      >
+                        进入对话
+                      </button>
                     </div>
-                  </div>
-                )}
+                  )}
 
-                {(selectedInspectorItem.data.result || selectedInspectorItem.data.summary || selectedInspectorItem.data.output) && (
-                  <div className="cf-section-block">
-                    <div className="cf-section-title" style={{ color: '#16a34a' }}>结果与摘要</div>
-                    <div style={{ fontSize: '13px', color: '#1e293b', background: '#f0fdf4', padding: '10px', borderRadius: '8px', border: '1px solid #bbf7d0' }}>
-                      {selectedInspectorItem.data.result || selectedInspectorItem.data.summary || selectedInspectorItem.data.output}
+                  {type === 'conflict' && (
+                    <div className="cf-drawer-action-row">
+                      <button
+                        type="button"
+                        className="cf-btn primary cf-drawer-action"
+                        onClick={() => {
+                          if (onOpenConflictSession) onOpenConflictSession(item.id);
+                        }}
+                      >
+                        打开冲突会话
+                      </button>
                     </div>
-                  </div>
-                )}
+                  )}
 
-                <div className="cf-section-block">
-                  <details>
-                    <summary style={{ cursor: 'pointer', fontSize: '13px', fontWeight: 600, color: '#475569', outline: 'none' }}>
-                      查看原始 JSON 数据
-                    </summary>
-                    <pre className="cf-code-block" style={{ marginTop: '8px' }}>
-                      {JSON.stringify(selectedInspectorItem.data, null, 2)}
-                    </pre>
-                  </details>
+                  <div className="cf-section-block">
+                    <div className="cf-section-title">基本信息 · {typeLabels[type] || '节点'}</div>
+                    <div className="cf-info-title">
+                      {item.title || item.requirement_title || item.name || '详情'}
+                    </div>
+                    {description && <div className="cf-info-desc">{description}</div>}
+                    {meta.length > 0 && (
+                      <dl className="cf-meta-list">
+                        {meta.map(([label, value]) => (
+                          <div className="cf-meta-row" key={label}>
+                            <dt>{label}</dt>
+                            <dd>{value}</dd>
+                          </div>
+                        ))}
+                      </dl>
+                    )}
+                  </div>
+
+                  {error && (
+                    <div className="cf-section-block">
+                      <div className="cf-section-title cf-section-error">错误信息</div>
+                      <div className="cf-code-block cf-code-error">{error}</div>
+                    </div>
+                  )}
+
+                  {outcome && (
+                    <div className="cf-section-block">
+                      <div className="cf-section-title cf-section-success">结果与摘要</div>
+                      <div className="cf-code-block cf-code-result">{outcome}</div>
+                    </div>
+                  )}
                 </div>
-              </div>
-            )}
+              );
+            })()}
 
             {activeDrawer === 'timeline' && (
               <div>
                 <div className="cf-section-block">
-                  <div className="cf-section-title">近期代理事件流 (最近 {timelineEvents.length} 条)</div>
+                  <div className="cf-section-title">近期事件（最近 {timelineEvents.length} 条）</div>
                   {timelineEvents.length === 0 ? (
-                    <div style={{ padding: '16px', background: '#f8fafc', borderRadius: '8px', marginBottom: '12px' }}>
-                      <div style={{ fontSize: '13px', fontWeight: 600, color: '#0f172a', marginBottom: '4px' }}>主 Agent 摘要列表</div>
+                    <div className="cf-summary-list">
+                      <div className="cf-summary-list-title">主 Agent 摘要</div>
                       {mainAgents.length === 0 ? (
-                        <div style={{ fontSize: '12px', color: '#64748b' }}>暂无主 Agent 数据。</div>
+                        <div className="cf-list-sub">暂无主 Agent 数据。</div>
                       ) : (
                         mainAgents.map((a, i) => (
-                          <div key={i} style={{ fontSize: '12px', color: '#475569', padding: '6px 0', borderBottom: '1px solid #e2e8f0' }}>
-                            <span style={{ fontWeight: 600, color: '#2563eb' }}>#{a.id}</span> {a.requirement_title || a.title || '主会话'} ({a.status || '空闲'})
+                          <div key={i} className="cf-summary-row">
+                            <span className="cf-summary-id">#{a.id}</span> {a.requirement_title || a.title || '主会话'}
+                            <span className="cf-summary-state">{normalizeMainState(a).label}</span>
                           </div>
                         ))
                       )}
@@ -590,11 +774,14 @@ function CollabFlowInner({
                   ) : (
                     timelineEvents.map((ev, idx) => (
                       <div className="cf-timeline-item" key={idx}>
-                        <div className="cf-timeline-dot" style={{ background: '#3b82f6' }} />
+                        <div className="cf-timeline-dot" />
                         <div className="cf-timeline-content">
-                          <div className="cf-timeline-time">{ev.timestamp ? new Date(ev.timestamp).toLocaleTimeString() : '近期'} · {ev.agentTitle}</div>
-                          <div style={{ fontWeight: 600 }}>{ev.title}</div>
-                          {ev.detail && <div style={{ color: '#64748b', fontSize: '12px', marginTop: '2px' }}>{ev.detail}</div>}
+                          <div className="cf-timeline-time">
+                            <span className="cf-timeline-time-stamp">{ev.timestamp ? new Date(ev.timestamp).toLocaleTimeString() : '近期'}</span>
+                            {ev.agentTitle && <span className="cf-timeline-agent" title={ev.agentTitle}>{ev.agentTitle}</span>}
+                          </div>
+                          <div className="cf-timeline-title" title={ev.title}>{ev.title}</div>
+                          {ev.detail && <div className="cf-timeline-detail" title={ev.detail}>{ev.detail}</div>}
                         </div>
                       </div>
                     ))
@@ -606,23 +793,23 @@ function CollabFlowInner({
             {activeDrawer === 'code' && (
               <div>
                 <div className="cf-section-block">
-                  <div className="cf-section-title">系统调度与代码任务统计</div>
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '8px', marginBottom: '16px' }}>
-                    <div style={{ background: '#f8fafc', padding: '10px', borderRadius: '8px', border: '1px solid #e2e8f0', textAlign: 'center' }}>
-                      <div style={{ fontSize: '10px', color: '#64748b' }}>运行中</div>
-                      <div style={{ fontSize: '16px', fontWeight: 700, color: '#2563eb' }}>
+                  <div className="cf-section-title">调度与任务统计</div>
+                  <div className="cf-stat-grid">
+                    <div className="cf-stat-card">
+                      <div className="cf-stat-label">运行中</div>
+                      <div className="cf-stat-value is-running">
                         {overview?.running_count ?? overview?.scheduler?.running_count ?? 0}
                       </div>
                     </div>
-                    <div style={{ background: '#f8fafc', padding: '10px', borderRadius: '8px', border: '1px solid #e2e8f0', textAlign: 'center' }}>
-                      <div style={{ fontSize: '10px', color: '#64748b' }}>排队中</div>
-                      <div style={{ fontSize: '16px', fontWeight: 700, color: '#d97706' }}>
+                    <div className="cf-stat-card">
+                      <div className="cf-stat-label">排队中</div>
+                      <div className="cf-stat-value is-queued">
                         {overview?.queued_count ?? overview?.scheduler?.queued_count ?? 0}
                       </div>
                     </div>
-                    <div style={{ background: '#f8fafc', padding: '10px', borderRadius: '8px', border: '1px solid #e2e8f0', textAlign: 'center' }}>
-                      <div style={{ fontSize: '10px', color: '#64748b' }}>收件箱</div>
-                      <div style={{ fontSize: '16px', fontWeight: 700, color: '#16a34a' }}>
+                    <div className="cf-stat-card">
+                      <div className="cf-stat-label">收件箱</div>
+                      <div className="cf-stat-value is-inbox">
                         {overview?.inbox?.length || 0}
                       </div>
                     </div>
@@ -631,24 +818,28 @@ function CollabFlowInner({
 
                 {Array.isArray(overview?.projects) && overview.projects.length > 0 && (
                   <div className="cf-section-block">
-                    <div className="cf-section-title">关联项目 ({overview.projects.length})</div>
-                    {overview.projects.map((p, i) => (
-                      <div key={i} style={{ background: '#f8fafc', padding: '8px 10px', borderRadius: '6px', marginBottom: '6px', border: '1px solid #e2e8f0', fontSize: '12px' }}>
-                        <span style={{ fontWeight: 600 }}>{p.name || p.title || p}</span>
-                      </div>
-                    ))}
+                    <div className="cf-section-title">关联项目（{overview.projects.length}）</div>
+                    <div className="cf-list-group">
+                      {overview.projects.map((p, i) => (
+                        <div key={i} className="cf-list-card">
+                          <span className="cf-list-title">{p.name || p.title || p}</span>
+                        </div>
+                      ))}
+                    </div>
                   </div>
                 )}
 
                 {(Array.isArray(overview?.queue) || Array.isArray(overview?.recent_results)) && (
                   <div className="cf-section-block">
                     <div className="cf-section-title">队列与最近结果</div>
-                    {((overview?.queue || []).concat(overview?.recent_results || [])).slice(0, 10).map((item, i) => (
-                      <div key={i} style={{ background: '#f8fafc', padding: '8px 10px', borderRadius: '6px', marginBottom: '6px', border: '1px solid #e2e8f0', fontSize: '12px' }}>
-                        <div style={{ fontWeight: 600, color: '#0f172a' }}>{item.title || item.name || `任务 #${i+1}`}</div>
-                        <div style={{ color: '#64748b', fontSize: '11px' }}>{item.status || item.state || '处理中'}</div>
-                      </div>
-                    ))}
+                    <div className="cf-list-group">
+                      {((overview?.queue || []).concat(overview?.recent_results || [])).slice(0, 10).map((item, i) => (
+                        <div key={i} className="cf-list-card">
+                          <div className="cf-list-title">{item.title || item.name || `任务 #${i + 1}`}</div>
+                          <div className="cf-list-sub">{item.status || item.state || '处理中'}</div>
+                        </div>
+                      ))}
+                    </div>
                   </div>
                 )}
               </div>
@@ -666,8 +857,7 @@ export function mountCollabFlow(container, initialProps = {}) {
 
   function CollabFlowApp(props) {
     const [stateProps, setStateProps] = useState(props);
-    
-    // Expose update method
+
     useEffect(() => {
       container._updateCollabFlow = (nextProps) => {
         setStateProps(prev => ({ ...prev, ...nextProps }));

@@ -27,6 +27,7 @@ const paths = {
   flow:'M3 3H10V10H3ZM14 14H21V21H14ZM10 6H18V14',
   clock:'M3 12a9 9 0 1 0 0-.1M12 7V12L16 14',
   code:'M8 9l-3 3 3 3M16 9l3 3-3 3M14 6l-4 12',
+  chart:'M4 19V5M4 19H20M8 15l3-4 3 3 4-6',
   branch:'M6 4v12a3 3 0 0 0 3 3h3M6 9h6a3 3 0 0 1 3 3v1M6 21a2 2 0 1 0 0-4 2 2 0 0 0 0 4ZM15 9a2 2 0 1 0 0-4 2 2 0 0 0 0 4Z',
   settings:'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1Z'
 }
@@ -43,7 +44,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
   const UnifiedSettings = createUnifiedSettings(React, glass, ModelSettingsForm)
   const useProjectSettings = createProjectSettings(React, glass, request, Choice)
   const Kanban=createKanban(React,glass,request,Choice)
-  const Panorama=createPanorama(React,request)
+  const Panorama=createPanorama(React,request,Choice,glass)
   const GitTree=createGitTree(React,glass,request,Choice)
   const ConflictAgent=createConflictAgent(React,glass,Choice,workbenchRequest,request)
   const {useConflictSessions, ReviewNotice}=createConflictFeedback(React,glass,workbenchRequest)
@@ -67,43 +68,54 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
       return ()=>compact.removeEventListener('change',resize)
     },[])
 
-    // 11: 需求分析,
-    // 5: 需求看板, 6: 主 Agent, 7: Agent 规则, 8: Git 树, 9: 冲突合并 Agent, 10: 使用指南
     const allPages = [
       {value: '8', label: 'Git 树', icon: icon('branch')},
       {value: '5', label: '需求看板', icon: icon('list')},
-      {value: '7', label: 'Agent 规则', icon: icon('key')},
+      {value: '7', label: 'Agent 规则', icon: icon('code')},
       {value: '6', label: '主 Agent', icon: icon('flow')},
-      {value: '9', label: mobile ? '冲突合并' : '冲突合并 Agent', icon: icon('merge')},
-      {value: '11', label: '需求分析', icon: icon('flow')},
-      {value: '10', label: '使用指南', icon: icon('book')}
+      {value: '9', label: '冲突合并', title: '冲突合并 Agent', icon: icon('merge')},
+      {value: '11', label: '需求分析', icon: icon('chart')}
     ]
+    const mobilePages = [...allPages, {value: '10', label: '使用指南', icon: icon('book')}]
 
     const nav={value:String(page),onValueChange:v=>go(Number(v)),'aria-label':'主导航'}
     const brand=btn(null,()=>go(8),{className:'fp-brand',icon:logo,title:'FlowPilot','aria-label':'FlowPilot',tint:'#4176e6'})
     const settingsBtn = btn(mobile?null:'设置',openSettings,{icon:icon('settings'),size:'md',className:'fp-key',
       title:'统一设置','aria-label':'统一设置'})
+    const guideBtn = btn('使用指南', () => go(10), {
+      icon:icon('book'), size:'md',
+      className:'fp-key fp-guide-key' + (page===10 ? ' active' : ''),
+      title:'使用指南', 'aria-label':'使用指南', 'aria-current': page===10 ? 'page' : undefined})
 
     const {project, repo, status} = workspace
     const projectName = repo.split(/[\\/]/).pop()
-    const projectBtn = btn(mobile ? null : projectName || '项目设置', () => workspace.open(), {
+    const projectLabel = mobile ? null : h('span',{className:'fp-key-label fp-project-label'},
+      h('span',{className:'fp-project-tag'},'项目'),
+      h('span',{className:'fp-project-name' + (projectName ? '' : ' is-empty')},projectName || '未设置'))
+    const projectBtn = btn(projectLabel, () => workspace.open(), {
       className:'fp-key fp-project', size:'md', icon:icon('folder'), disabled:!project,
       'aria-label':'项目设置', title:repo ? '项目设置 · ' + repo : '项目设置'})
     const account = !status ? '检查 GitHub…' : status.unavailable ? 'GitHub 状态未知'
       : status.connected ? '@' + (status.account?.login || 'GitHub')
       : status.needs_reconnect ? '重新登录 GitHub' : '连接 GitHub'
-    const accountBtn = btn(mobile ? null : account, workspace.openAccount, {
-      className:'fp-key fp-account' + (status?.connected ? ' connected' : ''),
-      size:'md', icon:icon('key'), title:account, 'aria-label':'GitHub 登录状态 · ' + account})
+    const accountState = !status ? 'checking' : status.connected ? 'online'
+      : (status.needs_reconnect || status.unavailable) ? 'warn' : 'offline'
+    const accountDot = h('span',{className:'fp-account-dot is-' + accountState,'aria-hidden':true})
+    const accountLabel = mobile ? null : h('span',{className:'fp-key-label fp-account-label'},
+      accountDot, h('span',{className:'fp-account-text'},account))
+    const accountBtn = btn(accountLabel, workspace.openAccount, {
+      className:'fp-key fp-account is-' + accountState + (status?.connected ? ' connected' : ''),
+      size:'md', ...(mobile ? {icon:icon('key')} : {}),
+      title:account, 'aria-label':'GitHub 登录状态 · ' + account})
 
     if(mobile) return h('header',{className:'mobile-nav'},brand,
-      h('div',{ref:strip,className:'mobile-pages'},h(TabBar,{...nav,items:allPages})),projectBtn,accountBtn,settingsBtn)
+      h('div',{ref:strip,className:'mobile-pages'},h(TabBar,{...nav,items:mobilePages})),projectBtn,accountBtn,settingsBtn)
     return h(Sidebar,{...nav,collapsible:'none',className:'main-nav'},
       h(SidebarHeader,null,h('div',{className:'product'},brand,h('span',null,'FlowPilot')),projectBtn),
       h(SidebarContent,null,h(SidebarGroup,null,h(SidebarGroupContent,null,
         h(SidebarMenu,null,...allPages.map(item=>h(SidebarMenuItem,{key:item.value},
-          h(SidebarMenuButton,{value:item.value},item.icon,h('span',null,item.label)))))))),
-      h(SidebarFooter,null,accountBtn,settingsBtn))
+          h(SidebarMenuButton,{value:item.value,...(item.title ? {title:item.title} : {})},item.icon,h('span',null,item.label)))))))),
+      h(SidebarFooter,null,accountBtn,guideBtn,settingsBtn))
   }
 
   return function Shell(props) {
@@ -159,9 +171,9 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
       h(SidebarProvider,{shortcut:false,breakpoint:0},
         h(Navigation,{workspace,page,go,openSettings:()=>setSettingsOpen(true)}),
         h(SidebarInset,{className:'fp-inset'},
-          page===11 && h(Panorama,{profile,go,settings:()=>setSettingsOpen(true)}),
+          page===11 && h(Panorama,{profile,go,settings:()=>setSettingsOpen(true),Choice}),
           page===5 && h('section',{className:'collab-page'},
-            workspace.project && h(Kanban,{project:workspace.project, models, onGuide:openGuide, onGit:()=>go(8), onOpenMainAgent:openMainAgent})),
+            workspace.project && h(Kanban,{project:workspace.project, models, onGuide:openGuide, onGit:()=>go(8), onOpenMainAgent:openMainAgent, onOpenConflict:()=>go(9)})),
           page===6 && h(MainAgents,{initialAgentId:mainAgentTarget,sideChatApiReady:Boolean(profile?.model && profile?.key),onSessionChange:setMainAgentTarget,onOpenAgentRules:id=>{setMainAgentTarget(id);go(7)},view:mainAgentView,onViewChange:setMainAgentView,onOpenKanban:()=>go(5),onOpenConflictSession:openConflictSession,onOpenGit:()=>go(8)}),
           page===7 && h(MainAgentRules,{onOpenMainAgents:()=>openMainAgent(mainAgentTarget,true)}),
           page===8 && h('section',{className:'collab-page'},

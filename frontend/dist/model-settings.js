@@ -209,25 +209,21 @@ export function createModelSettings(React,glass,Choice,request) {
           )
         ),
 
-        h('div',{className:'model-field-row'},
-          h('div',{style:{display:'flex',gap:'8px',width:'100%',alignItems:'flex-end'}},
-            h('div',{style:{flex:1}},
-              h('label',null,'手动添加模型 ID',
-                h(Input,{placeholder:'例如：gpt-4o',value:manualModelInput,onValueChange:setManualModelInput,disabled:busy})
-              )
-            ),
-            btn('＋ 加入列表',() => {
-              const trimmed = manualModelInput.trim()
-              if(!trimmed)return
-              const nextModels = [...new Set([...(p.models || []), trimmed])]
-              patch({
-                models: nextModels,
-                availableModels: [...new Set([...(p.availableModels || []), trimmed])],
-                model: p.model || trimmed,
-              })
-              setManualModelInput('')
+        h('div',{className:'model-manual-row'},
+          h('label',null,'手动添加模型 ID',
+            h(Input,{placeholder:'例如：gpt-4o',value:manualModelInput,onValueChange:setManualModelInput,disabled:busy})
+          ),
+          btn('＋ 加入列表',() => {
+            const trimmed = manualModelInput.trim()
+            if(!trimmed)return
+            const nextModels = [...new Set([...(p.models || []), trimmed])]
+            patch({
+              models: nextModels,
+              availableModels: [...new Set([...(p.availableModels || []), trimmed])],
+              model: p.model || trimmed,
             })
-          )
+            setManualModelInput('')
+          })
         ),
 
         h('div',{className:'model-field-row'},
@@ -240,11 +236,15 @@ export function createModelSettings(React,glass,Choice,request) {
         ),
 
         note&&h('div',{role:note.error?'alert':'status'},note.text)),
-      h('div',{className:'model-settings-footer-actions',style:{marginTop:'20px',display:'flex',justifyContent:'flex-end',gap:'10px'}},
-        p.custom&&existing&&btn(deleting?'确认移除':'移除配置',()=>deleting?commit(p,true):askDelete(true)),
-        stored&&btn('清除密钥',()=>patch({key:'',clearKey:true})),
-        btn('取消',close),
-        btn('保存并使用',save,{type:'button',variant:'filled'})
+      h('div',{className:'model-settings-footer-actions'},
+        h('div',{className:'model-settings-footer-danger'},
+          p.custom&&existing&&btn(deleting?'确认移除':'移除配置',()=>deleting?commit(p,true):askDelete(true),{className:'fp-btn-danger'}),
+          stored&&btn('清除密钥',()=>patch({key:'',clearKey:true}),{className:'fp-btn-danger'})
+        ),
+        h('div',{className:'model-settings-footer-primary'},
+          btn('取消',close),
+          btn('保存并使用',save,{type:'button',variant:'filled'})
+        )
       )
     )
   }

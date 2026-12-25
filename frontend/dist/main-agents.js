@@ -23,6 +23,7 @@ import {
 } from './main-agent-previews.js'
 import {createMainAgentSideChat} from './main-agent-side-chat.js'
 import {createMainAgentCache} from './main-agent-cache.js'
+import {createConfirmDialog, createConfirmController} from './confirm-dialog.js'
 let sessionToken = ''
 const mainAgentCache = createMainAgentCache()
 
@@ -618,6 +619,40 @@ export function createMainAgents(React, glass, Choice) {
   const {Button, SegmentedControl, Modal, Input} = glass
   const AgentReply = createAgentReply(React)
   const SideChat = createMainAgentSideChat(React, glass, request, AgentReply)
+  const ConfirmDialog = createConfirmDialog(React, glass)
+  const useConfirmDialog = createConfirmController(React, ConfirmDialog)
+
+  // Keep a details popup menu inside the viewport while keeping it anchored to
+  // its trigger. The menu stays in the header stacking context (absolute), so
+  // clamping is expressed as an offset from the trigger box.
+  function useClampedMenu() {
+    const ref = useRef(null)
+    useEffect(() => {
+      const details = ref.current
+      if (!details) return
+      const place = () => {
+        if (!details.open) return
+        const popup = details.querySelector(':scope > .ma-head-more-menu')
+        const summary = details.querySelector(':scope > summary')
+        if (!popup || !summary) return
+        const trigger = summary.getBoundingClientRect()
+        const margin = 12
+        const width = popup.offsetWidth
+        const maxLeft = Math.max(margin, window.innerWidth - width - margin)
+        const leftInViewport = Math.min(Math.max(trigger.right - width, margin), maxLeft)
+        popup.style.right = 'auto'
+        popup.style.left = Math.round(leftInViewport - trigger.left) + 'px'
+      }
+      const onResize = () => { if (details.open) place() }
+      details.addEventListener('toggle', place)
+      window.addEventListener('resize', onResize)
+      return () => {
+        details.removeEventListener('toggle', place)
+        window.removeEventListener('resize', onResize)
+      }
+    }, [])
+    return ref
+  }
 
   function MainReply({message, messages}) {
     const [open, setOpen] = useState(false)
@@ -798,6 +833,17 @@ export function createMainAgents(React, glass, Choice) {
       h('i', null), state.label)
   }
 
+  const Icon = (paths, size = 16, strokeWidth = 1.7) => h('svg', {
+    width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
+    strokeWidth, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true,
+  }, paths.map(path => h('path', {key: path, d: path})))
+
+  const CHAT_ICON = ['M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z']
+  const MORE_ICON = ['M5 12h.01', 'M12 12h.01', 'M19 12h.01']
+  const FOLDER_ICON = ['M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z']
+  const DOC_ICON = ['M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z', 'M14 3v5h5', 'M9 13h6', 'M9 17h4']
+  const CLIP_ICON = ['M21.4 11.05l-9.19 9.19a5 5 0 0 1-7.07-7.07l9.19-9.19a3.5 3.5 0 0 1 4.95 4.95l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48']
+
   function AgentListItem({
     agent,
     active,
@@ -814,6 +860,11 @@ export function createMainAgents(React, glass, Choice) {
   }) {
     const executing = activityOf(agent).busy
     const disabled = executing || Boolean(actionBusy) || Boolean(clearing)
+    const previewText = agent.last_message?.content
+      ? (agent.last_message.role === 'tool' ? '工具执行记录' :
+          agent.last_message.content.replace(/[#*`|]/g, '').replace(/\s+/g, ' ').trim().slice(0, 76))
+      : ''
+    const updated = formatTime(agent.updated || agent.created)
     return h('article', {
       className: `ma-agent-item${active ? ' active' : ''}${archived ? ' archived' : ''}`,
       role: 'listitem',
@@ -824,58 +875,55 @@ export function createMainAgents(React, glass, Choice) {
         onClick: () => onSelect(agent.id),
         'aria-current': active ? 'true' : undefined,
       },
-        h('div', {className: 'ma-agent-item-top'},
-          h('div', {className: 'ma-agent-item-title'},
-            h('strong', {title:agent.requirement_title}, agent.requirement_title)),
+        h('span', {className: 'ma-agent-item-top'},
+          h('strong', {className: 'ma-agent-item-title', title:agent.requirement_title}, agent.requirement_title),
           h(StatusBadge, {agent, archived})),
-        agent.executor_kind && h('p', {className: 'ma-agent-executor'}, executorSummary(agent)),
-
-        agent.last_message?.content && h('p', {className: 'ma-agent-preview'},
-          agent.last_message.role === 'tool' ? '工具执行记录' :
-            agent.last_message.content.replace(/[#*`|]/g, '').replace(/\s+/g, ' ').trim().slice(0, 76))),
-        preview && h('div', {className: `ma-agent-preview-prompt ${preview.tone}`, role: 'status'},
-          h('i', null), h('span', null, preview.label)),
-      h('div', {className:'ma-list-bottom'},
-        h('span', {title:agent.worktree_path}, '分支 · ',agent.branch),
-        h('details', {className:'ma-list-actions'},
-          h('summary', null,'会话操作'),
-          h('div', {className: 'ma-agent-actions'},
-        archived
-          ? h('button', {
-              type: 'button',
-              className: 'ma-agent-action',
-              disabled,
-              title: executing ? '主 Agent 正在执行，暂不能恢复。' : '恢复到会话列表',
-              onClick: () => onRestore(agent),
-            }, actionBusy === 'restore' ? '恢复中…' : '恢复')
-          : h('button', {
-              type: 'button',
-              className: 'ma-agent-action',
-              disabled,
-              title: executing ? '主 Agent 正在执行，暂不能归档。' : '移出会话列表，可随时恢复',
-              onClick: () => onArchive(agent),
-            }, actionBusy === 'archive' ? '归档中…' : '归档'),
-        agent.can_cleanup && isCompletedWorkspace(agent) && h('button', {
-          type: 'button',
-          className: 'ma-agent-action',
-          disabled,
-          title: '移除工作树目录及 Git 登记，删除全部本地内容，保留分支',
-          onClick: () => onClearWorkspace(agent),
-        }, '清除工作树'),
-        agent.can_clear_conversation && isCompletedConversation(agent) && h('button', {
-          type: 'button',
-          className: 'ma-agent-action danger',
-          disabled,
-          title: '对话记录不可恢复',
-          onClick: () => onClearConversation(agent),
-        }, actionBusy === 'clear' ? '清除中…' : '清除对话'),
-        !isCompletedConversation(agent) && h('button', {
-          type: 'button',
-          className: 'ma-agent-action danger',
-          disabled,
-          title: executing ? '主 Agent 正在执行，暂不能删除。' : '永久删除这条会话记录',
-          onClick: () => onDelete(agent),
-        }, actionBusy === 'delete' ? '删除中…' : '删除')))))
+        h('span', {className: 'ma-agent-item-meta'},
+          agent.branch && h('span', {className: 'ma-agent-branch', title:agent.worktree_path}, agent.branch),
+          agent.executor_kind && h('span', {className: 'ma-agent-executor', title:executorSummary(agent)}, executorSummary(agent)),
+          updated && h('span', {className: 'ma-agent-time'}, updated)),
+        previewText && h('span', {className: 'ma-agent-preview'}, previewText),
+        preview && h('span', {className: `ma-agent-preview-prompt ${preview.tone}`, role: 'status'},
+          h('i', null), h('span', null, preview.label))),
+      h('details', {className:'ma-list-actions'},
+        h('summary', {'aria-label': '会话操作', title: '会话操作'}, '⋯'),
+        h('div', {className: 'ma-agent-actions'},
+          archived
+            ? h('button', {
+                type: 'button',
+                className: 'ma-agent-action',
+                disabled,
+                title: executing ? '主 Agent 正在执行，暂不能恢复。' : '恢复到会话列表',
+                onClick: () => onRestore(agent),
+              }, actionBusy === 'restore' ? '恢复中…' : '恢复')
+            : h('button', {
+                type: 'button',
+                className: 'ma-agent-action',
+                disabled,
+                title: executing ? '主 Agent 正在执行，暂不能归档。' : '移出会话列表，可随时恢复',
+                onClick: () => onArchive(agent),
+              }, actionBusy === 'archive' ? '归档中…' : '归档'),
+          agent.can_cleanup && isCompletedWorkspace(agent) && h('button', {
+            type: 'button',
+            className: 'ma-agent-action',
+            disabled,
+            title: '移除工作树目录及 Git 登记，删除全部本地内容，保留分支',
+            onClick: () => onClearWorkspace(agent),
+          }, '清除工作树'),
+          agent.can_clear_conversation && isCompletedConversation(agent) && h('button', {
+            type: 'button',
+            className: 'ma-agent-action danger',
+            disabled,
+            title: '对话记录不可恢复',
+            onClick: () => onClearConversation(agent),
+          }, actionBusy === 'clear' ? '清除中…' : '清除对话'),
+          !isCompletedConversation(agent) && h('button', {
+            type: 'button',
+            className: 'ma-agent-action danger',
+            disabled,
+            title: executing ? '主 Agent 正在执行，暂不能删除。' : '永久删除这条会话记录',
+            onClick: () => onDelete(agent),
+          }, actionBusy === 'delete' ? '删除中…' : '删除'))))
   }
 
   const CliModelField = createCliModelField(React)
@@ -913,7 +961,7 @@ export function createMainAgents(React, glass, Choice) {
     return h('section', {className:'ma-setup'},
       h('div', {className:'ma-setup-head'},
         h('h3', null, agent.executor_kind ? '更换执行器' : '选择主执行器'),
-        onRules && h(Button, {type:'button', onClick:onRules}, '管理执行器规则')),
+        onRules && h(Button, {type:'button', size:'sm', onClick:onRules}, '管理执行器规则')),
       !options.length
         ? h('div', {className:'ma-setup-none'}, '还没有执行器。请先在规则页添加本机 CLI。')
         : h('div', {className:'ma-setup-grid'},
@@ -922,26 +970,29 @@ export function createMainAgents(React, glass, Choice) {
                 key:`${item.kind}:${item.id}`, type:'button', className:'ma-pick', disabled:!!saving || !item.available,
                 'aria-pressed':item === selected, onClick:()=>pick(item),
               },
-                h('span', {className:`mar-kind mar-kind-${item.kind}`},item.kind.toUpperCase()),
-                h('span', null, h('strong', null,item.name),
+                h('i', {className:'ma-pick-radio', 'aria-hidden':true}),
+                h('span', {className:'ma-pick-body'},
+                  h('span', {className:'ma-pick-name'},
+                    h('strong', null, item.name),
+                    h('span', {className:`mar-kind mar-kind-${item.kind}`}, item.kind.toUpperCase()),
+                    item === current && h('span', {className:'ma-pick-current'}, '当前使用')),
                   h('small', null, !item.available ? item.reason || '暂不可用' :
-                    [executorModel(item), item.main_mode === 'readonly' ? '只读' : '可读写', item === current && '当前使用'].filter(Boolean).join(' · '))),
-                h('i', {'aria-hidden':true})))),
+                    [executorModel(item), item.main_mode === 'readonly' ? '只读' : '可读写'].filter(Boolean).join(' · ')))))),
             selected ? h('div', {className:'ma-setup-fields'},
               h('h4', null, selected.name),
               isCli
-                ? h(CliModelField, {
+                ? h('div', {className:'ma-field'}, h(CliModelField, {
                     models:selected.models, value:model,
                     onChange:value=>{setPicked(selected);setDraft({model:value,effort})},
                     onOpen:()=>onRefreshModels?.(selected, false),
                     onRefresh:()=>onRefreshModels?.(selected, true),
                     refreshing:isRefreshingModels,
                     placeholder:`留空跟随 CLI 当前模型（${selected.effective_model || '读取 CLI 配置'}）`,
-                  })
-                : h('label', null, '模型', h(Choice, {
+                  }))
+                : h('label', {className:'ma-field'}, h('span', {className:'ma-field-label'}, '模型'), h(Choice, {
                     'aria-label':'选择 API 模型', items:(selected.models || []).map(value=>({value,label:value})),
                     value:apiModel, onValueChange:value=>{setPicked(selected);setDraft({model:value,effort:''})}})),
-              isCli && selected.supports_reasoning_effort && h('label', null, '思考强度',
+              isCli && selected.supports_reasoning_effort && h('label', {className:'ma-field'}, h('span', {className:'ma-field-label'}, '思考强度'),
                 h(Choice, {items:[{value:'',label:'跟随 CLI 默认'}, ...(selected.reasoning_efforts || []).map(value=>({value,label:value}))],
                   'aria-label':'选择思考强度',value:effort,onValueChange:value=>{setPicked(selected);setDraft({model,effort:value})}})),
               h('div', {className:'ma-setup-confirm'},
@@ -1119,7 +1170,7 @@ export function createMainAgents(React, glass, Choice) {
               onClick: () => onOpen(item),
               onContextMenu: e => onContextMenu(e, item),
             },
-              h('span', {className: 'ma-deliverable-icon', 'aria-hidden': true}, isDir ? '📁' : '📄'),
+              h('span', {className: 'ma-deliverable-icon', 'aria-hidden': true}, Icon(isDir ? FOLDER_ICON : DOC_ICON, 16)),
               h('div', {className: 'ma-deliverable-info'},
                 h('strong', null, item.name || leafName(item.path)),
                 h('code', null, item.display_path || item.path)),
@@ -1688,6 +1739,7 @@ export function createMainAgents(React, glass, Choice) {
     const [agentActions, setAgentActions] = useState({})
     const deleteBusy = Boolean(selectedId && agentActions[selectedId] === 'delete')
     const [detail, setDetail] = useState(null)
+    const [confirm, confirmDialog] = useConfirmDialog()
     const [concurrencyLimit, setConcurrencyLimit] = useState(5)
     const [concurrencyLoading, setConcurrencyLoading] = useState(true)
     const [concurrencySaving, setConcurrencySaving] = useState(false)
@@ -1754,9 +1806,13 @@ export function createMainAgents(React, glass, Choice) {
     async function openDeliverable(item, action = 'open') {
       if (!selectedId || !item?.path) return
       if (action === 'open' && item.is_executable) {
-        const confirmed = window.confirm(
-          `安全提示：“${item.name || leafName(item.path)}”属于可执行文件或脚本。\n\n路径：${item.path}\n\n直接打开可能会执行该程序。确认要直接打开吗？\n（取消后可右键选择“在文件资源管理器中打开”）`
-        )
+        const confirmed = await confirm({
+          title: '确认打开可执行文件',
+          message: `安全提示：“${item.name || leafName(item.path)}”属于可执行文件或脚本。\n\n路径：${item.path}\n\n直接打开可能会执行该程序。确认要直接打开吗？\n（取消后可右键选择“在文件资源管理器中打开”）`,
+          confirmLabel: '直接打开',
+          cancelLabel: '取消',
+          danger: true,
+        })
         if (!confirmed) return
       }
       setDeliverableMenu(null)
@@ -1815,6 +1871,8 @@ export function createMainAgents(React, glass, Choice) {
     const hadCachedListRef = useRef(cachedAgentListReady)
     const selectionVersionRef = useRef(0)
     const listGateRef = useRef(agentListGate)
+    const rosterMoreRef = useClampedMenu()
+    const headMoreRef = useClampedMenu()
     const pendingAgentActionsRef = useRef(new Set())
     const selectedRef = useRef('')
     selectedRef.current = selectedId
@@ -2260,7 +2318,13 @@ export function createMainAgents(React, glass, Choice) {
       const promptText = resetRequirement
         ? '确定要删除此主 Agent 会话，并将关联需求退回需求池（状态变为 backlog）吗？'
         : '确定要删除此主 Agent 会话吗？（磁盘上的文件和 Git 分支不会被删除）'
-      if (!window.confirm(promptText)) return
+      if (!await confirm({
+        title: '删除主 Agent 会话',
+        message: promptText,
+        confirmLabel: '删除',
+        cancelLabel: '取消',
+        danger: true,
+      })) return
       await removeAgentRecord(
         agent,
         resetRequirement,
@@ -2380,9 +2444,13 @@ export function createMainAgents(React, glass, Choice) {
     async function changePermission(executionMode) {
       const current = selected?.execution_mode || 'code'
       if (!selectedId || chatSettingsDisabled || !permissionModes.includes(executionMode) || executionMode === current) return
-      if (executionMode === 'full' && !window.confirm(
-        '完全访问将允许主 Agent 读取和修改当前 Worktree 以外的文件。确定为当前会话开启，直到手动切换权限吗？',
-      )) return
+      if (executionMode === 'full' && !await confirm({
+        title: '开启完全访问',
+        message: '完全访问将允许主 Agent 读取和修改当前 Worktree 以外的文件。确定为当前会话开启，直到手动切换权限吗？',
+        confirmLabel: '开启完全访问',
+        cancelLabel: '取消',
+        danger: true,
+      })) return
       setPermissionBusy(true)
       setError('')
       try {
@@ -2771,11 +2839,17 @@ export function createMainAgents(React, glass, Choice) {
     }
 
     async function deleteAgent(agent) {
-      const confirmed = window.confirm(
-        `永久删除“${agent.requirement_title}”的主 Agent 会话？\n\n`
-        + '会删除全部消息、子任务记录和会话配置，无法恢复。'
-        + '不会删除需求、分支、Worktree 或其中的文件，之后也不会自动恢复这条会话。'
-      )
+      const confirmed = await confirm({
+        title: '永久删除主 Agent 会话',
+        message: `永久删除“${agent.requirement_title}”的主 Agent 会话？
+
+`
+          + '会删除全部消息、子任务记录和会话配置，无法恢复。'
+          + '不会删除需求、分支、Worktree 或其中的文件，之后也不会自动恢复这条会话。',
+        confirmLabel: '永久删除',
+        cancelLabel: '取消',
+        danger: true,
+      })
       if (!confirmed) return
       await removeAgentRecord(
         agent,
@@ -2825,9 +2899,13 @@ export function createMainAgents(React, glass, Choice) {
     async function cleanupCompletedWorktrees() {
       const targets = agents.filter(isCompletedWorkspace)
       if (!targets.length || batchCleanup) return
-      const confirmed = window.confirm(
-        `将清除 ${targets.length} 个已完成工作树：移除工作树目录及 Git 工作树登记，删除全部本地内容（包括未提交改动、未跟踪文件、data/、.trash/ 和缓存），保留 Git 分支。\n\n确认一次处理全部目标吗？`
-      )
+      const confirmed = await confirm({
+        title: '清除已完成工作树',
+        message: `将清除 ${targets.length} 个已完成工作树：移除工作树目录及 Git 工作树登记，删除全部本地内容（包括未提交改动、未跟踪文件、data/、.trash/ 和缓存），保留 Git 分支。\n\n确认一次处理全部目标吗？`,
+        confirmLabel: '清除工作树',
+        cancelLabel: '取消',
+        danger: true,
+      })
       if (!confirmed) return
       setBatchCleanup('worktrees')
       setError('')
@@ -2859,9 +2937,13 @@ export function createMainAgents(React, glass, Choice) {
     async function cleanupCompletedConversations() {
       const targets = agents.filter(isCompletedConversation)
       if (!targets.length || batchCleanup) return
-      const confirmed = window.confirm(
-        `将清除 ${targets.length} 个已完成对话，对话记录不可恢复。\n\n确认一次清除全部目标吗？`
-      )
+      const confirmed = await confirm({
+        title: '清除已完成对话',
+        message: `将清除 ${targets.length} 个已完成对话，对话记录不可恢复。\n\n确认一次清除全部目标吗？`,
+        confirmLabel: '清除对话',
+        cancelLabel: '取消',
+        danger: true,
+      })
       if (!confirmed) return
       setBatchCleanup('conversations')
       setError('')
@@ -3004,61 +3086,66 @@ export function createMainAgents(React, glass, Choice) {
     return h('section', {className: `ma-page ma-view-${view}`},
       h('aside', {className: 'ma-roster' + (rosterOpen ? ' expanded' : '')},
         h('div', {className: 'ma-roster-head'},
-          h('div', null,
+          h('div', {className: 'ma-roster-heading'},
             h('h1', null, '主 Agent'),
             h('p', null, `${showArchived ? archivedCount : activeCount} 个${showArchived ? '已归档会话' : '会话'}${activeAgents ? ` · ${activeAgents} 个执行中` : ''}`)),
+          h('div', {className: 'ma-roster-head-tools'},
+            h('details', {className: 'ma-roster-more', ref: rosterMoreRef},
+              h('summary', {'aria-label': '更多操作', title: '更多操作'}, Icon(MORE_ICON)),
+              h('div', {className: 'ma-head-more-menu'},
+                h('button', {
+                  type: 'button',
+                  className: 'ma-menu-item',
+                  disabled: Boolean(batchCleanup) || !completedWorkspaceTargets.length,
+                  onClick: cleanupCompletedWorktrees,
+                }, batchCleanup === 'worktrees' ? '清除工作树中…' : `一键清除已完成工作树（${completedWorkspaceTargets.length}）`),
+                h('button', {
+                  type: 'button',
+                  className: 'ma-menu-item',
+                  disabled: Boolean(batchCleanup) || !completedConversationTargets.length,
+                  onClick: cleanupCompletedConversations,
+                }, batchCleanup === 'conversations' ? '清除对话中…' : `一键清除已完成对话（${completedConversationTargets.length}）`)))),
           h('button',{className:'ma-show-roster',type:'button','aria-expanded':rosterOpen,
             onClick:()=>setRosterOpen(open=>!open)},rosterOpen ? '收起列表' : '切换会话')),
-        h('section', {className: 'ma-concurrency-control', 'aria-label': '调度器并发上限'},
-          h('div', {className: 'ma-concurrency-head'},
-            h('div', {className: 'ma-concurrency-copy'},
-              h('strong', null, '调度并发上限'),
-              h('span', null, '主 Agent 与子任务共用 · 最高 15')),
-            h(Choice, {
-              'aria-label': '全局并发上限',
-              value: String(concurrencyLimit),
-              items: CONCURRENCY_OPTIONS,
-              disabled: concurrencyLoading || concurrencySaving,
-              onValueChange: updateConcurrencyLimit,
-            })),
-          concurrencyError && h('p', {className: 'ma-concurrency-error', role: 'alert'}, concurrencyError)),
-        h('div', {className: 'ma-roster-tabs', role: 'tablist', 'aria-label': '主 Agent 会话范围'},
-          h('button', {
-            type: 'button',
-            role: 'tab',
-            className: showArchived ? '' : 'active',
-            'aria-selected': !showArchived,
-            onClick: () => switchArchiveView(false),
-          }, '会话 ', h('span', null, activeCount)),
-          h('button', {
-            type: 'button',
-            role: 'tab',
-            className: showArchived ? 'active' : '',
-            'aria-selected': showArchived,
-            onClick: () => switchArchiveView(true),
-          }, '已归档 ', h('span', null, archivedCount))),
-        (completedWorkspaceTargets.length > 0 || completedConversationTargets.length > 0) && h('section', {
-          className: 'ma-batch-cleanup',
-          'aria-label': '批量清除已完成内容',
-        },
-          completedWorkspaceTargets.length > 0 && h(Button, {
-            type: 'button',
-            size: 'sm',
-            variant: 'outline',
-            disabled: Boolean(batchCleanup),
-            onClick: cleanupCompletedWorktrees,
-          }, batchCleanup === 'worktrees'
-            ? '清除工作树中…'
-            : `一键清除已完成工作树（${completedWorkspaceTargets.length}）`),
-          completedConversationTargets.length > 0 && h(Button, {
-            type: 'button',
-            size: 'sm',
-            variant: 'outline',
-            disabled: Boolean(batchCleanup),
-            onClick: cleanupCompletedConversations,
-          }, batchCleanup === 'conversations'
-            ? '清除对话中…'
-            : `一键清除已完成对话（${completedConversationTargets.length}）`)),
+        h('section', {className: 'ma-concurrency-control', 'aria-label': '调度并发上限'},
+          h('div', {className: 'ma-concurrency-copy'},
+            h('strong', null, '调度并发上限'),
+            h('span', null, '主 Agent 与子任务共用 · 最高 15')),
+          h(Choice, {
+            'aria-label': '全局并发上限',
+            value: String(concurrencyLimit),
+            items: CONCURRENCY_OPTIONS,
+            disabled: concurrencyLoading || concurrencySaving,
+            onValueChange: updateConcurrencyLimit,
+          })),
+        concurrencyError && h('p', {className: 'ma-concurrency-error', role: 'alert'}, concurrencyError),
+        SegmentedControl
+          ? h(SegmentedControl, {
+              className: 'ma-roster-segmented',
+              size: 'md',
+              'aria-label': '主 Agent 会话范围',
+              value: showArchived ? 'archived' : 'active',
+              onValueChange: value => switchArchiveView(value === 'archived'),
+              items: [
+                {value: 'active', label: `会话 ${activeCount}`},
+                {value: 'archived', label: `已归档 ${archivedCount}`},
+              ],
+            })
+          : h('div', {className: 'ma-roster-tabs', role: 'tablist', 'aria-label': '主 Agent 会话范围'},
+              h('button', {
+                type: 'button',
+                role: 'tab',
+                className: showArchived ? '' : 'active',
+                'aria-selected': !showArchived,
+                onClick: () => switchArchiveView(false),
+              }, '会话 ', h('span', null, activeCount)),
+              h('button', {
+                type: 'button',
+                role: 'tab',
+                className: showArchived ? 'active' : '',
+                'aria-selected': showArchived,
+                onClick: () => switchArchiveView(true),
+              }, '已归档 ', h('span', null, archivedCount))),
         h('div', {
           className: 'ma-agent-list',
           role: 'list',
@@ -3146,9 +3233,13 @@ export function createMainAgents(React, glass, Choice) {
               h('div', {className:'ma-welcome-mark'}, h('svg',{width:34,height:34,viewBox:'0 0 24 24',stroke:'currentColor',
                 strokeWidth:1.6,fill:'none',strokeLinejoin:'round'},h('path',{d:'M3 4h18v13H9l-6 4z M7 9h10 M7 13h6'}))),
               h('h2', null, loading ? '正在读取会话…' : showArchived ? '暂无归档会话' : '从一条需求开始'),
-              !loading && !showArchived && h(React.Fragment,null,
-                h('p', null, '在看板领取需求后，在这里选择执行器并发送任务。'),
-                onOpenKanban && h(Button, {type:'button',variant:'filled',onClick:onOpenKanban}, '打开需求看板')))
+              !loading && h(React.Fragment,null,
+                h('p', null, showArchived
+                  ? '归档后的会话会显示在这里，可恢复或永久删除。'
+                  : '在看板领取需求后，在这里选择执行器并发送任务。'),
+                h('div', {className: 'ma-welcome-actions'},
+                  !showArchived && onOpenKanban && h(Button, {type:'button',variant:'filled',onClick:onOpenKanban}, '打开需求看板'),
+                  h(Button, {type:'button',variant:'outline',onClick:()=>changeView('collab')}, '打开协作工作台'))))
           : h(React.Fragment, null,
               h('header', {className:'ma-session-head'},
                 h('div', {className:'ma-session-title'},
@@ -3156,18 +3247,27 @@ export function createMainAgents(React, glass, Choice) {
                   h('div', {className:'ma-session-meta'},h(StatusBadge, {agent:selected,archived}),
                     h('span', {title:selected.worktree_path}, selected.branch),
                     selected.executor_kind && h('span', {title:executorSummary(selected)}, executorSummary(selected)))),
-                selected.workspace_exists && h(Button, {
-                  type: 'button', size: 'sm', title: `在文件资源管理器中打开工作树：${selected.worktree_path}`,
-                  onClick: () => openDeliverable({path: selected.worktree_path}, 'reveal'),
-                }, '打开资源管理器'),
-                !archived && h(Button, {
-                  type: 'button', size: 'sm', 'aria-haspopup': 'dialog',
-                  onClick: () => setSideChatId(selected.id),
-                }, '侧边聊天'),
-                (selected.executor_kind || archived) && h(SegmentedControl, {
-                  className:'ma-view-switch',size:'md',items:[{value:'conversation',label:'对话'},{value:'collab',label:'协作工作台'},{value:'setup',label:'执行器设置'}],
-                  value:view,onValueChange:changeView,'aria-label':'主 Agent 页面',
-                })),
+                h('div', {className:'ma-session-tools'},
+                  h(SegmentedControl, {
+                    className:'ma-view-switch',size:'md',
+                    items: selected.executor_kind || archived
+                      ? [{value:'conversation',label:'对话'},{value:'collab',label:'协作工作台'},{value:'setup',label:'执行器设置'}]
+                      : [{value:'setup',label:'选择执行器'},{value:'collab',label:'协作工作台'}],
+                    value:view,onValueChange:changeView,'aria-label':'主 Agent 页面',
+                  }),
+                  !archived && h('button', {
+                    type: 'button', className: 'ma-icon-btn', 'aria-label': '侧边聊天', title: '侧边聊天', 'aria-haspopup': 'dialog',
+                    onClick: () => setSideChatId(selected.id),
+                  }, Icon(CHAT_ICON)),
+                  h('details', {className: 'ma-head-more', ref: headMoreRef},
+                    h('summary', {'aria-label': '更多操作', title: '更多操作'}, Icon(MORE_ICON)),
+                    h('div', {className: 'ma-head-more-menu'},
+                      selected.workspace_exists && h(Button, {
+                        type: 'button', size: 'sm', title: `在文件资源管理器中打开工作树：${selected.worktree_path}`,
+                        onClick: () => openDeliverable({path: selected.worktree_path}, 'reveal'),
+                      }, '打开资源管理器'),
+                      h(Button, {type: 'button', size: 'sm', onClick: () => toggleRebind()}, rebindOpen ? '收起换绑' : '换绑 Worktree'),
+                      h(Button, {type: 'button', size: 'sm', variant: 'outline', disabled: deleteBusy, onClick: () => deleteSession(false)}, '删除会话'))))),
               selected.can_cleanup && h('section', {className: 'ma-panel ma-release'},
                 h('div', null, h('strong', null, '已完成工作树'),
                   h('p', null, '清除后移除目录及 Git 工作树登记，删除全部本地内容，保留 Git 分支。')),
@@ -3193,7 +3293,7 @@ export function createMainAgents(React, glass, Choice) {
               selected.workspace_released && h('div', {className: 'ma-notice success'}, '工作树已清理，分支与会话记录已保留。'),
               selected.workspace_released && selected.can_clear_conversation && h('section', {className: 'ma-panel ma-release'},
                 h('div', null, h('strong', null, '已完成对话'),
-                  h('p', null, '对应工作树已经删除。清除后对话记录不可恢复。')),
+                  h('p', null, '工作树已删除，清除后不可恢复。')),
                 h(Button, {
                   size: 'sm',
                   variant: 'outline',
@@ -3202,7 +3302,7 @@ export function createMainAgents(React, glass, Choice) {
                 }, agentActions[selected.id] === 'clear' ? '清除中…' : '清除对话')),
               !selected.workspace_released && selected.workspace_exists === false && h('div', {className: 'ma-workspace-missing', role: 'alert'},
                 h('div', null,
-                  h('strong', null, '当前绑定的 Worktree 目录已不存在，发送消息将会报错。')),
+                  h('strong', null, '绑定 Worktree 已不存在')),
                 h('div', {className: 'ma-missing-actions'},
                   h(Button, {type: 'button', size: 'sm', onClick: () => toggleRebind(true)}, '换绑 Worktree'),
                   h(Button, {type: 'button', size: 'sm', variant: 'outline', disabled: deleteBusy, onClick: () => deleteSession(false)}, '删除会话'),
@@ -3212,7 +3312,7 @@ export function createMainAgents(React, glass, Choice) {
                   h('div', null,
                     h('span', {className: 'ma-panel-index'}, 'WB'),
                     h('h3', null, '换绑 Worktree'),
-                    h('p', null, '选择本仓库内其他可用的 Git Worktree，或手动输入完整路径。')),
+                    h('p', null, '选择可用 Worktree 或输入路径')),
                   h(Button, {type: 'button', size: 'sm', onClick: () => toggleRebind(false)}, '关闭')),
                 rebindLoading && h('div', {className: 'ma-loading'}, '正在读取仓库内可用 Worktree…'),
                 !rebindLoading && rebindData && h('div', {className: 'ma-rebind-content'},
@@ -3256,7 +3356,9 @@ export function createMainAgents(React, glass, Choice) {
                       }, rebindBusy ? '换绑中…' : '确认换绑'))))),
               detailLoading && !detail && h('div', {className:'ma-loading'}, '正在读取会话…'),
               h('details', {key:'info-'+selected.id,className:'ma-session-info'},
-                h('summary', null, '需求与工作区',h('span', null, requirement.detail || leafName(selected.worktree_path))),
+                h('summary', null,
+                  h('strong', {className: 'ma-session-info-title'}, '需求与工作区'),
+                  h('span', null, requirement.detail || leafName(selected.worktree_path))),
                 h('div', {className: 'ma-context-grid'},
                   h('article', {className: 'ma-context-card'},
                     h('span', null, '需求'),
@@ -3272,8 +3374,8 @@ export function createMainAgents(React, glass, Choice) {
                     h('p', {className: 'ma-context-branch'}, '分支 ', workspace.branch || selected.branch)),
                   h('article', {className: 'ma-context-card'},
                     h('span', null, '协调边界'),
-                    h('strong', null, '主 Agent 拆解、派发并整合结果'),
-                    h('p', null, '子任务按路由分派。未经明确授权，不提交、推送或合并。'),
+                    h('strong', null, '主 Agent 协调'),
+                    h('p', null, '按路由派发子任务，未经授权不提交或推送。'),
                     h('p', {className: 'ma-context-branch'}, '已注入 ',
                       executors.cli.length, ' 个执行器能力'))),
 
@@ -3298,9 +3400,7 @@ export function createMainAgents(React, glass, Choice) {
                     ? h('code', {title: selected.external_session_id}, selected.external_session_id)
                     : h('em', null, '下一条消息将创建或确认外部会话'))),
                 h('div', {className:'ma-info-actions'},
-                  h('span', null, '需求 ',selected.requirement_id.slice(0,8),' · 基准 ',selected.base_commit.slice(0,8)),
-                  h(Button, {type:'button',size:'sm',onClick:()=>toggleRebind()}, rebindOpen?'收起换绑':'换绑 Worktree'),
-                  h(Button, {type:'button',size:'sm',variant:'outline',disabled:deleteBusy,onClick:()=>deleteSession(false)}, '删除会话'))),
+                  h('span', null, '需求 ',selected.requirement_id.slice(0,8),' · 基准 ',selected.base_commit.slice(0,8)))),
               view === 'setup' && h(SessionSetup, {
                 key:selected.id, agent:selected,executors,disabled:busy || archived,saving:selectionBusy,
                 onChoose:chooseExecutor,onBack:()=>changeView('conversation'),
@@ -3309,8 +3409,6 @@ export function createMainAgents(React, glass, Choice) {
                 refreshingCliId,
               }),
               view === 'conversation' && h('section', {className: 'ma-panel ma-chat-panel'},
-                h('div', {className: 'ma-panel-head'},
-                  h('strong', {className:'ma-chat-mode'}, modeLabel(selected))),
                 selected.local_accepted_at && h('div', {className: 'ma-accept-notice'},
                   h('span', null, waitingForPr
                     ? '已 Commit 本地改动；可继续 Commit 补充提交，或点击 PR 进入待合并'
@@ -3617,7 +3715,7 @@ export function createMainAgents(React, glass, Choice) {
                         title: '上传附件（图片、PDF、DOCX、PPTX、XLSX、CSV、TXT，单文件 ≤ 20 MB，最多 10 个）',
                         onClick: () => fileInputRef.current?.click(),
                       },
-                        h('span', {className: 'ma-attach-icon', 'aria-hidden': 'true'}, '📎'),
+                        h('span', {className: 'ma-attach-icon', 'aria-hidden': 'true'}, Icon(CLIP_ICON, 15)),
                         h('span', null, draftAttachments.length ? `附件 ${draftAttachments.length}/${MAX_ATTACHMENTS_PER_MESSAGE}` : '上传附件')),
                       h('span', {className: 'ma-composer-tip'}, draft.length
                         ? draft.length + ' / 12000 · Enter 发送 · Ctrl + Enter 排队'
@@ -3652,6 +3750,7 @@ export function createMainAgents(React, glass, Choice) {
                         }, sending ? '发送中…' : draftAttachments.some(a => a._uploading) ? '附件上传中…' : busy ? (liveSteer ? '直接接续发送' : '发送补充消息') : '发送给主 Agent'
                 )))))))),
       previewImage && h(Modal, {
+        className: 'fp-dialog ma-preview-dialog',
         open: true,
         title: previewImage.filename || '图片预览',
         closeButton: true,
@@ -3659,9 +3758,9 @@ export function createMainAgents(React, glass, Choice) {
         onOpenChange: open => { if (!open) setPreviewImage(null) },
         footer: h('div', {className: 'ma-preview-footer'},
           h('span', null, previewImage.meta || ''),
-          h('button', {
+          h(Button, {
             type: 'button',
-            className: 'ma-preview-download',
+            size: 'sm',
             onClick: () => downloadAuthorizedAttachment(previewImage.url, previewImage.filename).catch(err => setError(err.message || '下载原图失败')),
           }, '下载原图')),
       },
@@ -3670,7 +3769,7 @@ export function createMainAgents(React, glass, Choice) {
       selected && sideChatId === selected.id && !archived && h(SideChat, {
         key: selected.id, agent: selected, apiReady: sideChatApiReady, onClose: () => setSideChatId(''),
       }),
-      commitOpen && h(Modal, {open:true, title:'Commit 改动', closeButton:true, dismissible:true, onOpenChange: open => { if (!open) closePreview('commit', selectedId) }, footer:h('div', {className:'ma-accept-modal-actions'},
+      commitOpen && h(Modal, {className:'fp-dialog ma-commit-dialog', open:true, title:'Commit 改动', closeButton:true, dismissible:true, onOpenChange: open => { if (!open) closePreview('commit', selectedId) }, footer:h('div', {className:'ma-accept-modal-actions'},
         h(Button, {type:'button', disabled:commitBusy, onClick:() => closePreview('commit', selectedId)}, '取消'),
         h(Button, {type:'submit', form:'ma-commit-form', variant:'filled', disabled:commitBusy || !commitForm.title.trim() || (commitMainWorktree && !commitConfirmed)}, commitBusy ? '提交中…' : '确认 Commit'))},
         h('div', {className:'ma-accept-source'},
@@ -3688,7 +3787,7 @@ export function createMainAgents(React, glass, Choice) {
           h('p', {className:'ma-accept-source'}, commitMainWorktree
             ? `将提交仓库主工作树中的全部未提交改动到 ${selected.branch}。`
             : `提交到 ${selected.branch}，只包含当前需求工作树中的改动。`))),
-      acceptOpen && h(Modal, {open:true, title:acceptPreview?.matched ? '更新并绑定 PR' : '创建 PR', closeButton:true, dismissible:true, onOpenChange: open => { if (!open) closePreview('accept', selectedId) }, footer:h('div', {className:'ma-accept-modal-actions'},
+      acceptOpen && h(Modal, {className:'fp-dialog ma-accept-dialog', open:true, title:acceptPreview?.matched ? '更新并绑定 PR' : '创建 PR', closeButton:true, dismissible:true, onOpenChange: open => { if (!open) closePreview('accept', selectedId) }, footer:h('div', {className:'ma-accept-modal-actions'},
         h(Button, {type:'button', disabled:acceptBusy, onClick:() => closePreview('accept', selectedId)}, '取消'),
         h(Button, {type:'submit', form:'ma-accept-form', variant:'filled', disabled:acceptBusy || !acceptForm.pr_title.trim()}, acceptBusy ? '处理中…' : acceptPreview?.matched ? '更新并绑定 PR' : '创建 PR'))},
         h('div', {className:'ma-accept-source'},
@@ -3727,6 +3826,7 @@ export function createMainAgents(React, glass, Choice) {
             setNotice('已复制路径：' + path)
             setDeliverableMenu(null)
           },
-        }, '复制完整路径')))
+        }, '复制完整路径')),
+      confirmDialog)
   }
 }

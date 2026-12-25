@@ -85,9 +85,9 @@ S1 在本机 CLI 可启动且连接可用时预选 `codex_aliyun`。临时 App S
 
 FlowPilot 采用 **本地优先（Local-First）、单机一体化** 架构，每位开发者在各自电脑的 `127.0.0.1` 上独立运行完整系统：
 
-- **Frontend (`frontend/dist/`)**：基于 Glisse 液态玻璃体系与 React Flow 画布构建的浅色工作台界面。外壳与交互层（`shell.js/css`、`paper.css`、`motion.css`、`rail.js/css`、`controls.js/css`、`toolbar.js`、`sky.js`、`press.js`）为清晰可读的纯文本模块，由后端直接静态托管。
+- **Frontend (`frontend/dist/`)**：基于 Glisse 液态玻璃体系与 React Flow 画布构建的浅色工作台界面。外壳与交互层（`shell.js/css`、`paper.css`、`motion.css`、`rail.js/css`、`controls.js/css`、`toolbar.js`、`sky.js`、`press.js`）为清晰可读的纯文本模块，由后端直接静态托管；最后加载的 `unify.css` 统一定义 `--ui-glass-*` 玻璃令牌与按钮、弹窗、输入、Choice 和原生控件的材质，分段控件、搜索框和下拉分别复用 Glisse `SegmentedControl`、`SearchField` 与 `controls.js` 的 `Choice`，协作工作台与需求分析共用液态玻璃点格画布，规范见 [UI-STANDARD](UI-STANDARD.md)。
 - **Backend (`backend/`)**：基于 Python 3.12 + FastAPI + Pydantic v2 + SQLite 构建，提供项目管理、文档解析、DAG 图编译与并发执行、多角色评审 Agent 调度与 DeepSeek 智能规划接口。
-- **Desktop (`desktop/`)**：基于 Windows .NET WinForms + WebView2 的轻量高清桌面壳（已开启 Per-Monitor V2 High-DPI 感知并内嵌品牌图标），通过 `desktop/host.py` 启动本地随机端口后端并加载 `frontend/dist/`。
+- **Desktop (`desktop/`)**：基于 Windows .NET WinForms + WebView2 的轻量高清桌面壳（已开启 Per-Monitor V2 High-DPI 感知并内嵌品牌图标），通过 `desktop/host.py` 启动本地随机端口后端并加载 `frontend/dist/`；启动器读取服务标准输出时忽略日志与通知行，只在解析并校验出合法 HTTP(S) URI 后加载 WebView2。
 
 ---
 
@@ -213,6 +213,7 @@ FlowPilot 采用 **本地优先（Local-First）、单机一体化** 架构，�
 ### 3.6 跨模块与扩展设计约束
 
 - **模块边界即数据所有权边界**：前端外壳、工作台、协作页面、领域模块与外部适配器分层；每个模块负责自身校验、持久化和状态转换。跨模块通过领域 API/服务或明确适配层交互，不直接读写其他模块的内部 SQLite 表或内部字段。
+- **前端 UI 统一与控件复用**：全局玻璃令牌与公共控件兜底集中在最后加载的 `frontend/dist/unify.css`，页面样式只保留布局与尺寸，不复制或重绘 Glisse 材质，也不隐藏 `.lg-drawn` 或覆盖 `--lg-rim`；分段控件、搜索框和下拉分别复用 Glisse `SegmentedControl`、`SearchField` 与 `controls.js` 的 `Choice`，禁止新增原生 `<select>`；`frontend/dist/vendor/glisse.js` 由生成脚本产出，禁止手改。规范见 [UI-STANDARD.md](UI-STANDARD.md)。
 - **复用与职责分离**：通用工作台与开发协作共用项目、上下文、模型/密钥和执行底座，但不把现有文档评审 Agent 改造成开发 Agent，也不重复实现已有 Git/Worktree 操作；新能力优先独立模块、适配层或清晰扩展点，避免继续膨胀超大文件。
 - **本地优先与共享显式**：本地工作台在无外部服务时仍可运行；共享需求、PR/Checks 和合并队列必须有明确共享数据源或协调者，外部系统（GitHub Issues/Projects、PR/Checks、CLI Harness、队列协调器）放在可替换适配器后，便于 mock/fake 测试。同步失败保留待同步标记和重试入口，不伪造成功状态，不把个人 SQLite 当多人数据库。
 - **W0 核心对象与不变量**：至少固定“项目 / 需求 / 工作包绑定（需求 ↔ 分支 ↔ Worktree ↔ Agent 会话 ↔ PR ↔ 测试记录）/ 测试记录 / 队列项”概念，字段名由实现决定。一个需求同一时刻对应一个负责人、一个开发分支、一个活跃 Worktree 和一个 PR（人工改绑需留历史）；需求状态只允许 `未做 / 在做 / PR 待审 / 等待合并 / 已合并`，失败退回 `在做`。
