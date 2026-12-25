@@ -9,6 +9,7 @@ from urllib.parse import quote
 
 import github_pr
 import git_tree
+import sqlite_runtime
 
 
 APPROVED_LABEL = "fp:approved"
@@ -327,6 +328,7 @@ def pull_issues(conn, repo_path, remote="upstream"):
     token, _ = _connection(conn)
     info = repo_info(repo_path, remote)
     cards = []
+    sqlite_runtime.release_write_transaction(conn, "同步 GitHub Issue 列表")
     with github_pr._make_client(token) as client:
         for page in range(1, MAX_PAGES + 1):
             batch = github_pr._request_json(
@@ -348,6 +350,7 @@ def pull_issue(conn, repo_path, card, remote="upstream"):
     """Fetch the latest remote state of one linked GitHub Issue."""
     token, _ = _connection(conn)
     info = _issue_repo_info(repo_path, card, remote)
+    sqlite_runtime.release_write_transaction(conn, "读取 GitHub Issue 状态")
     number = int(card.get("github_number") or 0)
     if number <= 0:
         raise github_pr.GitHubError("这条需求没有关联 GitHub Issue。", 409, "not_linked")
@@ -362,6 +365,7 @@ def create_issue(conn, repo_path, card, remote="upstream"):
     token, _ = _connection(conn)
     info = repo_info(repo_path, remote)
     payload = issue_payload(card)
+    sqlite_runtime.release_write_transaction(conn, "创建 GitHub Issue")
     with github_pr._make_client(token) as client:
         _ensure_labels(client, token, info, payload["labels"])
         raw = github_pr._request_json(
@@ -373,6 +377,7 @@ def create_issue(conn, repo_path, card, remote="upstream"):
 def update_issue(conn, repo_path, card, remote="upstream"):
     token, _ = _connection(conn)
     info = _issue_repo_info(repo_path, card, remote)
+    sqlite_runtime.release_write_transaction(conn, "同步 GitHub Issue 状态")
     number = int(card.get("github_number") or 0)
     if number <= 0:
         raise github_pr.GitHubError("这条需求没有关联 GitHub Issue。", 409, "not_linked")
@@ -389,6 +394,7 @@ def update_issue(conn, repo_path, card, remote="upstream"):
 def _set_issue_state(conn, repo_path, card, state, remote="upstream"):
     token, _ = _connection(conn)
     info = _issue_repo_info(repo_path, card, remote)
+    sqlite_runtime.release_write_transaction(conn, "更新 GitHub Issue 开关状态")
     number = int(card.get("github_number") or 0)
     if number <= 0:
         raise github_pr.GitHubError("这条需求没有关联 GitHub Issue。", 409, "not_linked")

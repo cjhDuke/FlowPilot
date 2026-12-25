@@ -19,6 +19,7 @@ import git_tree
 import providers
 import attachments
 import requirement_attachments
+import sqlite_runtime
 
 Status = Literal["backlog", "doing", "ready", "done"]
 StoredStatus = Literal["backlog", "doing", "ready", "done", "pending_review"]
@@ -378,6 +379,7 @@ def update_requirement_pr(conn, item_id: str, *, status: str | None = None,
         if current.get("source") == "github" and status != current.get("status"):
             synced = github_synced or {}
             if sync_github:
+                sqlite_runtime.release_write_transaction(conn, "同步 GitHub Issue 需求状态")
                 repo = (current.get("project_repo") or current.get("repo") or get_board_settings(conn)["repo"]).strip()
                 remote = board_github_remote(conn, repo)
                 try:

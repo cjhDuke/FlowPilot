@@ -27,6 +27,8 @@ import key_store
 import conversations
 import memory
 import workbench
+import runtime_isolation
+import sqlite_runtime
 import git_tree
 import git_agent
 import github_issues
@@ -317,15 +319,14 @@ def execute_steps(conn, run_id, order, parents, read_file, api_key, memory=None)
 
 
 def create_app(database, *, start_auto_sync=False):
-    database = Path(database)
+    database = runtime_isolation.validate_database_path(database)
     database.parent.mkdir(parents=True, exist_ok=True)
 
     @contextmanager
-    def connect():
-        with closing(sqlite3.connect(database)) as conn, conn:
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA busy_timeout=5000")
-            conn.execute("PRAGMA foreign_keys=ON")
+    def connect(operation="访问 FlowPilot 数据库"):
+        with closing(
+            sqlite_runtime.connect(database, operation=operation, row_factory=True)
+        ) as conn, conn:
             yield conn
 
     claim_locks = {}
@@ -335,7 +336,7 @@ def create_app(database, *, start_auto_sync=False):
         with claim_locks_guard:
             return claim_locks.setdefault(item_id, threading.Lock())
 
-    with connect() as conn:
+    with connect("初始化 FlowPilot 数据库") as conn:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(SCHEMA)
         key_store.init(conn)
@@ -384,6 +385,7 @@ def create_app(database, *, start_auto_sync=False):
 
     app = FastAPI(title="FlowPilot", version="0.4", lifespan=lifespan)
     app.state.connect = connect
+    app.state.database = database
     app.state.run_workers = ThreadPoolExecutor(max_workers=MAX_WORKERS)
     app.state.github_auto_sync = auto_sync
     conversations.register(app, connect)
@@ -1108,7 +1110,6 @@ def app_factory():
     enabled = os.environ.get("FLOWPILOT_GITHUB_AUTO_SYNC", "1").strip().lower() not in {
         "0", "false", "off", "no",
     }
-    return create_app(
-        os.environ.get("FLOWPILOT_DB", ROOT / "data" / "flowpilot.sqlite3"),
-        start_auto_sync=enabled,
-    )
+    database = runtime_isolation.resolve_app_database()
+    print(f"[FlowPilot] 启动数据库 (Database): {database}", flush=True)
+    return create_app(database, start_auto_sync=enabled)

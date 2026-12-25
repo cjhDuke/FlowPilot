@@ -25,6 +25,7 @@ import git_proxy
 import conflict_repo_lock
 import git_tree
 import key_store
+import sqlite_runtime
 
 API_ROOT = "https://api.github.com"
 API_VERSION = "2022-11-28"
@@ -657,6 +658,7 @@ def connection_status(conn, repo=None):
 
 def connect_account(conn, raw_token):
     token = _validate_token(raw_token)
+    sqlite_runtime.release_write_transaction(conn, "连接 GitHub 账号")
     with _make_client(token) as client:
         user = _request_json(client, "GET", "/user", token)
     if not isinstance(user, dict) or not str(user.get("login") or "").strip():
@@ -840,6 +842,7 @@ def configure_upstream(conn, repo, url):
             422, "same_upstream",
         )
     normalized = f"https://github.com/{parsed['full_name']}.git"
+    sqlite_runtime.release_write_transaction(conn, "配置 GitHub upstream 远端")
     with git_tree._repo_lock(git_tree._repo_key(base)):
         exists = "upstream" in git_tree._remote_names(base)
         result = git_tree._run(
@@ -1139,6 +1142,7 @@ def list_pulls(conn, repo=None, state="open", page=1, per_page=50, include_check
     token = _read_connection(conn)
     workspace = _workspace(repo, require_upstream=True)
     info = workspace["base"]
+    sqlite_runtime.release_write_transaction(conn, "读取 GitHub Pull Request 列表")
     with _make_client(token) as client:
         raw = _request_json(
             client, "GET", f"{_repo_path(info)}/pulls", token,
@@ -1293,6 +1297,7 @@ def upstream_branch_status(conn, repo=None, branch="main"):
         check=False,
     )).strip()
     token = _read_connection(conn)
+    sqlite_runtime.release_write_transaction(conn, "查询 GitHub 分支 Pull Request")
     with _make_client(token) as client:
         raw = _request_json(
             client, "GET",
@@ -1332,6 +1337,7 @@ def get_pull(conn, number, repo=None):
     info = workspace["base"]
     root = _repo_path(info)
     path = f"{root}/pulls/{number}"
+    sqlite_runtime.release_write_transaction(conn, "读取 GitHub Pull Request 状态")
     with _make_client(token) as client:
         raw = _request_json(client, "GET", path, token)
         pull = _normalize_pull(raw, include_body=True)
@@ -1411,6 +1417,7 @@ def get_pull_checks(conn, number, repo=None):
     workspace = _workspace(repo, require_upstream=True)
     info = workspace["base"]
     path = f"{_repo_path(info)}/pulls/{number}"
+    sqlite_runtime.release_write_transaction(conn, "读取 GitHub Pull Request 检查")
     with _make_client(token) as client:
         raw = _request_json(client, "GET", path, token)
         pull = _normalize_pull(raw)
@@ -1441,7 +1448,7 @@ def _require_local_branch(base, name):
     return label
 
 
-def _record_pr(conn, base, action, branch, target, before="", after="", message=""):
+def _record_pr(conn, base, action, branch, target, before="", after="", message="", *, strict=False):
     if not base:
         return
     try:
@@ -1450,7 +1457,10 @@ def _record_pr(conn, base, action, branch, target, before="", after="", message=
             branch or "", target or "", before or "", after or "", "",
             (message or "")[:2000],
         )
-    except (sqlite3.Error, git_tree.GitError, OSError):
+    except sqlite3.Error:
+        if strict:
+            raise
+    except (git_tree.GitError, OSError):
         return
 
 
@@ -1469,6 +1479,7 @@ def create_pull(conn, body, *, workspace=None, conflict_guard=None):
     if not title:
         raise GitHubError("请输入 Pull Request 标题。", 422, "empty_title")
     token = _read_connection(conn)
+    sqlite_runtime.release_write_transaction(conn, "创建 GitHub Pull Request")
     pushed = False
     if body.push:
         with git_tree._repo_lock(git_tree._repo_key(base_path)):
@@ -1514,6 +1525,7 @@ def create_pull(conn, body, *, workspace=None, conflict_guard=None):
         head_sha, result["head"]["sha"] or head_sha,
         f"PR #{result['number']} {result['title']}",
     )
+    conn.commit()
     return result
 
 
@@ -1535,6 +1547,7 @@ def update_pull(conn, number, body):
     workspace = _workspace(body.repo, require_upstream=True)
     base_path, info = workspace["path"], workspace["base"]
     token = _read_connection(conn)
+    sqlite_runtime.release_write_transaction(conn, "更新 GitHub Pull Request")
     with _make_client(token) as client:
         raw = _request_json(
             client, "PATCH", f"{_repo_path(info)}/pulls/{number}", token, payload=changes,
@@ -1550,6 +1563,7 @@ def update_pull(conn, number, body):
         result["head"]["sha"], result["merge_commit_sha"],
         f"PR #{number} {result['title']}",
     )
+    conn.commit()
     return result
 
 
@@ -1562,6 +1576,7 @@ def comment_pull(conn, number, body):
     workspace = _workspace(body.repo, require_upstream=True)
     base_path, info = workspace["path"], workspace["base"]
     token = _read_connection(conn)
+    sqlite_runtime.release_write_transaction(conn, "评论 GitHub Pull Request")
     with _make_client(token) as client:
         raw = _request_json(
             client, "POST", f"{_repo_path(info)}/issues/{number}/comments", token,
@@ -1572,6 +1587,7 @@ def comment_pull(conn, number, body):
         conn, base_path, "github-pr-comment", "", f"#{number}", "", "",
         _sanitize_text(text, token, 120),
     )
+    conn.commit()
     return {"number": number, "comment": comment}
 
 
@@ -1692,13 +1708,12 @@ def merge_pull(conn, number, body, *, conflict_guard=None, conflict_repo=''):
         raise GitHubError("目标仓库已变化，请恢复持锁时的 GitHub 远端。", 409, "conflict_lock_repo")
     token = _read_connection(conn)
     path = f"{_repo_path(info)}/pulls/{number}"
+    sqlite_runtime.release_write_transaction(conn, "查询 GitHub Pull Request 合并状态")
     with _make_client(token) as client:
         raw = _request_json(client, "GET", path, token)
         if not isinstance(raw, dict):
             raise GitHubError("GitHub 返回的 Pull Request 信息不完整。", 502, "invalid_response")
         already_merged = bool(raw.get("merged"))
-        if already_merged and not conflict_guard:
-            raise GitHubError(f"PR #{number} 已经合并。", 409, "already_merged")
         if not already_merged and raw.get("state") != "open":
             raise GitHubError("只有打开的 Pull Request 可以合并。", 409, "not_open")
         if not already_merged and raw.get("draft"):
@@ -1761,18 +1776,21 @@ def merge_pull(conn, number, body, *, conflict_guard=None, conflict_repo=''):
     method_label = {"merge": "Merge", "squash": "Squash", "rebase": "Rebase"}.get(
         body.method, body.method,
     )
-    _record_pr(
-        conn, base_path, "github-pr-merge", head_ref, base_ref,
-        head_sha, merged_sha,
-        f"PR #{number} 已合并（{method_label}） · {local_sync.get('message', '')}",
-    )
-    # Only the conflict session may opt into cleanup. Branch names alone are not unique.
-    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='requirement'").fetchone():
-        conn.execute("""
-            UPDATE requirement SET status='done', pr_state='merged', updated=?
-            WHERE pr_number=? AND pr_head=? AND pr_base=?
-              AND COALESCE(NULLIF(repo,''),project_repo)=?
-        """, (datetime.now(timezone.utc).isoformat(), number, head_ref, base_ref, str(base_path)))
+    sqlite_runtime.release_write_transaction(conn, "保存 GitHub PR 合并结果")
+    with sqlite_runtime.short_transaction(conn, "保存 GitHub PR 合并结果"):
+        _record_pr(
+            conn, base_path, "github-pr-merge", head_ref, base_ref,
+            head_sha, merged_sha,
+            f"PR #{number} 已合并（{method_label}） · {local_sync.get('message', '')}",
+            strict=True,
+        )
+        # Only the conflict session may opt into cleanup. Branch names alone are not unique.
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='requirement'").fetchone():
+            conn.execute("""
+                UPDATE requirement SET status='done', pr_state='merged', updated=?
+                WHERE pr_number=? AND pr_head=? AND pr_base=?
+                  AND COALESCE(NULLIF(repo,''),project_repo)=?
+            """, (datetime.now(timezone.utc).isoformat(), number, head_ref, base_ref, str(base_path)))
     worktree_cleanup = {"deleted": False, "reason": "not_requested"}
     return {
         "merged": True,
@@ -1785,6 +1803,7 @@ def merge_pull(conn, number, body, *, conflict_guard=None, conflict_repo=''):
         "local_sync": local_sync,
         "worktree_cleanup": worktree_cleanup,
         "pull": pull,
+        "recovered": already_merged,
     }
 
 

@@ -5,6 +5,7 @@ import time
 from typing import Any, Callable
 
 import cli_agents
+import sqlite_runtime
 from harness.sandbox import diff_worktree_snapshots, snapshot_worktree_status
 from harness.types import HarnessEvent, HarnessResult
 
@@ -287,6 +288,8 @@ def run_cli_harness(
                          "FP_DS_AGENT": agent_id, "FP_DS_TASK": task_id, "FP_DS_TURN": turn_message_id,
                          "FP_DS_ACTOR": actor}
 
+    if conn is not None:
+        sqlite_runtime.release_write_transaction(conn, f"启动 CLI 执行器 {executor_id}")
     before_snap = snapshot_worktree_status(worktree_path)
 
     stdout_lines: list[str] = []

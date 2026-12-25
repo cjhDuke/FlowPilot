@@ -11,14 +11,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import main_agents as ma
 import harness
 import providers
+import sqlite_runtime
 
 
 @contextmanager
 def connect():
     uri = Path(os.environ["FP_DS_DB"]).resolve().as_uri() + "?mode=rw"
-    with closing(sqlite3.connect(uri, uri=True, timeout=15)) as conn, conn:
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys=ON")
+    with closing(sqlite_runtime.connect(
+        uri,
+        operation="DeepSeek CLI 读取或记录冲突状态",
+        row_factory=True,
+        uri=True,
+    )) as conn, conn:
         yield conn
 
 

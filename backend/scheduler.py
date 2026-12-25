@@ -10,12 +10,15 @@ import signal
 import subprocess
 import contextvars
 import queue
+from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Any, Literal
 from pydantic import BaseModel, Field
 from fastapi import FastAPI, HTTPException, Request
+
+import sqlite_runtime
 
 # Context variables for sub-process / execution tracking
 current_queue_id: contextvars.ContextVar[str | None] = contextvars.ContextVar("current_queue_id", default=None)
@@ -43,7 +46,9 @@ def new_queue_id() -> str:
 
 def init_scheduler_tables(db_path: Path):
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(db_path) as conn:
+    with closing(
+        sqlite_runtime.connect(db_path, operation="初始化调度器数据表")
+    ) as conn, conn:
         cursor = conn.cursor()
         cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='wb_task';")
         has_wb_task = cursor.fetchone() is not None
@@ -53,9 +58,13 @@ def init_scheduler_tables(db_path: Path):
         if has_wb_task and not has_wb_queue:
             timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
             backup_path = db_path.parent / f"{db_path.stem}.pre-s4-{timestamp}.sqlite3"
-            with sqlite3.connect(backup_path) as backup_conn:
+            with closing(
+                sqlite_runtime.connect(backup_path, operation="备份调度器升级前数据库")
+            ) as backup_conn, backup_conn:
                 conn.backup(backup_conn)
-            with sqlite3.connect(backup_path) as backup_conn:
+            with closing(
+                sqlite_runtime.connect(backup_path, operation="校验调度器升级备份")
+            ) as backup_conn, backup_conn:
                 c2 = backup_conn.cursor()
                 c2.execute("SELECT name FROM sqlite_master WHERE type='table';")
                 if not c2.fetchall():
@@ -263,8 +272,9 @@ class WorkbenchScheduler:
     def reconcile_uncertain_processes(self) -> int:
         now_str = datetime.now(timezone.utc).isoformat()
         released: list[dict] = []
-        with self._lock, sqlite3.connect(self.db_path) as conn:
-            conn.row_factory = sqlite3.Row
+        with self._lock, closing(
+            sqlite_runtime.connect(self.db_path, operation="核对不确定队列进程")
+        ) as conn, conn:
             rows = conn.execute(
                 """
                 SELECT * FROM wb_queue
@@ -316,7 +326,9 @@ class WorkbenchScheduler:
                     if released:
                         self.dispatch()
                     with self._lock:
-                        with sqlite3.connect(self.db_path) as conn:
+                        with closing(
+                            sqlite_runtime.connect(self.db_path, operation="检查不确定队列进程")
+                        ) as conn, conn:
                             pending = conn.execute(
                                 """
                                 SELECT 1 FROM wb_queue
@@ -353,16 +365,18 @@ class WorkbenchScheduler:
             thread.start()
 
     def get_config(self) -> dict:
-        with self._lock, sqlite3.connect(self.db_path) as conn:
-            conn.row_factory = sqlite3.Row
+        with self._lock, closing(
+            sqlite_runtime.connect(self.db_path, operation="读取调度器配置")
+        ) as conn, conn:
             row = conn.execute("SELECT max_concurrency, updated FROM wb_scheduler_config WHERE id=1").fetchone()
             if not row:
                 return {"max_concurrency": DEFAULT_CONCURRENCY, "updated": ""}
             return {"max_concurrency": row["max_concurrency"], "updated": row["updated"]}
 
     def reconcile_on_startup(self):
-        with self._lock, sqlite3.connect(self.db_path) as conn:
-            conn.row_factory = sqlite3.Row
+        with self._lock, closing(
+            sqlite_runtime.connect(self.db_path, operation="启动时恢复调度队列状态")
+        ) as conn, conn:
             rows = conn.execute(
                 "SELECT * FROM wb_queue WHERE lease != ? AND status IN ('queued', 'running', 'cancelling')",
                 (self.lease,)
@@ -418,7 +432,9 @@ class WorkbenchScheduler:
                 f"max_concurrency must be between {MIN_CONCURRENCY} and {MAX_CONCURRENCY}"
             )
         now_str = datetime.now(timezone.utc).isoformat()
-        with self._lock, sqlite3.connect(self.db_path) as conn:
+        with self._lock, closing(
+            sqlite_runtime.connect(self.db_path, operation="更新调度器并发配置")
+        ) as conn, conn:
             conn.execute(
                 "UPDATE wb_scheduler_config SET max_concurrency=?, updated=? WHERE id=1",
                 (max_concurrency, now_str)
@@ -443,7 +459,9 @@ class WorkbenchScheduler:
                 "stop_fn": stop_fn,
                 "reliable": reliable
             }
-            with sqlite3.connect(self.db_path) as conn:
+            with closing(
+                sqlite_runtime.connect(self.db_path, operation="登记队列子进程")
+            ) as conn, conn:
                 conn.execute(
                     "UPDATE wb_queue SET pid=?, cancel_reliable=? WHERE id=?",
                     (pid, 1 if reliable else 0, queue_id)
@@ -451,7 +469,9 @@ class WorkbenchScheduler:
                 conn.commit()
 
     def is_cancelled(self, queue_id: str) -> bool:
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(
+            sqlite_runtime.connect(self.db_path, operation="检查队列取消状态")
+        ) as conn, conn:
             row = conn.execute("SELECT status FROM wb_queue WHERE id=?", (queue_id,)).fetchone()
             if not row:
                 return False
@@ -507,8 +527,9 @@ class WorkbenchScheduler:
 
     def request_cancel(self, kind: str, item_id: str) -> dict:
         with self._lock:
-            with sqlite3.connect(self.db_path) as conn:
-                conn.row_factory = sqlite3.Row
+            with closing(
+                sqlite_runtime.connect(self.db_path, operation="取消队列任务")
+            ) as conn, conn:
                 # Find latest active queue record for (kind, item_id)
                 row = conn.execute(
                     """
@@ -628,8 +649,9 @@ class WorkbenchScheduler:
                 return self._terminal_result(updated)
 
     def request_cancel_by_queue_id(self, queue_id: str) -> dict:
-        with sqlite3.connect(self.db_path) as conn:
-            conn.row_factory = sqlite3.Row
+        with closing(
+            sqlite_runtime.connect(self.db_path, operation="按队列编号查询取消目标")
+        ) as conn, conn:
             row = conn.execute("SELECT kind, item_id FROM wb_queue WHERE id=?", (queue_id,)).fetchone()
             if not row:
                 raise ValueError(f"队列记录不存在: {queue_id}")
@@ -650,8 +672,9 @@ class WorkbenchScheduler:
         summary: str = "",
     ) -> dict:
         with self._lock:
-            with sqlite3.connect(self.db_path) as conn:
-                conn.row_factory = sqlite3.Row
+            with closing(
+                sqlite_runtime.connect(self.db_path, operation="写入队列任务")
+            ) as conn, conn:
                 if request_id:
                     existing = conn.execute(
                         "SELECT * FROM wb_queue WHERE kind=? AND item_id=? AND request_id=? AND status != 'failed'",
@@ -683,8 +706,9 @@ class WorkbenchScheduler:
 
             self.dispatch()
 
-            with sqlite3.connect(self.db_path) as conn:
-                conn.row_factory = sqlite3.Row
+            with closing(
+                sqlite_runtime.connect(self.db_path, operation="读取已入队任务")
+            ) as conn, conn:
                 row = conn.execute("SELECT * FROM wb_queue WHERE id=?", (queue_id,)).fetchone()
                 return dict(row) if row else {}
 
@@ -697,8 +721,9 @@ class WorkbenchScheduler:
             config = self.get_config()
             max_concurrency = config["max_concurrency"]
 
-            with sqlite3.connect(self.db_path) as conn:
-                conn.row_factory = sqlite3.Row
+            with closing(
+                sqlite_runtime.connect(self.db_path, operation="调度待执行队列任务")
+            ) as conn, conn:
 
                 uncertain_repos = set(
                     row["repository_id"] for row in conn.execute(
@@ -815,7 +840,12 @@ class WorkbenchScheduler:
 
                             def finish_queue_row():
                                 nonlocal effective_status, effective_error
-                                with self._lock, sqlite3.connect(self.db_path) as c_inner:
+                                with self._lock, closing(
+                                    sqlite_runtime.connect(
+                                        self.db_path,
+                                        operation="保存队列任务最终状态",
+                                    )
+                                ) as c_inner, c_inner:
                                     cur = c_inner.cursor()
                                     cur.execute("SELECT status, error FROM wb_queue WHERE id=?", (qid,))
                                     row = cur.fetchone()
@@ -901,8 +931,9 @@ def build_overview(db_path: Path) -> dict:
             "recent_results": [],
         }
 
-    with sqlite3.connect(db_path) as conn:
-        conn.row_factory = sqlite3.Row
+    with closing(
+        sqlite_runtime.connect(db_path, operation="汇总调度器概览")
+    ) as conn, conn:
         
         cfg = conn.execute("SELECT max_concurrency FROM wb_scheduler_config WHERE id=1").fetchone()
         max_c = cfg["max_concurrency"] if cfg else DEFAULT_CONCURRENCY
