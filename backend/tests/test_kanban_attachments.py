@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import json
 import sqlite3
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -54,6 +55,19 @@ def create_card(client: TestClient, title: str = "带图需求") -> dict:
     response = client.post("/api/kanban", json={"title": title})
     assert response.status_code == 201, response.text
     return response.json()
+
+
+def create_card_with_attachments(
+    client: TestClient,
+    files: list[tuple[str, bytes, str]],
+    payload: dict | None = None,
+):
+    data = {"payload": json.dumps(payload or {"title": "带附件需求"}, ensure_ascii=False)}
+    return client.post(
+        "/api/kanban/create-with-attachments",
+        data=data,
+        files=[("files", (filename, content, mime)) for filename, content, mime in files],
+    )
 
 
 def test_requirement_image_upload_list_view_download_and_delete(env):
@@ -334,3 +348,211 @@ def test_clear_trash_removes_attachments_only_for_selected_board(env):
             conn, other["id"], other_item["id"]
         ) is not None
     assert client.post(f"/api/kanban/{target['id']}/restore").status_code == 404
+
+
+def test_create_card_with_attachments_saves_card_and_attachments_together(env):
+    client = env["client"]
+    image = png_bytes()
+    payload = {
+        "title": "新建时上传附件",
+        "detail": "保存需求时一并上传",
+        "status": "doing",
+        "priority": "high",
+        "assignee": "Codex",
+        "tags": ["附件", "看板"],
+        "project_repo": "D:/boards/create-with-attachments",
+    }
+    response = create_card_with_attachments(
+        client,
+        [
+            ("界面草图.png", image, "image/png"),
+            ("验收说明.txt", "保存时上传".encode(), "text/plain"),
+        ],
+        payload,
+    )
+    assert response.status_code == 201, response.text
+    card = response.json()
+    assert card["title"] == "新建时上传附件"
+    assert card["detail"] == "保存需求时一并上传"
+    assert card["status"] == "doing"
+    assert card["priority"] == "high"
+    assert card["assignee"] == "Codex"
+    assert card["tags"] == ["附件", "看板"]
+    assert card["project_repo"] == "D:/boards/create-with-attachments"
+    assert [item["filename"] for item in card["attachments"]] == ["界面草图.png", "验收说明.txt"]
+    image_item, text_item = card["attachments"]
+    assert image_item["kind"] == "image"
+    assert image_item["summary"]["width"] == 40
+    assert image_item["summary"]["height"] == 24
+    assert "storage_path" not in image_item
+    assert client.get(image_item["url"]).content == image
+    assert client.get(text_item["url"]).content == "保存时上传".encode()
+
+    listing = client.get("/api/kanban").json()
+    assert [item["id"] for item in listing] == [card["id"]]
+    assert [item["id"] for item in listing[0]["attachments"]] == [
+        image_item["id"],
+        text_item["id"],
+    ]
+    assert client.get(f"/api/kanban/{card['id']}/attachments").json()["count"] == 2
+
+
+@pytest.mark.parametrize(
+    ("filename", "content", "message"),
+    [
+        ("bad.exe", b"MZ", "不支持的文件类型"),
+        ("legacy.doc", b"fake", "旧版 Office"),
+        ("empty.txt", b"", "内容为空"),
+        ("fake.png", b"not an image", "图片文件无效"),
+        ("mismatch.png", png_bytes(image_format="JPEG"), "扩展名不匹配"),
+    ],
+)
+def test_create_card_with_attachments_rejects_invalid_file_without_creating_card(
+    env,
+    filename,
+    content,
+    message,
+):
+    client = env["client"]
+    response = create_card_with_attachments(
+        client,
+        [
+            ("valid.txt", b"valid", "text/plain"),
+            (filename, content, "application/octet-stream"),
+        ],
+        {"title": "不应创建"},
+    )
+    assert response.status_code == 400, response.text
+    assert message in response.json()["detail"]
+    assert client.get("/api/kanban").json() == []
+    assert list(env["attachment_dir"].rglob("*")) == []
+    with env["connect"]() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM requirement").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM requirement_attachment").fetchone()[0] == 0
+
+
+def test_create_card_with_attachments_enforces_size_batch_and_count_limits(env, monkeypatch):
+    client = env["client"]
+
+    monkeypatch.setattr(attachments, "MAX_FILE_SIZE_BYTES", 64)
+    oversized = create_card_with_attachments(
+        client,
+        [("large.txt", b"x" * 65, "text/plain")],
+        {"title": "单文件超限"},
+    )
+    assert oversized.status_code == 413, oversized.text
+    assert client.get("/api/kanban").json() == []
+    monkeypatch.setattr(attachments, "MAX_FILE_SIZE_BYTES", 20 * 1024 * 1024)
+
+    monkeypatch.setattr(requirement_attachments, "MAX_UPLOAD_BATCH_BYTES", 20)
+    batched = create_card_with_attachments(
+        client,
+        [
+            ("a.txt", b"x" * 15, "text/plain"),
+            ("b.txt", b"y" * 6, "text/plain"),
+        ],
+        {"title": "批次超限"},
+    )
+    assert batched.status_code == 413, batched.text
+    assert "单次上传总量" in batched.json()["detail"]
+    monkeypatch.setattr(requirement_attachments, "MAX_UPLOAD_BATCH_BYTES", 80 * 1024 * 1024)
+
+    monkeypatch.setattr(requirement_attachments, "MAX_ATTACHMENTS_PER_REQUIREMENT", 2)
+    too_many = create_card_with_attachments(
+        client,
+        [
+            ("a.txt", b"one", "text/plain"),
+            ("b.txt", b"two", "text/plain"),
+            ("c.txt", b"three", "text/plain"),
+        ],
+        {"title": "数量超限"},
+    )
+    assert too_many.status_code == 400, too_many.text
+    assert "最多保留 2 个附件" in too_many.json()["detail"]
+    assert client.get("/api/kanban").json() == []
+    assert list(env["attachment_dir"].rglob("*")) == []
+
+
+def test_create_card_with_attachments_rejects_invalid_payload(env):
+    client = env["client"]
+    response = client.post(
+        "/api/kanban/create-with-attachments",
+        data={"payload": json.dumps({"title": ""})},
+        files=[("files", ("ok.txt", b"ok", "text/plain"))],
+    )
+    assert response.status_code == 422, response.text
+    assert client.get("/api/kanban").json() == []
+    assert list(env["attachment_dir"].rglob("*")) == []
+
+
+def test_create_card_with_attachments_validates_files_before_creating_card(env, monkeypatch):
+    client = env["client"]
+    called = {"create": False}
+
+    def unexpected_create(conn, body):
+        called["create"] = True
+        raise AssertionError("附件校验失败时不应创建需求。")
+
+    monkeypatch.setattr(kanban, "_create_card_record", unexpected_create)
+    response = create_card_with_attachments(
+        client,
+        [("bad.exe", b"MZ", "application/octet-stream")],
+        {"title": "不应创建"},
+    )
+    assert response.status_code == 400, response.text
+    assert called["create"] is False
+
+
+def test_create_card_with_attachments_rolls_back_card_and_files_when_storage_fails(
+    env,
+    monkeypatch,
+):
+    client = env["client"]
+    original = requirement_attachments._persist
+    calls = {"count": 0}
+
+    def flaky_persist(conn, requirement_id, validated, content):
+        calls["count"] += 1
+        if calls["count"] == 2:
+            raise OSError("模拟写入失败")
+        return original(conn, requirement_id, validated, content)
+
+    monkeypatch.setattr(requirement_attachments, "_persist", flaky_persist)
+    with pytest.raises(OSError, match="模拟写入失败"):
+        create_card_with_attachments(
+            client,
+            [
+                ("first.txt", b"first", "text/plain"),
+                ("second.txt", b"second", "text/plain"),
+            ],
+            {"title": "失败回滚"},
+        )
+    assert client.get("/api/kanban").json() == []
+    assert not [path for path in env["attachment_dir"].rglob("*") if path.is_file()]
+    with env["connect"]() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM requirement").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM requirement_attachment").fetchone()[0] == 0
+
+
+def test_existing_attachment_upload_and_delete_still_work_after_creation(env):
+    client = env["client"]
+    created = create_card_with_attachments(
+        client,
+        [("first.txt", b"first", "text/plain")],
+        {"title": "继续上传"},
+    ).json()
+    assert len(created["attachments"]) == 1
+
+    uploaded = client.post(
+        f"/api/kanban/{created['id']}/attachments",
+        files={"files": ("second.txt", b"second", "text/plain")},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    assert client.get(f"/api/kanban/{created['id']}/attachments").json()["count"] == 2
+
+    deleted = client.delete(
+        f"/api/kanban/{created['id']}/attachments/{created['attachments'][0]['id']}"
+    )
+    assert deleted.status_code == 200
+    remaining = client.get(f"/api/kanban/{created['id']}/attachments").json()["attachments"]
+    assert [item["filename"] for item in remaining] == ["second.txt"]

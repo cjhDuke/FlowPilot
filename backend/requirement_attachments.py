@@ -261,18 +261,19 @@ def _remove_file(path: Path) -> None:
         pass
 
 
-def save_many(
-    conn: sqlite3.Connection,
-    requirement_id: str,
+def validate_uploads(
     uploads: list[tuple[str, bytes]],
-) -> list[dict]:
+    *,
+    existing_count: int = 0,
+    max_files: int | None = None,
+) -> list[tuple[dict, bytes]]:
     if not uploads:
         raise ValueError("请选择要上传的附件。")
-    if len(uploads) > MAX_FILES_PER_UPLOAD:
-        raise ValueError(f"单次最多上传 {MAX_FILES_PER_UPLOAD} 个附件。")
-    current = count_for_requirement(conn, requirement_id)
-    if current + len(uploads) > MAX_ATTACHMENTS_PER_REQUIREMENT:
-        remaining = max(0, MAX_ATTACHMENTS_PER_REQUIREMENT - current)
+    file_limit = MAX_FILES_PER_UPLOAD if max_files is None else max_files
+    if len(uploads) > file_limit:
+        raise ValueError(f"单次最多上传 {file_limit} 个附件。")
+    if existing_count + len(uploads) > MAX_ATTACHMENTS_PER_REQUIREMENT:
+        remaining = max(0, MAX_ATTACHMENTS_PER_REQUIREMENT - existing_count)
         raise ValueError(f"每条需求最多保留 {MAX_ATTACHMENTS_PER_REQUIREMENT} 个附件，当前还可上传 {remaining} 个。")
 
     validated_items: list[tuple[dict, bytes]] = []
@@ -284,7 +285,14 @@ def save_many(
             limit = MAX_UPLOAD_BATCH_BYTES // (1024 * 1024)
             raise AttachmentTooLarge(f"单次上传总量不能超过 {limit} MB。")
         validated_items.append((validated, content))
+    return validated_items
 
+
+def persist_validated(
+    conn: sqlite3.Connection,
+    requirement_id: str,
+    validated_items: list[tuple[dict, bytes]],
+) -> list[dict]:
     records: list[dict] = []
     try:
         for validated, content in validated_items:
@@ -293,7 +301,21 @@ def save_many(
         for record in records:
             _remove_file(Path(str(record["storage_path"])))
         raise
+    return records
+
+
+def public_items(records: list[dict]) -> list[dict]:
     return [_public_item(record) for record in records]
+
+
+def save_many(
+    conn: sqlite3.Connection,
+    requirement_id: str,
+    uploads: list[tuple[str, bytes]],
+) -> list[dict]:
+    current = count_for_requirement(conn, requirement_id)
+    validated_items = validate_uploads(uploads, existing_count=current)
+    return public_items(persist_validated(conn, requirement_id, validated_items))
 
 
 def delete_record(

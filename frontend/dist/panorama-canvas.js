@@ -2,11 +2,22 @@ let canvasSequence = 0
 
 const NODE_WIDTH = 224
 const NODE_HEIGHT = 104
-const NODE_GAP_X = 34
-const STAGE_GAP_Y = 176
-const STAGE_CHIP_X = 26
-const STAGE_CHIP_WIDTH = 102
-const STAGE_CHIP_PARALLEL_WIDTH = 158
+const NODE_GAP_X = 30
+const BRANCH_COLUMNS = 2
+const BRANCH_GAP_X = 88
+const BRANCH_PAD_X = 16
+const BRANCH_MODULE_GAP_X = 28
+const SUBROW_GAP_Y = 32
+const STAGE_GAP_Y = 96
+const MODULE_ROW_GAP_Y = 96
+const GOAL_ROW_GAP_Y = 96
+const STAGE_TOP_GAP_Y = 96
+const STAGE_GUTTER_X = 232
+const MIN_WORLD_WIDTH = 800
+const TOP_PAD = 48
+const WORLD_SIDE_PAD = 56
+const ROUTE_RIGHT_PAD = 92
+const HIERARCHY_SPINE_OFFSET = 26
 const MIN_ZOOM = 0.2
 const MAX_ZOOM = 2.4
 
@@ -47,7 +58,7 @@ function positionKey(id) {
   return `${typeof id}:${String(id)}`
 }
 
-function normalizeNodes(nodes) {
+export function normalizeNodes(nodes) {
   const source = Array.isArray(nodes) ? nodes : []
   const seen = new Set()
   const result = []
@@ -69,122 +80,1001 @@ function normalizeNodes(nodes) {
   return result
 }
 
-function createAutoLayout(nodes) {
-  const byId = new Map(nodes.map(node => [node.id, node]))
-  const depthMemo = new Map()
+function cleanPoints(points) {
+  const deduped = []
+  for (const point of points) {
+    const last = deduped[deduped.length - 1]
+    if (!last || Math.abs(last.x - point.x) > 0.05 || Math.abs(last.y - point.y) > 0.05) {
+      deduped.push({ x: point.x, y: point.y })
+    }
+  }
+  if (deduped.length <= 2) return deduped
+  const compact = [deduped[0]]
+  for (let index = 1; index < deduped.length - 1; index += 1) {
+    const prev = compact[compact.length - 1]
+    const current = deduped[index]
+    const next = deduped[index + 1]
+    const sameX = Math.abs(prev.x - current.x) < 0.05 && Math.abs(current.x - next.x) < 0.05
+    const sameY = Math.abs(prev.y - current.y) < 0.05 && Math.abs(current.y - next.y) < 0.05
+    if (sameX || sameY) continue
+    compact.push(current)
+  }
+  compact.push(deduped[deduped.length - 1])
+  return compact
+}
+
+export function roundedPath(points, radius = 9) {
+  const pts = cleanPoints(points)
+  if (pts.length < 2) return ''
+  const fixed = value => Math.round(value * 10) / 10
+  let path = `M ${fixed(pts[0].x)} ${fixed(pts[0].y)}`
+  for (let index = 1; index < pts.length - 1; index += 1) {
+    const prev = pts[index - 1]
+    const current = pts[index]
+    const next = pts[index + 1]
+    const lengthPrev = Math.hypot(current.x - prev.x, current.y - prev.y)
+    const lengthNext = Math.hypot(next.x - current.x, next.y - current.y)
+    const corner = Math.min(radius, lengthPrev / 2, lengthNext / 2)
+    if (corner < 0.5) {
+      path += ` L ${fixed(current.x)} ${fixed(current.y)}`
+      continue
+    }
+    const inX = current.x - ((current.x - prev.x) / lengthPrev) * corner
+    const inY = current.y - ((current.y - prev.y) / lengthPrev) * corner
+    const outX = current.x + ((next.x - current.x) / lengthNext) * corner
+    const outY = current.y + ((next.y - current.y) / lengthNext) * corner
+    path += ` L ${fixed(inX)} ${fixed(inY)} Q ${fixed(current.x)} ${fixed(current.y)} ${fixed(outX)} ${fixed(outY)}`
+  }
+  const last = pts[pts.length - 1]
+  path += ` L ${fixed(last.x)} ${fixed(last.y)}`
+  return path
+}
+
+function segmentHitsBox(a, b, box, margin = 0) {
+  const left = box.x - margin
+  const right = box.x + box.w + margin
+  const top = box.y - margin
+  const bottom = box.y + box.h + margin
+  if (Math.abs(a.x - b.x) < 0.05) {
+    if (!(a.x > left && a.x < right)) return false
+    const y1 = Math.min(a.y, b.y)
+    const y2 = Math.max(a.y, b.y)
+    return y2 > top && y1 < bottom
+  }
+  if (Math.abs(a.y - b.y) < 0.05) {
+    if (!(a.y > top && a.y < bottom)) return false
+    const x1 = Math.min(a.x, b.x)
+    const x2 = Math.max(a.x, b.x)
+    return x2 > left && x1 < right
+  }
+  const segLeft = Math.min(a.x, b.x)
+  const segRight = Math.max(a.x, b.x)
+  const segTop = Math.min(a.y, b.y)
+  const segBottom = Math.max(a.y, b.y)
+  return segRight > left && segLeft < right && segBottom > top && segTop < bottom
+}
+
+export function polylineClear(points, boxes, margin = 0) {
+  for (let index = 0; index < points.length - 1; index += 1) {
+    const a = points[index]
+    const b = points[index + 1]
+    for (const box of boxes) {
+      if (segmentHitsBox(a, b, box, margin)) return false
+    }
+  }
+  return true
+}
+
+function toBox(value) {
+  return {
+    x: value.x,
+    y: value.y,
+    w: finiteNumber(value.w) ? value.w : NODE_WIDTH,
+    h: finiteNumber(value.h) ? value.h : NODE_HEIGHT,
+  }
+}
+
+const ROUTE_FRAMES = {
+  down: {
+    boxToLocal: box => ({ x: box.x, y: box.y, w: box.w, h: box.h }),
+    pointToWorld: point => ({ x: point.x, y: point.y }),
+  },
+  up: {
+    boxToLocal: box => ({ x: box.x, y: -box.y - box.h, w: box.w, h: box.h }),
+    pointToWorld: point => ({ x: point.x, y: -point.y }),
+  },
+  right: {
+    boxToLocal: box => ({ x: box.y, y: box.x, w: box.h, h: box.w }),
+    pointToWorld: point => ({ x: point.y, y: point.x }),
+  },
+  left: {
+    boxToLocal: box => ({ x: box.y, y: -box.x - box.w, w: box.h, h: box.w }),
+    pointToWorld: point => ({ x: -point.y, y: point.x }),
+  },
+}
+
+function routeDown(fromBox, toBoxValue, obstacles, margin) {
+  const start = { x: fromBox.x + fromBox.w / 2, y: fromBox.y + fromBox.h }
+  const end = { x: toBoxValue.x + toBoxValue.w / 2, y: toBoxValue.y }
+  const aligned = Math.abs(start.x - end.x) < 0.5
+  const gap = end.y - start.y
+
+  if (gap > 12) {
+    const laneCandidates = [
+      start.y + gap / 2,
+      start.y + Math.min(22, gap / 2),
+      end.y - Math.min(22, gap / 2),
+    ]
+    for (const laneY of laneCandidates) {
+      const points = aligned
+        ? [{ ...start }, { ...end }]
+        : [{ ...start }, { x: start.x, y: laneY }, { x: end.x, y: laneY }, { ...end }]
+      if (polylineClear(points, obstacles, margin)) return cleanPoints(points)
+    }
+  }
+
+  const baseRight = Math.max(fromBox.x + fromBox.w, toBoxValue.x + toBoxValue.w)
+  const baseLeft = Math.min(fromBox.x, toBoxValue.x)
+  const channels = []
+  for (let step = 0; step < 8; step += 1) {
+    channels.push(baseRight + 26 + step * 14)
+    channels.push(baseLeft - 26 - step * 14)
+  }
+
+  const exitLimit = Math.min(end.y - 12, start.y + 212)
+  const entryLimit = Math.max(start.y + 12, end.y - 212)
+  for (const channelX of channels) {
+    let exitY = null
+    for (let y = start.y + 12; y <= exitLimit + 0.01; y += 8) {
+      const stub = [{ ...start }, { x: start.x, y }]
+      const horizontal = [{ x: start.x, y }, { x: channelX, y }]
+      if (polylineClear(stub, obstacles, margin) && polylineClear(horizontal, obstacles, margin)) {
+        exitY = y
+        break
+      }
+    }
+    if (exitY === null) continue
+
+    let entryY = null
+    const entryFloor = Math.max(exitY + 8, entryLimit)
+    for (let y = end.y - 12; y >= entryFloor - 0.01; y -= 8) {
+      const stub = [{ x: end.x, y }, { ...end }]
+      const horizontal = [{ x: channelX, y }, { x: end.x, y }]
+      if (polylineClear(stub, obstacles, margin) && polylineClear(horizontal, obstacles, margin)) {
+        entryY = y
+        break
+      }
+    }
+    if (entryY === null || entryY <= exitY + 4) continue
+
+    const vertical = [{ x: channelX, y: exitY }, { x: channelX, y: entryY }]
+    if (!polylineClear(vertical, obstacles, margin)) continue
+    return cleanPoints([
+      { ...start },
+      { x: start.x, y: exitY },
+      { x: channelX, y: exitY },
+      { x: channelX, y: entryY },
+      { x: end.x, y: entryY },
+      { ...end },
+    ])
+  }
+
+  const fallbackY = start.y + Math.max(8, gap / 2)
+  return cleanPoints(aligned
+    ? [{ ...start }, { ...end }]
+    : [{ ...start }, { x: start.x, y: fallbackY }, { x: end.x, y: fallbackY }, { ...end }])
+}
+
+export function routeOrthogonalLink(source, target, obstacles = [], options = {}) {
+  const sourceBox = toBox(source)
+  const targetBox = toBox(target)
+  const obstacleBoxes = obstacles.map(toBox)
+  const radius = finiteNumber(options.radius) ? options.radius : 10
+  const margin = finiteNumber(options.margin) ? options.margin : 6
+
+  const verticalDown = targetBox.y - (sourceBox.y + sourceBox.h)
+  const verticalUp = sourceBox.y - (targetBox.y + targetBox.h)
+  let direction
+  if (verticalDown >= -1) direction = 'down'
+  else if (verticalUp >= -1) direction = 'up'
+  else if (targetBox.x >= sourceBox.x + sourceBox.w - 1) direction = 'right'
+  else if (sourceBox.x >= targetBox.x + targetBox.w - 1) direction = 'left'
+  else direction = (targetBox.y + targetBox.h / 2) >= (sourceBox.y + sourceBox.h / 2) ? 'down' : 'up'
+
+  const frame = ROUTE_FRAMES[direction]
+  const localRoute = routeDown(
+    frame.boxToLocal(sourceBox),
+    frame.boxToLocal(targetBox),
+    obstacleBoxes.map(frame.boxToLocal),
+    margin,
+  )
+  const points = cleanPoints(localRoute.map(frame.pointToWorld))
+  return { points, path: roundedPath(points, radius), direction }
+}
+
+function computeRequirementStages(nodes, byId, branchByKey) {
+  const memo = new Map()
   const visiting = new Set()
 
-  function depthOf(node) {
-    if (depthMemo.has(node.id)) return depthMemo.get(node.id)
-    if (visiting.has(node.id)) return 0
+  function stageOf(node) {
+    if (memo.has(node.id)) return memo.get(node.id)
+    if (visiting.has(node.id)) return 1
     visiting.add(node.id)
-    let depth = 0
-    if (node.parentId !== '' && node.parentId !== undefined && node.parentId !== null) {
-      const parent = byId.get(node.parentId)
-      if (parent && parent.id !== node.id) depth = depthOf(parent) + 1
+    let stage = 1
+    for (const depId of node.dependsOn) {
+      if (depId === node.id) continue
+      const dep = byId.get(depId)
+      if (!dep || dep.kind !== 'requirement') continue
+      if (branchByKey.get(positionKey(dep.id)) !== branchByKey.get(positionKey(node.id))) continue
+      stage = Math.max(stage, stageOf(dep) + 1)
     }
     visiting.delete(node.id)
-    depthMemo.set(node.id, depth)
-    return depth
+    memo.set(node.id, stage)
+    return stage
   }
 
-  const enriched = nodes.map(node => {
-    const stageNumber = Number(node.stage)
-    return {
-      node,
-      stage: node.kind !== 'requirement' ? depthOf(node) - nodes.length
-        : Number.isFinite(stageNumber) && stageNumber > 0
-        ? Math.round(stageNumber)
-        : depthOf(node) + 1,
+  for (const node of nodes) {
+    if (node.kind === 'requirement') stageOf(node)
+  }
+  return memo
+}
+
+function nearestModuleAncestor(node, byId) {
+  const seen = new Set([node.id])
+  let current = node
+  while (current && current.parentId !== '' && current.parentId !== undefined && current.parentId !== null) {
+    if (seen.has(current.parentId)) break
+    seen.add(current.parentId)
+    const parent = byId.get(current.parentId)
+    if (!parent) return { module: null, goal: null }
+    if (parent.kind === 'module') return { module: parent, goal: null }
+    if (parent.kind === 'goal') return { module: null, goal: parent }
+    current = parent
+  }
+  return { module: null, goal: null }
+}
+
+function collectModuleTree(root, moduleChildren, assigned) {
+  const modules = []
+  const queue = [{ node: root, level: 0 }]
+  while (queue.length) {
+    const { node, level } = queue.shift()
+    if (assigned.has(node.id)) continue
+    assigned.add(node.id)
+    modules.push({ node, level })
+    for (const child of moduleChildren.get(node.id) || []) {
+      if (!assigned.has(child.id)) queue.push({ node: child, level: level + 1 })
     }
-  })
+  }
+  return modules
+}
 
-  const stages = [...new Set(enriched.map(item => item.stage))].sort((left, right) => left - right)
-  const stageIndex = new Map(stages.map((stage, index) => [stage, index]))
-  const groups = new Map(stages.map(stage => [stage, []]))
+function buildHierarchyRoutes(nodes, byId, nodeMeta) {
+  const routes = new Map()
+  for (const child of nodes) {
+    if (child.kind === 'goal') continue
+    if (child.parentId === '' || child.parentId === undefined || child.parentId === null) continue
+    if (child.parentId === child.id) continue
+    const parent = byId.get(child.parentId)
+    if (!parent || parent.kind === 'requirement') continue
+    const childKey = positionKey(child.id)
+    const parentKey = positionKey(parent.id)
+    const childMeta = nodeMeta.get(childKey)
+    const parentMeta = nodeMeta.get(parentKey)
+    if (!childMeta || !parentMeta || !childMeta.auto || !parentMeta.auto) continue
+    const parentBottom = parentMeta.auto.y + NODE_HEIGHT
+    const parentCenterX = parentMeta.auto.x + NODE_WIDTH / 2
+    const childCenterX = childMeta.auto.x + NODE_WIDTH / 2
 
-  for (const item of enriched) groups.get(item.stage).push(item.node)
+    if (child.kind === 'module') {
+      const childTop = childMeta.auto.y
+      if (childTop <= parentBottom + 6) continue
+      const busY = parentBottom + (childTop - parentBottom) / 2
+      const points = cleanPoints([
+        { x: parentCenterX, y: parentBottom },
+        { x: parentCenterX, y: busY },
+        { x: childCenterX, y: busY },
+        { x: childCenterX, y: childTop },
+      ])
+      routes.set(childKey, { points, path: roundedPath(points, 9), mode: 'bus' })
+      continue
+    }
 
-  const maxCount = Math.max(1, ...stages.map(stage => groups.get(stage).length))
-  const width = Math.max(780, maxCount * NODE_WIDTH + Math.max(0, maxCount - 1) * NODE_GAP_X)
+    if (child.kind === 'requirement' && childMeta.branch) {
+      const branch = childMeta.branch
+      const spineX = branch.x + branch.width + HIERARCHY_SPINE_OFFSET
+      const busY = parentBottom + 34
+      const childBranchY = childMeta.auto.y - 14
+      if (childBranchY <= busY + 8) continue
+      const points = cleanPoints([
+        { x: parentCenterX, y: parentBottom },
+        { x: parentCenterX, y: busY },
+        { x: spineX, y: busY },
+        { x: spineX, y: childBranchY },
+        { x: childCenterX, y: childBranchY },
+        { x: childCenterX, y: childMeta.auto.y },
+      ])
+      routes.set(childKey, { points, path: roundedPath(points, 9), mode: 'spine' })
+    }
+  }
+  return routes
+}
+
+function buildDependencyRoutes(nodes, byId, nodeMeta) {
+  const routes = new Map()
+  const seen = new Set()
+  const boxes = []
+  for (const [key, meta] of nodeMeta) {
+    if (!meta.auto) continue
+    boxes.push({ key, x: meta.auto.x, y: meta.auto.y, w: NODE_WIDTH, h: NODE_HEIGHT })
+  }
+
+  for (const target of nodes) {
+    if (target.kind !== 'requirement') continue
+    for (const depId of target.dependsOn) {
+      if (depId === target.id) continue
+      const source = byId.get(depId)
+      if (!source || source.kind !== 'requirement') continue
+      const sourceKey = positionKey(source.id)
+      const targetKey = positionKey(target.id)
+      const pairKey = `${sourceKey}=>${targetKey}`
+      if (seen.has(pairKey)) continue
+      seen.add(pairKey)
+      const sourceMeta = nodeMeta.get(sourceKey)
+      const targetMeta = nodeMeta.get(targetKey)
+      if (!sourceMeta?.auto || !targetMeta?.auto) continue
+      const obstacles = boxes.filter(box => box.key !== sourceKey && box.key !== targetKey)
+      const route = routeOrthogonalLink(
+        sourceMeta.auto,
+        targetMeta.auto,
+        obstacles,
+        { radius: 10, margin: 6 },
+      )
+      routes.set(pairKey, { ...route, mode: 'orthogonal' })
+    }
+  }
+
+  return routes
+}
+
+export function createAutoLayout(rawNodes) {
+  const nodes = normalizeNodes(rawNodes)
+  const byId = new Map(nodes.map(node => [node.id, node]))
+  const inputIndex = new Map(nodes.map((node, index) => [positionKey(node.id), index]))
   const autoPositions = new Map()
-  const rows = []
-
-  stages.forEach((stage, rowIndex) => {
-    const group = groups.get(stage)
-    const rowWidth = group.length * NODE_WIDTH + Math.max(0, group.length - 1) * NODE_GAP_X
-    const offsetX = (width - rowWidth) / 2
-    group.forEach((node, index) => {
-      autoPositions.set(positionKey(node.id), {
-        x: offsetX + index * (NODE_WIDTH + NODE_GAP_X),
-        y: rowIndex * STAGE_GAP_Y,
-      })
-    })
-    const count = group.filter(n => n.kind === 'requirement' && !['excluded','deferred'].includes(n.status)).length
-    rows.push({
-      stage,
-      label: stage > 0 ? `阶段 ${stage}` : group[0].kind === 'goal' ? '项目目标' : '功能模块',
-      y: rowIndex * STAGE_GAP_Y,
-      count,
-      parallel: count > 1,
-      ids: group.map(node => node.id),
-    })
+  const nodeMeta = new Map()
+  const makeRow = ({
+    key, type, label, y, height = NODE_HEIGHT, moduleLevel = null,
+  }) => ({
+    key,
+    type,
+    label,
+    moduleLevel,
+    y,
+    height,
+    bandTop: y - 48,
+    bandBottom: y + height + 40,
+    labelY: y - 29,
+    labelWidth: Math.max(72, 26 + label.length * 12),
   })
 
-  return { autoPositions, rows, width, stages, stageIndex }
-}
+  const goalNodes = nodes.filter(node => node.kind === 'goal')
+  const moduleNodes = nodes.filter(node => node.kind === 'module')
+  const requirementNodes = nodes.filter(node => node.kind === 'requirement')
 
-function pointOnBox(from, to, width, height) {
-  const fromX = from.x + width / 2
-  const fromY = from.y + height / 2
-  const toX = to.x + width / 2
-  const toY = to.y + height / 2
-  const dx = toX - fromX
-  const dy = toY - fromY
-
-  if (Math.abs(dx) > Math.abs(dy) * 1.15) {
-    const direction = dx >= 0 ? 1 : -1
-    return {
-      x: from.x + (direction > 0 ? width : 0),
-      y: fromY,
-      side: direction > 0 ? 'right' : 'left',
+  const moduleChildren = new Map(moduleNodes.map(node => [node.id, []]))
+  for (const node of moduleNodes) {
+    const parent = byId.get(node.parentId)
+    if (parent && parent.kind === 'module' && parent.id !== node.id) {
+      moduleChildren.get(parent.id).push(node)
     }
   }
 
-  const direction = dy >= 0 ? 1 : -1
+  const moduleRoots = moduleNodes.filter(node => {
+    const parent = byId.get(node.parentId)
+    return !parent || parent.kind !== 'module' || parent.id === node.id
+  })
+  const assignedModules = new Set()
+  const moduleBranches = []
+  for (const root of moduleRoots) {
+    const tree = collectModuleTree(root, moduleChildren, assignedModules)
+    if (tree.length) moduleBranches.push({ root, tree })
+  }
+  for (const node of moduleNodes) {
+    if (assignedModules.has(node.id)) continue
+    const tree = collectModuleTree(node, moduleChildren, assignedModules)
+    if (tree.length) moduleBranches.push({ root: node, tree })
+  }
+
+  const moduleMeta = new Map()
+  const branches = []
+  for (const entry of moduleBranches) {
+    const parent = byId.get(entry.root.parentId)
+    const branch = {
+      key: `module:${positionKey(entry.root.id)}`,
+      type: 'module',
+      label: entry.root.title || '功能模块',
+      module: entry.root,
+      goalId: parent && parent.kind === 'goal' ? parent.id : '',
+      requirements: [],
+      stages: new Map(),
+      cols: 1,
+      width: NODE_WIDTH,
+      x: 0,
+      modules: [],
+    }
+    entry.tree.forEach(({ node, level }, order) => {
+      const meta = { node, branch, level, order }
+      branch.modules.push(meta)
+      moduleMeta.set(positionKey(node.id), meta)
+    })
+    branches.push(branch)
+  }
+
+  const directBranches = new Map()
+  const unassignedBranch = {
+    key: 'special:unassigned',
+    type: 'unassigned',
+    label: '未归类需求',
+    module: null,
+    goalId: '',
+    requirements: [],
+    stages: new Map(),
+    cols: 1,
+    width: NODE_WIDTH,
+    x: 0,
+    modules: [],
+  }
+  const requirementMeta = new Map()
+  const requirementsByOwner = new Map()
+
+  for (const node of requirementNodes) {
+    const { module: ownerModule, goal } = nearestModuleAncestor(node, byId)
+    let branch = null
+    if (ownerModule) {
+      const ownerInfo = moduleMeta.get(positionKey(ownerModule.id))
+      branch = ownerInfo ? ownerInfo.branch : null
+      if (!requirementsByOwner.has(positionKey(ownerModule.id))) {
+        requirementsByOwner.set(positionKey(ownerModule.id), [])
+      }
+      requirementsByOwner.get(positionKey(ownerModule.id)).push(node)
+    } else if (goal) {
+      const goalKey = positionKey(goal.id)
+      if (!directBranches.has(goalKey)) {
+        directBranches.set(goalKey, {
+          key: `direct:${goalKey}`,
+          type: 'direct',
+          label: '直接归属目标',
+          module: null,
+          goalId: goal.id,
+          requirements: [],
+          stages: new Map(),
+          cols: 1,
+          width: NODE_WIDTH,
+          x: 0,
+          modules: [],
+        })
+      }
+      branch = directBranches.get(goalKey)
+    }
+    if (!branch) branch = unassignedBranch
+    branch.requirements.push(node)
+    requirementMeta.set(positionKey(node.id), { ownerModule, branch })
+  }
+
+  const orderedBranches = []
+  const usedBranches = new Set()
+  for (const goal of goalNodes) {
+    for (const branch of branches) {
+      if (branch.goalId === goal.id && !usedBranches.has(branch)) {
+        orderedBranches.push(branch)
+        usedBranches.add(branch)
+      }
+    }
+    const direct = directBranches.get(positionKey(goal.id))
+    if (direct && direct.requirements.length && !usedBranches.has(direct)) {
+      orderedBranches.push(direct)
+      usedBranches.add(direct)
+    }
+  }
+  for (const branch of branches) {
+    if (!usedBranches.has(branch)) {
+      orderedBranches.push(branch)
+      usedBranches.add(branch)
+    }
+  }
+  for (const branch of directBranches.values()) {
+    if (!usedBranches.has(branch) && branch.requirements.length) {
+      orderedBranches.push(branch)
+      usedBranches.add(branch)
+    }
+  }
+  if (unassignedBranch.requirements.length) orderedBranches.push(unassignedBranch)
+
+  const branchByKey = new Map()
+  for (const branch of orderedBranches) {
+    for (const node of branch.requirements) branchByKey.set(positionKey(node.id), branch.key)
+  }
+  const stageByKey = computeRequirementStages(requirementNodes, byId, branchByKey)
+  const requirementStages = [...new Set(
+    requirementNodes.map(node => stageByKey.get(node.id) || 1),
+  )].sort((left, right) => left - right)
+  const stageIndex = new Map(requirementStages.map((stage, index) => [stage, index]))
+  const hasRequirements = requirementStages.length > 0
+
+  for (const branch of orderedBranches) {
+    let maxStageCount = 0
+    for (const node of branch.requirements) {
+      const stage = stageByKey.get(node.id) || 1
+      if (!branch.stages.has(stage)) branch.stages.set(stage, [])
+      branch.stages.get(stage).push(node)
+      maxStageCount = Math.max(maxStageCount, branch.stages.get(stage).length)
+    }
+    branch.cols = maxStageCount > 0 ? clamp(maxStageCount, 1, BRANCH_COLUMNS) : 1
+    branch.bottom = 0
+    const requirementWidth = branch.cols * NODE_WIDTH + (branch.cols - 1) * NODE_GAP_X
+    const moduleLevelCounts = new Map()
+    for (const meta of branch.modules) {
+      moduleLevelCounts.set(meta.level, (moduleLevelCounts.get(meta.level) || 0) + 1)
+    }
+    const maxModuleLevelCount = Math.max(0, ...moduleLevelCounts.values())
+    const moduleWidth = maxModuleLevelCount > 0
+      ? maxModuleLevelCount * NODE_WIDTH + (maxModuleLevelCount - 1) * BRANCH_MODULE_GAP_X
+      : 0
+    branch.width = Math.max(NODE_WIDTH, requirementWidth, moduleWidth)
+  }
+
+  const totalBranchWidth = orderedBranches.reduce((sum, branch) => sum + branch.width, 0)
+    + Math.max(0, orderedBranches.length - 1) * BRANCH_GAP_X
+  let initialWidth
+  let startX
+  if (hasRequirements) {
+    initialWidth = Math.max(MIN_WORLD_WIDTH, STAGE_GUTTER_X + totalBranchWidth + ROUTE_RIGHT_PAD)
+    const available = initialWidth - STAGE_GUTTER_X - ROUTE_RIGHT_PAD
+    startX = STAGE_GUTTER_X + Math.max(0, (available - totalBranchWidth) / 2)
+  } else {
+    initialWidth = Math.max(MIN_WORLD_WIDTH, totalBranchWidth + WORLD_SIDE_PAD * 2)
+    startX = Math.max(WORLD_SIDE_PAD, (initialWidth - totalBranchWidth) / 2)
+  }
+  let cursorX = startX
+  for (const branch of orderedBranches) {
+    branch.x = cursorX
+    cursorX += branch.width + BRANCH_GAP_X
+  }
+
+  for (const node of nodes) {
+    const key = positionKey(node.id)
+    const requirementEntry = requirementMeta.get(key)
+    nodeMeta.set(key, {
+      node,
+      stage: requirementEntry ? (stageByKey.get(node.id) || 1) : null,
+      stageIndex: requirementEntry ? stageIndex.get(stageByKey.get(node.id) || 1) : null,
+      branch: requirementEntry ? requirementEntry.branch : null,
+      ownerModule: requirementEntry ? requirementEntry.ownerModule : null,
+      moduleMeta: moduleMeta.get(key) || null,
+      subrow: 0,
+      subrowCount: 1,
+      isFirstSubrow: true,
+      isLastSubrow: true,
+      auto: null,
+      isolated: false,
+    })
+  }
+
+  const rows = []
+  const moduleRowYs = new Map()
+  let goalRowY = null
+  let cursorY = TOP_PAD
+
+  if (goalNodes.length) {
+    goalRowY = cursorY
+    rows.push(makeRow({ key: 'goal', type: 'goal', label: '项目目标', y: goalRowY }))
+    cursorY = goalRowY + NODE_HEIGHT + (moduleNodes.length ? GOAL_ROW_GAP_Y : hasRequirements ? STAGE_TOP_GAP_Y : 0)
+  }
+
+  const moduleLevels = [...new Set([...moduleMeta.values()].map(meta => meta.level))].sort((left, right) => left - right)
+  moduleLevels.forEach((level, index) => {
+    const y = cursorY
+    moduleRowYs.set(level, y)
+    rows.push(makeRow({
+      key: `module-${level}`,
+      type: 'module',
+      label: level === 0 ? '功能模块' : '子模块',
+      y,
+      moduleLevel: level,
+    }))
+    const lastLevel = index === moduleLevels.length - 1
+    cursorY = y + NODE_HEIGHT + (lastLevel ? (hasRequirements ? STAGE_TOP_GAP_Y : 0) : MODULE_ROW_GAP_Y)
+  })
+  const requirementStartY = cursorY
+  let requirementsBottom = requirementStartY
+
+  const ownerRank = node => {
+    const entry = requirementMeta.get(positionKey(node.id))
+    if (!entry || !entry.ownerModule) return -1
+    const info = moduleMeta.get(positionKey(entry.ownerModule.id))
+    return info ? info.order : -1
+  }
+  const barycenter = node => {
+    let total = 0
+    let count = 0
+    for (const depId of node.dependsOn) {
+      if (depId === node.id) continue
+      const dep = byId.get(depId)
+      if (!dep || dep.kind !== 'requirement') continue
+      const position = autoPositions.get(positionKey(dep.id))
+      if (!position) continue
+      total += position.x + NODE_WIDTH / 2
+      count += 1
+    }
+    return count ? total / count : null
+  }
+
+  for (const branch of orderedBranches) {
+    let branchCursorY = requirementStartY
+    const branchStages = [...branch.stages.keys()].sort((left, right) => left - right)
+    for (const stage of branchStages) {
+      const group = branch.stages.get(stage)
+      if (!group.length) continue
+      const sorted = [...group].sort((left, right) => {
+        const ownerDiff = ownerRank(left) - ownerRank(right)
+        if (ownerDiff) return ownerDiff
+        const leftBary = barycenter(left)
+        const rightBary = barycenter(right)
+        if (leftBary !== null && rightBary !== null) {
+          if (Math.abs(leftBary - rightBary) > 1) return leftBary - rightBary
+        } else if (leftBary !== null) return -1
+        else if (rightBary !== null) return 1
+        return (inputIndex.get(positionKey(left.id)) || 0) - (inputIndex.get(positionKey(right.id)) || 0)
+      })
+      const chunks = []
+      for (let index = 0; index < sorted.length; index += branch.cols) {
+        chunks.push(sorted.slice(index, index + branch.cols))
+      }
+      const stageHeight = chunks.length * NODE_HEIGHT + Math.max(0, chunks.length - 1) * SUBROW_GAP_Y
+      chunks.forEach((chunk, subrow) => {
+        const rowWidth = chunk.length * NODE_WIDTH + Math.max(0, chunk.length - 1) * NODE_GAP_X
+        const offsetX = branch.x + (branch.width - rowWidth) / 2
+        chunk.forEach((node, columnIndex) => {
+          const key = positionKey(node.id)
+          const position = {
+            x: offsetX + columnIndex * (NODE_WIDTH + NODE_GAP_X),
+            y: branchCursorY + subrow * (NODE_HEIGHT + SUBROW_GAP_Y),
+          }
+          autoPositions.set(key, position)
+          const meta = nodeMeta.get(key)
+          meta.auto = position
+          meta.stage = stage
+          meta.stageIndex = stageIndex.get(stage)
+          meta.subrow = subrow
+          meta.subrowCount = chunks.length
+          meta.isFirstSubrow = subrow === 0
+          meta.isLastSubrow = subrow === chunks.length - 1
+        })
+      })
+      branch.bottom = Math.max(branch.bottom, branchCursorY + stageHeight)
+      requirementsBottom = Math.max(requirementsBottom, branch.bottom)
+      branchCursorY += stageHeight + STAGE_GAP_Y
+    }
+  }
+
+  const moduleSpanMemo = new Map()
+  const moduleSpanVisiting = new Set()
+  function spanOfModule(module) {
+    const moduleKey = positionKey(module.id)
+    if (moduleSpanMemo.has(moduleKey)) return moduleSpanMemo.get(moduleKey)
+    if (moduleSpanVisiting.has(moduleKey)) return null
+    moduleSpanVisiting.add(moduleKey)
+    let minX = Infinity
+    let maxX = -Infinity
+    for (const node of requirementsByOwner.get(moduleKey) || []) {
+      const position = autoPositions.get(positionKey(node.id))
+      if (!position) continue
+      minX = Math.min(minX, position.x)
+      maxX = Math.max(maxX, position.x + NODE_WIDTH)
+    }
+    for (const child of moduleChildren.get(module.id) || []) {
+      const span = spanOfModule(child)
+      if (!span) continue
+      minX = Math.min(minX, span.minX)
+      maxX = Math.max(maxX, span.maxX)
+    }
+    moduleSpanVisiting.delete(moduleKey)
+    const result = minX === Infinity ? null : { minX, maxX }
+    moduleSpanMemo.set(moduleKey, result)
+    return result
+  }
+
+  for (const branch of orderedBranches) {
+    if (!branch.modules.length) continue
+    const levels = new Map()
+    for (const meta of branch.modules) {
+      if (!levels.has(meta.level)) levels.set(meta.level, [])
+      levels.get(meta.level).push(meta)
+    }
+    for (const [level, list] of levels) {
+      const withCenter = list.map(meta => {
+        const span = spanOfModule(meta.node)
+        const center = span ? (span.minX + span.maxX) / 2 : branch.x + branch.width / 2
+        return { meta, center }
+      })
+      withCenter.sort((left, right) => (
+        (left.center - right.center)
+        || ((inputIndex.get(positionKey(left.meta.node.id)) || 0) - (inputIndex.get(positionKey(right.meta.node.id)) || 0))
+      ))
+      const count = withCenter.length
+      const totalWidth = count * NODE_WIDTH + (count - 1) * BRANCH_MODULE_GAP_X
+      const averageCenter = withCenter.reduce((sum, item) => sum + item.center, 0) / count
+      const baseX = clamp(
+        averageCenter - totalWidth / 2,
+        branch.x,
+        branch.x + branch.width - totalWidth,
+      )
+      const rowY = moduleRowYs.get(level)
+      withCenter.forEach((item, index) => {
+        const position = {
+          x: baseX + index * (NODE_WIDTH + BRANCH_MODULE_GAP_X),
+          y: rowY,
+        }
+        autoPositions.set(positionKey(item.meta.node.id), position)
+        nodeMeta.get(positionKey(item.meta.node.id)).auto = position
+      })
+    }
+  }
+
+  const allMinX = orderedBranches.length
+    ? Math.min(...orderedBranches.map(branch => branch.x))
+    : (initialWidth - NODE_WIDTH) / 2
+  const allMaxX = orderedBranches.length
+    ? Math.max(...orderedBranches.map(branch => branch.x + branch.width))
+    : (initialWidth + NODE_WIDTH) / 2
+  const goalInfos = goalNodes.map(goal => {
+    let minX = Infinity
+    let maxX = -Infinity
+    for (const branch of orderedBranches) {
+      if (branch.goalId !== goal.id) continue
+      minX = Math.min(minX, branch.x)
+      maxX = Math.max(maxX, branch.x + branch.width)
+    }
+    const desiredX = Number.isFinite(minX)
+      ? (minX + maxX) / 2 - NODE_WIDTH / 2
+      : (allMinX + allMaxX) / 2 - NODE_WIDTH / 2
+    return { goal, desiredX }
+  }).sort((left, right) => (
+    (left.desiredX - right.desiredX)
+    || ((inputIndex.get(positionKey(left.goal.id)) || 0) - (inputIndex.get(positionKey(right.goal.id)) || 0))
+  ))
+  let goalCursorX = -Infinity
+  for (const info of goalInfos) {
+    let x = Math.max(WORLD_SIDE_PAD, info.desiredX)
+    if (x < goalCursorX + BRANCH_MODULE_GAP_X) x = goalCursorX + BRANCH_MODULE_GAP_X
+    goalCursorX = x + NODE_WIDTH
+    const position = { x, y: goalRowY }
+    autoPositions.set(positionKey(info.goal.id), position)
+    nodeMeta.get(positionKey(info.goal.id)).auto = position
+  }
+
+  const dependentCounts = new Map()
+  for (const node of requirementNodes) {
+    for (const depId of node.dependsOn) {
+      if (depId === node.id) continue
+      const dep = byId.get(depId)
+      if (!dep || dep.kind !== 'requirement') continue
+      const depKey = positionKey(dep.id)
+      dependentCounts.set(depKey, (dependentCounts.get(depKey) || 0) + 1)
+    }
+  }
+  for (const node of requirementNodes) {
+    const validDeps = node.dependsOn.filter(depId => {
+      if (depId === node.id) return false
+      const dep = byId.get(depId)
+      return dep && dep.kind === 'requirement'
+    })
+    const key = positionKey(node.id)
+    const meta = nodeMeta.get(key)
+    const hasDependents = dependentCounts.has(key)
+    meta.isolated = validDeps.length === 0 && !hasDependents
+    meta.dependencyLabel = validDeps.length
+      ? `${validDeps.length} 项前置`
+      : hasDependents ? '无前置' : '独立'
+  }
+
+  const columns = []
+  orderedBranches.forEach((branch, index) => {
+    if (!branch.requirements.length) return
+    const bandX = branch.x - BRANCH_PAD_X
+    const bandY = moduleRowYs.has(0) ? moduleRowYs.get(0) - 48 : requirementStartY - 48
+    columns.push({
+      key: branch.key,
+      type: branch.type,
+      label: branch.label,
+      x: branch.x,
+      width: branch.width,
+      bandX,
+      bandY,
+      bandWidth: branch.width + BRANCH_PAD_X * 2,
+      bandHeight: branch.bottom - bandY + 40,
+      alt: index % 2 === 1,
+    })
+  })
+
+  const headers = []
+  for (const branch of orderedBranches) {
+    if (!['direct', 'unassigned'].includes(branch.type) || !branch.requirements.length) continue
+    const headerWidth = 118
+    const headerHeight = 26
+    const x = branch.x + branch.width / 2 - headerWidth / 2
+    let y
+    if (moduleRowYs.has(0)) {
+      y = moduleRowYs.get(0) + (NODE_HEIGHT - headerHeight) / 2
+    } else {
+      const bandTop = requirementStartY - 48
+      if (goalRowY !== null) {
+        const gapTop = goalRowY + NODE_HEIGHT
+        y = Math.min(gapTop + 6, bandTop - headerHeight - 4)
+      } else {
+        y = Math.max(8, bandTop - headerHeight - 6)
+      }
+    }
+    headers.push({ key: branch.key, x, y, width: headerWidth, height: headerHeight, label: branch.label, kind: branch.type })
+  }
+
+  let maxRight = STAGE_GUTTER_X
+  for (const position of autoPositions.values()) {
+    maxRight = Math.max(maxRight, position.x + NODE_WIDTH)
+  }
+  for (const branch of orderedBranches) {
+    maxRight = Math.max(
+      maxRight,
+      branch.x + branch.width + (branch.requirements.length ? ROUTE_RIGHT_PAD : BRANCH_PAD_X),
+    )
+  }
+  const width = Math.max(initialWidth, maxRight + WORLD_SIDE_PAD)
+  const lastBandBottom = Math.max(
+    requirementsBottom + 48,
+    ...rows.map(row => row.bandBottom),
+    TOP_PAD + NODE_HEIGHT,
+  )
+  const height = Math.max(420, lastBandBottom + 40)
+
+  const hierarchyRoutes = buildHierarchyRoutes(nodes, byId, nodeMeta)
+  const dependencyRoutes = buildDependencyRoutes(nodes, byId, nodeMeta)
+
   return {
-    x: fromX,
-    y: from.y + (direction > 0 ? height : 0),
-    side: direction > 0 ? 'bottom' : 'top',
+    autoPositions,
+    rows,
+    columns,
+    headers,
+    width,
+    height,
+    stages: requirementStages,
+    stageIndex,
+    nodeMeta,
+    hierarchyRoutes,
+    dependencyRoutes,
+    branches: orderedBranches,
   }
 }
 
-function dependencyPath(source, target) {
-  const start = pointOnBox(source, target, NODE_WIDTH, NODE_HEIGHT)
-  const end = pointOnBox(target, source, NODE_WIDTH, NODE_HEIGHT)
-  const horizontal = start.side === 'left' || start.side === 'right'
-  const distanceX = Math.abs(end.x - start.x)
-  const distanceY = Math.abs(end.y - start.y)
-
-  if (horizontal) {
-    const bend = Math.max(44, distanceX * 0.45)
-    const direction = start.side === 'right' ? 1 : -1
-    return `M ${start.x} ${start.y} C ${start.x + bend * direction} ${start.y}, ${end.x - bend * direction} ${end.y}, ${end.x} ${end.y}`
-  }
-
-  const bend = Math.max(40, distanceY * 0.45)
-  const direction = start.side === 'bottom' ? 1 : -1
-  return `M ${start.x} ${start.y} C ${start.x} ${start.y + bend * direction}, ${end.x} ${end.y - bend * direction}, ${end.x} ${end.y}`
+export function resolveNodePositions(nodes, layout, localPositions = {}) {
+  return (Array.isArray(nodes) ? nodes : []).map(node => {
+    const key = positionKey(node.id)
+    const local = localPositions[key]
+    const hasLocalPosition = local && finiteNumber(local.x) && finiteNumber(local.y)
+    const hasNodePosition = finiteNumber(node.x) && finiteNumber(node.y)
+    const configured = hasNodePosition ? { x: node.x, y: node.y } : (layout.autoPositions.get(key) || { x: 0, y: 0 })
+    return {
+      ...node,
+      ...(hasLocalPosition ? { x: local.x, y: local.y } : configured),
+    }
+  })
 }
 
-function hierarchyPath(parent, child) {
-  const startX = parent.x + NODE_WIDTH / 2
-  const startY = parent.y + NODE_HEIGHT
-  const endX = child.x + NODE_WIDTH / 2
-  const endY = child.y
-  const verticalDistance = endY - startY
-  const bend = clamp(Math.abs(verticalDistance) * 0.48, 26, 86)
-  return `M ${startX} ${startY} C ${startX} ${startY + bend}, ${endX} ${endY - bend}, ${endX} ${endY}`
+export function computeCanvasExtent(positionedNodes, layout) {
+  const stageWidth = Math.max(
+    layout.width,
+    ...layout.columns.map(column => column.bandX + column.bandWidth + 28),
+    ...layout.headers.map(header => header.x + header.width + 28),
+    ...positionedNodes.map(node => node.x + NODE_WIDTH + ROUTE_RIGHT_PAD),
+    1,
+  )
+  const stageHeight = Math.max(
+    layout.height,
+    ...layout.rows.map(row => row.bandBottom + 24),
+    ...positionedNodes.map(node => node.y + NODE_HEIGHT + 72),
+    420,
+  )
+  return { width: stageWidth, height: stageHeight }
+}
+
+export function buildTopologyLinks(positionedNodes, layout) {
+  const positionedMap = new Map(positionedNodes.map(node => [positionKey(node.id), node]))
+  const boxes = positionedNodes.map(node => ({
+    key: positionKey(node.id),
+    x: node.x,
+    y: node.y,
+    w: NODE_WIDTH,
+    h: NODE_HEIGHT,
+  }))
+  const boxByKey = new Map(boxes.map(box => [box.key, box]))
+  const atAuto = new Map(positionedNodes.map(node => {
+    const key = positionKey(node.id)
+    const auto = layout.autoPositions.get(key)
+    return [key, !!auto && Math.abs(node.x - auto.x) < 0.5 && Math.abs(node.y - auto.y) < 0.5]
+  }))
+  const otherBoxes = excludeKeys => boxes.filter(box => !excludeKeys.has(box.key))
+
+  const hierarchyLinks = []
+  for (const child of positionedNodes) {
+    if (child.kind === 'goal') continue
+    if (child.parentId === '' || child.parentId === undefined || child.parentId === null) continue
+    if (child.parentId === child.id) continue
+    const parent = positionedMap.get(positionKey(child.parentId))
+    if (!parent || parent.kind === 'requirement') continue
+    const childKey = positionKey(child.id)
+    const parentKey = positionKey(parent.id)
+    const exclude = new Set([childKey, parentKey])
+    const obstacles = otherBoxes(exclude)
+    const autoRoute = layout.hierarchyRoutes.get(childKey)
+    let route
+    let automatic = false
+    if (autoRoute && atAuto.get(childKey) && atAuto.get(parentKey)
+      && polylineClear(autoRoute.points, obstacles, 1.5)) {
+      route = autoRoute
+      automatic = true
+    } else {
+      route = routeOrthogonalLink(
+        boxByKey.get(parentKey),
+        boxByKey.get(childKey),
+        obstacles,
+        { radius: 9, margin: 6 },
+      )
+    }
+    hierarchyLinks.push({ parent, child, path: route.path, points: route.points, automatic })
+  }
+
+  const dependencyLinks = []
+  const seen = new Set()
+  for (const target of positionedNodes) {
+    for (const depId of Array.isArray(target.dependsOn) ? target.dependsOn : []) {
+      if (depId === target.id) continue
+      const source = positionedMap.get(positionKey(depId))
+      if (!source) continue
+      const sourceKey = positionKey(source.id)
+      const targetKey = positionKey(target.id)
+      const pairKey = `${sourceKey}=>${targetKey}`
+      if (seen.has(pairKey)) continue
+      seen.add(pairKey)
+      const exclude = new Set([sourceKey, targetKey])
+      const obstacles = otherBoxes(exclude)
+      const autoRoute = layout.dependencyRoutes.get(pairKey)
+      let route
+      let automatic = false
+      if (autoRoute && atAuto.get(sourceKey) && atAuto.get(targetKey)
+        && polylineClear(autoRoute.points, obstacles, 1.5)) {
+        route = autoRoute
+        automatic = true
+      } else {
+        route = routeOrthogonalLink(
+          boxByKey.get(sourceKey),
+          boxByKey.get(targetKey),
+          obstacles,
+          { radius: 10, margin: 6 },
+        )
+      }
+      dependencyLinks.push({
+        source,
+        target,
+        sourceKey,
+        targetKey,
+        path: route.path,
+        points: route.points,
+        automatic,
+      })
+    }
+  }
+
+  return { hierarchyLinks, dependencyLinks }
 }
 
 export function createPanoramaCanvas(React) {
@@ -223,21 +1113,10 @@ export function createPanoramaCanvas(React) {
     const userAdjustedView = useRef(false)
 
     const changedSet = useMemo(() => new Set(Array.isArray(changed) ? changed : []), [changed])
-    const nodeMap = useMemo(
-      () => new Map(normalizedNodes.map(node => [node.id, node])),
-      [normalizedNodes],
+    const positionedNodes = useMemo(
+      () => resolveNodePositions(normalizedNodes, layout, localPositions),
+      [layout, localPositions, normalizedNodes],
     )
-
-    const positionedNodes = useMemo(() => normalizedNodes.map(node => {
-      const key = positionKey(node.id)
-      const local = localPositions[key]
-      const hasNodePosition = finiteNumber(node.x) && finiteNumber(node.y)
-      const configured = hasNodePosition ? { x: node.x, y: node.y } : layout.autoPositions.get(key)
-      return {
-        ...node,
-        ...(local ? { x: local.x, y: local.y } : configured),
-      }
-    }), [layout, localPositions, normalizedNodes])
 
     const positionedMap = useMemo(
       () => new Map(positionedNodes.map(node => [node.id, node])),
@@ -255,7 +1134,9 @@ export function createPanoramaCanvas(React) {
             delete next[key]
             continue
           }
-          const changedExternally = node.x !== local.baseX || node.y !== local.baseY
+          const nodeX = finiteNumber(node.x) ? node.x : null
+          const nodeY = finiteNumber(node.y) ? node.y : null
+          const changedExternally = nodeX !== local.baseX || nodeY !== local.baseY
           if (changedExternally && !dragRef.current) {
             if (next === current) next = { ...current }
             delete next[key]
@@ -283,59 +1164,44 @@ export function createPanoramaCanvas(React) {
       return () => observer.disconnect()
     }, [])
 
-    const hierarchyLinks = useMemo(() => {
-      const links = []
-      for (const node of positionedNodes) {
-        if (node.parentId === '' || node.parentId === undefined || node.parentId === null) continue
-        if (node.parentId === node.id) continue
-        const parent = positionedMap.get(node.parentId)
-        if (parent) links.push({ parent, child: node, path: hierarchyPath(parent, node) })
-      }
-      return links
-    }, [positionedMap, positionedNodes])
-
-    const dependencyLinks = useMemo(() => {
-      const links = []
-      const seen = new Set()
-      for (const node of positionedNodes) {
-        for (const dependencyId of node.dependsOn) {
-          if (dependencyId === node.id) continue
-          const source = positionedMap.get(dependencyId)
-          const target = positionedMap.get(node.id)
-          if (!source || !target) continue
-          const key = `${positionKey(source.id)}=>${positionKey(target.id)}`
-          if (seen.has(key)) continue
-          seen.add(key)
-          links.push({
-            source,
-            target,
-            path: dependencyPath(source, target),
-          })
-        }
-      }
-      return links
-    }, [positionedMap, positionedNodes])
+    const { hierarchyLinks, dependencyLinks } = useMemo(
+      () => buildTopologyLinks(positionedNodes, layout),
+      [layout, positionedNodes],
+    )
 
     const bounds = useMemo(() => {
-      if (!positionedNodes.length) {
-        return { minX: 0, minY: 0, maxX: layout.width, maxY: 420, width: layout.width, height: 420 }
+      let minX = 0
+      let minY = 0
+      let maxX = layout.width
+      let maxY = layout.height
+      for (const row of layout.rows) {
+        minY = Math.min(minY, row.bandTop)
+        maxY = Math.max(maxY, row.bandBottom)
       }
-      let minX = Infinity
-      let minY = Infinity
-      let maxX = -Infinity
-      let maxY = -Infinity
+      for (const column of layout.columns) {
+        minX = Math.min(minX, column.bandX)
+        minY = Math.min(minY, column.bandY)
+        maxX = Math.max(maxX, column.bandX + column.bandWidth)
+        maxY = Math.max(maxY, column.bandY + column.bandHeight)
+      }
+      for (const header of layout.headers) {
+        minX = Math.min(minX, header.x)
+        minY = Math.min(minY, header.y)
+        maxX = Math.max(maxX, header.x + header.width)
+        maxY = Math.max(maxY, header.y + header.height)
+      }
       for (const node of positionedNodes) {
         minX = Math.min(minX, node.x)
         minY = Math.min(minY, node.y)
         maxX = Math.max(maxX, node.x + NODE_WIDTH)
         maxY = Math.max(maxY, node.y + NODE_HEIGHT)
       }
-      minX -= 72
-      minY -= 78
-      maxX += 72
-      maxY += 62
+      minX -= 28
+      minY -= 28
+      maxX += 28
+      maxY += 28
       return { minX, minY, maxX, maxY, width: maxX - minX, height: maxY - minY }
-    }, [layout.width, positionedNodes])
+    }, [layout, positionedNodes])
 
     const fitView = useCallback(() => {
       if (!viewport.width || !viewport.height) return
@@ -420,6 +1286,16 @@ export function createPanoramaCanvas(React) {
       setPanning(false)
     }
 
+    const restoreLocalPosition = useCallback(drag => {
+      const key = positionKey(drag.id)
+      setLocalPositions(current => {
+        const next = { ...current }
+        if (drag.previousLocal) next[key] = drag.previousLocal
+        else delete next[key]
+        return next
+      })
+    }, [])
+
     const handleNodePointerDown = (event, node) => {
       if (event.button !== 0 || busy) return
       event.stopPropagation()
@@ -474,7 +1350,12 @@ export function createPanoramaCanvas(React) {
       dragRef.current = null
       setDraggingId('')
       if (drag.moved) {
-        onMove(drag.id, Math.round(drag.latestX), Math.round(drag.latestY))
+        const pending = onMove(drag.id, Math.round(drag.latestX), Math.round(drag.latestY))
+        if (pending && typeof pending.then === 'function') {
+          pending.then(ok => {
+            if (ok === false) restoreLocalPosition(drag)
+          }, () => restoreLocalPosition(drag))
+        }
       } else {
         onSelect(drag.id)
       }
@@ -485,13 +1366,7 @@ export function createPanoramaCanvas(React) {
       if (!drag || drag.pointerId !== event.pointerId) return
       dragRef.current = null
       setDraggingId('')
-      const key = positionKey(drag.id)
-      setLocalPositions(current => {
-        const next = { ...current }
-        if (drag.previousLocal) next[key] = drag.previousLocal
-        else delete next[key]
-        return next
-      })
+      restoreLocalPosition(drag)
     }
 
     const handleNodeKeyDown = (event, node) => {
@@ -504,27 +1379,9 @@ export function createPanoramaCanvas(React) {
     const markerId = `pnc-arrow-${uid}`
     const markerActiveId = `pnc-arrow-active-${uid}`
     const markerChangedId = `pnc-arrow-changed-${uid}`
-    // Anchor each stage chip to the left edge of its row. Rows are centered in
-    // the stage band, so a fixed world x=26 leaves the chip stranded far left of
-    // the nodes and clipped by the initial viewport fit on sparse canvases.
-    const stageRows = useMemo(() => layout.rows.map(row => {
-      let rowLeft = Infinity
-      for (const id of row.ids) {
-        const node = positionedMap.get(id)
-        if (node) rowLeft = Math.min(rowLeft, node.x)
-      }
-      const chipX = Number.isFinite(rowLeft) ? Math.max(STAGE_CHIP_X, rowLeft) : STAGE_CHIP_X
-      return { ...row, chipX }
-    }), [layout.rows, positionedMap])
-    const stageWidth = Math.max(
-      layout.width,
-      ...positionedNodes.map(node => node.x + NODE_WIDTH),
-      1,
-    )
-    const stageHeight = Math.max(
-      440,
-      ...layout.rows.map(row => row.y + NODE_HEIGHT + 68),
-    )
+    const extent = computeCanvasExtent(positionedNodes, layout)
+    const stageWidth = extent.width
+    const stageHeight = extent.height
 
     return h('section', {
       className: `pnc-root${panning ? ' is-panning' : ''}${busy ? ' is-busy' : ''}`,
@@ -555,41 +1412,69 @@ export function createPanoramaCanvas(React) {
             viewBox: `0 0 ${stageWidth} ${stageHeight}`,
             'aria-hidden': 'true',
           },
-            stageRows.map(row => h('g', { key: `stage-${row.stage}`, className: 'pnc-stage-band' },
-              h('rect', {
-                x: 0,
-                y: row.y - 48,
-                width: stageWidth,
-                height: NODE_HEIGHT + 88,
-                rx: 22,
-                className: row.parallel ? 'pnc-stage-bg is-parallel' : 'pnc-stage-bg',
-              }),
-              h('line', {
-                x1: 0,
-                x2: stageWidth,
-                y1: row.y + NODE_HEIGHT + 29,
-                y2: row.y + NODE_HEIGHT + 29,
-                className: 'pnc-stage-rule',
-              }),
-              h('g', { transform: `translate(${row.chipX} ${row.y - 29})` },
+            layout.columns.map(column => h('rect', {
+              key: `column-${column.key}`,
+              x: column.bandX,
+              y: column.bandY,
+              width: column.bandWidth,
+              height: column.bandHeight,
+              rx: 24,
+              className: `pnc-column-band is-${column.type}${column.alt ? ' is-alt' : ''}`,
+            })),
+            layout.rows.map(row => {
+              const chipWidth = Math.min(160, Math.max(96, row.labelWidth))
+              return h('g', { key: row.key, className: 'pnc-stage-band' },
                 h('rect', {
-                  width: row.parallel ? STAGE_CHIP_PARALLEL_WIDTH : STAGE_CHIP_WIDTH,
-                  height: 26,
-                  rx: 13,
-                  className: row.parallel ? 'pnc-stage-chip is-parallel' : 'pnc-stage-chip',
+                  x: 0,
+                  y: row.bandTop,
+                  width: stageWidth,
+                  height: row.bandBottom - row.bandTop,
+                  rx: 22,
+                  className: 'pnc-stage-bg',
                 }),
-                h('circle', {
-                  cx: 14,
-                  cy: 13,
-                  r: 4,
-                  className: 'pnc-stage-dot',
+                h('line', {
+                  x1: 0,
+                  x2: stageWidth,
+                  y1: row.bandBottom - 10,
+                  y2: row.bandBottom - 10,
+                  className: 'pnc-stage-rule',
                 }),
-                h('text', { x: 25, y: 17.5, className: 'pnc-stage-text' },
-                  row.parallel
-                    ? `阶段 ${row.stage} · ${row.count} 项可并行`
-                    : row.label,
+                h('g', { transform: `translate(26 ${row.labelY})` },
+                  h('rect', {
+                    width: chipWidth,
+                    height: 26,
+                    rx: 13,
+                    className: 'pnc-stage-chip',
+                  }),
+                  h('circle', {
+                    cx: 14,
+                    cy: 13,
+                    r: 4,
+                    className: 'pnc-stage-dot',
+                  }),
+                  h('text', { x: 25, y: 17.5, className: 'pnc-stage-text' },
+                    row.label,
+                  ),
                 ),
-              ),
+              )
+            }),
+            layout.headers.map(header => h('g', {
+              key: `header-${header.key}`,
+              className: `pnc-branch-header is-${header.kind}`,
+              transform: `translate(${header.x} ${header.y})`,
+            },
+              h('rect', {
+                width: header.width,
+                height: header.height,
+                rx: 13,
+                className: 'pnc-branch-header-bg',
+              }),
+              h('text', {
+                x: header.width / 2,
+                y: 17.5,
+                textAnchor: 'middle',
+                className: 'pnc-branch-header-text',
+              }, header.label),
             )),
           ),
           h('svg', {
@@ -655,6 +1540,7 @@ export function createPanoramaCanvas(React) {
             const status = STATUS_LABEL[node.status] ? node.status : 'pending'
             const kind = KIND_LABEL[node.kind] ? node.kind : 'requirement'
             const priority = PRIORITY_LABEL[node.priority] ? node.priority : 'medium'
+            const dependencyLabel = layout.nodeMeta.get(positionKey(node.id))?.dependencyLabel || '无前置'
             return h('article', {
               key: positionKey(node.id),
               className: `pnc-node${isSelected ? ' is-selected' : ''}${isChanged ? ' is-changed' : ''}${isDragging ? ' is-dragging' : ''}${busy ? ' is-locked' : ''}`,
@@ -690,7 +1576,7 @@ export function createPanoramaCanvas(React) {
                 h('strong', { className: 'pnc-node-title' }, node.title || '未命名需求'),
                 kind === 'requirement' && h('span', { className: 'pnc-node-meta' },
                   h('span', { className: `pnc-status is-${status}` }, STATUS_LABEL[status]),
-                  h('span', { className: 'pnc-stage-label' }, `阶段 ${node.stage || 1}`),
+                  h('span', { className: 'pnc-stage-label' }, dependencyLabel),
                   h('span', { className: `pnc-priority is-${priority}` },
                     `${PRIORITY_LABEL[priority]}优先`,
                   ),
