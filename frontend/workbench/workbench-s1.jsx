@@ -423,7 +423,7 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
           </details>
 
           {preview?.id === activeTask.id && (
-            <section className="fp-sheet-card" style={{ marginTop: 4, background: '#f7faff' }}>
+            <section className="fp-sheet-card" style={{ marginTop: 4 }}>
               <h3>确认本次发送范围</h3>
               <p>{preview.destination || '本机受控只读分析'} · 共 {preview.size} 字节</p>
               {activeTask.tool === 'codex' && !activeTask.files?.length && (

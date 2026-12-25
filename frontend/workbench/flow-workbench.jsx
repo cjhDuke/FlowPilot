@@ -56,6 +56,13 @@ const defaultEdgeOptions = {
   markerEnd: { type: MarkerType.ArrowClosed, color: '#6784ac', width: 13, height: 13 },
 };
 const fitViewOptions = { maxZoom: 1.22, padding: 0.09 };
+const COMPACT_QUERY = '(max-width: 1024px)';
+
+function matchesCompactViewport() {
+  return typeof window !== 'undefined'
+    && typeof window.matchMedia === 'function'
+    && window.matchMedia(COMPACT_QUERY).matches;
+}
 
 const toolGlyph = (d) => (
   <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -88,10 +95,29 @@ const FlowCanvasContent = React.memo(function FlowCanvasContent({
   showToast,
 }) {
   const rfInstanceRef = useRef(null);
+  const containerRef = useRef(null);
   const lastFittedPlanIdRef = useRef(null);
+  const layoutModeRef = useRef({ compact: null, planId: null });
+  const [compactViewport, setCompactViewport] = useState(matchesCompactViewport);
+  const lastCompactRef = useRef(compactViewport);
   const [zoomPct, setZoomPct] = useState(100);
   const [nodes, setNodes, onNodesChange] = useNodesState([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState([]);
+  const nodesRef = useRef(nodes);
+  nodesRef.current = nodes;
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return undefined;
+    const query = window.matchMedia(COMPACT_QUERY);
+    const handleChange = () => setCompactViewport(query.matches);
+    handleChange();
+    if (query.addEventListener) query.addEventListener('change', handleChange);
+    else if (query.addListener) query.addListener(handleChange);
+    return () => {
+      if (query.removeEventListener) query.removeEventListener('change', handleChange);
+      else if (query.removeListener) query.removeListener(handleChange);
+    };
+  }, []);
 
   const { computedNodes, computedEdges } = useMemo(() => {
     if (!plan) return { computedNodes: [], computedEdges: [] };
@@ -101,22 +127,25 @@ const FlowCanvasContent = React.memo(function FlowCanvasContent({
     const status = plan.status || 'draft';
     const verification = plan.data?.verification || plan.verification;
     const pid = plan.id || 'default';
+    const compact = Boolean(compactViewport);
+    const suffix = compact ? ':compact' : '';
+    const storeKey = `flowpilot.nodePos.${pid}${compact ? '.compact' : ''}`;
 
-    // Load persisted positions from localStorage once per plan
+    // Load persisted positions from localStorage once per plan (separate namespaces for desktop vs compact)
     let storedPositions = {};
     try {
-      const raw = window.localStorage.getItem(`flowpilot.nodePos.${pid}`);
+      const raw = window.localStorage.getItem(storeKey);
       if (raw) storedPositions = JSON.parse(raw) || {};
     } catch {}
     Object.entries(storedPositions).forEach(([nid, pos]) => {
-      const k = `plan-${pid}-${nid}`;
+      const k = `plan-${pid}${suffix}-${nid}`;
       if (!posMapRef.current[k] && pos && typeof pos.x === 'number' && typeof pos.y === 'number') {
         posMapRef.current[k] = pos;
       }
     });
 
-    const { positions } = computeTopologyLayout(plan);
-    const getPos = (nodeId, fallback) => posMapRef.current[`plan-${pid}-${nodeId}`] || positions[nodeId] || fallback;
+    const { positions } = computeTopologyLayout(plan, { compact });
+    const getPos = (nodeId, fallback) => posMapRef.current[`plan-${pid}${suffix}-${nodeId}`] || positions[nodeId] || fallback;
 
     const wsKeyMap = {};
     wsList.forEach((ws, idx) => {
@@ -278,83 +307,176 @@ const FlowCanvasContent = React.memo(function FlowCanvasContent({
             animated: true,
             style: { stroke: '#ef4444', strokeDasharray: '6 4', strokeWidth: 1.8 },
             label: '返工',
-            labelStyle: { fill: '#ef4444', fontWeight: 600, fontSize: 11 },
+            labelStyle: { fill: '#ef4444', fontWeight: 500, fontSize: 11 },
           });
         }
       });
     }
 
     return { computedNodes: nodesArr, computedEdges: edgesArr };
-  }, [plan, cliAgents, selectedNodeId, launching, verifying, confirming, posMapRef, ptySessions, handleOpenWorkspace, handleLaunch, handleVerify, handleRework, handleConfirm, handleIterate, handleSelectNode, handleSelectSpecialNode, handleChangeAgentModel, handleOpenReport]);
+  }, [plan, cliAgents, selectedNodeId, launching, verifying, confirming, posMapRef, ptySessions, handleOpenWorkspace, handleLaunch, handleVerify, handleRework, handleConfirm, handleIterate, handleSelectNode, handleSelectSpecialNode, handleChangeAgentModel, handleOpenReport, compactViewport]);
 
-  // Preserve live dragged positions during plan polling
+  // Preserve live dragged positions during plan polling; reset positions when plan or viewport mode changes
   useEffect(() => {
+    const prevMode = layoutModeRef.current;
+    const nextMode = { compact: compactViewport, planId: plan?.id || null };
+    const modeChanged = prevMode.compact !== nextMode.compact || prevMode.planId !== nextMode.planId;
+    layoutModeRef.current = nextMode;
+    const suffix = compactViewport ? ':compact' : '';
     setNodes((prevNodes) => {
       const prevMap = new Map(prevNodes.map((n) => [n.id, n]));
       return computedNodes.map((cn) => {
         const existing = prevMap.get(cn.id);
-        const savedPos = plan?.id ? posMapRef.current[`plan-${plan.id}-${cn.id}`] : null;
+        const savedPos = plan?.id ? posMapRef.current[`plan-${plan.id}${suffix}-${cn.id}`] : null;
         return {
           ...cn,
-          position: savedPos || existing?.position || cn.position,
+          position: savedPos || (modeChanged ? cn.position : (existing?.position || cn.position)),
           selected: existing ? existing.selected : cn.selected,
         };
       });
     });
     setEdges(computedEdges);
-  }, [computedNodes, computedEdges, plan?.id, posMapRef, setNodes, setEdges]);
+  }, [computedNodes, computedEdges, plan?.id, posMapRef, setNodes, setEdges, compactViewport]);
 
-  // Fit view ONCE when switching to a new plan; never reset on polling or user pan/zoom
+  // Compact (<=740px) readable default view: zoom 1.0, centered single column, below the toolbar.
+  const applyCompactViewport = useCallback((duration = 0) => {
+    const rf = rfInstanceRef.current;
+    const wrap = containerRef.current;
+    if (!rf || !wrap) return;
+    const flowEl = wrap.querySelector('.react-flow');
+    const rect = flowEl?.getBoundingClientRect();
+    if (!rect || rect.width < 40 || rect.height < 40) return;
+    const currentNodes = nodesRef.current || [];
+    if (!currentNodes.length) return;
+    let minX = Infinity;
+    let minY = Infinity;
+    currentNodes.forEach((n) => {
+      const x = Number(n.position?.x) || 0;
+      const y = Number(n.position?.y) || 0;
+      if (x < minX) minX = x;
+      if (y < minY) minY = y;
+    });
+    if (!Number.isFinite(minX) || !Number.isFinite(minY)) return;
+    const nodeEl = wrap.querySelector('.react-flow__node');
+    const cardWidth = nodeEl?.offsetWidth || 304;
+    const zoom = 1;
+    const toolbarEl = wrap.querySelector('.canvas-tools');
+    const toolbarRect = toolbarEl?.getBoundingClientRect();
+    const toolbarBottom = toolbarRect ? toolbarRect.bottom - rect.top + 14 : 64;
+    const topOffset = Math.max(16, Math.min(Math.round(toolbarBottom), Math.max(16, rect.height - 200)));
+    const centeredX = Math.max(8, (rect.width - cardWidth * zoom) / 2);
+    const x = Math.round(centeredX - minX * zoom);
+    const y = Math.round(topOffset - minY * zoom);
+    if (typeof rf.setViewport === 'function') {
+      rf.setViewport({ x, y, zoom }, { duration });
+    }
+    setZoomPct(Math.round(zoom * 100));
+  }, []);
+
+  // Re-apply the readable compact view (or desktop fitView) when switching between narrow and wide modes
+  useEffect(() => {
+    if (lastCompactRef.current === compactViewport) return;
+    lastCompactRef.current = compactViewport;
+    lastFittedPlanIdRef.current = null;
+  }, [compactViewport]);
+
+  // Fit view ONCE when switching to a new plan; compact mode uses a readable zoom=1 viewport instead
   useEffect(() => {
     const pid = plan?.id || null;
     if (!pid) {
       lastFittedPlanIdRef.current = null;
-      return;
+      return undefined;
     }
-    if (computedNodes.length > 0 && lastFittedPlanIdRef.current !== pid) {
+    if (computedNodes.length === 0 || lastFittedPlanIdRef.current === pid) return undefined;
+    let cancelled = false;
+    let timer = 0;
+    const run = () => {
+      if (cancelled || lastFittedPlanIdRef.current === pid) return;
       lastFittedPlanIdRef.current = pid;
-      requestAnimationFrame(() => {
-        rfInstanceRef.current?.fitView({ ...fitViewOptions, duration: 250 });
-      });
-    }
-  }, [plan?.id, computedNodes.length]);
+      if (compactViewport) applyCompactViewport(0);
+      else rfInstanceRef.current?.fitView({ ...fitViewOptions, duration: 250 });
+    };
+    const raf = requestAnimationFrame(() => {
+      timer = setTimeout(run, compactViewport ? 70 : 0);
+    });
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf);
+      clearTimeout(timer);
+    };
+  }, [plan?.id, computedNodes.length, compactViewport, applyCompactViewport]);
+
+  // Keep the compact view centered/readable after stage width changes (orientation, window resize)
+  useEffect(() => {
+    if (!compactViewport) return undefined;
+    if (typeof window === 'undefined' || typeof ResizeObserver === 'undefined') return undefined;
+    const wrap = containerRef.current;
+    if (!wrap) return undefined;
+    let lastWidth = wrap.getBoundingClientRect().width;
+    let timer = 0;
+    const settle = () => {
+      timer = 0;
+      const nextWidth = wrap.getBoundingClientRect().width;
+      if (Math.abs(nextWidth - lastWidth) > 1) {
+        lastWidth = nextWidth;
+        applyCompactViewport(0);
+      }
+    };
+    const observer = new ResizeObserver((entries) => {
+      const nextWidth = entries[0]?.contentRect?.width ?? wrap.getBoundingClientRect().width;
+      if (Math.abs(nextWidth - lastWidth) > 1) {
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(settle, 160);
+      }
+    });
+    observer.observe(wrap);
+    return () => {
+      if (timer) clearTimeout(timer);
+      observer.disconnect();
+    };
+  }, [compactViewport, applyCompactViewport]);
 
   const handleNodesChange = useCallback((changes) => {
     onNodesChange(changes);
     if (!plan || !Array.isArray(changes)) return;
     const pid = plan.id;
+    const suffix = compactViewport ? ':compact' : '';
+    const prefix = `plan-${pid}${suffix}-`;
     changes.forEach((chg) => {
       if (chg.type === 'position' && chg.position) {
-        posMapRef.current[`plan-${pid}-${chg.id}`] = chg.position;
+        posMapRef.current[`${prefix}${chg.id}`] = chg.position;
       }
     });
       try {
-        const saved = Object.fromEntries(Object.entries(posMapRef.current).filter(([key]) => key.startsWith(`plan-${pid}-`)).map(([key, value]) => [key.slice(`plan-${pid}-`.length), value]));
-        window.localStorage.setItem(`flowpilot.nodePos.${pid}`, JSON.stringify(saved));
+        const saved = Object.fromEntries(Object.entries(posMapRef.current).filter(([key]) => key.startsWith(prefix)).map(([key, value]) => [key.slice(prefix.length), value]));
+        window.localStorage.setItem(`flowpilot.nodePos.${pid}${compactViewport ? '.compact' : ''}`, JSON.stringify(saved));
       } catch {}
-  }, [onNodesChange, plan, posMapRef]);
+  }, [onNodesChange, plan, posMapRef, compactViewport]);
 
   const handleFitCanvas = useCallback(() => {
-    rfInstanceRef.current?.fitView({ ...fitViewOptions, duration: 250 });
-  }, []);
+    if (compactViewport) applyCompactViewport(250);
+    else rfInstanceRef.current?.fitView({ ...fitViewOptions, duration: 250 });
+  }, [compactViewport, applyCompactViewport]);
 
   const handleResetLayout = useCallback(() => {
     if (plan) {
       const pid = plan.id;
+      const prefix = `plan-${pid}${compactViewport ? ':compact' : ''}-`;
       Object.keys(posMapRef.current).forEach((k) => {
-        if (k.startsWith(`plan-${pid}-`)) delete posMapRef.current[k];
+        if (k.startsWith(prefix)) delete posMapRef.current[k];
       });
       try {
-        window.localStorage.removeItem(`flowpilot.nodePos.${pid}`);
+        window.localStorage.removeItem(`flowpilot.nodePos.${pid}${compactViewport ? '.compact' : ''}`);
       } catch {}
-      const { positions } = computeTopologyLayout(plan);
+      const { positions } = computeTopologyLayout(plan, { compact: compactViewport });
       setNodes((prev) => prev.map((n) => (positions[n.id] ? { ...n, position: positions[n.id] } : n)));
     }
     requestAnimationFrame(() => {
-      rfInstanceRef.current?.fitView({ ...fitViewOptions, duration: 300 });
+      if (compactViewport) applyCompactViewport(300);
+      else rfInstanceRef.current?.fitView({ ...fitViewOptions, duration: 300 });
     });
     showToast('已按拓扑层级整理画布布局');
-  }, [plan, posMapRef, setNodes, showToast]);
+  }, [plan, posMapRef, setNodes, showToast, compactViewport, applyCompactViewport]);
 
   const hasNodes = nodes.length > 0;
   const toolbarItems = useMemo(() => [
@@ -370,7 +492,7 @@ const FlowCanvasContent = React.memo(function FlowCanvasContent({
   ], [zoomPct, hasNodes, handleFitCanvas, handleResetLayout]);
 
   return (
-    <div className="canvas-column fw-canvas-wrap" style={{ position: 'absolute', inset: 0 }}>
+    <div ref={containerRef} className={`canvas-column fw-canvas-wrap ${compactViewport ? 'fw-compact' : ''}`}>
       <ReactFlow
         nodes={nodes}
         edges={edges}
@@ -479,7 +601,17 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
   const posMapRef = useRef({});
   useEffect(() => {
     if (!plan?.id) return;
-    try { posMapRef.current = { ...posMapRef.current, ...JSON.parse(window.localStorage.getItem(`flowpilot.nodePos.${plan.id}`) || '{}') }; } catch {}
+    try {
+      const pid = plan.id;
+      const desktop = JSON.parse(window.localStorage.getItem(`flowpilot.nodePos.${pid}`) || '{}');
+      Object.entries(desktop).forEach(([nid, pos]) => {
+        if (pos && typeof pos.x === 'number' && typeof pos.y === 'number') posMapRef.current[`plan-${pid}-${nid}`] = pos;
+      });
+      const compact = JSON.parse(window.localStorage.getItem(`flowpilot.nodePos.${pid}.compact`) || '{}');
+      Object.entries(compact).forEach(([nid, pos]) => {
+        if (pos && typeof pos.x === 'number' && typeof pos.y === 'number') posMapRef.current[`plan-${pid}:compact-${nid}`] = pos;
+      });
+    } catch {}
   }, [plan?.id]);
 
   // Auto rework setting synced from localStorage / window message
@@ -826,7 +958,8 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
       wsList.push(newWs);
 
       if (customDropPos) {
-        posMapRef.current[`plan-${currentPlan.id}-node-ws-${newKey}`] = customDropPos;
+        const suffix = matchesCompactViewport() ? ':compact' : '';
+        posMapRef.current[`plan-${currentPlan.id}${suffix}-node-ws-${newKey}`] = customDropPos;
       }
 
       await call(`/parallel/plans/${currentPlan.id}`, token, {
@@ -1240,7 +1373,7 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
         <div className="fw-topbar-left flex items-center gap-3">
           <div className="tool-name flex items-center gap-2">
             <span className="font-bold text-sm">FlowPilot Studio</span>
-            <div style={{ width: 140, display: 'inline-block' }}>
+            <div className="fw-topbar-choice fw-topbar-repo">
               <Choice
                 value={repoId ? String(repoId) : ''}
                 items={repoOptions}
@@ -1257,7 +1390,7 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
             >
               + 项目
             </Button>
-            <div style={{ width: 160, display: 'inline-block' }}>
+            <div className="fw-topbar-choice fw-topbar-plan">
               <Choice
                 value={planId}
                 items={[...planOptions, { value: '__new_plan__', label: '新建方案' }]}
@@ -1532,7 +1665,7 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
               onChange={(e) => setGoalText(e.target.value)}
             />
 
-            <div className="fw-composer-select" style={{ width: 148 }}>
+            <div className="fw-composer-select">
               <Choice
                 value={plannerProvider}
                 items={providerOptions}
@@ -1541,7 +1674,7 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
               />
             </div>
 
-            <div className="fw-composer-select" style={{ width: 152 }}>
+            <div className="fw-composer-select">
               <Choice
                 value={plannerModel}
                 items={composerModelOptions}
@@ -1671,7 +1804,7 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
                 </div>
                 <div className="flex gap-2 mt-3">
                   <Button size="sm" variant="filled">保存配置</Button>
-                  <Button size="sm" type="button" onClick={handleDeleteSelectedNode} style={{ background: '#fee2e2', color: '#b91c1c' }}>
+                  <Button size="sm" type="button" className="fp-btn-danger" onClick={handleDeleteSelectedNode}>
                     删除此节点
                   </Button>
                 </div>

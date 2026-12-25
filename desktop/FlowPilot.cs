@@ -123,7 +123,22 @@ sealed class Workspace : Form
                 if (evt.Data != null) lock (errors) errors.AppendLine(evt.Data);
             };
             host.BeginErrorReadLine();
-            string address = await host.StandardOutput.ReadLineAsync();
+            string address = null;
+            Uri uri = null;
+            while (!closing)
+            {
+                string line = await host.StandardOutput.ReadLineAsync();
+                if (line == null) break;
+                string candidate = line.Trim();
+                if (!candidate.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
+                    !candidate.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) continue;
+                if (Uri.TryCreate(candidate, UriKind.Absolute, out uri) &&
+                    (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
+                {
+                    address = candidate;
+                    break;
+                }
+            }
             if (closing) return;
             if (address == null)
             {
@@ -178,7 +193,7 @@ sealed class Workspace : Form
             if (closing) return;
             webView.CoreWebView2.DownloadStarting += SaveToDownloads;
             webView.BringToFront();
-            webView.Source = new Uri(address);
+            webView.Source = uri;
         }
         catch (Exception error)
         {

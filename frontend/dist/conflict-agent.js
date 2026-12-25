@@ -6,6 +6,7 @@ import {
 } from './conflict-chat.js'
 import {createConflictTestTriage, conflictTestStatusLabel} from './conflict-test-triage.js'
 import {createGitHubPR} from './github-pr.js'
+import {createConfirmDialog, createConfirmController} from './confirm-dialog.js'
 
 export function conflictStatusLabel(status) {
   return {
@@ -105,6 +106,12 @@ export function conflictLockLabel(value) {
 }
 
 const modes = {manual: '逐条人工验收', auto: '自动合并'}
+function displayRepoName(value) {
+  const clean = String(value || '').trim().replace(/[\\/]+$/, '')
+  if (!clean) return ''
+  const parts = clean.split(/[\\/]/).filter(Boolean)
+  return parts.length > 2 || clean.length > 28 ? (parts.at(-1) || clean) : clean
+}
 const actionNames = {pause: '暂停', resume: '恢复', retry: '重试', skip: '跳过', terminate: '终止批次'}
 const actions = {
   processing: ['pause', 'terminate'],
@@ -145,6 +152,11 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
   const GitHubPR = githubRequest
     ? createGitHubPR(React, glass, githubRequest, Choice)
     : null
+  const ConfirmDialog = createConfirmDialog(React, glass)
+  const useConfirmDialog = createConfirmController(
+    typeof React.useCallback === 'function' ? React : {...React, useCallback: fn => fn},
+    ConfirmDialog
+  )
   const packSession = res => ({
     ...(res?.session || res || {}),
     batch_summary: res?.batch_summary ?? res?.session?.batch_summary ?? [],
@@ -157,6 +169,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
     initialRequirementId, onConsumedRequirement, initialSessionId, onConsumedSession,
     onOpenKanban, sessionIndex: {sessions, refresh, problem: listError},
   }) {
+    const [confirm, confirmDialog] = useConfirmDialog()
     const [panel, setPanel] = useState(null)
     const openPanel = panel ?? (sessions.length ? '' : 'pulls')
     const [config, setConfig] = useState({clis: [], providers: []})
@@ -443,7 +456,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       if (!pullRepo || currentRepo.current !== pullRepo
         || (!selectedPulls.length && !watchNewPrs) || batchBusy) return
       if (!autoTest || !autoPush) {
-        setError('批量处理前请开启自动测试和“测试通过后 commit 并 push”。')
+        setError('批量处理前请开启自动测试与自动提交推送。')
         return
       }
       const version = selection.current
@@ -491,8 +504,19 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
     }
     const control = async action => {
       if (batchBusy || merging || !actions[batch.status]?.includes(action)) return
-      if (action === 'terminate' && !window.confirm('终止整个批次？已完成的处理将保留。')) return
-      if (action === 'skip' && !window.confirm(`跳过当前 PR #${detail.pr_number} 并继续批次？`)) return
+      if (action === 'terminate' && !await confirm({
+        title: '终止整个批次',
+        message: '终止整个批次？已完成的处理将保留。',
+        confirmLabel: '终止批次',
+        cancelLabel: '取消',
+        danger: true,
+      })) return
+      if (action === 'skip' && !await confirm({
+        title: '跳过当前 PR',
+        message: `跳过当前 PR #${detail.pr_number} 并继续批次？`,
+        confirmLabel: '跳过',
+        cancelLabel: '取消',
+      })) return
       const version = ++selection.current
       setBatchBusy(true)
       setError('')
@@ -584,9 +608,13 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       const version = selection.current
       const url = `/conflict-agents/sessions/${encodeURIComponent(id)}/lock`
       const title = action === 'release' ? '手动释放' : '接管并重新处理'
-      if (action && !window.confirm(
-        `确认${title} PR #${lock.pr || '?'} 的仓库锁？旧执行将失效。\n操作者：${actor}\n原因：${reason}`
-      )) return
+      if (action && !await confirm({
+        title,
+        message: `确认${title} PR #${lock.pr || '?'} 的仓库锁？旧执行将失效。\n操作者：${actor}\n原因：${reason}`,
+        confirmLabel: title,
+        cancelLabel: '取消',
+        danger: true,
+      })) return
       setLockBusy(true)
       setError('')
       try {
@@ -674,7 +702,13 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
           await remove(forceRelease)
         } catch (problem) {
           if (forceRelease || !String(problem.message).includes('仓库锁')
-            || !window.confirm('此会话仍持有远端仓库锁。强制释放锁并删除对话？')) {
+            || !await confirm({
+              title: '强制释放仓库锁',
+              message: '此会话仍持有远端仓库锁。强制释放锁并删除对话？',
+              confirmLabel: '强制释放并删除',
+              cancelLabel: '取消',
+              danger: true,
+            })) {
             throw problem
           }
           await remove(true)
@@ -699,7 +733,12 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       const delivery = detail.delivery_pr_number && detail.delivery_pr_number !== detail.pr_number
         ? `交付 PR #${detail.delivery_pr_number}` : `PR #${detail.pr_number || ''}`
       const message = `人工验收已通过吗？确认将${delivery} 合并到远端 ${detail.base_branch || 'main'}。`
-      if (!window.confirm(message)) return
+      if (!await confirm({
+        title: '确认合并 PR',
+        message,
+        confirmLabel: '确认合并',
+        cancelLabel: '取消',
+      })) return
       setMerging(true)
       setError('')
       try {
@@ -858,12 +897,16 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
 
     return h('section', {className: 'ca-root'},
       h('header', {className: 'ca-heading'},
-        h('h1', null, '冲突合并 Agent'),
+        h('div', {className: 'ca-heading-copy'},
+          h('h1', null, '冲突合并 Agent'),
+          h('p', null, '同步远端 PR，批量解决冲突，逐条验收合并。')),
         h('div', {className: 'ca-actions'},
           [['config', '执行器配置'], ['pulls', '远端 PR']].map(([id, label]) =>
-            h(Button, {key: id, type: 'button', size: 'sm', 'aria-expanded': openPanel === id,
+            h(Button, {key: id, type: 'button', size: 'sm',
+              className: 'ca-panel-toggle' + (openPanel === id ? ' active' : ''),
+              'aria-expanded': openPanel === id,
               onClick: () => setPanel(openPanel === id ? '' : id)},
-            label, openPanel === id ? '  ▴' : '  ▾')))),
+            label)))),
       prDialog && GitHubPR && h(GitHubPR, {
         repo: prDialog.repo,
         status: prStatus,
@@ -914,23 +957,23 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
         h('div', {className: 'ca-config-foot'},
           h('div', {className: 'ca-checks'}, [
             ['自动选测改动文件', autoTest, setAutoTest],
-            ['测试通过后 commit 并 push 更新 PR', autoPush, setAutoPush],
-            ['人工验收合并后自动清理冲突工作树', autoCleanup, setAutoCleanup],
+            ['通过后自动提交并推送', autoPush, setAutoPush],
+            ['自动清理已合并工作树', autoCleanup, setAutoCleanup],
           ].map(([label, value, set]) => h('label', {key: label},
             h('input', {
               type: 'checkbox', checked: value,
               onChange: event => set(event.target.checked),
             }), label))),
           h('div', {className: 'ca-save'},
-            h(Button, {type: 'button', size: 'sm', onClick: saveClick}, '保存配置'),
+            h(Button, {type: 'button', size: 'sm', variant: 'filled', onClick: saveClick}, '保存配置'),
             h(Button, {type: 'button', size: 'sm', onClick: reloadModels, disabled: refreshing || !cli},
               refreshing ? '正在读取…' : '刷新 CLI 模型')))),
       openPanel === 'pulls' && h('section', {className: 'ca-pulls'},
         h('div', {className: 'ca-pulls-head'},
           h('div', null,
             h('strong', null, '远端开放 PR'),
-            h('p', {title: pullRepo, style: {overflowWrap: 'anywhere'}}, pullRepo
-              ? `当前项目：${pullRepo}${pullRepoLabel ? ' · ' + pullRepoLabel : ''}`
+            h('p', {className: 'ca-pull-repo', title: pullRepo}, pullRepo
+              ? `当前项目：${displayRepoName(pullRepo)}${pullRepoLabel ? ' · ' + pullRepoLabel : ''}`
               : '请先在侧栏的「项目设置」中选择 Git 仓库。')),
           h('div', {className: 'ca-pulls-tools'},
             h(Button, {
@@ -1028,7 +1071,9 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
             h('strong', null, sessions.length ? '选择一个合并会话' : '暂无合并会话'),
             h('p', null, sessions.length
               ? '从列表打开会话，查看 PR 详情和执行记录。'
-              : '打开「远端 PR」，同步后选择需要处理的 PR。')),
+              : openPanel === 'pulls'
+                ? '选择一个远端 PR 或需求即可开始合并。'
+                : '点击上方「远端 PR」同步并选择待处理 PR。')),
           onOpenKanban && h(Button, {
             type: 'button', size: 'sm', onClick: onOpenKanban,
           }, '打开需求看板')),
@@ -1225,15 +1270,30 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
               sessionPending === 'archive' ? '归档中…'
                 : sessionPending === 'restore' ? '恢复中…'
                   : detail.archived ? '恢复对话' : '归档对话'),
-            h(Button, {type: 'button', disabled: protectedSession, onClick: () => window.confirm(
-              `确定删除此对话？${detail.source_kind === 'github_pr' ? '远端 PR 会话会同步清理临时工作树与临时分支。' : '需求会话会保留需求工作树。'}`
-            ) && deleteConversation(false)}, sessionPending === 'delete' ? '删除中…' : '删除对话'),
+            h(Button, {type: 'button', disabled: protectedSession, onClick: async () => {
+              if (!await confirm({
+                title: '删除对话',
+                message: `确定删除此对话？${detail.source_kind === 'github_pr' ? '远端 PR 会话会同步清理临时工作树与临时分支。' : '需求会话会保留需求工作树。'}`,
+                confirmLabel: '删除',
+                cancelLabel: '取消',
+                danger: true,
+              })) return
+              deleteConversation(false)
+            }}, sessionPending === 'delete' ? '删除中…' : '删除对话'),
             canComplete && h(Button, {
               type: 'button',
-              onClick: () => window.confirm(
-                '核对远端合并状态并清理工作树 ' + detail.worktree_path
-                + '？分支和提交将保留。'
-              ) && complete(false),
-            }, detail.source_kind === 'github_pr' ? '核对远端合并并清理工作树' : '核对已完成并清理工作树')))))
+              onClick: async () => {
+                if (!await confirm({
+                  title: '核对并清理工作树',
+                  message: '核对远端合并状态并清理工作树 ' + detail.worktree_path
+                    + '？分支和提交将保留。',
+                  confirmLabel: '核对并清理',
+                  cancelLabel: '取消',
+                  danger: true,
+                })) return
+                complete(false)
+              },
+            }, detail.source_kind === 'github_pr' ? '核对远端合并并清理工作树' : '核对已完成并清理工作树'))),
+        confirmDialog))
   }
 }

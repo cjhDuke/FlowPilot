@@ -116,7 +116,7 @@ export function createControls(React, glass, createPortal, ToolIcon) {
         h('span',{className:'fp-option-label'},text),
         i===selected&&check))),
         // Stay in the native dialog's top layer, outside its scrolling card.
-        trigger.current.closest('dialog, .fp-shell')))
+        trigger.current.closest('dialog, [data-fp-overlay], .fp-shell') || document.body))
   }
 
   // Keep the original wire value so existing workflow files remain editable.

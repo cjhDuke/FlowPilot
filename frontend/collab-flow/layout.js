@@ -237,9 +237,10 @@ export function buildOverviewGraph(mainAgents = [], conflicts = [], options = {}
   const safeConflicts = Array.isArray(conflicts) ? conflicts : [];
   const cardWidth = NODE_SIZE_ESTIMATES.mainAgentNode.width;
   const cardHeight = 164;
-  const gapX = 110;
-  const gapY = 92;
-  const cols = Math.min(3, Math.max(1, list.length));
+  const gapX = options.gapX ?? 110;
+  const gapY = options.gapY ?? 92;
+  const maxCols = Math.max(1, options.columns ?? 3);
+  const cols = Math.min(maxCols, Math.max(1, list.length));
 
   const nodes = list.map((agent, index) => {
     const col = index % cols;
@@ -378,6 +379,7 @@ function computeTaskTopologyLayers(tasks) {
 /**
  * Builds one main-agent group (root + downstream sub-agents + conflict sessions).
  * Uses smooth bezier curves ('default') and generous topological spacing.
+ * Supports optional compact options (e.g. single-column mobile layout) without changing defaults.
  */
 function buildAgentGroupNodes(mainAgent, relatedConflicts = [], options = {}) {
   const nodes = [];
@@ -390,11 +392,11 @@ function buildAgentGroupNodes(mainAgent, relatedConflicts = [], options = {}) {
   const isCurrent = options.isCurrent !== undefined ? Boolean(options.isCurrent) : true;
   const maxColsPerRow = Math.max(1, Number(options.maxColsPerRow) || 4);
   const layerGapY = Number(options.layerGapY) || 260;
-  const subGapX = Number(options.subGapX) || 96;
-  const conflictGapX = Number(options.conflictGapX) || 96;
+  const subGapX = Number(options.subGapX ?? options.gapX) || 96;
+  const conflictGapX = Number(options.conflictGapX ?? options.gapX) || 96;
   const includeEmpty = options.includeEmpty !== false;
   const conflicts = Array.isArray(relatedConflicts) ? relatedConflicts.filter(Boolean) : [];
-  const conflictColsPerRow = Math.max(1, Number(options.conflictColsPerRow) || conflicts.length || 1);
+  const conflictColsPerRow = Math.max(1, Number(options.conflictColsPerRow ?? options.conflictColumns) || conflicts.length || 1);
   const rawTasks = Array.isArray(mainAgent.context_packet?.tasks)
     ? mainAgent.context_packet.tasks
     : mainAgent.tasks;
@@ -443,7 +445,7 @@ function buildAgentGroupNodes(mainAgent, relatedConflicts = [], options = {}) {
         target: emptyId,
         type: 'default',
         animated: false,
-        style: { stroke: '#94a3b8', strokeWidth: 1.8 }
+        style: { stroke: '#7b8aa3', strokeWidth: 1.8 }
       });
     }
     return { nodes, edges };
@@ -479,7 +481,7 @@ function buildAgentGroupNodes(mainAgent, relatedConflicts = [], options = {}) {
         const isFailed = subState.tone === 'failed';
         const isDone = subState.tone === 'done';
         const edgeStyle = {
-          stroke: isFailed ? '#ef4444' : (isRunning ? '#3b82f6' : (isDone ? '#10b981' : '#94a3b8')),
+          stroke: isFailed ? '#c4453d' : (isRunning ? '#4176e6' : (isDone ? '#1f7a5c' : '#7b8aa3')),
           strokeWidth: isRunning ? 2.4 : 1.8
         };
 
@@ -542,7 +544,7 @@ function buildAgentGroupNodes(mainAgent, relatedConflicts = [], options = {}) {
         });
 
         const edgeStyle = {
-          stroke: confState.tone === 'merged' ? '#10b981' : (confState.tone === 'running' ? '#3b82f6' : '#f59e0b'),
+          stroke: confState.tone === 'merged' ? '#1f7a5c' : (confState.tone === 'running' ? '#4176e6' : '#9a6a12'),
           strokeWidth: 2
         };
 
@@ -576,15 +578,19 @@ function buildAgentGroupNodes(mainAgent, relatedConflicts = [], options = {}) {
 
 /**
  * Builds focused flow graph for a single main agent and its downstream sub-agents & conflict sessions.
+ * Supports optional compact options (e.g. single-column mobile layout) without changing defaults.
  */
-export function buildFocusedFlowGraph(mainAgent, relatedConflicts = []) {
+export function buildFocusedFlowGraph(mainAgent, relatedConflicts = [], options = {}) {
   if (!mainAgent) return { nodes: [], edges: [] };
   return buildAgentGroupNodes(mainAgent, relatedConflicts, {
     focused: true,
     isCurrent: true,
     includeEmpty: true,
-    maxColsPerRow: 4,
-    layerGapY: 260,
+    maxColsPerRow: options.maxColsPerRow ?? 4,
+    layerGapY: options.layerGapY ?? 260,
+    subGapX: options.subGapX ?? options.gapX ?? 96,
+    conflictGapX: options.conflictGapX ?? options.gapX ?? 96,
+    conflictColsPerRow: options.conflictColsPerRow ?? options.conflictColumns,
   });
 }
 
@@ -602,6 +608,10 @@ export function buildExpandedGraph(mainAgents = [], conflicts = [], options = {}
 
   const safeConflicts = Array.isArray(conflicts) ? conflicts : [];
   const groups = [];
+  const maxColsPerRow = Math.max(1, Number(options.maxColsPerRow) || 3);
+  const conflictColsPerRow = Math.max(1, Number(options.conflictColsPerRow) || 3);
+  const layerGapY = Number(options.layerGapY) || 260;
+  const maxRowWidth = Number(options.maxRowWidth) || EXPANDED_MAX_ROW_WIDTH;
 
   list.forEach((agent, index) => {
     const agentKey = String(agent?.id ?? `agent-${index}`);
@@ -611,9 +621,9 @@ export function buildExpandedGraph(mainAgents = [], conflicts = [], options = {}
       focused: false,
       expandedAll: true,
       isCurrent: Boolean(options.currentAgentId && String(options.currentAgentId) === String(agent?.id)),
-      maxColsPerRow: 3,
-      conflictColsPerRow: 3,
-      layerGapY: 260,
+      maxColsPerRow,
+      conflictColsPerRow,
+      layerGapY,
       includeEmpty: false,
     });
     const bounds = getGraphBounds(nodes);
@@ -627,7 +637,7 @@ export function buildExpandedGraph(mainAgents = [], conflicts = [], options = {}
   let row = null;
   for (const group of groups) {
     const groupWidth = group.bounds.width;
-    if (!row || (row.groups.length > 0 && row.width + EXPANDED_GROUP_GAP_X + groupWidth > EXPANDED_MAX_ROW_WIDTH)) {
+    if (!row || (row.groups.length > 0 && row.width + EXPANDED_GROUP_GAP_X + groupWidth > maxRowWidth)) {
       row = { groups: [], width: 0, height: 0 };
       rows.push(row);
     }

@@ -96,7 +96,7 @@ export function createUnifiedSettings(React, glass, ModelSettingsComponent) {
     if (!open) return null
 
     return h(Modal, {
-      className: 'fp-dialog unified-settings-dialog',
+      className: 'fp-dialog model-settings unified-settings-dialog',
       size: 'lg',
       open: true,
       title: '模型与密钥',
@@ -106,13 +106,10 @@ export function createUnifiedSettings(React, glass, ModelSettingsComponent) {
       footer: null
     },
       h('div', {className: 'unified-settings-content'},
-        h('div', {className: 'settings-tab-models'},
-          ModelSettingsComponent
-            ? h(ModelSettingsComponent, {models, onSave: onModelSave, close: onClose})
-            : h('div', {style: {padding: '24px', textAlign: 'center', color: 'var(--text-muted, #6b7280)'}},
-              '正在加载模型配置组件…'
-            )
-        )
+        h('p', {className: 'unified-settings-subtitle'}, '配置模型供应商、接口密钥与启用模型。'),
+        ModelSettingsComponent
+          ? h(ModelSettingsComponent, {models, onSave: onModelSave, close: onClose})
+          : h('p', {className: 'unified-settings-subtitle'}, '正在加载模型配置组件…')
       )
     )
   }

@@ -89,8 +89,10 @@ test('recent repositories are removed from a right-click confirmation without vi
 
   assert.match(controls, /onContextMenu:onItemRemove/)
   assert.doesNotMatch(controls, /fp-option-remove|'×'/)
-  assert.match(project, /window\.confirm/)
+  assert.doesNotMatch(project, /window\.confirm/)
+  assert.match(project, /ConfirmDialog|createConfirmDialog/)
   assert.match(project, /只删除历史记录，不会删除磁盘目录/)
+  assert.match(project, /danger:\s*true/)
 })
 
 function pollingBrowser() {
