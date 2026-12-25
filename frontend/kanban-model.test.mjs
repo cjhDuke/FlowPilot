@@ -38,13 +38,27 @@ test('待审核需求独立于四列看板，并按列表位置稳定排序', ()
   assert.deepEqual(COLUMNS.map(column => column.id), ['backlog', 'doing', 'ready', 'done'])
 })
 
-test('待审核需求使用独立入口并受评审权限控制', () => {
+test('待审核需求使用独立入口，新建与评审都按 GitHub 权限展示结果', () => {
   const source = readFileSync(new URL('./dist/kanban.js', import.meta.url), 'utf8')
   assert.match(source, /待审核需求/)
   assert.match(source, /\/kanban\/review-permission\?repo=/)
+  assert.match(source, /提交后会自动批准并直接进入待办/)
+  assert.match(source, /提交后进入待审核，通过评审后才会加入待办/)
+  assert.match(source, /新建并加入待办/)
+  assert.match(source, /提交待审核/)
   assert.match(source, /\/kanban\/' \+ card\.id \+ '\/approve'/)
   assert.match(source, /disabled: !reviewAllowed \|\| !!reviewBusy/)
   assert.match(source, /仅仓库 owner 或具备写入权限的 collaborator 可通过评审/)
+})
+
+test('需求看板提供可点击的流程帮助并说明新建、批准和交付规则', () => {
+  const source = readFileSync(new URL('./dist/kanban.js', import.meta.url), 'utf8')
+  assert.match(source, /KANBAN_HELP_SECTIONS/)
+  assert.match(source, /btn\('流程帮助'/)
+  assert.match(source, /title: '需求看板工作流程'/)
+  assert.match(source, /owner 或具备 write、maintain、admin 权限/)
+  assert.match(source, /其他用户提交的 GitHub 需求进入“待审核”/)
+  assert.match(source, /历史已完成的 Issue 和已经分配负责人并处于开发中的 Issue 保持原状态/)
 })
 
 test('需求看板移除工作台入口并提供可恢复、可清空的回收站', () => {

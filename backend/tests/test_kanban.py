@@ -1016,20 +1016,30 @@ def test_github_board_pending_review_approval_flow(api_service, tmp_path, monkey
     }
     monkeypatch.setattr(github_issues, "review_permission", lambda *args, **kwargs: dict(allowed))
     updates = []
+    approvals = []
+
+    def record_approval(conn, repo_path, card_data, remote="upstream"):
+        approvals.append(dict(card_data))
+        return {"id": 1}
 
     def update_issue(conn, repo_path, card_data, remote="upstream"):
         updates.append(dict(card_data))
         return github_issues.normalize_issue({
             **raw,
+            "title": card_data["title"],
+            "body": card_data["detail"],
             "labels": [{"name": "fp:approved"}, {"name": "priority:medium"}],
             "updated_at": "2026-12-17T10:00:00Z",
         }, "acme/demo")
 
     monkeypatch.setattr(github_issues, "update_issue", update_issue)
+    monkeypatch.setattr(github_issues, "record_approval", record_approval)
     approved = client.post(f"/api/kanban/{card['id']}/approve")
     assert approved.status_code == 200, approved.text
     assert approved.json()["status"] == "backlog"
     assert updates[-1]["status"] == "backlog"
+    assert approvals[-1]["title"] == "待审核需求"
+    assert approvals[-1]["detail"] == raw["body"]
     assert client.post(f"/api/kanban/{card['id']}/approve").status_code == 409
 
     raw.update({
@@ -1046,6 +1056,13 @@ def test_github_board_pending_review_approval_flow(api_service, tmp_path, monkey
     assert client.patch(
         f"/api/kanban/{card['id']}", json={"status": "pending_review"},
     ).status_code == 409
+    edited = client.patch(
+        f"/api/kanban/{card['id']}", json={"title": "更新后的需求范围"},
+    )
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["status"] == "backlog"
+    assert approvals[-1]["title"] == "更新后的需求范围"
+    assert len(approvals) == 2
 
     raw.update({
         "labels": [{"name": "priority:medium"}],
@@ -1155,38 +1172,66 @@ def test_github_board_writes_go_through_issue_api(api_service, tmp_path, monkeyp
     })
     assert saved.status_code == 200
     monkeypatch.setattr(github_issues, "current_login", lambda conn: "octocat")
+    monkeypatch.setattr(
+        github_issues,
+        "review_permission",
+        lambda *args, **kwargs: {
+            "allowed": True, "login": "octocat", "permission": "write",
+            "role_name": "write", "reason": "当前账号具备仓库写权限，可通过评审。",
+        },
+    )
     creates = []
+    approvals = []
 
     def create_issue(conn, repo_path, card, remote="upstream"):
         creates.append(card)
         return github_issues.normalize_issue({
             "number": 5, "title": card["title"], "body": card["detail"], "state": "open",
-            "labels": [{"name": "fp:doing"}, {"name": "priority:medium"}],
-            "assignees": [{"login": card["assignee"]}],
+            "labels": [{"name": "priority:medium"}],
+            "assignees": [],
+            "html_url": "https://github.com/acme/demo/issues/5",
+            "created_at": "2026-12-17T08:00:00Z",
+            "updated_at": "2026-12-17T09:00:00Z",
+        }, "acme/demo")
+
+    def record_approval(conn, repo_path, card, remote="upstream"):
+        approvals.append(dict(card))
+        return {"id": 1}
+
+    def approve_update(conn, repo_path, card, remote="upstream"):
+        return github_issues.normalize_issue({
+            "number": 5, "title": card["title"], "body": card["detail"], "state": "open",
+            "labels": [{"name": "fp:approved"}, {"name": "priority:medium"}],
+            "assignees": [],
             "html_url": "https://github.com/acme/demo/issues/5",
             "created_at": "2026-12-17T08:00:00Z",
             "updated_at": "2026-12-17T09:00:00Z",
         }, "acme/demo")
 
     monkeypatch.setattr(github_issues, "create_issue", create_issue)
+    monkeypatch.setattr(github_issues, "record_approval", record_approval)
+    monkeypatch.setattr(github_issues, "update_issue", approve_update)
     created = client.post("/api/kanban", json={
         "title": "新需求", "detail": "说明", "status": "doing", "project_repo": str(repo),
     })
     assert created.status_code == 201, created.text
     card = created.json()
     assert card["source"] == "github" and card["github_number"] == 5
-    assert card["status"] == "doing" and card["assignee"] == "octocat"
-    assert creates[0]["assignee"] == "octocat"
+    assert card["status"] == "backlog" and card["assignee"] == ""
+    assert creates[0]["status"] == "pending_review" and creates[0]["assignee"] == ""
+    assert approvals[-1]["title"] == "新需求"
 
     updates = []
 
     def update_issue(conn, repo_path, card_data, remote="upstream"):
         updates.append(card_data)
+        approved = card_data["status"] == "backlog"
+        status_label = "fp:approved" if approved else "fp:ready"
         return github_issues.normalize_issue({
             "number": 5, "title": card_data["title"], "body": card_data["detail"],
             "state": "open",
-            "labels": [{"name": "fp:ready"}, {"name": "priority:high"}, {"name": "UI"}],
-            "assignees": [{"login": card_data["assignee"]}],
+            "labels": [{"name": status_label}, {"name": "priority:high"}, {"name": "UI"}],
+            "assignees": [] if approved else [{"login": card_data["assignee"]}],
             "html_url": "https://github.com/acme/demo/issues/5",
             "created_at": "2026-12-17T08:00:00Z",
             "updated_at": "2026-12-17T10:00:00Z",
@@ -1233,6 +1278,48 @@ def test_github_board_writes_go_through_issue_api(api_service, tmp_path, monkeyp
         item["id"] == card["id"]
         for item in client.get("/api/kanban", params={"repo": str(repo)}).json()
     )
+
+
+def test_github_new_requirement_without_review_permission_stays_pending(
+    api_service, tmp_path, monkeypatch,
+):
+    client, _ = api_service
+    repo, _ = _claim_repository(tmp_path)
+    client.put("/api/kanban/settings", json={"repo": str(repo), "source": "github"})
+    monkeypatch.setattr(
+        github_issues,
+        "review_permission",
+        lambda *args, **kwargs: {
+            "allowed": False, "login": "visitor", "permission": "read",
+            "role_name": "read", "reason": github_issues.REVIEW_DENIED_REASON,
+        },
+    )
+    creates = []
+
+    def create_issue(conn, repo_path, card, remote="upstream"):
+        creates.append(dict(card))
+        return github_issues.normalize_issue({
+            "number": 6, "title": card["title"], "body": card["detail"], "state": "open",
+            "labels": [{"name": "priority:medium"}], "assignees": [],
+            "html_url": "https://github.com/acme/demo/issues/6",
+            "created_at": "2026-12-17T08:00:00Z",
+            "updated_at": "2026-12-17T09:00:00Z",
+        }, "acme/demo")
+
+    def unexpected_approval(*args, **kwargs):
+        raise AssertionError("无评审权限时不应记录批准")
+
+    monkeypatch.setattr(github_issues, "create_issue", create_issue)
+    monkeypatch.setattr(github_issues, "record_approval", unexpected_approval)
+    response = client.post("/api/kanban", json={
+        "title": "外部需求", "detail": "需要评审", "status": "doing", "project_repo": str(repo),
+    })
+
+    assert response.status_code == 201, response.text
+    assert response.json()["status"] == "pending_review"
+    assert response.json()["assignee"] == ""
+    assert creates[0]["status"] == "pending_review"
+    assert creates[0]["assignee"] == ""
 
 
 def test_clear_trash_only_clears_the_current_local_board(api_service):
@@ -1318,6 +1405,14 @@ def test_github_issue_trash_failure_keeps_local_card(api_service, tmp_path, monk
     repo, _ = _claim_repository(tmp_path)
     client.put("/api/kanban/settings", json={"repo": str(repo), "source": "github"})
     monkeypatch.setattr(github_issues, "current_login", lambda conn: "octocat")
+    monkeypatch.setattr(
+        github_issues,
+        "review_permission",
+        lambda *args, **kwargs: {
+            "allowed": False, "login": "octocat", "permission": "read",
+            "role_name": "read", "reason": github_issues.REVIEW_DENIED_REASON,
+        },
+    )
 
     def create_issue(conn, repo_path, card, remote="upstream"):
         return github_issues.normalize_issue({
@@ -1581,15 +1676,17 @@ def test_github_board_decomposition_creates_issues(api_service, tmp_path, monkey
     repo, _ = _claim_repository(tmp_path)
     client.put("/api/kanban/settings", json={"repo": str(repo), "source": "github"})
     created = []
+    approvals = []
 
     def create_issue(conn, repo_path, card, remote="upstream"):
         number = len(created) + 1
         created.append(card)
+        approved = card["status"] == "backlog"
         return github_issues.normalize_issue({
             "number": number, "title": card["title"], "body": card["detail"],
             "state": "open",
             "labels": [
-                {"name": "fp:approved"},
+                *([{"name": "fp:approved"}] if approved else []),
                 {"name": "priority:medium"},
                 *[{"name": tag} for tag in card["tags"]],
             ],
@@ -1599,7 +1696,36 @@ def test_github_board_decomposition_creates_issues(api_service, tmp_path, monkey
             "updated_at": "2026-12-17T09:00:00Z",
         }, "acme/demo")
 
+    def record_approval(conn, repo_path, card, remote="upstream"):
+        approvals.append(dict(card))
+        return {"id": len(approvals)}
+
+    def update_issue(conn, repo_path, card, remote="upstream"):
+        return github_issues.normalize_issue({
+            "number": card["github_number"], "title": card["title"], "body": card["detail"],
+            "state": "open",
+            "labels": [
+                {"name": "fp:approved"},
+                {"name": "priority:medium"},
+                *[{"name": tag} for tag in card["tags"]],
+            ],
+            "assignees": [],
+            "html_url": f"https://github.com/acme/demo/issues/{card['github_number']}",
+            "created_at": "2026-12-17T08:00:00Z",
+            "updated_at": "2026-12-17T09:00:00Z",
+        }, "acme/demo")
+
+    monkeypatch.setattr(
+        github_issues,
+        "review_permission",
+        lambda *args, **kwargs: {
+            "allowed": True, "login": "octocat", "permission": "write",
+            "role_name": "write", "reason": "当前账号具备仓库写权限，可通过评审。",
+        },
+    )
     monkeypatch.setattr(github_issues, "create_issue", create_issue)
+    monkeypatch.setattr(github_issues, "record_approval", record_approval)
+    monkeypatch.setattr(github_issues, "update_issue", update_issue)
 
     def complete(connection, key, messages, max_tokens, **options):
         return {"choices": [{"message": {"content": json.dumps({"items": [
@@ -1616,4 +1742,6 @@ def test_github_board_decomposition_creates_issues(api_service, tmp_path, monkey
     items = response.json()["items"]
     assert len(items) == 2 and len(created) == 2
     assert all(item["source"] == "github" and item["github_number"] for item in items)
+    assert all(item["status"] == "backlog" for item in items)
+    assert len(approvals) == 2
     assert items[0]["tags"] == ["UI"]

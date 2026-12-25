@@ -14,6 +14,34 @@ const PRIORITY_FILTER_ITEMS = [
   {value: 'medium', label: '中优先级'},
   {value: 'low', label: '低优先级'},
 ]
+const KANBAN_HELP_SECTIONS = [
+  {
+    title: '1. 新建需求',
+    items: [
+      '本机需求池：点击“新建需求”后直接进入待办。',
+      'GitHub 需求池：仓库 owner 或具备 write、maintain、admin 权限的账号会自动批准，并直接加入待办。',
+      '其他用户提交的 GitHub 需求进入“待审核”，通过评审后才能加入待办。',
+      'Agent 拆解遵循相同规则：有权限时逐条批准入待办，否则逐条进入待审核。',
+    ],
+  },
+  {
+    title: '2. 批准的判断',
+    items: [
+      '除 fp:approved 标签外，系统还会核验批准人权限，以及批准时的标题和说明。',
+      '单独手工添加标签，或批准后修改标题、说明，都不会视为有效批准。',
+      '历史已完成的 Issue 和已经分配负责人并处于开发中的 Issue 保持原状态，无需补批准；重新打开并清空负责人后才按新规则评审。',
+    ],
+  },
+  {
+    title: '3. 开发与完成',
+    items: [
+      '待办：通过评审，可以领取并创建独立分支和 worktree。',
+      '开发中：已经领取并分配负责人；提交 PR 后进入待合并。',
+      '待合并：等待 PR 验证、合并或人工验收。',
+      '已完成：需求已经关闭或交付完成。',
+    ],
+  },
+]
 
 function onMenuKey(event) {
   const items = Array.from(event.currentTarget.querySelectorAll('[role="menuitem"]'))
@@ -327,6 +355,7 @@ export function createKanban(React, glass, request, Choice) {
     const [agentId, setAgentId] = useState('')
     const [githubTarget, setGithubTarget] = useState(project.github_target || null)
     const [progressOpen, setProgressOpen] = useState(false)
+    const [helpOpen, setHelpOpen] = useState(false)
     const [syncBusy, setSyncBusy] = useState(false)
     const [autoSync, setAutoSync] = useState(null)
     const [trashOpen, setTrashOpen] = useState(false)
@@ -368,7 +397,7 @@ export function createKanban(React, glass, request, Choice) {
       profile.id === agentId && profile.key && String(profile.model || '').trim())
     pollingPaused.current = busy || attachmentBusy || claimBusy || nameBusy || syncBusy || trashBusy
       || !!restoreBusy || trashClearBusy || !!editing || !!prDetails || !!claiming || confirming
-      || !!viewer || trashOpen || reviewOpen
+      || !!viewer || trashOpen || reviewOpen || helpOpen
 
     useEffect(() => {
       if (!viewer) return undefined
@@ -425,6 +454,25 @@ export function createKanban(React, glass, request, Choice) {
         window.clearInterval(timer)
         window.removeEventListener('focus', focused)
       }
+    }, [boardSource, boardRepo])
+
+    useEffect(() => {
+      if (boardSource !== 'github' || !boardRepo) {
+        setReviewPermission(null)
+        return undefined
+      }
+      let live = true
+      setReviewPermission({loading: true})
+      request('/kanban/review-permission?repo=' + encodeURIComponent(boardRepo))
+        .then(permission => { if (live) setReviewPermission({...permission, loading: false}) })
+        .catch(problem => {
+          if (live) setReviewPermission({
+            allowed: false,
+            loading: false,
+            reason: '无法确认 GitHub 新建权限：' + String(problem),
+          })
+        })
+      return () => { live = false }
     }, [boardSource, boardRepo])
 
     useEffect(() => {
@@ -859,7 +907,7 @@ export function createKanban(React, glass, request, Choice) {
       const data = {
         title: editing.title.trim(),
         detail: editing.detail.trim(),
-        status: editing.status,
+        status: !editing.id && boardSource === 'github' ? 'backlog' : editing.status,
         priority: editing.priority,
         assignee: editing.assignee.trim(),
         tags: parseTags(editing.tags),
@@ -875,6 +923,7 @@ export function createKanban(React, glass, request, Choice) {
       setAction('save')
       setError('')
       try {
+        const creating = !editing.id
         const saved = editing.id
           ? await request('/kanban/' + editing.id, 'PATCH', payload())
           : await request('/kanban', 'POST', payload())
@@ -884,6 +933,11 @@ export function createKanban(React, glass, request, Choice) {
             : item)
           : [...items, saved]))
         setEditing(null)
+        if (creating && boardSource === 'github') {
+          setNotice(saved.approval_warning || (saved.status === 'backlog'
+            ? '已自动批准并加入待办。'
+            : '已提交，等待评审后加入待办。'))
+        }
       } catch (problem) {
         setError(String(problem))
       } finally {
@@ -901,8 +955,18 @@ export function createKanban(React, glass, request, Choice) {
         const result = await request('/kanban/decompose', 'POST',
           {...decompositionPayload(editing, selectedAgent), project_repo: boardRepo},
           selectedAgent.key)
-        setCards(items => sortCards([...items, ...(result.items || [])]))
+        const created = result.items || []
+        setCards(items => sortCards([...items, ...created]))
         setEditing(null)
+        if (boardSource === 'github') {
+          const backlogCount = created.filter(item => item.status === 'backlog').length
+          const pendingCount = created.filter(item => item.status === 'pending_review').length
+          setNotice(pendingCount && backlogCount
+            ? `已拆解 ${created.length} 条：${backlogCount} 条已批准进入待办，${pendingCount} 条进入待审核。`
+            : pendingCount
+              ? `已拆解 ${created.length} 条需求，均在待审核中。`
+              : `已拆解并发起 ${created.length} 条需求，均已批准进入待办。`)
+        }
       } catch (problem) {
         setError(String(problem))
       } finally {
@@ -1180,6 +1244,9 @@ export function createKanban(React, glass, request, Choice) {
       ? (githubTarget?.full_name ? `GitHub · ${githubTarget.full_name}` : 'GitHub Issues')
       : '本机'
     const reviewAllowed = reviewPermission?.allowed === true
+    const creatingGithub = !editing?.id && boardSource === 'github'
+    const directGithubEntry = creatingGithub && reviewAllowed
+    const checkingGithubEntry = creatingGithub && (!reviewPermission || reviewPermission.loading)
     const reviewPermissionText = reviewPermission?.loading
       ? '正在确认当前 GitHub 账号的评审权限…'
       : reviewAllowed
@@ -1216,6 +1283,11 @@ export function createKanban(React, glass, request, Choice) {
             icon: icons.refresh, title: autoSync?.enabled
               ? '也可点击立即从 GitHub Issues 拉取最新需求'
               : '从 GitHub Issues 拉取最新需求'}),
+          btn('流程帮助', () => setHelpOpen(true), {
+            size: 'md',
+            className: 'kanban-secondary-btn',
+            title: '查看需求如何新建、评审、领取和完成',
+          }),
           (boardSource === 'github' || pendingReview.length > 0) && h('button', {
             type: 'button',
             className: 'kanban-review-trigger' + (pendingReview.length ? ' has-items' : ''),
@@ -1331,11 +1403,22 @@ export function createKanban(React, glass, request, Choice) {
             disabled: busy || attachmentBusy}),
           btn('取消', close, {size: 'md', disabled: busy || attachmentBusy}),
           !editing?.id && h(Button, {type: 'button', size: 'md', onClick: decompose, disabled: busy || attachmentBusy
-            || !editing?.title?.trim() || !selectedAgent, loading: busy && action === 'decompose'},
-          'Agent 拆解到待办'),
+            || checkingGithubEntry || !editing?.title?.trim() || !selectedAgent,
+            loading: busy && action === 'decompose'},
+          directGithubEntry ? 'Agent 拆解到待办'
+            : creatingGithub ? 'Agent 拆解后待审核' : 'Agent 拆解到待办'),
           h(Button, {type: 'submit', form: 'kanban-form', variant: 'filled', size: 'md', loading: busy,
-            disabled: busy || attachmentBusy || !editing?.title?.trim()}, '保存'))},
+            disabled: busy || attachmentBusy || checkingGithubEntry || !editing?.title?.trim()},
+          creatingGithub
+            ? (checkingGithubEntry ? '正在确认权限…' : directGithubEntry ? '新建并加入待办' : '提交待审核')
+            : '保存'))},
       h('form', {id: 'kanban-form', className: 'kanban-form', onSubmit: save, onPaste: handleAttachmentPaste},
+        creatingGithub && h('p', {className: 'kanban-agent-note kanban-tier-note', role: 'status'},
+          checkingGithubEntry
+            ? '正在确认当前 GitHub 账号的新建权限…'
+            : directGithubEntry
+              ? '当前账号具备仓库写权限，提交后会自动批准并直接进入待办。'
+              : '提交后进入待审核，通过评审后才会加入待办。'),
         h('label', null, '标题',
           h(Input, {value: editing?.title || '', maxLength: 200,
             onValueChange: value => setEditing({...editing, title: value}),
@@ -1355,11 +1438,16 @@ export function createKanban(React, glass, request, Choice) {
             : h('p', {className: 'kanban-agent-note'},
               '请先在「模型与密钥」配置模型与密钥。'),
           agentOptions.length > 0 && h('p', {className: 'kanban-agent-note'},
-            '拆解结果将写入「待办」。')),
+            directGithubEntry ? '拆解结果会分别批准并写入「待办」。'
+              : creatingGithub ? '拆解结果会分别进入「待审核」。'
+                : '拆解结果将写入「待办」。')),
         h('div', {className: 'kanban-form-grid'},
           h('label', null, '状态',
-            h(Choice, {items: STATUS_ITEMS, value: editing?.status || 'backlog',
-              onValueChange: value => setEditing({...editing, status: value}), 'aria-label': '需求状态'})),
+            creatingGithub
+              ? h('span', {className: 'kanban-agent-note'},
+                checkingGithubEntry ? '正在确认权限' : directGithubEntry ? '待办（自动批准）' : '待审核')
+              : h(Choice, {items: STATUS_ITEMS, value: editing?.status || 'backlog',
+                onValueChange: value => setEditing({...editing, status: value}), 'aria-label': '需求状态'})),
           h('label', null, '优先级',
             h(Choice, {items: PRIORITIES, value: editing?.priority || 'medium',
               onValueChange: value => setEditing({...editing, priority: value}), 'aria-label': '需求优先级'}))),
@@ -1389,6 +1477,16 @@ export function createKanban(React, glass, request, Choice) {
             setError('')
           }})),
         error && h('p', {className: 'kanban-error', role: 'alert'}, error))),
+      h(Modal, {className: 'fp-dialog kanban-dialog kanban-help-dialog', open: helpOpen,
+        title: '需求看板工作流程', closeButton: true, onOpenChange: setHelpOpen,
+        footer: btn('知道了', () => setHelpOpen(false), {size: 'md'})},
+      h('div', {className: 'kanban-help'},
+        KANBAN_HELP_SECTIONS.map(section => h('section', {
+          key: section.title, className: 'kanban-agent-box',
+        },
+          h('strong', {className: 'kanban-help-title'}, section.title),
+          h('ul', {className: 'kanban-help-list'},
+            ...section.items.map(item => h('li', {key: item}, item))))))),
       h(Modal, {className: 'fp-dialog kanban-dialog kanban-progress-dialog', open: progressOpen,
         title: '流程进度', closeButton: true, onOpenChange: setProgressOpen,
         footer: btn('关闭', () => setProgressOpen(false), {size: 'md'})},

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import sqlite3
 from urllib.parse import quote
@@ -13,6 +14,10 @@ import sqlite_runtime
 
 
 APPROVED_LABEL = "fp:approved"
+APPROVAL_MARKER = "flowpilot-approval:v1"
+APPROVAL_PATTERN = re.compile(
+    r"<!--\s*flowpilot-approval:v1\s+digest=([0-9a-f]{64})\s*-->"
+)
 STATE_LABELS = {
     "doing": "fp:doing",
     "ready": "fp:ready",
@@ -123,6 +128,37 @@ def _status(state, labels, assignee):
     return "doing"
 
 
+def approval_fingerprint(title, detail):
+    text = json.dumps(
+        [
+            str(title or "").strip().replace("\r\n", "\n").replace("\r", "\n"),
+            str(detail or "").replace("\r\n", "\n").replace("\r", "\n"),
+        ],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def approval_comment_body(card):
+    digest = approval_fingerprint(card.get("title"), card.get("detail"))
+    return (
+        "FlowPilot 已批准这条需求。\n\n"
+        f"批准时的内容指纹：`{digest}`\n\n"
+        f"<!-- {APPROVAL_MARKER} digest={digest} -->"
+    )
+
+
+def comment_approves_issue(comment, card):
+    if not isinstance(comment, dict):
+        return False
+    body = comment.get("body")
+    if not isinstance(body, str):
+        return False
+    digest = approval_fingerprint(card.get("title"), card.get("detail"))
+    return digest in APPROVAL_PATTERN.findall(body)
+
+
 def normalize_issue(raw, full_name):
     """Map one GitHub issue payload to the local requirement card fields."""
     number = int(raw.get("number") or 0)
@@ -226,8 +262,10 @@ def _connection_optional(conn):
         return "", login, message
 
 
-def review_permission(conn, full_name="", *, repo_path="", remote="upstream"):
-    """Confirm whether the connected GitHub account may approve requirements."""
+def review_permission(
+    conn, full_name="", *, repo_path="", remote="upstream", actor="",
+):
+    """Confirm whether a GitHub account may approve requirements."""
     result = {
         "allowed": False,
         "login": "",
@@ -235,7 +273,8 @@ def review_permission(conn, full_name="", *, repo_path="", remote="upstream"):
         "role_name": "",
         "reason": "",
     }
-    token, login, connection_error = _connection_optional(conn)
+    token, connected_login, connection_error = _connection_optional(conn)
+    login = str(actor or connected_login).strip()
     result["login"] = login
     if connection_error or not token:
         result["reason"] = f"无法确认 GitHub 评审权限：{connection_error or '请先连接 GitHub。'}"
@@ -292,9 +331,10 @@ def review_permission(conn, full_name="", *, repo_path="", remote="upstream"):
                         inferred = role
                         break
                 is_owner = login.casefold() == owner.casefold()
+                connected = login.casefold() == connected_login.casefold()
                 raw = {
-                    "permission": inferred or ("admin" if is_owner else ""),
-                    "role_name": "owner" if is_owner else inferred,
+                    "permission": (inferred if connected else "") or ("admin" if is_owner else ""),
+                    "role_name": "owner" if is_owner else (inferred if connected else ""),
                 }
     except github_pr.GitHubError as error:
         result["reason"] = f"无法确认 GitHub 评审权限：{error}"
@@ -324,11 +364,84 @@ def review_permission(conn, full_name="", *, repo_path="", remote="upstream"):
     return result
 
 
+def record_approval(conn, repo_path, card, remote="upstream"):
+    token, _ = _connection(conn)
+    info = _issue_repo_info(repo_path, card, remote)
+    number = int(card.get("github_number") or 0)
+    if number <= 0:
+        raise github_pr.GitHubError("这条需求没有关联 GitHub Issue。", 409, "not_linked")
+    sqlite_runtime.release_write_transaction(conn, "记录 GitHub 需求批准")
+    with github_pr._make_client(token) as client:
+        return github_pr._request_json(
+            client,
+            "POST",
+            f"{github_pr._repo_path(info)}/issues/{number}/comments",
+            token,
+            payload={"body": approval_comment_body(card)},
+        )
+
+
+def approval_is_valid(conn, repo_path, card, remote="upstream", permission_cache=None):
+    number = int(card.get("github_number") or 0)
+    full_name = str(card.get("github_repo") or "").strip()
+    if number <= 0 or "/" not in full_name:
+        return False
+    token, _ = _connection(conn)
+    info = _issue_repo_info(repo_path, card, remote)
+    sqlite_runtime.release_write_transaction(conn, "核验 GitHub 需求批准")
+    comments = []
+    try:
+        with github_pr._make_client(token) as client:
+            for page in range(1, MAX_PAGES + 1):
+                batch = github_pr._request_json(
+                    client,
+                    "GET",
+                    f"{github_pr._repo_path(info)}/issues/{number}/comments",
+                    token,
+                    params={"page": page, "per_page": 100},
+                )
+                if not isinstance(batch, list):
+                    return False
+                comments.extend(batch)
+                if len(batch) < 100:
+                    break
+    except (github_pr.GitHubError, git_tree.GitError):
+        return False
+    permissions = permission_cache if isinstance(permission_cache, dict) else {}
+    for comment in reversed(comments):
+        if not comment_approves_issue(comment, card):
+            continue
+        user = comment.get("user") if isinstance(comment, dict) else None
+        login = str(user.get("login") or "").strip() if isinstance(user, dict) else ""
+        if not login:
+            continue
+        key = (full_name.casefold(), login.casefold())
+        if key not in permissions:
+            permissions[key] = bool(review_permission(
+                conn, full_name, actor=login, remote=remote,
+            ).get("allowed"))
+        if permissions[key]:
+            return True
+    return False
+
+
+def _normalize_pulled_issue(
+    conn, repo_path, raw, full_name, remote="upstream", permission_cache=None,
+):
+    card = normalize_issue(raw, full_name)
+    if card["status"] == "backlog" and not approval_is_valid(
+        conn, repo_path, card, remote=remote, permission_cache=permission_cache,
+    ):
+        card["status"] = "pending_review"
+    return card
+
+
 def pull_issues(conn, repo_path, remote="upstream"):
     token, _ = _connection(conn)
     info = repo_info(repo_path, remote)
     cards = []
     sqlite_runtime.release_write_transaction(conn, "同步 GitHub Issue 列表")
+    permission_cache = {}
     with github_pr._make_client(token) as client:
         for page in range(1, MAX_PAGES + 1):
             batch = github_pr._request_json(
@@ -340,7 +453,10 @@ def pull_issues(conn, repo_path, remote="upstream"):
                 break
             for item in batch:
                 if isinstance(item, dict) and "pull_request" not in item:
-                    cards.append(normalize_issue(item, info["full_name"]))
+                    cards.append(_normalize_pulled_issue(
+                        conn, repo_path, item, info["full_name"], remote=remote,
+                        permission_cache=permission_cache,
+                    ))
             if len(batch) < 100:
                 break
     return {"repository": info, "issues": cards}
@@ -358,7 +474,9 @@ def pull_issue(conn, repo_path, card, remote="upstream"):
         raw = github_pr._request_json(
             client, "GET", f"{github_pr._repo_path(info)}/issues/{number}", token,
         )
-    return normalize_issue(raw, info["full_name"])
+    return _normalize_pulled_issue(
+        conn, repo_path, raw, info["full_name"], remote=remote,
+    )
 
 
 def create_issue(conn, repo_path, card, remote="upstream"):

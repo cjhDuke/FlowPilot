@@ -1150,16 +1150,34 @@ def create_card_record(connect, body):
                 raise HTTPException(409, "请先为需求看板设置项目仓库，再创建 GitHub 需求。")
             payload = body.model_dump()
             remote = board_github_remote(conn, repo)
+            permission = check_review_permission(conn, repo=repo)
+            approved = permission.get("allowed") is True
+            payload.update({"status": "pending_review", "assignee": ""})
             try:
-                if payload["status"] != "backlog" and not payload["assignee"].strip():
-                    payload["assignee"] = github_issues.current_login(conn)
                 card = github_issues.create_issue(conn, repo, payload, remote=remote)
                 set_github_repo(conn, repo, card.get("github_repo"))
             except (github_pr.GitHubError, git_tree.GitError) as error:
                 _raise_github(error)
+            approval_warning = ""
+            if approved:
+                try:
+                    github_issues.record_approval(conn, repo, card, remote=remote)
+                    approved_card = github_issues.update_issue(
+                        conn, repo, {**card, "status": "backlog", "assignee": ""},
+                        remote=remote,
+                    )
+                    if approved_card.get("status") == "backlog":
+                        card = approved_card
+                    else:
+                        approval_warning = "批准已记录，但 GitHub 尚未把需求放入待办，请稍后重试。"
+                except (github_pr.GitHubError, git_tree.GitError) as error:
+                    approval_warning = f"需求已提交待审核，但自动批准失败：{error}"
             item_id = _insert_github_card(conn, card, repo)
             _renumber(conn, card["status"])
-            return _row(conn.execute("SELECT * FROM requirement WHERE id=?", (item_id,)).fetchone())
+            created = _row(conn.execute("SELECT * FROM requirement WHERE id=?", (item_id,)).fetchone())
+            if approval_warning:
+                created["approval_warning"] = approval_warning
+            return created
         now = _now()
         tag_list = list(dict.fromkeys(tag.strip() for tag in body.tags if tag.strip()))
         item_id = uuid4().hex
@@ -1580,6 +1598,20 @@ def register(app, connect):
                              else current["assignee"]),
                 "tags": tags,
             }
+            content_changed = (
+                merged["title"] != current["title"]
+                or merged["detail"] != current["detail"]
+            )
+            approve_transition = (
+                current["status"] == "pending_review" and status == "backlog"
+            )
+            reapprove_content = (
+                current["status"] == "backlog"
+                and status == "backlog"
+                and content_changed
+            )
+            if reapprove_content:
+                require_review_permission(conn, current)
             pr_fields = ("pr_number", "pr_url", "pr_title", "pr_body", "pr_base", "pr_head", "pr_state")
             pr_changed = any(getattr(body, key) is not None for key in pr_fields)
             pr_values = {key: getattr(body, key) if getattr(body, key) is not None else current.get(key)
@@ -1598,6 +1630,10 @@ def register(app, connect):
                     repo = current["project_repo"].strip() or get_board_settings(conn)["repo"]
                     remote = board_github_remote(conn, repo)
                     try:
+                        if approve_transition or reapprove_content:
+                            github_issues.record_approval(
+                                conn, repo, {**current, **merged}, remote=remote,
+                            )
                         synced = github_issues.update_issue(
                             conn, repo, {**current, **merged}, remote=remote,
                         )
@@ -1652,6 +1688,7 @@ def register(app, connect):
             repo = card["project_repo"].strip() or get_board_settings(conn)["repo"]
             remote = board_github_remote(conn, repo)
             try:
+                github_issues.record_approval(conn, repo, card, remote=remote)
                 synced = github_issues.update_issue(
                     conn, repo, {**card, "status": "backlog", "assignee": ""}, remote=remote,
                 )

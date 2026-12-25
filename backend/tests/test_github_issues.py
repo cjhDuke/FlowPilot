@@ -219,6 +219,62 @@ def test_issue_payload_mirrors_state_priority_owner_and_tags():
     assert done["labels"] == ["priority:high"]
 
 
+def test_approval_comment_binds_approval_to_current_content():
+    card = {"title": "需求标题", "detail": "需求说明"}
+    comment = {"body": github_issues.approval_comment_body(card)}
+
+    assert github_issues.comment_approves_issue(comment, card)
+    assert not github_issues.comment_approves_issue(
+        comment, {"title": "需求标题", "detail": "批准后被修改的说明"},
+    )
+    assert github_issues.approval_fingerprint("需求标题", "需求说明") == (
+        github_issues.approval_fingerprint(" 需求标题 ", "需求说明")
+    )
+
+
+def test_approval_requires_comment_from_reviewer(monkeypatch):
+    card = {
+        "github_repo": "acme/demo", "github_number": 7,
+        "title": "需要评审", "detail": "批准时说明",
+    }
+    body = github_issues.approval_comment_body(card)
+
+    def handler(request):
+        if request.url.path == "/repos/acme/demo/issues/7/comments":
+            return httpx.Response(200, json=[
+                {"body": body, "user": {"login": "visitor"}},
+                {"body": body, "user": {"login": "reviewer"}},
+            ], request=request)
+        login = request.url.path.rsplit("/", 2)[-2]
+        role = "write" if login == "reviewer" else "read"
+        return httpx.Response(200, json={
+            "permission": role, "role_name": role, "user": {"login": login},
+        }, request=request)
+
+    connection = connected_db()
+    mock_github(monkeypatch, handler)
+
+    assert github_issues.approval_is_valid(connection, "D:/repo", card)
+    assert not github_issues.approval_is_valid(
+        connection, "D:/repo", {**card, "detail": "批准后的新内容"},
+    )
+
+
+def test_pulled_approved_label_requires_matching_approval_record(monkeypatch):
+    raw = make_issue(labels=[{"name": "fp:approved"}])
+    monkeypatch.setattr(github_issues, "approval_is_valid", lambda *args, **kwargs: False)
+    unverified = github_issues._normalize_pulled_issue(
+        connected_db(), "D:/repo", raw, "acme/demo",
+    )
+    assert unverified["status"] == "pending_review"
+
+    monkeypatch.setattr(github_issues, "approval_is_valid", lambda *args, **kwargs: True)
+    verified = github_issues._normalize_pulled_issue(
+        connected_db(), "D:/repo", raw, "acme/demo",
+    )
+    assert verified["status"] == "backlog"
+
+
 def test_update_issue_writes_mapped_payload_through_api(monkeypatch):
     calls = []
 
