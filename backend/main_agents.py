@@ -4968,6 +4968,22 @@ def _subtask_limits(*instructions: str) -> tuple[int | None, bool]:
     return min(caps, default=None), allow_commands
 
 
+DEFAULT_SUBTASK_TIMEOUT_SECONDS = 1800
+
+
+def _subtask_timeout_seconds() -> int | None:
+    raw = os.environ.get("FLOWPILOT_SUBTASK_TIMEOUT")
+    if raw is None or not str(raw).strip():
+        return DEFAULT_SUBTASK_TIMEOUT_SECONDS
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return DEFAULT_SUBTASK_TIMEOUT_SECONDS
+    if value <= 0:
+        return None
+    return value
+
+
 def _run_subtask(connect, agent_id: str, task_id: str) -> None:
     entry = _register_active_subtask(task_id, agent_id)
     finalized = False
@@ -5105,7 +5121,7 @@ def _run_subtask(connect, agent_id: str, task_id: str) -> None:
                                 model=task["model"],
                                 reasoning_effort=str(task.get("reasoning_effort") or ""),
                                 env_overrides=env, extra_args=extra,
-                                timeout=600,
+                                timeout=_subtask_timeout_seconds(),
                                 conn=conn,
                                 on_event=record_event,
                                 on_process=on_process,
