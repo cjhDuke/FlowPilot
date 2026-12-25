@@ -17,7 +17,7 @@ FlowPilot 是本地优先的多 Agent 代码工作台：FastAPI 在本机提供 
 | 并行与协作 | `backend/parallel.py`、`parallel_git.py`、`parallel_planner.py`、`workflow_templates.py`、`policy_resolver.py`、`pty_manager.py`、`collab_hub.py` | 多 Worktree 并行开发、集成与返工、模板策略、实时终端、Diff 批注和人工决策。 |
 | 文档工作流 | `backend/engine.py`、`planner.py`、`agents.py`、`document_tools.py`、`office_documents.py`、`providers.py`、`key_store.py` | 保留的 DAG 工具、文档解析、结构化评审、模型协议和 DPAPI 密钥存储；新增工具需同步目录与测试。 |
 | 维护与恢复 | `backend/maintenance.py`、`scripts/recovery.py`、`scripts/release_check.py` | 备份、诊断脱敏、白名单清理、恢复演练与发布一致性检查。 |
-| 前端 | `frontend/dist/`、`frontend/workbench/`、`frontend/collab-flow/` | `frontend/dist/` 是实际静态根目录；`shell.js` 组装当前导航与页面，外层独立模块直接维护，工作台和协作流图由源码构建。 |
+| 前端 | `frontend/dist/`、`frontend/workbench/`、`frontend/collab-flow/` | `frontend/dist/` 是实际静态根目录；`shell.js` 组装当前导航与页面，`unify.css` 是最后加载的全局玻璃材质层，外层独立模块直接维护，工作台和协作流图由源码构建。 |
 | 桌面与脚本 | `desktop/FlowPilot.cs`、`desktop/host.py`、`scripts/` | 桌面壳启动本地服务；`setup.ps1`、`dev.ps1`、`build.ps1`、`preview.ps1` 负责环境、开发和隔离预览。 |
 | 测试与文档 | `backend/tests/`、`frontend/*.test.mjs`、`docs/` | pytest、Node 测试、浏览器/桌面冒烟，以及架构、UI、权限、迁移和协作规范。 |
 
@@ -34,7 +34,7 @@ FlowPilot 是本地优先的多 Agent 代码工作台：FastAPI 在本机提供 
 - **验证可追溯**：候选修改、检查、独立审查和人工接受绑定当前提交与内容；代码或基线变化后旧证据必须失效。缺少必选检查、环境阻塞或结果过期时不得接受；Change 修改与验收成功不等于已合并或已发布。
 - **工作流与交接**：文档 DAG 保存或执行前必须通过 `compile_graph`；Agent 间使用明确的数据结构交接，不拼接无限制聊天历史。任务派发写清 scope、权限、限制和验收边界。
 - **模块边界**：各领域负责自身校验、持久化和状态转换，跨模块通过领域服务或适配器交互，不直接读写内部表。GitHub、CLI、模型和外部存储放在可替换适配层后；新能力优先独立模块或清晰扩展点。
-- **前端边界**：不要清空或整体覆盖 `frontend/dist/`。外层独立脚本直接在该目录维护；修改 `frontend/workbench/` 或 `frontend/collab-flow/` 后运行 `npm run build`，不手改生成目录 `frontend/dist/workbench/`。界面与控件遵循 `docs/UI-STANDARD.md`。
+- **前端边界**：不要清空或整体覆盖 `frontend/dist/`。外层独立脚本直接在该目录维护；修改 `frontend/workbench/` 或 `frontend/collab-flow/` 后运行 `npm run build`，不手改生成目录 `frontend/dist/workbench/` 及生成的 `collab-flow.js/css`。界面与控件遵循 `docs/UI-STANDARD.md`：玻璃令牌与全局兜底集中在最后加载的 `frontend/dist/unify.css`（使用 `--ui-glass-*` / `--ui-btn-*` 与 `.fp-glass-*`，不写大片纯白或扁平纯色，不隐藏 `.lg-drawn` 或覆盖 `--lg-rim`）；分段控件、搜索框和下拉分别复用 Glisse `SegmentedControl`、`SearchField` 与 `controls.js` 的 `Choice`，页面样式只负责布局尺寸，不重绘组件轨道、滑块或内层输入框；`frontend/dist/vendor/glisse.js` 由 `node frontend/vendor-glisse.cjs` 生成，禁止直接修改。
 
 ## 协作规范
 
