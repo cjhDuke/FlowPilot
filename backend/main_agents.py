@@ -7044,22 +7044,41 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             raise HTTPException(422, "请填写已有 PR 信息，或开启自动创建 PR。")
         return values
 
+    def _sync_github_issue_status(connect, requirement_id: str, status: str):
+        try:
+            with connect() as conn:
+                row = conn.execute(
+                    "SELECT * FROM requirement WHERE id=?", (requirement_id,),
+                ).fetchone()
+                if not row or row["source"] != "github":
+                    return {}
+                current = kanban._row(row)
+                repo = str(current.get("project_repo") or current.get("repo") or "").strip()
+                repo = repo or kanban.get_board_settings(conn)["repo"]
+                remote = kanban.board_github_remote(conn, repo)
+                synced = github_issues.update_issue(
+                    conn, repo, {**current, "status": status}, remote=remote,
+                )
+                if isinstance(synced, dict) and synced:
+                    conn.execute(
+                        "UPDATE requirement SET github_url=?, github_updated_at=? WHERE id=?",
+                        (
+                            synced.get("github_url") or current.get("github_url", ""),
+                            synced.get("github_updated_at") or current.get("github_updated_at", ""),
+                            requirement_id,
+                        ),
+                    )
+                    conn.commit()
+                return synced if isinstance(synced, dict) else {}
+        except Exception:
+            # Local development flow must continue even when GitHub is unavailable.
+            return {}
+
     def _acceptance_github_issue_sync(connect, requirement):
         row = dict(requirement or {})
         if row.get("source") != "github" or row.get("status") == "ready":
             return {}
-        repo = str(row.get("project_repo") or row.get("repo") or "").strip()
-        try:
-            with connect() as conn:
-                repo = repo or kanban.get_board_settings(conn)["repo"]
-                remote = kanban.board_github_remote(conn, repo)
-                synced = github_issues.update_issue(
-                    conn, repo, {**row, "status": "ready"}, remote=remote,
-                )
-            return synced if isinstance(synced, dict) else {}
-        except Exception:
-            # Local PR acceptance must succeed even when GitHub is unavailable.
-            return {}
+        return _sync_github_issue_status(connect, str(row.get("id") or ""), "ready")
 
     def _mark_pr_pending(conn, agent_id, agent, requirement, values, github_synced=None):
         req = kanban.update_requirement_pr(
@@ -7993,6 +8012,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             raise HTTPException(400, "请输入消息内容或至少上传一个附件。")
         message_id = str(uuid4())
         timestamp = now()
+        reopened_requirement_id = ""
         with turn_lock_for(agent_id):
             queue_id = ""
             with connect() as conn:
@@ -8059,6 +8079,25 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                         or requested_effort not in (selected.get("reasoning_efforts") or [])
                     ):
                         raise HTTPException(422, "当前执行器不支持所选思考强度。")
+                requirement_id = str(agent.get("requirement_id") or "")
+                requirement_row = (
+                    conn.execute(
+                        "SELECT status FROM requirement WHERE id=?",
+                        (requirement_id,),
+                    ).fetchone()
+                    if requirement_id else None
+                )
+                reopened = bool(
+                    requirement_row and requirement_row["status"] in ("ready", "done")
+                )
+                if reopened:
+                    kanban.reopen_requirement_for_development(conn, requirement_id)
+                    reopened_requirement_id = requirement_id
+                if reopened or agent["status"] == "done":
+                    conn.execute(
+                        "UPDATE wb_main_agent SET local_accepted_at='', updated=? WHERE id=?",
+                        (timestamp, agent_id),
+                    )
                 if not busy:
                     queue_id = scheduler_module.new_queue_id()
                     conn.execute(
@@ -8134,6 +8173,8 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                         503,
                         f"消息已保存（{message_id}），但启动执行失败：{error}",
                     ) from exc
+        if reopened_requirement_id:
+            _sync_github_issue_status(connect, reopened_requirement_id, "doing")
         return {
             "message_id": message_id,
             "queue_id": queue_id,
