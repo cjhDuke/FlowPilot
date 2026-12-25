@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 import sys
 import tempfile
 from pathlib import Path
 from typing import Any
+
+import sqlite_runtime
 
 MCP_CAPABLE_CLIS = {"claude", "claudecode", "codex"}
 
@@ -72,8 +73,11 @@ if __name__ == "__main__":
 
     @contextmanager
     def connect_factory():
-        with closing(sqlite3.connect(db_path)) as conn, conn:
-            conn.row_factory = sqlite3.Row
+        with closing(sqlite_runtime.connect(
+            db_path,
+            operation="处理主 Agent MCP 工具调用",
+            row_factory=True,
+        )) as conn, conn:
             yield conn
 
     tools_list = []

@@ -1117,3 +1117,56 @@ def test_requirement_pull_matches_fork_and_guards_tested_sha(service):
     response = client.post("/api/github/pulls/55/merge", json=payload)
     assert response.status_code == 200, response.text
     assert next(call for call in mock.calls if call["method"] == "PUT")["json"]["sha"] == "a" * 40
+
+
+def test_merge_recovers_after_local_write_failure_without_repeating_put(
+    service, monkeypatch,
+):
+    client, repo, _, mock = service
+    connect(client)
+    state = {"merged": False}
+
+    def current_pull(_request):
+        if state["merged"]:
+            return raw_pull(
+                56,
+                state="closed",
+                merged=True,
+                merge_commit_sha="d" * 40,
+            )
+        return raw_pull(56)
+
+    def merge_pull(_request):
+        state["merged"] = True
+        return {"merged": True, "sha": "d" * 40}
+
+    mock.routes[("GET", "/repos/acme/demo/pulls/56")] = current_pull
+    mock.routes[("PUT", "/repos/acme/demo/pulls/56/merge")] = merge_pull
+    original_record = github_pr._record_pr
+    failed = {"value": False}
+
+    def fail_once(conn, base, action, *args, strict=False, **kwargs):
+        if action == "github-pr-merge" and strict and not failed["value"]:
+            failed["value"] = True
+            raise sqlite3.OperationalError("simulated local write failure")
+        return original_record(conn, base, action, *args, strict=strict, **kwargs)
+
+    monkeypatch.setattr(github_pr, "_record_pr", fail_once)
+    body = github_pr.PullMergeRequest(
+        repo=str(repo), confirm=True, sync=False, method="squash",
+    )
+    with client.app.state.connect() as conn:
+        with pytest.raises(sqlite3.OperationalError, match="simulated"):
+            github_pr.merge_pull(conn, 56, body)
+        recovered = github_pr.merge_pull(conn, 56, body)
+        rows = conn.execute(
+            "SELECT action FROM git_operation_log WHERE action='github-pr-merge'"
+        ).fetchall()
+    put_calls = [
+        call for call in mock.calls
+        if call["method"] == "PUT" and call["path"].endswith("/pulls/56/merge")
+    ]
+    assert recovered["merged"] is True
+    assert recovered["recovered"] is True
+    assert len(put_calls) == 1
+    assert len(rows) == 1

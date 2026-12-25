@@ -24,7 +24,7 @@ import main_agents
 import git_tree
 import key_store
 import kanban
-import main_agents
+import sqlite_runtime
 from harness.cli_runner import aggregate_cli_events, run_cli_harness
 
 SCHEMA = """
@@ -358,21 +358,21 @@ def cleanup_worktree_for_branch(repo_root, branch="", worktree_path="", *, conn=
         return {"deleted": False, "reason": "main_repo_protected"}
     if not conn or not worktree_path or not repo_root:
         return {"deleted": False, "reason": "missing_binding"}
-    if not conn.in_transaction:
-        conn.execute("BEGIN IMMEDIATE")
     req = conn.execute("SELECT * FROM requirement WHERE id=?", (requirement_id,)).fetchone()
     if (not req or req["branch"] != branch or not req["worktree"] or Path(req["worktree"]).resolve() != target
             or Path(req["repo"] or req["project_repo"]).resolve() != root):
         return {"deleted": False, "reason": "binding_changed"}
+    sqlite_runtime.release_write_transaction(conn, "清理需求工作树")
     try:
         remove_clean_worktree(conn, root, target, branch)
     except HTTPException as exc:
         return {"deleted": False, "reason": exc.detail}
-    conn.execute("UPDATE requirement SET worktree='',updated=? WHERE id=?", (_now(), requirement_id))
-    conn.execute("""
-        UPDATE wb_main_agent SET context_json=json_set(context_json,'$.released_at',?),updated=?
-        WHERE requirement_id=? AND branch=? AND worktree_path=?
-    """, (_now(), _now(), requirement_id, branch, worktree_path))
+    with sqlite_runtime.short_transaction(conn, "记录需求工作树清理", immediate=True):
+        conn.execute("UPDATE requirement SET worktree='',updated=? WHERE id=?", (_now(), requirement_id))
+        conn.execute("""
+            UPDATE wb_main_agent SET context_json=json_set(context_json,'$.released_at',?),updated=?
+            WHERE requirement_id=? AND branch=? AND worktree_path=?
+        """, (_now(), _now(), requirement_id, branch, worktree_path))
     return {"deleted": True, "path": str(target)}
 
 
@@ -786,6 +786,7 @@ def _create_remote_session(conn, workspace, pull, cfg):
 def _ensure_remote_worktree(conn, session, *, refresh=False):
     if session.get("source_kind") != "github_pr":
         return session
+    sqlite_runtime.release_write_transaction(conn, "准备远端 PR 工作树")
     if not refresh and session.get("worktree_path") and Path(session["worktree_path"]).is_dir():
         return session
     workspace = github_pr._workspace(session["repo_root"], require_upstream=True)
@@ -812,6 +813,7 @@ def _ensure_remote_worktree(conn, session, *, refresh=False):
                 or (pull.get("base") or {}).get("ref") != "main" or pull.get("state") != "open"):
             raise RuntimeError("PR 来源、目标或状态改变，请人工检查。")
         _add_event(conn, session["id"], "progress", "保留上次工作树，重新同步 PR", session["worktree_path"])
+    sqlite_runtime.release_write_transaction(conn, "拉取远端 PR 提交")
     root = Path(workspace["path"]).resolve()
     remote, _ref, tip, _expected = _fetch_pull_head(root, workspace, pull)
     branch = _unique_conflict_branch(root, session["pr_number"])
@@ -882,6 +884,7 @@ def _publish_remote_resolution(conn, session, guard):
             )
             return tip
         guard()
+        sqlite_runtime.release_write_transaction(conn, "更新远端 PR 分支")
         result = git_tree._run(
             root,
             [
@@ -913,6 +916,7 @@ def _publish_remote_resolution(conn, session, guard):
             raise RuntimeError("本地重新处理后的提交不是上一版交付分支的后代，拒绝推送。")
         target = session["delivery_head"] or session["branch"]
         guard()
+        sqlite_runtime.release_write_transaction(conn, "更新交付 PR 分支")
         result = git_tree._run(
             root,
             [
@@ -974,10 +978,15 @@ def _cleanup_session_worktree(conn, session):
     target = Path(session["worktree_path"]).resolve()
     if target == root:
         return {"deleted": False, "reason": "main_repo_protected"}
+    sqlite_runtime.release_write_transaction(conn, "清理冲突工作树")
     try:
         remove_clean_worktree(conn, root, target, session["branch"])
     except HTTPException as exc:
         return {"deleted": False, "reason": exc.detail}
+    if session.get("source_kind") == "github_pr":
+        branch = str(session.get("branch") or "")
+        if branch.startswith("conflict/pr-"):
+            git_tree._run(root, ["branch", "-D", branch], check=False)
     if session.get("source_kind") != "github_pr":
         conn.execute(
             "UPDATE requirement SET worktree='',updated=? "
@@ -994,13 +1003,11 @@ def _cleanup_session_worktree(conn, session):
         (_now(), session["id"]),
     )
     if session.get("source_kind") == "github_pr":
-        branch = str(session.get("branch") or "")
-        if branch.startswith("conflict/pr-"):
-            git_tree._run(root, ["branch", "-D", branch], check=False)
         conn.execute(
             "UPDATE wb_conflict_session SET external_session_id='',external_session_cli='' WHERE id=?",
             (session["id"],),
         )
+    conn.commit()
     return {"deleted": True, "path": str(target)}
 
 
@@ -1049,6 +1056,7 @@ def _invoke_conflict_agent(db, lease, s, report, resume, instruction, *, repair,
                            cfg, cli, model, effort, on_process, is_cancelled):
     session_id, wt = s["id"], s["worktree_path"]
     provider_mode, provider_id = cfg["provider_mode"], cfg["provider_id"]
+    sqlite_runtime.release_write_transaction(db, "启动冲突处理 CLI")
     if repair:
         instruction += "\n仅修复本轮新增失败，禁止跳过、删除或弱化测试。"
     extra_args = (
@@ -1168,6 +1176,35 @@ def _check_batch_active(conn, session):
         raise RuntimeError("批次已暂停、结束或切换到其他 PR，已保留处理进度。")
 
 
+def _pull_value(data):
+    return (data or {}).get("pull") or data or {}
+
+
+def _matching_merged_pull(data, workspace, expected_head, expected_base, expected_sha):
+    pull = _pull_value(data)
+    if not pull.get("merged"):
+        return None
+    head = pull.get("head") or {}
+    base = pull.get("base") or {}
+    head_repo = str((head.get("repo") or {}).get("full_name") or "").casefold()
+    if (
+        head.get("ref") != expected_head
+        or base.get("ref") != expected_base
+        or (head_repo and head_repo != workspace["origin"]["full_name"].casefold())
+        or (expected_sha and head.get("sha") and head.get("sha") != expected_sha)
+    ):
+        return None
+    return pull
+
+
+def _recover_merged_pull(conn, number, repo, workspace, expected_head, expected_base, expected_sha):
+    if not number:
+        return None
+    sqlite_runtime.release_write_transaction(conn, f"重新查询 PR #{number} 的 GitHub 合并状态")
+    raw = github_pr.get_pull(conn, int(number), repo=repo)
+    return _matching_merged_pull(raw, workspace, expected_head, expected_base, expected_sha)
+
+
 def _merge_pr(conn, s, lease, method="merge", *, automatic=False):
     if method not in ("merge", "squash", "rebase"):
         raise HTTPException(422, "合并方式必须是 merge、squash 或 rebase")
@@ -1185,9 +1222,15 @@ def _merge_pr(conn, s, lease, method="merge", *, automatic=False):
     pr_number = int(s.get("delivery_pr_number") or s.get("pr_number") or 0)
     remote_session = s.get("source_kind") == "github_pr"
     requirement_id = _linked_requirement_id(conn, s)
+    expected_head = (
+        s.get("delivery_head") or s.get("pr_head_ref") or s.get("branch")
+        if remote_session else s["branch"]
+    )
+    recovered_pull = None
 
     def guard():
         _check_batch_active(conn, s)
+        sqlite_runtime.release_write_transaction(conn, "校验冲突合并前置状态")
         if conflict_repo_lock.current(lease.workspace, "refs/heads/main") != report["base"]:
             if s.get("batch_id"):
                 raise _VersionChanged("main 已变化，需要重新验证。")
@@ -1198,7 +1241,20 @@ def _merge_pr(conn, s, lease, method="merge", *, automatic=False):
             raise conflict_repo_lock.LockError(reason)
         lease.check(conn)
 
-    guard()
+    try:
+        guard()
+    except (conflict_repo_lock.LockError, _VersionChanged) as guard_error:
+        if not remote_session and not s.get("pr_url"):
+            raise guard_error
+        try:
+            recovered_pull = _recover_merged_pull(
+                conn, pr_number, repo, lease.workspace, expected_head,
+                s.get("base_branch") or "main", expected_sha,
+            )
+        except github_pr.GitHubError:
+            raise guard_error
+        if recovered_pull is None:
+            raise guard_error
     lock_args = {"conflict_guard": guard, "conflict_repo": s["repo_lock_repo"]}
 
     def save_pull(pull_data):
@@ -1244,38 +1300,64 @@ def _merge_pr(conn, s, lease, method="merge", *, automatic=False):
         expected_head = s.get("delivery_head") or s.get("pr_head_ref") or s.get("branch")
     else:
         expected_head = s["branch"]
-    if automatic:
+    if automatic and recovered_pull is None:
         tested_tree = triage._git(Path(s["worktree_path"]), "rev-parse", f"{expected_sha}^{{tree}}").strip()
         if tested_tree != report.get("tree"):
             raise RuntimeError("远端提交与已验证的目录树不一致，请重新验证。")
         _require_auto_tests(report)
-        pull = github_pr.get_pull(conn, int(pr_number), repo=repo)["pull"]
-        if (pull.get("head") or {}).get("sha") != expected_sha:
-            raise _VersionChanged("远端 PR 已变化，需要重新验证。")
-        state = pull.get("mergeable_state")
-        if (pull.get("state") != "open" or pull.get("draft") or pull.get("mergeable") is not True
-                or state != "clean"):
-            raise RuntimeError(f"远端尚不满足自动合并条件（{state or '未知'}），请检查审批、CI 和草稿状态。")
-    try:
-        merged = github_pr.merge_pull(conn, int(pr_number), github_pr.PullMergeRequest(
-            repo=repo, method=method, confirm=True, expected_head=expected_head,
-            expected_base=s["base_branch"], expected_sha=expected_sha,
-        ), **lock_args)
-    except github_pr.GitHubError as exc:
-        if s.get("batch_id") and exc.code == "head_changed":
-            raise _VersionChanged(str(exc)) from exc
-        message = str(exc)
-        if remote_session or (exc.status_code != 404 and "Not Found" not in message
-                              and "不存在" not in message):
-            raise
-        guard()
-        pr_number = find_or_create_pull()
-        conn.commit()
-        merged = github_pr.merge_pull(conn, int(pr_number), github_pr.PullMergeRequest(
-            repo=repo, method=method, confirm=True, expected_head=s["branch"],
-            expected_base=s["base_branch"], expected_sha=expected_sha,
-        ), **lock_args)
+        raw_pull = github_pr.get_pull(conn, int(pr_number), repo=repo)
+        recovered_pull = _matching_merged_pull(
+            raw_pull, lease.workspace, expected_head,
+            s.get("base_branch") or "main", expected_sha,
+        )
+        if recovered_pull is None:
+            pull = _pull_value(raw_pull)
+            if (pull.get("head") or {}).get("sha") != expected_sha:
+                raise _VersionChanged("远端 PR 已变化，需要重新验证。")
+            state = pull.get("mergeable_state")
+            if (pull.get("state") != "open" or pull.get("draft") or pull.get("mergeable") is not True
+                    or state != "clean"):
+                raise RuntimeError(f"远端尚不满足自动合并条件（{state or '未知'}），请检查审批、CI 和草稿状态。")
+    with sqlite_runtime.short_transaction(conn, f"记录 PR #{pr_number} 正在合并"):
+        conn.execute(
+            "UPDATE wb_conflict_session SET repo_lock_phase='验收合并',updated=? WHERE id=?",
+            (_now(), s["id"]),
+        )
+    if recovered_pull is not None:
+        merged = {
+            "merged": True,
+            "number": int(pr_number),
+            "pull": recovered_pull,
+            "recovered": True,
+            "worktree_cleanup": {"deleted": False, "reason": "not_requested"},
+        }
+    else:
+        try:
+            merged = github_pr.merge_pull(conn, int(pr_number), github_pr.PullMergeRequest(
+                repo=repo, method=method, confirm=True, expected_head=expected_head,
+                expected_base=s["base_branch"], expected_sha=expected_sha,
+            ), **lock_args)
+        except github_pr.GitHubError as exc:
+            if s.get("batch_id") and exc.code == "head_changed":
+                raise _VersionChanged(str(exc)) from exc
+            message = str(exc)
+            if remote_session or (exc.status_code != 404 and "Not Found" not in message
+                                  and "不存在" not in message):
+                raise
+            guard()
+            pr_number = find_or_create_pull()
+            conn.commit()
+            merged = github_pr.merge_pull(conn, int(pr_number), github_pr.PullMergeRequest(
+                repo=repo, method=method, confirm=True, expected_head=s["branch"],
+                expected_base=s["base_branch"], expected_sha=expected_sha,
+            ), **lock_args)
 
+    with sqlite_runtime.short_transaction(conn, f"记录 PR #{pr_number} 已合并"):
+        conn.execute(
+            "UPDATE wb_conflict_session SET pr_state='merged',updated=? WHERE id=?",
+            (_now(), s["id"]),
+        )
+    s["pr_state"] = "merged"
     closed_original = False
     if (remote_session and s.get("delivery_pr_number")
             and int(s["delivery_pr_number"]) != int(s.get("pr_number") or 0)):
@@ -1296,10 +1378,13 @@ def _merge_pr(conn, s, lease, method="merge", *, automatic=False):
         cleanup = _cleanup_session_worktree(conn, s)
     deleted = bool(cleanup.get("deleted"))
     state = "merged_cleaned" if deleted else "completed"
-    conn.execute(
-        """UPDATE wb_conflict_session SET pr_state='merged',status=?,worktree_deleted=?,updated=? WHERE id=?""",
-        (state, int(deleted), _now(), s["id"]),
-    )
+    with sqlite_runtime.short_transaction(conn, f"保存 PR #{pr_number} 合并完成状态"):
+        conn.execute(
+            """UPDATE wb_conflict_session
+               SET pr_state='merged',status=?,worktree_deleted=?,last_error='',updated=?
+               WHERE id=?""",
+            (state, int(deleted), _now(), s["id"]),
+        )
     if requirement_id:
         merged_url = (
             ((merged or {}).get("pull") or {}).get("html_url")
@@ -1712,6 +1797,7 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                             if current["source_kind"] != "github_pr" and git_tree._remote_names(Path(wt)):
                                 target = current.get("pr_head_ref") or current["branch"]
                                 guard()
+                                sqlite_runtime.release_write_transaction(db, "推送冲突处理分支")
                                 triage._git(Path(wt), "push", "origin", f"HEAD:refs/heads/{target}")
                         ready_for_acceptance = False
                         if current.get("source_kind") == "github_pr":
@@ -1983,14 +2069,14 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                     active or session["status"] in ("queued", "running") or session["repo_lock_oid"]):
                 raise HTTPException(409, "请等待当前操作停止并释放仓库锁后重试。")
             status = {"terminate": "terminated", "pause": "paused"}.get(action, "processing")
-            if action in ("skip", "terminate"):
-                conflict_preview.stop(sid)
             if action == "skip" and session["pr_state"] != "merged":
                 db.execute("UPDATE wb_conflict_session SET status='skipped',updated=? WHERE id=?", (_now(), sid))
             db.execute("UPDATE wb_conflict_batch SET status=?,last_error='',updated=? WHERE id=?",
                        (status, _now(), batch_id))
             title = {"pause": "暂停", "terminate": "终止", "skip": "跳过", "retry": "重试", "resume": "恢复"}
             _add_event(db, sid, "progress", "批次操作", title[action])
+        if action in ("skip", "terminate"):
+            conflict_preview.stop(sid)
         if action not in ("pause", "terminate"):
             if action == "skip" or session["pr_state"] == "merged":
                 _advance_batch(batch_id)
