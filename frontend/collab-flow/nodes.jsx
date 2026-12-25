@@ -125,7 +125,7 @@ export function SubAgentNode({ data }) {
       )}
 
       <div className="fw-rf-foot">
-        <span className="fw-click-hint">点击查看日志</span>
+        <span className="fw-click-hint">点击查看详情</span>
       </div>
       <Handle type="source" position={Position.Bottom} className="fw-handle" />
     </div>

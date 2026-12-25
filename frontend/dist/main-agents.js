@@ -178,6 +178,143 @@ export function subtaskResultText(task, events = []) {
   return String(resultEvent?.detail || task?.result || '')
 }
 
+export function appendTraceEvents(current = [], incoming = []) {
+  const merged = Array.isArray(current) ? current.slice() : []
+  const seen = new Set(merged.map(event => event?.id).filter(Boolean))
+  for (const event of Array.isArray(incoming) ? incoming : []) {
+    if (!event) continue
+    if (event.id) {
+      if (seen.has(event.id)) continue
+      seen.add(event.id)
+    }
+    merged.push(event)
+  }
+  return merged
+}
+
+function formatTraceValue(value) {
+  if (typeof value === 'string') return value
+  try { return JSON.stringify(value ?? {}, null, 2) } catch { return String(value ?? '') }
+}
+
+function traceEventItems(event = {}) {
+  const items = event.data?.items
+  return Array.isArray(items) ? items.filter(item => item && typeof item === 'object') : []
+}
+
+function traceOutputValue(output) {
+  if (output == null || output === '') return ''
+  const reference = output && typeof output === 'object' && output.id && output.has_raw !== false
+  return reference ? '' : formatTraceValue(output)
+}
+
+function traceToolName(event = {}) {
+  const data = event.data || {}
+  if (data.tool || data.name) return String(data.tool || data.name)
+  const match = String(event.title || '').match(/[:：]\s*(.+)$/)
+  return match ? match[1].trim() : ''
+}
+
+export function traceEventLabel(event = {}) {
+  const data = event.data || {}
+  const tool = traceToolName(event)
+  if (event.kind === 'command') {
+    if (data.phase === 'started') return '命令开始'
+    if (data.phase === 'completed') return '命令结束'
+    return '终端命令'
+  }
+  if (event.kind === 'tool_call') return tool ? `工具调用 · ${tool}` : '工具调用'
+  if (event.kind === 'tool_result') return tool ? `工具返回 · ${tool}` : '工具返回'
+  if (event.kind === 'file_change') return '文件变更'
+  if (event.kind === 'error') return event.title || '执行异常'
+  if (event.kind === 'text') return event.title || '模型输出'
+  if (event.kind === 'progress') return event.title || '执行进度'
+  return event.title || event.kind || '执行记录'
+}
+
+export function traceEventText(event = {}) {
+  const data = event.data || {}
+  const detail = String(event.detail || '')
+  if (event.kind === 'command') {
+    const items = traceEventItems(event)
+    if (items.length) {
+      return items.map(item => {
+        const itemData = item.data || {}
+        const command = String(itemData.command || item.detail || '').trim()
+        const lines = []
+        if (command) lines.push('$ ' + command)
+        if (itemData.phase === 'completed') {
+          if (itemData.exit_code != null) lines.push('exit code: ' + itemData.exit_code)
+          const output = traceOutputValue(itemData.output)
+          if (output) lines.push(output)
+        } else if (itemData.phase === 'started') {
+          lines.push('命令正在执行…')
+        }
+        return lines.join('\n')
+      }).filter(Boolean).join('\n\n') || detail || event.title || ''
+    }
+    const command = String(data.command || detail || '').trim()
+    const lines = []
+    if (command) lines.push('$ ' + command)
+    if (data.phase === 'completed') {
+      if (data.exit_code != null) lines.push('exit code: ' + data.exit_code)
+      const output = traceOutputValue(data.output)
+      if (output) lines.push(output)
+    } else if (data.phase === 'started') {
+      lines.push('命令正在执行…')
+    }
+    return lines.join('\n') || detail || event.title || ''
+  }
+  if (event.kind === 'tool_call') {
+    const items = traceEventItems(event)
+    if (items.length) {
+      return items.map(item => {
+        const itemData = item.data || {}
+        const requested = itemData.args ?? itemData.arguments
+        return [item.detail, requested == null ? '' : formatTraceValue(requested)].filter(Boolean).join('\n')
+      }).filter(Boolean).join('\n\n') || detail || event.title || ''
+    }
+    return [detail, formatTraceValue(data.args ?? data.arguments ?? {})].filter(Boolean).join('\n')
+  }
+  if (event.kind === 'tool_result') {
+    const items = traceEventItems(event)
+    if (items.length) {
+      return items.map(item => {
+        const itemData = item.data || {}
+        return [item.detail, itemData.result == null ? '' : formatTraceValue(itemData.result)].filter(Boolean).join('\n')
+      }).filter(Boolean).join('\n\n') || detail || event.title || ''
+    }
+    return [detail, data.result == null ? '' : formatTraceValue(data.result)].filter(Boolean).join('\n')
+  }
+  if (event.kind === 'file_change') {
+    const changes = Array.isArray(data.changes) ? data.changes : []
+    if (changes.length) {
+      return changes.map(change =>
+        [change?.status || change?.kind || 'changed', change?.path || change?.file || ''].filter(Boolean).join(' ')
+      ).join('\n')
+    }
+    return detail || event.title || ''
+  }
+  return detail || event.title || ''
+}
+
+function traceEventTone(event = {}) {
+  const data = event.data || {}
+  if (
+    event.kind === 'error'
+    || data.fatal
+    || data.ok === false
+    || (event.kind === 'command' && data.exit_code != null && data.exit_code !== 0)
+    || (event.kind === 'tool_result' && data.result?.ok === false)
+  ) return ' error'
+  if (event.kind === 'command') {
+    if (data.phase === 'started') return ' task-running'
+    if (data.phase === 'completed' && data.exit_code === 0) return ' task-done'
+  }
+  if (event.kind === 'progress' && event.title === 'CLI 执行') return ' task-running'
+  return ''
+}
+
 export function indexSubtaskTasks(tasks = [], taskStates = {}) {
   const index = new Map((Array.isArray(tasks) ? tasks : [])
     .filter(task => task?.id)
@@ -1009,24 +1146,36 @@ export function createMainAgents(React, glass, Choice) {
     const [problem, setProblem] = useState('')
     const [attempt, retry] = useState(0)
     const [visible, setVisible] = useState(20)
+    const [loading, setLoading] = useState(true)
     useEffect(() => {
       let active = true, cursor = 0, timer
       setEvents([])
       setProblem('')
+      setLoading(true)
       async function sync() {
         try {
-          const data = await request('/main-agents/' + agentId + '/tasks/' + task.id + '?after_rowid=' + cursor)
+          const data = await request(
+            '/main-agents/' + encodeURIComponent(agentId) + '/tasks/' + encodeURIComponent(task.id) + '?after_rowid=' + cursor,
+            {cache: 'no-store'},
+          )
           if (!active) return
+          setLoading(false)
           setSnapshot(data.task)
-          if (data.events.length) {
-            cursor = data.events.at(-1).rowid
-            setEvents(old => old.concat(data.events))
+          const incoming = Array.isArray(data.events) ? data.events : []
+          if (incoming.length) {
+            const lastRowid = Number(incoming.at(-1)?.rowid)
+            if (Number.isFinite(lastRowid) && lastRowid > cursor) cursor = lastRowid
+            setEvents(old => appendTraceEvents(old, incoming))
           }
-          if (data.more || ['queued', 'running'].includes(data.task.status)) {
-            timer = setTimeout(sync, data.more ? 0 : 2500)
+          const hasMore = Boolean(data.more && incoming.length)
+          if (hasMore || ['queued', 'running'].includes(data.task?.status)) {
+            timer = setTimeout(sync, hasMore ? 0 : 1200)
           }
         } catch (error) {
-          if (active) setProblem(error.message)
+          if (active) {
+            setLoading(false)
+            setProblem(error?.message || String(error))
+          }
         }
       }
       sync()
@@ -1034,15 +1183,6 @@ export function createMainAgents(React, glass, Choice) {
     }, [agentId, task.id, attempt])
     const source = messages.find(m => m.id === snapshot.turn_message_id)
     const reply = messages.find(m => m.role === 'assistant' && m.metadata?.delegated_task_ids?.includes(task.id))
-    const operation = event => {
-      const names = {read_file:'读取文件', search_code:'搜索代码', list_files:'列出目录', run_command:'运行命令', write_file:'写入文件', git_diff:'核对差异'}
-      const tool = event.data?.name || event.data?.tool
-      if (event.kind === 'command') return event.data?.exit_code == null ? '运行命令' : '运行命令 · 退出码 ' + event.data.exit_code
-      if (event.kind === 'progress' && event.title === 'CLI 输出') return '终端输出'
-      if (!names[tool]) return event.title
-      const target = event.data?.args?.path || event.data?.args?.query
-      return [names[tool], target, event.kind === 'tool_result' && (event.data?.result?.ok === false ? '失败' : '返回结果')].filter(Boolean).join(' · ')
-    }
     const time = value => value && new Date(value).toLocaleTimeString('zh-CN', {hour12: false})
     const stream = useRef(null)
     const follow = useRef(!task.finished)
@@ -1054,32 +1194,25 @@ export function createMainAgents(React, glass, Choice) {
     const last = events.at(-1)
     function progressText(event) {
       if (!event) return snapshot.status === 'queued' ? '已接收任务，等待执行' : '已开始处理，等待第一条操作记录'
-      const done = event.kind === 'tool_result'
-      if (!done && event.kind !== 'tool_call') return operation(event)
-      const call = done ? events.findLast(e => e.kind === 'tool_call') : event
-      const args = call?.data?.args || {}
-      const tool = event.data?.name || event.data?.tool || call?.data?.name
-      const result = event.data?.result
-      const path = args.path && args.path !== '.' ? leafName(args.path) : '工作区'
-      if (result?.ok === false || event.data?.ok === false || event.detail === 'ok=False') return operation(call || event) + '未成功，展开查看详情'
-      if (tool === 'search_code') {
-        const target = args.query ? '“' + String(args.query).slice(0, 48) + '”' : '关键词'
-        if (done && result?.results) return '已在' + path + '搜索' + target + '，返回 ' + result.results.length + ' 处匹配'
-        return (done ? '已在' : '正在') + path + '中搜索' + target
-      }
-      if (tool === 'read_file') {
-        const lines = result?.start_line && result?.end_line ? ' 第 ' + result.start_line + '–' + result.end_line + ' 行' : ''
-        return (done ? '已读取 ' : '正在读取 ') + path + lines
-      }
-      if (tool === 'list_files') return (done ? '已浏览 ' : '正在浏览 ') + path + ' 的目录结构'
-      return (done ? '已完成操作 · ' : '正在执行 · ') + operation(call || event)
+      const label = traceEventLabel(event)
+      const text = traceEventText(event).replace(/\s+/g, ' ').trim()
+      return text ? `${label} · ${text.slice(0, 120)}${text.length > 120 ? '…' : ''}` : label
     }
     const message = (role, title, at, ...content) => h('article', {className: 'ma-message ma-message-' + role},
       h('div', {className: 'ma-message-head'}, h('strong', null, title), h('span', null, formatTime(at))),
       ...content)
     const calls = events.filter(e => e.kind === 'tool_call').length
+    const toolResults = events.filter(e => e.kind === 'tool_result').length
     const failures = failedEvents(events).size
     const commands = events.filter(e => e.kind === 'command').length
+    const displayed = events.slice(-visible)
+    const summary = [
+      calls && `${calls} 次工具调用`,
+      toolResults && `${toolResults} 条工具返回`,
+      commands && `${commands} 条命令`,
+      failures && `${failures} 条异常`,
+      `${events.length} 条记录`,
+    ].filter(Boolean).join(' · ')
     return h('main', {className: 'ma-workspace ma-child-thread', 'aria-label': '子 Agent 会话'},
       h('header', {className: 'ma-child-header'},
         h(Button, {type: 'button', size: 'sm', onClick: close}, '← 返回主会话'),
@@ -1099,17 +1232,26 @@ export function createMainAgents(React, glass, Choice) {
             source && h('details', null, h('summary', null, '查看原始请求'), h('p', null, source.content))),
           message('assistant', '子 Agent · 执行过程', snapshot.started || snapshot.created,
             h('div', {role: 'status', 'aria-live': 'polite'}, problem ? '同步已暂停' :
-              running ? progressText(last) : statusOf(snapshot).label,
-              events.length > 0 && ' · ' + events.length + ' 条记录',
+              loading && events.length === 0 ? '正在同步执行过程…' :
+                running ? progressText(last) : statusOf(snapshot).label,
+              events.length > 0 && ' · ' + summary,
               !problem && running && ' · 自动更新'),
             problem && h('div', {role: 'alert'}, problem, h(Button, {onClick: () => retry(x => x + 1)}, '重试')),
-            events.length > 0 && h('details', {className: 'ma-child-log'},
-              h('summary', null, [calls && calls + ' 次工具调用', commands && commands + ' 条命令', failures && failures + ' 条异常'].filter(Boolean).join(' · ') || '操作详情'),
-              events.length > visible && h(Button, {size: 'sm', onClick: () => setVisible(n => n + 40)}, '加载更早记录'),
-              h('div', {className: 'ma-trace-events'}, events.slice(-visible).map(event =>
-                h('details', {key: event.id, className: 'ma-trace-' + event.kind},
-                  h('summary', null, h('time', null, time(event.created)), ' ', operation(event)),
-                  h(OutputText, {item: event, text: logEventText(event), agentId, title: operation(event)})))))) ,
+            events.length > visible && h(Button, {
+              size: 'sm',
+              onClick: () => setVisible(n => n + 40),
+            }, `加载更早记录（已显示最近 ${displayed.length} / ${events.length} 条）`),
+            !loading && events.length === 0 && h('div', {className: 'ma-trace-empty'},
+              snapshot.status === 'queued' ? '已接收任务，等待执行。' : '执行开始后，工具调用、命令和输出会同步显示在这里。'),
+            displayed.length > 0 && h('div', {className: 'ma-child-timeline'}, displayed.map(event =>
+              h('article', {
+                key: event.id || `${event.kind || 'event'}-${event.rowid || event.created}`,
+                className: `ma-tool-event ma-trace-event${traceEventTone(event)}`,
+              },
+                h('div', {className: 'ma-tool-event-head'},
+                  h('strong', null, traceEventLabel(event)),
+                  h('span', null, time(event.created))),
+                h(OutputText, {item: event, text: traceEventText(event)}))))),
           snapshot.finished && (snapshot.result || snapshot.error) && message('assistant',
             snapshot.error ? '子 Agent · 执行失败' : '子 Agent · 返回结果', snapshot.finished,
             h(AgentReply, {text: snapshot.error || snapshot.result})),
@@ -1639,6 +1781,7 @@ export function createMainAgents(React, glass, Choice) {
   function CollabWorkbenchView({
     currentAgentId = '',
     onOpenMainAgent,
+    onOpenSubAgent,
     onOpenConflictSession,
     onOpenKanban,
     onOpenGit,
@@ -1730,6 +1873,7 @@ export function createMainAgents(React, glass, Choice) {
       errors: snapshot.errors,
       currentAgentId,
       onOpenMainAgent,
+      onOpenSubAgent,
       onOpenConflictSession,
       onOpenKanban,
       onOpenGit,
@@ -1762,7 +1906,7 @@ export function createMainAgents(React, glass, Choice) {
 
     useEffect(() => {
       instanceRef.current?.update?.(latestPropsRef.current)
-    }, [snapshot, currentAgentId, onOpenMainAgent, onOpenConflictSession, onOpenKanban, onOpenGit, triggerRefresh, onBackToConversation])
+    }, [snapshot, currentAgentId, onOpenMainAgent, onOpenSubAgent, onOpenConflictSession, onOpenKanban, onOpenGit, triggerRefresh, onBackToConversation])
 
     return h('div', {className: 'ma-collab-stage', ref: containerRef})
   }
@@ -1801,6 +1945,7 @@ export function createMainAgents(React, glass, Choice) {
     }, [])
     const lastTimelineError = useRef('')
     const [traceId, setTraceId] = useState('')
+    const pendingTraceRef = useRef('')
     const [sideChatId, setSideChatId] = useState('')
     const [notice, setNotice] = useState('')
     const {text: draft, sending} = React.useSyncExternalStore(subscribeDrafts, () => getDraft(selectedId))
@@ -2223,7 +2368,9 @@ export function createMainAgents(React, glass, Choice) {
       setRebindOpen(false)
       setRebindPath('')
       setRebindData(null)
-      setTraceId('')
+      const pendingTrace = pendingTraceRef.current
+      pendingTraceRef.current = ''
+      setTraceId(pendingTrace)
       setTreeOpen(true)
       changeView('conversation')
       loadDetail(selectedId)
@@ -2717,6 +2864,7 @@ export function createMainAgents(React, glass, Choice) {
 
     function selectAgent(agentId) {
       selectionVersionRef.current += 1
+      pendingTraceRef.current = ''
       setTraceId('')
       commitSelection(agentId)
       setRosterOpen(false)
@@ -3257,6 +3405,16 @@ export function createMainAgents(React, glass, Choice) {
                   }
                   setTraceId('')
                   changeView(configured ? 'conversation' : 'setup')
+                },
+                onOpenSubAgent: (agentId, taskId) => {
+                  if (!agentId || !taskId) return
+                  const sameAgent = String(selectedRef.current || '') === String(agentId)
+                  if (!sameAgent) pendingTraceRef.current = String(taskId)
+                  selectionVersionRef.current += 1
+                  if (!sameAgent) commitSelection(String(agentId))
+                  setTraceId(String(taskId))
+                  setTreeOpen(true)
+                  changeView('conversation')
                 },
                 onOpenConflictSession,
                 onOpenKanban,
