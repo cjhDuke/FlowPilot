@@ -354,8 +354,8 @@ test('Codex 运行中的补充消息提示直接接入当前主对话', () => {
 test('主 Agent 拆分 Commit 与 PR，并按真实差异生成提交和 PR 内容', () => {
   const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
   assert.match(source, /commit-preview/)
-  assert.match(source, /\/main-agents\/\$\{encodeURIComponent\(selectedId\)\}\/commit/)
-  assert.match(source, /main-agents\/\$\{encodeURIComponent\(selectedId\)\}\/accept/)
+  assert.match(source, /\/main-agents\/\$\{encodeURIComponent\(agentId\)\}\/commit/)
+  assert.match(source, /main-agents\/\$\{encodeURIComponent\(agentId\)\}\/accept/)
   assert.match(source, /当前工作树未提交的改动/)
   assert.match(source, /confirm_main_worktree/)
   assert.match(source, /当前为仓库主工作树/)
@@ -371,6 +371,75 @@ test('主 Agent 拆分 Commit 与 PR，并按真实差异生成提交和 PR 内�
   assert.doesNotMatch(source, /交付与集成/)
   assert.doesNotMatch(source, /\/delivery/)
   assert.doesNotMatch(source, /\/integration/)
+})
+
+test('Commit 与 PR 后台提交、完成提示、失败重试和防并发形成闭环', () => {
+  const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  const shell = readFileSync(new URL('./dist/shell.js', import.meta.url), 'utf8')
+  const css = readFileSync(new URL('./dist/main-agents.css', import.meta.url), 'utf8')
+  const commitSubmit = source.slice(
+    source.indexOf('function submitCommit('),
+    source.indexOf('async function openAcceptance('),
+  )
+  const acceptSubmit = source.slice(
+    source.indexOf('function submitAcceptance('),
+    source.indexOf('function selectAgent('),
+  )
+
+  assert.match(commitSubmit, /startPreviewSubmit\('commit', agentId\)/)
+  assert.match(commitSubmit, /getPreview\('accept', agentId\)\.submitting/)
+  assert.doesNotMatch(commitSubmit, /await request/)
+  assert.doesNotMatch(commitSubmit, /clearPreview/)
+  assert.match(commitSubmit, /finishPreviewSubmit\('commit', agentId, \{notice\}\)/)
+  assert.match(commitSubmit, /failPreviewSubmit\('commit', agentId, message\)/)
+  assert.match(commitSubmit, /mountedRef\.current/)
+  assert.match(commitSubmit, /Promise\.allSettled\(\[loadDetail\(agentId\), loadAgents\(agentId, true\)\]\)/)
+
+  assert.match(acceptSubmit, /startPreviewSubmit\('accept', agentId\)/)
+  assert.match(acceptSubmit, /getPreview\('commit', agentId\)\.submitting/)
+  assert.doesNotMatch(acceptSubmit, /await request/)
+  assert.doesNotMatch(acceptSubmit, /clearPreview/)
+  assert.match(acceptSubmit, /finishPreviewSubmit\('accept', agentId, \{notice\}\)/)
+  assert.match(acceptSubmit, /failPreviewSubmit\('accept', agentId, message\)/)
+  assert.match(acceptSubmit, /mountedRef\.current/)
+
+  assert.match(source, /consumeCompletedPreviewNotices\(selectedId\)/)
+  assert.match(source, /setNotice\(completedNotices\.map\(item => item\.notice\)\.join\('；'\)\)/)
+  assert.match(source, /if \(requestedView !== 'collab'\) \{[\s\S]*?consumeCompletedPreviewNotices\(selectedId\)/)
+  assert.match(source, /entry\.state\.ready && !entry\.state\.completed && !entry\.state\.submitting/)
+  assert.match(source, /const previewSubmitting = commitBusy \|\| acceptBusy/)
+  assert.match(source, /previewSubmitting \|\| \(!content && readyIds\.length === 0\)/)
+  assert.match(source, /正在后台提交 Commit\/PR，完成后可继续发送消息/)
+  assert.match(source, /previewSubmitting \? '后台提交中…'/)
+
+  assert.match(source, /if \(current\.ready && current\.errorKind === 'submit'\) \{[\s\S]*?updatePreview\('commit', agentId, \{open: true\}\)/)
+  assert.match(source, /if \(current\.ready && current\.errorKind === 'submit'\) \{[\s\S]*?updatePreview\('accept', agentId, \{open: true\}\)/)
+  assert.match(source, /commitPreviewState\.errorKind === 'submit' && commitPreviewState\.error/)
+  assert.match(source, /acceptPreviewState\.errorKind === 'submit' && acceptPreviewState\.error/)
+  assert.match(source, /className:'ma-submit-error'/)
+
+  assert.match(source, /disabled:busy \|\| archived \|\| selected\.workspace_released \|\| commitPreviewBusy \|\| commitBusy \|\| acceptBusy/)
+  assert.match(source, /disabled:busy \|\| archived \|\| selected\.workspace_released \|\| acceptPreviewBusy \|\| acceptBusy \|\| commitBusy/)
+  assert.match(source, /commitPreviewBusy \? '生成 Commit 文案…' : commitBusy \? 'Commit 提交中…' : 'Commit'/)
+  assert.match(source, /acceptPreviewBusy \? '生成 PR 文案…' : acceptBusy \? 'PR 提交中…' : 'PR'/)
+  assert.match(source, /commitBusy \? '提交中…' : '确认 Commit'/)
+  assert.match(source, /acceptBusy \? '提交中…' : acceptPreview\?\.matched/)
+
+  assert.match(shell, /import \{subscribePreviewEvents\} from '\.\/main-agent-previews\.js'/)
+  assert.match(shell, /subscribePreviewEvents\(event => \{[\s\S]*?if \(page === 6 && mainAgentView !== 'collab'\) return[\s\S]*?setPreviewNotice\(\{\.\.\.event\}\)/)
+  assert.match(shell, /previewNotice && page!==6 && h\('div'/)
+  assert.match(shell, /fp-agent-notice ' \+ \(previewNotice\.tone === 'error' \? 'error' : 'success'\)/)
+  assert.match(shell, /openMainAgent\(target, true\)/)
+  assert.match(shell, /setPreviewNotice\(null\)/)
+  assert.match(shell, /fp-agent-notice-close/)
+  assert.match(shell, /aria-label':'关闭提示'/)
+  assert.match(css, /\.ma-submit-error\s*\{/)
+  assert.match(css, /\.fp-agent-notice\s*\{/)
+  assert.match(css, /\.fp-agent-notice\.success\s*\{/)
+  assert.match(css, /\.fp-agent-notice\.error\s*\{/)
+  assert.match(css, /\.fp-agent-notice-main\s*\{/)
+  assert.match(css, /\.fp-agent-notice-close\s*\{/)
+  assert.match(css, /bottom: 132px/)
 })
 
 test('主 Agent 会话可切换完全访问权限并明确提示风险', () => {
