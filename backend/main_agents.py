@@ -515,6 +515,10 @@ MAX_TOOL_ROUNDS = 8
 MAX_TASKS_PER_TURN = 8
 MAX_TASK_RESULT_CHARS = 24000
 _TASK_GATE = threading.BoundedSemaphore(4)
+_ACTIVE_SUBTASKS_LOCK = threading.RLock()
+_ACTIVE_SUBTASKS: dict[str, dict] = {}
+SUBTASK_CANCELLED_ERROR = "主 Agent 已取消，子任务已中断。"
+SUBTASK_STALE_ERROR = "子任务执行线程已结束，结果未回写（可能因服务重启或执行被中断）。"
 
 
 def _delegation_tools() -> list[dict]:
@@ -2807,6 +2811,7 @@ def reconcile_main_agents_on_startup(conn, wb_scheduler=None) -> int:
             wb_scheduler,
             preserve_pending=True,
         )
+    reconcile_stale_subtasks(conn)
     return len(rows)
 
 
@@ -3821,6 +3826,12 @@ def _apply_queue_terminal_state(
             },
         )
         inserted = True
+    if outcome["run_status"] in ("failed", "timeout", "cancelled"):
+        _cancel_agent_subtasks(
+            conn,
+            agent_id,
+            _subtask_interrupt_reason(outcome["run_status"], outcome["last_error"]),
+        )
     timestamp = now()
     conn.execute(
         """
@@ -4786,6 +4797,128 @@ def _subtask_write_lock(agent_id: str) -> threading.RLock:
     return harness.workspace_write_lock(agent_id)
 
 
+def _register_active_subtask(task_id: str, agent_id: str) -> dict:
+    with _ACTIVE_SUBTASKS_LOCK:
+        entry = _ACTIVE_SUBTASKS.get(task_id)
+        if entry is None:
+            entry = {
+                "agent_id": agent_id,
+                "cancel": threading.Event(),
+                "proc": None,
+            }
+            _ACTIVE_SUBTASKS[task_id] = entry
+        return entry
+
+
+def _release_active_subtask(task_id: str, entry: dict | None = None) -> None:
+    with _ACTIVE_SUBTASKS_LOCK:
+        current = _ACTIVE_SUBTASKS.get(task_id)
+        if current is not None and (entry is None or current is entry):
+            _ACTIVE_SUBTASKS.pop(task_id, None)
+
+
+def _subtask_is_active(task_id: str) -> bool:
+    with _ACTIVE_SUBTASKS_LOCK:
+        return task_id in _ACTIVE_SUBTASKS
+
+
+def _terminate_subtask_process(proc) -> None:
+    try:
+        if proc is not None and getattr(proc, "poll", lambda: 0)() is None:
+            proc.kill()
+    except Exception:
+        pass
+
+
+def _signal_agent_subtasks(agent_id: str) -> int:
+    procs = []
+    with _ACTIVE_SUBTASKS_LOCK:
+        entries = [
+            entry for entry in _ACTIVE_SUBTASKS.values()
+            if entry.get("agent_id") == agent_id
+        ]
+        for entry in entries:
+            entry["cancel"].set()
+            proc = entry.get("proc")
+            if proc is not None:
+                procs.append(proc)
+    for proc in procs:
+        _terminate_subtask_process(proc)
+    return len(entries)
+
+
+def _settle_agent_subtasks(
+    conn,
+    agent_id: str,
+    status: str,
+    error: str,
+) -> int:
+    rows = conn.execute(
+        "SELECT * FROM wb_main_agent_task WHERE agent_id=? AND status IN ('queued','running')",
+        (agent_id,),
+    ).fetchall()
+    timestamp = now()
+    changed = 0
+    for row in rows:
+        updated = conn.execute(
+            """
+            UPDATE wb_main_agent_task
+            SET status=?, error=?, finished=?, updated=?
+            WHERE id=? AND status IN ('queued','running')
+            """,
+            (status, error, timestamp, timestamp, row["id"]),
+        )
+        if updated.rowcount != 1:
+            continue
+        changed += 1
+        task = dict(row)
+        task["status"] = status
+        task["error"] = error
+        _record_subtask_status(conn, agent_id, task, status)
+    return changed
+
+
+def _cancel_agent_subtasks(conn, agent_id: str, reason: str = SUBTASK_CANCELLED_ERROR) -> int:
+    _signal_agent_subtasks(agent_id)
+    return _settle_agent_subtasks(conn, agent_id, "cancelled", reason)
+
+
+def _subtask_interrupt_reason(run_status: str, error: str = "") -> str:
+    if run_status == "cancelled":
+        return SUBTASK_CANCELLED_ERROR
+    return f"主 Agent 执行已中断：{error or '执行未完成'}"
+
+
+def reconcile_stale_subtasks(conn, agent_id: str = "") -> int:
+    query = "SELECT * FROM wb_main_agent_task WHERE status IN ('queued','running')"
+    params: tuple = ()
+    if agent_id:
+        query += " AND agent_id=?"
+        params = (agent_id,)
+    rows = conn.execute(query, params).fetchall()
+    timestamp = now()
+    changed = 0
+    for row in rows:
+        if _subtask_is_active(row["id"]):
+            continue
+        updated = conn.execute(
+            """
+            UPDATE wb_main_agent_task
+            SET status='failed', error=?, finished=?, updated=?
+            WHERE id=? AND status IN ('queued','running')
+            """,
+            (SUBTASK_STALE_ERROR, timestamp, timestamp, row["id"]),
+        )
+        if updated.rowcount != 1:
+            continue
+        changed += 1
+        task = dict(row)
+        task["status"] = "failed"
+        task["error"] = SUBTASK_STALE_ERROR
+        _record_subtask_status(conn, row["agent_id"], task, "failed")
+    return changed
+
+
 def _record_subtask_status(conn, agent_id: str, task: dict, status: str) -> str:
     executor = task.get("executor_name") or task.get("executor_id") or "子 Agent"
     labels = {
@@ -4793,6 +4926,7 @@ def _record_subtask_status(conn, agent_id: str, task: dict, status: str) -> str:
         "running": "正在执行",
         "done": "已完成",
         "failed": "执行失败",
+        "cancelled": "已取消",
     }
     label = labels.get(status, status)
     content = f"子任务“{task.get('title') or ''}”{label} · {executor}"
@@ -4835,206 +4969,266 @@ def _subtask_limits(*instructions: str) -> tuple[int | None, bool]:
 
 
 def _run_subtask(connect, agent_id: str, task_id: str) -> None:
-    with _TASK_GATE:
-        with connect() as conn:
-            row = conn.execute("SELECT * FROM wb_main_agent_task WHERE id=?", (task_id,)).fetchone()
-            if not row or row["status"] != "queued":
-                return
-            permission = row["permission"]
-        write_lock = _subtask_write_lock(agent_id) if permission == "code" else None
-        if write_lock:
-            write_lock.acquire()
-        try:
+    entry = _register_active_subtask(task_id, agent_id)
+    finalized = False
+    try:
+        with _TASK_GATE:
             with connect() as conn:
-                task = dict(conn.execute(
+                row = conn.execute(
                     "SELECT * FROM wb_main_agent_task WHERE id=?", (task_id,),
-                ).fetchone())
-                if task["status"] != "queued":
+                ).fetchone()
+                if not row or row["status"] != "queued":
+                    finalized = True
                     return
-                conn.execute(
-                    "UPDATE wb_main_agent_task SET status='running', started=?, updated=? WHERE id=?",
-                    (now(), now(), task_id),
-                )
-                conn.commit()
-                _record_subtask_status(conn, agent_id, task, "running")
-                conn.commit()
-                agent_row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
-                if not agent_row:
+                permission = row["permission"]
+            write_lock = _subtask_write_lock(agent_id) if permission == "code" else None
+            if write_lock:
+                write_lock.acquire()
+            try:
+                with connect() as conn:
+                    task = dict(conn.execute(
+                        "SELECT * FROM wb_main_agent_task WHERE id=?", (task_id,),
+                    ).fetchone())
+                    if task["status"] != "queued":
+                        finalized = True
+                        return
                     conn.execute(
-                        "UPDATE wb_main_agent_task SET status='failed', error=?, finished=?, updated=? WHERE id=?",
-                        ("父主 Agent 会话不存在。", now(), now(), task_id),
-                    )
-                    _record_subtask_status(
-                        conn, agent_id, {**task, "error": "父主 Agent 会话不存在。"}, "failed",
+                        "UPDATE wb_main_agent_task SET status='running', started=?, updated=? WHERE id=?",
+                        (now(), now(), task_id),
                     )
                     conn.commit()
-                    return
-                agent = _public_agent(agent_row)
-                prompt = _subtask_prompt(agent, task)
-                status, result, error = "failed", "", ""
-                task_meta: dict = {}
-                executor_events: list[dict] = []
-
-                def record_event(ev):
-                    if isinstance(ev, dict):
-                        executor_events.append(ev)
-                    _record_harness_event(connect, ev)
-
-                try:
-                    if task["executor_kind"] == "api":
-                        raise ValueError("模型 API 不能作为子任务执行器，请改派 CLI 执行器。")
-                    source = conn.execute(
-                        "SELECT content FROM wb_main_agent_message WHERE agent_id=? AND id=? AND role='user'",
-                        (agent_id, task["turn_message_id"]),
+                    _record_subtask_status(conn, agent_id, task, "running")
+                    conn.commit()
+                    agent_row = conn.execute(
+                        "SELECT * FROM wb_main_agent WHERE id=?", (agent_id,),
                     ).fetchone()
-                    cap, allow_commands = _subtask_limits(source[0] if source else "", task["instruction"], task["scope"])
-                    if cap is not None:
-                        prompt += f"\n本子任务最多调用 {cap} 次工具，批量调用逐项计数。"
-                    if not allow_commands:
-                        prompt += "\n本子任务禁止运行命令。"
-                    if task["executor_kind"] == "api":
-                        with connect() as api_conn:
-                            connection, api_key = _resolve_api_executor(
-                                api_conn,
-                                {"executor_id": task["executor_id"], "model": task["model"]},
+                    if not agent_row:
+                        conn.execute(
+                            "UPDATE wb_main_agent_task SET status='failed', error=?, finished=?, updated=? WHERE id=?",
+                            ("父主 Agent 会话不存在。", now(), now(), task_id),
+                        )
+                        _record_subtask_status(
+                            conn, agent_id, {**task, "error": "父主 Agent 会话不存在。"}, "failed",
+                        )
+                        conn.commit()
+                        finalized = True
+                        return
+                    agent = _public_agent(agent_row)
+                    prompt = _subtask_prompt(agent, task)
+                    status, result, error = "failed", "", ""
+                    task_meta: dict = {}
+                    executor_events: list[dict] = []
+
+                    def record_event(ev):
+                        if isinstance(ev, dict):
+                            executor_events.append(ev)
+                        _record_harness_event(connect, ev)
+
+                    def on_process(proc):
+                        with _ACTIVE_SUBTASKS_LOCK:
+                            entry["proc"] = proc
+                            cancelled = entry["cancel"].is_set()
+                        if cancelled:
+                            _terminate_subtask_process(proc)
+
+                    try:
+                        if entry["cancel"].is_set():
+                            raise RuntimeError(SUBTASK_CANCELLED_ERROR)
+                        if task["executor_kind"] == "api":
+                            raise ValueError("模型 API 不能作为子任务执行器，请改派 CLI 执行器。")
+                        source = conn.execute(
+                            "SELECT content FROM wb_main_agent_message WHERE agent_id=? AND id=? AND role='user'",
+                            (agent_id, task["turn_message_id"]),
+                        ).fetchone()
+                        cap, allow_commands = _subtask_limits(
+                            source[0] if source else "", task["instruction"], task["scope"],
+                        )
+                        if cap is not None:
+                            prompt += f"\n本子任务最多调用 {cap} 次工具，批量调用逐项计数。"
+                        if not allow_commands:
+                            prompt += "\n本子任务禁止运行命令。"
+                        if task["executor_kind"] == "api":
+                            with connect() as api_conn:
+                                connection, api_key = _resolve_api_executor(
+                                    api_conn,
+                                    {"executor_id": task["executor_id"], "model": task["model"]},
+                                )
+                            sandbox = harness.WorkspaceSandbox(
+                                agent_id=agent_id,
+                                worktree_path=agent["worktree_path"],
+                                mode="readonly" if task["permission"] == "readonly" else "code",
+                                actor="sub_agent",
+                                task_id=task_id,
+                                turn_message_id=str(task.get("turn_message_id") or ""),
+                                scope=str(task.get("scope") or ""),
+                                on_event=record_event,
                             )
-                        sandbox = harness.WorkspaceSandbox(
-                            agent_id=agent_id,
-                            worktree_path=agent["worktree_path"],
-                            mode="readonly" if task["permission"] == "readonly" else "code",
-                            actor="sub_agent",
-                            task_id=task_id,
-                            turn_message_id=str(task.get("turn_message_id") or ""),
-                            scope=str(task.get("scope") or ""),
-                            on_event=record_event,
+                            outcome = harness.run_api_harness(
+                                connection=connection,
+                                api_key=api_key,
+                                messages=[
+                                    {"role": "system", "content": SUBAGENT_SYSTEM_RULES},
+                                    {"role": "user", "content": prompt},
+                                ],
+                                sandbox=sandbox,
+                                extra_tools=None,
+                                max_tool_calls=cap,
+                                allow_commands=allow_commands,
+                                max_rounds=20,
+                                max_tokens=4096,
+                            )
+                            task_meta = {
+                                "tool_calls": len(outcome.tool_calls),
+                                "commands": outcome.commands,
+                                "file_changes": outcome.file_changes,
+                                **(outcome.metadata or {}),
+                            }
+                            if not outcome.ok:
+                                raise ValueError(outcome.error or "API 子 Agent 执行失败。")
+                            result = str(outcome.text or "").strip()
+                        else:
+                            base_id = _resolve_cli_base_id(conn, task["executor_id"])
+                            env = _resolve_cli_api_env(conn, task["executor_id"])
+                            extra = []
+                            if base_id == "claude":
+                                extra, policy = _child_cli_policy(conn, task_id, cap, allow_commands)
+                                env = {**env, "FLOWPILOT_CHILD_POLICY": policy}
+                            outcome = harness.run_cli_harness(
+                                agent_id=agent_id,
+                                task_id=task_id,
+                                turn_message_id=str(task.get("turn_message_id") or ""),
+                                actor="sub_agent",
+                                executor_id=base_id,
+                                prompt=prompt,
+                                worktree_path=agent["worktree_path"],
+                                mode="readonly" if task["permission"] == "readonly" else "code",
+                                model=task["model"],
+                                reasoning_effort=str(task.get("reasoning_effort") or ""),
+                                env_overrides=env, extra_args=extra,
+                                timeout=600,
+                                conn=conn,
+                                on_event=record_event,
+                                on_process=on_process,
+                            )
+                            task_meta = {
+                                "exit_code": outcome.exit_code,
+                                "commands": outcome.commands,
+                                "file_changes": outcome.file_changes,
+                            }
+                            if not outcome.ok and not outcome.text:
+                                raise ValueError(
+                                    outcome.error or f"CLI 子 Agent 退出码 {outcome.exit_code}",
+                                )
+                            result = str(outcome.text or "").strip()
+                        if entry["cancel"].is_set():
+                            raise RuntimeError(SUBTASK_CANCELLED_ERROR)
+                        if not result:
+                            raise ValueError(error or "子 Agent 没有返回文本。")
+                        status, error = "done", ""
+                    except Exception as exc:
+                        if entry["cancel"].is_set():
+                            status, error = "cancelled", SUBTASK_CANCELLED_ERROR
+                        else:
+                            status, error = "failed", _redact(str(exc) or exc.__class__.__name__)
+                    full_result = result.strip()
+                    if status == "done" and full_result:
+                        has_text = any(
+                            isinstance(ev, dict)
+                            and str(ev.get("kind") or "") == "text"
+                            and str(ev.get("detail") or "").strip() == full_result
+                            for ev in executor_events
                         )
-                        outcome = harness.run_api_harness(
-                            connection=connection,
-                            api_key=api_key,
-                            messages=[
-                                {"role": "system", "content": SUBAGENT_SYSTEM_RULES},
-                                {"role": "user", "content": prompt},
-                            ],
-                            sandbox=sandbox,
-                            extra_tools=None,
-                            max_tool_calls=cap,
-                            allow_commands=allow_commands,
-                            max_rounds=20,
-                            max_tokens=4096,
+                        if not has_text:
+                            _record_harness_event(connect, {
+                                "id": f"subtask-result-{task_id}",
+                                "agent_id": agent_id,
+                                "task_id": task_id,
+                                "turn_message_id": str(task.get("turn_message_id") or ""),
+                                "actor": "sub_agent",
+                                "kind": "text",
+                                "title": "子任务结果",
+                                "detail": full_result,
+                                "data": {
+                                    "event": "subtask_result",
+                                    "executor_kind": str(task.get("executor_kind") or ""),
+                                    "executor_id": str(task.get("executor_id") or ""),
+                                },
+                            })
+                    elif status == "failed" and error:
+                        has_error = any(
+                            isinstance(ev, dict)
+                            and str(ev.get("kind") or "") == "error"
+                            and error in str(ev.get("detail") or "")
+                            for ev in executor_events
                         )
-                        task_meta = {
-                            "tool_calls": len(outcome.tool_calls),
-                            "commands": outcome.commands,
-                            "file_changes": outcome.file_changes,
-                            **(outcome.metadata or {}),
-                        }
-                        if not outcome.ok:
-                            raise ValueError(outcome.error or "API 子 Agent 执行失败。")
-                        result = str(outcome.text or "").strip()
-                    else:
-                        base_id = _resolve_cli_base_id(conn, task["executor_id"])
-                        env = _resolve_cli_api_env(conn, task["executor_id"])
-                        extra = []
-                        if base_id == "claude":
-                            extra, policy = _child_cli_policy(conn, task_id, cap, allow_commands)
-                            env = {**env, "FLOWPILOT_CHILD_POLICY": policy}
-                        outcome = harness.run_cli_harness(
-                            agent_id=agent_id,
-                            task_id=task_id,
-                            turn_message_id=str(task.get("turn_message_id") or ""),
-                            actor="sub_agent",
-                            executor_id=base_id,
-                            prompt=prompt,
-                            worktree_path=agent["worktree_path"],
-                            mode="readonly" if task["permission"] == "readonly" else "code",
-                            model=task["model"],
-                            reasoning_effort=str(task.get("reasoning_effort") or ""),
-                            env_overrides=env, extra_args=extra,
-                            timeout=600,
-                            conn=conn,
-                            on_event=record_event,
-                        )
-                        task_meta = {
-                            "exit_code": outcome.exit_code,
-                            "commands": outcome.commands,
-                            "file_changes": outcome.file_changes,
-                        }
-                        if not outcome.ok and not outcome.text:
-                            raise ValueError(outcome.error or f"CLI 子 Agent 退出码 {outcome.exit_code}")
-                        result = str(outcome.text or "").strip()
-                    if not result:
-                        raise ValueError(error or "子 Agent 没有返回文本。")
-                    status, error = "done", ""
-                except Exception as exc:
-                    status, error = "failed", _redact(str(exc) or exc.__class__.__name__)
-                full_result = result.strip()
-                if status == "done" and full_result:
-                    has_text = any(
-                        isinstance(ev, dict)
-                        and str(ev.get("kind") or "") == "text"
-                        and str(ev.get("detail") or "").strip() == full_result
-                        for ev in executor_events
+                        if not has_error:
+                            _record_harness_event(connect, {
+                                "id": f"subtask-error-{task_id}",
+                                "agent_id": agent_id,
+                                "task_id": task_id,
+                                "turn_message_id": str(task.get("turn_message_id") or ""),
+                                "actor": "sub_agent",
+                                "kind": "error",
+                                "title": "子任务执行失败",
+                                "detail": error,
+                                "data": {
+                                    "event": "subtask_error",
+                                    "fatal": True,
+                                    "executor_kind": str(task.get("executor_kind") or ""),
+                                    "executor_id": str(task.get("executor_id") or ""),
+                                },
+                            })
+                    result = result[:MAX_TASK_RESULT_CHARS]
+                    updated = conn.execute(
+                        """
+                        UPDATE wb_main_agent_task
+                        SET status=?, result=?, error=?, metadata=?, finished=?, updated=?
+                        WHERE id=? AND status IN ('queued','running')
+                        """,
+                        (
+                            status, result, error,
+                            json.dumps(task_meta, ensure_ascii=False),
+                            now(), now(), task_id,
+                        ),
                     )
-                    if not has_text:
-                        _record_harness_event(connect, {
-                            "id": f"subtask-result-{task_id}",
-                            "agent_id": agent_id,
-                            "task_id": task_id,
-                            "turn_message_id": str(task.get("turn_message_id") or ""),
-                            "actor": "sub_agent",
-                            "kind": "text",
-                            "title": "子任务结果",
-                            "detail": full_result,
-                            "data": {
-                                "event": "subtask_result",
-                                "executor_kind": str(task.get("executor_kind") or ""),
-                                "executor_id": str(task.get("executor_id") or ""),
-                            },
-                        })
-                elif status == "failed" and error:
-                    has_error = any(
-                        isinstance(ev, dict)
-                        and str(ev.get("kind") or "") == "error"
-                        and error in str(ev.get("detail") or "")
-                        for ev in executor_events
+                    if updated.rowcount == 1:
+                        _record_subtask_status(
+                            conn, agent_id, {**task, "status": status, "error": error}, status,
+                        )
+                    conn.commit()
+                    finalized = True
+            finally:
+                if write_lock:
+                    write_lock.release()
+    except Exception as exc:
+        if not finalized:
+            try:
+                with connect() as conn:
+                    cancelled = entry["cancel"].is_set()
+                    status = "cancelled" if cancelled else "failed"
+                    error = SUBTASK_CANCELLED_ERROR if cancelled else _redact(
+                        str(exc) or exc.__class__.__name__,
                     )
-                    if not has_error:
-                        _record_harness_event(connect, {
-                            "id": f"subtask-error-{task_id}",
-                            "agent_id": agent_id,
-                            "task_id": task_id,
-                            "turn_message_id": str(task.get("turn_message_id") or ""),
-                            "actor": "sub_agent",
-                            "kind": "error",
-                            "title": "子任务执行失败",
-                            "detail": error,
-                            "data": {
-                                "event": "subtask_error",
-                                "fatal": True,
-                                "executor_kind": str(task.get("executor_kind") or ""),
-                                "executor_id": str(task.get("executor_id") or ""),
-                            },
-                        })
-                result = result[:MAX_TASK_RESULT_CHARS]
-                conn.execute(
-                    """
-                    UPDATE wb_main_agent_task
-                    SET status=?, result=?, error=?, metadata=?, finished=?, updated=?
-                    WHERE id=?
-                    """,
-                    (
-                        status, result, error,
-                        json.dumps(task_meta, ensure_ascii=False),
-                        now(), now(), task_id,
-                    ),
-                )
-                _record_subtask_status(
-                    conn, agent_id, {**task, "status": status, "error": error}, status,
-                )
-                conn.commit()
-        finally:
-            if write_lock:
-                write_lock.release()
+                    row = conn.execute(
+                        "SELECT * FROM wb_main_agent_task WHERE id=?", (task_id,),
+                    ).fetchone()
+                    updated = conn.execute(
+                        """
+                        UPDATE wb_main_agent_task
+                        SET status=?, error=?, finished=?, updated=?
+                        WHERE id=? AND status IN ('queued','running')
+                        """,
+                        (status, error, now(), now(), task_id),
+                    )
+                    if updated.rowcount == 1 and row:
+                        _record_subtask_status(
+                            conn, agent_id, {**dict(row), "status": status, "error": error}, status,
+                        )
+                    conn.commit()
+            except Exception:
+                pass
+    finally:
+        _release_active_subtask(task_id, entry)
 
 
 def _wait_for_task_rows(
@@ -5050,6 +5244,8 @@ def _wait_for_task_rows(
         if task_ids:
             placeholders = ",".join("?" for _ in task_ids)
             with connect() as conn:
+                if reconcile_stale_subtasks(conn, agent_id):
+                    conn.commit()
                 rows = conn.execute(
                     f"SELECT * FROM wb_main_agent_task WHERE agent_id=? AND id IN ({placeholders}) ORDER BY rowid ASC",
                     (agent_id, *task_ids),
@@ -5239,18 +5435,47 @@ def _execute_tool(connect, agent: dict, message_id: str, name: str, raw_args: st
             return {"ok": False, "error": f"单条消息最多派发 {MAX_TASKS_PER_TURN} 个子任务。"}
         with connect() as conn:
             result = _create_subtask(conn, agent, message_id, args)
-            conn.commit()
+            if result.get("ok"):
+                _register_active_subtask(result["task_id"], agent["id"])
+            try:
+                conn.commit()
+            except Exception:
+                if result.get("ok"):
+                    _release_active_subtask(result["task_id"])
+                raise
         if result.get("ok"):
+            try:
+                threading.Thread(
+                    target=_run_subtask,
+                    args=(connect, agent["id"], result["task_id"]),
+                    daemon=True,
+                    name=f"flowpilot-subtask-{result['task_id'][:8]}",
+                ).start()
+            except Exception as exc:
+                error = _redact(str(exc) or exc.__class__.__name__)
+                _release_active_subtask(result["task_id"])
+                with connect() as conn:
+                    row = conn.execute(
+                        "SELECT * FROM wb_main_agent_task WHERE id=?", (result["task_id"],),
+                    ).fetchone()
+                    updated = conn.execute(
+                        """
+                        UPDATE wb_main_agent_task
+                        SET status='failed', error=?, finished=?, updated=?
+                        WHERE id=? AND status IN ('queued','running')
+                        """,
+                        (error, now(), now(), result["task_id"]),
+                    )
+                    if updated.rowcount == 1 and row:
+                        _record_subtask_status(
+                            conn, agent["id"], {**dict(row), "status": "failed", "error": error}, "failed",
+                        )
+                    conn.commit()
+                return {**result, "ok": False, "error": f"子任务启动失败：{error}"}
             if research:
                 turn_state["research"][key] = result["task_id"]
             turn_state["count"] += 1
             turn_state["task_ids"].append(result["task_id"])
-            threading.Thread(
-                target=_run_subtask,
-                args=(connect, agent["id"], result["task_id"]),
-                daemon=True,
-                name=f"flowpilot-subtask-{result['task_id'][:8]}",
-            ).start()
         return result
     if name == "wait_tasks":
         requested = args.get("task_ids") or []
@@ -5277,7 +5502,7 @@ def _execute_tool(connect, agent: dict, message_id: str, name: str, raw_args: st
             cancel_check=turn_state.get("cancel_check"),
         )
         turn_state["observed"].update(
-            task["id"] for task in tasks if task["status"] in ("done", "failed")
+            task["id"] for task in tasks if task["status"] in ("done", "failed", "cancelled")
         )
         response = {
             "ok": True,
@@ -5292,7 +5517,7 @@ def _execute_tool(connect, agent: dict, message_id: str, name: str, raw_args: st
         with connect() as conn:
             tasks = _agent_tasks(conn, agent["id"], limit=20)
         turn_state["observed"].update(
-            task["id"] for task in tasks if task["status"] in ("done", "failed")
+            task["id"] for task in tasks if task["status"] in ("done", "failed", "cancelled")
         )
         return {"ok": True, "tasks": [_task_result_view(task, 1200) for task in tasks]}
     if name == "update_context_notes":
@@ -6289,6 +6514,12 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             return turn_lock
 
     def finish_turns(conn, agent_id, status, run_status, error):
+        if run_status in ("failed", "timeout", "cancelled"):
+            _cancel_agent_subtasks(
+                conn,
+                agent_id,
+                _subtask_interrupt_reason(run_status, error),
+            )
         _expire_user_input(conn, agent_id, "expired")
         conn.execute(
             """
@@ -6818,6 +7049,8 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
         if view not in ("active", "archived", "all"):
             raise HTTPException(422, "会话列表范围只能是 active、archived 或 all。")
         with connect() as conn:
+            if reconcile_stale_subtasks(conn):
+                conn.commit()
             count_row = conn.execute(
                 """
                 SELECT
@@ -7721,6 +7954,8 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             if not row:
                 raise HTTPException(404, "主 Agent 会话不存在")
             catalog = executor_catalog(conn, added_only=True)
+            if reconcile_stale_subtasks(conn, agent_id):
+                conn.commit()
             row = _reconcile_agent_workspace(conn, row, allow_git_scan=reconcile)
             row = _reconcile_main_agent_queue_state(conn, row, wb_scheduler)
             agent = _public_agent_with_model(conn, row, catalog=catalog)
@@ -7821,6 +8056,8 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
     @router.get("/main-agents/{agent_id}/tasks/{task_id}")
     def get_subtask_progress(agent_id: str, task_id: str, after_rowid: int = 0):
         with connect() as conn:
+            if reconcile_stale_subtasks(conn, agent_id):
+                conn.commit()
             row = conn.execute(
                 "SELECT * FROM wb_main_agent_task WHERE agent_id=? AND id=?", (agent_id, task_id),
             ).fetchone()
