@@ -428,3 +428,68 @@ test('冲突助手复用安全的 Markdown 渲染，用户输入保持原文', (
   assert.ok(result.includes('**原文**') && !result.includes('**修复**'))
   assert.ok(!result.includes('"tag":"img"'))
 })
+
+test('运行中补充消息输入与停止执行并存，并展示待生效消息', () => {
+  const h = (tag, props, ...children) => ({
+    tag, props: props || {}, children: children.flat(Infinity),
+  })
+  const Chat = createConflictChat({
+    createElement: h, useEffect() {}, useRef: () => ({current: {}}),
+    useState: value => [value, () => {}],
+  }, {Button: 'button'})
+  const tree = Chat({
+    session: {
+      status: 'running', pr_state: 'open', messages: [], events: [],
+      pending_messages: [{id: 'p1', content: '补充要求', created: '2026-12-25T00:00:00Z'}],
+    },
+    draft: '继续补充', onDraft() {}, onRun() {}, onStop() {}, blocked: true,
+  })
+  function walk(node) {
+    if (Array.isArray(node)) return node.flatMap(walk)
+    if (!node || typeof node !== 'object') return []
+    return [node, ...walk(node.children)]
+  }
+  const nodes = walk(tree)
+  const textarea = nodes.find(node => node.tag === 'textarea')
+  const send = nodes.find(node => node.tag === 'button' && node.children.includes('发送补充消息'))
+  const stop = nodes.find(node => node.tag === 'button' && node.children.includes('停止执行'))
+  assert.equal(textarea.props.disabled, false)
+  assert.equal(send.props.disabled, false)
+  assert.ok(stop)
+  const text = nodes.flatMap(node => node.children).filter(value => typeof value === 'string').join(' ')
+  assert.match(text, /你 · 待生效/)
+  assert.match(text, /有 1 条补充消息/)
+  assert.match(text, /补充要求/)
+})
+
+test('批次运行中可提交补充消息并更新待生效列表', async t => {
+  let sent = null
+  const page = batchPage((path, options) => {
+    const pending = sent ? [{id: 'pending-1', content: sent.instruction, created: '2026-12-25T00:00:00Z'}] : []
+    const session = {
+      id: 'one', status: 'running', pr_number: 4, messages: [], events: [],
+      pending_messages: pending,
+      batch: {id: 'b', status: 'processing', current_session_id: 'one', merge_mode: 'manual'},
+    }
+    if (path.endsWith('/sessions/one/run') && options) {
+      sent = JSON.parse(options.body)
+      return {
+        session_id: 'one', status: 'running', events: [], followup: true,
+        pending_messages: [{id: 'pending-1', content: sent.instruction, created: '2026-12-25T00:00:00Z'}],
+      }
+    }
+    if (path.endsWith('/sessions/one')) return {session}
+    return {}
+  }, 'one')
+  t.after(page.close)
+  await page.draw()
+  const chat = () => page.nodes().find(node => typeof node.tag === 'function' && node.props.onRun && node.props.onDraft)
+  assert.equal(chat().props.session.status, 'running')
+  chat().props.onDraft('补充验收条件')
+  await page.draw()
+  await chat().props.onRun()
+  await new Promise(resolve => setImmediate(resolve))
+  await page.draw()
+  assert.equal(sent.instruction, '补充验收条件')
+  assert.equal(chat().props.session.pending_messages[0].content, '补充验收条件')
+})

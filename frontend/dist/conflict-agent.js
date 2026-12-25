@@ -497,8 +497,9 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       }
     }
     const run = async () => {
-      if (busy || merging || running(detail.status)) return
       const id = detail.id
+      const instruction = (drafts[id] || '').trim()
+      if (busy || merging || (running(detail.status) && !instruction)) return
       const version = selection.current
       setBusy(true)
       setLaunchState(null)
@@ -512,12 +513,21 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
             provider_id: provider,
             model,
             reasoning_effort: effort,
-            instruction: (drafts[id] || '').trim(),
+            instruction,
           }),
         })
         setDrafts(prev => ({...prev, [id]: ''}))
         if (version === selection.current) {
-          setDetail(prev => ({...prev, status: result.status, events: result.events}))
+          setDetail(prev => prev?.id === id ? {
+            ...prev,
+            status: result.status || prev.status,
+            events: result.events || prev.events,
+            pending_messages: result.pending_messages || prev.pending_messages || [],
+          } : prev)
+          if (result.followup) {
+            setNotice('补充消息已提交，将在当前步骤的安全点生效')
+            setTimeout(() => setNotice(''), 3500)
+          }
         }
         await refresh()
       } catch (problem) {

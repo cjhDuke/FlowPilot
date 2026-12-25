@@ -105,6 +105,39 @@ def test_no_false_success(invoke):
         assert not result.ok
 
 
+@pytest.mark.parametrize("event", [
+    {"type": "error", "message": "Unknown configuration key `foo`; ignoring it"},
+    {"type": "error", "message": "[WARN] unrecognized setting `foo`, skipped"},
+    {"type": "error", "message": "配置项 `foo` 不识别，已忽略"},
+    {"type": "item.completed", "item": {
+        "type": "error", "message": "Unknown configuration key `foo`; ignoring it",
+    }},
+])
+def test_unknown_config_warning_does_not_fail_successful_turn(invoke, event):
+    result, _ = invoke(event, MESSAGE, {"type": "turn.completed"})
+    assert result.ok and result.text == MESSAGE["message"]
+    assert not any(item["kind"] == "error" for item in result.events)
+
+
+@pytest.mark.parametrize("event", [
+    {"type": "error", "message": "Warning: config reload failed"},
+    {"type": "error", "message": "Unknown configuration key `foo` was not ignored"},
+    {"type": "error", "message": "error: failed to load configuration"},
+    {"type": "item.completed", "item": {
+        "type": "error", "message": "Warning: config reload failed",
+    }},
+])
+def test_real_config_errors_are_not_downgraded(invoke, event):
+    result, _ = invoke(event, MESSAGE, {"type": "turn.completed"})
+    assert not result.ok
+
+
+def test_stderr_error_is_not_hidden_by_warning_prefix(invoke):
+    result, _ = invoke(WARNING, MESSAGE, {"type": "turn.completed"},
+                       stderr="warning: error: failed to write output")
+    assert not result.ok and "failed to write output" in result.error
+
+
 def test_timeout_retains_thread(invoke):
     result, _ = invoke(START, MESSAGE, timeout=True)
     assert not result.ok and result.metadata["timed_out"]

@@ -111,6 +111,7 @@ export function createConflictChat(React, {Button}) {
     const follow = useRef(true)
     const [expanded, setExpanded] = useState(false)
     const {messages, events} = session
+    const pending = session.pending_messages || []
     const last = events.at(-1)
     const waiting = session.status === 'awaiting_acceptance'
     const history = []
@@ -122,11 +123,12 @@ export function createConflictChat(React, {Button}) {
       return false
     })
     const running = conflictRunning(session.status)
-    const disabled = busy || running || blocked || session.pr_state === 'merged'
+    const disabled = busy || stopping || (blocked && !running) || session.pr_state === 'merged'
       || session.status === 'merged_cleaned'
+    const canSubmit = !disabled && (!running || Boolean(draft.trim()))
     useEffect(() => {
       if (follow.current) stream.current.scrollTop = stream.current.scrollHeight
-    }, [messages.at(-1)?.id, last?.id, session.status])
+    }, [messages.at(-1)?.id, pending.at(-1)?.id, last?.id, session.status])
 
     return h('section', {className: 'ma-panel ma-chat-panel ca-chat', 'aria-label': '冲突处理对话'},
       h('div', {className: 'ma-panel-head'}, h('strong', null, '冲突处理对话')),
@@ -144,6 +146,15 @@ export function createConflictChat(React, {Button}) {
       message.role === 'assistant'
         ? h(AgentReply, {text: message.content})
         : h('div', {className: 'ma-message-body'}, messageBody(message)))),
+      ...pending.map(message => h('article', {
+        key: 'pending-' + message.id, className: 'ma-message ma-message-user ca-pending-message',
+      },
+      h('div', {className: 'ma-message-head'},
+        h('strong', null, '你 · 待生效'),
+        h('time', null, timeLabel(message.created))),
+      h('div', {className: 'ma-message-body'}, message.content))),
+      pending.length > 0 && h('p', {className: 'ca-notice', role: 'status'},
+        `有 ${pending.length} 条补充消息，将在当前步骤的安全点生效。`),
       (events.length > 0 || history.length > 0) && h('details', {className: 'ca-fold ca-chat-log'},
         h('summary', null, events.length ? `执行过程 · ${events.length} 条记录` : '系统消息'),
         history.map(item => h('p', {key: item.id}, timeLabel(item.created), ' · ', messageBody(item))),
@@ -161,7 +172,7 @@ export function createConflictChat(React, {Button}) {
       waiting && h('summary', null, '补充说明并重新处理'),
       h('form', {className: 'ma-composer', onSubmit: event => {
         event.preventDefault()
-        if (!disabled) onRun()
+        if (canSubmit) onRun()
       }},
       running && h('div', {className: 'ma-thinking ma-live', role: 'status'},
         h('i', null), h('i', null), h('i', null),
@@ -170,7 +181,9 @@ export function createConflictChat(React, {Button}) {
             : [session.cli_id, session.model, last?.title || '正在处理冲突'].filter(Boolean).join(' · '))),
       h('textarea', {
         rows: 2, value: draft, disabled, 'aria-label': '给冲突合并 Agent 补充说明',
-        placeholder: '补充测试命令或合并要求（可选，Enter 发送，Shift+Enter 换行）',
+        placeholder: running
+          ? '输入运行中补充消息，将在当前步骤安全点生效（Enter 发送，Shift+Enter 换行）'
+          : '补充测试命令或合并要求（可选，Enter 发送，Shift+Enter 换行）',
         onChange: event => onDraft(event.target.value),
         onKeyDown: event => {
           if (event.key !== 'Enter' || event.shiftKey || event.altKey
@@ -182,8 +195,16 @@ export function createConflictChat(React, {Button}) {
       h('div', {className: 'ma-composer-foot'},
         h('span', null),
         h('div', {className: 'ma-composer-actions'},
-          running && !onStop ? null : running
-            ? h(Button, {type: 'button', disabled: stopping, onClick: onStop}, '停止执行')
+          running
+            ? [
+                h(Button, {
+                  key: 'send', type: 'submit', variant: 'filled',
+                  disabled: !canSubmit,
+                }, busy ? '发送中…' : '发送补充消息'),
+                onStop && h(Button, {
+                  key: 'stop', type: 'button', disabled: stopping, onClick: onStop,
+                }, stopping ? '正在停止…' : '停止执行'),
+              ]
             : h(Button, {type: 'submit', variant: 'filled', disabled},
                 busy ? '正在发送…' : blocked ? '由批次控制'
                   : session.status === 'awaiting_acceptance' ? '重新处理并测试'
