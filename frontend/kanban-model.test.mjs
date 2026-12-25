@@ -2,8 +2,9 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import {
-  COLUMNS, agentConnection, claimBranchName, decompositionAgentOptions, decompositionPayload,
-  githubAutoSyncWarning, kanbanCacheKey, kanbanPrDetails, moveCard, nextPosition, parseTags, sortCards,
+  COLUMNS, PENDING_REVIEW_STATUS, agentConnection, boardCards, claimBranchName,
+  decompositionAgentOptions, decompositionPayload, githubAutoSyncWarning, kanbanCacheKey,
+  kanbanPrDetails, moveCard, nextPosition, parseTags, pendingReviewCards, sortCards,
   suggestedWorktreePath, visibleCards,
 } from './dist/kanban-model.js'
 
@@ -24,6 +25,26 @@ test('sortCards orders by board status then position', () => {
     COLUMNS.findIndex(column => column.id === left.status)
     - COLUMNS.findIndex(column => column.id === right.status)
     || left.position - right.position).map(card => card.id))
+})
+
+test('待审核需求独立于四列看板，并按列表位置稳定排序', () => {
+  const reviewCards = [
+    {id: 'r2', status: PENDING_REVIEW_STATUS, position: 2000, updated: '2026-01-02'},
+    {id: 'r1', status: PENDING_REVIEW_STATUS, position: 1000, updated: '2026-01-01'},
+    ...cards,
+  ]
+  assert.deepEqual(pendingReviewCards(reviewCards).map(card => card.id), ['r1', 'r2'])
+  assert.deepEqual(boardCards(reviewCards).map(card => card.id).sort(), ['a', 'b', 'c'])
+  assert.deepEqual(COLUMNS.map(column => column.id), ['backlog', 'doing', 'ready', 'done'])
+})
+
+test('待审核需求使用独立入口并受评审权限控制', () => {
+  const source = readFileSync(new URL('./dist/kanban.js', import.meta.url), 'utf8')
+  assert.match(source, /待审核需求/)
+  assert.match(source, /\/kanban\/review-permission\?repo=/)
+  assert.match(source, /\/kanban\/' \+ card\.id \+ '\/approve'/)
+  assert.match(source, /disabled: !reviewAllowed \|\| !!reviewBusy/)
+  assert.match(source, /仅仓库 owner 或具备写入权限的 collaborator 可通过评审/)
 })
 
 test('需求看板移除工作台入口并提供可恢复、可清空的回收站', () => {

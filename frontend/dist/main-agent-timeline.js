@@ -17,6 +17,34 @@ export function mergeTimeline(previous = {}, delta) {
   }
 }
 
+export async function fetchTimelinePages(previous = {}, requestPage, onPage = () => {}) {
+  let timeline = previous || {}
+  let cursor = timeline.cursor || ''
+  let canResetCursor = true
+  let replaceOnSuccess = false
+
+  while (true) {
+    try {
+      const data = await requestPage(cursor)
+      if (!data) return timeline
+      timeline = mergeTimeline(replaceOnSuccess ? {} : timeline, data)
+      replaceOnSuccess = false
+      onPage(timeline)
+      if (!data.more) return timeline
+      const nextCursor = timeline.cursor || ''
+      if (!nextCursor || nextCursor === cursor) return timeline
+      cursor = nextCursor
+    } catch (problem) {
+      if (!cursor || !canResetCursor) throw problem
+      canResetCursor = false
+      replaceOnSuccess = true
+      cursor = ''
+      timeline = {...timeline, cursor: ''}
+      onPage(timeline)
+    }
+  }
+}
+
 // Keep measured space for offscreen replies, including variable-height markdown.
 export function createVirtualRow(React) {
   const {createElement: h, useRef, useState, useLayoutEffect} = React

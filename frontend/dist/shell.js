@@ -3,7 +3,7 @@ import {createModelSettings} from './model-settings.js'
 import {installPressMotion} from './press.js'
 import {paintSky} from './sky.js'
 import {useNotice} from './notice.js'
-import {createKanban} from './kanban.js?v=glisse9'
+import {createKanban} from './kanban.js?v=glisse11'
 import {createGitTree} from './git-tree.js?v=glisse9'
 import {createConflictFeedback} from './conflict-chat.js'
 import {createConflictAgent} from './conflict-agent.js'
@@ -73,6 +73,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
       {value: '5', label: '需求看板', icon: icon('list')},
       {value: '7', label: 'Agent 规则', icon: icon('code')},
       {value: '6', label: '主 Agent', icon: icon('flow')},
+      {value: '9', label: '冲突合并', title: '冲突合并 Agent', icon: icon('merge')},
       {value: '11', label: '需求分析', icon: icon('chart')}
     ]
     const mobilePages = [...allPages, {value: '10', label: '使用指南', icon: icon('book')}]
@@ -113,7 +114,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
       h(SidebarHeader,null,h('div',{className:'product'},brand,h('span',null,'FlowPilot')),projectBtn),
       h(SidebarContent,null,h(SidebarGroup,null,h(SidebarGroupContent,null,
         h(SidebarMenu,null,...allPages.map(item=>h(SidebarMenuItem,{key:item.value},
-          h(SidebarMenuButton,{value:item.value},item.icon,h('span',null,item.label)))))))),
+          h(SidebarMenuButton,{value:item.value,...(item.title ? {title:item.title} : {})},item.icon,h('span',null,item.label)))))))),
       h(SidebarFooter,null,accountBtn,guideBtn,settingsBtn))
   }
 

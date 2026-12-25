@@ -17,7 +17,6 @@ from time import monotonic, sleep
 from uuid import uuid4
 
 import codex_adapter
-from main_agent_followups import DEFAULT_TIMEOUT
 from codex_rpc import (
     DEFERRED_SERVER_REQUEST,
     DISABLED,
@@ -315,27 +314,28 @@ def _resume_external_thread(
     session,
     params: dict,
     *,
-    deadline: float,
+    deadline: float | None,
 ) -> dict:
     attempts = 3
     for attempt in range(attempts):
-        remaining = deadline - monotonic()
-        if remaining <= 0:
+        remaining = None if deadline is None else deadline - monotonic()
+        if remaining is not None and remaining <= 0:
             raise TimeoutError("thread/resume 响应超时")
         try:
             return session.rpc(
                 "thread/resume",
                 params,
-                timeout=min(60.0, remaining),
+                timeout=60.0 if remaining is None else min(60.0, remaining),
             )
         except ProtocolError as exc:
             detail = str(exc).lower()
             if "already has an active writer" not in detail or attempt + 1 >= attempts:
                 raise
-            remaining = deadline - monotonic()
-            if remaining <= 0.05:
+            remaining = None if deadline is None else deadline - monotonic()
+            if remaining is not None and remaining <= 0.05:
                 raise
-            sleep(min(0.25 * (2 ** attempt), remaining))
+            delay = 0.25 * (2 ** attempt)
+            sleep(delay if remaining is None else min(delay, remaining))
     raise ProtocolError("thread/resume 失败")
 
 
@@ -353,7 +353,7 @@ def run_turn(
     image_paths: list[str] | None = None,
     ephemeral: bool = False,
     conversation_only: bool = False,
-    timeout: float = DEFAULT_TIMEOUT,
+    timeout: float | None = None,
     binary: str = "",
     on_event=None,
     on_tool=None,
@@ -407,6 +407,11 @@ def run_turn(
             return bool(cancel_check and cancel_check())
         except Exception:
             return False
+
+    def timeout_error() -> MainAgentTimeout:
+        if timeout is None:
+            return MainAgentTimeout("Codex CLI 响应超时")
+        return MainAgentTimeout(f"Codex CLI 执行超时（{int(timeout)}s）")
 
     def emit_tool_result(name, arguments, call_id, turn_id, result, success):
         emit({
@@ -686,7 +691,7 @@ def run_turn(
                     emit_agent_item(item, turn_id)
             cancel_pending_inputs("expired", send_response=False)
             if state["timeout_started"]:
-                raise MainAgentTimeout(f"Codex CLI 执行超时（{int(timeout)}s）")
+                raise timeout_error()
             if current_cancelled() or state["cancel_started"]:
                 raise MainAgentCancelled("主 Agent 执行已取消。")
             status = str(turn.get("status") or "")
@@ -728,14 +733,14 @@ def run_turn(
             on_server_request=handle_server_request,
             on_notification=on_notification,
         )
-        deadline = monotonic() + max(0.01, float(timeout))
+        deadline = None if timeout is None else monotonic() + max(0.01, float(timeout))
         session.rpc(
             "initialize",
             {
                 "clientInfo": {"name": "flowpilot", "version": "1.2.0"},
                 "capabilities": {"experimentalApi": True},
             },
-            timeout=min(30.0, float(timeout)),
+            timeout=30.0 if timeout is None else min(30.0, float(timeout)),
         )
         session.notify("initialized")
 
@@ -800,7 +805,7 @@ def run_turn(
                     "ephemeral": bool(ephemeral),
                     "dynamicTools": tools,
                 },
-                timeout=min(60.0, max(0.05, deadline - monotonic())),
+                timeout=60.0 if deadline is None else min(60.0, max(0.05, deadline - monotonic())),
             )
             thread_id = check_main_agent_thread(
                 thread_result, mode=mode, cwd=worktree_text,
@@ -830,7 +835,7 @@ def run_turn(
                 reasoning_effort,
                 image_paths=image_paths,
             ),
-            timeout=min(60.0, max(0.05, deadline - monotonic())),
+            timeout=60.0 if deadline is None else min(60.0, max(0.05, deadline - monotonic())),
         )
         turn = turn_response.get("turn") or {}
         turn_id = str(turn.get("id") or "")
@@ -867,7 +872,7 @@ def run_turn(
                             image_paths=candidate.get("image_paths"),
                             client_message_id=str(candidate.get("id") or ""),
                         ),
-                        timeout=min(10.0, max(0.05, deadline - monotonic())),
+                        timeout=10.0 if deadline is None else min(10.0, max(0.05, deadline - monotonic())),
                     )
                 except (ProtocolError, TimeoutError):
                     state["steer_enabled"] = False
@@ -899,7 +904,7 @@ def run_turn(
                 )
             if state["cancel_started"] and now - state["cancel_started"] >= CANCEL_GRACE_SECONDS:
                 raise MainAgentCancelled("主 Agent 执行已取消。")
-            if now >= deadline and not state["timeout_started"]:
+            if deadline is not None and now >= deadline and not state["timeout_started"]:
                 state["timeout_started"] = now
                 cancel_pending_inputs("expired")
                 session.request_async(
@@ -907,14 +912,14 @@ def run_turn(
                     {"threadId": thread_id, "turnId": turn_id},
                 )
             if state["timeout_started"] and now - state["timeout_started"] >= TIMEOUT_GRACE_SECONDS:
-                raise MainAgentTimeout(f"Codex CLI 执行超时（{int(timeout)}s）")
+                raise timeout_error()
 
             steer_pending_inputs()
             resolve_pending_inputs()
             if pending_notifications:
                 continue
 
-            wait_for = min(0.25, max(0.02, deadline - now))
+            wait_for = 0.25 if deadline is None else min(0.25, max(0.02, deadline - now))
             try:
                 event = session.read_event(timeout=wait_for)
             except TimeoutError:
@@ -923,7 +928,7 @@ def run_turn(
                 if current_cancelled() or state["cancel_started"]:
                     raise MainAgentCancelled("主 Agent 执行已取消。") from exc
                 if state["timeout_started"]:
-                    raise MainAgentTimeout(f"Codex CLI 执行超时（{int(timeout)}s）") from exc
+                    raise timeout_error() from exc
                 detail = "".join(stderr_tail).strip()
                 suffix = f"：{detail[-600:]}" if detail else ""
                 raise MainAgentTurnError(f"Codex App Server 会话中断{suffix}") from exc
@@ -934,7 +939,7 @@ def run_turn(
                     pending_notifications.append(event)
 
         if state["timeout_started"]:
-            raise MainAgentTimeout(f"Codex CLI 执行超时（{int(timeout)}s）")
+            raise timeout_error()
         if current_cancelled() or state["cancel_started"]:
             raise MainAgentCancelled("主 Agent 执行已取消。")
         if not state["reply"].strip():
@@ -947,7 +952,7 @@ def run_turn(
             "turn": completed_turn,
         }
     except TimeoutError as exc:
-        raise MainAgentTimeout(f"Codex CLI 执行超时（{int(timeout)}s）") from exc
+        raise timeout_error() from exc
     finally:
         cancel_pending_inputs("expired", send_response=False)
         if process is not None:

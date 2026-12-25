@@ -24,7 +24,7 @@ import main_agents
 import git_tree
 import key_store
 import kanban
-import main_agents
+import sqlite_runtime
 from harness.cli_runner import aggregate_cli_events, run_cli_harness
 
 SCHEMA = """
@@ -66,6 +66,10 @@ CREATE TABLE IF NOT EXISTS wb_conflict_session (
 );
 CREATE TABLE IF NOT EXISTS wb_conflict_message (
  id TEXT PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL,
+ content TEXT NOT NULL, metadata TEXT NOT NULL DEFAULT '{}', created TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS wb_conflict_pending_message (
+ id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
  content TEXT NOT NULL, metadata TEXT NOT NULL DEFAULT '{}', created TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS wb_conflict_event (
@@ -184,6 +188,7 @@ def _init(conn):
     conn.execute("CREATE INDEX IF NOT EXISTS conflict_batch_order ON wb_conflict_session(batch_id,batch_order)")
     conn.execute("CREATE INDEX IF NOT EXISTS conflict_events_by_session ON wb_conflict_event(session_id,created)")
     conn.execute("CREATE INDEX IF NOT EXISTS conflict_messages_by_session ON wb_conflict_message(session_id,created)")
+    conn.execute("CREATE INDEX IF NOT EXISTS conflict_pending_messages_by_session ON wb_conflict_pending_message(session_id,created)")
     if not conn.execute("SELECT 1 FROM wb_conflict_agent_config WHERE id=1").fetchone():
         conn.execute("INSERT OR IGNORE INTO wb_conflict_agent_config(id,updated) VALUES(1,?)", (_now(),))
 
@@ -206,6 +211,7 @@ def _session(conn, sid, *, loaded=None, batches=None):
             row["lock"] = dict(conflict_lease.metadata(row), oid=row["repo_lock_oid"],
                                lost=not row["repo_lock_held"], local=True)
         row["worktree_exists"] = bool(row.get("worktree_path") and Path(row["worktree_path"]).is_dir())
+        row["pending_messages"] = _pending_followups(conn, row["id"])
         if row.get("batch_id"):
             if batches is not None:
                 row["batch"] = batches.get(row["batch_id"])
@@ -229,6 +235,14 @@ def _session(conn, sid, *, loaded=None, batches=None):
 
 def _messages(conn, sid):
     return [dict(r) for r in conn.execute("SELECT * FROM wb_conflict_message WHERE session_id=? ORDER BY created,id", (sid,))]
+
+
+def _pending_followups(conn, sid):
+    return [dict(r) for r in conn.execute(
+        "SELECT id,content,metadata,created FROM wb_conflict_pending_message "
+        "WHERE session_id=? ORDER BY rowid",
+        (sid,),
+    )]
 
 
 def _events(conn, sid, limit=200):
@@ -350,6 +364,60 @@ def _message(conn, sid, role, content, metadata=None):
                  (str(uuid4()), sid, role, content or "", json.dumps(metadata or {}, ensure_ascii=False), _now()))
 
 
+def _queue_followup(conn, sid, content):
+    row = {
+        "id": str(uuid4()),
+        "content": str(content or "").strip(),
+        "metadata": {"event": "followup"},
+        "created": _now(),
+    }
+    conn.execute(
+        "INSERT INTO wb_conflict_pending_message(id,session_id,content,metadata,created) "
+        "VALUES(?,?,?,?,?)",
+        (
+            row["id"], sid, row["content"],
+            json.dumps(row["metadata"], ensure_ascii=False), row["created"],
+        ),
+    )
+    return row
+
+
+def _has_pending_followup(conn, sid):
+    return conn.execute(
+        "SELECT 1 FROM wb_conflict_pending_message WHERE session_id=? LIMIT 1", (sid,),
+    ).fetchone() is not None
+
+
+def _take_followup(conn, sid):
+    row = conn.execute(
+        "SELECT id,content,metadata,created FROM wb_conflict_pending_message "
+        "WHERE session_id=? ORDER BY rowid LIMIT 1",
+        (sid,),
+    ).fetchone()
+    if row is None:
+        return None
+    item = dict(row)
+    metadata = {}
+    try:
+        metadata.update(json.loads(item.get("metadata") or "{}"))
+    except (TypeError, ValueError):
+        pass
+    metadata.update({"event": "followup", "followup_id": item["id"]})
+    conn.execute(
+        "INSERT INTO wb_conflict_message(id,session_id,role,content,metadata,created) "
+        "VALUES(?,?,'user',?,?,?)",
+        (
+            item["id"], sid, item["content"],
+            json.dumps(metadata, ensure_ascii=False), _now(),
+        ),
+    )
+    conn.execute(
+        "DELETE FROM wb_conflict_pending_message WHERE id=? AND session_id=?",
+        (item["id"], sid),
+    )
+    return item
+
+
 def cleanup_worktree_for_branch(repo_root, branch="", worktree_path="", *, conn=None, requirement_id=""):
     from main_agents import remove_clean_worktree
 
@@ -358,21 +426,21 @@ def cleanup_worktree_for_branch(repo_root, branch="", worktree_path="", *, conn=
         return {"deleted": False, "reason": "main_repo_protected"}
     if not conn or not worktree_path or not repo_root:
         return {"deleted": False, "reason": "missing_binding"}
-    if not conn.in_transaction:
-        conn.execute("BEGIN IMMEDIATE")
     req = conn.execute("SELECT * FROM requirement WHERE id=?", (requirement_id,)).fetchone()
     if (not req or req["branch"] != branch or not req["worktree"] or Path(req["worktree"]).resolve() != target
             or Path(req["repo"] or req["project_repo"]).resolve() != root):
         return {"deleted": False, "reason": "binding_changed"}
+    sqlite_runtime.release_write_transaction(conn, "清理需求工作树")
     try:
         remove_clean_worktree(conn, root, target, branch)
     except HTTPException as exc:
         return {"deleted": False, "reason": exc.detail}
-    conn.execute("UPDATE requirement SET worktree='',updated=? WHERE id=?", (_now(), requirement_id))
-    conn.execute("""
-        UPDATE wb_main_agent SET context_json=json_set(context_json,'$.released_at',?),updated=?
-        WHERE requirement_id=? AND branch=? AND worktree_path=?
-    """, (_now(), _now(), requirement_id, branch, worktree_path))
+    with sqlite_runtime.short_transaction(conn, "记录需求工作树清理", immediate=True):
+        conn.execute("UPDATE requirement SET worktree='',updated=? WHERE id=?", (_now(), requirement_id))
+        conn.execute("""
+            UPDATE wb_main_agent SET context_json=json_set(context_json,'$.released_at',?),updated=?
+            WHERE requirement_id=? AND branch=? AND worktree_path=?
+        """, (_now(), _now(), requirement_id, branch, worktree_path))
     return {"deleted": True, "path": str(target)}
 
 
@@ -437,10 +505,22 @@ def _collect_workspace_snapshot(session, report, resume):
     except Exception:
         pass
     blocked = _clip_text(session.get("last_error") or "", 800)
+    tests = []
+    failures = []
+    for test in report.get("tests") or []:
+        tests.append(f"{test.get('file') or test.get('suite') or '?'}：{test.get('status') or 'pending'}")
+        for failure in test.get("failures") or []:
+            failures.append(
+                f"{test.get('file') or '?'} · {failure.get('case') or '未命名用例'}"
+                f" · {failure.get('kind') or 'unknown'}\n"
+                f"{_clip_text(failure.get('detail') or '', 240)}".rstrip()
+            )
     return "\n".join([
         "冲突文件：" + ("；".join(conflicts) or "无"),
         "已暂存改动：" + (stat or "无"),
         "上一轮阻断原因：" + (blocked or "无"),
+        "测试状态：" + ("；".join(tests) or "无"),
+        "当前失败：" + ("\n".join(failures) or "无"),
     ])
 
 
@@ -786,6 +866,7 @@ def _create_remote_session(conn, workspace, pull, cfg):
 def _ensure_remote_worktree(conn, session, *, refresh=False):
     if session.get("source_kind") != "github_pr":
         return session
+    sqlite_runtime.release_write_transaction(conn, "准备远端 PR 工作树")
     if not refresh and session.get("worktree_path") and Path(session["worktree_path"]).is_dir():
         return session
     workspace = github_pr._workspace(session["repo_root"], require_upstream=True)
@@ -812,6 +893,7 @@ def _ensure_remote_worktree(conn, session, *, refresh=False):
                 or (pull.get("base") or {}).get("ref") != "main" or pull.get("state") != "open"):
             raise RuntimeError("PR 来源、目标或状态改变，请人工检查。")
         _add_event(conn, session["id"], "progress", "保留上次工作树，重新同步 PR", session["worktree_path"])
+    sqlite_runtime.release_write_transaction(conn, "拉取远端 PR 提交")
     root = Path(workspace["path"]).resolve()
     remote, _ref, tip, _expected = _fetch_pull_head(root, workspace, pull)
     branch = _unique_conflict_branch(root, session["pr_number"])
@@ -882,6 +964,7 @@ def _publish_remote_resolution(conn, session, guard):
             )
             return tip
         guard()
+        sqlite_runtime.release_write_transaction(conn, "更新远端 PR 分支")
         result = git_tree._run(
             root,
             [
@@ -913,6 +996,7 @@ def _publish_remote_resolution(conn, session, guard):
             raise RuntimeError("本地重新处理后的提交不是上一版交付分支的后代，拒绝推送。")
         target = session["delivery_head"] or session["branch"]
         guard()
+        sqlite_runtime.release_write_transaction(conn, "更新交付 PR 分支")
         result = git_tree._run(
             root,
             [
@@ -974,10 +1058,15 @@ def _cleanup_session_worktree(conn, session):
     target = Path(session["worktree_path"]).resolve()
     if target == root:
         return {"deleted": False, "reason": "main_repo_protected"}
+    sqlite_runtime.release_write_transaction(conn, "清理冲突工作树")
     try:
         remove_clean_worktree(conn, root, target, session["branch"])
     except HTTPException as exc:
         return {"deleted": False, "reason": exc.detail}
+    if session.get("source_kind") == "github_pr":
+        branch = str(session.get("branch") or "")
+        if branch.startswith("conflict/pr-"):
+            git_tree._run(root, ["branch", "-D", branch], check=False)
     if session.get("source_kind") != "github_pr":
         conn.execute(
             "UPDATE requirement SET worktree='',updated=? "
@@ -994,13 +1083,11 @@ def _cleanup_session_worktree(conn, session):
         (_now(), session["id"]),
     )
     if session.get("source_kind") == "github_pr":
-        branch = str(session.get("branch") or "")
-        if branch.startswith("conflict/pr-"):
-            git_tree._run(root, ["branch", "-D", branch], check=False)
         conn.execute(
             "UPDATE wb_conflict_session SET external_session_id='',external_session_cli='' WHERE id=?",
             (session["id"],),
         )
+    conn.commit()
     return {"deleted": True, "path": str(target)}
 
 
@@ -1045,115 +1132,212 @@ def _mark_batch(db, session_id, status, error=""):
     )
 
 
+def _external_session_matches(stored, cli, worktree):
+    stored = str(stored or "")
+    if not stored or cli not in ("codex", "claude"):
+        return False
+    if stored == f"{cli}|{worktree}":
+        return True
+    return stored.startswith(f"{cli}|") and f"|{worktree}|" in stored
+
+
+def _resume_failure(error_text):
+    return bool(
+        re.search(r"session|thread|resume|rollout|conversation|会话", error_text)
+        and re.search(
+            r"not found|expired|invalid|unknown|no .*found|does not exist|"
+            r"cannot resume|failed to resume|不存在|失效|过期",
+            error_text,
+        )
+    )
+
+
 def _invoke_conflict_agent(db, lease, s, report, resume, instruction, *, repair,
-                           cfg, cli, model, effort, on_process, is_cancelled):
+                           cfg, cli, model, effort, on_process, is_cancelled,
+                           pending_only=False):
     session_id, wt = s["id"], s["worktree_path"]
     provider_mode, provider_id = cfg["provider_mode"], cfg["provider_id"]
+    sqlite_runtime.release_write_transaction(db, "启动冲突处理 CLI")
     if repair:
         instruction += "\n仅修复本轮新增失败，禁止跳过、删除或弱化测试。"
     extra_args = (
         ["--dangerously-skip-permissions", "--output-format", "stream-json", "--verbose"]
         if cli == "claude" else None
     )
+    if pending_only and not _has_pending_followup(db, session_id):
+        return s.get("last_output") or ""
     with conflict_cli_workspace.isolated(db, lease, s, report) as (cli_path, apply_result):
-        session_key = f"{cli}|{model}|{effort}|{wt}|{provider_mode}|{provider_id}"
-        can_resume = bool(not repair and cli in ("codex", "claude") and s.get("external_session_id")
-                          and s.get("external_session_cli") == session_key)
-        prompt = (_build_conflict_followup_prompt(s, instruction, report, resume=resume)
-                  if can_resume else _build_conflict_prompt(
-                      s, instruction, report, conn=db, resume=resume))
+        session_key = f"{cli}|{wt}"
         env = _build_env_overrides(db, cli, cfg)
-        events = []
         if cli == "flowpilot-deepseek":
             env["FP_CONFLICT_VERSION"] = str(lease.version)
+        if repair:
+            db.execute(
+                "UPDATE wb_conflict_session SET external_session_id='',external_session_cli='' WHERE id=?",
+                (session_id,),
+            )
+            s.update(external_session_id="", external_session_cli="")
+            db.commit()
 
-        def execute(prompt, external_id=""):
+        def can_resume(candidate):
+            return bool(
+                cli in ("codex", "claude")
+                and candidate.get("external_session_id")
+                and _external_session_matches(candidate.get("external_session_cli"), cli, wt)
+            )
+
+        def execute(prompt, external_id, turn_events):
             return run_cli_harness(
                 agent_id=cli, task_id=session_id, turn_message_id=str(uuid4()),
                 actor="conflict_agent", executor_id=cli, prompt=prompt,
                 worktree_path=str(cli_path), mode="code", model=model,
                 reasoning_effort=effort, conn=db, env_overrides=env,
-                on_event=events.append, include_codex_stderr=True, on_process=on_process,
+                on_event=turn_events.append, include_codex_stderr=True, on_process=on_process,
                 extra_args=extra_args, timeout=900,
                 resume_session_id=external_id,
             )
 
-        def save_cancelled_output(outcome):
+        def save_cancelled_output(outcome, turn_events):
             if not is_cancelled():
                 return False
             db.execute(
                 "UPDATE wb_conflict_session SET last_output=? WHERE id=? "
                 "AND status='cancelled' AND repo_lock_version=?",
-                (_cli_output(cli, outcome, events), session_id, lease.version),
+                (_cli_output(cli, outcome, turn_events), session_id, lease.version),
             )
             db.commit()
             return True
 
-        outcome = execute(prompt, s["external_session_id"] if can_resume else "")
-        if save_cancelled_output(outcome):
-            return
-        lease.check(db)
-        error_lower = " ".join(str(value or "") for value in (
-            outcome.error, outcome.text, (getattr(outcome, "metadata", {}) or {}).get("stderr_tail")
-        )).casefold()
-        if (can_resume and not outcome.ok and not is_cancelled()
-                and re.search(r"session|thread|resume|rollout|会话", error_lower)
-                and re.search(r"not found|expired|invalid|unknown|no .*found|does not exist|"
-                              r"cannot resume|failed to resume|不存在|失效|过期", error_lower)):
-            db.execute("UPDATE wb_conflict_session SET external_session_id='',external_session_cli='' WHERE id=?", (session_id,))
-            _add_event(db, session_id, "progress", "外部会话已失效，回退完整上下文重试")
-            s["external_session_id"] = ""
-            events.clear()
-            prompt = _build_conflict_prompt(s, instruction, report, conn=db, resume=resume)
-            outcome = execute(prompt)
-            if save_cancelled_output(outcome):
-                return
+        def run_turn(instruction_text, *, fresh=False):
+            nonlocal s
+            allow_resume = bool(not fresh and can_resume(s))
+            prompt = (
+                _build_conflict_followup_prompt(s, instruction_text, report, resume=resume)
+                if allow_resume else _build_conflict_prompt(
+                    s, instruction_text, report, conn=db, resume=resume
+                )
+            )
+            turn_events = []
+            outcome = execute(
+                prompt, s.get("external_session_id") if allow_resume else "", turn_events
+            )
+            if save_cancelled_output(outcome, turn_events):
+                return None
             lease.check(db)
-        metadata = getattr(outcome, "metadata", {}) or {}
-        new_external_id = str(metadata.get("external_session_id") or "")
-        if cli == "claude" and not new_external_id:
-            for line in (outcome.text or "").splitlines():
-                try:
-                    obj = json.loads(line)
-                except (TypeError, ValueError):
-                    continue
-                new_external_id = str(obj.get("session_id") or obj.get("sessionId") or "")
-                if new_external_id:
-                    break
-        if new_external_id:
-            s.update(external_session_id=new_external_id, external_session_cli=session_key)
-            db.execute("UPDATE wb_conflict_session SET external_session_id=?,external_session_cli=? WHERE id=?", (new_external_id, session_key, session_id))
-        db.commit()
-        text = _cli_output(cli, outcome, events)
-        _insert_events(db, session_id, events)
-        _message(
-            db, session_id, "assistant" if outcome.ok else "system", text,
-            {"status": outcome.status, "error": outcome.error},
-        )
-        db.commit()
-        if is_cancelled():
-            db.execute(
-                "UPDATE wb_conflict_session SET status='cancelled',last_error=?,"
-                "last_output=?,updated=? WHERE id=?",
-                ("用户已取消执行", text, _now(), session_id),
-            )
-            _mark_batch(db, session_id, "failed", "用户已取消当前 PR")
+            error_lower = " ".join(str(value or "") for value in (
+                outcome.error, outcome.text,
+                (getattr(outcome, "metadata", {}) or {}).get("stderr_tail"),
+            )).casefold()
+            if (allow_resume and not outcome.ok and not is_cancelled()
+                    and _resume_failure(error_lower)):
+                db.execute(
+                    "UPDATE wb_conflict_session SET external_session_id='',external_session_cli='' WHERE id=?",
+                    (session_id,),
+                )
+                s.update(external_session_id="", external_session_cli="")
+                _add_event(
+                    db, session_id, "progress", "原会话无法恢复，回退完整上下文重试",
+                    "原 Codex/Claude 会话恢复失败，已自动重试一次。", commit=False,
+                )
+                _message(
+                    db, session_id, "system",
+                    f"原 {'Codex' if cli == 'codex' else 'Claude'} 会话无法恢复，"
+                    "已回退为完整上下文并重试。",
+                    {"event": "session_resume_fallback", "cli": cli},
+                )
+                db.commit()
+                turn_events.clear()
+                prompt = _build_conflict_prompt(
+                    s, instruction_text, report, conn=db, resume=resume
+                )
+                outcome = execute(prompt, "", turn_events)
+                if save_cancelled_output(outcome, turn_events):
+                    return None
+                lease.check(db)
+                allow_resume = False
+            metadata = getattr(outcome, "metadata", {}) or {}
+            new_external_id = str(metadata.get("external_session_id") or "")
+            if cli == "claude" and not new_external_id:
+                for line in (outcome.text or "").splitlines():
+                    try:
+                        obj = json.loads(line)
+                    except (TypeError, ValueError):
+                        continue
+                    new_external_id = str(obj.get("session_id") or obj.get("sessionId") or "")
+                    if new_external_id:
+                        break
+            if new_external_id:
+                s.update(external_session_id=new_external_id, external_session_cli=session_key)
+                db.execute(
+                    "UPDATE wb_conflict_session SET external_session_id=?,external_session_cli=? WHERE id=?",
+                    (new_external_id, session_key, session_id),
+                )
             db.commit()
-            return
-        _update_context_summary(db, session_id, instruction, text, report, outcome.error or "")
-        db.execute("UPDATE wb_conflict_session SET last_output=? WHERE id=? AND repo_lock_version=?",
-                   (text, session_id, lease.version))
-        db.commit()
-        if not outcome.ok:
-            _add_event(db, session_id, "error", "Agent 执行失败", outcome.error or text, commit=False)
-            db.execute(
-                "UPDATE wb_conflict_session SET status='failed',last_error=?,"
-                "last_output=?,updated=? WHERE id=?",
-                (outcome.error or text or "Agent 执行失败", text, _now(), session_id),
+            text = _cli_output(cli, outcome, turn_events)
+            _insert_events(db, session_id, turn_events)
+            _message(
+                db, session_id, "assistant" if outcome.ok else "system", text,
+                {"status": outcome.status, "error": outcome.error},
             )
-            _mark_batch(db, session_id, "failed", outcome.error or text)
             db.commit()
-            return
+            if is_cancelled():
+                db.execute(
+                    "UPDATE wb_conflict_session SET status='cancelled',last_error=?,"
+                    "last_output=?,updated=? WHERE id=?",
+                    ("用户已取消执行", text, _now(), session_id),
+                )
+                _mark_batch(db, session_id, "failed", "用户已取消当前 PR")
+                db.commit()
+                return None
+            _update_context_summary(
+                db, session_id, instruction_text, text, report, outcome.error or ""
+            )
+            db.execute(
+                "UPDATE wb_conflict_session SET last_output=? WHERE id=? AND repo_lock_version=?",
+                (text, session_id, lease.version),
+            )
+            db.commit()
+            if not outcome.ok:
+                _add_event(
+                    db, session_id, "error", "Agent 执行失败",
+                    outcome.error or text, commit=False,
+                )
+                db.execute(
+                    "UPDATE wb_conflict_session SET status='failed',last_error=?,"
+                    "last_output=?,updated=? WHERE id=?",
+                    (outcome.error or text or "Agent 执行失败", text, _now(), session_id),
+                )
+                _mark_batch(db, session_id, "failed", outcome.error or text)
+                db.commit()
+                return None
+            return text
+
+        text = s.get("last_output") or ""
+        if not pending_only:
+            text = run_turn(instruction, fresh=bool(repair))
+            if text is None:
+                return None
+        while True:
+            if is_cancelled():
+                return None
+            followup = _take_followup(db, session_id)
+            if followup is None:
+                break
+            db.commit()
+            _add_event(
+                db, session_id, "progress", "应用运行中补充消息",
+                _clip_text(followup["content"], 600),
+            )
+            current = _session(db, session_id) or s
+            s.update({
+                key: current.get(key, s.get(key)) for key in (
+                    "external_session_id", "external_session_cli",
+                    "context_summary", "last_error",
+                )
+            })
+            text = run_turn(followup["content"], fresh=False)
+            if text is None:
+                return None
         _add_event(db, session_id, "progress", "FlowPilot 检查并暂存处理结果")
         apply_result()
         return text
@@ -1166,6 +1350,35 @@ def _check_batch_active(conn, session):
                        (session["batch_id"],)).fetchone()
     if not row or row[1] != session["id"] or row[0] in ("paused", "terminated", "completed"):
         raise RuntimeError("批次已暂停、结束或切换到其他 PR，已保留处理进度。")
+
+
+def _pull_value(data):
+    return (data or {}).get("pull") or data or {}
+
+
+def _matching_merged_pull(data, workspace, expected_head, expected_base, expected_sha):
+    pull = _pull_value(data)
+    if not pull.get("merged"):
+        return None
+    head = pull.get("head") or {}
+    base = pull.get("base") or {}
+    head_repo = str((head.get("repo") or {}).get("full_name") or "").casefold()
+    if (
+        head.get("ref") != expected_head
+        or base.get("ref") != expected_base
+        or (head_repo and head_repo != workspace["origin"]["full_name"].casefold())
+        or (expected_sha and head.get("sha") and head.get("sha") != expected_sha)
+    ):
+        return None
+    return pull
+
+
+def _recover_merged_pull(conn, number, repo, workspace, expected_head, expected_base, expected_sha):
+    if not number:
+        return None
+    sqlite_runtime.release_write_transaction(conn, f"重新查询 PR #{number} 的 GitHub 合并状态")
+    raw = github_pr.get_pull(conn, int(number), repo=repo)
+    return _matching_merged_pull(raw, workspace, expected_head, expected_base, expected_sha)
 
 
 def _merge_pr(conn, s, lease, method="merge", *, automatic=False):
@@ -1185,9 +1398,15 @@ def _merge_pr(conn, s, lease, method="merge", *, automatic=False):
     pr_number = int(s.get("delivery_pr_number") or s.get("pr_number") or 0)
     remote_session = s.get("source_kind") == "github_pr"
     requirement_id = _linked_requirement_id(conn, s)
+    expected_head = (
+        s.get("delivery_head") or s.get("pr_head_ref") or s.get("branch")
+        if remote_session else s["branch"]
+    )
+    recovered_pull = None
 
     def guard():
         _check_batch_active(conn, s)
+        sqlite_runtime.release_write_transaction(conn, "校验冲突合并前置状态")
         if conflict_repo_lock.current(lease.workspace, "refs/heads/main") != report["base"]:
             if s.get("batch_id"):
                 raise _VersionChanged("main 已变化，需要重新验证。")
@@ -1198,7 +1417,20 @@ def _merge_pr(conn, s, lease, method="merge", *, automatic=False):
             raise conflict_repo_lock.LockError(reason)
         lease.check(conn)
 
-    guard()
+    try:
+        guard()
+    except (conflict_repo_lock.LockError, _VersionChanged) as guard_error:
+        if not remote_session and not s.get("pr_url"):
+            raise guard_error
+        try:
+            recovered_pull = _recover_merged_pull(
+                conn, pr_number, repo, lease.workspace, expected_head,
+                s.get("base_branch") or "main", expected_sha,
+            )
+        except github_pr.GitHubError:
+            raise guard_error
+        if recovered_pull is None:
+            raise guard_error
     lock_args = {"conflict_guard": guard, "conflict_repo": s["repo_lock_repo"]}
 
     def save_pull(pull_data):
@@ -1244,38 +1476,64 @@ def _merge_pr(conn, s, lease, method="merge", *, automatic=False):
         expected_head = s.get("delivery_head") or s.get("pr_head_ref") or s.get("branch")
     else:
         expected_head = s["branch"]
-    if automatic:
+    if automatic and recovered_pull is None:
         tested_tree = triage._git(Path(s["worktree_path"]), "rev-parse", f"{expected_sha}^{{tree}}").strip()
         if tested_tree != report.get("tree"):
             raise RuntimeError("远端提交与已验证的目录树不一致，请重新验证。")
         _require_auto_tests(report)
-        pull = github_pr.get_pull(conn, int(pr_number), repo=repo)["pull"]
-        if (pull.get("head") or {}).get("sha") != expected_sha:
-            raise _VersionChanged("远端 PR 已变化，需要重新验证。")
-        state = pull.get("mergeable_state")
-        if (pull.get("state") != "open" or pull.get("draft") or pull.get("mergeable") is not True
-                or state != "clean"):
-            raise RuntimeError(f"远端尚不满足自动合并条件（{state or '未知'}），请检查审批、CI 和草稿状态。")
-    try:
-        merged = github_pr.merge_pull(conn, int(pr_number), github_pr.PullMergeRequest(
-            repo=repo, method=method, confirm=True, expected_head=expected_head,
-            expected_base=s["base_branch"], expected_sha=expected_sha,
-        ), **lock_args)
-    except github_pr.GitHubError as exc:
-        if s.get("batch_id") and exc.code == "head_changed":
-            raise _VersionChanged(str(exc)) from exc
-        message = str(exc)
-        if remote_session or (exc.status_code != 404 and "Not Found" not in message
-                              and "不存在" not in message):
-            raise
-        guard()
-        pr_number = find_or_create_pull()
-        conn.commit()
-        merged = github_pr.merge_pull(conn, int(pr_number), github_pr.PullMergeRequest(
-            repo=repo, method=method, confirm=True, expected_head=s["branch"],
-            expected_base=s["base_branch"], expected_sha=expected_sha,
-        ), **lock_args)
+        raw_pull = github_pr.get_pull(conn, int(pr_number), repo=repo)
+        recovered_pull = _matching_merged_pull(
+            raw_pull, lease.workspace, expected_head,
+            s.get("base_branch") or "main", expected_sha,
+        )
+        if recovered_pull is None:
+            pull = _pull_value(raw_pull)
+            if (pull.get("head") or {}).get("sha") != expected_sha:
+                raise _VersionChanged("远端 PR 已变化，需要重新验证。")
+            state = pull.get("mergeable_state")
+            if (pull.get("state") != "open" or pull.get("draft") or pull.get("mergeable") is not True
+                    or state != "clean"):
+                raise RuntimeError(f"远端尚不满足自动合并条件（{state or '未知'}），请检查审批、CI 和草稿状态。")
+    with sqlite_runtime.short_transaction(conn, f"记录 PR #{pr_number} 正在合并"):
+        conn.execute(
+            "UPDATE wb_conflict_session SET repo_lock_phase='验收合并',updated=? WHERE id=?",
+            (_now(), s["id"]),
+        )
+    if recovered_pull is not None:
+        merged = {
+            "merged": True,
+            "number": int(pr_number),
+            "pull": recovered_pull,
+            "recovered": True,
+            "worktree_cleanup": {"deleted": False, "reason": "not_requested"},
+        }
+    else:
+        try:
+            merged = github_pr.merge_pull(conn, int(pr_number), github_pr.PullMergeRequest(
+                repo=repo, method=method, confirm=True, expected_head=expected_head,
+                expected_base=s["base_branch"], expected_sha=expected_sha,
+            ), **lock_args)
+        except github_pr.GitHubError as exc:
+            if s.get("batch_id") and exc.code == "head_changed":
+                raise _VersionChanged(str(exc)) from exc
+            message = str(exc)
+            if remote_session or (exc.status_code != 404 and "Not Found" not in message
+                                  and "不存在" not in message):
+                raise
+            guard()
+            pr_number = find_or_create_pull()
+            conn.commit()
+            merged = github_pr.merge_pull(conn, int(pr_number), github_pr.PullMergeRequest(
+                repo=repo, method=method, confirm=True, expected_head=s["branch"],
+                expected_base=s["base_branch"], expected_sha=expected_sha,
+            ), **lock_args)
 
+    with sqlite_runtime.short_transaction(conn, f"记录 PR #{pr_number} 已合并"):
+        conn.execute(
+            "UPDATE wb_conflict_session SET pr_state='merged',updated=? WHERE id=?",
+            (_now(), s["id"]),
+        )
+    s["pr_state"] = "merged"
     closed_original = False
     if (remote_session and s.get("delivery_pr_number")
             and int(s["delivery_pr_number"]) != int(s.get("pr_number") or 0)):
@@ -1296,10 +1554,13 @@ def _merge_pr(conn, s, lease, method="merge", *, automatic=False):
         cleanup = _cleanup_session_worktree(conn, s)
     deleted = bool(cleanup.get("deleted"))
     state = "merged_cleaned" if deleted else "completed"
-    conn.execute(
-        """UPDATE wb_conflict_session SET pr_state='merged',status=?,worktree_deleted=?,updated=? WHERE id=?""",
-        (state, int(deleted), _now(), s["id"]),
-    )
+    with sqlite_runtime.short_transaction(conn, f"保存 PR #{pr_number} 合并完成状态"):
+        conn.execute(
+            """UPDATE wb_conflict_session
+               SET pr_state='merged',status=?,worktree_deleted=?,last_error='',updated=?
+               WHERE id=?""",
+            (state, int(deleted), _now(), s["id"]),
+        )
     if requirement_id:
         merged_url = (
             ((merged or {}).get("pull") or {}).get("html_url")
@@ -1466,7 +1727,9 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
             with _ACTIVE_LOCK:
                 if session_id in _ACTIVE_RUNS or session_id in _ACCEPTING:
                     raise HTTPException(409, "此会话正在执行或验收，请等待当前操作结束。")
-                _ACTIVE_RUNS[session_id] = {"proc": None, "cancelled": False}
+                _ACTIVE_RUNS[session_id] = {
+                    "proc": None, "cancelled": False, "accepting_followups": True,
+                }
             _mark_batch(conn, session_id, "processing")
             conn.commit()
             repo, wt = s["repo_root"], s["worktree_path"]
@@ -1620,11 +1883,16 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                     _add_event(db, session_id, "progress", "已识别冲突文件",
                                "\n".join(report["conflicts"]) or "无冲突文件")
 
-                    def invoke_agent(repair):
+                    def invoke_agent(repair, *, instruction=None, pending_only=False):
+                        turn_instruction = (
+                            instruction if instruction is not None
+                            else report.get("feedback") or body.instruction
+                        )
                         return _invoke_conflict_agent(
-                            db, lease, s, report, resume, report.get("feedback") or body.instruction, repair=repair,
+                            db, lease, s, report, resume, turn_instruction, repair=repair,
                             cfg=effective_cfg, cli=cli, model=model, effort=effort,
                             on_process=on_process, is_cancelled=is_cancelled,
+                            pending_only=pending_only,
                         )
 
                     text = "无需解决冲突"
@@ -1633,7 +1901,14 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                         text = s.get("last_output") or text
                         _add_event(db, session_id, "progress", "继续交付已验证提交" if delivered else "继续验证已解决的冲突")
                     elif report["conflicts"] or not s.get("batch_id") or feedback or retry_repair or not continuing:
-                        text = invoke_agent(retry_repair)
+                        manual_instruction = (
+                            report.get("feedback") or body.instruction or ""
+                        ).strip()
+                        if retry_repair:
+                            manual_instruction += (
+                                "\n请根据最新测试失败结果继续修复现有问题，保留双方功能。"
+                            )
+                        text = invoke_agent(False, instruction=manual_instruction)
                         if text is None:
                             return
                     else:
@@ -1646,37 +1921,82 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                         def test_event(title, detail):
                             record_test(report, title, detail)
 
-                        if delivered:
-                            tree = report["tree"]
-                            if automatic:
-                                _require_auto_tests(report)
-                        for attempt in range(0 if delivered else 3):
-                            _check_batch_active(db, s)
-                            try:
-                                tree = triage.verify(
-                                    current, report,
-                                    select_optional=bool(automatic or cfg["auto_test"] or cfg["auto_commit_push"]),
-                                    automatic=automatic,
-                                    event=test_event, on_process=on_process, cancelled=is_cancelled,
-                                )
+                        while True:
+                            preempted = False
+                            if delivered:
+                                tree = report["tree"]
                                 if automatic:
                                     _require_auto_tests(report)
+                            else:
+                                for attempt in range(3):
+                                    _check_batch_active(db, s)
+                                    try:
+                                        tree = triage.verify(
+                                            current, report,
+                                            select_optional=bool(
+                                                automatic or cfg["auto_test"]
+                                                or cfg["auto_commit_push"]
+                                            ),
+                                            automatic=automatic,
+                                            event=test_event, on_process=on_process,
+                                            cancelled=is_cancelled,
+                                        )
+                                        if automatic:
+                                            _require_auto_tests(report)
+                                        break
+                                    except (RuntimeError, git_tree.GitError):
+                                        repair = (
+                                            s.get("batch_id") and attempt < 2
+                                            and _repairable(report)
+                                        )
+                                        triage.save(db, session_id, report)
+                                        if _has_pending_followup(db, session_id):
+                                            preempted = True
+                                            break
+                                        if not repair or is_cancelled():
+                                            blocked = [
+                                                f"{t['file']} · {t.get('reason') or '无法确认失败归属'}"
+                                                for t in report["tests"]
+                                                if t.get("status") == "blocked"
+                                            ]
+                                            if blocked and not is_cancelled():
+                                                raise RuntimeError(
+                                                    "测试验证受阻，需人工确认。\n"
+                                                    + "\n".join(blocked)
+                                                )
+                                            raise
+                                        _check_batch_active(db, s)
+                                        test_event(
+                                            "自动修复新增失败", f"第 {attempt + 1}/2 次"
+                                        )
+                                        text = invoke_agent(True)
+                                        if text is None:
+                                            return
+                                        report["status"] = "resolving"
+                            if is_cancelled():
+                                return
+                            if preempted and not _has_pending_followup(db, session_id):
+                                continue
+                            with _ACTIVE_LOCK:
+                                has_pending = _has_pending_followup(db, session_id)
+                                if not has_pending:
+                                    state = _ACTIVE_RUNS.get(session_id)
+                                    if state is not None:
+                                        state["accepting_followups"] = False
+                            if not has_pending:
                                 break
-                            except (RuntimeError, git_tree.GitError):
-                                repair = s.get("batch_id") and attempt < 2 and _repairable(report)
-                                triage.save(db, session_id, report)
-                                if not repair or is_cancelled():
-                                    blocked = [f"{t['file']} · {t.get('reason') or '无法确认失败归属'}"
-                                               for t in report["tests"] if t.get("status") == "blocked"]
-                                    if blocked and not is_cancelled():
-                                        raise RuntimeError("测试验证受阻，需人工确认。\n" + "\n".join(blocked))
-                                    raise
-                                _check_batch_active(db, s)
-                                test_event("自动修复新增失败", f"第 {attempt + 1}/2 次")
-                                text = invoke_agent(True)
-                                if text is None:
-                                    return
-                                report["status"] = "resolving"
+                            _check_batch_active(db, s)
+                            _add_event(
+                                db, session_id, "progress", "测试后应用运行中补充消息",
+                                "重新处理已收到的手动补充说明，并将再次验证测试。",
+                            )
+                            text = invoke_agent(False, pending_only=True)
+                            if text is None:
+                                return
+                            delivered = False
+                            report["resolved"] = True
+                            report["status"] = "resolving"
+                            triage.save(db, session_id, report)
                         if is_cancelled():
                             return
                         fixed = {test["file"] for test in report["tests"] if test["status"] == "passed"}
@@ -1712,6 +2032,7 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                             if current["source_kind"] != "github_pr" and git_tree._remote_names(Path(wt)):
                                 target = current.get("pr_head_ref") or current["branch"]
                                 guard()
+                                sqlite_runtime.release_write_transaction(db, "推送冲突处理分支")
                                 triage._git(Path(wt), "push", "origin", f"HEAD:refs/heads/{target}")
                         ready_for_acceptance = False
                         if current.get("source_kind") == "github_pr":
@@ -1983,14 +2304,14 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                     active or session["status"] in ("queued", "running") or session["repo_lock_oid"]):
                 raise HTTPException(409, "请等待当前操作停止并释放仓库锁后重试。")
             status = {"terminate": "terminated", "pause": "paused"}.get(action, "processing")
-            if action in ("skip", "terminate"):
-                conflict_preview.stop(sid)
             if action == "skip" and session["pr_state"] != "merged":
                 db.execute("UPDATE wb_conflict_session SET status='skipped',updated=? WHERE id=?", (_now(), sid))
             db.execute("UPDATE wb_conflict_batch SET status=?,last_error='',updated=? WHERE id=?",
                        (status, _now(), batch_id))
             title = {"pause": "暂停", "terminate": "终止", "skip": "跳过", "retry": "重试", "resume": "恢复"}
             _add_event(db, sid, "progress", "批次操作", title[action])
+        if action in ("skip", "terminate"):
+            conflict_preview.stop(sid)
         if action not in ("pause", "terminate"):
             if action == "skip" or session["pr_state"] == "merged":
                 _advance_batch(batch_id)
@@ -2288,7 +2609,10 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                     conn.execute("UPDATE wb_conflict_batch SET current_session_id=?,status=CASE WHEN ?='' THEN 'cancelled' ELSE status END,updated=? WHERE id=?", (next_id, next_id, _now(), batch_id))
                 if not remaining:
                     conn.execute("DELETE FROM wb_conflict_batch WHERE id=?", (batch_id,))
-            for table in ("wb_conflict_message", "wb_conflict_event", "wb_conflict_triage"):
+            for table in (
+                "wb_conflict_message", "wb_conflict_pending_message",
+                "wb_conflict_event", "wb_conflict_triage",
+            ):
                 conn.execute(f"DELETE FROM {table} WHERE session_id=?", (session_id,))
             conn.execute("DELETE FROM wb_conflict_session WHERE id=?", (session_id,))
             conn.commit()
@@ -2378,12 +2702,53 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
     @sub.post("/sessions/{session_id}/run", status_code=202)
     def run_session(session_id: str, body: RunBody):
         """排队并在执行开始时获取锁，结束时自动释放。"""
+        instruction = body.instruction.strip()
+        if instruction:
+            with connect() as conn:
+                s = _session(conn, session_id)
+                if not s:
+                    raise HTTPException(404, "冲突会话不存在")
+                with _ACTIVE_LOCK:
+                    state = _ACTIVE_RUNS.get(session_id)
+                    running_now = s["status"] in ("queued", "running")
+                    accepting = bool(
+                        running_now and state is not None
+                        and not state.get("cancelled")
+                        and state.get("accepting_followups", True)
+                    )
+                    if accepting:
+                        if session_id in _ACCEPTING:
+                            raise HTTPException(409, "此会话正在验收合并。")
+                        if s.get("pr_state") == "merged" or s["status"] in (
+                            "merged_cleaned", "cancelled", "cancelling",
+                        ):
+                            raise HTTPException(409, "当前会话已结束，无法补充消息。")
+                        _queue_followup(conn, session_id, instruction)
+                        _add_event(
+                            conn, session_id, "progress", "收到运行中补充消息",
+                            "已进入同一会话，将在当前步骤的安全点生效。",
+                            commit=False,
+                        )
+                        conn.commit()
+                        fresh = _session(conn, session_id)
+                        return {
+                            "session_id": session_id,
+                            "status": fresh["status"],
+                            "events": _events(conn, session_id),
+                            "followup": True,
+                            "pending_messages": fresh["pending_messages"],
+                        }
+                    if (running_now and state is not None
+                            and state.get("accepting_followups") is False):
+                        raise HTTPException(409, "当前步骤正在收尾，请稍后重试补充消息。")
         _schedule_session(session_id, body)
         with connect() as conn:
+            fresh = _session(conn, session_id)
             return {
                 "session_id": session_id,
-                "status": _session(conn, session_id)["status"],
+                "status": fresh["status"],
                 "events": _events(conn, session_id),
+                "pending_messages": fresh["pending_messages"],
             }
 
     @sub.post("/sessions/{session_id}/cancel")

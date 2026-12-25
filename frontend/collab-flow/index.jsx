@@ -3,7 +3,7 @@ import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react'
 import { createRoot } from 'react-dom/client';
 import { ReactFlow, ReactFlowProvider, Controls, MiniMap, useNodesState, useEdgesState, useReactFlow } from '@xyflow/react';
 
-import { normalizeMainState, normalizeSubTaskState, normalizeConflictState, matchRelatedConflicts, buildOverviewGraph, buildFocusedFlowGraph } from './layout.js';
+import { normalizeMainState, normalizeSubTaskState, normalizeConflictState, matchRelatedConflicts, buildOverviewGraph, buildFocusedFlowGraph, buildExpandedGraph, calculateInitialViewport } from './layout.js';
 import { MainAgentNode, SubAgentNode, ConflictAgentNode, EmptyFlowNode } from './nodes.jsx';
 
 const nodeTypes = {
@@ -61,14 +61,24 @@ function CollabFlowInner({
       : false
   ));
   const [focusedAgentId, setFocusedAgentId] = useState('');
+  const [isExpandedAll, setIsExpandedAll] = useState(false);
   const [filterMode, setFilterMode] = useState('all');
   const [showMiniMap, setShowMiniMap] = useState(false);
   const [activeDrawer, setActiveDrawer] = useState(null);
   const [selectedInspectorItem, setSelectedInspectorItem] = useState(null);
   const [moreOpen, setMoreOpen] = useState(false);
   const moreRef = useRef(null);
+  const [canvasSize, setCanvasSize] = useState({ width: 0, height: 0 });
+  const [flowReady, setFlowReady] = useState(false);
 
   const manualPosRef = useRef({});
+  const latestNodesRef = useRef([]);
+  const isDraggingRef = useRef(false);
+  const pendingFitRef = useRef(null);
+  const hasInitialFitRef = useRef(false);
+  const fitTimerRef = useRef(null);
+  const viewModeRef = useRef('overview');
+  const canvasSizeRef = useRef({ width: 0, height: 0 });
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return undefined;
@@ -88,6 +98,15 @@ function CollabFlowInner({
     return mainAgents.find(a => String(a.id) === String(focusedAgentId)) || null;
   }, [mainAgents, focusedAgentId]);
 
+  useEffect(() => {
+    if (focusedAgentId && !focusedAgent && !loading) {
+      setFocusedAgentId('');
+    }
+  }, [focusedAgentId, focusedAgent, loading]);
+
+  const viewMode = focusedAgent ? 'focused' : (isExpandedAll ? 'expanded' : 'overview');
+
+  // Build graph nodes & edges
   const { nodes: calculatedNodes, edges: calculatedEdges } = useMemo(() => {
     if (focusedAgent) {
       const related = matchRelatedConflicts(focusedAgent, conflicts);
@@ -100,14 +119,20 @@ function CollabFlowInner({
         });
       }
       return buildFocusedFlowGraph(focusedAgent, related);
-    } else {
-      return buildOverviewGraph(mainAgents, conflicts, {
+    }
+    if (isExpandedAll) {
+      return buildExpandedGraph(mainAgents, conflicts, {
         filterMode,
         currentAgentId,
-        ...(compactViewport ? { columns: 1, gapY: 56 } : {}),
+        ...(compactViewport ? { maxColsPerRow: 1, conflictColsPerRow: 1, layerGapY: 224, maxRowWidth: 1 } : {}),
       });
     }
-  }, [focusedAgent, mainAgents, conflicts, filterMode, currentAgentId, compactViewport]);
+    return buildOverviewGraph(mainAgents, conflicts, {
+      filterMode,
+      currentAgentId,
+      ...(compactViewport ? { columns: 1, gapY: 56 } : {}),
+    });
+  }, [focusedAgent, isExpandedAll, mainAgents, conflicts, filterMode, currentAgentId, compactViewport]);
 
   const [nodes, setNodes, onNodesChange] = useNodesState([]);
   const [edges, setEdges, onEdgesStateChange] = useEdgesState([]);
@@ -138,16 +163,60 @@ function CollabFlowInner({
       };
     });
 
+    latestNodesRef.current = updatedNodes;
     setNodes(updatedNodes);
     setEdges(calculatedEdges);
   }, [calculatedNodes, calculatedEdges, setNodes, setEdges, onOpenMainAgent, onBackToConversation]);
 
   const [layoutEpoch, setLayoutEpoch] = useState(0);
-  const hasInitialFitRef = useRef(false);
 
-  const fitCanvas = useCallback((duration = 300) => {
-    const isFocused = Boolean(focusedAgentId);
+  // Keep manual drag positions available when the canvas is resized
+  useEffect(() => {
+    latestNodesRef.current = nodes;
+  }, [nodes]);
+
+  // Measure the real canvas container so the initial zoom adapts to the available space
+  useEffect(() => {
+    const element = rootRef.current;
+    if (!element) return undefined;
+
+    const measure = () => {
+      const rect = element.getBoundingClientRect();
+      const width = Math.round(rect.width);
+      const height = Math.round(rect.height);
+      setCanvasSize(prev => (prev.width === width && prev.height === height ? prev : { width, height }));
+    };
+
+    measure();
+    window.addEventListener('resize', measure);
+    if (typeof ResizeObserver === 'undefined') {
+      return () => window.removeEventListener('resize', measure);
+    }
+
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', measure);
+    };
+  }, []);
+
+  useEffect(() => {
+    viewModeRef.current = viewMode;
+    canvasSizeRef.current = canvasSize;
+  }, [viewMode, canvasSize]);
+
+  useEffect(() => () => {
+    if (fitTimerRef.current) clearTimeout(fitTimerRef.current);
+  }, []);
+
+  // Fit the graph to the canvas. Narrow (compact) screens use a near 1:1 readable view
+  // positioned below the toolbar; wider screens derive zoom from node estimates and canvas size.
+  const fitCanvas = useCallback((duration = 0) => {
+    if (!flowReady) return false;
     const currentNodes = calculatedNodesRef.current || [];
+    if (!currentNodes.length && !(latestNodesRef.current || []).length) return false;
+
     if (compactViewport && currentNodes.length > 0) {
       const rootEl = rootRef.current;
       const flowEl = rootEl?.querySelector('.react-flow');
@@ -179,64 +248,97 @@ function CollabFlowInner({
         const x = Math.round((rect.width - graphWidth * zoom) / 2 - minX * zoom);
         const y = Math.round(topOffset - minY * zoom);
         setViewport({ x, y, zoom }, { duration });
+        hasInitialFitRef.current = true;
+        return true;
+      }
+    }
+
+    const sourceNodes = (latestNodesRef.current && latestNodesRef.current.length)
+      ? latestNodesRef.current
+      : currentNodes;
+    const mode = viewModeRef.current;
+    const maxZoom = mode === 'focused' ? 0.98 : (mode === 'expanded' ? 0.96 : 1.08);
+    const viewport = calculateInitialViewport(sourceNodes, canvasSizeRef.current, {
+      minZoom: 0.08,
+      maxZoom,
+    });
+    if (!viewport.fitted) return false;
+
+    setViewport({ x: viewport.x, y: viewport.y, zoom: viewport.zoom }, { duration });
+    hasInitialFitRef.current = true;
+    return true;
+  }, [flowReady, compactViewport, setViewport]);
+
+  const scheduleFit = useCallback((duration, delay = 90) => {
+    if (fitTimerRef.current) {
+      clearTimeout(fitTimerRef.current);
+      fitTimerRef.current = null;
+    }
+    fitTimerRef.current = setTimeout(() => {
+      fitTimerRef.current = null;
+      if (isDraggingRef.current) {
+        pendingFitRef.current = duration;
         return;
       }
-    }
-    fitView({
-      padding: isFocused ? 0.3 : 0.28,
-      maxZoom: isFocused ? 0.78 : 0.74,
-      minZoom: 0.2,
-      duration,
-    });
-  }, [compactViewport, focusedAgentId, fitView, setViewport]);
+      fitCanvas(duration);
+    }, delay);
+  }, [fitCanvas]);
 
-  useEffect(() => {
-    if (calculatedNodes.length === 0) return undefined;
-    if (compactViewport) {
-      fitCanvas(hasInitialFitRef.current ? 300 : 0);
-      hasInitialFitRef.current = true;
-      return undefined;
-    }
-    const timer = setTimeout(() => {
-      fitCanvas(hasInitialFitRef.current ? 300 : 0);
-      hasInitialFitRef.current = true;
-    }, 60);
-    return () => clearTimeout(timer);
-  }, [focusedAgentId, filterMode, layoutEpoch, compactViewport, calculatedNodes.length === 0, fitCanvas]);
+  const hasNodes = calculatedNodes.length > 0;
+  const fitInputsRef = useRef('');
 
-  // Keep the compact (readable) default view centered when the stage width changes
-  // (orientation change / responsive layout transitions) without resetting on URL-bar height changes.
+  // Re-fit on first data arrival, expand/focus/filter switches, re-layout and canvas resize.
+  // On narrow screens only width changes trigger a re-fit so mobile URL-bar height jitter does not jump the view.
   useEffect(() => {
-    if (!compactViewport) return undefined;
-    if (typeof window === 'undefined' || typeof ResizeObserver === 'undefined') return undefined;
-    const rootEl = rootRef.current;
-    if (!rootEl) return undefined;
-    let lastWidth = rootEl.getBoundingClientRect().width;
-    let timer = 0;
-    const settle = () => {
-      timer = 0;
-      const nextWidth = rootEl.getBoundingClientRect().width;
-      if (Math.abs(nextWidth - lastWidth) > 1) {
-        lastWidth = nextWidth;
-        fitCanvas(0);
-      }
-    };
-    const observer = new ResizeObserver(entries => {
-      const nextWidth = entries[0]?.contentRect?.width ?? rootEl.getBoundingClientRect().width;
-      if (Math.abs(nextWidth - lastWidth) > 1) {
-        if (timer) clearTimeout(timer);
-        timer = setTimeout(settle, 160);
-      }
-    });
-    observer.observe(rootEl);
+    if (!flowReady || !hasNodes) return undefined;
+    if (canvasSize.width < 80 || canvasSize.height < 80) return undefined;
+
+    const nextSignature = [
+      viewMode,
+      focusedAgentId,
+      filterMode,
+      layoutEpoch,
+      compactViewport ? 'compact' : 'wide',
+      Math.round(canvasSize.width),
+      compactViewport ? '' : Math.round(canvasSize.height),
+    ].join('|');
+    if (nextSignature === fitInputsRef.current) return undefined;
+    fitInputsRef.current = nextSignature;
+
+    const firstFit = !hasInitialFitRef.current;
+    scheduleFit(firstFit ? 0 : 280, firstFit ? 60 : 90);
+
     return () => {
-      if (timer) clearTimeout(timer);
-      observer.disconnect();
+      if (fitTimerRef.current) {
+        clearTimeout(fitTimerRef.current);
+        fitTimerRef.current = null;
+      }
     };
-  }, [compactViewport, fitCanvas]);
+  }, [flowReady, hasNodes, viewMode, focusedAgentId, filterMode, layoutEpoch, canvasSize.width, canvasSize.height, compactViewport, scheduleFit]);
+
+  const fitViewOptions = useMemo(() => ({
+    padding: 40,
+    minZoom: compactViewport ? 0.18 : 0.08,
+    maxZoom: viewMode === 'focused' ? 0.98 : (viewMode === 'expanded' ? 0.96 : 1.08),
+  }), [compactViewport, viewMode]);
+
+  // Avoid jumping while a node is being dragged; defer any pending fit until drag ends
+  const handleNodeDragStart = useCallback(() => {
+    isDraggingRef.current = true;
+  }, []);
+
+  const handleNodeDragStop = useCallback((event, node) => {
+    isDraggingRef.current = false;
+    manualPosRef.current[node.id] = node.position;
+    if (pendingFitRef.current !== null) {
+      const duration = pendingFitRef.current;
+      pendingFitRef.current = null;
+      scheduleFit(duration, 60);
+    }
+  }, [scheduleFit]);
 
   useEffect(() => {
-    if (!moreOpen) return;
+    if (!moreOpen) return undefined;
     const handleOutside = event => {
       if (!moreRef.current?.contains(event.target)) setMoreOpen(false);
     };
@@ -244,16 +346,14 @@ function CollabFlowInner({
     return () => document.removeEventListener('pointerdown', handleOutside);
   }, [moreOpen]);
 
-  const handleNodeDragStop = useCallback((event, node) => {
-    manualPosRef.current[node.id] = node.position;
-  }, []);
-
+  // Handle node click
   const handleNodeClick = useCallback((event, node) => {
     if (node.type === 'mainAgentNode') {
       const agentId = node.data?.agent?.id;
       if (!agentId) return;
 
-      if (focusedAgentId === String(agentId)) {
+      if (focusedAgent && String(focusedAgent.id) === String(agentId)) {
+        // Toggle back to overview
         setFocusedAgentId('');
         manualPosRef.current = {};
       } else {
@@ -267,7 +367,7 @@ function CollabFlowInner({
       setSelectedInspectorItem({ type: 'conflict', data: node.data?.conflict });
       setActiveDrawer('inspector');
     }
-  }, [focusedAgentId]);
+  }, [focusedAgent]);
 
   const handlePaneClick = useCallback(() => {
     setMoreOpen(false);
@@ -285,10 +385,40 @@ function CollabFlowInner({
     setLayoutEpoch(v => v + 1);
   }, [calculatedNodes, setNodes]);
 
+  const isExpandedOverview = isExpandedAll && !focusedAgent;
+
+  const handleFilterChange = useCallback((nextMode) => {
+    manualPosRef.current = {};
+    setFilterMode(nextMode);
+  }, []);
+
+  const handleExpandAllToggle = useCallback(() => {
+    manualPosRef.current = {};
+    if (isExpandedOverview) {
+      setIsExpandedAll(false);
+      return;
+    }
+    setFocusedAgentId('');
+    setIsExpandedAll(true);
+  }, [isExpandedOverview]);
+
+  // Top status stats
   const runningCount = mainAgents.filter(a => normalizeMainState(a).tone === 'running').length;
   const waitCount = mainAgents.filter(a => normalizeMainState(a).tone === 'user').length;
   const failedCount = mainAgents.filter(a => normalizeMainState(a).tone === 'failed').length;
 
+  const totalSubtaskCount = useMemo(() => mainAgents.reduce((total, agent) => {
+    const tasks = Array.isArray(agent?.context_packet?.tasks)
+      ? agent.context_packet.tasks
+      : (Array.isArray(agent?.tasks) ? agent.tasks : []);
+    return total + tasks.length;
+  }, 0), [mainAgents]);
+
+  const expandToggleTitle = isExpandedOverview
+    ? '收起全部子 Agent，恢复总览'
+    : `展开全部主 Agent 的子 Agent${totalSubtaskCount > 0 ? `（共 ${totalSubtaskCount} 个）` : ''}`;
+
+  // Timeline events collection
   const timelineEvents = useMemo(() => {
     const evs = [];
     mainAgents.forEach(a => {
@@ -354,14 +484,15 @@ function CollabFlowInner({
           onNodesChange={onNodesChange}
           onEdgesChange={onEdgesStateChange}
           onNodeClick={handleNodeClick}
+          onNodeDragStart={handleNodeDragStart}
           onNodeDragStop={handleNodeDragStop}
           onPaneClick={handlePaneClick}
+          onInit={() => setFlowReady(true)}
           nodeTypes={nodeTypes}
-          fitView={!compactViewport}
           fitViewOptions={compactViewport
-            ? { padding: 16, maxZoom: 1, minZoom: 0.2 }
-            : { padding: 0.28, maxZoom: 0.74, minZoom: 0.2 }}
-          minZoom={0.18}
+            ? { padding: 16, maxZoom: 1, minZoom: 0.18 }
+            : fitViewOptions}
+          minZoom={compactViewport ? 0.18 : 0.08}
           maxZoom={1.6}
           panOnDrag
           zoomOnScroll
@@ -395,6 +526,14 @@ function CollabFlowInner({
               <span className="cf-focused-title" title={focusedAgent.requirement_title || focusedAgent.title}>
                 {focusedAgent.requirement_title || focusedAgent.title || `主 Agent #${focusedAgent.id}`}
               </span>
+              <button
+                type="button"
+                className="cf-btn cf-expand-toggle"
+                onClick={handleExpandAllToggle}
+                title={expandToggleTitle}
+              >
+                展开全部子 Agent
+              </button>
               <button type="button" className="cf-btn" onClick={openFocusedConversation}>
                 进入对话
               </button>
@@ -409,7 +548,7 @@ function CollabFlowInner({
                   type="button"
                   className={`cf-btn ${filterMode === 'all' ? 'active' : ''}`}
                   aria-pressed={filterMode === 'all'}
-                  onClick={() => setFilterMode('all')}
+                  onClick={() => handleFilterChange('all')}
                 >
                   全部
                 </button>
@@ -417,11 +556,20 @@ function CollabFlowInner({
                   type="button"
                   className={`cf-btn ${filterMode === 'active' ? 'active' : ''}`}
                   aria-pressed={filterMode === 'active'}
-                  onClick={() => setFilterMode('active')}
+                  onClick={() => handleFilterChange('active')}
                 >
                   仅活跃
                 </button>
               </div>
+              <button
+                type="button"
+                className={`cf-btn cf-expand-toggle ${isExpandedOverview ? 'is-expanded' : ''}`}
+                onClick={handleExpandAllToggle}
+                title={expandToggleTitle}
+                aria-pressed={isExpandedOverview}
+              >
+                {isExpandedOverview ? '收起子 Agent' : '展开全部子 Agent'}
+              </button>
             </>
           )}
         </div>
@@ -509,6 +657,7 @@ function CollabFlowInner({
         </div>
       </div>
 
+      {/* Bottom-Left Legend */}
       <div className="cf-glass-pill cf-bottom-left">
         <span className="cf-legend-item"><span className="dot running" /> 执行中</span>
         <span className="cf-legend-item"><span className="dot user" /> 等待用户</span>

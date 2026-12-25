@@ -34,10 +34,19 @@ async function run() {
   host.stderr.pipe(process.stderr)
   let browser
   try {
-    const url = await Promise.race([
-      once(host.stdout, 'data').then(([buffer]) => buffer.toString().trim()),
-      ended.then(() => { throw Error('桌面宿主在启动前退出') })
-    ])
+    const url = await new Promise((resolve, reject) => {
+      let buffered = ''
+      const onData = chunk => {
+        buffered += chunk.toString()
+        const line = buffered.split(/\r?\n/).find(text => /^https?:\/\//.test(text.trim()))
+        if (line) {
+          host.stdout.off('data', onData)
+          resolve(line.trim())
+        }
+      }
+      host.stdout.on('data', onData)
+      ended.then(() => reject(Error('桌面宿主在启动前退出')))
+    })
     browser = await chromium.launch({ channel: 'msedge', headless: true })
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
     const errors = []
@@ -48,7 +57,7 @@ async function run() {
 
     const guideName = '使用指南'
     const navLabels = (await page.locator('.main-nav [data-lg-sidebar-row]').allInnerTexts()).map(text => text.trim())
-    assert.deepEqual(navLabels, ['Git 树', '需求看板', 'Agent 规则', '主 Agent', '需求分析'], '桌面主导航应为 5 项')
+    assert.deepEqual(navLabels, ['Git 树', '需求看板', 'Agent 规则', '主 Agent', '冲突合并', '需求分析'], '桌面主导航应包含冲突合并入口')
     assert.ok(!navLabels.includes(guideName), '使用指南不应再作为主导航项')
     const guideKey = page.locator('.main-nav .fp-guide-key')
     assert.equal(await guideKey.count(), 1, '桌面侧栏底部应有使用指南按钮')
@@ -142,6 +151,7 @@ async function run() {
     await page.waitForSelector('.mobile-pages [role=tab]')
     await page.waitForTimeout(250)
     const mobileTabs = (await page.locator('.mobile-pages [role=tab]').allInnerTexts()).map(text => text.trim())
+    assert.deepEqual(mobileTabs, ['Git 树', '需求看板', 'Agent 规则', '主 Agent', '冲突合并', '需求分析', guideName], '移动端主导航应包含冲突合并并以使用指南结尾')
     assert.equal(mobileTabs.at(-1), guideName, '移动端 TabBar 最后一项应为使用指南')
     assert.equal(mobileTabs.filter(text => text === guideName).length, 1, '移动端 TabBar 只应有一个使用指南标签')
 

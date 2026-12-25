@@ -1,5 +1,5 @@
 import {createAgentReply} from './agent-reply.js'
-import {createVirtualRow, mergeTimeline} from './main-agent-timeline.js'
+import {createVirtualRow, fetchTimelinePages, mergeTimeline} from './main-agent-timeline.js'
 const timelines = new Map()
 let cachedAgentList = []
 let cachedAgentListReady = false
@@ -31,6 +31,34 @@ const CONCURRENCY_OPTIONS = Array.from({length: 15}, (_, index) => {
   const value = String(index + 1)
   return {value, label: '并发 ' + value}
 })
+
+export const DEFAULT_MAIN_AGENT_PROMPT = '实现需求，可以积极派发子agent'
+
+export function composerSendMode(event) {
+  if (!event || event.key !== 'Enter' || event.repeat) return ''
+  if (event.shiftKey || event.altKey) return ''
+  if (event.nativeEvent?.isComposing || event.keyCode === 229) return ''
+  return event.ctrlKey || event.metaKey ? 'queue' : 'steer'
+}
+
+export function shouldFillSuggestedPrompt(event, draft = '', busy = false) {
+  if (!event || event.key !== 'Tab' || event.repeat) return false
+  if (event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return false
+  if (event.nativeEvent?.isComposing || busy) return false
+  return !String(draft || '').trim()
+}
+
+export function pendingSummaryLabel(pendingMessages = [], busy = false, liveSteer = false) {
+  const list = Array.isArray(pendingMessages) ? pendingMessages : []
+  if (!list.length) return ''
+  if (!busy) return `待执行消息（${list.length}），发送后继续`
+  if (!liveSteer) return `待执行消息（${list.length}）`
+  const queued = list.filter(item => item?.delivery === 'queue').length
+  const steer = list.length - queued
+  if (queued && !steer) return `排队消息（${list.length}），本轮结束后发送`
+  if (queued && steer) return `待发送消息（${list.length}）· 排队 ${queued}`
+  return `待接入消息（${list.length}）`
+}
 
 async function ensureToken(force = false) {
   if (sessionToken && !force) return sessionToken
@@ -129,6 +157,25 @@ export function groupSubtaskStatusMessages(messages = []) {
     ...group,
     latest: group.messages.at(-1),
   }))
+}
+
+export function groupSubagentEvents(events = []) {
+  const groups = new Map()
+  for (const event of Array.isArray(events) ? events : []) {
+    if (event?.actor !== 'sub_agent' || !event.task_id) continue
+    const taskId = String(event.task_id)
+    const items = groups.get(taskId) || []
+    items.push(event)
+    groups.set(taskId, items)
+  }
+  return groups
+}
+
+export function subtaskResultText(task, events = []) {
+  const resultEvent = [...(Array.isArray(events) ? events : [])]
+    .reverse()
+    .find(event => event?.kind === 'text' && String(event.detail || '').trim())
+  return String(resultEvent?.detail || task?.result || '')
 }
 
 export function indexSubtaskTasks(tasks = [], taskStates = {}) {
@@ -1296,6 +1343,7 @@ export function createMainAgents(React, glass, Choice) {
       items.push(event)
       eventsByTurn.set(event.turn_message_id, items)
     }
+    const subtaskEvents = groupSubagentEvents(events)
 
     const rows = []
     let reportRow
@@ -1318,7 +1366,11 @@ export function createMainAgents(React, glass, Choice) {
       if (event === 'subtask_status') {
         const subtask = subtaskByMessage.get(message)
         if (subtask?.latest === message) {
-          rows.push({id: `subtask-${subtask.key}`, subtask})
+          rows.push({
+            id: `subtask-${subtask.key}`,
+            subtask,
+            events: subtaskEvents.get(String(subtask.taskId || '')) || [],
+          })
         }
         continue
       }
@@ -1434,7 +1486,7 @@ export function createMainAgents(React, glass, Choice) {
       h(OutputText, {item: message, text: detail || message.content || '（无内容）'}))
   }
 
-  function SubtaskStatusEvent({message, history, task, onOpen}) {
+  function SubtaskStatusEvent({message, history, task, events = [], onOpen}) {
     const meta = message.metadata || {}
     const status = currentSubtaskStatus(task, [message])
     const title = task?.title || meta.title || '子任务'
@@ -1443,6 +1495,24 @@ export function createMainAgents(React, glass, Choice) {
     const error = ['failed', 'error', 'timeout'].includes(status)
       ? task?.error || meta.error || ''
       : ''
+    const resultEvent = [...events].reverse().find(event =>
+      event?.kind === 'text' && String(event.detail || '').trim()
+    )
+    const resultText = subtaskResultText(task, events)
+    const progressEvents = resultEvent
+      ? events.filter(event => event !== resultEvent)
+      : events
+    const latestEvent = progressEvents.at(-1)
+    const running = ['queued', 'running'].includes(status)
+    const eventLine = event => {
+      if (!event) return ''
+      if (event.kind === 'text') return String(event.detail || event.title || '').replace(/\s+/g, ' ').slice(0, 180)
+      if (event.kind === 'progress' && event.detail) {
+        return `${event.title || '进度'} · ${event.detail}`.replace(/\s+/g, ' ').slice(0, 180)
+      }
+      return describeActivity(event)
+    }
+    const resultPreview = resultText.replace(/\s+/g, ' ').slice(0, 120)
     const transitionLabel = {
       queued: '加入队列',
       running: '开始执行',
@@ -1465,6 +1535,20 @@ export function createMainAgents(React, glass, Choice) {
             onClick: () => onOpen(task.id),
           }, body)
         : h('div', {className: 'ma-subtask-event-main'}, body),
+      latestEvent && h('div', {className: 'ma-subtask-progress'},
+        h('span', null, running ? '实时进度' : '最后一步'),
+        h('p', null, eventLine(latestEvent))),
+      progressEvents.length > 0 && h(TimelineEventLog, {events: progressEvents}),
+      resultText && h('details', {className: 'ma-subtask-result'},
+        h('summary', null,
+          h('strong', null, status === 'failed' ? '失败详情' : '返回内容'),
+          resultPreview && h('span', null, resultPreview)),
+        h('div', {className: 'ma-subtask-result-body'},
+          h(AgentReply, {text: resultText}),
+          resultEvent && outputReference(resultEvent) && h(OutputText, {
+            item: resultEvent,
+            text: logEventText(resultEvent),
+          }))),
       error && h('pre', {className: 'ma-subtask-event-error'}, error),
       history.length > 0 && h('details', {className: 'ma-subtask-history'},
         h('summary', null, `历史状态 · ${history.length} 条`),
@@ -1663,7 +1747,14 @@ export function createMainAgents(React, glass, Choice) {
     const [executors, setExecutors] = useState({api: [], cli: []})
     const [loading, setLoading] = useState(!cachedAgentListReady)
     const [detailLoading, setDetailLoading] = useState(false)
-    const [error, setError] = useState('')
+    const [error, setErrorState] = useState('')
+    const errorRef = useRef('')
+    const setError = useCallback((message = '') => {
+      const next = message ? String(message) : ''
+      errorRef.current = next
+      setErrorState(next)
+    }, [])
+    const lastTimelineError = useRef('')
     const [traceId, setTraceId] = useState('')
     const [sideChatId, setSideChatId] = useState('')
     const [notice, setNotice] = useState('')
@@ -1680,7 +1771,6 @@ export function createMainAgents(React, glass, Choice) {
     const [quickReplyBusy, setQuickReplyBusy] = useState('')
     const [selectionBusy, setSelectionBusy] = useState('')
     const [permissionBusy, setPermissionBusy] = useState(false)
-    const [syncing, setSyncing] = useState(false)
     const conversation = useRef(null)
     const refreshing = useRef(new Set())
     const [paging, setPaging] = useState(false)
@@ -1973,23 +2063,28 @@ export function createMainAgents(React, glass, Choice) {
       refreshing.current.add(agentId)
       if (!silent && !timelines.has(agentId)) setDetailLoading(true)
       try {
-        let more
-        do {
-          const cursor = timelines.get(agentId)?.cursor || ''
-          const data = await request('/main-agents/' + encodeURIComponent(agentId) + '/timeline?cursor=' + encodeURIComponent(cursor))
-          if (!data || selectedRef.current !== agentId || cursor !== (timelines.get(agentId)?.cursor || '')) return
-          const next = mergeTimeline(timelines.get(agentId), data)
-          timelines.set(agentId, next)
-          setDetail(next)
-          more = data.more
-        } while (more)
+        await fetchTimelinePages(
+          timelines.get(agentId) || {},
+          cursor => request('/main-agents/' + encodeURIComponent(agentId) + '/timeline?cursor=' + encodeURIComponent(cursor)),
+          next => {
+            timelines.set(agentId, next)
+            if (selectedRef.current === agentId) setDetail(next)
+          },
+        )
+        const previousError = lastTimelineError.current
+        lastTimelineError.current = ''
+        if (previousError && errorRef.current === previousError) setError('')
       } catch (problem) {
-        if (selectedRef.current === agentId) setError(problem.message || String(problem))
+        const message = problem.message || String(problem)
+        if (selectedRef.current === agentId && lastTimelineError.current !== message) {
+          lastTimelineError.current = message
+          setError(message)
+        }
       } finally {
         refreshing.current.delete(agentId)
         if (selectedRef.current === agentId) setDetailLoading(false)
       }
-    }, [])
+    }, [setError])
 
     async function loadEarlier() {
       const page = timelines.get(selectedId)
@@ -2140,23 +2235,6 @@ export function createMainAgents(React, glass, Choice) {
       }, intervalMs)
       return () => clearInterval(timer)
     }, [activeAgents, loadAgents])
-
-    async function syncRequirements() {
-      setSyncing(true)
-      setError('')
-      try {
-        const data = await request('/main-agents/sync', {method: 'POST'})
-        const items = Array.isArray(data?.items) ? data.items : []
-        const errors = Array.isArray(data?.errors) ? data.errors : []
-        setNotice(`已同步 ${items.length} 条已领取需求${errors.length ? `，${errors.length} 条需要处理` : ''}`)
-        await loadAgents(items[0]?.id || '')
-        if (errors.length) setError(errors.map(item => item.error).join('；'))
-      } catch (problem) {
-        setError(problem.message || String(problem))
-      } finally {
-        setSyncing(false)
-      }
-    }
 
     async function toggleRebind(open) {
       const nextOpen = open !== undefined ? open : !rebindOpen
@@ -2392,8 +2470,7 @@ export function createMainAgents(React, glass, Choice) {
       }
     }
 
-    async function sendMessage(event) {
-      event.preventDefault()
+    async function sendMessage(delivery = 'steer') {
       if (needsExecutor) return
       const content = draft.trim()
       const currentAtts = draftAttachmentsMap[selectedId] || []
@@ -2413,7 +2490,9 @@ export function createMainAgents(React, glass, Choice) {
           method: 'POST',
           body: JSON.stringify({
             content,
-            attachment_ids: readyIds, reasoning_effort: turnEffort || undefined,
+            attachment_ids: readyIds,
+            reasoning_effort: turnEffort || undefined,
+            delivery: delivery === 'queue' ? 'queue' : 'steer',
           }),
         })
         accepted = true
@@ -2422,7 +2501,11 @@ export function createMainAgents(React, glass, Choice) {
         if (selectedRef.current === selectedId) {
           setNotice(result.delivery === 'steer'
             ? '补充消息已提交，将直接接入当前对话。'
-            : result.followup ? '补充消息已排队，将按顺序接续。' : '消息已进入执行队列。')
+            : result.delivery === 'queue' && busy
+              ? delivery === 'queue'
+                ? '补充消息已加入排队队列，将在本轮执行结束后发送。'
+                : '补充消息已排队，将按顺序接续。'
+              : '消息已进入执行队列。')
         }
       } catch (problem) {
         if (selectedRef.current === selectedId) setError(problem.message || String(problem))
@@ -2758,9 +2841,11 @@ export function createMainAgents(React, glass, Choice) {
     async function deleteAgent(agent) {
       const confirmed = await confirm({
         title: '永久删除主 Agent 会话',
-        message: `永久删除“${agent.requirement_title}”的主 Agent 会话？\n\n`
+        message: `永久删除“${agent.requirement_title}”的主 Agent 会话？
+
+`
           + '会删除全部消息、子任务记录和会话配置，无法恢复。'
-          + '不会删除需求、分支、Worktree 或其中的文件，之后“同步需求”也不会自动恢复这条会话。',
+          + '不会删除需求、分支、Worktree 或其中的文件，之后也不会自动恢复这条会话。',
         confirmLabel: '永久删除',
         cancelLabel: '取消',
         danger: true,
@@ -3004,13 +3089,7 @@ export function createMainAgents(React, glass, Choice) {
           h('div', {className: 'ma-roster-heading'},
             h('h1', null, '主 Agent'),
             h('p', null, `${showArchived ? archivedCount : activeCount} 个${showArchived ? '已归档会话' : '会话'}${activeAgents ? ` · ${activeAgents} 个执行中` : ''}`)),
-          h('div', {className: 'ma-roster-head-actions'},
-            h(Button, {
-              type: 'button',
-              size: 'sm',
-              onClick: syncRequirements,
-              disabled: syncing,
-            }, syncing ? '同步中…' : '同步需求'),
+          h('div', {className: 'ma-roster-head-tools'},
             h('details', {className: 'ma-roster-more', ref: rosterMoreRef},
               h('summary', {'aria-label': '更多操作', title: '更多操作'}, Icon(MORE_ICON)),
               h('div', {className: 'ma-head-more-menu'},
@@ -3104,8 +3183,8 @@ export function createMainAgents(React, glass, Choice) {
                   h('strong', null, showArchived ? '还没有已归档会话' : '还没有主 Agent'),
                   h('p', null, showArchived
                     ? '归档后的会话会显示在这里，可恢复或永久删除。'
-                    : '在需求看板领取需求后，会话将显示在这里。'),
-                  !showArchived && h(Button, {type: 'button', size: 'sm', onClick: syncRequirements}, '同步已领取需求')))),
+                    : '在需求看板领取需求后，会话将显示在这里。'
+                )))),
 
       trace && h(TaskTrace, {key: trace.id, task: trace, messages, agentId: selected.id, close: () => setTraceId('')}),
       h('main', {className: 'ma-workspace', hidden: Boolean(trace)},
@@ -3362,6 +3441,7 @@ export function createMainAgents(React, glass, Choice) {
                           message: subtask.latest,
                           history: subtask.messages,
                           task,
+                          events: message.events || [],
                           onOpen: openThread,
                         })
                       }
@@ -3471,7 +3551,10 @@ export function createMainAgents(React, glass, Choice) {
                 ),
                 h('form', {
                   className: `ma-composer${dragActive ? ' ma-composer-drag' : ''}`,
-                  onSubmit: sendMessage,
+                  onSubmit: event => {
+                    event.preventDefault()
+                    sendMessage('steer')
+                  },
                   onDragEnter: event => {
                     if (cancellingNow || archived || selected.workspace_released || !selected.executor_kind) return
                     event.preventDefault()
@@ -3497,10 +3580,9 @@ export function createMainAgents(React, glass, Choice) {
                 },
                   dragActive && h('div', {className: 'ma-drop-hint'}, '松开以上传附件（支持图片、PDF、DOCX、PPTX、XLSX、TXT 等）'),
                   pendingMessages.length > 0 && h('details', null,
-                    h('summary', null, busy
-                      ? `${liveSteer ? '待接入消息' : '待执行消息'}（${pendingMessages.length}）`
-                      : `待执行消息（${pendingMessages.length}），发送后继续`),
-                    h('ol', null, pendingMessages.map(message => h('li', {key: message.id}, message.content)))),
+                    h('summary', null, pendingSummaryLabel(pendingMessages, busy, liveSteer)),
+                    h('ol', null, pendingMessages.map(message => h('li', {key: message.id},
+                      message.delivery === 'queue' ? '排队 · ' : '', message.content)))),
                   busy && h('div', {className: 'ma-thinking ma-live', role: 'status'},
                     h('i', null), h('i', null), h('i', null),
                     h('span', null, selectedActivity.cancelling ? '正在取消执行'
@@ -3566,9 +3648,15 @@ export function createMainAgents(React, glass, Choice) {
                       }
                     },
                     onKeyDown: event => {
-                      if (!event.nativeEvent.isComposing && (event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+                      const sendMode = composerSendMode(event)
+                      if (sendMode) {
                         event.preventDefault()
-                        event.currentTarget.form?.requestSubmit()
+                        sendMessage(sendMode)
+                        return
+                      }
+                      if (shouldFillSuggestedPrompt(event, draft, busy)) {
+                        event.preventDefault()
+                        setDraftText(selectedId, DEFAULT_MAIN_AGENT_PROMPT)
                       }
                     },
                     placeholder: archived
@@ -3579,7 +3667,7 @@ export function createMainAgents(React, glass, Choice) {
                           ? liveSteer
                             ? '输入补充消息，将直接接入当前主对话…'
                             : '输入补充消息，当前执行结束后按顺序处理…'
-                          : '输入任务、问题或验收要求，支持拖拽或粘贴附件…',
+                          : DEFAULT_MAIN_AGENT_PROMPT,
                     'aria-label': '给主 Agent 发送消息',
                   }),
                   selected.executor_kind && h('div', {className: 'ma-composer-settings'},
@@ -3629,7 +3717,11 @@ export function createMainAgents(React, glass, Choice) {
                       },
                         h('span', {className: 'ma-attach-icon', 'aria-hidden': 'true'}, Icon(CLIP_ICON, 15)),
                         h('span', null, draftAttachments.length ? `附件 ${draftAttachments.length}/${MAX_ATTACHMENTS_PER_MESSAGE}` : '上传附件')),
-                      h('span', {className: 'ma-composer-tip'}, draft.length ? draft.length + ' / 12000 · Ctrl + Enter 发送' : 'Enter 换行 · Ctrl / ⌘ + Enter 发送')),
+                      h('span', {className: 'ma-composer-tip'}, draft.length
+                        ? draft.length + ' / 12000 · Enter 发送 · Ctrl + Enter 排队'
+                        : busy
+                          ? liveSteer ? 'Enter 直接接续 · Ctrl + Enter 本轮结束后发送' : 'Enter 发送 · Ctrl + Enter 本轮结束后发送'
+                          : 'Tab 填入建议 · Enter 发送 · Ctrl + Enter 排队')),
                     h('div', {className: 'ma-composer-actions'},
                       !busy && !archived && selected && messages.some(m => m.role === 'assistant')
                         && selected.requirement_status !== 'done' && h(React.Fragment, null,
@@ -3655,7 +3747,8 @@ export function createMainAgents(React, glass, Choice) {
                         variant: 'filled',
                         className: 'ma-send-cobalt',
                         disabled: needsExecutor || permissionBusy || Boolean(selectionBusy) || cancellingNow || archived || selected.workspace_released || !selected.executor_kind || (!draft.trim() && !draftAttachments.some(a => !a._uploading)) || draftAttachments.some(a => a._uploading) || sending,
-                        }, sending ? '发送中…' : draftAttachments.some(a => a._uploading) ? '附件上传中…' : busy ? '发送补充消息' : '发送给主 Agent')))))))),
+                        }, sending ? '发送中…' : draftAttachments.some(a => a._uploading) ? '附件上传中…' : busy ? (liveSteer ? '直接接续发送' : '发送补充消息') : '发送给主 Agent'
+                )))))))),
       previewImage && h(Modal, {
         className: 'fp-dialog ma-preview-dialog',
         open: true,

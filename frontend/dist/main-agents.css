@@ -130,7 +130,7 @@
   text-overflow: ellipsis;
 }
 
-.ma-roster-head-actions {
+.ma-roster-head-tools {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -2931,6 +2931,87 @@ button.ma-subtask-event-main {
   cursor: pointer;
 }
 
+/* Sub-agent live progress and result (main 1ce9e77) */
+
+.ma-subtask-progress {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 0 11px 8px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, .8);
+  color: #456286;
+  font-size: 11px;
+}
+
+.ma-subtask-progress span {
+  flex: none;
+  color: #2a62bd;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.ma-subtask-progress p {
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ma-subtask-event > .ma-run-log {
+  width: auto;
+  margin: 0 11px 9px;
+}
+
+.ma-subtask-result {
+  margin: 0 11px 9px;
+  overflow: hidden;
+  border: 1px solid rgba(79, 132, 202, .18);
+  border-radius: 9px;
+  background: #fff;
+}
+
+.ma-subtask-result > summary {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 8px 10px;
+  cursor: pointer;
+  list-style: none;
+}
+
+.ma-subtask-result > summary::-webkit-details-marker {
+  display: none;
+}
+
+.ma-subtask-result > summary strong {
+  flex: none;
+  color: #285999;
+  font-size: 11px;
+}
+
+.ma-subtask-result > summary span {
+  min-width: 0;
+  overflow: hidden;
+  color: #6c809a;
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ma-subtask-result-body {
+  padding: 2px 10px 10px;
+  border-top: 1px solid #edf2fa;
+  font-size: 12px;
+}
+
+.ma-subtask-result-body .ma-message-body {
+  padding: 6px 0;
+  font-size: 12px;
+}
+
 .ma-subtask-event-main:hover {
   background: var(--ma-soft-fill);
 }
@@ -4099,18 +4180,18 @@ button.ma-subtask-event-main {
   white-space: nowrap;
 }
 
-.ma-roster-head-actions {
+.ma-roster-head-tools {
   flex-wrap: nowrap;
   gap: 6px;
 }
 
-.ma-page .ma-roster-head-actions > .lg-button,
+.ma-page .ma-roster-head-tools > .lg-button,
 .ma-roster-more summary {
   height: 34px;
   min-height: 34px;
 }
 
-.ma-page .ma-roster-head-actions > .lg-button {
+.ma-page .ma-roster-head-tools > .lg-button {
   padding-inline: 12px;
   white-space: nowrap;
 }
@@ -5158,13 +5239,13 @@ button.ma-subtask-event-main:hover,
     min-width: 64px;
   }
 
-  .ma-roster-head-actions > .lg-button {
+  .ma-roster-head-tools > .lg-button {
     padding-inline: 10px;
   }
 }
 
 @media (max-width: 420px) {
-  .ma-page .ma-roster-head-actions > .lg-button {
+  .ma-page .ma-roster-head-tools > .lg-button {
     padding-inline: 9px;
     font-size: 12px;
   }

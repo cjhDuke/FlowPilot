@@ -73,11 +73,12 @@ export function normalizeConflictState(session) {
  */
 export function matchRelatedConflicts(mainAgent, conflicts = []) {
   if (!mainAgent) return [];
+  const conflictList = Array.isArray(conflicts) ? conflicts : [];
   const reqId = mainAgent.requirement_id || mainAgent.kanban_requirement_id;
   const wtPath = (mainAgent.worktree_path || mainAgent.worktree || '').toLowerCase();
   const agentId = String(mainAgent.id || '').toLowerCase();
 
-  return conflicts.filter(c => {
+  return conflictList.filter(c => {
     if (!c) return false;
     const cReqId = c.requirement_id || c.kanban_requirement_id;
     if (reqId && cReqId && String(cReqId) === String(reqId)) return true;
@@ -92,40 +93,149 @@ export function matchRelatedConflicts(mainAgent, conflicts = []) {
   });
 }
 
+const ACTIVE_MAIN_TONES = ['running', 'user', 'failed', 'blocked'];
+
+function filterMainAgentsForDisplay(mainAgents, filterMode) {
+  const list = Array.isArray(mainAgents) ? [...mainAgents] : [];
+  if (filterMode !== 'active') return list;
+  return list.filter(agent => ACTIVE_MAIN_TONES.includes(normalizeMainState(agent).tone));
+}
+
+function mainAgentPriority(tone) {
+  switch (tone) {
+    case 'running': return 5;
+    case 'user': return 4;
+    case 'failed': return 3;
+    case 'blocked': return 3;
+    case 'done': return 2;
+    case 'merged': return 2;
+    default: return 1;
+  }
+}
+
+function sortMainAgentsForDisplay(list) {
+  return list.sort((a, b) => {
+    const sA = mainAgentPriority(normalizeMainState(a).tone);
+    const sB = mainAgentPriority(normalizeMainState(b).tone);
+    if (sA !== sB) return sB - sA;
+    return String(b.id || '').localeCompare(String(a.id || ''));
+  });
+}
+
+export const NODE_SIZE_ESTIMATES = {
+  mainAgentNode: { width: 304, height: 210 },
+  subAgentNode: { width: 288, height: 224 },
+  conflictAgentNode: { width: 300, height: 170 },
+  emptyFlowNode: { width: 320, height: 200 },
+};
+
+const DEFAULT_NODE_SIZE = { width: 288, height: 200 };
+const DEFAULT_CANVAS_SIZE = { width: 1280, height: 720 };
+const DEFAULT_INITIAL_MIN_ZOOM = 0.2;
+const DEFAULT_INITIAL_MAX_ZOOM = 1.08;
+
+export function estimateNodeSize(node) {
+  return NODE_SIZE_ESTIMATES[node?.type] || DEFAULT_NODE_SIZE;
+}
+
+export function getGraphBounds(nodes = []) {
+  if (!Array.isArray(nodes) || nodes.length === 0) return null;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+
+  for (const node of nodes) {
+    if (!node || !node.position) continue;
+    const x = Number(node.position.x);
+    const y = Number(node.position.y);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+    const size = estimateNodeSize(node);
+    minX = Math.min(minX, x);
+    minY = Math.min(minY, y);
+    maxX = Math.max(maxX, x + size.width);
+    maxY = Math.max(maxY, y + size.height);
+  }
+
+  if (!Number.isFinite(minX) || !Number.isFinite(minY) || !Number.isFinite(maxX) || !Number.isFinite(maxY)) {
+    return null;
+  }
+
+  return { minX, minY, maxX, maxY, width: maxX - minX, height: maxY - minY };
+}
+
+function clampNumber(value, min, max, fallback) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(max, Math.max(min, num));
+}
+
+/**
+ * Calculates an initial viewport from estimated node sizes and the real canvas dimensions.
+ * Reserves room for the floating Liquid Glass toolbars, then fits and centres the graph.
+ */
+export function calculateInitialViewport(nodes = [], canvasSize = {}, options = {}) {
+  const minZoom = clampNumber(options.minZoom, 0.05, 2, DEFAULT_INITIAL_MIN_ZOOM);
+  const maxZoom = Math.max(minZoom, clampNumber(options.maxZoom, 0.1, 3, DEFAULT_INITIAL_MAX_ZOOM));
+  const defaultZoom = clampNumber(options.defaultZoom, minZoom, maxZoom, Math.min(1, maxZoom));
+
+  const fallbackSize = options.fallbackSize || DEFAULT_CANVAS_SIZE;
+  const rawWidth = Number(canvasSize?.width);
+  const rawHeight = Number(canvasSize?.height);
+  const hasMeasuredCanvas = Number.isFinite(rawWidth) && rawWidth > 0 && Number.isFinite(rawHeight) && rawHeight > 0;
+  const width = hasMeasuredCanvas ? rawWidth : clampNumber(fallbackSize.width, 320, 10000, DEFAULT_CANVAS_SIZE.width);
+  const height = hasMeasuredCanvas ? rawHeight : clampNumber(fallbackSize.height, 240, 10000, DEFAULT_CANVAS_SIZE.height);
+  const canvas = { width, height };
+  const bounds = getGraphBounds(nodes);
+
+  if (!bounds || bounds.width <= 0 || bounds.height <= 0) {
+    return {
+      x: 0,
+      y: 0,
+      zoom: defaultZoom,
+      bounds,
+      canvas,
+      usable: { width, height },
+      fitted: false,
+      clamped: false,
+    };
+  }
+
+  const sideInset = Math.min(72, Math.max(24, width * 0.035));
+  const topInset = Math.min(144, Math.max(124, height * 0.16));
+  const bottomInset = Math.min(96, Math.max(60, height * 0.085));
+  const usableWidth = Math.max(120, width - sideInset * 2);
+  const usableHeight = Math.max(96, height - topInset - bottomInset);
+  const contentPadding = clampNumber(options.contentPadding, 0, 0.4, 0);
+  const fitWidth = usableWidth * (1 - contentPadding);
+  const fitHeight = usableHeight * (1 - contentPadding);
+
+  const rawZoom = Math.min(fitWidth / bounds.width, fitHeight / bounds.height);
+  const zoom = Math.min(maxZoom, Math.max(minZoom, rawZoom));
+  const boundsCenterX = bounds.minX + bounds.width / 2;
+  const boundsCenterY = bounds.minY + bounds.height / 2;
+  const viewportCenterX = width / 2;
+  const viewportCenterY = topInset + usableHeight / 2;
+
+  return {
+    x: viewportCenterX - boundsCenterX * zoom,
+    y: viewportCenterY - boundsCenterY * zoom,
+    zoom,
+    bounds,
+    canvas,
+    usable: { width: usableWidth, height: usableHeight },
+    fitted: true,
+    clamped: rawZoom < minZoom || rawZoom > maxZoom,
+  };
+}
+
 /**
  * Builds overview graph containing only main agent nodes in grid layout.
  */
 export function buildOverviewGraph(mainAgents = [], conflicts = [], options = {}) {
-  let list = Array.isArray(mainAgents) ? [...mainAgents] : [];
-
-  if (options.filterMode === 'active') {
-    list = list.filter(a => {
-      const st = normalizeMainState(a).tone;
-      return ['running', 'user', 'failed', 'blocked'].includes(st);
-    });
-  }
-
-  // Sorting: running > user/wait > failed/blocked > done/merged > idle
-  const score = (tone) => {
-    switch (tone) {
-      case 'running': return 5;
-      case 'user': return 4;
-      case 'failed': return 3;
-      case 'blocked': return 3;
-      case 'done': return 2;
-      case 'merged': return 2;
-      default: return 1;
-    }
-  };
-
-  list.sort((a, b) => {
-    const sA = score(normalizeMainState(a).tone);
-    const sB = score(normalizeMainState(b).tone);
-    if (sA !== sB) return sB - sA;
-    return String(b.id || '').localeCompare(String(a.id || ''));
-  });
-
-  const cardWidth = 304;
+  const list = sortMainAgentsForDisplay(filterMainAgentsForDisplay(mainAgents, options.filterMode));
+  const safeConflicts = Array.isArray(conflicts) ? conflicts : [];
+  const cardWidth = NODE_SIZE_ESTIMATES.mainAgentNode.width;
   const cardHeight = 164;
   const gapX = options.gapX ?? 110;
   const gapY = options.gapY ?? 92;
@@ -146,7 +256,7 @@ export function buildOverviewGraph(mainAgents = [], conflicts = [], options = {}
     const doneTasks = tasks.filter(t => normalizeSubTaskState(t).tone === 'done').length;
     const failedTasks = tasks.filter(t => normalizeSubTaskState(t).tone === 'failed').length;
     
-    const related = matchRelatedConflicts(agent, conflicts);
+    const related = matchRelatedConflicts(agent, safeConflicts);
     const isCurrent = options.currentAgentId && String(options.currentAgentId) === String(agent.id);
 
     return {
@@ -159,7 +269,8 @@ export function buildOverviewGraph(mainAgents = [], conflicts = [], options = {}
         subtaskStats: { total: totalTasks, running: runningTasks, done: doneTasks, failed: failedTasks },
         conflictCount: related.length,
         isCurrent: Boolean(isCurrent),
-        focused: false
+        focused: false,
+        expandedAll: false
       }
     };
   });
@@ -266,150 +377,169 @@ function computeTaskTopologyLayers(tasks) {
 }
 
 /**
- * Builds focused flow graph for a single main agent and its downstream sub-agents & conflict sessions.
+ * Builds one main-agent group (root + downstream sub-agents + conflict sessions).
  * Uses smooth bezier curves ('default') and generous topological spacing.
  * Supports optional compact options (e.g. single-column mobile layout) without changing defaults.
  */
-export function buildFocusedFlowGraph(mainAgent, relatedConflicts = [], options = {}) {
-  if (!mainAgent) return { nodes: [], edges: [] };
-
+function buildAgentGroupNodes(mainAgent, relatedConflicts = [], options = {}) {
   const nodes = [];
   const edges = [];
+  if (!mainAgent) return { nodes, edges };
 
-  const mainCardW = 304;
-  const subCardW = 288;
-  const subGapX = options.gapX ?? 96;
-  const layerGapY = options.layerGapY ?? 260;
-  const maxColsPerRow = Math.max(1, options.maxColsPerRow ?? 4);
-  const conflictColumns = Math.max(1, options.conflictColumns ?? relatedConflicts.length);
+  const idPrefix = options.idPrefix ? String(options.idPrefix) : '';
+  const focused = Boolean(options.focused);
+  const expandedAll = Boolean(options.expandedAll);
+  const isCurrent = options.isCurrent !== undefined ? Boolean(options.isCurrent) : true;
+  const maxColsPerRow = Math.max(1, Number(options.maxColsPerRow) || 4);
+  const layerGapY = Number(options.layerGapY) || 260;
+  const subGapX = Number(options.subGapX ?? options.gapX) || 96;
+  const conflictGapX = Number(options.conflictGapX ?? options.gapX) || 96;
+  const includeEmpty = options.includeEmpty !== false;
+  const conflicts = Array.isArray(relatedConflicts) ? relatedConflicts.filter(Boolean) : [];
+  const conflictColsPerRow = Math.max(1, Number(options.conflictColsPerRow ?? options.conflictColumns) || conflicts.length || 1);
+  const rawTasks = Array.isArray(mainAgent.context_packet?.tasks)
+    ? mainAgent.context_packet.tasks
+    : mainAgent.tasks;
+  const tasks = Array.isArray(rawTasks) ? rawTasks : [];
+
+  const mainId = 'main:' + mainAgent.id;
+  const emptyId = 'empty:' + mainAgent.id;
+  const subId = (taskId) => idPrefix ? `sub:${idPrefix}:${taskId}` : `sub:${taskId}`;
+  const conflictId = (rawId) => idPrefix ? `conflict:${idPrefix}:${rawId}` : `conflict:${rawId}`;
+  const edgeId = (suffix) => `e-${idPrefix ? `${idPrefix}-` : ''}${suffix}`;
 
   const mainState = normalizeMainState(mainAgent);
-  const tasks = mainAgent.context_packet?.tasks || mainAgent.tasks || [];
   const totalTasks = tasks.length;
   const runningTasks = tasks.filter(t => normalizeSubTaskState(t).tone === 'running').length;
   const doneTasks = tasks.filter(t => normalizeSubTaskState(t).tone === 'done').length;
   const failedTasks = tasks.filter(t => normalizeSubTaskState(t).tone === 'failed').length;
 
-  // Root main agent centered at x = 0 axis
   nodes.push({
-    id: 'main:' + mainAgent.id,
+    id: mainId,
     type: 'mainAgentNode',
-    position: { x: -mainCardW / 2, y: 0 },
+    position: { x: -NODE_SIZE_ESTIMATES.mainAgentNode.width / 2, y: 0 },
     data: {
       agent: mainAgent,
       stateInfo: mainState,
       subtaskStats: { total: totalTasks, running: runningTasks, done: doneTasks, failed: failedTasks },
-      conflictCount: relatedConflicts.length,
-      focused: true,
-      isCurrent: true
+      conflictCount: conflicts.length,
+      focused,
+      expandedAll,
+      isCurrent,
     }
   });
 
   let currentY = layerGapY;
 
-  if (tasks.length === 0 && relatedConflicts.length === 0) {
-    const emptyW = 288;
-    nodes.push({
-      id: 'empty:' + mainAgent.id,
-      type: 'emptyFlowNode',
-      position: { x: -emptyW / 2, y: currentY },
-      data: { agent: mainAgent }
-    });
-    edges.push({
-      id: `e-main-empty-${mainAgent.id}`,
-      source: 'main:' + mainAgent.id,
-      target: 'empty:' + mainAgent.id,
-      type: 'default',
-      animated: false,
-      style: { stroke: '#7b8aa3', strokeWidth: 1.8 }
-    });
-  } else {
-    const { layers, validParents } = computeTaskTopologyLayers(tasks);
-    const hasOutgoing = new Set();
+  if (tasks.length === 0 && conflicts.length === 0) {
+    if (includeEmpty) {
+      nodes.push({
+        id: emptyId,
+        type: 'emptyFlowNode',
+        position: { x: -NODE_SIZE_ESTIMATES.emptyFlowNode.width / 2, y: currentY },
+        data: { agent: mainAgent }
+      });
+      edges.push({
+        id: edgeId(`main-empty-${mainAgent.id}`),
+        source: mainId,
+        target: emptyId,
+        type: 'default',
+        animated: false,
+        style: { stroke: '#7b8aa3', strokeWidth: 1.8 }
+      });
+    }
+    return { nodes, edges };
+  }
 
-    for (const layerItems of layers) {
-      const subRows = Math.ceil(layerItems.length / maxColsPerRow);
-      for (let r = 0; r < subRows; r++) {
-        const slice = layerItems.slice(r * maxColsPerRow, (r + 1) * maxColsPerRow);
-        const rowWidth = slice.length * subCardW + (slice.length - 1) * subGapX;
-        slice.forEach((item, colIdx) => {
-          const x = -rowWidth / 2 + colIdx * (subCardW + subGapX);
-          const y = currentY + r * layerGapY;
-          const subState = normalizeSubTaskState(item.task);
+  const { layers, validParents } = computeTaskTopologyLayers(tasks);
+  const hasOutgoing = new Set();
+  const subCardW = NODE_SIZE_ESTIMATES.subAgentNode.width;
 
-          nodes.push({
-            id: 'sub:' + item.id,
-            type: 'subAgentNode',
-            position: { x, y },
-            data: {
-              task: item.task,
-              stateInfo: subState,
-              parentAgent: mainAgent
-            }
-          });
+  for (const layerItems of layers) {
+    const subRows = Math.ceil(layerItems.length / maxColsPerRow);
+    for (let r = 0; r < subRows; r++) {
+      const slice = layerItems.slice(r * maxColsPerRow, (r + 1) * maxColsPerRow);
+      const rowWidth = slice.length * subCardW + (slice.length - 1) * subGapX;
+      slice.forEach((item, colIdx) => {
+        const x = -rowWidth / 2 + colIdx * (subCardW + subGapX);
+        const y = currentY + r * layerGapY;
+        const subState = normalizeSubTaskState(item.task);
+        const taskNodeId = subId(item.id);
 
-          const isRunning = subState.tone === 'running';
-          const isFailed = subState.tone === 'failed';
-          const isDone = subState.tone === 'done';
-          const edgeStyle = {
-            stroke: isFailed ? '#c4453d' : (isRunning ? '#4176e6' : (isDone ? '#1f7a5c' : '#7b8aa3')),
-            strokeWidth: isRunning ? 2.4 : 1.8
-          };
+        nodes.push({
+          id: taskNodeId,
+          type: 'subAgentNode',
+          position: { x, y },
+          data: {
+            task: item.task,
+            stateInfo: subState,
+            parentAgent: mainAgent
+          }
+        });
 
-          const parents = validParents.get(item.id) || [];
-          if (parents.length > 0) {
-            parents.forEach(depId => {
-              hasOutgoing.add(depId);
-              edges.push({
-                id: `e-sub-${depId}-sub-${item.id}`,
-                source: 'sub:' + depId,
-                target: 'sub:' + item.id,
-                type: 'default',
-                animated: isRunning,
-                style: edgeStyle
-              });
-            });
-          } else {
+        const isRunning = subState.tone === 'running';
+        const isFailed = subState.tone === 'failed';
+        const isDone = subState.tone === 'done';
+        const edgeStyle = {
+          stroke: isFailed ? '#c4453d' : (isRunning ? '#4176e6' : (isDone ? '#1f7a5c' : '#7b8aa3')),
+          strokeWidth: isRunning ? 2.4 : 1.8
+        };
+
+        const parents = validParents.get(item.id) || [];
+        if (parents.length > 0) {
+          parents.forEach(depId => {
+            hasOutgoing.add(depId);
             edges.push({
-              id: `e-main-sub-${item.id}`,
-              source: 'main:' + mainAgent.id,
-              target: 'sub:' + item.id,
+              id: edgeId(`sub-${depId}-sub-${item.id}`),
+              source: subId(depId),
+              target: taskNodeId,
               type: 'default',
               animated: isRunning,
               style: edgeStyle
             });
-          }
-        });
-      }
-      currentY += subRows * layerGapY;
+          });
+        } else {
+          edges.push({
+            id: edgeId(`main-sub-${item.id}`),
+            source: mainId,
+            target: taskNodeId,
+            type: 'default',
+            animated: isRunning,
+            style: edgeStyle
+          });
+        }
+      });
     }
+    currentY += subRows * layerGapY;
+  }
 
-    // Bottom layer: Conflict sessions centered horizontally
-    if (relatedConflicts.length > 0) {
-      const confCardW = 300;
-      const confGapX = 96;
-      const confCols = Math.min(conflictColumns, relatedConflicts.length);
-      const leafTasks = tasks.length > 0
-        ? tasks.map((t, idx) => String(t?.id || `task-${idx}`)).filter(id => !hasOutgoing.has(id))
-        : [];
+  if (conflicts.length > 0) {
+    const confCardW = NODE_SIZE_ESTIMATES.conflictAgentNode.width;
+    const leafTasks = tasks.length > 0
+      ? tasks.map((t, idx) => String(t?.id || `task-${idx}`)).filter(id => !hasOutgoing.has(id))
+      : [];
+    const conflictRows = Math.ceil(conflicts.length / conflictColsPerRow);
 
-      relatedConflicts.forEach((conf, idx) => {
-        const confRow = Math.floor(idx / confCols);
-        const confCol = idx % confCols;
-        const itemsInRow = Math.min(confCols, relatedConflicts.length - confRow * confCols);
-        const confRowWidth = itemsInRow * confCardW + (itemsInRow - 1) * confGapX;
-        const x = -confRowWidth / 2 + confCol * (confCardW + confGapX);
-        const y = currentY + confRow * layerGapY;
+    for (let r = 0; r < conflictRows; r++) {
+      const slice = conflicts.slice(r * conflictColsPerRow, (r + 1) * conflictColsPerRow);
+      const rowWidth = slice.length * confCardW + (slice.length - 1) * conflictGapX;
+
+      slice.forEach((conf, colIdx) => {
+        const idx = r * conflictColsPerRow + colIdx;
+        const x = -rowWidth / 2 + colIdx * (confCardW + conflictGapX);
+        const y = currentY + r * layerGapY;
         const confState = normalizeConflictState(conf);
         const confId = conf.id || `conf-${idx}`;
+        const conflictNodeId = conflictId(confId);
 
         nodes.push({
-          id: 'conflict:' + confId,
+          id: conflictNodeId,
           type: 'conflictAgentNode',
           position: { x, y },
           data: {
             conflict: conf,
-            stateInfo: confState
+            stateInfo: confState,
+            parentAgent: mainAgent
           }
         });
 
@@ -421,9 +551,9 @@ export function buildFocusedFlowGraph(mainAgent, relatedConflicts = [], options 
         if (leafTasks.length > 0 && leafTasks.length <= 4) {
           leafTasks.forEach(leafId => {
             edges.push({
-              id: `e-sub-${leafId}-conf-${confId}`,
-              source: 'sub:' + leafId,
-              target: 'conflict:' + confId,
+              id: edgeId(`sub-${leafId}-conf-${confId}`),
+              source: subId(leafId),
+              target: conflictNodeId,
               type: 'default',
               animated: confState.tone === 'running',
               style: edgeStyle
@@ -431,9 +561,9 @@ export function buildFocusedFlowGraph(mainAgent, relatedConflicts = [], options 
           });
         } else {
           edges.push({
-            id: `e-main-conf-${confId}`,
-            source: 'main:' + mainAgent.id,
-            target: 'conflict:' + confId,
+            id: edgeId(`main-conf-${confId}`),
+            source: mainId,
+            target: conflictNodeId,
             type: 'default',
             animated: confState.tone === 'running',
             style: edgeStyle
@@ -444,4 +574,102 @@ export function buildFocusedFlowGraph(mainAgent, relatedConflicts = [], options 
   }
 
   return { nodes, edges };
+}
+
+/**
+ * Builds focused flow graph for a single main agent and its downstream sub-agents & conflict sessions.
+ * Supports optional compact options (e.g. single-column mobile layout) without changing defaults.
+ */
+export function buildFocusedFlowGraph(mainAgent, relatedConflicts = [], options = {}) {
+  if (!mainAgent) return { nodes: [], edges: [] };
+  return buildAgentGroupNodes(mainAgent, relatedConflicts, {
+    focused: true,
+    isCurrent: true,
+    includeEmpty: true,
+    maxColsPerRow: options.maxColsPerRow ?? 4,
+    layerGapY: options.layerGapY ?? 260,
+    subGapX: options.subGapX ?? options.gapX ?? 96,
+    conflictGapX: options.conflictGapX ?? options.gapX ?? 96,
+    conflictColsPerRow: options.conflictColsPerRow ?? options.conflictColumns,
+  });
+}
+
+const EXPANDED_MAX_ROW_WIDTH = 2400;
+const EXPANDED_GROUP_GAP_X = 220;
+const EXPANDED_GROUP_GAP_Y = 240;
+
+/**
+ * Builds all main agents with all of their sub-agents and conflicts unfolded at once.
+ * Each main agent stays in its own non-overlapping group and groups are separated by clear gaps.
+ */
+export function buildExpandedGraph(mainAgents = [], conflicts = [], options = {}) {
+  const list = sortMainAgentsForDisplay(filterMainAgentsForDisplay(mainAgents, options.filterMode));
+  if (list.length === 0) return { nodes: [], edges: [] };
+
+  const safeConflicts = Array.isArray(conflicts) ? conflicts : [];
+  const groups = [];
+  const maxColsPerRow = Math.max(1, Number(options.maxColsPerRow) || 3);
+  const conflictColsPerRow = Math.max(1, Number(options.conflictColsPerRow) || 3);
+  const layerGapY = Number(options.layerGapY) || 260;
+  const maxRowWidth = Number(options.maxRowWidth) || EXPANDED_MAX_ROW_WIDTH;
+
+  list.forEach((agent, index) => {
+    const agentKey = String(agent?.id ?? `agent-${index}`);
+    const related = matchRelatedConflicts(agent, safeConflicts);
+    const { nodes, edges } = buildAgentGroupNodes(agent, related, {
+      idPrefix: agentKey,
+      focused: false,
+      expandedAll: true,
+      isCurrent: Boolean(options.currentAgentId && String(options.currentAgentId) === String(agent?.id)),
+      maxColsPerRow,
+      conflictColsPerRow,
+      layerGapY,
+      includeEmpty: false,
+    });
+    const bounds = getGraphBounds(nodes);
+    if (!bounds) return;
+    groups.push({ nodes, edges, bounds });
+  });
+
+  if (groups.length === 0) return { nodes: [], edges: [] };
+
+  const rows = [];
+  let row = null;
+  for (const group of groups) {
+    const groupWidth = group.bounds.width;
+    if (!row || (row.groups.length > 0 && row.width + EXPANDED_GROUP_GAP_X + groupWidth > maxRowWidth)) {
+      row = { groups: [], width: 0, height: 0 };
+      rows.push(row);
+    }
+    row.width += row.groups.length > 0 ? EXPANDED_GROUP_GAP_X + groupWidth : groupWidth;
+    row.height = Math.max(row.height, group.bounds.height);
+    row.groups.push(group);
+  }
+
+  const totalWidth = rows.reduce((maxWidth, currentRow) => Math.max(maxWidth, currentRow.width), 0);
+  const outputNodes = [];
+  const outputEdges = [];
+  let cursorY = 0;
+
+  for (const currentRow of rows) {
+    let cursorX = -totalWidth / 2 + (totalWidth - currentRow.width) / 2;
+    for (const group of currentRow.groups) {
+      const offsetX = cursorX - group.bounds.minX;
+      const offsetY = cursorY - group.bounds.minY;
+      group.nodes.forEach(node => {
+        outputNodes.push({
+          ...node,
+          position: {
+            x: node.position.x + offsetX,
+            y: node.position.y + offsetY,
+          },
+        });
+      });
+      group.edges.forEach(edge => outputEdges.push(edge));
+      cursorX += group.bounds.width + EXPANDED_GROUP_GAP_X;
+    }
+    cursorY += currentRow.height + EXPANDED_GROUP_GAP_Y;
+  }
+
+  return { nodes: outputNodes, edges: outputEdges };
 }

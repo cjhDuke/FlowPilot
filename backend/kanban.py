@@ -9,15 +9,20 @@ from datetime import datetime, timezone
 from typing import Annotated, Literal
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException, Query, Response
+from fastapi import APIRouter, File, HTTPException, Query, Response, UploadFile
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 import github_issues
 import github_pr
 import git_tree
 import providers
+import attachments
+import requirement_attachments
+import sqlite_runtime
 
 Status = Literal["backlog", "doing", "ready", "done"]
+StoredStatus = Literal["backlog", "doing", "ready", "done", "pending_review"]
 Priority = Literal["high", "medium", "low"]
 Tag = Annotated[str, Field(min_length=1, max_length=30)]
 MAX_DECOMPOSITION_ITEMS = 50
@@ -41,7 +46,7 @@ class CardPatch(BaseModel):
 
     title: str | None = Field(default=None, min_length=1, max_length=200)
     detail: str | None = Field(default=None, max_length=5000)
-    status: Status | None = None
+    status: StoredStatus | None = None
     priority: Priority | None = None
     assignee: str | None = Field(default=None, max_length=80)
     tags: list[Tag] | None = Field(default=None, max_length=10)
@@ -174,7 +179,7 @@ def init(conn):
             id TEXT PRIMARY KEY,
             title TEXT NOT NULL,
             detail TEXT NOT NULL DEFAULT '',
-            status TEXT NOT NULL CHECK(status IN ('backlog','doing','ready','done')),
+            status TEXT NOT NULL CHECK(status IN ('backlog','doing','ready','done','pending_review')),
             priority TEXT NOT NULL CHECK(priority IN ('high','medium','low')),
             assignee TEXT NOT NULL DEFAULT '',
             tags TEXT NOT NULL DEFAULT '[]',
@@ -287,6 +292,7 @@ def init(conn):
                 "UPDATE requirement SET project_repo=? WHERE project_repo=''",
                 (repos[0],),
             )
+    requirement_attachments.init(conn)
     conn.commit()
 
 
@@ -295,7 +301,9 @@ def _rebuild_requirement_status_check(conn):
         "SELECT sql FROM sqlite_master WHERE type='table' AND name='requirement'"
     ).fetchone()
     sql = str(row["sql"] or "") if row else ""
-    if not sql or "CHECK" not in sql.upper() or ("'review'" not in sql and "'ready'" in sql):
+    if not sql or "CHECK" not in sql.upper():
+        return
+    if "'pending_review'" in sql and "'review'" not in sql:
         return
     old_columns = [item["name"] for item in conn.execute("PRAGMA table_info(requirement)")]
     conn.execute("ALTER TABLE requirement RENAME TO requirement_legacy")
@@ -304,7 +312,7 @@ def _rebuild_requirement_status_check(conn):
             id TEXT PRIMARY KEY,
             title TEXT NOT NULL,
             detail TEXT NOT NULL DEFAULT '',
-            status TEXT NOT NULL CHECK(status IN ('backlog','doing','ready','done')),
+            status TEXT NOT NULL CHECK(status IN ('backlog','doing','ready','done','pending_review')),
             priority TEXT NOT NULL CHECK(priority IN ('high','medium','low')),
             assignee TEXT NOT NULL DEFAULT '',
             tags TEXT NOT NULL DEFAULT '[]',
@@ -371,6 +379,7 @@ def update_requirement_pr(conn, item_id: str, *, status: str | None = None,
         if current.get("source") == "github" and status != current.get("status"):
             synced = github_synced or {}
             if sync_github:
+                sqlite_runtime.release_write_transaction(conn, "同步 GitHub Issue 需求状态")
                 repo = (current.get("project_repo") or current.get("repo") or get_board_settings(conn)["repo"]).strip()
                 remote = board_github_remote(conn, repo)
                 try:
@@ -399,6 +408,19 @@ def _row(row):
     item["depends_on"] = depends_on if isinstance(depends_on, list) else []
     item["stage"] = int(item.get("stage") or 1)
     return item
+
+
+def _with_attachments(conn, item):
+    item = dict(item)
+    item["attachments"] = requirement_attachments.list_for_requirement(conn, item["id"])
+    return item
+
+
+def _attach_lists(conn, items):
+    grouped = requirement_attachments.list_for_requirements(conn, [item["id"] for item in items])
+    for item in items:
+        item["attachments"] = grouped.get(item["id"], [])
+    return items
 
 
 def _next_position(conn, status):
@@ -566,6 +588,8 @@ def require_claimable(conn, item_id):
     ).fetchone()
     if row is None:
         raise HTTPException(404, "需求不存在")
+    if row["status"] == "pending_review":
+        raise HTTPException(409, "待审核需求通过评审后才能领取")
     if row["status"] != "backlog":
         raise HTTPException(409, "只有待办中的需求可以领取")
     return _row(row)
@@ -577,9 +601,34 @@ def require_claim_candidate(conn, item_id):
     ).fetchone()
     if row is None:
         raise HTTPException(404, "需求不存在")
+    if row["status"] == "pending_review":
+        raise HTTPException(409, "待审核需求通过评审后才能领取")
     if row["status"] not in ("backlog", "doing"):
         raise HTTPException(409, "只有待办中的需求可以领取")
     return _row(row)
+
+
+def check_review_permission(conn, repo="", card=None):
+    target = str(repo or "").strip()
+    if not target and card is not None:
+        target = str(card.get("project_repo") or "").strip()
+    if not target:
+        target = get_board_settings(conn)["repo"]
+    remote = board_github_remote(conn, target)
+    github_repo = str((card or {}).get("github_repo") or "").strip()
+    if not github_repo:
+        github_repo = board_github_repo(conn, target)
+    return github_issues.review_permission(
+        conn, github_repo, repo_path=target, remote=remote,
+    )
+
+
+def require_review_permission(conn, card):
+    result = check_review_permission(conn, card=card)
+    if not result.get("allowed"):
+        reason = str(result.get("reason") or "").strip() or github_issues.REVIEW_DENIED_REASON
+        raise HTTPException(403, reason)
+    return result
 
 
 def pending_dependencies(conn, card):
@@ -607,6 +656,8 @@ def complete_claim(connect, item_id, repo, branch, worktree, assignee=None, *,
         row = conn.execute("SELECT * FROM requirement WHERE id=?", (item_id,)).fetchone()
         if row is None:
             raise HTTPException(404, "需求不存在")
+        if row["status"] == "pending_review":
+            raise HTTPException(409, "待审核需求通过评审后才能领取")
         if row["status"] != "backlog" and not (
             allow_resume and row["status"] == "doing"
         ):
@@ -624,7 +675,10 @@ def complete_claim(connect, item_id, repo, branch, worktree, assignee=None, *,
         )
         _renumber(conn, "backlog")
         _renumber(conn, "doing")
-        return _row(conn.execute("SELECT * FROM requirement WHERE id=?", (item_id,)).fetchone())
+        return _with_attachments(
+            conn,
+            _row(conn.execute("SELECT * FROM requirement WHERE id=?", (item_id,)).fetchone()),
+        )
 
 
 def _reply_content(result):
@@ -1260,11 +1314,162 @@ def register(app, connect):
                     "SELECT * FROM requirement WHERE source=? AND deleted_at='' ORDER BY position,created,id",
                     (source,),
                 ).fetchall()
-            return [_row(row) for row in rows]
+            return _attach_lists(conn, [_row(row) for row in rows])
 
     @router.post("", status_code=201)
     def create_card(body: CardCreate):
-        return create_card_record(connect, body)
+        card = create_card_record(connect, body)
+        card["attachments"] = []
+        return card
+
+    @router.get("/{item_id}/attachments")
+    def list_attachments(item_id: str):
+        with connect() as conn:
+            row = conn.execute(
+                "SELECT id FROM requirement WHERE id=? AND deleted_at=''",
+                (item_id,),
+            ).fetchone()
+            if row is None:
+                raise HTTPException(404, "需求不存在")
+            items = requirement_attachments.list_for_requirement(conn, item_id)
+            count = len(items)
+        return {
+            "attachments": items,
+            "count": count,
+            "max_attachments": requirement_attachments.MAX_ATTACHMENTS_PER_REQUIREMENT,
+            "max_file_size": attachments.MAX_FILE_SIZE_BYTES,
+        }
+
+    @router.post("/{item_id}/attachments", status_code=201)
+    async def upload_attachments(
+        item_id: str,
+        file: UploadFile | None = File(default=None),
+        files: list[UploadFile] | None = File(default=None),
+    ):
+        uploads: list[UploadFile] = []
+        if file is not None:
+            uploads.append(file)
+        if files:
+            uploads.extend(files)
+        if not uploads:
+            raise HTTPException(400, "请选择要上传的附件。")
+        if len(uploads) > requirement_attachments.MAX_FILES_PER_UPLOAD:
+            raise HTTPException(
+                400,
+                f"单次最多上传 {requirement_attachments.MAX_FILES_PER_UPLOAD} 个附件。",
+            )
+
+        with connect() as conn:
+            row = conn.execute(
+                "SELECT id FROM requirement WHERE id=? AND deleted_at=''",
+                (item_id,),
+            ).fetchone()
+            if row is None:
+                raise HTTPException(404, "需求不存在")
+            current_count = requirement_attachments.count_for_requirement(conn, item_id)
+        if current_count + len(uploads) > requirement_attachments.MAX_ATTACHMENTS_PER_REQUIREMENT:
+            remaining = max(
+                0,
+                requirement_attachments.MAX_ATTACHMENTS_PER_REQUIREMENT - current_count,
+            )
+            raise HTTPException(
+                400,
+                f"每条需求最多保留 {requirement_attachments.MAX_ATTACHMENTS_PER_REQUIREMENT} 个附件，"
+                f"当前还可上传 {remaining} 个。",
+            )
+
+        payloads: list[tuple[str, bytes]] = []
+        batch_bytes = 0
+        for upload in uploads:
+            raw_name = str(upload.filename or "").strip()
+            if not raw_name:
+                raise HTTPException(400, "附件文件名不能为空。")
+            chunks: list[bytes] = []
+            file_bytes = 0
+            while True:
+                chunk = await upload.read(1024 * 1024)
+                if not chunk:
+                    break
+                file_bytes += len(chunk)
+                batch_bytes += len(chunk)
+                if file_bytes > attachments.MAX_FILE_SIZE_BYTES:
+                    limit = attachments.MAX_FILE_SIZE_BYTES // (1024 * 1024)
+                    raise HTTPException(413, f"附件「{raw_name}」超过单文件大小上限（{limit} MB）。")
+                if batch_bytes > requirement_attachments.MAX_UPLOAD_BATCH_BYTES:
+                    limit = requirement_attachments.MAX_UPLOAD_BATCH_BYTES // (1024 * 1024)
+                    raise HTTPException(413, f"单次上传总量不能超过 {limit} MB。")
+                chunks.append(chunk)
+            if file_bytes == 0:
+                raise HTTPException(400, f"附件「{raw_name}」内容为空。")
+            payloads.append((raw_name, b"".join(chunks)))
+
+        try:
+            with connect() as conn:
+                row = conn.execute(
+                    "SELECT id FROM requirement WHERE id=? AND deleted_at=''",
+                    (item_id,),
+                ).fetchone()
+                if row is None:
+                    raise HTTPException(404, "需求不存在")
+                saved = requirement_attachments.save_many(conn, item_id, payloads)
+        except requirement_attachments.AttachmentTooLarge as exc:
+            raise HTTPException(413, str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        return {
+            "attachments": saved,
+            "attachment": saved[0] if saved else None,
+        }
+
+    @router.get("/{item_id}/attachments/{attachment_id}/content")
+    def get_attachment_content(
+        item_id: str,
+        attachment_id: str,
+        download: bool = Query(False),
+    ):
+        with connect() as conn:
+            parent = conn.execute(
+                "SELECT id FROM requirement WHERE id=?",
+                (item_id,),
+            ).fetchone()
+            if parent is None:
+                raise HTTPException(404, "需求不存在")
+            record = requirement_attachments.get_record(conn, item_id, attachment_id)
+        if record is None:
+            raise HTTPException(404, "附件不存在")
+        path = requirement_attachments.content_path(record)
+        if path is None:
+            raise HTTPException(404, "附件文件不存在")
+        disposition = (
+            "inline"
+            if not download and record.get("kind") in requirement_attachments.INLINE_KINDS
+            else "attachment"
+        )
+        return FileResponse(
+            path=str(path),
+            media_type=str(record.get("mime_type") or "application/octet-stream"),
+            filename=str(record.get("filename") or path.name),
+            content_disposition_type=disposition,
+            headers={
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "private, max-age=300",
+            },
+        )
+
+    @router.delete("/{item_id}/attachments/{attachment_id}")
+    def delete_attachment(item_id: str, attachment_id: str):
+        with connect() as conn:
+            parent = conn.execute(
+                "SELECT id FROM requirement WHERE id=? AND deleted_at=''",
+                (item_id,),
+            ).fetchone()
+            if parent is None:
+                raise HTTPException(404, "需求不存在")
+            record = requirement_attachments.delete_record(conn, item_id, attachment_id)
+        if record is None:
+            raise HTTPException(404, "附件不存在")
+        requirement_attachments.remove_file(record)
+        return {"deleted": True, "id": attachment_id}
 
     @router.get("/trash")
     def list_trash(repo: str = Query("", max_length=4096)):
@@ -1277,20 +1482,45 @@ def register(app, connect):
                     ORDER BY deleted_at DESC,updated DESC""",
                 params,
             ).fetchall()
-            return [_row(row) for row in rows]
+            return _attach_lists(conn, [_row(row) for row in rows])
 
     @router.delete("/trash")
     def clear_trash(repo: str = Query("", max_length=4096)):
+        removed_files: list[dict] = []
         with connect() as conn:
             clause, params = trash_scope(conn, repo)
             if not clause:
                 return {"cleared": 0}
+            rows = conn.execute(
+                f"SELECT id FROM requirement WHERE {clause}",
+                params,
+            ).fetchall()
+            removed_files = requirement_attachments.delete_for_requirements(
+                conn,
+                [str(row["id"]) for row in rows],
+            )
             updated = conn.execute(
                 f"""UPDATE requirement SET trash_cleared_at=?,updated=?
                     WHERE {clause}""",
                 (_now(), _now(), *params),
             )
-            return {"cleared": updated.rowcount}
+            cleared = updated.rowcount
+        for record in removed_files:
+            requirement_attachments.remove_file(record)
+        return {"cleared": cleared}
+
+    @router.get("/review-permission")
+    def get_review_permission(repo: str = Query("", max_length=4096)):
+        with connect() as conn:
+            if board_source(conn, repo) != "github":
+                return {
+                    "allowed": False,
+                    "login": "",
+                    "permission": "",
+                    "role_name": "",
+                    "reason": "当前需求池不是 GitHub 模式，不能进行需求评审。",
+                }
+            return check_review_permission(conn, repo=repo)
 
     @router.patch("/{item_id}")
     def update_card(item_id: str, body: CardPatch):
@@ -1302,6 +1532,14 @@ def register(app, connect):
                 raise HTTPException(404, "需求不存在")
             current = _row(row)
             status = body.status or current["status"]
+            if status == "pending_review" and current["status"] != "pending_review":
+                raise HTTPException(409, "不能手动将需求移入待审核。")
+            if current["status"] == "pending_review" and status != "pending_review":
+                if status != "backlog":
+                    raise HTTPException(409, "待审核需求只能通过评审进入待办。")
+                if current["source"] != "github":
+                    raise HTTPException(409, "只有 GitHub 来源的待审核需求可以评审。")
+                require_review_permission(conn, current)
             tags = current["tags"] if body.tags is None else list(
                 dict.fromkeys(tag.strip() for tag in body.tags if tag.strip())
             )
@@ -1324,7 +1562,7 @@ def register(app, connect):
                     for key in ("title", "detail", "status", "priority", "assignee", "tags")
                 )
                 if github_changed:
-                    if merged["status"] != "backlog" and not merged["assignee"]:
+                    if merged["status"] not in ("backlog", "pending_review") and not merged["assignee"]:
                         try:
                             merged["assignee"] = github_issues.current_login(conn)
                         except (github_pr.GitHubError, git_tree.GitError) as error:
@@ -1364,7 +1602,59 @@ def register(app, connect):
             _renumber(conn, current["status"])
             if status != current["status"]:
                 _renumber(conn, status)
-            return _row(conn.execute("SELECT * FROM requirement WHERE id=?", (item_id,)).fetchone())
+            return _with_attachments(
+                conn,
+                _row(conn.execute("SELECT * FROM requirement WHERE id=?", (item_id,)).fetchone()),
+            )
+
+    @router.post("/{item_id}/approve")
+    def approve_card(item_id: str):
+        with connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM requirement WHERE id=? AND deleted_at=''", (item_id,),
+            ).fetchone()
+            if row is None:
+                raise HTTPException(404, "需求不存在")
+            card = _row(row)
+            if card["status"] != "pending_review":
+                raise HTTPException(409, "只有待审核中的需求可以通过评审。")
+            if card["source"] != "github":
+                raise HTTPException(409, "只有 GitHub 来源的待审核需求可以通过评审。")
+            require_review_permission(conn, card)
+            repo = card["project_repo"].strip() or get_board_settings(conn)["repo"]
+            remote = board_github_remote(conn, repo)
+            try:
+                synced = github_issues.update_issue(
+                    conn, repo, {**card, "status": "backlog", "assignee": ""}, remote=remote,
+                )
+            except (github_pr.GitHubError, git_tree.GitError) as error:
+                _raise_github(error)
+            if not isinstance(synced, dict):
+                raise HTTPException(502, "GitHub 返回的 Issue 信息无效。")
+            synced_tags = synced.get("tags") if isinstance(synced.get("tags"), list) else card["tags"]
+            detail = synced["detail"] if isinstance(synced.get("detail"), str) else card["detail"]
+            position = _next_position(conn, "backlog")
+            conn.execute(
+                """UPDATE requirement SET title=?,detail=?,status='backlog',priority=?,assignee=?,
+                   tags=?,position=?,updated=?,github_url=?,github_updated_at=? WHERE id=?""",
+                (
+                    synced.get("title") or card["title"],
+                    detail,
+                    synced.get("priority") or card["priority"],
+                    str(synced.get("assignee") or ""),
+                    json.dumps(synced_tags, ensure_ascii=False),
+                    position,
+                    synced.get("updated") or _now(),
+                    synced.get("github_url") or card.get("github_url", ""),
+                    synced.get("github_updated_at") or "",
+                    item_id,
+                ),
+            )
+            _renumber(conn, "pending_review")
+            _renumber(conn, "backlog")
+            return _row(conn.execute(
+                "SELECT * FROM requirement WHERE id=?", (item_id,),
+            ).fetchone())
 
     @router.delete("/{item_id}", status_code=204)
     def delete_card(item_id: str):
@@ -1415,9 +1705,12 @@ def register(app, connect):
                 (_now(), item_id),
             )
             _renumber(conn, card["status"])
-            return _row(conn.execute(
-                "SELECT * FROM requirement WHERE id=?", (item_id,),
-            ).fetchone())
+            return _with_attachments(
+                conn,
+                _row(conn.execute(
+                    "SELECT * FROM requirement WHERE id=?", (item_id,),
+                ).fetchone()),
+            )
 
     @router.post("/github/sync")
     def sync_github_issues(body: SyncRequest | None = None):

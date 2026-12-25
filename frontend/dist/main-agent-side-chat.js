@@ -63,13 +63,13 @@ export function createMainAgentSideChat(React, {Button, Modal, SegmentedControl}
           maxLength: 12000,
           disabled: !available || Boolean(pending),
           'aria-label': '侧边聊天消息',
-          placeholder: '输入问题…',
+          placeholder: '输入问题…（Enter 发送，Shift+Enter 换行）',
           onChange: event => setDraft(event.target.value),
           onKeyDown: event => {
-            if ((event.ctrlKey || event.metaKey) && event.key === 'Enter' && !event.nativeEvent.isComposing) {
-              event.preventDefault()
-              event.currentTarget.form?.requestSubmit()
-            }
+            if (event.key !== 'Enter' || event.shiftKey || event.altKey
+              || event.nativeEvent.isComposing || event.keyCode === 229) return
+            event.preventDefault()
+            event.currentTarget.form?.requestSubmit()
           },
         }),
         h('div', {className: 'ma-composer-foot ma-side-chat-composer-foot'},

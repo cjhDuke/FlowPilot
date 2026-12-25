@@ -3,7 +3,7 @@ import React from 'react';
 import { Handle, Position } from '@xyflow/react';
 
 export function MainAgentNode({ data }) {
-  const { agent, stateInfo, subtaskStats, conflictCount, focused, isCurrent } = data || {};
+  const { agent, stateInfo, subtaskStats, conflictCount, focused, expandedAll, isCurrent } = data || {};
   const requirementTitle = agent?.requirement_title || agent?.title || agent?.goal || agent?.name || `主 Agent #${agent?.id || '?'}`;
   const executorName = agent?.executor_name || agent?.executor_id || agent?.executor || '未选执行器';
   const modelName = agent?.effective_model || agent?.model || '';
@@ -75,7 +75,9 @@ export function MainAgentNode({ data }) {
                   <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.1-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.55-1.1 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34h.08a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87v.08a1.7 1.7 0 0 0 1.55 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1Z" />
                 </svg>
               </button>
-              <span className="fw-expand-hint" title="展开流程">展开</span>
+              <span className="fw-expand-hint" title={expandedAll ? '点击聚焦此组' : '展开流程'}>
+                {expandedAll ? '聚焦此组' : '展开'}
+              </span>
             </div>
           </div>
         )}

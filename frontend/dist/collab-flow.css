@@ -1072,6 +1072,33 @@ svg.react-flow__connectionline {
   background-color: rgba(232, 240, 253, .84);
 }
 
+/* Expand/collapse all sub-agents toggle (overview & focused views). */
+.cf-btn.cf-expand-toggle {
+  border-color: rgba(65, 118, 230, .36);
+  background-color: rgba(232, 240, 253, .72);
+  box-shadow: var(--cf-shadow-btn), 0 0 0 1px rgba(65, 118, 230, .10);
+  color: var(--cf-blue-ink);
+}
+
+.cf-btn.cf-expand-toggle:hover:not(:disabled) {
+  border-color: rgba(65, 118, 230, .52);
+  background-color: rgba(232, 240, 253, .86);
+  color: var(--cf-blue-ink);
+}
+
+.cf-btn.cf-expand-toggle.is-expanded {
+  border-color: rgba(255, 255, 255, .16);
+  background-color: rgba(23, 24, 28, .88);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .18), inset 0 0 0 .5px rgba(255, 255, 255, .08), 0 4px 14px rgba(21, 36, 67, .18), 0 1px 2px rgba(21, 36, 67, .08);
+  color: #fff;
+}
+
+.cf-btn.cf-expand-toggle.is-expanded:hover:not(:disabled) {
+  border-color: rgba(255, 255, 255, .2);
+  background-color: rgba(23, 24, 28, .95);
+  color: #fff;
+}
+
 .cf-btn:disabled {
   opacity: .48;
   cursor: not-allowed;
@@ -1614,7 +1641,7 @@ svg.react-flow__connectionline {
 
 /* Empty flow node ----------------------------------------------------- */
 
-.fw-empty-node {
+.flow-node.fw-empty-node {
   width: 288px;
   max-width: 288px;
   padding: 22px 16px;

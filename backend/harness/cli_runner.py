@@ -1,14 +1,19 @@
 from __future__ import annotations
 
+import json
+import time
 from typing import Any, Callable
 
 import cli_agents
+import sqlite_runtime
 from harness.sandbox import diff_worktree_snapshots, snapshot_worktree_status
 from harness.types import HarnessEvent, HarnessResult
 
 
 _MAX_EVENT_DETAIL = 4000
 _MAX_RAW_LOG = 16000
+_STDOUT_PROGRESS_INTERVAL = 1.0
+_MAX_STDOUT_PROGRESS_EVENTS = 12
 
 
 def _clip(text: Any, limit: int) -> str:
@@ -42,6 +47,18 @@ def _event_group_key(event: dict[str, Any]) -> tuple[str, ...]:
     if kind in ("command", "file_change", "tool_call"):
         return (kind,)
     return (kind, str(event.get("title") or ""))
+
+
+def _event_signature(event: dict[str, Any]) -> tuple[str, str, str, str]:
+    kind = str(event.get("kind") or "progress")
+    title = str(event.get("title") or "")
+    detail = str(event.get("detail") or "")
+    data = event.get("data") if isinstance(event.get("data"), dict) else {}
+    try:
+        data_text = json.dumps(data, ensure_ascii=False, sort_keys=True, default=str)
+    except (TypeError, ValueError):
+        data_text = str(data)
+    return kind, title, detail, data_text
 
 
 def aggregate_cli_events(raw_events: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -160,7 +177,7 @@ def run_cli_harness(
     mode: str = "code",
     model: str = "",
     reasoning_effort: str = "",
-    timeout: int = 300,
+    timeout: int | None = 300,
     conn: Any | None = None,
     on_event: Callable[[Any], None] | None = None,
     on_process: Callable[[Any], None] | None = None,
@@ -172,8 +189,17 @@ def run_cli_harness(
     events: list[dict[str, Any]] = []
     tool_calls: list[dict[str, Any]] = []
     commands: list[dict[str, Any]] = []
+    streamed_events: list[dict[str, Any]] = []
 
-    def _emit(kind: str, title: str, detail: str = "", data: dict[str, Any] | None = None):
+    def _emit(
+        kind: str,
+        title: str,
+        detail: str = "",
+        data: dict[str, Any] | None = None,
+        *,
+        record: bool = True,
+        notify: bool = True,
+    ):
         ev = HarnessEvent(
             id=str(__import__("uuid").uuid4()),
             kind=kind,
@@ -186,25 +212,65 @@ def run_cli_harness(
             data=data or {},
         )
         d = ev.to_dict()
-        events.append(d)
-        if len(events) > 120:
-            events.pop(0)  # keep recent 120
-        if on_event:
+        if record:
+            events.append(d)
+            if len(events) > 120:
+                events.pop(0)  # keep recent 120
+        if notify and on_event:
             try:
                 on_event(d)
             except Exception:
                 pass
 
+    def _emit_raw(
+        event: dict[str, Any],
+        *,
+        track_stream: bool = False,
+        record: bool = True,
+        notify: bool = True,
+    ):
+        normalized = {
+            "kind": str(event.get("kind") or "progress"),
+            "title": str(event.get("title") or ""),
+            "detail": str(event.get("detail") or ""),
+            "data": event.get("data") if isinstance(event.get("data"), dict) else {},
+        }
+        _emit(
+            normalized["kind"],
+            normalized["title"],
+            normalized["detail"],
+            normalized["data"],
+            record=record,
+            notify=notify,
+        )
+        if track_stream:
+            streamed_events.append(normalized)
+
     def _emit_structured(raw_events: list[dict[str, Any]], *, skip_file_change: bool = False):
         for event in aggregate_cli_events(raw_events):
             if skip_file_change and event.get("kind") == "file_change":
                 continue
-            _emit(
-                str(event.get("kind") or "progress"),
-                str(event.get("title") or ""),
-                str(event.get("detail") or ""),
-                event.get("data") if isinstance(event.get("data"), dict) else {},
-            )
+            _emit_raw(event)
+
+    def _emit_unstreamed(raw_events: list[dict[str, Any]], *, skip_file_change: bool = False):
+        if not streamed_events:
+            _emit_structured(raw_events, skip_file_change=skip_file_change)
+            return
+        remaining = list(raw_events)
+        for streamed in streamed_events:
+            signature = _event_signature(streamed)
+            for index, candidate in enumerate(remaining):
+                if _event_signature(candidate) == signature:
+                    remaining.pop(index)
+                    break
+        for event in remaining:
+            if skip_file_change and event.get("kind") == "file_change":
+                continue
+            _emit_raw(event)
+        for event in aggregate_cli_events(streamed_events):
+            if skip_file_change and event.get("kind") == "file_change":
+                continue
+            _emit_raw(event, record=True, notify=False)
 
     def _emit_cli_log(stderr_text: str, *, failure: bool = False):
         if not stderr_text.strip():
@@ -222,20 +288,69 @@ def run_cli_harness(
                          "FP_DS_AGENT": agent_id, "FP_DS_TASK": task_id, "FP_DS_TURN": turn_message_id,
                          "FP_DS_ACTOR": actor}
 
+    if conn is not None:
+        sqlite_runtime.release_write_transaction(conn, f"启动 CLI 执行器 {executor_id}")
     before_snap = snapshot_worktree_status(worktree_path)
 
     stdout_lines: list[str] = []
     stderr_lines: list[str] = []
-
-    def _on_output(stream_name: str, line: str):
-        if stream_name == "stderr":
-            stderr_lines.append(line)
-        else:
-            stdout_lines.append(line)
-
-    _emit("progress", "CLI 执行", f"{executor_id} · {mode}")
+    last_progress_at = time.monotonic()
+    stdout_progress_events = 0
     conflict_codex = actor == "conflict_agent" and executor_id == "codex"
     codex_options = {"conflict_codex": True} if conflict_codex else {}
+    codex_parser = (
+        cli_agents.CodexOutputParser(conflict_codex=conflict_codex)
+        if executor_id == "codex" else None
+    )
+
+    def _on_output(stream_name: str, line: str):
+        nonlocal last_progress_at, stdout_progress_events
+        if stream_name == "stderr":
+            stderr_lines.append(line)
+            return
+        stdout_lines.append(line)
+        if codex_parser is not None:
+            parsed = codex_parser.feed_line(line)
+            for event in parsed.get("events") or []:
+                if isinstance(event, dict):
+                    _emit_raw(event, track_stream=True, record=False, notify=True)
+            return
+        text_line = str(line or "").strip()
+        if not text_line or stdout_progress_events >= _MAX_STDOUT_PROGRESS_EVENTS:
+            return
+        now_mono = time.monotonic()
+        if now_mono - last_progress_at < _STDOUT_PROGRESS_INTERVAL:
+            return
+        last_progress_at = now_mono
+        stdout_progress_events += 1
+        _emit(
+            "progress",
+            "CLI 输出进度",
+            _clip(text_line, 800),
+            {"stream": "stdout", "line": text_line[:2000], "throttled": True},
+        )
+
+    def _emit_snapshot_file_changes():
+        if not file_changes:
+            return
+        streamed_paths = set()
+        for event in streamed_events:
+            if event.get("kind") != "file_change":
+                continue
+            for change in (event.get("data") or {}).get("changes") or []:
+                if isinstance(change, dict) and change.get("path"):
+                    streamed_paths.add(str(change["path"]))
+        pending = [item for item in file_changes if item["path"] not in streamed_paths]
+        if not pending:
+            return
+        _emit(
+            "file_change",
+            f"文件变更 × {len(pending)}",
+            "\n".join(f"{item['status']} {item['path']}" for item in pending),
+            {"count": len(pending), "changes": pending},
+        )
+
+    _emit("progress", "CLI 执行", f"{executor_id} · {mode}")
     try:
         res = cli_agents.execute_cli_agent(
             executor_id,
@@ -268,14 +383,8 @@ def run_cli_harness(
             result_text = str(codex_parsed.get("text") or "").strip()
             structured_events = list(codex_parsed.get("events") or [])
         commands = _commands_from_events(structured_events)
-        _emit_structured(structured_events, skip_file_change=bool(file_changes))
-        if file_changes:
-            _emit(
-                "file_change",
-                f"文件变更 × {len(file_changes)}",
-                "\n".join(f"{item['status']} {item['path']}" for item in file_changes),
-                {"count": len(file_changes), "changes": file_changes},
-            )
+        _emit_unstreamed(structured_events, skip_file_change=bool(file_changes))
+        _emit_snapshot_file_changes()
         _emit_cli_log(raw_stderr, failure=True)
         if not any(event.get("kind") == "error" for event in events):
             _emit("error", "CLI 执行失败", _clip(str(e), _MAX_EVENT_DETAIL), {"fatal": True})
@@ -287,6 +396,10 @@ def run_cli_harness(
                 metadata["external_session_id"] = codex_parsed["session_id"]
             metadata["structured"] = bool(codex_parsed.get("structured"))
             metadata["usage"] = codex_parsed.get("usage") or {}
+        if conflict_codex and not metadata.get("external_session_id") and codex_parser is not None:
+            streamed_session_id = str(codex_parser.result().get("session_id") or "")
+            if streamed_session_id:
+                metadata["external_session_id"] = streamed_session_id
         return HarnessResult(
             ok=False,
             text=result_text,
@@ -329,14 +442,8 @@ def run_cli_harness(
         text = str(res.get("text") or stdout_val).strip()
 
     commands = _commands_from_events(structured_events)
-    _emit_structured(structured_events, skip_file_change=bool(file_changes))
-    if file_changes:
-        _emit(
-            "file_change",
-            f"文件变更 × {len(file_changes)}",
-            "\n".join(f"{item['status']} {item['path']}" for item in file_changes),
-            {"count": len(file_changes), "changes": file_changes},
-        )
+    _emit_unstreamed(structured_events, skip_file_change=bool(file_changes))
+    _emit_snapshot_file_changes()
     if include_codex_stderr or not structured or not ok:
         _emit_cli_log(str(raw_stderr), failure=not ok)
     if not ok and not any(event.get("kind") == "error" for event in events):
@@ -350,10 +457,12 @@ def run_cli_harness(
     if raw_stderr and (not structured or not ok):
         metadata["stderr_tail"] = _tail(raw_stderr, max_lines=20, max_chars=1200)
     external_session_id = str(res.get("external_session_id") or "")
+    if not external_session_id and executor_id == "codex" and codex_parser is not None:
+        external_session_id = str(codex_parser.result().get("session_id") or "")
     if not external_session_id and executor_id == "claude":
         for line in str(raw_stdout or "").splitlines():
             try:
-                item = __import__("json").loads(line)
+                item = json.loads(line)
                 if item.get("session_id"):
                     external_session_id = str(item["session_id"])
             except Exception:

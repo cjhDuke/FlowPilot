@@ -37,6 +37,7 @@ import main_agent_followups as followups
 import providers
 import repositories
 import git_tree
+import sqlite_runtime
 import worktree_env
 import worktree_ops
 import scheduler as scheduler_module
@@ -944,6 +945,7 @@ class MessageCreate(BaseModel):
     content: str = Field(default="", max_length=12000)
     attachment_ids: list[str] = Field(default_factory=list)
     reasoning_effort: str | None = Field(default=None, max_length=40)
+    delivery: str = Field(default="", pattern="^(|steer|queue)$")
 
 
 class UserInputAnswerPayload(BaseModel):
@@ -3488,6 +3490,7 @@ def _run_draft_main_agent(conn, agent: dict, rules: str, data: dict) -> str:
         env_overrides = _resolve_cli_api_env(conn, executor_id)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from None
+    sqlite_runtime.release_write_transaction(conn, "启动主 Agent 文案生成")
     try:
         if base_cli_id == CODEX_EXECUTOR_ID:
             result = codex_main_agent.run_turn(
@@ -4843,6 +4846,13 @@ def _run_subtask(connect, agent_id: str, task_id: str) -> None:
                 prompt = _subtask_prompt(agent, task)
                 status, result, error = "failed", "", ""
                 task_meta: dict = {}
+                executor_events: list[dict] = []
+
+                def record_event(ev):
+                    if isinstance(ev, dict):
+                        executor_events.append(ev)
+                    _record_harness_event(connect, ev)
+
                 try:
                     if task["executor_kind"] == "api":
                         raise ValueError("模型 API 不能作为子任务执行器，请改派 CLI 执行器。")
@@ -4869,7 +4879,7 @@ def _run_subtask(connect, agent_id: str, task_id: str) -> None:
                             task_id=task_id,
                             turn_message_id=str(task.get("turn_message_id") or ""),
                             scope=str(task.get("scope") or ""),
-                            on_event=lambda ev: _record_harness_event(connect, ev),
+                            on_event=record_event,
                         )
                         outcome = harness.run_api_harness(
                             connection=connection,
@@ -4915,7 +4925,7 @@ def _run_subtask(connect, agent_id: str, task_id: str) -> None:
                             env_overrides=env, extra_args=extra,
                             timeout=600,
                             conn=conn,
-                            on_event=lambda ev: _record_harness_event(connect, ev),
+                            on_event=record_event,
                         )
                         task_meta = {
                             "exit_code": outcome.exit_code,
@@ -4930,6 +4940,54 @@ def _run_subtask(connect, agent_id: str, task_id: str) -> None:
                     status, error = "done", ""
                 except Exception as exc:
                     status, error = "failed", _redact(str(exc) or exc.__class__.__name__)
+                full_result = result.strip()
+                if status == "done" and full_result:
+                    has_text = any(
+                        isinstance(ev, dict)
+                        and str(ev.get("kind") or "") == "text"
+                        and str(ev.get("detail") or "").strip() == full_result
+                        for ev in executor_events
+                    )
+                    if not has_text:
+                        _record_harness_event(connect, {
+                            "id": f"subtask-result-{task_id}",
+                            "agent_id": agent_id,
+                            "task_id": task_id,
+                            "turn_message_id": str(task.get("turn_message_id") or ""),
+                            "actor": "sub_agent",
+                            "kind": "text",
+                            "title": "子任务结果",
+                            "detail": full_result,
+                            "data": {
+                                "event": "subtask_result",
+                                "executor_kind": str(task.get("executor_kind") or ""),
+                                "executor_id": str(task.get("executor_id") or ""),
+                            },
+                        })
+                elif status == "failed" and error:
+                    has_error = any(
+                        isinstance(ev, dict)
+                        and str(ev.get("kind") or "") == "error"
+                        and error in str(ev.get("detail") or "")
+                        for ev in executor_events
+                    )
+                    if not has_error:
+                        _record_harness_event(connect, {
+                            "id": f"subtask-error-{task_id}",
+                            "agent_id": agent_id,
+                            "task_id": task_id,
+                            "turn_message_id": str(task.get("turn_message_id") or ""),
+                            "actor": "sub_agent",
+                            "kind": "error",
+                            "title": "子任务执行失败",
+                            "detail": error,
+                            "data": {
+                                "event": "subtask_error",
+                                "fatal": True,
+                                "executor_kind": str(task.get("executor_kind") or ""),
+                                "executor_id": str(task.get("executor_id") or ""),
+                            },
+                        })
                 result = result[:MAX_TASK_RESULT_CHARS]
                 conn.execute(
                     """
@@ -5356,7 +5414,7 @@ def _run_codex_cli_main_loop(
     message_id: str,
     messages: list[dict],
     *,
-    timeout: float,
+    timeout: float | None = None,
     cancel_check=None,
     on_process=None,
 ) -> tuple[str, dict]:
@@ -5917,8 +5975,8 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
             except HTTPException as exc:
                 raise ValueError(f"工作区校验失败：{exc.detail}") from exc
             before_snapshot = _snapshot_workspace_files(worktree_path)
-            timeout = followups.timeout_seconds()
             dialogue = _recent_dialogue(messages)
+            sqlite_runtime.release_write_transaction(conn, "启动主 Agent 执行器")
             if executor_kind == "api":
                 raise ValueError("模型 API 不能作为主 Agent 执行器，请改选 CLI 执行器。")
             if executor_kind == "api":
@@ -5940,7 +5998,7 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                     agent,
                     message_id,
                     messages,
-                    timeout=timeout,
+                    timeout=None,
                     cancel_check=is_cancelled,
                     on_process=on_process,
                 )
@@ -5977,7 +6035,7 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                             model=model,
                             reasoning_effort=reasoning_effort,
                             env_overrides=_resolve_cli_api_env(cli_conn, executor_id),
-                            timeout=timeout,
+                            timeout=None,
                             conn=cli_conn,
                             on_event=lambda ev: _record_harness_event(connect, ev),
                             on_process=on_process,
@@ -8081,6 +8139,12 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                         raise HTTPException(409, "会话状态已变化，请刷新后重新发送。")
                 else:
                     queue_id = str(agent.get("queue_id") or "")
+                if not busy:
+                    delivery = "start"
+                elif harness_type == HARNESS_CODEX and payload.delivery != "queue":
+                    delivery = "steer"
+                else:
+                    delivery = "queue"
                 bound_attachments: list[dict] = []
                 if attachment_ids:
                     try:
@@ -8090,6 +8154,8 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                     except ValueError as exc:
                         raise HTTPException(400, str(exc)) from None
                 metadata: dict = {"reasoning_effort": reasoning_effort}
+                if delivery == "queue":
+                    metadata["delivery"] = "queue"
                 if bound_attachments:
                     metadata["attachments"] = [_public_attachment(item) for item in bound_attachments]
                 conn.execute(
@@ -8139,11 +8205,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             "queue_id": queue_id,
             "status": "queued",
             "followup": busy,
-            "delivery": (
-                "steer" if busy and harness_type == HARNESS_CODEX
-                else "queue" if busy
-                else "start"
-            ),
+            "delivery": delivery,
         }
 
     def cancel_turns(agent_id: str, expected_queue_id: str = ""):

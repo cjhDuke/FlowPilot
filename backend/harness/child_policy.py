@@ -7,6 +7,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import sqlite_runtime
+
 
 def reserve(conn, task_id, call, cap, allow_commands):
     name = call["tool_name"]
@@ -54,7 +57,10 @@ def reserve(conn, task_id, call, cap, allow_commands):
 if __name__ == "__main__":
     config = json.loads(os.environ["FLOWPILOT_CHILD_POLICY"])
     try:
-        with sqlite3.connect(config["database"], timeout=5) as db:
+        with sqlite_runtime.connect(
+            config["database"],
+            operation="子 Agent 工具调用校验",
+        ) as db:
             reason = reserve(db, config["task"], json.load(sys.stdin), config["cap"], config["commands"])
     except (sqlite3.Error, KeyError, ValueError) as exc:
         print(f"FlowPilot 工具校验失败: {exc}", file=sys.stderr)

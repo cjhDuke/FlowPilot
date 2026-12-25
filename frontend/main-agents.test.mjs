@@ -2,14 +2,17 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import {
+  DEFAULT_MAIN_AGENT_PROMPT,
   acceptAgentListResponse,
   activityOf,
   beginAgentListRequest,
   canRestoreAgentSelection,
   chooseAgentId,
   clampListScroll,
+  composerSendMode,
   currentSubtaskStatus,
   failedEvents,
+  groupSubagentEvents,
   groupSubtaskStatusMessages,
   indexSubtaskTasks,
   invalidateAgentListRequests,
@@ -19,12 +22,88 @@ import {
   nextSelectionAfterListChange,
   orderAgentsForDisplay,
   orderMessagesChronologically,
+  pendingSummaryLabel,
   removeAgentById,
   restoreAgentAt,
   runStatusOf,
+  shouldFillSuggestedPrompt,
   statusOf,
+  subtaskResultText,
   updateAgentArchived,
 } from './dist/main-agents.js'
+import {fetchTimelinePages} from './dist/main-agent-timeline.js'
+
+test('时间线增量请求失败后清空旧游标并完整重载', async () => {
+  const cursors = []
+  const rendered = []
+  const previous = {
+    cursor: 'old-cursor',
+    messages: [{id: 'stale'}],
+    events: [{id: 'old-event'}],
+    status: 'running',
+  }
+  const timeline = await fetchTimelinePages(previous, async cursor => {
+    cursors.push(cursor)
+    if (cursor) throw new Error('请求失败（500）')
+    return {
+      cursor: 'fresh-cursor',
+      messages: [{id: 'current'}],
+      events: [],
+      status: 'running',
+    }
+  }, page => rendered.push(page))
+
+  assert.deepEqual(cursors, ['old-cursor', ''])
+  assert.deepEqual(rendered[0].messages.map(item => item.id), ['stale'])
+  assert.equal(rendered[0].cursor, '')
+  assert.deepEqual(timeline.messages.map(item => item.id), ['current'])
+  assert.deepEqual(timeline.events, [])
+  assert.equal(timeline.cursor, 'fresh-cursor')
+})
+
+test('时间线完整重载也失败时只重试一次并保留原始错误', async () => {
+  const cursors = []
+  await assert.rejects(
+    fetchTimelinePages({cursor: 'old-cursor', messages: [{id: 'stale'}]}, async cursor => {
+      cursors.push(cursor)
+      throw new Error('请求失败（500）')
+    }),
+    /请求失败（500）/,
+  )
+  assert.deepEqual(cursors, ['old-cursor', ''])
+})
+
+test('主 Agent 时间线轮询会抑制重复错误并自动清除已恢复错误', () => {
+  const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  assert.match(source, /fetchTimelinePages\(/)
+  assert.match(source, /lastTimelineError\.current !== message/)
+  assert.match(source, /errorRef\.current === previousError/)
+})
+
+test('子 Agent 事件按 task_id 聚合，并在主会话展示进度与最终内容', () => {
+  const events = [
+    {id: 'main', actor: 'main_agent', task_id: 'task-a', kind: 'text', detail: '主 Agent'},
+    {id: 'queued', actor: 'sub_agent', task_id: 'task-a', kind: 'progress', detail: '开始检索'},
+    {id: 'answer', actor: 'sub_agent', task_id: 'task-a', kind: 'text', detail: '子 Agent 最终结论'},
+    {id: 'other', actor: 'sub_agent', task_id: 'task-b', kind: 'progress', detail: '另一个任务'},
+    {id: 'orphan', actor: 'sub_agent', kind: 'progress', detail: '缺少 task_id'},
+  ]
+  const groups = groupSubagentEvents(events)
+  assert.deepEqual(groups.get('task-a').map(event => event.id), ['queued', 'answer'])
+  assert.deepEqual(groups.get('task-b').map(event => event.id), ['other'])
+  assert.equal(groups.has(''), false)
+  assert.equal(subtaskResultText({result: '任务表结果'}, groups.get('task-a')), '子 Agent 最终结论')
+  assert.equal(subtaskResultText({result: '任务表结果'}, []), '任务表结果')
+
+  const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  const css = readFileSync(new URL('./dist/main-agents.css', import.meta.url), 'utf8')
+  assert.match(source, /const subtaskEvents = groupSubagentEvents\(events\)/)
+  assert.match(source, /events: subtaskEvents\.get\(String\(subtask\.taskId \|\| ''\)\) \|\| \[\]/)
+  assert.match(source, /h\(TimelineEventLog, \{events: progressEvents\}\)/)
+  assert.match(source, /className: 'ma-subtask-result'/)
+  assert.match(css, /\.ma-subtask-progress/)
+  assert.match(css, /\.ma-subtask-result/)
+})
 
 test('左侧状态、输入区提示与队列状态保持一致', () => {
   assert.deepEqual(activityOf({status: 'queued', run_status: 'queued', queue_status: 'queued'}), {
@@ -427,4 +506,76 @@ test('会话操作不再重载完整列表，滚动缓存会限制在有效范�
   assert.equal(clampListScroll(360, 1000, 240), 360)
   assert.equal(clampListScroll(900, 1000, 240), 760)
   assert.equal(clampListScroll(-20, 1000, 240), 0)
+})
+
+test('主 Agent 输入框 Enter 直接接续发送，Ctrl/Cmd + Enter 等待本轮结束后排队', () => {
+  const key = (overrides = {}) => ({
+    key: 'Enter', ctrlKey: false, metaKey: false, shiftKey: false, altKey: false,
+    repeat: false, keyCode: 13, nativeEvent: {isComposing: false}, ...overrides,
+  })
+  assert.equal(composerSendMode(key()), 'steer')
+  assert.equal(composerSendMode(key({ctrlKey: true})), 'queue')
+  assert.equal(composerSendMode(key({metaKey: true})), 'queue')
+  assert.equal(composerSendMode(key({shiftKey: true})), '')
+  assert.equal(composerSendMode(key({altKey: true})), '')
+  assert.equal(composerSendMode(key({repeat: true})), '')
+  assert.equal(composerSendMode(key({keyCode: 229})), '')
+  assert.equal(composerSendMode(key({nativeEvent: {isComposing: true}})), '')
+  assert.equal(composerSendMode(key({key: 'Tab'})), '')
+  assert.equal(composerSendMode(null), '')
+})
+
+test('主 Agent 默认提示词以虚文字显示，空输入时 Tab 可填入', () => {
+  assert.equal(DEFAULT_MAIN_AGENT_PROMPT, '实现需求，可以积极派发子agent')
+  const tab = (overrides = {}) => ({
+    key: 'Tab', ctrlKey: false, metaKey: false, shiftKey: false, altKey: false,
+    repeat: false, nativeEvent: {isComposing: false}, ...overrides,
+  })
+  assert.equal(shouldFillSuggestedPrompt(tab(), ''), true)
+  assert.equal(shouldFillSuggestedPrompt(tab(), '   '), true)
+  assert.equal(shouldFillSuggestedPrompt(tab(), '已有内容'), false)
+  assert.equal(shouldFillSuggestedPrompt(tab(), '', true), false)
+  assert.equal(shouldFillSuggestedPrompt(tab({shiftKey: true}), ''), false)
+  assert.equal(shouldFillSuggestedPrompt(tab({ctrlKey: true}), ''), false)
+  assert.equal(shouldFillSuggestedPrompt(tab({nativeEvent: {isComposing: true}}), ''), false)
+  assert.equal(shouldFillSuggestedPrompt({...tab(), key: 'Enter'}, ''), false)
+  const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  assert.match(source, /placeholder: archived[\s\S]*?: DEFAULT_MAIN_AGENT_PROMPT/)
+  assert.match(source, /setDraftText\(selectedId, DEFAULT_MAIN_AGENT_PROMPT\)/)
+  assert.match(source, /const sendMode = composerSendMode\(event\)/)
+  assert.match(source, /delivery: delivery === 'queue' \? 'queue' : 'steer'/)
+  assert.match(source, /Enter 直接接续 · Ctrl \+ Enter 本轮结束后发送/)
+  assert.match(source, /补充消息已加入排队队列，将在本轮执行结束后发送/)
+})
+
+test('主 Agent 左上角移除协作工作台和同步需求按钮及对应逻辑', () => {
+  const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  const css = readFileSync(new URL('./dist/main-agents.css', import.meta.url), 'utf8')
+  assert.doesNotMatch(source, /ma-roster-head-actions/)
+  assert.doesNotMatch(source, /syncRequirements/)
+  assert.doesNotMatch(source, /\/main-agents\/sync/)
+  assert.doesNotMatch(source, /同步已领取需求/)
+  assert.doesNotMatch(source, /'同步需求'/)
+  assert.doesNotMatch(css, /\.ma-roster-head-actions/)
+  assert.match(source, /value: 'collab', label: '协作工作台'/)
+})
+
+test('侧边聊天与冲突对话同样使用 Enter 发送，Shift + Enter 换行', () => {
+  const sideChat = readFileSync(new URL('./dist/main-agent-side-chat.js', import.meta.url), 'utf8')
+  const conflictChat = readFileSync(new URL('./dist/conflict-chat.js', import.meta.url), 'utf8')
+  for (const source of [sideChat, conflictChat]) {
+    assert.match(source, /onKeyDown: event =>/)
+    assert.match(source, /event\.key !== 'Enter' \|\| event\.shiftKey/)
+    assert.match(source, /event\.currentTarget\.form\?\.requestSubmit\(\)/)
+    assert.doesNotMatch(source, /\(event\.ctrlKey \|\| event\.metaKey\) && event\.key === 'Enter'/)
+  }
+})
+
+test('运行中待发送消息区分直接接入与等待本轮结束的排队消息', () => {
+  assert.equal(pendingSummaryLabel([], true, true), '')
+  assert.equal(pendingSummaryLabel([{delivery: 'queue'}], true, true), '排队消息（1），本轮结束后发送')
+  assert.equal(pendingSummaryLabel([{delivery: 'queue'}, {}], true, true), '待发送消息（2）· 排队 1')
+  assert.equal(pendingSummaryLabel([{}, {}], true, true), '待接入消息（2）')
+  assert.equal(pendingSummaryLabel([{}], true, false), '待执行消息（1）')
+  assert.equal(pendingSummaryLabel([{}], false, false), '待执行消息（1），发送后继续')
 })

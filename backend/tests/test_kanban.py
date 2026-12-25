@@ -778,6 +778,19 @@ def test_init_migrates_status_check_and_adds_github_columns():
     ).fetchone()
     assert migrated["status"] == "ready"
     assert connection.execute("SELECT COUNT(*) FROM requirement").fetchone()[0] == 2
+    table_sql = connection.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='requirement'"
+    ).fetchone()["sql"]
+    assert "'pending_review'" in table_sql
+    connection.execute(
+        """INSERT INTO requirement
+           (id,title,detail,status,priority,assignee,tags,position,created,updated)
+           VALUES('pending','待审核','','pending_review','medium','','[]',3000,?,?)""",
+        (stamp, stamp),
+    )
+    assert connection.execute(
+        "SELECT status FROM requirement WHERE id='pending'"
+    ).fetchone()["status"] == "pending_review"
 
 
 def test_github_board_sync_maps_issues_and_preserves_local_links(api_service, tmp_path, monkeypatch):
@@ -860,6 +873,113 @@ def test_github_board_sync_maps_issues_and_preserves_local_links(api_service, tm
     assert restored.status_code == 200
     assert [item["title"] for item in client.get(
         "/api/kanban", params={"repo": str(repo)}).json()] == ["本机需求"]
+
+
+def test_github_board_pending_review_approval_flow(api_service, tmp_path, monkeypatch):
+    client, _ = api_service
+    repo, _ = _claim_repository(tmp_path)
+    assert client.put(
+        "/api/kanban/settings", json={"repo": str(repo), "source": "github"},
+    ).status_code == 200
+    raw = {
+        "number": 21, "title": "待审核需求", "body": "### 背景\n\n需要评审的说明",
+        "state": "open", "labels": [{"name": "priority:medium"}], "assignees": [],
+        "html_url": "https://github.com/acme/demo/issues/21",
+        "created_at": "2026-12-17T08:00:00Z",
+        "updated_at": "2026-12-17T09:00:00Z",
+    }
+
+    def pull_issues(conn, repo_path, remote="upstream"):
+        return {
+            "repository": {"full_name": "acme/demo", "html_url": "https://github.com/acme/demo"},
+            "issues": [github_issues.normalize_issue(raw, "acme/demo")],
+        }
+
+    monkeypatch.setattr(github_issues, "pull_issues", pull_issues)
+    synced = client.post("/api/kanban/github/sync", json={})
+    assert synced.status_code == 200, synced.text
+    card = next(
+        item for item in client.get("/api/kanban", params={"repo": str(repo)}).json()
+        if item["github_number"] == 21
+    )
+    assert card["status"] == "pending_review"
+    assert card["detail"] == raw["body"]
+
+    blocked_path = tmp_path / "pending-review-worktree"
+    blocked = client.post(f"/api/kanban/{card['id']}/claim", json={
+        "path": str(blocked_path), "branch": "feat/pending-review",
+    })
+    assert blocked.status_code == 409
+    assert not blocked_path.exists()
+
+    denied = {
+        "allowed": False, "login": "octocat", "permission": "read",
+        "role_name": "read", "reason": github_issues.REVIEW_DENIED_REASON,
+    }
+    monkeypatch.setattr(github_issues, "review_permission", lambda *args, **kwargs: dict(denied))
+    permission = client.get("/api/kanban/review-permission", params={"repo": str(repo)})
+    assert permission.status_code == 200
+    assert permission.json()["allowed"] is False
+    assert client.post(f"/api/kanban/{card['id']}/approve").status_code == 403
+    assert client.patch(
+        f"/api/kanban/{card['id']}", json={"status": "backlog"},
+    ).status_code == 403
+    assert client.patch(
+        f"/api/kanban/{card['id']}", json={"status": "doing"},
+    ).status_code == 409
+    stored = next(
+        item for item in client.get("/api/kanban", params={"repo": str(repo)}).json()
+        if item["id"] == card["id"]
+    )
+    assert stored["status"] == "pending_review"
+
+    allowed = {
+        "allowed": True, "login": "octocat", "permission": "write",
+        "role_name": "write", "reason": "当前账号具备仓库写权限，可通过评审。",
+    }
+    monkeypatch.setattr(github_issues, "review_permission", lambda *args, **kwargs: dict(allowed))
+    updates = []
+
+    def update_issue(conn, repo_path, card_data, remote="upstream"):
+        updates.append(dict(card_data))
+        return github_issues.normalize_issue({
+            **raw,
+            "labels": [{"name": "fp:approved"}, {"name": "priority:medium"}],
+            "updated_at": "2026-12-17T10:00:00Z",
+        }, "acme/demo")
+
+    monkeypatch.setattr(github_issues, "update_issue", update_issue)
+    approved = client.post(f"/api/kanban/{card['id']}/approve")
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["status"] == "backlog"
+    assert updates[-1]["status"] == "backlog"
+    assert client.post(f"/api/kanban/{card['id']}/approve").status_code == 409
+
+    raw.update({
+        "labels": [{"name": "fp:approved"}, {"name": "priority:medium"}],
+        "updated_at": "2026-12-17T10:00:00Z",
+    })
+    resynced = client.post("/api/kanban/github/sync", json={})
+    assert resynced.status_code == 200, resynced.text
+    refreshed = next(
+        item for item in client.get("/api/kanban", params={"repo": str(repo)}).json()
+        if item["id"] == card["id"]
+    )
+    assert refreshed["status"] == "backlog"
+    assert client.patch(
+        f"/api/kanban/{card['id']}", json={"status": "pending_review"},
+    ).status_code == 409
+
+    raw.update({
+        "labels": [{"name": "priority:medium"}],
+        "updated_at": "2026-12-17T11:00:00Z",
+    })
+    assert client.post("/api/kanban/github/sync", json={}).status_code == 200
+    revoked = next(
+        item for item in client.get("/api/kanban", params={"repo": str(repo)}).json()
+        if item["id"] == card["id"]
+    )
+    assert revoked["status"] == "pending_review"
 
 
 def test_github_board_settings_report_selected_remote_target(api_service, tmp_path):
@@ -1155,7 +1275,7 @@ def test_github_board_claim_assigns_current_user_before_worktree(
     client.put("/api/kanban/settings", json={"repo": str(repo), "source": "github"})
     raw = {
         "number": 9, "title": "领取测试", "body": "", "state": "open",
-        "labels": [{"name": "priority:medium"}], "assignees": [],
+        "labels": [{"name": "fp:approved"}, {"name": "priority:medium"}], "assignees": [],
         "html_url": "https://github.com/acme/demo/issues/9",
         "created_at": "2026-12-17T08:00:00Z",
         "updated_at": "2026-12-17T09:00:00Z",
@@ -1208,7 +1328,7 @@ def test_github_board_claim_resumes_current_users_partial_claim(
     raw = {
         "number": 11, "title": "恢复已领取的 GitHub 需求", "body": "",
         "state": "open",
-        "labels": [{"name": "priority:medium"}], "assignees": [],
+        "labels": [{"name": "fp:approved"}, {"name": "priority:medium"}], "assignees": [],
         "html_url": "https://github.com/acme/demo/issues/11",
         "created_at": "2026-12-17T08:00:00Z",
         "updated_at": "2026-12-17T09:00:00Z",
@@ -1285,7 +1405,7 @@ def test_github_board_claim_rejects_remote_claim_and_refreshes_local(
     client.put("/api/kanban/settings", json={"repo": str(repo), "source": "github"})
     raw = {
         "number": 10, "title": "远端已被领取", "body": "", "state": "open",
-        "labels": [{"name": "priority:medium"}], "assignees": [],
+        "labels": [{"name": "fp:approved"}, {"name": "priority:medium"}], "assignees": [],
         "html_url": "https://github.com/acme/demo/issues/10",
         "created_at": "2026-12-17T08:00:00Z",
         "updated_at": "2026-12-17T09:00:00Z",
@@ -1391,7 +1511,11 @@ def test_github_board_decomposition_creates_issues(api_service, tmp_path, monkey
         return github_issues.normalize_issue({
             "number": number, "title": card["title"], "body": card["detail"],
             "state": "open",
-            "labels": [{"name": "priority:medium"}, *[{"name": tag} for tag in card["tags"]]],
+            "labels": [
+                {"name": "fp:approved"},
+                {"name": "priority:medium"},
+                *[{"name": tag} for tag in card["tags"]],
+            ],
             "assignees": [],
             "html_url": f"https://github.com/acme/demo/issues/{number}",
             "created_at": "2026-12-17T08:00:00Z",

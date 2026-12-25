@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import json
 import subprocess
 import os
@@ -20,6 +21,7 @@ import main_agents
 import github_pr
 import github_issues
 import harness
+import sqlite_runtime
 from main import create_app
 
 
@@ -1974,3 +1976,315 @@ def test_repo_lock_git_hooks_and_compare_and_swap(tmp_path, monkeypatch, require
     monkeypatch.setattr(conflict_repo_lock, "_push", replace_before_stale_delete)
     conflict_repo_lock.release_after_merge(winner, owner)
     assert conflict_repo_lock.current(successor) == next_owner
+
+
+def test_merge_releases_sqlite_lock_before_issue_sync(
+    tmp_path, monkeypatch, requirement_lock_remote,
+):
+    client = _client(tmp_path)
+    root, worktree = _repo(tmp_path)
+    requirement_id = _requirement(client, root, worktree)
+    session = client.post(
+        f"/api/workbench/conflict-agents/from-requirement/{requirement_id}"
+    ).json()["session"]
+    _verified(client, session["id"], root, requirement_lock_remote)
+    with client.app.state.connect() as conn:
+        conn.execute(
+            "UPDATE requirement SET source='github',github_number=73 "
+            "WHERE id=?",
+            (requirement_id,),
+        )
+        conn.commit()
+
+    monkeypatch.setattr(
+        conflict_agent.github_pr,
+        "merge_pull",
+        lambda *args, **kwargs: {
+            "merged": True,
+            "worktree_cleanup": {"deleted": False},
+            "pull": {"html_url": "https://github.test/pr/42"},
+        },
+    )
+    syncing = threading.Event()
+    release = threading.Event()
+
+    def blocking_issue_sync(conn, repo, card, *, remote="upstream"):
+        syncing.set()
+        assert release.wait(5)
+        return {
+            "github_updated_at": "2026-12-25T00:00:00+00:00",
+            "github_url": "https://github.test/issues/73",
+        }
+
+    monkeypatch.setattr(kanban.github_issues, "update_issue", blocking_issue_sync)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(
+            client.post,
+            f"/api/workbench/conflict-agents/sessions/{session['id']}/merge",
+            json={"method": "merge"},
+        )
+        assert syncing.wait(5)
+        try:
+            with sqlite3.connect(tmp_path / "conflict.sqlite3", timeout=0.2) as other:
+                other.execute(
+                    "UPDATE requirement SET detail=? WHERE id=?",
+                    ("concurrent write", requirement_id),
+                )
+                other.commit()
+        finally:
+            release.set()
+        response = future.result(timeout=10)
+    assert response.status_code == 200, response.text
+    assert response.json()["session"]["pr_state"] == "merged"
+
+
+def test_merge_waits_for_github_without_sqlite_write_transaction(
+    tmp_path, monkeypatch, requirement_lock_remote,
+):
+    client = _client(tmp_path)
+    root, worktree = _repo(tmp_path)
+    requirement_id = _requirement(client, root, worktree)
+    session = client.post(
+        f"/api/workbench/conflict-agents/from-requirement/{requirement_id}"
+    ).json()["session"]
+    _verified(client, session["id"], root, requirement_lock_remote)
+    merging = threading.Event()
+    release = threading.Event()
+
+    def blocking_merge(conn, number, body, **kwargs):
+        assert not conn.in_transaction
+        merging.set()
+        assert release.wait(5)
+        return {
+            "merged": True,
+            "worktree_cleanup": {"deleted": False},
+            "pull": {"html_url": f"https://github.test/pr/{number}"},
+        }
+
+    monkeypatch.setattr(conflict_agent.github_pr, "merge_pull", blocking_merge)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(
+            client.post,
+            f"/api/workbench/conflict-agents/sessions/{session['id']}/merge",
+            json={"method": "merge"},
+        )
+        assert merging.wait(5)
+        try:
+            with sqlite3.connect(tmp_path / "conflict.sqlite3", timeout=0.2) as other:
+                other.execute(
+                    "UPDATE requirement SET detail=? WHERE id=?",
+                    ("concurrent while merging", requirement_id),
+                )
+                other.commit()
+        finally:
+            release.set()
+        response = future.result(timeout=10)
+    assert response.status_code == 200, response.text
+
+
+def test_remote_worktree_preparation_commits_before_git_fetch(tmp_path, monkeypatch):
+    db = sqlite_runtime.connect(":memory:", operation="测试远端工作树准备")
+    conflict_agent._init(db)
+    now = "2026-12-25T00:00:00+00:00"
+    db.execute(
+        """INSERT INTO wb_conflict_session(
+               id,requirement_id,source_kind,repo_root,pr_number,base_branch,created,updated
+           ) VALUES(?,?,?,?,?,?,?,?)""",
+        ("sid", "github:owner/repo#7", "github_pr", str(tmp_path), 7, "main", now, now),
+    )
+    db.commit()
+    session = dict(db.execute(
+        "SELECT * FROM wb_conflict_session WHERE id='sid'",
+    ).fetchone())
+    seen = {}
+
+    monkeypatch.setattr(
+        conflict_agent.github_pr,
+        "_workspace",
+        lambda repo, require_upstream=False: {
+            "path": tmp_path,
+            "origin": {"full_name": "owner/repo"},
+        },
+    )
+
+    def fake_fetch(root, workspace, pull):
+        seen["in_transaction"] = db.in_transaction
+        return "upstream", "refs/pull/7/head", "a" * 40, "a" * 40
+
+    monkeypatch.setattr(conflict_agent, "_fetch_pull_head", fake_fetch)
+    monkeypatch.setattr(conflict_agent, "_unique_conflict_branch", lambda root, number: "conflict/pr-7")
+    monkeypatch.setattr(conflict_agent, "_unique_worktree_path", lambda root, pull: tmp_path / "wt")
+    monkeypatch.setattr(
+        conflict_agent.git_tree,
+        "create_worktree",
+        lambda **kwargs: {"path": str(tmp_path / "wt")},
+    )
+    monkeypatch.setattr(
+        conflict_agent,
+        "_session",
+        lambda conn, sid: dict(conn.execute(
+            "SELECT * FROM wb_conflict_session WHERE id=?", (sid,),
+        ).fetchone()),
+    )
+
+    db.execute("UPDATE wb_conflict_session SET requirement_title='pending' WHERE id='sid'")
+    assert db.in_transaction
+    result = conflict_agent._ensure_remote_worktree(db, session)
+
+    assert result["worktree_path"] == str(tmp_path / "wt")
+    assert seen == {"in_transaction": False}
+    db.close()
+
+
+def test_conflict_agent_releases_pending_write_before_isolated_cli_copy(monkeypatch):
+    db = sqlite_runtime.connect(":memory:", operation="测试冲突 CLI 启动")
+    conflict_agent._init(db)
+    session = {
+        "id": "sid",
+        "worktree_path": "unused",
+        "external_session_id": "",
+        "external_session_cli": "",
+        "batch_id": "",
+    }
+    monkeypatch.setattr(conflict_agent, "_build_conflict_prompt", lambda *args, **kwargs: "prompt")
+    monkeypatch.setattr(conflict_agent, "_build_env_overrides", lambda *args: {})
+
+    @contextmanager
+    def isolated(conn, lease, current, report):
+        assert not conn.in_transaction
+        raise RuntimeError("stop after release check")
+        yield
+
+    monkeypatch.setattr(conflict_agent.conflict_cli_workspace, "isolated", isolated)
+
+    db.execute(
+        """INSERT INTO wb_conflict_event(id,session_id,kind,title,detail,data,created)
+           VALUES('e1','sid','progress','pending','','{}','now')""",
+    )
+    assert db.in_transaction
+    with pytest.raises(RuntimeError, match="stop after release check"):
+        conflict_agent._invoke_conflict_agent(
+            db, SimpleNamespace(version=1), session, {}, None, "",
+            repair=False,
+            cfg={"provider_mode": "official", "provider_id": ""},
+            cli="codex", model="", effort="",
+            on_process=None, is_cancelled=lambda: False,
+        )
+    db.close()
+
+
+def test_merge_recovers_when_github_already_merged_and_main_advanced(
+    tmp_path, monkeypatch, requirement_lock_remote,
+):
+    client = _client(tmp_path)
+    root, worktree = _repo(tmp_path)
+    requirement_id = _requirement(client, root, worktree)
+    session = client.post(
+        f"/api/workbench/conflict-agents/from-requirement/{requirement_id}"
+    ).json()["session"]
+    _verified(client, session["id"], root, requirement_lock_remote)
+    with client.app.state.connect() as conn:
+        tip = conn.execute(
+            "SELECT pr_head_sha FROM wb_conflict_session WHERE id=?",
+            (session["id"],),
+        ).fetchone()[0]
+
+    (root / "advanced.txt").write_text("remote merge\n", encoding="utf-8")
+    _git(root, "add", "advanced.txt")
+    _git(root, "commit", "-m", "simulate GitHub merge")
+    _git(root, "push", str(requirement_lock_remote), "main")
+
+    merged_calls = []
+
+    def unexpected_merge(*args, **kwargs):
+        merged_calls.append(args)
+        raise AssertionError("already merged PR must not be merged again")
+
+    monkeypatch.setattr(conflict_agent.github_pr, "merge_pull", unexpected_merge)
+    monkeypatch.setattr(
+        conflict_agent.github_pr,
+        "get_pull",
+        lambda *args, **kwargs: {
+            "pull": {
+                "number": 42,
+                "html_url": "https://github.test/pr/42",
+                "merged": True,
+                "state": "closed",
+                "head": {
+                    "ref": "feature/conflict",
+                    "sha": tip,
+                    "repo": {"full_name": "owner/repo"},
+                },
+                "base": {"ref": "main"},
+                "merge_commit_sha": "f" * 40,
+            },
+        },
+    )
+
+    response = client.post(
+        f"/api/workbench/conflict-agents/sessions/{session['id']}/merge",
+        json={"method": "merge"},
+    )
+    assert response.status_code == 200, response.text
+    assert merged_calls == []
+    assert response.json()["session"]["pr_state"] == "merged"
+    assert response.json()["session"]["status"] == "completed"
+    assert response.json()["session"]["last_error"] == ""
+    requirement = client.get("/api/kanban").json()[0]
+    assert requirement["status"] == "done"
+    assert requirement["pr_state"] == "merged"
+
+
+def test_merge_recovers_after_github_merge_succeeds_and_local_write_fails(
+    tmp_path, monkeypatch, requirement_lock_remote,
+):
+    client = _client(tmp_path)
+    root, worktree = _repo(tmp_path)
+    requirement_id = _requirement(client, root, worktree)
+    session = client.post(
+        f"/api/workbench/conflict-agents/from-requirement/{requirement_id}"
+    ).json()["session"]
+    _verified(client, session["id"], root, requirement_lock_remote)
+    state = {"merged": False, "merge_attempts": 0}
+
+    def unstable_merge(conn, number, body, **kwargs):
+        if not state["merged"]:
+            state["merge_attempts"] += 1
+            state["merged"] = True
+            raise sqlite3.OperationalError("simulated local merge write failure")
+        return {
+            "merged": True,
+            "recovered": True,
+            "worktree_cleanup": {"deleted": False},
+            "pull": {"html_url": f"https://github.test/pr/{number}"},
+        }
+
+    monkeypatch.setattr(conflict_agent.github_pr, "merge_pull", unstable_merge)
+    with pytest.raises(sqlite3.OperationalError, match="simulated local merge write failure"):
+        client.post(
+            f"/api/workbench/conflict-agents/sessions/{session['id']}/merge",
+            json={"method": "merge"},
+        )
+    with client.app.state.connect() as conn:
+        pending = dict(conn.execute(
+            "SELECT status,pr_state,repo_lock_held FROM wb_conflict_session WHERE id=?",
+            (session["id"],),
+        ).fetchone())
+    assert pending == {
+        "status": "awaiting_acceptance",
+        "pr_state": "open",
+        "repo_lock_held": 0,
+    }
+
+    recovered = client.post(
+        f"/api/workbench/conflict-agents/sessions/{session['id']}/merge",
+        json={"method": "merge"},
+    )
+    assert recovered.status_code == 200, recovered.text
+    assert state["merge_attempts"] == 1
+    assert recovered.json()["merge"]["result"]["recovered"] is True
+    assert recovered.json()["session"]["pr_state"] == "merged"
+    assert recovered.json()["session"]["status"] == "completed"
+    requirement = client.get("/api/kanban").json()[0]
+    assert requirement["status"] == "done"
+    assert requirement["pr_state"] == "merged"

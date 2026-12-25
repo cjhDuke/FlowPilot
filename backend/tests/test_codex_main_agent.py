@@ -705,6 +705,48 @@ def test_codex_main_turn_times_out_and_interrupts(tmp_path):
     )
 
 
+def test_codex_main_turn_has_no_total_timeout_by_default(tmp_path):
+    worktree = tmp_path.resolve()
+    stdout = BlockingStdout(lines(
+        {"id": 1, "result": {}},
+        {"id": 2, "result": thread_result(worktree)},
+        {"id": 3, "result": {"turn": {"id": "turn-1"}}},
+    ).splitlines(keepends=True))
+    stdin = ReactiveStdin(stdout)
+    process = FakeProcess(stdout, stdin)
+
+    def finish():
+        stdout.feed({
+            "method": "turn/completed",
+            "params": {
+                "threadId": "thread-main",
+                "turn": {
+                    "id": "turn-1",
+                    "status": "completed",
+                    "items": [{"type": "agentMessage", "text": "完成"}],
+                },
+            },
+        })
+
+    timer = threading.Timer(0.1, finish)
+    timer.start()
+    try:
+        result = codex_main_agent.run_turn(
+            worktree=str(worktree),
+            mode="readonly",
+            developer_instructions="rules",
+            user_input="无限时执行测试",
+            tools=[],
+            binary="fake-codex",
+            process_factory=lambda *args, **kwargs: process,
+        )
+    finally:
+        timer.cancel()
+
+    assert result["reply"] == "完成"
+    assert not any(item.get("method") == "turn/interrupt" for item in stdin.messages)
+
+
 def test_codex_main_turn_syncs_user_choice_and_keeps_inline_question_options(tmp_path):
     worktree = tmp_path.resolve()
     script = FakeProcess(io.BytesIO(lines(
