@@ -18,6 +18,7 @@ import github_pr
 import git_tree
 import providers
 import attachments
+import github_issue_attachments
 import requirement_attachments
 import sqlite_runtime
 
@@ -383,7 +384,13 @@ def update_requirement_pr(conn, item_id: str, *, status: str | None = None,
                 repo = (current.get("project_repo") or current.get("repo") or get_board_settings(conn)["repo"]).strip()
                 remote = board_github_remote(conn, repo)
                 try:
-                    synced = github_issues.update_issue(conn, repo, {**current, "status": status}, remote=remote)
+                    synced = github_issues.update_issue(
+                        conn,
+                        repo,
+                        {**current, "status": status},
+                        remote=remote,
+                        detail_changed=False,
+                    )
                 except Exception:
                     # Local PR acceptance must succeed even when GitHub is unavailable.
                     synced = {}
@@ -449,6 +456,29 @@ def _attach_lists(conn, items):
     for item in items:
         item["attachments"] = grouped.get(item["id"], [])
     return items
+
+
+def _sync_card_github_attachments(
+    conn,
+    card,
+    *,
+    upload_pending=False,
+    known_refs=None,
+):
+    if card.get("source") != "github" or not card.get("github_number"):
+        return None
+    project_repo = str(card.get("project_repo") or "").strip()
+    target = project_repo or get_board_settings(conn)["repo"].strip()
+    if not target:
+        return None
+    return github_issue_attachments.sync_issue_attachments(
+        conn,
+        target,
+        card,
+        remote=board_github_remote(conn, target),
+        upload_pending=upload_pending,
+        known_refs=known_refs,
+    )
 
 
 def _next_position(conn, status):
@@ -1169,6 +1199,7 @@ def _create_card_record(conn, body):
                 approved_card = github_issues.update_issue(
                     conn, repo, {**card, "status": "backlog", "assignee": ""},
                     remote=remote,
+                    detail_changed=False,
                 )
                 if approved_card.get("status") == "backlog":
                     card = approved_card
@@ -1301,6 +1332,23 @@ def sync_github_board(connect, repo="", *, require_github=True):
                 result = github_issues.pull_issues(conn, target, remote=remote)
                 set_github_repo(conn, target, result["repository"].get("full_name"))
                 summary = save_github_cards(conn, target, result["issues"])
+                for card in result["issues"]:
+                    local_card = {**card, "project_repo": target}
+                    try:
+                        github_issue_attachments.sync_issue_attachments(
+                            conn,
+                            target,
+                            local_card,
+                            remote=remote,
+                            upload_pending=require_github,
+                        )
+                    except (
+                        github_pr.GitHubError,
+                        git_tree.GitError,
+                        ValueError,
+                        OSError,
+                    ):
+                        continue
         except (github_pr.GitHubError, git_tree.GitError) as error:
             _raise_github(error)
     info = result["repository"]
@@ -1448,7 +1496,17 @@ def register(app, connect):
                         prepared,
                     )
                 card = dict(card)
-                card["attachments"] = requirement_attachments.public_items(stored)
+                if stored:
+                    _sync_card_github_attachments(
+                        conn,
+                        card,
+                        upload_pending=True,
+                        known_refs=[],
+                    )
+                card["attachments"] = requirement_attachments.list_for_requirement(
+                    conn,
+                    card["id"],
+                )
         except Exception:
             for record in stored:
                 requirement_attachments.remove_file(record)
@@ -1516,16 +1574,36 @@ def register(app, connect):
         try:
             with connect() as conn:
                 row = conn.execute(
-                    "SELECT id FROM requirement WHERE id=? AND deleted_at=''",
+                    "SELECT * FROM requirement WHERE id=? AND deleted_at=''",
                     (item_id,),
                 ).fetchone()
                 if row is None:
                     raise HTTPException(404, "需求不存在")
-                saved = requirement_attachments.save_many(conn, item_id, payloads)
+                saved_records = requirement_attachments.save_many_records(
+                    conn,
+                    item_id,
+                    payloads,
+                )
+                card = _row(row)
+                if saved_records:
+                    _sync_card_github_attachments(
+                        conn,
+                        card,
+                        upload_pending=True,
+                    )
+                refreshed = [
+                    requirement_attachments.get_record(conn, item_id, record["id"])
+                    for record in saved_records
+                ]
+                saved = requirement_attachments.public_items(
+                    [record for record in refreshed if record is not None]
+                )
         except requirement_attachments.AttachmentTooLarge as exc:
             raise HTTPException(413, str(exc)) from None
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
+        except github_pr.GitHubError as exc:
+            _raise_github(exc)
         return {
             "attachments": saved,
             "attachment": saved[0] if saved else None,
@@ -1570,14 +1648,35 @@ def register(app, connect):
     def delete_attachment(item_id: str, attachment_id: str):
         with connect() as conn:
             parent = conn.execute(
-                "SELECT id FROM requirement WHERE id=? AND deleted_at=''",
+                "SELECT * FROM requirement WHERE id=? AND deleted_at=''",
                 (item_id,),
             ).fetchone()
             if parent is None:
                 raise HTTPException(404, "需求不存在")
-            record = requirement_attachments.delete_record(conn, item_id, attachment_id)
-        if record is None:
-            raise HTTPException(404, "附件不存在")
+            record = requirement_attachments.get_record(conn, item_id, attachment_id)
+            if record is None:
+                raise HTTPException(404, "附件不存在")
+            card = _row(parent)
+            if card.get("source") == "github":
+                repo = str(card.get("project_repo") or "").strip()
+                if not repo:
+                    repo = get_board_settings(conn)["repo"].strip()
+                if repo:
+                    try:
+                        github_issue_attachments.delete_remote_attachment(
+                            conn,
+                            repo,
+                            card,
+                            record,
+                            remote=board_github_remote(conn, repo),
+                        )
+                    except github_issue_attachments.InlineAttachmentError as exc:
+                        raise HTTPException(409, str(exc)) from None
+                    except (github_pr.GitHubError, git_tree.GitError) as exc:
+                        _raise_github(exc)
+                    except ValueError as exc:
+                        raise HTTPException(409, str(exc)) from None
+            requirement_attachments.delete_record(conn, item_id, attachment_id)
         requirement_attachments.remove_file(record)
         return {"deleted": True, "id": attachment_id}
 
@@ -1666,6 +1765,10 @@ def register(app, connect):
                 merged["title"] != current["title"]
                 or merged["detail"] != current["detail"]
             )
+            detail_changed = (
+                body.detail is not None
+                and body.detail.strip() != current["detail"]
+            )
             approve_transition = (
                 current["status"] == "pending_review" and status == "backlog"
             )
@@ -1700,6 +1803,7 @@ def register(app, connect):
                             )
                         synced = github_issues.update_issue(
                             conn, repo, {**current, **merged}, remote=remote,
+                            detail_changed=detail_changed,
                         )
                     except (github_pr.GitHubError, git_tree.GitError) as error:
                         _raise_github(error)
@@ -1755,6 +1859,7 @@ def register(app, connect):
                 github_issues.record_approval(conn, repo, card, remote=remote)
                 synced = github_issues.update_issue(
                     conn, repo, {**card, "status": "backlog", "assignee": ""}, remote=remote,
+                    detail_changed=False,
                 )
             except (github_pr.GitHubError, git_tree.GitError) as error:
                 _raise_github(error)

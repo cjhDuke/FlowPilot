@@ -1022,7 +1022,7 @@ def test_github_board_pending_review_approval_flow(api_service, tmp_path, monkey
         approvals.append(dict(card_data))
         return {"id": 1}
 
-    def update_issue(conn, repo_path, card_data, remote="upstream"):
+    def update_issue(conn, repo_path, card_data, remote="upstream", **kwargs):
         updates.append(dict(card_data))
         return github_issues.normalize_issue({
             **raw,
@@ -1198,7 +1198,7 @@ def test_github_board_writes_go_through_issue_api(api_service, tmp_path, monkeyp
         approvals.append(dict(card))
         return {"id": 1}
 
-    def approve_update(conn, repo_path, card, remote="upstream"):
+    def approve_update(conn, repo_path, card, remote="upstream", **kwargs):
         return github_issues.normalize_issue({
             "number": 5, "title": card["title"], "body": card["detail"], "state": "open",
             "labels": [{"name": "fp:approved"}, {"name": "priority:medium"}],
@@ -1223,7 +1223,7 @@ def test_github_board_writes_go_through_issue_api(api_service, tmp_path, monkeyp
 
     updates = []
 
-    def update_issue(conn, repo_path, card_data, remote="upstream"):
+    def update_issue(conn, repo_path, card_data, remote="upstream", **kwargs):
         updates.append(card_data)
         approved = card_data["status"] == "backlog"
         status_label = "fp:approved" if approved else "fp:ready"
@@ -1463,7 +1463,7 @@ def test_github_board_claim_assigns_current_user_before_worktree(
     updates = []
     monkeypatch.setattr(github_issues, "current_login", lambda conn: "octocat")
 
-    def update_issue(conn, repo_path, card_data, remote="upstream"):
+    def update_issue(conn, repo_path, card_data, remote="upstream", **kwargs):
         updates.append(card_data)
         return github_issues.normalize_issue({
             "number": 9, "title": card_data["title"], "body": card_data["detail"],
@@ -1536,7 +1536,7 @@ def test_github_board_claim_resumes_current_users_partial_claim(
     monkeypatch.setattr(
         github_issues,
         "update_issue",
-        lambda conn, repo_path, card_data, remote="upstream":
+        lambda conn, repo_path, card_data, remote="upstream", **kwargs:
             updates.append(card_data) or github_issues.normalize_issue(
                 claimed_raw, "acme/demo",
             ),
@@ -1700,7 +1700,7 @@ def test_github_board_decomposition_creates_issues(api_service, tmp_path, monkey
         approvals.append(dict(card))
         return {"id": len(approvals)}
 
-    def update_issue(conn, repo_path, card, remote="upstream"):
+    def update_issue(conn, repo_path, card, remote="upstream", **kwargs):
         return github_issues.normalize_issue({
             "number": card["github_number"], "title": card["title"], "body": card["detail"],
             "state": "open",

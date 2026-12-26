@@ -835,7 +835,15 @@ export function createKanban(React, glass, request, Choice) {
         setCards(current => current?.map(card => card.id === targetId
           ? {...card, attachments: [...(card.attachments || []), ...items]}
           : card) || current)
-        setNotice(`已上传 ${items.length} 个附件。`)
+        const syncErrors = items.filter(item => item.sync_error)
+        setNotice(syncErrors.length
+          ? `已上传 ${items.length} 个附件，其中 ${syncErrors.length} 个未同步到 GitHub。`
+          : `已上传 ${items.length} 个附件。`)
+        if (syncErrors.length) {
+          setAttachmentError(syncErrors
+            .map(item => `${item.filename}：${item.sync_error}`)
+            .join('；'))
+        }
       } catch (problem) {
         setAttachmentError(problem?.message || String(problem))
       } finally {
@@ -872,6 +880,10 @@ export function createKanban(React, glass, request, Choice) {
 
     async function removeAttachment(attachment) {
       if (attachmentBusy || busy) return
+      if (attachment.can_delete === false) {
+        setAttachmentError('该图片直接写入 GitHub Issue 正文，请到 GitHub 中移除。')
+        return
+      }
       if (!editing?.id) {
         removePendingAttachment(attachment.id)
         return
@@ -1385,11 +1397,30 @@ export function createKanban(React, glass, request, Choice) {
                       download: attachmentsItem.filename,
                       title: `下载附件：${attachmentsItem.filename}`,
                     }, attachmentsItem.filename),
-              h('span', null, formatFileSize(attachmentsItem.size_bytes)
+              h('span', {
+                title: attachmentsItem.sync_error || undefined,
+                'aria-label': attachmentsItem.sync_error
+                  ? `GitHub 同步失败：${attachmentsItem.sync_error}`
+                  : undefined,
+              }, formatFileSize(attachmentsItem.size_bytes)
                 + (attachmentsItem.summary?.width
                   ? ` · ${attachmentsItem.summary.width}×${attachmentsItem.summary.height}`
                   : '')
-                + (isPending ? ' · 待上传' : ''))),
+                + (isPending ? ' · 待上传' : '')
+                + (attachmentsItem.sync_status === 'error'
+                  ? ' · GitHub 同步失败'
+                  : attachmentsItem.remote_url
+                    ? (attachmentsItem.sync_status === 'pending'
+                      ? ' · 待同步 GitHub'
+                      : ' · 已同步 GitHub')
+                    : ''),
+                attachmentsItem.remote_url && h('a', {
+                  href: attachmentsItem.remote_url,
+                  target: '_blank',
+                  rel: 'noopener noreferrer',
+                  title: '在 GitHub 查看附件',
+                  onClick: event => event.stopPropagation(),
+                }, ' 查看'))),
             !isPending && h('a', {
               className: 'kanban-attachment-download',
               href: attachmentsItem.url + '?download=1',
@@ -1400,11 +1431,15 @@ export function createKanban(React, glass, request, Choice) {
             h('button', {
               type: 'button',
               className: 'kanban-attachment-remove',
-              disabled: locked,
-              title: isPending ? '移除待上传附件' : '删除附件',
-              'aria-label': isPending
-                ? `移除待上传附件：${attachmentsItem.filename}`
-                : `删除附件：${attachmentsItem.filename}`,
+              disabled: locked || attachmentsItem.can_delete === false,
+              title: attachmentsItem.can_delete === false
+                ? 'GitHub Issue 正文图片请在 GitHub 中移除'
+                : isPending ? '移除待上传附件' : '删除附件',
+              'aria-label': attachmentsItem.can_delete === false
+                ? `请在 GitHub 中移除正文图片：${attachmentsItem.filename}`
+                : isPending
+                  ? `移除待上传附件：${attachmentsItem.filename}`
+                  : `删除附件：${attachmentsItem.filename}`,
               onClick: () => removeAttachment(attachmentsItem),
             }, icons.trash))
           }))

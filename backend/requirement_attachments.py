@@ -32,6 +32,16 @@ IMAGE_FORMATS = {
     ".webp": "WEBP",
     ".gif": "GIF",
 }
+REMOTE_COLUMNS = {
+    "source": "TEXT NOT NULL DEFAULT 'local'",
+    "remote_kind": "TEXT NOT NULL DEFAULT ''",
+    "remote_repo": "TEXT NOT NULL DEFAULT ''",
+    "remote_id": "TEXT NOT NULL DEFAULT ''",
+    "remote_name": "TEXT NOT NULL DEFAULT ''",
+    "remote_url": "TEXT NOT NULL DEFAULT ''",
+    "sync_status": "TEXT NOT NULL DEFAULT 'local'",
+    "sync_error": "TEXT NOT NULL DEFAULT ''",
+}
 
 
 class AttachmentTooLarge(ValueError):
@@ -55,9 +65,22 @@ def init(conn: sqlite3.Connection) -> None:
             created TEXT NOT NULL
         )"""
     )
+    columns = {
+        str(row["name"])
+        for row in conn.execute("PRAGMA table_info(requirement_attachment)").fetchall()
+    }
+    for name, definition in REMOTE_COLUMNS.items():
+        if name not in columns:
+            conn.execute(
+                f"ALTER TABLE requirement_attachment ADD COLUMN {name} {definition}"
+            )
     conn.execute(
         """CREATE INDEX IF NOT EXISTS requirement_attachment_item
            ON requirement_attachment(requirement_id,created)"""
+    )
+    conn.execute(
+        """CREATE INDEX IF NOT EXISTS requirement_attachment_remote
+           ON requirement_attachment(requirement_id,remote_name,remote_url)"""
     )
 
 
@@ -85,9 +108,17 @@ def _public_item(row: sqlite3.Row | dict) -> dict:
         summary = json.loads(item.pop("summary_json", "{}") or "{}")
     except (TypeError, ValueError, json.JSONDecodeError):
         summary = {}
+    for name, definition in REMOTE_COLUMNS.items():
+        if name not in item:
+            item[name] = (
+                "local"
+                if name in {"source", "sync_status"}
+                else ""
+            )
     item["summary"] = summary if isinstance(summary, dict) else {}
     item.pop("storage_path", None)
     item["is_image"] = item.get("kind") == "image"
+    item["can_delete"] = item.get("source") != "github-inline"
     requirement_id = quote(str(item.get("requirement_id") or ""), safe="")
     attachment_id = quote(str(item.get("id") or ""), safe="")
     item["url"] = f"/api/kanban/{requirement_id}/attachments/{attachment_id}/content"
@@ -134,6 +165,46 @@ def get_record(
         (attachment_id, requirement_id),
     ).fetchone()
     return dict(row) if row else None
+
+
+def list_records_for_requirement(
+    conn: sqlite3.Connection,
+    requirement_id: str,
+) -> list[dict]:
+    rows = conn.execute(
+        """SELECT * FROM requirement_attachment
+           WHERE requirement_id=? ORDER BY created,rowid""",
+        (requirement_id,),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def find_remote_record(
+    conn: sqlite3.Connection,
+    requirement_id: str,
+    *,
+    remote_name: str = "",
+    remote_url: str = "",
+) -> dict | None:
+    if remote_name:
+        row = conn.execute(
+            """SELECT * FROM requirement_attachment
+               WHERE requirement_id=? AND remote_name=?
+               ORDER BY created,rowid LIMIT 1""",
+            (requirement_id, remote_name),
+        ).fetchone()
+        if row is not None:
+            return dict(row)
+    if remote_url:
+        row = conn.execute(
+            """SELECT * FROM requirement_attachment
+               WHERE requirement_id=? AND remote_url=?
+               ORDER BY created,rowid LIMIT 1""",
+            (requirement_id, remote_url),
+        ).fetchone()
+        if row is not None:
+            return dict(row)
+    return None
 
 
 def count_for_requirement(conn: sqlite3.Connection, requirement_id: str) -> int:
@@ -203,8 +274,12 @@ def _persist(
     requirement_id: str,
     validated: dict,
     content: bytes,
+    *,
+    attachment_id: str | None = None,
+    remote: dict | None = None,
 ) -> dict:
-    attachment_id = f"reqatt_{uuid4().hex[:16]}"
+    attachment_id = attachment_id or f"reqatt_{uuid4().hex[:16]}"
+    remote = remote or {}
     base = _get_base_dir()
     owner = hashlib.sha256(requirement_id.encode("utf-8")).hexdigest()[:24]
     attachment_dir = _safe_resolve(base, owner, attachment_id)
@@ -219,13 +294,22 @@ def _persist(
         "summary_json": json.dumps(validated["summary"], ensure_ascii=False),
         "storage_path": str(file_path),
         "created": created,
+        "source": str(remote.get("source") or "local"),
+        "remote_kind": str(remote.get("remote_kind") or ""),
+        "remote_repo": str(remote.get("remote_repo") or ""),
+        "remote_id": str(remote.get("remote_id") or ""),
+        "remote_name": str(remote.get("remote_name") or ""),
+        "remote_url": str(remote.get("remote_url") or ""),
+        "sync_status": str(remote.get("sync_status") or "local"),
+        "sync_error": str(remote.get("sync_error") or ""),
     }
     try:
         conn.execute(
             """INSERT INTO requirement_attachment (
                 id,requirement_id,filename,safe_name,ext,mime_type,kind,size_bytes,
-                sha256,storage_path,summary_json,created
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                sha256,storage_path,summary_json,created,source,remote_kind,remote_repo,
+                remote_id,remote_name,remote_url,sync_status,sync_error
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 record["id"],
                 record["requirement_id"],
@@ -239,6 +323,14 @@ def _persist(
                 record["storage_path"],
                 record["summary_json"],
                 record["created"],
+                record["source"],
+                record["remote_kind"],
+                record["remote_repo"],
+                record["remote_id"],
+                record["remote_name"],
+                record["remote_url"],
+                record["sync_status"],
+                record["sync_error"],
             ),
         )
     except Exception:
@@ -313,9 +405,158 @@ def save_many(
     requirement_id: str,
     uploads: list[tuple[str, bytes]],
 ) -> list[dict]:
+    return public_items(save_many_records(conn, requirement_id, uploads))
+
+
+def save_many_records(
+    conn: sqlite3.Connection,
+    requirement_id: str,
+    uploads: list[tuple[str, bytes]],
+) -> list[dict]:
     current = count_for_requirement(conn, requirement_id)
     validated_items = validate_uploads(uploads, existing_count=current)
-    return public_items(persist_validated(conn, requirement_id, validated_items))
+    return persist_validated(conn, requirement_id, validated_items)
+
+
+def upsert_remote_record(
+    conn: sqlite3.Connection,
+    requirement_id: str,
+    validated: dict,
+    content: bytes,
+    *,
+    source: str,
+    remote_kind: str,
+    remote_repo: str,
+    remote_id: str = "",
+    remote_name: str = "",
+    remote_url: str = "",
+) -> dict:
+    existing = find_remote_record(
+        conn,
+        requirement_id,
+        remote_name=remote_name,
+        remote_url=remote_url,
+    )
+    remote = {
+        "source": source,
+        "remote_kind": remote_kind,
+        "remote_repo": remote_repo,
+        "remote_id": str(remote_id or ""),
+        "remote_name": str(remote_name or ""),
+        "remote_url": str(remote_url or ""),
+        "sync_status": "synced",
+        "sync_error": "",
+    }
+    if existing is None:
+        return _persist(
+            conn,
+            requirement_id,
+            validated,
+            content,
+            remote=remote,
+        )
+
+    attachment_id = str(existing["id"])
+    old_path = Path(str(existing.get("storage_path") or ""))
+    file_changed = (
+        str(existing.get("sha256") or "") != validated["sha256"]
+        or str(existing.get("safe_name") or "") != validated["safe_name"]
+        or content_path(existing) is None
+    )
+    if file_changed:
+        base = _get_base_dir()
+        owner = hashlib.sha256(requirement_id.encode("utf-8")).hexdigest()[:24]
+        attachment_dir = _safe_resolve(base, owner, attachment_id)
+        attachment_dir.mkdir(parents=True, exist_ok=True)
+        file_path = _safe_resolve(
+            base,
+            owner,
+            attachment_id,
+            validated["safe_name"],
+        )
+        file_path.write_bytes(content)
+        if old_path and old_path.resolve() != file_path.resolve():
+            _remove_file(old_path)
+    else:
+        file_path = content_path(existing)
+
+    conn.execute(
+        """UPDATE requirement_attachment SET
+               filename=?,safe_name=?,ext=?,mime_type=?,kind=?,size_bytes=?,sha256=?,
+               storage_path=?,summary_json=?,source=?,remote_kind=?,remote_repo=?,
+               remote_id=?,remote_name=?,remote_url=?,sync_status=?,sync_error=?
+           WHERE id=? AND requirement_id=?""",
+        (
+            validated["filename"],
+            validated["safe_name"],
+            validated["ext"],
+            validated["mime_type"],
+            validated["kind"],
+            validated["size_bytes"],
+            validated["sha256"],
+            str(file_path) if file_path else str(existing.get("storage_path") or ""),
+            json.dumps(validated["summary"], ensure_ascii=False),
+            remote["source"],
+            remote["remote_kind"],
+            remote["remote_repo"],
+            remote["remote_id"],
+            remote["remote_name"],
+            remote["remote_url"],
+            remote["sync_status"],
+            remote["sync_error"],
+            attachment_id,
+            requirement_id,
+        ),
+    )
+    return get_record(conn, requirement_id, attachment_id) or existing
+
+
+def update_remote_state(
+    conn: sqlite3.Connection,
+    requirement_id: str,
+    attachment_id: str,
+    *,
+    source: str | None = None,
+    remote_kind: str | None = None,
+    remote_repo: str | None = None,
+    remote_id: str | None = None,
+    remote_name: str | None = None,
+    remote_url: str | None = None,
+    sync_status: str | None = None,
+    sync_error: str | None = None,
+) -> dict | None:
+    current = get_record(conn, requirement_id, attachment_id)
+    if current is None:
+        return None
+    values = {
+        "source": current.get("source") if source is None else source,
+        "remote_kind": current.get("remote_kind") if remote_kind is None else remote_kind,
+        "remote_repo": current.get("remote_repo") if remote_repo is None else remote_repo,
+        "remote_id": current.get("remote_id") if remote_id is None else remote_id,
+        "remote_name": current.get("remote_name") if remote_name is None else remote_name,
+        "remote_url": current.get("remote_url") if remote_url is None else remote_url,
+        "sync_status": current.get("sync_status") if sync_status is None else sync_status,
+        "sync_error": current.get("sync_error") if sync_error is None else sync_error,
+    }
+    conn.execute(
+        """UPDATE requirement_attachment SET
+               source=?,remote_kind=?,remote_repo=?,remote_id=?,remote_name=?,
+               remote_url=?,sync_status=?,sync_error=?
+           WHERE id=? AND requirement_id=?""",
+        (
+            values["source"],
+            values["remote_kind"],
+            values["remote_repo"],
+            values["remote_id"],
+            values["remote_name"],
+            values["remote_url"],
+            values["sync_status"],
+            values["sync_error"],
+            attachment_id,
+            requirement_id,
+        ),
+    )
+    return get_record(conn, requirement_id, attachment_id)
 
 
 def delete_record(
