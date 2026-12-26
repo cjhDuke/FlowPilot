@@ -2492,8 +2492,15 @@ def create_worktree(repo=None, path="", branch="", create=True, start="HEAD",
             "base_sha": base_sha, "worktree": worktree, "shared_env": shared_env}
 
 
-def claim_worktree(repo=None, branch="", path="", *, sync_main=False):
+def claim_worktree(repo=None, branch="", path="", *, sync_main=False, progress=None):
     """Create the claimed worktree, or resume the same branch/worktree on retry."""
+    def report(message):
+        if callable(progress):
+            try:
+                progress(message)
+            except Exception:
+                pass
+
     base = _repo(repo)
     with _repo_lock(_repo_key(base)):
         name = _branch_name(base, branch)
@@ -2503,6 +2510,7 @@ def claim_worktree(repo=None, branch="", path="", *, sync_main=False):
         remotes = set(_remote_names(base))
         is_fork = {"origin", "upstream"} <= remotes
         if is_fork and sync_main:
+            report("正在同步上游与 Fork 的 main…")
             try:
                 _sync_fork_main_locked(base)
             except GitError as exc:
@@ -2522,12 +2530,14 @@ def claim_worktree(repo=None, branch="", path="", *, sync_main=False):
                 raise GitError(f"本地 main 的上游是 {upstream}，不是 main 分支。")
             remote_name = _remote_name(base, remote_name)
             if sync_main:
+                report("正在同步远端 main…")
                 try:
                     _sync_branch_locked(base, "main", remote_name, direction="remote-to-local")
                 except GitError as exc:
                     raise GitError(f"本地 main 与 {upstream} 同步失败：{exc}") from exc
                 main_sha = _local_branch_tip(base, "main")
             else:
+                report("正在检查远端 main…")
                 fetch_remote(repo=str(base), remote=remote_name, prune=True)
         upstream_ref = f"refs/remotes/{remote_name}/main"
         upstream_sha = _text(_run(
@@ -2541,6 +2551,7 @@ def claim_worktree(repo=None, branch="", path="", *, sync_main=False):
                 f"本地 main 与 {remote_name}/main 不一致（领先 {ahead}，落后 {behind}）。"
                 "请先同步，再领取需求；未创建分支和工作树。"
             )
+        report("正在创建或恢复分支与 Worktree…")
         target_path = path
         if str(path or "").strip():
             root = Path(str(path).strip()).expanduser()
