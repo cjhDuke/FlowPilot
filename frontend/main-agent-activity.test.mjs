@@ -5,6 +5,7 @@ import {
   collectImages,
   countCommands,
   countImages,
+  groupActivityTimeline,
   safeImageUrl,
   summarizeActivities,
   workspaceImageUrl,
@@ -576,4 +577,53 @@ test('命令输出原文引用保留标识并回退为摘要文本', () => {
   assert.deepEqual(commands[0].outputRef, reference)
   assert.equal(commands[0].output, '测试输出摘要')
   assert.equal(commands[0].output.includes('out-cmd-1'), false)
+})
+
+test('时间线保留回复与连续活动分组的真实先后顺序', () => {
+  const replyA = {id: 'reply-a', kind: 'text', detail: '回复 A'}
+  const command = {id: 'command', kind: 'command_call', metadata: {event: 'command_call', command: 'pwd'}}
+  const secondCommand = {id: 'second-command', kind: 'command_result', metadata: {event: 'command_result', command: 'git status'}}
+  const tool = {id: 'tool', kind: 'tool_call', data: {tool: 'Read'}}
+  const replyB = {id: 'reply-b', kind: 'text', detail: '回复 B'}
+  const image = {id: 'image', kind: 'image_view', metadata: {event: 'image_view', images: []}}
+
+  const rows = groupActivityTimeline([replyA, command, image, secondCommand, tool, replyB, image])
+
+  assert.deepEqual(rows.map(row => (
+    row.type === 'activity'
+      ? ['activity', row.items.map(item => item.id)]
+      : [row.type, row.item.id]
+  )), [
+    ['narrative', 'reply-a'],
+    ['activity', ['command']],
+    ['activity', ['image']],
+    ['activity', ['second-command']],
+    ['activity', ['tool']],
+    ['narrative', 'reply-b'],
+    ['activity', ['image']],
+  ])
+  assert.strictEqual(rows[1].items[0], command)
+})
+
+test('主会话活动消息按连续段分组且不破坏普通回复', () => {
+  const replyA = {id: 'reply-a', role: 'assistant', metadata: {event: 'agent_message'}, content: '回复 A'}
+  const commandCall = {id: 'command-call', role: 'tool', metadata: {event: 'command_call'}}
+  const commandResult = {id: 'command-result', role: 'tool', metadata: {event: 'command_result'}}
+  const imageView = {id: 'image-view', role: 'tool', metadata: {event: 'image_view'}}
+  const replyB = {id: 'reply-b', role: 'assistant', metadata: {event: 'agent_message'}, content: '回复 B'}
+  const tool = {id: 'tool', role: 'tool', content: '工具结果'}
+
+  const rows = groupActivityTimeline([replyA, commandCall, commandResult, imageView, replyB, tool])
+
+  assert.deepEqual(rows.map(row => (
+    row.type === 'activity'
+      ? ['activity', row.items.map(item => item.id)]
+      : [row.type, row.item.id]
+  )), [
+    ['item', 'reply-a'],
+    ['activity', ['command-call', 'command-result']],
+    ['activity', ['image-view']],
+    ['item', 'reply-b'],
+    ['activity', ['tool']],
+  ])
 })

@@ -1,6 +1,6 @@
 import {createAgentReply} from './agent-reply.js'
 import {createVirtualRow, fetchTimelinePages, mergeTimeline} from './main-agent-timeline.js'
-import {collectImages, summarizeActivities} from './main-agent-activity.js'
+import {collectImages, groupActivityTimeline, summarizeActivities} from './main-agent-activity.js'
 const timelines = new Map()
 let cachedAgentList = []
 let cachedAgentListReady = false
@@ -306,6 +306,10 @@ export function traceEventText(event = {}) {
     return detail || event.title || ''
   }
   return detail || event.title || ''
+}
+
+function traceNarrativeText(event = {}) {
+  return String(event.detail || event.data?.text || event.data?.content || '').trim()
 }
 
 function traceEventTone(event = {}) {
@@ -1252,7 +1256,27 @@ export function createMainAgents(React, glass, Choice) {
     const message = (role, title, at, ...content) => h('article', {className: 'ma-message ma-message-' + role},
       h('div', {className: 'ma-message-head'}, h('strong', null, title), h('span', null, formatTime(at))),
       ...content)
-    const displayed = events.slice(-visible)
+    const resultText = String(snapshot.result || '').trim()
+    let duplicateResultIndex = -1
+    if (resultText) {
+      for (let index = events.length - 1; index >= 0; index -= 1) {
+        const event = events[index]
+        const narrative = traceNarrativeText(event)
+        if (event?.kind === 'text' && narrative && (
+          narrative === resultText ||
+          resultText.startsWith(narrative) ||
+          narrative.startsWith(resultText)
+        )) {
+          duplicateResultIndex = index
+          break
+        }
+      }
+    }
+    const timelineEvents = duplicateResultIndex >= 0
+      ? events.filter((_, index) => index !== duplicateResultIndex)
+      : events
+    const displayed = timelineEvents.slice(-visible)
+    const timelineRows = groupActivityTimeline(displayed)
     const failures = failedEvents(events).size
     const typeLabel = subtaskTypeLabel(snapshot)
     const activityDigest = [
@@ -1286,18 +1310,28 @@ export function createMainAgents(React, glass, Choice) {
               activityDigest && ' · ' + activityDigest,
               !problem && running && ' · 自动更新'),
             problem && h('div', {role: 'alert'}, problem, h(Button, {onClick: () => retry(x => x + 1)}, '重试')),
-            events.length > visible && h(Button, {
+            timelineEvents.length > visible && h(Button, {
               size: 'sm',
               onClick: () => setVisible(n => n + 40),
-            }, `加载更早记录（已显示最近 ${displayed.length} / ${events.length} 条）`),
-            !loading && events.length === 0 && h('div', {className: 'ma-trace-empty'},
+            }, `加载更早记录（已显示最近 ${displayed.length} / ${timelineEvents.length} 条）`),
+            !loading && timelineEvents.length === 0 && h('div', {className: 'ma-trace-empty'},
               snapshot.status === 'queued' ? '已接收任务，等待执行。' : '执行开始后，工具调用、命令和输出会同步显示在这里。'),
             displayed.length > 0 && h('div', {className: 'ma-child-timeline'},
-              h(ActivityGroup, {
-                events: events.slice(-visible),
-                agentId,
-                onPreview,
-                className: 'ma-trace-activity',
+              timelineRows.map((row, index) => {
+                if (row.type === 'activity') {
+                  return h(ActivityGroup, {
+                    key: `trace-activity-${row.items[0]?.id || index}`,
+                    events: row.items,
+                    agentId,
+                    onPreview,
+                    className: 'ma-trace-activity',
+                  })
+                }
+                const narrative = traceNarrativeText(row.item)
+                if (!narrative) return null
+                return h(React.Fragment, {key: row.item.id || `trace-narrative-${index}`},
+                  message('assistant', `子 Agent · ${traceEventLabel(row.item)}`, row.item.created,
+                    h('div', {className: 'ma-message-body'}, h(AgentReply, {text: narrative}))))
               }))),
           snapshot.finished && (snapshot.result || snapshot.error) && message('assistant',
             snapshot.error ? '子 Agent · 执行失败' : '子 Agent · 返回结果', snapshot.finished,
@@ -1558,40 +1592,42 @@ export function createMainAgents(React, glass, Choice) {
       items.push(event)
       eventsByTurn.set(event.turn_message_id, items)
     }
-    const turnByMessage = new Map()
-    const legacyByTurn = new Map()
-    let activeTurn = ''
-    for (const message of messages) {
-      if (message.role === 'user') activeTurn = message.id
-      if (!activeTurn || !logEvents.has(message.metadata?.event)) continue
-      turnByMessage.set(message, activeTurn)
-      const entries = legacyByTurn.get(activeTurn) || []
-      entries.push(message)
-      legacyByTurn.set(activeTurn, entries)
-    }
     const subtaskEvents = groupSubagentEvents(events)
+    const messageRows = groupActivityTimeline(messages, {
+      isActivity: message => Boolean(message?.metadata?.event && logEvents.has(message.metadata.event)) ||
+        (!message?.metadata?.event && message?.role === 'tool'),
+      isNarrative: () => false,
+    })
 
     const rows = []
-    const emittedTurns = new Set()
+    const emittedEventTurns = new Set()
     let reportRow
-    const appendTurnActivity = turnId => {
-      if (!turnId || emittedTurns.has(turnId)) return
-      const entries = legacyByTurn.get(turnId) || []
+    const appendTurnEvents = turnId => {
+      if (!turnId || emittedEventTurns.has(turnId)) return
       const turnEvents = eventsByTurn.get(turnId) || []
-      if (!entries.length && !turnEvents.length) return
-      emittedTurns.add(turnId)
+      if (!turnEvents.length) return
+      emittedEventTurns.add(turnId)
       rows.push({
-        id: `activity-${turnId}`,
-        entries,
+        id: `activity-events-${turnId}`,
+        entries: [],
         events: turnEvents,
       })
     }
-    for (const message of messages) {
+    for (const [rowIndex, segment] of messageRows.entries()) {
+      if (segment.type === 'activity') {
+        rows.push({
+          id: `activity-${segment.items[0]?.id || rowIndex}`,
+          entries: segment.items,
+          events: [],
+        })
+        continue
+      }
+      const message = segment.item
       if (message.role === 'user') {
         if (reportRow) rows.push(reportRow)
         reportRow = message.metadata?.report && {id: message.id + '-report', report: message.metadata.report}
         rows.push(message)
-        appendTurnActivity(message.id)
+        appendTurnEvents(message.id)
         continue
       }
       const {event} = message.metadata || {}
@@ -1606,25 +1642,15 @@ export function createMainAgents(React, glass, Choice) {
         }
         continue
       }
-      if (turnByMessage.has(message)) continue
-      if (logEvents.has(event)) {
-        rows.push({id: message.id, entries: [message], events: []})
-        continue
-      }
-      if (!event && message.role === 'tool') {
-        rows.push({id: message.id, entries: [message], events: []})
-        continue
-      }
       rows.push(message)
     }
     if (reportRow) rows.push(reportRow)
-    for (const turnId of new Set([...eventsByTurn.keys(), ...legacyByTurn.keys()])) {
-      if (emittedTurns.has(turnId)) continue
-      const entries = legacyByTurn.get(turnId) || []
+    for (const turnId of eventsByTurn.keys()) {
+      if (emittedEventTurns.has(turnId)) continue
       const turnEvents = eventsByTurn.get(turnId) || []
-      if (!entries.length && !turnEvents.length) continue
-      rows.push({id: `activity-${turnId}`, entries, events: turnEvents})
-      emittedTurns.add(turnId)
+      if (!turnEvents.length) continue
+      rows.push({id: `activity-events-${turnId}`, entries: [], events: turnEvents})
+      emittedEventTurns.add(turnId)
     }
     return rows
   }
@@ -1715,15 +1741,21 @@ export function createMainAgents(React, glass, Choice) {
     const error = ['failed', 'error', 'timeout'].includes(status)
       ? task?.error || meta.error || ''
       : ''
-    const resultEvent = [...events].reverse().find(event =>
-      event?.kind === 'text' && String(event.detail || '').trim()
-    )
-    const resultText = subtaskResultText(task, events)
+    const running = ['queued', 'running'].includes(status)
+    const resultEvent = running
+      ? null
+      : [...events].reverse().find(event =>
+          event?.kind === 'text' && String(event.detail || '').trim()
+        )
+    const resultText = running ? String(task?.result || '') : subtaskResultText(task, events)
     const progressEvents = resultEvent
       ? events.filter(event => event !== resultEvent)
       : events
-    const latestEvent = progressEvents.at(-1)
-    const running = ['queued', 'running'].includes(status)
+    const progressRows = groupActivityTimeline(progressEvents)
+    const latestEvent = [...progressRows]
+      .reverse()
+      .find(row => row.type === 'activity')
+      ?.items.at(-1)
     const eventLine = event => {
       if (!event) return ''
       if (event.kind === 'text') return String(event.detail || event.title || '').replace(/\s+/g, ' ').slice(0, 180)
@@ -1759,12 +1791,26 @@ export function createMainAgents(React, glass, Choice) {
       latestEvent && h('div', {className: 'ma-subtask-progress'},
         h('span', null, running ? '实时进度' : '最后一步'),
         h('p', null, eventLine(latestEvent))),
-      progressEvents.length > 0 && h(ActivityGroup, {
-        events: progressEvents,
-        agentId,
-        onPreview,
-        className: 'ma-subtask-activity',
-      }),
+      progressRows.length > 0 && h('div', {className: 'ma-subtask-timeline'},
+        progressRows.map((row, index) => {
+          if (row.type === 'activity') {
+            return h(ActivityGroup, {
+              key: `subtask-activity-${row.items[0]?.id || index}`,
+              events: row.items,
+              agentId,
+              onPreview,
+              className: 'ma-subtask-activity',
+            })
+          }
+          const narrative = traceNarrativeText(row.item)
+          if (!narrative) return null
+          return h('div', {
+            key: row.item.id || `subtask-narrative-${index}`,
+            className: 'ma-subtask-progress ma-subtask-narrative',
+          },
+            h('span', null, traceEventLabel(row.item)),
+            h('p', null, narrative))
+        })),
       resultText && h('details', {className: 'ma-subtask-result'},
         h('summary', null,
           h('strong', null, status === 'failed' ? '失败详情' : '返回内容'),
@@ -1962,21 +2008,15 @@ export function createMainAgents(React, glass, Choice) {
       }))
   }
 
-  function ActivityGroup({
-    events = [],
-    messages = [],
-    agentId = '',
-    onPreview,
-    className = '',
-  }) {
+  function ActivitySummary({items, agentId, onPreview}) {
     const summary = useMemo(
-      () => summarizeActivities({events, messages, agentId}),
-      [events, messages, agentId],
+      () => summarizeActivities({events: items, agentId}),
+      [items, agentId],
     )
     const failures = summary.commands.filter(failedCommand).length
     const extras = [...summary.tools, ...summary.other]
     if (!summary.commands.length && !summary.images.length && !extras.length) return null
-    return h('div', {className: `ma-activity-group ${className}`.trim()},
+    return h(React.Fragment, null,
       summary.images.length > 0 && h(ImageGallery, {
         images: summary.images,
         agentId,
@@ -2019,6 +2059,30 @@ export function createMainAgents(React, glass, Choice) {
             item,
             agentId,
           })))))
+  }
+
+  function ActivityGroup({
+    events = [],
+    messages = [],
+    agentId = '',
+    onPreview,
+    className = '',
+  }) {
+    const rows = useMemo(
+      () => groupActivityTimeline([...events, ...messages], {isNarrative: () => false}),
+      [events, messages],
+    )
+    const activities = rows
+      .filter(row => row.type === 'activity')
+      .map(row => row.items)
+    if (!activities.length) return null
+    return h('div', {className: `ma-activity-group ${className}`.trim()},
+      activities.map((items, index) => h(ActivitySummary, {
+        key: `activity-summary-${items[0]?.id || index}`,
+        items,
+        agentId,
+        onPreview,
+      })))
   }
 
   function CollabWorkbenchView({

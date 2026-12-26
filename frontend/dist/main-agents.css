@@ -3016,6 +3016,22 @@ button.ma-subtask-event-main {
   white-space: nowrap;
 }
 
+.ma-subtask-timeline {
+  display: flex;
+  flex-direction: column;
+}
+
+.ma-subtask-progress.ma-subtask-narrative {
+  align-items: flex-start;
+}
+
+.ma-subtask-progress.ma-subtask-narrative p {
+  overflow: visible;
+  text-overflow: clip;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .ma-subtask-event > .ma-run-log {
   width: auto;
   margin: 0 11px 9px;
