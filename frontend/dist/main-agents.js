@@ -4373,6 +4373,7 @@ export function createMainAgents(React, glass, Choice) {
       sideChatMotion.present && activeSideChatAgent && h(SideChat, {
         key: activeSideChatAgent.id,
         agent: activeSideChatAgent,
+        confirm,
         panelRef: sideChatMotion.ref,
         exiting: sideChatMotion.exiting,
         onClose: () => setSideChatId(current => (

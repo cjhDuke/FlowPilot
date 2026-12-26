@@ -31,11 +31,34 @@ SIDE_CHAT_TIMEOUT_ENV = "FLOWPILOT_SIDE_CHAT_TIMEOUT"
 DEFAULT_SIDE_CHAT_TIMEOUT = 300
 _LOCKS_GUARD = Lock()
 _AGENT_LOCKS: dict[str, Lock] = {}
+_ACTIVE_CANCELS: dict[str, set[Event]] = {}
 
 
 def _agent_lock(agent_id: str) -> Lock:
     with _LOCKS_GUARD:
         return _AGENT_LOCKS.setdefault(agent_id, Lock())
+
+
+def _register_cancel(agent_id: str, cancelled: Event) -> None:
+    with _LOCKS_GUARD:
+        _ACTIVE_CANCELS.setdefault(agent_id, set()).add(cancelled)
+
+
+def _unregister_cancel(agent_id: str, cancelled: Event) -> None:
+    with _LOCKS_GUARD:
+        active = _ACTIVE_CANCELS.get(agent_id)
+        if active is None:
+            return
+        active.discard(cancelled)
+        if not active:
+            _ACTIVE_CANCELS.pop(agent_id, None)
+
+
+def _cancel_active_requests(agent_id: str) -> None:
+    with _LOCKS_GUARD:
+        active = list(_ACTIVE_CANCELS.get(agent_id, ()))
+    for cancelled in active:
+        cancelled.set()
 
 
 def _load_context(conn, agent: dict) -> dict:
@@ -211,8 +234,32 @@ def _reply_locked(connect, agent_id: str, body: SideChatRequest, cancelled: Even
 
 
 def _reply(connect, agent_id: str, body: SideChatRequest, cancelled: Event) -> str:
+    _register_cancel(agent_id, cancelled)
+    try:
+        with _agent_lock(agent_id):
+            return _reply_locked(connect, agent_id, body, cancelled)
+    finally:
+        _unregister_cancel(agent_id, cancelled)
+
+
+def _delete_side_chat(connect, agent_id: str) -> None:
+    with connect() as conn:
+        if not conn.execute(
+            "SELECT 1 FROM wb_main_agent WHERE id=?", (agent_id,),
+        ).fetchone():
+            raise HTTPException(404, "主 Agent 会话不存在。")
+    _cancel_active_requests(agent_id)
     with _agent_lock(agent_id):
-        return _reply_locked(connect, agent_id, body, cancelled)
+        with connect() as conn:
+            conn.execute(
+                "DELETE FROM wb_main_agent_side_chat_message WHERE agent_id=?",
+                (agent_id,),
+            )
+            conn.execute(
+                "DELETE FROM wb_main_agent_side_chat WHERE agent_id=?",
+                (agent_id,),
+            )
+            conn.commit()
 
 
 def register(router: APIRouter, connect) -> None:
@@ -236,6 +283,11 @@ def register(router: APIRouter, connect) -> None:
                 for row in rows
             ],
         }
+
+    @router.delete("/main-agents/{agent_id}/side-chat")
+    def delete_side_chat(agent_id: str):
+        _delete_side_chat(connect, agent_id)
+        return {"deleted": True}
 
     @router.post("/main-agents/{agent_id}/side-chat")
     async def side_chat(agent_id: str, body: SideChatRequest, request: Request):

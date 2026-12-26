@@ -1,8 +1,9 @@
 from contextlib import nullcontext
 import json
 import sqlite3
+import threading
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 import pytest
 
@@ -243,6 +244,124 @@ def test_side_chat_returns_timeout_without_saving(side_chat, monkeypatch):
     response = client.post(PATH, json={"content": "问题"})
     assert response.status_code == 504
     assert list(db.iterdump()) == before_side
+
+
+def test_side_chat_delete_clears_history_and_recreates_with_fresh_context(side_chat):
+    client, db, calls = side_chat
+    first = client.post(PATH, json={"content": "第一轮问题"})
+    assert first.status_code == 200, first.text
+    first_payload = _prompt_payload(calls[0]["prompt"])
+
+    db.execute(
+        "INSERT INTO wb_main_agent_message (id, agent_id, role, content, created) VALUES (?,?,?,?,?)",
+        ("later", "a", "user", "删除前新增的主会话消息", "later"),
+    )
+    db.execute(
+        "UPDATE wb_main_agent SET context_notes=? WHERE id='a'",
+        ("更新后的主会话工作记忆",),
+    )
+    db.commit()
+
+    deleted = client.delete(PATH)
+    assert deleted.status_code == 200, deleted.text
+    assert deleted.json() == {"deleted": True}
+    assert client.get(PATH).json() == {"messages": []}
+    assert db.execute(
+        "SELECT COUNT(*) FROM wb_main_agent_side_chat WHERE agent_id='a'"
+    ).fetchone()[0] == 0
+    assert db.execute(
+        "SELECT COUNT(*) FROM wb_main_agent_side_chat_message WHERE agent_id='a'"
+    ).fetchone()[0] == 0
+    main_rows = [
+        row["content"] for row in db.execute(
+            "SELECT content FROM wb_main_agent_message WHERE agent_id='a' ORDER BY rowid"
+        ).fetchall()
+    ]
+    assert main_rows == ["仅主会话的消息", "删除前新增的主会话消息"]
+
+    recreated = client.post(PATH, json={"content": "重新开始"})
+    assert recreated.status_code == 200, recreated.text
+    assert recreated.json() == {"reply": "侧聊回复 2"}
+    payload = _prompt_payload(calls[1]["prompt"])
+    assert payload["content"] == "重新开始"
+    assert payload["side_chat_history"] == []
+    assert payload["main_context"] != first_payload["main_context"]
+    assert "删除前新增的主会话消息" in str(payload["main_context"]["dialogue"])
+    assert "更新后的主会话工作记忆" in payload["main_context"]["context_text"]
+    side_rows = [
+        dict(row) for row in db.execute(
+            """SELECT role, content FROM wb_main_agent_side_chat_message
+               WHERE agent_id='a' ORDER BY rowid"""
+        ).fetchall()
+    ]
+    assert side_rows == [
+        {"role": "user", "content": "重新开始"},
+        {"role": "assistant", "content": "侧聊回复 2"},
+    ]
+
+
+def test_side_chat_delete_is_idempotent_and_validates_agent(side_chat):
+    client, db, calls = side_chat
+    assert client.delete("/main-agents/missing/side-chat").status_code == 404
+    assert client.delete(PATH).json() == {"deleted": True}
+    assert client.delete(PATH).json() == {"deleted": True}
+    assert client.get(PATH).json() == {"messages": []}
+    assert calls == []
+
+
+def test_side_chat_delete_cancels_inflight_reply_before_clearing(side_chat, monkeypatch):
+    client, db, _ = side_chat
+    started = threading.Event()
+    killed = threading.Event()
+
+    class FakeProcess:
+        def poll(self):
+            return 0 if killed.is_set() else None
+
+        def kill(self):
+            killed.set()
+
+    def blocking_runner(**kwargs):
+        started.set()
+        kwargs["on_process"](FakeProcess())
+        assert killed.wait(5)
+        return harness.HarnessResult(
+            ok=False,
+            text="",
+            status="failed",
+            exit_code=-1,
+            error="cancelled",
+        )
+
+    monkeypatch.setattr(harness, "run_cli_harness", blocking_runner)
+    body = main_agent_side_chat.SideChatRequest(content="阻塞中的问题")
+    cancelled = threading.Event()
+    outcome = {}
+
+    def run_reply():
+        try:
+            outcome["reply"] = main_agent_side_chat._reply(
+                lambda: nullcontext(db), "a", body, cancelled,
+            )
+        except Exception as exc:
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=run_reply)
+    worker.start()
+    assert started.wait(5)
+
+    deleted = client.delete(PATH)
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert deleted.status_code == 200, deleted.text
+    assert isinstance(outcome.get("error"), HTTPException)
+    assert outcome["error"].status_code == 499
+    assert db.execute(
+        "SELECT COUNT(*) FROM wb_main_agent_side_chat_message WHERE agent_id='a'"
+    ).fetchone()[0] == 0
+    assert db.execute(
+        "SELECT COUNT(*) FROM wb_main_agent_side_chat WHERE agent_id='a'"
+    ).fetchone()[0] == 0
 
 
 def test_deepseek_side_chat_runs_readonly_sandbox(tmp_path, monkeypatch):
