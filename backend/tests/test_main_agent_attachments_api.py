@@ -390,3 +390,93 @@ def test_requirement_attachments_are_part_of_packaged_requirement_context(env, m
     )
     assert denied["ok"] is False
     assert other[0]["id"] != markdown_attachment["id"]
+
+
+def test_workspace_image_endpoint_reads_valid_worktree_images(env):
+    client = env["client"]
+    screens = env["worktree_dir"] / "screens"
+    screens.mkdir()
+    png = _png_bytes(21, 13)
+    (screens / "home.png").write_bytes(png)
+    jpeg_buf = io.BytesIO()
+    Image.new("RGB", (9, 7), color=(10, 20, 30)).save(jpeg_buf, format="JPEG")
+    jpeg = jpeg_buf.getvalue()
+    (screens / "photo.JPG").write_bytes(jpeg)
+
+    response = client.get(
+        "/api/workbench/main-agents/agent-1/workspace-images",
+        params={"path": "screens/home.png"},
+    )
+    assert response.status_code == 200, response.text
+    assert response.content == png
+    assert response.headers["content-type"] == "image/png"
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert response.headers["content-disposition"].startswith("inline")
+    assert response.headers["cache-control"] == "private, max-age=300"
+
+    absolute = client.get(
+        "/api/workbench/main-agents/agent-1/workspace-images",
+        params={"path": str(screens / "home.png")},
+    )
+    assert absolute.status_code == 200, absolute.text
+    assert absolute.content == png
+
+    jpeg_response = client.get(
+        "/api/workbench/main-agents/agent-1/workspace-images",
+        params={"path": "screens/photo.JPG"},
+    )
+    assert jpeg_response.status_code == 200, jpeg_response.text
+    assert jpeg_response.content == jpeg
+    assert jpeg_response.headers["content-type"] == "image/jpeg"
+
+
+def test_workspace_image_endpoint_rejects_escapes_and_invalid_files(env):
+    client = env["client"]
+    worktree = env["worktree_dir"]
+    png = _png_bytes(6, 6)
+    outside = worktree.parent / "outside.png"
+    outside.write_bytes(png)
+    other = worktree.parent / "repo2" / "other.png"
+    other.write_bytes(png)
+    (worktree / "notes.txt").write_text("not an image", encoding="utf-8")
+    (worktree / "fake.png").write_bytes(b"not a png")
+    (worktree / "folder.png").mkdir()
+
+    for raw_path in ("../outside.png", str(outside), str(other)):
+        response = client.get(
+            "/api/workbench/main-agents/agent-1/workspace-images",
+            params={"path": raw_path},
+        )
+        assert response.status_code == 403, (raw_path, response.text)
+
+    for raw_path in ("", "   ", "fake.png\x00.png"):
+        response = client.get(
+            "/api/workbench/main-agents/agent-1/workspace-images",
+            params={"path": raw_path},
+        )
+        assert response.status_code == 400, (raw_path, response.text)
+
+    missing = client.get(
+        "/api/workbench/main-agents/agent-1/workspace-images",
+        params={"path": "missing.png"},
+    )
+    assert missing.status_code == 404
+
+    folder = client.get(
+        "/api/workbench/main-agents/agent-1/workspace-images",
+        params={"path": "folder.png"},
+    )
+    assert folder.status_code == 404
+
+    for raw_path in ("notes.txt", "fake.png"):
+        response = client.get(
+            "/api/workbench/main-agents/agent-1/workspace-images",
+            params={"path": raw_path},
+        )
+        assert response.status_code == 415, (raw_path, response.text)
+
+    unknown_agent = client.get(
+        "/api/workbench/main-agents/missing-agent/workspace-images",
+        params={"path": "fake.png"},
+    )
+    assert unknown_agent.status_code == 404
