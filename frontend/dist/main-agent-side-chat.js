@@ -118,7 +118,7 @@ export function createMainAgentSideChat(React, {Button}, request, AgentReply) {
   const h = React.createElement
   const {useEffect, useRef, useSyncExternalStore} = React
 
-  return function MainAgentSideChat({agent, onClose, confirm}) {
+  return function MainAgentSideChat({agent, onClose, confirm, panelRef, exiting = false}) {
     const state = useSyncExternalStore(subscribeSideChats, () => getState(agent.id))
     const transcript = useRef(null)
     const available = agent.executor_kind === 'cli'
@@ -161,8 +161,10 @@ export function createMainAgentSideChat(React, {Button}, request, AgentReply) {
 
     const pending = state.pending ? [{role: 'user', content: state.pending}] : []
     return h('aside', {
+      ref: panelRef,
       id: 'main-agent-side-chat',
       className: 'ma-side-chat-panel',
+      style: exiting ? {pointerEvents: 'none'} : undefined,
       'aria-label': `侧边聊天：${agent.requirement_title || ''}`,
     },
       h('header', {className: 'ma-side-chat-head'},

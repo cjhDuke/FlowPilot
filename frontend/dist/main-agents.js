@@ -27,6 +27,7 @@ import {
 import {createMainAgentSideChat} from './main-agent-side-chat.js'
 import {createMainAgentCache} from './main-agent-cache.js'
 import {createConfirmDialog, createConfirmController} from './confirm-dialog.js'
+import {animateClothOpen, createJellyCollapse, getElementOriginRect, useAnimatedPresence, useJellyCollapse} from './sheet-motion.js'
 let sessionToken = ''
 const mainAgentCache = createMainAgentCache()
 
@@ -804,6 +805,7 @@ export function createMainAgents(React, glass, Choice) {
   const SideChat = createMainAgentSideChat(React, glass, request, AgentReply)
   const ConfirmDialog = createConfirmDialog(React, glass)
   const useConfirmDialog = createConfirmController(React, ConfirmDialog)
+  const JellyCollapse = createJellyCollapse(React)
 
   // Keep a details popup menu inside the viewport while keeping it anchored to
   // its trigger. The menu stays in the header stacking context (absolute), so
@@ -825,6 +827,7 @@ export function createMainAgents(React, glass, Choice) {
         const leftInViewport = Math.min(Math.max(trigger.right - width, margin), maxLeft)
         popup.style.right = 'auto'
         popup.style.left = Math.round(leftInViewport - trigger.left) + 'px'
+        animateClothOpen(popup, {mode: 'popover', originRect: getElementOriginRect(summary)})
       }
       const onResize = () => { if (details.open) place() }
       details.addEventListener('toggle', place)
@@ -839,6 +842,7 @@ export function createMainAgents(React, glass, Choice) {
 
   function MainReply({message, messages}) {
     const [open, setOpen] = useState(false)
+    const collapse = useJellyCollapse(React, open)
     const original = message.metadata?.full_reply || message.content
     const request = messages.slice(0, messages.indexOf(message)).findLast(m => m.role === 'user')
     const match = request?.content.match(/(?:最多|不超过|限)\s*(\d{1,5})\s*字|(\d{1,5})\s*字(?:以内|之内|以下)/)
@@ -846,7 +850,13 @@ export function createMainAgents(React, glass, Choice) {
     if (original.length <= limit && !message.metadata?.full_reply) return h(AgentReply, {text: original})
     const brief = message.metadata?.full_reply ? message.content : original.slice(0, limit - 1).trimEnd() + '…'
     return h('div', null,
-      h(AgentReply, {text: open ? original : brief}),
+      collapse.present
+        ? h('div', {
+            ref: collapse.ref,
+            className: 'fp-jelly-collapse',
+            style: collapse.exiting ? {pointerEvents: 'none'} : undefined,
+          }, h(AgentReply, {text: original}))
+        : h(AgentReply, {text: brief}),
       h('button', {type:'button', className:'ma-task-head', 'aria-expanded':open, onClick:()=>setOpen(!open)},
         open ? '⌄ 收起完整报告' : '› 查看完整报告与证据 · ' + original.length + ' 字'))
   }
@@ -1069,45 +1079,43 @@ export function createMainAgents(React, glass, Choice) {
         previewText && h('span', {className: 'ma-agent-preview'}, previewText),
         preview && h('span', {className: `ma-agent-preview-prompt ${preview.tone}`, role: 'status'},
           h('i', null), h('span', null, preview.label))),
-      h('details', {className:'ma-list-actions'},
-        h('summary', {'aria-label': '会话操作', title: '会话操作'}, '⋯'),
-        h('div', {className: 'ma-agent-actions'},
-          archived
-            ? h('button', {
-                type: 'button',
-                className: 'ma-agent-action',
-                disabled,
-                title: executing ? '主 Agent 正在执行，暂不能恢复。' : '恢复到会话列表',
-                onClick: () => onRestore(agent),
-              }, actionBusy === 'restore' ? '恢复中…' : '恢复')
-            : h('button', {
-                type: 'button',
-                className: 'ma-agent-action',
-                disabled,
-                title: executing ? '主 Agent 正在执行，暂不能归档。' : '移出会话列表，可随时恢复',
-                onClick: () => onArchive(agent),
-              }, actionBusy === 'archive' ? '归档中…' : '归档'),
-          agent.can_cleanup && isCompletedWorkspace(agent) && h('button', {
-            type: 'button',
-            className: 'ma-agent-action',
-            disabled,
-            title: '移除工作树目录及 Git 登记，删除全部本地内容，保留分支',
-            onClick: () => onClearWorkspace(agent),
-          }, '清除工作树'),
-          agent.can_clear_conversation && isCompletedConversation(agent) && h('button', {
-            type: 'button',
-            className: 'ma-agent-action danger',
-            disabled,
-            title: '对话记录不可恢复',
-            onClick: () => onClearConversation(agent),
-          }, actionBusy === 'clear' ? '清除中…' : '清除对话'),
-          !isCompletedConversation(agent) && h('button', {
-            type: 'button',
-            className: 'ma-agent-action danger',
-            disabled,
-            title: executing ? '主 Agent 正在执行，暂不能删除。' : '永久删除这条会话记录',
-            onClick: () => onDelete(agent),
-          }, actionBusy === 'delete' ? '删除中…' : '删除'))))
+      h('div', {className: 'ma-agent-actions', role: 'group', 'aria-label': '会话操作'},
+        archived
+          ? h('button', {
+              type: 'button',
+              className: 'ma-agent-action',
+              disabled,
+              title: executing ? '主 Agent 正在执行，暂不能恢复。' : '恢复到会话列表',
+              onClick: () => onRestore(agent),
+            }, actionBusy === 'restore' ? '恢复中…' : '恢复')
+          : h('button', {
+              type: 'button',
+              className: 'ma-agent-action',
+              disabled,
+              title: executing ? '主 Agent 正在执行，暂不能归档。' : '移出会话列表，可随时恢复',
+              onClick: () => onArchive(agent),
+            }, actionBusy === 'archive' ? '归档中…' : '归档'),
+        agent.can_cleanup && isCompletedWorkspace(agent) && h('button', {
+          type: 'button',
+          className: 'ma-agent-action',
+          disabled,
+          title: '移除工作树目录及 Git 登记，删除全部本地内容，保留分支',
+          onClick: () => onClearWorkspace(agent),
+        }, '清除工作树'),
+        agent.can_clear_conversation && isCompletedConversation(agent) && h('button', {
+          type: 'button',
+          className: 'ma-agent-action danger',
+          disabled,
+          title: '对话记录不可恢复',
+          onClick: () => onClearConversation(agent),
+        }, actionBusy === 'clear' ? '清除中…' : '清除对话'),
+        !isCompletedConversation(agent) && h('button', {
+          type: 'button',
+          className: 'ma-agent-action danger',
+          disabled,
+          title: executing ? '主 Agent 正在执行，暂不能删除。' : '永久删除这条会话记录',
+          onClick: () => onDelete(agent),
+        }, actionBusy === 'delete' ? '删除中…' : '删除')))
   }
 
   const CliModelField = createCliModelField(React)
@@ -2254,6 +2262,16 @@ export function createMainAgents(React, glass, Choice) {
     const acceptForm = acceptPreviewState.form || {pr_title:'',pr_body:'',pr_head:'',pr_base:'main'}
     const [showArchived, setShowArchived] = useState(false)
     const [deliverableMenu, setDeliverableMenu] = useState(null)
+    const lastDeliverableMenuRef = useRef(deliverableMenu)
+    if (deliverableMenu) lastDeliverableMenuRef.current = deliverableMenu
+    const activeDeliverableMenu = deliverableMenu || lastDeliverableMenuRef.current
+    const deliverableMenuOrigin = activeDeliverableMenu
+      ? {left: activeDeliverableMenu.x, top: activeDeliverableMenu.y, width: 16, height: 16}
+      : undefined
+    const deliverableMenuMotion = useAnimatedPresence(React, !!deliverableMenu, {
+      mode: 'popover',
+      originRect: deliverableMenuOrigin,
+    })
 
     async function openDeliverable(item, action = 'open') {
       if (!selectedId || !item?.path) return
@@ -2299,12 +2317,16 @@ export function createMainAgents(React, glass, Choice) {
     useEffect(() => {
       if (!deliverableMenu) return
       const closeMenu = () => setDeliverableMenu(null)
+      const onPointerDown = e => {
+        if (e.target?.closest?.('.ma-context-menu')) return
+        setDeliverableMenu(null)
+      }
       const onKeyDown = e => { if (e.key === 'Escape') setDeliverableMenu(null) }
-      window.addEventListener('click', closeMenu)
+      window.addEventListener('pointerdown', onPointerDown, true)
       window.addEventListener('scroll', closeMenu, true)
       window.addEventListener('keydown', onKeyDown)
       return () => {
-        window.removeEventListener('click', closeMenu)
+        window.removeEventListener('pointerdown', onPointerDown, true)
         window.removeEventListener('scroll', closeMenu, true)
         window.removeEventListener('keydown', onKeyDown)
       }
@@ -3523,6 +3545,10 @@ export function createMainAgents(React, glass, Choice) {
       && !archived
     )
     const sideChatOpen = Boolean(selected && sideChatId === selected.id && !archived)
+    const lastSideChatAgentRef = useRef(selected)
+    if (sideChatOpen && selected) lastSideChatAgentRef.current = selected
+    const activeSideChatAgent = (sideChatOpen && selected) ? selected : lastSideChatAgentRef.current
+    const sideChatMotion = useAnimatedPresence(React, sideChatOpen, {mode: 'cloth'})
     useEffect(() => {
       if (detail?.id === selectedId && !busy && (
         notice === '消息已发给主 Agent，正在后台执行。'
@@ -3735,13 +3761,14 @@ export function createMainAgents(React, glass, Choice) {
                   h('button', {type: 'button', 'aria-expanded': treeOpen, onClick: () => setTreeOpen(open => !open)},
                     treeOpen ? '⌄ ' : '› ', '子 Agent · ', rosterTasks.length,
                     activeTasks.length > 0 && ' · ' + activeTasks.length + ' 执行中'),
-                  treeOpen && rosterTasks.slice().reverse().map(task =>
-                    h('button', {type: 'button', key: task.id, className: 'ma-child-link',
-                      'aria-current': trace?.id === task.id ? 'true' : undefined,
-                      onClick: () => openThread(task.id), title: task.title},
-                      h('span', null, task.title),
-                      h('span', {className: 'ma-subtask-type', title: subtaskTypeLabel(task)}, subtaskTypeLabel(task)),
-                      h(StatusBadge, {agent: task}))))))
+                  h(JellyCollapse, {open: treeOpen},
+                    rosterTasks.slice().reverse().map(task =>
+                      h('button', {type: 'button', key: task.id, className: 'ma-child-link',
+                        'aria-current': trace?.id === task.id ? 'true' : undefined,
+                        onClick: () => openThread(task.id), title: task.title},
+                        h('span', null, task.title),
+                        h('span', {className: 'ma-subtask-type', title: subtaskTypeLabel(task)}, subtaskTypeLabel(task)),
+                        h(StatusBadge, {agent: task})))))))
               : h('div', {className: 'ma-empty'},
                   h('strong', null, showArchived ? '还没有已归档会话' : '还没有主 Agent'),
                   h('p', null, showArchived
@@ -3849,7 +3876,8 @@ export function createMainAgents(React, glass, Choice) {
                   h(Button, {type: 'button', size: 'sm', onClick: () => toggleRebind(true)}, '换绑 Worktree'),
                   h(Button, {type: 'button', size: 'sm', variant: 'outline', disabled: deleteBusy, onClick: () => deleteSession(false)}, '删除会话'),
                   h(Button, {type: 'button', size: 'sm', variant: 'outline', disabled: deleteBusy, onClick: () => deleteSession(true)}, '删除并退回需求池'))),
-              rebindOpen && h('section', {className: 'ma-panel ma-rebind-panel'},
+              h(JellyCollapse, {open: rebindOpen},
+                h('section', {className: 'ma-panel ma-rebind-panel'},
                 h('div', {className: 'ma-panel-head'},
                   h('div', null,
                     h('span', {className: 'ma-panel-index'}, 'WB'),
@@ -3895,54 +3923,56 @@ export function createMainAgents(React, glass, Choice) {
                         type: 'button',
                         disabled: rebindBusy || !rebindPath.trim(),
                         onClick: () => executeRebind(rebindPath.trim()),
-                      }, rebindBusy ? '换绑中…' : '确认换绑'))))),
+                      }, rebindBusy ? '换绑中…' : '确认换绑')))))),
               detailLoading && !detail && h('div', {className:'ma-loading'}, '正在读取会话…'),
               h('details', {key:'info-'+selected.id,className:'ma-session-info'},
                 h('summary', null,
                   h('strong', {className: 'ma-session-info-title'}, '需求与工作区'),
                   h('span', null, requirement.detail || leafName(selected.worktree_path))),
-                h('div', {className: 'ma-context-grid'},
-                  h('article', {className: 'ma-context-card'},
-                    h('span', null, '需求'),
-                    h('strong', null, requirement.title || selected.requirement_title),
-                    h('p', null, requirement.detail || '以需求卡片中的说明和验收条件为准。'),
-                    h('div', {className: 'ma-context-tags'},
-                      h('span', null, requirement.priority || 'medium'),
-                      ...(requirement.tags || []).slice(0, 4).map(tag => h('span', {key: tag}, tag)))),
-                  h('article', {className: 'ma-context-card'},
-                    h('span', null, '工作区'),
-                    h('strong', null, leafName(workspace.worktree_path || selected.worktree_path)),
-                    h('code', null, workspace.worktree_path || selected.worktree_path),
-                    h('p', {className: 'ma-context-branch'}, '分支 ', workspace.branch || selected.branch)),
-                  h('article', {className: 'ma-context-card'},
-                    h('span', null, '协调边界'),
-                    h('strong', null, '主 Agent 协调'),
-                    h('p', null, '按路由派发子任务，未经授权不提交或推送。'),
-                    h('p', {className: 'ma-context-branch'}, '已注入 ',
-                      executors.cli.length, ' 个执行器能力'))),
+                h('div', {className: 'ma-session-info-body'},
+                  h('div', {className: 'ma-context-grid'},
+                    h('article', {className: 'ma-context-card'},
+                      h('span', null, '需求'),
+                      h('strong', null, requirement.title || selected.requirement_title),
+                      h('p', null, requirement.detail || '以需求卡片中的说明和验收条件为准。'),
+                      h('div', {className: 'ma-context-tags'},
+                        h('span', null, requirement.priority || 'medium'),
+                        selected.requirement_id && h('span', {className: 'ma-context-id', title: '需求 ID: ' + selected.requirement_id}, '#' + selected.requirement_id.slice(0, 8)),
+                        ...(requirement.tags || []).slice(0, 4).map(tag => h('span', {key: tag}, tag)))),
+                    h('article', {className: 'ma-context-card'},
+                      h('span', null, '工作区'),
+                      h('strong', null, leafName(workspace.worktree_path || selected.worktree_path)),
+                      h('code', null, workspace.worktree_path || selected.worktree_path),
+                      h('p', {className: 'ma-context-branch'},
+                        h('span', null, '分支 ', workspace.branch || selected.branch),
+                        selected.base_commit && h('span', {className: 'ma-context-base', title: '基准提交: ' + selected.base_commit}, '基准 ' + selected.base_commit.slice(0, 8)))),
+                    h('article', {className: 'ma-context-card'},
+                      h('span', null, '协调边界'),
+                      h('strong', null, '主 Agent 协调'),
+                      h('p', null, '按路由派发子任务，未经授权不提交或推送。'),
+                      h('p', {className: 'ma-context-branch'}, '已注入 ',
+                        executors.cli.length, ' 个执行器能力'))),
 
-              h('section', {className: 'ma-runtime-strip', 'aria-label': '需求与 CLI 会话状态'},
-                h('div', {className: 'ma-runtime-cell'},
-                  h('span', null, '需求状态'),
-                  h('strong', {className: `ma-run-state ${requirementState.tone}`},
-                    requirementState.label)),
-                h('div', {className: 'ma-runtime-cell wide'},
-                  h('span', null, '执行方式'),
-                  h('strong', null, harnessLabel(selected))),
-                h('div', {className: 'ma-runtime-cell'},
-                  h('span', null, '会话权限'),
-                  h('strong', null, selected.executor_kind ? modeLabel(selected) : '待选择执行器')),
-                h('div', {className: 'ma-runtime-cell'},
-                  h('span', null, '本次运行'),
-                  h('strong', {className: `ma-run-state ${runStatusOf(selected).tone}`},
-                    runStatusOf(selected).label)),
-                h('div', {className: 'ma-runtime-cell wide'},
-                  h('span', null, '外部会话 ID'),
-                  selected.external_session_id
-                    ? h('code', {title: selected.external_session_id}, selected.external_session_id)
-                    : h('em', null, '下一条消息将创建或确认外部会话'))),
-                h('div', {className:'ma-info-actions'},
-                  h('span', null, '需求 ',selected.requirement_id.slice(0,8),' · 基准 ',selected.base_commit.slice(0,8)))),
+                  h('section', {className: 'ma-runtime-strip', 'aria-label': '需求与 CLI 会话状态'},
+                    h('div', {className: 'ma-runtime-cell'},
+                      h('span', null, '需求状态'),
+                      h('strong', {className: `ma-run-state ${requirementState.tone}`},
+                        requirementState.label)),
+                    h('div', {className: 'ma-runtime-cell wide'},
+                      h('span', null, '执行方式'),
+                      h('strong', null, harnessLabel(selected))),
+                    h('div', {className: 'ma-runtime-cell'},
+                      h('span', null, '会话权限'),
+                      h('strong', null, selected.executor_kind ? modeLabel(selected) : '待选择执行器')),
+                    h('div', {className: 'ma-runtime-cell'},
+                      h('span', null, '本次运行'),
+                      h('strong', {className: `ma-run-state ${runStatusOf(selected).tone}`},
+                        runStatusOf(selected).label)),
+                    h('div', {className: 'ma-runtime-cell wide'},
+                      h('span', null, '外部会话 ID'),
+                      selected.external_session_id
+                        ? h('code', {title: selected.external_session_id}, selected.external_session_id)
+                        : h('em', null, '下一条消息将创建或确认外部会话'))))),
               view === 'setup' && h(SessionSetup, {
                 key:selected.id, agent:selected,executors,disabled:busy || archived,saving:selectionBusy,
                 onChoose:chooseExecutor,onBack:()=>changeView('conversation'),
@@ -4340,10 +4370,14 @@ export function createMainAgents(React, glass, Choice) {
         onClose: closeImageGallery,
         onDownloadError: message => setError(message),
       }),
-      sideChatOpen && h(SideChat, {
-        key: selected.id, agent: selected, confirm,
+      sideChatMotion.present && activeSideChatAgent && h(SideChat, {
+        key: activeSideChatAgent.id,
+        agent: activeSideChatAgent,
+        confirm,
+        panelRef: sideChatMotion.ref,
+        exiting: sideChatMotion.exiting,
         onClose: () => setSideChatId(current => (
-          current === selected.id ? '' : current
+          current === activeSideChatAgent.id ? '' : current
         )),
       }),
       commitOpen && h(Modal, {className:'fp-dialog ma-commit-dialog', open:true, title:'Commit 改动', closeButton:true, dismissible:true, onOpenChange: open => { if (!open) closePreview('commit', selectedId) }, footer:h('div', {className:'ma-accept-modal-actions'},
@@ -4383,26 +4417,31 @@ export function createMainAgents(React, glass, Choice) {
           h('label', null, 'PR 标题', h(Input, {value:acceptForm.pr_title, onValueChange: value => updatePreview('accept', selectedId, state => ({form:{...(state.form || {}), pr_title:value}}))})),
           h('label', null, 'PR 正文', h('textarea', {rows:16, value:acceptForm.pr_body, onChange:e => updatePreview('accept', selectedId, state => ({form:{...(state.form || {}), pr_body:e.target.value}}))})),
           h('p', {className:'ma-accept-source'}, `源分支 ${acceptForm.pr_head || selected.branch} → ${acceptForm.pr_base || 'main'}；请先 Commit 所有改动，再创建或更新 PR。`))),
-      deliverableMenu && h('div', {
+      deliverableMenuMotion.present && activeDeliverableMenu && h('div', {
+        ref: deliverableMenuMotion.ref,
         className: 'ma-context-menu',
         role: 'menu',
-        style: {left: deliverableMenu.x + 'px', top: deliverableMenu.y + 'px'},
+        style: {
+          left: activeDeliverableMenu.x + 'px',
+          top: activeDeliverableMenu.y + 'px',
+          ...(deliverableMenuMotion.exiting ? {pointerEvents: 'none'} : null),
+        },
       },
         h('button', {
           type: 'button',
           role: 'menuitem',
-          onClick: () => openDeliverable(deliverableMenu.item, 'open'),
-        }, deliverableMenu.item.is_executable ? '直接打开（需安全确认）' : '直接打开'),
+          onClick: () => openDeliverable(activeDeliverableMenu.item, 'open'),
+        }, activeDeliverableMenu.item.is_executable ? '直接打开（需安全确认）' : '直接打开'),
         h('button', {
           type: 'button',
           role: 'menuitem',
-          onClick: () => openDeliverable(deliverableMenu.item, 'reveal'),
+          onClick: () => openDeliverable(activeDeliverableMenu.item, 'reveal'),
         }, '在文件资源管理器中打开'),
         h('button', {
           type: 'button',
           role: 'menuitem',
           onClick: () => {
-            const path = deliverableMenu.item.path
+            const path = activeDeliverableMenu.item.path
             navigator.clipboard?.writeText(path)
             setNotice('已复制路径：' + path)
             setDeliverableMenu(null)

@@ -3,10 +3,12 @@ import * as runtime from 'react/jsx-runtime'
 import * as dom from 'react-dom'
 import { createGlisse } from '/vendor/glisse.js'
 import { createControls } from '/controls.js'
+import { createJellyCollapse } from '/sheet-motion.js'
 
 const glass = createGlisse(React, runtime, dom)
 const { Button } = glass
 const { Choice } = createControls(React, glass, dom.createPortal, () => null)
+const JellyCollapse = createJellyCollapse(React)
 const kinds = [
   { value: 'test', label: '测试' },
   { value: 'build', label: '构建' },
@@ -147,7 +149,7 @@ export function Checklist({ repoId, token, call, onSaved }) {
         <span>{items.length}/20 项</span>
         <span>{open ? '收起' : '展开'}</span>
       </button>
-      {open && (
+      <JellyCollapse open={open}>
         <div className="fp-checklist-body">
           <p className="fp-checklist-note">保存仅更新检查配置，不会执行检查。请勿在参数中填写密钥。</p>
           <fieldset disabled={busy}>
@@ -277,7 +279,7 @@ export function Checklist({ repoId, token, call, onSaved }) {
             </p>
           )}
         </div>
-      )}
+      </JellyCollapse>
     </section>
   )
 }

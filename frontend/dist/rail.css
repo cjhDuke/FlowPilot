@@ -3,7 +3,7 @@
 .app .navigation,.app .palette,.app .assets{padding:12px 12px 13px;border-top:1px solid #dbe6f28a}
 .app .navigation{padding-top:9px;border-top:0}
 .app .rail .section-title{display:flex;align-items:center;justify-content:space-between;gap:6px;margin:0 0 9px;min-width:0}
-.app .rail .section-title h2,.app .rail-example-title{margin:0;color:var(--navy,#152443);font-size:14px;font-weight:500;white-space:nowrap}
+.app .rail .section-title h2,.app .rail-example-title{margin:0;color:#314765;font-size:14px;font-weight:600;white-space:nowrap}
 .app .rail .new-project{display:flex;align-items:center;gap:5px;margin:0 0 9px;min-width:0}
 .app .rail .project-input{flex:1;min-width:0;width:0;--lg-field-glass:#ffffffc9;--lg-field-shine:.3}
 .app .rail .projects{max-height:20vh;overflow:auto;display:grid;gap:3px}
@@ -17,7 +17,7 @@
 .app .rail .project-card span:nth-child(2),.app .rail .file-row span:last-child{white-space:nowrap;text-overflow:ellipsis;overflow:hidden;min-width:0}
 .app .rail .project-row>.project-card{flex:1}
 .app .rail .project-row>.rail-icon-action{opacity:.75}
-.app .rail .project-row.current>.project-card,.app .rail .project-card.example.current{background:var(--ds-primary-tint,#c0d0ee);border-color:#c9dcfa;color:var(--send,#4176e6);font-weight:500}
+.app .rail .project-row.current>.project-card,.app .rail .project-card.example.current{background:#e3eeff;border-color:#c9dcfa;color:#214f97;font-weight:600}
 .app .rail .rail-example-title{margin:13px 0 6px 2px}
 .app .rail .examples{display:grid;grid-template-columns:minmax(0,1fr);gap:3px}
 .app .rail .project-card.example{min-height:34px;margin:0}

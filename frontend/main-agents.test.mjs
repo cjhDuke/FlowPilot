@@ -575,7 +575,7 @@ test('主 Agent 标题栏可打开当前工作树，交付文件不再单列资�
   assert.match(header, /selected\??\.workspace_exists && h\(Button/)
   assert.match(header, /openDeliverable\(\{path: selected\.worktree_path\}, 'reveal'\)/)
   assert.doesNotMatch(source, /ma-deliverable-reveal|onReveal/)
-  assert.match(source, /openDeliverable\(deliverableMenu\.item, 'reveal'\)/)
+  assert.match(source, /openDeliverable\((activeDeliverableMenu|deliverableMenu)\.item, 'reveal'\)/)
 })
 
 test('只有已合并、已完成且空闲的目标进入工作树和对话清除范围', () => {
@@ -898,7 +898,8 @@ test('侧边聊天支持删除后按最新主对话重新创建', () => {
   assert.match(sideChat, /confirmLabel: '删除并重建'/)
   assert.match(sideChat, /loaded: true, clearing: false/)
   assert.match(sideChat, /ma-side-chat-delete/)
-  assert.match(mainAgents, /sideChatOpen && h\(SideChat, \{[\s\S]{0,160}?confirm/)
+  assert.match(mainAgents, /sideChatMotion\.present && activeSideChatAgent && h\(SideChat, \{[\s\S]{0,220}?confirm/)
+  assert.match(mainAgents, /panelRef: sideChatMotion\.ref/)
   assert.match(sideChatCss, /\.ma-side-chat-delete/)
 })
 
