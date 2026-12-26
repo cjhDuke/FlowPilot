@@ -587,6 +587,15 @@ test('子任务路由将执行器和模型分开配置，并保留备选模型',
   assert.match(source, /onRemoveFallback\(index\)/)
 })
 
+test('全局硬约束可配置未完成子任务上限', () => {
+  const source = readFileSync(new URL('./dist/main-agent-rules.js', import.meta.url), 'utf8')
+  const css = readFileSync(new URL('./dist/main-agent-rules.css', import.meta.url), 'utf8')
+  assert.match(source, /未完成子任务上限/)
+  assert.match(source, /max_unfinished_tasks/)
+  assert.match(source, /执行中与排队中合计/)
+  assert.match(css, /\.mar-capacity-input/)
+})
+
 test('主 Agent 同步 CLI 提问选项并支持一键回答', () => {
   const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
   const css = readFileSync(new URL('./dist/main-agents.css', import.meta.url), 'utf8')
