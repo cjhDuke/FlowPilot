@@ -1045,45 +1045,43 @@ export function createMainAgents(React, glass, Choice) {
         previewText && h('span', {className: 'ma-agent-preview'}, previewText),
         preview && h('span', {className: `ma-agent-preview-prompt ${preview.tone}`, role: 'status'},
           h('i', null), h('span', null, preview.label))),
-      h('details', {className:'ma-list-actions'},
-        h('summary', {'aria-label': '会话操作', title: '会话操作'}, '⋯'),
-        h('div', {className: 'ma-agent-actions'},
-          archived
-            ? h('button', {
-                type: 'button',
-                className: 'ma-agent-action',
-                disabled,
-                title: executing ? '主 Agent 正在执行，暂不能恢复。' : '恢复到会话列表',
-                onClick: () => onRestore(agent),
-              }, actionBusy === 'restore' ? '恢复中…' : '恢复')
-            : h('button', {
-                type: 'button',
-                className: 'ma-agent-action',
-                disabled,
-                title: executing ? '主 Agent 正在执行，暂不能归档。' : '移出会话列表，可随时恢复',
-                onClick: () => onArchive(agent),
-              }, actionBusy === 'archive' ? '归档中…' : '归档'),
-          agent.can_cleanup && isCompletedWorkspace(agent) && h('button', {
-            type: 'button',
-            className: 'ma-agent-action',
-            disabled,
-            title: '移除工作树目录及 Git 登记，删除全部本地内容，保留分支',
-            onClick: () => onClearWorkspace(agent),
-          }, '清除工作树'),
-          agent.can_clear_conversation && isCompletedConversation(agent) && h('button', {
-            type: 'button',
-            className: 'ma-agent-action danger',
-            disabled,
-            title: '对话记录不可恢复',
-            onClick: () => onClearConversation(agent),
-          }, actionBusy === 'clear' ? '清除中…' : '清除对话'),
-          !isCompletedConversation(agent) && h('button', {
-            type: 'button',
-            className: 'ma-agent-action danger',
-            disabled,
-            title: executing ? '主 Agent 正在执行，暂不能删除。' : '永久删除这条会话记录',
-            onClick: () => onDelete(agent),
-          }, actionBusy === 'delete' ? '删除中…' : '删除'))))
+      h('div', {className: 'ma-agent-actions', role: 'group', 'aria-label': '会话操作'},
+        archived
+          ? h('button', {
+              type: 'button',
+              className: 'ma-agent-action',
+              disabled,
+              title: executing ? '主 Agent 正在执行，暂不能恢复。' : '恢复到会话列表',
+              onClick: () => onRestore(agent),
+            }, actionBusy === 'restore' ? '恢复中…' : '恢复')
+          : h('button', {
+              type: 'button',
+              className: 'ma-agent-action',
+              disabled,
+              title: executing ? '主 Agent 正在执行，暂不能归档。' : '移出会话列表，可随时恢复',
+              onClick: () => onArchive(agent),
+            }, actionBusy === 'archive' ? '归档中…' : '归档'),
+        agent.can_cleanup && isCompletedWorkspace(agent) && h('button', {
+          type: 'button',
+          className: 'ma-agent-action',
+          disabled,
+          title: '移除工作树目录及 Git 登记，删除全部本地内容，保留分支',
+          onClick: () => onClearWorkspace(agent),
+        }, '清除工作树'),
+        agent.can_clear_conversation && isCompletedConversation(agent) && h('button', {
+          type: 'button',
+          className: 'ma-agent-action danger',
+          disabled,
+          title: '对话记录不可恢复',
+          onClick: () => onClearConversation(agent),
+        }, actionBusy === 'clear' ? '清除中…' : '清除对话'),
+        !isCompletedConversation(agent) && h('button', {
+          type: 'button',
+          className: 'ma-agent-action danger',
+          disabled,
+          title: executing ? '主 Agent 正在执行，暂不能删除。' : '永久删除这条会话记录',
+          onClick: () => onDelete(agent),
+        }, actionBusy === 'delete' ? '删除中…' : '删除')))
   }
 
   const CliModelField = createCliModelField(React)

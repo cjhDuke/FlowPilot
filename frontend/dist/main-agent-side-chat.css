@@ -1,4 +1,4 @@
-/* Side chat: non-modal floating rounded glass panel with cloth origin motion. */
+/* Side chat: non-modal floating rounded panel (PR #157 cool blue-white palette). */
 
 .ma-page.ma-side-chat-open {
   /* Keep the underlying two-column workspace intact; the side chat floats above it. */
@@ -20,13 +20,13 @@
   flex-direction: column;
   gap: 10px;
   padding: 16px 14px 14px;
-  border: 1px solid var(--ui-glass-border, rgba(255, 255, 255, .72));
+  border: 1px solid rgba(117, 145, 184, .28);
   border-radius: 22px;
   overflow: hidden;
-  background: var(--ui-glass-strong, rgba(249, 252, 255, .82));
-  box-shadow: var(--ui-glass-shadow-lg, 0 24px 56px rgba(21, 36, 67, .18)), var(--ui-glass-inset, inset 0 1px 0 rgba(255, 255, 255, .88));
-  -webkit-backdrop-filter: blur(22px) saturate(1.6);
-  backdrop-filter: blur(22px) saturate(1.6);
+  background: linear-gradient(180deg, rgba(250, 253, 255, .9), rgba(240, 246, 255, .86));
+  box-shadow: 0 24px 56px rgba(27, 56, 96, .18), inset 0 1px 0 rgba(255, 255, 255, .9);
+  -webkit-backdrop-filter: blur(22px) saturate(1.5);
+  backdrop-filter: blur(22px) saturate(1.5);
 }
 
 .ma-side-chat-head {
@@ -44,12 +44,12 @@
 }
 
 .ma-side-chat-title strong {
-  color: var(--ui-ink, #1e232c);
+  color: var(--ma-ink, #173253);
   font-size: 16px;
 }
 
 .ma-side-chat-title span {
-  color: var(--ui-muted, #546177);
+  color: var(--ma-muted, #556f90);
   font-size: 12px;
   white-space: nowrap;
   overflow: hidden;
@@ -60,28 +60,30 @@
   flex: none;
   width: 30px;
   height: 30px;
-  border: 1px solid var(--ui-glass-border, rgba(255, 255, 255, .62));
+  border: 1px solid rgba(117, 145, 184, .28);
   border-radius: 9px;
-  color: var(--ui-muted, #546177);
-  background: var(--ui-glass-soft, rgba(255, 255, 255, .44));
-  box-shadow: var(--ui-glass-inset, inset 0 1px 0 rgba(255, 255, 255, .82));
+  color: var(--ma-muted, #556f90);
+  background: rgba(255, 255, 255, .68);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .9);
   cursor: pointer;
   font-size: 19px;
   line-height: 1;
 }
 
 .ma-side-chat-close:hover {
-  background: var(--ui-glass-hover, rgba(255, 255, 255, .66));
+  border-color: rgba(37, 99, 235, .32);
+  background: rgba(234, 242, 255, .85);
+  color: var(--ma-blue, #2563eb);
 }
 
 .ma-side-chat-note {
   flex: none;
   margin: 0;
   padding: 8px 10px;
-  border: 1px solid var(--ui-glass-border, rgba(255, 255, 255, .62));
+  border: 1px solid rgba(117, 145, 184, .22);
   border-radius: 10px;
-  color: var(--ui-muted, #405f89);
-  background: var(--ui-glass-soft, rgba(255, 255, 255, .44));
+  color: #405f89;
+  background: rgba(234, 242, 255, .58);
   font-size: 12px;
   line-height: 1.5;
   overflow-wrap: anywhere;
@@ -102,14 +104,14 @@
   box-sizing: border-box;
   max-width: 100%;
   overflow-wrap: anywhere;
-  border: 1px solid var(--ui-glass-border, rgba(255, 255, 255, .6));
-  box-shadow: var(--ui-glass-inset, inset 0 1px 0 rgba(255, 255, 255, .82)), 0 4px 14px rgba(21, 36, 67, .07);
+  border: 1px solid rgba(117, 145, 184, .22);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .88), 0 4px 14px rgba(44, 78, 121, .07);
 }
 
 .ma-side-chat-panel .ma-message > strong {
   display: block;
   margin-bottom: 4px;
-  color: var(--ui-soft, #7b879c);
+  color: #6b809a;
   font-size: 11px;
   font-weight: 500;
 }
@@ -118,15 +120,16 @@
   align-self: flex-end;
   max-width: 88%;
   border-bottom-right-radius: 6px;
-  background-color: var(--ui-glass-selected, rgba(232, 240, 253, .65));
-  color: var(--ui-ink, #1e232c);
+  border-color: rgba(37, 99, 235, .24);
+  background: var(--ma-blue-soft, #eaf2ff);
+  color: var(--ma-ink, #173253);
 }
 
 .ma-side-chat-panel .ma-message-assistant {
   align-self: stretch;
   max-width: 100%;
   border-radius: 14px;
-  background-color: var(--ui-glass-soft, rgba(255, 255, 255, .48));
+  background: rgba(255, 255, 255, .86);
 }
 
 .ma-side-chat-empty {
@@ -135,18 +138,18 @@
   max-width: 360px;
   margin: auto;
   padding: 24px 14px;
-  border: 1px solid var(--ui-glass-border, rgba(255, 255, 255, .6));
+  border: 1px solid rgba(117, 145, 184, .22);
   border-radius: 18px;
-  background-color: var(--ui-glass-soft, rgba(255, 255, 255, .42));
-  box-shadow: var(--ui-glass-inset, inset 0 1px 0 rgba(255, 255, 255, .84)), 0 4px 16px rgba(21, 36, 67, .06);
-  color: var(--ui-muted, #546177);
+  background: rgba(255, 255, 255, .64);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .88), 0 4px 16px rgba(44, 78, 121, .06);
+  color: var(--ma-muted, #556f90);
   text-align: center;
 }
 
 .ma-side-chat-empty strong {
   display: block;
   margin-bottom: 6px;
-  color: var(--ui-ink, #1e232c);
+  color: var(--ma-ink, #173253);
   font-size: 15px;
 }
 
@@ -168,10 +171,11 @@
   flex: none;
   margin: 0;
   padding: 8px 10px;
-  border: 1px solid rgba(196, 69, 61, .26);
+  border: 1px solid rgba(196, 69, 61, .28);
   border-radius: 10px;
-  background-color: rgba(253, 240, 239, .72);
-  box-shadow: var(--ui-glass-inset, inset 0 1px 0 rgba(255, 255, 255, .78));
+  background: rgba(253, 240, 239, .86);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .78);
+  color: #8f2d29;
   font-size: 12px;
 }
 

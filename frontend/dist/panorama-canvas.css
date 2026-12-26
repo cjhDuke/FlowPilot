@@ -17,7 +17,13 @@
   overflow: hidden;
   color: var(--pnc-ink);
   font-family: inherit;
-  background: transparent;
+  background-color: #f5f8fc;
+  background-image:
+    radial-gradient(circle at 14% 12%, rgba(92, 135, 223, 0.1), transparent 30%),
+    radial-gradient(circle at 88% 82%, rgba(74, 164, 141, 0.07), transparent 28%),
+    linear-gradient(rgba(92, 112, 146, 0.055) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(92, 112, 146, 0.055) 1px, transparent 1px);
+  background-size: auto, auto, 24px 24px, 24px 24px;
   isolation: isolate;
 }
 
@@ -121,7 +127,7 @@
 .pnc-stage-text {
   fill: #5f6e86;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: 650;
   letter-spacing: 0.02em;
 }
 
@@ -199,58 +205,47 @@
   padding: 15px 15px 13px 17px;
   overflow: hidden;
   color: var(--pnc-ink);
-  background-color: rgba(250, 252, 255, 0.72);
-  background-image: linear-gradient(160deg, rgba(255, 255, 255, 0.34), rgba(255, 255, 255, 0.04));
-  border: 1px solid rgba(255, 255, 255, 0.72);
+  background:
+    linear-gradient(145deg, rgba(255, 255, 255, 0.98), rgba(250, 252, 255, 0.96));
+  border: 1px solid #d9e1ed;
   border-radius: 16px;
   box-shadow:
-    0 10px 26px rgba(21, 36, 67, 0.1),
-    0 1px 2px rgba(21, 36, 67, 0.05),
-    inset 0 1px 0 rgba(255, 255, 255, 0.86),
-    inset 0 0 0 0.5px rgba(255, 255, 255, 0.5);
-  -webkit-backdrop-filter: blur(20px) saturate(1.55);
-  backdrop-filter: blur(20px) saturate(1.55);
+    0 1px 2px rgba(30, 49, 78, 0.05),
+    0 8px 24px rgba(49, 69, 102, 0.09);
   cursor: grab;
   outline: none;
   transition:
     border-color 150ms ease,
     box-shadow 150ms ease,
-    opacity 150ms ease,
-    background-color 150ms ease;
+    opacity 150ms ease;
 }
 
 .pnc-node:hover {
-  border-color: rgba(255, 255, 255, 0.94);
-  background-color: rgba(252, 253, 255, 0.82);
+  border-color: #aebbd0;
   box-shadow:
-    0 14px 32px rgba(21, 36, 67, 0.15),
-    0 2px 4px rgba(21, 36, 67, 0.06),
-    inset 0 1px 0 rgba(255, 255, 255, 0.92),
-    inset 0 0 0 0.5px rgba(255, 255, 255, 0.56);
+    0 2px 3px rgba(30, 49, 78, 0.06),
+    0 12px 30px rgba(49, 69, 102, 0.14);
 }
 
 .pnc-node:focus-visible {
   box-shadow:
     0 0 0 3px rgba(66, 110, 219, 0.23),
-    0 14px 32px rgba(21, 36, 67, 0.15),
-    inset 0 1px 0 rgba(255, 255, 255, 0.92);
+    0 12px 30px rgba(49, 69, 102, 0.14);
 }
 
 .pnc-node.is-selected {
-  border-color: rgba(65, 118, 230, 0.9);
+  border-color: var(--pnc-blue);
   box-shadow:
-    0 0 0 3px rgba(66, 110, 219, 0.16),
-    0 16px 36px rgba(47, 86, 177, 0.2),
-    inset 0 1px 0 rgba(255, 255, 255, 0.92);
+    0 0 0 3px rgba(66, 110, 219, 0.15),
+    0 15px 34px rgba(47, 86, 177, 0.2);
 }
 
 .pnc-node.is-dragging {
   z-index: 5;
   cursor: grabbing;
   box-shadow:
-    0 0 0 4px rgba(66, 110, 219, 0.14),
-    0 20px 44px rgba(37, 60, 105, 0.23),
-    inset 0 1px 0 rgba(255, 255, 255, 0.92);
+    0 0 0 4px rgba(66, 110, 219, 0.13),
+    0 20px 44px rgba(37, 60, 105, 0.23);
 }
 
 .pnc-node.is-locked {
@@ -260,22 +255,15 @@
 .pnc-node[data-status="excluded"] {
   opacity: 0.58;
   border-style: dashed;
-  background-color: rgba(243, 245, 248, 0.66);
-  background-image: none;
+  background: #f3f5f8;
 }
 
 .pnc-node[data-status="deferred"] {
-  border-color: rgba(244, 226, 198, 0.92);
-  background-color: rgba(255, 250, 242, 0.76);
-  background-image: linear-gradient(160deg, rgba(255, 255, 255, 0.4), rgba(255, 248, 236, 0.12));
+  background: linear-gradient(145deg, #fffdfa, #fff8ee);
 }
 
 .pnc-node[data-status="confirmed"] {
-  border-color: rgba(150, 201, 185, 0.86);
-}
-
-.pnc-node[data-status="confirmed"].is-selected {
-  border-color: rgba(65, 118, 230, 0.9);
+  border-color: #c8e0d8;
 }
 
 .pnc-node[data-status="confirmed"].is-selected {
@@ -315,25 +303,22 @@
   place-items: center;
   color: #496ba9;
   font-size: 12px;
-  font-weight: 500;
-  background-color: rgba(237, 242, 252, 0.76);
-  border: 1px solid rgba(255, 255, 255, 0.68);
+  font-weight: 750;
+  background: #edf2fc;
+  border: 1px solid rgba(82, 115, 179, 0.12);
   border-radius: 9px;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.82), 0 1px 2px rgba(21, 36, 67, 0.06);
-  -webkit-backdrop-filter: blur(8px) saturate(1.4);
-  backdrop-filter: blur(8px) saturate(1.4);
 }
 
 .pnc-kind-mark.is-goal {
   color: #8d611d;
-  background-color: rgba(255, 243, 220, 0.8);
-  border-color: rgba(255, 255, 255, 0.68);
+  background: #fff3dc;
+  border-color: rgba(166, 106, 20, 0.13);
 }
 
 .pnc-kind-mark.is-module {
   color: #326d83;
-  background-color: rgba(232, 245, 249, 0.8);
-  border-color: rgba(255, 255, 255, 0.68);
+  background: #e8f5f9;
+  border-color: rgba(50, 109, 131, 0.12);
 }
 
 .pnc-node-main {
@@ -355,7 +340,7 @@
 .pnc-kind-label {
   color: var(--pnc-muted);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: 650;
   letter-spacing: 0.08em;
 }
 
@@ -365,7 +350,7 @@
   gap: 4px;
   color: #b15a1f;
   font-size: 10px;
-  font-weight: 500;
+  font-weight: 700;
 }
 
 .pnc-change-flag i {
@@ -382,7 +367,7 @@
   overflow: hidden;
   color: #1b2942;
   font-size: 14px;
-  font-weight: 500;
+  font-weight: 680;
   line-height: 1.35;
   letter-spacing: -0.01em;
   -webkit-box-orient: vertical;
@@ -405,7 +390,7 @@
   align-items: center;
   white-space: nowrap;
   font-size: 10px;
-  font-weight: 500;
+  font-weight: 650;
   line-height: 1;
   border-radius: 7px;
 }
@@ -413,25 +398,22 @@
 .pnc-status {
   padding: 0 7px;
   color: #3e5f9b;
-  background-color: rgba(235, 241, 253, 0.78);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.78);
-  -webkit-backdrop-filter: blur(6px) saturate(1.4);
-  backdrop-filter: blur(6px) saturate(1.4);
+  background: #ebf1fd;
 }
 
 .pnc-status.is-confirmed {
   color: var(--pnc-green);
-  background-color: rgba(231, 246, 241, 0.8);
+  background: var(--pnc-green-soft);
 }
 
 .pnc-status.is-deferred {
   color: var(--pnc-amber);
-  background-color: rgba(255, 243, 221, 0.84);
+  background: var(--pnc-amber-soft);
 }
 
 .pnc-status.is-excluded {
   color: #657084;
-  background-color: rgba(233, 237, 242, 0.8);
+  background: #e9edf2;
 }
 
 .pnc-stage-label {
@@ -442,20 +424,17 @@
   margin-left: auto;
   padding: 0 5px;
   color: #788398;
-  background-color: rgba(240, 243, 248, 0.78);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.78);
-  -webkit-backdrop-filter: blur(6px) saturate(1.4);
-  backdrop-filter: blur(6px) saturate(1.4);
+  background: #f0f3f8;
 }
 
 .pnc-priority.is-high {
   color: #b6543e;
-  background-color: rgba(255, 240, 235, 0.84);
+  background: #fff0eb;
 }
 
 .pnc-priority.is-medium {
   color: #996a25;
-  background-color: rgba(255, 245, 228, 0.84);
+  background: #fff5e4;
 }
 
 .pnc-controls {
@@ -467,32 +446,27 @@
   height: 40px;
   align-items: center;
   padding: 4px;
-  background-color: rgba(249, 252, 255, 0.7);
-  border: 1px solid rgba(255, 255, 255, 0.64);
+  background: rgba(255, 255, 255, 0.9);
+  border: 1px solid rgba(174, 187, 207, 0.56);
   border-radius: 12px;
-  box-shadow: 0 8px 24px rgba(21, 36, 67, 0.12), 0 1px 2px rgba(21, 36, 67, 0.05), inset 0 1px 0 rgba(255, 255, 255, 0.86), inset 0 0 0 0.5px rgba(255, 255, 255, 0.5);
-  -webkit-backdrop-filter: blur(20px) saturate(1.55);
-  backdrop-filter: blur(20px) saturate(1.55);
+  box-shadow: 0 8px 24px rgba(42, 62, 92, 0.11);
+  backdrop-filter: blur(14px);
 }
 
 .pnc-controls button {
   height: 30px;
   color: #42516a;
   font: inherit;
-  background-color: rgba(255, 255, 255, 0.34);
-  border: 1px solid rgba(255, 255, 255, 0.56);
+  background: transparent;
+  border: 0;
   border-radius: 8px;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.76), inset 0 0 0 0.5px rgba(255, 255, 255, 0.4);
-  -webkit-backdrop-filter: blur(10px) saturate(1.4);
-  backdrop-filter: blur(10px) saturate(1.4);
   cursor: pointer;
-  transition: color 130ms ease, background-color 130ms ease, box-shadow 130ms ease;
+  transition: color 130ms ease, background-color 130ms ease;
 }
 
 .pnc-controls button:hover {
   color: #234fa9;
-  background-color: rgba(232, 240, 253, 0.76);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.86), inset 0 0 0 0.5px rgba(255, 255, 255, 0.55);
+  background: #edf2fc;
 }
 
 .pnc-controls button:focus-visible {
@@ -512,7 +486,7 @@
   color: #536078;
   font-size: 11px;
   font-variant-numeric: tabular-nums;
-  font-weight: 500;
+  font-weight: 700;
   text-align: center;
 }
 
@@ -520,7 +494,7 @@
   width: 1px;
   height: 20px;
   margin: 0 4px;
-  background: rgba(23, 24, 28, 0.12);
+  background: #dde4ee;
 }
 
 .pnc-fit-button {
@@ -529,7 +503,7 @@
   align-items: center;
   gap: 5px;
   font-size: 11px !important;
-  font-weight: 500;
+  font-weight: 650;
 }
 
 .pnc-legend {
@@ -544,13 +518,12 @@
   padding: 0 12px;
   color: #6d7a90;
   font-size: 10px;
-  font-weight: 500;
-  background-color: rgba(249, 252, 255, 0.68);
-  border: 1px solid rgba(255, 255, 255, 0.62);
+  font-weight: 600;
+  background: rgba(255, 255, 255, 0.86);
+  border: 1px solid rgba(181, 192, 209, 0.48);
   border-radius: 11px;
-  box-shadow: 0 5px 18px rgba(21, 36, 67, 0.09), inset 0 1px 0 rgba(255, 255, 255, 0.84);
-  -webkit-backdrop-filter: blur(18px) saturate(1.5);
-  backdrop-filter: blur(18px) saturate(1.5);
+  box-shadow: 0 5px 18px rgba(45, 62, 91, 0.07);
+  backdrop-filter: blur(12px);
 }
 
 .pnc-legend-item {
@@ -590,7 +563,7 @@
 .pnc-legend-separator {
   width: 1px;
   height: 16px;
-  background: rgba(23, 24, 28, 0.12);
+  background: #dce3ed;
 }
 
 .pnc-canvas-tip {
@@ -601,14 +574,11 @@
   padding: 7px 11px;
   color: #718097;
   font-size: 10px;
-  font-weight: 500;
+  font-weight: 550;
   white-space: nowrap;
-  background-color: rgba(249, 252, 255, 0.62);
-  border: 1px solid rgba(255, 255, 255, 0.58);
+  background: rgba(245, 248, 252, 0.78);
   border-radius: 9px;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.82), 0 4px 14px rgba(21, 36, 67, 0.07);
-  -webkit-backdrop-filter: blur(16px) saturate(1.45);
-  backdrop-filter: blur(16px) saturate(1.45);
+  backdrop-filter: blur(8px);
 }
 
 .pnc-busy-pill {
@@ -623,13 +593,11 @@
   gap: 7px;
   color: #315aa9;
   font-size: 11px;
-  font-weight: 500;
-  background-color: rgba(240, 245, 255, 0.8);
-  border: 1px solid rgba(255, 255, 255, 0.66);
+  font-weight: 650;
+  background: rgba(240, 245, 255, 0.94);
+  border: 1px solid rgba(66, 110, 219, 0.2);
   border-radius: 11px;
-  box-shadow: 0 8px 24px rgba(21, 36, 67, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.86);
-  -webkit-backdrop-filter: blur(18px) saturate(1.5);
-  backdrop-filter: blur(18px) saturate(1.5);
+  box-shadow: 0 8px 24px rgba(54, 82, 143, 0.12);
   transform: translateX(-50%);
 }
 
@@ -639,7 +607,7 @@
   border: 2px solid rgba(66, 110, 219, 0.24);
   border-top-color: var(--pnc-blue);
   border-radius: 50%;
-  animation: pnc-spin 600ms linear infinite;
+  animation: pnc-spin 800ms linear infinite;
 }
 
 @keyframes pnc-change-glow {
