@@ -1460,7 +1460,7 @@ def _cleanup_session_worktree(conn, session, *, confirmed_abandon=False):
         active = state != "merged" and (
             session["id"] in _ACTIVE_RUNS or session["id"] in _ACCEPTING
         )
-    if active or session.get("status") in ("queued", "running", "cancelling", "awaiting_acceptance"):
+    if active or session.get("status") in ("queued", "running", "cancelling"):
         return {"deleted": False, "reason": "session_active"}
     root = Path(session["repo_root"]).resolve()
     target = Path(session["worktree_path"]).resolve()
@@ -3431,8 +3431,7 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                 raise HTTPException(404, "冲突会话不存在")
             with _ACTIVE_LOCK:
                 active = session_id in _ACTIVE_RUNS or session_id in _ACCEPTING
-            if active or s["status"] in (
-                    "queued", "running", "cancelling", "awaiting_acceptance"):
+            if active or s["status"] in ("queued", "running", "cancelling"):
                 raise HTTPException(409, "请先停止会话后再删除。")
             lock_released = False
             has_lock = bool(
