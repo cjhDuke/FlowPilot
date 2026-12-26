@@ -1,6 +1,7 @@
 import json
 import subprocess
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 from time import sleep
 from uuid import uuid4
@@ -2953,3 +2954,314 @@ def test_codex_user_choice_round_trip_through_main_agent_api(tmp_path, monkeypat
     assert detail["pending_questions"] == []
     assert detail["user_input_requests"][0]["status"] == "answered"
     assert detail["user_input_requests"][0]["answers"] == {"scope": ["全部页面"]}
+
+
+def test_codex_main_agent_persists_image_events_and_workspace_image_views(
+    tmp_path, monkeypatch,
+):
+    import io
+
+    from PIL import Image
+
+    import attachments
+
+    client, _ = service(tmp_path)
+    root, worktree, branch = repo_with_worktree(tmp_path)
+    requirement_id = insert_claimed_requirement(
+        client, root, worktree, branch, title="图像事件持久化",
+    )
+    agent = client.post(
+        f"{WORKBENCH}/main-agents/from-requirement/{requirement_id}",
+    ).json()
+    monkeypatch.setattr(
+        cli_agents,
+        "list_agents",
+        lambda conn=None, probe_versions=False, refresh_models=False: codex_cli_agents(),
+    )
+    assert client.put(
+        f"{WORKBENCH}/main-agent-rules/cli/codex",
+        json={
+            "enabled": True,
+            "source": "OpenAI",
+            "billing": "membership",
+            "main_mode": "code",
+        },
+    ).status_code == 200
+    selected = client.put(
+        f"{WORKBENCH}/main-agents/{agent['id']}/executor",
+        json={"kind": "cli", "executor_id": "codex", "model": ""},
+    )
+    assert selected.status_code == 200, selected.text
+
+    att_dir = tmp_path / "attachments"
+    monkeypatch.setattr(attachments, "_get_base_dir", lambda custom_base=None: att_dir)
+    screens = worktree / "screens"
+    screens.mkdir()
+    buf = io.BytesIO()
+    Image.new("RGB", (16, 12), color=(65, 118, 230)).save(buf, format="PNG")
+    png = buf.getvalue()
+    (screens / "seen.png").write_bytes(png)
+    upload = client.post(
+        f"{WORKBENCH}/main-agents/{agent['id']}/attachments",
+        files={"file": ("screen.png", png, "image/png")},
+    )
+    assert upload.status_code == 201, upload.text
+    attachment_id = upload.json()["attachment"]["id"]
+
+    calls = []
+
+    def run_turn(**kwargs):
+        calls.append({"image_paths": list(kwargs.get("image_paths") or [])})
+        emit = kwargs["on_event"]
+        session_id = kwargs.get("external_session_id") or "codex-session-images"
+        turn_id = "codex-turn-images"
+        emit({
+            "type": "thread_ready",
+            "external_session_id": session_id,
+            "external_turn_id": "",
+        })
+        emit({
+            "type": "turn_started",
+            "external_session_id": session_id,
+            "external_turn_id": turn_id,
+        })
+        emit({
+            "type": "image_view",
+            "item_id": "view-1",
+            "path": "screens/seen.png",
+            "external_session_id": session_id,
+            "external_turn_id": turn_id,
+        })
+        emit({
+            "type": "agent_message",
+            "text": "已查看图像。",
+            "item_id": "agent-images",
+            "external_session_id": session_id,
+            "external_turn_id": turn_id,
+        })
+        return {
+            "harness_type": "codex_app_server",
+            "external_session_id": session_id,
+            "external_turn_id": turn_id,
+            "reply": "已查看图像。",
+        }
+
+    monkeypatch.setattr(codex_main_agent, "run_turn", run_turn)
+    sent = client.post(
+        f"{WORKBENCH}/main-agents/{agent['id']}/messages",
+        json={"content": "请查看这张图。", "attachment_ids": [attachment_id]},
+    )
+    assert sent.status_code == 202, sent.text
+    detail = wait_for_main_agent(client, agent["id"], replies=1)
+
+    assert len(calls) == 1
+    assert len(calls[0]["image_paths"]) == 1
+    image_path = Path(calls[0]["image_paths"][0])
+    assert image_path.name == "screen.png"
+    assert image_path.parent.name == attachment_id
+    assert image_path.read_bytes() == png
+
+    view_messages = [
+        item for item in detail["messages"]
+        if item["metadata"].get("event") == "image_view"
+    ]
+    assert len(view_messages) == 1
+    view = view_messages[0]
+    assert view["role"] == "tool"
+    assert view["content"] == "查看图像：seen.png"
+    assert view["metadata"]["item_id"] == "view-1"
+    assert view["metadata"]["image"] == "查看图像：seen.png"
+    images = view["metadata"]["images"]
+    assert len(images) == 1
+    assert images[0]["path"] == "screens/seen.png"
+    assert images[0]["filename"] == "seen.png"
+    assert images[0]["mime"] == "image/png"
+    assert images[0]["url"] == (
+        f"/api/workbench/main-agents/{agent['id']}/workspace-images"
+        "?path=screens%2Fseen.png"
+    )
+    preview = client.get(images[0]["url"])
+    assert preview.status_code == 200, preview.text
+    assert preview.content == png
+
+    outside_entries = main_agents._image_view_entries(
+        {"path": str(tmp_path / "outside.png")},
+        {"id": agent["id"], "worktree_path": str(worktree)},
+    )
+    assert len(outside_entries) == 1
+    assert "url" not in outside_entries[0]
+
+    image_events = [event for event in detail["events"] if event.get("kind") == "image"]
+    assert len(image_events) == 1
+    image_event = image_events[0]
+    assert image_event["turn_message_id"] == sent.json()["message_id"]
+    assert image_event["title"] == "查看图像"
+    assert image_event["detail"] == "查看图像：screen.png"
+    data = image_event["data"]
+    assert data["origin"] == "message_attachment"
+    assert data["attachment_id"] == attachment_id
+    assert data["filename"] == "screen.png"
+    assert data["mime"] == "image/png"
+    assert data["url"] == (
+        f"/api/workbench/main-agents/{agent['id']}/attachments"
+        f"/{attachment_id}/content"
+    )
+
+
+def test_non_codex_cli_subtask_persists_commands_images_and_workspace_preview(
+    tmp_path, monkeypatch,
+):
+    client, _ = service(tmp_path)
+    root, worktree, branch = repo_with_worktree(tmp_path)
+    requirement_id = insert_claimed_requirement(
+        client, root, worktree, branch, title="跨 Harness 子任务事件",
+    )
+    agent = client.post(
+        f"{WORKBENCH}/main-agents/from-requirement/{requirement_id}",
+    ).json()
+    monkeypatch.setattr(
+        cli_agents,
+        "list_agents",
+        lambda conn=None, probe_versions=False, refresh_models=False: codex_cli_agents(),
+    )
+    saved = client.put(
+        f"{WORKBENCH}/main-agent-rules/cli/child-cli",
+        json={
+            "enabled": True,
+            "source": "OtherLab",
+            "billing": "membership",
+            "intelligence": 8,
+            "responsibilities": ["编码实现"],
+            "main_mode": "code",
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    route = client.put(
+        f"{WORKBENCH}/main-agent-routes/implementation_general",
+        json={
+            "permission": "code",
+            "preferred": {"kind": "cli", "executor_id": "child-cli"},
+            "fallbacks": [],
+            "hard_conditions": {
+                "worktree_access": True,
+                "source_differs": False,
+                "min_aesthetic": None,
+            },
+            "expected_output": "代码与测试结果",
+        },
+    )
+    assert route.status_code == 200, route.text
+
+    with client.app.state.connect() as conn:
+        parent = main_agents._public_agent(
+            conn.execute(
+                "SELECT * FROM wb_main_agent WHERE id=?",
+                (agent["id"],),
+            ).fetchone(),
+        )
+        queued = main_agents._create_subtask(conn, parent, "", {
+            "title": "记录非 Codex 事件",
+            "task_type": "implementation_general",
+            "instruction": "运行测试并查看截图。",
+            "scope": "backend/events-only",
+        })
+        conn.commit()
+    assert queued["ok"] is True, queued
+    task_id = queued["task_id"]
+
+    screens = worktree / "screens"
+    screens.mkdir()
+    png = b"\x89PNG\r\n\x1a\n" + b"flowpilot-image"
+    (screens / "child.png").write_bytes(png)
+    raw_lines = [
+        json.dumps({
+            "type": "session.started",
+            "session_id": "child-cli-session",
+        }),
+        json.dumps({
+            "type": "function_call",
+            "call_id": "child-command",
+            "name": "shell",
+            "arguments": '{"command":"pytest -q"}',
+        }),
+        json.dumps({
+            "type": "function_call_output",
+            "call_id": "child-command",
+            "output": "10 passed",
+        }),
+        json.dumps({
+            "type": "function_call",
+            "call_id": "child-image",
+            "name": "read_file",
+            "arguments": '{"file_path":"screens/child.png"}',
+        }),
+        json.dumps({
+            "type": "function_call_output",
+            "call_id": "child-image",
+            "output": "image loaded",
+        }),
+        json.dumps({
+            "type": "assistant_message",
+            "text": "子 Agent 已完成并查看截图。",
+        }, ensure_ascii=False),
+    ]
+    raw_stdout = "\n".join(raw_lines)
+    parsed = cli_agents.parse_cli_output("child-cli", raw_stdout)
+    calls = []
+
+    def execute_child(executor, prompt, cwd, timeout=300, conn=None, *, mode="code", **kwargs):
+        calls.append({
+            "executor": executor,
+            "cwd": cwd,
+            "mode": mode,
+        })
+        for line in raw_lines:
+            kwargs["on_output"]("stdout", line)
+        return {
+            "ok": True,
+            "exit_code": 0,
+            "stdout": parsed["text"],
+            "text": parsed["text"],
+            "raw_stdout": raw_stdout,
+            "stderr": "",
+            "structured": True,
+            "structured_events": parsed["events"],
+            "usage": parsed["usage"],
+            "external_session_id": parsed["session_id"],
+        }
+
+    monkeypatch.setattr(cli_agents, "execute_cli_agent", execute_child)
+    main_agents._run_subtask(client.app.state.connect, agent["id"], task_id)
+
+    assert calls == [{
+        "executor": "child-cli",
+        "cwd": str(worktree.resolve()),
+        "mode": "code",
+    }]
+    timeline = client.get(
+        f"{WORKBENCH}/main-agents/{agent['id']}/timeline",
+    )
+    assert timeline.status_code == 200, timeline.text
+    events = [
+        event for event in timeline.json()["events"]
+        if event.get("task_id") == task_id and event.get("actor") == "sub_agent"
+    ]
+    commands = [event for event in events if event.get("kind") == "command"]
+    assert len(commands) == 2
+    assert [event["data"]["phase"] for event in commands] == ["started", "completed"]
+    assert {event["data"]["call_id"] for event in commands} == {"child-command"}
+    assert commands[0]["data"]["command"] == "pytest -q"
+    assert commands[1]["data"]["output"] == "10 passed"
+    images = [event for event in events if event.get("kind") == "image"]
+    assert len(images) == 1
+    assert images[0]["data"]["path"] == "screens/child.png"
+    assert images[0]["data"]["filename"] == "child.png"
+    assert images[0]["data"]["mime"] == "image/png"
+    assert "base64" not in json.dumps(events, ensure_ascii=False)
+
+    preview = client.get(
+        f"{WORKBENCH}/main-agents/{agent['id']}/workspace-images",
+        params={"path": "screens/child.png"},
+    )
+    assert preview.status_code == 200, preview.text
+    assert preview.content == png

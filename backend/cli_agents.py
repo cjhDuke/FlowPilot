@@ -1268,6 +1268,18 @@ def build_cli_args(agent_def: dict, prompt: str, cwd: str, *, mode: str = "code"
     template = agent_def.get("readonly_args", agent_def.get("exec_args", [])) if mode == "readonly" else agent_def.get("exec_args", [])
     args = [str(arg).replace("{prompt}", prompt).replace("{cwd}", cwd) for arg in template]
 
+    def has_option(flag: str) -> bool:
+        return any(arg == flag or str(arg).startswith(flag + "=") for arg in [*args, *(extra_args or [])])
+
+    if agent_def.get("id") == "claude" and ("-p" in args or "--print" in args):
+        if not has_option("--output-format"):
+            args.extend(["--output-format", "stream-json"])
+        if not has_option("--verbose"):
+            args.append("--verbose")
+    elif agent_def.get("id") == "opencode" and args and args[0] == "run" and not has_option("--format"):
+        insert_at = 1 if args and args[0] == "run" else len(args)
+        args[insert_at:insert_at] = ["--format", "json"]
+
     def apply_placeholder(token: str, value: str, flags: tuple[str, ...]):
         nonlocal args
         if any(token in str(arg) for arg in template):
@@ -1384,12 +1396,141 @@ def _codex_usage_event(usage: dict) -> dict | None:
     return _codex_event("status", "Token 统计", " · ".join(parts), {"usage": usage})
 
 
+CODEX_IMAGE_ITEM_TYPES = ("imageView", "image_view", "image", "view_image", "viewImage")
+_IMAGE_PATH_KEYS = (
+    "path", "file_path", "filePath", "image_path", "imagePath", "local_path", "localPath",
+)
+_IMAGE_URL_KEYS = ("url", "uri", "href", "image_url", "imageUrl", "src")
+_IMAGE_NAME_KEYS = ("filename", "file_name", "fileName", "image_name", "imageName")
+_IMAGE_MIME_KEYS = (
+    "mime", "mime_type", "mimeType", "media_type", "mediaType", "content_type", "contentType",
+)
+_IMAGE_ATTACHMENT_KEYS = ("attachment_id", "attachmentId")
+_IMAGE_MIME_BY_SUFFIX = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+
+
+def _safe_image_text(value) -> str:
+    if value is None or isinstance(value, (dict, list, tuple, set, bool)):
+        return ""
+    text = str(value).strip()
+    if not text or len(text) > 4096:
+        return ""
+    lowered = text.lower()
+    if lowered.startswith("data:") or "base64," in lowered:
+        return ""
+    return text
+
+
+def _pick_image_text(sources: tuple[dict, ...], keys: tuple[str, ...]) -> str:
+    for source in sources:
+        for key in keys:
+            value = _safe_image_text(source.get(key))
+            if value:
+                return value
+    return ""
+
+
+def codex_image_fields(item: dict) -> list[dict]:
+    """Normalize Codex image-view items into safe path/URL/attachment fields."""
+    if not isinstance(item, dict):
+        return []
+    raw_images = item.get("images")
+    entries: list[dict] = []
+    if isinstance(raw_images, list) and raw_images:
+        for entry in raw_images:
+            if isinstance(entry, dict):
+                entries.append(entry)
+            elif _safe_image_text(entry):
+                entries.append({"path": entry})
+    elif isinstance(raw_images, dict):
+        entries.append(raw_images)
+    if not entries:
+        entries = [item]
+
+    result: list[dict] = []
+    seen: set[tuple[tuple[str, str], ...]] = set()
+    for entry in entries:
+        nested = entry.get("image")
+        sources: list[dict] = [entry]
+        if entry is not item:
+            sources.append(item)
+        if isinstance(nested, dict):
+            sources.append(nested)
+        for container_key in ("file", "source", "metadata"):
+            container = entry.get(container_key)
+            if isinstance(container, dict):
+                sources.append(container)
+        sources_tuple = tuple(sources)
+        path = _pick_image_text(sources_tuple, _IMAGE_PATH_KEYS)
+        url = _pick_image_text(sources_tuple, _IMAGE_URL_KEYS)
+        nested_text = _safe_image_text(nested)
+        if nested_text:
+            if nested_text.lower().startswith(("http://", "https://", "file://")):
+                url = url or nested_text
+            elif not path and not url:
+                path = nested_text
+        if path and path.lower().startswith(("http://", "https://", "file://")):
+            url = url or path
+            path = ""
+        filename = _pick_image_text(sources_tuple, _IMAGE_NAME_KEYS)
+        mime = _pick_image_text(sources_tuple, _IMAGE_MIME_KEYS)
+        attachment_id = _pick_image_text(sources_tuple, _IMAGE_ATTACHMENT_KEYS)
+        if not filename and (path or url):
+            filename = Path((path or url).split("?", 1)[0].replace("\\", "/")).name
+        if not mime and filename:
+            mime = _IMAGE_MIME_BY_SUFFIX.get(Path(filename).suffix.lower(), "")
+        fields = {
+            key: value
+            for key, value in {
+                "path": path,
+                "url": url,
+                "filename": filename,
+                "mime": mime,
+                "attachment_id": attachment_id,
+            }.items()
+            if value
+        }
+        if not fields:
+            continue
+        signature = tuple(sorted(fields.items()))
+        if signature in seen:
+            continue
+        seen.add(signature)
+        result.append(fields)
+    return result
+
+
 def _codex_item_events(lifecycle: str, item: dict) -> tuple[list[dict], str, list[str]]:
     events: list[dict] = []
     final_text = ""
     fatal_errors: list[str] = []
     item_type = str(item.get("type") or "")
     item_id = str(item.get("id") or "")
+
+    if item_type in CODEX_IMAGE_ITEM_TYPES:
+        if lifecycle != "completed":
+            return events, final_text, fatal_errors
+        for fields in codex_image_fields(item) or [{}]:
+            label = (
+                fields.get("filename")
+                or fields.get("path")
+                or fields.get("url")
+                or fields.get("attachment_id")
+                or "图像"
+            )
+            events.append(_codex_event(
+                "image",
+                "查看图像",
+                str(label)[:500],
+                {"item_id": item_id, "item_type": item_type, **fields},
+            ))
+        return events, final_text, fatal_errors
 
     if item_type == "agent_message":
         text = _codex_text(item.get("text", item.get("content", ""))).strip()
@@ -1510,6 +1651,10 @@ def _parse_codex_object(obj: dict) -> tuple[bool, list[dict], str, list[str], di
             return True, events, final_text, fatal_errors, usage
         lifecycle = typ.split(".", 1)[1]
         events, final_text, fatal_errors = _codex_item_events(lifecycle, item)
+        return True, events, final_text, fatal_errors, usage
+
+    if typ in CODEX_IMAGE_ITEM_TYPES:
+        events, final_text, fatal_errors = _codex_item_events("completed", obj)
         return True, events, final_text, fatal_errors, usage
 
     if typ in ("agent_message", "assistant_message"):
@@ -1740,6 +1885,1304 @@ class CodexOutputParser:
         return result
 
 
+_IMAGE_BLOCK_TYPES = {
+    "image", "input_image", "image_url", "localimage", "local_image",
+    "imageview", "image_view", "view_image",
+}
+_TOOL_CALL_EVENT_TYPES = {
+    "tool_call", "tool_use", "function_call", "tool.started",
+    "tool.execution_start", "tool_call_started", "tool.call", "tool.call.started",
+    "mcp_tool_call", "mcp_tool_use",
+}
+_TOOL_RESULT_EVENT_TYPES = {
+    "tool_result", "function_call_output", "tool.call.completed", "tool.call.failed",
+    "tool.execution_complete", "tool.execution_completed", "tool_call_completed",
+    "tool_result_event", "mcp_tool_result",
+}
+_KNOWN_EVENT_TYPES = {
+    "system", "init", "session", "session.created", "thread.started", "turn.started",
+    "assistant", "assistant_message", "agent_message", "assistant.message", "message",
+    "user", "user_message", "user.message", "text", "output_text", "assistant_text",
+    "result", "final", "final_result", "completion", "response.completed",
+    "turn.completed", "usage", "token_count", "step_start", "step_finish",
+    "error", "turn.failed", "failed", "message.started", "message.completed",
+    "message.updated", "tool", "tool_call", "tool_use", "tool_result",
+    "function_call", "function_call_output", "tool.started", "tool.execution_start",
+    "tool.call.started", "tool.call.completed", "tool.call.failed",
+    "tool.execution_complete", "tool.execution_completed", "mcp_tool_call",
+    "mcp_tool_use", "mcp_tool_result",
+}
+_COMMAND_TOOL_NAMES = {
+    "bash", "shell", "powershell", "pwsh", "cmd", "sh", "zsh", "terminal",
+    "command", "exec", "execcommand", "execshellcommand", "runcommand",
+    "runshell", "runshellcommand", "executecommand", "executeshellcommand",
+    "runterminalcmd", "terminalrun", "localshell", "shellcommand", "bashcommand",
+    "powershellcommand", "process", "systemcommand", "runprocess",
+}
+_FILE_CHANGE_TOOL_NAMES = {
+    "edit", "write", "multiedit", "notebookedit", "writefile", "editfile",
+    "createfile", "deletefile", "removefile", "movefile", "renamefile",
+    "applypatch", "applydiff", "patch", "replace", "strreplace",
+    "strreplacebasedittool", "texteditor", "filechange", "filewrite",
+    "filedelete", "fileedit", "modifyfile", "updatefile", "savefile",
+}
+_IMAGE_TOOL_NAMES = {
+    "viewimage", "readimage", "imageview", "openimage", "inspectimage",
+    "loadimage", "image",
+}
+_READ_TOOL_NAMES = {"read", "readfile", "openfile", "viewfile", "readtextfile"}
+_DATA_IMAGE_RE = re.compile(
+    r"data:image/[^;\s\"']+;base64,[A-Za-z0-9+/=\s]{128,}",
+    re.IGNORECASE,
+)
+
+
+def _normalized_tool_name(value) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(value or "").strip().lower())
+
+
+def _safe_int(value):
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, str) and re.fullmatch(r"-?\d+", value.strip()):
+        try:
+            return int(value.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _safe_text_value(value) -> str:
+    if value is None or isinstance(value, (dict, list, tuple, set, bool)):
+        return ""
+    return str(value).strip()
+
+
+def _first_text(mapping: dict, keys: tuple[str, ...]) -> str:
+    for key in keys:
+        value = _safe_text_value(mapping.get(key))
+        if value:
+            return value
+    return ""
+
+
+def _first_int(mapping: dict, keys: tuple[str, ...]):
+    for key in keys:
+        value = _safe_int(mapping.get(key))
+        if value is not None:
+            return value
+    return None
+
+
+def _maybe_json_object(value):
+    if not isinstance(value, str):
+        return value
+    stripped = value.strip()
+    if not stripped or stripped[0] not in "{[":
+        return value
+    try:
+        return json.loads(stripped)
+    except (TypeError, ValueError):
+        return value
+
+
+def _looks_like_image_block(value: dict) -> bool:
+    if not isinstance(value, dict):
+        return False
+    typ = str(value.get("type") or value.get("kind") or "").strip().lower()
+    if typ in _IMAGE_BLOCK_TYPES:
+        return True
+    if any(key in value for key in ("localImage", "local_image", "imageView", "image_view")):
+        return True
+    source = value.get("source")
+    if isinstance(source, dict):
+        mime = str(source.get("media_type") or source.get("mime_type") or "").lower()
+        if mime.startswith("image/"):
+            return True
+    return False
+
+
+def _normalized_image_fields(block, fallback: dict | None = None) -> list[dict]:
+    if isinstance(block, str):
+        block = {"path": block}
+    if not isinstance(block, dict):
+        block = {}
+    flattened = dict(fallback or {})
+    containers = [block]
+    for key in (
+        "source", "image_url", "input_image", "localImage", "local_image",
+        "image", "file", "metadata", "data",
+    ):
+        nested = block.get(key)
+        if isinstance(nested, dict):
+            containers.append(nested)
+        elif isinstance(nested, str):
+            safe = _safe_image_text(nested)
+            if not safe:
+                continue
+            lowered_key = key.lower()
+            if lowered_key in ("image_url", "url") or safe.lower().startswith(("http://", "https://", "file://")):
+                flattened.setdefault("url", safe)
+            elif lowered_key != "data":
+                flattened.setdefault("path", safe)
+
+    path_keys = (
+        *_IMAGE_PATH_KEYS, "localImage", "local_image", "local_image_path",
+        "localImagePath", "notebook_path", "notebookPath",
+    )
+    url_keys = (*_IMAGE_URL_KEYS,)
+    name_keys = (*_IMAGE_NAME_KEYS, "name", "title")
+    mime_keys = (*_IMAGE_MIME_KEYS,)
+    attachment_keys = (*_IMAGE_ATTACHMENT_KEYS,)
+    for key in path_keys:
+        for container in containers:
+            value = _safe_image_text(container.get(key))
+            if not value:
+                continue
+            if value.lower().startswith(("http://", "https://", "file://")):
+                flattened.setdefault("url", value)
+            else:
+                flattened.setdefault("path", value)
+            break
+        if flattened.get("path") or flattened.get("url"):
+            break
+    url = _pick_image_text(tuple(containers), url_keys)
+    if url:
+        flattened.setdefault("url", url)
+    path = _pick_image_text(tuple(containers), path_keys)
+    if path:
+        if path.lower().startswith(("http://", "https://", "file://")):
+            flattened.setdefault("url", path)
+        else:
+            flattened.setdefault("path", path)
+    filename = _pick_image_text(tuple(containers), name_keys)
+    if filename:
+        flattened.setdefault("filename", filename)
+    mime = _pick_image_text(tuple(containers), mime_keys)
+    if mime:
+        flattened.setdefault("mime", mime)
+    attachment_id = _pick_image_text(tuple(containers), attachment_keys)
+    if attachment_id:
+        flattened.setdefault("attachment_id", attachment_id)
+    return codex_image_fields(flattened)
+
+
+def _extract_images_from_value(value, fallback: dict | None = None, *, depth: int = 0) -> list[dict]:
+    if depth > 6 or value is None:
+        return []
+    if isinstance(value, list):
+        images: list[dict] = []
+        for item in value:
+            images.extend(_extract_images_from_value(item, fallback, depth=depth + 1))
+        return images
+    if not isinstance(value, dict):
+        return []
+    if _looks_like_image_block(value):
+        fields = _normalized_image_fields(value, fallback)
+        return fields or [dict(fallback or {})]
+    images: list[dict] = []
+    for key in ("images", "content", "parts", "part", "message", "result", "output", "data", "events", "items"):
+        nested = value.get(key)
+        if isinstance(nested, (dict, list)):
+            images.extend(_extract_images_from_value(nested, fallback, depth=depth + 1))
+    return images
+
+
+def _image_label(fields: dict) -> str:
+    return (
+        str(fields.get("filename") or "")
+        or str(fields.get("path") or "")
+        or str(fields.get("url") or "")
+        or str(fields.get("attachment_id") or "")
+        or "图像"
+    )[:500]
+
+
+def _structured_content_text(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        parts = [_structured_content_text(item) for item in value]
+        return "\n".join(part for part in parts if part)
+    if isinstance(value, dict):
+        if _looks_like_image_block(value):
+            return ""
+        typ = str(value.get("type") or "").strip().lower()
+        if typ in (
+            "thinking", "reasoning", "redacted_thinking", "tool_use", "tool_call",
+            "function_call", "tool_result", "function_call_output",
+        ):
+            return ""
+        for key in ("text", "output_text", "content", "message", "delta", "value", "stdout"):
+            if key in value:
+                text = _structured_content_text(value[key])
+                if text:
+                    return text
+        return ""
+    if isinstance(value, (int, float)):
+        return str(value)
+    return ""
+
+
+def _safe_output_text(value, limit: int = 4000) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, list):
+        text = "\n".join(
+            part for part in (
+                _structured_content_text(item) if isinstance(item, dict) else _codex_text(item)
+                for item in value
+            ) if part
+        )
+    elif isinstance(value, dict):
+        text = _structured_content_text(value)
+        if not text:
+            try:
+                text = json.dumps(value, ensure_ascii=False, default=str)
+            except (TypeError, ValueError):
+                text = str(value)
+    else:
+        text = _codex_text(value)
+    text = _DATA_IMAGE_RE.sub("[图像数据已省略]", text).strip()
+    return text[:limit]
+
+
+def _structured_usage(raw) -> dict:
+    if not isinstance(raw, dict):
+        return {}
+    candidates: list[dict] = [raw]
+    for key in ("usage", "token_usage", "tokenUsage", "tokens"):
+        value = raw.get(key)
+        if isinstance(value, dict):
+            candidates.append(value)
+    for container_key in ("message", "part", "state", "data", "properties", "info"):
+        container = raw.get(container_key)
+        if not isinstance(container, dict):
+            continue
+        candidates.append(container)
+        for key in ("usage", "token_usage", "tokenUsage", "tokens"):
+            value = container.get(key)
+            if isinstance(value, dict):
+                candidates.append(value)
+
+    usage: dict[str, int] = {}
+
+    def put(target: str, value):
+        number = _safe_int(value)
+        if number is None:
+            return
+        current = usage.get(target)
+        if current is None or (current == 0 and number):
+            usage[target] = number
+
+    for source in candidates:
+        put("input_tokens", source.get("input_tokens"))
+        put("input_tokens", source.get("inputTokens"))
+        put("input_tokens", source.get("prompt_tokens"))
+        put("input_tokens", source.get("promptTokens"))
+        put("output_tokens", source.get("output_tokens"))
+        put("output_tokens", source.get("outputTokens"))
+        put("output_tokens", source.get("completion_tokens"))
+        put("output_tokens", source.get("completionTokens"))
+        put("total_tokens", source.get("total_tokens"))
+        put("total_tokens", source.get("totalTokens"))
+        put("cached_input_tokens", source.get("cached_input_tokens"))
+        put("cached_input_tokens", source.get("cachedInputTokens"))
+        put("cached_input_tokens", source.get("cache_read_input_tokens"))
+        put("cached_input_tokens", source.get("cacheReadInputTokens"))
+        cache = source.get("cache")
+        if isinstance(cache, dict):
+            put("cached_input_tokens", cache.get("read"))
+            put("cached_input_tokens", cache.get("read_tokens"))
+        if "input" in source and "output" in source and "input_tokens" not in source:
+            put("input_tokens", source.get("input"))
+            put("output_tokens", source.get("output"))
+
+    if "total_tokens" not in usage and (
+        "input_tokens" in usage or "output_tokens" in usage
+    ):
+        usage["total_tokens"] = usage.get("input_tokens", 0) + usage.get("output_tokens", 0)
+    return usage
+
+
+def _collect_nested_containers(obj: dict, *, tool_only: bool = False) -> list[dict]:
+    keys = (
+        "properties", "part", "data", "message", "state", "metadata", "result",
+        "response", "event", "tool", "tool_call", "toolCall", "tool_use", "toolUse",
+        "function_call", "functionCall", "function", "mcp_tool_call",
+    )
+    containers: list[dict] = []
+    seen: set[int] = set()
+
+    def visit(value, depth: int):
+        if not isinstance(value, dict) or depth > 5 or id(value) in seen:
+            return
+        seen.add(id(value))
+        containers.append(value)
+        for key in keys:
+            visit(value.get(key), depth + 1)
+        if tool_only:
+            for key, nested in value.items():
+                lower_key = str(key).replace("_", "").replace("-", "").lower()
+                if lower_key.endswith("toolcall") or lower_key.endswith("tooluse"):
+                    visit(nested, depth + 1)
+
+    visit(obj, 0)
+    return containers
+
+
+def _session_id_from_object(obj: dict) -> str:
+    for container in _collect_nested_containers(obj):
+        value = _first_text(container, (
+            "session_id", "sessionID", "sessionId", "thread_id", "threadId",
+            "conversation_id", "conversationId",
+        ))
+        if value:
+            return value
+    return ""
+
+
+def _cwd_from_object(obj: dict) -> str:
+    for container in _collect_nested_containers(obj):
+        value = _first_text(container, (
+            "cwd", "working_directory", "workingDirectory", "workdir", "workDir",
+            "directory", "workdir_path", "cwd_path",
+        ))
+        if value:
+            return value
+    return ""
+
+
+def _event_type(obj: dict) -> str:
+    return str(obj.get("type") or obj.get("eventType") or "").strip()
+
+
+def _looks_like_structured_event(obj: dict) -> bool:
+    typ = _event_type(obj).lower()
+    if typ in _KNOWN_EVENT_TYPES:
+        return True
+    if typ.startswith((
+        "assistant.", "user.", "message.", "tool.", "tool_", "response.",
+        "session.", "turn.", "step_", "function.", "mcp.",
+    )):
+        return True
+    role = str(obj.get("role") or "").lower()
+    if role in ("assistant", "user", "tool"):
+        return True
+    if isinstance(obj.get("message"), dict) and (
+        obj["message"].get("role") or obj["message"].get("content") is not None
+    ):
+        return True
+    if isinstance(obj.get("content"), list) and obj["content"] and all(
+        isinstance(item, (str, dict)) for item in obj["content"]
+    ):
+        return True
+    if ("result" in obj or "output_text" in obj) and (
+        "usage" in obj or "session_id" in obj or "sessionID" in obj or not typ
+    ):
+        return True
+    return False
+
+
+def _is_tool_event_type(typ: str, obj: dict) -> bool:
+    if typ in _TOOL_CALL_EVENT_TYPES or typ in _TOOL_RESULT_EVENT_TYPES:
+        return True
+    if typ.endswith((".tool_call", ".tool_use", ".tool_result", ".function_call")):
+        return True
+    part = obj.get("part")
+    if isinstance(part, dict) and str(part.get("type") or "").lower() in (
+        "tool", "tool_use", "tool_call", "tool_result",
+    ):
+        return True
+    if any(isinstance(obj.get(key), dict) for key in ("tool_call", "toolCall", "tool_use", "toolUse")):
+        return True
+    return False
+
+
+def _is_result_event_type(typ: str, obj: dict) -> bool:
+    if typ in (
+        "result", "final", "final_result", "completion", "response.completed",
+        "turn.completed", "step_finish",
+    ) or typ.endswith((".result", ".finish")):
+        return True
+    if not typ and "result" in obj and not isinstance(obj.get("content"), list):
+        return True
+    return False
+
+
+def _is_error_result(obj: dict) -> bool:
+    if obj.get("is_error") or obj.get("isError"):
+        return True
+    subtype = str(obj.get("subtype") or "").lower()
+    status = str(obj.get("status") or "").lower()
+    if subtype in ("error", "failed", "failure") or status in ("error", "failed", "failure"):
+        return True
+    data = obj.get("data")
+    if isinstance(data, dict) and (data.get("is_error") or data.get("isError")):
+        return True
+    return False
+
+
+def _content_blocks_from_message(obj: dict):
+    candidates: list[dict] = [obj]
+    message = obj.get("message")
+    if isinstance(message, dict):
+        candidates.insert(0, message)
+    data = obj.get("data")
+    if isinstance(data, dict):
+        candidates.append(data)
+        if isinstance(data.get("message"), dict):
+            candidates.insert(0, data["message"])
+    for candidate in candidates:
+        if "content" in candidate:
+            return candidate.get("content")
+        if "text" in candidate and isinstance(candidate.get("text"), str):
+            return candidate.get("text")
+    part = obj.get("part")
+    if isinstance(part, dict):
+        if "text" in part:
+            return part.get("text")
+        if "content" in part:
+            return part.get("content")
+    return None
+
+
+def _result_text_from_object(obj: dict) -> str:
+    for key in ("result", "output_text", "content", "output", "text", "message"):
+        if key in obj:
+            text = _structured_content_text(obj.get(key))
+            if text:
+                return text
+    for key in ("data", "response", "message", "part"):
+        nested = obj.get(key)
+        if isinstance(nested, dict):
+            for inner in ("result", "output_text", "content", "output", "text", "message"):
+                if inner in nested:
+                    text = _structured_content_text(nested.get(inner))
+                    if text:
+                        return text
+    return ""
+
+
+def _error_message_from_object(obj: dict, fallback: str = "") -> str:
+    nested = obj.get("error")
+    if isinstance(nested, dict):
+        message = _first_text(nested, ("message", "detail", "reason", "error", "text"))
+        if message:
+            return message
+    elif nested:
+        message = _safe_text_value(nested)
+        if message:
+            return message
+    for key in ("message", "detail", "reason", "error", "result", "content"):
+        value = _safe_text_value(obj.get(key))
+        if value:
+            return value
+    data = obj.get("data")
+    if isinstance(data, dict):
+        for key in ("message", "detail", "reason", "error", "content"):
+            value = _safe_text_value(data.get(key))
+            if value:
+                return value
+    return str(fallback or "CLI 返回了错误事件").strip()
+
+
+def _pick_from_containers(containers: list[dict], keys: tuple[str, ...]):
+    for container in containers:
+        for key in keys:
+            if key not in container:
+                continue
+            value = container.get(key)
+            if value is None:
+                continue
+            if isinstance(value, str) and not value.strip():
+                continue
+            return value
+    return None
+
+
+def _infer_tool_name_from_key(key: str) -> str:
+    text = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", str(key))
+    text = re.sub(r"[-_ ]*(?:tool_?call|tool_?use)$", "", text, flags=re.IGNORECASE)
+    return text.strip("_- ")
+
+
+def _infer_tool_name(containers: list[dict], event_type: str) -> str:
+    value = _pick_from_containers(containers, (
+        "tool_name", "toolName", "function_name", "functionName", "name", "tool",
+    ))
+    name = _safe_text_value(value)
+    if name:
+        return name
+    for container in containers:
+        for key, nested in container.items():
+            lower = str(key).replace("_", "").replace("-", "").lower()
+            if isinstance(nested, dict) and (lower.endswith("toolcall") or lower.endswith("tooluse")):
+                inferred = _infer_tool_name_from_key(key)
+                if inferred:
+                    return inferred
+    return ""
+
+
+def _command_from_sources(sources: list[dict]):
+    value = _pick_from_containers(sources, (
+        "command", "cmd", "script", "shell_command", "shellCommand",
+        "command_line", "commandLine", "executable",
+    ))
+    if isinstance(value, list):
+        return " ".join(str(item) for item in value if item is not None).strip()
+    return _safe_text_value(value)
+
+
+def _tool_status_phase(status: str, event_type: str, obj: dict, output_present: bool) -> str:
+    lowered = str(status or "").strip().lower()
+    if lowered in ("pending", "running", "in_progress", "started", "start", "queued"):
+        return "started"
+    if lowered in ("completed", "complete", "success", "succeeded", "done", "exited"):
+        if event_type in ("tool.execution_start", "tool.started", "tool.call.started"):
+            return "started"
+        return "completed"
+    if lowered in ("failed", "failure", "error", "cancelled", "canceled", "timeout", "killed"):
+        return "completed"
+    if event_type in ("tool.execution_start", "tool.started", "tool.call.started", "tool_call_started"):
+        return "started"
+    if event_type in _TOOL_RESULT_EVENT_TYPES:
+        return "completed"
+    subtype = str(obj.get("subtype") or "").lower()
+    if subtype in ("started", "start", "in_progress", "running"):
+        return "started"
+    if subtype in ("completed", "complete", "success", "error", "failed"):
+        return "completed"
+    if event_type in ("tool_result", "function_call_output"):
+        return "completed"
+    return "completed" if output_present else "started"
+
+
+def _extract_changes_from_sources(sources: list[dict], tool_name: str, args) -> list[dict]:
+    changes: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+
+    def add_change(path: str, status: str):
+        path = _safe_text_value(path)
+        if not path:
+            return
+        status = _safe_text_value(status) or "update"
+        key = (path, status)
+        if key in seen:
+            return
+        seen.add(key)
+        changes.append({"path": path, "status": status})
+
+    normalized_tool = _normalized_tool_name(tool_name)
+    default_status = (
+        "delete" if "delete" in normalized_tool or "remove" in normalized_tool
+        else "create" if "create" in normalized_tool or normalized_tool == "writefile"
+        else "update"
+    )
+
+    for source in sources:
+        raw_changes = None
+        for key in ("changes", "file_changes", "fileChanges", "files"):
+            if key in source:
+                raw_changes = source.get(key)
+                if raw_changes:
+                    break
+        if isinstance(raw_changes, dict):
+            if any(key in raw_changes for key in ("path", "file", "file_path", "filePath")):
+                raw_changes = [raw_changes]
+            else:
+                for path, status in raw_changes.items():
+                    add_change(path, _safe_text_value(status) or default_status)
+                continue
+        if isinstance(raw_changes, list):
+            for entry in raw_changes:
+                if isinstance(entry, dict):
+                    path = _first_text(entry, (
+                        "path", "file", "file_path", "filePath", "notebook_path",
+                        "notebookPath", "target_file", "targetFile", "filename",
+                    ))
+                    status = _first_text(entry, ("status", "kind", "type", "operation")) or default_status
+                    add_change(path, status)
+                else:
+                    add_change(_safe_text_value(entry), default_status)
+
+    if not changes:
+        path_value = _pick_from_containers(sources, (
+            "file_path", "filePath", "notebook_path", "notebookPath",
+            "target_file", "targetFile", "absolute_path", "absolutePath",
+            "path", "filename", "file",
+        ))
+        if isinstance(path_value, list):
+            for path in path_value:
+                add_change(_safe_text_value(path), default_status)
+        else:
+            add_change(_safe_text_value(path_value), default_status)
+
+    if not changes and _normalized_tool_name(tool_name) in ("applypatch", "patch"):
+        patch_text = _safe_text_value(args)
+        for match in re.finditer(
+            r"\*\*\*\s*(Add|Update|Delete)\s+File:\s*([^\r\n]+)",
+            patch_text,
+            re.IGNORECASE,
+        ):
+            status = {"add": "create", "update": "update", "delete": "delete"}.get(
+                match.group(1).lower(), "update",
+            )
+            add_change(match.group(2).strip(), status)
+    return changes
+
+
+class StructuredOutputParser:
+    """Incrementally normalize Codex, Claude Code, OpenCode and generic CLI JSON events."""
+
+    def __init__(self, executor_id: str = "", *, conflict_codex: bool = False) -> None:
+        self.executor_id = str(executor_id or "").strip().lower()
+        self._codex_parser = (
+            CodexOutputParser(conflict_codex=conflict_codex)
+            if self.executor_id == "codex" or self.executor_id.startswith("codex:")
+            else None
+        )
+        self.events: list[dict] = []
+        self.errors: list[str] = []
+        self.usage: dict = {}
+        self.final_text = ""
+        self.structured = False
+        self.session_id = ""
+        self.cwd = ""
+        self.completed = False
+        self._raw_lines: list[str] = []
+        self._whole_text = ""
+        self._pending_tools: dict[str, dict] = {}
+        self._pending_order: list[str] = []
+        self._emitted_tool_keys: set[tuple[str, str]] = set()
+        self._emitted_image_calls: set[tuple[str, str]] = set()
+        self._emitted_text_values: set[str] = set()
+        self._sequence = 0
+        self._new_events: list[dict] = []
+        self._line_text = ""
+        self._line_errors: list[str] = []
+        self._line_usage: dict = {}
+
+    def _push_event(self, event: dict):
+        self.events.append(event)
+        self._new_events.append(event)
+
+    def _push_error(self, message: str, *, title: str = "CLI 错误", event_type: str = ""):
+        message = str(message or "").strip()
+        if not message:
+            return
+        self._push_event(_codex_event(
+            "error", title, message,
+            {"fatal": True, "event_type": event_type},
+        ))
+        if message not in self.errors:
+            self.errors.append(message)
+        if message not in self._line_errors:
+            self._line_errors.append(message)
+
+    def _emit_text(self, text: str, *, title: str = "模型消息") -> str:
+        text = str(text or "").strip()
+        if not text:
+            return ""
+        self.final_text = text
+        self._line_text = text
+        if text not in self._emitted_text_values:
+            self._emitted_text_values.add(text)
+            self._push_event(_codex_event(
+                "text", title, text,
+                {"item_type": "assistant_message"},
+            ))
+        return text
+
+    def _emit_image(self, fields: dict, *, item_id: str = "", item_type: str = "image", call_id: str = ""):
+        fields = {
+            key: value for key, value in (fields or {}).items()
+            if key in ("path", "url", "filename", "mime", "attachment_id") and value
+        }
+        if not (fields.get("path") or fields.get("url") or fields.get("attachment_id")):
+            return
+        signature = json.dumps(fields, ensure_ascii=False, sort_keys=True)
+        if call_id:
+            dedupe = (call_id, signature)
+            if dedupe in self._emitted_image_calls:
+                return
+            self._emitted_image_calls.add(dedupe)
+        self._push_event(_codex_event(
+            "image", "查看图像", _image_label(fields),
+            {
+                "item_id": item_id,
+                "call_id": call_id,
+                "item_type": item_type,
+                **fields,
+            },
+        ))
+
+    def _emit_images_from_content(self, value, *, fallback: dict | None = None, item_id: str = "", call_id: str = ""):
+        for fields in _extract_images_from_value(value, fallback):
+            self._emit_image(fields, item_id=item_id, call_id=call_id)
+
+    def _update_context(self, obj: dict):
+        session_id = _session_id_from_object(obj)
+        if session_id:
+            self.session_id = session_id
+        cwd = _cwd_from_object(obj)
+        if cwd:
+            self.cwd = cwd
+
+    def _build_tool_info(self, obj: dict, *, event_type: str = "", force_phase: str = "") -> dict:
+        containers = _collect_nested_containers(obj, tool_only=True)
+        args_value = _pick_from_containers(containers, (
+            "input", "arguments", "args", "parameters", "params",
+            "tool_input", "toolInput", "tool_args", "toolArgs",
+        ))
+        args = _maybe_json_object(args_value)
+        args_dict = args if isinstance(args, dict) else {}
+        search_sources = [args_dict, *containers] if args_dict else list(containers)
+        tool_name = _infer_tool_name(containers, event_type)
+        call_id = _safe_text_value(_pick_from_containers(containers, (
+            "callID", "call_id", "callId", "tool_use_id", "toolUseId",
+            "tool_call_id", "toolCallId", "item_id", "itemId", "id",
+        )))
+        command = _command_from_sources(search_sources)
+        if not command and isinstance(args_value, str):
+            command = _safe_text_value(args_value)
+        cwd = ""
+        for source in search_sources:
+            cwd = _first_text(source, (
+                "cwd", "working_directory", "workingDirectory", "workdir", "workDir",
+                "directory", "workdir_path", "cwd_path",
+            ))
+            if cwd:
+                break
+        if not cwd:
+            cwd = self.cwd
+        output_value = _pick_from_containers(containers, (
+            "output", "result", "content", "stdout", "aggregated_output",
+            "text", "message", "error", "stderr",
+        ))
+        exit_code = None
+        for source in search_sources:
+            exit_code = _first_int(source, (
+                "exit_code", "exitCode", "exit", "return_code", "returnCode",
+                "status_code", "statusCode",
+            ))
+            if exit_code is not None:
+                break
+            nested_result = source.get("result")
+            if isinstance(nested_result, dict):
+                exit_code = _first_int(nested_result, (
+                    "exit_code", "exitCode", "exit", "return_code", "returnCode",
+                ))
+                if exit_code is not None:
+                    break
+            metadata = source.get("metadata")
+            if isinstance(metadata, dict):
+                exit_code = _first_int(metadata, (
+                    "exit_code", "exitCode", "exit", "return_code", "returnCode",
+                ))
+                if exit_code is not None:
+                    break
+        status = ""
+        for source in containers:
+            status = _first_text(source, ("status", "phase", "subtype", "outcome"))
+            if status:
+                break
+        is_error = bool(
+            obj.get("is_error") or obj.get("isError")
+            or any(container.get("is_error") or container.get("isError") for container in containers)
+        )
+        for source in search_sources:
+            success = source.get("success")
+            if isinstance(success, bool):
+                is_error = is_error or not success
+                if not status:
+                    status = "completed" if success else "failed"
+                break
+        output_text = _safe_output_text(output_value) if output_value is not None else ""
+        phase = force_phase or _tool_status_phase(
+            status, event_type, obj, bool(output_text),
+        )
+        if phase == "completed":
+            if is_error or (isinstance(exit_code, int) and exit_code != 0):
+                if str(status).lower() not in (
+                    "failed", "failure", "error", "cancelled", "canceled", "timeout",
+                ):
+                    status = "failed"
+            status = status or "completed"
+        else:
+            status = status or "started"
+        if phase == "completed" and exit_code is None and not is_error:
+            match = re.search(
+                r"(?im)^(?:exit code|exit_code|process exited with code)\s*[:=]?\s*(-?\d+)\b",
+                output_text,
+            )
+            if match:
+                exit_code = int(match.group(1))
+        return {
+            "name": tool_name,
+            "normalized_name": _normalized_tool_name(tool_name),
+            "call_id": call_id,
+            "args": args,
+            "args_dict": args_dict,
+            "command": command,
+            "cwd": cwd,
+            "output_value": output_value,
+            "output_text": output_text,
+            "exit_code": exit_code,
+            "status": status,
+            "is_error": is_error,
+            "phase": phase,
+            "event_type": event_type,
+            "containers": containers,
+            "search_sources": search_sources,
+        }
+
+    def _find_pending_tool(self, info: dict):
+        call_id = str(info.get("call_id") or "")
+        if call_id and call_id in self._pending_tools:
+            self._pending_order = [key for key in self._pending_order if key != call_id]
+            return self._pending_tools.pop(call_id)
+        name = info.get("normalized_name") or ""
+        if name:
+            for key in reversed(list(self._pending_order)):
+                pending = self._pending_tools.get(key)
+                if pending and pending.get("normalized_name") == name:
+                    self._pending_order = [item for item in self._pending_order if item != key]
+                    return self._pending_tools.pop(key)
+        return None
+
+    def _merge_tool_info(self, pending: dict | None, info: dict) -> dict:
+        if not pending:
+            return info
+        merged = dict(pending)
+        for key, value in info.items():
+            if value not in (None, "", {}, []):
+                if key in ("containers", "search_sources"):
+                    merged[key] = [*info.get(key, []), *pending.get(key, [])]
+                else:
+                    merged[key] = value
+            elif key not in merged:
+                merged[key] = value
+        merged["normalized_name"] = _normalized_tool_name(merged.get("name"))
+        return merged
+
+    def _tool_category(self, info: dict) -> str:
+        normalized = info.get("normalized_name") or _normalized_tool_name(info.get("name"))
+        if normalized in _COMMAND_TOOL_NAMES:
+            return "command"
+        if normalized in _IMAGE_TOOL_NAMES:
+            return "image"
+        if normalized in _READ_TOOL_NAMES:
+            for source in info.get("search_sources") or []:
+                path = _first_text(source, (
+                    "file_path", "filePath", "path", "localImage", "local_image",
+                ))
+                if path:
+                    suffix = Path(path.split("?", 1)[0]).suffix.lower()
+                    if suffix in _IMAGE_MIME_BY_SUFFIX:
+                        return "image"
+        if normalized in _FILE_CHANGE_TOOL_NAMES:
+            return "file_change"
+        return "tool"
+
+    def _emit_command_event(self, info: dict):
+        call_id = info.get("call_id") or ""
+        item_id = call_id or f"command-{self._sequence}"
+        phase = info.get("phase") or "completed"
+        dedupe = (call_id, phase) if call_id else None
+        if dedupe and dedupe in self._emitted_tool_keys:
+            return
+        if dedupe:
+            self._emitted_tool_keys.add(dedupe)
+        command = info.get("command") or info.get("name") or ""
+        data = {
+            "item_id": item_id,
+            "call_id": call_id,
+            "item_type": info.get("name") or "command",
+            "phase": phase,
+            "command": command,
+            "cwd": info.get("cwd") or "",
+            "status": info.get("status") or phase,
+            "exit_code": info.get("exit_code"),
+        }
+        if info.get("output_text"):
+            data["output"] = info["output_text"]
+        title = "命令开始" if phase == "started" else "命令结束"
+        self._push_event(_codex_event("command", title, command, data))
+
+    def _emit_file_change_event(self, info: dict):
+        call_id = info.get("call_id") or ""
+        if call_id and (call_id, "file_change") in self._emitted_tool_keys:
+            return
+        changes = _extract_changes_from_sources(
+            info.get("search_sources") or info.get("containers") or [],
+            str(info.get("name") or ""),
+            info.get("args"),
+        )
+        if not changes:
+            return
+        if call_id:
+            self._emitted_tool_keys.add((call_id, "file_change"))
+        detail = "\n".join(f"{item['status']} {item['path']}" for item in changes)
+        self._push_event(_codex_event(
+            "file_change",
+            "文件变更",
+            detail,
+            {
+                "item_id": call_id or f"file-{self._sequence}",
+                "call_id": call_id,
+                "item_type": info.get("name") or "file_change",
+                "changes": changes,
+                "status": info.get("status") or "completed",
+            },
+        ))
+
+    def _emit_image_tool_event(self, info: dict):
+        call_id = info.get("call_id") or ""
+        fallback = {}
+        for source in info.get("search_sources") or []:
+            fields = _normalized_image_fields(source, fallback)
+            if fields:
+                fallback = fields[0]
+                break
+        if fallback:
+            self._emit_image(
+                fallback,
+                item_id=call_id or f"image-{self._sequence}",
+                item_type=info.get("name") or "image",
+                call_id=call_id,
+            )
+        self._emit_images_from_content(
+            info.get("output_value"),
+            fallback=fallback,
+            item_id=call_id or f"image-{self._sequence}",
+            call_id=call_id,
+        )
+
+    def _emit_tool_result_event(self, info: dict):
+        name = info.get("name") or "工具"
+        call_id = info.get("call_id") or ""
+        detail = info.get("output_text") or info.get("status") or name
+        self._push_event(_codex_event(
+            "tool_result",
+            f"工具结果: {name}",
+            detail[:4000],
+            {
+                "item_id": call_id or f"tool-{self._sequence}",
+                "call_id": call_id,
+                "item_type": name,
+                "status": info.get("status") or "completed",
+                "exit_code": info.get("exit_code"),
+                "output": info.get("output_text") or "",
+            },
+        ))
+
+    def _handle_tool_event(self, obj: dict, *, event_type: str = "", force_phase: str = ""):
+        info = self._build_tool_info(obj, event_type=event_type, force_phase=force_phase)
+        pending = self._find_pending_tool(info)
+        merged = self._merge_tool_info(pending, info)
+        call_id = merged.get("call_id") or ""
+        phase = merged.get("phase") or "completed"
+        if phase == "started" and call_id:
+            self._pending_tools[call_id] = merged
+            self._pending_order.append(call_id)
+        elif not call_id:
+            self._sequence += 1
+
+        category = self._tool_category(merged)
+        if category == "command":
+            self._emit_command_event(merged)
+            self._emit_images_from_content(
+                merged.get("output_value"),
+                item_id=call_id or f"image-{self._sequence}",
+                call_id=call_id,
+            )
+            return
+        if category == "image":
+            self._emit_image_tool_event(merged)
+            return
+        if category == "file_change":
+            self._emit_file_change_event(merged)
+            if phase == "completed" and merged.get("is_error"):
+                self._emit_tool_result_event(merged)
+            return
+
+        tool_key = (call_id, "tool_call") if call_id else None
+        if phase == "started":
+            if not tool_key or tool_key not in self._emitted_tool_keys:
+                if tool_key:
+                    self._emitted_tool_keys.add(tool_key)
+                arguments = merged.get("args")
+                detail = (
+                    _safe_output_text(arguments)
+                    if isinstance(arguments, (dict, list))
+                    else _safe_text_value(arguments)
+                )
+                self._push_event(_codex_event(
+                    "tool_call",
+                    f"工具调用: {merged.get('name') or '工具'}",
+                    detail[:4000],
+                    {
+                        "item_id": call_id or f"tool-{self._sequence}",
+                        "call_id": call_id,
+                        "item_type": merged.get("name") or "tool",
+                        "status": merged.get("status") or "started",
+                    },
+                ))
+            return
+
+        self._emit_tool_result_event(merged)
+
+    def _handle_content_blocks(self, content, *, assistant: bool):
+        if isinstance(content, str):
+            if assistant:
+                self._emit_text(content)
+            return
+        if not isinstance(content, list):
+            if assistant and content is not None:
+                self._emit_text(_structured_content_text(content))
+            return
+        assistant_parts: list[str] = []
+        for block in content:
+            if isinstance(block, str):
+                if assistant:
+                    assistant_parts.append(block)
+                continue
+            if not isinstance(block, dict):
+                continue
+            typ = str(block.get("type") or block.get("kind") or "").strip().lower()
+            if typ in ("text", "output_text", "input_text"):
+                if assistant:
+                    text = _structured_content_text(block)
+                    if text:
+                        assistant_parts.append(text)
+                continue
+            if typ in ("thinking", "reasoning", "redacted_thinking"):
+                continue
+            if typ in ("tool_use", "tool_call", "function_call", "mcp_tool_call", "mcp_tool_use"):
+                self._handle_tool_event(block, event_type="tool_use", force_phase="started")
+                continue
+            if typ in ("tool_result", "function_call_output", "mcp_tool_result"):
+                self._handle_tool_event(block, event_type="tool_result", force_phase="completed")
+                continue
+            if _looks_like_image_block(block):
+                for fields in _normalized_image_fields(block) or [{}]:
+                    self._emit_image(fields, item_type=typ or "image")
+                continue
+            nested_content = block.get("content")
+            if isinstance(nested_content, (list, str)):
+                self._handle_content_blocks(nested_content, assistant=assistant)
+        if assistant_parts:
+            self._emit_text("\n".join(part.strip() for part in assistant_parts if part.strip()))
+
+    def _handle_tool_calls_list(self, obj: dict):
+        for container in _collect_nested_containers(obj):
+            calls = container.get("tool_calls") or container.get("toolCalls")
+            if not isinstance(calls, list):
+                continue
+            for call in calls:
+                if isinstance(call, dict):
+                    self._handle_tool_event(call, event_type="tool_call", force_phase="started")
+
+    def _parse_event(self, obj: dict) -> tuple[bool, dict]:
+        typ = _event_type(obj)
+        low = typ.lower()
+        role = str(obj.get("role") or "").strip().lower()
+        message = obj.get("message")
+        if isinstance(message, dict) and message.get("role"):
+            role = str(message.get("role") or "").strip().lower()
+        if not role and isinstance(obj.get("data"), dict):
+            role = str(obj["data"].get("role") or "").strip().lower()
+
+        recognized = _looks_like_structured_event(obj)
+        self.structured = self.structured or recognized
+        self._update_context(obj)
+        usage: dict = {}
+        if (
+            low in (
+                "result", "final", "final_result", "completion", "response.completed",
+                "turn.completed", "step_finish", "usage", "token_count",
+            )
+            or (not typ and isinstance(obj.get("usage"), dict))
+        ):
+            usage = _structured_usage(obj)
+            if usage:
+                self.usage = {**self.usage, **usage}
+                self._line_usage.update(usage)
+                usage_event = _codex_usage_event(usage)
+                if usage_event:
+                    self._push_event(usage_event)
+
+        if _is_tool_event_type(low, obj):
+            self._handle_tool_event(obj, event_type=low)
+            self._handle_tool_calls_list(obj)
+            return True, {}
+
+        if low in ("error", "turn.failed", "failed") or low.endswith(".error"):
+            self._push_error(
+                _error_message_from_object(obj),
+                title="CLI 执行失败" if low == "turn.failed" else "CLI 错误",
+                event_type=low,
+            )
+            return True, {}
+
+        if _is_result_event_type(low, obj):
+            self.completed = True
+            text = _result_text_from_object(obj)
+            if _is_error_result(obj):
+                self._push_error(
+                    _error_message_from_object(obj, text),
+                    title="CLI 执行失败",
+                    event_type=low,
+                )
+            elif text:
+                self._emit_text(text, title="模型消息")
+            self._emit_images_from_content(obj)
+            self._handle_tool_calls_list(obj)
+            return True, usage
+
+        part = obj.get("part")
+        part_type = str(part.get("type") or "").strip().lower() if isinstance(part, dict) else ""
+        is_message_event = (
+            low in (
+                "assistant", "assistant_message", "agent_message", "assistant.message",
+                "message", "message.updated", "message.completed", "user", "user_message",
+                "user.message", "text", "assistant_text", "output_text",
+            )
+            or role in ("assistant", "user", "tool")
+            or part_type in ("text", "message")
+        )
+        if is_message_event:
+            content = _content_blocks_from_message(obj)
+            assistant_message = role not in ("user", "tool") and low not in (
+                "user", "user_message", "user.message",
+            )
+            if content is not None:
+                self._handle_content_blocks(content, assistant=assistant_message)
+            elif part_type == "text":
+                text = _first_text(part or {}, ("text", "content"))
+                if text:
+                    self._emit_text(text)
+            else:
+                self._emit_images_from_content(obj)
+            self._handle_tool_calls_list(obj)
+            return True, usage
+
+        wrapper_recognized = False
+        for key in ("events", "messages", "items", "records", "steps"):
+            wrapper = obj.get(key)
+            if isinstance(wrapper, list):
+                for item in wrapper:
+                    wrapper_recognized = self._feed_value(item) or wrapper_recognized
+        if wrapper_recognized:
+            return True, usage
+
+        data = obj.get("data")
+        if isinstance(data, dict) and _looks_like_structured_event(data):
+            return self._parse_event(data)
+        if isinstance(data, list):
+            for item in data:
+                if isinstance(item, dict):
+                    recognized = self._feed_value(item) or recognized
+            return recognized, usage
+        return recognized, usage
+
+    def _feed_value(self, obj) -> bool:
+        if isinstance(obj, list):
+            recognized = False
+            for item in obj:
+                recognized = self._feed_value(item) or recognized
+            return recognized
+        if not isinstance(obj, dict):
+            return False
+        recognized, _usage = self._parse_event(obj)
+        return bool(recognized)
+
+    def feed_line(self, line: str) -> dict:
+        if self._codex_parser is not None:
+            return self._codex_parser.feed_line(line)
+        self._raw_lines.append(str(line or ""))
+        parsed = {
+            "recognized": False,
+            "structured": False,
+            "events": [],
+            "text": "",
+            "errors": [],
+            "usage": {},
+            "session_id": "",
+        }
+        stripped = str(line or "").strip()
+        if not stripped:
+            return parsed
+        try:
+            obj = json.loads(stripped)
+        except (TypeError, ValueError):
+            return parsed
+        self._new_events = []
+        self._line_text = ""
+        self._line_errors = []
+        self._line_usage = {}
+        before_structured = self.structured
+        recognized = self._feed_value(obj)
+        if not recognized:
+            self.structured = before_structured
+            return parsed
+        parsed.update({
+            "recognized": True,
+            "structured": self.structured,
+            "events": list(self._new_events),
+            "text": self._line_text,
+            "errors": list(self._line_errors),
+            "usage": dict(self._line_usage),
+            "session_id": self.session_id,
+        })
+        return parsed
+
+    def feed_text(self, text: str) -> dict:
+        if self._codex_parser is not None:
+            for line in str(text or "").splitlines():
+                self._codex_parser.feed_line(line)
+            return self._codex_parser.result()
+        raw = str(text or "")
+        self._whole_text = raw
+        try:
+            obj = json.loads(raw)
+        except (TypeError, ValueError):
+            for line in raw.splitlines():
+                self.feed_line(line)
+        else:
+            self._raw_lines = [raw]
+            self._new_events = []
+            self._line_text = ""
+            self._line_errors = []
+            self._line_usage = {}
+            self._feed_value(obj)
+        return self.result()
+
+    def result(self) -> dict:
+        if self._codex_parser is not None:
+            return self._codex_parser.result()
+        text = self.final_text
+        if not self.structured:
+            raw = self._whole_text or "\n".join(self._raw_lines)
+            text = raw.strip()
+        return {
+            "structured": self.structured,
+            "completed": self.completed,
+            "text": text,
+            "events": list(self.events),
+            "errors": list(self.errors),
+            "usage": dict(self.usage),
+            "session_id": self.session_id,
+        }
+
+
 def parse_codex_output(stdout: str, *, conflict_codex: bool = False) -> dict:
     """Parse ``codex exec --json`` JSONL while remaining safe on plain output."""
     parser = CodexOutputParser(conflict_codex=conflict_codex)
@@ -1760,6 +3203,15 @@ def parse_codex_output(stdout: str, *, conflict_codex: bool = False) -> dict:
 
 def extract_codex_result(stdout: str) -> str:
     return str(parse_codex_output(stdout).get("text") or "")
+
+
+def parse_cli_output(executor_id: str, stdout: str, *, conflict_codex: bool = False) -> dict:
+    """Parse structured output for Codex, Claude Code, OpenCode and generic CLI JSONL."""
+    executor = str(executor_id or "").strip().lower()
+    if executor == "codex" or executor.startswith("codex:"):
+        return parse_codex_output(stdout, conflict_codex=conflict_codex)
+    parser = StructuredOutputParser(executor)
+    return parser.feed_text(stdout)
 
 
 def diagnostic_tail(text: str, *, max_lines: int = 20, max_chars: int = 2000) -> str:
@@ -1973,30 +3425,34 @@ def execute_cli_agent(
 
     full_stdout = "".join(stdout_lines)
     full_stderr = "".join(stderr_lines)
-    codex_output = None
+    parsed_output = None
     result_text = full_stdout.strip()
     if executor == "codex":
-        codex_output = parse_codex_output(full_stdout, conflict_codex=conflict_codex)
-        result_text = str(codex_output.get("text") or "").strip()
+        parsed_output = parse_codex_output(full_stdout, conflict_codex=conflict_codex)
+        result_text = str(parsed_output.get("text") or "").strip()
+    else:
+        parsed_output = parse_cli_output(executor, full_stdout)
+        if parsed_output.get("structured"):
+            result_text = str(parsed_output.get("text") or "").strip()
 
     if executor == "claude" and re.fullmatch(r"Error: Reached max turns \(\d+\)", full_stdout.strip()):
         raise ValueError(full_stdout.strip())
-    completed = bool((codex_output or {}).get("completed"))
+    completed = bool((parsed_output or {}).get("completed"))
     has_result = completed or bool(result_text)
     stderr_error = _codex_stderr_error(full_stderr) if conflict_codex else ""
-    if conflict_codex and codex_output and (
-        proc.returncode != 0 or codex_output["errors"] or codex_output.get("warning_only")
+    if conflict_codex and parsed_output and (
+        proc.returncode != 0 or parsed_output["errors"] or parsed_output.get("warning_only")
         or stderr_error or not has_result
     ):
         lines = [line.strip() for line in full_stderr.splitlines()
                  if line.strip() and not _is_codex_config_warning(line.strip())]
         fatal = [line for line in lines if re.search(r"\b(?:error|fatal)\b", line, re.I)]
         reason = (
-            next(iter(codex_output["errors"]), "")
+            next(iter(parsed_output["errors"]), "")
             or stderr_error
             or diagnostic_tail("\n".join(fatal or lines) or result_text, max_chars=1200)
         )
-        if not reason and codex_output.get("warning_only"):
+        if not reason and parsed_output.get("warning_only"):
             reason = "Codex 仅返回配置警告，未收到执行结果"
         if not reason and not has_result:
             reason = "Codex 未返回正常执行结果"
@@ -2004,14 +3460,14 @@ def execute_cli_agent(
             "ok": False, "exit_code": proc.returncode,
             "error": f"{agent_name} 执行失败 (code={proc.returncode}): {reason or '未返回错误详情'}",
             "text": result_text, "raw_stdout": full_stdout, "stderr": full_stderr,
-            "structured": codex_output["structured"], "structured_events": codex_output["events"],
-            "usage": codex_output["usage"], "external_session_id": codex_output["session_id"],
+            "structured": parsed_output["structured"], "structured_events": parsed_output["events"],
+            "usage": parsed_output["usage"], "external_session_id": parsed_output["session_id"],
         }
     if proc.returncode != 0:
-        explicit_error = (codex_output or {}).get("errors") or []
+        explicit_error = (parsed_output or {}).get("errors") or []
         stderr_tail = diagnostic_tail(full_stderr, max_lines=20, max_chars=1200)
         emit_codex_stderr_once(full_stderr)
-        fallback = result_text if executor == "codex" else full_stdout
+        fallback = result_text if (parsed_output or {}).get("structured") else full_stdout
         reason = (
             str(explicit_error[0])
             if explicit_error
@@ -2024,36 +3480,39 @@ def execute_cli_agent(
             ) if part
         )
         raise ValueError(f"{agent_name} 执行失败 (code={proc.returncode}): {err_excerpt}")
-    if codex_output and codex_output.get("errors"):
-        reason = str(codex_output["errors"][0])
+    if parsed_output and parsed_output.get("errors") and (
+        executor == "codex" or parsed_output.get("structured")
+    ):
+        reason = str(parsed_output["errors"][0])
         stderr_tail = diagnostic_tail(full_stderr)
         emit_codex_stderr_once(full_stderr)
         suffix = f"\nstderr 尾段:\n{stderr_tail}" if stderr_tail else ""
         raise ValueError(f"{agent_name} 执行失败: {reason}{suffix}")
-    if executor == "codex" and not codex_output.get("structured"):
+    if executor == "codex" and not parsed_output.get("structured"):
         emit_codex_stderr_once(full_stderr)
 
+    structured_result = bool((parsed_output or {}).get("structured"))
     result = {
         "ok": True,
-        "stdout": result_text if executor == "codex" else full_stdout,
+        "stdout": result_text if structured_result else full_stdout,
         "text": result_text,
         "stderr": (
             full_stderr
-            if include_codex_stderr or executor != "codex" or not codex_output.get("structured")
+            if include_codex_stderr or executor != "codex" or not structured_result
             else ""
         ),
         "exit_code": proc.returncode,
         "binary": binary_path,
     }
-    if codex_output is not None:
+    if parsed_output is not None and (executor == "codex" or structured_result):
         result.update({
             "raw_stdout": full_stdout,
-            "structured": bool(codex_output.get("structured")),
-            "structured_events": codex_output.get("events") or [],
-            "usage": codex_output.get("usage") or {},
-            "external_session_id": codex_output.get("session_id") or "",
+            "structured": structured_result,
+            "structured_events": parsed_output.get("events") or [],
+            "usage": parsed_output.get("usage") or {},
+            "external_session_id": parsed_output.get("session_id") or "",
         })
-    elif executor == "claude":
+    if executor == "claude" and not result.get("external_session_id"):
         for line in full_stdout.splitlines():
             try:
                 obj = json.loads(line)

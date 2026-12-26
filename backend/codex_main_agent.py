@@ -17,6 +17,7 @@ from time import monotonic, sleep
 from uuid import uuid4
 
 import codex_adapter
+from cli_agents import CODEX_IMAGE_ITEM_TYPES, codex_image_fields
 from codex_rpc import (
     DEFERRED_SERVER_REQUEST,
     DISABLED,
@@ -396,6 +397,7 @@ def run_turn(
         "seen_agent_items": set(),
         "seen_commands": set(),
         "tool_call_ids": set(),
+        "seen_image_views": set(),
         "cancel_started": 0.0,
         "timeout_started": 0.0,
         "steer_enabled": bool(next_steer and on_steered),
@@ -580,6 +582,30 @@ def run_turn(
             "external_turn_id": turn_id,
         })
 
+    def emit_image_item(item, turn_id):
+        item_id = str(item.get("id") or "")
+        fields_list = codex_image_fields(item) or [{}]
+        for index, fields in enumerate(fields_list):
+            if item_id:
+                signature = (item_id, str(index))
+            else:
+                signature = (
+                    "",
+                    str(fields.get("path") or ""),
+                    str(fields.get("url") or ""),
+                    str(fields.get("attachment_id") or ""),
+                )
+            if signature in state["seen_image_views"]:
+                continue
+            state["seen_image_views"].add(signature)
+            emit({
+                "type": "image_view",
+                "item_id": item_id,
+                **fields,
+                "external_session_id": state["thread_id"],
+                "external_turn_id": turn_id,
+            })
+
     def process_notification(event):
         method = str(event.get("method") or "")
         params = event.get("params") or {}
@@ -613,6 +639,8 @@ def run_turn(
             kind = str(item.get("type") or "")
             if kind == "agentMessage" and method == "item/completed":
                 emit_agent_item(item, turn_id)
+            elif kind in CODEX_IMAGE_ITEM_TYPES and method == "item/completed":
+                emit_image_item(item, turn_id)
             elif kind == "commandExecution":
                 item_id = str(item.get("id") or "")
                 if method == "item/started" and item_id not in state["seen_commands"]:
@@ -687,8 +715,12 @@ def run_turn(
             if params.get("threadId") and params["threadId"] != state["thread_id"]:
                 raise MainAgentTurnError("Codex 完成事件不属于当前外部会话。")
             for item in turn.get("items") or []:
+                if not isinstance(item, dict):
+                    continue
                 if item.get("type") == "agentMessage":
                     emit_agent_item(item, turn_id)
+                elif item.get("type") in CODEX_IMAGE_ITEM_TYPES:
+                    emit_image_item(item, turn_id)
             cancel_pending_inputs("expired", send_response=False)
             if state["timeout_started"]:
                 raise timeout_error()

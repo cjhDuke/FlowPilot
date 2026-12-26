@@ -64,7 +64,7 @@ def _event_signature(event: dict[str, Any]) -> tuple[str, str, str, str]:
 def aggregate_cli_events(raw_events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     groups: dict[tuple[str, ...], list[dict[str, Any]]] = {}
     order: list[tuple[str, ...]] = []
-    for raw in raw_events:
+    for index, raw in enumerate(raw_events):
         if not isinstance(raw, dict):
             continue
         event = {
@@ -73,7 +73,10 @@ def aggregate_cli_events(raw_events: list[dict[str, Any]]) -> list[dict[str, Any
             "detail": str(raw.get("detail") or ""),
             "data": raw.get("data") if isinstance(raw.get("data"), dict) else {},
         }
-        key = _event_group_key(event)
+        if event["kind"] == "image":
+            key = ("__image__", str(index))
+        else:
+            key = _event_group_key(event)
         if key not in groups:
             groups[key] = []
             order.append(key)
@@ -83,6 +86,15 @@ def aggregate_cli_events(raw_events: list[dict[str, Any]]) -> list[dict[str, Any
     for key in order:
         items = groups[key]
         kind = items[0]["kind"]
+        if kind == "image":
+            event = items[0]
+            aggregated.append({
+                "kind": "image",
+                "title": event["title"] or "查看图像",
+                "detail": _clip(event["detail"], _MAX_EVENT_DETAIL),
+                "data": dict(event["data"]),
+            })
+            continue
         base_title = items[0]["title"] or "CLI 事件"
         lines: list[str] = []
         for item in items:
@@ -302,6 +314,7 @@ def run_cli_harness(
         cli_agents.CodexOutputParser(conflict_codex=conflict_codex)
         if executor_id == "codex" else None
     )
+    structured_parser = codex_parser or cli_agents.StructuredOutputParser(executor_id)
 
     def _on_output(stream_name: str, line: str):
         nonlocal last_progress_at, stdout_progress_events
@@ -309,11 +322,13 @@ def run_cli_harness(
             stderr_lines.append(line)
             return
         stdout_lines.append(line)
-        if codex_parser is not None:
-            parsed = codex_parser.feed_line(line)
+        parsed = structured_parser.feed_line(line)
+        recognized = bool(parsed.get("recognized"))
+        if recognized:
             for event in parsed.get("events") or []:
                 if isinstance(event, dict):
                     _emit_raw(event, track_stream=True, record=False, notify=True)
+        if codex_parser is not None or recognized:
             return
         text_line = str(line or "").strip()
         if not text_line or stdout_progress_events >= _MAX_STDOUT_PROGRESS_EVENTS:
@@ -375,13 +390,18 @@ def run_cli_harness(
         file_changes = [{"path": d["path"], "status": d["status"]} for d in raw_diffs]
         raw_stdout = "\n".join(stdout_lines)
         raw_stderr = "\n".join(stderr_lines)
-        codex_parsed = None
+        parsed_output = None
         structured_events: list[dict[str, Any]] = []
         result_text = raw_stdout.strip()
         if executor_id == "codex":
-            codex_parsed = cli_agents.parse_codex_output(raw_stdout, **codex_options)
-            result_text = str(codex_parsed.get("text") or "").strip()
-            structured_events = list(codex_parsed.get("events") or [])
+            parsed_output = cli_agents.parse_codex_output(raw_stdout, **codex_options)
+            result_text = str(parsed_output.get("text") or "").strip()
+            structured_events = list(parsed_output.get("events") or [])
+        else:
+            parsed_output = cli_agents.parse_cli_output(executor_id, raw_stdout)
+            if parsed_output.get("structured"):
+                result_text = str(parsed_output.get("text") or "").strip()
+                structured_events = list(parsed_output.get("events") or [])
         commands = _commands_from_events(structured_events)
         _emit_unstreamed(structured_events, skip_file_change=bool(file_changes))
         _emit_snapshot_file_changes()
@@ -391,11 +411,11 @@ def run_cli_harness(
         metadata: dict[str, Any] = {}
         if isinstance(e, cli_agents.CliExecutionTimeout):
             metadata["timed_out"] = True
-        if codex_parsed:
-            if conflict_codex and codex_parsed.get("session_id"):
-                metadata["external_session_id"] = codex_parsed["session_id"]
-            metadata["structured"] = bool(codex_parsed.get("structured"))
-            metadata["usage"] = codex_parsed.get("usage") or {}
+        if parsed_output and (executor_id == "codex" or parsed_output.get("structured")):
+            if parsed_output.get("session_id"):
+                metadata["external_session_id"] = parsed_output["session_id"]
+            metadata["structured"] = bool(parsed_output.get("structured"))
+            metadata["usage"] = parsed_output.get("usage") or {}
         if conflict_codex and not metadata.get("external_session_id") and codex_parser is not None:
             streamed_session_id = str(codex_parser.result().get("session_id") or "")
             if streamed_session_id:
@@ -429,13 +449,25 @@ def run_cli_harness(
     structured_events = list(res.get("structured_events") or [])
     structured = bool(res.get("structured", bool(structured_events)))
     usage = res.get("usage") if isinstance(res.get("usage"), dict) else {}
+    parsed_output = None
     if executor_id == "codex" and not structured_events:
         parsed = cli_agents.parse_codex_output(str(raw_stdout or ""), **codex_options)
+        parsed_output = parsed
         structured_events = list(parsed.get("events") or [])
         structured = structured or bool(parsed.get("structured"))
         usage = usage or parsed.get("usage") or {}
         if structured:
             text = str(parsed.get("text") or "").strip()
+        else:
+            text = str(res.get("text") or stdout_val).strip()
+    elif executor_id != "codex" and not structured_events:
+        parsed = cli_agents.parse_cli_output(executor_id, str(raw_stdout or ""))
+        parsed_output = parsed
+        structured_events = list(parsed.get("events") or [])
+        structured = structured or bool(parsed.get("structured"))
+        usage = usage or parsed.get("usage") or {}
+        if structured:
+            text = str(parsed.get("text") or "").strip() or str(res.get("text") or stdout_val).strip()
         else:
             text = str(res.get("text") or stdout_val).strip()
     else:
@@ -457,16 +489,10 @@ def run_cli_harness(
     if raw_stderr and (not structured or not ok):
         metadata["stderr_tail"] = _tail(raw_stderr, max_lines=20, max_chars=1200)
     external_session_id = str(res.get("external_session_id") or "")
-    if not external_session_id and executor_id == "codex" and codex_parser is not None:
-        external_session_id = str(codex_parser.result().get("session_id") or "")
-    if not external_session_id and executor_id == "claude":
-        for line in str(raw_stdout or "").splitlines():
-            try:
-                item = json.loads(line)
-                if item.get("session_id"):
-                    external_session_id = str(item["session_id"])
-            except Exception:
-                pass
+    if not external_session_id and structured_parser is not None:
+        external_session_id = str(structured_parser.result().get("session_id") or "")
+    if not external_session_id and parsed_output:
+        external_session_id = str(parsed_output.get("session_id") or "")
     if external_session_id:
         metadata["external_session_id"] = external_session_id
 

@@ -15,6 +15,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Literal
+from urllib.parse import quote, unquote, urlparse
 from uuid import uuid4
 
 from fastapi import APIRouter, File, HTTPException, UploadFile
@@ -492,6 +493,13 @@ CODEX_EXECUTOR_ID = "codex"
 HARNESS_API = "api_tools"
 HARNESS_CODEX = codex_main_agent.HARNESS_TYPE
 HARNESS_CLI_ONESHOT = "cli_oneshot"
+WORKSPACE_IMAGE_MIMES = {
+    extension: definition[1]
+    for extension, definition in attachments.SUPPORTED_EXTENSIONS.items()
+    if isinstance(definition, tuple)
+    and len(definition) == 2
+    and definition[0] == "image"
+}
 
 SYSTEM_RULES = """你是本轮主 Agent，也是当前 FlowPilot 需求的交付负责人。你决定如何推进，核验完成情况，并向用户交付整合结果。
 
@@ -4238,6 +4246,181 @@ def _tool_calling_enabled(conn, agent: dict) -> bool:
     return False
 
 
+def _safe_image_ref(value) -> str:
+    if value is None or isinstance(value, (dict, list, tuple, set, bool)):
+        return ""
+    text = str(value).strip()
+    if not text or len(text) > 4096:
+        return ""
+    lowered = text.lower()
+    if lowered.startswith("data:") or "base64," in lowered:
+        return ""
+    return text
+
+
+def _local_path_from_file_url(value: str) -> str:
+    if not value.lower().startswith("file://"):
+        return ""
+    try:
+        parsed = urlparse(value)
+        if parsed.netloc and parsed.netloc not in ("", "localhost"):
+            return ""
+        raw = unquote(parsed.path or "")
+        if re.match(r"^/[A-Za-z]:", raw):
+            raw = raw[1:]
+        return raw
+    except ValueError:
+        return ""
+
+
+def _image_view_entries(event: dict, agent: dict) -> list[dict]:
+    raw_items = event.get("images")
+    if isinstance(raw_items, list) and raw_items:
+        raw_list = [item for item in raw_items if isinstance(item, (dict, str))]
+    elif isinstance(raw_items, dict):
+        raw_list = [raw_items]
+    else:
+        raw_list = [event]
+    worktree_text = str(agent.get("worktree_path") or "").strip()
+    try:
+        worktree_resolved = Path(worktree_text).resolve() if worktree_text else None
+    except OSError:
+        worktree_resolved = None
+
+    entries: list[dict] = []
+    seen: set[tuple[tuple[str, str], ...]] = set()
+    for raw in raw_list:
+        if isinstance(raw, str):
+            raw = {"path": raw}
+        entry: dict[str, str] = {}
+        for key in ("path", "url", "attachment_id", "filename", "mime"):
+            text = _safe_image_ref(raw.get(key))
+            if text:
+                entry[key] = text
+        path_text = entry.get("path", "")
+        url_text = entry.get("url", "")
+        if path_text.lower().startswith(("http://", "https://")):
+            entry["url"] = entry.get("url") or path_text
+            path_text = ""
+            entry.pop("path", None)
+        elif path_text.lower().startswith("file://"):
+            path_text = _local_path_from_file_url(path_text)
+            if path_text:
+                entry["path"] = path_text
+            else:
+                entry.pop("path", None)
+                path_text = ""
+        if url_text.lower().startswith("file://"):
+            local = _local_path_from_file_url(url_text)
+            entry.pop("url", None)
+            url_text = ""
+            if local and not path_text:
+                path_text = local
+                entry["path"] = local
+        resolved = None
+        if path_text and worktree_resolved is not None:
+            try:
+                candidate = Path(path_text)
+                if not candidate.is_absolute():
+                    candidate = worktree_resolved / candidate
+                resolved = candidate.resolve()
+            except (OSError, ValueError):
+                resolved = None
+        if (
+            resolved is not None
+            and worktree_resolved is not None
+            and resolved.is_relative_to(worktree_resolved)
+            and resolved.is_file()
+            and not entry.get("url")
+        ):
+            relative = resolved.relative_to(worktree_resolved).as_posix()
+            entry["url"] = (
+                f"/api/workbench/main-agents/{quote(str(agent.get('id') or ''), safe='')}"
+                f"/workspace-images?path={quote(relative, safe='')}"
+            )
+        if not entry.get("filename"):
+            source = entry.get("path") or entry.get("url") or ""
+            if source:
+                name = Path(source.split("?", 1)[0].replace("\\", "/")).name
+                if name:
+                    entry["filename"] = name
+        if not entry.get("mime"):
+            source = entry.get("filename") or entry.get("path") or ""
+            mime = WORKSPACE_IMAGE_MIMES.get(Path(source.split("?", 1)[0]).suffix.lower())
+            if mime:
+                entry["mime"] = mime
+        if not entry:
+            continue
+        signature = tuple(sorted(entry.items()))
+        if signature in seen:
+            continue
+        seen.add(signature)
+        entries.append(entry)
+    return entries
+
+
+def _image_view_description(entries: list[dict]) -> str:
+    labels = []
+    for entry in entries:
+        label = (
+            str(entry.get("filename") or "")
+            or str(entry.get("path") or "")
+            or str(entry.get("url") or "")
+            or str(entry.get("attachment_id") or "")
+        )
+        if label:
+            labels.append(label[:120])
+    if len(entries) <= 1:
+        return f"查看图像：{labels[0]}" if labels else "查看图像"
+    shown = "、".join(labels[:4])
+    suffix = f" 等 {len(entries)} 张" if len(entries) > 4 else ""
+    return f"查看 {len(entries)} 张图像：{shown}{suffix}"
+
+
+def _main_agent_image_event(
+    agent: dict,
+    message_id: str,
+    *,
+    origin: str,
+    attachment_id: str,
+    url: str,
+    filename: str,
+    mime: str,
+) -> dict:
+    owner = str(agent.get("id") or "")
+    raw_key = f"{owner}:{message_id}:{origin}:{attachment_id or filename or url}"
+    event_id = f"main-image-{hashlib.sha256(raw_key.encode('utf-8')).hexdigest()[:24]}"
+    return {
+        "id": event_id,
+        "agent_id": owner,
+        "task_id": "",
+        "turn_message_id": str(message_id or ""),
+        "actor": "main_agent",
+        "kind": "image",
+        "title": "查看图像",
+        "detail": f"查看图像：{filename or attachment_id or '图像'}",
+        "data": {
+            "origin": origin,
+            "attachment_id": attachment_id,
+            "url": url,
+            "filename": filename,
+            "mime": mime,
+        },
+    }
+
+
+def _sniff_raster_image_mime(head: bytes) -> str:
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp"
+    return ""
+
+
 def _record_harness_event(connect, event: dict) -> None:
     if not isinstance(event, dict) or not event.get("agent_id"):
         return
@@ -5696,6 +5879,22 @@ def _run_codex_cli_main_loop(
                         "changes": changes,
                     },
                 )
+            elif kind == "image_view":
+                images = _image_view_entries(event, agent)
+                description = _image_view_description(images)
+                _insert_message(
+                    conn,
+                    agent["id"],
+                    "tool",
+                    description,
+                    {
+                        **common_meta,
+                        "event": "image_view",
+                        "item_id": str(event.get("item_id") or ""),
+                        "image": description,
+                        "images": images,
+                    },
+                )
             else:
                 return
             conn.commit()
@@ -5779,16 +5978,44 @@ def _run_codex_cli_main_loop(
             conn.commit()
 
     current_image_paths: list[str] = []
+    current_image_events: list[dict] = []
     with connect() as conn:
         for att in attachments.list_attachments_for_message(conn, agent["id"], message_id):
             if att.get("kind") == "image" and att.get("parse_status") == "parsed":
                 img_path = str(att.get("internal_path") or "").strip()
-                if img_path and Path(img_path).is_file():
+                if img_path and img_path not in current_image_paths and Path(img_path).is_file():
                     current_image_paths.append(img_path)
+                    attachment_id = str(att.get("id") or "")
+                    current_image_events.append(_main_agent_image_event(
+                        agent,
+                        message_id,
+                        origin="message_attachment",
+                        attachment_id=attachment_id,
+                        url=(
+                            f"/api/workbench/main-agents/{quote(str(agent['id']), safe='')}"
+                            f"/attachments/{quote(attachment_id, safe='')}/content"
+                        ),
+                        filename=str(att.get("filename") or Path(img_path).name),
+                        mime=str(att.get("mime_type") or ""),
+                    ))
         requirement_id = str(agent.get("requirement_id") or "")
-        for img_path in requirement_attachments.image_paths_for_requirement(conn, requirement_id):
-            if img_path not in current_image_paths:
-                current_image_paths.append(img_path)
+        for item in requirement_attachments.prompt_items_for_requirement(conn, requirement_id):
+            if item.get("kind") != "image":
+                continue
+            img_path = str(item.get("internal_path") or "").strip()
+            if not img_path or img_path in current_image_paths or not Path(img_path).is_file():
+                continue
+            current_image_paths.append(img_path)
+            attachment_id = str(item.get("id") or "")
+            current_image_events.append(_main_agent_image_event(
+                agent,
+                message_id,
+                origin="requirement_attachment",
+                attachment_id=attachment_id,
+                url=str(item.get("url") or ""),
+                filename=str(item.get("filename") or Path(img_path).name),
+                mime=str(item.get("mime_type") or ""),
+            ))
 
     while rounds < MAX_TOOL_ROUNDS:
         rounds += 1
@@ -5812,6 +6039,9 @@ def _run_codex_cli_main_loop(
             delivered_route_signature = route_signature
         if dispatch and rounds == 1:
             application_context = {**(application_context or {}), "flowpilot_dispatch": dispatch}
+        if rounds == 1 and current_image_events:
+            for image_event in current_image_events:
+                _record_harness_event(connect, image_event)
         result = codex_main_agent.run_turn(
             worktree=agent["worktree_path"],
             mode=agent.get("execution_mode") or "code",
@@ -8091,6 +8321,71 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             filename=str(item.get("filename") or storage_path.name),
             content_disposition_type=disposition,
             headers={"X-Content-Type-Options": "nosniff"},
+        )
+
+    @router.get("/main-agents/{agent_id}/workspace-images")
+    def get_main_agent_workspace_image(agent_id: str, path: str = ""):
+        with connect() as conn:
+            row = conn.execute(
+                "SELECT id, worktree_path FROM wb_main_agent WHERE id=?",
+                (agent_id,),
+            ).fetchone()
+        if not row:
+            raise HTTPException(404, "主 Agent 会话不存在")
+        raw_path = str(path or "").strip()
+        if not raw_path or "\x00" in raw_path:
+            raise HTTPException(400, "缺少图像路径。")
+        worktree_text = str(row["worktree_path"] or "").strip()
+        if not worktree_text:
+            raise HTTPException(404, "主 Agent 未绑定有效工作树。")
+        try:
+            worktree = Path(worktree_text).resolve(strict=True)
+        except OSError:
+            raise HTTPException(404, "主 Agent 未绑定有效工作树。") from None
+        if not worktree.is_dir():
+            raise HTTPException(404, "主 Agent 未绑定有效工作树。")
+        try:
+            candidate = Path(raw_path)
+            if not candidate.is_absolute():
+                candidate = worktree / candidate
+            resolved = candidate.resolve(strict=True)
+        except FileNotFoundError:
+            raise HTTPException(404, "图像文件不存在。") from None
+        except (OSError, ValueError):
+            raise HTTPException(400, "图像路径无效。") from None
+        if not resolved.is_relative_to(worktree):
+            raise HTTPException(403, "图像路径超出绑定工作树。")
+        if not resolved.is_file():
+            raise HTTPException(404, "图像文件不存在。")
+        if resolved.suffix.lower() not in WORKSPACE_IMAGE_MIMES:
+            raise HTTPException(415, "仅支持 png/jpg/jpeg/webp/gif 栅格图像。")
+        try:
+            size_bytes = resolved.stat().st_size
+        except OSError:
+            raise HTTPException(404, "图像文件不存在。") from None
+        if size_bytes > attachments.MAX_FILE_SIZE_BYTES:
+            if attachments.MAX_FILE_SIZE_BYTES >= 1024 * 1024:
+                limit = f"{attachments.MAX_FILE_SIZE_BYTES // (1024 * 1024)} MB"
+            else:
+                limit = f"{attachments.MAX_FILE_SIZE_BYTES} 字节"
+            raise HTTPException(413, f"图像超过单文件大小上限（{limit}）。")
+        try:
+            with resolved.open("rb") as handle:
+                head = handle.read(32)
+        except OSError:
+            raise HTTPException(404, "图像文件不存在。") from None
+        media_type = _sniff_raster_image_mime(head)
+        if not media_type:
+            raise HTTPException(415, "仅支持有效的栅格图像文件。")
+        return FileResponse(
+            path=str(resolved),
+            media_type=media_type,
+            filename=resolved.name,
+            content_disposition_type="inline",
+            headers={
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "private, max-age=300",
+            },
         )
 
     @router.delete("/main-agents/{agent_id}/attachments/{attachment_id}")

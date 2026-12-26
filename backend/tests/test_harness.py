@@ -26,7 +26,7 @@ from harness.sandbox import (
     diff_worktree_snapshots,
 )
 from harness.api_runner import run_api_harness
-from harness.cli_runner import run_cli_harness
+from harness.cli_runner import aggregate_cli_events, run_cli_harness
 from harness.mcp_bridge import cli_supports_mcp, create_mcp_config
 
 
@@ -873,3 +873,269 @@ def test_cli_harness_failure_emits_one_log_and_one_error(tmp_path, monkeypatch):
     assert len(errors) == 1
     assert logs[0]["data"]["raw"] == stderr_text.rstrip("\n")
     assert "third" in errors[0]["detail"]
+
+
+def test_codex_image_events_parse_and_survive_event_aggregation():
+    raw_lines = [
+        json.dumps({
+            "type": "item.completed",
+            "item": {
+                "id": "img-1",
+                "type": "imageView",
+                "path": "screens/home.png",
+                "url": "data:image/png;base64,AAAA",
+            },
+        }),
+        json.dumps({
+            "type": "image",
+            "id": "img-2",
+            "image": "https://example.test/diagram.webp?v=1",
+        }),
+        json.dumps({
+            "type": "item.started",
+            "item": {
+                "id": "img-3",
+                "type": "image_view",
+                "path": "screens/pending.png",
+            },
+        }),
+    ]
+
+    parsed = cli_agents.parse_codex_output("\n".join(raw_lines))
+    images = [event for event in parsed["events"] if event["kind"] == "image"]
+
+    assert len(images) == 2
+    assert images[0]["title"] == "查看图像"
+    assert images[0]["detail"] == "home.png"
+    assert images[0]["data"]["item_id"] == "img-1"
+    assert images[0]["data"]["item_type"] == "imageView"
+    assert images[0]["data"]["path"] == "screens/home.png"
+    assert images[0]["data"]["filename"] == "home.png"
+    assert images[0]["data"]["mime"] == "image/png"
+    assert "url" not in images[0]["data"]
+    assert images[1]["detail"] == "diagram.webp"
+    assert images[1]["data"]["url"] == "https://example.test/diagram.webp?v=1"
+    assert images[1]["data"]["filename"] == "diagram.webp"
+    assert images[1]["data"]["mime"] == "image/webp"
+    assert "path" not in images[1]["data"]
+
+    aggregated = aggregate_cli_events(parsed["events"])
+    assert [event["kind"] for event in aggregated] == ["image", "image"]
+    assert aggregated[0]["title"] == "查看图像"
+    assert aggregated[0]["detail"] == "home.png"
+    assert aggregated[0]["data"] == images[0]["data"]
+    assert aggregated[1]["data"] == images[1]["data"]
+
+
+def test_cli_harness_keeps_each_codex_image_event(tmp_path, monkeypatch):
+    _root, worktree, _branch = repo_with_worktree(tmp_path)
+    raw_lines = [
+        json.dumps({
+            "type": "item.completed",
+            "item": {
+                "id": "img-1",
+                "type": "imageView",
+                "path": "screens/home.png",
+            },
+        }),
+        json.dumps({
+            "type": "item.completed",
+            "item": {
+                "id": "img-2",
+                "type": "imageView",
+                "image": "screens/detail.png",
+            },
+        }),
+        json.dumps({
+            "type": "item.completed",
+            "item": {"id": "msg-1", "type": "agent_message", "text": "已查看两张图"},
+        }, ensure_ascii=False),
+    ]
+    raw_stdout = "\n".join(raw_lines)
+    parsed = cli_agents.parse_codex_output(raw_stdout)
+    streamed = []
+
+    def fake_execute(*args, **kwargs):
+        for line in raw_lines:
+            kwargs["on_output"]("stdout", line)
+        return {
+            "ok": True,
+            "exit_code": 0,
+            "stdout": raw_stdout,
+            "text": parsed["text"],
+            "raw_stdout": raw_stdout,
+            "stderr": "",
+            "structured": True,
+            "structured_events": parsed["events"],
+            "usage": parsed["usage"],
+        }
+
+    monkeypatch.setattr(cli_agents, "execute_cli_agent", fake_execute)
+
+    result = run_cli_harness(
+        agent_id="agent-images",
+        task_id="task-images",
+        turn_message_id="turn-images",
+        actor="sub_agent",
+        executor_id="codex",
+        prompt="inspect screenshots",
+        worktree_path=str(worktree),
+        on_event=streamed.append,
+    )
+
+    assert result.ok is True
+    assert result.text == "已查看两张图"
+    images = [event for event in result.events if event["kind"] == "image"]
+    assert [event["data"]["path"] for event in images] == [
+        "screens/home.png",
+        "screens/detail.png",
+    ]
+    assert [event["data"]["filename"] for event in images] == ["home.png", "detail.png"]
+    assert len([event for event in streamed if event["kind"] == "image"]) == 2
+
+
+def test_cli_harness_streams_non_codex_structured_commands_and_images(tmp_path, monkeypatch):
+    _root, worktree, _branch = repo_with_worktree(tmp_path)
+    raw_lines = [
+        json.dumps({
+            "type": "system",
+            "subtype": "init",
+            "session_id": "claude-stream-session",
+        }),
+        json.dumps({
+            "type": "assistant",
+            "session_id": "claude-stream-session",
+            "message": {
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "tool-command",
+                    "name": "Bash",
+                    "input": {"command": "pytest -q"},
+                }],
+            },
+        }),
+        json.dumps({
+            "type": "user",
+            "session_id": "claude-stream-session",
+            "message": {
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "tool-command",
+                    "content": "10 passed",
+                    "is_error": False,
+                }],
+            },
+        }),
+        json.dumps({
+            "type": "assistant",
+            "session_id": "claude-stream-session",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "tool-image-1",
+                        "name": "Read",
+                        "input": {"file_path": "screens/home.png"},
+                    },
+                    {
+                        "type": "tool_use",
+                        "id": "tool-image-2",
+                        "name": "Read",
+                        "input": {"file_path": "screens/detail.webp"},
+                    },
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/png",
+                            "data": "A" * 512,
+                        },
+                    },
+                ],
+            },
+        }),
+        json.dumps({
+            "type": "user",
+            "session_id": "claude-stream-session",
+            "message": {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "tool-image-1",
+                        "content": "loaded",
+                    },
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "tool-image-2",
+                        "content": "loaded",
+                    },
+                ],
+            },
+        }),
+        json.dumps({
+            "type": "result",
+            "subtype": "success",
+            "session_id": "claude-stream-session",
+            "result": "Claude 完成",
+            "usage": {"input_tokens": 12, "output_tokens": 5},
+        }, ensure_ascii=False),
+    ]
+    raw_stdout = "\n".join(raw_lines)
+    parsed = cli_agents.parse_cli_output("claude", raw_stdout)
+    streamed = []
+
+    def fake_execute(*args, **kwargs):
+        for line in raw_lines:
+            kwargs["on_output"]("stdout", line)
+        return {
+            "ok": True,
+            "exit_code": 0,
+            "stdout": parsed["text"],
+            "text": parsed["text"],
+            "raw_stdout": raw_stdout,
+            "stderr": "",
+            "structured": True,
+            "structured_events": parsed["events"],
+            "usage": parsed["usage"],
+            "external_session_id": parsed["session_id"],
+        }
+
+    monkeypatch.setattr(cli_agents, "execute_cli_agent", fake_execute)
+
+    result = run_cli_harness(
+        agent_id="agent-claude-images",
+        task_id="task-claude-images",
+        turn_message_id="turn-claude-images",
+        actor="sub_agent",
+        executor_id="claude",
+        prompt="inspect screenshots",
+        worktree_path=str(worktree),
+        on_event=streamed.append,
+    )
+
+    assert result.ok is True
+    assert result.text == "Claude 完成"
+    assert result.metadata["structured"] is True
+    assert result.metadata["external_session_id"] == "claude-stream-session"
+    assert result.metadata["usage"]["total_tokens"] == 17
+    assert [event["data"].get("phase") for event in streamed if event["kind"] == "command"] == [
+        "started", "completed",
+    ]
+    recorded_commands = [event for event in result.events if event["kind"] == "command"]
+    assert len(recorded_commands) == 1
+    assert recorded_commands[0]["title"] == "命令执行 × 1"
+    recorded_images = [event for event in result.events if event["kind"] == "image"]
+    assert [event["data"]["path"] for event in recorded_images] == [
+        "screens/home.png", "screens/detail.webp",
+    ]
+    assert [event["data"]["filename"] for event in recorded_images] == [
+        "home.png", "detail.webp",
+    ]
+    assert len([event for event in streamed if event["kind"] == "image"]) == 2
+    serialized = json.dumps(result.events, ensure_ascii=False)
+    assert "base64" not in serialized
+    assert "A" * 128 not in serialized

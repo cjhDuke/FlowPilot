@@ -890,3 +890,101 @@ def test_conversation_only_checks_thread_and_disables_action_features(tmp_path, 
     assert start["params"]["ephemeral"] is True
     assert start["params"]["dynamicTools"] == []
     assert any(item.get("method") == "turn/start" for item in sent) == ephemeral
+
+
+def test_codex_main_turn_emits_normalized_image_view_events_once(tmp_path):
+    worktree = tmp_path.resolve()
+    image_item = {
+        "type": "imageView",
+        "id": "img-1",
+        "images": [
+            {"path": "screens/home.png"},
+            {"url": "https://example.test/diagram.webp?v=1", "mime": "image/webp"},
+            {"url": "data:image/png;base64,AAAA"},
+        ],
+    }
+    script = FakeProcess(io.BytesIO(lines(
+        {"id": 1, "result": {}},
+        {"id": 2, "result": thread_result(worktree)},
+        {"id": 3, "result": {"turn": {"id": "turn-1"}}},
+        {
+            "method": "item/started",
+            "params": {
+                "threadId": "thread-main",
+                "turnId": "turn-1",
+                "item": image_item,
+            },
+        },
+        {
+            "method": "item/completed",
+            "params": {
+                "threadId": "thread-main",
+                "turnId": "turn-1",
+                "item": image_item,
+            },
+        },
+        {
+            "method": "item/completed",
+            "params": {
+                "threadId": "thread-main",
+                "turnId": "turn-1",
+                "item": {
+                    "type": "image_view",
+                    "id": "img-2",
+                    "image": "screens/mobile.png",
+                },
+            },
+        },
+        {
+            "method": "item/completed",
+            "params": {
+                "threadId": "thread-main",
+                "turnId": "turn-1",
+                "item": {"type": "agentMessage", "id": "msg-1", "text": "已查看截图"},
+            },
+        },
+        {
+            "method": "turn/completed",
+            "params": {
+                "threadId": "thread-main",
+                "turn": {"id": "turn-1", "status": "completed", "items": [image_item]},
+            },
+        },
+    )))
+    events = []
+
+    result = codex_main_agent.run_turn(
+        worktree=str(worktree),
+        mode="readonly",
+        developer_instructions="rules",
+        user_input="检查截图",
+        tools=[],
+        timeout=5,
+        binary="fake-codex",
+        on_event=events.append,
+        process_factory=lambda *args, **kwargs: script,
+    )
+
+    assert result["external_session_id"] == "thread-main"
+    assert result["reply"] == "已查看截图"
+    images = [event for event in events if event["type"] == "image_view"]
+    assert len(images) == 3
+    assert images[0] == {
+        "type": "image_view",
+        "item_id": "img-1",
+        "path": "screens/home.png",
+        "filename": "home.png",
+        "mime": "image/png",
+        "external_session_id": "thread-main",
+        "external_turn_id": "turn-1",
+    }
+    assert images[1]["item_id"] == "img-1"
+    assert images[1]["url"] == "https://example.test/diagram.webp?v=1"
+    assert images[1]["filename"] == "diagram.webp"
+    assert images[1]["mime"] == "image/webp"
+    assert "path" not in images[1]
+    assert images[2]["item_id"] == "img-2"
+    assert images[2]["path"] == "screens/mobile.png"
+    assert images[2]["filename"] == "mobile.png"
+    assert images[2]["mime"] == "image/png"
+    assert all("base64" not in json.dumps(event) for event in images)
