@@ -136,6 +136,7 @@ def _reference_for_row(row: sqlite3.Row | dict) -> dict:
     return {
         "id": data["id"],
         "output_id": data["id"],
+        "agent_id": str(data.get("agent_id") or ""),
         "has_raw": True,
         "stored": True,
         "source": "output",
@@ -357,6 +358,7 @@ def _legacy_reference(item: dict, raw: str, *, source: str, kind: str) -> dict:
     return {
         "id": identifier,
         "output_id": identifier,
+        "agent_id": str(item.get("agent_id") or ""),
         "has_raw": bool(identifier and raw),
         "stored": False,
         "source": source,

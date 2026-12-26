@@ -67,6 +67,7 @@ def test_tool_output_is_stored_separately_and_read_in_pages(tmp_path):
         assert metadata["has_raw_output"] is True
         assert metadata["output"]["has_raw"] is True
         assert metadata["output"]["stored"] is True
+        assert metadata["output"]["agent_id"] == "agent-1"
         assert metadata["output"]["kind"] == "test_log"
         stored = conn.execute(
             "SELECT * FROM wb_main_agent_output WHERE id=?",
@@ -111,6 +112,7 @@ def test_harness_event_data_is_summarized_and_full_payload_is_on_demand(tmp_path
         serialized = json.dumps(data, ensure_ascii=False)
         assert data["has_raw_output"] is True
         assert data["output"]["stored"] is True
+        assert data["output"]["agent_id"] == "agent-1"
         assert data["result"]["ok"] is False
         assert data["result"]["exit_code"] == 1
         assert len(serialized) < 5000
@@ -194,6 +196,7 @@ def test_legacy_records_are_summarized_without_mutating_the_source():
     full_output = "old-output\n" + ("z" * 4000) + "\nold-tail"
     item = {
         "id": "legacy-message",
+        "agent_id": "agent-legacy",
         "role": "tool",
         "content": full_output,
         "metadata": {"event": "command_result", "command": "pytest -q"},
@@ -203,6 +206,7 @@ def test_legacy_records_are_summarized_without_mutating_the_source():
     assert len(summary["content"]) < 1000
     assert summary["output"]["source"] == "message"
     assert summary["output"]["stored"] is False
+    assert summary["output"]["agent_id"] == "agent-legacy"
     assert summary["metadata"]["output_id"] == "legacy-message"
 
 
@@ -241,6 +245,7 @@ def test_legacy_route_reads_original_message_without_full_detail_payload(tmp_pat
     assert len(message["content"]) < 1000
     assert message["output"]["source"] == "message"
     assert message["output"]["has_raw"] is True
+    assert message["output"]["agent_id"] == "agent-legacy"
 
     response = client.get(
         WORKBENCH + "/main-agents/agent-legacy/outputs/message-legacy",

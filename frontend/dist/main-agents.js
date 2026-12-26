@@ -765,6 +765,10 @@ export function outputReference(item) {
   ) || null
 }
 
+export function outputOwnerId(reference, agentId = '') {
+  return String(reference?.agent_id || agentId || '')
+}
+
 export function appendOutputText(current, page) {
   return String(current || '') + String(page?.text || '')
 }
@@ -1386,11 +1390,13 @@ export function createMainAgents(React, glass, Choice) {
 
   function OutputText({item, text, agentId, title = '查看原文'}) {
     const reference = outputReference(item)
+    const ownerId = outputOwnerId(reference, agentId)
     const [open, setOpen] = useState(false)
     const [content, setContent] = useState('')
     const [nextOffset, setNextOffset] = useState(0)
     const [totalChars, setTotalChars] = useState(Number(reference?.chars) || 0)
     const [hasMore, setHasMore] = useState(false)
+    const [loaded, setLoaded] = useState(false)
     const [busy, setBusy] = useState(false)
     const [problem, setProblem] = useState('')
     const [copyState, setCopyState] = useState('')
@@ -1403,6 +1409,7 @@ export function createMainAgents(React, glass, Choice) {
       setNextOffset(0)
       setTotalChars(Number(reference?.chars) || 0)
       setHasMore(false)
+      setLoaded(false)
       setBusy(false)
       setProblem('')
       setCopyState('')
@@ -1411,19 +1418,27 @@ export function createMainAgents(React, glass, Choice) {
     useEffect(() => () => { revision.current += 1 }, [])
 
     async function load(append = false) {
-      if (!reference?.id || !agentId) return
+      if (!reference?.id) {
+        setProblem('无法定位原文内容。')
+        return
+      }
+      if (!ownerId) {
+        setProblem('缺少主 Agent 会话标识，无法读取原文。')
+        return
+      }
       const currentRevision = revision.current
       const offset = append ? nextOffset : 0
       setCopyState('')
       setBusy(true)
       setProblem('')
       try {
-        const page = await request(outputPageUrl(agentId, reference, offset, 20000))
+        const page = await request(outputPageUrl(ownerId, reference, offset, 20000))
         if (revision.current !== currentRevision) return
         setContent(current => append ? appendOutputText(current, page) : String(page?.text || ''))
         setNextOffset(Number(page?.next_offset) || 0)
         setTotalChars(Number(page?.total_chars) || 0)
         setHasMore(Boolean(page?.has_more))
+        setLoaded(true)
       } catch (error) {
         if (revision.current === currentRevision) {
           setProblem(error?.message || String(error))
@@ -1436,7 +1451,7 @@ export function createMainAgents(React, glass, Choice) {
     function toggle() {
       const next = !open
       setOpen(next)
-      if (next && !content && !busy) load(false)
+      if (next && !loaded && !busy) load(false)
     }
 
     async function copyLoaded() {
@@ -1451,9 +1466,10 @@ export function createMainAgents(React, glass, Choice) {
 
     const status = copyState === 'copied' ? '已复制已载入内容'
       : copyState === 'failed' ? '复制失败，请手动选择文本复制'
-        : busy ? (content ? '正在继续读取…' : '正在读取原文…')
-          : nextOffset > 0 ? `已载入 ${nextOffset} / ${totalChars} 字`
-            : totalChars ? `共 ${totalChars} 字` : '原文'
+        : problem ? '读取失败'
+          : busy ? (content ? '正在继续读取…' : '正在读取原文…')
+            : nextOffset > 0 ? `已载入 ${nextOffset} / ${totalChars} 字`
+              : totalChars ? `共 ${totalChars} 字` : '原文'
 
     return h('div', {className: 'ma-output-view'},
       h('pre', null, text || '（无内容）'),
@@ -1496,7 +1512,7 @@ export function createMainAgents(React, glass, Choice) {
         h('div', {className: 'ma-output-dialog-body'},
           busy && !content && h('div', {className: 'ma-output-loading'}, '正在读取原文…'),
           content && h('pre', {className: 'ma-output-dialog-pre', tabIndex: 0}, content),
-          !busy && !content && !problem && h('div', {className: 'ma-output-empty'}, '（原文为空）'),
+          !busy && loaded && !content && !problem && h('div', {className: 'ma-output-empty'}, '（原文为空）'),
           problem && h('div', {className: 'ma-output-error', role: 'alert'},
             problem,
             h('button', {type: 'button', onClick: () => load(Boolean(content))}, '重试')))))
