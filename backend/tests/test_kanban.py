@@ -14,6 +14,7 @@ import github_issue_sync
 import github_pr
 import git_tree
 import kanban
+import main_agents
 import providers
 from main import create_app
 
@@ -708,6 +709,237 @@ def test_claim_syncs_fork_origin_and_local_main_from_upstream(api_service, tmp_p
     assert (Path(saved["worktree"]) / "upstream.txt").read_text(
         encoding="utf-8",
     ) == "from upstream\n"
+
+
+def test_claim_worktree_reports_progress_for_remote_sync(tmp_path):
+    repo, _ = _claim_repository(tmp_path)
+    messages = []
+
+    created = git_tree.claim_worktree(
+        repo=str(repo), branch="feat/progress-sync",
+        path=str(tmp_path / "progress-sync"), sync_main=True,
+        progress=messages.append,
+    )
+
+    assert messages == [
+        "正在同步远端 main…",
+        "正在创建或恢复分支与 Worktree…",
+    ]
+    assert Path(created["path"]).is_dir()
+
+
+def test_claim_worktree_reports_progress_for_fork_sync(tmp_path):
+    repo, _, _ = _fork_claim_repository(tmp_path)
+    messages = []
+
+    created = git_tree.claim_worktree(
+        repo=str(repo), branch="feat/progress-fork",
+        path=str(tmp_path / "progress-fork"), sync_main=True,
+        progress=messages.append,
+    )
+
+    assert messages == [
+        "正在同步上游与 Fork 的 main…",
+        "正在创建或恢复分支与 Worktree…",
+    ]
+    assert Path(created["path"]).is_dir()
+
+
+def test_claim_worktree_reports_progress_when_checking_remote(tmp_path):
+    repo, _ = _claim_repository(tmp_path)
+    messages = []
+
+    created = git_tree.claim_worktree(
+        repo=str(repo), branch="feat/progress-check",
+        path=str(tmp_path / "progress-check"), sync_main=False,
+        progress=messages.append,
+    )
+
+    assert messages == [
+        "正在检查远端 main…",
+        "正在创建或恢复分支与 Worktree…",
+    ]
+    assert Path(created["path"]).is_dir()
+
+
+def test_claim_progress_api_reports_stages_and_clears(api_service, tmp_path, monkeypatch):
+    client, _ = api_service
+    repo, _ = _claim_repository(tmp_path)
+    assert client.put("/api/kanban/settings", json={"repo": str(repo)}).status_code == 200
+    card = client.post("/api/kanban", json={
+        "title": "领取进度反馈", "project_repo": str(repo),
+    }).json()
+    item_id = card["id"]
+    idle = {"active": False, "message": ""}
+    assert client.get(f"/api/kanban/{item_id}/claim-progress").json() == idle
+
+    stages = []
+    original_candidate = kanban.require_claim_candidate
+
+    def spy_candidate(conn, target_id):
+        result = original_candidate(conn, target_id)
+        stages.append((
+            "prepare",
+            client.get(f"/api/kanban/{item_id}/claim-progress").json(),
+        ))
+        return result
+
+    def fake_worktree(repo=None, branch="", path="", *, sync_main=False, progress=None):
+        stages.append((
+            "check-main",
+            client.get(f"/api/kanban/{item_id}/claim-progress").json(),
+        ))
+        assert callable(progress)
+        progress("正在同步远端 main…")
+        stages.append((
+            "sync-main",
+            client.get(f"/api/kanban/{item_id}/claim-progress").json(),
+        ))
+        progress("正在创建或恢复分支与 Worktree…")
+        stages.append((
+            "create-worktree",
+            client.get(f"/api/kanban/{item_id}/claim-progress").json(),
+        ))
+        return {
+            "repo": str(repo), "path": str(tmp_path / "fake-worktree"),
+            "branch": branch, "mode": "branch", "start": "main",
+            "start_sha": "0" * 40, "base": "main", "base_sha": "0" * 40,
+            "worktree": {}, "shared_env": None, "reused": False,
+        }
+
+    def fake_main_agent(connect, requirement_id, **_):
+        stages.append((
+            "main-agent",
+            client.get(f"/api/kanban/{item_id}/claim-progress").json(),
+        ))
+        return {"id": "agent-1", "status": "needs_selection"}
+
+    monkeypatch.setattr(kanban, "require_claim_candidate", spy_candidate)
+    monkeypatch.setattr(git_tree, "claim_worktree", fake_worktree)
+    monkeypatch.setattr(main_agents, "ensure_for_requirement", fake_main_agent)
+
+    claimed = client.post(f"/api/kanban/{item_id}/claim", json={
+        "path": str(tmp_path / "claim-root"),
+        "branch": "feat/progress-api",
+        "sync_main": True,
+    })
+
+    assert claimed.status_code == 200, claimed.text
+    assert claimed.json()["main_agent_id"] == "agent-1"
+    assert stages == [
+        ("prepare", {"active": True, "message": "正在准备领取…"}),
+        ("check-main", {"active": True, "message": "正在检查 main 与远端状态…"}),
+        ("sync-main", {"active": True, "message": "正在同步远端 main…"}),
+        ("create-worktree", {
+            "active": True, "message": "正在创建或恢复分支与 Worktree…",
+        }),
+        ("main-agent", {"active": True, "message": "正在初始化主 Agent…"}),
+    ]
+    assert client.get(f"/api/kanban/{item_id}/claim-progress").json() == idle
+
+
+def test_claim_progress_reports_github_issue_stages(api_service, tmp_path, monkeypatch):
+    client, _ = api_service
+    repo, _ = _claim_repository(tmp_path)
+    assert client.put("/api/kanban/settings", json={
+        "repo": str(repo), "source": "github",
+    }).status_code == 200
+    raw = {
+        "number": 21, "title": "GitHub 领取进度", "body": "", "state": "open",
+        "labels": [{"name": "fp:approved"}, {"name": "priority:medium"}],
+        "assignees": [],
+        "html_url": "https://github.com/acme/demo/issues/21",
+        "created_at": "2026-12-17T08:00:00Z",
+        "updated_at": "2026-12-17T09:00:00Z",
+    }
+    monkeypatch.setattr(github_issues, "pull_issues", lambda conn, repo_path, remote="upstream": {
+        "repository": {"full_name": "acme/demo", "html_url": "https://github.com/acme/demo"},
+        "issues": [github_issues.normalize_issue(raw, "acme/demo")],
+    })
+    assert client.post("/api/kanban/github/sync", json={}).status_code == 200
+    card = client.get("/api/kanban", params={"repo": str(repo)}).json()[0]
+    item_id = card["id"]
+    stages = []
+
+    monkeypatch.setattr(github_issues, "current_login", lambda conn: "octocat")
+
+    def pull_issue(conn, repo_path, card_data, remote="upstream"):
+        stages.append((
+            "pull-issue",
+            client.get(f"/api/kanban/{item_id}/claim-progress").json(),
+        ))
+        return github_issues.normalize_issue(raw, "acme/demo")
+
+    def update_issue(conn, repo_path, card_data, remote="upstream"):
+        stages.append((
+            "claim-issue",
+            client.get(f"/api/kanban/{item_id}/claim-progress").json(),
+        ))
+        return github_issues.normalize_issue({
+            "number": 21, "title": card_data["title"], "body": card_data["detail"],
+            "state": "open",
+            "labels": [{"name": "fp:doing"}, {"name": "priority:medium"}],
+            "assignees": [{"login": card_data["assignee"] or "octocat"}],
+            "html_url": "https://github.com/acme/demo/issues/21",
+            "created_at": "2026-12-17T08:00:00Z",
+            "updated_at": "2026-12-17T10:00:00Z",
+        }, "acme/demo")
+
+    def fake_worktree(repo=None, branch="", path="", *, sync_main=False, progress=None):
+        return {
+            "repo": str(repo), "path": str(tmp_path / "github-claim-progress"),
+            "branch": branch, "mode": "branch", "start": "main",
+            "start_sha": "0" * 40, "base": "main", "base_sha": "0" * 40,
+            "worktree": {}, "shared_env": None, "reused": False,
+        }
+
+    monkeypatch.setattr(github_issues, "pull_issue", pull_issue)
+    monkeypatch.setattr(github_issues, "update_issue", update_issue)
+    monkeypatch.setattr(git_tree, "claim_worktree", fake_worktree)
+    monkeypatch.setattr(
+        main_agents, "ensure_for_requirement",
+        lambda connect, requirement_id, **_:
+            {"id": "agent-github", "status": "needs_selection"},
+    )
+
+    claimed = client.post(f"/api/kanban/{item_id}/claim", json={
+        "path": str(tmp_path / "github-claim-root"),
+        "branch": "feat/github-progress",
+    })
+
+    assert claimed.status_code == 200, claimed.text
+    assert stages == [
+        ("pull-issue", {"active": True, "message": "正在同步 GitHub Issue…"}),
+        ("claim-issue", {"active": True, "message": "正在认领 GitHub Issue…"}),
+    ]
+    assert client.get(f"/api/kanban/{item_id}/claim-progress").json() == {
+        "active": False, "message": "",
+    }
+
+
+def test_claim_progress_clears_after_claim_failure(api_service, tmp_path, monkeypatch):
+    client, _ = api_service
+    repo, _ = _claim_repository(tmp_path)
+    assert client.put("/api/kanban/settings", json={"repo": str(repo)}).status_code == 200
+    card = client.post("/api/kanban", json={
+        "title": "领取失败清理进度", "project_repo": str(repo),
+    }).json()
+    item_id = card["id"]
+
+    def fail_worktree(repo=None, branch="", path="", *, sync_main=False, progress=None):
+        progress("正在同步远端 main…")
+        raise git_tree.GitError("模拟同步失败")
+
+    monkeypatch.setattr(git_tree, "claim_worktree", fail_worktree)
+    failed = client.post(f"/api/kanban/{item_id}/claim", json={
+        "path": str(tmp_path / "failed-claim"),
+    })
+
+    assert failed.status_code == 422
+    assert "模拟同步失败" in failed.json()["detail"]
+    assert client.get(f"/api/kanban/{item_id}/claim-progress").json() == {
+        "active": False, "message": "",
+    }
 
 
 def test_boards_switch_by_project_and_keep_empty_projects(api_service, tmp_path):
