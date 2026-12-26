@@ -1,4 +1,5 @@
 import json
+import shutil
 import subprocess
 import threading
 from pathlib import Path
@@ -45,6 +46,18 @@ def repo_with_worktree(tmp_path, branch="requirement/main-agent-link"):
     git(root, "commit", "-m", "initial")
     git(root, "worktree", "add", "-b", branch, str(worktree), "main")
     return root, worktree, branch
+
+
+def drop_worktree_registration(target):
+    gitfile = Path(target) / ".git"
+    if gitfile.exists():
+        line = gitfile.read_text(encoding="utf-8").strip()
+        if line.startswith("gitdir:"):
+            admin = Path(line.split(":", 1)[1].strip())
+            if not admin.is_absolute():
+                admin = (Path(target) / admin).resolve()
+            shutil.rmtree(admin, ignore_errors=True)
+        gitfile.unlink()
 
 
 def service(tmp_path):
@@ -1906,6 +1919,75 @@ def test_batch_cleanup_is_bound_to_confirmed_targets_and_isolates_failures(tmp_p
         ).fetchone()[0] == 0
     assert client.get(f"{WORKBENCH}/main-agents/{first_agent['id']}").status_code == 404
     assert client.get(f"{WORKBENCH}/main-agents/{second_agent['id']}").status_code == 200
+
+
+def test_batch_cleanup_recovers_multiple_directory_not_empty_residuals(tmp_path, monkeypatch):
+    client, _ = service(tmp_path)
+    root, first_wt, first_branch = repo_with_worktree(tmp_path)
+    second_wt = tmp_path / "worktree-second"
+    second_branch = "requirement/second-residual"
+    git(root, "worktree", "add", "-b", second_branch, str(second_wt), "main")
+    first_rid = insert_claimed_requirement(
+        client, root, first_wt, first_branch, "残留工作树一",
+    )
+    second_rid = insert_claimed_requirement(
+        client, root, second_wt, second_branch, "残留工作树二",
+    )
+    first_agent = client.post(f"{WORKBENCH}/main-agents/from-requirement/{first_rid}").json()
+    second_agent = client.post(f"{WORKBENCH}/main-agents/from-requirement/{second_rid}").json()
+    with client.app.state.connect() as conn:
+        conn.execute("UPDATE requirement SET status='done',pr_state='merged' WHERE id=?", (first_rid,))
+        conn.execute("UPDATE requirement SET status='done',pr_state='merged' WHERE id=?", (second_rid,))
+    (first_wt / "residual.txt").write_text("one", encoding="utf-8")
+    (second_wt / "residual.txt").write_text("two", encoding="utf-8")
+
+    original_run = git_tree._run
+    removed = []
+
+    def fake_run(base, args, **kwargs):
+        if list(args)[:2] == ["worktree", "remove"]:
+            target = Path(list(args)[-1])
+            drop_worktree_registration(target)
+            removed.append(target.name)
+            return subprocess.CompletedProcess(
+                list(args), 1, b"",
+                b"fatal: failed to delete worktree: Directory not empty",
+            )
+        return original_run(base, args, **kwargs)
+
+    monkeypatch.setattr(git_tree, "_run", fake_run)
+
+    response = client.post(
+        f"{WORKBENCH}/main-agents/cleanup/worktrees",
+        json={"items": [
+            {
+                "agent_id": first_agent["id"],
+                "worktree_path": str(first_wt),
+                "branch": first_branch,
+            },
+            {
+                "agent_id": second_agent["id"],
+                "worktree_path": str(second_wt),
+                "branch": second_branch,
+            },
+        ]},
+    )
+
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["succeeded"] == 2 and payload["failed"] == 0
+    assert removed == [first_wt.name, second_wt.name]
+    assert not first_wt.exists() and not second_wt.exists()
+    git(root, "show-ref", "--verify", f"refs/heads/{first_branch}")
+    git(root, "show-ref", "--verify", f"refs/heads/{second_branch}")
+    assert client.get(f"{WORKBENCH}/main-agents/{first_agent['id']}").json()["workspace_released"]
+    assert client.get(f"{WORKBENCH}/main-agents/{second_agent['id']}").json()["workspace_released"]
+    with client.app.state.connect() as conn:
+        rows = conn.execute(
+            "SELECT worktree FROM requirement WHERE id IN (?,?)",
+            (first_rid, second_rid),
+        ).fetchall()
+    assert [row["worktree"] for row in rows] == ["", ""]
 
 
 def test_main_agent_rebind_workspace_and_delete_session(tmp_path, monkeypatch):

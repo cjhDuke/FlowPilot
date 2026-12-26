@@ -1008,7 +1008,7 @@ def _notes(conn, key):
     return {row["branch"]: dict(row) for row in rows}
 
 
-def _worktrees(base):
+def _worktrees(base, *, include_status: bool = True):
     output = _text(_run(base, ["worktree", "list", "--porcelain"], check=False))
     items, current = [], {}
     for line in output.splitlines() + [""]:
@@ -1032,7 +1032,7 @@ def _worktrees(base):
         item["head"] = item.pop("HEAD", "")
         item["short"] = item["head"][:7]
     paths = [item["path"] for item in items if item["path"] and not item["bare"]]
-    if paths:
+    if include_status and paths:
         with ThreadPoolExecutor(max_workers=min(8, len(paths))) as pool:
             counts = list(pool.map(lambda path: _status(base, path), paths))
         dirty = iter(counts)
@@ -1187,11 +1187,11 @@ def _target_path(base, value):
         raise GitError("无法解析这个工作树路径。") from error
 
 
-def _worktree_at(base, value=""):
+def _worktree_at(base, value="", *, include_status: bool = True):
     if value:
         path = _target_path(base, value)
         wanted = os.path.normcase(str(path))
-        for item in _worktrees(base):
+        for item in _worktrees(base, include_status=include_status):
             if not item.get("path"):
                 continue
             if os.path.normcase(str(Path(item["path"]).resolve())) == wanted:
@@ -1203,7 +1203,7 @@ def _worktree_at(base, value=""):
     if not top:
         raise GitError("当前目录不是 Git 工作树。")
     path = Path(top).resolve()
-    return path, next((item for item in _worktrees(base)
+    return path, next((item for item in _worktrees(base, include_status=include_status)
                        if item.get("path")
                        and os.path.normcase(str(Path(item["path"]).resolve()))
                        == os.path.normcase(str(path))), {})
@@ -2649,7 +2649,7 @@ def _is_recoverable_orphan_worktree(base: Path, target: Path) -> bool:
 
 def _resolve_worktree_for_delete(base: Path, path: str) -> tuple[Path, dict | None]:
     try:
-        return _worktree_at(base, path)
+        return _worktree_at(base, path, include_status=False)
     except GitError as exc:
         if "不是当前仓库的工作树" not in str(exc) or not path:
             raise
