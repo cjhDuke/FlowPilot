@@ -870,7 +870,7 @@ def test_claim_progress_reports_github_issue_stages(api_service, tmp_path, monke
         ))
         return github_issues.normalize_issue(raw, "acme/demo")
 
-    def update_issue(conn, repo_path, card_data, remote="upstream"):
+    def update_issue(conn, repo_path, card_data, remote="upstream", **kwargs):
         stages.append((
             "claim-issue",
             client.get(f"/api/kanban/{item_id}/claim-progress").json(),
