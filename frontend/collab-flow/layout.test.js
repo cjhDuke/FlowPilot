@@ -17,6 +17,11 @@ test('normalizeMainState correctly classifies states', () => {
   assert.deepEqual(normalizeMainState({ status: 'wait_user' }), { tone: 'user', label: '等待用户' });
   assert.deepEqual(normalizeMainState({ status: 'failed' }), { tone: 'failed', label: '失败' });
   assert.deepEqual(normalizeMainState({ status: 'done' }), { tone: 'done', label: '已完成' });
+  assert.deepEqual(normalizeMainState({ status: 'waiting' }), { tone: 'user', label: '等待发送' });
+  assert.deepEqual(
+    normalizeMainState({ status: 'done', requirement_status: 'ready' }),
+    { tone: 'merge', label: '待合并' },
+  );
 });
 
 test('matchRelatedConflicts matches by requirement_id and worktree', () => {
@@ -42,6 +47,17 @@ test('buildOverviewGraph produces main agent nodes without unfolding subtasks', 
   assert.equal(edges.length, 0);
   assert.equal(nodes[0].type, 'mainAgentNode');
   assert.equal(nodes[0].data.subtaskStats.total, 1);
+});
+
+test('buildOverviewGraph keeps pending-merge agents in the active filter', () => {
+  const agents = [
+    { id: 1, status: 'done', requirement_status: 'ready', title: 'Ready to merge' },
+    { id: 2, status: 'done', requirement_status: 'done', title: 'Completed' },
+  ];
+  const { nodes } = buildOverviewGraph(agents, [], { filterMode: 'active' });
+  assert.equal(nodes.length, 1);
+  assert.equal(nodes[0].data.agent.id, 1);
+  assert.deepEqual(nodes[0].data.stateInfo, { tone: 'merge', label: '待合并' });
 });
 
 test('buildFocusedFlowGraph produces root main agent and downstream subagents', () => {

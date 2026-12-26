@@ -410,6 +410,7 @@ function CollabFlowInner({
   // Top status stats
   const runningCount = mainAgents.filter(a => normalizeMainState(a).tone === 'running').length;
   const waitCount = mainAgents.filter(a => normalizeMainState(a).tone === 'user').length;
+  const mergeCount = mainAgents.filter(a => normalizeMainState(a).tone === 'merge').length;
   const failedCount = mainAgents.filter(a => normalizeMainState(a).tone === 'failed').length;
 
   const totalSubtaskCount = useMemo(() => mainAgents.reduce((total, agent) => {
@@ -546,7 +547,7 @@ function CollabFlowInner({
           ) : (
             <>
               <span className="cf-summary-text">
-                主 Agent {mainAgents.length} · 运行 {runningCount} · 待办 {waitCount} · 失败 {failedCount}
+                主 Agent {mainAgents.length} · 运行 {runningCount} · 待办 {waitCount} · 待合并 {mergeCount} · 失败 {failedCount}
               </span>
               <div className="cf-filter-group" role="group" aria-label="主 Agent 筛选">
                 <button
@@ -668,6 +669,7 @@ function CollabFlowInner({
         <span className="cf-legend-item"><span className="dot user" /> 等待用户</span>
         <span className="cf-legend-item"><span className="dot failed" /> 失败</span>
         <span className="cf-legend-item"><span className="dot blocked" /> 冲突</span>
+        <span className="cf-legend-item"><span className="dot merge" /> 待合并</span>
         <span className="cf-legend-item"><span className="dot done" /> 已完成</span>
       </div>
 

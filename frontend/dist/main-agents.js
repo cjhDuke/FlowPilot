@@ -3473,6 +3473,21 @@ export function createMainAgents(React, glass, Choice) {
     const busy = selectedActivity.busy
     const cancellingNow = cancelling || selectedActivity.cancelling
     const archived = Boolean(selected?.archived)
+    const viewSwitchItems = selected && (selected.executor_kind || archived)
+      ? [
+          {value: 'conversation', label: '对话'},
+          {value: 'collab', label: '协作工作台'},
+          {value: 'setup', label: '执行器设置'},
+        ]
+      : selected
+        ? [
+            {value: 'setup', label: '选择执行器'},
+            {value: 'collab', label: '协作工作台'},
+          ]
+        : [
+            {value: 'conversation', label: '对话'},
+            {value: 'collab', label: '协作工作台'},
+          ]
     const currentExecutor = executors[selected?.executor_kind]?.find(item => item.id === selected.executor_id)
     const sideChatAvailable = Boolean(
       selected
@@ -3566,6 +3581,43 @@ export function createMainAgents(React, glass, Choice) {
       changeView('conversation')
     }
     const activeTasks = rosterTasks.filter(task => ['running', 'queued'].includes(task.status))
+    const sessionHead = h('header', {className:'ma-session-head'},
+      selected
+        ? h('div', {className:'ma-session-title'},
+            h('h2', {title:selected.requirement_title},selected.requirement_title),
+            h('div', {className:'ma-session-meta'},h(StatusBadge, {agent:selected,archived}),
+              h('span', {title:selected.worktree_path}, selected.branch),
+              selected.executor_kind && h('span', {title:executorSummary(selected)}, executorSummary(selected))))
+        : h('div', {className:'ma-session-title'},
+            h('h2', null, '协作工作台'),
+            h('div', {className:'ma-session-meta'}, h('span', null, '查看全部主 Agent 的协作关系'))),
+      h('div', {className:'ma-session-tools'},
+        h(SegmentedControl, {
+          className:'ma-view-switch',size:'md',
+          items: viewSwitchItems,
+          value:view,onValueChange:changeView,'aria-label':'主 Agent 页面',
+        }),
+        selected && !archived && h('button', {
+          type: 'button', className: 'ma-icon-btn', 'aria-label': '侧边聊天',
+          'aria-controls': 'main-agent-side-chat',
+          'aria-pressed': sideChatId === selected.id,
+          disabled: !sideChatAvailable,
+          title: sideChatAvailable
+            ? '在右侧打开或收起侧边聊天'
+            : '侧边聊天需要可用且绑定工作树的 CLI 主 Agent',
+          onClick: () => setSideChatId(current => current === selected.id ? '' : selected.id),
+        }, Icon(CHAT_ICON)),
+        selected?.workspace_exists && h(Button, {
+          type: 'button', size: 'sm', variant: 'outline', className: 'ma-worktree-btn',
+          title: `在文件资源管理器中打开工作树：${selected.worktree_path}`,
+          'aria-label': `打开工作树资源管理器：${selected.worktree_path}`,
+          onClick: () => openDeliverable({path: selected.worktree_path}, 'reveal'),
+        }, Icon(FOLDER_ICON, 15), h('span', null, '打开资源管理器')),
+        selected && h('details', {className: 'ma-head-more', ref: headMoreRef},
+          h('summary', {'aria-label': '更多操作', title: '更多操作'}, Icon(MORE_ICON)),
+          h('div', {className: 'ma-head-more-menu'},
+            h(Button, {type: 'button', size: 'sm', onClick: () => toggleRebind()}, rebindOpen ? '收起换绑' : '换绑 Worktree'),
+            h(Button, {type: 'button', size: 'sm', variant: 'outline', disabled: deleteBusy, onClick: () => deleteSession(false)}, '删除会话')))))
 
     return h('section', {className: `ma-page ma-view-${view}${sideChatOpen ? ' ma-side-chat-open' : ''}`},
       h('aside', {className: 'ma-roster' + (rosterOpen ? ' expanded' : '')},
@@ -3681,19 +3733,7 @@ export function createMainAgents(React, glass, Choice) {
       h('main', {className: 'ma-workspace', hidden: Boolean(trace)},
         view === 'collab'
           ? h(React.Fragment, null,
-              h('div', {className: 'ma-collab-top-switch'},
-                h(SegmentedControl, {
-                  className: 'ma-view-switch',
-                  size: 'md',
-                  items: [
-                    {value: 'conversation', label: '对话'},
-                    {value: 'collab', label: '协作工作台'},
-                    ...(selected && (selected.executor_kind || archived) ? [{value: 'setup', label: '执行器设置'}] : []),
-                  ],
-                  value: view,
-                  onValueChange: changeView,
-                  'aria-label': '主 Agent 页面',
-                })),
+              sessionHead,
               h(CollabWorkbenchView, {
                 currentAgentId: selectedId,
                 onOpenMainAgent: (agentId, configured = true) => {
@@ -3742,39 +3782,7 @@ export function createMainAgents(React, glass, Choice) {
                   !showArchived && onOpenKanban && h(Button, {type:'button',variant:'filled',onClick:onOpenKanban}, '打开需求看板'),
                   h(Button, {type:'button',variant:'outline',onClick:()=>changeView('collab')}, '打开协作工作台'))))
           : h(React.Fragment, null,
-              h('header', {className:'ma-session-head'},
-                h('div', {className:'ma-session-title'},
-                  h('h2', {title:selected.requirement_title},selected.requirement_title),
-                  h('div', {className:'ma-session-meta'},h(StatusBadge, {agent:selected,archived}),
-                    h('span', {title:selected.worktree_path}, selected.branch),
-                    selected.executor_kind && h('span', {title:executorSummary(selected)}, executorSummary(selected)))),
-                h('div', {className:'ma-session-tools'},
-                  h(SegmentedControl, {
-                    className:'ma-view-switch',size:'md',
-                    items: selected.executor_kind || archived
-                      ? [{value:'conversation',label:'对话'},{value:'collab',label:'协作工作台'},{value:'setup',label:'执行器设置'}]
-                      : [{value:'setup',label:'选择执行器'},{value:'collab',label:'协作工作台'}],
-                    value:view,onValueChange:changeView,'aria-label':'主 Agent 页面',
-                  }),
-                  !archived && h('button', {
-                    type: 'button', className: 'ma-icon-btn', 'aria-label': '侧边聊天',
-                    'aria-controls': 'main-agent-side-chat',
-                    'aria-pressed': sideChatId === selected.id,
-                    disabled: !sideChatAvailable,
-                    title: sideChatAvailable
-                      ? '在右侧打开或收起侧边聊天'
-                      : '侧边聊天需要可用且绑定工作树的 CLI 主 Agent',
-                    onClick: () => setSideChatId(current => current === selected.id ? '' : selected.id),
-                  }, Icon(CHAT_ICON)),
-                  h('details', {className: 'ma-head-more', ref: headMoreRef},
-                    h('summary', {'aria-label': '更多操作', title: '更多操作'}, Icon(MORE_ICON)),
-                    h('div', {className: 'ma-head-more-menu'},
-                      selected.workspace_exists && h(Button, {
-                        type: 'button', size: 'sm', title: `在文件资源管理器中打开工作树：${selected.worktree_path}`,
-                        onClick: () => openDeliverable({path: selected.worktree_path}, 'reveal'),
-                      }, '打开资源管理器'),
-                      h(Button, {type: 'button', size: 'sm', onClick: () => toggleRebind()}, rebindOpen ? '收起换绑' : '换绑 Worktree'),
-                      h(Button, {type: 'button', size: 'sm', variant: 'outline', disabled: deleteBusy, onClick: () => deleteSession(false)}, '删除会话'))))),
+              sessionHead,
               selected.can_cleanup && h('section', {className: 'ma-panel ma-release'},
                 h('div', null, h('strong', null, '已完成工作树'),
                   h('p', null, '清除后移除目录及 Git 工作树登记，删除全部本地内容，保留 Git 分支。')),
