@@ -2570,3 +2570,446 @@
     padding: 8px 10px;
   }
 }
+
+/* ------------------------------------------------------------------ */
+/* Worktree locations, alignment and composer polish                   */
+/* ------------------------------------------------------------------ */
+
+.ca-root {
+  padding-bottom: 32px;
+}
+
+.ca-heading {
+  align-items: flex-start;
+  margin-bottom: 16px;
+}
+
+.ca-heading .ca-actions {
+  align-items: center;
+  gap: 8px;
+}
+
+@media (min-width: 1051px) {
+  .ca-sessions {
+    position: sticky;
+    top: 18px;
+  }
+}
+
+/* Batch progress uses one vertical rhythm instead of mixed margins. */
+.ca-root .ca-progress {
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+}
+
+.ca-root .ca-progress > * {
+  margin-top: 0;
+  margin-bottom: 0;
+}
+
+.ca-root .ca-progress-head {
+  gap: 8px 10px;
+}
+
+.ca-root .ca-progress-head strong {
+  flex: 1 1 180px;
+  margin-right: 0;
+}
+
+.ca-root .ca-progress > small {
+  margin: 0;
+}
+
+.ca-root .ca-progress > .ca-fold {
+  margin-top: 0;
+  border-top: 0;
+}
+
+/* Dedicated worktree map: the shared integration path and this PR's path. */
+.ca-tree-map {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(250px, 100%), 1fr));
+  gap: 10px;
+  min-width: 0;
+  margin: 10px 0 14px;
+}
+
+.ca-tree-card {
+  --ca-tree-accent: var(--ca-blue);
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 7px;
+  min-width: 0;
+  padding: 11px 12px 10px 15px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, .66);
+  border-radius: 13px;
+  background-color: rgba(255, 255, 255, .44);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .86), 0 2px 8px rgba(21, 36, 67, .05);
+  -webkit-backdrop-filter: blur(14px) saturate(1.45);
+  backdrop-filter: blur(14px) saturate(1.45);
+}
+
+.ca-tree-card::before {
+  content: '';
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 3px;
+  background: var(--ca-tree-accent);
+  opacity: .82;
+}
+
+.ca-tree-card.ca-tree-pr {
+  --ca-tree-accent: #2b7c68;
+}
+
+.ca-tree-card.ca-tree-pr.ca-tree-tone-pending,
+.ca-tree-card.ca-tree-pr.ca-tree-tone-warning {
+  --ca-tree-accent: #a9772a;
+}
+
+.ca-tree-card.ca-tree-pr.ca-tree-tone-cleared {
+  --ca-tree-accent: #8a94a7;
+}
+
+.ca-tree-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ca-tree-label {
+  min-width: 0;
+  color: var(--ca-muted);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.4;
+  letter-spacing: .015em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ca-tree-badge {
+  flex: none;
+  padding: 2px 8px;
+  border-radius: 9999px;
+  background: rgba(65, 118, 230, .1);
+  color: #2f5fb8;
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.ca-tree-pr .ca-tree-badge {
+  background: rgba(31, 122, 92, .1);
+  color: #1f6c55;
+}
+
+.ca-tree-pr.ca-tree-tone-pending .ca-tree-badge,
+.ca-tree-pr.ca-tree-tone-warning .ca-tree-badge {
+  background: rgba(138, 106, 47, .13);
+  color: #74561d;
+}
+
+.ca-tree-pr.ca-tree-tone-cleared .ca-tree-badge {
+  background: rgba(84, 97, 119, .1);
+  color: #546177;
+}
+
+.ca-tree-path {
+  display: block;
+  min-width: 0;
+  margin: 0;
+  padding: 7px 9px;
+  border: 1px solid rgba(23, 24, 28, .07);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, .52);
+  color: var(--ca-ink);
+  font: 500 11px/1.55 Consolas, "SFMono-Regular", monospace;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  user-select: all;
+}
+
+.ca-tree-path.is-empty {
+  color: var(--ca-muted);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.ca-tree-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 3px 10px;
+  min-width: 0;
+  color: var(--ca-muted);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.ca-tree-meta > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* Every PR row keeps its own worktree visible without opening a fold. */
+.ca-sessions > button {
+  gap: 3px;
+  padding: 11px 12px;
+  border-radius: 13px;
+}
+
+.ca-session-worktree {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-width: 0;
+  margin-top: 2px;
+  color: var(--ca-muted);
+  font-size: 10.5px;
+  line-height: 1.45;
+}
+
+.ca-session-worktree-label {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 9999px;
+  background: rgba(65, 118, 230, .09);
+  color: #315fae;
+  font-weight: 500;
+}
+
+.ca-session-worktree code {
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ca-muted);
+  font: 500 10.5px/1.45 Consolas, "SFMono-Regular", monospace;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ca-session-worktree.ca-tree-tone-pending .ca-session-worktree-label,
+.ca-session-worktree.ca-tree-tone-warning .ca-session-worktree-label {
+  background: rgba(138, 106, 47, .13);
+  color: #74561d;
+}
+
+.ca-session-worktree.ca-tree-tone-cleared .ca-session-worktree-label {
+  background: rgba(84, 97, 119, .1);
+  color: #546177;
+}
+
+.ca-pull-worktree {
+  color: #315fae;
+  font-family: Consolas, "SFMono-Regular", monospace;
+  overflow-wrap: anywhere;
+}
+
+/* Info folds form one aligned card grid; open content stays inside. */
+.ca-root .ca-info:has(> .ca-fold) {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr));
+  align-items: start;
+  gap: 8px;
+  margin: 12px 0;
+}
+
+.ca-root .ca-info > .ca-fold {
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, .62);
+  border-radius: 12px;
+  background-color: rgba(255, 255, 255, .36);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .84), 0 1px 3px rgba(21, 36, 67, .04);
+  -webkit-backdrop-filter: blur(12px) saturate(1.4);
+  backdrop-filter: blur(12px) saturate(1.4);
+}
+
+.ca-root .ca-info > .ca-fold + .ca-fold {
+  margin-top: 0;
+  border-top: 1px solid rgba(255, 255, 255, .62);
+}
+
+.ca-root .ca-info > .ca-fold[open] {
+  grid-column: 1 / -1;
+  background-color: rgba(255, 255, 255, .52);
+}
+
+.ca-root .ca-info > .ca-fold > summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 6px;
+  min-height: 40px;
+  margin: 0;
+  padding: 8px 11px;
+  list-style: none;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  white-space: nowrap;
+}
+
+.ca-root .ca-info > .ca-fold > summary::-webkit-details-marker {
+  display: none;
+}
+
+.fp-shell .ca-root .ca-info > .ca-fold > summary::after {
+  margin-left: auto;
+}
+
+.fp-shell .ca-root .ca-info > .ca-fold > summary:has(span)::after {
+  margin-left: 0;
+}
+
+.ca-root .ca-info > .ca-fold > summary span {
+  flex: 0 1 auto;
+  min-width: 0;
+  margin-left: auto;
+  margin-right: 4px;
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--ca-muted);
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.4;
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ca-root .ca-info > .ca-fold[open] > summary {
+  border-bottom: 1px solid var(--ca-line);
+}
+
+.ca-root .ca-info > .ca-fold > :not(summary) {
+  margin-right: 12px;
+  margin-left: 12px;
+}
+
+.ca-root .ca-info > .ca-fold > :last-child {
+  margin-bottom: 10px;
+}
+
+/* Batch summary rows share fixed columns and keep the worktree line readable. */
+.ca-root .ca-result {
+  align-items: start;
+  gap: 5px 14px;
+}
+
+.ca-root .ca-result > strong,
+.ca-root .ca-result-worktree,
+.ca-root .ca-result > .ca-state-failed {
+  grid-column: 1 / -1;
+}
+
+.ca-root .ca-result-worktree {
+  display: block;
+  padding: 5px 8px;
+  border: 1px solid rgba(255, 255, 255, .56);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, .42);
+  color: var(--ca-muted);
+  font: 11px/1.5 Consolas, "SFMono-Regular", monospace;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+/* Review blocks share one vertical rhythm. */
+.ca-root .ca-review {
+  display: grid;
+  gap: 12px;
+}
+
+.ca-root .ca-review > * {
+  margin-top: 0;
+  margin-bottom: 0;
+}
+
+/* Restore the main-agent tokens inside the conflict chat island. */
+.ca-chat {
+  --ma-ink: var(--ca-ink);
+  --ma-muted: var(--ca-muted);
+  --ma-soft: var(--ca-soft);
+  --ma-line: var(--ca-line);
+  --ma-line-strong: var(--ca-line-strong);
+  --ma-blue: var(--ca-blue);
+  --ma-blue-soft: rgba(65, 118, 230, .1);
+  --ma-action: var(--ca-action);
+  --ma-danger: var(--ca-danger);
+  --ma-soft-fill: var(--ca-soft-fill);
+}
+
+/* The composer owns the glass frame; the native textarea stays borderless. */
+.fp-shell .ca-root .ca-chat .ma-composer {
+  padding: 10px 12px 8px;
+  border-radius: 14px;
+}
+
+.fp-shell .ca-root .ca-chat .ma-composer textarea {
+  min-height: 44px;
+  padding: 3px 2px 1px;
+  border: 0;
+  border-radius: 0;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  outline: none;
+}
+
+.fp-shell .ca-root .ca-chat .ma-composer textarea:focus {
+  border: 0;
+  background-color: transparent;
+  box-shadow: none;
+  outline: none;
+}
+
+.fp-shell .ca-root .ca-chat .ma-composer textarea::placeholder {
+  color: var(--ca-soft);
+  opacity: .68;
+  font-weight: 400;
+}
+
+.ca-root .ca-chat .ma-composer-foot {
+  align-items: center;
+  min-height: 34px;
+  margin-top: 4px;
+}
+
+.ca-root .ca-chat .ma-composer-actions {
+  align-items: center;
+  gap: 8px;
+}
+
+@media (max-width: 740px) {
+  .ca-tree-map {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .ca-root .ca-info:has(> .ca-fold) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .ca-tree-label {
+    white-space: normal;
+  }
+}
