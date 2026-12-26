@@ -3092,6 +3092,21 @@ button.ma-subtask-event-main {
   font-weight: 500;
 }
 
+.ma-subtask-type {
+  flex: none;
+  max-width: 160px;
+  padding: 1px 7px;
+  overflow: hidden;
+  border-radius: 9999px;
+  background: var(--ma-soft-fill);
+  color: var(--ma-muted);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.5;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .ma-subtask-event-executor {
   flex: none;
   max-width: 34%;
@@ -4626,6 +4641,7 @@ button.ma-subtask-event-main {
 .ma-route-fallbacks span,
 .ma-tag,
 .ma-subtask-event-actor,
+.ma-subtask-type,
 .ma-task-status,
 .ma-session-badge,
 .ma-att-badge {

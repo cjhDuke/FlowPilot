@@ -29,12 +29,19 @@ import {
   runStatusOf,
   shouldFillSuggestedPrompt,
   statusOf,
+  subtaskTypeLabel,
   subtaskResultText,
   traceEventLabel,
   traceEventText,
   updateAgentArchived,
 } from './dist/main-agents.js'
 import {fetchTimelinePages, mergeTimeline} from './dist/main-agent-timeline.js'
+import {
+  buildOverviewGraph,
+  buildFocusedFlowGraph,
+  buildExpandedGraph,
+  subtaskTypeLabel as collabSubtaskTypeLabel,
+} from './collab-flow/layout.js'
 
 test('时间线增量请求失败后清空旧游标并完整重载', async () => {
   const cursors = []
@@ -107,6 +114,42 @@ test('子 Agent 事件按 task_id 聚合，并在主会话展示进度与最终�
   assert.match(source, /className: 'ma-subtask-result'/)
   assert.match(css, /\.ma-subtask-progress/)
   assert.match(css, /\.ma-subtask-result/)
+})
+
+test('子任务类型标签使用后端标题，并在缺失、未知和空白值时正确降级', () => {
+  assert.equal(subtaskTypeLabel({task_type: 'code_research', task_title: '自定义路由标题'}), '自定义路由标题')
+  assert.equal(subtaskTypeLabel({task_type: 'future_custom_type'}), 'future_custom_type')
+  assert.equal(subtaskTypeLabel({}), '未分类')
+  assert.equal(subtaskTypeLabel({task_type: '  ', task_title: '  '}), '未分类')
+  assert.equal(collabSubtaskTypeLabel({task_type: 'frontend_visual', task_title: '前端 / 视觉实现'}), '前端 / 视觉实现')
+  assert.equal(collabSubtaskTypeLabel({task_type: 'future_custom_type'}), 'future_custom_type')
+  assert.equal(collabSubtaskTypeLabel({}), '未分类')
+  const indexed = indexSubtaskTasks(
+    [{id: 'task-1', title: '已有任务'}],
+    {'task-1': {id: 'task-1', task_type: 'code_research', task_title: '代码调研'}},
+  )
+  assert.equal(indexed.get('task-1').task_title, '代码调研')
+
+  const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  const css = readFileSync(new URL('./dist/main-agents.css', import.meta.url), 'utf8')
+  const nodes = readFileSync(new URL('./collab-flow/nodes.jsx', import.meta.url), 'utf8')
+  const collab = readFileSync(new URL('./collab-flow/index.jsx', import.meta.url), 'utf8')
+  assert.match(source, /function SubtaskStatusEvent[\s\S]*?className: 'ma-subtask-type'/)
+  assert.match(source, /className: 'ma-child-header'[\s\S]*?className: 'ma-subtask-type'/)
+  assert.match(source, /className: 'ma-child-link'[\s\S]*?className: 'ma-subtask-type'/)
+  assert.match(css, /\.ma-subtask-type/)
+  assert.match(nodes, /subtaskTypeLabel\(task\)/)
+  assert.match(nodes, /className="fw-type-pill" title=\{typeLabel\}>\{typeLabel\}/)
+  assert.match(collab, /\['任务类型', subtaskTypeLabel\(item\)\]/)
+
+  const task = {id: 'task-1', title: '核对路由', task_type: 'code_research', task_title: '代码调研', status: 'running'}
+  const agent = {id: 'agent-1', title: '主任务', status: 'running', context_packet: {tasks: [task]}}
+  const overview = buildOverviewGraph([agent], [])
+  const focused = buildFocusedFlowGraph(agent, [])
+  const expanded = buildExpandedGraph([agent], [])
+  assert.equal(overview.nodes[0].data.agent.context_packet.tasks[0].task_title, '代码调研')
+  assert.equal(focused.nodes.find(node => node.type === 'subAgentNode').data.task.task_title, '代码调研')
+  assert.equal(expanded.nodes.find(node => node.type === 'subAgentNode').data.task.task_type, 'code_research')
 })
 
 test('子 Agent 会话同步工具调用与返回输出，并在进入后直接展示执行时间线', () => {

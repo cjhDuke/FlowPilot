@@ -663,6 +663,60 @@ def test_context_exposes_current_state_for_tasks_beyond_recent_list(tmp_path, mo
     assert len(packet["task_states"]) == 21
     assert packet["task_states"]["task-00"]["status"] == "done"
     assert packet["task_states"]["task-00"]["error"] == "旧任务失败原因"
+    assert packet["task_states"]["task-00"]["task_type"] == "testing"
+    assert packet["task_states"]["task-00"]["task_title"] == "testing"
+
+
+def test_task_type_titles_use_route_title_and_handle_unknown_and_blank(tmp_path, monkeypatch):
+    client, path = setup_session(tmp_path, monkeypatch)
+    route_titles = {
+        item["task_type"]: item["title"]
+        for item in client.get(f"{WORKBENCH}/main-agents/task-routes").json()["items"]
+    }
+    rows = (
+        ("known", "implementation_general"),
+        ("unknown", "future_custom_type"),
+        ("blank", ""),
+    )
+    with client.app.state.connect() as conn:
+        for index, (task_id, task_type) in enumerate(rows):
+            conn.execute(
+                """
+                INSERT INTO wb_main_agent_task(
+                    id, agent_id, title, task_type, instruction,
+                    executor_kind, executor_id, status, created, updated
+                ) VALUES(?, 'agent', ?, ?, '测试任务', 'cli', 'codex', 'done', ?, ?)
+                """,
+                (
+                    task_id,
+                    f"任务 {task_id}",
+                    task_type,
+                    f"2026-12-24T00:0{index}:00+00:00",
+                    f"2026-12-24T00:0{index}:00+00:00",
+                ),
+            )
+        conn.commit()
+
+    packet = client.get(path).json()["context_packet"]
+    tasks = {task["id"]: task for task in packet["tasks"]}
+    states = packet["task_states"]
+    assert tasks["known"]["task_title"] == route_titles["implementation_general"]
+    assert states["known"]["task_title"] == route_titles["implementation_general"]
+    assert tasks["unknown"]["task_type"] == "future_custom_type"
+    assert tasks["unknown"]["task_title"] == "future_custom_type"
+    assert states["unknown"]["task_title"] == "future_custom_type"
+    assert tasks["blank"]["task_type"] == ""
+    assert tasks["blank"]["task_title"] == "未分类"
+    assert states["blank"]["task_type"] == ""
+    assert states["blank"]["task_title"] == "未分类"
+    assert main_agents._task_result_view({
+        "id": "unknown-result", "title": "未知类型", "task_type": "future_custom_type",
+        "status": "done",
+    })["task_title"] == "future_custom_type"
+    assert main_agents._task_result_view({
+        "id": "blank-result", "title": "未分类", "task_type": "",
+        "status": "done",
+    })["task_title"] == "未分类"
 
 
 def test_database_lock_retry_is_bounded_and_recovers(monkeypatch):

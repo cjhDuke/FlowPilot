@@ -3,7 +3,7 @@ import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react'
 import { createRoot } from 'react-dom/client';
 import { ReactFlow, ReactFlowProvider, Controls, MiniMap, useNodesState, useEdgesState, useReactFlow } from '@xyflow/react';
 
-import { normalizeMainState, normalizeSubTaskState, normalizeConflictState, matchRelatedConflicts, buildOverviewGraph, buildFocusedFlowGraph, buildExpandedGraph, calculateInitialViewport } from './layout.js';
+import { normalizeMainState, normalizeSubTaskState, normalizeConflictState, subtaskTypeLabel, matchRelatedConflicts, buildOverviewGraph, buildFocusedFlowGraph, buildExpandedGraph, calculateInitialViewport } from './layout.js';
 import { MainAgentNode, SubAgentNode, ConflictAgentNode, EmptyFlowNode } from './nodes.jsx';
 
 const nodeTypes = {
@@ -29,6 +29,7 @@ function inspectorMeta(item, type) {
     : type === 'sub' ? normalizeSubTaskState(item)
       : normalizeConflictState(item);
   const rows = [['状态', state.label]];
+  if (type === 'sub') rows.push(['任务类型', subtaskTypeLabel(item)]);
   const executor = item.executor_name || item.executor_id || item.executor || item.cli_id;
   if (executor) rows.push(['执行器', executor]);
   const model = item.model || item.effective_model;

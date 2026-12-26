@@ -772,6 +772,15 @@ TASK_ROUTE_SPECS = (
 )
 
 TASK_ROUTE_TYPES = {item["task_type"] for item in TASK_ROUTE_SPECS}
+TASK_ROUTE_TITLES = {item["task_type"]: item["title"] for item in TASK_ROUTE_SPECS}
+
+
+def _subtask_type_title(task_type) -> str:
+    normalized = str(task_type or "").strip()
+    if not normalized:
+        return "未分类"
+    return TASK_ROUTE_TITLES.get(normalized, normalized)
+
 
 PROJECT_WORKSPACE_TOOL = {
     "id": "project_workspace",
@@ -4280,6 +4289,9 @@ TASK_STATUS_LABELS = {
 
 def _public_task(row, *, result_chars: int = 0) -> dict:
     data = dict(row)
+    task_type = str(data.get("task_type") or "").strip()
+    data["task_type"] = task_type
+    data["task_title"] = _subtask_type_title(task_type)
     data["reasoning_effort"] = row["reasoning_effort"] if "reasoning_effort" in row.keys() else ""
     try:
         data["metadata"] = json.loads(data.pop("metadata", "{}") or "{}")
@@ -4579,6 +4591,8 @@ def _task_states(conn, agent_id: str) -> dict:
         row["id"]: {
             "id": row["id"],
             "title": row["title"],
+            "task_type": row["task_type"],
+            "task_title": _subtask_type_title(row["task_type"]),
             "status": row["status"],
             "error": row["error"],
             "executor_kind": row["executor_kind"],
@@ -4587,7 +4601,7 @@ def _task_states(conn, agent_id: str) -> dict:
         }
         for row in conn.execute(
             """
-            SELECT id, title, status, error, executor_kind, executor_id, turn_message_id
+            SELECT id, title, task_type, status, error, executor_kind, executor_id, turn_message_id
             FROM wb_main_agent_task
             WHERE agent_id=?
             ORDER BY rowid ASC
@@ -4786,13 +4800,13 @@ def _context_text(agent: dict, conn, *, delegation_enabled: bool) -> str:
             "- 在当前权限内自行完成工作，说明受限部分，不得声称调用了子 Agent。",
         ])
 
-    task_titles = {spec["task_type"]: spec["title"] for spec in TASK_ROUTE_SPECS}
     blocks.extend(["", "## 已派发子任务（最近记录）"])
     if summary.get("tasks"):
         for task in summary["tasks"]:
             executor = task.get("executor_name") or task.get("executor_id") or ""
+            task_title = task.get("task_title") or _subtask_type_title(task.get("task_type"))
             line = (
-                f"- [{task['id']}] {task['title']}（{task_titles.get(task['task_type'], task['task_type'])}，"
+                f"- [{task['id']}] {task['title']}（{task_title}，"
                 f"{TASK_STATUS_LABELS.get(task['status'], task['status'])}，执行器 {executor}）"
             )
             blocks.append(line)
@@ -5276,6 +5290,7 @@ def _record_subtask_status(conn, agent_id: str, task: dict, status: str) -> str:
             "task_id": task.get("id") or "",
             "title": task.get("title") or "",
             "task_type": task.get("task_type") or "",
+            "task_title": _subtask_type_title(task.get("task_type")),
             "status": status,
             "executor_kind": task.get("executor_kind") or "",
             "executor_id": task.get("executor_id") or "",
@@ -5628,10 +5643,12 @@ def _task_result_view(task: dict, result_chars: int = 4000) -> dict:
     result = task.get("result") or ""
     if len(result) > result_chars:
         result = result[:result_chars] + "\n…（已截断）"
+    task_type = str(task.get("task_type") or "").strip()
     return {
         "task_id": task["id"],
         "title": task["title"],
-        "task_type": task["task_type"],
+        "task_type": task_type,
+        "task_title": _subtask_type_title(task_type),
         "status": task["status"],
         "executor": task.get("executor_name") or task.get("executor_id") or "",
         "result": result,
@@ -5672,6 +5689,7 @@ def _create_subtask(conn, agent: dict, turn_message_id: str, args: dict) -> dict
             "ok": False,
             "error": "这个子任务类型当前没有可用执行器，未派发。" + str(route.get("reason") or ""),
             "task_type": task_type,
+            "task_title": str(route.get("task_title") or _subtask_type_title(task_type)),
         }
     if agent.get("executor_id") == "flowpilot-deepseek":
         if selected["id"] != "flowpilot-deepseek":
@@ -5726,6 +5744,7 @@ def _create_subtask(conn, agent: dict, turn_message_id: str, args: dict) -> dict
         "status": "queued",
         "title": title,
         "task_type": task_type,
+        "task_title": str(route.get("task_title") or _subtask_type_title(task_type)),
         "executor": {
             "kind": selected["kind"],
             "id": selected["id"],
