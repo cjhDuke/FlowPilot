@@ -529,7 +529,7 @@ test('静默轮询保留当前选择，只有首次加载或主动操作才回�
 test('主 Agent 标题栏可打开当前工作树，交付文件不再单列资源管理器按钮', () => {
   const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
   const header = source.slice(source.indexOf("className:'ma-session-head'"), source.indexOf('selected.can_cleanup'))
-  assert.match(header, /selected\.workspace_exists && h\(Button/)
+  assert.match(header, /selected\??\.workspace_exists && h\(Button/)
   assert.match(header, /openDeliverable\(\{path: selected\.worktree_path\}, 'reveal'\)/)
   assert.doesNotMatch(source, /ma-deliverable-reveal|onReveal/)
   assert.match(source, /openDeliverable\(deliverableMenu\.item, 'reveal'\)/)
@@ -764,6 +764,42 @@ test('主 Agent 左上角移除协作工作台和同步需求按钮及对应逻�
   assert.doesNotMatch(source, /'同步需求'/)
   assert.doesNotMatch(css, /\.ma-roster-head-actions/)
   assert.match(source, /value: 'collab', label: '协作工作台'/)
+})
+
+test('主 Agent 三视图共用固定的右上切换器并直达资源管理器', () => {
+  const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  const css = readFileSync(new URL('./dist/main-agents.css', import.meta.url), 'utf8')
+  const collabCss = readFileSync(new URL('./collab-flow/styles.css', import.meta.url), 'utf8')
+  assert.match(source, /const viewSwitchItems = selected && \(selected\.executor_kind \|\| archived\)/)
+  assert.match(source, /const sessionHead = h\('header'/)
+  assert.match(source, /sessionHead,\s*h\(CollabWorkbenchView/)
+  assert.match(source, /items: viewSwitchItems/)
+  assert.equal((source.match(/className:\s*'ma-view-switch'/g) || []).length, 1)
+  assert.doesNotMatch(source, /ma-collab-top-switch/)
+  assert.doesNotMatch(source, /ma-view-bar/)
+  assert.doesNotMatch(css, /ma-collab-top-switch/)
+  assert.doesNotMatch(css, /\.ma-view-bar/)
+  assert.match(source, /className: 'ma-worktree-btn'/)
+  assert.match(source, /Icon\(FOLDER_ICON, 15\), h\('span', null, '打开资源管理器'\)/)
+  assert.equal((source.match(/打开资源管理器/g) || []).length, 1)
+  assert.match(css, /\.ma-page\s*\{[\s\S]*--ma-roster-offset: 360px;/)
+  assert.match(
+    css,
+    /\.ma-page\.ma-view-collab \.ma-session-head\s*\{[\s\S]*margin:\s*calc\(var\(--ma-page-pad\) \+ 1px\)\s*calc\(var\(--ma-page-pad\) \+ 1px\)\s*0\s*calc\(var\(--ma-roster-offset\) \+ 1px\)/,
+  )
+  assert.match(
+    css,
+    /@media \(max-width: 740px\) \{[\s\S]*\.ma-page\.ma-view-collab \.ma-roster\s*\{[\s\S]*display:\s*flex;[\s\S]*visibility:\s*hidden;/,
+  )
+  assert.match(
+    css,
+    /@media \(max-width: 740px\) \{[\s\S]*\.ma-page\.ma-view-collab\s*\{[\s\S]*grid-template-rows:\s*auto minmax\(0, 1fr\);/,
+  )
+  assert.match(
+    css,
+    /@media \(max-width: 740px\) \{[\s\S]*\.ma-view-conversation \.ma-session-title h2\s*\{[\s\S]*font-size:\s*18px;/,
+  )
+  assert.match(collabCss, /\.cf-toolbar\s*\{[\s\S]*top: 14px/)
 })
 
 test('侧边聊天与冲突对话同样使用 Enter 发送，Shift + Enter 换行', () => {

@@ -921,7 +921,7 @@ svg.react-flow__connectionline {
 
 .cf-toolbar {
   position: absolute;
-  top: 60px;
+  top: 14px;
   left: 20px;
   right: 20px;
   z-index: 20;
@@ -1346,6 +1346,7 @@ svg.react-flow__connectionline {
 
 .fw-node-status.running { color: var(--cf-blue-ink); }
 .fw-node-status.user { color: var(--cf-warn); }
+.fw-node-status.merge { color: #6f5aa8; }
 .fw-node-status.done,
 .fw-node-status.merged { color: var(--cf-ok); }
 .fw-node-status.failed,
@@ -1365,6 +1366,7 @@ svg.react-flow__connectionline {
 .dot.user { background: var(--cf-warn); }
 .dot.failed,
 .dot.blocked { background: var(--cf-danger); }
+.dot.merge { background: #6f5aa8; }
 .dot.done,
 .dot.merged { background: var(--cf-ok); }
 
@@ -2094,7 +2096,7 @@ svg.react-flow__connectionline {
   }
 
   .cf-toolbar {
-    top: 56px;
+    top: 12px;
     left: 16px;
     right: 16px;
     gap: 6px;
