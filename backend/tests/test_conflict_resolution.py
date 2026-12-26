@@ -1655,10 +1655,22 @@ def test_delete_locked_session_requires_force_release(tmp_path, monkeypatch):
     assert protected.status_code == 409 and "仓库锁" in protected.json()["detail"]
     released = []
     monkeypatch.setattr(conflict_agent, "_lock_workspace", lambda session: {})
-    monkeypatch.setattr(conflict_repo_lock, "release_after_merge", lambda workspace, owner: released.append(owner))
+    monkeypatch.setattr(
+        conflict_repo_lock, "release_if_owned",
+        lambda workspace, session_id, version, **kwargs: (
+            released.append((session_id, version))
+            or {"status": "released", "oid": "lock-1", "owner": {}}
+        ),
+    )
+    with client.app.state.connect() as conn:
+        expected_version = conn.execute(
+            "SELECT repo_lock_version FROM wb_conflict_session WHERE id=?",
+            (session["id"],),
+        ).fetchone()[0]
     deleted = client.delete(prefix, params={"force_release_lock": "true"})
     assert deleted.status_code == 200, deleted.text
-    assert released == ["lock-1"] and deleted.json()["lock_released"] is True
+    assert released == [(session["id"], expected_version)]
+    assert deleted.json()["lock_released"] is True
 
 
 def test_remote_batch_stops_for_acceptance_then_advances_after_merge(tmp_path_factory, monkeypatch):

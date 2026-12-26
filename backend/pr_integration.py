@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 
 import git_tree
+import sqlite_runtime
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS wb_pr_integration (
@@ -157,6 +158,19 @@ def _ensure_schema(conn):
     conn.execute(SCHEMA)
 
 
+def _end_transaction(conn, operation):
+    if conn is None or not getattr(conn, "in_transaction", False):
+        return False
+    try:
+        return sqlite_runtime.release_write_transaction(conn, operation)
+    except BaseException:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+
+
 def _find_binding(conn, repo_key, base_branch):
     _ensure_schema(conn)
     wanted = _path_key(repo_key)
@@ -286,42 +300,43 @@ def _assert_worktree_ready(repo_path, target, worktree, role):
 def _save_binding(conn, repo_key, base_branch, branch, worktree_path,
                   head_sha, existing):
     now = _now()
-    if existing:
-        conn.execute(
-            """
-            UPDATE wb_pr_integration
-            SET repo_root=?, base_branch=?, branch=?, worktree_path=?,
-                head_sha=?, updated=?
-            WHERE rowid=?
-            """,
-            (
-                str(repo_key),
-                base_branch,
-                branch,
-                str(worktree_path),
-                head_sha,
-                now,
-                existing["_rowid"],
-            ),
-        )
-    else:
-        conn.execute(
-            """
-            INSERT INTO wb_pr_integration(
-                repo_root, base_branch, branch, worktree_path, head_sha,
-                last_pr_number, last_session_id, created, updated
-            ) VALUES(?,?,?,?,?,0,'',?,?)
-            """,
-            (
-                str(repo_key),
-                base_branch,
-                branch,
-                str(worktree_path),
-                head_sha,
-                now,
-                now,
-            ),
-        )
+    with sqlite_runtime.short_transaction(conn, "保存集成工作树绑定"):
+        if existing:
+            conn.execute(
+                """
+                UPDATE wb_pr_integration
+                SET repo_root=?, base_branch=?, branch=?, worktree_path=?,
+                    head_sha=?, updated=?
+                WHERE rowid=?
+                """,
+                (
+                    str(repo_key),
+                    base_branch,
+                    branch,
+                    str(worktree_path),
+                    head_sha,
+                    now,
+                    existing["_rowid"],
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO wb_pr_integration(
+                    repo_root, base_branch, branch, worktree_path, head_sha,
+                    last_pr_number, last_session_id, created, updated
+                ) VALUES(?,?,?,?,?,0,'',?,?)
+                """,
+                (
+                    str(repo_key),
+                    base_branch,
+                    branch,
+                    str(worktree_path),
+                    head_sha,
+                    now,
+                    now,
+                ),
+            )
     return _find_binding(conn, repo_key, base_branch)
 
 
@@ -339,6 +354,7 @@ def to_public(row):
 
 def ensure_worktree(conn, repo_root, base_branch="main", remote="upstream"):
     """Create, reuse, or claim the sole integration worktree for a target branch."""
+    _end_transaction(conn, "准备集成工作树")
     repo_path, repo_key = _repo_path(repo_root)
     base = _base_branch(repo_path, base_branch)
     branch = _integration_branch(base)
@@ -346,6 +362,7 @@ def ensure_worktree(conn, repo_root, base_branch="main", remote="upstream"):
 
     with git_tree._repo_lock(str(repo_key)):
         existing = _find_binding(conn, repo_key, base)
+        _end_transaction(conn, "读取集成工作树绑定后结束事务")
         worktrees = git_tree._worktrees(repo_path)
         matching = [
             item for item in worktrees
@@ -419,6 +436,7 @@ def ensure_worktree(conn, repo_root, base_branch="main", remote="upstream"):
                 base=base_ref,
                 conn=conn,
             )
+            _end_transaction(conn, "保存工作树基线")
             target = fixed_path
 
         binding = _save_binding(
@@ -435,6 +453,7 @@ def ensure_worktree(conn, repo_root, base_branch="main", remote="upstream"):
 
 def sync_target(conn, repo_root, base_branch="main", remote="upstream"):
     """Fetch the remote target branch and fast-forward the integration worktree only."""
+    _end_transaction(conn, "准备同步集成工作树")
     repo_path, repo_key = _repo_path(repo_root)
     base = _base_branch(repo_path, base_branch)
     remote_name = _remote_name(repo_path, remote)
@@ -444,6 +463,7 @@ def sync_target(conn, repo_root, base_branch="main", remote="upstream"):
         binding = _find_binding(conn, repo_key, base)
         if not binding:
             raise RuntimeError("当前仓库和目标分支没有集成工作树绑定。")
+        _end_transaction(conn, "同步目标分支前结束事务")
         target, worktree = _registered_worktree(
             repo_path, binding, expected_branch,
         )
@@ -518,6 +538,7 @@ def sync_target(conn, repo_root, base_branch="main", remote="upstream"):
 
 def validate_for_merge(conn, session, report):
     """Validate that a PR report was verified against the current integration HEAD."""
+    _end_transaction(conn, "校验集成工作树前结束事务")
     session_data = _as_dict(session)
     report_data = _as_dict(report)
     if session_data.get("source_kind") != "github_pr":
@@ -546,6 +567,7 @@ def validate_for_merge(conn, session, report):
         binding = _find_binding(conn, repo_key, base)
         if not binding:
             raise RuntimeError("当前仓库和目标分支没有有效的集成工作树绑定。")
+        _end_transaction(conn, "校验集成工作树前结束事务")
         target, worktree = _registered_worktree(
             repo_path, binding, expected_branch,
         )
@@ -609,6 +631,7 @@ def _merged_pr_number(session_data, merge_data):
 
 def record_merge(conn, session, merge_result):
     """Persist a confirmed PR merge, then try to synchronize the target branch."""
+    _end_transaction(conn, "记录已合并 PR 前结束事务")
     session_data = _as_dict(session)
     merge_data = _as_dict(merge_result)
     if "merged" in merge_data and not merge_data.get("merged"):
@@ -636,15 +659,16 @@ def record_merge(conn, session, merge_result):
         binding = _find_binding(conn, repo_key, base)
         if not binding:
             raise RuntimeError("当前仓库和目标分支没有集成工作树绑定，无法记录合入。")
-        conn.execute(
-            """
-            UPDATE wb_pr_integration
-            SET last_pr_number=?, last_session_id=?, updated=?
-            WHERE rowid=?
-            """,
-            (pr_number, session_id, _now(), binding["_rowid"]),
-        )
-        conn.commit()
+        _end_transaction(conn, "记录已合并 PR 前结束事务")
+        with sqlite_runtime.short_transaction(conn, "记录已合并 PR"):
+            conn.execute(
+                """
+                UPDATE wb_pr_integration
+                SET last_pr_number=?, last_session_id=?, updated=?
+                WHERE rowid=?
+                """,
+                (pr_number, session_id, _now(), binding["_rowid"]),
+            )
         saved = _find_binding(conn, repo_key, base)
         public = to_public(saved)
 
@@ -653,6 +677,7 @@ def record_merge(conn, session, merge_result):
                 conn, str(repo_key), base_branch=base, remote=remote_name,
             )
         except Exception as error:
+            _end_transaction(conn, "结束合并记录事务")
             message = str(error)
             return {
                 "recorded": True,
@@ -668,7 +693,7 @@ def record_merge(conn, session, merge_result):
                 "message": f"PR 已记录为合入，但同步目标分支失败：{message}",
             }
 
-        conn.commit()
+        _end_transaction(conn, "结束目标分支同步事务")
         latest = _find_binding(conn, repo_key, base)
         sync_info = dict(synced)
         target_status = sync_info.pop("status", "")
@@ -722,6 +747,7 @@ def remove_for_project(conn, repo_root, base_branch="main", confirm=False):
     """Remove the integration worktree while retaining branches and sessions."""
     if not confirm:
         raise RuntimeError("移除集成工作树需要明确确认（confirm=True）。")
+    _end_transaction(conn, "准备移除集成工作树")
     repo_path, repo_key = _repo_path(repo_root)
     base = _base_branch(repo_path, base_branch)
     expected_branch = _integration_branch(base)
@@ -756,18 +782,20 @@ def remove_for_project(conn, repo_root, base_branch="main", confirm=False):
             repo_path, binding, expected_branch,
         )
         _assert_worktree_ready(repo_path, target, worktree, "集成工作树")
+        _end_transaction(conn, "移除集成工作树前结束事务")
         cleanup = git_tree.delete_worktree(
             repo=str(repo_path), path=str(target),
-        )
-        conn.execute(
-            "DELETE FROM wb_pr_integration WHERE rowid=?",
-            (binding["_rowid"],),
         )
         branch_result = git_tree._run(
             repo_path,
             ["show-ref", "--verify", f"refs/heads/{expected_branch}"],
             check=False,
         )
+        with sqlite_runtime.short_transaction(conn, "删除集成工作树绑定"):
+            conn.execute(
+                "DELETE FROM wb_pr_integration WHERE rowid=?",
+                (binding["_rowid"],),
+            )
         public = to_public(binding)
         return {
             "removed": True,

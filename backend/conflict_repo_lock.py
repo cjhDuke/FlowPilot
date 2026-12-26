@@ -43,6 +43,13 @@ def current(workspace, ref=REF):
     return remote_refs(workspace, ref).get(ref, "")
 
 
+def inspect(workspace, ref=REF):
+    oid = current(workspace, ref)
+    if not oid:
+        return None
+    return dict(describe(workspace, oid), oid=oid)
+
+
 def _push(workspace, expected, source):
     return git_tree._run(workspace["path"], [
         "push", "--no-follow-tags", "--recurse-submodules=no",
@@ -105,6 +112,39 @@ def release_after_merge(workspace, owner):
         detail = _failure(workspace, result)
         raise LockError(f"删除远端锁引用失败：{detail}", 502)
     return True
+
+
+def release_if_owned(workspace, session_id, version, *, attempts=2):
+    """Delete the remote lock only when its owner identity still matches.
+
+    The commit OID changes on every renewal, so ownership is checked against the
+    metadata (session_id and version) stored in the lock commit. The delete uses
+    the OID observed immediately before `_push` so a concurrent successor is
+    never removed.
+    """
+    expected_version = int(version or 0)
+    last = None
+    for _ in range(max(1, int(attempts))):
+        info = inspect(workspace)
+        if not info:
+            return {"status": "missing", "oid": "", "owner": None}
+        if (info.get("session_id") != session_id
+                or int(info.get("version") or 0) != expected_version):
+            return {"status": "foreign", "oid": info["oid"], "owner": info}
+        observed = info["oid"]
+        result = _push(workspace, observed, "")
+        if not result.returncode:
+            return {"status": "released", "oid": observed, "owner": info}
+        last = result
+        latest = inspect(workspace)
+        if not latest:
+            # The previous delete may have succeeded even though its response failed.
+            return {"status": "released", "oid": observed, "owner": info}
+        if (latest.get("session_id") != session_id
+                or int(latest.get("version") or 0) != expected_version):
+            return {"status": "foreign", "oid": latest["oid"], "owner": latest}
+    detail = _failure(workspace, last)
+    raise LockError(f"删除远端锁引用失败：{detail}", 502)
 
 
 def _failure(workspace, result):
