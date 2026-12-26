@@ -1642,6 +1642,32 @@ def test_delete_remote_pr_cascades_and_allows_recreation_with_missing_worktree(t
     assert recreated.json()["sessions"][0]["id"] != session["id"]
 
 
+def test_delete_archived_awaiting_acceptance_session_cleans_worktree(tmp_path, monkeypatch):
+    client = _client(tmp_path)
+    client.app.state.workbench_scheduler.enqueue = lambda **kwargs: None
+    root, _worktree, _pulls, _sha = _remote_batch_fixture(client, tmp_path, monkeypatch)
+    created = client.post("/api/workbench/conflict-agents/batches", json={
+        "repo": str(root), "pr_numbers": [7],
+    })
+    assert created.status_code == 202, created.text
+    session = created.json()["sessions"][0]
+    with client.app.state.connect() as conn:
+        session = conflict_agent._ensure_remote_worktree(
+            conn, conflict_agent._session(conn, session["id"]),
+        )
+    worktree = Path(session["worktree_path"])
+    with conflict_agent._ACTIVE_LOCK:
+        conflict_agent._ACTIVE_RUNS.pop(session["id"], None)
+    _awaiting(client, session["id"])
+    prefix = f"/api/workbench/conflict-agents/sessions/{session['id']}"
+    archived = client.post(f"{prefix}/archive")
+    assert archived.status_code == 200, archived.text
+    deleted = client.delete(prefix)
+    assert deleted.status_code == 200, deleted.text
+    assert deleted.json()["worktree_cleanup"]["deleted"] is True
+    assert not worktree.exists()
+
+
 def test_delete_locked_session_requires_force_release(tmp_path, monkeypatch):
     client = _client(tmp_path)
     root, worktree = _repo(tmp_path)
