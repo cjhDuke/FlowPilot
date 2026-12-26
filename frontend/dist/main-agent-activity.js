@@ -1135,6 +1135,63 @@ function normalizeInput(input) {
   return isObject(input) ? input : {}
 }
 
+function isTimelineActivityRecord(record) {
+  if (!isObject(record)) return false
+  const names = eventNames(record)
+  if (names.some(name => (
+    COMMAND_KINDS.has(name) ||
+    TOOL_KINDS.has(name) ||
+    IMAGE_KINDS.has(name) ||
+    OTHER_ACTIVITY_KINDS.has(name)
+  ))) return true
+  const metadata = isObject(record.metadata) ? record.metadata : {}
+  if (!metadata.event && text(record.role).toLowerCase() === 'tool') return true
+  return ['command', 'image', 'tool', 'other'].includes(classifyRecord(record, 'event'))
+}
+
+function isTimelineNarrativeRecord(record) {
+  if (!isObject(record) || isTimelineActivityRecord(record)) return false
+  return ['kind', 'event', 'type'].some(key => text(record[key]).toLowerCase() === 'text') ||
+    ['kind', 'event', 'type'].some(key =>
+      text(isObject(record.metadata) ? record.metadata[key] : '').toLowerCase() === 'text'
+    )
+}
+
+function timelineActivityFamily(record) {
+  const names = eventNames(record)
+  if (names.some(name => IMAGE_KINDS.has(name))) return 'image'
+  if (names.some(name => COMMAND_KINDS.has(name))) return 'command'
+  return 'detail'
+}
+
+export function groupActivityTimeline(items = [], {
+  isActivity = isTimelineActivityRecord,
+  isNarrative = isTimelineNarrativeRecord,
+} = {}) {
+  const rows = []
+  let activity = []
+  let activityFamily = ''
+  const flushActivity = () => {
+    if (!activity.length) return
+    rows.push({type: 'activity', items: activity})
+    activity = []
+    activityFamily = ''
+  }
+  for (const item of Array.isArray(items) ? items : []) {
+    if (isActivity(item)) {
+      const family = timelineActivityFamily(item)
+      if (activity.length && family !== activityFamily) flushActivity()
+      activityFamily = family
+      activity.push(item)
+      continue
+    }
+    flushActivity()
+    rows.push({type: isNarrative(item) ? 'narrative' : 'item', item})
+  }
+  flushActivity()
+  return rows
+}
+
 export function collectCommands(input = {}) {
   const {events = [], messages = []} = normalizeInput(input)
   return analyzeCommands(buildSources(events, messages)).items
