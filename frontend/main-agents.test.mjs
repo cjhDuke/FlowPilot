@@ -581,7 +581,7 @@ test('主 Agent 标题栏可打开当前工作树，交付文件不再单列资�
   assert.match(header, /selected\??\.workspace_exists && h\(Button/)
   assert.match(header, /openDeliverable\(\{path: selected\.worktree_path\}, 'reveal'\)/)
   assert.doesNotMatch(source, /ma-deliverable-reveal|onReveal/)
-  assert.match(source, /openDeliverable\(deliverableMenu\.item, 'reveal'\)/)
+  assert.match(source, /openDeliverable\((activeDeliverableMenu|deliverableMenu)\.item, 'reveal'\)/)
 })
 
 test('只有已合并、已完成且空闲的目标进入工作树和对话清除范围', () => {
@@ -892,6 +892,21 @@ test('侧边聊天按 CLI 执行器开放而不限定 Codex', () => {
   assert.match(mainAgents, /selected\.executor_kind === 'cli'/)
   assert.match(mainAgents, /currentExecutor\?\.available !== false/)
   assert.match(mainAgents, /侧边聊天需要可用且绑定工作树的 CLI 主 Agent/)
+})
+
+test('侧边聊天支持删除后按最新主对话重新创建', () => {
+  const sideChat = readFileSync(new URL('./dist/main-agent-side-chat.js', import.meta.url), 'utf8')
+  const sideChatCss = readFileSync(new URL('./dist/main-agent-side-chat.css', import.meta.url), 'utf8')
+  const mainAgents = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  assert.match(sideChat, /async function deleteSideChat\(agentId, request\)/)
+  assert.match(sideChat, /method: 'DELETE'/)
+  assert.match(sideChat, /title: '删除侧边聊天'/)
+  assert.match(sideChat, /confirmLabel: '删除并重建'/)
+  assert.match(sideChat, /loaded: true, clearing: false/)
+  assert.match(sideChat, /ma-side-chat-delete/)
+  assert.match(mainAgents, /sideChatMotion\.present && activeSideChatAgent && h\(SideChat, \{[\s\S]{0,220}?confirm/)
+  assert.match(mainAgents, /panelRef: sideChatMotion\.ref/)
+  assert.match(sideChatCss, /\.ma-side-chat-delete/)
 })
 
 test('运行中待发送消息区分直接接入与等待本轮结束的排队消息', () => {

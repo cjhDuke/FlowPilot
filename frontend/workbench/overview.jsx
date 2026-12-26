@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { createGlisse } from '/vendor/glisse.js'
 import * as runtime from 'react/jsx-runtime'
 import * as dom from 'react-dom'
+import { useAnimatedPresence } from '/sheet-motion.js'
 
 const glass = createGlisse(React, runtime, dom)
 const { Button } = glass
@@ -23,6 +24,10 @@ export function Overview({ token, call, onOpenProject, onOpenTask, onOpenChange 
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [handoffItem, setHandoffItem] = useState(null)
+  const lastHandoffRef = useRef(handoffItem)
+  if (handoffItem) lastHandoffRef.current = handoffItem
+  const activeHandoff = handoffItem || lastHandoffRef.current
+  const handoffMotion = useAnimatedPresence(React, Boolean(handoffItem), { mode: 'cloth' })
   const [handoffLoading, setHandoffLoading] = useState(false)
   const [handoffError, setHandoffError] = useState('')
   const [copied, setCopied] = useState(false)
@@ -289,11 +294,16 @@ export function Overview({ token, call, onOpenProject, onOpenTask, onOpenChange 
         </section>
       </div>
 
-      {handoffItem && (
-        <div className="fp-handoff-modal-backdrop" onClick={() => setHandoffItem(null)}>
-          <div className="fp-handoff-modal" onClick={e => e.stopPropagation()} role="dialog" aria-label="交接摘要详情">
+      {handoffMotion.present && activeHandoff && (
+        <div
+          ref={handoffMotion.backdropRef}
+          className="fp-handoff-modal-backdrop"
+          style={handoffMotion.exiting ? { pointerEvents: 'none' } : undefined}
+          onClick={() => setHandoffItem(null)}
+        >
+          <div ref={handoffMotion.ref} className="fp-handoff-modal" onClick={e => e.stopPropagation()} role="dialog" aria-label="交接摘要详情">
             <div className="fp-handoff-header">
-              <h3>交接摘要：{handoffItem.title}</h3>
+              <h3>交接摘要：{activeHandoff.title}</h3>
               <Button size="sm" variant="outline" onClick={() => setHandoffItem(null)}>关闭</Button>
             </div>
             {handoffLoading ? (
@@ -302,7 +312,7 @@ export function Overview({ token, call, onOpenProject, onOpenTask, onOpenChange 
               <p className="fp-error" role="alert">{handoffError}</p>
             ) : (
               <>
-                <pre className="fp-handoff-pre">{handoffItem.markdown}</pre>
+                <pre className="fp-handoff-pre">{activeHandoff.markdown}</pre>
                 <div className="fp-handoff-footer">
                   <Button size="sm" onClick={copyHandoffText}>
                     {copied ? '已复制！' : '复制摘要'}

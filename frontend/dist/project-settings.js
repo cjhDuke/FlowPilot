@@ -1,5 +1,6 @@
 import {createGitHubPR} from './github-pr.js'
 import {createConfirmController, createConfirmDialog} from './confirm-dialog.js'
+import {useAnimatedPresence} from './sheet-motion.js'
 import {
   forgetRecent, readLastRepo, readRecent, rememberLastRepo, rememberRecent, preloadTopology,
 } from './git-tree.js?v=glisse9'
@@ -24,7 +25,7 @@ export function createProjectSettings(React, glass, request, Choice) {
   const ConfirmDialog = createConfirmDialog(React, glass)
   const useConfirmDialog = createConfirmController(React, ConfirmDialog)
 
-  function ProjectDialog({project, initialPath, onSave, onClose, confirm}) {
+  function ProjectDialog({open = true, project, initialPath, onSave, onClose, confirm}) {
     const [repo, setRepo] = useState(initialPath ?? (project.repo || readLastRepo()))
     const [source, setSource] = useState(project.source || 'local')
     const [remote, setRemote] = useState(project.github_remote || 'upstream')
@@ -34,6 +35,7 @@ export function createProjectSettings(React, glass, request, Choice) {
     const [picking, setPicking] = useState(false)
     const [error, setError] = useState('')
     const [menuOpen, setMenuOpen] = useState(false)
+    const recentMenuMotion = useAnimatedPresence(React, menuOpen, {mode: 'popover'})
     const [pendingInit, setPendingInit] = useState(null)
     const locked = busy || picking
     const wrap = useRef(null)
@@ -42,12 +44,22 @@ export function createProjectSettings(React, glass, request, Choice) {
     const menuId = useId()
     const initPending = pendingInit && pendingInit.path === repo.trim() ? pendingInit : null
     useEffect(() => {
+      if (!open) { setMenuOpen(false); return }
+      setRepo(initialPath ?? (project.repo || readLastRepo()))
+      setSource(project.source || 'local')
+      setRemote(project.github_remote || 'upstream')
+      setRecent(readRecent())
+      setBusy(false)
+      setPicking(false)
+      setError('')
+      setMenuOpen(false)
+      setPendingInit(null)
       let live = true
       request('/kanban/projects').then(data => {
         if (live) setKnown(data.items || [])
       }).catch(() => {})
       return () => { live = false }
-    }, [])
+    }, [open, initialPath, project.repo, project.source, project.github_remote])
     const paths = mergeProjectPaths(recent, known, project.repo)
     useEffect(() => {
       if (!menuOpen) return
@@ -175,7 +187,7 @@ export function createProjectSettings(React, glass, request, Choice) {
         setBusy(false)
       }
     }
-    return h(Modal, {open: true, title: '项目设置', className: 'fp-dialog kanban-dialog kanban-repo-dialog',
+    return h(Modal, {open: Boolean(open), title: '项目设置', className: 'fp-dialog kanban-dialog kanban-repo-dialog',
       dismissible: !locked, closeButton: true, onOpenChange: open => { if (!open && !locked) onClose() },
       footer: h(React.Fragment, null,
         h(Button, {type: 'button', size: 'md', onClick: onClose, disabled: locked}, '取消'),
@@ -196,8 +208,10 @@ export function createProjectSettings(React, glass, request, Choice) {
             h('div', {className: 'project-path-row'},
               h(Input, {value: repo, maxLength: 4096, disabled: locked, onValueChange: changeRepo,
                 placeholder: '输入项目文件夹路径', 'aria-label': '项目路径'})),
-            menuOpen && h('div', {className: 'project-recent-menu', id: menuId, role: 'group', 'aria-label': '最近项目',
-              ref: menuRef, onKeyDown: handleMenuKeyDown},
+            recentMenuMotion.present && h('div', {className: 'project-recent-menu', id: menuId, role: 'group', 'aria-label': '最近项目',
+              ref: node => { menuRef.current = node; recentMenuMotion.ref.current = node },
+              style: recentMenuMotion.exiting ? {pointerEvents: 'none'} : undefined,
+              onKeyDown: handleMenuKeyDown},
               ...paths.map(value => h('div', {className: 'project-recent-item' + (value === repo.trim() ? ' is-current' : ''), key: value},
                 h('button', {type: 'button', title: value, 'data-project-option': '',
                   'aria-current': value === repo.trim() ? 'true' : undefined, onClick: () => selectPath(value)},
@@ -225,6 +239,8 @@ export function createProjectSettings(React, glass, request, Choice) {
   return function useProjectSettings(notify) {
     const [project, setProject] = useState(null)
     const [dialog, setDialog] = useState(null)
+    const lastDialogRef = useRef(null)
+    if (dialog) lastDialogRef.current = dialog
     const [accountOpen, setAccountOpen] = useState(false)
     const [status, setStatus] = useState(null)
     const sequence = useRef(0)
@@ -286,7 +302,8 @@ export function createProjectSettings(React, glass, request, Choice) {
       open: initialPath => setDialog({initialPath}),
       openAccount: () => { setAccountOpen(true); refresh() },
       dialogs: h(React.Fragment, null,
-        dialog && project && h(ProjectDialog, {project, initialPath: dialog.initialPath,
+        project && lastDialogRef.current && h(ProjectDialog, {
+          open: Boolean(dialog), project, initialPath: lastDialogRef.current.initialPath,
           onSave: apply, onClose: () => setDialog(null), confirm}),
         h(GitHubPR, {repo, data: null, status, open: accountOpen, initialView: 'connect',
           ignoreUpstream: true, onOpenChange: setAccountOpen, onStatusRefresh: refresh, onNotify: notify}),

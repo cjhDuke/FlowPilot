@@ -15,7 +15,7 @@ test('S3 审阅界面可编译并调用检查、人工记录与退回接口', as
     bundle: true,
     write: false,
     format: 'esm',
-    external: ['/vendor/glisse.js', '/controls.js'],
+    external: ['/vendor/glisse.js', '/controls.js', '/sheet-motion.js'],
     logLevel: 'silent',
   })
   assert.ok(result.outputFiles[0].text.length > 1000)
