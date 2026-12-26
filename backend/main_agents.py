@@ -8398,10 +8398,22 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             return {"released": True, "branch": branch}
         return _on_success
 
+    def _cleanup_state_validator(spec: dict):
+        def validate_state(state: dict) -> None:
+            if state.get("partial_state") != "active":
+                return
+            try:
+                _validate_bound_workspace(spec["task"])
+            except HTTPException as exc:
+                message = exc.detail if isinstance(exc.detail, str) else "工作树校验失败。"
+                raise worktree_ops.WorktreeOpError(
+                    message,
+                    status_code=exc.status_code,
+                    state=state,
+                ) from exc
+        return validate_state
+
     def _delete_workspace_target(spec: dict) -> dict:
-        state = worktree_ops.inspect_worktree_state(spec["root"], spec["target"])
-        if state["partial_state"] == "active":
-            _validate_bound_workspace(spec["task"])
         return worktree_ops.run_worktree_delete_sync(
             entry="main_agent",
             repo=spec["root"],
@@ -8411,6 +8423,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             agent_id=spec["agent_id"],
             expected_branch=spec["branch"],
             require_clean_operation=False,
+            validate_state=_cleanup_state_validator(spec),
             on_success=_commit_workspace_released(
                 spec["agent_id"], spec["requirement_id"], spec["branch"],
             ),
@@ -8429,6 +8442,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
     @router.post("/main-agents/{agent_id}/workspace/cleanup", status_code=202)
     def start_cleanup_workspace(agent_id: str, payload: WorkspaceRebind):
         spec = _prepare_cleanup_target(agent_id, payload)
+
         try:
             return worktree_ops.start_worktree_delete_job(
                 entry="main_agent",
@@ -8439,6 +8453,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                 agent_id=agent_id,
                 expected_branch=spec["branch"],
                 require_clean_operation=False,
+                validate_state=_cleanup_state_validator(spec),
                 on_success=_commit_workspace_released(
                     agent_id, spec["requirement_id"], spec["branch"],
                 ),
