@@ -37,12 +37,12 @@
 | --- | --- |
 | 导航、项目、密钥、文件与草稿 | [shell.js](../frontend/dist/shell.js) 中的 `createShell` 和 `Shell` |
 | 首页、导航、弹窗 | [shell.css](../frontend/dist/shell.css) 中的 `.main-nav`、`.mobile-nav`、`.fp-prompt`、`.fp-dialog` |
-| 全局玻璃令牌与公共控件兜底 | [unify.css](../frontend/dist/unify.css)（最后加载，定义 `--ui-glass-*` / `--ui-btn-*` 与 `.fp-glass-*`） |
+| 公共控件、天空玻璃勾选框与滚动条 | [controls.css](../frontend/dist/controls.css)（`.fp-choice`、`.fp-options`、统一天空蓝玻璃圆角 checkbox/radio） |
 | 需求看板、Git 树 | [shell.js](../frontend/dist/shell.js)、[kanban.js](../frontend/dist/kanban.js)、[git-tree.js](../frontend/dist/git-tree.js) 与 [collaboration.css](../frontend/dist/collaboration.css) |
 | 节点、工具、协作、队列、日志 | [paper.css](../frontend/dist/paper.css) 中的 `.flow-node`、`.agent-card`、`.inspector`、`.log-panel` |
-| 切换、按压、展开、减少动态效果 | [motion.css](../frontend/dist/motion.css) 的变量和关键帧，原生按钮按压见 [press.js](../frontend/dist/press.js) |
+| 切换、果冻按压、喇叭形弹窗展开、减少动态效果 | [motion.css](../frontend/dist/motion.css)、[press.js](../frontend/dist/press.js) 与 [sheet-motion.js](../frontend/dist/sheet-motion.js) |
 
-原工作台样式由 shell.css 引入并放在低优先级的 workbench 层。外壳样式依次加载 shell、usage-guide、panorama、panorama-canvas、motion、paper、rail、controls、collaboration、collab-flow、main-agents、main-agent-side-chat、conflict-chat、main-agent-rules，最后加载全局统一层 `unify.css`；Glisse 自动注入自己的样式。[toolbar.js](../frontend/dist/toolbar.js) 管理三视图、详情和更多操作。[sky.js](../frontend/dist/sky.js) 在外壳首次挂载时绘制一张固定天空，视图切换时复用。旧的 studio.css 不参与当前加载。新增页面使用 `fp-` 前缀，工作台样式限定在 `.app` 内，协作页样式限定在 `.collab-page`、`.kanban-*` 和 `.git-*`。新增动效集中放在 motion.css。`unify.css` 在第三轮统一提供玻璃材质兜底（按钮、输入、弹窗、原生控件等），但仍不覆盖协作、主 Agent、规则或需求分析页各自的布局宽度与内边距；页面可通过 `--ui-btn-*` 和 `--ui-glass-*` 变量调节材质，不要用扁平纯色覆盖。Glisse 控件的轨道、滑块与外壳由组件自身提供，页面样式只负责尺寸和位置。
+原工作台样式由 shell.css 引入并放在低优先级的 workbench 层。外壳样式依次加载 shell、usage-guide、panorama、panorama-canvas、motion、paper、rail、controls、collaboration、collab-flow、main-agents、main-agent-side-chat、conflict-chat、main-agent-rules（已移除旧 `unify.css` 全局覆写层）；Glisse 自动注入自己的样式。[toolbar.js](../frontend/dist/toolbar.js) 管理三视图、详情和更多操作。[sky.js](../frontend/dist/sky.js) 在外壳首次挂载时绘制一张固定天空，主 Agent、冲突合并、Agent 规则、协作工作台、Git 树、需求看板与需求分析均透出同一天空背景并叠加轻度磨砂玻璃表面。旧的 studio.css 不参与当前加载。新增页面使用 `fp-` 前缀，工作台样式限定在 `.app` 内，协作页样式限定在 `.collab-page`、`.kanban-*` 和 `.git-*`。新增动效集中放在 `motion.css`、`press.js` 与 `sheet-motion.js`。页面宽泛按钮/输入规则必须排除 `:not([class*="lg-"])` 与 `:not([type=checkbox]):not([type=radio])`，避免污染 Glisse 组件轨道、形成双框或拉宽勾选框。
 
 当前运行包只有已编译的桌面 React 入口。在其挂载处通过 `createShell(React, Workspace, samples, request, upload, glass)` 接入外壳。更新运行包时需同时迁移以下接点。
 
@@ -153,13 +153,13 @@ h(glass.SegmentedControl, {
 
 | 场景 | 复用方式 | 时间与幅度 |
 | --- | --- | --- |
-| 玻璃控件 | 由 Glisse 接管按压、镜片拖动、释放与菜单变形 | 使用组件内置的弹性，不叠加 scale 或 fp-press |
-| 其他按钮 | 原生 button、.file-action 和 .report-link 自动接入 press.js | 按下 85ms，宽高压至 91% × 84%。松开后用 460ms 依次回到高度 110.5%、96%、101.6%、100% |
+| 玻璃控件 | 由 Glisse 接管镜片拖动与菜单变形，press.js 通过 `transform` 通道叠加果冻 Q 弹按压/回弹 | 不叠加 `scale` 或 `fp-press`，不破坏 `.lg-drawn` / `--lg-rim` |
+| 其他按钮 | 原生 button、.file-action 和 .report-link 自动接入 press.js（`scale` 通道） | 按下 85ms，宽高压至 91% × 84%。松开后用 460ms 依次回到高度 110.5%、96%、101.6%、100% |
 | 整行操作 | 长行选择器见 press.js 的 longRow | 宽高压至 98.6% × 94%，回弹峰值高度 102.4%，390ms 回稳 |
 | 页面、画布和协作清单 | fp-fade | 180ms 淡入。整页不缩放、不位移，局部元素单独弹出 |
 | 首页、报告和日志 | fp-enter | 由下方 22px、97.5% 进入。首页标题、输入框和示例间隔 35ms |
 | 协作行与项目行 | fp-row-in | 由下方 13px 弹入，相邻间隔 28ms，延迟最多 140ms，不随列表无限增长 |
-| 弹窗与菜单 | Modal、Menu | 由控件管理开合和焦点，保留上一次表单内容至退出结束 |
+| 弹窗、浮层与抽屉 | `sheet-motion.js`（`wrapAnimatedModal`、`useAnimatedPresence`、`animateClothOpen` / `animateClothClose`） | 自动追踪触发源并播放类 macOS 原地布料展开/收回，支持 `cloth` / `popover` / `drawer-right` 三种模式；在 `prefers-reduced-motion: reduce` 下降级，关闭期间保留上次快照且禁用指针交互 |
 | 左侧工具与右侧详情 | fp-left、fp-slide | 500ms，从对应边缘偏移 32px 进入 |
 | 侧栏与图标 | Sidebar 自带选中效果，局部图标复用 fp-icon | 490ms，轻微转动、伸展、回稳 |
 | 遮罩、退出、布局 | fp-fade 或 --settle | 工作区淡入 180ms，分栏变化 320ms |

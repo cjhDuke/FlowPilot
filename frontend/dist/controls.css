@@ -1,71 +1,33 @@
-/* Choice rows share one glass field language, including when an inspector scrolls. */
-.fp-shell .lg-button.fp-choice.lg-glass,
-.fp-shell .lg-button.fp-choice.lg-glass[data-rim]{
-  width:100%;min-width:0;height:38px;min-height:38px;padding-inline:12px;
-  --lg-field-glass:rgba(255,255,255,.58);--lg-field-shine:.8;--lg-field-outline:rgba(23,24,28,.12);
-  --lg-control-font:14px;--lg-control-size:38px;
-  border:1px solid rgba(23,24,28,.12);border-radius:12px;
-  background-color:rgba(255,255,255,.58);
-  background-image:var(--lg-rim,none);
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.85),inset 0 0 0 .5px rgba(255,255,255,.45),0 2px 8px rgba(21,36,67,.06);
-  color:var(--ui-ink,#1e232c);
-  font-size:14px;font-weight:400;justify-content:flex-start;text-align:left;
-  -webkit-backdrop-filter:blur(14px) saturate(1.5);backdrop-filter:blur(14px) saturate(1.5);
-  transition:background-color .16s ease,border-color .16s ease,box-shadow .16s ease;
-}
-.fp-shell .lg-button.fp-choice.lg-glass>.lg-drawn{display:block}
-.fp-shell .lg-button.fp-choice.lg-glass:hover:not(:disabled){
-  background-color:rgba(255,255,255,.68);border-color:rgba(23,24,28,.2);
+/* Choice rows share a single Glisse surface, including when an inspector scrolls. */
+.fp-shell .fp-choice{
+  width:100%;min-width:0;padding-inline:16px 14px;--lg-field-glass:#ffffffb8;--lg-field-shine:.72;
+  --lg-field-outline:#6b8cb338;--lg-control-font:14px
 }
 .fp-choice .choice-value{display:flex;align-items:center;justify-content:space-between;gap:7px;width:100%;min-width:0}
 .choice-value>span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.choice-value svg{flex:none;color:var(--ui-soft,#7b879c);transition:rotate 390ms var(--spring)}
+.choice-value svg{flex:none;color:#405c85;transition:rotate 390ms var(--spring)}
 .fp-choice[aria-expanded=true] svg{rotate:180deg}
-.fp-shell .lg-button.fp-choice.lg-glass[aria-expanded=true]{
-  border-color:#4176e6;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.85),0 0 0 3px rgba(65,118,230,.14);
-  outline:none;
+.fp-shell .fp-choice[aria-expanded=true]{outline:2px solid #628dd883;outline-offset:2px}
+.fp-shell .fp-options{
+  position:fixed;z-index:60;overflow:auto;overscroll-behavior:contain;box-sizing:border-box;
+  padding:5px;border-radius:19px;color:var(--navy);--lg-glass:#f5f9fff2;--lg-blur:17px;
+  --lg-edge:#ffffffcf;--lg-rim-shine:.77;box-shadow:0 9px 28px #324e8226,0 2px 6px #354b7212;
+  will-change:transform,opacity
 }
-.fp-shell .fp-options,.fp-options{
-  position:fixed;z-index:70;overflow:auto;overscroll-behavior:contain;box-sizing:border-box;
-  padding:6px;border:1px solid rgba(255,255,255,.62);border-radius:12px;max-height:260px;
-  color:var(--ui-ink,#1e232c);
-  --lg-glass:rgba(249,252,255,.74);--lg-blur:24px;
-  --lg-edge:rgba(255,255,255,.62);--lg-rim-shine:.78;
-  background-color:rgba(249,252,255,.74);
-  background-image:var(--lg-rim,none);
-  box-shadow:0 18px 42px rgba(21,36,67,.16),0 2px 6px rgba(21,36,67,.06),inset 0 1px 0 rgba(255,255,255,.9),inset 0 0 0 .5px rgba(255,255,255,.55);
-  -webkit-backdrop-filter:blur(24px) saturate(1.6);backdrop-filter:blur(24px) saturate(1.6);
-  animation:fp-choices 180ms ease;
-}
-.fp-shell .fp-options>.lg-drawn,.fp-options>.lg-drawn{display:block}
-@keyframes fp-choices{from{opacity:.4;translate:0 -4px}to{opacity:1;translate:0 0}}
-.fp-options [role=option]{padding:8px 10px;display:flex;justify-content:space-between;align-items:center;gap:8px;
-  min-width:0;cursor:pointer;font:400 14px/1.4 "DM Sans",Inter,sans-serif;border-radius:8px;
-  color:inherit;transition:background-color 120ms ease,box-shadow 120ms ease}
+.fp-options [role=option]{padding:9px 11px;display:flex;justify-content:space-between;align-items:center;gap:8px;
+  cursor:pointer;font:400 14px/1.4 "Microsoft YaHei UI",sans-serif;border-radius:14px;transition:background-color 120ms}
 .fp-options [role=option] span{overflow-wrap:anywhere}
 .fp-options [role=option] .fp-option-label{min-width:0;flex:1}
-.fp-options [role=option] svg{flex:none;color:#2453b8}
-.fp-options [role=option]:hover:not([aria-selected=true]):not([data-highlight=true]){
-  background-color:rgba(255,255,255,.56);
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.82),inset 0 0 0 .5px rgba(255,255,255,.46);
-}
-.fp-options [aria-selected=true]{
-  color:#2453b8;font-weight:400;
-  background-color:rgba(232,240,253,.72);
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.86),inset 0 0 0 .5px rgba(255,255,255,.55);
-}
-.fp-options [data-highlight=true]{
-  background-color:rgba(232,240,253,.72);
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.86),inset 0 0 0 .5px rgba(255,255,255,.55);
-}
+.fp-options [role=option] svg{flex:none}
+.fp-options [aria-selected=true]{color:#164da9;font-weight:600}
+.fp-options [data-highlight=true]{background:#dbeaff}
 /* Keep the model list visibly scrollable even on overlay-scrollbar systems. */
 @supports selector(::-webkit-scrollbar){
   /* Non-auto values in the workbench layer override Chromium's thumb rules. */
   :root,.fp-shell,.fp-shell *{scrollbar-width:auto;scrollbar-color:auto}
-  :root::-webkit-scrollbar,.fp-shell ::-webkit-scrollbar{width:8px;height:8px}
+  :root::-webkit-scrollbar,.fp-shell ::-webkit-scrollbar{width:10px;height:10px}
   :root::-webkit-scrollbar-thumb,.fp-shell ::-webkit-scrollbar-thumb{
-    border:2px solid transparent;background:#6483b078;background-clip:padding-box;border-radius:8px
+    border:2px solid transparent;background:#6483b078;background-clip:padding-box;border-radius:12px
   }
   :root::-webkit-scrollbar-thumb:hover,.fp-shell ::-webkit-scrollbar-thumb:hover{background-color:#5275a9bd}
   :root::-webkit-scrollbar-corner,.fp-shell ::-webkit-scrollbar-corner{background:transparent}
@@ -73,13 +35,8 @@
 @supports not selector(::-webkit-scrollbar){
   :root,.fp-shell *{scrollbar-width:thin;scrollbar-color:#6483b078 transparent}
 }
-.app .inspector{--lg-field-glass:rgba(255,255,255,.58);--lg-field-shine:.8;--lg-field-outline:rgba(23,24,28,.12)}
-.app .inspector-head{
-  background-color:rgba(249,252,255,.68);
-  border-bottom:1px solid rgba(255,255,255,.58);
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.86);
-  -webkit-backdrop-filter:blur(16px) saturate(1.45);backdrop-filter:blur(16px) saturate(1.45);
-}
+.app .inspector{--lg-field-glass:#ffffffbc;--lg-field-shine:.68}
+.app .inspector-head{background:#f9fcffeb;border-bottom:1px solid #7d96bd26}
 .app .minor-heading{gap:9px;margin-bottom:16px}
 .app .minor-heading h3{font-size:15px;color:var(--navy)}
 .app .node-properties,.app .review{background:transparent}
@@ -96,12 +53,7 @@
 .app .wire-connection{display:flex;align-items:center;justify-content:space-between;gap:8px;
   border-top:1px solid #7292b923;padding:8px 0;font-size:13px;color:#384e70;overflow-wrap:anywhere}
 .app .wire-connection button{flex:none}
-.app .assign{
-  display:flex;flex-wrap:wrap;gap:12px;
-  background-color:rgba(249,252,255,.58);border:1px solid rgba(255,255,255,.62);border-radius:22px;padding:16px;
-  box-shadow:0 6px 18px rgba(21,36,67,.06),inset 0 1px 0 rgba(255,255,255,.84);
-  -webkit-backdrop-filter:blur(14px) saturate(1.45);backdrop-filter:blur(14px) saturate(1.45);
-}
+.app .assign{display:flex;flex-wrap:wrap;gap:12px;background:#f7fbffbf;border:1px solid #ffffffbd;border-radius:22px;padding:16px}
 .app .assign .fp-choice{flex:1 1 165px}
 .app .assign small{font-size:13px;color:#425575}
 .app .history{display:grid;gap:6px}
@@ -109,35 +61,102 @@
 .app .summary{--lg-fill:#267958}
 .app .summary [role=progressbar]{margin-block:9px}
 .app .step-name span{color:#526585;text-overflow:ellipsis;overflow:hidden;white-space:nowrap}
-.app .agent-input summary{
-  display:flex;align-items:center;gap:8px;list-style:none;color:#254d83;
-  background-color:rgba(255,255,255,.52);border:1px solid rgba(255,255,255,.6);border-radius:16px;padding:9px 12px;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.82),0 1px 3px rgba(21,36,67,.05);
-  -webkit-backdrop-filter:blur(12px) saturate(1.4);backdrop-filter:blur(12px) saturate(1.4);
-}
+.app .agent-input summary{display:flex;align-items:center;gap:8px;list-style:none;color:#254d83;background:#ffffffad;border-radius:16px;padding:9px 12px}
 .fp-shell summary::-webkit-details-marker{display:none}
 .fp-shell summary::after{content:"";flex:none;width:6px;height:6px;border:solid currentColor;border-width:0 1.5px 1.5px 0;margin-left:auto;rotate:45deg;transition:rotate 380ms var(--spring)}
 .fp-shell details[open]>summary::after{rotate:225deg}
 .app .agent-info .close-agent{margin-left:auto}
 .app .agent-card .agent-top{min-height:42px}
 .app .report-text>.fp-choice{margin-bottom:16px;max-width:380px}
-.app .report-link{
-  border-radius:50%;color:#2a527e;
-  --ui-btn-bg:rgba(232,240,253,.68);
-  --ui-btn-bg-hover:rgba(215,231,255,.82);
-  --ui-btn-bg-active:rgba(208,226,255,.9);
-  --ui-btn-shadow:inset 0 1px 0 rgba(255,255,255,.86),inset 0 0 0 .5px rgba(255,255,255,.55),0 2px 6px rgba(21,36,67,.08);
-}
+.app .report-link{border-radius:50%;color:#2a527e;background:#e6effa}
+.app .report-link:hover:not(:disabled){background:#d7e7ff}
 .app .report-preview{border-radius:15px}
 .app .planned-node,.app .step-name{white-space:normal}
 .app .log-row,.app .step-row{border-radius:12px}
 .app .report-text pre,.app .step-detail pre,.app .agent-input pre,.app .agent-output pre{
-  font-family:inherit;color:var(--navy);
-  background-color:rgba(249,252,255,.56);border:1px solid rgba(255,255,255,.6);border-radius:14px;padding:12px;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.82),0 2px 8px rgba(21,36,67,.05);
-  -webkit-backdrop-filter:blur(12px) saturate(1.4);backdrop-filter:blur(12px) saturate(1.4);
+  font-family:inherit;color:var(--navy);background:#ffffffa8;border:1px solid #7098cd29;border-radius:14px;padding:12px
 }
 @media(max-width:650px){.app .assign .fp-choice{flex-basis:100%}}
-@media(prefers-reduced-motion:reduce){.fp-shell .fp-options,.fp-options{animation:none}}
+@media(prefers-reduced-motion:reduce){.fp-shell .fp-options{animation:none}}
 
-.fp-choice { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Unified Sky-Glass Checkbox & Radio language across the entire app */
+.fp-shell input[type="checkbox"]:not(.lg-checkbox) {
+  appearance: none;
+  -webkit-appearance: none;
+  box-sizing: border-box;
+  display: inline-grid;
+  place-items: center;
+  width: 17px !important;
+  min-width: 17px !important;
+  max-width: 17px !important;
+  height: 17px !important;
+  min-height: 17px !important;
+  flex: 0 0 17px !important;
+  margin: 0;
+  padding: 0 !important;
+  border-radius: 6px;
+  border: 1.5px solid rgba(102, 134, 178, .44);
+  background: linear-gradient(180deg, rgba(255, 255, 255, .94), rgba(240, 246, 255, .86));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .96), 0 1px 3px rgba(27, 56, 96, .08);
+  cursor: pointer;
+  vertical-align: middle;
+  transition: background .16s ease, border-color .16s ease, box-shadow .16s ease, transform .14s var(--spring, ease);
+}
+
+.fp-shell input[type="checkbox"]:not(.lg-checkbox):hover:not(:disabled) {
+  border-color: rgba(65, 118, 230, .74);
+  background: #fff;
+  box-shadow: 0 0 0 3px rgba(65, 118, 230, .13), 0 2px 5px rgba(27, 56, 96, .08);
+}
+
+.fp-shell input[type="checkbox"]:not(.lg-checkbox):checked {
+  border-color: #386de0;
+  background:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23ffffff' stroke-width='2.3' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.5 8.4 6.6 11.4 12.6 4.8'/%3E%3C/svg%3E") center/11px 11px no-repeat,
+    linear-gradient(145deg, #548bf2, #386de0);
+  box-shadow: 0 2px 8px rgba(65, 118, 230, .32), inset 0 1px 0 rgba(255, 255, 255, .36);
+}
+
+.fp-shell input[type="checkbox"]:not(.lg-checkbox):indeterminate {
+  border-color: #386de0;
+  background:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23ffffff' stroke-width='2.3' stroke-linecap='round'%3E%3Cpath d='M4 8h8'/%3E%3C/svg%3E") center/11px 11px no-repeat,
+    linear-gradient(145deg, #548bf2, #386de0);
+  box-shadow: 0 2px 8px rgba(65, 118, 230, .32), inset 0 1px 0 rgba(255, 255, 255, .36);
+}
+
+.fp-shell input[type="checkbox"]:not(.lg-checkbox):focus-visible {
+  outline: none;
+  border-color: #4176e6;
+  box-shadow: 0 0 0 3px rgba(65, 118, 230, .24);
+}
+
+.fp-shell input[type="checkbox"]:not(.lg-checkbox):disabled {
+  opacity: .46;
+  cursor: not-allowed;
+}
+
+.fp-shell .lg-checkbox {
+  border-radius: 6px;
+  border: 1.5px solid rgba(102, 134, 178, .44);
+  background: linear-gradient(180deg, rgba(255, 255, 255, .94), rgba(240, 246, 255, .86));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .96), 0 1px 3px rgba(27, 56, 96, .08);
+}
+
+.fp-shell .lg-checkbox:is(:checked, :indeterminate) {
+  border-color: #386de0;
+  background-color: #4176e6;
+  box-shadow: 0 2px 8px rgba(65, 118, 230, .32), inset 0 1px 0 rgba(255, 255, 255, .36);
+}
+
+.fp-shell input[type="radio"]:not(.lg-radio input) {
+  width: 16px !important;
+  min-width: 16px !important;
+  max-width: 16px !important;
+  height: 16px !important;
+  flex: 0 0 16px !important;
+  margin: 0;
+  padding: 0 !important;
+  accent-color: #4176e6;
+  cursor: pointer;
+}

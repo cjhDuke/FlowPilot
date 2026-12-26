@@ -71,7 +71,9 @@ export function createUsageGuide(React, glass) {
       const target = root?.querySelector('#' + id)
       if (!root || !target) return
       const toc = root.querySelector('.fp-guide-toc-dock') || root.querySelector('.fp-guide-toc')
-      const stickyTop = toc ? (parseFloat(getComputedStyle(toc).top) || 0) : 0
+      const stickyTop = toc
+        ? (parseFloat(getComputedStyle(toc).top) || 0) + (parseFloat(getComputedStyle(root).paddingTop) || 0)
+        : 0
       const offset = stickyTop + (toc?.getBoundingClientRect().height || 48) + 16
       const top = root.scrollTop + target.getBoundingClientRect().top - root.getBoundingClientRect().top - offset
       setActive(id)

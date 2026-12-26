@@ -283,7 +283,7 @@ test('topology branch labels open branch actions without hijacking commit clicks
   assert.match(node, /onClick: event => openBranchMenu\(name, event\)/)
   assert.match(node, /onContextMenu: event => openBranchMenu\(name, event\)/)
   assert.match(node, /onClick: \(\) => \{ setFocus\(n\.sha\); onSelect\(n\.sha\) \}/)
-  assert.match(tree, /const lane = topologyBranch\(data, menu\.branch\)/)
+  assert.match(tree, /const lane = topologyBranch\(data, (?:activeM|m)enu\.branch\)/)
 })
 
 test('collaboration views retain their last repository and cached content', () => {

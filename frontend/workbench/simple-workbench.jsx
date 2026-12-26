@@ -3,6 +3,7 @@ import * as runtime from 'react/jsx-runtime'
 import * as dom from 'react-dom'
 import { createGlisse } from '/vendor/glisse.js'
 import { createControls } from '/controls.js'
+import { createJellyCollapse } from '/sheet-motion.js'
 import { Checklist } from './checklist.jsx'
 import { Overview } from './overview.jsx'
 import { Parallel } from './parallel.jsx'
@@ -13,6 +14,7 @@ import { Changes } from './changes.jsx'
 const glass = createGlisse(React, runtime, dom)
 const { Button, SegmentedControl } = glass
 const { Choice } = createControls(React, glass, dom.createPortal, () => null)
+const JellyCollapse = createJellyCollapse(React)
 
 export function SimpleWorkbench({ token, repos, repoId, setRepoId, selected, tasks, changeItems, call, load, codeTool, onOpenSettings, proMode }) {
   const [bindPath, setBindPath] = useState('')
@@ -523,9 +525,9 @@ export function SimpleWorkbench({ token, repos, repoId, setRepoId, selected, tas
                 <Button variant="ghost" onClick={() => setShowFullPrompt(!showFullPrompt)}>
                   {showFullPrompt ? '收起完整 Prompt 预览' : '查看完整 Prompt 预览'}
                 </Button>
-                {showFullPrompt && (
+                <JellyCollapse open={showFullPrompt}>
                   <pre className="sw-prompt-pre"><code>{JSON.stringify(previewData, null, 2)}</code></pre>
-                )}
+                </JellyCollapse>
               </div>
               <label className="sw-check-label">
                 <input type="checkbox" defaultChecked /> 核对无误，开始执行
@@ -555,7 +557,7 @@ export function SimpleWorkbench({ token, repos, repoId, setRepoId, selected, tas
       {/* Bottom Fixed Composer Bar */}
       {repoId && currentRepoChoice !== '__add__' && selected && !activeSubview && (
         <footer className="sw-composer">
-          {filePickerOpen && (
+          <JellyCollapse open={filePickerOpen}>
             <div className="sw-file-picker">
               <div className="sw-file-picker-header">
                 <span>聚焦文件 ({selectedFiles.length} 已选)</span>
@@ -589,7 +591,7 @@ export function SimpleWorkbench({ token, repos, repoId, setRepoId, selected, tas
                 })}
               </div>
             </div>
-          )}
+          </JellyCollapse>
 
           <form onSubmit={handlePreviewOrSubmit} className="sw-composer-form">
             <textarea

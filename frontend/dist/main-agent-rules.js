@@ -1,6 +1,7 @@
 import {createCliModelField} from './cli-model-field.js'
 import {createConfirmDialog, createConfirmController} from './confirm-dialog.js'
 import {request} from './main-agents.js'
+import {animateClothOpen, animateClothClose, createJellyCollapse, getLastOriginRect, useAnimatedPresence} from './sheet-motion.js'
 
 const BILLING_LABELS = {
   membership: '会员订阅',
@@ -134,6 +135,7 @@ export function createMainAgentRules(React, glass, Choice) {
   const {Button, SegmentedControl} = glass
   const ConfirmDialog = createConfirmDialog(React, glass)
   const useConfirmDialog = createConfirmController(React, ConfirmDialog)
+  const JellyCollapse = createJellyCollapse(React)
   const overlayStack = []
 
   function useOverlayFocus({open = true, ref, onClose}) {
@@ -189,19 +191,78 @@ export function createMainAgentRules(React, glass, Choice) {
   }
 
   const CliModelField = createCliModelField(React)
-  function RuleDialog({name,onCancel,children}) {
+  function RuleDialog({open = true, name, onCancel, children}) {
     const ref = useRef(null)
-    useEffect(() => {
+    const [present, setPresent] = useState(Boolean(open))
+    const [exiting, setExiting] = useState(false)
+    const originRectRef = useRef(null)
+    const seqRef = useRef(0)
+    const lastContentRef = useRef({name, children})
+    if (open) {
+      lastContentRef.current = {name, children}
+      if (!present) {
+        originRectRef.current = getLastOriginRect()
+        setPresent(true)
+        setExiting(false)
+      }
+    }
+    const viewName = open ? name : lastContentRef.current.name
+    const viewChildren = open ? children : lastContentRef.current.children
+
+    React.useLayoutEffect(() => {
+      const seq = ++seqRef.current
       const dialog = ref.current
-      if (!dialog.open) dialog.showModal()
-      return () => { if (dialog.open) dialog.close() }
+      if (open) {
+        setExiting(false)
+        if (!present) {
+          originRectRef.current = getLastOriginRect()
+          setPresent(true)
+          return undefined
+        }
+        if (dialog && !dialog.open) {
+          dialog.showModal()
+          animateClothOpen(dialog, {mode: 'cloth', originRect: originRectRef.current})
+        }
+        return undefined
+      }
+      if (!present) return undefined
+      setExiting(true)
+      if (!dialog || !dialog.open || typeof dialog.animate !== 'function') {
+        if (dialog?.open) dialog.close()
+        setPresent(false)
+        setExiting(false)
+        return undefined
+      }
+      animateClothClose(dialog, {
+        mode: 'cloth',
+        originRect: originRectRef.current,
+        fill: 'forwards',
+      }).then(() => {
+        if (seqRef.current !== seq) return
+        if (dialog.open) dialog.close()
+        setPresent(false)
+        setExiting(false)
+      })
+      return undefined
+    }, [open, present])
+
+    useEffect(() => () => {
+      seqRef.current += 1
+      if (ref.current?.open) ref.current.close()
     }, [])
-    return h('dialog', {ref, className:'mar-dialog', 'aria-label':`编辑 ${name} 规则`,
-      onCancel: event => { event.preventDefault(); onCancel() }},
+
+    if (!present) return null
+    return h('dialog', {
+      ref,
+      className:'mar-dialog',
+      style: exiting ? {pointerEvents: 'none'} : undefined,
+      'aria-label':`编辑 ${viewName} 规则`,
+      onCancel: event => { event.preventDefault(); if (!exiting) onCancel() },
+    },
       h('header', {className:'mar-picker-head'},
-        h('h2', null, `编辑规则 · ${name}`),
+        h('h2', null, `编辑规则 · ${viewName}`),
         h('button', {type:'button', className:'mar-picker-close', 'aria-label':'关闭', onClick:onCancel}, '×')),
-      children)
+      viewChildren)
   }
 
   function cliModels(item, draft, profiles) {
@@ -252,7 +313,8 @@ export function createMainAgentRules(React, glass, Choice) {
           h('i', null), h('span',null, item.enabled ? '已启用' : '已停用')),
         h('div', {className:'mar-row-actions'},
           h(Button, {type:'button', size:'md', className:'mar-edit-btn', onClick:()=>onEdit(item)}, '编辑规则'))),
-      expanded && h('div', {className:'mar-more'},
+      h(JellyCollapse, {open: expanded},
+        h('div', {className:'mar-more'},
       h('p', {className:'mar-extra-title'}, cli
         ? [item.is_preset ? `基于 ${item.base_name || item.base_executor_id} 的预设` : item.custom ? '自定义 Harness' : '内置 Harness',item.version].filter(Boolean).join(' · ')
         : `${String(item.protocol || '').toUpperCase()} · ${apiModels.length} 个模型`),
@@ -299,9 +361,9 @@ export function createMainAgentRules(React, glass, Choice) {
           className: 'mar-remove',
           onClick: () => onRemove(item),
           disabled: removing,
-        }, removing ? '移除中…' : '移除规则'))),
+        }, removing ? '移除中…' : '移除规则')))),
 
-      editing && h(RuleDialog, {name:item.name, onCancel}, h('form', {
+      h(RuleDialog, {open: editing, name:item.name, onCancel}, h('form', {
         className: 'mar-editor',
         onSubmit: event => {
           event.preventDefault()
@@ -420,7 +482,8 @@ export function createMainAgentRules(React, glass, Choice) {
         h('span', {className:'mar-route-backup'}, fallbackItems.length ? fallbackItems.map(item=>`${item.name} · ${routeExecutorModel(item)}`).join(' → ') : '—'),
         h('div', {className:'mar-row-actions'},
           h(Button, {type:'button', size:'md', className:'mar-edit-btn', onClick:()=>onEdit(route)}, '编辑路由'))),
-      open && h('div', {className:'mar-route-info'},
+      h(JellyCollapse, {open},
+        h('div', {className:'mar-route-info'},
         h('p', {className:'mar-route-desc'}, route.description),
         h('p', {className:'mar-route-meta'}, '硬条件 · ', conditions.join('、') || '无额外条件'),
         h('details', {className: 'mar-rating'},
@@ -435,10 +498,11 @@ export function createMainAgentRules(React, glass, Choice) {
             h('span', null, item.total ? '完成 ' + item.wins + '/' + item.total : '暂无记录')))),
         h('div', {className:'mar-route-meta'},
           h('span', null, '允许范围 · ', h('strong', null, route.scope_hint || '按任务说明')),
-          h('span', null, '预期产物 · ', h('strong', null, route.expected_output)))))
+          h('span', null, '预期产物 · ', h('strong', null, route.expected_output))))))
   }
 
   function RouteEditorDrawer({
+    open,
     route,
     executors,
     draft,
@@ -448,9 +512,14 @@ export function createMainAgentRules(React, glass, Choice) {
     onSave,
     onCancel,
   }) {
-    const panelRef = useRef(null)
-    useOverlayFocus({ref: panelRef, onClose: onCancel})
+    const lastRouteRef = useRef(route)
+    if (route) lastRouteRef.current = route
+    const activeRoute = route || lastRouteRef.current
+    const isOpen = Boolean(open && route)
+    const {present, exiting, ref: panelRef, backdropRef} = useAnimatedPresence(React, isOpen, {mode: 'drawer-right'})
+    useOverlayFocus({open: isOpen, ref: panelRef, onClose: onCancel})
 
+    if (!present || !activeRoute) return null
     const changed = field => value => onDraft(field, value)
     const updateFallback = (index, patch) => onDraft(
       'fallbacks',
@@ -484,8 +553,10 @@ export function createMainAgentRules(React, glass, Choice) {
         .map(item => ({value: `${item.kind}::${item.id}`, label: routeExecutorLabel(item)})),
     ]
     return h('div', {
+      ref: backdropRef,
       className: 'mar-route-drawer-backdrop',
       'data-fp-overlay': '',
+      style: exiting ? {pointerEvents: 'none'} : undefined,
       onMouseDown: event => {
         if (event.target === event.currentTarget) onCancel()
       },
@@ -496,12 +567,12 @@ export function createMainAgentRules(React, glass, Choice) {
         className: 'mar-route-drawer',
         role: 'dialog',
         'aria-modal': 'true',
-        'aria-label': `编辑${route.title}`,
+        'aria-label': `编辑${activeRoute.title}`,
       },
         h('header', {className: 'mar-route-drawer-head'},
           h('div', null,
-            h('h2', null, route.title),
-            h('p', null, route.description)),
+            h('h2', null, activeRoute.title),
+            h('p', null, activeRoute.description)),
           h('button', {
             type: 'button',
             className: 'mar-picker-close',
@@ -512,7 +583,7 @@ export function createMainAgentRules(React, glass, Choice) {
           className: 'mar-route-drawer-form',
           onSubmit: event => {
             event.preventDefault()
-            onSave(route, draft)
+            onSave(activeRoute, draft)
           },
         },
           h('div', {className: 'mar-route-drawer-body'},
@@ -528,7 +599,7 @@ export function createMainAgentRules(React, glass, Choice) {
                     value: draft.permission || 'readonly',
                     items: PERMISSION_ITEMS,
                     onValueChange: changed('permission'),
-                    'aria-label': `${route.title} 权限`,
+                    'aria-label': `${activeRoute.title} 权限`,
                   })),
                 h('label', {className: 'mar-drawer-field'},
                   h('span', null, '首选执行器'),
@@ -536,7 +607,7 @@ export function createMainAgentRules(React, glass, Choice) {
                     value: draft.preferredValue || '',
                     items: executorItems,
                     onValueChange: changed('preferredValue'),
-                    'aria-label': `${route.title} 首选执行器`,
+                    'aria-label': `${activeRoute.title} 首选执行器`,
                   })))),
               preferredExecutor && h('div', {className: 'mar-route-model-box'},
                 preferredExecutor.kind === 'cli' && h(React.Fragment, null,
@@ -602,7 +673,7 @@ export function createMainAgentRules(React, glass, Choice) {
                 onValueChange: value => {
                   if (value) onAddFallback(value)
                 },
-                'aria-label': `${route.title} 添加备选执行器`,
+                'aria-label': `${activeRoute.title} 添加备选执行器`,
               })),
 
             h('section', {className: 'mar-drawer-section'},
@@ -707,12 +778,12 @@ export function createMainAgentRules(React, glass, Choice) {
 
   function CliPresetModal({open, baseClis, apiProfiles = [], initial, saving, onClose, onSubmit}) {
     const [values, setValues] = useState({base_executor_id: '', display_name: '', model: '', reasoning_effort: '', source: '', main_mode: 'code', billing: 'unknown', aesthetic: null, cost: null, intelligence: null, api_mode: 'official', api_profile_id: '', api_base_url: '', api_key: ''})
-    const panelRef = useRef(null)
+    const {present, exiting, ref: panelRef, backdropRef} = useAnimatedPresence(React, open, {mode: 'cloth'})
     useEffect(() => {
       if (open) setValues({base_executor_id: initial?.base_executor_id || initial?.id || baseClis[0]?.id || '', display_name: '', model: initial?.selected_model || '', reasoning_effort: initial?.reasoning_effort || '', source: initial?.source || '', main_mode: initial?.main_mode || 'code', billing: initial?.billing || 'unknown', aesthetic: initial?.aesthetic ?? null, cost: initial?.cost ?? null, intelligence: initial?.intelligence ?? null, api_mode: 'official', api_profile_id: '', api_base_url: '', api_key: ''})
     }, [open, initial, baseClis])
     useOverlayFocus({open, ref: panelRef, onClose})
-    if (!open) return null
+    if (!present) return null
     const change = field => value => setValues(current => ({...current, [field]: value}))
     const currentBase = baseClis.find(item => item.id === values.base_executor_id) || baseClis[0]
     const models = cliModels(currentBase, values, apiProfiles)
@@ -723,7 +794,7 @@ export function createMainAgentRules(React, glass, Choice) {
         h('label', null, '第三方 Base URL', h('input', {type: 'text', maxLength: 500, value: values.api_base_url || '', onChange: event => change('api_base_url')(event.target.value), placeholder: '例如：https://api.example.com/v1 或 http://127.0.0.1:3425/v1'})),
         h('label', null, '第三方 API Key', h('input', {type: 'password', maxLength: 500, value: values.api_key || '', onChange: event => change('api_key')(event.target.value), placeholder: '输入第三方 API Key（本地加密存储）'}))),
       h('small', {className: 'mar-field-hint'}, `${Object.values(currentBase.api_env_map || {}).join(' / ')} 运行时自动注入；留空沿用本机默认。`)) : null
-    return h('div', {className: 'mar-picker-backdrop', 'data-fp-overlay': '', onMouseDown: event => {if (event.target === event.currentTarget) onClose()}},
+    return h('div', {ref: backdropRef, className: 'mar-picker-backdrop', 'data-fp-overlay': '', style: exiting ? {pointerEvents: 'none'} : undefined, onMouseDown: event => {if (event.target === event.currentTarget) onClose()}},
       h('section', {ref: panelRef, tabIndex: -1, className: 'mar-preset-modal', role: 'dialog', 'aria-modal': 'true', 'aria-label': '新建 CLI 预设'},
         h('header', {className: 'mar-picker-head'}, h('div', null, h('h2', null, '新建 CLI 预设'), h('p', null, '基于现有 CLI 创建独立的模型与思考强度配置。')), h('button', {type: 'button', className: 'mar-picker-close', onClick: onClose, 'aria-label': '关闭'}, '×')),
         h('form', {className: 'mar-preset-form', onSubmit: event => {event.preventDefault(); onSubmit(values)}},
@@ -740,16 +811,18 @@ export function createMainAgentRules(React, glass, Choice) {
   }
 
   function ExecutorPicker({open, catalog, adding, onClose, onAdd, onCreatePreset}) {
-    const panelRef = useRef(null)
+    const {present, exiting, ref: panelRef, backdropRef} = useAnimatedPresence(React, open, {mode: 'cloth'})
     useOverlayFocus({open, ref: panelRef, onClose})
 
-    if (!open) return null
+    if (!present) return null
     const groups = [
       {kind: 'cli', title: 'CLI 执行器', description: '可读取、修改并验证项目文件的本机执行工具'},
     ]
     return h('div', {
+      ref: backdropRef,
       className: 'mar-picker-backdrop',
       'data-fp-overlay': '',
+      style: exiting ? {pointerEvents: 'none'} : undefined,
       onMouseDown: event => {
         if (event.target === event.currentTarget) onClose()
       },
@@ -1365,7 +1438,8 @@ export function createMainAgentRules(React, glass, Choice) {
         onCreatePreset: createPreset,
       }),
       h(CliPresetModal, {open: !!presetBase, baseClis: (data.candidates?.cli || []).filter(item => !item.is_preset), apiProfiles: data.apiProfiles, initial: presetBase, saving: savingPreset, onClose: () => setPresetBase(null), onSubmit: submitPreset}),
-      tab === 'routes' && routeBeingEdited && h(RouteEditorDrawer, {
+      h(RouteEditorDrawer, {
+        open: tab === 'routes' && !!routeBeingEdited,
         route: routeBeingEdited,
         executors: all,
         draft: routeDraft,
