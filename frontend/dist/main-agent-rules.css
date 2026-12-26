@@ -1298,6 +1298,42 @@
   border-top: 1px solid var(--mar-hairline);
 }
 
+.mar-capacity-input {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  color: var(--mar-muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.mar-capacity-input input {
+  width: 72px;
+  height: 34px;
+  padding: 0 8px;
+  border: 1px solid var(--mar-input-border);
+  border-radius: var(--mar-input-radius);
+  outline: 0;
+  background-color: var(--mar-input-bg);
+  box-shadow: var(--mar-input-shadow);
+  -webkit-backdrop-filter: var(--mar-glass-blur-sm);
+  backdrop-filter: var(--mar-glass-blur-sm);
+  color: var(--mar-text);
+  font-size: 13px;
+  text-align: center;
+  transition: border-color 140ms ease, box-shadow 140ms ease, background-color 140ms ease;
+}
+
+.mar-capacity-input input:focus {
+  border-color: var(--mar-primary);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.85), 0 0 0 3px rgba(65, 118, 230, 0.16);
+}
+
+.mar-capacity-input input:disabled {
+  opacity: 0.6;
+}
+
 /* === Tab 3: project tools === */
 .mar-tools-panel {
   padding: 16px 20px;

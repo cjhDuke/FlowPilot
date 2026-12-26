@@ -720,29 +720,34 @@ def test_research_dispatch_matches_multiple_review_targets_and_respects_opt_out(
     assert not main_agents._research_dispatch("请用一句话解释 Git 暂存区。")
 
 
-def test_research_reuses_only_identical_dispatch_in_current_turn(monkeypatch):
-    from contextlib import nullcontext
+def test_research_reuses_only_identical_dispatch_in_current_turn(tmp_path, monkeypatch):
     from unittest.mock import Mock
 
+    client, _ = service(tmp_path)
+    connect = client.app.state.connect
     create = Mock(side_effect=[{"ok": False}, {"ok": True, "task_id": "a"},
                                {"ok": True, "task_id": "b"}])
     monkeypatch.setattr(main_agents, "_create_subtask", create)
     worker = Mock()
     monkeypatch.setattr(main_agents.threading, "Thread", worker)
-    state = {"count": 0, "task_ids": []}
+    state = {"task_ids": []}
 
     def dispatch(title, scope):
         args = {"title": title, "scope": scope, "task_type": "code_research", "instruction": "核对入口"}
-        return main_agents._execute_tool(lambda: nullcontext(Mock()), {"id": "main"}, "turn",
+        return main_agents._execute_tool(connect, {"id": "main"}, "turn",
                                          "delegate_task", json.dumps(args), state)
 
-    assert not dispatch("前端", "frontend")["ok"]
-    assert dispatch("前端", "frontend")["task_id"] == "a"
-    duplicate = dispatch("重新调研前端", "frontend ")
-    assert duplicate["reused"] and duplicate["task_id"] == "a"
-    assert dispatch("后端", "backend")["task_id"] == "b"
-    assert state["task_ids"] == ["a", "b"] and state["count"] == 2
-    assert worker.return_value.start.call_count == 2
+    try:
+        assert not dispatch("前端", "frontend")["ok"]
+        assert dispatch("前端", "frontend")["task_id"] == "a"
+        duplicate = dispatch("重新调研前端", "frontend ")
+        assert duplicate["reused"] and duplicate["task_id"] == "a"
+        assert dispatch("后端", "backend")["task_id"] == "b"
+        assert state["task_ids"] == ["a", "b"]
+        assert worker.return_value.start.call_count == 2
+    finally:
+        main_agents._release_active_subtask("a")
+        main_agents._release_active_subtask("b")
 
 
 def test_research_summary_waits_for_all_results_and_preserves_failures(monkeypatch):
@@ -991,6 +996,37 @@ def test_delegation_rules_are_stored_as_modules(tmp_path):
 
     reloaded = client.get(f"{WORKBENCH}/main-agent-rules").json()["settings"]
     assert reloaded["modules"] == settings["modules"]
+
+
+def test_unfinished_subtask_capacity_setting_default_and_update(tmp_path):
+    client, _ = service(tmp_path)
+    settings = client.get(f"{WORKBENCH}/main-agent-rules").json()["settings"]
+    assert settings["max_unfinished_tasks"] == main_agents.DEFAULT_MAX_UNFINISHED_TASKS == 16
+
+    saved = client.put(
+        f"{WORKBENCH}/main-agent-rules/settings",
+        json={"max_unfinished_tasks": 24},
+    )
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["max_unfinished_tasks"] == 24
+    assert saved.json()["modules"]
+
+    modules_saved = client.put(
+        f"{WORKBENCH}/main-agent-rules/settings",
+        json={"modules": [{"id": "workspace_scope", "enabled": True}]},
+    )
+    assert modules_saved.status_code == 200, modules_saved.text
+    assert modules_saved.json()["max_unfinished_tasks"] == 24
+    assert client.get(f"{WORKBENCH}/main-agent-rules").json()["settings"]["max_unfinished_tasks"] == 24
+
+    assert client.put(
+        f"{WORKBENCH}/main-agent-rules/settings",
+        json={"max_unfinished_tasks": 0},
+    ).status_code == 422
+    assert client.put(
+        f"{WORKBENCH}/main-agent-rules/settings",
+        json={"max_unfinished_tasks": main_agents.MAX_UNFINISHED_TASKS + 1},
+    ).status_code == 422
 
 
 def test_task_routes_filter_hard_conditions_and_keep_fallback_order(tmp_path, monkeypatch):

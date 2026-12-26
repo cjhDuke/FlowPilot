@@ -811,7 +811,7 @@ export function createMainAgentRules(React, glass, Choice) {
               : h('p', {className: 'mar-candidate-empty'}, '当前没有检测到可添加的项。'))))))
   }
 
-  function DelegationModules({modules, saving, dirty, onToggle, onScore, onRemoveLegacy, onSave}) {
+  function DelegationModules({modules, maxUnfinished, saving, dirty, onToggle, onScore, onRemoveLegacy, onMaxUnfinished, onSave}) {
     return h('section', {className: 'mar-modules-panel'},
       h('div', {className: 'mar-section-head'},
         h('h2', null, '全局硬约束'),
@@ -845,6 +845,22 @@ export function createMainAgentRules(React, glass, Choice) {
             className: 'mar-remove',
             onClick: () => onRemoveLegacy(module),
           }, '移除')))),
+      h('div', {className: 'mar-module mar-capacity-module'},
+        h('div', {className: 'mar-module-copy'},
+          h('strong', null, '未完成子任务上限'),
+          h('p', null, '每个主 Agent 会话执行中与排队中合计；满额时先等待再继续派发，任务结束后自动释放。')),
+        h('label', {className: 'mar-capacity-input'},
+          h('input', {
+            type: 'number',
+            min: 1,
+            max: 64,
+            step: 1,
+            value: maxUnfinished,
+            disabled: saving,
+            'aria-label': '未完成子任务上限',
+            onChange: event => onMaxUnfinished(event.target.value),
+          }),
+          h('span', null, '个'))),
       h('div', {className: 'mar-modules-foot'},
         h(Button, {
           type: 'button',
@@ -863,9 +879,10 @@ export function createMainAgentRules(React, glass, Choice) {
       candidates: EMPTY_CANDIDATES,
       routes: [],
       tools: [],
-      settings: {modules: []},
+      settings: {modules: [], max_unfinished_tasks: 16},
     })
     const [modules, setModules] = useState([])
+    const [maxUnfinished, setMaxUnfinished] = useState('16')
     const [loading, setLoading] = useState(true)
     const [tab, setTab] = useState('capabilities')
     const [savingModules, setSavingModules] = useState(false)
@@ -898,6 +915,8 @@ export function createMainAgentRules(React, glass, Choice) {
           settings: {...(next?.settings || {}), modules: nextModules},
         })
         setModules(nextModules)
+        const nextLimit = Number(next?.settings?.max_unfinished_tasks)
+        setMaxUnfinished(String(Number.isInteger(nextLimit) && nextLimit >= 1 && nextLimit <= 64 ? nextLimit : 16))
         setError('')
       } catch (problem) {
         if (!silent) setError(problem.message || String(problem))
@@ -915,10 +934,14 @@ export function createMainAgentRules(React, glass, Choice) {
 
     const all = useMemo(() => [...(data.cli || [])], [data.cli])
     const allowedCount = all.filter(item => item.enabled).length
-    const modulesDirty = useMemo(() => (
-      JSON.stringify(modules.map(modulePayload))
-      !== JSON.stringify((data.settings.modules || []).map(modulePayload))
-    ), [modules, data.settings.modules])
+    const modulesDirty = useMemo(() => {
+      const limit = Number(maxUnfinished)
+      const validLimit = Number.isInteger(limit) && limit >= 1 && limit <= 64
+      return JSON.stringify(modules.map(modulePayload))
+        !== JSON.stringify((data.settings.modules || []).map(modulePayload))
+        || !validLimit
+        || limit !== Number(data.settings.max_unfinished_tasks || 16)
+    }, [modules, data.settings, maxUnfinished])
 
     async function refreshModels() {
       setRefreshing(true)
@@ -1102,17 +1125,27 @@ export function createMainAgentRules(React, glass, Choice) {
     }
 
     async function saveModules() {
+      const limit = Number(maxUnfinished)
+      if (!Number.isInteger(limit) || limit < 1 || limit > 64) {
+        setError('未完成子任务上限需为 1–64 的整数。')
+        return
+      }
       setSavingModules(true)
       setError('')
       try {
         const settings = await request('/main-agent-rules/settings', {
           method: 'PUT',
-          body: JSON.stringify({modules: modules.map(modulePayload)}),
+          body: JSON.stringify({
+            modules: modules.map(modulePayload),
+            max_unfinished_tasks: limit,
+          }),
         })
         const nextModules = Array.isArray(settings?.modules) ? settings.modules : []
+        const nextLimit = Number(settings?.max_unfinished_tasks)
         setModules(nextModules)
+        setMaxUnfinished(String(Number.isInteger(nextLimit) && nextLimit >= 1 && nextLimit <= 64 ? nextLimit : 16))
         setData(current => ({...current, settings}))
-        setNotice('全局硬约束已保存；下一次发送主 Agent 消息时生效。')
+        setNotice('全局硬约束与未完成子任务上限已保存；后续派发生效。')
       } catch (problem) {
         setError(problem.message || String(problem))
       } finally {
@@ -1312,11 +1345,13 @@ export function createMainAgentRules(React, glass, Choice) {
                 }),
             h(DelegationModules, {
               modules,
+              maxUnfinished,
               saving: savingModules,
               dirty: modulesDirty,
               onToggle: toggleModule,
               onScore: setModuleScore,
               onRemoveLegacy: removeLegacyModule,
+              onMaxUnfinished: setMaxUnfinished,
               onSave: saveModules,
             }))
           : h(ProjectTools, {tools: data.tools}),

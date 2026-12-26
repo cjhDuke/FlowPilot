@@ -1207,3 +1207,309 @@ def test_wait_tasks_returns_early_when_user_message_arrives(tmp_path, monkeypatc
         ]
     finally:
         main_agents._release_active_subtask("task-wait-live")
+
+
+class _StaticThread:
+    def __init__(self, alive=True):
+        self.alive = alive
+        self.instances = []
+
+    def factory(self, *args, **kwargs):
+        thread = SimpleNamespace(start=lambda: None, kwargs=kwargs)
+        self.instances.append(thread)
+        return thread
+
+    def is_alive(self):
+        return self.alive
+
+
+def _insert_execution_task(
+    connect,
+    task_id,
+    *,
+    status="queued",
+    task_type="code_research",
+    instruction="只读调研",
+    scope="",
+    title=None,
+    turn_message_id="turn-1",
+    agent_id="agent",
+):
+    with connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO wb_main_agent_task(
+                id, agent_id, turn_message_id, title, task_type, instruction, scope,
+                permission, executor_kind, executor_id, executor_name, status,
+                created, started, updated
+            ) VALUES(?, ?, ?, ?, ?, ?, ?, 'readonly', 'cli', 'codex', 'Codex CLI', ?,
+                     '2026-12-26T00:00:00+00:00', ?, '2026-12-26T00:00:00+00:00')
+            """,
+            (
+                task_id,
+                agent_id,
+                turn_message_id,
+                title or f"任务 {task_id}",
+                task_type,
+                instruction,
+                scope,
+                status,
+                "2026-12-26T00:00:00+00:00" if status == "running" else "",
+            ),
+        )
+        conn.commit()
+
+
+def _fake_dispatch_create(created):
+    def create(conn, agent, message_id, args):
+        task_id = f"dispatched-{len(created) + 1}"
+        created.append(dict(args))
+        conn.execute(
+            """
+            INSERT INTO wb_main_agent_task(
+                id, agent_id, turn_message_id, title, task_type, instruction, scope,
+                permission, executor_kind, executor_id, executor_name, status, created, updated
+            ) VALUES(?, ?, ?, ?, ?, ?, ?, 'readonly', 'cli', 'codex', 'Codex CLI', 'queued',
+                     '2026-12-26T00:00:00+00:00', '2026-12-26T00:00:00+00:00')
+            """,
+            (
+                task_id,
+                agent["id"],
+                message_id,
+                str(args.get("title") or ""),
+                str(args.get("task_type") or ""),
+                str(args.get("instruction") or ""),
+                str(args.get("scope") or ""),
+            ),
+        )
+        return {"ok": True, "task_id": task_id}
+
+    return create
+
+
+def test_unfinished_subtask_capacity_blocks_and_releases_after_completion(tmp_path, monkeypatch):
+    client, _ = setup_session(tmp_path, monkeypatch)
+    connect = client.app.state.connect
+    with connect() as conn:
+        conn.execute("UPDATE wb_main_agent_settings SET max_unfinished_tasks=2 WHERE id=1")
+        conn.commit()
+    _insert_execution_task(connect, "cap-running", status="running")
+    _insert_execution_task(connect, "cap-queued", status="queued")
+    main_agents._register_active_subtask("cap-running", "agent")
+    main_agents._register_active_subtask("cap-queued", "agent")
+    created = []
+    monkeypatch.setattr(main_agents, "_create_subtask", _fake_dispatch_create(created))
+    state = {"task_ids": [], "observed": set()}
+    args = {
+        "title": "补充切片",
+        "task_type": "requirement_planning",
+        "instruction": "给出下一步实施步骤",
+        "scope": "只读",
+    }
+    try:
+        blocked = main_agents._execute_tool(
+            connect, {"id": "agent"}, "turn-2", "delegate_task", json.dumps(args), state,
+        )
+        assert blocked["ok"] is False
+        assert blocked["limit"] == 2
+        assert blocked["unfinished"] == 2
+        assert "未完成子任务" in blocked["error"]
+        assert "wait_tasks" in blocked["error"]
+        assert "等待" in blocked["error"]
+        assert created == []
+
+        with connect() as conn:
+            conn.execute(
+                "UPDATE wb_main_agent_task SET status='done', finished=? WHERE id='cap-running'",
+                ("2026-12-26T00:01:00+00:00",),
+            )
+            conn.commit()
+        main_agents._release_active_subtask("cap-running")
+
+        threads = _StaticThread()
+        monkeypatch.setattr(main_agents.threading, "Thread", threads.factory)
+        allowed = main_agents._execute_tool(
+            connect, {"id": "agent"}, "turn-2", "delegate_task", json.dumps(args), state,
+        )
+        assert allowed["ok"] is True, allowed
+        assert allowed["task_id"] == "dispatched-1"
+        assert len(created) == 1
+        with connect() as conn:
+            assert main_agents._unfinished_task_count(conn, "agent") == 2
+    finally:
+        for task_id in ("cap-running", "cap-queued", "dispatched-1"):
+            main_agents._release_active_subtask(task_id)
+
+
+def test_single_turn_dispatches_more_than_eight_within_capacity(tmp_path, monkeypatch):
+    client, _ = setup_session(tmp_path, monkeypatch)
+    connect = client.app.state.connect
+    created = []
+    monkeypatch.setattr(main_agents, "_create_subtask", _fake_dispatch_create(created))
+    monkeypatch.setattr(main_agents.threading, "Thread", _StaticThread().factory)
+    state = {"task_ids": [], "observed": set()}
+    results = []
+    try:
+        for index in range(12):
+            args = {
+                "title": f"独立调研 {index}",
+                "task_type": "code_research",
+                "instruction": f"核对模块入口 {index}",
+                "scope": f"backend/module_{index}.py",
+            }
+            results.append(main_agents._execute_tool(
+                connect,
+                {"id": "agent"},
+                "turn-many",
+                "delegate_task",
+                json.dumps(args, ensure_ascii=False),
+                state,
+            ))
+        assert all(result["ok"] for result in results)
+        assert len(created) == 12
+        assert len(state["task_ids"]) == 12
+    finally:
+        for task_id in state["task_ids"]:
+            main_agents._release_active_subtask(task_id)
+
+
+def test_duplicate_dispatch_reuses_existing_task_without_consuming_capacity(tmp_path, monkeypatch):
+    client, _ = setup_session(tmp_path, monkeypatch)
+    connect = client.app.state.connect
+    created = []
+    monkeypatch.setattr(main_agents, "_create_subtask", _fake_dispatch_create(created))
+    threads = _StaticThread()
+    monkeypatch.setattr(main_agents.threading, "Thread", threads.factory)
+    state = {"task_ids": [], "observed": set()}
+
+    def dispatch(title, task_type="code_research", scope="frontend", instruction="核对入口", turn="turn-1", current=None):
+        args = {
+            "title": title,
+            "task_type": task_type,
+            "scope": scope,
+            "instruction": instruction,
+        }
+        return main_agents._execute_tool(
+            connect, {"id": "agent"}, turn, "delegate_task", json.dumps(args),
+            current if current is not None else state,
+        )
+
+    try:
+        first = dispatch("前端调研")
+        assert first["ok"] is True and first["task_id"] == "dispatched-1"
+        duplicate = dispatch("重新调研前端", scope=" frontend ")
+        assert duplicate["ok"] is True
+        assert duplicate["reused"] is True
+        assert duplicate["task_id"] == first["task_id"]
+        assert len(created) == 1
+
+        different = dispatch("后端调研", scope="backend", instruction="核对接口")
+        assert different["ok"] is True and different["task_id"] == "dispatched-2"
+        assert len(created) == 2
+
+        other_turn = {"task_ids": [], "observed": set()}
+        duplicate_other_turn = dispatch("前端调研", turn="turn-2", current=other_turn)
+        assert duplicate_other_turn["reused"] is True
+        assert duplicate_other_turn["task_id"] == first["task_id"]
+        assert len(created) == 2
+        assert first["task_id"] in other_turn["task_ids"]
+        assert len(threads.instances) == 2
+    finally:
+        for task_id in ("dispatched-1", "dispatched-2"):
+            main_agents._release_active_subtask(task_id)
+
+
+def test_repeated_failed_subtask_is_not_dispatched_again(tmp_path, monkeypatch):
+    client, _ = setup_session(tmp_path, monkeypatch)
+    connect = client.app.state.connect
+    for index in range(2):
+        _insert_execution_task(
+            connect,
+            f"failed-{index}",
+            status="failed",
+            task_type="implementation_general",
+            instruction="实现模块",
+            scope="backend/a.py",
+            turn_message_id="turn-3",
+        )
+    calls = []
+    monkeypatch.setattr(
+        main_agents,
+        "_create_subtask",
+        lambda *args, **kwargs: calls.append(args) or {"ok": True, "task_id": "unexpected"},
+    )
+    args = {
+        "title": "再次实现同一模块",
+        "task_type": "implementation_general",
+        "instruction": "实现模块",
+        "scope": "backend/a.py",
+    }
+    result = main_agents._execute_tool(
+        connect, {"id": "agent"}, "turn-3", "delegate_task", json.dumps(args),
+        {"task_ids": [], "observed": set()},
+    )
+    assert result["ok"] is False
+    assert result["loop_detected"] is True
+    assert "失败 2 次" in result["error"]
+    assert "停止" in result["error"]
+    assert calls == []
+
+
+def test_repeated_invalid_delegate_call_is_short_circuited(tmp_path, monkeypatch):
+    client, _ = setup_session(tmp_path, monkeypatch)
+    connect = client.app.state.connect
+    calls = []
+
+    def reject(conn, agent, message_id, args):
+        calls.append(dict(args))
+        return {"ok": False, "error": "子任务缺少 title 或 instruction。"}
+
+    monkeypatch.setattr(main_agents, "_create_subtask", reject)
+    state = {"task_ids": [], "observed": set()}
+    args = {"task_type": "code_research", "instruction": "核对入口"}
+    first = main_agents._execute_tool(
+        connect, {"id": "agent"}, "turn-4", "delegate_task", json.dumps(args), state,
+    )
+    second = main_agents._execute_tool(
+        connect, {"id": "agent"}, "turn-4", "delegate_task", json.dumps(args), state,
+    )
+    third = main_agents._execute_tool(
+        connect, {"id": "agent"}, "turn-4", "delegate_task", json.dumps(args), state,
+    )
+    assert first["ok"] is False and "loop_detected" not in first
+    assert second["ok"] is False and second["loop_detected"] is True
+    assert third["ok"] is False and third["loop_detected"] is True
+    assert "停止重复处理" in third["error"]
+    assert len(calls) == 2
+
+
+def test_dead_subtask_thread_is_reconciled_and_releases_capacity(tmp_path, monkeypatch):
+    client, _ = setup_session(tmp_path, monkeypatch)
+    connect = client.app.state.connect
+    _insert_execution_task(connect, "dead-task", status="running")
+    _insert_execution_task(connect, "live-task", status="queued")
+    dead = main_agents._register_active_subtask("dead-task", "agent")
+    dead["thread"] = _StaticThread(alive=False)
+    live = main_agents._register_active_subtask("live-task", "agent")
+    live["thread"] = _StaticThread(alive=True)
+    try:
+        with connect() as conn:
+            changed = main_agents.reconcile_stale_subtasks(conn, "agent")
+            conn.commit()
+        assert changed == 1
+        assert not main_agents._subtask_is_active("dead-task")
+        assert main_agents._subtask_is_active("live-task")
+        with connect() as conn:
+            dead_row = conn.execute(
+                "SELECT status, error FROM wb_main_agent_task WHERE id='dead-task'",
+            ).fetchone()
+            live_row = conn.execute(
+                "SELECT status FROM wb_main_agent_task WHERE id='live-task'",
+            ).fetchone()
+            assert main_agents._unfinished_task_count(conn, "agent") == 1
+        assert dead_row["status"] == "failed"
+        assert "未回写" in dead_row["error"]
+        assert live_row["status"] == "queued"
+    finally:
+        main_agents._release_active_subtask("dead-task")
+        main_agents._release_active_subtask("live-task")

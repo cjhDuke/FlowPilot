@@ -157,6 +157,7 @@ CREATE TABLE IF NOT EXISTS wb_main_agent_rule(
 CREATE TABLE IF NOT EXISTS wb_main_agent_settings(
     id INTEGER PRIMARY KEY CHECK(id=1),
     delegation_rules TEXT NOT NULL,
+    max_unfinished_tasks INTEGER NOT NULL DEFAULT 16,
     updated TEXT NOT NULL
 );
 
@@ -529,9 +530,14 @@ RESEARCH_SUMMARY = (
 )
 
 MAX_TOOL_ROUNDS = 8
-MAX_TASKS_PER_TURN = 8
 MAX_TASK_RESULT_CHARS = 24000
+DEFAULT_MAX_UNFINISHED_TASKS = 16
+MIN_UNFINISHED_TASKS = 1
+MAX_UNFINISHED_TASKS = 64
+MAX_IDENTICAL_DISPATCH_FAILURES = 2
+MAX_IDENTICAL_REJECTIONS = 2
 _TASK_GATE = threading.BoundedSemaphore(4)
+_SUBTASK_DISPATCH_LOCK = threading.RLock()
 _ACTIVE_SUBTASKS_LOCK = threading.RLock()
 _ACTIVE_SUBTASKS: dict[str, dict] = {}
 SUBTASK_CANCELLED_ERROR = "主 Agent 已取消，子任务已中断。"
@@ -548,7 +554,8 @@ def _delegation_tools() -> list[dict]:
                     "主 Agent 可主动派发可独立验收的代码调研、功能实现或独立审查。"
                     "系统按 task_type 从路由表选择满足条件的执行器。派发成功后返回 task_id，"
                     "可用 wait_tasks 或 list_tasks 获取进度和结果。实现任务应是可独立交付的功能切片，"
-                    "在 scope 中写清范围和验收边界。"
+                    "在 scope 中写清范围和验收边界。未完成子任务达到容量上限时，"
+                    "先调用 wait_tasks 等待部分子任务完成释放容量，再继续派发。"
                 ),
                 "parameters": {
                     "type": "object",
@@ -1015,6 +1022,9 @@ class DelegationSettings(BaseModel):
 
     delegation_rules: str | None = Field(default=None, max_length=8000)
     modules: list[DelegationModuleInput] | None = Field(default=None, max_length=20)
+    max_unfinished_tasks: int | None = Field(
+        default=None, ge=MIN_UNFINISHED_TASKS, le=MAX_UNFINISHED_TASKS,
+    )
 
 
 class ExecutorRuleUpdate(BaseModel):
@@ -1127,6 +1137,14 @@ def init_tables(conn) -> None:
         conn.execute("ALTER TABLE wb_main_agent_route ADD COLUMN preferred_model TEXT NOT NULL DEFAULT ''")
     if "preferred_reasoning_effort" not in route_columns:
         conn.execute("ALTER TABLE wb_main_agent_route ADD COLUMN preferred_reasoning_effort TEXT NOT NULL DEFAULT ''")
+    settings_columns = {
+        row["name"] for row in conn.execute("PRAGMA table_info(wb_main_agent_settings)").fetchall()
+    }
+    if "max_unfinished_tasks" not in settings_columns:
+        conn.execute(
+            "ALTER TABLE wb_main_agent_settings ADD COLUMN max_unfinished_tasks INTEGER NOT NULL DEFAULT "
+            f"{DEFAULT_MAX_UNFINISHED_TASKS}"
+        )
     conn.execute(
         "INSERT OR IGNORE INTO wb_main_agent_settings(id,delegation_rules,updated) VALUES(1,?,?)",
         (DEFAULT_DELEGATION_RULES, now()),
@@ -1461,16 +1479,39 @@ def _encoded_delegation_modules(modules: list[dict]) -> str:
     return json.dumps({"version": 2, "modules": modules}, ensure_ascii=False)
 
 
+def _normalized_max_unfinished_tasks(value) -> int:
+    try:
+        limit = int(value)
+    except (TypeError, ValueError):
+        return DEFAULT_MAX_UNFINISHED_TASKS
+    if MIN_UNFINISHED_TASKS <= limit <= MAX_UNFINISHED_TASKS:
+        return limit
+    return DEFAULT_MAX_UNFINISHED_TASKS
+
+
+def _max_unfinished_tasks(conn) -> int:
+    try:
+        row = conn.execute(
+            "SELECT max_unfinished_tasks FROM wb_main_agent_settings WHERE id=1"
+        ).fetchone()
+    except sqlite3.Error:
+        return DEFAULT_MAX_UNFINISHED_TASKS
+    if not row:
+        return DEFAULT_MAX_UNFINISHED_TASKS
+    return _normalized_max_unfinished_tasks(row["max_unfinished_tasks"])
+
+
 def _delegation_settings(conn) -> dict:
     try:
         row = conn.execute(
-            "SELECT delegation_rules, updated FROM wb_main_agent_settings WHERE id=1"
+            "SELECT delegation_rules, max_unfinished_tasks, updated FROM wb_main_agent_settings WHERE id=1"
         ).fetchone()
         if row:
             modules = _load_delegation_modules(row["delegation_rules"])
             return {
                 "delegation_rules": _compose_delegation_rules(modules),
                 "modules": _delegation_module_views(modules),
+                "max_unfinished_tasks": _normalized_max_unfinished_tasks(row["max_unfinished_tasks"]),
                 "updated": row["updated"],
             }
     except sqlite3.Error:
@@ -1479,6 +1520,7 @@ def _delegation_settings(conn) -> dict:
     return {
         "delegation_rules": _compose_delegation_rules(modules),
         "modules": _delegation_module_views(modules),
+        "max_unfinished_tasks": DEFAULT_MAX_UNFINISHED_TASKS,
         "updated": "",
     }
 
@@ -4544,6 +4586,7 @@ def _context_text(agent: dict, conn, *, delegation_enabled: bool) -> str:
             "- 简单问答、小改动、用户要求自行处理或缺少合适路由时，在授权范围内直接推进。路由拒绝时说明原因，不绕过硬条件。",
             "- 先核对已派发的任务，进度不明时用 list_tasks，避免重复派发。传达适用的用户限制和硬约束，由 FlowPilot 绑定 agent_id、Worktree 和权限并按 task_type 选执行器。",
             "- 派发后继续推进无依赖的工作，需要结果时调用 wait_tasks。最终答复前核验并整合结果，说明失败与未完成部分。",
+            "- 未完成子任务达到容量上限时，先调用 wait_tasks 等待部分子任务完成释放容量，再继续派发；不要原样重复派发相同子任务。",
             "- 用 update_context_notes 记录需求理解、关键决策、子任务进展和重要事实，供后续对话继续使用。",
             "",
             "## 子任务拆分与整合约束",
@@ -4826,6 +4869,7 @@ def _register_active_subtask(task_id: str, agent_id: str) -> dict:
                 "agent_id": agent_id,
                 "cancel": threading.Event(),
                 "proc": None,
+                "thread": None,
             }
             _ACTIVE_SUBTASKS[task_id] = entry
         return entry
@@ -4840,7 +4884,11 @@ def _release_active_subtask(task_id: str, entry: dict | None = None) -> None:
 
 def _subtask_is_active(task_id: str) -> bool:
     with _ACTIVE_SUBTASKS_LOCK:
-        return task_id in _ACTIVE_SUBTASKS
+        entry = _ACTIVE_SUBTASKS.get(task_id)
+    if entry is None:
+        return False
+    thread = entry.get("thread")
+    return thread is None or bool(thread.is_alive())
 
 
 def _terminate_subtask_process(proc) -> None:
@@ -4937,7 +4985,89 @@ def reconcile_stale_subtasks(conn, agent_id: str = "") -> int:
         task["status"] = "failed"
         task["error"] = SUBTASK_STALE_ERROR
         _record_subtask_status(conn, row["agent_id"], task, "failed")
+        _release_active_subtask(row["id"])
     return changed
+
+
+def _unfinished_task_count(conn, agent_id: str) -> int:
+    row = conn.execute(
+        """
+        SELECT COUNT(*) AS total FROM wb_main_agent_task
+        WHERE agent_id=? AND status IN ('queued','running')
+        """,
+        (agent_id,),
+    ).fetchone()
+    if not row:
+        return 0
+    return int(row["total"] or 0)
+
+
+def _task_status(conn, task_id: str) -> str:
+    row = conn.execute("SELECT status FROM wb_main_agent_task WHERE id=?", (task_id,)).fetchone()
+    if not row:
+        return ""
+    value = row["status"]
+    return value if isinstance(value, str) else ""
+
+
+def _normalize_dispatch_text(value) -> str:
+    return re.sub(r"\s+", " ", str(value or "")).strip()
+
+
+def _dispatch_fingerprint(args: dict) -> tuple[str, str, str]:
+    return (
+        str(args.get("task_type") or "").strip(),
+        _normalize_dispatch_text(args.get("scope")),
+        _normalize_dispatch_text(args.get("instruction")),
+    )
+
+
+def _canonical_call(args: dict) -> str:
+    def clean(value):
+        if isinstance(value, str):
+            return _normalize_dispatch_text(value)
+        if isinstance(value, dict):
+            return {key: clean(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [clean(item) for item in value]
+        return value
+
+    return json.dumps(clean(args), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _find_duplicate_dispatch(
+    conn, agent_id: str, turn_message_id: str, key: tuple[str, str, str],
+) -> dict | None:
+    rows = conn.execute(
+        """
+        SELECT id, task_type, scope, instruction, status
+        FROM wb_main_agent_task
+        WHERE agent_id=? AND (
+            status IN ('queued','running')
+            OR (turn_message_id=? AND status='done')
+        )
+        ORDER BY rowid ASC
+        """,
+        (agent_id, turn_message_id),
+    ).fetchall()
+    for row in rows:
+        if _dispatch_fingerprint(dict(row)) == key:
+            return dict(row)
+    return None
+
+
+def _same_turn_failed_dispatch_count(
+    conn, agent_id: str, turn_message_id: str, key: tuple[str, str, str],
+) -> int:
+    rows = conn.execute(
+        """
+        SELECT task_type, scope, instruction
+        FROM wb_main_agent_task
+        WHERE agent_id=? AND turn_message_id=? AND status IN ('failed','cancelled')
+        """,
+        (agent_id, turn_message_id),
+    ).fetchall()
+    return sum(1 for row in rows if _dispatch_fingerprint(dict(row)) == key)
 
 
 def _record_subtask_status(conn, agent_id: str, task: dict, status: str) -> str:
@@ -5007,6 +5137,8 @@ def _subtask_timeout_seconds() -> int | None:
 
 def _run_subtask(connect, agent_id: str, task_id: str) -> None:
     entry = _register_active_subtask(task_id, agent_id)
+    with _ACTIVE_SUBTASKS_LOCK:
+        entry["thread"] = threading.current_thread()
     finalized = False
     try:
         with _TASK_GATE:
@@ -5473,58 +5605,133 @@ def _execute_tool(connect, agent: dict, message_id: str, name: str, raw_args: st
                 **result,
             }
     if name == "delegate_task":
-        research = str(args.get("task_type") or "").strip() == "code_research"
-        if research:
-            key = tuple(str(args.get(k) or "").strip() for k in ("scope", "instruction"))
-            existing = turn_state.setdefault("research", {}).get(key)
-            if existing:
-                return {"ok": True, "task_id": existing, "reused": True,
-                        "next": "本轮已派发相同调研，请用 wait_tasks 读取原任务结果。"}
-        if turn_state["count"] >= MAX_TASKS_PER_TURN:
-            return {"ok": False, "error": f"单条消息最多派发 {MAX_TASKS_PER_TURN} 个子任务。"}
-        with connect() as conn:
-            result = _create_subtask(conn, agent, message_id, args)
-            if result.get("ok"):
-                _register_active_subtask(result["task_id"], agent["id"])
-            try:
-                conn.commit()
-            except Exception:
-                if result.get("ok"):
-                    _release_active_subtask(result["task_id"])
-                raise
-        if result.get("ok"):
-            try:
-                threading.Thread(
-                    target=_run_subtask,
-                    args=(connect, agent["id"], result["task_id"]),
-                    daemon=True,
-                    name=f"flowpilot-subtask-{result['task_id'][:8]}",
-                ).start()
-            except Exception as exc:
-                error = _redact(str(exc) or exc.__class__.__name__)
-                _release_active_subtask(result["task_id"])
-                with connect() as conn:
-                    row = conn.execute(
-                        "SELECT * FROM wb_main_agent_task WHERE id=?", (result["task_id"],),
-                    ).fetchone()
-                    updated = conn.execute(
-                        """
-                        UPDATE wb_main_agent_task
-                        SET status='failed', error=?, finished=?, updated=?
-                        WHERE id=? AND status IN ('queued','running')
-                        """,
-                        (error, now(), now(), result["task_id"]),
-                    )
-                    if updated.rowcount == 1 and row:
-                        _record_subtask_status(
-                            conn, agent["id"], {**dict(row), "status": "failed", "error": error}, "failed",
+        key = _dispatch_fingerprint(args)
+        call_key = _canonical_call(args)
+        task_ids = turn_state.setdefault("task_ids", [])
+        dispatched = turn_state.setdefault("dispatched", {})
+        rejections = turn_state.setdefault("rejections", {})
+        with _SUBTASK_DISPATCH_LOCK:
+            with connect() as conn:
+                created_task_id = ""
+                try:
+                    with sqlite_runtime.short_transaction(
+                        conn,
+                        "检查容量并派发子任务",
+                        immediate=True,
+                    ):
+                        reconcile_stale_subtasks(conn, agent["id"])
+                        existing_id = dispatched.get(key)
+                        if existing_id:
+                            status = _task_status(conn, existing_id)
+                            if status not in ("failed", "cancelled"):
+                                rejections.pop(call_key, None)
+                                return {
+                                    "ok": True, "task_id": existing_id, "reused": True,
+                                    "next": "本轮已派发相同子任务，请用 wait_tasks 或 list_tasks 读取原任务结果，不要重复派发。",
+                                }
+                        duplicate = _find_duplicate_dispatch(conn, agent["id"], message_id, key)
+                        if duplicate:
+                            reused_id = duplicate["id"]
+                            dispatched[key] = reused_id
+                            if reused_id not in task_ids:
+                                task_ids.append(reused_id)
+                            rejections.pop(call_key, None)
+                            return {
+                                "ok": True, "task_id": reused_id, "reused": True,
+                                "next": "已存在相同内容的子任务，请用 wait_tasks 或 list_tasks 读取原任务结果，不要重复派发。",
+                            }
+                        failed_count = _same_turn_failed_dispatch_count(
+                            conn, agent["id"], message_id, key,
                         )
-                    conn.commit()
-                return {**result, "ok": False, "error": f"子任务启动失败：{error}"}
-            if research:
-                turn_state["research"][key] = result["task_id"]
-            turn_state["count"] += 1
-            turn_state["task_ids"].append(result["task_id"])
+                        if failed_count >= MAX_IDENTICAL_DISPATCH_FAILURES:
+                            return {
+                                "ok": False,
+                                "loop_detected": True,
+                                "error": (
+                                    f"相同内容的子任务本轮已失败 {failed_count} 次，已停止继续重复派发。"
+                                    "请调整任务范围或执行器，或改由主 Agent 自行处理。"
+                                ),
+                                "next": "不要原样重试；请修改任务说明或先 list_tasks 核对现有子任务。",
+                            }
+                        limit = _max_unfinished_tasks(conn)
+                        unfinished = _unfinished_task_count(conn, agent["id"])
+                        if unfinished >= limit:
+                            return {
+                                "ok": False,
+                                "error": (
+                                    f"当前会话已有 {unfinished} 个未完成子任务（执行中或排队中），"
+                                    f"已达到容量上限 {limit}。请先调用 wait_tasks 等待部分子任务完成后再继续派发。"
+                                ),
+                                "limit": limit,
+                                "unfinished": unfinished,
+                                "next": "请先调用 wait_tasks 等待部分子任务完成，释放容量后再继续派发。",
+                            }
+                        rejected = rejections.get(call_key) or {}
+                        if int(rejected.get("count") or 0) >= MAX_IDENTICAL_REJECTIONS:
+                            return {
+                                "ok": False,
+                                "loop_detected": True,
+                                "error": (
+                                    f"相同派发请求此前已连续 {rejected['count']} 次被拒绝，已停止重复处理："
+                                    f"{rejected.get('error') or '请检查任务参数。'}"
+                                ),
+                                "next": "请停止原样重复调用；修正任务参数，或先用 list_tasks 核对现有子任务。",
+                            }
+                        result = _create_subtask(conn, agent, message_id, args)
+                        if result.get("ok"):
+                            created_task_id = result["task_id"]
+                            _register_active_subtask(created_task_id, agent["id"])
+                except Exception:
+                    if created_task_id:
+                        _release_active_subtask(created_task_id)
+                    raise
+        if not result.get("ok"):
+            prior = rejections.get(call_key) or {}
+            rejected = {
+                "count": int(prior.get("count") or 0) + 1,
+                "error": str(result.get("error") or ""),
+            }
+            rejections[call_key] = rejected
+            if rejected["count"] >= MAX_IDENTICAL_REJECTIONS:
+                result = {
+                    **result,
+                    "loop_detected": True,
+                    "next": "相同派发请求已连续被拒绝；请停止原样重复调用，修正任务参数或先用 list_tasks 核对现有子任务。",
+                }
+            return result
+        rejections.pop(call_key, None)
+        dispatched[key] = result["task_id"]
+        try:
+            threading.Thread(
+                target=_run_subtask,
+                args=(connect, agent["id"], result["task_id"]),
+                daemon=True,
+                name=f"flowpilot-subtask-{result['task_id'][:8]}",
+            ).start()
+        except Exception as exc:
+            error = _redact(str(exc) or exc.__class__.__name__)
+            _release_active_subtask(result["task_id"])
+            dispatched.pop(key, None)
+            with connect() as conn:
+                row = conn.execute(
+                    "SELECT * FROM wb_main_agent_task WHERE id=?", (result["task_id"],),
+                ).fetchone()
+                updated = conn.execute(
+                    """
+                    UPDATE wb_main_agent_task
+                    SET status='failed', error=?, finished=?, updated=?
+                    WHERE id=? AND status IN ('queued','running')
+                    """,
+                    (error, now(), now(), result["task_id"]),
+                )
+                if updated.rowcount == 1 and row:
+                    _record_subtask_status(
+                        conn, agent["id"], {**dict(row), "status": "failed", "error": error}, "failed",
+                    )
+                conn.commit()
+            return {**result, "ok": False, "error": f"子任务启动失败：{error}"}
+        if result["task_id"] not in task_ids:
+            task_ids.append(result["task_id"])
         return result
     if name == "wait_tasks":
         requested = args.get("task_ids") or []
@@ -5638,7 +5845,7 @@ def _run_api_main_loop(connect, agent: dict, connection, api_key: str, dialogue:
         system_content += "\n不允许执行终端命令。只在绑定工作树内操作。回复先给结论，严格遵守本轮字数限制。"
     messages = [{"role": "system", "content": system_content}, *dialogue]
     extra_tools = _delegation_tools() if tools_enabled else None
-    turn_state = {"task_ids": [], "count": 0, "observed": set()}
+    turn_state = {"task_ids": [], "observed": set()}
 
     sandbox = harness.WorkspaceSandbox(
         agent_id=agent["id"],
@@ -5754,7 +5961,6 @@ def _run_codex_cli_main_loop(
     )
     turn_state = {
         "task_ids": [],
-        "count": 0,
         "observed": set(),
         "cancel_check": cancel_check,
     }
@@ -6085,6 +6291,7 @@ def _run_codex_cli_main_loop(
                 + "- 仅使用服务端提供的四个 FlowPilot 动态工具；不要调用内置多 Agent 工具。\n"
                 + "- delegate_task 的 agent_id、Worktree 和权限均由服务端绑定，不能传入覆盖。\n"
                 + "- 子任务写操作在同一个 Worktree 内按 scope 串行执行；结果可能稍后返回，必须用 wait_tasks 或 list_tasks 读取后再整合。\n"
+                + "- 未完成子任务达到容量上限时，先调用 wait_tasks 等待部分子任务完成释放容量，再继续派发；相同子任务不要重复派发。\n"
             )
             route_signature, route_context_text = _codex_route_context(conn)
             env_overrides = _resolve_cli_api_env(conn, agent.get("executor_id") or CODEX_EXECUTOR_ID)
@@ -6828,8 +7035,13 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
 
     @router.put("/main-agent-rules/settings")
     def update_main_agent_rules_settings(payload: DelegationSettings):
-        if payload.modules is None and payload.delegation_rules is None:
-            raise HTTPException(422, "请提交全局约束模块，或提交旧版派活规则。")
+        if (
+            payload.modules is None
+            and payload.delegation_rules is None
+            and payload.max_unfinished_tasks is None
+        ):
+            raise HTTPException(422, "请提交全局约束模块、旧版派活规则或未完成子任务上限。")
+        modules = None
         if payload.modules is not None:
             raw_modules = [item.model_dump() for item in payload.modules]
             for item in raw_modules:
@@ -6838,22 +7050,38 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                 if item["id"] == "legacy_note" and not item["text"].strip():
                     raise HTTPException(422, "旧版补充规则不能为空。")
             modules = _normalize_delegation_modules(raw_modules)
-        else:
+        elif payload.delegation_rules is not None:
             raw_rules = (payload.delegation_rules or "").strip()
             if not raw_rules:
                 raise HTTPException(422, "旧版派活规则不能为空。")
             modules = _load_delegation_modules(raw_rules)
-        encoded = _encoded_delegation_modules(modules)
         with connect() as conn:
+            row = conn.execute(
+                "SELECT delegation_rules, max_unfinished_tasks FROM wb_main_agent_settings WHERE id=1"
+            ).fetchone()
+            if modules is None:
+                modules = (
+                    _load_delegation_modules(row["delegation_rules"])
+                    if row
+                    else _default_delegation_modules()
+                )
+            if payload.max_unfinished_tasks is not None:
+                limit = int(payload.max_unfinished_tasks)
+            elif row is not None:
+                limit = _normalized_max_unfinished_tasks(row["max_unfinished_tasks"])
+            else:
+                limit = DEFAULT_MAX_UNFINISHED_TASKS
+            encoded = _encoded_delegation_modules(modules)
             conn.execute(
                 """
-                INSERT INTO wb_main_agent_settings(id,delegation_rules,updated)
-                VALUES(1,?,?)
+                INSERT INTO wb_main_agent_settings(id,delegation_rules,max_unfinished_tasks,updated)
+                VALUES(1,?,?,?)
                 ON CONFLICT(id) DO UPDATE SET
                     delegation_rules=excluded.delegation_rules,
+                    max_unfinished_tasks=excluded.max_unfinished_tasks,
                     updated=excluded.updated
                 """,
-                (encoded, now()),
+                (encoded, limit, now()),
             )
             conn.commit()
             return _delegation_settings(conn)
