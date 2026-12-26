@@ -4341,7 +4341,8 @@ export function createMainAgents(React, glass, Choice) {
         onDownloadError: message => setError(message),
       }),
       sideChatOpen && h(SideChat, {
-        key: selected.id, agent: selected, onClose: () => setSideChatId(current => (
+        key: selected.id, agent: selected, confirm,
+        onClose: () => setSideChatId(current => (
           current === selected.id ? '' : current
         )),
       }),

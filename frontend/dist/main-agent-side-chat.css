@@ -47,6 +47,38 @@
   text-overflow: ellipsis;
 }
 
+.ma-side-chat-actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ma-side-chat-delete {
+  flex: none;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--ui-glass-border, rgba(255, 255, 255, .62));
+  border-radius: 9px;
+  color: var(--ui-muted, #546177);
+  background: var(--ui-glass-soft, rgba(255, 255, 255, .44));
+  box-shadow: var(--ui-glass-inset, inset 0 1px 0 rgba(255, 255, 255, .82));
+  cursor: pointer;
+  font-size: 12px;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.ma-side-chat-delete:hover:not(:disabled) {
+  color: #b44038;
+  background: var(--ui-glass-hover, rgba(255, 255, 255, .66));
+}
+
+.ma-side-chat-delete:disabled {
+  opacity: .45;
+  cursor: default;
+}
+
 .ma-side-chat-close {
   flex: none;
   width: 30px;
