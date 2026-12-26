@@ -549,6 +549,7 @@ test('命令输出原文引用保留标识并回退为摘要文本', () => {
   const reference = {
     id: 'out-cmd-1',
     output_id: 'out-cmd-1',
+    agent_id: 'agent-cmd-1',
     has_raw: true,
     stored: true,
     source: 'output',

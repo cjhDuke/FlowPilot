@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import {
   appendOutputText,
+  outputOwnerId,
   outputPageUrl,
   outputReference,
 } from './dist/main-agents.js'
@@ -27,6 +28,33 @@ test('原文分页地址编码会话与输出标识并保持偏移量', () => {
 })
 
 
+test('原文所属会话优先使用引用自带的 agent_id 并兼容旧调用方', () => {
+  assert.equal(outputOwnerId({id: 'out-1', agent_id: 'agent-ref'}, 'agent-prop'), 'agent-ref')
+  assert.equal(outputOwnerId({id: 'out-2'}, 'agent-prop'), 'agent-prop')
+  assert.equal(outputOwnerId({id: 'out-3'}, ''), '')
+  assert.equal(outputOwnerId(null, 'agent-prop'), 'agent-prop')
+})
+
+
+test('子 Agent 原文引用缺调用方会话标识时仍可读取主会话输出原文', () => {
+  const reference = {
+    id: 'out-subagent-1',
+    output_id: 'out-subagent-1',
+    agent_id: 'agent-main',
+    has_raw: true,
+    stored: true,
+    source: 'output',
+    chars: 4118,
+  }
+  const ownerId = outputOwnerId(reference, '')
+  assert.equal(ownerId, 'agent-main')
+  assert.equal(
+    outputPageUrl(ownerId, reference, 0, 20000),
+    '/main-agents/agent-main/outputs/out-subagent-1?offset=0&limit=20000',
+  )
+})
+
+
 test('原文分页按后端 next_offset 顺序拼接且不重复摘要', () => {
   const first = {text: '第一页\n', next_offset: 4, has_more: true}
   const second = {text: '第二页', next_offset: 7, has_more: false}
@@ -42,8 +70,11 @@ test('日志原文通过弹窗预览并按会话分页读取', () => {
     source.indexOf('function TimelineEventLog('),
   )
   assert.match(outputText, /function OutputText\(\{item, text, agentId, title = '查看原文'\}\)/)
-  assert.match(outputText, /if \(next && !content && !busy\) load\(false\)/)
-  assert.match(outputText, /outputPageUrl\(agentId, reference, offset, 20000\)/)
+  assert.match(outputText, /const ownerId = outputOwnerId\(reference, agentId\)/)
+  assert.match(outputText, /if \(next && !loaded && !busy\) load\(false\)/)
+  assert.match(outputText, /outputPageUrl\(ownerId, reference, offset, 20000\)/)
+  assert.match(outputText, /缺少主 Agent 会话标识，无法读取原文/)
+  assert.match(outputText, /!busy && loaded && !content && !problem && h\('div', \{className: 'ma-output-empty'\}, '（原文为空）'\)/)
   assert.doesNotMatch(outputText, /selectedId/)
   assert.match(outputText, /open && h\(Modal, \{/)
   assert.match(outputText, /className: 'fp-dialog ma-output-dialog'/)
@@ -54,6 +85,9 @@ test('日志原文通过弹窗预览并按会话分页读取', () => {
   assert.doesNotMatch(outputText, /ma-output-raw/)
   assert.match(source, /function TimelineEventLog\(\{events = \[\], messages = \[\], agentId, onPreview\}\)[\s\S]*?return h\(ActivityGroup, \{events, messages, agentId, onPreview\}\)/)
   assert.match(source, /function ActivityLog\(\{entries = \[\], events = \[\], agentId, onPreview\}\)[\s\S]*?return h\(ActivityGroup, \{events, messages: entries, agentId, onPreview\}\)/)
+  assert.match(source, /function TaskTrace\(\{agentId[\s\S]*?h\(ActivityGroup, \{[\s\S]*?agentId,/)
+  assert.match(source, /trace && h\(TaskTrace, \{[\s\S]*?agentId: selected\.id/)
+  assert.match(source, /h\(ActivityGroup, \{[\s\S]*?command\.outputRef[\s\S]*?h\(OutputText, \{[\s\S]*?agentId,/)
   assert.match(source, /function ActivityRawItem\(\{item, agentId\}\)/)
   assert.match(source, /h\(OutputText, \{[\s\S]*?item,[\s\S]*?text: logEventText\(item\)/)
   assert.match(source, /command\.outputRef[\s\S]*?h\(OutputText, \{/)
