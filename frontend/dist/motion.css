@@ -120,7 +120,7 @@
 .fp-shell :focus-visible:not([class*="lg-"],.lg-input input,.fp-prompt textarea,.ma-composer textarea,.ma-side-chat textarea,.kanban-textarea,.pna-compose textarea){outline:2px solid rgba(65,118,230,.45);outline-offset:2px}
 @media(hover:hover) and (prefers-reduced-motion:no-preference){
  .fp-shell :is(.file-action,.report-link):not(:disabled):hover:not(:active){translate:0 -3px}
- .fp-shell :is(button,[role="button"]):not([class*="lg-"]):not(:disabled):not([aria-disabled="true"]):hover:not(:active){
+ .fp-shell :is(button,[role="button"]):not([class*="lg-"]):not(.ma-agent-open):not(.kanban-card-title-btn):not(.mar-ident):not(.mar-route-name):not(.mar-enable):not(.mar-text-button):not(.git-graph-row):not(.fp-row):not(:disabled):not([aria-disabled="true"]):hover:not(:active){
    box-shadow:0 6px 16px rgba(21,36,67,.09),0 1px 3px rgba(21,36,67,.05)
  }
  .fp-shell :is(.lg-button,.lg-tab):not(:disabled):not([aria-disabled="true"]):not([data-morphing]):not(.lg-thumb):hover:not(:active){

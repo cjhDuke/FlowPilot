@@ -226,7 +226,7 @@
 .kanban-card-foot>.kanban-assignee::first-letter{font-weight:700}
 .kanban-assignee small{max-width:92px;font-size:11px}
 .kanban-card-foot{flex-wrap:wrap}
-.kanban-card-actions{display:flex;align-items:center;gap:5px;flex-wrap:wrap;max-width:100%;margin-left:auto}
+.kanban-card-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;max-width:100%;margin-left:auto}
 .kanban-card-foot .kanban-card-actions .kanban-claim-btn{padding-inline:7px}
 .kanban-card-actions .kanban-move{margin-left:auto}
 .kanban-card-actions:has(.kanban-claim-btn + .kanban-claim-btn){width:100%}
@@ -505,7 +505,8 @@
 
 /* Git workspace */
 .git-view{display:flex;flex-direction:column;gap:10px;min-height:0}
-.git-view-head{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
+.git-view-head{display:flex;flex-direction:column;align-items:stretch;gap:8px}
+.git-view-head-top{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;width:100%}
 .git-repo-line{display:flex;align-items:center;gap:7px;flex-wrap:wrap;min-width:0}
 .git-repo-line>strong{font-size:16px;font-weight:600}
 .git-head,.git-upstream,.git-dirty{
@@ -521,8 +522,8 @@
 .git-upstream-update code{font-family:Consolas,monospace;font-size:10px;color:#5d32a0}
 .git-dirty{background:#e9f3ec;color:#356b4a}
 .git-dirty.on{background:#fbece3;color:#9a522c}
-.git-view-tools{display:flex;align-items:center;gap:8px;flex:none}
-.git-view-switch{--lg-segment-track:#657ea42e;--lg-segment-thumb:#ffffffdb}
+.git-view-tools{display:flex;align-items:center;flex-wrap:wrap;gap:8px;width:100%;max-width:100%}
+.git-view-switch{margin-left:auto;flex:none;--lg-segment-track:#657ea42e;--lg-segment-thumb:#ffffffdb}
 .git-refresh-btn.spinning svg{
   animation:git-refresh-spin .75s linear infinite;transform-origin:50% 50%;
 }
@@ -548,7 +549,7 @@
 .git-filter{flex:1;min-width:150px}
 .git-workbench{
   display:grid;grid-template-columns:minmax(0,1fr) minmax(330px,390px);gap:13px;
-  flex:1;min-height:0;
+  flex:1;min-height:0;padding-bottom:14px;box-sizing:border-box;
 }
 .git-panel{
   min-height:0;border:1px solid #ffffffbd;border-radius:23px;padding:12px;
@@ -606,13 +607,13 @@
 .git-status.blocked{background:#fbe8e6;color:#9a3e34}
 .git-status.done{background:#e5f2e9;color:#356b4a}
 
-.git-side-panel{display:flex;flex-direction:column;overflow:hidden;padding:0;background:#f9fcfff0}
+.git-side-panel{display:flex;flex-direction:column;overflow:hidden;padding:0;border-radius:18px;background:#f9fcfff0}
 .git-detail{
   flex:1;min-height:0;overflow-y:auto;padding:14px 15px;
 }
 .git-detail-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;margin-bottom:8px}
 .git-detail-head>div:first-child{min-width:0}
-.git-detail-tools{display:flex;align-items:center;gap:5px;flex:none}
+.git-detail-tools{display:flex;align-items:center;gap:8px;flex:none}
 .git-detail-title{min-width:0}
 .git-detail-subject{display:block;font-size:15px;line-height:1.5;overflow-wrap:anywhere}
 .git-detail-title code{font-size:11px;color:#6b7d94}
@@ -743,6 +744,8 @@
 .git-repo-form{max-width:100%;width:auto;align-self:flex-start}
 .git-repo-form .lg-input{min-width:0}
 .git-topology-view,.gt-space,.gt-map{position:relative;flex:1;display:flex;min-height:0;min-width:0}
+.git-topology-view.is-background{display:contents}
+.git-topology-view[hidden]{display:none!important}
 .git-topology-view{margin:0 -20px}
 .gt-viewport{position:absolute;inset:0;overflow:clip;cursor:grab;touch-action:none;user-select:none;
  background:radial-gradient(circle,#7699c92b .85px,transparent 1px) 0 0/24px 24px}
@@ -868,7 +871,7 @@
 .gt-display-row span{display:grid;gap:3px;min-width:0}
 .gt-display-row b{font-size:12px;font-weight:600}
 .gt-display-row small{font-size:10px;color:#667a95;line-height:1.45}
-.gt-card-actions{display:flex;align-items:center;gap:5px;flex-wrap:wrap;padding-top:2px}
+.gt-card-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding-top:4px}
 .gt-card-actions button{font-size:12px;min-height:26px}
 .gt-card-actions .gt-danger{color:#a13e32}
 .gt-card-actions .gt-danger:hover{color:#c74b3c}
@@ -1004,11 +1007,11 @@
 .git-integration{width:196px;flex:none}
 .git-integration .fp-choice{width:100%}
 .gt-actionbar{
-  position:absolute;z-index:4;top:10px;left:20px;display:flex;align-items:center;gap:4px;
-  padding:4px;border:1px solid #ffffffb8;border-radius:20px;background:#f3f9ffd9;
+  position:absolute;z-index:4;top:10px;left:20px;display:flex;align-items:center;gap:8px;
+  padding:5px 6px;border:1px solid #ffffffb8;border-radius:20px;background:#f3f9ffd9;
   box-shadow:0 2px 8px #37547e18;backdrop-filter:blur(16px);
 }
-.gt-actionbar button{background:none;box-shadow:none;font-size:12px}
+.gt-actionbar button:not([class*="lg-"]){background:none;box-shadow:none;font-size:12px}
 .gt-key{top:54px}
 .gt-context-menu{
   position:fixed;z-index:50;min-width:210px;display:grid;gap:2px;padding:7px;
@@ -1053,23 +1056,23 @@
 .gt-worktree-tag.danger{background:#fdecea;color:#a13e32}
 .gt-worktree-tag.current{background:#e3efff;color:#235ab3}
 .gt-worktree-extra{color:#75869b!important;font-size:10px!important}
-.gt-worktree-actions{display:flex;align-items:center;gap:5px;flex-wrap:wrap;justify-content:flex-end}
+.gt-worktree-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end}
 .gt-worktree-actions .gt-danger{color:#a13e32}
-.gt-worktree-more{display:flex;align-items:center;gap:4px;flex-wrap:wrap;justify-content:flex-end}
+.gt-worktree-more{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end}
 .gt-worktree-more>summary{list-style:none;display:inline-flex;align-items:center;gap:3px;
   height:28px;padding:0 10px;border-radius:999px;cursor:pointer;color:#4c6486;
   font-size:12px;user-select:none}
 .gt-worktree-more>summary::-webkit-details-marker{display:none}
-.gt-worktree-more>summary::after{content:'▾';font-size:10px;line-height:1}
+.gt-worktree-more>summary::after{content:'▾';width:auto;height:auto;border:0;margin-left:2px;rotate:0deg;font-size:10px;line-height:1}
 .gt-worktree-more[open]>summary{background:#e7f0ff;color:#285cae}
 .gt-worktree-more[open]>summary::after{rotate:180deg}
-.gt-worktree-more-menu{display:flex;align-items:center;gap:4px;flex-wrap:wrap;padding:3px;
-  border-radius:12px;background:#eef4fde8}
+.gt-worktree-more-menu{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:4px 0 0;
+  border-radius:0;background:transparent}
 .gt-worktree-more-menu .lg-button{box-shadow:none!important;background:#ffffffd9!important}
 .gt-worktree-tools{margin-top:10px;justify-content:flex-start}
 .gt-worktree-batchbar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px}
-.gt-worktree-selectall{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--navy)}
-.gt-worktree-select{display:inline-flex;align-items:center;gap:5px;font-size:11px;color:#5a708c;cursor:pointer}
+.gt-worktree-selectall{display:inline-flex;align-items:center;gap:7px;flex:none;white-space:nowrap;font-size:12.5px;line-height:1.4;color:var(--navy);cursor:pointer;user-select:none}
+.gt-worktree-select{display:inline-flex;align-items:center;gap:6px;width:fit-content;white-space:nowrap;font-size:12px;line-height:1.4;color:#526b8c;cursor:pointer;user-select:none;margin-bottom:2px}
 .gt-worktree-batchbar .gt-danger{color:#a13e32}
 .gt-worktree-batch-list{display:grid;gap:5px;max-height:180px;overflow:auto;padding:8px 10px;
   border-radius:10px;background:#ffffffb8;border:1px solid #e3ecf8}
@@ -1235,7 +1238,7 @@
 .gt-conflict-detail{display:grid;gap:9px;padding-top:3px}
 .gt-conflict-detail-head{display:flex;align-items:center;justify-content:space-between;gap:10px}
 .gt-conflict-detail-head>strong{font-size:13px;color:#245bb7;overflow-wrap:anywhere}
-.gt-conflict-file-actions{display:flex;gap:5px;flex-wrap:wrap}
+.gt-conflict-file-actions{display:flex;gap:8px;flex-wrap:wrap}
 .gt-three-way{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
 .gt-three-way section{display:grid;gap:5px;min-width:0}
 .gt-three-way h4{margin:0;font-size:11px;font-weight:600;color:#5d7492;letter-spacing:.02em}
@@ -1315,7 +1318,7 @@
 .gt-integrate-meta{display:grid;gap:2px;min-width:0}
 .gt-integrate-meta b{font-size:12px;color:var(--navy);overflow-wrap:anywhere}
 .gt-integrate-meta small{font-size:10px;color:#667a95;overflow-wrap:anywhere}
-.gt-integrate-controls{display:flex;align-items:center;gap:4px;flex-wrap:wrap;justify-content:flex-end}
+.gt-integrate-controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end}
 .gt-integrate-controls .fp-choice{width:150px}
 .gt-integrate-shared{color:#8a632a;font-size:11px}
 
@@ -1344,7 +1347,7 @@
 .gt-agent-card-title small{font-size:10px;color:#667a95}
 .gt-agent-dot{width:7px;height:7px;flex:none;border-radius:50%;background:#8ba2bc}
 .gt-agent-card.ready .gt-agent-dot{background:#4f8f6b;box-shadow:0 0 0 3px #e4f3e8}
-.gt-agent-card-actions{display:flex;align-items:center;gap:4px;flex-wrap:wrap;
+.gt-agent-card-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;
   justify-content:flex-end;margin-left:auto}
 .gt-agent-note{display:grid;gap:3px;font-size:10px;color:#5d7492}
 .gt-agent-note input{
@@ -1705,6 +1708,7 @@
 .github-pr-file-card>.github-pr-file-row{
   grid-template-columns:minmax(0,1fr) auto auto auto auto;border-radius:0;
 }
+.fp-shell .github-pr-file-card>summary.github-pr-file-row::after{content:none;display:none}
 .github-pr-file-toggle{
   padding:2px 6px;border-radius:6px;background:#eef4fb;color:#37649d;
   font-size:9.5px;white-space:nowrap;
@@ -1913,6 +1917,7 @@
 .collab-map-children li details{width:100%;min-width:0;overflow-wrap:anywhere}
 .collab-map-children li summary{cursor:pointer;display:flex;align-items:center;gap:10px}
 .collab-map-children li summary::before{content:'›';font-size:18px;color:#3566ad}
+.fp-shell .collab-map-children li summary::after{content:none;display:none}
 .collab-map-children li details[open]>summary::before{transform:rotate(90deg)}
 .collab-map-children li summary strong{flex:1;min-width:0}
 .collab-map-children li pre{white-space:pre-wrap;max-height:340px;overflow:auto;font:inherit;line-height:1.65;background:#ffffffa8;border-radius:8px;padding:12px}
@@ -1965,8 +1970,8 @@
 .cm-canvas{overflow:hidden;padding:0;display:flex;flex-direction:column}
 .cm-canvas header,.cm-canvas footer{padding:12px 15px;flex-wrap:wrap}
 .cm-canvas h2{margin:0 auto 0 0}
-.cm-controls{gap:2px;border:1px solid #d8e4f2;border-radius:11px;padding:2px;background:white}
-.cm-controls button,.cm-guide button{border:0;cursor:pointer;color:#294366;font:inherit;background:transparent;padding:4px 9px;border-radius:8px}
+.cm-controls{gap:6px;border:1px solid #d8e4f2;border-radius:12px;padding:4px;background:white}
+.cm-controls button:not([class*="lg-"]),.cm-guide button:not([class*="lg-"]){border:0;cursor:pointer;color:#294366;font:inherit;background:transparent;padding:4px 9px;border-radius:8px}
 .cm-controls button:hover,.cm-guide button:hover{background:#e3efff;color:#1758bb}
 .cm-controls button:disabled{opacity:.4}
 .cm-viewport{container-type:inline-size;height:clamp(285px,42vh,570px);overflow:auto;cursor:grab;touch-action:pan-x pan-y;user-select:none;background:radial-gradient(#bdcde4 1px,transparent 1.2px) 0 0/18px 18px,#edf4fd99;border-block:1px solid #dbe6f4}
@@ -2129,10 +2134,10 @@
 .gt-card-owner span{font-size:12px;font-weight:500;color:#4a6485}
 .gt-card-owner small{font-size:11px;color:#6b809a;overflow-wrap:anywhere}
 .gt-card-more-actions{
-  display:flex;align-items:center;gap:6px;flex-wrap:wrap;
-  padding:6px;min-width:0;
-  border:1px solid rgba(117,145,184,.2);border-radius:12px;
-  background:rgba(234,242,255,.46);
+  display:flex;align-items:center;gap:8px;flex-wrap:wrap;
+  padding:8px 0 2px;min-width:0;
+  border:0;border-top:1px solid rgba(117,145,184,.18);border-radius:0;
+  background:transparent;
 }
 .gt-card-more-actions button,.gt-card-more-actions .lg-button{
   display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;

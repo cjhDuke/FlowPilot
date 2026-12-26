@@ -559,16 +559,24 @@
 
 .fp-guide-faq-list summary::-webkit-details-marker { display: none; }
 
-.fp-guide-faq-list summary::after {
+.fp-shell .fp-guide-faq-list summary::after {
   position: absolute;
   top: 50%;
   right: 14px;
+  width: auto;
+  height: auto;
+  border: 0;
+  margin-left: 0;
+  rotate: 0deg;
   color: #4772b6;
   content: "＋";
   transform: translateY(-50%);
 }
 
-.fp-guide-faq-list details[open] summary::after { content: "−"; }
+.fp-shell .fp-guide-faq-list details[open] summary::after {
+  rotate: 0deg;
+  content: "−";
+}
 
 .fp-guide-faq-list details p {
   margin: 0;

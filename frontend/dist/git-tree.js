@@ -4733,40 +4733,73 @@ export function createGitTree(React, glass, request, Choice) {
     }, label)
     return h('section', {className: 'git-view'},
       h('header', {className: 'git-view-head'},
-        h('div', {className: 'git-repo-line'},
-          h('h1', {className: 'git-repo-title', title: path || ''}, repoName),
-          topo && h('span', {className: 'git-integration'},
-            h(Choice, {items: integrationItems, value: integration,
-              onValueChange: chooseIntegration, 'aria-label': '集成分支'})),
-          head && h('span', {className: 'git-head'},
-            head.detached ? `detached · ${head.short}` : head.branch || '空仓库'),
-          topo?.upstream && h('span', {className: 'git-upstream'},
-            `上游 ${topo.upstream} · ↑${topo.ahead} ↓${topo.behind}`),
-          upstreamHint && h('button', {type: 'button', className: 'git-upstream-update',
-            title: `${upstreamUpdate?.remote_changed ? `远端 ${upstreamUpdate.short} · ` : ''}`
-              + `本地跟踪 ${upstreamHint.upstream_short || '未获取'} · origin/main `
-              + `${upstreamHint.origin_short || '未获取'} · 本地 main `
-              + `${upstreamHint.local_short || '未获取'}，点击前往 Fork 同步`,
-            onClick: () => openGitHub('fork', {branch: 'main'})},
-          'upstream/main 提示 · ', h('span', null,
-            upstreamUpdateSummary(upstreamHint))),
-          topo && h('span', {className: 'git-dirty' + (topo.dirty ? ' on' : '')},
-            topo.dirty ? `${topo.dirty} 改动` : '干净'),
-          topo?.worktrees?.length > 0 && h('span', {className: 'git-upstream git-worktree-count'},
-            `${topo.worktrees.length} 工作树`)),
-        h('div', {className: 'git-view-tools'},
+        h('div', {className: 'git-view-head-top'},
+          h('div', {className: 'git-repo-line'},
+            h('h1', {className: 'git-repo-title', title: path || ''}, repoName),
+            topo && h('span', {className: 'git-integration'},
+              h(Choice, {items: integrationItems, value: integration,
+                onValueChange: chooseIntegration, 'aria-label': '集成分支'})),
+            head && h('span', {className: 'git-head'},
+              head.detached ? `detached · ${head.short}` : head.branch || '空仓库'),
+            topo?.upstream && h('span', {className: 'git-upstream'},
+              `上游 ${topo.upstream} · ↑${topo.ahead} ↓${topo.behind}`),
+            upstreamHint && h('button', {type: 'button', className: 'git-upstream-update',
+              title: `${upstreamUpdate?.remote_changed ? `远端 ${upstreamUpdate.short} · ` : ''}`
+                + `本地跟踪 ${upstreamHint.upstream_short || '未获取'} · origin/main `
+                + `${upstreamHint.origin_short || '未获取'} · 本地 main `
+                + `${upstreamHint.local_short || '未获取'}，点击前往 Fork 同步`,
+              onClick: () => openGitHub('fork', {branch: 'main'})},
+            'upstream/main 提示 · ', h('span', null,
+              upstreamUpdateSummary(upstreamHint))),
+            topo && h('span', {className: 'git-dirty' + (topo.dirty ? ' on' : '')},
+              topo.dirty ? `${topo.dirty} 改动` : '干净'),
+            topo?.worktrees?.length > 0 && h('span', {className: 'git-upstream git-worktree-count'},
+              `${topo.worktrees.length} 工作树`)),
           h(SegmentedControl, {className: 'git-view-switch', items: [
             {value: 'topology', label: '开发拓扑'},
             {value: 'history', label: '提交历史'},
           ], value: mode, onValueChange: value => {
             actionsRef.current?.closeView?.()
             setMode(value)
-          }}),
+          }})),
+        h('div', {className: 'git-view-tools'},
+          btn('刷新', triggerRefresh, {
+            size: 'sm', className: 'git-secondary-btn',
+            loading: refreshing, disabled: refreshing,
+            title: '刷新 Git 信息',
+          }),
+          btn('Fetch', () => actionsRef.current?.openFetch?.(), {
+            size: 'sm', className: 'git-secondary-btn',
+          }),
+          btn('同步分支', () => actionsRef.current?.openSync?.(), {
+            size: 'sm', className: 'git-secondary-btn',
+            title: '本地分支与远程分支自动同步，分叉时停止',
+          }),
+          actions.forkReady && btn('Fork 同步', () => actionsRef.current?.openForkSync?.(), {
+            size: 'sm', className: 'git-secondary-btn',
+            title: '将上游仓库同步到个人 Fork（upstream → origin），仅快进，不强推',
+          }),
+          actions.forkReady && btn(actions.mainSyncBusy ? '同步 main 中…' : '一键同步 main',
+            () => actionsRef.current?.openMainSync?.(), {
+              size: 'sm', className: 'git-secondary-btn',
+              disabled: !!actions.mainSyncBusy,
+              title: '将 upstream/main 快进同步到 origin/main 与本地 main，不强推、不 reset',
+            }),
+          btn('工作树', () => actionsRef.current?.openWorktrees?.(), {
+            size: 'sm', className: 'git-secondary-btn',
+          }),
+          btn('提交', () => actionsRef.current?.openCommit?.(), {
+            variant: 'filled', size: 'sm', className: 'git-primary-btn',
+          }),
+          btn('Push', () => actionsRef.current?.openPush?.(), {
+            size: 'sm', className: 'git-secondary-btn',
+            title: '推送当前分支到远端',
+          }),
           btn(prNeedsUpstream ? '配置原始仓库'
             : githubStatus?.connected && githubStatus.repository && openGithubPullCount
               ? `PR · ${openGithubPullCount}` : 'PR',
           () => openGitHub('list'),
-          {size: 'md',
+          {size: 'sm',
             className: 'gt-pr-trigger git-secondary-btn'
               + (githubStatus?.connected && githubStatus.repository ? ' on' : '')
               + (prNeedsUpstream ? ' setup' : ''),
@@ -4775,54 +4808,26 @@ export function createGitTree(React, glass, request, Choice) {
               : githubStatus?.connected && githubStatus.repository
                 ? '查看 Pull Requests 或创建新的 PR'
                 : '配置 GitHub 并管理 Pull Request'}),
-          mode === 'topology'
-            ? btn('提交', () => actionsRef.current?.openCommit?.(), {
-              variant: 'filled', size: 'md', className: 'git-primary-btn',
-            })
-            : btn('刷新', triggerRefresh, {
-              variant: 'filled', size: 'md', className: 'git-primary-btn',
-              loading: refreshing, disabled: refreshing,
+          btn(actions.conflictLabel || '冲突处理',
+            () => actionsRef.current?.openConflicts?.(), {
+              size: 'sm',
+              className: 'git-secondary-btn' + (actions.conflictActive ? ' gt-alert' : ''),
             }),
-          h('button', {
-            type: 'button', className: 'git-more-btn', ref: moreTrigger, onClick: openMore,
-            'aria-label': '更多 Git 操作', 'aria-haspopup': 'menu', 'aria-expanded': moreOpen,
-            title: '更多 Git 操作',
-          }, icons.more))),
-      moreMenuMotion.present && h('div', {
-        ref: node => { moreMenu.current = node; moreMenuMotion.ref.current = node },
-        className: 'gt-context-menu git-more-menu', role: 'menu',
-        'aria-label': '更多 Git 操作', onKeyDown: onMenuKey,
-        style: {left: morePos.left, top: morePos.top, maxHeight: morePos.maxHeight,
-          ...(moreMenuMotion.exiting ? {pointerEvents: 'none'} : null)},
-      },
-        menuItem('提交…', () => actionsRef.current?.openCommit?.()),
-        menuItem('刷新 Git 信息', triggerRefresh, {disabled: refreshing}),
-        menuItem('Fetch…', () => actionsRef.current?.openFetch?.()),
-        menuItem('Push…', () => actionsRef.current?.openPush?.(),
-          {title: '推送当前分支到远端'}),
-        menuItem('同步分支…', () => actionsRef.current?.openSync?.(),
-          {title: '本地分支与远程分支自动同步，分叉时停止'}),
-        actions.forkReady && menuItem('Fork 同步', () => actionsRef.current?.openForkSync?.(),
-          {title: '将上游仓库同步到个人 Fork（upstream → origin），仅快进，不强推'}),
-        actions.forkReady && menuItem(actions.mainSyncBusy ? '同步 main 中…' : '一键同步 main',
-          () => actionsRef.current?.openMainSync?.(), {
-            disabled: !!actions.mainSyncBusy,
-            title: '将 upstream/main 快进同步到 origin/main 与本地 main，不强推、不 reset',
+          btn('批量操作', () => actionsRef.current?.openBatch?.(), {
+            size: 'sm', className: 'git-secondary-btn',
           }),
-        menuItem('工作树…', () => actionsRef.current?.openWorktrees?.()),
-        h('hr', {className: 'gt-menu-sep', role: 'separator'}),
-        menuItem(actions.conflictLabel || '冲突处理',
-          () => actionsRef.current?.openConflicts?.(),
-          {className: 'gt-menu-item' + (actions.conflictActive ? ' gt-alert' : '')}),
-        menuItem('批量操作…', () => actionsRef.current?.openBatch?.()),
-        menuItem('操作记录', () => actionsRef.current?.openLogs?.()),
-        menuItem('交接信息', () => actionsRef.current?.copyHandoff?.()),
-        h('hr', {className: 'gt-menu-sep', role: 'separator'}),
-        menuItem(actions.viewAdjusted ? (actions.viewLabel || '视图设置') : '视图设置',
-          () => actionsRef.current?.openView?.(moreTrigger.current), {
-            className: 'gt-menu-item gt-view-trigger' + (actions.viewAdjusted ? ' gt-filter-on' : ''),
-            title: '统一设置关注分支、提交范围和拓扑精简',
-          })),
+          btn('操作记录', () => actionsRef.current?.openLogs?.(), {
+            size: 'sm', className: 'git-secondary-btn',
+          }),
+          btn('交接信息', () => actionsRef.current?.copyHandoff?.(), {
+            size: 'sm', className: 'git-secondary-btn',
+          }),
+          btn(actions.viewAdjusted ? (actions.viewLabel || '视图设置') : '视图设置',
+            event => actionsRef.current?.openView?.(event?.currentTarget), {
+              size: 'sm',
+              className: 'git-secondary-btn gt-view-trigger' + (actions.viewAdjusted ? ' gt-filter-on' : ''),
+              title: '统一设置关注分支、提交范围和拓扑精简',
+            }))),
       error && h('p', {className: 'git-error', role: 'alert'}, error),
       notice && h('p', {className: 'git-notice', role: 'status'}, notice),
       busy && !topo && h('p', {className: 'git-empty'}, '正在读取仓库拓扑…'),

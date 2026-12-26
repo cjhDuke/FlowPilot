@@ -2170,7 +2170,7 @@ button.ma-subtask-event-main { cursor: pointer; }
 }
 
 
-.ma-cli-defaults{font-size:12px;color:#55738d;padding:7px 10px}.ma-cli-override{display:grid;gap:7px;padding:10px;border:1px solid rgba(119,174,216,.28);border-radius:12px;background:rgba(238,248,255,.7)}.ma-cli-override input{min-width:0;width:100%;box-sizing:border-box;border:1px solid rgba(89,153,210,.3);border-radius:8px;padding:8px 10px;font:inherit}.ma-model-chips{display:flex;flex-wrap:wrap;gap:6px}.ma-model-chips button{border:1px solid rgba(89,153,210,.25);border-radius:999px;background:rgba(230,244,255,.72);color:#326286;padding:4px 9px;font:inherit;font-size:12px;cursor:pointer}
+.ma-cli-defaults{font-size:12px;color:#55738d;padding:7px 10px}.ma-cli-override{display:grid;gap:7px;padding:10px;border:1px solid rgba(119,174,216,.28);border-radius:12px;background:rgba(238,248,255,.7)}.ma-cli-override input:not([type=checkbox]):not([type=radio]){min-width:0;width:100%;box-sizing:border-box;border:1px solid rgba(89,153,210,.3);border-radius:8px;padding:8px 10px;font:inherit}.ma-model-chips{display:flex;flex-wrap:wrap;gap:6px}.ma-model-chips button{border:1px solid rgba(89,153,210,.25);border-radius:999px;background:rgba(230,244,255,.72);color:#326286;padding:4px 9px;font:inherit;font-size:12px;cursor:pointer}
 
 .ma-release { display: flex; gap: 12px; align-items: center; justify-content: space-between; flex-wrap: wrap; font-size: 13px; }
 .ma-release p { margin: 4px 0; color: #536c91; }
@@ -2223,7 +2223,7 @@ button.ma-subtask-event-main { cursor: pointer; }
 .ma-commit-warning{margin-bottom:14px;padding:11px 13px;border:1px solid #efc36a;border-radius:10px;background:#fff8e8;color:#6d4c08;font-size:13px;line-height:1.55}
 .ma-commit-warning strong{display:block;margin-bottom:3px;color:#754600}
 .ma-commit-warning p{margin:0 0 9px}
-.ma-commit-warning label{display:flex;align-items:center;gap:8px;font-weight:600;cursor:pointer}
+.ma-commit-warning label{display:flex;align-items:center;gap:8px;white-space:nowrap;font-weight:600;cursor:pointer}
 .ma-commit-warning input{width:auto;margin:0}
 .ma-accept-row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 .ma-accepted-card{padding:12px 14px;border:1px solid #b7e4c7;border-radius:12px;background:#f2fbf4;color:#285b39}
@@ -2272,10 +2272,10 @@ button.ma-subtask-event-main { cursor: pointer; }
 .ma-session-info, .ma-setup {
   border-radius:18px; border:1px solid #d2e0f2; background:#ffffffcf; box-shadow:0 9px 28px #315d9009;
 }
-.ma-session-info summary { cursor:pointer; padding:15px 20px; font-size:16px; font-weight:600; color:#28466d }
+.ma-session-info summary { display:flex; align-items:center; gap:10px; cursor:pointer; padding:15px 20px; font-size:16px; font-weight:600; color:#28466d }
 .ma-session-info summary span {
-  display:inline-block; vertical-align:bottom; margin-left:16px; font-size:15px; font-weight:400; color:#586f90;
-  white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:calc(100% - 160px)
+  flex:1; min-width:0; margin-left:4px; font-size:15px; font-weight:400; color:#586f90;
+  white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
 }
 .ma-session-info[open] summary span { display:none }
 .ma-session-info .ma-context-grid { padding:0 18px 16px; gap:12px }
@@ -3125,7 +3125,7 @@ button.ma-subtask-event-main { cursor: pointer; }
   box-shadow: 0 12px 32px rgba(27, 56, 96, .14);
 }
 
-.ma-head-more-menu button,
+.ma-head-more-menu button:not([class*="lg-"]),
 .ma-head-more-menu .ma-menu-item {
   display: flex;
   align-items: center;
@@ -3146,13 +3146,13 @@ button.ma-subtask-event-main { cursor: pointer; }
   cursor: pointer;
 }
 
-.ma-head-more-menu button:hover:not(:disabled),
+.ma-head-more-menu button:not([class*="lg-"]):hover:not(:disabled),
 .ma-head-more-menu .ma-menu-item:hover:not(:disabled) {
   background: var(--ma-blue-soft, #eaf2ff);
   color: var(--ma-blue, #2563eb);
 }
 
-.ma-head-more-menu button:disabled,
+.ma-head-more-menu button:not([class*="lg-"]):disabled,
 .ma-head-more-menu .ma-menu-item:disabled {
   opacity: .45;
   cursor: default;
@@ -3200,16 +3200,16 @@ button.ma-subtask-event-main { cursor: pointer; }
   align-items: center;
   flex-wrap: wrap;
   justify-content: flex-end;
-  gap: 8px;
+  gap: 10px;
   flex: none;
   margin-left: auto;
-  padding: 4px 6px;
-  border: 1px solid rgba(117, 145, 184, .24);
-  border-radius: 999px;
-  background: rgba(255, 255, 255, .64);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .86), 0 2px 8px rgba(44, 78, 121, .06);
-  -webkit-backdrop-filter: blur(14px) saturate(1.45);
-  backdrop-filter: blur(14px) saturate(1.45);
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
 }
 
 .ma-welcome-actions {

@@ -293,7 +293,7 @@
 }
 .model-multi-actions {
   display: flex;
-  gap: 4px;
+  gap: 8px;
 }
 .model-multi-action {
   border: 0;
@@ -398,10 +398,11 @@
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.05);
   transition: all 0.2s ease;
 }
-.fp-top-actions button {
+.fp-top-actions button:not([class*="lg-"]) {
   background: rgba(255, 255, 255, 0.8);
   backdrop-filter: blur(8px);
   border: 1px solid var(--border-color, #e5e7eb);
+  border-radius: 999px;
 }
 .fp-inline-notice {
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.03);

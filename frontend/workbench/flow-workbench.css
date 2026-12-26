@@ -561,6 +561,7 @@ body.fp-preview:has(.fw-app), body.is-embedded:has(.fw-app) { overflow: hidden; 
   height: 100vh;
   max-height: 100vh;
   overflow-y: auto;
+  border-radius: 22px 0 0 22px;
   background: #f8fbff;
   border-left: 1px solid rgba(255, 255, 255, 0.9);
   box-shadow: -12px 0 36px rgba(15, 23, 42, 0.16);

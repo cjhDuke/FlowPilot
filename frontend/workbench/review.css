@@ -1438,9 +1438,10 @@
 }
 
 .fp-maint-checkbox-label {
-  display: flex;
+  display: inline-flex;
   align-items: center;
   gap: 8px;
+  white-space: nowrap;
   cursor: pointer;
   font-size: 13px;
   color: #334155;

@@ -94,8 +94,8 @@
 .ca-review-head strong { display: block; font-size: 15px }
 .ca-review-head small, .ca-review-launch small { display: block; margin-top: 2px; color: #58728f }
 .ca-review-block {
-  margin-top: 12px; padding: 12px 14px; border: 1px solid #d7e8df;
-  border-radius: 9px; background: rgba(255,255,255,.78);
+  margin-top: 12px; padding: 12px 14px; border: 0;
+  border-radius: 10px; background: rgba(255,255,255,.72);
 }
 .ca-review-block h3 { margin: 0 0 6px; font-size: 13px; color: #214f44 }
 .ca-review-block p { margin: 0; white-space: pre-wrap; line-height: 1.65 }
@@ -137,7 +137,8 @@
 .ca-info pre { white-space: pre-wrap; overflow-wrap: anywhere }
 .ca-fold { color: #37516e; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere }
 .ca-fold + .ca-fold { border-top: 1px solid #e9eef5 }
-.ca-fold > summary { cursor: pointer; padding: 8px 2px; font-weight: 550; color: #274466 }
+.ca-fold > summary { cursor: pointer; list-style: none; display: flex; align-items: center; gap: 6px; padding: 8px 2px; font-weight: 550; color: #274466 }
+.ca-fold > summary::-webkit-details-marker { display: none }
 .ca-fold > summary:hover { color: #265fba }
 .ca-fold > summary::marker { color: #7e94af; font-size: 11px }
 .ca-fold > summary span { margin-left: 12px; font-weight: 400; color: #58728f }
@@ -145,7 +146,7 @@
 .ca-fold p { margin: 4px 0 8px; white-space: pre-wrap }
 .ca-fold.ca-warning > summary, .ca-fold.ca-warning > summary span { color: #a54d08 }
 .ca-fold .ca-actions { margin: 8px 0 }
-.ca-fold input { border: 1px solid #cad6e6; min-width: 0; border-radius: 8px; padding: 7px 10px }
+.ca-fold input:not([type=checkbox]):not([type=radio]) { border: 1px solid #cad6e6; min-width: 0; border-radius: 8px; padding: 7px 10px }
 .ca-detail .ca-chat { margin: 0; gap: 0 }
 .ca-chat .ma-panel-head { padding: 12px 0 4px; border-top: 1px solid #e0e8f1 }
 .ca-chat .ca-thread { min-height: 0; padding: 8px 0; gap: 8px; background: none }
@@ -210,17 +211,16 @@
 .ca-batch-option {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
+  white-space: nowrap;
   color: #4d6787;
   font-size: 12px;
   cursor: pointer;
 }
 
 .ca-batch-option input {
-  width: 15px;
-  height: 15px;
+  flex: none;
   margin: 0;
-  accent-color: #265fba;
 }
 
 .ca-integration-tree {
