@@ -79,6 +79,13 @@ export function defaultSyncBranch(localBranches = [], fallback = '') {
     ? 'main' : (fallback || localBranches[0] || '')
 }
 
+export function topologyBranch(data, branch) {
+  if (!data || !branch) return null
+  return (data.all_lanes || []).find(row => row.branch === branch)
+    || (data.lanes || []).find(row => row.branch === branch)
+    || (data.primary?.branch === branch ? data.primary : null)
+}
+
 export function preferredRepoPath(stored = '', recent = []) {
   return typeof stored === 'string' && stored.trim()
     ? stored.trim() : (Array.isArray(recent) ? recent[0] || '' : '')
@@ -1009,6 +1016,16 @@ export function createGitTree(React, glass, request, Choice) {
           h('text', {x: labelX, y: labelY + 4, textAnchor: 'middle'}, link.label)))
     }
 
+    function openBranchMenu(branch, event) {
+      event.preventDefault()
+      event.stopPropagation()
+      const rect = event.currentTarget.getBoundingClientRect()
+      const contextual = event.type === 'contextmenu'
+      const x = contextual ? event.clientX : rect.left
+      const y = contextual ? event.clientY : rect.bottom + 4
+      onContext({type: 'branch', branch, x, y})
+    }
+
     function node(n) {
       if (n.folded) return h('button', {key: n.sha, className: 'gt-fold',
         style: {left: x(n), top: y(n), '--track': n.color},
@@ -1043,8 +1060,19 @@ export function createGitTree(React, glass, request, Choice) {
         label.length > 0 && h('span', {className: 'gt-pin'},
           refSummary.names.length > 0
             ? h('span', {className: 'gt-pin-refs'},
-              ...refSummary.names.map(name => h('b', {key: name,
-                className: refByName.get(name)?.group || 'branch'}, name)),
+              ...refSummary.names.map(name => {
+                const group = refByName.get(name)?.group || 'branch'
+                if (group !== 'branch') {
+                  return h('b', {key: name, className: group}, name)
+                }
+                return h('button', {
+                  key: name, type: 'button', className: 'gt-pin-ref',
+                  title: `操作分支 ${name}`, 'aria-label': `操作分支 ${name}`,
+                  'aria-haspopup': 'menu',
+                  onClick: event => openBranchMenu(name, event),
+                  onContextMenu: event => openBranchMenu(name, event),
+                }, h('b', {className: group}, name))
+              }),
               refSummary.extra > 0 && h('small', null, `另有 ${refSummary.extra} 个引用`))
             : h('b', null, '分离 HEAD'),
           trees.length > 0 && h('small', {className: 'gt-pin-trees'}, trees.join(' · '))),
@@ -3187,8 +3215,7 @@ export function createGitTree(React, glass, request, Choice) {
           }))
       } else if (menu.type === 'branch') {
         menuLabel = '分支操作菜单'
-        const lane = data.lanes.find(row => row.branch === menu.branch)
-          || (data.primary?.branch === menu.branch ? data.primary : null)
+        const lane = topologyBranch(data, menu.branch)
         if (!lane) return null
         const branchPrs = githubPulls.filter(pr => pr.state === 'open'
           && !pr.merged && pr.head?.ref === lane.branch
