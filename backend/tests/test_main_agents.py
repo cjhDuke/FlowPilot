@@ -543,6 +543,8 @@ def test_main_agent_delegates_subtask_dynamically_and_injects_ledger(tmp_path, m
     )
     assert timeline["task_states"][task["id"]]["status"] == "done"
     assert timeline["task_states"][task["id"]]["title"] == "拆解实施步骤"
+    assert timeline["task_states"][task["id"]]["task_type"] == "requirement_planning"
+    assert timeline["task_states"][task["id"]]["task_title"] == "需求规划与拆解"
     with client.app.state.connect() as conn:
         conn.executemany(
             "INSERT INTO wb_main_agent_event(id,agent_id,task_id,kind,created) VALUES(?,?,?,?,?)",
@@ -563,6 +565,7 @@ def test_main_agent_delegates_subtask_dynamically_and_injects_ledger(tmp_path, m
     assert client.get(path.replace(agent["id"], "wrong-agent")).status_code == 404
     assert task["title"] == "拆解实施步骤"
     assert task["task_type"] == "requirement_planning"
+    assert task["task_title"] == "需求规划与拆解"
     assert task["status"] == "done"
     assert task["executor_id"] == "child-cli"
     assert task["executor_kind"] == "cli"
@@ -772,9 +775,14 @@ def test_research_summary_waits_for_all_results_and_preserves_failures(monkeypat
     result = wait("a", "b")
     assert "600 字" in result["next"]
     assert result["tasks"][0]["result"] == "app.jsx:79"
+    assert result["tasks"][0]["task_type"] == "code_research"
+    assert result["tasks"][0]["task_title"] == "代码调研"
+    assert result["tasks"][1]["task_title"] == "代码调研"
     assert result["tasks"][1]["error"] == "读取超时"
     rows[1].update(task_type="implementation_general")
-    assert "next" not in wait("a", "b")
+    updated = wait("a", "b")
+    assert "next" not in updated
+    assert updated["tasks"][1]["task_title"] == "后端 / 通用实现"
 
 
 def test_code_subtask_requires_explicit_feature_scope(tmp_path):

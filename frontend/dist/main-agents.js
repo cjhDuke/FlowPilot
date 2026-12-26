@@ -145,6 +145,13 @@ export function currentSubtaskStatus(task, messages = []) {
   return 'queued'
 }
 
+export function subtaskTypeLabel(task = {}) {
+  const taskType = task?.task_type == null ? '' : String(task.task_type).trim()
+  if (!taskType) return '未分类'
+  const taskTitle = task?.task_title == null ? '' : String(task.task_title).trim()
+  return taskTitle || taskType
+}
+
 export function groupSubtaskStatusMessages(messages = []) {
   const groups = new Map()
   for (const [index, message] of messages.entries()) {
@@ -323,7 +330,17 @@ export function indexSubtaskTasks(tasks = [], taskStates = {}) {
     .filter(task => task?.id)
     .map(task => [String(task.id), task]))
   for (const [id, state] of Object.entries(taskStates || {})) {
-    if (!index.has(id) && state) index.set(id, {...state, id})
+    if (!state) continue
+    const existing = index.get(id)
+    if (!existing) {
+      index.set(id, {...state, id})
+      continue
+    }
+    const merged = {...state, ...existing, id}
+    for (const key of ['task_type', 'task_title']) {
+      if (!String(existing[key] || '').trim() && String(state[key] || '').trim()) merged[key] = state[key]
+    }
+    index.set(id, merged)
   }
   return index
 }
@@ -1237,6 +1254,7 @@ export function createMainAgents(React, glass, Choice) {
       ...content)
     const displayed = events.slice(-visible)
     const failures = failedEvents(events).size
+    const typeLabel = subtaskTypeLabel(snapshot)
     const activityDigest = [
       activitySummary.commands.length > 0 && `${activitySummary.commands.length} 条命令`,
       activitySummary.images.length > 0 && `${activitySummary.images.length} 张图像`,
@@ -1245,7 +1263,9 @@ export function createMainAgents(React, glass, Choice) {
     return h('main', {className: 'ma-workspace ma-child-thread', 'aria-label': '子 Agent 会话'},
       h('header', {className: 'ma-child-header'},
         h(Button, {type: 'button', size: 'sm', onClick: close}, '← 返回主会话'),
-        h('h2', null, snapshot.title), h(StatusBadge, {agent: snapshot})),
+        h('h2', null, snapshot.title),
+        h('span', {className: 'ma-subtask-type', title: typeLabel}, typeLabel),
+        h(StatusBadge, {agent: snapshot})),
       h('section', {className: 'ma-panel ma-chat-panel'},
         h('div', {className: 'ma-child-meta'},
           h('strong', null, '子 Agent'),
@@ -1686,6 +1706,10 @@ export function createMainAgents(React, glass, Choice) {
     const meta = message.metadata || {}
     const status = currentSubtaskStatus(task, [message])
     const title = task?.title || meta.title || '子任务'
+    const typeLabel = subtaskTypeLabel({
+      task_type: task?.task_type || meta.task_type,
+      task_title: task?.task_title || meta.task_title,
+    })
     const executor = task?.executor_name || task?.executor_id
       || meta.executor_name || meta.executor_id || ''
     const error = ['failed', 'error', 'timeout'].includes(status)
@@ -1720,6 +1744,7 @@ export function createMainAgents(React, glass, Choice) {
     const body = h(React.Fragment, null,
       h('span', {className: 'ma-subtask-event-actor'}, '子 Agent'),
       h('strong', null, title),
+      h('span', {className: 'ma-subtask-type', title: typeLabel}, typeLabel),
       h('span', {className: 'ma-task-status'}, statusOf({status}).label),
       executor && h('span', {className: 'ma-subtask-event-executor'}, executor),
       task && h('span', {className: 'ma-trace-link'}, '打开会话 ›'))
@@ -3714,7 +3739,9 @@ export function createMainAgents(React, glass, Choice) {
                     h('button', {type: 'button', key: task.id, className: 'ma-child-link',
                       'aria-current': trace?.id === task.id ? 'true' : undefined,
                       onClick: () => openThread(task.id), title: task.title},
-                      h('span', null, task.title), h(StatusBadge, {agent: task}))))))
+                      h('span', null, task.title),
+                      h('span', {className: 'ma-subtask-type', title: subtaskTypeLabel(task)}, subtaskTypeLabel(task)),
+                      h(StatusBadge, {agent: task}))))))
               : h('div', {className: 'ma-empty'},
                   h('strong', null, showArchived ? '还没有已归档会话' : '还没有主 Agent'),
                   h('p', null, showArchived

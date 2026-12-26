@@ -71,6 +71,13 @@ export function normalizeSubTaskState(task) {
   return { tone: 'idle', label: '空闲' };
 }
 
+export function subtaskTypeLabel(task) {
+  const taskType = task?.task_type == null ? '' : String(task.task_type).trim();
+  if (!taskType) return '未分类';
+  const taskTitle = task?.task_title == null ? '' : String(task.task_title).trim();
+  return taskTitle || taskType;
+}
+
 /**
  * Normalizes conflict session state.
  */

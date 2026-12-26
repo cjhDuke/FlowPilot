@@ -4,6 +4,7 @@ import {
   normalizeMainState,
   normalizeSubTaskState,
   normalizeConflictState,
+  subtaskTypeLabel,
   matchRelatedConflicts,
   buildOverviewGraph,
   buildFocusedFlowGraph,
@@ -11,6 +12,13 @@ import {
   calculateInitialViewport,
   getGraphBounds,
 } from './layout.js';
+
+test('subtaskTypeLabel prefers backend title and degrades safely', () => {
+  assert.equal(subtaskTypeLabel({ task_type: 'code_research', task_title: '代码调研' }), '代码调研');
+  assert.equal(subtaskTypeLabel({ task_type: 'future_custom_type' }), 'future_custom_type');
+  assert.equal(subtaskTypeLabel({}), '未分类');
+  assert.equal(subtaskTypeLabel({ task_type: ' ', task_title: ' ' }), '未分类');
+});
 
 test('normalizeMainState correctly classifies states', () => {
   assert.deepEqual(normalizeMainState({ status: 'running' }), { tone: 'running', label: '执行中' });
