@@ -7910,7 +7910,11 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                 repo = repo or kanban.get_board_settings(conn)["repo"]
                 remote = kanban.board_github_remote(conn, repo)
                 synced = github_issues.update_issue(
-                    conn, repo, {**current, "status": status}, remote=remote,
+                    conn,
+                    repo,
+                    {**current, "status": status},
+                    remote=remote,
+                    detail_changed=False,
                 )
                 if isinstance(synced, dict) and synced:
                     conn.execute(

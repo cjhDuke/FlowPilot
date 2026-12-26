@@ -350,7 +350,7 @@ def test_continue_after_merged_pr_clears_closed_pr_link_and_syncs_issue(tmp_path
 
     synced = []
 
-    def fake_update_issue(conn, repo, card, *, remote):
+    def fake_update_issue(conn, repo, card, *, remote, **kwargs):
         synced.append({"repo": repo, "status": card["status"]})
         return {
             "github_url": "https://github.test/issues/73?synced=1",

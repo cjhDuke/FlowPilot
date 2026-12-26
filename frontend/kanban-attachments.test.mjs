@@ -76,3 +76,11 @@ test('需求附件样式覆盖卡片缩略图、上传区和大图预览', () =>
     /\.kanban-attachment-item button\.kanban-attachment-name\{[^}]*display:block[^}]*width:100%[^}]*text-align:left/,
   )
 })
+
+test('需求附件展示 GitHub 同步状态并保护 Issue 正文内嵌图片', () => {
+  assert.match(source, /已同步 GitHub/)
+  assert.match(source, /GitHub 同步失败/)
+  assert.match(source, /待同步 GitHub/)
+  assert.match(source, /attachmentsItem\.can_delete === false/)
+  assert.match(source, /href: attachmentsItem\.remote_url/)
+})

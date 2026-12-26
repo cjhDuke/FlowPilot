@@ -283,6 +283,11 @@ def test_update_issue_writes_mapped_payload_through_api(monkeypatch):
         calls.append((request.method, request.url.path, payload))
         if request.method == "GET" and request.url.path.endswith("/labels"):
             return httpx.Response(200, json=[], request=request)
+        if (
+            request.method == "GET"
+            and request.url.path == "/repos/acme/demo/issues/7"
+        ):
+            return httpx.Response(200, json=make_issue(), request=request)
         if request.method == "POST" and request.url.path.endswith("/labels"):
             return httpx.Response(201, json={"name": payload["name"]}, request=request)
         if request.method == "PATCH":
@@ -338,6 +343,15 @@ def test_update_issue_writes_approved_label_for_backlog(monkeypatch):
                 {"name": "priority:medium"},
                 {"name": "UI"},
             ], request=request)
+        if (
+            request.method == "GET"
+            and request.url.path == "/repos/acme/demo/issues/8"
+        ):
+            return httpx.Response(
+                200,
+                json=make_issue(number=8, body="说明"),
+                request=request,
+            )
         if request.method == "POST" and request.url.path.endswith("/labels"):
             created_labels.append(payload)
             return httpx.Response(201, json={"name": payload["name"]}, request=request)

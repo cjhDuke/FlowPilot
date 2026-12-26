@@ -442,6 +442,8 @@
 }
 .kanban-attachment-name:hover{color:#1b58b5;text-decoration:underline}
 .kanban-attachment-info>span{font-size:10px;color:#697e9b}
+.kanban-attachment-info>span a{color:#245bb7;text-decoration:none}
+.kanban-attachment-info>span a:hover{text-decoration:underline}
 .kanban-attachment-download,.kanban-attachment-remove{
   display:grid;place-items:center;width:28px;height:28px;flex:none;border:0;
   border-radius:8px;background:transparent;color:#56709a;text-decoration:none;cursor:pointer;

@@ -677,6 +677,7 @@ def create_app(database, *, start_auto_sync=False):
                             conn, repo,
                             {**card, **latest, "status": "doing", "assignee": login},
                             remote=remote,
+                            detail_changed=False,
                         )
                 except github_pr.GitHubError as error:
                     raise HTTPException(error.status_code, str(error)) from None
@@ -690,7 +691,13 @@ def create_app(database, *, start_auto_sync=False):
                 return
             try:
                 with connect() as conn:
-                    github_issues.update_issue(conn, repo, card, remote=remote)
+                    github_issues.update_issue(
+                        conn,
+                        repo,
+                        card,
+                        remote=remote,
+                        detail_changed=False,
+                    )
             except (github_pr.GitHubError, git_tree.GitError):
                 pass
 

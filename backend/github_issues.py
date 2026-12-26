@@ -8,8 +8,10 @@ import re
 import sqlite3
 from urllib.parse import quote
 
+import github_issue_attachments
 import github_pr
 import git_tree
+import requirement_attachments
 import sqlite_runtime
 
 
@@ -163,7 +165,8 @@ def normalize_issue(raw, full_name):
     """Map one GitHub issue payload to the local requirement card fields."""
     number = int(raw.get("number") or 0)
     labels = _label_names(raw)
-    body = raw.get("body") if isinstance(raw.get("body"), str) else ""
+    raw_body = raw.get("body") if isinstance(raw.get("body"), str) else ""
+    body = github_issue_attachments.strip_managed_block(raw_body)
     assignee = _first_assignee(raw)
     tags = []
     for label in labels:
@@ -187,10 +190,13 @@ def normalize_issue(raw, full_name):
         "tags": tags[:MAX_TAGS],
         "created": str(raw.get("created_at") or ""),
         "updated": str(raw.get("updated_at") or ""),
+        "attachment_refs": github_issue_attachments.extract_attachment_refs(
+            raw_body, full_name,
+        ),
     }
 
 
-def issue_payload(card):
+def issue_payload(card, *, attachments=None, extra_refs=None):
     """Build the GitHub issue write payload from a requirement card."""
     status = card.get("status") or "backlog"
     assignee = str(card.get("assignee") or "").strip()
@@ -203,9 +209,19 @@ def issue_payload(card):
         name = str(tag).strip()
         if name and name not in labels and not name.casefold().startswith(CONTROL_PREFIXES):
             labels.append(name)
+    body = github_issue_attachments.strip_managed_block(
+        str(card.get("detail") or "")
+    )
+    if attachments is not None or extra_refs is not None:
+        body = github_issue_attachments.render_issue_body(
+            body,
+            list(attachments or []),
+            repo=str(card.get("github_repo") or ""),
+            extra_refs=extra_refs,
+        )
     return {
         "title": str(card.get("title") or "").strip(),
-        "body": str(card.get("detail") or ""),
+        "body": body,
         "labels": labels,
         "state": "closed" if status == "done" else "open",
         "assignees": [assignee] if assignee and status not in ("backlog", "pending_review") else [],
@@ -245,6 +261,16 @@ def current_login(conn):
     if not login:
         raise github_pr.GitHubError("GitHub 账号信息不完整，请重新连接 GitHub。", 409, "reconnect")
     return login
+
+
+def _local_attachments_for_card(conn, card):
+    requirement_id = str(card.get("id") or "").strip()
+    if not requirement_id:
+        return []
+    try:
+        return requirement_attachments.list_for_requirement(conn, requirement_id)
+    except sqlite3.Error:
+        return []
 
 
 def _connection_optional(conn):
@@ -474,9 +500,17 @@ def pull_issue(conn, repo_path, card, remote="upstream"):
         raw = github_pr._request_json(
             client, "GET", f"{github_pr._repo_path(info)}/issues/{number}", token,
         )
-    return _normalize_pulled_issue(
+    normalized = _normalize_pulled_issue(
         conn, repo_path, raw, info["full_name"], remote=remote,
     )
+    if normalized.get("github_number"):
+        github_issue_attachments.sync_issue_attachments(
+            conn,
+            repo_path,
+            normalized,
+            remote=remote,
+        )
+    return normalized
 
 
 def create_issue(conn, repo_path, card, remote="upstream"):
@@ -492,15 +526,35 @@ def create_issue(conn, repo_path, card, remote="upstream"):
     return normalize_issue(raw, info["full_name"])
 
 
-def update_issue(conn, repo_path, card, remote="upstream"):
+def update_issue(
+    conn,
+    repo_path,
+    card,
+    remote="upstream",
+    *,
+    detail_changed=True,
+):
     token, _ = _connection(conn)
     info = _issue_repo_info(repo_path, card, remote)
     sqlite_runtime.release_write_transaction(conn, "同步 GitHub Issue 状态")
     number = int(card.get("github_number") or 0)
     if number <= 0:
         raise github_pr.GitHubError("这条需求没有关联 GitHub Issue。", 409, "not_linked")
-    payload = issue_payload(card)
     with github_pr._make_client(token) as client:
+        remote_detail, current_refs = (
+            github_issue_attachments.fetch_issue_attachment_context(
+                str(info.get("full_name") or card.get("github_repo") or ""),
+                number,
+                token=token,
+                client=client,
+            )
+        )
+        body_card = card if detail_changed else {**card, "detail": remote_detail}
+        payload = issue_payload(
+            body_card,
+            attachments=_local_attachments_for_card(conn, card),
+            extra_refs=current_refs,
+        )
         _ensure_labels(client, token, info, payload["labels"])
         raw = github_pr._request_json(
             client, "PATCH", f"{github_pr._repo_path(info)}/issues/{number}", token,
