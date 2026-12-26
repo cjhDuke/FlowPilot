@@ -5,6 +5,7 @@ import {createRoot} from 'react-dom/client'
 import {createGlisse} from '/vendor/glisse.js'
 import {paintSky} from '/sky.js'
 import {installPressMotion} from '/press.js'
+import {installDisclosureMotion, installOriginTracker} from '/sheet-motion.js'
 import {Workbench} from './workbench-s1.jsx'
 
 const {Glass, Button} = createGlisse(React, runtime, dom)
@@ -17,6 +18,8 @@ if (embedded) {
   paintSky(document.querySelector('.fp-sky'))
 }
 installPressMotion(document.body)
+installOriginTracker(document)
+installDisclosureMotion(document)
 
 const examples = [
   {id: 18, title: '按项目记住运行历史的筛选条件', status: '待验收',

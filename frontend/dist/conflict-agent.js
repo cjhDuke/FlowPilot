@@ -7,6 +7,7 @@ import {
 import {createConflictTestTriage, conflictTestStatusLabel} from './conflict-test-triage.js'
 import {createGitHubPR} from './github-pr.js'
 import {createConfirmDialog, createConfirmController} from './confirm-dialog.js'
+import {useJellyCollapse} from './sheet-motion.js'
 
 export function conflictStatusLabel(status) {
   return {
@@ -189,6 +190,9 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
     const [pollError, setPollError] = useState('')
     const [selectedId, setSelectedId] = useState('')
     const [showArchived, setShowArchived] = useState(false)
+    const configCollapse = useJellyCollapse(React, openPanel === 'config')
+    const pullsCollapse = useJellyCollapse(React, openPanel === 'pulls')
+    const archivedCollapse = useJellyCollapse(React, showArchived)
     const [detail, setDetail] = useState(null)
     const [prDialog, setPrDialog] = useState(null)
     const [prStatus, setPrStatus] = useState(null)
@@ -933,7 +937,12 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       pollError && h('p', {className: 'ca-error', role: 'alert'}, '刷新失败，正在重试 · ', pollError),
       listError && h('p', {className: 'ca-error', role: 'alert'}, listError,
         ' ', h(Button, {type: 'button', size: 'sm', onClick: refresh}, '重试刷新会话')),
-      openPanel === 'config' && h('div', {className: 'ca-config'},
+      configCollapse.present && h('div', {
+        ref: configCollapse.ref,
+        className: 'fp-jelly-collapse',
+        style: configCollapse.exiting ? {pointerEvents: 'none'} : undefined,
+      },
+        h('div', {className: 'ca-config'},
         h('div', {className: 'ca-config-grid'},
           field('本地 CLI', options(config.clis), cli, changeCli),
           field('供应商', options(config.providers.map(item => cli === 'flowpilot-deepseek' && item.id === 'official'
@@ -967,8 +976,13 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
           h('div', {className: 'ca-save'},
             h(Button, {type: 'button', size: 'sm', variant: 'filled', onClick: saveClick}, '保存配置'),
             h(Button, {type: 'button', size: 'sm', onClick: reloadModels, disabled: refreshing || !cli},
-              refreshing ? '正在读取…' : '刷新 CLI 模型')))),
-      openPanel === 'pulls' && h('section', {className: 'ca-pulls'},
+              refreshing ? '正在读取…' : '刷新 CLI 模型'))))),
+      pullsCollapse.present && h('div', {
+        ref: pullsCollapse.ref,
+        className: 'fp-jelly-collapse',
+        style: pullsCollapse.exiting ? {pointerEvents: 'none'} : undefined,
+      },
+        h('section', {className: 'ca-pulls'},
         h('div', {className: 'ca-pulls-head'},
           h('div', null,
             h('strong', null, '远端开放 PR'),
@@ -1040,7 +1054,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
             ? '测试通过或仅有既有失败且远端允许时，将自动合并到目标分支并继续下一条。异常时暂停。'
             : '每条 PR 测试推送后等待人工验收，确认合并后继续下一条。'),
         activeBatch && h(Button, {type: 'button', size: 'sm', onClick: () => load(activeBatch.id)},
-          `查看当前批次 · PR #${activeBatch.pr_number} · ${conflictStatusLabel(activeBatch.batch.status)}`)),
+          `查看当前批次 · PR #${activeBatch.pr_number} · ${conflictStatusLabel(activeBatch.batch.status)}`))),
       h('div', {className: 'ca-workspace'},
         !!sessions.length && h('aside', {className: 'ca-sessions'},
           ...sessions.filter(session => !session.archived).map(session =>
@@ -1060,10 +1074,15 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
             session.batch_total > 1 && ` · 批次 ${session.batch_position}/${session.batch_total}`,
             session.worktree_deleted ? ' · 工作树已清理' : ''))),
           h('button', {type: 'button', className: 'ca-archive-toggle', 'aria-expanded': showArchived, onClick: () => setShowArchived(value => !value)}, `${showArchived ? '收起' : '展开'}已归档（${sessions.filter(session => session.archived).length}）`),
-          showArchived && sessions.filter(session => session.archived).map(session => h('button', {
-            type: 'button', key: session.id, className: session.id === selectedId ? 'active' : '', onClick: () => load(session.id),
-          }, h('strong', null, `${session.pr_number ? 'PR #' + session.pr_number + ' · ' : ''}${session.pr_title || session.requirement_title || session.title || '未命名会话'}`),
-          h('small', null, `${session.branch || ''} · ${conflictStatusLabel(session.status)} · 已归档`)))),
+          archivedCollapse.present && h('div', {
+            ref: archivedCollapse.ref,
+            className: 'fp-jelly-collapse',
+            style: archivedCollapse.exiting ? {pointerEvents: 'none'} : undefined,
+          },
+            sessions.filter(session => session.archived).map(session => h('button', {
+              type: 'button', key: session.id, className: session.id === selectedId ? 'active' : '', onClick: () => load(session.id),
+            }, h('strong', null, `${session.pr_number ? 'PR #' + session.pr_number + ' · ' : ''}${session.pr_title || session.requirement_title || session.title || '未命名会话'}`),
+            h('small', null, `${session.branch || ''} · ${conflictStatusLabel(session.status)} · 已归档`))))),
         !detail && cli && h('div', {
           className: 'ca-welcome', style: {gridColumn: sessions.length ? 'auto' : '1 / -1'},
         },

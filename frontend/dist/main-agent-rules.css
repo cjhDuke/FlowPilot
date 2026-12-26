@@ -1871,7 +1871,6 @@
   background: rgba(15, 28, 52, 0.26);
   -webkit-backdrop-filter: blur(6px) saturate(1.15);
   backdrop-filter: blur(6px) saturate(1.15);
-  animation: mar-fade-in 0.16s ease both;
 }
 
 .mar-route-drawer {
@@ -1888,7 +1887,6 @@
   -webkit-backdrop-filter: blur(28px) saturate(1.6);
   backdrop-filter: blur(28px) saturate(1.6);
   color: var(--mar-ink);
-  animation: mar-drawer-in 0.22s cubic-bezier(0.2, 0.75, 0.2, 1) both;
 }
 
 .mar-route-drawer-head {

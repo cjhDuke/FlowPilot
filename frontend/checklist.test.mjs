@@ -8,7 +8,7 @@ const component = fileURLToPath(new URL('./workbench/checklist.jsx', import.meta
 const css = fileURLToPath(new URL('./workbench/checklist.css', import.meta.url))
 
 test('项目清单组件可编译并复用 Glisse Choice', async () => {
-  const result = await build({ entryPoints: [component], bundle: true, write: false, format: 'esm', external: ['/vendor/glisse.js', '/controls.js'], logLevel: 'silent' })
+  const result = await build({ entryPoints: [component], bundle: true, write: false, format: 'esm', external: ['/vendor/glisse.js', '/controls.js', '/sheet-motion.js'], logLevel: 'silent' })
   assert.ok(result.outputFiles[0].text.includes('Checklist'))
   const source = await readFile(component, 'utf8')
   assert.match(source, /export function Checklist\(\{ repoId, token, call, onSaved \}\)/)

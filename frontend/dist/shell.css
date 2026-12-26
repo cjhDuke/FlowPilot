@@ -7,7 +7,7 @@
 }
 .fp-shell{
   position:relative;isolation:isolate;min-height:100dvh;color:var(--ui-ink,#1e232c);
-  background:var(--paper);font-family:"DM Sans",Inter,"Microsoft YaHei UI",sans-serif;
+  background:var(--paper);font-family:var(--ui-font-sans);
   --lg-fill:var(--action);--lg-foreground:#17233c;--lg-muted:#546177;
   --lg-glass:var(--ui-glass-soft,rgba(255,255,255,.44));
   --lg-sidebar-glass:var(--ui-glass-strong,rgba(249,252,255,.72));
@@ -149,7 +149,7 @@
 .fp-work[aria-hidden=true]{position:absolute;inset:0;visibility:hidden;opacity:0;overflow:hidden;pointer-events:none}
 /* Keep the home scrollbar out of the mounted canvas's width calculation. */
 .fp-home{height:100dvh;overflow-y:auto;padding:clamp(48px,12vh,135px) max(4%,(100% - 770px)/2) 50px;font-size:15px}
-.fp-home h1{font:400 clamp(26px,4vw,50px)/1.45 Montserrat,"Microsoft YaHei UI",sans-serif;text-align:center;margin:0 0 28px;color:inherit;white-space:normal}
+.fp-home h1{font:600 clamp(26px,4vw,50px)/1.35 var(--ui-font-sans);letter-spacing:-0.02em;text-align:center;margin:0 0 28px;color:inherit;white-space:normal}
 .fp-prompt{position:relative;isolation:isolate;padding:8px 15px 14px;border-radius:30px}
 .fp-prompt .prompt-surface{position:absolute;inset:0;z-index:-1;border-radius:inherit;--lg-glass:#f3f8ff54;--lg-blur:8px;--lg-rim-shine:.78}
 .fp-prompt textarea{display:block;background:transparent;width:100%;min-height:68px;padding:12px 9px;border:none;resize:none;font:inherit;font-size:16px;line-height:1.6;outline:none;color:inherit}

@@ -5,6 +5,7 @@ import { ReactFlow, ReactFlowProvider, Controls, MiniMap, useNodesState, useEdge
 
 import { normalizeMainState, normalizeSubTaskState, normalizeConflictState, matchRelatedConflicts, buildOverviewGraph, buildFocusedFlowGraph, buildExpandedGraph, calculateInitialViewport } from './layout.js';
 import { MainAgentNode, SubAgentNode, ConflictAgentNode, EmptyFlowNode } from './nodes.jsx';
+import { useAnimatedPresence } from '/sheet-motion.js';
 
 const nodeTypes = {
   mainAgentNode: MainAgentNode,
@@ -66,8 +67,13 @@ function CollabFlowInner({
   const [filterMode, setFilterMode] = useState('all');
   const [showMiniMap, setShowMiniMap] = useState(false);
   const [activeDrawer, setActiveDrawer] = useState(null);
+  const lastDrawerRef = useRef(activeDrawer);
+  if (activeDrawer) lastDrawerRef.current = activeDrawer;
+  const displayedDrawer = activeDrawer || lastDrawerRef.current;
+  const drawerMotion = useAnimatedPresence(React, Boolean(activeDrawer), { mode: 'drawer-right' });
   const [selectedInspectorItem, setSelectedInspectorItem] = useState(null);
   const [moreOpen, setMoreOpen] = useState(false);
+  const moreMenuMotion = useAnimatedPresence(React, moreOpen, { mode: 'popover' });
   const moreRef = useRef(null);
   const [canvasSize, setCanvasSize] = useState({ width: 0, height: 0 });
   const [flowReady, setFlowReady] = useState(false);
@@ -343,8 +349,19 @@ function CollabFlowInner({
     const handleOutside = event => {
       if (!moreRef.current?.contains(event.target)) setMoreOpen(false);
     };
-    document.addEventListener('pointerdown', handleOutside);
-    return () => document.removeEventListener('pointerdown', handleOutside);
+    const handleKeyDown = event => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        setMoreOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', handleOutside, true);
+    document.addEventListener('keydown', handleKeyDown, true);
+    return () => {
+      document.removeEventListener('pointerdown', handleOutside, true);
+      document.removeEventListener('keydown', handleKeyDown, true);
+    };
   }, [moreOpen]);
 
   // Handle node click
@@ -625,8 +642,13 @@ function CollabFlowInner({
                 <path d="M5 12h.01M12 12h.01M19 12h.01" />
               </svg>
             </button>
-            {moreOpen && (
-              <div className="cf-more-menu" role="menu">
+            {moreMenuMotion.present && (
+              <div
+                ref={moreMenuMotion.ref}
+                className="cf-more-menu"
+                role="menu"
+                style={moreMenuMotion.exiting ? { pointerEvents: 'none' } : undefined}
+              >
                 <button
                   type="button"
                   role="menuitemcheckbox"
@@ -671,13 +693,17 @@ function CollabFlowInner({
         <span className="cf-legend-item"><span className="dot done" /> 已完成</span>
       </div>
 
-      {activeDrawer && (
-        <div className="cf-drawer">
+      {drawerMotion.present && displayedDrawer && (
+        <div
+          ref={drawerMotion.ref}
+          className="cf-drawer"
+          style={drawerMotion.exiting ? { pointerEvents: 'none' } : undefined}
+        >
           <div className="cf-drawer-header">
             <div className="cf-drawer-title">
-              {activeDrawer === 'inspector' && '节点详情'}
-              {activeDrawer === 'timeline' && '时间线'}
-              {activeDrawer === 'code' && '代码任务'}
+              {displayedDrawer === 'inspector' && '节点详情'}
+              {displayedDrawer === 'timeline' && '时间线'}
+              {displayedDrawer === 'code' && '代码任务'}
             </div>
             <button type="button" className="cf-icon-btn" aria-label="关闭详情" onClick={() => setActiveDrawer(null)}>
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
@@ -686,7 +712,7 @@ function CollabFlowInner({
             </button>
           </div>
           <div className="cf-drawer-body">
-            {activeDrawer === 'inspector' && selectedInspectorItem && (() => {
+            {displayedDrawer === 'inspector' && selectedInspectorItem && (() => {
               const item = selectedInspectorItem.data;
               const type = selectedInspectorItem.type;
               const description = item.instruction || item.description || item.branch_flow || item.prompt || '';
@@ -770,7 +796,7 @@ function CollabFlowInner({
               );
             })()}
 
-            {activeDrawer === 'timeline' && (
+            {displayedDrawer === 'timeline' && (
               <div>
                 <div className="cf-section-block">
                   <div className="cf-section-title">近期事件（最近 {timelineEvents.length} 条）</div>
@@ -807,7 +833,7 @@ function CollabFlowInner({
               </div>
             )}
 
-            {activeDrawer === 'code' && (
+            {displayedDrawer === 'code' && (
               <div>
                 <div className="cf-section-block">
                   <div className="cf-section-title">调度与任务统计</div>

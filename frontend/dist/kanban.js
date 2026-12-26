@@ -1,5 +1,6 @@
 import {request as agentRequest} from './main-agents.js'
 import {createConfirmDialog, createConfirmController} from './confirm-dialog.js'
+import {useAnimatedPresence} from './sheet-motion.js'
 import {
   COLUMNS, PRIORITIES, PRIORITY_LABELS, STATUS_LABELS,
   agentConnection, boardCards, claimBranchName, decompositionAgentOptions, decompositionPayload,
@@ -249,7 +250,15 @@ export function createKanban(React, glass, request, Choice) {
   }
   const btn = (label, onClick, props = {}) => h(Button, {type: 'button', onClick, ...props}, label)
 
-  function Card({card, onEdit, onMove, onClaim, onOpenPr, onSession, onViewAttachment, onDragStart, onDragOver, onDrop, dragging, dropBefore, blockedBy = []}) {
+  function canShowMainAgent(card, currentUser) {
+    if (!card || card.status !== 'doing') return false
+    const assignee = String(card.assignee || '').trim().toLowerCase()
+    const me = String(currentUser || '').trim().toLowerCase()
+    if (assignee) return Boolean(me) && assignee === me
+    return Boolean(card.worktree)
+  }
+
+  function Card({card, currentUser = '', onEdit, onMove, onClaim, onOpenPr, onSession, onViewAttachment, onDragStart, onDragOver, onDrop, dragging, dropBefore, blockedBy = []}) {
     const repoName = pathName(card.repo)
     const attachments = Array.isArray(card.attachments) ? card.attachments : []
     const images = attachments.filter(item => item.kind === 'image')
@@ -257,6 +266,12 @@ export function createKanban(React, glass, request, Choice) {
     return h('article', {
       className: 'kanban-card' + (dragging ? ' dragging' : '') + (dropBefore ? ' drop-before' : ''),
       draggable: true,
+      onClick: event => {
+        if (event.defaultPrevented) return
+        if (typeof window !== 'undefined' && window.getSelection?.()?.toString()) return
+        if (event.target?.closest?.('button, a, input, textarea, select, [role="button"], .kanban-card-actions, .kanban-attachment-thumb')) return
+        onEdit(card)
+      },
       onDragStart: event => onDragStart(event, card),
       onDragOver: event => onDragOver(event, card),
       onDrop: event => onDrop(event, card.status, card.id),
@@ -339,8 +354,9 @@ export function createKanban(React, glass, request, Choice) {
             ? `需先完成 ${blockedBy.join('、')} 才能领取`
             : '先检查 main，再创建分支和 worktree',
           onClick: event => { event.stopPropagation(); onClaim(card)}}, '领取'),
-        card.worktree && card.status === 'doing' && onSession && h('button', {
-          type: 'button', className: 'kanban-claim-btn is-agent', title: '打开对应需求的主 Agent',
+        canShowMainAgent(card, currentUser) && onSession && h('button', {
+          type: 'button', className: 'kanban-claim-btn is-agent',
+          title: card.worktree ? '打开对应需求的主 Agent' : '补建工作树并拉起主 Agent',
           onClick: event => { event.stopPropagation(); onSession(card) }
         }, '主 Agent'),
         h('span', {className: 'kanban-move'},
@@ -411,7 +427,7 @@ export function createKanban(React, glass, request, Choice) {
     return h(Board, {...props, project, key: kanbanCacheKey(project.repo, project.source, project.github_remote)})
   }
 
-  function Board({models, onOpenMainAgent, onGuide, onGit, onOpenConflict, project}) {
+  function Board({models, githubLogin = '', onOpenMainAgent, onGuide, onGit, onOpenConflict, project}) {
     const {repo: boardRepo = '', source: boardSource = 'local', github_remote: githubRemote = 'upstream'} = project
     const boardCacheKey = kanbanCacheKey(boardRepo, boardSource, githubRemote)
     const [confirm, confirmDialog] = useConfirmDialog()
@@ -450,6 +466,7 @@ export function createKanban(React, glass, request, Choice) {
     const [dragging, setDragging] = useState('')
     const [drop, setDrop] = useState(null)
     const [moreOpen, setMoreOpen] = useState(false)
+    const moreMenuMotion = useAnimatedPresence(React, moreOpen, {mode: 'popover'})
     const [morePos, setMorePos] = useState({left: 0, top: 0, maxHeight: 360})
     const [attachmentBusy, setAttachmentBusy] = useState(false)
     const [attachmentError, setAttachmentError] = useState('')
@@ -531,6 +548,10 @@ export function createKanban(React, glass, request, Choice) {
         const {items} = await agentRequest('/main-agents')
         const session = items.find(item => item.requirement_id === card.id)
         if (!session) {
+          if (!card.worktree) {
+            openClaim(card)
+            return
+          }
           setError('未找到对应会话，请在主 Agent 页面检查已归档会话。')
           return
         }
@@ -1508,10 +1529,12 @@ export function createKanban(React, glass, request, Choice) {
             variant: 'filled', size: 'md', className: 'kanban-primary-btn',
             icon: icons.plus, disabled: !cards,
           }))),
-      moreOpen && h('div', {
-        ref: moreMenu, className: 'gt-context-menu kanban-more-menu', role: 'menu',
+      moreMenuMotion.present && h('div', {
+        ref: node => { moreMenu.current = node; moreMenuMotion.ref.current = node },
+        className: 'gt-context-menu kanban-more-menu', role: 'menu',
         'aria-label': '看板更多操作', onKeyDown: onMenuKey,
-        style: {left: morePos.left, top: morePos.top, maxHeight: morePos.maxHeight},
+        style: {left: morePos.left, top: morePos.top, maxHeight: morePos.maxHeight,
+          ...(moreMenuMotion.exiting ? {pointerEvents: 'none'} : null)},
       },
         onGuide && menuItem('领取与交付', onGuide),
         menuItem('流程进度', () => setProgressOpen(true), {title: '查看各任务的流程进度'}),
@@ -1544,7 +1567,7 @@ export function createKanban(React, glass, request, Choice) {
           btn(null, () => openNew(column.id), {size: 'sm', icon: icons.plus, className: 'kanban-column-add',
             'aria-label': `在${column.label}中新建需求`, title: `在${column.label}中新建需求`})),
         h('div', {className: 'kanban-cards'},
-          grouped[column.id].map(card => h(Card, {key: card.id, card,
+          grouped[column.id].map(card => h(Card, {key: card.id, card, currentUser: githubLogin,
             blockedBy: pendingDependencies(card),
             onEdit: openEdit, onMove: shift, onClaim: openClaim, onOpenPr: card => setPrDetails(kanbanPrDetails(card)),
             onViewAttachment: openAttachmentViewer,

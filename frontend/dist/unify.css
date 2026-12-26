@@ -1,215 +1,246 @@
-/* Global UI unification layer. Loaded last; owns the shared Glisse glass tokens. */
-.fp-shell{
-  /* Round-3 glass material tokens: translucent surface + blur + highlight rim. */
-  --ui-glass-strong:rgba(249,252,255,.72);
-  --ui-glass:rgba(250,252,255,.62);
-  --ui-glass-soft:rgba(255,255,255,.44);
-  --ui-glass-input:rgba(255,255,255,.58);
-  --ui-glass-rim:rgba(255,255,255,.82);
-  --ui-glass-border:rgba(255,255,255,.62);
-  --ui-glass-hairline:rgba(23,24,28,.07);
-  --ui-glass-hover:rgba(255,255,255,.66);
-  --ui-glass-selected:rgba(232,240,253,.65);
-  --ui-glass-selected-ink:#2453b8;
-  --ui-blur:blur(24px) saturate(1.6);
-  --ui-blur-sm:blur(14px) saturate(1.5);
-  --ui-blur-xs:blur(10px) saturate(1.4);
-  --ui-glass-shadow:0 10px 30px rgba(21,36,67,.10),0 1px 2px rgba(21,36,67,.05);
-  --ui-glass-shadow-lg:0 24px 60px rgba(21,36,67,.18),0 2px 6px rgba(21,36,67,.06);
-  --ui-glass-inset:inset 0 1px 0 rgba(255,255,255,.82),inset 0 0 0 .5px rgba(255,255,255,.5);
-  --ui-focus-ring:0 0 0 3px rgba(65,118,230,.16);
+/* Global UI unification layer. Loaded last; restores classic crisp c4e7c4d visuals while keeping Glisse native liquid glass and branch motion/layout intact. */
+@font-face {
+  font-family: "Inter Variable";
+  src: url("/fonts/InterVariable.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
 
-  /* Round-2 aliases kept so page styles pick up the glass system by default. */
+.fp-shell{
+  /* Unified variable typography system. */
+  --ui-font-sans:"Inter Variable","HarmonyOS Sans SC","MiSans","PingFang SC","Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI",sans-serif;
+  --ui-font-mono:"Cascadia Code","JetBrains Mono","SFMono-Regular",Consolas,monospace;
+
+  /* Classic crisp blue-white surface tokens (aligned to c4e7c4d). */
+  --ui-glass-strong:rgba(247,251,255,.88);
+  --ui-glass:rgba(255,255,255,.86);
+  --ui-glass-soft:rgba(247,251,255,.78);
+  --ui-glass-input:rgba(255,255,255,.90);
+  --ui-glass-rim:rgba(255,255,255,.88);
+  --ui-glass-border:rgba(117,145,184,.22);
+  --ui-glass-hairline:rgba(117,145,184,.20);
+  --ui-glass-hover:rgba(255,255,255,.94);
+  --ui-glass-selected:#eaf2ff;
+  --ui-glass-selected-ink:#174a9b;
+  --ui-blur:blur(16px) saturate(1.35);
+  --ui-blur-sm:blur(12px) saturate(1.3);
+  --ui-blur-xs:blur(8px) saturate(1.25);
+  --ui-glass-shadow:0 4px 18px rgba(23,50,83,.06);
+  --ui-glass-shadow-lg:0 20px 48px rgba(23,50,83,.14),0 2px 8px rgba(23,50,83,.05);
+  --ui-glass-inset:inset 0 1px 0 rgba(255,255,255,.86);
+  --ui-focus-ring:0 0 0 2px #416db4b3,0 0 0 5px #f6fbff66;
+
+  /* Aliases kept so page styles pick up the crisp palette by default. */
   --ui-surface:var(--ui-glass);
   --ui-border:var(--ui-glass-hairline);
   --ui-shadow:var(--ui-glass-shadow);
   --ui-radius:18px;
   --ui-radius-sm:12px;
-  --ui-ink:#1e232c;
-  --ui-muted:#546177;
-  --ui-soft:#7b879c;
+  --ui-ink:#173253;
+  --ui-muted:#536e90;
+  --ui-soft:#647b99;
   --ui-danger:#c4453d;
-  --line:var(--ui-border);
-  --muted:var(--ui-muted);
-  --text:var(--ui-ink);
-  --soft:#f4f6f9;
-  --wash:#eef3fb;
-  --navy:#152443;
+  --line:rgba(117,145,184,.22);
+  --muted:#536e90;
+  --text:#172946;
+  --soft:#f1f5fb;
+  --wash:#e9f0fa;
+  --navy:#173253;
   --action:#17181c;
   --send:#4176e6;
 
-  /* Glisse glass variables. Keep --lg-rim untouched so Glisse highlights stay alive. */
-  --lg-fill:var(--action);
-  --lg-foreground:var(--ui-ink);
-  --lg-muted:#546177;
-  --lg-glass:var(--ui-glass-soft);
-  --lg-glass-active:rgba(255,255,255,.68);
+  /* Glisse native liquid glass variables (aligned to c4e7c4d). Keep --lg-rim untouched. */
+  --lg-fill:#4176e6;
+  --lg-foreground:#172946;
+  --lg-muted:#536e90;
+  --lg-glass:#ffffff56;
+  --lg-glass-active:#ffffff90;
   --lg-glass-clear:rgba(255,255,255,.26);
-  --lg-glass-clear-active:rgba(255,255,255,.42);
-  --lg-blur:20px;
+  --lg-glass-clear-active:rgba(255,255,255,.44);
+  --lg-blur:18px;
   --lg-saturate:1.5;
   --lg-gain:1;
-  --lg-field-glass:var(--ui-glass-input);
-  --lg-field-glass-active:rgba(255,255,255,.7);
-  --lg-field-saturate:1.5;
+  --lg-field-glass:#f9fcff98;
+  --lg-field-glass-active:rgba(255,255,255,.82);
+  --lg-field-saturate:1.4;
   --lg-field-gain:1;
-  --lg-field-shine:.8;
-  --lg-field-outline:rgba(23,24,28,.10);
-  --lg-field-shade:rgba(23,24,28,.05);
-  --lg-field-inner:rgba(255,255,255,.28);
-  --lg-placeholder:#7b879c;
-  --lg-hover:rgba(255,255,255,.58);
-  --lg-selection:var(--ui-glass-selected);
-  --lg-highlight:rgba(232,240,253,.55);
-  --lg-separator:rgba(23,24,28,.08);
-  --lg-edge:rgba(255,255,255,.6);
-  --lg-drop:rgba(21,36,67,.08);
-  --lg-shadow:rgba(21,36,67,.18);
-  --lg-surface:var(--ui-glass-strong);
-  --lg-surface-edge:var(--ui-glass-border);
-  --lg-rim-shine:.78;
+  --lg-field-shine:.68;
+  --lg-field-outline:#6b8cb338;
+  --lg-field-shade:rgba(50,78,130,.04);
+  --lg-field-inner:rgba(255,255,255,.32);
+  --lg-placeholder:#51617c;
+  --lg-hover:rgba(255,255,255,.62);
+  --lg-selection:#ffffff9c;
+  --lg-highlight:rgba(219,234,255,.58);
+  --lg-separator:rgba(117,145,184,.20);
+  --lg-edge:rgba(255,255,255,.76);
+  --lg-drop:rgba(23,50,83,.08);
+  --lg-shadow:rgba(23,50,83,.14);
+  --lg-surface:#f6faffeb;
+  --lg-surface-edge:rgba(117,145,184,.22);
+  --lg-rim-shine:.65;
   --lg-glass-bend:2.65;
   --lg-glass-dispersion:.72;
-  --lg-ring:rgba(65,118,230,.45);
+  --lg-ring:#245cba;
   --lg-destructive:#c4453d;
-  --lg-dialog-action:rgba(255,255,255,.42);
-  --lg-dialog-action-active:rgba(255,255,255,.62);
-  --lg-on:rgba(65,118,230,.78);
-  --lg-off:rgba(140,160,190,.32);
-  --lg-track:rgba(140,160,190,.32);
-  --lg-rail:rgba(140,160,190,.32);
-  --lg-tab-selected:#2453b8;
-  --lg-tab-selection:rgba(255,255,255,.72);
+  --lg-dialog-action:rgba(255,255,255,.50);
+  --lg-dialog-action-active:rgba(255,255,255,.76);
+  --lg-on:rgba(65,118,230,.86);
+  --lg-off:#657ea42e;
+  --lg-track:#657ea42e;
+  --lg-rail:#657ea42e;
+  --lg-segment-track:#657ea42e;
+  --lg-segment-label:#192b48;
+  --lg-segment-thumb:#ffffffdb;
+  --lg-tab-selected:#174a9b;
+  --lg-tab-selection:#ffffffb8;
   --lg-tab-well:transparent;
-  --lg-tab-vivid:#2453b8;
-  --lg-lens:rgba(255,255,255,.2);
-  --lg-lens-drop:rgba(21,36,67,.16);
-  --lg-sidebar-glass:var(--ui-glass-strong);
-  --lg-sidebar-selection:var(--ui-glass-selected);
-  --lg-sidebar-selection-foreground:var(--ui-glass-selected-ink);
-  --lg-sidebar-icon:#546177;
+  --lg-tab-vivid:#245cba;
+  --lg-lens:rgba(255,255,255,.26);
+  --lg-lens-drop:rgba(50,78,130,.12);
+  --lg-sidebar-glass:#ecf4ff78;
+  --lg-sidebar-selection:#ffffff9c;
+  --lg-sidebar-selection-foreground:#174a9b;
+  --lg-sidebar-icon:#425d81;
 
   --ds-ink:var(--ui-ink);
   --ds-ink-muted:var(--ui-muted);
   --ds-ink-soft:var(--ui-soft);
   --ds-hairline:var(--ui-border);
-  font-family:"DM Sans",Inter,"Microsoft YaHei UI",sans-serif;
+  font-family:var(--ui-font-sans);
+  font-feature-settings:"cv02","cv03","cv04","cv11";
+  font-variant-numeric:tabular-nums;
+  letter-spacing:-0.005em;
   font-size:14px;
   line-height:1.55;
   color:var(--ui-ink);
   -webkit-font-smoothing:antialiased;
   text-rendering:optimizeLegibility;
 }
-.fp-shell :is(h1,h2,h3){font-family:Montserrat,"DM Sans",sans-serif;font-weight:400}
-.fp-shell :is(h4,h5,h6,strong,b,th){font-weight:500}
-
-/* Reusable glass helpers for page panels/cards (same material as Glisse surfaces). */
-.fp-shell .fp-glass-panel{
-  background-color:var(--ui-glass-strong);
-  border:1px solid var(--ui-glass-border);
-  box-shadow:var(--ui-glass-shadow),var(--ui-glass-inset);
-  -webkit-backdrop-filter:var(--ui-blur);backdrop-filter:var(--ui-blur);
+.fp-shell :is(h1,h2,h3){
+  font-family:var(--ui-font-sans);
+  font-weight:600;
+  letter-spacing:-0.018em;
+  color:#173253;
 }
-.fp-shell .fp-glass-card{
-  background-color:var(--ui-glass);
-  border:1px solid var(--ui-glass-border);
-  box-shadow:var(--ui-glass-shadow),var(--ui-glass-inset);
-  -webkit-backdrop-filter:var(--ui-blur);backdrop-filter:var(--ui-blur);
+.fp-shell :is(h4,h5,h6,strong,b,th){font-weight:600}
+.fp-shell :is(code,pre,kbd){font-family:var(--ui-font-mono)}
+
+/* Left sidebar keeps translucent sky glass so sky.js shines softly behind it. */
+.fp-shell .main-nav{
+  --lg-sidebar-glass:#ecf4ff78;
+}
+.fp-shell .main-nav.lg-sidebar-panel.lg-glass{
+  background-color:#ecf4ff78;
+  border:1px solid rgba(255,255,255,.68);
+  box-shadow:0 12px 32px rgba(23,50,83,.10),0 2px 6px rgba(23,50,83,.04),inset 0 1px 0 rgba(255,255,255,.90);
+}
+
+/* Classic crisp cold-white + soft sky-glow page backdrops (c4e7c4d style). */
+.fp-shell .fp-inset,
+.fp-shell .ma-page,
+.fp-shell .ca-page,
+.fp-shell .mar-page,
+.fp-shell .pna,
+.fp-shell .fp-guide,
+.fp-shell .fp-guide-page{
+  background:
+    radial-gradient(circle at 72% 8%, rgba(173, 207, 255, .34), transparent 31rem),
+    linear-gradient(145deg, rgba(246, 250, 255, .96), rgba(235, 244, 255, .92));
+}
+
+/* Crisp, high-legibility card & workspace surfaces (c4e7c4d style). */
+.fp-shell .fp-glass-panel,
+.fp-shell .ma-roster,
+.fp-shell .ma-panel,
+.fp-shell .ma-agent-open,
+.fp-shell .kanban-column,
+.fp-shell .ca-panel{
+  background-color:rgba(247,251,255,.88);
+  border:1px solid rgba(117,145,184,.22);
+  box-shadow:0 4px 18px rgba(23,50,83,.06);
+}
+.fp-shell .fp-glass-card,
+.fp-shell .kanban-card,
+.fp-shell .mar-card{
+  background-color:rgba(255,255,255,.86);
+  border:1px solid rgba(117,145,184,.22);
+  box-shadow:0 4px 18px rgba(23,50,83,.06);
 }
 .fp-shell .fp-glass-soft{
-  background-color:var(--ui-glass-soft);
-  border:1px solid rgba(255,255,255,.52);
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.8),0 1px 2px rgba(21,36,67,.05);
-  -webkit-backdrop-filter:var(--ui-blur-sm);backdrop-filter:var(--ui-blur-sm);
+  background-color:rgba(247,251,255,.78);
+  border:1px solid rgba(117,145,184,.18);
+  box-shadow:0 2px 8px rgba(23,50,83,.04);
+}
+.fp-shell .ma-roster{
+  border-top:0;
+  border-bottom:0;
+  border-left:0;
+  border-right:1px solid rgba(117,145,184,.22);
 }
 
-/* Shared pill buttons: 34px default, compact 30px, 38px large; icon buttons stay square. */
+/* Shared pill buttons: keep native Glisse liquid-glass refraction; only unify sizing, radius, and subtle hover polish. */
 .fp-shell .lg-button{
   height:34px;
   font-family:inherit;
   font-size:13px;
   font-weight:500;
   border-radius:9999px;
+  white-space:nowrap;
+  vertical-align:middle;
 }
 .fp-shell .lg-button[data-size=md]{height:34px;--lg-control-size:34px}
 .fp-shell .lg-button[data-size=sm]{height:30px;--lg-control-size:30px;padding-inline:12px;font-size:12px}
 .fp-shell .lg-button[data-size=lg]{height:38px;--lg-control-size:38px}
 .fp-shell .lg-button[data-icon=only]{width:34px;height:34px;padding:0}
 .fp-shell .lg-button[data-icon=only][data-size=sm]{width:30px;height:30px}
-.fp-shell .lg-button[data-variant=filled]{--lg-fill:var(--action);--lg-tint:var(--action)}
+.fp-shell .lg-button[data-variant=filled]{--lg-fill:var(--send);--lg-tint:var(--send)}
 
-/* Glass pill material for every non-Choice button. Page/nav rules may tune via --ui-btn-*. */
-.fp-shell .lg-button.lg-glass:not(.fp-choice),
-.fp-shell .lg-button.lg-glass[data-rim]:not(.fp-choice){
-  background-color:var(--ui-btn-bg,rgba(255,255,255,.56));
-  border:0;
-  -webkit-backdrop-filter:var(--ui-btn-blur,var(--ui-blur-sm));
-  backdrop-filter:var(--ui-btn-blur,var(--ui-blur-sm));
-  box-shadow:var(--ui-btn-shadow,inset 0 1px 0 rgba(255,255,255,.86),inset 0 0 0 .5px rgba(255,255,255,.48),0 0 0 .5px rgba(23,24,28,.05),0 2px 8px rgba(21,36,67,.08));
-  white-space:nowrap;
-  vertical-align:middle;
-  transition:background-color .16s ease,box-shadow .16s ease,color .16s ease;
-}
 @media(hover:hover) and (pointer:fine){
-  .fp-shell .lg-button.lg-glass:not(.fp-choice):hover:not(:disabled){
-    background-color:var(--ui-btn-bg-hover,rgba(255,255,255,.68));
+  .fp-shell .lg-button.lg-glass:not(.fp-choice):not([data-variant=filled]):not([data-destructive]):not(.fp-btn-danger):not(.fp-btn-danger-fill):hover:not(:disabled){
+    filter:brightness(1.03);
   }
 }
-.fp-shell .lg-button.lg-glass:not(.fp-choice):active:not(:disabled),
-.fp-shell .lg-button.lg-glass:not(.fp-choice)[data-pressed]:not(:disabled){
-  background-color:var(--ui-btn-bg-active,rgba(255,255,255,.76));
-}
 .fp-shell .lg-button.lg-glass[data-variant=filled]{
-  --ui-btn-bg:rgba(23,24,28,.88);
-  --ui-btn-bg:color-mix(in srgb,var(--lg-button-fill,var(--lg-tint,var(--lg-fill))) 88%,transparent);
-  --ui-btn-bg-hover:color-mix(in srgb,var(--lg-button-fill,var(--lg-tint,var(--lg-fill))) 94%,transparent);
-  --ui-btn-bg-active:color-mix(in srgb,var(--lg-button-fill,var(--lg-tint,var(--lg-fill))) 84%,transparent);
-  --ui-btn-blur:blur(14px) saturate(1.4);
-  --ui-btn-shadow:inset 0 1px 0 rgba(255,255,255,.18),inset 0 0 0 .5px rgba(255,255,255,.08),0 4px 14px rgba(21,36,67,.18),0 1px 2px rgba(21,36,67,.08);
   color:#fff;
 }
 .fp-shell .lg-button.lg-glass.fp-btn-danger,
-.fp-shell .lg-button.lg-glass.fp-btn-danger[data-rim]{
-  --ui-btn-bg:rgba(196,69,61,.86);
-  --ui-btn-bg-hover:rgba(196,69,61,.94);
-  --ui-btn-bg-active:rgba(180,58,50,.92);
-  --ui-btn-blur:blur(14px) saturate(1.4);
-  --ui-btn-shadow:inset 0 1px 0 rgba(255,255,255,.24),inset 0 0 0 .5px rgba(255,255,255,.14),0 4px 14px rgba(160,52,45,.2),0 1px 2px rgba(21,36,67,.08);
-  color:#fff;
-}
-.fp-shell .lg-button.lg-glass.fp-btn-danger-fill[data-variant=filled]{
-  --ui-btn-bg:rgba(196,69,61,.88);
-  --ui-btn-bg-hover:rgba(196,69,61,.95);
-  --ui-btn-bg-active:rgba(180,58,50,.92);
-  --ui-btn-blur:blur(14px) saturate(1.4);
-  --ui-btn-shadow:inset 0 1px 0 rgba(255,255,255,.26),inset 0 0 0 .5px rgba(255,255,255,.16),0 4px 14px rgba(160,52,45,.22),0 1px 2px rgba(21,36,67,.08);
-  color:#fff;
-}
+.fp-shell .lg-button.lg-glass.fp-btn-danger[data-rim],
+.fp-shell .lg-button.lg-glass.fp-btn-danger-fill[data-variant=filled],
 .fp-shell .lg-button.lg-glass[data-destructive]:not([data-variant=filled]):not(.fp-btn-danger):not(.fp-btn-danger-fill){
-  background-color:rgba(196,69,61,.86);
+  --lg-fill:var(--ui-danger);
+  --lg-tint:var(--ui-danger);
+  background-color:rgba(196,69,61,.90);
   color:#fff;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.24),inset 0 0 0 .5px rgba(255,255,255,.14),0 4px 14px rgba(160,52,45,.2),0 1px 2px rgba(21,36,67,.08);
+}
+@media(hover:hover) and (pointer:fine){
+  .fp-shell .lg-button.lg-glass.fp-btn-danger:hover:not(:disabled),
+  .fp-shell .lg-button.lg-glass.fp-btn-danger-fill[data-variant=filled]:hover:not(:disabled),
+  .fp-shell .lg-button.lg-glass[data-destructive]:not([data-variant=filled]):hover:not(:disabled){
+    background-color:rgba(196,69,61,.96);
+  }
 }
 .fp-shell .lg-button.lg-glass[data-tint]:not([data-variant=filled]):not([data-destructive]):not(.fp-btn-danger):not(.fp-btn-danger-fill){
   color:var(--lg-tint);
 }
 
-/* Dialogs: frosted glass panel with bright inner rim and soft elevation. */
-.fp-shell .fp-dialog{--fp-dialog-pad:24px}
+/* Dialogs: clean pale blue-white glass panel (#f6faffeb) with crisp readability. */
+.fp-shell .fp-dialog{--fp-dialog-pad:24px;--lg-glass:#f6faffeb}
 .fp-shell .lg-dialog-scrim,.fp-shell .lg-sheet-scrim{
-  background:rgba(15,28,52,.26);
+  background:rgba(23,50,83,.18);
   -webkit-backdrop-filter:blur(6px) saturate(1.15);
   backdrop-filter:blur(6px) saturate(1.15);
 }
 .fp-shell .fp-dialog .lg-modal-card.lg-dialog-card.lg-glass,
 .fp-shell .fp-dialog .lg-modal-card.lg-dialog-card.lg-glass[data-rim]{
-  background-color:rgba(250,252,255,.74)!important;
-  background-image:var(--lg-rim,none)!important;
-  border:1px solid rgba(255,255,255,.62)!important;
+  --lg-glass:#f6faffeb;
+  background-color:#f6faffeb!important;
+  border:1px solid rgba(117,145,184,.24)!important;
   border-radius:24px;
-  -webkit-backdrop-filter:blur(28px) saturate(1.6)!important;
-  backdrop-filter:blur(28px) saturate(1.6)!important;
-  box-shadow:0 24px 60px rgba(21,36,67,.18),0 2px 6px rgba(21,36,67,.06),inset 0 1px 0 rgba(255,255,255,.9),inset 0 0 0 .5px rgba(255,255,255,.55)!important;
+  -webkit-backdrop-filter:blur(22px) saturate(1.45)!important;
+  backdrop-filter:blur(22px) saturate(1.45)!important;
+  box-shadow:0 22px 54px rgba(23,50,83,.16),0 2px 8px rgba(23,50,83,.06),inset 0 1px 0 rgba(255,255,255,.88)!important;
   color:var(--ui-ink);
   font-size:14px;
   line-height:1.55;
@@ -222,11 +253,9 @@
   order:-1;
   min-height:56px;
   padding:12px var(--fp-dialog-pad);
-  background-color:rgba(255,255,255,.32)!important;
-  border-bottom:1px solid rgba(255,255,255,.55)!important;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.85);
-  -webkit-backdrop-filter:blur(14px) saturate(1.45);
-  backdrop-filter:blur(14px) saturate(1.45);
+  background-color:rgba(246,250,255,.72)!important;
+  border-bottom:1px solid rgba(117,145,184,.18)!important;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.82);
   align-items:center;
   grid-template-columns:auto minmax(0,1fr) auto;
   column-gap:10px;
@@ -237,9 +266,10 @@
   text-align:left;
   font-family:inherit;
   font-size:18px;
-  font-weight:500;
+  font-weight:600;
+  letter-spacing:-0.015em;
   line-height:1.35;
-  color:var(--ui-ink);
+  color:#173253;
   overflow:hidden;
   text-overflow:ellipsis;
   white-space:nowrap;
@@ -252,7 +282,8 @@
   vertical-align:top;
   font-family:inherit;
   font-size:18px;
-  font-weight:500;
+  font-weight:600;
+  letter-spacing:-0.015em;
   line-height:1.35;
 }
 .fp-shell .fp-dialog .lg-modal-bar .lg-sheet-close.lg-button{
@@ -263,11 +294,9 @@
   min-height:34px;
   padding:0;
   border-radius:9999px;
-  --ui-btn-bg:rgba(255,255,255,.5);
-  --ui-btn-bg-hover:rgba(255,255,255,.72);
   color:var(--ui-muted);
 }
-.fp-shell .fp-dialog .lg-modal-bar .lg-sheet-close.lg-button:hover:not(:disabled){color:var(--ui-ink)}
+.fp-shell .fp-dialog .lg-modal-bar .lg-sheet-close.lg-button:hover:not(:disabled){color:#173253}
 .fp-shell .fp-dialog .lg-modal-bar .lg-sheet-close.lg-button>.lg-drawn{display:block!important}
 .fp-shell .fp-dialog .lg-modal-card:has(>.lg-modal-bar) .lg-modal-scroll{--lg-edge-top-size:0px}
 .fp-shell .fp-dialog .lg-modal-card .lg-modal-body{
@@ -284,15 +313,13 @@
   justify-content:flex-end;
   gap:8px;
   padding:12px var(--fp-dialog-pad) 16px;
-  background-color:rgba(255,255,255,.28)!important;
-  border-top:1px solid rgba(255,255,255,.52)!important;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.7);
-  -webkit-backdrop-filter:blur(14px) saturate(1.45);
-  backdrop-filter:blur(14px) saturate(1.45);
+  background-color:rgba(246,250,255,.68)!important;
+  border-top:1px solid rgba(117,145,184,.16)!important;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.78);
 }
 .fp-shell .fp-dialog .lg-modal-footer .lg-button{height:36px;min-height:36px;padding-inline:16px}
 
-/* Dialog buttons share the glass pills; only sizing/layout lives here. */
+/* Dialog buttons share pill sizing; native Glisse glass stays untouched. */
 .fp-shell .fp-dialog .lg-button.lg-glass:not(.fp-choice){
   height:34px;
   padding-inline:14px;
@@ -303,71 +330,57 @@
 }
 .fp-shell .fp-dialog .lg-button.lg-glass.fp-btn-danger,
 .fp-shell .fp-dialog .lg-button.lg-glass.fp-btn-danger[data-rim]{
-  --ui-btn-bg:rgba(196,69,61,.86)!important;
-  --ui-btn-bg-hover:rgba(196,69,61,.94)!important;
-  --ui-btn-bg-active:rgba(180,58,50,.92)!important;
-  background-color:rgba(196,69,61,.86)!important;
+  background-color:rgba(196,69,61,.90)!important;
   color:#fff!important;
 }
 .fp-shell .fp-dialog .lg-button.lg-glass.fp-btn-danger:hover:not(:disabled),
 .fp-shell .fp-dialog .lg-button.lg-glass.fp-btn-danger:active:not(:disabled),
 .fp-shell .fp-dialog .lg-button.lg-glass.fp-btn-danger[data-pressed]{
-  background-color:rgba(196,69,61,.94)!important;
+  background-color:rgba(196,69,61,.96)!important;
   color:#fff!important;
 }
 .fp-shell .fp-dialog .lg-button.lg-glass.fp-btn-danger-fill[data-variant=filled]{
   --lg-fill:var(--ui-danger);
   --lg-tint:var(--ui-danger);
-  --ui-btn-bg:rgba(196,69,61,.88);
-  --ui-btn-bg-hover:rgba(196,69,61,.95);
-  --ui-btn-bg-active:rgba(180,58,50,.92);
-  background-color:rgba(196,69,61,.88);
-  background-color:color-mix(in srgb,var(--ui-danger) 88%,transparent);
+  background-color:rgba(196,69,61,.92);
   color:#fff;
 }
 .fp-shell .fp-dialog .lg-button.lg-glass.fp-btn-danger-fill[data-variant=filled]:hover:not(:disabled){
-  background-color:rgba(196,69,61,.95);
-  background-color:color-mix(in srgb,var(--ui-danger) 95%,transparent);
+  background-color:rgba(196,69,61,.98);
 }
 
-/* Choice, inputs and textareas share one 38px / 12px glass field language. */
+/* Choice, inputs and textareas share one crisp 38px / 12px field language. */
 .fp-shell .fp-dialog .lg-button.fp-choice.lg-glass,
 .fp-shell .fp-dialog .lg-button.fp-choice.lg-glass[data-rim]{
   height:38px;
   min-height:38px;
   padding:0 12px;
-  border:1px solid rgba(23,24,28,.12)!important;
+  border:1px solid rgba(117,145,184,.26)!important;
   border-radius:12px!important;
-  background-color:rgba(255,255,255,.58)!important;
-  background-image:var(--lg-rim,none)!important;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.85),inset 0 0 0 .5px rgba(255,255,255,.45),0 2px 8px rgba(21,36,67,.06)!important;
-  -webkit-backdrop-filter:blur(14px) saturate(1.5)!important;
-  backdrop-filter:blur(14px) saturate(1.5)!important;
+  background-color:rgba(255,255,255,.90)!important;
+  box-shadow:0 2px 6px rgba(23,50,83,.04)!important;
   color:var(--ui-ink);
   font-size:14px;
   font-weight:400;
   text-align:left;
 }
 .fp-shell .fp-dialog .lg-button.fp-choice.lg-glass:hover:not(:disabled){
-  background-color:rgba(255,255,255,.68)!important;
-  border-color:rgba(23,24,28,.2)!important;
+  background-color:#fff!important;
+  border-color:rgba(65,118,230,.38)!important;
 }
 .fp-shell .fp-dialog .lg-button.fp-choice.lg-glass[aria-expanded=true]{
-  border-color:#4176e6!important;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.85),0 0 0 3px rgba(65,118,230,.14)!important;
+  border-color:var(--send)!important;
+  box-shadow:var(--ui-focus-ring)!important;
   outline:none;
 }
-.fp-shell .fp-dialog .fp-choice svg{color:var(--ui-soft)}
+.fp-shell .fp-dialog .fp-choice svg{color:#405c85}
 .fp-shell .fp-dialog .lg-input.lg-glass,
 .fp-shell .fp-dialog .lg-input.lg-glass[data-rim]{
-  --lg-field-glass:rgba(255,255,255,.58);
-  background-color:rgba(255,255,255,.58)!important;
-  background-image:var(--lg-rim,none)!important;
-  border:1px solid rgba(23,24,28,.12)!important;
+  --lg-field-glass:var(--ui-glass-input);
+  background-color:var(--ui-glass-input)!important;
+  border:1px solid rgba(117,145,184,.26)!important;
   border-radius:12px!important;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.85),inset 0 0 0 .5px rgba(255,255,255,.45),0 2px 8px rgba(21,36,67,.06)!important;
-  -webkit-backdrop-filter:blur(14px) saturate(1.5)!important;
-  backdrop-filter:blur(14px) saturate(1.5)!important;
+  box-shadow:0 2px 6px rgba(23,50,83,.04)!important;
   color:var(--ui-ink);
   font-size:14px;
   font-weight:400;
@@ -375,23 +388,20 @@
 .fp-shell .fp-dialog .lg-input.lg-glass{height:38px;padding:0 12px}
 .fp-shell .fp-dialog .lg-input.lg-glass input{font-size:14px;font-weight:400;color:inherit}
 .fp-shell .fp-dialog .lg-input.lg-glass input::placeholder,
-.fp-shell .fp-dialog textarea::placeholder{color:var(--ui-soft)}
+.fp-shell .fp-dialog textarea::placeholder{color:#51617c}
 .fp-shell .fp-dialog .lg-input.lg-glass:focus-within,
 .fp-shell .fp-dialog .lg-input.lg-glass[data-focus-ring],
 .fp-shell .fp-dialog textarea:focus{
-  border-color:#4176e6!important;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.85),0 0 0 3px rgba(65,118,230,.14)!important;
+  border-color:var(--send)!important;
+  box-shadow:var(--ui-focus-ring)!important;
   outline:none;
 }
 .fp-shell .fp-dialog .lg-input.lg-glass>.lg-drawn{display:block}
 .fp-shell .fp-dialog textarea{
-  background-color:rgba(255,255,255,.58)!important;
-  background-image:var(--lg-rim,none)!important;
-  border:1px solid rgba(23,24,28,.12)!important;
+  background-color:var(--ui-glass-input)!important;
+  border:1px solid rgba(117,145,184,.26)!important;
   border-radius:12px!important;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.85),inset 0 0 0 .5px rgba(255,255,255,.45),0 2px 8px rgba(21,36,67,.06)!important;
-  -webkit-backdrop-filter:blur(14px) saturate(1.5)!important;
-  backdrop-filter:blur(14px) saturate(1.5)!important;
+  box-shadow:0 2px 6px rgba(23,50,83,.04)!important;
   color:var(--ui-ink);
   font-size:14px;
   font-weight:400;
@@ -403,22 +413,21 @@
 .fp-shell .fp-dialog .fp-confirm-actions .lg-button{min-width:76px}
 .fp-shell .fp-dialog .fp-confirm-actions .lg-button:last-child{min-width:96px}
 
-/* Generic field/control glass fallbacks for native controls outside Glisse components. */
+/* Generic field/control fallbacks for native controls outside Glisse components. */
 .fp-shell :where(input:not([type=checkbox]):not([type=radio]):not([type=range]):not([type=hidden]):not([type=file]):not([type=submit]):not([type=button]),textarea,select){
   color:var(--ui-ink);
   background-color:var(--ui-glass-input);
-  border:1px solid rgba(23,24,28,.12);
+  border:1px solid rgba(117,145,184,.26);
   border-radius:10px;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.78),inset 0 0 0 .5px rgba(255,255,255,.4);
-  -webkit-backdrop-filter:var(--ui-blur-sm);backdrop-filter:var(--ui-blur-sm);
+  box-shadow:0 1px 3px rgba(23,50,83,.04);
   transition:border-color .16s ease,box-shadow .16s ease,background-color .16s ease;
 }
 .fp-shell :where(input:not([type=checkbox]):not([type=radio]):not([type=range]):not([type=hidden]):not([type=file]):not([type=submit]):not([type=button]),textarea,select):focus{
-  border-color:#4176e6;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.8),var(--ui-focus-ring);
+  border-color:var(--send);
+  box-shadow:var(--ui-focus-ring);
   outline:none;
 }
-/* Glisse fields own the glass surface; keep the native inner control clear. */
+/* Glisse fields own the surface; keep the native inner control clear. */
 .fp-shell .lg-input input,
 .fp-shell .lg-input textarea{
   background-color:transparent;
@@ -438,47 +447,42 @@
   box-shadow:none;
   outline:none;
 }
-.fp-shell option{background-color:#f6f9ff;color:var(--ui-ink)}
+.fp-shell option{background-color:#f4f8ff;color:var(--ui-ink)}
 
-/* Checkboxes / radios: frosted glass wells, brand blue when checked. */
+/* Checkboxes / radios: clean wells, classic sky blue when checked. */
 .fp-shell .lg-checkbox,
 .fp-shell .lg-radio input{
-  background-color:rgba(255,255,255,.52);
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.85),inset 0 0 0 1px rgba(23,24,28,.12),0 1px 2px rgba(21,36,67,.06);
-  -webkit-backdrop-filter:blur(8px) saturate(1.5);
-  backdrop-filter:blur(8px) saturate(1.5);
+  background-color:rgba(255,255,255,.86);
+  box-shadow:inset 0 0 0 1px rgba(107,140,179,.36),0 1px 2px rgba(23,50,83,.05);
 }
 .fp-shell .lg-checkbox:is(:checked,:indeterminate),
 .fp-shell .lg-radio input:checked{
-  background-color:rgba(65,118,230,.88);
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.32),inset 0 0 0 .5px rgba(255,255,255,.2),0 2px 6px rgba(65,118,230,.22);
+  background-color:#4176e6;
+  box-shadow:0 2px 6px rgba(65,118,230,.24);
 }
 .fp-shell input[type="checkbox"]:not(.lg-checkbox){
   appearance:none;-webkit-appearance:none;
   box-sizing:border-box;width:16px;height:16px;min-width:16px;flex:0 0 16px;margin:0;padding:0;
-  border:1px solid rgba(23,24,28,.16);border-radius:5px;
-  background-color:rgba(255,255,255,.52);
-  background-image:linear-gradient(180deg,rgba(255,255,255,.42),rgba(255,255,255,.08));
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.88),inset 0 0 0 .5px rgba(255,255,255,.5),0 1px 2px rgba(21,36,67,.06);
-  -webkit-backdrop-filter:blur(8px) saturate(1.5);
-  backdrop-filter:blur(8px) saturate(1.5);
+  border:1px solid rgba(107,140,179,.42);border-radius:5px;
+  background-color:rgba(255,255,255,.88);
+  box-shadow:0 1px 2px rgba(23,50,83,.05);
   cursor:pointer;vertical-align:middle;
   transition:background-color .14s ease,border-color .14s ease,box-shadow .14s ease;
 }
 .fp-shell input[type="checkbox"]:not(.lg-checkbox):hover:not(:disabled){
-  border-color:rgba(65,118,230,.45);
-  background-color:rgba(255,255,255,.68);
+  border-color:rgba(65,118,230,.58);
+  background-color:#fff;
 }
 .fp-shell input[type="checkbox"]:not(.lg-checkbox):checked{
-  background-color:rgba(65,118,230,.88);
-  border-color:rgba(65,118,230,.92);
+  background-color:#4176e6;
+  border-color:#2563eb;
   background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='white' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m5.5 10.5 3 3 6-7'/%3E%3C/svg%3E");
   background-position:center;background-repeat:no-repeat;background-size:12px 12px;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.3),0 2px 6px rgba(65,118,230,.22);
+  box-shadow:0 2px 6px rgba(65,118,230,.24);
 }
 .fp-shell input[type="checkbox"]:not(.lg-checkbox):indeterminate{
-  background-color:rgba(65,118,230,.88);
-  border-color:rgba(65,118,230,.92);
+  background-color:#4176e6;
+  border-color:#2563eb;
   background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='white' stroke-width='2.2' stroke-linecap='round'%3E%3Cpath d='M5.5 10h9'/%3E%3C/svg%3E");
   background-position:center;background-repeat:no-repeat;background-size:12px 12px;
 }
@@ -489,94 +493,84 @@
 .fp-shell input[type="radio"]{
   appearance:none;-webkit-appearance:none;
   box-sizing:border-box;width:16px;height:16px;min-width:16px;flex:0 0 16px;margin:0;padding:0;
-  border:1px solid rgba(23,24,28,.16);border-radius:50%;
-  background-color:rgba(255,255,255,.52);
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.88),inset 0 0 0 .5px rgba(255,255,255,.5),0 1px 2px rgba(21,36,67,.06);
-  -webkit-backdrop-filter:blur(8px) saturate(1.5);
-  backdrop-filter:blur(8px) saturate(1.5);
+  border:1px solid rgba(107,140,179,.42);border-radius:50%;
+  background-color:rgba(255,255,255,.88);
+  box-shadow:0 1px 2px rgba(23,50,83,.05);
   cursor:pointer;vertical-align:middle;
   transition:background-color .14s ease,border-color .14s ease,box-shadow .14s ease;
 }
 .fp-shell input[type="radio"]:hover:not(:disabled){
-  border-color:rgba(65,118,230,.45);
-  background-color:rgba(255,255,255,.68);
+  border-color:rgba(65,118,230,.58);
+  background-color:#fff;
 }
 .fp-shell input[type="radio"]:checked{
-  background-color:rgba(65,118,230,.88);
-  border-color:rgba(65,118,230,.92);
+  background-color:#4176e6;
+  border-color:#2563eb;
   background-image:radial-gradient(circle,#fff 0 3.5px,transparent 4px);
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.3),0 2px 6px rgba(65,118,230,.22);
+  box-shadow:0 2px 6px rgba(65,118,230,.24);
 }
 
-/* Native range fallback: glass rail, blue fill, frosted thumb. */
+/* Native range fallback: clean rail, classic sky blue fill, crystal thumb. */
 .fp-shell input[type="range"]:not(.lg-slider input){
   appearance:none;-webkit-appearance:none;
   height:24px;background:transparent;cursor:pointer;
 }
 .fp-shell input[type="range"]:not(.lg-slider input)::-webkit-slider-runnable-track{
   height:6px;border-radius:999px;
-  background:linear-gradient(90deg,rgba(65,118,230,.85) 0 var(--fp-range-progress,50%),rgba(140,160,190,.32) var(--fp-range-progress,50%) 100%);
-  box-shadow:inset 0 1px 2px rgba(21,36,67,.12),inset 0 0 0 .5px rgba(255,255,255,.55);
+  background:linear-gradient(90deg,#4176e6 0 var(--fp-range-progress,50%),#657ea42e var(--fp-range-progress,50%) 100%);
+  box-shadow:inset 0 1px 2px rgba(23,50,83,.10);
 }
 .fp-shell input[type="range"]:not(.lg-slider input)::-webkit-slider-thumb{
   appearance:none;-webkit-appearance:none;width:18px;height:18px;margin-top:-6px;border-radius:50%;
-  border:1px solid rgba(255,255,255,.85);
-  background:linear-gradient(180deg,rgba(255,255,255,.98),rgba(240,246,255,.88));
-  box-shadow:0 2px 6px rgba(21,36,67,.2),inset 0 1px 0 rgba(255,255,255,.95);
+  border:1px solid rgba(117,145,184,.28);
+  background:#fff;
+  box-shadow:0 2px 6px rgba(23,50,83,.18);
 }
 .fp-shell input[type="range"]:not(.lg-slider input)::-moz-range-track{
-  height:6px;border-radius:999px;background:rgba(140,160,190,.32);
-  box-shadow:inset 0 1px 2px rgba(21,36,67,.12),inset 0 0 0 .5px rgba(255,255,255,.55);
+  height:6px;border-radius:999px;background:#657ea42e;
+  box-shadow:inset 0 1px 2px rgba(23,50,83,.10);
 }
 .fp-shell input[type="range"]:not(.lg-slider input)::-moz-range-progress{
-  height:6px;border-radius:999px;background:rgba(65,118,230,.85);
+  height:6px;border-radius:999px;background:#4176e6;
 }
 .fp-shell input[type="range"]:not(.lg-slider input)::-moz-range-thumb{
-  width:18px;height:18px;border-radius:50%;border:1px solid rgba(255,255,255,.85);
-  background:linear-gradient(180deg,rgba(255,255,255,.98),rgba(240,246,255,.88));
-  box-shadow:0 2px 6px rgba(21,36,67,.2),inset 0 1px 0 rgba(255,255,255,.95);
+  width:18px;height:18px;border-radius:50%;border:1px solid rgba(117,145,184,.28);
+  background:#fff;
+  box-shadow:0 2px 6px rgba(23,50,83,.18);
 }
 
-/* Glisse switch / slider: add a little glass depth to their existing tracks and thumbs. */
+/* Glisse switch / slider: clean tracks with crisp white thumbs. */
 .fp-shell .lg-switch-track,
 .fp-shell .lg-slider-track{
-  background-color:rgba(140,160,190,.32);
-  background-image:linear-gradient(180deg,rgba(255,255,255,.34),rgba(255,255,255,.04));
-  box-shadow:inset 0 1px 2px rgba(21,36,67,.14),inset 0 0 0 .5px rgba(255,255,255,.55);
-  -webkit-backdrop-filter:blur(8px) saturate(1.4);
-  backdrop-filter:blur(8px) saturate(1.4);
+  background-color:#657ea42e;
+  box-shadow:inset 0 1px 2px rgba(23,50,83,.10);
 }
 .fp-shell .lg-switch-fill,
 .fp-shell .lg-slider-fill{
-  background:linear-gradient(180deg,rgba(105,150,240,.92),rgba(65,118,230,.92));
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.36),0 1px 4px rgba(65,118,230,.24);
+  background:linear-gradient(180deg,#5287f0,#4176e6);
 }
 .fp-shell .lg-switch-thumb,
 .fp-shell .lg-slider-thumb{
-  -webkit-backdrop-filter:blur(6px) saturate(1.5);
-  backdrop-filter:blur(6px) saturate(1.5);
-  box-shadow:0 4px 12px rgba(21,36,67,.2),inset 0 0 0 1px rgba(255,255,255,.85),inset 0 1px 1px rgba(255,255,255,.9);
+  box-shadow:0 3px 10px rgba(23,50,83,.16),inset 0 0 0 1px rgba(255,255,255,.88);
 }
 .fp-shell .lg-thumb-face{
-  background:linear-gradient(180deg,rgba(255,255,255,.96),rgba(242,247,255,.86));
+  background:linear-gradient(180deg,#fff,#f2f6fd);
 }
 .fp-shell .lg-switch:disabled,
 .fp-shell .lg-slider:has(input:disabled){opacity:.4}
 
 /* Tab bars, segmented controls and menus. */
 .fp-shell .lg-tab-bar>.lg-tab-bar-glass{
-  background-color:rgba(255,255,255,.36);
-  -webkit-backdrop-filter:blur(14px) saturate(1.5);
-  backdrop-filter:blur(14px) saturate(1.5);
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.82),inset 0 0 0 .5px rgba(255,255,255,.55),0 2px 6px rgba(21,36,67,.08);
+  background-color:#ecf4ff78;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.82),0 2px 6px rgba(23,50,83,.05);
 }
 .fp-shell .lg-tab-bar>.lg-tab-lens.lg-glass{z-index:0}
 .fp-shell .lg-tab-bar .lg-tab-lens:before{
   background:var(--lg-tab-selection);
-  box-shadow:0 2px 8px rgba(21,36,67,.12),inset 0 1px 0 rgba(255,255,255,.95),inset 0 0 0 .5px rgba(255,255,255,.7);
+  box-shadow:0 2px 8px rgba(23,50,83,.09),inset 0 1px 0 rgba(255,255,255,.90);
 }
 @media(hover:hover) and (pointer:fine){
-  .fp-shell .lg-tab-bar .lg-tab:hover:not([data-selected]){background-color:rgba(255,255,255,.34)}
+  .fp-shell .lg-tab-bar .lg-tab:hover:not([data-selected]){background-color:rgba(255,255,255,.42)}
 }
 .fp-shell .lg-tab-bar [data-selected],
 .fp-shell .lg-tab-bar .lg-tab[data-selected]{color:var(--lg-tab-selected)}
@@ -584,25 +578,21 @@
 .fp-shell .lg-menu-item:hover:not(:disabled),
 .fp-shell .lg-menu-item:focus-visible{background-color:var(--ui-glass-selected)}
 
-/* Native toggle switches used by page components share a glass track. */
+/* Native toggle switches used by page components. */
 .fp-shell .mar-enable i,
 .fp-shell .mar-module-toggle{
-  background-color:rgba(140,160,190,.36);
-  background-image:linear-gradient(180deg,rgba(255,255,255,.4),rgba(255,255,255,.06));
-  box-shadow:inset 0 1px 2px rgba(21,36,67,.14),inset 0 0 0 .5px rgba(255,255,255,.55);
-  -webkit-backdrop-filter:blur(8px) saturate(1.4);
-  backdrop-filter:blur(8px) saturate(1.4);
+  background-color:#657ea42e;
+  box-shadow:inset 0 1px 2px rgba(23,50,83,.10);
 }
 .fp-shell .mar-enable i::after,
 .fp-shell .mar-module-toggle i{
-  background:linear-gradient(180deg,rgba(255,255,255,.98),rgba(240,246,255,.9));
-  box-shadow:0 2px 5px rgba(21,36,67,.22),inset 0 1px 0 rgba(255,255,255,.95),inset 0 0 0 .5px rgba(255,255,255,.7);
+  background:#fff;
+  box-shadow:0 2px 5px rgba(23,50,83,.18);
 }
 .fp-shell .mar-enable[aria-checked="true"] i,
 .fp-shell .mar-module-toggle.on{
-  background-color:rgba(65,118,230,.86);
-  background-image:linear-gradient(180deg,rgba(112,155,242,.94),rgba(65,118,230,.92));
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.32),0 2px 6px rgba(65,118,230,.2);
+  background-color:#4176e6;
+  box-shadow:0 2px 6px rgba(65,118,230,.22);
 }
 
 /* Thin, quiet scrollbars; keep overflow scrollbars visible for list regressions. */
@@ -611,15 +601,15 @@
   :root::-webkit-scrollbar,.fp-shell ::-webkit-scrollbar{width:8px;height:8px}
   :root::-webkit-scrollbar-thumb,.fp-shell ::-webkit-scrollbar-thumb{
     border:2px solid transparent;
-    background:#7f95b766;
+    background:#6483b078;
     background-clip:padding-box;
     border-radius:8px;
   }
-  :root::-webkit-scrollbar-thumb:hover,.fp-shell ::-webkit-scrollbar-thumb:hover{background-color:#6b83a899}
+  :root::-webkit-scrollbar-thumb:hover,.fp-shell ::-webkit-scrollbar-thumb:hover{background-color:#5275a9bd}
   :root::-webkit-scrollbar-corner,.fp-shell ::-webkit-scrollbar-corner{background:transparent}
 }
 @supports not selector(::-webkit-scrollbar){
-  :root,.fp-shell *{scrollbar-width:thin;scrollbar-color:#7f95b766 transparent}
+  :root,.fp-shell *{scrollbar-width:thin;scrollbar-color:#6483b078 transparent}
 }
 @media(max-width:520px){
   .fp-shell .fp-dialog{--fp-dialog-pad:16px}

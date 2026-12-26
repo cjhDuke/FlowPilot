@@ -153,13 +153,13 @@ h(glass.SegmentedControl, {
 
 | 场景 | 复用方式 | 时间与幅度 |
 | --- | --- | --- |
-| 玻璃控件 | 由 Glisse 接管按压、镜片拖动、释放与菜单变形 | 使用组件内置的弹性，不叠加 scale 或 fp-press |
-| 其他按钮 | 原生 button、.file-action 和 .report-link 自动接入 press.js | 按下 85ms，宽高压至 91% × 84%。松开后用 460ms 依次回到高度 110.5%、96%、101.6%、100% |
+| 玻璃控件 | 由 Glisse 接管镜片拖动与菜单变形，press.js 通过 `transform` 通道叠加果冻 Q 弹按压/回弹 | 不叠加 `scale` 或 `fp-press`，不破坏 `.lg-drawn` / `--lg-rim` |
+| 其他按钮 | 原生 button、.file-action 和 .report-link 自动接入 press.js（`scale` 通道） | 按下 85ms，宽高压至 91% × 84%。松开后用 460ms 依次回到高度 110.5%、96%、101.6%、100% |
 | 整行操作 | 长行选择器见 press.js 的 longRow | 宽高压至 98.6% × 94%，回弹峰值高度 102.4%，390ms 回稳 |
 | 页面、画布和协作清单 | fp-fade | 180ms 淡入。整页不缩放、不位移，局部元素单独弹出 |
 | 首页、报告和日志 | fp-enter | 由下方 22px、97.5% 进入。首页标题、输入框和示例间隔 35ms |
 | 协作行与项目行 | fp-row-in | 由下方 13px 弹入，相邻间隔 28ms，延迟最多 140ms，不随列表无限增长 |
-| 弹窗与菜单 | Modal、Menu | 由控件管理开合和焦点，保留上一次表单内容至退出结束 |
+| 弹窗、浮层与抽屉 | `sheet-motion.js`（`wrapAnimatedModal`、`useAnimatedPresence`、`animateClothOpen` / `animateClothClose`） | 自动追踪触发源并播放类 macOS 原地布料展开/收回，支持 `cloth` / `popover` / `drawer-right` 三种模式；在 `prefers-reduced-motion: reduce` 下降级，关闭期间保留上次快照且禁用指针交互 |
 | 左侧工具与右侧详情 | fp-left、fp-slide | 500ms，从对应边缘偏移 32px 进入 |
 | 侧栏与图标 | Sidebar 自带选中效果，局部图标复用 fp-icon | 490ms，轻微转动、伸展、回稳 |
 | 遮罩、退出、布局 | fp-fade 或 --settle | 工作区淡入 180ms，分栏变化 320ms |

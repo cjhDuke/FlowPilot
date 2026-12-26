@@ -531,7 +531,7 @@ test('主 Agent 标题栏可打开当前工作树，交付文件不再单列资�
   assert.match(header, /selected\.workspace_exists && h\(Button/)
   assert.match(header, /openDeliverable\(\{path: selected\.worktree_path\}, 'reveal'\)/)
   assert.doesNotMatch(source, /ma-deliverable-reveal|onReveal/)
-  assert.match(source, /openDeliverable\(deliverableMenu\.item, 'reveal'\)/)
+  assert.match(source, /openDeliverable\((activeDeliverableMenu|deliverableMenu)\.item, 'reveal'\)/)
 })
 
 test('只有已合并、已完成且空闲的目标进入工作树和对话清除范围', () => {

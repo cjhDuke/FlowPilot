@@ -58,19 +58,81 @@
 .app :is(.tab.active,.job-tabs button.chosen,.project-card.current,.step-row[aria-expanded=true]) .anticon{animation:fp-icon 440ms ease-in-out}
 .fp-prompt{transition:translate var(--panel) var(--spring),box-shadow 220ms,border-color 220ms}
 .fp-prompt:focus-within{translate:0 -5px}
+.lg-modal-card,.fp-options{will-change:transform,opacity}
 
-/* press.js owns scale; hover and keyboard focus stay independent. */
-.fp-shell :is(button,.file-action,.report-link):not([class*="lg-"]){
-  transition:translate var(--panel) var(--spring),background-color 170ms,color 170ms,border-color 170ms,box-shadow 200ms,opacity 170ms
+/* Funnel (macOS Genie) reveal & spring-settle layers for dialogs and floating cards. */
+.fp-reveal-modal .lg-modal-card:not(.fp-reveal-copy),
+.fp-reveal-target[data-fp-revealing]{
+  transform:var(--fp-reveal-transform,none)!important;
+  opacity:var(--fp-reveal-opacity,var(--fp-reveal-landed,0))!important;
+}
+.fp-reveal-modal .lg-dialog-scrim{
+  opacity:var(--fp-reveal-scrim,calc(var(--fp-reveal-landed,0) * .6))!important;
+}
+.fp-reveal-modal[data-fp-reveal-landed]{--fp-reveal-landed:1}
+.fp-reveal-modal[data-fp-revealing] .lg-modal-card,
+.fp-reveal-target[data-fp-revealing]{
+  pointer-events:none;
+  backdrop-filter:none;
+  -webkit-backdrop-filter:none;
+}
+.fp-reveal-sheet,
+.fp-reveal-surface{
+  position:absolute;
+  inset:0;
+  pointer-events:none;
+}
+.fp-reveal-sheet{
+  z-index:2;
+  will-change:opacity;
+  contain:strict;
+}
+.fp-reveal-sheet.fp-reveal-sheet-fixed{
+  position:fixed;
+  inset:0;
+  z-index:9999;
+}
+.fp-reveal-surface{
+  will-change:clip-path;
+}
+.fp-reveal-copy{
+  position:absolute!important;
+  inset:0 auto auto 0!important;
+  margin:0!important;
+  transform-origin:0 0!important;
+  background:none!important;
+  box-shadow:none!important;
+  backdrop-filter:none!important;
+  -webkit-backdrop-filter:none!important;
+  will-change:transform,opacity;
+  contain:layout style paint;
+}
+.fp-reveal-copy *{
+  transition:none!important;
+  animation:none!important;
+}
+
+/* press.js owns jelly scale/transform; hover and keyboard focus stay independent. */
+.fp-shell :is(button,.file-action,.report-link,[role="button"]):not([class*="lg-"]){
+  transition:translate var(--panel) var(--spring),background-color 170ms,color 170ms,border-color 170ms,box-shadow 220ms var(--settle),opacity 170ms
 }
 /* The prompt's rounded surface owns the text field's focus indicator. */
 .fp-shell :focus-visible:not([class*="lg-"],.lg-input input,.fp-prompt textarea,.ma-composer textarea,.ma-side-chat textarea,.kanban-textarea,.pna-compose textarea){outline:2px solid rgba(65,118,230,.45);outline-offset:2px}
 @media(hover:hover) and (prefers-reduced-motion:no-preference){
  .fp-shell :is(.file-action,.report-link):not(:disabled):hover:not(:active){translate:0 -3px}
+ .fp-shell :is(button,[role="button"]):not([class*="lg-"]):not(:disabled):not([aria-disabled="true"]):hover:not(:active){
+   box-shadow:0 6px 16px rgba(21,36,67,.09),0 1px 3px rgba(21,36,67,.05)
+ }
+ .fp-shell :is(.lg-button,.lg-tab):not(:disabled):not([aria-disabled="true"]):not([data-morphing]):not(.lg-thumb):hover:not(:active){
+   transition:background-color 170ms ease,box-shadow 220ms var(--settle),color 170ms ease,opacity 170ms ease
+ }
 }
 .app .log-panel{transition:flex-basis 320ms var(--settle),height 320ms var(--settle)}
 @media(min-width:886px){.app{transition:grid-template-columns 320ms var(--settle)}}
 @media(prefers-reduced-motion:reduce){
  .fp-shell,.fp-shell :not([class*="lg-"]),.fp-shell :not([class*="lg-"])::before,.fp-shell :not([class*="lg-"])::after{transition:none!important;animation:none!important;scroll-behavior:auto!important}
+ .fp-shell :is(.lg-button,.lg-tab,[role="button"]){transition:none!important;animation:none!important}
+ .fp-reveal-modal .lg-modal-card:not(.fp-reveal-copy){opacity:1!important;transform:none!important}
+ .fp-reveal-modal .lg-dialog-scrim{opacity:.6!important}
  .fp-prompt:focus-within{translate:0}
 }

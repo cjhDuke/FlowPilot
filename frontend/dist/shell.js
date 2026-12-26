@@ -1,15 +1,16 @@
 import {createProjectSettings} from './project-settings.js'
 import {createModelSettings} from './model-settings.js'
 import {installPressMotion} from './press.js'
-import {paintSky} from './sky.js'
+import {installDisclosureMotion, installOriginTracker, installOutsideDismiss, wrapAnimatedModal} from './sheet-motion.js'
+import {paintSky} from './sky.js?v=jelly8'
 import {useNotice} from './notice.js'
-import {createKanban} from './kanban.js?v=glisse11'
-import {createGitTree} from './git-tree.js?v=glisse9'
+import {createKanban} from './kanban.js?v=jelly7'
+import {createGitTree} from './git-tree.js?v=jelly6'
 import {createConflictFeedback} from './conflict-chat.js'
-import {createConflictAgent} from './conflict-agent.js'
-import {createMainAgents, request as workbenchRequest} from './main-agents.js'
+import {createConflictAgent} from './conflict-agent.js?v=jelly6'
+import {createMainAgents, request as workbenchRequest} from './main-agents.js?v=jelly6'
 import {subscribePreviewEvents} from './main-agent-previews.js'
-import {createMainAgentRules} from './main-agent-rules.js'
+import {createMainAgentRules} from './main-agent-rules.js?v=jelly6'
 import {createUnifiedSettings} from './app-settings.js'
 import {createUsageGuide} from './usage-guide.js'
 import {createPanorama} from './panorama.js'
@@ -41,17 +42,18 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
   const icon = name => h('svg',{viewBox:'0 0 24 24',fill:'none',stroke:'currentColor',
     strokeWidth:1.7,strokeLinecap:'round',strokeLinejoin:'round','aria-hidden':true},h('path',{d:paths[name]}))
   const btn = (label,onClick,props={}) => h(Button,{type:'button',onClick,...props},label)
-  const {useModels,ModelSettingsForm}=createModelSettings(React,glass,Choice,request)
-  const UnifiedSettings = createUnifiedSettings(React, glass, ModelSettingsForm)
-  const useProjectSettings = createProjectSettings(React, glass, request, Choice)
-  const Kanban=createKanban(React,glass,request,Choice)
-  const Panorama=createPanorama(React,request,Choice,glass)
-  const GitTree=createGitTree(React,glass,request,Choice)
-  const ConflictAgent=createConflictAgent(React,glass,Choice,workbenchRequest,request)
-  const {useConflictSessions, ReviewNotice}=createConflictFeedback(React,glass,workbenchRequest)
-  const MainAgents=createMainAgents(React,glass,Choice)
-  const MainAgentRules=createMainAgentRules(React,glass,Choice)
-  const UsageGuide=createUsageGuide(React,glass)
+  const animatedGlass = glass?.Modal ? {...glass, Modal: wrapAnimatedModal(React, glass.Modal)} : glass
+  const {useModels,ModelSettingsForm}=createModelSettings(React,animatedGlass,Choice,request)
+  const UnifiedSettings = createUnifiedSettings(React, animatedGlass, ModelSettingsForm)
+  const useProjectSettings = createProjectSettings(React, animatedGlass, request, Choice)
+  const Kanban=createKanban(React,animatedGlass,request,Choice)
+  const Panorama=createPanorama(React,request,Choice,animatedGlass)
+  const GitTree=createGitTree(React,animatedGlass,request,Choice)
+  const ConflictAgent=createConflictAgent(React,animatedGlass,Choice,workbenchRequest,request)
+  const {useConflictSessions, ReviewNotice}=createConflictFeedback(React,animatedGlass,workbenchRequest)
+  const MainAgents=createMainAgents(React,animatedGlass,Choice)
+  const MainAgentRules=createMainAgentRules(React,animatedGlass,Choice)
+  const UsageGuide=createUsageGuide(React,animatedGlass)
 
   const logo = h('svg',{viewBox:'0 0 40 40',fill:'currentColor','aria-hidden':true},
     h('path',{d:'M4 35V15Q4 4 15 4H37L30 12H16Q12 12 12 16V27ZM16 16H31L24 24H16Z'}))
@@ -162,6 +164,9 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     const sky = useRef(null)
     React.useLayoutEffect(()=>paintSky(sky.current),[])
     useEffect(()=>installPressMotion(sky.current.parentElement),[])
+    useEffect(()=>installOriginTracker(document),[])
+    useEffect(()=>installDisclosureMotion(document),[])
+    useEffect(()=>installOutsideDismiss(document),[])
 
     useEffect(()=>{
       const onMsg = e => {
@@ -182,7 +187,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
         h(SidebarInset,{className:'fp-inset'},
           page===11 && h(Panorama,{profile,go,settings:()=>setSettingsOpen(true),Choice}),
           page===5 && h('section',{className:'collab-page'},
-            workspace.project && h(Kanban,{project:workspace.project, models, onGuide:openGuide, onGit:()=>go(8), onOpenMainAgent:openMainAgent, onOpenConflict:()=>go(9)})),
+            workspace.project && h(Kanban,{project:workspace.project, models, githubLogin:workspace.status?.account?.login || '', onGuide:openGuide, onGit:()=>go(8), onOpenMainAgent:openMainAgent, onOpenConflict:()=>go(9)})),
           page===6 && h(MainAgents,{initialAgentId:mainAgentTarget,onSessionChange:setMainAgentTarget,onOpenAgentRules:id=>{setMainAgentTarget(id);go(7)},view:mainAgentView,onViewChange:setMainAgentView,onOpenKanban:()=>go(5),onOpenConflictSession:openConflictSession,onOpenGit:()=>go(8)}),
           page===7 && h(MainAgentRules,{onOpenMainAgents:()=>openMainAgent(mainAgentTarget,true)}),
           page===8 && h('section',{className:'collab-page'},
