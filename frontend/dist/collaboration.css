@@ -757,6 +757,12 @@
 .gt-pin{bottom:39px;display:grid;gap:3px;max-width:204px;border-radius:16px;box-shadow:0 2px 6px #23345215;
  background:#f2f8ffed;border:1px solid #ffffffb8;padding:8px 14px;text-align:left;font-size:14px}
 .gt-pin-refs{display:grid;gap:2px;min-width:0}
+.gt-pin-ref{
+  display:block;min-width:0;max-width:100%;padding:0;border:0;border-radius:5px;
+  background:none;color:inherit;font:inherit;text-align:left;cursor:pointer;
+}
+.gt-pin-ref:hover b{color:var(--send,#4176e6);text-decoration:underline;text-underline-offset:2px}
+.gt-pin-ref:focus-visible{outline:2px solid var(--send,#4176e6);outline-offset:2px}
 .gt-pin b{
   display:block;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
   line-height:1.35;
