@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS wb_conflict_session (
  delivery_head TEXT NOT NULL DEFAULT '', base_remote TEXT NOT NULL DEFAULT '',
  pub_ok INTEGER NOT NULL DEFAULT 0,
  repo_lock_repo TEXT NOT NULL DEFAULT '', repo_lock_oid TEXT NOT NULL DEFAULT '',
+ repo_lock_remote_version INTEGER NOT NULL DEFAULT 0,
  repo_lock_held INTEGER NOT NULL DEFAULT 0,
  pr_url TEXT NOT NULL DEFAULT '', pr_title TEXT NOT NULL DEFAULT '', pr_body TEXT NOT NULL DEFAULT '',
  pr_state TEXT NOT NULL DEFAULT 'open', cli_id TEXT NOT NULL DEFAULT '',
@@ -393,27 +394,61 @@ def _add_event(conn, sid, kind, title, detail="", *, commit=True, data=None):
 
 def _reconcile_stale_sessions(conn, database, process_lease):
     with _ACTIVE_LOCK:
-        active = set(_ACTIVE_RUNS)
-    rows = conn.execute("SELECT id FROM wb_conflict_session WHERE status IN ('queued','running')").fetchall()
-    for row in rows:
-        sid = row[0]
+        active = set(_ACTIVE_RUNS) | set(_ACCEPTING)
+    rows = conn.execute(
+        """SELECT * FROM wb_conflict_session
+           WHERE status IN ('queued','running')
+              OR repo_lock_oid!='' OR repo_lock_held=1
+              OR repo_lock_remote_version!=0"""
+    ).fetchall()
+    for item in rows:
+        row = dict(item)
+        sid = row["id"]
         if sid in active:
             continue
         with process_lease(database, sid) as abandoned:
             if not abandoned:
                 continue
-        message = "上次执行已中断（可能因应用重启），请重新执行"
-        conn.execute("UPDATE wb_conflict_session SET status='failed',last_error=?,updated=? WHERE id=? AND status IN ('queued','running')", (message, _now(), sid))
-        if conn.execute("SELECT changes()").fetchone()[0]:
-            _add_event(conn, sid, "error", "执行中断", message)
-            row = conn.execute(
-                "SELECT batch_id FROM wb_conflict_session WHERE id=?", (sid,),
-            ).fetchone()
-            if row and row[0]:
-                conn.execute(
-                    """UPDATE wb_conflict_batch SET status='failed',last_error=?,updated=?
-                       WHERE id=? AND status NOT IN ('paused','terminated','completed')""",
-                    (message, _now(), row[0]),
+        if row["status"] in ("queued", "running"):
+            message = "上次执行已中断（可能因应用重启），请重新执行"
+            with sqlite_runtime.short_transaction(conn, "标记中断会话失败"):
+                updated = conn.execute(
+                    "UPDATE wb_conflict_session SET status='failed',last_error=?,updated=? "
+                    "WHERE id=? AND status IN ('queued','running')",
+                    (message, _now(), sid),
+                )
+            if updated.rowcount:
+                _add_event(conn, sid, "error", "执行中断", message)
+                batch_id = row.get("batch_id")
+                if batch_id:
+                    with sqlite_runtime.short_transaction(conn, "标记中断批次失败"):
+                        conn.execute(
+                            """UPDATE wb_conflict_batch
+                               SET status='failed',last_error=?,updated=?
+                               WHERE id=? AND status NOT IN
+                                     ('paused','terminated','completed')""",
+                            (message, _now(), batch_id),
+                        )
+        has_lock = bool(
+            row.get("repo_lock_oid") or row.get("repo_lock_held")
+            or int(row.get("repo_lock_remote_version") or 0)
+        )
+        if has_lock and row.get("repo_root"):
+            try:
+                sqlite_runtime.release_write_transaction(
+                    conn, "后台清理仓库锁前结束事务",
+                )
+                conflict_lease.release(
+                    conn,
+                    _lock_workspace(row),
+                    sid,
+                    row["repo_lock_version"],
+                    "原执行进程已退出，清理遗留仓库锁",
+                )
+            except Exception as exc:
+                _add_event(
+                    conn, sid, "error", "后台清理仓库锁失败",
+                    str(exc)[:2000],
                 )
     conn.commit()
 
@@ -2085,14 +2120,18 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
     with connect() as db:
         _init(db)
         db.commit()
-        for item in db.execute("SELECT * FROM wb_conflict_session WHERE repo_lock_oid!=''").fetchall():
+        for item in db.execute(
+                """SELECT * FROM wb_conflict_session
+                   WHERE repo_lock_oid!='' OR repo_lock_held=1
+                      OR repo_lock_remote_version!=0"""
+        ).fetchall():
             stale = dict(item)
             with process_lease(database, stale["id"]) as abandoned:
                 if abandoned:
                     try:
                         conflict_lease.release(db, _lock_workspace(stale), stale["id"],
                                                stale["repo_lock_version"], "服务重启，原执行进程已退出")
-                    except errors as exc:
+                    except Exception as exc:
                         _add_event(db, stale["id"], "error", "重启清理仓库锁失败", str(exc))
 
     sub = APIRouter(prefix="/conflict-agents")
@@ -2149,6 +2188,11 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
             with _ACTIVE_LOCK:
                 if session_id in _ACTIVE_RUNS or session_id in _ACCEPTING:
                     raise HTTPException(409, "此会话正在执行或验收，请等待当前操作结束。")
+            if not s:
+                raise HTTPException(404, "冲突会话不存在")
+            if s["repo_lock_oid"] and not takeover:
+                _reconcile_stale_sessions(conn, database, process_lease)
+                s = _session(conn, session_id)
             if not s:
                 raise HTTPException(404, "冲突会话不存在")
             if s["repo_lock_oid"] and not takeover:
@@ -3391,12 +3435,18 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                     "queued", "running", "cancelling", "awaiting_acceptance"):
                 raise HTTPException(409, "请先停止会话后再删除。")
             lock_released = False
-            if s.get("repo_lock_oid"):
+            has_lock = bool(
+                s.get("repo_lock_oid") or s.get("repo_lock_held")
+                or s.get("repo_lock_remote_version")
+            )
+            if has_lock:
                 if not force_release_lock:
                     raise HTTPException(409, "该会话仍关联远端仓库锁，请先完成合并，或勾选强制释放锁后再删除。")
                 try:
-                    conflict_repo_lock.release_after_merge(_lock_workspace(s), s["repo_lock_oid"])
-                    lock_released = True
+                    lock_released = conflict_lease.release(
+                        conn, _lock_workspace(s), session_id,
+                        s["repo_lock_version"], "删除会话时强制释放仓库锁",
+                    )
                 except Exception as exc:
                     raise HTTPException(502, f"释放远端仓库锁失败：{exc}") from exc
             conflict_preview.stop(session_id)
@@ -3472,10 +3522,16 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
             with connect() as conn:
                 info = conflict_lease.inspect(_lock_target(conn, session_id))
                 if info:
-                    info["local"] = bool(conn.execute(
-                        "SELECT 1 FROM wb_conflict_session WHERE id=? AND repo_lock_oid=?",
-                        (info["session_id"], info["oid"]),
-                    ).fetchone())
+                    local = conn.execute(
+                        "SELECT * FROM wb_conflict_session WHERE id=?",
+                        (info["session_id"],),
+                    ).fetchone()
+                    info["local"] = bool(
+                        local
+                        and local["repo_lock_held"]
+                        and conflict_lease.remote_version(dict(local))
+                        == int(info.get("version") or 0)
+                    )
                 return {"lock": info}
         except errors as exc:
             raise HTTPException(getattr(exc, "status_code", 502), str(exc)) from exc
@@ -3628,7 +3684,8 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                 raise HTTPException(getattr(exc, "status_code", 502), f"PR 已合并，仓库锁释放失败：{exc}") from exc
             conn.execute(
                 """UPDATE wb_conflict_session SET pr_state='merged',repo_lock_held=0,
-                   repo_lock_oid='',repo_lock_repo='' WHERE id=?""",
+                   repo_lock_oid='',repo_lock_remote_version=0,repo_lock_repo=''
+                   WHERE id=?""",
                 (s["id"],),
             )
             _add_event(conn, s["id"], "progress", "已核实 PR 合入 main")

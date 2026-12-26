@@ -337,6 +337,21 @@ def create_app(database, *, start_auto_sync=False):
         with claim_locks_guard:
             return claim_locks.setdefault(item_id, threading.Lock())
 
+    claim_progress = {}
+    claim_progress_guard = threading.Lock()
+
+    def set_claim_progress(item_id: str, message: str):
+        with claim_progress_guard:
+            claim_progress[item_id] = message
+
+    def clear_claim_progress(item_id: str):
+        with claim_progress_guard:
+            claim_progress.pop(item_id, None)
+
+    def get_claim_progress(item_id: str):
+        with claim_progress_guard:
+            return claim_progress.get(item_id, "")
+
     with connect("初始化 FlowPilot 数据库") as conn:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(SCHEMA)
@@ -624,12 +639,24 @@ def create_app(database, *, start_auto_sync=False):
         except (httpx.HTTPError, providers.ProviderError) as error:
             raise HTTPException(502, provider_error(error)) from None
 
+    @app.get("/api/kanban/{item_id}/claim-progress")
+    def claim_progress_status(item_id: str):
+        message = get_claim_progress(item_id)
+        return {"active": bool(message), "message": message}
+
     @app.post("/api/kanban/{item_id}/claim")
     def claim_requirement(item_id: str, body: kanban.ClaimRequest):
         with claim_lock(item_id):
             return _claim_requirement(item_id, body)
 
     def _claim_requirement(item_id: str, body: kanban.ClaimRequest):
+        set_claim_progress(item_id, "正在准备领取…")
+        try:
+            return _claim_requirement_in_progress(item_id, body)
+        finally:
+            clear_claim_progress(item_id)
+
+    def _claim_requirement_in_progress(item_id: str, body: kanban.ClaimRequest):
         with connect() as conn:
             card = kanban.require_claim_candidate(conn, item_id)
             pending = kanban.pending_dependencies(conn, card)
@@ -652,6 +679,7 @@ def create_app(database, *, start_auto_sync=False):
         if source == "github":
             if not card.get("github_number"):
                 raise HTTPException(409, "这条需求没有关联 GitHub Issue，无法领取。")
+            set_claim_progress(item_id, "正在同步 GitHub Issue…")
             try:
                 with connect() as conn:
                     login = github_issues.current_login(conn)
@@ -671,12 +699,14 @@ def create_app(database, *, start_auto_sync=False):
                 message = f"这条 GitHub 需求已被 @{owner} 领取。" if owner else "这条 GitHub 需求已被处理。"
                 raise HTTPException(409, message)
             if remote_unclaimed:
+                set_claim_progress(item_id, "正在认领 GitHub Issue…")
                 try:
                     with connect() as conn:
                         claimed = github_issues.update_issue(
                             conn, repo,
                             {**card, **latest, "status": "doing", "assignee": login},
                             remote=remote,
+                            detail_changed=False,
                         )
                 except github_pr.GitHubError as error:
                     raise HTTPException(error.status_code, str(error)) from None
@@ -690,17 +720,25 @@ def create_app(database, *, start_auto_sync=False):
                 return
             try:
                 with connect() as conn:
-                    github_issues.update_issue(conn, repo, card, remote=remote)
+                    github_issues.update_issue(
+                        conn,
+                        repo,
+                        card,
+                        remote=remote,
+                        detail_changed=False,
+                    )
             except (github_pr.GitHubError, git_tree.GitError):
                 pass
 
         claim_path = body.path
         if resuming and card.get("worktree"):
             claim_path = str(Path(card["worktree"]).parent)
+        set_claim_progress(item_id, "正在检查 main 与远端状态…")
         try:
             created = git_tree.claim_worktree(
                 repo=repo, branch=requested_branch,
                 path=claim_path, sync_main=body.sync_main,
+                progress=lambda message: set_claim_progress(item_id, message),
             )
         except git_tree.GitError as error:
             rollback_github_issue()
@@ -724,6 +762,7 @@ def create_app(database, *, start_auto_sync=False):
             branch=created["branch"], worktree=created["path"], assignee=login or None,
             allow_resume=True,
         )
+        set_claim_progress(item_id, "正在初始化主 Agent…")
         main_agent = main_agents.ensure_for_requirement(
             connect, item_id, allow_dismissed=True,
         )

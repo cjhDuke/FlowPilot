@@ -1008,7 +1008,7 @@ def _notes(conn, key):
     return {row["branch"]: dict(row) for row in rows}
 
 
-def _worktrees(base):
+def _worktrees(base, *, include_status: bool = True):
     output = _text(_run(base, ["worktree", "list", "--porcelain"], check=False))
     items, current = [], {}
     for line in output.splitlines() + [""]:
@@ -1032,7 +1032,7 @@ def _worktrees(base):
         item["head"] = item.pop("HEAD", "")
         item["short"] = item["head"][:7]
     paths = [item["path"] for item in items if item["path"] and not item["bare"]]
-    if paths:
+    if include_status and paths:
         with ThreadPoolExecutor(max_workers=min(8, len(paths))) as pool:
             counts = list(pool.map(lambda path: _status(base, path), paths))
         dirty = iter(counts)
@@ -1187,11 +1187,11 @@ def _target_path(base, value):
         raise GitError("无法解析这个工作树路径。") from error
 
 
-def _worktree_at(base, value=""):
+def _worktree_at(base, value="", *, include_status: bool = True):
     if value:
         path = _target_path(base, value)
         wanted = os.path.normcase(str(path))
-        for item in _worktrees(base):
+        for item in _worktrees(base, include_status=include_status):
             if not item.get("path"):
                 continue
             if os.path.normcase(str(Path(item["path"]).resolve())) == wanted:
@@ -1203,7 +1203,7 @@ def _worktree_at(base, value=""):
     if not top:
         raise GitError("当前目录不是 Git 工作树。")
     path = Path(top).resolve()
-    return path, next((item for item in _worktrees(base)
+    return path, next((item for item in _worktrees(base, include_status=include_status)
                        if item.get("path")
                        and os.path.normcase(str(Path(item["path"]).resolve()))
                        == os.path.normcase(str(path))), {})
@@ -2492,8 +2492,15 @@ def create_worktree(repo=None, path="", branch="", create=True, start="HEAD",
             "base_sha": base_sha, "worktree": worktree, "shared_env": shared_env}
 
 
-def claim_worktree(repo=None, branch="", path="", *, sync_main=False):
+def claim_worktree(repo=None, branch="", path="", *, sync_main=False, progress=None):
     """Create the claimed worktree, or resume the same branch/worktree on retry."""
+    def report(message):
+        if callable(progress):
+            try:
+                progress(message)
+            except Exception:
+                pass
+
     base = _repo(repo)
     with _repo_lock(_repo_key(base)):
         name = _branch_name(base, branch)
@@ -2503,6 +2510,7 @@ def claim_worktree(repo=None, branch="", path="", *, sync_main=False):
         remotes = set(_remote_names(base))
         is_fork = {"origin", "upstream"} <= remotes
         if is_fork and sync_main:
+            report("正在同步上游与 Fork 的 main…")
             try:
                 _sync_fork_main_locked(base)
             except GitError as exc:
@@ -2522,12 +2530,14 @@ def claim_worktree(repo=None, branch="", path="", *, sync_main=False):
                 raise GitError(f"本地 main 的上游是 {upstream}，不是 main 分支。")
             remote_name = _remote_name(base, remote_name)
             if sync_main:
+                report("正在同步远端 main…")
                 try:
                     _sync_branch_locked(base, "main", remote_name, direction="remote-to-local")
                 except GitError as exc:
                     raise GitError(f"本地 main 与 {upstream} 同步失败：{exc}") from exc
                 main_sha = _local_branch_tip(base, "main")
             else:
+                report("正在检查远端 main…")
                 fetch_remote(repo=str(base), remote=remote_name, prune=True)
         upstream_ref = f"refs/remotes/{remote_name}/main"
         upstream_sha = _text(_run(
@@ -2541,6 +2551,7 @@ def claim_worktree(repo=None, branch="", path="", *, sync_main=False):
                 f"本地 main 与 {remote_name}/main 不一致（领先 {ahead}，落后 {behind}）。"
                 "请先同步，再领取需求；未创建分支和工作树。"
             )
+        report("正在创建或恢复分支与 Worktree…")
         target_path = path
         if str(path or "").strip():
             root = Path(str(path).strip()).expanduser()
@@ -2638,7 +2649,7 @@ def _is_recoverable_orphan_worktree(base: Path, target: Path) -> bool:
 
 def _resolve_worktree_for_delete(base: Path, path: str) -> tuple[Path, dict | None]:
     try:
-        return _worktree_at(base, path)
+        return _worktree_at(base, path, include_status=False)
     except GitError as exc:
         if "不是当前仓库的工作树" not in str(exc) or not path:
             raise

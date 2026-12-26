@@ -1,5 +1,6 @@
 import {createAgentReply} from './agent-reply.js'
 import {createVirtualRow, fetchTimelinePages, mergeTimeline} from './main-agent-timeline.js'
+import {collectImages, summarizeActivities} from './main-agent-activity.js'
 const timelines = new Map()
 let cachedAgentList = []
 let cachedAgentListReady = false
@@ -143,6 +144,13 @@ export function currentSubtaskStatus(task, messages = []) {
     if (status) return status
   }
   return 'queued'
+}
+
+export function subtaskTypeLabel(task = {}) {
+  const taskType = task?.task_type == null ? '' : String(task.task_type).trim()
+  if (!taskType) return '未分类'
+  const taskTitle = task?.task_title == null ? '' : String(task.task_title).trim()
+  return taskTitle || taskType
 }
 
 export function groupSubtaskStatusMessages(messages = []) {
@@ -323,7 +331,17 @@ export function indexSubtaskTasks(tasks = [], taskStates = {}) {
     .filter(task => task?.id)
     .map(task => [String(task.id), task]))
   for (const [id, state] of Object.entries(taskStates || {})) {
-    if (!index.has(id) && state) index.set(id, {...state, id})
+    if (!state) continue
+    const existing = index.get(id)
+    if (!existing) {
+      index.set(id, {...state, id})
+      continue
+    }
+    const merged = {...state, ...existing, id}
+    for (const key of ['task_type', 'task_title']) {
+      if (!String(existing[key] || '').trim() && String(state[key] || '').trim()) merged[key] = state[key]
+    }
+    index.set(id, merged)
   }
   return index
 }
@@ -560,6 +578,17 @@ function loadAuthorizedBlobUrl(url) {
 }
 
 async function downloadAuthorizedAttachment(url, filename) {
+  if (/^https?:\/\//i.test(String(url || ''))) {
+    const link = document.createElement('a')
+    link.href = url
+    link.target = '_blank'
+    link.rel = 'noreferrer'
+    link.download = filename || ''
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    return
+  }
   const blob = await fetchAuthorizedBlob(url)
   const objectUrl = URL.createObjectURL(blob)
   try {
@@ -752,6 +781,10 @@ export function outputReference(item) {
   return candidates.find(reference =>
     reference && typeof reference === 'object' && reference.id && reference.has_raw !== false
   ) || null
+}
+
+export function outputOwnerId(reference, agentId = '') {
+  return String(reference?.agent_id || agentId || '')
 }
 
 export function appendOutputText(current, page) {
@@ -1003,6 +1036,7 @@ export function createMainAgents(React, glass, Choice) {
   const FOLDER_ICON = ['M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z']
   const DOC_ICON = ['M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z', 'M14 3v5h5', 'M9 13h6', 'M9 17h4']
   const CLIP_ICON = ['M21.4 11.05l-9.19 9.19a5 5 0 0 1-7.07-7.07l9.19-9.19a3.5 3.5 0 0 1 4.95 4.95l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48']
+  const IMAGE_ICON = ['M4 5h16v14H4z', 'M8.5 10a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3z', 'M21 15l-5-5L6 19']
 
   function AgentListItem({
     agent,
@@ -1161,13 +1195,17 @@ export function createMainAgents(React, glass, Choice) {
             : h('div',{className:'ma-setup-none'},'暂无可用执行器，请在规则页检查启用状态和认证配置。')))
   }
 
-  function TaskTrace({agentId, task, messages, close}) {
+  function TaskTrace({agentId, task, messages, close, onPreview}) {
     const [events, setEvents] = useState([])
     const [snapshot, setSnapshot] = useState(task)
     const [problem, setProblem] = useState('')
     const [attempt, retry] = useState(0)
     const [visible, setVisible] = useState(20)
     const [loading, setLoading] = useState(true)
+    const activitySummary = useMemo(
+      () => summarizeActivities({events, agentId}),
+      [events, agentId],
+    )
     useEffect(() => {
       let active = true, cursor = 0, timer
       setEvents([])
@@ -1222,22 +1260,20 @@ export function createMainAgents(React, glass, Choice) {
     const message = (role, title, at, ...content) => h('article', {className: 'ma-message ma-message-' + role},
       h('div', {className: 'ma-message-head'}, h('strong', null, title), h('span', null, formatTime(at))),
       ...content)
-    const calls = events.filter(e => e.kind === 'tool_call').length
-    const toolResults = events.filter(e => e.kind === 'tool_result').length
-    const failures = failedEvents(events).size
-    const commands = events.filter(e => e.kind === 'command').length
     const displayed = events.slice(-visible)
-    const summary = [
-      calls && `${calls} 次工具调用`,
-      toolResults && `${toolResults} 条工具返回`,
-      commands && `${commands} 条命令`,
-      failures && `${failures} 条异常`,
-      `${events.length} 条记录`,
+    const failures = failedEvents(events).size
+    const typeLabel = subtaskTypeLabel(snapshot)
+    const activityDigest = [
+      activitySummary.commands.length > 0 && `${activitySummary.commands.length} 条命令`,
+      activitySummary.images.length > 0 && `${activitySummary.images.length} 张图像`,
+      failures > 0 && `${failures} 条异常`,
     ].filter(Boolean).join(' · ')
     return h('main', {className: 'ma-workspace ma-child-thread', 'aria-label': '子 Agent 会话'},
       h('header', {className: 'ma-child-header'},
         h(Button, {type: 'button', size: 'sm', onClick: close}, '← 返回主会话'),
-        h('h2', null, snapshot.title), h(StatusBadge, {agent: snapshot})),
+        h('h2', null, snapshot.title),
+        h('span', {className: 'ma-subtask-type', title: typeLabel}, typeLabel),
+        h(StatusBadge, {agent: snapshot})),
       h('section', {className: 'ma-panel ma-chat-panel'},
         h('div', {className: 'ma-child-meta'},
           h('strong', null, '子 Agent'),
@@ -1255,7 +1291,7 @@ export function createMainAgents(React, glass, Choice) {
             h('div', {role: 'status', 'aria-live': 'polite'}, problem ? '同步已暂停' :
               loading && events.length === 0 ? '正在同步执行过程…' :
                 running ? progressText(last) : statusOf(snapshot).label,
-              events.length > 0 && ' · ' + summary,
+              activityDigest && ' · ' + activityDigest,
               !problem && running && ' · 自动更新'),
             problem && h('div', {role: 'alert'}, problem, h(Button, {onClick: () => retry(x => x + 1)}, '重试')),
             events.length > visible && h(Button, {
@@ -1264,15 +1300,13 @@ export function createMainAgents(React, glass, Choice) {
             }, `加载更早记录（已显示最近 ${displayed.length} / ${events.length} 条）`),
             !loading && events.length === 0 && h('div', {className: 'ma-trace-empty'},
               snapshot.status === 'queued' ? '已接收任务，等待执行。' : '执行开始后，工具调用、命令和输出会同步显示在这里。'),
-            displayed.length > 0 && h('div', {className: 'ma-child-timeline'}, displayed.map(event =>
-              h('article', {
-                key: event.id || `${event.kind || 'event'}-${event.rowid || event.created}`,
-                className: `ma-tool-event ma-trace-event${traceEventTone(event)}`,
-              },
-                h('div', {className: 'ma-tool-event-head'},
-                  h('strong', null, traceEventLabel(event)),
-                  h('span', null, time(event.created))),
-                h(OutputText, {item: event, text: traceEventText(event)}))))),
+            displayed.length > 0 && h('div', {className: 'ma-child-timeline'},
+              h(ActivityGroup, {
+                events: events.slice(-visible),
+                agentId,
+                onPreview,
+                className: 'ma-trace-activity',
+              }))),
           snapshot.finished && (snapshot.result || snapshot.error) && message('assistant',
             snapshot.error ? '子 Agent · 执行失败' : '子 Agent · 返回结果', snapshot.finished,
             h(AgentReply, {text: snapshot.error || snapshot.result})),
@@ -1384,11 +1418,13 @@ export function createMainAgents(React, glass, Choice) {
 
   function OutputText({item, text, agentId, title = '查看原文'}) {
     const reference = outputReference(item)
+    const ownerId = outputOwnerId(reference, agentId)
     const [open, setOpen] = useState(false)
     const [content, setContent] = useState('')
     const [nextOffset, setNextOffset] = useState(0)
     const [totalChars, setTotalChars] = useState(Number(reference?.chars) || 0)
     const [hasMore, setHasMore] = useState(false)
+    const [loaded, setLoaded] = useState(false)
     const [busy, setBusy] = useState(false)
     const [problem, setProblem] = useState('')
     const [copyState, setCopyState] = useState('')
@@ -1401,6 +1437,7 @@ export function createMainAgents(React, glass, Choice) {
       setNextOffset(0)
       setTotalChars(Number(reference?.chars) || 0)
       setHasMore(false)
+      setLoaded(false)
       setBusy(false)
       setProblem('')
       setCopyState('')
@@ -1409,19 +1446,27 @@ export function createMainAgents(React, glass, Choice) {
     useEffect(() => () => { revision.current += 1 }, [])
 
     async function load(append = false) {
-      if (!reference?.id || !agentId) return
+      if (!reference?.id) {
+        setProblem('无法定位原文内容。')
+        return
+      }
+      if (!ownerId) {
+        setProblem('缺少主 Agent 会话标识，无法读取原文。')
+        return
+      }
       const currentRevision = revision.current
       const offset = append ? nextOffset : 0
       setCopyState('')
       setBusy(true)
       setProblem('')
       try {
-        const page = await request(outputPageUrl(agentId, reference, offset, 20000))
+        const page = await request(outputPageUrl(ownerId, reference, offset, 20000))
         if (revision.current !== currentRevision) return
         setContent(current => append ? appendOutputText(current, page) : String(page?.text || ''))
         setNextOffset(Number(page?.next_offset) || 0)
         setTotalChars(Number(page?.total_chars) || 0)
         setHasMore(Boolean(page?.has_more))
+        setLoaded(true)
       } catch (error) {
         if (revision.current === currentRevision) {
           setProblem(error?.message || String(error))
@@ -1434,7 +1479,7 @@ export function createMainAgents(React, glass, Choice) {
     function toggle() {
       const next = !open
       setOpen(next)
-      if (next && !content && !busy) load(false)
+      if (next && !loaded && !busy) load(false)
     }
 
     async function copyLoaded() {
@@ -1449,9 +1494,10 @@ export function createMainAgents(React, glass, Choice) {
 
     const status = copyState === 'copied' ? '已复制已载入内容'
       : copyState === 'failed' ? '复制失败，请手动选择文本复制'
-        : busy ? (content ? '正在继续读取…' : '正在读取原文…')
-          : nextOffset > 0 ? `已载入 ${nextOffset} / ${totalChars} 字`
-            : totalChars ? `共 ${totalChars} 字` : '原文'
+        : problem ? '读取失败'
+          : busy ? (content ? '正在继续读取…' : '正在读取原文…')
+            : nextOffset > 0 ? `已载入 ${nextOffset} / ${totalChars} 字`
+              : totalChars ? `共 ${totalChars} 字` : '原文'
 
     return h('div', {className: 'ma-output-view'},
       h('pre', null, text || '（无内容）'),
@@ -1494,53 +1540,24 @@ export function createMainAgents(React, glass, Choice) {
         h('div', {className: 'ma-output-dialog-body'},
           busy && !content && h('div', {className: 'ma-output-loading'}, '正在读取原文…'),
           content && h('pre', {className: 'ma-output-dialog-pre', tabIndex: 0}, content),
-          !busy && !content && !problem && h('div', {className: 'ma-output-empty'}, '（原文为空）'),
+          !busy && loaded && !content && !problem && h('div', {className: 'ma-output-empty'}, '（原文为空）'),
           problem && h('div', {className: 'ma-output-error', role: 'alert'},
             problem,
             h('button', {type: 'button', onClick: () => load(Boolean(content))}, '重试')))))
   }
 
-  function TimelineEventLog({events, agentId}) {
-    const [open, setOpen] = useState(false)
-    const failures = failedEvents(events)
-    const count = kind => events.filter(event => event.kind === kind).length
-    return h('details', {
-      className: 'ma-terminal-log ma-run-log',
-      onToggle: event => setOpen(event.currentTarget.open),
-    },
-      h('summary', null,
-        h('strong', null, '执行过程'),
-        h('span', null, events.length, ' 条'),
-        count('command') > 0 && h('span', null, count('command'), ' 条命令'),
-        count('tool_call') > 0 && h('span', null, count('tool_call'), ' 次工具调用'),
-        failures.size > 0 && h('span', {className: 'ma-terminal-failure'}, failures.size, ' 条异常')),
-      open && h('div', {className: 'ma-event-list'}, events.map(event =>
-        h('details', {key: event.id, className: 'ma-event-detail'},
-          h('summary', null,
-            failures.has(event) && h('span', {className: 'ma-terminal-failure'}, '异常 · '),
-            formatTime(event.created), ' · ',
-            event.actor === 'sub_agent' ? '子 Agent · ' : '主 Agent · ',
-            describeActivity(event),
-            event.kind === 'tool_result' ? ' · 结果' : ''),
-          h(OutputText, {item: event, text: logEventText(event), agentId, title: describeActivity(event)})))))
+  function TimelineEventLog({events = [], messages = [], agentId, onPreview}) {
+    return h(ActivityGroup, {events, messages, agentId, onPreview})
   }
 
   function groupLogMessages(messages, events = []) {
     const logEvents = new Set([
       'command_call', 'command_result', 'tool_call', 'tool_result', 'file_change',
+      'image_view', 'image',
     ])
     const subtaskByMessage = new Map()
     for (const subtask of groupSubtaskStatusMessages(messages)) {
       for (const message of subtask.messages) subtaskByMessage.set(message, subtask)
-    }
-    const representedTurns = new Set()
-    let activeTurn = ''
-    for (const message of messages) {
-      if (message.role === 'user') {
-        activeTurn = message.id
-      } else if (activeTurn && logEvents.has(message.metadata?.event)) {
-        representedTurns.add(activeTurn)
-      }
     }
     const eventsByTurn = new Map()
     for (const event of events) {
@@ -1549,26 +1566,43 @@ export function createMainAgents(React, glass, Choice) {
       items.push(event)
       eventsByTurn.set(event.turn_message_id, items)
     }
+    const turnByMessage = new Map()
+    const legacyByTurn = new Map()
+    let activeTurn = ''
+    for (const message of messages) {
+      if (message.role === 'user') activeTurn = message.id
+      if (!activeTurn || !logEvents.has(message.metadata?.event)) continue
+      turnByMessage.set(message, activeTurn)
+      const entries = legacyByTurn.get(activeTurn) || []
+      entries.push(message)
+      legacyByTurn.set(activeTurn, entries)
+    }
     const subtaskEvents = groupSubagentEvents(events)
 
     const rows = []
+    const emittedTurns = new Set()
     let reportRow
+    const appendTurnActivity = turnId => {
+      if (!turnId || emittedTurns.has(turnId)) return
+      const entries = legacyByTurn.get(turnId) || []
+      const turnEvents = eventsByTurn.get(turnId) || []
+      if (!entries.length && !turnEvents.length) return
+      emittedTurns.add(turnId)
+      rows.push({
+        id: `activity-${turnId}`,
+        entries,
+        events: turnEvents,
+      })
+    }
     for (const message of messages) {
-      const appendTurnEvents = () => {
-        if (message.role !== 'user') return
-        const turnEvents = eventsByTurn.get(message.id)
-        if (!turnEvents?.length || representedTurns.has(message.id)) return
-        rows.push({
-          id: 'events-' + message.id,
-          logTitle: '执行过程',
-          events: turnEvents,
-        })
-      }
       if (message.role === 'user') {
         if (reportRow) rows.push(reportRow)
         reportRow = message.metadata?.report && {id: message.id + '-report', report: message.metadata.report}
+        rows.push(message)
+        appendTurnActivity(message.id)
+        continue
       }
-      const {event, tool} = message.metadata || {}
+      const {event} = message.metadata || {}
       if (event === 'subtask_status') {
         const subtask = subtaskByMessage.get(message)
         if (subtask?.latest === message) {
@@ -1580,47 +1614,31 @@ export function createMainAgents(React, glass, Choice) {
         }
         continue
       }
-      const label = {
-        command_call: '终端记录',
-        command_result: '终端记录',
-        tool_call: '协作工具',
-        tool_result: '协作工具',
-        file_change: '文件修改',
-        subtask_summary: '子任务汇总',
-        subtask_status: '子任务动态',
-      }[event]
-      if (!label && message.role !== 'tool') {
-        rows.push(message)
-        appendTurnEvents()
+      if (turnByMessage.has(message)) continue
+      if (logEvents.has(event)) {
+        rows.push({id: message.id, entries: [message], events: []})
         continue
       }
-      const title = event === 'command_call' ? describeActivity({data: message.metadata})
-        : event === 'command_result' && rows.at(-1)?.entries?.at(-1)?.metadata?.event === 'command_call'
-          ? rows.at(-1).logTitle : actions[tool] || label || '工具记录'
-      const last = rows.at(-1)
-      if (last?.logTitle === title) last.entries.push(message)
-      else rows.push({id: message.id, logTitle: title, entries: [message]})
+      if (!event && message.role === 'tool') {
+        rows.push({id: message.id, entries: [message], events: []})
+        continue
+      }
+      rows.push(message)
     }
     if (reportRow) rows.push(reportRow)
+    for (const turnId of new Set([...eventsByTurn.keys(), ...legacyByTurn.keys()])) {
+      if (emittedTurns.has(turnId)) continue
+      const entries = legacyByTurn.get(turnId) || []
+      const turnEvents = eventsByTurn.get(turnId) || []
+      if (!entries.length && !turnEvents.length) continue
+      rows.push({id: `activity-${turnId}`, entries, events: turnEvents})
+      emittedTurns.add(turnId)
+    }
     return rows
   }
 
-  function ActivityLog({title, entries, agentId}) {
-    const [expanded, setExpanded] = useState(false)
-    const failures = entries.filter(({metadata = {}}) =>
-      metadata.status === 'failed' || metadata.success === false ||
-      (metadata.exit_code != null && metadata.exit_code !== 0)
-    ).length
-    return h('details', {
-      className: 'ma-terminal-log',
-      onToggle: event => setExpanded(event.currentTarget.open),
-    },
-      h('summary', null,
-        h('strong', null, title),
-        h('span', null, entries.length, ' 条'),
-        failures > 0 && h('span', {className: 'ma-terminal-failure'}, failures, ' 条异常'),
-        h('time', null, formatTime(entries.at(-1).created))),
-      expanded && entries.map(message => h(ToolEventMessage, {key: message.id, message, agentId})))
+  function ActivityLog({entries = [], events = [], agentId, onPreview}) {
+    return h(ActivityGroup, {events, messages: entries, agentId, onPreview})
   }
 
   function ToolEventMessage({message, agentId}) {
@@ -1633,9 +1651,9 @@ export function createMainAgents(React, glass, Choice) {
     const eventLabel = {
       tool_call: '协作工具调用',
       tool_result: '协作工具结果',
-      command_call: 'Codex 终端调用',
-      command_result: 'Codex 终端结果',
-      file_change: 'Codex 文件修改',
+      command_call: '终端命令调用',
+      command_result: '终端命令结果',
+      file_change: '文件修改',
       subtask_status: '子任务状态',
       subtask_summary: '子任务汇总',
       cancelled: '执行已取消',
@@ -1692,10 +1710,14 @@ export function createMainAgents(React, glass, Choice) {
       h(OutputText, {item: message, text: detail || message.content || '（无内容）', agentId, title: eventLabel}))
   }
 
-  function SubtaskStatusEvent({message, history, task, events = [], onOpen, agentId}) {
+  function SubtaskStatusEvent({message, history, task, events = [], onOpen, agentId, onPreview}) {
     const meta = message.metadata || {}
     const status = currentSubtaskStatus(task, [message])
     const title = task?.title || meta.title || '子任务'
+    const typeLabel = subtaskTypeLabel({
+      task_type: task?.task_type || meta.task_type,
+      task_title: task?.task_title || meta.task_title,
+    })
     const executor = task?.executor_name || task?.executor_id
       || meta.executor_name || meta.executor_id || ''
     const error = ['failed', 'error', 'timeout'].includes(status)
@@ -1730,6 +1752,7 @@ export function createMainAgents(React, glass, Choice) {
     const body = h(React.Fragment, null,
       h('span', {className: 'ma-subtask-event-actor'}, '子 Agent'),
       h('strong', null, title),
+      h('span', {className: 'ma-subtask-type', title: typeLabel}, typeLabel),
       h('span', {className: 'ma-task-status'}, statusOf({status}).label),
       executor && h('span', {className: 'ma-subtask-event-executor'}, executor),
       task && h('span', {className: 'ma-trace-link'}, '打开会话 ›'))
@@ -1744,7 +1767,12 @@ export function createMainAgents(React, glass, Choice) {
       latestEvent && h('div', {className: 'ma-subtask-progress'},
         h('span', null, running ? '实时进度' : '最后一步'),
         h('p', null, eventLine(latestEvent))),
-      progressEvents.length > 0 && h(TimelineEventLog, {events: progressEvents, agentId}),
+      progressEvents.length > 0 && h(ActivityGroup, {
+        events: progressEvents,
+        agentId,
+        onPreview,
+        className: 'ma-subtask-activity',
+      }),
       resultText && h('details', {className: 'ma-subtask-result'},
         h('summary', null,
           h('strong', null, status === 'failed' ? '失败详情' : '返回内容'),
@@ -1773,7 +1801,9 @@ export function createMainAgents(React, glass, Choice) {
   }
 
   function AuthorizedImage({url, localUrl = '', alt = '', className = ''}) {
-    const [src, setSrc] = useState(() => localUrl || attachmentBlobCache.get(url) || '')
+    const externalUrl = /^https?:\/\//i.test(String(url || ''))
+    const [src, setSrc] = useState(() =>
+      localUrl || (externalUrl ? url : '') || attachmentBlobCache.get(url) || '')
     useEffect(() => {
       if (localUrl) {
         setSrc(localUrl)
@@ -1781,6 +1811,10 @@ export function createMainAgents(React, glass, Choice) {
       }
       if (!url) {
         setSrc('')
+        return
+      }
+      if (/^https?:\/\//i.test(String(url))) {
+        setSrc(url)
         return
       }
       if (attachmentBlobCache.has(url)) {
@@ -1797,6 +1831,202 @@ export function createMainAgents(React, glass, Choice) {
       return h('span', {className: `ma-img-loading ${className}`.trim(), 'aria-label': alt || '图片加载中'}, 'IMG')
     }
     return h('img', {src, alt, className, loading: 'lazy'})
+  }
+
+  function ImageGallery({images = [], agentId = '', onPreview, compact = false}) {
+    const gallery = Array.isArray(images) ? images.filter(image => image?.url) : []
+    if (!gallery.length) return null
+    return h('details', {
+      className: `ma-image-gallery${compact ? ' ma-image-gallery-compact' : ''}`,
+    },
+      h('summary', {className: 'ma-gallery-summary', title: '展开查看图像缩略图'},
+        h('span', {className: 'ma-gallery-glyph', 'aria-hidden': true},
+          Icon(IMAGE_ICON, 14)),
+        h('strong', null, `已查看 ${gallery.length} 张图像`)),
+      h('div', {className: 'ma-gallery-strip', role: 'list'},
+        gallery.map((image, index) => h('button', {
+          key: image.key || image.url || `${index}-${image.filename || 'image'}`,
+          type: 'button',
+          role: 'listitem',
+          className: 'ma-gallery-thumb',
+          title: image.filename || image.title || `查看图像 ${index + 1}`,
+          'aria-label': `放大查看 ${image.filename || image.title || '图像'}，第 ${index + 1} 张，共 ${gallery.length} 张`,
+          onClick: () => onPreview?.(gallery, index),
+        },
+          h('span', {className: 'ma-gallery-thumb-frame'},
+            h(AuthorizedImage, {
+              url: image.url,
+              alt: image.filename || image.title || `图像 ${index + 1}`,
+              className: 'ma-gallery-thumb-img',
+            }))))))
+  }
+
+  function ImageLightbox({images = [], index = 0, agentId = '', onChange, onClose, onDownloadError}) {
+    const gallery = Array.isArray(images) ? images.filter(image => image?.url) : []
+    const currentIndex = Math.max(0, Math.min(gallery.length - 1, Number(index) || 0))
+    const active = gallery[currentIndex]
+    useEffect(() => {
+      const onKeyDown = event => {
+        if (event.key === 'Escape') {
+          event.preventDefault()
+          onClose?.()
+        } else if (event.key === 'ArrowLeft') {
+          event.preventDefault()
+          onChange?.(-1)
+        } else if (event.key === 'ArrowRight') {
+          event.preventDefault()
+          onChange?.(1)
+        }
+      }
+      window.addEventListener('keydown', onKeyDown)
+      return () => window.removeEventListener('keydown', onKeyDown)
+    }, [onChange, onClose])
+    if (!active) return null
+    const filename = active.filename || active.title || `图像 ${currentIndex + 1}`
+    const meta = [filename, active.mime, active.path].filter(Boolean).join(' · ')
+    const canPrevious = currentIndex > 0
+    const canNext = currentIndex < gallery.length - 1
+    return h(Modal, {
+      className: 'fp-dialog ma-preview-dialog ma-lightbox-dialog',
+      open: true,
+      title: gallery.length > 1 ? `${currentIndex + 1} / ${gallery.length} · ${filename}` : filename,
+      closeButton: true,
+      dismissible: true,
+      onOpenChange: open => { if (!open) onClose?.() },
+      footer: h('div', {className: 'ma-preview-footer ma-lightbox-footer'},
+        gallery.length > 1 && h('div', {className: 'ma-lightbox-nav'},
+          h(Button, {
+            type: 'button',
+            size: 'sm',
+            disabled: !canPrevious,
+            'aria-label': '上一张图像',
+            onClick: () => onChange?.(-1),
+          }, '‹ 上一张'),
+          h('span', {className: 'ma-lightbox-counter'}, `${currentIndex + 1} / ${gallery.length}`),
+          h(Button, {
+            type: 'button',
+            size: 'sm',
+            disabled: !canNext,
+            'aria-label': '下一张图像',
+            onClick: () => onChange?.(1),
+          }, '下一张 ›')),
+        h('span', {className: 'ma-lightbox-meta', title: meta}, meta),
+        h(Button, {
+          type: 'button',
+          size: 'sm',
+          onClick: () => downloadAuthorizedAttachment(active.url, filename).catch(err =>
+            onDownloadError?.(err.message || '下载原图失败')),
+        }, '下载原图')),
+    },
+      h('div', {className: 'ma-preview-body ma-lightbox-body'},
+        gallery.length > 1 && h('button', {
+          type: 'button',
+          className: 'ma-lightbox-arrow ma-lightbox-arrow-prev',
+          disabled: !canPrevious,
+          'aria-label': '上一张图像',
+          onClick: () => onChange?.(-1),
+        }, '‹'),
+        h(AuthorizedImage, {
+          key: active.url,
+          url: active.url,
+          alt: filename,
+          className: 'ma-preview-img ma-lightbox-img',
+        }),
+        gallery.length > 1 && h('button', {
+          type: 'button',
+          className: 'ma-lightbox-arrow ma-lightbox-arrow-next',
+          disabled: !canNext,
+          'aria-label': '下一张图像',
+          onClick: () => onChange?.(1),
+        }, '›')))
+  }
+
+  function failedCommand(command) {
+    const status = String(command?.status || '').toLowerCase()
+    return ['failed', 'failure', 'error', 'timeout', 'cancelled', 'canceled'].includes(status) ||
+      (command?.exitCode != null && Number(command.exitCode) !== 0)
+  }
+
+  function commandStatusLabel(command) {
+    if (command?.exitCode != null) return `退出码 ${command.exitCode}`
+    const status = String(command?.status || command?.phase || '').toLowerCase()
+    if (['running', 'started', 'pending', 'in_progress'].includes(status)) return '运行中'
+    if (failedCommand(command)) return '失败'
+    return '已完成'
+  }
+
+  function ActivityRawItem({item, agentId}) {
+    if (item?.role) return h(ToolEventMessage, {message: item, agentId})
+    return h('details', {className: 'ma-event-detail'},
+      h('summary', null,
+        formatTime(item.created), ' · ',
+        item.actor === 'sub_agent' ? '子 Agent · ' : '主 Agent · ',
+        describeActivity(item)),
+      h(OutputText, {
+        item,
+        text: logEventText(item),
+        agentId,
+        title: describeActivity(item),
+      }))
+  }
+
+  function ActivityGroup({
+    events = [],
+    messages = [],
+    agentId = '',
+    onPreview,
+    className = '',
+  }) {
+    const summary = useMemo(
+      () => summarizeActivities({events, messages, agentId}),
+      [events, messages, agentId],
+    )
+    const failures = summary.commands.filter(failedCommand).length
+    const extras = [...summary.tools, ...summary.other]
+    if (!summary.commands.length && !summary.images.length && !extras.length) return null
+    return h('div', {className: `ma-activity-group ${className}`.trim()},
+      summary.images.length > 0 && h(ImageGallery, {
+        images: summary.images,
+        agentId,
+        onPreview,
+      }),
+      summary.commands.length > 0 && h('details', {className: 'ma-terminal-log ma-command-log'},
+        h('summary', {className: 'ma-activity-summary'},
+          h('span', {className: 'ma-activity-symbol', 'aria-hidden': true}, '>_'),
+          h('strong', null, `已运行 ${summary.commands.length} 条命令`),
+          failures > 0 && h('span', {className: 'ma-terminal-failure'}, `${failures} 条异常`)),
+        h('div', {className: 'ma-command-list'},
+          summary.commands.map((command, index) => {
+            const failed = failedCommand(command)
+            return h('details', {
+              key: command.key || `${index}-${command.label || command.command}`,
+              className: `ma-command-event${failed ? ' is-error' : ''}`,
+            },
+              h('summary', {className: 'ma-command-summary'},
+                h('span', {className: 'ma-command-ordinal'}, String(index + 1).padStart(2, '0')),
+                h('code', {className: 'ma-command-line'}, command.command || command.label || '命令'),
+                h('span', {className: 'ma-command-state'}, commandStatusLabel(command))),
+              command.outputRef
+                ? h(OutputText, {
+                    item: {data: {output: command.outputRef}},
+                    text: command.output || '输出已折叠，请点击“查看原文”读取完整内容。',
+                    agentId,
+                    title: `命令输出 · ${command.command || command.label || '命令'}`,
+                  })
+                : command.output
+                  ? h('pre', {className: 'ma-command-output', tabIndex: 0}, command.output)
+                  : h('div', {className: 'ma-command-empty'}, '暂无输出'))
+          }))),
+      extras.length > 0 && h('details', {className: 'ma-terminal-log ma-extra-log'},
+        h('summary', {className: 'ma-activity-summary'},
+          h('span', {className: 'ma-activity-symbol', 'aria-hidden': true}, '⋯'),
+          h('strong', null, `其他执行细节 · ${extras.length}`)),
+        h('div', {className: 'ma-event-list'},
+          extras.map((item, index) => h(ActivityRawItem, {
+            key: item.id || `${item.kind || item.role || 'activity'}-${index}`,
+            item,
+            agentId,
+          })))))
   }
 
   function CollabWorkbenchView({
@@ -1973,7 +2203,25 @@ export function createMainAgents(React, glass, Choice) {
     const draftAttachments = draftAttachmentsMap[selectedId] || []
     const [attachmentError, setAttachmentError] = useState('')
     const [dragActive, setDragActive] = useState(false)
-    const [previewImage, setPreviewImage] = useState(null)
+    const [previewGallery, setPreviewGallery] = useState(null)
+    const openImageGallery = useCallback((images, index = 0) => {
+      const gallery = Array.isArray(images) ? images.filter(image => image?.url) : []
+      if (!gallery.length) return
+      const safeIndex = Math.max(0, Math.min(gallery.length - 1, Number(index) || 0))
+      setPreviewGallery({images: gallery, index: safeIndex})
+    }, [])
+    const stepPreviewGallery = useCallback(delta => {
+      setPreviewGallery(current => {
+        if (!current?.images?.length) return null
+        const nextIndex = Math.max(
+          0,
+          Math.min(current.images.length - 1, (Number(current.index) || 0) + Number(delta || 0)),
+        )
+        if (nextIndex === current.index) return current
+        return {...current, index: nextIndex}
+      })
+    }, [])
+    const closeImageGallery = useCallback(() => setPreviewGallery(null), [])
     const fileInputRef = useRef(null)
     const [drafts, setDrafts] = useState({})
     const [cancelling, setCancelling] = useState(false)
@@ -2402,7 +2650,7 @@ export function createMainAgents(React, glass, Choice) {
       setNotice('')
       setAttachmentError('')
       setDragActive(false)
-      setPreviewImage(null)
+      setPreviewGallery(null)
       setCleanupJob(null)
       setCleaning(false)
       setRebindOpen(false)
@@ -3272,6 +3520,21 @@ export function createMainAgents(React, glass, Choice) {
     const busy = selectedActivity.busy
     const cancellingNow = cancelling || selectedActivity.cancelling
     const archived = Boolean(selected?.archived)
+    const viewSwitchItems = selected && (selected.executor_kind || archived)
+      ? [
+          {value: 'conversation', label: '对话'},
+          {value: 'collab', label: '协作工作台'},
+          {value: 'setup', label: '执行器设置'},
+        ]
+      : selected
+        ? [
+            {value: 'setup', label: '选择执行器'},
+            {value: 'collab', label: '协作工作台'},
+          ]
+        : [
+            {value: 'conversation', label: '对话'},
+            {value: 'collab', label: '协作工作台'},
+          ]
     const currentExecutor = executors[selected?.executor_kind]?.find(item => item.id === selected.executor_id)
     const sideChatAvailable = Boolean(
       selected
@@ -3369,6 +3632,43 @@ export function createMainAgents(React, glass, Choice) {
       changeView('conversation')
     }
     const activeTasks = rosterTasks.filter(task => ['running', 'queued'].includes(task.status))
+    const sessionHead = h('header', {className:'ma-session-head'},
+      selected
+        ? h('div', {className:'ma-session-title'},
+            h('h2', {title:selected.requirement_title},selected.requirement_title),
+            h('div', {className:'ma-session-meta'},h(StatusBadge, {agent:selected,archived}),
+              h('span', {title:selected.worktree_path}, selected.branch),
+              selected.executor_kind && h('span', {title:executorSummary(selected)}, executorSummary(selected))))
+        : h('div', {className:'ma-session-title'},
+            h('h2', null, '协作工作台'),
+            h('div', {className:'ma-session-meta'}, h('span', null, '查看全部主 Agent 的协作关系'))),
+      h('div', {className:'ma-session-tools'},
+        h(SegmentedControl, {
+          className:'ma-view-switch',size:'md',
+          items: viewSwitchItems,
+          value:view,onValueChange:changeView,'aria-label':'主 Agent 页面',
+        }),
+        selected && !archived && h('button', {
+          type: 'button', className: 'ma-icon-btn', 'aria-label': '侧边聊天',
+          'aria-controls': 'main-agent-side-chat',
+          'aria-pressed': sideChatId === selected.id,
+          disabled: !sideChatAvailable,
+          title: sideChatAvailable
+            ? '在右侧打开或收起侧边聊天'
+            : '侧边聊天需要可用且绑定工作树的 CLI 主 Agent',
+          onClick: () => setSideChatId(current => current === selected.id ? '' : selected.id),
+        }, Icon(CHAT_ICON)),
+        selected?.workspace_exists && h(Button, {
+          type: 'button', size: 'sm', variant: 'outline', className: 'ma-worktree-btn',
+          title: `在文件资源管理器中打开工作树：${selected.worktree_path}`,
+          'aria-label': `打开工作树资源管理器：${selected.worktree_path}`,
+          onClick: () => openDeliverable({path: selected.worktree_path}, 'reveal'),
+        }, Icon(FOLDER_ICON, 15), h('span', null, '打开资源管理器')),
+        selected && h('details', {className: 'ma-head-more', ref: headMoreRef},
+          h('summary', {'aria-label': '更多操作', title: '更多操作'}, Icon(MORE_ICON)),
+          h('div', {className: 'ma-head-more-menu'},
+            h(Button, {type: 'button', size: 'sm', onClick: () => toggleRebind()}, rebindOpen ? '收起换绑' : '换绑 Worktree'),
+            h(Button, {type: 'button', size: 'sm', variant: 'outline', disabled: deleteBusy, onClick: () => deleteSession(false)}, '删除会话')))))
 
     return h('section', {className: `ma-page ma-view-${view}${sideChatOpen ? ' ma-side-chat-open' : ''}`},
       h('aside', {className: 'ma-roster' + (rosterOpen ? ' expanded' : '')},
@@ -3466,7 +3766,9 @@ export function createMainAgents(React, glass, Choice) {
                       h('button', {type: 'button', key: task.id, className: 'ma-child-link',
                         'aria-current': trace?.id === task.id ? 'true' : undefined,
                         onClick: () => openThread(task.id), title: task.title},
-                        h('span', null, task.title), h(StatusBadge, {agent: task})))))))
+                        h('span', null, task.title),
+                        h('span', {className: 'ma-subtask-type', title: subtaskTypeLabel(task)}, subtaskTypeLabel(task)),
+                        h(StatusBadge, {agent: task})))))))
               : h('div', {className: 'ma-empty'},
                   h('strong', null, showArchived ? '还没有已归档会话' : '还没有主 Agent'),
                   h('p', null, showArchived
@@ -3474,23 +3776,18 @@ export function createMainAgents(React, glass, Choice) {
                     : '在需求看板领取需求后，会话将显示在这里。'
                 )))),
 
-      trace && h(TaskTrace, {key: trace.id, task: trace, messages, agentId: selected.id, close: () => setTraceId('')}),
+      trace && h(TaskTrace, {
+        key: trace.id,
+        task: trace,
+        messages,
+        agentId: selected.id,
+        close: () => setTraceId(''),
+        onPreview: openImageGallery,
+      }),
       h('main', {className: 'ma-workspace', hidden: Boolean(trace)},
         view === 'collab'
           ? h(React.Fragment, null,
-              h('div', {className: 'ma-collab-top-switch'},
-                h(SegmentedControl, {
-                  className: 'ma-view-switch',
-                  size: 'md',
-                  items: [
-                    {value: 'conversation', label: '对话'},
-                    {value: 'collab', label: '协作工作台'},
-                    ...(selected && (selected.executor_kind || archived) ? [{value: 'setup', label: '执行器设置'}] : []),
-                  ],
-                  value: view,
-                  onValueChange: changeView,
-                  'aria-label': '主 Agent 页面',
-                })),
+              sessionHead,
               h(CollabWorkbenchView, {
                 currentAgentId: selectedId,
                 onOpenMainAgent: (agentId, configured = true) => {
@@ -3539,39 +3836,7 @@ export function createMainAgents(React, glass, Choice) {
                   !showArchived && onOpenKanban && h(Button, {type:'button',variant:'filled',onClick:onOpenKanban}, '打开需求看板'),
                   h(Button, {type:'button',variant:'outline',onClick:()=>changeView('collab')}, '打开协作工作台'))))
           : h(React.Fragment, null,
-              h('header', {className:'ma-session-head'},
-                h('div', {className:'ma-session-title'},
-                  h('h2', {title:selected.requirement_title},selected.requirement_title),
-                  h('div', {className:'ma-session-meta'},h(StatusBadge, {agent:selected,archived}),
-                    h('span', {title:selected.worktree_path}, selected.branch),
-                    selected.executor_kind && h('span', {title:executorSummary(selected)}, executorSummary(selected)))),
-                h('div', {className:'ma-session-tools'},
-                  h(SegmentedControl, {
-                    className:'ma-view-switch',size:'md',
-                    items: selected.executor_kind || archived
-                      ? [{value:'conversation',label:'对话'},{value:'collab',label:'协作工作台'},{value:'setup',label:'执行器设置'}]
-                      : [{value:'setup',label:'选择执行器'},{value:'collab',label:'协作工作台'}],
-                    value:view,onValueChange:changeView,'aria-label':'主 Agent 页面',
-                  }),
-                  !archived && h('button', {
-                    type: 'button', className: 'ma-icon-btn', 'aria-label': '侧边聊天',
-                    'aria-controls': 'main-agent-side-chat',
-                    'aria-pressed': sideChatId === selected.id,
-                    disabled: !sideChatAvailable,
-                    title: sideChatAvailable
-                      ? '在右侧打开或收起侧边聊天'
-                      : '侧边聊天需要可用且绑定工作树的 CLI 主 Agent',
-                    onClick: () => setSideChatId(current => current === selected.id ? '' : selected.id),
-                  }, Icon(CHAT_ICON)),
-                  h('details', {className: 'ma-head-more', ref: headMoreRef},
-                    h('summary', {'aria-label': '更多操作', title: '更多操作'}, Icon(MORE_ICON)),
-                    h('div', {className: 'ma-head-more-menu'},
-                      selected.workspace_exists && h(Button, {
-                        type: 'button', size: 'sm', title: `在文件资源管理器中打开工作树：${selected.worktree_path}`,
-                        onClick: () => openDeliverable({path: selected.worktree_path}, 'reveal'),
-                      }, '打开资源管理器'),
-                      h(Button, {type: 'button', size: 'sm', onClick: () => toggleRebind()}, rebindOpen ? '收起换绑' : '换绑 Worktree'),
-                      h(Button, {type: 'button', size: 'sm', variant: 'outline', disabled: deleteBusy, onClick: () => deleteSession(false)}, '删除会话'))))),
+              sessionHead,
               selected.can_cleanup && h('section', {className: 'ma-panel ma-release'},
                 h('div', null, h('strong', null, '已完成工作树'),
                   h('p', null, '清除后移除目录及 Git 工作树登记，删除全部本地内容，保留 Git 分支。')),
@@ -3751,10 +4016,18 @@ export function createMainAgents(React, glass, Choice) {
                           events: message.events || [],
                           onOpen: openThread,
                           agentId: selectedId,
+                          onPreview: openImageGallery,
                         })
                       }
-                    if (message.events) return h(TimelineEventLog, {key: message.id, events: message.events, agentId: selectedId})
-                    if (message.entries) return h(ActivityLog, {key: message.id, title: message.logTitle, entries: message.entries, agentId: selectedId})
+                    if (message.events || message.entries) {
+                      return h(ActivityGroup, {
+                        key: message.id,
+                        events: message.events || [],
+                        messages: message.entries || [],
+                        agentId: selectedId,
+                        onPreview: openImageGallery,
+                      })
+                    }
                     const event = message.metadata?.event || ''
                     if (event === 'route') return h(RouteMessage, {key: message.id, message})
                     if (event === 'local_accepted') {
@@ -3792,6 +4065,17 @@ export function createMainAgents(React, glass, Choice) {
                         }))
                     }
                     const deliverables = message.metadata?.deliverables || []
+                    const messageImages = collectImages({messages: [message], agentId: selectedId})
+                    const imageAttachments = (message.metadata?.attachments || []).filter(att => att.kind === 'image')
+                    const galleryImages = messageImages.length > 0 ? messageImages : imageAttachments.map((att, index) => ({
+                      key: att.id || `attachment-${index}`,
+                      url: attachmentContentUrl(selectedId, att.id),
+                      attachmentId: att.id || '',
+                      filename: att.filename || '',
+                      mime: att.mime_type || att.mime || '',
+                      title: att.filename || '',
+                      order: index,
+                    }))
                     return h('article', {
                       key: message.id,
                       className: `ma-message ma-message-${message.role}`,
@@ -3823,12 +4107,15 @@ export function createMainAgents(React, glass, Choice) {
                         message.metadata.attachments.map(att => {
                           const url = attachmentContentUrl(selectedId, att.id)
                           if (att.kind === 'image') {
+                            const imageIndex = Math.max(0, galleryImages.findIndex(image =>
+                              image.attachmentId === att.id || image.url === url
+                            ))
                             return h('button', {
                               key: att.id,
                               type: 'button',
                               className: 'ma-msg-att-img',
                               title: `点击查看大图 · ${att.filename}`,
-                              onClick: () => setPreviewImage({url, filename: att.filename, meta: attachmentSummaryText(att)}),
+                              onClick: () => openImageGallery(galleryImages, imageIndex),
                             },
                               h(AuthorizedImage, {url, alt: att.filename, className: 'ma-msg-att-img-el'}),
                               h('span', {className: 'ma-msg-att-img-name'}, att.filename))
@@ -4075,23 +4362,14 @@ export function createMainAgents(React, glass, Choice) {
                         disabled: needsExecutor || permissionBusy || Boolean(selectionBusy) || cancellingNow || archived || selected.workspace_released || !selected.executor_kind || previewSubmitting || (!draft.trim() && !draftAttachments.some(a => !a._uploading)) || draftAttachments.some(a => a._uploading) || sending,
                         }, sending ? '发送中…' : draftAttachments.some(a => a._uploading) ? '附件上传中…' : previewSubmitting ? '后台提交中…' : busy ? (liveSteer ? '直接接续发送' : '发送补充消息') : '发送给主 Agent'
                 )))))))),
-      previewImage && h(Modal, {
-        className: 'fp-dialog ma-preview-dialog',
-        open: true,
-        title: previewImage.filename || '图片预览',
-        closeButton: true,
-        dismissible: true,
-        onOpenChange: open => { if (!open) setPreviewImage(null) },
-        footer: h('div', {className: 'ma-preview-footer'},
-          h('span', null, previewImage.meta || ''),
-          h(Button, {
-            type: 'button',
-            size: 'sm',
-            onClick: () => downloadAuthorizedAttachment(previewImage.url, previewImage.filename).catch(err => setError(err.message || '下载原图失败')),
-          }, '下载原图')),
-      },
-        h('div', {className: 'ma-preview-body'},
-          h(AuthorizedImage, {url: previewImage.url, alt: previewImage.filename, className: 'ma-preview-img'}))),
+      previewGallery?.images?.length && h(ImageLightbox, {
+        images: previewGallery.images,
+        index: previewGallery.index,
+        agentId: selectedId,
+        onChange: stepPreviewGallery,
+        onClose: closeImageGallery,
+        onDownloadError: message => setError(message),
+      }),
       sideChatMotion.present && activeSideChatAgent && h(SideChat, {
         key: activeSideChatAgent.id,
         agent: activeSideChatAgent,

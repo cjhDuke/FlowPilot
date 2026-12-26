@@ -90,6 +90,7 @@ if __name__ == "__main__":
             "inputSchema": fn.get("parameters", {"type": "object", "properties": {}}),
         })
 
+    turn_state = {"task_ids": [], "observed": set()}
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -139,7 +140,6 @@ if __name__ == "__main__":
                 else:
                     agent = {"id": agent_id, "workspace_path": "."}
 
-                turn_state = {"task_ids": [], "count": 0, "observed": set()}
                 res_dict = main_agents._execute_tool(connect_factory, agent, turn_id, t_name, json.dumps(t_args, ensure_ascii=False), turn_state)
                 result_content = json.dumps(res_dict, ensure_ascii=False)
             except Exception as e:

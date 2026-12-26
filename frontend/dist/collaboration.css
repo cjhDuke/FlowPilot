@@ -455,6 +455,8 @@
 }
 .kanban-attachment-name:hover{color:#1b58b5;text-decoration:underline}
 .kanban-attachment-info>span{font-size:10px;color:#697e9b}
+.kanban-attachment-info>span a{color:#245bb7;text-decoration:none}
+.kanban-attachment-info>span a:hover{text-decoration:underline}
 .kanban-attachment-download,.kanban-attachment-remove{
   display:grid;place-items:center;width:28px;height:28px;flex:none;border:0;
   border-radius:8px;background:transparent;color:#56709a;text-decoration:none;cursor:pointer;
@@ -765,6 +767,12 @@
 .gt-pin{bottom:39px;display:grid;gap:3px;max-width:204px;border-radius:16px;box-shadow:0 2px 6px #23345215;
  background:#f2f8ffed;border:1px solid #ffffffb8;padding:8px 14px;text-align:left;font-size:14px}
 .gt-pin-refs{display:grid;gap:2px;min-width:0}
+.gt-pin-ref{
+  display:block;min-width:0;max-width:100%;padding:0;border:0;border-radius:5px;
+  background:none;color:inherit;font:inherit;text-align:left;cursor:pointer;
+}
+.gt-pin-ref:hover b{color:var(--send,#4176e6);text-decoration:underline;text-underline-offset:2px}
+.gt-pin-ref:focus-visible{outline:2px solid var(--send,#4176e6);outline-offset:2px}
 .gt-pin b{
   display:block;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
   line-height:1.35;
@@ -2022,6 +2030,18 @@
 /* ================================================================== */
 
 /* B. Feature classes added in 2f09042..ad2bc43~1 */
+.kanban-claim-summary{display:grid;gap:7px;min-width:0}
+.kanban-claim-requirement{display:grid;gap:2px;min-width:0}
+.kanban-claim-requirement-label{font-size:11px;font-weight:500;letter-spacing:.02em;color:#60748f}
+.kanban-claim-title{font-size:14px;font-weight:600;line-height:1.55;color:#1f3658;overflow-wrap:anywhere}
+.kanban-claim-copy{margin:0;font-size:12.5px;line-height:1.6;color:#546177;overflow-wrap:anywhere}
+.fp-shell .kanban-claim-progress{display:flex;align-items:center;gap:10px;min-width:0;padding:10px 12px;border:1px solid var(--ui-glass-border,rgba(255,255,255,.62));border-radius:12px;background-color:var(--ui-glass-soft,rgba(255,255,255,.44));-webkit-backdrop-filter:blur(10px) saturate(1.4);backdrop-filter:blur(10px) saturate(1.4);box-shadow:var(--ui-glass-inset,inset 0 1px 0 rgba(255,255,255,.82));font-size:12.5px;line-height:1.5;color:#40587b}
+.kanban-claim-progress-copy{display:grid;gap:2px;min-width:0}
+.kanban-claim-progress-copy strong{font-size:12.5px;font-weight:500;color:#1f3658;overflow-wrap:anywhere}
+.kanban-claim-progress-copy span{font-size:11.5px;color:#607086;font-variant-numeric:tabular-nums}
+.kanban-claim-spinner{width:18px;height:18px;flex:none;border:2px solid rgba(65,118,230,.24);border-top-color:#4176e6;border-radius:50%;animation:kanban-claim-spin .8s linear infinite}
+@keyframes kanban-claim-spin{to{transform:rotate(360deg)}}
+@media(prefers-reduced-motion:reduce){.kanban-claim-spinner{animation:none}}
 .kanban-help{display:grid;gap:10px}
 .kanban-help-title{font-size:13px;font-weight:500;color:#25456f}
 .kanban-help-list{display:grid;gap:6px;margin:0;padding-left:19px;color:#4b627f;font-size:12.5px;line-height:1.6}

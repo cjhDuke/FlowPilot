@@ -37,12 +37,12 @@
 | --- | --- |
 | 导航、项目、密钥、文件与草稿 | [shell.js](../frontend/dist/shell.js) 中的 `createShell` 和 `Shell` |
 | 首页、导航、弹窗 | [shell.css](../frontend/dist/shell.css) 中的 `.main-nav`、`.mobile-nav`、`.fp-prompt`、`.fp-dialog` |
-| 全局玻璃令牌与公共控件兜底 | [unify.css](../frontend/dist/unify.css)（最后加载，定义 `--ui-glass-*` / `--ui-btn-*` 与 `.fp-glass-*`） |
+| 公共控件、天空玻璃勾选框与滚动条 | [controls.css](../frontend/dist/controls.css)（`.fp-choice`、`.fp-options`、统一天空蓝玻璃圆角 checkbox/radio） |
 | 需求看板、Git 树 | [shell.js](../frontend/dist/shell.js)、[kanban.js](../frontend/dist/kanban.js)、[git-tree.js](../frontend/dist/git-tree.js) 与 [collaboration.css](../frontend/dist/collaboration.css) |
 | 节点、工具、协作、队列、日志 | [paper.css](../frontend/dist/paper.css) 中的 `.flow-node`、`.agent-card`、`.inspector`、`.log-panel` |
-| 切换、按压、展开、减少动态效果 | [motion.css](../frontend/dist/motion.css) 的变量和关键帧，原生按钮按压见 [press.js](../frontend/dist/press.js) |
+| 切换、果冻按压、喇叭形弹窗展开、减少动态效果 | [motion.css](../frontend/dist/motion.css)、[press.js](../frontend/dist/press.js) 与 [sheet-motion.js](../frontend/dist/sheet-motion.js) |
 
-原工作台样式由 shell.css 引入并放在低优先级的 workbench 层。外壳样式依次加载 shell、usage-guide、panorama、panorama-canvas、motion、paper、rail、controls、collaboration、collab-flow、main-agents、main-agent-side-chat、conflict-chat、main-agent-rules，最后加载全局统一层 `unify.css`；Glisse 自动注入自己的样式。[toolbar.js](../frontend/dist/toolbar.js) 管理三视图、详情和更多操作。[sky.js](../frontend/dist/sky.js) 在外壳首次挂载时绘制一张固定天空，视图切换时复用。旧的 studio.css 不参与当前加载。新增页面使用 `fp-` 前缀，工作台样式限定在 `.app` 内，协作页样式限定在 `.collab-page`、`.kanban-*` 和 `.git-*`。新增动效集中放在 motion.css。`unify.css` 在第三轮统一提供玻璃材质兜底（按钮、输入、弹窗、原生控件等），但仍不覆盖协作、主 Agent、规则或需求分析页各自的布局宽度与内边距；页面可通过 `--ui-btn-*` 和 `--ui-glass-*` 变量调节材质，不要用扁平纯色覆盖。Glisse 控件的轨道、滑块与外壳由组件自身提供，页面样式只负责尺寸和位置。
+原工作台样式由 shell.css 引入并放在低优先级的 workbench 层。外壳样式依次加载 shell、usage-guide、panorama、panorama-canvas、motion、paper、rail、controls、collaboration、collab-flow、main-agents、main-agent-side-chat、conflict-chat、main-agent-rules（已移除旧 `unify.css` 全局覆写层）；Glisse 自动注入自己的样式。[toolbar.js](../frontend/dist/toolbar.js) 管理三视图、详情和更多操作。[sky.js](../frontend/dist/sky.js) 在外壳首次挂载时绘制一张固定天空，主 Agent、冲突合并、Agent 规则、协作工作台、Git 树、需求看板与需求分析均透出同一天空背景并叠加轻度磨砂玻璃表面。旧的 studio.css 不参与当前加载。新增页面使用 `fp-` 前缀，工作台样式限定在 `.app` 内，协作页样式限定在 `.collab-page`、`.kanban-*` 和 `.git-*`。新增动效集中放在 `motion.css`、`press.js` 与 `sheet-motion.js`。页面宽泛按钮/输入规则必须排除 `:not([class*="lg-"])` 与 `:not([type=checkbox]):not([type=radio])`，避免污染 Glisse 组件轨道、形成双框或拉宽勾选框。
 
 当前运行包只有已编译的桌面 React 入口。在其挂载处通过 `createShell(React, Workspace, samples, request, upload, glass)` 接入外壳。更新运行包时需同时迁移以下接点。
 

@@ -70,6 +70,8 @@ const CLAIM_WORKTREE_KEY = 'flowpilot.kanban.claimWorktree'
 const KANBAN_CACHE_LIMIT = 16
 const KANBAN_CACHE_FRESH_MS = 5000
 const AUTO_SYNC_STATUS_REFRESH_MS = 5000
+const CLAIM_PROGRESS_POLL_MS = 650
+const CLAIM_DEFAULT_PROGRESS = '正在加载，请稍候…'
 const KANBAN_CARDS_CACHE = new Map()
 
 
@@ -113,6 +115,47 @@ function defaultWorktreeRoot(repo) {
 
 function pathName(value) {
   return String(value || '').split(/[\\/]/).filter(Boolean).at(-1) || ''
+}
+
+export function startClaimProgressPolling(itemId, request, onProgress, options = {}) {
+  const pollMs = Math.max(1, Number(options.pollMs) || CLAIM_PROGRESS_POLL_MS)
+  const elapsedMs = Math.max(1, Number(options.elapsedMs) || 1000)
+  const now = typeof options.now === 'function' ? options.now : () => Date.now()
+  const startedAt = now()
+  let stopped = false
+  let inFlight = false
+  let lastElapsed = 0
+  const reportElapsed = () => {
+    if (stopped) return
+    const seconds = Math.max(0, Math.floor((now() - startedAt) / 1000))
+    if (seconds === lastElapsed) return
+    lastElapsed = seconds
+    if (typeof options.onElapsed === 'function') options.onElapsed(seconds)
+  }
+  const poll = async () => {
+    if (stopped || inFlight) return
+    inFlight = true
+    try {
+      const progress = await request('/kanban/' + encodeURIComponent(itemId) + '/claim-progress')
+      if (stopped) return
+      const message = typeof progress?.message === 'string' ? progress.message.trim() : ''
+      if (progress?.active !== false && message && typeof onProgress === 'function') {
+        onProgress(message)
+      }
+    } catch {
+      /* Progress polling is best-effort and must never interrupt claiming. */
+    } finally {
+      inFlight = false
+    }
+  }
+  poll()
+  const pollTimer = setInterval(poll, pollMs)
+  const elapsedTimer = setInterval(reportElapsed, elapsedMs)
+  return () => {
+    stopped = true
+    clearInterval(pollTimer)
+    clearInterval(elapsedTimer)
+  }
 }
 
 const MAX_REQUIREMENT_ATTACHMENTS = 20
@@ -461,6 +504,8 @@ export function createKanban(React, glass, request, Choice) {
     const [claiming, setClaiming] = useState(null)
     const [claimForm, setClaimForm] = useState({path: '', branch: ''})
     const [claimBusy, setClaimBusy] = useState(false)
+    const [claimProgress, setClaimProgress] = useState('')
+    const [claimElapsed, setClaimElapsed] = useState(0)
     const [nameBusy, setNameBusy] = useState(false)
     const [claimError, setClaimError] = useState('')
     const [dragging, setDragging] = useState('')
@@ -482,6 +527,7 @@ export function createKanban(React, glass, request, Choice) {
     const uploadInput = useRef(null)
     const pendingAttachmentsRef = useRef([])
     const pendingSequence = useRef(0)
+    const claimProgressStop = useRef(null)
     const profiles = models?.profiles
     const agentOptions = useMemo(() => decompositionAgentOptions(profiles), [profiles])
     const preferredAgent = agentOptions.find(item => item.value === models?.active?.id)?.value
@@ -508,6 +554,8 @@ export function createKanban(React, glass, request, Choice) {
     }, [viewer])
 
     useEffect(() => () => {
+      claimProgressStop.current?.()
+      claimProgressStop.current = null
       for (const item of pendingAttachmentsRef.current) {
         if (item.previewUrl) URL.revokeObjectURL(item.previewUrl)
       }
@@ -856,7 +904,15 @@ export function createKanban(React, glass, request, Choice) {
         setCards(current => current?.map(card => card.id === targetId
           ? {...card, attachments: [...(card.attachments || []), ...items]}
           : card) || current)
-        setNotice(`已上传 ${items.length} 个附件。`)
+        const syncErrors = items.filter(item => item.sync_error)
+        setNotice(syncErrors.length
+          ? `已上传 ${items.length} 个附件，其中 ${syncErrors.length} 个未同步到 GitHub。`
+          : `已上传 ${items.length} 个附件。`)
+        if (syncErrors.length) {
+          setAttachmentError(syncErrors
+            .map(item => `${item.filename}：${item.sync_error}`)
+            .join('；'))
+        }
       } catch (problem) {
         setAttachmentError(problem?.message || String(problem))
       } finally {
@@ -893,6 +949,10 @@ export function createKanban(React, glass, request, Choice) {
 
     async function removeAttachment(attachment) {
       if (attachmentBusy || busy) return
+      if (attachment.can_delete === false) {
+        setAttachmentError('该图片直接写入 GitHub Issue 正文，请到 GitHub 中移除。')
+        return
+      }
       if (!editing?.id) {
         removePendingAttachment(attachment.id)
         return
@@ -1212,6 +1272,7 @@ export function createKanban(React, glass, request, Choice) {
     async function claim(event) {
       event.preventDefault()
       if (!claiming || claimBusy || nameBusy) return
+      const targetId = claiming.id
       const path = claimForm.path.trim()
       const branch = claimForm.branch.trim()
       if (!boardRepo) {
@@ -1224,8 +1285,15 @@ export function createKanban(React, glass, request, Choice) {
       }
       setClaimBusy(true)
       setClaimError('')
+      setClaimProgress('')
+      setClaimElapsed(0)
+      claimProgressStop.current?.()
+      claimProgressStop.current = startClaimProgressPolling(
+        targetId, request, setClaimProgress,
+        {onElapsed: setClaimElapsed},
+      )
       try {
-        const saved = await request('/kanban/' + claiming.id + '/claim', 'POST', {path, branch, sync_main: true})
+        const saved = await request('/kanban/' + targetId + '/claim', 'POST', {path, branch, sync_main: true})
         setCards(items => sortCards(items.map(item => item.id === saved.id ? saved : item)))
         rememberClaimMemory(boardRepo, path)
         setNotice(`已领取「${saved.title}」，分支 ${saved.branch} 已创建。工作树位置：${saved.worktree}`)
@@ -1234,7 +1302,11 @@ export function createKanban(React, glass, request, Choice) {
       } catch (problem) {
         setClaimError(String(problem))
       } finally {
+        claimProgressStop.current?.()
+        claimProgressStop.current = null
         setClaimBusy(false)
+        setClaimProgress('')
+        setClaimElapsed(0)
       }
     }
 
@@ -1406,11 +1478,30 @@ export function createKanban(React, glass, request, Choice) {
                       download: attachmentsItem.filename,
                       title: `下载附件：${attachmentsItem.filename}`,
                     }, attachmentsItem.filename),
-              h('span', null, formatFileSize(attachmentsItem.size_bytes)
+              h('span', {
+                title: attachmentsItem.sync_error || undefined,
+                'aria-label': attachmentsItem.sync_error
+                  ? `GitHub 同步失败：${attachmentsItem.sync_error}`
+                  : undefined,
+              }, formatFileSize(attachmentsItem.size_bytes)
                 + (attachmentsItem.summary?.width
                   ? ` · ${attachmentsItem.summary.width}×${attachmentsItem.summary.height}`
                   : '')
-                + (isPending ? ' · 待上传' : ''))),
+                + (isPending ? ' · 待上传' : '')
+                + (attachmentsItem.sync_status === 'error'
+                  ? ' · GitHub 同步失败'
+                  : attachmentsItem.remote_url
+                    ? (attachmentsItem.sync_status === 'pending'
+                      ? ' · 待同步 GitHub'
+                      : ' · 已同步 GitHub')
+                    : ''),
+                attachmentsItem.remote_url && h('a', {
+                  href: attachmentsItem.remote_url,
+                  target: '_blank',
+                  rel: 'noopener noreferrer',
+                  title: '在 GitHub 查看附件',
+                  onClick: event => event.stopPropagation(),
+                }, ' 查看'))),
             !isPending && h('a', {
               className: 'kanban-attachment-download',
               href: attachmentsItem.url + '?download=1',
@@ -1421,11 +1512,15 @@ export function createKanban(React, glass, request, Choice) {
             h('button', {
               type: 'button',
               className: 'kanban-attachment-remove',
-              disabled: locked,
-              title: isPending ? '移除待上传附件' : '删除附件',
-              'aria-label': isPending
-                ? `移除待上传附件：${attachmentsItem.filename}`
-                : `删除附件：${attachmentsItem.filename}`,
+              disabled: locked || attachmentsItem.can_delete === false,
+              title: attachmentsItem.can_delete === false
+                ? 'GitHub Issue 正文图片请在 GitHub 中移除'
+                : isPending ? '移除待上传附件' : '删除附件',
+              'aria-label': attachmentsItem.can_delete === false
+                ? `请在 GitHub 中移除正文图片：${attachmentsItem.filename}`
+                : isPending
+                  ? `移除待上传附件：${attachmentsItem.filename}`
+                  : `删除附件：${attachmentsItem.filename}`,
               onClick: () => removeAttachment(attachmentsItem),
             }, icons.trash))
           }))
@@ -1742,9 +1837,17 @@ export function createKanban(React, glass, request, Choice) {
             disabled: claimBusy || nameBusy || !boardRepo || !claimForm.branch.trim()},
           '确认领取'))},
       h('form', {id: 'kanban-claim-form', className: 'kanban-form', onSubmit: claim},
-        h('p', {className: 'kanban-claim-copy'},
-          h('strong', null, claiming?.title || ''),
-          ' 将同步上游 main 后创建分支与工作树。'),
+        h('div', {className: 'kanban-claim-summary'},
+          h('div', {className: 'kanban-claim-requirement'},
+            h('span', {className: 'kanban-claim-requirement-label'}, '需求标题'),
+            h('strong', {className: 'kanban-claim-title'}, claiming?.title || '')),
+          h('p', {className: 'kanban-claim-copy'},
+            '确认后将同步 main，并创建独立分支与 Worktree，完成后打开主 Agent。')),
+        claimBusy && h('div', {className: 'kanban-claim-progress', role: 'status', 'aria-live': 'polite'},
+          h('span', {className: 'kanban-claim-spinner', 'aria-hidden': true}),
+          h('div', {className: 'kanban-claim-progress-copy'},
+            h('strong', null, claimProgress || CLAIM_DEFAULT_PROGRESS),
+            h('span', null, `已用时 ${claimElapsed} 秒`))),
         h('div', {className: 'kanban-claim-repo'},
           h('div', null,
             h('span', null, '看板项目仓库'),
@@ -1763,11 +1866,11 @@ export function createKanban(React, glass, request, Choice) {
           agentOptions.length > 0 && h('p', {className: 'kanban-agent-note'},
             '仅发送标题与说明生成分支名，可手动修改。')),
         h('label', null, '分支名称',
-          h(Input, {value: claimForm.branch, maxLength: 200,
+          h(Input, {value: claimForm.branch, maxLength: 200, disabled: claimBusy,
             onValueChange: value => setClaimForm({...claimForm, branch: value}),
             placeholder: '例如：feat/agent-name-worktree', 'aria-label': '领取分支名称'})),
         h('label', null, 'Worktree 根目录',
-          h(Input, {value: claimForm.path, maxLength: 4096,
+          h(Input, {value: claimForm.path, maxLength: 4096, disabled: claimBusy,
             onValueChange: value => setClaimForm({...claimForm, path: value}),
             placeholder: '例如：D:\\GithubProjects\\worktrees\\flowpilot',
             'aria-label': 'Worktree 根目录'})),

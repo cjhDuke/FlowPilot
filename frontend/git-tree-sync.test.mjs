@@ -12,6 +12,7 @@ import {
   preferredRepoPath,
   removeRecentPath,
   switchableBranches,
+  topologyBranch,
   watchUpstreamMain,
 } from './dist/git-tree.js'
 
@@ -42,6 +43,17 @@ test('agent task worktree labels stay textual for API objects', () => {
 test('sync defaults to main when the local main branch exists', () => {
   assert.equal(defaultSyncBranch(['feat/a', 'main'], 'feat/a'), 'main')
   assert.equal(defaultSyncBranch(['feat/a'], 'feat/a'), 'feat/a')
+})
+
+test('branch actions resolve branches retained outside filtered lanes', () => {
+  const hidden = {branch: 'feat/filtered', sha: 'a'.repeat(40)}
+  const visible = {branch: 'feat/visible', sha: 'b'.repeat(40)}
+  const primary = {branch: 'main', sha: 'c'.repeat(40)}
+
+  assert.equal(topologyBranch({all_lanes: [hidden], lanes: [], primary}, 'feat/filtered'), hidden)
+  assert.equal(topologyBranch({all_lanes: [], lanes: [visible], primary}, 'feat/visible'), visible)
+  assert.equal(topologyBranch({all_lanes: [], lanes: [], primary}, 'main'), primary)
+  assert.equal(topologyBranch({all_lanes: [], lanes: [], primary}, 'missing'), null)
 })
 
 test('last selected repository wins and recent history is the fallback', () => {
@@ -252,6 +264,26 @@ test('git tree exposes one-click upstream main sync to fork and local main', () 
   assert.match(tree, /\/git\/fork\/sync-main/)
   assert.match(tree, /fork_remote: 'origin', upstream_remote: 'upstream'/)
   assert.match(tree, /不强推、不 reset/)
+})
+
+test('topology branch labels open branch actions without hijacking commit clicks', () => {
+  const tree = readFileSync(new URL('./dist/git-tree.js', import.meta.url), 'utf8')
+  const branchLabel = tree.slice(
+    tree.indexOf('function openBranchMenu('),
+    tree.indexOf('function node(n)'),
+  )
+  const node = tree.slice(
+    tree.indexOf('function node(n)'),
+    tree.indexOf('function card(lane)'),
+  )
+
+  assert.match(branchLabel, /event\.stopPropagation\(\)/)
+  assert.match(branchLabel, /type: 'branch', branch, x, y/)
+  assert.match(node, /className: 'gt-pin-ref'/)
+  assert.match(node, /onClick: event => openBranchMenu\(name, event\)/)
+  assert.match(node, /onContextMenu: event => openBranchMenu\(name, event\)/)
+  assert.match(node, /onClick: \(\) => \{ setFocus\(n\.sha\); onSelect\(n\.sha\) \}/)
+  assert.match(tree, /const lane = topologyBranch\(data, (?:activeM|m)enu\.branch\)/)
 })
 
 test('collaboration views retain their last repository and cached content', () => {

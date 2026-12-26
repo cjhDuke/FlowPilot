@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import errno
 import logging
 import os
 from pathlib import Path
@@ -39,6 +40,8 @@ PHASE_LABELS = {
 }
 
 MAX_RETAINED_JOBS = 120
+REMOVAL_RETRY_ATTEMPTS = 4
+REMOVAL_RETRY_DELAY_SECONDS = 0.15
 
 
 def _now_iso() -> str:
@@ -192,7 +195,9 @@ def inspect_worktree_state(repo_root: str | Path, target_path: str | Path) -> di
     dir_exists = target.exists() or worktree_env._is_link(target)
     wt_entry = None
     try:
-        _, wt_entry = git_tree._worktree_at(base, str(target))
+        _, wt_entry = git_tree._worktree_at(
+            base, str(target), include_status=False,
+        )
     except Exception:
         wt_entry = None
     git_registered = bool(wt_entry)
@@ -261,6 +266,17 @@ def _inspect_orphaned_dir_blockers(target: Path, base: Path | None = None) -> li
     return blockers
 
 
+def _orphaned_dir_blocker_error(
+    blockers: list[str], state: dict[str, Any],
+) -> WorktreeOpError:
+    shown = blockers[:worktree_env.REMOVAL_LIST_LIMIT]
+    lines = ["检测到残留工作树目录（已不在 Git 登记中），但包含以下文件，未强制删除："]
+    lines.extend(f"- {item}" for item in shown)
+    if len(blockers) > worktree_env.REMOVAL_LIST_LIMIT:
+        lines.append("- 其余文件未列出")
+    return WorktreeOpError("\n".join(lines), status_code=409, state=state)
+
+
 def _directory_removal_error(exc: OSError, state: dict[str, Any]) -> str:
     if isinstance(exc, PermissionError):
         return (
@@ -272,8 +288,22 @@ def _directory_removal_error(exc: OSError, state: dict[str, Any]) -> str:
     return f"清理残留目录失败：{exc}{_describe_partial_state(state)}"
 
 
-def _remove_dir_safely(target: Path, *, _allow_acl_repair: bool = True) -> None:
-    """Remove a directory tree after shared environment links have already been unlinked."""
+def _is_retryable_removal_error(error: OSError) -> bool:
+    if isinstance(error, (PermissionError, FileNotFoundError)):
+        return True
+    if getattr(error, "winerror", None) in (5, 32, 33, 145):
+        return True
+    return getattr(error, "errno", None) in (
+        errno.EACCES,
+        errno.EPERM,
+        errno.EBUSY,
+        errno.ENOTEMPTY,
+        errno.EEXIST,
+    )
+
+
+def _remove_dir_once(target: Path) -> None:
+    """Remove one directory tree after unlinking links without following them."""
     if worktree_env._is_link(target):
         if os.name == "nt":
             os.rmdir(target)
@@ -305,12 +335,39 @@ def _remove_dir_safely(target: Path, *, _allow_acl_repair: bool = True) -> None:
         except OSError:
             raise exc_info[1]
 
-    try:
-        shutil.rmtree(target, onerror=_on_error)
-    except PermissionError:
-        if not _allow_acl_repair or not worktree_env.repair_windows_access(target, target):
-            raise
-        _remove_dir_safely(target, _allow_acl_repair=False)
+    shutil.rmtree(target, onerror=_on_error)
+
+
+def _remove_dir_safely(target: Path, *, _allow_acl_repair: bool = True) -> None:
+    """Remove a directory tree after shared environment links have been unlinked."""
+    acl_repaired = False
+    attempt = 0
+    while True:
+        attempt += 1
+        if not target.exists() and not worktree_env._is_link(target):
+            return
+        try:
+            _remove_dir_once(target)
+        except OSError as exc:
+            if not target.exists() and not worktree_env._is_link(target):
+                return
+            if (
+                isinstance(exc, PermissionError)
+                and _allow_acl_repair
+                and not acl_repaired
+            ):
+                acl_repaired = True
+                if worktree_env.repair_windows_access(target, target):
+                    continue
+            if attempt >= REMOVAL_RETRY_ATTEMPTS or not _is_retryable_removal_error(exc):
+                raise
+            time.sleep(REMOVAL_RETRY_DELAY_SECONDS * attempt)
+        else:
+            if not target.exists() and not worktree_env._is_link(target):
+                return
+            if attempt >= REMOVAL_RETRY_ATTEMPTS:
+                raise OSError(f"删除目录后仍存在残留：{target}")
+            time.sleep(REMOVAL_RETRY_DELAY_SECONDS * attempt)
 
 
 def _set_phase(job: WorktreeJob, phase: str) -> None:
@@ -340,6 +397,7 @@ def _run_removal_pipeline(
     *,
     expected_branch: str = "",
     require_clean_operation: bool = False,
+    validate_state: Callable[[dict[str, Any]], None] | None = None,
     on_success: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     base = git_tree._repo(job.repo or None)
@@ -369,6 +427,8 @@ def _run_removal_pipeline(
                 status_code=409,
                 state=state,
             )
+        if validate_state is not None:
+            validate_state(state)
 
         partial = state["partial_state"]
         if partial == "removed":
@@ -406,12 +466,7 @@ def _run_removal_pipeline(
             if not job.force:
                 blockers = _inspect_orphaned_dir_blockers(target, base)
                 if blockers:
-                    shown = blockers[:worktree_env.REMOVAL_LIST_LIMIT]
-                    lines = ["检测到残留工作树目录（已不在 Git 登记中），但包含以下文件，未强制删除："]
-                    lines.extend(f"- {item}" for item in shown)
-                    if len(blockers) > worktree_env.REMOVAL_LIST_LIMIT:
-                        lines.append("- 其余文件未列出")
-                    raise WorktreeOpError("\n".join(lines), status_code=409, state=state)
+                    raise _orphaned_dir_blocker_error(blockers, state)
             _enter_physical_phase(job, "unlinking_env")
             worktree_env.unlink_shared_env_for_removal(target, base)
             _set_phase(job, "removing_worktree")
@@ -476,25 +531,16 @@ def _run_removal_pipeline(
         args = ["worktree", "remove"] + (["--force"] if job.force else []) + [str(target)]
         with git_tree._repo_lock(git_tree._repo_key(base)):
             result = git_tree._run(base, args, check=False, timeout=120)
-            if result.returncode:
-                if target.is_dir() and (target / ".git").exists():
-                    worktree_env.link_shared_env(base, target)
-                after_state = inspect_worktree_state(base, target)
-                with job.lock:
-                    job.worktree_state = after_state
-                raise WorktreeOpError(
-                    f"{git_tree._failure_text(result)}{_describe_partial_state(after_state)}",
-                    status_code=409,
-                    state=after_state,
-                )
-            _set_phase(job, "pruning")
-            git_tree._run(base, ["worktree", "prune"], check=False, timeout=30)
 
         after_state = inspect_worktree_state(base, target)
         if after_state["dir_exists"] and not after_state["git_registered"]:
             # Git 在 Windows 上可能已经移除工作树登记，却因权限或占用删除目录失败。
             _set_phase(job, "removing_worktree")
             try:
+                if not job.force:
+                    blockers = _inspect_orphaned_dir_blockers(target, base)
+                    if blockers:
+                        raise _orphaned_dir_blocker_error(blockers, after_state)
                 worktree_env.unlink_shared_env_for_removal(target, base)
                 _remove_dir_safely(target)
             except OSError as exc:
@@ -507,6 +553,20 @@ def _run_removal_pipeline(
                     state=after_state,
                 ) from exc
             after_state = inspect_worktree_state(base, target)
+        elif after_state["git_registered"] and not after_state["dir_exists"]:
+            _set_phase(job, "pruning")
+            with git_tree._repo_lock(git_tree._repo_key(base)):
+                git_tree._run(base, ["worktree", "prune"], check=False, timeout=30)
+            after_state = inspect_worktree_state(base, target)
+        elif after_state["dir_exists"] and after_state["git_registered"]:
+            if target.is_dir() and (target / ".git").exists():
+                worktree_env.link_shared_env(base, target)
+            if result.returncode:
+                raise WorktreeOpError(
+                    f"{git_tree._failure_text(result)}{_describe_partial_state(after_state)}",
+                    status_code=409,
+                    state=after_state,
+                )
         with job.lock:
             job.worktree_state = after_state
         if after_state["dir_exists"] or after_state["git_registered"]:
@@ -635,6 +695,7 @@ def run_worktree_delete_sync(
     agent_id: str = "",
     expected_branch: str = "",
     require_clean_operation: bool = False,
+    validate_state: Callable[[dict[str, Any]], None] | None = None,
     on_success: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     """Execute worktree deletion synchronously while holding the unified per-worktree mutex."""
@@ -650,6 +711,7 @@ def run_worktree_delete_sync(
         job,
         expected_branch=expected_branch,
         require_clean_operation=require_clean_operation,
+        validate_state=validate_state,
         on_success=on_success,
     )
     with job.lock:
@@ -674,6 +736,7 @@ def start_worktree_delete_job(
     agent_id: str = "",
     expected_branch: str = "",
     require_clean_operation: bool = False,
+    validate_state: Callable[[dict[str, Any]], None] | None = None,
     on_success: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
     on_complete: Callable[[WorktreeJob], None] | None = None,
 ) -> dict[str, Any]:
@@ -693,6 +756,7 @@ def start_worktree_delete_job(
                 job,
                 expected_branch=expected_branch,
                 require_clean_operation=require_clean_operation,
+                validate_state=validate_state,
                 on_success=on_success,
             )
             with job.lock:

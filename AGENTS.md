@@ -17,7 +17,7 @@ FlowPilot 是本地优先的多 Agent 代码工作台：FastAPI 在本机提供 
 | 并行与协作 | `backend/parallel.py`、`parallel_git.py`、`parallel_planner.py`、`workflow_templates.py`、`policy_resolver.py`、`pty_manager.py`、`collab_hub.py` | 多 Worktree 并行开发、集成与返工、模板策略、实时终端、Diff 批注和人工决策。 |
 | 文档工作流 | `backend/engine.py`、`planner.py`、`agents.py`、`document_tools.py`、`office_documents.py`、`providers.py`、`key_store.py` | 保留的 DAG 工具、文档解析、结构化评审、模型协议和 DPAPI 密钥存储；新增工具需同步目录与测试。 |
 | 维护与恢复 | `backend/maintenance.py`、`scripts/recovery.py`、`scripts/release_check.py` | 备份、诊断脱敏、白名单清理、恢复演练与发布一致性检查。 |
-| 前端 | `frontend/dist/`、`frontend/workbench/`、`frontend/collab-flow/` | `frontend/dist/` 是实际静态根目录；`shell.js` 组装当前导航与页面，`unify.css` 是最后加载的全局玻璃材质层，外层独立模块直接维护，工作台和协作流图由源码构建。 |
+| 前端 | `frontend/dist/`、`frontend/workbench/`、`frontend/collab-flow/` | `frontend/dist/` 是实际静态根目录；`shell.js` 组装当前导航与页面，`shell.css` / `controls.css` / `motion.css` 与各页面样式维护天空透底与轻度 Glisse 液态玻璃体系，`press.js` / `sheet-motion.js` 负责果冻与喇叭形动效，工作台和协作流图由源码构建。 |
 | 桌面与脚本 | `desktop/FlowPilot.cs`、`desktop/host.py`、`scripts/` | 桌面壳启动本地服务；`setup.ps1`、`dev.ps1`、`build.ps1`、`preview.ps1` 负责环境、开发和隔离预览。 |
 | 测试与文档 | `backend/tests/`、`frontend/*.test.mjs`、`docs/` | pytest、Node 测试、浏览器/桌面冒烟，以及架构、UI、权限、迁移和协作规范。 |
 
@@ -34,7 +34,7 @@ FlowPilot 是本地优先的多 Agent 代码工作台：FastAPI 在本机提供 
 - **验证可追溯**：候选修改、检查、独立审查和人工接受绑定当前提交与内容；代码或基线变化后旧证据必须失效。缺少必选检查、环境阻塞或结果过期时不得接受；Change 修改与验收成功不等于已合并或已发布。
 - **工作流与交接**：文档 DAG 保存或执行前必须通过 `compile_graph`；Agent 间使用明确的数据结构交接，不拼接无限制聊天历史。任务派发写清 scope、权限、限制和验收边界。
 - **模块边界**：各领域负责自身校验、持久化和状态转换，跨模块通过领域服务或适配器交互，不直接读写内部表。GitHub、CLI、模型和外部存储放在可替换适配层后；新能力优先独立模块或清晰扩展点。
-- **前端边界**：不要清空或整体覆盖 `frontend/dist/`。外层独立脚本直接在该目录维护；修改 `frontend/workbench/` 或 `frontend/collab-flow/` 后运行 `npm run build`，不手改生成目录 `frontend/dist/workbench/` 及生成的 `collab-flow.js/css`。界面与控件遵循 `docs/UI-STANDARD.md`：玻璃令牌与全局兜底集中在最后加载的 `frontend/dist/unify.css`（使用 `--ui-glass-*` / `--ui-btn-*` 与 `.fp-glass-*`，不写大片纯白或扁平纯色，不隐藏 `.lg-drawn` 或覆盖 `--lg-rim`）；分段控件、搜索框和下拉分别复用 Glisse `SegmentedControl`、`SearchField` 与 `controls.js` 的 `Choice`，页面样式只负责布局尺寸，不重绘组件轨道、滑块或内层输入框；`frontend/dist/vendor/glisse.js` 由 `node frontend/vendor-glisse.cjs` 生成，禁止直接修改。
+- **前端边界**：不要清空或整体覆盖 `frontend/dist/`。外层独立脚本直接在该目录维护；修改 `frontend/workbench/` 或 `frontend/collab-flow/` 后运行 `npm run build`，不手改生成目录 `frontend/dist/workbench/` 及生成的 `collab-flow.js/css`。界面与控件遵循 `docs/UI-STANDARD.md`：采用 PR #157 经典天空透底（`.fp-sky`）与轻度 Glisse 液态玻璃视觉体系（不铺不透明纯白遮盖天空背景，不隐藏 `.lg-drawn` 或覆盖 `--lg-rim`）；分段控件、搜索框和下拉分别复用 Glisse `SegmentedControl`、`SearchField` 与 `controls.js` 的 `Choice`，页面样式须排除 `:not([class*="lg-"])` 以免形成双框；统一天空玻璃勾选框在 `controls.css` 定义，全站果冻与喇叭形弹窗动效由 `motion.css`、`press.js` 与 `sheet-motion.js` 维护；`frontend/dist/vendor/glisse.js` 由 `node frontend/vendor-glisse.cjs` 生成，禁止直接修改。
 
 ## 协作规范
 
@@ -44,6 +44,7 @@ FlowPilot 是本地优先的多 Agent 代码工作台：FastAPI 在本机提供 
 - 子任务必须包含目标、允许修改或只读范围、适用限制、预期产物和验收方式。只读任务保持只读；可写任务不得超出 scope 或借派发绕过权限和全局硬约束。
 - 同一 Worktree 的写任务串行执行；只读调研和基于已完成改动的独立审查可并行。独立审查优先选择与实现执行器不同来源的模型；证据冲突时回到源码和测试核实。
 - 主 Agent 交付前必须查询并整合所有子任务结果，核实失败、超时和未完成项；跨轮事实写入工作记忆。子 Agent 返回改动、验证、风险和未解决项，不自行 Commit、Push、合并或清理 Worktree。
+- 子任务并发由 `_TASK_GATE` 限制；每个主 Agent 会话的执行中与排队中未完成任务合计受容量约束（默认 16，可在「Agent 规则 → 全局硬约束」调整）。满额时主 Agent 应先用 `wait_tasks` 等待部分子任务完成释放容量再继续派发，不再按单轮累计数量封顶；重复派发与连续无效调用会被检测并复用或拒绝，失去执行线程的停滞任务由 `reconcile_stale_subtasks` 回收。
 
 ### Worktree 管理
 

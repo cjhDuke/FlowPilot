@@ -1,6 +1,7 @@
 // frontend/collab-flow/nodes.jsx
 import React from 'react';
 import { Handle, Position } from '@xyflow/react';
+import { subtaskTypeLabel } from './layout.js';
 
 export function MainAgentNode({ data }) {
   const { agent, stateInfo, subtaskStats, conflictCount, focused, expandedAll, isCurrent } = data || {};
@@ -90,6 +91,7 @@ export function MainAgentNode({ data }) {
 export function SubAgentNode({ data }) {
   const { task, stateInfo, parentAgent } = data || {};
   const taskTitle = task?.title || task?.name || task?.instruction || '子任务';
+  const typeLabel = subtaskTypeLabel(task);
   const instruction = task?.instruction || task?.prompt || task?.description || '';
   const errorMsg = task?.error || task?.last_error || '';
   const subMeta = task?.executor_name || task?.model ? [task?.executor_name, task?.model].filter(Boolean).join(' · ') : '';
@@ -103,7 +105,7 @@ export function SubAgentNode({ data }) {
           <span className={`dot ${tone}`} />
           <span>{stateInfo?.label || '子任务'}</span>
         </div>
-        <span className="fw-type-pill">子代理</span>
+        <span className="fw-type-pill" title={typeLabel}>{typeLabel}</span>
       </div>
 
       <div className="fw-node-title" title={taskTitle}>

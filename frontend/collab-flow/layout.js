@@ -1,13 +1,32 @@
 // frontend/collab-flow/layout.js
 // Pure ESM module for state normalization, conflict matching, and ReactFlow graph building
 
+const MAIN_AGENT_STATES = {
+  needs_selection: { tone: 'idle', label: '待选择执行器' },
+  waiting: { tone: 'user', label: '等待发送' },
+  queued: { tone: 'running', label: '排队中' },
+  running: { tone: 'running', label: '执行中' },
+  error: { tone: 'failed', label: '执行失败' },
+  cancelled: { tone: 'idle', label: '已取消' },
+  timeout: { tone: 'failed', label: '已超时' },
+  done: { tone: 'done', label: '已完成' },
+  failed: { tone: 'failed', label: '失败' },
+};
+
 /**
  * Normalizes main agent state to tone and label.
- * Returns { tone: 'running'|'user'|'failed'|'merged'|'blocked'|'done'|'idle', label: string }
+ * Returns { tone: 'running'|'user'|'merge'|'failed'|'merged'|'blocked'|'done'|'idle', label: string }
  */
 export function normalizeMainState(agent) {
   if (!agent) return { tone: 'idle', label: '空闲' };
   const rawStatus = (agent.status || agent.state || agent.tone || '').toLowerCase();
+  const requirementStatus = String(agent.requirement_status || '').toLowerCase();
+
+  if (rawStatus === 'done' && requirementStatus === 'ready') {
+    return { tone: 'merge', label: '待合并' };
+  }
+
+  if (MAIN_AGENT_STATES[rawStatus]) return MAIN_AGENT_STATES[rawStatus];
   
   if (rawStatus.includes('run') || rawStatus.includes('exec') || rawStatus.includes('active')) {
     return { tone: 'running', label: '执行中' };
@@ -52,6 +71,13 @@ export function normalizeSubTaskState(task) {
   return { tone: 'idle', label: '空闲' };
 }
 
+export function subtaskTypeLabel(task) {
+  const taskType = task?.task_type == null ? '' : String(task.task_type).trim();
+  if (!taskType) return '未分类';
+  const taskTitle = task?.task_title == null ? '' : String(task.task_title).trim();
+  return taskTitle || taskType;
+}
+
 /**
  * Normalizes conflict session state.
  */
@@ -93,7 +119,7 @@ export function matchRelatedConflicts(mainAgent, conflicts = []) {
   });
 }
 
-const ACTIVE_MAIN_TONES = ['running', 'user', 'failed', 'blocked'];
+const ACTIVE_MAIN_TONES = ['running', 'merge', 'user', 'failed', 'blocked'];
 
 function filterMainAgentsForDisplay(mainAgents, filterMode) {
   const list = Array.isArray(mainAgents) ? [...mainAgents] : [];
@@ -104,6 +130,7 @@ function filterMainAgentsForDisplay(mainAgents, filterMode) {
 function mainAgentPriority(tone) {
   switch (tone) {
     case 'running': return 5;
+    case 'merge': return 4;
     case 'user': return 4;
     case 'failed': return 3;
     case 'blocked': return 3;

@@ -5,16 +5,18 @@ import {readFileSync} from 'node:fs'
 import {
   createConflictAgent,
   conflictCandidateUrl,
+  conflictPathHint,
   conflictStageLabel,
   conflictStatusLabel,
   conflictPrDetailTarget,
   conflictPrMergeReady,
+  conflictWorktreeState,
   prHeadLabel,
 } from './dist/conflict-agent.js'
 import {conflictReviewable, conflictReviewQueue, createConflictFeedback} from './dist/conflict-chat.js'
 
 // Drive component callbacks with persistent hook slots, without a browser or network.
-function batchPage(request, initialSessionId, projectRepo = 'D:/项目 A') {
+function batchPage(request, initialSessionId, projectRepo = 'D:/项目 A', sessionList = []) {
   const slots = [], effects = []
   let index, tree
   const React = {
@@ -44,7 +46,10 @@ function batchPage(request, initialSessionId, projectRepo = 'D:/项目 A') {
   }
   function render() {
     index = 0
-    tree = walk(Page({projectRepo, initialSessionId, sessionIndex: {sessions: [], refresh: async () => {}}}))
+    tree = walk(Page({
+      projectRepo, initialSessionId,
+      sessionIndex: {sessions: sessionList, refresh: async () => {}},
+    }))
     effects.splice(0).forEach(run => run())
   }
   return {
@@ -494,4 +499,88 @@ test('批次运行中可提交补充消息并更新待生效列表', async t => 
   await page.draw()
   assert.equal(sent.instruction, '补充验收条件')
   assert.equal(chat().props.session.pending_messages[0].content, '补充验收条件')
+})
+
+test('工作树路径与状态辅助函数区分共享集成树和单个 PR 树', () => {
+  assert.equal(
+    conflictPathHint('D:/FlowPilot/backend/data/worktrees/conflict-208'),
+    '…/worktrees/conflict-208',
+  )
+  assert.equal(conflictPathHint('D:/wt'), 'D:/wt')
+  assert.equal(conflictWorktreeState({
+    worktree_path: 'D:/wt/pr-208', worktree_exists: true,
+  }).label, '可用')
+  assert.equal(conflictWorktreeState({
+    worktree_path: 'D:/wt/pr-208', worktree_exists: false,
+  }).label, '缺失')
+  assert.equal(conflictWorktreeState({
+    worktree_path: '', worktree_deleted: false,
+  }).label, '待创建')
+  assert.equal(conflictWorktreeState({
+    worktree_path: 'D:/wt/pr-208', worktree_deleted: true,
+  }).label, '已清理')
+})
+
+test('冲突详情持续展示统一工作树和每个 PR 工作树位置', async t => {
+  const integration = {
+    repo_root: 'D:/repo',
+    branch: 'flowpilot/integration/main',
+    base_branch: 'main',
+    worktree_path: 'D:/FlowPilot/data/worktrees/integration-main',
+    head_sha: 'abcdef1234567890',
+  }
+  const session = {
+    id: 'one', pr_number: 208, pr_title: '分离分支标签与提交节点交互',
+    pr_head_ref: 'fix/git-tree-branch-actions', base_branch: 'main',
+    source_kind: 'github_pr', status: 'running',
+    worktree_path: 'D:/FlowPilot/data/worktrees/conflict-208',
+    worktree_exists: true, integration,
+    batch: {id: 'batch', status: 'processing', current_session_id: 'one', merge_mode: 'manual'},
+    batch_total: 2, batch_position: 1,
+  }
+  const otherSession = {
+    id: 'two', pr_number: 209, pr_title: '保留另一条 PR 工作树',
+    status: 'pending', worktree_path: 'D:/FlowPilot/data/worktrees/conflict-209',
+    worktree_exists: true,
+  }
+  const page = batchPage(path => {
+    return {
+      session,
+      batch_summary: [
+        {pr_number: 208, status: 'running', worktree_path: session.worktree_path},
+        {
+          pr_number: 209, status: 'pending',
+          worktree_path: 'D:/FlowPilot/data/worktrees/conflict-209',
+          lifecycle_state: 'abandoned', worktree_deleted: true,
+        },
+      ],
+    }
+  }, 'one', 'D:/repo', [session, otherSession])
+  t.after(page.close)
+  await page.draw()
+  const nodes = page.nodes()
+  const treeMap = nodes.find(node => node.props?.className === 'ca-tree-map')
+  assert.ok(treeMap, '详情应包含固定可见的工作树位置区')
+  const nodeText = node => typeof node === 'string' ? node
+    : Array.isArray(node) ? node.map(nodeText).join(' ')
+      : node?.children ? node.children.map(nodeText).join(' ') : ''
+  const treeText = nodeText(treeMap)
+  for (const value of [
+    '统一合并工作树', integration.worktree_path,
+    'flowpilot/integration/main', 'HEAD abcdef123456',
+    '本 PR 工作树', session.worktree_path,
+  ]) assert.ok(treeText.includes(value), value)
+
+  const sidebarTrees = nodes.filter(node =>
+    typeof node.props?.className === 'string'
+      && node.props.className.includes('ca-session-worktree'),
+  ).map(nodeText)
+  assert.ok(sidebarTrees.some(text => text.includes('conflict-208')))
+  assert.ok(sidebarTrees.some(text => text.includes('conflict-209')))
+
+  const rowTrees = nodes.filter(node => node.props?.className === 'ca-result-worktree')
+  assert.equal(rowTrees.length, 2)
+  assert.ok(rowTrees[0].children.join(' ').includes(session.worktree_path))
+  assert.ok(rowTrees[1].children.join(' ').includes('conflict-209'))
+  assert.ok(rowTrees[1].children.join(' ').includes('分支与恢复引用已保留'))
 })

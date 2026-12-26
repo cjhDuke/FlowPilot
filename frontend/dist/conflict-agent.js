@@ -113,6 +113,23 @@ function displayRepoName(value) {
   const parts = clean.split(/[\\/]/).filter(Boolean)
   return parts.length > 2 || clean.length > 28 ? (parts.at(-1) || clean) : clean
 }
+export function conflictPathHint(value) {
+  const clean = String(value || '').trim().replace(/[\\/]+$/, '')
+  if (!clean) return ''
+  const parts = clean.split(/[\\/]/).filter(Boolean)
+  return parts.length > 2 ? `…/${parts.slice(-2).join('/')}` : parts.join('/')
+}
+export function conflictWorktreeState(session) {
+  if (!session) return {label: '未知', note: '等待工作树信息', tone: 'pending'}
+  if (session.worktree_deleted) {
+    return {label: '已清理', note: '分支与恢复引用已保留', tone: 'cleared'}
+  }
+  if (!session.worktree_path) return {label: '待创建', note: '执行时按需创建', tone: 'pending'}
+  if (session.worktree_exists === false) {
+    return {label: '缺失', note: '执行时自动重建', tone: 'warning'}
+  }
+  return {label: '可用', note: '独立改动区', tone: 'ready'}
+}
 const actionNames = {pause: '暂停', resume: '恢复', retry: '重试', skip: '跳过', terminate: '终止批次'}
 const actions = {
   processing: ['pause', 'terminate'],
@@ -898,6 +915,10 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
     )
     const issue = sessions.find(item => !item.archived && item.batch && item.batch.id !== batch?.id
       && item.batch.current_session_id === item.id && ['failed', 'paused'].includes(item.batch.status))
+    const prWorktree = conflictWorktreeState(detail)
+    const integration = detail?.integration
+    const integrationPath = String(integration?.worktree_path || '')
+    const integrationHead = String(integration?.head_sha || '').slice(0, 12)
 
     return h('section', {className: 'ca-root'},
       h('header', {className: 'ca-heading'},
@@ -1008,7 +1029,12 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
                 }),
                 h('span', {className: 'ca-pull-main'},
                   h('strong', null, `PR #${pull.number} · ${pull.title || ''}`),
-                  h('small', null, prHeadLabel(pull)))),
+                  h('small', null, prHeadLabel(pull)),
+                  pull.conflict_session?.worktree_path && h('small', {
+                    className: 'ca-pull-worktree',
+                    title: pull.conflict_session.worktree_path,
+                  }, 'PR 工作树 · ', conflictPathHint(pull.conflict_session.worktree_path),
+                  pull.conflict_session.cleanup_state === 'deleted' ? ' · 已清理' : ''))),
               h('span', {className: 'ca-pull-actions'},
                 h('span', {
                   className: 'ca-pull-badge'
@@ -1036,7 +1062,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
           h('label', {className: 'ca-batch-option'},
             h('input', {type: 'checkbox', checked: parallelPrepare,
               disabled: batchBusy, onChange: event => setParallelPrepare(event.target.checked)}),
-            '并行准备独立工作树'),
+            '并行准备 PR 工作树'),
           selectedPulls.length > 0 && h('input', {
             className: 'ca-batch-instruction', value: batchInstruction,
             'aria-label': '批次补充说明', placeholder: '批次补充说明（可选）',
@@ -1057,32 +1083,49 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
           `查看当前批次 · PR #${activeBatch.pr_number} · ${conflictStatusLabel(activeBatch.batch.status)}`))),
       h('div', {className: 'ca-workspace'},
         !!sessions.length && h('aside', {className: 'ca-sessions'},
-          ...sessions.filter(session => !session.archived).map(session =>
-          h('button', {
-            type: 'button', key: session.id,
-            className: session.id === selectedId ? 'active' : '',
-            onClick: () => load(session.id),
-          },
-          h('strong', null,
-            `${session.pr_number ? 'PR #' + session.pr_number + ' · ' : ''}`
-            + `${session.pr_title || session.requirement_title || session.title || '未命名 PR'}`),
-          h('small', {className: 'ca-state-' + session.status},
-            conflictStatusLabel(session.status),
-            session.batch?.current_session_id === session.id && !!actions[session.batch.status]
-              && conflictStatusLabel(session.status) !== conflictStatusLabel(session.batch.status)
-              && ` · ${conflictStatusLabel(session.batch.status)}`,
-            session.batch_total > 1 && ` · 批次 ${session.batch_position}/${session.batch_total}`,
-            session.worktree_deleted ? ' · 工作树已清理' : ''))),
+          ...sessions.filter(session => !session.archived).map(session => {
+            const worktree = conflictWorktreeState(session)
+            return h('button', {
+              type: 'button', key: session.id,
+              className: session.id === selectedId ? 'active' : '',
+              onClick: () => load(session.id),
+            },
+            h('strong', null,
+              `${session.pr_number ? 'PR #' + session.pr_number + ' · ' : ''}`
+              + `${session.pr_title || session.requirement_title || session.title || '未命名 PR'}`),
+            h('small', {className: 'ca-state-' + session.status},
+              conflictStatusLabel(session.status),
+              session.batch?.current_session_id === session.id && !!actions[session.batch.status]
+                && conflictStatusLabel(session.status) !== conflictStatusLabel(session.batch.status)
+                && ` · ${conflictStatusLabel(session.batch.status)}`,
+              session.batch_total > 1 && ` · 批次 ${session.batch_position}/${session.batch_total}`,
+              session.worktree_deleted ? ' · PR 工作树已清理' : ''),
+            h('span', {
+              className: `ca-session-worktree ca-tree-tone-${worktree.tone}`,
+              title: session.worktree_path || worktree.note,
+            },
+            h('span', {className: 'ca-session-worktree-label'}, 'PR 工作树'),
+            h('code', null, session.worktree_path ? conflictPathHint(session.worktree_path) : worktree.label)))
+          }),
           h('button', {type: 'button', className: 'ca-archive-toggle', 'aria-expanded': showArchived, onClick: () => setShowArchived(value => !value)}, `${showArchived ? '收起' : '展开'}已归档（${sessions.filter(session => session.archived).length}）`),
           archivedCollapse.present && h('div', {
             ref: archivedCollapse.ref,
             className: 'fp-jelly-collapse',
             style: archivedCollapse.exiting ? {pointerEvents: 'none'} : undefined,
           },
-            sessions.filter(session => session.archived).map(session => h('button', {
-              type: 'button', key: session.id, className: session.id === selectedId ? 'active' : '', onClick: () => load(session.id),
-            }, h('strong', null, `${session.pr_number ? 'PR #' + session.pr_number + ' · ' : ''}${session.pr_title || session.requirement_title || session.title || '未命名会话'}`),
-            h('small', null, `${session.branch || ''} · ${conflictStatusLabel(session.status)} · 已归档`))))),
+            sessions.filter(session => session.archived).map(session => {
+              const worktree = conflictWorktreeState(session)
+              return h('button', {
+                type: 'button', key: session.id, className: session.id === selectedId ? 'active' : '', onClick: () => load(session.id),
+              }, h('strong', null, `${session.pr_number ? 'PR #' + session.pr_number + ' · ' : ''}${session.pr_title || session.requirement_title || session.title || '未命名会话'}`),
+              h('small', null, `${session.branch || ''} · ${conflictStatusLabel(session.status)} · 已归档`),
+              h('span', {
+                className: `ca-session-worktree ca-tree-tone-${worktree.tone}`,
+                title: session.worktree_path || worktree.note,
+              },
+              h('span', {className: 'ca-session-worktree-label'}, 'PR 工作树'),
+              h('code', null, session.worktree_path ? conflictPathHint(session.worktree_path) : worktree.label)))
+            }))),
         !detail && cli && h('div', {
           className: 'ca-welcome', style: {gridColumn: sessions.length ? 'auto' : '1 / -1'},
         },
@@ -1114,10 +1157,6 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
             settling && h('small', {role: 'status'}, '等待当前操作到达安全点并释放仓库锁。'),
             processing && h('small', {role: 'status'}, pendingAction
               ? `已请求${actionNames[pendingAction]}，等待安全点生效。` : '暂停或终止将在安全点生效。'),
-            detail.integration && h('small', {className: 'ca-integration-tree',
-              title: detail.integration.worktree_path},
-              `唯一集成工作树 · ${detail.integration.branch} · `
-              + `${String(detail.integration.head_sha || '').slice(0, 12) || '等待首次同步'}`),
             needsHelp && h('p', {role: 'alert', className: 'ca-error'},
               '批次待人工处理 · ', diagnostic || '请检查当前 PR 的测试结果和执行记录。'),
             h('details', {className: 'ca-fold', key: batch.id + batch.status, open: needsHelp || !actions[batch.status]},
@@ -1132,11 +1171,13 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
                     + (row.lifecycle_label || conflictStatusLabel(row.status))),
                   h('span', {className: 'ca-batch-stage'}, '处理阶段 · ', conflictStageLabel(state)),
                   h('span', {className: 'ca-batch-lock'}, conflictLockLabel(state)),
-                  row.lifecycle_state === 'merged' || row.lifecycle_state === 'abandoned'
-                    ? h('span', null, row.worktree_retained
-                      ? '独立工作树保留'
-                      : '独立工作树已清理（分支与恢复引用已保留）')
-                    : null,
+                  h('code', {
+                    className: 'ca-result-worktree',
+                    title: row.worktree_path || '',
+                  }, 'PR 工作树 · ',
+                  row.worktree_path || conflictWorktreeState(row).label,
+                  (row.lifecycle_state === 'merged' || row.lifecycle_state === 'abandoned')
+                    && (row.worktree_retained ? ' · 已保留' : ' · 分支与恢复引用已保留')),
                   h('span', null, row.conflicts?.length ? '冲突文件 · ' + row.conflicts.join('、')
                     : ['pending', 'queued', 'draft', 'ready', 'skipped'].includes(row.status) ? '未记录冲突' : '无冲突'),
                   h('span', null, row.test_result || '暂无测试结果'),
@@ -1152,6 +1193,35 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
               }, '查看 PR 详情'),
               h('span', {className: 'ca-state-' + detail.status}, conflictStatusLabel(detail.status))),
             h('p', {className: 'ca-branch'}, `${detail.pr_head_ref || detail.branch || ''} → ${detail.base_branch || 'main'}`),
+            (detail.source_kind === 'github_pr' || detail.batch || integration) && h('section', {
+              className: 'ca-tree-map', 'aria-label': '工作树位置',
+            },
+            h('article', {className: 'ca-tree-card ca-tree-integration'},
+              h('div', {className: 'ca-tree-head'},
+                h('span', {className: 'ca-tree-label'}, '统一合并工作树'),
+                h('span', {className: 'ca-tree-badge'}, integration ? '批次共享' : '待创建')),
+              h('code', {
+                className: 'ca-tree-path' + (integrationPath ? '' : ' is-empty'),
+                title: integrationPath,
+              }, integrationPath || '首次合入时按需创建'),
+              h('div', {className: 'ca-tree-meta'},
+                integration?.branch && h('span', null, integration.branch),
+                integration && h('span', null, `目标 ${integration.base_branch || detail.base_branch || 'main'}`),
+                integration && h('span', null, `HEAD ${integrationHead || '等待首次同步'}`))),
+            h('article', {className: `ca-tree-card ca-tree-pr ca-tree-tone-${prWorktree.tone}`},
+              h('div', {className: 'ca-tree-head'},
+                h('span', {className: 'ca-tree-label'}, `PR #${detail.pr_number || '—'} · 本 PR 工作树`),
+                h('span', {className: 'ca-tree-badge'}, prWorktree.label)),
+              h('code', {
+                className: 'ca-tree-path' + (detail.worktree_path ? '' : ' is-empty'),
+                title: detail.worktree_path || '',
+              }, detail.worktree_path || prWorktree.note),
+              h('div', {className: 'ca-tree-meta'},
+                detail.pr_head_ref || detail.branch
+                  ? h('span', null, detail.pr_head_ref || detail.branch)
+                  : null,
+                detail.worktree_path && prWorktree.note && h('span', null, prWorktree.note),
+                detail.base_branch && h('span', null, `目标 ${detail.base_branch}`)))),
             detail.external_session_id && h('span', {className: 'ca-session-badge'}, '支持续聊'),
             detail.context_summary && h('details', {className: 'ca-memory'}, h('summary', null, '工作记忆摘要'), h('p', null, detail.context_summary)),
             canAccept && h('section', {className: 'ca-review', 'aria-label': '人工验收'},

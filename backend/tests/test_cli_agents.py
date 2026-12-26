@@ -628,3 +628,251 @@ def test_build_cli_args_agy_resolves_model_and_effort_without_conflict(tmp_path,
     )
     assert "--model" not in args4
     assert "--effort" in args4 and "high" in args4
+
+
+def test_structured_output_parser_normalizes_claude_stream_json():
+    lines = [
+        {"type": "system", "subtype": "init", "session_id": "claude-session", "cwd": "D:/repo"},
+        {
+            "type": "assistant",
+            "session_id": "claude-session",
+            "message": {
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "tool-command",
+                    "name": "Bash",
+                    "input": {"command": "pytest -q"},
+                }],
+            },
+        },
+        {
+            "type": "user",
+            "session_id": "claude-session",
+            "message": {
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "tool-command",
+                    "content": "10 passed",
+                    "is_error": False,
+                }],
+            },
+        },
+        {
+            "type": "assistant",
+            "session_id": "claude-session",
+            "message": {
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "tool-image",
+                    "name": "Read",
+                    "input": {"file_path": "screens/home.png"},
+                }],
+            },
+        },
+        {
+            "type": "user",
+            "session_id": "claude-session",
+            "message": {
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "tool-image",
+                    "content": "image loaded",
+                }],
+            },
+        },
+        {
+            "type": "assistant",
+            "session_id": "claude-session",
+            "message": {
+                "role": "assistant",
+                "content": [{
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": "image/png",
+                        "data": "A" * 512,
+                    },
+                }],
+            },
+        },
+        {
+            "type": "result",
+            "subtype": "success",
+            "session_id": "claude-session",
+            "result": "Claude 完成",
+            "usage": {"input_tokens": 10, "output_tokens": 4},
+        },
+    ]
+
+    raw = "\n".join(json.dumps(item, ensure_ascii=False) for item in lines)
+    parsed = cli_agents.parse_cli_output("claude", raw)
+
+    assert parsed["structured"] is True
+    assert parsed["completed"] is True
+    assert parsed["text"] == "Claude 完成"
+    assert parsed["session_id"] == "claude-session"
+    assert parsed["usage"]["total_tokens"] == 14
+    commands = [event for event in parsed["events"] if event["kind"] == "command"]
+    assert [event["data"]["phase"] for event in commands] == ["started", "completed"]
+    assert {event["data"]["call_id"] for event in commands} == {"tool-command"}
+    assert commands[-1]["data"]["output"] == "10 passed"
+    images = [event for event in parsed["events"] if event["kind"] == "image"]
+    assert len(images) == 1
+    assert images[0]["data"]["path"] == "screens/home.png"
+    assert images[0]["data"]["filename"] == "home.png"
+    assert "url" not in images[0]["data"]
+    assert "source" not in images[0]["data"]
+
+
+def test_structured_output_parser_normalizes_opencode_json():
+    lines = [
+        {
+            "type": "step_start",
+            "sessionID": "opencode-session",
+            "part": {"type": "step-start"},
+        },
+        {
+            "type": "tool_use",
+            "sessionID": "opencode-session",
+            "part": {
+                "type": "tool",
+                "callID": "call-shell",
+                "tool": "bash",
+                "state": {
+                    "status": "running",
+                    "input": {"command": "git status --short"},
+                },
+            },
+        },
+        {
+            "type": "tool_use",
+            "sessionID": "opencode-session",
+            "part": {
+                "type": "tool",
+                "callID": "call-shell",
+                "tool": "bash",
+                "state": {
+                    "status": "completed",
+                    "input": {"command": "git status --short"},
+                    "output": "M backend/app.py",
+                    "metadata": {"exit": 0},
+                },
+            },
+        },
+        {
+            "type": "tool_use",
+            "sessionID": "opencode-session",
+            "part": {
+                "type": "tool",
+                "callID": "call-image",
+                "tool": "read",
+                "state": {
+                    "status": "completed",
+                    "input": {"filePath": "screens/detail.webp"},
+                    "output": "loaded",
+                },
+            },
+        },
+        {
+            "type": "text",
+            "sessionID": "opencode-session",
+            "part": {"type": "text", "text": "OpenCode 完成"},
+        },
+        {
+            "type": "step_finish",
+            "sessionID": "opencode-session",
+            "part": {
+                "type": "step-finish",
+                "tokens": {"input": 7, "output": 3, "cache": {"read": 2}},
+            },
+        },
+    ]
+
+    parsed = cli_agents.parse_cli_output(
+        "opencode",
+        "\n".join(json.dumps(item, ensure_ascii=False) for item in lines),
+    )
+
+    assert parsed["structured"] is True
+    assert parsed["completed"] is True
+    assert parsed["text"] == "OpenCode 完成"
+    assert parsed["session_id"] == "opencode-session"
+    assert parsed["usage"] == {
+        "cached_input_tokens": 2,
+        "input_tokens": 7,
+        "output_tokens": 3,
+        "total_tokens": 10,
+    }
+    commands = [event for event in parsed["events"] if event["kind"] == "command"]
+    assert [event["data"]["phase"] for event in commands] == ["started", "completed"]
+    assert commands[-1]["data"]["exit_code"] == 0
+    assert commands[-1]["data"]["output"] == "M backend/app.py"
+    images = [event for event in parsed["events"] if event["kind"] == "image"]
+    assert [event["data"]["path"] for event in images] == ["screens/detail.webp"]
+    assert images[0]["data"]["mime"] == "image/webp"
+
+
+def test_structured_output_parser_supports_generic_jsonl_and_plain_text():
+    raw = "\n".join(json.dumps(item, ensure_ascii=False) for item in [
+        {"type": "session.started", "session_id": "generic-session"},
+        {
+            "type": "function_call",
+            "call_id": "call-generic",
+            "name": "shell",
+            "arguments": '{"command":"echo hi"}',
+        },
+        {
+            "type": "function_call_output",
+            "call_id": "call-generic",
+            "output": "hi",
+        },
+        {"type": "assistant_message", "text": "通用 CLI 完成"},
+    ])
+
+    parsed = cli_agents.parse_cli_output("cursor", raw)
+    assert parsed["structured"] is True
+    assert parsed["session_id"] == "generic-session"
+    assert parsed["text"] == "通用 CLI 完成"
+    commands = [event for event in parsed["events"] if event["kind"] == "command"]
+    assert [event["data"]["phase"] for event in commands] == ["started", "completed"]
+    assert commands[-1]["data"]["command"] == "echo hi"
+    assert commands[-1]["data"]["output"] == "hi"
+
+    plain = cli_agents.parse_cli_output("qwen", "  plain CLI output  \n")
+    assert plain["structured"] is False
+    assert plain["events"] == []
+    assert plain["text"] == "plain CLI output"
+
+
+def test_build_cli_args_enables_structured_output_without_duplicates():
+    defs = {agent["id"]: agent for agent in cli_agents.BUILTIN_AGENTS}
+    claude = cli_agents.build_cli_args(defs["claude"], "hello", ".")
+    assert claude.count("--output-format") == 1
+    assert claude[claude.index("--output-format") + 1] == "stream-json"
+    assert claude.count("--verbose") == 1
+
+    claude_explicit = cli_agents.build_cli_args(
+        defs["claude"],
+        "hello",
+        ".",
+        extra_args=["--output-format", "json", "--verbose"],
+    )
+    assert claude_explicit.count("--output-format") == 1
+    assert claude_explicit.count("--verbose") == 1
+
+    opencode = cli_agents.build_cli_args(defs["opencode"], "hello", ".")
+    assert opencode[0] == "run"
+    assert opencode[opencode.index("--format") + 1] == "json"
+    assert opencode.count("--format") == 1
+
+    opencode_explicit = cli_agents.build_cli_args(
+        defs["opencode"],
+        "hello",
+        ".",
+        extra_args=["--format", "json"],
+    )
+    assert opencode_explicit.count("--format") == 1

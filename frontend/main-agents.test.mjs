@@ -29,12 +29,19 @@ import {
   runStatusOf,
   shouldFillSuggestedPrompt,
   statusOf,
+  subtaskTypeLabel,
   subtaskResultText,
   traceEventLabel,
   traceEventText,
   updateAgentArchived,
 } from './dist/main-agents.js'
 import {fetchTimelinePages, mergeTimeline} from './dist/main-agent-timeline.js'
+import {
+  buildOverviewGraph,
+  buildFocusedFlowGraph,
+  buildExpandedGraph,
+  subtaskTypeLabel as collabSubtaskTypeLabel,
+} from './collab-flow/layout.js'
 
 test('时间线增量请求失败后清空旧游标并完整重载', async () => {
   const cursors = []
@@ -102,10 +109,47 @@ test('子 Agent 事件按 task_id 聚合，并在主会话展示进度与最终�
   const css = readFileSync(new URL('./dist/main-agents.css', import.meta.url), 'utf8')
   assert.match(source, /const subtaskEvents = groupSubagentEvents\(events\)/)
   assert.match(source, /events: subtaskEvents\.get\(String\(subtask\.taskId \|\| ''\)\) \|\| \[\]/)
-  assert.match(source, /h\(TimelineEventLog, \{events: progressEvents, agentId\}\)/)
+  assert.match(source, /progressEvents\.length > 0 && h\(ActivityGroup, \{/)
+  assert.match(source, /events: progressEvents/)
   assert.match(source, /className: 'ma-subtask-result'/)
   assert.match(css, /\.ma-subtask-progress/)
   assert.match(css, /\.ma-subtask-result/)
+})
+
+test('子任务类型标签使用后端标题，并在缺失、未知和空白值时正确降级', () => {
+  assert.equal(subtaskTypeLabel({task_type: 'code_research', task_title: '自定义路由标题'}), '自定义路由标题')
+  assert.equal(subtaskTypeLabel({task_type: 'future_custom_type'}), 'future_custom_type')
+  assert.equal(subtaskTypeLabel({}), '未分类')
+  assert.equal(subtaskTypeLabel({task_type: '  ', task_title: '  '}), '未分类')
+  assert.equal(collabSubtaskTypeLabel({task_type: 'frontend_visual', task_title: '前端 / 视觉实现'}), '前端 / 视觉实现')
+  assert.equal(collabSubtaskTypeLabel({task_type: 'future_custom_type'}), 'future_custom_type')
+  assert.equal(collabSubtaskTypeLabel({}), '未分类')
+  const indexed = indexSubtaskTasks(
+    [{id: 'task-1', title: '已有任务'}],
+    {'task-1': {id: 'task-1', task_type: 'code_research', task_title: '代码调研'}},
+  )
+  assert.equal(indexed.get('task-1').task_title, '代码调研')
+
+  const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  const css = readFileSync(new URL('./dist/main-agents.css', import.meta.url), 'utf8')
+  const nodes = readFileSync(new URL('./collab-flow/nodes.jsx', import.meta.url), 'utf8')
+  const collab = readFileSync(new URL('./collab-flow/index.jsx', import.meta.url), 'utf8')
+  assert.match(source, /function SubtaskStatusEvent[\s\S]*?className: 'ma-subtask-type'/)
+  assert.match(source, /className: 'ma-child-header'[\s\S]*?className: 'ma-subtask-type'/)
+  assert.match(source, /className: 'ma-child-link'[\s\S]*?className: 'ma-subtask-type'/)
+  assert.match(css, /\.ma-subtask-type/)
+  assert.match(nodes, /subtaskTypeLabel\(task\)/)
+  assert.match(nodes, /className="fw-type-pill" title=\{typeLabel\}>\{typeLabel\}/)
+  assert.match(collab, /\['任务类型', subtaskTypeLabel\(item\)\]/)
+
+  const task = {id: 'task-1', title: '核对路由', task_type: 'code_research', task_title: '代码调研', status: 'running'}
+  const agent = {id: 'agent-1', title: '主任务', status: 'running', context_packet: {tasks: [task]}}
+  const overview = buildOverviewGraph([agent], [])
+  const focused = buildFocusedFlowGraph(agent, [])
+  const expanded = buildExpandedGraph([agent], [])
+  assert.equal(overview.nodes[0].data.agent.context_packet.tasks[0].task_title, '代码调研')
+  assert.equal(focused.nodes.find(node => node.type === 'subAgentNode').data.task.task_title, '代码调研')
+  assert.equal(expanded.nodes.find(node => node.type === 'subAgentNode').data.task.task_type, 'code_research')
 })
 
 test('子 Agent 会话同步工具调用与返回输出，并在进入后直接展示执行时间线', () => {
@@ -198,7 +242,7 @@ test('子 Agent 会话同步工具调用与返回输出，并在进入后直接�
   assert.match(source, /const hasMore = Boolean\(data\.more && incoming\.length\)/)
   assert.match(source, /const displayed = events\.slice\(-visible\)/)
   assert.match(source, /className: 'ma-child-timeline'/)
-  assert.match(source, /h\(OutputText, \{item: event, text: traceEventText\(event\)\}\)/)
+  assert.match(source, /displayed\.length > 0 && h\('div', \{className: 'ma-child-timeline'\},[\s\S]*?h\(ActivityGroup, \{/)
   assert.doesNotMatch(source, /className: 'ma-child-log'/)
   assert.match(css, /\.ma-child-timeline/)
   assert.match(css, /\.ma-trace-empty/)
@@ -281,7 +325,7 @@ test('会话页不再把执行过程和子 Agent 固定挂在底部', () => {
   assert.match(source, /const groupedMessages = groupLogMessages\(orderedMessages, events\)/)
   assert.match(source, /groupedMessages\.map/)
   assert.match(source, /orderMessagesChronologically\(messages\)/)
-  assert.match(source, /h\(TimelineEventLog/)
+  assert.match(source, /h\(ActivityGroup, \{/)
   assert.match(source, /event === 'subtask_status'/)
   assert.match(source, /h\(SubtaskStatusEvent/)
   assert.doesNotMatch(source, /h\(EventSummary/)
@@ -528,7 +572,7 @@ test('静默轮询保留当前选择，只有首次加载或主动操作才回�
 test('主 Agent 标题栏可打开当前工作树，交付文件不再单列资源管理器按钮', () => {
   const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
   const header = source.slice(source.indexOf("className:'ma-session-head'"), source.indexOf('selected.can_cleanup'))
-  assert.match(header, /selected\.workspace_exists && h\(Button/)
+  assert.match(header, /selected\??\.workspace_exists && h\(Button/)
   assert.match(header, /openDeliverable\(\{path: selected\.worktree_path\}, 'reveal'\)/)
   assert.doesNotMatch(source, /ma-deliverable-reveal|onReveal/)
   assert.match(source, /openDeliverable\((activeDeliverableMenu|deliverableMenu)\.item, 'reveal'\)/)
@@ -585,6 +629,15 @@ test('子任务路由将执行器和模型分开配置，并保留备选模型',
   assert.match(source, /label: '备用模型'/)
   assert.match(source, /reasoning_effort: ref\.reasoning_effort \|\| ''/)
   assert.match(source, /onRemoveFallback\(index\)/)
+})
+
+test('全局硬约束可配置未完成子任务上限', () => {
+  const source = readFileSync(new URL('./dist/main-agent-rules.js', import.meta.url), 'utf8')
+  const css = readFileSync(new URL('./dist/main-agent-rules.css', import.meta.url), 'utf8')
+  assert.match(source, /未完成子任务上限/)
+  assert.match(source, /max_unfinished_tasks/)
+  assert.match(source, /执行中与排队中合计/)
+  assert.match(css, /\.mar-capacity-input/)
 })
 
 test('主 Agent 同步 CLI 提问选项并支持一键回答', () => {
@@ -756,6 +809,42 @@ test('主 Agent 左上角移除协作工作台和同步需求按钮及对应逻�
   assert.match(source, /value: 'collab', label: '协作工作台'/)
 })
 
+test('主 Agent 三视图共用固定的右上切换器并直达资源管理器', () => {
+  const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  const css = readFileSync(new URL('./dist/main-agents.css', import.meta.url), 'utf8')
+  const collabCss = readFileSync(new URL('./collab-flow/styles.css', import.meta.url), 'utf8')
+  assert.match(source, /const viewSwitchItems = selected && \(selected\.executor_kind \|\| archived\)/)
+  assert.match(source, /const sessionHead = h\('header'/)
+  assert.match(source, /sessionHead,\s*h\(CollabWorkbenchView/)
+  assert.match(source, /items: viewSwitchItems/)
+  assert.equal((source.match(/className:\s*'ma-view-switch'/g) || []).length, 1)
+  assert.doesNotMatch(source, /ma-collab-top-switch/)
+  assert.doesNotMatch(source, /ma-view-bar/)
+  assert.doesNotMatch(css, /ma-collab-top-switch/)
+  assert.doesNotMatch(css, /\.ma-view-bar/)
+  assert.match(source, /className: 'ma-worktree-btn'/)
+  assert.match(source, /Icon\(FOLDER_ICON, 15\), h\('span', null, '打开资源管理器'\)/)
+  assert.equal((source.match(/打开资源管理器/g) || []).length, 1)
+  assert.match(css, /\.ma-page\s*\{[\s\S]*--ma-roster-offset: 360px;/)
+  assert.match(
+    css,
+    /\.ma-page\.ma-view-collab \.ma-session-head\s*\{[\s\S]*margin:\s*calc\(var\(--ma-page-pad\) \+ 1px\)\s*calc\(var\(--ma-page-pad\) \+ 1px\)\s*0\s*calc\(var\(--ma-roster-offset\) \+ 1px\)/,
+  )
+  assert.match(
+    css,
+    /@media \(max-width: 740px\) \{[\s\S]*\.ma-page\.ma-view-collab \.ma-roster\s*\{[\s\S]*display:\s*flex;[\s\S]*visibility:\s*hidden;/,
+  )
+  assert.match(
+    css,
+    /@media \(max-width: 740px\) \{[\s\S]*\.ma-page\.ma-view-collab\s*\{[\s\S]*grid-template-rows:\s*auto minmax\(0, 1fr\);/,
+  )
+  assert.match(
+    css,
+    /@media \(max-width: 740px\) \{[\s\S]*\.ma-view-conversation \.ma-session-title h2\s*\{[\s\S]*font-size:\s*18px;/,
+  )
+  assert.match(collabCss, /\.cf-toolbar\s*\{[\s\S]*top: 14px/)
+})
+
 test('侧边聊天与冲突对话同样使用 Enter 发送，Shift + Enter 换行', () => {
   const sideChat = readFileSync(new URL('./dist/main-agent-side-chat.js', import.meta.url), 'utf8')
   const conflictChat = readFileSync(new URL('./dist/conflict-chat.js', import.meta.url), 'utf8')
@@ -819,4 +908,52 @@ test('排队消息可单条撤销且不会替换输入框内容', () => {
   assert.doesNotMatch(source, /setDraftText\([^\n]*message\.content/)
   assert.match(css, /\.ma-pending-item/)
   assert.match(css, /\.ma-pending-cancel/)
+})
+
+test('主时间线、子任务卡片与子 Agent 会话共用活动折叠和图像画廊', () => {
+  const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  const css = readFileSync(new URL('./dist/main-agents.css', import.meta.url), 'utf8')
+
+  assert.match(source, /import \{collectImages, summarizeActivities\} from '\.\/main-agent-activity\.js'/)
+  assert.match(source, /summarizeActivities\(\{events, messages, agentId\}\)/)
+  assert.match(source, /summarizeActivities\(\{events, agentId\}\)/)
+
+  assert.match(source, /function ImageGallery\(\{images = \[\], agentId = '', onPreview, compact = false\}\)/)
+  assert.match(source, /className: `ma-image-gallery/)
+  assert.match(source, /已查看 \$\{gallery\.length\} 张图像/)
+  assert.match(source, /className: 'ma-gallery-strip'/)
+  assert.match(source, /onClick: \(\) => onPreview\?\.\(gallery, index\)/)
+
+  assert.match(source, /function ImageLightbox\(\{images = \[\], index = 0, agentId = '', onChange, onClose, onDownloadError\}\)/)
+  assert.match(source, /event\.key === 'Escape'/)
+  assert.match(source, /event\.key === 'ArrowLeft'/)
+  assert.match(source, /event\.key === 'ArrowRight'/)
+  assert.match(source, /onChange\?\.\(-1\)/)
+  assert.match(source, /onChange\?\.\(1\)/)
+  assert.match(source, /className: 'ma-lightbox-arrow ma-lightbox-arrow-prev'/)
+  assert.match(source, /className: 'ma-lightbox-arrow ma-lightbox-arrow-next'/)
+
+  assert.match(source, /function ActivityGroup\(\{/)
+  assert.match(source, /已运行 \$\{summary\.commands\.length\} 条命令/)
+  assert.match(source, /className: 'ma-terminal-log ma-command-log'/)
+  assert.match(source, /summary\.images\.length > 0 && h\(ImageGallery, \{/)
+  assert.match(source, /function TimelineEventLog[\s\S]*?return h\(ActivityGroup, \{events, messages, agentId, onPreview\}\)/)
+  assert.match(source, /function ActivityLog[\s\S]*?return h\(ActivityGroup, \{events, messages: entries, agentId, onPreview\}\)/)
+  assert.match(source, /function SubtaskStatusEvent[\s\S]*?h\(ActivityGroup, \{[\s\S]*?events: progressEvents/)
+  assert.match(source, /function TaskTrace[\s\S]*?h\(ActivityGroup, \{[\s\S]*?events: events\.slice\(-visible\)/)
+  assert.match(source, /groupedMessages\.map[\s\S]*?h\(ActivityGroup, \{/)
+
+  assert.doesNotMatch(source, /Codex 终端调用|Codex 终端结果|Codex 文件修改/)
+  assert.doesNotMatch(source, /representedTurns/)
+
+  assert.match(source, /const \[previewGallery, setPreviewGallery\] = useState\(null\)/)
+  assert.match(source, /openImageGallery\(galleryImages, imageIndex\)/)
+  assert.match(source, /previewGallery\?\.images\?\.length && h\(ImageLightbox, \{/)
+
+  assert.match(css, /\.ma-gallery-strip \{[\s\S]*?overflow-x: auto/)
+  assert.match(css, /\.ma-gallery-thumb-frame \{[\s\S]*?max-width: 220px;[\s\S]*?height: 92px;/)
+  assert.match(css, /\.ma-gallery-thumb-img \{[\s\S]*?width: auto;/)
+  assert.match(css, /\.ma-lightbox-arrow-prev/)
+  assert.match(css, /\.ma-lightbox-arrow-next/)
+  assert.match(css, /@media \(max-width: 740px\)[\s\S]*?\.ma-gallery-thumb-frame/)
 })

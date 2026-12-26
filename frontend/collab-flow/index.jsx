@@ -3,7 +3,7 @@ import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react'
 import { createRoot } from 'react-dom/client';
 import { ReactFlow, ReactFlowProvider, Controls, MiniMap, useNodesState, useEdgesState, useReactFlow } from '@xyflow/react';
 
-import { normalizeMainState, normalizeSubTaskState, normalizeConflictState, matchRelatedConflicts, buildOverviewGraph, buildFocusedFlowGraph, buildExpandedGraph, calculateInitialViewport } from './layout.js';
+import { normalizeMainState, normalizeSubTaskState, normalizeConflictState, subtaskTypeLabel, matchRelatedConflicts, buildOverviewGraph, buildFocusedFlowGraph, buildExpandedGraph, calculateInitialViewport } from './layout.js';
 import { MainAgentNode, SubAgentNode, ConflictAgentNode, EmptyFlowNode } from './nodes.jsx';
 import { useAnimatedPresence } from '/sheet-motion.js';
 
@@ -30,6 +30,7 @@ function inspectorMeta(item, type) {
     : type === 'sub' ? normalizeSubTaskState(item)
       : normalizeConflictState(item);
   const rows = [['状态', state.label]];
+  if (type === 'sub') rows.push(['任务类型', subtaskTypeLabel(item)]);
   const executor = item.executor_name || item.executor_id || item.executor || item.cli_id;
   if (executor) rows.push(['执行器', executor]);
   const model = item.model || item.effective_model;
@@ -427,6 +428,7 @@ function CollabFlowInner({
   // Top status stats
   const runningCount = mainAgents.filter(a => normalizeMainState(a).tone === 'running').length;
   const waitCount = mainAgents.filter(a => normalizeMainState(a).tone === 'user').length;
+  const mergeCount = mainAgents.filter(a => normalizeMainState(a).tone === 'merge').length;
   const failedCount = mainAgents.filter(a => normalizeMainState(a).tone === 'failed').length;
 
   const totalSubtaskCount = useMemo(() => mainAgents.reduce((total, agent) => {
@@ -563,7 +565,7 @@ function CollabFlowInner({
           ) : (
             <>
               <span className="cf-summary-text">
-                主 Agent {mainAgents.length} · 运行 {runningCount} · 待办 {waitCount} · 失败 {failedCount}
+                主 Agent {mainAgents.length} · 运行 {runningCount} · 待办 {waitCount} · 待合并 {mergeCount} · 失败 {failedCount}
               </span>
               <div className="cf-filter-group" role="group" aria-label="主 Agent 筛选">
                 <button
@@ -690,6 +692,7 @@ function CollabFlowInner({
         <span className="cf-legend-item"><span className="dot user" /> 等待用户</span>
         <span className="cf-legend-item"><span className="dot failed" /> 失败</span>
         <span className="cf-legend-item"><span className="dot blocked" /> 冲突</span>
+        <span className="cf-legend-item"><span className="dot merge" /> 待合并</span>
         <span className="cf-legend-item"><span className="dot done" /> 已完成</span>
       </div>
 

@@ -7,6 +7,7 @@ import {
   kanbanPrDetails, moveCard, nextPosition, parseTags, pendingReviewCards, sortCards,
   suggestedWorktreePath, visibleCards,
 } from './dist/kanban-model.js'
+import {startClaimProgressPolling} from './dist/kanban.js'
 
 const cards = [
   {id: 'b', title: '接口联调', detail: '', assignee: 'Claude Code', tags: ['API'],
@@ -197,4 +198,84 @@ test('agent naming helpers normalize the connection and place worktree beside th
   assert.equal(suggestedWorktreePath('/home/user/flowpilot', 'agent-names'),
     '/home/user/agent-names')
   assert.equal(suggestedWorktreePath('', 'agent-names'), 'agent-names')
+})
+
+test('领取进度轮询更新阶段文案、静默忽略失败并在结束后清理计时器', async () => {
+  const calls = []
+  let fail = true
+  let tick = 0
+  const messages = []
+  const elapsed = []
+  const request = async (path, method = 'GET') => {
+    calls.push({path, method})
+    if (fail) {
+      fail = false
+      throw new Error('临时网络失败')
+    }
+    tick += 1
+    return {
+      active: true,
+      message: tick % 2 ? '正在同步远端 main…' : '正在创建或恢复分支与 Worktree…',
+    }
+  }
+  let nowValue = 1000
+  const stop = startClaimProgressPolling('item-1', request, message => messages.push(message), {
+    pollMs: 5,
+    elapsedMs: 5,
+    now: () => nowValue,
+    onElapsed: seconds => elapsed.push(seconds),
+  })
+  await new Promise(resolve => setTimeout(resolve, 25))
+  nowValue = 2500
+  await new Promise(resolve => setTimeout(resolve, 25))
+  stop()
+  const countAfterStop = calls.length
+  await new Promise(resolve => setTimeout(resolve, 25))
+
+  assert.equal(calls.length, countAfterStop)
+  assert.equal(calls[0].path, '/kanban/item-1/claim-progress')
+  assert.ok(calls.every(call => call.method === 'GET'))
+  assert.deepEqual(messages.slice(0, 2), [
+    '正在同步远端 main…',
+    '正在创建或恢复分支与 Worktree…',
+  ])
+  assert.ok(elapsed.includes(1))
+})
+
+test('领取弹窗展示同步进度与已用时间，领取中禁用输入并在结束后清理', () => {
+  const source = readFileSync(new URL('./dist/kanban.js', import.meta.url), 'utf8')
+  assert.match(source, /CLAIM_PROGRESS_POLL_MS = 650/)
+  assert.match(source, /正在加载，请稍候…/)
+  assert.match(source, /\/kanban\/' \+ encodeURIComponent\(itemId\) \+ '\/claim-progress'/)
+  assert.match(source, /const targetId = claiming\.id/)
+  assert.match(source, /request\('\/kanban\/' \+ targetId \+ '\/claim', 'POST'/)
+  assert.match(source, /startClaimProgressPolling\(/)
+  assert.match(source, /className: 'kanban-claim-progress', role: 'status'/)
+  assert.match(source, /className: 'kanban-claim-spinner'/)
+  assert.match(source, /已用时 \$\{claimElapsed\} 秒/)
+  assert.match(source, /className: 'kanban-claim-summary'/)
+  assert.match(source, /className: 'kanban-claim-requirement-label'\}, '需求标题'/)
+  assert.match(source, /className: 'kanban-claim-title'\}, claiming\?\.title/)
+  assert.match(
+    source,
+    /className: 'kanban-claim-copy'\},\s*'确认后将同步 main，并创建独立分支与 Worktree，完成后打开主 Agent。'/,
+  )
+  assert.match(source, /maxLength: 200, disabled: claimBusy/)
+  assert.match(source, /maxLength: 4096, disabled: claimBusy/)
+  assert.match(
+    source,
+    /claimProgressStop\.current\?\.\(\)[\s\S]{0,100}claimProgressStop\.current = null[\s\S]{0,120}setClaimBusy\(false\)[\s\S]{0,80}setClaimProgress\(''\)[\s\S]{0,60}setClaimElapsed\(0\)/,
+  )
+})
+
+test('领取进度样式复用玻璃变量并支持减少动效', () => {
+  const css = readFileSync(new URL('./dist/collaboration.css', import.meta.url), 'utf8')
+  assert.match(css, /\.kanban-claim-progress\{[^}]*var\(--ui-glass-border/)
+  assert.match(css, /\.kanban-claim-progress\{[^}]*var\(--ui-glass-soft/)
+  assert.match(css, /\.kanban-claim-spinner\{[^}]*animation:kanban-claim-spin/)
+  assert.match(css, /@keyframes kanban-claim-spin/)
+  assert.match(
+    css,
+    /@media\(prefers-reduced-motion:reduce\)\{\.kanban-claim-spinner\{animation:none\}\}/,
+  )
 })
