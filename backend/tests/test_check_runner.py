@@ -1,6 +1,7 @@
 import io
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -110,6 +111,55 @@ def test_missing_dependency_and_absent_program_are_blocked(repo):
     assert result["status"] == "blocked" and "依赖" in result["reason"]
     item["argv"] = ["flowpilot_missing_program_775a"]
     result = check_runner.run(str(repo), revision, item, check_runner.describe(item))
+    assert result["status"] == "blocked" and result["exit_code"] is None
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows npm uses a batch wrapper")
+def test_windows_npm_command_uses_node_entrypoint(repo, tmp_path, monkeypatch):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node 未安装")
+    fake_root = tmp_path / "nodejs"
+    script = fake_root / "node_modules" / "npm" / "bin" / "npm-cli.js"
+    script.parent.mkdir(parents=True)
+    script.write_text(
+        "console.log('fake npm: ' + process.argv.slice(2).join(' '));\n",
+        encoding="utf-8",
+    )
+    wrapper = fake_root / "npm.cmd"
+    wrapper.write_text("@echo off\n", encoding="ascii")
+    original_which = check_runner.shutil.which
+
+    def which(program, *args, **kwargs):
+        if program == "npm":
+            return str(wrapper)
+        return original_which(program, *args, **kwargs)
+
+    monkeypatch.setattr(check_runner.shutil, "which", which)
+    revision = commit(repo)
+    item = {"id": "build", "name": "build", "requirement": "build",
+            "kind": "build", "argv": ["npm", "run", "build"], "cwd": ".", "timeout": 15}
+    description = check_runner.describe(item)
+    assert Path(description["program"]).resolve() == Path(node).resolve()
+    result = check_runner.run(str(repo), revision, item, description)
+    assert result["status"] == "passed", result
+    assert "fake npm: run build" in result["output"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows batch wrappers are rejected")
+def test_windows_non_npm_batch_commands_remain_blocked(repo, tmp_path, monkeypatch):
+    wrapper = tmp_path / "unsafe.cmd"
+    wrapper.write_text("@echo off\n", encoding="ascii")
+    original_which = check_runner.shutil.which
+    monkeypatch.setattr(check_runner.shutil, "which", lambda program, *args, **kwargs: (
+        str(wrapper) if program == "unsafe" else original_which(program, *args, **kwargs)
+    ))
+    revision = commit(repo)
+    item = {"id": "unsafe", "name": "unsafe", "requirement": "unsafe",
+            "kind": "build", "argv": ["unsafe"], "cwd": ".", "timeout": 15}
+    description = check_runner.describe(item)
+    assert description["program"] == ""
+    result = check_runner.run(str(repo), revision, item, description)
     assert result["status"] == "blocked" and result["exit_code"] is None
 
 

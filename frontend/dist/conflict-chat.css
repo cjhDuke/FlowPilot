@@ -589,9 +589,29 @@
 }
 
 .ca-root .ca-result > strong,
+.ca-root .ca-result-head,
 .ca-root .ca-result-worktree,
 .ca-root .ca-result > .ca-state-failed {
   grid-column: 1 / -1;
+}
+
+.ca-result-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ca-result-head strong {
+  flex: 1 1 auto;
+}
+
+.ca-result-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .ca-root .ca-result-worktree {

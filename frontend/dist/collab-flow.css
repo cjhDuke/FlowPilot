@@ -844,6 +844,44 @@ svg.react-flow__connectionline {
   padding: 8px 12px 8px 16px;
 }
 
+.cf-toolbar > .cf-focus-nav {
+  box-sizing: border-box;
+  min-width: 0;
+  flex-wrap: nowrap;
+  gap: 10px;
+  padding: 6px 8px;
+}
+
+.cf-focus-nav .cf-back {
+  background: transparent;
+  border-color: transparent;
+  color: #285793;
+  padding-inline: 6px;
+}
+
+.cf-focus-nav .cf-back:hover {
+  background: rgba(255, 255, 255, .72);
+  color: #1746a4;
+  box-shadow: none;
+}
+
+.cf-focus-nav .cf-focused-title {
+  min-width: 0;
+  padding-left: 12px;
+  border-left: 1px solid rgba(60, 96, 148, .24);
+}
+
+.cf-focus-nav .cf-conversation {
+  color: white;
+  background: #2563db;
+  border-color: transparent;
+  font-weight: 600;
+}
+
+.cf-focus-nav .cf-conversation:hover {
+  background: #1d4eb8;
+}
+
 .cf-top-right {
   padding: 6px 10px;
   gap: 8px;
@@ -1815,6 +1853,18 @@ svg.react-flow__connectionline {
 }
 
 @media (max-width: 560px) {
+  .cf-toolbar > .cf-focus-nav {
+    width: 100%;
+    gap: 5px;
+    padding: 5px;
+  }
+
+  .cf-focus-nav .cf-focused-title {
+    flex: 1;
+    max-width: none;
+    padding-left: 8px;
+  }
+
   .cf-bottom-left {
     display: none;
   }
