@@ -65,6 +65,19 @@ export function createGitViewStore() {
     },
   }
 }
+
+export function pinMainBranch(items = []) {
+  const list = Array.isArray(items) ? [...items] : []
+  const branchName = item => {
+    const raw = typeof item === 'string' ? item
+      : (item?.branch ?? item?.value ?? item?.name ?? '')
+    return String(raw).replace(/^refs\/heads\//, '')
+  }
+  const index = list.findIndex(item => branchName(item) === 'main')
+  if (index <= 0) return list
+  return [list[index], ...list.slice(0, index), ...list.slice(index + 1)]
+}
+
 const SYNC_DIRECTION_ITEMS = [
   {value: 'both', label: '自动同步（推荐）'},
   {value: 'remote-to-local', label: '仅拉取远端更新'},
@@ -86,7 +99,9 @@ function onMenuKey(event) {
 
 export function branchSyncItems(localBranches = [], remoteBranches = [], selected = '') {
   const local = new Set(localBranches)
-  return [...new Set([selected, ...localBranches, ...remoteBranches].filter(Boolean))]
+  return pinMainBranch(
+    [...new Set([selected, ...localBranches, ...remoteBranches].filter(Boolean))],
+  )
     .map(name => ({value: name, label: local.has(name) ? name : `${name}（仅远端）`}))
 }
 
@@ -118,8 +133,8 @@ export function switchableBranches(worktree, worktrees = [], branches = []) {
   const occupied = new Set((worktrees || [])
     .filter(item => item?.branch && item.path !== worktree?.path)
     .map(item => item.branch))
-  return [...new Set((branches || []).filter(name => name
-    && name !== current && !occupied.has(name)))]
+  return pinMainBranch([...new Set((branches || []).filter(name => name
+    && name !== current && !occupied.has(name)))])
 }
 
 export function ignoreCandidateFiles(files = []) {
@@ -979,7 +994,9 @@ export function createGitTree(React, glass, request, Choice) {
     const edgeObstacles = useMemo(() => edges.flatMap(edge =>
       [.12, .22, .32, .42, .52, .62, .72, .82, .9].map(t => edgePointAt(edge, t))),
     [edges, gap])
-    const localBranches = data.refs.filter(ref => ref.group === 'branch').map(ref => ref.name)
+    const localBranches = pinMainBranch(
+      data.refs.filter(ref => ref.group === 'branch').map(ref => ref.name),
+    )
     const current = nodes.get(hover) || nodes.get(focus)
     const active = nodes.get(focus) || nodes.values().next().value
     useEffect(() => {
@@ -1502,12 +1519,13 @@ export function createGitTree(React, glass, request, Choice) {
     const graphWidth = laneCount * LANE_WIDTH
     const refItems = useMemo(() => {
       const items = [{value: '', label: '全部引用'}]
+      const refOptions = []
       for (const item of topo?.refs || []) {
         const prefix = item.group === 'branch' ? 'refs/heads/'
           : item.group === 'remote' ? 'refs/remotes/' : 'refs/tags/'
-        items.push({value: prefix + item.name, label: `${refKind(item)} · ${item.name}`})
+        refOptions.push({value: prefix + item.name, label: `${refKind(item)} · ${item.name}`})
       }
-      return items
+      return [...items, ...pinMainBranch(refOptions)]
     }, [topo])
 
     return h('div', {className: 'git-workbench'},
@@ -1670,7 +1688,9 @@ export function createGitTree(React, glass, request, Choice) {
     const [collapseCommits, setCollapseCommits] = useState(
       () => readDisplayFlag(COLLAPSE_KEY, true))
     const detail = useCommitDetail(repo, selectedCommit, 0)
-    const localBranches = data.refs.filter(ref => ref.group === 'branch').map(ref => ref.name)
+    const localBranches = pinMainBranch(
+      data.refs.filter(ref => ref.group === 'branch').map(ref => ref.name),
+    )
     const remotes = data.remotes || []
     const worktrees = data.worktrees.filter(item => !item.bare)
     const cleanWorktrees = worktrees.filter(item => item.dirty === 0 && !item.locked)
@@ -1722,7 +1742,9 @@ export function createGitTree(React, glass, request, Choice) {
       item => item.branch === name)).map(name => ({value: name, label: name}))
     const focusRefs = data.refs.filter(ref => ref.group === 'branch' || ref.group === 'remote')
     const focusSet = new Set(focus)
-    const localFocusRefs = focusRefs.filter(ref => ref.group === 'branch')
+    const localFocusRefs = pinMainBranch(
+      focusRefs.filter(ref => ref.group === 'branch'),
+    )
     const remoteFocusRefs = focusRefs.filter(ref => ref.group === 'remote')
     const focusModeLabel = {solo: '单人开发', remote: '远端协作', all: '全部分支',
       custom: '自定义'}[focusMode] || '自定义'
@@ -4869,9 +4891,10 @@ export function createGitTree(React, glass, request, Choice) {
       && githubStatus.upstream_required === true
     const integrationItems = useMemo(() => [
       {value: '', label: '自动选择集成分支'},
-      ...(topo?.refs || []).filter(item => item.group === 'branch' || item.group === 'remote')
+      ...pinMainBranch((topo?.refs || [])
+        .filter(item => item.group === 'branch' || item.group === 'remote')
         .map(item => ({value: item.name,
-          label: `${item.group === 'remote' ? '远端' : '本地'} · ${item.name}`})),
+          label: `${item.group === 'remote' ? '远端' : '本地'} · ${item.name}`}))),
     ], [topo])
     const repoName = topo?.name || (path || '').split(/[\\/]/).filter(Boolean).pop() || 'Git 树'
     const triggerRefresh = () => {
