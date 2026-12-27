@@ -697,6 +697,81 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
         setBatchBusy(false)
       }
     }
+    const removePullFromBatch = async row => {
+      const target = detail?.batch
+      const number = Number(row?.pr_number || 0)
+      if (!target || !number || batchBusy || merging || busy
+        || ['terminated', 'completed'].includes(target.status)) return
+      const version = selection.current
+      if (!await confirm({
+        title: `将 PR #${number} 移出批次`,
+        message: `确定将 PR #${number} 移出当前批次？PR、对话、分支和 PR 工作树都会保留；`
+          + '持续发现不会自动重新加入，需要时可手动重新添加。',
+        confirmLabel: '移出批次',
+        cancelLabel: '取消',
+        danger: true,
+      })) return
+      if (version !== selection.current || detail?.batch?.id !== target.id) return
+      const removeCurrent = detail?.id === row.id
+      setBatchBusy(true)
+      setError('')
+      try {
+        const result = await request(
+          `/conflict-agents/batches/${encodeURIComponent(target.id)}/pulls/${number}`,
+          {method: 'DELETE'},
+        )
+        setSelectedPulls(ids => ids.filter(id => id !== number))
+        setNotice(`已将 PR #${number} 移出批次，对话、分支与工作树均已保留`)
+        setTimeout(() => setNotice(''), 5000)
+        if (version === selection.current) {
+          const nextId = result.session_id || result.batch?.current_session_id
+            || (removeCurrent ? '' : detail.id)
+          if (nextId) await load(nextId, false, true)
+          else {
+            selection.current++
+            setDetail(null)
+            setSelectedId('')
+          }
+        }
+        await Promise.all([refresh(), refreshPulls()])
+      } catch (problem) {
+        if (version === selection.current) setError(problem.message)
+      } finally {
+        setBatchBusy(false)
+      }
+    }
+    const stopWatching = async () => {
+      const target = detail?.batch
+      if (!target?.watch_new_prs || batchBusy) return
+      const version = selection.current
+      if (!await confirm({
+        title: '取消持续发现后续 PR',
+        message: '取消后不再自动发现并加入后续新 PR；当前批次已经加入的 PR 会继续处理，'
+          + '仍可手动添加指定 PR。',
+        confirmLabel: '取消持续发现',
+        cancelLabel: '返回',
+      })) return
+      if (version !== selection.current || detail?.batch?.id !== target.id) return
+      setBatchBusy(true)
+      setError('')
+      try {
+        const result = await request(
+          `/conflict-agents/batches/${encodeURIComponent(target.id)}/watch`,
+          {method: 'DELETE'},
+        )
+        setNotice('已取消持续发现后续 PR，后续新 PR 不会再自动加入当前批次')
+        setTimeout(() => setNotice(''), 5000)
+        if (version === selection.current) {
+          if (result.session_id) await load(result.session_id, false, true)
+          else setDetail(prev => prev ? {...prev, batch: result.batch} : prev)
+        }
+        await Promise.all([refresh(), refreshPulls()])
+      } catch (problem) {
+        if (version === selection.current) setError(problem.message)
+      } finally {
+        setBatchBusy(false)
+      }
+    }
     const control = async action => {
       if (batchBusy || merging || !actions[batch.status]?.includes(action)) return
       if (action === 'terminate' && !await confirm({
@@ -1458,6 +1533,13 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
                     disabled: batchBusy || merging || busy || !!pendingAction || (settling && action !== 'terminate'),
                     onClick: () => control(action),
                   }, actionNames[action]))),
+              batch.watch_new_prs && h(Button, {
+                type: 'button', size: 'sm',
+                'aria-label': '取消持续发现后续 PR',
+                title: '关闭持续发现后续 PR；已加入的 PR 会继续处理',
+                disabled: batchBusy || !!sessionMaintenance,
+                onClick: stopWatching,
+              }, '取消持续发现'),
               batch.status !== 'terminated' && h(Button, {
                 type: 'button', size: 'sm',
                 disabled: batchBusy || merging || busy || !!pendingAction || (settling && batch.status !== 'paused'),
@@ -1475,9 +1557,28 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
                 const related = row.pr_number === detail.pr_number ? detail : sessions.find(item =>
                   item.batch?.id === batch.id && item.pr_number === row.pr_number)
                 const state = {...related, ...row, triage: related?.triage || row.triage}
+                const mergedRow = row.status === 'merged'
+                  || row.lifecycle_state === 'merged' || row.pr_state === 'merged'
+                const removeBlocked = Boolean(!row.id || row.repo_lock_held || row.repo_lock_oid
+                  || ['running', 'cancelling'].includes(row.status)
+                  || (row.status === 'queued' && row.turn_claimed))
+                const canRemove = !mergedRow
+                  && !['terminated', 'completed'].includes(batch.status)
                 return h('article', {key: row.pr_number, className: 'ca-result'},
-                  h('strong', null, `PR #${row.pr_number} · `
-                    + conflictBatchStatusLabel(row.status, batch, state)),
+                  h('div', {className: 'ca-result-head'},
+                    h('strong', null, `PR #${row.pr_number} · `
+                      + conflictBatchStatusLabel(row.status, batch, state)),
+                    canRemove && h('span', {className: 'ca-result-actions'},
+                      h(Button, {
+                        type: 'button', size: 'sm',
+                        'aria-label': `将 PR #${row.pr_number} 移出批次`,
+                        title: removeBlocked
+                          ? '当前 PR 正在处理或仍持有仓库锁，请先暂停、跳过或释放锁'
+                          : '仅解除批次归属，保留对话、分支与工作树',
+                        disabled: batchBusy || merging || busy || !!pendingAction
+                          || settling || !!sessionMaintenance || removeBlocked,
+                        onClick: () => removePullFromBatch(row),
+                      }, '移出批次'))),
                   h('span', {className: 'ca-batch-stage'}, '处理阶段 · ', conflictStageLabel(state)),
                   h('span', {className: 'ca-batch-lock'}, conflictLockLabel(state)),
                   h('code', {
