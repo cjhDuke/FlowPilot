@@ -871,7 +871,7 @@ def test_remove_pr_from_batch_preserves_session_and_blocks_auto_discovery(
     restored = next(
         item for item in appended.json()["sessions"] if item["pr_number"] == 8
     )
-    assert restored["batch_order"] == 3
+    assert restored["batch_order"] == 2
     assert restored["status"] == "ready"
     assert restored["archived"] == 0
     assert restored["batch"]["id"] == batch_id

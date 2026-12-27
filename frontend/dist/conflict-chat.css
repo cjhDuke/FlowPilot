@@ -436,7 +436,9 @@
 }
 
 /* Every PR row keeps its own worktree visible without opening a fold. */
-.ca-sessions > button {
+.ca-sessions .ca-session-main {
+  width: 100%;
+  min-width: 0;
   gap: 3px;
   padding: 11px 12px;
   border-radius: 13px;
@@ -492,10 +494,10 @@
   overflow-wrap: anywhere;
 }
 
-/* Info folds form one aligned card grid; open content stays inside. */
+/* Info folds form one vertical accordion; open content stays inside. */
 .ca-root .ca-info:has(> .ca-fold) {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr));
+  grid-template-columns: minmax(0, 1fr);
   align-items: start;
   gap: 8px;
   margin: 12px 0;
@@ -732,3 +734,209 @@
 }
 .ca-test-group > summary { flex-wrap: wrap; }
 .ca-test-group > summary strong { min-width: min(160px, 100%); }
+
+/* Session bulk management and compact batch/status badges. */
+.ca-session-bulk-bar {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: grid;
+  gap: 7px;
+  padding: 9px 10px;
+  border: 1px solid rgba(255, 255, 255, .68);
+  border-radius: 13px;
+  background: rgba(244, 249, 255, .74);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .88), 0 4px 14px rgba(21, 36, 67, .06);
+  -webkit-backdrop-filter: blur(16px) saturate(1.45);
+  backdrop-filter: blur(16px) saturate(1.45);
+}
+
+.ca-session-bulk-head,
+.ca-session-bulk-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 5px 8px;
+  min-width: 0;
+}
+
+.ca-session-select-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--ca-ink);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ca-session-select-all:has(input:disabled) {
+  opacity: .58;
+  cursor: not-allowed;
+}
+
+.ca-session-selected-count,
+.ca-session-bulk-hint {
+  color: var(--ca-muted);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.ca-session-bulk-actions {
+  padding-top: 7px;
+  border-top: 1px solid var(--ca-line);
+}
+
+.ca-sessions .ca-session-bulk-delete {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: auto;
+  height: auto;
+  min-height: 30px;
+  margin: 0;
+  padding: 5px 10px;
+  border: 1px solid rgba(196, 69, 61, .26);
+  border-radius: 9px;
+  background: rgba(255, 246, 245, .86);
+  color: #a73630;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: none;
+}
+
+.ca-sessions .ca-session-bulk-delete:hover:not(:disabled) {
+  border-color: rgba(196, 69, 61, .46);
+  background: rgba(255, 238, 236, .96);
+}
+
+.ca-sessions .ca-session-bulk-delete:disabled {
+  opacity: .56;
+  cursor: wait;
+}
+
+.ca-session-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ca-session-check {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  padding-top: 12px;
+  cursor: pointer;
+}
+
+.ca-session-check.is-disabled {
+  cursor: not-allowed;
+}
+
+.ca-session-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  min-width: 0;
+  margin-top: 2px;
+}
+
+.ca-session-meta small {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.ca-session-batch,
+.ca-session-lock,
+.ca-session-archived {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 9999px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.ca-session-batch {
+  background: rgba(37, 99, 235, .09);
+  color: #285aa8;
+}
+
+.ca-session-lock {
+  background: rgba(138, 106, 47, .13);
+  color: #74561d;
+}
+
+.ca-session-archived {
+  background: rgba(84, 97, 119, .1);
+  color: #546177;
+}
+
+.ca-bulk-result {
+  margin: 10px 0;
+  padding: 11px 13px;
+  border: 1px solid rgba(255, 255, 255, .72);
+  border-radius: 12px;
+  background: rgba(244, 249, 255, .7);
+  color: var(--ca-ink);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .88), 0 8px 22px rgba(27, 56, 96, .07);
+  -webkit-backdrop-filter: blur(16px) saturate(1.45);
+  backdrop-filter: blur(16px) saturate(1.45);
+}
+
+.ca-bulk-result-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+
+.ca-bulk-result-head strong {
+  font-size: 13px;
+}
+
+.ca-bulk-result-list {
+  display: grid;
+  gap: 6px;
+  margin: 9px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ca-bulk-result-list li {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, .52);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.ca-bulk-result-list li strong {
+  color: #274466;
+}
+
+.ca-bulk-result-blocked > span:first-of-type {
+  color: #8a5a0a;
+  font-weight: 600;
+}
+
+.ca-bulk-result-failed > span:first-of-type {
+  color: #a73630;
+  font-weight: 600;
+}
