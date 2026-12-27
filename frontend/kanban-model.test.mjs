@@ -7,7 +7,16 @@ import {
   kanbanPrDetails, moveCard, nextPosition, parseTags, pendingReviewCards, sortCards,
   suggestedWorktreePath, visibleCards,
 } from './dist/kanban-model.js'
-import {startClaimProgressPolling} from './dist/kanban.js'
+import {
+  nextCreateOperationId,
+  readKanbanCache,
+  readKanbanWriteVersion,
+  rememberKanbanCards,
+  runBackgroundCreateTask,
+  startClaimProgressPolling,
+  subscribeKanbanBoard,
+  upsertKanbanCachedCard,
+} from './dist/kanban.js'
 
 const cards = [
   {id: 'b', title: '接口联调', detail: '', assignee: 'Claude Code', tags: ['API'],
@@ -306,4 +315,174 @@ test('领取进度提示复用右下角玻璃样式并支持减少动效', () =>
   assert.match(kanbanCss, /\.kanban-claim-progress\{[^}]*var\(--ui-glass-border/)
   assert.match(kanbanCss, /\.kanban-claim-spinner\{[^}]*animation:kanban-claim-spin/)
   assert.match(kanbanCss, /@keyframes kanban-claim-spin/)
+})
+
+test('新建需求后台任务使用唯一 operation id，并发计时互不覆盖并在成功后清理', async () => {
+  const events = []
+  let nowValue = 0
+  let resolveFirst
+  let resolveSecond
+  const first = new Promise(resolve => { resolveFirst = resolve })
+  const second = new Promise(resolve => { resolveSecond = resolve })
+  const firstRun = runBackgroundCreateTask({
+    operationId: 'create-first',
+    title: '第一条需求',
+    send: () => first,
+    emit: notice => events.push(notice),
+    successNote: () => '已自动批准并加入待办',
+    onSuccess: saved => assert.equal(saved.id, 'req-1'),
+    intervalMs: 5,
+    now: () => nowValue,
+  })
+  const secondRun = runBackgroundCreateTask({
+    operationId: 'create-second',
+    title: '第二条需求',
+    send: () => second,
+    emit: notice => events.push(notice),
+    intervalMs: 5,
+    now: () => nowValue,
+  })
+
+  assert.equal(events.length, 2)
+  assert.deepEqual(events.map(notice => notice.itemId), ['create-first', 'create-second'])
+  assert.ok(events.every(notice =>
+    notice.kind === 'create' && notice.phase === 'progress' && notice.tone === 'busy'))
+  assert.equal(events[0].message, '正在创建「第一条需求」')
+  assert.equal(events[0].elapsed, 0)
+
+  nowValue = 2000
+  await new Promise(resolve => setTimeout(resolve, 25))
+  assert.ok(events.some(notice =>
+    notice.itemId === 'create-first' && notice.phase === 'progress' && notice.elapsed === 2))
+  assert.ok(events.some(notice =>
+    notice.itemId === 'create-second' && notice.phase === 'progress' && notice.elapsed === 2))
+
+  resolveFirst({id: 'req-1', title: '第一条需求', status: 'backlog'})
+  await firstRun
+  const firstSuccess = events.find(notice =>
+    notice.itemId === 'create-first' && notice.phase === 'success')
+  assert.equal(firstSuccess.tone, 'success')
+  assert.equal(firstSuccess.message, '已创建「第一条需求」，已自动批准并加入待办。')
+
+  const firstProgressCount = events.filter(notice =>
+    notice.itemId === 'create-first' && notice.phase === 'progress').length
+  nowValue = 4000
+  await new Promise(resolve => setTimeout(resolve, 25))
+  assert.equal(
+    events.filter(notice => notice.itemId === 'create-first' && notice.phase === 'progress').length,
+    firstProgressCount,
+  )
+  assert.ok(events.some(notice =>
+    notice.itemId === 'create-second' && notice.phase === 'progress' && notice.elapsed === 4))
+
+  resolveSecond({id: 'req-2', title: '第二条需求', attachments: [{}, {}]})
+  await secondRun
+  const secondSuccess = events.find(notice =>
+    notice.itemId === 'create-second' && notice.phase === 'success')
+  assert.equal(secondSuccess.message, '已创建「第二条需求」，已上传 2 个附件。')
+  const countAfterBoth = events.length
+  nowValue = 9000
+  await new Promise(resolve => setTimeout(resolve, 25))
+  assert.equal(events.length, countAfterBoth)
+})
+
+test('新建需求后台失败给出清晰提示且不会自动重试', async () => {
+  const events = []
+  let attempts = 0
+  let nowValue = 0
+  const failure = runBackgroundCreateTask({
+    operationId: 'create-failure',
+    title: '失败需求',
+    send: () => {
+      attempts += 1
+      return Promise.reject(new Error('服务端拒绝'))
+    },
+    emit: notice => events.push(notice),
+    intervalMs: 5,
+    now: () => nowValue,
+  })
+  assert.equal(attempts, 1)
+  assert.equal(await failure, null)
+  assert.equal(attempts, 1)
+  const errorNotice = events.find(notice => notice.phase === 'error')
+  assert.equal(errorNotice.kind, 'create')
+  assert.equal(errorNotice.tone, 'error')
+  assert.equal(errorNotice.message, '创建「失败需求」失败：服务端拒绝')
+  const countAfterFailure = events.length
+  nowValue = 3000
+  await new Promise(resolve => setTimeout(resolve, 25))
+  assert.equal(events.length, countAfterFailure)
+  assert.equal(attempts, 1)
+})
+
+test('新建需求 operation id 在连续任务间保持唯一', () => {
+  const ids = new Set(Array.from({length: 20}, () => nextCreateOperationId()))
+  assert.equal(ids.size, 20)
+  for (const id of ids) assert.match(id, /^create-/)
+})
+
+test('创建完成只更新目标看板的缓存与订阅，不写入其他看板', () => {
+  const updatesA = []
+  const updatesB = []
+  rememberKanbanCards('board-a', [{id: 'existing', title: '已有需求', status: 'backlog', position: 2000}])
+  rememberKanbanCards('board-b', [{id: 'other', title: '其他看板', status: 'backlog', position: 1000}])
+  const stopA = subscribeKanbanBoard('board-a', saved => updatesA.push(saved))
+  const stopB = subscribeKanbanBoard('board-b', saved => updatesB.push(saved))
+  try {
+    const saved = {id: 'created-1', title: '后台创建', status: 'backlog', position: 1000}
+    const beforeVersion = readKanbanWriteVersion('board-a')
+    upsertKanbanCachedCard('board-a', saved)
+    assert.ok(readKanbanWriteVersion('board-a') > beforeVersion)
+    assert.equal(readKanbanWriteVersion('board-b'), 0)
+    assert.deepEqual(updatesA, [saved])
+    assert.deepEqual(updatesB, [])
+    assert.deepEqual(readKanbanCache('board-a').cards.map(card => card.id), ['created-1', 'existing'])
+    assert.deepEqual(readKanbanCache('board-b').cards.map(card => card.id), ['other'])
+  } finally {
+    stopA()
+    stopB()
+  }
+  upsertKanbanCachedCard('board-a', {id: 'created-2', title: '已卸载', status: 'backlog', position: 2000})
+  assert.equal(updatesA.length, 1)
+})
+
+test('新建需求提交后立即关闭弹窗并在后台执行，编辑与拆解保持同步', () => {
+  const source = readFileSync(new URL('./dist/kanban.js', import.meta.url), 'utf8')
+  const submitStart = source.indexOf('function submitNewRequirement()')
+  const saveStart = source.indexOf('async function save(event)')
+  assert.ok(submitStart > 0 && saveStart > submitStart)
+  const submit = source.slice(submitStart, saveStart)
+
+  assert.match(source, /if \(!targetId\) \{\s*submitNewRequirement\(\)\s*return\s*\}/)
+  assert.doesNotMatch(source, /await runBackgroundCreateTask\(/)
+  assert.doesNotMatch(source, /await fetch\('\/api\/kanban\/create-with-attachments'/)
+  assert.match(source, /const operationId = nextCreateOperationId\(\)/)
+  assert.match(source, /const body = payload\(\)/)
+  assert.match(source, /const send = buildCreateSender\(body, pending\)/)
+  assert.match(source, /if \(submittedDraftRef\.current === editing\) return/)
+  assert.match(source, /submittedDraftRef\.current = editing/)
+  assert.match(source, /clearPendingAttachments\(\)\s*setEditing\(null\)/)
+  assert.match(source, /runBackgroundCreateTask\(\{/)
+  assert.match(source, /upsertKanbanCachedCard\(boardKey, saved\)/)
+  assert.match(source, /export function subscribeKanbanBoard\(boardCacheKey, update\)/)
+  assert.match(source, /for \(const update of BOARD_UPDATERS\.get\(boardCacheKey\) \|\| \[\]\) update\(saved\)/)
+  assert.match(source, /useEffect\(\(\) => subscribeKanbanBoard\(boardCacheKey, saved => \{/)
+  assert.match(source, /saved\?\.approval_warning \|\| \(saved\?\.status === 'backlog'/)
+  assert.match(source, /已自动批准并加入待办/)
+  assert.match(source, /已提交，等待评审后加入待办/)
+  assert.match(source, /const saved = await request\('\/kanban\/' \+ targetId, 'PATCH', payload\(\)\)/)
+  assert.match(source, /if \(!notice\?\.itemId \|\| notice\.kind === 'create'\) return/)
+  assert.match(source, /点击“保存”后立即转入后台，可继续操作其他页面；完成后会在右下角提示。/)
+  assert.match(source, /const writeVersion = readKanbanWriteVersion\(boardCacheKey\)/)
+  assert.match(source, /if \(background && writeVersion !== readKanbanWriteVersion\(boardCacheKey\)\) return/)
+
+  const bodyIndex = submit.indexOf('const body = payload()')
+  const sendIndex = submit.indexOf('const send = buildCreateSender(body, pending)')
+  const closeIndex = submit.indexOf('setEditing(null)')
+  const runIndex = submit.indexOf('runBackgroundCreateTask({')
+  assert.ok(bodyIndex >= 0)
+  assert.ok(sendIndex > bodyIndex)
+  assert.ok(closeIndex > sendIndex)
+  assert.ok(runIndex > closeIndex)
+  assert.doesNotMatch(submit, /onOpenMainAgent|go\(/)
 })

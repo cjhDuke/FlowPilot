@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { validateAttachmentSelection, withAttachmentName } from './dist/kanban.js'
+import { buildCreateFormData, validateAttachmentSelection, withAttachmentName } from './dist/kanban.js'
 
 const source = readFileSync(new URL('./dist/kanban.js', import.meta.url), 'utf8')
 const styles = readFileSync(new URL('./dist/collaboration.css', import.meta.url), 'utf8')
@@ -22,7 +22,7 @@ test('需求看板支持附件上传、删除、图片缩略图和大图查看',
 
 test('新建需求可以暂存、移除附件并随需求原子创建上传', () => {
   assert.match(source, /\/api\/kanban\/create-with-attachments/)
-  assert.match(source, /form\.append\('payload', JSON\.stringify\(payload\(\)\)\)/)
+  assert.match(source, /form\.append\('payload', JSON\.stringify\(body\)\)/)
   assert.match(source, /form\.append\('files', item\.file, item\.filename\)/)
   assert.match(source, /const \[pendingAttachments, setPendingAttachments\] = useState\(\[\]\)/)
   assert.match(source, /function clearPendingAttachments\(\)/)
@@ -31,6 +31,36 @@ test('新建需求可以暂存、移除附件并随需求原子创建上传', ()
   assert.match(source, /pendingAttachments\.length > 0/)
   assert.match(source, /if \(!editing\?\.id\) \{\s*removePendingAttachment\(attachment\.id\)/)
   assert.match(source, /clearPendingAttachments\(\)\s*setEditing\(null\)/)
+})
+
+test('新建需求在后台请求发送前稳定捕获 FormData 与待上传附件', async () => {
+  const attachment = {
+    file: new File(['附件内容'], '说明.txt', {type: 'text/plain'}),
+    filename: '说明.txt',
+  }
+  const pending = [attachment]
+  const body = {title: '带附件的后台创建', detail: '说明', project_repo: 'D:/repo'}
+  const form = buildCreateFormData(body, pending)
+  pending.length = 0
+  body.title = '已变化'
+
+  assert.equal(
+    form.get('payload'),
+    JSON.stringify({title: '带附件的后台创建', detail: '说明', project_repo: 'D:/repo'}),
+  )
+  const files = form.getAll('files')
+  assert.equal(files.length, 1)
+  assert.equal(files[0].name, '说明.txt')
+  assert.equal(files[0].type, 'text/plain')
+  assert.equal(await files[0].text(), '附件内容')
+
+  assert.match(source, /function buildCreateSender\(body, pending\)/)
+  assert.match(source, /const form = buildCreateFormData\(body, pending\)/)
+  assert.match(source, /fetch\('\/api\/kanban\/create-with-attachments'/)
+  assert.match(source, /request\('\/kanban', 'POST', body\)/)
+  assert.match(source, /const send = buildCreateSender\(body, pending\)/)
+  assert.match(source, /clearPendingAttachments\(\)\s*setEditing\(null\)/)
+  assert.match(source, /createSuccessMessage\(saved \|\| \{\}, \{note\}\)/)
 })
 
 test('附件前端口径与后端限制一致并处理粘贴文件名称', () => {
