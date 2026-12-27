@@ -5,6 +5,7 @@ import { createGlisse } from '/vendor/glisse.js';
 import { createControls } from '/controls.js';
 import { createKanban } from '/kanban.js';
 import { loadProfiles } from '/model-profiles.js';
+import { useAnimatedPresence } from '/sheet-motion.js';
 import {
   ReactFlow,
   Background,
@@ -580,10 +581,19 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
   const [bindModalOpen, setBindModalOpen] = useState(false);
   const [bindFolderPath, setBindFolderPath] = useState('');
   const [pickingFolder, setPickingFolder] = useState(false);
+  const bindModalMotion = useAnimatedPresence(React, bindModalOpen, { mode: 'cloth' });
 
   // Professional tool modals
   const [activeToolModal, setActiveToolModal] = useState(null); // 's3' | 's4' | 's7' | 's8'
+  const lastToolModalRef = useRef(activeToolModal);
+  if (activeToolModal) lastToolModalRef.current = activeToolModal;
+  const displayedToolModal = activeToolModal || lastToolModalRef.current;
+  const toolModalMotion = useAnimatedPresence(React, Boolean(activeToolModal), { mode: 'cloth' });
   const [reportModalOpen, setReportModalOpen] = useState(false);
+  const lastReportPlanRef = useRef(null);
+  if (reportModalOpen && plan) lastReportPlanRef.current = plan;
+  const displayedReportPlan = (reportModalOpen && plan) ? plan : lastReportPlanRef.current;
+  const reportModalMotion = useAnimatedPresence(React, Boolean(reportModalOpen && plan), { mode: 'cloth' });
 
   // Command bar states
   const [goalText, setGoalText] = useState('');
@@ -1963,9 +1973,10 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
       )}
 
       {/* Verification & Final Report Modal */}
-      {reportModalOpen && plan && (() => {
-        const verification = plan.data?.verification || plan.verification || {};
-        const fallbackSections = (plan.workstreams || [])
+      {reportModalMotion.present && displayedReportPlan && (() => {
+        const activePlan = displayedReportPlan;
+        const verification = activePlan.data?.verification || activePlan.verification || {};
+        const fallbackSections = (activePlan.workstreams || [])
           .map((w) => {
             const txt = (w.data?.report_md || w.data?.summary || '').trim();
             return txt ? `## [${w.ws_key || w.id}] ${w.name}（${w.executor || 'agent'}）\n\n${txt}` : '';
@@ -1975,11 +1986,16 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
         const reportText = (verification.final_report || fallbackSections || '').trim();
         const isPassed = verification.passed === true;
         return (
-          <div className="fw-modal-backdrop" onClick={() => setReportModalOpen(false)}>
-            <div className="fw-kanban-overlay" style={{ width: 'min(980px, 92vw)', height: 'min(84vh, 820px)' }} onClick={(e) => e.stopPropagation()}>
+          <div
+            ref={reportModalMotion.backdropRef}
+            className="fw-modal-backdrop"
+            style={reportModalMotion.exiting ? { pointerEvents: 'none' } : undefined}
+            onClick={() => setReportModalOpen(false)}
+          >
+            <div ref={reportModalMotion.ref} className="fw-kanban-overlay" style={{ width: 'min(980px, 92vw)', height: 'min(84vh, 820px)' }} onClick={(e) => e.stopPropagation()}>
               <div className="fw-kanban-overlay-head">
                 <div>
-                  <h3 style={{ margin: 0 }}>整合与验收报告：{plan.title || plan.goal}</h3>
+                  <h3 style={{ margin: 0 }}>整合与验收报告：{activePlan.title || activePlan.goal}</h3>
                   {verification.summary && (
                     <div style={{ fontSize: 12, color: '#64748b', marginTop: 4 }}>{verification.summary}</div>
                   )}
@@ -2006,7 +2022,7 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
                         const url = URL.createObjectURL(blob);
                         const a = document.createElement('a');
                         a.href = url;
-                        a.download = `${(plan.title || 'report').replace(/[\\/:*?"<>|]+/g, '_')}.md`;
+                        a.download = `${(activePlan.title || 'report').replace(/[\\/:*?"<>|]+/g, '_')}.md`;
                         a.click();
                         setTimeout(() => URL.revokeObjectURL(url), 3000);
                       }}
@@ -2014,7 +2030,7 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
                       导出 Markdown
                     </Button>
                   )}
-                  {isPassed && plan.status !== 'accepted' && plan.status !== 'completed' && (
+                  {isPassed && activePlan.status !== 'accepted' && activePlan.status !== 'completed' && (
                     <Button size="sm" variant="filled" disabled={confirming} onClick={handleConfirm}>
                       {confirming ? '提交中...' : '确认交付'}
                     </Button>
@@ -2040,9 +2056,14 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
       })()}
 
       {/* Bind Local Project Modal */}
-      {bindModalOpen && (
-        <div className="fw-modal-backdrop" onClick={() => setBindModalOpen(false)}>
-          <div className="fw-modal-card glass-sheet" onClick={e => e.stopPropagation()}>
+      {bindModalMotion.present && (
+        <div
+          ref={bindModalMotion.backdropRef}
+          className="fw-modal-backdrop"
+          style={bindModalMotion.exiting ? { pointerEvents: 'none' } : undefined}
+          onClick={() => setBindModalOpen(false)}
+        >
+          <div ref={bindModalMotion.ref} className="fw-modal-card glass-sheet" onClick={e => e.stopPropagation()}>
             <div className="fw-drawer-header">
               <h3>绑定本地项目文件夹</h3>
               <button className="fw-drawer-close" onClick={() => setBindModalOpen(false)}>×</button>
@@ -2077,61 +2098,34 @@ export function FlowWorkbench({ token, repos = [], repoId, setRepoId, selected, 
       )}
 
       {/* Professional Tool Modals (S3, S4, S7, S8) */}
-      {activeToolModal === 's3' && (
-        <div className="fw-modal-backdrop" onClick={() => setActiveToolModal(null)}>
-          <div className="fw-modal-card glass-sheet" style={{ width: '80vw', height: '80vh' }} onClick={e => e.stopPropagation()}>
+      {toolModalMotion.present && displayedToolModal && (
+        <div
+          ref={toolModalMotion.backdropRef}
+          className="fw-modal-backdrop"
+          style={toolModalMotion.exiting ? { pointerEvents: 'none' } : undefined}
+          onClick={() => setActiveToolModal(null)}
+        >
+          <div ref={toolModalMotion.ref} className="fw-modal-card glass-sheet" style={{ width: '80vw', height: '80vh' }} onClick={e => e.stopPropagation()}>
             <div className="fw-drawer-header">
-              <h3>验收清单 (S3 Checklist)</h3>
+              <h3>
+                {displayedToolModal === 's3' && '验收清单 (S3 Checklist)'}
+                {displayedToolModal === 's4' && '调度与队列 (S4 Overview)'}
+                {displayedToolModal === 's7' && '工作流模板 (S7 Templates)'}
+                {displayedToolModal === 's8' && '系统维护 (S8 Maintenance)'}
+              </h3>
               <button className="fw-drawer-close" onClick={() => setActiveToolModal(null)}>×</button>
             </div>
             <div style={{ flex: 1, overflow: 'auto', marginTop: 12 }}>
-              <Checklist token={token} call={call} planId={planId} />
-            </div>
-          </div>
-        </div>
-      )}
-
-      {activeToolModal === 's4' && (
-        <div className="fw-modal-backdrop" onClick={() => setActiveToolModal(null)}>
-          <div className="fw-modal-card glass-sheet" style={{ width: '80vw', height: '80vh' }} onClick={e => e.stopPropagation()}>
-            <div className="fw-drawer-header">
-              <h3>调度与队列 (S4 Overview)</h3>
-              <button className="fw-drawer-close" onClick={() => setActiveToolModal(null)}>×</button>
-            </div>
-            <div style={{ flex: 1, overflow: 'auto', marginTop: 12 }}>
-              <Overview token={token} call={call} planId={planId} />
-            </div>
-          </div>
-        </div>
-      )}
-
-      {activeToolModal === 's7' && (
-        <div className="fw-modal-backdrop" onClick={() => setActiveToolModal(null)}>
-          <div className="fw-modal-card glass-sheet" style={{ width: '80vw', height: '80vh' }} onClick={e => e.stopPropagation()}>
-            <div className="fw-drawer-header">
-              <h3>工作流模板 (S7 Templates)</h3>
-              <button className="fw-drawer-close" onClick={() => setActiveToolModal(null)}>×</button>
-            </div>
-            <div style={{ flex: 1, overflow: 'auto', marginTop: 12 }}>
-              <Templates token={token} call={call} onSelectTemplate={(tmpl) => {
-                if (tmpl?.goal) setGoalText(tmpl.goal);
-                setActiveToolModal(null);
-                showToast('已加载工作流模板');
-              }} />
-            </div>
-          </div>
-        </div>
-      )}
-
-      {activeToolModal === 's8' && (
-        <div className="fw-modal-backdrop" onClick={() => setActiveToolModal(null)}>
-          <div className="fw-modal-card glass-sheet" style={{ width: '80vw', height: '80vh' }} onClick={e => e.stopPropagation()}>
-            <div className="fw-drawer-header">
-              <h3>系统维护 (S8 Maintenance)</h3>
-              <button className="fw-drawer-close" onClick={() => setActiveToolModal(null)}>×</button>
-            </div>
-            <div style={{ flex: 1, overflow: 'auto', marginTop: 12 }}>
-              <Maintenance token={token} call={call} />
+              {displayedToolModal === 's3' && <Checklist token={token} call={call} planId={planId} />}
+              {displayedToolModal === 's4' && <Overview token={token} call={call} planId={planId} />}
+              {displayedToolModal === 's7' && (
+                <Templates token={token} call={call} onSelectTemplate={(tmpl) => {
+                  if (tmpl?.goal) setGoalText(tmpl.goal);
+                  setActiveToolModal(null);
+                  showToast('已加载工作流模板');
+                }} />
+              )}
+              {displayedToolModal === 's8' && <Maintenance token={token} call={call} />}
             </div>
           </div>
         </div>

@@ -8,7 +8,7 @@ const dist = join(frontend, 'dist')
 const target = join(dist, 'workbench')
 const names = ['index.html', 'app.js', 'style.css', '.flowpilot-preview']
 const source = join(frontend, 'workbench')
-const shared = ['/vendor/glisse.js', '/sky.js', '/press.js', '/motion.css', '/controls.js', '/documents.js', '/controls.css', '/fonts/InterVariable.woff2', '/kanban.js', '/collaboration.css', '/model-profiles.js']
+const shared = ['/vendor/glisse.js', '/sky.js', '/press.js', '/motion.css', '/controls.js', '/documents.js', '/controls.css', '/fonts/InterVariable.woff2', '/kanban.js', '/collaboration.css', '/model-profiles.js', '/sheet-motion.js']
 for (const asset of shared) {
   if (!(await lstat(join(dist, asset))).isFile()) throw Error('缺少共享资源 ' + asset)
 }
@@ -62,6 +62,7 @@ if (hasCollabFlow) {
       entryPoints: [collabEntry],
       bundle: true,
       format: 'esm',
+      external: ['/sheet-motion.js'],
       minify: true,
       legalComments: 'inline',
       logLevel: 'silent',

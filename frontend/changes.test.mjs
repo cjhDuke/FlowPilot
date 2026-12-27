@@ -8,7 +8,7 @@ const component = fileURLToPath(new URL('./workbench/changes.jsx', import.meta.u
 const source = await readFile(component, 'utf8')
 
 test('S2 changes 页面可编译并使用约定 props 与本地 API', async () => {
-  const result = await build({entryPoints:[component],bundle:true,write:false,format:'esm',external:['/vendor/glisse.js','/controls.js'],logLevel:'silent'})
+  const result = await build({entryPoints:[component],bundle:true,write:false,format:'esm',external:['/vendor/glisse.js','/controls.js','/sheet-motion.js'],logLevel:'silent'})
   assert.ok(result.outputFiles[0].text.length > 1000)
   for (const prop of ['token','repoId','call']) assert.match(source,new RegExp(`export function Changes\\(\\{[^}]*${prop}`))
   for (const route of ['/changes','/changes/preview','/diff']) assert.ok(source.includes(route),`缺少路由 ${route}`)

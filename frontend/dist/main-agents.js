@@ -1,6 +1,6 @@
 import {createAgentReply} from './agent-reply.js'
 import {createVirtualRow, fetchTimelinePages, mergeTimeline} from './main-agent-timeline.js'
-import {collectImages, summarizeActivities} from './main-agent-activity.js'
+import {collectImages, groupActivityTimeline, summarizeActivities} from './main-agent-activity.js'
 const timelines = new Map()
 let cachedAgentList = []
 let cachedAgentListReady = false
@@ -27,6 +27,7 @@ import {
 import {createMainAgentSideChat} from './main-agent-side-chat.js'
 import {createMainAgentCache} from './main-agent-cache.js'
 import {createConfirmDialog, createConfirmController} from './confirm-dialog.js'
+import {animateClothOpen, createJellyCollapse, getElementOriginRect, useAnimatedPresence, useJellyCollapse} from './sheet-motion.js'
 let sessionToken = ''
 const mainAgentCache = createMainAgentCache()
 
@@ -92,9 +93,54 @@ export async function request(path, options = {}, retry = true) {
   try { data = await response.json() } catch {}
   if (!response.ok) {
     const message = data?.detail
-    throw new Error(typeof message === 'string' ? message : `请求失败（${response.status}）`)
+    const text = typeof message === 'string'
+      ? message
+      : (message?.message || `请求失败（${response.status}）`)
+    const error = new Error(text)
+    error.status = response.status
+    error.detail = message
+    throw error
   }
   return data
+}
+
+export function workspaceCleanupConfirmation(detail) {
+  return detail?.code === 'worktree_delete_confirmation_required' ? detail : null
+}
+
+export function workspaceBatchCleanupPlan(targets = [], previewItems = []) {
+  const pending = (previewItems || []).filter(
+    item => item?.requires_confirmation && item?.confirmation,
+  )
+  const blocked = (previewItems || []).filter(item => item && !item.ok)
+  const tokens = Object.fromEntries(pending.map(item => [
+    item.agent_id, String(item.confirmation?.token || ''),
+  ]))
+  let message = ''
+  if (pending.length) {
+    const sections = pending.slice(0, 5)
+      .map(item => `${item.worktree_path}\n${item.confirmation.message || item.error || ''}`)
+      .join('\n\n')
+    const remaining = pending.length > 5
+      ? `\n\n另有 ${pending.length - 5} 个工作树需要确认。`
+      : ''
+    message = `检测到以下工作树包含未跟踪或忽略内容。继续后将清理并删除这些工作树及本地内容（分支保留）：\n\n${sections}${remaining}`
+  } else {
+    message = `将清除 ${(targets || []).length} 个已完成工作树：移除工作树目录及 Git 工作树登记，删除未跟踪或忽略内容（包括 data/、.trash/ 和缓存），保留 Git 分支；已跟踪但未提交的代码改动会被阻止。`
+  }
+  if (blocked.length) {
+    message += `\n\n以下工作树当前不会清除：\n${blocked.slice(0, 5)
+      .map(item => `${item.worktree_path}（${item.error || '状态已变化'}）`)
+      .join('\n')}`
+  }
+  message += '\n\n确认一次处理全部目标吗？'
+  return {
+    pending,
+    blocked,
+    tokens,
+    message,
+    confirmLabel: pending.length ? '确认清理并删除' : '清除工作树',
+  }
 }
 
 const STATUS = {
@@ -181,13 +227,6 @@ export function groupSubagentEvents(events = []) {
   return groups
 }
 
-export function subtaskResultText(task, events = []) {
-  const resultEvent = [...(Array.isArray(events) ? events : [])]
-    .reverse()
-    .find(event => event?.kind === 'text' && String(event.detail || '').trim())
-  return String(resultEvent?.detail || task?.result || '')
-}
-
 export function appendTraceEvents(current = [], incoming = []) {
   const merged = Array.isArray(current) ? current.slice() : []
   const seen = new Set(merged.map(event => event?.id).filter(Boolean))
@@ -240,6 +279,53 @@ export function traceEventLabel(event = {}) {
   if (event.kind === 'text') return event.title || '模型输出'
   if (event.kind === 'progress') return event.title || '执行进度'
   return event.title || event.kind || '执行记录'
+}
+
+function commandActivitySummary(command) {
+  const script = String(command || '')
+  if (/\b(pytest|vitest|npm test|node --test)\b/i.test(script)) return '运行测试'
+  if (/\bgit (status|diff|log)\b/i.test(script)) return '核对 Git 变更'
+  if (/\b(rg|Select-String|grep)\b/i.test(script)) return '搜索代码'
+  if (/\b(Get-Content|read_text|cat)\b/i.test(script)) return '读取文件'
+  if (/\b(Get-ChildItem|ls|dir)\b/i.test(script)) return '浏览目录'
+  return '运行终端命令'
+}
+
+function compactSubtaskSummary(value) {
+  const text = String(value || '').replace(/\s+/g, ' ').trim()
+  return text.length > 120 ? `${text.slice(0, 119)}…` : text
+}
+
+function subtaskEventSummary(event = {}) {
+  const kind = event.kind || ''
+  const data = event.data || {}
+  const command = data.command || data.args?.command
+  if (command) return commandActivitySummary(command)
+  if (kind === 'progress') {
+    const summary = compactSubtaskSummary([event.title, event.detail].filter(Boolean).join(' · '))
+    return summary || '正在处理'
+  }
+  if (['tool_call', 'tool_result', 'file_change', 'text'].includes(kind)) return traceEventLabel(event)
+  if (kind === 'error') return '执行遇到错误'
+  return '正在处理'
+}
+
+export function subtaskProgressSummary(status, events = []) {
+  const state = String(status || 'queued')
+  if (!['queued', 'running'].includes(state)) return ''
+  const latest = [...(Array.isArray(events) ? events : [])]
+    .reverse()
+    .find(event => event && (event.kind || event.title || event.detail))
+  const summary = latest ? subtaskEventSummary(latest) : ''
+  if (summary) return summary
+  return state === 'queued' ? '等待执行' : '正在处理'
+}
+
+export function subtaskStatusLabel(status) {
+  const state = String(status || 'queued')
+  if (state === 'failed' || state === 'error') return '执行失败'
+  if (state === 'timeout') return '执行超时'
+  return statusOf({status: state}).label
 }
 
 export function traceEventText(event = {}) {
@@ -306,6 +392,10 @@ export function traceEventText(event = {}) {
     return detail || event.title || ''
   }
   return detail || event.title || ''
+}
+
+function traceNarrativeText(event = {}) {
+  return String(event.detail || event.data?.text || event.data?.content || '').trim()
 }
 
 function traceEventTone(event = {}) {
@@ -629,6 +719,23 @@ const RUN_STATUS = {
   failed: {label: '失败', tone: 'error'},
 }
 
+export function mergeSelectedAgent(list, detail) {
+  if (!list || !detail) return detail || list
+  if (list.id !== detail.id) return list
+  const selected = {...list, ...detail}
+  // The timeline and list poll independently. Queue metadata belongs to the list snapshot.
+  if (list.state_revision > detail.state_revision) {
+    for (const key of ['state_revision', 'status', 'run_status', 'queue_id', 'run_started', 'run_finished', 'last_error']) {
+      selected[key] = list[key]
+    }
+  } else if (detail.state_revision > list.state_revision) {
+    selected.queue_status = ''
+  }
+  return selected
+}
+
+const RUNNING_PHASES = new Set(['starting', 'dispatching', 'waiting_tasks', 'summarizing', 'running'])
+
 export function runStatusOf(agent) {
   const queueStatus = agent?.queue_status || ''
   const runStatus = agent?.run_status || ''
@@ -639,8 +746,8 @@ export function runStatusOf(agent) {
     if (['cancelled', 'stopped_dispatch'].includes(queueStatus)) return RUN_STATUS.cancelled
     return RUN_STATUS.failed
   }
-  if (queueStatus === 'queued' && !['running', 'cancelling'].includes(runStatus)) return RUN_STATUS.queued
-  if (queueStatus === 'running' && (!runStatus || ['idle', 'queued'].includes(runStatus))) return RUN_STATUS.running
+  if ((queueStatus === 'running' || status === 'running') && (!runStatus || ['idle', 'queued'].includes(runStatus))) return RUN_STATUS.running
+  if (queueStatus === 'queued' && !RUNNING_PHASES.has(runStatus) && runStatus !== 'cancelling') return RUN_STATUS.queued
   if (!runStatus && status === 'queued') return RUN_STATUS.queued
   return RUN_STATUS[runStatus] || {label: runStatus || '未运行', tone: 'idle'}
 }
@@ -666,11 +773,11 @@ export function activityOf(agent) {
   if (queueStatus && QUEUE_TERMINAL_VIEW[queueStatus] && ['queued', 'running'].includes(status)) {
     return {...QUEUE_TERMINAL_VIEW[queueStatus], busy: false, cancelling: false}
   }
+  if (queueStatus === 'running' || status === 'running' || (status === 'queued' && RUNNING_PHASES.has(runStatus))) {
+    return {key: 'running', busy: true, cancelling: false, label: '执行中', tone: 'busy', hint: '主 Agent 正在处理任务'}
+  }
   if (queueStatus === 'queued' || status === 'queued') {
     return {key: 'queued', busy: true, cancelling: false, label: '排队中', tone: 'busy', hint: '已进入执行队列，等待空闲执行位'}
-  }
-  if (queueStatus === 'running' || status === 'running') {
-    return {key: 'running', busy: true, cancelling: false, label: '执行中', tone: 'busy', hint: '主 Agent 正在处理任务'}
   }
   const badge = statusOf(agent)
   return {key: status || 'idle', busy: false, cancelling: false, label: badge.label, tone: badge.tone, hint: ''}
@@ -804,6 +911,7 @@ export function createMainAgents(React, glass, Choice) {
   const SideChat = createMainAgentSideChat(React, glass, request, AgentReply)
   const ConfirmDialog = createConfirmDialog(React, glass)
   const useConfirmDialog = createConfirmController(React, ConfirmDialog)
+  const JellyCollapse = createJellyCollapse(React)
 
   // Keep a details popup menu inside the viewport while keeping it anchored to
   // its trigger. The menu stays in the header stacking context (absolute), so
@@ -825,6 +933,7 @@ export function createMainAgents(React, glass, Choice) {
         const leftInViewport = Math.min(Math.max(trigger.right - width, margin), maxLeft)
         popup.style.right = 'auto'
         popup.style.left = Math.round(leftInViewport - trigger.left) + 'px'
+        animateClothOpen(popup, {mode: 'popover', originRect: getElementOriginRect(summary)})
       }
       const onResize = () => { if (details.open) place() }
       details.addEventListener('toggle', place)
@@ -839,6 +948,7 @@ export function createMainAgents(React, glass, Choice) {
 
   function MainReply({message, messages}) {
     const [open, setOpen] = useState(false)
+    const collapse = useJellyCollapse(React, open)
     const original = message.metadata?.full_reply || message.content
     const request = messages.slice(0, messages.indexOf(message)).findLast(m => m.role === 'user')
     const match = request?.content.match(/(?:最多|不超过|限)\s*(\d{1,5})\s*字|(\d{1,5})\s*字(?:以内|之内|以下)/)
@@ -846,7 +956,13 @@ export function createMainAgents(React, glass, Choice) {
     if (original.length <= limit && !message.metadata?.full_reply) return h(AgentReply, {text: original})
     const brief = message.metadata?.full_reply ? message.content : original.slice(0, limit - 1).trimEnd() + '…'
     return h('div', null,
-      h(AgentReply, {text: open ? original : brief}),
+      collapse.present
+        ? h('div', {
+            ref: collapse.ref,
+            className: 'fp-jelly-collapse',
+            style: collapse.exiting ? {pointerEvents: 'none'} : undefined,
+          }, h(AgentReply, {text: original}))
+        : h(AgentReply, {text: brief}),
       h('button', {type:'button', className:'ma-task-head', 'aria-expanded':open, onClick:()=>setOpen(!open)},
         open ? '⌄ 收起完整报告' : '› 查看完整报告与证据 · ' + original.length + ' 字'))
   }
@@ -1030,6 +1146,7 @@ export function createMainAgents(React, glass, Choice) {
 
   function AgentListItem({
     agent,
+    statusAgent = agent,
     active,
     archived,
     actionBusy,
@@ -1042,7 +1159,7 @@ export function createMainAgents(React, glass, Choice) {
     onClearWorkspace,
     onClearConversation,
   }) {
-    const executing = activityOf(agent).busy
+    const executing = activityOf(statusAgent).busy
     const disabled = executing || Boolean(actionBusy) || Boolean(clearing)
     const previewText = agent.last_message?.content
       ? (agent.last_message.role === 'tool' ? '工具执行记录' :
@@ -1061,7 +1178,7 @@ export function createMainAgents(React, glass, Choice) {
       },
         h('span', {className: 'ma-agent-item-top'},
           h('strong', {className: 'ma-agent-item-title', title:agent.requirement_title}, agent.requirement_title),
-          h(StatusBadge, {agent, archived})),
+          h(StatusBadge, {agent: statusAgent, archived})),
         h('span', {className: 'ma-agent-item-meta'},
           agent.branch && h('span', {className: 'ma-agent-branch', title:agent.worktree_path}, agent.branch),
           agent.executor_kind && h('span', {className: 'ma-agent-executor', title:executorSummary(agent)}, executorSummary(agent)),
@@ -1069,45 +1186,43 @@ export function createMainAgents(React, glass, Choice) {
         previewText && h('span', {className: 'ma-agent-preview'}, previewText),
         preview && h('span', {className: `ma-agent-preview-prompt ${preview.tone}`, role: 'status'},
           h('i', null), h('span', null, preview.label))),
-      h('details', {className:'ma-list-actions'},
-        h('summary', {'aria-label': '会话操作', title: '会话操作'}, '⋯'),
-        h('div', {className: 'ma-agent-actions'},
-          archived
-            ? h('button', {
-                type: 'button',
-                className: 'ma-agent-action',
-                disabled,
-                title: executing ? '主 Agent 正在执行，暂不能恢复。' : '恢复到会话列表',
-                onClick: () => onRestore(agent),
-              }, actionBusy === 'restore' ? '恢复中…' : '恢复')
-            : h('button', {
-                type: 'button',
-                className: 'ma-agent-action',
-                disabled,
-                title: executing ? '主 Agent 正在执行，暂不能归档。' : '移出会话列表，可随时恢复',
-                onClick: () => onArchive(agent),
-              }, actionBusy === 'archive' ? '归档中…' : '归档'),
-          agent.can_cleanup && isCompletedWorkspace(agent) && h('button', {
-            type: 'button',
-            className: 'ma-agent-action',
-            disabled,
-            title: '移除工作树目录及 Git 登记，删除全部本地内容，保留分支',
-            onClick: () => onClearWorkspace(agent),
-          }, '清除工作树'),
-          agent.can_clear_conversation && isCompletedConversation(agent) && h('button', {
-            type: 'button',
-            className: 'ma-agent-action danger',
-            disabled,
-            title: '对话记录不可恢复',
-            onClick: () => onClearConversation(agent),
-          }, actionBusy === 'clear' ? '清除中…' : '清除对话'),
-          !isCompletedConversation(agent) && h('button', {
-            type: 'button',
-            className: 'ma-agent-action danger',
-            disabled,
-            title: executing ? '主 Agent 正在执行，暂不能删除。' : '永久删除这条会话记录',
-            onClick: () => onDelete(agent),
-          }, actionBusy === 'delete' ? '删除中…' : '删除'))))
+      h('div', {className: 'ma-agent-actions', role: 'group', 'aria-label': '会话操作'},
+        archived
+          ? h('button', {
+              type: 'button',
+              className: 'ma-agent-action',
+              disabled,
+              title: executing ? '主 Agent 正在执行，暂不能恢复。' : '恢复到会话列表',
+              onClick: () => onRestore(agent),
+            }, actionBusy === 'restore' ? '恢复中…' : '恢复')
+          : h('button', {
+              type: 'button',
+              className: 'ma-agent-action',
+              disabled,
+              title: executing ? '主 Agent 正在执行，暂不能归档。' : '移出会话列表，可随时恢复',
+              onClick: () => onArchive(agent),
+            }, actionBusy === 'archive' ? '归档中…' : '归档'),
+        agent.can_cleanup && isCompletedWorkspace(agent) && h('button', {
+          type: 'button',
+          className: 'ma-agent-action',
+          disabled,
+          title: '移除工作树目录及 Git 登记，删除全部本地内容，保留分支',
+          onClick: () => onClearWorkspace(agent),
+        }, '清除工作树'),
+        agent.can_clear_conversation && isCompletedConversation(agent) && h('button', {
+          type: 'button',
+          className: 'ma-agent-action danger',
+          disabled,
+          title: '对话记录不可恢复',
+          onClick: () => onClearConversation(agent),
+        }, actionBusy === 'clear' ? '清除中…' : '清除对话'),
+        !isCompletedConversation(agent) && h('button', {
+          type: 'button',
+          className: 'ma-agent-action danger',
+          disabled,
+          title: executing ? '主 Agent 正在执行，暂不能删除。' : '永久删除这条会话记录',
+          onClick: () => onDelete(agent),
+        }, actionBusy === 'delete' ? '删除中…' : '删除')))
   }
 
   const CliModelField = createCliModelField(React)
@@ -1252,7 +1367,27 @@ export function createMainAgents(React, glass, Choice) {
     const message = (role, title, at, ...content) => h('article', {className: 'ma-message ma-message-' + role},
       h('div', {className: 'ma-message-head'}, h('strong', null, title), h('span', null, formatTime(at))),
       ...content)
-    const displayed = events.slice(-visible)
+    const resultText = String(snapshot.result || '').trim()
+    let duplicateResultIndex = -1
+    if (resultText) {
+      for (let index = events.length - 1; index >= 0; index -= 1) {
+        const event = events[index]
+        const narrative = traceNarrativeText(event)
+        if (event?.kind === 'text' && narrative && (
+          narrative === resultText ||
+          resultText.startsWith(narrative) ||
+          narrative.startsWith(resultText)
+        )) {
+          duplicateResultIndex = index
+          break
+        }
+      }
+    }
+    const timelineEvents = duplicateResultIndex >= 0
+      ? events.filter((_, index) => index !== duplicateResultIndex)
+      : events
+    const displayed = timelineEvents.slice(-visible)
+    const timelineRows = groupActivityTimeline(displayed)
     const failures = failedEvents(events).size
     const typeLabel = subtaskTypeLabel(snapshot)
     const activityDigest = [
@@ -1263,8 +1398,9 @@ export function createMainAgents(React, glass, Choice) {
     return h('main', {className: 'ma-workspace ma-child-thread', 'aria-label': '子 Agent 会话'},
       h('header', {className: 'ma-child-header'},
         h(Button, {type: 'button', size: 'sm', onClick: close}, '← 返回主会话'),
-        h('h2', null, snapshot.title),
-        h('span', {className: 'ma-subtask-type', title: typeLabel}, typeLabel),
+        h('div', {className: 'ma-child-heading'},
+          h('h2', null, snapshot.title),
+          h('span', {className: 'ma-subtask-type', title: typeLabel}, typeLabel)),
         h(StatusBadge, {agent: snapshot})),
       h('section', {className: 'ma-panel ma-chat-panel'},
         h('div', {className: 'ma-child-meta'},
@@ -1286,18 +1422,28 @@ export function createMainAgents(React, glass, Choice) {
               activityDigest && ' · ' + activityDigest,
               !problem && running && ' · 自动更新'),
             problem && h('div', {role: 'alert'}, problem, h(Button, {onClick: () => retry(x => x + 1)}, '重试')),
-            events.length > visible && h(Button, {
+            timelineEvents.length > visible && h(Button, {
               size: 'sm',
               onClick: () => setVisible(n => n + 40),
-            }, `加载更早记录（已显示最近 ${displayed.length} / ${events.length} 条）`),
-            !loading && events.length === 0 && h('div', {className: 'ma-trace-empty'},
+            }, `加载更早记录（已显示最近 ${displayed.length} / ${timelineEvents.length} 条）`),
+            !loading && timelineEvents.length === 0 && h('div', {className: 'ma-trace-empty'},
               snapshot.status === 'queued' ? '已接收任务，等待执行。' : '执行开始后，工具调用、命令和输出会同步显示在这里。'),
             displayed.length > 0 && h('div', {className: 'ma-child-timeline'},
-              h(ActivityGroup, {
-                events: events.slice(-visible),
-                agentId,
-                onPreview,
-                className: 'ma-trace-activity',
+              timelineRows.map((row, index) => {
+                if (row.type === 'activity') {
+                  return h(ActivityGroup, {
+                    key: `trace-activity-${row.items[0]?.id || index}`,
+                    events: row.items,
+                    agentId,
+                    onPreview,
+                    className: 'ma-trace-activity',
+                  })
+                }
+                const narrative = traceNarrativeText(row.item)
+                if (!narrative) return null
+                return h(React.Fragment, {key: row.item.id || `trace-narrative-${index}`},
+                  message('assistant', `子 Agent · ${traceEventLabel(row.item)}`, row.item.created,
+                    h('div', {className: 'ma-message-body'}, h(AgentReply, {text: narrative}))))
               }))),
           snapshot.finished && (snapshot.result || snapshot.error) && message('assistant',
             snapshot.error ? '子 Agent · 执行失败' : '子 Agent · 返回结果', snapshot.finished,
@@ -1380,15 +1526,7 @@ export function createMainAgents(React, glass, Choice) {
     const args = data.args || {}
     const tool = data.tool || data.name
     const command = data.command || args.command
-    if (command) {
-      const script = String(command)
-      if (/\b(pytest|vitest|npm test|node --test)\b/i.test(script)) return '运行测试'
-      if (/\bgit (status|diff|log)\b/i.test(script)) return '核对 Git 变更'
-      if (/\b(rg|Select-String|grep)\b/i.test(script)) return '搜索代码'
-      if (/\b(Get-Content|read_text|cat)\b/i.test(script)) return '读取文件'
-      if (/\b(Get-ChildItem|ls|dir)\b/i.test(script)) return '浏览目录'
-      return '运行终端命令'
-    }
+    if (command) return commandActivitySummary(command)
     const target = args.title || args.path || args.query
     const label = actions[tool] || (tool ? '调用工具' : event.title)
     return [label, target && String(target).slice(0, 64)].filter(Boolean).join(' · ')
@@ -1558,40 +1696,42 @@ export function createMainAgents(React, glass, Choice) {
       items.push(event)
       eventsByTurn.set(event.turn_message_id, items)
     }
-    const turnByMessage = new Map()
-    const legacyByTurn = new Map()
-    let activeTurn = ''
-    for (const message of messages) {
-      if (message.role === 'user') activeTurn = message.id
-      if (!activeTurn || !logEvents.has(message.metadata?.event)) continue
-      turnByMessage.set(message, activeTurn)
-      const entries = legacyByTurn.get(activeTurn) || []
-      entries.push(message)
-      legacyByTurn.set(activeTurn, entries)
-    }
     const subtaskEvents = groupSubagentEvents(events)
+    const messageRows = groupActivityTimeline(messages, {
+      isActivity: message => Boolean(message?.metadata?.event && logEvents.has(message.metadata.event)) ||
+        (!message?.metadata?.event && message?.role === 'tool'),
+      isNarrative: () => false,
+    })
 
     const rows = []
-    const emittedTurns = new Set()
+    const emittedEventTurns = new Set()
     let reportRow
-    const appendTurnActivity = turnId => {
-      if (!turnId || emittedTurns.has(turnId)) return
-      const entries = legacyByTurn.get(turnId) || []
+    const appendTurnEvents = turnId => {
+      if (!turnId || emittedEventTurns.has(turnId)) return
       const turnEvents = eventsByTurn.get(turnId) || []
-      if (!entries.length && !turnEvents.length) return
-      emittedTurns.add(turnId)
+      if (!turnEvents.length) return
+      emittedEventTurns.add(turnId)
       rows.push({
-        id: `activity-${turnId}`,
-        entries,
+        id: `activity-events-${turnId}`,
+        entries: [],
         events: turnEvents,
       })
     }
-    for (const message of messages) {
+    for (const [rowIndex, segment] of messageRows.entries()) {
+      if (segment.type === 'activity') {
+        rows.push({
+          id: `activity-${segment.items[0]?.id || rowIndex}`,
+          entries: segment.items,
+          events: [],
+        })
+        continue
+      }
+      const message = segment.item
       if (message.role === 'user') {
         if (reportRow) rows.push(reportRow)
         reportRow = message.metadata?.report && {id: message.id + '-report', report: message.metadata.report}
         rows.push(message)
-        appendTurnActivity(message.id)
+        appendTurnEvents(message.id)
         continue
       }
       const {event} = message.metadata || {}
@@ -1606,25 +1746,15 @@ export function createMainAgents(React, glass, Choice) {
         }
         continue
       }
-      if (turnByMessage.has(message)) continue
-      if (logEvents.has(event)) {
-        rows.push({id: message.id, entries: [message], events: []})
-        continue
-      }
-      if (!event && message.role === 'tool') {
-        rows.push({id: message.id, entries: [message], events: []})
-        continue
-      }
       rows.push(message)
     }
     if (reportRow) rows.push(reportRow)
-    for (const turnId of new Set([...eventsByTurn.keys(), ...legacyByTurn.keys()])) {
-      if (emittedTurns.has(turnId)) continue
-      const entries = legacyByTurn.get(turnId) || []
+    for (const turnId of eventsByTurn.keys()) {
+      if (emittedEventTurns.has(turnId)) continue
       const turnEvents = eventsByTurn.get(turnId) || []
-      if (!entries.length && !turnEvents.length) continue
-      rows.push({id: `activity-${turnId}`, entries, events: turnEvents})
-      emittedTurns.add(turnId)
+      if (!turnEvents.length) continue
+      rows.push({id: `activity-events-${turnId}`, entries: [], events: turnEvents})
+      emittedEventTurns.add(turnId)
     }
     return rows
   }
@@ -1702,7 +1832,7 @@ export function createMainAgents(React, glass, Choice) {
       h(OutputText, {item: message, text: detail || message.content || '（无内容）', agentId, title: eventLabel}))
   }
 
-  function SubtaskStatusEvent({message, history, task, events = [], onOpen, agentId, onPreview}) {
+  function SubtaskStatusEvent({message, task, events = [], onOpen}) {
     const meta = message.metadata || {}
     const status = currentSubtaskStatus(task, [message])
     const title = task?.title || meta.title || '子任务'
@@ -1712,84 +1842,33 @@ export function createMainAgents(React, glass, Choice) {
     })
     const executor = task?.executor_name || task?.executor_id
       || meta.executor_name || meta.executor_id || ''
-    const error = ['failed', 'error', 'timeout'].includes(status)
-      ? task?.error || meta.error || ''
-      : ''
-    const resultEvent = [...events].reverse().find(event =>
-      event?.kind === 'text' && String(event.detail || '').trim()
-    )
-    const resultText = subtaskResultText(task, events)
-    const progressEvents = resultEvent
-      ? events.filter(event => event !== resultEvent)
-      : events
-    const latestEvent = progressEvents.at(-1)
-    const running = ['queued', 'running'].includes(status)
-    const eventLine = event => {
-      if (!event) return ''
-      if (event.kind === 'text') return String(event.detail || event.title || '').replace(/\s+/g, ' ').slice(0, 180)
-      if (event.kind === 'progress' && event.detail) {
-        return `${event.title || '进度'} · ${event.detail}`.replace(/\s+/g, ' ').slice(0, 180)
-      }
-      return describeActivity(event)
-    }
-    const resultPreview = resultText.replace(/\s+/g, ' ').slice(0, 120)
-    const transitionLabel = {
-      queued: '加入队列',
-      running: '开始执行',
-      done: '完成',
-      failed: '失败',
-      cancelled: '已取消',
-      timeout: '超时',
-    }
+    const progressSummary = subtaskProgressSummary(status, events)
+    const canOpen = Boolean(task?.id && onOpen)
+    const failed = ['failed', 'error', 'timeout'].includes(status)
+    const statusTone = failed ? 'failed' : status
     const body = h(React.Fragment, null,
       h('span', {className: 'ma-subtask-event-actor'}, '子 Agent'),
-      h('strong', null, title),
+      h('strong', {title}, title),
       h('span', {className: 'ma-subtask-type', title: typeLabel}, typeLabel),
-      h('span', {className: 'ma-task-status'}, statusOf({status}).label),
-      executor && h('span', {className: 'ma-subtask-event-executor'}, executor),
-      task && h('span', {className: 'ma-trace-link'}, '打开会话 ›'))
-    return h('article', {className: `ma-subtask-event ma-task-${status}`},
-      task
+      h('span', {className: 'ma-task-status'}, subtaskStatusLabel(status)),
+      executor && h('span', {className: 'ma-subtask-event-executor', title: executor}, executor),
+      canOpen && h('span', {className: 'ma-trace-link'}, '查看详情 ›'))
+    return h('article', {className: `ma-subtask-event ma-task-${statusTone}`},
+      canOpen
         ? h('button', {
             type: 'button',
             className: 'ma-subtask-event-main',
+            'aria-label': `查看子 Agent 详情：${title}`,
             onClick: () => onOpen(task.id),
           }, body)
         : h('div', {className: 'ma-subtask-event-main'}, body),
-      latestEvent && h('div', {className: 'ma-subtask-progress'},
-        h('span', null, running ? '实时进度' : '最后一步'),
-        h('p', null, eventLine(latestEvent))),
-      progressEvents.length > 0 && h(ActivityGroup, {
-        events: progressEvents,
-        agentId,
-        onPreview,
-        className: 'ma-subtask-activity',
-      }),
-      resultText && h('details', {className: 'ma-subtask-result'},
-        h('summary', null,
-          h('strong', null, status === 'failed' ? '失败详情' : '返回内容'),
-          resultPreview && h('span', null, resultPreview)),
-        h('div', {className: 'ma-subtask-result-body'},
-          h(AgentReply, {text: resultText}),
-          resultEvent && outputReference(resultEvent) && h(OutputText, {
-            item: resultEvent,
-            text: logEventText(resultEvent),
-            agentId,
-            title: '子任务返回内容',
-          }))),
-      error && h('pre', {className: 'ma-subtask-event-error'}, error),
-      history.length > 0 && h('details', {className: 'ma-subtask-history'},
-        h('summary', null, `历史状态 · ${history.length} 条`),
-        h('ol', {className: 'ma-subtask-history-list'}, history.map((item, index) => {
-          const itemMeta = item.metadata || {}
-          const itemStatus = itemMeta.status || 'queued'
-          return h('li', {key: item.id || `${message.id || 'subtask'}-history-${index}`},
-            h('time', null, formatTime(item.created)),
-            h('span', {className: 'ma-subtask-history-state'},
-              transitionLabel[itemStatus] || statusOf({status: itemStatus}).label),
-            itemMeta.error && h('span', {className: 'ma-subtask-history-error'}, itemMeta.error))
-        }))),
-      h('time', null, formatTime(message.created)))
+      progressSummary && h('div', {
+        className: 'ma-subtask-progress',
+        role: 'status',
+        'aria-live': 'polite',
+      },
+        h('span', null, status === 'queued' ? '任务进度' : '实时进度'),
+        h('p', {title: progressSummary}, progressSummary)))
   }
 
   function AuthorizedImage({url, localUrl = '', alt = '', className = ''}) {
@@ -1962,21 +2041,15 @@ export function createMainAgents(React, glass, Choice) {
       }))
   }
 
-  function ActivityGroup({
-    events = [],
-    messages = [],
-    agentId = '',
-    onPreview,
-    className = '',
-  }) {
+  function ActivitySummary({items, agentId, onPreview}) {
     const summary = useMemo(
-      () => summarizeActivities({events, messages, agentId}),
-      [events, messages, agentId],
+      () => summarizeActivities({events: items, agentId}),
+      [items, agentId],
     )
     const failures = summary.commands.filter(failedCommand).length
     const extras = [...summary.tools, ...summary.other]
     if (!summary.commands.length && !summary.images.length && !extras.length) return null
-    return h('div', {className: `ma-activity-group ${className}`.trim()},
+    return h(React.Fragment, null,
       summary.images.length > 0 && h(ImageGallery, {
         images: summary.images,
         agentId,
@@ -2019,6 +2092,30 @@ export function createMainAgents(React, glass, Choice) {
             item,
             agentId,
           })))))
+  }
+
+  function ActivityGroup({
+    events = [],
+    messages = [],
+    agentId = '',
+    onPreview,
+    className = '',
+  }) {
+    const rows = useMemo(
+      () => groupActivityTimeline([...events, ...messages], {isNarrative: () => false}),
+      [events, messages],
+    )
+    const activities = rows
+      .filter(row => row.type === 'activity')
+      .map(row => row.items)
+    if (!activities.length) return null
+    return h('div', {className: `ma-activity-group ${className}`.trim()},
+      activities.map((items, index) => h(ActivitySummary, {
+        key: `activity-summary-${items[0]?.id || index}`,
+        items,
+        agentId,
+        onPreview,
+      })))
   }
 
   function CollabWorkbenchView({
@@ -2254,6 +2351,16 @@ export function createMainAgents(React, glass, Choice) {
     const acceptForm = acceptPreviewState.form || {pr_title:'',pr_body:'',pr_head:'',pr_base:'main'}
     const [showArchived, setShowArchived] = useState(false)
     const [deliverableMenu, setDeliverableMenu] = useState(null)
+    const lastDeliverableMenuRef = useRef(deliverableMenu)
+    if (deliverableMenu) lastDeliverableMenuRef.current = deliverableMenu
+    const activeDeliverableMenu = deliverableMenu || lastDeliverableMenuRef.current
+    const deliverableMenuOrigin = activeDeliverableMenu
+      ? {left: activeDeliverableMenu.x, top: activeDeliverableMenu.y, width: 16, height: 16}
+      : undefined
+    const deliverableMenuMotion = useAnimatedPresence(React, !!deliverableMenu, {
+      mode: 'popover',
+      originRect: deliverableMenuOrigin,
+    })
 
     async function openDeliverable(item, action = 'open') {
       if (!selectedId || !item?.path) return
@@ -2299,12 +2406,16 @@ export function createMainAgents(React, glass, Choice) {
     useEffect(() => {
       if (!deliverableMenu) return
       const closeMenu = () => setDeliverableMenu(null)
+      const onPointerDown = e => {
+        if (e.target?.closest?.('.ma-context-menu')) return
+        setDeliverableMenu(null)
+      }
       const onKeyDown = e => { if (e.key === 'Escape') setDeliverableMenu(null) }
-      window.addEventListener('click', closeMenu)
+      window.addEventListener('pointerdown', onPointerDown, true)
       window.addEventListener('scroll', closeMenu, true)
       window.addEventListener('keydown', onKeyDown)
       return () => {
-        window.removeEventListener('click', closeMenu)
+        window.removeEventListener('pointerdown', onPointerDown, true)
         window.removeEventListener('scroll', closeMenu, true)
         window.removeEventListener('keydown', onKeyDown)
       }
@@ -2735,16 +2846,50 @@ export function createMainAgents(React, glass, Choice) {
       }
     }
 
+    async function cleanupWorkspaceWithConfirmation(action) {
+      let token = ''
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          return await action(token)
+        } catch (problem) {
+          const detail = workspaceCleanupConfirmation(problem?.detail)
+          if (!detail) throw problem
+          const confirmation = detail.confirmation || {}
+          const confirmed = await confirm({
+            title: '确认清理工作树',
+            message: confirmation.message || detail.message || '检测到未跟踪或忽略内容。',
+            confirmLabel: '确认清理并删除',
+            cancelLabel: '取消',
+            danger: true,
+          })
+          if (!confirmed) return null
+          token = String(confirmation.token || '')
+          if (!token) throw problem
+        }
+      }
+      throw new Error('工作树内容在确认期间发生变化，请稍后重试。')
+    }
+
     async function releaseWorkspace(target = selected) {
       if (!target?.can_cleanup || cleaning || !isCompletedWorkspace(target)) return
       const agentId = target.id
       setCleaning(true)
       setError('')
       try {
-        const started = await request('/main-agents/' + encodeURIComponent(agentId) + '/workspace/cleanup', {
-          method: 'POST',
-          body: JSON.stringify({worktree_path: target.worktree_path, branch: target.branch}),
-        })
+        const started = await cleanupWorkspaceWithConfirmation(
+          token => request('/main-agents/' + encodeURIComponent(agentId) + '/workspace/cleanup', {
+            method: 'POST',
+            body: JSON.stringify({
+              worktree_path: target.worktree_path,
+              branch: target.branch,
+              confirmation_token: token,
+            }),
+          }),
+        )
+        if (!started) {
+          setCleaning(false)
+          return
+        }
         if (selectedRef.current === agentId) setCleanupJob(started)
         setCleaning(started?.status === 'running')
       } catch (problem) {
@@ -3367,13 +3512,17 @@ export function createMainAgents(React, glass, Choice) {
       setCleaning(true)
       setError('')
       try {
-        await request(`/main-agents/${encodeURIComponent(agent.id)}/workspace`, {
-          method: 'DELETE',
-          body: JSON.stringify({
-            worktree_path: agent.worktree_path,
-            branch: agent.branch,
+        const removed = await cleanupWorkspaceWithConfirmation(
+          token => request(`/main-agents/${encodeURIComponent(agent.id)}/workspace`, {
+            method: 'DELETE',
+            body: JSON.stringify({
+              worktree_path: agent.worktree_path,
+              branch: agent.branch,
+              confirmation_token: token,
+            }),
           }),
-        })
+        )
+        if (!removed) return
         setNotice(`已清除“${agent.requirement_title}”的工作树，分支已保留。`)
         await loadAgents(selectedId, true)
       } catch (problem) {
@@ -3399,27 +3548,48 @@ export function createMainAgents(React, glass, Choice) {
     async function cleanupCompletedWorktrees() {
       const targets = agents.filter(isCompletedWorkspace)
       if (!targets.length || batchCleanup) return
-      const confirmed = await confirm({
-        title: '清除已完成工作树',
-        message: `将清除 ${targets.length} 个已完成工作树：移除工作树目录及 Git 工作树登记，删除全部本地内容（包括未提交改动、未跟踪文件、data/、.trash/ 和缓存），保留 Git 分支。\n\n确认一次处理全部目标吗？`,
-        confirmLabel: '清除工作树',
-        cancelLabel: '取消',
-        danger: true,
-      })
-      if (!confirmed) return
       setBatchCleanup('worktrees')
       setError('')
       try {
-        const data = await request('/main-agents/cleanup/worktrees', {
-          method: 'POST',
-          body: JSON.stringify({
-            items: targets.map(agent => ({
-              agent_id: agent.id,
-              worktree_path: agent.worktree_path,
-              branch: agent.branch,
-            })),
-          }),
-        })
+        const items = targets.map(agent => ({
+          agent_id: agent.id,
+          worktree_path: agent.worktree_path,
+          branch: agent.branch,
+        }))
+        let data = null
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          const preview = await request('/main-agents/cleanup/worktrees', {
+            method: 'POST',
+            body: JSON.stringify({dry_run: true, items}),
+          })
+          const previewItems = Array.isArray(preview?.items) ? preview.items : []
+          const plan = workspaceBatchCleanupPlan(targets, previewItems)
+          const confirmed = await confirm({
+            title: '清除已完成工作树',
+            message: plan.message,
+            confirmLabel: plan.confirmLabel,
+            cancelLabel: '取消',
+            danger: true,
+          })
+          if (!confirmed) return
+          try {
+            data = await request('/main-agents/cleanup/worktrees', {
+              method: 'POST',
+              body: JSON.stringify({
+                items: items.map(item => ({
+                  ...item,
+                  confirmation_token: plan.tokens[item.agent_id] || '',
+                })),
+              }),
+            })
+            break
+          } catch (problem) {
+            if (workspaceCleanupConfirmation(problem?.detail)
+                && attempt < 2) continue
+            throw problem
+          }
+        }
+        if (!data) return
         const failed = (data?.items || []).filter(item => !item.ok)
         await loadAgents(selectedId, true)
         if (selectedId) await loadDetail(selectedId, true)
@@ -3491,9 +3661,7 @@ export function createMainAgents(React, glass, Choice) {
     }
 
     const listSelected = agents.find(agent => agent.id === selectedId)
-    const selected = detail?.id === selectedId
-      ? (listSelected ? {...listSelected, ...detail} : detail)
-      : listSelected
+    const selected = mergeSelectedAgent(listSelected, detail?.id === selectedId ? detail : null)
     const selectedActivity = activityOf(selected)
     const busy = selectedActivity.busy
     const cancellingNow = cancelling || selectedActivity.cancelling
@@ -3523,6 +3691,10 @@ export function createMainAgents(React, glass, Choice) {
       && !archived
     )
     const sideChatOpen = Boolean(selected && sideChatId === selected.id && !archived)
+    const lastSideChatAgentRef = useRef(selected)
+    if (sideChatOpen && selected) lastSideChatAgentRef.current = selected
+    const activeSideChatAgent = (sideChatOpen && selected) ? selected : lastSideChatAgentRef.current
+    const sideChatMotion = useAnimatedPresence(React, sideChatOpen, {mode: 'cloth'})
     useEffect(() => {
       if (detail?.id === selectedId && !busy && (
         notice === '消息已发给主 Agent，正在后台执行。'
@@ -3719,6 +3891,7 @@ export function createMainAgents(React, glass, Choice) {
               ? visibleAgents.map(agent => h('div', {key: agent.id, style: {flexShrink: 0}},
                 h(AgentListItem, {
                   agent,
+                  statusAgent: agent.id === selectedId ? selected : agent,
                   active: agent.id === selectedId,
                   archived: showArchived,
                   preview: previewPromptFor(agent.id),
@@ -3735,13 +3908,14 @@ export function createMainAgents(React, glass, Choice) {
                   h('button', {type: 'button', 'aria-expanded': treeOpen, onClick: () => setTreeOpen(open => !open)},
                     treeOpen ? '⌄ ' : '› ', '子 Agent · ', rosterTasks.length,
                     activeTasks.length > 0 && ' · ' + activeTasks.length + ' 执行中'),
-                  treeOpen && rosterTasks.slice().reverse().map(task =>
-                    h('button', {type: 'button', key: task.id, className: 'ma-child-link',
-                      'aria-current': trace?.id === task.id ? 'true' : undefined,
-                      onClick: () => openThread(task.id), title: task.title},
-                      h('span', null, task.title),
-                      h('span', {className: 'ma-subtask-type', title: subtaskTypeLabel(task)}, subtaskTypeLabel(task)),
-                      h(StatusBadge, {agent: task}))))))
+                  h(JellyCollapse, {open: treeOpen},
+                    rosterTasks.slice().reverse().map(task =>
+                      h('button', {type: 'button', key: task.id, className: 'ma-child-link',
+                        'aria-current': trace?.id === task.id ? 'true' : undefined,
+                        onClick: () => openThread(task.id), title: task.title},
+                        h('span', null, task.title),
+                        h('span', {className: 'ma-subtask-type', title: subtaskTypeLabel(task)}, subtaskTypeLabel(task)),
+                        h(StatusBadge, {agent: task})))))))
               : h('div', {className: 'ma-empty'},
                   h('strong', null, showArchived ? '还没有已归档会话' : '还没有主 Agent'),
                   h('p', null, showArchived
@@ -3849,7 +4023,8 @@ export function createMainAgents(React, glass, Choice) {
                   h(Button, {type: 'button', size: 'sm', onClick: () => toggleRebind(true)}, '换绑 Worktree'),
                   h(Button, {type: 'button', size: 'sm', variant: 'outline', disabled: deleteBusy, onClick: () => deleteSession(false)}, '删除会话'),
                   h(Button, {type: 'button', size: 'sm', variant: 'outline', disabled: deleteBusy, onClick: () => deleteSession(true)}, '删除并退回需求池'))),
-              rebindOpen && h('section', {className: 'ma-panel ma-rebind-panel'},
+              h(JellyCollapse, {open: rebindOpen},
+                h('section', {className: 'ma-panel ma-rebind-panel'},
                 h('div', {className: 'ma-panel-head'},
                   h('div', null,
                     h('span', {className: 'ma-panel-index'}, 'WB'),
@@ -3895,54 +4070,56 @@ export function createMainAgents(React, glass, Choice) {
                         type: 'button',
                         disabled: rebindBusy || !rebindPath.trim(),
                         onClick: () => executeRebind(rebindPath.trim()),
-                      }, rebindBusy ? '换绑中…' : '确认换绑'))))),
+                      }, rebindBusy ? '换绑中…' : '确认换绑')))))),
               detailLoading && !detail && h('div', {className:'ma-loading'}, '正在读取会话…'),
               h('details', {key:'info-'+selected.id,className:'ma-session-info'},
                 h('summary', null,
                   h('strong', {className: 'ma-session-info-title'}, '需求与工作区'),
                   h('span', null, requirement.detail || leafName(selected.worktree_path))),
-                h('div', {className: 'ma-context-grid'},
-                  h('article', {className: 'ma-context-card'},
-                    h('span', null, '需求'),
-                    h('strong', null, requirement.title || selected.requirement_title),
-                    h('p', null, requirement.detail || '以需求卡片中的说明和验收条件为准。'),
-                    h('div', {className: 'ma-context-tags'},
-                      h('span', null, requirement.priority || 'medium'),
-                      ...(requirement.tags || []).slice(0, 4).map(tag => h('span', {key: tag}, tag)))),
-                  h('article', {className: 'ma-context-card'},
-                    h('span', null, '工作区'),
-                    h('strong', null, leafName(workspace.worktree_path || selected.worktree_path)),
-                    h('code', null, workspace.worktree_path || selected.worktree_path),
-                    h('p', {className: 'ma-context-branch'}, '分支 ', workspace.branch || selected.branch)),
-                  h('article', {className: 'ma-context-card'},
-                    h('span', null, '协调边界'),
-                    h('strong', null, '主 Agent 协调'),
-                    h('p', null, '按路由派发子任务，未经授权不提交或推送。'),
-                    h('p', {className: 'ma-context-branch'}, '已注入 ',
-                      executors.cli.length, ' 个执行器能力'))),
+                h('div', {className: 'ma-session-info-body'},
+                  h('div', {className: 'ma-context-grid'},
+                    h('article', {className: 'ma-context-card'},
+                      h('span', null, '需求'),
+                      h('strong', null, requirement.title || selected.requirement_title),
+                      h('p', null, requirement.detail || '以需求卡片中的说明和验收条件为准。'),
+                      h('div', {className: 'ma-context-tags'},
+                        h('span', null, requirement.priority || 'medium'),
+                        selected.requirement_id && h('span', {className: 'ma-context-id', title: '需求 ID: ' + selected.requirement_id}, '#' + selected.requirement_id.slice(0, 8)),
+                        ...(requirement.tags || []).slice(0, 4).map(tag => h('span', {key: tag}, tag)))),
+                    h('article', {className: 'ma-context-card'},
+                      h('span', null, '工作区'),
+                      h('strong', null, leafName(workspace.worktree_path || selected.worktree_path)),
+                      h('code', null, workspace.worktree_path || selected.worktree_path),
+                      h('p', {className: 'ma-context-branch'},
+                        h('span', null, '分支 ', workspace.branch || selected.branch),
+                        selected.base_commit && h('span', {className: 'ma-context-base', title: '基准提交: ' + selected.base_commit}, '基准 ' + selected.base_commit.slice(0, 8)))),
+                    h('article', {className: 'ma-context-card'},
+                      h('span', null, '协调边界'),
+                      h('strong', null, '主 Agent 协调'),
+                      h('p', null, '按路由派发子任务，未经授权不提交或推送。'),
+                      h('p', {className: 'ma-context-branch'}, '已注入 ',
+                        executors.cli.length, ' 个执行器能力'))),
 
-              h('section', {className: 'ma-runtime-strip', 'aria-label': '需求与 CLI 会话状态'},
-                h('div', {className: 'ma-runtime-cell'},
-                  h('span', null, '需求状态'),
-                  h('strong', {className: `ma-run-state ${requirementState.tone}`},
-                    requirementState.label)),
-                h('div', {className: 'ma-runtime-cell wide'},
-                  h('span', null, '执行方式'),
-                  h('strong', null, harnessLabel(selected))),
-                h('div', {className: 'ma-runtime-cell'},
-                  h('span', null, '会话权限'),
-                  h('strong', null, selected.executor_kind ? modeLabel(selected) : '待选择执行器')),
-                h('div', {className: 'ma-runtime-cell'},
-                  h('span', null, '本次运行'),
-                  h('strong', {className: `ma-run-state ${runStatusOf(selected).tone}`},
-                    runStatusOf(selected).label)),
-                h('div', {className: 'ma-runtime-cell wide'},
-                  h('span', null, '外部会话 ID'),
-                  selected.external_session_id
-                    ? h('code', {title: selected.external_session_id}, selected.external_session_id)
-                    : h('em', null, '下一条消息将创建或确认外部会话'))),
-                h('div', {className:'ma-info-actions'},
-                  h('span', null, '需求 ',selected.requirement_id.slice(0,8),' · 基准 ',selected.base_commit.slice(0,8)))),
+                  h('section', {className: 'ma-runtime-strip', 'aria-label': '需求与 CLI 会话状态'},
+                    h('div', {className: 'ma-runtime-cell'},
+                      h('span', null, '需求状态'),
+                      h('strong', {className: `ma-run-state ${requirementState.tone}`},
+                        requirementState.label)),
+                    h('div', {className: 'ma-runtime-cell wide'},
+                      h('span', null, '执行方式'),
+                      h('strong', null, harnessLabel(selected))),
+                    h('div', {className: 'ma-runtime-cell'},
+                      h('span', null, '会话权限'),
+                      h('strong', null, selected.executor_kind ? modeLabel(selected) : '待选择执行器')),
+                    h('div', {className: 'ma-runtime-cell'},
+                      h('span', null, '本次运行'),
+                      h('strong', {className: `ma-run-state ${runStatusOf(selected).tone}`},
+                        runStatusOf(selected).label)),
+                    h('div', {className: 'ma-runtime-cell wide'},
+                      h('span', null, '外部会话 ID'),
+                      selected.external_session_id
+                        ? h('code', {title: selected.external_session_id}, selected.external_session_id)
+                        : h('em', null, '下一条消息将创建或确认外部会话'))))),
               view === 'setup' && h(SessionSetup, {
                 key:selected.id, agent:selected,executors,disabled:busy || archived,saving:selectionBusy,
                 onChoose:chooseExecutor,onBack:()=>changeView('conversation'),
@@ -3981,12 +4158,9 @@ export function createMainAgents(React, glass, Choice) {
                         return h(SubtaskStatusEvent, {
                           key: message.id,
                           message: subtask.latest,
-                          history: subtask.messages,
                           task,
                           events: message.events || [],
                           onOpen: openThread,
-                          agentId: selectedId,
-                          onPreview: openImageGallery,
                         })
                       }
                     if (message.events || message.entries) {
@@ -4340,9 +4514,14 @@ export function createMainAgents(React, glass, Choice) {
         onClose: closeImageGallery,
         onDownloadError: message => setError(message),
       }),
-      sideChatOpen && h(SideChat, {
-        key: selected.id, agent: selected, onClose: () => setSideChatId(current => (
-          current === selected.id ? '' : current
+      sideChatMotion.present && activeSideChatAgent && h(SideChat, {
+        key: activeSideChatAgent.id,
+        agent: activeSideChatAgent,
+        confirm,
+        panelRef: sideChatMotion.ref,
+        exiting: sideChatMotion.exiting,
+        onClose: () => setSideChatId(current => (
+          current === activeSideChatAgent.id ? '' : current
         )),
       }),
       commitOpen && h(Modal, {className:'fp-dialog ma-commit-dialog', open:true, title:'Commit 改动', closeButton:true, dismissible:true, onOpenChange: open => { if (!open) closePreview('commit', selectedId) }, footer:h('div', {className:'ma-accept-modal-actions'},
@@ -4382,26 +4561,31 @@ export function createMainAgents(React, glass, Choice) {
           h('label', null, 'PR 标题', h(Input, {value:acceptForm.pr_title, onValueChange: value => updatePreview('accept', selectedId, state => ({form:{...(state.form || {}), pr_title:value}}))})),
           h('label', null, 'PR 正文', h('textarea', {rows:16, value:acceptForm.pr_body, onChange:e => updatePreview('accept', selectedId, state => ({form:{...(state.form || {}), pr_body:e.target.value}}))})),
           h('p', {className:'ma-accept-source'}, `源分支 ${acceptForm.pr_head || selected.branch} → ${acceptForm.pr_base || 'main'}；请先 Commit 所有改动，再创建或更新 PR。`))),
-      deliverableMenu && h('div', {
+      deliverableMenuMotion.present && activeDeliverableMenu && h('div', {
+        ref: deliverableMenuMotion.ref,
         className: 'ma-context-menu',
         role: 'menu',
-        style: {left: deliverableMenu.x + 'px', top: deliverableMenu.y + 'px'},
+        style: {
+          left: activeDeliverableMenu.x + 'px',
+          top: activeDeliverableMenu.y + 'px',
+          ...(deliverableMenuMotion.exiting ? {pointerEvents: 'none'} : null),
+        },
       },
         h('button', {
           type: 'button',
           role: 'menuitem',
-          onClick: () => openDeliverable(deliverableMenu.item, 'open'),
-        }, deliverableMenu.item.is_executable ? '直接打开（需安全确认）' : '直接打开'),
+          onClick: () => openDeliverable(activeDeliverableMenu.item, 'open'),
+        }, activeDeliverableMenu.item.is_executable ? '直接打开（需安全确认）' : '直接打开'),
         h('button', {
           type: 'button',
           role: 'menuitem',
-          onClick: () => openDeliverable(deliverableMenu.item, 'reveal'),
+          onClick: () => openDeliverable(activeDeliverableMenu.item, 'reveal'),
         }, '在文件资源管理器中打开'),
         h('button', {
           type: 'button',
           role: 'menuitem',
           onClick: () => {
-            const path = deliverableMenu.item.path
+            const path = activeDeliverableMenu.item.path
             navigator.clipboard?.writeText(path)
             setNotice('已复制路径：' + path)
             setDeliverableMenu(null)

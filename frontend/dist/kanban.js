@@ -1,5 +1,6 @@
 import {request as agentRequest} from './main-agents.js'
 import {createConfirmDialog, createConfirmController} from './confirm-dialog.js'
+import {useAnimatedPresence} from './sheet-motion.js'
 import {
   COLUMNS, PRIORITIES, PRIORITY_LABELS, STATUS_LABELS,
   agentConnection, boardCards, claimBranchName, decompositionAgentOptions, decompositionPayload,
@@ -292,7 +293,15 @@ export function createKanban(React, glass, request, Choice) {
   }
   const btn = (label, onClick, props = {}) => h(Button, {type: 'button', onClick, ...props}, label)
 
-  function Card({card, onEdit, onMove, onClaim, onOpenPr, onSession, onViewAttachment, onDragStart, onDragOver, onDrop, dragging, dropBefore, blockedBy = []}) {
+  function canShowMainAgent(card, currentUser) {
+    if (!card || card.status !== 'doing') return false
+    const assignee = String(card.assignee || '').trim().toLowerCase()
+    const me = String(currentUser || '').trim().toLowerCase()
+    if (assignee) return Boolean(me) && assignee === me
+    return Boolean(card.worktree)
+  }
+
+  function Card({card, currentUser = '', onEdit, onMove, onClaim, onOpenPr, onSession, onViewAttachment, onDragStart, onDragOver, onDrop, dragging, dropBefore, blockedBy = []}) {
     const repoName = pathName(card.repo)
     const attachments = Array.isArray(card.attachments) ? card.attachments : []
     const images = attachments.filter(item => item.kind === 'image')
@@ -300,6 +309,12 @@ export function createKanban(React, glass, request, Choice) {
     return h('article', {
       className: 'kanban-card' + (dragging ? ' dragging' : '') + (dropBefore ? ' drop-before' : ''),
       draggable: true,
+      onClick: event => {
+        if (event.defaultPrevented) return
+        if (typeof window !== 'undefined' && window.getSelection?.()?.toString()) return
+        if (event.target?.closest?.('button, a, input, textarea, select, [role="button"], .kanban-card-actions, .kanban-attachment-thumb')) return
+        onEdit(card)
+      },
       onDragStart: event => onDragStart(event, card),
       onDragOver: event => onDragOver(event, card),
       onDrop: event => onDrop(event, card.status, card.id),
@@ -359,7 +374,11 @@ export function createKanban(React, glass, request, Choice) {
           href: attachment.url + '?download=1',
           download: attachment.filename,
           title: `下载附件：${attachment.filename}`,
-          onClick: event => event.stopPropagation(),
+          onClick: event => {
+            event.preventDefault()
+            event.stopPropagation()
+            downloadAttachment(card.id, attachment)
+          },
         }, icons.file, h('span', null, attachment.filename))),
         files.length > 3 && h('span', {className: 'kanban-card-file-more'}, `+${files.length - 3}`))),
     card.worktree && h('div', {className: 'kanban-worktree', title: card.worktree},
@@ -382,8 +401,9 @@ export function createKanban(React, glass, request, Choice) {
             ? `需先完成 ${blockedBy.join('、')} 才能领取`
             : '先检查 main，再创建分支和 worktree',
           onClick: event => { event.stopPropagation(); onClaim(card)}}, '领取'),
-        card.worktree && card.status === 'doing' && onSession && h('button', {
-          type: 'button', className: 'kanban-claim-btn is-agent', title: '打开对应需求的主 Agent',
+        canShowMainAgent(card, currentUser) && onSession && h('button', {
+          type: 'button', className: 'kanban-claim-btn is-agent',
+          title: card.worktree ? '打开对应需求的主 Agent' : '补建工作树并拉起主 Agent',
           onClick: event => { event.stopPropagation(); onSession(card) }
         }, '主 Agent'),
         h('span', {className: 'kanban-move'},
@@ -454,7 +474,7 @@ export function createKanban(React, glass, request, Choice) {
     return h(Board, {...props, project, key: kanbanCacheKey(project.repo, project.source, project.github_remote)})
   }
 
-  function Board({models, onOpenMainAgent, onGuide, onGit, onOpenConflict, project}) {
+  function Board({models, githubLogin = '', onOpenMainAgent, onGuide, onGit, onOpenConflict, project}) {
     const {repo: boardRepo = '', source: boardSource = 'local', github_remote: githubRemote = 'upstream'} = project
     const boardCacheKey = kanbanCacheKey(boardRepo, boardSource, githubRemote)
     const [confirm, confirmDialog] = useConfirmDialog()
@@ -495,9 +515,11 @@ export function createKanban(React, glass, request, Choice) {
     const [dragging, setDragging] = useState('')
     const [drop, setDrop] = useState(null)
     const [moreOpen, setMoreOpen] = useState(false)
+    const moreMenuMotion = useAnimatedPresence(React, moreOpen, {mode: 'popover'})
     const [morePos, setMorePos] = useState({left: 0, top: 0, maxHeight: 360})
     const [attachmentBusy, setAttachmentBusy] = useState(false)
     const [attachmentError, setAttachmentError] = useState('')
+    const [attachmentStale, setAttachmentStale] = useState(false)
     const [attachmentDrop, setAttachmentDrop] = useState(false)
     const [pendingAttachments, setPendingAttachments] = useState([])
     const [viewer, setViewer] = useState(null)
@@ -579,6 +601,10 @@ export function createKanban(React, glass, request, Choice) {
         const {items} = await agentRequest('/main-agents')
         const session = items.find(item => item.requirement_id === card.id)
         if (!session) {
+          if (!card.worktree) {
+            openClaim(card)
+            return
+          }
           setError('未找到对应会话，请在主 Agent 页面检查已归档会话。')
           return
         }
@@ -776,6 +802,7 @@ export function createKanban(React, glass, request, Choice) {
       setEditing(emptyForm(status))
       setAgentId(preferredAgent)
       setAttachmentError('')
+      setAttachmentStale(false)
       setAttachmentDrop(false)
       setError('')
       setNotice('')
@@ -786,16 +813,191 @@ export function createKanban(React, glass, request, Choice) {
       clearPendingAttachments()
       setEditing(fromCard(card))
       setAttachmentError('')
+      setAttachmentStale(false)
       setAttachmentDrop(false)
       setError('')
       setNotice('')
     }
 
-    function openAttachmentViewer(card, attachment, returnLabel = '返回看板') {
-      const images = (card.attachments || []).filter(item => item.kind === 'image')
+    function attachmentPreviewUrl(item) {
+      if (item?.pending) return item.previewUrl || item.url || ''
+      const base = item?.previewUrl || item?.url || ''
+      if (!base || item?.revision == null) return base
+      return base + (base.includes('?') ? '&' : '?')
+        + 'revision=' + encodeURIComponent(String(item.revision))
+    }
+
+    function mergeAttachments(existing, incoming) {
+      const merged = new Map((existing || []).map(item => [item.id, item]))
+      for (const item of incoming || []) {
+        if (item?.id) merged.set(item.id, item)
+      }
+      return [...merged.values()]
+    }
+
+    function applyAttachments(targetId, items) {
+      setEditing(current => current?.id === targetId
+        ? {...current, attachments: items}
+        : current)
+      setCards(current => Array.isArray(current)
+        ? current.map(card => card.id === targetId ? {...card, attachments: items} : card)
+        : current)
+    }
+
+    async function fetchAttachments(targetId) {
+      const response = await fetch(
+        '/api/kanban/' + encodeURIComponent(targetId) + '/attachments',
+        {credentials: 'same-origin'},
+      )
+      const data = await readKanbanResponse(response, '读取附件')
+      return Array.isArray(data?.attachments) ? data.attachments : []
+    }
+
+    function syncViewerAttachments(targetId, items) {
+      setViewer(current => {
+        if (!current || current.requirementId !== targetId || current.pending) return current
+        const currentImage = current.images[current.index]
+        const images = items.filter(item => item.kind === 'image')
+        const index = images.findIndex(item => item.id === currentImage?.id)
+        if (index < 0) return null
+        return {...current, images, index}
+      })
+    }
+
+    async function refreshAttachmentList(targetId = editing?.id) {
+      if (!targetId || attachmentBusy) return null
+      setAttachmentBusy(true)
+      try {
+        const items = await fetchAttachments(targetId)
+        applyAttachments(targetId, items)
+        syncViewerAttachments(targetId, items)
+        setAttachmentStale(false)
+        setAttachmentError('')
+        setNotice('附件列表已刷新。')
+        return items
+      } catch (problem) {
+        setAttachmentError(problem?.message || String(problem))
+        return null
+      } finally {
+        setAttachmentBusy(false)
+      }
+    }
+
+    async function checkAttachmentCurrent(targetId, attachment) {
+      const items = await fetchAttachments(targetId)
+      applyAttachments(targetId, items)
+      syncViewerAttachments(targetId, items)
+      const latest = items.find(item => item.id === attachment.id)
+      if (!latest) {
+        setAttachmentStale(false)
+        setAttachmentError('')
+        setNotice(`附件「${attachment.filename}」已在其他位置删除，界面已刷新。`)
+        return {status: 'deleted', items}
+      }
+      const revisionChanged = attachment.revision != null
+        && latest.revision != null
+        && Number(attachment.revision) !== Number(latest.revision)
+      const legacyChanged = attachment.revision == null && (
+        latest.remote_url !== attachment.remote_url
+        || latest.sha256 !== attachment.sha256
+        || latest.filename !== attachment.filename
+      )
+      if (revisionChanged || legacyChanged) {
+        if (editing?.id === targetId) {
+          setAttachmentStale(true)
+          setAttachmentError('附件已在其他位置更新，请刷新后再操作。')
+        } else {
+          setError('附件已在其他位置更新，请刷新看板后重试。')
+        }
+        return {status: 'changed', items, latest}
+      }
+      setAttachmentStale(false)
+      return {status: 'current', items, latest}
+    }
+
+    function reportAttachmentProblem(problem) {
+      const message = problem?.message || String(problem)
+      if (editing?.id) setAttachmentError(message)
+      else setError(message)
+    }
+
+    function showAttachmentProblem(message, stale = false) {
+      if (editing?.id) {
+        setAttachmentStale(stale)
+        setAttachmentError(message)
+      } else {
+        setAttachmentStale(false)
+        setError(message)
+      }
+    }
+
+    async function openAttachmentViewer(card, attachment, returnLabel = '返回看板') {
+      let currentCard = card
+      if (!attachment?.pending && card?.id && attachment?.id) {
+        try {
+          const checked = await checkAttachmentCurrent(card.id, attachment)
+          if (checked.status !== 'current') return
+          currentCard = {...card, attachments: checked.items}
+        } catch (problem) {
+          reportAttachmentProblem(problem)
+          return
+        }
+      }
+      const images = (currentCard.attachments || []).filter(item => item.kind === 'image')
       const index = images.findIndex(item => item.id === attachment.id)
       if (index < 0) return
-      setViewer({cardTitle: card.title, images, index, returnLabel})
+      setViewer({
+        requirementId: currentCard.id || '',
+        cardTitle: currentCard.title,
+        images,
+        index,
+        returnLabel,
+        pending: Boolean(attachment.pending),
+      })
+    }
+
+    async function handleViewerImageError() {
+      const current = viewer
+      if (!current || current.pending || !current.requirementId) return
+      const image = current.images[current.index]
+      try {
+        const items = await fetchAttachments(current.requirementId)
+        applyAttachments(current.requirementId, items)
+        const latest = items.find(item => item.id === image?.id)
+        if (!latest) {
+          setViewer(null)
+          setNotice(`图片「${image?.filename || ''}」已在其他位置删除，界面已刷新。`)
+          return
+        }
+        const sameRevision = (latest.revision == null && image?.revision == null)
+          || Number(latest.revision) === Number(image?.revision)
+        if (sameRevision) {
+          setViewer(null)
+          const message = latest.sync_status === 'error' && latest.sync_error
+            ? latest.sync_error
+            : '图片文件暂不可用，请刷新附件列表。'
+          if (editing?.id === current.requirementId) {
+            if (latest.sync_status === 'error') {
+              setAttachmentStale(false)
+              setAttachmentError(message)
+            } else {
+              setAttachmentStale(true)
+              setAttachmentError(message)
+            }
+          } else {
+            setError(message)
+          }
+          return
+        }
+        const images = items.filter(item => item.kind === 'image')
+        const index = images.findIndex(item => item.id === latest.id)
+        setAttachmentStale(false)
+        if (index < 0) setViewer(null)
+        else setViewer({...current, images, index})
+      } catch (problem) {
+        setViewer(null)
+        reportAttachmentProblem(problem)
+      }
     }
 
     function stepViewer(delta) {
@@ -833,10 +1035,14 @@ export function createKanban(React, glass, request, Choice) {
       try { data = await response.json() } catch { /* The error response may be empty. */ }
       if (!response.ok) {
         const detail = data?.detail
-        const error = new Error(typeof detail === 'string'
+        const message = typeof detail === 'string'
           ? detail
-          : detail ? JSON.stringify(detail) : `${fallbackLabel}失败（${response.status}）`)
+          : detail?.message
+            || (detail ? JSON.stringify(detail) : `${fallbackLabel}失败（${response.status}）`)
+        const error = new Error(message)
         error.status = response.status
+        error.code = typeof detail === 'object' ? detail?.code : data?.code
+        error.current = typeof detail === 'object' ? detail?.attachment : null
         throw error
       }
       return data
@@ -877,12 +1083,15 @@ export function createKanban(React, glass, request, Choice) {
         const data = await readKanbanResponse(response, '上传')
         const items = Array.isArray(data?.attachments) ? data.attachments : []
         if (!items.length) throw Error('服务端未返回已上传的附件。')
+        setAttachmentStale(false)
         setEditing(current => current?.id === targetId
-          ? {...current, attachments: [...(current.attachments || []), ...items]}
+          ? {...current, attachments: mergeAttachments(current.attachments, items)}
           : current)
-        setCards(current => current?.map(card => card.id === targetId
-          ? {...card, attachments: [...(card.attachments || []), ...items]}
-          : card) || current)
+        setCards(current => Array.isArray(current)
+          ? current.map(card => card.id === targetId
+            ? {...card, attachments: mergeAttachments(card.attachments, items)}
+            : card)
+          : current)
         const syncErrors = items.filter(item => item.sync_error)
         setNotice(syncErrors.length
           ? `已上传 ${items.length} 个附件，其中 ${syncErrors.length} 个未同步到 GitHub。`
@@ -940,24 +1149,178 @@ export function createKanban(React, glass, request, Choice) {
       const targetId = editing.id
       setAttachmentBusy(true)
       setAttachmentError('')
+      setAttachmentStale(false)
       try {
-        await request(
-          '/kanban/' + encodeURIComponent(targetId)
-            + '/attachments/' + encodeURIComponent(attachment.id),
-          'DELETE',
+        const checked = await checkAttachmentCurrent(targetId, attachment)
+        if (checked.status === 'deleted') {
+          setNotice(`附件「${attachment.filename}」已在其他位置删除，界面已刷新。`)
+          return
+        }
+        if (checked.status !== 'current') return
+        const latest = checked.latest
+        const headers = latest.revision != null
+          ? {'X-Attachment-Revision': String(latest.revision)}
+          : {}
+        const response = await fetch(
+          '/api/kanban/' + encodeURIComponent(targetId)
+            + '/attachments/' + encodeURIComponent(latest.id),
+          {method: 'DELETE', credentials: 'same-origin', headers},
         )
-        setEditing(current => current?.id === targetId
-          ? {...current, attachments: (current.attachments || []).filter(item => item.id !== attachment.id)}
-          : current)
-        setCards(current => current?.map(card => card.id === targetId
-          ? {...card, attachments: (card.attachments || []).filter(item => item.id !== attachment.id)}
-          : card) || current)
-        setNotice(`已删除附件「${attachment.filename}」。`)
+        if (response.status === 409 || response.status === 404) {
+          const errorData = await response.json().catch(() => null)
+          const errorDetail = errorData?.detail
+          const errorCode = typeof errorDetail === 'object'
+            ? errorDetail?.code
+            : errorData?.code
+          const errorMessage = typeof errorDetail === 'string'
+            ? errorDetail
+            : errorDetail?.message || ''
+          if (response.status === 409 && errorCode !== 'attachment_updated') {
+            setAttachmentStale(false)
+            setAttachmentError(errorMessage || '删除附件失败（409）。')
+            return
+          }
+          const items = await fetchAttachments(targetId).catch(() => null)
+          if (items) {
+            applyAttachments(targetId, items)
+            syncViewerAttachments(targetId, items)
+          }
+          if (response.status === 409) {
+            setAttachmentStale(true)
+            setAttachmentError('附件已在其他位置更新，请刷新后再操作。')
+            return
+          }
+          const currentItem = items?.find(item => item.id === attachment.id)
+          if (items && !currentItem) {
+            setAttachmentStale(false)
+            setAttachmentError('')
+            setNotice(`附件「${attachment.filename}」已在其他位置删除，界面已刷新。`)
+          } else {
+            setAttachmentStale(false)
+            setAttachmentError(errorMessage || '删除附件失败（404）。')
+          }
+          return
+        }
+        const data = await readKanbanResponse(response, '删除')
+        setAttachmentStale(false)
+        let items = null
+        try {
+          items = await fetchAttachments(targetId)
+        } catch { /* Fall back to the local removal below. */ }
+        if (items) {
+          applyAttachments(targetId, items)
+          syncViewerAttachments(targetId, items)
+        } else {
+          setEditing(current => current?.id === targetId
+            ? {...current, attachments: (current.attachments || []).filter(item => item.id !== attachment.id)}
+            : current)
+          setCards(current => Array.isArray(current)
+            ? current.map(card => card.id === targetId
+              ? {...card, attachments: (card.attachments || []).filter(item => item.id !== attachment.id)}
+              : card)
+            : current)
+        }
+        setNotice(data?.already_deleted
+          ? `附件「${attachment.filename}」已在其他位置删除，界面已刷新。`
+          : `已删除附件「${attachment.filename}」。`)
       } catch (problem) {
         setAttachmentError(problem?.message || String(problem))
       } finally {
         setAttachmentBusy(false)
       }
+    }
+
+    async function downloadAttachment(targetId, attachment) {
+      if (!targetId || !attachment?.id || attachment.pending || attachmentBusy || busy) return
+      setAttachmentBusy(true)
+      if (editing?.id) setAttachmentError('')
+      else setError('')
+      try {
+        const checked = await checkAttachmentCurrent(targetId, attachment)
+        if (checked.status !== 'current') return
+        const latest = checked.latest
+        const headers = latest.revision != null
+          ? {'X-Attachment-Revision': String(latest.revision)}
+          : {}
+        const response = await fetch(
+          '/api/kanban/' + encodeURIComponent(targetId)
+            + '/attachments/' + encodeURIComponent(latest.id) + '/content?download=1',
+          {credentials: 'same-origin', headers},
+        )
+        if (!response.ok) {
+          if (response.status === 404 || response.status === 409) {
+            const errorData = await response.json().catch(() => null)
+            const errorDetail = errorData?.detail
+            const errorCode = typeof errorDetail === 'object'
+              ? errorDetail?.code
+              : errorData?.code
+            const errorMessage = typeof errorDetail === 'string'
+              ? errorDetail
+              : errorDetail?.message || ''
+            const items = await fetchAttachments(targetId).catch(() => null)
+            if (items) {
+              applyAttachments(targetId, items)
+              syncViewerAttachments(targetId, items)
+            }
+            const currentItem = (items || checked.items)
+              .find(item => item.id === attachment.id)
+            if (response.status === 409) {
+              if (errorCode === 'attachment_updated') {
+                showAttachmentProblem('附件已在其他位置更新，请刷新后再操作。', true)
+              } else {
+                showAttachmentProblem(errorMessage || '下载附件失败（409）。')
+              }
+            } else if (errorMessage.includes('文件不存在')) {
+              showAttachmentProblem(errorMessage || '附件文件暂不可用，请稍后重试。')
+            } else if (currentItem?.sync_status === 'error') {
+              showAttachmentProblem(
+                currentItem.sync_error || '附件文件尚未同步完成，请稍后重试。'
+              )
+            } else {
+              if (editing?.id) {
+                setAttachmentStale(false)
+                setAttachmentError('')
+              }
+              setNotice(`附件「${attachment.filename}」已在其他位置删除，界面已刷新。`)
+            }
+            return
+          }
+          const data = await response.json().catch(() => null)
+          const detail = data?.detail
+          throw new Error(typeof detail === 'string'
+            ? detail
+            : detail?.message || `下载失败（${response.status}）`)
+        }
+        const blob = await response.blob()
+        const objectUrl = URL.createObjectURL(blob)
+        const anchor = document.createElement('a')
+        anchor.href = objectUrl
+        anchor.download = latest.filename || attachment.filename
+        document.body.appendChild(anchor)
+        anchor.click()
+        anchor.remove()
+        window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000)
+      } catch (problem) {
+        reportAttachmentProblem(problem)
+      } finally {
+        setAttachmentBusy(false)
+      }
+    }
+
+    function downloadViewerImage() {
+      if (!viewer) return
+      const image = viewer.images[viewer.index]
+      if (!image) return
+      if (viewer.pending) {
+        const anchor = document.createElement('a')
+        anchor.href = image.url
+        anchor.download = image.filename || ''
+        document.body.appendChild(anchor)
+        anchor.click()
+        anchor.remove()
+        return
+      }
+      downloadAttachment(viewer.requirementId, image)
     }
 
     function openClaim(card) {
@@ -1098,6 +1461,7 @@ export function createKanban(React, glass, request, Choice) {
         clearPendingAttachments()
         setEditing(null)
         setAttachmentError('')
+        setAttachmentStale(false)
         setAttachmentDrop(false)
         setError('')
       }
@@ -1421,7 +1785,11 @@ export function createKanban(React, glass, request, Choice) {
         ? h('div', {className: 'kanban-attachment-list'},
           ...attachments.map(attachmentsItem => {
             const isPending = Boolean(attachmentsItem.pending)
-            const previewUrl = attachmentsItem.previewUrl || attachmentsItem.url
+            const missingContent = !isPending
+              && attachmentsItem.sync_status === 'error'
+              && !Number(attachmentsItem.size_bytes || 0)
+            const canPreview = attachmentsItem.kind === 'image' && !missingContent
+            const previewUrl = attachmentPreviewUrl(attachmentsItem)
             const openPreview = () => isPending
               ? openPendingAttachmentViewer(attachmentsItem)
               : openAttachmentViewer(editing, attachmentsItem, '返回编辑')
@@ -1429,7 +1797,7 @@ export function createKanban(React, glass, request, Choice) {
               key: attachmentsItem.id,
               className: 'kanban-attachment-item',
             },
-            attachmentsItem.kind === 'image'
+            canPreview
               ? h('button', {
                   type: 'button',
                   className: 'kanban-attachment-thumb',
@@ -1439,14 +1807,14 @@ export function createKanban(React, glass, request, Choice) {
                 }, h('img', {src: previewUrl, alt: attachmentsItem.filename, loading: 'lazy'}))
               : h('span', {className: 'kanban-attachment-icon'}, icons.file),
             h('div', {className: 'kanban-attachment-info'},
-              attachmentsItem.kind === 'image'
+              canPreview
                 ? h('button', {
                     type: 'button',
                     className: 'kanban-attachment-name',
                     title: `放大查看：${attachmentsItem.filename}`,
                     onClick: openPreview,
                   }, attachmentsItem.filename)
-                : isPending
+                : isPending || missingContent
                   ? h('span', {
                       className: 'kanban-attachment-name',
                       title: attachmentsItem.filename,
@@ -1456,13 +1824,17 @@ export function createKanban(React, glass, request, Choice) {
                       href: attachmentsItem.url + '?download=1',
                       download: attachmentsItem.filename,
                       title: `下载附件：${attachmentsItem.filename}`,
+                      onClick: event => {
+                        event.preventDefault()
+                        downloadAttachment(editing.id, attachmentsItem)
+                      },
                     }, attachmentsItem.filename),
               h('span', {
                 title: attachmentsItem.sync_error || undefined,
                 'aria-label': attachmentsItem.sync_error
                   ? `GitHub 同步失败：${attachmentsItem.sync_error}`
                   : undefined,
-              }, formatFileSize(attachmentsItem.size_bytes)
+              }, (missingContent ? '等待重试同步' : formatFileSize(attachmentsItem.size_bytes))
                 + (attachmentsItem.summary?.width
                   ? ` · ${attachmentsItem.summary.width}×${attachmentsItem.summary.height}`
                   : '')
@@ -1481,17 +1853,21 @@ export function createKanban(React, glass, request, Choice) {
                   title: '在 GitHub 查看附件',
                   onClick: event => event.stopPropagation(),
                 }, ' 查看'))),
-            !isPending && h('a', {
+            !isPending && !missingContent && h('a', {
               className: 'kanban-attachment-download',
               href: attachmentsItem.url + '?download=1',
               download: attachmentsItem.filename,
               title: '下载附件',
               'aria-label': `下载附件：${attachmentsItem.filename}`,
+              onClick: event => {
+                event.preventDefault()
+                downloadAttachment(editing.id, attachmentsItem)
+              },
             }, icons.download),
             h('button', {
               type: 'button',
               className: 'kanban-attachment-remove',
-              disabled: locked || attachmentsItem.can_delete === false,
+              disabled: locked || attachmentStale || attachmentsItem.can_delete === false,
               title: attachmentsItem.can_delete === false
                 ? 'GitHub Issue 正文图片请在 GitHub 中移除'
                 : isPending ? '移除待上传附件' : '删除附件',
@@ -1507,7 +1883,14 @@ export function createKanban(React, glass, request, Choice) {
           isDraft
             ? '还没有待上传附件，可选择、拖拽或粘贴文件。'
             : attachmentBusy ? '正在上传附件…' : '还没有附件。'),
-      attachmentError && h('p', {className: 'kanban-attachment-error', role: 'alert'}, attachmentError))
+      (attachmentError || attachmentStale) && h('div', {className: 'kanban-attachment-alert'},
+        attachmentError && h('p', {className: 'kanban-attachment-error', role: 'alert'}, attachmentError),
+        attachmentStale && h('button', {
+          type: 'button',
+          className: 'kanban-attachment-refresh',
+          disabled: locked,
+          onClick: () => refreshAttachmentList(editing?.id),
+        }, '刷新附件列表')))
     }
 
     const dialogTitle = editing?.id ? '编辑需求' : '新建需求'
@@ -1603,10 +1986,12 @@ export function createKanban(React, glass, request, Choice) {
             variant: 'filled', size: 'md', className: 'kanban-primary-btn',
             icon: icons.plus, disabled: !cards,
           }))),
-      moreOpen && h('div', {
-        ref: moreMenu, className: 'gt-context-menu kanban-more-menu', role: 'menu',
+      moreMenuMotion.present && h('div', {
+        ref: node => { moreMenu.current = node; moreMenuMotion.ref.current = node },
+        className: 'gt-context-menu kanban-more-menu', role: 'menu',
         'aria-label': '看板更多操作', onKeyDown: onMenuKey,
-        style: {left: morePos.left, top: morePos.top, maxHeight: morePos.maxHeight},
+        style: {left: morePos.left, top: morePos.top, maxHeight: morePos.maxHeight,
+          ...(moreMenuMotion.exiting ? {pointerEvents: 'none'} : null)},
       },
         onGuide && menuItem('领取与交付', onGuide),
         menuItem('流程进度', () => setProgressOpen(true), {title: '查看各任务的流程进度'}),
@@ -1639,7 +2024,7 @@ export function createKanban(React, glass, request, Choice) {
           btn(null, () => openNew(column.id), {size: 'sm', icon: icons.plus, className: 'kanban-column-add',
             'aria-label': `在${column.label}中新建需求`, title: `在${column.label}中新建需求`})),
         h('div', {className: 'kanban-cards'},
-          grouped[column.id].map(card => h(Card, {key: card.id, card,
+          grouped[column.id].map(card => h(Card, {key: card.id, card, currentUser: githubLogin,
             blockedBy: pendingDependencies(card),
             onEdit: openEdit, onMove: shift, onClaim: openClaim, onOpenPr: card => setPrDetails(kanbanPrDetails(card)),
             onViewAttachment: openAttachmentViewer,
@@ -1667,11 +2052,10 @@ export function createKanban(React, glass, request, Choice) {
         footer: viewer && h(React.Fragment, null,
           viewer.images.length > 1 && btn('上一张', () => stepViewer(-1), {icon: icons.arrowLeft}),
           viewer.images.length > 1 && btn('下一张', () => stepViewer(1), {icon: icons.arrowRight}),
-          h('a', {
+          h('button', {
+            type: 'button',
             className: 'kanban-viewer-download',
-            href: (viewer.images[viewer.index]?.url || '')
-              + (viewer.images[viewer.index]?.pending ? '' : '?download=1'),
-            download: viewer.images[viewer.index]?.filename || '',
+            onClick: downloadViewerImage,
           }, icons.download, '下载原图'),
           btn(viewer.returnLabel || '返回', () => setViewer(null))),
       },
@@ -1681,9 +2065,10 @@ export function createKanban(React, glass, request, Choice) {
           viewer.images.length > 1 && h('span', null, `${viewer.index + 1} / ${viewer.images.length}`)),
         h('div', {className: 'kanban-image-viewer-stage'},
           h('img', {
-            src: viewer.images[viewer.index]?.url,
+            src: attachmentPreviewUrl(viewer.images[viewer.index]),
             alt: viewer.images[viewer.index]?.filename || '',
             draggable: false,
+            onError: handleViewerImageError,
           })),
         viewer.images.length > 1 && h('div', {className: 'kanban-image-viewer-thumbs'},
           ...viewer.images.map((image, index) => h('button', {
@@ -1692,7 +2077,7 @@ export function createKanban(React, glass, request, Choice) {
             className: 'kanban-image-viewer-thumb' + (index === viewer.index ? ' active' : ''),
             'aria-label': `查看第 ${index + 1} 张图片：${image.filename}`,
             onClick: () => setViewer({...viewer, index}),
-          }, h('img', {src: image.url, alt: '', loading: 'lazy'})))))),
+          }, h('img', {src: attachmentPreviewUrl(image), alt: '', loading: 'lazy'})))))),
       h(Modal, {className: 'fp-dialog kanban-dialog', open: !!editing, title: dialogTitle,
         closeButton: true, dismissible: !(busy || attachmentBusy),
         onOpenChange: open => { if (!open) close() },

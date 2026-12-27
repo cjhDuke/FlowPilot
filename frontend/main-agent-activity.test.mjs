@@ -5,6 +5,7 @@ import {
   collectImages,
   countCommands,
   countImages,
+  groupActivityTimeline,
   safeImageUrl,
   summarizeActivities,
   workspaceImageUrl,
@@ -260,6 +261,11 @@ test('图片来自事件、metadata、消息附件和传入附件，并按稳定
             {attachment_id: 'att b', filename: 'b.png'},
             {path: 'docs/c d.png', filename: 'c d.png'},
             {path: '/tmp/abs.png', filename: 'abs.png'},
+          {
+            path: '/worktree/inside.png',
+            url: '/api/workbench/main-agents/agent%2Fone/workspace-images?path=inside.png',
+            filename: 'inside.png',
+          },
             {url: 'https://cdn.example/a.png?v=1', filename: 'duplicate-url.png'},
           ],
         },
@@ -323,9 +329,10 @@ test('图片来自事件、metadata、消息附件和传入附件，并按稳定
     images[2].url,
     '/api/workbench/main-agents/agent%2Fone/workspace-images?path=docs%2Fc%20d.png',
   )
+  assert.equal(images.some(image => image.path === '/tmp/abs.png'), false)
   assert.equal(
     images[3].url,
-    '/api/workbench/main-agents/agent%2Fone/workspace-images?path=%2Ftmp%2Fabs.png',
+    '/api/workbench/main-agents/agent%2Fone/workspace-images?path=inside.png',
   )
   assert.equal(
     images[4].url,
@@ -355,7 +362,10 @@ test('safeImageUrl 与 workspaceImageUrl 拒绝危险内容并编码路径', () 
     workspaceImageUrl('agent/with space', '目录/图片 1.png'),
     `/api/workbench/main-agents/agent%2Fwith%20space/workspace-images?path=${encodeURIComponent('目录/图片 1.png')}`,
   )
-  assert.equal(workspaceImageUrl('agent-1', '/tmp/a b.png'), '/api/workbench/main-agents/agent-1/workspace-images?path=%2Ftmp%2Fa%20b.png')
+  assert.equal(workspaceImageUrl('agent-1', '/tmp/a b.png'), '')
+  assert.equal(workspaceImageUrl('agent-1', 'C:\\temp\\a.png'), '')
+  assert.equal(workspaceImageUrl('agent-1', '../outside.png'), '')
+  assert.equal(workspaceImageUrl('agent-1', 'screens/a.png'), '/api/workbench/main-agents/agent-1/workspace-images?path=screens%2Fa.png')
   assert.equal(workspaceImageUrl('agent-1', 'data:image/png;base64,AAAA'), '')
   assert.equal(workspaceImageUrl('', 'a.png'), '')
 
@@ -370,6 +380,20 @@ test('safeImageUrl 与 workspaceImageUrl 拒绝危险内容并编码路径', () 
     attachments: [{kind: 'document', id: 'doc-1', filename: 'a.pdf'}],
   })
   assert.deepEqual(empty, [])
+
+  const unavailable = collectImages({
+    agentId: 'agent-1',
+    events: [
+      {
+        kind: 'image_view',
+        metadata: {
+          event: 'image_view',
+          images: [{path: 'C:\\temp\\outside.png', filename: 'outside.png', previewable: false}],
+        },
+      },
+    ],
+  })
+  assert.deepEqual(unavailable, [])
 })
 
 test('summarizeActivities 统一分类命令、图片、工具与其他活动', () => {
@@ -576,4 +600,53 @@ test('命令输出原文引用保留标识并回退为摘要文本', () => {
   assert.deepEqual(commands[0].outputRef, reference)
   assert.equal(commands[0].output, '测试输出摘要')
   assert.equal(commands[0].output.includes('out-cmd-1'), false)
+})
+
+test('时间线保留回复与连续活动分组的真实先后顺序', () => {
+  const replyA = {id: 'reply-a', kind: 'text', detail: '回复 A'}
+  const command = {id: 'command', kind: 'command_call', metadata: {event: 'command_call', command: 'pwd'}}
+  const secondCommand = {id: 'second-command', kind: 'command_result', metadata: {event: 'command_result', command: 'git status'}}
+  const tool = {id: 'tool', kind: 'tool_call', data: {tool: 'Read'}}
+  const replyB = {id: 'reply-b', kind: 'text', detail: '回复 B'}
+  const image = {id: 'image', kind: 'image_view', metadata: {event: 'image_view', images: []}}
+
+  const rows = groupActivityTimeline([replyA, command, image, secondCommand, tool, replyB, image])
+
+  assert.deepEqual(rows.map(row => (
+    row.type === 'activity'
+      ? ['activity', row.items.map(item => item.id)]
+      : [row.type, row.item.id]
+  )), [
+    ['narrative', 'reply-a'],
+    ['activity', ['command']],
+    ['activity', ['image']],
+    ['activity', ['second-command']],
+    ['activity', ['tool']],
+    ['narrative', 'reply-b'],
+    ['activity', ['image']],
+  ])
+  assert.strictEqual(rows[1].items[0], command)
+})
+
+test('主会话活动消息按连续段分组且不破坏普通回复', () => {
+  const replyA = {id: 'reply-a', role: 'assistant', metadata: {event: 'agent_message'}, content: '回复 A'}
+  const commandCall = {id: 'command-call', role: 'tool', metadata: {event: 'command_call'}}
+  const commandResult = {id: 'command-result', role: 'tool', metadata: {event: 'command_result'}}
+  const imageView = {id: 'image-view', role: 'tool', metadata: {event: 'image_view'}}
+  const replyB = {id: 'reply-b', role: 'assistant', metadata: {event: 'agent_message'}, content: '回复 B'}
+  const tool = {id: 'tool', role: 'tool', content: '工具结果'}
+
+  const rows = groupActivityTimeline([replyA, commandCall, commandResult, imageView, replyB, tool])
+
+  assert.deepEqual(rows.map(row => (
+    row.type === 'activity'
+      ? ['activity', row.items.map(item => item.id)]
+      : [row.type, row.item.id]
+  )), [
+    ['item', 'reply-a'],
+    ['activity', ['command-call', 'command-result']],
+    ['activity', ['image-view']],
+    ['item', 'reply-b'],
+    ['activity', ['tool']],
+  ])
 })

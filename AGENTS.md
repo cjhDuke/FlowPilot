@@ -17,7 +17,7 @@ FlowPilot 是本地优先的多 Agent 代码工作台：FastAPI 在本机提供 
 | 并行与协作 | `backend/parallel.py`、`parallel_git.py`、`parallel_planner.py`、`workflow_templates.py`、`policy_resolver.py`、`pty_manager.py`、`collab_hub.py` | 多 Worktree 并行开发、集成与返工、模板策略、实时终端、Diff 批注和人工决策。 |
 | 文档工作流 | `backend/engine.py`、`planner.py`、`agents.py`、`document_tools.py`、`office_documents.py`、`providers.py`、`key_store.py` | 保留的 DAG 工具、文档解析、结构化评审、模型协议和 DPAPI 密钥存储；新增工具需同步目录与测试。 |
 | 维护与恢复 | `backend/maintenance.py`、`scripts/recovery.py`、`scripts/release_check.py` | 备份、诊断脱敏、白名单清理、恢复演练与发布一致性检查。 |
-| 前端 | `frontend/dist/`、`frontend/workbench/`、`frontend/collab-flow/` | `frontend/dist/` 是实际静态根目录；`shell.js` 组装当前导航与页面，`unify.css` 是最后加载的全局玻璃材质层，外层独立模块直接维护，工作台和协作流图由源码构建。 |
+| 前端 | `frontend/dist/`、`frontend/workbench/`、`frontend/collab-flow/` | `frontend/dist/` 是实际静态根目录；`shell.js` 组装当前导航与页面，`shell.css` / `controls.css` / `motion.css` 与各页面样式维护天空透底与轻度 Glisse 液态玻璃体系，`press.js` / `sheet-motion.js` 负责果冻与喇叭形动效，工作台和协作流图由源码构建。 |
 | 桌面与脚本 | `desktop/FlowPilot.cs`、`desktop/host.py`、`scripts/` | 桌面壳启动本地服务；`setup.ps1`、`dev.ps1`、`build.ps1`、`preview.ps1` 负责环境、开发和隔离预览。 |
 | 测试与文档 | `backend/tests/`、`frontend/*.test.mjs`、`docs/` | pytest、Node 测试、浏览器/桌面冒烟，以及架构、UI、权限、迁移和协作规范。 |
 
@@ -29,12 +29,12 @@ FlowPilot 是本地优先的多 Agent 代码工作台：FastAPI 在本机提供 
 - **密钥与授权**：模型、CLI 第三方 API 和 GitHub 凭据使用 Windows DPAPI 保存，不得在接口、页面、日志或仓库中返回明文。外部模型/CLI、代码写入、命令执行、Commit、Push 和合并都必须经过明确的用户确认，并绑定实际范围或确认摘要。
 - **契约与状态**：请求和持久化对象使用 Pydantic 或集中模型严格校验；状态使用有限枚举。写操作应支持幂等键或操作编号，冲突时拒绝静默覆盖；失败、取消、阻塞和未验证必须如实记录，不能伪造成功或测试通过。
 - **SQLite 并发**：使用 `sqlite_runtime.connect` 和 `short_transaction` / `release_write_transaction`，避免长事务持有写锁。数据库忙超时与锁错误应保留具体操作和可执行的恢复提示。
-- **Git 安全**：Git 子进程使用参数数组和 `shell=False`，路径与引用必须校验。写前检查脏工作树、锁定和未完成 Git 操作；禁止擅自强推、reset、覆盖历史或清理非本任务 Worktree。共享 `.venv`、`node_modules` 联接在删除时只能解除链接，不能删除目标目录。
+- **Git 安全**：Git 子进程使用参数数组和 `shell=False`，路径与引用必须校验。写前检查脏工作树、锁定和未完成 Git 操作；禁止擅自强推、reset、覆盖历史或清理非本任务 Worktree。删除 Worktree 时，未提交的已跟踪改动始终禁止；未跟踪或忽略内容须先展示清理范围与风险，并用内容快照令牌确认一次，确认后内容变化须重新提示。共享 `.venv`、`node_modules` 联接在删除时只能解除链接，不能删除目标目录。
 - **多 PR 集成安全**：每条待处理 PR 使用独立工作树，不同 PR 的文件、测试和会话互不共用；每个仓库/目标分支使用一个长期集成工作树顺序合入。验收合并前必须重新同步目标分支，并核对已验证目录树、PR 头提交、当前批次归属和仓库锁；目标分支变化后不得沿用旧验证。只有确认合入或明确放弃且任务空闲、没有未保存改动时才能清理工作树，清理前保存恢复引用并保留分支、提交和会话记录。
 - **验证可追溯**：候选修改、检查、独立审查和人工接受绑定当前提交与内容；代码或基线变化后旧证据必须失效。缺少必选检查、环境阻塞或结果过期时不得接受；Change 修改与验收成功不等于已合并或已发布。
 - **工作流与交接**：文档 DAG 保存或执行前必须通过 `compile_graph`；Agent 间使用明确的数据结构交接，不拼接无限制聊天历史。任务派发写清 scope、权限、限制和验收边界。
 - **模块边界**：各领域负责自身校验、持久化和状态转换，跨模块通过领域服务或适配器交互，不直接读写内部表。GitHub、CLI、模型和外部存储放在可替换适配层后；新能力优先独立模块或清晰扩展点。
-- **前端边界**：不要清空或整体覆盖 `frontend/dist/`。外层独立脚本直接在该目录维护；修改 `frontend/workbench/` 或 `frontend/collab-flow/` 后运行 `npm run build`，不手改生成目录 `frontend/dist/workbench/` 及生成的 `collab-flow.js/css`。界面与控件遵循 `docs/UI-STANDARD.md`：玻璃令牌与全局兜底集中在最后加载的 `frontend/dist/unify.css`（使用 `--ui-glass-*` / `--ui-btn-*` 与 `.fp-glass-*`，不写大片纯白或扁平纯色，不隐藏 `.lg-drawn` 或覆盖 `--lg-rim`）；分段控件、搜索框和下拉分别复用 Glisse `SegmentedControl`、`SearchField` 与 `controls.js` 的 `Choice`，页面样式只负责布局尺寸，不重绘组件轨道、滑块或内层输入框；`frontend/dist/vendor/glisse.js` 由 `node frontend/vendor-glisse.cjs` 生成，禁止直接修改。
+- **前端边界**：不要清空或整体覆盖 `frontend/dist/`。外层独立脚本直接在该目录维护；修改 `frontend/workbench/` 或 `frontend/collab-flow/` 后运行 `npm run build`，不手改生成目录 `frontend/dist/workbench/` 及生成的 `collab-flow.js/css`。界面与控件遵循 `docs/UI-STANDARD.md`：采用 PR #157 经典天空透底（`.fp-sky`）与轻度 Glisse 液态玻璃视觉体系（不铺不透明纯白遮盖天空背景，不隐藏 `.lg-drawn` 或覆盖 `--lg-rim`）；分段控件、搜索框和下拉分别复用 Glisse `SegmentedControl`、`SearchField` 与 `controls.js` 的 `Choice`，页面样式须排除 `:not([class*="lg-"])` 以免形成双框；统一天空玻璃勾选框在 `controls.css` 定义，全站果冻与喇叭形弹窗动效由 `motion.css`、`press.js` 与 `sheet-motion.js` 维护；`frontend/dist/vendor/glisse.js` 由 `node frontend/vendor-glisse.cjs` 生成，禁止直接修改。
 
 ## 协作规范
 
@@ -60,7 +60,7 @@ FlowPilot 是本地优先的多 Agent 代码工作台：FastAPI 在本机提供 
 3. 独立审查与项目 checks 必须验证 PR 头提交；新提交会使旧审查/检查失效，需重跑受影响项。必选检查失败或证据不完整时不得进入合并。
 4. 集成前同步最新目标分支，只在授权范围内使用仓库约定的 Merge/Rebase。冲突必须保留可恢复状态，解决后重跑验证，再普通合并；禁止 force-push 或改写共享历史。
 5. PR 就绪后由授权集成者或冲突合并 Agent 完成合并，更新需求为已完成并回写 Issue。PR、分支和 Worktree 清理需要明确授权，清理前检查运行、锁定和未提交状态。
-6. 批量处理远端 PR 时允许按需创建独立冲突工作树并并行准备，但最终验收与合入必须串行；并行准备不得占用最终集成锁。合入一条 PR 后，尚未处理的 PR 必须针对新的目标分支重新验证。
+6. 批量处理远端 PR 时，同一仓库同一时间只允许一个冲突执行轮次进入 Agent 修改、测试、推送或验收合并；同批次后续 PR 与同仓库其他批次排队等待。只有当前 PR 合并完成且目标分支更新后，下一条才能开始并基于最新目标分支重新验证。只读准备可按需并行，但不得并行测试或占用最终集成锁。
 
 ## 验证方式
 
@@ -95,6 +95,33 @@ npm run smoke:guide
 ```
 
 新增或修改 API、状态转换、Git 操作、权限边界、Agent 路由和前端交互时必须补充对应测试。外部 GitHub、模型和 CLI 调用在自动化测试中使用 mock/fake，不依赖真实密钥和公网。纯文档改动至少验证 Markdown 链接、图片和源码路径；若改变文档中的命令或环境要求，应实际执行受影响命令。
+
+### 冲突处理最低验证规则
+
+- 冲突处理 Agent 根据待合并改动、冲突内容和真实依赖关系自主选择测试文件、具体用例及必要的构建或静态检查，不维护源码到测试的固定映射。测试用例必须动态选择，不能因为同文件还有一个无关用例就运行整份文件。
+- 仅文档冲突时跳过功能测试，核对路径、链接和源码引用即可。
+- 无净改动（合并结果目录树与目标基线一致）或仅文档改动时直接按规则跳过功能测试并记录原因，不调用选测 Agent，也不跑全量套件；无文件冲突但存在源码改动时，必须调用只读「仅选测」Agent，Agent 只返回选测 JSON，不修改工作区、不执行测试。
+- 无冲突源码改动至少验证受影响模块；源码冲突至少验证冲突模块及相关功能；跨模块冲突补充集成测试；涉及公共接口、核心逻辑或影响范围不清时扩大范围，必要时执行全量测试。
+- 缺少对应自动化测试时，从下表选择构建或静态检查补充，并明确标记无法覆盖的运行时行为。
+- 每个 pytest 或 Node 用例在 `checks` 单独列一项，填写实际的 `selector`，并在 `coverage` 引用对应 ID。`integration` 和 `broad` 范围必须在真实集成用例上标记 `"integration": true`，说明验证的模块交互。
+- Agent 产出的选测清单是本轮规则下限的直接证据。FlowPilot 校验路径覆盖、具体用例存在性和标准命令白名单；Agent 可以补充，不能删减、改名规避、跳过或弱化既有必跑项。
+- Agent 清单缺失或无效时先补选一次，仍无效标记选测失败/验证受阻，不自动回退全量，也不能判定通过；重试时丢弃尚未通过校验的旧选测项，已进入验证的必跑项继续保留。全量测试仅在 Agent 明确判断需要或用户显式要求时执行。
+- Agent 修复代码后会产生新的改动，FlowPilot 必须重新计算最低范围；保留原必跑项，并为新改动补充测试，不能沿用旧清单直接放行。
+- 新增失败必须修复；main 上已有的失败单独记录、判断，能安全修复的也要顺手在当前 PR 修复，无法安全修复的再按既有链路转待办；依赖、程序、配置等环境异常标记为验证受阻，不能算作测试通过。
+- 修复后重新执行仍保留并动态补充的完整必跑清单；通过后才进入集成、推送或合并。
+
+标准测试与检查入口：
+
+| 目的 | 命令 | 目录或范围 |
+| --- | --- | --- |
+| Python 单元/集成测试 | `.\.venv\Scripts\python.exe -m pytest -q` | `backend/tests/`，优先精确到 `文件::用例` |
+| 前端单元测试 | `node --test` | `frontend/*.test.mjs` |
+| 项目 JavaScript 测试入口 | `npm test` | `package.json` 中 `scripts.test` 覆盖的测试 |
+| 前端及资源构建 | `npm run build` | `frontend/workbench/`、`frontend/collab-flow/` 及静态资源 |
+| Python 静态编译检查 | `.\.venv\Scripts\python.exe -m compileall -q backend` | 后端源码，仅用于缺少测试时的补充 |
+| 浏览器与桌面冒烟 | `npm run smoke`、`npm run smoke:guide`、`.\desktop\smoke.ps1` | 受影响界面或桌面壳 |
+
+命令白名单来自目标基线本文件中的标准入口。若只声明了 `npm test`，仅允许对基线和候选中一致、直接调用 `node --test` 的单一路径模式做范围内的精确选测；FlowPilot 不接受 Agent 临时拼接任意 shell 命令。具体用例、检查组合和是否需要全量套件由冲突处理 Agent 按本轮事实决定。
 
 ## 增量维护
 

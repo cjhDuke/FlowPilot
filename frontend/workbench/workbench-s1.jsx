@@ -3,6 +3,7 @@ import * as runtime from 'react/jsx-runtime'
 import * as dom from 'react-dom'
 import { createGlisse } from '/vendor/glisse.js'
 import { createControls } from '/controls.js'
+import { createJellyCollapse } from '/sheet-motion.js'
 import { FlowWorkbench } from './flow-workbench.jsx'
 import { Changes } from './changes.jsx'
 import { Checklist } from './checklist.jsx'
@@ -14,6 +15,7 @@ import { Maintenance } from './maintenance.jsx'
 const glass = createGlisse(React, runtime, dom)
 const { Glass, Button, SegmentedControl } = glass
 const { Choice } = createControls(React, glass, dom.createPortal, () => null)
+const JellyCollapse = createJellyCollapse(React)
 
 const API = '/api/workbench'
 const labels = {
@@ -613,19 +615,21 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
                 </button>
               </div>
             )}
-            {showRepoDetails && selected && (
-              <div className="tech-details-body" style={{ textAlign: 'left', marginTop: 10 }}>
-                <span>当前分支：{selected.branch || 'HEAD'}</span>
-                <span>根目录：{selected.root}</span>
-                <span>HEAD：{selected.head || '未知'}</span>
-                <span>变更：{selected.changes?.join('、') || '无'}</span>
-                {selected.error && <span className="fp-error">{selected.error}</span>}
-                <Checklist key={selected.id} repoId={selected.id} token={token} call={call} />
-                <div style={{ marginTop: 6 }}>
-                  <Button size="sm" onClick={() => unbind(selected.id)} disabled={busy}>解除绑定</Button>
+            <JellyCollapse open={Boolean(showRepoDetails && selected)}>
+              {selected && (
+                <div className="tech-details-body" style={{ textAlign: 'left', marginTop: 10 }}>
+                  <span>当前分支：{selected.branch || 'HEAD'}</span>
+                  <span>根目录：{selected.root}</span>
+                  <span>HEAD：{selected.head || '未知'}</span>
+                  <span>变更：{selected.changes?.join('、') || '无'}</span>
+                  {selected.error && <span className="fp-error">{selected.error}</span>}
+                  <Checklist key={selected.id} repoId={selected.id} token={token} call={call} />
+                  <div style={{ marginTop: 6 }}>
+                    <Button size="sm" onClick={() => unbind(selected.id)} disabled={busy}>解除绑定</Button>
+                  </div>
                 </div>
-              </div>
-            )}
+              )}
+            </JellyCollapse>
           </div>
 
       {/* Main Liquid Glass Card — 1:1 aesthetic with original FlowPilot Home */}
@@ -792,7 +796,7 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
               </div>
             )}
 
-            {filePickerOpen && selected && (requiresFiles || advancedOpen || files.length > 0) && (
+            <JellyCollapse open={Boolean(filePickerOpen && selected && (requiresFiles || advancedOpen || files.length > 0))}>
               <div className="file-drawer">
                 <div className="file-drawer-top">
                   <input
@@ -834,9 +838,9 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
                   {filteredFiles.length === 0 && <span style={{ fontSize: 12, color: 'var(--muted)' }}>没有匹配文件</span>}
                 </div>
               </div>
-            )}
+            </JellyCollapse>
 
-            {advancedOpen && (
+            <JellyCollapse open={advancedOpen}>
               <div className="adv-panel">
                 <label>
                   验收要求（可选，留空自动补全）
@@ -853,7 +857,7 @@ export function Workbench({ initialTaskId, onHome, embedded = false }) {
                 </div>
                 {diag && <div className="adv-meta">诊断结果：{diag.report_valid ? '通信正常' : (diag.reason || '异常')}</div>}
               </div>
-            )}
+            </JellyCollapse>
 
             {selected && started && !currentToolReady && (
               <div className="fp-tool-help" role="status">

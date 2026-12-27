@@ -3,12 +3,14 @@ import { createGlisse } from '/vendor/glisse.js'
 import * as runtime from 'react/jsx-runtime'
 import * as dom from 'react-dom'
 import { createControls } from '/controls.js'
+import { createJellyCollapse } from '/sheet-motion.js'
 import { Review } from './review.jsx'
 import { PeerReview } from './peer-review.jsx'
 
 const glass = createGlisse(React, runtime, dom)
 const { Button } = glass
 const { Choice } = createControls(React, glass, dom.createPortal, () => null)
+const JellyCollapse = createJellyCollapse(React)
 
 const activeStatuses = new Set(['running', 'cancelling', 'delivering', 'discarding'])
 const statusLabels = {
@@ -446,7 +448,7 @@ export function Changes({ token, repoId, call, files = [], prefill = null, initi
         </div>
       )}
 
-      {advancedOpen && (
+      <JellyCollapse open={advancedOpen}>
         <div className="adv-panel">
           <label>
             目标本地分支（留空自动生成）
@@ -457,7 +459,7 @@ export function Changes({ token, repoId, call, files = [], prefill = null, initi
             <input value={acceptance} onChange={(e) => setAcceptance(e.target.value)} placeholder="留空使用默认验收标准" />
           </label>
         </div>
-      )}
+      </JellyCollapse>
 
       <div className="fp-tools">
         <Choice

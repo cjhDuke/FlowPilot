@@ -42,7 +42,7 @@ test('Parallel component compiles, reuses Choice, has zero select tags, and cove
     write: false,
     format: 'esm',
     platform: 'browser',
-    external: ['/vendor/glisse.js', '/controls.js'],
+    external: ['/vendor/glisse.js', '/controls.js', '/sheet-motion.js'],
     loader: { '.jsx': 'jsx' },
   })
   assert.ok(res.outputFiles.length > 0, 'Compiles successfully with esbuild')

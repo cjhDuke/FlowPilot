@@ -1,4 +1,5 @@
 import {documentTypes,documentHint} from './documents.js'
+import {animateClothOpen,animateClothClose,getElementOriginRect} from './sheet-motion.js'
 
 // Use one glass surface for all options. The list lives outside scrolling
 // inspectors and retains focus on the trigger while navigating by keyboard.
@@ -13,11 +14,13 @@ export function createControls(React, glass, createPortal, ToolIcon) {
   const chevron=glyph('M6 9l6 6 6-6')
   function Choice({items,value,onValueChange,disabled=false,placeholder='请选择','aria-label':label,className='',
     onItemRemove}) {
-    const trigger=useRef(null), menu=useRef(null), id=useId()
+    const trigger=useRef(null), menu=useRef(null), id=useId(), closeSeq=useRef(0)
     const [index,setIndex]=useState(-1)
     const selected=items.findIndex(item=>item.value===value)
     const locked=disabled||!items.length
     const open=index>=0 && index<items.length && !locked
+    const [present,setPresent]=useState(open)
+    if(open&&!present)setPresent(true)
     const close=()=>setIndex(-1)
     const show=()=>setIndex(Math.max(selected,0))
     function choose(i){
@@ -69,6 +72,7 @@ export function createControls(React, glass, createPortal, ToolIcon) {
         else place()
       }
       place()
+      animateClothOpen(popup,{mode:'popover',originRect:getElementOriginRect(control)})
       const observer=new ResizeObserver(place)
       observer.observe(control)
       document.addEventListener('pointerdown',outside,true)
@@ -86,6 +90,18 @@ export function createControls(React, glass, createPortal, ToolIcon) {
       }
     },[open])
     useLayoutEffect(()=>{
+      const seq=++closeSeq.current
+      if(open||!present)return
+      const popup=menu.current, control=trigger.current
+      if(!popup||typeof popup.animate!=='function'){
+        setPresent(false)
+        return
+      }
+      animateClothClose(popup,{mode:'popover',originRect:getElementOriginRect(control),fill:'forwards'}).then(()=>{
+        if(closeSeq.current===seq)setPresent(false)
+      })
+    },[open,present])
+    useLayoutEffect(()=>{
       if(!open)return
       // Glass can insert a decorative layer before the option rows.
       const el=menu.current, row=document.getElementById(id+'-'+index)
@@ -101,7 +117,8 @@ export function createControls(React, glass, createPortal, ToolIcon) {
         'aria-activedescendant':open?id+'-'+index:undefined,disabled:locked,
         title:current,onKeyDown:keydown,onClick:open?close:show},
         h('span',{className:'choice-value'},h('span',null,current),chevron)),
-      open && createPortal(h(Glass,{ref:menu,id,role:'listbox','aria-label':label,className:'fp-options',
+      present && createPortal(h(Glass,{ref:menu,id,role:'listbox','aria-label':label,className:'fp-options',
+        'aria-hidden':!open||undefined,style:!open?{pointerEvents:'none'}:undefined,
         onMouseDown:e=>e.preventDefault()},
         ...items.map(({label:text,value:key,removable=true},i)=>h('div',{
           key,id:id+'-'+i,role:'option','aria-selected':i===selected,'data-highlight':i===index,

@@ -3,10 +3,12 @@ import { createGlisse } from '/vendor/glisse.js'
 import * as runtime from 'react/jsx-runtime'
 import * as dom from 'react-dom'
 import { createControls } from '/controls.js'
+import { createJellyCollapse } from '/sheet-motion.js'
 
 const glass = createGlisse(React, runtime, dom)
 const { Button } = glass
 const { Choice } = createControls(React, glass, dom.createPortal, () => null)
+const JellyCollapse = createJellyCollapse(React)
 
 const planStatusLabels = {
   draft: '草稿',
@@ -730,7 +732,7 @@ export function Parallel({ token, call, repo, onOpenChange, onSwitchSingle }) {
         </section>
       )}
 
-      {showCreateForm && (
+      <JellyCollapse open={showCreateForm}>
         <section className="glass-card fp-pl-create">
           <div className="fp-pl-section-head">
             <h3>新建并行需求</h3>
@@ -840,7 +842,7 @@ export function Parallel({ token, call, repo, onOpenChange, onSwitchSingle }) {
             </div>
           </form>
         </section>
-      )}
+      </JellyCollapse>
 
       {selectedPlanId && !planDetail && (
         <p className="fp-pl-subtle">正在加载方案详情…</p>

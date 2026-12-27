@@ -83,29 +83,30 @@ export function useUiSettings(React) {
 }
 
 export function createUnifiedSettings(React, glass, ModelSettingsComponent) {
-  const {createElement: h, useEffect} = React
+  const {createElement: h, useEffect, useRef} = React
   const {Modal} = glass
 
   return function UnifiedSettings({open, onClose, models, onModelSave}) {
+    const hasOpenedRef = useRef(Boolean(open))
+    if (open) hasOpenedRef.current = true
+
     useEffect(() => {
       if (open && models && !models.draft && models.active) {
         models.edit(models.active)
       }
     }, [open, models?.draft, models?.active])
 
-    if (!open) return null
-
     return h(Modal, {
       className: 'fp-dialog model-settings unified-settings-dialog',
       size: 'lg',
-      open: true,
+      open: Boolean(open),
       title: '模型与密钥',
       dismissible: true,
       closeButton: true,
       onOpenChange: (v) => { if (!v) onClose && onClose() },
       footer: null
     },
-      h('div', {className: 'unified-settings-content'},
+      hasOpenedRef.current && h('div', {className: 'unified-settings-content'},
         h('p', {className: 'unified-settings-subtitle'}, '配置模型供应商、接口密钥与启用模型。'),
         ModelSettingsComponent
           ? h(ModelSettingsComponent, {models, onSave: onModelSave, close: onClose})

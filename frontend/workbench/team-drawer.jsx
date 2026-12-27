@@ -1,4 +1,5 @@
 import React, { useState } from 'react'
+import { useAnimatedPresence } from '/sheet-motion.js'
 
 export function TeamDrawer({ open, onClose, cliAgents = [], token, call, Choice, glass, onRefresh, onToast }) {
   const [addingCustom, setAddingCustom] = useState(false)
@@ -7,8 +8,9 @@ export function TeamDrawer({ open, onClose, cliAgents = [], token, call, Choice,
   const [customArgs, setCustomArgs] = useState('')
   const [customInputType, setCustomInputType] = useState('stdin')
   const [testingId, setTestingId] = useState('')
+  const { present, exiting, ref: drawerRef, backdropRef } = useAnimatedPresence(React, open, { mode: 'drawer-right' })
 
-  if (!open) return null
+  if (!present) return null
 
   const GlassComponent = (({ className, children, onClick }) => (
     <div className={`fp-drawer team-drawer ${className || ''}`} onClick={onClick}>
@@ -139,8 +141,13 @@ export function TeamDrawer({ open, onClose, cliAgents = [], token, call, Choice,
   ]
 
   return (
-    <div className="fp-drawer-backdrop" onClick={onClose}>
-      <div className="fp-drawer team-drawer" onClick={e => e.stopPropagation()}>
+    <div
+      ref={backdropRef}
+      className="fp-drawer-backdrop"
+      style={exiting ? { pointerEvents: 'none' } : undefined}
+      onClick={onClose}
+    >
+      <div ref={drawerRef} className="fp-drawer team-drawer" onClick={e => e.stopPropagation()}>
         <div className="drawer-header">
           <div className="drawer-title-wrap">
             <h2>Agent 团队配置</h2>

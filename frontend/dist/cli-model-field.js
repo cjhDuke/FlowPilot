@@ -1,14 +1,34 @@
 // Model identifiers can be long provider routes. Keep free text available even
 // when a CLI has no readable catalog.
 export function createCliModelField(React) {
-  const {createElement:h, useState, useId} = React
+  const {createElement:h, useState, useId, useRef, useEffect} = React
   return function CliModelField({
     label='模型', models=[], value='', onChange, placeholder='留空跟随 CLI 默认',
     maxLength, onOpen, onRefresh, refreshing=false,
   }) {
     const [open,setOpen] = useState(false)
     const [filter,setFilter] = useState('')
+    const rootRef = useRef(null)
     const id = useId()
+    useEffect(() => {
+      if (!open) return undefined
+      const onPointerDown = e => {
+        if (!rootRef.current?.contains(e.target)) setOpen(false)
+      }
+      const onKeyDown = e => {
+        if (e.key === 'Escape') {
+          e.preventDefault()
+          e.stopPropagation()
+          setOpen(false)
+        }
+      }
+      document.addEventListener('pointerdown', onPointerDown, true)
+      document.addEventListener('keydown', onKeyDown, true)
+      return () => {
+        document.removeEventListener('pointerdown', onPointerDown, true)
+        document.removeEventListener('keydown', onKeyDown, true)
+      }
+    }, [open])
     const options = models.filter(name=>name.toLowerCase().includes(filter.trim().toLowerCase()))
     const select = name => {onChange(name);setFilter('');setOpen(false)}
     const toggleOpen = () => {
@@ -17,7 +37,7 @@ export function createCliModelField(React) {
       setOpen(next)
       if (next && onOpen) onOpen()
     }
-    return h('div',{className:'cli-model-field'},
+    return h('div',{ref:rootRef,className:'cli-model-field'},
       h('div',{className:'cli-model-label'},
         h('label',{htmlFor:id},label),
         h('span',{style:{display:'inline-flex',gap:'10px',alignItems:'center'}},

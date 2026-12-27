@@ -2,9 +2,11 @@ import React, { useCallback, useEffect, useState } from 'react'
 import * as runtime from 'react/jsx-runtime'
 import * as dom from 'react-dom'
 import { createGlisse } from '/vendor/glisse.js'
+import { createJellyCollapse } from '/sheet-motion.js'
 
 const glass = createGlisse(React, runtime, dom)
 const { Button } = glass
+const JellyCollapse = createJellyCollapse(React)
 
 function formatBytes(bytes) {
   const n = Number(bytes || 0)
@@ -267,7 +269,7 @@ export function Maintenance({ token, call, onBack }) {
                 </div>
               )}
 
-              {showBackupsList && (
+              <JellyCollapse open={showBackupsList}>
                 <div className="fp-maint-sublist">
                   <h5>历史与升级前备份</h5>
                   {backupsList.length > 0 ? backupsList.map((b) => (
@@ -280,7 +282,7 @@ export function Maintenance({ token, call, onBack }) {
                     <div className="fp-maint-muted">暂无历史备份记录</div>
                   )}
                 </div>
-              )}
+              </JellyCollapse>
             </div>
 
             <div className="fp-maint-card">

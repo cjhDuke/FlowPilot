@@ -4,6 +4,7 @@ import {commitBranchContext, foldMergedTracks, focusKeepingBranch, graphGeometry
 import {connectionFor} from './model-profiles.js'
 import {createGitHubPR} from './github-pr.js'
 import {ciMeta, ciState, ciSummaryText} from './ci-status.js'
+import {createJellyCollapse, useAnimatedPresence} from './sheet-motion.js'
 
 const STATUS = {
   developing: {label: '开发中', tone: 'doing'},
@@ -43,6 +44,27 @@ const TOPOLOGY_CACHE_TTL = 30_000
 const TOPOLOGY_CACHE = new Map()
 const LANE_WIDTH = 18
 const ROW_HEIGHT = 46
+
+export function createGitViewStore() {
+  let state = {
+    open: false,
+    anchor: {left: 16, top: 70, bottom: null, maxHeight: '720px'},
+  }
+  const listeners = new Set()
+  return {
+    get: () => state,
+    set: next => {
+      const resolved = typeof next === 'function' ? next(state) : next
+      if (!resolved || (resolved.open === state.open && resolved.anchor === state.anchor)) return
+      state = resolved
+      for (const listener of listeners) listener(state)
+    },
+    subscribe: listener => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+  }
+}
 const SYNC_DIRECTION_ITEMS = [
   {value: 'both', label: '自动同步（推荐）'},
   {value: 'remote-to-local', label: '仅拉取远端更新'},
@@ -105,6 +127,48 @@ export function ignoreCandidateFiles(files = []) {
     && file.path && file.path !== '.gitignore')
 }
 
+export function gitTreeErrorDetail(problem) {
+  if (problem && typeof problem === 'object'
+      && (typeof problem.code === 'string' || 'requires_confirmation' in problem)) {
+    return problem
+  }
+  const values = [problem?.detail, problem?.message]
+  for (const value of values) {
+    if (value && typeof value === 'object') return value
+    if (typeof value !== 'string' || !value.trim().startsWith('{')) continue
+    try {
+      const parsed = JSON.parse(value)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed
+    } catch {
+      // Non-JSON messages are ordinary errors.
+    }
+  }
+  return null
+}
+
+export function parseWorktreeDeleteConfirmation(detail) {
+  detail = gitTreeErrorDetail(detail)
+  if (detail?.code !== 'worktree_delete_confirmation_required' || !detail.confirmation) {
+    return null
+  }
+  return detail.confirmation
+}
+
+export function worktreeBatchDeleteConfirmations(detail) {
+  detail = gitTreeErrorDetail(detail)
+  if (detail?.code !== 'worktree_delete_confirmation_required'
+      || !Array.isArray(detail.items)) {
+    return []
+  }
+  return detail.items.filter(item => item?.path && item?.confirmation?.token)
+}
+
+export function worktreeBatchConfirmationTokens(items = []) {
+  return Object.fromEntries((items || [])
+    .filter(item => item?.path && item?.confirmation?.token)
+    .map(item => [item.path, item.confirmation.token]))
+}
+
 function dateText(value) {
   if (!value) return ''
   const date = new Date(value)
@@ -145,6 +209,8 @@ function withRepo(repo, params = {}) {
 }
 
 function problemText(problem) {
+  const detail = gitTreeErrorDetail(problem)
+  if (typeof detail?.message === 'string' && detail.message.trim()) return detail.message
   return String(problem).replace(/^Error:\s*/, '')
 }
 
@@ -436,6 +502,7 @@ function statusLabel(status) {
 
 export function createGitTree(React, glass, request, Choice) {
   const {createElement: h, useCallback, useEffect, useMemo, useRef, useState} = React
+  const JellyCollapse = createJellyCollapse(React)
   const {Button, Input, Modal, SearchField, SegmentedControl} = glass
   const GitHubPR = createGitHubPR(React, glass, request, Choice)
   const glyph = path => h('svg', {viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
@@ -455,6 +522,56 @@ export function createGitTree(React, glass, request, Choice) {
       h('circle', {cx: 5, cy: 12, r: 1.65}), h('circle', {cx: 12, cy: 12, r: 1.65}), h('circle', {cx: 19, cy: 12, r: 1.65})),
   }
   const btn = (label, onClick, props = {}) => h(Button, {type: 'button', onClick, ...props}, label)
+
+  function useGitViewStore(store) {
+    const [state, setState] = useState(() => store.get())
+    useEffect(() => store.subscribe(setState), [store])
+    return state
+  }
+
+  function GitViewTrigger({store, label, adjusted, onToggle}) {
+    const state = useGitViewStore(store)
+    return btn(label, event => onToggle?.(event?.currentTarget), {
+      size: 'sm',
+      className: 'gt-view-trigger' + (adjusted ? ' gt-filter-on' : ''),
+      icon: icons.sliders,
+      'aria-expanded': state.open,
+      title: '统一设置关注分支、提交范围和拓扑精简',
+    })
+  }
+
+  function GitViewPanel({store, renderContent}) {
+    const state = useGitViewStore(store)
+    useEffect(() => {
+      if (!state.open) return undefined
+      function close(event) {
+        if (event.target.closest?.('.gt-view-panel, .gt-view-trigger')) return
+        store.set(current => ({...current, open: false}))
+      }
+      function key(event) {
+        if (event.key === 'Escape') store.set(current => ({...current, open: false}))
+      }
+      document.addEventListener('pointerdown', close)
+      document.addEventListener('keydown', key)
+      return () => {
+        document.removeEventListener('pointerdown', close)
+        document.removeEventListener('keydown', key)
+      }
+    }, [state.open, store])
+    if (!state.open) return null
+    const anchor = state.anchor
+    return h('div', {
+      className: 'gt-view-panel',
+      style: {
+        left: `${anchor.left}px`,
+        top: anchor.top == null ? undefined : `${anchor.top}px`,
+        bottom: anchor.bottom == null ? undefined : `${anchor.bottom}px`,
+        maxHeight: anchor.maxHeight,
+      },
+      role: 'dialog',
+      'aria-label': 'Git 树视图设置',
+    }, renderContent())
+  }
 
   function RefBadge({item, current}) {
     return h('span', {className: `git-ref ${item.group}${current ? ' current' : ''}`,
@@ -791,6 +908,27 @@ export function createGitTree(React, glass, request, Choice) {
     forkReady = false, prNeedsUpstream = false, onOpenForkSync}) {
     const [expanded, setExpanded] = useState(new Set())
     const [panel, setPanel] = useState(false)
+    const cardsMotion = useAnimatedPresence(React, panel, {mode: 'popover'})
+    useEffect(() => {
+      if (!panel) return undefined
+      const onPointerDown = event => {
+        if (event.target?.closest?.('.gt-cards, .gt-cards-trigger')) return
+        setPanel(false)
+      }
+      const onKeyDown = event => {
+        if (event.key === 'Escape') {
+          event.preventDefault()
+          event.stopPropagation()
+          setPanel(false)
+        }
+      }
+      document.addEventListener('pointerdown', onPointerDown, true)
+      document.addEventListener('keydown', onKeyDown, true)
+      return () => {
+        document.removeEventListener('pointerdown', onPointerDown, true)
+        document.removeEventListener('keydown', onKeyDown, true)
+      }
+    }, [panel])
     const [expandedCard, setExpandedCard] = useState('')
     const [camera, setCamera] = useState({left: 0, top: 0, zoom: 1})
     const {left, top, zoom} = camera
@@ -1148,14 +1286,15 @@ export function createGitTree(React, glass, request, Choice) {
             'aria-label': `更多分支操作 ${lane.branch}`, title: '更多分支操作',
             onClick: () => setExpandedCard(current => current === lane.branch ? '' : lane.branch),
           }, '更多')),
-        expandedCard === lane.branch && h('div', {className: 'gt-card-more-actions'},
-          btn('Push 到远端', () => onPush?.(lane), {size: 'sm',
-            title: '推送当前分支到远端'}),
-          data.remote && btn(prLabel, prAction, {size: 'sm'}),
-          forkReady && btn('Fork 同步', () => onOpenForkSync?.(lane.branch), {size: 'sm',
-            title: '将上游仓库同步到个人 Fork（upstream → origin），仅快进，不强推'}),
-          btn('编辑', () => onEdit(lane), {size: 'sm', title: lane.note || '编辑负责人、状态与备注'}),
-          !main && btn('删除', () => onManage(lane, 'delete'), {size: 'sm', className: 'gt-danger'})),
+        h(JellyCollapse, {open: expandedCard === lane.branch},
+          h('div', {className: 'gt-card-more-actions'},
+            btn('Push 到远端', () => onPush?.(lane), {size: 'sm',
+              title: '推送当前分支到远端'}),
+            data.remote && btn(prLabel, prAction, {size: 'sm'}),
+            forkReady && btn('Fork 同步', () => onOpenForkSync?.(lane.branch), {size: 'sm',
+              title: '将上游仓库同步到个人 Fork（upstream → origin），仅快进，不强推'}),
+            btn('编辑', () => onEdit(lane), {size: 'sm', title: lane.note || '编辑负责人、状态与备注'}),
+            !main && btn('删除', () => onManage(lane, 'delete'), {size: 'sm', className: 'gt-danger'}))),
         h('div', {className: 'gt-card-owner', title: lane.note || '负责人、状态与备注'},
           h('span', null, lane.agent ? `${lane.agent} · ` : '', statusLabel(lane.status)),
           lane.note && h('small', null, lane.note)))
@@ -1206,7 +1345,7 @@ export function createGitTree(React, glass, request, Choice) {
           expanded.size > 0 && btn('收起连续提交', () => setExpanded(new Set()), {size: 'sm'}),
           page.truncated && !filtered && btn(loading ? '加载中…' : '更早提交',
             () => loadMore(), {disabled: loading, size: 'sm'}),
-          btn('分支与工作树', () => setPanel(!panel), {icon: icons.branch, 'aria-expanded': panel})),
+          btn('分支与工作树', () => setPanel(!panel), {className: 'gt-cards-trigger', icon: icons.branch, 'aria-expanded': panel})),
         error && h('p', {className: 'git-error'}, error),
         h('div', {className: 'gt-viewport', ref: viewport,
           onPointerDown: e => {
@@ -1305,7 +1444,8 @@ export function createGitTree(React, glass, request, Choice) {
       preview.reason && h('p', {className: 'git-op-warning'}, preview.reason),
       previewError && h('p', {className: 'git-error', role: 'alert'}, previewError),
       previewBusy && h('p', {className: 'gt-virtual-busy'}, '正在执行 Git 操作…')),
-      panel && h('div', {className: 'gt-cards', role: 'region', 'aria-label': '分支与工作树'},
+      cardsMotion.present && h('div', {ref: cardsMotion.ref, className: 'gt-cards', role: 'region', 'aria-label': '分支与工作树',
+        style: cardsMotion.exiting ? {pointerEvents: 'none'} : undefined},
         h('div', {className: 'gt-cards-head'},
           h('div', null,
             h('strong', null, '分支与工作树'),
@@ -1447,6 +1587,11 @@ export function createGitTree(React, glass, request, Choice) {
     const [createStart, setCreateStart] = useState('')
     const [createName, setCreateName] = useState('')
     const [menu, setMenu] = useState(null)
+    const lastMenuRef = useRef(menu)
+    if (menu) lastMenuRef.current = menu
+    const activeMenu = menu || lastMenuRef.current
+    const menuOriginRect = activeMenu ? {left: activeMenu.x, top: activeMenu.y, width: 16, height: 16} : undefined
+    const contextMenuMotion = useAnimatedPresence(React, !!menu, {mode: 'popover', originRect: menuOriginRect})
     const [commitOpen, setCommitOpen] = useState(false)
     const [commitForm, setCommitForm] = useState({path: '', message: '', selected: []})
     const [commitFiles, setCommitFiles] = useState([])
@@ -1480,7 +1625,8 @@ export function createGitTree(React, glass, request, Choice) {
     const [cancellingJobId, setCancellingJobId] = useState('')
     const [worktreeSelected, setWorktreeSelected] = useState([])
     const [batchDeleteOpen, setBatchDeleteOpen] = useState(false)
-    const [batchDeleteForce, setBatchDeleteForce] = useState(false)
+    const [worktreeDeleteConfirmation, setWorktreeDeleteConfirmation] = useState(null)
+    const [batchDeleteConfirmations, setBatchDeleteConfirmations] = useState([])
     const [batchDeleteBusy, setBatchDeleteBusy] = useState(false)
     const [batchDeleteError, setBatchDeleteError] = useState('')
     const seenFinishedJobs = useRef(new Set())
@@ -1492,7 +1638,7 @@ export function createGitTree(React, glass, request, Choice) {
     const [worktreeForm, setWorktreeForm] = useState({
       mode: 'branch', path: '', branch: '', base: data.main || '',
       start: data.main || data.head?.branch || 'HEAD', source: data.main || '', strategy: 'auto',
-      remote: 'origin', force: false,
+      remote: 'origin',
     })
     const [integrateOpen, setIntegrateOpen] = useState(false)
     const [integrateSelected, setIntegrateSelected] = useState([])
@@ -1517,10 +1663,9 @@ export function createGitTree(React, glass, request, Choice) {
     const [picked, setPicked] = useState(null)
     const [pickedTarget, setPickedTarget] = useState('')
     const [pushForce, setPushForce] = useState(false)
-    const [viewOpen, setViewOpen] = useState(false)
-    const [viewAnchor, setViewAnchor] = useState({
-      left: 16, top: 70, bottom: null, maxHeight: '720px',
-    })
+    const viewStoreRef = useRef(null)
+    if (!viewStoreRef.current) viewStoreRef.current = createGitViewStore()
+    const viewStore = viewStoreRef.current
     const [foldMerged, setFoldMerged] = useState(readFoldMerged)
     const [collapseCommits, setCollapseCommits] = useState(
       () => readDisplayFlag(COLLAPSE_KEY, true))
@@ -1803,27 +1948,10 @@ export function createGitTree(React, glass, request, Choice) {
     }, [menu])
 
     useEffect(() => {
-      if (!viewOpen) return
-      function close(event) {
-        if (event.target.closest?.('.gt-view-panel, .gt-view-trigger')) return
-        setViewOpen(false)
-      }
-      function key(event) {
-        if (event.key === 'Escape') setViewOpen(false)
-      }
-      document.addEventListener('pointerdown', close)
-      document.addEventListener('keydown', key)
-      return () => {
-        document.removeEventListener('pointerdown', close)
-        document.removeEventListener('keydown', key)
-      }
-    }, [viewOpen])
-
-    useEffect(() => {
       if (active) return
       setMenu(null)
-      setViewOpen(false)
-    }, [active])
+      viewStore.set(current => ({...current, open: false}))
+    }, [active, viewStore])
 
     function toggleFocus(name, checked) {
       const next = new Set(focus)
@@ -1870,13 +1998,21 @@ export function createGitTree(React, glass, request, Choice) {
       const openAbove = spaceBelow < 360 && spaceAbove > spaceBelow
       const available = openAbove ? spaceAbove : spaceBelow
       const viewportCap = Math.min(520, Math.round(window.innerHeight * 0.68))
-      setViewAnchor({
+      const current = viewStore.get()
+      const nextAnchor = {
         left,
         top: openAbove ? null : rect.bottom + 8,
         bottom: openAbove ? window.innerHeight - rect.top + 8 : null,
         maxHeight: `${Math.max(180, Math.min(viewportCap, available))}px`,
+      }
+      viewStore.set({
+        open: !current.open,
+        anchor: current.open ? current.anchor : nextAnchor,
       })
-      setViewOpen(value => !value)
+    }
+
+    function closeView() {
+      viewStore.set(current => ({...current, open: false}))
     }
 
     function viewLabel() {
@@ -2136,8 +2272,10 @@ export function createGitTree(React, glass, request, Choice) {
         mode: 'branch', path: '', branch: '', base: data.main || '',
         start: branch || data.main || data.head?.branch || 'HEAD',
         source: data.main || '', strategy: 'auto',
-        remote: remotes.includes('origin') ? 'origin' : remotes[0] || 'origin', force: false,
+        remote: remotes.includes('origin') ? 'origin' : remotes[0] || 'origin',
       })
+      setWorktreeDeleteConfirmation(null)
+      setBatchDeleteConfirmations([])
       setActionError('')
       setWorktreeOpen(true)
     }
@@ -2146,7 +2284,9 @@ export function createGitTree(React, glass, request, Choice) {
       setWorktreeAction({kind, worktree})
       setBatchDeleteOpen(false)
       setBatchDeleteError('')
-      setWorktreeForm(old => ({...old, force: false,
+      setWorktreeDeleteConfirmation(null)
+      setBatchDeleteConfirmations([])
+      setWorktreeForm(old => ({
         source: worktree.base && worktree.base !== worktree.branch
           ? worktree.base : data.main || '', strategy: 'auto',
         remote: remotes.includes('origin') ? 'origin' : remotes[0] || 'origin'}))
@@ -3026,6 +3166,8 @@ export function createGitTree(React, glass, request, Choice) {
       setWorktreeSelected([])
       setBatchDeleteOpen(false)
       setBatchDeleteError('')
+      setBatchDeleteConfirmations([])
+      setWorktreeDeleteConfirmation(null)
     }, [repo])
 
     useEffect(() => {
@@ -3051,12 +3193,14 @@ export function createGitTree(React, glass, request, Choice) {
     }
 
     function toggleWorktreeSelected(targetPath, checked) {
+      setBatchDeleteConfirmations([])
       setWorktreeSelected(previous => checked
         ? (previous.includes(targetPath) ? previous : [...previous, targetPath])
         : previous.filter(item => item !== targetPath))
     }
 
     function toggleAllWorktrees(checked) {
+      setBatchDeleteConfirmations([])
       setWorktreeSelected(checked ? deletableWorktrees.map(item => item.path) : [])
     }
 
@@ -3065,7 +3209,8 @@ export function createGitTree(React, glass, request, Choice) {
       setWorktreeAction(null)
       setActionError('')
       setBatchDeleteError('')
-      setBatchDeleteForce(false)
+      setWorktreeDeleteConfirmation(null)
+      setBatchDeleteConfirmations([])
       setBatchDeleteOpen(true)
     }
 
@@ -3076,11 +3221,13 @@ export function createGitTree(React, glass, request, Choice) {
       setBatchDeleteError('')
       setActionError('')
       try {
+        const confirmations = worktreeBatchConfirmationTokens(batchDeleteConfirmations)
         const result = await request('/git/worktrees/delete/batch', 'POST', {
           repo,
           paths: selectedWorktrees.map(item => item.path),
-          force: batchDeleteForce,
+          confirmations,
         })
+        setBatchDeleteConfirmations([])
         const items = Array.isArray(result?.items) ? result.items : []
         const startedJobs = items
           .filter(item => item.ok && item.job?.job_id)
@@ -3104,6 +3251,12 @@ export function createGitTree(React, glass, request, Choice) {
         }
         if (!failures.length) setBatchDeleteOpen(false)
       } catch (problem) {
+          const confirmations = worktreeBatchDeleteConfirmations(problem)
+        if (confirmations.length) {
+          setBatchDeleteConfirmations(confirmations)
+          setBatchDeleteError('')
+          return
+        }
         setBatchDeleteError(problemText(problem))
       } finally {
         setBatchDeleteBusy(false)
@@ -3118,10 +3271,20 @@ export function createGitTree(React, glass, request, Choice) {
         setActionError('')
         try {
           const started = await request('/git/worktrees/delete/start', 'POST', {
-            repo, path: worktreeAction.worktree.path, force: worktreeForm.force,
+            repo,
+            path: worktreeAction.worktree.path,
+            confirmation_token: worktreeDeleteConfirmation?.token || '',
           })
+          setWorktreeDeleteConfirmation(null)
           setDeleteJobs(prev => [started, ...prev.filter(item => item.job_id !== started.job_id)])
         } catch (problem) {
+          const confirmation = parseWorktreeDeleteConfirmation(problem)
+          if (confirmation) {
+            setWorktreeDeleteConfirmation(confirmation)
+            setActionError('')
+            return
+          }
+          setWorktreeDeleteConfirmation(null)
           setActionError(problemText(problem))
         }
         return
@@ -3191,7 +3354,7 @@ export function createGitTree(React, glass, request, Choice) {
     }
 
     function contextMenu() {
-      if (!menu) return null
+      if (!contextMenuMotion.present || !activeMenu) return null
       const item = (label, action, danger = false) => h('button', {
         type: 'button', role: 'menuitem',
         className: 'gt-menu-item' + (danger ? ' danger' : ''),
@@ -3199,23 +3362,23 @@ export function createGitTree(React, glass, request, Choice) {
       }, label)
       let body = null
       let menuLabel = '操作菜单'
-      if (menu.type === 'commit') {
+      if (activeMenu.type === 'commit') {
         menuLabel = '提交操作菜单'
-        const commit = page.commits.find(row => row.sha === menu.sha)
+        const commit = page.commits.find(row => row.sha === activeMenu.sha)
         body = h(React.Fragment, null,
-          h('strong', {className: 'gt-menu-title'}, commit?.short || menu.sha.slice(0, 7)),
-          item('查看提交详情', () => onSelectCommit(menu.sha)),
-          item('从此提交新建分支', () => openCreate(menu.sha)),
-          item('Cherry-pick 到…', () => openPicked('cherry-pick', menu.sha)),
-          item('Revert 到…', () => openPicked('revert', menu.sha)),
+          h('strong', {className: 'gt-menu-title'}, commit?.short || activeMenu.sha.slice(0, 7)),
+          item('查看提交详情', () => onSelectCommit(activeMenu.sha)),
+          item('从此提交新建分支', () => openCreate(activeMenu.sha)),
+          item('Cherry-pick 到…', () => openPicked('cherry-pick', activeMenu.sha)),
+          item('Revert 到…', () => openPicked('revert', activeMenu.sha)),
           h('hr', {className: 'gt-menu-sep', role: 'separator'}),
           item('复制提交编号', () => {
-            navigator.clipboard?.writeText(menu.sha).catch(() => {})
-            onNotify(`已复制 ${menu.sha.slice(0, 7)}`)
+            navigator.clipboard?.writeText(activeMenu.sha).catch(() => {})
+            onNotify(`已复制 ${activeMenu.sha.slice(0, 7)}`)
           }))
-      } else if (menu.type === 'branch') {
+      } else if (activeMenu.type === 'branch') {
         menuLabel = '分支操作菜单'
-        const lane = topologyBranch(data, menu.branch)
+        const lane = topologyBranch(data, activeMenu.branch)
         if (!lane) return null
         const branchPrs = githubPulls.filter(pr => pr.state === 'open'
           && !pr.merged && pr.head?.ref === lane.branch
@@ -3249,9 +3412,9 @@ export function createGitTree(React, glass, request, Choice) {
           item('Rebase 到…', () => openManager(lane, 'rebase')),
           item('编辑负责人与备注', () => openEditor(lane)),
           item('删除分支', () => openManager(lane, 'delete'), true))
-      } else if (menu.type === 'worktree') {
+      } else if (activeMenu.type === 'worktree') {
         menuLabel = '工作树操作菜单'
-        const worktree = data.worktrees.find(row => row.path === menu.path)
+        const worktree = data.worktrees.find(row => row.path === activeMenu.path)
         if (!worktree) return null
         body = h(React.Fragment, null,
           h('strong', {className: 'gt-menu-title'}, worktree.label),
@@ -3278,11 +3441,91 @@ export function createGitTree(React, glass, request, Choice) {
         else if (event.key === 'End') next = items.length - 1
         if (next >= 0) { event.preventDefault(); items[next].focus() }
       }
-      return h('div', {className: 'gt-context-menu', role: 'menu', 'aria-label': menuLabel,
-        style: {left: Math.max(8, Math.min(menu.x, window.innerWidth - 238)),
-          top: Math.max(8, Math.min(menu.y, window.innerHeight - 380))},
+      return h('div', {ref: contextMenuMotion.ref, className: 'gt-context-menu', role: 'menu', 'aria-label': menuLabel,
+        style: {left: Math.max(8, Math.min(activeMenu.x, window.innerWidth - 238)),
+          top: Math.max(8, Math.min(activeMenu.y, window.innerHeight - 380)),
+          ...(contextMenuMotion.exiting ? {pointerEvents: 'none'} : null)},
         onKeyDown: onMenuKey,
         onPointerDown: event => event.stopPropagation()}, body)
+    }
+
+    function renderViewPanelContent() {
+      return h(React.Fragment, null,
+        h('div', {className: 'gt-view-head'},
+          h('div', null, h('strong', null, 'Git 树视图'),
+            h('small', null, '统一控制分支范围、提交范围与拓扑精简')),
+          btn(null, closeView, {size: 'sm', icon: icons.close,
+            'aria-label': '关闭视图设置'})),
+        h('div', {className: 'gt-view-scroll'},
+          h('section', {className: 'gt-view-section'},
+            h('div', {className: 'gt-view-section-head'},
+              h('b', null, '关注分支'),
+              h('small', null, '勾选项始终保留；远端标签随关注项显示')),
+            h('div', {className: 'gt-view-presets'},
+              btn('单人开发', () => applyFocusPreset('solo'), {size: 'sm',
+                className: 'gt-view-preset' + (focusMode === 'solo' ? ' on' : ''),
+                title: '集成主线、HEAD、工作树、远端主线和跟踪分支'}),
+              btn('远端协作', () => applyFocusPreset('remote'), {size: 'sm',
+                className: 'gt-view-preset' + (focusMode === 'remote' ? ' on' : ''),
+                title: '在单人开发基础上显示全部远端分支'}),
+              btn('全部分支', () => applyFocusPreset('all'), {size: 'sm',
+                className: 'gt-view-preset' + (focusMode === 'all' ? ' on' : ''),
+                title: '不限制分支范围，并保留全部历史侧枝'})),
+            focusGroup('本地分支', localFocusRefs),
+            focusGroup('远端分支', remoteFocusRefs),
+            !focusRefs.length && h('p', {className: 'gt-focus-empty'},
+              '仓库里还没有可关注的分支。'),
+            data.filter?.missing?.length > 0 && h('p', {className: 'gt-view-warning'},
+              `已自动忽略 ${data.filter.missing.length} 个不存在的分支`)),
+          h('section', {className: 'gt-view-section'},
+            h('div', {className: 'gt-view-section-head'},
+              h('b', null, '提交范围'),
+              h('small', null, '在关注分支的祖先集合内选择')),
+            h(SegmentedControl, {className: 'gt-view-scope', 'aria-label': '提交范围',
+              items: [
+                {value: 'all', label: '全部提交'},
+                {value: 'unmerged', label: '仅未合并'},
+              ], value: scope, onValueChange: onScope}),
+            h('p', {className: 'gt-view-note'}, scope === 'unmerged'
+              ? '仅保留尚未并入集成分支的提交。'
+              : '显示当前关注范围能够到达的全部提交。')),
+          h('section', {className: 'gt-view-section'},
+            h('div', {className: 'gt-view-section-head'},
+              h('b', null, '拓扑精简'),
+              h('small', null, '只影响显示，不修改仓库')),
+            h('div', {className: 'gt-display-group'},
+              h('label', {className: 'gt-display-row' + (canFoldMerged ? '' : ' disabled')},
+                h('input', {type: 'checkbox', checked: activeFoldMerged,
+                  disabled: !canFoldMerged,
+                  onChange: event => {
+                    const value = event.target.checked
+                    setFoldMerged(value)
+                    rememberFoldMerged(value)
+                  }}),
+                h('span', null, h('b', null, '隐藏未关注的已合并侧枝'),
+                  h('small', null, focusMode === 'all'
+                    ? '“全部分支”模式保留全部历史侧枝'
+                    : scope === 'unmerged' ? '“仅未合并”范围已移除已合并侧枝'
+                      : foldableCount ? `已识别 ${foldableCount} 条可精简轨迹`
+                        : '当前没有可精简的已合并侧枝'))),
+              h('label', {className: 'gt-display-row'},
+                h('input', {type: 'checkbox', checked: collapseCommits,
+                  onChange: event => {
+                    const value = event.target.checked
+                    setCollapseCommits(value)
+                    rememberDisplayFlag(COLLAPSE_KEY, value)
+                  }}),
+                h('span', null, h('b', null, '折叠连续历史提交'),
+                  h('small', null, '把长直线上连续提交收成 +N')))))),
+        h('div', {className: 'gt-view-foot'},
+          h('span', null, focusMode === 'all'
+            ? '全部分支 · 保留全部历史侧枝'
+            : `${focusModeLabel} · 已关注 ${focus.length} / ${focusRefs.length}`),
+          h('div', {className: 'gt-view-foot-actions'},
+            viewAdjusted && btn('恢复默认', resetView, {size: 'sm',
+              className: 'gt-view-reset', title: '恢复单人开发、全部提交与默认精简'}),
+            h('small', null, focusMode === 'all'
+              ? '未限制分支范围' : `最多 ${FOCUS_LIMIT} 个`))))
     }
 
     if (actionsRef) actionsRef.current = {
@@ -3304,7 +3547,7 @@ export function createGitTree(React, glass, request, Choice) {
       openLogs,
       copyHandoff,
       openView: anchor => openViewMenu(anchor),
-      closeView: () => setViewOpen(false),
+      closeView,
       conflictLabel,
       conflictActive: !!gitState?.in_progress,
       viewLabel: viewLabel(),
@@ -3313,6 +3556,46 @@ export function createGitTree(React, glass, request, Choice) {
 
     return h('div', {className: 'git-topology-view' + (active ? '' : ' is-background')},
       active && h(React.Fragment, null,
+        h('div', {className: 'gt-actionbar'},
+          btn('提交', openCommit, {size: 'sm'}),
+          btn('Fetch', openFetch, {size: 'sm'}),
+          btn('Push', () => openPush(), {size: 'sm'}),
+          btn('同步', () => openBranchSync(defaultSyncBranch(
+            localBranches, data.main || data.head?.branch || '',
+          )), {
+            size: 'sm',
+            title: '本地分支与远程分支自动同步，分叉时停止',
+          }),
+          forkReady && btn('Fork 同步',
+            () => onOpenForkSync?.(defaultSyncBranch(
+              localBranches, data.main || data.head?.branch || '',
+            )),
+            {
+              size: 'sm',
+              title: '将上游仓库同步到个人 Fork（upstream → origin），仅快进，不强推',
+            }),
+          forkReady && btn(mainSyncBusy ? '同步 main 中…' : '一键同步 main',
+            syncMainFromUpstream, {
+              size: 'sm',
+              disabled: mainSyncBusy,
+              title: '将 upstream/main 快进同步到 origin/main 与本地 main，不强推、不 reset',
+            }),
+          btn('工作树', () => openWorktrees(), {size: 'sm', icon: icons.folder}),
+          h('span', {className: 'gt-action-sep'}),
+          btn(conflictLabel, () => openConflicts(), {
+            size: 'sm',
+            className: gitState?.in_progress ? 'gt-alert' : '',
+          }),
+          btn('批量', openBatch, {size: 'sm'}),
+          btn('记录', openLogs, {size: 'sm'}),
+          btn('交接', copyHandoff, {size: 'sm'}),
+          h('span', {className: 'gt-action-sep'}),
+          h(GitViewTrigger, {
+            store: viewStore,
+            label: viewLabel(),
+            adjusted: viewAdjusted,
+            onToggle: openViewMenu,
+          })),
         !worktreeOpen && runningDeleteJobs.length > 0 && h('div', {
           className: 'gt-worktree-bg-banner',
           role: 'status',
@@ -3330,7 +3613,7 @@ export function createGitTree(React, glass, request, Choice) {
           onManage: openManager, onContext: setMenu,
           filtered: focus.length > 0 || scope === 'unmerged',
           foldMerged: activeFoldMerged, collapseCommits,
-          onCloseView: () => setViewOpen(false),
+          onCloseView: closeView,
           preview: integratePreview, previewBusy: integrateBusy,
           previewShared: integrateAllowShared, previewError: integrateError,
           onPreviewShared: () => setIntegrateAllowShared(value => !value),
@@ -3344,87 +3627,7 @@ export function createGitTree(React, glass, request, Choice) {
           onPause: pauseAgentResolution,
           githubPulls, onOpenGitHub, onSyncBranch: openBranchSync, onPush: openPush,
           originRepoName, forkReady, prNeedsUpstream, onOpenForkSync})),
-      viewOpen && h('div', {className: 'gt-view-panel',
-        style: {left: `${viewAnchor.left}px`,
-          top: viewAnchor.top == null ? undefined : `${viewAnchor.top}px`,
-          bottom: viewAnchor.bottom == null ? undefined : `${viewAnchor.bottom}px`,
-          maxHeight: viewAnchor.maxHeight},
-        role: 'dialog', 'aria-label': 'Git 树视图设置'},
-      h('div', {className: 'gt-view-head'},
-        h('div', null, h('strong', null, 'Git 树视图'),
-          h('small', null, '统一控制分支范围、提交范围与拓扑精简')),
-        btn(null, () => setViewOpen(false), {size: 'sm', icon: icons.close,
-          'aria-label': '关闭视图设置'})),
-      h('div', {className: 'gt-view-scroll'},
-        h('section', {className: 'gt-view-section'},
-          h('div', {className: 'gt-view-section-head'},
-            h('b', null, '关注分支'),
-            h('small', null, '勾选项始终保留；远端标签随关注项显示')),
-          h('div', {className: 'gt-view-presets'},
-            btn('单人开发', () => applyFocusPreset('solo'), {size: 'sm',
-              className: 'gt-view-preset' + (focusMode === 'solo' ? ' on' : ''),
-              title: '集成主线、HEAD、工作树、远端主线和跟踪分支'}),
-            btn('远端协作', () => applyFocusPreset('remote'), {size: 'sm',
-              className: 'gt-view-preset' + (focusMode === 'remote' ? ' on' : ''),
-              title: '在单人开发基础上显示全部远端分支'}),
-            btn('全部分支', () => applyFocusPreset('all'), {size: 'sm',
-              className: 'gt-view-preset' + (focusMode === 'all' ? ' on' : ''),
-              title: '不限制分支范围，并保留全部历史侧枝'})),
-          focusGroup('本地分支', localFocusRefs),
-          focusGroup('远端分支', remoteFocusRefs),
-          !focusRefs.length && h('p', {className: 'gt-focus-empty'},
-            '仓库里还没有可关注的分支。'),
-          data.filter?.missing?.length > 0 && h('p', {className: 'gt-view-warning'},
-            `已自动忽略 ${data.filter.missing.length} 个不存在的分支`)),
-        h('section', {className: 'gt-view-section'},
-          h('div', {className: 'gt-view-section-head'},
-            h('b', null, '提交范围'),
-            h('small', null, '在关注分支的祖先集合内选择')),
-          h(SegmentedControl, {className: 'gt-view-scope', 'aria-label': '提交范围',
-            items: [
-              {value: 'all', label: '全部提交'},
-              {value: 'unmerged', label: '仅未合并'},
-            ], value: scope, onValueChange: onScope}),
-          h('p', {className: 'gt-view-note'}, scope === 'unmerged'
-            ? '仅保留尚未并入集成分支的提交。'
-            : '显示当前关注范围能够到达的全部提交。')),
-        h('section', {className: 'gt-view-section'},
-          h('div', {className: 'gt-view-section-head'},
-            h('b', null, '拓扑精简'),
-            h('small', null, '只影响显示，不修改仓库')),
-          h('div', {className: 'gt-display-group'},
-            h('label', {className: 'gt-display-row' + (canFoldMerged ? '' : ' disabled')},
-              h('input', {type: 'checkbox', checked: activeFoldMerged,
-                disabled: !canFoldMerged,
-                onChange: event => {
-                  const value = event.target.checked
-                  setFoldMerged(value)
-                  rememberFoldMerged(value)
-                }}),
-              h('span', null, h('b', null, '隐藏未关注的已合并侧枝'),
-                h('small', null, focusMode === 'all'
-                  ? '“全部分支”模式保留全部历史侧枝'
-                  : scope === 'unmerged' ? '“仅未合并”范围已移除已合并侧枝'
-                    : foldableCount ? `已识别 ${foldableCount} 条可精简轨迹`
-                      : '当前没有可精简的已合并侧枝'))),
-            h('label', {className: 'gt-display-row'},
-              h('input', {type: 'checkbox', checked: collapseCommits,
-                onChange: event => {
-                  const value = event.target.checked
-                  setCollapseCommits(value)
-                  rememberDisplayFlag(COLLAPSE_KEY, value)
-                }}),
-              h('span', null, h('b', null, '折叠连续历史提交'),
-                h('small', null, '把长直线上连续提交收成 +N')))))),
-      h('div', {className: 'gt-view-foot'},
-        h('span', null, focusMode === 'all'
-          ? '全部分支 · 保留全部历史侧枝'
-          : `${focusModeLabel} · 已关注 ${focus.length} / ${focusRefs.length}`),
-        h('div', {className: 'gt-view-foot-actions'},
-          viewAdjusted && btn('恢复默认', resetView, {size: 'sm',
-            className: 'gt-view-reset', title: '恢复单人开发、全部提交与默认精简'}),
-          h('small', null, focusMode === 'all'
-            ? '未限制分支范围' : `最多 ${FOCUS_LIMIT} 个`)))),
+      h(GitViewPanel, {store: viewStore, renderContent: renderViewPanelContent}),
       active && contextMenu(),
       h(Modal, {className: 'fp-dialog gt-dialog gt-conflict-dialog', open: conflictOpen,
         title: gitState?.in_progress ? `${gitState.label} · 冲突处理` : 'Git 操作状态',
@@ -3488,7 +3691,8 @@ export function createGitTree(React, glass, request, Choice) {
             onClick: () => setManualOpen(value => !value)},
           h('b', null, `冲突文件（${gitState?.conflicted?.length || 0}）`),
           h('span', null, manualOpen ? '收起手动处理' : '手动处理')),
-          manualOpen && h('div', {className: 'gt-manual-body'},
+          h(JellyCollapse, {open: manualOpen},
+            h('div', {className: 'gt-manual-body'},
             h('div', {className: 'gt-conflict-list'},
               ...(gitState?.conflicted || []).map(item => h('button',
                 {key: item.path, type: 'button',
@@ -3527,7 +3731,7 @@ export function createGitTree(React, glass, request, Choice) {
                     ['当前工作区', conflictDetail.working]].map(([label, text]) =>
                     h('section', {key: label},
                       h('h4', null, label),
-                      h('pre', null, text || '（无内容）')))))))),
+                      h('pre', null, text || '（无内容）'))))))))),
         gitState?.in_progress && gitState.conflict_count === 0
           && h('p', {className: 'gt-conflict-ready'}, '冲突文件已经全部解决，可以继续完成操作。'),
         integrateResume && h('p', {className: 'git-op-warning'},
@@ -4175,23 +4379,25 @@ export function createGitTree(React, glass, request, Choice) {
               `${item.dirty} 个未提交`),
             item.locked && h('span', {className: 'gt-worktree-tag danger'}, '已锁定'),
             h('small', {title: item.path}, item.path)))),
-        h('label', {className: 'git-force'},
-          h('input', {type: 'checkbox', checked: batchDeleteForce,
-            disabled: batchDeleteBusy,
-            onChange: event => setBatchDeleteForce(event.target.checked)}),
-          '强制删除有未提交改动的工作树'),
+        batchDeleteConfirmations.length > 0 && h('div', {className: 'gt-delete-confirm-scope'},
+          batchDeleteConfirmations.map(item => h('div', {key: item.path, className: 'gt-delete-confirm-item'},
+            h('strong', {title: item.path}, item.path),
+            h('p', null, item.confirmation?.message || item.error || '请确认删除范围。')))),
         h('p', {className: 'git-op-note'},
-          '移除所选工作树的目录和 Git 工作树登记，分支会保留。未勾选强制时，有未提交改动或已锁定的工作树会跳过并提示原因。'),
+          '移除所选工作树的目录和 Git 工作树登记，分支会保留。检测到未跟踪或忽略内容时会先列出范围与风险，确认一次后再清理；已跟踪未提交改动仍禁止删除。'),
         batchDeleteError && h('p', {className: 'git-error', role: 'alert'}, batchDeleteError),
         h('div', {className: 'gt-menu-actions'},
           btn('取消', () => {
             setBatchDeleteOpen(false)
             setBatchDeleteError('')
+            setBatchDeleteConfirmations([])
           }, {size: 'sm', disabled: batchDeleteBusy}),
           h(Button, {type: 'submit', size: 'sm', loading: batchDeleteBusy,
             variant: 'glass', destructive: true,
             disabled: batchDeleteBusy || !selectedWorktrees.length},
-          `确认删除 ${selectedWorktrees.length} 个工作树`))),
+          batchDeleteConfirmations.length
+            ? `确认清理并删除 ${selectedWorktrees.length} 个工作树`
+            : `确认删除 ${selectedWorktrees.length} 个工作树`))),
       worktreeAction
         ? h('form', {className: 'git-operation-form gt-worktree-confirm', onSubmit: submitWorktree},
           h('h3', null, worktreeAction.kind === 'sync' ? '同步上游'
@@ -4228,11 +4434,9 @@ export function createGitTree(React, glass, request, Choice) {
             const activeJob = findDeleteJobForPath(worktreeAction.worktree.path)
             const deleting = Boolean(activeJob && activeJob.status === 'running')
             return h(React.Fragment, null,
-              h('label', {className: 'git-force'},
-                h('input', {type: 'checkbox', checked: worktreeForm.force,
-                  disabled: actionBusy || deleting,
-                  onChange: event => setWorktreeForm({...worktreeForm, force: event.target.checked})}),
-                '强制删除有未提交改动的工作树'),
+              worktreeDeleteConfirmation && h('div', {className: 'gt-delete-confirm-scope'},
+                h('strong', null, '将一并清理以下内容'),
+                h('p', null, worktreeDeleteConfirmation.message || '请确认删除范围。')),
               deleting && h('p', {className: 'git-op-warning', role: 'status'},
                 activeJob.cancelable
                   ? `正在${activeJob.phase_label}… 尚未开始物理删除，可点击“取消”终止任务，或直接关闭弹窗在后台运行。`
@@ -4253,6 +4457,7 @@ export function createGitTree(React, glass, request, Choice) {
                   } else {
                     setWorktreeAction(null)
                     setActionError('')
+                    setWorktreeDeleteConfirmation(null)
                   }
                 },
                 {size: 'sm', disabled: cancelDisabled},
@@ -4265,7 +4470,8 @@ export function createGitTree(React, glass, request, Choice) {
                   || (worktreeAction.kind === 'sync-target' && !worktreeForm.source)},
                 worktreeAction.kind === 'sync' ? '确认同步'
                   : worktreeAction.kind === 'sync-target' ? '开始同步'
-                    : deleting ? `${activeJob.phase_label}…` : '删除工作树'))
+                    : deleting ? `${activeJob.phase_label}…`
+                      : worktreeDeleteConfirmation ? '确认清理并删除' : '删除工作树'))
           })())
         : h('form', {className: 'git-operation-form gt-worktree-create', onSubmit: submitWorktree},
           h('h3', null, '新建工作树'),
@@ -4451,62 +4657,10 @@ export function createGitTree(React, glass, request, Choice) {
     const [githubRevision, setGithubRevision] = useState(0)
     const [githubIgnoreUpstream, setGithubIgnoreUpstream] = useState(false)
     const [upstreamUpdate, setUpstreamUpdate] = useState(null)
-    const [moreOpen, setMoreOpen] = useState(false)
-    const [morePos, setMorePos] = useState({left: 0, top: 0, maxHeight: 360})
-    const moreTrigger = useRef(null)
-    const moreMenu = useRef(null)
     const actionsRef = useRef(null)
     const dataKey = useRef([path, integration].join('|'))
     const lastTopology = useRef(topo)
     const upstreamNotified = useRef('')
-
-    useEffect(() => {
-      if (!moreOpen) return undefined
-      const close = event => {
-        if (moreMenu.current?.contains(event.target) || moreTrigger.current?.contains(event.target)) return
-        setMoreOpen(false)
-      }
-      const key = event => {
-        if (event.key === 'Escape') {
-          setMoreOpen(false)
-          moreTrigger.current?.focus?.()
-        }
-      }
-      const reposition = () => setMoreOpen(false)
-      const frame = window.requestAnimationFrame(() => {
-        moreMenu.current?.querySelector('[role="menuitem"]:not([disabled])')?.focus()
-      })
-      document.addEventListener('pointerdown', close, true)
-      document.addEventListener('keydown', key)
-      window.addEventListener('resize', reposition)
-      return () => {
-        window.cancelAnimationFrame(frame)
-        document.removeEventListener('pointerdown', close, true)
-        document.removeEventListener('keydown', key)
-        window.removeEventListener('resize', reposition)
-      }
-    }, [moreOpen])
-
-    function openMore(event) {
-      const trigger = event.currentTarget
-      moreTrigger.current = trigger
-      if (moreOpen) {
-        setMoreOpen(false)
-        return
-      }
-      actionsRef.current?.closeView?.()
-      const rect = trigger.getBoundingClientRect()
-      const width = Math.min(244, window.innerWidth - 24)
-      const spaceBelow = window.innerHeight - rect.bottom - 20
-      const spaceAbove = rect.top - 12
-      const openAbove = spaceBelow < 320 && spaceAbove > spaceBelow
-      setMorePos({
-        left: Math.max(12, Math.min(rect.right - width, window.innerWidth - width - 12)),
-        top: openAbove ? Math.max(12, rect.top - 8 - Math.min(420, spaceAbove)) : rect.bottom + 8,
-        maxHeight: Math.max(180, Math.min(420, openAbove ? spaceAbove : spaceBelow)),
-      })
-      setMoreOpen(true)
-    }
 
     function openGitHub(view = 'list', options = {}) {
       setGithubInitialView(view)
@@ -4713,20 +4867,15 @@ export function createGitTree(React, glass, request, Choice) {
           label: `${item.group === 'remote' ? '远端' : '本地'} · ${item.name}`})),
     ], [topo])
     const repoName = topo?.name || (path || '').split(/[\\/]/).filter(Boolean).pop() || 'Git 树'
-    const actions = actionsRef.current || {}
     const triggerRefresh = () => {
       if (refreshing) return
       setRefreshing(true)
       setRefresh(value => value + 1)
     }
-    const menuItem = (label, action, props = {}) => h('button', {
-      type: 'button', role: 'menuitem', className: 'gt-menu-item', ...props,
-      onClick: () => { setMoreOpen(false); action?.() },
-    }, label)
     return h('section', {className: 'git-view'},
-      h('header', {className: 'git-view-head'},
+      h('div', {className: 'git-view-head'},
         h('div', {className: 'git-repo-line'},
-          h('h1', {className: 'git-repo-title', title: path || ''}, repoName),
+          h('strong', {title: path}, repoName),
           topo && h('span', {className: 'git-integration'},
             h(Choice, {items: integrationItems, value: integration,
               onValueChange: chooseIntegration, 'aria-label': '集成分支'})),
@@ -4743,9 +4892,9 @@ export function createGitTree(React, glass, request, Choice) {
           'upstream/main 提示 · ', h('span', null,
             upstreamUpdateSummary(upstreamHint))),
           topo && h('span', {className: 'git-dirty' + (topo.dirty ? ' on' : '')},
-            topo.dirty ? `${topo.dirty} 改动` : '干净'),
-          topo?.worktrees?.length > 0 && h('span', {className: 'git-upstream git-worktree-count'},
-            `${topo.worktrees.length} 工作树`)),
+            topo.dirty ? `${topo.dirty} 个未提交文件` : '工作区干净'),
+          topo?.worktrees?.length > 0 && h('span', {className: 'git-upstream'},
+            `${topo.worktrees.length} 个工作树`)),
         h('div', {className: 'git-view-tools'},
           h(SegmentedControl, {className: 'git-view-switch', items: [
             {value: 'topology', label: '开发拓扑'},
@@ -4758,8 +4907,8 @@ export function createGitTree(React, glass, request, Choice) {
             : githubStatus?.connected && githubStatus.repository && openGithubPullCount
               ? `PR · ${openGithubPullCount}` : 'PR',
           () => openGitHub('list'),
-          {size: 'md',
-            className: 'gt-pr-trigger git-secondary-btn'
+          {size: 'sm',
+            className: 'gt-pr-trigger'
               + (githubStatus?.connected && githubStatus.repository ? ' on' : '')
               + (prNeedsUpstream ? ' setup' : ''),
             title: prNeedsUpstream
@@ -4767,52 +4916,12 @@ export function createGitTree(React, glass, request, Choice) {
               : githubStatus?.connected && githubStatus.repository
                 ? '查看 Pull Requests 或创建新的 PR'
                 : '配置 GitHub 并管理 Pull Request'}),
-          mode === 'topology'
-            ? btn('提交', () => actionsRef.current?.openCommit?.(), {
-              variant: 'filled', size: 'md', className: 'git-primary-btn',
-            })
-            : btn('刷新', triggerRefresh, {
-              variant: 'filled', size: 'md', className: 'git-primary-btn',
-              loading: refreshing, disabled: refreshing,
-            }),
-          h('button', {
-            type: 'button', className: 'git-more-btn', ref: moreTrigger, onClick: openMore,
-            'aria-label': '更多 Git 操作', 'aria-haspopup': 'menu', 'aria-expanded': moreOpen,
-            title: '更多 Git 操作',
-          }, icons.more))),
-      moreOpen && h('div', {
-        ref: moreMenu, className: 'gt-context-menu git-more-menu', role: 'menu',
-        'aria-label': '更多 Git 操作', onKeyDown: onMenuKey,
-        style: {left: morePos.left, top: morePos.top, maxHeight: morePos.maxHeight},
-      },
-        menuItem('提交…', () => actionsRef.current?.openCommit?.()),
-        menuItem('刷新 Git 信息', triggerRefresh, {disabled: refreshing}),
-        menuItem('Fetch…', () => actionsRef.current?.openFetch?.()),
-        menuItem('Push…', () => actionsRef.current?.openPush?.(),
-          {title: '推送当前分支到远端'}),
-        menuItem('同步分支…', () => actionsRef.current?.openSync?.(),
-          {title: '本地分支与远程分支自动同步，分叉时停止'}),
-        actions.forkReady && menuItem('Fork 同步', () => actionsRef.current?.openForkSync?.(),
-          {title: '将上游仓库同步到个人 Fork（upstream → origin），仅快进，不强推'}),
-        actions.forkReady && menuItem(actions.mainSyncBusy ? '同步 main 中…' : '一键同步 main',
-          () => actionsRef.current?.openMainSync?.(), {
-            disabled: !!actions.mainSyncBusy,
-            title: '将 upstream/main 快进同步到 origin/main 与本地 main，不强推、不 reset',
-          }),
-        menuItem('工作树…', () => actionsRef.current?.openWorktrees?.()),
-        h('hr', {className: 'gt-menu-sep', role: 'separator'}),
-        menuItem(actions.conflictLabel || '冲突处理',
-          () => actionsRef.current?.openConflicts?.(),
-          {className: 'gt-menu-item' + (actions.conflictActive ? ' gt-alert' : '')}),
-        menuItem('批量操作…', () => actionsRef.current?.openBatch?.()),
-        menuItem('操作记录', () => actionsRef.current?.openLogs?.()),
-        menuItem('交接信息', () => actionsRef.current?.copyHandoff?.()),
-        h('hr', {className: 'gt-menu-sep', role: 'separator'}),
-        menuItem(actions.viewAdjusted ? (actions.viewLabel || '视图设置') : '视图设置',
-          () => actionsRef.current?.openView?.(moreTrigger.current), {
-            className: 'gt-menu-item gt-view-trigger' + (actions.viewAdjusted ? ' gt-filter-on' : ''),
-            title: '统一设置关注分支、提交范围和拓扑精简',
-          })),
+          btn(null, triggerRefresh, {
+            size: 'sm', icon: icons.refresh, disabled: refreshing,
+            className: 'git-refresh-btn' + (refreshing ? ' spinning' : ''),
+            'aria-label': '刷新 Git 信息', 'aria-busy': refreshing,
+            title: refreshing ? '正在刷新 Git 信息…' : '刷新 Git 信息',
+          }))),
       error && h('p', {className: 'git-error', role: 'alert'}, error),
       notice && h('p', {className: 'git-notice', role: 'status'}, notice),
       busy && !topo && h('p', {className: 'git-empty'}, '正在读取仓库拓扑…'),
