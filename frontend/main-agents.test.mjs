@@ -945,37 +945,76 @@ test('主 Agent 左上角移除协作工作台和同步需求按钮及对应逻�
 test('主 Agent 三视图共用固定的右上切换器并直达资源管理器', () => {
   const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
   const css = readFileSync(new URL('./dist/main-agents.css', import.meta.url), 'utf8')
+  const controlsCss = readFileSync(new URL('./dist/controls.css', import.meta.url), 'utf8')
   const collabCss = readFileSync(new URL('./collab-flow/styles.css', import.meta.url), 'utf8')
+  const press = readFileSync(new URL('./dist/press.js', import.meta.url), 'utf8')
+  const rules = readFileSync(new URL('./dist/main-agent-rules.js', import.meta.url), 'utf8')
   assert.match(source, /const viewSwitchItems = selected && \(selected\.executor_kind \|\| archived\)/)
   assert.match(source, /const sessionHead = h\('header'/)
-  assert.match(source, /sessionHead,\s*h\(CollabWorkbenchView/)
+  assert.match(source, /\(selected \|\| view === 'collab'\) && sessionHead/)
+  assert.equal((source.match(/sessionHead,/g) || []).length, 1)
   assert.match(source, /items: viewSwitchItems/)
   assert.equal((source.match(/className:\s*'ma-view-switch'/g) || []).length, 1)
   assert.doesNotMatch(source, /ma-collab-top-switch/)
   assert.doesNotMatch(source, /ma-view-bar/)
   assert.doesNotMatch(css, /ma-collab-top-switch/)
   assert.doesNotMatch(css, /\.ma-view-bar/)
+  assert.doesNotMatch(source, /view === 'conversation' && selected && !archived && h\('button'/)
+  assert.match(source, /className: 'ma-icon-btn ma-side-chat-toggle'/)
+  assert.match(source, /style: \{visibility: view === 'conversation' \? 'visible' : 'hidden'\}/)
   assert.match(source, /className: 'ma-worktree-btn'/)
   assert.match(source, /Icon\(FOLDER_ICON, 15\), h\('span', null, '打开资源管理器'\)/)
   assert.equal((source.match(/打开资源管理器/g) || []).length, 1)
-  assert.match(css, /\.ma-page\s*\{[\s\S]*--ma-roster-offset: 360px;/)
+  assert.match(css, /\.ma-page\s*\{[\s\S]*--ma-roster-width: 332px;[\s\S]*--ma-head-pad-x:/)
   assert.match(
     css,
-    /\.ma-page\.ma-view-collab \.ma-session-head\s*\{[\s\S]*margin:\s*calc\(var\(--ma-page-pad\) \+ 1px\)\s*calc\(var\(--ma-page-pad\) \+ 1px\)\s*0\s*calc\(var\(--ma-roster-offset\) \+ 1px\)/,
+    /\.ma-page > \.ma-session-head\s*\{[\s\S]*grid-column:\s*2;[\s\S]*grid-row:\s*1;[\s\S]*padding:\s*18px var\(--ma-head-pad-x\) 10px;/,
   )
   assert.match(
     css,
-    /@media \(max-width: 740px\) \{[\s\S]*\.ma-page\.ma-view-collab \.ma-roster\s*\{[\s\S]*display:\s*flex;[\s\S]*visibility:\s*hidden;/,
+    /\.ma-page\.ma-view-collab > \.ma-session-head\s*\{[\s\S]*grid-column:\s*1;[\s\S]*margin-left:\s*var\(--ma-roster-width\);/,
+  )
+  assert.doesNotMatch(css, /\.ma-view-setup :is\(\.ma-session-head/)
+  assert.match(
+    controlsCss,
+    /\.lg-segmented\s*\{[\s\S]*--lg-lens-grow-x:\s*0px;[\s\S]*--lg-lens-grow-y:\s*0px;/,
+  )
+  assert.match(
+    controlsCss,
+    /\.lg-segmented :is\(\.lg-tab,\.lg-tab-copy\)\s*\{[\s\S]*font-weight:\s*500/,
+  )
+  assert.match(controlsCss, /\.lg-segmented\.lg-segmented \.lg-tab-lens\.lg-glass\s*\{[\s\S]*opacity:\s*0/)
+  assert.match(
+    controlsCss,
+    /\.lg-segmented\.lg-segmented\[data-lifted\] \.lg-segmented-thumb\s*\{[\s\S]*opacity:\s*1;[\s\S]*transition-duration:\s*0s/,
+  )
+  assert.match(press, /\.lg-segmented \.lg-tab/)
+  assert.match(rules, /className: 'mar-tabs-segmented'/)
+  assert.match(
+    css,
+    /@media \(max-width: 740px\) \{[\s\S]*\.ma-page > \.ma-session-head\s*\{[\s\S]*grid-column:\s*1;[\s\S]*grid-row:\s*2;/,
   )
   assert.match(
     css,
-    /@media \(max-width: 740px\) \{[\s\S]*\.ma-page\.ma-view-collab\s*\{[\s\S]*grid-template-rows:\s*auto minmax\(0, 1fr\);/,
+    /@media \(max-width: 740px\) \{[\s\S]*\.ma-page\.ma-view-collab > \.ma-roster\s*\{[\s\S]*display:\s*flex;[\s\S]*visibility:\s*hidden;/,
   )
   assert.match(
     css,
-    /@media \(max-width: 740px\) \{[\s\S]*\.ma-view-conversation \.ma-session-title h2\s*\{[\s\S]*font-size:\s*18px;/,
+    /@media \(max-width: 740px\) \{[\s\S]*\.ma-page\.ma-view-collab\s*\{[\s\S]*grid-template-rows:\s*auto auto minmax\(0, 1fr\);/,
+  )
+  assert.match(
+    css,
+    /@media \(max-width: 740px\) \{[\s\S]*\.ma-page \.ma-session-title h2\s*\{[\s\S]*font-size:\s*18px;/,
   )
   assert.match(collabCss, /\.cf-toolbar\s*\{[\s\S]*top: 14px/)
+  assert.match(
+    collabCss,
+    /\.cf-top-bar,\s*\.cf-toolbar\s*\{[\s\S]*left:\s*calc\(var\(--ma-roster-width, 0px\) \+ var\(--ma-head-pad-x, 20px\)\);[\s\S]*right:\s*var\(--ma-head-pad-x, 20px\);/,
+  )
+  assert.match(
+    collabCss,
+    /@media \(max-width: 740px\) \{[\s\S]*\.cf-toolbar\s*\{[\s\S]*left:\s*calc\(var\(--ma-roster-width, 0px\) \+ var\(--ma-head-pad-x, 12px\)\);[\s\S]*right:\s*var\(--ma-head-pad-x, 12px\);/,
+  )
 })
 
 test('侧边聊天与冲突对话同样使用 Enter 发送，Shift + Enter 换行', () => {
@@ -1005,7 +1044,9 @@ test('侧边聊天移除 API 模式并改为对话内停靠分栏', () => {
   assert.match(mainAgents, /ma-side-chat-open/)
   assert.match(mainAgents, /ma-conversation-stage/)
   assert.match(mainAgents, /const sideChatOpen = Boolean\([\s\S]{0,120}?view === 'conversation'/)
-  assert.match(mainAgents, /view === 'conversation' && selected && !archived && h\('button'/)
+  assert.match(mainAgents, /selected && !archived && h\('button'/)
+  assert.match(mainAgents, /className: 'ma-icon-btn ma-side-chat-toggle'/)
+  assert.match(mainAgents, /style: \{visibility: view === 'conversation' \? 'visible' : 'hidden'\}/)
   assert.match(mainAgents, /sideChatOpen && h\(SideChat/)
   assert.match(mainAgents, /setSideChatId\(current => current === selected\.id \? '' : selected\.id\)/)
   assert.doesNotMatch(mainAgents, /sideChatMotion|lastSideChatAgentRef|panelRef:/)
