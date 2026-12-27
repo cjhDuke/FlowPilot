@@ -3884,11 +3884,14 @@ export function createMainAgents(React, glass, Choice) {
           items: viewSwitchItems,
           value:view,onValueChange:changeView,'aria-label':'主 Agent 页面',
         }),
-        view === 'conversation' && selected && !archived && h('button', {
-          type: 'button', className: 'ma-icon-btn', 'aria-label': '侧边聊天',
+        selected && !archived && h('button', {
+          type: 'button', className: 'ma-icon-btn ma-side-chat-toggle', 'aria-label': '侧边聊天',
           'aria-controls': 'main-agent-side-chat',
           'aria-pressed': sideChatOpen,
-          disabled: !sideChatAvailable,
+          'aria-hidden': view === 'conversation' ? undefined : true,
+          tabIndex: view === 'conversation' ? 0 : -1,
+          style: {visibility: view === 'conversation' ? 'visible' : 'hidden'},
+          disabled: view !== 'conversation' || !sideChatAvailable,
           title: sideChatAvailable
             ? '在主对话右侧打开或收起侧边聊天'
             : '侧边聊天需要可用且绑定工作树的 CLI 主 Agent',
@@ -4009,6 +4012,8 @@ export function createMainAgents(React, glass, Choice) {
               : h('div', {className: 'ma-empty'},
                   showArchived ? '暂无已归档会话' : '暂无会话'))),
 
+      (selected || view === 'collab') && sessionHead,
+
       trace && h(TaskTrace, {
         key: trace.id,
         task: trace,
@@ -4020,7 +4025,6 @@ export function createMainAgents(React, glass, Choice) {
       h('main', {className: 'ma-workspace', hidden: Boolean(trace)},
         view === 'collab'
           ? h(React.Fragment, null,
-              sessionHead,
               h(CollabWorkbenchView, {
                 currentAgentId: selectedId,
                 onOpenMainAgent: (agentId, configured = true) => {
@@ -4069,7 +4073,6 @@ export function createMainAgents(React, glass, Choice) {
                   !showArchived && onOpenKanban && h(Button, {type:'button',variant:'filled',onClick:onOpenKanban}, '打开需求看板'),
                   h(Button, {type:'button',variant:'outline',onClick:()=>changeView('collab')}, '打开协作工作台'))))
           : h(React.Fragment, null,
-              sessionHead,
               selected.can_cleanup && h('section', {className: 'ma-panel ma-release'},
                 h('div', null, h('strong', null, '已完成工作树'),
                   h('p', null, '清除后移除目录及 Git 工作树登记，删除全部本地内容，保留 Git 分支。')),

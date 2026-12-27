@@ -8,6 +8,20 @@
 .choice-value svg{flex:none;color:#405c85;transition:rotate 390ms var(--spring)}
 .fp-choice[aria-expanded=true] svg{rotate:180deg}
 .fp-shell .fp-choice[aria-expanded=true]{outline:2px solid #628dd883;outline-offset:2px}
+.lg-segmented {
+  --lg-lens-grow-x:0px;
+  --lg-lens-grow-y:0px;
+}
+.lg-segmented :is(.lg-tab,.lg-tab-copy){
+  font-weight:500
+}
+.lg-segmented.lg-segmented .lg-tab-lens.lg-glass{
+  opacity:0
+}
+.lg-segmented.lg-segmented[data-lifted] .lg-segmented-thumb{
+  opacity:1;
+  transition-duration:0s
+}
 .fp-shell .fp-options{
   position:fixed;z-index:60;overflow:auto;overscroll-behavior:contain;box-sizing:border-box;
   padding:5px;border-radius:19px;color:var(--navy);--lg-glass:#f5f9fff2;--lg-blur:17px;
