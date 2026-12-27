@@ -2836,6 +2836,11 @@ export function createMainAgents(React, glass, Choice) {
 
     async function toggleRebind(open) {
       const nextOpen = open !== undefined ? open : !rebindOpen
+      if (nextOpen && (oneClickRunning || isOneClickPrRunning(selectedId))) {
+        setRebindOpen(false)
+        setError('一键 PR 正在执行，完成后再换绑 Worktree。')
+        return
+      }
       setRebindOpen(nextOpen)
       if (nextOpen && selectedId) {
         setRebindLoading(true)
@@ -2852,6 +2857,11 @@ export function createMainAgents(React, glass, Choice) {
 
     async function executeRebind(targetPath, targetBranch = '') {
       if (!selectedId || rebindBusy) return
+      if (oneClickRunning || isOneClickPrRunning(selectedId)) {
+        setRebindOpen(false)
+        setError('一键 PR 正在执行，完成后再换绑 Worktree。')
+        return
+      }
       setRebindBusy(true)
       setError('')
       try {
@@ -3215,9 +3225,16 @@ export function createMainAgents(React, glass, Choice) {
     }
 
     async function runOneClickPr() {
-      if (!selectedId || !selected || oneClickRunning || busy || archived
+      if (!selectedId || !selected || oneClickRunning || rebindBusy || busy || archived
           || selected.workspace_released || selected.requirement_status === 'done') return
       const agentId = selectedId
+      const workspace = selected.context_packet?.workspace || selected.workspace || {}
+      const worktreePath = String(selected.worktree_path || workspace.worktree_path || '').trim()
+      const branch = String(selected.branch || workspace.branch || '').trim()
+      if (!worktreePath || !branch) {
+        setError('当前会话缺少 Worktree 或分支绑定，无法执行一键 PR。')
+        return
+      }
       const state = getOneClickPrState(agentId)
       const resumingFromCommit = state.status === 'error' && state.commitSubmitted
       const mainWorktree = !resumingFromCommit && (
@@ -3241,7 +3258,8 @@ export function createMainAgents(React, glass, Choice) {
       const result = await startOneClickPr({
         agentId,
         request,
-        branch: selected.branch || '',
+        branch,
+        worktreePath,
         mainWorktree,
         confirmMainWorktree: mainWorktree,
         refresh: refreshedId => Promise.allSettled([
@@ -3885,7 +3903,7 @@ export function createMainAgents(React, glass, Choice) {
         selected && h('details', {className: 'ma-head-more', ref: headMoreRef},
           h('summary', {'aria-label': '更多操作', title: '更多操作'}, Icon(MORE_ICON)),
           h('div', {className: 'ma-head-more-menu'},
-            h(Button, {type: 'button', size: 'sm', onClick: () => toggleRebind()}, rebindOpen ? '收起换绑' : '换绑 Worktree'),
+            h(Button, {type: 'button', size: 'sm', disabled: oneClickRunning, onClick: () => toggleRebind()}, rebindOpen ? '收起换绑' : '换绑 Worktree'),
             h(Button, {type: 'button', size: 'sm', variant: 'outline', disabled: deleteBusy, onClick: () => deleteSession(false)}, '删除会话')))))
 
     return h('section', {className: `ma-page ma-view-${view}${sideChatOpen ? ' ma-side-chat-open' : ''}`},
@@ -3913,9 +3931,9 @@ export function createMainAgents(React, glass, Choice) {
           h('button',{className:'ma-show-roster',type:'button','aria-expanded':rosterOpen,
             onClick:()=>setRosterOpen(open=>!open)},rosterOpen ? '收起列表' : '切换会话')),
         h('section', {className: 'ma-concurrency-control', 'aria-label': '调度并发上限'},
-          h('div', {className: 'ma-concurrency-copy'},
+          h('div', {className: 'ma-concurrency-copy', title: '主 Agent 与子任务共用 · 最高 15'},
             h('strong', null, '调度并发上限'),
-            h('span', null, '主 Agent 与子任务共用 · 最高 15')),
+            h('span', null, '与子任务共用 · 最高 15')),
           h(Choice, {
             'aria-label': '全局并发上限',
             value: String(concurrencyLimit),
@@ -3989,11 +4007,7 @@ export function createMainAgents(React, glass, Choice) {
                         h('span', {className: 'ma-subtask-type', title: subtaskTypeLabel(task)}, subtaskTypeLabel(task)),
                         h(StatusBadge, {agent: task})))))))
               : h('div', {className: 'ma-empty'},
-                  h('strong', null, showArchived ? '还没有已归档会话' : '还没有主 Agent'),
-                  h('p', null, showArchived
-                    ? '归档后的会话会显示在这里，可恢复或永久删除。'
-                    : '在需求看板领取需求后，会话将显示在这里。'
-                )))),
+                  showArchived ? '暂无已归档会话' : '暂无会话'))),
 
       trace && h(TaskTrace, {
         key: trace.id,
@@ -4044,13 +4058,13 @@ export function createMainAgents(React, glass, Choice) {
           h('span', null, '历史消息仍可查看；恢复后才能继续发送消息或切换执行器。')),
         !selected
           ? h('div', {className: 'ma-welcome'},
-              h('div', {className:'ma-welcome-mark'}, h('svg',{width:34,height:34,viewBox:'0 0 24 24',stroke:'currentColor',
+              h('div', {className:'ma-welcome-mark', 'aria-hidden':true}, h('svg',{width:28,height:28,viewBox:'0 0 24 24',stroke:'currentColor',
                 strokeWidth:1.6,fill:'none',strokeLinejoin:'round'},h('path',{d:'M3 4h18v13H9l-6 4z M7 9h10 M7 13h6'}))),
               h('h2', null, loading ? '正在读取会话…' : showArchived ? '暂无归档会话' : '从一条需求开始'),
               !loading && h(React.Fragment,null,
                 h('p', null, showArchived
                   ? '归档后的会话会显示在这里，可恢复或永久删除。'
-                  : '在看板领取需求后，在这里选择执行器并发送任务。'),
+                  : '在看板领取需求，即可选择执行器并发送任务。'),
                 h('div', {className: 'ma-welcome-actions'},
                   !showArchived && onOpenKanban && h(Button, {type:'button',variant:'filled',onClick:onOpenKanban}, '打开需求看板'),
                   h(Button, {type:'button',variant:'outline',onClick:()=>changeView('collab')}, '打开协作工作台'))))
@@ -4092,7 +4106,7 @@ export function createMainAgents(React, glass, Choice) {
                 h('div', null,
                   h('strong', null, '绑定 Worktree 已不存在')),
                 h('div', {className: 'ma-missing-actions'},
-                  h(Button, {type: 'button', size: 'sm', onClick: () => toggleRebind(true)}, '换绑 Worktree'),
+                  h(Button, {type: 'button', size: 'sm', disabled: oneClickRunning, onClick: () => toggleRebind(true)}, '换绑 Worktree'),
                   h(Button, {type: 'button', size: 'sm', variant: 'outline', disabled: deleteBusy, onClick: () => deleteSession(false)}, '删除会话'),
                   h(Button, {type: 'button', size: 'sm', variant: 'outline', disabled: deleteBusy, onClick: () => deleteSession(true)}, '删除并退回需求池'))),
               h(JellyCollapse, {open: rebindOpen},
@@ -4124,7 +4138,7 @@ export function createMainAgents(React, glass, Choice) {
                               type: 'button',
                               size: 'sm',
                               variant: item.is_current ? 'outline' : 'filled',
-                              disabled: rebindBusy || item.is_current || item.occupied_by_other || !item.exists,
+                              disabled: rebindBusy || oneClickRunning || item.is_current || item.occupied_by_other || !item.exists,
                               onClick: () => executeRebind(item.worktree_path, item.branch),
                             }, item.is_current ? '当前绑定' : '选用此 Worktree'))))
                       : h('div', {className: 'ma-card-empty'}, '当前仓库没有发现其他可用 Worktree。')),
@@ -4135,12 +4149,12 @@ export function createMainAgents(React, glass, Choice) {
                         type: 'text',
                         value: rebindPath,
                         placeholder: '例如 C:\\projects\\my-worktree 或 /path/to/worktree',
-                        disabled: rebindBusy,
+                        disabled: rebindBusy || oneClickRunning,
                         onChange: e => setRebindPath(e.target.value),
                       }),
                       h(Button, {
                         type: 'button',
-                        disabled: rebindBusy || !rebindPath.trim(),
+                        disabled: rebindBusy || oneClickRunning || !rebindPath.trim(),
                         onClick: () => executeRebind(rebindPath.trim()),
                       }, rebindBusy ? '换绑中…' : '确认换绑')))))),
               detailLoading && !detail && h('div', {className:'ma-loading'}, '正在读取会话…'),
@@ -4566,7 +4580,7 @@ export function createMainAgents(React, glass, Choice) {
                       size: 'sm',
                       variant: 'outline',
                       className: 'ma-one-click-pr-retry',
-                      disabled: busy || archived || selected.workspace_released
+                      disabled: busy || archived || rebindBusy || selected.workspace_released
                         || selected.requirement_status === 'done' || commitPreviewBusy
                         || commitBusy || acceptPreviewBusy || acceptBusy || oneClickRunning,
                       title: oneClickState.commitSubmitted
@@ -4602,7 +4616,7 @@ export function createMainAgents(React, glass, Choice) {
                         && selected.requirement_status !== 'done' && h(React.Fragment, null,
                           h(Button, {
                             type:'button', size:'sm', variant:'outline', className:'ma-one-click-pr-btn',
-                            disabled:busy || archived || selected.workspace_released || oneClickRunning || commitPreviewBusy || commitBusy || acceptPreviewBusy || acceptBusy,
+                            disabled:busy || archived || rebindBusy || selected.workspace_released || oneClickRunning || commitPreviewBusy || commitBusy || acceptPreviewBusy || acceptBusy,
                             title:'一键完成：生成 Commit 文案 → Commit → 生成 PR 文案 → Push 并创建/更新 PR；可随时切换主 Agent 视图或顶部页面，流程继续。',
                             onClick:runOneClickPr,
                           }, oneClickRunning ? `一键 PR ${oneClickStepNumber || 1}/4…` : '一键 PR'),

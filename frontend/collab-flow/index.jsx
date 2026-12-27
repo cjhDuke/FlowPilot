@@ -17,6 +17,7 @@ const nodeTypes = {
 const typeLabels = { main: '主 Agent', sub: '子 Agent', conflict: '冲突会话' };
 
 const COMPACT_QUERY = '(max-width: 740px)';
+const EMPTY_LIST = [];
 
 function nodeCardWidth(node) {
   if (node?.type === 'mainAgentNode') return 304;
@@ -42,8 +43,8 @@ function inspectorMeta(item, type) {
 }
 
 function CollabFlowInner({
-  mainAgents = [],
-  conflicts = [],
+  mainAgents = EMPTY_LIST,
+  conflicts = EMPTY_LIST,
   overview = {},
   loading = false,
   errors = [],
@@ -56,7 +57,7 @@ function CollabFlowInner({
   onRefresh,
   onBackToConversation
 }) {
-  const { fitView, setViewport } = useReactFlow();
+  const { getViewport, setViewport } = useReactFlow();
   const rootRef = useRef(null);
   const [compactViewport, setCompactViewport] = useState(() => (
     typeof window !== 'undefined' && typeof window.matchMedia === 'function'
@@ -79,7 +80,9 @@ function CollabFlowInner({
   const [canvasSize, setCanvasSize] = useState({ width: 0, height: 0 });
   const [flowReady, setFlowReady] = useState(false);
 
-  const manualPosRef = useRef({});
+  const overviewPositions = useRef({});
+  const focusedPositions = useRef({});
+  const returnView = useRef(null);
   const latestNodesRef = useRef([]);
   const isDraggingRef = useRef(false);
   const pendingFitRef = useRef(null);
@@ -113,6 +116,7 @@ function CollabFlowInner({
   }, [focusedAgentId, focusedAgent, loading]);
 
   const viewMode = focusedAgent ? 'focused' : (isExpandedAll ? 'expanded' : 'overview');
+  const manualPosRef = focusedAgent ? focusedPositions : overviewPositions;
 
   // Build graph nodes & edges
   const { nodes: calculatedNodes, edges: calculatedEdges } = useMemo(() => {
@@ -275,7 +279,7 @@ function CollabFlowInner({
     setViewport({ x: viewport.x, y: viewport.y, zoom: viewport.zoom }, { duration });
     hasInitialFitRef.current = true;
     return true;
-  }, [flowReady, compactViewport, setViewport]);
+  }, [flowReady, compactViewport, setViewport, manualPosRef]);
 
   const scheduleFit = useCallback((duration, delay = 90) => {
     if (fitTimerRef.current) {
@@ -313,6 +317,16 @@ function CollabFlowInner({
     if (nextSignature === fitInputsRef.current) return undefined;
     fitInputsRef.current = nextSignature;
 
+    // Restore only when the previous graph and canvas still match.
+    if (viewMode !== 'focused' && returnView.current) {
+      const saved = returnView.current;
+      returnView.current = null;
+      if (saved.width === canvasSize.width && saved.height === canvasSize.height &&
+          saved.nodes === JSON.stringify(calculatedNodesRef.current.map(n => n.id))) {
+        setViewport(saved.viewport, { duration: 200 });
+        return;
+      }
+    }
     const firstFit = !hasInitialFitRef.current;
     scheduleFit(firstFit ? 0 : 280, firstFit ? 60 : 90);
 
@@ -343,7 +357,7 @@ function CollabFlowInner({
       pendingFitRef.current = null;
       scheduleFit(duration, 60);
     }
-  }, [scheduleFit]);
+  }, [scheduleFit, manualPosRef]);
 
   useEffect(() => {
     if (!moreOpen) return undefined;
@@ -365,6 +379,26 @@ function CollabFlowInner({
     };
   }, [moreOpen]);
 
+  const returnToOverview = useCallback(() => {
+    setActiveDrawer(null);
+    setFocusedAgentId('');
+  }, []);
+
+  useEffect(() => {
+    if (moreOpen || (!activeDrawer && !focusedAgent)) return;
+    const onEscape = event => {
+      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return;
+      if (event.target.closest?.('input, textarea, [contenteditable="true"], [role="dialog"]')) return;
+      if (!rootRef.current?.getClientRects().length) return;
+      if (event.target !== document.body && !rootRef.current.contains(event.target)) return;
+      event.preventDefault();
+      if (activeDrawer) setActiveDrawer(null);
+      else returnToOverview();
+    };
+    document.addEventListener('keydown', onEscape);
+    return () => document.removeEventListener('keydown', onEscape);
+  }, [activeDrawer, focusedAgent, moreOpen, returnToOverview]);
+
   // Handle node click
   const handleNodeClick = useCallback((event, node) => {
     if (node.type === 'mainAgentNode') {
@@ -372,12 +406,16 @@ function CollabFlowInner({
       if (!agentId) return;
 
       if (focusedAgent && String(focusedAgent.id) === String(agentId)) {
-        // Toggle back to overview
-        setFocusedAgentId('');
-        manualPosRef.current = {};
+        returnToOverview();
       } else {
+        returnView.current = hasInitialFitRef.current && !fitTimerRef.current ? {
+          ...canvasSizeRef.current,
+          nodes: JSON.stringify(calculatedNodesRef.current.map(n => n.id)),
+          viewport: getViewport(),
+        } : null;
+        focusedPositions.current = {};
+        setActiveDrawer(null);
         setFocusedAgentId(String(agentId));
-        manualPosRef.current = {};
       }
     } else if (node.type === 'subAgentNode') {
       setSelectedInspectorItem({
@@ -390,7 +428,7 @@ function CollabFlowInner({
       setSelectedInspectorItem({ type: 'conflict', data: node.data?.conflict });
       setActiveDrawer('inspector');
     }
-  }, [focusedAgent]);
+  }, [focusedAgent, getViewport, returnToOverview]);
 
   const handlePaneClick = useCallback(() => {
     setMoreOpen(false);
@@ -406,24 +444,20 @@ function CollabFlowInner({
       return calc ? { ...n, position: calc.position } : n;
     }));
     setLayoutEpoch(v => v + 1);
-  }, [calculatedNodes, setNodes]);
+  }, [calculatedNodes, setNodes, manualPosRef]);
 
   const isExpandedOverview = isExpandedAll && !focusedAgent;
 
   const handleFilterChange = useCallback((nextMode) => {
-    manualPosRef.current = {};
+    if (nextMode === filterMode) return;
+    overviewPositions.current = {};
     setFilterMode(nextMode);
-  }, []);
+  }, [filterMode]);
 
   const handleExpandAllToggle = useCallback(() => {
-    manualPosRef.current = {};
-    if (isExpandedOverview) {
-      setIsExpandedAll(false);
-      return;
-    }
-    setFocusedAgentId('');
-    setIsExpandedAll(true);
-  }, [isExpandedOverview]);
+    overviewPositions.current = {};
+    setIsExpandedAll(expanded => !expanded);
+  }, []);
 
   // Top status stats
   const runningCount = mainAgents.filter(a => normalizeMainState(a).tone === 'running').length;
@@ -431,16 +465,13 @@ function CollabFlowInner({
   const mergeCount = mainAgents.filter(a => normalizeMainState(a).tone === 'merge').length;
   const failedCount = mainAgents.filter(a => normalizeMainState(a).tone === 'failed').length;
 
-  const totalSubtaskCount = useMemo(() => mainAgents.reduce((total, agent) => {
-    const tasks = Array.isArray(agent?.context_packet?.tasks)
-      ? agent.context_packet.tasks
-      : (Array.isArray(agent?.tasks) ? agent.tasks : []);
-    return total + tasks.length;
-  }, 0), [mainAgents]);
+  const totalSubtaskCount = useMemo(() => calculatedNodes.reduce((total, node) =>
+    total + (node.type === 'mainAgentNode' ? node.data.subtaskStats?.total || 0 : 0), 0
+  ), [calculatedNodes]);
 
   const expandToggleTitle = isExpandedOverview
     ? '收起全部子 Agent，恢复总览'
-    : `展开全部主 Agent 的子 Agent${totalSubtaskCount > 0 ? `（共 ${totalSubtaskCount} 个）` : ''}`;
+    : `展开当前筛选范围内的子 Agent（共 ${totalSubtaskCount} 个）`;
 
   // Timeline events collection
   const timelineEvents = useMemo(() => {
@@ -468,15 +499,12 @@ function CollabFlowInner({
     return evs.slice(0, 60);
   }, [mainAgents]);
 
-  const focusAll = () => {
-    setFocusedAgentId('');
-    manualPosRef.current = {};
-  };
+  const overviewLabel = filterMode === 'active' ? '活跃总览' : '主 Agent 总览';
+  const focusedTitle = focusedAgent && (focusedAgent.requirement_title || focusedAgent.title ||
+    focusedAgent.goal || focusedAgent.name || `主 Agent #${focusedAgent.id}`);
 
   const openFocusedConversation = () => {
-    if (focusedAgent && onOpenMainAgent) {
-      onOpenMainAgent(focusedAgent.id, focusedAgent.status !== 'needs_selection');
-    }
+    (onOpenMainAgent || onBackToConversation)?.(focusedAgent.id, focusedAgent.status !== 'needs_selection');
   };
 
   return (
@@ -541,24 +569,20 @@ function CollabFlowInner({
       </div>
 
       <div className="cf-toolbar">
-        <div className="cf-glass-pill cf-top-left">
+        <div className={`cf-glass-pill cf-top-left${focusedAgent ? ' cf-focus-nav' : ''}`}>
           {focusedAgent ? (
             <>
-              <button type="button" className="cf-btn primary" onClick={focusAll}>
-                返回全部主 Agent
+              <button type="button" className="cf-btn cf-back" onClick={returnToOverview}
+                title={`返回${overviewLabel}（Esc）`} aria-label={`返回${overviewLabel}`} aria-keyshortcuts="Escape">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M20 12H4m7-7-7 7 7 7" />
+                </svg>
+                {overviewLabel}
               </button>
-              <span className="cf-focused-title" title={focusedAgent.requirement_title || focusedAgent.title}>
-                {focusedAgent.requirement_title || focusedAgent.title || `主 Agent #${focusedAgent.id}`}
+              <span className="cf-focused-title" title={focusedTitle}>
+                {focusedTitle}
               </span>
-              <button
-                type="button"
-                className="cf-btn cf-expand-toggle"
-                onClick={handleExpandAllToggle}
-                title={expandToggleTitle}
-              >
-                展开全部子 Agent
-              </button>
-              <button type="button" className="cf-btn" onClick={openFocusedConversation}>
+              <button type="button" className="cf-btn cf-conversation" onClick={openFocusedConversation}>
                 进入对话
               </button>
             </>
@@ -592,7 +616,7 @@ function CollabFlowInner({
                 title={expandToggleTitle}
                 aria-pressed={isExpandedOverview}
               >
-                {isExpandedOverview ? '收起子 Agent' : '展开全部子 Agent'}
+                {isExpandedOverview ? '收起子 Agent' : filterMode === 'active' ? '展开子 Agent' : '展开全部子 Agent'}
               </button>
             </>
           )}

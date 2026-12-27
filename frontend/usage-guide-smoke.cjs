@@ -5,6 +5,16 @@ const fs = require('node:fs')
 const path = require('node:path')
 const assert = require('node:assert/strict')
 
+function installedEdge() {
+  if (process.platform !== 'win32') return ''
+  const drive = path.parse(process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows').root
+  return [
+    path.join(drive, 'Program Files (x86)', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    path.join(drive, 'Program Files', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+  ].find(candidate => candidate && fs.existsSync(candidate)) || ''
+}
+
 async function run() {
   const root = path.resolve(__dirname, '..')
   const temp = fs.mkdtempSync(path.join(root, '.tmp-guide-smoke-'))
@@ -47,7 +57,10 @@ async function run() {
       host.stdout.on('data', onData)
       ended.then(() => reject(Error('桌面宿主在启动前退出')))
     })
-    browser = await chromium.launch({ channel: 'msedge', headless: true })
+    const edgePath = installedEdge()
+    browser = await chromium.launch(edgePath
+      ? { executablePath: edgePath, headless: true }
+      : { channel: 'msedge', headless: true })
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
     const errors = []
     page.on('pageerror', error => errors.push(error.message))

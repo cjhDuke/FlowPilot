@@ -30,11 +30,15 @@ const IDLE_STATE = Object.freeze({
   completedThrough: '',
   error: '',
   commit: null,
+  worktreePath: '',
+  branch: '',
   updatedAt: 0,
 })
 const VALID_STATUSES = new Set(['idle', 'running', 'error', 'done'])
 const VALID_STEPS = new Set(ONE_CLICK_PR_STEPS)
 const activeRuns = new Map()
+const EXPECTED_WORKTREE_HEADER = 'X-FlowPilot-Expected-Worktree'
+const EXPECTED_BRANCH_HEADER = 'X-FlowPilot-Expected-Branch'
 
 function defaultStorage() {
   try {
@@ -70,6 +74,8 @@ function normalizeState(raw, {hydrate = false} = {}) {
     ? 'pr'
     : (raw.completedThrough === 'commit' || commitSubmitted ? 'commit' : '')
   let error = String(raw.error || '')
+  const worktreePath = String(raw.worktreePath || '').trim()
+  const branch = String(raw.branch || '').trim()
   const updatedAt = Number.isFinite(Number(raw.updatedAt)) ? Number(raw.updatedAt) : 0
   if (hydrate && status === 'running') {
     status = 'error'
@@ -86,6 +92,8 @@ function normalizeState(raw, {hydrate = false} = {}) {
     completedThrough,
     error: status === 'error' ? error : '',
     commit: normalizeCommit(raw.commit),
+    worktreePath,
+    branch,
     updatedAt,
   })
 }
@@ -245,6 +253,26 @@ function flowError(step, error) {
   return value
 }
 
+function bindRequestToWorkspace(request, worktreePath = '', branch = '') {
+  const expected = {}
+  const normalizedWorktree = String(worktreePath || '').trim()
+  const normalizedBranch = String(branch || '').trim()
+  if (normalizedWorktree) {
+    expected[EXPECTED_WORKTREE_HEADER] = encodeURIComponent(normalizedWorktree)
+  }
+  if (normalizedBranch) {
+    expected[EXPECTED_BRANCH_HEADER] = encodeURIComponent(normalizedBranch)
+  }
+  if (!Object.keys(expected).length) return request
+  return (path, options = {}) => {
+    const existing = options.headers
+    const headers = existing && typeof existing.entries === 'function'
+      ? {...Object.fromEntries(existing.entries()), ...expected}
+      : {...(existing || {}), ...expected}
+    return request(path, {...options, headers})
+  }
+}
+
 function markPreviewReady(kind, agentId, patch) {
   return updatePreview(kind, agentId, {
     ...patch,
@@ -397,13 +425,15 @@ async function executeOneClickPr(options, resumeFromCommit) {
     agentId,
     request,
     branch = '',
+    worktreePath = '',
     refresh,
     store,
   } = options
+  const boundRequest = bindRequestToWorkspace(request, worktreePath, branch)
   let commit = resumeFromCommit ? store.get(agentId).commit : null
   try {
     if (!resumeFromCommit) {
-      const commitDraft = await generateCommitDraft(options)
+      const commitDraft = await generateCommitDraft({...options, request: boundRequest})
       store.update(agentId, {
         step: 'commit',
         completedThrough: '',
@@ -411,6 +441,7 @@ async function executeOneClickPr(options, resumeFromCommit) {
       })
       const committed = await submitCommitStep({
         ...options,
+        request: boundRequest,
         draft: commitDraft,
         mainWorktree: commitDraft.mainWorktree,
       })
@@ -432,9 +463,9 @@ async function executeOneClickPr(options, resumeFromCommit) {
       error: '',
       updatedAt: Date.now(),
     })
-    const prDraft = await generatePrDraft({agentId, request, branch})
+    const prDraft = await generatePrDraft({agentId, request: boundRequest, branch})
     store.update(agentId, {step: 'pr-submit', updatedAt: Date.now()})
-    await submitPrStep({agentId, request, form: prDraft.form})
+    await submitPrStep({agentId, request: boundRequest, form: prDraft.form})
 
     const notice = successNotice(commit, prDraft.data)
     store.update(agentId, {
@@ -494,6 +525,23 @@ export function startOneClickPr(options = {}) {
   }
 
   const previous = store.get(agentId)
+  const requestedWorktree = String(options.worktreePath || '').trim()
+  const requestedBranch = String(options.branch || '').trim()
+  const bindingChanged = previous.status !== 'idle' && (
+    (previous.worktreePath && requestedWorktree
+      && !sameWorkspacePath(previous.worktreePath, requestedWorktree))
+    || (previous.branch && requestedBranch && previous.branch !== requestedBranch)
+  )
+  if (bindingChanged) {
+    const error = 'Worktree 或分支绑定已变化，请关闭旧的一键 PR 进度后重新开始。'
+    const state = store.update(agentId, {
+      error,
+      updatedAt: Date.now(),
+    })
+    return Promise.resolve({ok: false, error, state, step: previous.step})
+  }
+  const lockedWorktree = previous.worktreePath || requestedWorktree
+  const lockedBranch = previous.branch || requestedBranch
   const resumeFromCommit = previous.status === 'error' && previous.commitSubmitted
   store.update(agentId, {
     status: 'running',
@@ -501,6 +549,8 @@ export function startOneClickPr(options = {}) {
     commitSubmitted: resumeFromCommit,
     completedThrough: resumeFromCommit ? 'commit' : '',
     commit: resumeFromCommit ? previous.commit : null,
+    worktreePath: lockedWorktree,
+    branch: lockedBranch,
     error: '',
     updatedAt: Date.now(),
   })

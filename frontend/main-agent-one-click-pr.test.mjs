@@ -366,3 +366,116 @@ test('预览正在生成或提交时拒绝启动一键 PR，避免并行冲突',
   assert.equal(store.get(agentId).status, 'idle')
   clearPreview('commit', agentId)
 })
+
+test('一键 PR 的四步请求都携带启动时锁定的 Worktree 与分支', async () => {
+  const agentId = 'agent-one-click-bound-workspace'
+  const store = createOneClickPrStore(null, 'test-bound-workspace')
+  clearPreview('commit', agentId)
+  clearPreview('accept', agentId)
+  const worktreePath = 'C:/Repo/Worktree'
+  const branch = 'feat/one-click-pr'
+  const calls = []
+  const request = async (path, options = {}) => {
+    calls.push({
+      path,
+      worktree: options.headers?.['X-FlowPilot-Expected-Worktree'],
+      branch: options.headers?.['X-FlowPilot-Expected-Branch'],
+    })
+    if (path.endsWith('/commit-preview')) {
+      return {
+        title: '实现一键 PR',
+        body: '补充完整流程与测试',
+        generated_by: '主 Agent',
+        main_worktree: false,
+      }
+    }
+    if (path.endsWith('/commit')) {
+      return {
+        committed: true,
+        commit: {short: 'abc1234', subject: '实现一键 PR'},
+      }
+    }
+    if (path.endsWith('/acceptance-preview')) {
+      return {
+        matched: false,
+        generated_by: '主 Agent',
+        pr_title: '实现主 Agent 一键 PR',
+        pr_body: '完成四步编排并补充测试',
+        pr_head: branch,
+        pr_base: 'main',
+      }
+    }
+    if (path.endsWith('/accept')) return {ok: true}
+    throw new Error(`unexpected request: ${path}`)
+  }
+
+  const result = await startOneClickPr({
+    agentId,
+    request,
+    worktreePath,
+    branch,
+    store,
+  })
+
+  assert.equal(result.ok, true)
+  assert.equal(calls.length, 4)
+  assert.ok(calls.every(call => call.worktree === encodeURIComponent(worktreePath)))
+  assert.ok(calls.every(call => call.branch === encodeURIComponent(branch)))
+  clearPreview('commit', agentId)
+  clearPreview('accept', agentId)
+})
+
+test('失败后换绑 Worktree 或分支时拒绝跳过 Commit 的续跑', async () => {
+  const agentId = 'agent-one-click-rebind-resume'
+  const worktreePath = 'C:/Repo/Worktree'
+  const branch = 'feat/one-click-pr'
+  const store = createOneClickPrStore(null, 'test-rebind-resume')
+  clearPreview('commit', agentId)
+  clearPreview('accept', agentId)
+  const failed = createRequest(agentId, {
+    failAt: `/main-agents/${agentId}/acceptance-preview`,
+  })
+
+  const first = await startOneClickPr({
+    agentId,
+    request: failed.request,
+    worktreePath,
+    branch,
+    store,
+  })
+
+  assert.equal(first.ok, false)
+  assert.equal(first.state.commitSubmitted, true)
+  assert.equal(first.state.worktreePath, worktreePath)
+  assert.equal(first.state.branch, branch)
+
+  const reboundWorktree = createRequest(agentId)
+  const blockedWorktree = await startOneClickPr({
+    agentId,
+    request: reboundWorktree.request,
+    worktreePath: 'C:/Repo/OtherWorktree',
+    branch,
+    store,
+  })
+  assert.equal(blockedWorktree.ok, false)
+  assert.match(blockedWorktree.error, /绑定已变化/)
+  assert.equal(reboundWorktree.calls.length, 0)
+  assert.equal(blockedWorktree.state.commitSubmitted, true)
+  assert.equal(blockedWorktree.state.worktreePath, worktreePath)
+  assert.equal(blockedWorktree.state.branch, branch)
+
+  const reboundBranch = createRequest(agentId)
+  const blockedBranch = await startOneClickPr({
+    agentId,
+    request: reboundBranch.request,
+    worktreePath,
+    branch: 'feat/another-pr',
+    store,
+  })
+  assert.equal(blockedBranch.ok, false)
+  assert.match(blockedBranch.error, /绑定已变化/)
+  assert.equal(reboundBranch.calls.length, 0)
+  assert.equal(blockedBranch.state.commitSubmitted, true)
+  clearPreview('commit', agentId)
+  clearPreview('accept', agentId)
+})

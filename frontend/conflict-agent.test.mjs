@@ -13,6 +13,7 @@ import {
   conflictPrDetailTarget,
   conflictPrMergeReady,
   conflictWorktreeState,
+  conflictWorktreeDeleteConfirmation,
   prHeadLabel,
 } from './dist/conflict-agent.js'
 import {compactConflictEvents, conflictProgress, conflictReviewable, conflictReviewQueue, createConflictFeedback} from './dist/conflict-chat.js'
@@ -68,6 +69,18 @@ function batchPage(request, initialSessionId, projectRepo = 'D:/项目 A', sessi
     text: () => tree.flatMap(n => n.children).filter(s => typeof s === 'string').join(' '),
     close: () => slots.forEach(slot => slot?.cleanup?.()),
   }
+}
+
+function findWithin(node, predicate) {
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      const matched = findWithin(item, predicate)
+      if (matched) return matched
+    }
+    return undefined
+  }
+  if (!node || typeof node !== 'object') return undefined
+  return predicate(node) ? node : findWithin(node.children, predicate)
 }
 
 test('远端 PR 跟随项目切换，忽略旧请求并清空已选 PR', async t => {
@@ -230,6 +243,52 @@ test('同批次 PR 经确认移出后保留会话并刷新当前详情', async t
   assert.match(page.text(), /已将 PR #8 移出批次/)
   assert.ok(!page.nodes().some(node =>
     node.props?.['aria-label'] === '将 PR #8 移出批次'))
+})
+
+test('批次摘要折叠时仍在批次进度头部提供当前 PR 移出入口', async t => {
+  t.mock.timers.enable({apis: ['setTimeout']})
+  const calls = []
+  const batch = {
+    id: 'batch/one', status: 'processing', current_session_id: 'one',
+    merge_mode: 'manual',
+  }
+  const page = batchPage((path, options) => {
+    if (path.startsWith('/conflict-agents/pulls?')) return {pulls: []}
+    if (path === '/conflict-agents/batches/batch%2Fone/pulls/7'
+      && options?.method === 'DELETE') {
+      calls.push([path, options.method])
+      return {
+        batch: {...batch, current_session_id: ''},
+        session_id: '',
+        removed: {session_id: 'one', pr_number: 7, already_removed: false},
+      }
+    }
+    return {
+      session: {id: 'one', pr_number: 7, status: 'failed', batch},
+      batch_summary: [{id: 'one', pr_number: 7, status: 'failed'}],
+    }
+  }, 'one', 'D:/项目 A', [{id: 'one', pr_number: 7, status: 'failed', batch}])
+  t.after(page.close)
+  await page.draw()
+  const summary = page.nodes().find(node => node.tag === 'details')
+  assert.equal(summary.props.open, false)
+  const header = page.nodes().find(node => node.props?.className === 'ca-progress-head')
+  assert.ok(header)
+  assert.ok(findWithin(header, node =>
+    node.props?.['aria-label'] === '将 PR #7 移出批次'))
+  const remove = page.nodes().find(node =>
+    node.props?.['aria-label'] === '将 PR #7 移出批次')
+  const pending = remove.props.onClick()
+  await page.draw()
+  const dialog = page.nodes().find(node => node.props?.open && node.props?.onConfirm)
+  assert.match(dialog.props.message, /从列表收起.*已归档.*保留/s)
+  dialog.props.onConfirm()
+  await pending
+  await page.draw()
+  assert.deepEqual(calls, [[
+    '/conflict-agents/batches/batch%2Fone/pulls/7', 'DELETE',
+  ]])
+  assert.match(page.text(), /已将 PR #7 移出批次并从列表收起/)
 })
 
 test('正在执行或持锁的批次 PR 禁用移出入口', async t => {
@@ -399,6 +458,120 @@ test('未开启自动清理时已合并 PR 仍可从工作树卡片手动清理'
   assert.deepEqual(calls, [['/conflict-agents/sessions/one/complete', 'POST']])
 })
 
+test('冲突工作树删除提示只接受带一次性令牌的结构化确认', () => {
+  const detail = {
+    code: 'worktree_delete_confirmation_required',
+    confirmation: {token: 'scope-token', message: '检测到未跟踪内容。'},
+  }
+  assert.equal(conflictWorktreeDeleteConfirmation(detail), detail)
+  assert.equal(conflictWorktreeDeleteConfirmation({
+    code: 'worktree_delete_confirmation_required', confirmation: {message: '缺少令牌'},
+  }), null)
+  assert.equal(conflictWorktreeDeleteConfirmation({message: '普通错误'}), null)
+})
+
+test('冲突工作树确认清理范围后携带令牌直接删除', async t => {
+  const calls = []
+  const confirmation = {
+    code: 'worktree_delete_confirmation_required',
+    message: '检测到未跟踪或忽略内容，继续后将一并清理。',
+    requires_confirmation: true,
+    confirmation: {
+      token: 'scope-token',
+      message: '检测到工作树中有未跟踪或忽略内容。继续后将一并清理：\n'
+        + '- frontend/dist/workbench/\n'
+        + '删除工作树后将无法通过 Git 恢复。',
+    },
+  }
+  const session = {
+    id: 'one', source_kind: 'github_pr', pr_number: 8,
+    status: 'merged', pr_state: 'merged',
+    worktree_path: 'D:/worktrees/pr-8', worktree_exists: true,
+    batch: {id: 'done', status: 'completed', merge_mode: 'manual'},
+    base_branch: 'main',
+  }
+  const page = batchPage((path, options) => {
+    if (options?.method === 'POST') {
+      calls.push(JSON.parse(options.body))
+      if (calls.length === 1) {
+        return Promise.reject(Object.assign(new Error(confirmation.message), {
+          status: 409, detail: confirmation,
+        }))
+      }
+      return {session, worktree_cleanup: {deleted: true}}
+    }
+    return {session}
+  }, 'one', 'D:/项目 A', [session])
+  t.after(page.close)
+  await page.draw()
+  const pending = page.button('清理 PR 工作树').onClick()
+  await page.draw()
+  page.nodes().find(node => node.props?.open && node.props?.onConfirm).props.onConfirm()
+  await new Promise(resolve => setImmediate(resolve))
+  await page.draw()
+  const scopeDialog = page.nodes().find(node =>
+    node.props?.open && node.props?.title === '确认清理并删除工作树')
+  assert.match(scopeDialog.props.message, /frontend\/dist\/workbench/)
+  assert.match(scopeDialog.props.message, /无法通过 Git 恢复/)
+  scopeDialog.props.onConfirm()
+  await pending
+  await page.draw()
+  assert.deepEqual(calls, [
+    {force: false, confirmation_token: ''},
+    {force: false, confirmation_token: 'scope-token'},
+  ])
+})
+
+test('删除冲突对话收到清理范围确认后直接删除会话和工作树', async t => {
+  const deletes = []
+  const confirmation = {
+    code: 'worktree_delete_confirmation_required',
+    message: '检测到未跟踪或忽略内容，继续后将一并清理。',
+    requires_confirmation: true,
+    confirmation: {
+      token: 'scope-token',
+      message: '检测到工作树中有未跟踪或忽略内容。继续后将一并清理：\n'
+        + '- frontend/dist/workbench/\n'
+        + '删除工作树后将无法通过 Git 恢复。',
+    },
+  }
+  const session = {
+    id: 'one', source_kind: 'github_pr', pr_number: 8,
+    status: 'ready', pr_state: 'open',
+    worktree_path: 'D:/worktrees/pr-8', worktree_exists: true,
+    base_branch: 'main',
+  }
+  const page = batchPage((path, options) => {
+    if (options?.method === 'DELETE') {
+      deletes.push(path)
+      if (deletes.length === 1) {
+        return Promise.reject(Object.assign(new Error(confirmation.message), {
+          status: 409, detail: confirmation,
+        }))
+      }
+      return {deleted: true, session_id: 'one'}
+    }
+    return path.startsWith('/conflict-agents/pulls') ? {pulls: []} : {session}
+  }, 'one', 'D:/项目 A', [session])
+  t.after(page.close)
+  await page.draw()
+  const pending = page.button('删除对话').onClick()
+  await page.draw()
+  page.nodes().find(node => node.props?.open && node.props?.onConfirm).props.onConfirm()
+  await new Promise(resolve => setImmediate(resolve))
+  await page.draw()
+  const scopeDialog = page.nodes().find(node =>
+    node.props?.open && node.props?.title === '确认清理并删除工作树')
+  assert.match(scopeDialog.props.message, /frontend\/dist\/workbench/)
+  scopeDialog.props.onConfirm()
+  await pending
+  await page.draw()
+  assert.deepEqual(deletes, [
+    '/conflict-agents/sessions/one',
+    '/conflict-agents/sessions/one?confirmation_token=scope-token',
+  ])
+})
+
 test('一句话只预览当前项目开放的 main PR，保留指定顺序并拒绝不明确的范围', () => {
   const pulls = [8, 7, 9, 10].map(number => ({
     number, state: 'open', base: {ref: number === 9 ? 'dev' : 'main'}, head: {sha: String(number)}, draft: number === 10,
@@ -489,6 +662,31 @@ test('批次控制按状态开放，保留错误和摘要，重试后切换到�
   assert.deepEqual(calls, [['/conflict-agents/batches/a%2Fb/retry', 'POST']])
   assert.match(page.text(), /PR #5/)
   assert.ok(!page.button('跳过') && !page.button('终止批次'))
+})
+
+test('已终止批次提供恢复入口并重新排队当前 PR', async t => {
+  let status = 'terminated'
+  const calls = []
+  const page = batchPage((path, options) => {
+    const batch = {id: 'a/b', status, current_session_id: 'one', merge_mode: 'auto'}
+    if (options) {
+      calls.push([path, options.method])
+      status = 'processing'
+      return {batch: {...batch, status}, session_id: 'one'}
+    }
+    return {
+      session: {id: 'one', pr_number: 4, status, batch},
+      batch_summary: [{pr_number: 4, status, last_error: ''}],
+    }
+  }, 'one')
+  t.after(page.close)
+  await page.draw()
+  assert.ok(page.button('恢复'))
+  assert.ok(!page.button('终止批次'))
+  await page.button('恢复').onClick()
+  await page.draw()
+  assert.deepEqual(calls, [['/conflict-agents/batches/a%2Fb/resume', 'POST']])
+  assert.ok(page.button('暂停') && !page.button('恢复'))
 })
 
 test('单条完成后继续跟踪批次，自动切换到暂停的 PR', async t => {

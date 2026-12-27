@@ -1210,3 +1210,31 @@ test('一键 PR 运行中禁用冲突操作且保留三视图切换', () => {
   assert.equal((source.match(/className:'ma-view-switch'/g) || []).length, 1)
   assert.match(source, /items: viewSwitchItems/)
 })
+
+test('一键 PR 运行中禁止换绑 Worktree 并锁定启动时的绑定', () => {
+  const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  const toggleRebind = source.slice(
+    source.indexOf('async function toggleRebind('),
+    source.indexOf('async function executeRebind('),
+  )
+  const executeRebind = source.slice(
+    source.indexOf('async function executeRebind('),
+    source.indexOf('async function cleanupWorkspaceWithConfirmation('),
+  )
+  const runSource = source.slice(
+    source.indexOf('async function runOneClickPr('),
+    source.indexOf('async function openCommit('),
+  )
+
+  assert.match(toggleRebind, /oneClickRunning \|\| isOneClickPrRunning\(selectedId\)/)
+  assert.match(toggleRebind, /setRebindOpen\(false\)/)
+  assert.match(executeRebind, /oneClickRunning \|\| isOneClickPrRunning\(selectedId\)/)
+  assert.match(executeRebind, /完成后再换绑 Worktree/)
+  assert.match(runSource, /rebindBusy/)
+  assert.match(runSource, /worktreePath = String\(selected\.worktree_path/)
+  assert.match(runSource, /branch = String\(selected\.branch/)
+  assert.match(runSource, /worktreePath,\s+mainWorktree,/)
+  assert.match(source, /disabled: oneClickRunning, onClick: \(\) => toggleRebind\(\)/)
+  assert.match(source, /disabled: rebindBusy \|\| oneClickRunning \|\| item\.is_current/)
+  assert.match(source, /disabled: rebindBusy \|\| oneClickRunning \|\| !rebindPath\.trim\(\)/)
+})
