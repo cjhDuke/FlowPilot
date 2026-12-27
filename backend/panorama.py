@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 import kanban
 import providers
+from panorama_planning import Technical, coordinate, handoff
 
 
 class Node(BaseModel):
@@ -24,6 +25,7 @@ class Node(BaseModel):
     scope: str = Field(default="", max_length=1500)
     objective: str = Field(default="", max_length=1500)
     acceptance: str = Field(default="", max_length=1500)
+    technical: Technical | None = None
     x: float | None = None
     y: float | None = None
 
@@ -100,6 +102,11 @@ def revise(state, nodes, ai=False):
     schedule(nodes)
     for node in nodes:
         prev = old.get(node["id"], {})
+        if not ai:
+            # Manual layout and form edits cannot forge model source evidence.
+            node["technical"] = prev.get("technical")
+        if not node.get("technical") or node["kind"] != "requirement":
+            node.pop("technical", None)
         if ai:
             for field in ("x", "y"):
                 node[field] = prev.get(field)
@@ -156,11 +163,12 @@ def publish(conn, state):
         links.setdefault(n["id"], {"id": uuid4().hex, "key": f"R{len(links)+1}"})
     now = kanban._now()
     changed = []
-    ordered = sorted(ready, key=lambda n: n["stage"])
+    advice = coordinate(ready)
+    ordered = sorted(ready, key=lambda n: advice[n["id"]]["wave"])
     for n in ordered:
         link = links[n["id"]]
-        detail = describe(items, n)
-        check(len(detail) <= 5000, "层级路径或详情过长，请缩短后再同步")
+        detail = describe(items, n) + handoff(items, n, advice[n["id"]])
+        check(len(detail) <= 5000, f"{n['title']} 的说明与技术规划超过 5000 字，请精简后同步")
         fields = dict(title=n["title"], detail=detail, priority=n["priority"], stage=n["stage"],
                       depends_on=json.dumps([links[d]["key"] for d in n["dependsOn"]]))
         if "published" in link:
@@ -217,7 +225,8 @@ def view(conn, state):
                 "SELECT title,status FROM wb_main_agent_task WHERE agent_id=?", (card["agent"],))])
     history = [dict(r) for r in conn.execute(
         "SELECT revision,action,created FROM panorama WHERE repo=? ORDER BY revision DESC", (state["repo"],))]
-    return dict(state, cards=cards, history=history, source=kanban.board_source(conn, state["repo"]))
+    return dict(state, cards=cards, history=history, planning=coordinate(state["nodes"]),
+                source=kanban.board_source(conn, state["repo"]))
 
 
 def current(conn, body=None):
@@ -245,7 +254,7 @@ def register(app, connect, model_session, provider_error):
             session = model_session(request, body.connection)
             try:
                 answer = analyze(session, snapshot["nodes"], snapshot["messages"], body.text,
-                                 body.focus, body.document)
+                                 body.focus, body.document, snapshot["repo"])
                 proposal = TypeAdapter(list[Node]).validate_python(answer["nodes"])
             except ValidationError:
                 raise HTTPException(422, "模型返回的需求节点格式有误，请重试") from None

@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -416,6 +417,82 @@ def test_main_change_requeues_fresh_verification(batch, monkeypatch):
     assert batch.detail()["session"]["batch"]["status"] == "terminated"
 
 
+def test_retry_after_main_change_preserves_dirty_worktree(batch, monkeypatch):
+    verified_bases = []
+
+    def failed_verification(session, report, **kw):
+        worktree = Path(session["worktree_path"])
+        (worktree / "partial-fix.txt").write_text("kept\n", encoding="utf-8")
+        ca.triage._git(worktree, "add", "partial-fix.txt")
+        report.update(
+            status="failed",
+            selection_error="模拟构建失败",
+            tree=ca.triage._git(worktree, "write-tree").strip(),
+            summary="构建失败",
+            tests=[],
+        )
+        raise RuntimeError("构建失败")
+
+    monkeypatch.setattr(ca.triage, "verify", failed_verification)
+    batch.jobs.pop()()
+    assert not batch.merged and "构建失败" in batch.detail()["session"]["last_error"]
+    with batch.client.app.state.connect() as conn:
+        repo_root, worktree_path = conn.execute(
+            "SELECT repo_root,worktree_path FROM wb_conflict_session WHERE id=?",
+            (batch.sid,),
+        ).fetchone()
+    root = Path(repo_root)
+    (root / "main-update.txt").write_text("main moved\n", encoding="utf-8")
+    ca.triage._git(root, "add", "main-update.txt")
+    ca.triage._git(root, "commit", "-m", "advance main")
+    ca.triage._git(root, "push", "upstream", "main")
+    new_base = ca.triage._git(root, "rev-parse", "main").strip()
+
+    def verify(session, report, **kw):
+        verified_bases.append(report["base"])
+        worktree = Path(session["worktree_path"])
+        assert (worktree / "partial-fix.txt").read_text(encoding="utf-8") == "kept\n"
+        assert ca.triage._git(worktree, "show", "HEAD:partial-fix.txt") == "kept\n"
+        tree = ca.triage._git(worktree, "write-tree").strip()
+        report.update(
+            status="passed",
+            tree=tree,
+            summary="通过",
+            tests=[{"file": "test.py", "status": "passed", "failures": []}],
+        )
+        kw["event"]("验证完成", report["summary"])
+        return tree
+
+    def publish(conn, session, guard):
+        guard()
+        tip = ca._check_workspace(session, allow_untracked=True)
+        number = session["pr_number"]
+        batch.pulls[number - 7]["head"]["sha"] = tip
+        conn.execute(
+            "UPDATE wb_conflict_session SET pr_head_sha=?,updated=? WHERE id=?",
+            (tip, ca._now(), session["id"]),
+        )
+        conn.commit()
+        return tip
+
+    def merge(conn, number, body, *, conflict_guard, conflict_repo):
+        conflict_guard()
+        assert body.expected_sha == batch.pulls[number - 7]["head"]["sha"]
+        batch.merged.append(number)
+        return {"merged": True, "worktree_cleanup": {"deleted": False}}
+
+    monkeypatch.setattr(ca.triage, "verify", verify)
+    monkeypatch.setattr(ca, "_publish_remote_resolution", publish)
+    monkeypatch.setattr(ca.github_pr, "merge_pull", merge)
+    assert batch.action("retry") == "processing"
+    batch.jobs.pop()()
+    assert batch.jobs
+    batch.jobs.pop()()
+    assert verified_bases == [new_base], batch.detail()
+    assert batch.merged == [7], batch.detail()
+    assert Path(worktree_path).is_dir()
+
+
 def test_expired_thread_restores_context_once(tmp_path, monkeypatch, requirement_lock_remote):
     client = _client(tmp_path)
     root, wt = _repo(tmp_path)
@@ -529,14 +606,33 @@ def test_running_followup_is_queued_and_consumed_in_same_session(
 
 def test_terminate_during_verification_releases_before_worker_returns(batch, monkeypatch):
     checked = []
+    calls = 0
+
+    def lock_held():
+        with batch.client.app.state.connect() as conn:
+            row = conn.execute(
+                "SELECT repo_lock_held FROM wb_conflict_session WHERE id=?",
+                (batch.sid,),
+            ).fetchone()
+            return bool(row and row[0])
 
     def verify(session, report, **kw):
-        assert batch.detail()["session"]["repo_lock_held"]
-        assert batch.action("terminate") == "terminated"
-        checked.append(batch.detail()["session"]["repo_lock_held"])
+        nonlocal calls
+        calls += 1
+        assert lock_held()
+        if calls == 1:
+            assert batch.action("terminate") == "terminated"
+            checked.append(lock_held())
         return passed(session, report, **kw)
 
     monkeypatch.setattr(ca.triage, "verify", verify)
     batch.jobs.pop(0)()
     assert checked == [0]
     assert not batch.merged
+    detail = batch.detail()
+    assert detail["session"]["status"] == "cancelled"
+    assert detail["session"]["turn_claimed"] == 0
+    assert batch.action("resume") == "processing"
+    assert len(batch.jobs) == 1
+    batch.jobs.pop(0)()
+    assert batch.merged == [7]
