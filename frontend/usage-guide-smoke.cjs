@@ -83,7 +83,7 @@ async function run() {
     await page.waitForSelector('.fp-guide-page')
     assert.equal(await page.locator('.fp-shell').getAttribute('data-page'), '10')
     assert.equal(await page.locator('.fp-guide-section').count(), 5)
-    assert.equal(await page.locator('.fp-guide-shortcuts button').count(), 7)
+    assert.equal(await page.locator('.fp-guide-shortcuts button').count(), 9)
     assert.equal(await page.locator('.fp-guide-faq-list details').count(), 5)
     assert.match(await page.locator('#usage-guide-title').innerText(), /需求|交付|一条|稳妥/)
     assert.equal(await page.locator('#usage-guide-title').evaluate(element => getComputedStyle(element).whiteSpace), 'normal')

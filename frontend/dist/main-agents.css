@@ -652,7 +652,7 @@
 
 .ma-runtime-strip {
   display: grid;
-  grid-template-columns: 1.35fr .85fr .75fr 1.45fr;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
   gap: 8px;
   max-width: 1080px;
   margin: 0 auto 16px;
@@ -669,6 +669,10 @@
   padding: 8px 10px;
   border-radius: 11px;
   background: linear-gradient(145deg, rgba(247, 251, 255, .96), rgba(237, 245, 255, .8));
+}
+
+.ma-runtime-cell.wide {
+  grid-column: span 2;
 }
 
 .ma-runtime-cell span,
@@ -1273,7 +1277,8 @@
 
 .ma-terminal-log {
   flex: none;
-  width: 92%;
+  width: 100%;
+  box-sizing: border-box;
   border-block: 1px solid rgba(89, 129, 185, .18);
 }
 
@@ -1781,7 +1786,11 @@ button.ma-subtask-event-main:focus-visible { outline: 2px solid rgba(37, 99, 235
     grid-template-columns: 1fr 1fr;
   }
   .ma-runtime-strip {
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .ma-runtime-strip > .ma-runtime-cell:first-child,
+  .ma-runtime-strip > .ma-runtime-cell.wide {
+    grid-column: span 2;
   }
   .ma-context-card:first-child {
     grid-column: 1 / -1;
@@ -1856,6 +1865,11 @@ button.ma-subtask-event-main:focus-visible { outline: 2px solid rgba(37, 99, 235
   }
   .ma-runtime-strip {
     grid-template-columns: 1fr;
+  }
+  .ma-runtime-strip > .ma-runtime-cell,
+  .ma-runtime-strip > .ma-runtime-cell:first-child,
+  .ma-runtime-strip > .ma-runtime-cell.wide {
+    grid-column: auto;
   }
   .ma-context-card:first-child {
     grid-column: auto;
@@ -2321,14 +2335,14 @@ button.ma-subtask-event-main:focus-visible { outline: 2px solid rgba(37, 99, 235
 .ma-pick[aria-pressed=true] i { border:5px solid #3972df }
 .ma-pick:disabled { cursor:default; color:#60738e; opacity:1 }
 .ma-pick:disabled small { color:#915422 }
-.ma-setup-fields { min-width:0; display:flex; flex-direction:column; gap:19px }
+.ma-setup-fields { min-width:0; display:flex; flex-direction:column; gap:19px; padding-top:19px }
 .ma-setup-fields h4 { font-size:18px; overflow-wrap:anywhere; margin:0 }
 .ma-setup-fields label, .ma-setup-fields .cli-model-label label { display:grid; gap:8px; color:#3a5476; font-size:15px; font-weight:600 }
 .ma-setup-fields .cli-model-input input {
   border-radius:12px; border:1px solid #bfd1e8; padding:10px 12px; background:white; font:inherit; font-size:15px; color:#1b3b60;
 }
 .ma-setup-fields .cli-model-input button, .ma-setup-fields .cli-model-options button {font-size:14px}
-.ma-setup-confirm { gap:14px; padding-top:17px; border-top:1px solid #dee8f6; margin-top:auto }
+.ma-setup-confirm { gap:14px; padding-top:17px; border-top:1px solid #dee8f6; margin-top:18px }
 .ma-setup-confirm p, .ma-setup-none { font-size:14px; color:#536b89 }
 .ma-setup-confirm button { margin-left:auto }
 .ma-chat-mode { font-size:15px; color:#446589 }
@@ -2336,6 +2350,7 @@ button.ma-subtask-event-main:focus-visible { outline: 2px solid rgba(37, 99, 235
 .ma-view-conversation .ma-ready-card p { margin-top:4px }
 @container (max-width:690px) {
   .ma-setup-grid { grid-template-columns:minmax(0,1fr); gap:20px }
+  .ma-setup-fields { padding-top:0 }
   .ma-pick-list { flex-direction:row; flex-wrap:wrap }
   .ma-pick { flex:1 1 210px }
 }
@@ -3123,6 +3138,13 @@ button.ma-subtask-event-main:focus-visible { outline: 2px solid rgba(37, 99, 235
   color: var(--ma-blue, #2563eb);
 }
 
+.ma-roster-more summary:hover,
+.ma-roster-more[open] summary {
+  border-color: rgba(190, 75, 65, .3);
+  background: #fff3f1;
+  color: #a93b32;
+}
+
 .ma-head-more-menu {
   position: absolute;
   top: calc(100% + 6px);
@@ -3684,11 +3706,6 @@ button.ma-subtask-event-main:focus-visible { outline: 2px solid rgba(37, 99, 235
 }
 
 /* C. ad2bc43 interaction optimizations */
-.fp-shell .ma-terminal-log > summary::after {
-  content: none;
-  display: none;
-}
-
 .ma-terminal-log > summary::before {
   transition: transform .34s var(--spring, cubic-bezier(.18, 1.5, .36, 1));
 }
@@ -4028,7 +4045,7 @@ button.ma-subtask-event-main:focus-visible { outline: 2px solid rgba(37, 99, 235
 
 .ma-command-log > summary,
 .ma-extra-log > summary {
-  padding: 8px 10px;
+  padding: 8px 11px;
 }
 
 .ma-command-log > summary:hover,

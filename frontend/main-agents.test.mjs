@@ -1248,3 +1248,45 @@ test('一键 PR 运行中禁止换绑 Worktree 并锁定启动时的绑定', () 
   assert.match(source, /disabled: rebindBusy \|\| oneClickRunning \|\| item\.is_current/)
   assert.match(source, /disabled: rebindBusy \|\| oneClickRunning \|\| !rebindPath\.trim\(\)/)
 })
+
+test('主 Agent 左侧清理入口使用垃圾桶图标，执行器设置与活动行保持对齐', () => {
+  const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  const css = readFileSync(new URL('./dist/main-agents.css', import.meta.url), 'utf8')
+
+  assert.match(source, /const TRASH_ICON = \[/)
+  const rosterMore = source.slice(
+    source.indexOf("className: 'ma-roster-more'"),
+    source.indexOf("h('button',{className:'ma-show-roster'"),
+  )
+  assert.match(rosterMore, /Icon\(TRASH_ICON\)/)
+  assert.match(rosterMore, /aria-label': '批量清理'/)
+  const headAt = source.indexOf("className: 'ma-head-more'")
+  const headMore = source.slice(
+    headAt,
+    source.indexOf("return h('section'", headAt),
+  )
+  assert.match(headMore, /Icon\(MORE_ICON\)/)
+
+  const setup = source.slice(
+    source.indexOf('function SessionSetup('),
+    source.indexOf('function TaskTrace('),
+  )
+  const fieldsAt = setup.indexOf("className:'ma-setup-fields'")
+  const noneAfterFields = setup.indexOf(": h('div',{className:'ma-setup-none'}", fieldsAt)
+  const confirmAt = setup.indexOf("selected && h('div', {className:'ma-setup-confirm'}")
+  assert.ok(fieldsAt >= 0 && noneAfterFields > fieldsAt && confirmAt > noneAfterFields,
+    '执行器设置确认区应位于两栏网格之外，横跨整行')
+  assert.match(css, /\.ma-setup-fields \{[^}]*padding-top:19px/)
+  assert.match(css, /\.ma-setup-confirm \{[^}]*margin-top:18px/)
+  assert.match(css, /\.ma-setup-confirm button \{ margin-left:auto \}/)
+
+  assert.match(css, /\.ma-runtime-strip \{\s*display: grid;\s*grid-template-columns: repeat\(7, minmax\(0, 1fr\)\)/)
+  assert.match(css, /\.ma-runtime-cell\.wide \{\s*grid-column: span 2/)
+  assert.match(css, /\.ma-runtime-strip > \.ma-runtime-cell,\s*\.ma-runtime-strip > \.ma-runtime-cell:first-child,\s*\.ma-runtime-strip > \.ma-runtime-cell\.wide \{\s*grid-column: auto/)
+  assert.match(css, /\.ma-runtime-strip > \.ma-runtime-cell\.wide \{\s*grid-column: auto/)
+
+  assert.match(css, /\.ma-terminal-log \{\s*flex: none;\s*width: 100%;\s*box-sizing: border-box/)
+  assert.match(css, /\.ma-command-log > summary,\s*\.ma-extra-log > summary \{\s*padding: 8px 11px/)
+  assert.doesNotMatch(css, /\.fp-shell \.ma-terminal-log > summary::after \{/)
+  assert.match(css, /\.ma-roster-more\[open\] summary \{[^}]*color: #a93b32/)
+})

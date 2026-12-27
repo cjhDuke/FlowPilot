@@ -12,17 +12,19 @@ export function createUsageGuide(React, glass) {
   ]
 
   const shortcuts = [
-    { page: 5, icon: '▤', title: '需求看板', description: '领取需求并推进开发。' },
-    { page: 7, icon: '⌘', title: 'Agent 规则', description: '配置执行器与权限。' },
-    { page: 8, icon: '⑂', title: 'Git 树', description: '查看分支与差异。' },
-    { page: 6, icon: '◎', title: '主 Agent', description: '规划并分派子任务。' }
+    { page: 8, icon: '⑂', title: 'Git 树', description: '核对分支、Worktree 与真实差异。' },
+    { page: 5, icon: '▤', title: '需求看板', description: '点击“领取”后进入开发。' },
+    { page: 7, icon: '⌘', title: 'Agent 规则', description: '管理执行器、路由与全局硬约束。' },
+    { page: 6, icon: '◎', title: '主 Agent', description: '选择权限并派发子任务。' },
+    { page: 9, icon: '⇄', title: '冲突合并', description: '批量同步、处理冲突并验证。' },
+    { page: 11, icon: '◈', title: '需求分析', description: '整理目标并同步到需求看板。' }
   ]
 
   const route = [
-    ['01', '准备', '绑定仓库与模型'],
-    ['02', '发起', '说明目标与边界'],
-    ['03', '协作', '分派与推进'],
-    ['04', '交付', '验证与提交']
+    ['01', '准备', '绑定仓库与执行器'],
+    ['02', '发起', '领取并说明边界'],
+    ['03', '协作', '分派与控制并发'],
+    ['04', '交付', '验证、提交与合并']
   ]
 
   function StepHeading({ number, title, children }) {
@@ -82,32 +84,30 @@ export function createUsageGuide(React, glass) {
 
     const prepare = h('section', { id: 'usage-prepare', className: 'fp-guide-section' },
       h(StepHeading, { number: '01', title: '完成首次准备' },
-        '先让 FlowPilot 知道代码在哪里、由谁执行，以及能修改哪些文件。'),
+        '先绑定代码仓库，分清模型任务与主 Agent 执行器，再做一次只读检查。'),
       h('div', { className: 'fp-guide-action-grid' },
-        h(ActionCard, { label: '绑定代码', title: '选择本地 Git 仓库' },
-          h('p', null, '打开左上角“项目设置”，填写 Git 仓库路径并保存。目录应包含 ',
-            h('code', null, '.git'),
-            '，FlowPilot 不会替普通文件夹初始化仓库。')),
-        h(ActionCard, { label: '连接模型', title: '配置供应商与模型' },
-          h('p', null, '打开左下角“设置”，在“模型与密钥”中选择供应商、填写密钥并获取或指定模型。任务开始前请确认当前选中的模型。')),
-        h(ActionCard, { label: '设定权限', title: '检查 Agent 规则' },
-          h('p', null, '在“Agent 规则”中维护可用执行器。只读执行器用于分析代码；需要改文件时，明确选择可写执行器，并限定允许修改的范围和验收条件。')),
+        h(ActionCard, { label: '绑定代码', title: '选择或初始化 Git 仓库' },
+          h('p', null, '打开左上角“项目设置”选择已有 Git 仓库；普通或空文件夹不会静默初始化，确认后由 FlowPilot 初始化 Git 仓库并绑定。')),
+        h(ActionCard, { label: '左下角入口', title: '区分账号、指南与设置' },
+          h('p', null, '桌面左下角依次为账号、使用指南、设置，账号入口的 GitHub 状态灯在钥匙图标前；窄屏从顶部页签末尾打开使用指南。“设置”只管理“模型与密钥”，供需求分析与需求拆解等模型任务使用。')),
+        h(ActionCard, { label: '主 Agent', title: '启用本机通用 CLI 执行器' },
+          h('p', null, '在“Agent 规则 → 执行器”中启用本机通用 CLI 执行器，并按需配置子任务路由与全局硬约束。主 Agent 不使用左下角“设置”里的模型；具体执行器、模型、思考强度与权限在会话中选择。')),
         h(ActionCard, { label: '确认环境', title: '先做一次只读检查' },
-          h('p', null, '首次绑定仓库时，先在主 Agent 中提出只读问题。确认能读取文件、定位代码后，再进入修改任务。'))),
+          h('p', null, '首次绑定仓库或更换执行器后，先在主 Agent 以只读权限提问，确认能读取文件并定位代码，再允许修改 Worktree。'))),
       h('div', { className: 'fp-guide-check' },
         h('strong', null, '准备完成的标志'),
-        h('span', null, '项目设置能看到目标仓库，设置中显示可用模型，Agent 规则中有合适的执行器。')))
+        h('span', null, '项目设置已绑定目标仓库，设置中的模型可供需求分析使用，Agent 规则中已有可用 CLI 执行器。')))
 
     const start = h('section', { id: 'usage-start', className: 'fp-guide-section' },
-      h(StepHeading, { number: '02', title: '清楚地说出任务' },
-        '明确目标、范围、约束与验收标准。'),
+      h(StepHeading, { number: '02', title: '先领取，再说清任务' },
+        '新建卡片不等于已领取；明确目标、范围、约束与验收标准。'),
       h('div', { className: 'fp-guide-two-col' },
         h('div', { className: 'fp-guide-panel' },
-          h('h3', null, '在协作入口发起'),
+          h('h3', null, '从想法到任务'),
           h('ul', null,
-            h('li', null, h('b', null, '需求分析：'), '确定目标并同步看板。'),
-            h('li', null, h('b', null, '需求看板：'), '管理待办与独立工作树。'),
-            h('li', null, h('b', null, '主 Agent：'), '说明目标与验收条件。'))),
+            h('li', null, h('b', null, '需求分析：'), '整理目标、拆分模块，确认后同步到需求看板。'),
+            h('li', null, h('b', null, '需求看板：'), '新建卡片只是待办；点击“领取”会核对本地与远端 main，再创建任务分支、独立 Worktree 和主 Agent 会话。'),
+            h('li', null, h('b', null, '主 Agent：'), '在已有任务会话中继续，发送前核对执行器、模型、思考强度和会话权限。'))),
         h('div', { className: 'fp-guide-prompt-example' },
           h('span', null, '推荐写法'),
           h('p', null, '目标：修复登录页按钮溢出。'),
@@ -115,37 +115,43 @@ export function createUsageGuide(React, glass) {
           h('p', null, '约束：保留视觉风格，不加依赖。'),
           h('p', null, '验收：375px 宽度无滚动，测试通过。'))),
       h('div', { className: 'fp-guide-tip' },
-        h('b', null, '涉及写入前'),
-        h('span', null, '核对范围与密钥，确保无无关文件入内。')))
+        h('b', null, '权限与确认'),
+        h('span', null, '普通会话消息按当前会话权限执行，不会每次额外弹出修改范围确认；发送前选好只读、允许修改 Worktree 或完全访问（完全访问需确认），并写清边界。')))
 
     const flowItems = [
-      ['领取需求', '在“需求看板”领取待办卡片，在独立工作树中开发。'],
-      ['配置路线', '在“主 Agent”核对执行器与权限。'],
-      ['发送指令', '说明目标、路径与验收条件。'],
-      ['跟踪结果', '查看日志，按需重试。']
+      ['核对执行器', '在主 Agent 会话中选择执行器、模型、思考强度和权限：只读、允许修改 Worktree，或经确认后使用完全访问。'],
+      ['分派子任务', '按可独立交付的功能切片派发子任务；同一 Worktree 的写任务串行执行，避免互相覆盖。'],
+      ['跟踪执行', '展开子任务可查看工具调用、命令输出、文件变更与异常；协作工作台支持筛选和聚焦。'],
+      ['协作与排队', '支持附件与视图切换；运行中排队的消息可逐条撤销。只读侧边聊天继承上下文快照，不写回主会话，删除后可随最新主对话重建。']
     ]
 
     const collaborate = h('section', { id: 'usage-collaborate', className: 'fp-guide-section' },
       h(StepHeading, { number: '03', title: '用看板与主 Agent 推进' },
-        '需求进入开发后，用“需求看板”管理状态，用“主 Agent”组织执行和子任务。'),
+        '看板负责状态与领取，主 Agent 负责执行、子任务、排队和只读侧边聊天。'),
       h('ol', { className: 'fp-guide-flow-list' }, flowItems.map(([title, description], index) =>
         h('li', { key: title },
           h('span', null, String(index + 1)),
           h('div', null, h('h3', null, title), h('p', null, description))))),
+      h('div', { className: 'fp-guide-check' },
+        h('strong', null, '调度上限'),
+        h('span', null, '未完成子任务默认上限 16，可在“Agent 规则 → 子任务路由 → 全局硬约束”调整为 1–64；主 Agent 左侧的“调度并发上限”为主 Agent 与子任务共用，范围为 1–15。')),
+      h('div', { className: 'fp-guide-tip' },
+        h('b', null, '批量清理'),
+        h('span', null, '主 Agent 左侧栏右上角的垃圾桶图标用于一键清除已完成工作树或对话，不是“更多”三点菜单。')),
       h('div', { className: 'fp-guide-shortcuts' }, shortcuts.map(item =>
         h(Shortcut, { key: item.page, ...item, onNavigate }))))
 
     const deliveryCards = [
-      ['检查', '查看 Git 树与差异', '核对改动范围与分支。'],
-      ['验证', '运行测试复核', '确保测试通过与验收达成。'],
-      ['提交', '生成 Commit', '基于真实差异生成提交。'],
-      ['交付', '一键 PR', '基于真实差异生成并提交 Commit，再推送并创建 PR。']
+      ['检查', '核对真实差异', '在 Git 树检查分支、Worktree 与文件差异，确认没有无关或敏感内容。'],
+      ['验证', '运行测试与独立审查', '核对验证结果与当前改动一致；代码、基线或环境变化后需重新验证。'],
+      ['提交', '确认 Commit / PR 预览', '可生成 Commit 或 PR 预览并确认；绑定主工作树时，提交全部未提交改动前会要求确认。'],
+      ['交付', '一键 PR', '确认后依次执行 Commit 文案 → Commit → PR 文案 → Push → 创建或更新 PR。']
     ]
 
     const endShortcuts = [
       { page: 8, icon: '⑂', title: '打开 Git 树', description: '检查本次分支和文件差异' },
       { page: 6, icon: '◎', title: '打开主 Agent', description: '继续协作、提交或创建 PR' },
-      { page: 9, icon: '⑂', title: '打开冲突合并', description: '处理远端 PR 与分支冲突' }
+      { page: 9, icon: '⇄', title: '打开冲突合并', description: '处理远端 PR 与分支冲突' }
     ]
 
     const deliver = h('section', { id: 'usage-deliver', className: 'fp-guide-section' },
@@ -156,15 +162,21 @@ export function createUsageGuide(React, glass) {
           h('span', null, label),
           h('h3', null, title),
           h('p', null, description)))),
+      h('div', { className: 'fp-guide-check' },
+        h('strong', null, '冲突合并'),
+        h('span', null, '批量 PR 在长期集成工作树中按远端仓库锁串行处理：同步目标分支、处理冲突，并检查接口与调用方兼容性。无净改动或仅文档改动会跳过功能测试；无冲突的源码改动由只读 Agent 动态选测，修复产生新改动后补充测试并重新验证。')),
+      h('div', { className: 'fp-guide-tip' },
+        h('b', null, '验收与清理'),
+        h('span', null, '默认逐条人工验收，也可仅对本批次选择自动合并；每条 PR 受修复轮次与时间预算约束。清理工作树时保留分支、提交、恢复引用、会话记录和长期集成工作树。')),
       h('div', { className: 'fp-guide-shortcuts fp-guide-shortcuts-end' }, endShortcuts.map(item =>
         h(Shortcut, { key: item.page, ...item, onNavigate }))))
 
     const faqs = [
-      ['为什么 Agent 只分析，不改文件？', '当前执行器很可能处于只读权限。到“Agent 规则”核对权限，并在任务中明确允许修改的目录和文件；修改任务会先展示范围并等待确认。'],
-      ['修改会不会直接影响我的原仓库？', 'FlowPilot 的修改任务在独立 Git 工作树中执行。你仍应在验收前查看 Git 树和差异，确认改动只包含本次需求内容。'],
-      ['任务卡住或执行失败怎么办？', '展开失败详情，查看缺失的权限、命令、模型连接或测试错误。修正配置或任务说明后重试；如果换了执行器，也要重新核对它的写权限。'],
-      ['在 Git 树看到意外改动怎么办？', '先停止接受或提交。核对工作树路径、任务范围和子 Agent 的写入结果，只保留需求相关文件，再重新运行验证。'],
-      ['什么时候需要“冲突合并 Agent”？', '当两个分支修改了同一区域，或远端 PR 已落后于主线时使用。它用于同步远端 PR、定位冲突并提出合并处理；合并前仍需核对差异和测试。']
+      ['为什么主 Agent 只分析，不改文件？', '查看主 Agent 会话当前权限：只读只能分析，允许修改 Worktree 才能改任务工作树；完全访问可触及工作树外内容，开启前需要确认。权限正确时，再检查任务是否写明目标文件和修改范围。'],
+      ['修改会不会直接影响原仓库？', '领取需求后创建的任务在独立 Worktree 中开发；但若会话绑定主工作树或开启完全访问，改动可能超出该 Worktree。交付前应在 Git 树核对真实差异。'],
+      ['任务排队或执行失败怎么办？', '先查看主 Agent 左侧“调度并发上限”（1–15，与子任务共用）及“Agent 规则”里的未完成子任务上限（默认 16，可调 1–64）。失败时展开工具调用、命令与异常，修正配置或任务范围后重试。'],
+      ['在 Git 树看到意外改动怎么办？', '先停止接受、提交或一键 PR。核对会话绑定的工作树路径、当前权限模式和子 Agent 的写入结果，只保留需求相关文件后重新验证。'],
+      ['什么时候进入“冲突合并 Agent”？', '远端 PR 落后于主线、存在冲突，或合并前需要检查接口与调用方兼容性时使用。它支持批量 PR 串行仓库锁、自动选测、人工验收或自动合并，并在清理时保留可追溯记录。']
     ]
 
     const faq = h('section', { id: 'usage-faq', className: 'fp-guide-section' },
@@ -179,7 +191,7 @@ export function createUsageGuide(React, glass) {
       h('div', { className: 'fp-guide-hero-copy' },
         h('h1', { id: 'usage-guide-title' }, '把一条需求，稳妥地送到可审查的交付'),
         h('p', { className: 'fp-guide-lead' },
-          '对话、需求、Agent、Git 分支与工作树在同一条工作流里；默认只读、写操作先确认，修改进入独立工作树。'),
+          '对话、需求、Agent、Git 分支与独立 Worktree 在同一条工作流里；默认只读，会话权限、提交、推送与合并由你确认。'),
         h('div', { className: 'fp-guide-hero-actions' },
           h(Button, { variant: 'filled', onClick: () => onNavigate?.(8) }, '打开 Git 树'),
           h(Button, { onClick: () => jump('usage-prepare') }, '先完成准备'))),
