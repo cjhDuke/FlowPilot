@@ -656,6 +656,14 @@ def test_cancel_watch_completes_idle_watching_batch(
     batch_id = created.json()["batch"]["id"]
     assert created.json()["batch"]["status"] == "watching"
 
+    terminated = client.post(f"{API}/batches/{batch_id}/terminate")
+    assert terminated.status_code == 200, terminated.text
+    assert terminated.json()["batch"]["status"] == "terminated"
+    resumed = client.post(f"{API}/batches/{batch_id}/resume")
+    assert resumed.status_code == 200, resumed.text
+    assert resumed.json()["batch"]["status"] == "watching"
+    assert resumed.json()["session_id"] == ""
+
     cancelled = client.delete(f"{API}/batches/{batch_id}/watch")
     assert cancelled.status_code == 200, cancelled.text
     assert cancelled.json()["batch"]["watch_new_prs"] == 0
@@ -834,6 +842,7 @@ def test_remove_pr_from_batch_preserves_session_and_blocks_auto_discovery(
     assert detached["session"]["batch_id"] == ""
     assert detached["session"]["batch_order"] == 0
     assert detached["session"]["status"] == "paused"
+    assert detached["session"]["archived"] == 1
     assert "batch" not in detached["session"]
     assert worktree.is_dir()
     assert len(detached["events"]) == event_count + 1
@@ -845,10 +854,14 @@ def test_remove_pr_from_batch_preserves_session_and_blocks_auto_discovery(
 
     listed = client.get(f"{API}/sessions")
     assert listed.status_code == 200, listed.text
-    assert by_pr[8] not in [
-        item["id"] for item in listed.json()["sessions"]
-        if item.get("batch", {}).get("id") == batch_id
-    ]
+    assert by_pr[8] not in [item["id"] for item in listed.json()["sessions"]]
+    archived = client.get(f"{API}/sessions?include_archived=1")
+    assert archived.status_code == 200, archived.text
+    archived_item = next(
+        item for item in archived.json()["sessions"] if item["id"] == by_pr[8]
+    )
+    assert archived_item["archived"] == 1
+    assert archived_item["batch_id"] == ""
 
     appended = client.post(f"{API}/batches/{batch_id}/pulls", json={
         "pr_numbers": [8],
@@ -860,6 +873,7 @@ def test_remove_pr_from_batch_preserves_session_and_blocks_auto_discovery(
     )
     assert restored["batch_order"] == 3
     assert restored["status"] == "ready"
+    assert restored["archived"] == 0
     assert restored["batch"]["id"] == batch_id
     assert len(queued) == 1
     with client.app.state.connect() as conn:
@@ -869,6 +883,65 @@ def test_remove_pr_from_batch_preserves_session_and_blocks_auto_discovery(
             (batch_id,),
         ).fetchone()[0]
     assert excluded == 0
+
+
+def test_legacy_detached_pr_sessions_are_archived_once(
+    tmp_path_factory, monkeypatch,
+):
+    tmp_path = tmp_path_factory.mktemp("legacy-detached")
+    client = _client(tmp_path)
+    root, _worktree, _pulls, _sha = _remote_batch_fixture(
+        client, tmp_path, monkeypatch, numbers=(7, 8),
+    )
+    queued = []
+    client.app.state.workbench_scheduler.enqueue = lambda **kwargs: (
+        queued.append(kwargs) or {"id": "q"}
+    )
+    created = client.post(f"{API}/batches", json={
+        "repo": str(root), "pr_numbers": [7, 8], "watch_new_prs": False,
+    })
+    assert created.status_code == 202, created.text
+    batch_id = created.json()["batch"]["id"]
+    by_pr = {item["pr_number"]: item["id"] for item in created.json()["sessions"]}
+    with client.app.state.connect() as conn:
+        conn.execute(
+            """UPDATE wb_conflict_session
+               SET status='awaiting_acceptance',turn_claimed=0,
+                   repo_lock_oid='',repo_lock_held=0,repo_lock_remote_version=0
+               WHERE id=?""",
+            (by_pr[8],),
+        )
+        conn.commit()
+    removed = client.delete(f"{API}/batches/{batch_id}/pulls/8")
+    assert removed.status_code == 200, removed.text
+    with client.app.state.connect() as conn:
+        conn.execute(
+            "UPDATE wb_conflict_session SET archived=0,archived_at='' WHERE id=?",
+            (by_pr[8],),
+        )
+        conn.execute(
+            "UPDATE wb_conflict_agent_config SET detached_prs_archived=0 WHERE id=1",
+        )
+        conn.commit()
+
+    listed = client.get(f"{API}/sessions")
+    assert listed.status_code == 200, listed.text
+    assert by_pr[8] not in [item["id"] for item in listed.json()["sessions"]]
+    with client.app.state.connect() as conn:
+        row = conn.execute(
+            "SELECT archived FROM wb_conflict_session WHERE id=?", (by_pr[8],),
+        ).fetchone()
+        flag = conn.execute(
+            "SELECT detached_prs_archived FROM wb_conflict_agent_config WHERE id=1",
+        ).fetchone()[0]
+    assert row["archived"] == 1
+    assert flag == 1
+
+    restored = client.post(f"{API}/sessions/{by_pr[8]}/restore", json={})
+    assert restored.status_code == 200, restored.text
+    listed_again = client.get(f"{API}/sessions")
+    assert listed_again.status_code == 200, listed_again.text
+    assert by_pr[8] in [item["id"] for item in listed_again.json()["sessions"]]
 
 
 def test_remove_current_pr_requires_idle_then_advances_batch(

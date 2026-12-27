@@ -1,8 +1,11 @@
+import json
 import pytest
 from fastapi.testclient import TestClient
 
 from main import create_app
 import panorama_ai
+import main_agents
+import kanban
 
 
 @pytest.fixture
@@ -85,7 +88,8 @@ def test_model_cannot_confirm(client, monkeypatch):
     act(client, "edit", 422, nodes=tree()[:2])
 
 
-def test_linked_execution_and_board_conflict(client):
+def test_linked_execution_and_board_conflict(client, monkeypatch):
+    monkeypatch.setattr(kanban.github_issues, "review_permission", lambda *a, **kw: {"allowed": True})
     act(client, "edit", nodes=tree())
     act(client, "confirm", ids=["a", "b"])
     published = act(client, "sync")
@@ -109,6 +113,39 @@ def test_linked_execution_and_board_conflict(client):
     cards = client.get("/api/kanban").json()
     assert "库存必须为正" not in cards[0]["detail"]
     assert cards[1]["title"] == "看板独立编辑"
+
+
+def test_source_plan_reaches_agent_and_preserves_conflict_order(client, monkeypatch):
+    nodes = tree()
+    api = dict(name="stock", source="stock.py", mode="扩展", contract="bookId → Stock，缺失返回404")
+    nodes[2]["technical"] = dict(foundation=True, files=["stock.py"], interfaces=[api], shared=["Stock.count"])
+    nodes[3]["technical"] = dict(files=["reader.py"])
+    nodes.extend([dict(nodes[3], id="c", title="还书", technical=dict(files=["return.py"])),
+                  dict(nodes[3], id="d", title="借阅记录", technical=dict(files=["Reader.py"]))])
+    source = dict(baseline="abcdef123456", files={"stock.py": ["stock"]})
+    monkeypatch.setattr(panorama_ai, "inventory", lambda *args: source)
+
+    def complete(session, request, *args, **kwargs):
+        assert "stock.py" in request[-1]["content"]
+        raw = json.dumps(dict(reply="已拆分", nodes=nodes))
+        return {"choices": [dict(finish_reason="stop", message=dict(content=raw))]}
+
+    monkeypatch.setattr(panorama_ai, "chat_completion", complete)
+    draft = act(client, "chat", text="设计借阅")
+    assert draft["planning"]["b"] == dict(wave=2, parallel=["c"], conflicts={"d": ["reader.py"]})
+    assert draft["planning"]["d"]["wave"] == 3
+    act(client, "confirm", ids=["a","b","c","d"])
+    plan = act(client, "sync")
+    assert not act(client, "sync")["changed"]
+    card = next(c for c in client.get("/api/kanban").json() if c["id"] == plan["links"]["b"]["id"])
+    packet = {"requirement": main_agents._requirement_context(card)}
+    with client.app.state.connect() as conn:
+        prompt = main_agents._context_text({"context_packet":packet}, conn, delegation_enabled=False)
+    assert "沿用前置契约 stock" in prompt and "bookId → Stock" in prompt
+    assert "可并行候选：还书" in prompt and "协调 借阅记录" in prompt
+    api["contract"] = "bookId → StockV2"
+    revised = act(client, "chat", text="改契约")
+    assert set(revised["impacted"]) == {"a","b","c","d"}
 
 
 def test_undo_preserved_after_redundant_sync(client):

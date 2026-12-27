@@ -255,6 +255,42 @@ test('Git 树保持 PR187 前的画布功能条与右上模式/PR/刷新', () =>
   assert.match(css, /\.gt-actionbar\{[^}]*overflow-x:auto/)
 })
 
+test('Git 树视图预设文案准确表达三种分支规则', () => {
+  const source = readFileSync(new URL('./dist/git-tree.js', import.meta.url), 'utf8')
+
+  assert.match(source, /title: '集成主线、当前分支、所有非 bare 工作树分支及对应远端分支'/)
+  assert.match(source, /title: '单人开发集合，加所有尚未合并的远端分支'/)
+  assert.match(source, /title: '所有本地和远端分支，包括已合并分支'/)
+  assert.match(source, /保留集成主线、当前分支、所有非 bare 工作树分支，以及它们对应的跟踪或同名远端分支/)
+  assert.match(source, /在单人开发集合上加入所有尚未合并的远端分支/)
+  assert.match(source, /显示所有本地和远端分支，包括已合并分支/)
+  assert.doesNotMatch(source, /集成主线、HEAD、工作树、远端主线和跟踪分支/)
+  assert.doesNotMatch(source, /在单人开发基础上显示全部远端分支/)
+})
+
+test('Git 树操作栏按钮保持清晰蓝色交互状态', () => {
+  const css = readFileSync(new URL('./dist/collaboration.css', import.meta.url), 'utf8')
+  const button = css.match(/\.gt-actionbar \.lg-button\{([^}]*)\}/)
+  const hover = css.match(/\.gt-actionbar \.lg-button:hover:not\(:disabled\)\{([^}]*)\}/)
+  const expanded = css.match(/\.gt-actionbar \.lg-button\[aria-expanded="true"\]\{([^}]*)\}/)
+  const alert = css.match(/\.gt-actionbar \.lg-button\.gt-alert,[\s\S]*?\{([^}]*)\}/)
+
+  assert.ok(button)
+  assert.match(button[1], /color:#1d55b3!important/)
+  assert.match(button[1], /background-color:#dfecff!important/)
+  assert.ok(hover)
+  assert.match(hover[1], /color:#164b9f!important/)
+  assert.match(hover[1], /background-color:#cee1ff!important/)
+  assert.ok(expanded)
+  assert.match(expanded[1], /color:#fff!important/)
+  assert.match(expanded[1], /background-color:var\(--send,#4176e6\)!important/)
+  assert.match(css, /\.gt-actionbar \.lg-button:focus-visible\{[^}]*outline:2px solid var\(--send,#4176e6\)/)
+  assert.match(css, /\.gt-actionbar \.gt-filter-on:not\(\[aria-expanded="true"\]\)\{[^}]*background-color:#cee1ff!important/)
+  assert.ok(alert)
+  assert.match(alert[1], /color:#a13e32!important/)
+  assert.match(alert[1], /background-color:#fdecea!important/)
+})
+
 test('Git 树视图弹层不触发拓扑整树重绘并避免高成本模糊', () => {
   const source = readFileSync(new URL('./dist/git-tree.js', import.meta.url), 'utf8')
   const css = readFileSync(new URL('./dist/collaboration.css', import.meta.url), 'utf8')

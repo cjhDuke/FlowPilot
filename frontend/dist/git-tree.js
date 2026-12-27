@@ -3482,17 +3482,24 @@ export function createGitTree(React, glass, request, Choice) {
           h('section', {className: 'gt-view-section'},
             h('div', {className: 'gt-view-section-head'},
               h('b', null, '关注分支'),
-              h('small', null, '勾选项始终保留；远端标签随关注项显示')),
+              h('small', null, '预设会重新计算关注分支；手动勾选仅调整当前视图')),
             h('div', {className: 'gt-view-presets'},
               btn('单人开发', () => applyFocusPreset('solo'), {size: 'sm',
                 className: 'gt-view-preset' + (focusMode === 'solo' ? ' on' : ''),
-                title: '集成主线、HEAD、工作树、远端主线和跟踪分支'}),
+                title: '集成主线、当前分支、所有非 bare 工作树分支及对应远端分支'}),
               btn('远端协作', () => applyFocusPreset('remote'), {size: 'sm',
                 className: 'gt-view-preset' + (focusMode === 'remote' ? ' on' : ''),
-                title: '在单人开发基础上显示全部远端分支'}),
+                title: '单人开发集合，加所有尚未合并的远端分支'}),
               btn('全部分支', () => applyFocusPreset('all'), {size: 'sm',
                 className: 'gt-view-preset' + (focusMode === 'all' ? ' on' : ''),
-                title: '不限制分支范围，并保留全部历史侧枝'})),
+                title: '所有本地和远端分支，包括已合并分支'})),
+            h('p', {className: 'gt-view-note'}, focusMode === 'solo'
+              ? '保留集成主线、当前分支、所有非 bare 工作树分支，以及它们对应的跟踪或同名远端分支。'
+              : focusMode === 'remote'
+                ? '在单人开发集合上加入所有尚未合并的远端分支；已合并远端仅在单人集合明确包含时保留。'
+                : focusMode === 'all'
+                  ? '显示所有本地和远端分支，包括已合并分支。'
+                  : '当前为自定义关注范围，可重新选择预设。'),
             focusGroup('本地分支', localFocusRefs),
             focusGroup('远端分支', remoteFocusRefs),
             !focusRefs.length && h('p', {className: 'gt-focus-empty'},
