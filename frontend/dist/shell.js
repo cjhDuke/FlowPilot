@@ -10,6 +10,7 @@ import {createConflictFeedback} from './conflict-chat.js'
 import {createConflictAgent} from './conflict-agent.js?v=jelly6'
 import {createMainAgents, request as workbenchRequest} from './main-agents.js?v=jelly6'
 import {subscribePreviewEvents} from './main-agent-previews.js'
+import {CLAIM_NOTICE_EVENT} from './claim-notice.js'
 import {createMainAgentRules} from './main-agent-rules.js?v=jelly6'
 import {createUnifiedSettings} from './app-settings.js'
 import {createUsageGuide} from './usage-guide.js'
@@ -131,6 +132,8 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     const conflictSessions=useConflictSessions(page===9)
     const [mainAgentView,setMainAgentView] = useState('conversation')
     const [previewNotice,setPreviewNotice] = useState(null)
+    const [claimNotices,setClaimNotices] = useState([])
+    const dismissedClaims = useRef(new Set())
     const openConflictSession = React.useCallback(id => {
       setConflictSessionId(id)
       go(9)
@@ -154,6 +157,23 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
       if (page === 6 && mainAgentView !== 'collab') return
       setPreviewNotice({...event})
     }), [page, mainAgentView])
+    useEffect(() => {
+      const onClaimNotice = event => {
+        const notice = event.detail
+        if (!notice?.itemId || !notice.message) return
+        if (notice.phase === 'progress' && dismissedClaims.current.has(notice.itemId)) return
+        if (notice.phase !== 'progress') dismissedClaims.current.delete(notice.itemId)
+        setClaimNotices(current => {
+          const index = current.findIndex(item => item.itemId === notice.itemId)
+          if (index < 0) return [...current, {...notice}]
+          const next = [...current]
+          next[index] = {...notice}
+          return next
+        })
+      }
+      window.addEventListener(CLAIM_NOTICE_EVENT, onClaimNotice)
+      return () => window.removeEventListener(CLAIM_NOTICE_EVENT, onClaimNotice)
+    }, [])
     useEffect(() => {
       if (page === 6 && mainAgentView !== 'collab') setPreviewNotice(null)
     }, [page, mainAgentView])
@@ -179,6 +199,48 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     },[])
 
     useEffect(()=>{ window.scrollTo(0,0) },[page])
+
+    function dismissClaimNotice(itemId) {
+      setClaimNotices(current => {
+        const target = current.find(item => item.itemId === itemId)
+        if (target?.phase === 'progress') dismissedClaims.current.add(itemId)
+        else dismissedClaims.current.delete(itemId)
+        return current.filter(item => item.itemId !== itemId)
+      })
+    }
+
+    function claimNoticeView(notice) {
+      const clickable = notice.phase === 'success' && Boolean(notice.agentId)
+      const label = notice.phase === 'progress'
+        ? `${notice.message} · 已用时 ${notice.elapsed || 0} 秒`
+        : clickable ? `${notice.message}点击打开主 Agent。` : notice.message
+      return h('div', {
+        key: notice.itemId,
+        className: 'fp-agent-notice ' + (notice.tone || 'success'),
+        role: notice.tone === 'error' ? 'alert' : 'status',
+        'aria-live': notice.tone === 'busy' ? 'polite' : undefined,
+      },
+        h(clickable ? 'button' : 'div', {
+          type: clickable ? 'button' : undefined,
+          className: 'fp-agent-notice-main' + (clickable ? '' : ' is-static'),
+          title: clickable ? '打开主 Agent 会话' : undefined,
+          onClick: clickable ? () => {
+            setClaimNotices(current => current.filter(item => item.itemId !== notice.itemId))
+            openMainAgent(notice.agentId, notice.configured !== false)
+          } : undefined,
+        },
+          notice.tone === 'busy'
+            ? h('span', {className: 'fp-agent-notice-spinner', 'aria-hidden': true})
+            : h('i', {'aria-hidden': true}),
+          h('span', null, label)),
+        h('button', {
+          type: 'button',
+          className: 'fp-agent-notice-close',
+          'aria-label': '关闭提示',
+          title: '关闭',
+          onClick: () => dismissClaimNotice(notice.itemId),
+        }, '×'))
+    }
 
     return h('div',{className:'fp-shell','data-theme':'light','data-page':page},
       h('canvas',{ref:sky,width:1440,height:900,className:'fp-sky','data-glisse-backdrop':'','aria-hidden':true}),
@@ -207,6 +269,9 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
         onClose: () => setSettingsOpen(false),
         models
       }),
+      claimNotices.length > 0 && h('div', {
+        className: 'fp-claim-notices' + (previewNotice && page !== 6 ? ' with-preview' : ''),
+      }, ...claimNotices.map(claimNoticeView)),
       page!==9 && h(ReviewNotice,{sessions:conflictSessions.sessions,onOpen:openConflictSession}),
       previewNotice && page!==6 && h('div', {
         className:'fp-agent-notice ' + (previewNotice.tone === 'error' ? 'error' : 'success'),

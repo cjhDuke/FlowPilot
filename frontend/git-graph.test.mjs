@@ -234,7 +234,7 @@ test('merged side tracks are removed without dropping active branches', () => {
     ['head', 'merge', 'main', 'active', 'base'])
 })
 
-test('solo focus keeps integration, active local branches, worktrees and remote mainlines', () => {
+test('solo focus keeps integration, current and worktree branches with their remotes', () => {
   const topo = {
     main: 'main',
     head: {branch: 'feat/current'},
@@ -248,15 +248,18 @@ test('solo focus keeps integration, active local branches, worktrees and remote 
       {group: 'remote', name: 'origin/main'},
       {group: 'remote', name: 'upstream/main'},
       {group: 'remote', name: 'origin/feat/current'},
+      {group: 'remote', name: 'upstream/feat/worktree'},
+      {group: 'remote', name: 'origin/feat/unrelated'},
       {group: 'branch', name: 'main'},
     ],
     lanes: [
-      {branch: 'feat/active', merged: false},
+      {branch: 'feat/unrelated', upstream: 'origin/feat/unrelated', merged: false},
       {branch: 'feat/merged', merged: true},
     ],
   }
   assert.deepEqual(soloFocus(topo), [
-    'main', 'feat/current', 'feat/worktree', 'feat/active', 'origin/main', 'upstream/main',
+    'main', 'feat/current', 'feat/worktree', 'origin/main', 'upstream/main',
+    'origin/feat/current', 'upstream/feat/worktree',
   ])
 })
 
@@ -274,7 +277,7 @@ test('solo focus follows the selected integration and tracking branches', () => 
     ],
   }
   assert.deepEqual(soloFocus(topo), [
-    'develop', 'feat/current', 'origin/feat/current', 'origin/develop', 'upstream/develop',
+    'develop', 'feat/current', 'origin/develop', 'upstream/develop', 'origin/feat/current',
   ])
 })
 
@@ -291,6 +294,7 @@ test('deleting a worktree keeps its branch explicitly visible for cleanup', () =
 test('a remote integration keeps its local counterpart and remote mainlines', () => {
   const topo = {
     main: 'origin/main',
+    remotes: ['origin', 'upstream'],
     head: {branch: 'feat/current'},
     worktrees: [],
     refs: [
@@ -304,20 +308,45 @@ test('a remote integration keeps its local counterpart and remote mainlines', ()
   ])
 })
 
-test('remote collaboration focus adds every remote branch', () => {
+test('solo focus keeps tracking remotes even when their branch names differ', () => {
+  const topo = {
+    main: 'main',
+    head: {branch: 'feat/current'},
+    upstream: 'origin/topic-mirror',
+    worktrees: [{branch: 'feat/worktree', bare: false}],
+    refs: [
+      {group: 'branch', name: 'main'},
+      {group: 'remote', name: 'origin/main'},
+      {group: 'remote', name: 'origin/topic-mirror'},
+      {group: 'remote', name: 'upstream/worktree-mirror'},
+    ],
+    lanes: [{branch: 'feat/worktree', upstream: 'upstream/worktree-mirror', merged: true}],
+  }
+  assert.deepEqual(soloFocus(topo), [
+    'main', 'feat/current', 'feat/worktree', 'origin/main',
+    'origin/topic-mirror', 'upstream/worktree-mirror',
+  ])
+})
+
+test('remote collaboration adds only unmerged remote branches to the solo set', () => {
   const topo = {
     main: 'main',
     head: {branch: 'main'},
     worktrees: [],
     refs: [
       {group: 'branch', name: 'main'},
+      {group: 'branch', name: 'feat/unrelated'},
       {group: 'remote', name: 'origin/main'},
-      {group: 'remote', name: 'origin/review/ui'},
       {group: 'remote', name: 'upstream/main'},
+      {group: 'remote', name: 'origin/review/ui'},
+      {group: 'remote', name: 'origin/merged/old'},
+      {group: 'remote', name: 'upstream/review/ui'},
     ],
+    lanes: [{branch: 'feat/unrelated', merged: false}],
+    merged_remote_refs: ['origin/main', 'origin/merged/old'],
   }
   assert.deepEqual(remoteFocus(topo), [
-    'main', 'origin/main', 'upstream/main', 'origin/review/ui',
+    'main', 'origin/main', 'upstream/main', 'origin/review/ui', 'upstream/review/ui',
   ])
 })
 

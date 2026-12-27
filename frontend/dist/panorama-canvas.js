@@ -1090,6 +1090,7 @@ export function createPanoramaCanvas(React) {
   return function PanoramaCanvas({
     nodes = [],
     selectedId = '',
+    planning = {},
     onSelect = () => {},
     changed = [],
     onMove = () => {},
@@ -1169,11 +1170,22 @@ export function createPanoramaCanvas(React) {
       [layout, positionedNodes],
     )
 
+    const simpleTree = layout.columns.length <= 1 && layout.rows.every(row=>row.type==='goal')
     const bounds = useMemo(() => {
-      let minX = 0
-      let minY = 0
-      let maxX = layout.width
-      let maxY = layout.height
+      // 布局有最小画布宽度，适配视图只计算可见内容和绕行的连线。
+      if (!positionedNodes.length) return {minX:0,minY:0,width:1,height:1}
+      let minX = simpleTree ? Infinity : 0
+      let minY = Infinity
+      let maxX = -Infinity
+      let maxY = -Infinity
+      for (const link of [...hierarchyLinks,...dependencyLinks]) {
+        for (const {x,y} of link.points) {
+          minX = Math.min(minX,x)
+          minY = Math.min(minY,y)
+          maxX = Math.max(maxX,x)
+          maxY = Math.max(maxY,y)
+        }
+      }
       for (const row of layout.rows) {
         minY = Math.min(minY, row.bandTop)
         maxY = Math.max(maxY, row.bandBottom)
@@ -1196,17 +1208,13 @@ export function createPanoramaCanvas(React) {
         maxX = Math.max(maxX, node.x + NODE_WIDTH)
         maxY = Math.max(maxY, node.y + NODE_HEIGHT)
       }
-      minX -= 28
-      minY -= 28
-      maxX += 28
-      maxY += 28
       return { minX, minY, maxX, maxY, width: maxX - minX, height: maxY - minY }
-    }, [layout, positionedNodes])
+    }, [layout, positionedNodes, simpleTree, hierarchyLinks, dependencyLinks])
 
     const fitView = useCallback(() => {
       if (!viewport.width || !viewport.height) return
-      const horizontalPadding = viewport.width < 640 ? 28 : 64
-      const verticalPadding = viewport.height < 480 ? 28 : 58
+      const horizontalPadding = viewport.width < 640 ? 16 : 28
+      const verticalPadding = viewport.height < 480 ? 12 : 24
       const availableWidth = Math.max(120, viewport.width - horizontalPadding * 2)
       const availableHeight = Math.max(120, viewport.height - verticalPadding * 2)
       const scale = clamp(
@@ -1385,12 +1393,12 @@ export function createPanoramaCanvas(React) {
 
     return h('section', {
       className: `pnc-root${panning ? ' is-panning' : ''}${busy ? ' is-busy' : ''}`,
-      ref: rootRef,
       'aria-label': '需求全景图画布',
       'aria-busy': busy ? 'true' : 'false',
     },
       h('div', {
         className: 'pnc-viewport',
+        ref: rootRef,
         onPointerDown: handleViewportPointerDown,
         onPointerMove: handleViewportPointerMove,
         onPointerUp: endPan,
@@ -1439,7 +1447,7 @@ export function createPanoramaCanvas(React) {
                   y2: row.bandBottom - 10,
                   className: 'pnc-stage-rule',
                 }),
-                h('g', { transform: `translate(26 ${row.labelY})` },
+                !simpleTree && h('g', { transform: `translate(26 ${row.labelY})` },
                   h('rect', {
                     width: chipWidth,
                     height: 26,
@@ -1458,7 +1466,7 @@ export function createPanoramaCanvas(React) {
                 ),
               )
             }),
-            layout.headers.map(header => h('g', {
+            layout.headers.map(header => !(simpleTree && header.kind==='direct') && h('g', {
               key: `header-${header.key}`,
               className: `pnc-branch-header is-${header.kind}`,
               transform: `translate(${header.x} ${header.y})`,
@@ -1541,6 +1549,9 @@ export function createPanoramaCanvas(React) {
             const kind = KIND_LABEL[node.kind] ? node.kind : 'requirement'
             const priority = PRIORITY_LABEL[node.priority] ? node.priority : 'medium'
             const dependencyLabel = layout.nodeMeta.get(positionKey(node.id))?.dependencyLabel || '无前置'
+            const plan = node.technical && planning[node.id]
+            const risk = plan && (Object.keys(plan.conflicts).length || node.technical.risks.length)
+            const batch = plan && (plan.wave ? '第'+plan.wave+'批' : '受阻')
             return h('article', {
               key: positionKey(node.id),
               className: `pnc-node${isSelected ? ' is-selected' : ''}${isChanged ? ' is-changed' : ''}${isDragging ? ' is-dragging' : ''}${busy ? ' is-locked' : ''}`,
@@ -1567,7 +1578,7 @@ export function createPanoramaCanvas(React) {
               h('span', { className: `pnc-kind-mark is-${kind}`, 'aria-hidden': 'true' }, KIND_MARK[kind]),
               h('span', { className: 'pnc-node-main' },
                 h('span', { className: 'pnc-node-heading' },
-                  h('span', { className: 'pnc-kind-label' }, KIND_LABEL[kind]),
+                  h('span', { className: 'pnc-kind-label' }, node.technical?.foundation?'公共前置':KIND_LABEL[kind]),
                   isChanged ? h('span', { className: 'pnc-change-flag' },
                     h('i', { 'aria-hidden': 'true' }),
                     '已变更',
@@ -1576,7 +1587,8 @@ export function createPanoramaCanvas(React) {
                 h('strong', { className: 'pnc-node-title' }, node.title || '未命名需求'),
                 kind === 'requirement' && h('span', { className: 'pnc-node-meta' },
                   h('span', { className: `pnc-status is-${status}` }, STATUS_LABEL[status]),
-                  h('span', { className: 'pnc-stage-label' }, dependencyLabel),
+                  h('span', { className: 'pnc-stage-label', title:dependencyLabel, 'data-risk':!!risk },
+                    plan ? batch+(risk?' · 协调':plan.parallel.length?' · 并行':'') : dependencyLabel),
                   h('span', { className: `pnc-priority is-${priority}` },
                     `${PRIORITY_LABEL[priority]}优先`,
                   ),
@@ -1586,6 +1598,7 @@ export function createPanoramaCanvas(React) {
           }),
         ),
       ),
+      h('div', { className: 'pnc-footer' },
       h('div', { className: 'pnc-controls', 'aria-label': '画布视图控制' },
         h('button', {
           type: 'button',
@@ -1636,23 +1649,10 @@ export function createPanoramaCanvas(React) {
           h('i', { className: 'pnc-legend-line is-dependency', 'aria-hidden': 'true' }),
           '依赖',
         ),
-        h('span', { className: 'pnc-legend-separator', 'aria-hidden': 'true' }),
-        h('span', { className: 'pnc-legend-item' },
-          h('i', { className: 'pnc-legend-dot is-confirmed', 'aria-hidden': 'true' }),
-          '已确认',
-        ),
-        h('span', { className: 'pnc-legend-item' },
-          h('i', { className: 'pnc-legend-dot is-pending', 'aria-hidden': 'true' }),
-          '待澄清',
-        ),
-        h('span', { className: 'pnc-legend-item' },
-          h('i', { className: 'pnc-legend-dot is-deferred', 'aria-hidden': 'true' }),
-          '暂缓',
-        ),
       ),
       h('div', { className: 'pnc-canvas-tip', 'aria-hidden': 'true' },
-        '拖动节点排布 · 拖动空白平移 · 滚轮缩放',
-      ),
+        '拖动空白平移 · 滚轮缩放',
+      )),
       busy ? h('div', { className: 'pnc-busy-pill', role: 'status' },
         h('i', { 'aria-hidden': 'true' }),
         '正在更新需求图…',

@@ -24,6 +24,9 @@ def repo(tmp_path):
     _run_git(root, "config", "user.email", "test@example.invalid")
     (root / "src").mkdir()
     (root / "src" / "app.py").write_text("print('HEAD')\n", encoding="utf-8", newline="\n")
+    (root / "src" / "orders.py").write_text(
+        "class Order:\n    count: int\ndef reserve(order, limit=42):\n    return 'internal-only'\n",
+        encoding="utf-8")
     (root / "data").mkdir()
     (root / "data" / "private.txt").write_text("private", encoding="utf-8")
     (root / "local-course-materials").mkdir()
@@ -34,6 +37,19 @@ def repo(tmp_path):
     _run_git(root, "add", ".")
     _run_git(root, "commit", "-qm", "initial")
     return root
+
+
+def test_planning_inventory_uses_only_committed_declarations(repo):
+    from panorama_planning import Technical, ground, inventory
+    (repo / "src" / "orders.py").write_text("def dirty(): pass", encoding="utf-8")
+    source = inventory(str(repo), "reserve")
+    assert set(source["files"]["src/orders.py"]) == {"Order", "reserve"}
+    assert source["参数与结构字段"]["src/orders.py"] == {"Order": ["count"], "reserve": ["order", "limit"]}
+    assert "internal-only" not in str(source) and "dirty" not in str(source)
+    plan = Technical(interfaces=[
+        dict(name=n, source="src/orders.py", mode="已有", contract="查询") for n in ("reserve", "dirty")])
+    assert [i.mode for i in ground(plan, source).interfaces] == ["已有", "待核实"]
+    assert inventory("", "reserve") == {}
 
 
 def test_inspect_and_snapshot_use_head_without_changing_dirty_repository(repo):

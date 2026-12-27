@@ -41,7 +41,7 @@ CREATE TABLE IF NOT EXISTS wb_conflict_agent_config (
  api_key_hint TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '',
  reasoning_effort TEXT NOT NULL DEFAULT '', auto_test INTEGER NOT NULL DEFAULT 1,
  auto_commit_push INTEGER NOT NULL DEFAULT 1, auto_cleanup_worktree INTEGER NOT NULL DEFAULT 0,
- auto_merge_pr INTEGER NOT NULL DEFAULT 0,
+ auto_merge_pr INTEGER NOT NULL DEFAULT 0, detached_prs_archived INTEGER NOT NULL DEFAULT 0,
  updated TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS wb_conflict_session (
@@ -378,6 +378,8 @@ def _init(conn):
         conn.execute("ALTER TABLE wb_conflict_agent_config ADD COLUMN review_lock_minutes INTEGER NOT NULL DEFAULT 10")
     if "auto_merge_pr" not in columns:
         conn.execute("ALTER TABLE wb_conflict_agent_config ADD COLUMN auto_merge_pr INTEGER NOT NULL DEFAULT 0")
+    if "detached_prs_archived" not in columns:
+        conn.execute("ALTER TABLE wb_conflict_agent_config ADD COLUMN detached_prs_archived INTEGER NOT NULL DEFAULT 0")
     session_columns = {
         row[1] for row in conn.execute("PRAGMA table_info(wb_conflict_session)")
     }
@@ -425,6 +427,23 @@ def _init(conn):
     conn.execute("CREATE INDEX IF NOT EXISTS conflict_pending_messages_by_session ON wb_conflict_pending_message(session_id,created)")
     if not conn.execute("SELECT 1 FROM wb_conflict_agent_config WHERE id=1").fetchone():
         conn.execute("INSERT OR IGNORE INTO wb_conflict_agent_config(id,updated) VALUES(1,?)", (_now(),))
+    if not conn.execute(
+            "SELECT detached_prs_archived FROM wb_conflict_agent_config WHERE id=1",
+    ).fetchone()[0]:
+        conn.execute(
+            """UPDATE wb_conflict_session
+               SET archived=1,
+                   archived_at=CASE WHEN archived_at='' THEN ? ELSE archived_at END
+               WHERE archived=0 AND batch_id='' AND source_kind='github_pr'
+                 AND EXISTS (
+                   SELECT 1 FROM wb_conflict_batch_removed r
+                   WHERE r.session_id=wb_conflict_session.id
+                 )""",
+            (_now(),),
+        )
+        conn.execute(
+            "UPDATE wb_conflict_agent_config SET detached_prs_archived=1 WHERE id=1",
+        )
 
 
 def _config(conn):
@@ -1480,6 +1499,7 @@ def _enqueue_remote_pull(conn, workspace, batch_id, order, pull, cfg, *, now=Non
                SET batch_id=?,batch_order=?,base_remote=?,pub_ok=?,
                    pr_head_ref=?,pr_head_repo=?,pr_head_sha=?,pr_base_repo=?,
                    pr_url=?,pr_title=?,pr_body=?,pr_state='open',status='ready',
+                   archived=0,archived_at='',
                    delivery_pr_number=0,delivery_pr_url='',delivery_head='',
                    cleanup_state='retained',cleanup_reason='',last_error='',updated=? WHERE id=?""",
             (
@@ -4849,9 +4869,9 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                     conn.execute(
                         """UPDATE wb_conflict_session
                            SET batch_id='',batch_order=0,status=?,turn_claimed=0,
-                               turn_waiting_for='',updated=?
+                               turn_waiting_for='',archived=1,archived_at=?,updated=?
                            WHERE id=?""",
-                        (detached_status, now, target["id"]),
+                        (detached_status, now, now, target["id"]),
                     )
                     _release_repo_turn(conn, target["id"])
                     conn.execute(
@@ -4871,6 +4891,7 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                     )
                     _add_event(
                         conn, target["id"], "progress", "已移出批次",
+                        "已从会话列表收起，可在「已归档」中恢复；"
                         "对话、分支与 PR 工作树均已保留；"
                         "持续发现不会自动重新加入该 PR。",
                         commit=False,

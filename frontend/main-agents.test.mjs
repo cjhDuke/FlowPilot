@@ -989,7 +989,7 @@ test('侧边聊天与冲突对话同样使用 Enter 发送，Shift + Enter 换�
   }
 })
 
-test('侧边聊天移除 API 模式并改为非模态持久面板', () => {
+test('侧边聊天移除 API 模式并改为对话内停靠分栏', () => {
   const sideChat = readFileSync(new URL('./dist/main-agent-side-chat.js', import.meta.url), 'utf8')
   const sideChatCss = readFileSync(new URL('./dist/main-agent-side-chat.css', import.meta.url), 'utf8')
   const mainAgents = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
@@ -1003,10 +1003,20 @@ test('侧边聊天移除 API 模式并改为非模态持久面板', () => {
   assert.doesNotMatch(mainAgents, /sideChatApiReady|setSideChatId\(''\)/)
   assert.doesNotMatch(shell, /sideChatApiReady/)
   assert.match(mainAgents, /ma-side-chat-open/)
+  assert.match(mainAgents, /ma-conversation-stage/)
+  assert.match(mainAgents, /const sideChatOpen = Boolean\([\s\S]{0,120}?view === 'conversation'/)
+  assert.match(mainAgents, /view === 'conversation' && selected && !archived && h\('button'/)
+  assert.match(mainAgents, /sideChatOpen && h\(SideChat/)
   assert.match(mainAgents, /setSideChatId\(current => current === selected\.id \? '' : selected\.id\)/)
-  assert.match(sideChatCss, /\.ma-page\.ma-side-chat-open/)
+  assert.doesNotMatch(mainAgents, /sideChatMotion|lastSideChatAgentRef|panelRef:/)
+  assert.match(sideChatCss, /\.ma-conversation-stage/)
+  assert.match(sideChatCss, /\.ma-page\.ma-side-chat-open \.ma-conversation-stage/)
+  assert.match(sideChatCss, /\.ma-conversation-stage > \.ma-chat-panel\s*\{[^}]*box-sizing:\s*border-box/)
+  assert.match(sideChatCss, /grid-template-columns:\s*minmax\(0,\s*1fr\)/)
+  assert.match(sideChatCss, /@media \(max-width: 1280px\)[\s\S]*grid-template-columns:\s*minmax\(0,\s*1fr\)/)
   assert.doesNotMatch(sideChatCss, /\.lg-modal/)
-  assert.match(sideChatCss, /position: fixed/)
+  assert.doesNotMatch(sideChatCss, /position:\s*(?:fixed|absolute|sticky)/)
+  assert.doesNotMatch(sideChatCss, /z-index:\s*60/)
 })
 
 test('侧边聊天按 CLI 执行器开放而不限定 Codex', () => {
@@ -1031,8 +1041,8 @@ test('侧边聊天支持删除后按最新主对话重新创建', () => {
   assert.match(sideChat, /confirmLabel: '删除并重建'/)
   assert.match(sideChat, /loaded: true, clearing: false/)
   assert.match(sideChat, /ma-side-chat-delete/)
-  assert.match(mainAgents, /sideChatMotion\.present && activeSideChatAgent && h\(SideChat, \{[\s\S]{0,220}?confirm/)
-  assert.match(mainAgents, /panelRef: sideChatMotion\.ref/)
+  assert.match(mainAgents, /sideChatOpen && h\(SideChat, \{[\s\S]{0,220}?confirm/)
+  assert.doesNotMatch(mainAgents, /panelRef:/)
   assert.match(sideChatCss, /\.ma-side-chat-delete/)
 })
 
@@ -1114,4 +1124,127 @@ test('主时间线共享活动折叠，子任务卡仅留摘要，TaskTrace 保�
   assert.match(css, /\.ma-lightbox-arrow-prev/)
   assert.match(css, /\.ma-lightbox-arrow-next/)
   assert.match(css, /@media \(max-width: 740px\)[\s\S]*?\.ma-gallery-thumb-frame/)
+})
+
+test('主 Agent 提供一键 PR 主入口并按四步复用现有接口', () => {
+  const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  const css = readFileSync(new URL('./dist/main-agents.css', import.meta.url), 'utf8')
+  const orchestration = readFileSync(
+    new URL('./dist/main-agent-one-click-pr.js', import.meta.url),
+    'utf8',
+  )
+  const runSource = source.slice(
+    source.indexOf('async function runOneClickPr('),
+    source.indexOf('async function openCommit('),
+  )
+  const composerActions = source.slice(
+    source.indexOf("h('div', {className: 'ma-composer-actions'}"),
+    source.indexOf('previewGallery?.images?.length'),
+  )
+
+  assert.match(source, /from '\.\/main-agent-one-click-pr\.js'/)
+  assert.match(source, /React\.useSyncExternalStore\(subscribeOneClickPr, getOneClickPrRevision\)/)
+  assert.match(runSource, /startOneClickPr\(/)
+  assert.match(runSource, /request,/)
+  assert.match(runSource, /loadDetail\(refreshedId, true\)/)
+  assert.match(runSource, /loadAgents\(refreshedId, true\)/)
+  assert.match(runSource, /refresh: refreshedId => Promise\.allSettled/)
+  assert.match(runSource, /mainWorktree = !resumingFromCommit/)
+  assert.match(runSource, /isMainWorktreeTarget\(selected\) \|\| Boolean\(commitPreviewState\.mainWorktree\)/)
+  assert.match(runSource, /await confirm\(\{/)
+  assert.match(runSource, /全部未提交改动/)
+  assert.match(runSource, /confirmMainWorktree: mainWorktree/)
+  assert.doesNotMatch(runSource, /AbortController|abort\(/)
+
+  assert.ok(composerActions.indexOf('ma-one-click-pr-btn') >= 0)
+  assert.ok(composerActions.indexOf('ma-one-click-pr-btn') < composerActions.indexOf('onClick:openCommit'))
+  assert.ok(composerActions.indexOf('onClick:openCommit') < composerActions.indexOf('onClick:openAcceptance'))
+  assert.match(
+    composerActions,
+    /title:'一键完成：生成 Commit 文案 → Commit → 生成 PR 文案 → Push 并创建\/更新 PR；可随时切换主 Agent 视图或顶部页面，流程继续。'/,
+  )
+  assert.match(composerActions, /oneClickRunning \? `一键 PR \$\{oneClickStepNumber \|\| 1\}\/4…` : '一键 PR'/)
+
+  assert.match(source, /className: `ma-one-click-pr-status \$\{oneClickState\.status\}`/)
+  assert.match(source, /ONE_CLICK_PR_STEPS\.map/)
+  assert.match(source, /oneClickPrProgressLabel\(oneClickState\)/)
+  assert.match(source, /oneClickPrRetryLabel\(oneClickState\)/)
+  assert.match(source, /clearOneClickPrState\(selectedId\)/)
+  assert.equal((source.match(/clearOneClickPrState\(agentId\)/g) || []).length, 2)
+  assert.match(source, /clearOneClickPrState\(agent\.id\)/)
+  assert.match(source, /oneClickState\.status === 'error' \? '关闭失败提示'/)
+  assert.match(source, /可切换对话、协作工作台或顶部页面，流程会在后台继续。/)
+  assert.match(css, /\.ma-one-click-pr-btn/)
+  assert.match(css, /\.ma-one-click-pr-status\.running/)
+  assert.match(css, /\.ma-one-click-pr-status\.error/)
+  assert.match(css, /\.ma-one-click-pr-rail/)
+
+  assert.match(orchestration, /commit-preview/)
+  assert.match(orchestration, /acceptance-preview/)
+  assert.match(orchestration, /create_pr: true/)
+  assert.doesNotMatch(orchestration, /\/main-agents\/[^`]*\/(?:submit-pr|delivery|integration)/)
+})
+
+test('一键 PR 运行中禁用冲突操作且保留三视图切换', () => {
+  const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  const openCommit = source.slice(
+    source.indexOf('async function openCommit('),
+    source.indexOf('function submitCommit('),
+  )
+  const submitCommit = source.slice(
+    source.indexOf('function submitCommit('),
+    source.indexOf('async function openAcceptance('),
+  )
+  const openAcceptance = source.slice(
+    source.indexOf('async function openAcceptance('),
+    source.indexOf('function submitAcceptance('),
+  )
+  const submitAcceptance = source.slice(
+    source.indexOf('function submitAcceptance('),
+    source.indexOf('function selectAgent('),
+  )
+
+  assert.match(openCommit, /isOneClickPrRunning\(selectedId\)/)
+  assert.match(submitCommit, /isOneClickPrRunning\(selectedId\)/)
+  assert.match(openAcceptance, /isOneClickPrRunning\(selectedId\)/)
+  assert.match(submitAcceptance, /isOneClickPrRunning\(selectedId\)/)
+  assert.match(source, /selectionBusy \|\| oneClickRunning \|\| previewSubmitting \|\| \(!content && readyIds\.length === 0\)/)
+  assert.match(source, /commitBusy \|\| acceptBusy \|\| oneClickRunning/)
+  assert.match(source, /acceptBusy \|\| commitBusy \|\| oneClickRunning/)
+  assert.match(source, /oneClickRunning\s*\?\s*'一键 PR 正在后台执行，完成后可继续发送消息…'/)
+  assert.match(source, /disabled: needsExecutor \|\| permissionBusy \|\| Boolean\(selectionBusy\) \|\| cancellingNow \|\| archived \|\| selected\.workspace_released \|\| !selected\.executor_kind \|\| oneClickRunning \|\| previewSubmitting/)
+
+  assert.match(source, /value: 'conversation', label: '对话'/)
+  assert.match(source, /value: 'collab', label: '协作工作台'/)
+  assert.match(source, /value: 'setup', label: '执行器设置'/)
+  assert.equal((source.match(/className:'ma-view-switch'/g) || []).length, 1)
+  assert.match(source, /items: viewSwitchItems/)
+})
+
+test('一键 PR 运行中禁止换绑 Worktree 并锁定启动时的绑定', () => {
+  const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  const toggleRebind = source.slice(
+    source.indexOf('async function toggleRebind('),
+    source.indexOf('async function executeRebind('),
+  )
+  const executeRebind = source.slice(
+    source.indexOf('async function executeRebind('),
+    source.indexOf('async function cleanupWorkspaceWithConfirmation('),
+  )
+  const runSource = source.slice(
+    source.indexOf('async function runOneClickPr('),
+    source.indexOf('async function openCommit('),
+  )
+
+  assert.match(toggleRebind, /oneClickRunning \|\| isOneClickPrRunning\(selectedId\)/)
+  assert.match(toggleRebind, /setRebindOpen\(false\)/)
+  assert.match(executeRebind, /oneClickRunning \|\| isOneClickPrRunning\(selectedId\)/)
+  assert.match(executeRebind, /完成后再换绑 Worktree/)
+  assert.match(runSource, /rebindBusy/)
+  assert.match(runSource, /worktreePath = String\(selected\.worktree_path/)
+  assert.match(runSource, /branch = String\(selected\.branch/)
+  assert.match(runSource, /worktreePath,\s+mainWorktree,/)
+  assert.match(source, /disabled: oneClickRunning, onClick: \(\) => toggleRebind\(\)/)
+  assert.match(source, /disabled: rebindBusy \|\| oneClickRunning \|\| item\.is_current/)
+  assert.match(source, /disabled: rebindBusy \|\| oneClickRunning \|\| !rebindPath\.trim\(\)/)
 })
