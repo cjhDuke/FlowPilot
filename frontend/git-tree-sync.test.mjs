@@ -7,6 +7,7 @@ import {
   branchSyncItems,
   createGitViewStore,
   defaultSyncBranch,
+  deleteNoticeRevealScope,
   gitTreeErrorDetail,
   ignoreCandidateFiles,
   loadTopology,
@@ -115,6 +116,21 @@ test('branch actions resolve branches retained outside filtered lanes', () => {
   assert.equal(topologyBranch({all_lanes: [], lanes: [visible], primary}, 'feat/visible'), visible)
   assert.equal(topologyBranch({all_lanes: [], lanes: [], primary}, 'main'), primary)
   assert.equal(topologyBranch({all_lanes: [], lanes: [], primary}, 'missing'), null)
+})
+
+test('viewing a deleted merged branch expands the unmerged-only scope', () => {
+  const data = {
+    all_lanes: [
+      {branch: 'feat/merged', merged: true},
+      {branch: 'feat/open', merged: false},
+    ],
+    lanes: [],
+    primary: null,
+  }
+  assert.equal(deleteNoticeRevealScope(data, 'unmerged', 'feat/merged'), 'all')
+  assert.equal(deleteNoticeRevealScope(data, 'unmerged', 'feat/open'), 'unmerged')
+  assert.equal(deleteNoticeRevealScope(data, 'all', 'feat/merged'), 'all')
+  assert.equal(deleteNoticeRevealScope(null, 'unmerged', 'feat/merged'), 'unmerged')
 })
 
 test('last selected repository wins and recent history is the fallback', () => {
@@ -535,6 +551,48 @@ test('git tree worktree manager supports batch delete with selection', () => {
   assert.match(tree, /批量删除工作树/)
   assert.match(tree, /选择全部可删除工作树/)
   assert.match(tree, /submitBatchDelete/)
+})
+
+test('worktree deletion persists one global notice without changing the branch focus filter', () => {
+  const tree = readFileSync(new URL('./dist/git-tree.js', import.meta.url), 'utf8')
+  const shell = readFileSync(new URL('./dist/shell.js', import.meta.url), 'utf8')
+  const css = readFileSync(new URL('./dist/collaboration.css', import.meta.url), 'utf8')
+  const refreshStart = tree.indexOf('const refreshDeleteJobs = useCallback')
+  const refreshEnd = tree.indexOf('const refreshDeleteJobsRef', refreshStart)
+  assert.ok(refreshStart >= 0 && refreshEnd > refreshStart)
+  const refresh = tree.slice(refreshStart, refreshEnd)
+  assert.match(refresh, /rememberWorktreeDeleteNotices\(repo, newlySucceeded\)/)
+  assert.doesNotMatch(refresh, /onFocus\(/)
+  assert.doesNotMatch(refresh, /focusKeepingBranch\(/)
+  assert.doesNotMatch(refresh, /已继续显示在 Git 树中/)
+
+  const revealStart = tree.indexOf('if (!revealBranch?.branch) return')
+  const revealEnd = tree.indexOf('const head = topo?.head', revealStart)
+  assert.ok(revealStart >= 0 && revealEnd > revealStart)
+  const reveal = tree.slice(revealStart, revealEnd)
+  assert.match(reveal, /setMode\('topology'\)/)
+  assert.match(reveal, /focusKeepingBranch\(\{mode: focusMode, branches: focus\}/)
+  assert.match(reveal, /focusMode === 'custom' && focus\.includes\(revealBranch\.branch\)/)
+  assert.match(reveal, /deleteNoticeRevealScope\(topo, scope, revealBranch\.branch\)/)
+  assert.match(reveal, /setLocateBranch\(/)
+  assert.match(reveal, /onRevealHandled/)
+  assert.match(tree, /FOCUS_PREFIX \+ \(path \|\| '__current__'\)/)
+  assert.match(tree, /addEventListener\('storage', onStorage\)/)
+  assert.doesNotMatch(tree, /gt-worktree-deleted-dialog/)
+  assert.doesNotMatch(tree, /resolveWorktreeDeleteNotices/)
+  assert.match(shell, /subscribeWorktreeDeleteNotices/)
+  assert.match(shell, /pendingWorktreeDeleteNotices/)
+  assert.match(shell, /resolveWorktreeDeleteNotices/)
+  assert.match(shell, /rememberWorktreeDeleteNotices/)
+  assert.match(shell, /\/git\/worktrees\/delete\/jobs/)
+  assert.match(shell, /window\.setTimeout\(pollDeleteJobs, 1200\)/)
+  assert.match(shell, /查看分支/)
+  assert.match(shell, /定位分支/)
+  assert.match(shell, /知道了/)
+  assert.match(shell, /go\(8\)/)
+  assert.match(shell, /gt-worktree-deleted-dialog/)
+  assert.match(css, /\.gt-worktree-deleted-dialog\{/)
+  assert.match(css, /\.gt-worktree-deleted-list\{/)
 })
 
 test('topology preloading shares requests and separates repositories and focus', async () => {

@@ -281,7 +281,7 @@ test('solo focus follows the selected integration and tracking branches', () => 
   ])
 })
 
-test('deleting a worktree keeps its branch explicitly visible for cleanup', () => {
+test('viewing a deleted worktree branch can explicitly add it to focus', () => {
   assert.deepEqual(focusKeepingBranch({
     mode: 'solo', branches: ['main', 'maincopy'],
   }, 'feat/cleanup'), {
