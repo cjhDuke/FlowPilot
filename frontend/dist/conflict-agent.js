@@ -10,6 +10,11 @@ import {createGitHubPR} from './github-pr.js'
 import {createConfirmDialog, createConfirmController} from './confirm-dialog.js'
 import {useJellyCollapse} from './sheet-motion.js'
 
+export function conflictWorktreeDeleteConfirmation(detail) {
+  return detail?.code === 'worktree_delete_confirmation_required'
+    && detail?.confirmation?.token ? detail : null
+}
+
 export function conflictStatusLabel(status) {
   return {
     draft: '待执行',
@@ -50,6 +55,16 @@ function waitingForCI(session) {
 
 function mergedPR(session) {
   return session?.pr_state === 'merged' || ['merged', 'merged_cleaned'].includes(session?.status)
+}
+
+function batchPullMerged(row) {
+  return Boolean(mergedPR(row) || row?.lifecycle_state === 'merged')
+}
+
+function batchPullRemoveBlocked(row) {
+  return Boolean(!row?.id || row.repo_lock_held || row.repo_lock_oid
+    || ['running', 'cancelling'].includes(row.status)
+    || (row.status === 'queued' && row.turn_claimed))
 }
 
 function activePhase(session) {
@@ -320,6 +335,8 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
     const [autoTest, setAutoTest] = useState(true)
     const [autoPush, setAutoPush] = useState(true)
     const [reviewLockMinutes, setReviewLockMinutes] = useState(10)
+    const [repairRounds, setRepairRounds] = useState(8)
+    const [repairMinutes, setRepairMinutes] = useState(90)
     const [autoCleanup, setAutoCleanup] = useState(false)
     const [batchCleanup, setBatchCleanup] = useState(null)
     const cleanupEnabled = batchCleanup ?? Boolean(autoCleanup || watchNewPrs)
@@ -465,6 +482,8 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
         setAutoTest(cfg.auto_test ?? true)
         setAutoPush(cfg.auto_commit_push ?? true)
         setReviewLockMinutes(cfg.review_lock_minutes ?? 10)
+        setRepairRounds(cfg.repair_rounds ?? 8)
+        setRepairMinutes(cfg.repair_minutes ?? 90)
         setAutoCleanup(cfg.auto_cleanup_worktree ?? false)
       }).catch(problem => setError(problem.message))
     }, [])
@@ -563,6 +582,8 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
         auto_test: autoTest,
         auto_commit_push: autoPush,
         review_lock_minutes: reviewLockMinutes,
+        repair_rounds: repairRounds,
+        repair_minutes: repairMinutes,
         auto_cleanup_worktree: autoCleanup,
         auto_merge_pr: false,
       }
@@ -706,7 +727,8 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       const version = selection.current
       if (!await confirm({
         title: `将 PR #${number} 移出批次`,
-        message: `确定将 PR #${number} 移出当前批次？PR、对话、分支和 PR 工作树都会保留；`
+        message: `确定将 PR #${number} 移出当前批次？移出后会话会从列表收起，`
+          + '可在「已归档」中恢复；对话、分支和 PR 工作树都会保留，'
           + '持续发现不会自动重新加入，需要时可手动重新添加。',
         confirmLabel: '移出批次',
         cancelLabel: '取消',
@@ -722,7 +744,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
           {method: 'DELETE'},
         )
         setSelectedPulls(ids => ids.filter(id => id !== number))
-        setNotice(`已将 PR #${number} 移出批次，对话、分支与工作树均已保留`)
+        setNotice(`已将 PR #${number} 移出批次并从列表收起，对话、分支与工作树均已保留`)
         setTimeout(() => setNotice(''), 5000)
         if (version === selection.current) {
           const nextId = result.session_id || result.batch?.current_session_id
@@ -813,6 +835,12 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       const id = detail.id
       const instruction = (drafts[id] || '').trim()
       if (busy || merging || (running(detail.status) && !instruction)) return
+      const command = /^(?:请)?(暂停|终止)(?:批次)?[。！!]*$/.exec(instruction)
+      if (command && batch?.current_session_id === id) {
+        const action = command[1] === '暂停' ? 'pause' : 'terminate'
+        if (actions[batch.status]?.includes(action)) await control(action)
+        return
+      }
       const version = selection.current
       setBusy(true)
       setLaunchState(null)
@@ -969,10 +997,30 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       setSessionMaintenance({id: detail.id, action: 'cleanup'})
       setError('')
       try {
-        await request(
-          `/conflict-agents/sessions/${encodeURIComponent(detail.id)}/complete`,
-          {method: 'POST', body: JSON.stringify({force})}
-        )
+        let confirmationToken = ''
+        while (true) {
+          try {
+            await request(
+              `/conflict-agents/sessions/${encodeURIComponent(detail.id)}/complete`,
+              {
+                method: 'POST',
+                body: JSON.stringify({force, confirmation_token: confirmationToken}),
+              }
+            )
+            break
+          } catch (problem) {
+            const confirmation = conflictWorktreeDeleteConfirmation(problem.detail)
+            if (!confirmation) throw problem
+            if (!await confirm({
+              title: '确认清理并删除工作树',
+              message: confirmation.confirmation.message || '检测到未跟踪或忽略内容。',
+              confirmLabel: '确认清理并删除',
+              cancelLabel: '取消',
+              danger: true,
+            })) return
+            confirmationToken = confirmation.confirmation.token
+          }
+        }
         if (version === selection.current) await load(detail.id)
         await refresh()
       } catch (problem) {
@@ -1019,27 +1067,52 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       if (!detail || running(detail.status) || sessionMaintenance) return
       const id = detail.id
       const version = selection.current
-      const remove = force => request(
-        `/conflict-agents/sessions/${encodeURIComponent(id)}${force ? '?force_release_lock=true' : ''}`,
-        {method: 'DELETE'},
-      )
+      const remove = (force, confirmationToken = '') => {
+        const suffix = [
+          force ? 'force_release_lock=true' : '',
+          confirmationToken ? `confirmation_token=${encodeURIComponent(confirmationToken)}` : '',
+        ].filter(Boolean).join('&')
+        return request(
+          `/conflict-agents/sessions/${encodeURIComponent(id)}${suffix ? '?' + suffix : ''}`,
+          {method: 'DELETE'},
+        )
+      }
       setSessionMaintenance({id, action: 'delete'})
       setError('')
       try {
-        try {
-          await remove(forceRelease)
-        } catch (problem) {
-          if (forceRelease || !String(problem.message).includes('仓库锁')
-            || !await confirm({
-              title: '强制释放仓库锁',
-              message: '此会话仍持有远端仓库锁。强制释放锁并删除对话？',
-              confirmLabel: '强制释放并删除',
-              cancelLabel: '取消',
-              danger: true,
-            })) {
+        let force = forceRelease
+        let confirmationToken = ''
+        while (true) {
+          try {
+            await remove(force, confirmationToken)
+            break
+          } catch (problem) {
+            const confirmation = conflictWorktreeDeleteConfirmation(problem.detail)
+            if (confirmation) {
+              if (!await confirm({
+                title: '确认清理并删除工作树',
+                message: confirmation.confirmation.message || '检测到未跟踪或忽略内容。',
+                confirmLabel: '确认清理并删除',
+                cancelLabel: '取消',
+                danger: true,
+              })) return
+              confirmationToken = confirmation.confirmation.token
+              continue
+            }
+            if (!force && String(problem.message).includes('仓库锁')
+                && await confirm({
+                  title: '强制释放仓库锁',
+                  message: '此会话仍持有远端仓库锁。强制释放锁并删除对话？',
+                  confirmLabel: '强制释放并删除',
+                  cancelLabel: '取消',
+                  danger: true,
+                })) {
+              force = true
+              confirmationToken = ''
+              continue
+            }
             throw problem
           }
-          await remove(true)
         }
         if (version === selection.current) {
           selection.current++
@@ -1212,8 +1285,18 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
     useEffect(() => {
       if (pending && !processing && pending.id === batch?.id) setPending(null)
     }, [processing, batch?.id, pending])
+    const waitingCI = detail?.triage?.waiting_ci && batch?.status === 'failed'
     const needsHelp = ['paused', 'failed'].includes(batch?.status)
     const currentRow = detail?.batch_summary.find(row => row.pr_number === detail.pr_number)
+    const currentRemoval = detail && batch ? (() => {
+      const row = currentRow ? {...detail, ...currentRow} : detail
+      return {
+        row,
+        blocked: batchPullRemoveBlocked(row),
+        allowed: !batchPullMerged(row)
+          && !['terminated', 'completed'].includes(batch.status),
+      }
+    })() : null
     const reviewDigest = conflictReviewDigest(detail, detail?.triage, currentRow)
     const currentLaunch = launchState?.sessionId === detail?.id ? launchState : null
     const candidateUrl = conflictCandidateUrl(currentLaunch?.url)
@@ -1287,6 +1370,12 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
             {value: '', label: '默认'},
             ...(currentCli?.reasoning_efforts || []).map(value => ({value, label: value})),
           ], effort, setEffort),
+          field('每条 PR 自动修复上限', [...new Set([1, 2, 4, 6, 8, 12, 16, 24, 30, repairRounds])]
+            .sort((a, b) => a - b).map(n => ({value: String(n), label: n + ' 轮'})),
+            String(repairRounds), value => setRepairRounds(Number(value))),
+          field('自动修复时间预算', [...new Set([15, 30, 60, 90, 120, 180, 360, 720, repairMinutes])]
+            .sort((a, b) => a - b).map(n => ({value: String(n), label: n + ' 分钟'})),
+            String(repairMinutes), value => setRepairMinutes(Number(value))),
           field('等待验收时保留仓库锁', [...new Set([0, 5, 10, 15, 30, 60, 120, reviewLockMinutes])]
             .sort((a, b) => a - b).map(n => ({value: String(n), label: n ? n + ' 分钟' : '立即释放'})),
             String(reviewLockMinutes), value => setReviewLockMinutes(Number(value)))),
@@ -1523,7 +1612,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
             h('div', {className: 'ca-progress-head'},
               h('strong', {role: 'status'}, modes[batch.merge_mode] || modes.manual,
                 ' · ', batch.status === 'completed' ? '批次已完成'
-                  : conflictBatchStatusLabel(batch.status, batch, detail, merging),
+                  : waitingCI ? '等待 GitHub CI' : conflictBatchStatusLabel(batch.status, batch, detail, merging),
                 detail.batch_total && ` · 第 ${detail.batch_position}/${detail.batch_total} 条`),
               !other && h('small', {className: 'ca-lock-status'}, conflictLockLabel(detail),
                 detail.review_lock_until && ' · 保留至 ' + new Date(detail.review_lock_until).toLocaleTimeString('zh-CN', {hour12: false}),
@@ -1534,8 +1623,18 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
                     type: 'button', size: 'sm', key: action,
                     disabled: batchBusy || merging || busy || !!pendingAction || (settling && action !== 'terminate'),
                     onClick: () => control(action),
-                  }, actionNames[action]))),
-              batch.watch_new_prs && h(Button, {
+                  }, waitingCI && action === 'retry' ? '继续核对 CI' : actionNames[action])),
+              currentRemoval?.allowed && h(Button, {
+                type: 'button', size: 'sm',
+                'aria-label': `将 PR #${detail.pr_number} 移出批次`,
+                title: currentRemoval.blocked
+                  ? '当前 PR 正在处理或仍持有仓库锁，请先暂停、跳过或释放锁'
+                  : '仅解除批次归属，从会话列表收起；保留对话、分支与工作树',
+                disabled: batchBusy || merging || busy || !!pendingAction
+                  || settling || !!sessionMaintenance || currentRemoval.blocked,
+                onClick: () => removePullFromBatch(currentRemoval.row),
+              }, '移出批次')),
+              Boolean(batch.watch_new_prs) && h(Button, {
                 type: 'button', size: 'sm',
                 'aria-label': '取消持续发现后续 PR',
                 title: '关闭持续发现后续 PR；已加入的 PR 会继续处理',
@@ -1551,7 +1650,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
             processing && h('small', {role: 'status'}, pendingAction
               ? `已请求${actionNames[pendingAction]}，等待安全点生效。` : '终止会停止任务并释放锁。已发出的推送或合并需先确认结果。'),
             needsHelp && h('p', {role: 'alert', className: 'ca-error'},
-              '批次待人工处理 · ', diagnostic || '请检查当前 PR 的测试结果和执行记录。'),
+              waitingCI ? '等待 CI 完成 · ' : '批次待人工处理 · ', diagnostic || '请检查当前 PR 的测试结果和执行记录。'),
             h('details', {className: 'ca-fold', key: batch.id + batch.status, open: needsHelp || !actions[batch.status]},
               h('summary', null, `批次摘要（${detail.batch_summary.length}）`),
               !detail.batch_summary.length && h('small', null, '暂无批次摘要'),
@@ -1559,12 +1658,8 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
                 const related = row.pr_number === detail.pr_number ? detail : sessions.find(item =>
                   item.batch?.id === batch.id && item.pr_number === row.pr_number)
                 const state = {...related, ...row, triage: related?.triage || row.triage}
-                const mergedRow = row.status === 'merged'
-                  || row.lifecycle_state === 'merged' || row.pr_state === 'merged'
-                const removeBlocked = Boolean(!row.id || row.repo_lock_held || row.repo_lock_oid
-                  || ['running', 'cancelling'].includes(row.status)
-                  || (row.status === 'queued' && row.turn_claimed))
-                const canRemove = !mergedRow
+                const removeBlocked = batchPullRemoveBlocked(row)
+                const canRemove = !batchPullMerged(row)
                   && !['terminated', 'completed'].includes(batch.status)
                 return h('article', {key: row.pr_number, className: 'ca-result'},
                   h('div', {className: 'ca-result-head'},
@@ -1790,7 +1885,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
                 cancelLabel: '取消',
                 danger: true,
               })) return
-              deleteConversation(false)
+              await deleteConversation(false)
             }}, sessionPending === 'delete' ? '删除中…' : '删除对话'),
             canComplete && detail.source_kind !== 'github_pr' && h(Button, {
               type: 'button', disabled: !!sessionPending, onClick: cleanWorktree,

@@ -158,6 +158,27 @@ def _reject_clean_filters(root):
         _error("仓库配置了 Git clean/process 过滤器，为避免执行外部程序已拒绝读取。")
 
 
+def ranked_snapshot(path, rank):
+    """Select a bounded subset of safe committed files, without reading working changes."""
+    root = _root(path)
+    if root != Path(path).resolve(strict=True):
+        _error("请选择仓库根目录。")
+    _reject_clean_filters(root)
+    head = _git(root, "rev-parse", "--verify", "HEAD^{commit}").decode("ascii").strip()
+    candidates = []
+    for name, entry in _tree(root, head).items():
+        if _safe_text_path(name, entry) and entry[3] <= MAX_FILE_BYTES:
+            priority = rank(name)
+            if priority is not None:
+                candidates.append((priority, name, entry))
+    chosen, remaining = {}, MAX_TOTAL_BYTES
+    for _, name, entry in sorted(candidates, key=lambda row: row[0], reverse=True):
+        if entry[3] <= remaining:
+            chosen[name] = entry
+            remaining -= entry[3]
+    return head, _read_texts(root, chosen)
+
+
 def inspect_repo(path: str) -> dict:
     """Return local metadata and eligible committed text paths; never read worktree content."""
     root = _root(path)

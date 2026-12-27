@@ -23,7 +23,8 @@ from process_tree import managed_process
 
 _OUTPUT_LIMIT = 16_000
 _ENV_KEYS = ("PATH", "PATHEXT", "SystemRoot", "WINDIR", "COMSPEC", "HOME", "USERPROFILE",
-             "LANG", "LC_ALL", "TMP", "TEMP", "VIRTUAL_ENV")
+             "LANG", "LC_ALL", "TMP", "TEMP", "VIRTUAL_ENV",
+             "ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA", "HOMEDRIVE")
 
 
 class _TailCapture:
@@ -122,6 +123,20 @@ def _resolve(argv):
     if found and os.name == "nt" and Path(found).suffix.lower() in {".cmd", ".bat"}:
         return ""
     return str(Path(found).resolve()) if found else ""
+
+
+def environment_problem(output):
+    """Only match startup failures. A missing project-relative import may be a regression."""
+    for pattern, reason in (
+        (r"distribution ['\u0022]msedge['\u0022] is not found|browserType\.launch: Executable doesn't exist", "浏览器启动失败，未定位到 Edge 或浏览器可执行文件"),
+        (r"\bEADDRINUSE\b|address already in use|WinError 10048", "测试端口已被占用"),
+        (r"\b(?:EBUSY|ENOSPC)\b|No space left on device|临时目录清理失败", "临时目录或磁盘不可用"),
+        (r"(?:Cannot find (?:module|package)|No module named) ['\u0022](?:playwright(?:-core)?|uvicorn|fastapi|pytest)['\u0022]", "测试依赖缺失"),
+        (r"(?m)^(?:npm|node|python|pytest): (?:command )?not found", "测试程序不可用"),
+    ):
+        if re.search(pattern, output, re.I):
+            return reason
+    return ""
 
 
 def _environment(program, item):
@@ -289,6 +304,7 @@ def run(root: str, commit: str, item: dict, description: dict, *, on_process=Non
     status, reason = "blocked", "检查未能安全启动。"
     no_tests = False
     temp = None
+    runtime = {}
     try:
         if item.get("kind") == "manual":
             status, reason = "skipped", "人工检查不由运行器执行。"
@@ -307,6 +323,7 @@ def run(root: str, commit: str, item: dict, description: dict, *, on_process=Non
                 checkout.mkdir()
                 _export(str(Path(root).resolve()), commit, checkout)
                 worktree_env.link_shared_env(root, checkout)
+                runtime = {name: (checkout / name).is_dir() for name in worktree_env.SHARED_DIRS}
                 relative_cwd = item.get("cwd", ".")
                 if not _safe_member(relative_cwd) and relative_cwd != ".":
                     raise ValueError("检查工作目录不安全。")
@@ -317,6 +334,9 @@ def run(root: str, commit: str, item: dict, description: dict, *, on_process=Non
                 argv = _normalize_argv(list(item["argv"]))
                 argv[0] = current["program"]
                 env = {k: os.environ[k] for k in _ENV_KEYS if os.environ.get(k)}
+                scratch = Path(temp) / "tmp"
+                scratch.mkdir()
+                env.update(TEMP=str(scratch), TMP=str(scratch), TMPDIR=str(scratch))
                 env["PYTHONDONTWRITEBYTECODE"] = "1"
                 env["PYTHONIOENCODING"] = "utf-8"
                 if progress:
@@ -370,6 +390,8 @@ def run(root: str, commit: str, item: dict, description: dict, *, on_process=Non
                     if item.get("kind") == "test" and "pytest" in " ".join(argv) and exit_code == 5:
                         status, reason = "blocked", "pytest 未收集到测试用例。"
                         no_tests = True
+                    elif problem := environment_problem(output):
+                        status, reason = "blocked", problem
                     elif item.get("kind") == "test" and re.search(
                             r"(?i)(no module named|modulenotfounderror|cannot find module|err_module_not_found|command not found)", output):
                         status, reason = "blocked", "测试依赖或运行程序缺失。"
@@ -406,6 +428,6 @@ def run(root: str, commit: str, item: dict, description: dict, *, on_process=Non
     return {"status": status, "reason": reason, "output": output,
             "timed_out": timed_out, "completed_cases": completed,
             "elapsed_seconds": round(time.monotonic() - start_time, 2),
-            "exit_code": exit_code, "started": started, "ended": ended,
+            "exit_code": exit_code, "runtime": runtime, "started": started, "ended": ended,
             "cwd": cwd, "failures": failures, "no_tests": no_tests,
             "passed_cases": passed_cases, "skipped_cases": skipped}

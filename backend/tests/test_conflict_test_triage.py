@@ -14,8 +14,9 @@ def _write(root, name, content):
     (root / name).write_text(content, encoding="utf-8")
 
 
-def _case_verify_environment(tmp_path, monkeypatch, *, groups, results, report=None):
+def _case_verify_environment(tmp_path, monkeypatch, *, groups, results, report=None, commands=None):
     base, head, tree = "b" * 40, "h" * 40, "t" * 40
+    commands = commands or []
     calls = []
 
     def git(path, *args):
@@ -46,8 +47,8 @@ def _case_verify_environment(tmp_path, monkeypatch, *, groups, results, report=N
             case["id"]
             for group in groups for case in group["cases"]
             if case.get("required")
-        ],
-        "commands": [],
+        ] + [item["id"] for item in commands],
+        "commands": commands,
         "scope": "affected_modules",
         "summary": "按 Agent 清单执行",
         "limitations": [],
@@ -80,6 +81,52 @@ def _case_verify_environment(tmp_path, monkeypatch, *, groups, results, report=N
         )
 
     return current, calls, verify, tree
+
+
+def test_case_triage_runs_windows_npm_command_through_node(tmp_path, monkeypatch):
+    node_root = tmp_path / "nodejs"
+    script = node_root / "node_modules/npm/bin/npm-cli.js"
+    script.parent.mkdir(parents=True)
+    script.write_text("", encoding="utf-8")
+    node = node_root / "node.exe"
+    node.write_bytes(b"")
+    npm = tmp_path / "shims/npm.cmd"
+    npm.parent.mkdir(parents=True)
+    npm.write_text("", encoding="utf-8")
+    (npm.parent / "npm").write_text("", encoding="utf-8")
+    which = triage.shutil.which
+    monkeypatch.setattr(triage.shutil, "which", lambda name, **kw: (
+        str(npm.parent / "npm") if name == "npm" else
+        str(npm) if name in {"npm.cmd", "npm.bat", "npm.ps1"} else
+        str(node) if name == "node" else which(name, **kw)
+    ))
+    command = {
+        "id": "command::npm run build",
+        "kind": "command",
+        "argv": ["npm", "run", "build"],
+        "purpose": "build",
+        "label": "构建协作流资源",
+        "reason": "缺少对应测试",
+        "limitation": "未覆盖运行时行为",
+    }
+    report, calls, verify, tree = _case_verify_environment(
+        tmp_path,
+        monkeypatch,
+        groups=[],
+        commands=[command],
+        results={"build · 构建协作流资源": {
+            "status": "passed",
+            "reason": "构建命令成功退出。",
+            "output": "",
+            "timed_out": False,
+            "completed_cases": 1,
+            "elapsed_seconds": 1,
+            "passed_cases": [],
+        }},
+    )
+    assert verify() == tree
+    assert calls == [["node", str(script), "run", "build"]]
+    assert report["tests"][0]["command"] == ["npm", "run", "build"]
 
 
 def _case_group(file, kind, cases):
@@ -285,7 +332,7 @@ def test_conflict_prompt_requests_expanded_selection_and_safe_baseline_fixes(tmp
 
 @pytest.mark.parametrize("case", [
     "related", "unrelated", "new", "unknown", "candidate_timeout",
-    "baseline_timeout", "environment",
+    "baseline_timeout", "both_timeout", "environment",
 ])
 def test_automatic_mode_compares_main_and_classifies_failures(tmp_path, monkeypatch, case):
     base, head, tree = "b" * 40, "h" * 40, "t" * 40
@@ -380,11 +427,13 @@ def test_automatic_mode_compares_main_and_classifies_failures(tmp_path, monkeypa
             output="no tests ran", timed_out=False,
             completed_cases=0, elapsed_seconds=1,
         )
-    elif case == "baseline_timeout":
+    elif case in ("baseline_timeout", "both_timeout"):
         baseline = dict(
             status="blocked", reason="超时", output="partial",
             timed_out=True, completed_cases=1, elapsed_seconds=2,
         )
+        if case == "both_timeout":
+            failed = dict(baseline)
     elif case == "environment":
         failed = dict(
             status="blocked", reason="测试依赖或运行程序缺失。",
@@ -454,7 +503,7 @@ def test_automatic_mode_compares_main_and_classifies_failures(tmp_path, monkeypa
             verify()
         assert report["test_concurrency_limit"] == 4
         assert all(call[-1] == 4 for call in calls)
-        if case == "baseline_timeout":
+        if case in ("baseline_timeout", "both_timeout"):
             assert report["status"] == "manual"
         else:
             assert report["status"] == "failed"
@@ -472,7 +521,7 @@ def test_automatic_mode_compares_main_and_classifies_failures(tmp_path, monkeypa
                 conflict_agent._require_auto_tests(report)
         else:
             assert target["status"] == "blocked"
-            assert target.get("timed_out", False) is (case == "baseline_timeout")
+            assert target.get("timed_out", False) is (case in ("baseline_timeout", "both_timeout"))
     assert calls[0] == (tree, True, ["test_core.py", "test_extra.py"], 4)
     if case != "environment":
         assert calls[1] == (base, False, [failing_name], 4)
@@ -1114,3 +1163,36 @@ def test_preliminary_paths_include_clean_changes_and_conflicts(monkeypatch):
     assert triage.selection.preliminary_scope(".", "base", ["backend/core.py"]) == (
         ["backend/clean.py", "backend/core.py"], "conflict_modules",
     )
+
+
+def test_prepare_falls_back_from_missing_base_remote_to_origin(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(triage.git_tree, "_remote_names", lambda path: ["origin"])
+    monkeypatch.setattr(
+        triage.git_tree, "_remote_url",
+        lambda path, remote: "https://github.com/cjhDuke/FlowPilot.git" if remote == "origin" else "",
+    )
+    monkeypatch.setattr(
+        triage.git_tree, "_run",
+        lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout=b"", stderr=b""),
+    )
+    monkeypatch.setattr(triage, "_paths", lambda *_: set())
+
+    def git(path, *args):
+        calls.append(args)
+        if args[0] == "fetch":
+            return ""
+        if args == ("rev-parse", "FETCH_HEAD"):
+            return "base123\n"
+        if args == ("rev-parse", "HEAD"):
+            return "head456\n"
+        raise AssertionError(args)
+
+    monkeypatch.setattr(triage, "_git", git)
+    report = triage.prepare({
+        "worktree_path": str(tmp_path),
+        "base_remote": "upstream",
+        "base_branch": "main",
+    })
+    assert calls[0] == ("fetch", "--no-tags", "--", "origin", "refs/heads/main")
+    assert report["base"] == "base123" and report["head"] == "head456"

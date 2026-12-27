@@ -1943,6 +1943,135 @@ def test_github_board_restore_direct_410_unlinks_card(
     assert client.get("/api/kanban/trash", params={"repo": str(repo)}).json() == []
 
 
+def test_github_board_approve_direct_410_from_approval_unlinks_card(
+    api_service, tmp_path, monkeypatch,
+):
+    client, _ = api_service
+    repo, _ = _claim_repository(tmp_path)
+    client.put("/api/kanban/settings", json={"repo": str(repo), "source": "github"})
+    raw = {
+        "number": 81, "title": "记录批准时已不存在", "body": "", "state": "open",
+        "labels": [{"name": "priority:medium"}], "assignees": [],
+        "html_url": "https://github.com/acme/demo/issues/81",
+        "created_at": "2026-12-17T08:00:00Z",
+        "updated_at": "2026-12-17T09:00:00Z",
+    }
+    monkeypatch.setattr(github_issues, "pull_issues", lambda conn, repo_path, remote="upstream": {
+        "repository": {"full_name": "acme/demo", "html_url": "https://github.com/acme/demo"},
+        "issues": [github_issues.normalize_issue(raw, "acme/demo")],
+        "list_complete": True,
+    })
+    assert client.post("/api/kanban/github/sync", json={}).status_code == 200
+    card = client.get("/api/kanban", params={"repo": str(repo)}).json()[0]
+    assert card["status"] == "pending_review"
+
+    monkeypatch.setattr(
+        github_issues,
+        "review_permission",
+        lambda *args, **kwargs: {
+            "allowed": True, "login": "octocat", "permission": "write",
+            "role_name": "write", "reason": "当前账号具备仓库写权限，可通过评审。",
+        },
+    )
+
+    def deleted(*args, **kwargs):
+        raise github_pr.GitHubError(
+            "关联的 GitHub Issue 已删除，无法继续执行远端操作。",
+            410,
+            "issue_deleted",
+        )
+
+    monkeypatch.setattr(github_issues, "record_approval", deleted)
+    monkeypatch.setattr(github_issues, "update_issue", lambda *args, **kwargs: pytest.fail(
+        "记录批准返回 410 后不应再更新 Issue"
+    ))
+    approved = client.post(f"/api/kanban/{card['id']}/approve")
+
+    assert approved.status_code == 200, approved.text
+    body = approved.json()
+    assert body["status"] == "backlog"
+    assert body["github_issue_deleted"] is True
+    assert body["github_number"] is None
+    assert body["github_url"] == ""
+    assert body["github_updated_at"] == ""
+    assert body["source"] == "github"
+    assert body["github_repo"] == "acme/demo"
+    stored = next(
+        item for item in client.get("/api/kanban", params={"repo": str(repo)}).json()
+        if item["id"] == card["id"]
+    )
+    assert stored["status"] == "backlog"
+    assert stored["github_issue_deleted"] is True
+    assert stored["github_number"] is None
+    assert client.post(f"/api/kanban/{card['id']}/approve").status_code == 409
+
+
+def test_github_board_approve_direct_410_from_update_unlinks_card(
+    api_service, tmp_path, monkeypatch,
+):
+    client, _ = api_service
+    repo, _ = _claim_repository(tmp_path)
+    client.put("/api/kanban/settings", json={"repo": str(repo), "source": "github"})
+    raw = {
+        "number": 82, "title": "更新 Issue 时已不存在", "body": "", "state": "open",
+        "labels": [{"name": "priority:medium"}], "assignees": [],
+        "html_url": "https://github.com/acme/demo/issues/82",
+        "created_at": "2026-12-17T08:00:00Z",
+        "updated_at": "2026-12-17T09:00:00Z",
+    }
+    monkeypatch.setattr(github_issues, "pull_issues", lambda conn, repo_path, remote="upstream": {
+        "repository": {"full_name": "acme/demo", "html_url": "https://github.com/acme/demo"},
+        "issues": [github_issues.normalize_issue(raw, "acme/demo")],
+        "list_complete": True,
+    })
+    assert client.post("/api/kanban/github/sync", json={}).status_code == 200
+    card = client.get("/api/kanban", params={"repo": str(repo)}).json()[0]
+    assert card["status"] == "pending_review"
+
+    monkeypatch.setattr(
+        github_issues,
+        "review_permission",
+        lambda *args, **kwargs: {
+            "allowed": True, "login": "octocat", "permission": "write",
+            "role_name": "write", "reason": "当前账号具备仓库写权限，可通过评审。",
+        },
+    )
+    approvals = []
+
+    def record_approval(conn, repo_path, card_data, remote="upstream"):
+        approvals.append(dict(card_data))
+        return {"id": 1}
+
+    def deleted(*args, **kwargs):
+        raise github_pr.GitHubError(
+            "关联的 GitHub Issue 已删除，无法继续执行远端操作。",
+            410,
+            "issue_deleted",
+        )
+
+    monkeypatch.setattr(github_issues, "record_approval", record_approval)
+    monkeypatch.setattr(github_issues, "update_issue", deleted)
+    approved = client.post(f"/api/kanban/{card['id']}/approve")
+
+    assert approved.status_code == 200, approved.text
+    body = approved.json()
+    assert body["status"] == "backlog"
+    assert body["github_issue_deleted"] is True
+    assert body["github_number"] is None
+    assert body["github_url"] == ""
+    assert body["github_updated_at"] == ""
+    assert body["source"] == "github"
+    assert body["github_repo"] == "acme/demo"
+    assert len(approvals) == 1
+    stored = next(
+        item for item in client.get("/api/kanban", params={"repo": str(repo)}).json()
+        if item["id"] == card["id"]
+    )
+    assert stored["status"] == "backlog"
+    assert stored["github_issue_deleted"] is True
+    assert stored["github_number"] is None
+
+
 def test_github_board_claim_unlinked_issue_stays_local(
     api_service, tmp_path, monkeypatch,
 ):

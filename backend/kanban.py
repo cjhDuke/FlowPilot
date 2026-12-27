@@ -2137,7 +2137,15 @@ def register(app, connect):
                     detail_changed=False,
                 )
             except (github_pr.GitHubError, git_tree.GitError) as error:
-                _raise_github(error)
+                if not github_pr.is_issue_deleted_error(error):
+                    _raise_github(error)
+                mark_github_issue_deleted(conn, item_id)
+                return _with_attachments(
+                    conn,
+                    _row(conn.execute(
+                        "SELECT * FROM requirement WHERE id=?", (item_id,),
+                    ).fetchone()),
+                )
             if not isinstance(synced, dict):
                 raise HTTPException(502, "GitHub 返回的 Issue 信息无效。")
             synced_tags = synced.get("tags") if isinstance(synced.get("tags"), list) else card["tags"]

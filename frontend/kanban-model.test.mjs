@@ -82,6 +82,7 @@ test('GitHub Issue 已删除的卡片使用独立徽标并只执行本地操作'
   assert.match(source, /githubDeleted[\s\S]{0,180}GitHub Issue 已删除/)
   assert.match(source, /已解除关联并按本地需求保留/)
   assert.match(source, /移入回收站、恢复、编辑和本地附件操作只在本机处理/)
+  assert.match(source, /关联的 GitHub Issue 已删除，已解除关联并转入待办，按本地需求处理/)
   assert.match(source, /GitHub Issue 已删除（本地需求）/)
   assert.match(css, /\.kanban-card\.github-issue-deleted\{[^}]*#fff9f0f2/)
   assert.match(css, /\.kanban-github-deleted\{[^}]*#fff4e4/)
@@ -255,40 +256,54 @@ test('领取进度轮询更新阶段文案、静默忽略失败并在结束后�
   assert.ok(elapsed.includes(1))
 })
 
-test('领取弹窗展示同步进度与已用时间，领取中禁用输入并在结束后清理', () => {
+test('领取确认后立即关闭弹窗并在后台执行，进度与结果转为全局提示', () => {
   const source = readFileSync(new URL('./dist/kanban.js', import.meta.url), 'utf8')
   assert.match(source, /CLAIM_PROGRESS_POLL_MS = 650/)
   assert.match(source, /正在加载，请稍候…/)
   assert.match(source, /\/kanban\/' \+ encodeURIComponent\(itemId\) \+ '\/claim-progress'/)
-  assert.match(source, /const targetId = claiming\.id/)
-  assert.match(source, /request\('\/kanban\/' \+ targetId \+ '\/claim', 'POST'/)
+  assert.match(source, /ACTIVE_CLAIMS\.get\(targetId\)/)
+  assert.doesNotMatch(source, /ACTIVE_CLAIMS\.add\(/)
+  assert.match(source, /const target = claiming[\s\S]{0,80}const targetId = target\.id/)
+  assert.match(source, /setClaiming\(null\)[\s\S]{0,2500}request\('\/kanban\/' \+ targetId \+ '\/claim', 'POST'/)
+  assert.doesNotMatch(source, /await request\('\/kanban\/' \+ targetId \+ '\/claim'/)
   assert.match(source, /startClaimProgressPolling\(/)
-  assert.match(source, /className: 'kanban-claim-progress', role: 'status'/)
-  assert.match(source, /className: 'kanban-claim-spinner'/)
-  assert.match(source, /已用时 \$\{claimElapsed\} 秒/)
+  assert.match(source, /emitClaimNotice\(/)
+  assert.match(source, /report\('success', claimSuccessMessage\(saved\)/)
+  assert.match(source, /report\('error', claimFailureMessage\(/)
+  assert.match(source, /replaceKanbanCachedCard\(saved\)/)
+  assert.match(source, /\.finally\(\(\) => \{[\s\S]{0,100}ACTIVE_CLAIMS\.delete\(targetId\)/)
+  assert.doesNotMatch(source, /onOpenMainAgent\(saved\.main_agent_id/)
   assert.match(source, /className: 'kanban-claim-summary'/)
   assert.match(source, /className: 'kanban-claim-requirement-label'\}, '需求标题'/)
   assert.match(source, /className: 'kanban-claim-title'\}, claiming\?\.title/)
   assert.match(
     source,
-    /className: 'kanban-claim-copy'\},\s*'确认后将同步 main，并创建独立分支与 Worktree，完成后打开主 Agent。'/,
+    /className: 'kanban-claim-copy'\},\s*'确认后立即转入后台，可继续操作其他页面；完成后会在右下角提示。'/,
   )
-  assert.match(source, /maxLength: 200, disabled: claimBusy/)
-  assert.match(source, /maxLength: 4096, disabled: claimBusy/)
-  assert.match(
-    source,
-    /claimProgressStop\.current\?\.\(\)[\s\S]{0,100}claimProgressStop\.current = null[\s\S]{0,120}setClaimBusy\(false\)[\s\S]{0,80}setClaimProgress\(''\)[\s\S]{0,60}setClaimElapsed\(0\)/,
-  )
+  assert.match(source, /dismissible: !nameBusy/)
+  assert.match(source, /maxLength: 200,/)
+  assert.match(source, /maxLength: 4096,/)
+  assert.doesNotMatch(source, /claimBusy/)
+  assert.doesNotMatch(source, /claimProgressStop/)
+  assert.match(source, /const activeClaim = ACTIVE_CLAIMS\.get\(card\.id\)/)
+  assert.match(source, /setClaimProgressView\(activeClaim\)/)
+  assert.match(source, /title: '正在领取需求'/)
+  assert.match(source, /关闭不会中止任务/)
+  assert.match(source, /再次点击“领取中”可查看最新进度/)
+  assert.match(source, /claiming \? '领取中' : '领取'/)
+  assert.match(source, /if \(claiming\) \{[\s\S]{0,40}onClaim\(card\)[\s\S]{0,30}return/)
+  assert.match(source, /window\.addEventListener\(CLAIM_NOTICE_EVENT, onClaimNotice\)/)
 })
 
-test('领取进度样式复用玻璃变量并支持减少动效', () => {
-  const css = readFileSync(new URL('./dist/collaboration.css', import.meta.url), 'utf8')
-  assert.match(css, /\.kanban-claim-progress\{[^}]*var\(--ui-glass-border/)
-  assert.match(css, /\.kanban-claim-progress\{[^}]*var\(--ui-glass-soft/)
-  assert.match(css, /\.kanban-claim-spinner\{[^}]*animation:kanban-claim-spin/)
-  assert.match(css, /@keyframes kanban-claim-spin/)
-  assert.match(
-    css,
-    /@media\(prefers-reduced-motion:reduce\)\{\.kanban-claim-spinner\{animation:none\}\}/,
-  )
+test('领取进度提示复用右下角玻璃样式并支持减少动效', () => {
+  const css = readFileSync(new URL('./dist/main-agents.css', import.meta.url), 'utf8')
+  const kanbanCss = readFileSync(new URL('./dist/collaboration.css', import.meta.url), 'utf8')
+  assert.match(css, /\.fp-agent-notice\.busy\s*\{/)
+  assert.match(css, /\.fp-claim-notices\s*\{/)
+  assert.match(css, /\.fp-agent-notice-spinner\s*\{[^}]*animation: fp-agent-notice-spin/)
+  assert.match(css, /@keyframes fp-agent-notice-spin/)
+  assert.match(css, /@media \(prefers-reduced-motion: reduce\)[\s\S]*?\.fp-agent-notice-spinner\s*\{[\s\S]*?animation: none/)
+  assert.match(kanbanCss, /\.kanban-claim-progress\{[^}]*var\(--ui-glass-border/)
+  assert.match(kanbanCss, /\.kanban-claim-spinner\{[^}]*animation:kanban-claim-spin/)
+  assert.match(kanbanCss, /@keyframes kanban-claim-spin/)
 })

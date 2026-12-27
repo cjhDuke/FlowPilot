@@ -18,7 +18,7 @@ from typing import Literal
 from urllib.parse import quote, unquote, urlparse
 from uuid import uuid4
 
-from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Header, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -530,6 +530,12 @@ SYSTEM_RULES = """你是本轮主 Agent，也是当前 FlowPilot 需求的交付
 6. 工具调用要有明确目标并及时收口：获取足够回答用户问题或推进任务的事实后就应直接总结输出，不要无止境细挖无关细节；优先使用 list_files、read_file、search_code 等内置工具，运行命令时须适配当前操作系统环境（Windows 下优先使用 PowerShell 或 Python，不要使用 head、wc、ls、2>/dev/null 等 POSIX 命令）。
 7. 涉及产品取舍、破坏性操作或超出当前需求范围时，先向用户提出明确问题，不要自行扩大范围。
 8. 汇总先给结论，再列关键证据、建议和未解决项。合并重复发现，不复述工具日志、分工过程或整篇子报告。用户明确指定的格式、篇幅和交付内容优先。"""
+
+DEVELOPMENT_RULES = SYSTEM_RULES + """
+9. 仅在本轮实现了可试用的功能改动时，交付前在当前 Worktree 的“被开发项目”内准备 1～3 个能看出本次变化的具体验收用例，优先使用合成数据。用例必须存在于项目自身的实际页面、数据或交互中，用户按项目原有启动方式打开项目即可试用；不得用 FlowPilot 对话中的说明、主 Agent 页面里的演示面板、独立 HTML、截图或文字说明替代项目内用例。
+10. 优先复用项目已有的 seed、fixture、demo 或开发/测试开关。缺少时，在权限允许且确认隔离的前提下，于项目内补充仅开发/测试环境加载的最小合成数据，并落到项目代码或版本化夹具，让项目原有开发命令或现有入口直接提供；不得只写临时本地数据。必要时将样例准备写入实现任务 scope，或派发仅限项目内开发/测试样例的可写验收子任务。保持正式环境默认行为和原有业务操作不变，不要求用户额外导入数据，不新增独立演示页面或必填步骤。
+11. 交付前用项目原有启动方式和隔离数据核对样例确实出现在改动页面并可操作，测试后关闭自己启动的进程。禁止读取或使用真实敏感数据、改写用户已有数据、向正式环境注入样例或自动触发外部操作。无法安全预置时如实说明原因，提供用户可在被开发项目页面直接输入的合成示例和最短复现路径；不要把预期写成已验证结果。
+12. 交付回复只简短说明被开发项目内的入口、示例数据、操作和预期变化，不用说明文字替代项目内用例。纯问答、调研、审查、文档或生成 Commit/PR 文案时不准备样例、不加相关说明。"""
 
 RESEARCH_SUMMARY = (
     "调研报告默认控制在 600 字以内。完整覆盖用户指定的主题即可：一句总评，每个主题一行，"
@@ -2660,6 +2666,21 @@ def _same_workspace_path(left: object, right: object) -> bool:
     return os.path.normcase(os.path.abspath(left_text)) == os.path.normcase(
         os.path.abspath(right_text)
     )
+
+
+def _expected_workspace_binding(
+    expected_worktree: str = Header("", alias="X-FlowPilot-Expected-Worktree"),
+    expected_branch: str = Header("", alias="X-FlowPilot-Expected-Branch"),
+) -> tuple[str, str]:
+    return unquote(expected_worktree or "").strip(), unquote(expected_branch or "").strip()
+
+
+def _assert_workspace_binding(agent: dict, binding: tuple[str, str]) -> None:
+    expected_worktree, expected_branch = binding
+    if expected_worktree and _path_key(agent.get("worktree_path")) != _path_key(expected_worktree):
+        raise HTTPException(409, "工作树绑定已变化，请刷新会话后重新执行一键 PR。")
+    if expected_branch and str(agent.get("branch") or "") != expected_branch:
+        raise HTTPException(409, "分支绑定已变化，请刷新会话后重新执行一键 PR。")
 
 
 def _cached_workspace_exists(row, context: dict | None = None) -> bool:
@@ -5270,7 +5291,7 @@ def _cli_prompt(agent: dict, conn, messages: list[dict], *, delegation_enabled: 
         for item in recent
     )
     return (
-        SYSTEM_RULES
+        DEVELOPMENT_RULES
         + "\n\n"
         + _context_text(agent, conn, delegation_enabled=delegation_enabled)
         + "\n\n汇总时先给出各方向结论与关键风险，严格遵守用户的字数限制。详细证据保留在子任务中，不重复粘贴。"
@@ -6322,7 +6343,7 @@ def _run_api_main_loop(connect, agent: dict, connection, api_key: str, dialogue:
     with connect() as conn:
         tools_enabled = _tool_calling_enabled(conn, agent)
         system_content = (
-            SYSTEM_RULES
+            DEVELOPMENT_RULES
             + f"\n\n当前运行环境：{platform.system()} ({sys.platform})\n\n"
             + _context_text(agent, conn, delegation_enabled=tools_enabled)
         )
@@ -6815,7 +6836,7 @@ def _run_codex_cli_main_loop(
         rounds += 1
         with connect() as conn:
             developer_instructions = (
-                SYSTEM_RULES
+                DEVELOPMENT_RULES
                 + "\n\n"
                 + _context_text(agent, conn, delegation_enabled=True)
                 + "\n\n## FlowPilot 协作工具约束\n"
@@ -8029,7 +8050,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
     def sync_main_agents():
         return sync_claimed_requirements(connect)
 
-    def _commit_context(conn, agent_id: str):
+    def _commit_context(conn, agent_id: str, binding: tuple[str, str] = ("", "")):
         row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
         if not row:
             raise HTTPException(404, "主 Agent 会话不存在")
@@ -8042,6 +8063,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             raise HTTPException(409, "主 Agent 正在执行，完成后再 Commit。")
         if context.get("released_at") or agent.get("archived_at"):
             raise HTTPException(409, "请先确认当前工作树未被释放且会话未归档。")
+        _assert_workspace_binding(agent, binding)
         requirement = conn.execute(
             "SELECT * FROM requirement WHERE id=?", (agent["requirement_id"],),
         ).fetchone()
@@ -8053,15 +8075,22 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
         return agent, requirement
 
     @router.get("/main-agents/{agent_id}/commit-preview")
-    def commit_preview(agent_id: str):
+    def commit_preview(
+        agent_id: str,
+        binding: tuple[str, str] = Depends(_expected_workspace_binding),
+    ):
         with connect() as conn:
-            agent, requirement = _commit_context(conn, agent_id)
+            agent, requirement = _commit_context(conn, agent_id, binding)
             return _commit_draft(conn, agent, requirement)
 
     @router.post("/main-agents/{agent_id}/commit")
-    def commit_main_agent(agent_id: str, payload: CommitAcceptanceRequest):
+    def commit_main_agent(
+        agent_id: str,
+        payload: CommitAcceptanceRequest,
+        binding: tuple[str, str] = Depends(_expected_workspace_binding),
+    ):
         with connect() as conn:
-            agent, requirement = _commit_context(conn, agent_id)
+            agent, requirement = _commit_context(conn, agent_id, binding)
             main_worktree = (
                 Path(str(agent.get("repo_root") or "")).resolve()
                 == Path(str(agent.get("worktree_path") or "")).resolve()
@@ -8108,13 +8137,17 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             }
 
     @router.get("/main-agents/{agent_id}/acceptance-preview")
-    def acceptance_preview(agent_id: str):
+    def acceptance_preview(
+        agent_id: str,
+        binding: tuple[str, str] = Depends(_expected_workspace_binding),
+    ):
         with connect() as conn:
             row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
             if not row:
                 raise HTTPException(404, "主 Agent 会话不存在")
             row = _reconcile_main_agent_queue_state(conn, row, wb_scheduler)
             agent = _reconcile_agent_workspace(conn, row)
+            _assert_workspace_binding(agent, binding)
             req_row = conn.execute("SELECT * FROM requirement WHERE id=?", (agent["requirement_id"],)).fetchone()
             if not req_row:
                 raise HTTPException(404, "对应需求不存在")
@@ -8299,13 +8332,14 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
         fresh_agent = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
         return {"accepted": True, "agent": _public_agent(fresh_agent), "requirement": req}
 
-    def _acceptance_context(conn, agent_id, payload):
+    def _acceptance_context(conn, agent_id, payload, binding: tuple[str, str] = ("", "")):
         row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
         if not row:
             raise HTTPException(404, "主 Agent 会话不存在")
         agent = _reconcile_agent_workspace(conn, row)
         if agent["status"] in ("queued", "running"):
             raise HTTPException(409, "主 Agent 正在执行，完成后再验收。")
+        _assert_workspace_binding(agent, binding)
         if (json.loads(agent["context_json"]).get("released_at") or agent["archived_at"]
                 or (payload.pr_number is not None and payload.pr_head
                     and payload.pr_head != agent["branch"])):
@@ -8318,9 +8352,13 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
         return agent, requirement
 
     @router.post("/main-agents/{agent_id}/accept")
-    def accept_main_agent(agent_id: str, payload: AcceptanceRequest):
+    def accept_main_agent(
+        agent_id: str,
+        payload: AcceptanceRequest,
+        binding: tuple[str, str] = Depends(_expected_workspace_binding),
+    ):
         with connect() as conn:
-            agent, requirement = _acceptance_context(conn, agent_id, payload)
+            agent, requirement = _acceptance_context(conn, agent_id, payload, binding)
             agent = dict(agent)
             requirement = dict(requirement)
         has_pr = bool(
@@ -8334,7 +8372,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
 
         # Git push and GitHub requests are done; keep this write transaction short.
         with connect() as conn:
-            agent, requirement = _acceptance_context(conn, agent_id, payload)
+            agent, requirement = _acceptance_context(conn, agent_id, payload, binding)
             timestamp = now()
             conn.execute(
                 """UPDATE wb_main_agent
