@@ -76,6 +76,17 @@ def service(tmp_path):
     return client, database
 
 
+def test_development_rules_require_project_local_acceptance_samples():
+    rules = main_agents.DEVELOPMENT_RULES
+    assert "被开发项目" in rules
+    assert "项目自身的实际页面、数据或交互" in rules
+    assert "项目原有启动方式" in rules
+    assert "主 Agent 页面里的演示面板" in rules
+    assert "不得只写临时本地数据" in rules
+    assert "正式环境默认行为" in rules
+    assert "### 动手试试" not in rules
+
+
 def test_deepseek_setup(tmp_path, monkeypatch):
     client, database = service(tmp_path)
     profile = dict(id="custom-ds", name="百炼", protocol="openai", custom=True,
@@ -369,9 +380,9 @@ def test_api_main_agent_receives_requirement_workspace_and_executor_roles(tmp_pa
     )
 
     system = captured[0]["developer_instructions"]
-    assert "### 动手试试" in system
-    assert "隔离的本地测试环境" in system
-    assert "可直接输入的示例" in system
+    assert "被开发项目" in system
+    assert "项目自身的实际页面、数据或交互" in system
+    assert "项目原有启动方式" in system
     assert "接通主 Agent" in system
     assert str(worktree) in system
     assert branch in system
@@ -1421,7 +1432,8 @@ def test_cli_rule_controls_main_agent_execution_mode(tmp_path, monkeypatch, exec
     assert "独立代码审查" in calls[0]["prompt"]
     assert "不做视觉实现" in calls[0]["prompt"]
     assert "你是本轮主 Agent" in calls[0]["prompt"]
-    assert "### 动手试试" in calls[0]["prompt"]
+    assert "被开发项目" in calls[0]["prompt"]
+    assert "项目自身的实际页面、数据或交互" in calls[0]["prompt"]
     assert "纯问答、调研、审查" in calls[0]["prompt"]
     if executor_id == "claude":
         assert calls[0]["extra_args"] == mcp_args

@@ -1,12 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
-import React from 'react'
-import {renderToStaticMarkup} from 'react-dom/server'
 import {
   DEFAULT_MAIN_AGENT_PROMPT,
-  createMainReply,
-  splitTrialSection,
   acceptAgentListResponse,
   activityOf,
   appendTraceEvents,
@@ -50,33 +46,6 @@ import {
   buildExpandedGraph,
   subtaskTypeLabel as collabSubtaskTypeLabel,
 } from './collab-flow/layout.js'
-
-test('试用小节只识别独立标题，保留前后报告与代码示例', () => {
-  const trial = '### 动手试试\r\n- 搜索 **青梅**，预期只显示一条。'
-  assert.deepEqual(splitTrialSection('结论\r\n' + trial + '\r\n## 风险\r\n待验证'), {
-    before: '结论', trial, after: '## 风险\r\n待验证',
-  })
-  assert.equal(splitTrialSection('普通回复里提到动手试试'), null)
-  assert.equal(splitTrialSection('```md\n' + trial + '\n```'), null)
-  assert.equal(splitTrialSection('### 动手试试\n\n## 其他'), null)
-  assert.equal(splitTrialSection(trial + '字'.repeat(800)), null)
-})
-
-test('默认折叠仍显示末尾试用步骤，明确限字和普通回复保持原样', () => {
-  const MainReply = createMainReply(React)
-  function render(content, request = '实现搜索') {
-    const message = {role: 'assistant', content}
-    const messages = [{role: 'user', content: request}, message]
-    return renderToStaticMarkup(React.createElement(MainReply, {message, messages}))
-  }
-  const report = '验证记录'.repeat(220) + '\n### 动手试试\n- 输入青梅，预期只显示一条。'
-  const html = render(report)
-  assert.match(html, /查看完整报告/)
-  assert.match(html, /class="ma-trial"/)
-  assert.equal(html.match(/输入青梅/g).length, 1)
-  assert.doesNotMatch(render(report, '限100字'), /输入青梅/)
-  assert.doesNotMatch(render('你好'), /ma-trial|查看完整报告/)
-})
 
 test('时间线增量请求失败后清空旧游标并完整重载', async () => {
   const cursors = []
