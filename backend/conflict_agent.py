@@ -3780,7 +3780,7 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
             order = int(current.get("batch_order") or 0) if current else 0
             row = conn.execute(
                 """SELECT id FROM wb_conflict_session
-                   WHERE batch_id=? AND batch_order>?
+                   WHERE batch_id=? AND batch_order>? AND archived=0
                      AND status NOT IN (
                          'merged','completed','merged_cleaned','skipped','cancelled'
                      )
@@ -4020,7 +4020,7 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
     def control_batch(batch_id: str, action: Literal["pause", "resume", "retry", "skip", "terminate"]):
         allowed = {
             "pause": ("processing", "queued", "watching"),
-            "resume": ("paused",),
+            "resume": ("paused", "terminated"),
             "retry": ("failed", "paused"),
             "skip": ("failed", "paused", "processing", "queued", "waiting_acceptance", "watching"),
             "terminate": ("processing", "queued", "waiting_acceptance", "failed", "paused", "watching"),
@@ -4035,10 +4035,16 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                 raise HTTPException(404, "批次不存在")
             if batch["status"] not in allowed[action]:
                 raise HTTPException(409, "批次状态已变化，请刷新后重试。")
+            previous_status = batch["status"]
             sid = batch["current_session_id"]
             session = _session(db, sid)
-            if not session and (action in ("pause", "terminate", "resume") or sid):
+            if sid and not session:
                 raise HTTPException(409, "当前 PR 会话不存在。")
+            if not sid and (
+                (action in ("pause", "terminate") and previous_status != "watching")
+                or (action == "resume" and previous_status not in ("paused", "terminated"))
+            ):
+                raise HTTPException(409, "批次没有当前 PR 会话。")
             with _ACTIVE_LOCK:
                 active = bool(sid) and (sid in _ACTIVE_RUNS or sid in _ACCEPTING)
                 state = _ACTIVE_RUNS.get(sid)
@@ -4050,7 +4056,12 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                     active or session["status"] in ("queued", "running")
                     or (session["repo_lock_oid"] and not conflict_lease.review_deadline(sid))):
                 raise HTTPException(409, "请等待当前操作停止并释放仓库锁后重试。")
+            terminated_resume = action == "resume" and previous_status == "terminated"
+            if (terminated_resume and session
+                    and int(session.get("turn_claimed") or 0)):
+                raise HTTPException(409, "当前操作仍在停止并释放仓库执行轮次，请稍后重试。")
             status = {"terminate": "terminated", "pause": "paused"}.get(action, "processing")
+            resume_session_id = ""
             if session and action == "skip" and session["pr_state"] != "merged":
                 db.execute("UPDATE wb_conflict_session SET status='skipped',updated=? WHERE id=?", (_now(), sid))
                 _release_repo_turn(db, sid)
@@ -4066,11 +4077,36 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                     "updated=? WHERE batch_id=?",
                     (_now(), batch_id),
                 )
+            if terminated_resume and session and (
+                    not int(session.get("archived") or 0)
+                    and session.get("pr_state") != "merged"
+                    and session.get("status") not in (
+                        "merged", "completed", "merged_cleaned", "skipped",
+                    )):
+                resume_session_id = sid
+                db.execute(
+                    """UPDATE wb_conflict_session
+                       SET last_error='',turn_claimed=0,
+                           turn_waiting_for='',updated=?
+                       WHERE id=?""",
+                    (_now(), sid),
+                )
+            elif action in ("resume", "retry") and session and (
+                    session.get("pr_state") != "merged"
+                    and session.get("status") not in (
+                        "merged", "completed", "merged_cleaned", "skipped",
+                    )):
+                resume_session_id = sid
             db.execute("UPDATE wb_conflict_batch SET status=?,last_error='',updated=? WHERE id=?",
                        (status, _now(), batch_id))
             title = {"pause": "暂停", "terminate": "终止", "skip": "跳过", "retry": "重试", "resume": "恢复"}
             if session:
-                _add_event(db, sid, "progress", "批次操作", title[action])
+                detail = title[action]
+                if terminated_resume and resume_session_id:
+                    detail += " · 继续已保留的会话与工作树进度"
+                _add_event(
+                    db, sid, "progress", "批次操作", detail,
+                )
         if action == "terminate":
             _stop_processes(state)
         if session and action in ("skip", "terminate", "pause") and not accepting:
@@ -4106,11 +4142,11 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
         if action == "terminate":
             _dispatch_repo_queue(repo_root)
         elif action != "pause":
-            if not session or action == "skip" or session["pr_state"] == "merged":
+            if resume_session_id:
+                _schedule_batch(resume_session_id, RunBody(instruction=batch["instruction"]))
+            else:
                 _advance_batch(batch_id)
                 _dispatch_repo_queue(repo_root)
-            else:
-                _schedule_batch(sid, RunBody(instruction=batch["instruction"]))
         with connect() as db:
             fresh = _dict(db.execute("SELECT * FROM wb_conflict_batch WHERE id=?", (batch_id,)).fetchone())
             return {"batch": fresh, "session_id": fresh["current_session_id"]}

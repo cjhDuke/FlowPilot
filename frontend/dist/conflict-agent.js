@@ -219,6 +219,7 @@ const actions = {
   waiting_acceptance: ['skip', 'terminate'],
   paused: ['resume', 'retry', 'skip', 'terminate'],
   failed: ['retry', 'skip', 'terminate'],
+  terminated: ['resume'],
 }
 
 export function prHeadLabel(pull) {
@@ -777,8 +778,8 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       if (action === 'terminate' && !await confirm({
         title: '终止整个批次',
         message: '终止整个批次？' + (batch.auto_cleanup_worktree
-          ? '将清理空闲的 PR 工作树。仅撤销与验证快照完全一致的未完成合并，保留分支和恢复引用。'
-          : '保留工作树，之后可单独清理。'),
+          ? '将清理空闲的 PR 工作树，之后仍可恢复并重建。仅撤销与验证快照完全一致的未完成合并，保留分支和恢复引用。'
+          : '保留工作树与处理进度，之后可恢复批次或单独清理。'),
         confirmLabel: '终止批次',
         cancelLabel: '取消',
         danger: true,
@@ -1205,7 +1206,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
     const sessionPending = sessionMaintenance && sessionMaintenance.id === detail?.id
       ? sessionMaintenance.action : ''
     const protectedSession = executing || batchBusy || merging || launching || !!sessionPending
-      || !!actions[batch?.status]
+      || (!!actions[batch?.status] && batch?.status !== 'terminated')
     const pendingAction = processing && pending && pending.id === batch.id && pending.action
     const settling = executing && !other && ['paused', 'terminated'].includes(batch?.status)
     useEffect(() => {
@@ -1219,7 +1220,8 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
     const reviewBusy = busy || merging || batchBusy || launching || running(detail?.status)
     const diagnostic = batch?.last_error || (!other && (detail?.last_error || currentRow?.last_error))
     const activeBatch = sessions.find(item =>
-      pullRepo && item.repo_root === pullRepo && item.batch && actions[item.batch.status] && item.batch.current_session_id === item.id
+      pullRepo && item.repo_root === pullRepo && item.batch && actions[item.batch.status]
+      && item.batch.status !== 'terminated' && item.batch.current_session_id === item.id
     )
     const issue = sessions.find(item => !item.archived && item.batch && item.batch.id !== batch?.id
       && item.batch.current_session_id === item.id && ['failed', 'paused'].includes(item.batch.status))
