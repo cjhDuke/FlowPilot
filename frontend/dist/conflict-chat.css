@@ -690,3 +690,25 @@
     white-space: normal;
   }
 }
+
+.ca-test-overview progress {
+  width: 100%;
+  grid-column: 1 / -1;
+  height: 7px;
+  accent-color: #2875c9;
+}
+.ca-test-group > summary, .ca-required-cases > summary, .ca-plan-json > summary {
+  cursor: pointer;
+  color: #245586;
+  overflow-wrap: anywhere;
+}
+.ca-test-group > summary::before { content: '▸'; }
+.ca-test-group[open] > summary::before { content: '▾'; }
+.ca-plan-json pre { max-height: 18rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ca-lock-status { color: #305b83; overflow-wrap: anywhere; }
+
+@media (min-width: 1051px) {
+  .ca-config .ca-config-grid { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+}
+.ca-test-group > summary { flex-wrap: wrap; }
+.ca-test-group > summary strong { min-width: min(160px, 100%); }

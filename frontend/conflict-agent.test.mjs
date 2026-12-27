@@ -15,7 +15,7 @@ import {
   conflictWorktreeState,
   prHeadLabel,
 } from './dist/conflict-agent.js'
-import {conflictProgress, conflictReviewable, conflictReviewQueue, createConflictFeedback} from './dist/conflict-chat.js'
+import {compactConflictEvents, conflictProgress, conflictReviewable, conflictReviewQueue, createConflictFeedback} from './dist/conflict-chat.js'
 
 // Drive component callbacks with persistent hook slots, without a browser or network.
 function batchPage(request, initialSessionId, projectRepo = 'D:/项目 A', sessionList = []) {
@@ -332,9 +332,21 @@ test('一句话发起先确认范围，模式由控件决定，取消不会提�
   assert.equal(sent[0].instruction, instruction)
 })
 
+test('仅折叠已有结束记录的重复命令，保留未完成项、失败详情和原始事件', () => {
+  const command = (item_id, phase, detail) => ({
+    kind: 'command', detail, data: JSON.stringify({item_id, phase, command: 'git status'}),
+  })
+  const events = [command('a', 'started', 'git status'), command('b', 'started', 'git status'),
+    command('a', 'completed', 'git status\n退出码 1')]
+  assert.deepEqual(compactConflictEvents(events), events.slice(1))
+  assert.equal(events.length, 3)
+})
+
 test('运行反馈区分 CLI 静默、测试基线对照和已结束状态', () => {
   const session = {status: 'running', live: {phase: '排查并修复测试失败', updated: '2026-12-26T00:00:00Z'}}
   assert.match(conflictProgress(session, Date.parse('2026-12-26T00:05:01Z')), /排查并修复测试失败.*5 分 1 秒没有新输出/)
+  session.live.completed_commands = 9
+  assert.match(conflictProgress(session), /已结束 9 条命令/)
   session.status = 'cancelled'
   assert.equal(conflictProgress(session), '')
   const tests = [{status: 'failed', file: 'case.py', comparison: {status: 'running', completed_cases: 3}}]
@@ -641,6 +653,12 @@ test('test triage shows selection reasons, live progress, timeouts and retained 
   }
   const text = textContent(result)
   assert.equal(result.props.open, true)
+  const groups = result.children.filter(node => node?.props?.className === 'ca-event ca-test-group')
+  assert.equal(groups.length, 4)
+  assert.deepEqual(groups.map(node => !!node.props.open), [false, false, true, false])
+  const bar = result.children.flatMap(node => node?.children || []).find(node => node?.tag === 'progress')
+  assert.equal(bar.props.value, 2)
+  assert.equal(bar.props.max, 4)
   for (const value of [
     '当前文件：frontend/a.test.mjs', '2/4 项完成', '已用 73.4 秒', '已完成 8 个用例',
     '测试配置上限 4 · 运行 1 · 排队 1 · 尝试 5 次',
@@ -773,6 +791,27 @@ test('运行中补充消息输入与停止执行并存，并展示待生效消�
   assert.match(text, /你 · 待生效/)
   assert.match(text, /有 1 条补充消息/)
   assert.match(text, /补充要求/)
+})
+
+test('运行中询问进度直接展示状态，不提示补充消息排队', async t => {
+  const page = batchPage((path, options) => {
+    if (path.endsWith('/sessions/one/run') && options) {
+      return {status: 'running', progress_reply: '当前状态为执行中。最近记录为「测试计划」。'}
+    }
+    if (path.endsWith('/sessions/one')) return {session: {
+      id: 'one', status: 'running', pr_number: 4, messages: [], events: [], pending_messages: [],
+    }}
+    return {}
+  }, 'one')
+  t.after(page.close)
+  await page.draw()
+  const chat = () => page.nodes().find(node => typeof node.tag === 'function' && node.props.onRun && node.props.onDraft)
+  chat().props.onDraft('还在进行吗？')
+  await page.draw()
+  await chat().props.onRun()
+  await page.draw()
+  assert.match(page.text(), /最近记录为「测试计划」/)
+  assert.doesNotMatch(page.text(), /补充消息已提交/)
 })
 
 test('批次运行中可提交补充消息并更新待生效列表', async t => {
@@ -932,4 +971,33 @@ test('冲突详情持续展示统一工作树和每个 PR 工作树位置', asyn
   assert.ok(rowTrees[0].children.join(' ').includes(session.worktree_path))
   assert.ok(rowTrees[1].children.join(' ').includes('conflict-209'))
   assert.ok(rowTrees[1].children.join(' ').includes('分支与恢复引用已保留'))
+})
+
+
+test('只折叠助手的选测清单，保留前后正文和用户输入', () => {
+  const h = (tag, props, ...children) =>
+    typeof tag === 'function' ? tag(props) : {tag, props, children}
+  const Chat = createConflictChat({
+    createElement: h, useEffect() {}, useRef: () => ({}), useState: value => [value],
+  }, {Button: 'button'})
+  const content = '分析完成<<<FLOWPILOT_TEST_PLAN>>>{}<<<END_FLOWPILOT_TEST_PLAN>>>继续验证'
+  const result = JSON.stringify(Chat({session: {events: [], messages: [
+    {role:'assistant', content}, {role:'user', content},
+  ]}}))
+  assert.equal(result.split('<<<FLOWPILOT_TEST_PLAN>>>').length, 2)
+  assert.ok(result.includes('ca-plan-json') && result.includes('查看原始 JSON'))
+  assert.equal(result.split('继续验证').length, 3)
+})
+
+
+test('历史验收阶段不能覆盖已合并、已清理和未持锁状态', () => {
+  const batch = {merge_mode: 'auto', status: 'processing'}
+  const session = {batch, repo_lock_held: 0, repo_lock_phase: '验收合并', status: 'merged_cleaned', pr_state: 'merged'}
+  assert.equal(conflictBatchStatusLabel(session.status, batch, session), '已合并')
+  assert.equal(conflictStageLabel(session), '已合并，工作树已清理')
+  assert.equal(conflictBatchStatusLabel('completed', {...batch, status: 'failed'},
+    {...session, status: 'completed'}), '已合并')
+  const waiting = {...session, status: 'awaiting_acceptance', pr_state: 'open'}
+  assert.equal(conflictBatchStatusLabel(waiting.status, batch, waiting), '检查自动合并条件')
+  assert.equal(conflictStageLabel({...waiting, repo_lock_held: 1}), '正在自动合并 PR')
 })

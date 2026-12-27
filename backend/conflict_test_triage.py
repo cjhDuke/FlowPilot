@@ -122,6 +122,29 @@ def _case_covered(kind, case, result, count_covered):
     )
 
 
+def duration_history(conn, repo):
+    """Recent uncached file timings only influence dispatch order, never test evidence."""
+    rows = conn.execute("""
+        SELECT t.report FROM wb_conflict_session s JOIN wb_conflict_triage t ON t.session_id=s.id
+        WHERE s.repo_root=? ORDER BY s.updated DESC LIMIT 20
+    """, (repo,))
+    history = {}
+    for row in rows:
+        for test in json.loads(row[0]).get("tests") or []:
+            elapsed = test.get("elapsed_seconds")
+            if (test.get("file") and not test.get("cached") and test.get("status") == "passed"
+                    and isinstance(elapsed, (float, int)) and elapsed > 0):
+                history.setdefault(test["file"], elapsed)
+    return history
+
+
+def prioritize_tests(jobs, history):
+    # Stable ties retain plan order. Keep supplemental commands in their original slots.
+    ordered = iter(sorted((job for job in jobs if job[1]["kind"] == "test"),
+                          key=lambda job: -history.get(job[0]["file"], 0)))
+    return [next(ordered) if job[1]["kind"] == "test" else job for job in jobs]
+
+
 def verify(session, report, *, select_optional, event, on_process, cancelled, automatic=False,
            prefer_repair=False, repair_attempts=0, selection_agent=None):
     path = Path(session["worktree_path"])
@@ -142,26 +165,41 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
     if diff_error.returncode:
         raise RuntimeError("合并结果存在冲突标记或空白错误。\n" + git_tree._text(diff_error))
     tree = _git(path, "write-tree").strip()
+    # Older failed sessions kept the conflict resolver's reply but lost its draft.
+    if (report.get("tree") == tree and report.get("selection_error")
+            and not report.get("selection_draft") and not report.get("agent_selection")
+            and not report.get("required_case_ids") and session.get("last_output")):
+        try:
+            selection.capture_selection(report, session["last_output"])
+        except ValueError as exc:
+            report["selection_error"] = str(exc)
     report.pop("summary", None)
     report.update(tree=tree, status="testing")
+    recheck_logic = bool(report.get("logic_issue") and report.get("logic_issue_tree") != tree)
     planned = None
     selection_problem = ""
     try:
-        if report.get("selection_error") and report.get("selection_asked") and report.get("required_case_ids"):
+        if recheck_logic:
+            raise ValueError("请复核修复后的调用链，若仍有问题继续填写 logic_issue。原问题：" + report["logic_issue"])
+        if (report.get("selection_error") and report.get("selection_asked")
+                and report.get("required_case_ids") and not report.get("selection_draft")):
             raise ValueError(report["selection_error"])
         planned = selection.build_plan(
             path, tree, base, report["conflicts"], select_optional, report,
         )
     except ValueError as exc:
         selection_problem = str(exc)
-        if not report.get("agent_selection") and report.get("selection_error"):
+        if not report.get("selection_draft") and not report.get("agent_selection") and report.get("selection_error"):
             selection_problem = report["selection_error"]
+    execution_failed = False
+    partial = report.get("agent_selection") if report.get("missing_coverage") else None
     if planned is None:
-        allowed_attempts = 1 if report.get("selection_asked") else 2
+        # A conflict-resolution turn does not consume the read-only retry budget.
+        allowed_attempts = 2
         for _attempt in range(allowed_attempts):
             if selection_agent is None or cancelled():
                 break
-            validated = report.get("validated_selection")
+            validated = partial or report.get("validated_selection")
             if validated is not None:
                 report["agent_selection"] = json.loads(json.dumps(validated))
             elif not report.get("required_case_ids"):
@@ -172,27 +210,36 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
             report.pop("summary", None)
             event("Agent 只读选测", selection_problem if _attempt or report.get("selection_asked") else "正在分析改动和依赖。")
             text = selection_agent(selection_problem, tree)
+            execution_failed = text is None
             if text is None:
                 selection_problem = (
                     report.get("selection_error")
                     or "只读选测 Agent 未返回有效结果。"
                 )
+                if cancelled() or not re.search(
+                    r"超时|timed?\s*out|timeout|\b(?:429|50[234])\b|connection reset|连接中断",
+                    selection_problem, re.I,
+                ):
+                    break
             else:
                 try:
-                    selection.capture_selection(report, text, required=True)
+                    try:
+                        selection.capture_selection(report, text, required=True)
+                    except ValueError:
+                        if not report.get("selection_draft"):
+                            raise
+                    planned = selection.build_plan(
+                        path, tree, base, report["conflicts"], select_optional, report,
+                    )
+                    break
                 except ValueError as exc:
                     selection_problem = str(exc)
-                else:
-                    try:
-                        planned = selection.build_plan(
-                            path, tree, base, report["conflicts"], select_optional,
-                            report,
-                        )
-                        break
-                    except ValueError as exc:
-                        selection_problem = str(exc)
+                    if isinstance(exc, selection.MissingCoverage) and report.get("missing_coverage"):
+                        partial = report["agent_selection"]
+                    elif partial:
+                        report["agent_selection"] = partial
             if _attempt + 1 < allowed_attempts:
-                event("测试选测待补充", selection_problem)
+                event("只读选测自动重试" if execution_failed else "测试选测待补充", selection_problem)
     if planned is None:
         report.update(
             status="failed",
@@ -206,10 +253,20 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
             selection_coverage=(report.get("agent_selection") or {}).get("coverage") or [],
         )
         event("测试选测失败", selection_problem)
-        raise RuntimeError("测试选测清单未通过规则校验：" + selection_problem)
+        prefix = "只读选测执行失败：" if execution_failed else "测试选测清单未通过规则校验："
+        raise RuntimeError(prefix + selection_problem)
+    for correction in report.pop("selection_corrections", []):
+        event("已自动校正选测清单", correction)
+    report.pop("selection_draft", None)
     report.pop("selection_error", None)
     report.pop("summary", None)
     report["status"] = "testing"
+    issue = (report.get("agent_selection") or {}).pop("logic_issue", "")
+    if issue:
+        report.update(logic_issue=issue, logic_issue_tree=tree)
+    elif recheck_logic:
+        report.pop("logic_issue", None)
+        report.pop("logic_issue_tree", None)
     if report.get("agent_selection"):
         report["validated_selection"] = json.loads(json.dumps(
             report["agent_selection"], ensure_ascii=False,
@@ -408,7 +465,8 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
         "测试计划",
         f"必跑 {len(required_case_ids)} 项，分布在 {len(report['tests'])} 个测试、套件或补充检查。",
     )
-    results = conflict_checks.execute(str(path), tree, jobs, event=event, on_process=on_process,
+    scheduled = prioritize_tests(jobs, session.get("_duration_history") or {})
+    results = conflict_checks.execute(str(path), tree, scheduled, event=event, on_process=on_process,
                                       cancelled=cancelled, automatic=automatic,
                                       concurrency=concurrency)
     for entry, item in jobs:
@@ -604,6 +662,10 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
             and t.get("failures")
             for t in report["tests"]):
         report["agent_reviewed_failures"] = True
+    if report.get("logic_issue"):
+        report.update(status="failed", summary="合并逻辑不兼容：" + report["logic_issue"])
+        event("合并逻辑检查未通过", report["summary"])
+        raise RuntimeError(report["summary"])
     event("测试归属判定完成", report["summary"])
     if blocked:
         raise RuntimeError("提交前测试未通过，请修复或停止。\n" + "\n".join(blocked))
@@ -645,6 +707,8 @@ def load(conn, sid, repo):
 
 
 def accept_reviewed_baseline(report):
+    if report.get("logic_issue"):
+        return False
     reviewed = False
     for test in report.get("tests") or []:
         failures = test.get("failures") or []

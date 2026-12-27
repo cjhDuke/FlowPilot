@@ -770,3 +770,64 @@ def test_heartbeat_retries_when_invalidating_after_sqlite_busy(
     assert len(renew_calls) >= 2
     assert len(row_calls) >= 2
     assert "SQLite 仍不可用" in caplog.text and "秒后重试" in caplog.text
+
+
+@pytest.mark.parametrize("resume", [True, False])
+def test_review_timeout_does_not_release_resumed_lock(flow, resume):
+    connect = flow.client.app.state.connect
+    _awaiting(flow.client, flow.sid)
+    expired = []
+    with connect() as db:
+        def new_lease():
+            return conflict_lease.Lease(connect, flow.workspace, conflict_lease.row(db, flow.sid))
+
+        with new_lease().holding(db, "准备") as lease:
+            lease.reserve_review(db, 10, lambda _, sid, version: expired.append((sid, version)))
+        assert conflict_lease.review_deadline(flow.sid)
+        timer = conflict_lease._reviews[flow.sid][1]
+        timer.cancel()
+        if resume:
+            with new_lease().holding(db, "验收") as active:
+                timer.function()
+                assert active.version == lease.version
+                assert conflict_repo_lock.current(flow.workspace)
+                assert not expired
+        else:
+            timer.function()
+            assert expired == [(flow.sid, lease.version)]
+        assert not conflict_lease.review_deadline(flow.sid)
+        assert not conflict_repo_lock.current(flow.workspace)
+
+
+def test_wait_for_different_pr_before_acquiring_repository(flow):
+    connect = flow.client.app.state.connect
+    foreign = conflict_repo_lock.new_owner(flow.root, "elsewhere", 99, {
+        "session_id": "elsewhere", "pr": 99, "phase": "冲突处理",
+        "acquired": conflict_lease.now(), "renewed": conflict_lease.now(), "version": 8,
+    })
+    conflict_repo_lock.acquire(flow.workspace, foreign)
+    waits = []
+    with connect() as db:
+        lease = conflict_lease.Lease(connect, flow.workspace, conflict_lease.row(db, flow.sid))
+
+        def wait(owner):
+            assert not db.in_transaction and not conflict_lease.row(db, flow.sid)["repo_lock_held"]
+            assert conflict_repo_lock.current(flow.workspace) == foreign
+            waits.append(owner["pr"])
+            conflict_repo_lock.release_after_merge(flow.workspace, foreign)
+
+        with lease.holding(db, "冲突处理", wait=wait):
+            assert waits == [99]
+            assert lease.check(db)["repo_lock_held"]
+        assert not conflict_repo_lock.current(flow.workspace)
+
+
+def test_review_minutes_config_defaults_and_limits(tmp_path):
+    client = _client(tmp_path)
+    path = "/api/workbench/conflict-agents/config"
+    assert client.get(path).json()["config"]["review_lock_minutes"] == 10
+    for minutes in (0, 15, 120):
+        saved = client.put(path, json={"review_lock_minutes": minutes})
+        assert saved.json()["config"]["review_lock_minutes"] == minutes
+    for invalid in (-1, True, 121):
+        assert client.put(path, json={"review_lock_minutes": invalid}).status_code == 422

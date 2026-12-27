@@ -1823,7 +1823,12 @@ def test_remote_batch_stops_for_acceptance_then_advances_after_merge(tmp_path_fa
     assert second["kanban_requirement_id"] == ""
 
     with monkeypatch.context() as clean:
-        clean.setattr(conflict_repo_lock, "_push", unexpected)
+        original_prepare = conflict_agent._ensure_remote_worktree
+        def check_prepare(db, session, **kwargs):
+            assert session["repo_lock_held"]
+            assert conflict_repo_lock.current(github_pr._workspace(root)) == session["repo_lock_oid"]
+            return original_prepare(db, session, **kwargs)
+        clean.setattr(conflict_agent, "_ensure_remote_worktree", check_prepare)
         clean.setattr(conflict_agent.triage, "prepare", unexpected)
         queued.pop()["runner"]()
     state = client.get(
@@ -1838,15 +1843,17 @@ def test_remote_batch_stops_for_acceptance_then_advances_after_merge(tmp_path_fa
     assert client.post(prefix + first["id"] + "/launch").json()["message"] == "已启动"
     assert client.post(prefix + second["id"] + "/launch").status_code == 409
     assert merges == []
-    assert not state["repo_lock_held"] and not conflict_repo_lock.current(github_pr._workspace(root))
+    assert state["repo_lock_held"] and state["review_lock_until"]
+    assert state["repo_lock_oid"] == conflict_repo_lock.current(github_pr._workspace(root))
     assert client.get(
         f"/api/workbench/conflict-agents/sessions/{second['id']}",
     ).json()["session"]["status"] == "ready"
     blocked = client.post(
         f"/api/workbench/conflict-agents/sessions/{second['id']}/run", json={},
     )
-    assert blocked.status_code == 409
-    assert "人工验收并合并后" in blocked.json()["detail"]
+    assert blocked.status_code == 202
+    assert not queued
+    assert client.get(prefix + second["id"]).json()["session"]["waiting_reason"] == "等待 PR #7 合并"
 
     accepted = client.post(
         f"/api/workbench/conflict-agents/sessions/{first['id']}/accept",
@@ -1908,9 +1915,9 @@ def test_external_fork_uses_maintainer_delivery_pr_and_closes_original(tmp_path_
     queued.pop()["runner"]()
     detail = client.get(f"/api/workbench/conflict-agents/sessions/{session['id']}").json()
     updated = detail["session"]
-    assert updated["status"] == "awaiting_acceptance" and not updated["repo_lock_held"]
+    assert updated["status"] == "awaiting_acceptance" and updated["repo_lock_held"]
     assert _sha != updated["pr_head_sha"]
-    assert detail["triage"]["summary"] == "无关联自动化测试，需人工确认"
+    assert detail["triage"]["selection_source"] == "rule_skip"
     assert updated["pr_head_sha"] == conflict_agent.git_tree._head(Path(updated["worktree_path"]))["sha"]
     assert updated["delivery_pr_number"] == 99
     assert updated["delivery_head"] == updated["branch"]

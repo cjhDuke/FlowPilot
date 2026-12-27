@@ -354,6 +354,27 @@ def release_orphan(db, workspace, action):
         )
 
 
+# Ownership is transferred under the same session mutex used by renew/release.
+# A timer for a previous review must never release a later acquisition.
+_reviews = {}
+
+
+def review_deadline(sid):
+    record = _reviews.get(sid)
+    return record[2] if record else ""
+
+
+def end_review(db, sid, reason):
+    with mutex(sid):
+        record = _reviews.pop(sid, None)
+        if not record:
+            return False
+        lease, timer, _ = record
+        timer.cancel()
+        lease.stop.set()
+        return release(db, lease.workspace, sid, lease.version, reason)
+
+
 class Lease:
     def __init__(self, connect, workspace, session, *, version=None):
         self.connect = connect
@@ -364,6 +385,7 @@ class Lease:
         )
         self.acquired = None
         self.stop = threading.Event()
+        self.transferred = False
 
     def acquire(self, db, phase, takeover=None):
         sid = self.sid
@@ -580,20 +602,80 @@ class Lease:
             delay = INTERVAL
             backoff = min(HEARTBEAT_BACKOFF, max(INTERVAL, 0.01))
 
+    def reserve_review(self, db, minutes, on_expire):
+        if not minutes:
+            return
+
+        def expire():
+            try:
+                with self.connect() as conn:
+                    with mutex(self.sid):
+                        if _reviews.get(self.sid, (None,))[0] is not self:
+                            return
+                        end_review(conn, self.sid, "人工验收保留时间已到")
+                    on_expire(conn, self.sid, self.version)
+            except Exception:
+                # If opening the database failed, never renew a parked lock forever.
+                with mutex(self.sid):
+                    if _reviews.get(self.sid, (None,))[0] is self:
+                        _reviews.pop(self.sid)
+                        self.stop.set()
+                _LOGGER.exception("人工验收仓库锁到期释放失败 %s", self.sid)
+
+        seconds = minutes * 60
+        timer = threading.Timer(seconds, expire)
+        timer.daemon = True
+        with mutex(self.sid):
+            self.renew(db, "等待人工验收")
+            deadline = datetime.fromtimestamp(time.time() + seconds, timezone.utc).isoformat()
+            _reviews[self.sid] = (self, timer, deadline)
+            try:
+                timer.start()
+            except Exception:
+                _reviews.pop(self.sid, None)
+                raise
+            self.transferred = True
+
+    def _resume_review(self, db, phase):
+        with mutex(self.sid):
+            record = _reviews.pop(self.sid, None)
+            if not record:
+                return False
+            previous, timer, _ = record
+            timer.cancel()
+            previous.stop.set()
+            self.version = previous.version
+            self.acquired = previous.acquired
+            self.renew(db, phase)
+            return True
+
     @contextmanager
-    def holding(self, db, phase, takeover=None):
+    def holding(self, db, phase, takeover=None, *, wait=None):
         thread = threading.Thread(target=self.heartbeat, daemon=True)
         try:
-            self.acquire(db, phase, takeover)
+            if takeover or not self._resume_review(db, phase):
+                while True:
+                    try:
+                        self.acquire(db, phase, takeover)
+                        break
+                    except remote.LockNotAcquired:
+                        if not wait or takeover:
+                            raise
+                        owner = inspect(self.workspace)
+                        if not owner or owner.get("lost") or owner.get("session_id") == self.sid:
+                            raise
+                        wait(owner)
+                        self.version = max(self.version + 1, time.time_ns() // 1_000_000)
             thread.start()
             yield self
         finally:
-            self.stop.set()
-            if thread.ident is not None:
-                thread.join()
-            # A timed-out local lease is fenced but its old ref may still need cleanup.
-            s = row(db, self.sid)
-            fenced = not s["repo_lock_held"] and self.acquired == s["repo_lock_acquired"]
-            if (s["repo_lock_oid"] or s.get("repo_lock_remote_version")) and (
-                    self.version == s["repo_lock_version"] or fenced):
-                release(db, self.workspace, self.sid, s["repo_lock_version"], phase + "结束")
+            if not self.transferred:
+                self.stop.set()
+                if thread.ident is not None:
+                    thread.join()
+                # A timed-out local lease is fenced but its old ref may still need cleanup.
+                s = row(db, self.sid)
+                fenced = not s["repo_lock_held"] and self.acquired == s["repo_lock_acquired"]
+                if (s["repo_lock_oid"] or s.get("repo_lock_remote_version")) and (
+                        self.version == s["repo_lock_version"] or fenced):
+                    release(db, self.workspace, self.sid, s["repo_lock_version"], phase + "结束")

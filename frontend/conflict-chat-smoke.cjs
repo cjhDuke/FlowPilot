@@ -146,12 +146,18 @@ async function check() {
     session.status = 'awaiting_acceptance'
     delete session.live
     messages.push({id: 'message-2', role: 'assistant', content: '已解决冲突，回归通过'})
+    messages.push({id: 'message-3', role: 'assistant', content: '<<<FLOWPILOT_TEST_PLAN>>>{"summary":"核对两个调用方"}<<<END_FLOWPILOT_TEST_PLAN>>>'})
     assert.equal(accepts, 0)
     const notice = page.getByRole('button', {name: 'PR #57 待验收 · 查看结果'})
     await notice.click()
     await page.getByText('已解决冲突，回归通过', {exact: true}).waitFor()
     assert.equal(await page.getByText('正在核对两个分支的搜索逻辑').count(), 0)
     assert.equal(await page.getByRole('link', {name: '查看 PR #57'}).getAttribute('href'), session.pr_url)
+    const plan = page.locator('.ca-plan-json')
+    await plan.waitFor()
+    assert.equal(await plan.locator('pre').isVisible(), false)
+    await plan.locator('summary').click()
+    assert.equal(await plan.locator('pre').isVisible(), true)
     await page.getByRole('button', {name: '验收通过并合并 PR'}).click()
     await page.getByRole('button', {name: '确认合并', exact: true}).click()
     await notice.waitFor({state: 'detached'})

@@ -53,6 +53,35 @@ def _pytest_case(identifier="backend/tests/test_core.py::test_value"):
     }
 
 
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_reconcile_selection_against_candidate_only(monkeypatch, ambiguous):
+    old, actual = "tests/test_old.py", "tests/test_actual.py"
+    files = {old, actual}
+    facts = _facts(candidate=files | {"backend/core.py"}, test_files=files,
+                   tests_changed=files, required_paths=files | {"backend/core.py"})
+    monkeypatch.setattr(policy, "collect_facts", lambda *args: facts)
+    monkeypatch.setattr(policy, "_tree_source", lambda path, tree, name:
+                        "def test_other(): pass\n" + ("def test_value(): pass" if ambiguous or name == actual else ""))
+    manifest = {
+        "scope": "affected_modules", "summary": "检查接口",
+        "checks": [_pytest_case(old + "::test_value"), _pytest_case(old + "::test_other")],
+        "coverage": [{"paths": ["backend/core.py"], "reason": "回归",
+                      "checks": ["pytest::" + actual + "::test_value"]}],
+    }
+    report = {}
+    with pytest.raises(ValueError, match="覆盖项"):
+        policy.capture_selection(report, policy.SELECTION_START + json.dumps(manifest) + policy.SELECTION_END)
+    if ambiguous:
+        with pytest.raises(ValueError, match="覆盖项"):
+            policy.build_plan(".", "tree", "base", [], True, report)
+        assert "agent_selection" not in report
+        return
+    plan = policy.build_plan(".", "tree", "base", [], True, report)
+    assert set(plan["required_cases"]) == {actual + "::test_value", old + "::test_other"}
+    assert {p for item in plan["coverage"] for p in item["paths"]} == facts["required_paths"]
+    assert "selection_draft" not in report
+
+
 def test_file_only_broad_plan_reports_all_missing_selectors_and_integration(monkeypatch):
     import conflict_agent as agent
 

@@ -127,8 +127,9 @@ def test_repair_only_regression_then_merge_with_known_failure(tmp_path, monkeypa
     assert merged == [7]
 
 
+@pytest.mark.parametrize("request_full", [False, True])
 def test_no_conflict_source_change_runs_readonly_selection_agent_and_exact_case(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, request_full,
 ):
     client = _client(tmp_path)
     root, topic, pulls, _ = _remote_batch_fixture(client, tmp_path, monkeypatch)
@@ -165,10 +166,23 @@ def test_no_conflict_source_change_runs_readonly_selection_agent_and_exact_case(
     def selection_agent(**kwargs):
         selection_calls.append(kwargs)
         assert kwargs["mode"] == "readonly"
+        assert kwargs["timeout"] == 600
         prompt = kwargs["prompt"]
+        if len(selection_calls) == 2:
+            assert request_full and 'scope="full"' in prompt
+            assert "test_core.py::test_value" in prompt
+            return SimpleNamespace(ok=True, status="completed", text=_selection_reply({
+                "scope": "full", "summary": "用户补充全量验证",
+                "checks": [{"kind": "suite", "runner": "pytest", "reason": "用户要求"}],
+                "coverage": [{"paths": ["core.py", "test_core.py"], "checks": ["suite::pytest"],
+                              "reason": "全量回归"}],
+            }), error="")
+        query = client.post(f"{API}/sessions/{session_id}/run", json={"instruction": "还在进行吗"})
+        assert "只读选测" in query.json()["progress_reply"]
+        assert query.json()["pending_messages"] == []
         for expected in (
             "core.py", "test_core.py", "AGENTS.md", "自定义标准命令说明",
-            "不修改工作区、不执行测试", "base..tree",
+            "不修改工作区、不执行测试", "base..tree", "logic_issue", "主线另改",
         ):
             assert expected in prompt, expected
         return SimpleNamespace(ok=True, status="completed", text=_selection_reply({
@@ -188,6 +202,9 @@ def test_no_conflict_source_change_runs_readonly_selection_agent_and_exact_case(
 
     def fake_execute(root_path, tree, plan_jobs, **options):
         executed.append(plan_jobs)
+        if request_full and len(executed) == 1:
+            follow = client.post(f"{API}/sessions/{session_id}/run", json={"instruction": "再跑全量测试"})
+            assert follow.json()["followup"]
         results = {}
         for entry, _item in plan_jobs:
             cases = entry.get("cases") or []
@@ -231,17 +248,19 @@ def test_no_conflict_source_change_runs_readonly_selection_agent_and_exact_case(
     jobs.pop()()
     detail = client.get(f"{API}/sessions/{session_id}").json()
     assert not detail["session"]["last_error"], detail["session"]["last_error"]
-    assert len(selection_calls) == 1
+    assert len(selection_calls) == (2 if request_full else 1)
     session = detail["session"]
     assert selection_calls[0]["worktree_path"] != session["worktree_path"]
-    assert len(executed) == 1
+    assert len(executed) == len(selection_calls)
     entry, item = executed[0][0]
     assert entry["file"] == "test_core.py"
     argv = item["argv"]
     assert "test_core.py::test_value" in argv
     assert all("test_other" not in arg for arg in argv)
-    assert detail["triage"]["selection_source"] == "agent"
-    assert detail["triage"]["selection_scope"] == "affected_modules"
+    assert detail["triage"]["selection_source"] == ("user_full" if request_full else "agent")
+    assert detail["triage"]["selection_scope"] == ("full" if request_full else "affected_modules")
+    if request_full:
+        assert {group["file"] for group, _ in executed[1]} == {"test_core.py", "pytest"}
     assert [case["name"] for case in entry["cases"]] == ["test_value"]
     assert merged == [7]
 
@@ -269,6 +288,16 @@ def test_docs_only_batch_pr_skips_tests_without_agent_or_full_suite(
         conflict_agent.github_pr, "get_pull", lambda db, number, **kwargs: {"pull": pull},
     )
 
+    workspace = conflict_agent.github_pr._workspace(root)
+    versions = []
+    original = conflict_agent._ensure_remote_worktree
+
+    def prepare(db, session, **kwargs):
+        versions.append(conflict_agent.conflict_lease.inspect(workspace)["version"])
+        return original(db, session, **kwargs)
+
+    monkeypatch.setattr(conflict_agent, "_ensure_remote_worktree", prepare)
+
     def publish(conn, session, guard):
         guard()
         tip = conflict_agent._check_workspace(session, allow_untracked=True)
@@ -282,6 +311,7 @@ def test_docs_only_batch_pr_skips_tests_without_agent_or_full_suite(
 
     def merge(conn, number, body, *, conflict_guard, conflict_repo):
         conflict_guard()
+        assert conflict_agent.conflict_lease.inspect(workspace)["version"] == versions[0]
         merged.append(number)
         return {"merged": True, "worktree_cleanup": {"deleted": False}}
 
@@ -303,6 +333,8 @@ def test_docs_only_batch_pr_skips_tests_without_agent_or_full_suite(
         for event in detail["events"]
     )
     assert merged == [7]
+    assert not conflict_agent.conflict_repo_lock.current(workspace)
+    assert [e["title"] for e in detail["events"]].count("已取得远端仓库锁") == 1
 
 
 def test_candidate_timeout_is_automatically_diagnosed_and_repaired(tmp_path, monkeypatch):

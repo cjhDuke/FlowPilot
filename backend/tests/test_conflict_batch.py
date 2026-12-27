@@ -149,6 +149,29 @@ def test_required_case_cannot_disappear_from_verification_result():
         ca._require_auto_tests(report)
 
 
+def test_readonly_followup_only_for_explicit_full_run_on_verified_clean_merge():
+    report = {"status": "passed", "conflicts": [], "validated_selection": {"summary": "接口验证"}}
+    pending = [{"content": "请再跑一遍全量测试"}]
+    assert ca._only_full_test_requests(report, pending)
+    assert not ca._only_full_test_requests(report, pending + [{"content": "还需要修改接口"}])
+    assert not ca._only_full_test_requests(report, [{"content": "改好以后跑全量测试"}])
+    assert not ca._only_full_test_requests(dict(report, conflicts=["core.py"]), pending)
+    assert not ca._only_full_test_requests(dict(report, status="failed"), pending)
+
+
+def test_live_commands_count_completed_without_publishing_command(monkeypatch):
+    state = {}
+    monkeypatch.setitem(ca._ACTIVE_RUNS, "test-live", state)
+    events = []
+    with ca._live_turn("test-live", events, "只读选测") as capture:
+        for phase in ("started", "completed", "started"):
+            capture({"kind": "command", "detail": "private command", "data": {"phase": phase}})
+        assert state["live"]["completed_commands"] == 1
+        assert "private command" not in str(state["live"])
+        assert all(item["_captured_at"] for item in events)
+    assert "live" not in state
+
+
 def test_manual_feedback_runs_agent_even_without_new_conflicts(tmp_path, monkeypatch):
     client = _client(tmp_path)
     root, _, _, _ = _remote_batch_fixture(client, tmp_path, monkeypatch)
@@ -242,11 +265,18 @@ def test_auto_advance_then_skip_missing_tests(batch, monkeypatch):
 
 
 def test_pause_resume_retry_and_terminate(batch, monkeypatch):
+    # The fixture changes only documentation, which normally passes by rule.
+    # Inject a real blocking state for the retry transition under test.
+    def blocked(session, report, **kw):
+        report.update(status="blocked", summary="验证环境受阻", tests=[])
+        raise RuntimeError(report["summary"])
+
+    monkeypatch.setattr(ca.triage, "verify", blocked)
     assert batch.action("pause") == "paused"
     batch.jobs.pop()()
     assert batch.action("resume") == "processing"
     batch.jobs.pop()()
-    assert "人工确认" in batch.detail()["session"]["last_error"]
+    assert "验证环境受阻" in batch.detail()["session"]["last_error"]
     monkeypatch.setattr(ca.triage, "verify", passed)
     batch.pulls[0]["mergeable_state"] = "blocked"
     assert batch.action("retry") == "processing"
@@ -464,6 +494,11 @@ def test_running_followup_is_queued_and_consumed_in_same_session(
     assert first.json()["status"] == "queued"
     with ca._ACTIVE_LOCK:
         ca._ACTIVE_RUNS[sid]["accepting_followups"] = False
+    progress = client.post(url + "/run", json={"instruction": "还在进行吗？"})
+    assert "排队中" in progress.json()["progress_reply"]
+    assert progress.json()["pending_messages"] == []
+    assert len(jobs) == 1 and not calls
+    assert not ca._progress_query("进度如何？顺便补跑全量测试")
     closing = client.post(url + "/run", json={"instruction": "收尾时消息"})
     assert closing.status_code == 409
     assert client.get(url).json()["session"]["pending_messages"] == []
@@ -490,3 +525,18 @@ def test_running_followup_is_queued_and_consumed_in_same_session(
     assert len(follow_messages) == 1
     assert json.loads(follow_messages[0]["metadata"])["event"] == "followup"
     assert any(event["title"] == "应用运行中补充消息" for event in detail["events"])
+
+
+def test_terminate_during_verification_releases_before_worker_returns(batch, monkeypatch):
+    checked = []
+
+    def verify(session, report, **kw):
+        assert batch.detail()["session"]["repo_lock_held"]
+        assert batch.action("terminate") == "terminated"
+        checked.append(batch.detail()["session"]["repo_lock_held"])
+        return passed(session, report, **kw)
+
+    monkeypatch.setattr(ca.triage, "verify", verify)
+    batch.jobs.pop(0)()
+    assert checked == [0]
+    assert not batch.merged
