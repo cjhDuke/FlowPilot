@@ -1114,3 +1114,36 @@ def test_preliminary_paths_include_clean_changes_and_conflicts(monkeypatch):
     assert triage.selection.preliminary_scope(".", "base", ["backend/core.py"]) == (
         ["backend/clean.py", "backend/core.py"], "conflict_modules",
     )
+
+
+def test_prepare_falls_back_from_missing_base_remote_to_origin(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(triage.git_tree, "_remote_names", lambda path: ["origin"])
+    monkeypatch.setattr(
+        triage.git_tree, "_remote_url",
+        lambda path, remote: "https://github.com/cjhDuke/FlowPilot.git" if remote == "origin" else "",
+    )
+    monkeypatch.setattr(
+        triage.git_tree, "_run",
+        lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout=b"", stderr=b""),
+    )
+    monkeypatch.setattr(triage, "_paths", lambda *_: set())
+
+    def git(path, *args):
+        calls.append(args)
+        if args[0] == "fetch":
+            return ""
+        if args == ("rev-parse", "FETCH_HEAD"):
+            return "base123\n"
+        if args == ("rev-parse", "HEAD"):
+            return "head456\n"
+        raise AssertionError(args)
+
+    monkeypatch.setattr(triage, "_git", git)
+    report = triage.prepare({
+        "worktree_path": str(tmp_path),
+        "base_remote": "upstream",
+        "base_branch": "main",
+    })
+    assert calls[0] == ("fetch", "--no-tags", "--", "origin", "refs/heads/main")
+    assert report["base"] == "base123" and report["head"] == "head456"
