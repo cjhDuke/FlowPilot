@@ -989,7 +989,7 @@ test('侧边聊天与冲突对话同样使用 Enter 发送，Shift + Enter 换�
   }
 })
 
-test('侧边聊天移除 API 模式并改为非模态持久面板', () => {
+test('侧边聊天移除 API 模式并改为对话内停靠分栏', () => {
   const sideChat = readFileSync(new URL('./dist/main-agent-side-chat.js', import.meta.url), 'utf8')
   const sideChatCss = readFileSync(new URL('./dist/main-agent-side-chat.css', import.meta.url), 'utf8')
   const mainAgents = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
@@ -1003,10 +1003,20 @@ test('侧边聊天移除 API 模式并改为非模态持久面板', () => {
   assert.doesNotMatch(mainAgents, /sideChatApiReady|setSideChatId\(''\)/)
   assert.doesNotMatch(shell, /sideChatApiReady/)
   assert.match(mainAgents, /ma-side-chat-open/)
+  assert.match(mainAgents, /ma-conversation-stage/)
+  assert.match(mainAgents, /const sideChatOpen = Boolean\([\s\S]{0,120}?view === 'conversation'/)
+  assert.match(mainAgents, /view === 'conversation' && selected && !archived && h\('button'/)
+  assert.match(mainAgents, /sideChatOpen && h\(SideChat/)
   assert.match(mainAgents, /setSideChatId\(current => current === selected\.id \? '' : selected\.id\)/)
-  assert.match(sideChatCss, /\.ma-page\.ma-side-chat-open/)
+  assert.doesNotMatch(mainAgents, /sideChatMotion|lastSideChatAgentRef|panelRef:/)
+  assert.match(sideChatCss, /\.ma-conversation-stage/)
+  assert.match(sideChatCss, /\.ma-page\.ma-side-chat-open \.ma-conversation-stage/)
+  assert.match(sideChatCss, /\.ma-conversation-stage > \.ma-chat-panel\s*\{[^}]*box-sizing:\s*border-box/)
+  assert.match(sideChatCss, /grid-template-columns:\s*minmax\(0,\s*1fr\)/)
+  assert.match(sideChatCss, /@media \(max-width: 1280px\)[\s\S]*grid-template-columns:\s*minmax\(0,\s*1fr\)/)
   assert.doesNotMatch(sideChatCss, /\.lg-modal/)
-  assert.match(sideChatCss, /position: fixed/)
+  assert.doesNotMatch(sideChatCss, /position:\s*(?:fixed|absolute|sticky)/)
+  assert.doesNotMatch(sideChatCss, /z-index:\s*60/)
 })
 
 test('侧边聊天按 CLI 执行器开放而不限定 Codex', () => {
@@ -1031,8 +1041,8 @@ test('侧边聊天支持删除后按最新主对话重新创建', () => {
   assert.match(sideChat, /confirmLabel: '删除并重建'/)
   assert.match(sideChat, /loaded: true, clearing: false/)
   assert.match(sideChat, /ma-side-chat-delete/)
-  assert.match(mainAgents, /sideChatMotion\.present && activeSideChatAgent && h\(SideChat, \{[\s\S]{0,220}?confirm/)
-  assert.match(mainAgents, /panelRef: sideChatMotion\.ref/)
+  assert.match(mainAgents, /sideChatOpen && h\(SideChat, \{[\s\S]{0,220}?confirm/)
+  assert.doesNotMatch(mainAgents, /panelRef:/)
   assert.match(sideChatCss, /\.ma-side-chat-delete/)
 })
 
