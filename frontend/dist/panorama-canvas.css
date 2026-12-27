@@ -17,7 +17,9 @@
   overflow: hidden;
   color: var(--pnc-ink);
   font-family: inherit;
-  background-color: #f5f8fc;
+  display: flex;
+  flex-direction: column;
+  background-color: rgba(245, 249, 255, .48);
   background-image:
     radial-gradient(circle at 14% 12%, rgba(92, 135, 223, 0.1), transparent 30%),
     radial-gradient(circle at 88% 82%, rgba(74, 164, 141, 0.07), transparent 28%),
@@ -34,8 +36,9 @@
 }
 
 .pnc-viewport {
-  position: absolute;
-  inset: 0;
+  position: relative;
+  flex: 1;
+  min-height: 0;
   overflow: hidden;
   cursor: grab;
   touch-action: none;
@@ -437,24 +440,27 @@
   background: #fff5e4;
 }
 
-.pnc-controls {
-  position: absolute;
-  z-index: 10;
-  top: 16px;
-  right: 16px;
+.pnc-footer {
   display: flex;
-  gap: 6px;
-  height: 40px;
   align-items: center;
-  padding: 4px 6px;
-  background: rgba(255, 255, 255, 0.9);
-  border: 1px solid rgba(174, 187, 207, 0.56);
-  border-radius: 12px;
-  box-shadow: 0 8px 24px rgba(42, 62, 92, 0.11);
-  backdrop-filter: blur(14px);
+  gap: 16px;
+  padding: 7px 12px;
+  border-top: 1px solid var(--line);
+  background: rgba(255,255,255,.58);
+  font-size: 12px;
+  color: #526783;
 }
 
-.pnc-controls button {
+.pnc-controls {
+  order: 1;
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.pna .pnc-controls button:not([class*="lg-"]) {
+  padding: 0;
   height: 30px;
   color: #42516a;
   font: inherit;
@@ -508,23 +514,8 @@
 }
 
 .pnc-legend {
-  position: absolute;
-  z-index: 9;
-  bottom: 16px;
-  left: 16px;
   display: flex;
-  height: 34px;
-  align-items: center;
   gap: 12px;
-  padding: 0 12px;
-  color: #6d7a90;
-  font-size: 10px;
-  font-weight: 600;
-  background: rgba(255, 255, 255, 0.86);
-  border: 1px solid rgba(181, 192, 209, 0.48);
-  border-radius: 11px;
-  box-shadow: 0 5px 18px rgba(45, 62, 91, 0.07);
-  backdrop-filter: blur(12px);
 }
 
 .pnc-legend-item {
@@ -544,42 +535,6 @@
 .pnc-legend-line.is-dependency {
   border-top-color: #7890b1;
   border-top-style: dashed;
-}
-
-.pnc-legend-dot {
-  width: 7px;
-  height: 7px;
-  background: #6d8fdb;
-  border-radius: 50%;
-}
-
-.pnc-legend-dot.is-confirmed {
-  background: #3e9a81;
-}
-
-.pnc-legend-dot.is-deferred {
-  background: #d09239;
-}
-
-.pnc-legend-separator {
-  width: 1px;
-  height: 16px;
-  background: #dce3ed;
-}
-
-.pnc-canvas-tip {
-  position: absolute;
-  z-index: 8;
-  bottom: 18px;
-  right: 12px;
-  padding: 7px 11px;
-  color: #718097;
-  font-size: 10px;
-  font-weight: 550;
-  white-space: nowrap;
-  background: rgba(245, 248, 252, 0.78);
-  border-radius: 9px;
-  backdrop-filter: blur(8px);
 }
 
 .pnc-busy-pill {
@@ -631,16 +586,9 @@
   }
 }
 
-@media (max-width: 720px) {
-  .pnc-canvas-tip,
-  .pnc-legend {
-    display: none;
-  }
-
-  .pnc-controls {
-    top: 10px;
-    right: 10px;
-  }
+@container (max-width: 390px) {
+  .pnc-legend { display: none; }
+  .pnc-controls { margin: auto; }
 }
 
 @media (prefers-reduced-motion: reduce) {
