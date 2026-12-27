@@ -2244,6 +2244,7 @@
   background:var(--send,#4176e6);border-color:rgba(37,99,235,.4);color:#fff;
 }
 .kanban-claim-btn.is-primary:hover:not(:disabled){background:#2f63d6;border-color:#2f63d6}
+.kanban-claim-btn.is-primary.is-claiming{background:#2f63d6;border-color:#2f63d6}
 .kanban-claim-btn.is-agent{
   border-color:rgba(65,118,230,.28);background:#eaf2ff;color:#2453b8;
 }
