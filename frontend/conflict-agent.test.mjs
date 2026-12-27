@@ -792,15 +792,37 @@ test('旧轮询迟到时保留用户手动选择的会话', async t => {
   assert.match(page.text(), /PR #9/)
 })
 
-test('自动合并不弹人工验收，批次异常通知打开当前 PR', () => {
+test('自动合并不弹人工验收，批次异常通知复用统一提示并可关闭', () => {
   const session = {id: 's', status: 'awaiting_acceptance',
     batch: {current_session_id: 's', merge_mode: 'auto', status: 'processing'}}
   assert.deepEqual(conflictReviewQueue([session]), [])
-  const {ReviewNotice} = createConflictFeedback({createElement: (tag, props, child) => ({props, child})}, {})
+  const {ReviewNotice} = createConflictFeedback({
+    createElement: (tag, props, ...children) => ({tag, props, children}),
+    useState: initial => [typeof initial === 'function' ? initial() : initial, () => {}],
+    useEffect: () => {},
+  }, {})
   session.batch.status = 'paused'
   const notice = ReviewNotice({sessions: [session], onOpen: id => id})
-  assert.equal(notice.props.role, 'alert')
-  assert.equal(notice.child.props.onClick(), 's')
+  assert.equal(notice.props.className, 'fp-conflict-notices')
+  const alert = notice.children[0]
+  assert.equal(alert.props.role, 'alert')
+  assert.match(alert.props.className, /fp-agent-notice error/)
+  assert.equal(alert.children[0].props.onClick(), 's')
+  assert.match(alert.children[1].props.className, /fp-agent-notice-close/)
+  assert.equal(alert.children[1].props['aria-label'], '关闭提示')
+
+  const reviewSession = {id: 'r', status: 'awaiting_acceptance', source_kind: 'github_pr',
+    pr_number: 9, batch: {current_session_id: 'r', merge_mode: 'manual', status: 'waiting_acceptance'}}
+  const reviewNotice = ReviewNotice({sessions: [reviewSession], onOpen: () => 'r'})
+  const review = reviewNotice.children[0]
+  assert.match(review.props.className, /fp-agent-notice busy/)
+  assert.equal(review.props.role, 'status')
+
+  const source = readFileSync(new URL('./dist/conflict-chat.js', import.meta.url), 'utf8')
+  const css = readFileSync(new URL('./dist/conflict-chat.css', import.meta.url), 'utf8')
+  assert.match(source, /setDismissed\(current => new Set\(current\)\.add\(item\.key\)\)/)
+  assert.doesNotMatch(css, /\.ca-review-notice/)
+  assert.match(css, /\.fp-conflict-notices/)
 })
 
 test('review queue excludes archived sessions', () => {

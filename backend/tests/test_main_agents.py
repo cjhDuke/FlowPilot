@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import subprocess
 import threading
@@ -10,6 +11,7 @@ from uuid import uuid4
 import pytest
 from fastapi.testclient import TestClient
 
+import check_runner
 import git_tree
 import cli_agents
 import codex_main_agent
@@ -19,6 +21,14 @@ import main_agent_workspaces
 import main_agents
 import providers
 from main import create_app
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _leave_pytest_temps_removable(tmp_path_factory):
+    """Keep pytest temps deletable by older runners after Windows Git tests."""
+    yield
+    if os.name == "nt":
+        check_runner._make_tree_writable(tmp_path_factory.getbasetemp())
 
 
 BASE = "http://127.0.0.1:8131"

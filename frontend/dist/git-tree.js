@@ -123,6 +123,41 @@ export function topologyBranch(data, branch) {
     || (data.primary?.branch === branch ? data.primary : null)
 }
 
+export function panelFocusModel(data, focus = [], focusMode = 'solo') {
+  const explicit = Array.isArray(focus) ? focus.filter(Boolean) : []
+  const refs = Array.isArray(data?.refs) ? data.refs : []
+  const localNames = new Set(refs
+    .filter(ref => ref?.group === 'branch' && ref?.name)
+    .map(ref => ref.name))
+  const remoteRefs = new Map(refs
+    .filter(ref => ref?.group === 'remote' && ref?.name)
+    .map(ref => [ref.name, ref]))
+  const requested = focusMode !== 'all' && explicit.length
+    ? explicit : soloFocus(data || {})
+  const uniqueRequested = [...new Set(requested.filter(Boolean))]
+  const laneByName = new Map()
+  const allLanes = [
+    data?.primary,
+    ...(Array.isArray(data?.all_lanes) && data.all_lanes.length
+      ? data.all_lanes : (data?.lanes || [])),
+  ]
+  for (const lane of allLanes) {
+    if (lane?.branch && !laneByName.has(lane.branch)) laneByName.set(lane.branch, lane)
+  }
+  const branches = uniqueRequested
+    .filter(name => localNames.has(name))
+    .map(name => laneByName.get(name))
+    .filter(Boolean)
+  const remotes = uniqueRequested
+    .map(name => remoteRefs.get(name))
+    .filter(Boolean)
+  return {branches, remotes}
+}
+
+export function panelWorktrees(data) {
+  return (data?.worktrees || []).filter(item => item && !item.bare)
+}
+
 export function preferredRepoPath(stored = '', recent = []) {
   return typeof stored === 'string' && stored.trim()
     ? stored.trim() : (Array.isArray(recent) ? recent[0] || '' : '')
@@ -920,7 +955,8 @@ export function createGitTree(React, glass, request, Choice) {
     onPreviewExecute, onPreviewAdjust, onPreviewClose, agentTask, agentBusy,
     agentError, onAgentRefresh, profile, onConfigure, onRun, runBusy, run, onPause,
     githubPulls = [], onOpenGitHub, onSyncBranch, onPush, originRepoName = '',
-    forkReady = false, prNeedsUpstream = false, onOpenForkSync}) {
+    forkReady = false, prNeedsUpstream = false, onOpenForkSync,
+    focusedBranches = [], focusMode = 'solo', onOpenWorktrees}) {
     const [expanded, setExpanded] = useState(new Set())
     const [panel, setPanel] = useState(false)
     const cardsMotion = useAnimatedPresence(React, panel, {mode: 'popover'})
@@ -983,7 +1019,6 @@ export function createGitTree(React, glass, request, Choice) {
       page.commits, githubPulls, data.merge_records || [],
     ).filter(link => nodes.has(link.sourceSha) && nodes.has(link.targetSha)),
     [page.commits, githubPulls, data.merge_records, nodes])
-    const branches = [data.primary, ...(data.all_lanes || data.lanes || [])].filter(Boolean)
     const rowGap = rows > 4 ? 112 : 154
     const height = rows * rowGap + 48
     const fitY = Math.max(.65, Math.min(1, (size[1] - 80) / height))
@@ -1236,7 +1271,7 @@ export function createGitTree(React, glass, request, Choice) {
     }
 
     function card(lane) {
-      const trees = data.worktrees.filter(w => w.branch === lane.branch)
+      const trees = data.worktrees.filter(w => !w.bare && w.branch === lane.branch)
       const same = lane.sha === data.main_sha
       const main = lane === data.primary
       const rebaseReady = trees.some(wt => wt.dirty === 0 && !wt.locked && !wt.bare)
@@ -1276,7 +1311,11 @@ export function createGitTree(React, glass, request, Choice) {
           !main && h('span', null, `↑${lane.ahead} ↓${lane.behind}`)),
         h('div', {className: 'gt-card-upstream', title: '相对本地记录的上游状态'}, lane.upstream
           ? `${lane.upstream}  ↑${lane.up_ahead} ↓${lane.up_behind}` : '未设置上游'),
-        trees.map(treeLink),
+        h('div', {className: 'gt-card-assoc' + (trees.length ? '' : ' is-empty')},
+          h('span', {className: 'gt-assoc-label'}, '工作树'),
+          trees.length
+            ? h('div', {className: 'gt-assoc-items'}, ...trees.map(treeLink))
+            : h('span', {className: 'gt-assoc-empty'}, '未绑定工作树')),
         branchPrs.length > 0 && h('div', {className: 'gt-card-prs'},
           ...branchPrs.slice(0, 2).map(pr => {
             const ci = pr.checks ? ciMeta(ciState(pr.checks)) : null
@@ -1318,14 +1357,15 @@ export function createGitTree(React, glass, request, Choice) {
     }
 
     function treeLink(wt) {
-      const state = [wt.dirty == null ? '不可用' : wt.dirty ? `${wt.dirty} 项改动` : '干净',
+      const state = [wt.dirty == null ? '状态不可用' : wt.dirty ? `${wt.dirty} 项改动` : '干净',
         wt.ahead || wt.behind ? `↑${wt.ahead} ↓${wt.behind}` : '',
         wt.base ? `目标 ${wt.base}` : '',
         wt.operation ? `正在 ${wt.operation}` : '',
+        wt.locked ? '已锁定' : '',
         wt.agent ? wt.agent : wt.status ? statusLabel(wt.status) : '',
       ].filter(Boolean).join(' · ')
-      return h('button', {key: wt.path, className: 'gt-wt',
-        title: state ? `${wt.path} · ${state}` : wt.path,
+      return h('button', {key: wt.path, type: 'button', className: 'gt-assoc-pill',
+        title: `${wt.label || '工作树'} · ${wt.path}${state ? ` · ${state}` : ''}`,
         disabled: !wt.head || !/[^0]/.test(wt.head),
         onClick: () => locate(wt.head, true),
         onContextMenu: event => {
@@ -1333,12 +1373,86 @@ export function createGitTree(React, glass, request, Choice) {
           event.stopPropagation()
           onContext({type: 'worktree', path: wt.path, x: event.clientX, y: event.clientY})
         }}, icons.folder,
-        h('span', null,
-          h('b', null, wt.label, ' · ',
-            wt.detached ? '分离 HEAD' : wt.branch || '分离 HEAD',
-            wt.locked ? ' · 锁定' : ''),
-          h('small', null, state),
-          h('small', null, wt.path)))
+        h('span', {className: 'gt-assoc-pill-text'},
+          h('b', null, wt.label || wt.branch || '工作树'),
+          h('small', null, wt.dirty == null ? '状态不可用'
+            : wt.dirty ? `${wt.dirty} 项改动` : '干净')),
+        wt.locked && h('em', {className: 'gt-assoc-flag'}, '锁定'))
+    }
+
+    function openWorktreeMenu(wt, event) {
+      event.preventDefault()
+      event.stopPropagation()
+      const rect = event.currentTarget.getBoundingClientRect()
+      onContext({
+        type: 'worktree', path: wt.path,
+        x: Math.max(8, Math.min(rect.right - 232, window.innerWidth - 238)),
+        y: Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - 380)),
+      })
+    }
+
+    function worktreeCard(wt) {
+      const current = String(wt.path || '').toLowerCase()
+        === String(data.path || '').toLowerCase()
+      const lane = wt.branch && !wt.detached ? topologyBranch(data, wt.branch) : null
+      const facts = [wt.dirty == null ? '状态不可用' : wt.dirty ? `${wt.dirty} 项改动` : '工作区干净',
+        wt.locked ? '已锁定' : '',
+        wt.operation ? `正在 ${wt.operation}` : '',
+        wt.ahead || wt.behind ? `↑${wt.ahead} ↓${wt.behind}` : '',
+        wt.base ? `目标 ${wt.base}` : '',
+      ].filter(Boolean)
+      const openBranchMenu = lane ? event => {
+        event.preventDefault()
+        event.stopPropagation()
+        onContext({type: 'branch', branch: wt.branch, x: event.clientX, y: event.clientY})
+      } : undefined
+      return h('article', {key: wt.path,
+        className: 'gt-card gt-worktree-card' + (current ? ' selected' : ''),
+        onContextMenu: event => {
+          event.preventDefault()
+          event.stopPropagation()
+          onContext({type: 'worktree', path: wt.path, x: event.clientX, y: event.clientY})
+        }},
+      h('div', {className: 'gt-card-head'},
+        h('button', {type: 'button', className: 'gt-name',
+          title: `${wt.label || '工作树'} · ${wt.path}`,
+          disabled: !wt.head || !/[^0]/.test(wt.head),
+          onClick: () => locate(wt.head, true)},
+        icons.folder, h('span', null, wt.label || wt.branch || '工作树')),
+        current && h('span', {className: 'gt-card-badge current'}, '当前')),
+      h('div', {className: 'gt-card-assoc' + (wt.detached || !wt.branch ? ' is-empty' : '')},
+        h('span', {className: 'gt-assoc-label'}, '分支'),
+        wt.detached || !wt.branch
+          ? h('span', {className: 'gt-assoc-empty'}, '分离 HEAD')
+          : h('button', {type: 'button', className: 'gt-assoc-pill gt-assoc-branch',
+            title: lane ? `定位分支 ${wt.branch}` : `当前分支 ${wt.branch}`,
+            onClick: () => lane ? locate(lane.sha) : locate(wt.head, true),
+            onContextMenu: openBranchMenu},
+          icons.branch,
+          h('span', {className: 'gt-assoc-pill-text'}, h('b', null, wt.branch)),
+          lane && h('small', {className: 'gt-assoc-state'}, statusLabel(lane.status)))),
+      h('div', {className: 'gt-worktree-facts'},
+        wt.short && h('button', {type: 'button', className: 'gt-hash',
+          title: '定位工作树提交',
+          disabled: !wt.head || !/[^0]/.test(wt.head),
+          onClick: () => locate(wt.head, true)}, wt.short),
+        ...facts.map((text, index) => h('span', {key: index,
+          className: 'gt-worktree-fact' + (text.includes('改动') || text === '已锁定'
+            || text.startsWith('正在 ') ? ' warn' : '')}, text))),
+      h('code', {className: 'gt-worktree-path', title: wt.path}, wt.path),
+      h('div', {className: 'gt-card-actions'},
+        btn('定位', () => locate(wt.head, true), {size: 'sm',
+          disabled: !wt.head || !/[^0]/.test(wt.head)}),
+        btn('操作', event => openWorktreeMenu(wt, event), {size: 'sm',
+          title: '切换分支、集成、同步或删除这个工作树'})))
+    }
+
+    const panelScope = panelFocusModel(data, focusedBranches, focusMode)
+    const panelTrees = panelWorktrees(data)
+
+    function openWorktreeManager() {
+      setPanel(false)
+      onOpenWorktrees?.()
     }
 
     return h('div', {className: 'gt-space'},
@@ -1466,19 +1580,43 @@ export function createGitTree(React, glass, request, Choice) {
         h('div', {className: 'gt-cards-head'},
           h('div', null,
             h('strong', null, '分支与工作树'),
-            h('small', null, '点击定位 · 点击编号查看提交')),
+            h('small', null, '关注分支与工作树分开展示 · 点击定位与操作')),
           btn(null, () => setPanel(false), {size: 'sm', icon: icons.close,
             'aria-label': '关闭分支与工作树面板'})),
-        branches.map(card),
-        data.worktrees.filter(w => !branches.some(l => l.branch === w.branch)
-          && !foldedNames.has(w.branch)).map(w =>
-          h('article', {className: 'gt-card', key: w.path},
-            h('strong', null, w.branch || '分离 HEAD', ' · ', w.short), treeLink(w))),
-        data.refs.filter(r => r.group === 'remote' && !foldedNames.has(r.name)).map(r =>
-          h('article', {className: 'gt-card remote', key: 'remote:' + r.name},
-            h('button', {className: 'gt-name', title: r.name, onClick: () => locate(r.sha)}, icons.branch, h('span', null, r.name)),
-            h('div', null, '远端跟踪', h('button', {className: 'gt-hash',
-              onClick: () => locate(r.sha, true)}, r.short))))))
+        h('div', {className: 'gt-cards-scroll'},
+          h('section', {className: 'gt-panel-section', 'aria-label': '关注分支'},
+            h('div', {className: 'gt-panel-section-head'},
+              h('div', {className: 'gt-panel-section-title'},
+                h('strong', null, '关注分支'),
+                h('span', {className: 'gt-panel-count'},
+                  panelScope.branches.length + panelScope.remotes.length)),
+              h('small', null, focusMode === 'all'
+                ? '全部分支视图 · 默认关注集' : '仅显示已关注分支')),
+            panelScope.branches.length
+              ? h('div', {className: 'gt-panel-list'}, ...panelScope.branches.map(card))
+              : h('p', {className: 'gt-panel-empty'},
+                '当前没有关注的本地分支，可在「视图设置」中勾选。'),
+            panelScope.remotes.length > 0 && h('div', {className: 'gt-panel-remotes',
+              'aria-label': '关注远端分支'},
+            ...panelScope.remotes.map(r =>
+              h('article', {className: 'gt-card remote gt-remote-card', key: 'remote:' + r.name},
+                h('div', {className: 'gt-card-head'},
+                  h('button', {type: 'button', className: 'gt-name', title: r.name,
+                    onClick: () => locate(r.sha)}, icons.branch, h('span', null, r.name)),
+                  h('button', {type: 'button', className: 'gt-hash',
+                    title: '定位远端分支提交', onClick: () => locate(r.sha, true)}, r.short)),
+                h('div', {className: 'gt-card-upstream'}, '关注远端分支'))))),
+          h('section', {className: 'gt-panel-section', 'aria-label': '工作树'},
+            h('div', {className: 'gt-panel-section-head'},
+              h('div', {className: 'gt-panel-section-title'},
+                h('strong', null, '工作树'),
+                h('span', {className: 'gt-panel-count'}, panelTrees.length)),
+              onOpenWorktrees && btn('管理', openWorktreeManager, {size: 'sm',
+                className: 'gt-panel-manage',
+                title: '打开工作树管理：切换分支、集成、同步、锁定或删除'})),
+            panelTrees.length
+              ? h('div', {className: 'gt-panel-list'}, ...panelTrees.map(worktreeCard))
+              : h('p', {className: 'gt-panel-empty'}, '当前没有可管理的工作树。')))))
   }
 
   function History({repo, topo}) {
@@ -3641,7 +3779,9 @@ export function createGitTree(React, glass, request, Choice) {
         h(Graph, {repo, data, page, setPage, onSelect: onSelectCommit, onEdit: openEditor,
           onManage: openManager, onContext: setMenu,
           filtered: focus.length > 0 || scope === 'unmerged',
+          focusedBranches: focus, focusMode,
           foldMerged: activeFoldMerged, collapseCommits,
+          onOpenWorktrees: () => openWorktrees(),
           onCloseView: closeView,
           preview: integratePreview, previewBusy: integrateBusy,
           previewShared: integrateAllowShared, previewError: integrateError,

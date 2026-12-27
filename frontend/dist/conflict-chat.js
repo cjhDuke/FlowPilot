@@ -85,18 +85,58 @@ export function createConflictFeedback(React, {Button}, request) {
     return {sessions, refresh, problem}
   }
 
-  function ReviewNotice({sessions, onOpen}) {
+  function ReviewNotice({sessions = [], onOpen, hidden = false}) {
     const pending = conflictReviewQueue(sessions)
     const first = pending[0]
     const issue = sessions.find(item => !item.archived && item.batch?.current_session_id === item.id
       && ['paused', 'failed'].includes(item.batch.status))
-    return h('div', {className: 'ca-review-notice', role: issue ? 'alert' : 'status'},
-      issue && h(Button, {type: 'button', variant: 'filled', onClick: () => onOpen(issue.id)},
-        `PR #${issue.pr_number} 批次待处理 · 查看原因`),
-      first && h(Button, {
-        type: 'button', variant: 'filled', onClick: () => onOpen(first.id),
-      }, pending.length > 1 ? `${pending.length} 条冲突处理待验收 · 查看结果`
-        : `PR #${first.delivery_pr_number || first.pr_number} 待验收 · 查看结果`))
+    const items = []
+    if (issue) items.push({
+      key: `issue:${issue.id}:${issue.batch?.status || ''}`,
+      tone: 'error',
+      id: issue.id,
+      label: `PR #${issue.pr_number} 批次待处理 · 查看原因`,
+    })
+    if (first) items.push({
+      key: `review:${pending.map(item => `${item.id}:${item.status}`).join('|')}`,
+      tone: 'busy',
+      id: first.id,
+      label: pending.length > 1 ? `${pending.length} 条冲突处理待验收 · 查看结果`
+        : `PR #${first.delivery_pr_number || first.pr_number} 待验收 · 查看结果`,
+    })
+    const signature = items.map(item => item.key).join('|')
+    const [dismissed, setDismissed] = useState(() => new Set())
+    useEffect(() => {
+      const active = new Set(items.map(item => item.key))
+      setDismissed(current => {
+        const next = new Set([...current].filter(key => active.has(key)))
+        return next.size === current.size ? current : next
+      })
+    }, [signature])
+    const visible = items.filter(item => !dismissed.has(item.key))
+    if (hidden || !visible.length) return null
+    return h('div', {className: 'fp-conflict-notices'},
+      ...visible.map(item => h('div', {
+        key: item.key,
+        className: `fp-agent-notice ${item.tone}`,
+        role: item.tone === 'error' ? 'alert' : 'status',
+        'aria-live': item.tone === 'busy' ? 'polite' : undefined,
+      },
+        h('button', {
+          type: 'button',
+          className: 'fp-agent-notice-main',
+          title: '打开冲突合并 Agent 查看',
+          onClick: () => onOpen?.(item.id),
+        },
+          h('i', {'aria-hidden': true}),
+          h('span', null, item.label)),
+        h('button', {
+          type: 'button',
+          className: 'fp-agent-notice-close',
+          'aria-label': '关闭提示',
+          title: '关闭',
+          onClick: () => setDismissed(current => new Set(current).add(item.key)),
+        }, '×'))))
   }
 
   return {useConflictSessions, ReviewNotice}
