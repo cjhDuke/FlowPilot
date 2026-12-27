@@ -1,9 +1,11 @@
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+import check_runner
 import conflict_agent as ca
 from test_conflict_resolution import (
     _advance_base, _client, _remote_batch_fixture, _repo, _requirement, requirement_lock_remote,
@@ -11,6 +13,13 @@ from test_conflict_resolution import (
 
 
 API = "/api/workbench/conflict-agents"
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _leave_pytest_temps_removable(tmp_path_factory):
+    yield
+    if os.name == "nt":
+        check_runner._make_tree_writable(tmp_path_factory.getbasetemp())
 
 
 @pytest.fixture

@@ -1,11 +1,20 @@
+import os
 from pathlib import Path
 
 import pytest
 
+import check_runner
 import conflict_agent
 import kanban
 import preview_samples
 from sqlite_runtime import connect as sqlite_connect
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _leave_pytest_temps_removable(tmp_path_factory):
+    yield
+    if os.name == "nt":
+        check_runner._make_tree_writable(tmp_path_factory.getbasetemp())
 
 
 def _preview_connect(database: Path):

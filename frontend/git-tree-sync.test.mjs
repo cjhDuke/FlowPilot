@@ -10,6 +10,8 @@ import {
   gitTreeErrorDetail,
   ignoreCandidateFiles,
   loadTopology,
+  panelFocusModel,
+  panelWorktrees,
   parseWorktreeDeleteConfirmation,
   pinMainBranch,
   preloadTopology,
@@ -115,6 +117,91 @@ test('branch actions resolve branches retained outside filtered lanes', () => {
   assert.equal(topologyBranch({all_lanes: [], lanes: [visible], primary}, 'feat/visible'), visible)
   assert.equal(topologyBranch({all_lanes: [], lanes: [], primary}, 'main'), primary)
   assert.equal(topologyBranch({all_lanes: [], lanes: [], primary}, 'missing'), null)
+})
+
+test('面板分支区只取关注分支，并保留工作树分支与远端关注项', () => {
+  const primary = {branch: 'main', sha: 'm', short: 'm'}
+  const lanes = [
+    {branch: 'feat/current', sha: 'c', short: 'c'},
+    {branch: 'feat/worktree', sha: 'w', short: 'w'},
+    {branch: 'feat/other', sha: 'o', short: 'o'},
+  ]
+  const data = {
+    main: 'main', main_sha: 'm', path: 'D:/repo',
+    head: {sha: 'c', branch: 'feat/current'},
+    primary, lanes, all_lanes: lanes,
+    refs: [
+      {name: 'main', group: 'branch', sha: 'm'},
+      {name: 'feat/current', group: 'branch', sha: 'c'},
+      {name: 'feat/worktree', group: 'branch', sha: 'w'},
+      {name: 'feat/other', group: 'branch', sha: 'o'},
+      {name: 'origin/main', group: 'remote', sha: 'm'},
+      {name: 'origin/feat/other', group: 'remote', sha: 'o'},
+    ],
+    worktrees: [
+      {path: 'D:/repo', branch: 'main', label: '主工作树', head: 'm', bare: false},
+      {path: 'D:/wt', branch: 'feat/worktree', label: 'worktree', head: 'w', bare: false},
+    ],
+  }
+
+  const custom = panelFocusModel(
+    data,
+    ['main', 'feat/worktree', 'origin/main', 'origin/feat/other'],
+    'custom',
+  )
+  assert.deepEqual(custom.branches.map(item => item.branch), ['main', 'feat/worktree'])
+  assert.deepEqual(custom.remotes.map(item => item.name), ['origin/main', 'origin/feat/other'])
+
+  const allMode = panelFocusModel(data, [], 'all')
+  assert.deepEqual(allMode.branches.map(item => item.branch), [
+    'main', 'feat/current', 'feat/worktree',
+  ])
+  assert.deepEqual(allMode.remotes.map(item => item.name), ['origin/main'])
+
+  const ordered = panelFocusModel(
+    data,
+    ['feat/worktree', 'main', 'origin/feat/other', 'origin/main'],
+    'custom',
+  )
+  assert.deepEqual(ordered.branches.map(item => item.branch), ['feat/worktree', 'main'])
+  assert.deepEqual(ordered.remotes.map(item => item.name), [
+    'origin/feat/other', 'origin/main',
+  ])
+})
+
+test('工作树板块列出非 bare 工作树且保留分离 HEAD', () => {
+  const trees = panelWorktrees({
+    worktrees: [
+      {path: 'D:/repo', branch: 'main', bare: false},
+      {path: 'D:/detached', branch: '', detached: true, bare: false},
+      {path: 'D:/bare.git', branch: '', bare: true},
+    ],
+  })
+  assert.deepEqual(trees.map(item => item.path), ['D:/repo', 'D:/detached'])
+})
+
+test('Git 树右下角面板分区展示关注分支与工作树及双向关联', () => {
+  const source = readFileSync(new URL('./dist/git-tree.js', import.meta.url), 'utf8')
+  const css = readFileSync(new URL('./dist/collaboration.css', import.meta.url), 'utf8')
+
+  assert.match(source, /const panelScope = panelFocusModel\(data, focusedBranches, focusMode\)/)
+  assert.match(source, /className: 'gt-cards-scroll'/)
+  assert.match(source, /'aria-label': '关注分支'/)
+  assert.match(source, /'aria-label': '工作树'/)
+  assert.match(source, /className: 'gt-card-assoc'/)
+  assert.match(source, /className: 'gt-assoc-label'\}, '工作树'\)/)
+  assert.match(source, /className: 'gt-assoc-label'\}, '分支'\)/)
+  assert.doesNotMatch(source, /panelScope\.remotes\.filter\(r => !foldedNames\.has\(r\.name\)\)/)
+  assert.doesNotMatch(source, /const branches = \[data\.primary/)
+  assert.match(css, /\.gt-cards\{[^}]*width:min\(410px,calc\(100vw - 24px\)\)/)
+  assert.match(css, /\.gt-cards-scroll\{[^}]*overflow-x:hidden/)
+  assert.match(css, /\.gt-card-actions\{[^}]*display:grid/)
+  assert.match(css, /\.gt-card-more-actions\{[^}]*repeat\(2,minmax\(0,1fr\)\)/)
+  assert.match(css, /\.gt-card-actions>button:last-child:nth-child\(odd\)/)
+  assert.match(css, /\.gt-worktree-fact\{[^}]*overflow-wrap:anywhere/)
+  assert.match(css, /\.gt-card \.gt-name\{[^}]*justify-content:flex-start/)
+  assert.match(css, /\.gt-card \.gt-name>span\{[^}]*text-overflow:ellipsis/)
+  assert.match(css, /\.gt-card \.gt-hash\{[^}]*flex:none/)
 })
 
 test('last selected repository wins and recent history is the fallback', () => {

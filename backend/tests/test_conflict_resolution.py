@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 import httpx
 import pytest
 
+import check_runner
 import conflict_agent
 import conflict_repo_lock
 import kanban
@@ -24,6 +25,13 @@ import github_issues
 import harness
 import sqlite_runtime
 from main import create_app
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _leave_pytest_temps_removable(tmp_path_factory):
+    yield
+    if os.name == "nt":
+        check_runner._make_tree_writable(tmp_path_factory.getbasetemp())
 
 
 def test_workspace_uses_origin_without_upstream(monkeypatch, tmp_path):
