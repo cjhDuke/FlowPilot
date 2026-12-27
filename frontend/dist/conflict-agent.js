@@ -57,6 +57,16 @@ function mergedPR(session) {
   return session?.pr_state === 'merged' || ['merged', 'merged_cleaned'].includes(session?.status)
 }
 
+function batchPullMerged(row) {
+  return Boolean(mergedPR(row) || row?.lifecycle_state === 'merged')
+}
+
+function batchPullRemoveBlocked(row) {
+  return Boolean(!row?.id || row.repo_lock_held || row.repo_lock_oid
+    || ['running', 'cancelling'].includes(row.status)
+    || (row.status === 'queued' && row.turn_claimed))
+}
+
 function activePhase(session) {
   if (session?.lock?.lost || session?.repo_lock_held === 0 || session?.repo_lock_held === false) return ''
   return session?.lock?.phase || (session?.repo_lock_held ? session.repo_lock_phase : '')
@@ -711,7 +721,8 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       const version = selection.current
       if (!await confirm({
         title: `将 PR #${number} 移出批次`,
-        message: `确定将 PR #${number} 移出当前批次？PR、对话、分支和 PR 工作树都会保留；`
+        message: `确定将 PR #${number} 移出当前批次？移出后会话会从列表收起，`
+          + '可在「已归档」中恢复；对话、分支和 PR 工作树都会保留，'
           + '持续发现不会自动重新加入，需要时可手动重新添加。',
         confirmLabel: '移出批次',
         cancelLabel: '取消',
@@ -727,7 +738,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
           {method: 'DELETE'},
         )
         setSelectedPulls(ids => ids.filter(id => id !== number))
-        setNotice(`已将 PR #${number} 移出批次，对话、分支与工作树均已保留`)
+        setNotice(`已将 PR #${number} 移出批次并从列表收起，对话、分支与工作树均已保留`)
         setTimeout(() => setNotice(''), 5000)
         if (version === selection.current) {
           const nextId = result.session_id || result.batch?.current_session_id
@@ -1264,6 +1275,15 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
     }, [processing, batch?.id, pending])
     const needsHelp = ['paused', 'failed'].includes(batch?.status)
     const currentRow = detail?.batch_summary.find(row => row.pr_number === detail.pr_number)
+    const currentRemoval = detail && batch ? (() => {
+      const row = currentRow ? {...detail, ...currentRow} : detail
+      return {
+        row,
+        blocked: batchPullRemoveBlocked(row),
+        allowed: !batchPullMerged(row)
+          && !['terminated', 'completed'].includes(batch.status),
+      }
+    })() : null
     const reviewDigest = conflictReviewDigest(detail, detail?.triage, currentRow)
     const currentLaunch = launchState?.sessionId === detail?.id ? launchState : null
     const candidateUrl = conflictCandidateUrl(currentLaunch?.url)
@@ -1584,7 +1604,17 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
                     type: 'button', size: 'sm', key: action,
                     disabled: batchBusy || merging || busy || !!pendingAction || (settling && action !== 'terminate'),
                     onClick: () => control(action),
-                  }, actionNames[action]))),
+                  }, actionNames[action])),
+              currentRemoval?.allowed && h(Button, {
+                type: 'button', size: 'sm',
+                'aria-label': `将 PR #${detail.pr_number} 移出批次`,
+                title: currentRemoval.blocked
+                  ? '当前 PR 正在处理或仍持有仓库锁，请先暂停、跳过或释放锁'
+                  : '仅解除批次归属，从会话列表收起；保留对话、分支与工作树',
+                disabled: batchBusy || merging || busy || !!pendingAction
+                  || settling || !!sessionMaintenance || currentRemoval.blocked,
+                onClick: () => removePullFromBatch(currentRemoval.row),
+              }, '移出批次')),
               batch.watch_new_prs && h(Button, {
                 type: 'button', size: 'sm',
                 'aria-label': '取消持续发现后续 PR',
@@ -1609,12 +1639,8 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
                 const related = row.pr_number === detail.pr_number ? detail : sessions.find(item =>
                   item.batch?.id === batch.id && item.pr_number === row.pr_number)
                 const state = {...related, ...row, triage: related?.triage || row.triage}
-                const mergedRow = row.status === 'merged'
-                  || row.lifecycle_state === 'merged' || row.pr_state === 'merged'
-                const removeBlocked = Boolean(!row.id || row.repo_lock_held || row.repo_lock_oid
-                  || ['running', 'cancelling'].includes(row.status)
-                  || (row.status === 'queued' && row.turn_claimed))
-                const canRemove = !mergedRow
+                const removeBlocked = batchPullRemoveBlocked(row)
+                const canRemove = !batchPullMerged(row)
                   && !['terminated', 'completed'].includes(batch.status)
                 return h('article', {key: row.pr_number, className: 'ca-result'},
                   h('div', {className: 'ca-result-head'},
