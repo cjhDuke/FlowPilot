@@ -666,3 +666,56 @@ def test_pull_issues_marks_short_list_complete(monkeypatch):
 
     assert len(result["issues"]) == 1
     assert result["list_complete"] is True
+
+
+def test_pull_issues_deduplicates_issue_across_pages(monkeypatch):
+    requested_pages = []
+
+    def handler(request):
+        page = int(request.url.params["page"])
+        requested_pages.append(page)
+        issue = make_issue(
+            labels=[{"name": "fp:doing"}],
+            assignees=[{"login": "octocat"}],
+        )
+        return httpx.Response(
+            200,
+            json=[issue] * 100 if page == 1 else [],
+            request=request,
+        )
+
+    connection = _mock_pull_pages(monkeypatch, handler)
+
+    result = github_issues.pull_issues(connection, "D:/repo")
+
+    assert requested_pages == [1, 2]
+    assert len(result["issues"]) == 1
+    assert result["issues"][0]["github_number"] == 7
+    assert result["list_complete"] is True
+
+
+@pytest.mark.parametrize(
+    ("status", "payload", "expected"),
+    [
+        (200, make_issue(), False),
+        (410, {"message": "This issue has been deleted."}, True),
+        (404, {"message": "Not Found"}, False),
+        (500, {"message": "Server Error"}, False),
+    ],
+)
+def test_verify_issue_deleted_only_trusts_gone_response(
+    monkeypatch, status, payload, expected,
+):
+    def handler(request):
+        return httpx.Response(status, json=payload, request=request)
+
+    connection = connected_db()
+    mock_github(monkeypatch, handler)
+
+    result = github_issues.verify_issue_deleted(
+        connection,
+        "D:/repo",
+        {"github_repo": "acme/demo", "github_number": 7},
+    )
+
+    assert result is expected
