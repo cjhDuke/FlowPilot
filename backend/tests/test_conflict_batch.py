@@ -529,14 +529,33 @@ def test_running_followup_is_queued_and_consumed_in_same_session(
 
 def test_terminate_during_verification_releases_before_worker_returns(batch, monkeypatch):
     checked = []
+    calls = 0
+
+    def lock_held():
+        with batch.client.app.state.connect() as conn:
+            row = conn.execute(
+                "SELECT repo_lock_held FROM wb_conflict_session WHERE id=?",
+                (batch.sid,),
+            ).fetchone()
+            return bool(row and row[0])
 
     def verify(session, report, **kw):
-        assert batch.detail()["session"]["repo_lock_held"]
-        assert batch.action("terminate") == "terminated"
-        checked.append(batch.detail()["session"]["repo_lock_held"])
+        nonlocal calls
+        calls += 1
+        assert lock_held()
+        if calls == 1:
+            assert batch.action("terminate") == "terminated"
+            checked.append(lock_held())
         return passed(session, report, **kw)
 
     monkeypatch.setattr(ca.triage, "verify", verify)
     batch.jobs.pop(0)()
     assert checked == [0]
     assert not batch.merged
+    detail = batch.detail()
+    assert detail["session"]["status"] == "cancelled"
+    assert detail["session"]["turn_claimed"] == 0
+    assert batch.action("resume") == "processing"
+    assert len(batch.jobs) == 1
+    batch.jobs.pop(0)()
+    assert batch.merged == [7]
