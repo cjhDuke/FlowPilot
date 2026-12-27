@@ -139,7 +139,7 @@ export function createUsageGuide(React, glass) {
       ['检查', '查看 Git 树与差异', '核对改动范围与分支。'],
       ['验证', '运行测试复核', '确保测试通过与验收达成。'],
       ['提交', '生成 Commit', '基于真实差异生成提交。'],
-      ['交付', '创建 PR', '提交 PR 或处理合并冲突。']
+      ['交付', '一键 PR', '基于真实差异生成并提交 Commit，再推送并创建 PR。']
     ]
 
     const endShortcuts = [

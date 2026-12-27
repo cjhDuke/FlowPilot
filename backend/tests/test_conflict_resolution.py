@@ -8,6 +8,7 @@ import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import quote
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
@@ -1022,6 +1023,92 @@ def test_commit_and_pr_allow_bound_main_worktree_after_confirmation(tmp_path, mo
     assert accepted.json()["requirement"]["status"] == "ready"
     assert accepted.json()["requirement"]["pr_number"] == 94
     assert accepted.json()["requirement"]["pr_title"] == pr_reply["title"]
+
+
+def test_one_click_pr_rejects_workspace_rebind_between_steps(tmp_path, monkeypatch):
+    client = _client(tmp_path)
+    root, worktree = _repo(tmp_path)
+    other_worktree = tmp_path / "worktree-other"
+    other_branch = "feature/other"
+    _git(root, "worktree", "add", "-b", other_branch, str(other_worktree), "main")
+    (worktree / "feature.py").write_text(
+        "def one_click_pr():\n    return True\n",
+        encoding="utf-8",
+    )
+    card = client.post("/api/kanban", json={
+        "title": "一键 PR 换绑保护",
+        "project_repo": str(root),
+    }).json()
+    with client.app.state.connect() as conn:
+        conn.execute(
+            """UPDATE requirement
+               SET status='doing',branch='feature/conflict',worktree=?,project_repo=?
+               WHERE id=?""",
+            (str(worktree), str(root), card["id"]),
+        )
+        conn.commit()
+    agent_id = main_agents.ensure_for_requirement(
+        client.app.state.connect, card["id"],
+    )["id"]
+    _enable_draft_agent(client, agent_id, monkeypatch)
+    binding_headers = {
+        "X-FlowPilot-Expected-Worktree": quote(str(worktree), safe=""),
+        "X-FlowPilot-Expected-Branch": quote("feature/conflict", safe=""),
+    }
+
+    preview = client.get(
+        f"/api/workbench/main-agents/{agent_id}/commit-preview",
+        headers=binding_headers,
+    )
+    assert preview.status_code == 200, preview.text
+
+    rebound = client.put(
+        f"/api/workbench/main-agents/{agent_id}/workspace",
+        json={
+            "worktree_path": str(other_worktree),
+            "branch": other_branch,
+            "repo_root": str(root),
+        },
+    )
+    assert rebound.status_code == 200, rebound.text
+
+    blocked_commit = client.post(
+        f"/api/workbench/main-agents/{agent_id}/commit",
+        headers=binding_headers,
+        json={
+            "title": preview.json()["title"],
+            "body": preview.json()["body"],
+        },
+    )
+    assert blocked_commit.status_code == 409
+    assert "绑定已变化" in blocked_commit.json()["detail"]
+    assert subprocess.check_output(
+        ["git", "-C", str(worktree), "status", "--porcelain"],
+        text=True,
+    ).strip()
+
+    blocked_pr = client.get(
+        f"/api/workbench/main-agents/{agent_id}/acceptance-preview",
+        headers=binding_headers,
+    )
+    assert blocked_pr.status_code == 409
+    assert "绑定已变化" in blocked_pr.json()["detail"]
+    blocked_accept = client.post(
+        f"/api/workbench/main-agents/{agent_id}/accept",
+        headers=binding_headers,
+        json={"create_pr": True},
+    )
+    assert blocked_accept.status_code == 409
+    assert "绑定已变化" in blocked_accept.json()["detail"]
+    wrong_branch = client.get(
+        f"/api/workbench/main-agents/{agent_id}/commit-preview",
+        headers={
+            "X-FlowPilot-Expected-Worktree": quote(str(other_worktree), safe=""),
+            "X-FlowPilot-Expected-Branch": quote("feature/conflict", safe=""),
+        },
+    )
+    assert wrong_branch.status_code == 409
+    assert "分支绑定已变化" in wrong_branch.json()["detail"]
 
 
 def test_local_acceptance_stays_doing_until_real_pr_is_submitted(tmp_path, monkeypatch):
