@@ -423,6 +423,9 @@ def create_app(database, *, start_auto_sync=False):
     github_pr.register(app, connect)
     if os.environ.get("FLOWPILOT_WORKBENCH", "1") != "0":
         workbench.register(app, connect, database, run_lease)
+        if os.environ.get("FLOWPILOT_PREVIEW") == "1":
+            import preview_samples
+            preview_samples.seed(connect, database)
     catalog = tool_catalog()
 
     @app.post("/api/git/agent/resolve")
