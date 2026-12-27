@@ -8232,19 +8232,27 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                 row = conn.execute(
                     "SELECT * FROM requirement WHERE id=?", (requirement_id,),
                 ).fetchone()
-                if not row or row["source"] != "github":
+                if not row:
                     return {}
                 current = kanban._row(row)
+                if not github_issues.has_valid_issue_link(current):
+                    return {}
                 repo = str(current.get("project_repo") or current.get("repo") or "").strip()
                 repo = repo or kanban.get_board_settings(conn)["repo"]
                 remote = kanban.board_github_remote(conn, repo)
-                synced = github_issues.update_issue(
-                    conn,
-                    repo,
-                    {**current, "status": status},
-                    remote=remote,
-                    detail_changed=False,
-                )
+                try:
+                    synced = github_issues.update_issue(
+                        conn,
+                        repo,
+                        {**current, "status": status},
+                        remote=remote,
+                        detail_changed=False,
+                    )
+                except github_pr.GitHubError as exc:
+                    if github_pr.is_issue_deleted_error(exc):
+                        kanban.mark_github_issue_deleted(conn, requirement_id)
+                        conn.commit()
+                    return {}
                 if isinstance(synced, dict) and synced:
                     conn.execute(
                         "UPDATE requirement SET github_url=?, github_updated_at=? WHERE id=?",
@@ -8262,7 +8270,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
 
     def _acceptance_github_issue_sync(connect, requirement):
         row = dict(requirement or {})
-        if row.get("source") != "github" or row.get("status") == "ready":
+        if not github_issues.has_valid_issue_link(row) or row.get("status") == "ready":
             return {}
         return _sync_github_issue_status(connect, str(row.get("id") or ""), "ready")
 

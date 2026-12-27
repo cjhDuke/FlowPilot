@@ -10,6 +10,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import github_issues
+import github_issue_attachments
 import github_issue_sync
 import github_pr
 import git_tree
@@ -1071,6 +1072,9 @@ def test_init_migrates_status_check_and_adds_github_columns():
     assert "github_repo" in {
         row["name"] for row in connection.execute("PRAGMA table_info(requirement_project)")
     }
+    assert connection.execute(
+        "SELECT github_issue_deleted FROM requirement WHERE id='old'"
+    ).fetchone()["github_issue_deleted"] == 0
     connection.execute(
         """INSERT INTO requirement
            (id,title,detail,status,priority,assignee,tags,position,created,updated)
@@ -1078,10 +1082,15 @@ def test_init_migrates_status_check_and_adds_github_columns():
         (stamp, stamp),
     )
     row = connection.execute(
-        "SELECT source,github_repo,github_number,github_url FROM requirement WHERE id='ready'"
+        """SELECT source,github_repo,github_number,github_url,github_issue_deleted
+           FROM requirement WHERE id='ready'"""
     ).fetchone()
     assert row["source"] == "local"
     assert row["github_repo"] == "" and row["github_number"] is None and row["github_url"] == ""
+    assert row["github_issue_deleted"] == 0
+    assert kanban._row(
+        connection.execute("SELECT * FROM requirement WHERE id='ready'").fetchone()
+    )["github_issue_deleted"] is False
     migrated = connection.execute(
         "SELECT status FROM requirement WHERE id='old'"
     ).fetchone()
@@ -1511,6 +1520,31 @@ def test_github_board_writes_go_through_issue_api(api_service, tmp_path, monkeyp
         for item in client.get("/api/kanban", params={"repo": str(repo)}).json()
     )
 
+    def deleted_issue(*args, **kwargs):
+        raise github_pr.GitHubError(
+            "关联的 GitHub Issue 已删除，无法继续执行远端操作。",
+            410,
+            "issue_deleted",
+        )
+
+    monkeypatch.setattr(github_issues, "update_issue", deleted_issue)
+    localized = client.patch(f"/api/kanban/{card['id']}", json={
+        "title": "删除后保留本地编辑",
+    })
+    assert localized.status_code == 200, localized.text
+    localized_body = localized.json()
+    assert localized_body["title"] == "删除后保留本地编辑"
+    assert localized_body["github_issue_deleted"] is True
+    assert localized_body["github_number"] is None
+    assert localized_body["github_url"] == ""
+
+    closed_before = len(closed)
+    reopened_before = len(reopened)
+    assert client.delete(f"/api/kanban/{card['id']}").status_code == 204
+    assert client.post(f"/api/kanban/{card['id']}/restore").status_code == 200
+    assert len(closed) == closed_before
+    assert len(reopened) == reopened_before
+
 
 def test_github_new_requirement_without_review_permission_stays_pending(
     api_service, tmp_path, monkeypatch,
@@ -1669,6 +1703,359 @@ def test_github_issue_trash_failure_keeps_local_card(api_service, tmp_path, monk
     assert "没有权限关闭" in response.json()["detail"]
     stored = client.get("/api/kanban", params={"repo": str(repo)}).json()
     assert any(item["id"] == card["id"] for item in stored)
+
+
+def test_github_board_sync_unlinks_missing_issue_and_local_actions_skip_remote(
+    api_service, tmp_path, monkeypatch,
+):
+    client, _ = api_service
+    repo, _ = _claim_repository(tmp_path)
+    assert client.put(
+        "/api/kanban/settings",
+        json={"repo": str(repo), "source": "github"},
+    ).status_code == 200
+    monkeypatch.setattr(github_issues, "approval_is_valid", lambda *args, **kwargs: True)
+    missing_raw = {
+        "number": 31, "title": "远端已删除", "body": "本地保留说明", "state": "open",
+        "labels": [{"name": "priority:medium"}], "assignees": [],
+        "html_url": "https://github.com/acme/demo/issues/31",
+        "created_at": "2026-12-17T08:00:00Z",
+        "updated_at": "2026-12-17T09:00:00Z",
+    }
+    kept_raw = {
+        "number": 32, "title": "保留需求", "body": "", "state": "open",
+        "labels": [{"name": "fp:approved"}, {"name": "priority:medium"}],
+        "assignees": [],
+        "html_url": "https://github.com/acme/demo/issues/32",
+        "created_at": "2026-12-17T08:00:00Z",
+        "updated_at": "2026-12-17T09:00:00Z",
+    }
+    repository = {"full_name": "acme/demo", "html_url": "https://github.com/acme/demo"}
+    remote_issues = [missing_raw, kept_raw]
+
+    def pull(conn, repo_path, remote="upstream"):
+        return {
+            "repository": repository,
+            "issues": [
+                github_issues.normalize_issue(raw, "acme/demo")
+                for raw in remote_issues
+            ],
+            "list_complete": True,
+        }
+
+    monkeypatch.setattr(github_issues, "pull_issues", pull)
+    assert client.post("/api/kanban/github/sync", json={}).status_code == 200
+    initial = {
+        item["title"]: item
+        for item in client.get("/api/kanban", params={"repo": str(repo)}).json()
+    }
+    assert initial["远端已删除"]["status"] == "pending_review"
+
+    remote_issues[:] = [kept_raw]
+    synced = client.post("/api/kanban/github/sync", json={})
+    assert synced.status_code == 200, synced.text
+    assert synced.json()["unlinked"] == 1
+    items = {
+        item["title"]: item
+        for item in client.get("/api/kanban", params={"repo": str(repo)}).json()
+    }
+    missing = items["远端已删除"]
+    assert missing["source"] == "github"
+    assert missing["github_repo"] == "acme/demo"
+    assert missing["github_issue_deleted"] is True
+    assert missing["github_number"] is None
+    assert missing["github_url"] == ""
+    assert missing["github_updated_at"] == ""
+    assert missing["status"] == "backlog"
+    assert items["保留需求"]["position"] == 1000
+    assert missing["position"] == 2000
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("已解除关联的卡片不应调用远端 GitHub 接口")
+
+    monkeypatch.setattr(github_issues, "update_issue", unexpected)
+    monkeypatch.setattr(github_issues, "current_login", unexpected)
+    monkeypatch.setattr(github_issues, "close_issue", unexpected)
+    monkeypatch.setattr(github_issues, "reopen_issue", unexpected)
+    monkeypatch.setattr(github_issue_attachments, "sync_issue_attachments", unexpected)
+    monkeypatch.setattr(github_issue_attachments, "delete_remote_attachment", unexpected)
+
+    edited = client.patch(f"/api/kanban/{missing['id']}", json={
+        "title": "删除后的本地需求",
+        "status": "doing",
+    })
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["title"] == "删除后的本地需求"
+    assert edited.json()["status"] == "doing"
+
+    uploaded = client.post(
+        f"/api/kanban/{missing['id']}/attachments",
+        files={"file": ("本地附件.txt", b"local content", "text/plain")},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    attachment_id = uploaded.json()["attachment"]["id"]
+    removed = client.delete(
+        f"/api/kanban/{missing['id']}/attachments/{attachment_id}"
+    )
+    assert removed.status_code == 200, removed.text
+
+    deleted = client.delete(f"/api/kanban/{missing['id']}")
+    assert deleted.status_code == 204
+    trash = client.get("/api/kanban/trash", params={"repo": str(repo)}).json()
+    assert [item["id"] for item in trash] == [missing["id"]]
+    assert trash[0]["github_issue_deleted"] is True
+
+    restored = client.post(f"/api/kanban/{missing['id']}/restore")
+    assert restored.status_code == 200, restored.text
+    assert restored.json()["github_issue_deleted"] is True
+    assert restored.json()["github_number"] is None
+
+
+def test_github_board_incomplete_sync_keeps_issue_link(
+    api_service, tmp_path, monkeypatch,
+):
+    client, _ = api_service
+    repo, _ = _claim_repository(tmp_path)
+    client.put("/api/kanban/settings", json={"repo": str(repo), "source": "github"})
+    raw = {
+        "number": 41, "title": "完整列表保留", "body": "", "state": "open",
+        "labels": [{"name": "fp:approved"}, {"name": "priority:medium"}],
+        "assignees": [],
+        "html_url": "https://github.com/acme/demo/issues/41",
+        "created_at": "2026-12-17T08:00:00Z",
+        "updated_at": "2026-12-17T09:00:00Z",
+    }
+    repository = {"full_name": "acme/demo", "html_url": "https://github.com/acme/demo"}
+    monkeypatch.setattr(github_issues, "approval_is_valid", lambda *args, **kwargs: True)
+    monkeypatch.setattr(github_issues, "pull_issues", lambda conn, repo_path, remote="upstream": {
+        "repository": repository,
+        "issues": [github_issues.normalize_issue(raw, "acme/demo")],
+        "list_complete": True,
+    })
+    assert client.post("/api/kanban/github/sync", json={}).status_code == 200
+    card = client.get("/api/kanban", params={"repo": str(repo)}).json()[0]
+
+    monkeypatch.setattr(github_issues, "pull_issues", lambda conn, repo_path, remote="upstream": {
+        "repository": repository,
+        "issues": [],
+        "list_complete": False,
+    })
+    incomplete = client.post("/api/kanban/github/sync", json={})
+
+    assert incomplete.status_code == 200, incomplete.text
+    assert incomplete.json()["unlinked"] == 0
+    stored = client.get("/api/kanban", params={"repo": str(repo)}).json()[0]
+    assert stored["github_issue_deleted"] is False
+    assert stored["github_number"] == 41
+    assert stored["github_url"] == raw["html_url"]
+
+
+def test_github_board_delete_direct_410_unlinks_and_restores_locally(
+    api_service, tmp_path, monkeypatch,
+):
+    client, _ = api_service
+    repo, _ = _claim_repository(tmp_path)
+    client.put("/api/kanban/settings", json={"repo": str(repo), "source": "github"})
+    raw = {
+        "number": 51, "title": "删除时已不存在", "body": "", "state": "open",
+        "labels": [{"name": "fp:approved"}, {"name": "priority:medium"}],
+        "assignees": [],
+        "html_url": "https://github.com/acme/demo/issues/51",
+        "created_at": "2026-12-17T08:00:00Z",
+        "updated_at": "2026-12-17T09:00:00Z",
+    }
+    monkeypatch.setattr(github_issues, "approval_is_valid", lambda *args, **kwargs: True)
+    monkeypatch.setattr(github_issues, "pull_issues", lambda conn, repo_path, remote="upstream": {
+        "repository": {"full_name": "acme/demo", "html_url": "https://github.com/acme/demo"},
+        "issues": [github_issues.normalize_issue(raw, "acme/demo")],
+        "list_complete": True,
+    })
+    assert client.post("/api/kanban/github/sync", json={}).status_code == 200
+    card = client.get("/api/kanban", params={"repo": str(repo)}).json()[0]
+
+    def deleted(*args, **kwargs):
+        raise github_pr.GitHubError(
+            "关联的 GitHub Issue 已删除，无法继续执行远端操作。",
+            410,
+            "issue_deleted",
+        )
+
+    monkeypatch.setattr(github_issues, "close_issue", deleted)
+    assert client.delete(f"/api/kanban/{card['id']}").status_code == 204
+    trash = client.get("/api/kanban/trash", params={"repo": str(repo)}).json()
+    assert trash[0]["github_issue_deleted"] is True
+    assert trash[0]["github_number"] is None
+    assert trash[0]["github_url"] == ""
+
+    monkeypatch.setattr(github_issues, "reopen_issue", lambda *args, **kwargs: pytest.fail(
+        "已解除关联的卡片恢复时不应调用 GitHub"
+    ))
+    restored = client.post(f"/api/kanban/{card['id']}/restore")
+    assert restored.status_code == 200, restored.text
+    assert restored.json()["source"] == "github"
+    assert restored.json()["github_repo"] == "acme/demo"
+    assert restored.json()["github_issue_deleted"] is True
+
+
+def test_github_board_restore_direct_410_unlinks_card(
+    api_service, tmp_path, monkeypatch,
+):
+    client, _ = api_service
+    repo, _ = _claim_repository(tmp_path)
+    client.put("/api/kanban/settings", json={"repo": str(repo), "source": "github"})
+    raw = {
+        "number": 61, "title": "恢复时已不存在", "body": "", "state": "open",
+        "labels": [{"name": "fp:approved"}, {"name": "priority:medium"}],
+        "assignees": [],
+        "html_url": "https://github.com/acme/demo/issues/61",
+        "created_at": "2026-12-17T08:00:00Z",
+        "updated_at": "2026-12-17T09:00:00Z",
+    }
+    monkeypatch.setattr(github_issues, "approval_is_valid", lambda *args, **kwargs: True)
+    monkeypatch.setattr(github_issues, "pull_issues", lambda conn, repo_path, remote="upstream": {
+        "repository": {"full_name": "acme/demo", "html_url": "https://github.com/acme/demo"},
+        "issues": [github_issues.normalize_issue(raw, "acme/demo")],
+        "list_complete": True,
+    })
+    assert client.post("/api/kanban/github/sync", json={}).status_code == 200
+    card = client.get("/api/kanban", params={"repo": str(repo)}).json()[0]
+    monkeypatch.setattr(github_issues, "close_issue", lambda *args, **kwargs: {"state": "closed"})
+    assert client.delete(f"/api/kanban/{card['id']}").status_code == 204
+
+    def deleted(*args, **kwargs):
+        raise github_pr.GitHubError(
+            "关联的 GitHub Issue 已删除，无法继续执行远端操作。",
+            410,
+            "issue_deleted",
+        )
+
+    monkeypatch.setattr(github_issues, "reopen_issue", deleted)
+    restored = client.post(f"/api/kanban/{card['id']}/restore")
+
+    assert restored.status_code == 200, restored.text
+    body = restored.json()
+    assert body["github_issue_deleted"] is True
+    assert body["github_number"] is None
+    assert body["github_url"] == ""
+    assert body["github_updated_at"] == ""
+    assert body["source"] == "github"
+    assert body["github_repo"] == "acme/demo"
+    assert client.get("/api/kanban/trash", params={"repo": str(repo)}).json() == []
+
+
+def test_github_board_claim_unlinked_issue_stays_local(
+    api_service, tmp_path, monkeypatch,
+):
+    client, _ = api_service
+    repo, _ = _claim_repository(tmp_path)
+    client.put("/api/kanban/settings", json={"repo": str(repo), "source": "github"})
+    raw = {
+        "number": 71, "title": "删除后本地领取", "body": "", "state": "open",
+        "labels": [{"name": "fp:approved"}, {"name": "priority:medium"}],
+        "assignees": [],
+        "html_url": "https://github.com/acme/demo/issues/71",
+        "created_at": "2026-12-17T08:00:00Z",
+        "updated_at": "2026-12-17T09:00:00Z",
+    }
+    repository = {"full_name": "acme/demo", "html_url": "https://github.com/acme/demo"}
+    monkeypatch.setattr(github_issues, "approval_is_valid", lambda *args, **kwargs: True)
+    monkeypatch.setattr(github_issues, "pull_issues", lambda conn, repo_path, remote="upstream": {
+        "repository": repository,
+        "issues": [github_issues.normalize_issue(raw, "acme/demo")],
+        "list_complete": True,
+    })
+    assert client.post("/api/kanban/github/sync", json={}).status_code == 200
+    monkeypatch.setattr(github_issues, "pull_issues", lambda conn, repo_path, remote="upstream": {
+        "repository": repository,
+        "issues": [],
+        "list_complete": True,
+    })
+    synced = client.post("/api/kanban/github/sync", json={})
+    assert synced.status_code == 200, synced.text
+    assert synced.json()["unlinked"] == 1
+    card = client.get("/api/kanban", params={"repo": str(repo)}).json()[0]
+    assert card["github_issue_deleted"] is True
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("已解除关联的卡片领取时不应调用 GitHub")
+
+    monkeypatch.setattr(github_issues, "current_login", unexpected)
+    monkeypatch.setattr(github_issues, "pull_issue", unexpected)
+    monkeypatch.setattr(github_issues, "update_issue", unexpected)
+    target = tmp_path / "local-claim-after-delete"
+    claimed = client.post(f"/api/kanban/{card['id']}/claim", json={
+        "path": str(target),
+        "branch": "feat/local-claim-after-delete",
+    })
+
+    assert claimed.status_code == 200, claimed.text
+    assert claimed.json()["status"] == "doing"
+    assert (target / "feat-local-claim-after-delete").is_dir()
+
+
+def test_update_requirement_pr_skips_unlinked_github_issue(monkeypatch):
+    connection = sqlite3.connect(":memory:")
+    connection.row_factory = sqlite3.Row
+    kanban.init(connection)
+    stamp = "2026-12-17T08:00:00+00:00"
+    connection.execute(
+        """INSERT INTO requirement
+           (id,title,detail,status,priority,assignee,tags,project_repo,source,
+            github_repo,github_issue_deleted,position,created,updated)
+           VALUES('unlinked','已解除关联','','backlog','medium','','[]','/repo','github',
+                  'acme/demo',1,1000,?,?)""",
+        (stamp, stamp),
+    )
+    monkeypatch.setattr(
+        github_issues,
+        "update_issue",
+        lambda *args, **kwargs: pytest.fail("已解除关联的需求不应同步 PR 状态"),
+    )
+
+    updated = kanban.update_requirement_pr(
+        connection,
+        "unlinked",
+        status="ready",
+        pr_number=12,
+        pr_url="https://github.com/acme/demo/pull/12",
+        pr_title="本地 PR",
+    )
+
+    assert updated["status"] == "ready"
+    assert updated["pr_number"] == 12
+    assert updated["github_issue_deleted"] is True
+
+
+def test_save_github_cards_single_upsert_does_not_reconcile_missing_issues():
+    connection = sqlite3.connect(":memory:")
+    connection.row_factory = sqlite3.Row
+    kanban.init(connection)
+    raw_one = {
+        "number": 81, "title": "单张同步一", "body": "", "state": "open",
+        "labels": [{"name": "fp:approved"}, {"name": "priority:medium"}],
+        "assignees": [],
+        "html_url": "https://github.com/acme/demo/issues/81",
+        "created_at": "2026-12-17T08:00:00Z",
+        "updated_at": "2026-12-17T09:00:00Z",
+    }
+    raw_two = {
+        **raw_one,
+        "number": 82,
+        "title": "单张同步二",
+        "html_url": "https://github.com/acme/demo/issues/82",
+    }
+    card_one = github_issues.normalize_issue(raw_one, "acme/demo")
+    card_two = github_issues.normalize_issue(raw_two, "acme/demo")
+    kanban.save_github_cards(connection, "/repo", [card_one, card_two])
+
+    summary = kanban.save_github_cards(connection, "/repo", [card_one])
+
+    assert summary["unlinked"] == 0
+    rows = connection.execute(
+        "SELECT id,github_issue_deleted FROM requirement ORDER BY id"
+    ).fetchall()
+    assert len(rows) == 2
+    assert all(row["github_issue_deleted"] == 0 for row in rows)
 
 
 def test_github_board_claim_assigns_current_user_before_worktree(
