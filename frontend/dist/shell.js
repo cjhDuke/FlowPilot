@@ -114,10 +114,12 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
       : (status.needs_reconnect || status.unavailable) ? 'warn' : 'offline'
     const accountDot = h('span',{className:'fp-account-dot is-' + accountState,'aria-hidden':true})
     const accountLabel = mobile ? null : h('span',{className:'fp-key-label fp-account-label'},
-      accountDot, h('span',{className:'fp-account-text'},account))
+      accountDot,
+      h('span',{className:'fp-account-key','aria-hidden':true},icon('key')),
+      h('span',{className:'fp-account-text'},account))
     const accountBtn = btn(accountLabel, workspace.openAccount, {
       className:'fp-key fp-account is-' + accountState + (status?.connected ? ' connected' : ''),
-      size:'md', icon:icon('key'),
+      size:'md', ...(mobile ? {icon:icon('key')} : {}),
       title:account, 'aria-label':'GitHub 登录状态 · ' + account})
 
     if(mobile) return h('header',{className:'mobile-nav'},brand,
@@ -338,10 +340,10 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
         onClose: () => setSettingsOpen(false),
         models
       }),
-      claimNotices.length > 0 && h('div', {
+      h('div', {
         className: 'fp-claim-notices' + (previewNotice && page !== 6 ? ' with-preview' : ''),
-      }, ...claimNotices.map(claimNoticeView)),
-      page!==9 && h(ReviewNotice,{sessions:conflictSessions.sessions,onOpen:openConflictSession}),
+      }, ...claimNotices.map(claimNoticeView),
+        h(ReviewNotice,{sessions:conflictSessions.sessions,onOpen:openConflictSession,hidden:page===9})),
       previewNotice && page!==6 && h('div', {
         className:'fp-agent-notice ' + (previewNotice.tone === 'error' ? 'error' : 'success'),
         role: previewNotice.tone === 'error' ? 'alert' : 'status',

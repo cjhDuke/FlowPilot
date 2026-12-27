@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import subprocess
 import threading
@@ -10,6 +11,7 @@ from uuid import uuid4
 import pytest
 from fastapi.testclient import TestClient
 
+import check_runner
 import git_tree
 import cli_agents
 import codex_main_agent
@@ -19,6 +21,14 @@ import main_agent_workspaces
 import main_agents
 import providers
 from main import create_app
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _leave_pytest_temps_removable(tmp_path_factory):
+    """Keep pytest temps deletable by older runners after Windows Git tests."""
+    yield
+    if os.name == "nt":
+        check_runner._make_tree_writable(tmp_path_factory.getbasetemp())
 
 
 BASE = "http://127.0.0.1:8131"
@@ -85,6 +95,18 @@ def test_development_rules_require_project_local_acceptance_samples():
     assert "不得只写临时本地数据" in rules
     assert "正式环境默认行为" in rules
     assert "### 动手试试" not in rules
+
+
+def test_development_rules_require_manual_trial_command_for_ui_changes():
+    rules = main_agents.DEVELOPMENT_RULES
+    assert "涉及页面或交互的改动" in rules
+    assert "单独一行" in rules
+    assert "手动试用" in rules
+    assert r".\.venv\Scripts\python.exe desktop\host.py" in rules
+    assert "预期变化" in rules
+    assert "验收用例命令" in rules
+    assert "dev.ps1" in rules
+    assert "仅作备选" in rules
 
 
 def test_deepseek_setup(tmp_path, monkeypatch):

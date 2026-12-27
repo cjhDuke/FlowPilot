@@ -268,11 +268,81 @@ def _capture_test_selection(report, text):
         return False
 
 
+def _pr_number(value):
+    try:
+        number = int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+    return number if number > 0 else 0
+
+
+def _batch_session_sort_key(row):
+    number = _pr_number(row.get("pr_number"))
+    return (0 if number else 1, number, str(row.get("created") or ""), str(row.get("id") or ""))
+
+
+def _ordered_batch_rows(rows, current_session_id=""):
+    ordered = sorted(rows, key=lambda row: (
+        int(row.get("batch_order") or 0),
+        str(row.get("created") or ""),
+        str(row.get("id") or ""),
+    ))
+    fixed, pending = [], []
+    for row in ordered:
+        is_pending = (
+            str(row.get("id") or "") != str(current_session_id or "")
+            and not int(row.get("archived") or 0)
+            and not int(row.get("turn_claimed") or 0)
+            and str(row.get("status") or "") in ("ready", "queued")
+            and str(row.get("pr_state") or "") != "merged"
+        )
+        (pending if is_pending else fixed).append(row)
+    pending.sort(key=_batch_session_sort_key)
+    return fixed + pending
+
+
+def _normalize_batch_order(conn, batch_id, *, current_session_id=None):
+    if not batch_id:
+        return []
+    if current_session_id is None:
+        batch = conn.execute(
+            "SELECT current_session_id FROM wb_conflict_batch WHERE id=?", (batch_id,),
+        ).fetchone()
+        current_session_id = str(batch[0] or "") if batch else ""
+    rows = [dict(row) for row in conn.execute(
+        "SELECT id,status,pr_number,pr_state,batch_order,created,archived,turn_claimed "
+        "FROM wb_conflict_session WHERE batch_id=?",
+        (batch_id,),
+    ).fetchall()]
+    ordered = _ordered_batch_rows(rows, current_session_id)
+    for position, row in enumerate(ordered, 1):
+        if int(row.get("batch_order") or 0) != position:
+            conn.execute(
+                "UPDATE wb_conflict_session SET batch_order=? WHERE id=?",
+                (position, row["id"]),
+            )
+    return [row["id"] for row in ordered]
+
+
 def _batch_summary(conn, batch_id):
     if not batch_id:
         return []
+    batch_row = conn.execute(
+        "SELECT current_session_id FROM wb_conflict_batch WHERE id=?", (batch_id,),
+    ).fetchone()
+    current_session_id = str(batch_row[0] or "") if batch_row else ""
+    order_rows = [dict(row) for row in conn.execute(
+        "SELECT id,status,pr_number,pr_state,batch_order,created,archived,turn_claimed "
+        "FROM wb_conflict_session WHERE batch_id=?",
+        (batch_id,),
+    ).fetchall()]
+    order_index = {
+        row["id"]: index for index, row in enumerate(
+            _ordered_batch_rows(order_rows, current_session_id),
+        )
+    }
     items = []
-    for row in conn.execute("""
+    rows = [dict(row) for row in conn.execute("""
         SELECT s.id,s.repo_root,s.batch_id,s.batch_order,s.turn_claimed,
                s.pr_number,s.status,s.pr_state,s.last_error,s.repo_lock_held,
                s.worktree_path,s.worktree_deleted,s.cleanup_state,s.cleanup_reason,
@@ -280,7 +350,9 @@ def _batch_summary(conn, batch_id):
         FROM wb_conflict_session s
         LEFT JOIN wb_conflict_batch b ON b.id=s.batch_id
         LEFT JOIN wb_conflict_triage t ON t.session_id=s.id
-        WHERE s.batch_id=? ORDER BY s.batch_order""", (batch_id,)):
+        WHERE s.batch_id=?""", (batch_id,)).fetchall()]
+    rows.sort(key=lambda row: order_index.get(row["id"], len(order_index)))
+    for row in rows:
         item = dict(row)
         report = json.loads(item.pop("report") or "{}")
         if item["pr_state"] == "merged":
@@ -475,17 +547,21 @@ def _session(conn, sid, *, loaded=None, batches=None):
                 ).fetchone())
             if batch:
                 row["batch"] = batch
-                if "batch_position" not in row:
-                    row["batch_position"] = conn.execute(
-                        "SELECT COUNT(*) FROM wb_conflict_session "
-                        "WHERE batch_id=? AND batch_order<=?",
-                        (row["batch_id"], row["batch_order"]),
-                    ).fetchone()[0]
-                if "batch_total" not in row:
-                    row["batch_total"] = conn.execute(
-                        "SELECT COUNT(*) FROM wb_conflict_session WHERE batch_id=?",
+                if "batch_position" not in row or "batch_total" not in row:
+                    batch_rows = [dict(item) for item in conn.execute(
+                        "SELECT id,status,pr_number,pr_state,batch_order,created,archived,turn_claimed "
+                        "FROM wb_conflict_session WHERE batch_id=?",
                         (row["batch_id"],),
-                    ).fetchone()[0]
+                    ).fetchall()]
+                    ordered = _ordered_batch_rows(
+                        batch_rows, batch.get("current_session_id") or "",
+                    )
+                    positions = {
+                        item["id"]: position
+                        for position, item in enumerate(ordered, 1)
+                    }
+                    row["batch_position"] = positions.get(row["id"], 0)
+                    row["batch_total"] = len(ordered)
         if row.get("worktree_deleted") and (row.get("cleanup_state") or "") == "retained":
             row["cleanup_state"] = "deleted"
         if row.get("source_kind") == "github_pr" and row.get("repo_root"):
@@ -1518,9 +1594,13 @@ def _enqueue_remote_pull(conn, workspace, batch_id, order, pull, cfg, *, now=Non
             (batch_id, order, now or _now(), session_id),
         )
     _bind_remote_requirement(conn, session_id, root, pull)
+    _normalize_batch_order(conn, batch_id)
+    final_order = conn.execute(
+        "SELECT batch_order FROM wb_conflict_session WHERE id=?", (session_id,),
+    ).fetchone()[0]
     _add_event(
         conn, session_id, "progress", "加入批量冲突处理队列",
-        f"队列第 {order} 项 · 独立处理工作树将在轮到该 PR 时按需创建。",
+        f"队列第 {final_order} 项 · 独立处理工作树将在轮到该 PR 时按需创建。",
         commit=False,
     )
     return session_id
@@ -1540,7 +1620,7 @@ def _discover_batch_pulls(conn, batch, workspace, *, cfg=None):
             pull for pull in (listing.get("pulls") or [])
             if isinstance(pull, dict) and int(pull.get("number") or 0) > 0
         ),
-        key=lambda pull: (str(pull.get("created_at") or ""), int(pull["number"])),
+        key=lambda pull: (int(pull["number"]), str(pull.get("created_at") or "")),
     )
     owns_transaction = not conn.in_transaction
     if owns_transaction:
@@ -1589,6 +1669,7 @@ def _discover_batch_pulls(conn, batch, workspace, *, cfg=None):
             except Exception as exc:
                 order -= 1
                 skipped.append({"pr_number": number, "reason": str(exc)})
+        _normalize_batch_order(conn, batch["id"])
         conn.execute(
             "UPDATE wb_conflict_batch SET last_discovered_at=?,updated=? WHERE id=?",
             (_now(), _now(), batch["id"]),
@@ -4172,6 +4253,9 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
             ).fetchone())
             if not batch or batch["status"] in ("paused", "terminated", "completed"):
                 return ""
+            _normalize_batch_order(
+                conn, batch_id, current_session_id=batch.get("current_session_id") or "",
+            )
             current = _session(conn, batch.get("current_session_id") or "")
             order = int(current.get("batch_order") or 0) if current else 0
             row = conn.execute(
@@ -4363,22 +4447,47 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
             _init(conn)
             _reconcile_stale_sessions(conn, database, process_lease)
             batches = {r["id"]: dict(r) for r in conn.execute("SELECT * FROM wb_conflict_batch")}
-            rows = conn.execute("""
-                SELECT * FROM (
-                  SELECT s.*, COUNT(*) OVER (PARTITION BY batch_id) AS batch_total,
-                         ROW_NUMBER() OVER (PARTITION BY batch_id ORDER BY batch_order) AS batch_position
-                  FROM wb_conflict_session s
-                ) WHERE ? OR archived=0 ORDER BY updated DESC
-            """, (include_archived,)).fetchall()
+            batch_rows = {}
+            for item in conn.execute(
+                    "SELECT id,batch_id,status,pr_number,pr_state,batch_order,created,"
+                    "archived,turn_claimed FROM wb_conflict_session "
+                    "WHERE batch_id!=''").fetchall():
+                row = dict(item)
+                batch_rows.setdefault(row["batch_id"], []).append(row)
+            batch_positions = {}
+            for batch_id, group in batch_rows.items():
+                batch = batches.get(batch_id) or {}
+                ordered = _ordered_batch_rows(
+                    group, batch.get("current_session_id") or "",
+                )
+                total = len(ordered)
+                for position, item in enumerate(ordered, 1):
+                    batch_positions[item["id"]] = (position, total)
+            rows = conn.execute(
+                "SELECT * FROM wb_conflict_session WHERE ? OR archived=0",
+                (include_archived,),
+            ).fetchall()
             sessions = []
             for r in rows:
                 row = dict(r)
-                if not row["batch_id"]:
-                    row.pop("batch_total")
-                    row.pop("batch_position")
+                if row["batch_id"]:
+                    row["batch_position"], row["batch_total"] = batch_positions.get(
+                        row["id"], (0, 0),
+                    )
                 item = _session(conn, row["id"], loaded=row, batches=batches)
                 if item:
                     sessions.append(item)
+            sessions.sort(
+                key=lambda item: (
+                    str(item.get("updated") or ""),
+                    str(item.get("created") or ""),
+                    str(item.get("id") or ""),
+                ),
+                reverse=True,
+            )
+            sessions.sort(key=lambda item: (
+                (0, number) if (number := _pr_number(item.get("pr_number"))) else (1, 0)
+            ))
             return {"sessions": sessions}
 
     def cleanup_abandoned(db, sid, batch_id, confirmation_token=""):
@@ -4560,6 +4669,7 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
         for number in body.pr_numbers:
             if isinstance(number, int) and number > 0 and number not in numbers:
                 numbers.append(number)
+        numbers.sort()
         if not numbers and not body.watch_new_prs:
             raise HTTPException(422, "请至少选择一个远端开放 PR，或开启持续发现新 PR。")
         with connect() as conn:
@@ -4628,13 +4738,13 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                     workspace,
                     cfg=cfg,
                 )
-                session_ids = [
-                    row[0] for row in conn.execute(
-                        "SELECT id FROM wb_conflict_session WHERE batch_id=? "
-                        "ORDER BY batch_order,created,id",
-                        (batch_id,),
-                    ).fetchall()
-                ]
+            session_ids = [
+                row[0] for row in conn.execute(
+                    "SELECT id FROM wb_conflict_session WHERE batch_id=? "
+                    "ORDER BY batch_order,created,id",
+                    (batch_id,),
+                ).fetchall()
+            ]
             first_id = session_ids[0] if session_ids else ""
             conn.execute(
                 "UPDATE wb_conflict_batch SET current_session_id=?,updated=? WHERE id=?",
@@ -4665,6 +4775,7 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
         for number in body.pr_numbers:
             if isinstance(number, int) and number > 0 and number not in numbers:
                 numbers.append(number)
+        numbers.sort()
         if not numbers:
             raise HTTPException(422, "请至少选择一个远端开放 PR。")
         with connect() as conn:
@@ -4738,10 +4849,21 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                 )
                 added_ids.append(session_id)
                 known.add(number)
+            _normalize_batch_order(conn, batch_id)
             if added_ids:
                 current_id = batch.get("current_session_id") or ""
                 if batch["status"] == "completed" or (not current_id and batch["status"] == "watching"):
-                    current_id = added_ids[0]
+                    next_row = conn.execute(
+                        """SELECT id FROM wb_conflict_session
+                           WHERE batch_id=? AND archived=0
+                             AND status NOT IN (
+                                 'merged','completed','merged_cleaned','skipped','cancelled'
+                             )
+                             AND COALESCE(pr_state,'')!='merged'
+                           ORDER BY batch_order,created,id LIMIT 1""",
+                        (batch_id,),
+                    ).fetchone()
+                    current_id = next_row[0] if next_row else ""
                     conn.execute(
                         "UPDATE wb_conflict_batch SET status='processing',current_session_id=?,"
                         "last_error='',updated=? WHERE id=?",
@@ -4880,6 +5002,7 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                            WHERE batch_id=? AND batch_order>?""",
                         (now, batch_id, target_order),
                     )
+                    _normalize_batch_order(conn, batch_id)
                     conn.execute(
                         """INSERT INTO wb_conflict_batch_removed(
                                batch_id,pr_number,session_id,removed_at
@@ -5129,7 +5252,7 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                 sessions,
                 key=lambda item: (
                     item.get("batch", {}).get("created") or "",
-                    int(item.get("batch_order") or 0),
+                    int(item.get("batch_position") or item.get("batch_order") or 0),
                     str(item.get("created") or ""),
                 ),
             ),
@@ -5407,6 +5530,7 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                 conn.commit()
             conn.execute("BEGIN IMMEDIATE")
             if batch_id:
+                _normalize_batch_order(conn, batch_id)
                 remaining = conn.execute("SELECT id,status FROM wb_conflict_session WHERE batch_id=? AND id!=? ORDER BY batch_order", (batch_id, session_id)).fetchall()
                 batch = conn.execute("SELECT current_session_id FROM wb_conflict_batch WHERE id=?", (batch_id,)).fetchone()
                 if batch and batch[0] == session_id:
@@ -5421,6 +5545,8 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                 conn.execute(f"DELETE FROM {table} WHERE session_id=?", (session_id,))
             _release_repo_turn(conn, session_id)
             conn.execute("DELETE FROM wb_conflict_session WHERE id=?", (session_id,))
+            if batch_id and remaining:
+                _normalize_batch_order(conn, batch_id)
             conn.execute(
                 "UPDATE wb_conflict_session SET turn_waiting_for='' WHERE turn_waiting_for=?",
                 (session_id,),

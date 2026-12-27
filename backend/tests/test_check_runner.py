@@ -10,6 +10,14 @@ import pytest
 import check_runner
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _leave_check_temps_removable(tmp_path_factory):
+    """Keep pytest temps deletable by older runners after Windows Git tests."""
+    yield
+    if os.name == "nt":
+        check_runner._make_tree_writable(tmp_path_factory.getbasetemp())
+
+
 def test_tap_capture_keeps_only_executed_passed_nodes():
     capture = check_runner._TailCapture(io.BytesIO(
         b"TAP version 13\n"
@@ -65,6 +73,18 @@ def test_describe_and_test_passes_from_commit_copy(repo, tmp_path):
     assert result["exit_code"] == 0 and "1 passed" in result["output"]
     assert result["cwd"] and not Path(result["cwd"]).exists()
     assert list(tmp_path.glob("flowpilot-check-*")) == []
+
+
+def test_cleanup_removes_readonly_files_left_in_check_copy(repo):
+    revision = commit(repo)
+    item = python_item(
+        "import os; f = open('locked.txt', 'w'); f.write('x'); f.close(); "
+        "os.chmod('locked.txt', 0o444)",
+        kind="build",
+    )
+    result = check_runner.run(str(repo), revision, item, check_runner.describe(item))
+    assert result["status"] == "passed", result
+    assert not Path(result["cwd"]).parent.exists()
 
 
 def test_describe_never_launches_program(monkeypatch):

@@ -1152,6 +1152,7 @@ export function createMainAgents(React, glass, Choice) {
 
   const CHAT_ICON = ['M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z']
   const MORE_ICON = ['M5 12h.01', 'M12 12h.01', 'M19 12h.01']
+  const TRASH_ICON = ['M4 7h16', 'M9 7V4h6v3', 'M6 7l1 13h10l1-13', 'M10 11v5', 'M14 11v5']
   const FOLDER_ICON = ['M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z']
   const DOC_ICON = ['M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z', 'M14 3v5h5', 'M9 13h6', 'M9 17h4']
   const CLIP_ICON = ['M21.4 11.05l-9.19 9.19a5 5 0 0 1-7.07-7.07l9.19-9.19a3.5 3.5 0 0 1 4.95 4.95l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48']
@@ -1276,7 +1277,8 @@ export function createMainAgents(React, glass, Choice) {
         onRules && h(Button, {type:'button', size:'sm', onClick:onRules}, '管理执行器规则')),
       !options.length
         ? h('div', {className:'ma-setup-none'}, '还没有执行器。请先在规则页添加本机 CLI。')
-        : h('div', {className:'ma-setup-grid'},
+        : h(React.Fragment, null,
+            h('div', {className:'ma-setup-grid'},
             h('div', {className:'ma-pick-list', role:'group', 'aria-label':'选择主执行器'},
               ...options.map(item => h('button', {
                 key:`${item.kind}:${item.id}`, type:'button', className:'ma-pick', disabled:!!saving || !item.available,
@@ -1306,13 +1308,13 @@ export function createMainAgents(React, glass, Choice) {
                     value:apiModel, onValueChange:value=>{setPicked(selected);setDraft({model:value,effort:''})}})),
               isCli && selected.supports_reasoning_effort && h('label', {className:'ma-field'}, h('span', {className:'ma-field-label'}, '思考强度'),
                 h(Choice, {items:[{value:'',label:'跟随 CLI 默认'}, ...(selected.reasoning_efforts || []).map(value=>({value,label:value}))],
-                  'aria-label':'选择思考强度',value:effort,onValueChange:value=>{setPicked(selected);setDraft({model,effort:value})}})),
-              h('div', {className:'ma-setup-confirm'},
-                h('p', null, '只对本会话生效，发送消息后才开始执行。'),
-                h(Button, {type:'button',variant:'filled',onClick:confirm,
-                  disabled: !!saving || (!unchanged && (disabled || !selected.available || (!isCli && !apiModel)))},
-                  saving ? '保存中…' : unchanged ? '返回对话' : '确认并进入对话')))
-            : h('div',{className:'ma-setup-none'},'暂无可用执行器，请在规则页检查启用状态和认证配置。')))
+                  'aria-label':'选择思考强度',value:effort,onValueChange:value=>{setPicked(selected);setDraft({model,effort:value})}})))
+            : h('div',{className:'ma-setup-none'},'暂无可用执行器，请在规则页检查启用状态和认证配置。')),
+            selected && h('div', {className:'ma-setup-confirm'},
+              h('p', null, '只对本会话生效，发送消息后才开始执行。'),
+              h(Button, {type:'button',variant:'filled',onClick:confirm,
+                disabled: !!saving || (!unchanged && (disabled || !selected.available || (!isCli && !apiModel)))},
+                saving ? '保存中…' : unchanged ? '返回对话' : '确认并进入对话'))))
   }
 
   function TaskTrace({agentId, task, messages, close, onPreview}) {
@@ -3882,11 +3884,14 @@ export function createMainAgents(React, glass, Choice) {
           items: viewSwitchItems,
           value:view,onValueChange:changeView,'aria-label':'主 Agent 页面',
         }),
-        view === 'conversation' && selected && !archived && h('button', {
-          type: 'button', className: 'ma-icon-btn', 'aria-label': '侧边聊天',
+        selected && !archived && h('button', {
+          type: 'button', className: 'ma-icon-btn ma-side-chat-toggle', 'aria-label': '侧边聊天',
           'aria-controls': 'main-agent-side-chat',
           'aria-pressed': sideChatOpen,
-          disabled: !sideChatAvailable,
+          'aria-hidden': view === 'conversation' ? undefined : true,
+          tabIndex: view === 'conversation' ? 0 : -1,
+          style: {visibility: view === 'conversation' ? 'visible' : 'hidden'},
+          disabled: view !== 'conversation' || !sideChatAvailable,
           title: sideChatAvailable
             ? '在主对话右侧打开或收起侧边聊天'
             : '侧边聊天需要可用且绑定工作树的 CLI 主 Agent',
@@ -3912,7 +3917,7 @@ export function createMainAgents(React, glass, Choice) {
             h('p', null, `${showArchived ? archivedCount : activeCount} 个${showArchived ? '已归档会话' : '会话'}${activeAgents ? ` · ${activeAgents} 个执行中` : ''}`)),
           h('div', {className: 'ma-roster-head-tools'},
             h('details', {className: 'ma-roster-more', ref: rosterMoreRef},
-              h('summary', {'aria-label': '更多操作', title: '更多操作'}, Icon(MORE_ICON)),
+              h('summary', {'aria-label': '批量清理', title: '批量清理已完成的工作树与对话'}, Icon(TRASH_ICON)),
               h('div', {className: 'ma-head-more-menu'},
                 h('button', {
                   type: 'button',
@@ -4007,6 +4012,8 @@ export function createMainAgents(React, glass, Choice) {
               : h('div', {className: 'ma-empty'},
                   showArchived ? '暂无已归档会话' : '暂无会话'))),
 
+      (selected || view === 'collab') && sessionHead,
+
       trace && h(TaskTrace, {
         key: trace.id,
         task: trace,
@@ -4018,7 +4025,6 @@ export function createMainAgents(React, glass, Choice) {
       h('main', {className: 'ma-workspace', hidden: Boolean(trace)},
         view === 'collab'
           ? h(React.Fragment, null,
-              sessionHead,
               h(CollabWorkbenchView, {
                 currentAgentId: selectedId,
                 onOpenMainAgent: (agentId, configured = true) => {
@@ -4067,7 +4073,6 @@ export function createMainAgents(React, glass, Choice) {
                   !showArchived && onOpenKanban && h(Button, {type:'button',variant:'filled',onClick:onOpenKanban}, '打开需求看板'),
                   h(Button, {type:'button',variant:'outline',onClick:()=>changeView('collab')}, '打开协作工作台'))))
           : h(React.Fragment, null,
-              sessionHead,
               selected.can_cleanup && h('section', {className: 'ma-panel ma-release'},
                 h('div', null, h('strong', null, '已完成工作树'),
                   h('p', null, '清除后移除目录及 Git 工作树登记，删除全部本地内容，保留 Git 分支。')),
