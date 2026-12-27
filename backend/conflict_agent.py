@@ -1544,6 +1544,46 @@ def _discover_batch_pulls(conn, batch, workspace, *, cfg=None):
         raise
 
 
+def _preserve_reused_conflict_progress(conn, session):
+    report = triage.load(conn, session["id"], session["repo_root"])
+    if not report or not report.get("resolved") or not report.get("tree"):
+        return False
+    worktree = Path(session["worktree_path"])
+    operation = git_tree._operation_blocker(worktree)
+    if operation not in ("", "合并"):
+        return False
+    if git_tree._text(git_tree._run(
+            worktree, ["diff", "--name-only", "--diff-filter=U", "-z"], check=False,
+    )).strip():
+        return False
+    if git_tree._text(
+            git_tree._run(worktree, ["diff", "--name-only"], check=False),
+    ).strip():
+        return False
+    tracked = git_tree._text(git_tree._run(
+        worktree, ["status", "--porcelain", "--untracked-files=no"], check=False,
+    )).strip()
+    if not tracked and operation != "合并":
+        return False
+    if git_tree._text(
+            git_tree._run(worktree, ["write-tree"], check=False),
+    ).strip() != report["tree"]:
+        return False
+    before = git_tree._text(git_tree._run(
+        worktree, ["rev-parse", "--short=12", "HEAD"], check=False,
+    )).strip()
+    triage.commit(session, report["tree"], auto_push=False)
+    after = git_tree._text(git_tree._run(
+        worktree, ["rev-parse", "--short=12", "HEAD"], check=False,
+    )).strip()
+    _add_event(
+        conn, session["id"], "progress", "已保存上次冲突处理进度",
+        f"重试前已将上次暂存的处理结果提交到本地冲突分支（{before} → {after}），"
+        "继续基于最新目标分支验证。",
+    )
+    return True
+
+
 def _ensure_remote_worktree(conn, session, *, refresh=False):
     if session.get("source_kind") != "github_pr":
         return session
@@ -1584,6 +1624,8 @@ def _ensure_remote_worktree(conn, session, *, refresh=False):
                 tip,
                 git_tree._branch_tip(root, session["branch"])[1],
             )):
+        if git_tree._status(root, session["worktree_path"]):
+            _preserve_reused_conflict_progress(conn, session)
         conn.execute(
             """UPDATE wb_conflict_session
                SET pr_head_sha=?,worktree_deleted=0,cleanup_state='retained',cleanup_reason='',updated=?
