@@ -13,6 +13,7 @@ import {
   conflictPrDetailTarget,
   conflictPrMergeReady,
   conflictWorktreeState,
+  conflictWorktreeDeleteConfirmation,
   prHeadLabel,
 } from './dist/conflict-agent.js'
 import {compactConflictEvents, conflictProgress, conflictReviewable, conflictReviewQueue, createConflictFeedback} from './dist/conflict-chat.js'
@@ -397,6 +398,120 @@ test('未开启自动清理时已合并 PR 仍可从工作树卡片手动清理'
   await pending
   await page.draw()
   assert.deepEqual(calls, [['/conflict-agents/sessions/one/complete', 'POST']])
+})
+
+test('冲突工作树删除提示只接受带一次性令牌的结构化确认', () => {
+  const detail = {
+    code: 'worktree_delete_confirmation_required',
+    confirmation: {token: 'scope-token', message: '检测到未跟踪内容。'},
+  }
+  assert.equal(conflictWorktreeDeleteConfirmation(detail), detail)
+  assert.equal(conflictWorktreeDeleteConfirmation({
+    code: 'worktree_delete_confirmation_required', confirmation: {message: '缺少令牌'},
+  }), null)
+  assert.equal(conflictWorktreeDeleteConfirmation({message: '普通错误'}), null)
+})
+
+test('冲突工作树确认清理范围后携带令牌直接删除', async t => {
+  const calls = []
+  const confirmation = {
+    code: 'worktree_delete_confirmation_required',
+    message: '检测到未跟踪或忽略内容，继续后将一并清理。',
+    requires_confirmation: true,
+    confirmation: {
+      token: 'scope-token',
+      message: '检测到工作树中有未跟踪或忽略内容。继续后将一并清理：\n'
+        + '- frontend/dist/workbench/\n'
+        + '删除工作树后将无法通过 Git 恢复。',
+    },
+  }
+  const session = {
+    id: 'one', source_kind: 'github_pr', pr_number: 8,
+    status: 'merged', pr_state: 'merged',
+    worktree_path: 'D:/worktrees/pr-8', worktree_exists: true,
+    batch: {id: 'done', status: 'completed', merge_mode: 'manual'},
+    base_branch: 'main',
+  }
+  const page = batchPage((path, options) => {
+    if (options?.method === 'POST') {
+      calls.push(JSON.parse(options.body))
+      if (calls.length === 1) {
+        return Promise.reject(Object.assign(new Error(confirmation.message), {
+          status: 409, detail: confirmation,
+        }))
+      }
+      return {session, worktree_cleanup: {deleted: true}}
+    }
+    return {session}
+  }, 'one', 'D:/项目 A', [session])
+  t.after(page.close)
+  await page.draw()
+  const pending = page.button('清理 PR 工作树').onClick()
+  await page.draw()
+  page.nodes().find(node => node.props?.open && node.props?.onConfirm).props.onConfirm()
+  await new Promise(resolve => setImmediate(resolve))
+  await page.draw()
+  const scopeDialog = page.nodes().find(node =>
+    node.props?.open && node.props?.title === '确认清理并删除工作树')
+  assert.match(scopeDialog.props.message, /frontend\/dist\/workbench/)
+  assert.match(scopeDialog.props.message, /无法通过 Git 恢复/)
+  scopeDialog.props.onConfirm()
+  await pending
+  await page.draw()
+  assert.deepEqual(calls, [
+    {force: false, confirmation_token: ''},
+    {force: false, confirmation_token: 'scope-token'},
+  ])
+})
+
+test('删除冲突对话收到清理范围确认后直接删除会话和工作树', async t => {
+  const deletes = []
+  const confirmation = {
+    code: 'worktree_delete_confirmation_required',
+    message: '检测到未跟踪或忽略内容，继续后将一并清理。',
+    requires_confirmation: true,
+    confirmation: {
+      token: 'scope-token',
+      message: '检测到工作树中有未跟踪或忽略内容。继续后将一并清理：\n'
+        + '- frontend/dist/workbench/\n'
+        + '删除工作树后将无法通过 Git 恢复。',
+    },
+  }
+  const session = {
+    id: 'one', source_kind: 'github_pr', pr_number: 8,
+    status: 'ready', pr_state: 'open',
+    worktree_path: 'D:/worktrees/pr-8', worktree_exists: true,
+    base_branch: 'main',
+  }
+  const page = batchPage((path, options) => {
+    if (options?.method === 'DELETE') {
+      deletes.push(path)
+      if (deletes.length === 1) {
+        return Promise.reject(Object.assign(new Error(confirmation.message), {
+          status: 409, detail: confirmation,
+        }))
+      }
+      return {deleted: true, session_id: 'one'}
+    }
+    return path.startsWith('/conflict-agents/pulls') ? {pulls: []} : {session}
+  }, 'one', 'D:/项目 A', [session])
+  t.after(page.close)
+  await page.draw()
+  const pending = page.button('删除对话').onClick()
+  await page.draw()
+  page.nodes().find(node => node.props?.open && node.props?.onConfirm).props.onConfirm()
+  await new Promise(resolve => setImmediate(resolve))
+  await page.draw()
+  const scopeDialog = page.nodes().find(node =>
+    node.props?.open && node.props?.title === '确认清理并删除工作树')
+  assert.match(scopeDialog.props.message, /frontend\/dist\/workbench/)
+  scopeDialog.props.onConfirm()
+  await pending
+  await page.draw()
+  assert.deepEqual(deletes, [
+    '/conflict-agents/sessions/one',
+    '/conflict-agents/sessions/one?confirmation_token=scope-token',
+  ])
 })
 
 test('一句话只预览当前项目开放的 main PR，保留指定顺序并拒绝不明确的范围', () => {
