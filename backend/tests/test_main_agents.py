@@ -87,6 +87,18 @@ def test_development_rules_require_project_local_acceptance_samples():
     assert "### 动手试试" not in rules
 
 
+def test_development_rules_require_manual_trial_command_for_ui_changes():
+    rules = main_agents.DEVELOPMENT_RULES
+    assert "涉及页面或交互的改动" in rules
+    assert "单独一行" in rules
+    assert "手动试用" in rules
+    assert r".\.venv\Scripts\python.exe desktop\host.py" in rules
+    assert "预期变化" in rules
+    assert "验收用例命令" in rules
+    assert "dev.ps1" in rules
+    assert "仅作备选" in rules
+
+
 def test_deepseek_setup(tmp_path, monkeypatch):
     client, database = service(tmp_path)
     profile = dict(id="custom-ds", name="百炼", protocol="openai", custom=True,
