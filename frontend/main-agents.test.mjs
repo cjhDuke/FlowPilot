@@ -20,6 +20,7 @@ import {
   isCompletedConversation,
   isCompletedWorkspace,
   mergeAgentList,
+  mergeSelectedAgent,
   nextSelectionAfterListChange,
   orderAgentsForDisplay,
   orderMessagesChronologically,
@@ -227,8 +228,10 @@ test('子任务类型标签使用后端标题，并在缺失、未知和空白�
   const collab = readFileSync(new URL('./collab-flow/index.jsx', import.meta.url), 'utf8')
   assert.match(source, /function SubtaskStatusEvent[\s\S]*?className: 'ma-subtask-type'/)
   assert.match(source, /className: 'ma-child-header'[\s\S]*?className: 'ma-subtask-type'/)
+  assert.match(source, /className: 'ma-child-heading'[\s\S]*?h\('h2'[\s\S]*?className: 'ma-subtask-type'/)
   assert.match(source, /className: 'ma-child-link'[\s\S]*?className: 'ma-subtask-type'/)
   assert.match(css, /\.ma-subtask-type/)
+  assert.match(css, /\.ma-child-heading\s*\{[^}]*display:\s*flex/)
   assert.match(nodes, /subtaskTypeLabel\(task\)/)
   assert.match(nodes, /className="fw-type-pill" title=\{typeLabel\}>\{typeLabel\}/)
   assert.match(collab, /\['任务类型', subtaskTypeLabel\(item\)\]/)
@@ -241,6 +244,13 @@ test('子任务类型标签使用后端标题，并在缺失、未知和空白�
   assert.equal(overview.nodes[0].data.agent.context_packet.tasks[0].task_title, '代码调研')
   assert.equal(focused.nodes.find(node => node.type === 'subAgentNode').data.task.task_title, '代码调研')
   assert.equal(expanded.nodes.find(node => node.type === 'subAgentNode').data.task.task_type, 'code_research')
+})
+
+test('主 Agent 卡片保持拉伸布局并限制长分支文字宽度', () => {
+  const css = readFileSync(new URL('./dist/main-agents.css', import.meta.url), 'utf8')
+  assert.match(css, /\.fp-shell \.ma-agent-open\s*\{[^}]*display:\s*flex[^}]*flex-direction:\s*column[^}]*align-items:\s*stretch[^}]*justify-content:\s*flex-start/)
+  assert.match(css, /\.ma-agent-item-meta \.ma-agent-branch\s*\{[^}]*max-width:\s*100%[^}]*overflow:\s*hidden/)
+  assert.match(css, /\.ma-agent-item-meta \.ma-agent-executor\s*\{[^}]*min-width:\s*0[^}]*text-overflow:\s*ellipsis/)
 })
 
 test('子 Agent 会话同步工具调用与返回输出，并在进入后直接展示执行时间线', () => {
@@ -368,6 +378,32 @@ test('协作工作台子 Agent 可进入主 Agent 子会话查看执行过程', 
   assert.match(source, /pendingTraceRef\.current = String\(taskId\)/)
   assert.match(collab, /parentAgent: node\.data\?\.parentAgent/)
   assert.match(collab, /进入子会话/)
+})
+
+test('列表与时间线乱序返回时使用较新的会话状态，保留消息和列表摘要', () => {
+  const queued = {id: 'a', state_revision: 1, status: 'queued', run_status: 'queued', queue_status: 'queued', last_message: {}}
+  const running = {id: 'a', state_revision: 2, status: 'running', run_status: 'starting', messages: []}
+  const selected = mergeSelectedAgent(queued, running)
+  assert.equal(activityOf(selected).label, '执行中')
+  assert.equal(runStatusOf(selected).label, '启动中')
+  assert.equal(selected.last_message, queued.last_message)
+  const retry = mergeSelectedAgent({...queued, state_revision: 3}, running)
+  assert.equal(activityOf(retry).label, '排队中')
+  assert.equal(retry.messages, running.messages)
+  assert.equal(activityOf(mergeSelectedAgent(queued, {...running, state_revision: 4, status: 'error', run_status: 'failed'})).busy, false)
+  const same = mergeSelectedAgent({...queued, queue_status: 'running'}, {id: 'a', state_revision: 1, status: 'queued'})
+  assert.equal(activityOf(same).key, 'running')
+})
+
+test('调度已启动或主会话已执行时清除滞后的排队提示', () => {
+  for (const agent of [
+    {status: 'queued', run_status: 'queued', queue_status: 'running'},
+    {status: 'running', run_status: 'waiting_tasks', queue_status: 'queued'},
+    {status: 'queued', run_status: 'running', queue_status: 'queued'},
+  ]) {
+    assert.equal(activityOf(agent).key, 'running')
+    assert.notEqual(runStatusOf(agent).label, '排队中')
+  }
 })
 
 test('左侧状态、输入区提示与队列状态保持一致', () => {

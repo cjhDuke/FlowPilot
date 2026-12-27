@@ -719,6 +719,23 @@ const RUN_STATUS = {
   failed: {label: '失败', tone: 'error'},
 }
 
+export function mergeSelectedAgent(list, detail) {
+  if (!list || !detail) return detail || list
+  if (list.id !== detail.id) return list
+  const selected = {...list, ...detail}
+  // The timeline and list poll independently. Queue metadata belongs to the list snapshot.
+  if (list.state_revision > detail.state_revision) {
+    for (const key of ['state_revision', 'status', 'run_status', 'queue_id', 'run_started', 'run_finished', 'last_error']) {
+      selected[key] = list[key]
+    }
+  } else if (detail.state_revision > list.state_revision) {
+    selected.queue_status = ''
+  }
+  return selected
+}
+
+const RUNNING_PHASES = new Set(['starting', 'dispatching', 'waiting_tasks', 'summarizing', 'running'])
+
 export function runStatusOf(agent) {
   const queueStatus = agent?.queue_status || ''
   const runStatus = agent?.run_status || ''
@@ -729,8 +746,8 @@ export function runStatusOf(agent) {
     if (['cancelled', 'stopped_dispatch'].includes(queueStatus)) return RUN_STATUS.cancelled
     return RUN_STATUS.failed
   }
-  if (queueStatus === 'queued' && !['running', 'cancelling'].includes(runStatus)) return RUN_STATUS.queued
-  if (queueStatus === 'running' && (!runStatus || ['idle', 'queued'].includes(runStatus))) return RUN_STATUS.running
+  if ((queueStatus === 'running' || status === 'running') && (!runStatus || ['idle', 'queued'].includes(runStatus))) return RUN_STATUS.running
+  if (queueStatus === 'queued' && !RUNNING_PHASES.has(runStatus) && runStatus !== 'cancelling') return RUN_STATUS.queued
   if (!runStatus && status === 'queued') return RUN_STATUS.queued
   return RUN_STATUS[runStatus] || {label: runStatus || '未运行', tone: 'idle'}
 }
@@ -756,11 +773,11 @@ export function activityOf(agent) {
   if (queueStatus && QUEUE_TERMINAL_VIEW[queueStatus] && ['queued', 'running'].includes(status)) {
     return {...QUEUE_TERMINAL_VIEW[queueStatus], busy: false, cancelling: false}
   }
+  if (queueStatus === 'running' || status === 'running' || (status === 'queued' && RUNNING_PHASES.has(runStatus))) {
+    return {key: 'running', busy: true, cancelling: false, label: '执行中', tone: 'busy', hint: '主 Agent 正在处理任务'}
+  }
   if (queueStatus === 'queued' || status === 'queued') {
     return {key: 'queued', busy: true, cancelling: false, label: '排队中', tone: 'busy', hint: '已进入执行队列，等待空闲执行位'}
-  }
-  if (queueStatus === 'running' || status === 'running') {
-    return {key: 'running', busy: true, cancelling: false, label: '执行中', tone: 'busy', hint: '主 Agent 正在处理任务'}
   }
   const badge = statusOf(agent)
   return {key: status || 'idle', busy: false, cancelling: false, label: badge.label, tone: badge.tone, hint: ''}
@@ -1129,6 +1146,7 @@ export function createMainAgents(React, glass, Choice) {
 
   function AgentListItem({
     agent,
+    statusAgent = agent,
     active,
     archived,
     actionBusy,
@@ -1141,7 +1159,7 @@ export function createMainAgents(React, glass, Choice) {
     onClearWorkspace,
     onClearConversation,
   }) {
-    const executing = activityOf(agent).busy
+    const executing = activityOf(statusAgent).busy
     const disabled = executing || Boolean(actionBusy) || Boolean(clearing)
     const previewText = agent.last_message?.content
       ? (agent.last_message.role === 'tool' ? '工具执行记录' :
@@ -1160,7 +1178,7 @@ export function createMainAgents(React, glass, Choice) {
       },
         h('span', {className: 'ma-agent-item-top'},
           h('strong', {className: 'ma-agent-item-title', title:agent.requirement_title}, agent.requirement_title),
-          h(StatusBadge, {agent, archived})),
+          h(StatusBadge, {agent: statusAgent, archived})),
         h('span', {className: 'ma-agent-item-meta'},
           agent.branch && h('span', {className: 'ma-agent-branch', title:agent.worktree_path}, agent.branch),
           agent.executor_kind && h('span', {className: 'ma-agent-executor', title:executorSummary(agent)}, executorSummary(agent)),
@@ -1380,8 +1398,9 @@ export function createMainAgents(React, glass, Choice) {
     return h('main', {className: 'ma-workspace ma-child-thread', 'aria-label': '子 Agent 会话'},
       h('header', {className: 'ma-child-header'},
         h(Button, {type: 'button', size: 'sm', onClick: close}, '← 返回主会话'),
-        h('h2', null, snapshot.title),
-        h('span', {className: 'ma-subtask-type', title: typeLabel}, typeLabel),
+        h('div', {className: 'ma-child-heading'},
+          h('h2', null, snapshot.title),
+          h('span', {className: 'ma-subtask-type', title: typeLabel}, typeLabel)),
         h(StatusBadge, {agent: snapshot})),
       h('section', {className: 'ma-panel ma-chat-panel'},
         h('div', {className: 'ma-child-meta'},
@@ -3642,9 +3661,7 @@ export function createMainAgents(React, glass, Choice) {
     }
 
     const listSelected = agents.find(agent => agent.id === selectedId)
-    const selected = detail?.id === selectedId
-      ? (listSelected ? {...listSelected, ...detail} : detail)
-      : listSelected
+    const selected = mergeSelectedAgent(listSelected, detail?.id === selectedId ? detail : null)
     const selectedActivity = activityOf(selected)
     const busy = selectedActivity.busy
     const cancellingNow = cancelling || selectedActivity.cancelling
@@ -3874,6 +3891,7 @@ export function createMainAgents(React, glass, Choice) {
               ? visibleAgents.map(agent => h('div', {key: agent.id, style: {flexShrink: 0}},
                 h(AgentListItem, {
                   agent,
+                  statusAgent: agent.id === selectedId ? selected : agent,
                   active: agent.id === selectedId,
                   archived: showArchived,
                   preview: previewPromptFor(agent.id),
