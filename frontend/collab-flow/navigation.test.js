@@ -1,10 +1,22 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { join } from 'node:path'
+import { existsSync } from 'node:fs'
+import { join, parse } from 'node:path'
 import { chromium } from 'playwright-core'
 
+function installedEdge() {
+  if (process.platform !== 'win32') return ''
+  const drive = parse(process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows').root
+  return [
+    join(drive, 'Program Files (x86)', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    join(drive, 'Program Files', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    process.env.LOCALAPPDATA && join(process.env.LOCALAPPDATA, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+  ].find(path => path && existsSync(path)) || ''
+}
+
 test('协作工作台聚焦、对话与返回保留原总览', async t => {
-  const browser = await chromium.launch({ channel: 'msedge' })
+  const edgePath = installedEdge()
+  const browser = await chromium.launch(edgePath ? { executablePath: edgePath } : { channel: 'msedge' })
   t.after(() => browser.close())
   const page = await browser.newPage({ viewport: { width: 1100, height: 800 } })
   page.setDefaultTimeout(4500)

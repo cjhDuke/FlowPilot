@@ -14,8 +14,9 @@ def _write(root, name, content):
     (root / name).write_text(content, encoding="utf-8")
 
 
-def _case_verify_environment(tmp_path, monkeypatch, *, groups, results, report=None):
+def _case_verify_environment(tmp_path, monkeypatch, *, groups, results, report=None, commands=None):
     base, head, tree = "b" * 40, "h" * 40, "t" * 40
+    commands = commands or []
     calls = []
 
     def git(path, *args):
@@ -46,8 +47,8 @@ def _case_verify_environment(tmp_path, monkeypatch, *, groups, results, report=N
             case["id"]
             for group in groups for case in group["cases"]
             if case.get("required")
-        ],
-        "commands": [],
+        ] + [item["id"] for item in commands],
+        "commands": commands,
         "scope": "affected_modules",
         "summary": "按 Agent 清单执行",
         "limitations": [],
@@ -80,6 +81,52 @@ def _case_verify_environment(tmp_path, monkeypatch, *, groups, results, report=N
         )
 
     return current, calls, verify, tree
+
+
+def test_case_triage_runs_windows_npm_command_through_node(tmp_path, monkeypatch):
+    node_root = tmp_path / "nodejs"
+    script = node_root / "node_modules/npm/bin/npm-cli.js"
+    script.parent.mkdir(parents=True)
+    script.write_text("", encoding="utf-8")
+    node = node_root / "node.exe"
+    node.write_bytes(b"")
+    npm = tmp_path / "shims/npm.cmd"
+    npm.parent.mkdir(parents=True)
+    npm.write_text("", encoding="utf-8")
+    (npm.parent / "npm").write_text("", encoding="utf-8")
+    which = triage.shutil.which
+    monkeypatch.setattr(triage.shutil, "which", lambda name, **kw: (
+        str(npm.parent / "npm") if name == "npm" else
+        str(npm) if name in {"npm.cmd", "npm.bat", "npm.ps1"} else
+        str(node) if name == "node" else which(name, **kw)
+    ))
+    command = {
+        "id": "command::npm run build",
+        "kind": "command",
+        "argv": ["npm", "run", "build"],
+        "purpose": "build",
+        "label": "构建协作流资源",
+        "reason": "缺少对应测试",
+        "limitation": "未覆盖运行时行为",
+    }
+    report, calls, verify, tree = _case_verify_environment(
+        tmp_path,
+        monkeypatch,
+        groups=[],
+        commands=[command],
+        results={"build · 构建协作流资源": {
+            "status": "passed",
+            "reason": "构建命令成功退出。",
+            "output": "",
+            "timed_out": False,
+            "completed_cases": 1,
+            "elapsed_seconds": 1,
+            "passed_cases": [],
+        }},
+    )
+    assert verify() == tree
+    assert calls == [["node", str(script), "run", "build"]]
+    assert report["tests"][0]["command"] == ["npm", "run", "build"]
 
 
 def _case_group(file, kind, cases):

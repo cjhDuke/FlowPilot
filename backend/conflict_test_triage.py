@@ -46,14 +46,34 @@ def prepare(session):
     return {"base": base, "head": head, "conflicts": conflicts, "status": "resolving", "tests": []}
 
 
-def _npm_test():
+def _npm_command(argv):
     # The runner rejects Windows batch wrappers. Invoke npm's Node entry point directly.
-    npm = shutil.which("npm")
-    if npm and Path(npm).suffix.lower() == ".cmd":
-        script = Path(npm).parent / "node_modules/npm/bin/npm-cli.js"
-        if script.is_file():
-            return ["node", str(script), "test"]
-    return ["npm", "test"]
+    if not argv or Path(argv[0]).stem.casefold() != "npm":
+        return argv
+    found = [
+        path for name in ("npm", "npm.cmd", "npm.bat", "npm.ps1")
+        if (path := shutil.which(name))
+    ]
+    npm = next((
+        path for path in found
+        if Path(path).suffix.lower() in {".cmd", ".bat", ".ps1"}
+    ), found[0] if found else "")
+    if npm and Path(npm).suffix.lower() in {"", ".cmd", ".bat", ".ps1"}:
+        roots = [Path(npm).parent]
+        node = shutil.which("node")
+        if node:
+            roots.append(Path(node).parent)
+        script = next((
+            candidate for root in roots
+            if (candidate := root / "node_modules/npm/bin/npm-cli.js").is_file()
+        ), None)
+        if script:
+            return ["node", str(script), *argv[1:]]
+    return argv
+
+
+def _npm_test():
+    return _npm_command(["npm", "test"])
 
 
 def _failure_keys(kind, result):
@@ -456,7 +476,7 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
         }
         report["tests"].append(entry)
         jobs.append((entry, {
-            "argv": check["argv"],
+            "argv": _npm_command(check["argv"]),
             "kind": "check",
             "timeout": limits["suite"],
             "required_cases": 1,

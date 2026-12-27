@@ -1,8 +1,19 @@
 const { chromium } = require('playwright-core')
 const { spawn } = require('node:child_process')
 const { once } = require('node:events')
-const { resolve } = require('node:path')
+const { existsSync } = require('node:fs')
+const { join, parse, resolve } = require('node:path')
 const assert = require('node:assert/strict')
+
+function installedEdge() {
+  if (process.platform !== 'win32') return ''
+  const drive = parse(process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows').root
+  return [
+    join(drive, 'Program Files (x86)', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    join(drive, 'Program Files', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    process.env.LOCALAPPDATA && join(process.env.LOCALAPPDATA, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+  ].find(path => path && existsSync(path)) || ''
+}
 
 async function checkWelcome() {
   const root = resolve(__dirname, '..')
@@ -19,7 +30,8 @@ async function checkWelcome() {
       once(server.stdout, 'data').then(([data]) => data.toString().trim()),
       exit.then(() => { throw Error('服务启动失败') })
     ])
-    browser = await chromium.launch({ channel: 'msedge' })
+    const edgePath = installedEdge()
+    browser = await chromium.launch(edgePath ? { executablePath: edgePath } : { channel: 'msedge' })
     const page = await browser.newPage()
     page.setDefaultTimeout(8000)
     await page.goto(url)
