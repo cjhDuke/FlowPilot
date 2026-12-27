@@ -902,6 +902,66 @@ export function outputPageUrl(agentId, reference, offset = 0, limit = 20000) {
     `?offset=${Math.max(0, Number(offset) || 0)}&limit=${Math.max(1, Number(limit) || 20000)}`
 }
 
+export function splitTrialSection(text) {
+  let start = -1
+  let fence = ''
+  for (const line of text.matchAll(/^.*$/gm)) {
+    const value = line[0].trim()
+    if (fence) {
+      if (value.startsWith(fence) && !value.slice(fence.length).replaceAll(fence[0], '')) fence = ''
+      continue
+    }
+    fence = /^(?:`{3,}|~{3,})/.exec(value)?.[0] || ''
+    if (start < 0) {
+      if (/^#{1,3}\s+动手试试$/.test(value)) start = line.index
+    } else if (/^#{1,3}\s/.test(value)) {
+      return section(line.index)
+    }
+  }
+  return start < 0 ? null : section(text.length)
+
+  function section(end) {
+    const trial = text.slice(start, end).trim()
+    if (!trial.includes('\n') || trial.length > 800) return null
+    return {before: text.slice(0, start).trimEnd(), trial, after: text.slice(end).trimStart()}
+  }
+}
+
+export function createMainReply(React, AgentReply = createAgentReply(React)) {
+  const h = React.createElement
+  return function MainReply({message, messages}) {
+    const [open, setOpen] = React.useState(false)
+    const collapse = useJellyCollapse(React, open)
+    const original = message.metadata?.full_reply || message.content
+    const request = messages.slice(0, messages.indexOf(message)).findLast(m => m.role === 'user')
+    const match = request?.content.match(/(?:最多|不超过|限)\s*(\d{1,5})\s*字|(\d{1,5})\s*字(?:以内|之内|以下)/)
+    const limit = Number(match?.[1] || match?.[2]) || 800
+    const trial = React.useMemo(() => splitTrialSection(original), [original])
+    function report(text, parts) {
+      if (!parts) return h(AgentReply, {text})
+      return h(React.Fragment, null,
+        parts.before && h(AgentReply, {text: parts.before}),
+        h('section', {className:'ma-trial', 'aria-label':'动手试试'}, h(AgentReply, {text: parts.trial})),
+        parts.after && h(AgentReply, {text: parts.after}))
+    }
+    if (original.length <= limit && !message.metadata?.full_reply) return report(original, trial)
+    const brief = message.metadata?.full_reply ? message.content : original.slice(0, limit - 1).trimEnd() + '…'
+    const preview = trial && !match && !message.metadata?.full_reply
+      ? {...trial, before: trial.before.length > limit ? brief : trial.before, after: ''}
+      : null
+    return h('div', null,
+      collapse.present
+        ? h('div', {
+            ref: collapse.ref,
+            className: 'fp-jelly-collapse',
+            style: collapse.exiting ? {pointerEvents: 'none'} : undefined,
+          }, report(original, trial))
+        : report(brief, preview),
+      h('button', {type:'button', className:'ma-task-head', 'aria-expanded':open, onClick:()=>setOpen(!open)},
+        open ? '⌄ 收起完整报告' : '› 查看完整报告与证据 · ' + original.length + ' 字'))
+  }
+}
+
 export function createMainAgents(React, glass, Choice) {
   const VirtualRow = createVirtualRow(React)
   const h = React.createElement
@@ -946,26 +1006,7 @@ export function createMainAgents(React, glass, Choice) {
     return ref
   }
 
-  function MainReply({message, messages}) {
-    const [open, setOpen] = useState(false)
-    const collapse = useJellyCollapse(React, open)
-    const original = message.metadata?.full_reply || message.content
-    const request = messages.slice(0, messages.indexOf(message)).findLast(m => m.role === 'user')
-    const match = request?.content.match(/(?:最多|不超过|限)\s*(\d{1,5})\s*字|(\d{1,5})\s*字(?:以内|之内|以下)/)
-    const limit = Number(match?.[1] || match?.[2]) || 800
-    if (original.length <= limit && !message.metadata?.full_reply) return h(AgentReply, {text: original})
-    const brief = message.metadata?.full_reply ? message.content : original.slice(0, limit - 1).trimEnd() + '…'
-    return h('div', null,
-      collapse.present
-        ? h('div', {
-            ref: collapse.ref,
-            className: 'fp-jelly-collapse',
-            style: collapse.exiting ? {pointerEvents: 'none'} : undefined,
-          }, h(AgentReply, {text: original}))
-        : h(AgentReply, {text: brief}),
-      h('button', {type:'button', className:'ma-task-head', 'aria-expanded':open, onClick:()=>setOpen(!open)},
-        open ? '⌄ 收起完整报告' : '› 查看完整报告与证据 · ' + original.length + ' 字'))
-  }
+  const MainReply = createMainReply(React, AgentReply)
 
   function UserInputRequestCard({request, disabled, onAnswer}) {
     const questions = (Array.isArray(request?.questions) ? request.questions : [])
