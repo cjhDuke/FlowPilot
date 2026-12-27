@@ -656,6 +656,14 @@ def test_cancel_watch_completes_idle_watching_batch(
     batch_id = created.json()["batch"]["id"]
     assert created.json()["batch"]["status"] == "watching"
 
+    terminated = client.post(f"{API}/batches/{batch_id}/terminate")
+    assert terminated.status_code == 200, terminated.text
+    assert terminated.json()["batch"]["status"] == "terminated"
+    resumed = client.post(f"{API}/batches/{batch_id}/resume")
+    assert resumed.status_code == 200, resumed.text
+    assert resumed.json()["batch"]["status"] == "watching"
+    assert resumed.json()["session_id"] == ""
+
     cancelled = client.delete(f"{API}/batches/{batch_id}/watch")
     assert cancelled.status_code == 200, cancelled.text
     assert cancelled.json()["batch"]["watch_new_prs"] == 0

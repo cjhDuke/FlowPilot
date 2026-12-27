@@ -491,6 +491,31 @@ test('批次控制按状态开放，保留错误和摘要，重试后切换到�
   assert.ok(!page.button('跳过') && !page.button('终止批次'))
 })
 
+test('已终止批次提供恢复入口并重新排队当前 PR', async t => {
+  let status = 'terminated'
+  const calls = []
+  const page = batchPage((path, options) => {
+    const batch = {id: 'a/b', status, current_session_id: 'one', merge_mode: 'auto'}
+    if (options) {
+      calls.push([path, options.method])
+      status = 'processing'
+      return {batch: {...batch, status}, session_id: 'one'}
+    }
+    return {
+      session: {id: 'one', pr_number: 4, status, batch},
+      batch_summary: [{pr_number: 4, status, last_error: ''}],
+    }
+  }, 'one')
+  t.after(page.close)
+  await page.draw()
+  assert.ok(page.button('恢复'))
+  assert.ok(!page.button('终止批次'))
+  await page.button('恢复').onClick()
+  await page.draw()
+  assert.deepEqual(calls, [['/conflict-agents/batches/a%2Fb/resume', 'POST']])
+  assert.ok(page.button('暂停') && !page.button('恢复'))
+})
+
 test('单条完成后继续跟踪批次，自动切换到暂停的 PR', async t => {
   let reads = 0
   const page = batchPage(path => {
