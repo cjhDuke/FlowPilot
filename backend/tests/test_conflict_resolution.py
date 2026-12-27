@@ -1247,6 +1247,88 @@ def test_conflict_config_context_run_and_cleanup(tmp_path, monkeypatch, requirem
     assert client.get("/api/kanban").json()[0]["status"] == "done"
 
 
+def test_conflict_complete_confirms_untracked_worktree_once(tmp_path, requirement_lock_remote):
+    client = _client(tmp_path)
+    root, worktree = _repo(tmp_path)
+    req_id = _requirement(client, root, worktree)
+    session = client.post(
+        f"/api/workbench/conflict-agents/from-requirement/{req_id}",
+    ).json()["session"]
+    _git(worktree, "branch", "-m", "conflict/pr-42")
+    with client.app.state.connect() as conn:
+        conn.execute(
+            """UPDATE wb_conflict_session
+               SET source_kind='github_pr',branch='conflict/pr-42',pr_number=42,
+                   pr_head_ref='conflict/pr-42',base_branch='main',status='completed',
+                   pr_state='merged'
+               WHERE id=?""",
+            (session["id"],),
+        )
+        conn.commit()
+    (worktree / "scratch.txt").write_text("local only\n", encoding="utf-8")
+    url = f"/api/workbench/conflict-agents/sessions/{session['id']}/complete"
+
+    blocked = client.post(url, json={})
+    assert blocked.status_code == 409, blocked.text
+    detail = blocked.json()["detail"]
+    assert detail["code"] == "worktree_delete_confirmation_required"
+    assert detail["requires_confirmation"] is True
+    assert "scratch.txt" in detail["confirmation"]["message"]
+    assert worktree.is_dir()
+    assert client.get(
+        f"/api/workbench/conflict-agents/sessions/{session['id']}",
+    ).status_code == 200
+
+    completed = client.post(
+        url,
+        json={"confirmation_token": detail["confirmation"]["token"]},
+    )
+    assert completed.status_code == 200, completed.text
+    assert completed.json()["worktree_cleanup"]["deleted"] is True
+    assert not worktree.exists()
+
+
+def test_conflict_delete_session_confirms_worktree_cleanup(tmp_path, requirement_lock_remote):
+    client = _client(tmp_path)
+    root, worktree = _repo(tmp_path)
+    req_id = _requirement(client, root, worktree)
+    session = client.post(
+        f"/api/workbench/conflict-agents/from-requirement/{req_id}",
+    ).json()["session"]
+    _git(worktree, "branch", "-m", "conflict/pr-42")
+    with client.app.state.connect() as conn:
+        conn.execute(
+            """UPDATE wb_conflict_session
+               SET source_kind='github_pr',branch='conflict/pr-42',pr_number=42,
+                   pr_head_ref='conflict/pr-42',base_branch='main',status='ready',
+                   pr_state='open'
+               WHERE id=?""",
+            (session["id"],),
+        )
+        conn.commit()
+    (worktree / "scratch.txt").write_text("local only\n", encoding="utf-8")
+    url = f"/api/workbench/conflict-agents/sessions/{session['id']}"
+
+    blocked = client.delete(url)
+    assert blocked.status_code == 409, blocked.text
+    detail = blocked.json()["detail"]
+    assert detail["code"] == "worktree_delete_confirmation_required"
+    assert detail["requires_confirmation"] is True
+    assert "scratch.txt" in detail["confirmation"]["message"]
+    assert "无法通过 Git 恢复" in detail["confirmation"]["message"]
+    assert worktree.is_dir()
+    assert client.get(url).status_code == 200
+
+    removed = client.delete(
+        url,
+        params={"confirmation_token": detail["confirmation"]["token"]},
+    )
+    assert removed.status_code == 200, removed.text
+    assert removed.json()["worktree_cleanup"]["deleted"] is True
+    assert not worktree.exists()
+    assert client.get(url).status_code == 404
+
+
 def test_conflict_events_and_stream_json_result(tmp_path, monkeypatch, requirement_lock_remote):
     client = _client(tmp_path)
     root, worktree = _repo(tmp_path)

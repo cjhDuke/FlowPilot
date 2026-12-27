@@ -10,6 +10,11 @@ import {createGitHubPR} from './github-pr.js'
 import {createConfirmDialog, createConfirmController} from './confirm-dialog.js'
 import {useJellyCollapse} from './sheet-motion.js'
 
+export function conflictWorktreeDeleteConfirmation(detail) {
+  return detail?.code === 'worktree_delete_confirmation_required'
+    && detail?.confirmation?.token ? detail : null
+}
+
 export function conflictStatusLabel(status) {
   return {
     draft: '待执行',
@@ -980,10 +985,30 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       setSessionMaintenance({id: detail.id, action: 'cleanup'})
       setError('')
       try {
-        await request(
-          `/conflict-agents/sessions/${encodeURIComponent(detail.id)}/complete`,
-          {method: 'POST', body: JSON.stringify({force})}
-        )
+        let confirmationToken = ''
+        while (true) {
+          try {
+            await request(
+              `/conflict-agents/sessions/${encodeURIComponent(detail.id)}/complete`,
+              {
+                method: 'POST',
+                body: JSON.stringify({force, confirmation_token: confirmationToken}),
+              }
+            )
+            break
+          } catch (problem) {
+            const confirmation = conflictWorktreeDeleteConfirmation(problem.detail)
+            if (!confirmation) throw problem
+            if (!await confirm({
+              title: '确认清理并删除工作树',
+              message: confirmation.confirmation.message || '检测到未跟踪或忽略内容。',
+              confirmLabel: '确认清理并删除',
+              cancelLabel: '取消',
+              danger: true,
+            })) return
+            confirmationToken = confirmation.confirmation.token
+          }
+        }
         if (version === selection.current) await load(detail.id)
         await refresh()
       } catch (problem) {
@@ -1030,27 +1055,52 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       if (!detail || running(detail.status) || sessionMaintenance) return
       const id = detail.id
       const version = selection.current
-      const remove = force => request(
-        `/conflict-agents/sessions/${encodeURIComponent(id)}${force ? '?force_release_lock=true' : ''}`,
-        {method: 'DELETE'},
-      )
+      const remove = (force, confirmationToken = '') => {
+        const suffix = [
+          force ? 'force_release_lock=true' : '',
+          confirmationToken ? `confirmation_token=${encodeURIComponent(confirmationToken)}` : '',
+        ].filter(Boolean).join('&')
+        return request(
+          `/conflict-agents/sessions/${encodeURIComponent(id)}${suffix ? '?' + suffix : ''}`,
+          {method: 'DELETE'},
+        )
+      }
       setSessionMaintenance({id, action: 'delete'})
       setError('')
       try {
-        try {
-          await remove(forceRelease)
-        } catch (problem) {
-          if (forceRelease || !String(problem.message).includes('仓库锁')
-            || !await confirm({
-              title: '强制释放仓库锁',
-              message: '此会话仍持有远端仓库锁。强制释放锁并删除对话？',
-              confirmLabel: '强制释放并删除',
-              cancelLabel: '取消',
-              danger: true,
-            })) {
+        let force = forceRelease
+        let confirmationToken = ''
+        while (true) {
+          try {
+            await remove(force, confirmationToken)
+            break
+          } catch (problem) {
+            const confirmation = conflictWorktreeDeleteConfirmation(problem.detail)
+            if (confirmation) {
+              if (!await confirm({
+                title: '确认清理并删除工作树',
+                message: confirmation.confirmation.message || '检测到未跟踪或忽略内容。',
+                confirmLabel: '确认清理并删除',
+                cancelLabel: '取消',
+                danger: true,
+              })) return
+              confirmationToken = confirmation.confirmation.token
+              continue
+            }
+            if (!force && String(problem.message).includes('仓库锁')
+                && await confirm({
+                  title: '强制释放仓库锁',
+                  message: '此会话仍持有远端仓库锁。强制释放锁并删除对话？',
+                  confirmLabel: '强制释放并删除',
+                  cancelLabel: '取消',
+                  danger: true,
+                })) {
+              force = true
+              confirmationToken = ''
+              continue
+            }
             throw problem
           }
-          await remove(true)
         }
         if (version === selection.current) {
           selection.current++
@@ -1816,7 +1866,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
                 cancelLabel: '取消',
                 danger: true,
               })) return
-              deleteConversation(false)
+              await deleteConversation(false)
             }}, sessionPending === 'delete' ? '删除中…' : '删除对话'),
             canComplete && detail.source_kind !== 'github_pr' && h(Button, {
               type: 'button', disabled: !!sessionPending, onClick: cleanWorktree,
