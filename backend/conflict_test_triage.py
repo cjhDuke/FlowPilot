@@ -31,9 +31,17 @@ def prepare(session):
     path = Path(session["worktree_path"])
     branch = session.get("base_branch") or "main"
     remotes = git_tree._remote_names(path)
-    remote = session.get("base_remote") or next(
-        (name for name in ("upstream", "origin") if name in remotes), "",
-    )
+    requested = session.get("base_remote") or ""
+    remote = requested if requested in remotes else ""
+    if not remote:
+        if ("upstream" in remotes and "origin" in remotes
+                and git_tree._remote_url(path, "upstream")
+                != git_tree._remote_url(path, "origin")):
+            remote = "upstream"
+        elif "origin" in remotes:
+            remote = "origin"
+        else:
+            remote = next((name for name in ("upstream", "origin") if name in remotes), "")
     if remote:
         _git(path, "fetch", "--no-tags", "--", remote, f"refs/heads/{branch}")
     base = _git(path, "rev-parse", "FETCH_HEAD" if remote else f"refs/heads/{branch}").strip()

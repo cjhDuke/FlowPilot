@@ -40,7 +40,7 @@ CREATE TABLE IF NOT EXISTS wb_conflict_agent_config (
  api_key_hint TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '',
  reasoning_effort TEXT NOT NULL DEFAULT '', auto_test INTEGER NOT NULL DEFAULT 1,
  auto_commit_push INTEGER NOT NULL DEFAULT 1, auto_cleanup_worktree INTEGER NOT NULL DEFAULT 0,
- auto_merge_pr INTEGER NOT NULL DEFAULT 0,
+ auto_merge_pr INTEGER NOT NULL DEFAULT 0, detached_prs_archived INTEGER NOT NULL DEFAULT 0,
  updated TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS wb_conflict_session (
@@ -359,6 +359,8 @@ def _init(conn):
         conn.execute("ALTER TABLE wb_conflict_agent_config ADD COLUMN review_lock_minutes INTEGER NOT NULL DEFAULT 10")
     if "auto_merge_pr" not in columns:
         conn.execute("ALTER TABLE wb_conflict_agent_config ADD COLUMN auto_merge_pr INTEGER NOT NULL DEFAULT 0")
+    if "detached_prs_archived" not in columns:
+        conn.execute("ALTER TABLE wb_conflict_agent_config ADD COLUMN detached_prs_archived INTEGER NOT NULL DEFAULT 0")
     session_columns = {
         row[1] for row in conn.execute("PRAGMA table_info(wb_conflict_session)")
     }
@@ -406,6 +408,23 @@ def _init(conn):
     conn.execute("CREATE INDEX IF NOT EXISTS conflict_pending_messages_by_session ON wb_conflict_pending_message(session_id,created)")
     if not conn.execute("SELECT 1 FROM wb_conflict_agent_config WHERE id=1").fetchone():
         conn.execute("INSERT OR IGNORE INTO wb_conflict_agent_config(id,updated) VALUES(1,?)", (_now(),))
+    if not conn.execute(
+            "SELECT detached_prs_archived FROM wb_conflict_agent_config WHERE id=1",
+    ).fetchone()[0]:
+        conn.execute(
+            """UPDATE wb_conflict_session
+               SET archived=1,
+                   archived_at=CASE WHEN archived_at='' THEN ? ELSE archived_at END
+               WHERE archived=0 AND batch_id='' AND source_kind='github_pr'
+                 AND EXISTS (
+                   SELECT 1 FROM wb_conflict_batch_removed r
+                   WHERE r.session_id=wb_conflict_session.id
+                 )""",
+            (_now(),),
+        )
+        conn.execute(
+            "UPDATE wb_conflict_agent_config SET detached_prs_archived=1 WHERE id=1",
+        )
 
 
 def _config(conn):
@@ -1075,6 +1094,7 @@ class RunBody(BaseModel):
 
 class CompleteBody(BaseModel):
     force: bool = False
+    confirmation_token: str = Field(default="", max_length=128)
 
 
 class BatchCreateBody(BaseModel):
@@ -1442,6 +1462,7 @@ def _enqueue_remote_pull(conn, workspace, batch_id, order, pull, cfg, *, now=Non
                SET batch_id=?,batch_order=?,base_remote=?,pub_ok=?,
                    pr_head_ref=?,pr_head_repo=?,pr_head_sha=?,pr_base_repo=?,
                    pr_url=?,pr_title=?,pr_body=?,pr_state='open',status='ready',
+                   archived=0,archived_at='',
                    delivery_pr_number=0,delivery_pr_url='',delivery_head='',
                    cleanup_state='retained',cleanup_reason='',last_error='',updated=? WHERE id=?""",
             (
@@ -1544,6 +1565,46 @@ def _discover_batch_pulls(conn, batch, workspace, *, cfg=None):
         raise
 
 
+def _preserve_reused_conflict_progress(conn, session):
+    report = triage.load(conn, session["id"], session["repo_root"])
+    if not report or not report.get("resolved") or not report.get("tree"):
+        return False
+    worktree = Path(session["worktree_path"])
+    operation = git_tree._operation_blocker(worktree)
+    if operation not in ("", "合并"):
+        return False
+    if git_tree._text(git_tree._run(
+            worktree, ["diff", "--name-only", "--diff-filter=U", "-z"], check=False,
+    )).strip():
+        return False
+    if git_tree._text(
+            git_tree._run(worktree, ["diff", "--name-only"], check=False),
+    ).strip():
+        return False
+    tracked = git_tree._text(git_tree._run(
+        worktree, ["status", "--porcelain", "--untracked-files=no"], check=False,
+    )).strip()
+    if not tracked and operation != "合并":
+        return False
+    if git_tree._text(
+            git_tree._run(worktree, ["write-tree"], check=False),
+    ).strip() != report["tree"]:
+        return False
+    before = git_tree._text(git_tree._run(
+        worktree, ["rev-parse", "--short=12", "HEAD"], check=False,
+    )).strip()
+    triage.commit(session, report["tree"], auto_push=False)
+    after = git_tree._text(git_tree._run(
+        worktree, ["rev-parse", "--short=12", "HEAD"], check=False,
+    )).strip()
+    _add_event(
+        conn, session["id"], "progress", "已保存上次冲突处理进度",
+        f"重试前已将上次暂存的处理结果提交到本地冲突分支（{before} → {after}），"
+        "继续基于最新目标分支验证。",
+    )
+    return True
+
+
 def _ensure_remote_worktree(conn, session, *, refresh=False):
     if session.get("source_kind") != "github_pr":
         return session
@@ -1584,6 +1645,8 @@ def _ensure_remote_worktree(conn, session, *, refresh=False):
                 tip,
                 git_tree._branch_tip(root, session["branch"])[1],
             )):
+        if git_tree._status(root, session["worktree_path"]):
+            _preserve_reused_conflict_progress(conn, session)
         conn.execute(
             """UPDATE wb_conflict_session
                SET pr_head_sha=?,worktree_deleted=0,cleanup_state='retained',cleanup_reason='',updated=?
@@ -1839,11 +1902,18 @@ def _abort_recorded_merge(conn, session, root, target, head, recovery_ref):
                f"原提交及合并快照已保留：{recovery_ref}、{tree_ref}")
 
 
-def _cleanup_session_worktree(conn, session, *, confirmed_abandon=False):
+def _cleanup_session_worktree(
+    conn, session, *, confirmed_abandon=False, confirmation_token="",
+):
     if session.get("worktree_deleted"):
         return {"deleted": True, "recovery_ref": session.get("recovery_ref") or "", "records_retained": True}
     try:
-        result = _remove_session_worktree(conn, session, confirmed_abandon=confirmed_abandon)
+        result = _remove_session_worktree(
+            conn,
+            session,
+            confirmed_abandon=confirmed_abandon,
+            confirmation_token=confirmation_token,
+        )
     except (git_tree.GitError, worktree_env.WorktreeRemovalError, OSError, HTTPException) as exc:
         result = {"deleted": False, "reason": str(exc.detail if isinstance(exc, HTTPException) else exc)}
     if not result["deleted"]:
@@ -1856,7 +1926,9 @@ def _cleanup_session_worktree(conn, session, *, confirmed_abandon=False):
     return result
 
 
-def _remove_session_worktree(conn, session, *, confirmed_abandon=False):
+def _remove_session_worktree(
+    conn, session, *, confirmed_abandon=False, confirmation_token="",
+):
     from main_agents import remove_clean_worktree
 
     if not session.get("worktree_path") or not session.get("repo_root"):
@@ -1890,9 +1962,24 @@ def _remove_session_worktree(conn, session, *, confirmed_abandon=False):
         with git_tree._repo_lock(git_tree._repo_key(root)):
             _abort_recorded_merge(conn, session, root, target, head, recovery_ref)
     try:
-        remove_clean_worktree(conn, root, target, branch)
+        remove_clean_worktree(
+            conn,
+            root,
+            target,
+            branch,
+            confirmation_token=confirmation_token,
+        )
     except HTTPException as exc:
-        return {"deleted": False, "reason": _http_detail_text(exc.detail)}
+        detail = exc.detail
+        if isinstance(detail, dict) and detail.get("code") == "worktree_delete_confirmation_required":
+            return {
+                "deleted": False,
+                "requires_confirmation": True,
+                "confirmation": detail.get("confirmation") or {},
+                "reason": _http_detail_text(detail),
+                "detail": detail,
+            }
+        return {"deleted": False, "reason": _http_detail_text(detail)}
     if session.get("source_kind") != "github_pr":
         conn.execute(
             "UPDATE requirement SET worktree='',updated=? "
@@ -3985,7 +4072,7 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                     sessions.append(item)
             return {"sessions": sessions}
 
-    def cleanup_abandoned(db, sid, batch_id):
+    def cleanup_abandoned(db, sid, batch_id, confirmation_token=""):
         with process_lease(database, sid) as acquired:
             if not acquired:
                 raise HTTPException(409, "仍有执行进程，已保留工作树。")
@@ -3998,7 +4085,14 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                     or current["repo_lock_remote_version"]):
                 raise HTTPException(409, "会话归属或仓库锁已变化，已保留工作树。")
             conflict_preview.stop(sid)
-            result = _cleanup_session_worktree(db, current, confirmed_abandon=True)
+            result = _cleanup_session_worktree(
+                db,
+                current,
+                confirmed_abandon=True,
+                confirmation_token=confirmation_token,
+            )
+            if result.get("requires_confirmation"):
+                raise HTTPException(409, result.get("detail") or result.get("confirmation") or result)
             if result["deleted"] and not current["worktree_deleted"]:
                 _message(db, sid, "system", "已清理放弃的 PR 工作树，保留了分支、恢复引用和会话。")
                 db.commit()
@@ -4462,9 +4556,9 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                     conn.execute(
                         """UPDATE wb_conflict_session
                            SET batch_id='',batch_order=0,status=?,turn_claimed=0,
-                               turn_waiting_for='',updated=?
+                               turn_waiting_for='',archived=1,archived_at=?,updated=?
                            WHERE id=?""",
-                        (detached_status, now, target["id"]),
+                        (detached_status, now, now, target["id"]),
                     )
                     _release_repo_turn(conn, target["id"])
                     conn.execute(
@@ -4484,6 +4578,7 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                     )
                     _add_event(
                         conn, target["id"], "progress", "已移出批次",
+                        "已从会话列表收起，可在「已归档」中恢复；"
                         "对话、分支与 PR 工作树均已保留；"
                         "持续发现不会自动重新加入该 PR。",
                         commit=False,
@@ -4942,7 +5037,12 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
             return {"session": _session(conn, session_id)}
 
     @sub.delete("/sessions/{session_id}")
-    def delete_session(session_id: str, cleanup_worktree: bool = True, force_release_lock: bool = False):
+    def delete_session(
+        session_id: str,
+        cleanup_worktree: bool = True,
+        force_release_lock: bool = False,
+        confirmation_token: str = "",
+    ):
         with connect() as conn:
             _init(conn)
             s = _session(conn, session_id)
@@ -4976,7 +5076,17 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                 target = Path(s.get("worktree_path") or ".").resolve()
                 root = Path(s["repo_root"]).resolve()
                 if target != root and s.get("worktree_path"):
-                    cleanup_result = _cleanup_session_worktree(conn, s, confirmed_abandon=True)
+                    cleanup_result = _cleanup_session_worktree(
+                        conn,
+                        s,
+                        confirmed_abandon=True,
+                        confirmation_token=confirmation_token,
+                    )
+                    if cleanup_result.get("requires_confirmation"):
+                        raise HTTPException(
+                            409,
+                            cleanup_result.get("detail") or cleanup_result.get("confirmation") or cleanup_result,
+                        )
                     if not cleanup_result["deleted"]:
                         raise HTTPException(409, f"工作树清理受阻，已保留对话。{cleanup_result['reason']}")
             batch_id = s.get("batch_id") or ""
@@ -5368,12 +5478,26 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                 raise HTTPException(409, "任务执行中，请等待结束后再清理。")
             if (s["source_kind"] == "github_pr" and s["pr_state"] != "merged"
                     and (s["status"] == "skipped" or (s.get("batch") or {}).get("status") == "terminated")):
-                result = cleanup_abandoned(conn, session_id, s["batch_id"])
+                result = cleanup_abandoned(
+                    conn,
+                    session_id,
+                    s["batch_id"],
+                    confirmation_token=body.confirmation_token,
+                )
                 outcome = {"session": _session(conn, session_id), "worktree_cleanup": result}
             elif s["pr_state"] == "merged":
                 if s.get("repo_lock_oid") or s.get("repo_lock_held"):
                     raise HTTPException(409, "请先释放仓库锁再清理。")
-                result = _cleanup_session_worktree(conn, s)
+                result = _cleanup_session_worktree(
+                    conn,
+                    s,
+                    confirmation_token=body.confirmation_token,
+                )
+                if result.get("requires_confirmation"):
+                    raise HTTPException(
+                        409,
+                        result.get("detail") or result.get("confirmation") or result,
+                    )
                 if result["deleted"] and s["pr_state"] == "merged":
                     conn.execute("UPDATE wb_conflict_session SET status='merged_cleaned' WHERE id=?", (session_id,))
                 _release_repo_turn(conn, session_id)
