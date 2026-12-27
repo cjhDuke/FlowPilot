@@ -5,7 +5,7 @@ import {installDisclosureMotion, installOriginTracker, installOutsideDismiss, wr
 import {paintSky} from './sky.js?v=jelly8'
 import {useNotice} from './notice.js'
 import {createKanban} from './kanban.js?v=jelly7'
-import {createGitTree} from './git-tree.js?v=jelly6'
+import {createGitTree, focusPinsBranch} from './git-tree.js?v=jelly6'
 import {createConflictFeedback} from './conflict-chat.js'
 import {createConflictAgent} from './conflict-agent.js?v=jelly6'
 import {createMainAgents, request as workbenchRequest} from './main-agents.js?v=jelly6'
@@ -15,6 +15,13 @@ import {createMainAgentRules} from './main-agent-rules.js?v=jelly6'
 import {createUnifiedSettings} from './app-settings.js'
 import {createUsageGuide} from './usage-guide.js'
 import {createPanorama} from './panorama.js'
+import {
+  pendingWorktreeDeleteNotices,
+  readWorktreeDeleteNotices,
+  rememberWorktreeDeleteNotices,
+  resolveWorktreeDeleteNotices,
+  subscribeWorktreeDeleteNotices,
+} from './worktree-delete-notice.js?v=1'
 
 const paths = {
   play:'M8 5.8a1 1 0 0 1 1.5-.87l10 6.2a1 1 0 0 1 0 1.74l-10 6.2A1 1 0 0 1 8 18.2Z',
@@ -44,6 +51,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     strokeWidth:1.7,strokeLinecap:'round',strokeLinejoin:'round','aria-hidden':true},h('path',{d:paths[name]}))
   const btn = (label,onClick,props={}) => h(Button,{type:'button',onClick,...props},label)
   const animatedGlass = glass?.Modal ? {...glass, Modal: wrapAnimatedModal(React, glass.Modal)} : glass
+  const Modal = animatedGlass.Modal
   const {useModels,ModelSettingsForm}=createModelSettings(React,animatedGlass,Choice,request)
   const UnifiedSettings = createUnifiedSettings(React, animatedGlass, ModelSettingsForm)
   const useProjectSettings = createProjectSettings(React, animatedGlass, request, Choice)
@@ -135,7 +143,10 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     const [mainAgentView,setMainAgentView] = useState('conversation')
     const [previewNotice,setPreviewNotice] = useState(null)
     const [claimNotices,setClaimNotices] = useState([])
+    const [deleteNoticeItems,setDeleteNoticeItems] = useState([])
+    const [deleteReveal,setDeleteReveal] = useState(null)
     const dismissedClaims = useRef(new Set())
+    const deleteRevealSeq = useRef(0)
     const openConflictSession = React.useCallback(id => {
       setConflictSessionId(id)
       go(9)
@@ -182,6 +193,42 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     const [error,fail] = useNotice(React)
     const workspace = useProjectSettings(fail)
     const [settingsOpen, setSettingsOpen] = useState(false)
+    const pendingDeleteNotices = pendingWorktreeDeleteNotices(deleteNoticeItems)
+
+    useEffect(() => {
+      const repo = workspace.repo || ''
+      setDeleteNoticeItems(readWorktreeDeleteNotices(repo))
+      return subscribeWorktreeDeleteNotices(repo, setDeleteNoticeItems)
+    }, [workspace.repo])
+
+    useEffect(() => {
+      const repo = workspace.repo || ''
+      if (!repo || typeof request !== 'function') return undefined
+      let live = true
+      let busy = false
+      let timer = 0
+      const query = `?repo=${encodeURIComponent(repo)}`
+      async function pollDeleteJobs() {
+        if (!live || busy) return
+        busy = true
+        try {
+          const result = await request(`/git/worktrees/delete/jobs${query}`)
+          if (!live) return
+          const items = Array.isArray(result?.items) ? result.items : []
+          if (items.length) rememberWorktreeDeleteNotices(repo, items)
+        } catch {
+          // Background polling is best-effort; explicit Git tree actions surface errors.
+        } finally {
+          busy = false
+          if (live) timer = window.setTimeout(pollDeleteJobs, 1200)
+        }
+      }
+      pollDeleteJobs()
+      return () => {
+        live = false
+        window.clearTimeout(timer)
+      }
+    }, [workspace.repo, request])
 
     const sky = useRef(null)
     React.useLayoutEffect(()=>paintSky(sky.current),[])
@@ -209,6 +256,27 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
         else dismissedClaims.current.delete(itemId)
         return current.filter(item => item.itemId !== itemId)
       })
+    }
+
+    function dismissDeleteNotices(resolution) {
+      resolveWorktreeDeleteNotices(
+        workspace.repo || '',
+        pendingDeleteNotices.map(item => item.job_id),
+        resolution,
+      )
+    }
+
+    function revealDeleteBranch(notice) {
+      if (!notice?.job_id) return
+      resolveWorktreeDeleteNotices(workspace.repo || '', [notice.job_id], 'view-branch')
+      if (!notice.branch) return
+      deleteRevealSeq.current += 1
+      setDeleteReveal({branch: notice.branch, seq: deleteRevealSeq.current})
+      go(8)
+    }
+
+    function clearDeleteReveal(seq) {
+      setDeleteReveal(current => current?.seq === seq ? null : current)
     }
 
     function claimNoticeView(notice) {
@@ -256,7 +324,8 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
           page===7 && h(MainAgentRules,{onOpenMainAgents:()=>openMainAgent(mainAgentTarget,true)}),
           page===8 && h('section',{className:'collab-page'},
             workspace.repo ? h(GitTree,{key:workspace.repo, models, path:workspace.repo,
-              githubStatus:workspace.status, loadGitHubStatus:workspace.refresh, onOpenPath:workspace.open})
+              githubStatus:workspace.status, loadGitHubStatus:workspace.refresh, onOpenPath:workspace.open,
+              revealBranch:deleteReveal, onRevealHandled:clearDeleteReveal})
               : h('p',{className:'git-empty'},workspace.project ? '请先在侧栏的项目设置中选择 Git 仓库。' : '正在读取项目…')),
           page===9 && h('div',{className:'ca-page'},h(ConflictAgent,{
             projectRepo:workspace.repo,
@@ -296,6 +365,32 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
           title:'关闭',
           onClick:() => setPreviewNotice(null),
         }, '×')),
+      pendingDeleteNotices.length > 0 && h(Modal, {
+        className: 'fp-dialog git-action-dialog gt-worktree-deleted-dialog',
+        open: true,
+        title: pendingDeleteNotices.length > 1
+          ? `工作树已删除（${pendingDeleteNotices.length}）` : '工作树已删除',
+        closeButton: true,
+        onOpenChange: open => { if (!open) dismissDeleteNotices('close') },
+        footer: h(React.Fragment, null,
+          btn('关闭', () => dismissDeleteNotices('close'), {size: 'sm'}),
+          h(Button, {type: 'button', size: 'sm', variant: 'filled',
+            onClick: () => dismissDeleteNotices('dismiss')}, '知道了')),
+      }, h('div', {className: 'gt-worktree-deleted-list'},
+        pendingDeleteNotices.map(notice => {
+          const branchPinned = focusPinsBranch(workspace.repo, notice.branch)
+          return h('div', {className: 'gt-worktree-deleted-item', key: notice.job_id},
+            h('strong', {title: notice.path}, notice.path || '工作树'),
+            notice.branch
+              ? h('code', {className: 'gt-worktree-branch'}, notice.branch)
+              : h('span', {className: 'gt-worktree-deleted-nobranch'}, '分离 HEAD · 无保留分支'),
+            h('p', null, notice.branch
+              ? `分支 ${notice.branch} 和提交仍保留；不会自动加入关注范围或修改当前筛选。`
+              : '工作树目录和 Git 工作树登记已移除。'),
+            notice.branch && btn(branchPinned ? '定位分支' : '查看分支',
+              () => revealDeleteBranch(notice),
+              {size: 'sm', className: 'gt-worktree-deleted-branch'}))
+        }))),
       error && h('div',{role:'alert',className:'fp-warning'},error,btn('关闭',()=>fail(''))),
       workspace.dialogs)
   }
