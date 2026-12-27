@@ -11,6 +11,7 @@ import {
   ignoreCandidateFiles,
   loadTopology,
   parseWorktreeDeleteConfirmation,
+  pinMainBranch,
   preloadTopology,
   preferredRepoPath,
   removeRecentPath,
@@ -43,10 +44,51 @@ test('branch sync options include remote-only branches with a clear label', () =
   )
 
   assert.deepEqual(items, [
-    {value: 'feat/remote-only', label: 'feat/remote-only（仅远端）'},
     {value: 'main', label: 'main'},
+    {value: 'feat/remote-only', label: 'feat/remote-only（仅远端）'},
     {value: 'feat/a', label: 'feat/a'},
   ])
+
+  assert.deepEqual(
+    branchSyncItems(['feat/a'], ['feat/remote-only'], 'feat/remote-only'),
+    [
+      {value: 'feat/remote-only', label: 'feat/remote-only（仅远端）'},
+      {value: 'feat/a', label: 'feat/a'},
+    ],
+  )
+})
+
+test('main branch is pinned to the top without changing other branch order', () => {
+  assert.deepEqual(
+    pinMainBranch(['feat/a', 'main', 'feat/b']),
+    ['main', 'feat/a', 'feat/b'],
+  )
+  assert.deepEqual(
+    pinMainBranch(['feat/a', 'feat/b']),
+    ['feat/a', 'feat/b'],
+  )
+  assert.deepEqual(
+    pinMainBranch([
+      {value: 'feat/a', label: 'feat/a'},
+      {value: 'main', label: 'main'},
+      {value: 'feat/b', label: 'feat/b'},
+    ]).map(item => item.value),
+    ['main', 'feat/a', 'feat/b'],
+  )
+  assert.deepEqual(
+    pinMainBranch([
+      {value: 'refs/heads/feat/a'},
+      {value: 'refs/heads/main'},
+    ]).map(item => item.value),
+    ['refs/heads/main', 'refs/heads/feat/a'],
+  )
+  assert.deepEqual(
+    pinMainBranch([
+      {group: 'branch', name: 'feat/a'},
+      {group: 'branch', name: 'main'},
+    ]).map(item => item.name),
+    ['main', 'feat/a'],
+  )
 })
 
 test('agent task worktree labels stay textual for API objects', () => {
@@ -94,6 +136,22 @@ test('worktree branch switching excludes branches checked out elsewhere', () => 
     switchableBranches({path: 'D:/detached', branch: ''}, trees, ['main', 'feat/a', 'feat/b']),
     ['feat/b'],
   )
+  const freeTrees = [
+    {path: 'D:/repo', branch: 'feat/a'},
+    {path: 'D:/repo-wt', branch: 'feat/c'},
+  ]
+  assert.deepEqual(
+    switchableBranches(freeTrees[1], freeTrees, ['feat/b', 'main', 'feat/c']),
+    ['main', 'feat/b'],
+  )
+})
+
+test('Git 树选择器统一复用 main 置顶排序', () => {
+  const source = readFileSync(new URL('./dist/git-tree.js', import.meta.url), 'utf8')
+  assert.match(source, /const localBranches = pinMainBranch\(/)
+  assert.match(source, /const localFocusRefs = pinMainBranch\(/)
+  assert.match(source, /return \[\.\.\.items, \.\.\.pinMainBranch\(refOptions\)\]/)
+  assert.match(source, /\.\.\.pinMainBranch\(\(topo\?\.refs \|\| \[\]\)/)
 })
 
 test('manual gitignore selection lists only untracked files except gitignore itself', () => {
