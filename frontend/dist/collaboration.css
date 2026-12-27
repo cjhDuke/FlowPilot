@@ -139,6 +139,7 @@
 .kanban-card:hover{translate:0 -1px;box-shadow:0 7px 18px #37547e1a}
 .kanban-card:focus-visible{outline:2px solid #245cba;outline-offset:2px}
 .kanban-card.dragging{opacity:.45;cursor:grabbing}
+.kanban-card.github-issue-deleted{border-color:#e8c397;background:#fff9f0f2}
 .kanban-card.drop-before::before{
   content:"";position:absolute;inset-inline:5px;top:-5px;height:3px;border-radius:3px;background:#4176e6;
 }
@@ -148,6 +149,12 @@
   font-size:11px;font-weight:600;color:#2a5db0;text-decoration:none;white-space:nowrap
 }
 .kanban-github-link:hover{text-decoration:underline}
+.kanban-github-deleted{
+  display:inline-flex;align-items:center;border:1px solid #e8c397;border-radius:999px;
+  padding:1px 7px;background:#fff4e4;color:#87501d;font-size:10.5px;font-weight:700;
+  line-height:1.55;white-space:nowrap
+}
+.kanban-github-deleted-note{color:#87501d}
 .kanban-priority{
   border-radius:999px;padding:2px 8px;font-size:11px;font-weight:600;line-height:1.35;
   background:#e9eef7;color:#435776;

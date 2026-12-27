@@ -197,6 +197,7 @@ def init(conn):
             github_number INTEGER,
             github_url TEXT NOT NULL DEFAULT '',
             github_updated_at TEXT NOT NULL DEFAULT '',
+            github_issue_deleted INTEGER NOT NULL DEFAULT 0,
             pr_number INTEGER,
             pr_url TEXT NOT NULL DEFAULT '',
             pr_title TEXT NOT NULL DEFAULT '',
@@ -215,13 +216,17 @@ def init(conn):
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(requirement)")}
     for name in (
         "project_repo", "repo", "branch", "worktree", "source",
-        "github_repo", "github_number", "github_url", "github_updated_at",
+        "github_repo", "github_number", "github_url", "github_updated_at", "github_issue_deleted",
         "pr_number", "pr_url", "pr_title", "pr_body", "pr_base", "pr_head", "pr_state", "pr_updated_at",
         "deleted_at", "trash_cleared_at",
     ):
         if name not in columns:
             if name == "github_number":
                 conn.execute("ALTER TABLE requirement ADD COLUMN github_number INTEGER")
+            elif name == "github_issue_deleted":
+                conn.execute(
+                    "ALTER TABLE requirement ADD COLUMN github_issue_deleted INTEGER NOT NULL DEFAULT 0"
+                )
             elif name == "pr_number":
                 conn.execute("ALTER TABLE requirement ADD COLUMN pr_number INTEGER")
             else:
@@ -330,6 +335,7 @@ def _rebuild_requirement_status_check(conn):
             github_number INTEGER,
             github_url TEXT NOT NULL DEFAULT '',
             github_updated_at TEXT NOT NULL DEFAULT '',
+            github_issue_deleted INTEGER NOT NULL DEFAULT 0,
             pr_number INTEGER,
             pr_url TEXT NOT NULL DEFAULT '',
             pr_title TEXT NOT NULL DEFAULT '',
@@ -377,7 +383,7 @@ def update_requirement_pr(conn, item_id: str, *, status: str | None = None,
     if status in ("backlog", "doing", "ready", "done"):
         updates["status"] = status
         current = _row(row)
-        if current.get("source") == "github" and status != current.get("status"):
+        if github_issues.has_valid_issue_link(current) and status != current.get("status"):
             synced = github_synced or {}
             if sync_github:
                 sqlite_runtime.release_write_transaction(conn, "同步 GitHub Issue 需求状态")
@@ -391,6 +397,10 @@ def update_requirement_pr(conn, item_id: str, *, status: str | None = None,
                         remote=remote,
                         detail_changed=False,
                     )
+                except github_pr.GitHubError as error:
+                    if github_pr.is_issue_deleted_error(error):
+                        mark_github_issue_deleted(conn, item_id)
+                    synced = {}
                 except Exception:
                     # Local PR acceptance must succeed even when GitHub is unavailable.
                     synced = {}
@@ -442,6 +452,7 @@ def _row(row):
         depends_on = []
     item["depends_on"] = depends_on if isinstance(depends_on, list) else []
     item["stage"] = int(item.get("stage") or 1)
+    item["github_issue_deleted"] = bool(item.get("github_issue_deleted"))
     return item
 
 
@@ -465,20 +476,26 @@ def _sync_card_github_attachments(
     upload_pending=False,
     known_refs=None,
 ):
-    if card.get("source") != "github" or not card.get("github_number"):
+    if not github_issues.has_valid_issue_link(card):
         return None
     project_repo = str(card.get("project_repo") or "").strip()
     target = project_repo or get_board_settings(conn)["repo"].strip()
     if not target:
         return None
-    return github_issue_attachments.sync_issue_attachments(
-        conn,
-        target,
-        card,
-        remote=board_github_remote(conn, target),
-        upload_pending=upload_pending,
-        known_refs=known_refs,
-    )
+    try:
+        return github_issue_attachments.sync_issue_attachments(
+            conn,
+            target,
+            card,
+            remote=board_github_remote(conn, target),
+            upload_pending=upload_pending,
+            known_refs=known_refs,
+        )
+    except github_pr.GitHubError as error:
+        if github_pr.is_issue_deleted_error(error) and card.get("id"):
+            mark_github_issue_deleted(conn, str(card["id"]))
+            return None
+        raise
 
 
 def _next_position(conn, status):
@@ -495,6 +512,38 @@ def _renumber(conn, status):
     ).fetchall()
     for index, row in enumerate(rows, 1):
         conn.execute("UPDATE requirement SET position=? WHERE id=?", (index * 1000.0, row["id"]))
+
+
+def mark_github_issue_deleted(conn, item_id: str) -> bool:
+    row = conn.execute("SELECT * FROM requirement WHERE id=?", (item_id,)).fetchone()
+    if row is None or row["source"] != "github":
+        return False
+    was_linked = (
+        not bool(row["github_issue_deleted"])
+        and int(row["github_number"] or 0) > 0
+    )
+    was_pending = row["status"] == "pending_review"
+    updated = _now()
+    if was_pending:
+        position = _next_position(conn, "backlog")
+        conn.execute(
+            """UPDATE requirement
+               SET status='backlog',position=?,github_issue_deleted=1,
+                   github_number=NULL,github_url='',github_updated_at='',updated=?
+               WHERE id=?""",
+            (position, updated, item_id),
+        )
+        _renumber(conn, "pending_review")
+        _renumber(conn, "backlog")
+    else:
+        conn.execute(
+            """UPDATE requirement
+               SET github_issue_deleted=1,github_number=NULL,github_url='',
+                   github_updated_at='',updated=?
+               WHERE id=?""",
+            (updated, item_id),
+        )
+    return was_linked
 
 
 def claim_branch(item_id):
@@ -1329,15 +1378,17 @@ async def _read_attachment_uploads(uploads: list[UploadFile]) -> list[tuple[str,
     return payloads
 
 
-def save_github_cards(conn, repo, cards):
+def save_github_cards(conn, repo, cards, *, reconcile=False, github_repo=""):
     imported = 0
     updated = 0
     unchanged = 0
+    unlinked = 0
     renumber = set()
     now = _now()
     for card in cards:
         existing = conn.execute(
-            "SELECT * FROM requirement WHERE github_repo=? AND github_number=?",
+            """SELECT * FROM requirement
+               WHERE github_repo=? AND github_number=? AND github_issue_deleted=0""",
             (card["github_repo"], card["github_number"]),
         ).fetchone()
         if existing is None:
@@ -1377,7 +1428,47 @@ def save_github_cards(conn, repo, cards):
         updated += 1
     for status in renumber:
         _renumber(conn, status)
-    return {"imported": imported, "updated": updated, "unchanged": unchanged, "total": len(cards)}
+    if reconcile:
+        target_github_repo = str(
+            github_repo
+            or next(
+                (
+                    card.get("github_repo")
+                    for card in cards
+                    if card.get("github_repo")
+                ),
+                "",
+            )
+            or board_github_repo(conn, repo)
+            or ""
+        ).strip()
+        remote_issues = {
+            (str(card.get("github_repo") or target_github_repo), int(card["github_number"]))
+            for card in cards
+            if int(card.get("github_number") or 0) > 0
+        }
+        if target_github_repo:
+            rows = conn.execute(
+                """SELECT id,github_repo,github_number FROM requirement
+                   WHERE project_repo=? AND source='github' AND github_repo=?
+                     AND github_issue_deleted=0
+                     AND trash_cleared_at=''
+                     AND github_number IS NOT NULL AND github_number>0""",
+                (repo, target_github_repo),
+            ).fetchall()
+            for row in rows:
+                key = (str(row["github_repo"] or ""), int(row["github_number"] or 0))
+                if key in remote_issues:
+                    continue
+                if mark_github_issue_deleted(conn, str(row["id"])):
+                    unlinked += 1
+    return {
+        "imported": imported,
+        "updated": updated,
+        "unchanged": unchanged,
+        "unlinked": unlinked,
+        "total": len(cards),
+    }
 
 
 def sync_github_board(connect, repo="", *, require_github=True):
@@ -1402,8 +1493,18 @@ def sync_github_board(connect, repo="", *, require_github=True):
         try:
             with connect() as conn:
                 result = github_issues.pull_issues(conn, target, remote=remote)
-                set_github_repo(conn, target, result["repository"].get("full_name"))
-                summary = save_github_cards(conn, target, result["issues"])
+                github_repo = result["repository"].get("full_name")
+                set_github_repo(conn, target, github_repo)
+                list_complete = bool(
+                    result.get("list_complete", result.get("complete", False))
+                )
+                summary = save_github_cards(
+                    conn,
+                    target,
+                    result["issues"],
+                    reconcile=list_complete,
+                    github_repo=github_repo or "",
+                )
                 for card in result["issues"]:
                     sqlite_runtime.release_write_transaction(
                         conn,
@@ -1793,7 +1894,7 @@ def register(app, connect):
                         if_match=if_match,
                     )
                     card = _row(parent)
-                    if card.get("source") == "github":
+                    if github_issues.has_valid_issue_link(card):
                         repo = str(card.get("project_repo") or "").strip()
                         if not repo:
                             repo = get_board_settings(conn)["repo"].strip()
@@ -1809,7 +1910,10 @@ def register(app, connect):
                             except github_issue_attachments.InlineAttachmentError as exc:
                                 raise HTTPException(409, str(exc)) from None
                             except (github_pr.GitHubError, git_tree.GitError) as exc:
-                                _raise_github(exc)
+                                if github_pr.is_issue_deleted_error(exc):
+                                    mark_github_issue_deleted(conn, item_id)
+                                else:
+                                    _raise_github(exc)
                             except ValueError as exc:
                                 raise HTTPException(409, str(exc)) from None
                     removed_record = requirement_attachments.delete_record(
@@ -1901,6 +2005,7 @@ def register(app, connect):
             if row is None:
                 raise HTTPException(404, "需求不存在")
             current = _row(row)
+            github_linked = github_issues.has_valid_issue_link(current)
             status = body.status or current["status"]
             if status == "pending_review" and current["status"] != "pending_review":
                 raise HTTPException(409, "不能手动将需求移入待审核。")
@@ -1909,7 +2014,8 @@ def register(app, connect):
                     raise HTTPException(409, "待审核需求只能通过评审进入待办。")
                 if current["source"] != "github":
                     raise HTTPException(409, "只有 GitHub 来源的待审核需求可以评审。")
-                require_review_permission(conn, current)
+                if github_linked:
+                    require_review_permission(conn, current)
             tags = current["tags"] if body.tags is None else list(
                 dict.fromkeys(tag.strip() for tag in body.tags if tag.strip())
             )
@@ -1938,26 +2044,24 @@ def register(app, connect):
                 and status == "backlog"
                 and content_changed
             )
-            if reapprove_content:
+            if reapprove_content and github_linked:
                 require_review_permission(conn, current)
             pr_fields = ("pr_number", "pr_url", "pr_title", "pr_body", "pr_base", "pr_head", "pr_state")
             pr_changed = any(getattr(body, key) is not None for key in pr_fields)
             pr_values = {key: getattr(body, key) if getattr(body, key) is not None else current.get(key)
                          for key in pr_fields}
-            if current["source"] == "github":
+            issue_deleted = False
+            if github_linked:
                 github_changed = any(
                     merged[key] != current[key]
                     for key in ("title", "detail", "status", "priority", "assignee", "tags")
                 )
                 if github_changed:
-                    if merged["status"] not in ("backlog", "pending_review") and not merged["assignee"]:
-                        try:
-                            merged["assignee"] = github_issues.current_login(conn)
-                        except (github_pr.GitHubError, git_tree.GitError) as error:
-                            _raise_github(error)
-                    repo = current["project_repo"].strip() or get_board_settings(conn)["repo"]
-                    remote = board_github_remote(conn, repo)
                     try:
+                        if merged["status"] not in ("backlog", "pending_review") and not merged["assignee"]:
+                            merged["assignee"] = github_issues.current_login(conn)
+                        repo = current["project_repo"].strip() or get_board_settings(conn)["repo"]
+                        remote = board_github_remote(conn, repo)
                         if approve_transition or reapprove_content:
                             github_issues.record_approval(
                                 conn, repo, {**current, **merged}, remote=remote,
@@ -1967,14 +2071,24 @@ def register(app, connect):
                             detail_changed=detail_changed,
                         )
                     except (github_pr.GitHubError, git_tree.GitError) as error:
-                        _raise_github(error)
-                    merged.update({
-                        key: synced[key]
-                        for key in ("title", "detail", "status", "priority", "assignee", "tags")
-                    })
-                    current["github_url"] = synced.get("github_url") or current.get("github_url", "")
-                    current["github_updated_at"] = synced.get("github_updated_at") or ""
-                    current["updated"] = synced.get("updated") or current["updated"]
+                        if github_pr.is_issue_deleted_error(error):
+                            mark_github_issue_deleted(conn, item_id)
+                            github_linked = False
+                            issue_deleted = True
+                            if current["status"] == "pending_review":
+                                merged["status"] = "backlog"
+                            current["github_url"] = ""
+                            current["github_updated_at"] = ""
+                        else:
+                            _raise_github(error)
+                    else:
+                        merged.update({
+                            key: synced[key]
+                            for key in ("title", "detail", "status", "priority", "assignee", "tags")
+                        })
+                        current["github_url"] = synced.get("github_url") or current.get("github_url", "")
+                        current["github_updated_at"] = synced.get("github_updated_at") or ""
+                        current["updated"] = synced.get("updated") or current["updated"]
             status = merged["status"]
             if status != current["status"] and body.position is None:
                 position = _next_position(conn, status)
@@ -1982,7 +2096,7 @@ def register(app, connect):
                 position = float(body.position)
             else:
                 position = current["position"]
-            updated = current["updated"] if current["source"] == "github" else _now()
+            updated = current["updated"] if github_linked and not issue_deleted else _now()
             conn.execute(
                 """UPDATE requirement SET title=?,detail=?,status=?,priority=?,assignee=?,
                    tags=?,position=?,updated=?,github_url=?,github_updated_at=?,pr_number=?,pr_url=?,
@@ -2011,8 +2125,8 @@ def register(app, connect):
             card = _row(row)
             if card["status"] != "pending_review":
                 raise HTTPException(409, "只有待审核中的需求可以通过评审。")
-            if card["source"] != "github":
-                raise HTTPException(409, "只有 GitHub 来源的待审核需求可以通过评审。")
+            if not github_issues.has_valid_issue_link(card):
+                raise HTTPException(409, "这条需求没有关联 GitHub Issue，无法通过评审。")
             require_review_permission(conn, card)
             repo = card["project_repo"].strip() or get_board_settings(conn)["repo"]
             remote = board_github_remote(conn, repo)
@@ -2023,7 +2137,15 @@ def register(app, connect):
                     detail_changed=False,
                 )
             except (github_pr.GitHubError, git_tree.GitError) as error:
-                _raise_github(error)
+                if not github_pr.is_issue_deleted_error(error):
+                    _raise_github(error)
+                mark_github_issue_deleted(conn, item_id)
+                return _with_attachments(
+                    conn,
+                    _row(conn.execute(
+                        "SELECT * FROM requirement WHERE id=?", (item_id,),
+                    ).fetchone()),
+                )
             if not isinstance(synced, dict):
                 raise HTTPException(502, "GitHub 返回的 Issue 信息无效。")
             synced_tags = synced.get("tags") if isinstance(synced.get("tags"), list) else card["tags"]
@@ -2060,20 +2182,29 @@ def register(app, connect):
             if row is None:
                 raise HTTPException(404, "需求不存在")
             card = _row(row)
-        if card["source"] == "github":
+        unlinked = False
+        if github_issues.has_valid_issue_link(card):
             with connect() as conn:
                 repo = card["project_repo"].strip() or get_board_settings(conn)["repo"]
                 remote = board_github_remote(conn, repo)
                 try:
                     github_issues.close_issue(conn, repo, card, remote=remote)
                 except (github_pr.GitHubError, git_tree.GitError) as error:
-                    _raise_github(error)
+                    if github_pr.is_issue_deleted_error(error):
+                        unlinked = True
+                    else:
+                        _raise_github(error)
         with connect() as conn:
+            if unlinked:
+                mark_github_issue_deleted(conn, item_id)
+            updated = _now()
             conn.execute(
                 "UPDATE requirement SET deleted_at=?,trash_cleared_at='',updated=? WHERE id=?",
-                (_now(), _now(), item_id),
+                (updated, updated, item_id),
             )
             _renumber(conn, card["status"])
+            if unlinked:
+                _renumber(conn, "backlog")
         return Response(status_code=204)
 
     @router.post("/{item_id}/restore")
@@ -2086,20 +2217,28 @@ def register(app, connect):
             if row is None:
                 raise HTTPException(404, "回收站中没有这条需求")
             card = _row(row)
-        if card["source"] == "github" and card["status"] != "done":
+        unlinked = False
+        if github_issues.has_valid_issue_link(card) and card["status"] != "done":
             with connect() as conn:
                 repo = card["project_repo"].strip() or get_board_settings(conn)["repo"]
                 remote = board_github_remote(conn, repo)
                 try:
                     github_issues.reopen_issue(conn, repo, card, remote=remote)
                 except (github_pr.GitHubError, git_tree.GitError) as error:
-                    _raise_github(error)
+                    if github_pr.is_issue_deleted_error(error):
+                        unlinked = True
+                    else:
+                        _raise_github(error)
         with connect() as conn:
+            if unlinked:
+                mark_github_issue_deleted(conn, item_id)
             conn.execute(
                 "UPDATE requirement SET deleted_at='',trash_cleared_at='',updated=? WHERE id=?",
                 (_now(), item_id),
             )
             _renumber(conn, card["status"])
+            if unlinked:
+                _renumber(conn, "backlog")
             return _with_attachments(
                 conn,
                 _row(conn.execute(

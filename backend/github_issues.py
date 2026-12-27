@@ -43,6 +43,21 @@ MAX_TAGS = 10
 MAX_TAG_LENGTH = 30
 
 
+def has_valid_issue_link(card) -> bool:
+    """Return whether a requirement card still has an active GitHub Issue."""
+    if not isinstance(card, dict):
+        try:
+            card = dict(card)
+        except (TypeError, ValueError):
+            return False
+    if card.get("source") != "github" or card.get("github_issue_deleted"):
+        return False
+    try:
+        return int(card.get("github_number") or 0) > 0
+    except (TypeError, ValueError):
+        return False
+
+
 def repo_info(repo_path, remote="upstream"):
     remote = str(remote or "upstream")
     if remote not in ("upstream", "origin"):
@@ -466,6 +481,7 @@ def pull_issues(conn, repo_path, remote="upstream"):
     token, _ = _connection(conn)
     info = repo_info(repo_path, remote)
     cards = []
+    list_complete = True
     sqlite_runtime.release_write_transaction(conn, "同步 GitHub Issue 列表")
     permission_cache = {}
     with github_pr._make_client(token) as client:
@@ -476,6 +492,7 @@ def pull_issues(conn, repo_path, remote="upstream"):
                         "sort": "updated", "direction": "desc"},
             )
             if not isinstance(batch, list):
+                list_complete = False
                 break
             for item in batch:
                 if isinstance(item, dict) and "pull_request" not in item:
@@ -485,7 +502,9 @@ def pull_issues(conn, repo_path, remote="upstream"):
                     ))
             if len(batch) < 100:
                 break
-    return {"repository": info, "issues": cards}
+        else:
+            list_complete = False
+    return {"repository": info, "issues": cards, "list_complete": list_complete}
 
 
 def pull_issue(conn, repo_path, card, remote="upstream"):

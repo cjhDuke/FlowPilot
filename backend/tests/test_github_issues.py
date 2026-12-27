@@ -580,3 +580,89 @@ def test_review_permission_denies_when_permission_cannot_be_confirmed(monkeypatc
     assert result["allowed"] is False
     assert result["login"] == "octocat"
     assert "无法确认 GitHub 评审权限" in result["reason"]
+
+
+def test_has_valid_issue_link_excludes_unlinked_cards():
+    assert github_issues.has_valid_issue_link({
+        "source": "github",
+        "github_number": 7,
+        "github_issue_deleted": False,
+    })
+    assert not github_issues.has_valid_issue_link({
+        "source": "github",
+        "github_number": None,
+        "github_issue_deleted": True,
+    })
+    assert not github_issues.has_valid_issue_link({
+        "source": "local",
+        "github_number": 7,
+    })
+
+
+def test_response_error_maps_deleted_issue_410():
+    response = httpx.Response(
+        410,
+        json={"message": "This issue has been deleted."},
+        request=httpx.Request("GET", "https://api.github.com/repos/acme/demo/issues/7"),
+    )
+
+    error = github_pr._response_error(response)
+
+    assert error.status_code == 410
+    assert error.code == "issue_deleted"
+    assert "Issue 已删除" in str(error)
+    assert github_pr.is_issue_deleted_error(error)
+
+
+def _mock_pull_pages(monkeypatch, handler):
+    connection = connected_db()
+    monkeypatch.setattr(github_issues, "repo_info", lambda repo, remote="upstream": {
+        "owner": "acme",
+        "name": "demo",
+        "full_name": "acme/demo",
+        "html_url": "https://github.com/acme/demo",
+    })
+    mock_github(monkeypatch, handler)
+    return connection
+
+
+def test_pull_issues_marks_truncated_pagination_incomplete(monkeypatch):
+    requested_pages = []
+
+    def handler(request):
+        page = int(request.url.params["page"])
+        requested_pages.append(page)
+        issues = [
+            make_issue(
+                number=(page - 1) * 100 + index + 1,
+                labels=[{"name": "fp:doing"}],
+                assignees=[{"login": "octocat"}],
+            )
+            for index in range(100)
+        ]
+        return httpx.Response(200, json=issues, request=request)
+
+    connection = _mock_pull_pages(monkeypatch, handler)
+    monkeypatch.setattr(github_issues, "MAX_PAGES", 2)
+
+    result = github_issues.pull_issues(connection, "D:/repo")
+
+    assert requested_pages == [1, 2]
+    assert len(result["issues"]) == 200
+    assert result["list_complete"] is False
+
+
+def test_pull_issues_marks_short_list_complete(monkeypatch):
+    def handler(request):
+        issue = make_issue(
+            labels=[{"name": "fp:doing"}],
+            assignees=[{"login": "octocat"}],
+        )
+        return httpx.Response(200, json=[issue], request=request)
+
+    connection = _mock_pull_pages(monkeypatch, handler)
+
+    result = github_issues.pull_issues(connection, "D:/repo")
+
+    assert len(result["issues"]) == 1
+    assert result["list_complete"] is True

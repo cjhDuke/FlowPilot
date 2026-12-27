@@ -57,6 +57,12 @@ class GitHubError(RuntimeError):
         self.code = code
 
 
+def is_issue_deleted_error(error) -> bool:
+    return isinstance(error, GitHubError) and (
+        error.status_code == 410 or error.code == "issue_deleted"
+    )
+
+
 class ConnectionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -374,6 +380,11 @@ def _response_error(response, token=""):
         return GitHubError(
             "未找到 GitHub 仓库、分支或 Pull Request，请确认登录账号已获授权访问该仓库。",
             404, "not_found",
+        )
+    if status_code == 410:
+        return GitHubError(
+            "关联的 GitHub Issue 已删除，无法继续执行远端操作。",
+            410, "issue_deleted",
         )
     if status_code in {405, 409}:
         message = detail or "可能存在冲突、分支保护或未满足的检查。"

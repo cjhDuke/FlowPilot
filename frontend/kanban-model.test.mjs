@@ -74,6 +74,20 @@ test('需求看板移除工作台入口并提供可恢复、可清空的回收�
   assert.match(source, /后续同步时重新出现在看板中/)
 })
 
+test('GitHub Issue 已删除的卡片使用独立徽标并只执行本地操作', () => {
+  const source = readFileSync(new URL('./dist/kanban.js', import.meta.url), 'utf8')
+  const css = readFileSync(new URL('./dist/collaboration.css', import.meta.url), 'utf8')
+  assert.match(source, /github_issue_deleted: Boolean\(card\.github_issue_deleted\)/)
+  assert.match(source, /const githubDeleted = Boolean\(card\.github_issue_deleted\)/)
+  assert.match(source, /githubDeleted[\s\S]{0,180}GitHub Issue 已删除/)
+  assert.match(source, /已解除关联并按本地需求保留/)
+  assert.match(source, /移入回收站、恢复、编辑和本地附件操作只在本机处理/)
+  assert.match(source, /关联的 GitHub Issue 已删除，已解除关联并转入待办，按本地需求处理/)
+  assert.match(source, /GitHub Issue 已删除（本地需求）/)
+  assert.match(css, /\.kanban-card\.github-issue-deleted\{[^}]*#fff9f0f2/)
+  assert.match(css, /\.kanban-github-deleted\{[^}]*#fff4e4/)
+})
+
 test('待合并详情使用关联 PR 的编号、标题和原始多行说明，缺失时不混用 Issue 内容', () => {
   const issue = {github_number: 90, title: '需求标题', detail: '需求说明'}
   const body = '  第一行\n\n- 第二行 <示例>'

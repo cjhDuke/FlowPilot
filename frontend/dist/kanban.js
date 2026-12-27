@@ -274,6 +274,7 @@ function fromCard(card) {
     github_url: card.github_url || '',
     github_number: card.github_number || 0,
     github_repo: card.github_repo || '',
+    github_issue_deleted: Boolean(card.github_issue_deleted),
     title: card.title,
     detail: card.detail || '',
     status: card.status,
@@ -322,8 +323,10 @@ export function createKanban(React, glass, request, Choice) {
     const attachments = Array.isArray(card.attachments) ? card.attachments : []
     const images = attachments.filter(item => item.kind === 'image')
     const files = attachments.filter(item => item.kind !== 'image')
+    const githubDeleted = Boolean(card.github_issue_deleted)
     return h('article', {
-      className: 'kanban-card' + (dragging ? ' dragging' : '') + (dropBefore ? ' drop-before' : ''),
+      className: 'kanban-card' + (githubDeleted ? ' github-issue-deleted' : '')
+        + (dragging ? ' dragging' : '') + (dropBefore ? ' drop-before' : ''),
       draggable: true,
       onClick: event => {
         if (event.defaultPrevented) return
@@ -343,12 +346,17 @@ export function createKanban(React, glass, request, Choice) {
       h('span', {className: 'kanban-card-meta'},
         h('span', {className: `kanban-priority ${card.priority}`}, PRIORITY_LABELS[card.priority] || '中'),
         (card.pr_number || card.pr_title || card.pr_url) && h('a', {className:'kanban-pr-badge', href:card.pr_url||undefined, target:card.pr_url?'_blank':undefined, rel:'noopener noreferrer', onClick:event=>event.stopPropagation()}, card.pr_number ? `PR #${card.pr_number}` : 'PR'),
-        card.github_url && h('a', {
-          className: 'kanban-github-link',
-          href: card.github_url, target: '_blank', rel: 'noopener noreferrer',
-          title: `在 GitHub 打开 Issue #${card.github_number}`,
-          onClick: event => event.stopPropagation(),
-        }, `#${card.github_number}`)),
+        githubDeleted
+          ? h('span', {
+              className: 'kanban-github-deleted',
+              title: '关联的 GitHub Issue 已删除，已解除关联，本条需求按本地需求处理',
+            }, 'GitHub Issue 已删除')
+          : card.github_url && h('a', {
+              className: 'kanban-github-link',
+              href: card.github_url, target: '_blank', rel: 'noopener noreferrer',
+              title: `在 GitHub 打开 Issue #${card.github_number}`,
+              onClick: event => event.stopPropagation(),
+            }, `#${card.github_number}`)),
       h('span', {className: 'kanban-card-side'},
         attachments.length > 0 && h('span', {
           className: 'kanban-attachment-count',
@@ -1405,8 +1413,12 @@ export function createKanban(React, glass, request, Choice) {
         setGithubTarget(current => ({
           ...(current || {}), full_name: result.repository || '', github_url: result.github_url || '',
         }))
+        const unlinked = Number(result.unlinked || 0)
         setNotice(`已同步 GitHub · ${result.repository || ''}：新增 ${result.imported ?? 0} 条，`
-          + `更新 ${result.updated ?? 0} 条，共 ${result.total ?? items.length} 条需求。`)
+          + `更新 ${result.updated ?? 0} 条，共 ${result.total ?? items.length} 条需求。`
+          + (unlinked > 0
+            ? ` 其中 ${unlinked} 条关联的 GitHub Issue 已删除，已解除关联并按本地需求保留。`
+            : ''))
       } catch (problem) {
         setError(String(problem))
       } finally {
@@ -1463,7 +1475,9 @@ export function createKanban(React, glass, request, Choice) {
           ...(items || []).filter(item => item.id !== saved.id),
           saved,
         ]))
-        setNotice(`已通过「${saved.title}」的评审，需求已加入待办。`)
+        setNotice(saved.github_issue_deleted
+          ? `「${saved.title}」关联的 GitHub Issue 已删除，已解除关联并转入待办，按本地需求处理。`
+          : `已通过「${saved.title}」的评审，需求已加入待办。`)
       } catch (problem) {
         setReviewError(String(problem))
       } finally {
@@ -1479,8 +1493,13 @@ export function createKanban(React, glass, request, Choice) {
         const saved = await request('/kanban/' + item.id + '/restore', 'POST')
         setTrash(items => items.filter(current => current.id !== item.id))
         setCards(items => sortCards([...(items || []), saved]))
+        const githubLinked = saved.source === 'github'
+          && !saved.github_issue_deleted && Boolean(saved.github_number)
         setNotice(`已恢复「${saved.title}」`
-          + (saved.source === 'github' && saved.status !== 'done' ? '，GitHub Issue 已重新打开。' : '。'))
+          + (githubLinked && saved.status !== 'done' ? '，GitHub Issue 已重新打开。' : '')
+          + (saved.github_issue_deleted
+            ? '；关联的 GitHub Issue 已删除，本条需求按本地需求处理。'
+            : githubLinked && saved.status !== 'done' ? '' : '。'))
       } catch (problem) {
         setTrashError(String(problem))
       } finally {
@@ -1635,14 +1654,18 @@ export function createKanban(React, glass, request, Choice) {
     async function removeEditing() {
       const target = editing
       if (!target?.id || busy) return
+      const githubLinked = target.source === 'github'
+        && !target.github_issue_deleted && Boolean(target.github_number)
       setEditing(null)
       setConfirming(true)
       const ok = await confirm({
-        title: target.source === 'github' ? '将这条 GitHub 需求移入回收站？' : '将这条需求移入回收站？',
+        title: githubLinked ? '将这条 GitHub 需求移入回收站？' : '将这条需求移入回收站？',
         message: h('span', {className: 'kanban-confirm-copy'},
-          target.source === 'github'
+          githubLinked
             ? `「${target.title}」将关闭 Issue ${target.github_number ? `#${target.github_number}` : ''} 并移入回收站，可随时恢复。`
-            : `「${target.title}」将移入回收站，可随时恢复。`),
+            : target.github_issue_deleted
+              ? `「${target.title}」关联的 GitHub Issue 已删除，移入回收站只会更新本机，可随时恢复。`
+              : `「${target.title}」将移入回收站，可随时恢复。`),
         confirmLabel: '移入回收站',
         cancelLabel: '取消',
         danger: true,
@@ -1659,7 +1682,8 @@ export function createKanban(React, glass, request, Choice) {
         await request('/kanban/' + target.id, 'DELETE')
         setCards(items => (items || []).filter(item => item.id !== target.id))
         setEditing(current => (current?.id === target.id ? null : current))
-        setNotice(`已将「${target.title}」移入回收站。`)
+        setNotice(`已将「${target.title}」移入回收站`
+          + (target.github_issue_deleted ? '；关联的 GitHub Issue 已删除，本条需求按本地需求处理。' : '。'))
       } catch (problem) {
         setError(String(problem))
         setEditing(current => current || target)
@@ -2256,14 +2280,17 @@ export function createKanban(React, glass, request, Choice) {
             onValueChange: value => setEditing({...editing, tags: value}),
             placeholder: '用逗号分隔，例如：UI、Git、评审', 'aria-label': '需求标签'})),
         renderAttachmentManager(),
-        editing?.source === 'github' && h('p', {className: 'kanban-agent-note'},
-          '来自 GitHub ',
-          editing.github_repo ? `${editing.github_repo} ` : '',
-          editing.github_url
-            ? h('a', {href: editing.github_url, target: '_blank', rel: 'noopener noreferrer'},
-              `#${editing.github_number}`)
-            : `#${editing.github_number}`,
-          '（移入回收站会关闭 Issue，恢复时重新打开）。'),
+        editing?.github_issue_deleted
+          ? h('p', {className: 'kanban-agent-note kanban-github-deleted-note'},
+              '关联的 GitHub Issue 已删除，已解除关联；移入回收站、恢复、编辑和本地附件操作只在本机处理。')
+          : editing?.source === 'github' && h('p', {className: 'kanban-agent-note'},
+              '来自 GitHub ',
+              editing.github_repo ? `${editing.github_repo} ` : '',
+              editing.github_url
+                ? h('a', {href: editing.github_url, target: '_blank', rel: 'noopener noreferrer'},
+                  `#${editing.github_number}`)
+                : `#${editing.github_number}`,
+              '（移入回收站会关闭 Issue，恢复时重新打开）。'),
         planTasks.length > 1 && h('section', {className: 'kanban-plan-progress', 'aria-label': '工作流程进度'},
           h('div', {className: 'kanban-plan-progress-head'},
             h('strong', null, '工作流程进度')),
@@ -2404,7 +2431,9 @@ export function createKanban(React, glass, request, Choice) {
               h('div', {className: 'kanban-review-meta'},
                 h('span', {className: `kanban-priority ${card.priority}`},
                   PRIORITY_LABELS[card.priority] || '中'),
-                card.github_url
+                card.github_issue_deleted
+                  ? h('span', {className: 'kanban-github-deleted'}, 'GitHub Issue 已删除')
+                  : card.github_url
                   ? h('a', {
                     className: 'kanban-github-link', href: card.github_url, target: '_blank',
                     rel: 'noopener noreferrer',
@@ -2420,7 +2449,7 @@ export function createKanban(React, glass, request, Choice) {
               h(Button, {
                 type: 'button', size: 'sm', variant: 'filled',
                 loading: reviewBusy === card.id,
-                disabled: !reviewAllowed || !!reviewBusy,
+                disabled: !reviewAllowed || !!reviewBusy || card.github_issue_deleted,
                 title: reviewAllowed ? '通过评审后进入待办，之后可以领取' : reviewPermissionText,
                 'aria-label': `通过「${card.title}」的评审`,
                 onClick: () => approveReview(card),
@@ -2448,9 +2477,11 @@ export function createKanban(React, glass, request, Choice) {
           h('div', {className: 'kanban-trash-copy'},
             h('strong', null, item.title),
             h('span', null,
-              (item.source === 'github'
-                ? `GitHub ${item.github_repo || ''} #${item.github_number || ''}`
-                : '本机需求'),
+              (item.github_issue_deleted
+                ? 'GitHub Issue 已删除（本地需求）'
+                : item.source === 'github'
+                  ? `GitHub ${item.github_repo || ''} #${item.github_number || ''}`
+                  : '本机需求'),
               ' · ', item.deleted_at
                 ? new Date(item.deleted_at).toLocaleString('zh-CN', {month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit'})
                 : '')),

@@ -666,7 +666,6 @@ def create_app(database, *, start_auto_sync=False):
                 )
             board = kanban.get_board_settings(conn)
             repo_target = card.get("project_repo") or board["repo"]
-            source = kanban.board_source(conn, repo_target)
             remote = kanban.board_github_remote(conn, repo_target)
         repo = card.get("project_repo") or board["repo"]
         if not repo:
@@ -676,9 +675,8 @@ def create_app(database, *, start_auto_sync=False):
         if resuming and card.get("branch"):
             requested_branch = card["branch"]
         login = ""
-        if source == "github":
-            if not card.get("github_number"):
-                raise HTTPException(409, "这条需求没有关联 GitHub Issue，无法领取。")
+        linked = github_issues.has_valid_issue_link(card)
+        if linked:
             set_claim_progress(item_id, "正在同步 GitHub Issue…")
             try:
                 with connect() as conn:
@@ -686,37 +684,49 @@ def create_app(database, *, start_auto_sync=False):
                     latest = github_issues.pull_issue(conn, repo, card, remote=remote)
                     kanban.save_github_cards(conn, repo, [latest])
             except github_pr.GitHubError as error:
-                raise HTTPException(error.status_code, str(error)) from None
+                if github_pr.is_issue_deleted_error(error):
+                    with connect() as conn:
+                        kanban.mark_github_issue_deleted(conn, item_id)
+                    linked = False
+                else:
+                    raise HTTPException(error.status_code, str(error)) from None
             except git_tree.GitError as error:
                 raise HTTPException(422, str(error)) from None
-            local_owner = str(card.get("assignee") or "").strip()
-            if resuming and local_owner and local_owner != login:
-                raise HTTPException(409, f"这条需求已由 @{local_owner} 领取。")
-            owner = str(latest.get("assignee") or "").strip()
-            remote_doing_mine = latest.get("status") == "doing" and owner == login
-            remote_unclaimed = latest.get("status") == "backlog" and not owner
-            if not remote_unclaimed and not remote_doing_mine:
-                message = f"这条 GitHub 需求已被 @{owner} 领取。" if owner else "这条 GitHub 需求已被处理。"
-                raise HTTPException(409, message)
-            if remote_unclaimed:
-                set_claim_progress(item_id, "正在认领 GitHub Issue…")
-                try:
-                    with connect() as conn:
-                        claimed = github_issues.update_issue(
-                            conn, repo,
-                            {**card, **latest, "status": "doing", "assignee": login},
-                            remote=remote,
-                            detail_changed=False,
-                        )
-                except github_pr.GitHubError as error:
-                    raise HTTPException(error.status_code, str(error)) from None
-                except git_tree.GitError as error:
-                    raise HTTPException(422, str(error)) from None
-                if claimed.get("assignee") != login or claimed.get("status") != "doing":
-                    raise HTTPException(409, "这条 GitHub 需求已被其他成员领取。")
+            if linked:
+                local_owner = str(card.get("assignee") or "").strip()
+                if resuming and local_owner and local_owner != login:
+                    raise HTTPException(409, f"这条需求已由 @{local_owner} 领取。")
+                owner = str(latest.get("assignee") or "").strip()
+                remote_doing_mine = latest.get("status") == "doing" and owner == login
+                remote_unclaimed = latest.get("status") == "backlog" and not owner
+                if not remote_unclaimed and not remote_doing_mine:
+                    message = f"这条 GitHub 需求已被 @{owner} 领取。" if owner else "这条 GitHub 需求已被处理。"
+                    raise HTTPException(409, message)
+                if remote_unclaimed:
+                    set_claim_progress(item_id, "正在认领 GitHub Issue…")
+                    try:
+                        with connect() as conn:
+                            claimed = github_issues.update_issue(
+                                conn, repo,
+                                {**card, **latest, "status": "doing", "assignee": login},
+                                remote=remote,
+                                detail_changed=False,
+                            )
+                    except github_pr.GitHubError as error:
+                        if github_pr.is_issue_deleted_error(error):
+                            with connect() as conn:
+                                kanban.mark_github_issue_deleted(conn, item_id)
+                            linked = False
+                        else:
+                            raise HTTPException(error.status_code, str(error)) from None
+                    except git_tree.GitError as error:
+                        raise HTTPException(422, str(error)) from None
+                    else:
+                        if claimed.get("assignee") != login or claimed.get("status") != "doing":
+                            raise HTTPException(409, "这条 GitHub 需求已被其他成员领取。")
 
         def rollback_github_issue():
-            if source != "github":
+            if not linked:
                 return
             try:
                 with connect() as conn:
