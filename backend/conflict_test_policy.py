@@ -274,6 +274,23 @@ def _declared_node_test(commands, facts, file):
     return path.parent == pattern.parent and path.match(pattern.name)
 
 
+def preliminary_scope(path, base, conflicts):
+    """The unmerged index already contains the clean parts of the PR relative to main."""
+    changed = _paths(path, "diff", "--cached", "--no-renames", "--name-only", "-z", base, "--")
+    files = {name for name in changed | set(conflicts) if _safe_path(name)}
+    required = {name for name in files if _test_kind(name) or not _document(name)}
+    sources = {name for name in conflicts if name in required and not _test_kind(name)}
+    return sorted(required), _minimum_scope(sources, required)
+
+
+def _minimum_scope(source_conflicts, required_paths):
+    if len({_module(name) for name in source_conflicts}) >= 2:
+        return "integration"
+    if source_conflicts:
+        return "conflict_modules"
+    return "affected_modules" if required_paths else "docs_only"
+
+
 def collect_facts(path, tree, base, conflicts, select_optional):
     changed = _paths(path, "diff", "--name-only", "--no-renames", "-z", base, tree)
     original = _paths(path, "ls-tree", "-r", "--name-only", "-z", base)
@@ -300,14 +317,7 @@ def collect_facts(path, tree, base, conflicts, select_optional):
     }
     required_paths = source_conflicts | source_changed | tests_changed
     modules = {_module(name) for name in source_conflicts}
-    if len(modules) >= 2:
-        minimum = "integration"
-    elif source_conflicts:
-        minimum = "conflict_modules"
-    elif required_paths:
-        minimum = "affected_modules"
-    else:
-        minimum = "docs_only"
+    minimum = _minimum_scope(source_conflicts, required_paths)
     package = _tree_source(path, tree, "package.json")
     package_data = {}
     if package:
@@ -348,10 +358,13 @@ def collect_facts(path, tree, base, conflicts, select_optional):
     }
 
 
-def _normalize_manifest(value):
+def _normalize_manifest(value, *, candidate_context=None):
     if not isinstance(value, dict):
         raise ValueError("选测清单必须是 JSON 对象。")
-    allowed = {"scope", "summary", "checks", "coverage", "limitations"}
+    allowed = {"scope", "summary", "checks", "coverage", "limitations", "logic_issue"}
+    issue = value.get("logic_issue", "")
+    if not isinstance(issue, str) or len(issue) > 2000:
+        raise ValueError("logic_issue 必须是不超过 2000 字的说明。")
     unknown = set(value) - allowed
     if unknown:
         raise ValueError("选测清单包含未知字段：" + "、".join(sorted(unknown)))
@@ -452,10 +465,11 @@ def _normalize_manifest(value):
         ):
             raise ValueError("覆盖项必须列出有效项目路径。")
         references = raw.get("checks")
-        if (
-            not isinstance(references, list) or not references
-            or any(not isinstance(item, str) or item not in seen for item in references)
-        ):
+        if candidate_context and isinstance(references, list):
+            for ref in references:
+                if isinstance(ref, str) and ref not in seen:
+                    _resolve_pytest_reference(ref, checks, seen, *candidate_context)
+        if not isinstance(references, list) or not references or not all(isinstance(r, str) for r in references):
             raise ValueError("覆盖项必须引用本轮已选检查。")
         reason = str(raw.get("reason") or "").strip()
         if not reason:
@@ -465,6 +479,11 @@ def _normalize_manifest(value):
             "checks": sorted(set(references)),
             "reason": reason,
         })
+    # A later correction must not invalidate an earlier coverage reference.
+    for item in coverage:
+        for ref in item["checks"]:
+            if ref not in seen:
+                raise ValueError("覆盖项必须引用本轮已选检查。" + ref[:350])
     limitations = value.get("limitations")
     if limitations is None:
         limitations = []
@@ -476,13 +495,39 @@ def _normalize_manifest(value):
     return {
         "scope": scope,
         "summary": summary[:2000],
+        **({"logic_issue": issue.strip()} if issue.strip() else {}),
         "checks": checks,
         "coverage": coverage,
         "limitations": [item.strip()[:1000] for item in limitations],
     }
 
 
-def extract_selection(text):
+def _resolve_pytest_reference(ref, checks, seen, path, tree, files, corrections):
+    # Only reconcile two explicit paths for the same case. Never guess by filename.
+    parts = ref.split("::", 2)
+    if len(parts) != 3 or parts[0] != "pytest" or parts[1] not in files:
+        return
+    _, target, selector = parts
+    matches = [c for c in checks if c["kind"] == "pytest" and c["selector"] == selector]
+    if len(matches) != 1 or "[" in selector:
+        return
+    check = matches[0]
+    original = check["file"]
+    if original not in files:
+        return
+    old_source = _tree_source(path, tree, original)
+    old_cases = _python_cases(old_source)
+    if not old_cases or selector in old_cases:
+        return
+    if selector not in _python_cases(_tree_source(path, tree, target)):
+        return
+    corrections.append(f"{check['id']} → {ref}")
+    seen.remove(check["id"])
+    seen.add(ref)
+    check.update(file=target, id=ref)
+
+
+def _selection_payload(text):
     pattern = re.compile(
         re.escape(SELECTION_START) + r"\s*(.*?)\s*"
         + re.escape(SELECTION_END),
@@ -494,6 +539,13 @@ def extract_selection(text):
     payload = matches[-1].strip()
     if payload.startswith("```"):
         payload = re.sub(r"^```(?:json)?\s*|\s*```$", "", payload, flags=re.DOTALL)
+    return payload
+
+
+def extract_selection(text):
+    payload = _selection_payload(text)
+    if payload is None:
+        return None
     try:
         return _normalize_manifest(json.loads(payload))
     except (TypeError, ValueError) as exc:
@@ -544,11 +596,20 @@ def merge_selection(old, new):
             *old.get("limitations", []), *new["limitations"],
         ])),
         "preserved": sorted(preserved),
+        **({"logic_issue": new.get("logic_issue") or old["logic_issue"]}
+           if new.get("logic_issue") or old.get("logic_issue") else {}),
     }
 
 
 def capture_selection(report, text, *, required=False):
-    manifest = extract_selection(text)
+    report.pop("selection_draft", None)
+    try:
+        manifest = extract_selection(text)
+    except ValueError:
+        payload = _selection_payload(text)
+        if payload and len(payload) <= 32000:
+            report["selection_draft"] = payload
+        raise
     if manifest is None:
         if required:
             raise ValueError(
@@ -620,6 +681,12 @@ def _required_suites(facts):
     return suites
 
 
+class MissingCoverage(ValueError):
+    def __init__(self, paths):
+        self.paths = paths
+        super().__init__("选测清单未覆盖规则要求的改动或冲突路径：" + "、".join(paths))
+
+
 def validate_selection(selection, path, tree, facts):
     if not selection:
         raise ValueError("缺少冲突处理 Agent 的选测清单。")
@@ -658,11 +725,7 @@ def validate_selection(selection, path, tree, facts):
         for covered_path in item["paths"]:
             coverage.setdefault(covered_path, set()).update(item["checks"])
     missing = sorted(facts["required_paths"] - set(coverage))
-    if missing:
-        raise ValueError(
-            "选测清单未覆盖规则要求的改动或冲突路径：" + "、".join(missing)
-        )
-    for covered_path in sorted(facts["required_paths"]):
+    for covered_path in sorted(facts["required_paths"] & coverage.keys()):
         referenced = [checks[item] for item in coverage.get(covered_path, ())]
         has_test = any(item["kind"] in ("pytest", "node", "suite") for item in referenced)
         has_limited_command = any(
@@ -691,10 +754,13 @@ def validate_selection(selection, path, tree, facts):
             raise ValueError(
                 "全量测试范围缺少套件：" + "、".join(missing_suites)
             )
+    if missing:
+        raise MissingCoverage(missing)
     return checks, coverage
 
 
 def build_plan(path, tree, base, conflicts, select_optional, report):
+    report.pop("missing_coverage", None)
     facts = collect_facts(path, tree, base, conflicts, select_optional)
     skip_reason = rule_skip_reason(facts)
     if skip_reason and not report.get("required_case_ids"):
@@ -725,6 +791,23 @@ def build_plan(path, tree, base, conflicts, select_optional, report):
     if requested_full:
         facts["minimum_scope"] = "full"
     selection = report.get("agent_selection")
+    corrections = []
+    draft = report.get("selection_draft")
+    if draft:
+        manifest = _normalize_manifest(
+            json.loads(draft), candidate_context=(path, tree, facts["test_files"], corrections),
+        )
+        selection = merge_selection(selection, manifest)
+    if selection:
+        covered = {name for item in selection["coverage"] for name in item["paths"]}
+        extra = []
+        for name in sorted(facts["tests_changed"] - covered):
+            ids = [c["id"] for c in selection["checks"] if c.get("file") == name]
+            if ids:
+                extra.append({"paths": [name], "checks": ids, "reason": "直接执行该文件中已选用例"})
+                corrections.append("补充已选测试文件覆盖：" + name)
+        if extra:
+            selection = dict(selection, coverage=selection["coverage"] + extra)
     if not selection:
         report["selection_source"] = "selection_failed"
         raise ValueError("缺少冲突处理 Agent 的选测清单。")
@@ -737,11 +820,24 @@ def build_plan(path, tree, base, conflicts, select_optional, report):
     report.pop("selection_skip_reason", None)
     try:
         checks, coverage = validate_selection(selection, path, tree, facts)
+    except MissingCoverage as exc:
+        report["selection_source"] = "selection_failed"
+        # All submitted selectors and commands passed validation. Only the union
+        # with the supplement may be executed, after checking the whole plan again.
+        if selection.get("checks"):
+            report["agent_selection"] = selection
+            report["missing_coverage"] = exc.paths
+            report.pop("selection_draft", None)
+        raise
     except ValueError:
         report["selection_source"] = "selection_failed"
         raise
     if not checks:
         raise ValueError("已有必跑项，不能以空清单跳过验证。")
+    report["agent_selection"] = selection
+    report.pop("selection_draft", None)
+    if corrections:
+        report["selection_corrections"] = corrections
     conflict_check_ids = {
         identifier
         for item in selection["coverage"]
@@ -835,6 +931,8 @@ scope 为 integration 或 broad 时，至少一个真实集成用例必须在 ch
 scope 取 affected_modules、conflict_modules、integration、broad、full 或 docs_only 之一。
 只有明确需要全量时才使用 {{"kind":"suite","runner":"pytest","reason":"影响范围不清，执行全量测试"}} 等套件项。
 缺少测试时可用 {{"kind":"command","argv":["npm","run","build"],"purpose":"build","label":"构建","reason":"缺少对应测试","limitation":"未覆盖运行时行为"}} 等已声明命令。
+即使 Git 没有文件冲突，也要对照候选源码与主线，沿变动接口核查调用方、数据格式、状态转换与异常分支。summary 简述双方行为能否兼容、依据及验证方式。存在跨模块风险时选择能反映交互的集成用例，未覆盖的行为写入 limitations。
+若确认合并结果有功能错误（即使现有测试可能全绿），在 JSON 顶层附加字符串 logic_issue，说明文件、调用路径、触发条件和实际与预期差异，交由修复轮处理。没有确定错误时省略，不把猜测或仅缺少测试当作错误。
 最终回复末尾必须包含带标记的 JSON 清单。下面是跨模块选测示例，按真实路径和用例填写，不要照抄：
 {SELECTION_START}
 {{

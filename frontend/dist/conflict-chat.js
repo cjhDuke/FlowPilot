@@ -3,11 +3,12 @@ export const conflictRunning = status => status === 'queued' || status === 'runn
 
 export function conflictProgress(session, now = Date.now()) {
   if (!conflictRunning(session.status)) return ''
-  if (session.status === 'queued') return '已进入执行队列'
+  if (session.status === 'queued') return session.waiting_reason || '已进入执行队列'
   const live = session.live
   if (live) {
     const seconds = Math.max(0, Math.floor((now - Date.parse(live.updated)) / 1000))
-    return [live.phase, live.activity, !live.text && '等待 Agent 返回文字',
+    return [live.phase, live.activity, live.completed_commands > 0 && `已结束 ${live.completed_commands} 条命令`,
+      !live.text && !live.activity && '等待 Agent 返回文字',
       seconds >= 30 && `已 ${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒没有新输出`,
     ].filter(Boolean).join(' · ')
   }
@@ -101,9 +102,34 @@ export function createConflictFeedback(React, {Button}, request) {
   return {useConflictSessions, ReviewNotice}
 }
 
+export function compactConflictEvents(events) {
+  const started = new Map()
+  const paired = new Set()
+  for (const event of events) {
+    if (event.kind !== 'command') continue
+    const data = typeof event.data === 'string' ? JSON.parse(event.data) : event.data
+    if (!data?.item_id || !data.command) continue
+    if (data.phase === 'started') started.set(data.item_id, event)
+    if (data.phase === 'completed') {
+      const start = started.get(data.item_id)
+      if (start?.detail && event.detail?.startsWith(start.detail)) paired.add(start)
+      started.delete(data.item_id)
+    }
+  }
+  return events.filter(event => !paired.has(event))
+}
+
 export function createConflictChat(React, {Button}) {
   const {createElement: h, useEffect, useRef, useState} = React
   const AgentReply = createAgentReply(React)
+  function reply(text) {
+    if (!text?.includes('<<<FLOWPILOT_TEST_PLAN>>>')) return h(AgentReply, {text})
+    return text.split(/<<<FLOWPILOT_TEST_PLAN>>>([\s\S]*?)(?:<<<END_FLOWPILOT_TEST_PLAN>>>|$)/g)
+      .map((part, key) => key % 2
+        ? h('details', {key, className: 'ca-plan-json'},
+          h('summary', null, '选测清单 · 查看原始 JSON'), h('pre', null, part.trim()))
+        : part.trim() && h(AgentReply, {key, text: part.trim()}))
+  }
   const timeLabel = value => value && new Date(value).toLocaleTimeString('zh-CN', {hour12: false})
   const kindLabels = {
     tool_call: '工具', tool_result: '结果', command: '命令', file_change: '文件',
@@ -135,6 +161,7 @@ export function createConflictChat(React, {Button}) {
     const follow = useRef(true)
     const [expanded, setExpanded] = useState(false)
     const {messages, events} = session
+    const recentEvents = expanded ? events : compactConflictEvents(events).slice(-15)
     const pending = session.pending_messages || []
     const last = events.at(-1)
     const waiting = session.status === 'awaiting_acceptance'
@@ -170,12 +197,12 @@ export function createConflictChat(React, {Button}) {
           : message.role === 'assistant' ? '冲突合并 Agent' : '系统'),
         h('time', null, timeLabel(message.created))),
       message.role === 'assistant'
-        ? h(AgentReply, {text: message.content})
+        ? reply(message.content)
         : h('div', {className: 'ma-message-body'}, messageBody(message)))),
       live?.text && h('article', {className: 'ma-message ma-message-assistant', 'aria-live': 'polite'},
         h('div', {className: 'ma-message-head'},
           h('strong', null, '冲突合并 Agent · 处理中')),
-        h(AgentReply, {text: live.text})),
+        reply(live.text)),
       ...pending.map(message => h('article', {
         key: 'pending-' + message.id, className: 'ma-message ma-message-user ca-pending-message',
       },
@@ -188,10 +215,10 @@ export function createConflictChat(React, {Button}) {
       (events.length > 0 || history.length > 0) && h('details', {className: 'ca-fold ca-chat-log'},
         h('summary', null, events.length ? `执行过程 · ${events.length} 条记录` : '系统消息'),
         history.map(item => h('p', {key: item.id}, timeLabel(item.created), ' · ', messageBody(item))),
-        events.length > 15 && h(Button, {type: 'button', size: 'sm',
+        (expanded || events.length > recentEvents.length) && h(Button, {type: 'button', size: 'sm',
           onClick: () => setExpanded(value => !value),
         }, expanded ? '仅显示最近 15 条' : '展开全部记录'),
-        ...(expanded ? events : events.slice(-15)).map(event =>
+        ...recentEvents.map(event =>
           h('details', {key: event.id, className: 'ca-event'},
             h('summary', null, [timeLabel(event.created), kindLabels[event.kind], event.title]
               .filter(Boolean).join(' · ')),

@@ -681,20 +681,25 @@ def test_missing_selection_retries_without_running_full_suites(tmp_path, monkeyp
             on_process=None, cancelled=lambda: False,
             selection_agent=selection_agent,
         )
-    assert len(calls) == (1 if asked else 2)
+    assert len(calls) == 2
     assert report["status"] == "failed"
     assert report["selection_source"] == "selection_failed"
     assert "选测清单" in report["selection_error"]
     assert any("选测失败" in title for title, _detail in events)
 
 
+@pytest.mark.parametrize("failure", [
+    "invalid", "Codex CLI 执行超时 (240s)", "HTTP 502", "resume", "stale", "persistent", "partial", "logic",
+])
 def test_invalid_selection_retry_drops_rejected_checks_and_runs_valid_manifest(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, failure,
 ):
+    candidate = "t" * 40
+
     def git(path, *args):
         return {
             ("rev-parse", "HEAD"): "h" * 40,
-            ("write-tree",): "t" * 40,
+            ("write-tree",): candidate,
         }[args]
 
     monkeypatch.setattr(triage, "_paths", lambda *args: set())
@@ -711,12 +716,12 @@ def test_invalid_selection_retry_drops_rejected_checks_and_runs_valid_manifest(
             "changed": {"backend/core.py"},
             "diff_stat": "",
             "original": set(),
-            "candidate": {"backend/core.py", "backend/test_core.py"},
+            "candidate": {"backend/core.py", "backend/other.py", "backend/test_core.py"},
             "conflicts": set(),
             "source_changed": {"backend/core.py"},
             "source_conflicts": set(),
             "tests_changed": set(),
-            "required_paths": {"backend/core.py"},
+            "required_paths": {"backend/core.py", "backend/other.py"} if failure == "partial" else {"backend/core.py"},
             "minimum_scope": "affected_modules",
             "modules": set(),
             "test_files": {"backend/test_core.py"},
@@ -775,17 +780,65 @@ def test_invalid_selection_retry_drops_rejected_checks_and_runs_valid_manifest(
 
     def selection_agent(problem, tree):
         calls.append(problem)
+        if failure == "logic":
+            if len(calls) == 1:
+                return reply("test_ok").replace('"scope":', '"logic_issue":"主线调用方读取 id，PR 只返回 key", "scope":')
+            assert "复核修复" in problem
+            return reply("test_ok")
+        if failure == "partial":
+            if len(calls) == 1:
+                return reply("test_ok")
+            assert report["missing_coverage"] == ["backend/other.py"]
+            assert not executed
+            return reply("test_ok").replace("backend/core.py", "backend/other.py")
+        if failure == "persistent":
+            report["selection_error"] = "HTTP 502"
+            return None
+        if len(calls) == 1 and failure not in ("invalid", "stale"):
+            report["selection_error"] = failure
+            replies.pop(0)
+            return None
         return replies.pop(0)
 
-    report = {"base": "b" * 40, "head": "h" * 40, "conflicts": [], "tests": []}
+    report = {"base": "b" * 40, "head": "h" * 40, "conflicts": [], "tests": [], "selection_asked": True}
+    session = {"worktree_path": str(tmp_path)}
+    if failure == "logic":
+        with pytest.raises(RuntimeError, match="合并逻辑不兼容"):
+            triage.verify(session, report, select_optional=True, event=lambda *_: None,
+                          on_process=None, cancelled=lambda: False, selection_agent=selection_agent)
+        assert report["tests"][0]["status"] == "passed" and conflict_agent._repairable(report)
+        assert "只返回 key" in conflict_agent._repair_issue_list(report)[0]
+        assert not triage.accept_reviewed_baseline(report)
+        with pytest.raises(RuntimeError, match="合并逻辑不兼容"):
+            conflict_agent._require_auto_tests(report)
+        candidate = "f" * 40
+        executed.clear()
+    if failure in ("resume", "stale"):
+        report.update(tree=("t" if failure == "resume" else "z") * 40, selection_error="HTTP 502")
+        session["last_output"] = reply("test_ok")
+    if failure == "persistent":
+        with pytest.raises(RuntimeError, match="只读选测执行失败：HTTP 502"):
+            triage.verify(session, report, select_optional=True, event=lambda *_: None,
+                          on_process=None, cancelled=lambda: False, selection_agent=selection_agent)
+        assert len(calls) == 2 and not executed
+        return
     tree = triage.verify(
-        {"worktree_path": str(tmp_path)}, report, select_optional=True,
+        session, report, select_optional=True,
         event=lambda *_: None, on_process=None, cancelled=lambda: False,
         selection_agent=selection_agent,
     )
-    assert tree == "t" * 40
-    assert len(calls) == 2
-    assert "用例不存在" in calls[1]
+    assert tree == candidate
+    if failure == "logic":
+        assert len(calls) == 2 and not report.get("logic_issue")
+    elif failure == "partial":
+        assert len(calls) == 2
+        assert {path for group in report["agent_selection"]["coverage"]
+                for path in group["paths"]} == {"backend/core.py", "backend/other.py"}
+    elif failure == "resume":
+        assert not calls
+    else:
+        assert len(calls) == 2
+        assert ("用例不存在" if failure in ("invalid", "stale") else failure) in calls[1]
     assert report["status"] == "passed"
     assert report["selection_source"] == "agent"
     assert [item["id"] for item in report["agent_selection"]["checks"]] == [
@@ -1047,3 +1100,17 @@ def test_widget():
         retried = client.get(url).json()
         assert retried["session"]["status"] == "awaiting_acceptance", retried
         assert retried["triage"]["status"] == "passed"
+
+
+def test_slow_tests_first_without_moving_commands():
+    jobs = [({"file": name}, {"kind": "test" if name != "build" else "command"})
+            for name in ("a", "build", "b", "c")]
+    scheduled = triage.prioritize_tests(jobs, {"c": 30, "b": 1})
+    assert [job[0]["file"] for job in scheduled] == ["c", "build", "b", "a"]
+
+
+def test_preliminary_paths_include_clean_changes_and_conflicts(monkeypatch):
+    monkeypatch.setattr(triage.selection, "_paths", lambda *_: {"README.md", "backend/clean.py"})
+    assert triage.selection.preliminary_scope(".", "base", ["backend/core.py"]) == (
+        ["backend/clean.py", "backend/core.py"], "conflict_modules",
+    )

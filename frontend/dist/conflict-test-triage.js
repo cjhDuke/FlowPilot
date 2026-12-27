@@ -60,6 +60,7 @@ export function createConflictTestTriage(React, Button) {
     const result = selecting ? 'Agent 正在选测'
       : selectionFailed ? '选测失败 · 验证受阻'
       : report.selection_source === 'rule_skip' ? '按规则跳过'
+      : report.logic_issue ? '合并逻辑不兼容'
       : attention ? (report.summary || '需检查')
       : report.status === 'passed' ? `${tests.filter(test => test.status === 'passed').length}/${planned} 项通过`
       : active ? `${completed}/${planned} 项完成`
@@ -82,6 +83,7 @@ export function createConflictTestTriage(React, Button) {
             `${selectionSourceLabels[report.selection_source] ? selectionSourceLabels[report.selection_source] + ' · ' : ''}`
             + `选测范围：${scopeLabels[report.selection_scope] || report.selection_scope}`
             + (report.selection_summary ? ` · ${report.selection_summary}` : '')),
+      report.logic_issue && h('p', {className: 'ca-error', role: 'alert'}, '合并逻辑不兼容 · ', report.logic_issue),
       report.selection_limitations?.length > 0 && h('ul', {
         className: 'ca-selection-limitations', 'aria-label': '验证局限',
       }, report.selection_limitations.map((item, index) =>
@@ -91,36 +93,39 @@ export function createConflictTestTriage(React, Button) {
         h('summary', null, `冲突文件（${report.conflicts.length}）`),
         h('pre', null, report.conflicts.join('\n'))),
       (selecting || selectionFailed) && h('p', {role: 'status'},
-        `选测尝试 ${report.selection_attempts || 0} 次 · ${selecting ? '正在核对用例与覆盖范围' : '本轮测试尚未启动'}`),
+        `选测尝试 ${report.selection_attempts || 0} 次 · ${selecting ? '正在核对合并逻辑、用例与覆盖范围' : '本轮测试尚未启动'}`),
       !selecting && !selectionFailed && planned > 0 && h('div', {className: 'ca-test-overview', role: 'status'},
         h('strong', null, active
           ? `当前文件：${runningTests.map(test => test.file).join('、')}`
           : `验证进度：${completed}/${planned} 项完成`),
         h('span', null, active && `${completed}/${planned} 项完成`),
+        h('progress', {max: planned, value: completed, 'aria-label': '检查完成进度'}),
         h('small', {className: 'ca-test-concurrency'},
           `测试配置上限 ${concurrencyLimit} · 运行 ${runningTests.length} · `
           + `排队 ${queued} · 尝试 ${attemptCount} 次`),
         runningTests.map(test => h('small', {key: test.file},
           `${test.file} · 已用 ${seconds(test.elapsed_seconds) || '0.0 秒'}`
-          + ` · 已完成 ${test.completed_cases ?? 0} 个用例`
+          + ` · 已完成 ${test.completed_cases ?? 0} 个用例实例`
           + (test.attempt > 1 ? ` · 第 ${test.attempt} 次尝试` : '')))),
-      tests.map(test => h('article', {key: test.file, className: 'ca-event'},
-        h('div', {className: 'ca-event-head'},
+      tests.map(test => h('details', {key: test.file, className: 'ca-event ca-test-group',
+        open: ['failed', 'blocked', 'timeout'].includes(test.status) || undefined},
+        h('summary', {className: 'ca-event-head'},
           h('span', null, test.required ? '必跑' : '按改动选测'),
           h('strong', null, test.file),
+          test.cases?.length > 0 && h('small', null, '选中 ' + test.cases.length + ' 项'),
           h('span', null, statusLabel(test), test.cached && ' · 已复用')),
         h('small', {className: 'ca-test-meta'}, [
           `选测原因：${test.selection_reason || '未记录'}`,
           test.timeout != null && `时限 ${seconds(test.timeout)}`,
           test.elapsed_seconds != null && `已用 ${seconds(test.elapsed_seconds)}`,
-          test.completed_cases != null && `已完成 ${test.completed_cases} 个用例`,
+          test.completed_cases != null && `已完成 ${test.completed_cases} 个用例实例`,
           test.attempt && `第 ${test.attempt} 次尝试`,
           test.cached && '复用已通过结果',
           test.baseline && (test.baseline === 'failed' ? '基线也失败' : `基线 ${labels[test.baseline]}`),
         ].filter(Boolean).join(' · ')),
         test.reason && h('small', {className: 'ca-test-reason'}, test.reason),
-        test.cases?.length && h('div', {className: 'ca-required-cases'},
-          h('strong', null, `必跑用例清单（${test.cases.length}）`),
+        test.cases?.length > 0 && h('details', {className: 'ca-required-cases'},
+          h('summary', null, `必跑用例清单（${test.cases.length}）`),
           h('ul', {'aria-label': '必跑用例清单'},
             test.cases.map((item, index) => h('li', {key: item.id || index},
               h('strong', null, item.name || item.id),
@@ -129,7 +134,7 @@ export function createConflictTestTriage(React, Button) {
         test.comparison?.timed_out && h('details', {className: 'ca-test-output'},
           h('summary', null, '基线超时记录'),
           test.comparison.attempts?.map((attempt, index) => h('div', {key: index},
-            h('small', null, `第 ${index + 1} 次 · ${seconds(attempt.elapsed_seconds)} · 已完成 ${attempt.completed_cases} 个用例`),
+            h('small', null, `第 ${index + 1} 次 · ${seconds(attempt.elapsed_seconds)} · 已完成 ${attempt.completed_cases} 个用例实例`),
             h('pre', null, attempt.output)))),
         test.attempts?.length > 1 && h('details', {className: 'ca-test-attempts'},
           h('summary', null, `尝试记录（${test.attempts.length}）`),
@@ -138,7 +143,7 @@ export function createConflictTestTriage(React, Button) {
             h('small', null, [
               attempt.timeout != null && `时限 ${seconds(attempt.timeout)}`,
               attempt.elapsed_seconds != null && `已用 ${seconds(attempt.elapsed_seconds)}`,
-              attempt.completed_cases != null && `已完成 ${attempt.completed_cases} 个用例`,
+              attempt.completed_cases != null && `已完成 ${attempt.completed_cases} 个用例实例`,
             ].filter(Boolean).join(' · ')),
             attempt.output && h('pre', null, attempt.output)))),
         test.output && h('details', {className: 'ca-test-output'},
