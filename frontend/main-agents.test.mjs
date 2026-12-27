@@ -20,6 +20,7 @@ import {
   isCompletedConversation,
   isCompletedWorkspace,
   mergeAgentList,
+  mergeSelectedAgent,
   nextSelectionAfterListChange,
   orderAgentsForDisplay,
   orderMessagesChronologically,
@@ -29,8 +30,9 @@ import {
   runStatusOf,
   shouldFillSuggestedPrompt,
   statusOf,
+  subtaskProgressSummary,
+  subtaskStatusLabel,
   subtaskTypeLabel,
-  subtaskResultText,
   traceEventLabel,
   traceEventText,
   updateAgentArchived,
@@ -90,7 +92,7 @@ test('主 Agent 时间线轮询会抑制重复错误并自动清除已恢复错�
   assert.match(source, /errorRef\.current === previousError/)
 })
 
-test('子 Agent 事件按 task_id 聚合，并在主会话展示进度与最终内容', () => {
+test('子 Agent 事件按 task_id 聚合，主会话只保留紧凑实时进度', () => {
   const events = [
     {id: 'main', actor: 'main_agent', task_id: 'task-a', kind: 'text', detail: '主 Agent'},
     {id: 'queued', actor: 'sub_agent', task_id: 'task-a', kind: 'progress', detail: '开始检索'},
@@ -102,18 +104,47 @@ test('子 Agent 事件按 task_id 聚合，并在主会话展示进度与最终�
   assert.deepEqual(groups.get('task-a').map(event => event.id), ['queued', 'answer'])
   assert.deepEqual(groups.get('task-b').map(event => event.id), ['other'])
   assert.equal(groups.has(''), false)
-  assert.equal(subtaskResultText({result: '任务表结果'}, groups.get('task-a')), '子 Agent 最终结论')
-  assert.equal(subtaskResultText({result: '任务表结果'}, []), '任务表结果')
+  assert.equal(subtaskProgressSummary('queued', []), '等待执行')
+  assert.equal(subtaskProgressSummary('running', []), '正在处理')
+  assert.equal(
+    subtaskProgressSummary('running', [{kind: 'progress', title: '读取文件', detail: '已检查 3 个文件'}]),
+    '读取文件 · 已检查 3 个文件',
+  )
+  assert.equal(
+    subtaskProgressSummary('running', [{
+      kind: 'command',
+      detail: 'pytest -q\n完整命令输出不应进入主会话',
+      data: {command: 'pytest -q', output: '完整命令输出不应进入主会话'},
+    }]),
+    '运行测试',
+  )
+  assert.equal(subtaskProgressSummary('running', [{kind: 'text', detail: '完整返回内容'}]), '模型输出')
+  assert.equal(subtaskProgressSummary('done', groups.get('task-a')), '')
+  assert.equal(subtaskProgressSummary('failed', groups.get('task-a')), '')
+  assert.equal(subtaskProgressSummary('cancelled', groups.get('task-a')), '')
+  assert.equal(subtaskStatusLabel('failed'), '执行失败')
+  assert.equal(subtaskStatusLabel('error'), '执行失败')
+  assert.equal(subtaskStatusLabel('timeout'), '执行超时')
 
   const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
   const css = readFileSync(new URL('./dist/main-agents.css', import.meta.url), 'utf8')
+  const cardStart = source.indexOf('function SubtaskStatusEvent')
+  const cardSource = source.slice(cardStart, source.indexOf('function AuthorizedImage', cardStart))
+  const renderCall = source.match(/h\(SubtaskStatusEvent, \{[\s\S]*?\n\s*\}\)/)?.[0] || ''
   assert.match(source, /const subtaskEvents = groupSubagentEvents\(events\)/)
   assert.match(source, /events: subtaskEvents\.get\(String\(subtask\.taskId \|\| ''\)\) \|\| \[\]/)
-  assert.match(source, /const progressRows = groupActivityTimeline\(progressEvents\)/)
-  assert.match(source, /events: row\.items/)
-  assert.match(source, /className: 'ma-subtask-result'/)
+  assert.match(cardSource, /function SubtaskStatusEvent\(\{message, task, events = \[\], onOpen\}\)/)
+  assert.match(cardSource, /const progressSummary = subtaskProgressSummary\(status, events\)/)
+  assert.match(cardSource, /const canOpen = Boolean\(task\?\.id && onOpen\)/)
+  assert.match(cardSource, /canOpen\s*\?\s*h\('button', \{[\s\S]*?type: 'button',[\s\S]*?onClick: \(\) => onOpen\(task\.id\)/)
+  assert.match(cardSource, /查看详情 ›/)
+  assert.match(cardSource, /progressSummary && h\('div', \{\s*className: 'ma-subtask-progress',\s*role: 'status',\s*'aria-live': 'polite'/)
+  assert.doesNotMatch(cardSource, /ActivityGroup|AgentReply|OutputText|ma-subtask-timeline|ma-subtask-result|ma-subtask-history|ma-subtask-event-error|formatTime|<time|task\?\.error|meta\.error/)
+  assert.match(renderCall, /events: message\.events \|\| \[\]/)
+  assert.doesNotMatch(renderCall, /history:|agentId:|onPreview:/)
   assert.match(css, /\.ma-subtask-progress/)
-  assert.match(css, /\.ma-subtask-result/)
+  assert.match(css, /button\.ma-subtask-event-main:focus-visible/)
+  assert.doesNotMatch(css, /\.ma-subtask-(?:timeline|result|history|narrative|activity|event-error)/)
 })
 
 test('子任务类型标签使用后端标题，并在缺失、未知和空白值时正确降级', () => {
@@ -136,8 +167,10 @@ test('子任务类型标签使用后端标题，并在缺失、未知和空白�
   const collab = readFileSync(new URL('./collab-flow/index.jsx', import.meta.url), 'utf8')
   assert.match(source, /function SubtaskStatusEvent[\s\S]*?className: 'ma-subtask-type'/)
   assert.match(source, /className: 'ma-child-header'[\s\S]*?className: 'ma-subtask-type'/)
+  assert.match(source, /className: 'ma-child-heading'[\s\S]*?h\('h2'[\s\S]*?className: 'ma-subtask-type'/)
   assert.match(source, /className: 'ma-child-link'[\s\S]*?className: 'ma-subtask-type'/)
   assert.match(css, /\.ma-subtask-type/)
+  assert.match(css, /\.ma-child-heading\s*\{[^}]*display:\s*flex/)
   assert.match(nodes, /subtaskTypeLabel\(task\)/)
   assert.match(nodes, /className="fw-type-pill" title=\{typeLabel\}>\{typeLabel\}/)
   assert.match(collab, /\['任务类型', subtaskTypeLabel\(item\)\]/)
@@ -150,6 +183,13 @@ test('子任务类型标签使用后端标题，并在缺失、未知和空白�
   assert.equal(overview.nodes[0].data.agent.context_packet.tasks[0].task_title, '代码调研')
   assert.equal(focused.nodes.find(node => node.type === 'subAgentNode').data.task.task_title, '代码调研')
   assert.equal(expanded.nodes.find(node => node.type === 'subAgentNode').data.task.task_type, 'code_research')
+})
+
+test('主 Agent 卡片保持拉伸布局并限制长分支文字宽度', () => {
+  const css = readFileSync(new URL('./dist/main-agents.css', import.meta.url), 'utf8')
+  assert.match(css, /\.fp-shell \.ma-agent-open\s*\{[^}]*display:\s*flex[^}]*flex-direction:\s*column[^}]*align-items:\s*stretch[^}]*justify-content:\s*flex-start/)
+  assert.match(css, /\.ma-agent-item-meta \.ma-agent-branch\s*\{[^}]*max-width:\s*100%[^}]*overflow:\s*hidden/)
+  assert.match(css, /\.ma-agent-item-meta \.ma-agent-executor\s*\{[^}]*min-width:\s*0[^}]*text-overflow:\s*ellipsis/)
 })
 
 test('子 Agent 会话同步工具调用与返回输出，并在进入后直接展示执行时间线', () => {
@@ -279,6 +319,32 @@ test('协作工作台子 Agent 可进入主 Agent 子会话查看执行过程', 
   assert.match(collab, /进入子会话/)
 })
 
+test('列表与时间线乱序返回时使用较新的会话状态，保留消息和列表摘要', () => {
+  const queued = {id: 'a', state_revision: 1, status: 'queued', run_status: 'queued', queue_status: 'queued', last_message: {}}
+  const running = {id: 'a', state_revision: 2, status: 'running', run_status: 'starting', messages: []}
+  const selected = mergeSelectedAgent(queued, running)
+  assert.equal(activityOf(selected).label, '执行中')
+  assert.equal(runStatusOf(selected).label, '启动中')
+  assert.equal(selected.last_message, queued.last_message)
+  const retry = mergeSelectedAgent({...queued, state_revision: 3}, running)
+  assert.equal(activityOf(retry).label, '排队中')
+  assert.equal(retry.messages, running.messages)
+  assert.equal(activityOf(mergeSelectedAgent(queued, {...running, state_revision: 4, status: 'error', run_status: 'failed'})).busy, false)
+  const same = mergeSelectedAgent({...queued, queue_status: 'running'}, {id: 'a', state_revision: 1, status: 'queued'})
+  assert.equal(activityOf(same).key, 'running')
+})
+
+test('调度已启动或主会话已执行时清除滞后的排队提示', () => {
+  for (const agent of [
+    {status: 'queued', run_status: 'queued', queue_status: 'running'},
+    {status: 'running', run_status: 'waiting_tasks', queue_status: 'queued'},
+    {status: 'queued', run_status: 'running', queue_status: 'queued'},
+  ]) {
+    assert.equal(activityOf(agent).key, 'running')
+    assert.notEqual(runStatusOf(agent).label, '排队中')
+  }
+})
+
 test('左侧状态、输入区提示与队列状态保持一致', () => {
   assert.deepEqual(activityOf({status: 'queued', run_status: 'queued', queue_status: 'queued'}), {
     key: 'queued', busy: true, cancelling: false, label: '排队中', tone: 'busy', hint: '已进入执行队列，等待空闲执行位',
@@ -352,7 +418,7 @@ test('子任务当前状态优先任务表，缺失任务记录时回退最新�
   assert.equal(currentSubtaskStatus(null, []), 'queued')
 })
 
-test('同一 task_id 的子任务状态只聚合为一个当前入口，历史变化保留为一组时间线', () => {
+test('同一 task_id 的子任务状态只聚合为一个当前入口，不向卡片传历史', () => {
   const status = (id, task_id, value, created) => ({
     id, created, metadata: {event: 'subtask_status', task_id, status: value},
   })
@@ -375,7 +441,7 @@ test('同一 task_id 的子任务状态只聚合为一个当前入口，历史�
   const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
   assert.match(source, /groupSubtaskStatusMessages\(messages\)/)
   assert.match(source, /subtask\?\.latest === message/)
-  assert.match(source, /history: subtask\.messages/)
+  assert.doesNotMatch(source, /history: subtask\.messages/)
   assert.match(source, /currentSubtaskStatus\(task, \[message\]\)/)
   assert.doesNotMatch(source, /meta\.status \|\| task\?\.status/)
 })
@@ -931,7 +997,7 @@ test('排队消息可单条撤销且不会替换输入框内容', () => {
   assert.match(css, /\.ma-pending-cancel/)
 })
 
-test('主时间线、子任务卡片与子 Agent 会话共用活动折叠和图像画廊', () => {
+test('主时间线共享活动折叠，子任务卡仅留摘要，TaskTrace 保留完整执行细节', () => {
   const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
   const css = readFileSync(new URL('./dist/main-agents.css', import.meta.url), 'utf8')
 
@@ -960,11 +1026,18 @@ test('主时间线、子任务卡片与子 Agent 会话共用活动折叠和图�
   assert.match(source, /summary\.images\.length > 0 && h\(ImageGallery, \{/)
   assert.match(source, /function TimelineEventLog[\s\S]*?return h\(ActivityGroup, \{events, messages, agentId, onPreview\}\)/)
   assert.match(source, /function ActivityLog[\s\S]*?return h\(ActivityGroup, \{events, messages: entries, agentId, onPreview\}\)/)
-  assert.match(source, /function SubtaskStatusEvent[\s\S]*?const progressRows = groupActivityTimeline\(progressEvents\)/)
-  assert.match(source, /function SubtaskStatusEvent[\s\S]*?className: 'ma-subtask-timeline'/)
+  const subtaskCardSource = source.slice(
+    source.indexOf('function SubtaskStatusEvent'),
+    source.indexOf('function AuthorizedImage'),
+  )
+  assert.match(subtaskCardSource, /subtaskProgressSummary\(status, events\)/)
+  assert.match(subtaskCardSource, /className: 'ma-subtask-progress'/)
+  assert.doesNotMatch(subtaskCardSource, /ActivityGroup/)
   assert.match(source, /function TaskTrace[\s\S]*?const timelineRows = groupActivityTimeline\(displayed\)/)
   assert.match(source, /function TaskTrace[\s\S]*?events: row\.items/)
   assert.match(source, /function TaskTrace[\s\S]*?duplicateResultIndex/)
+  assert.match(source, /function TaskTrace[\s\S]*?snapshot\.error \?\s*'子 Agent · 执行失败'/)
+  assert.match(source, /function TaskTrace[\s\S]*?h\(AgentReply, \{text: snapshot\.error \|\| snapshot\.result\}\)/)
   assert.match(source, /groupedMessages\.map[\s\S]*?h\(ActivityGroup, \{/)
 
   assert.doesNotMatch(source, /Codex 终端调用|Codex 终端结果|Codex 文件修改/)
