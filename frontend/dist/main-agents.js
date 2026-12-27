@@ -3666,6 +3666,9 @@ export function createMainAgents(React, glass, Choice) {
     const busy = selectedActivity.busy
     const cancellingNow = cancelling || selectedActivity.cancelling
     const archived = Boolean(selected?.archived)
+    const view = requestedView === 'collab'
+      ? 'collab'
+      : (selected && !selected.executor_kind && !archived ? 'setup' : requestedView)
     const viewSwitchItems = selected && (selected.executor_kind || archived)
       ? [
           {value: 'conversation', label: '对话'},
@@ -3690,11 +3693,9 @@ export function createMainAgents(React, glass, Choice) {
       && selected.workspace_exists !== false
       && !archived
     )
-    const sideChatOpen = Boolean(selected && sideChatId === selected.id && !archived)
-    const lastSideChatAgentRef = useRef(selected)
-    if (sideChatOpen && selected) lastSideChatAgentRef.current = selected
-    const activeSideChatAgent = (sideChatOpen && selected) ? selected : lastSideChatAgentRef.current
-    const sideChatMotion = useAnimatedPresence(React, sideChatOpen, {mode: 'cloth'})
+    const sideChatOpen = Boolean(
+      selected && sideChatId === selected.id && !archived && view === 'conversation'
+    )
     useEffect(() => {
       if (detail?.id === selectedId && !busy && (
         notice === '消息已发给主 Agent，正在后台执行。'
@@ -3723,9 +3724,6 @@ export function createMainAgents(React, glass, Choice) {
     const requirementState = requirementStateOf(selected)
     const waitingForPr = Boolean(selected?.local_accepted_at)
       && !['ready', 'done'].includes(selected?.requirement_status)
-    const view = requestedView === 'collab'
-      ? 'collab'
-      : (selected && !selected.executor_kind && !archived ? 'setup' : requestedView)
     const archivedCount = agents.filter(agent => agent.archived).length
     const activeCount = agents.length - archivedCount
     const visibleAgents = sessionsForTab(agents, showArchived)
@@ -3794,13 +3792,13 @@ export function createMainAgents(React, glass, Choice) {
           items: viewSwitchItems,
           value:view,onValueChange:changeView,'aria-label':'主 Agent 页面',
         }),
-        selected && !archived && h('button', {
+        view === 'conversation' && selected && !archived && h('button', {
           type: 'button', className: 'ma-icon-btn', 'aria-label': '侧边聊天',
           'aria-controls': 'main-agent-side-chat',
-          'aria-pressed': sideChatId === selected.id,
+          'aria-pressed': sideChatOpen,
           disabled: !sideChatAvailable,
           title: sideChatAvailable
-            ? '在右侧打开或收起侧边聊天'
+            ? '在主对话右侧打开或收起侧边聊天'
             : '侧边聊天需要可用且绑定工作树的 CLI 主 Agent',
           onClick: () => setSideChatId(current => current === selected.id ? '' : selected.id),
         }, Icon(CHAT_ICON)),
@@ -4127,7 +4125,8 @@ export function createMainAgents(React, glass, Choice) {
                 onRefreshModels:refreshExecutorModels,
                 refreshingCliId,
               }),
-              view === 'conversation' && h('section', {className: 'ma-panel ma-chat-panel'},
+              view === 'conversation' && h('div', {className: 'ma-conversation-stage'},
+                h('section', {className: 'ma-panel ma-chat-panel'},
                 selected.local_accepted_at && h('div', {className: 'ma-accept-notice'},
                   h('span', null, waitingForPr
                     ? '已 Commit 本地改动；可继续 Commit 补充提交，或点击 PR 进入待合并'
@@ -4505,7 +4504,15 @@ export function createMainAgents(React, glass, Choice) {
                         className: 'ma-send-cobalt',
                         disabled: needsExecutor || permissionBusy || Boolean(selectionBusy) || cancellingNow || archived || selected.workspace_released || !selected.executor_kind || previewSubmitting || (!draft.trim() && !draftAttachments.some(a => !a._uploading)) || draftAttachments.some(a => a._uploading) || sending,
                         }, sending ? '发送中…' : draftAttachments.some(a => a._uploading) ? '附件上传中…' : previewSubmitting ? '后台提交中…' : busy ? (liveSteer ? '直接接续发送' : '发送补充消息') : '发送给主 Agent'
-                )))))))),
+                )))))),
+                sideChatOpen && h(SideChat, {
+                  key: selected.id,
+                  agent: selected,
+                  confirm,
+                  onClose: () => setSideChatId(current => (
+                    current === selected.id ? '' : current
+                  )),
+                })))),
       previewGallery?.images?.length && h(ImageLightbox, {
         images: previewGallery.images,
         index: previewGallery.index,
@@ -4513,16 +4520,6 @@ export function createMainAgents(React, glass, Choice) {
         onChange: stepPreviewGallery,
         onClose: closeImageGallery,
         onDownloadError: message => setError(message),
-      }),
-      sideChatMotion.present && activeSideChatAgent && h(SideChat, {
-        key: activeSideChatAgent.id,
-        agent: activeSideChatAgent,
-        confirm,
-        panelRef: sideChatMotion.ref,
-        exiting: sideChatMotion.exiting,
-        onClose: () => setSideChatId(current => (
-          current === activeSideChatAgent.id ? '' : current
-        )),
       }),
       commitOpen && h(Modal, {className:'fp-dialog ma-commit-dialog', open:true, title:'Commit 改动', closeButton:true, dismissible:true, onOpenChange: open => { if (!open) closePreview('commit', selectedId) }, footer:h('div', {className:'ma-accept-modal-actions'},
         h(Button, {type:'button', onClick:() => closePreview('commit', selectedId)}, '取消'),
