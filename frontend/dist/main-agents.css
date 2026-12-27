@@ -3537,6 +3537,40 @@ button.ma-subtask-event-main:focus-visible { outline: 2px solid rgba(37, 99, 235
   color: #8f2d29;
 }
 
+.fp-agent-notice.busy {
+  border-color: rgba(65, 118, 230, .26);
+  background: rgba(239, 246, 255, .92);
+  color: #27558f;
+}
+
+.fp-claim-notices {
+  position: fixed;
+  right: 24px;
+  bottom: 72px;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 10px;
+  max-width: min(420px, calc(100vw - 48px));
+  pointer-events: none;
+}
+
+.fp-claim-notices.with-preview {
+  bottom: 144px;
+}
+
+.fp-claim-notices .fp-agent-notice {
+  position: relative;
+  right: auto;
+  bottom: auto;
+  left: auto;
+  flex: none;
+  width: 100%;
+  max-width: none;
+  pointer-events: auto;
+}
+
 .fp-agent-notice-main {
   display: flex;
   align-items: center;
@@ -3553,6 +3587,10 @@ button.ma-subtask-event-main:focus-visible { outline: 2px solid rgba(37, 99, 235
   cursor: pointer;
 }
 
+.fp-agent-notice-main.is-static {
+  cursor: default;
+}
+
 .fp-agent-notice-main i {
   width: 8px;
   height: 8px;
@@ -3560,6 +3598,20 @@ button.ma-subtask-event-main:focus-visible { outline: 2px solid rgba(37, 99, 235
   border-radius: 50%;
   background: currentColor;
   box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 14%, transparent);
+}
+
+.fp-agent-notice-spinner {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  border: 2px solid color-mix(in srgb, currentColor 22%, transparent);
+  border-top-color: currentColor;
+  border-radius: 50%;
+  animation: fp-agent-notice-spin .8s linear infinite;
+}
+
+@keyframes fp-agent-notice-spin {
+  to { transform: rotate(360deg); }
 }
 
 .fp-agent-notice-main span {
@@ -3570,6 +3622,10 @@ button.ma-subtask-event-main:focus-visible { outline: 2px solid rgba(37, 99, 235
 .fp-agent-notice-main:hover span {
   text-decoration: underline;
   text-underline-offset: 2px;
+}
+
+.fp-agent-notice-main.is-static:hover span {
+  text-decoration: none;
 }
 
 .fp-agent-notice-close {
@@ -3607,6 +3663,23 @@ button.ma-subtask-event-main:focus-visible { outline: 2px solid rgba(37, 99, 235
     left: 12px;
     max-width: none;
     border-radius: 16px;
+  }
+
+  .fp-claim-notices {
+    right: 12px;
+    bottom: 132px;
+    left: 12px;
+    max-width: none;
+  }
+
+  .fp-claim-notices.with-preview {
+    bottom: 204px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fp-agent-notice-spinner {
+    animation: none;
   }
 }
 
