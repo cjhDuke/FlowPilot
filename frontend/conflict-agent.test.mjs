@@ -941,6 +941,14 @@ test('test triage distinguishes rule skip, agent selection, selection failure an
     }
     return walk(Triage({report, disabled: false, onFollowup() {}}))
   }
+  const repairing = text({
+    status: 'failed', recovery: {round: 3, limit: 8, minutes: 90, elapsed: 62, stalled: 2,
+      strategy: '切换策略', cause: '浏览器未定位', history: [{round: 2, result: '已检查依赖'}]},
+    tests: [{file: 'smoke', status: 'blocked', blocked_kind: 'environment', exit_code: 1}],
+  })
+  for (const part of ['第 3/8 轮', '切换策略', '已检查依赖', '浏览器未定位', '验证环境受阻', '退出码 1']) {
+    assert.ok(repairing.includes(part), part)
+  }
   const skipped = text({
     status: 'skipped', summary: '仅文档改动，按规则跳过功能测试。',
     selection_source: 'rule_skip',
@@ -1252,4 +1260,37 @@ test('历史验收阶段不能覆盖已合并、已清理和未持锁状态', ()
   const waiting = {...session, status: 'awaiting_acceptance', pr_state: 'open'}
   assert.equal(conflictBatchStatusLabel(waiting.status, batch, waiting), '检查自动合并条件')
   assert.equal(conflictStageLabel({...waiting, repo_lock_held: 1}), '正在自动合并 PR')
+})
+
+test('批次纯暂停消息使用批次控制，不启动新的 Agent 轮次', async t => {
+  const posts = []
+  const batch = {id: 'b', status: 'processing', current_session_id: 'one', merge_mode: 'auto', watch_new_prs: 0}
+  const page = batchPage((path, options) => {
+    if (options?.method === 'POST') {
+      posts.push(path)
+      return {batch: {...batch, status: 'paused'}}
+    }
+    if (path.endsWith('/sessions/one')) return {session: {
+      id: 'one', status: 'running', pr_number: 4, batch, pending_messages: [],
+    }}
+    return {}
+  }, 'one')
+  t.after(page.close)
+  await page.draw()
+  const chat = () => page.nodes().find(node => node.props?.onRun && node.props?.onDraft)
+  chat().props.onDraft('暂停批次')
+  await page.draw()
+  await chat().props.onRun()
+  assert.deepEqual(posts, ['/conflict-agents/batches/b/pause'])
+})
+
+test('等待实际 CI 时展示可续查入口', async t => {
+  const page = batchPage(path => path.endsWith('/sessions/one') ? {
+    session: {id: 'one', status: 'failed', pr_number: 4,
+      batch: {id: 'b', status: 'failed', current_session_id: 'one', merge_mode: 'auto'}},
+    triage: {status: 'passed', waiting_ci: true},
+  } : {}, 'one')
+  t.after(page.close)
+  await page.draw()
+  assert.match(page.text(), /继续核对 CI/)
 })

@@ -432,8 +432,8 @@ def _normalize_manifest(value, *, candidate_context=None):
             ):
                 raise ValueError("command.argv 必须是有限的非空参数数组。")
             purpose = raw.get("purpose")
-            if purpose not in ("build", "static"):
-                raise ValueError("补充命令必须标记为 build 或 static。")
+            if purpose not in ("build", "static", "smoke"):
+                raise ValueError("补充命令必须标记为 build、static 或 smoke。")
             key = _command_key(argv)
             item = {
                 "id": "command::" + key,
@@ -449,6 +449,13 @@ def _normalize_manifest(value, *, candidate_context=None):
             raise ValueError("选测清单包含重复检查项。")
         seen.add(item["id"])
         checks.append(item)
+    # IDs are derived solely from normalized checks. Short local references never supply argv.
+    aliases = {}
+    for index, check in enumerate(checks, 1):
+        aliases[f"@{index}"] = {check["id"]}
+        if check["kind"] == "command":
+            alias = check["id"].replace(" ", "/")
+            aliases.setdefault(alias, set()).add(check["id"])
     coverage = []
     raw_coverage = value.get("coverage", [])
     if not isinstance(raw_coverage, list) or len(raw_coverage) > 200:
@@ -465,6 +472,14 @@ def _normalize_manifest(value, *, candidate_context=None):
         ):
             raise ValueError("覆盖项必须列出有效项目路径。")
         references = raw.get("checks")
+        if isinstance(references, list) and all(isinstance(r, str) for r in references):
+            resolved = []
+            for ref in references:
+                targets = aliases.get(ref, set())
+                if ref not in seen and len(targets) == 1:
+                    ref = next(iter(targets))
+                resolved.append(ref)
+            references = resolved
         if candidate_context and isinstance(references, list):
             for ref in references:
                 if isinstance(ref, str) and ref not in seen:
@@ -739,7 +754,7 @@ def validate_selection(selection, path, tree, facts):
         if not has_test and not selection["limitations"] and not has_limited_command:
             raise ValueError(f"{covered_path} 缺少对应测试但未标记验证局限。")
     if scope in ("integration", "broad") and not any(
-        item["kind"] == "suite" or item.get("integration")
+        item["kind"] == "suite" or (item["kind"] in ("node", "pytest") and item.get("integration"))
         for item in checks.values()
     ):
         raise ValueError("跨模块或扩大范围时至少需要集成测试或全量套件。请在真实集成用例的 checks 项中填写 integration=true，并在 reason 说明验证的模块交互。")
@@ -926,7 +941,7 @@ def selection_contract():
 {FAILURE_RULES}
 FlowPilot 会校验上述规则下限。只能补充，不能删减此前必跑清单。
 每个 pytest/node 检查项必须填写 selector，每个用例单列一项，禁止只填文件、用 name 替代 selector 或指定整文件。
-pytest 用函数名或 TestClass::test_method，Node 用真实用例标题（嵌套用「父标题 > 子标题」）。coverage.checks 必须引用与 selector 完全一致的 ID。
+pytest 用函数名或 TestClass::test_method，Node 用真实用例标题（嵌套用「父标题 > 子标题」）。coverage.checks 优先引用本清单中从 1 开始的检查序号（如 "@1"），系统会生成 ID。
 scope 为 integration 或 broad 时，至少一个真实集成用例必须在 checks 项内显式写 "integration":true，并用 reason 说明实际验证的模块交互。不要给普通单测虚标，也不要用全量套件规避。
 scope 取 affected_modules、conflict_modules、integration、broad、full 或 docs_only 之一。
 只有明确需要全量时才使用 {{"kind":"suite","runner":"pytest","reason":"影响范围不清，执行全量测试"}} 等套件项。
@@ -943,9 +958,9 @@ scope 取 affected_modules、conflict_modules、integration、broad、full 或 d
     {{"kind":"node","file":"frontend/x.test.mjs","selector":"case name","reason":"调用对应接口"}}
   ],
   "coverage": [
-    {{"paths":["backend/module.py","frontend/view.js"],"checks":["pytest::tests/test_x.py::test_case","node::frontend/x.test.mjs::case name"],"reason":"界面调用后端接口"}}
+    {{"paths":["backend/module.py","frontend/view.js"],"checks":["@1","@2"],"reason":"界面调用后端接口"}}
   ],
   "limitations": []
 }}
 {SELECTION_END}
-检查项 ID 格式：pytest/node 为“运行器::文件::用例”，套件为“suite::pytest”或“suite::npm test”。命令 ID 为 command::小写命令及参数（斜杠分隔路径），只在目标基线 AGENTS.md 已声明的标准验证命令中选择。"""
+检查项 ID 格式：pytest/node 为“运行器::文件::用例”，套件为“suite::pytest”或“suite::npm test”。命令 ID 示例 command::npm run smoke:guide，参数用空格分隔，purpose 仅限 build、static、smoke。只在目标基线 AGENTS.md 已声明的标准验证命令中选择。"""

@@ -1,5 +1,8 @@
 """A single remote Git reference serializes conflict sessions across clones."""
 import json
+import time
+
+import conflict_recovery
 from uuid import uuid4
 
 import git_tree
@@ -32,10 +35,17 @@ def new_owner(path, session_id, pr_number, metadata=None):
 
 
 def remote_refs(workspace, *refs):
-    result = git_tree._run(
-        workspace["path"], ["ls-remote", "--refs", workspace["base"]["git_url"], *refs],
-        timeout=25, env=_GIT_ENV,
-    )
+    for attempt in range(2):
+        try:
+            result = git_tree._run(
+                workspace["path"], ["ls-remote", "--refs", workspace["base"]["git_url"], *refs],
+                timeout=25, env=_GIT_ENV,
+            )
+            break
+        except git_tree.GitError as exc:
+            if attempt or not (getattr(exc, "timed_out", False) or conflict_recovery.transient(exc)):
+                raise
+            time.sleep(1)
     return {name: oid for oid, name in (line.split("\t", 1) for line in git_tree._text(result).splitlines())}
 
 
@@ -96,9 +106,22 @@ def describe(workspace, oid):
 
 
 def replace(workspace, expected, source):
-    result = _push(workspace, expected, source)
-    if result.returncode:
-        raise LockError("仓库锁已变化或更新失败：" + _failure(workspace, result))
+    for attempt in range(2):
+        try:
+            result = _push(workspace, expected, source)
+            if not result.returncode:
+                return
+            detail = _failure(workspace, result)
+            retry = conflict_recovery.transient(detail)
+        except git_tree.GitError as exc:
+            detail = str(exc)
+            retry = getattr(exc, "timed_out", False) or conflict_recovery.transient(detail)
+        actual = current(workspace)
+        if actual == source:
+            return
+        if attempt or actual != expected or not retry:
+            raise LockError("仓库锁已变化或更新失败：" + detail)
+        time.sleep(1)
 
 
 def release_after_merge(workspace, owner):

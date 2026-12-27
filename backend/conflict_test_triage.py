@@ -12,6 +12,7 @@ import check_runner
 import git_tree
 import kanban
 import conflict_checks
+import conflict_recovery
 import conflict_test_policy as selection
 from conflict_test_policy import _test_kind, _git, _paths
 
@@ -322,6 +323,8 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
     required = planned["required"]
     selected = planned["selected"]
     suites = planned["suites"]
+    failed_first = {entry["file"] for entry in report.get("tests", [])
+                    if entry.get("status") in ("blocked", "failed")}
     previous_required = set(report.get("required_case_ids") or [])
     selected_ids = set(planned["required_cases"])
     required_case_ids = previous_required | selected_ids
@@ -474,6 +477,7 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
         f"必跑 {len(required_case_ids)} 项，分布在 {len(report['tests'])} 个测试、套件或补充检查。",
     )
     scheduled = prioritize_tests(jobs, session.get("_duration_history") or {})
+    scheduled = sorted(scheduled, key=lambda pair: pair[0]["file"] not in failed_first)
     results = conflict_checks.execute(str(path), tree, scheduled, event=event, on_process=on_process,
                                       cancelled=cancelled, automatic=automatic,
                                       concurrency=concurrency)
@@ -483,6 +487,16 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
         result = results[name]
         cases = entry.get("cases") or []
         runnable_cases = [case for case in cases if case.get("runnable", True)]
+        entry.setdefault("command", item["argv"])
+        if result.get("status") != "passed":
+            entry.update(output=check_runner._redact(result.get("output", ""))[-4000:],
+                         exit_code=result.get("exit_code"), runtime=result.get("runtime", {}))
+        if entry.get("command_id") and result["status"] == "blocked":
+            entry.update(status="blocked", reason=result.get("reason") or "检查未能完成",
+                         blocked_kind="timeout" if result.get("timed_out") else "environment")
+            for case in cases:
+                case.update(status="blocked", reason=entry["reason"])
+            continue
         if entry.get("command_id"):
             case = runnable_cases[0]
             if result.get("status") == "passed":
@@ -490,12 +504,23 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
                 entry["status"] = "passed"
             else:
                 timed_out = bool(result.get("timed_out"))
-                detail = (
-                    result.get("reason") or result.get("output")
-                    or "补充检查未通过。"
-                )
+                # Never infer a known failure from two generic nonzero exit codes.
+                comparison = {"file": name, "timeout": item["timeout"], "status": "pending"}
+                entry["comparison"] = comparison
+                event("对照目标分支", f"{name} · {base[:12]}")
+                baseline = conflict_checks.execute(
+                    str(path), base, [(comparison, item)], event=event, on_process=on_process,
+                    cancelled=cancelled, automatic=False, concurrency=concurrency,
+                )[name]
+                entry["baseline"] = baseline["status"]
+                current_error = check_runner._redact(result.get("output", "")).strip()
+                if baseline["status"] != "passed" or not current_error:
+                    entry.update(status="blocked", reason="补充检查未通过，无法可靠归为新增失败。")
+                    case.update(status="blocked", reason=entry["reason"])
+                    continue
+                detail = conflict_recovery.evidence(entry)
                 failure_id = hashlib.sha256(
-                    f"{entry['command_id']}\0{detail}".encode("utf-8"),
+                    f"{entry['command_id']}\0{conflict_recovery.signature(detail)}".encode("utf-8"),
                 ).hexdigest()
                 entry["failures"].append({
                     "id": failure_id,
@@ -508,7 +533,6 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
                 entry["status"] = "blocked" if timed_out else "failed"
                 entry["timed_out"] = timed_out
                 entry["reason"] = result.get("reason") or "补充检查未通过。"
-                entry["output"] = result.get("output", "")[-4000:]
             continue
         if result.get("no_tests"):
             entry.update(status="blocked", reason=result.get("reason") or "未发现测试用例。")
@@ -557,7 +581,6 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
         if cancelled():
             raise RuntimeError("用户已取消执行。")
         baseline = None
-        baseline_timed_out = False
         if name in original or name in suites:
             comparison = {"file": name, "timeout": item["timeout"], "status": "pending"}
             entry["comparison"] = comparison
@@ -568,27 +591,16 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
             if comparison["status"] == "blocked":
                 baseline = comparison
             if comparison.get("timed_out"):
-                baseline_timed_out = True
-                if not result.get("timed_out"):
-                    entry.update(
-                        status="blocked", timed_out=True,
-                        reason="基线测试重试仍超时，无法可靠对照当前失败。",
-                    )
-                    for case in cases:
-                        case["status"] = "blocked"
-                        case["reason"] = entry["reason"]
-                    continue
-        entry["baseline"] = (
-            "timeout" if baseline_timed_out else baseline["status"] if baseline else "missing"
-        )
+                entry.update(status="blocked", timed_out=True, baseline="timeout",
+                             reason="基线测试重试仍超时，无法可靠对照当前失败。")
+                for case in cases:
+                    case.update(status="blocked", reason=entry["reason"])
+                continue
+        entry["baseline"] = baseline["status"] if baseline else "missing"
         current = _failure_keys(kind, result)
-        old = (
-            current if baseline_timed_out else
-            _failure_keys(kind, baseline) if baseline and baseline["status"] == "failed" else {}
-        )
-        if not current or (not baseline_timed_out and baseline and (
-                baseline["status"] == "blocked"
-                or (baseline["status"] == "failed" and not old))):
+        old = _failure_keys(kind, baseline) if baseline and baseline["status"] == "failed" else {}
+        if not current or (baseline and (baseline["status"] == "blocked"
+                                        or (baseline["status"] == "failed" and not old))):
             entry.update(status="blocked", reason="无法可靠对照失败用例。", output=result["output"][-4000:])
             for case in cases:
                 case["status"] = "blocked"
@@ -632,7 +644,10 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
             entry["status"] = "deferred"
         else:
             entry["status"] = "passed"
-        if prefer_repair and repair_attempts < 1 and entry["failures"]:
+        reviewed = set((report.get("recovery") or {}).get("reviewed", []))
+        if prefer_repair and entry["failures"] and (
+                not repair_attempts or ("recovery" in report and any(
+                    f["id"] not in reviewed for f in entry["failures"]))):
             entry["status"] = "failed"
     blocked = [t["file"] for t in report["tests"] if t["status"] in ("failed", "blocked")]
     report["status"] = "failed" if blocked else "passed"
@@ -666,7 +681,7 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
         raise RuntimeError(report["summary"])
     if repair_attempts and any(
             t.get("status") == "deferred"
-            and t.get("baseline") in ("failed", "timeout")
+            and t.get("baseline") == "failed"
             and t.get("failures")
             for t in report["tests"]):
         report["agent_reviewed_failures"] = True
@@ -715,13 +730,14 @@ def load(conn, sid, repo):
 
 
 def accept_reviewed_baseline(report):
-    if report.get("logic_issue"):
+    if (report.get("logic_issue") or (report.get("agent_selection") or {}).get("logic_issue")
+            or (report.get("user_requested_full") and report.get("selection_scope") != "full")):
         return False
     reviewed = False
     for test in report.get("tests") or []:
         failures = test.get("failures") or []
         if (test.get("status") == "failed" and failures
-                and test.get("baseline") in ("failed", "timeout")
+                and test.get("baseline") == "failed" and not test.get("timed_out")
                 and all(failure.get("kind") in ("related", "unrelated")
                         for failure in failures)):
             test["status"] = "deferred"
@@ -761,6 +777,8 @@ def ensure_followups(conn, session, report, *, include_blocking=False):
     save(conn, session["id"], report)
     created = []
     for test in report.get("tests") or []:
+        if test.get("blocked_kind") or test.get("timed_out") or test.get("status") == "blocked":
+            continue
         for failure in test.get("failures") or []:
             eligible = failure.get("kind") in ("related", "unrelated")
             if not eligible and not (include_blocking and failure.get("kind") == "new"):

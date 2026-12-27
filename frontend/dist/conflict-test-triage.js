@@ -57,7 +57,11 @@ export function createConflictTestTriage(React, Button) {
       || tests.some(test => test.failures?.length || test.status === 'blocked')
     const selecting = report.selection_source === 'selecting'
     const selectionFailed = report.selection_source === 'selection_failed'
+    const recovery = report.recovery
+    const repairing = recovery?.round > 0 && !recovery.stopped && !recovery.resolved
+      && report.status === 'failed' && disabled
     const result = selecting ? 'Agent 正在选测'
+      : repairing ? `自动诊断 · 第 ${recovery.round}/${recovery.limit} 轮`
       : selectionFailed ? '选测失败 · 验证受阻'
       : report.selection_source === 'rule_skip' ? '按规则跳过'
       : report.logic_issue ? '合并逻辑不兼容'
@@ -71,6 +75,16 @@ export function createConflictTestTriage(React, Button) {
       open: attention || active,
     },
       h('summary', null, '提交前测试', h('span', null, result)),
+      recovery?.round > 0 && h('div', {className: 'ca-event', 'aria-label': '自动修复记录'},
+        h('strong', null, `第 ${recovery.round}/${recovery.limit} 轮 · ${recovery.strategy}`),
+        h('small', {className: 'ca-test-meta'},
+          `本轮开始前已用 ${seconds(recovery.elapsed)} · 预算 ${recovery.minutes} 分钟 · 连续无进展 ${recovery.stalled} 次`),
+        recovery.cause && h('p', null, recovery.resolved ? '此前问题 · ' : '最近阻断 · ', recovery.cause),
+        recovery.history?.length > 0 && h('details', null,
+          h('summary', null, '查看已尝试方案'),
+          recovery.history.map((item, index) => h('div', {key: index, className: 'ca-test-attempt'},
+            h('strong', null, `第 ${item.round} 轮 · ${item.strategy} · ${item.changed ? '已修改' : '未改代码'}`),
+            h('pre', null, item.result || item.cause))))),
       report.summary && !attention && report.selection_source !== 'rule_skip' && h('p', null, report.summary),
       report.selection_source === 'rule_skip'
         ? h('p', {className: 'ca-selection-scope'},
@@ -116,6 +130,8 @@ export function createConflictTestTriage(React, Button) {
           h('span', null, statusLabel(test), test.cached && ' · 已复用')),
         h('small', {className: 'ca-test-meta'}, [
           `选测原因：${test.selection_reason || '未记录'}`,
+          test.blocked_kind === 'environment' && '验证环境受阻',
+          test.exit_code != null && `退出码 ${test.exit_code}`,
           test.timeout != null && `时限 ${seconds(test.timeout)}`,
           test.elapsed_seconds != null && `已用 ${seconds(test.elapsed_seconds)}`,
           test.completed_cases != null && `已完成 ${test.completed_cases} 个用例实例`,
