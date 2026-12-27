@@ -116,7 +116,7 @@ def test_repair_only_regression_then_merge_with_known_failure(tmp_path, monkeypa
     assert len(selections) == 1
     messages = [msg["content"] for msg in detail["messages"]]
     assert sum("开始验证合并结果" in text for text in messages) == 2
-    assert any("第 1/2 次修复" in text and "test_value" in text for text in messages)
+    assert any("第 1/8 次修复" in text and "test_value" in text for text in messages)
     assert any("不阻止合并" in text and "test_existing" in text and base[:12] in text for text in messages)
     test, = detail["triage"]["tests"]
     assert test["status"] == "deferred" and test["baseline"] == "failed"
@@ -421,7 +421,7 @@ def test_candidate_timeout_is_automatically_diagnosed_and_repaired(tmp_path, mon
     assert len(repairs) == 1
     assert len(selections) == 1
     messages = [msg["content"] for msg in detail["messages"]]
-    assert any("第 1/2 次修复" in text and "测试超时" in text for text in messages)
+    assert any("第 1/8 次修复" in text and "测试超时" in text for text in messages)
     assert sum("开始验证合并结果" in text for text in messages) == 2
     test, = detail["triage"]["tests"]
     assert test["status"] == "passed" and not test.get("timed_out")

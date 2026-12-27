@@ -33,7 +33,8 @@ def _snapshot(result, timeout):
             "timed_out": result.get("timed_out", False),
             "elapsed_seconds": result.get("elapsed_seconds", 0),
             "completed_cases": result.get("completed_cases", 0),
-            "output": result.get("output", "")[-4000:]}
+            "exit_code": result.get("exit_code"), "runtime": result.get("runtime", {}),
+            "output": check_runner._redact(result.get("output", ""))[-4000:]}
 
 
 def _pytest_command(item):
@@ -88,13 +89,16 @@ def execute(root, tree, jobs, *, event, on_process, cancelled, automatic, concur
             return result, key, True
         attempts = []
         passed_cases = []
+        environment_retry = ""
         for attempt in (1, 2):
             if cancelled():
                 raise RuntimeError("用户已取消执行。")
-            timeout = item["timeout"] * attempt
+            timeout = item["timeout"] * (1 if environment_retry else attempt)
             attempt_item, preserved = _resume_item(item, passed_cases)
             start = time.monotonic()
-            publish("运行测试" if attempt == 1 else "超时，放宽预算续跑未完成用例",
+            publish("运行测试" if attempt == 1 else
+                    f"{environment_retry}，重建隔离副本并复测" if environment_retry else
+                    "超时，放宽预算续跑未完成用例",
                     attempt=attempt, attempts=list(attempts), timeout=timeout,
                     elapsed_seconds=0, completed_cases=0, output="", status="running")
 
@@ -118,6 +122,12 @@ def execute(root, tree, jobs, *, event, on_process, cancelled, automatic, concur
             attempts.append(_snapshot(result, timeout))
             if result["status"] == "passed":
                 attempts[-1].pop("output", None)
+            if attempt == 1 and result["status"] == "blocked" and not result.get("timed_out"):
+                environment_retry = check_runner.environment_problem(
+                    result.get("output", "") + "\n" + result.get("reason", ""))
+                if environment_retry:
+                    # A fresh export re-links shared dependencies and re-allocates temporary resources.
+                    continue
             if (item.get("required_cases") and result.get("timed_out")
                     and not result.get("passed_cases") and not result.get("completed_cases")
                     and timeout >= 120):

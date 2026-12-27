@@ -335,6 +335,8 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
     const [autoTest, setAutoTest] = useState(true)
     const [autoPush, setAutoPush] = useState(true)
     const [reviewLockMinutes, setReviewLockMinutes] = useState(10)
+    const [repairRounds, setRepairRounds] = useState(8)
+    const [repairMinutes, setRepairMinutes] = useState(90)
     const [autoCleanup, setAutoCleanup] = useState(false)
     const [batchCleanup, setBatchCleanup] = useState(null)
     const cleanupEnabled = batchCleanup ?? Boolean(autoCleanup || watchNewPrs)
@@ -480,6 +482,8 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
         setAutoTest(cfg.auto_test ?? true)
         setAutoPush(cfg.auto_commit_push ?? true)
         setReviewLockMinutes(cfg.review_lock_minutes ?? 10)
+        setRepairRounds(cfg.repair_rounds ?? 8)
+        setRepairMinutes(cfg.repair_minutes ?? 90)
         setAutoCleanup(cfg.auto_cleanup_worktree ?? false)
       }).catch(problem => setError(problem.message))
     }, [])
@@ -578,6 +582,8 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
         auto_test: autoTest,
         auto_commit_push: autoPush,
         review_lock_minutes: reviewLockMinutes,
+        repair_rounds: repairRounds,
+        repair_minutes: repairMinutes,
         auto_cleanup_worktree: autoCleanup,
         auto_merge_pr: false,
       }
@@ -829,6 +835,12 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       const id = detail.id
       const instruction = (drafts[id] || '').trim()
       if (busy || merging || (running(detail.status) && !instruction)) return
+      const command = /^(?:请)?(暂停|终止)(?:批次)?[。！!]*$/.exec(instruction)
+      if (command && batch?.current_session_id === id) {
+        const action = command[1] === '暂停' ? 'pause' : 'terminate'
+        if (actions[batch.status]?.includes(action)) await control(action)
+        return
+      }
       const version = selection.current
       setBusy(true)
       setLaunchState(null)
@@ -1273,6 +1285,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
     useEffect(() => {
       if (pending && !processing && pending.id === batch?.id) setPending(null)
     }, [processing, batch?.id, pending])
+    const waitingCI = detail?.triage?.waiting_ci && batch?.status === 'failed'
     const needsHelp = ['paused', 'failed'].includes(batch?.status)
     const currentRow = detail?.batch_summary.find(row => row.pr_number === detail.pr_number)
     const currentRemoval = detail && batch ? (() => {
@@ -1357,6 +1370,12 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
             {value: '', label: '默认'},
             ...(currentCli?.reasoning_efforts || []).map(value => ({value, label: value})),
           ], effort, setEffort),
+          field('每条 PR 自动修复上限', [...new Set([1, 2, 4, 6, 8, 12, 16, 24, 30, repairRounds])]
+            .sort((a, b) => a - b).map(n => ({value: String(n), label: n + ' 轮'})),
+            String(repairRounds), value => setRepairRounds(Number(value))),
+          field('自动修复时间预算', [...new Set([15, 30, 60, 90, 120, 180, 360, 720, repairMinutes])]
+            .sort((a, b) => a - b).map(n => ({value: String(n), label: n + ' 分钟'})),
+            String(repairMinutes), value => setRepairMinutes(Number(value))),
           field('等待验收时保留仓库锁', [...new Set([0, 5, 10, 15, 30, 60, 120, reviewLockMinutes])]
             .sort((a, b) => a - b).map(n => ({value: String(n), label: n ? n + ' 分钟' : '立即释放'})),
             String(reviewLockMinutes), value => setReviewLockMinutes(Number(value)))),
@@ -1593,7 +1612,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
             h('div', {className: 'ca-progress-head'},
               h('strong', {role: 'status'}, modes[batch.merge_mode] || modes.manual,
                 ' · ', batch.status === 'completed' ? '批次已完成'
-                  : conflictBatchStatusLabel(batch.status, batch, detail, merging),
+                  : waitingCI ? '等待 GitHub CI' : conflictBatchStatusLabel(batch.status, batch, detail, merging),
                 detail.batch_total && ` · 第 ${detail.batch_position}/${detail.batch_total} 条`),
               !other && h('small', {className: 'ca-lock-status'}, conflictLockLabel(detail),
                 detail.review_lock_until && ' · 保留至 ' + new Date(detail.review_lock_until).toLocaleTimeString('zh-CN', {hour12: false}),
@@ -1604,7 +1623,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
                     type: 'button', size: 'sm', key: action,
                     disabled: batchBusy || merging || busy || !!pendingAction || (settling && action !== 'terminate'),
                     onClick: () => control(action),
-                  }, actionNames[action])),
+                  }, waitingCI && action === 'retry' ? '继续核对 CI' : actionNames[action])),
               currentRemoval?.allowed && h(Button, {
                 type: 'button', size: 'sm',
                 'aria-label': `将 PR #${detail.pr_number} 移出批次`,
@@ -1615,7 +1634,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
                   || settling || !!sessionMaintenance || currentRemoval.blocked,
                 onClick: () => removePullFromBatch(currentRemoval.row),
               }, '移出批次')),
-              batch.watch_new_prs && h(Button, {
+              Boolean(batch.watch_new_prs) && h(Button, {
                 type: 'button', size: 'sm',
                 'aria-label': '取消持续发现后续 PR',
                 title: '关闭持续发现后续 PR；已加入的 PR 会继续处理',
@@ -1631,7 +1650,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
             processing && h('small', {role: 'status'}, pendingAction
               ? `已请求${actionNames[pendingAction]}，等待安全点生效。` : '终止会停止任务并释放锁。已发出的推送或合并需先确认结果。'),
             needsHelp && h('p', {role: 'alert', className: 'ca-error'},
-              '批次待人工处理 · ', diagnostic || '请检查当前 PR 的测试结果和执行记录。'),
+              waitingCI ? '等待 CI 完成 · ' : '批次待人工处理 · ', diagnostic || '请检查当前 PR 的测试结果和执行记录。'),
             h('details', {className: 'ca-fold', key: batch.id + batch.status, open: needsHelp || !actions[batch.status]},
               h('summary', null, `批次摘要（${detail.batch_summary.length}）`),
               !detail.batch_summary.length && h('small', null, '暂无批次摘要'),

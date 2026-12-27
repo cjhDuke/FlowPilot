@@ -150,14 +150,15 @@ def test_required_case_cannot_disappear_from_verification_result():
         ca._require_auto_tests(report)
 
 
-def test_readonly_followup_only_for_explicit_full_run_on_verified_clean_merge():
+def test_explicit_full_run_reuses_validated_plan_on_clean_and_conflicting_merges():
     report = {"status": "passed", "conflicts": [], "validated_selection": {"summary": "接口验证"}}
     pending = [{"content": "请再跑一遍全量测试"}]
     assert ca._only_full_test_requests(report, pending)
     assert not ca._only_full_test_requests(report, pending + [{"content": "还需要修改接口"}])
     assert not ca._only_full_test_requests(report, [{"content": "改好以后跑全量测试"}])
-    assert not ca._only_full_test_requests(dict(report, conflicts=["core.py"]), pending)
-    assert not ca._only_full_test_requests(dict(report, status="failed"), pending)
+    assert ca._only_full_test_requests(dict(report, conflicts=["core.py"]), pending)
+    assert ca._only_full_test_requests(dict(report, status="failed"), pending)
+    assert not ca._only_full_test_requests({}, pending)
 
 
 def test_live_commands_count_completed_without_publishing_command(monkeypatch):
@@ -335,19 +336,22 @@ def test_unchanged_repair_does_not_blindly_retry_and_records_followup(batch, mon
     monkeypatch.setattr(ca, "run_cli_harness", repair)
     monkeypatch.setattr(ca, "_build_env_overrides", lambda *a: {})
     batch.jobs.pop()()
-    assert len(calls) == 1, batch.detail()
+    assert len(calls) == 4, batch.detail()
+    state = batch.detail()["triage"]["recovery"]
+    assert state["stopped"] and state["stalled"] == 4
+    assert "独立诊断" in calls[-1]["prompt"]
     assert all(call["timeout"] is None for call in calls)
     messages = [msg["content"] for msg in batch.detail()["messages"]]
-    assert any("第 1/2 次修复" in content and "test_x" in content
+    assert any("第 1/8 次修复" in content and "test_x" in content
                for content in messages), messages
-    assert all(call["resume_session_id"] == "" for call in calls)
+    assert all(call["resume_session_id"] == "" for call in calls[-2:])
     assert all(
         "test_x" in call["prompt"] and "禁止暂存" in call["prompt"]
         and "PR 完整功能描述" in call["prompt"] and "滚动工作记忆" in call["prompt"]
-        for call in calls
+        for call in calls[-2:]
     )
     assert batch.detail()["session"]["external_session_id"] == ""
-    assert batch.detail()["session"]["last_error"] == "新增失败"
+    assert "新增失败" in batch.detail()["session"]["last_error"]
     assert not batch.merged and not batch.jobs
     with batch.client.app.state.connect() as conn:
         cards = conn.execute(
@@ -576,6 +580,9 @@ def test_running_followup_is_queued_and_consumed_in_same_session(
     assert progress.json()["pending_messages"] == []
     assert len(jobs) == 1 and not calls
     assert not ca._progress_query("进度如何？顺便补跑全量测试")
+    keep = client.post(url + "/run", json={"instruction": "继续"})
+    assert keep.status_code == 202 and keep.json()["progress_reply"]
+    assert keep.json()["pending_messages"] == [] and len(jobs) == 1
     closing = client.post(url + "/run", json={"instruction": "收尾时消息"})
     assert closing.status_code == 409
     assert client.get(url).json()["session"]["pending_messages"] == []

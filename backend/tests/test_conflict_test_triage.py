@@ -332,7 +332,7 @@ def test_conflict_prompt_requests_expanded_selection_and_safe_baseline_fixes(tmp
 
 @pytest.mark.parametrize("case", [
     "related", "unrelated", "new", "unknown", "candidate_timeout",
-    "baseline_timeout", "environment",
+    "baseline_timeout", "both_timeout", "environment",
 ])
 def test_automatic_mode_compares_main_and_classifies_failures(tmp_path, monkeypatch, case):
     base, head, tree = "b" * 40, "h" * 40, "t" * 40
@@ -427,11 +427,13 @@ def test_automatic_mode_compares_main_and_classifies_failures(tmp_path, monkeypa
             output="no tests ran", timed_out=False,
             completed_cases=0, elapsed_seconds=1,
         )
-    elif case == "baseline_timeout":
+    elif case in ("baseline_timeout", "both_timeout"):
         baseline = dict(
             status="blocked", reason="超时", output="partial",
             timed_out=True, completed_cases=1, elapsed_seconds=2,
         )
+        if case == "both_timeout":
+            failed = dict(baseline)
     elif case == "environment":
         failed = dict(
             status="blocked", reason="测试依赖或运行程序缺失。",
@@ -501,7 +503,7 @@ def test_automatic_mode_compares_main_and_classifies_failures(tmp_path, monkeypa
             verify()
         assert report["test_concurrency_limit"] == 4
         assert all(call[-1] == 4 for call in calls)
-        if case == "baseline_timeout":
+        if case in ("baseline_timeout", "both_timeout"):
             assert report["status"] == "manual"
         else:
             assert report["status"] == "failed"
@@ -519,7 +521,7 @@ def test_automatic_mode_compares_main_and_classifies_failures(tmp_path, monkeypa
                 conflict_agent._require_auto_tests(report)
         else:
             assert target["status"] == "blocked"
-            assert target.get("timed_out", False) is (case == "baseline_timeout")
+            assert target.get("timed_out", False) is (case in ("baseline_timeout", "both_timeout"))
     assert calls[0] == (tree, True, ["test_core.py", "test_extra.py"], 4)
     if case != "environment":
         assert calls[1] == (base, False, [failing_name], 4)
