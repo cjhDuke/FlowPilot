@@ -3841,9 +3841,9 @@ export function createMainAgents(React, glass, Choice) {
           h('button',{className:'ma-show-roster',type:'button','aria-expanded':rosterOpen,
             onClick:()=>setRosterOpen(open=>!open)},rosterOpen ? '收起列表' : '切换会话')),
         h('section', {className: 'ma-concurrency-control', 'aria-label': '调度并发上限'},
-          h('div', {className: 'ma-concurrency-copy'},
+          h('div', {className: 'ma-concurrency-copy', title: '主 Agent 与子任务共用 · 最高 15'},
             h('strong', null, '调度并发上限'),
-            h('span', null, '主 Agent 与子任务共用 · 最高 15')),
+            h('span', null, '与子任务共用 · 最高 15')),
           h(Choice, {
             'aria-label': '全局并发上限',
             value: String(concurrencyLimit),
@@ -3917,11 +3917,7 @@ export function createMainAgents(React, glass, Choice) {
                         h('span', {className: 'ma-subtask-type', title: subtaskTypeLabel(task)}, subtaskTypeLabel(task)),
                         h(StatusBadge, {agent: task})))))))
               : h('div', {className: 'ma-empty'},
-                  h('strong', null, showArchived ? '还没有已归档会话' : '还没有主 Agent'),
-                  h('p', null, showArchived
-                    ? '归档后的会话会显示在这里，可恢复或永久删除。'
-                    : '在需求看板领取需求后，会话将显示在这里。'
-                )))),
+                  showArchived ? '暂无已归档会话' : '暂无会话'))),
 
       trace && h(TaskTrace, {
         key: trace.id,
@@ -3972,13 +3968,13 @@ export function createMainAgents(React, glass, Choice) {
           h('span', null, '历史消息仍可查看；恢复后才能继续发送消息或切换执行器。')),
         !selected
           ? h('div', {className: 'ma-welcome'},
-              h('div', {className:'ma-welcome-mark'}, h('svg',{width:34,height:34,viewBox:'0 0 24 24',stroke:'currentColor',
+              h('div', {className:'ma-welcome-mark', 'aria-hidden':true}, h('svg',{width:28,height:28,viewBox:'0 0 24 24',stroke:'currentColor',
                 strokeWidth:1.6,fill:'none',strokeLinejoin:'round'},h('path',{d:'M3 4h18v13H9l-6 4z M7 9h10 M7 13h6'}))),
               h('h2', null, loading ? '正在读取会话…' : showArchived ? '暂无归档会话' : '从一条需求开始'),
               !loading && h(React.Fragment,null,
                 h('p', null, showArchived
                   ? '归档后的会话会显示在这里，可恢复或永久删除。'
-                  : '在看板领取需求后，在这里选择执行器并发送任务。'),
+                  : '在看板领取需求，即可选择执行器并发送任务。'),
                 h('div', {className: 'ma-welcome-actions'},
                   !showArchived && onOpenKanban && h(Button, {type:'button',variant:'filled',onClick:onOpenKanban}, '打开需求看板'),
                   h(Button, {type:'button',variant:'outline',onClick:()=>changeView('collab')}, '打开协作工作台'))))
