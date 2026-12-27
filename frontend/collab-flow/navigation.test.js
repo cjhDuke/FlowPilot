@@ -1,0 +1,72 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { join } from 'node:path'
+import { chromium } from 'playwright-core'
+
+test('协作工作台聚焦、对话与返回保留原总览', async t => {
+  const browser = await chromium.launch({ channel: 'msedge' })
+  t.after(() => browser.close())
+  const page = await browser.newPage({ viewport: { width: 1100, height: 800 } })
+  page.setDefaultTimeout(4500)
+  const errors = []
+  page.on('pageerror', error => { errors.push(error.message); t.diagnostic(error.stack) })
+  await page.route('**/*', route => {
+    const file = new URL(route.request().url()).pathname.slice(1)
+    if (!file) return route.fulfill({ contentType: 'text/html', body:
+      '<!doctype html><link rel="stylesheet" href="/collab-flow.css"><body style="margin:0;height:100vh"><div id="root" style="height:100%"></div>' })
+    if (!['collab-flow.js', 'collab-flow.css', 'sheet-motion.js'].includes(file)) return route.abort()
+    return route.fulfill({ path: join(import.meta.dirname, '../dist', file) })
+  })
+  await page.goto('https://workbench.test/')
+  await page.evaluate(async () => {
+    const { mountCollabFlow } = await import('/collab-flow.js')
+    mountCollabFlow(document.querySelector('#root'), {
+      mainAgents: [
+        { id: 'a', title: '需求分析板块改进'.repeat(8), status: 'running', tasks: [{ id: 's', title: '检查' }] },
+        { id: 'b', title: '已完成需求', status: 'done' }
+      ],
+      onOpenMainAgent: (...args) => { window.conversation = args }
+    })
+  })
+  const button = name => page.getByRole('button', { name, exact: true })
+  const card = page.locator('.fw-main-agent-node .fw-node-title').first()
+  const back = button('返回活跃总览')
+  await button('仅活跃').click()
+  await button('展开子 Agent').click()
+  await page.waitForTimeout(500)
+  const initial = await card.boundingBox()
+  await page.mouse.move(initial.x + 20, initial.y + 10)
+  await page.mouse.down()
+  await page.mouse.move(initial.x + 80, initial.y + 10, { steps: 8 })
+  await page.mouse.up()
+  const moved = await card.boundingBox()
+  assert.ok(moved.x > initial.x + 45)
+  await card.click()
+  await back.waitFor()
+  assert.equal(await page.locator('.cf-expand-toggle').count(), 0)
+  await page.locator('.cf-conversation').click()
+  assert.deepEqual(await page.evaluate(() => window.conversation), ['a', true])
+  await page.waitForTimeout(450)
+  await back.click()
+  await page.waitForTimeout(400)
+  assert.equal(await button('仅活跃').getAttribute('aria-pressed'), 'true')
+  assert.equal(await button('收起子 Agent').getAttribute('aria-pressed'), 'true')
+  assert.ok(Math.abs((await card.boundingBox()).x - moved.x) < 2)
+  await card.click()
+  await back.waitFor()
+  await page.setViewportSize({ width: 320, height: 650 })
+  const action = await page.locator('.cf-conversation').boundingBox()
+  assert.ok(action.x + action.width <= 320)
+  assert.ok(Math.abs(action.y - (await back.boundingBox()).y) < 2)
+  await button('更多操作').click()
+  await page.keyboard.press('Escape')
+  assert.equal(await button('更多操作').getAttribute('aria-expanded'), 'false')
+  assert.ok(await back.isVisible())
+  await button('时间线').click()
+  await page.keyboard.press('Escape')
+  await page.locator('.cf-drawer').waitFor({ state: 'hidden' })
+  assert.ok(await back.isVisible())
+  await page.keyboard.press('Escape')
+  await button('收起子 Agent').waitFor()
+  assert.deepEqual(errors, [])
+})
