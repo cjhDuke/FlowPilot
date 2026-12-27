@@ -24,6 +24,19 @@ import {
   subscribePreviews,
   updatePreview,
 } from './main-agent-previews.js'
+import {
+  clearOneClickPrState,
+  getOneClickPrRevision,
+  getOneClickPrState,
+  isMainWorktreeTarget,
+  isOneClickPrRunning,
+  ONE_CLICK_PR_STEPS,
+  oneClickPrProgressLabel,
+  oneClickPrRetryLabel,
+  oneClickPrStepNumber,
+  startOneClickPr,
+  subscribeOneClickPr,
+} from './main-agent-one-click-pr.js'
 import {createMainAgentSideChat} from './main-agent-side-chat.js'
 import {createMainAgentCache} from './main-agent-cache.js'
 import {createConfirmDialog, createConfirmController} from './confirm-dialog.js'
@@ -2346,6 +2359,10 @@ export function createMainAgents(React, glass, Choice) {
     const acceptPreviewBusy = acceptPreviewState.generating
     const acceptBusy = acceptPreviewState.submitting
     const previewSubmitting = commitBusy || acceptBusy
+    React.useSyncExternalStore(subscribeOneClickPr, getOneClickPrRevision)
+    const oneClickState = getOneClickPrState(selectedId)
+    const oneClickStepNumber = oneClickPrStepNumber(oneClickState.step)
+    const oneClickRunning = oneClickState.status === 'running' || isOneClickPrRunning(selectedId)
     const acceptOpen = acceptPreviewState.ready && acceptPreviewState.open
     const acceptPreview = acceptPreviewState.preview || null
     const acceptForm = acceptPreviewState.form || {pr_title:'',pr_body:'',pr_head:'',pr_base:'main'}
@@ -2459,6 +2476,12 @@ export function createMainAgents(React, glass, Choice) {
       cachedAgentListReady = true
       setAgents(agentsRef.current)
       return agentsRef.current
+    }
+
+    function blockOneClickConflict(agentId) {
+      if (!isOneClickPrRunning(agentId)) return false
+      setError('一键 PR 正在执行，请等待完成后再操作此会话。')
+      return true
     }
 
     function commitSelection(next) {
@@ -2871,7 +2894,7 @@ export function createMainAgents(React, glass, Choice) {
     }
 
     async function releaseWorkspace(target = selected) {
-      if (!target?.can_cleanup || cleaning || !isCompletedWorkspace(target)) return
+      if (!target?.can_cleanup || cleaning || !isCompletedWorkspace(target) || blockOneClickConflict(target.id)) return
       const agentId = target.id
       setCleaning(true)
       setError('')
@@ -2924,6 +2947,7 @@ export function createMainAgents(React, glass, Choice) {
       if (!selectedId || deleteBusy) return
       const agent = agentsRef.current.find(item => item.id === selectedId)
       if (!agent) return
+      if (blockOneClickConflict(agent.id)) return
       const promptText = resetRequirement
         ? '确定要删除此主 Agent 会话，并将关联需求退回需求池（状态变为 backlog）吗？'
         : '确定要删除此主 Agent 会话吗？（磁盘上的文件和 Git 分支不会被删除）'
@@ -3085,7 +3109,7 @@ export function createMainAgents(React, glass, Choice) {
       const currentAtts = draftAttachmentsMap[selectedId] || []
       const uploading = currentAtts.some(item => item._uploading)
       const readyIds = currentAtts.filter(item => !item._uploading && item.id).map(item => item.id)
-      if (needsExecutor || permissionBusy || selectionBusy || previewSubmitting || (!content && readyIds.length === 0) || uploading || !selectedId || sending || selected?.archived || selected?.workspace_released) return
+      if (needsExecutor || permissionBusy || selectionBusy || oneClickRunning || previewSubmitting || (!content && readyIds.length === 0) || uploading || !selectedId || sending || selected?.archived || selected?.workspace_released) return
       if (!selectedId || !selected?.executor_kind || archived || selected.workspace_released || cancelling
           || activityOf(selected).cancelling) return
       const submitted = beginDraftSend(selectedId, readyIds.length > 0)
@@ -3190,8 +3214,49 @@ export function createMainAgents(React, glass, Choice) {
       }
     }
 
+    async function runOneClickPr() {
+      if (!selectedId || !selected || oneClickRunning || busy || archived
+          || selected.workspace_released || selected.requirement_status === 'done') return
+      const agentId = selectedId
+      const state = getOneClickPrState(agentId)
+      const resumingFromCommit = state.status === 'error' && state.commitSubmitted
+      const mainWorktree = !resumingFromCommit && (
+        isMainWorktreeTarget(selected) || Boolean(commitPreviewState.mainWorktree)
+      )
+      if (mainWorktree) {
+        const confirmed = await confirm({
+          title: '确认一键 PR（主工作树）',
+          message: `当前会话绑定的是仓库主工作树：${selected.worktree_path || selected.repo_root}\n\n`
+            + '点击“一键 PR”将依次生成 Commit 文案、Commit、生成 PR 文案、Push 并创建或更新 PR。\n\n'
+            + '其中 Commit 会提交当前主工作树中的全部未提交改动，可能包含与本次需求无关的文件。'
+            + '请先在 Git 树核对差异，确认继续吗？',
+          confirmLabel: '确认并执行一键 PR',
+          cancelLabel: '取消',
+          danger: true,
+        })
+        if (!confirmed) return
+        if (selectedRef.current !== agentId || isOneClickPrRunning(agentId)) return
+      }
+      setError('')
+      const result = await startOneClickPr({
+        agentId,
+        request,
+        branch: selected.branch || '',
+        mainWorktree,
+        confirmMainWorktree: mainWorktree,
+        refresh: refreshedId => Promise.allSettled([
+          loadDetail(refreshedId, true),
+          loadAgents(refreshedId, true),
+        ]),
+      })
+      if (result && !result.ok && result.error && result.state?.status !== 'error'
+          && selectedRef.current === agentId) {
+        setError(result.error)
+      }
+    }
+
     async function openCommit() {
-      if (!selectedId) return
+      if (!selectedId || isOneClickPrRunning(selectedId)) return
       const agentId = selectedId
       const current = getPreview('commit', agentId)
       if (current.generating || current.submitting) return
@@ -3225,13 +3290,14 @@ export function createMainAgents(React, glass, Choice) {
 
     function submitCommit(event) {
       event.preventDefault()
-      if (!selectedId) return
+      if (!selectedId || isOneClickPrRunning(selectedId)) return
       const agentId = selectedId
       const preview = getPreview('commit', agentId)
       if (getPreview('accept', agentId).submitting) return
       const form = preview.form || {title:'', body:''}
       if (!preview.ready || preview.submitting || !form.title.trim()
           || (preview.mainWorktree && !preview.confirmed) || !startPreviewSubmit('commit', agentId)) return
+      clearOneClickPrState(agentId)
       setError('')
       const title = form.title.trim()
       request(`/main-agents/${encodeURIComponent(agentId)}/commit`, {
@@ -3254,7 +3320,7 @@ export function createMainAgents(React, glass, Choice) {
     }
 
     async function openAcceptance() {
-      if (!selectedId) return
+      if (!selectedId || isOneClickPrRunning(selectedId)) return
       const agentId = selectedId
       if (getPreview('commit', agentId).submitting) return
       const current = getPreview('accept', agentId)
@@ -3293,12 +3359,13 @@ export function createMainAgents(React, glass, Choice) {
 
     function submitAcceptance(event) {
       event.preventDefault()
-      if (!selectedId) return
+      if (!selectedId || isOneClickPrRunning(selectedId)) return
       const agentId = selectedId
       const preview = getPreview('accept', agentId)
       if (getPreview('commit', agentId).submitting) return
       const form = preview.form || {pr_title:'',pr_body:'',pr_head:'',pr_base:'main'}
       if (!preview.ready || preview.submitting || !form.pr_title.trim() || !startPreviewSubmit('accept', agentId)) return
+      clearOneClickPrState(agentId)
       setError('')
       const body = {...form, create_pr:true}
       request(`/main-agents/${encodeURIComponent(agentId)}/accept`, {method:'POST', body:JSON.stringify(body)})
@@ -3376,6 +3443,7 @@ export function createMainAgents(React, glass, Choice) {
 
     async function changeAgentArchive(agent, nextArchived) {
       if (!agent || pendingAgentActionsRef.current.has(agent.id)) return
+      if (blockOneClickConflict(agent.id)) return
       const before = agentsRef.current
       const index = before.findIndex(item => item.id === agent.id)
       const previous = before[index]
@@ -3437,6 +3505,7 @@ export function createMainAgents(React, glass, Choice) {
 
     async function removeAgentRecord(agent, resetRequirement = false, noticeText = '', options = {}) {
       if (!agent || pendingAgentActionsRef.current.has(agent.id)) return
+      if (blockOneClickConflict(agent.id)) return
       const before = agentsRef.current
       const index = before.findIndex(item => item.id === agent.id)
       const previous = before[index]
@@ -3464,6 +3533,7 @@ export function createMainAgents(React, glass, Choice) {
         await request(path, {method: 'DELETE'})
         clearPreview('commit', agent.id)
         clearPreview('accept', agent.id)
+        clearOneClickPrState(agent.id)
         timelines.delete(agent.id)
         setNotice(noticeText || '主 Agent 会话已删除。')
       } catch (problem) {
@@ -3484,6 +3554,7 @@ export function createMainAgents(React, glass, Choice) {
     }
 
     async function deleteAgent(agent) {
+      if (blockOneClickConflict(agent?.id)) return
       const confirmed = await confirm({
         title: '永久删除主 Agent 会话',
         message: `永久删除“${agent.requirement_title}”的主 Agent 会话？
@@ -3505,6 +3576,7 @@ export function createMainAgents(React, glass, Choice) {
 
     async function clearAgentWorkspace(agent) {
       if (!isCompletedWorkspace(agent) || cleaning) return
+      if (blockOneClickConflict(agent.id)) return
       if (selectedRef.current === agent.id) {
         await releaseWorkspace(agent)
         return
@@ -3718,7 +3790,7 @@ export function createMainAgents(React, glass, Choice) {
     const draftEffort = drafts[selectedId]
     const turnEffort = draftEffort?.executorId === selected?.executor_id && effortLevels.includes(draftEffort?.effort)
       ? draftEffort.effort : ''
-    const chatSettingsDisabled = busy || archived || sending || permissionBusy || Boolean(selectionBusy)
+    const chatSettingsDisabled = busy || archived || sending || permissionBusy || Boolean(selectionBusy) || oneClickRunning
       || selected?.workspace_released || !selected?.executor_kind
     const requirementState = requirementStateOf(selected)
     const waitingForPr = Boolean(selected?.local_accepted_at)
@@ -4003,7 +4075,7 @@ export function createMainAgents(React, glass, Choice) {
                   : h(Button, {
                       size: 'sm',
                       variant: 'outline',
-                      disabled: busy || cleaning,
+                      disabled: busy || cleaning || oneClickRunning,
                       onClick: () => releaseWorkspace(selected),
                     }, '清除工作树')),
               selected.workspace_released && h('div', {className: 'ma-notice success'}, '工作树已清理，分支与会话记录已保留。'),
@@ -4013,7 +4085,7 @@ export function createMainAgents(React, glass, Choice) {
                 h(Button, {
                   size: 'sm',
                   variant: 'outline',
-                  disabled: busy || deleteBusy,
+                  disabled: busy || deleteBusy || oneClickRunning,
                   onClick: () => clearAgentConversation(selected),
                 }, agentActions[selected.id] === 'clear' ? '清除中…' : '清除对话')),
               !selected.workspace_released && selected.workspace_exists === false && h('div', {className: 'ma-workspace-missing', role: 'alert'},
@@ -4418,6 +4490,8 @@ export function createMainAgents(React, glass, Choice) {
                       ? '此会话已归档，请先恢复后再发送消息…'
                       : !selected.executor_kind
                         ? '请先选择 CLI 执行器…'
+                        : oneClickRunning
+                          ? '一键 PR 正在后台执行，完成后可继续发送消息…'
                         : previewSubmitting
                           ? '正在后台提交 Commit/PR，完成后可继续发送消息…'
                         : busy
@@ -4463,6 +4537,50 @@ export function createMainAgents(React, glass, Choice) {
                       !executors.cli.length ? '尚未添加 CLI，配置后可发送消息。' : '当前执行器不可用，请重新选择。'),
                     selected.execution_mode === 'full' && h('span', {className: 'ma-permission-warning', role: 'status'},
                       '完全访问可读写 Worktree 外的文件')),
+                  oneClickState.status !== 'idle' && h('div', {
+                    className: `ma-one-click-pr-status ${oneClickState.status}`,
+                    role: oneClickState.status === 'error' ? 'alert' : 'status',
+                    'aria-live': 'polite',
+                  },
+                    h('div', {className: 'ma-one-click-pr-copy'},
+                      oneClickState.status === 'running' && h('div', {
+                        className: 'ma-one-click-pr-rail',
+                        'aria-hidden': 'true',
+                      }, ONE_CLICK_PR_STEPS.map((step, index) => h('span', {
+                        key: step,
+                        className: index < oneClickStepNumber - 1
+                          ? 'complete'
+                          : index === oneClickStepNumber - 1 ? 'active' : '',
+                      }))),
+                      h('strong', null,
+                        oneClickState.status === 'running'
+                          ? '一键 PR 进行中'
+                          : oneClickState.status === 'error'
+                            ? '一键 PR 已暂停'
+                            : '一键 PR 已完成'),
+                      h('span', null, oneClickPrProgressLabel(oneClickState)),
+                      oneClickState.status === 'running' && h('small', null,
+                        '可切换对话、协作工作台或顶部页面，流程会在后台继续。')),
+                    oneClickState.status === 'error' && h(Button, {
+                      type: 'button',
+                      size: 'sm',
+                      variant: 'outline',
+                      className: 'ma-one-click-pr-retry',
+                      disabled: busy || archived || selected.workspace_released
+                        || selected.requirement_status === 'done' || commitPreviewBusy
+                        || commitBusy || acceptPreviewBusy || acceptBusy || oneClickRunning,
+                      title: oneClickState.commitSubmitted
+                        ? '跳过已完成的 Commit，直接补齐 PR 文案与提交'
+                        : '从生成 Commit 文案开始重试',
+                      onClick: runOneClickPr,
+                    }, oneClickPrRetryLabel(oneClickState)),
+                    (oneClickState.status === 'done' || oneClickState.status === 'error') && h('button', {
+                      type: 'button',
+                      className: 'ma-one-click-pr-dismiss',
+                      'aria-label': oneClickState.status === 'error' ? '关闭失败提示' : '关闭完成提示',
+                      title: oneClickState.status === 'error' ? '关闭失败提示' : '关闭完成提示',
+                      onClick: () => clearOneClickPrState(selectedId),
+                    }, '×')),
                   h('div', {className: 'ma-composer-foot'},
                     h('div', {className: 'ma-composer-left'},
                       h('button', {
@@ -4483,13 +4601,19 @@ export function createMainAgents(React, glass, Choice) {
                       !busy && !archived && selected && messages.some(m => m.role === 'assistant')
                         && selected.requirement_status !== 'done' && h(React.Fragment, null,
                           h(Button, {
+                            type:'button', size:'sm', variant:'outline', className:'ma-one-click-pr-btn',
+                            disabled:busy || archived || selected.workspace_released || oneClickRunning || commitPreviewBusy || commitBusy || acceptPreviewBusy || acceptBusy,
+                            title:'一键完成：生成 Commit 文案 → Commit → 生成 PR 文案 → Push 并创建/更新 PR；可随时切换主 Agent 视图或顶部页面，流程继续。',
+                            onClick:runOneClickPr,
+                          }, oneClickRunning ? `一键 PR ${oneClickStepNumber || 1}/4…` : '一键 PR'),
+                          h(Button, {
                             type:'button', size:'sm', variant:'outline',
-                            disabled:busy || archived || selected.workspace_released || commitPreviewBusy || commitBusy || acceptBusy,
+                            disabled:busy || archived || selected.workspace_released || commitPreviewBusy || commitBusy || acceptBusy || oneClickRunning,
                             onClick:openCommit,
                           }, commitPreviewBusy ? '生成 Commit 文案…' : commitBusy ? 'Commit 提交中…' : 'Commit'),
                           h(Button, {
                             type:'button', size:'sm', variant:'outline',
-                            disabled:busy || archived || selected.workspace_released || acceptPreviewBusy || acceptBusy || commitBusy,
+                            disabled:busy || archived || selected.workspace_released || acceptPreviewBusy || acceptBusy || commitBusy || oneClickRunning,
                             onClick:openAcceptance,
                           }, acceptPreviewBusy ? '生成 PR 文案…' : acceptBusy ? 'PR 提交中…' : 'PR')),
                       busy && h(Button, {
@@ -4503,8 +4627,8 @@ export function createMainAgents(React, glass, Choice) {
                         type: 'submit',
                         variant: 'filled',
                         className: 'ma-send-cobalt',
-                        disabled: needsExecutor || permissionBusy || Boolean(selectionBusy) || cancellingNow || archived || selected.workspace_released || !selected.executor_kind || previewSubmitting || (!draft.trim() && !draftAttachments.some(a => !a._uploading)) || draftAttachments.some(a => a._uploading) || sending,
-                        }, sending ? '发送中…' : draftAttachments.some(a => a._uploading) ? '附件上传中…' : previewSubmitting ? '后台提交中…' : busy ? (liveSteer ? '直接接续发送' : '发送补充消息') : '发送给主 Agent'
+                        disabled: needsExecutor || permissionBusy || Boolean(selectionBusy) || cancellingNow || archived || selected.workspace_released || !selected.executor_kind || oneClickRunning || previewSubmitting || (!draft.trim() && !draftAttachments.some(a => !a._uploading)) || draftAttachments.some(a => a._uploading) || sending,
+                        }, sending ? '发送中…' : oneClickRunning ? `一键 PR ${oneClickStepNumber || 1}/4…` : draftAttachments.some(a => a._uploading) ? '附件上传中…' : previewSubmitting ? '后台提交中…' : busy ? (liveSteer ? '直接接续发送' : '发送补充消息') : '发送给主 Agent'
                 )))))))),
       previewGallery?.images?.length && h(ImageLightbox, {
         images: previewGallery.images,
