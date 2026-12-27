@@ -101,8 +101,8 @@
 .cf-toolbar {
   position: absolute;
   top: 14px;
-  left: 20px;
-  right: 20px;
+  left: calc(var(--ma-roster-width, 0px) + var(--ma-head-pad-x, 20px));
+  right: var(--ma-head-pad-x, 20px);
   z-index: 20;
   display: flex;
   align-items: flex-start;
@@ -1104,8 +1104,8 @@
 @media (max-width: 740px) {
   .cf-toolbar {
     top: 12px;
-    left: 16px;
-    right: 16px;
+    left: calc(var(--ma-roster-width, 0px) + var(--ma-head-pad-x, 12px));
+    right: var(--ma-head-pad-x, 12px);
     gap: 6px;
   }
 
@@ -1174,8 +1174,8 @@
 
 @media (max-width: 380px) {
   .cf-toolbar {
-    left: 8px;
-    right: 8px;
+    left: calc(var(--ma-roster-width, 0px) + var(--ma-head-pad-x, 8px));
+    right: var(--ma-head-pad-x, 8px);
   }
 
   .cf-focused-title {

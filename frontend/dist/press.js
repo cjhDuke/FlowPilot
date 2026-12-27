@@ -8,7 +8,7 @@
 const selector =
   'button:enabled, .lg-tab:not([aria-disabled="true"]), [role="button"]:not([aria-disabled="true"]):not(:disabled), .file-action:not(:has(:disabled)), .report-link, details:not(.ma-roster-more,.ma-head-more,.ma-list-actions) > summary'
 const excluded =
-  ':disabled, [aria-disabled="true"], [data-morphing], .lg-thumb, [data-no-jelly], input, textarea'
+  ':disabled, [aria-disabled="true"], [data-morphing], .lg-thumb, .lg-segmented .lg-tab, [data-no-jelly], input, textarea'
 const blockedInside = '.lg-thumb, [data-no-jelly], input, textarea'
 const longRow =
   '.fp-row,.agent-card,.project-card,.tool-btn,.log-row,.step-row,.fp-key,.lg-sidebar-menu-button,details:not(.ma-roster-more,.ma-head-more,.ma-list-actions) > summary'
