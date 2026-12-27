@@ -91,6 +91,27 @@ def _now():
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
+def _normalize_argv(argv):
+    if os.name != "nt" or not argv:
+        return argv
+    found = shutil.which(argv[0])
+    if not found:
+        return argv
+    wrapper = Path(found)
+    if wrapper.suffix.lower() not in {".cmd", ".bat"} or wrapper.stem.lower() != "npm":
+        return argv
+    script = wrapper.parent / "node_modules" / "npm" / "bin" / "npm-cli.js"
+    node = wrapper.parent / "node.exe"
+    if not node.is_file():
+        resolved_node = shutil.which("node")
+        if not resolved_node:
+            return argv
+        node = Path(resolved_node)
+    if not script.is_file():
+        return argv
+    return [str(node.resolve()), str(script.resolve()), *argv[1:]]
+
+
 def _resolve(argv):
     if not argv:
         return ""
@@ -119,7 +140,7 @@ def _environment(program, item):
 
 def describe(item: dict) -> dict:
     """Describe the executable and host environment for a checklist item."""
-    argv = item.get("argv") or []
+    argv = _normalize_argv(item.get("argv") or [])
     program = _resolve(argv) if item.get("kind") != "manual" else ""
     if item.get("kind") == "manual":
         permissions = "人工检查；不会启动程序。"
@@ -293,7 +314,7 @@ def run(root: str, commit: str, item: dict, description: dict, *, on_process=Non
                 if not actual_cwd.is_dir() or actual_cwd.resolve().is_relative_to(Path(temp).resolve()) is False:
                     raise ValueError("检查工作目录不存在或越界。")
                 cwd = str(actual_cwd)
-                argv = list(item["argv"])
+                argv = _normalize_argv(list(item["argv"]))
                 argv[0] = current["program"]
                 env = {k: os.environ[k] for k in _ENV_KEYS if os.environ.get(k)}
                 env["PYTHONDONTWRITEBYTECODE"] = "1"
