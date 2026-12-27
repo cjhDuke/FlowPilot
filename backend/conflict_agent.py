@@ -93,6 +93,10 @@ CREATE TABLE IF NOT EXISTS wb_conflict_batch (
  last_discovered_at TEXT NOT NULL DEFAULT '',
  created TEXT NOT NULL, updated TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS wb_conflict_batch_removed (
+ batch_id TEXT NOT NULL, pr_number INTEGER NOT NULL, session_id TEXT NOT NULL DEFAULT '',
+ removed_at TEXT NOT NULL, PRIMARY KEY(batch_id,pr_number)
+);
 """
 KEY_PURPOSE = "conflict-agent-api-key-v1"
 _LIFECYCLE_LABELS = {
@@ -1339,6 +1343,14 @@ def _enqueue_remote_pull(conn, workspace, batch_id, order, pull, cfg, *, now=Non
     """Idempotently add one remote PR to a dispatch batch without preparing its worktree."""
     root = str(Path(workspace["path"]).resolve())
     number = int(pull["number"])
+    if conn.execute(
+            "SELECT 1 FROM wb_conflict_batch_removed "
+            "WHERE batch_id=? AND pr_number=?",
+            (batch_id, number),
+    ).fetchone():
+        raise HTTPException(
+            409, f"PR #{number} 已从该批次移出，请手动重新添加。",
+        )
     key = _remote_session_key(workspace, number)
     existing = _dict(conn.execute(
         "SELECT * FROM wb_conflict_session WHERE requirement_id=?", (key,),
@@ -1458,7 +1470,9 @@ def _enqueue_remote_pull(conn, workspace, batch_id, order, pull, cfg, *, now=Non
 
 def _discover_batch_pulls(conn, batch, workspace, *, cfg=None):
     """Append newly opened PRs to a long-running dispatch batch."""
-    if not batch.get("watch_new_prs") or batch.get("status") in ("terminated", "completed"):
+    if not batch.get("watch_new_prs") or batch.get("status") in (
+            "paused", "terminated", "completed",
+    ):
         return {"added": [], "skipped": []}
     listing = github_pr.list_pulls(
         conn, repo=batch["repo_root"], state="open", per_page=100,
@@ -1470,38 +1484,64 @@ def _discover_batch_pulls(conn, batch, workspace, *, cfg=None):
         ),
         key=lambda pull: (str(pull.get("created_at") or ""), int(pull["number"])),
     )
-    known = {
-        int(row[0]) for row in conn.execute(
-            "SELECT pr_number FROM wb_conflict_session "
-            "WHERE batch_id=? AND COALESCE(pr_number,0)>0",
+    owns_transaction = not conn.in_transaction
+    if owns_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        current_batch = _dict(conn.execute(
+            "SELECT * FROM wb_conflict_batch WHERE id=?", (batch["id"],),
+        ).fetchone())
+        if (not current_batch or not current_batch.get("watch_new_prs")
+                or current_batch.get("status") in (
+                    "paused", "terminated", "completed",
+                )):
+            if owns_transaction:
+                conn.commit()
+            return {"added": [], "skipped": []}
+        known = {
+            int(row[0]) for row in conn.execute(
+                "SELECT pr_number FROM wb_conflict_session "
+                "WHERE batch_id=? AND COALESCE(pr_number,0)>0",
+                (batch["id"],),
+            ).fetchall()
+        }
+        known.update(
+            int(row[0]) for row in conn.execute(
+                "SELECT pr_number FROM wb_conflict_batch_removed WHERE batch_id=?",
+                (batch["id"],),
+            ).fetchall()
+        )
+        order = conn.execute(
+            "SELECT COALESCE(MAX(batch_order),0) FROM wb_conflict_session WHERE batch_id=?",
             (batch["id"],),
-        ).fetchall()
-    }
-    order = conn.execute(
-        "SELECT COALESCE(MAX(batch_order),0) FROM wb_conflict_session WHERE batch_id=?",
-        (batch["id"],),
-    ).fetchone()[0]
-    cfg = cfg or _config(conn)
-    added, skipped = [], []
-    for pull in pulls:
-        number = int(pull["number"])
-        if number in known:
-            continue
-        try:
-            order += 1
-            session_id = _enqueue_remote_pull(
-                conn, workspace, batch["id"], order, pull, cfg,
-            )
-            added.append({"session_id": session_id, "pr_number": number})
-            known.add(number)
-        except Exception as exc:
-            order -= 1
-            skipped.append({"pr_number": number, "reason": str(exc)})
-    conn.execute(
-        "UPDATE wb_conflict_batch SET last_discovered_at=?,updated=? WHERE id=?",
-        (_now(), _now(), batch["id"]),
-    )
-    return {"added": added, "skipped": skipped}
+        ).fetchone()[0]
+        cfg = cfg or _config(conn)
+        added, skipped = [], []
+        for pull in pulls:
+            number = int(pull["number"])
+            if number in known:
+                continue
+            try:
+                order += 1
+                session_id = _enqueue_remote_pull(
+                    conn, workspace, batch["id"], order, pull, cfg,
+                )
+                added.append({"session_id": session_id, "pr_number": number})
+                known.add(number)
+            except Exception as exc:
+                order -= 1
+                skipped.append({"pr_number": number, "reason": str(exc)})
+        conn.execute(
+            "UPDATE wb_conflict_batch SET last_discovered_at=?,updated=? WHERE id=?",
+            (_now(), _now(), batch["id"]),
+        )
+        if owns_transaction:
+            conn.commit()
+        return {"added": added, "skipped": skipped}
+    except Exception:
+        if owns_transaction and conn.in_transaction:
+            conn.rollback()
+        raise
 
 
 def _ensure_remote_worktree(conn, session, *, refresh=False):
@@ -3968,6 +4008,14 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
     def append_batch_pulls(batch_id: str, body: BatchAppendBody):
         return _append_batch_pulls(batch_id, body)
 
+    @sub.delete("/batches/{batch_id}/pulls/{pr_number}")
+    def remove_batch_pull(batch_id: str, pr_number: int):
+        return _remove_batch_pull(batch_id, pr_number)
+
+    @sub.delete("/batches/{batch_id}/watch")
+    def stop_batch_watch(batch_id: str):
+        return _stop_batch_watch(batch_id)
+
     @sub.post("/batches/{batch_id}/{action}")
     def control_batch(batch_id: str, action: Literal["pause", "resume", "retry", "skip", "terminate"]):
         allowed = {
@@ -4228,10 +4276,20 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
             added_ids = []
             for number in numbers:
                 if number in known:
+                    conn.execute(
+                        "DELETE FROM wb_conflict_batch_removed "
+                        "WHERE batch_id=? AND pr_number=?",
+                        (batch_id, number),
+                    )
                     continue
                 pull = dict(pulls[number])
                 pull.setdefault("body", "")
                 order += 1
+                conn.execute(
+                    "DELETE FROM wb_conflict_batch_removed "
+                    "WHERE batch_id=? AND pr_number=?",
+                    (batch_id, number),
+                )
                 session_id = _enqueue_remote_pull(
                     conn, workspace, batch_id, order, pull, cfg, now=now,
                 )
@@ -4285,6 +4343,238 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
             "session_id": batch.get("current_session_id") or "",
         }
 
+    def _remove_batch_pull(batch_id: str, pr_number: int):
+        if pr_number <= 0:
+            raise HTTPException(422, "PR 编号必须大于 0。")
+        is_current = False
+        already_removed = False
+        original_status = ""
+        removed_session_id = ""
+        repo_root = ""
+        with connect() as conn:
+            _init(conn)
+            conn.commit()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                batch = _dict(conn.execute(
+                    "SELECT * FROM wb_conflict_batch WHERE id=?", (batch_id,),
+                ).fetchone())
+                if not batch:
+                    raise HTTPException(404, "批次不存在")
+                repo_root = batch.get("repo_root") or ""
+                target = _dict(conn.execute(
+                    "SELECT * FROM wb_conflict_session "
+                    "WHERE batch_id=? AND pr_number=? AND source_kind='github_pr'",
+                    (batch_id, pr_number),
+                ).fetchone())
+                if not target:
+                    removed = _dict(conn.execute(
+                        "SELECT * FROM wb_conflict_batch_removed "
+                        "WHERE batch_id=? AND pr_number=?",
+                        (batch_id, pr_number),
+                    ).fetchone())
+                    if not removed:
+                        raise HTTPException(
+                            404, f"PR #{pr_number} 不在当前批次中。",
+                        )
+                    already_removed = True
+                    removed_session_id = removed.get("session_id") or ""
+                    conn.commit()
+                else:
+                    if (target.get("pr_state") == "merged"
+                            or target.get("status") in (
+                                "merged", "completed", "merged_cleaned",
+                            )):
+                        raise HTTPException(
+                            409, f"PR #{pr_number} 已合并，不能移出批次。",
+                        )
+                    with _ACTIVE_LOCK:
+                        active = (
+                            target["id"] in _ACTIVE_RUNS
+                            or target["id"] in _ACCEPTING
+                        )
+                    if (active
+                            or target.get("status") in ("running", "cancelling")
+                            or (target.get("status") == "queued"
+                                and int(target.get("turn_claimed") or 0))):
+                        raise HTTPException(
+                            409,
+                            f"PR #{pr_number} 正在执行，请先暂停或终止当前任务。",
+                        )
+                    if (target.get("repo_lock_oid")
+                            or target.get("repo_lock_held")
+                            or int(target.get("repo_lock_remote_version") or 0)):
+                        raise HTTPException(
+                            409,
+                            f"PR #{pr_number} 仍关联仓库锁，请先释放锁"
+                            "或跳过后再移出批次。",
+                        )
+                    original_status = batch.get("status") or ""
+                    is_current = (
+                        batch.get("current_session_id") == target["id"]
+                    )
+                    removed_session_id = target["id"]
+                    target_order = int(target.get("batch_order") or 0)
+                    detached_status = (
+                        "paused"
+                        if target.get("status") in (
+                            "ready", "queued", "awaiting_acceptance",
+                        )
+                        else target.get("status")
+                    )
+                    now = _now()
+                    conn.execute(
+                        """UPDATE wb_conflict_session
+                           SET batch_id='',batch_order=0,status=?,turn_claimed=0,
+                               turn_waiting_for='',updated=?
+                           WHERE id=?""",
+                        (detached_status, now, target["id"]),
+                    )
+                    _release_repo_turn(conn, target["id"])
+                    conn.execute(
+                        """UPDATE wb_conflict_session
+                           SET batch_order=batch_order-1,updated=?
+                           WHERE batch_id=? AND batch_order>?""",
+                        (now, batch_id, target_order),
+                    )
+                    conn.execute(
+                        """INSERT INTO wb_conflict_batch_removed(
+                               batch_id,pr_number,session_id,removed_at
+                           ) VALUES(?,?,?,?)
+                           ON CONFLICT(batch_id,pr_number) DO UPDATE SET
+                               session_id=excluded.session_id,
+                               removed_at=excluded.removed_at""",
+                        (batch_id, pr_number, target["id"], now),
+                    )
+                    _add_event(
+                        conn, target["id"], "progress", "已移出批次",
+                        "对话、分支与 PR 工作树均已保留；"
+                        "持续发现不会自动重新加入该 PR。",
+                        commit=False,
+                    )
+                    if is_current:
+                        if original_status == "paused":
+                            next_row = conn.execute(
+                                """SELECT id FROM wb_conflict_session
+                                   WHERE batch_id=? AND status NOT IN
+                                         ('merged','completed','merged_cleaned',
+                                          'skipped','cancelled')
+                                     AND COALESCE(pr_state,'')!='merged'
+                                   ORDER BY batch_order,created,id LIMIT 1""",
+                                (batch_id,),
+                            ).fetchone()
+                            conn.execute(
+                                """UPDATE wb_conflict_batch
+                                   SET current_session_id=?,updated=?
+                                   WHERE id=?""",
+                                (next_row[0] if next_row else "", now, batch_id),
+                            )
+                        else:
+                            conn.execute(
+                                """UPDATE wb_conflict_batch
+                                   SET current_session_id='',updated=?
+                                   WHERE id=?""",
+                                (now, batch_id),
+                            )
+                    conn.commit()
+            except Exception:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+        if (is_current and not already_removed
+                and original_status not in ("paused", "terminated", "completed")):
+            try:
+                _advance_batch(batch_id)
+            except Exception as exc:
+                with connect() as db:
+                    db.execute(
+                        """UPDATE wb_conflict_batch
+                           SET status='failed',last_error=?,updated=?
+                           WHERE id=? AND status NOT IN
+                                 ('paused','terminated','completed')""",
+                        (str(exc)[:2000], _now(), batch_id),
+                    )
+                    db.commit()
+        _dispatch_repo_queue(repo_root)
+        with connect() as conn:
+            session_ids = [
+                row[0] for row in conn.execute(
+                    "SELECT id FROM wb_conflict_session WHERE batch_id=? "
+                    "ORDER BY batch_order,created,id",
+                    (batch_id,),
+                ).fetchall()
+            ]
+            fresh_batch = _dict(conn.execute(
+                "SELECT * FROM wb_conflict_batch WHERE id=?", (batch_id,),
+            ).fetchone())
+            fresh_sessions = [_session(conn, sid) for sid in session_ids]
+        return {
+            "batch": fresh_batch,
+            "sessions": fresh_sessions,
+            "session_id": (fresh_batch or {}).get("current_session_id") or "",
+            "removed": {
+                "session_id": removed_session_id,
+                "pr_number": pr_number,
+                "already_removed": already_removed,
+            },
+        }
+
+    def _stop_batch_watch(batch_id: str):
+        should_advance = False
+        with connect() as conn:
+            _init(conn)
+            conn.commit()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                batch = _dict(conn.execute(
+                    "SELECT * FROM wb_conflict_batch WHERE id=?", (batch_id,),
+                ).fetchone())
+                if not batch:
+                    raise HTTPException(404, "批次不存在")
+                should_advance = batch.get("status") == "watching"
+                changed = bool(batch.get("watch_new_prs"))
+                conn.execute(
+                    "UPDATE wb_conflict_batch SET watch_new_prs=0,updated=? "
+                    "WHERE id=?",
+                    (_now(), batch_id),
+                )
+                current_id = batch.get("current_session_id") or ""
+                if changed and current_id and conn.execute(
+                        "SELECT 1 FROM wb_conflict_session WHERE id=?",
+                        (current_id,),
+                ).fetchone():
+                    _add_event(
+                        conn, current_id, "progress", "已取消持续发现",
+                        "后续新开的 PR 不再自动加入当前批次，已加入的 PR 继续按当前链处理。",
+                        commit=False,
+                    )
+                conn.commit()
+            except Exception:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+        if should_advance:
+            try:
+                _advance_batch(batch_id)
+            except Exception as exc:
+                with connect() as conn:
+                    conn.execute(
+                        """UPDATE wb_conflict_batch
+                           SET status='failed',last_error=?,updated=?
+                           WHERE id=? AND status NOT IN
+                                 ('paused','terminated','completed')""",
+                        (str(exc)[:2000], _now(), batch_id),
+                    )
+                    conn.commit()
+        with connect() as conn:
+            fresh = _dict(conn.execute(
+                "SELECT * FROM wb_conflict_batch WHERE id=?", (batch_id,),
+            ).fetchone())
+        return {
+            "batch": fresh,
+            "session_id": (fresh or {}).get("current_session_id") or "",
+        }
+
     def _discover_and_schedule(repo=""):
         try:
             root = str(git_tree._repo(repo or None).resolve())
@@ -4308,12 +4598,21 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                 try:
                     workspace = github_pr._workspace(root, require_upstream=True)
                     discovered = _discover_batch_pulls(conn, batch, workspace)
+                    batch = _dict(conn.execute(
+                        "SELECT * FROM wb_conflict_batch WHERE id=?",
+                        (batch["id"],),
+                    ).fetchone())
                 except (github_pr.GitHubError, git_tree.GitError) as exc:
                     conn.execute(
                         "UPDATE wb_conflict_batch SET last_error=?,updated=? WHERE id=?",
                         (str(exc)[:2000], _now(), batch["id"]),
                     )
                     conn.commit()
+                    continue
+                if (not batch or not batch.get("watch_new_prs")
+                        or batch.get("status") in (
+                            "paused", "terminated", "completed",
+                        )):
                     continue
                 if not batch.get("current_session_id"):
                     row = conn.execute(

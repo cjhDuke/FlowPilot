@@ -184,6 +184,118 @@ test('当前批次可追加未开启持续发现的开放 PR 并保留原批次'
   assert.match(page.text(), /已将 1 条 PR 加入当前批次/)
 })
 
+test('同批次 PR 经确认移出后保留会话并刷新当前详情', async t => {
+  t.mock.timers.enable({apis: ['setTimeout']})
+  const calls = []
+  const batch = {
+    id: 'batch/one', status: 'processing', current_session_id: 'one',
+    merge_mode: 'manual',
+  }
+  let summary = [
+    {id: 'one', pr_number: 7, status: 'ready', turn_claimed: 0},
+    {id: 'two', pr_number: 8, status: 'ready', turn_claimed: 0},
+  ]
+  const page = batchPage((path, options) => {
+    if (path.startsWith('/conflict-agents/pulls?')) return {pulls: []}
+    if (path === '/conflict-agents/batches/batch%2Fone/pulls/8'
+      && options?.method === 'DELETE') {
+      calls.push([path, options.method])
+      summary = [summary[0]]
+      return {
+        batch, session_id: 'one',
+        removed: {session_id: 'two', pr_number: 8, already_removed: false},
+        sessions: [{id: 'one', pr_number: 7, batch}],
+      }
+    }
+    return {
+      session: {id: 'one', pr_number: 7, status: 'ready', batch},
+      batch_summary: summary,
+    }
+  }, 'one', 'D:/项目 A', [{id: 'one', pr_number: 7, batch}])
+  t.after(page.close)
+  await page.draw()
+  const remove = page.nodes().find(node =>
+    node.props?.['aria-label'] === '将 PR #8 移出批次')
+  assert.ok(remove)
+  const pending = remove.props.onClick()
+  await page.draw()
+  const dialog = page.nodes().find(node => node.props?.open && node.props?.onConfirm)
+  assert.match(dialog.props.message, /PR #8.*保留.*持续发现/s)
+  dialog.props.onConfirm()
+  await pending
+  await page.draw()
+  assert.deepEqual(calls, [[
+    '/conflict-agents/batches/batch%2Fone/pulls/8', 'DELETE',
+  ]])
+  assert.match(page.text(), /已将 PR #8 移出批次/)
+  assert.ok(!page.nodes().some(node =>
+    node.props?.['aria-label'] === '将 PR #8 移出批次'))
+})
+
+test('正在执行或持锁的批次 PR 禁用移出入口', async t => {
+  const batch = {
+    id: 'batch/one', status: 'processing', current_session_id: 'one',
+    merge_mode: 'manual',
+  }
+  const page = batchPage(() => ({
+    session: {id: 'one', pr_number: 7, status: 'queued', batch},
+    batch_summary: [
+      {id: 'one', pr_number: 7, status: 'queued', turn_claimed: 1},
+      {id: 'two', pr_number: 8, status: 'awaiting_acceptance', repo_lock_held: 1},
+    ],
+  }), 'one')
+  t.after(page.close)
+  await page.draw()
+  for (const number of [7, 8]) {
+    const button = page.nodes().find(node =>
+      node.props?.['aria-label'] === `将 PR #${number} 移出批次`)
+    assert.equal(button.props.disabled, true)
+    assert.match(button.props.title, /正在处理|仓库锁/)
+  }
+})
+
+test('可随时取消持续发现后续 PR 且保留已加入批次的 PR', async t => {
+  t.mock.timers.enable({apis: ['setTimeout']})
+  const calls = []
+  let watching = true
+  const batch = {
+    id: 'batch/one', status: 'processing', current_session_id: 'one',
+    merge_mode: 'manual', watch_new_prs: 1,
+  }
+  const page = batchPage((path, options) => {
+    if (path.startsWith('/conflict-agents/pulls?')) return {pulls: []}
+    if (path === '/conflict-agents/batches/batch%2Fone/watch'
+      && options?.method === 'DELETE') {
+      calls.push([path, options.method])
+      watching = false
+      return {batch: {...batch, watch_new_prs: 0}, session_id: 'one'}
+    }
+    return {
+      session: {
+        id: 'one', pr_number: 7, status: 'ready',
+        batch: {...batch, watch_new_prs: watching ? 1 : 0},
+      },
+      batch_summary: [{id: 'one', pr_number: 7, status: 'ready'}],
+    }
+  }, 'one', 'D:/项目 A', [{id: 'one', pr_number: 7, batch}])
+  t.after(page.close)
+  await page.draw()
+  assert.ok(page.button('取消持续发现'))
+  const pending = page.button('取消持续发现').onClick()
+  await page.draw()
+  const dialog = page.nodes().find(node => node.props?.open && node.props?.onConfirm)
+  assert.match(dialog.props.message, /已经加入的 PR 会继续处理/)
+  dialog.props.onConfirm()
+  await pending
+  await page.draw()
+  assert.deepEqual(calls, [[
+    '/conflict-agents/batches/batch%2Fone/watch', 'DELETE',
+  ]])
+  assert.equal(page.button('取消持续发现'), undefined)
+  assert.match(page.text(), /已取消持续发现后续 PR/)
+  assert.match(page.text(), /PR #7/)
+})
+
 test('统一复选框悬浮时不改变选中态外观', () => {
   const css = readFileSync(new URL('./dist/controls.css', import.meta.url), 'utf8')
   assert.doesNotMatch(css, /input\[type="checkbox"\][^{]*:hover/)
