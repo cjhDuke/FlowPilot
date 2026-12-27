@@ -369,6 +369,9 @@ def test_api_main_agent_receives_requirement_workspace_and_executor_roles(tmp_pa
     )
 
     system = captured[0]["developer_instructions"]
+    assert "### 动手试试" in system
+    assert "隔离的本地测试环境" in system
+    assert "可直接输入的示例" in system
     assert "接通主 Agent" in system
     assert str(worktree) in system
     assert branch in system
@@ -1418,6 +1421,8 @@ def test_cli_rule_controls_main_agent_execution_mode(tmp_path, monkeypatch, exec
     assert "独立代码审查" in calls[0]["prompt"]
     assert "不做视觉实现" in calls[0]["prompt"]
     assert "你是本轮主 Agent" in calls[0]["prompt"]
+    assert "### 动手试试" in calls[0]["prompt"]
+    assert "纯问答、调研、审查" in calls[0]["prompt"]
     if executor_id == "claude":
         assert calls[0]["extra_args"] == mcp_args
         assert "主动调用 delegate_task" in calls[0]["prompt"]

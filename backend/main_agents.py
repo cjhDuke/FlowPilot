@@ -531,6 +531,11 @@ SYSTEM_RULES = """你是本轮主 Agent，也是当前 FlowPilot 需求的交付
 7. 涉及产品取舍、破坏性操作或超出当前需求范围时，先向用户提出明确问题，不要自行扩大范围。
 8. 汇总先给结论，再列关键证据、建议和未解决项。合并重复发现，不复述工具日志、分工过程或整篇子报告。用户明确指定的格式、篇幅和交付内容优先。"""
 
+DEVELOPMENT_RULES = SYSTEM_RULES + """
+9. 仅在本轮实现了可试用的功能改动时，交付前按本次差异准备 1～3 个能看出变化的具体用例。优先复用项目已有的示例、夹具或预览机制，在隔离的本地测试环境中让用户按原有方式打开改动页面就能操作。可用合成数据，标明示例，尽量包含能区分改动前后的对照项。保持日常启动、业务流程和验收操作不变，不增加必填步骤。
+10. 只在权限允许且确认隔离时准备数据，禁止读用真实敏感数据、改写用户已有数据或向正式环境注入样例，不引入线上演示入口或自动触发外部操作。核对样例能否出现；无法安全预置时说明原因，提供可直接输入的示例和最短复现路径。不要把预期写成已验证结果。
+11. 在交付回复的独立小节“### 动手试试”下，用简短列表写清实际入口、示例数据、操作和能观察到的预期变化。需要单独启动时给出可直接使用的命令。遵守用户指定的格式与篇幅；纯问答、调研、审查、文档或生成 Commit/PR 文案时不准备样例、不加此节。"""
+
 RESEARCH_SUMMARY = (
     "调研报告默认控制在 600 字以内。完整覆盖用户指定的主题即可：一句总评，每个主题一行，"
     "包含关键发现、文件路径与行号、影响及建议，最后指出最优先的一步。标明失败或证据不足的部分。"
@@ -5270,7 +5275,7 @@ def _cli_prompt(agent: dict, conn, messages: list[dict], *, delegation_enabled: 
         for item in recent
     )
     return (
-        SYSTEM_RULES
+        DEVELOPMENT_RULES
         + "\n\n"
         + _context_text(agent, conn, delegation_enabled=delegation_enabled)
         + "\n\n汇总时先给出各方向结论与关键风险，严格遵守用户的字数限制。详细证据保留在子任务中，不重复粘贴。"
@@ -6322,7 +6327,7 @@ def _run_api_main_loop(connect, agent: dict, connection, api_key: str, dialogue:
     with connect() as conn:
         tools_enabled = _tool_calling_enabled(conn, agent)
         system_content = (
-            SYSTEM_RULES
+            DEVELOPMENT_RULES
             + f"\n\n当前运行环境：{platform.system()} ({sys.platform})\n\n"
             + _context_text(agent, conn, delegation_enabled=tools_enabled)
         )
@@ -6815,7 +6820,7 @@ def _run_codex_cli_main_loop(
         rounds += 1
         with connect() as conn:
             developer_instructions = (
-                SYSTEM_RULES
+                DEVELOPMENT_RULES
                 + "\n\n"
                 + _context_text(agent, conn, delegation_enabled=True)
                 + "\n\n## FlowPilot 协作工具约束\n"

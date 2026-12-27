@@ -1161,6 +1161,15 @@
   max-width: 100%;
 }
 
+.ma-trial {
+  margin-block: 10px;
+  padding: 10px 14px;
+  border-inline-start: 3px solid #4781cc;
+  border-radius: 4px 12px 12px 4px;
+  background: rgba(114, 178, 247, .12);
+  overflow-wrap: anywhere;
+}
+
 .ma-report {
   white-space: normal;
 }
