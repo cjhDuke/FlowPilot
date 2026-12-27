@@ -591,6 +591,131 @@ def test_dispatch_discovers_new_prs_without_precreating_worktrees(
     assert all(item["exclusive_write"] is True for item in queued)
 
 
+def test_cancel_watch_stops_future_discovery_without_stopping_current_batch(
+    tmp_path_factory, monkeypatch,
+):
+    tmp_path = tmp_path_factory.mktemp("cancel-watch")
+    client = _client(tmp_path)
+    root, _worktree, pulls, _sha = _remote_batch_fixture(
+        client, tmp_path, monkeypatch, numbers=(7,),
+    )
+    queued = []
+    client.app.state.workbench_scheduler.enqueue = lambda **kwargs: (
+        queued.append(kwargs) or {"id": "q"}
+    )
+    created = client.post(f"{API}/batches", json={
+        "repo": str(root), "pr_numbers": [7], "watch_new_prs": True,
+    })
+    assert created.status_code == 202, created.text
+    data = created.json()
+    batch_id = data["batch"]["id"]
+    first_id = data["session_id"]
+    later = copy.deepcopy(pulls[0])
+    later["number"] = 8
+    later["html_url"] = "https://github.test/pull/8"
+    later["head"]["ref"] = "feature/remote-8"
+    pulls.append(later)
+
+    cancelled = client.delete(f"{API}/batches/{batch_id}/watch")
+    assert cancelled.status_code == 200, cancelled.text
+    payload = cancelled.json()
+    assert payload["batch"]["watch_new_prs"] == 0
+    assert payload["batch"]["status"] == "processing"
+    assert payload["session_id"] == first_id
+    assert len(queued) == 1 and queued[0]["item_id"] == first_id
+    detail = client.get(f"{API}/sessions/{first_id}").json()
+    assert any(event["title"] == "已取消持续发现" for event in detail["events"])
+
+    listed = client.get(f"{API}/sessions")
+    assert listed.status_code == 200, listed.text
+    assert 8 not in {
+        item["pr_number"] for item in listed.json()["sessions"]
+        if item.get("batch", {}).get("id") == batch_id
+    }
+    duplicate = client.delete(f"{API}/batches/{batch_id}/watch")
+    assert duplicate.status_code == 200
+    assert duplicate.json()["batch"]["watch_new_prs"] == 0
+
+
+def test_cancel_watch_completes_idle_watching_batch(
+    tmp_path_factory, monkeypatch,
+):
+    tmp_path = tmp_path_factory.mktemp("cancel-idle-watch")
+    client = _client(tmp_path)
+    root, _worktree, _pulls, _sha = _remote_batch_fixture(
+        client, tmp_path, monkeypatch, numbers=(7,),
+    )
+    monkeypatch.setattr(
+        conflict_agent.github_pr, "list_pulls",
+        lambda *args, **kwargs: {"repository": {}, "pulls": []},
+    )
+    created = client.post(f"{API}/dispatch", json={
+        "repo": str(root), "pr_numbers": [], "watch_new_prs": True,
+    })
+    assert created.status_code == 202, created.text
+    batch_id = created.json()["batch"]["id"]
+    assert created.json()["batch"]["status"] == "watching"
+
+    terminated = client.post(f"{API}/batches/{batch_id}/terminate")
+    assert terminated.status_code == 200, terminated.text
+    assert terminated.json()["batch"]["status"] == "terminated"
+    resumed = client.post(f"{API}/batches/{batch_id}/resume")
+    assert resumed.status_code == 200, resumed.text
+    assert resumed.json()["batch"]["status"] == "watching"
+    assert resumed.json()["session_id"] == ""
+
+    cancelled = client.delete(f"{API}/batches/{batch_id}/watch")
+    assert cancelled.status_code == 200, cancelled.text
+    assert cancelled.json()["batch"]["watch_new_prs"] == 0
+    assert cancelled.json()["batch"]["status"] == "completed"
+    assert cancelled.json()["session_id"] == ""
+
+
+def test_cancel_watch_during_discovery_does_not_add_later_pr(
+    tmp_path_factory, monkeypatch,
+):
+    tmp_path = tmp_path_factory.mktemp("cancel-watch-race")
+    client = _client(tmp_path)
+    root, _worktree, pulls, _sha = _remote_batch_fixture(
+        client, tmp_path, monkeypatch, numbers=(7,),
+    )
+    client.app.state.workbench_scheduler.enqueue = lambda **kwargs: {"id": "q"}
+    created = client.post(f"{API}/batches", json={
+        "repo": str(root), "pr_numbers": [7], "watch_new_prs": True,
+    })
+    assert created.status_code == 202, created.text
+    batch_id = created.json()["batch"]["id"]
+    later = copy.deepcopy(pulls[0])
+    later["number"] = 8
+    later["html_url"] = "https://github.test/pull/8"
+    later["head"]["ref"] = "feature/remote-8"
+
+    def discover_while_cancelling(*args, **kwargs):
+        with client.app.state.connect() as conn:
+            conn.execute(
+                "UPDATE wb_conflict_batch SET watch_new_prs=0 WHERE id=?",
+                (batch_id,),
+            )
+            conn.commit()
+        return {"repository": {}, "pulls": [later]}
+
+    monkeypatch.setattr(
+        conflict_agent.github_pr, "list_pulls", discover_while_cancelling,
+    )
+    listed = client.get(f"{API}/sessions")
+    assert listed.status_code == 200, listed.text
+    assert 8 not in {
+        item["pr_number"] for item in listed.json()["sessions"]
+        if item.get("batch", {}).get("id") == batch_id
+    }
+    with client.app.state.connect() as conn:
+        batch = conn.execute(
+            "SELECT watch_new_prs FROM wb_conflict_batch WHERE id=?",
+            (batch_id,),
+        ).fetchone()
+    assert batch["watch_new_prs"] == 0
+
+
 def test_manual_append_adds_to_same_batch_without_enabling_watch(
     tmp_path_factory, monkeypatch,
 ):
@@ -664,6 +789,212 @@ def test_manual_append_adds_to_same_batch_without_enabling_watch(
     assert reopened.json()["batch"]["status"] == "processing"
     assert reopened.json()["batch"]["current_session_id"] == reopened.json()["added"][0]
     assert len(queued) == 2
+
+
+def test_remove_pr_from_batch_preserves_session_and_blocks_auto_discovery(
+    tmp_path_factory, monkeypatch,
+):
+    tmp_path = tmp_path_factory.mktemp("remove-pr")
+    client = _client(tmp_path)
+    root, _worktree, _pulls, _sha = _remote_batch_fixture(
+        client, tmp_path, monkeypatch, numbers=(7, 8, 9),
+    )
+    queued = []
+    client.app.state.workbench_scheduler.enqueue = lambda **kwargs: (
+        queued.append(kwargs) or {"id": "q"}
+    )
+    created = client.post(f"{API}/batches", json={
+        "repo": str(root), "pr_numbers": [7, 8, 9], "watch_new_prs": True,
+    })
+    assert created.status_code == 202, created.text
+    data = created.json()
+    batch_id = data["batch"]["id"]
+    by_pr = {item["pr_number"]: item["id"] for item in data["sessions"]}
+    with client.app.state.connect() as conn:
+        prepared = conflict_agent._ensure_remote_worktree(
+            conn, conflict_agent._session(conn, by_pr[8]),
+        )
+    worktree = Path(prepared["worktree_path"])
+    with client.app.state.connect() as conn:
+        conn.execute(
+            """UPDATE wb_conflict_session
+               SET status='awaiting_acceptance',turn_claimed=0,
+                   repo_lock_oid='',repo_lock_held=0,repo_lock_remote_version=0
+               WHERE id=?""",
+            (by_pr[8],),
+        )
+        conn.commit()
+    event_count = len(client.get(f"{API}/sessions/{by_pr[8]}").json()["events"])
+
+    removed = client.delete(f"{API}/batches/{batch_id}/pulls/8")
+    assert removed.status_code == 200, removed.text
+    payload = removed.json()
+    assert payload["session_id"] == by_pr[7]
+    assert [item["pr_number"] for item in payload["sessions"]] == [7, 9]
+    remaining = next(
+        item for item in payload["sessions"] if item["pr_number"] == 9
+    )
+    assert remaining["batch_order"] == 2
+    assert payload["removed"] == {
+        "session_id": by_pr[8], "pr_number": 8, "already_removed": False,
+    }
+    detached = client.get(f"{API}/sessions/{by_pr[8]}").json()
+    assert detached["session"]["batch_id"] == ""
+    assert detached["session"]["batch_order"] == 0
+    assert detached["session"]["status"] == "paused"
+    assert detached["session"]["archived"] == 1
+    assert "batch" not in detached["session"]
+    assert worktree.is_dir()
+    assert len(detached["events"]) == event_count + 1
+    assert detached["events"][-1]["title"] == "已移出批次"
+
+    duplicate = client.delete(f"{API}/batches/{batch_id}/pulls/8")
+    assert duplicate.status_code == 200, duplicate.text
+    assert duplicate.json()["removed"]["already_removed"] is True
+
+    listed = client.get(f"{API}/sessions")
+    assert listed.status_code == 200, listed.text
+    assert by_pr[8] not in [item["id"] for item in listed.json()["sessions"]]
+    archived = client.get(f"{API}/sessions?include_archived=1")
+    assert archived.status_code == 200, archived.text
+    archived_item = next(
+        item for item in archived.json()["sessions"] if item["id"] == by_pr[8]
+    )
+    assert archived_item["archived"] == 1
+    assert archived_item["batch_id"] == ""
+
+    appended = client.post(f"{API}/batches/{batch_id}/pulls", json={
+        "pr_numbers": [8],
+    })
+    assert appended.status_code == 202, appended.text
+    assert appended.json()["added"] == [by_pr[8]]
+    restored = next(
+        item for item in appended.json()["sessions"] if item["pr_number"] == 8
+    )
+    assert restored["batch_order"] == 3
+    assert restored["status"] == "ready"
+    assert restored["archived"] == 0
+    assert restored["batch"]["id"] == batch_id
+    assert len(queued) == 1
+    with client.app.state.connect() as conn:
+        excluded = conn.execute(
+            "SELECT COUNT(*) FROM wb_conflict_batch_removed "
+            "WHERE batch_id=? AND pr_number=8",
+            (batch_id,),
+        ).fetchone()[0]
+    assert excluded == 0
+
+
+def test_legacy_detached_pr_sessions_are_archived_once(
+    tmp_path_factory, monkeypatch,
+):
+    tmp_path = tmp_path_factory.mktemp("legacy-detached")
+    client = _client(tmp_path)
+    root, _worktree, _pulls, _sha = _remote_batch_fixture(
+        client, tmp_path, monkeypatch, numbers=(7, 8),
+    )
+    queued = []
+    client.app.state.workbench_scheduler.enqueue = lambda **kwargs: (
+        queued.append(kwargs) or {"id": "q"}
+    )
+    created = client.post(f"{API}/batches", json={
+        "repo": str(root), "pr_numbers": [7, 8], "watch_new_prs": False,
+    })
+    assert created.status_code == 202, created.text
+    batch_id = created.json()["batch"]["id"]
+    by_pr = {item["pr_number"]: item["id"] for item in created.json()["sessions"]}
+    with client.app.state.connect() as conn:
+        conn.execute(
+            """UPDATE wb_conflict_session
+               SET status='awaiting_acceptance',turn_claimed=0,
+                   repo_lock_oid='',repo_lock_held=0,repo_lock_remote_version=0
+               WHERE id=?""",
+            (by_pr[8],),
+        )
+        conn.commit()
+    removed = client.delete(f"{API}/batches/{batch_id}/pulls/8")
+    assert removed.status_code == 200, removed.text
+    with client.app.state.connect() as conn:
+        conn.execute(
+            "UPDATE wb_conflict_session SET archived=0,archived_at='' WHERE id=?",
+            (by_pr[8],),
+        )
+        conn.execute(
+            "UPDATE wb_conflict_agent_config SET detached_prs_archived=0 WHERE id=1",
+        )
+        conn.commit()
+
+    listed = client.get(f"{API}/sessions")
+    assert listed.status_code == 200, listed.text
+    assert by_pr[8] not in [item["id"] for item in listed.json()["sessions"]]
+    with client.app.state.connect() as conn:
+        row = conn.execute(
+            "SELECT archived FROM wb_conflict_session WHERE id=?", (by_pr[8],),
+        ).fetchone()
+        flag = conn.execute(
+            "SELECT detached_prs_archived FROM wb_conflict_agent_config WHERE id=1",
+        ).fetchone()[0]
+    assert row["archived"] == 1
+    assert flag == 1
+
+    restored = client.post(f"{API}/sessions/{by_pr[8]}/restore", json={})
+    assert restored.status_code == 200, restored.text
+    listed_again = client.get(f"{API}/sessions")
+    assert listed_again.status_code == 200, listed_again.text
+    assert by_pr[8] in [item["id"] for item in listed_again.json()["sessions"]]
+
+
+def test_remove_current_pr_requires_idle_then_advances_batch(
+    tmp_path_factory, monkeypatch,
+):
+    tmp_path = tmp_path_factory.mktemp("remove-current")
+    client = _client(tmp_path)
+    root, _worktree, _pulls, _sha = _remote_batch_fixture(
+        client, tmp_path, monkeypatch, numbers=(7, 8),
+    )
+    queued = []
+    client.app.state.workbench_scheduler.enqueue = lambda **kwargs: (
+        queued.append(kwargs) or {"id": "q"}
+    )
+    created = client.post(f"{API}/batches", json={
+        "repo": str(root), "pr_numbers": [7, 8],
+    })
+    assert created.status_code == 202, created.text
+    data = created.json()
+    batch_id = data["batch"]["id"]
+    by_pr = {item["pr_number"]: item["id"] for item in data["sessions"]}
+
+    active = client.delete(f"{API}/batches/{batch_id}/pulls/7")
+    assert active.status_code == 409
+    assert "正在执行" in active.json()["detail"]
+
+    with conflict_agent._ACTIVE_LOCK:
+        conflict_agent._ACTIVE_RUNS.pop(by_pr[7], None)
+    with client.app.state.connect() as conn:
+        conn.execute(
+            "UPDATE wb_conflict_session SET status='failed',turn_claimed=0 "
+            "WHERE id=?",
+            (by_pr[7],),
+        )
+        conn.execute(
+            "UPDATE wb_conflict_batch SET status='failed' WHERE id=?",
+            (batch_id,),
+        )
+        conn.commit()
+
+    removed = client.delete(f"{API}/batches/{batch_id}/pulls/7")
+    assert removed.status_code == 200, removed.text
+    payload = removed.json()
+    assert [item["pr_number"] for item in payload["sessions"]] == [8]
+    assert payload["session_id"] == by_pr[8]
+    assert payload["batch"]["status"] == "processing"
+    assert payload["batch"]["current_session_id"] == by_pr[8]
+    assert len(queued) == 2 and queued[-1]["item_id"] == by_pr[8]
+    detached = client.get(f"{API}/sessions/{by_pr[7]}").json()["session"]
+    assert detached["batch_id"] == ""
+    assert detached["status"] == "failed"
+    with conflict_agent._ACTIVE_LOCK:
+        conflict_agent._ACTIVE_RUNS.pop(by_pr[8], None)
 
 
 def test_accept_merges_through_unique_integration_worktree(

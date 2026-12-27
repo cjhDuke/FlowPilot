@@ -18,7 +18,7 @@ from typing import Literal
 from urllib.parse import quote, unquote, urlparse
 from uuid import uuid4
 
-from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Header, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -2666,6 +2666,21 @@ def _same_workspace_path(left: object, right: object) -> bool:
     return os.path.normcase(os.path.abspath(left_text)) == os.path.normcase(
         os.path.abspath(right_text)
     )
+
+
+def _expected_workspace_binding(
+    expected_worktree: str = Header("", alias="X-FlowPilot-Expected-Worktree"),
+    expected_branch: str = Header("", alias="X-FlowPilot-Expected-Branch"),
+) -> tuple[str, str]:
+    return unquote(expected_worktree or "").strip(), unquote(expected_branch or "").strip()
+
+
+def _assert_workspace_binding(agent: dict, binding: tuple[str, str]) -> None:
+    expected_worktree, expected_branch = binding
+    if expected_worktree and _path_key(agent.get("worktree_path")) != _path_key(expected_worktree):
+        raise HTTPException(409, "工作树绑定已变化，请刷新会话后重新执行一键 PR。")
+    if expected_branch and str(agent.get("branch") or "") != expected_branch:
+        raise HTTPException(409, "分支绑定已变化，请刷新会话后重新执行一键 PR。")
 
 
 def _cached_workspace_exists(row, context: dict | None = None) -> bool:
@@ -8035,7 +8050,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
     def sync_main_agents():
         return sync_claimed_requirements(connect)
 
-    def _commit_context(conn, agent_id: str):
+    def _commit_context(conn, agent_id: str, binding: tuple[str, str] = ("", "")):
         row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
         if not row:
             raise HTTPException(404, "主 Agent 会话不存在")
@@ -8048,6 +8063,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             raise HTTPException(409, "主 Agent 正在执行，完成后再 Commit。")
         if context.get("released_at") or agent.get("archived_at"):
             raise HTTPException(409, "请先确认当前工作树未被释放且会话未归档。")
+        _assert_workspace_binding(agent, binding)
         requirement = conn.execute(
             "SELECT * FROM requirement WHERE id=?", (agent["requirement_id"],),
         ).fetchone()
@@ -8059,15 +8075,22 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
         return agent, requirement
 
     @router.get("/main-agents/{agent_id}/commit-preview")
-    def commit_preview(agent_id: str):
+    def commit_preview(
+        agent_id: str,
+        binding: tuple[str, str] = Depends(_expected_workspace_binding),
+    ):
         with connect() as conn:
-            agent, requirement = _commit_context(conn, agent_id)
+            agent, requirement = _commit_context(conn, agent_id, binding)
             return _commit_draft(conn, agent, requirement)
 
     @router.post("/main-agents/{agent_id}/commit")
-    def commit_main_agent(agent_id: str, payload: CommitAcceptanceRequest):
+    def commit_main_agent(
+        agent_id: str,
+        payload: CommitAcceptanceRequest,
+        binding: tuple[str, str] = Depends(_expected_workspace_binding),
+    ):
         with connect() as conn:
-            agent, requirement = _commit_context(conn, agent_id)
+            agent, requirement = _commit_context(conn, agent_id, binding)
             main_worktree = (
                 Path(str(agent.get("repo_root") or "")).resolve()
                 == Path(str(agent.get("worktree_path") or "")).resolve()
@@ -8114,13 +8137,17 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             }
 
     @router.get("/main-agents/{agent_id}/acceptance-preview")
-    def acceptance_preview(agent_id: str):
+    def acceptance_preview(
+        agent_id: str,
+        binding: tuple[str, str] = Depends(_expected_workspace_binding),
+    ):
         with connect() as conn:
             row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
             if not row:
                 raise HTTPException(404, "主 Agent 会话不存在")
             row = _reconcile_main_agent_queue_state(conn, row, wb_scheduler)
             agent = _reconcile_agent_workspace(conn, row)
+            _assert_workspace_binding(agent, binding)
             req_row = conn.execute("SELECT * FROM requirement WHERE id=?", (agent["requirement_id"],)).fetchone()
             if not req_row:
                 raise HTTPException(404, "对应需求不存在")
@@ -8297,13 +8324,14 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
         fresh_agent = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
         return {"accepted": True, "agent": _public_agent(fresh_agent), "requirement": req}
 
-    def _acceptance_context(conn, agent_id, payload):
+    def _acceptance_context(conn, agent_id, payload, binding: tuple[str, str] = ("", "")):
         row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
         if not row:
             raise HTTPException(404, "主 Agent 会话不存在")
         agent = _reconcile_agent_workspace(conn, row)
         if agent["status"] in ("queued", "running"):
             raise HTTPException(409, "主 Agent 正在执行，完成后再验收。")
+        _assert_workspace_binding(agent, binding)
         if (json.loads(agent["context_json"]).get("released_at") or agent["archived_at"]
                 or (payload.pr_number is not None and payload.pr_head
                     and payload.pr_head != agent["branch"])):
@@ -8316,9 +8344,13 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
         return agent, requirement
 
     @router.post("/main-agents/{agent_id}/accept")
-    def accept_main_agent(agent_id: str, payload: AcceptanceRequest):
+    def accept_main_agent(
+        agent_id: str,
+        payload: AcceptanceRequest,
+        binding: tuple[str, str] = Depends(_expected_workspace_binding),
+    ):
         with connect() as conn:
-            agent, requirement = _acceptance_context(conn, agent_id, payload)
+            agent, requirement = _acceptance_context(conn, agent_id, payload, binding)
             agent = dict(agent)
             requirement = dict(requirement)
         has_pr = bool(
@@ -8332,7 +8364,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
 
         # Git push and GitHub requests are done; keep this write transaction short.
         with connect() as conn:
-            agent, requirement = _acceptance_context(conn, agent_id, payload)
+            agent, requirement = _acceptance_context(conn, agent_id, payload, binding)
             timestamp = now()
             conn.execute(
                 """UPDATE wb_main_agent

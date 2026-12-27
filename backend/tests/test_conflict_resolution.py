@@ -8,6 +8,7 @@ import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import quote
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
@@ -1024,6 +1025,92 @@ def test_commit_and_pr_allow_bound_main_worktree_after_confirmation(tmp_path, mo
     assert accepted.json()["requirement"]["pr_title"] == pr_reply["title"]
 
 
+def test_one_click_pr_rejects_workspace_rebind_between_steps(tmp_path, monkeypatch):
+    client = _client(tmp_path)
+    root, worktree = _repo(tmp_path)
+    other_worktree = tmp_path / "worktree-other"
+    other_branch = "feature/other"
+    _git(root, "worktree", "add", "-b", other_branch, str(other_worktree), "main")
+    (worktree / "feature.py").write_text(
+        "def one_click_pr():\n    return True\n",
+        encoding="utf-8",
+    )
+    card = client.post("/api/kanban", json={
+        "title": "一键 PR 换绑保护",
+        "project_repo": str(root),
+    }).json()
+    with client.app.state.connect() as conn:
+        conn.execute(
+            """UPDATE requirement
+               SET status='doing',branch='feature/conflict',worktree=?,project_repo=?
+               WHERE id=?""",
+            (str(worktree), str(root), card["id"]),
+        )
+        conn.commit()
+    agent_id = main_agents.ensure_for_requirement(
+        client.app.state.connect, card["id"],
+    )["id"]
+    _enable_draft_agent(client, agent_id, monkeypatch)
+    binding_headers = {
+        "X-FlowPilot-Expected-Worktree": quote(str(worktree), safe=""),
+        "X-FlowPilot-Expected-Branch": quote("feature/conflict", safe=""),
+    }
+
+    preview = client.get(
+        f"/api/workbench/main-agents/{agent_id}/commit-preview",
+        headers=binding_headers,
+    )
+    assert preview.status_code == 200, preview.text
+
+    rebound = client.put(
+        f"/api/workbench/main-agents/{agent_id}/workspace",
+        json={
+            "worktree_path": str(other_worktree),
+            "branch": other_branch,
+            "repo_root": str(root),
+        },
+    )
+    assert rebound.status_code == 200, rebound.text
+
+    blocked_commit = client.post(
+        f"/api/workbench/main-agents/{agent_id}/commit",
+        headers=binding_headers,
+        json={
+            "title": preview.json()["title"],
+            "body": preview.json()["body"],
+        },
+    )
+    assert blocked_commit.status_code == 409
+    assert "绑定已变化" in blocked_commit.json()["detail"]
+    assert subprocess.check_output(
+        ["git", "-C", str(worktree), "status", "--porcelain"],
+        text=True,
+    ).strip()
+
+    blocked_pr = client.get(
+        f"/api/workbench/main-agents/{agent_id}/acceptance-preview",
+        headers=binding_headers,
+    )
+    assert blocked_pr.status_code == 409
+    assert "绑定已变化" in blocked_pr.json()["detail"]
+    blocked_accept = client.post(
+        f"/api/workbench/main-agents/{agent_id}/accept",
+        headers=binding_headers,
+        json={"create_pr": True},
+    )
+    assert blocked_accept.status_code == 409
+    assert "绑定已变化" in blocked_accept.json()["detail"]
+    wrong_branch = client.get(
+        f"/api/workbench/main-agents/{agent_id}/commit-preview",
+        headers={
+            "X-FlowPilot-Expected-Worktree": quote(str(other_worktree), safe=""),
+            "X-FlowPilot-Expected-Branch": quote("feature/conflict", safe=""),
+        },
+    )
+    assert wrong_branch.status_code == 409
+    assert "分支绑定已变化" in wrong_branch.json()["detail"]
+
+
 def test_local_acceptance_stays_doing_until_real_pr_is_submitted(tmp_path, monkeypatch):
     client = _client(tmp_path)
     root, worktree = _repo(tmp_path)
@@ -1245,6 +1332,88 @@ def test_conflict_config_context_run_and_cleanup(tmp_path, monkeypatch, requirem
     assert completed.json()["session"]["worktree_deleted"] == 1
     assert completed.json()["worktree_cleanup"]["deleted"] is True
     assert client.get("/api/kanban").json()[0]["status"] == "done"
+
+
+def test_conflict_complete_confirms_untracked_worktree_once(tmp_path, requirement_lock_remote):
+    client = _client(tmp_path)
+    root, worktree = _repo(tmp_path)
+    req_id = _requirement(client, root, worktree)
+    session = client.post(
+        f"/api/workbench/conflict-agents/from-requirement/{req_id}",
+    ).json()["session"]
+    _git(worktree, "branch", "-m", "conflict/pr-42")
+    with client.app.state.connect() as conn:
+        conn.execute(
+            """UPDATE wb_conflict_session
+               SET source_kind='github_pr',branch='conflict/pr-42',pr_number=42,
+                   pr_head_ref='conflict/pr-42',base_branch='main',status='completed',
+                   pr_state='merged'
+               WHERE id=?""",
+            (session["id"],),
+        )
+        conn.commit()
+    (worktree / "scratch.txt").write_text("local only\n", encoding="utf-8")
+    url = f"/api/workbench/conflict-agents/sessions/{session['id']}/complete"
+
+    blocked = client.post(url, json={})
+    assert blocked.status_code == 409, blocked.text
+    detail = blocked.json()["detail"]
+    assert detail["code"] == "worktree_delete_confirmation_required"
+    assert detail["requires_confirmation"] is True
+    assert "scratch.txt" in detail["confirmation"]["message"]
+    assert worktree.is_dir()
+    assert client.get(
+        f"/api/workbench/conflict-agents/sessions/{session['id']}",
+    ).status_code == 200
+
+    completed = client.post(
+        url,
+        json={"confirmation_token": detail["confirmation"]["token"]},
+    )
+    assert completed.status_code == 200, completed.text
+    assert completed.json()["worktree_cleanup"]["deleted"] is True
+    assert not worktree.exists()
+
+
+def test_conflict_delete_session_confirms_worktree_cleanup(tmp_path, requirement_lock_remote):
+    client = _client(tmp_path)
+    root, worktree = _repo(tmp_path)
+    req_id = _requirement(client, root, worktree)
+    session = client.post(
+        f"/api/workbench/conflict-agents/from-requirement/{req_id}",
+    ).json()["session"]
+    _git(worktree, "branch", "-m", "conflict/pr-42")
+    with client.app.state.connect() as conn:
+        conn.execute(
+            """UPDATE wb_conflict_session
+               SET source_kind='github_pr',branch='conflict/pr-42',pr_number=42,
+                   pr_head_ref='conflict/pr-42',base_branch='main',status='ready',
+                   pr_state='open'
+               WHERE id=?""",
+            (session["id"],),
+        )
+        conn.commit()
+    (worktree / "scratch.txt").write_text("local only\n", encoding="utf-8")
+    url = f"/api/workbench/conflict-agents/sessions/{session['id']}"
+
+    blocked = client.delete(url)
+    assert blocked.status_code == 409, blocked.text
+    detail = blocked.json()["detail"]
+    assert detail["code"] == "worktree_delete_confirmation_required"
+    assert detail["requires_confirmation"] is True
+    assert "scratch.txt" in detail["confirmation"]["message"]
+    assert "无法通过 Git 恢复" in detail["confirmation"]["message"]
+    assert worktree.is_dir()
+    assert client.get(url).status_code == 200
+
+    removed = client.delete(
+        url,
+        params={"confirmation_token": detail["confirmation"]["token"]},
+    )
+    assert removed.status_code == 200, removed.text
+    assert removed.json()["worktree_cleanup"]["deleted"] is True
+    assert not worktree.exists()
+    assert client.get(url).status_code == 404
 
 
 def test_conflict_events_and_stream_json_result(tmp_path, monkeypatch, requirement_lock_remote):

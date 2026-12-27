@@ -331,8 +331,13 @@ export function foldMergedTracks(commits, topo) {
   return commits.filter(commit => keep.has(commit.sha))
 }
 
-function shortRemoteBranch(name) {
+function remoteBranchName(name, remotes = []) {
   const value = String(name || '')
+  const remote = [...(remotes || [])]
+    .filter(Boolean)
+    .sort((left, right) => String(right).length - String(left).length)
+    .find(item => value.startsWith(`${item}/`))
+  if (remote) return value.slice(String(remote).length + 1)
   const slash = value.indexOf('/')
   return slash >= 0 ? value.slice(slash + 1) : value
 }
@@ -342,26 +347,43 @@ function shortRemoteBranch(name) {
 export function soloFocus(topo) {
   const names = new Set()
   const add = name => { if (name) names.add(name) }
+  const refs = (topo?.refs || []).filter(ref => ref?.name)
+  const remotes = topo?.remotes || []
   const integration = topo?.main || ''
-  const integrationName = shortRemoteBranch(integration)
+  const integrationRef = refs.find(ref => ref.name === integration)
+  const integrationName = integrationRef?.group === 'branch'
+    ? integration
+    : remoteBranchName(integration, remotes)
+  const headBranch = topo?.head?.branch || ''
+  const worktreeBranches = new Set()
   add(integration)
-  add(topo?.head?.branch)
+  add(headBranch)
   for (const worktree of topo?.worktrees || []) {
-    if (!worktree?.bare && worktree?.branch) add(worktree.branch)
-  }
-  add(topo?.upstream)
-  for (const lane of topo?.lanes || []) {
-    if (lane?.branch && lane.merged === false) add(lane.branch)
-    if (lane?.upstream && (lane.branch === topo?.head?.branch
-        || topo?.worktrees?.some(worktree => !worktree.bare && worktree.branch === lane.branch))) {
-      add(lane.upstream)
+    if (!worktree?.bare && worktree?.branch) {
+      worktreeBranches.add(worktree.branch)
+      add(worktree.branch)
     }
   }
-  for (const ref of topo?.refs || []) {
-    if (ref?.group !== 'branch' && ref?.group !== 'remote') continue
-    const refName = ref.group === 'remote' ? shortRemoteBranch(ref.name) : ref.name
-    if (integrationName ? refName === integrationName
-      : /(^|\/)(main|master)$/.test(ref.name)) {
+
+  // Keep the local counterpart and every same-name remote mainline.
+  for (const ref of refs) {
+    if (ref.group !== 'branch' && ref.group !== 'remote') continue
+    const branchName = ref.group === 'remote'
+      ? remoteBranchName(ref.name, remotes)
+      : ref.name
+    if (integrationName && branchName === integrationName) add(ref.name)
+  }
+
+  const keptBranches = new Set([headBranch, ...worktreeBranches].filter(Boolean))
+  if (headBranch) add(topo?.upstream)
+  for (const lane of topo?.lanes || []) {
+    if (lane?.upstream && keptBranches.has(lane.branch)) add(lane.upstream)
+  }
+
+  // Tracking may be unset or point at a differently named branch, so also
+  // match remote refs by their branch name without requiring configuration.
+  for (const ref of refs) {
+    if (ref.group === 'remote' && keptBranches.has(remoteBranchName(ref.name, remotes))) {
       add(ref.name)
     }
   }
@@ -377,11 +399,14 @@ export function focusKeepingBranch(state, branch) {
   }
 }
 
-// Remote collaboration keeps the solo baseline and adds every remote branch.
+// Remote collaboration keeps the solo baseline and adds only unmerged remotes.
 export function remoteFocus(topo) {
   const names = new Set(soloFocus(topo))
+  const mergedRemote = new Set(topo?.merged_remote_refs || [])
   for (const ref of topo?.refs || []) {
-    if (ref?.group === 'remote' && ref.name) names.add(ref.name)
+    if (ref?.group === 'remote' && ref.name && !mergedRemote.has(ref.name)) {
+      names.add(ref.name)
+    }
   }
   return [...names].slice(0, 64)
 }
