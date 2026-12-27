@@ -9,7 +9,7 @@ FlowPilot 是本地优先的多 Agent 代码工作台：FastAPI 在本机提供 
 | 领域 | 源码路径 | 职责与关键入口 |
 | --- | --- | --- |
 | 应用与运行隔离 | `backend/main.py`、`workbench.py`、`runtime_isolation.py`、`sqlite_runtime.py` | `app_factory` 创建应用并托管页面；`workbench.py` 注册 `/api/workbench`；运行隔离阻止关联 Worktree 连接主数据库，SQLite 工具统一超时和短事务。 |
-| 需求分析与看板 | `backend/panorama.py`、`panorama_ai.py`、`kanban.py`、`requirement_attachments.py`、`github_issues.py` | 需求目标与范围分析、看板状态、依赖、附件、GitHub Issues 同步和领取；领取会核对主线并创建工作树与主 Agent 会话。 |
+| 需求分析与看板 | `backend/panorama.py`、`panorama_ai.py`、`panorama_planning.py`、`kanban.py`、`requirement_attachments.py`、`github_issues.py` | 需求拆分、已提交源码声明提取、接口契约与并行建议、看板状态、依赖、附件、GitHub Issues 同步和领取。领取会核对主线并创建工作树与主 Agent 会话。 |
 | 主 Agent 与执行器 | `backend/main_agents.py`、`main_agent_*.py`、`codex_main_agent.py`、`codex_rpc.py`、`cli_agents.py`、`attachments.py`、`backend/harness/` | 会话上下文、CLI 能力与路由、Codex App Server、通用 CLI 沙箱、附件、运行状态、Commit/PR 预览和验收。主 Agent 路由从 `main_agents.py` 查起。 |
 | Git 与 Worktree | `backend/git_tree.py`、`git_proxy.py`、`worktree_env.py`、`worktree_ops.py`、`github_pr.py` | 分支拓扑、差异、合并与同步、Worktree 生命周期、GitHub OAuth/PR、代理和受控删除。所有 Git 写操作集中在此领域。 |
 | 冲突与交付集成 | `backend/conflict_agent.py`、`conflict_*.py`、`pr_integration.py`、`agent_delivery.py`、`process_tree.py` | 冲突检测、批量 PR 会话、独立冲突工作树、长期集成工作树顺序合入、候选预览、相关测试选择、返工/续跑、合并以及子进程树终止。 |
