@@ -70,6 +70,18 @@ function batchPage(request, initialSessionId, projectRepo = 'D:/项目 A', sessi
   }
 }
 
+function findWithin(node, predicate) {
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      const matched = findWithin(item, predicate)
+      if (matched) return matched
+    }
+    return undefined
+  }
+  if (!node || typeof node !== 'object') return undefined
+  return predicate(node) ? node : findWithin(node.children, predicate)
+}
+
 test('远端 PR 跟随项目切换，忽略旧请求并清空已选 PR', async t => {
   const calls = []
   let finish
@@ -230,6 +242,52 @@ test('同批次 PR 经确认移出后保留会话并刷新当前详情', async t
   assert.match(page.text(), /已将 PR #8 移出批次/)
   assert.ok(!page.nodes().some(node =>
     node.props?.['aria-label'] === '将 PR #8 移出批次'))
+})
+
+test('批次摘要折叠时仍在批次进度头部提供当前 PR 移出入口', async t => {
+  t.mock.timers.enable({apis: ['setTimeout']})
+  const calls = []
+  const batch = {
+    id: 'batch/one', status: 'processing', current_session_id: 'one',
+    merge_mode: 'manual',
+  }
+  const page = batchPage((path, options) => {
+    if (path.startsWith('/conflict-agents/pulls?')) return {pulls: []}
+    if (path === '/conflict-agents/batches/batch%2Fone/pulls/7'
+      && options?.method === 'DELETE') {
+      calls.push([path, options.method])
+      return {
+        batch: {...batch, current_session_id: ''},
+        session_id: '',
+        removed: {session_id: 'one', pr_number: 7, already_removed: false},
+      }
+    }
+    return {
+      session: {id: 'one', pr_number: 7, status: 'failed', batch},
+      batch_summary: [{id: 'one', pr_number: 7, status: 'failed'}],
+    }
+  }, 'one', 'D:/项目 A', [{id: 'one', pr_number: 7, status: 'failed', batch}])
+  t.after(page.close)
+  await page.draw()
+  const summary = page.nodes().find(node => node.tag === 'details')
+  assert.equal(summary.props.open, false)
+  const header = page.nodes().find(node => node.props?.className === 'ca-progress-head')
+  assert.ok(header)
+  assert.ok(findWithin(header, node =>
+    node.props?.['aria-label'] === '将 PR #7 移出批次'))
+  const remove = page.nodes().find(node =>
+    node.props?.['aria-label'] === '将 PR #7 移出批次')
+  const pending = remove.props.onClick()
+  await page.draw()
+  const dialog = page.nodes().find(node => node.props?.open && node.props?.onConfirm)
+  assert.match(dialog.props.message, /从列表收起.*已归档.*保留/s)
+  dialog.props.onConfirm()
+  await pending
+  await page.draw()
+  assert.deepEqual(calls, [[
+    '/conflict-agents/batches/batch%2Fone/pulls/7', 'DELETE',
+  ]])
+  assert.match(page.text(), /已将 PR #7 移出批次并从列表收起/)
 })
 
 test('正在执行或持锁的批次 PR 禁用移出入口', async t => {
