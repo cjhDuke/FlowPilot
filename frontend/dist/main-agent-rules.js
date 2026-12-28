@@ -501,7 +501,7 @@ export function createMainAgentRules(React, glass, Choice) {
           h('span', null, '预期产物 · ', h('strong', null, route.expected_output))))))
   }
 
-  function RouteEditorDrawer({
+  function RouteEditorModal({
     open,
     route,
     executors,
@@ -516,7 +516,7 @@ export function createMainAgentRules(React, glass, Choice) {
     if (route) lastRouteRef.current = route
     const activeRoute = route || lastRouteRef.current
     const isOpen = Boolean(open && route)
-    const {present, exiting, ref: panelRef, backdropRef} = useAnimatedPresence(React, isOpen, {mode: 'drawer-right'})
+    const {present, exiting, ref: panelRef, backdropRef} = useAnimatedPresence(React, isOpen, {mode: 'cloth'})
     useOverlayFocus({open: isOpen, ref: panelRef, onClose: onCancel})
 
     if (!present || !activeRoute) return null
@@ -554,22 +554,22 @@ export function createMainAgentRules(React, glass, Choice) {
     ]
     return h('div', {
       ref: backdropRef,
-      className: 'mar-route-drawer-backdrop',
+      className: 'mar-route-modal-backdrop',
       'data-fp-overlay': '',
       style: exiting ? {pointerEvents: 'none'} : undefined,
       onMouseDown: event => {
         if (event.target === event.currentTarget) onCancel()
       },
     },
-      h('aside', {
+      h('section', {
         ref: panelRef,
         tabIndex: -1,
-        className: 'mar-route-drawer',
+        className: 'mar-route-modal',
         role: 'dialog',
         'aria-modal': 'true',
         'aria-label': `编辑${activeRoute.title}`,
       },
-        h('header', {className: 'mar-route-drawer-head'},
+        h('header', {className: 'mar-route-modal-head'},
           h('div', null,
             h('h2', null, activeRoute.title),
             h('p', null, activeRoute.description)),
@@ -580,13 +580,13 @@ export function createMainAgentRules(React, glass, Choice) {
             'aria-label': '关闭路由编辑',
           }, '×')),
         h('form', {
-          className: 'mar-route-drawer-form',
+          className: 'mar-route-modal-form',
           onSubmit: event => {
             event.preventDefault()
             onSave(activeRoute, draft)
           },
         },
-          h('div', {className: 'mar-route-drawer-body'},
+          h('div', {className: 'mar-route-modal-body'},
             h('section', {className: 'mar-drawer-section'},
               h('div', {className: 'mar-drawer-section-head'},
                 h('b', null, '01'),
@@ -735,7 +735,7 @@ export function createMainAgentRules(React, glass, Choice) {
                   placeholder: '例如：方案与任务拆分',
                 })))),
 
-          h('footer', {className: 'mar-route-drawer-foot'},
+          h('footer', {className: 'mar-route-modal-foot'},
             h('div', null,
               h(Button, {type: 'button', onClick: onCancel}, '取消'),
               h(Button, {type: 'submit', variant: 'filled'}, '保存任务路由'))))))
@@ -1438,7 +1438,7 @@ export function createMainAgentRules(React, glass, Choice) {
         onCreatePreset: createPreset,
       }),
       h(CliPresetModal, {open: !!presetBase, baseClis: (data.candidates?.cli || []).filter(item => !item.is_preset), apiProfiles: data.apiProfiles, initial: presetBase, saving: savingPreset, onClose: () => setPresetBase(null), onSubmit: submitPreset}),
-      h(RouteEditorDrawer, {
+      h(RouteEditorModal, {
         open: tab === 'routes' && !!routeBeingEdited,
         route: routeBeingEdited,
         executors: all,

@@ -764,6 +764,19 @@ test('子任务路由将执行器和模型分开配置，并保留备选模型',
   assert.match(source, /onRemoveFallback\(index\)/)
 })
 
+test('子任务路由编辑使用居中弹窗而非右侧抽屉', () => {
+  const source = readFileSync(new URL('./dist/main-agent-rules.js', import.meta.url), 'utf8')
+  const css = readFileSync(new URL('./dist/main-agent-rules.css', import.meta.url), 'utf8')
+  assert.match(source, /function RouteEditorModal\(/)
+  assert.match(source, /useAnimatedPresence\(React, isOpen, \{mode: 'cloth'\}\)/)
+  assert.match(source, /className: 'mar-route-modal-backdrop'/)
+  assert.match(source, /className: 'mar-route-modal'/)
+  assert.doesNotMatch(source, /RouteEditorDrawer|mar-route-drawer/)
+  assert.doesNotMatch(css, /\.mar-route-drawer/)
+  assert.match(css, /\.mar-route-modal-backdrop\s*\{[\s\S]*align-items:\s*center;[\s\S]*justify-content:\s*center;/)
+  assert.match(css, /\.mar-route-modal\s*\{[\s\S]*width:\s*min\(760px, 100%\);[\s\S]*max-height:\s*min\(90dvh, 900px\);/)
+})
+
 test('全局硬约束可配置未完成子任务上限', () => {
   const source = readFileSync(new URL('./dist/main-agent-rules.js', import.meta.url), 'utf8')
   const css = readFileSync(new URL('./dist/main-agent-rules.css', import.meta.url), 'utf8')
