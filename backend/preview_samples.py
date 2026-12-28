@@ -12,7 +12,7 @@ from pathlib import Path
 MARKER = "conflict-git-tree-ui-v1"
 SAMPLE_BATCH = "preview-conflict-batch-001"
 SAMPLE_SESSIONS = (
-    ("preview-conflict-282", 282, 3, "failed", "失败样例 · 等待核对测试输出"),
+    ("preview-conflict-282", 282, 3, "failed", "失败样例 · 隔离副本暂存受阻"),
     ("preview-conflict-274", 274, 1, "completed", "已合并样例 · 可清理工作树"),
     ("preview-conflict-280", 280, 2, "failed", "修复接续样例 · 3 项检查中 2 项通过"),
 )
@@ -158,6 +158,7 @@ def seed(connect, database) -> bool:
     _ensure_repo(fixture_root, repo, worktrees)
 
     import conflict_agent
+    import conflict_cli_workspace
     import kanban
 
     with connect() as conn:
@@ -213,8 +214,8 @@ def seed(connect, database) -> bool:
                        requirement_title,repo_root,worktree_path,branch,base_branch,
                        pr_number,pr_head_ref,pr_head_sha,pr_url,pr_title,pr_body,
                        pr_state,status,last_output,context_summary,created,updated,
-                       cleanup_state,context_mode
-                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                       cleanup_state,context_mode,last_error
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     session_id,
                     f"preview-requirement-{number}",
@@ -240,6 +241,11 @@ def seed(connect, database) -> bool:
                     _now(4),
                     _now(updated_offsets[session_id]),
                     "retained", "manual_resume" if number == 280 else "",
+                    "合成样例 · " + conflict_cli_workspace.staging_error(
+                        'error: open("frontend/ui-smoke.cjs"): Permission denied\n'
+                        'error: unable to index file \'frontend/ui-smoke.cjs\'\n'
+                        'fatal: updating files failed', 4,
+                    ) if number == 282 else "",
                 ),
             )
             conn.execute(

@@ -6517,6 +6517,8 @@ def _execute_tool(connect, agent: dict, message_id: str, name: str, raw_args: st
             ).fetchone()
             if not session_exists:
                 return {"ok": False, "error": "当前冲突处理会话不存在。"}
+            if _unfinished_task_count(conn, identifier):
+                return {"ok": False, "error": "仍有子任务未结束，请先用 wait_tasks 等待并整合结果，再请求交付。"}
             conn.execute(
                 "INSERT OR IGNORE INTO wb_conflict_event"
                 "(id,session_id,kind,title,detail,data,created) "
