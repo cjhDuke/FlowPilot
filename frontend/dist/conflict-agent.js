@@ -415,7 +415,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
   return function ConflictAgent({
     projectRepo = '',
     initialRequirementId, onConsumedRequirement, initialSessionId, onConsumedSession,
-    onOpenKanban, sessionIndex: {sessions, refresh, problem: listError},
+    sessionIndex: {sessions, refresh, problem: listError},
   }) {
     const [confirm, confirmDialog] = useConfirmDialog()
     const [panel, setPanel] = useState(null)
@@ -2155,19 +2155,19 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
               style: archivedCollapse.exiting ? {pointerEvents: 'none'} : undefined,
             },
               archivedSessions.map(session => renderSessionRow(session, true))))),
-        !detail && cli && h('div', {
-          className: 'ca-welcome', style: {gridColumn: sessions.length ? 'auto' : '1 / -1'},
+        !detail && h('div', {
+          className: 'ca-welcome' + (sessions.length ? '' : ' is-empty'),
+          style: {gridColumn: sessions.length ? 'auto' : '1 / -1'},
         },
           h('div', null,
             h('strong', null, sessions.length ? '选择一个合并会话' : '暂无合并会话'),
             h('p', null, sessions.length
               ? '从列表打开会话，查看 PR 详情和执行记录。'
-              : openPanel === 'pulls'
-                ? '选择一个远端 PR 或需求即可开始合并。'
-                : '点击上方「远端 PR」同步并选择待处理 PR。')),
-          onOpenKanban && h(Button, {
-            type: 'button', size: 'sm', onClick: onOpenKanban,
-          }, '打开需求看板')),
+              : !cli
+                ? '先点击右上角「执行器配置」选择本机 CLI，再同步并选择待处理 PR。'
+                : openPanel === 'pulls'
+                  ? '选择一个远端 PR 或需求即可开始合并。'
+                  : '点击上方「远端 PR」同步并选择待处理 PR。'))),
         detail && h('article', {
           className: 'ca-detail', ref: detailPane, tabIndex: -1, 'aria-busy': !!sessionPending,
         },

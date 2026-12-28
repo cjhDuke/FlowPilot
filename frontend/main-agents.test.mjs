@@ -1331,3 +1331,31 @@ test('主 Agent 左侧清理入口使用垃圾桶图标，执行器设置与活�
   assert.doesNotMatch(css, /\.fp-shell \.ma-terminal-log > summary::after \{/)
   assert.match(css, /\.ma-roster-more\[open\] summary \{[^}]*color: #a93b32/)
 })
+
+test('主 Agent 对话态统一头部、信息条、消息与活动轨道', () => {
+  const css = readFileSync(new URL('./dist/main-agents.css', import.meta.url), 'utf8')
+  const conversationWorkspace = css.match(/\.ma-view-conversation \.ma-workspace\s*\{([^}]*)\}/)?.[1] || ''
+  const sessionTools = css.match(/\.ma-session-tools\s*\{([^}]*)\}/)?.[1] || ''
+  const sessionInfo = css.match(/\.ma-view-conversation \.ma-session-info\s*\{([^}]*)\}/)?.[1] || ''
+  const messages = css.match(/\.ma-view-conversation \.ma-messages\s*\{([^}]*)\}/)?.[1] || ''
+  const assistant = [...css.matchAll(/\.ma-view-conversation \.ma-message-assistant\s*\{([^}]*)\}/g)]
+    .map(match => match[1])
+    .find(block => /width:\s*100%/.test(block)) || ''
+  const activity = css.match(/\.ma-view-conversation \.ma-messages > \.ma-activity-group\s*\{([^}]*)\}/)?.[1] || ''
+
+  assert.match(conversationWorkspace, /padding:\s*12px var\(--ma-head-pad-x\) 16px/)
+  assert.match(sessionTools, /justify-content:\s*flex-start/)
+  assert.match(sessionTools, /min-width:\s*0/)
+  assert.match(sessionTools, /max-width:\s*100%/)
+  assert.doesNotMatch(sessionTools, /margin-left:\s*auto/)
+  assert.match(sessionInfo, /width:\s*100%/)
+  assert.match(sessionInfo, /max-width:\s*none/)
+  assert.match(sessionInfo, /margin:\s*0/)
+  assert.match(messages, /padding:\s*8px 0 18px/)
+  assert.match(assistant, /box-sizing:\s*border-box/)
+  assert.match(assistant, /width:\s*100%/)
+  assert.match(assistant, /max-width:\s*min\(100%,\s*940px\)/)
+  assert.match(css, /\.ma-view-conversation \.ma-message:not\(\.ma-message-assistant\)\s*\{\s*max-width:\s*92%/)
+  assert.match(activity, /width:\s*100%/)
+  assert.match(activity, /max-width:\s*min\(100%,\s*940px\)/)
+})

@@ -1,0 +1,38 @@
+import assert from 'node:assert/strict'
+import {readFileSync} from 'node:fs'
+import test from 'node:test'
+
+import {panoramaStarterPrompts} from './dist/panorama.js'
+
+const source = readFileSync(new URL('./dist/panorama.js', import.meta.url), 'utf8')
+const css = readFileSync(new URL('./dist/panorama.css', import.meta.url), 'utf8')
+
+test('需求分析初始工作区提供完整引导和可填入的示例', () => {
+  assert.equal(panoramaStarterPrompts.length, 3)
+  for (const prompt of panoramaStarterPrompts) {
+    assert.ok(prompt.label && prompt.hint && prompt.text)
+  }
+  assert.match(source, /把想法梳理成清晰、可执行的需求/)
+  assert.match(source, /const startSteps=/)
+  assert.match(source, /pna-start-hero/)
+  assert.match(source, /pna-start-prompt-grid/)
+  assert.match(source, /不经过 AI，手动创建项目目标/)
+})
+
+test('需求分析支持归档并新开、从归档调出且保留当前分析', () => {
+  assert.match(source, /act\('archive'\)/)
+  assert.match(source, /act\('restore',\{archive_id:archiveId\}\)/)
+  assert.match(source, /归档并新开/)
+  assert.match(source, /已归档分析/)
+  assert.match(source, /调出后，当前分析会先自动归档/)
+  assert.match(source, /setTab\('归档'\)/)
+  assert.match(source, /result\.swapped/)
+})
+
+test('初始需求分析页使用宽幅引导布局而不是窄卡片', () => {
+  assert.doesNotMatch(css, /\.pna-start fieldset\{width:min\(660px/)
+  assert.match(css, /\.pna-start fieldset\{[\s\S]*width:min\(1080px,100%\)/)
+  assert.match(css, /\.pna-start-hero\{[\s\S]*grid-template-columns/)
+  assert.match(css, /\.pna-start-prompt-grid\{[\s\S]*repeat\(3/)
+  assert.match(css, /\.pna-archive-list\{[\s\S]*auto-fit/)
+})

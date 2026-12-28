@@ -1157,6 +1157,98 @@
   margin-top:14px;padding-top:14px;border-top:1px solid #dbe7f5;
 }
 .gt-worktree-confirm h3,.gt-worktree-create h3{margin:0 0 4px;font-size:14px;color:var(--navy)}
+.gt-worktree-batch-confirm{
+  display:flex;
+  flex-direction:column;
+  align-items:stretch;
+  gap:9px;
+  max-height:min(62vh,480px);
+  margin:0 0 10px;
+  padding:12px;
+  overflow:hidden;
+  border:1px solid rgba(210,140,132,.42);
+  border-radius:16px;
+  background:rgba(255,249,248,.62);
+  box-shadow:0 8px 24px rgba(43,65,99,.09),inset 0 1px 0 rgba(255,255,255,.8);
+}
+.gt-worktree-batch-confirm-head{
+  display:flex;
+  flex:none;
+  align-items:baseline;
+  justify-content:space-between;
+  gap:6px 10px;
+  flex-wrap:wrap;
+  min-width:0;
+}
+.gt-worktree-batch-confirm-head h3{margin:0}
+.gt-worktree-batch-confirm-hint{
+  color:#8a5a52;
+  font-size:11px;
+  line-height:1.4;
+}
+.gt-worktree-batch-confirm-body{
+  display:grid;
+  flex:1 1 auto;
+  gap:8px;
+  min-height:0;
+  max-height:min(34vh,250px);
+  padding:1px 4px 2px 1px;
+  overflow-y:auto;
+  overscroll-behavior:contain;
+  scrollbar-gutter:stable;
+}
+.gt-worktree-batch-confirm-body::-webkit-scrollbar{width:8px}
+.gt-worktree-batch-confirm-body::-webkit-scrollbar-thumb{
+  border:2px solid transparent;
+  border-radius:999px;
+  background:#7e9abd99;
+  background-clip:padding-box;
+}
+.gt-worktree-batch-confirm-body::-webkit-scrollbar-corner{background:transparent}
+.gt-worktree-batch-confirm .gt-worktree-batch-list{
+  gap:0;
+  padding:4px 10px;
+  max-height:none;
+  overflow:visible;
+  border-color:rgba(122,148,186,.2);
+  background:rgba(255,255,255,.38);
+}
+.gt-worktree-batch-confirm .gt-worktree-batch-item{
+  flex-wrap:nowrap;
+  min-width:0;
+  padding:6px 0;
+}
+.gt-worktree-batch-confirm .gt-worktree-batch-item+.gt-worktree-batch-item{
+  border-top:1px solid rgba(122,148,186,.16);
+}
+.gt-worktree-batch-confirm .gt-worktree-batch-item strong{flex:none}
+.gt-worktree-batch-confirm .gt-worktree-batch-item code{
+  flex:0 1 auto;
+  max-width:min(48%,220px);
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+.gt-worktree-batch-confirm .gt-worktree-batch-item .gt-worktree-tag{flex:none}
+.gt-worktree-batch-confirm .gt-worktree-batch-item small{
+  flex:1 1 96px;
+  min-width:0;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+.gt-worktree-batch-confirm .gt-delete-confirm-scope{
+  max-height:none;
+  overflow:visible;
+  background:rgba(255,244,241,.72);
+}
+.gt-worktree-batch-confirm-note{flex:none;padding:0 2px}
+.gt-worktree-batch-confirm-actions{
+  flex:none;
+  justify-content:flex-end;
+  flex-wrap:wrap;
+  padding-top:2px;
+}
 .gt-delete-confirm-scope{display:grid;gap:7px;max-height:240px;overflow:auto;padding:10px 12px;
   border:1px solid #efc9c3;border-radius:13px;background:#fff6f3;color:#7c3127;font-size:12px;line-height:1.6}
 .gt-delete-confirm-scope strong{display:block;font-size:12.5px;overflow-wrap:anywhere}
@@ -1214,6 +1306,10 @@
   .gt-worktree-row{grid-template-columns:1fr}
   .gt-worktree-actions{width:100%;justify-content:flex-start}
   .gt-worktree-more{justify-content:flex-start}
+  .gt-worktree-batch-confirm{padding:10px;border-radius:14px}
+  .gt-worktree-batch-confirm-head{align-items:flex-start;flex-direction:column;gap:2px}
+  .gt-worktree-batch-confirm-body{max-height:min(38vh,260px)}
+  .gt-worktree-batch-confirm-actions>.lg-button{flex:1 1 150px}
 }
 
 /* Agent collaboration: conflicts, operation log and batch operations. */

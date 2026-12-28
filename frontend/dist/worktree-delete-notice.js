@@ -182,6 +182,19 @@ export function pendingWorktreeDeleteNotices(items = []) {
     .map(item => ({...item}))
 }
 
+export function worktreeDeleteNoticeSummary(items = []) {
+  const pending = pendingWorktreeDeleteNotices(items)
+  if (!pending.length) return ''
+  if (pending.length > 1) {
+    return `已清除 ${pending.length} 个工作树；分支、提交和会话记录仍保留。`
+  }
+  const item = pending[0]
+  const target = item.path ? `：${item.path}` : ''
+  return item.branch
+    ? `工作树已清除${target}；分支 ${item.branch} 和提交仍保留。`
+    : `工作树已清除${target}；已移除工作树登记。`
+}
+
 export function subscribeWorktreeDeleteNotices(repo = '', listener, browser = globalThis) {
   if (typeof listener !== 'function' || !browser
       || typeof browser.addEventListener !== 'function') {

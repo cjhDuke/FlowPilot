@@ -2222,3 +2222,19 @@ test('运行冲突处理使用与保存一致的 provider_mode 和 provider_id',
   assert.equal(runs[0].provider_mode, 'third_party')
   assert.equal(runs[0].provider_id, 'custom')
 })
+
+test('冲突合并初始界面移除需求看板入口并居中呈现空状态', () => {
+  const source = readFileSync(new URL('./dist/conflict-agent.js', import.meta.url), 'utf8')
+  const shell = readFileSync(new URL('./dist/shell.js', import.meta.url), 'utf8')
+  const css = readFileSync(new URL('./dist/conflict-chat.css', import.meta.url), 'utf8')
+  const pageStart = shell.indexOf("page===9 && h('div',{className:'ca-page'}")
+  const conflictShell = shell.slice(pageStart, shell.indexOf('page===10', pageStart))
+
+  assert.ok(pageStart >= 0)
+  assert.doesNotMatch(source, /onOpenKanban|打开需求看板/)
+  assert.doesNotMatch(conflictShell, /onOpenKanban/)
+  assert.match(source, /className: 'ca-welcome' \+ \(sessions\.length \? '' : ' is-empty'\)/)
+  assert.match(source, /!detail && h\('div', \{[\s\S]*先点击右上角「执行器配置」选择本机 CLI/)
+  assert.match(css, /\.ca-welcome\.is-empty\s*\{[^}]*display:\s*grid;[^}]*justify-items:\s*center;[^}]*width:\s*min\(100%,\s*720px\);[^}]*margin-inline:\s*auto;/s)
+  assert.match(css, /\.ca-welcome\.is-empty p\s*\{[^}]*margin-top:\s*8px;[^}]*line-height:\s*1\.65;/s)
+})
