@@ -444,6 +444,8 @@ def test_cli_harness_and_mcp_config(tmp_path):
     assert cli_supports_mcp("claude") is True
     assert cli_supports_mcp("claude-code") is True
     assert cli_supports_mcp("codex") is True
+    assert cli_supports_mcp("dsh") is True
+    assert cli_supports_mcp("deepseek-harness") is True
     assert cli_supports_mcp("aider") is False
 
     # Test create_mcp_config
@@ -461,6 +463,20 @@ def test_cli_harness_and_mcp_config(tmp_path):
     cfg_path_codex, args_codex = create_mcp_config("codex", "test.db", "agent_123", "turn_456")
     assert cfg_path_codex is None
     assert any("mcp_servers.flowpilot.command" in arg for arg in args_codex)
+
+    cfg_path_dsh, args_dsh = create_mcp_config("dsh", "test.db", "agent_123", "turn_456")
+    try:
+        assert cfg_path_dsh and Path(cfg_path_dsh).exists()
+        assert args_dsh == ["--patch", cfg_path_dsh]
+        dsh_config = Path(cfg_path_dsh).read_text(encoding="utf-8")
+        assert "@deepseek-ai/dsh-mcp-client" in dsh_config
+        assert 'serverName: "flowpilot"' in dsh_config
+        assert 'transport: stdio' in dsh_config
+        assert "toolCallTimeoutMs: 330000" in dsh_config
+        assert "--db" in dsh_config and "agent_123" in dsh_config and "turn_456" in dsh_config
+    finally:
+        if cfg_path_dsh and Path(cfg_path_dsh).exists():
+            Path(cfg_path_dsh).unlink()
 
     # Test run_cli_harness with a mocked cli_agents.execute_cli_agent
     def mock_execute_cli(*args, **kwargs):
@@ -530,7 +546,7 @@ def test_cli_harness_bind_runtime_false_uses_generic_standalone_env(tmp_path, mo
             task_id="task_123",
             turn_message_id="turn_123",
             actor="side_chat",
-            executor_id="flowpilot-deepseek",
+            executor_id="dsh",
             prompt="只读问题",
             worktree_path=str(worktree),
             mode="readonly",
@@ -668,12 +684,7 @@ def test_integration_report_tracks_remaining_files_and_latest_test(tmp_path, mon
     conn.close()
 
 @pytest.mark.parametrize("level", ["low", "high", "max"])
-def test_deepseek_effort_reaches_bailian_and_stays_out_of_other_providers(level):
-    cli = next(c for c in cli_agents.BUILTIN_AGENTS if c["id"] == "flowpilot-deepseek")
-    args = cli_agents.build_cli_args(cli, "test", ".", mode="readonly",
-                                     model="deepseek-v4.1-flash", reasoning_effort=level)
-    assert args[args.index("--mode") + 1] == "readonly"
-    assert args[args.index("--effort") + 1] == level
+def test_reasoning_effort_stays_out_of_other_providers(level):
     connection = providers.Connection(protocol="openai", model="deepseek-v4.1-flash",
         base_url="https://sample.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
         reasoning_effort=level)
@@ -682,6 +693,132 @@ def test_deepseek_effort_reaches_bailian_and_stays_out_of_other_providers(level)
     _, other, _ = providers._completion_request(connection.model_copy(update={"model":"other"}),
                                                  "test-only-credential", [], 256, {})
     assert other["enable_thinking"] is False
+
+
+def test_dsh_builds_headless_readonly_write_and_overlay_args(tmp_path):
+    cli = next(c for c in cli_agents.BUILTIN_AGENTS if c["id"] == "dsh")
+    readonly = cli_agents.build_cli_args(
+        cli, "检查项目", str(tmp_path), mode="readonly",
+        model="deepseek-v4-pro", reasoning_effort="max",
+        extra_args=["--patch", "mcp.yml"], resume_session_id="session-1",
+    )
+    assert readonly[:4] == ["--profile", "headless", "--patch", "mcp.yml"]
+    assert readonly[readonly.index("--permission-mode") + 1] == "read-only"
+    assert readonly[readonly.index("--approval-policy") + 1] == "never"
+    assert readonly[readonly.index("--session-id") + 1] == "session-1"
+    assert "--model" not in readonly and "--effort" not in readonly
+    assert readonly[-1] == "-"
+
+    writable = cli_agents.build_cli_args(
+        cli, "修改项目", str(tmp_path), mode="code",
+    )
+    assert writable[writable.index("--permission-mode") + 1] == "workspace-write"
+
+    import dsh_adapter
+    overlay = dsh_adapter.create_invocation_overlay("deepseek-v4-pro", "max")
+    try:
+        text = Path(overlay).read_text(encoding="utf-8")
+        assert "- id: credentials" in text
+        assert "- id: deepseek-account" in text
+        assert 'provider: "deepseek-official"' in text
+        assert 'model: "deepseek-v4-pro"' in text
+        assert 'reasoningEffort: "max"' in text
+    finally:
+        Path(overlay).unlink(missing_ok=True)
+
+
+def test_dsh_overlay_reuses_profile_provider(tmp_path, monkeypatch):
+    import dsh_adapter
+
+    dsh_home = tmp_path / ".dsh"
+    profile_dir = dsh_home / "profiles" / "headless"
+    profile_dir.mkdir(parents=True)
+    (profile_dir / "cordis.patch.yml").write_text(
+        "- id: agent-default-model\n"
+        "  config:\n"
+        "    provider: deepseek-account\n"
+        "    model: deepseek-flash\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("DSH_HOME", str(dsh_home))
+    assert dsh_adapter.detect_provider() == "deepseek-account"
+    overlay = dsh_adapter.create_invocation_overlay("deepseek-v4-pro", "high")
+    try:
+        text = Path(overlay).read_text(encoding="utf-8")
+        assert 'provider: "deepseek-account"' in text
+        assert 'model: "deepseek-v4-pro"' in text
+    finally:
+        Path(overlay).unlink(missing_ok=True)
+
+
+def test_dsh_explicit_api_env_keeps_stored_credentials_disabled():
+    import dsh_adapter
+
+    text = dsh_adapter.invocation_overlay_text(
+        "deepseek-flash", "high", enable_stored_credentials=False,
+    )
+    assert "- id: credentials\n  disabled: true" in text
+    assert "- id: authorization\n  disabled: true" in text
+    assert "- id: deepseek-account\n  disabled: true" in text
+    assert 'provider: "deepseek-official"' in text
+    assert 'model: "deepseek-flash"' in text
+
+
+def test_dsh_json_events_are_parsed_into_shared_cli_events():
+    raw = "\n".join([
+        json.dumps({"type": "session", "sessionId": "dsh-session-1", "cwd": "."}),
+        json.dumps({"type": "status", "phase": "step_start", "turn": 0, "step": 0}),
+        json.dumps({"type": "thinking", "text": "先检查测试"}),
+        json.dumps({
+            "type": "tool_call", "callId": "call-1", "tool": "pwsh",
+            "input": {"command": "pytest -q"},
+        }),
+        json.dumps({
+            "type": "tool_result", "callId": "call-1", "status": "completed",
+            "result": "10 passed\n[exit code: 1]",
+        }),
+        json.dumps({
+            "type": "tool_call", "callId": "call-2", "tool": "str_replace_editor",
+            "input": {
+                "command": "str_replace",
+                "path": "C:/repo/app.py",
+                "old_str": "a",
+                "new_str": "b",
+            },
+        }),
+        json.dumps({
+            "type": "tool_result", "callId": "call-2", "status": "completed",
+            "result": "Updated file",
+        }),
+        json.dumps({"type": "text", "text": "执行完成"}),
+        json.dumps({
+            "type": "final", "sessionId": "dsh-session-1",
+            "reason": {"kind": "completed"}, "text": "最终答复",
+        }),
+        json.dumps({
+            "type": "status", "phase": "step_end",
+            "usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15},
+        }),
+    ])
+    parsed = cli_agents.parse_cli_output("dsh", raw)
+    assert parsed["structured"] is True
+    assert parsed["completed"] is True
+    assert parsed["session_id"] == "dsh-session-1"
+    assert parsed["text"] == "最终答复"
+    assert parsed["errors"] == []
+    assert parsed["usage"]["total_tokens"] == 15
+    kinds = [event["kind"] for event in parsed["events"]]
+    assert "command" in kinds and "text" in kinds
+    command = next(
+        event for event in parsed["events"]
+        if event["kind"] == "command" and event["data"].get("phase") == "completed"
+    )
+    assert command["data"]["exit_code"] == 1
+    assert any(
+        event["kind"] == "file_change"
+        and event["data"]["changes"][0]["path"] == "C:/repo/app.py"
+        for event in parsed["events"]
+    )
 
 
 def test_cli_harness_aggregates_codex_events_and_uses_final_message(tmp_path, monkeypatch):

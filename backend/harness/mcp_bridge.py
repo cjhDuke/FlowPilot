@@ -7,12 +7,16 @@ from pathlib import Path
 from typing import Any
 
 import sqlite_runtime
+import dsh_adapter
 
-MCP_CAPABLE_CLIS = {"claude", "claudecode", "codex"}
+MCP_CAPABLE_CLIS = {"claude", "claudecode", "codex", "dsh", "deepseekharness"}
 
 
 def cli_supports_mcp(executor_id: str) -> bool:
-    return executor_id.lower().replace("-", "") in {c.replace("-", "") for c in MCP_CAPABLE_CLIS}
+    normalized = executor_id.lower().replace("-", "").replace("_", "")
+    return normalized in {
+        c.lower().replace("-", "").replace("_", "") for c in MCP_CAPABLE_CLIS
+    }
 
 
 def create_mcp_config(executor_id: str, database: str, agent_id: str, turn_message_id: str) -> tuple[str | None, list[str]]:
@@ -45,6 +49,14 @@ def create_mcp_config(executor_id: str, database: str, agent_id: str, turn_messa
         return cfg_path, ["--mcp-config", cfg_path, "--allowedTools", "mcp__flowpilot"]
     elif "codex" in exec_lower:
         return (None, ["-c", f'mcp_servers.flowpilot.command={json.dumps(python_exe, default=str)}', "-c", f'mcp_servers.flowpilot.args={json.dumps(server_args, default=str)}'])
+    elif exec_lower.replace("-", "").replace("_", "") in ("dsh", "deepseekharness"):
+        cfg_path = dsh_adapter.create_mcp_overlay(
+            server_name="flowpilot",
+            command=python_exe,
+            args=server_args,
+            env={"PYTHONPATH": backend_dir},
+        )
+        return cfg_path, ["--patch", cfg_path]
     else:
         return (None, [])
 

@@ -473,6 +473,21 @@ def _init(conn):
     conn.execute("CREATE INDEX IF NOT EXISTS conflict_pending_messages_by_session ON wb_conflict_pending_message(session_id,created)")
     if not conn.execute("SELECT 1 FROM wb_conflict_agent_config WHERE id=1").fetchone():
         conn.execute("INSERT OR IGNORE INTO wb_conflict_agent_config(id,updated) VALUES(1,?)", (_now(),))
+    conn.execute(
+        """UPDATE wb_conflict_agent_config
+           SET cli_id='codex',provider_mode='official',provider_id='',
+               api_base_url='',api_key_cipher=NULL,api_key_hint='',
+               model='',reasoning_effort='',updated=?
+           WHERE cli_id='flowpilot-deepseek' OR cli_id LIKE 'flowpilot-deepseek@%'""",
+        (_now(),),
+    )
+    conn.execute(
+        """UPDATE wb_conflict_session
+           SET cli_id='codex',provider_mode='official',provider_id='',
+               model='',reasoning_effort='',updated=?
+           WHERE cli_id='flowpilot-deepseek' OR cli_id LIKE 'flowpilot-deepseek@%'""",
+        (_now(),),
+    )
     if not conn.execute(
             "SELECT detached_prs_archived FROM wb_conflict_agent_config WHERE id=1",
     ).fetchone()[0]:
@@ -1248,15 +1263,7 @@ def _cli_selection(conn, body, cfg, session=None):
 
 def _build_env_overrides(conn, cli_id, cfg):
     if cfg.get("provider_mode") != "third_party":
-        if cli_id != "flowpilot-deepseek":
-            return {}
-        try:
-            env = main_agents._resolve_cli_api_env(conn, cli_id)
-        except ValueError as exc:
-            raise HTTPException(422, str(exc)) from exc
-        if not env.get("FP_DS_KEY") or not env.get("FP_DS_URL"):
-            raise HTTPException(422, "请在模型与密钥中完成百炼 DeepSeek 快速接入。")
-        return env
+        return {}
     provider = cfg.get("provider_id") or "custom"
     if provider != "custom":
         rules = [item for item in main_agents.cli_provider_choices(conn)
@@ -1392,6 +1399,7 @@ def _build_conflict_prompt(session, user_instruction, report, *, conn=None, resu
     )
     delegation = (
         "可以使用 FlowPilot 的 delegate_task、list_tasks、wait_tasks 主动派发子 Agent。"
+        "MCP 环境中的工具名可能带 mcp__flowpilot__ 前缀。"
         "只有存在多个互不依赖、可以并行的诊断、审查或实现切片时才派发，"
         "预计协调成本高于收益的小任务直接自己做；写子任务不要与父会话同时修改同一批文件，"
         "结束本轮前必须整合全部子任务结果。"
@@ -1439,6 +1447,7 @@ def _build_conflict_followup_prompt(session, user_instruction, report, *, resume
     }
     delegation = (
         "需要时可继续使用 delegate_task 派发独立子任务，并在结束前 wait_tasks 整合。"
+        "MCP 环境中的工具名可能带 mcp__flowpilot__ 前缀。"
         if can_delegate else ""
     )
     delivery = (
@@ -2552,8 +2561,6 @@ def _invoke_conflict_agent(db, lease, s, report, resume, instruction, *, repair,
     with conflict_cli_workspace.isolated(db, lease, s, report) as (cli_path, apply_result):
         session_key = _session_binding(cli, wt, report)
         env = _build_env_overrides(db, cli, cfg)
-        if cli == "flowpilot-deepseek":
-            env["FP_CONFLICT_VERSION"] = str(lease.version)
 
         def reset_thread():
             db.execute(

@@ -501,7 +501,7 @@ def test_generic_cli_partial_output_never_completes_main_or_child(tmp_path, monk
 def test_cli_presets_use_base_tool_support(tmp_path, monkeypatch):
     client, _ = setup_session(tmp_path, monkeypatch)
     with client.app.state.connect() as conn:
-        for base in ("claude", "codex", "flowpilot-deepseek", "opencode"):
+        for base in ("claude", "codex", "dsh", "opencode"):
             agent = {"executor_kind": "cli", "executor_id": base + "@review"}
             assert main_agents._tool_calling_enabled(conn, agent) == (base != "opencode")
 

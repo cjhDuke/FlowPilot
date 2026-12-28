@@ -163,11 +163,6 @@ CREATE TABLE IF NOT EXISTS wb_main_agent_settings(
     updated TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS wb_deepseek_setup(
-    id INTEGER PRIMARY KEY CHECK(id=1),
-    default_mode TEXT NOT NULL, as_main INTEGER NOT NULL,
-    as_child INTEGER NOT NULL, auto_route INTEGER NOT NULL
-);
 CREATE TABLE IF NOT EXISTS wb_main_agent_route(
     task_type TEXT PRIMARY KEY,
     permission TEXT NOT NULL,
@@ -1176,6 +1171,98 @@ def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+_RETIRED_CLI_IDS = ("flowpilot-deepseek",)
+
+
+def _is_retired_cli_id(executor_id: object) -> bool:
+    value = str(executor_id or "").strip()
+    return any(value == retired or value.startswith(retired + "@") for retired in _RETIRED_CLI_IDS)
+
+
+def _cleanup_retired_executors(conn) -> None:
+    stamp = now()
+    for retired in _RETIRED_CLI_IDS:
+        conn.execute(
+            "DELETE FROM wb_main_agent_rule WHERE kind='cli' AND (executor_id=? OR executor_id LIKE ? OR base_executor_id=?)",
+            (retired, retired + "@%", retired),
+        )
+        conn.execute(
+            """UPDATE wb_main_agent
+               SET executor_kind='',executor_id='',executor_name='',model='',
+                   reasoning_effort='',
+                   status=CASE WHEN status='done' THEN 'done' ELSE 'needs_selection' END,
+                   run_status=CASE WHEN status='done' THEN run_status ELSE 'idle' END,
+                   last_error='',updated=?
+               WHERE executor_kind='cli' AND (executor_id=? OR executor_id LIKE ?)""",
+            (stamp, retired, retired + "@%"),
+        )
+        conn.execute(
+            """UPDATE wb_main_agent_task
+               SET status='failed',error=?,finished=?,updated=?
+               WHERE status IN ('queued','running')
+                 AND (executor_id=? OR executor_id LIKE ?)""",
+            ("执行器已移除，请重新派发子任务。", stamp, stamp, retired, retired + "@%"),
+        )
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='wb_agent_profile'"
+        ).fetchone():
+            conn.execute(
+                "DELETE FROM wb_agent_profile WHERE agent_id=? OR agent_id LIKE ?",
+                (retired, retired + "@%"),
+            )
+    rows = conn.execute(
+        "SELECT task_type,preferred_kind,preferred_id,fallbacks FROM wb_main_agent_route"
+    ).fetchall()
+    for row in rows:
+        task_type, preferred_kind, preferred_id, fallbacks_json = row
+        next_kind = str(preferred_kind or "")
+        next_id = str(preferred_id or "")
+        preferred_removed = False
+        if next_kind in ("", "cli") and _is_retired_cli_id(next_id):
+            next_kind, next_id = "", ""
+            preferred_removed = True
+        fallbacks_valid = True
+        try:
+            fallbacks = json.loads(fallbacks_json or "[]")
+        except (TypeError, json.JSONDecodeError):
+            fallbacks = []
+            fallbacks_valid = False
+        if not isinstance(fallbacks, list):
+            fallbacks = []
+            fallbacks_valid = False
+        clean_fallbacks = [
+            item for item in fallbacks
+            if not (
+                isinstance(item, dict)
+                and str(item.get("kind") or "") in ("", "cli")
+                and _is_retired_cli_id(item.get("executor_id") or item.get("id"))
+            )
+        ]
+        if (
+            preferred_removed
+            or clean_fallbacks != fallbacks
+            or not fallbacks_valid
+            or not isinstance(fallbacks_json, str)
+        ):
+            preferred_model_sql = (
+                "preferred_model='',preferred_reasoning_effort='',"
+                if preferred_removed else ""
+            )
+            conn.execute(
+                f"""UPDATE wb_main_agent_route
+                   SET preferred_kind=?,preferred_id=?,{preferred_model_sql}fallbacks=?,updated=?
+                   WHERE task_type=?""",
+                (
+                    next_kind,
+                    next_id,
+                    json.dumps(clean_fallbacks, ensure_ascii=False),
+                    stamp,
+                    task_type,
+                ),
+            )
+    conn.execute("DROP TABLE IF EXISTS wb_deepseek_setup")
+
+
 def init_tables(conn) -> None:
     conn.executescript(SCHEMA)
     attachments.init_attachment_schema(conn)
@@ -1245,6 +1332,7 @@ def init_tables(conn) -> None:
             "ALTER TABLE wb_main_agent_settings ADD COLUMN max_unfinished_tasks INTEGER NOT NULL DEFAULT "
             f"{DEFAULT_MAX_UNFINISHED_TASKS}"
         )
+    _cleanup_retired_executors(conn)
     conn.execute(
         "INSERT OR IGNORE INTO wb_main_agent_settings(id,delegation_rules,updated) VALUES(1,?,?)",
         (DEFAULT_DELEGATION_RULES, now()),
@@ -1748,7 +1836,75 @@ def _build_cli_executor_item(agent: dict, rule: dict | None, *, executor_id: str
     roles = (rule or {}).get("responsibilities") or default_roles
     roster_enabled = bool(profile.get("enabled", True))
     execution_modes = _main_execution_modes(base_id, rule_fields["main_mode"])
-    return {"kind":"cli", "id":executor_id, "name":name, "description":str(agent.get("description") or ""), "version":str(agent.get("version") or ""), "base_executor_id":base_id, "base_name":str(agent.get("name") or base_id), "is_preset":is_preset, "display_name":display_name, "models":models, "recommended_models":recommended_models, "selected_model":selected_model, "effective_model":effective_model, "reasoning_effort":reasoning_effort, "reasoning_efforts":list(agent.get("reasoning_efforts") or []), "supports_reasoning_effort":bool(agent.get("supports_reasoning_effort")), "supports_third_party_api":bool(agent.get("supports_third_party_api", False)), "api_env_map":dict(agent.get("api_env_map") or {}), "api_mode":api_mode, "api_profile_id":api_profile_id, "api_profile_name":api_profile_name, "api_base_url":str((rule or {}).get("api_base_url") or "").strip(), "has_api_key":bool((rule or {}).get("api_key_cipher")), "api_key_hint":str((rule or {}).get("api_key_hint") or "").strip(), "available":bool(agent.get("installed")) and enabled and roster_enabled, "reason":"已在主 Agent 规则页停用" if not rule_fields["enabled"] else "已在团队配置中禁用" if not roster_enabled else "未安装该 CLI" if not agent.get("installed") else "", "responsibilities":roles, "worktree_access":True, "can_delegate":base_id == "flowpilot-deepseek" or harness.cli_supports_mcp(base_id), "workspace_access":{"ready":True,"mode":"cli_native","tool_id":"project_workspace","label":"CLI 原生 Harness（已统一适配）","reason":""}, "route_permissions":["readonly"] if rule_fields["main_mode"] == "readonly" else ["readonly","code"], "execution_modes":execution_modes, "supports_full_access":base_id == CODEX_EXECUTOR_ID, "strengths":profile.get("strengths") or {}, "notes":str(profile.get("notes") or ""), "capabilities":["在绑定 Worktree 中读取项目文件",("按权限编辑文件，禁止终端命令" if base_id == "flowpilot-deepseek" else "按 Harness 权限修改代码并运行命令"),"返回本次执行结果"] + (["通过结构化会话调用 FlowPilot 协作工具"] if base_id == CODEX_EXECUTOR_ID else []), "custom":bool(agent.get("custom")), "invocation":invocation, **rule_fields}
+    can_delegate = harness.cli_supports_mcp(base_id) or base_id == CODEX_EXECUTOR_ID
+    collaboration_capability = (
+        "通过结构化会话调用 FlowPilot 子任务路由（delegate_task、wait_tasks 等）"
+        if base_id == CODEX_EXECUTOR_ID
+        else "通过 MCP 调用 FlowPilot 子任务路由（delegate_task、wait_tasks 等）"
+        if can_delegate
+        else "不支持 MCP 协作工具"
+    )
+    return {
+        "kind": "cli",
+        "id": executor_id,
+        "name": name,
+        "description": str(agent.get("description") or ""),
+        "version": str(agent.get("version") or ""),
+        "base_executor_id": base_id,
+        "base_name": str(agent.get("name") or base_id),
+        "is_preset": is_preset,
+        "display_name": display_name,
+        "models": models,
+        "recommended_models": recommended_models,
+        "selected_model": selected_model,
+        "effective_model": effective_model,
+        "reasoning_effort": reasoning_effort,
+        "reasoning_efforts": list(agent.get("reasoning_efforts") or []),
+        "supports_reasoning_effort": bool(agent.get("supports_reasoning_effort")),
+        "supports_third_party_api": bool(agent.get("supports_third_party_api", False)),
+        "api_env_map": dict(agent.get("api_env_map") or {}),
+        "api_mode": api_mode,
+        "api_profile_id": api_profile_id,
+        "api_profile_name": api_profile_name,
+        "api_base_url": str((rule or {}).get("api_base_url") or "").strip(),
+        "has_api_key": bool((rule or {}).get("api_key_cipher")),
+        "api_key_hint": str((rule or {}).get("api_key_hint") or "").strip(),
+        "available": bool(agent.get("installed")) and enabled and roster_enabled,
+        "reason": (
+            "已在主 Agent 规则页停用" if not rule_fields["enabled"]
+            else "已在团队配置中禁用" if not roster_enabled
+            else "未安装该 CLI" if not agent.get("installed")
+            else ""
+        ),
+        "responsibilities": roles,
+        "worktree_access": True,
+        "can_delegate": can_delegate,
+        "collaboration_capability": collaboration_capability,
+        "workspace_access": {
+            "ready": True,
+            "mode": "cli_native",
+            "tool_id": "project_workspace",
+            "label": "CLI 原生 Harness（已统一适配）",
+            "reason": "",
+        },
+        "route_permissions": (
+            ["readonly"] if rule_fields["main_mode"] == "readonly"
+            else ["readonly", "code"]
+        ),
+        "execution_modes": execution_modes,
+        "supports_full_access": base_id == CODEX_EXECUTOR_ID,
+        "strengths": profile.get("strengths") or {},
+        "notes": str(profile.get("notes") or ""),
+        "capabilities": [
+            "在绑定 Worktree 中读取项目文件",
+            "按 Harness 权限修改代码并运行命令",
+            "返回本次执行结果",
+            collaboration_capability,
+        ],
+        "custom": bool(agent.get("custom")),
+        "invocation": invocation,
+        **rule_fields,
+    }
 
 
 def cli_provider_choices(conn) -> list[dict]:
@@ -1816,16 +1972,10 @@ def _cli_executors(
         if kind == "cli" and base_id and base_id in base_agents:
             results.append(_build_cli_executor_item(base_agents[base_id], rule, executor_id=exec_id, is_preset=True, profile_map=profile_map))
     route_models: dict[str, list[str]] = {}
-    setup = conn.execute("SELECT * FROM wb_deepseek_setup WHERE id=1").fetchone() if "flowpilot-deepseek" in base_agents else None
     for item in results:
         if item.get("kind") != "cli":
             continue
         base_id = str(item.get("base_executor_id") or item.get("id") or "")
-        if base_id == "flowpilot-deepseek" and setup:
-            item.update(as_main=bool(setup["as_main"]), as_child=bool(setup["as_child"]),
-                        default_mode=setup["default_mode"])
-            if not setup["as_child"]:
-                item["route_permissions"] = []
         models = route_models.setdefault(base_id, [])
         for model in [
             *(item.get("models") or []),
@@ -4511,7 +4661,7 @@ def _tool_calling_enabled(conn, agent: dict) -> bool:
         return _api_protocol(conn, agent.get("executor_id") or "") in ("openai", "anthropic")
     if agent.get("executor_kind") == "cli":
         executor_id = _resolve_cli_base_id(conn, str(agent.get("executor_id") or ""))
-        return executor_id in (CODEX_EXECUTOR_ID, "flowpilot-deepseek") or harness.cli_supports_mcp(executor_id)
+        return executor_id == CODEX_EXECUTOR_ID or harness.cli_supports_mcp(executor_id)
     return False
 
 
@@ -5081,6 +5231,8 @@ def _context_summary(agent: dict, conn, *, catalog: dict | None = None) -> dict:
             "worktree_access": bool(item.get("worktree_access")),
             "workspace_access": item.get("workspace_access") or {},
             "route_permissions": list(item.get("route_permissions") or []),
+            "can_delegate": bool(item.get("can_delegate")),
+            "collaboration_capability": str(item.get("collaboration_capability") or ""),
             "billing": item.get("billing") or "",
             "strengths": item.get("strengths") or "",
             "limitations": item.get("limitations") or "",
@@ -5221,6 +5373,7 @@ def _context_text(agent: dict, conn, *, delegation_enabled: bool) -> str:
     if delegation_enabled:
         blocks.extend([
             "- 接到复杂任务后，尽早识别可独立验收的工作，如只读代码调研、完整功能切片或独立审查。",
+            "- MCP 环境中的工具名可能带 mcp__flowpilot__ 前缀；请使用本轮实际提供的 delegate_task、wait_tasks、list_tasks、update_context_notes 工具。",
             "- 在用户授权范围内，合适的路由可用时优先主动调用 delegate_task。无需等用户点名子 Agent 或逐项批准，也无需先把该子任务亲自做完。",
             "- 简单问答、小改动、用户要求自行处理或缺少合适路由时，在授权范围内直接推进。路由拒绝时说明原因，不绕过硬条件。",
             "- 先核对已派发的任务，进度不明时用 list_tasks，避免重复派发。传达适用的用户限制和硬约束，由 FlowPilot 绑定 agent_id、Worktree 和权限并按 task_type 选执行器。",
@@ -6191,9 +6344,6 @@ def _create_subtask(conn, agent: dict, turn_message_id: str, args: dict) -> dict
             "task_type": task_type,
             "task_title": str(route.get("task_title") or _subtask_type_title(task_type)),
         }
-    if agent.get("executor_kind") == "cli" and _resolve_cli_base_id(conn, agent["executor_id"]) == "flowpilot-deepseek":
-        if selected["kind"] != "cli" or _resolve_cli_base_id(conn, selected["id"]) != "flowpilot-deepseek":
-            return {"ok": False, "error": "DeepSeek 会话只能派发给 DeepSeek 执行器。"}
     if agent.get("execution_mode") == "readonly" and route.get("permission") != "readonly":
         return {"ok": False, "error": "当前会话只允许派发只读任务。"}
     if str(route.get("permission") or "readonly") == "code" and not scope:
@@ -6581,7 +6731,6 @@ def _research_dispatch(content: str) -> str:
 def _run_api_main_loop(connect, agent: dict, connection, api_key: str, dialogue: list[dict], message_id: str) -> tuple[str, dict]:
     with connect() as conn:
         tools_enabled = _tool_calling_enabled(conn, agent)
-        deepseek = agent.get("executor_kind") == "cli" and _resolve_cli_base_id(conn, agent["executor_id"]) == "flowpilot-deepseek"
         system_content = (
             DEVELOPMENT_RULES
             + f"\n\n当前运行环境：{platform.system()} ({sys.platform})\n\n"
@@ -6589,8 +6738,6 @@ def _run_api_main_loop(connect, agent: dict, connection, api_key: str, dialogue:
         )
     if tools_enabled and dialogue:
         system_content += "\n" + _research_dispatch(dialogue[-1]["content"])
-    if deepseek:
-        system_content += "\n不允许执行终端命令。只在绑定工作树内操作。回复先给结论，严格遵守本轮字数限制。"
     messages = [{"role": "system", "content": system_content}, *dialogue]
     extra_tools = _delegation_tools() if tools_enabled else None
     turn_state = {"task_ids": [], "observed": set()}
@@ -6644,7 +6791,7 @@ def _run_api_main_loop(connect, agent: dict, connection, api_key: str, dialogue:
         extra_tools=extra_tools,
         extra_tool_executor=_extra_executor if tools_enabled else None,
         before_finish_check=_before_finish,
-        allow_commands=not deepseek,
+        allow_commands=True,
         max_rounds=max(MAX_TOOL_ROUNDS, 32),
         max_tokens=4096,
     )
@@ -7363,7 +7510,7 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                     mcp_cfg_path, extra_args = harness.create_mcp_config(
                         base_cli_id, str(database), agent_id, message_id,
                     )
-                external_tools = bool(extra_args) or base_cli_id == "flowpilot-deepseek"
+                external_tools = bool(extra_args)
                 if external_tools:
                     with _ACTIVE_SUBTASKS_LOCK:
                         _EXTERNAL_TOOL_TURNS.add((agent_id, message_id))
@@ -7583,8 +7730,6 @@ def _validate_selection(
     available_modes = selected.get("execution_modes") or _main_execution_modes(
         base_executor_id, execution_mode,
     )
-    if not requested_execution_mode and base_executor_id == "flowpilot-deepseek":
-        requested_execution_mode = selected.get("default_mode", "readonly")
     if requested_execution_mode and requested_execution_mode in available_modes:
         execution_mode = requested_execution_mode
     return payload.kind, selected["name"], model, reasoning_effort, execution_mode, base_executor_id

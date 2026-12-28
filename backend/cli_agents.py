@@ -14,6 +14,7 @@ from pathlib import Path
 from datetime import datetime, timezone
 
 from process_tree import managed_process
+import dsh_adapter
 
 try:
     import codex_adapter
@@ -25,23 +26,39 @@ try:
 except ImportError:
     aliyun_adapter = None
 
-
-_DEEPSEEK_ARGS = ["-I", "-B", "-X", "utf8", str(Path(__file__).with_name("deepseek_cli.py").resolve()),
-                  "--model", "{model}", "--effort", "{reasoning_effort}"]
-
 BUILTIN_AGENTS = [
     {
-        "id": "flowpilot-deepseek", "name": "DeepSeek CLI · 百炼",
-        "category": "cli", "binary": sys.executable, "input_mode": "stdin",
-        "exec_args": [*_DEEPSEEK_ARGS, "--mode", "code"],
-        "readonly_args": [*_DEEPSEEK_ARGS, "--mode", "readonly"],
+        "id": "dsh",
+        "resume_flag": "--session-id",
         "supports_third_party_api": True,
-        "api_env_map": {"api_key": "FP_DS_KEY", "base_url": "FP_DS_URL"},
-        "default_model": "deepseek-v4.1-flash", "reasoning_efforts": ["low", "high", "max"],
-        "official_provider_name": "百炼 · 使用已绑定密钥",
-        "default_strengths": {"coding": 4, "research": 5, "review": 4},
-        "default_roles": ["research", "coding", "review"],
-        "description": "使用已保存的百炼 DeepSeek 渠道，仅访问绑定工作树，不运行终端命令。",
+        "api_env_map": {"api_key": "DEEPSEEK_API_KEY", "base_url": "DEEPSEEK_BASE_URL"},
+        "default_model": dsh_adapter.DEFAULT_MODEL,
+        "reasoning_efforts": ["off", "low", "high", "max"],
+        "reasoning_mode": "dsh_config",
+        "name": "DeepSeek Harness · dsh",
+        "category": "cli",
+        "binary": "dsh",
+        "version_args": ["--version"],
+        "primary": True,
+        "exec_args": [
+            "--profile", "headless", "--json",
+            "--permission-mode", "workspace-write",
+            "--approval-policy", "never", "-",
+        ],
+        "readonly_args": [
+            "--profile", "headless", "--json",
+            "--permission-mode", "read-only",
+            "--approval-policy", "never", "-",
+        ],
+        "input_mode": "stdin",
+        "default_strengths": {
+            "coding": 5, "backend": 5, "bugfix": 5, "testing": 4,
+            "frontend": 4, "planning": 4, "review": 4, "research": 4,
+        },
+        "default_roles": ["coding", "backend", "bugfix", "testing"],
+        "description": "DeepSeek Harness 一次性 CLI 执行引擎，支持只读与写入任务。",
+        "official_provider_name": "DeepSeek API Key（本机或 DSH_HOME 凭据）",
+        "color": "#4d6bfe",
     },
     {
         "id": "codex",
@@ -830,6 +847,8 @@ def discover_cli_models(
             for provider, spec in providers.items():
                 if isinstance(spec, dict):
                     found.extend(f"{provider}/{model}" for model in _catalog_models(spec))
+    elif agent_id == "dsh":
+        found.extend(["deepseek-flash", "deepseek-v4-pro"])
     elif agent_id in {"aider", "goose"}:
         found.append(os.getenv(f"{agent_id.upper()}_MODEL"))
     models = [name.strip() for name in found if isinstance(name, str) and name.strip()]
@@ -843,11 +862,16 @@ def build_cli_env_overrides(agent_id: str, *, api_key: str = "", base_url: str =
     if api_key.strip() and env_map.get("api_key"):
         result[env_map["api_key"]] = api_key.strip()
     if base_url.strip():
+        normalized_base_url = base_url.strip()
+        if agent_id == "dsh":
+            probe = normalized_base_url.rstrip("/")
+            if probe in ("https://api.deepseek.com", "https://api.deepseek.com/v1"):
+                normalized_base_url = "https://api.deepseek.com/anthropic"
         if env_map.get("base_url"):
-            result[env_map["base_url"]] = base_url.strip()
+            result[env_map["base_url"]] = normalized_base_url
         if agent_id == "aider":
-            result["OPENAI_API_BASE"] = base_url.strip()
-            result["OPENAI_BASE_URL"] = base_url.strip()
+            result["OPENAI_API_BASE"] = normalized_base_url
+            result["OPENAI_BASE_URL"] = normalized_base_url
     return result
 
 
@@ -1318,7 +1342,7 @@ def build_cli_args(agent_def: dict, prompt: str, cwd: str, *, mode: str = "code"
             args[-1:-1] = insertion if args and args[-1] == "-" else []
             if not args or args[-1] != "-":
                 args.extend(insertion)
-        elif agent_def.get("id") not in ("offline", "aliyun"):
+        elif agent_def.get("id") not in ("offline", "aliyun", "dsh"):
             args.extend(["--model", model])
 
     if not apply_placeholder("{reasoning_effort}", effort, ("--effort", "--reasoning-effort")) and effort:
@@ -1336,11 +1360,19 @@ def build_cli_args(agent_def: dict, prompt: str, cwd: str, *, mode: str = "code"
     if extra_args:
         if agent_def.get("id") == "codex" and args and args[-1] == "-":
             args[-1:-1] = extra_args
+        elif agent_def.get("id") == "dsh" and args[:2] == ["--profile", "headless"]:
+            args[2:2] = extra_args
         else:
             args.extend(extra_args)
     if resume_session_id:
         if agent_def.get("id") == "codex" and args and args[0] == "exec":
             args = ["exec", "resume", resume_session_id, *args[1:]]
+        elif agent_def.get("id") == "dsh" and agent_def.get("resume_flag") == "--session-id":
+            insertion = ["--session-id", resume_session_id]
+            if "-" in args:
+                args[args.index("-"):args.index("-")] = insertion
+            else:
+                args.extend(insertion)
         elif agent_def.get("resume_flag"):
             args.extend([agent_def["resume_flag"], resume_session_id])
     return args
@@ -1923,7 +1955,7 @@ _KNOWN_EVENT_TYPES = {
     "function_call", "function_call_output", "tool.started", "tool.execution_start",
     "tool.call.started", "tool.call.completed", "tool.call.failed",
     "tool.execution_complete", "tool.execution_completed", "mcp_tool_call",
-    "mcp_tool_use", "mcp_tool_result",
+    "mcp_tool_use", "mcp_tool_result", "status", "thinking",
 }
 _COMMAND_TOOL_NAMES = {
     "bash", "shell", "powershell", "pwsh", "cmd", "sh", "zsh", "terminal",
@@ -1936,7 +1968,7 @@ _FILE_CHANGE_TOOL_NAMES = {
     "edit", "write", "multiedit", "notebookedit", "writefile", "editfile",
     "createfile", "deletefile", "removefile", "movefile", "renamefile",
     "applypatch", "applydiff", "patch", "replace", "strreplace",
-    "strreplacebasedittool", "texteditor", "filechange", "filewrite",
+    "strreplacebasedittool", "strreplaceeditor", "texteditor", "filechange", "filewrite",
     "filedelete", "fileedit", "modifyfile", "updatefile", "savefile",
 }
 _IMAGE_TOOL_NAMES = {
@@ -2716,6 +2748,10 @@ class StructuredOutputParser:
             obj.get("is_error") or obj.get("isError")
             or any(container.get("is_error") or container.get("isError") for container in containers)
         )
+        if str(status).strip().lower() in (
+            "error", "failed", "failure", "cancelled", "canceled", "timeout",
+        ):
+            is_error = True
         for source in search_sources:
             success = source.get("success")
             if isinstance(success, bool):
@@ -2738,7 +2774,7 @@ class StructuredOutputParser:
             status = status or "started"
         if phase == "completed" and exit_code is None and not is_error:
             match = re.search(
-                r"(?im)^(?:exit code|exit_code|process exited with code)\s*[:=]?\s*(-?\d+)\b",
+                r"(?im)^\[?(?:exit code|exit_code|process exited with code)\s*[:=]?\s*(-?\d+)\b\]?",
                 output_text,
             )
             if match:
@@ -3027,6 +3063,7 @@ class StructuredOutputParser:
             low in (
                 "result", "final", "final_result", "completion", "response.completed",
                 "turn.completed", "step_finish", "usage", "token_count",
+                "status",
             )
             or (not typ and isinstance(obj.get("usage"), dict))
         ):
@@ -3317,6 +3354,7 @@ def execute_cli_agent(
         args_template = agent_def.get("exec_args", [])
         actual_prompt = prompt
 
+    dsh_model_overlay: str | None = None
     if agent_def["id"] in ("aliyun", "offline"):
         rendered_args = []
     else:
@@ -3363,6 +3401,26 @@ def execute_cli_agent(
 
     if not binary_path:
         raise ValueError(f"未检测到本机 {agent_name} ({binary_name}), 请先安装或切换其他 Agent。")
+
+    if agent_def["id"] == "dsh":
+        explicit_env = {
+            str(key).upper() for key in (env_overrides or {})
+        }
+        enable_stored_credentials = not explicit_env.intersection(
+            {"DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL"}
+        )
+        dsh_model_overlay = dsh_adapter.create_invocation_overlay(
+            model,
+            reasoning_effort,
+            enable_stored_credentials=enable_stored_credentials,
+        )
+        insertion = ["--patch", dsh_model_overlay]
+        if rendered_args[:2] == ["--profile", "headless"]:
+            rendered_args[2:2] = insertion
+        elif "-" in rendered_args:
+            rendered_args[rendered_args.index("-"):rendered_args.index("-")] = insertion
+        else:
+            rendered_args.extend(insertion)
 
     stdin_bytes = None
     if input_mode == "stdin":
@@ -3467,6 +3525,12 @@ def execute_cli_agent(
         raise ve
     except Exception as e:
         raise ValueError(f"{agent_name} 启动或运行异常: {e}")
+    finally:
+        if dsh_model_overlay:
+            try:
+                Path(dsh_model_overlay).unlink(missing_ok=True)
+            except OSError:
+                pass
 
     full_stdout = "".join(stdout_lines)
     full_stderr = "".join(stderr_lines)

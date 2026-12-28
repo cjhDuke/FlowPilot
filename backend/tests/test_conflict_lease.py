@@ -180,35 +180,39 @@ def test_heartbeat_and_timeout_fence_old_worker(flow, monkeypatch):
     assert any(e["title"] == "仓库锁失效" for e in f.client.get(f.url).json()["events"])
 
 
-def test_deepseek_checks_lease_before_file_tools(flow, monkeypatch):
-    import deepseek_cli
-
+def test_retired_executor_conflict_config_is_migrated_and_rejected(flow):
     f = flow
-    _advance_base(f.root)
-    checked = []
-
-    def model_stub(model, key, messages, sandbox, **kwargs):
-        assert sandbox.edit_file("README.md", "updated base", "isolated")["ok"]
-        f.client.post(f.url + "/cancel").raise_for_status()
-        with pytest.raises(ValueError, match="仓库锁"):
-            sandbox.write_file("README.md", "stale")
-        checked.append(True)
-        return SimpleNamespace(ok=True, text="done")
-
-    def cli(**kwargs):
-        with monkeypatch.context() as env:
-            env.chdir(kwargs["worktree_path"])
-            env.setenv("FP_CONFLICT_VERSION", kwargs["env_overrides"]["FP_CONFLICT_VERSION"])
-            env.setattr(deepseek_cli, "connect", f.client.app.state.connect)
-            env.setattr(deepseek_cli.harness, "run_api_harness", model_stub)
-            with pytest.raises(ValueError, match="仓库锁"):
-                deepseek_cli.run_conflict("", "", "", f.sid, "turn", "code")
-        return SimpleNamespace(ok=False, status="cancelled", text="停止", error="取消")
-
-    monkeypatch.setattr(conflict_agent, "run_cli_harness", cli)
-    f.client.post(f.url + "/run", json={"cli_id": "flowpilot-deepseek"}).raise_for_status()
-    assert checked, f.client.get(f.url).json()["session"]["last_error"]
-    assert (f.wt / "README.md").read_text(encoding="utf-8") == "updated base\n"
+    with f.client.app.state.connect() as db:
+        db.execute(
+            """UPDATE wb_conflict_agent_config
+               SET cli_id='flowpilot-deepseek',provider_mode='third_party',
+                   provider_id='legacy',model='old-model'
+               WHERE id=1"""
+        )
+        db.execute(
+            """INSERT OR REPLACE INTO wb_conflict_session(
+                   id,requirement_id,cli_id,provider_mode,provider_id,model,
+                   reasoning_effort,created,updated
+               ) VALUES('legacy-conflict','legacy-conflict-req','flowpilot-deepseek',
+                        'third_party','legacy','old-model','max',?,?)""",
+            (conflict_agent._now(), conflict_agent._now()),
+        )
+        db.commit()
+        conflict_agent._init(db)
+        cfg = conflict_agent._config(db)
+        assert cfg["cli_id"] == "codex"
+        assert cfg["provider_mode"] == "official"
+        assert cfg["model"] == ""
+        legacy = dict(db.execute(
+            "SELECT * FROM wb_conflict_session WHERE id='legacy-conflict'"
+        ).fetchone())
+        assert legacy["cli_id"] == "codex"
+        assert legacy["provider_mode"] == "official"
+        assert legacy["model"] == legacy["reasoning_effort"] == ""
+        body = conflict_agent.ConfigBody(cli_id="flowpilot-deepseek")
+        with pytest.raises(conflict_agent.HTTPException) as exc:
+            conflict_agent._cli_selection(db, body, cfg)
+        assert exc.value.status_code == 422
 
 
 def test_revocation_during_acceptance_blocks_final_merge(flow, monkeypatch):

@@ -279,13 +279,11 @@ export function conflictCliSupportsThirdParty(cli) {
 }
 
 export function conflictCliDefaultModel(cli) {
-  const fallback = cli?.id === 'flowpilot-deepseek' ? 'deepseek-v4.1-flash' : ''
-  return String(cli?.default_model ?? fallback)
+  return String(cli?.default_model ?? '')
 }
 
 export function conflictCliOfficialProviderName(cli) {
   return String(cli?.official_provider_name || '').trim()
-    || (cli?.id === 'flowpilot-deepseek' ? '百炼 · 使用已绑定密钥' : '')
 }
 
 export function conflictProviderMode(provider, fallback = 'official') {

@@ -12,7 +12,7 @@ const BILLING_LABELS = {
 }
 
 const BILLING_ITEMS = Object.entries(BILLING_LABELS).map(([value, label]) => ({value, label}))
-const EFFORT_LABELS = {'': '跟随 CLI 默认', low: '低 (low)', medium: '中 (medium)', high: '高 (high)', xhigh: '极高 (xhigh)', max: '最高 (max)'}
+const EFFORT_LABELS = {'': '跟随 CLI 默认', off: '关闭 (off)', low: '低 (low)', medium: '中 (medium)', high: '高 (high)', xhigh: '极高 (xhigh)', max: '最高 (max)'}
 function effortLabel(value) { return EFFORT_LABELS[value] || value }
 function effortItems(efforts = []) { return [{value: '', label: EFFORT_LABELS['']}, ...efforts.map(value => ({value, label: effortLabel(value)}))] }
 const MODE_ITEMS = [
@@ -323,6 +323,7 @@ export function createMainAgentRules(React, glass, Choice) {
         fact('计费方式', moneyLabel(item.billing)),
         fact('工作区权限', item.main_mode === 'readonly' ? '只读检查' : '可修改 Worktree'),
         fact('文件访问', item.workspace_access?.label || '项目文件夹不可访问', item.workspace_access?.reason),
+        fact('子任务协作', item.collaboration_capability || (item.can_delegate ? '通过 MCP 调用 FlowPilot 子任务路由' : '不支持 MCP 协作工具')),
         fact('模型', cli ? (item.selected_model || (item.effective_model ? `${item.effective_model}（CLI 当前默认）` : '跟随 CLI 默认')) : apiModels.join('、') || '未配置'),
         cli && (item.supports_reasoning_effort || item.reasoning_effort) && fact('思考强度', effortLabel(item.reasoning_effort) || '跟随默认'),
         cli && apiModeSummary(item) && fact('认证渠道', apiModeSummary(item))),
@@ -854,7 +855,7 @@ export function createMainAgentRules(React, glass, Choice) {
               ? (group.kind === 'cli' ? (catalog[group.kind] || []).filter(item => !item.is_preset) : catalog[group.kind]).map(item => {
                   const detail = item.kind === 'api'
                     ? `${String(item.protocol || '').toUpperCase()} · ${item.models?.length || 0} 个模型`
-                    : [item.description || `${item.custom ? '自定义' : '内置'} Harness`, `当前模型：${item.effective_model || '跟随 CLI 默认'}`].join(' · ')
+                    : [item.description || `${item.custom ? '自定义' : '内置'} Harness`, item.collaboration_capability || (item.can_delegate ? '支持 FlowPilot 协作工具' : '不支持 MCP 协作工具'), `当前模型：${item.effective_model || '跟随 CLI 默认'}`].join(' · ')
                   return h('div', {
                     className: `mar-candidate${item.added ? ' added' : ''}`,
                     key: keyOf(item),
