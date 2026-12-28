@@ -43,10 +43,10 @@ SAMPLE_SESSIONS = (
     ("preview-conflict-280", 280, 2, "failed", "修复接续样例 · 3 项检查中 2 项通过"),
 )
 PRIORITY_SESSIONS = (
-    ("preview-conflict-301", 301, 1, "插队验收样例 · 当前 PR #301"),
-    ("preview-conflict-302", 302, 2, "插队验收样例 · 候选 PR #302"),
-    ("preview-conflict-303", 303, 3, "插队验收样例 · 候选 PR #303"),
-    ("preview-conflict-304", 304, 4, "插队验收样例 · 候选 PR #304"),
+    ("preview-conflict-301", 301, 1, "历史批次队列样例 · 当前 PR #301"),
+    ("preview-conflict-302", 302, 2, "历史批次队列样例 · 候选 PR #302"),
+    ("preview-conflict-303", 303, 3, "历史批次队列样例 · 候选 PR #303"),
+    ("preview-conflict-304", 304, 4, "历史批次队列样例 · 候选 PR #304"),
 )
 
 
@@ -102,8 +102,8 @@ def _ensure_repo(base: Path, repo: Path, worktrees: Path) -> Path:
     for number, label in (
         (274, "界面整理"), (280, "冲突排序"), (282, "测试追踪"),
         (283, "进程异常终止"), (284, "断点续跑"),
-        (301, "当前处理对象"), (302, "候选插队对象 A"),
-        (303, "候选插队对象 B"), (304, "候选插队对象 C"),
+        (301, "当前处理对象"), (302, "等待处理对象 A"),
+        (303, "等待处理对象 B"), (304, "等待处理对象 C"),
     ):
         target = worktrees / f"pr-{number}"
         branch = f"conflict/pr-{number}"
@@ -263,7 +263,7 @@ def _seed_priority_batch(conn, repo: Path, worktrees: Path, *, now: str) -> None
         (
             PRIORITY_BATCH,
             str(repo.resolve()),
-            "插队验收样例：在左侧队列中选择一个候选 PR，将它设为下一个处理对象。",
+            "历史批次队列样例：查看当前 PR、等待队列和批次进度。",
             "paused",
             "preview-conflict-301",
             "",
@@ -303,11 +303,11 @@ def _seed_priority_batch(conn, repo: Path, worktrees: Path, *, now: str) -> None
                 f"preview-sha-{number}",
                 "",
                 title,
-                f"合成 PR #{number}，用于验证左侧队列中的“设为下一个”插队交互。",
+                f"合成 PR #{number}，用于验证历史批次队列与进度展示。",
                 "open",
                 "ready",
-                "合成预览：可在左侧会话行点击“设为下一个”，或在批次摘要中查看新的处理顺序。",
-                "本批次处于暂停状态，插队只调整等待队列；恢复批次后优先处理标为“下一个”的 PR。",
+                "合成预览：可在左侧会话行与批次摘要中查看队列和处理顺序。",
+                "本批次处于暂停状态，恢复后继续处理等待队列。",
                 _now(3),
                 _now(1),
                 "retained",
@@ -326,8 +326,8 @@ def _seed_priority_batch(conn, repo: Path, worktrees: Path, *, now: str) -> None
                 f"{session_id}-event-priority",
                 session_id,
                 "progress",
-                "插队验收样例已加载",
-                f"PR #{number} 已加入等待队列，可在左侧选择其他候选 PR 设为下一个。",
+                "历史批次队列样例已加载",
+                f"PR #{number} 已加入等待队列，可在左侧查看批次进度。",
                 "{}",
                 _now(1),
             ),

@@ -94,6 +94,25 @@ def _batch_remote(tmp_path, monkeypatch):
     return root, remote, pulls, heads, base
 
 
+def test_remote_pull_metadata_identifies_single_agent_batch(tmp_path, monkeypatch):
+    client = _client(tmp_path)
+    root, _remote, _pulls, _heads, _base = _batch_remote(tmp_path, monkeypatch)
+    jobs = []
+    client.app.state.workbench_scheduler.enqueue = lambda **kw: jobs.append(kw)
+    response = client.post(API + "/batches", json={
+        "repo": str(root), "pr_numbers": [1, 2], "merge_mode": "manual",
+    })
+    assert response.status_code == 202, response.text
+    data = response.json()
+    result = client.get(API + "/pulls", params={"repo": str(root)})
+    assert result.status_code == 200, result.text
+    pulls = result.json()["pulls"]
+    assert len(pulls) == 2
+    assert {pull["conflict_session"]["batch_agent_session_id"] for pull in pulls} == {data["agent_session_id"]}
+    assert {pull["conflict_session"]["batch_id"] for pull in pulls} == {data["batch"]["id"]}
+    assert len(jobs) == 1
+
+
 def test_batch_runs_one_agent_and_publishes_only_after_accept(tmp_path, monkeypatch):
     client = _client(tmp_path)
     root, remote, _pulls, heads, base = _batch_remote(tmp_path, monkeypatch)
