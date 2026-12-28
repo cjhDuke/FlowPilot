@@ -1,6 +1,7 @@
 """Project-scoped planning snapshots. Only explicit publication writes to Kanban."""
 import copy
 import json
+from pathlib import Path
 from graphlib import CycleError, TopologicalSorter
 from typing import Literal
 from uuid import uuid4
@@ -11,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 import kanban
 import providers
+import runtime_isolation
 from panorama_planning import Technical, coordinate, handoff
 
 
@@ -49,7 +51,7 @@ class Action(BaseModel):
     repo: str
     revision: int
     action: Literal[
-        "edit", "chat", "confirm", "sync", "undo", "agreement", "archive", "restore"
+        "edit", "chat", "confirm", "sync", "undo", "agreement", "archive", "restore", "example"
     ]
     archive_id: str = Field(default="", max_length=64)
     agreement: Agreement | None = None
@@ -355,6 +357,15 @@ def restore_analysis(conn, state, archive_id):
     return restored, swapped
 
 
+def example_available(conn, state):
+    if state["revision"] or state["repo"] or state["nodes"] or state["messages"]:
+        return False
+    context = runtime_isolation.discover_worktree()
+    path = conn.execute("PRAGMA database_list").fetchone()[2]
+    return bool(context.is_linked and path and
+                Path(path).resolve().parent == context.root / runtime_isolation.WORKTREE_DATABASE_RELATIVE)
+
+
 def view(conn, state):
     cards = {}
     links = {link["id"]: key for key, link in state["links"].items()}
@@ -378,7 +389,7 @@ def view(conn, state):
         "SELECT revision,action,created FROM panorama WHERE repo=? ORDER BY revision DESC", (state["repo"],))]
     return dict(state, cards=cards, history=history, planning=coordinate(state["nodes"]),
                 source=kanban.board_source(conn, state["repo"]),
-                archives=list_archives(conn, state["repo"]))
+                archives=list_archives(conn, state["repo"]), exampleAvailable=example_available(conn, state))
 
 
 def current(conn, body=None):
@@ -429,7 +440,13 @@ def register(app, connect, model_session, provider_error):
                 state, swapped = restore_analysis(conn, state, body.archive_id)
             else:
                 state["undo"] = body.revision
-                if body.action == "agreement":
+                if body.action == "example":
+                    check(example_available(conn, state), "示例仅限空白的开发工作树默认看板")
+                    from panorama_example import library
+                    nodes, agreement = library()
+                    update_agreement(state, Agreement.model_validate(agreement))
+                    revise(state, [Node.model_validate(n).model_dump() for n in nodes], ai=True)
+                elif body.action == "agreement":
                     if not update_agreement(state, body.agreement):
                         return view(conn, current(conn, body)) | {"changed": []}
                 elif body.action == "confirm":

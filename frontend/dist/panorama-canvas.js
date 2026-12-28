@@ -1077,6 +1077,162 @@ export function buildTopologyLinks(positionedNodes, layout) {
   return { hierarchyLinks, dependencyLinks }
 }
 
+function collectReachableKeys(startKey, adjacency) {
+  const reached = new Set()
+  if (!startKey || !adjacency) return reached
+  const queue = [startKey]
+  const visited = new Set([startKey])
+  let head = 0
+  while (head < queue.length) {
+    const current = queue[head]
+    head += 1
+    for (const next of adjacency.get(current) || []) {
+      if (visited.has(next) || next === startKey) continue
+      visited.add(next)
+      reached.add(next)
+      queue.push(next)
+    }
+  }
+  return reached
+}
+
+function hierarchyRelationScope(positionedNodes, selectedKey, selectedNode) {
+  const byKey = new Map(positionedNodes.map(node => [positionKey(node.id), node]))
+  const ancestorKeys = new Set()
+  const seenAncestors = new Set([selectedKey])
+  let current = selectedNode
+  while (current) {
+    const parentId = current.parentId
+    if (parentId === '' || parentId === undefined || parentId === null) break
+    const parentKey = positionKey(parentId)
+    if (seenAncestors.has(parentKey) || parentKey === positionKey(current.id)) break
+    const parent = byKey.get(parentKey)
+    if (!parent) break
+    seenAncestors.add(parentKey)
+    ancestorKeys.add(parentKey)
+    current = parent
+  }
+
+  const childrenByParent = new Map()
+  for (const node of positionedNodes) {
+    const parentId = node.parentId
+    if (parentId === '' || parentId === undefined || parentId === null) continue
+    const key = positionKey(node.id)
+    const parentKey = positionKey(parentId)
+    if (parentKey === key || !byKey.has(parentKey)) continue
+    if (!childrenByParent.has(parentKey)) childrenByParent.set(parentKey, [])
+    childrenByParent.get(parentKey).push(key)
+  }
+
+  const descendantKeys = new Set()
+  if (selectedKey && byKey.has(selectedKey)) {
+    const queue = [selectedKey]
+    const visited = new Set([selectedKey])
+    let head = 0
+    while (head < queue.length) {
+      const key = queue[head]
+      head += 1
+      for (const childKey of childrenByParent.get(key) || []) {
+        if (visited.has(childKey)) continue
+        visited.add(childKey)
+        descendantKeys.add(childKey)
+        queue.push(childKey)
+      }
+    }
+  }
+
+  const lineageKeys = new Set([...ancestorKeys, ...descendantKeys])
+  const focusKeys = new Set([selectedKey, ...lineageKeys].filter(Boolean))
+  return { ancestorKeys, descendantKeys, lineageKeys, focusKeys }
+}
+
+export function computeTopologyFocus(positionedNodes, layout, dependencyLinks, hierarchyLinks, selectedId) {
+  const nodes = Array.isArray(positionedNodes) ? positionedNodes : []
+  const links = Array.isArray(dependencyLinks) ? dependencyLinks : []
+  const treeLinks = Array.isArray(hierarchyLinks) ? hierarchyLinks : []
+  const selectedKey = selectedId === '' || selectedId === null || selectedId === undefined
+    ? ''
+    : positionKey(selectedId)
+  const selectedNode = selectedKey
+    ? nodes.find(node => positionKey(node.id) === selectedKey) || null
+    : null
+
+  if (!selectedNode) {
+    return {
+      active: false,
+      selectedKey: '',
+      upstreamKeys: new Set(),
+      downstreamKeys: new Set(),
+      lineageKeys: new Set(),
+      focusKeys: new Set(),
+      activeColumnKeys: new Set(),
+      hierarchyStates: treeLinks.map(() => ({ related: false, unrelated: false })),
+      dependencyStates: links.map(() => ({ relation: '', related: false, unrelated: false })),
+    }
+  }
+
+  const incoming = new Map()
+  const outgoing = new Map()
+  for (const link of links) {
+    if (!link || !link.sourceKey || !link.targetKey) continue
+    if (!incoming.has(link.targetKey)) incoming.set(link.targetKey, [])
+    incoming.get(link.targetKey).push(link.sourceKey)
+    if (!outgoing.has(link.sourceKey)) outgoing.set(link.sourceKey, [])
+    outgoing.get(link.sourceKey).push(link.targetKey)
+  }
+  const upstreamKeys = collectReachableKeys(selectedKey, incoming)
+  const downstreamKeys = collectReachableKeys(selectedKey, outgoing)
+  const { ancestorKeys, descendantKeys, lineageKeys, focusKeys } = hierarchyRelationScope(
+    nodes,
+    selectedKey,
+    selectedNode,
+  )
+
+  const activeColumnKeys = new Set()
+  for (const key of focusKeys) {
+    const meta = layout?.nodeMeta?.get(key)
+    const branchKey = meta?.branch?.key || meta?.moduleMeta?.branch?.key || ''
+    if (branchKey) activeColumnKeys.add(branchKey)
+  }
+
+  const upstreamScope = new Set([selectedKey, ...upstreamKeys])
+  const downstreamScope = new Set([selectedKey, ...downstreamKeys])
+
+  const dependencyStates = links.map(link => {
+    let relation = ''
+    if (upstreamScope.has(link.sourceKey) && upstreamScope.has(link.targetKey)) relation = 'upstream'
+    else if (downstreamScope.has(link.sourceKey) && downstreamScope.has(link.targetKey)) relation = 'downstream'
+    else if (
+      (upstreamScope.has(link.sourceKey) && downstreamScope.has(link.targetKey))
+      || (downstreamScope.has(link.sourceKey) && upstreamScope.has(link.targetKey))
+    ) relation = 'related'
+    const related = relation !== ''
+    return { relation, related, unrelated: !related }
+  })
+
+  const hierarchyStates = treeLinks.map(link => {
+    const parentKey = link.parent ? positionKey(link.parent.id) : ''
+    const childKey = link.child ? positionKey(link.child.id) : ''
+    const related = parentKey === selectedKey
+      || childKey === selectedKey
+      || ancestorKeys.has(childKey)
+      || (descendantKeys.has(childKey) && (parentKey === selectedKey || descendantKeys.has(parentKey)))
+    return { related, unrelated: !related }
+  })
+
+  return {
+    active: true,
+    selectedKey,
+    upstreamKeys,
+    downstreamKeys,
+    lineageKeys,
+    focusKeys,
+    activeColumnKeys,
+    hierarchyStates,
+    dependencyStates,
+  }
+}
+
 export function createPanoramaCanvas(React) {
   const {
     createElement: h,
@@ -1117,6 +1273,10 @@ export function createPanoramaCanvas(React) {
     const positionedNodes = useMemo(
       () => resolveNodePositions(normalizedNodes, layout, localPositions),
       [layout, localPositions, normalizedNodes],
+    )
+    const hasChangedNodes = useMemo(
+      () => positionedNodes.some(node => changedSet.has(node.id)),
+      [changedSet, positionedNodes],
     )
 
     const positionedMap = useMemo(
@@ -1169,12 +1329,16 @@ export function createPanoramaCanvas(React) {
       () => buildTopologyLinks(positionedNodes, layout),
       [layout, positionedNodes],
     )
+    const focus = useMemo(
+      () => computeTopologyFocus(positionedNodes, layout, dependencyLinks, hierarchyLinks, selectedId),
+      [dependencyLinks, hierarchyLinks, layout, positionedNodes, selectedId],
+    )
 
     const simpleTree = layout.columns.length <= 1 && layout.rows.every(row=>row.type==='goal')
     const bounds = useMemo(() => {
       // 布局有最小画布宽度，适配视图只计算可见内容和绕行的连线。
       if (!positionedNodes.length) return {minX:0,minY:0,width:1,height:1}
-      let minX = simpleTree ? Infinity : 0
+      let minX = Infinity
       let minY = Infinity
       let maxX = -Infinity
       let maxY = -Infinity
@@ -1387,9 +1551,44 @@ export function createPanoramaCanvas(React) {
     const markerId = `pnc-arrow-${uid}`
     const markerActiveId = `pnc-arrow-active-${uid}`
     const markerChangedId = `pnc-arrow-changed-${uid}`
+    const markerUpstreamId = `pnc-arrow-upstream-${uid}`
+    const markerDownstreamId = `pnc-arrow-downstream-${uid}`
+    const treeMarkerId = `pnc-tree-arrow-${uid}`
+    const treeActiveMarkerId = `pnc-tree-arrow-active-${uid}`
+    const arrowMarker = (id, className, size = 10) => {
+      const center = size / 2
+      const inset = size * 0.1
+      return h('marker', {
+        id,
+        markerWidth: size,
+        markerHeight: size,
+        refX: size * 0.8,
+        refY: center,
+        orient: 'auto',
+        markerUnits: 'userSpaceOnUse',
+      }, h('path', {
+        d: `M ${inset} ${inset} L ${size - inset} ${center} L ${inset} ${size - inset} Z`,
+        className,
+      }))
+    }
     const extent = computeCanvasExtent(positionedNodes, layout)
     const stageWidth = extent.width
     const stageHeight = extent.height
+    const hierarchyOrder = hierarchyLinks
+      .map((link, index) => ({ link, index }))
+      .sort((left, right) => (
+        Number(focus.hierarchyStates[left.index]?.related) - Number(focus.hierarchyStates[right.index]?.related)
+      ))
+    const dependencyScore = (link, index) => {
+      const state = focus.dependencyStates[index]
+      const isChanged = changedSet.has(link.source.id) || changedSet.has(link.target.id)
+      return (isChanged ? 2 : 0) + (state?.related ? 1 : 0)
+    }
+    const dependencyOrder = dependencyLinks
+      .map((link, index) => ({ link, index }))
+      .sort((left, right) => (
+        dependencyScore(left.link, left.index) - dependencyScore(right.link, right.index)
+      ))
 
     return h('section', {
       className: `pnc-root${panning ? ' is-panning' : ''}${busy ? ' is-busy' : ''}`,
@@ -1427,11 +1626,11 @@ export function createPanoramaCanvas(React) {
               width: column.bandWidth,
               height: column.bandHeight,
               rx: 24,
-              className: `pnc-column-band is-${column.type}${column.alt ? ' is-alt' : ''}`,
+              className: `pnc-column-band is-${column.type}${column.alt ? ' is-alt' : ''}${focus.active && focus.activeColumnKeys.has(column.key) ? ' is-active' : ''}`,
             })),
             layout.rows.map(row => {
               const chipWidth = Math.min(160, Math.max(96, row.labelWidth))
-              return h('g', { key: row.key, className: 'pnc-stage-band' },
+              return h('g', { key: row.key, className: `pnc-stage-band is-${row.type}` },
                 h('rect', {
                   x: 0,
                   y: row.bandTop,
@@ -1447,7 +1646,7 @@ export function createPanoramaCanvas(React) {
                   y2: row.bandBottom - 10,
                   className: 'pnc-stage-rule',
                 }),
-                !simpleTree && h('g', { transform: `translate(26 ${row.labelY})` },
+                !simpleTree && h('g', { transform: `translate(${bounds.minX} ${row.labelY})` },
                   h('rect', {
                     width: chipWidth,
                     height: 26,
@@ -1493,68 +1692,68 @@ export function createPanoramaCanvas(React) {
             'aria-hidden': 'true',
           },
             h('defs', null,
-              h('marker', {
-                id: markerId,
-                markerWidth: 10,
-                markerHeight: 10,
-                refX: 8,
-                refY: 5,
-                orient: 'auto',
-                markerUnits: 'userSpaceOnUse',
-              }, h('path', { d: 'M 1 1 L 9 5 L 1 9 Z', className: 'pnc-arrow-head' })),
-              h('marker', {
-                id: markerActiveId,
-                markerWidth: 10,
-                markerHeight: 10,
-                refX: 8,
-                refY: 5,
-                orient: 'auto',
-                markerUnits: 'userSpaceOnUse',
-              }, h('path', { d: 'M 1 1 L 9 5 L 1 9 Z', className: 'pnc-arrow-head is-active' })),
-              h('marker', {
-                id: markerChangedId,
-                markerWidth: 10,
-                markerHeight: 10,
-                refX: 8,
-                refY: 5,
-                orient: 'auto',
-                markerUnits: 'userSpaceOnUse',
-              }, h('path', { d: 'M 1 1 L 9 5 L 1 9 Z', className: 'pnc-arrow-head is-changed' })),
+              arrowMarker(markerId, 'pnc-arrow-head'),
+              arrowMarker(markerActiveId, 'pnc-arrow-head is-active'),
+              arrowMarker(markerChangedId, 'pnc-arrow-head is-changed'),
+              arrowMarker(markerUpstreamId, 'pnc-arrow-head is-upstream'),
+              arrowMarker(markerDownstreamId, 'pnc-arrow-head is-downstream'),
+              arrowMarker(treeMarkerId, 'pnc-tree-arrow', 8),
+              arrowMarker(treeActiveMarkerId, 'pnc-tree-arrow is-active', 8),
             ),
-            hierarchyLinks.map((link, index) => {
-              const selected = link.child.id === selectedId || link.parent.id === selectedId
+            hierarchyOrder.map(({ link, index }) => {
+              const state = focus.hierarchyStates[index] || { related: false, unrelated: false }
+              const kindClass = link.child.kind === 'requirement' ? 'is-ownership' : 'is-containment'
+              const marker = state.related ? treeActiveMarkerId : treeMarkerId
               return h('path', {
                 key: `tree-${index}`,
                 d: link.path,
-                className: `pnc-tree-link${selected ? ' is-related' : ''}`,
+                markerEnd: `url(#${marker})`,
+                className: `pnc-tree-link ${kindClass}${state.related ? ' is-related' : ''}${state.unrelated ? ' is-unrelated' : ''}`,
               })
             }),
-            dependencyLinks.map((link, index) => {
-              const active = link.source.id === selectedId || link.target.id === selectedId
+            dependencyOrder.map(({ link, index }) => {
+              const state = focus.dependencyStates[index] || { relation: '', related: false, unrelated: false }
               const isChanged = changedSet.has(link.source.id) || changedSet.has(link.target.id)
-              const marker = isChanged ? markerChangedId : active ? markerActiveId : markerId
+              let marker = markerId
+              if (isChanged) marker = markerChangedId
+              else if (state.relation === 'upstream') marker = markerUpstreamId
+              else if (state.relation === 'downstream') marker = markerDownstreamId
+              else if (state.related) marker = markerActiveId
               return h('path', {
                 key: `dep-${index}`,
                 d: link.path,
                 markerEnd: `url(#${marker})`,
-                className: `pnc-dependency-link${active ? ' is-related' : ''}${isChanged ? ' is-changed' : ''}`,
+                className: `pnc-dependency-link${state.related ? ' is-related' : ''}${state.relation === 'upstream' ? ' is-upstream' : ''}${state.relation === 'downstream' ? ' is-downstream' : ''}${isChanged ? ' is-changed' : ''}${state.unrelated ? ' is-unrelated' : ''}`,
               })
             }),
           ),
           positionedNodes.map(node => {
-            const isSelected = node.id === selectedId
+            const nodeKey = positionKey(node.id)
+            const isSelected = focus.active && nodeKey === focus.selectedKey
+            const isUpstream = focus.active && !isSelected && focus.upstreamKeys.has(nodeKey)
+            const isDownstream = focus.active && !isSelected && focus.downstreamKeys.has(nodeKey)
+            const isLineage = focus.active && !isSelected && !isUpstream && !isDownstream
+              && focus.lineageKeys.has(nodeKey)
+            const isUnrelated = focus.active && !isSelected && !isUpstream && !isDownstream
+              && !focus.lineageKeys.has(nodeKey)
+            const relationKind = isUpstream && isDownstream
+              ? 'related'
+              : isUpstream ? 'upstream' : isDownstream ? 'downstream' : ''
+            const relationLabel = relationKind === 'related'
+              ? '相关'
+              : relationKind === 'upstream' ? '上游' : relationKind === 'downstream' ? '下游' : ''
             const isChanged = changedSet.has(node.id)
             const isDragging = node.id === draggingId
             const status = STATUS_LABEL[node.status] ? node.status : 'pending'
             const kind = KIND_LABEL[node.kind] ? node.kind : 'requirement'
             const priority = PRIORITY_LABEL[node.priority] ? node.priority : 'medium'
-            const dependencyLabel = layout.nodeMeta.get(positionKey(node.id))?.dependencyLabel || '无前置'
+            const dependencyLabel = layout.nodeMeta.get(nodeKey)?.dependencyLabel || '无前置'
             const plan = node.technical && planning[node.id]
             const risk = plan && (Object.keys(plan.conflicts).length || node.technical.risks.length)
             const batch = plan && (plan.wave ? '第'+plan.wave+'批' : '受阻')
             return h('article', {
-              key: positionKey(node.id),
-              className: `pnc-node${isSelected ? ' is-selected' : ''}${isChanged ? ' is-changed' : ''}${isDragging ? ' is-dragging' : ''}${busy ? ' is-locked' : ''}`,
+              key: nodeKey,
+              className: `pnc-node${isSelected ? ' is-selected' : ''}${isUpstream ? ' is-upstream' : ''}${isDownstream ? ' is-downstream' : ''}${isLineage ? ' is-lineage' : ''}${isUnrelated ? ' is-unrelated' : ''}${isChanged ? ' is-changed' : ''}${isDragging ? ' is-dragging' : ''}${busy ? ' is-locked' : ''}`,
               style: {
                 left: node.x,
                 top: node.y,
@@ -1566,7 +1765,7 @@ export function createPanoramaCanvas(React) {
               role: 'button',
               tabIndex: 0,
               'aria-pressed': isSelected ? 'true' : 'false',
-              'aria-label': `${KIND_LABEL[kind]}：${node.title || '未命名'}，${STATUS_LABEL[status]}，${PRIORITY_LABEL[priority]}优先级`,
+              'aria-label': `${KIND_LABEL[kind]}：${node.title || '未命名'}，${STATUS_LABEL[status]}，${PRIORITY_LABEL[priority]}优先级${relationLabel ? `，${relationLabel}` : ''}`,
               title: busy ? '正在更新需求' : '拖动调整位置，点击查看详情',
               onPointerDown: event => handleNodePointerDown(event, node),
               onPointerMove: handleNodePointerMove,
@@ -1579,10 +1778,13 @@ export function createPanoramaCanvas(React) {
               h('span', { className: 'pnc-node-main' },
                 h('span', { className: 'pnc-node-heading' },
                   h('span', { className: 'pnc-kind-label' }, node.technical?.foundation?'公共前置':KIND_LABEL[kind]),
-                  isChanged ? h('span', { className: 'pnc-change-flag' },
-                    h('i', { 'aria-hidden': 'true' }),
-                    '已变更',
-                  ) : null,
+                  h('span', { className: 'pnc-node-flags' },
+                    relationLabel ? h('span', { className: `pnc-relation-tag is-${relationKind}` }, relationLabel) : null,
+                    isChanged ? h('span', { className: 'pnc-change-flag' },
+                      h('i', { 'aria-hidden': 'true' }),
+                      '已变更',
+                    ) : null,
+                  ),
                 ),
                 h('strong', { className: 'pnc-node-title' }, node.title || '未命名需求'),
                 kind === 'requirement' && h('span', { className: 'pnc-node-meta' },
@@ -1641,14 +1843,26 @@ export function createPanoramaCanvas(React) {
         ),
       ),
       h('div', { className: 'pnc-legend', 'aria-label': '画布图例' },
-        h('span', { className: 'pnc-legend-item' },
+        h('span', { className: 'pnc-legend-item', title: '实线箭头由父级指向下级' },
           h('i', { className: 'pnc-legend-line is-tree', 'aria-hidden': 'true' }),
-          '层级',
+          '层级归属',
         ),
-        h('span', { className: 'pnc-legend-item' },
+        h('span', { className: 'pnc-legend-item', title: '虚线箭头由前置需求指向后续需求' },
           h('i', { className: 'pnc-legend-line is-dependency', 'aria-hidden': 'true' }),
-          '依赖',
+          '依赖 · 前置→后续',
         ),
+        focus.active && focus.upstreamKeys.size ? h('span', { className: 'pnc-legend-item' },
+          h('i', { className: 'pnc-legend-swatch is-upstream', 'aria-hidden': 'true' }),
+          '上游',
+        ) : null,
+        focus.active && focus.downstreamKeys.size ? h('span', { className: 'pnc-legend-item' },
+          h('i', { className: 'pnc-legend-swatch is-downstream', 'aria-hidden': 'true' }),
+          '下游',
+        ) : null,
+        hasChangedNodes ? h('span', { className: 'pnc-legend-item' },
+          h('i', { className: 'pnc-legend-swatch is-changed', 'aria-hidden': 'true' }),
+          '已变更',
+        ) : null,
       ),
       h('div', { className: 'pnc-canvas-tip', 'aria-hidden': 'true' },
         '拖动空白平移 · 滚轮缩放',

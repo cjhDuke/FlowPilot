@@ -2,7 +2,16 @@ import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import test from 'node:test'
 
-import {panoramaStarterPrompts} from './dist/panorama.js'
+import {iterationChanges,panoramaStarterPrompts} from './dist/panorama.js'
+
+test('本轮变化区分新增、改前置、移除和纯讨论',()=>{
+  const a={id:'a',title:'库存',dependsOn:[]},b={id:'b',title:'借书',dependsOn:['a']}
+  const after={nodes:[{...b,dependsOn:[]},{...a,id:'c',title:'还书'}],changed:['a','b','c'],removed:['库存']}
+  const changes=iterationChanges([a,b],after)
+  assert.deepEqual(changes.map(c=>c.label),['修改','新增','移除'])
+  assert.equal(changes[0].dependency,'前置从「库存」改为「无」')
+  assert.deepEqual(iterationChanges(after.nodes,{...after,changed:[],removed:[]}),[])
+})
 
 const source = readFileSync(new URL('./dist/panorama.js', import.meta.url), 'utf8')
 const css = readFileSync(new URL('./dist/panorama.css', import.meta.url), 'utf8')
