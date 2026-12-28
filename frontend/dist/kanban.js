@@ -5,7 +5,7 @@ import {useAnimatedPresence} from './sheet-motion.js'
 import {
   CLAIM_NOTICE_EVENT, claimFailureMessage, claimProgressMessage, claimSuccessMessage,
   createClaimNotice, createFailureMessage, createSuccessMessage, emitClaimNotice,
-  startCreateNoticeProgress,
+  saveFailureMessage, saveSuccessMessage, startCreateNoticeProgress, startSaveNoticeProgress,
 } from './claim-notice.js'
 import {
   COLUMNS, PRIORITIES, PRIORITY_LABELS, STATUS_LABELS,
@@ -81,6 +81,7 @@ const CLAIM_DEFAULT_PROGRESS = '正在加载，请稍候…'
 const KANBAN_CARDS_CACHE = new Map()
 const KANBAN_WRITE_VERSIONS = new Map()
 const ACTIVE_CLAIMS = new Map()
+const ACTIVE_SAVES = new Map()
 const BOARD_UPDATERS = new Map()
 const PENDING_KANBAN = new WeakMap()
 let CREATE_OPERATION_SEQUENCE = 0
@@ -253,6 +254,92 @@ export function runBackgroundCreateTask(options = {}) {
   )
 }
 
+export function runBackgroundSaveTask(options = {}) {
+  const itemId = String(options.itemId || '').trim()
+  const title = String(options.title || '').trim()
+  const boardCacheKey = String(options.boardCacheKey || options.boardKey || '').trim()
+  const existingAttachments = Array.isArray(options.existingAttachments)
+    ? options.existingAttachments
+    : []
+  const emit = typeof options.emit === 'function' ? options.emit : emitClaimNotice
+  const publish = notice => {
+    if (itemId && notice.phase === 'progress') ACTIVE_SAVES.set(itemId, notice)
+    else if (itemId) ACTIVE_SAVES.delete(itemId)
+    try {
+      emit(notice)
+    } catch { /* Notification updates must not alter the background request result. */ }
+    return notice
+  }
+  const progress = startSaveNoticeProgress(
+    {
+      itemId,
+      title,
+      progress: options.progress || '正在准备保存需求…',
+    },
+    {
+      emit: publish,
+      intervalMs: options.intervalMs,
+      now: options.now,
+    },
+  )
+  const publishResult = (phase, message) => {
+    progress.stop()
+    publish(createClaimNotice({
+      kind: 'save',
+      itemId,
+      title,
+      phase,
+      message,
+      elapsed: progress.elapsed,
+    }))
+  }
+  let pending
+  try {
+    pending = typeof options.send === 'function'
+      ? Promise.resolve(options.send())
+      : Promise.reject(new Error('缺少保存请求。'))
+  } catch (problem) {
+    pending = Promise.reject(problem)
+  }
+  const stopPolling = typeof options.request === 'function' && itemId
+    ? startEditProgressPolling(
+        itemId,
+        options.request,
+        message => progress.updateStage(message),
+        {
+          pollMs: options.pollMs,
+          elapsedMs: options.elapsedMs,
+          now: options.now,
+        },
+      )
+    : () => {}
+  return pending.then(
+    saved => {
+      stopPolling()
+      const merged = existingAttachments.length > 0 && saved
+        ? {...saved, attachments: existingAttachments}
+        : saved
+      try {
+        if (merged?.id && boardCacheKey) upsertKanbanCachedCard(boardCacheKey, merged)
+      } catch { /* Cache subscribers must not turn a completed save into a failure. */ }
+      publishResult('success', saveSuccessMessage(merged || {}))
+      try {
+        if (typeof options.onSuccess === 'function') options.onSuccess(merged)
+      } catch { /* The request already succeeded; callback errors must not retry it. */ }
+      return merged
+    },
+    problem => {
+      stopPolling()
+      const reason = cleanProblemText(problem) || '请检查网络后手动重试'
+      publishResult('error', saveFailureMessage(title, reason))
+      return null
+    },
+  ).finally(() => {
+    stopPolling()
+    if (ACTIVE_SAVES.get(itemId)?.phase === 'progress') ACTIVE_SAVES.delete(itemId)
+  })
+}
+
 function readClaimMemory(repo) {
   if (!repo) return ''
   try {
@@ -281,7 +368,7 @@ function pathName(value) {
   return String(value || '').split(/[\\/]/).filter(Boolean).at(-1) || ''
 }
 
-export function startClaimProgressPolling(itemId, request, onProgress, options = {}) {
+function startKanbanProgressPolling(endpoint, request, onProgress, options = {}) {
   const pollMs = Math.max(1, Number(options.pollMs) || CLAIM_PROGRESS_POLL_MS)
   const elapsedMs = Math.max(1, Number(options.elapsedMs) || 1000)
   const now = typeof options.now === 'function' ? options.now : () => Date.now()
@@ -300,26 +387,46 @@ export function startClaimProgressPolling(itemId, request, onProgress, options =
     if (stopped || inFlight) return
     inFlight = true
     try {
-      const progress = await request('/kanban/' + encodeURIComponent(itemId) + '/claim-progress')
+      const progress = await request(endpoint)
       if (stopped) return
       const message = typeof progress?.message === 'string' ? progress.message.trim() : ''
       if (progress?.active !== false && message && typeof onProgress === 'function') {
         onProgress(message)
       }
     } catch {
-      /* Progress polling is best-effort and must never interrupt claiming. */
+      /* Progress polling is best-effort and must never interrupt the background task. */
     } finally {
       inFlight = false
     }
   }
   poll()
   const pollTimer = setInterval(poll, pollMs)
-  const elapsedTimer = setInterval(reportElapsed, elapsedMs)
+  const elapsedTimer = typeof options.onElapsed === 'function'
+    ? setInterval(reportElapsed, elapsedMs)
+    : 0
   return () => {
     stopped = true
     clearInterval(pollTimer)
-    clearInterval(elapsedTimer)
+    if (elapsedTimer) clearInterval(elapsedTimer)
   }
+}
+
+export function startClaimProgressPolling(itemId, request, onProgress, options = {}) {
+  return startKanbanProgressPolling(
+    '/kanban/' + encodeURIComponent(itemId) + '/claim-progress',
+    request,
+    onProgress,
+    options,
+  )
+}
+
+export function startEditProgressPolling(itemId, request, onProgress, options = {}) {
+  return startKanbanProgressPolling(
+    '/kanban/' + encodeURIComponent(itemId) + '/edit-progress',
+    request,
+    onProgress,
+    options,
+  )
 }
 
 const MAX_REQUIREMENT_ATTACHMENTS = 20
@@ -466,7 +573,7 @@ export function createKanban(React, glass, request, Choice) {
     return Boolean(card.worktree)
   }
 
-  function Card({card, currentUser = '', claiming = false, onEdit, onMove, onClaim, onOpenPr, onSession, onViewAttachment, onDragStart, onDragOver, onDrop, dragging, dropBefore, blockedBy = []}) {
+  function Card({card, currentUser = '', claiming = false, saving = false, onEdit, onMove, onClaim, onOpenPr, onSession, onViewAttachment, onDragStart, onDragOver, onDrop, dragging, dropBefore, blockedBy = []}) {
     const repoName = pathName(card.repo)
     const attachments = Array.isArray(card.attachments) ? card.attachments : []
     const images = attachments.filter(item => item.kind === 'image')
@@ -475,12 +582,16 @@ export function createKanban(React, glass, request, Choice) {
     return h('article', {
       className: 'kanban-card' + (githubDeleted ? ' github-issue-deleted' : '')
         + (dragging ? ' dragging' : '') + (dropBefore ? ' drop-before' : ''),
-      draggable: true,
+      draggable: !saving,
       onClick: event => {
         if (event.defaultPrevented) return
         if (typeof window !== 'undefined' && window.getSelection?.()?.toString()) return
         if (event.target?.closest?.('button, a, input, textarea, select, [role="button"], .kanban-card-actions, .kanban-attachment-thumb')) return
         if (claiming) {
+          onClaim(card)
+          return
+        }
+        if (saving) {
           onClaim(card)
           return
         }
@@ -517,8 +628,8 @@ export function createKanban(React, glass, request, Choice) {
       type: 'button',
       className: 'kanban-card-title-btn',
       title: card.title,
-      'aria-label': `编辑需求 ${card.title}`,
-      onClick: () => onEdit(card),
+      'aria-label': saving ? `查看保存进度 ${card.title}` : `编辑需求 ${card.title}`,
+      onClick: () => saving ? onClaim(card) : onEdit(card),
     }, h('span', {className: 'kanban-card-title'}, card.title)),
     (card.plan_key || card.stage > 1 || card.depends_on?.length > 0) && h('div', {className: 'kanban-plan-meta'},
       card.plan_key && h('span', {className: 'kanban-plan-key'}, card.plan_key),
@@ -567,6 +678,12 @@ export function createKanban(React, glass, request, Choice) {
         card.assignee ? card.assignee.slice(0, 1).toLocaleUpperCase() : '·',
         h('small', null, card.assignee || '未指派')),
       h('div', {className: 'kanban-card-actions'},
+        saving && h('button', {
+          type: 'button',
+          className: 'kanban-claim-btn is-primary is-claiming',
+          title: '查看后台保存进度',
+          onClick: event => { event.stopPropagation(); onClaim(card) },
+        }, '保存中'),
         card.status === 'ready' && h('button', {
           type: 'button', className: 'kanban-claim-btn', title: '查看 PR 详情', 'aria-haspopup': 'dialog',
           onClick: event => { event.stopPropagation(); onOpenPr(card) },
@@ -574,8 +691,10 @@ export function createKanban(React, glass, request, Choice) {
         card.status === 'backlog' && h('button', {
           type: 'button',
           className: 'kanban-claim-btn is-primary' + (claiming ? ' is-claiming' : ''),
-          disabled: !claiming && blockedBy.length > 0,
-          title: claiming
+          disabled: saving || (!claiming && blockedBy.length > 0),
+          title: saving
+            ? '保存中，暂不可领取'
+            : claiming
             ? '查看后台领取进度'
             : blockedBy.length
             ? `需先完成 ${blockedBy.join('、')} 才能领取`
@@ -689,6 +808,7 @@ export function createKanban(React, glass, request, Choice) {
     const [claiming, setClaiming] = useState(null)
     const [claimProgressView, setClaimProgressView] = useState(null)
     const [activeClaimIds, setActiveClaimIds] = useState(() => new Set(ACTIVE_CLAIMS.keys()))
+    const [activeSaveIds, setActiveSaveIds] = useState(() => new Set(ACTIVE_SAVES.keys()))
     const [claimForm, setClaimForm] = useState({path: '', branch: ''})
     const [nameBusy, setNameBusy] = useState(false)
     const [claimError, setClaimError] = useState('')
@@ -757,7 +877,9 @@ export function createKanban(React, glass, request, Choice) {
       const onClaimNotice = event => {
         const notice = event.detail
         if (!notice?.itemId || notice.kind === 'create') return
-        setActiveClaimIds(current => {
+        const kind = notice.kind === 'save' ? 'save' : 'claim'
+        const setActiveIds = kind === 'save' ? setActiveSaveIds : setActiveClaimIds
+        setActiveIds(current => {
           const has = current.has(notice.itemId)
           if (notice.phase === 'progress') {
             if (has) return current
@@ -771,7 +893,8 @@ export function createKanban(React, glass, request, Choice) {
           return next
         })
         setClaimProgressView(current => {
-          if (!current || current.itemId !== notice.itemId) return current
+          if (!current || current.itemId !== notice.itemId
+            || (current.kind || 'claim') !== kind) return current
           return notice.phase === 'progress' ? {...notice} : null
         })
       }
@@ -1023,6 +1146,22 @@ export function createKanban(React, glass, request, Choice) {
 
     function openEdit(card) {
       if (ignoreClick.current) return
+      const activeSave = ACTIVE_SAVES.get(card.id)
+      if (activeSave) {
+        setClaiming(null)
+        setClaimProgressView(activeSave)
+        setError('')
+        setNotice('')
+        return
+      }
+      const activeClaim = ACTIVE_CLAIMS.get(card.id)
+      if (activeClaim) {
+        setClaiming(null)
+        setClaimProgressView(activeClaim)
+        setError('')
+        setNotice('')
+        return
+      }
       clearPendingAttachments()
       setEditing(fromCard(card))
       setAttachmentError('')
@@ -1537,6 +1676,14 @@ export function createKanban(React, glass, request, Choice) {
     }
 
     function openClaim(card) {
+      const activeSave = ACTIVE_SAVES.get(card.id)
+      if (activeSave) {
+        setClaiming(null)
+        setClaimProgressView(activeSave)
+        setClaimError('')
+        setNotice('')
+        return
+      }
       if (!boardRepo) {
         setNotice('请先在侧栏设置项目，再领取需求。')
         return
@@ -1776,7 +1923,7 @@ export function createKanban(React, glass, request, Choice) {
       })
     }
 
-    async function save(event) {
+    function save(event) {
       event.preventDefault()
       if (!editing || busy || attachmentBusy || !editing.title.trim()) return
       const targetId = editing.id
@@ -1784,23 +1931,28 @@ export function createKanban(React, glass, request, Choice) {
         submitNewRequirement()
         return
       }
+      if (ACTIVE_SAVES.has(targetId) || ACTIVE_CLAIMS.has(targetId)) return
+      const title = editing.title.trim()
+      const body = payload()
       const existingAttachments = editing.attachments || []
-      setBusy(true)
-      setAction('save')
+      const boardKey = boardCacheKey
       setError('')
       setAttachmentError('')
-      try {
-        const saved = await request('/kanban/' + targetId, 'PATCH', payload())
-        setCards(items => sortCards((items || []).map(item => item.id === saved.id
-          ? {...saved, attachments: existingAttachments || saved.attachments || []}
-          : item)))
-        setEditing(null)
-      } catch (problem) {
-        setError(problem?.message || String(problem))
-      } finally {
-        setBusy(false)
-        setAction('')
-      }
+      setAttachmentStale(false)
+      setAttachmentDrop(false)
+      setNotice('')
+      clearPendingAttachments()
+      setEditing(null)
+      runBackgroundSaveTask({
+        itemId: targetId,
+        title,
+        boardCacheKey: boardKey,
+        existingAttachments,
+        progress: '正在准备保存需求…',
+        request,
+        send: () => request('/kanban/' + targetId, 'PATCH', body),
+      })
+      setActiveSaveIds(new Set(ACTIVE_SAVES.keys()))
     }
 
     async function decompose() {
@@ -1883,6 +2035,13 @@ export function createKanban(React, glass, request, Choice) {
       if (!claiming || nameBusy) return
       const target = claiming
       const targetId = target.id
+      if (ACTIVE_SAVES.has(targetId)) {
+        const activeSave = ACTIVE_SAVES.get(targetId)
+        setClaiming(null)
+        setClaimProgressView(activeSave)
+        setClaimError('')
+        return
+      }
       const path = claimForm.path.trim()
       const branch = claimForm.branch.trim()
       if (!boardRepo) {
@@ -1990,6 +2149,7 @@ export function createKanban(React, glass, request, Choice) {
     }
 
     function moveTo(card, status, beforeId = null) {
+      if (ACTIVE_SAVES.has(card.id)) return
       const result = moveCard(cards, card.id, status, beforeId)
       if (!result.patch) return
       const previous = cards
@@ -2212,6 +2372,8 @@ export function createKanban(React, glass, request, Choice) {
     }
 
     const dialogTitle = editing?.id ? '编辑需求' : '新建需求'
+    const progressKind = claimProgressView?.kind === 'save' ? 'save' : 'claim'
+    const progressVerb = progressKind === 'save' ? '保存' : '领取'
     const boardName = pathName(boardRepo)
     const planTasks = editing?.plan_group
       ? [...(cards || [])]
@@ -2344,6 +2506,7 @@ export function createKanban(React, glass, request, Choice) {
         h('div', {className: 'kanban-cards'},
           grouped[column.id].map(card => h(Card, {key: card.id, card, currentUser: githubLogin,
             claiming: activeClaimIds.has(card.id),
+            saving: activeSaveIds.has(card.id),
             blockedBy: pendingDependencies(card),
             onEdit: openEdit, onMove: shift, onClaim: openClaim, onOpenPr: card => setPrDetails(kanbanPrDetails(card)),
             onViewAttachment: openAttachmentViewer,
@@ -2423,7 +2586,7 @@ export function createKanban(React, glass, request, Choice) {
             : directGithubEntry
               ? '当前账号具备仓库写权限，提交后会自动批准并直接进入待办。'
               : '提交后进入待审核，通过评审后才会加入待办。'),
-        !editing?.id && h('p', {className: 'kanban-agent-note'},
+        h('p', {className: 'kanban-agent-note'},
           '点击“保存”后立即转入后台，可继续操作其他页面；完成后会在右下角提示。'),
         h('label', null, '标题',
           h(Input, {value: editing?.title || '', maxLength: 200,
@@ -2561,7 +2724,7 @@ export function createKanban(React, glass, request, Choice) {
           btn('前往 Git 树', onGit, {size: 'md'})),
         claimError && h('p', {className: 'kanban-error', role: 'alert'}, claimError))),
       h(Modal, {className: 'fp-dialog kanban-dialog kanban-claim-progress-dialog',
-        open: !!claimProgressView, title: '正在领取需求', closeButton: true, dismissible: true,
+        open: !!claimProgressView, title: `正在${progressVerb}需求`, closeButton: true, dismissible: true,
         onOpenChange: open => { if (!open) setClaimProgressView(null) },
         footer: btn('关闭', () => setClaimProgressView(null), {size: 'md'})},
       h('div', {className: 'kanban-form'},
@@ -2570,14 +2733,14 @@ export function createKanban(React, glass, request, Choice) {
             h('span', {className: 'kanban-claim-requirement-label'}, '需求标题'),
             h('strong', {className: 'kanban-claim-title'}, claimProgressView?.title || '')),
           h('p', {className: 'kanban-claim-copy'},
-            '后台正在处理领取，可以关闭此窗口；关闭不会中止任务。')),
+            `后台正在处理${progressVerb}，可以关闭此窗口；关闭不会中止任务。`)),
         h('div', {className: 'kanban-claim-progress', role: 'status', 'aria-live': 'polite'},
           h('span', {className: 'kanban-claim-spinner', 'aria-hidden': true}),
           h('div', {className: 'kanban-claim-progress-copy'},
             h('strong', null, claimProgressView?.message || CLAIM_DEFAULT_PROGRESS),
             h('span', null, `已用时 ${claimProgressView?.elapsed || 0} 秒`))),
         h('p', {className: 'kanban-agent-note'},
-          '完成后会在右下角提示；再次点击“领取中”可查看最新进度。'))),
+          `完成后会在右下角提示；再次点击“${progressVerb}中”可查看最新进度。`))),
       confirmDialog,
       h(Modal, {className: 'fp-dialog kanban-dialog kanban-review-dialog', open: reviewOpen,
         title: '待审核需求', closeButton: false, dismissible: !reviewBusy,

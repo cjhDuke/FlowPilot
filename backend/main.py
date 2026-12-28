@@ -353,6 +353,21 @@ def create_app(database, *, start_auto_sync=False):
         with claim_progress_guard:
             return claim_progress.get(item_id, "")
 
+    edit_progress = {}
+    edit_progress_guard = threading.Lock()
+
+    def set_edit_progress(item_id: str, message: str):
+        with edit_progress_guard:
+            edit_progress[item_id] = message
+
+    def clear_edit_progress(item_id: str):
+        with edit_progress_guard:
+            edit_progress.pop(item_id, None)
+
+    def get_edit_progress(item_id: str):
+        with edit_progress_guard:
+            return edit_progress.get(item_id, "")
+
     with connect("初始化 FlowPilot 数据库") as conn:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(SCHEMA)
@@ -408,7 +423,12 @@ def create_app(database, *, start_auto_sync=False):
     app.state.github_auto_sync = auto_sync
     conversations.register(app, connect)
     memory.register(app, connect)
-    kanban.register(app, connect)
+    kanban.register(
+        app,
+        connect,
+        progress=set_edit_progress,
+        clear_progress=clear_edit_progress,
+    )
     github_sync_demo.install(connect, ROOT)
     panorama.register(app, connect, model_session, provider_error)
 
@@ -648,6 +668,11 @@ def create_app(database, *, start_auto_sync=False):
     @app.get("/api/kanban/{item_id}/claim-progress")
     def claim_progress_status(item_id: str):
         message = get_claim_progress(item_id)
+        return {"active": bool(message), "message": message}
+
+    @app.get("/api/kanban/{item_id}/edit-progress")
+    def edit_progress_status(item_id: str):
+        message = get_edit_progress(item_id)
         return {"active": bool(message), "message": message}
 
     @app.post("/api/kanban/{item_id}/claim")

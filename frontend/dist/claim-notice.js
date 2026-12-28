@@ -5,7 +5,7 @@ function cleanText(value) {
 }
 
 export function createClaimNotice(detail = {}) {
-  const kind = detail.kind === 'create' ? 'create' : 'claim'
+  const kind = ['claim', 'create', 'save'].includes(detail.kind) ? detail.kind : 'claim'
   const phase = ['progress', 'success', 'error'].includes(detail.phase)
     ? detail.phase
     : 'progress'
@@ -67,32 +67,73 @@ export function createFailureMessage(title, error) {
   return reason ? `${subject}：${reason}` : subject
 }
 
-export function startCreateNoticeProgress(detail = {}, options = {}) {
+export function saveProgressMessage(title, progress) {
+  const subject = cleanText(title) ? `正在保存「${cleanText(title)}」` : '正在保存需求'
+  const stage = cleanText(progress)
+  return stage ? `${subject} · ${stage}` : subject
+}
+
+export function saveSuccessMessage(saved = {}) {
+  const title = cleanText(saved.title)
+  return title ? `已保存「${title}」。` : '需求已保存。'
+}
+
+export function saveFailureMessage(title, error) {
+  const subject = cleanText(title) ? `保存「${cleanText(title)}」失败` : '保存需求失败'
+  const reason = cleanText(error)
+  return reason ? `${subject}：${reason}` : subject
+}
+
+function progressMessage(kind, title, stage) {
+  if (kind === 'save') return saveProgressMessage(title, stage)
+  if (kind === 'create') return createProgressMessage(title, stage)
+  return claimProgressMessage(title, stage)
+}
+
+export function startNoticeProgress(detail = {}, options = {}) {
   const emit = typeof options.emit === 'function' ? options.emit : emitClaimNotice
   const intervalMs = Math.max(1, Number(options.intervalMs) || 1000)
   const now = typeof options.now === 'function' ? options.now : () => Date.now()
+  const kind = ['claim', 'create', 'save'].includes(detail.kind) ? detail.kind : 'claim'
   const itemId = cleanText(detail.itemId)
-  const title = cleanText(detail.title)
-  const stage = cleanText(detail.progress)
+  let title = cleanText(detail.title)
+  let stage = cleanText(detail.progress || detail.stage)
   const startedAt = now()
   let stopped = false
-  let lastReported = -1
+  let lastReported = ''
   const currentElapsed = () => Math.max(0, Math.floor((now() - startedAt) / 1000))
   const publish = () => {
     if (stopped) return null
     const elapsed = currentElapsed()
-    if (elapsed === lastReported) return null
-    lastReported = elapsed
+    const message = progressMessage(kind, title, stage)
+    const reported = `${message}\u0000${elapsed}`
+    if (reported === lastReported) return null
+    lastReported = reported
     const notice = createClaimNotice({
-      kind: 'create',
+      kind,
       itemId,
       title,
       phase: 'progress',
-      message: createProgressMessage(title, stage),
+      message,
       elapsed,
     })
     emit(notice)
     return notice
+  }
+  const update = value => {
+    if (stopped) return null
+    const patch = typeof value === 'string' || value == null ? {progress: value} : value
+    if (Object.prototype.hasOwnProperty.call(patch, 'title')) {
+      title = cleanText(patch.title)
+    }
+    if (Object.prototype.hasOwnProperty.call(patch, 'progress')) {
+      stage = cleanText(patch.progress)
+    } else if (Object.prototype.hasOwnProperty.call(patch, 'stage')) {
+      stage = cleanText(patch.stage)
+    } else if (Object.prototype.hasOwnProperty.call(patch, 'message')) {
+      stage = cleanText(patch.message)
+    }
+    return publish()
   }
   publish()
   const timer = setInterval(publish, intervalMs)
@@ -105,7 +146,22 @@ export function startCreateNoticeProgress(detail = {}, options = {}) {
     get elapsed() {
       return currentElapsed()
     },
+    update,
+    updateStage(value) {
+      return update({progress: value})
+    },
+    setStage(value) {
+      return update({progress: value})
+    },
   }
+}
+
+export function startCreateNoticeProgress(detail = {}, options = {}) {
+  return startNoticeProgress({...detail, kind: 'create'}, options)
+}
+
+export function startSaveNoticeProgress(detail = {}, options = {}) {
+  return startNoticeProgress({...detail, kind: 'save'}, options)
 }
 
 export function emitClaimNotice(detail) {

@@ -1061,6 +1061,103 @@ def test_claim_progress_clears_after_claim_failure(api_service, tmp_path, monkey
     }
 
 
+def test_edit_progress_api_reports_stages_and_clears(api_service, monkeypatch):
+    client, database = api_service
+    card = client.post("/api/kanban", json={"title": "编辑保存进度"}).json()
+    item_id = card["id"]
+    with sqlite3.connect(database) as conn:
+        conn.execute(
+            """UPDATE requirement
+               SET source='github',github_repo='acme/demo',github_number=7,
+                   github_url='https://github.com/acme/demo/issues/7'
+               WHERE id=?""",
+            (item_id,),
+        )
+    idle = {"active": False, "message": ""}
+    assert client.get(f"/api/kanban/{item_id}/edit-progress").json() == idle
+    assert client.get(f"/api/kanban/{item_id}/claim-progress").json() == idle
+
+    stages = []
+    original_row = kanban._row
+
+    def capture_prepare(row):
+        snapshot = client.get(f"/api/kanban/{item_id}/edit-progress").json()
+        if not stages:
+            stages.append(("prepare", snapshot))
+        return original_row(row)
+
+    def update_issue(conn, repo_path, card_data, remote="upstream", **kwargs):
+        stages.append((
+            "github",
+            client.get(f"/api/kanban/{item_id}/edit-progress").json(),
+        ))
+        assert client.get(f"/api/kanban/{item_id}/claim-progress").json() == idle
+        return github_issues.normalize_issue({
+            "number": 7,
+            "title": card_data["title"],
+            "body": card_data["detail"],
+            "state": "open",
+            "labels": [{"name": "fp:approved"}, {"name": "priority:high"}],
+            "assignees": [],
+            "html_url": "https://github.com/acme/demo/issues/7",
+            "created_at": "2026-12-17T08:00:00Z",
+            "updated_at": "2026-12-17T10:00:00Z",
+        }, "acme/demo")
+
+    original_renumber = kanban._renumber
+
+    def capture_local_save(conn, status):
+        stages.append((
+            "local",
+            client.get(f"/api/kanban/{item_id}/edit-progress").json(),
+        ))
+        return original_renumber(conn, status)
+
+    monkeypatch.setattr(kanban, "_row", capture_prepare)
+    monkeypatch.setattr(github_issues, "update_issue", update_issue)
+    monkeypatch.setattr(kanban, "_renumber", capture_local_save)
+
+    updated = client.patch(f"/api/kanban/{item_id}", json={"priority": "high"})
+
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["priority"] == "high"
+    assert stages == [
+        ("prepare", {"active": True, "message": "正在准备保存需求…"}),
+        ("github", {"active": True, "message": "正在同步 GitHub Issue…"}),
+        ("local", {"active": True, "message": "正在保存到本地看板…"}),
+    ]
+    assert client.get(f"/api/kanban/{item_id}/edit-progress").json() == idle
+    assert client.get(f"/api/kanban/{item_id}/claim-progress").json() == idle
+
+
+def test_edit_progress_clears_after_save_failure(api_service, monkeypatch):
+    client, database = api_service
+    card = client.post("/api/kanban", json={"title": "编辑保存失败清理"}).json()
+    item_id = card["id"]
+    with sqlite3.connect(database) as conn:
+        conn.execute(
+            """UPDATE requirement
+               SET source='github',github_repo='acme/demo',github_number=8,
+                   github_url='https://github.com/acme/demo/issues/8'
+               WHERE id=?""",
+            (item_id,),
+        )
+    stages = []
+
+    def fail_update_issue(conn, repo_path, card_data, remote="upstream", **kwargs):
+        stages.append(client.get(f"/api/kanban/{item_id}/edit-progress").json())
+        raise github_pr.GitHubError("模拟同步失败", 502)
+
+    monkeypatch.setattr(github_issues, "update_issue", fail_update_issue)
+    failed = client.patch(f"/api/kanban/{item_id}", json={"priority": "high"})
+
+    assert failed.status_code == 502
+    assert stages == [{"active": True, "message": "正在同步 GitHub Issue…"}]
+    assert client.get(f"/api/kanban/{item_id}/edit-progress").json() == {
+        "active": False, "message": "",
+    }
+
+
 def test_boards_switch_by_project_and_keep_empty_projects(api_service, tmp_path):
     client, _ = api_service
     first_root = tmp_path / "first"

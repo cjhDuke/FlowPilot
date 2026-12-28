@@ -1684,8 +1684,10 @@ def sync_github_board(connect, repo="", *, require_github=True):
     }
 
 
-def register(app, connect):
+def register(app, connect, progress=None, clear_progress=None):
     router = APIRouter(prefix="/api/kanban")
+    report_progress = progress or (lambda _item_id, _message: None)
+    finish_progress = clear_progress or (lambda _item_id: None)
 
     def trash_scope(conn, repo):
         project = repo.strip()
@@ -2140,6 +2142,13 @@ def register(app, connect):
 
     @router.patch("/{item_id}")
     def update_card(item_id: str, body: CardPatch):
+        try:
+            report_progress(item_id, "正在准备保存需求…")
+            return _update_card(item_id, body)
+        finally:
+            finish_progress(item_id)
+
+    def _update_card(item_id: str, body: CardPatch):
         with connect() as conn:
             row = conn.execute(
                 "SELECT * FROM requirement WHERE id=? AND deleted_at=''", (item_id,),
@@ -2199,6 +2208,7 @@ def register(app, connect):
                     for key in ("title", "detail", "status", "priority", "assignee", "tags")
                 )
                 if github_changed:
+                    report_progress(item_id, "正在同步 GitHub Issue…")
                     try:
                         if merged["status"] not in ("backlog", "pending_review") and not merged["assignee"]:
                             merged["assignee"] = github_issues.current_login(conn)
@@ -2231,6 +2241,7 @@ def register(app, connect):
                         current["github_url"] = synced.get("github_url") or current.get("github_url", "")
                         current["github_updated_at"] = synced.get("github_updated_at") or ""
                         current["updated"] = synced.get("updated") or current["updated"]
+            report_progress(item_id, "正在保存到本地看板…")
             status = merged["status"]
             if status != current["status"] and body.position is None:
                 position = _next_position(conn, status)
