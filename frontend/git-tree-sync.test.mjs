@@ -699,16 +699,25 @@ test('git-tree createGitTree hooks and topology refreshDeleteJobsRef', () => {
 
 test('git tree worktree manager supports batch delete with selection', () => {
   const tree = readFileSync(new URL('./dist/git-tree.js', import.meta.url), 'utf8')
+  const css = readFileSync(new URL('./dist/collaboration.css', import.meta.url), 'utf8')
   assert.match(tree, /\/git\/worktrees\/delete\/batch/)
   assert.match(tree, /批量删除工作树/)
   assert.match(tree, /选择全部可删除工作树/)
   assert.match(tree, /submitBatchDelete/)
+  assert.match(tree, /'aria-controls': batchDeleteOpen \? 'gt-worktree-batch-confirm' : undefined/)
+  const batchBar = tree.indexOf("className: 'gt-worktree-batchbar'")
+  const batchConfirm = tree.indexOf('gt-worktree-batch-confirm')
+  const worktreeList = tree.indexOf("className: 'gt-worktree-list'")
+  assert.ok(batchBar >= 0 && batchConfirm > batchBar && batchConfirm < worktreeList,
+    '批量删除确认区应紧邻顶部批量操作栏，并位于工作树列表之前')
+  assert.match(css, /\.gt-worktree-batch-confirm\{[^}]*max-height/s)
+  assert.match(css, /\.gt-worktree-batch-confirm-body\{[^}]*overflow-y:auto/s)
 })
 
 test('worktree deletion persists one global notice without changing the branch focus filter', () => {
   const tree = readFileSync(new URL('./dist/git-tree.js', import.meta.url), 'utf8')
   const shell = readFileSync(new URL('./dist/shell.js', import.meta.url), 'utf8')
-  const css = readFileSync(new URL('./dist/collaboration.css', import.meta.url), 'utf8')
+  const css = readFileSync(new URL('./dist/main-agents.css', import.meta.url), 'utf8')
   const refreshStart = tree.indexOf('const refreshDeleteJobs = useCallback')
   const refreshEnd = tree.indexOf('const refreshDeleteJobsRef', refreshStart)
   assert.ok(refreshStart >= 0 && refreshEnd > refreshStart)
@@ -740,11 +749,14 @@ test('worktree deletion persists one global notice without changing the branch f
   assert.match(shell, /window\.setTimeout\(pollDeleteJobs, 1200\)/)
   assert.match(shell, /查看分支/)
   assert.match(shell, /定位分支/)
-  assert.match(shell, /知道了/)
   assert.match(shell, /go\(8\)/)
-  assert.match(shell, /gt-worktree-deleted-dialog/)
-  assert.match(css, /\.gt-worktree-deleted-dialog\{/)
-  assert.match(css, /\.gt-worktree-deleted-list\{/)
+  assert.match(shell, /fp-worktree-delete-notice/)
+  assert.match(shell, /worktreeDeleteNoticeSummary/)
+  assert.match(shell, /fp-agent-notice success fp-worktree-delete-notice/)
+  assert.doesNotMatch(shell, /gt-worktree-deleted-dialog/)
+  assert.doesNotMatch(shell, /知道了/)
+  assert.match(css, /\.fp-worktree-delete-copy\s*\{/)
+  assert.match(css, /\.fp-worktree-delete-branch\s*\{/)
 })
 
 test('topology preloading shares requests and separates repositories and focus', async () => {

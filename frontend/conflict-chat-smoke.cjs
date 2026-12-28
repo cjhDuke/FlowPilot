@@ -32,6 +32,19 @@ async function check() {
     }
     const messages = []
     const events = []
+    messages.push({
+      id: 'subtask-status-1', role: 'system', content: '子任务“核对调用方”正在执行',
+      metadata: JSON.stringify({
+        event: 'subtask_status', task_id: 'task-1', title: '核对调用方',
+        task_type: 'code_research', status: 'running', executor_name: 'Codex',
+      }),
+      created: '2026-12-25T00:00:00Z',
+    })
+    events.push({
+      id: 'subtask-event-1', kind: 'progress', title: '搜索调用方', detail: '读取入口',
+      data: JSON.stringify({actor: 'sub_agent', task_id: 'task-1'}),
+      created: '2026-12-25T00:00:01Z',
+    })
     const tools = Object.fromEntries(
       'read section join report extract prioritize aggregate summarize identify risk acceptance review'
         .split(' ').map(key => [key, {label: key, params: [], inputs: [0, 1], output: 'text'}]),
@@ -49,6 +62,26 @@ async function check() {
       [endpoint + '/sessions']: () => ({sessions: [session]}),
       [endpoint + '/pulls']: () => ({pulls: []}),
       [endpoint + '/sessions/conflict-57']: () => ({session, messages, events}),
+      [endpoint + '/sessions/conflict-57/tasks/task-1']: () => ({
+        task: {
+          id: 'task-1', title: '核对调用方', task_type: 'code_research',
+          task_title: '代码调研', status: 'done', instruction: '只读检查冲突相关调用方',
+          scope: 'backend/search.py 与前端搜索入口', permission: 'readonly',
+          executor_name: 'Codex', model: 'gpt-5-codex',
+          result: '调用方均已核对，未发现额外回归。',
+          created: '2026-12-25T00:00:00Z', started: '2026-12-25T00:00:01Z',
+          finished: '2026-12-25T00:00:04Z',
+        },
+        events: [
+          {id: 'child-command-1', kind: 'command', title: '运行定向测试',
+            detail: 'pytest -q backend/tests/test_conflict_subagents.py',
+            data: {command: 'pytest -q backend/tests/test_conflict_subagents.py'},
+            created: '2026-12-25T00:00:02Z'},
+          {id: 'child-text-1', kind: 'text', title: '核对结果', detail: '调用方均已核对',
+            data: {text: '调用方均已核对'}, created: '2026-12-25T00:00:03Z'},
+        ],
+        more: false,
+      }),
       [endpoint + '/sessions/conflict-57/run']: request => {
         assert.equal(request.postDataJSON().instruction, '先跑冲突回归')
         submissions++
@@ -123,14 +156,34 @@ async function check() {
     assert.ok(initialLayout.infoMaxHeight <= 42, '折叠标题与状态文字应保持单行对齐')
     assert.ok(initialLayout.cardSpread < 2)
 
+    await page.getByRole('button', {name: '查看子 Agent 详情：核对调用方'}).click()
+    const childDetail = page.getByRole('region', {name: '子 Agent 详情'})
+    await childDetail.getByText('只读检查冲突相关调用方', {exact: true}).waitFor()
+    const childProcess = childDetail.locator('.ca-child-process')
+    await childProcess.locator(':scope > summary').click()
+    const childCommand = childProcess.locator('.ca-action').filter({hasText: '运行定向测试'})
+    await childCommand.locator(':scope > summary').click()
+    await childCommand.getByText('$ pytest -q backend/tests/test_conflict_subagents.py', {exact: true}).waitFor()
+    await childDetail.getByText('调用方均已核对，未发现额外回归。', {exact: true}).waitFor()
+    await page.setViewportSize({width: 390, height: 844})
+    await page.waitForTimeout(100)
+    assert.equal(await page.locator('.ca-page').evaluate(element =>
+      element.scrollWidth > element.clientWidth + 1), false, '窄屏子 Agent 详情不应出现横向溢出')
+    await page.setViewportSize({width: 1280, height: 900})
+    await page.getByRole('button', {name: '← 返回冲突对话'}).click()
+    await page.getByRole('textbox', {name: '给冲突合并 Agent 补充说明'}).waitFor()
+    assert.equal(await childDetail.count(), 0)
+
     const composer = page.getByRole('textbox', {name: '给冲突合并 Agent 补充说明'})
     await composer.fill('先跑冲突回归')
     await composer.press('Control+Enter')
     await page.getByText('先跑冲突回归', {exact: true}).waitFor()
     await page.getByText(/Codex.*正在运行回归/i).waitFor()
-    await page.getByText('执行过程 · 1 条记录', {exact: true}).click()
-    await page.locator('.ca-chat-log').getByText(/正在运行回归$/).filter({hasText: '命令'}).click()
-    await page.locator('.ca-chat-log').getByText('pytest -q', {exact: true}).waitFor()
+    const processFold = page.locator('.ca-thread .ca-process').filter({hasText: /执行过程/}).first()
+    await processFold.locator('summary').first().click()
+    const runningAction = processFold.locator('.ca-action').filter({hasText: /正在运行回归/})
+    await runningAction.locator('summary').click()
+    await runningAction.getByText('pytest -q', {exact: true}).waitFor()
     assert.equal(submissions, 1)
     session.live = {text: '正在核对两个分支的搜索逻辑', phase: '分析并处理冲突', updated: new Date().toISOString()}
     await page.getByText('正在核对两个分支的搜索逻辑', {exact: true}).waitFor()
@@ -144,7 +197,7 @@ async function check() {
     }
     await page.getByText(/最近对话.*沿用原会话/).waitFor()
     await page.getByText(/复测通过 1 项.*仍阻断 1 项.*此前已排查 2 轮/).waitFor()
-    await page.getByText('查看已尝试方案').click()
+    await page.getByText('查看历史修复记录').click()
     await page.getByText('search.js', {exact: true}).waitFor()
     await page.locator('#ca-info-pr > summary').click()
     assert.equal(await page.locator('.ca-info > details[open]').count(), 1)

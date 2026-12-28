@@ -27,9 +27,17 @@ def seed(database):
 
         def act(action, **fields):
             plan = client.get("/api/panorama").raise_for_status().json()
-            client.post("/api/panorama", json=dict(
+            return client.post("/api/panorama", json=dict(
                 repo=plan["repo"], revision=plan["revision"], action=action, **fields,
-            )).raise_for_status()
+            )).raise_for_status().json()
+
+        act("edit", nodes=[
+            dict(kind="goal", id="campus", title="校园器材借用"),
+            dict(kind="requirement", id="equipment", parentId="campus", title="按类别查询器材库存",
+                 scope="学生和器材管理员共用查询入口", objective="快速判断可借数量",
+                 acceptance="无库存时返回 0，并说明下一可借时间"),
+        ])
+        act("archive")
 
         act("agreement", agreement=dict(
             standards="库存不得为负。读者端和管理端统一使用 bookId，时间使用 UTC。",

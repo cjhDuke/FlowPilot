@@ -8,6 +8,7 @@ import {
   resolveWorktreeDeleteNotices,
   subscribeWorktreeDeleteNotices,
   worktreeDeleteNoticeKey,
+  worktreeDeleteNoticeSummary,
 } from './dist/worktree-delete-notice.js'
 
 function memoryStorage() {
@@ -213,4 +214,19 @@ test('only the selected notice is acknowledged in a multi-notice batch', () => {
     ['job-1'],
   )
   assert.equal(resolved.items.find(item => item.job_id === 'job-2').resolution, 'view-branch')
+})
+
+test('deleted worktree toast copy summarizes one or many successful jobs', () => {
+  assert.equal(worktreeDeleteNoticeSummary([]), '')
+  assert.equal(
+    worktreeDeleteNoticeSummary([{...job, status: 'pending'}]),
+    '工作树已清除：D:/Repo/Demo-wt；分支 feat/keep-branch 和提交仍保留。',
+  )
+  assert.equal(
+    worktreeDeleteNoticeSummary([
+      {...job, status: 'pending', job_id: 'job-1'},
+      {...job, status: 'pending', job_id: 'job-2'},
+    ]),
+    '已清除 2 个工作树；分支、提交和会话记录仍保留。',
+  )
 })
