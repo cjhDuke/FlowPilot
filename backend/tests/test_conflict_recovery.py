@@ -170,6 +170,16 @@ def test_selection_cache_isolated_per_verification_and_version(monkeypatch):
     assert len(reads) > count
 
 
+@pytest.mark.parametrize("field", ["selection_tree", "selection_base"])
+def test_selection_evidence_cannot_follow_another_candidate(field):
+    report = dict(status="passed", base="base", tree="tree", selection_tree="tree",
+                  selection_base="base", tests=[dict(file="test.py", status="passed")])
+    ca._require_auto_tests(report)
+    report[field] = "previous"
+    with pytest.raises(RuntimeError, match="选测依据"):
+        ca._require_auto_tests(report)
+
+
 def test_ci_distinguishes_empty_status_and_live_check():
     assert ca._ci_state({"checks": {"state": "pending", "runs": [], "statuses": []}}) == "none"
     for state in ("pending", "failure", "unknown"):

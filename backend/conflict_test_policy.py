@@ -856,11 +856,28 @@ def validate_selection(selection, path, tree, facts):
         if not has_test and not selection["limitations"] and not has_limited_command:
             raise ValueError(f"{covered_path} 缺少对应测试但未标记验证局限。")
     fixed_gate = bool(selection.get("fixed_gate"))
-    if not fixed_gate and scope in ("integration", "broad") and not any(
-        item["kind"] == "suite" or (item["kind"] in ("node", "pytest") and item.get("integration"))
-        for item in checks.values()
-    ):
-        raise ValueError("跨模块或扩大范围时至少需要集成测试或全量套件。请在真实集成用例的 checks 项中填写 integration=true，并在 reason 说明验证的模块交互。")
+    if not fixed_gate and scope in ("integration", "broad"):
+        integration = {
+            key for key, item in checks.items()
+            if item["kind"] in ("node", "pytest") and item.get("integration")
+        }
+        if not integration and not any(item["kind"] == "suite" for item in checks.values()):
+            raise ValueError("跨模块或扩大范围时至少需要集成测试或全量套件。请在真实集成用例的 checks 项中填写 integration=true，并在 reason 说明验证的模块交互。")
+        if not missing:
+            sources = facts["source_conflicts"] | facts["source_changed"]
+            linked = {name for name in sources if integration & coverage.get(name, set())}
+            if sources and not linked:
+                raise ValueError("请在 coverage 中将集成用例关联到实际改动或冲突的源码路径。")
+            modules = {_module(name) for name in facts["source_conflicts"]}
+            if len(modules) > 1:
+                uncovered = modules - {
+                    _module(name) for name in linked & facts["source_conflicts"]
+                }
+                if uncovered:
+                    raise ValueError(
+                        "集成用例未关联冲突模块，请在 coverage 中补充："
+                        + "、".join(sorted(uncovered))
+                    )
     if scope == "full" and not fixed_gate:
         selected_suites = {
             item["runner"] for item in checks.values() if item["kind"] == "suite"

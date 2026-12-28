@@ -30,10 +30,25 @@ class Node(BaseModel):
     y: float | None = None
 
 
+class SharedInterface(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    name: str = Field(min_length=1, max_length=100)
+    inputs: str = Field(min_length=1, max_length=180)
+    outputs: str = Field(min_length=1, max_length=180)
+    errors: str = Field(min_length=1, max_length=180)
+
+
+class Agreement(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    standards: str = Field(max_length=1000)
+    interfaces: list[SharedInterface] = Field(max_length=6)
+
+
 class Action(BaseModel):
     repo: str
     revision: int
-    action: Literal["edit", "chat", "confirm", "sync", "undo"]
+    action: Literal["edit", "chat", "confirm", "sync", "undo", "agreement"]
+    agreement: Agreement | None = None
     nodes: list[Node] = Field(default_factory=list, max_length=200)
     ids: list[str] = Field(default_factory=list, max_length=200)
     text: str = Field(default="", max_length=12000)
@@ -140,6 +155,37 @@ def confirm(state, ids):
     state["changed"] = ids
 
 
+def agreement_text(agreement):
+    sections = []
+    if agreement["standards"]:
+        sections.append("项目规范\n" + agreement["standards"])
+    for api in agreement["interfaces"]:
+        sections.append(f"通用接口 · {api['name']}\n输入 · {api['inputs']}\n输出 · {api['outputs']}\n错误与兼容 · {api['errors']}")
+    return "".join("\n\n" + part for part in sections)
+
+
+def update_agreement(state, value):
+    check(value is not None, "请提交项目规范和通用接口")
+    names = [api.name for api in value.interfaces]
+    check(len(set(names)) == len(names), "通用接口名称重复，请合并为一份契约")
+    agreement = value.model_dump()
+    check(len(agreement_text(agreement)) <= 3000, "项目规范和通用接口合计过长，请精简至 3000 字以内（含标题）")
+    if state["agreement"] == agreement:
+        return False
+    impacted = set(state["impacted"])
+    changed = []
+    for node in state["nodes"]:
+        if node["kind"] != "requirement":
+            continue
+        if node["status"] == "confirmed" or node["id"] in state["links"]:
+            impacted.add(node["id"])
+        if node["status"] == "confirmed":
+            node["status"] = "pending"
+            changed.append(node["id"])
+    state.update(agreement=agreement, impacted=sorted(impacted), changed=changed, removed=[])
+    return True
+
+
 def describe(items, node):
     path = []
     parent = node["parentId"]
@@ -167,7 +213,7 @@ def publish(conn, state):
     ordered = sorted(ready, key=lambda n: advice[n["id"]]["wave"])
     for n in ordered:
         link = links[n["id"]]
-        detail = describe(items, n) + handoff(items, n, advice[n["id"]])
+        detail = describe(items, n) + agreement_text(state["agreement"]) + handoff(items, n, advice[n["id"]])
         check(len(detail) <= 5000, f"{n['title']} 的说明与技术规划超过 5000 字，请精简后同步")
         fields = dict(title=n["title"], detail=detail, priority=n["priority"], stage=n["stage"],
                       depends_on=json.dumps([links[d]["key"] for d in n["dependsOn"]]))
@@ -207,22 +253,32 @@ def publish(conn, state):
 def read(conn, repo, revision=None):
     row = conn.execute("SELECT snapshot FROM panorama WHERE repo=? AND revision<=? ORDER BY revision DESC LIMIT 1",
                        (repo, revision if revision is not None else 2**62)).fetchone()
-    if row:
-        return json.loads(row[0])
-    return dict(repo=repo, revision=0, nodes=[], links={}, messages=[], changed=[], impacted=[],
-                removed=[], group=uuid4().hex[:12], undo=None)
+    state = json.loads(row[0]) if row else dict(
+        repo=repo, revision=0, nodes=[], links={}, messages=[], changed=[], impacted=[],
+        removed=[], group=uuid4().hex[:12], undo=None)
+    state.setdefault("agreement", {"standards": "", "interfaces": []})
+    return state
 
 
 def view(conn, state):
     cards = {}
-    for key, link in state["links"].items():
-        card = conn.execute("""SELECT r.id,r.status,COALESCE(NULLIF(a.worktree_path,''),r.worktree) AS worktree,
-                              r.deleted_at,a.id AS agent
-                              FROM requirement r LEFT JOIN wb_main_agent a ON r.id=a.requirement_id
-                              WHERE r.id=?""", (link["id"],)).fetchone()
-        if card:
-            cards[key] = dict(card, tasks=[dict(t) for t in conn.execute(
-                "SELECT title,status FROM wb_main_agent_task WHERE agent_id=?", (card["agent"],))])
+    links = {link["id"]: key for key, link in state["links"].items()}
+    if links:
+        # A snapshot has at most 200 nodes. Fetch linked cards and tasks in two bounded reads.
+        params = ",".join("?" for _ in links)
+        by_agent = {}
+        for row in conn.execute(f"""SELECT r.id,r.status,COALESCE(NULLIF(a.worktree_path,''),r.worktree) AS worktree,
+                                    r.deleted_at,a.id AS agent
+                                    FROM requirement r LEFT JOIN wb_main_agent a ON r.id=a.requirement_id
+                                    WHERE r.id IN ({params})""", tuple(links)):
+            card = cards.setdefault(links[row["id"]], dict(row, tasks=[]))
+            if card["agent"]:
+                by_agent[card["agent"]] = card
+        if by_agent:
+            params = ",".join("?" for _ in by_agent)
+            for task in conn.execute(f"SELECT agent_id,title,status FROM wb_main_agent_task WHERE agent_id IN ({params})",
+                                     tuple(by_agent)):
+                by_agent[task["agent_id"]]["tasks"].append(dict(title=task["title"], status=task["status"]))
     history = [dict(r) for r in conn.execute(
         "SELECT revision,action,created FROM panorama WHERE repo=? ORDER BY revision DESC", (state["repo"],))]
     return dict(state, cards=cards, history=history, planning=coordinate(state["nodes"]),
@@ -254,7 +310,7 @@ def register(app, connect, model_session, provider_error):
             session = model_session(request, body.connection)
             try:
                 answer = analyze(session, snapshot["nodes"], snapshot["messages"], body.text,
-                                 body.focus, body.document, snapshot["repo"])
+                                 body.focus, body.document, snapshot["repo"], snapshot["agreement"])
                 proposal = TypeAdapter(list[Node]).validate_python(answer["nodes"])
             except ValidationError:
                 raise HTTPException(422, "模型返回的需求节点格式有误，请重试") from None
@@ -272,7 +328,10 @@ def register(app, connect, model_session, provider_error):
                 state = previous
             else:
                 state["undo"] = body.revision
-                if body.action == "confirm":
+                if body.action == "agreement":
+                    if not update_agreement(state, body.agreement):
+                        return view(conn, current(conn, body)) | {"changed": []}
+                elif body.action == "confirm":
                     confirm(state, body.ids)
                 elif body.action == "sync":
                     publish(conn, state)

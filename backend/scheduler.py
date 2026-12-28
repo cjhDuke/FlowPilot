@@ -704,7 +704,9 @@ class WorkbenchScheduler:
 
                 self._runners[queue_id] = runner
 
-            self.dispatch()
+            rejected = self.dispatch()
+            if rejected and queue_id in rejected:
+                raise rejected[queue_id]
 
             with closing(
                 sqlite_runtime.connect(self.db_path, operation="读取已入队任务")
@@ -715,6 +717,7 @@ class WorkbenchScheduler:
     def dispatch(self):
         import os
         self.reconcile_uncertain_processes()
+        rejected = {}
         queue_enabled = os.environ.get("FLOWPILOT_QUEUE", "1") != "0"
 
         with self._lock:
@@ -804,6 +807,11 @@ class WorkbenchScheduler:
 
                     def make_wrapper(qid, run_fn, sched, kind, item_id):
                         def wrapper():
+                            # submit() can queue the callable and then fail to start
+                            # a worker. Wait for its outcome before running user code.
+                            with sched._lock:
+                                if qid not in sched._active_workers:
+                                    return
                             token_qid = current_queue_id.set(qid)
                             token_sched = current_scheduler.set(sched)
                             final_status = "completed"
@@ -902,12 +910,25 @@ class WorkbenchScheduler:
                         self.workers.submit(
                             make_wrapper(q_id, runner, self, item["kind"], item["item_id"])
                         )
-                    except Exception:
-                        with self._lock:
-                            self._active_workers.discard(q_id)
-                        raise
+                    except Exception as exc:
+                        self._active_workers.discard(q_id)
+                        rejected[q_id] = exc
+                        error = f"无法启动执行线程（{type(exc).__name__}），请检查系统资源后重试。"
+                        updated = conn.execute(
+                            "UPDATE wb_queue SET status='failed', error=?, ended=? "
+                            "WHERE id=? AND lease=? AND status='running'",
+                            (error, datetime.now(timezone.utc).isoformat(), q_id, self.lease),
+                        )
+                        conn.commit()
+                        if updated.rowcount:
+                            running_count -= 1
+                            if is_exclusive:
+                                active_write_repos.discard(repo_id)
+                            self._notify_terminal(kind=item["kind"], item_id=item["item_id"],
+                                                  queue_id=q_id, status="failed", error=error)
                 if has_uncertain_process:
                     self._ensure_uncertain_reconciler()
+        return rejected
 
 
 def build_overview(db_path: Path) -> dict:

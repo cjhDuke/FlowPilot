@@ -144,6 +144,9 @@ def _stop_processes(state):
 
 
 def _require_auto_tests(report):
+    if ((report.get("selection_tree") and report["selection_tree"] != report.get("tree"))
+            or (report.get("selection_base") and report["selection_base"] != report.get("base"))):
+        raise RuntimeError("选测依据与当前目录树或基线不一致，请重新验证。")
     issue = report.get("logic_issue") or (report.get("agent_selection") or {}).get("logic_issue")
     if issue:
         raise RuntimeError("合并逻辑不兼容：" + issue)

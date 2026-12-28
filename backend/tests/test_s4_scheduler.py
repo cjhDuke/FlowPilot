@@ -64,6 +64,31 @@ def test_scheduler_queue_concurrency_and_exclusive_write(tmp_path: Path):
     assert set(results) == {"task1", "task2", "task3"}
 
 
+def test_submit_failure_releases_slot_and_write_lock_without_running_rejected_work(tmp_path, monkeypatch):
+    path = tmp_path / "rejection.sqlite3"
+    submitted, ran, events = [], [], []
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        sch = scheduler.WorkbenchScheduler(path, workers, lease="test")
+        sch.set_config(1)
+        monkeypatch.setattr(sch, "_notify_terminal", lambda row=None, **event: events.append(row or event))
+        def submit(fn):
+            submitted.append(fn)
+            if len(submitted) == 1:
+                raise RuntimeError("worker unavailable")
+        monkeypatch.setattr(workers, "submit", submit)
+        with pytest.raises(RuntimeError, match="worker unavailable"):
+            sch.enqueue("analyze", "first", "repo", lambda: ran.append(1), exclusive_write=True)
+        row = sch.enqueue("analyze", "second", "repo", lambda: ran.append(2), exclusive_write=True)
+        assert row["status"] == "running"
+        assert events[0]["status"] == "failed" and events[0]["item_id"] == "first"
+        with sqlite3.connect(path) as conn:
+            failed = conn.execute("SELECT status,ended,error FROM wb_queue WHERE item_id='first'").fetchone()
+            assert failed[0] == "failed" and failed[1] and failed[2]
+        submitted[0]()
+        submitted[1]()
+        assert ran == [2] and not sch._active_workers
+
+
 def test_idempotent_request_id(tmp_path: Path):
     db_path = tmp_path / "test_idempotent.sqlite3"
     workers = ThreadPoolExecutor(max_workers=2)
