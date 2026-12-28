@@ -2741,6 +2741,76 @@ def test_codex_cli_resume_failure_is_explicit_and_cancel_keeps_session_stopped(
     assert detail["messages"][-1]["metadata"]["event"] == "cancelled"
 
 
+def test_main_agent_list_include_tasks_returns_only_graph_fields(tmp_path):
+    client, _ = service(tmp_path)
+    root, worktree, branch = repo_with_worktree(tmp_path)
+    requirement_id = insert_claimed_requirement(client, root, worktree, branch)
+    agent = client.post(
+        f"{WORKBENCH}/main-agents/from-requirement/{requirement_id}",
+    ).json()
+    with client.app.state.connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO wb_main_agent_task(
+                id, agent_id, title, task_type, instruction, executor_kind,
+                executor_id, status, result, error, created, updated
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                "collab-list-task", agent["id"], "检查协作图数据", "code_research",
+                "确认列表接口不返回消息全集", "cli", "fake-harness", "done",
+                "已完成摘要", "", "2026-12-18T00:00:00+00:00",
+                "2026-12-18T00:01:00+00:00",
+            ),
+        )
+        conn.commit()
+
+    default_item = next(
+        item
+        for item in client.get(f"{WORKBENCH}/main-agents?view=all").json()["items"]
+        if item["id"] == agent["id"]
+    )
+    assert "tasks" not in default_item
+    assert "task_states" not in default_item
+    assert "context_packet" not in default_item
+
+    detail_item = next(
+        item
+        for item in client.get(
+            f"{WORKBENCH}/main-agents?view=all&include_tasks=true",
+        ).json()["items"]
+        if item["id"] == agent["id"]
+    )
+    assert detail_item["tasks"][0]["id"] == "collab-list-task"
+    assert detail_item["tasks"][0]["status"] == "done"
+    assert detail_item["task_states"]["collab-list-task"]["status"] == "done"
+    for excluded in ("messages", "events", "context_packet", "context_json", "context_notes"):
+        assert excluded not in detail_item
+
+    with client.app.state.connect() as conn:
+        conn.execute("DELETE FROM wb_main_agent_task WHERE agent_id=?", (agent["id"],))
+        conn.execute(
+            "UPDATE wb_main_agent SET context_json=? WHERE id=?",
+            (
+                json.dumps({
+                    "tasks": [{"id": "context-task", "status": "queued"}],
+                    "task_states": {"context-task": {"status": "queued"}},
+                }),
+                agent["id"],
+            ),
+        )
+        conn.commit()
+    context_item = next(
+        item
+        for item in client.get(
+            f"{WORKBENCH}/main-agents?view=all&include_tasks=true",
+        ).json()["items"]
+        if item["id"] == agent["id"]
+    )
+    assert context_item["tasks"] == [{"id": "context-task", "status": "queued"}]
+    assert context_item["task_states"] == {"context-task": {"status": "queued"}}
+
+
 def test_main_agent_sessions_can_be_archived_restored_and_deleted_without_resyncing(
     tmp_path,
 ):

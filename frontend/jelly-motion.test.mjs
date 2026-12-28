@@ -132,6 +132,28 @@ function makeButton({
         if (part === '.lg-segmented .lg-tab') {
           return classes.includes('lg-tab') && Boolean(el.closest('.lg-segmented'))
         }
+        if (part === '.lg-button.lg-glass') {
+          return classes.includes('lg-button') && classes.includes('lg-glass')
+        }
+        if (part === '.lg-glass[data-interactive]') {
+          return classes.includes('lg-glass')
+            && Object.prototype.hasOwnProperty.call(attrs, 'data-interactive')
+        }
+        if (part === '.main-nav .lg-sidebar-menu-button') {
+          return classes.includes('lg-sidebar-menu-button') && Boolean(el.closest('.main-nav'))
+        }
+        if (part === '.mobile-nav .lg-tab') {
+          return classes.includes('lg-tab') && Boolean(el.closest('.mobile-nav'))
+        }
+        if (part === '.lg-tab-bar .lg-tab') {
+          return classes.includes('lg-tab') && Boolean(el.closest('.lg-tab-bar'))
+        }
+        if (part === '.lg-stepper button') {
+          return tagName === 'BUTTON' && Boolean(el.closest('.lg-stepper'))
+        }
+        if (part === '.lg-toolbar-group button') {
+          return tagName === 'BUTTON' && Boolean(el.closest('.lg-toolbar-group'))
+        }
         if (part === '[data-no-jelly]') return Object.prototype.hasOwnProperty.call(attrs, 'data-no-jelly')
         if (part === 'input') return tagName === 'INPUT'
         if (part === 'textarea') return tagName === 'TEXTAREA'
@@ -158,7 +180,7 @@ function makeButton({
   return el
 }
 
-test('Glisse .lg-button 走 transform 通道且保留已有基础 transform', () => {
+test('Glisse .lg-button 交给自身按压，非导航 .lg-tab 保留 transform 通道', () => {
   const env = createEnv()
   try {
     const btn = makeButton({
@@ -167,19 +189,28 @@ test('Glisse .lg-button 走 transform 通道且保留已有基础 transform', ()
       transform: 'translateX(10px)',
     })
     env.root.dispatch('pointerdown', { isPrimary: true, button: 0, pointerId: 1, target: btn })
-    assert.equal(btn.calls.length, 1)
-    assert.equal(btn.calls[0].frames[1].transform, 'translateX(10px) scale(1.045, 0.89)')
-    assert.equal(btn.calls[0].frames[1].scale, undefined)
+    env.root.dispatch('click', { detail: 0, target: btn })
+    assert.equal(btn.calls.length, 0)
+
+    const tab = makeButton({
+      classes: ['lg-tab'],
+      rect: { width: 120, height: 34 },
+      transform: 'translateX(10px)',
+    })
+    env.root.dispatch('pointerdown', { isPrimary: true, button: 0, pointerId: 1, target: tab })
+    assert.equal(tab.calls.length, 1)
+    assert.equal(tab.calls[0].frames[1].transform, 'translateX(10px) scale(1.04, 0.9)')
+    assert.equal(tab.calls[0].frames[1].scale, undefined)
 
     // 模拟按压动画期间 computed transform 已包含挤压，release 仍不得叠乘
-    btn._transform = 'translateX(10px) scale(1.045, 0.89)'
+    tab._transform = 'translateX(10px) scale(1.04, 0.9)'
     env.win.dispatch('pointerup', { pointerId: 1 })
-    assert.equal(btn.calls.length, 2)
-    assert.equal(btn.calls[1].options.duration, 460)
-    assert.equal(btn.calls[1].frames[1].transform, 'translateX(10px) scale(1.045, 0.89)')
-    assert.equal(btn.calls[1].frames[2].transform, 'translateX(10px) scale(0.962, 1.068)')
-    assert.equal(btn.calls[1].frames.at(-1).transform, 'translateX(10px)')
-    assert.equal(btn.calls[1].frames.every(f => f.scale === undefined), true)
+    assert.equal(tab.calls.length, 2)
+    assert.equal(tab.calls[1].options.duration, 240)
+    assert.equal(tab.calls[1].frames[1].transform, 'translateX(10px) scale(1.04, 0.9)')
+    assert.equal(tab.calls[1].frames[2].transform, 'translateX(10px) scale(0.988, 1.012)')
+    assert.equal(tab.calls[1].frames.at(-1).transform, 'translateX(10px)')
+    assert.equal(tab.calls[1].frames.every(f => f.scale === undefined), true)
   } finally {
     env.teardown()
   }
@@ -191,14 +222,14 @@ test('原生普通按钮继续走独立 scale 通道', () => {
     const btn = makeButton({ rect: { width: 100, height: 36 }, transform: 'translateY(-50%)' })
     env.root.dispatch('pointerdown', { isPrimary: true, button: 0, pointerId: 2, target: btn })
     assert.equal(btn.calls.length, 1)
-    assert.equal(btn.calls[0].frames[1].scale, '1.045 0.89')
+    assert.equal(btn.calls[0].frames[1].scale, '1.04 0.9')
     assert.equal(btn.calls[0].frames[1].transform, undefined)
 
-    btn._scale = '1.045 0.89'
+    btn._scale = '1.04 0.9'
     env.win.dispatch('pointerup', { pointerId: 2 })
     assert.equal(btn.calls.length, 2)
-    assert.equal(btn.calls[1].options.duration, 460)
-    assert.equal(btn.calls[1].frames[2].scale, '0.962 1.068')
+    assert.equal(btn.calls[1].options.duration, 240)
+    assert.equal(btn.calls[1].frames[2].scale, '0.988 1.012')
     assert.equal(btn.calls[1].frames.at(-1).scale, '1')
   } finally {
     env.teardown()
@@ -211,19 +242,35 @@ test('小图标按钮与长行按钮使用各自果冻曲线', () => {
     const iconBtn = makeButton({ rect: { width: 34, height: 34 } })
     env.root.dispatch('pointerdown', { isPrimary: true, button: 0, pointerId: 3, target: iconBtn })
     env.win.dispatch('pointerup', { pointerId: 3 })
-    assert.equal(iconBtn.calls[0].frames[1].scale, '1.07 0.87')
-    assert.equal(iconBtn.calls[1].options.duration, 480)
-    assert.equal(iconBtn.calls[1].frames[2].scale, '0.94 1.09')
+    assert.equal(iconBtn.calls[0].frames[1].scale, '1.05 0.89')
+    assert.equal(iconBtn.calls[1].options.duration, 260)
+    assert.equal(iconBtn.calls[1].frames[2].scale, '0.982 1.02')
 
     const wideRow = makeButton({
-      classes: ['lg-sidebar-menu-button'],
+      classes: ['fp-row'],
       rect: { width: 260, height: 40 },
     })
     env.root.dispatch('pointerdown', { isPrimary: true, button: 0, pointerId: 4, target: wideRow })
     env.win.dispatch('pointerup', { pointerId: 4 })
-    assert.equal(wideRow.calls[0].frames[1].transform, 'scale(1.016, 0.945)')
-    assert.equal(wideRow.calls[1].options.duration, 400)
-    assert.equal(wideRow.calls[1].frames[2].transform, 'scale(0.991, 1.024)')
+    assert.equal(wideRow.calls[0].frames[1].scale, '1.012 0.955')
+    assert.equal(wideRow.calls[1].options.duration, 200)
+    assert.equal(wideRow.calls[1].frames[2].scale, '0.996 1.004')
+
+    const wideButton = makeButton({ rect: { width: 260, height: 40 } })
+    env.root.dispatch('pointerdown', { isPrimary: true, button: 0, pointerId: 41, target: wideButton })
+    env.win.dispatch('pointerup', { pointerId: 41 })
+    assert.equal(wideButton.calls[1].options.duration, 240)
+
+    const denseButton = makeButton({
+      classes: ['kanban-card-title-btn'],
+      rect: { width: 260, height: 40 },
+    })
+    env.root.dispatch('pointerdown', { isPrimary: true, button: 0, pointerId: 42, target: denseButton })
+    env.win.dispatch('pointerup', { pointerId: 42 })
+    assert.equal(denseButton.calls[0].frames[1].scale, '1.018 0.96')
+    assert.equal(denseButton.calls[1].options.duration, 140)
+    assert.equal(denseButton.calls[1].frames.length, 3)
+    assert.equal(denseButton.calls[1].frames[2].scale, '1')
   } finally {
     env.teardown()
   }
@@ -238,11 +285,38 @@ test('禁用、data-morphing、.lg-thumb 和 prefers-reduced-motion 均不触发
     const noJelly = makeButton({ attrs: { 'data-no-jelly': '' } })
     const segmented = makeButton({ classes: ['lg-segmented'] })
     const segmentedTab = makeButton({ classes: ['lg-tab'], parent: segmented })
-    for (const el of [disabledBtn, morphBtn, thumb, noJelly, segmentedTab]) {
+    const glisseButton = makeButton({ classes: ['lg-button', 'lg-glass'] })
+    const interactiveGlass = makeButton({
+      classes: ['lg-glass'],
+      attrs: { 'data-interactive': '' },
+    })
+    const mainNav = makeButton({ classes: ['main-nav'] })
+    const navRow = makeButton({
+      classes: ['lg-sidebar-menu-button'],
+      parent: mainNav,
+    })
+    const mobileNav = makeButton({ classes: ['mobile-nav'] })
+    const mobileTab = makeButton({ classes: ['lg-tab'], parent: mobileNav })
+    const tabBar = makeButton({ classes: ['lg-tab-bar'] })
+    const tab = makeButton({ classes: ['lg-tab'], parent: tabBar })
+    const stepper = makeButton({ classes: ['lg-stepper', 'lg-glass'] })
+    const stepperButton = makeButton({ parent: stepper })
+    const toolbarGroup = makeButton({ classes: ['lg-toolbar-group', 'lg-glass'] })
+    const toolbarButton = makeButton({ parent: toolbarGroup })
+    for (const el of [
+      disabledBtn, morphBtn, thumb, noJelly, segmentedTab, glisseButton,
+      interactiveGlass, navRow, mobileTab, tab, stepperButton, toolbarButton,
+    ]) {
       env.root.dispatch('pointerdown', { isPrimary: true, button: 0, pointerId: 5, target: el })
       env.root.dispatch('click', { detail: 0, target: el })
       assert.equal(el.calls.length, 0)
     }
+
+    const heldBtn = makeButton({ rect: { width: 100, height: 36 } })
+    env.root.dispatch('pointerdown', { isPrimary: true, button: 0, pointerId: 51, target: heldBtn })
+    assert.equal(heldBtn.calls.length, 1)
+    env.win.dispatch('pagehide')
+    assert.equal(heldBtn.calls[0].cancelled, true)
 
     env.media.matches = true
     const normalBtn = makeButton({ classes: ['lg-button'] })
@@ -265,8 +339,8 @@ test('缺失 el.animate 时安全返回，键盘触发可播放回弹', () => {
     const kbBtn = makeButton({ classes: ['lg-tab'] })
     env.root.dispatch('click', { detail: 0, target: kbBtn })
     assert.equal(kbBtn.calls.length, 1)
-    assert.equal(kbBtn.calls[0].options.duration, 460)
-    assert.equal(kbBtn.calls[0].frames[2].transform, 'scale(0.962, 1.068)')
+    assert.equal(kbBtn.calls[0].options.duration, 240)
+    assert.equal(kbBtn.calls[0].frames[2].transform, 'scale(0.988, 1.012)')
   } finally {
     env.teardown()
   }
@@ -458,6 +532,50 @@ test('快速重开会取消旧动画，reduced-motion 与缺失 animate 直接 r
     await animateClothOpen(reducedCard, { mode: 'cloth' })
     await animateClothClose(reducedCard, { mode: 'cloth' })
     assert.equal(reducedCard.calls.length, 0)
+  } finally {
+    globalThis.matchMedia = origMatchMedia
+  }
+})
+
+test('WAAPI 开窗尾段保持单调收敛，最终回到单位变换', async () => {
+  const origMatchMedia = globalThis.matchMedia
+  globalThis.matchMedia = () => ({ matches: false })
+  const scales = frames => frames.slice(2).map(frame => {
+    if (frame.transform === 'none') return [1, 1]
+    const match = /scale\(([^,]+),\s*([^)]+)\)/.exec(frame.transform)
+    return match ? [Number(match[1]), Number(match[2])] : [1, 1]
+  })
+  try {
+    const originRect = { left: 100, top: 80, width: 120, height: 40 }
+    const cloth = makeSheetElement({ left: 200, top: 100, width: 600, height: 400 })
+    const clothOpen = animateClothOpen(cloth, { mode: 'cloth', originRect })
+    const clothScales = scales(cloth.calls[0].frames)
+    for (let index = 1; index < clothScales.length; index += 1) {
+      assert.ok(clothScales[index][0] >= clothScales[index - 1][0])
+      assert.ok(clothScales[index][1] >= clothScales[index - 1][1])
+    }
+    assert.equal(cloth.calls[0].frames.at(-1).transform, 'none')
+    cloth.calls[0].finish()
+    await clothOpen
+
+    const popover = makeSheetElement({ left: 200, top: 200, width: 220, height: 180 })
+    const popoverOpen = animateClothOpen(popover, { mode: 'popover', originRect })
+    const popoverScales = scales(popover.calls[0].frames)
+    for (let index = 1; index < popoverScales.length; index += 1) {
+      assert.ok(popoverScales[index][0] >= popoverScales[index - 1][0])
+      assert.ok(popoverScales[index][1] >= popoverScales[index - 1][1])
+    }
+    assert.equal(popover.calls[0].frames.at(-1).transform, 'none')
+    popover.calls[0].finish()
+    await popoverOpen
+
+    const drawer = makeSheetElement({ left: 600, top: 0, width: 400, height: 700 })
+    const drawerOpen = animateClothOpen(drawer, { mode: 'drawer-right' })
+    assert.equal(drawer.calls[0].frames[1].transform, 'translateX(8px) scaleX(1)')
+    assert.equal(drawer.calls[0].frames[2].transform, 'translateX(2px) scaleX(1)')
+    assert.equal(drawer.calls[0].frames.at(-1).transform, 'none')
+    drawer.calls[0].finish()
+    await drawerOpen
   } finally {
     globalThis.matchMedia = origMatchMedia
   }
@@ -851,6 +969,45 @@ test('funnel 支持展开中途平滑折返收回，且 reduced-motion 直接跳
     globalThis.matchMedia = () => ({ matches: true })
     await animateClothOpen(dom.card, { mode: 'cloth' })
     assert.equal(dom.dialog.children.some(c => c.classList.contains('fp-reveal-sheet')), false)
+  } finally {
+    dom.teardown()
+  }
+})
+
+test('funnel 收尾先单调归位再淡出，不再越过目标后反向抖动', async () => {
+  const dom = makeFunnelDom({ inDialog: true })
+  try {
+    const promise = animateClothOpen(dom.card, {
+      mode: 'cloth',
+      originRect: { left: 40, top: 680, width: 96, height: 34 },
+    })
+    const overlay = dom.dialog.children.find(c => c.classList.contains('fp-reveal-sheet'))
+    const surface = overlay.children[0]
+    const scaleX = () => {
+      const value = dom.card.style.getPropertyValue('--fp-reveal-transform')
+      if (value === 'none') return 1
+      return Number(/scale\(([^,]+),/.exec(value)?.[1])
+    }
+
+    dom.step(308)
+    const earlyScale = scaleX()
+    dom.step(56)
+    const settlingScale = scaleX()
+    assert.ok(earlyScale > settlingScale && settlingScale > 1)
+
+    dom.step(28)
+    assert.equal(dom.card.style.getPropertyValue('--fp-reveal-transform'), 'none')
+    assert.equal(surface.style.clipPath, 'none')
+    const opacityAtHandoff = Number(overlay.style.opacity)
+    assert.equal(opacityAtHandoff, 1)
+
+    dom.step(28)
+    assert.equal(dom.card.style.getPropertyValue('--fp-reveal-transform'), 'none')
+    const opacityAfterHandoff = Number(overlay.style.opacity)
+    assert.ok(opacityAfterHandoff > 0 && opacityAfterHandoff < opacityAtHandoff)
+
+    dom.step(140)
+    await promise
   } finally {
     dom.teardown()
   }

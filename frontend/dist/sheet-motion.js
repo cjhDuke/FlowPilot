@@ -109,6 +109,7 @@ function funnel(source, target, progress) {
   const startWidth = mix(source.width * mix(0.72, 0.32, pinch), target.width, tail)
   const endWidth = mix(source.width * 0.61, target.width, ease(0.04, 0.62, progress))
   const radius = Math.min(21, height * 0.22, startWidth * 0.19)
+    * (1 - ease(0.58, 0.70, progress))
   const left = []
   const right = []
 
@@ -199,10 +200,14 @@ function warpSurface(card, source, bounds, scrim, restore, { host = null } = {})
   restore.push(() => overlay.remove?.())
 
   const glisseScrim = isGlisseScrim(scrim)
+  const restShape = funnel(source, bounds, 1)
+  const restTransform =
+    'translate3d(' + restShape.x + 'px,' + restShape.y + 'px,0) scale(1,1)'
 
   return progress => {
-    const reveal = ease(0.65, 0.73, progress)
-    if (reveal < 1) {
+    const reveal = ease(0.70, 0.78, progress)
+    const settle = 1 - ease(0.54, 0.70, progress)
+    if (settle > 0) {
       const shape = funnel(source, bounds, progress)
       if (surface.style) surface.style.clipPath = shape.clip
       if (copy.style) {
@@ -210,11 +215,10 @@ function warpSurface(card, source, bounds, scrim, restore, { host = null } = {})
           'translate3d(' + shape.x + 'px,' + shape.y + 'px,0) scale(' +
           shape.width / bounds.width + ',' + shape.height / bounds.height + ')'
       }
-    } else if (surface.style) {
-      surface.style.clipPath = 'none'
+    } else {
+      if (surface.style) surface.style.clipPath = 'none'
+      if (copy.style) copy.style.transform = restTransform
     }
-    const bounceTime = clamp((progress - 0.70) / 0.30)
-    const spring = Math.sin(bounceTime * 3 * Math.PI) * (1 - bounceTime) ** 1.8
     if (overlay.style) {
       overlay.style.opacity = String((1 - reveal) * ease(0, 0.09, progress))
     }
@@ -224,8 +228,10 @@ function warpSurface(card, source, bounds, scrim, restore, { host = null } = {})
     card.style?.setProperty?.('--fp-reveal-opacity', String(reveal))
     card.style?.setProperty?.(
       '--fp-reveal-transform',
-      'translate3d(0, ' + (spring * 4) + 'px, 0) scale(' +
-        (1 + spring * 0.042) + ',' + (1 + spring * 0.091) + ')'
+      settle > 0
+        ? 'translate3d(0, ' + (settle * 2) + 'px, 0) scale(' +
+          (1 + settle * 0.018) + ',' + (1 + settle * 0.036) + ')'
+        : 'none'
     )
     if (scrim?.style) {
       const scrimProgress = ease(0.06, 0.74, progress)
@@ -872,8 +878,8 @@ function buildOpenSpec(el, mode, originRect) {
       backdropDuration: 240,
       frames: [
         { transform: 'translateX(100%) scaleX(0.92)', opacity: 0.2, offset: 0 },
-        { transform: 'translateX(-4px) scaleX(1.008)', opacity: 1, offset: 0.72 },
-        { transform: 'translateX(1px) scaleX(0.998)', opacity: 1, offset: 0.88 },
+        { transform: 'translateX(8px) scaleX(1)', opacity: 1, offset: 0.72 },
+        { transform: 'translateX(2px) scaleX(1)', opacity: 1, offset: 0.88 },
         { transform: 'none', opacity: 1, offset: 1 },
       ],
     }
@@ -899,7 +905,7 @@ function buildOpenSpec(el, mode, originRect) {
           easing: 'cubic-bezier(.22, 1, .36, 1)',
         },
         {
-          transform: 'translate3d(0px, 0px, 0) scale(1.028, 1.022)',
+          transform: 'translate3d(0px, 0px, 0) scale(1, 1)',
           opacity: 1,
           offset: 0.74,
           easing: 'ease-in-out',
@@ -936,13 +942,15 @@ function buildOpenSpec(el, mode, originRect) {
         easing: 'cubic-bezier(.22, 1, .36, 1)',
       },
       {
-        transform: 'translate3d(0px, -2px, 0) scale(1.032, 1.022)',
+        transform: 'translate3d(0px, 0px, 0) scale(1, 1)',
+        borderRadius: '0px',
         opacity: 1,
         offset: 0.76,
         easing: 'ease-in-out',
       },
       {
-        transform: 'translate3d(0px, 0.5px, 0) scale(0.994, 0.997)',
+        transform: 'translate3d(0px, 0px, 0) scale(1, 1)',
+        borderRadius: '0px',
         opacity: 1,
         offset: 0.90,
         easing: 'ease-out',

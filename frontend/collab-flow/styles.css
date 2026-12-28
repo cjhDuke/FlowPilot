@@ -101,7 +101,7 @@
 .cf-toolbar {
   position: absolute;
   top: 14px;
-  left: calc(var(--ma-roster-width, 0px) + var(--ma-head-pad-x, 20px));
+  left: var(--ma-head-pad-x, 20px);
   right: var(--ma-head-pad-x, 20px);
   z-index: 20;
   display: flex;
@@ -413,6 +413,94 @@
 
 .cf-empty-action {
   padding: 7px 16px;
+}
+
+/* Initial loading and background refresh status */
+.cf-loading-card {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 12;
+  width: min(340px, calc(100% - 32px));
+  box-sizing: border-box;
+  padding: 24px 20px;
+  text-align: center;
+  background: rgba(247, 251, 255, 0.72);
+  backdrop-filter: blur(22px) saturate(1.45);
+  -webkit-backdrop-filter: blur(22px) saturate(1.45);
+  border: 1px solid rgba(255, 255, 255, 0.88);
+  border-radius: 20px;
+  box-shadow: 0 16px 42px rgba(38, 66, 108, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  pointer-events: none;
+}
+
+.cf-loading-spinner,
+.cf-sync-spinner {
+  display: inline-block;
+  box-sizing: border-box;
+  border-radius: 50%;
+  border: 2px solid rgba(65, 118, 230, 0.2);
+  border-top-color: #4176e6;
+  animation: cf-spin 0.82s linear infinite;
+}
+
+.cf-loading-spinner {
+  width: 28px;
+  height: 28px;
+  margin-bottom: 12px;
+}
+
+.cf-loading-title {
+  color: #173253;
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.cf-loading-desc {
+  margin: 6px 0 0;
+  color: #5d7798;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.cf-sync-chip {
+  position: absolute;
+  left: 50%;
+  bottom: 16px;
+  z-index: 18;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: calc(100% - 32px);
+  box-sizing: border-box;
+  padding: 5px 10px;
+  border: 1px solid rgba(255, 255, 255, 0.82);
+  border-radius: 999px;
+  background: rgba(247, 251, 255, 0.7);
+  backdrop-filter: blur(16px) saturate(1.4);
+  -webkit-backdrop-filter: blur(16px) saturate(1.4);
+  box-shadow: 0 8px 22px rgba(38, 66, 108, 0.09), inset 0 1px 0 rgba(255, 255, 255, 0.88);
+  color: #526d91;
+  font-size: 11px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.cf-sync-chip.is-error {
+  color: #9b4b3d;
+  border-color: rgba(217, 139, 139, 0.54);
+  background: rgba(255, 247, 247, 0.78);
+}
+
+.cf-sync-spinner {
+  width: 12px;
+  height: 12px;
+}
+
+@keyframes cf-spin {
+  to { transform: rotate(360deg); }
 }
 
 /* Custom Node Cards */
@@ -1104,9 +1192,13 @@
 @media (max-width: 740px) {
   .cf-toolbar {
     top: 12px;
-    left: calc(var(--ma-roster-width, 0px) + var(--ma-head-pad-x, 12px));
+    left: var(--ma-head-pad-x, 12px);
     right: var(--ma-head-pad-x, 12px);
     gap: 6px;
+  }
+
+  .cf-sync-chip {
+    bottom: 12px;
   }
 
   .cf-top-left,
@@ -1174,7 +1266,7 @@
 
 @media (max-width: 380px) {
   .cf-toolbar {
-    left: calc(var(--ma-roster-width, 0px) + var(--ma-head-pad-x, 8px));
+    left: var(--ma-head-pad-x, 8px);
     right: var(--ma-head-pad-x, 8px);
   }
 

@@ -82,6 +82,7 @@ const KANBAN_CARDS_CACHE = new Map()
 const KANBAN_WRITE_VERSIONS = new Map()
 const ACTIVE_CLAIMS = new Map()
 const BOARD_UPDATERS = new Map()
+const PENDING_KANBAN = new WeakMap()
 let CREATE_OPERATION_SEQUENCE = 0
 
 
@@ -145,6 +146,44 @@ export function nextCreateOperationId() {
 
 export function readKanbanWriteVersion(boardCacheKey) {
   return KANBAN_WRITE_VERSIONS.get(boardCacheKey) || 0
+}
+
+function loadKanbanCards(request, repo) {
+  if (!repo || typeof request !== 'function') return Promise.resolve([])
+  let pending = PENDING_KANBAN.get(request)
+  if (!pending) {
+    pending = new Map()
+    PENDING_KANBAN.set(request, pending)
+  }
+  if (pending.has(repo)) return pending.get(repo)
+  const next = request('/kanban?repo=' + encodeURIComponent(repo))
+    .then(items => Array.isArray(items) ? sortCards(items) : items)
+    .finally(() => {
+      if (pending.get(repo) === next) pending.delete(repo)
+    })
+  pending.set(repo, next)
+  return next
+}
+
+export function preloadKanban(request, project) {
+  const repo = project?.repo || ''
+  if (!repo || typeof request !== 'function') return Promise.resolve(null)
+  const boardCacheKey = kanbanCacheKey(
+    repo,
+    project.source || 'local',
+    project.github_remote || 'upstream',
+  )
+  const cached = readKanbanCache(boardCacheKey)
+  if (cached && Date.now() - cached.at < KANBAN_CACHE_FRESH_MS) {
+    return Promise.resolve(cached.cards)
+  }
+  const writeVersion = readKanbanWriteVersion(boardCacheKey)
+  return loadKanbanCards(request, repo).then(items => {
+    if (writeVersion === readKanbanWriteVersion(boardCacheKey) && Array.isArray(items)) {
+      rememberKanbanCards(boardCacheKey, items)
+    }
+    return items
+  }).catch(() => null)
 }
 
 export function buildCreateFormData(body, pending = []) {
@@ -841,12 +880,11 @@ export function createKanban(React, glass, request, Choice) {
       }
       const cached = readKanbanCache(boardCacheKey)
       setCards(cached?.cards || null)
-      const query = encodeURIComponent(boardRepo)
       async function load(background = false) {
         if (background && (pollingPaused.current || mutating.current)) return
         const writeVersion = readKanbanWriteVersion(boardCacheKey)
         try {
-          const items = await request('/kanban?repo=' + query)
+          const items = await loadKanbanCards(request, boardRepo)
           if (!live) return
           if (background && writeVersion !== readKanbanWriteVersion(boardCacheKey)) return
           setCards(sortCards(items))

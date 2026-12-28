@@ -1,12 +1,12 @@
 :root {
-  --spring:cubic-bezier(.18,1.62,.36,1);
+  --spring:cubic-bezier(.2,.9,.3,1);
   --settle:cubic-bezier(.2,.8,.24,1);
-  --panel:500ms;
+  --panel:320ms;
   --travel:560ms;
 }
 @supports (transition-timing-function:linear(0,1)) {
   :root {
-    --spring:linear(0,.115 5%,.41 11%,.77 18%,1.05 25%,1.155 32%,1.14 37%,1.04 45%,.963 54%,.952 58%,.979 66%,1.013 76%,1.01 82%,1);
+    --spring:linear(0,.14 7%,.5 16%,.82 26%,.98 36%,1.04 48%,1.025 62%,1.006 78%,1);
   }
 }
 @keyframes fp-fade{from{opacity:0}to{opacity:1}}
@@ -15,12 +15,11 @@
 @keyframes fp-left{from{opacity:0;translate:-32px 0}to{opacity:1;translate:0}}
 @keyframes fp-row-in{from{opacity:0;translate:0 13px}to{opacity:1;translate:0}}
 @keyframes fp-icon{
-  0%{transform:scale(.76,1.12) rotate(-8deg)}
-  32%{transform:scale(1.17,.93) rotate(4deg)}
-  55%{transform:scale(.95,1.06) rotate(-2deg)}
-  78%{transform:scale(1.025,.985)}
+  0%{transform:scale(.86)}
+  58%{transform:scale(1.045)}
   to{transform:none}
 }
+@keyframes fp-icon-settle{from{transform:scale(.94)}to{transform:none}}
 @keyframes fp-node-in{from{opacity:0;transform:scale(.85,.78)}to{opacity:1;transform:none}}
 
 /* The stage stays fixed. Only its contents spring in. */
@@ -42,9 +41,10 @@
 .agent-card:nth-child(6){--order:5}
 .is-desk .team-delivery{animation:fp-enter var(--panel) var(--spring) 145ms backwards}
 .is-desk .board-heading,.is-desk .composer,.is-desk .canvas-empty{animation:fp-row-in var(--panel) var(--spring)}
-.is-desk .flow-node .tool-icon,.main-nav [aria-current=page] svg,.app .agent-card.chosen .portrait{
-  animation:fp-icon 490ms ease-in-out
+.is-desk .flow-node .tool-icon,.app .agent-card.chosen .portrait{
+  animation:fp-icon 260ms ease-out
 }
+.main-nav [aria-current=page] svg{animation:fp-icon-settle 180ms var(--settle)}
 /* Keep node handles fixed when the mounted canvas becomes visible again. */
 .app .flow-node{animation:fp-node-in var(--panel) var(--spring)}
 
@@ -55,7 +55,7 @@
 }
 .app .inspector{animation:fp-fade 180ms ease-out}
 .app :is(.report-text,.log-lines,.job-now,.team-setup,.assign,.agent-input[open] pre){animation:fp-enter var(--panel) var(--spring)}
-.app :is(.tab.active,.job-tabs button.chosen,.project-card.current,.step-row[aria-expanded=true]) .anticon{animation:fp-icon 440ms ease-in-out}
+.app :is(.tab.active,.job-tabs button.chosen,.project-card.current,.step-row[aria-expanded=true]) .anticon{animation:fp-icon 240ms ease-out}
 .fp-prompt{transition:translate var(--panel) var(--spring),box-shadow 220ms,border-color 220ms}
 .fp-prompt:focus-within{translate:0 -5px}
 .lg-modal-card,.fp-options{will-change:transform,opacity}
@@ -114,17 +114,17 @@
 
 /* press.js owns jelly scale/transform; hover and keyboard focus stay independent. */
 .fp-shell :is(button,.file-action,.report-link,[role="button"]):not([class*="lg-"]){
-  transition:translate var(--panel) var(--spring),background-color 170ms,color 170ms,border-color 170ms,box-shadow 220ms var(--settle),opacity 170ms
+  transition:translate 160ms var(--settle),background-color 150ms,color 150ms,border-color 150ms,box-shadow 170ms var(--settle),opacity 150ms
 }
 /* The prompt's rounded surface owns the text field's focus indicator. */
 .fp-shell :focus-visible:not([class*="lg-"],.lg-input input,.fp-prompt textarea,.ma-composer textarea,.ma-side-chat textarea,.kanban-textarea,.pna-compose textarea){outline:2px solid rgba(65,118,230,.45);outline-offset:2px}
 @media(hover:hover) and (prefers-reduced-motion:no-preference){
- .fp-shell :is(.file-action,.report-link):not(:disabled):hover:not(:active){translate:0 -3px}
+ .fp-shell :is(.file-action,.report-link):not(:disabled):hover:not(:active){translate:0 -1px}
  .fp-shell :is(button,[role="button"]):not([class*="lg-"]):not(.ma-agent-open):not(.kanban-card-title-btn):not(.mar-ident):not(.mar-route-name):not(.mar-enable):not(.mar-text-button):not(.git-graph-row):not(.fp-row):not(:disabled):not([aria-disabled="true"]):hover:not(:active){
    box-shadow:0 6px 16px rgba(21,36,67,.09),0 1px 3px rgba(21,36,67,.05)
  }
  .fp-shell :is(.lg-button,.lg-tab):not(:disabled):not([aria-disabled="true"]):not([data-morphing]):not(.lg-thumb):hover:not(:active){
-   transition:background-color 170ms ease,box-shadow 220ms var(--settle),color 170ms ease,opacity 170ms ease
+    transition:background-color 150ms ease,box-shadow 170ms var(--settle),color 150ms ease,opacity 150ms ease
  }
 }
 .app .log-panel{transition:flex-basis 320ms var(--settle),height 320ms var(--settle)}

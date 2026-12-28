@@ -982,6 +982,114 @@ export function createGitTree(React, glass, request, Choice) {
       head && h('circle', {cx: geometry.nodeX, cy: geometry.nodeY, r: 2.4, fill: '#ffffff'})))
   }
 
+  function GraphHoverPreview({viewport, nodes, data}) {
+    const [hover, setHover] = useState('')
+    useEffect(() => {
+      const rootEl = viewport?.current
+      if (!rootEl || typeof rootEl.querySelectorAll !== 'function') return undefined
+      const dots = Array.from(rootEl.querySelectorAll('.gt-dot[data-sha]'))
+      const edges = Array.from(rootEl.querySelectorAll('.gt-edge'))
+      function restoreVisuals() {
+        for (const dot of dots) {
+          dot.classList?.remove?.('adjacent')
+          const flag = dot.querySelector?.('.gt-flag')
+          if (!flag) continue
+          flag.textContent = flag.getAttribute?.('data-label') || ''
+          if (flag.style) {
+            flag.style.visibility = flag.getAttribute?.('data-visible') === 'true'
+              ? '' : 'hidden'
+          }
+        }
+        for (const group of edges) {
+          if (group.style) group.style.opacity = ''
+          for (const path of group.querySelectorAll?.('path') || []) {
+            if (path.style) path.style.strokeWidth = ''
+          }
+        }
+      }
+      function deactivate() {
+        restoreVisuals()
+        setHover(current => current ? '' : current)
+      }
+      function activate(dot) {
+        const sha = dot.getAttribute?.('data-sha') || ''
+        const active = nodes.get(sha)
+        if (!active) {
+          deactivate()
+          return
+        }
+        for (const item of dots) {
+          const itemSha = item.getAttribute?.('data-sha') || ''
+          const related = itemSha !== sha
+            && (active.parents?.includes(itemSha) || active.children?.includes(itemSha))
+          item.classList?.toggle?.('adjacent', related)
+          const flag = item.querySelector?.('.gt-flag')
+          if (!flag) continue
+          if (related) {
+            flag.textContent = active.parents?.includes(itemSha) ? '父提交' : '子提交'
+            if (flag.style) flag.style.visibility = 'visible'
+          } else {
+            flag.textContent = flag.getAttribute?.('data-label') || ''
+            if (flag.style) {
+              flag.style.visibility = flag.getAttribute?.('data-visible') === 'true'
+                ? '' : 'hidden'
+            }
+          }
+        }
+        for (const group of edges) {
+          const connected = group.getAttribute?.('data-source') === sha
+            || group.getAttribute?.('data-target') === sha
+          if (group.style) group.style.opacity = connected ? '1' : '.24'
+          const paths = group.querySelectorAll?.('path') || []
+          if (paths[0]?.style) paths[0].style.strokeWidth = connected ? '10px' : ''
+          if (paths[1]?.style) paths[1].style.strokeWidth = connected ? '6px' : ''
+        }
+        setHover(current => current === sha ? current : sha)
+      }
+      function dotFrom(event) {
+        const dot = event.target?.closest?.('.gt-dot[data-sha]')
+        return dot && rootEl.contains(dot) ? dot : null
+      }
+      function onPointerOver(event) {
+        const dot = dotFrom(event)
+        if (dot) activate(dot)
+      }
+      function onPointerOut(event) {
+        const dot = dotFrom(event)
+        if (!dot || dot.contains(event.relatedTarget)) return
+        const next = event.relatedTarget?.closest?.('.gt-dot[data-sha]')
+        if (next && rootEl.contains(next)) activate(next)
+        else deactivate()
+      }
+      function onFocusIn(event) {
+        const dot = dotFrom(event)
+        if (dot) activate(dot)
+      }
+      function onFocusOut(event) {
+        const dot = dotFrom(event)
+        if (!dot || dot.contains(event.relatedTarget)) return
+        const next = event.relatedTarget?.closest?.('.gt-dot[data-sha]')
+        if (next && rootEl.contains(next)) activate(next)
+        else deactivate()
+      }
+      rootEl.addEventListener('pointerover', onPointerOver)
+      rootEl.addEventListener('pointerout', onPointerOut)
+      rootEl.addEventListener('focusin', onFocusIn)
+      rootEl.addEventListener('focusout', onFocusOut)
+      return () => {
+        restoreVisuals()
+        rootEl.removeEventListener('pointerover', onPointerOver)
+        rootEl.removeEventListener('pointerout', onPointerOut)
+        rootEl.removeEventListener('focusin', onFocusIn)
+        rootEl.removeEventListener('focusout', onFocusOut)
+      }
+    }, [viewport, nodes, data])
+    const current = nodes.get(hover)
+    return current && h('div', {className: 'gt-preview'},
+      h('code', null, current.short), h('strong', null, current.subject),
+      h('span', null, current.author, ' · ', dateText(current.created)))
+  }
+
   function Graph({data, repo, onSelect, onEdit, onManage, onContext, page, setPage, filtered,
     foldMerged, collapseCommits, onCloseView,
     preview, previewBusy, previewShared, previewError, onPreviewShared,
@@ -1017,7 +1125,6 @@ export function createGitTree(React, glass, request, Choice) {
     const [camera, setCamera] = useState({left: 0, top: 0, zoom: 1})
     const {left, top, zoom} = camera
     const [focus, setFocus] = useState(data.head.sha)
-    const [hover, setHover] = useState('')
     const [loading, setLoading] = useState(false)
     const [error, setError] = useState('')
     const viewport = React.useRef(null)
@@ -1069,10 +1176,13 @@ export function createGitTree(React, glass, request, Choice) {
     const edgeObstacles = useMemo(() => edges.flatMap(edge =>
       [.12, .22, .32, .42, .52, .62, .72, .82, .9].map(t => edgePointAt(edge, t))),
     [edges, gap])
+    const squashEdges = useMemo(
+      () => squashLinks.map(squashEdge).filter(Boolean),
+      [squashLinks, nodes, gap, rowGap, edgeObstacles],
+    )
     const localBranches = pinMainBranch(
       data.refs.filter(ref => ref.group === 'branch').map(ref => ref.name),
     )
-    const current = nodes.get(hover) || nodes.get(focus)
     const active = nodes.get(focus) || nodes.values().next().value
     useEffect(() => {
       const el = viewport.current
@@ -1170,15 +1280,17 @@ export function createGitTree(React, glass, request, Choice) {
 
     function edge({parent, child, merge}) {
       const a = x(parent), b = x(child), u = y(parent), v = y(child)
-      const selected = hover && (hover === parent.sha || hover === child.sha)
       const stroke = merge ? parent.color : child.color
       const bend = Math.min(94, (b - a) * .38)
       const d = u === v ? `M${a},${u} H${b}` :
         `M${a},${u} C${a + bend},${u} ${b - bend},${v} ${b},${v}`
-      return h('g', {key: parent.sha + child.sha, opacity: hover && !selected ? .24 : 1},
-        h('path', {d, stroke: '#f4f9ff', strokeWidth: selected ? 10 : 7, fill: 'none'}),
-        h('path', {d, stroke, strokeWidth: selected ? 6 : 4, fill: 'none'}),
-        (selected || u !== v) && h('path', {fill: stroke,
+      return h('g', {
+        key: parent.sha + child.sha, className: 'gt-edge',
+        'data-source': parent.sha, 'data-target': child.sha,
+      },
+        h('path', {d, stroke: '#f4f9ff', strokeWidth: 7, fill: 'none'}),
+        h('path', {d, stroke, strokeWidth: 4, fill: 'none'}),
+        u !== v && h('path', {fill: stroke,
           d: `M${b-10},${v} l-11,-6 v12 Z`, transform:
             `rotate(${Math.atan2(v-u, b-a)*30} ${b} ${v})`}))
     }
@@ -1284,8 +1396,8 @@ export function createGitTree(React, glass, request, Choice) {
         style: {left: x(n), top: y(n), '--track': n.color},
         title: '展开 ' + n.folded.length + ' 条连续提交',
         onClick: () => setExpanded(old => new Set([...old, n.sha]))}, '+' + n.folded.length)
-      const adjacent = hover && (current?.children.includes(n.sha) || current?.parents.includes(n.sha))
       const head = n.sha === data.head.sha
+      const isFocused = focus === n.sha
       const fork = n.children.length > 1
       const merge = n.parents.length > 1
       const refSummary = summarizeRefs(n.labels, 3)
@@ -1294,14 +1406,13 @@ export function createGitTree(React, glass, request, Choice) {
       const refs = refSummary.all
       const trees = n.trees.map(w => w.label)
       const flags = [head && 'HEAD', fork && '分叉', merge && '合并'].filter(Boolean)
-      const relation = current?.parents.includes(n.sha) ? '父提交' : '子提交'
       const label = [...refs, ...trees]
       const title = [...flags, ...label, n.short, n.subject, n.author, dateText(n.created)].join(' · ')
       return h('div', {key: n.sha,
-        className: 'gt-dot' + (!n.children.length ? ' terminal' : '') + (adjacent ? ' adjacent' : '') + (head ? ' head' : '') + (focus === n.sha ? ' focused' : ''),
+        className: 'gt-dot' + (!n.children.length ? ' terminal' : '') + (head ? ' head' : '') + (isFocused ? ' focused' : ''),
+        'data-sha': n.sha,
         style: {left: x(n), top: y(n), '--track': n.color},
-        onMouseEnter: () => setHover(n.sha), onMouseLeave: () => setHover(''),
-        onFocus: e => { if (e.target.matches(':focus-visible')) { center(n); setHover(n.sha) } }, onBlur: () => setHover(''),
+        onFocus: e => { if (e.target.matches(':focus-visible')) center(n) },
         onClick: () => { setFocus(n.sha); onSelect(n.sha) },
         onContextMenu: event => {
           event.preventDefault()
@@ -1329,8 +1440,12 @@ export function createGitTree(React, glass, request, Choice) {
               refSummary.extra > 0 && h('small', null, `另有 ${refSummary.extra} 个引用`))
             : h('b', null, '分离 HEAD'),
           trees.length > 0 && h('small', {className: 'gt-pin-trees'}, trees.join(' · '))),
-        (adjacent || flags.length > 0 || focus === n.sha) && h('span', {className: 'gt-flag'},
-          adjacent ? relation : flags.join(' · ') || n.short))
+        h('span', {
+          className: 'gt-flag',
+          'data-label': flags.join(' · ') || n.short,
+          'data-visible': flags.length > 0 || isFocused ? 'true' : 'false',
+          style: flags.length > 0 || isFocused ? undefined : {visibility: 'hidden'},
+        }, flags.join(' · ') || n.short))
     }
 
     function card(lane) {
@@ -1558,12 +1673,10 @@ export function createGitTree(React, glass, request, Choice) {
           onLostPointerCapture: () => { drag.current = null }},
           nodes.size ? h('div', {className: 'gt-world', style: {width, height, '--pin-scale': Math.max(1, Math.min(1.55, .94 / zoom)), transform: `translate(${left}px,${top}px) scale(${zoom})`}},
             h('svg', {width, height, 'aria-hidden': true},
-              edges.map(edge), squashLinks.map(squashEdge)),
+              edges.map(edge), squashEdges),
             [...nodes.values()].map(node))
             : h('p', {className: 'git-empty'}, '这个仓库还没有提交。')),
-        hover && current && h('div', {className: 'gt-preview'},
-          h('code', null, current.short), h('strong', null, current.subject),
-          h('span', null, current.author, ' · ', dateText(current.created)))),
+        h(GraphHoverPreview, {viewport, nodes, data})),
       preview && h('section', {className: 'gt-virtual-preview'
           + (preview.dry_run ? '' : ' done') + (preview.ok ? ' ok' : ''),
         'aria-label': preview.dry_run ? '集成预览，尚未执行' : '集成执行结果'},

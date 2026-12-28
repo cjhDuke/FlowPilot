@@ -103,6 +103,7 @@ npm test
 npm run preview:test
 npm run smoke
 npm run smoke:guide
+npm run smoke:ui-motion
 .\desktop\smoke.ps1
 ```
 
@@ -128,7 +129,7 @@ npm run smoke:guide
 | 项目 JavaScript 测试入口 | `npm test` | `package.json` 中 `scripts.test` 覆盖的测试 |
 | 前端及资源构建 | `npm run build` | `frontend/workbench/`、`frontend/collab-flow/` 及静态资源 |
 | Python 静态编译检查 | `.\.venv\Scripts\python.exe -m compileall -q backend` | 后端源码，仅用于缺少测试时的补充 |
-| 浏览器与桌面冒烟 | `npm run smoke`、`npm run smoke:guide`、`.\desktop\smoke.ps1` | 受影响界面或桌面壳 |
+| 浏览器与桌面冒烟 | `npm run smoke`、`npm run smoke:guide`、`npm run smoke:ui-motion`、`.\desktop\smoke.ps1` | 受影响界面或桌面壳 |
 
 固定门禁只读取目标基线本文件声明的标准测试、构建或静态检查入口。开发阶段由冲突处理 Agent 自行选择验证命令并补充测试；FlowPilot 在交付请求上复跑固定门禁，不解析 Agent 选测清单，也不根据文件名自动推算测试覆盖。
 

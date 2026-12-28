@@ -33,6 +33,7 @@ const agent = {
 }
 
 async function mockMainAgentApi(page) {
+  const detailRequests = []
   await page.route('**/api/workbench/**', async route => {
     const url = new URL(route.request().url())
     const path = url.pathname.replace(/^\/api\/workbench/, '')
@@ -56,7 +57,10 @@ async function mockMainAgentApi(page) {
     }
     if (path === `/main-agents/${agent.id}/attachments`) return json({attachments: []})
     if (path === `/main-agents/${agent.id}/workspace/cleanup`) return json({active: null, latest: null})
-    if (path === `/main-agents/${agent.id}`) return json({session: agent})
+    if (path === `/main-agents/${agent.id}`) {
+      detailRequests.push(path)
+      return json({session: agent})
+    }
     if (path === '/conflict-agents/sessions') return json({sessions: []})
     if (path === '/overview') return json({})
     if (path === '/main-agent-rules') {
@@ -72,13 +76,15 @@ async function mockMainAgentApi(page) {
     if (path === '/scheduler/config') return json({max_concurrency: 4})
     return route.continue()
   })
+  return {detailRequests}
 }
 
 async function layoutSnapshot(page) {
   return page.evaluate(() => {
     const rect = selector => {
       const box = document.querySelector(selector)?.getBoundingClientRect()
-      return box && {
+      if (!box) return null
+      return {
         x: Math.round(box.x * 100) / 100,
         y: Math.round(box.y * 100) / 100,
         width: Math.round(box.width * 100) / 100,
@@ -91,6 +97,9 @@ async function layoutSnapshot(page) {
     return {
       view: document.querySelector('.ma-page')?.className || '',
       head: rect('.ma-session-head'),
+      workspace: rect('.ma-workspace'),
+      title: rect('.ma-session-title'),
+      titleCount: document.querySelectorAll('.ma-view-collab .ma-session-title').length,
       headPaddingLeft: parseFloat(headStyle?.paddingLeft || '0'),
       headPaddingRight: parseFloat(headStyle?.paddingRight || '0'),
       tools: rect('.ma-session-tools'),
@@ -136,6 +145,30 @@ function assertStable(baseline, current, label) {
   })
 }
 
+function assertCollabStable(baseline, current, label) {
+  for (const edge of ['x', 'width', 'height']) {
+    assert.ok(
+      Math.abs(baseline.switcher[edge] - current.switcher[edge]) <= 1.5,
+      `${label} 的 switcher.${edge} 发生变化：${baseline.switcher[edge]} -> ${current.switcher[edge]}`,
+    )
+  }
+  for (const edge of ['width', 'height']) {
+    assert.ok(
+      Math.abs(baseline.thumb[edge] - current.thumb[edge]) <= 1.5,
+      `${label} 的 thumb.${edge} 发生变化：${baseline.thumb[edge]} -> ${current.thumb[edge]}`,
+    )
+  }
+  assert.equal(current.tabs.length, baseline.tabs.length, `${label} 的页签数量发生变化`)
+  current.tabs.forEach((tab, index) => {
+    for (const edge of ['x', 'width', 'height']) {
+      assert.ok(
+        Math.abs(baseline.tabs[index][edge] - tab[edge]) <= 1.5,
+        `${label} 的第 ${index + 1} 个页签 ${edge} 发生变化`,
+      )
+    }
+  })
+}
+
 async function switchTo(page, label, view) {
   await page.locator('.ma-view-switch').getByRole('radio', {name: label}).click()
   await page.waitForFunction(expected => document.querySelector('.ma-page')?.classList.contains(expected), `ma-view-${view}`)
@@ -168,7 +201,7 @@ async function checkSwitch() {
     browser = await chromium.launch(edgePath ? { executablePath: edgePath } : { channel: 'msedge' })
     const page = await browser.newPage()
     page.setDefaultTimeout(8000)
-    await mockMainAgentApi(page)
+    const api = await mockMainAgentApi(page)
     await page.goto(url)
     await page.getByText('主 Agent', { exact: true }).first().click()
     await page.locator('.ma-view-switch').waitFor()
@@ -178,7 +211,13 @@ async function checkSwitch() {
       await page.waitForTimeout(700)
       const conversation = await layoutSnapshot(page)
       const collab = await switchTo(page, '协作工作台', 'collab')
-      assertStable(conversation, collab, `${width}px 协作工作台`)
+      assertCollabStable(conversation, collab, `${width}px 协作工作台`)
+      assert.equal(collab.title, null)
+      assert.equal(collab.titleCount, 0)
+      assert.ok(
+        collab.workspace.y < conversation.workspace.y,
+        `${width}px 协作工作台未获得更多垂直空间：${conversation.workspace.y} -> ${collab.workspace.y}`,
+      )
       assert.ok(Math.abs(collab.collabToolbar.x - collab.head.x - collab.headPaddingLeft) <= 0.75)
       assert.ok(
         Math.abs(
@@ -191,6 +230,7 @@ async function checkSwitch() {
       const back = await switchTo(page, '对话', 'conversation')
       assertStable(conversation, back, `${width}px 对话`)
     }
+    assert.equal(api.detailRequests.length, 0, '协作工作台不应逐条请求主 Agent 详情')
 
     const pressed = page.locator('.ma-view-switch .lg-tab').nth(1)
     const before = await layoutSnapshot(page)
