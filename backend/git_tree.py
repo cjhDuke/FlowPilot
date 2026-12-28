@@ -4172,6 +4172,54 @@ def _named_ref(info, requested):
     return value, item["sha"]
 
 
+def _focus_branch_name(name, remotes):
+    for remote in remotes:
+        prefix = f"{remote}/"
+        if name.startswith(prefix):
+            return name[len(prefix):]
+    return name.split("/", 1)[-1]
+
+
+def _default_focus(info, main, upstreams):
+    refs = info["refs"]
+    available = {item["name"] for item in refs}
+    remotes = sorted(info.get("remotes", []), key=len, reverse=True)
+    names = []
+
+    def add(name):
+        if name in available and name not in names and len(names) < MAX_FOCUS:
+            names.append(name)
+
+    head_branch = info.get("head", {}).get("branch", "")
+    worktree_branches = []
+    for item in info.get("worktrees", []):
+        branch = item.get("branch", "")
+        if not item.get("bare") and branch and branch not in worktree_branches:
+            worktree_branches.append(branch)
+    kept = dict.fromkeys(name for name in (head_branch, *worktree_branches) if name)
+    add(main)
+    add(head_branch)
+    for branch in worktree_branches:
+        add(branch)
+
+    main_ref = next((item for item in refs if item["name"] == main), None)
+    def local_name(ref):
+        return _focus_branch_name(ref["name"], remotes) if ref["group"] == "remote" else ref["name"]
+
+    main_branch = local_name(main_ref) if main_ref else main
+    for ref in refs:
+        if ref["group"] in {"branch", "remote"} and local_name(ref) == main_branch:
+            add(ref["name"])
+
+    for branch in kept:
+        add(upstreams.get(branch, ""))
+    for ref in refs:
+        if (ref["group"] == "remote"
+                and _focus_branch_name(ref["name"], remotes) in kept):
+            add(ref["name"])
+    return names
+
+
 def _ancestor_set(base, sha, limit=8000):
     output = _text(_run(base, ["rev-list", f"--max-count={limit}", sha], check=False))
     return {line.strip() for line in output.splitlines() if line.strip()}
@@ -4197,7 +4245,47 @@ def _topology_counts(base, left, right):
     return int(counts[0]), int(counts[1])
 
 
-def topology(conn, repo=None, integration="", branch="", scope="all", branches=None):
+def _topology_relationships(base, main_sha):
+    if not main_sha:
+        return {}
+    fmt = (
+        "%(refname)\t%(objectname)\t"
+        f"%(ahead-behind:{main_sha})\t%(upstream:short)\t%(upstream:track,nobracket)"
+    )
+    result = _run(
+        base, ["for-each-ref", f"--format={fmt}", "refs/heads"],
+        check=False, env={"LC_ALL": "C"},
+    )
+    if result.returncode:
+        return {}
+    relationships = {}
+    for line in _text(result).splitlines():
+        fields = (line.split("\t") + ["", "", "", "", ""])[:5]
+        refname, sha, distance, upstream, track = fields
+        if not refname.startswith("refs/heads/"):
+            continue
+        counts = distance.split()
+        if len(counts) != 2 or not all(value.isdigit() for value in counts):
+            continue
+        ahead, behind = map(int, counts)
+        tracked = {"ahead": 0, "behind": 0}
+        for label, count in re.findall(
+            r"\b(ahead|behind)\s+(\d+)\b", track, re.IGNORECASE,
+        ):
+            tracked[label.lower()] = int(count)
+        relationships[refname[len("refs/heads/"):]] = {
+            "sha": sha,
+            "ahead": ahead,
+            "behind": behind,
+            "upstream": upstream,
+            "up_ahead": tracked["ahead"],
+            "up_behind": tracked["behind"],
+        }
+    return relationships
+
+
+def topology(conn, repo=None, integration="", branch="", scope="all", branches=None,
+             default_focus=False):
     base = _repo(repo)
     info, upstreams = _overview_with_upstreams(base)
     scope = str(scope or "all").strip()
@@ -4209,6 +4297,7 @@ def topology(conn, repo=None, integration="", branch="", scope="all", branches=N
         legacy_branch, _ = _named_ref(info, branch)
     focus, missing = [], []
     requested = [legacy_branch] if legacy_branch else []
+    main, main_sha = _integration_ref(info, integration)
     requested += [_normalize_ref(value, "关注分支") for value in list(branches or [])]
     for name in dict.fromkeys(requested):
         if any(ref["name"] == name for ref in refs):
@@ -4218,16 +4307,20 @@ def topology(conn, repo=None, integration="", branch="", scope="all", branches=N
             missing.append(name)
     if len(focus) + len(missing) > MAX_FOCUS:
         raise GitError(f"一次最多关注 {MAX_FOCUS} 个分支。")
+    if default_focus and not requested:
+        for name in _default_focus(info, main, upstreams):
+            if name not in focus:
+                focus.append(name)
     branches = refs
     local = [item for item in branches if item["group"] == "branch"]
     remote = [item for item in branches if item["group"] == "remote"]
-    main, main_sha = _integration_ref(info, integration)
+    relationships = _topology_relationships(base, main_sha) if len(local) > 1 else {}
     mainline = []
     # One reachability walk covers all remotes. Use object IDs so a ref
     # moving during the request cannot change the identity of a snapshot.
     merged_tips = set(_text(_run(base, [
         "for-each-ref", "--merged", main_sha, "--format=%(objectname)", "refs/remotes",
-    ])).splitlines())
+    ])).splitlines()) if main_sha else set()
     merged_remote_refs = [
         ref["name"] for ref in remote
         if ref["name"] != main and ref["name"].split("/", 1)[-1] != main
@@ -4237,7 +4330,7 @@ def topology(conn, repo=None, integration="", branch="", scope="all", branches=N
     output = _text(_run(base, [
         "log", "--first-parent", "--max-count=10",
         "--pretty=format:%H%x1f%h%x1f%P%x1f%an%x1f%aI%x1f%s%x1e", main,
-    ], check=False))
+    ], check=False)) if main_sha else ""
     for record in output.split("\x1e"):
         fields = record.strip("\r\n").split("\x1f")
         if len(fields) >= 6:
@@ -4262,14 +4355,24 @@ def topology(conn, repo=None, integration="", branch="", scope="all", branches=N
         index, item = entry
         name = item["name"]
         tip = item["sha"]
-        behind, ahead = _topology_counts(base, main_sha, tip)
+        relationship = relationships.get(name)
+        if relationship and relationship["sha"] == tip:
+            ahead = relationship["ahead"]
+            behind = relationship["behind"]
+        else:
+            behind, ahead = _topology_counts(base, main_sha, tip)
         merged = ahead == 0
         fork = tip if merged else _text(_run(base, ["merge-base", main_sha, tip], check=False)).strip()
         worktree = next((wt for wt in worktrees if wt.get("branch") == name), None)
         upstream = upstreams.get(name, "") if item["group"] == "branch" else ""
         up_ahead = up_behind = 0
         if upstream in tips:
-            up_ahead, up_behind = _topology_counts(base, tip, tips[upstream])
+            if (relationship and relationship["sha"] == tip
+                    and relationship["upstream"] == upstream):
+                up_ahead = relationship["up_ahead"]
+                up_behind = relationship["up_behind"]
+            else:
+                up_ahead, up_behind = _topology_counts(base, tip, tips[upstream])
         else:
             upstream = ""
         pointers = [
@@ -4322,7 +4425,8 @@ def topology(conn, repo=None, integration="", branch="", scope="all", branches=N
             continue
         kind, _ = _operation_kind(Path(path))
         worktree["operation"] = kind
-        if worktree["head"] == main_sha:
+        # Git reports an all-zero worktree HEAD before the initial commit.
+        if not main_sha or not worktree["head"].strip("0") or worktree["head"] == main_sha:
             continue
         matched_lane = lane_by_branch.get(worktree.get("branch", ""))
         if matched_lane and matched_lane["sha"] == worktree["head"]:
@@ -4355,7 +4459,7 @@ def topology(conn, repo=None, integration="", branch="", scope="all", branches=N
             "commits": [item for item in graph_data["commits"] if item["sha"] in keep],
             "truncated": graph_data["truncated"],
         }
-    if scope == "unmerged":
+    if scope == "unmerged" and main_sha:
         lanes = [lane for lane in lanes if not lane["merged"]]
         fork_points = {lane["fork"] for lane in lanes if lane["fork"]}
         main_ancestors = _ancestor_set(base, main_sha)
@@ -4463,11 +4567,13 @@ def register(app, connect):
                      integration: str = Query("", max_length=200),
                      branch: str = Query("", max_length=200),
                      branches: list[str] = Query(default=[]),
-                     scope: Literal["all", "unmerged"] = Query("all")):
+                     scope: Literal["all", "unmerged"] = Query("all"),
+                     default_focus: bool = Query(False)):
         def load():
             with connect() as conn:
                 return topology(conn, repo=repo, integration=integration,
-                                branch=branch, scope=scope, branches=branches)
+                                branch=branch, scope=scope, branches=branches,
+                                default_focus=default_focus)
         return _guard(load)
 
     @router.get("/graph")

@@ -1,5 +1,35 @@
 import {createAgentReply} from './agent-reply.js'
+import {
+  currentSubtaskStatus,
+  groupSubagentEvents,
+  groupSubtaskStatusMessages,
+  subtaskProgressSummary,
+  subtaskStatusLabel,
+  subtaskTypeLabel,
+} from './main-agents.js'
 export const conflictRunning = status => status === 'queued' || status === 'running'
+const readJson = value => {
+  if (typeof value !== 'string') return value || {}
+  try { return JSON.parse(value) } catch { return {} }
+}
+const normalizedMessages = messages => (messages || []).map(message => ({
+  ...message,
+  metadata: readJson(message.metadata),
+}))
+const normalizedEvents = events => (events || []).map(event => {
+  const data = readJson(event.data)
+  return {...event, data, actor: event.actor || data.actor || '', task_id: event.task_id || data.task_id || ''}
+})
+
+export function conflictSubtaskGroups(session = {}) {
+  const messages = normalizedMessages(session.messages)
+  const events = groupSubagentEvents(normalizedEvents(session.events))
+  return groupSubtaskStatusMessages(messages).map(group => ({
+    ...group,
+    status: currentSubtaskStatus(null, [group.latest]),
+    events: events.get(group.taskId) || [],
+  }))
+}
 
 export function conflictProgress(session, now = Date.now()) {
   if (!conflictRunning(session.status)) return ''
@@ -175,6 +205,7 @@ export function conflictTimeline(messages, events, live) {
     if (event.id && seen.has(event.id)) continue
     seen.add(event.id)
     const data = eventData(event)
+    if (data.actor === 'sub_agent' || data.subagent) continue
     if (activityKinds.has(event.kind)) {
       rows.push({id: 'action-' + event.id, created: event.created, event})
     } else if (event.kind === 'text' && event.detail?.trim() && data.stream !== 'stderr'
@@ -264,14 +295,17 @@ export function createConflictChat(React, {Button}) {
     const follow = useRef(true)
     const [expanded, setExpanded] = useState(false)
     const {messages, events} = session
+    const readableMessages = normalizedMessages(messages)
+    const subtaskGroups = conflictSubtaskGroups(session)
     const recentEvents = expanded ? events : compactConflictEvents(events).slice(-15)
     const pending = session.pending_messages || []
     const last = events.at(-1)
     const waiting = session.status === 'awaiting_acceptance'
     const history = []
-    const visible = messages.filter(message => {
+    const visible = readableMessages.filter(message => {
       if (message.role !== 'system' || !message.metadata) return true
-      const meta = typeof message.metadata === 'string' ? JSON.parse(message.metadata) : message.metadata
+      const meta = message.metadata
+      if (meta.event === 'subtask_status') return false
       if (meta.event !== 'pr_context_injected') return true
       history.push(message)
       return false
@@ -315,6 +349,31 @@ export function createConflictChat(React, {Button}) {
       message.role === 'assistant'
         ? reply(message.content)
         : h('div', {className: 'ma-message-body'}, messageBody(message)))),
+      subtaskGroups.length > 0 && h('div', {className: 'ca-subtasks', 'aria-label': '子 Agent 状态'},
+        ...subtaskGroups.map(group => {
+          const meta = group.latest?.metadata || {}
+          const status = group.status
+          const title = meta.title || '子任务'
+          const typeLabel = subtaskTypeLabel({task_type: meta.task_type, task_title: meta.task_title})
+          const executor = meta.executor_name || meta.executor_id || ''
+          const taskEvents = group.events
+          const progress = subtaskProgressSummary(status, taskEvents)
+          const failed = ['failed', 'error', 'timeout'].includes(status)
+          return h('article', {
+            key: 'subtask-' + group.key,
+            className: `ma-subtask-event ma-task-${failed ? 'failed' : status}`,
+          },
+            h('div', {className: 'ma-subtask-event-main'},
+              h('span', {className: 'ma-subtask-event-actor'}, '子 Agent'),
+              h('strong', {title}, title),
+              h('span', {className: 'ma-subtask-type', title: typeLabel}, typeLabel),
+              h('span', {className: 'ma-task-status'}, subtaskStatusLabel(status)),
+              executor && h('span', {className: 'ma-subtask-event-executor', title: executor}, executor)),
+            progress && h('div', {className: 'ma-subtask-progress', role: 'status', 'aria-live': 'polite'},
+              h('span', null, status === 'queued' ? '任务进度' : '实时进度'),
+              h('p', {title: progress}, progress)),
+            meta.error && h('p', {className: 'ca-subtask-error'}, meta.error))
+        })),
       ...pending.map(message => h('article', {
         key: 'pending-' + message.id, className: 'ma-message ma-message-user ca-pending-message',
       },

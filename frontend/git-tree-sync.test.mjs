@@ -11,6 +11,7 @@ import {
   gitTreeErrorDetail,
   ignoreCandidateFiles,
   loadTopology,
+  extendGraphPage,
   panelFocusModel,
   panelWorktrees,
   parseWorktreeDeleteConfirmation,
@@ -24,6 +25,27 @@ import {
   worktreeBatchConfirmationTokens,
   worktreeBatchDeleteConfirmations,
 } from './dist/git-tree.js'
+
+test('项目预加载与页面使用同一 Git 树模块，共享在途请求', () => {
+  const moduleUrl = file => readFileSync(new URL('./dist/' + file, import.meta.url), 'utf8')
+    .match(/from ['"](\.\/git-tree\.js[^'"]*)['"]/)[1]
+  assert.equal(moduleUrl('project-settings.js'), moduleUrl('shell.js'))
+})
+
+test('拓扑刷新后丢弃迟到的旧页并停止继续翻页', async () => {
+  let current = true, finish
+  const page = {commits: [{sha: 'first'}], truncated: true}
+  const pending = extendGraphPage(page, 'target', skip => {
+    assert.equal(skip, 1)
+    return new Promise(resolve => { finish = resolve })
+  }, () => current)
+  current = false
+  finish({commits: [{sha: 'old'}], truncated: true})
+  assert.equal(await pending, null)
+  const result = await extendGraphPage(page, 'target', async skip =>
+    ({commits: [{sha: skip === 1 ? 'second' : 'target'}], truncated: true}), () => true)
+  assert.deepEqual(result.commits.map(c => c.sha), ['first', 'second', 'target'])
+})
 
 test('Git 树视图 store 通知最新快照并忽略无变化更新', () => {
   const store = createGitViewStore()
@@ -710,7 +732,7 @@ test('topology preloading shares requests and separates repositories and focus',
     return {name: url}
   }
   preloadTopology(request, 'A')
-  await loadTopology(request, 'A', '', [], 'all')
+  await loadTopology(request, 'A', '', [], 'all', false, 'solo')
   preloadTopology(request, 'A')
   assert.equal(calls.length, 1)
   await Promise.all([
@@ -731,4 +753,17 @@ test('a superseded topology request cannot evict a newer pending refresh', async
   assert.equal(load(false), refresh)
   jobs[1]({name: 'fresh'})
   assert.deepEqual(await refresh, {name: 'fresh'})
+})
+
+test('automatic solo topology uses one server-filtered initial request', async () => {
+  const calls = []
+  const request = async url => {
+    calls.push(url)
+    return {name: url}
+  }
+  await loadTopology(request, 'D', '', [], 'all', false, 'solo')
+  assert.match(calls[0], /default_focus=1/)
+  await loadTopology(request, 'D', '', [], 'all')
+  assert.equal(calls.length, 2)
+  assert.doesNotMatch(calls[1], /default_focus=/)
 })

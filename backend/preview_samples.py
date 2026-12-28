@@ -14,7 +14,7 @@ SAMPLE_BATCH = "preview-conflict-batch-001"
 SAMPLE_SESSIONS = (
     ("preview-conflict-282", 282, 3, "failed", "失败样例 · 等待核对测试输出"),
     ("preview-conflict-274", 274, 1, "completed", "已合并样例 · 可清理工作树"),
-    ("preview-conflict-280", 280, 2, "awaiting_acceptance", "待验收样例 · 5 项测试中 4 项通过"),
+    ("preview-conflict-280", 280, 2, "failed", "修复接续样例 · 3 项检查中 2 项通过"),
 )
 
 
@@ -126,8 +126,17 @@ def _triage(number: int) -> dict:
     ]
     return {
         "status": "failed" if number == 280 else "passed",
-        "summary": "4/5 项通过，1 项阻断提交" if number == 280 else "5/5 项通过",
-        "planned": 5,
+        "summary": "2/3 项通过，1 项阻断提交" if number == 280 else "3/3 项通过",
+        "planned": len(tests),
+        "recovery": {
+            "round": 1, "prior_rounds": 2, "limit": 8, "elapsed": 38, "minutes": 90,
+            "stalled": 1, "stopped": True, "strategy": "等待确认批量删除失败原因",
+            "fixed": [tests[1]["file"]], "blocking": [tests[0]["file"]],
+            "cause": "批量删除时遗漏了被阻塞会话。",
+            "history": [{"round": 2, "attempt": 2, "strategy": "核对批次位置",
+                         "changed": True, "files": ["backend/conflict_agent.py"],
+                         "result": "已修复排序，仍需处理批量删除的失败提示。"}],
+        } if number == 280 else {},
         "selection_source": "agent",
         "selection_scope": "affected_modules",
         "selection_summary": "覆盖冲突会话排序、批量删除和 Git 树操作栏。",
@@ -204,8 +213,8 @@ def seed(connect, database) -> bool:
                        requirement_title,repo_root,worktree_path,branch,base_branch,
                        pr_number,pr_head_ref,pr_head_sha,pr_url,pr_title,pr_body,
                        pr_state,status,last_output,context_summary,created,updated,
-                       cleanup_state
-                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                       cleanup_state,context_mode
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     session_id,
                     f"preview-requirement-{number}",
@@ -226,10 +235,11 @@ def seed(connect, database) -> bool:
                     "open",
                     status,
                     f"PR #{number} 合成处理摘要：请展开提交前测试、PR 详情与工作树、仓库锁进行验收。",
-                    f"当前预览会话用于核对 PR #{number} 的排序、展开和批量删除体验。",
+                    ("用户要求：保留被阻塞会话。\n已复测：批次位置。\n最近阻断：批量删除遗漏失败提示。"
+                     if number == 280 else f"当前预览会话用于核对 PR #{number} 的排序、展开和批量删除体验。"),
                     _now(4),
                     _now(updated_offsets[session_id]),
-                    "retained",
+                    "retained", "manual_resume" if number == 280 else "",
                 ),
             )
             conn.execute(

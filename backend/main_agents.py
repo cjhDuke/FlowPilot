@@ -8,6 +8,7 @@ import os
 import platform
 import shlex
 import re
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -554,8 +555,81 @@ _TASK_GATE = threading.BoundedSemaphore(4)
 _SUBTASK_DISPATCH_LOCK = threading.RLock()
 _ACTIVE_SUBTASKS_LOCK = threading.RLock()
 _ACTIVE_SUBTASKS: dict[str, dict] = {}
+# MCP and the built-in CLI own their child threads in a separate process.
+_EXTERNAL_TOOL_TURNS: set[tuple[str, str]] = set()
+CONFLICT_PARENT_PREFIX = "conflict:"
+CONFLICT_DELIVERY_EVENT_PREFIX = "conflict-delivery-request:"
 SUBTASK_CANCELLED_ERROR = "主 Agent 已取消，子任务已中断。"
 SUBTASK_STALE_ERROR = "子任务执行线程已结束，结果未回写（可能因服务重启或执行被中断）。"
+
+
+def _is_conflict_parent(agent_id: str) -> bool:
+    return str(agent_id or "").startswith(CONFLICT_PARENT_PREFIX)
+
+
+def conflict_delivery_event_id(turn_message_id: str) -> str:
+    return CONFLICT_DELIVERY_EVENT_PREFIX + str(turn_message_id or "")
+
+
+def _delegation_parent(conn, agent_id: str) -> dict | None:
+    """Resolve either a main-agent row or a conflict session as sub-task owner."""
+    identifier = str(agent_id or "")
+    if _is_conflict_parent(identifier):
+        session_id = identifier[len(CONFLICT_PARENT_PREFIX):]
+        table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='wb_conflict_session'",
+        ).fetchone()
+        if not table:
+            return None
+        row = conn.execute(
+            "SELECT * FROM wb_conflict_session WHERE id=?",
+            (session_id,),
+        ).fetchone()
+        if not row:
+            return None
+        session = dict(row)
+        worktree = str(
+            session.get("repo_lock_cli_path")
+            or session.get("worktree_path")
+            or ""
+        )
+        title = str(
+            session.get("requirement_title")
+            or f"PR #{session.get('pr_number') or ''}"
+        )
+        return {
+            "id": identifier,
+            "agent_kind": "conflict",
+            "session_id": session_id,
+            "requirement_id": str(session.get("requirement_id") or ""),
+            "requirement_title": title,
+            "worktree_path": worktree,
+            "workspace_path": worktree,
+            "branch": str(session.get("branch") or ""),
+            "executor_kind": "cli",
+            "executor_id": str(session.get("cli_id") or ""),
+            "model": str(session.get("model") or ""),
+            "execution_mode": "code",
+            "context_packet": {
+                "requirement": {
+                    "title": title,
+                    "detail": str(
+                        session.get("pr_body")
+                        or session.get("pr_title")
+                        or "解决当前 PR 的冲突并请求交付验收。"
+                    ),
+                },
+                "workspace": {
+                    "worktree_path": worktree,
+                    "branch": str(session.get("branch") or ""),
+                },
+            },
+        }
+    row = conn.execute(
+        "SELECT * FROM wb_main_agent WHERE id=?",
+        (identifier,),
+    ).fetchone()
+    return _public_agent(row) if row else None
 
 
 def _delegation_tools() -> list[dict]:
@@ -565,7 +639,7 @@ def _delegation_tools() -> list[dict]:
             "function": {
                 "name": "delegate_task",
                 "description": (
-                    "主 Agent 可主动派发可独立验收的代码调研、功能实现或独立审查。"
+                    "父 Agent 可主动派发可独立验收的代码调研、功能实现或独立审查。"
                     "系统按 task_type 从路由表选择满足条件的执行器。派发成功后返回 task_id，"
                     "可用 wait_tasks 或 list_tasks 获取进度和结果。实现任务应是可独立交付的功能切片，"
                     "在 scope 中写清范围和验收边界。未完成子任务达到容量上限时，"
@@ -597,7 +671,7 @@ def _delegation_tools() -> list[dict]:
             "type": "function",
             "function": {
                 "name": "wait_tasks",
-                "description": "等待已派发的子任务完成，返回每个子任务的状态和结果摘要。",
+                "description": "等待当前父会话已派发的子任务完成，返回每个子任务的状态和结果摘要。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -618,7 +692,7 @@ def _delegation_tools() -> list[dict]:
             "type": "function",
             "function": {
                 "name": "list_tasks",
-                "description": "查看当前会话已派发子任务的状态和结果摘要。",
+                "description": "查看当前父会话已派发子任务的状态和结果摘要。",
                 "parameters": {"type": "object", "properties": {}},
             },
         },
@@ -1381,6 +1455,28 @@ def _default_delegation_modules() -> list[dict]:
     ]
 
 
+def _conflict_delivery_tool() -> dict:
+    return {
+        "type": "function",
+        "function": {
+            "name": "request_delivery",
+            "description": (
+                "仅在当前修复已经完成并自行验证后调用，请求 FlowPilot 在最终目录树运行项目固定门禁。"
+                "调用后结束本轮，不要运行流程中的其他命令或继续修改。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "summary": {
+                        "type": "string",
+                        "description": "改动和自行验证结果的简短摘要",
+                    },
+                },
+            },
+        },
+    }
+
+
 def _normalize_delegation_modules(
     modules: list | None,
     *,
@@ -1655,6 +1751,24 @@ def _build_cli_executor_item(agent: dict, rule: dict | None, *, executor_id: str
     return {"kind":"cli", "id":executor_id, "name":name, "description":str(agent.get("description") or ""), "version":str(agent.get("version") or ""), "base_executor_id":base_id, "base_name":str(agent.get("name") or base_id), "is_preset":is_preset, "display_name":display_name, "models":models, "recommended_models":recommended_models, "selected_model":selected_model, "effective_model":effective_model, "reasoning_effort":reasoning_effort, "reasoning_efforts":list(agent.get("reasoning_efforts") or []), "supports_reasoning_effort":bool(agent.get("supports_reasoning_effort")), "supports_third_party_api":bool(agent.get("supports_third_party_api", False)), "api_env_map":dict(agent.get("api_env_map") or {}), "api_mode":api_mode, "api_profile_id":api_profile_id, "api_profile_name":api_profile_name, "api_base_url":str((rule or {}).get("api_base_url") or "").strip(), "has_api_key":bool((rule or {}).get("api_key_cipher")), "api_key_hint":str((rule or {}).get("api_key_hint") or "").strip(), "available":bool(agent.get("installed")) and enabled and roster_enabled, "reason":"已在主 Agent 规则页停用" if not rule_fields["enabled"] else "已在团队配置中禁用" if not roster_enabled else "未安装该 CLI" if not agent.get("installed") else "", "responsibilities":roles, "worktree_access":True, "can_delegate":base_id == "flowpilot-deepseek" or harness.cli_supports_mcp(base_id), "workspace_access":{"ready":True,"mode":"cli_native","tool_id":"project_workspace","label":"CLI 原生 Harness（已统一适配）","reason":""}, "route_permissions":["readonly"] if rule_fields["main_mode"] == "readonly" else ["readonly","code"], "execution_modes":execution_modes, "supports_full_access":base_id == CODEX_EXECUTOR_ID, "strengths":profile.get("strengths") or {}, "notes":str(profile.get("notes") or ""), "capabilities":["在绑定 Worktree 中读取项目文件",("按权限编辑文件，禁止终端命令" if base_id == "flowpilot-deepseek" else "按 Harness 权限修改代码并运行命令"),"返回本次执行结果"] + (["通过结构化会话调用 FlowPilot 协作工具"] if base_id == CODEX_EXECUTOR_ID else []), "custom":bool(agent.get("custom")), "invocation":invocation, **rule_fields}
 
 
+def cli_provider_choices(conn) -> list[dict]:
+    """Identify channels by rule, even when two presets share a profile or name."""
+    choices = []
+    for (kind, executor_id), rule in _rule_map(conn).items():
+        if kind != "cli" or not rule["enabled"] or rule["api_mode"] not in ("custom", "provider"):
+            continue
+        if not (rule["api_profile_id"] or rule["api_base_url"] or rule["api_key_cipher"]):
+            continue
+        choices.append({
+            "id": "rule:" + executor_id,
+            "cli_id": _base_cli_id(executor_id, rule),
+            "name": rule["display_name"] or executor_id,
+            "mode": "third_party",
+            "legacy_id": (rule["api_profile_id"] or "main-agent") if rule["api_mode"] == "custom" else "",
+        })
+    return choices
+
+
 def cli_preset_models(conn, *, rules: dict | None = None) -> dict[str, list[str]]:
     """Group explicit preset models by their underlying CLI."""
     rules = _rule_map(conn) if rules is None else rules
@@ -1696,23 +1810,22 @@ def _cli_executors(
             profile_map=profile_map,
         )
         item["models"] = list(dict.fromkeys([*item["models"], *preset_models.get(base_id, [])]))
-        if base_id == "flowpilot-deepseek":
-            setup = conn.execute("SELECT * FROM wb_deepseek_setup WHERE id=1").fetchone()
-            if setup:
-                item.update(as_main=bool(setup["as_main"]), as_child=bool(setup["as_child"]),
-                            default_mode=setup["default_mode"])
-                if not setup["as_child"]:
-                    item["route_permissions"] = []
         results.append(item)
     for (kind, exec_id), rule in rules.items():
         base_id = str(rule.get("base_executor_id") or "").strip()
         if kind == "cli" and base_id and base_id in base_agents:
             results.append(_build_cli_executor_item(base_agents[base_id], rule, executor_id=exec_id, is_preset=True, profile_map=profile_map))
     route_models: dict[str, list[str]] = {}
+    setup = conn.execute("SELECT * FROM wb_deepseek_setup WHERE id=1").fetchone() if "flowpilot-deepseek" in base_agents else None
     for item in results:
         if item.get("kind") != "cli":
             continue
         base_id = str(item.get("base_executor_id") or item.get("id") or "")
+        if base_id == "flowpilot-deepseek" and setup:
+            item.update(as_main=bool(setup["as_main"]), as_child=bool(setup["as_child"]),
+                        default_mode=setup["default_mode"])
+            if not setup["as_child"]:
+                item["route_permissions"] = []
         models = route_models.setdefault(base_id, [])
         for model in [
             *(item.get("models") or []),
@@ -3658,7 +3771,7 @@ def _run_draft_main_agent(conn, agent: dict, rules: str, data: dict) -> str:
                 conn=conn,
                 env_overrides=env_overrides,
             )
-            if not outcome.ok and not outcome.text:
+            if not outcome.ok:
                 raise ValueError(
                     outcome.error or f"CLI 执行失败（exit_code={outcome.exit_code}）",
                 )
@@ -4397,7 +4510,7 @@ def _tool_calling_enabled(conn, agent: dict) -> bool:
     if agent.get("executor_kind") == "api":
         return _api_protocol(conn, agent.get("executor_id") or "") in ("openai", "anthropic")
     if agent.get("executor_kind") == "cli":
-        executor_id = str(agent.get("executor_id") or "")
+        executor_id = _resolve_cli_base_id(conn, str(agent.get("executor_id") or ""))
         return executor_id in (CODEX_EXECUTOR_ID, "flowpilot-deepseek") or harness.cli_supports_mcp(executor_id)
     return False
 
@@ -4808,6 +4921,29 @@ def _record_harness_event(connect, event: dict) -> None:
     data = event.get("data") or {}
     try:
         with connect() as conn:
+            if _is_conflict_parent(str(event.get("agent_id") or "")):
+                session_id = str(event["agent_id"])[len(CONFLICT_PARENT_PREFIX):]
+                child_data = dict(data) if isinstance(data, dict) else {"value": data}
+                child_data.update({
+                    "actor": str(event.get("actor") or "sub_agent"),
+                    "task_id": str(event.get("task_id") or ""),
+                    "turn_message_id": str(event.get("turn_message_id") or ""),
+                    "subagent": True,
+                })
+                conn.execute(
+                    "INSERT OR REPLACE INTO wb_conflict_event("
+                    "id,session_id,kind,title,detail,data,created) VALUES(?,?,?,?,?,?,?)",
+                    (
+                        identifier, session_id,
+                        str(event.get("kind") or "progress"),
+                        title,
+                        str(detail or "")[:4000],
+                        json.dumps(child_data, ensure_ascii=False)[:8000],
+                        str(event.get("created") or now()),
+                    ),
+                )
+                conn.commit()
+                return
             if str(event.get("kind") or "") == "image" and isinstance(data, dict):
                 row = conn.execute(
                     "SELECT id, worktree_path, requirement_id FROM wb_main_agent WHERE id=?",
@@ -5322,7 +5458,7 @@ def _resolve_api_executor(conn, agent: dict):
     return connection, api_key
 
 
-SUBAGENT_SYSTEM_RULES = """你是 FlowPilot 的子 Agent，只负责主 Agent 派发的一个子任务。
+SUBAGENT_SYSTEM_RULES = """你是 FlowPilot 的子 Agent，只负责父 Agent 派发的一个子任务。
 
 工作规则：
 1. 只处理子任务说明里的目标，不擅自扩大范围；需要修改文件时只改任务授权的文件，不提交、推送、合并或删除文件。
@@ -5397,7 +5533,35 @@ def _subtask_is_active(task_id: str) -> bool:
 def _terminate_subtask_process(proc) -> None:
     try:
         if proc is not None and getattr(proc, "poll", lambda: 0)() is None:
-            proc.kill()
+            pid = getattr(proc, "pid", None)
+            if os.name == "nt" and pid:
+                try:
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(pid)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=10,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                if getattr(proc, "poll", lambda: 0)() is None:
+                    proc.kill()
+            elif pid:
+                try:
+                    group = os.getpgid(pid)
+                    if group == pid:
+                        os.killpg(group, signal.SIGKILL)
+                    else:
+                        proc.kill()
+                except (OSError, ProcessLookupError):
+                    proc.kill()
+            else:
+                proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
     except Exception:
         pass
 
@@ -5455,6 +5619,19 @@ def _cancel_agent_subtasks(conn, agent_id: str, reason: str = SUBTASK_CANCELLED_
     return _settle_agent_subtasks(conn, agent_id, "cancelled", reason)
 
 
+def settle_conflict_subtasks(conn, agent_id: str, reason: str) -> int:
+    """Close child work after its conflict-parent turn has ended."""
+    if not _is_conflict_parent(agent_id):
+        return 0
+    table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='wb_main_agent_task'",
+    ).fetchone()
+    if not table:
+        return 0
+    _signal_agent_subtasks(agent_id)
+    return _settle_agent_subtasks(conn, agent_id, "cancelled", reason)
+
+
 def _subtask_interrupt_reason(run_status: str, error: str = "") -> str:
     if run_status == "cancelled":
         return SUBTASK_CANCELLED_ERROR
@@ -5471,6 +5648,9 @@ def reconcile_stale_subtasks(conn, agent_id: str = "") -> int:
     timestamp = now()
     changed = 0
     for row in rows:
+        with _ACTIVE_SUBTASKS_LOCK:
+            if (row["agent_id"], row["turn_message_id"]) in _EXTERNAL_TOOL_TURNS:
+                continue
         if _subtask_is_active(row["id"]):
             continue
         updated = conn.execute(
@@ -5586,24 +5766,41 @@ def _record_subtask_status(conn, agent_id: str, task: dict, status: str) -> str:
     content = f"子任务“{task.get('title') or ''}”{label} · {executor}"
     if status == "failed" and task.get("error"):
         content += f"\n{task['error']}"
-    return _insert_message(
-        conn,
-        agent_id,
-        "system",
-        content,
-        {
-            "event": "subtask_status",
-            "task_id": task.get("id") or "",
-            "title": task.get("title") or "",
-            "task_type": task.get("task_type") or "",
-            "task_title": _subtask_type_title(task.get("task_type")),
-            "status": status,
-            "executor_kind": task.get("executor_kind") or "",
-            "executor_id": task.get("executor_id") or "",
-            "executor_name": executor,
-            "error": task.get("error") or "",
-        },
-    )
+    metadata = {
+        "event": "subtask_status",
+        "task_id": task.get("id") or "",
+        "title": task.get("title") or "",
+        "task_type": task.get("task_type") or "",
+        "task_title": _subtask_type_title(task.get("task_type")),
+        "status": status,
+        "executor_kind": task.get("executor_kind") or "",
+        "executor_id": task.get("executor_id") or "",
+        "executor_name": executor,
+        "error": task.get("error") or "",
+    }
+    if _is_conflict_parent(agent_id):
+        session_id = agent_id[len(CONFLICT_PARENT_PREFIX):]
+        message_id = str(uuid4())
+        timestamp = now()
+        conn.execute(
+            "INSERT INTO wb_conflict_message(id,session_id,role,content,metadata,created) "
+            "VALUES(?,?,?,?,?,?)",
+            (
+                message_id, session_id, "system", content,
+                json.dumps(metadata, ensure_ascii=False), timestamp,
+            ),
+        )
+        conn.execute(
+            "INSERT INTO wb_conflict_event(id,session_id,kind,title,detail,data,created) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (
+                str(uuid4()), session_id, "progress",
+                "子 Agent · " + label, content,
+                json.dumps(metadata, ensure_ascii=False), timestamp,
+            ),
+        )
+        return message_id
+    return _insert_message(conn, agent_id, "system", content, metadata)
 
 
 def _subtask_limits(*instructions: str) -> tuple[int | None, bool]:
@@ -5672,21 +5869,18 @@ def _run_subtask(connect, agent_id: str, task_id: str) -> None:
                     conn.commit()
                     _record_subtask_status(conn, agent_id, task, "running")
                     conn.commit()
-                    agent_row = conn.execute(
-                        "SELECT * FROM wb_main_agent WHERE id=?", (agent_id,),
-                    ).fetchone()
-                    if not agent_row:
+                    agent = _delegation_parent(conn, agent_id)
+                    if not agent:
                         conn.execute(
                             "UPDATE wb_main_agent_task SET status='failed', error=?, finished=?, updated=? WHERE id=?",
-                            ("父主 Agent 会话不存在。", now(), now(), task_id),
+                            ("父 Agent 会话不存在。", now(), now(), task_id),
                         )
                         _record_subtask_status(
-                            conn, agent_id, {**task, "error": "父主 Agent 会话不存在。"}, "failed",
+                            conn, agent_id, {**task, "error": "父 Agent 会话不存在。"}, "failed",
                         )
                         conn.commit()
                         finalized = True
                         return
-                    agent = _public_agent(agent_row)
                     prompt = _subtask_prompt(agent, task)
                     status, result, error = "failed", "", ""
                     task_meta: dict = {}
@@ -5788,7 +5982,7 @@ def _run_subtask(connect, agent_id: str, task_id: str) -> None:
                                 "commands": outcome.commands,
                                 "file_changes": outcome.file_changes,
                             }
-                            if not outcome.ok and not outcome.text:
+                            if not outcome.ok:
                                 raise ValueError(
                                     outcome.error or f"CLI 子 Agent 退出码 {outcome.exit_code}",
                                 )
@@ -5997,11 +6191,11 @@ def _create_subtask(conn, agent: dict, turn_message_id: str, args: dict) -> dict
             "task_type": task_type,
             "task_title": str(route.get("task_title") or _subtask_type_title(task_type)),
         }
-    if agent.get("executor_id") == "flowpilot-deepseek":
-        if selected["id"] != "flowpilot-deepseek":
+    if agent.get("executor_kind") == "cli" and _resolve_cli_base_id(conn, agent["executor_id"]) == "flowpilot-deepseek":
+        if selected["kind"] != "cli" or _resolve_cli_base_id(conn, selected["id"]) != "flowpilot-deepseek":
             return {"ok": False, "error": "DeepSeek 会话只能派发给 DeepSeek 执行器。"}
-        if agent.get("execution_mode") == "readonly" and route.get("permission") != "readonly":
-            return {"ok": False, "error": "当前会话只允许派发只读任务。"}
+    if agent.get("execution_mode") == "readonly" and route.get("permission") != "readonly":
+        return {"ok": False, "error": "当前会话只允许派发只读任务。"}
     if str(route.get("permission") or "readonly") == "code" and not scope:
         return {
             "ok": False,
@@ -6297,12 +6491,57 @@ def _execute_tool(connect, agent: dict, message_id: str, name: str, raw_args: st
     if name == "update_context_notes":
         notes = str(args.get("notes") or "").strip()[:4000]
         with connect() as conn:
-            conn.execute(
-                "UPDATE wb_main_agent SET context_notes=?, updated=? WHERE id=?",
-                (notes, now(), agent["id"]),
-            )
+            if _is_conflict_parent(str(agent.get("id") or "")):
+                session_id = str(agent["id"])[len(CONFLICT_PARENT_PREFIX):]
+                conn.execute(
+                    "UPDATE wb_conflict_session SET context_summary=?, updated=? WHERE id=?",
+                    (notes, now(), session_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE wb_main_agent SET context_notes=?, updated=? WHERE id=?",
+                    (notes, now(), agent["id"]),
+                )
             conn.commit()
         return {"ok": True, "saved_chars": len(notes)}
+    if name == "request_delivery":
+        identifier = str(agent.get("id") or "")
+        if not _is_conflict_parent(identifier):
+            return {"ok": False, "error": "只有冲突处理 Agent 可以请求交付验收。"}
+        session_id = identifier[len(CONFLICT_PARENT_PREFIX):]
+        summary = str(args.get("summary") or "").strip()[:1200]
+        with connect() as conn:
+            session_exists = conn.execute(
+                "SELECT 1 FROM wb_conflict_session WHERE id=?",
+                (session_id,),
+            ).fetchone()
+            if not session_exists:
+                return {"ok": False, "error": "当前冲突处理会话不存在。"}
+            conn.execute(
+                "INSERT OR IGNORE INTO wb_conflict_event"
+                "(id,session_id,kind,title,detail,data,created) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (
+                    conflict_delivery_event_id(message_id),
+                    session_id,
+                    "delivery_request",
+                    "请求交付验收",
+                    summary or "Agent 已完成本轮修改并请求运行固定门禁。",
+                    json.dumps(
+                        {
+                            "event": "delivery_request",
+                            "turn_message_id": message_id,
+                        },
+                        ensure_ascii=False,
+                    ),
+                    now(),
+                ),
+            )
+            conn.commit()
+        return {
+            "ok": True,
+            "next": "已登记交付请求。请结束本轮，FlowPilot 将在最终目录树运行固定门禁。",
+        }
     return {"ok": False, "error": f"未知工具：{name}"}
 
 
@@ -6342,6 +6581,7 @@ def _research_dispatch(content: str) -> str:
 def _run_api_main_loop(connect, agent: dict, connection, api_key: str, dialogue: list[dict], message_id: str) -> tuple[str, dict]:
     with connect() as conn:
         tools_enabled = _tool_calling_enabled(conn, agent)
+        deepseek = agent.get("executor_kind") == "cli" and _resolve_cli_base_id(conn, agent["executor_id"]) == "flowpilot-deepseek"
         system_content = (
             DEVELOPMENT_RULES
             + f"\n\n当前运行环境：{platform.system()} ({sys.platform})\n\n"
@@ -6349,7 +6589,7 @@ def _run_api_main_loop(connect, agent: dict, connection, api_key: str, dialogue:
         )
     if tools_enabled and dialogue:
         system_content += "\n" + _research_dispatch(dialogue[-1]["content"])
-    if agent.get("executor_id") == "flowpilot-deepseek":
+    if deepseek:
         system_content += "\n不允许执行终端命令。只在绑定工作树内操作。回复先给结论，严格遵守本轮字数限制。"
     messages = [{"role": "system", "content": system_content}, *dialogue]
     extra_tools = _delegation_tools() if tools_enabled else None
@@ -6404,7 +6644,7 @@ def _run_api_main_loop(connect, agent: dict, connection, api_key: str, dialogue:
         extra_tools=extra_tools,
         extra_tool_executor=_extra_executor if tools_enabled else None,
         before_finish_check=_before_finish,
-        allow_commands=agent.get("executor_id") != "flowpilot-deepseek",
+        allow_commands=not deepseek,
         max_rounds=max(MAX_TOOL_ROUNDS, 32),
         max_tokens=4096,
     )
@@ -7123,6 +7363,10 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                     mcp_cfg_path, extra_args = harness.create_mcp_config(
                         base_cli_id, str(database), agent_id, message_id,
                     )
+                external_tools = bool(extra_args) or base_cli_id == "flowpilot-deepseek"
+                if external_tools:
+                    with _ACTIVE_SUBTASKS_LOCK:
+                        _EXTERNAL_TOOL_TURNS.add((agent_id, message_id))
                 try:
                     with connect() as cli_conn:
                         outcome = harness.run_cli_harness(
@@ -7132,7 +7376,7 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                             actor="main_agent",
                             executor_id=_resolve_cli_base_id(cli_conn, executor_id),
                             prompt=_cli_prompt(
-                                agent, cli_conn, messages, delegation_enabled=bool(extra_args),
+                                agent, cli_conn, messages, delegation_enabled=external_tools,
                             ),
                             worktree_path=worktree_path,
                             mode=agent.get("execution_mode") or "code",
@@ -7146,6 +7390,8 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                             extra_args=extra_args,
                         )
                 finally:
+                    with _ACTIVE_SUBTASKS_LOCK:
+                        _EXTERNAL_TOOL_TURNS.discard((agent_id, message_id))
                     if mcp_cfg_path:
                         try:
                             Path(mcp_cfg_path).unlink(missing_ok=True)
@@ -7153,8 +7399,18 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                             pass
                 if not outcome.ok and getattr(outcome, "metadata", {}).get("timed_out"):
                     raise TimeoutError(outcome.error)
-                if not outcome.ok and not outcome.text:
+                if not outcome.ok:
                     raise ValueError(outcome.error or f"CLI 主 Agent 执行失败（exit_code={outcome.exit_code}）")
+                if external_tools:
+                    with connect() as cli_conn:
+                        unfinished = cli_conn.execute(
+                            "SELECT 1 FROM wb_main_agent_task WHERE agent_id=? AND turn_message_id=? "
+                            "AND status IN ('queued','running') LIMIT 1", (agent_id, message_id),
+                        ).fetchone()
+                        if unfinished:
+                            reconcile_stale_subtasks(cli_conn, agent_id)
+                            cli_conn.commit()
+                            raise ValueError("CLI 已退出，仍有本轮子任务未完成，请检查子任务后重试。")
                 content = str(outcome.text or "").strip()
                 metadata = {
                     "executor_kind": "cli",
@@ -7327,7 +7583,7 @@ def _validate_selection(
     available_modes = selected.get("execution_modes") or _main_execution_modes(
         base_executor_id, execution_mode,
     )
-    if not requested_execution_mode and payload.executor_id == "flowpilot-deepseek":
+    if not requested_execution_mode and base_executor_id == "flowpilot-deepseek":
         requested_execution_mode = selected.get("default_mode", "readonly")
     if requested_execution_mode and requested_execution_mode in available_modes:
         execution_mode = requested_execution_mode

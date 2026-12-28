@@ -4,6 +4,7 @@ from fastapi.testclient import TestClient
 
 from main import create_app
 import panorama_ai
+import panorama
 import main_agents
 import kanban
 
@@ -61,6 +62,50 @@ def test_confirmation_publish_revise(client):
     assert cards[0]["id"] == updated[0]["id"] and "负库存" in updated[0]["detail"]
     act(client, "undo", 422)
     assert client.get("/api/panorama?revision=1").json()["nodes"][2]["acceptance"] == "库存减少 1"
+
+
+def test_project_agreement_precedes_analysis_and_requires_reconfirmation(client, monkeypatch):
+    api = dict(name="GET /stock", inputs="bookId", outputs="available", errors="404 保留原错误码")
+    agreement = dict(standards="日期使用 UTC", interfaces=[api])
+    first = act(client, "agreement", agreement=agreement)
+    assert not first["nodes"] and first["agreement"] == agreement
+    assert act(client, "agreement", agreement=agreement)["revision"] == first["revision"]
+    act(client, "agreement", 422, agreement=dict(agreement, interfaces=[api, api]))
+    act(client, "agreement", 422, agreement=dict(agreement, interfaces=[dict(api, errors=" ")]))
+    act(client, "agreement", 409, agreement=agreement, revision=0)
+
+    def complete(session, request, *args, **kwargs):
+        assert "GET /stock" in request[-1]["content"] and "日期使用 UTC" in request[-1]["content"]
+        raw = json.dumps(dict(reply="已拆分", nodes=tree()))
+        return {"choices": [dict(finish_reason="stop", message=dict(content=raw))]}
+
+    monkeypatch.setattr(panorama_ai, "chat_completion", complete)
+    act(client, "chat", text="图书馆")
+    act(client, "confirm", ids=["a", "b"])
+    act(client, "sync")
+    cards = client.get("/api/kanban").json()
+    assert all("日期使用 UTC" in c["detail"] and "404 保留原错误码" in c["detail"] for c in cards)
+    changed = act(client, "agreement", agreement=dict(agreement, standards="日期使用本地时区"))
+    assert changed["impacted"] == ["a", "b"]
+    assert all(n["status"] == "pending" for n in changed["nodes"][2:])
+    act(client, "sync", 422)
+    assert client.get("/api/kanban").json() == cards
+    restored = act(client, "undo")
+    assert restored["agreement"] == agreement and restored["nodes"][2]["status"] == "confirmed"
+
+
+def test_linked_cards_are_read_in_batches(client):
+    nodes = tree()
+    nodes.extend(dict(nodes[-1], id=f"x{i}") for i in range(48))
+    act(client, "edit", nodes=nodes)
+    act(client, "confirm", ids=[n["id"] for n in nodes[2:]])
+    state = act(client, "sync")
+    statements = []
+    with client.app.state.connect() as conn:
+        conn.set_trace_callback(statements.append)
+        view = panorama.view(conn, state)
+    assert len(view["cards"]) == 50
+    assert len([s for s in statements if "FROM requirement r" in s or "FROM wb_main_agent_task" in s]) <= 2
 
 
 def test_invalid_and_stale(client):

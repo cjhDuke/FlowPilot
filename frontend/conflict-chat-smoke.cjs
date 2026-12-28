@@ -107,7 +107,8 @@ async function check() {
         textareaShadow: getComputedStyle(textarea).boxShadow,
         placeholderColor: placeholder.color,
         placeholderOpacity: Number(placeholder.opacity),
-        infoTops: tops('.ca-info > details > summary'),
+        infoCards: [...document.querySelectorAll('.ca-info > details > summary')]
+          .map(el => el.getBoundingClientRect().toJSON()),
         infoMaxHeight: Math.max(...heights('.ca-info > details > summary')),
         cardSpread: spread(tops('.ca-tree-card')),
       }
@@ -116,9 +117,9 @@ async function check() {
     assert.equal(initialLayout.textareaShadow, 'none')
     assert.notEqual(initialLayout.placeholderColor, 'rgb(30, 35, 44)')
     assert.ok(initialLayout.placeholderOpacity <= .8)
-    assert.ok(initialLayout.infoTops.length > 1)
-    assert.ok(initialLayout.infoTops.every((top, i, rows) => i === 0 || top > rows[i - 1]),
-      '信息区按纵向手风琴布局排列')
+    const [prCard, lockCard] = initialLayout.infoCards
+    assert.ok(lockCard.top >= prCard.bottom, '信息区折叠面板应纵向排列且互不遮挡')
+    assert.ok(Math.abs(prCard.left - lockCard.left) < 2 && Math.abs(prCard.width - lockCard.width) < 2)
     assert.ok(initialLayout.infoMaxHeight <= 42, '折叠标题与状态文字应保持单行对齐')
     assert.ok(initialLayout.cardSpread < 2)
 
@@ -133,6 +134,21 @@ async function check() {
     assert.equal(submissions, 1)
     session.live = {text: '正在核对两个分支的搜索逻辑', phase: '分析并处理冲突', updated: new Date().toISOString()}
     await page.getByText('正在核对两个分支的搜索逻辑', {exact: true}).waitFor()
+    session.context_mode = 'manual_resume'
+    session.context_summary = '用户要求：先跑冲突回归'
+    session.triage = {
+      status: 'failed', tests: [{file: 'search', status: 'passed'}, {file: 'notice', status: 'blocked'}],
+      recovery: {round: 1, prior_rounds: 2, limit: 8, stalled: 1, elapsed: 38, minutes: 90,
+        strategy: '核对交互断言', fixed: ['search'], blocking: ['notice'],
+        history: [{attempt: 2, round: 2, changed: true, files: ['search.js'], result: '修复搜索'}]},
+    }
+    await page.getByText(/最近对话.*沿用原会话/).waitFor()
+    await page.getByText(/复测通过 1 项.*仍阻断 1 项.*此前已排查 2 轮/).waitFor()
+    await page.getByText('查看已尝试方案').click()
+    await page.getByText('search.js', {exact: true}).waitFor()
+    await page.locator('#ca-info-pr > summary').click()
+    assert.equal(await page.locator('.ca-info > details[open]').count(), 1)
+    assert.equal(await page.locator('#ca-info-tests').getAttribute('open'), null)
 
     await page.setViewportSize({width: 390, height: 844})
     await page.waitForTimeout(100)
@@ -146,6 +162,7 @@ async function check() {
     await page.locator('.fp-brand').click()
     await page.getByRole('heading', {name: '冲突合并 Agent'}).waitFor({state: 'detached'})
     session.status = 'awaiting_acceptance'
+    session.triage = {status: 'passed', tests: [{file: 'search', status: 'passed'}, {file: 'notice', status: 'passed'}]}
     delete session.live
     messages.push({id: 'message-2', role: 'assistant', content: '已解决冲突，回归通过'})
     messages.push({id: 'message-3', role: 'assistant', content: '<<<FLOWPILOT_TEST_PLAN>>>{"summary":"核对两个调用方"}<<<END_FLOWPILOT_TEST_PLAN>>>'})

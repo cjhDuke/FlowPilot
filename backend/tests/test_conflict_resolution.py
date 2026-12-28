@@ -57,7 +57,7 @@ def test_create_mcp_config_accepts_path_database(tmp_path):
         server = config["mcpServers"]["flowpilot"]
         assert server["command"] == sys.executable
         assert server["args"] == [
-            "-m", "harness.mcp_bridge",
+            "-P", "-X", "utf8", "-m", "harness.mcp_bridge",
             "--db", str(Path("C:/tmp/test.db")),
             "--agent-id", "a1", "--turn-id", "m1",
         ]
@@ -1172,7 +1172,32 @@ def _verified(client, sid, root, remote):
     with client.app.state.connect() as db:
         db.execute("UPDATE wb_conflict_session SET status='awaiting_acceptance', pr_head_sha=? WHERE id=?",
                    (tip, sid))
-        conflict_agent.triage.save(db, sid, {"status": "passed", "base": tip, "tests": []})
+        tree = conflict_agent.triage._git(root, "rev-parse", "HEAD^{tree}").strip()
+        conflict_agent.triage.save(db, sid, {"status": "skipped", "base": tip, "head": tip,
+                                            "tree": tree, "selection_source": "rule_skip", "tests": []})
+
+
+@pytest.mark.parametrize("invalid", ["manual", "missing", "timeout", "head", "tree"])
+def test_manual_acceptance_requires_current_complete_evidence(tmp_path, monkeypatch, requirement_lock_remote, invalid):
+    client = _client(tmp_path)
+    root, worktree = _repo(tmp_path)
+    req_id = _requirement(client, root, worktree)
+    sid = client.post(f"/api/workbench/conflict-agents/from-requirement/{req_id}").json()["session"]["id"]
+    _verified(client, sid, root, requirement_lock_remote)
+    with client.app.state.connect() as db:
+        report = conflict_agent.triage.load(db, sid, str(root))
+        report.update(status="passed", selection_source="agent",
+                      tests=[dict(file="test.py", status="passed", failures=[], timed_out=invalid == "timeout")])
+        if invalid in {"head", "tree"}:
+            report[invalid] = "a" * 40
+        elif invalid == "missing":
+            report["required_case_ids"] = ["test.py::test_missing"]
+        elif invalid == "manual":
+            report["status"] = "manual"
+        conflict_agent.triage.save(db, sid, report)
+    monkeypatch.setattr(github_pr, "merge_pull", lambda *a, **kw: pytest.fail("验证失效禁止合并"))
+    response = client.post(f"/api/workbench/conflict-agents/sessions/{sid}/accept", json={})
+    assert response.status_code == 409, response.text
 
 
 def test_manual_merge_pr_cleans_worktree_and_completes_requirement(tmp_path, monkeypatch, requirement_lock_remote):
@@ -1228,9 +1253,46 @@ def test_manual_merge_replaces_legacy_issue_number_with_real_pr(tmp_path, monkey
     assert requirement["status"] == "done" and requirement["pr_number"] == 36
 
 
-def test_auto_merge_config_no_longer_skips_manual_acceptance(tmp_path, monkeypatch, requirement_lock_remote):
+def test_single_pr_timeout_stops_before_delivery(tmp_path, monkeypatch, requirement_lock_remote):
     client = _client(tmp_path)
     root, worktree = _repo(tmp_path)
+    _advance_base(root)
+    req_id = _requirement(client, root, worktree)
+    prefix = "/api/workbench/conflict-agents"
+    client.put(prefix + "/config", json={"auto_commit_push": True}).raise_for_status()
+    sid = client.post(f"{prefix}/from-requirement/{req_id}").json()["session"]["id"]
+    url = f"{prefix}/sessions/{sid}"
+    client.app.state.workbench_scheduler.enqueue = lambda **job: job["runner"]()
+    monkeypatch.setattr(conflict_agent, "_build_env_overrides", lambda *args: {})
+    monkeypatch.setattr(conflict_agent, "run_cli_harness", lambda **kwargs: SimpleNamespace(
+        ok=True, text="检查完成", error="", status="completed"))
+
+    def timeout(session, report, **options):
+        tree = conflict_agent.triage._git(worktree, "write-tree").strip()
+        report.update(status="manual", tree=tree, summary="测试重试仍超时，需人工确认。",
+                      tests=[dict(file="test_api.py", status="deferred", timed_out=True, failures=[])])
+        return tree
+
+    monkeypatch.setattr(conflict_agent.triage, "verify", timeout)
+    monkeypatch.setattr(conflict_agent.triage, "commit", lambda *a, **kw: pytest.fail("超时不得进入提交"))
+    client.post(url + "/run", json={}).raise_for_status()
+    state = client.get(url).json()["session"]
+    assert state["status"] == "failed" and "测试重试仍超时" in state["last_error"]
+
+
+@pytest.mark.parametrize("change", ["none", "docs", "source", "invalid"])
+def test_auto_merge_config_no_longer_skips_manual_acceptance(tmp_path, monkeypatch, requirement_lock_remote, change):
+    client = _client(tmp_path)
+    root, worktree = _repo(tmp_path)
+    if change != "none":
+        if change == "docs":
+            (worktree / "guide.md").write_text("guide\n", encoding="utf-8")
+        else:
+            (worktree / "core.py").write_text("value = 1\n", encoding="utf-8")
+            (worktree / "test_core.py").write_text(
+                "from core import value\ndef test_value(): assert value == 1\n", encoding="utf-8")
+        _git(worktree, "add", ".")
+        _git(worktree, "commit", "-m", change)
     req_id = _requirement(client, root, worktree)
     saved = client.put("/api/workbench/conflict-agents/config", json={"auto_merge_pr": True, "auto_cleanup_worktree": True})
     assert saved.status_code == 200 and saved.json()["config"]["auto_merge_pr"] == 1
@@ -1244,11 +1306,22 @@ def test_auto_merge_config_no_longer_skips_manual_acceptance(tmp_path, monkeypat
         "base": {"ref": "main"},
     }})
     def unexpected(*args, **kwargs):
-        pytest.fail("已包含基线，不应调用 CLI、验证或提交")
+        pytest.fail("禁止启动写入 Agent 或重复提交")
 
-    monkeypatch.setattr(conflict_agent, "_build_env_overrides", unexpected)
-    monkeypatch.setattr(conflict_agent, "run_cli_harness", unexpected)
-    monkeypatch.setattr(conflict_agent.triage, "verify", unexpected)
+    selections = []
+    def select(**kwargs):
+        assert kwargs["mode"] == "readonly" and change in ("source", "invalid")
+        selections.append(kwargs["prompt"])
+        policy = conflict_agent.conflict_test_policy
+        text = policy.SELECTION_START + json.dumps({
+            "scope": "affected_modules", "summary": "验证 value 仍可导入",
+            "checks": [{"kind": "pytest", "file": "test_core.py", "selector": "test_value", "reason": "验证接口"}],
+            "coverage": [{"paths": ["core.py", "test_core.py"], "checks": ["@1"], "reason": "导入 value"}],
+        }) + policy.SELECTION_END
+        return SimpleNamespace(ok=True, text=text if change == "source" else "缺失", error="", status="completed")
+
+    monkeypatch.setattr(conflict_agent, "_build_env_overrides", lambda *args: {})
+    monkeypatch.setattr(conflict_agent, "run_cli_harness", select)
     monkeypatch.setattr(conflict_agent.triage, "commit", unexpected)
     merges = []
     monkeypatch.setattr(conflict_agent.github_pr, "merge_pull", lambda conn, number, body: merges.append(number) or {"merged": True, "worktree_cleanup": {"deleted": False}, "pull": {}})
@@ -1256,12 +1329,23 @@ def test_auto_merge_config_no_longer_skips_manual_acceptance(tmp_path, monkeypat
     response = client.post(f"/api/workbench/conflict-agents/sessions/{session['id']}/run", json={})
     assert response.status_code == 202, response.text
     assert merges == []
-    state = client.get(f"/api/workbench/conflict-agents/sessions/{session['id']}").json()["session"]
+    detail = client.get(f"/api/workbench/conflict-agents/sessions/{session['id']}").json()
+    state, report = detail["session"], detail["triage"]
+    if change == "invalid":
+        assert state["status"] == "failed" and len(selections) == 2 and not report["tests"]
+        return
+    if change == "source":
+        assert len(selections) == 1 and report["status"] == "passed", state["last_error"]
+        assert report["required_case_ids"] == ["test_core.py::test_value"]
+    else:
+        assert not selections and report["selection_source"] == "rule_skip"
     assert state["status"] == "awaiting_acceptance" and worktree.exists()
     assert state["last_output"] == "无需解决冲突" and state["pr_head_sha"] == tip
     titles = [e["title"] for e in client.get(
         f"/api/workbench/conflict-agents/sessions/{session['id']}").json()["events"]]
-    assert titles.index("正在释放仓库锁") < titles.index("已释放仓库锁") < titles.index("无需解决冲突")
+    assert titles.index("已取得远端仓库锁") < titles.index("无需解决冲突")
+    assert state["repo_lock_held"] and state["review_lock_until"]
+    assert "已释放仓库锁" not in titles
 
 
 def test_github_acceptance_status_survives_stale_issue_refresh(tmp_path, monkeypatch):
@@ -1324,8 +1408,9 @@ def test_conflict_config_context_run_and_cleanup(tmp_path, monkeypatch, requirem
     assert run.status_code == 202, run.text
     call = captured
     assert "PR 冲突标题" in call["prompt"] and "PR 描述中的验收要求" in call["prompt"]
-    assert "运行项目相关测试" in call["prompt"] and "禁止执行 git commit" in call["prompt"]
-    assert "禁止自行运行任何测试（包括 npm test、全量 pytest）或浏览器探针" in call["prompt"]
+    assert "结束本轮前自行运行与改动直接相关的验证" in call["prompt"]
+    assert "调用 request_delivery 请求 FlowPilot 运行固定门禁" in call["prompt"]
+    assert "禁止暂存、提交、推送、重置、合并或删除文件" in call["prompt"]
     assert call["model"] == "run-model" and call["reasoning_effort"] == "medium"
     assert call["env_overrides"] == {"TEST_KEY": "yes"}
     assert call["env_cfg"]["provider_id"] == "override"
@@ -1686,6 +1771,55 @@ def test_conflict_run_rejects_changed_branch_and_local_edits(tmp_path):
     _git(worktree, "commit", "-am", "local changes")
     assert client.post(url, json={}).status_code == 409
 
+def test_conflict_switch_cli_resets_settings_and_filters_non_cli(tmp_path, monkeypatch):
+    client = _client(tmp_path)
+    url = "/api/workbench/conflict-agents/config"
+    assert client.put(url, json={"cli_id": "codex", "model": "custom-model", "reasoning_effort": "xhigh",
+                                 "provider_mode": "third_party", "provider_id": "custom"}).is_success
+    catalog = {item["id"]: item for item in client.get(url).json()["clis"]}
+    assert "offline" not in catalog and "aliyun" not in catalog
+    assert catalog["flowpilot-deepseek"]["default_model"] == "deepseek-v4.1-flash"
+    assert catalog["flowpilot-deepseek"]["official_provider_name"]
+    for invalid in ({"cli_id": "offline"}, {"cli_id": "missing"}, {"cli_id": "claude", "reasoning_effort": "xhigh"},
+                    {"cli_id": "cursor", "provider_mode": "third_party"}):
+        assert client.put(url, json=invalid).status_code == 422
+    updated = client.put(url, json={"cli_id": "opencode"}).json()["config"]
+    assert updated["provider_mode"] == "official"
+    assert updated["model"] == updated["reasoning_effort"] == ""
+    with client.app.state.connect() as conn:
+        cfg = dict(updated, api_key_cipher=b"test", api_base_url="https://example.test")
+        monkeypatch.setattr(conflict_agent.key_store, "unprotect_secret", lambda *args: "fake-key")
+        assert conflict_agent._build_env_overrides(conn, "opencode", cfg) == {}
+        cfg.update(provider_mode="third_party", provider_id="custom")
+        assert conflict_agent._build_env_overrides(conn, "opencode", cfg) == {
+            "OPENAI_BASE_URL": "https://example.test", "OPENAI_API_KEY": "fake-key",
+        }
+        body = conflict_agent.BatchCreateBody(cli_id="claude")
+        assert conflict_agent._cli_selection(conn, body, cfg)["provider_mode"] == "official"
+
+
+def test_conflict_provider_is_bound_to_one_cli_preset(tmp_path, monkeypatch):
+    client = _client(tmp_path)
+    with client.app.state.connect() as conn:
+        for executor in ("claude@first", "claude@second", "opencode@third"):
+            conn.execute(
+                """INSERT INTO wb_main_agent_rule(kind,executor_id,base_executor_id,api_mode,api_base_url,updated)
+                   VALUES('cli',?,?,'custom',?,'')""",
+                (executor, executor.split("@")[0], "https://" + executor.split("@")[1] + ".example.test"),
+            )
+        choices = main_agents.cli_provider_choices(conn)
+        assert len({item["id"] for item in choices}) == 3
+        cfg = {"provider_mode": "third_party", "provider_id": "rule:claude@second"}
+        assert conflict_agent._build_env_overrides(conn, "claude", cfg) == {
+            "ANTHROPIC_BASE_URL": "https://second.example.test",
+        }
+        with pytest.raises(conflict_agent.HTTPException, match="唯一匹配"):
+            conflict_agent._build_env_overrides(conn, "opencode", cfg)
+        cfg["provider_id"] = "main-agent"
+        with pytest.raises(conflict_agent.HTTPException, match="唯一匹配"):
+            conflict_agent._build_env_overrides(conn, "claude", cfg)
+
+
 def test_conflict_models_follow_harness_catalog_and_preserve_saved_ids(tmp_path, monkeypatch):
     monkeypatch.setattr(conflict_agent.cli_agents, "_LIVE_MODEL_CACHE", {})
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
@@ -1790,10 +1924,12 @@ def test_remote_pr_batch_creates_dedicated_worktree_and_lists_session(tmp_path_f
 
     response = client.post("/api/workbench/conflict-agents/batches", json={
         "repo": str(root), "pr_numbers": [7], "instruction": "按 PR 说明处理",
+        "cli_id": "opencode", "model": "demo/review",
     })
     assert response.status_code == 202, response.text
     data = response.json()
     session = data["sessions"][0]
+    assert (session["cli_id"], session["model"]) == ("opencode", "demo/review")
     assert session["source_kind"] == "github_pr"
     assert session["pr_number"] == 7 and session["pr_head_ref"] == "feature/remote-7"
     assert session["pr_head_repo"] == "me/repo" and session["base_remote"] == "upstream"

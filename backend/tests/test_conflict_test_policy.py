@@ -83,8 +83,6 @@ def test_reconcile_selection_against_candidate_only(monkeypatch, ambiguous):
 
 
 def test_file_only_broad_plan_reports_all_missing_selectors_and_integration(monkeypatch):
-    import conflict_agent as agent
-
     files = ["backend/tests/test_main_agents.py", "backend/tests/test_attachments.py"]
     plan = {"scope": "broad", "summary": "跨模块验证", "checks": [
         {"kind": "pytest", "file": name, "name": "回归", "reason": "附件查询"}
@@ -94,11 +92,6 @@ def test_file_only_broad_plan_reports_all_missing_selectors_and_integration(monk
         policy._normalize_manifest(plan)
     for field in [*files, "selector", "integration=true"]:
         assert field in str(error.value)
-    prompt = agent._build_selection_only_prompt(
-        {}, {"required_case_ids": ["old.py::test_keep"]},
-        _facts(instructions="x" * 6800 + "命令表"), str(error.value),
-    )
-    assert '"integration":true' in prompt and "old.py::test_keep" in prompt and "命令表" in prompt
     for item in plan["checks"]:
         item.update(selector="test_attach", whole_file=True)
     with pytest.raises(ValueError, match="整文件"):
@@ -113,6 +106,62 @@ def test_file_only_broad_plan_reports_all_missing_selectors_and_integration(monk
                          "checks": ["pytest::" + name + "::test_attach" for name in files]}]
     monkeypatch.setattr(policy, "_tree_source", lambda *args: "def test_attach(): pass")
     policy.validate_selection(policy._normalize_manifest(plan), ".", "tree", _facts(candidate=set(files)))
+
+
+def test_fixed_gate_uses_project_suites_without_agent_manifest():
+    selection = policy.fixed_gate_selection({
+        "has_python": True,
+        "package_test": "node --test frontend/*.test.mjs",
+        "instructions": "pytest -q\nnpm test",
+        "required_paths": {"backend/example.py", "frontend/view.js"},
+    })
+
+    assert selection["fixed_gate"] is True
+    assert selection["scope"] == "full"
+    assert {item["id"] for item in selection["checks"]} == {
+        "suite::npm test", "suite::pytest",
+    }
+    assert set(selection["coverage"][0]["paths"]) == {
+        "backend/example.py", "frontend/view.js",
+    }
+    assert "选测清单" not in selection["summary"]
+
+
+def test_build_plan_fixed_gate_ignores_legacy_manifest(monkeypatch):
+    facts = _facts(package_test=None, package_scripts={})
+    monkeypatch.setattr(policy, "collect_facts", lambda *args: facts)
+    report = {
+        "agent_selection": {
+            "scope": "docs_only", "summary": "旧清单", "checks": [],
+            "coverage": [], "limitations": [],
+        },
+        "required_case_ids": ["stale::selector"],
+        "selection_scope": "docs_only",
+    }
+
+    plan = policy.build_plan(".", "tree", "base", [], True, report, fixed_gate=True)
+
+    assert plan["selection_source"] == "fixed_gate"
+    assert plan["scope"] == "full"
+    assert plan["required_cases"] == ["suite::pytest"]
+    assert "stale::selector" not in plan["required_cases"]
+
+
+def test_fixed_gate_skip_ignores_required_cases_from_an_earlier_tree(monkeypatch):
+    facts = _facts(
+        changed={"docs/guide.md"}, original={"docs/guide.md"},
+        candidate={"docs/guide.md"}, source_changed={"docs/guide.md"},
+        source_conflicts=set(), required_paths=set(), minimum_scope="docs_only",
+    )
+    monkeypatch.setattr(policy, "collect_facts", lambda *args: facts)
+    report = {"required_case_ids": ["suite::pytest"]}
+
+    plan = policy.build_plan(".", "tree", "base", [], True, report, fixed_gate=True)
+
+    assert plan["skip"] is True
+    assert plan["selection_source"] == "rule_skip"
+    assert plan["required_cases"] == []
+    assert "仅文档改动" in plan["summary"]
 
 
 def test_prompt_example_parses_and_dependencies_are_not_documents():
@@ -176,6 +225,23 @@ def test_cross_module_scope_requires_integration_or_suite(monkeypatch):
         policy.validate_selection(selection, ".", "tree", facts)
     check["integration"] = True
     policy.validate_selection(selection, ".", "tree", facts)
+
+
+def test_integration_check_must_cover_conflicting_modules(monkeypatch):
+    paths = {"backend/core.py", "frontend/view.js"}
+    facts = _facts(minimum_scope="integration", source_conflicts=paths, required_paths=paths)
+    monkeypatch.setattr(policy, "_check_exists", lambda *args: None)
+    unit = _pytest_case()
+    interaction = dict(_pytest_case("tests/test_flow.py::test_flow"), integration=True)
+    coverage = [{"paths": sorted(paths), "checks": [unit["id"]], "reason": "分别回归"}]
+    plan = _selection("integration", [unit, interaction], coverage)
+    with pytest.raises(ValueError, match="关联到实际"):
+        policy.validate_selection(plan, ".", "tree", facts)
+    coverage.append({"paths": ["backend/core.py"], "checks": [interaction["id"]], "reason": "接口交互"})
+    with pytest.raises(ValueError, match="frontend"):
+        policy.validate_selection(plan, ".", "tree", facts)
+    coverage[-1]["paths"].append("frontend/view.js")
+    policy.validate_selection(plan, ".", "tree", facts)
 
 
 def test_missing_tests_require_limited_build_or_static_check(monkeypatch):

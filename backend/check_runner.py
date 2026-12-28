@@ -16,6 +16,8 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 
 import worktree_env
@@ -180,7 +182,20 @@ def _safe_member(name):
                for part in p.parts)
 
 
-def _export(root, commit, destination):
+_export_batch = ContextVar("check_export_batch", default=None)
+
+
+@contextmanager
+def share_export():
+    """One immutable Git snapshot per batch. Workers always write private copies."""
+    token = _export_batch.set((threading.Lock(), {}))
+    try:
+        yield
+    finally:
+        _export_batch.reset(token)
+
+
+def _read_export(root, commit):
     import repositories
     tree = repositories._git(root, "ls-tree", "-r", "-z", "-l", "--full-tree", commit)
     entries = []
@@ -208,6 +223,28 @@ def _export(root, commit, destination):
     # (export-ignore/export-subst) can alter the commit's byte content.
     objects = repositories._git(root, "cat-file", "--batch",
                                 input_bytes=("".join(oid + "\n" for _, _, oid, _ in entries)).encode("ascii"))
+    return tuple(entries), objects
+
+
+def _export_source(root, commit):
+    batch = _export_batch.get()
+    if not batch or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", commit):
+        return _read_export(root, commit)
+    lock, cache = batch
+    key = (root, commit)
+    with lock:
+        if cache.get(key) is not None:
+            return cache[key]
+        if not cache:
+            snapshot = _read_export(root, commit)
+            # Limit retention to one small snapshot per running batch.
+            cache[key] = snapshot if len(snapshot[1]) <= 64 * 1024 * 1024 else None
+            return snapshot
+    return _read_export(root, commit)
+
+
+def _export(root, commit, destination):
+    entries, objects = _export_source(root, commit)
     cursor = 0
     for name, mode, oid, size in entries:
         line_end = objects.find(b"\n", cursor)

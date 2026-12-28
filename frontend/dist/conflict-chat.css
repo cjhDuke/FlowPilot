@@ -4,6 +4,9 @@
 .ca-chat .ma-message time { font-variant-numeric: tabular-nums }
 .ca-chat .ma-live span { white-space: normal; overflow-wrap: anywhere; line-height: 1.5 }
 .ca-chat .ma-message-system { color: #375775; border-color: #d4e2ef; background: #f1f7fc }
+.ca-subtasks { display: grid; gap: 8px; margin: 10px 0 }
+.ca-subtasks .ma-subtask-event { width: 100%; margin: 0 }
+.ca-subtask-error { margin: 6px 10px 8px; color: #a33737; font-size: 12px; white-space: pre-wrap }
 .ca-chat-log { flex-shrink: 0; margin-block: 0; font-size: 13px }
 .ca-chat-log summary { cursor: pointer }
 .ca-chat-log .ca-event { margin-top: 6px }
