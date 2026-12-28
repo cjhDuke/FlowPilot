@@ -477,6 +477,33 @@ def test_codex_recoverable_tool_error_preserves_completed_result():
     )
 
 
+def test_codex_reconnect_error_preserves_completed_result():
+    raw = "\n".join(json.dumps(item, ensure_ascii=False) for item in [
+        {"type": "thread.started", "thread_id": "thread-reconnect"},
+        {
+            "type": "error",
+            "message": "Reconnecting... 2/5 (workspace routing discovery timed out)",
+        },
+        {"type": "agent_message", "message": "已完成"},
+        {"type": "turn.completed"},
+    ])
+    parsed = cli_agents.parse_codex_output(raw)
+
+    assert parsed["completed"] is True
+    assert parsed["text"] == "已完成"
+    assert parsed["errors"] == []
+    assert any(
+        event["kind"] == "progress"
+        and event["data"].get("diagnostic") is True
+        and event["data"].get("fatal") is False
+        and event["data"].get("retry") is True
+        and event["detail"] ==
+        "Reconnecting... 2/5 (workspace routing discovery timed out)"
+        for event in parsed["events"]
+    )
+    assert not any(event["kind"] == "error" for event in parsed["events"])
+
+
 def test_execute_codex_jsonl_returns_final_text_not_raw_json(monkeypatch, tmp_path):
     import io
 
@@ -525,6 +552,121 @@ def test_execute_codex_jsonl_returns_final_text_not_raw_json(monkeypatch, tmp_pa
     assert result["structured_events"]
     assert result["stderr"] == ""
     assert not any(stream == "stderr" for stream, _line in streamed)
+
+
+def test_execute_codex_reconnect_keeps_completed_result(monkeypatch, tmp_path):
+    import io
+
+    raw = "\n".join(json.dumps(item, ensure_ascii=False) for item in [
+        {"type": "thread.started", "thread_id": "thread-reconnect"},
+        {
+            "type": "error",
+            "message": "Reconnecting... 2/5 (workspace routing discovery timed out)",
+        },
+        {"type": "agent_message", "message": "完整结论"},
+        {"type": "turn.completed", "usage": {"input_tokens": 8, "output_tokens": 2}},
+    ])
+
+    class FakeProcess:
+        stdout = io.BytesIO((raw + "\n").encode("utf-8"))
+        stderr = io.BytesIO(b"")
+        stdin = None
+        pid = 123
+        returncode = 0
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(cli_agents, "codex_adapter", None)
+    monkeypatch.setattr(cli_agents.shutil, "which", lambda _: "fake-codex")
+    monkeypatch.setattr(cli_agents.subprocess, "Popen", lambda *args, **kwargs: FakeProcess())
+
+    result = cli_agents.execute_cli_agent("codex", "prompt", str(tmp_path))
+
+    assert result["ok"] is True
+    assert result["text"] == "完整结论"
+    assert result["exit_code"] == 0
+    assert not any(event["kind"] == "error" for event in result["structured_events"])
+    assert any(
+        event["kind"] == "progress"
+        and event["data"].get("retry") is True
+        for event in result["structured_events"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("events", "returncode", "message"),
+    [
+        (
+            [
+                {"type": "error", "message": "Reconnecting... 2/5 (timed out)"},
+                {"type": "agent_message", "message": "部分结果"},
+                {"type": "turn.completed"},
+                {"type": "turn.failed", "message": "quota exceeded"},
+            ],
+            0,
+            "quota exceeded",
+        ),
+        (
+            [
+                {"type": "error", "message": "Reconnecting... 2/5 (timed out)"},
+                {"type": "agent_message", "message": "部分结果"},
+                {"type": "turn.completed"},
+            ],
+            1,
+            "code=1",
+        ),
+        (
+            [
+                {"type": "error", "message": "Reconnecting... 2/5 (timed out)"},
+                {"type": "turn.completed"},
+            ],
+            0,
+            "未返回最终结果",
+        ),
+        (
+            [
+                {"type": "error", "message": "Reconnecting... 2/5 (timed out)"},
+                {"type": "error", "message": "turn cancelled"},
+                {"type": "agent_message", "message": "部分结果"},
+                {"type": "turn.completed"},
+            ],
+            0,
+            "turn cancelled",
+        ),
+    ],
+)
+def test_execute_codex_reconnect_still_fails_without_successful_result(
+    monkeypatch, tmp_path, events, returncode, message,
+):
+    import io
+
+    raw = "\n".join(json.dumps(item, ensure_ascii=False) for item in events)
+
+    class FakeProcess:
+        stdout = io.BytesIO((raw + "\n").encode("utf-8"))
+        stderr = io.BytesIO(b"")
+        stdin = None
+        pid = 123
+
+        def __init__(self):
+            self.returncode = returncode
+
+        def wait(self, timeout=None):
+            return returncode
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(cli_agents, "codex_adapter", None)
+    monkeypatch.setattr(cli_agents.shutil, "which", lambda _: "fake-codex")
+    monkeypatch.setattr(cli_agents.subprocess, "Popen", lambda *args, **kwargs: FakeProcess())
+
+    with pytest.raises(ValueError, match=message):
+        cli_agents.execute_cli_agent("codex", "prompt", str(tmp_path))
 
 
 def test_execute_codex_explicit_error_event_fails_even_with_zero_exit(monkeypatch, tmp_path):
