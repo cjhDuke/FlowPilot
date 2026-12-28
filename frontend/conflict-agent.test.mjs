@@ -1282,6 +1282,64 @@ test('test triage distinguishes rule skip, agent selection, selection failure an
   assert.ok(userFull.includes('用户明确要求执行全量测试'))
 })
 
+test('test triage shows abnormal termination, exit code and concrete baseline state', () => {
+  const h = (tag, props, ...children) => ({
+    tag, props,
+    children: children.flatMap(child => Array.isArray(child) ? child : [child]),
+  })
+  const Triage = createConflictTestTriage({createElement: h}, 'button')
+  const reason = 'pytest 进程异常终止，退出码 -1。已保留 251 个已通过用例，自动续跑后仍异常终止。'
+  const report = {
+    status: 'manual',
+    planned: 2,
+    summary: '1 项测试进程异常终止，已保留已通过用例。',
+    selection_source: 'fixed_gate',
+    selection_scope: 'full',
+    tests: [
+      {
+        file: 'pytest', status: 'blocked', abnormal_exit: true, exit_code: -1,
+        baseline: 'not_run', timeout: 1200, elapsed_seconds: 400,
+        completed_cases: 251, passed_cases: ['backend/tests/test_a.py::test_a'],
+        reason,
+        attempts: [{
+          status: 'blocked', abnormal_exit: true, exit_code: -1,
+          timeout: 575, elapsed_seconds: 400, completed_cases: 251,
+          reason: 'pytest 进程异常终止，退出码 -1。', output: '最后输出',
+        }],
+      },
+      {
+        file: 'frontend/conflict-agent.test.mjs', status: 'blocked', interrupted: true,
+        blocked_kind: 'interrupted', baseline: 'not_run', timeout: 575,
+        elapsed_seconds: 96, completed_cases: 42,
+        reason: '验证因服务关闭中断，已保存断点，重启后可继续。',
+        attempts: [{
+          status: 'blocked', interrupted: true, timeout: 575, elapsed_seconds: 96,
+          completed_cases: 42,
+          reason: '验证因服务关闭中断，已保存断点，重启后可继续。',
+          output: '断点输出',
+        }],
+      },
+    ],
+  }
+  const walk = node => {
+    if (typeof node === 'string') return node
+    if (Array.isArray(node)) return node.map(walk).join(' ')
+    if (!node || typeof node !== 'object') return ''
+    return walk(node.children)
+  }
+  const text = walk(Triage({report, disabled: false, onFollowup() {}}))
+
+  for (const part of [
+    '进程异常终止，可续跑', '基线 未运行', '退出码 -1',
+    'pytest 进程异常终止，退出码 -1', '已保留 251 个已通过用例',
+    '第 1 次 · 进程异常终止', '最后输出',
+    '已中断，可续跑', '验证因服务关闭中断，已保存断点，重启后可继续。',
+    '第 1 次 · 已中断，可续跑', '断点输出',
+  ]) assert.ok(text.includes(part), part)
+  assert.ok(!text.includes('undefined'))
+  assert.ok(!text.includes('基线 undefined'))
+})
+
 test('会话排序按 PR 编号升序并稳定保留非 PR 会话', () => {
   const ordered = conflictSessionOrder([
     {id: 'req-a', requirement_title: '需求 A'},

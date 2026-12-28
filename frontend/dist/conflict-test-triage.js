@@ -3,7 +3,8 @@ const labels = {
   pending: '待执行', queued: '排队中', running: '运行中',
   resolving: '正在处理冲突', testing: '正在验证',
   new: '新增失败', related: '既有相关失败', unrelated: '既有无关失败',
-  missing: '无此测试文件', skipped: '未运行', repairing: '正在修复', unknown: '归属未知',
+  missing: '无此测试文件', not_run: '未运行', timeout: '超时',
+  skipped: '未运行', repairing: '正在修复', unknown: '归属未知',
 }
 const scopeLabels = {
   docs_only: '仅文档，跳过功能测试',
@@ -24,6 +25,9 @@ const selectionSourceLabels = {
 export function conflictTestStatusLabel(test) {
   if (test?.comparison?.status === 'running') return '正在对照基线'
   if (['pending', 'queued'].includes(test?.comparison?.status)) return '等待对照基线'
+  if (test?.status === 'failed') return labels.failed
+  if (test?.abnormal_exit) return '进程异常终止，可续跑'
+  if (test?.interrupted) return '已中断，可续跑'
   return test?.timed_out ? '超时，需人工确认' : labels[test?.status] || '执行中'
 }
 
@@ -43,7 +47,10 @@ export function createConflictTestTriage(React, Button) {
     return Number.isFinite(number) ? `${Number.isInteger(number) ? number : number.toFixed(1)} 秒` : ''
   }
   const statusLabel = conflictTestStatusLabel
-  const attemptStatus = attempt => attempt.timed_out ? '超时' : labels[attempt.status] || attempt.status || '执行中'
+  const attemptStatus = attempt => attempt.status === 'failed' ? labels.failed
+    : attempt.abnormal_exit ? '进程异常终止'
+    : attempt.interrupted ? '已中断，可续跑'
+    : attempt.timed_out ? '超时' : labels[attempt.status] || attempt.status || '执行中'
 
   return function ConflictTestTriage({report, disabled, onFollowup, open, onOpenChange}) {
     if (!report) return null
@@ -168,13 +175,16 @@ export function createConflictTestTriage(React, Button) {
         h('small', {className: 'ca-test-meta'}, [
           `选测原因：${test.selection_reason || '未记录'}`,
           test.blocked_kind === 'environment' && '验证环境受阻',
+          test.abnormal_exit && '进程异常终止',
+          test.interrupted && '验证已中断，可续跑',
           test.exit_code != null && `退出码 ${test.exit_code}`,
           test.timeout != null && `时限 ${seconds(test.timeout)}`,
           test.elapsed_seconds != null && `已用 ${seconds(test.elapsed_seconds)}`,
           test.completed_cases != null && `已完成 ${test.completed_cases} 个用例实例`,
           test.attempt && `第 ${test.attempt} 次尝试`,
           test.cached && '复用已通过结果',
-          test.baseline && (test.baseline === 'failed' ? '基线也失败' : `基线 ${labels[test.baseline]}`),
+          test.baseline && (test.baseline === 'failed'
+            ? '基线也失败' : `基线 ${labels[test.baseline] || test.baseline}`),
         ].filter(Boolean).join(' · ')),
         test.reason && h('small', {className: 'ca-test-reason'}, test.reason),
         test.cases?.length > 0 && h('details', {className: 'ca-required-cases'},
@@ -192,7 +202,9 @@ export function createConflictTestTriage(React, Button) {
           test.comparison.attempts?.map((attempt, index) => h('div', {key: index},
             h('small', null, `第 ${index + 1} 次 · ${seconds(attempt.elapsed_seconds)} · 已完成 ${attempt.completed_cases} 个用例实例`),
             h('pre', null, attempt.output)))),
-        test.attempts?.length > 1 && h('details', {className: 'ca-test-attempts'},
+        (test.attempts?.length > 1
+          || ((test.abnormal_exit || test.interrupted) && test.attempts?.length))
+          && h('details', {className: 'ca-test-attempts'},
           h('summary', null, `尝试记录（${test.attempts.length}）`),
           test.attempts.map((attempt, index) => h('div', {key: index, className: 'ca-test-attempt'},
             h('strong', null, `第 ${index + 1} 次 · ${attemptStatus(attempt)}`),
@@ -200,7 +212,9 @@ export function createConflictTestTriage(React, Button) {
               attempt.timeout != null && `时限 ${seconds(attempt.timeout)}`,
               attempt.elapsed_seconds != null && `已用 ${seconds(attempt.elapsed_seconds)}`,
               attempt.completed_cases != null && `已完成 ${attempt.completed_cases} 个用例实例`,
+              attempt.exit_code != null && `退出码 ${attempt.exit_code}`,
             ].filter(Boolean).join(' · ')),
+            attempt.reason && h('small', {className: 'ca-test-reason'}, attempt.reason),
             attempt.output && h('pre', null, attempt.output)))),
         test.output && h('details', {className: 'ca-test-output'},
           h('summary', null, '查看最后输出'), h('pre', null, test.output)),

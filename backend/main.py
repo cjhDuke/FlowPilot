@@ -400,6 +400,9 @@ def create_app(database, *, start_auto_sync=False):
         finally:
             if auto_sync is not None:
                 auto_sync.stop()
+            shutdown = getattr(_app.state, "shutdown_workbench", None)
+            if callable(shutdown):
+                shutdown()
 
     app = FastAPI(title="FlowPilot", version="0.4", lifespan=lifespan)
     app.state.connect = connect

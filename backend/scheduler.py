@@ -126,6 +126,7 @@ class WorkbenchScheduler:
         self._runners: dict[str, Callable[[], None]] = {}
         self._procs: dict[str, dict] = {}  # queue_id -> {pid, proc, stop_fn, reliable}
         self._active_workers: set[str] = set()
+        self._closing = False
         self._uncertain_reconciler: threading.Thread | None = None
         self._terminal_listeners: list[Callable[[dict], None]] = []
         self._terminal_callback: Callable[..., None] | None = None
@@ -138,6 +139,20 @@ class WorkbenchScheduler:
         self._terminal_thread.start()
         init_scheduler_tables(db_path)
         self.reconcile_on_startup()
+
+    def shutdown(self):
+        with self._lock:
+            self._closing = True
+
+    def wait_idle(self, timeout: float = 5.0) -> bool:
+        deadline = time.time() + max(0.0, timeout)
+        while time.time() < deadline:
+            with self._lock:
+                if not self._active_workers:
+                    return True
+            time.sleep(0.05)
+        with self._lock:
+            return not self._active_workers
 
     def add_terminal_listener(self, listener: Callable[[dict], None]):
         with self._lock:
@@ -716,6 +731,9 @@ class WorkbenchScheduler:
 
     def dispatch(self):
         import os
+        with self._lock:
+            if self._closing:
+                return
         self.reconcile_uncertain_processes()
         rejected = {}
         queue_enabled = os.environ.get("FLOWPILOT_QUEUE", "1") != "0"
