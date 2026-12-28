@@ -80,6 +80,9 @@ npm ci
 # 浏览器开发：打开终端输出的地址
 .\scripts\dev.ps1
 
+# 可选：使用独立数据库在 Agent 规则页试跑离线 CLI
+.\scripts\dev.ps1 -CliSamples
+
 # GitHub 同步验收样例（独立数据库、关闭自动同步）
 .\scripts\dev.ps1 -GithubSyncDemo restore
 .\scripts\dev.ps1 -GithubSyncDemo error

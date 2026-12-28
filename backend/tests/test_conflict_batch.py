@@ -524,8 +524,9 @@ def test_external_session_matches_cli_and_worktree_only():
     assert not ca._external_session_matches("codex|other", "codex", worktree)
 
 
+@pytest.mark.parametrize("executor", ["codex", "claude", "opencode"])
 def test_running_followup_is_queued_and_consumed_in_same_session(
-    tmp_path, monkeypatch, requirement_lock_remote,
+    tmp_path, monkeypatch, requirement_lock_remote, executor,
 ):
     client = _client(tmp_path)
     root, worktree = _repo(tmp_path)
@@ -549,7 +550,7 @@ def test_running_followup_is_queued_and_consumed_in_same_session(
 
     monkeypatch.setattr(ca.triage, "verify", stop_after_agent)
     monkeypatch.setattr(ca, "run_cli_harness", cli)
-    first = client.post(url + "/run", json={"instruction": "先处理", "cli_id": "codex"})
+    first = client.post(url + "/run", json={"instruction": "先处理", "cli_id": executor})
     assert first.status_code == 202, first.text
     assert first.json()["status"] == "queued"
     with ca._ACTIVE_LOCK:
@@ -574,6 +575,7 @@ def test_running_followup_is_queued_and_consumed_in_same_session(
     assert client.get(url).json()["session"]["pending_messages"][0]["content"] == "运行中补充"
     jobs.pop()()
     assert len(calls) == 2
+    assert all(call["executor_id"] == executor and call["mode"] == "code" for call in calls)
     assert calls[0]["resume_session_id"] == ""
     assert "先处理" in calls[0]["prompt"] and "PR 完整功能描述" in calls[0]["prompt"]
     assert calls[1]["resume_session_id"] == "thread-1"

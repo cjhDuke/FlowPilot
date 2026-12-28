@@ -144,7 +144,8 @@ def main():
             raise ValueError("会话绑定的工作树已变化。")
         messages = ma._messages(db, aid)
         if not tid:
-            if agent["execution_mode"] != args.mode or agent["executor_id"] != "flowpilot-deepseek":
+            if (agent["execution_mode"] != args.mode or agent["executor_kind"] != "cli"
+                    or ma._resolve_cli_base_id(db, agent["executor_id"]) != "flowpilot-deepseek"):
                 raise ValueError("当前主执行器或权限发生变化，请重新选择。")
         else:
             task = db.execute("SELECT * FROM wb_main_agent_task WHERE agent_id=? AND id=? AND turn_message_id=?",

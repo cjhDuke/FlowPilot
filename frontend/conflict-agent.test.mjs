@@ -4,11 +4,19 @@ import {readFileSync} from 'node:fs'
 
 import {
   createConflictAgent,
+  conflictAgentConfigForm,
   conflictBulkDeleteBlocked,
   conflictBatchStatusLabel,
   conflictCandidateUrl,
+  conflictCliDefaultModel,
+  conflictCliOfficialProviderName,
+  conflictCliSupportsThirdParty,
+  conflictCliSwitchState,
   conflictInstructionPulls,
   conflictPathHint,
+  conflictProviderChoices,
+  conflictProviderMode,
+  conflictProviderRequest,
   conflictSessionOrder,
   conflictStageLabel,
   conflictStatusLabel,
@@ -22,7 +30,14 @@ import {createConflictTestTriage, conflictTestAutoOpen} from './dist/conflict-te
 import {compactConflictEvents, conflictProgress, conflictReviewable, conflictReviewQueue, conflictSubtaskGroups, createConflictFeedback} from './dist/conflict-chat.js'
 
 // Drive component callbacks with persistent hook slots, without a browser or network.
-function batchPage(request, initialSessionId, projectRepo = 'D:/项目 A', sessionList = []) {
+function batchPage(
+  request,
+  initialSessionId,
+  projectRepo = 'D:/项目 A',
+  sessionList = [],
+  configResponse = {clis: [], providers: []},
+  handleConfigRequest = false,
+) {
   const slots = [], effects = []
   let index, tree
   const React = {
@@ -43,7 +58,10 @@ function batchPage(request, initialSessionId, projectRepo = 'D:/项目 A', sessi
     },
   }
   const Page = createConflictAgent(React, {Button: 'button'}, 'select', async (path, options) => {
-    if (path.endsWith('/config')) return {clis: [], providers: []}
+    if (path.endsWith('/config')) {
+      if (!options?.method) return configResponse
+      if (!handleConfigRequest) return {config: configResponse.config}
+    }
     return request(path, options)
   })
   function walk(node) {
@@ -67,6 +85,7 @@ function batchPage(request, initialSessionId, projectRepo = 'D:/项目 A', sessi
       render()
     },
     input: value => tree.find(n => n.tag === 'input' && (n.props.value === value || n.props.type === value)).props,
+    choice: label => tree.find(n => n.tag === 'select' && n.props?.['aria-label'] === label)?.props,
     button: text => tree.find(n => n.tag === 'button' && n.children.includes(text))?.props,
     nodes: () => tree,
     text: () => tree.flatMap(n => n.children).filter(s => typeof s === 'string').join(' '),
@@ -1674,4 +1693,258 @@ test('等待实际 CI 时展示可续查入口', async t => {
   t.after(page.close)
   await page.draw()
   assert.match(page.text(), /继续核对 CI/)
+})
+
+test('CLI 能力字段兼容旧配置并约束官方与第三方供应商', () => {
+  assert.equal(conflictCliSupportsThirdParty({id: 'legacy'}), true)
+  assert.equal(conflictCliSupportsThirdParty({id: 'official-only', supports_third_party_api: false}), false)
+  assert.equal(conflictCliDefaultModel({id: 'flowpilot-deepseek'}), 'deepseek-v4.1-flash')
+  assert.equal(conflictCliDefaultModel({id: 'generic', default_model: 'generic-model'}), 'generic-model')
+  assert.equal(conflictCliOfficialProviderName({id: 'flowpilot-deepseek'}), '百炼 · 使用已绑定密钥')
+  assert.equal(
+    conflictCliOfficialProviderName({id: 'generic', official_provider_name: '企业官方登录'}),
+    '企业官方登录',
+  )
+  assert.equal(conflictProviderMode({provider_mode: 'third_party'}), 'third_party')
+  assert.equal(conflictProviderMode({mode: 'third_party'}), 'third_party')
+  assert.equal(conflictProviderMode({provider_mode: 'official'}, 'third_party'), 'official')
+
+  const providers = [
+    {id: 'official', name: '官方默认', mode: 'official'},
+    {id: 'custom', name: '自定义', provider_mode: 'third_party'},
+  ]
+  const officialOnly = {
+    id: 'official-only', supports_third_party_api: false, official_provider_name: '仅官方',
+  }
+  assert.deepEqual(conflictProviderChoices(providers, officialOnly).map(item => item.id), ['official'])
+  assert.equal(conflictProviderChoices(providers, officialOnly)[0].name, '仅官方')
+  assert.equal(conflictProviderChoices(providers, {supports_third_party_api: true}).length, 2)
+  const scoped = [...providers, {id: 'rule:cli-b@local', cli_id: 'cli-b', mode: 'third_party'}]
+  assert.equal(conflictProviderChoices(scoped, {id: 'cli-a'}).length, 2)
+  assert.equal(conflictProviderChoices(scoped, {id: 'cli-b'}).length, 3)
+  assert.deepEqual(
+    conflictProviderRequest(officialOnly, providers[1]),
+    {provider_mode: 'official', provider_id: 'official'},
+  )
+  assert.deepEqual(
+    conflictProviderRequest({supports_third_party_api: true}, providers[1]),
+    {provider_mode: 'third_party', provider_id: 'custom'},
+  )
+})
+
+test('配置加载保留同 CLI 自定义模型并清理错配或不受支持的选项', () => {
+  const providers = [
+    {id: 'official', name: '官方默认', mode: 'official'},
+    {id: 'custom', name: '自定义', provider_mode: 'third_party'},
+  ]
+  const custom = conflictAgentConfigForm({
+    config: {
+      cli_id: 'cli-a', provider_id: 'custom', provider_mode: 'third_party',
+      model: 'user-custom-model', reasoning_effort: 'high', api_base_url: 'https://api.example.test/v1',
+    },
+    clis: [{
+      id: 'cli-a', default_model: 'cli-a-default', supports_third_party_api: true,
+      reasoning_efforts: ['high'], models: ['known-model'],
+    }],
+    providers,
+  })
+  assert.deepEqual(custom, {
+    cli: 'cli-a', provider: 'custom', providerMode: 'third_party',
+    model: 'user-custom-model', effort: 'high', baseUrl: 'https://api.example.test/v1',
+  })
+
+  const reset = conflictAgentConfigForm({
+    config: {
+      cli_id: 'removed-cli', provider_id: 'custom', provider_mode: 'third_party',
+      model: 'stale-model', reasoning_effort: 'max', api_base_url: 'https://stale.example.test',
+    },
+    clis: [{
+      id: 'official-only', default_model: 'official-model', official_provider_name: '仅官方',
+      supports_third_party_api: false, reasoning_efforts: ['low'], models: ['official-model'],
+    }],
+    providers,
+  })
+  assert.deepEqual(reset, {
+    cli: 'official-only', provider: 'official', providerMode: 'official',
+    model: 'official-model', effort: '', baseUrl: '',
+  })
+  assert.deepEqual(
+    conflictCliSwitchState({id: 'target', default_model: 'target-model'}, providers),
+    {provider: 'official', providerMode: 'official', model: 'target-model', effort: ''},
+  )
+})
+
+test('加载官方专用 CLI 时清除第三方残留，保存不提交地址与密钥', async t => {
+  const saved = []
+  const configResponse = {
+    config: {
+      cli_id: 'previous-cli', provider_id: 'custom', provider_mode: 'third_party',
+      model: 'stale-model', reasoning_effort: 'max', api_base_url: 'https://stale.example.test',
+      auto_test: true, auto_commit_push: true,
+    },
+    clis: [{
+      id: 'official-only', name: '仅官方 CLI', default_model: 'official-model',
+      official_provider_name: '企业官方登录', supports_third_party_api: false,
+      reasoning_efforts: ['low'], models: ['official-model'],
+    }],
+    providers: [
+      {id: 'official', name: '官方默认', mode: 'official'},
+      {id: 'custom', name: '自定义第三方', provider_mode: 'third_party'},
+    ],
+  }
+  const page = batchPage((path, options) => {
+    if (path === '/conflict-agents/config' && options?.method === 'PUT') {
+      saved.push(JSON.parse(options.body))
+      return {config: configResponse.config}
+    }
+    return {}
+  }, '', 'D:/项目 A', [], configResponse, true)
+  t.after(page.close)
+  await page.draw()
+  await page.button('执行器配置').onClick()
+  await page.draw()
+
+  assert.equal(page.choice('模型').value, 'official-model')
+  assert.equal(page.choice('思考强度').value, '')
+  assert.deepEqual(page.choice('供应商').items.map(item => item.value), ['official'])
+  assert.equal(page.choice('供应商').value, 'official')
+  assert.equal(page.choice('供应商').items[0].label, '企业官方登录')
+  assert.equal(page.nodes().some(node => node.props?.placeholder === 'Base URL'), false)
+  await page.button('保存配置').onClick()
+
+  assert.equal(saved.length, 1)
+  assert.equal(saved[0].provider_mode, 'official')
+  assert.equal(saved[0].provider_id, 'official')
+  assert.equal(saved[0].model, 'official-model')
+  assert.equal(saved[0].reasoning_effort, '')
+  assert.equal('api_base_url' in saved[0], false)
+  assert.equal('api_key' in saved[0], false)
+  assert.equal('clear_api_key' in saved[0], false)
+})
+
+test('切换 CLI 不带走旧模型和思考强度，遇到官方专用 CLI 时回到官方供应商', async t => {
+  const providers = [
+    {id: 'official', name: '官方默认', mode: 'official'},
+    {id: 'custom', name: '自定义第三方', provider_mode: 'third_party'},
+  ]
+  const configResponse = {
+    config: {
+      cli_id: 'cli-a', provider_id: 'custom', provider_mode: 'third_party',
+      model: 'shared-old-model', reasoning_effort: 'high', api_base_url: 'https://api.example.test',
+    },
+    clis: [
+      {id: 'cli-a', name: 'CLI A', default_model: 'a-default',
+        supports_third_party_api: true, reasoning_efforts: ['high'], models: ['shared-old-model']},
+      {id: 'cli-b', name: 'CLI B', default_model: 'b-default',
+        supports_third_party_api: true, reasoning_efforts: ['high'], models: ['shared-old-model']},
+      {id: 'cli-c', name: 'CLI C', default_model: 'c-default', official_provider_name: 'CLI C 官方',
+        supports_third_party_api: false, reasoning_efforts: ['high'], models: ['shared-old-model']},
+    ],
+    providers,
+  }
+  const page = batchPage(() => ({}), '', '', [], configResponse)
+  t.after(page.close)
+  await page.draw()
+  await page.button('执行器配置').onClick()
+  await page.draw()
+  assert.equal(page.choice('模型').value, 'shared-old-model')
+  assert.equal(page.choice('思考强度').value, 'high')
+  assert.equal(page.choice('供应商').value, 'custom')
+
+  page.choice('本地 CLI').onValueChange('cli-b')
+  await page.draw()
+  assert.equal(page.choice('模型').value, 'b-default')
+  assert.equal(page.choice('思考强度').value, '')
+  assert.equal(page.choice('供应商').value, 'official')
+
+  page.choice('本地 CLI').onValueChange('cli-c')
+  await page.draw()
+  assert.equal(page.choice('模型').value, 'c-default')
+  assert.equal(page.choice('思考强度').value, '')
+  assert.deepEqual(page.choice('供应商').items.map(item => item.value), ['official'])
+  assert.equal(page.choice('供应商').value, 'official')
+  assert.equal(page.choice('供应商').items[0].label, 'CLI C 官方')
+  assert.equal(page.nodes().some(node => node.props?.placeholder === 'Base URL'), false)
+})
+
+test('保存与创建批次使用一致的 provider_mode 和 provider_id', async t => {
+  const sent = []
+  const configResponse = {
+    config: {
+      cli_id: 'cli-a', provider_id: 'custom', provider_mode: 'third_party', model: 'a-default',
+      auto_test: true, auto_commit_push: true,
+    },
+    clis: [{
+      id: 'cli-a', name: 'CLI A', default_model: 'a-default',
+      supports_third_party_api: true, reasoning_efforts: ['high'], models: ['a-default'],
+    }],
+    providers: [
+      {id: 'official', name: '官方默认', mode: 'official'},
+      {id: 'custom', name: '自定义第三方', provider_mode: 'third_party'},
+    ],
+  }
+  const page = batchPage((path, options) => {
+    if (path === '/conflict-agents/config' && options?.method === 'PUT') {
+      sent.push(JSON.parse(options.body))
+      return {config: configResponse.config}
+    }
+    if (path.startsWith('/conflict-agents/pulls?')) return {pulls: [{
+      number: 4, state: 'open', base: {ref: 'main'}, head: {sha: 'head-4', ref: 'feature-4'},
+    }]}
+    if (path === '/conflict-agents/batches' && options?.method === 'POST') {
+      sent.push(JSON.parse(options.body))
+      return {}
+    }
+    return {}
+  }, '', 'D:/项目 A', [], configResponse, true)
+  t.after(page.close)
+  await page.draw()
+  await page.button('同步远端开放 PR').onClick()
+  await page.draw()
+  page.input('checkbox').onChange({target: {checked: true}})
+  await page.draw()
+  await page.button('开始批量处理').onClick()
+
+  assert.equal(sent.length, 2)
+  for (const body of sent) {
+    assert.equal(body.provider_mode, 'third_party')
+    assert.equal(body.provider_id, 'custom')
+  }
+})
+
+test('运行冲突处理使用与保存一致的 provider_mode 和 provider_id', async t => {
+  const runs = []
+  const configResponse = {
+    config: {
+      cli_id: 'cli-a', provider_id: 'custom', provider_mode: 'third_party', model: 'a-default',
+    },
+    clis: [{
+      id: 'cli-a', name: 'CLI A', default_model: 'a-default',
+      supports_third_party_api: true, reasoning_efforts: ['high'], models: ['a-default'],
+    }],
+    providers: [
+      {id: 'official', name: '官方默认', mode: 'official'},
+      {id: 'custom', name: '自定义第三方', provider_mode: 'third_party'},
+    ],
+  }
+  const page = batchPage((path, options) => {
+    if (path === '/conflict-agents/sessions/one') {
+      return {session: {
+        id: 'one', pr_number: 4, status: 'ready', batch_summary: [], events: [], messages: [],
+      }}
+    }
+    if (path === '/conflict-agents/sessions/one/run' && options?.method === 'POST') {
+      runs.push(JSON.parse(options.body))
+      return {status: 'running', events: [], pending_messages: []}
+    }
+    return {}
+  }, 'one', '', [{id: 'one', pr_number: 4, status: 'ready'}], configResponse)
+  t.after(page.close)
+  await page.draw()
+  const chat = page.nodes().find(node => node.props?.onRun && node.props?.onDraft)
+  await chat.props.onRun()
+
+  assert.equal(runs.length, 1)
+  assert.equal(runs[0].provider_mode, 'third_party')
+  assert.equal(runs[0].provider_id, 'custom')
 })

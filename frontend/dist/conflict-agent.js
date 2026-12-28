@@ -274,6 +274,97 @@ const actions = {
   terminated: ['resume'],
 }
 
+export function conflictCliSupportsThirdParty(cli) {
+  return cli?.supports_third_party_api !== false
+}
+
+export function conflictCliDefaultModel(cli) {
+  const fallback = cli?.id === 'flowpilot-deepseek' ? 'deepseek-v4.1-flash' : ''
+  return String(cli?.default_model ?? fallback)
+}
+
+export function conflictCliOfficialProviderName(cli) {
+  return String(cli?.official_provider_name || '').trim()
+    || (cli?.id === 'flowpilot-deepseek' ? '百炼 · 使用已绑定密钥' : '')
+}
+
+export function conflictProviderMode(provider, fallback = 'official') {
+  return provider?.mode || provider?.provider_mode || fallback
+}
+
+export function conflictProviderChoices(providers, cli) {
+  const values = (providers || []).filter(item => !item.cli_id || item.cli_id === cli?.id)
+  const official = values.find(item => item.id === 'official')
+    || values.find(item => conflictProviderMode(item) === 'official')
+    || {id: 'official', name: '官方默认（本机 CLI 登录/配置）', mode: 'official'}
+  const choices = conflictCliSupportsThirdParty(cli)
+    ? (values.includes(official) ? values : [official, ...values])
+    : [official]
+  const officialName = conflictCliOfficialProviderName(cli)
+  return choices.map(item => item.id === 'official' && officialName
+    ? {...item, name: officialName}
+    : item)
+}
+
+export function conflictProviderForCli(providers, cli, providerId = '', providerMode = '') {
+  const choices = conflictProviderChoices(providers, cli)
+  const requestedId = String(providerId || '')
+  if (requestedId) {
+    const matched = choices.find(item => item.id === requestedId)
+    if (matched) return matched
+    const legacy = choices.filter(item => item.legacy_id === requestedId)
+    if (legacy.length === 1) return legacy[0]
+    return choices.find(item => item.id === 'official') || choices[0]
+  }
+  const requestedMode = providerMode || 'official'
+  return choices.find(item => conflictProviderMode(item) === requestedMode)
+    || choices.find(item => item.id === 'official')
+    || choices[0]
+}
+
+export function conflictProviderRequest(cli, provider) {
+  const mode = conflictCliSupportsThirdParty(cli)
+    ? conflictProviderMode(provider)
+    : 'official'
+  return {
+    provider_mode: mode,
+    provider_id: mode === 'third_party' ? provider?.id || 'custom' : 'official',
+  }
+}
+
+export function conflictAgentConfigForm(response) {
+  const cfg = response?.config || {}
+  const clis = response?.clis || []
+  const selected = clis.find(item => item.id === cfg.cli_id) || clis[0] || null
+  const cliId = selected?.id || cfg.cli_id || ''
+  const sameSavedCli = Boolean(selected && cfg.cli_id === selected.id)
+  const provider = conflictProviderForCli(
+    response?.providers, selected, sameSavedCli ? cfg.provider_id : '', sameSavedCli ? cfg.provider_mode : ''
+  )
+  const providerMode = conflictProviderMode(provider)
+  const allowedEfforts = selected?.reasoning_efforts
+  const effortSupported = !Array.isArray(allowedEfforts)
+    || (cfg.reasoning_effort && allowedEfforts.includes(cfg.reasoning_effort))
+  return {
+    cli: cliId,
+    provider: provider.id || 'official',
+    providerMode,
+    model: sameSavedCli ? String(cfg.model || '') : conflictCliDefaultModel(selected),
+    effort: effortSupported ? cfg.reasoning_effort || '' : '',
+    baseUrl: providerMode === 'third_party' ? cfg.api_base_url || '' : '',
+  }
+}
+
+export function conflictCliSwitchState(cli, providers) {
+  const provider = conflictProviderForCli(providers, cli)
+  return {
+    provider: provider.id || 'official',
+    providerMode: conflictProviderMode(provider),
+    model: conflictCliDefaultModel(cli),
+    effort: '',
+  }
+}
+
 export function prHeadLabel(pull) {
   const head = pull?.head || {}
   const base = pull?.base || {}
@@ -396,7 +487,9 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
     const [reason, setReason] = useState('')
     const [followupBusy, setFollowupBusy] = useState(false)
     const currentCli = config.clis?.find(item => item.id === cli) || config.clis?.[0]
-    const currentProvider = config.providers?.find(item => item.id === provider) || config.providers?.[0]
+    const providerChoices = conflictProviderChoices(config.providers, currentCli)
+    const currentProvider = conflictProviderForCli(config.providers, currentCli, provider)
+    const providerRequest = conflictProviderRequest(currentCli, currentProvider)
 
     const load = async (id, reveal = false, followBatch = false) => {
       const version = ++selection.current
@@ -498,7 +591,31 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       setRefreshing(true)
       try {
         const next = await request('/conflict-agents/config')
-        setConfig(prev => ({...prev, clis: next.clis}))
+        const clis = next.clis || []
+        const selected = clis.find(item => item.id === cli) || clis[0] || null
+        setConfig(prev => ({...prev, clis, providers: next.providers || prev.providers}))
+        if (selected?.id && selected.id !== cli) {
+          const switched = conflictCliSwitchState(selected, next.providers || config.providers)
+          setCli(selected.id)
+          setProvider(switched.provider)
+          setModel(switched.model)
+          setEffort(switched.effort)
+          if (switched.providerMode !== 'third_party') {
+            setBaseUrl('')
+            setApiKey('')
+            setClearKey(false)
+          }
+        } else if (selected) {
+          const nextProvider = conflictProviderForCli(
+            next.providers || config.providers, selected, currentProvider?.id, providerRequest.provider_mode
+          )
+          setProvider(nextProvider.id)
+          if (conflictProviderMode(nextProvider) !== 'third_party') {
+            setApiKey('')
+            setClearKey(false)
+          }
+          if (effort && !(selected.reasoning_efforts || []).includes(effort)) setEffort('')
+        }
         setNotice('模型列表已刷新')
         setTimeout(() => setNotice(''), 2500)
         setError('')
@@ -516,12 +633,15 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
     useEffect(() => {
       request('/conflict-agents/config').then(c => {
         const cfg = c.config || {}
+        const form = conflictAgentConfigForm(c)
         setConfig(c)
-        setCli(cfg.cli_id || c.clis?.[0]?.id || '')
-        setProvider(cfg.provider_id || (cfg.provider_mode === 'official' ? 'official' : 'custom'))
-        setModel(cfg.model || '')
-        setEffort(cfg.reasoning_effort || '')
-        setBaseUrl(cfg.api_base_url || '')
+        setCli(form.cli)
+        setProvider(form.provider)
+        setModel(form.model)
+        setEffort(form.effort)
+        setBaseUrl(form.baseUrl)
+        setApiKey('')
+        setClearKey(false)
         setAutoTest(cfg.auto_test ?? true)
         setAutoPush(cfg.auto_commit_push ?? true)
         setReviewLockMinutes(cfg.review_lock_minutes ?? 10)
@@ -616,12 +736,9 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       setError('')
       const body = {
         cli_id: cli,
-        provider_mode: currentProvider?.mode || currentProvider?.provider_mode || 'official',
-        provider_id: provider,
+        ...providerRequest,
         model,
         reasoning_effort: effort,
-        api_base_url: baseUrl,
-        clear_api_key: clearKey,
         auto_test: autoTest,
         auto_commit_push: autoPush,
         review_lock_minutes: reviewLockMinutes,
@@ -630,7 +747,11 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
         auto_cleanup_worktree: autoCleanup,
         auto_merge_pr: false,
       }
-      if (apiKey) body.api_key = apiKey
+      if (providerRequest.provider_id === 'custom') {
+        body.api_base_url = baseUrl
+        body.clear_api_key = clearKey
+        if (apiKey) body.api_key = apiKey
+      }
       const res = await request('/conflict-agents/config', {
         method: 'PUT',
         body: JSON.stringify(body),
@@ -700,8 +821,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
             expected_heads: expectedHeads,
             auto_cleanup_worktree: cleanupEnabled,
             cli_id: cli,
-            provider_mode: currentProvider?.mode || currentProvider?.provider_mode || 'official',
-            provider_id: provider,
+            ...providerRequest,
             model,
             reasoning_effort: effort,
             watch_new_prs: watchNewPrs,
@@ -893,8 +1013,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
           method: 'POST',
           body: JSON.stringify({
             cli_id: cli,
-            provider_mode: currentProvider?.mode || 'official',
-            provider_id: provider,
+            ...providerRequest,
             model,
             reasoning_effort: effort,
             instruction,
@@ -1390,13 +1509,27 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
     const options = rows => (rows || []).map(item => ({value: item.id, label: item.name}))
     const changeCli = value => {
       const next = config.clis.find(item => item.id === value)
+      const switched = conflictCliSwitchState(next, config.providers)
       setCli(value)
       setManual(false)
-      if (value === 'flowpilot-deepseek') {
-        setProvider('official')
-        setModel('deepseek-v4.1-flash')
-      } else if (!next?.models?.includes(model)) setModel('')
-      if (!next?.reasoning_efforts?.includes(effort)) setEffort('')
+      setProvider(switched.provider)
+      setModel(switched.model)
+      setEffort(switched.effort)
+      if (switched.providerMode !== 'third_party') {
+        setBaseUrl('')
+        setApiKey('')
+        setClearKey(false)
+      }
+    }
+    const changeProvider = value => {
+      setProvider(value)
+      const next = providerChoices.find(item => item.id === value)
+      if (next?.id === 'custom') {
+        setBaseUrl(config.config?.api_base_url || '')
+      } else {
+        setApiKey('')
+        setClearKey(false)
+      }
     }
     const models = [...new Set([...(currentCli?.models || []), model].filter(Boolean))]
     const field = (label, items, value, onValueChange) => h(
@@ -1618,8 +1751,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
         h('div', {className: 'ca-config'},
         h('div', {className: 'ca-config-grid'},
           field('本地 CLI', options(config.clis), cli, changeCli),
-          field('供应商', options(config.providers.map(item => cli === 'flowpilot-deepseek' && item.id === 'official'
-            ? {...item, name:'百炼 · 使用已绑定密钥'} : item)), provider, setProvider),
+          field('供应商', options(providerChoices), currentProvider?.id || provider, changeProvider),
           modelField,
           field('思考强度', [
             {value: '', label: '默认'},
@@ -1634,7 +1766,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
           field('等待验收时保留仓库锁', [...new Set([0, 5, 10, 15, 30, 60, 120, reviewLockMinutes])]
             .sort((a, b) => a - b).map(n => ({value: String(n), label: n ? n + ' 分钟' : '立即释放'})),
             String(reviewLockMinutes), value => setReviewLockMinutes(Number(value)))),
-        (currentProvider?.mode === 'third_party' || currentProvider?.provider_mode === 'third_party')
+        providerRequest.provider_id === 'custom'
           && h('div', {className: 'ca-credentials'},
             h('input', {
               placeholder: 'Base URL', value: baseUrl,

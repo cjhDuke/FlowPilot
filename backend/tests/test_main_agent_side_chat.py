@@ -206,7 +206,7 @@ def test_side_chat_can_retry_after_runtime_error_without_partial_messages(side_c
     def fail(**kwargs):
         return harness.HarnessResult(
             ok=False,
-            text="",
+            text="中断前的部分输出",
             status="failed",
             exit_code=1,
             error="执行失败，api_key=private-value",

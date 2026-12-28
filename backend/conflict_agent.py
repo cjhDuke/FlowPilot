@@ -786,7 +786,9 @@ def _parse_claude_stream_line(line: str):
 def _cli_output(cli, outcome, events):
     """Normalize captured harness events and return the unabridged session reply."""
     text = outcome.text or ""
-    if cli == "codex" and not getattr(outcome, "metadata", {}).get("structured"):
+    if (getattr(outcome, "metadata", {}) or {}).get("structured"):
+        return text or outcome.error or ""
+    if cli == "codex":
         parsed = cli_agents.parse_codex_output(text)
         if parsed["structured"]:
             events.extend(aggregate_cli_events(parsed["events"]))
@@ -930,19 +932,39 @@ def cleanup_worktree_for_branch(repo_root, branch="", worktree_path="", *, conn=
     return {"deleted": True, "path": str(target)}
 
 
+def _cli_selection(conn, body, cfg, session=None):
+    """Only inherit settings from the requested CLI. Empty model means CLI default."""
+    session = session or {}
+    cli = body.cli_id or session.get("cli_id") or cfg["cli_id"]
+    definition = next((a for a in cli_agents.BUILTIN_AGENTS if a["id"] == cli), None)
+    if definition is None:
+        if not cli_agents.is_valid_executor(cli, conn):
+            raise HTTPException(422, "未找到所选 CLI 执行器。")
+        definition = {"category": "cli", "supports_third_party_api": True}
+    if definition["category"] != "cli":
+        raise HTTPException(422, "冲突处理必须使用 CLI 执行器。")
+    defaults = session if session.get("cli_id") == cli else cfg if cfg.get("cli_id") == cli else {}
+    model = body.model if body.model is not None else defaults.get("model", definition.get("default_model", ""))
+    effort = body.reasoning_effort if body.reasoning_effort is not None else defaults.get("reasoning_effort", "")
+    if effort and "reasoning_efforts" in definition and effort not in definition["reasoning_efforts"]:
+        raise HTTPException(422, "当前 CLI 不支持所选思考强度。")
+    mode = body.provider_mode or defaults.get("provider_mode") or "official"
+    if mode not in ("official", "third_party"):
+        raise HTTPException(422, "未知的 CLI 供应商模式。")
+    provider = body.provider_id or defaults.get("provider_id") or ""
+    if mode == "official":
+        provider = "official"
+    elif not definition.get("supports_third_party_api"):
+        raise HTTPException(422, "当前 CLI 不支持第三方渠道。")
+    elif not provider or provider == "official":
+        provider = "custom"
+    return dict(cli_id=cli, model=model, reasoning_effort=effort, provider_mode=mode, provider_id=provider)
+
+
 def _build_env_overrides(conn, cli_id, cfg):
-    agent = next((a for a in cli_agents.BUILTIN_AGENTS if a["id"] == cli_id), {})
-    mapping = agent.get("api_env_map") or {}
-    if not mapping:
-        return {}
-    base, secret = str(cfg.get("api_base_url") or ""), ""
-    cipher = cfg.get("api_key_cipher")
-    if cipher:
-        try:
-            secret = key_store.unprotect_secret(bytes(cipher), KEY_PURPOSE)
-        except Exception:
-            secret = ""
-    if cli_id == "flowpilot-deepseek" and cfg.get("provider_mode") != "third_party":
+    if cfg.get("provider_mode") != "third_party":
+        if cli_id != "flowpilot-deepseek":
+            return {}
         try:
             env = main_agents._resolve_cli_api_env(conn, cli_id)
         except ValueError as exc:
@@ -950,22 +972,18 @@ def _build_env_overrides(conn, cli_id, cfg):
         if not env.get("FP_DS_KEY") or not env.get("FP_DS_URL"):
             raise HTTPException(422, "请在模型与密钥中完成百炼 DeepSeek 快速接入。")
         return env
-    if not base and not secret:
-        try:
-            row = conn.execute("SELECT * FROM wb_main_agent_rule WHERE kind='cli' AND executor_id=?", (cli_id,)).fetchone()
-            if row:
-                data = dict(row)
-                base = data.get("api_base_url") or ""
-                if data.get("api_key_cipher"):
-                    secret = key_store.unprotect_secret(bytes(data["api_key_cipher"]), f"cli_rule:{cli_id}")
-        except Exception:
-            pass
-    env = {}
-    if base and mapping.get("base_url"):
-        env[mapping["base_url"]] = base
-    if secret and mapping.get("api_key"):
-        env[mapping["api_key"]] = secret
-    return env
+    provider = cfg.get("provider_id") or "custom"
+    if provider != "custom":
+        rules = [item for item in main_agents.cli_provider_choices(conn)
+                 if item["cli_id"] == cli_id and provider in (item["id"], item["legacy_id"])]
+        if len(rules) != 1:
+            raise HTTPException(422, "未找到唯一匹配当前 CLI 的第三方渠道，请重新选择。")
+        return main_agents._resolve_cli_api_env(conn, rules[0]["id"].removeprefix("rule:"))
+    cipher = cfg.get("api_key_cipher")
+    secret = key_store.unprotect_secret(bytes(cipher), KEY_PURPOSE) if cipher else ""
+    return cli_agents.build_cli_env_overrides(
+        cli_id, api_key=secret, base_url=str(cfg.get("api_base_url") or ""),
+    )
 
 
 def _clip_text(text, limit):
@@ -2204,7 +2222,7 @@ def _mark_batch(db, session_id, status, error=""):
 
 def _external_session_matches(stored, cli, worktree, report=None):
     stored = str(stored or "")
-    if not stored or cli not in ("codex", "claude"):
+    if not stored or not cli_agents.supports_cli_resume(cli):
         return False
     if "|snapshot:" in stored:
         return bool(report and stored == _session_binding(cli, worktree, report))
@@ -2242,10 +2260,6 @@ def _invoke_conflict_agent(db, lease, s, report, resume, instruction, *, repair,
             + "\n可以在当前隔离工作区运行测试和构建验证修复。"
             "不要跳过、删除或弱化测试；完成修改并自行验证后结束本轮，重新请求交付。"
         )
-    extra_args = (
-        ["--dangerously-skip-permissions", "--output-format", "stream-json", "--verbose"]
-        if cli == "claude" else None
-    )
     can_delegate = harness.cli_supports_mcp(cli)
     parent_id = f"{main_agents.CONFLICT_PARENT_PREFIX}{session_id}"
     if pending_only and not _has_pending_followup(db, session_id):
@@ -2267,7 +2281,7 @@ def _invoke_conflict_agent(db, lease, s, report, resume, instruction, *, repair,
 
         def can_resume(candidate):
             return bool(
-                cli in ("codex", "claude")
+                cli_agents.supports_cli_resume(cli)
                 and candidate.get("external_session_id")
                 and _external_session_matches(candidate.get("external_session_cli"), cli, wt, report)
             )
@@ -2283,7 +2297,7 @@ def _invoke_conflict_agent(db, lease, s, report, resume, instruction, *, repair,
             turn_id = str(uuid4())
             last_turn_id = turn_id
             mcp_path = None
-            args = list(extra_args or [])
+            args = []
             if can_delegate:
                 database_file = db.execute("PRAGMA database_list").fetchone()[2]
                 mcp_path, mcp_args = harness.create_mcp_config(
@@ -2380,11 +2394,11 @@ def _invoke_conflict_agent(db, lease, s, report, resume, instruction, *, repair,
                 reset_thread()
                 _add_event(
                     db, session_id, "progress", "原会话无法恢复，回退完整上下文重试",
-                    "原 Codex/Claude 会话恢复失败，已自动重试一次。", commit=False,
+                    f"原 {cli} 会话恢复失败，已自动重试一次。", commit=False,
                 )
                 _message(
                     db, session_id, "system",
-                    f"原 {'Codex' if cli == 'codex' else 'Claude'} 会话无法恢复，"
+                    f"原 {cli} 会话无法恢复，"
                     "已回退为完整上下文并重试。",
                     {"event": "session_resume_fallback", "cli": cli},
                 )
@@ -2425,16 +2439,7 @@ def _invoke_conflict_agent(db, lease, s, report, resume, instruction, *, repair,
                 lease.check(db)
             metadata = getattr(outcome, "metadata", {}) or {}
             new_external_id = str(metadata.get("external_session_id") or "")
-            if cli == "claude" and not new_external_id:
-                for line in (outcome.text or "").splitlines():
-                    try:
-                        obj = json.loads(line)
-                    except (TypeError, ValueError):
-                        continue
-                    new_external_id = str(obj.get("session_id") or obj.get("sessionId") or "")
-                    if new_external_id:
-                        break
-            if new_external_id:
+            if new_external_id and cli_agents.supports_cli_resume(cli):
                 s.update(external_session_id=new_external_id, external_session_cli=session_key)
                 db.execute(
                     "UPDATE wb_conflict_session SET external_session_id=?,external_session_cli=? WHERE id=?",
@@ -3222,23 +3227,24 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
             cfg.pop("api_key_cipher", None)
             preset_models = main_agents.cli_preset_models(conn)
             clis = []
-            for agent in cli_agents.list_agents(conn):
+            for agent in cli_agents.list_agents(conn, probe_versions=False):
+                if agent.get("category") != "cli":
+                    continue
                 cli_id = agent["id"]
                 models = list(dict.fromkeys([*agent["models"], *preset_models.get(cli_id, [])]))
                 if cfg.get("cli_id") == cli_id and cfg.get("model") and cfg["model"] not in models:
                     models.append(cfg["model"])
                 clis.append({
                     "id": cli_id, "name": agent["name"],
+                    "default_model": agent.get("default_model", ""),
+                    "official_provider_name": agent.get("official_provider_name", ""),
                     "models": models,
                     "reasoning_efforts": agent["reasoning_efforts"],
                     "supports_third_party_api": agent["supports_third_party_api"],
                 })
             providers = [{"id":"official","name":"官方默认（本机 CLI 登录/配置）","mode":"official"},
                          {"id":"custom","name":"自定义第三方 API 渠道","mode":"third_party"}]
-            try:
-                for r in conn.execute("SELECT DISTINCT api_profile_id,display_name,api_base_url FROM wb_main_agent_rule WHERE api_mode='custom'"):
-                    if r[0] or r[2]: providers.append({"id":r[0] or "main-agent", "name":r[1] or r[2], "mode":"third_party"})
-            except Exception: pass
+            providers.extend(main_agents.cli_provider_choices(conn))
             return {"config":cfg,"clis":clis,"providers":providers}
 
     @sub.put("/config")
@@ -3247,6 +3253,7 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
             old = _config(conn)
             values = {k: getattr(body,k) if getattr(body,k) is not None else old[k]
                       for k in ("cli_id","provider_mode","provider_id","api_base_url","api_key_hint","model","reasoning_effort","auto_test","auto_commit_push","auto_cleanup_worktree","auto_merge_pr","review_lock_minutes","repair_rounds","repair_minutes")}
+            values.update(_cli_selection(conn, body, old))
             cipher = old.get("api_key_cipher")
             if body.clear_api_key: cipher = None; values["api_key_hint"] = ""
             elif body.api_key: cipher = key_store.protect_secret(body.api_key, KEY_PURPOSE)
@@ -3356,17 +3363,9 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                 or git_tree._operation_blocker(Path(s["worktree_path"]))
                 or git_tree._run(Path(s["worktree_path"]), ["status", "--porcelain"]).stdout.strip()
             ) else None
-            cli = body.cli_id or s.get("cli_id") or cfg["cli_id"]
-            model = body.model if body.model is not None else (s.get("model") or cfg["model"])
-            effort = (
-                body.reasoning_effort if body.reasoning_effort is not None
-                else (s.get("reasoning_effort") or cfg["reasoning_effort"])
-            )
-            provider_mode = body.provider_mode or s.get("provider_mode") or cfg["provider_mode"]
-            provider_id = body.provider_id or s.get("provider_id") or cfg["provider_id"]
-            effective_cfg = {
-                **cfg, "provider_mode": provider_mode, "provider_id": provider_id,
-            }
+            effective_cfg = {**cfg, **_cli_selection(conn, body, cfg, s)}
+            cli, model, effort = effective_cfg["cli_id"], effective_cfg["model"], effective_cfg["reasoning_effort"]
+            provider_mode, provider_id = effective_cfg["provider_mode"], effective_cfg["provider_id"]
             queued = conn.execute(
                 """UPDATE wb_conflict_session
                    SET status='queued',cli_id=?,provider_mode=?,provider_id=?,model=?,
@@ -4624,6 +4623,7 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
         with connect() as conn:
             _init(conn)
             cfg = _config(conn)
+            cfg.update(_cli_selection(conn, body, cfg))
             if not cfg.get("auto_test") or not cfg.get("auto_commit_push"):
                 raise HTTPException(409, "批量处理前请开启自动测试和“测试通过后 commit 并 push”。")
             try:
