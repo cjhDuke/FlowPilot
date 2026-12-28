@@ -32,6 +32,23 @@ const agent = {
   execution_modes: ['readonly', 'code'],
 }
 
+const routeFixture = {
+  task_type: 'code_research',
+  title: '代码调研',
+  description: '只读定位实现、测试与证据。',
+  permission: 'readonly',
+  preferred_detail: null,
+  fallback_details: [],
+  hard_conditions: {
+    worktree_access: true,
+    source_differs: false,
+    adaptive: true,
+    min_aesthetic: null,
+  },
+  expected_output: '文件与证据',
+  ratings: [],
+}
+
 async function mockMainAgentApi(page) {
   await page.route('**/api/workbench/**', async route => {
     const url = new URL(route.request().url())
@@ -64,7 +81,7 @@ async function mockMainAgentApi(page) {
         cli: [],
         api_profiles: [],
         candidates: {},
-        routes: [],
+        routes: [routeFixture],
         tools: [],
         settings: {modules: [], max_unfinished_tasks: 16},
       })
@@ -142,6 +159,62 @@ async function switchTo(page, label, view) {
   if (view === 'collab') await page.locator('.cf-toolbar').waitFor()
   await page.waitForTimeout(450)
   return layoutSnapshot(page)
+}
+
+async function routeModalSnapshot(page) {
+  return page.evaluate(() => {
+    const modal = document.querySelector('.mar-route-modal:not(.fp-reveal-copy)')
+    const backdrop = document.querySelector('.mar-route-modal-backdrop')
+    const body = document.querySelector('.mar-route-modal-body')
+    if (!modal || !backdrop || !body) return null
+    const modalRect = modal.getBoundingClientRect()
+    const backdropStyle = getComputedStyle(backdrop)
+    return {
+      modal: {
+        x: modalRect.x,
+        y: modalRect.y,
+        width: modalRect.width,
+        height: modalRect.height,
+      },
+      viewport: {width: innerWidth, height: innerHeight},
+      display: getComputedStyle(modal).display,
+      backdropAlignItems: backdropStyle.alignItems,
+      backdropJustifyContent: backdropStyle.justifyContent,
+      bodyOverflowY: getComputedStyle(body).overflowY,
+      hasDrawer: Boolean(document.querySelector('.mar-route-drawer')),
+    }
+  })
+}
+
+async function checkRouteModal(page, width, height) {
+  await page.setViewportSize({width, height})
+  await page.waitForTimeout(300)
+  await page.getByRole('radio', {name: '子任务路由'}).click()
+  await page.getByRole('button', {name: '编辑路由'}).click()
+  const modal = page.locator('.mar-route-modal:not(.fp-reveal-copy)')
+  await modal.waitFor()
+  await page.waitForTimeout(650)
+  const snapshot = await routeModalSnapshot(page)
+  assert.ok(snapshot, `${width}px 未渲染路由编辑弹窗`)
+  assert.equal(snapshot.display, 'flex')
+  assert.equal(snapshot.backdropAlignItems, 'center')
+  assert.equal(snapshot.backdropJustifyContent, 'center')
+  assert.equal(snapshot.hasDrawer, false)
+  assert.equal(snapshot.bodyOverflowY, 'auto')
+  assert.ok(snapshot.modal.x >= 0, `${width}px 弹窗超出左侧视口`)
+  assert.ok(snapshot.modal.y >= 0, `${width}px 弹窗超出顶部视口`)
+  assert.ok(snapshot.modal.x + snapshot.modal.width <= width, `${width}px 弹窗超出右侧视口`)
+  assert.ok(snapshot.modal.y + snapshot.modal.height <= height, `${width}px 弹窗超出底部视口`)
+  assert.ok(
+    Math.abs(snapshot.modal.x + snapshot.modal.width / 2 - width / 2) <= 1.5,
+    `${width}px 弹窗未水平居中`,
+  )
+  assert.ok(
+    Math.abs(snapshot.modal.y + snapshot.modal.height / 2 - height / 2) <= 1.5,
+    `${width}px 弹窗未垂直居中`,
+  )
+  await page.keyboard.press('Escape')
+  await modal.waitFor({state: 'detached'})
 }
 
 async function checkSwitch() {
@@ -245,7 +318,10 @@ async function checkSwitch() {
     await page.mouse.up()
     assert.equal(pressedRuleTab.transform, 'none')
     assert.equal(pressedRuleTab.lensOpacity, '0')
+    await checkRouteModal(page, 1280, 780)
+    await checkRouteModal(page, 390, 780)
     console.log('主 Agent 三栏切换位置、尺寸与按压形态保持稳定')
+    console.log('子任务路由编辑弹窗在桌面与窄屏均居中显示，并可 Esc 关闭')
   } finally {
     await browser?.close()
     server.stdin.end()
