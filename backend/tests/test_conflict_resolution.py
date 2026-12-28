@@ -1778,8 +1778,9 @@ def test_conflict_switch_cli_resets_settings_and_filters_non_cli(tmp_path, monke
                                  "provider_mode": "third_party", "provider_id": "custom"}).is_success
     catalog = {item["id"]: item for item in client.get(url).json()["clis"]}
     assert "offline" not in catalog and "aliyun" not in catalog
-    assert catalog["flowpilot-deepseek"]["default_model"] == "deepseek-v4.1-flash"
-    assert catalog["flowpilot-deepseek"]["official_provider_name"]
+    assert "flowpilot-deepseek" not in catalog
+    assert catalog["dsh"]["default_model"] == "deepseek-flash"
+    assert catalog["dsh"]["official_provider_name"]
     for invalid in ({"cli_id": "offline"}, {"cli_id": "missing"}, {"cli_id": "claude", "reasoning_effort": "xhigh"},
                     {"cli_id": "cursor", "provider_mode": "third_party"}):
         assert client.put(url, json=invalid).status_code == 422

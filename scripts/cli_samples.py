@@ -27,6 +27,47 @@ def seed(path: Path):
                 """INSERT INTO wb_main_agent_rule(kind,executor_id,main_mode,updated)
                    VALUES('cli',?,'readonly',?)""", (item["id"], main_agents.now()),
             )
+        stamp = main_agents.now()
+        conn.execute(
+            """INSERT OR REPLACE INTO wb_main_agent_rule(
+                   kind,executor_id,display_name,base_executor_id,main_mode,updated
+               ) VALUES('cli','dsh','DeepSeek Harness · dsh','','code',?)""",
+            (stamp,),
+        )
+        conn.execute(
+            """INSERT OR REPLACE INTO wb_main_agent_rule(
+                   kind,executor_id,display_name,base_executor_id,main_mode,updated
+               ) VALUES('cli','flowpilot-deepseek@review','旧百炼预设','flowpilot-deepseek','code',?)""",
+            (stamp,),
+        )
+        conn.execute(
+            """INSERT OR REPLACE INTO wb_main_agent_rule(
+                   kind,executor_id,display_name,base_executor_id,main_mode,updated
+               ) VALUES('cli','flowpilot-deepseek','DeepSeek CLI · 百炼','','code',?)""",
+            (stamp,),
+        )
+        conn.execute(
+            """UPDATE wb_main_agent_route
+               SET preferred_kind='cli',preferred_id='flowpilot-deepseek',
+                   preferred_model='deepseek-v4.1-flash',
+                   preferred_reasoning_effort='max',fallbacks=?,updated=?
+               WHERE task_type='code_research'""",
+            (
+                json.dumps([
+                    {"kind": "cli", "executor_id": "dsh"},
+                    {"kind": "cli", "executor_id": "flowpilot-deepseek@review"},
+                ], ensure_ascii=False),
+                stamp,
+            ),
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS wb_deepseek_setup(
+                id INTEGER PRIMARY KEY CHECK(id=1),
+                default_mode TEXT NOT NULL,as_main INTEGER NOT NULL,
+                as_child INTEGER NOT NULL,auto_route INTEGER NOT NULL
+            )"""
+        )
+        conn.execute("INSERT OR REPLACE INTO wb_deepseek_setup VALUES(1,'readonly',1,1,1)")
 
 
 if __name__ == "__main__":

@@ -179,7 +179,7 @@ def test_side_chat_removes_api_mode_and_rejects_invalid_requests(side_chat):
         ("codex@local", "codex"),
         ("claude@local", "claude"),
         ("agy@local", "agy"),
-        ("flowpilot-deepseek", "flowpilot-deepseek"),
+        ("dsh", "dsh"),
         ("custom:demo", "custom:demo"),
     ],
 )
@@ -362,24 +362,3 @@ def test_side_chat_delete_cancels_inflight_reply_before_clearing(side_chat, monk
     assert db.execute(
         "SELECT COUNT(*) FROM wb_main_agent_side_chat WHERE agent_id='a'"
     ).fetchone()[0] == 0
-
-
-def test_deepseek_side_chat_runs_readonly_sandbox(tmp_path, monkeypatch):
-    import deepseek_cli
-
-    captured = {}
-
-    def fake_run_api_harness(connection, api_key, messages, sandbox, **kwargs):
-        captured.update({
-            "messages": messages,
-            "sandbox": sandbox,
-            **kwargs,
-        })
-        return harness.HarnessResult(ok=True, text="只读答复")
-
-    monkeypatch.setattr(deepseek_cli.harness, "run_api_harness", fake_run_api_harness)
-    reply = deepseek_cli.run_standalone_readonly(None, "test-key", "只读问题", str(tmp_path))
-    assert reply == "只读答复"
-    assert captured["sandbox"].mode == "readonly"
-    assert captured["allow_commands"] is False
-    assert captured["messages"][-1] == {"role": "user", "content": "只读问题"}

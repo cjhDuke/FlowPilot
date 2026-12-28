@@ -778,6 +778,14 @@ test('子任务路由编辑使用居中弹窗而非右侧抽屉', () => {
   assert.match(css, /\.mar-route-modal\s*\{[\s\S]*width:\s*min\(760px, 100%\);[\s\S]*max-height:\s*min\(90dvh, 900px\);/)
 })
 
+test('执行器规则如实展示 MCP 子任务协作能力', () => {
+  const source = readFileSync(new URL('./dist/main-agent-rules.js', import.meta.url), 'utf8')
+  assert.match(source, /fact\('子任务协作'/)
+  assert.match(source, /不支持 MCP 协作工具/)
+  assert.match(source, /通过 MCP 调用 FlowPilot 子任务路由/)
+  assert.match(source, /item\.collaboration_capability \|\| \(item\.can_delegate \? '支持 FlowPilot 协作工具' : '不支持 MCP 协作工具'\)/)
+})
+
 test('全局硬约束可配置未完成子任务上限', () => {
   const source = readFileSync(new URL('./dist/main-agent-rules.js', import.meta.url), 'utf8')
   const css = readFileSync(new URL('./dist/main-agent-rules.css', import.meta.url), 'utf8')

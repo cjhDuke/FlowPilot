@@ -109,33 +109,133 @@ def test_development_rules_require_manual_trial_command_for_ui_changes():
     assert "仅作备选" in rules
 
 
-def test_deepseek_setup(tmp_path, monkeypatch):
-    client, database = service(tmp_path)
-    profile = dict(id="custom-ds", name="百炼", protocol="openai", custom=True,
-                   base_url="https://demo.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
-                   model="deepseek-v4.1-flash", models=["deepseek-v4.1-flash"])
-    body = dict(settings=dict(activeId=profile["id"], profiles=[profile]), setup={"effort": "max"})
-    url = "/api/settings/deepseek"
-    auth = {"Authorization": "Bearer demo-only"}
-    monkeypatch.setattr(key_store, "_protect", lambda data, entropy: data[::-1])
-    monkeypatch.setattr(key_store, "_unprotect", lambda data, entropy: data[::-1])
-    monkeypatch.setattr(providers, "complete", lambda *args: {"choices": [{"message": {"content": ""}}]})
-    assert client.put(url, json=body, headers=auth).status_code == 502
-    assert client.get("/api/settings/keys").json() == {}
-    monkeypatch.setattr(providers, "complete", lambda *args: {"choices": [{"message": {"content": "OK"}}]})
-    assert client.put(url, json=body, headers=auth).status_code == 204
-    assert client.get(url).json()["setup"]["effort"] == "max"
+def test_retired_bailian_executor_is_removed_from_old_database(tmp_path):
+    client, _database = service(tmp_path)
+    stamp = "2026-12-01T00:00:00+00:00"
     with client.app.state.connect() as conn:
-        import conflict_agent
-        env = conflict_agent._build_env_overrides(conn, "flowpilot-deepseek", {"provider_mode": "official"})
-        assert env["FP_DS_KEY"] == "demo-only" and env["FP_DS_URL"] == profile["base_url"]
-        assert conn.execute("SELECT count(*) FROM wb_main_agent_route WHERE preferred_id='flowpilot-deepseek'").fetchone()[0]
-        choice = main_agents.ExecutorChoice(kind="cli", executor_id="flowpilot-deepseek")
-        assert main_agents._validate_selection(conn, choice)[3:5] == ("max", "readonly")
-    token = client.get("/api/settings/keys").json()["custom-ds"]["token"]
-    body["setup"].update(as_main=False)
-    assert client.put(url, json=body, headers={"Authorization": "Bearer " + token}).status_code == 204
-    assert client.get(f"{WORKBENCH}/main-agents/executors").json()["cli"] == []
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS wb_deepseek_setup(
+                id INTEGER PRIMARY KEY CHECK(id=1),
+                default_mode TEXT NOT NULL,as_main INTEGER NOT NULL,
+                as_child INTEGER NOT NULL,auto_route INTEGER NOT NULL
+            )"""
+        )
+        conn.execute("INSERT OR REPLACE INTO wb_deepseek_setup VALUES(1,'readonly',1,1,1)")
+        for executor_id, base_id in (
+            ("flowpilot-deepseek", ""),
+            ("flowpilot-deepseek@review", "flowpilot-deepseek"),
+        ):
+            conn.execute(
+                """INSERT OR REPLACE INTO wb_main_agent_rule(
+                    kind,executor_id,base_executor_id,enabled,updated
+                ) VALUES('cli',?,?,1,?)""",
+                (executor_id, base_id, stamp),
+            )
+        conn.execute(
+            """UPDATE wb_main_agent_route
+               SET preferred_kind='cli',preferred_id='flowpilot-deepseek',
+                   preferred_model='deepseek-v4.1-flash',preferred_reasoning_effort='max',
+                   fallbacks=?,updated=?
+               WHERE task_type='code_research'""",
+            (
+                json.dumps([
+                    {"kind": "cli", "executor_id": "dsh"},
+                    {"kind": "cli", "executor_id": "flowpilot-deepseek@review"},
+                ]),
+                stamp,
+            ),
+        )
+        conn.execute(
+            """INSERT INTO wb_main_agent(
+                id,requirement_id,requirement_title,repo_root,branch,worktree_path,
+                base_commit,executor_kind,executor_id,executor_name,model,reasoning_effort,
+                status,context_json,created,updated
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                "legacy-agent", "legacy-req", "旧会话", "C:/repo", "feat/legacy",
+                "C:/repo-legacy-wt", "abc123", "cli", "flowpilot-deepseek",
+                "DeepSeek CLI · 百炼", "deepseek-v4.1-flash", "max",
+                "waiting", "{}", stamp, stamp,
+            ),
+        )
+        conn.execute(
+            """INSERT INTO wb_main_agent_task(
+                id,agent_id,title,task_type,instruction,permission,executor_kind,
+                executor_id,executor_name,status,created,updated
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                "legacy-task", "legacy-agent", "旧子任务", "code_research", "检查代码",
+                "readonly", "cli", "flowpilot-deepseek", "DeepSeek CLI · 百炼",
+                "queued", stamp, stamp,
+            ),
+        )
+        conn.commit()
+        main_agents.init_tables(conn)
+        assert conn.execute(
+            "SELECT count(*) FROM wb_main_agent_rule WHERE executor_id LIKE 'flowpilot-deepseek%' "
+            "OR base_executor_id='flowpilot-deepseek'"
+        ).fetchone()[0] == 0
+        route = dict(conn.execute(
+            "SELECT * FROM wb_main_agent_route WHERE task_type='code_research'"
+        ).fetchone())
+        assert route["preferred_kind"] == route["preferred_id"] == ""
+        assert route["preferred_model"] == route["preferred_reasoning_effort"] == ""
+        assert json.loads(route["fallbacks"]) == [{"kind": "cli", "executor_id": "dsh"}]
+        assert conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='wb_deepseek_setup'"
+        ).fetchone() is None
+        legacy_agent = dict(conn.execute(
+            "SELECT * FROM wb_main_agent WHERE id='legacy-agent'"
+        ).fetchone())
+        assert legacy_agent["executor_kind"] == legacy_agent["executor_id"] == ""
+        assert legacy_agent["executor_name"] == legacy_agent["model"] == ""
+        assert legacy_agent["status"] == "needs_selection"
+        legacy_task = dict(conn.execute(
+            "SELECT * FROM wb_main_agent_task WHERE id='legacy-task'"
+        ).fetchone())
+        assert legacy_task["status"] == "failed"
+        assert "执行器已移除" in legacy_task["error"]
+        conn.commit()
+    rules = client.get(f"{WORKBENCH}/main-agent-rules").json()["cli"]
+    assert all(not str(item["id"]).startswith("flowpilot-deepseek") for item in rules)
+
+
+def test_dsh_and_unsupported_cli_collaboration_capabilities():
+    def builtin_agent(executor_id):
+        definition = next(item for item in cli_agents.BUILTIN_AGENTS if item["id"] == executor_id)
+        return {
+            "id": executor_id,
+            "name": definition["name"],
+            "category": "cli",
+            "installed": True,
+            "args_template": definition["exec_args"],
+            "readonly_args": definition["readonly_args"],
+            "models": ["deepseek-flash"] if executor_id == "dsh" else [],
+            "reasoning_efforts": definition.get("reasoning_efforts") or [],
+            "reasoning_mode": definition.get("reasoning_mode") or "",
+            "supports_third_party_api": definition.get("supports_third_party_api", False),
+            "api_env_map": definition.get("api_env_map") or {},
+            "description": definition.get("description") or "",
+            "profile": {"enabled": True},
+        }
+
+    dsh = main_agents._build_cli_executor_item(
+        builtin_agent("dsh"), None, executor_id="dsh", is_preset=False, profile_map={},
+    )
+    assert dsh["can_delegate"] is True
+    assert "通过 MCP 调用 FlowPilot 子任务路由" in dsh["collaboration_capability"]
+    assert dsh["collaboration_capability"] in dsh["capabilities"]
+
+    aider = main_agents._build_cli_executor_item(
+        builtin_agent("aider"), None, executor_id="aider", is_preset=False, profile_map={},
+    )
+    assert aider["can_delegate"] is False
+    assert aider["collaboration_capability"] == "不支持 MCP 协作工具"
+    assert "不支持 MCP 协作工具" in aider["capabilities"]
+    assert all(
+        item["id"] != "flowpilot-deepseek"
+        for item in cli_agents.BUILTIN_AGENTS
+    )
 
 
 def insert_claimed_requirement(client, root, worktree, branch, title="接通主 Agent"):
@@ -905,6 +1005,61 @@ def test_code_subtask_requires_explicit_feature_scope(tmp_path):
     assert "scope" in result["error"]
 
 
+def test_dsh_subtask_runs_with_readonly_and_write_permissions(tmp_path, monkeypatch):
+    client, _ = service(tmp_path)
+    root, worktree, branch = repo_with_worktree(tmp_path)
+    requirement_id = insert_claimed_requirement(client, root, worktree, branch)
+    agent = client.post(
+        f"{WORKBENCH}/main-agents/from-requirement/{requirement_id}",
+    ).json()
+    calls = []
+
+    def run_cli(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(
+            ok=True, text="dsh 子任务完成", exit_code=0,
+            commands=[], file_changes=[], error="", metadata={},
+        )
+
+    monkeypatch.setattr(main_agents.harness, "run_cli_harness", run_cli)
+    for permission in ("readonly", "code"):
+        with client.app.state.connect() as conn:
+            task_id = str(uuid4())
+            stamp = main_agents.now()
+            conn.execute(
+                """INSERT INTO wb_main_agent_task(
+                    id,agent_id,title,task_type,instruction,scope,expected_output,
+                    permission,executor_kind,executor_id,executor_name,model,
+                    reasoning_effort,status,created,updated
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?)""",
+                (
+                    task_id, agent["id"], "dsh 子任务", "implementation_general",
+                    "执行子任务", "backend/dsh-subtask", "代码与测试结果",
+                    permission, "cli", "dsh", "DeepSeek Harness · dsh",
+                    "deepseek-v4-pro", "high", stamp, stamp,
+                ),
+            )
+            conn.commit()
+        main_agents._run_subtask(
+            client.app.state.connect, agent["id"], task_id,
+        )
+        with client.app.state.connect() as conn:
+            row = conn.execute(
+                "SELECT status,result FROM wb_main_agent_task WHERE id=?",
+                (task_id,),
+            ).fetchone()
+            assert row["status"] == "done"
+            assert row["result"] == "dsh 子任务完成"
+
+    assert [
+        (call["executor_id"], call["mode"], call["model"], call["reasoning_effort"])
+        for call in calls
+    ] == [
+        ("dsh", "readonly", "deepseek-v4-pro", "high"),
+        ("dsh", "code", "deepseek-v4-pro", "high"),
+    ]
+
+
 def test_main_agent_context_notes_are_injected_into_later_turns(tmp_path, monkeypatch):
     client, _ = service(tmp_path)
     root, worktree, branch = repo_with_worktree(tmp_path)
@@ -1485,7 +1640,7 @@ def test_sync_claimed_requirements_is_visible_for_existing_cards(tmp_path):
     assert any(entry["id"] == item["id"] for entry in listed)
 
 
-@pytest.mark.parametrize("executor_id", ["fake-harness", "claude"])
+@pytest.mark.parametrize("executor_id", ["fake-harness", "claude", "dsh"])
 def test_cli_rule_controls_main_agent_execution_mode(tmp_path, monkeypatch, executor_id):
     client, _ = service(tmp_path)
     root, worktree, branch = repo_with_worktree(tmp_path)
@@ -1574,7 +1729,7 @@ def test_cli_rule_controls_main_agent_execution_mode(tmp_path, monkeypatch, exec
     assert "被开发项目" in calls[0]["prompt"]
     assert "项目自身的实际页面、数据或交互" in calls[0]["prompt"]
     assert "纯问答、调研、审查" in calls[0]["prompt"]
-    if executor_id == "claude":
+    if executor_id in ("claude", "dsh"):
         assert calls[0]["extra_args"] == mcp_args
         assert "主动调用 delegate_task" in calls[0]["prompt"]
     else:

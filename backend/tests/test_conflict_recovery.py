@@ -335,7 +335,7 @@ def test_repair_requires_a_fresh_delivery_request_before_final_gate(monkeypatch,
                  "failures": [{"case": "test_one", "detail": "token=redact-this"}]},
             ]}, None, "修复失败", repair=True,
             cfg={"provider_mode": "official", "provider_id": ""},
-            cli="flowpilot-deepseek", model="", effort="", on_process=None,
+            cli="opencode", model="", effort="", on_process=None,
             is_cancelled=lambda: False,
         )
 

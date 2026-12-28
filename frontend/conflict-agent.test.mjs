@@ -2303,9 +2303,10 @@ test('冲突子 Agent 状态卡片可以进入详情并返回原对话', () => {
 test('CLI 能力字段兼容旧配置并约束官方与第三方供应商', () => {
   assert.equal(conflictCliSupportsThirdParty({id: 'legacy'}), true)
   assert.equal(conflictCliSupportsThirdParty({id: 'official-only', supports_third_party_api: false}), false)
-  assert.equal(conflictCliDefaultModel({id: 'flowpilot-deepseek'}), 'deepseek-v4.1-flash')
+  assert.equal(conflictCliDefaultModel({id: 'dsh', default_model: 'deepseek-flash'}), 'deepseek-flash')
+  assert.equal(conflictCliDefaultModel({id: 'missing'}), '')
   assert.equal(conflictCliDefaultModel({id: 'generic', default_model: 'generic-model'}), 'generic-model')
-  assert.equal(conflictCliOfficialProviderName({id: 'flowpilot-deepseek'}), '百炼 · 使用已绑定密钥')
+  assert.equal(conflictCliOfficialProviderName({id: 'missing'}), '')
   assert.equal(
     conflictCliOfficialProviderName({id: 'generic', official_provider_name: '企业官方登录'}),
     '企业官方登录',
