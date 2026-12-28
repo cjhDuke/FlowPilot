@@ -35,6 +35,12 @@ if os.name == "nt":
     from ctypes.wintypes import DWORD, HANDLE
 
     _win = ctypes.WinDLL("kernel32", use_last_error=True)
+    try:
+        _ntdll = ctypes.WinDLL("ntdll")
+        _ntdll.NtResumeProcess.argtypes = [HANDLE]
+        _ntdll.NtResumeProcess.restype = ctypes.c_long
+    except (AttributeError, OSError):
+        _ntdll = None
     _win.CreateJobObjectW.restype = HANDLE
     _win.CreateToolhelp32Snapshot.restype = HANDLE
     _win.OpenThread.restype = HANDLE
@@ -45,7 +51,13 @@ if os.name == "nt":
             "size", "usage", "thread_id", "process_id", "base_priority", "delta_priority", "flags",
         )]
 
-    def _resume(pid):
+    def _resume(pid, process_handle=None):
+        if process_handle is not None and _ntdll is not None:
+            try:
+                if _ntdll.NtResumeProcess(HANDLE(int(process_handle))) >= 0:
+                    return
+            except (OSError, ValueError, ctypes.ArgumentError):
+                pass
         # Popen closes the primary thread handle. The suspended process has one thread.
         snapshot = HANDLE(_win.CreateToolhelp32Snapshot(0x04, 0))  # TH32CS_SNAPTHREAD
         if snapshot.value == HANDLE(-1).value:
@@ -84,7 +96,7 @@ def managed_process(argv, **kwargs):
             job = HANDLE(_win.CreateJobObjectW(None, None))
             if not job or not _win.AssignProcessToJobObject(job, HANDLE(int(proc._handle))):
                 raise ctypes.WinError(ctypes.get_last_error())
-            _resume(proc.pid)
+            _resume(proc.pid, proc._handle)
         yield proc
     finally:
         try:

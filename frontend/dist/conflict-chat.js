@@ -99,6 +99,15 @@ export function createConflictFeedback(React, {Button}, request) {
         if (version === issued.current) setProblem(error.message)
       }
     }, [])
+    const remove = useCallback(ids => {
+      const drop = new Set((Array.isArray(ids) ? ids : [ids]).filter(Boolean))
+      if (!drop.size) return
+      issued.current += 1
+      setSessions(current => {
+        const next = current.filter(session => !drop.has(session.id))
+        return next.length === current.length ? current : next
+      })
+    }, [])
     useEffect(() => {
       refresh()
     }, [open, refresh])
@@ -115,7 +124,7 @@ export function createConflictFeedback(React, {Button}, request) {
       timer = setTimeout(poll, active ? 1500 : 3000)
       return () => { connected = false; clearTimeout(timer) }
     }, [open, active, live, refresh])
-    return {sessions, refresh, problem}
+    return {sessions, refresh, remove, problem}
   }
 
   function ReviewNotice({sessions = [], onOpen, hidden = false}) {
