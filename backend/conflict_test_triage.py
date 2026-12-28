@@ -205,6 +205,10 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
     report.pop("summary", None)
     report.update(tree=tree, status="testing")
     recheck_logic = bool(report.get("logic_issue") and report.get("logic_issue_tree") != tree)
+    recheck_candidate = bool(report.get("validated_selection") and
+                             (report.get("selection_tree") != tree or report.get("selection_base") != base))
+    snapshot = {}
+    partial_plan = None
     planned = None
     selection_problem = ""
     try:
@@ -214,14 +218,20 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
                 and report.get("required_case_ids") and not report.get("selection_draft")):
             raise ValueError(report["selection_error"])
         planned = selection.build_plan(
-            path, tree, base, report["conflicts"], select_optional, report,
+            path, tree, base, report["conflicts"], select_optional, report, snapshot,
         )
+        if recheck_candidate and not planned["skip"]:
+            partial_plan = report["agent_selection"]
+            planned = None
+            selection_problem = "合并候选或基线已变化。重新核对双方功能、接口和调用方，即使路径未变也要按当前行为复核并补充必跑项。"
     except ValueError as exc:
         selection_problem = str(exc)
         if not report.get("selection_draft") and not report.get("agent_selection") and report.get("selection_error"):
             selection_problem = report["selection_error"]
     execution_failed = False
     partial = report.get("agent_selection") if report.get("missing_coverage") else None
+    if partial_plan is not None:
+        partial = partial_plan
     if planned is None:
         # A conflict-resolution turn does not consume the read-only retry budget.
         allowed_attempts = 2
@@ -238,7 +248,9 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
             report.pop("selection_error", None)
             report.pop("summary", None)
             event("Agent 只读选测", selection_problem if _attempt or report.get("selection_asked") else "正在分析改动和依赖。")
-            text = selection_agent(selection_problem, tree)
+            if not snapshot:
+                snapshot.update(selection.collect_facts(path, tree, base, report["conflicts"], select_optional))
+            text = selection_agent(selection_problem, tree, snapshot)
             execution_failed = text is None
             if text is None:
                 selection_problem = (
@@ -258,7 +270,7 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
                         if not report.get("selection_draft"):
                             raise
                     planned = selection.build_plan(
-                        path, tree, base, report["conflicts"], select_optional, report,
+                        path, tree, base, report["conflicts"], select_optional, report, snapshot,
                     )
                     break
                 except ValueError as exc:
@@ -297,6 +309,7 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
         report.pop("logic_issue", None)
         report.pop("logic_issue_tree", None)
     if report.get("agent_selection"):
+        report.update(selection_tree=tree, selection_base=base)
         report["validated_selection"] = json.loads(json.dumps(
             report["agent_selection"], ensure_ascii=False,
         ))

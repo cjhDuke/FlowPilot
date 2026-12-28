@@ -165,6 +165,105 @@ def test_topology_reports_merged_local_refs_even_when_focus_filters_lanes(reposi
     assert "merged-feature" in focused["merged_local_refs"]
 
 
+def test_topology_batches_branch_relationships(repository, monkeypatch):
+    repo, _ = repository
+    for index in range(8):
+        branch = f"perf/{index}"
+        git(repo, "switch", "-c", branch, "main")
+        (repo / f"perf-{index}.txt").write_text(f"{index}\n", encoding="utf-8")
+        git(repo, "add", f"perf-{index}.txt")
+        git(repo, "commit", "-m", f"perf {index}")
+        remote_tip = "HEAD"
+        if index == 7:
+            remote_tip = git(
+                repo, "commit-tree", git(repo, "rev-parse", "HEAD^{tree}"),
+                "-p", "main", "-m", "remote perf",
+            )
+        git(repo, "update-ref", f"refs/remotes/origin/{branch}", remote_tip)
+        git(repo, "config", f"branch.{branch}.remote", "origin")
+        git(repo, "config", f"branch.{branch}.merge", f"refs/heads/{branch}")
+    git(repo, "switch", "main")
+
+    original = git_tree._run
+    calls = []
+
+    def tracked(base, args, **kwargs):
+        calls.append(list(args))
+        return original(base, args, **kwargs)
+
+    monkeypatch.setattr(git_tree, "_run", tracked)
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.row_factory = sqlite3.Row
+        git_tree.init(connection)
+        data = git_tree.topology(connection, repo=str(repo))
+
+    lane = next(item for item in data["lanes"] if item["branch"] == "perf/7")
+    assert lane["ahead"] == 1
+    assert lane["behind"] == 0
+    assert lane["upstream"] == "origin/perf/7"
+    assert (lane["up_ahead"], lane["up_behind"]) == (1, 1)
+    assert not [
+        args for args in calls
+        if args[:2] == ["rev-list", "--left-right"] and "--" in args
+    ]
+    assert any(
+        args[:1] == ["for-each-ref"]
+        and any("ahead-behind:" in value for value in args)
+        for args in calls
+    )
+
+
+def test_default_focus_preserves_slashes_in_local_branch_and_fallback(monkeypatch):
+    info = dict(head={"branch": "origin/dev"}, remotes=["origin"],
+                refs=[{"name": "origin/dev", "group": "branch"},
+                      {"name": "origin/origin/dev", "group": "remote"},
+                      {"name": "dev", "group": "branch"}])
+    assert git_tree._default_focus(info, "origin/dev", {}) == ["origin/dev", "origin/origin/dev"]
+    monkeypatch.setattr(git_tree, "_run", lambda *args, **kwargs: subprocess.CompletedProcess([], 128))
+    assert git_tree._topology_relationships(".", "a" * 40) == {}
+
+
+def test_empty_repository_can_open_default_topology(tmp_path, service):
+    git(tmp_path, "init", "-b", "main")
+    with service() as client:
+        for scope in ("all", "unmerged"):
+            response = client.get("/api/git/topology", params={
+                "repo": str(tmp_path), "default_focus": 1, "scope": scope,
+            })
+            assert response.status_code == 200, response.text
+            data = response.json()
+            assert not data["lanes"] and not data["graph"]["commits"]
+
+
+def test_topology_default_focus_keeps_related_branches_only(repository, service):
+    repo, _ = repository
+    git(repo, "switch", "-c", "topic/unrelated", "main")
+    (repo / "unrelated.txt").write_text("unrelated\n", encoding="utf-8")
+    git(repo, "add", "unrelated.txt")
+    git(repo, "commit", "-m", "unrelated")
+    git(repo, "switch", "main")
+
+    with service() as client:
+        response = client.get("/api/git/topology", params={
+            "repo": str(repo), "default_focus": 1,
+        })
+        assert response.status_code == 200
+        data = response.json()
+
+    focus = set(data["filter"]["branches"])
+    assert {"main", "origin/main", "feature/topology",
+            "origin/feature/topology"} <= focus
+    assert "topic/unrelated" not in focus
+    assert "topic/unrelated" not in {lane["branch"] for lane in data["lanes"]}
+    assert "topic/unrelated" in {lane["branch"] for lane in data["all_lanes"]}
+
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.row_factory = sqlite3.Row
+        git_tree.init(connection)
+        unfiltered = git_tree.topology(connection, repo=str(repo))
+    assert "topic/unrelated" in {lane["branch"] for lane in unfiltered["lanes"]}
+
+
 def test_rejects_missing_folder_and_invalid_ref(repository):
     repo, _ = repository
     with pytest.raises(git_tree.GitError, match="文件夹不存在"):

@@ -178,6 +178,23 @@ def test_cross_module_scope_requires_integration_or_suite(monkeypatch):
     policy.validate_selection(selection, ".", "tree", facts)
 
 
+def test_integration_check_must_cover_conflicting_modules(monkeypatch):
+    paths = {"backend/core.py", "frontend/view.js"}
+    facts = _facts(minimum_scope="integration", source_conflicts=paths, required_paths=paths)
+    monkeypatch.setattr(policy, "_check_exists", lambda *args: None)
+    unit = _pytest_case()
+    interaction = dict(_pytest_case("tests/test_flow.py::test_flow"), integration=True)
+    coverage = [{"paths": sorted(paths), "checks": [unit["id"]], "reason": "分别回归"}]
+    plan = _selection("integration", [unit, interaction], coverage)
+    with pytest.raises(ValueError, match="关联到实际"):
+        policy.validate_selection(plan, ".", "tree", facts)
+    coverage.append({"paths": ["backend/core.py"], "checks": [interaction["id"]], "reason": "接口交互"})
+    with pytest.raises(ValueError, match="frontend"):
+        policy.validate_selection(plan, ".", "tree", facts)
+    coverage[-1]["paths"].append("frontend/view.js")
+    policy.validate_selection(plan, ".", "tree", facts)
+
+
 def test_missing_tests_require_limited_build_or_static_check(monkeypatch):
     facts = _facts(
         instructions=(

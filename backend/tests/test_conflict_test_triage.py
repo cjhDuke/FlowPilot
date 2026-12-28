@@ -351,7 +351,7 @@ def test_automatic_mode_compares_main_and_classifies_failures(tmp_path, monkeypa
             {"test_core.py": "名称匹配", "test_extra.py": "内容引用"},
         )
 
-    def build_plan_with_cases(path, tree, base, conflicts, select_optional, report):
+    def build_plan_with_cases(path, tree, base, conflicts, select_optional, report, snapshot):
         planned = plan(path, tree, base, head, conflicts, select_optional)
         changed, original, candidate, required, selected, suites, reasons = planned
         files = [
@@ -718,7 +718,7 @@ def test_missing_selection_retries_without_running_full_suites(tmp_path, monkeyp
         report["selection_asked"] = True
     calls = []
 
-    def selection_agent(problem, tree):
+    def selection_agent(problem, tree, facts):
         calls.append(problem)
         return "没有有效清单"
 
@@ -738,7 +738,7 @@ def test_missing_selection_retries_without_running_full_suites(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize("failure", [
-    "invalid", "Codex CLI 执行超时 (240s)", "HTTP 502", "resume", "stale", "persistent", "partial", "logic",
+    "invalid", "Codex CLI 执行超时 (240s)", "HTTP 502", "resume", "stale", "persistent", "partial", "logic", "same_paths",
 ])
 def test_invalid_selection_retry_drops_rejected_checks_and_runs_valid_manifest(
     tmp_path, monkeypatch, failure,
@@ -827,8 +827,20 @@ def test_invalid_selection_retry_drops_rejected_checks_and_runs_valid_manifest(
     calls = []
     replies = [reply("test_missing"), reply("test_ok")]
 
-    def selection_agent(problem, tree):
+    reads = []
+    collect = triage.selection.collect_facts
+    def count_reads(*args):
+        reads.append(args[1])
+        return collect(*args)
+    monkeypatch.setattr(triage.selection, "collect_facts", count_reads)
+
+    def selection_agent(problem, tree, facts):
+        assert facts["changed"] == {"backend/core.py"}
         calls.append(problem)
+        if failure == "same_paths":
+            if len(calls) == 2:
+                assert "路径未变" in problem
+            return reply("test_ok")
         if failure == "logic":
             if len(calls) == 1:
                 return reply("test_ok").replace('"scope":', '"logic_issue":"主线调用方读取 id，PR 只返回 key", "scope":')
@@ -851,6 +863,13 @@ def test_invalid_selection_retry_drops_rejected_checks_and_runs_valid_manifest(
 
     report = {"base": "b" * 40, "head": "h" * 40, "conflicts": [], "tests": [], "selection_asked": True}
     session = {"worktree_path": str(tmp_path)}
+    if failure == "same_paths":
+        triage.verify(session, report, select_optional=True, event=lambda *_: None,
+                      on_process=None, cancelled=lambda: False, selection_agent=selection_agent)
+        assert report["selection_tree"] == candidate and len(calls) == 1
+        candidate = "f" * 40
+        report["tree"] = candidate  # The repair loop has already recorded the new tree.
+        executed.clear()
     if failure == "logic":
         with pytest.raises(RuntimeError, match="合并逻辑不兼容"):
             triage.verify(session, report, select_optional=True, event=lambda *_: None,
@@ -877,7 +896,8 @@ def test_invalid_selection_retry_drops_rejected_checks_and_runs_valid_manifest(
         selection_agent=selection_agent,
     )
     assert tree == candidate
-    if failure == "logic":
+    assert reads.count(candidate) == 1
+    if failure in ("logic", "same_paths"):
         assert len(calls) == 2 and not report.get("logic_issue")
     elif failure == "partial":
         assert len(calls) == 2
@@ -1138,7 +1158,12 @@ def test_widget():
         assert followed.json()["requirement_id"]
         assert client.post(f"{url}/accept", json={}).status_code == 409
 
+        repair_modes = []
         def repair(**kwargs):
+            repair_modes.append(kwargs["mode"])
+            if kwargs["mode"] == "readonly":
+                assert "路径未变" in kwargs["prompt"]
+                return SimpleNamespace(ok=True, text=resolved_text, error="", status="completed")
             assert "test_core.py" in kwargs["prompt"]
             checkout = Path(kwargs["worktree_path"])
             _write(checkout, "core.py", f"value = {expected_core}\n")
@@ -1148,6 +1173,7 @@ def test_widget():
         assert client.post(f"{url}/run", json={}).status_code == 202
         retried = client.get(url).json()
         assert retried["session"]["status"] == "awaiting_acceptance", retried
+        assert repair_modes == ["code", "readonly"]
         assert retried["triage"]["status"] == "passed"
 
 

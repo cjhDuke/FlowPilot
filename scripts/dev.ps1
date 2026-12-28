@@ -1,5 +1,6 @@
 ﻿param(
     [int]$Port = 0,
+    [switch]$PlanSample,
     [string]$Database = "",
     [switch]$DryRun
 )
@@ -31,6 +32,10 @@ if (-not (Test-Path $python)) {
     $python = "python"
 }
 $resolverArgs = @((Join-Path $repoRoot "backend\runtime_isolation.py"), "--json")
+if ($PlanSample) {
+    if ($Database) { throw "Sample mode requires its own empty database." }
+    $Database = Join-Path $repoRoot ("data\worktrees\sample-" + [guid]::NewGuid().ToString("N") + ".sqlite3")
+}
 if (-not [string]::IsNullOrWhiteSpace($Database)) {
     $resolverArgs += @("--database", $Database)
 }
@@ -73,6 +78,11 @@ if ($DryRun) {
 $dbParent = Split-Path -Parent $dbPath
 if ($dbParent -and -not (Test-Path $dbParent)) {
     New-Item -ItemType Directory -Force -Path $dbParent | Out-Null
+}
+if ($PlanSample) {
+    $env:FLOWPILOT_GITHUB_AUTO_SYNC = "0"
+    & $python -B scripts\sample_plan.py $dbPath
+    if ($LASTEXITCODE -ne 0) { throw "Could not prepare the isolated sample plan." }
 }
 $env:FLOWPILOT_DB = $dbPath
 

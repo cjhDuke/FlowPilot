@@ -494,11 +494,12 @@ function writeIntegration(key, value) {
   }
 }
 
-function topologyCacheKey(path, integration, focus, scope) {
+function topologyCacheKey(path, integration, focus, scope, focusMode = '') {
   return [
     path || '',
     integration || '',
     scope || 'all',
+    focusMode || '',
     ...[...(focus || [])].map(String).sort(),
   ].join('\u0001')
 }
@@ -515,14 +516,28 @@ function rememberTopologyCache(key, data, at = Date.now()) {
   }
 }
 
+// An older "load more" response must never replace a freshly selected graph.
+export async function extendGraphPage(page, target, fetchPage, current) {
+  let next = page
+  do {
+    const result = await fetchPage(next.commits.length)
+    if (!current()) return null
+    if (!result.commits.length) return {...next, truncated: false}
+    next = {...result, commits: next.commits.concat(result.commits)}
+  } while (target && next.truncated && !next.commits.some(c => c.sha === target)
+    && next.commits.length < page.commits.length + 1500)
+  return next
+}
+
 const pendingTopology = new Map()
 
-export function loadTopology(request, path, integration, focus, scope, force = false) {
-  const key = topologyCacheKey(path, integration, focus, scope)
+export function loadTopology(request, path, integration, focus, scope, force = false,
+  focusMode = 'all') {
+  const key = topologyCacheKey(path, integration, focus, scope, focusMode)
   if (!force && pendingTopology.has(key)) return pendingTopology.get(key)
-  const pending = request('/git/topology' + withRepo(path, {
-    integration, branches: focus, scope,
-  })).then(graph => {
+  const params = {integration, branches: focus, scope}
+  if (focusMode === 'solo' && !(focus || []).length) params.default_focus = 1
+  const pending = request('/git/topology' + withRepo(path, params)).then(graph => {
     if (pendingTopology.get(key) === pending) rememberTopologyCache(key, graph)
     return graph
   }).finally(() => {
@@ -535,10 +550,13 @@ export function loadTopology(request, path, integration, focus, scope, force = f
 export function preloadTopology(request, path) {
   if (!path) return
   const integration = readIntegration(path)
-  const focus = readFocus(path)?.branches || []
-  const cached = readTopologyCache(topologyCacheKey(path, integration, focus, 'all'))
+  const focusState = readFocus(path) || {mode: 'solo', branches: []}
+  const focus = focusState.branches || []
+  const focusMode = focusState.mode || 'solo'
+  const cached = readTopologyCache(
+    topologyCacheKey(path, integration, focus, 'all', focusMode))
   if (!cached || Date.now() - cached.at >= TOPOLOGY_CACHE_TTL) {
-    loadTopology(request, path, integration, focus, 'all').catch(() => {})
+    loadTopology(request, path, integration, focus, 'all', false, focusMode).catch(() => {})
   }
 }
 
@@ -990,6 +1008,13 @@ export function createGitTree(React, glass, request, Choice) {
     const viewport = React.useRef(null)
     const drag = React.useRef(null)
     const pending = React.useRef('')
+    const paging = React.useRef(null)
+    React.useLayoutEffect(() => {
+      setLoading(false)
+      setError('')
+      pending.current = ''
+      return () => { paging.current = null }
+    }, [repo, data.graph])
     const [size, setSize] = useState([900, 400])
     const foldable = useMemo(
       () => summarizeFoldableTracks(data, data.filter?.branches || []), [data])
@@ -1076,22 +1101,28 @@ export function createGitTree(React, glass, request, Choice) {
     }, [])
 
     async function loadMore(target) {
-      if (loading) return
+      if (paging.current) return
+      const token = {}
+      paging.current = token
+      const current = () => paging.current === token
       setLoading(true)
       setError('')
       try {
-        let next = page
-        do {
-          const result = await request('/git/graph' + withRepo(repo, {skip: next.commits.length}))
-          next = {...result, commits: next.commits.concat(result.commits)}
-        } while (target && next.truncated && !next.commits.some(c => c.sha === target)
-          && next.commits.length < page.commits.length + 1500)
+        const next = await extendGraphPage(page, target,
+          skip => request('/git/graph' + withRepo(repo, {skip})), current)
+        if (!next || !current()) return
         pending.current = target || ''
         setPage(next)
         if (target && !next.commits.some(c => c.sha === target))
           setError('定位点超出已加载的历史范围，可继续加载或打开提交详情。')
-      } catch (problem) { setError(String(problem)) }
-      finally { setLoading(false) }
+      } catch (problem) {
+        if (current()) setError(String(problem))
+      } finally {
+        if (current()) {
+          paging.current = null
+          setLoading(false)
+        }
+      }
     }
 
     function locate(sha, open = false) {
@@ -4809,6 +4840,7 @@ export function createGitTree(React, glass, request, Choice) {
     const [topo, setTopo] = useState(() => {
       const key = topologyCacheKey(
         path, integration, focusState?.branches || [], scope,
+        focusState?.mode || 'solo',
       )
       return readTopologyCache(key)?.data || null
     })
@@ -4848,7 +4880,7 @@ export function createGitTree(React, glass, request, Choice) {
       const focus = focusState?.branches || []
       const focusMode = focusState?.mode || 'solo'
       const identity = [path, integration].join('|')
-      const cacheKey = topologyCacheKey(path, integration, focus, scope)
+      const cacheKey = topologyCacheKey(path, integration, focus, scope, focusMode)
       const cached = readTopologyCache(cacheKey)
       const hasCached = !!cached?.data
       setError('')
@@ -4863,6 +4895,15 @@ export function createGitTree(React, glass, request, Choice) {
           && Date.now() - cached.at < TOPOLOGY_CACHE_TTL) {
         setBusy(false)
         const next = reconcileFocus(focusState, cached.data)
+        // A preload can finish before this component mounts. Reuse its exact
+        // server-selected scope without extending the lifetime of the snapshot.
+        if (!focus.length && focusMode === 'solo' && next.mode === 'solo' && next.branches.length) {
+          const resolved = topologyCacheKey(path, integration, next.branches, scope, next.mode)
+          const server = topologyCacheKey(path, integration, cached.data.filter?.branches, scope, next.mode)
+          if (resolved === server && (readTopologyCache(resolved)?.at || 0) < cached.at) {
+            rememberTopologyCache(resolved, cached.data, cached.at)
+          }
+        }
         if (next !== focusState
             && (next.mode !== focusMode
               || next.branches.join('\u0001') !== focus.join('\u0001'))) {
@@ -4872,7 +4913,9 @@ export function createGitTree(React, glass, request, Choice) {
         return undefined
       }
       setBusy(true)
-      loadTopology(request, path, integration, focus, scope, refresh > 0).then(graph => {
+      loadTopology(
+        request, path, integration, focus, scope, refresh > 0, focusMode,
+      ).then(graph => {
         if (!live) return
         lastTopology.current = graph
         setTopo(graph)
@@ -4884,7 +4927,7 @@ export function createGitTree(React, glass, request, Choice) {
           const allShown = next.mode === 'all'
             || (focus.length === 0 && (graph.lanes || []).every(lane => nextSet.has(lane.branch)))
           rememberTopologyCache(
-            topologyCacheKey(path, integration, next.branches || [], scope),
+            topologyCacheKey(path, integration, next.branches || [], scope, next.mode),
             graph, allShown ? Date.now() : 0,
           )
           setFocusState(next)
@@ -4931,6 +4974,7 @@ export function createGitTree(React, glass, request, Choice) {
       githubStatus?.repository?.full_name, githubRevision])
 
     function reconcileFocus(state, graph) {
+      if (!graph.main_sha && !graph.refs?.length && state?.mode === 'solo') return state
       if (!state) return {mode: 'solo', branches: soloFocus(graph)}
       if (state.mode === 'all') return state.branches.length ? {...state, branches: []} : state
       if (state.mode === 'solo' || state.mode === 'remote') {

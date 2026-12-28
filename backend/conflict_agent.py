@@ -142,6 +142,9 @@ def _stop_processes(state):
 
 
 def _require_auto_tests(report):
+    if ((report.get("selection_tree") and report["selection_tree"] != report.get("tree"))
+            or (report.get("selection_base") and report["selection_base"] != report.get("base"))):
+        raise RuntimeError("选测依据与当前目录树或基线不一致，请重新验证。")
     issue = report.get("logic_issue") or (report.get("agent_selection") or {}).get("logic_issue")
     if issue:
         raise RuntimeError("合并逻辑不兼容：" + issue)
@@ -2429,13 +2432,12 @@ def _invoke_conflict_agent(db, lease, s, report, resume, instruction, *, repair,
         return text
 
 
-def _invoke_selection_only_agent(db, s, report, problem, tree, *,
+def _invoke_selection_only_agent(db, s, report, problem, tree, snapshot, *,
                                  cfg, cli, model, effort, on_process, is_cancelled):
     session_id, wt = s["id"], s["worktree_path"]
     path = Path(wt)
-    facts = conflict_test_policy.collect_facts(
-        path, tree, report["base"], report.get("conflicts") or [], True,
-    )
+    # Prompt hints belong to this attempt only. Keep validation facts immutable.
+    facts = dict(snapshot)
     head, base = report.get("head") or "", report["base"]
     if all(re.fullmatch(r"[0-9a-fA-F]{40,64}", sha) for sha in (head, base)):
         try:
@@ -2736,11 +2738,10 @@ def _merge_pr(conn, s, lease, method="merge", *, automatic=False):
         raise HTTPException(409, "缺少 main 基线，请重新处理冲突。")
     if report.get("status") not in ("passed", "skipped", "manual") or not s["pr_head_sha"]:
         raise HTTPException(409, "请先完成冲突处理和提交前检查，再验收合并。")
-    if s.get("batch_id") and not automatic:
-        try:
-            _require_auto_tests(report)
-        except RuntimeError as exc:
-            raise HTTPException(409, str(exc)) from exc
+    try:
+        _require_auto_tests(report)
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc)) from exc
     expected_sha = s["pr_head_sha"]
     pr_number = int(s.get("delivery_pr_number") or s.get("pr_number") or 0)
     remote_session = s.get("source_kind") == "github_pr"
@@ -2779,6 +2780,12 @@ def _merge_pr(conn, s, lease, method="merge", *, automatic=False):
         if recovered_pull is None:
             raise guard_error
     lock_args = {"conflict_guard": guard, "conflict_repo": s["repo_lock_repo"]}
+    if recovered_pull is None:
+        if (report.get("committed") or report.get("head")) != expected_sha:
+            raise HTTPException(409, "PR 头提交与已验证提交不一致，请重新验证。")
+        tested_tree = triage._git(Path(s["worktree_path"]), "rev-parse", f"{expected_sha}^{{tree}}").strip()
+        if tested_tree != report.get("tree"):
+            raise HTTPException(409, "远端提交与已验证的目录树不一致，请重新验证。")
     integration = None
     if remote_session:
         remote = s.get("base_remote") or "upstream"
@@ -2843,10 +2850,6 @@ def _merge_pr(conn, s, lease, method="merge", *, automatic=False):
     else:
         expected_head = s["branch"]
     if automatic and recovered_pull is None:
-        tested_tree = triage._git(Path(s["worktree_path"]), "rev-parse", f"{expected_sha}^{{tree}}").strip()
-        if tested_tree != report.get("tree"):
-            raise RuntimeError("远端提交与已验证的目录树不一致，请重新验证。")
-        _require_auto_tests(report)
         for delay in (0, 1, 2, 4, 8):
             if delay:
                 time.sleep(delay)
@@ -3521,6 +3524,7 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                                 lease.reserve_review(db, cfg["review_lock_minutes"], _review_expired)
 
                     def finish_unchanged(report, version):
+                        _require_auto_tests(report)
                         text = "无需解决冲突"
                         updated = db.execute(
                             "UPDATE wb_conflict_session SET status='awaiting_acceptance',"
@@ -3530,8 +3534,6 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                         )
                         if not updated.rowcount:
                             return
-                        if not report.get("summary"):
-                            report.update(status="skipped", planned=0, summary=text)
                         _mark_batch(db, session_id, "waiting_acceptance")
                         triage.save(db, session_id, report)
                         _add_event(db, session_id, "progress", text, "PR 已包含目标基线，无需修复冲突。")
@@ -3550,9 +3552,9 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                             _message(db, session_id, "system", "PR 已包含最新 main，没有文件冲突，按改动选择并验证测试。")
                             triage.save(db, session_id, unchanged)
 
-                            def select_unchanged(problem, tree):
+                            def select_unchanged(problem, tree, facts):
                                 return _invoke_selection_only_agent(
-                                    db, s, unchanged, problem, tree,
+                                    db, s, unchanged, problem, tree, facts,
                                     cfg=effective_cfg, cli=cli, model=model, effort=effort,
                                     on_process=on_process, is_cancelled=is_cancelled,
                                 )
@@ -3610,20 +3612,12 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                         else:
                             with git_tree._repo_lock(git_tree._repo_key(workspace["path"])):
                                 report = triage.prepare(s)
-                    if (s["source_kind"] != "github_pr" and not feedback and not s.get("batch_id")
+                    clean_local_pr = (s["source_kind"] != "github_pr" and not feedback and not s.get("batch_id")
                             and not resume and not report["conflicts"] and s.get("pr_number")
                             and (not s["pr_head_sha"] or s["pr_head_sha"] == report["head"])
-                            and git_tree._is_ancestor(Path(wt), report["base"], report["head"])):
-                        # A clean workspace at this exact tip also rules out a pending merge.
-                        checked_tip = (_check_workspace(s) if s["source_kind"] == "github_pr"
-                                       else _requirement_pushed_tip(db, s))
-                        if checked_tip != report["head"]:
-                            raise RuntimeError("PR 工作树已变化，请重新同步。")
-                        if is_cancelled():
-                            return
-                        if not is_cancelled():
-                            finish_unchanged(report, lease.version)
-                        return
+                            and git_tree._is_ancestor(Path(wt), report["base"], report["head"]))
+                    if clean_local_pr and _requirement_pushed_tip(db, s) != report["head"]:
+                        raise RuntimeError("PR 工作树已变化，请重新同步。")
                     report.pop("waiting_ci", None)
                     previous_tests = report["tests"]
                     resolved = bool(resume and report.get("resolved"))
@@ -3663,9 +3657,9 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                             report["selection_asked"] = True
                         return result
 
-                    def request_selection(problem, tree):
+                    def request_selection(problem, tree, facts):
                         return _invoke_selection_only_agent(
-                            db, s, report, problem, tree,
+                            db, s, report, problem, tree, facts,
                             cfg=effective_cfg, cli=cli, model=model, effort=effort,
                             on_process=on_process, is_cancelled=is_cancelled,
                         )
@@ -3687,7 +3681,8 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                     if delivered or first_failure is not None or (resolved and not retry_repair and continuing):
                         text = s.get("last_output") or text
                         _add_event(db, session_id, "progress", "继续交付已验证提交" if delivered else "继续验证已解决的冲突")
-                    elif report["conflicts"] or not s.get("batch_id") or feedback or retry_repair or not continuing:
+                    elif not clean_local_pr and (report["conflicts"] or not s.get("batch_id") or feedback
+                                                 or retry_repair or not continuing):
                         manual_instruction = (
                             report.get("feedback") or body.instruction or ""
                         ).strip()
@@ -3754,7 +3749,7 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                                         tree = triage.verify(
                                             current, report,
                                             select_optional=bool(
-                                                automatic or cfg["auto_test"]
+                                                clean_local_pr or automatic or cfg["auto_test"]
                                                 or cfg["auto_commit_push"]
                                             ),
                                             automatic=automatic,
@@ -3890,6 +3885,7 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                                 db, session_id, "progress", "测试后应用运行中补充消息",
                                 "重新处理已收到的手动补充说明，并将再次验证测试。",
                             )
+                            clean_local_pr = False
                             text = invoke_agent(False, pending_only=True)
                             if text is None:
                                 return
@@ -3917,8 +3913,16 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
 
                         _check_batch_active(db, current)
                         lease.check(db)
-                        if s.get("batch_id"):
+                        if clean_local_pr:
+                            if (_requirement_pushed_tip(db, current) != report["head"]
+                                    or triage._git(Path(wt), "rev-parse", "HEAD^{tree}").strip() != tree):
+                                raise _VersionChanged("验证期间 PR 工作树已变化，请重新同步。")
+                            if not is_cancelled():
+                                finish_unchanged(report, lease.version)
+                            return
+                        if s.get("batch_id") or cfg["auto_commit_push"] or current["source_kind"] == "github_pr":
                             _require_auto_tests(report)
+                        if s.get("batch_id"):
                             number = s["delivery_pr_number"] or s["pr_number"]
                             ref = f"refs/pull/{number}/head"
                             refs = conflict_repo_lock.remote_refs(workspace, "refs/heads/main", ref)

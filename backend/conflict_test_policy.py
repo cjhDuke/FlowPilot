@@ -753,11 +753,23 @@ def validate_selection(selection, path, tree, facts):
             )
         if not has_test and not selection["limitations"] and not has_limited_command:
             raise ValueError(f"{covered_path} 缺少对应测试但未标记验证局限。")
-    if scope in ("integration", "broad") and not any(
-        item["kind"] == "suite" or (item["kind"] in ("node", "pytest") and item.get("integration"))
-        for item in checks.values()
-    ):
-        raise ValueError("跨模块或扩大范围时至少需要集成测试或全量套件。请在真实集成用例的 checks 项中填写 integration=true，并在 reason 说明验证的模块交互。")
+    if scope in ("integration", "broad"):
+        integration = {
+            key for key, item in checks.items()
+            if item["kind"] in ("node", "pytest") and item.get("integration")
+        }
+        if not integration:
+            raise ValueError("跨模块或扩大范围时至少需要集成测试或全量套件。请在真实集成用例的 checks 项中填写 integration=true，并在 reason 说明验证的模块交互。")
+        if not missing:
+            sources = facts["source_conflicts"] | facts["source_changed"]
+            linked = {name for name in sources if integration & coverage.get(name, set())}
+            if sources and not linked:
+                raise ValueError("请在 coverage 中将集成用例关联到实际改动或冲突的源码路径。")
+            modules = {_module(name) for name in facts["source_conflicts"]}
+            if len(modules) > 1:
+                uncovered = modules - {_module(name) for name in linked & facts["source_conflicts"]}
+                if uncovered:
+                    raise ValueError("集成用例未关联冲突模块，请在 coverage 中补充：" + "、".join(sorted(uncovered)))
     if scope == "full":
         selected_suites = {
             item["runner"] for item in checks.values() if item["kind"] == "suite"
@@ -774,9 +786,14 @@ def validate_selection(selection, path, tree, facts):
     return checks, coverage
 
 
-def build_plan(path, tree, base, conflicts, select_optional, report):
+def build_plan(path, tree, base, conflicts, select_optional, report, snapshot=None):
     report.pop("missing_coverage", None)
-    facts = collect_facts(path, tree, base, conflicts, select_optional)
+    # One verify() invocation owns one fixed (base, tree) pair, including retries.
+    if snapshot is None:
+        snapshot = {}
+    if not snapshot:
+        snapshot.update(collect_facts(path, tree, base, conflicts, select_optional))
+    facts = snapshot
     skip_reason = rule_skip_reason(facts)
     if skip_reason and not report.get("required_case_ids"):
         report["selection_source"] = "rule_skip"
@@ -804,7 +821,7 @@ def build_plan(path, tree, base, conflicts, select_optional, report):
         }
     requested_full = bool(report.get("user_requested_full"))
     if requested_full:
-        facts["minimum_scope"] = "full"
+        facts = dict(facts, minimum_scope="full")
     selection = report.get("agent_selection")
     corrections = []
     draft = report.get("selection_draft")
@@ -943,6 +960,7 @@ FlowPilot 会校验上述规则下限。只能补充，不能删减此前必跑�
 每个 pytest/node 检查项必须填写 selector，每个用例单列一项，禁止只填文件、用 name 替代 selector 或指定整文件。
 pytest 用函数名或 TestClass::test_method，Node 用真实用例标题（嵌套用「父标题 > 子标题」）。coverage.checks 优先引用本清单中从 1 开始的检查序号（如 "@1"），系统会生成 ID。
 scope 为 integration 或 broad 时，至少一个真实集成用例必须在 checks 项内显式写 "integration":true，并用 reason 说明实际验证的模块交互。不要给普通单测虚标，也不要用全量套件规避。
+在 coverage 中将集成用例关联到实际验证的源码。跨模块冲突时，每个冲突模块都要有关联的集成用例，明确说明双方原有功能和合并后的交互如何验证。
 scope 取 affected_modules、conflict_modules、integration、broad、full 或 docs_only 之一。
 只有明确需要全量时才使用 {{"kind":"suite","runner":"pytest","reason":"影响范围不清，执行全量测试"}} 等套件项。
 缺少测试时可用 {{"kind":"command","argv":["npm","run","build"],"purpose":"build","label":"构建","reason":"缺少对应测试","limitation":"未覆盖运行时行为"}} 等已声明命令。
