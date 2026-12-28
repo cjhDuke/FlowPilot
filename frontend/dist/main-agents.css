@@ -3695,6 +3695,31 @@ button.ma-subtask-event-main:focus-visible { outline: 2px solid rgba(37, 99, 235
   text-decoration: none;
 }
 
+.fp-worktree-delete-copy {
+  display: block;
+  min-width: 0;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.fp-worktree-delete-branch {
+  flex: none;
+  padding: 4px 8px;
+  border: 1px solid rgba(31, 122, 92, .2);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, .68);
+  color: #1f5b45;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 650;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.fp-worktree-delete-branch:hover {
+  background: #dff5eb;
+}
+
 .fp-agent-notice-close {
   display: inline-grid;
   place-items: center;
@@ -3718,6 +3743,7 @@ button.ma-subtask-event-main:focus-visible { outline: 2px solid rgba(37, 99, 235
 }
 
 .fp-agent-notice-main:focus-visible,
+.fp-worktree-delete-branch:focus-visible,
 .fp-agent-notice-close:focus-visible {
   outline: 2px solid rgba(37, 99, 235, .55);
   outline-offset: 2px;

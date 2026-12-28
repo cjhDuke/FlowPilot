@@ -4,9 +4,14 @@ import {documentError,documentTypes,documentHint} from './documents.js'
 
 const kinds={goal:'项目目标',module:'功能模块',requirement:'具体需求'}
 const statuses={pending:'待澄清',confirmed:'已确认',deferred:'暂缓',excluded:'已排除'}
-const events={chat:'对话分析',edit:'编辑',undo:'撤销',confirm:'确认需求',agreement:'更新约定',sync:'同步看板'}
+const events={chat:'对话分析',edit:'编辑',undo:'撤销',confirm:'确认需求',agreement:'更新约定',sync:'同步看板',archive:'归档并新开',restore:'调出归档'}
 const priorities={high:'高',medium:'中',low:'低'}
 const fields={scope:'功能范围',objective:'实现目标',acceptance:'验收标准'}
+export const panoramaStarterPrompts=[
+  {label:'新增一个功能',hint:'从用户场景和关键流程说起',text:'我们需要为现有产品新增一个功能。请帮我梳理用户场景、关键流程、边界条件和验收标准，并指出哪些地方需要我确认。'},
+  {label:'重构已有流程',hint:'说清现状、痛点和期望',text:'现在有一个使用不顺的流程，我想重新设计。请先帮我拆分现状中的模块与问题，再整理出可渐进落地的目标、需求和验收标准。'},
+  {label:'整理一份文档',hint:'上传文档后一起分析',text:'我会附上一份需求文档。请提取其中的项目目标、功能模块、具体需求和依赖关系，并标出含糊或互相冲突的地方。'},
+]
 const toggle=(list,id)=>list.includes(id)?list.filter(k=>k!==id):[...list,id]
 const maxInterfaces=6
 const blankInterface=()=>({name:'',inputs:'',outputs:'',errors:''})
@@ -50,6 +55,20 @@ function agreementSummary(value){
   if(agreement.standards)parts.push('项目规范 '+agreement.standards.length+' 字')
   if(agreement.interfaces.length)parts.push(agreement.interfaces.length+' 个通用接口')
   return parts.length?parts.join(' · '):'尚未设置'
+}
+
+function archiveTime(value){
+  const date=new Date(value)
+  if(Number.isNaN(date.getTime()))return ''
+  return date.toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false})
+}
+
+function archiveMeta(item){
+  const parts=[archiveTime(item?.archived_at)]
+  if(item?.requirement_count)parts.push(item.requirement_count+' 项需求')
+  if(item?.message_count)parts.push(item.message_count+' 条对话')
+  if(parts.filter(Boolean).length===0)parts.push('归档分析')
+  return parts.filter(Boolean).join(' · ')
 }
 
 function attachment(file){
@@ -179,6 +198,7 @@ export function createPanorama(React,request,Choice,glass){
     const [busy,wait]=useState(false),[error,fail]=useState(''),[notice,tell]=useState('')
     const [past,preview]=useState(null)
     const [agreementMode,setAgreementMode]=useState('view'),[agreementDraft,setAgreementDraft]=useState(null)
+    const [restoreTarget,setRestoreTarget]=useState('')
     const feed=useRef(null),upload=useRef(null),panel=useRef(null)
     const inFlight=useRef(false),historyToken=useRef(0),draftGuard=useRef(false)
     useEffect(()=>{
@@ -188,7 +208,7 @@ export function createPanorama(React,request,Choice,glass){
       const token=++historyToken.current
       return request('/panorama').then(p=>{
         if(token!==historyToken.current)return
-        setPlan(p);fail('');preview(null);choose([])
+        setPlan(p);fail('');preview(null);choose([]);setRestoreTarget('')
       }).catch(e=>{if(token===historyToken.current)fail(e.message)})
     }
     useEffect(()=>{reload()},[])
@@ -197,12 +217,14 @@ export function createPanorama(React,request,Choice,glass){
     if(!plan)return h('section',{className:'pna pna-boot'},h('p',null,error||'正在载入全景图…'),error&&button('重试',reload,false,'secondary'))
     const visible=past||plan, nodes=visible.nodes, focus=nodes.find(n=>n.id===selected)
     const starting=!past&&!nodes.length&&!plan.messages.length
+    const archives=Array.isArray(plan.archives)?plan.archives:[]
+    const hasAnalysis=!!(nodes.length||plan.messages.length)
     const savedAgreement=normalizedAgreement(plan.agreement)
     const agreementCheck=validateAgreement(agreementDraft||savedAgreement)
     const hasAgreementDraft=agreementMode!=='view'&&!!agreementDraft&&
       agreementSignature(agreementDraft)!==agreementSignature(plan.agreement)
     draftGuard.current=hasAgreementDraft
-    const tabs=past?['历史']:['对话',...(focus?['详情']:[]),'约定',...(nodes.length?['确认']:[]),...(plan.history.length?['历史']:[])]
+    const tabs=past?['历史']:['对话',...(focus?['详情']:[]),'约定',...(nodes.length?['确认']:[]),...(archives.length?['归档']:[]),...(plan.history.length?['历史']:[])]
     const currentTab=tabs.includes(tab)?tab:tabs[0]
     const requirements=nodes.filter(n=>n.kind==='requirement')
     const pending=requirements.filter(n=>n.status==='pending')
@@ -224,8 +246,11 @@ export function createPanorama(React,request,Choice,glass){
         }
         const result=await request('/panorama','POST',{repo:plan.repo,revision:plan.revision,action,...extra},action==='chat'?profile.key:undefined)
         setPlan(result);choose([]);preview(null)
-        if(action==='agreement'){setAgreementMode('view');setAgreementDraft(null)}
+        if(action==='agreement'||action==='archive'||action==='restore'){setAgreementMode('view');setAgreementDraft(null)}
         else edit(null)
+        if(action==='archive'||action==='restore'){
+          pick('');edit(null);write('');attach(null);setTab('对话');setRestoreTarget('')
+        }
         if(action==='chat'){write('');attach(null)}
         if(action==='agreement'){
           const reset=result.changed?.length||0
@@ -238,6 +263,8 @@ export function createPanorama(React,request,Choice,glass){
         if(action==='sync')tell('看板已同步，更新 '+result.changed.length+' 项卡片')
         if(action==='confirm')tell('已确认 '+extra.ids.length+' 项需求')
         if(action==='undo')tell('已撤销上一步')
+        if(action==='archive')tell('本次分析已归档，可以开始新一轮设计；旧分析可在“归档”中随时调出。')
+        if(action==='restore')tell(result.swapped?'已调出归档分析；调出前的当前分析也已自动归档并保留。':'已调出归档分析。')
         return true
       }catch(e){fail(e.message);return false}finally{inFlight.current=false;wait(false)}
     }
@@ -282,6 +309,10 @@ export function createPanorama(React,request,Choice,glass){
       }catch(e){if(token===historyToken.current)fail(e.message)}
     }
     function exitPreview(){historyToken.current++;preview(null)}
+    function restoreArchive(archiveId){
+      if(!archiveId||busy||inFlight.current)return
+      return act('restore',{archive_id:archiveId})
+    }
     const linked=n=> {
       const c=visible.cards[n.id]
       return c&&h('div',{className:'pna-link'},'看板 · '+(c.deleted_at?'已移除':({backlog:'待开发',doing:'进行中',ready:'待验收',done:'已完成'}[c.status])),
@@ -323,6 +354,27 @@ export function createPanorama(React,request,Choice,glass){
           h('small',null,description)),
         button(action,open,false,(agreementDirty?'primary':'secondary')+' pna-small-btn'))
     }
+    const archiveCard=item=>h('article',{key:item.id,className:'pna-archive-card'},
+      h('div',{className:'pna-archive-card-main'},
+        h('strong',null,item.title||'未命名分析'),
+        h('small',null,archiveMeta(item))),
+      restoreTarget===item.id
+        ? h('div',{className:'pna-archive-confirm',role:'group','aria-label':'确认调出归档分析'},
+            h('small',null,hasAnalysis
+              ? '调出后，当前分析会先自动归档，不会丢失。'
+              : '这份分析会调回当前工作区。'),
+            button('确认调出',()=>restoreArchive(item.id),busy,'primary pna-small-btn'),
+            button('取消',()=>setRestoreTarget(''),false,'secondary pna-small-btn'))
+        : button('调出',()=>setRestoreTarget(item.id),busy||past,'secondary pna-small-btn'))
+    const archivePanel=leading=>h('section',{className:'pna-archive-panel'+(leading?' pna-archive-leading':'')},
+      h('div',{className:'pna-archive-head'},
+        h('div',null,
+          h('strong',null,'已归档分析'),
+          h('small',null,'归档会保留当前节点与对话，并开启一次新的设计；调出时如果当前已有分析，会先自动归档。')),
+        h('span',{className:'pna-archive-count'},archives.length+' 份')),
+      archives.length
+        ? h('div',{className:'pna-archive-list'},archives.map(archiveCard))
+        : h('p',{className:'pna-archive-empty'},'还没有归档分析。完成一次梳理后，可以在页面顶部选择“归档并新开”。'))
     function technicalPlan(n){
       const parents=n.dependsOn.map(id=>nodes.find(x=>x.id===id)?.technical).filter(Boolean)
       if(!n.technical&&!parents.length)return null
@@ -392,20 +444,44 @@ export function createPanorama(React,request,Choice,glass){
           h(AgreementContent,{agreement:savedAgreement})),
         h('small',{className:'pna-agreement-footnote'},'修改约定要先复核再保存；保存会退回已确认需求，已同步卡片需重新确认并再次同步后才更新。'))
     }
+    const startSteps=[
+      ['01','描述目标','用自然语言说清场景、问题与约束，也可以直接上传需求文档。'],
+      ['02','澄清与拆分','分析师生成项目目标、功能模块和具体需求，你逐项补充并确认。'],
+      ['03','同步看板','确认后的需求同步到看板，再领取进入开发；分析可随时归档重来。'],
+    ]
+    const startStage=h('div',{className:'pna-start-stage'},
+      h('section',{className:'pna-start-hero'},
+        h('div',{className:'pna-start-copy'},
+          h('span',{className:'pna-start-kicker'},'需求分析工作区'),
+          h('strong',null,'把想法梳理成清晰、可执行的需求'),
+          h('p',null,'从一句目标或一份文档开始。FlowPilot 会帮你拆出项目目标、功能模块和具体需求，确认后再同步到看板。'),
+          h('div',{className:'pna-start-badges'},
+            h('span',null,'自然语言 / 文档输入'),
+            h('span',null,'逐项澄清确认'),
+            h('span',null,'可归档、可调出'))),
+        h('ol',{className:'pna-start-flow'},startSteps.map(([number,title,description])=>
+          h('li',{key:number},h('b',null,number),h('div',null,h('strong',null,title),h('small',null,description)))))),
+      h('section',{className:'pna-start-examples','aria-label':'需求示例'},
+        h('div',{className:'pna-start-examples-head'},
+          h('strong',null,'不知道从哪开始？先点一个示例'),
+          h('small',null,'点击后会填入输入框，可以继续修改再发送。')),
+        h('div',{className:'pna-start-prompt-grid'},panoramaStarterPrompts.map(item=>
+          h('button',{key:item.label,type:'button',className:'pna-start-prompt',disabled:busy,
+            onClick:()=>write(item.text)},h('b',null,item.label),h('span',null,item.hint))))))
     const messages=h(React.Fragment,null,
-      !past&&agreementCallout(starting),
-      h('div',{className:'pna-scroll',ref:feed},
+      !past&&!starting&&agreementCallout(false),
+      starting?startStage:h('div',{className:'pna-scroll',ref:feed},
         !plan.messages.length&&h('article',{className:'pna-intro'},
-          h('strong',null,starting?'你想解决什么问题？':'继续梳理需求'),
-          h('p',null,starting?'描述使用场景，或上传文档，生成项目目标、模块和具体需求。':'说说还需要补充的功能、约束或验收标准。'),
+          h('strong',null,'继续梳理需求'),
+          h('p',null,'说说还需要补充的功能、约束或验收标准。'),
           !text&&!file&&button('填入示例',()=>write('为社区图书馆设计预约借书系统。读者能查库存、预约和取消，管理员能确认取书。请梳理依赖并指出需要澄清的问题。'))),
         plan.messages.map((m,i)=>h('div',{key:i,className:'pna-msg '+m.role},m.content)),
         busy&&h('small',{role:'status'},'正在处理…')),
       focus&&h('div',{className:'pna-row pna-focus'},h('span',null,'讨论 · '+focus.title),button('取消聚焦',()=>pick(''),false,'secondary')),
-      h('div',{className:'pna-compose'},
-        plan.repo&&h('small',null,'发送时会附上已提交代码的相对路径和符号摘要。'),
+      h('div',{className:'pna-compose'+(starting?' pna-compose-start':'')},
+        plan.repo&&h('small',null,starting?'描述目标、使用场景或问题；也可以上传需求文档。':'发送时会附上已提交代码的相对路径和符号摘要。'),
         file&&button(file.name+' ×',()=>attach(null)),
-        h('textarea',{'aria-label':'需求描述',rows:starting?5:3,value:text,onChange:e=>write(e.target.value),placeholder:focus?'补充这个节点的范围或验收标准…':'描述需求，或说明要做的修改…',
+        h('textarea',{'aria-label':'需求描述',rows:starting?6:3,value:text,onChange:e=>write(e.target.value),placeholder:focus?'补充这个节点的范围或验收标准…':starting?'例如：为社区图书馆设计预约借书系统，读者可以查询库存、预约和取消，管理员可以确认取书…':'描述需求，或说明要做的修改…',
           onKeyDown:e=>{if(e.ctrlKey&&e.key==='Enter')send()}}),
         h('input',{type:'file',hidden:true,ref:upload,accept:documentTypes,onChange:e=>{
           const f=e.target.files[0];e.target.value=''
@@ -416,7 +492,9 @@ export function createPanorama(React,request,Choice,glass){
             title:'模型与密钥设置 · '+(profile?.model||'设置模型'),'aria-label':'模型与密钥设置 · '+(profile?.model||'设置模型')},
             h('span',null,profile?.model||'设置模型'))),
           button(starting?'开始分析':'发送',send,(!text.trim()&&!file)||hasAgreementDraft,'primary send'))),
-      starting&&button('手动创建项目目标',()=>add('goal'),locked,'secondary pna-manual'))
+      starting&&agreementCallout(true),
+      starting&&archives.length>0&&archivePanel(true),
+      starting&&button('不经过 AI，手动创建项目目标',()=>add('goal'),locked,'secondary pna-manual'))
     const reviewItem=n=>h('article',{key:n.id,className:'pna-check-row'},
       h('label',{className:'pna-check'},
         n.status==='pending'&&h('input',{type:'checkbox',checked:ids.includes(n.id),onChange:()=>choose(toggle(ids,n.id))}),
@@ -455,6 +533,8 @@ export function createPanorama(React,request,Choice,glass){
         h('div',{className:'pna-head-actions'},
           !!requirements.length&&h('span',{className:'pna-count'},'已确认 '+confirmed.length+' / '+requirements.length),
           !past&&plan.undo!=null&&button('撤销',()=>act('undo'),locked),
+          !past&&hasAnalysis&&button('归档并新开',()=>act('archive'),locked,'secondary pna-archive-action'),
+          !past&&archives.length>0&&button('已归档 '+archives.length,()=>setTab('归档'),false,'secondary'),
           button('需求看板',()=>go(5),false,'secondary'),
           !past&&plan.source==='local'&&confirmed.length>0&&button('同步至看板',()=>act('sync'),locked,'primary'))),
       (error||notice||past||plan.source!=='local')&&h('div',{className:'pna-note '+noteKind,role:'status'},
@@ -474,7 +554,7 @@ export function createPanorama(React,request,Choice,glass){
             h('div',{className:'pna-empty'},h('div',{className:'pna-tree','aria-hidden':true},h('i'),h('i'),h('i')),
               h('h2',null,past?'该版本没有节点':'先确定项目目标'),
               !past&&button('创建项目目标',()=>add('goal'),locked)))),
-        h('fieldset',{disabled:busy,ref:panel,'aria-label':'需求分析操作'},
+        h('fieldset',{disabled:busy,ref:panel,'aria-label':'需求分析操作',className:starting?'pna-start-fieldset':''},
           editing?h(Editor,{node:editing,nodes,save,cancel:()=>edit(null),
             remove:nodes.some(n=>n.id===editing.id)&&!plan.links[editing.id]?()=>act('edit',{nodes:nodes.filter(n=>n.id!==editing.id)}):null}):
           h(React.Fragment,null,
@@ -488,7 +568,7 @@ export function createPanorama(React,request,Choice,glass){
                   items: tabs.map(t => ({value: t, label: t})),
                 })
               : h('nav',null,tabs.map(t=>h('button',{key:t,className:t===currentTab?'active':'',onClick:()=>setTab(t)},t)))),
-            currentTab==='约定'?agreementPanel():currentTab==='对话'?messages:currentTab==='确认'?review:currentTab==='历史'?history:
+            currentTab==='约定'?agreementPanel():currentTab==='对话'?messages:currentTab==='确认'?review:currentTab==='归档'?archivePanel():currentTab==='历史'?history:
               h('div',{className:'pna-scroll'},focus?h(React.Fragment,null,details(focus),
                 h('div',{className:'pna-row'},button('编辑',()=>edit(focus)),button('局部讨论',()=>setTab('对话')),
                   focus.kind==='requirement'&&focus.status==='pending'&&button('确认需求',()=>act('confirm',{ids:[focus.id]}),false,'primary'))):
