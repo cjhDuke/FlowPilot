@@ -632,17 +632,16 @@ test('主 Agent 会话可切换完全访问权限并明确提示风险', () => {
   assert.match(css, /\.ma-composer-settings \.mode-full/)
 })
 
-test('主 Agent 页面提供 1–15 全局并发上限调节', () => {
+test('主 Agent 左栏不再展示调度并发数，并发调节移入高级设置', () => {
   const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  const settings = readFileSync(new URL('./dist/app-settings.js', import.meta.url), 'utf8')
   const css = readFileSync(new URL('./dist/main-agents.css', import.meta.url), 'utf8')
-  assert.match(source, /Array\.from\(\{length: 15\}/)
-  assert.match(source, /\/scheduler\/config/)
-  assert.match(source, /method: 'PUT'/)
-  assert.match(source, /onValueChange: updateConcurrencyLimit/)
-  assert.match(source, /调度并发上限/)
-  assert.match(source, /最高 15/)
-  assert.match(source, /ma-concurrency-control/)
-  assert.match(css, /\.ma-concurrency-control/)
+  assert.doesNotMatch(source, /CONCURRENCY_OPTIONS|loadConcurrency|updateConcurrencyLimit/)
+  assert.doesNotMatch(source, /ma-concurrency-control/)
+  assert.doesNotMatch(source, /\/scheduler\/config/)
+  assert.doesNotMatch(css, /\.ma-concurrency-control/)
+  assert.match(settings, /\/scheduler\/config/)
+  assert.match(settings, /全局调度并发上限/)
 })
 
 test('提交 PR 后仍可继续 Commit 并重新打开完整 PR 预览', () => {

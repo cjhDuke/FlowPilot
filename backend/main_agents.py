@@ -160,6 +160,7 @@ CREATE TABLE IF NOT EXISTS wb_main_agent_settings(
     id INTEGER PRIMARY KEY CHECK(id=1),
     delegation_rules TEXT NOT NULL,
     max_unfinished_tasks INTEGER NOT NULL DEFAULT 16,
+    max_concurrent_subtasks INTEGER NOT NULL DEFAULT 4,
     updated TEXT NOT NULL
 );
 
@@ -549,9 +550,44 @@ MAX_TASK_RESULT_CHARS = 24000
 DEFAULT_MAX_UNFINISHED_TASKS = 16
 MIN_UNFINISHED_TASKS = 1
 MAX_UNFINISHED_TASKS = 64
+DEFAULT_MAX_CONCURRENT_SUBTASKS = 4
+MIN_CONCURRENT_SUBTASKS = 1
+MAX_CONCURRENT_SUBTASKS = 15
 MAX_IDENTICAL_DISPATCH_FAILURES = 2
 MAX_IDENTICAL_REJECTIONS = 2
-_TASK_GATE = threading.BoundedSemaphore(4)
+
+
+class _ResizableTaskGate:
+    def __init__(self, limit: int):
+        self._condition = threading.Condition()
+        self._limit = max(MIN_CONCURRENT_SUBTASKS, min(MAX_CONCURRENT_SUBTASKS, int(limit)))
+        self._active = 0
+
+    @property
+    def limit(self) -> int:
+        with self._condition:
+            return self._limit
+
+    def configure(self, limit: int) -> None:
+        with self._condition:
+            self._limit = max(MIN_CONCURRENT_SUBTASKS, min(MAX_CONCURRENT_SUBTASKS, int(limit)))
+            self._condition.notify_all()
+
+    def __enter__(self):
+        with self._condition:
+            while self._active >= self._limit:
+                self._condition.wait()
+            self._active += 1
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        with self._condition:
+            self._active = max(0, self._active - 1)
+            self._condition.notify()
+        return False
+
+
+_TASK_GATE = _ResizableTaskGate(DEFAULT_MAX_CONCURRENT_SUBTASKS)
 _SUBTASK_DISPATCH_LOCK = threading.RLock()
 _ACTIVE_SUBTASKS_LOCK = threading.RLock()
 _ACTIVE_SUBTASKS: dict[str, dict] = {}
@@ -1125,6 +1161,9 @@ class DelegationSettings(BaseModel):
     max_unfinished_tasks: int | None = Field(
         default=None, ge=MIN_UNFINISHED_TASKS, le=MAX_UNFINISHED_TASKS,
     )
+    max_concurrent_subtasks: int | None = Field(
+        default=None, ge=MIN_CONCURRENT_SUBTASKS, le=MAX_CONCURRENT_SUBTASKS,
+    )
 
 
 class ExecutorRuleUpdate(BaseModel):
@@ -1244,6 +1283,11 @@ def init_tables(conn) -> None:
         conn.execute(
             "ALTER TABLE wb_main_agent_settings ADD COLUMN max_unfinished_tasks INTEGER NOT NULL DEFAULT "
             f"{DEFAULT_MAX_UNFINISHED_TASKS}"
+        )
+    if "max_concurrent_subtasks" not in settings_columns:
+        conn.execute(
+            "ALTER TABLE wb_main_agent_settings ADD COLUMN max_concurrent_subtasks INTEGER NOT NULL DEFAULT "
+            f"{DEFAULT_MAX_CONCURRENT_SUBTASKS}"
         )
     conn.execute(
         "INSERT OR IGNORE INTO wb_main_agent_settings(id,delegation_rules,updated) VALUES(1,?,?)",
@@ -1611,6 +1655,16 @@ def _normalized_max_unfinished_tasks(value) -> int:
     return DEFAULT_MAX_UNFINISHED_TASKS
 
 
+def _normalized_max_concurrent_subtasks(value) -> int:
+    try:
+        limit = int(value)
+    except (TypeError, ValueError):
+        return DEFAULT_MAX_CONCURRENT_SUBTASKS
+    if MIN_CONCURRENT_SUBTASKS <= limit <= MAX_CONCURRENT_SUBTASKS:
+        return limit
+    return DEFAULT_MAX_CONCURRENT_SUBTASKS
+
+
 def _max_unfinished_tasks(conn) -> int:
     try:
         row = conn.execute(
@@ -1623,10 +1677,23 @@ def _max_unfinished_tasks(conn) -> int:
     return _normalized_max_unfinished_tasks(row["max_unfinished_tasks"])
 
 
+def _max_concurrent_subtasks(conn) -> int:
+    try:
+        row = conn.execute(
+            "SELECT max_concurrent_subtasks FROM wb_main_agent_settings WHERE id=1"
+        ).fetchone()
+    except sqlite3.Error:
+        return DEFAULT_MAX_CONCURRENT_SUBTASKS
+    if not row:
+        return DEFAULT_MAX_CONCURRENT_SUBTASKS
+    return _normalized_max_concurrent_subtasks(row["max_concurrent_subtasks"])
+
+
 def _delegation_settings(conn) -> dict:
     try:
         row = conn.execute(
-            "SELECT delegation_rules, max_unfinished_tasks, updated FROM wb_main_agent_settings WHERE id=1"
+            "SELECT delegation_rules, max_unfinished_tasks, max_concurrent_subtasks, updated "
+            "FROM wb_main_agent_settings WHERE id=1"
         ).fetchone()
         if row:
             modules = _load_delegation_modules(row["delegation_rules"])
@@ -1634,6 +1701,7 @@ def _delegation_settings(conn) -> dict:
                 "delegation_rules": _compose_delegation_rules(modules),
                 "modules": _delegation_module_views(modules),
                 "max_unfinished_tasks": _normalized_max_unfinished_tasks(row["max_unfinished_tasks"]),
+                "max_concurrent_subtasks": _normalized_max_concurrent_subtasks(row["max_concurrent_subtasks"]),
                 "updated": row["updated"],
             }
     except sqlite3.Error:
@@ -1643,6 +1711,7 @@ def _delegation_settings(conn) -> dict:
         "delegation_rules": _compose_delegation_rules(modules),
         "modules": _delegation_module_views(modules),
         "max_unfinished_tasks": DEFAULT_MAX_UNFINISHED_TASKS,
+        "max_concurrent_subtasks": DEFAULT_MAX_CONCURRENT_SUBTASKS,
         "updated": "",
     }
 
@@ -7800,6 +7869,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
 
     with connect() as conn:
         init_tables(conn)
+        _TASK_GATE.configure(_max_concurrent_subtasks(conn))
         interrupted = conn.execute(
             "SELECT id FROM wb_main_agent WHERE status IN ('queued','running')"
         ).fetchall()
@@ -7875,8 +7945,9 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             payload.modules is None
             and payload.delegation_rules is None
             and payload.max_unfinished_tasks is None
+            and payload.max_concurrent_subtasks is None
         ):
-            raise HTTPException(422, "请提交全局约束模块、旧版派活规则或未完成子任务上限。")
+            raise HTTPException(422, "请提交全局约束模块、旧版派活规则、并发或未完成子任务上限。")
         modules = None
         if payload.modules is not None:
             raw_modules = [item.model_dump() for item in payload.modules]
@@ -7893,7 +7964,8 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             modules = _load_delegation_modules(raw_rules)
         with connect() as conn:
             row = conn.execute(
-                "SELECT delegation_rules, max_unfinished_tasks FROM wb_main_agent_settings WHERE id=1"
+                "SELECT delegation_rules, max_unfinished_tasks, max_concurrent_subtasks "
+                "FROM wb_main_agent_settings WHERE id=1"
             ).fetchone()
             if modules is None:
                 modules = (
@@ -7907,19 +7979,29 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                 limit = _normalized_max_unfinished_tasks(row["max_unfinished_tasks"])
             else:
                 limit = DEFAULT_MAX_UNFINISHED_TASKS
+            if payload.max_concurrent_subtasks is not None:
+                concurrent_limit = int(payload.max_concurrent_subtasks)
+            elif row is not None:
+                concurrent_limit = _normalized_max_concurrent_subtasks(row["max_concurrent_subtasks"])
+            else:
+                concurrent_limit = DEFAULT_MAX_CONCURRENT_SUBTASKS
             encoded = _encoded_delegation_modules(modules)
             conn.execute(
                 """
-                INSERT INTO wb_main_agent_settings(id,delegation_rules,max_unfinished_tasks,updated)
-                VALUES(1,?,?,?)
+                INSERT INTO wb_main_agent_settings(
+                    id,delegation_rules,max_unfinished_tasks,max_concurrent_subtasks,updated
+                )
+                VALUES(1,?,?,?,?)
                 ON CONFLICT(id) DO UPDATE SET
                     delegation_rules=excluded.delegation_rules,
                     max_unfinished_tasks=excluded.max_unfinished_tasks,
+                    max_concurrent_subtasks=excluded.max_concurrent_subtasks,
                     updated=excluded.updated
                 """,
-                (encoded, limit, now()),
+                (encoded, limit, concurrent_limit, now()),
             )
             conn.commit()
+            _TASK_GATE.configure(concurrent_limit)
             return _delegation_settings(conn)
 
     @router.put("/main-agent-routes/{task_type}")

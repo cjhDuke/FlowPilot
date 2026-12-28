@@ -53,7 +53,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
   const animatedGlass = glass?.Modal ? {...glass, Modal: wrapAnimatedModal(React, glass.Modal)} : glass
   const Modal = animatedGlass.Modal
   const {useModels,ModelSettingsForm}=createModelSettings(React,animatedGlass,Choice,request)
-  const UnifiedSettings = createUnifiedSettings(React, animatedGlass, ModelSettingsForm)
+  const UnifiedSettings = createUnifiedSettings(React, animatedGlass, ModelSettingsForm, workbenchRequest)
   const useProjectSettings = createProjectSettings(React, animatedGlass, request, Choice)
   const Kanban=createKanban(React,animatedGlass,request,Choice)
   const Panorama=createPanorama(React,request,Choice,animatedGlass)
@@ -93,7 +93,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     const nav={value:String(page),onValueChange:v=>go(Number(v)),'aria-label':'主导航'}
     const brand=btn(null,()=>go(8),{className:'fp-brand',icon:logo,title:'FlowPilot','aria-label':'FlowPilot',tint:'#4176e6'})
     const settingsBtn = btn(mobile?null:'设置',openSettings,{icon:icon('settings'),size:'md',className:'fp-key',
-      title:'统一设置','aria-label':'统一设置'})
+      title:'设置','aria-label':'设置'})
     const guideBtn = btn('使用指南', () => go(10), {
       icon:icon('book'), size:'md',
       className:'fp-key fp-guide-key' + (page===10 ? ' active' : ''),
@@ -334,11 +334,15 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
           })),
           page===10 && h(UsageGuide,{onNavigate:go})
         )),
-      // 模型与密钥设置弹窗
+      // 统一设置弹窗
       h(UnifiedSettings, {
         open: settingsOpen,
         onClose: () => setSettingsOpen(false),
-        models
+        models,
+        onOpenAgentRules: () => {
+          setSettingsOpen(false)
+          go(7)
+        }
       }),
       h('div', {
         className: 'fp-claim-notices' + (previewNotice && page !== 6 ? ' with-preview' : ''),

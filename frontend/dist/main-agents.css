@@ -2699,69 +2699,6 @@ button.ma-subtask-event-main:focus-visible { outline: 2px solid rgba(37, 99, 235
   .ma-att-chip { max-width:100% }
 }
 
-.ma-concurrency-control {
-  flex: none;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 106px;
-  align-items: center;
-  gap: 8px;
-  margin: 14px 0 4px;
-  padding: 10px 12px;
-  border: 1px solid rgba(37, 99, 235, .24);
-  border-radius: 14px;
-  background: linear-gradient(145deg, rgba(255, 255, 255, .96), rgba(232, 242, 255, .94));
-  box-shadow: 0 6px 18px rgba(37, 99, 235, .08);
-}
-
-.ma-concurrency-head {
-  display: grid;
-  gap: 10px;
-}
-
-.ma-concurrency-copy {
-  display: grid;
-  gap: 2px;
-  min-width: 0;
-}
-
-.ma-concurrency-copy strong {
-  color: var(--ma-ink);
-  font-size: 14px;
-}
-
-.ma-concurrency-copy span {
-  color: var(--ma-muted);
-  font-size: 12px;
-  line-height: 1.45;
-}
-
-.ma-concurrency-control .fp-choice {
-  width: 100%;
-}
-
-.ma-concurrency-error {
-  margin: 0;
-  color: #b42318;
-  font-size: 12px;
-  line-height: 1.45;
-}
-
-@media (max-width: 980px) {
-  .ma-concurrency-control {
-    margin: 8px 0;
-    padding: 8px;
-    grid-template-columns: minmax(0, 1fr) 100px;
-  }
-
-  .ma-concurrency-copy span {
-    display: none;
-  }
-
-  .ma-concurrency-copy strong {
-    font-size: 13px;
-  }
-}
-
 /* Deliverables Card & Context Menu Styles */
 .ma-deliverables {
   margin: 12px 0;
@@ -3930,14 +3867,6 @@ button.ma-subtask-event-main:focus-visible { outline: 2px solid rgba(37, 99, 235
 
 .ma-agent-item.archived {
   background: rgba(244, 248, 255, .5);
-}
-
-.ma-concurrency-control {
-  border-color: rgba(255, 255, 255, .72);
-  background: rgba(255, 255, 255, .56);
-  box-shadow: 0 6px 18px rgba(27, 56, 96, .05), inset 0 1px 0 rgba(255, 255, 255, .85);
-  -webkit-backdrop-filter: blur(14px) saturate(1.4);
-  backdrop-filter: blur(14px) saturate(1.4);
 }
 
 .ma-panel,

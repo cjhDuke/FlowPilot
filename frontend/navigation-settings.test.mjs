@@ -15,11 +15,28 @@ test('左侧导航和页面逻辑不再包含首页、流程图与对话历史',
   assert.doesNotMatch(shell, /createHomeCode|HomeCodeThread|<Workspace|h\(Workspace/)
 })
 
-test('设置弹窗只保留模型与密钥配置', async () => {
+test('设置弹窗分为内置模型与密钥和高级设置', async () => {
   const settings = await readFile(join(frontend, 'app-settings.js'), 'utf8')
-  assert.match(settings, /title:\s*'模型与密钥'/)
+  assert.match(settings, /title:\s*'设置'/)
+  assert.match(settings, /label:\s*'内置模型与密钥'/)
+  assert.match(settings, /label:\s*'高级设置'/)
+  assert.match(settings, /SegmentedControl/)
+  assert.match(settings, /\/scheduler\/config/)
+  assert.match(settings, /\/main-agent-rules\/settings/)
+  assert.match(settings, /全局调度并发上限/)
+  assert.match(settings, /子任务执行并发/)
+  assert.match(settings, /未完成子任务上限/)
   assert.doesNotMatch(settings, /通用与专业模式|专业模式|首页文档处理模式|代码任务默认执行引擎/)
-  assert.doesNotMatch(settings, /SegmentedControl/)
+})
+
+test('模型名称默认折叠为摘要，避免撑高设置弹窗', async () => {
+  const modelSettings = await readFile(join(frontend, 'model-settings.js'), 'utf8')
+  const css = await readFile(join(frontend, 'shell.css'), 'utf8')
+  assert.match(modelSettings, /useState\(false\)/)
+  assert.match(modelSettings, /model-multi-summary/)
+  assert.match(modelSettings, /'aria-expanded':modelListOpen/)
+  assert.match(modelSettings, /modelListOpen && h\('div',\{className:'model-multi-body'/)
+  assert.match(css, /\.model-multi-summary\s*\{[^}]*text-overflow:\s*ellipsis/)
 })
 
 test('GitHub 登录入口交换状态灯与钥匙顺序，并在移动端保留钥匙图标', async () => {
