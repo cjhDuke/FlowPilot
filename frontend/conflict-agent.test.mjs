@@ -38,8 +38,12 @@ function batchPage(
   sessionList = [],
   configResponse = {clis: [], providers: []},
   handleConfigRequest = false,
+  indexOptions = {},
 ) {
   const slots = [], effects = []
+  const removed = new Set()
+  const refreshCalls = []
+  const refresh = indexOptions.refresh || (async () => {})
   let index, tree
   const React = {
     createElement: (tag, props, ...children) => ({tag, props, children}),
@@ -73,7 +77,11 @@ function batchPage(
     index = 0
     tree = walk(Page({
       projectRepo, initialSessionId,
-      sessionIndex: {sessions: sessionList, refresh: async () => {}},
+      sessionIndex: {
+        sessions: sessionList.filter(session => !removed.has(session.id)),
+        refresh: (...args) => { refreshCalls.push(args); return refresh(...args) },
+        remove: ids => { for (const id of [].concat(ids)) removed.add(id) },
+      },
     }))
     effects.splice(0).forEach(run => run())
   }
@@ -90,6 +98,8 @@ function batchPage(
     button: text => tree.find(n => n.tag === 'button' && n.children.includes(text))?.props,
     nodes: () => tree,
     text: () => tree.flatMap(n => n.children).filter(s => typeof s === 'string').join(' '),
+    removed: () => [...removed],
+    refreshCalls: () => refreshCalls.length,
     close: () => slots.forEach(slot => slot?.cleanup?.()),
   }
 }
@@ -755,6 +765,51 @@ test('删除冲突对话收到清理范围确认后直接删除会话和工作�
   ])
 })
 
+test('删除对话成功后不等列表刷新即移除会话并关闭详情', async t => {
+  const deletes = []
+  const session = {
+    id: 'one', source_kind: 'github_pr', pr_number: 8, pr_title: '单条删除样例',
+    status: 'ready', pr_state: 'open', worktree_path: 'D:/worktrees/pr-8',
+    worktree_exists: true, base_branch: 'main',
+  }
+  const other = {
+    id: 'two', source_kind: 'github_pr', pr_number: 9, pr_title: '保留会话',
+    status: 'completed', pr_state: 'open', worktree_path: '', worktree_exists: false,
+    base_branch: 'main',
+  }
+  const page = batchPage((path, options) => {
+    if (path.startsWith('/conflict-agents/pulls')) return {pulls: []}
+    if (options?.method === 'DELETE') {
+      deletes.push(path)
+      return {deleted: true, session_id: 'one'}
+    }
+    return {session: path.includes('/sessions/two') ? other : session}
+  }, 'one', 'D:/repo', [session, other], undefined, false, {
+    refresh: () => new Promise(() => {}),
+  })
+  t.after(page.close)
+  await page.draw()
+  const rows = () => page.nodes().filter(node =>
+    typeof node.props?.className === 'string'
+    && node.props.className.includes('ca-session-main'))
+  const titles = () => rows().map(row => row.children[0].children[0])
+  assert.deepEqual(titles(), ['PR #8 · 单条删除样例', 'PR #9 · 保留会话'])
+  assert.ok(page.nodes().some(node => node.props?.className === 'ca-detail'))
+
+  const pending = page.button('删除对话').onClick()
+  await page.draw()
+  page.nodes().find(node => node.props?.open && node.props?.title === '删除对话')
+    .props.onConfirm()
+  await pending
+  await page.draw()
+
+  assert.deepEqual(deletes, ['/conflict-agents/sessions/one'])
+  assert.deepEqual(page.removed(), ['one'])
+  assert.deepEqual(titles(), ['PR #9 · 保留会话'])
+  assert.equal(page.nodes().some(node => node.props?.className === 'ca-detail'), false)
+  assert.match(page.text(), /对话已删除/)
+})
+
 test('一句话只预览当前项目开放的 main PR，保留指定顺序并拒绝不明确的范围', () => {
   const pulls = [8, 7, 9, 10].map(number => ({
     number, state: 'open', base: {ref: number === 9 ? 'dev' : 'main'}, head: {sha: String(number)}, draft: number === 10,
@@ -913,6 +968,58 @@ test('冷启动即查询待验收结果，冲突页面可直达当前手动验�
   assert.ok(page.button('验收通过并合并 PR'))
   assert.ok(text.indexOf('验收通过并合并 PR') < text.indexOf('冲突处理摘要'))
   assert.ok(text.indexOf('退回修复并重跑') < text.indexOf('本 PR 工作树'))
+})
+
+test('本地移除会话会让删除前发出的旧列表刷新失效', async () => {
+  const requests = []
+  const slots = []
+  let index = 0
+  const React = {
+    createElement: () => ({}),
+    useState(initial) {
+      const i = index++
+      if (!(i in slots)) slots[i] = initial
+      return [slots[i], value => { slots[i] = typeof value === 'function' ? value(slots[i]) : value }]
+    },
+    useRef(current) {
+      const i = index++
+      if (!(i in slots)) slots[i] = {current}
+      return slots[i]
+    },
+    useCallback: fn => fn,
+    useEffect: () => {},
+  }
+  const {useConflictSessions} = createConflictFeedback(React, {}, () => {
+    const pending = Promise.withResolvers()
+    requests.push(pending)
+    return pending.promise
+  })
+  const read = () => { index = 0; return useConflictSessions(true) }
+  const deleted = {id: 'one', status: 'ready'}
+  const another = {id: 'two', status: 'ready'}
+  let hook = read()
+  assert.equal(typeof hook.remove, 'function')
+
+  const initial = hook.refresh()
+  requests[0].resolve({sessions: [deleted, another]})
+  await initial
+  hook = read()
+  assert.deepEqual(hook.sessions.map(item => item.id), ['one', 'two'])
+
+  const stale = hook.refresh()
+  hook.remove(['one'])
+  hook = read()
+  assert.deepEqual(hook.sessions.map(item => item.id), ['two'])
+  requests[1].resolve({sessions: [deleted, another]})
+  await stale
+  hook = read()
+  assert.deepEqual(hook.sessions.map(item => item.id), ['two'])
+
+  const fresh = hook.refresh()
+  requests[2].resolve({sessions: [another]})
+  await fresh
+  hook = read()
+  assert.deepEqual(hook.sessions.map(item => item.id), ['two'])
 })
 
 test('自动等待远端检查时不显示正在合并', () => {
@@ -1491,6 +1598,91 @@ test('批量删除跳过运行中会话并汇总成功、失败与阻塞', async
   assert.match(page.text(), /批量删除结果：成功 2 · 失败 1 · 阻塞 1/)
   assert.match(page.text(), /需在单会话中确认清理范围/)
   assert.match(page.text(), /工作树清理服务异常/)
+})
+
+test('批量删除逐条移除会话并立即关闭当前详情，不等待慢刷新', async t => {
+  const slowDelete = Promise.withResolvers()
+  const deletes = []
+  const one = {
+    id: 'one', pr_number: 3, pr_title: '成功一', source_kind: 'github_pr',
+    status: 'ready', worktree_path: 'D:/wt/3', worktree_exists: true, repo_root: 'D:/repo',
+  }
+  const two = {
+    id: 'two', pr_number: 4, pr_title: '阻塞项', source_kind: 'github_pr',
+    status: 'failed', worktree_path: 'D:/wt/4', worktree_exists: true, repo_root: 'D:/repo',
+  }
+  const three = {
+    id: 'three', pr_number: 5, pr_title: '运行中', source_kind: 'github_pr',
+    status: 'running', worktree_path: 'D:/wt/5', worktree_exists: true, repo_root: 'D:/repo',
+  }
+  const four = {
+    id: 'four', pr_number: 6, pr_title: '慢删除', source_kind: 'github_pr',
+    status: 'failed', worktree_path: 'D:/wt/6', worktree_exists: true, repo_root: 'D:/repo',
+  }
+  const sessions = [one, two, three, four]
+  const confirmation = {
+    code: 'worktree_delete_confirmation_required',
+    message: '检测到未跟踪或忽略内容，需确认清理。',
+    requires_confirmation: true,
+    confirmation: {token: 'scope-token', message: '需确认清理范围。'},
+  }
+  const page = batchPage((path, options) => {
+    if (path.startsWith('/conflict-agents/pulls')) return new Promise(() => {})
+    if (options?.method === 'DELETE') {
+      deletes.push(path)
+      if (path.includes('/sessions/two?')) {
+        return Promise.reject(Object.assign(new Error(confirmation.message), {
+          status: 409, detail: confirmation,
+        }))
+      }
+      if (path.includes('/sessions/four?')) return slowDelete.promise
+      return {deleted: true}
+    }
+    return {session: sessions.find(item => path.includes(`/sessions/${item.id}`)) || one}
+  }, 'one', 'D:/repo', sessions, undefined, false, {
+    refresh: () => new Promise(() => {}),
+  })
+  t.after(page.close)
+  await page.draw()
+  const rows = () => page.nodes().filter(node =>
+    typeof node.props?.className === 'string'
+    && node.props.className.includes('ca-session-main'))
+  const titles = () => rows().map(row => row.children[0].children[0])
+  assert.ok(page.nodes().some(node => node.props?.className === 'ca-detail'))
+
+  page.nodes().find(node => node.tag === 'input'
+    && node.props?.['aria-label'] === '全选可管理会话')
+    .props.onChange({target: {checked: true}})
+  await page.draw()
+  const pending = page.button('批量删除（3）').onClick()
+  await page.draw()
+  page.nodes().find(node => node.props?.open && node.props?.confirmLabel === '删除 3 条会话')
+    .props.onConfirm()
+  await new Promise(resolve => setImmediate(resolve))
+  await page.draw()
+
+  assert.deepEqual(page.removed(), ['one'])
+  assert.equal(titles().includes('PR #3 · 成功一'), false)
+  assert.equal(page.nodes().some(node => node.props?.className === 'ca-detail'), false)
+  assert.ok(page.button('批量删除中…'))
+  assert.ok(titles().includes('PR #4 · 阻塞项'))
+  assert.ok(titles().includes('PR #6 · 慢删除'))
+
+  slowDelete.resolve({deleted: true})
+  await pending
+  await page.draw()
+
+  assert.deepEqual(page.removed(), ['one', 'four'])
+  assert.deepEqual(titles(), ['PR #5 · 运行中', 'PR #4 · 阻塞项'])
+  assert.match(page.text(), /批量删除结果：成功 2 · 失败 0 · 阻塞 1/)
+  assert.equal(page.button('批量删除中…'), undefined)
+  assert.equal(page.nodes().some(node => node.props?.className === 'ca-detail'), false)
+  assert.equal(page.refreshCalls(), 1)
+  assert.deepEqual(deletes, [
+    '/conflict-agents/sessions/one?cleanup_worktree=true',
+    '/conflict-agents/sessions/two?cleanup_worktree=true',
+    '/conflict-agents/sessions/four?cleanup_worktree=true',
+  ])
 })
 
 test('批量删除执行前再次跳过已变为运行中的会话', async t => {

@@ -415,7 +415,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
   return function ConflictAgent({
     projectRepo = '',
     initialRequirementId, onConsumedRequirement, initialSessionId, onConsumedSession,
-    sessionIndex: {sessions, refresh, problem: listError},
+    sessionIndex: {sessions, refresh, remove: removeSessions, problem: listError},
   }) {
     const [confirm, confirmDialog] = useConfirmDialog()
     const [panel, setPanel] = useState(null)
@@ -453,6 +453,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
     const selection = useRef(0)
     const loading = useRef(null)
     const detailPane = useRef(null)
+    const detailIdRef = useRef('')
     const revealResult = useRef(false)
     const [error, setError] = useState('')
     const [notice, setNotice] = useState('')
@@ -686,6 +687,9 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       detailPane.current?.focus({preventScroll: true})
       detailPane.current?.scrollIntoView({block: 'start'})
     }, [detail])
+    useEffect(() => {
+      detailIdRef.current = detail?.id || ''
+    }, [detail?.id])
 
     const executing = running(detail?.status)
     const batch = detail?.batch
@@ -1281,9 +1285,11 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
         }
         if (version === selection.current) {
           selection.current++
+          detailIdRef.current = ''
           setDetail(null)
           setSelectedId('')
         }
+        removeSessions?.(id)
         setNotice('对话已删除')
         setTimeout(() => setNotice(''), 3500)
         Promise.all([refresh(), refreshPulls()]).catch(problem => setError(problem.message))
@@ -1351,7 +1357,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
         cancelLabel: '取消',
         danger: true,
       })) return
-      const currentDetailId = detail?.id || ''
+      const version = selection.current
       setBulkBusy(true)
       setError('')
       setBulkResult(null)
@@ -1368,6 +1374,14 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
               {method: 'DELETE'},
             )
             items.push({session, status: 'success', reason: ''})
+            removeSessions?.(session.id)
+            setBulkSelected(current => current.filter(id => id !== session.id))
+            if (detailIdRef.current === session.id) {
+              detailIdRef.current = ''
+              if (version === selection.current) selection.current++
+              setDetail(current => current?.id === session.id ? null : current)
+              setSelectedId(current => current === session.id ? '' : current)
+            }
           } catch (problem) {
             const confirmation = conflictWorktreeDeleteConfirmation(problem?.detail)
             const status = Number(problem?.status)
@@ -1392,16 +1406,10 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
           blocked: items.filter(item => item.status === 'blocked').length,
           items,
         }
-        setBulkSelected(current => current.filter(id => !successIds.has(id)))
         setBulkResult(summary)
         setNotice(`批量删除完成：成功 ${summary.success} 条，失败 ${summary.failed} 条，阻塞 ${summary.blocked} 条`)
         setTimeout(() => setNotice(''), 5000)
-        if (currentDetailId && successIds.has(currentDetailId)) {
-          selection.current++
-          setDetail(null)
-          setSelectedId('')
-        }
-        await Promise.all([refresh(), refreshPulls()])
+        Promise.all([refresh(), refreshPulls()]).catch(problem => setError(problem.message))
       } catch (problem) {
         setError(problem.message)
       } finally {

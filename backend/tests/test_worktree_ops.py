@@ -109,6 +109,22 @@ def test_process_tree_run_managed_honors_cancel_event():
     assert caught.value.tree_terminated is True
 
 
+def test_process_tree_resumes_via_process_handle_with_thread_snapshot_fallback(monkeypatch):
+    if os.name != "nt":
+        pytest.skip("Windows process-tree resume paths")
+    result = process_tree.run_managed(
+        [sys.executable, "-c", "print('process resumed')"], timeout=10,
+    )
+    assert result.returncode == 0
+    assert b"process resumed" in result.stdout
+    monkeypatch.setattr(process_tree, "_ntdll", None)
+    fallback = process_tree.run_managed(
+        [sys.executable, "-c", "print('snapshot fallback')"], timeout=10,
+    )
+    assert fallback.returncode == 0
+    assert b"snapshot fallback" in fallback.stdout
+
+
 def test_detached_head_worktree_can_be_deleted(repo: Path, tmp_path: Path):
     target = tmp_path / "wt-detached"
     git_tree.create_worktree(str(repo), path=str(target), mode="detached", start="HEAD")
