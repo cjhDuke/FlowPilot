@@ -21,6 +21,7 @@ import {
   rememberWorktreeDeleteNotices,
   resolveWorktreeDeleteNotices,
   subscribeWorktreeDeleteNotices,
+  worktreeDeleteNoticeSummary,
 } from './worktree-delete-notice.js?v=1'
 
 const paths = {
@@ -51,7 +52,6 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     strokeWidth:1.7,strokeLinecap:'round',strokeLinejoin:'round','aria-hidden':true},h('path',{d:paths[name]}))
   const btn = (label,onClick,props={}) => h(Button,{type:'button',onClick,...props},label)
   const animatedGlass = glass?.Modal ? {...glass, Modal: wrapAnimatedModal(React, glass.Modal)} : glass
-  const Modal = animatedGlass.Modal
   const {useModels,ModelSettingsForm}=createModelSettings(React,animatedGlass,Choice,request)
   const UnifiedSettings = createUnifiedSettings(React, animatedGlass, ModelSettingsForm)
   const useProjectSettings = createProjectSettings(React, animatedGlass, request, Choice)
@@ -194,6 +194,19 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     const workspace = useProjectSettings(fail)
     const [settingsOpen, setSettingsOpen] = useState(false)
     const pendingDeleteNotices = pendingWorktreeDeleteNotices(deleteNoticeItems)
+    const pendingDeleteKey = pendingDeleteNotices.map(item => item.job_id).join('|')
+
+    useEffect(() => {
+      if (!pendingDeleteKey) return undefined
+      const timer = window.setTimeout(() => {
+        resolveWorktreeDeleteNotices(
+          workspace.repo || '',
+          pendingDeleteKey.split('|'),
+          'auto',
+        )
+      }, 10000)
+      return () => window.clearTimeout(timer)
+    }, [workspace.repo, pendingDeleteKey])
 
     useEffect(() => {
       const repo = workspace.repo || ''
@@ -343,6 +356,27 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
       h('div', {
         className: 'fp-claim-notices' + (previewNotice && page !== 6 ? ' with-preview' : ''),
       }, ...claimNotices.map(claimNoticeView),
+        pendingDeleteNotices.length > 0 && h('div', {
+          className: 'fp-agent-notice success fp-worktree-delete-notice',
+          role: 'status',
+          'aria-live': 'polite',
+        },
+          h('div', {className: 'fp-agent-notice-main is-static'},
+            h('i', {'aria-hidden': true}),
+            h('span', {className: 'fp-worktree-delete-copy'},
+              worktreeDeleteNoticeSummary(pendingDeleteNotices))),
+          pendingDeleteNotices.length === 1 && pendingDeleteNotices[0].branch && h('button', {
+            type: 'button',
+            className: 'fp-worktree-delete-branch',
+            onClick: () => revealDeleteBranch(pendingDeleteNotices[0]),
+          }, focusPinsBranch(workspace.repo, pendingDeleteNotices[0].branch) ? '定位分支' : '查看分支'),
+          h('button', {
+            type: 'button',
+            className: 'fp-agent-notice-close',
+            'aria-label': '关闭工作树清理通知',
+            title: '关闭',
+            onClick: () => dismissDeleteNotices('dismiss'),
+          }, '×')),
         h(ReviewNotice,{sessions:conflictSessions.sessions,onOpen:openConflictSession,hidden:page===9})),
       previewNotice && page!==6 && h('div', {
         className:'fp-agent-notice ' + (previewNotice.tone === 'error' ? 'error' : 'success'),
@@ -365,32 +399,6 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
           title:'关闭',
           onClick:() => setPreviewNotice(null),
         }, '×')),
-      pendingDeleteNotices.length > 0 && h(Modal, {
-        className: 'fp-dialog git-action-dialog gt-worktree-deleted-dialog',
-        open: true,
-        title: pendingDeleteNotices.length > 1
-          ? `工作树已删除（${pendingDeleteNotices.length}）` : '工作树已删除',
-        closeButton: true,
-        onOpenChange: open => { if (!open) dismissDeleteNotices('close') },
-        footer: h(React.Fragment, null,
-          btn('关闭', () => dismissDeleteNotices('close'), {size: 'sm'}),
-          h(Button, {type: 'button', size: 'sm', variant: 'filled',
-            onClick: () => dismissDeleteNotices('dismiss')}, '知道了')),
-      }, h('div', {className: 'gt-worktree-deleted-list'},
-        pendingDeleteNotices.map(notice => {
-          const branchPinned = focusPinsBranch(workspace.repo, notice.branch)
-          return h('div', {className: 'gt-worktree-deleted-item', key: notice.job_id},
-            h('strong', {title: notice.path}, notice.path || '工作树'),
-            notice.branch
-              ? h('code', {className: 'gt-worktree-branch'}, notice.branch)
-              : h('span', {className: 'gt-worktree-deleted-nobranch'}, '分离 HEAD · 无保留分支'),
-            h('p', null, notice.branch
-              ? `分支 ${notice.branch} 和提交仍保留；不会自动加入关注范围或修改当前筛选。`
-              : '工作树目录和 Git 工作树登记已移除。'),
-            notice.branch && btn(branchPinned ? '定位分支' : '查看分支',
-              () => revealDeleteBranch(notice),
-              {size: 'sm', className: 'gt-worktree-deleted-branch'}))
-        }))),
       error && h('div',{role:'alert',className:'fp-warning'},error,btn('关闭',()=>fail(''))),
       workspace.dialogs)
   }

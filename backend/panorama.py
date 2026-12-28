@@ -1,4 +1,5 @@
 """Project-scoped planning snapshots. Only explicit publication writes to Kanban."""
+import copy
 import json
 from graphlib import CycleError, TopologicalSorter
 from typing import Literal
@@ -47,7 +48,10 @@ class Agreement(BaseModel):
 class Action(BaseModel):
     repo: str
     revision: int
-    action: Literal["edit", "chat", "confirm", "sync", "undo", "agreement"]
+    action: Literal[
+        "edit", "chat", "confirm", "sync", "undo", "agreement", "archive", "restore"
+    ]
+    archive_id: str = Field(default="", max_length=64)
     agreement: Agreement | None = None
     nodes: list[Node] = Field(default_factory=list, max_length=200)
     ids: list[str] = Field(default_factory=list, max_length=200)
@@ -61,6 +65,13 @@ def init(conn):
     conn.execute("""CREATE TABLE IF NOT EXISTS panorama (
         repo TEXT, revision INTEGER, action TEXT, created TEXT, snapshot TEXT,
         PRIMARY KEY(repo,revision))""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS panorama_archive (
+        id TEXT PRIMARY KEY, repo TEXT NOT NULL, title TEXT NOT NULL,
+        archived_at TEXT NOT NULL, node_count INTEGER NOT NULL,
+        requirement_count INTEGER NOT NULL, message_count INTEGER NOT NULL,
+        snapshot TEXT NOT NULL)""")
+    conn.execute("""CREATE INDEX IF NOT EXISTS panorama_archive_repo
+        ON panorama_archive(repo, archived_at DESC)""")
 
 
 def check(ok, reason):
@@ -260,6 +271,90 @@ def read(conn, repo, revision=None):
     return state
 
 
+def blank_state(repo, agreement=None):
+    return dict(
+        repo=repo, revision=0, nodes=[], links={}, messages=[], changed=[],
+        impacted=[], removed=[], group=uuid4().hex[:12], undo=None,
+        agreement=copy.deepcopy(agreement) if agreement is not None
+        else {"standards": "", "interfaces": []},
+    )
+
+
+def analysis_has_content(state):
+    return bool(state.get("nodes") or state.get("messages"))
+
+
+def archive_title(state):
+    goal = next((n for n in state.get("nodes", [])
+                 if n.get("kind") == "goal" and str(n.get("title") or "").strip()), None)
+    if goal:
+        return " ".join(str(goal["title"]).split())[:120]
+    message = next((m.get("content") for m in reversed(state.get("messages", []))
+                    if m.get("role") == "user" and str(m.get("content") or "").strip()), "")
+    if message:
+        return " ".join(str(message).split())[:120]
+    return "未命名分析"
+
+
+def archived_state(state):
+    snapshot = copy.deepcopy(state)
+    snapshot.update(changed=[], impacted=[], removed=[], undo=None)
+    return snapshot
+
+
+def save_archive(conn, repo, state):
+    archive_id = uuid4().hex
+    nodes = state.get("nodes", [])
+    requirements = sum(n.get("kind") == "requirement" for n in nodes)
+    conn.execute("""INSERT INTO panorama_archive
+        (id,repo,title,archived_at,node_count,requirement_count,message_count,snapshot)
+        VALUES (?,?,?,?,?,?,?,?)""",
+                 (archive_id, repo, archive_title(state), kanban._now(), len(nodes),
+                  requirements, len(state.get("messages", [])),
+                  json.dumps(archived_state(state), ensure_ascii=False)))
+    return archive_id
+
+
+def list_archives(conn, repo):
+    return [dict(row) for row in conn.execute("""SELECT id,title,archived_at,node_count,
+        requirement_count,message_count FROM panorama_archive
+        WHERE repo=? ORDER BY archived_at DESC,rowid DESC""", (repo,))]
+
+
+def archive_analysis(conn, state):
+    check(analysis_has_content(state), "当前分析还没有可归档的内容")
+    save_archive(conn, state["repo"], state)
+    return blank_state(state["repo"], state.get("agreement"))
+
+
+def restore_analysis(conn, state, archive_id):
+    archive_id = str(archive_id or "").strip()
+    check(bool(archive_id), "请选择要调出的归档分析")
+    row = conn.execute(
+        "SELECT snapshot FROM panorama_archive WHERE id=? AND repo=?",
+        (archive_id, state["repo"]),
+    ).fetchone()
+    if not row:
+        raise HTTPException(404, "找不到这份归档分析，可能已被调出")
+    swapped = analysis_has_content(state)
+    if swapped:
+        save_archive(conn, state["repo"], state)
+    try:
+        restored = json.loads(row["snapshot"])
+    except (TypeError, ValueError):
+        raise HTTPException(422, "这份归档分析已损坏，无法调出") from None
+    if not isinstance(restored, dict):
+        raise HTTPException(422, "这份归档分析已损坏，无法调出")
+    restored.update(
+        repo=state["repo"],
+        group=restored.get("group") or uuid4().hex[:12],
+        agreement=copy.deepcopy(state.get("agreement", {"standards": "", "interfaces": []})),
+        changed=[], impacted=[], removed=[], undo=None,
+    )
+    conn.execute("DELETE FROM panorama_archive WHERE id=? AND repo=?", (archive_id, state["repo"]))
+    return restored, swapped
+
+
 def view(conn, state):
     cards = {}
     links = {link["id"]: key for key, link in state["links"].items()}
@@ -282,7 +377,8 @@ def view(conn, state):
     history = [dict(r) for r in conn.execute(
         "SELECT revision,action,created FROM panorama WHERE repo=? ORDER BY revision DESC", (state["repo"],))]
     return dict(state, cards=cards, history=history, planning=coordinate(state["nodes"]),
-                source=kanban.board_source(conn, state["repo"]))
+                source=kanban.board_source(conn, state["repo"]),
+                archives=list_archives(conn, state["repo"]))
 
 
 def current(conn, body=None):
@@ -321,11 +417,16 @@ def register(app, connect, model_session, provider_error):
         with connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             state = current(conn, body)
+            swapped = False
             if body.action == "undo":
                 check(state["undo"] is not None, "没有可撤销的更改")
                 previous = read(conn, body.repo, state["undo"])
                 previous["changed"], previous["impacted"] = affected(state["nodes"], previous["nodes"])
                 state = previous
+            elif body.action == "archive":
+                state = archive_analysis(conn, state)
+            elif body.action == "restore":
+                state, swapped = restore_analysis(conn, state, body.archive_id)
             else:
                 state["undo"] = body.revision
                 if body.action == "agreement":
@@ -349,4 +450,7 @@ def register(app, connect, model_session, provider_error):
             conn.execute("INSERT INTO panorama VALUES (?,?,?,?,?)",
                          (body.repo, state["revision"], body.action, kanban._now(),
                           json.dumps(state, ensure_ascii=False)))
-            return view(conn, state)
+            result = view(conn, state)
+            if body.action == "restore":
+                result["swapped"] = swapped
+            return result

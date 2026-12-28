@@ -201,3 +201,55 @@ def test_undo_preserved_after_redundant_sync(client):
     act(client, "edit", nodes=nodes)
     assert not act(client, "sync")["changed"]
     assert act(client, "undo")["nodes"][3]["priority"] == "medium"
+
+
+def test_archive_starts_fresh_analysis_and_preserves_recall(client):
+    act(client, "archive", 422)
+    agreement = dict(
+        standards="库存不得为负",
+        interfaces=[dict(name="GET /stock", inputs="bookId", outputs="available",
+                         errors="404 保留原错误码")],
+    )
+    act(client, "agreement", agreement=agreement)
+    act(client, "edit", nodes=tree())
+    act(client, "confirm", ids=["a", "b"])
+    published = act(client, "sync")
+
+    archived = act(client, "archive")
+    assert archived["nodes"] == [] and archived["messages"] == []
+    assert archived["links"] == {}
+    assert archived["agreement"] == agreement
+    assert archived["group"] != published["group"]
+    assert archived["history"][0]["action"] == "archive"
+    assert len(archived["archives"]) == 1
+    item = archived["archives"][0]
+    assert item["title"] == "图书馆"
+    assert item["node_count"] == 4 and item["requirement_count"] == 2
+    assert item["message_count"] == 0
+    act(client, "archive", 422)
+
+    act(client, "edit", nodes=[dict(id="new-goal", kind="goal", title="全新设计")])
+    restored = act(client, "restore", archive_id=item["id"])
+    assert restored["swapped"] is True
+    assert restored["nodes"] == published["nodes"]
+    assert restored["links"] == published["links"]
+    assert restored["agreement"] == agreement
+    assert not act(client, "sync")["changed"]
+    assert [archive["title"] for archive in restored["archives"]] == ["全新设计"]
+
+    recalled = act(client, "restore", archive_id=restored["archives"][0]["id"])
+    assert len(recalled["nodes"]) == 1
+    assert {k: recalled["nodes"][0][k] for k in ("id", "kind", "title", "status")} == {
+        "id": "new-goal", "kind": "goal", "title": "全新设计", "status": "pending",
+    }
+    assert [archive["title"] for archive in recalled["archives"]] == ["图书馆"]
+
+
+def test_restore_rejects_unknown_archive_without_losing_current_design(client):
+    act(client, "edit", nodes=[dict(id="g", kind="goal", title="当前设计")])
+    before = client.get("/api/panorama").json()
+    act(client, "restore", 404, archive_id="missing")
+    after = client.get("/api/panorama").json()
+    assert after["revision"] == before["revision"]
+    assert after["nodes"] == before["nodes"]
+    act(client, "restore", 422, archive_id=" ")

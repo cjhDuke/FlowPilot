@@ -708,7 +708,7 @@ test('git tree worktree manager supports batch delete with selection', () => {
 test('worktree deletion persists one global notice without changing the branch focus filter', () => {
   const tree = readFileSync(new URL('./dist/git-tree.js', import.meta.url), 'utf8')
   const shell = readFileSync(new URL('./dist/shell.js', import.meta.url), 'utf8')
-  const css = readFileSync(new URL('./dist/collaboration.css', import.meta.url), 'utf8')
+  const css = readFileSync(new URL('./dist/main-agents.css', import.meta.url), 'utf8')
   const refreshStart = tree.indexOf('const refreshDeleteJobs = useCallback')
   const refreshEnd = tree.indexOf('const refreshDeleteJobsRef', refreshStart)
   assert.ok(refreshStart >= 0 && refreshEnd > refreshStart)
@@ -740,11 +740,14 @@ test('worktree deletion persists one global notice without changing the branch f
   assert.match(shell, /window\.setTimeout\(pollDeleteJobs, 1200\)/)
   assert.match(shell, /查看分支/)
   assert.match(shell, /定位分支/)
-  assert.match(shell, /知道了/)
   assert.match(shell, /go\(8\)/)
-  assert.match(shell, /gt-worktree-deleted-dialog/)
-  assert.match(css, /\.gt-worktree-deleted-dialog\{/)
-  assert.match(css, /\.gt-worktree-deleted-list\{/)
+  assert.match(shell, /fp-worktree-delete-notice/)
+  assert.match(shell, /worktreeDeleteNoticeSummary/)
+  assert.match(shell, /fp-agent-notice success fp-worktree-delete-notice/)
+  assert.doesNotMatch(shell, /gt-worktree-deleted-dialog/)
+  assert.doesNotMatch(shell, /知道了/)
+  assert.match(css, /\.fp-worktree-delete-copy\s*\{/)
+  assert.match(css, /\.fp-worktree-delete-branch\s*\{/)
 })
 
 test('topology preloading shares requests and separates repositories and focus', async () => {
