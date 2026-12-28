@@ -16,7 +16,7 @@ FlowPilot 是本地优先的多 Agent 代码工作台：FastAPI 在本机提供 
 | 工作台与验证 | `backend/workbench.py`、`repositories.py`、`changes.py`、`change_*.py`、`checks.py`、`verification.py`、`scheduler.py`、`peer_review.py` | 仓库绑定、只读分析、隔离修改、候选快照、检查执行、证据失效、独立审查、队列恢复和验收。 |
 | 并行与协作 | `backend/parallel.py`、`parallel_git.py`、`parallel_planner.py`、`workflow_templates.py`、`policy_resolver.py`、`pty_manager.py`、`collab_hub.py` | 多 Worktree 并行开发、集成与返工、模板策略、实时终端、Diff 批注和人工决策。 |
 | 文档工作流 | `backend/engine.py`、`planner.py`、`agents.py`、`document_tools.py`、`office_documents.py`、`providers.py`、`key_store.py` | 保留的 DAG 工具、文档解析、结构化评审、模型协议和 DPAPI 密钥存储；新增工具需同步目录与测试。 |
-| 维护与恢复 | `backend/maintenance.py`、`scripts/recovery.py`、`scripts/release_check.py` | 备份、诊断脱敏、白名单清理、恢复演练与发布一致性检查。 |
+| 维护与恢复 | `backend/maintenance.py`、`backend/log_export.py`、`backend/log_export_samples.py`、`scripts/recovery.py`、`scripts/release_check.py` | 备份、诊断与模块日志脱敏导出、可选开发样例、白名单清理、恢复演练与发布一致性检查。 |
 | 前端 | `frontend/dist/`、`frontend/workbench/`、`frontend/collab-flow/` | `frontend/dist/` 是实际静态根目录；`shell.js` 组装当前导航与页面，`shell.css` / `controls.css` / `motion.css` 与各页面样式维护天空透底与轻度 Glisse 液态玻璃体系，`press.js` / `sheet-motion.js` 负责果冻与喇叭形动效，工作台和协作流图由源码构建。 |
 | 桌面与脚本 | `desktop/FlowPilot.cs`、`desktop/host.py`、`scripts/` | 桌面壳启动本地服务；`setup.ps1`、`dev.ps1`、`build.ps1`、`preview.ps1` 负责环境、开发和隔离预览。 |
 | 测试与文档 | `backend/tests/`、`frontend/*.test.mjs`、`docs/` | pytest、Node 测试、浏览器/桌面冒烟，以及架构、UI、权限、迁移和协作规范。 |
@@ -33,6 +33,7 @@ FlowPilot 是本地优先的多 Agent 代码工作台：FastAPI 在本机提供 
 - **多 PR 集成安全**：每条待处理 PR 使用独立工作树，不同 PR 的文件、测试和会话互不共用；每个仓库/目标分支使用一个长期集成工作树顺序合入。验收合并前必须重新同步目标分支，并核对已验证目录树、PR 头提交、当前批次归属和仓库锁；目标分支变化后不得沿用旧验证。只有确认合入或明确放弃且任务空闲、没有未保存改动时才能清理工作树，清理前保存恢复引用并保留分支、提交和会话记录。
 - **验证可追溯**：候选修改、检查、独立审查和人工接受绑定当前提交与内容；代码或基线变化后旧证据必须失效。缺少必选检查、环境阻塞或结果过期时不得接受；Change 修改与验收成功不等于已合并或已发布。
 - **工作流与交接**：文档 DAG 保存或执行前必须通过 `compile_graph`；Agent 间使用明确的数据结构交接，不拼接无限制聊天历史。任务派发写清 scope、权限、限制和验收边界。
+- **模块日志导出**：`GET/POST /api/workbench/maintenance/logs/*` 只读聚合各模块既有持久化事件表，按固定模块与字段白名单取数并统一经 `maintenance.sanitize_value` 脱敏；不导出聊天正文、任务指令、PR 正文或原始大输出，并限制单来源条数与导出体积。主工作台左下角入口必须先预览再下载；`FLOWPILOT_LOG_SAMPLES=1` 仅用于隔离验收库的合成样例，正式环境默认不加载。
 - **模块边界**：各领域负责自身校验、持久化和状态转换，跨模块通过领域服务或适配器交互，不直接读写内部表。GitHub、CLI、模型和外部存储放在可替换适配层后；新能力优先独立模块或清晰扩展点。
 - **前端边界**：不要清空或整体覆盖 `frontend/dist/`。外层独立脚本直接在该目录维护；修改 `frontend/workbench/` 或 `frontend/collab-flow/` 后运行 `npm run build`，不手改生成目录 `frontend/dist/workbench/` 及生成的 `collab-flow.js/css`。界面与控件遵循 `docs/UI-STANDARD.md`：采用 PR #157 经典天空透底（`.fp-sky`）与轻度 Glisse 液态玻璃视觉体系（不铺不透明纯白遮盖天空背景，不隐藏 `.lg-drawn` 或覆盖 `--lg-rim`）；分段控件、搜索框和下拉分别复用 Glisse `SegmentedControl`、`SearchField` 与 `controls.js` 的 `Choice`，页面样式须排除 `:not([class*="lg-"])` 以免形成双框；统一天空玻璃勾选框在 `controls.css` 定义，全站果冻与喇叭形弹窗动效由 `motion.css`、`press.js` 与 `sheet-motion.js` 维护；`frontend/dist/vendor/glisse.js` 由 `node frontend/vendor-glisse.cjs` 生成，禁止直接修改。
 

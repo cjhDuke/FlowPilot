@@ -9,6 +9,7 @@
     "build": "node scripts/build-workbench.mjs",
     "test": "node --test frontend/*.test.mjs",
     "smoke": "node frontend/ui-smoke.cjs && node frontend/ui-smoke.cjs --guided",
+    "smoke:logs": "node frontend/log-export-smoke.cjs",
     "smoke:kanban-create": "node frontend/kanban-async-create-smoke.cjs",
     "smoke:worktree-batch": "node frontend/worktree-bulk-delete-smoke.cjs",
     "smoke:guide": "node frontend/usage-guide-smoke.cjs",

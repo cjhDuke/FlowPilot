@@ -166,10 +166,35 @@ def _probe_tools(conn, adapter) -> dict[str, Any]:
     }
 
 
+_SECRET_MAPPING_KEYS = frozenset({
+    "api_key", "token", "secret", "password", "passwd", "authorization",
+    "credential", "credentials", "auth", "cookie", "private_key", "secret_key",
+})
+_SECRET_MAPPING_SUFFIXES = (
+    "_token", "_secret", "_password", "_passwd", "_api_key", "_access_key",
+    "_private_key", "_secret_key", "_credential", "_credentials",
+)
+
+
+def _is_secret_mapping_key(key: Any) -> bool:
+    normalized = re.sub(r"[^a-z0-9]+", "_", str(key).strip().lower()).strip("_")
+    return normalized in _SECRET_MAPPING_KEYS or normalized.endswith(_SECRET_MAPPING_SUFFIXES)
+
+
 def sanitize_value(value: Any) -> tuple[Any, int]:
     if isinstance(value, str):
         redacted_count = 0
         s = value
+        stripped = s.strip()
+        if stripped.startswith(("{", "[")):
+            try:
+                parsed_json = json.loads(stripped)
+            except (TypeError, ValueError):
+                parsed_json = None
+            if isinstance(parsed_json, (dict, list)):
+                sanitized_json, json_count = sanitize_value(parsed_json)
+                if json_count:
+                    return json.dumps(sanitized_json, ensure_ascii=False), json_count
 
         # 1. Private keys
         pk_pattern = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----")
@@ -177,7 +202,10 @@ def sanitize_value(value: Any) -> tuple[Any, int]:
         redacted_count += count
 
         # 2. Secret tokens
-        token_pattern = re.compile(r"(?:sk-|ghp_|github_pat_|fpkey_|xox[baprs]-|AIza)[A-Za-z0-9_\-]{8,}")
+        token_pattern = re.compile(
+            r"(?:sk-|gh[oprus]_|github_pat_|fpkey_|xox[baprs]-|AIza)[A-Za-z0-9_\-]{8,}"
+            r"|\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b"
+        )
         s, count = token_pattern.subn("[REDACTED_SECRET]", s)
         redacted_count += count
 
@@ -187,7 +215,14 @@ def sanitize_value(value: Any) -> tuple[Any, int]:
         redacted_count += count
 
         # 4. Key-value secrets
-        kv_pattern = re.compile(r'(?i)\b(api[_-]?key|x-workbench-token|access_token|secret_key|password|authorization)\s*[:=]\s*["\']?[^\s\",};]+["\']?')
+        kv_pattern = re.compile(
+            r'(?i)(?<![A-Za-z0-9_-])'
+            r'((?:[A-Za-z0-9]+[_-])*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|'
+            r'id[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?key|'
+            r'private[_-]?key|password|passwd|authorization|credential|token|secret)|'
+            r'x[_-]workbench[_-]token)'
+            r'\s*["\']?\s*[:=]\s*["\']?[^\s\",};]+["\']?'
+        )
         s, count = kv_pattern.subn(r'\1=[REDACTED]', s)
         redacted_count += count
 
@@ -205,6 +240,10 @@ def sanitize_value(value: Any) -> tuple[Any, int]:
         new_dict = {}
         total_count = 0
         for k, v in value.items():
+            if _is_secret_mapping_key(k) and v is not None and v != "":
+                new_dict[k] = "[REDACTED_SECRET]"
+                total_count += 1
+                continue
             new_v, c = sanitize_value(v)
             new_dict[k] = new_v
             total_count += c

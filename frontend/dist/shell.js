@@ -15,6 +15,7 @@ import {createMainAgentRules} from './main-agent-rules.js?v=jelly6'
 import {createUnifiedSettings} from './app-settings.js'
 import {createUsageGuide} from './usage-guide.js'
 import {createPanorama} from './panorama.js'
+import {createLogExport} from './log-export.js'
 import {
   pendingWorktreeDeleteNotices,
   readWorktreeDeleteNotices,
@@ -40,6 +41,7 @@ const paths = {
   code:'M8 9l-3 3 3 3M16 9l3 3-3 3M14 6l-4 12',
   chart:'M4 19V5M4 19H20M8 15l3-4 3 3 4-6',
   branch:'M6 4v12a3 3 0 0 0 3 3h3M6 9h6a3 3 0 0 1 3 3v1M6 21a2 2 0 1 0 0-4 2 2 0 0 0 0 4ZM15 9a2 2 0 1 0 0-4 2 2 0 0 0 0 4Z',
+  download:'M12 3v12m0 0 4-4m-4 4-4-4M4 17v3h16v-3',
   settings:'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1Z'
 }
 
@@ -63,12 +65,13 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
   const MainAgents=createMainAgents(React,animatedGlass,Choice)
   const MainAgentRules=createMainAgentRules(React,animatedGlass,Choice)
   const UsageGuide=createUsageGuide(React,animatedGlass)
+  const LogExport=createLogExport(React,animatedGlass,workbenchRequest)
 
   const logo = h('svg',{viewBox:'0 0 40 40',fill:'currentColor','aria-hidden':true},
     h('path',{d:'M4 35V15Q4 4 15 4H37L30 12H16Q12 12 12 16V27ZM16 16H31L24 24H16Z'}))
   const compact=matchMedia('(max-width:740px)')
 
-  function Navigation({workspace,page,go,openSettings}) {
+  function Navigation({workspace,page,go,openSettings,openLogExport}) {
     const [mobile,setMobile]=useState(compact.matches)
     const strip=useRef(null)
     useEffect(()=>{
@@ -98,6 +101,9 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
       icon:icon('book'), size:'md',
       className:'fp-key fp-guide-key' + (page===10 ? ' active' : ''),
       title:'使用指南', 'aria-label':'使用指南', 'aria-current': page===10 ? 'page' : undefined})
+    const logExportBtn = btn(mobile ? null : '导出日志', openLogExport, {
+      icon:icon('download'), size:'md', className:'fp-key fp-log-export-key',
+      title:'导出脱敏日志', 'aria-label':'导出脱敏日志'})
 
     const {project, repo, status} = workspace
     const projectName = repo.split(/[\\/]/).pop()
@@ -123,13 +129,14 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
       title:account, 'aria-label':'GitHub 登录状态 · ' + account})
 
     if(mobile) return h('header',{className:'mobile-nav'},brand,
-      h('div',{ref:strip,className:'mobile-pages'},h(TabBar,{...nav,items:mobilePages})),projectBtn,accountBtn,settingsBtn)
+      h('div',{ref:strip,className:'mobile-pages'},h(TabBar,{...nav,items:mobilePages})),
+      projectBtn,accountBtn,logExportBtn,settingsBtn)
     return h(Sidebar,{...nav,collapsible:'none',className:'main-nav'},
       h(SidebarHeader,null,h('div',{className:'product'},brand,h('span',null,'FlowPilot')),projectBtn),
       h(SidebarContent,null,h(SidebarGroup,null,h(SidebarGroupContent,null,
         h(SidebarMenu,null,...allPages.map(item=>h(SidebarMenuItem,{key:item.value},
           h(SidebarMenuButton,{value:item.value,...(item.title ? {title:item.title} : {})},item.icon,h('span',null,item.label)))))))),
-      h(SidebarFooter,null,accountBtn,guideBtn,settingsBtn))
+      h(SidebarFooter,null,accountBtn,guideBtn,logExportBtn,settingsBtn))
   }
 
   return function Shell(props) {
@@ -193,6 +200,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     const [error,fail] = useNotice(React)
     const workspace = useProjectSettings(fail)
     const [settingsOpen, setSettingsOpen] = useState(false)
+    const [logExportOpen, setLogExportOpen] = useState(false)
     const pendingDeleteNotices = pendingWorktreeDeleteNotices(deleteNoticeItems)
     const pendingDeleteKey = pendingDeleteNotices.map(item => item.job_id).join('|')
 
@@ -328,7 +336,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     return h('div',{className:'fp-shell','data-theme':'light','data-page':page},
       h('canvas',{ref:sky,width:1440,height:900,className:'fp-sky','data-glisse-backdrop':'','aria-hidden':true}),
       h(SidebarProvider,{shortcut:false,breakpoint:0},
-        h(Navigation,{workspace,page,go,openSettings:()=>setSettingsOpen(true)}),
+        h(Navigation,{workspace,page,go,openSettings:()=>setSettingsOpen(true),openLogExport:()=>setLogExportOpen(true)}),
         h(SidebarInset,{className:'fp-inset'},
           page===11 && h(Panorama,{profile,go,settings:()=>setSettingsOpen(true),Choice}),
           page===5 && h('section',{className:'collab-page'},
@@ -352,6 +360,10 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
         open: settingsOpen,
         onClose: () => setSettingsOpen(false),
         models
+      }),
+      h(LogExport, {
+        open: logExportOpen,
+        onClose: () => setLogExportOpen(false),
       }),
       h('div', {
         className: 'fp-claim-notices' + (previewNotice && page !== 6 ? ' with-preview' : ''),
