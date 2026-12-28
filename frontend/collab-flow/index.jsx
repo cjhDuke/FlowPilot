@@ -3,7 +3,7 @@ import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react'
 import { createRoot } from 'react-dom/client';
 import { ReactFlow, ReactFlowProvider, Controls, MiniMap, useNodesState, useEdgesState, useReactFlow } from '@xyflow/react';
 
-import { normalizeMainState, normalizeSubTaskState, normalizeConflictState, subtaskTypeLabel, matchRelatedConflicts, buildOverviewGraph, buildFocusedFlowGraph, buildExpandedGraph, calculateInitialViewport } from './layout.js';
+import { normalizeMainState, normalizeSubTaskState, normalizeConflictState, subtaskTypeLabel, matchRelatedConflicts, buildOverviewGraph, buildFocusedFlowGraph, buildExpandedGraph, calculateInitialViewport, MAIN_AGENT_STATUS_FILTERS, ACTIVE_MAIN_TONES } from './layout.js';
 import { MainAgentNode, SubAgentNode, ConflictAgentNode, EmptyFlowNode } from './nodes.jsx';
 import { useAnimatedPresence } from '/sheet-motion.js';
 
@@ -18,6 +18,15 @@ const typeLabels = { main: '主 Agent', sub: '子 Agent', conflict: '冲突会�
 
 const COMPACT_QUERY = '(max-width: 740px)';
 const EMPTY_LIST = [];
+const ALL_STATUS_FILTER_IDS = Object.freeze(MAIN_AGENT_STATUS_FILTERS.map(filter => filter.id));
+const ACTIVE_STATUS_FILTER_IDS = Object.freeze(
+  MAIN_AGENT_STATUS_FILTERS
+    .filter(filter => filter.tones.every(tone => ACTIVE_MAIN_TONES.includes(tone)))
+    .map(filter => filter.id)
+);
+const STATUS_FILTER_BY_TONE = new Map(
+  MAIN_AGENT_STATUS_FILTERS.flatMap(filter => filter.tones.map(tone => [tone, filter.id]))
+);
 
 function nodeCardWidth(node) {
   if (node?.type === 'mainAgentNode') return 304;
@@ -66,7 +75,7 @@ function CollabFlowInner({
   ));
   const [focusedAgentId, setFocusedAgentId] = useState('');
   const [isExpandedAll, setIsExpandedAll] = useState(false);
-  const [filterMode, setFilterMode] = useState('all');
+  const [selectedStatusFilterIds, setSelectedStatusFilterIds] = useState(() => [...ALL_STATUS_FILTER_IDS]);
   const [showMiniMap, setShowMiniMap] = useState(false);
   const [activeDrawer, setActiveDrawer] = useState(null);
   const lastDrawerRef = useRef(activeDrawer);
@@ -115,6 +124,23 @@ function CollabFlowInner({
     }
   }, [focusedAgentId, focusedAgent, loading]);
 
+  const selectedStatusKey = selectedStatusFilterIds.join(',');
+  const selectedStatusTones = useMemo(() => MAIN_AGENT_STATUS_FILTERS
+    .filter(filter => selectedStatusFilterIds.includes(filter.id))
+    .flatMap(filter => filter.tones), [selectedStatusFilterIds]);
+  const allStatusesSelected = selectedStatusFilterIds.length === ALL_STATUS_FILTER_IDS.length;
+  const activePresetSelected = selectedStatusFilterIds.length === ACTIVE_STATUS_FILTER_IDS.length
+    && ACTIVE_STATUS_FILTER_IDS.every(id => selectedStatusFilterIds.includes(id));
+  const hasStatusFilter = !allStatusesSelected;
+  const statusCounts = useMemo(() => {
+    const counts = Object.fromEntries(MAIN_AGENT_STATUS_FILTERS.map(filter => [filter.id, 0]));
+    (Array.isArray(mainAgents) ? mainAgents : []).forEach(agent => {
+      const filterId = STATUS_FILTER_BY_TONE.get(normalizeMainState(agent).tone);
+      if (filterId) counts[filterId] += 1;
+    });
+    return counts;
+  }, [mainAgents]);
+
   const viewMode = focusedAgent ? 'focused' : (isExpandedAll ? 'expanded' : 'overview');
   const manualPosRef = focusedAgent ? focusedPositions : overviewPositions;
 
@@ -134,17 +160,17 @@ function CollabFlowInner({
     }
     if (isExpandedAll) {
       return buildExpandedGraph(mainAgents, conflicts, {
-        filterMode,
+        statusTones: selectedStatusTones,
         currentAgentId,
         ...(compactViewport ? { maxColsPerRow: 1, conflictColsPerRow: 1, layerGapY: 224, maxRowWidth: 1 } : {}),
       });
     }
     return buildOverviewGraph(mainAgents, conflicts, {
-      filterMode,
+      statusTones: selectedStatusTones,
       currentAgentId,
       ...(compactViewport ? { columns: 1, gapY: 56 } : {}),
     });
-  }, [focusedAgent, isExpandedAll, mainAgents, conflicts, filterMode, currentAgentId, compactViewport]);
+  }, [focusedAgent, isExpandedAll, mainAgents, conflicts, selectedStatusTones, currentAgentId, compactViewport]);
 
   const [nodes, setNodes, onNodesChange] = useNodesState([]);
   const [edges, setEdges, onEdgesStateChange] = useEdgesState([]);
@@ -308,7 +334,7 @@ function CollabFlowInner({
     const nextSignature = [
       viewMode,
       focusedAgentId,
-      filterMode,
+      selectedStatusKey,
       layoutEpoch,
       compactViewport ? 'compact' : 'wide',
       Math.round(canvasSize.width),
@@ -336,7 +362,7 @@ function CollabFlowInner({
         fitTimerRef.current = null;
       }
     };
-  }, [flowReady, hasNodes, viewMode, focusedAgentId, filterMode, layoutEpoch, canvasSize.width, canvasSize.height, compactViewport, scheduleFit]);
+  }, [flowReady, hasNodes, viewMode, focusedAgentId, selectedStatusKey, layoutEpoch, canvasSize.width, canvasSize.height, compactViewport, scheduleFit]);
 
   const fitViewOptions = useMemo(() => ({
     padding: 40,
@@ -448,30 +474,48 @@ function CollabFlowInner({
 
   const isExpandedOverview = isExpandedAll && !focusedAgent;
 
-  const handleFilterChange = useCallback((nextMode) => {
-    if (nextMode === filterMode) return;
+  const applyStatusSelection = useCallback((nextIds) => {
+    const normalized = ALL_STATUS_FILTER_IDS.filter(id => nextIds.includes(id));
+    if (normalized.length === selectedStatusFilterIds.length
+        && normalized.every((id, index) => id === selectedStatusFilterIds[index])) return;
     overviewPositions.current = {};
-    setFilterMode(nextMode);
-  }, [filterMode]);
+    setSelectedStatusFilterIds(normalized);
+  }, [selectedStatusFilterIds]);
+
+  const handleStatusToggle = useCallback((id) => {
+    const nextIds = selectedStatusFilterIds.includes(id)
+      ? selectedStatusFilterIds.filter(currentId => currentId !== id)
+      : [...selectedStatusFilterIds, id];
+    applyStatusSelection(nextIds);
+  }, [selectedStatusFilterIds, applyStatusSelection]);
+
+  const handleShowAllStatuses = useCallback(() => {
+    applyStatusSelection(ALL_STATUS_FILTER_IDS);
+  }, [applyStatusSelection]);
 
   const handleExpandAllToggle = useCallback(() => {
     overviewPositions.current = {};
     setIsExpandedAll(expanded => !expanded);
   }, []);
 
-  // Top status stats
-  const runningCount = mainAgents.filter(a => normalizeMainState(a).tone === 'running').length;
-  const waitCount = mainAgents.filter(a => normalizeMainState(a).tone === 'user').length;
-  const mergeCount = mainAgents.filter(a => normalizeMainState(a).tone === 'merge').length;
-  const failedCount = mainAgents.filter(a => normalizeMainState(a).tone === 'failed').length;
+  // Top status stats use the complete session list, independent of the active filter.
+  const runningCount = statusCounts.running;
+  const waitCount = statusCounts.user;
+  const mergeCount = statusCounts.merge;
+  const failedCount = statusCounts.failed;
 
   const totalSubtaskCount = useMemo(() => calculatedNodes.reduce((total, node) =>
     total + (node.type === 'mainAgentNode' ? node.data.subtaskStats?.total || 0 : 0), 0
   ), [calculatedNodes]);
 
+  const expandButtonLabel = isExpandedOverview
+    ? (allStatusesSelected ? '收起全部子 Agent' : '收起子 Agent')
+    : (allStatusesSelected ? '展开全部子 Agent' : '展开子 Agent');
   const expandToggleTitle = isExpandedOverview
-    ? '收起全部子 Agent，恢复总览'
-    : `展开当前筛选范围内的子 Agent（共 ${totalSubtaskCount} 个）`;
+    ? (allStatusesSelected ? '收起全部子 Agent，恢复总览' : '收起子 Agent，恢复筛选总览')
+    : (allStatusesSelected
+      ? `展开全部子 Agent（共 ${totalSubtaskCount} 个）`
+      : `展开当前筛选范围内的子 Agent（共 ${totalSubtaskCount} 个）`);
 
   // Timeline events collection
   const timelineEvents = useMemo(() => {
@@ -499,9 +543,10 @@ function CollabFlowInner({
     return evs.slice(0, 60);
   }, [mainAgents]);
 
-  const overviewLabel = filterMode === 'active' ? '活跃总览' : '主 Agent 总览';
+  const overviewLabel = activePresetSelected ? '活跃总览' : hasStatusFilter ? '筛选总览' : '主 Agent 总览';
   const focusedTitle = focusedAgent && (focusedAgent.requirement_title || focusedAgent.title ||
     focusedAgent.goal || focusedAgent.name || `主 Agent #${focusedAgent.id}`);
+  const showFilteredEmptyState = !loading && mainAgents.length > 0 && !focusedAgent && !hasNodes;
 
   const openFocusedConversation = () => {
     (onOpenMainAgent || onBackToConversation)?.(focusedAgent.id, focusedAgent.status !== 'needs_selection');
@@ -527,6 +572,20 @@ function CollabFlowInner({
                 打开需求看板
               </button>
             )}
+          </div>
+        ) : null}
+        {showFilteredEmptyState ? (
+          <div className="cf-empty-card" role="status" aria-live="polite">
+            <div className="cf-empty-icon" aria-hidden="true">
+              <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M4 6h16l-6 7v5l-4 2v-7L4 6Z" />
+              </svg>
+            </div>
+            <div className="cf-empty-title">当前筛选条件下暂无对话</div>
+            <p className="cf-empty-desc">调整上方状态筛选，或恢复全部状态查看所有主 Agent 会话。</p>
+            <button type="button" className="cf-btn primary cf-empty-action" onClick={handleShowAllStatuses}>
+              显示全部状态
+            </button>
           </div>
         ) : null}
 
@@ -591,23 +650,41 @@ function CollabFlowInner({
               <span className="cf-summary-text">
                 主 Agent {mainAgents.length} · 运行 {runningCount} · 待办 {waitCount} · 待合并 {mergeCount} · 失败 {failedCount}
               </span>
-              <div className="cf-filter-group" role="group" aria-label="主 Agent 筛选">
+              <div className="cf-status-filter" role="group" aria-label="主 Agent 状态筛选">
                 <button
                   type="button"
-                  className={`cf-btn ${filterMode === 'all' ? 'active' : ''}`}
-                  aria-pressed={filterMode === 'all'}
-                  onClick={() => handleFilterChange('all')}
+                  className={`cf-btn cf-filter-preset ${allStatusesSelected ? 'active' : ''}`}
+                  aria-pressed={allStatusesSelected}
+                  onClick={handleShowAllStatuses}
                 >
                   全部
                 </button>
                 <button
                   type="button"
-                  className={`cf-btn ${filterMode === 'active' ? 'active' : ''}`}
-                  aria-pressed={filterMode === 'active'}
-                  onClick={() => handleFilterChange('active')}
+                  className={`cf-btn cf-filter-preset ${activePresetSelected ? 'active' : ''}`}
+                  aria-pressed={activePresetSelected}
+                  onClick={() => applyStatusSelection(ACTIVE_STATUS_FILTER_IDS)}
                 >
                   仅活跃
                 </button>
+                <div className="cf-status-checks">
+                  {MAIN_AGENT_STATUS_FILTERS.map(filter => (
+                    <label
+                      key={filter.id}
+                      className={`cf-status-check${selectedStatusFilterIds.includes(filter.id) ? ' is-checked' : ''}`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={selectedStatusFilterIds.includes(filter.id)}
+                        onChange={() => handleStatusToggle(filter.id)}
+                        aria-label={`按状态筛选：${filter.label}`}
+                      />
+                      <span className={`dot ${filter.id}`} aria-hidden="true" />
+                      <span>{filter.label}</span>
+                      <span className="cf-status-count">{statusCounts[filter.id] || 0}</span>
+                    </label>
+                  ))}
+                </div>
               </div>
               <button
                 type="button"
@@ -616,7 +693,7 @@ function CollabFlowInner({
                 title={expandToggleTitle}
                 aria-pressed={isExpandedOverview}
               >
-                {isExpandedOverview ? '收起子 Agent' : filterMode === 'active' ? '展开子 Agent' : '展开全部子 Agent'}
+                {expandButtonLabel}
               </button>
             </>
           )}

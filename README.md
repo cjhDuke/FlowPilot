@@ -93,6 +93,8 @@ npm ci
 
 运行 `.\scripts\dev.ps1 -CliSamples` 可在全新隔离数据库中试跑两个离线 CLI。打开「Agent 规则」，展开「正常回复」或「中途失败」样例，点击「试跑 CLI」。前者通过，后者显示中断原因。样例不调用外部模型。
 
+运行 `.\scripts\dev.ps1 -CollabSamples` 可在全新隔离数据库中试用协作工作台验收样例：预置待办、待合并、失败、冲突、已完成和空闲状态的主 Agent 会话及其子任务，用于核对左侧会话栏、状态复选框与页面切换。
+
 修改 `frontend/workbench/` 或 `frontend/collab-flow/` 后运行 `npm run build`。需要使用隔离数据演练时，可运行 `.\scripts\preview.ps1`。
 
 ## 完成第一项任务

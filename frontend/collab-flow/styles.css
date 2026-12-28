@@ -101,7 +101,7 @@
 .cf-toolbar {
   position: absolute;
   top: 14px;
-  left: calc(var(--ma-roster-width, 0px) + var(--ma-head-pad-x, 20px));
+  left: var(--ma-head-pad-x, 20px);
   right: var(--ma-head-pad-x, 20px);
   z-index: 20;
   display: flex;
@@ -286,10 +286,71 @@
   border-color: #3b82f6;
 }
 
-.cf-filter-group {
+.cf-status-filter {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 7px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.cf-btn.cf-filter-preset {
+  padding: 3px 9px;
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.cf-status-checks {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  min-width: 0;
+}
+
+.cf-status-check {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  box-sizing: border-box;
+  min-height: 24px;
+  padding: 2px 7px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.16);
+  color: #475569;
+  font-size: 11px;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+}
+
+.cf-status-check:hover {
+  background: rgba(255, 255, 255, 0.46);
+}
+
+.cf-status-check.is-checked {
+  color: #1e3a5f;
+  background: rgba(232, 242, 255, 0.48);
+}
+
+.cf-status-check input[type="checkbox"] {
+  flex: none;
+  margin: 0;
+}
+
+.cf-status-check .dot {
+  width: 6px;
+  height: 6px;
+}
+
+.cf-status-count {
+  min-width: 1.1em;
+  color: #64748b;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
 }
 
 .cf-btn.cf-expand-toggle {
@@ -1104,9 +1165,22 @@
 @media (max-width: 740px) {
   .cf-toolbar {
     top: 12px;
-    left: calc(var(--ma-roster-width, 0px) + var(--ma-head-pad-x, 12px));
+    left: var(--ma-head-pad-x, 12px);
     right: var(--ma-head-pad-x, 12px);
     gap: 6px;
+  }
+
+  .cf-status-filter {
+    gap: 4px 5px;
+  }
+
+  .cf-status-checks {
+    gap: 4px 5px;
+  }
+
+  .cf-status-check {
+    padding: 2px 6px;
+    font-size: 10.5px;
   }
 
   .cf-top-left,
@@ -1174,7 +1248,7 @@
 
 @media (max-width: 380px) {
   .cf-toolbar {
-    left: calc(var(--ma-roster-width, 0px) + var(--ma-head-pad-x, 8px));
+    left: var(--ma-head-pad-x, 8px);
     right: var(--ma-head-pad-x, 8px);
   }
 

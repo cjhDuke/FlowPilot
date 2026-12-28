@@ -6,6 +6,8 @@ import {
   normalizeConflictState,
   subtaskTypeLabel,
   matchRelatedConflicts,
+  MAIN_AGENT_STATUS_FILTERS,
+  ACTIVE_MAIN_TONES,
   buildOverviewGraph,
   buildFocusedFlowGraph,
   buildExpandedGraph,
@@ -57,15 +59,54 @@ test('buildOverviewGraph produces main agent nodes without unfolding subtasks', 
   assert.equal(nodes[0].data.subtaskStats.total, 1);
 });
 
-test('buildOverviewGraph keeps pending-merge agents in the active filter', () => {
+test('buildOverviewGraph keeps pending-merge agents in the active status filter', () => {
   const agents = [
     { id: 1, status: 'done', requirement_status: 'ready', title: 'Ready to merge' },
     { id: 2, status: 'done', requirement_status: 'done', title: 'Completed' },
   ];
-  const { nodes } = buildOverviewGraph(agents, [], { filterMode: 'active' });
+  const { nodes } = buildOverviewGraph(agents, [], { statusTones: ACTIVE_MAIN_TONES });
   assert.equal(nodes.length, 1);
   assert.equal(nodes[0].data.agent.id, 1);
   assert.deepEqual(nodes[0].data.stateInfo, { tone: 'merge', label: '待合并' });
+});
+
+test('buildOverviewGraph filters status tones and treats an omitted filter as all', () => {
+  const agents = [
+    { id: 'run', status: 'running', title: 'Running' },
+    { id: 'wait', status: 'user', title: 'Waiting' },
+    { id: 'merge', status: 'done', requirement_status: 'ready', title: 'Merge' },
+    { id: 'fail', status: 'failed', title: 'Failed' },
+    { id: 'conflict', status: 'blocked', title: 'Blocked' },
+    { id: 'done', status: 'done', title: 'Done' },
+    { id: 'merged', status: 'merged', title: 'Merged' },
+    { id: 'idle', status: 'cancelled', title: 'Idle' },
+  ];
+
+  const allNodes = buildOverviewGraph(agents, []).nodes;
+  assert.equal(allNodes.length, 8);
+
+  const activeNodes = buildOverviewGraph(agents, [], { statusTones: new Set(ACTIVE_MAIN_TONES) }).nodes;
+  assert.deepEqual(
+    new Set(activeNodes.map(node => node.data.agent.id)),
+    new Set(['run', 'wait', 'merge', 'fail', 'conflict']),
+  );
+
+  const doneFilter = MAIN_AGENT_STATUS_FILTERS.find(filter => filter.id === 'done');
+  const completedNodes = buildOverviewGraph(agents, [], { statusTones: doneFilter.tones }).nodes;
+  assert.deepEqual(
+    new Set(completedNodes.map(node => node.data.agent.id)),
+    new Set(['done', 'merged']),
+  );
+});
+
+test('buildOverviewGraph returns no nodes for empty status tone filters', () => {
+  const agents = [
+    { id: 1, status: 'running', title: 'Running' },
+    { id: 2, status: 'done', title: 'Done' },
+  ];
+
+  assert.deepEqual(buildOverviewGraph(agents, [], { statusTones: [] }).nodes, []);
+  assert.deepEqual(buildOverviewGraph(agents, [], { statusTones: new Set() }).nodes, []);
 });
 
 test('buildFocusedFlowGraph produces root main agent and downstream subagents', () => {
@@ -204,4 +245,43 @@ test('buildExpandedGraph handles agents without tasks and empty input safely', (
   assert.equal(nodes.length, 2);
   assert.equal(edges.length, 0);
   assert.ok(nodes.every(node => node.type === 'mainAgentNode'));
+});
+
+test('buildExpandedGraph filters main agents and their subagents by status tones', () => {
+  const agents = [
+    {
+      id: 1,
+      status: 'running',
+      title: 'Running',
+      context_packet: {
+        tasks: [
+          { id: 'a', status: 'running', title: 'Sub A' },
+          { id: 'b', status: 'done', title: 'Sub B' },
+        ],
+      },
+    },
+    {
+      id: 2,
+      status: 'done',
+      title: 'Done',
+      context_packet: { tasks: [{ id: 'c', status: 'done', title: 'Sub C' }] },
+    },
+    {
+      id: 3,
+      status: 'merged',
+      title: 'Merged',
+      context_packet: { tasks: [{ id: 'd', status: 'done', title: 'Sub D' }] },
+    },
+  ];
+
+  const expanded = buildExpandedGraph(agents, [], { statusTones: new Set(['done', 'merged']) });
+  const mainNodes = expanded.nodes.filter(node => node.type === 'mainAgentNode');
+  const subNodes = expanded.nodes.filter(node => node.type === 'subAgentNode');
+  assert.deepEqual(mainNodes.map(node => node.data.agent.id).sort(), [2, 3]);
+  assert.equal(subNodes.length, 2);
+  assert.ok(subNodes.every(node => [2, 3].includes(node.data.parentAgent.id)));
+  const nodeIds = new Set(expanded.nodes.map(node => node.id));
+  assert.ok(expanded.edges.every(edge => nodeIds.has(edge.source) && nodeIds.has(edge.target)));
+
+  assert.deepEqual(buildExpandedGraph(agents, [], { statusTones: new Set() }), { nodes: [], edges: [] });
 });

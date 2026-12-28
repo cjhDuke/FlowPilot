@@ -119,12 +119,30 @@ export function matchRelatedConflicts(mainAgent, conflicts = []) {
   });
 }
 
-const ACTIVE_MAIN_TONES = ['running', 'merge', 'user', 'failed', 'blocked'];
+export const ACTIVE_MAIN_TONES = Object.freeze(['running', 'user', 'merge', 'failed', 'blocked']);
 
-function filterMainAgentsForDisplay(mainAgents, filterMode) {
+export const MAIN_AGENT_STATUS_FILTERS = Object.freeze([
+  Object.freeze({ id: 'running', label: '执行中', tones: Object.freeze(['running']) }),
+  Object.freeze({ id: 'user', label: '待办', tones: Object.freeze(['user']) }),
+  Object.freeze({ id: 'merge', label: '待合并', tones: Object.freeze(['merge']) }),
+  Object.freeze({ id: 'failed', label: '失败', tones: Object.freeze(['failed']) }),
+  Object.freeze({ id: 'blocked', label: '冲突', tones: Object.freeze(['blocked']) }),
+  Object.freeze({ id: 'done', label: '已完成', tones: Object.freeze(['done', 'merged']) }),
+  Object.freeze({ id: 'idle', label: '空闲', tones: Object.freeze(['idle']) }),
+]);
+
+function filterMainAgentsForDisplay(mainAgents, statusTones) {
   const list = Array.isArray(mainAgents) ? [...mainAgents] : [];
-  if (filterMode !== 'active') return list;
-  return list.filter(agent => ACTIVE_MAIN_TONES.includes(normalizeMainState(agent).tone));
+  if (statusTones == null) return list;
+  const tones = statusTones instanceof Set
+    ? statusTones
+    : typeof statusTones === 'string'
+      ? new Set([statusTones])
+      : Array.isArray(statusTones)
+        ? new Set(statusTones)
+        : null;
+  if (!tones) return list;
+  return list.filter(agent => tones.has(normalizeMainState(agent).tone));
 }
 
 function mainAgentPriority(tone) {
@@ -260,7 +278,7 @@ export function calculateInitialViewport(nodes = [], canvasSize = {}, options = 
  * Builds overview graph containing only main agent nodes in grid layout.
  */
 export function buildOverviewGraph(mainAgents = [], conflicts = [], options = {}) {
-  const list = sortMainAgentsForDisplay(filterMainAgentsForDisplay(mainAgents, options.filterMode));
+  const list = sortMainAgentsForDisplay(filterMainAgentsForDisplay(mainAgents, options.statusTones));
   const safeConflicts = Array.isArray(conflicts) ? conflicts : [];
   const cardWidth = NODE_SIZE_ESTIMATES.mainAgentNode.width;
   const cardHeight = 164;
@@ -630,7 +648,7 @@ const EXPANDED_GROUP_GAP_Y = 240;
  * Each main agent stays in its own non-overlapping group and groups are separated by clear gaps.
  */
 export function buildExpandedGraph(mainAgents = [], conflicts = [], options = {}) {
-  const list = sortMainAgentsForDisplay(filterMainAgentsForDisplay(mainAgents, options.filterMode));
+  const list = sortMainAgentsForDisplay(filterMainAgentsForDisplay(mainAgents, options.statusTones));
   if (list.length === 0) return { nodes: [], edges: [] };
 
   const safeConflicts = Array.isArray(conflicts) ? conflicts : [];

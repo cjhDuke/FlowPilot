@@ -972,7 +972,17 @@ test('主 Agent 三视图共用固定的右上切换器并直达资源管理器'
   )
   assert.match(
     css,
-    /\.ma-page\.ma-view-collab > \.ma-session-head\s*\{[\s\S]*grid-column:\s*1;[\s\S]*margin-left:\s*var\(--ma-roster-width\);/,
+    /\.ma-page > \.ma-roster\s*\{[\s\S]*grid-column:\s*1;[\s\S]*grid-row:\s*1 \/ -1;/,
+  )
+  assert.doesNotMatch(css, /\.ma-page\.ma-view-collab\s*\{/)
+  assert.doesNotMatch(css, /\.ma-page\.ma-view-collab(?:[^{]*)?\.ma-roster\s*\{[\s\S]*?display:\s*none/)
+  assert.doesNotMatch(css, /\.ma-page\.ma-view-collab > \.ma-session-head/)
+  assert.doesNotMatch(css, /\.ma-page\.ma-view-collab > \.ma-roster/)
+  assert.doesNotMatch(css, /\.ma-page\.ma-view-collab > \.ma-workspace/)
+  assert.doesNotMatch(css, /\.ma-page\.ma-view-collab[^{]*\{[^}]*margin-left:\s*var\(--ma-roster-width\)/)
+  assert.match(
+    css,
+    /\.ma-page\.ma-view-collab \.ma-workspace\s*\{[\s\S]*padding:\s*0;[\s\S]*display:\s*flex;[\s\S]*flex-direction:\s*column;/,
   )
   assert.doesNotMatch(css, /\.ma-view-setup :is\(\.ma-session-head/)
   assert.match(
@@ -994,14 +1004,7 @@ test('主 Agent 三视图共用固定的右上切换器并直达资源管理器'
     css,
     /@media \(max-width: 740px\) \{[\s\S]*\.ma-page > \.ma-session-head\s*\{[\s\S]*grid-column:\s*1;[\s\S]*grid-row:\s*2;/,
   )
-  assert.match(
-    css,
-    /@media \(max-width: 740px\) \{[\s\S]*\.ma-page\.ma-view-collab > \.ma-roster\s*\{[\s\S]*display:\s*flex;[\s\S]*visibility:\s*hidden;/,
-  )
-  assert.match(
-    css,
-    /@media \(max-width: 740px\) \{[\s\S]*\.ma-page\.ma-view-collab\s*\{[\s\S]*grid-template-rows:\s*auto auto minmax\(0, 1fr\);/,
-  )
+  assert.doesNotMatch(css, /visibility:\s*hidden;[\s\S]{0,80}pointer-events:\s*none/)
   assert.match(
     css,
     /@media \(max-width: 740px\) \{[\s\S]*\.ma-page \.ma-session-title h2\s*\{[\s\S]*font-size:\s*18px;/,
@@ -1009,12 +1012,30 @@ test('主 Agent 三视图共用固定的右上切换器并直达资源管理器'
   assert.match(collabCss, /\.cf-toolbar\s*\{[\s\S]*top: 14px/)
   assert.match(
     collabCss,
-    /\.cf-top-bar,\s*\.cf-toolbar\s*\{[\s\S]*left:\s*calc\(var\(--ma-roster-width, 0px\) \+ var\(--ma-head-pad-x, 20px\)\);[\s\S]*right:\s*var\(--ma-head-pad-x, 20px\);/,
+    /\.cf-top-bar,\s*\.cf-toolbar\s*\{[\s\S]*left:\s*var\(--ma-head-pad-x, 20px\);[\s\S]*right:\s*var\(--ma-head-pad-x, 20px\);/,
   )
+  assert.doesNotMatch(collabCss, /--ma-roster-width/)
   assert.match(
     collabCss,
-    /@media \(max-width: 740px\) \{[\s\S]*\.cf-toolbar\s*\{[\s\S]*left:\s*calc\(var\(--ma-roster-width, 0px\) \+ var\(--ma-head-pad-x, 12px\)\);[\s\S]*right:\s*var\(--ma-head-pad-x, 12px\);/,
+    /@media \(max-width: 740px\) \{[\s\S]*\.cf-toolbar\s*\{[\s\S]*left:\s*var\(--ma-head-pad-x, 12px\);[\s\S]*right:\s*var\(--ma-head-pad-x, 12px\);/,
   )
+  assert.match(source, /key: viewSwitchItems\.map\(item => item\.value\)\.join\('\|'\),/)
+})
+
+test('主 Agent 切换协作工作台后保留当前视图与左侧会话入口', () => {
+  const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  const selectedEffect = source.slice(
+    source.indexOf("pendingTraceRef.current = ''"),
+    source.indexOf('refreshCleanupJob(selectedId)'),
+  )
+  assert.ok(selectedEffect.length > 0)
+  assert.doesNotMatch(selectedEffect, /changeView\('conversation'\)/)
+  const selectAgent = source.slice(
+    source.indexOf('function selectAgent('),
+    source.indexOf('function switchArchiveView('),
+  )
+  assert.match(selectAgent, /changeView\('conversation'\)/)
+  assert.match(source, /const view = requestedView === 'collab'\s*\n\s*\? 'collab'/)
 })
 
 test('侧边聊天与冲突对话同样使用 Enter 发送，Shift + Enter 换行', () => {
