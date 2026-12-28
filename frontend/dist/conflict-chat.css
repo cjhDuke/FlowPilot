@@ -251,6 +251,29 @@
   padding-bottom: 32px;
 }
 
+.ca-welcome.is-empty {
+  display: grid;
+  justify-items: center;
+  width: min(100%, 720px);
+  margin-inline: auto;
+  padding: 28px 32px;
+  text-align: center;
+}
+
+.ca-welcome.is-empty > div {
+  max-width: 34rem;
+}
+
+.ca-welcome.is-empty strong {
+  font-size: 17px;
+  letter-spacing: -.01em;
+}
+
+.ca-welcome.is-empty p {
+  margin-top: 8px;
+  line-height: 1.65;
+}
+
 .ca-heading {
   align-items: flex-start;
   margin-bottom: 16px;

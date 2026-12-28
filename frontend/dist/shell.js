@@ -330,7 +330,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
           page===9 && h('div',{className:'ca-page'},h(ConflictAgent,{
             projectRepo:workspace.repo,
             initialSessionId:conflictSessionId,onConsumedSession:()=>setConflictSessionId(''),
-            sessionIndex:conflictSessions,onOpenKanban:()=>go(5)
+            sessionIndex:conflictSessions
           })),
           page===10 && h(UsageGuide,{onNavigate:go})
         )),
