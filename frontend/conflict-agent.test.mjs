@@ -928,6 +928,41 @@ test('unresolved failures offer follow-up actions without duplicating tracked ca
   assert.ok(nodes.some(node => node.children.includes('已转需求待办')))
 })
 
+test('重试显示本轮复测进展，保留跨轮次记录并先展示最新改动', () => {
+  const Triage = createConflictTestTriage({createElement: (tag, props, ...children) =>
+    ({tag, props, children: children.flat()})}, 'button')
+  const report = {status: 'failed', recovery: {
+    round: 1, limit: 8, prior_rounds: 3, blocking: ['a'], fixed: ['b', 'c'],
+    history: [{round: 3, result: '旧排查'}, {round: 1, attempt: 4, changed: true, files: ['fix.js'], result: '新排查'}],
+  }}
+  const text = JSON.stringify(Triage({report, disabled: true}))
+  assert.match(text, /复测通过 2 项 · 仍阻断 1 项.*此前已排查 3 轮/)
+  assert.match(text, /第 4 次.*fix.js.*新排查.*旧排查/)
+  assert.equal(report.recovery.history[0].round, 3)
+  report.status = 'testing'
+  assert.doesNotMatch(JSON.stringify(Triage({report})), /复测通过 2 项/)
+})
+
+test('pending comparisons stay incomplete and long selection notes fold above baseline logs', () => {
+  const Triage = createConflictTestTriage({createElement: (tag, props, ...children) =>
+    ({tag, props, children: children.flat()})}, 'button')
+  const summary = '选测依据'.repeat(60)
+  const result = Triage({report: {
+    status: 'testing', selection_scope: 'integration', selection_summary: summary,
+    tests: [
+      {file: 'one', status: 'failed', comparison: {status: 'pending'}},
+      {file: 'two', status: 'blocked', comparison: {status: 'failed', output: 'baseline log'}},
+    ],
+  }})
+  const details = result.children.find(item => item?.tag === 'details'
+    && item.props?.className === 'ca-selection-scope')
+  assert.ok(details && !details.props.open)
+  assert.ok(JSON.stringify(details).includes(summary))
+  assert.match(JSON.stringify(result), /1\/2 项完成/)
+  assert.match(JSON.stringify(result), /等待对照基线/)
+  assert.match(JSON.stringify(result), /查看基线输出.*baseline log/)
+})
+
 test('test triage shows selection reasons, live progress, timeouts and retained attempts', () => {
   const h = (tag, props, ...children) => ({
     tag, props,
@@ -1499,6 +1534,7 @@ test('冲突详情持续展示统一工作树和每个 PR 工作树位置', asyn
   }
   const session = {
     id: 'one', pr_number: 208, pr_title: '分离分支标签与提交节点交互',
+    context_mode: 'manual_resume',
     pr_head_ref: 'fix/git-tree-branch-actions', base_branch: 'main',
     source_kind: 'github_pr', status: 'running',
     worktree_path: 'D:/FlowPilot/data/worktrees/conflict-208',
@@ -1528,6 +1564,7 @@ test('冲突详情持续展示统一工作树和每个 PR 工作树位置', asyn
   await page.draw()
   const nodes = page.nodes()
   const treeMap = nodes.find(node => node.props?.className === 'ca-tree-map')
+  assert.match(page.text(), /沿用原会话/)
   assert.ok(treeMap, '详情应包含固定可见的工作树位置区')
   const nodeText = node => typeof node === 'string' ? node
     : Array.isArray(node) ? node.map(nodeText).join(' ')

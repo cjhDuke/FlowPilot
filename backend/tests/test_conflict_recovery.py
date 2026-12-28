@@ -97,11 +97,94 @@ def test_only_successful_diagnoses_mark_individual_baseline_failures():
     assert recovery.next_round(report) and not state.get("reviewed")
     recovery.remember(report, "调查过 A", False)
     assert state["reviewed"] == ["a"]
+    recovery.remember(report, "已修改，等待验证", True)
+    assert not state["reviewed"]
     assert not recovery.next_round(report)
     report.update(status="passed", tree="abc", agent_selection={"logic_issue": "未解决"})
     with pytest.raises(RuntimeError, match="未解决"):
         ca._require_auto_tests(report)
     assert not ca.triage.accept_reviewed_baseline(report)
+
+
+def test_retry_reuses_diagnosis_only_after_same_failure_is_observed_again():
+    report = dict(base="base", head="head", tree="tree", tests=[
+        dict(file="smoke", status="blocked", reason="first"),
+        dict(file="core", status="failed", reason="second"),
+    ])
+    old = recovery.begin(report, {})
+    for _ in range(4):
+        assert recovery.next_round(report)
+        recovery.remember(report, "已排查", False)
+    assert not recovery.next_round(report)
+    old.update(reviewed=["approval"], rechecked=old["previous"])
+    state = recovery.begin(report, {})
+    assert not state.get("reviewed") and not state.get("previous")
+    assert recovery.next_round(report) and state["fresh"] and state["repeated"]
+    assert state["prior_rounds"] == 4 and state["rechecked"] == old["previous"]
+    assert not recovery.next_round(report)
+    report["tests"][0].update(status="passed")
+    report["tests"][1]["reason"] = "new blocker"
+    report["tree"] = "changed"
+    assert recovery.next_round(report)
+    assert state["fixed"] == ["smoke"] and state["blocking"] == ["core"]
+    assert not state["stalled"] and not state["fresh"]
+    changed = dict(head="head", base="new-base", tree="changed", tests=report["tests"])
+    assert not recovery.begin(changed, {}, previous=report)["history"]
+    assert recovery.next_round(changed) and not changed["recovery"]["repeated"]
+
+
+def test_thread_version_and_compact_prompt_keep_safety_and_current_failures(tmp_path, monkeypatch):
+    session = {"worktree_path": str(tmp_path)}
+    report = dict(base="b" * 40, head="h", tree="t", conflicts=[], required_case_ids=["one", "two"],
+                  validated_selection={"checks": []}, tests=[
+                      dict(file="green.py", status="passed", cases=[dict(id="long passed selector")]),
+                      dict(file="broken.py", status="blocked", reason="no connection")],
+                  recovery={"history": [{"tree": "t", "files": ["changed.py"]}]})
+    key = ca._session_binding("codex", str(tmp_path), report)
+    assert ca._external_session_matches(key, "codex", str(tmp_path), report)
+    for change in (dict(head="other"), dict(base="other")):
+        assert not ca._external_session_matches(key, "codex", str(tmp_path), report | change)
+    monkeypatch.setattr(ca.git_tree, "_run", lambda *a, **kw: pytest.fail("重复读取 Git"))
+    prompt = ca._build_conflict_followup_prompt(session, "保留分页", report)
+    for value in ("保留分页", "broken.py", "no connection", "changed.py", "禁止暂存", "不能删减", "已冻结 2"):
+        assert value in prompt
+    assert "long passed selector" not in prompt and "跨模块选测示例" not in prompt
+
+
+def test_summary_preserves_requests_bounded_facts_and_no_generated_prompts(tmp_path):
+    with sqlite_runtime.connect(tmp_path / "summary.db") as db:
+        ca._init(db)
+        _session(db, "sid", batch_id="", order=1, pr_number=1, repo_root=str(tmp_path))
+        report = dict(head="abcdef", base="base", tests=[dict(file="core.py", status="blocked", reason="失败")])
+        for request in ("原始要求", "过期补充", "后续要求", "最新要求", "最新要求"):
+            ca._update_context_summary(db, "sid", request, "token=secret_value " + "x"*1200 + "下一步", report)
+        report["handoff"]["files"] = ["updated.py"]
+        result = ca._update_context_summary(db, "sid", "", "", report)
+        assert report["handoff"]["requests"] == ["原始要求", "后续要求", "最新要求"]
+        assert "secret_value" not in result and "下一步" in result
+        assert "updated.py" in result and "core.py" in result and len(result) < 2500
+
+
+def test_selection_cache_isolated_per_verification_and_version(monkeypatch):
+    reads = []
+
+    def git(path, *args):
+        reads.append(args)
+        return "source" if args[0] == "show" else ""
+
+    monkeypatch.setattr(policy, "_git", git)
+    with policy.selection_reads():
+        first = policy.collect_facts(".", "tree", "base", [], True)
+        count = len(reads)
+        first["minimum_scope"] = "full"
+        assert policy.collect_facts(".", "tree", "base", [], True)["minimum_scope"] == "docs_only"
+        assert policy._tree_source(".", "base", "AGENTS.md") == "source"
+        assert len(reads) == count
+        policy.collect_facts(".", "tree2", "base", [], True)
+        assert len(reads) > count
+    count = len(reads)
+    policy.collect_facts(".", "tree", "base", [], True)
+    assert len(reads) > count
 
 
 def test_ci_distinguishes_empty_status_and_live_check():
@@ -241,7 +324,24 @@ def test_app_restart_recovers_queue_but_never_replays_merge(monkeypatch, tmp_pat
         ca._ACTIVE_RUNS.pop(sid, None)
 
 
-@pytest.mark.parametrize("kind", ["environment", "regression", "unverified"])
+def test_selection_reads_browser_entry_without_running_package_script(monkeypatch):
+    facts = {"candidate": {"ui/check.cjs"}, "instructions": "冒烟 `npm run verify`",
+             "package_scripts": {"verify": "node ui/check.cjs && node ui/next.cjs",
+                                 "unlisted": "node ui/check.cjs"}}
+    monkeypatch.setattr(policy, "_tree_source", lambda *args: "await page.waitForSelector('.old-home')")
+    assert policy.browser_entries(".", "tree", facts) == {
+        "npm run verify": {"script": "ui/check.cjs", "selector": ".old-home"}}
+
+
+def test_browser_diagnosis_tracks_next_assertion_without_using_temp_directory():
+    failure = recovery.browser_failure(
+        "AssertionError [ERR_ASSERTION]: missing notice\n"
+        "    at check (/tmp/flowpilot-check-aa/source/frontend/check.cjs:49:8)")
+    assert failure == "frontend/check.cjs:49 · AssertionError [ERR_ASSERTION]: missing notice"
+    assert not recovery.browser_failure("exit code 1")
+
+
+@pytest.mark.parametrize("kind", ["environment", "regression", "unverified", "paired", "baseline_timeout"])
 def test_smoke_failure_requires_real_baseline_for_new_defect(tmp_path, monkeypatch, kind):
     triage = ca.triage
     command = {"id": "command::npm run smoke:guide", "argv": ["npm", "run", "smoke:guide"],
@@ -256,14 +356,30 @@ def test_smoke_failure_requires_real_baseline_for_new_defect(tmp_path, monkeypat
     monkeypatch.setattr(triage.git_tree, "_is_ancestor", lambda *a: True)
     monkeypatch.setattr(triage.git_tree, "_run", lambda *a, **kw: SimpleNamespace(returncode=0))
     calls = []
+    if kind == "paired":
+        plan["commands"].append(dict(command, id="command::npm run smoke", label="全局",
+                                     argv=["npm", "run", "smoke"]))
+        plan["required_cases"].append("command::npm run smoke")
+        plan["package_scripts"] = {"smoke": "node ui-smoke.cjs", "smoke:guide": "node guide.cjs"}
 
     def execute(root, tree, jobs, **kwargs):
         calls.append(tree)
+        if kind == "paired":
+            assert kwargs["concurrency"] == 4
+            assert len(jobs) == (2 if len(calls) <= 2 else 1)
+            results = {}
+            for entry, _ in jobs:
+                status = "passed" if len(calls) > 2 else "failed"
+                entry.update(status=status, exit_code=int(status != "passed"),
+                             output="waiting for locator('.old') to be visible\n"
+                                    + rf"at check (C:\tmp\flowpilot-check-{tree}\source\ui-smoke.cjs:38:13)")
+                results[entry["file"]] = dict(entry)
+            return results
         entry = jobs[0][0]
         status = "blocked" if kind == "environment" else (
             "passed" if tree == "base" and kind == "regression" else "failed")
         result = dict(status=status, output="AssertionError: guide missing", reason="检查命令退出码非零",
-                      exit_code=int(status != "passed"), timed_out=False)
+                      exit_code=int(status != "passed"), timed_out=kind == "baseline_timeout" and tree == "base")
         entry.update(result)
         return {entry["file"]: result}
 
@@ -272,7 +388,26 @@ def test_smoke_failure_requires_real_baseline_for_new_defect(tmp_path, monkeypat
     with pytest.raises(RuntimeError, match="未通过"):
         triage.verify({"worktree_path": str(tmp_path)}, report, select_optional=True,
                       event=lambda *args: None, on_process=None, cancelled=lambda: False)
+    if kind == "paired":
+        assert calls == ["tree", "base"]
+        assert all("同一步受阻" in t["reason"] for t in report["tests"])
+        assert not triage.accept_reviewed_baseline(report)
+        state = recovery.begin(report, {})
+        assert recovery.next_round(report)
+        assert "ui-smoke.cjs:38" in state["cause"]
+        assert recovery.next_round(report, unchanged_rounds=1) and state["fresh"]
+        report["tests"][0]["reason"] = "另一处断点"
+        assert recovery.next_round(report) and state["stalled"] == 0
+        plan["package_scripts"]["smoke"] = "node other.cjs"
+        with pytest.raises(RuntimeError, match="未通过"):
+            triage.verify({"worktree_path": str(tmp_path)}, report, select_optional=True,
+                          event=lambda *args: None, on_process=None, cancelled=lambda: False)
+        assert report["tests"][1]["blocked_kind"] == "command_changed"
+        assert calls == ["tree", "base", "tree"]
+        return
     entry, = report["tests"]
+    if kind == "baseline_timeout":
+        assert entry["timed_out"] and entry["blocked_kind"] == "timeout"
     if kind == "regression":
         assert entry["failures"][0]["kind"] == "new"
         assert "AssertionError" in entry["failures"][0]["detail"]

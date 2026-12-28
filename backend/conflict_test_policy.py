@@ -1,5 +1,8 @@
 """Agent-selected conflict tests with explicit minimum-scope validation."""
 import ast
+from contextlib import contextmanager
+from contextvars import ContextVar
+from copy import deepcopy
 import json
 from pathlib import PurePosixPath
 import re
@@ -196,11 +199,31 @@ def _js_cases(source):
     return cases
 
 
-def _tree_source(path, tree, name):
+_reads = ContextVar("conflict_selection_reads", default=None)
+
+
+@contextmanager
+def selection_reads():
+    """Only Git object reads are shared. Never cache working files or validation decisions."""
+    token = _reads.set({})
     try:
-        return _git(path, "show", f"{tree}:{name}")
+        yield
+    finally:
+        _reads.reset(token)
+
+
+def _tree_source(path, tree, name):
+    cache = _reads.get()
+    key = ("blob", path, tree, name)
+    if cache is not None and key in cache:
+        return cache[key]
+    try:
+        source = _git(path, "show", f"{tree}:{name}")
     except Exception:
         return ""
+    if cache is not None and len(source) <= 512_000 and len(cache) < 64:
+        cache[key] = source
+    return source
 
 
 def _commands_from_text(text):
@@ -291,7 +314,36 @@ def _minimum_scope(source_conflicts, required_paths):
     return "affected_modules" if required_paths else "docs_only"
 
 
+def browser_entries(path, tree, facts):
+    """Read literal browser entry points only. Never evaluate package scripts."""
+    entries = {}
+    allowed = _standard_commands(facts["instructions"])
+    for name, script in facts.get("package_scripts", {}).items():
+        command = "npm run " + name
+        if command not in allowed or not isinstance(script, str):
+            continue
+        match = re.match(r"^\s*node\s+(?:\./)?([\w./-]+\.[cm]?js)(?:\s|$)", script)
+        if not match or match[1] not in facts["candidate"] or not _safe_path(match[1]):
+            continue
+        source = _tree_source(path, tree, match[1])
+        gate = re.search(r"""^\s*await\s+\w+\.waitForSelector\(['"]([^'"\n]{1,160})['"]""",
+                         source, re.M)
+        if gate:
+            entries[command] = {"script": match[1], "selector": gate[1]}
+    return entries
+
+
 def collect_facts(path, tree, base, conflicts, select_optional):
+    cache = _reads.get()
+    if cache is None:
+        return _collect_facts(path, tree, base, conflicts)
+    key = ("facts", path, tree, base, frozenset(conflicts), select_optional)
+    if key not in cache:
+        cache[key] = _collect_facts(path, tree, base, conflicts)
+    return deepcopy(cache[key])
+
+
+def _collect_facts(path, tree, base, conflicts):
     changed = _paths(path, "diff", "--name-only", "--no-renames", "-z", base, tree)
     original = _paths(path, "ls-tree", "-r", "--name-only", "-z", base)
     candidate = _paths(path, "ls-tree", "-r", "--name-only", "-z", tree)
@@ -334,6 +386,7 @@ def collect_facts(path, tree, base, conflicts, select_optional):
         except (ValueError, KeyError, TypeError):
             base_test = None
     return {
+        "package_scripts": scripts,
         "base_package_test": base_test,
         "changed": changed,
         "diff_stat": diff_stat,
@@ -600,8 +653,9 @@ def merge_selection(old, new):
     old_scope = old.get("scope", "docs_only")
     scope = max((old_scope, new["scope"]), key=lambda name: SCOPE_RANK[name])
     summary = new["summary"]
-    if old.get("summary") and old["summary"] != summary:
-        summary = (summary + "；" + old["summary"])[:2000]
+    previous = old.get("summary") or ""
+    if previous and summary != previous:
+        summary = previous if previous.startswith(summary + "；") else (summary + "；" + previous)[:2000]
     return {
         "scope": scope,
         "summary": summary,
@@ -920,6 +974,7 @@ def build_plan(path, tree, base, conflicts, select_optional, report):
         "reasons": reasons,
         "files": list(groups.values()),
         "commands": commands,
+        "package_scripts": facts.get("package_scripts", {}),
         "required_cases": required_cases,
         "skip": False,
         "scope": selection["scope"],
@@ -932,8 +987,8 @@ def build_plan(path, tree, base, conflicts, select_optional, report):
     }
 
 
-def selection_contract():
-    return f"""\
+def selection_contract(*, examples=True):
+    rules = f"""\
 请根据待合并改动、冲突内容和真实依赖关系自主选择测试文件与具体用例，不按文件名猜测固定映射。
 最低规则：
 {SELECTION_RULES}
@@ -946,9 +1001,13 @@ scope 为 integration 或 broad 时，至少一个真实集成用例必须在 ch
 scope 取 affected_modules、conflict_modules、integration、broad、full 或 docs_only 之一。
 只有明确需要全量时才使用 {{"kind":"suite","runner":"pytest","reason":"影响范围不清，执行全量测试"}} 等套件项。
 缺少测试时可用 {{"kind":"command","argv":["npm","run","build"],"purpose":"build","label":"构建","reason":"缺少对应测试","limitation":"未覆盖运行时行为"}} 等已声明命令。
+选冒烟前核对真实启动入口、首个等待条件和受测路径，确认能触达改动。过期脚本不能作为有效覆盖；若它已是必跑项，应修复原脚本并复测，不得替换或跳过。
 即使 Git 没有文件冲突，也要对照候选源码与主线，沿变动接口核查调用方、数据格式、状态转换与异常分支。summary 简述双方行为能否兼容、依据及验证方式。存在跨模块风险时选择能反映交互的集成用例，未覆盖的行为写入 limitations。
 若确认合并结果有功能错误（即使现有测试可能全绿），在 JSON 顶层附加字符串 logic_issue，说明文件、调用路径、触发条件和实际与预期差异，交由修复轮处理。没有确定错误时省略，不把猜测或仅缺少测试当作错误。
-最终回复末尾必须包含带标记的 JSON 清单。下面是跨模块选测示例，按真实路径和用例填写，不要照抄：
+最终回复末尾必须包含带标记的 JSON 清单。"""
+    if not examples:
+        return rules + f"沿用已验证清单格式，标记为 {SELECTION_START} 和 {SELECTION_END}。"
+    return rules + f"""下面是跨模块选测示例，按真实路径和用例填写，不要照抄：
 {SELECTION_START}
 {{
   "scope": "integration",

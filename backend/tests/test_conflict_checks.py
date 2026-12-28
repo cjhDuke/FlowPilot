@@ -21,6 +21,50 @@ def test_project_budgets():
             checks.budgets(invalid)
 
 
+def test_shared_export_reads_git_once_per_batch_but_writes_independent_copies(monkeypatch, tmp_path):
+    reads = []
+    tree = "a" * 40
+    oid = "b" * 40
+
+    def snapshot(root, commit):
+        reads.append((root, commit))
+        return (("file", "100644", oid, 4),), f"{oid} blob 4\nbase\n".encode()
+
+    def run(root, commit, item, description, **kw):
+        directory = tmp_path / str(item["index"])
+        directory.mkdir()
+        check_runner._export(root, commit, directory)
+        assert (directory / "file").read_bytes() == b"base"
+        (directory / "file").write_text(str(item["index"]))
+        return dict(status="passed", reason="完成", output="", completed_cases=1)
+
+    monkeypatch.setattr(check_runner, "_read_export", snapshot)
+    monkeypatch.setattr(check_runner, "run", run)
+    monkeypatch.setattr(check_runner, "describe", lambda item: {})
+    monkeypatch.setattr(checks.conflict_cache, "fingerprint", lambda root: None)
+    for start in (0, 4):
+        jobs = [({"file": str(i), "timeout": 5}, {"index": i, "timeout": 5, "argv": ["python"]})
+                for i in range(start, start + 4)]
+        checks.execute(".", tree, jobs, event=lambda *_: None, on_process=None,
+                       cancelled=lambda: False, automatic=True, concurrency=4)
+    assert reads == [(".", tree), (".", tree)]
+    assert all((tmp_path / str(i) / "file").read_text() == str(i) for i in range(8))
+    with check_runner.share_export():
+        for root, ref in [(".", tree), (".", "c" * 40), ("other", tree), (".", "HEAD"), (".", "HEAD")]:
+            check_runner._export_source(root, ref)
+    assert len(reads) == 7
+
+
+def test_shared_export_rejects_corrupt_blob_on_every_copy(monkeypatch, tmp_path):
+    monkeypatch.setattr(check_runner, "_read_export",
+                        lambda *args: ((("file", "100644", "a", 4),), b"b blob 4\nbase\n"))
+    with check_runner.share_export():
+        for _ in range(2):
+            with pytest.raises(ValueError, match="清单与提交不符"):
+                check_runner._export(".", "a" * 40, tmp_path)
+    assert not (tmp_path / "file").exists()
+
+
 def _execute(monkeypatch, run, size=1, concurrency=4):
     monkeypatch.setattr(checks.conflict_cache, "fingerprint", lambda root: None)
     monkeypatch.setattr(check_runner, "describe", lambda item: {})

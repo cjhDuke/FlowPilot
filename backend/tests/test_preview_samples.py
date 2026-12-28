@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 
@@ -37,7 +38,7 @@ def test_preview_samples_are_opt_in_and_idempotent(tmp_path, monkeypatch):
 
     with _preview_connect(database) as conn:
         sessions = conn.execute(
-            "SELECT id,pr_number FROM wb_conflict_session "
+            "SELECT id,pr_number,context_mode FROM wb_conflict_session "
             "WHERE batch_id=? ORDER BY batch_order",
             (preview_samples.SAMPLE_BATCH,),
         ).fetchall()
@@ -51,3 +52,7 @@ def test_preview_samples_are_opt_in_and_idempotent(tmp_path, monkeypatch):
     assert Path(board["repo"]).is_dir()
     assert (Path(board["repo"]) / ".git").exists()
     assert "阻断提交" in triage["report"]
+    assert sessions[1]["context_mode"] == "manual_resume"
+    report = json.loads(triage["report"])
+    assert report["planned"] == len(report["tests"])
+    assert report["recovery"]["blocking"] == [report["tests"][0]["file"]]

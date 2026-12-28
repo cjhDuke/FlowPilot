@@ -739,6 +739,7 @@ def test_missing_selection_retries_without_running_full_suites(tmp_path, monkeyp
 
 @pytest.mark.parametrize("failure", [
     "invalid", "Codex CLI 执行超时 (240s)", "HTTP 502", "resume", "stale", "persistent", "partial", "logic",
+    "weakened_smoke",
 ])
 def test_invalid_selection_retry_drops_rejected_checks_and_runs_valid_manifest(
     tmp_path, monkeypatch, failure,
@@ -829,6 +830,12 @@ def test_invalid_selection_retry_drops_rejected_checks_and_runs_valid_manifest(
 
     def selection_agent(problem, tree):
         calls.append(problem)
+        if failure == "weakened_smoke":
+            assert "只读复核冒烟修复" in problem
+            if len(calls) == 1:
+                return reply("test_missing")
+            assert "用例不存在" in problem
+            return reply("test_ok").replace('"scope":', '"logic_issue":"修复删除了保存断言", "scope":')
         if failure == "logic":
             if len(calls) == 1:
                 return reply("test_ok").replace('"scope":', '"logic_issue":"主线调用方读取 id，PR 只返回 key", "scope":')
@@ -851,6 +858,16 @@ def test_invalid_selection_retry_drops_rejected_checks_and_runs_valid_manifest(
 
     report = {"base": "b" * 40, "head": "h" * 40, "conflicts": [], "tests": [], "selection_asked": True}
     session = {"worktree_path": str(tmp_path)}
+    if failure == "weakened_smoke":
+        report["failed_browser_tree"] = "a" * 40
+        triage.selection.capture_selection(report, reply("test_ok"))
+        with pytest.raises(RuntimeError, match="删除了保存断言"):
+            triage.verify(session, report, select_optional=True, event=lambda *_: None,
+                          on_process=None, cancelled=lambda: False, selection_agent=selection_agent)
+        assert len(calls) == 2 and report["tests"][0]["status"] == "passed"
+        with pytest.raises(RuntimeError, match="删除了保存断言"):
+            conflict_agent._require_auto_tests(report)
+        return
     if failure == "logic":
         with pytest.raises(RuntimeError, match="合并逻辑不兼容"):
             triage.verify(session, report, select_optional=True, event=lambda *_: None,

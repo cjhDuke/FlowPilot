@@ -381,6 +381,71 @@ def test_unchanged_repair_does_not_blindly_retry_and_records_followup(batch, mon
     assert len(cards) == 1 and "test_x" in cards[0][0]
 
 
+def test_browser_failure_repaired_after_noop_requires_new_tree_and_green_check(batch, monkeypatch):
+    trees, prompts, reviews = [], [], []
+    command = {"id": "command::npm run smoke", "argv": ["npm", "run", "smoke"],
+               "purpose": "smoke", "label": "页面", "reason": "验证页面交互"}
+
+    def plan(path, tree, base, conflicts, select_optional, report):
+        trees.append(tree)
+        return dict(changed={"remote-feature.txt"}, original=set(), candidate=set(), required=set(),
+                    files=[], suites={}, selected=set(), commands=[command], required_cases=[command["id"]],
+                    package_scripts={"smoke": "node frontend/ui-smoke.cjs"}, scope="affected_modules",
+                    summary="页面交互", limitations=[], coverage=[])
+
+    def run(root, tree, item, description, **kwargs):
+        assert item["argv"][-2:] == ["run", "smoke"]
+        if tree == trees[-1] and ca.triage._git(root, "show", tree + ":remote-feature.txt").strip() == "updated route":
+            return dict(status="passed", reason="验证完成", exit_code=0, output="")
+        return dict(status="failed", reason="检查命令退出码非零", exit_code=1,
+                    output="waiting for locator('.old-page') to be visible\n"
+                           "at check (/tmp/flowpilot-check-12/source/frontend/ui-smoke.cjs:38:13)")
+
+    def repair(**kw):
+        if kw["mode"] == "readonly":
+            reviews.append(kw["prompt"])
+            assert "只读复核冒烟修复" in kw["prompt"]
+            manifest = dict(scope="affected_modules", summary="原场景已迁移，断言保留",
+                            checks=[dict(command, kind="command")],
+                            coverage=[dict(paths=["remote-feature.txt"], checks=["@1"], reason="页面交互")])
+            return SimpleNamespace(ok=True, status="completed", error="",
+                                   text="<<<FLOWPILOT_TEST_PLAN>>>\n" + json.dumps(manifest)
+                                   + "\n<<<END_FLOWPILOT_TEST_PLAN>>>")
+        prompts.append(kw["prompt"])
+        assert not batch.merged
+        if len(prompts) == 2:
+            assert "上一轮代码与必跑项均未改变" in prompts[-1]
+            assert not kw["resume_session_id"]
+            (Path(kw["worktree_path"]) / "remote-feature.txt").write_text("updated route\n")
+        return SimpleNamespace(ok=True, status="completed", text="已排查", error="")
+
+    def publish(conn, session, target, expected, tip, guard):
+        guard()
+        assert expected == batch.pulls[0]["head"]["sha"]
+        assert len(trees) == 2
+        assert ca.triage._git(session["worktree_path"], "rev-parse", tip + "^{tree}").strip() == trees[-1]
+        ca.triage._git(session["repo_root"], "push", "upstream", tip + ":refs/pull/7/head")
+        batch.pulls[0]["head"]["sha"] = tip
+
+    def merge(db, number, body, *, conflict_guard, conflict_repo):
+        conflict_guard()
+        assert body.expected_sha == batch.pulls[0]["head"]["sha"]
+        batch.merged.append(number)
+        return {"merged": True, "worktree_cleanup": {"deleted": False}}
+
+    monkeypatch.setattr(ca, "_push_verified", publish)
+    monkeypatch.setattr(ca.github_pr, "merge_pull", merge)
+    monkeypatch.setattr(ca.triage.selection, "build_plan", plan)
+    monkeypatch.setattr(check_runner, "run", run)
+    monkeypatch.setattr(ca, "run_cli_harness", repair)
+    monkeypatch.setattr(ca, "_build_env_overrides", lambda *a: {})
+    batch.jobs.pop()()
+    assert len(prompts) == 2 and all("迁移到当前等价流程" in p for p in prompts), batch.detail()
+    assert len(reviews) == 1
+    assert len(trees) == 2 and trees[0] != trees[1]
+    assert batch.merged == [7], batch.detail()
+
+
 def test_baseline_failure_is_reviewed_then_carded_without_blocking_merge(batch, monkeypatch):
     repairs = []
     verifications = []
@@ -413,7 +478,8 @@ def test_baseline_failure_is_reviewed_then_carded_without_blocking_merge(batch, 
     monkeypatch.setattr(ca, "run_cli_harness", repair)
     monkeypatch.setattr(ca, "_build_env_overrides", lambda *a: {})
     batch.jobs.pop()()
-    assert len(repairs) == 1
+    assert len(repairs) == 2
+    assert "独立复核" in repairs[-1]["prompt"]
     assert len(verifications) == 1
     assert batch.merged == [7]
     detail = batch.detail()

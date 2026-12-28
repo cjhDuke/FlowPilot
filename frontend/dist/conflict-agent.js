@@ -2060,6 +2060,8 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
                   : null,
                 detail.worktree_path && prWorktree.note && h('span', null, prWorktree.note),
                 detail.base_branch && h('span', null, `目标 ${detail.base_branch}`)))),
+            detail.context_mode && h('span', {className: 'ca-session-badge'},
+              '最近对话 · ', ({manual_resume: '沿用原会话', fresh_rework: '重新载入上下文', fresh: '新会话'})[detail.context_mode] || '新会话'),
             detail.external_session_id && h('span', {className: 'ca-session-badge'}, '支持续聊'),
             detail.context_summary && h('details', {className: 'ca-memory'}, h('summary', null, '工作记忆摘要'), h('p', null, detail.context_summary))),
           (detail.status === 'completed' || detail.status === 'merged_cleaned')

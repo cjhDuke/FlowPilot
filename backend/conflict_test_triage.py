@@ -174,6 +174,7 @@ def prioritize_tests(jobs, history):
     return [next(ordered) if job[1]["kind"] == "test" else job for job in jobs]
 
 
+@selection.selection_reads()
 def verify(session, report, *, select_optional, event, on_process, cancelled, automatic=False,
            prefer_repair=False, repair_attempts=0, selection_agent=None):
     path = Path(session["worktree_path"])
@@ -205,11 +206,23 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
     report.pop("summary", None)
     report.update(tree=tree, status="testing")
     recheck_logic = bool(report.get("logic_issue") and report.get("logic_issue_tree") != tree)
+    failed_browser_tree = report.get("failed_browser_tree")
+    review_browser = bool(failed_browser_tree and failed_browser_tree != tree)
+    review = []
+    if recheck_logic:
+        review.append("请复核修复后的调用链，若仍有问题继续填写 logic_issue。原问题：" + report["logic_issue"])
+    if review_browser:
+        review.append(
+            "只读复核冒烟修复。对照目标基线和候选源码，确认原命令仍运行全部有效场景，"
+            "核对原断言与迁移后等价检查的对应关系，在 summary 说明依据。"
+            "若发现跳过步骤、削弱断言、掩盖产品回归或伪造成功，请填写 logic_issue。"
+        )
+    review_request = "\n".join(review)
     planned = None
     selection_problem = ""
     try:
-        if recheck_logic:
-            raise ValueError("请复核修复后的调用链，若仍有问题继续填写 logic_issue。原问题：" + report["logic_issue"])
+        if review_request:
+            raise ValueError(review_request)
         if (report.get("selection_error") and report.get("selection_asked")
                 and report.get("required_case_ids") and not report.get("selection_draft")):
             raise ValueError(report["selection_error"])
@@ -238,7 +251,10 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
             report.pop("selection_error", None)
             report.pop("summary", None)
             event("Agent 只读选测", selection_problem if _attempt or report.get("selection_asked") else "正在分析改动和依赖。")
-            text = selection_agent(selection_problem, tree)
+            request = selection_problem
+            if review_request and not request.startswith(review_request):
+                request = review_request + "\n" + request
+            text = selection_agent(request, tree)
             execution_failed = text is None
             if text is None:
                 selection_problem = (
@@ -290,6 +306,8 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
     report.pop("selection_error", None)
     report.pop("summary", None)
     report["status"] = "testing"
+    report.pop("failed_browser_tree", None)
+    report.pop("agent_reviewed_failures", None)
     issue = (report.get("agent_selection") or {}).pop("logic_issue", "")
     if issue:
         report.update(logic_issue=issue, logic_issue_tree=tree)
@@ -470,6 +488,7 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
             "selection_reason": check["reason"],
             "timeout": limits["suite"],
             "case_mode": "command",
+            "purpose": check["purpose"],
             "command_id": check["id"],
             "command": check["argv"],
             "limitation": check.get("limitation", ""),
@@ -486,6 +505,19 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
             }],
         }
         report["tests"].append(entry)
+        argv = check["argv"]
+        if len(argv) == 3 and argv[:2] == ["npm", "run"]:
+            scripts = planned.get("package_scripts", {})
+            bindings = report.setdefault("npm_check_bindings", {})
+            if argv[2] in scripts or check["id"] in bindings:
+                digest = hashlib.sha256(json.dumps([
+                    scripts.get(prefix + argv[2]) for prefix in ("pre", "", "post")
+                ], ensure_ascii=False).encode()).hexdigest()
+                if bindings.setdefault(check["id"], digest) != digest:
+                    reason = "修复期间必跑 npm 脚本入口发生变化，请恢复原命令及其前后置脚本。"
+                    entry.update(status="blocked", reason=reason, blocked_kind="command_changed")
+                    entry["cases"][0].update(status="blocked", reason=reason)
+                    continue
         jobs.append((entry, {
             "argv": _npm_command(check["argv"]),
             "kind": "check",
@@ -501,6 +533,30 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
     results = conflict_checks.execute(str(path), tree, scheduled, event=event, on_process=on_process,
                                       cancelled=cancelled, automatic=automatic,
                                       concurrency=concurrency)
+    # Compare only eligible failures, using the same bounded pool as the candidate.
+    comparisons = []
+    for entry, item in scheduled:
+        name = entry["file"]
+        result = results[name]
+        if result["status"] == "passed":
+            continue
+        if entry.get("command_id"):
+            if result["status"] == "blocked" or result.get("timed_out"):
+                continue
+        elif (result.get("no_tests") or (name not in original and name not in suites)
+              or (result["status"] == "blocked" and not result.get("timed_out"))):
+            continue
+        entry["comparison"] = {"file": name, "timeout": item["timeout"], "status": "pending"}
+        comparisons.append((entry["comparison"], item))
+    baselines = {}
+    if comparisons:
+        if cancelled():
+            raise RuntimeError("用户已取消执行。")
+        event("对照目标分支", f"{base[:12]} · {len(comparisons)} 项")
+        baselines = conflict_checks.execute(
+            str(path), base, comparisons, event=event, on_process=on_process,
+            cancelled=cancelled, automatic=False, concurrency=concurrency,
+        )
     for entry, item in jobs:
         name = entry["file"]
         kind = entry.get("case_mode") or suites.get(name) or _test_kind(name)
@@ -511,7 +567,7 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
         if result.get("status") != "passed":
             entry.update(output=check_runner._redact(result.get("output", ""))[-4000:],
                          exit_code=result.get("exit_code"), runtime=result.get("runtime", {}))
-        if entry.get("command_id") and result["status"] == "blocked":
+        if entry.get("command_id") and (result["status"] == "blocked" or result.get("timed_out")):
             entry.update(status="blocked", reason=result.get("reason") or "检查未能完成",
                          blocked_kind="timeout" if result.get("timed_out") else "environment")
             for case in cases:
@@ -523,19 +579,29 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
                 case["status"] = "passed"
                 entry["status"] = "passed"
             else:
-                timed_out = bool(result.get("timed_out"))
                 # Never infer a known failure from two generic nonzero exit codes.
-                comparison = {"file": name, "timeout": item["timeout"], "status": "pending"}
-                entry["comparison"] = comparison
-                event("对照目标分支", f"{name} · {base[:12]}")
-                baseline = conflict_checks.execute(
-                    str(path), base, [(comparison, item)], event=event, on_process=on_process,
-                    cancelled=cancelled, automatic=False, concurrency=concurrency,
-                )[name]
+                baseline = baselines[name]
                 entry["baseline"] = baseline["status"]
                 current_error = check_runner._redact(result.get("output", "")).strip()
-                if baseline["status"] != "passed" or not current_error:
-                    entry.update(status="blocked", reason="补充检查未通过，无法可靠归为新增失败。")
+                location = conflict_recovery.browser_failure(current_error)
+                if entry["purpose"] == "smoke" or location:
+                    entry["browser_failure"] = location or entry["command_id"]
+                    report["failed_browser_tree"] = tree
+                if baseline.get("timed_out") or baseline["status"] != "passed" or not current_error:
+                    if baseline.get("timed_out"):
+                        entry.update(blocked_kind="timeout", timed_out=True, reason="基线检查超时，无法对照。")
+                    elif baseline["status"] == "failed" and result["status"] == "failed":
+                        other = conflict_recovery.browser_failure(baseline.get("output"))
+                        reason = "候选和基线均失败，尚无法确认是否同一原因。"
+                        if location:
+                            reason = ("候选与基线在同一步受阻，需修复后复测 · " if location == other
+                                      else "候选失败位置与基线未匹配，优先排查回归 · ") + location
+                        entry.update(blocked_kind="dual_failure", reason=reason)
+                    elif baseline["status"] == "blocked":
+                        entry.update(blocked_kind="environment", reason="基线检查受阻，请排查验证环境。")
+                    else:
+                        entry["reason"] = "补充检查缺少可靠对照证据。"
+                    entry["status"] = "blocked"
                     case.update(status="blocked", reason=entry["reason"])
                     continue
                 detail = conflict_recovery.evidence(entry)
@@ -548,10 +614,9 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
                     "kind": "new",
                     "detail": check_runner._redact(detail)[:2000],
                 })
-                case["status"] = "blocked" if timed_out else "failed"
+                case["status"] = "failed"
                 case["failure_ids"] = [failure_id]
-                entry["status"] = "blocked" if timed_out else "failed"
-                entry["timed_out"] = timed_out
+                entry["status"] = "failed"
                 entry["reason"] = result.get("reason") or "补充检查未通过。"
             continue
         if result.get("no_tests"):
@@ -597,17 +662,12 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
                 case["status"] = "blocked"
                 case["reason"] = entry["reason"]
             continue
-        event("对照目标分支", f"{name} · {base[:12]}")
         if cancelled():
             raise RuntimeError("用户已取消执行。")
         baseline = None
         if name in original or name in suites:
-            comparison = {"file": name, "timeout": item["timeout"], "status": "pending"}
-            entry["comparison"] = comparison
-            baseline = conflict_checks.execute(
-                str(path), base, [(comparison, item)], event=event, on_process=on_process,
-                cancelled=cancelled, automatic=False, concurrency=concurrency,
-            )[name]
+            comparison = entry["comparison"]
+            baseline = baselines[name]
             if comparison["status"] == "blocked":
                 baseline = comparison
             if comparison.get("timed_out"):
