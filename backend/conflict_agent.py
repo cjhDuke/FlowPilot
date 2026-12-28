@@ -3164,12 +3164,23 @@ def _merge_pr(conn, s, lease, method="merge", *, automatic=False):
         raise HTTPException(409, "缺少 main 基线，请重新处理冲突。")
     if report.get("status") not in ("passed", "skipped", "manual") or not s["pr_head_sha"]:
         raise HTTPException(409, "请先完成冲突处理和提交前检查，再验收合并。")
-    if s.get("batch_id") and not automatic:
+    expected_sha = s["pr_head_sha"]
+    if not automatic:
         try:
             _require_auto_tests(report)
         except RuntimeError as exc:
             raise HTTPException(409, str(exc)) from exc
-    expected_sha = s["pr_head_sha"]
+        if report.get("head") != expected_sha:
+            raise HTTPException(409, "验证提交与当前 PR 头不一致，请重新验证。")
+        if s.get("source_kind") != "github_pr" and report.get("tree"):
+            try:
+                actual_tree = triage._git(
+                    Path(s["worktree_path"]), "rev-parse", f"{expected_sha}^{{tree}}",
+                ).strip()
+            except git_tree.GitError:
+                actual_tree = ""
+            if actual_tree != report["tree"]:
+                raise HTTPException(409, "验证目录树与当前提交不一致，请重新验证。")
     pr_number = int(s.get("delivery_pr_number") or s.get("pr_number") or 0)
     remote_session = s.get("source_kind") == "github_pr"
     requirement_id = _linked_requirement_id(conn, s)
@@ -3966,7 +3977,7 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                         )
                         if not updated.rowcount:
                             return
-                        if not report.get("summary"):
+                        if not report.get("summary") and not report.get("tests"):
                             report.update(status="skipped", planned=0, summary=text)
                         _mark_batch(db, session_id, "waiting_acceptance")
                         triage.save(db, session_id, report)
@@ -4043,16 +4054,35 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                             and not resume and not report["conflicts"] and s.get("pr_number")
                             and (not s["pr_head_sha"] or s["pr_head_sha"] == report["head"])
                             and git_tree._is_ancestor(Path(wt), report["base"], report["head"])):
-                        # A clean workspace at this exact tip also rules out a pending merge.
-                        checked_tip = (_check_workspace(s) if s["source_kind"] == "github_pr"
-                                       else _requirement_pushed_tip(db, s))
+                        # A clean workspace at this exact tip still runs the fixed gate.
+                        checked_tip = _requirement_pushed_tip(db, s)
                         if checked_tip != report["head"]:
                             raise RuntimeError("PR 工作树已变化，请重新同步。")
-                        if is_cancelled():
-                            return
-                        if not is_cancelled():
+                        report["user_requested_full"] = full_tests_requested(report)
+                        _message(db, session_id, "system",
+                                 "PR 已包含最新 main，没有文件冲突，运行固定交付门禁。")
+                        triage.save(db, session_id, report)
+                        try:
+                            triage.verify(
+                                s, report, select_optional=True,
+                                event=lambda title, detail: record_test(report, title, detail),
+                                on_process=on_process, cancelled=is_cancelled,
+                                prefer_repair=False, repair_attempts=0,
+                                fixed_gate=True, compare_baseline=False,
+                            )
+                            _require_auto_tests(report)
+                        except RuntimeError as exc:
+                            triage.save(db, session_id, report)
+                            if not _repairable(report):
+                                raise
+                            resume = report
+                            resume["resolved"] = True
+                            first_failure = exc
+                        else:
+                            if is_cancelled():
+                                return
                             finish_unchanged(report, lease.version)
-                        return
+                            return
                     report.pop("waiting_ci", None)
                     previous_tests = report["tests"]
                     resolved = bool(resume and report.get("resolved"))
@@ -4147,8 +4177,7 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                             preempted = False
                             if delivered or preverified_tree:
                                 tree = preverified_tree or report["tree"]
-                                if automatic or s.get("batch_id"):
-                                    _require_auto_tests(report)
+                                _require_auto_tests(report)
                             else:
                                 while True:
                                     attempt = recovery_state["round"]
@@ -4170,8 +4199,7 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                                             cancelled=is_cancelled,
                                             fixed_gate=True, compare_baseline=False,
                                         )
-                                        if automatic or s.get("batch_id"):
-                                            _require_auto_tests(report)
+                                        _require_auto_tests(report)
                                         if report.get("agent_reviewed_failures"):
                                             record_followups(report)
                                         break
@@ -4213,7 +4241,12 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                                             ) from verification_error
                                         announce_repair(recovery_state["round"])
                                         triage.save(db, session_id, report)
-                                        text = invoke_agent(True)
+                                        try:
+                                            text = invoke_agent(True)
+                                        except RuntimeError as repair_error:
+                                            raise RuntimeError(
+                                                f"{repair_error}\n原始验证结果：{verification_error}"
+                                            ) from repair_error
                                         if text is None or is_cancelled():
                                             return
                                         after_tree = triage._git(Path(wt), "write-tree").strip()
@@ -4235,8 +4268,9 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                                         triage.save(db, session_id, report)
                                         raise RuntimeError(
                                             "最终门禁失败，Agent 本轮未修改工作树。"
-                                            "已保留原始失败证据，停止重复执行相同门禁。"
-                                        )
+                                            "已保留原始失败证据，停止重复执行相同门禁。\n"
+                                            + str(verification_error)
+                                        ) from verification_error
                             if is_cancelled():
                                 return
                             if preempted and not _has_pending_followup(db, session_id):
@@ -4322,7 +4356,9 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                             guard()
                             if not delivered:
                                 triage.commit(current, tree, auto_push=False)
-                                report["committed"] = triage._git(Path(wt), "rev-parse", "HEAD").strip()
+                                committed = triage._git(Path(wt), "rev-parse", "HEAD").strip()
+                                report["committed"] = committed
+                                report["head"] = committed
                                 triage.save(db, session_id, report)
                             if current["source_kind"] != "github_pr" and git_tree._remote_names(Path(wt)):
                                 target = current.get("pr_head_ref") or current["branch"]

@@ -1308,37 +1308,52 @@ def test_auto_merge_config_no_longer_skips_manual_acceptance(tmp_path, monkeypat
     def unexpected(*args, **kwargs):
         pytest.fail("禁止启动写入 Agent 或重复提交")
 
-    selections = []
-    def select(**kwargs):
-        assert kwargs["mode"] == "readonly" and change in ("source", "invalid")
-        selections.append(kwargs["prompt"])
-        policy = conflict_agent.conflict_test_policy
-        text = policy.SELECTION_START + json.dumps({
-            "scope": "affected_modules", "summary": "验证 value 仍可导入",
-            "checks": [{"kind": "pytest", "file": "test_core.py", "selector": "test_value", "reason": "验证接口"}],
-            "coverage": [{"paths": ["core.py", "test_core.py"], "checks": ["@1"], "reason": "导入 value"}],
-        }) + policy.SELECTION_END
-        return SimpleNamespace(ok=True, text=text if change == "source" else "缺失", error="", status="completed")
+    verify_calls = []
+    def verify(session, report, **options):
+        assert options.get("fixed_gate") is True
+        verify_calls.append(options)
+        tree = conflict_agent.triage._git(worktree, "write-tree").strip()
+        if change == "invalid":
+            report.update(status="failed", tree=tree, summary="固定门禁失败", tests=[])
+            raise RuntimeError("固定门禁失败")
+        if change == "source":
+            report.update(
+                status="passed", tree=tree, summary="固定门禁通过",
+                selection_source="fixed_gate",
+                required_case_ids=["test_core.py::test_value"],
+                planned_cases=1,
+                tests=[{
+                    "file": "test_core.py", "status": "passed", "failures": [],
+                    "cases": [{"id": "test_core.py::test_value", "name": "test_value",
+                               "status": "passed", "required": True}],
+                }],
+            )
+        else:
+            report.update(status="skipped", tree=tree, summary="无需运行功能测试",
+                          selection_source="rule_skip", tests=[])
+        return tree
 
     monkeypatch.setattr(conflict_agent, "_build_env_overrides", lambda *args: {})
-    monkeypatch.setattr(conflict_agent, "run_cli_harness", select)
+    monkeypatch.setattr(conflict_agent.triage, "verify", verify)
     monkeypatch.setattr(conflict_agent.triage, "commit", unexpected)
     merges = []
     monkeypatch.setattr(conflict_agent.github_pr, "merge_pull", lambda conn, number, body: merges.append(number) or {"merged": True, "worktree_cleanup": {"deleted": False}, "pull": {}})
     client.app.state.workbench_scheduler.enqueue = lambda **kwargs: kwargs["runner"]()
     response = client.post(f"/api/workbench/conflict-agents/sessions/{session['id']}/run", json={})
     assert response.status_code == 202, response.text
+    assert len(verify_calls) == 1
     assert merges == []
     detail = client.get(f"/api/workbench/conflict-agents/sessions/{session['id']}").json()
     state, report = detail["session"], detail["triage"]
     if change == "invalid":
-        assert state["status"] == "failed" and len(selections) == 2 and not report["tests"]
+        assert state["status"] == "failed" and "固定门禁失败" in state["last_error"]
+        assert not report["tests"]
         return
     if change == "source":
-        assert len(selections) == 1 and report["status"] == "passed", state["last_error"]
+        assert report["status"] == "passed", state["last_error"]
         assert report["required_case_ids"] == ["test_core.py::test_value"]
     else:
-        assert not selections and report["selection_source"] == "rule_skip"
+        assert report["selection_source"] == "rule_skip"
     assert state["status"] == "awaiting_acceptance" and worktree.exists()
     assert state["last_output"] == "无需解决冲突" and state["pr_head_sha"] == tip
     titles = [e["title"] for e in client.get(
@@ -2273,6 +2288,8 @@ def test_repo_lock_released_after_failure_wait_and_merge(tmp_path, monkeypatch, 
     _advance_base(first_repo)
     second_repo, second_tree = _repo(second_path)
     prefix = "/api/workbench/conflict-agents"
+    for client in (first, second):
+        client.put(prefix + "/config", json={"review_lock_minutes": 0}).raise_for_status()
     first_id = first.post(f"{prefix}/from-requirement/{_requirement(first, first_repo, first_tree)}").json()["session"]["id"]
     second_id = second.post(f"{prefix}/from-requirement/{_requirement(second, second_repo, second_tree, pr_number=43)}").json()["session"]["id"]
     workspace = github_pr._workspace(first_repo)

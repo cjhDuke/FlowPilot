@@ -1320,10 +1320,12 @@ def _insert_github_card(conn, card, repo, position=None):
 
 
 def _find_github_requirement(conn, card):
-    existing = conn.execute(
-        "SELECT * FROM requirement WHERE id=?",
-        (card["id"],),
-    ).fetchone()
+    existing = None
+    if card.get("id"):
+        existing = conn.execute(
+            "SELECT * FROM requirement WHERE id=?",
+            (card["id"],),
+        ).fetchone()
     if existing is not None and existing["source"] == "github":
         return existing
     try:
@@ -1540,6 +1542,8 @@ def save_github_cards(
             and current.get("github_updated_at") == card.get("github_updated_at")
         )
         effective_status = current["status"] if remote_unchanged else card["status"]
+        if card["status"] == "done":
+            effective_status = "done"
         effective_assignee = (
             current["assignee"] if remote_unchanged else card["assignee"]
         )
