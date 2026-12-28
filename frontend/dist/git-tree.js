@@ -5,6 +5,9 @@ import {connectionFor} from './model-profiles.js'
 import {createGitHubPR} from './github-pr.js'
 import {ciMeta, ciState, ciSummaryText} from './ci-status.js'
 import {createJellyCollapse, useAnimatedPresence} from './sheet-motion.js'
+import {
+  rememberWorktreeDeleteNotices,
+} from './worktree-delete-notice.js?v=1'
 
 const STATUS = {
   developing: {label: '开发中', tone: 'doing'},
@@ -121,6 +124,11 @@ export function topologyBranch(data, branch) {
   return (data.all_lanes || []).find(row => row.branch === branch)
     || (data.lanes || []).find(row => row.branch === branch)
     || (data.primary?.branch === branch ? data.primary : null)
+}
+
+export function deleteNoticeRevealScope(data, scope, branch) {
+  const lane = topologyBranch(data, branch)
+  return scope === 'unmerged' && lane?.merged ? 'all' : scope
 }
 
 export function panelFocusModel(data, focus = [], focusMode = 'solo') {
@@ -477,6 +485,13 @@ function writeFocus(key, value) {
   }
 }
 
+export function focusPinsBranch(repo, branch) {
+  if (!branch) return false
+  const state = readFocus(repo || '__current__') || {mode: 'solo', branches: []}
+  return state.mode === 'all'
+    || (state.mode === 'custom' && state.branches.includes(branch))
+}
+
 function readIntegration(key) {
   try {
     return localStorage.getItem(INTEGRATION_PREFIX + key) || ''
@@ -494,11 +509,12 @@ function writeIntegration(key, value) {
   }
 }
 
-function topologyCacheKey(path, integration, focus, scope) {
+function topologyCacheKey(path, integration, focus, scope, focusMode = '') {
   return [
     path || '',
     integration || '',
     scope || 'all',
+    focusMode || '',
     ...[...(focus || [])].map(String).sort(),
   ].join('\u0001')
 }
@@ -515,14 +531,28 @@ function rememberTopologyCache(key, data, at = Date.now()) {
   }
 }
 
+// An older "load more" response must never replace a freshly selected graph.
+export async function extendGraphPage(page, target, fetchPage, current) {
+  let next = page
+  do {
+    const result = await fetchPage(next.commits.length)
+    if (!current()) return null
+    if (!result.commits.length) return {...next, truncated: false}
+    next = {...result, commits: next.commits.concat(result.commits)}
+  } while (target && next.truncated && !next.commits.some(c => c.sha === target)
+    && next.commits.length < page.commits.length + 1500)
+  return next
+}
+
 const pendingTopology = new Map()
 
-export function loadTopology(request, path, integration, focus, scope, force = false) {
-  const key = topologyCacheKey(path, integration, focus, scope)
+export function loadTopology(request, path, integration, focus, scope, force = false,
+  focusMode = 'all') {
+  const key = topologyCacheKey(path, integration, focus, scope, focusMode)
   if (!force && pendingTopology.has(key)) return pendingTopology.get(key)
-  const pending = request('/git/topology' + withRepo(path, {
-    integration, branches: focus, scope,
-  })).then(graph => {
+  const params = {integration, branches: focus, scope}
+  if (focusMode === 'solo' && !(focus || []).length) params.default_focus = 1
+  const pending = request('/git/topology' + withRepo(path, params)).then(graph => {
     if (pendingTopology.get(key) === pending) rememberTopologyCache(key, graph)
     return graph
   }).finally(() => {
@@ -535,10 +565,13 @@ export function loadTopology(request, path, integration, focus, scope, force = f
 export function preloadTopology(request, path) {
   if (!path) return
   const integration = readIntegration(path)
-  const focus = readFocus(path)?.branches || []
-  const cached = readTopologyCache(topologyCacheKey(path, integration, focus, 'all'))
+  const focusState = readFocus(path) || {mode: 'solo', branches: []}
+  const focus = focusState.branches || []
+  const focusMode = focusState.mode || 'solo'
+  const cached = readTopologyCache(
+    topologyCacheKey(path, integration, focus, 'all', focusMode))
   if (!cached || Date.now() - cached.at >= TOPOLOGY_CACHE_TTL) {
-    loadTopology(request, path, integration, focus, 'all').catch(() => {})
+    loadTopology(request, path, integration, focus, 'all', false, focusMode).catch(() => {})
   }
 }
 
@@ -956,7 +989,7 @@ export function createGitTree(React, glass, request, Choice) {
     agentError, onAgentRefresh, profile, onConfigure, onRun, runBusy, run, onPause,
     githubPulls = [], onOpenGitHub, onSyncBranch, onPush, originRepoName = '',
     forkReady = false, prNeedsUpstream = false, onOpenForkSync,
-    focusedBranches = [], focusMode = 'solo', onOpenWorktrees}) {
+    focusedBranches = [], focusMode = 'solo', onOpenWorktrees, locateBranch}) {
     const [expanded, setExpanded] = useState(new Set())
     const [panel, setPanel] = useState(false)
     const cardsMotion = useAnimatedPresence(React, panel, {mode: 'popover'})
@@ -990,6 +1023,13 @@ export function createGitTree(React, glass, request, Choice) {
     const viewport = React.useRef(null)
     const drag = React.useRef(null)
     const pending = React.useRef('')
+    const paging = React.useRef(null)
+    React.useLayoutEffect(() => {
+      setLoading(false)
+      setError('')
+      pending.current = ''
+      return () => { paging.current = null }
+    }, [repo, data.graph])
     const [size, setSize] = useState([900, 400])
     const foldable = useMemo(
       () => summarizeFoldableTracks(data, data.filter?.branches || []), [data])
@@ -1076,22 +1116,28 @@ export function createGitTree(React, glass, request, Choice) {
     }, [])
 
     async function loadMore(target) {
-      if (loading) return
+      if (paging.current) return
+      const token = {}
+      paging.current = token
+      const current = () => paging.current === token
       setLoading(true)
       setError('')
       try {
-        let next = page
-        do {
-          const result = await request('/git/graph' + withRepo(repo, {skip: next.commits.length}))
-          next = {...result, commits: next.commits.concat(result.commits)}
-        } while (target && next.truncated && !next.commits.some(c => c.sha === target)
-          && next.commits.length < page.commits.length + 1500)
+        const next = await extendGraphPage(page, target,
+          skip => request('/git/graph' + withRepo(repo, {skip})), current)
+        if (!next || !current()) return
         pending.current = target || ''
         setPage(next)
         if (target && !next.commits.some(c => c.sha === target))
           setError('定位点超出已加载的历史范围，可继续加载或打开提交详情。')
-      } catch (problem) { setError(String(problem)) }
-      finally { setLoading(false) }
+      } catch (problem) {
+        if (current()) setError(String(problem))
+      } finally {
+        if (current()) {
+          paging.current = null
+          setLoading(false)
+        }
+      }
     }
 
     function locate(sha, open = false) {
@@ -1104,6 +1150,23 @@ export function createGitTree(React, glass, request, Choice) {
       else if (page.truncated) loadMore(sha)
       if (open) onSelect(sha)
     }
+
+    const locatedBranchRef = useRef('')
+    useEffect(() => {
+      if (!locateBranch?.branch) return
+      const requestKey = `${locateBranch.seq || 0}:${locateBranch.branch}`
+      if (locatedBranchRef.current === requestKey) return
+      const lane = topologyBranch(data, locateBranch.branch)
+      if (!lane?.sha) return
+      if (!nodes.has(lane.sha)) {
+        if (page.truncated && data.filter?.scope === 'all' && !loading) {
+          loadMore(lane.sha)
+        }
+        return
+      }
+      locatedBranchRef.current = requestKey
+      locate(lane.sha)
+    }, [locateBranch, data, nodes, page.truncated, loading])
 
     function edge({parent, child, merge}) {
       const a = x(parent), b = x(child), u = y(parent), v = y(child)
@@ -1704,7 +1767,8 @@ export function createGitTree(React, glass, request, Choice) {
   function Topology({repo, data, focus, focusMode, scope, onFocus, onScope,
     onChanged, onNotify, onOpenPath, onSelectCommit, selectedCommit, models,
     githubPulls = [], onOpenGitHub, originRepoName = '', onOpenForkSync,
-    forkReady = false, prNeedsUpstream = false, active = true, actionsRef}) {
+    forkReady = false, prNeedsUpstream = false, active = true, actionsRef,
+    locateBranch}) {
     const [page, setPage] = useState(data.graph)
     useEffect(() => { setPage(data.graph) }, [data.graph])
     const [editing, setEditing] = useState(null)
@@ -3280,23 +3344,18 @@ export function createGitTree(React, glass, request, Choice) {
         || deleteJobs.find(job => String(job.path || '').toLowerCase() === needle)
         || null
     }, [deleteJobs])
-
     const refreshDeleteJobs = useCallback(async () => {
       try {
         const query = repo ? `?repo=${encodeURIComponent(repo)}` : ''
         const res = await request(`/git/worktrees/delete/jobs${query}`)
         const items = Array.isArray(res?.items) ? res.items : []
         setDeleteJobs(items)
+        const newlySucceeded = []
         for (const job of items) {
           if (job.status === 'running' || seenFinishedJobs.current.has(job.job_id)) continue
           seenFinishedJobs.current.add(job.job_id)
           if (job.status === 'succeeded') {
-            const branch = job.branch || ''
-            if (branch && focusMode !== 'all') {
-              onFocus(focusKeepingBranch({mode: focusMode, branches: focus}, branch))
-            }
-            onNotify(`已删除工作树 ${job.path}`
-              + (branch ? `；分支 ${branch} 仍保留，已继续显示在 Git 树中` : ''))
+            newlySucceeded.push(job)
             setWorktreeAction(current => (
               current?.kind === 'delete'
                 && String(current.worktree?.path || '').toLowerCase() === String(job.path || '').toLowerCase()
@@ -3312,8 +3371,11 @@ export function createGitTree(React, glass, request, Choice) {
             onNotify(`删除工作树失败：${msg}`)
           }
         }
+        if (newlySucceeded.length) {
+          rememberWorktreeDeleteNotices(repo, newlySucceeded)
+        }
       } catch {}
-    }, [repo, focusMode, focus, onFocus, onNotify, onChanged])
+    }, [repo, onNotify, onChanged])
 
     const refreshDeleteJobsRef = useRef(refreshDeleteJobs)
     refreshDeleteJobsRef.current = refreshDeleteJobs
@@ -3795,7 +3857,7 @@ export function createGitTree(React, glass, request, Choice) {
           runBusy: agentRunBusy, run: agentRun,
           onPause: pauseAgentResolution,
           githubPulls, onOpenGitHub, onSyncBranch: openBranchSync, onPush: openPush,
-          originRepoName, forkReady, prNeedsUpstream, onOpenForkSync})),
+          originRepoName, forkReady, prNeedsUpstream, onOpenForkSync, locateBranch})),
       h(GitViewPanel, {store: viewStore, renderContent: renderViewPanelContent}),
       active && contextMenu(),
       h(Modal, {className: 'fp-dialog gt-dialog gt-conflict-dialog', open: conflictOpen,
@@ -4799,16 +4861,19 @@ export function createGitTree(React, glass, request, Choice) {
           + '确认后才执行真实操作。'))))
   }
 
-  return function GitTree({models, path, githubStatus, loadGitHubStatus, onOpenPath}) {
+  return function GitTree({models, path, githubStatus, loadGitHubStatus, onOpenPath,
+    revealBranch, onRevealHandled}) {
     const [mode, setMode] = useState('topology')
     const [integration, setIntegration] = useState(
       () => readIntegration(path || '__current__'))
     const [focusState, setFocusState] = useState(() =>
       readFocus(path || '__current__') || {mode: 'solo', branches: []})
     const [scope, setScope] = useState('all')
+    const [locateBranch, setLocateBranch] = useState(null)
     const [topo, setTopo] = useState(() => {
       const key = topologyCacheKey(
         path, integration, focusState?.branches || [], scope,
+        focusState?.mode || 'solo',
       )
       return readTopologyCache(key)?.data || null
     })
@@ -4830,6 +4895,20 @@ export function createGitTree(React, glass, request, Choice) {
     const dataKey = useRef([path, integration].join('|'))
     const lastTopology = useRef(topo)
     const upstreamNotified = useRef('')
+    const focusStateRef = useRef(focusState)
+    const locateBranchSeq = useRef(0)
+
+    useEffect(() => {
+      const key = FOCUS_PREFIX + (path || '__current__')
+      function onStorage(event) {
+        if (event.key !== key && event.key !== null) return
+        const next = readFocus(path || '__current__') || {mode: 'solo', branches: []}
+        focusStateRef.current = next
+        setFocusState(next)
+      }
+      window.addEventListener('storage', onStorage)
+      return () => window.removeEventListener('storage', onStorage)
+    }, [path])
 
     function openGitHub(view = 'list', options = {}) {
       setGithubInitialView(view)
@@ -4847,8 +4926,9 @@ export function createGitTree(React, glass, request, Choice) {
       let live = true
       const focus = focusState?.branches || []
       const focusMode = focusState?.mode || 'solo'
+      const requestedFocus = `${focusMode}:${focus.join('\u0001')}`
       const identity = [path, integration].join('|')
-      const cacheKey = topologyCacheKey(path, integration, focus, scope)
+      const cacheKey = topologyCacheKey(path, integration, focus, scope, focusMode)
       const cached = readTopologyCache(cacheKey)
       const hasCached = !!cached?.data
       setError('')
@@ -4862,18 +4942,38 @@ export function createGitTree(React, glass, request, Choice) {
       if (cached?.data && refresh === 0
           && Date.now() - cached.at < TOPOLOGY_CACHE_TTL) {
         setBusy(false)
+        if (`${focusStateRef.current?.mode || 'solo'}:`
+            + `${(focusStateRef.current?.branches || []).join('\u0001')}` !== requestedFocus) {
+          return undefined
+        }
         const next = reconcileFocus(focusState, cached.data)
+        // A preload can finish before this component mounts. Reuse its exact
+        // server-selected scope without extending the lifetime of the snapshot.
+        if (!focus.length && focusMode === 'solo' && next.mode === 'solo' && next.branches.length) {
+          const resolved = topologyCacheKey(path, integration, next.branches, scope, next.mode)
+          const server = topologyCacheKey(path, integration, cached.data.filter?.branches, scope, next.mode)
+          if (resolved === server && (readTopologyCache(resolved)?.at || 0) < cached.at) {
+            rememberTopologyCache(resolved, cached.data, cached.at)
+          }
+        }
         if (next !== focusState
             && (next.mode !== focusMode
               || next.branches.join('\u0001') !== focus.join('\u0001'))) {
+          focusStateRef.current = next
           setFocusState(next)
           writeFocus(path || '__current__', next)
         }
         return undefined
       }
       setBusy(true)
-      loadTopology(request, path, integration, focus, scope, refresh > 0).then(graph => {
+      loadTopology(
+        request, path, integration, focus, scope, refresh > 0, focusMode,
+      ).then(graph => {
         if (!live) return
+        if (`${focusStateRef.current?.mode || 'solo'}:`
+            + `${(focusStateRef.current?.branches || []).join('\u0001')}` !== requestedFocus) {
+          return
+        }
         lastTopology.current = graph
         setTopo(graph)
         const next = reconcileFocus(focusState, graph)
@@ -4884,9 +4984,10 @@ export function createGitTree(React, glass, request, Choice) {
           const allShown = next.mode === 'all'
             || (focus.length === 0 && (graph.lanes || []).every(lane => nextSet.has(lane.branch)))
           rememberTopologyCache(
-            topologyCacheKey(path, integration, next.branches || [], scope),
+            topologyCacheKey(path, integration, next.branches || [], scope, next.mode),
             graph, allShown ? Date.now() : 0,
           )
+          focusStateRef.current = next
           setFocusState(next)
           writeFocus(path || '__current__', next)
         }
@@ -4931,6 +5032,7 @@ export function createGitTree(React, glass, request, Choice) {
       githubStatus?.repository?.full_name, githubRevision])
 
     function reconcileFocus(state, graph) {
+      if (!graph.main_sha && !graph.refs?.length && state?.mode === 'solo') return state
       if (!state) return {mode: 'solo', branches: soloFocus(graph)}
       if (state.mode === 'all') return state.branches.length ? {...state, branches: []} : state
       if (state.mode === 'solo' || state.mode === 'remote') {
@@ -4957,9 +5059,33 @@ export function createGitTree(React, glass, request, Choice) {
     }
 
     function chooseFocus(value) {
+      focusStateRef.current = value
       setFocusState(value)
       writeFocus(path || '__current__', value)
     }
+
+    useEffect(() => {
+      if (!revealBranch?.branch) return
+      setMode('topology')
+      const focusMode = focusState?.mode || 'solo'
+      const focus = focusState?.branches || []
+      const branchPinned = focusMode === 'all'
+        || (focusMode === 'custom' && focus.includes(revealBranch.branch))
+      if (!branchPinned) {
+        chooseFocus(focusKeepingBranch({mode: focusMode, branches: focus}, revealBranch.branch))
+      }
+      const nextScope = deleteNoticeRevealScope(topo, scope, revealBranch.branch)
+      if (nextScope !== scope) setScope(nextScope)
+      locateBranchSeq.current += 1
+      setLocateBranch({branch: revealBranch.branch, seq: locateBranchSeq.current})
+      onRevealHandled?.(revealBranch.seq)
+    }, [revealBranch])
+
+    useEffect(() => {
+      if (!locateBranch?.branch || !topo) return
+      const nextScope = deleteNoticeRevealScope(topo, scope, locateBranch.branch)
+      if (nextScope !== scope) setScope(nextScope)
+    }, [locateBranch, topo, scope])
 
     const head = topo?.head
     const forkReady = githubStatus?.fork?.is_fork === true
@@ -5104,7 +5230,8 @@ export function createGitTree(React, glass, request, Choice) {
         githubPulls, onOpenGitHub: openGitHub,
         originRepoName: githubStatus?.origin_repository?.full_name || '',
         forkReady, prNeedsUpstream,
-        onOpenForkSync: branch => openGitHub('fork', {branch: branch || ''})}),
+        onOpenForkSync: branch => openGitHub('fork', {branch: branch || ''}),
+        locateBranch}),
       mode === 'history' && topo && h(History, {key: `history:${path}:${integration}`, repo: path, topo}),
       h(GitHubPR, {
         repo: path, data: topo, status: githubStatus, open: githubOpen,

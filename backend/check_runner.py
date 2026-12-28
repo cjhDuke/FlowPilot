@@ -16,6 +16,8 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 
 import worktree_env
@@ -180,7 +182,20 @@ def _safe_member(name):
                for part in p.parts)
 
 
-def _export(root, commit, destination):
+_export_batch = ContextVar("check_export_batch", default=None)
+
+
+@contextmanager
+def share_export():
+    """One immutable Git snapshot per batch. Workers always write private copies."""
+    token = _export_batch.set((threading.Lock(), {}))
+    try:
+        yield
+    finally:
+        _export_batch.reset(token)
+
+
+def _read_export(root, commit):
     import repositories
     tree = repositories._git(root, "ls-tree", "-r", "-z", "-l", "--full-tree", commit)
     entries = []
@@ -208,6 +223,28 @@ def _export(root, commit, destination):
     # (export-ignore/export-subst) can alter the commit's byte content.
     objects = repositories._git(root, "cat-file", "--batch",
                                 input_bytes=("".join(oid + "\n" for _, _, oid, _ in entries)).encode("ascii"))
+    return tuple(entries), objects
+
+
+def _export_source(root, commit):
+    batch = _export_batch.get()
+    if not batch or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", commit):
+        return _read_export(root, commit)
+    lock, cache = batch
+    key = (root, commit)
+    with lock:
+        if cache.get(key) is not None:
+            return cache[key]
+        if not cache:
+            snapshot = _read_export(root, commit)
+            # Limit retention to one small snapshot per running batch.
+            cache[key] = snapshot if len(snapshot[1]) <= 64 * 1024 * 1024 else None
+            return snapshot
+    return _read_export(root, commit)
+
+
+def _export(root, commit, destination):
+    entries, objects = _export_source(root, commit)
     cursor = 0
     for name, mode, oid, size in entries:
         line_end = objects.find(b"\n", cursor)
@@ -231,6 +268,28 @@ def _export(root, commit, destination):
         target.chmod(0o755 if mode == "100755" else 0o644)
     if cursor != len(objects):
         raise ValueError("Git blob 响应包含未请求数据。")
+
+
+def _make_tree_writable(root: Path) -> None:
+    """Clear read-only attributes so Windows can remove a check temp tree."""
+    for dirpath, dirnames, filenames in os.walk(root, topdown=False):
+        for name in (*filenames, *dirnames):
+            path = os.path.join(dirpath, name)
+            if os.path.islink(path) or os.path.isjunction(path):
+                continue
+            try:
+                os.chmod(path, 0o700)
+            except OSError:
+                pass
+
+
+def _remove_temp_tree(target: Path) -> None:
+    """Remove a check copy even when the check left read-only files behind."""
+    def _retry_writable(func, path, _exc):
+        os.chmod(path, 0o700)
+        func(path)
+
+    shutil.rmtree(target, onexc=_retry_writable)
 
 
 def _redact(text):
@@ -419,7 +478,7 @@ def run(root: str, commit: str, item: dict, description: dict, *, on_process=Non
         if temp:
             try:
                 worktree_env.unlink_shared_env(Path(temp) / "source")
-                shutil.rmtree(temp)
+                _remove_temp_tree(Path(temp))
             except OSError as exc:
                 reason += f" 临时目录清理失败：{temp}（{exc.strerror or '未知原因'}）。"
                 if status == "passed":

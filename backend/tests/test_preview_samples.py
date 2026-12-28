@@ -1,0 +1,58 @@
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+import check_runner
+import conflict_agent
+import kanban
+import preview_samples
+from sqlite_runtime import connect as sqlite_connect
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _leave_pytest_temps_removable(tmp_path_factory):
+    yield
+    if os.name == "nt":
+        check_runner._make_tree_writable(tmp_path_factory.getbasetemp())
+
+
+def _preview_connect(database: Path):
+    return sqlite_connect(database, operation="preview fixture test", row_factory=True)
+
+
+def test_preview_samples_are_opt_in_and_idempotent(tmp_path, monkeypatch):
+    database = tmp_path / "preview.sqlite3"
+    with _preview_connect(database) as conn:
+        conflict_agent._init(conn)
+        kanban.init(conn)
+        conn.commit()
+
+    monkeypatch.delenv("FLOWPILOT_PREVIEW", raising=False)
+    assert preview_samples.seed(lambda: _preview_connect(database), database) is False
+
+    monkeypatch.setenv("FLOWPILOT_PREVIEW", "1")
+    assert preview_samples.seed(lambda: _preview_connect(database), database) is True
+    assert preview_samples.seed(lambda: _preview_connect(database), database) is False
+
+    with _preview_connect(database) as conn:
+        sessions = conn.execute(
+            "SELECT id,pr_number,context_mode FROM wb_conflict_session "
+            "WHERE batch_id=? ORDER BY batch_order",
+            (preview_samples.SAMPLE_BATCH,),
+        ).fetchall()
+        board = kanban.get_board_settings(conn)
+        triage = conn.execute(
+            "SELECT report FROM wb_conflict_triage WHERE session_id=?",
+            ("preview-conflict-280",),
+        ).fetchone()
+
+    assert [row["pr_number"] for row in sessions] == [274, 280, 282]
+    assert Path(board["repo"]).is_dir()
+    assert (Path(board["repo"]) / ".git").exists()
+    assert "阻断提交" in triage["report"]
+    assert sessions[1]["context_mode"] == "manual_resume"
+    report = json.loads(triage["report"])
+    assert report["planned"] == len(report["tests"])
+    assert report["recovery"]["blocking"] == [report["tests"][0]["file"]]

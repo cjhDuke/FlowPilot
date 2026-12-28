@@ -141,3 +141,112 @@
   .pna-check-row{grid-template-columns:minmax(0,1fr)}
   .pna-check-row>button,.pna-check-row>.pna-small-btn{grid-column:1;grid-row:3;justify-self:start;margin-top:6px}
 }
+
+/* Project agreement */
+.pna .pna-agreement-callout{
+  display:flex;flex:none;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;
+  margin:0;padding:10px 12px;border:1px solid rgba(117,145,184,.24);border-radius:16px;
+  background:rgba(244,248,255,.76);white-space:normal
+}
+.pna .pna-agreement-leading{
+  align-items:flex-start;padding:14px;border-color:rgba(90,132,194,.3);
+  background:linear-gradient(135deg,rgba(234,243,255,.88),rgba(249,252,255,.76))
+}
+.pna .pna-agreement-callout.is-dirty{
+  border-color:rgba(190,131,42,.42);background:rgba(255,248,226,.86)
+}
+.pna-agreement-callout-copy{flex:1;min-width:180px}
+.pna-agreement-callout-copy strong{display:block;font-size:14px;color:#21334c}
+.pna-agreement-callout-copy small{margin-top:2px;line-height:1.5}
+.pna .pna-agreement-callout>.pna-small-btn{flex:none;margin:0}
+.pna .pna-agreement-explainer{
+  margin:0 0 12px;padding:13px 14px;border-radius:14px;background:rgba(232,241,255,.74);
+  border:1px solid rgba(108,143,195,.2);white-space:normal
+}
+.pna .pna-agreement-explainer strong{display:block;font-size:14px;color:#21334c}
+.pna .pna-agreement-explainer p{margin:5px 0 0;color:#455e80;font-size:12px;line-height:1.6}
+.pna .pna-agreement-saved,.pna .pna-agreement-review-card,.pna .pna-agreement-history{
+  margin:0 0 12px;padding:14px;border:1px solid rgba(117,145,184,.2);border-radius:14px;
+  background:rgba(242,246,252,.88);white-space:normal
+}
+.pna-agreement-card-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.pna-agreement-card-head>div{min-width:0}
+.pna-agreement-card-head strong{display:block;font-size:15px;color:#21334c}
+.pna-agreement-card-head small{margin-top:2px}
+.pna .pna-agreement-card-head>.pna-small-btn{flex:none;margin:0}
+.pna .pna-readonly-badge{
+  flex:none;padding:2px 8px;border-radius:999px;color:#456184;background:rgba(222,233,248,.88);
+  font-size:11px;font-weight:600
+}
+.pna .pna-agreement-content{margin-top:10px}
+.pna-agreement-content .pna-agreement-section+.pna-agreement-section{margin-top:14px}
+.pna-agreement-section>strong{display:block;font-size:13px;color:#3c5779}
+.pna-agreement-section>p{margin:6px 0 0;white-space:pre-wrap;color:#21334c}
+.pna .pna-agreement-empty{margin:10px 0 0;color:#667b95;font-size:13px;line-height:1.6}
+.pna-shared-interfaces{display:grid;gap:10px;margin-top:8px}
+.pna .pna-shared-interface{
+  margin:0;padding:11px 12px;border:1px solid rgba(117,145,184,.22);border-radius:12px;
+  background:rgba(255,255,255,.68);white-space:normal
+}
+.pna-shared-interface-head{display:flex;align-items:center;gap:8px;min-width:0}
+.pna-shared-interface-head>span{
+  flex:none;padding:1px 7px;border-radius:6px;color:#2055a3;background:#dfedff;font-size:11px;font-weight:600
+}
+.pna-shared-interface-head code{min-width:0;overflow-wrap:anywhere;color:#21334c;font-weight:600}
+.pna-shared-interface-fields{
+  display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px 12px;margin-top:9px
+}
+.pna-shared-interface-field{min-width:0}
+.pna-shared-interface-field b{display:block;color:#536e91;font-size:11px}
+.pna-shared-interface-field span{display:block;margin-top:2px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px}
+.pna .pna-agreement-impact{
+  margin:0 0 12px;padding:12px 14px;border-radius:14px;border:1px solid rgba(190,131,42,.3);
+  background:rgba(255,247,227,.78)
+}
+.pna-agreement-impact>strong{display:block;color:#724b12;font-size:13px}
+.pna-agreement-impact p{margin:5px 0 0;color:#6b4c1d;font-size:12px;line-height:1.55}
+.pna .pna-agreement-footnote{margin:2px 2px 0;line-height:1.55}
+.pna .pna-agreement-ref{
+  display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;
+  margin-top:14px;padding:10px 12px;border:1px solid rgba(117,145,184,.22);border-radius:12px;
+  background:rgba(239,246,255,.64)
+}
+.pna-agreement-ref-copy{flex:1;min-width:180px}
+.pna-agreement-ref-copy strong{display:block;font-size:13px;color:#2d4f80}
+.pna-agreement-ref-copy small{margin-top:2px;line-height:1.5}
+.pna .pna-agreement-ref>.pna-small-btn{flex:none;margin:0}
+.pna .pna-agreement-form{display:flex;flex-direction:column;gap:10px}
+.pna .pna-agreement-form label{margin:0}
+.pna .pna-agreement-form>.pna-field-hint{margin-top:-6px}
+.pna-field-head{display:flex;align-items:baseline;justify-content:space-between;gap:10px;margin-bottom:4px}
+.pna-field-head>span{font-weight:600;color:#334f73}
+.pna-field-head>small{flex:none;margin:0}
+.pna .pna-field-hint{margin-top:3px;line-height:1.45;color:#667b95}
+.pna .pna-agreement-list-head{display:flex;align-items:baseline;justify-content:space-between;gap:10px;margin-top:4px}
+.pna-agreement-list-head strong{font-size:13px;color:#334f73}
+.pna .pna-interface-card{
+  display:flex;flex-direction:column;gap:10px;padding:12px;border:1px solid rgba(117,145,184,.22);
+  border-radius:14px;background:rgba(244,248,255,.64)
+}
+.pna .pna-interface-card-head{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.pna-interface-card-head strong{font-size:13px;color:#334f73}
+.pna .pna-add-interface{align-self:flex-start}
+.pna .pna-agreement-meter{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-top:2px}
+.pna .pna-agreement-meter small.over{color:#ad3a33;font-weight:600}
+.pna .pna-form-errors{
+  padding:10px 12px;border:1px solid rgba(190,64,55,.28);border-radius:12px;
+  color:#8f302a;background:rgba(255,239,236,.82)
+}
+.pna .pna-form-errors p{margin:0;font-size:12px;line-height:1.5}
+.pna .pna-form-errors p+p{margin-top:4px}
+.pna .pna-form-actions{justify-content:flex-end;gap:8px}
+.pna .pna-agreement-review>.pna-form-actions{margin-top:2px;padding:10px 0 0}
+@container (max-width:390px){
+  .pna-agreement-callout{align-items:stretch}
+  .pna-agreement-callout-copy{min-width:0;flex-basis:100%}
+  .pna .pna-agreement-callout>.pna-small-btn{width:100%}
+  .pna-shared-interface-head{align-items:flex-start;flex-wrap:wrap}
+  .pna-shared-interface-fields{grid-template-columns:minmax(0,1fr)}
+  .pna .pna-form-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+  .pna .pna-form-actions>button{width:100%}
+}

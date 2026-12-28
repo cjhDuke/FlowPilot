@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 import threading
 from datetime import datetime, timezone
 from typing import Annotated, Literal
@@ -1199,6 +1200,22 @@ def _raise_github(error):
     raise HTTPException(status, message) from None
 
 
+def _raise_github_sync_failure(error):
+    if isinstance(error, HTTPException):
+        raise error
+    reason = str(error).strip() or error.__class__.__name__
+    if isinstance(error, sqlite3.Error):
+        code = "github_sync_database_error"
+        message = f"GitHub Issue 同步数据库写入失败：{reason}"
+    else:
+        code = "github_sync_failed"
+        message = f"GitHub Issue 同步失败：{reason}"
+    raise HTTPException(
+        500,
+        detail={"code": code, "message": message},
+    ) from None
+
+
 def _attachment_not_found(message: str = "附件不存在") -> HTTPException:
     return HTTPException(
         404,
@@ -1292,6 +1309,48 @@ def _insert_github_card(conn, card, repo, position=None):
     return item_id
 
 
+def _find_github_requirement(conn, card):
+    existing = conn.execute(
+        "SELECT * FROM requirement WHERE id=?",
+        (card["id"],),
+    ).fetchone()
+    if existing is not None and existing["source"] == "github":
+        return existing
+    try:
+        number = int(card.get("github_number") or 0)
+    except (TypeError, ValueError):
+        return None
+    if number <= 0:
+        return None
+    return conn.execute(
+        """SELECT * FROM requirement
+           WHERE source='github' AND github_repo=? COLLATE NOCASE AND github_number=?
+           ORDER BY CASE WHEN github_issue_deleted=0 THEN 0 ELSE 1 END,
+                    CASE WHEN deleted_at='' THEN 0 ELSE 1 END,
+                    created,id
+           LIMIT 1""",
+        (str(card.get("github_repo") or "").strip(), number),
+    ).fetchone()
+
+
+def _restore_github_card(conn, existing, card, repo, now):
+    conn.execute(
+        """UPDATE requirement
+           SET title=?,detail=?,priority=?,tags=?,
+               project_repo=CASE WHEN project_repo='' THEN ? ELSE project_repo END,
+               github_repo=?,github_number=?,github_url=?,github_updated_at=?,
+               github_issue_deleted=0,updated=?
+           WHERE id=?""",
+        (
+            card["title"], card["detail"], card["priority"],
+            json.dumps(card["tags"], ensure_ascii=False), repo,
+            card["github_repo"], card["github_number"],
+            card.get("github_url", ""), card.get("github_updated_at", ""),
+            card.get("updated") or now, existing["id"],
+        ),
+    )
+
+
 def create_card_record(connect, body):
     with connect() as conn:
         return _create_card_record(conn, body)
@@ -1378,19 +1437,76 @@ async def _read_attachment_uploads(uploads: list[UploadFile]) -> list[tuple[str,
     return payloads
 
 
-def save_github_cards(conn, repo, cards, *, reconcile=False, github_repo=""):
+def github_issue_delete_candidates(conn, repo, cards, *, github_repo=""):
+    target = str(github_repo or board_github_repo(conn, repo) or "").strip()
+    if not target:
+        target = next(
+            (
+                str(card.get("github_repo") or "").strip()
+                for card in cards
+                if card.get("github_repo")
+            ),
+            "",
+        )
+    if not target:
+        return []
+    remote_issues = set()
+    for card in cards:
+        try:
+            number = int(card.get("github_number") or 0)
+        except (TypeError, ValueError):
+            continue
+        if number <= 0:
+            continue
+        name = str(card.get("github_repo") or target).strip()
+        remote_issues.add((name.casefold(), number))
+    rows = conn.execute(
+        """SELECT id,github_repo,github_number,project_repo FROM requirement
+           WHERE project_repo=? AND source='github' AND github_issue_deleted=0
+             AND trash_cleared_at=''
+             AND github_number IS NOT NULL AND github_number>0""",
+        (repo,),
+    ).fetchall()
+    target_folded = target.casefold()
+    candidates = []
+    for row in rows:
+        repo_name = str(row["github_repo"] or target).strip()
+        if repo_name.casefold() != target_folded:
+            continue
+        try:
+            number = int(row["github_number"])
+        except (TypeError, ValueError):
+            continue
+        if (repo_name.casefold(), number) in remote_issues:
+            continue
+        candidates.append({
+            "id": row["id"],
+            "github_repo": repo_name,
+            "github_number": number,
+            "project_repo": row["project_repo"],
+        })
+    return candidates
+
+
+def save_github_cards(
+    conn,
+    repo,
+    cards,
+    *,
+    reconcile=False,
+    github_repo="",
+    verified_deleted_ids=None,
+):
+    """Upsert pulled cards and only unlink explicitly verified deleted issues."""
     imported = 0
     updated = 0
     unchanged = 0
+    restored = 0
     unlinked = 0
     renumber = set()
     now = _now()
     for card in cards:
-        existing = conn.execute(
-            """SELECT * FROM requirement
-               WHERE github_repo=? AND github_number=? AND github_issue_deleted=0""",
-            (card["github_repo"], card["github_number"]),
-        ).fetchone()
+        existing = _find_github_requirement(conn, card)
         if existing is None:
             _insert_github_card(conn, card, repo)
             renumber.add(card["status"])
@@ -1400,12 +1516,31 @@ def save_github_cards(conn, repo, cards, *, reconcile=False, github_repo=""):
             unchanged += 1
             continue
         current = _row(existing)
-        effective_status = card["status"]
+        if (
+            current.get("github_issue_deleted")
+            or int(existing["github_number"] or 0) != int(card["github_number"])
+        ):
+            _restore_github_card(conn, existing, card, repo, now)
+            restored += 1
+            updated += 1
+            continue
+        remote_unchanged = (
+            bool(current.get("github_updated_at"))
+            and current.get("github_updated_at") == card.get("github_updated_at")
+        )
+        effective_status = current["status"] if remote_unchanged else card["status"]
+        effective_assignee = (
+            current["assignee"] if remote_unchanged else card["assignee"]
+        )
         if (current["status"] == "ready" and effective_status == "doing"
                 and (current.get("pr_title") or current.get("pr_number") or current.get("pr_updated_at"))):
             effective_status = "ready"
         changed = any(
-            current.get(key) != (effective_status if key == "status" else card.get(key))
+            current.get(key) != (
+                effective_status if key == "status"
+                else effective_assignee if key == "assignee"
+                else card.get(key)
+            )
             for key in ("title", "detail", "status", "priority", "assignee", "tags",
                         "github_url", "github_updated_at")
         )
@@ -1420,7 +1555,7 @@ def save_github_cards(conn, repo, cards, *, reconcile=False, github_repo=""):
                tags=?,project_repo=?,github_url=?,github_updated_at=?,updated=? WHERE id=?""",
             (
                 card["title"], card["detail"], effective_status, card["priority"],
-                card["assignee"], json.dumps(card["tags"], ensure_ascii=False), repo,
+                effective_assignee, json.dumps(card["tags"], ensure_ascii=False), repo,
                 card.get("github_url", ""), card.get("github_updated_at", ""),
                 card.get("updated") or now, current["id"],
             ),
@@ -1428,44 +1563,17 @@ def save_github_cards(conn, repo, cards, *, reconcile=False, github_repo=""):
         updated += 1
     for status in renumber:
         _renumber(conn, status)
-    if reconcile:
-        target_github_repo = str(
-            github_repo
-            or next(
-                (
-                    card.get("github_repo")
-                    for card in cards
-                    if card.get("github_repo")
-                ),
-                "",
-            )
-            or board_github_repo(conn, repo)
-            or ""
-        ).strip()
-        remote_issues = {
-            (str(card.get("github_repo") or target_github_repo), int(card["github_number"]))
-            for card in cards
-            if int(card.get("github_number") or 0) > 0
-        }
-        if target_github_repo:
-            rows = conn.execute(
-                """SELECT id,github_repo,github_number FROM requirement
-                   WHERE project_repo=? AND source='github' AND github_repo=?
-                     AND github_issue_deleted=0
-                     AND trash_cleared_at=''
-                     AND github_number IS NOT NULL AND github_number>0""",
-                (repo, target_github_repo),
-            ).fetchall()
-            for row in rows:
-                key = (str(row["github_repo"] or ""), int(row["github_number"] or 0))
-                if key in remote_issues:
-                    continue
-                if mark_github_issue_deleted(conn, str(row["id"])):
-                    unlinked += 1
+    if reconcile and verified_deleted_ids:
+        for item_id in dict.fromkeys(
+            str(value) for value in verified_deleted_ids if value
+        ):
+            if mark_github_issue_deleted(conn, item_id):
+                unlinked += 1
     return {
         "imported": imported,
         "updated": updated,
         "unchanged": unchanged,
+        "restored": restored,
         "unlinked": unlinked,
         "total": len(cards),
     }
@@ -1498,12 +1606,33 @@ def sync_github_board(connect, repo="", *, require_github=True):
                 list_complete = bool(
                     result.get("list_complete", result.get("complete", False))
                 )
+                candidates = []
+                if list_complete:
+                    candidates = github_issue_delete_candidates(
+                        conn,
+                        target,
+                        result["issues"],
+                        github_repo=github_repo or "",
+                    )
+                    sqlite_runtime.release_write_transaction(
+                        conn, "校验缺失 GitHub Issue 删除状态",
+                    )
+                verified_deleted_ids = []
+                for candidate in candidates:
+                    if github_issues.verify_issue_deleted(
+                        conn,
+                        target,
+                        candidate,
+                        remote=remote,
+                    ):
+                        verified_deleted_ids.append(candidate["id"])
                 summary = save_github_cards(
                     conn,
                     target,
                     result["issues"],
                     reconcile=list_complete,
                     github_repo=github_repo or "",
+                    verified_deleted_ids=verified_deleted_ids,
                 )
                 for card in result["issues"]:
                     sqlite_runtime.release_write_transaction(
@@ -1533,6 +1662,8 @@ def sync_github_board(connect, repo="", *, require_github=True):
                         )
         except (github_pr.GitHubError, git_tree.GitError) as error:
             _raise_github(error)
+        except Exception as error:
+            _raise_github_sync_failure(error)
     info = result["repository"]
     return {
         "repository": info["full_name"],
@@ -2248,6 +2379,11 @@ def register(app, connect):
 
     @router.post("/github/sync")
     def sync_github_issues(body: SyncRequest | None = None):
-        return sync_github_board(connect, body.repo.strip() if body else "")
+        try:
+            return sync_github_board(connect, body.repo.strip() if body else "")
+        except HTTPException:
+            raise
+        except Exception as error:
+            _raise_github_sync_failure(error)
 
     app.include_router(router)

@@ -1,12 +1,23 @@
 ﻿param(
     [int]$Port = 0,
+    [switch]$PlanSample,
     [string]$Database = "",
     [switch]$CliSamples,
+    [string]$GithubSyncDemo = "",
     [switch]$DryRun
 )
 $ErrorActionPreference = "Stop"
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Set-Location $repoRoot
+
+$demoMode = $GithubSyncDemo.Trim().ToLowerInvariant()
+if ($demoMode -and $demoMode -notin @("restore", "error")) {
+    throw "GithubSyncDemo 仅支持 restore 或 error。"
+}
+$demoRoot = Join-Path $repoRoot ".trash\github-sync-demo-$demoMode"
+if ($demoMode -and [string]::IsNullOrWhiteSpace($Database)) {
+    $Database = Join-Path $demoRoot "flowpilot.sqlite3"
+}
 
 function Get-FreeTcpPort {
     $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
@@ -32,6 +43,10 @@ if (-not (Test-Path $python)) {
     $python = "python"
 }
 $resolverArgs = @((Join-Path $repoRoot "backend\runtime_isolation.py"), "--json")
+if ($PlanSample) {
+    if ($Database) { throw "Sample mode requires its own empty database." }
+    $Database = Join-Path $repoRoot ("data\worktrees\sample-" + [guid]::NewGuid().ToString("N") + ".sqlite3")
+}
 if ($CliSamples) {
     if ($Database) { throw 'CLI samples require a new isolated database.' }
     $Database = Join-Path $repoRoot ("data\worktrees\cli-samples-" + [guid]::NewGuid().ToString('N') + ".sqlite3")
@@ -66,6 +81,9 @@ if ($Port -eq 0) {
 $mode = if ($isLinked) { "linked worktree" } else { "main checkout" }
 Write-Host "=== Starting FlowPilot Local Studio ($mode) ===" -ForegroundColor Cyan
 Write-Host "Database: $dbPath" -ForegroundColor Green
+if ($demoMode) {
+    Write-Host "GitHub 同步验收样例: $demoMode（独立数据库，自动同步已关闭）" -ForegroundColor Magenta
+}
 Write-Host "Local Host URL: http://127.0.0.1:$Port/" -ForegroundColor Green
 
 if ($DryRun) {
@@ -79,11 +97,21 @@ $dbParent = Split-Path -Parent $dbPath
 if ($dbParent -and -not (Test-Path $dbParent)) {
     New-Item -ItemType Directory -Force -Path $dbParent | Out-Null
 }
+if ($PlanSample) {
+    $env:FLOWPILOT_GITHUB_AUTO_SYNC = "0"
+    & $python -B scripts\sample_plan.py $dbPath
+    if ($LASTEXITCODE -ne 0) { throw "Could not prepare the isolated sample plan." }
+}
 $env:FLOWPILOT_DB = $dbPath
 if ($CliSamples) {
     $env:FLOWPILOT_GITHUB_AUTO_SYNC = "0"
     & $python -I -B -X utf8 (Join-Path $PSScriptRoot 'cli_samples.py') --seed $dbPath
     if ($LASTEXITCODE) { throw 'Could not initialize isolated CLI samples.' }
+}
+if ($demoMode) {
+    $env:FLOWPILOT_GITHUB_SYNC_DEMO = $demoMode
+    $env:FLOWPILOT_GITHUB_AUTO_SYNC = "0"
+    $env:FLOWPILOT_REQUIREMENT_ATTACHMENT_DIR = Join-Path $demoRoot "attachments"
 }
 
 Write-Host "Task preview: npm run build, then open http://127.0.0.1:$Port/workbench/" -ForegroundColor Yellow

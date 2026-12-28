@@ -7,9 +7,11 @@ import {
   branchSyncItems,
   createGitViewStore,
   defaultSyncBranch,
+  deleteNoticeRevealScope,
   gitTreeErrorDetail,
   ignoreCandidateFiles,
   loadTopology,
+  extendGraphPage,
   panelFocusModel,
   panelWorktrees,
   parseWorktreeDeleteConfirmation,
@@ -23,6 +25,27 @@ import {
   worktreeBatchConfirmationTokens,
   worktreeBatchDeleteConfirmations,
 } from './dist/git-tree.js'
+
+test('项目预加载与页面使用同一 Git 树模块，共享在途请求', () => {
+  const moduleUrl = file => readFileSync(new URL('./dist/' + file, import.meta.url), 'utf8')
+    .match(/from ['"](\.\/git-tree\.js[^'"]*)['"]/)[1]
+  assert.equal(moduleUrl('project-settings.js'), moduleUrl('shell.js'))
+})
+
+test('拓扑刷新后丢弃迟到的旧页并停止继续翻页', async () => {
+  let current = true, finish
+  const page = {commits: [{sha: 'first'}], truncated: true}
+  const pending = extendGraphPage(page, 'target', skip => {
+    assert.equal(skip, 1)
+    return new Promise(resolve => { finish = resolve })
+  }, () => current)
+  current = false
+  finish({commits: [{sha: 'old'}], truncated: true})
+  assert.equal(await pending, null)
+  const result = await extendGraphPage(page, 'target', async skip =>
+    ({commits: [{sha: skip === 1 ? 'second' : 'target'}], truncated: true}), () => true)
+  assert.deepEqual(result.commits.map(c => c.sha), ['first', 'second', 'target'])
+})
 
 test('Git 树视图 store 通知最新快照并忽略无变化更新', () => {
   const store = createGitViewStore()
@@ -117,6 +140,21 @@ test('branch actions resolve branches retained outside filtered lanes', () => {
   assert.equal(topologyBranch({all_lanes: [], lanes: [visible], primary}, 'feat/visible'), visible)
   assert.equal(topologyBranch({all_lanes: [], lanes: [], primary}, 'main'), primary)
   assert.equal(topologyBranch({all_lanes: [], lanes: [], primary}, 'missing'), null)
+})
+
+test('viewing a deleted merged branch expands the unmerged-only scope', () => {
+  const data = {
+    all_lanes: [
+      {branch: 'feat/merged', merged: true},
+      {branch: 'feat/open', merged: false},
+    ],
+    lanes: [],
+    primary: null,
+  }
+  assert.equal(deleteNoticeRevealScope(data, 'unmerged', 'feat/merged'), 'all')
+  assert.equal(deleteNoticeRevealScope(data, 'unmerged', 'feat/open'), 'unmerged')
+  assert.equal(deleteNoticeRevealScope(data, 'all', 'feat/merged'), 'all')
+  assert.equal(deleteNoticeRevealScope(null, 'unmerged', 'feat/merged'), 'unmerged')
 })
 
 test('面板分支区只取关注分支，并保留工作树分支与远端关注项', () => {
@@ -359,23 +397,44 @@ test('Git 树操作栏按钮保持清晰蓝色交互状态', () => {
   const css = readFileSync(new URL('./dist/collaboration.css', import.meta.url), 'utf8')
   const button = css.match(/\.gt-actionbar \.lg-button\{([^}]*)\}/)
   const hover = css.match(/\.gt-actionbar \.lg-button:hover:not\(:disabled\)\{([^}]*)\}/)
+  const active = css.match(/\.gt-actionbar \.lg-button:active:not\(:disabled\),\.gt-actionbar \.lg-button\[data-pressed\]\{([^}]*)\}/)
   const expanded = css.match(/\.gt-actionbar \.lg-button\[aria-expanded="true"\]\{([^}]*)\}/)
+  const expandedHover = css.match(/\.gt-actionbar \.lg-button\[aria-expanded="true"\]:hover:not\(:disabled\):not\(\.gt-alert\)\{([^}]*)\}/)
+  const expandedActive = css.match(/\.gt-actionbar \.lg-button\[aria-expanded="true"\]:active:not\(:disabled\):not\(\.gt-alert\),[\s\S]*?\{([^}]*)\}/)
+  const filter = css.match(/\.gt-actionbar \.gt-filter-on:not\(\[aria-expanded="true"\]\)\{([^}]*)\}/)
+  const filterHover = css.match(/\.gt-actionbar \.gt-filter-on:not\(\[aria-expanded="true"\]\):hover:not\(:disabled\):not\(\.gt-alert\)\{([^}]*)\}/)
+  const focus = css.match(/\.gt-actionbar \.lg-button:focus-visible\{([^}]*)\}/)
+  const disabled = css.match(/\.gt-actionbar \.lg-button:disabled\{([^}]*)\}/)
   const alert = css.match(/\.gt-actionbar \.lg-button\.gt-alert,[\s\S]*?\{([^}]*)\}/)
 
-  assert.ok(button)
-  assert.match(button[1], /color:#1d55b3!important/)
-  assert.match(button[1], /background-color:#dfecff!important/)
-  assert.ok(hover)
-  assert.match(hover[1], /color:#164b9f!important/)
-  assert.match(hover[1], /background-color:#cee1ff!important/)
-  assert.ok(expanded)
+  assert.ok(button && hover && active && expanded && expandedHover && expandedActive
+    && filter && filterHover && focus && disabled && alert)
+  assert.match(button[1], /color:#0b3577!important/)
+  assert.match(button[1], /background-color:#bfd5f7f2!important/)
+  assert.match(button[1], /background-image:none!important/)
+  assert.match(button[1], /inset 0 0 0 1px #4b75c4/)
+  assert.match(hover[1], /color:#082d68!important/)
+  assert.match(hover[1], /background-color:#adc8f2f5!important/)
+  assert.match(active[1], /color:#052451!important/)
+  assert.match(active[1], /background-color:#95b3e5f7!important/)
   assert.match(expanded[1], /color:#fff!important/)
-  assert.match(expanded[1], /background-color:var\(--send,#4176e6\)!important/)
-  assert.match(css, /\.gt-actionbar \.lg-button:focus-visible\{[^}]*outline:2px solid var\(--send,#4176e6\)/)
-  assert.match(css, /\.gt-actionbar \.gt-filter-on:not\(\[aria-expanded="true"\]\)\{[^}]*background-color:#cee1ff!important/)
-  assert.ok(alert)
+  assert.match(expanded[1], /background-color:#1751b8!important/)
+  assert.match(expandedHover[1], /background-color:#154cb0!important/)
+  assert.match(expandedActive[1], /background-color:#12439f!important/)
+  assert.match(filter[1], /background-color:#a5c1eff5!important/)
+  assert.match(filter[1], /color:#082d68!important/)
+  assert.match(filter[1], /inset 0 -2px 0 #2656aa/)
+  assert.match(filterHover[1], /background-color:#9dbaebf7!important/)
+  assert.match(focus[1], /outline:2px solid #0b3f99/)
+  assert.match(disabled[1], /opacity:\.52!important/)
+  assert.match(disabled[1], /cursor:not-allowed/)
+  assert.match(css, /\.gt-actionbar \.lg-button\.gt-alert:active:not\(:disabled\),/)
   assert.match(alert[1], /color:#a13e32!important/)
   assert.match(alert[1], /background-color:#fdecea!important/)
+  assert.notEqual(
+    button[1].match(/background-color:(#[0-9a-f]+)/i)?.[1],
+    hover[1].match(/background-color:(#[0-9a-f]+)/i)?.[1],
+  )
 })
 
 test('Git 树视图弹层不触发拓扑整树重绘并避免高成本模糊', () => {
@@ -624,6 +683,48 @@ test('git tree worktree manager supports batch delete with selection', () => {
   assert.match(tree, /submitBatchDelete/)
 })
 
+test('worktree deletion persists one global notice without changing the branch focus filter', () => {
+  const tree = readFileSync(new URL('./dist/git-tree.js', import.meta.url), 'utf8')
+  const shell = readFileSync(new URL('./dist/shell.js', import.meta.url), 'utf8')
+  const css = readFileSync(new URL('./dist/collaboration.css', import.meta.url), 'utf8')
+  const refreshStart = tree.indexOf('const refreshDeleteJobs = useCallback')
+  const refreshEnd = tree.indexOf('const refreshDeleteJobsRef', refreshStart)
+  assert.ok(refreshStart >= 0 && refreshEnd > refreshStart)
+  const refresh = tree.slice(refreshStart, refreshEnd)
+  assert.match(refresh, /rememberWorktreeDeleteNotices\(repo, newlySucceeded\)/)
+  assert.doesNotMatch(refresh, /onFocus\(/)
+  assert.doesNotMatch(refresh, /focusKeepingBranch\(/)
+  assert.doesNotMatch(refresh, /已继续显示在 Git 树中/)
+
+  const revealStart = tree.indexOf('if (!revealBranch?.branch) return')
+  const revealEnd = tree.indexOf('const head = topo?.head', revealStart)
+  assert.ok(revealStart >= 0 && revealEnd > revealStart)
+  const reveal = tree.slice(revealStart, revealEnd)
+  assert.match(reveal, /setMode\('topology'\)/)
+  assert.match(reveal, /focusKeepingBranch\(\{mode: focusMode, branches: focus\}/)
+  assert.match(reveal, /focusMode === 'custom' && focus\.includes\(revealBranch\.branch\)/)
+  assert.match(reveal, /deleteNoticeRevealScope\(topo, scope, revealBranch\.branch\)/)
+  assert.match(reveal, /setLocateBranch\(/)
+  assert.match(reveal, /onRevealHandled/)
+  assert.match(tree, /FOCUS_PREFIX \+ \(path \|\| '__current__'\)/)
+  assert.match(tree, /addEventListener\('storage', onStorage\)/)
+  assert.doesNotMatch(tree, /gt-worktree-deleted-dialog/)
+  assert.doesNotMatch(tree, /resolveWorktreeDeleteNotices/)
+  assert.match(shell, /subscribeWorktreeDeleteNotices/)
+  assert.match(shell, /pendingWorktreeDeleteNotices/)
+  assert.match(shell, /resolveWorktreeDeleteNotices/)
+  assert.match(shell, /rememberWorktreeDeleteNotices/)
+  assert.match(shell, /\/git\/worktrees\/delete\/jobs/)
+  assert.match(shell, /window\.setTimeout\(pollDeleteJobs, 1200\)/)
+  assert.match(shell, /查看分支/)
+  assert.match(shell, /定位分支/)
+  assert.match(shell, /知道了/)
+  assert.match(shell, /go\(8\)/)
+  assert.match(shell, /gt-worktree-deleted-dialog/)
+  assert.match(css, /\.gt-worktree-deleted-dialog\{/)
+  assert.match(css, /\.gt-worktree-deleted-list\{/)
+})
+
 test('topology preloading shares requests and separates repositories and focus', async () => {
   const calls = []
   const request = async url => {
@@ -631,7 +732,7 @@ test('topology preloading shares requests and separates repositories and focus',
     return {name: url}
   }
   preloadTopology(request, 'A')
-  await loadTopology(request, 'A', '', [], 'all')
+  await loadTopology(request, 'A', '', [], 'all', false, 'solo')
   preloadTopology(request, 'A')
   assert.equal(calls.length, 1)
   await Promise.all([
@@ -652,4 +753,17 @@ test('a superseded topology request cannot evict a newer pending refresh', async
   assert.equal(load(false), refresh)
   jobs[1]({name: 'fresh'})
   assert.deepEqual(await refresh, {name: 'fresh'})
+})
+
+test('automatic solo topology uses one server-filtered initial request', async () => {
+  const calls = []
+  const request = async url => {
+    calls.push(url)
+    return {name: url}
+  }
+  await loadTopology(request, 'D', '', [], 'all', false, 'solo')
+  assert.match(calls[0], /default_focus=1/)
+  await loadTopology(request, 'D', '', [], 'all')
+  assert.equal(calls.length, 2)
+  assert.doesNotMatch(calls[1], /default_focus=/)
 })

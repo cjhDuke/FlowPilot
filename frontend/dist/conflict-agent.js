@@ -5,7 +5,11 @@ import {
   conflictReviewable,
   conflictReviewQueue,
 } from './conflict-chat.js'
-import {createConflictTestTriage, conflictTestStatusLabel} from './conflict-test-triage.js'
+import {
+  createConflictTestTriage,
+  conflictTestAutoOpen,
+  conflictTestStatusLabel,
+} from './conflict-test-triage.js'
 import {createGitHubPR} from './github-pr.js'
 import {createConfirmDialog, createConfirmController} from './confirm-dialog.js'
 import {useJellyCollapse} from './sheet-motion.js'
@@ -13,6 +17,31 @@ import {useJellyCollapse} from './sheet-motion.js'
 export function conflictWorktreeDeleteConfirmation(detail) {
   return detail?.code === 'worktree_delete_confirmation_required'
     && detail?.confirmation?.token ? detail : null
+}
+
+export function conflictSessionOrder(sessions) {
+  const list = Array.isArray(sessions) ? sessions : []
+  return list
+    .map((session, index) => ({session, index}))
+    .sort((left, right) => {
+      const leftNumber = Number(left.session?.pr_number || 0)
+      const rightNumber = Number(right.session?.pr_number || 0)
+      const leftHasNumber = Number.isInteger(leftNumber) && leftNumber > 0
+      const rightHasNumber = Number.isInteger(rightNumber) && rightNumber > 0
+      if (leftHasNumber && rightHasNumber && leftNumber !== rightNumber) {
+        return leftNumber - rightNumber
+      }
+      if (leftHasNumber !== rightHasNumber) return leftHasNumber ? -1 : 1
+      return left.index - right.index
+    })
+    .map(item => item.session)
+}
+
+export function conflictBulkDeleteBlocked(session) {
+  if (!session) return false
+  return ['queued', 'running', 'processing', 'cancelling'].includes(session.status)
+    || (session.batch?.status === 'processing'
+      && session.batch.current_session_id === session.id)
 }
 
 export function conflictStatusLabel(status) {
@@ -206,6 +235,14 @@ function displayRepoName(value) {
   if (!clean) return ''
   const parts = clean.split(/[\\/]/).filter(Boolean)
   return parts.length > 2 || clean.length > 28 ? (parts.at(-1) || clean) : clean
+}
+function conflictSessionTitle(session) {
+  const prefix = session?.pr_number ? `PR #${session.pr_number} · ` : ''
+  return prefix + (session?.pr_title || session?.requirement_title || session?.title || '未命名会话')
+}
+function sessionHasRepoLock(session) {
+  return Boolean(session?.repo_lock_held || session?.repo_lock_oid
+    || session?.lock?.oid || session?.lock?.lost)
 }
 export function conflictPathHint(value) {
   const clean = String(value || '').trim().replace(/[\\/]+$/, '')
@@ -439,6 +476,12 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
     const [launching, setLaunching] = useState(false)
     const [launchState, setLaunchState] = useState(null)
     const [sessionMaintenance, setSessionMaintenance] = useState(null)
+    const [infoPanel, setInfoPanel] = useState('auto')
+    const [infoAutoKey, setInfoAutoKey] = useState('')
+    const [infoSessionId, setInfoSessionId] = useState('')
+    const [bulkSelected, setBulkSelected] = useState([])
+    const [bulkBusy, setBulkBusy] = useState(false)
+    const [bulkResult, setBulkResult] = useState(null)
     const [lockBusy, setLockBusy] = useState(false)
     const [actor, setActor] = useState('')
     const [reason, setReason] = useState('')
@@ -1247,6 +1290,121 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
         setSessionMaintenance(current => current?.id === id ? null : current)
       }
     }
+    const toggleBulkSession = (id, checked) => {
+      setBulkSelected(current => checked
+        ? [...new Set([...current, id])]
+        : current.filter(item => item !== id))
+    }
+    const visibleBulkSessions = () => conflictSessionOrder(sessions)
+      .filter(session => !session.archived || showArchived)
+    const toggleAllBulkSessions = checked => {
+      const ids = visibleBulkSessions()
+        .filter(session => !conflictBulkDeleteBlocked(session))
+        .map(session => session.id)
+      setBulkSelected(current => {
+        if (checked) return [...new Set([...current, ...ids])]
+        const remove = new Set(ids)
+        return current.filter(id => !remove.has(id))
+      })
+    }
+    const bulkDeleteConversations = async () => {
+      if (bulkBusy) return
+      const selected = visibleBulkSessions()
+        .filter(session => bulkSelected.includes(session.id))
+      if (!selected.length) return
+      const blocked = selected.filter(conflictBulkDeleteBlocked)
+      const deletable = selected.filter(session => !conflictBulkDeleteBlocked(session))
+      const blockedItems = blocked.map(session => ({
+        session, status: 'blocked', reason: '会话正在运行，已跳过',
+      }))
+      if (!deletable.length) {
+        setBulkResult({
+          success: 0, failed: 0, blocked: blockedItems.length, items: blockedItems,
+        })
+        return
+      }
+      const locked = deletable.filter(sessionHasRepoLock)
+      const prWorktrees = deletable.filter(session =>
+        session.source_kind === 'github_pr' && session.worktree_path && !session.worktree_deleted)
+      const requirementWorktrees = deletable.filter(session => session.source_kind === 'requirement')
+      const message = [
+        `确定删除选中的 ${deletable.length} 条冲突处理会话`
+          + (blocked.length ? `（另有 ${blocked.length} 条运行中会话将跳过）` : '') + '？',
+        `· PR 工作树：${prWorktrees.length
+          ? `${prWorktrees.length} 条会请求清理，分支和提交保留；如检测到未跟踪或忽略内容会阻塞，不会自动清理`
+          : '当前选择无需清理 PR 工作树'}。`,
+        `· 仓库锁：${locked.length
+          ? `${locked.length} 条会话仍关联远端仓库锁，将继续并强制释放`
+          : '当前选择未关联仓库锁'}。`,
+        `· 需求工作树：${requirementWorktrees.length
+          ? `${requirementWorktrees.length} 条需求会话会保留需求工作树`
+          : '需求会话始终保留需求工作树'}。`,
+        '· 对话、执行记录与会话条目将删除且无法在本页恢复。',
+      ].join('\n')
+      if (!await confirm({
+        title: '批量删除冲突处理会话',
+        message,
+        confirmLabel: `删除 ${deletable.length} 条会话`,
+        cancelLabel: '取消',
+        danger: true,
+      })) return
+      const currentDetailId = detail?.id || ''
+      setBulkBusy(true)
+      setError('')
+      setBulkResult(null)
+      const items = [...blockedItems]
+      try {
+        for (const session of deletable) {
+          const suffix = [
+            'cleanup_worktree=true',
+            sessionHasRepoLock(session) ? 'force_release_lock=true' : '',
+          ].filter(Boolean).join('&')
+          try {
+            await request(
+              `/conflict-agents/sessions/${encodeURIComponent(session.id)}?${suffix}`,
+              {method: 'DELETE'},
+            )
+            items.push({session, status: 'success', reason: ''})
+          } catch (problem) {
+            const confirmation = conflictWorktreeDeleteConfirmation(problem?.detail)
+            const status = Number(problem?.status)
+            const reason = String(problem?.message || '删除失败')
+            const isBlocked = Boolean(confirmation) || status === 409 || status === 423
+              || /正在执行|运行中|请先停止|仓库锁|清理受阻/.test(reason)
+            items.push({
+              session,
+              status: isBlocked ? 'blocked' : 'failed',
+              reason: confirmation
+                ? '检测到未跟踪或忽略内容，需在单会话中确认清理范围。'
+                : reason,
+            })
+          }
+        }
+        const successIds = new Set(items
+          .filter(item => item.status === 'success')
+          .map(item => item.session.id))
+        const summary = {
+          success: successIds.size,
+          failed: items.filter(item => item.status === 'failed').length,
+          blocked: items.filter(item => item.status === 'blocked').length,
+          items,
+        }
+        setBulkSelected(current => current.filter(id => !successIds.has(id)))
+        setBulkResult(summary)
+        setNotice(`批量删除完成：成功 ${summary.success} 条，失败 ${summary.failed} 条，阻塞 ${summary.blocked} 条`)
+        setTimeout(() => setNotice(''), 5000)
+        if (currentDetailId && successIds.has(currentDetailId)) {
+          selection.current++
+          setDetail(null)
+          setSelectedId('')
+        }
+        await Promise.all([refresh(), refreshPulls()])
+      } catch (problem) {
+        setError(problem.message)
+      } finally {
+        setBulkBusy(false)
+      }
+    }
     const accept = async () => {
       if (!detail || merging || running(detail.status)) return
       const version = selection.current
@@ -1445,6 +1603,89 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
     const integration = detail?.integration
     const integrationPath = String(integration?.worktree_path || '')
     const integrationHead = String(integration?.head_sha || '').slice(0, 12)
+    const orderedSessions = conflictSessionOrder(sessions)
+    const activeSessions = orderedSessions.filter(session => !session.archived)
+    const archivedSessions = orderedSessions.filter(session => session.archived)
+    const visibleSessions = orderedSessions.filter(session => !session.archived || showArchived)
+    const bulkManageableSessions = visibleSessions.filter(session => !conflictBulkDeleteBlocked(session))
+    const bulkSelectedSessions = visibleSessions.filter(session => bulkSelected.includes(session.id))
+    const bulkAllSelected = bulkManageableSessions.length > 0
+      && bulkManageableSessions.every(session => bulkSelected.includes(session.id))
+    const bulkPartiallySelected = !bulkAllSelected && bulkSelectedSessions.length > 0
+    const bulkBlockedSelected = bulkSelectedSessions.filter(conflictBulkDeleteBlocked).length
+    const orderedBatchSummary = conflictSessionOrder(detail?.batch_summary || [])
+    const testAutoOpen = conflictTestAutoOpen(detail?.triage)
+    const lockAutoOpen = Boolean(lock?.lost)
+    const autoInfoPanel = lockAutoOpen ? 'lock' : testAutoOpen ? 'tests' : ''
+    const autoInfoKey = autoInfoPanel ? `${detail?.id || ''}:${autoInfoPanel}` : ''
+    const infoSessionMatches = infoSessionId === (detail?.id || '')
+    const activeInfoPanel = infoSessionMatches && infoPanel !== 'auto' ? infoPanel : autoInfoPanel
+    const toggleInfoPanel = id => setInfoPanel(activeInfoPanel === id ? '' : id)
+    useEffect(() => {
+      const id = detail?.id || ''
+      if (id === infoSessionId) return
+      setInfoSessionId(id)
+      setInfoPanel('auto')
+      setInfoAutoKey('')
+    }, [detail?.id, infoSessionId])
+    useEffect(() => {
+      if (!autoInfoKey) {
+        if (infoAutoKey) setInfoAutoKey('')
+        return
+      }
+      if (autoInfoKey === infoAutoKey) return
+      setInfoAutoKey(autoInfoKey)
+      setInfoPanel('auto')
+    }, [autoInfoKey, infoAutoKey])
+    const renderSessionRow = (session, archived = false) => {
+      const worktree = conflictWorktreeState(session)
+      const blocked = conflictBulkDeleteBlocked(session)
+      const statusClass = mergedPR(session) ? 'merged' : session.status
+      const batchStatus = session.batch?.current_session_id === session.id
+        && !!actions[session.batch.status]
+        && conflictBatchStatusLabel(session.status, session.batch, session)
+          !== conflictBatchStatusLabel(session.batch.status, session.batch, session)
+        ? conflictBatchStatusLabel(session.batch.status, session.batch, session) : ''
+      const lockStatus = session.lock?.lost ? '仓库锁失联'
+        : sessionHasRepoLock(session) && !mergedPR(session) ? '持有仓库锁' : ''
+      return h('div', {
+        key: session.id,
+        className: 'ca-session-row' + (session.id === selectedId ? ' active' : ''),
+      },
+        h('label', {
+          className: 'ca-session-check' + (blocked ? ' is-disabled' : ''),
+          title: blocked ? '运行中的会话不可批量删除' : `选择 ${conflictSessionTitle(session)}`,
+        },
+          h('input', {
+            type: 'checkbox',
+            'aria-label': `选择 ${conflictSessionTitle(session)}`,
+            checked: bulkSelected.includes(session.id),
+            disabled: blocked || bulkBusy,
+            onChange: event => toggleBulkSession(session.id, event.target.checked),
+          })),
+        h('button', {
+          type: 'button',
+          className: 'ca-session-main' + (session.id === selectedId ? ' active' : ''),
+          onClick: () => load(session.id),
+        },
+          h('strong', null, conflictSessionTitle(session)),
+          h('span', {className: 'ca-session-meta'},
+            session.batch_total > 1 && h('span', {className: 'ca-session-batch'},
+              `批次 ${session.batch_position || '?'} / ${session.batch_total}`),
+            h('small', {className: 'ca-state-' + statusClass},
+              conflictBatchStatusLabel(session.status, session.batch, session),
+              batchStatus && ` · ${batchStatus}`),
+            lockStatus && h('span', {className: 'ca-session-lock'}, lockStatus),
+            archived && h('span', {className: 'ca-session-archived'}, '已归档')),
+          h('span', {
+            className: `ca-session-worktree ca-tree-tone-${worktree.tone}`,
+            title: session.worktree_path || worktree.note,
+          },
+            h('span', {className: 'ca-session-worktree-label'}, 'PR 工作树'),
+            h('code', null, session.worktree_path && !session.worktree_deleted
+              ? conflictPathHint(session.worktree_path)
+              : worktree.label))))
+    }
 
     return h('section', {className: 'ca-root'},
       h('header', {className: 'ca-heading'},
@@ -1488,6 +1729,20 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       pollError && h('p', {className: 'ca-error', role: 'alert'}, '刷新失败，正在重试 · ', pollError),
       listError && h('p', {className: 'ca-error', role: 'alert'}, listError,
         ' ', h(Button, {type: 'button', size: 'sm', onClick: refresh}, '重试刷新会话')),
+      bulkResult && h('section', {
+        className: 'ca-bulk-result', role: 'status', 'aria-label': '批量删除结果',
+      },
+        h('div', {className: 'ca-bulk-result-head'},
+          h('strong', null,
+            `批量删除结果：成功 ${bulkResult.success} · 失败 ${bulkResult.failed} · 阻塞 ${bulkResult.blocked}`),
+          h(Button, {type: 'button', size: 'sm', onClick: () => setBulkResult(null)}, '关闭')),
+        bulkResult.items.some(item => item.status !== 'success') && h('ul', {
+          className: 'ca-bulk-result-list',
+        }, bulkResult.items.filter(item => item.status !== 'success').map(item =>
+          h('li', {key: item.session.id, className: 'ca-bulk-result-' + item.status},
+            h('strong', null, conflictSessionTitle(item.session)),
+            h('span', null, item.status === 'blocked' ? '阻塞' : '失败'),
+            h('span', null, item.reason))))),
       configCollapse.present && h('div', {
         ref: configCollapse.ref,
         className: 'fp-jelly-collapse',
@@ -1680,50 +1935,43 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
               }, '手动释放失联锁'))))),
       h('div', {className: 'ca-workspace'},
         !!sessions.length && h('aside', {className: 'ca-sessions'},
-          ...sessions.filter(session => !session.archived).map(session => {
-            const worktree = conflictWorktreeState(session)
-            return h('button', {
-              type: 'button', key: session.id,
-              className: session.id === selectedId ? 'active' : '',
-              onClick: () => load(session.id),
-            },
-            h('strong', null,
-              `${session.pr_number ? 'PR #' + session.pr_number + ' · ' : ''}`
-              + `${session.pr_title || session.requirement_title || session.title || '未命名 PR'}`),
-            h('small', {className: 'ca-state-' + (mergedPR(session) ? 'merged' : session.status)},
-              conflictBatchStatusLabel(session.status, session.batch, session),
-              session.batch?.current_session_id === session.id && !!actions[session.batch.status]
-                && conflictBatchStatusLabel(session.status, session.batch, session)
-                  !== conflictBatchStatusLabel(session.batch.status, session.batch, session)
-                && ` · ${conflictBatchStatusLabel(session.batch.status, session.batch, session)}`,
-              session.batch_total > 1 && ` · 批次 ${session.batch_position}/${session.batch_total}`,
-              session.repo_lock_held && !mergedPR(session) ? ' · 持有仓库锁' : ''),
-            h('span', {
-              className: `ca-session-worktree ca-tree-tone-${worktree.tone}`,
-              title: session.worktree_path || worktree.note,
-            },
-            h('span', {className: 'ca-session-worktree-label'}, 'PR 工作树'),
-            h('code', null, session.worktree_path && !session.worktree_deleted ? conflictPathHint(session.worktree_path) : worktree.label)))
-          }),
-          h('button', {type: 'button', className: 'ca-archive-toggle', 'aria-expanded': showArchived, onClick: () => setShowArchived(value => !value)}, `${showArchived ? '收起' : '展开'}已归档（${sessions.filter(session => session.archived).length}）`),
+          h('div', {className: 'ca-session-bulk-bar'},
+            h('div', {className: 'ca-session-bulk-head'},
+              h('label', {className: 'ca-session-select-all'},
+                h('input', {
+                  type: 'checkbox',
+                  'aria-label': '全选可管理会话',
+                  checked: bulkAllSelected,
+                  'aria-checked': bulkPartiallySelected ? 'mixed' : bulkAllSelected,
+                  disabled: !bulkManageableSessions.length || bulkBusy,
+                  ref: node => { if (node) node.indeterminate = bulkPartiallySelected },
+                  onChange: event => toggleAllBulkSessions(event.target.checked),
+                }),
+                h('span', null, bulkAllSelected
+                  ? '取消全选'
+                  : `全选可管理（${bulkManageableSessions.length}）`)),
+              h('span', {className: 'ca-session-selected-count'},
+                bulkSelectedSessions.length ? `已选 ${bulkSelectedSessions.length}` : '未选择')),
+            bulkSelectedSessions.length > 0 && h('div', {className: 'ca-session-bulk-actions'},
+              h('span', {className: 'ca-session-bulk-hint'}, bulkBlockedSelected
+                ? `运行中 ${bulkBlockedSelected} 条将跳过`
+                : '运行中会话不可批量删除'),
+              h(Button, {
+                type: 'button', size: 'sm', className: 'ca-session-bulk-delete',
+                disabled: bulkBusy, onClick: bulkDeleteConversations,
+              }, bulkBusy ? '批量删除中…' : `批量删除（${bulkSelectedSessions.length}）`))),
+          activeSessions.map(session => renderSessionRow(session)),
+          h('button', {
+            type: 'button', className: 'ca-archive-toggle',
+            'aria-expanded': showArchived,
+            onClick: () => setShowArchived(value => !value),
+          }, `${showArchived ? '收起' : '展开'}已归档（${archivedSessions.length}）`),
           archivedCollapse.present && h('div', {
             ref: archivedCollapse.ref,
             className: 'fp-jelly-collapse',
             style: archivedCollapse.exiting ? {pointerEvents: 'none'} : undefined,
           },
-            sessions.filter(session => session.archived).map(session => {
-              const worktree = conflictWorktreeState(session)
-              return h('button', {
-                type: 'button', key: session.id, className: session.id === selectedId ? 'active' : '', onClick: () => load(session.id),
-              }, h('strong', null, `${session.pr_number ? 'PR #' + session.pr_number + ' · ' : ''}${session.pr_title || session.requirement_title || session.title || '未命名会话'}`),
-              h('small', null, `${session.branch || ''} · ${conflictBatchStatusLabel(session.status, session.batch, session)} · 已归档`),
-              h('span', {
-                className: `ca-session-worktree ca-tree-tone-${worktree.tone}`,
-                title: session.worktree_path || worktree.note,
-              },
-              h('span', {className: 'ca-session-worktree-label'}, 'PR 工作树'),
-              h('code', null, session.worktree_path && !session.worktree_deleted ? conflictPathHint(session.worktree_path) : worktree.label)))
-            }))),
+            archivedSessions.map(session => renderSessionRow(session, true)))),
         !detail && cli && h('div', {
           className: 'ca-welcome', style: {gridColumn: sessions.length ? 'auto' : '1 / -1'},
         },
@@ -1784,9 +2032,9 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
             needsHelp && h('p', {role: 'alert', className: 'ca-error'},
               waitingCI ? '等待 CI 完成 · ' : '批次待人工处理 · ', diagnostic || '请检查当前 PR 的测试结果和执行记录。'),
             h('details', {className: 'ca-fold', key: batch.id + batch.status, open: needsHelp || !actions[batch.status]},
-              h('summary', null, `批次摘要（${detail.batch_summary.length}）`),
-              !detail.batch_summary.length && h('small', null, '暂无批次摘要'),
-              detail.batch_summary.map(row => {
+              h('summary', null, `批次摘要（${orderedBatchSummary.length}）`),
+              !orderedBatchSummary.length && h('small', null, '暂无批次摘要'),
+              orderedBatchSummary.map(row => {
                 const related = row.pr_number === detail.pr_number ? detail : sessions.find(item =>
                   item.batch?.id === batch.id && item.pr_number === row.pr_number)
                 const state = {...related, ...row, triage: related?.triage || row.triage}
@@ -1944,6 +2192,8 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
                   : null,
                 detail.worktree_path && prWorktree.note && h('span', null, prWorktree.note),
                 detail.base_branch && h('span', null, `目标 ${detail.base_branch}`)))),
+            detail.context_mode && h('span', {className: 'ca-session-badge'},
+              '最近对话 · ', ({manual_resume: '沿用原会话', fresh_rework: '重新载入上下文', fresh: '新会话'})[detail.context_mode] || '新会话'),
             detail.external_session_id && h('span', {className: 'ca-session-badge'}, '支持续聊'),
             detail.context_summary && h('details', {className: 'ca-memory'}, h('summary', null, '工作记忆摘要'), h('p', null, detail.context_summary))),
           (detail.status === 'completed' || detail.status === 'merged_cleaned')
@@ -1960,10 +2210,26 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
             h('p', null, detail.last_error)),
           h('div', {className: 'ca-info', key: 'info-' + detail.id},
             h(ConflictTestTriage, {
-              report: detail.triage, disabled: followupBusy || running(detail.status), onFollowup: createFollowup,
+              report: detail.triage,
+              disabled: followupBusy || running(detail.status),
+              onFollowup: createFollowup,
+              open: activeInfoPanel === 'tests',
+              onOpenChange: open => setInfoPanel(open ? 'tests' : ''),
             }),
-            h('details', {className: 'ca-fold'},
-              h('summary', null, 'PR 详情与工作树'),
+            h('details', {
+              id: 'ca-info-pr',
+              className: 'ca-fold',
+              open: activeInfoPanel === 'pr',
+              'data-info-panel': 'pr',
+            },
+              h('summary', {
+                'aria-controls': 'ca-info-pr',
+                'aria-expanded': activeInfoPanel === 'pr',
+                onClick: event => {
+                  if (event && typeof event.preventDefault === 'function') event.preventDefault()
+                  toggleInfoPanel('pr')
+                },
+              }, 'PR 详情与工作树'),
               h('div', {className: 'ca-pr-info'},
                 prTarget && h(Button, {
                   type: 'button', size: 'sm', disabled: !GitHubPR,
@@ -1977,8 +2243,20 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
                     : '#' + detail.delivery_pr_number),
                 h('p', null, detail.pr_body || '（无 PR 描述）'),
                 h('code', null, detail.worktree_path || '', detail.worktree_deleted ? ' · 工作树已清理' : !detail.worktree_path ? '工作树待按需创建' : detail.worktree_exists === false ? ' · 工作树缺失（执行时自动重建）' : ''))),
-            h('details', {className: 'ca-fold' + (lock?.lost ? ' ca-warning' : ''), key: String(!!lock?.lost), open: !!lock?.lost},
-              h('summary', null, '仓库锁', h('span', null, lock ? (lock.lost ? '已失联' : `使用中 · ${lock.phase}`) : '本会话未持锁')),
+            h('details', {
+              id: 'ca-info-lock',
+              className: 'ca-fold' + (lock?.lost ? ' ca-warning' : ''),
+              open: activeInfoPanel === 'lock',
+              'data-info-panel': 'lock',
+            },
+              h('summary', {
+                'aria-controls': 'ca-info-lock',
+                'aria-expanded': activeInfoPanel === 'lock',
+                onClick: event => {
+                  if (event && typeof event.preventDefault === 'function') event.preventDefault()
+                  toggleInfoPanel('lock')
+                },
+              }, '仓库锁', h('span', null, lock ? (lock.lost ? '已失联' : `使用中 · ${lock.phase}`) : '本会话未持锁')),
               h(Button, {type: 'button', size: 'sm', disabled: lockBusy, onClick: () => lockRequest()},
                 lockBusy ? '查询中…' : '刷新远端锁'),
               lock && h('p', {role: 'status'},
