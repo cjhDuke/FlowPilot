@@ -464,6 +464,16 @@ def register(app, connect, database, lease, adapter=codex_adapter):
     parallel.register(router, connect, database, wb_scheduler, token)
     workflow_templates.register(router, connect, database, wb_scheduler, token)
     conflict_agent.register(router, connect, database, wb_scheduler, lease)
+    def shutdown_workbench():
+        conflict_agent.shutdown()
+        wb_scheduler.shutdown()
+        wb_scheduler.wait_idle(timeout=15)
+        for pool in (app.state.run_workers, scheduler_workers):
+            try:
+                pool.shutdown(wait=False, cancel_futures=True)
+            except TypeError:
+                pool.shutdown(wait=False)
+    app.state.shutdown_workbench = shutdown_workbench
     maintenance.register(router, connect, database, adapter)
     log_export.register(router, connect)
     pty_manager.register_routes(app, router, connect, token)

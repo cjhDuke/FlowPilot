@@ -633,6 +633,48 @@ def test_terminate_during_verification_releases_before_worker_returns(batch, mon
     assert batch.merged == [7]
 
 
+def test_service_shutdown_during_verification_persists_checkpoint(batch, monkeypatch):
+    reason = "验证因服务关闭中断，已保存断点，重启后可继续。"
+
+    def verify(session, report, **kw):
+        tree = ca.triage._git(Path(session["worktree_path"]), "write-tree").strip()
+        report.update(
+            status="manual", summary=reason, tree=tree, resolved=True,
+            tests=[{
+                "file": "pytest", "status": "blocked", "interrupted": True,
+                "blocked_kind": "interrupted", "baseline": "not_run",
+                "failures": [],
+                "passed_cases": ["backend/tests/test_a.py::test_a"],
+                "checkpoint_tree": tree, "reason": reason,
+            }],
+        )
+        ca.shutdown()
+        raise ca.conflict_checks.VerificationInterrupted(reason)
+
+    monkeypatch.setattr(ca.triage, "verify", verify)
+    batch.jobs.pop(0)()
+    with batch.client.app.state.connect() as conn:
+        repo = conn.execute(
+            "SELECT repo_root FROM wb_conflict_session WHERE id=?", (batch.sid,),
+        ).fetchone()[0]
+        saved = ca.triage.load(conn, batch.sid, repo)
+        session = ca._session(conn, batch.sid)
+        events = [
+            dict(row) for row in conn.execute(
+                "SELECT title FROM wb_conflict_event WHERE session_id=? ORDER BY rowid",
+                (batch.sid,),
+            )
+        ]
+
+    assert saved is not None, session.get("last_error") or session.get("status")
+    assert saved["status"] == "manual"
+    entry = saved["tests"][0]
+    assert entry["status"] == "blocked" and entry["interrupted"] is True
+    assert entry["baseline"] == "not_run"
+    assert entry["passed_cases"] == ["backend/tests/test_a.py::test_a"]
+    assert any(event["title"] == "验证中断，已保存断点" for event in events)
+
+
 def test_new_batch_orders_unsorted_pr_numbers_by_number(tmp_path_factory, monkeypatch):
     env = _ordered_batch_env(tmp_path_factory, monkeypatch, (9, 7, 8), "order-new")
 

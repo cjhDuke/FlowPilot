@@ -86,7 +86,7 @@ def _npm_test():
 
 
 def _failure_keys(kind, result):
-    if result.get("timed_out"):
+    if result.get("timed_out") and result.get("status") != "failed":
         tail = result.get("output", "").strip()
         detail = "测试进程未在预算内结束。"
         if tail:
@@ -98,9 +98,23 @@ def _failure_keys(kind, result):
         cases = {line.split(" - ", 1)[0]: line for line in
                  re.findall(r"(?m)^FAILED (.+)$", output)}
         lines = output.splitlines()
-        summary = lines[-1] if lines else ""
-        count = re.search(r"\b(\d+) failed\b", summary)
-        if not count or len(cases) != int(count[1]) or re.search(r"\b\d+ errors?\b", summary):
+        summary_lines = [
+            line for line in lines
+            if re.match(
+                r"^\s*=*\s*\d+\s+\w+(?:,\s*\d+\s+\w+)*\s*"
+                r"(?:in\s+[\d.]+s(?: \([\d:]+\))?)?\s*=*\s*$",
+                line,
+            )
+        ]
+        failed = sum(
+            int(match.group(1))
+            for line in summary_lines
+            for match in [re.search(r"\b(\d+)\s+failed\b", line)]
+            if match
+        )
+        if (not failed or len(cases) != failed
+                or any(re.search(r"\b\d+\s+errors?\b", line)
+                       for line in summary_lines)):
             return {}
         return cases
     cases = {}
@@ -151,6 +165,32 @@ def _case_covered(kind, case, result, count_covered):
     )
 
 
+def _mark_interrupted(report, reason):
+    changed = False
+    for entry in report.get("tests") or []:
+        if not entry.get("interrupted") and entry.get("status") not in (
+                "pending", "queued", "running"):
+            continue
+        kind = entry.get("case_mode") or ""
+        passed = {"passed_cases": list(entry.get("passed_cases") or [])}
+        entry.update(
+            status="blocked", interrupted=True, blocked_kind="interrupted",
+            baseline="not_run", reason=reason,
+        )
+        for case in entry.get("cases") or []:
+            if (not case.get("whole_file")
+                    and _case_covered(kind, case, passed, True)):
+                case["status"] = "passed"
+                case.pop("reason", None)
+            else:
+                case.update(status="blocked", reason=reason)
+        changed = True
+    if changed:
+        report["status"] = "manual"
+        report["summary"] = reason
+    return changed
+
+
 def duration_history(conn, repo):
     """Recent uncached file timings only influence dispatch order, never test evidence."""
     rows = conn.execute("""
@@ -177,7 +217,7 @@ def prioritize_tests(jobs, history):
 @selection.selection_reads()
 def verify(session, report, *, select_optional, event, on_process, cancelled, automatic=False,
            prefer_repair=False, repair_attempts=0, selection_agent=None,
-           fixed_gate=False, compare_baseline=True):
+           fixed_gate=False, compare_baseline=True, shutting_down=None):
     path = Path(session["worktree_path"])
     base, head = report["base"], report["head"]
     if _git(path, "rev-parse", "HEAD").strip() != head:
@@ -204,8 +244,10 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
             selection.capture_selection(report, session["last_output"])
         except ValueError as exc:
             report["selection_error"] = str(exc)
+    previous_tree = report.get("tree")
+    previous_tests = [dict(test) for test in (report.get("tests") or [])]
     report.pop("summary", None)
-    report.update(tree=tree, status="testing")
+    report.update(tree=tree, status="testing", resolved=True)
     recheck_logic = bool(report.get("logic_issue") and report.get("logic_issue_tree") != tree)
     failed_browser_tree = report.get("failed_browser_tree")
     review_browser = bool(failed_browser_tree and failed_browser_tree != tree)
@@ -468,6 +510,7 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
             "file": name, "required": True, "failures": [], "status": "pending",
             "selection_reason": group["selection_reason"], "timeout": timeout,
             "cases": cases, "case_mode": kind, "whole_file": whole_file,
+            "command": list(args),
         }
         report["tests"].append(entry)
         if not runnable or any(not case.get("runnable", True) for case in cases):
@@ -479,6 +522,7 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
             jobs.append((entry, {
                 "argv": args, "kind": "test", "timeout": timeout,
                 "required_cases": len(runnable),
+                "full_suite": name in suites and kind == "pytest",
             }))
     for check in planned.get("commands") or []:
         label = f"{check['purpose']} · {check['label']}"
@@ -534,9 +578,37 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
     )
     scheduled = prioritize_tests(jobs, session.get("_duration_history") or {})
     scheduled = sorted(scheduled, key=lambda pair: pair[0]["file"] not in failed_first)
-    results = conflict_checks.execute(str(path), tree, scheduled, event=event, on_process=on_process,
-                                      cancelled=cancelled, automatic=automatic,
-                                      concurrency=concurrency)
+    resume = {}
+    if previous_tree == tree:
+        previous_by_file = {
+            test.get("file"): test for test in previous_tests if test.get("file")
+        }
+        for entry, item in jobs:
+            old = previous_by_file.get(entry["file"])
+            if not old:
+                continue
+            old_command = old.get("command")
+            if old_command is not None and list(old_command) != list(item.get("argv") or []):
+                continue
+            if old.get("checkpoint_tree") and old["checkpoint_tree"] != tree:
+                continue
+            if old.get("status") != "passed" and old.get("passed_cases"):
+                resume[entry["file"]] = old
+    execute_options = {
+        "event": event, "on_process": on_process, "cancelled": cancelled,
+        "automatic": automatic, "concurrency": concurrency,
+    }
+    if resume:
+        execute_options["resume"] = resume
+    if shutting_down is not None:
+        execute_options["shutting_down"] = shutting_down
+    try:
+        results = conflict_checks.execute(str(path), tree, scheduled, **execute_options)
+    except conflict_checks.VerificationInterrupted as exc:
+        _mark_interrupted(
+            report, str(exc) or "验证已中断，已保存断点，重启后可继续。",
+        )
+        raise
     # Compare only eligible failures, using the same bounded pool as the candidate.
     comparisons = []
     if compare_baseline:
@@ -549,7 +621,9 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
                 if result["status"] == "blocked" or result.get("timed_out"):
                     continue
             elif (result.get("no_tests") or (name not in original and name not in suites)
-                  or (result["status"] == "blocked" and not result.get("timed_out"))):
+                  or (result["status"] == "blocked" and not result.get("timed_out"))
+                  or result.get("abnormal_exit")
+                  or result.get("interrupted")):
                 continue
             entry["comparison"] = {"file": name, "timeout": item["timeout"], "status": "pending"}
             comparisons.append((entry["comparison"], item))
@@ -569,9 +643,50 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
         cases = entry.get("cases") or []
         runnable_cases = [case for case in cases if case.get("runnable", True)]
         entry.setdefault("command", item["argv"])
+        if result.get("abnormal_exit"):
+            entry["abnormal_exit"] = True
+        if result.get("interrupted"):
+            entry["interrupted"] = True
+        if result.get("passed_cases"):
+            entry["passed_cases"] = list(result["passed_cases"])
+        if result.get("attempts") is not None:
+            entry["attempts"] = result["attempts"]
+        if result.get("shards"):
+            entry["shards"] = result["shards"]
+        if result.get("shard_count"):
+            entry["shard_count"] = result["shard_count"]
         if result.get("status") != "passed":
             entry.update(output=check_runner._redact(result.get("output", ""))[-4000:],
                          exit_code=result.get("exit_code"), runtime=result.get("runtime", {}))
+        if result.get("abnormal_exit") and result.get("status") != "failed":
+            reason = result.get("reason") or (
+                f"测试进程异常终止，退出码 {result.get('exit_code')}。"
+            )
+            entry.update(
+                status="blocked", timed_out=False, abnormal_exit=True,
+                blocked_kind="terminated", baseline="not_run", reason=reason,
+            )
+            for case in cases:
+                case.update(status="blocked", reason=reason)
+            continue
+        if result.get("interrupted") and result.get("status") != "failed":
+            reason = result.get("reason") or "验证已中断，已保存断点，重启后可继续。"
+            entry.update(
+                status="blocked", timed_out=False, interrupted=True,
+                blocked_kind="interrupted", baseline="not_run", reason=reason,
+            )
+            for case in cases:
+                case.update(status="blocked", reason=reason)
+            continue
+        if (result.get("timed_out") and not compare_baseline
+                and result.get("status") != "failed"):
+            reason = result.get("reason") or "测试超时，已保留执行记录，等待继续验证。"
+            entry.update(
+                status="blocked", timed_out=True, baseline="not_run", reason=reason,
+            )
+            for case in cases:
+                case.update(status="blocked", reason=reason)
+            continue
         if entry.get("command_id") and (result["status"] == "blocked" or result.get("timed_out")):
             entry.update(status="blocked", reason=result.get("reason") or "检查未能完成",
                          blocked_kind="timeout" if result.get("timed_out") else "environment")
@@ -687,7 +802,8 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
         if cancelled():
             raise RuntimeError("用户已取消执行。")
         baseline = None
-        if compare_baseline and (name in original or name in suites):
+        if (compare_baseline and (name in original or name in suites)
+                and entry.get("comparison")):
             comparison = entry["comparison"]
             baseline = baselines[name]
             if comparison["status"] == "blocked":
@@ -698,10 +814,13 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
                 for case in cases:
                     case.update(status="blocked", reason=entry["reason"])
                 continue
-        entry["baseline"] = (
-            baseline["status"] if baseline else
-            "not_run" if not compare_baseline else "missing"
-        )
+        if baseline:
+            entry["baseline"] = baseline["status"]
+        elif (not compare_baseline or result.get("abnormal_exit")
+              or result.get("interrupted")):
+            entry["baseline"] = "not_run"
+        else:
+            entry["baseline"] = "missing"
         current = _failure_keys(kind, result)
         old = _failure_keys(kind, baseline) if baseline and baseline["status"] == "failed" else {}
         if not current or (baseline and (baseline["status"] == "blocked"
@@ -771,6 +890,14 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
         + f"{sum(f['kind'] == 'related' for f in failures)} 项既有相关失败，"
         + f"{sum(f['kind'] == 'unrelated' for f in failures)} 项既有无关失败。"
     )
+    terminated = [t for t in report["tests"] if t.get("abnormal_exit")]
+    if terminated:
+        report["summary"] = (
+            f"{len(terminated)} 项测试进程异常终止，已保留已通过用例。"
+            + report["summary"]
+        )
+        if not any(t.get("status") == "failed" for t in report["tests"]):
+            report["status"] = "manual"
     if any(
             t.get("timed_out") and (
                 t.get("status") in ("blocked", "deferred")

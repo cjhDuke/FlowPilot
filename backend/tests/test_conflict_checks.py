@@ -1,3 +1,4 @@
+from concurrent.futures import Future
 import threading
 import time
 
@@ -431,3 +432,449 @@ def test_auto_report_persists_manual_timeout_and_project_limit(tmp_path, monkeyp
     assert entry["selection_reason"] == "直接改动"
     assert entry["timed_out"] and entry["output"] == "progress"
     assert entry["elapsed_seconds"] == 14 and entry["completed_cases"] == 5
+
+
+def test_abnormal_exit_resumes_beyond_two_attempts_when_progress_continues(monkeypatch):
+    calls = []
+    outcomes = [
+        dict(status="blocked", abnormal_exit=True, exit_code=-1, timed_out=False,
+             completed_cases=1, passed_cases=[f"test.py::case{n}"],
+             reason="pytest 进程异常终止，退出码 -1。", output="")
+        for n in range(1, 4)
+    ] + [
+        dict(status="passed", abnormal_exit=False, exit_code=0, timed_out=False,
+             completed_cases=1, passed_cases=["test.py::case4"], reason="通过", output=""),
+    ]
+
+    def run(root, tree, item, description, **kwargs):
+        calls.append(list(item["argv"]))
+        kwargs["case_progress"]([f"test.py::case{len(calls)}"])
+        return outcomes[len(calls) - 1]
+
+    monkeypatch.setattr(checks.conflict_cache, "fingerprint", lambda root: None)
+    monkeypatch.setattr(check_runner, "describe", lambda item: {})
+    monkeypatch.setattr(check_runner, "run", run)
+    entry = {"file": "test.py", "timeout": 600}
+    item = {"kind": "test", "timeout": 600,
+            "argv": ["python", "-m", "pytest", "-v", "./test.py"]}
+    checks.execute(".", "tree", [(entry, item)], event=lambda *_: None,
+                   on_process=None, cancelled=lambda: False, automatic=True, concurrency=1)
+
+    assert len(calls) == 4
+    for index, argv in enumerate(calls[1:], start=1):
+        assert f"--deselect=test.py::case{index}" in argv
+    assert entry["status"] == "passed"
+    assert entry["completed_cases"] == 4
+    assert len(entry["attempts"]) == 4
+    assert "续跑复用前次 3 个" in entry["reason"]
+
+
+def test_abnormal_exit_without_progress_keeps_partial_cases_and_reason(monkeypatch):
+    outcomes = iter([
+        dict(status="blocked", abnormal_exit=True, exit_code=-1, timed_out=False,
+             completed_cases=1, passed_cases=["test.py::ok"],
+             reason="pytest 进程异常终止，退出码 -1。", output=""),
+        dict(status="blocked", abnormal_exit=True, exit_code=-1, timed_out=False,
+             completed_cases=0, passed_cases=[],
+             reason="pytest 进程异常终止，退出码 -1。", output=""),
+    ])
+
+    def run(root, tree, item, description, **kwargs):
+        return next(outcomes)
+
+    monkeypatch.setattr(checks.conflict_cache, "fingerprint", lambda root: None)
+    monkeypatch.setattr(check_runner, "describe", lambda item: {})
+    monkeypatch.setattr(check_runner, "run", run)
+    entry = {"file": "test.py", "timeout": 600}
+    item = {"kind": "test", "timeout": 600,
+            "argv": ["python", "-m", "pytest", "-v", "./test.py"]}
+    checks.execute(".", "tree", [(entry, item)], event=lambda *_: None,
+                   on_process=None, cancelled=lambda: False, automatic=True)
+
+    assert entry["status"] == "blocked"
+    assert entry["abnormal_exit"] is True
+    assert entry["exit_code"] == -1
+    assert entry["passed_cases"] == ["test.py::ok"]
+    assert len(entry["attempts"]) == 2
+    assert "pytest 进程异常终止，退出码 -1" in entry["reason"]
+    assert "已保留 1 个已通过用例" in entry["reason"]
+    assert "无法可靠对照" not in entry["reason"]
+
+
+def test_full_pytest_suite_is_sharded_and_scales_timeout(monkeypatch):
+    nodes = [f"backend/tests/test_{index}.py::test_case_{index}" for index in range(1340)]
+    shard_calls = []
+
+    def run(root, tree, item, description, **kwargs):
+        if "--collect-only" in item["argv"]:
+            return dict(status="passed", reason="收集完成", output="\n".join(nodes),
+                        timed_out=False, completed_cases=0, exit_code=0,
+                        elapsed_seconds=0)
+        selected = [arg for arg in item["argv"] if "::" in arg]
+        shard_calls.append((selected, item["timeout"]))
+        return dict(status="passed", reason="通过", output="", timed_out=False,
+                    completed_cases=len(selected), passed_cases=selected,
+                    exit_code=0, elapsed_seconds=1)
+
+    monkeypatch.setattr(checks.conflict_cache, "fingerprint", lambda root: None)
+    monkeypatch.setattr(check_runner, "describe", lambda item: {})
+    monkeypatch.setattr(check_runner, "run", run)
+    entry = {"file": "pytest", "timeout": 1200}
+    item = {
+        "kind": "test", "timeout": 1200, "required_cases": 1, "full_suite": True,
+        "argv": ["python", "-m", "pytest", "-v", "-r", "fE", "--color=no"],
+    }
+    checks.execute(".", "tree", [(entry, item)], event=lambda *_: None,
+                   on_process=None, cancelled=lambda: False, automatic=True, concurrency=4)
+
+    assert len(shard_calls) == 14
+    assert all(len(selected) <= checks.PYTEST_SHARD_CASES for selected, _ in shard_calls)
+    assert {node for selected, _ in shard_calls for node in selected} == set(nodes)
+    assert {timeout for _, timeout in shard_calls} == {600}
+    assert checks._shard_timeout(1200, 1340, 14, 4) == 575
+    assert entry["status"] == "passed"
+    assert entry["completed_cases"] == 1340
+    assert entry["shard_count"] == 14
+    assert entry["attempts"][0]["status"] == "passed"
+    assert entry["attempts"][0]["completed_cases"] == 1340
+
+
+def test_full_pytest_resume_reuses_persisted_passed_cases(monkeypatch):
+    nodes = [f"backend/tests/test_{index}.py::test_case_{index}" for index in range(1302)]
+    shard_calls = []
+
+    def run(root, tree, item, description, **kwargs):
+        if "--collect-only" in item["argv"]:
+            return dict(status="passed", reason="收集完成", output="\n".join(nodes),
+                        timed_out=False, completed_cases=0, exit_code=0,
+                        elapsed_seconds=0)
+        selected = [arg for arg in item["argv"] if "::" in arg]
+        shard_calls.append((selected, item["timeout"]))
+        return dict(status="passed", reason="通过", output="", timed_out=False,
+                    completed_cases=len(selected), passed_cases=selected,
+                    exit_code=0, elapsed_seconds=1)
+
+    monkeypatch.setattr(checks.conflict_cache, "fingerprint", lambda root: None)
+    monkeypatch.setattr(check_runner, "describe", lambda item: {})
+    monkeypatch.setattr(check_runner, "run", run)
+    entry = {"file": "pytest", "timeout": 1200}
+    item = {
+        "kind": "test", "timeout": 1200, "required_cases": 1, "full_suite": True,
+        "argv": ["python", "-m", "pytest", "-v", "-r", "fE", "--color=no"],
+    }
+    old = {
+        "status": "blocked", "abnormal_exit": True,
+        "checkpoint_tree": "tree",
+        "passed_cases": nodes[:-1],
+    }
+    checks.execute(
+        ".", "tree", [(entry, item)], event=lambda *_: None,
+        on_process=None, cancelled=lambda: False, automatic=True, concurrency=4,
+        resume={"pytest": old},
+    )
+
+    assert shard_calls == [([nodes[-1]], 1200)]
+    assert entry["status"] == "passed"
+    assert entry["completed_cases"] == 1302
+    assert "续跑复用前次 1301 个" in entry["reason"]
+
+
+def test_full_pytest_shard_timeout_retries_once_with_scaled_budget(monkeypatch):
+    nodes = [f"tests/test_{index}.py::test_case_{index}" for index in range(3)]
+    shard_calls = []
+
+    def run(root, tree, item, description, **kwargs):
+        if "--collect-only" in item["argv"]:
+            return dict(status="passed", reason="收集完成", output="\n".join(nodes),
+                        timed_out=False, completed_cases=0, exit_code=0,
+                        elapsed_seconds=0)
+        selected = [arg for arg in item["argv"] if "::" in arg]
+        shard_calls.append((selected, item["timeout"]))
+        if len(shard_calls) == 1:
+            return dict(status="blocked", reason="检查超时，已终止整个进程树。",
+                        timed_out=True, abnormal_exit=False, completed_cases=0,
+                        passed_cases=[], exit_code=-1, output="",
+                        elapsed_seconds=item["timeout"])
+        return dict(status="passed", reason="通过", timed_out=False,
+                    abnormal_exit=False, completed_cases=len(selected),
+                    passed_cases=selected, exit_code=0, output="",
+                    elapsed_seconds=1)
+
+    monkeypatch.setattr(checks.conflict_cache, "fingerprint", lambda root: None)
+    monkeypatch.setattr(check_runner, "describe", lambda item: {})
+    monkeypatch.setattr(check_runner, "run", run)
+    entry = {"file": "pytest", "timeout": 1200}
+    item = {
+        "kind": "test", "timeout": 1200, "required_cases": 1, "full_suite": True,
+        "argv": ["python", "-m", "pytest", "-v", "-r", "fE", "--color=no"],
+    }
+    checks.execute(
+        ".", "tree", [(entry, item)], event=lambda *_: None, on_process=None,
+        cancelled=lambda: False, automatic=True, concurrency=4,
+    )
+
+    assert shard_calls == [(nodes, 1200), (nodes, 2400)]
+    assert entry["status"] == "passed"
+    assert entry["completed_cases"] == 3
+
+
+def test_sharded_abnormal_exit_does_not_hide_assertion_failures():
+    failed = {
+        "status": "failed", "reason": "检查命令退出码非零。",
+        "timed_out": False, "abnormal_exit": False, "interrupted": False,
+        "completed_cases": 1, "exit_code": 1, "output": "FAILED test_a.py::test_a",
+        "failures": [{"case": "test_a.py::test_a", "kind": "new", "detail": "AssertionError"}],
+        "passed_cases": [], "skipped_cases": 0, "elapsed_seconds": 1,
+    }
+    abnormal = {
+        "status": "blocked", "reason": "pytest 进程异常终止，退出码 -1。",
+        "timed_out": False, "abnormal_exit": True, "interrupted": False,
+        "completed_cases": 1, "exit_code": -1, "output": "",
+        "failures": [], "passed_cases": ["test_b.py::test_b"], "skipped_cases": 0,
+        "elapsed_seconds": 1,
+    }
+    result = checks._aggregate_result(
+        [failed, abnormal], [], 2,
+        {"timeout": 1200}, "t" * 40, None,
+    )
+
+    assert result["status"] == "failed"
+    assert result["abnormal_exit"] is True
+    assert result["exit_code"] == -1
+    assert result["failures"] == failed["failures"]
+    assert result["passed_cases"] == ["test_b.py::test_b"]
+
+
+def test_sharded_shutdown_before_any_shard_counts_checkpoint_once(monkeypatch):
+    nodes = [f"tests/test_{index}.py::test_case_{index}" for index in range(150)]
+
+    def run(root, tree, item, description, **kwargs):
+        if "--collect-only" in item["argv"]:
+            return dict(status="passed", reason="收集完成", output="\n".join(nodes),
+                        timed_out=False, completed_cases=0, exit_code=0,
+                        elapsed_seconds=0)
+        raise AssertionError("取消后不应继续启动分片")
+
+    monkeypatch.setattr(checks.conflict_cache, "fingerprint", lambda root: None)
+    monkeypatch.setattr(check_runner, "describe", lambda item: {})
+    monkeypatch.setattr(check_runner, "run", run)
+    flags = {"cancelled": False}
+
+    def event(title, detail):
+        if title == "全量 pytest 分片":
+            flags["cancelled"] = True
+
+    entry = {"file": "pytest", "timeout": 1200}
+    item = {
+        "kind": "test", "timeout": 1200, "required_cases": 1, "full_suite": True,
+        "argv": ["python", "-m", "pytest", "-v", "-r", "fE", "--color=no"],
+    }
+    with pytest.raises(checks.VerificationInterrupted, match="服务关闭中断"):
+        checks.execute(
+            ".", "tree", [(entry, item)], event=event, on_process=None,
+            cancelled=lambda: flags["cancelled"], shutting_down=lambda: True,
+            automatic=True, concurrency=4,
+            resume={"pytest": {
+                "checkpoint_tree": "tree",
+                "passed_cases": ["tests/test_0.py::test_case_0"],
+            }},
+        )
+
+    assert entry["status"] == "blocked" and entry["interrupted"] is True
+    assert entry["passed_cases"] == ["tests/test_0.py::test_case_0"]
+    assert entry["completed_cases"] == 1
+
+
+def test_cancelled_result_is_interrupted_even_if_process_exit_looks_abnormal(monkeypatch):
+    case = "tests/test_a.py::test_a"
+    flags = {"cancelled": False}
+
+    def run(root, tree, item, description, **kwargs):
+        flags["cancelled"] = True
+        return dict(
+            status="blocked", reason="pytest 进程异常终止，退出码 -1。",
+            output="", timed_out=False, abnormal_exit=True, interrupted=False,
+            completed_cases=1, passed_cases=[case], exit_code=-1,
+            elapsed_seconds=1, failures=[], skipped_cases=0,
+        )
+
+    monkeypatch.setattr(checks.conflict_cache, "fingerprint", lambda root: None)
+    monkeypatch.setattr(check_runner, "describe", lambda item: {})
+    monkeypatch.setattr(check_runner, "run", run)
+    entry = {"file": "tests/test_a.py", "timeout": 600}
+    item = {
+        "kind": "test", "timeout": 600, "required_cases": 1,
+        "argv": ["python", "-m", "pytest", "-v", "-r", "fE", case],
+    }
+    with pytest.raises(checks.VerificationInterrupted):
+        checks.execute(
+            ".", "tree", [(entry, item)], event=lambda *_: None,
+            on_process=None, cancelled=lambda: flags["cancelled"],
+            shutting_down=lambda: True, automatic=True,
+        )
+
+    assert entry["status"] == "blocked"
+    assert entry["interrupted"] is True
+    assert entry["abnormal_exit"] is False
+    assert entry["passed_cases"] == [case]
+
+
+def test_interruption_persists_partial_cases_before_raising(monkeypatch):
+    started = threading.Event()
+    cancelled = {"value": False}
+
+    def run(root, tree, item, description, **kwargs):
+        kwargs["case_progress"](["test.py::ok"])
+        started.set()
+        while not cancelled["value"]:
+            time.sleep(0.01)
+        return dict(
+            status="blocked", reason="验证已停止，已终止整个进程树。",
+            timed_out=False, abnormal_exit=False, interrupted=True,
+            completed_cases=1, passed_cases=["test.py::ok"],
+            exit_code=-1, output="", elapsed_seconds=0,
+        )
+
+    monkeypatch.setattr(checks.conflict_cache, "fingerprint", lambda root: None)
+    monkeypatch.setattr(check_runner, "describe", lambda item: {})
+    monkeypatch.setattr(check_runner, "run", run)
+    entry = {"file": "test.py", "timeout": 600}
+    item = {"kind": "test", "timeout": 600,
+            "argv": ["python", "-m", "pytest", "-v", "./test.py"]}
+    events = []
+    outcome = {}
+
+    def execute():
+        try:
+            checks.execute(
+                ".", "tree", [(entry, item)],
+                event=lambda title, detail: events.append((title, detail)),
+                on_process=None, cancelled=lambda: cancelled["value"],
+                automatic=True, concurrency=1,
+            )
+        except Exception as exc:
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=execute)
+    thread.start()
+    try:
+        assert started.wait(timeout=3)
+        cancelled["value"] = True
+        thread.join(timeout=5)
+    finally:
+        cancelled["value"] = True
+        thread.join(timeout=5)
+
+    assert not thread.is_alive()
+    assert isinstance(outcome.get("error"), checks.VerificationInterrupted)
+    assert entry["status"] == "blocked"
+    assert entry["interrupted"] is True
+    assert entry["completed_cases"] == 1
+    assert entry["passed_cases"] == ["test.py::ok"]
+    assert events
+
+
+def test_interpreter_shutdown_saves_completed_and_resumable_checks(monkeypatch):
+    class ShuttingDownPool:
+        def __init__(self, *args, **kwargs):
+            self.calls = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def submit(self, function, *args):
+            self.calls += 1
+            if self.calls > 1:
+                raise RuntimeError(
+                    "cannot schedule new futures after interpreter shutdown"
+                )
+            future = Future()
+            try:
+                future.set_result(function(*args))
+            except Exception as exc:
+                future.set_exception(exc)
+            return future
+
+    def run(root, tree, item, description, **kwargs):
+        if "--collect-only" in item["argv"]:
+            return dict(status="passed", reason="收集完成", output="\n".join([
+                "test_a.py::test_a", "test_b.py::test_b",
+            ]), timed_out=False, completed_cases=0, exit_code=0, elapsed_seconds=0)
+        return dict(status="passed", reason="通过", output="", timed_out=False,
+                    completed_cases=1, passed_cases=["test_a.py::test_a"],
+                    exit_code=0, elapsed_seconds=1)
+
+    monkeypatch.setattr(checks, "ThreadPoolExecutor", ShuttingDownPool)
+    monkeypatch.setattr(checks.conflict_cache, "fingerprint", lambda root: None)
+    monkeypatch.setattr(check_runner, "describe", lambda item: {})
+    monkeypatch.setattr(check_runner, "run", run)
+    first = {"file": "test_a.py", "timeout": 600}
+    second = {"file": "pytest", "timeout": 1200}
+    jobs = [
+        (first, {"kind": "test", "timeout": 600,
+                 "argv": ["python", "-m", "pytest", "-v", "./test_a.py"]}),
+        (second, {"kind": "test", "timeout": 1200, "full_suite": True,
+                  "argv": ["python", "-m", "pytest", "-v"]}),
+    ]
+    with pytest.raises(checks.VerificationInterrupted, match="已保存断点"):
+        checks.execute(
+            ".", "tree", jobs, event=lambda *_: None, on_process=None,
+            cancelled=lambda: False, automatic=True, concurrency=2,
+            resume={"pytest": {
+                "checkpoint_tree": "tree", "passed_cases": ["test_b.py::test_b"],
+            }},
+        )
+
+    assert first["status"] == "passed"
+    assert first["completed_cases"] == 1
+    assert second["status"] == "blocked"
+    assert second["interrupted"] is True
+    assert second["passed_cases"] == ["test_b.py::test_b"]
+
+
+def test_service_shutdown_keeps_checkpoint_and_reports_restartable_interrupt(monkeypatch):
+    monkeypatch.setattr(checks.conflict_cache, "fingerprint", lambda root: None)
+    monkeypatch.setattr(check_runner, "describe", lambda item: {})
+    entry = {"file": "pytest", "timeout": 1200}
+    item = {
+        "kind": "test", "timeout": 1200, "full_suite": True,
+        "argv": ["python", "-m", "pytest", "-v"],
+    }
+    with pytest.raises(checks.VerificationInterrupted, match="服务关闭中断"):
+        checks.execute(
+            ".", "tree", [(entry, item)], event=lambda *_: None, on_process=None,
+            cancelled=lambda: True, shutting_down=lambda: True,
+            automatic=True, concurrency=1,
+            resume={"pytest": {
+                "checkpoint_tree": "tree", "passed_cases": ["test.py::test_a"],
+            }},
+        )
+
+    assert entry["status"] == "blocked"
+    assert entry["interrupted"] is True
+    assert entry["passed_cases"] == ["test.py::test_a"]
+    assert "服务关闭中断" in entry["reason"]
+    assert "已保存断点" in entry["reason"]
+
+
+def test_pytest_shards_and_resume_args_stay_below_windows_command_limit():
+    long_nodes = [
+        f"backend/tests/test_module_{index}.py::test_case_" + "x" * 160
+        for index in range(100)
+    ]
+    chunks = checks._pytest_shards(long_nodes)
+    assert len(chunks) > 1
+    assert [node for chunk in chunks for node in chunk] == long_nodes
+    assert all(
+        len(chunk) <= checks.PYTEST_SHARD_CASES
+        and sum(len(node) + 3 for node in chunk) <= checks.PYTEST_SHARD_CHARS
+        for chunk in chunks
+    )
+
+    item = {"argv": ["python", "-m", "pytest", "-v", "./test.py"]}
+    argv, preserved = checks._resume_item(item, long_nodes)
+    assert 0 < preserved < len(long_nodes)
+    assert sum(len(argument) + 3 for argument in argv) <= checks.PYTEST_ARGS_CHARS

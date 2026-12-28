@@ -189,12 +189,81 @@ def test_no_synthetic_pytest_count_and_secrets_are_filtered():
     assert "sensitive" not in check_runner._redact("Authorization: Bearer sensitive")
 
 
+def test_abnormal_exit_normalizes_windows_code_and_keeps_pytest_passes(repo):
+    revision = commit(repo)
+    (repo / "pytest").mkdir()
+    (repo / "pytest" / "__init__.py").write_text("", encoding="utf-8")
+    (repo / "pytest" / "__main__.py").write_text(
+        "import sys\n"
+        "print('test_example.py::test_ok PASSED [ 50%]', flush=True)\n"
+        "print('test_example.py::test_killed', flush=True)\n"
+        "sys.exit(-1)\n",
+        encoding="utf-8",
+    )
+    revision = commit(repo)
+    item = {
+        "id": "pytest", "name": "pytest", "requirement": "abnormal",
+        "kind": "test", "argv": [sys.executable, "-m", "pytest", "-q"],
+        "timeout": 20,
+    }
+    result = check_runner.run(str(repo), revision, item, check_runner.describe(item))
+    assert result["abnormal_exit"] is True
+    assert result["status"] == "blocked"
+    assert result["exit_code"] == -1
+    assert "pytest 进程异常终止，退出码 -1" in result["reason"]
+    assert result["passed_cases"] == ["test_example.py::test_ok"]
+
+
+def test_abnormal_exit_distinguishes_pytest_assertions_from_termination():
+    assert check_runner._normalize_exit_code(4294967295) == -1
+    assert check_runner._normalize_exit_code(0xC0000005) == -1073741819
+    argv = ["python", "-m", "pytest"]
+    assert check_runner._abnormal_process_exit(argv, -1, "") is True
+    assert check_runner._abnormal_process_exit(
+        argv, 1, "FAILED test.py::test_one - AssertionError\n1 failed\n",
+    ) is False
+    assert check_runner._abnormal_process_exit(
+        argv, 1, "test.py::test_one PASSED [ 50%]\n",
+    ) is True
+    assert check_runner._abnormal_process_exit(
+        argv, 1, "note: 1 failed job expected in log\n",
+    ) is True
+    assert check_runner._abnormal_process_exit(
+        argv, 1, "1 failed, 2 passed in 0.4s\n",
+    ) is False
+
+
 def test_timeout_and_redaction(repo):
     revision = commit(repo)
     item = python_item("import time; print('api_key=supersecret', flush=True); time.sleep(5)", timeout=1)
     result = check_runner.run(str(repo), revision, item, check_runner.describe(item))
     assert result["status"] == "blocked" and "超时" in result["reason"]
     assert "supersecret" not in result["output"] and "[已隐藏]" in result["output"]
+
+
+def test_pytest_timeout_is_not_reported_as_abnormal_exit(repo):
+    revision = commit(repo)
+    (repo / "pytest").mkdir()
+    (repo / "pytest" / "__init__.py").write_text("", encoding="utf-8")
+    (repo / "pytest" / "__main__.py").write_text(
+        "import time\n"
+        "print('test_example.py::test_ok PASSED [ 50%]', flush=True)\n"
+        "time.sleep(30)\n",
+        encoding="utf-8",
+    )
+    revision = commit(repo)
+    item = {
+        "id": "pytest", "name": "pytest", "requirement": "timeout",
+        "kind": "test", "argv": [sys.executable, "-m", "pytest", "-q"],
+        "timeout": 1,
+    }
+    result = check_runner.run(str(repo), revision, item, check_runner.describe(item))
+    assert result["timed_out"] is True
+    assert result["abnormal_exit"] is False
+    assert result["status"] == "blocked"
+    assert "超时" in result["reason"]
+    assert "异常终止" not in result["reason"]
+    assert result["passed_cases"] == ["test_example.py::test_ok"]
 
 
 def test_rejects_symlinks_in_commit(repo):

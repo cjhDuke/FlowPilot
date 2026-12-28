@@ -395,6 +395,15 @@ def create_app(database, *, start_auto_sync=False):
 
     def shutdown_runtime(target_app):
         target_app.state.shutting_down = True
+        shutdown_workbench = getattr(target_app.state, "shutdown_workbench", None)
+        if callable(shutdown_workbench):
+            try:
+                shutdown_workbench()
+            except Exception:
+                import logging
+                logging.getLogger(__name__).exception(
+                    "Failed to shut down workbench"
+                )
         wb_scheduler = getattr(target_app.state, "workbench_scheduler", None)
         if wb_scheduler is not None:
             try:

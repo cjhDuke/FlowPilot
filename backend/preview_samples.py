@@ -10,10 +10,12 @@ from pathlib import Path
 
 
 MARKER = "conflict-git-tree-ui-v1"
+RESUME_MARKER = "conflict-test-resume-v1"
 REQUIREMENT_SAMPLE_MARKER = "requirement-claim-performance-v1"
 SAMPLE_BATCH = "preview-conflict-batch-001"
 PRIORITY_MARKER = "conflict-priority-queue-v1"
 PRIORITY_BATCH = "preview-conflict-priority-001"
+SAMPLE_RESUME_BATCH = "preview-conflict-resume-batch-001"
 SAMPLE_REQUIREMENTS = (
     (
         "验收样例 1：快速领取并创建 Worktree",
@@ -95,6 +97,7 @@ def _ensure_repo(base: Path, repo: Path, worktrees: Path) -> Path:
     worktrees.mkdir(parents=True, exist_ok=True)
     for number, label in (
         (274, "界面整理"), (280, "冲突排序"), (282, "测试追踪"),
+        (283, "进程异常终止"), (284, "断点续跑"),
         (301, "当前处理对象"), (302, "候选插队对象 A"),
         (303, "候选插队对象 B"), (304, "候选插队对象 C"),
     ):
@@ -327,6 +330,192 @@ def _seed_priority_batch(conn, repo: Path, worktrees: Path, *, now: str) -> None
         )
 
 
+def _resume_triage(number: int) -> dict:
+    if number == 283:
+        reason = (
+            "pytest 进程异常终止，退出码 -1。"
+            "已保留 251 个已通过用例，自动续跑后仍异常终止。"
+        )
+        test = {
+            "file": "pytest",
+            "status": "blocked",
+            "required": True,
+            "abnormal_exit": True,
+            "exit_code": -1,
+            "blocked_kind": "terminated",
+            "baseline": "not_run",
+            "timeout": 1200,
+            "elapsed_seconds": 733,
+            "completed_cases": 251,
+            "selection_reason": "固定交付门禁：执行项目完整测试套件",
+            "reason": reason,
+            "passed_cases": [
+                "backend/tests/test_conflict_checks.py::test_abnormal_exit",
+            ],
+            "attempts": [
+                {
+                    "status": "blocked",
+                    "abnormal_exit": True,
+                    "exit_code": -1,
+                    "timeout": 575,
+                    "elapsed_seconds": 733,
+                    "completed_cases": 251,
+                    "reason": "pytest 进程异常终止，退出码 -1。",
+                    "output": "251 passed, 1 terminated before summary\n(no FAILED lines)",
+                },
+                {
+                    "status": "blocked",
+                    "abnormal_exit": True,
+                    "exit_code": -1,
+                    "timeout": 575,
+                    "elapsed_seconds": 418,
+                    "completed_cases": 0,
+                    "reason": "pytest 进程异常终止，退出码 -1。",
+                    "output": "续跑后进程再次异常终止（合成样例）",
+                },
+            ],
+            "shards": [
+                {"index": 1, "status": "passed", "completed_cases": 100, "exit_code": 0},
+                {"index": 2, "status": "passed", "completed_cases": 100, "exit_code": 0},
+                {
+                    "index": 3, "status": "blocked", "abnormal_exit": True,
+                    "completed_cases": 51, "exit_code": -1,
+                },
+            ],
+            "shard_count": 14,
+            "failures": [],
+        }
+        summary = (
+            "1 项测试进程异常终止，已保留已通过用例。"
+            "1 项阻断，0 项既有相关失败，0 项既有无关失败。"
+        )
+    else:
+        reason = "验证因服务关闭中断，已保存断点，重启后可继续。"
+        test = {
+            "file": "pytest",
+            "status": "blocked",
+            "required": True,
+            "interrupted": True,
+            "blocked_kind": "interrupted",
+            "baseline": "not_run",
+            "timeout": 575,
+            "elapsed_seconds": 96,
+            "completed_cases": 42,
+            "selection_reason": "固定交付门禁：执行项目完整测试套件",
+            "reason": reason,
+            "passed_cases": [
+                "backend/tests/test_conflict_checks.py::test_interruption",
+            ],
+            "attempts": [{
+                "status": "blocked",
+                "interrupted": True,
+                "timeout": 575,
+                "elapsed_seconds": 96,
+                "completed_cases": 42,
+                "reason": reason,
+                "output": "服务关闭，保留已通过用例并保存断点（合成样例）",
+            }],
+            "shard_count": 14,
+            "failures": [],
+        }
+        summary = reason
+    return {
+        "status": "manual",
+        "summary": summary,
+        "planned": 1,
+        "selection_source": "fixed_gate",
+        "selection_scope": "full",
+        "selection_summary": "固定交付门禁：执行项目完整测试套件（合成验收样例）。",
+        "base": "preview-base-001",
+        "conflicts": ["backend/conflict_checks.py"],
+        "tests": [test],
+    }
+
+
+def _seed_resume_samples(conn, repo: Path, worktrees: Path) -> None:
+    conn.execute(
+        """INSERT OR REPLACE INTO wb_conflict_batch(
+               id,repo_root,instruction,status,current_session_id,last_error,
+               created,updated,merge_mode,watch_new_prs,parallel_prepare,
+               last_discovered_at,auto_cleanup_worktree
+           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (
+            SAMPLE_RESUME_BATCH,
+            str(repo.resolve()),
+            "合成验收：进程异常终止与断点续跑",
+            "failed",
+            "preview-conflict-284",
+            "合成样例：全量 pytest 曾异常终止，并在服务关闭后保留断点。",
+            _now(5),
+            _now(),
+            "manual",
+            0,
+            1,
+            "",
+            0,
+        ),
+    )
+    samples = (
+        (
+            "preview-conflict-283", 283, 1, "全量 pytest 异常终止后保留断点",
+            "pytest 进程异常终止，退出码 -1。已保留 251 个已通过用例，自动续跑后仍异常终止。",
+            "异常终止样例：展开提交前测试可核对退出码、已保留用例与基线状态。",
+        ),
+        (
+            "preview-conflict-284", 284, 2, "服务关闭中断后从断点续跑",
+            "验证因服务关闭中断，已保存断点，重启后可继续。",
+            "断点续跑样例：展开提交前测试可核对中断原因、断点用例与基线状态。",
+        ),
+    )
+    for session_id, number, order, title, error, context in samples:
+        branch = f"conflict/pr-{number}"
+        worktree = worktrees / f"pr-{number}"
+        conn.execute(
+            """INSERT OR REPLACE INTO wb_conflict_session(
+                   id,requirement_id,source_kind,batch_id,batch_order,
+                   requirement_title,repo_root,worktree_path,branch,base_branch,
+                   pr_number,pr_head_ref,pr_head_sha,pr_url,pr_title,pr_body,
+                   pr_state,status,last_output,context_summary,created,updated,
+                   cleanup_state,context_mode,last_error
+               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                session_id, f"preview-requirement-{number}", "github_pr",
+                SAMPLE_RESUME_BATCH, order, title, str(repo.resolve()),
+                str(worktree.resolve()), branch, "main", number, branch,
+                f"preview-sha-{number}", "", title,
+                f"合成 PR #{number}，仅用于预览进程异常终止和断点续跑状态。",
+                "open", "failed", context, context, _now(5), _now(1),
+                "retained", "manual_resume" if number == 284 else "", error,
+            ),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO wb_conflict_triage(session_id,report) VALUES(?,?)",
+            (
+                session_id,
+                json.dumps(_resume_triage(number), ensure_ascii=False),
+            ),
+        )
+        conn.execute(
+            """INSERT OR REPLACE INTO wb_conflict_message(
+                   id,session_id,role,content,metadata,created
+               ) VALUES(?,?,?,?,?,?)""",
+            (
+                f"{session_id}-message-1", session_id, "assistant", context,
+                "{}", _now(1),
+            ),
+        )
+        conn.execute(
+            """INSERT OR REPLACE INTO wb_conflict_event(
+                   id,session_id,kind,title,detail,data,created
+               ) VALUES(?,?,?,?,?,?,?)""",
+            (
+                f"{session_id}-event-1", session_id, "progress",
+                "验证中断，已保存断点" if number == 284 else "预览样例已加载",
+                error, "{}", _now(1),
+            ),
+        )
+
+
 def seed(connect, database) -> bool:
     """Seed the isolated preview database once; never runs outside preview mode."""
     if os.environ.get("FLOWPILOT_PREVIEW") != "1":
@@ -352,23 +541,31 @@ def seed(connect, database) -> bool:
                )"""
         )
         requirement_seeded = _seed_requirement_claim_samples(conn, repo, _now())
-        priority_marker = conn.execute(
-            "SELECT 1 FROM preview_sample_state WHERE name=?", (PRIORITY_MARKER,),
-        ).fetchone()
-        if conn.execute(
-            "SELECT 1 FROM preview_sample_state WHERE name=?", (MARKER,),
-        ).fetchone():
-            if priority_marker:
-                if requirement_seeded:
-                    conn.commit()
-                return requirement_seeded
-            _seed_priority_batch(conn, repo, worktrees, now=_now())
-            conn.execute(
-                "INSERT OR REPLACE INTO preview_sample_state(name,seeded_at) VALUES(?,?)",
-                (PRIORITY_MARKER, _now()),
-            )
-            conn.commit()
-            return True
+        seeded_markers = {
+            name: bool(conn.execute(
+                "SELECT 1 FROM preview_sample_state WHERE name=?", (name,),
+            ).fetchone())
+            for name in (MARKER, PRIORITY_MARKER, RESUME_MARKER)
+        }
+        if seeded_markers[MARKER]:
+            changed = requirement_seeded
+            if not seeded_markers[PRIORITY_MARKER]:
+                _seed_priority_batch(conn, repo, worktrees, now=_now())
+                conn.execute(
+                    "INSERT OR REPLACE INTO preview_sample_state(name,seeded_at) VALUES(?,?)",
+                    (PRIORITY_MARKER, _now()),
+                )
+                changed = True
+            if not seeded_markers[RESUME_MARKER]:
+                _seed_resume_samples(conn, repo, worktrees)
+                conn.execute(
+                    "INSERT OR REPLACE INTO preview_sample_state(name,seeded_at) VALUES(?,?)",
+                    (RESUME_MARKER, _now()),
+                )
+                changed = True
+            if changed:
+                conn.commit()
+            return changed
 
         now = _now()
         conn.execute(
@@ -507,11 +704,17 @@ def seed(connect, database) -> bool:
             "INSERT INTO preview_sample_state(name,seeded_at) VALUES(?,?)",
             (MARKER, now),
         )
-        if not priority_marker:
+        if not seeded_markers[PRIORITY_MARKER]:
             _seed_priority_batch(conn, repo, worktrees, now=now)
             conn.execute(
                 "INSERT OR REPLACE INTO preview_sample_state(name,seeded_at) VALUES(?,?)",
                 (PRIORITY_MARKER, now),
+            )
+        if not seeded_markers[RESUME_MARKER]:
+            _seed_resume_samples(conn, repo, worktrees)
+            conn.execute(
+                "INSERT OR REPLACE INTO preview_sample_state(name,seeded_at) VALUES(?,?)",
+                (RESUME_MARKER, now),
             )
         conn.commit()
     return True

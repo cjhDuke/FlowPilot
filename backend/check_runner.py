@@ -31,8 +31,9 @@ _ENV_KEYS = ("PATH", "PATHEXT", "SystemRoot", "WINDIR", "COMSPEC", "HOME", "USER
 
 class _TailCapture:
     """Drain a child pipe continuously while retaining only its last N bytes."""
-    def __init__(self, pipe):
+    def __init__(self, pipe, limit=_OUTPUT_LIMIT):
         self.pipe = pipe
+        self.limit = limit
         self.data = bytearray()
         self.completed = 0
         self.skipped = 0
@@ -78,8 +79,8 @@ class _TailCapture:
                         self.node_names.add(name)
                         self.node_passed_cases.append(name)
             self.data.extend(chunk)
-            if len(self.data) > _OUTPUT_LIMIT:
-                del self.data[:-_OUTPUT_LIMIT]
+            if len(self.data) > self.limit:
+                del self.data[:-self.limit]
 
     def start(self):
         self.thread.start()
@@ -292,12 +293,46 @@ def _remove_temp_tree(target: Path) -> None:
     shutil.rmtree(target, onexc=_retry_writable)
 
 
-def _redact(text):
+def _redact(text, limit=None):
     text = re.sub(r"(?i)(password|passwd|token|secret|api[_-]?key)(\s*[=:]\s*)[^\s,;]+",
                   r"\1\2[已隐藏]", text)
     text = re.sub(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]+", r"\1[已隐藏]", text)
     text = re.sub(r'(?i)(["\'](?:password|secret|token|api[_-]?key)["\']\s*:\s*)["\'][^"\']*["\']', r'\1"[已隐藏]"', text)
-    return text[-_OUTPUT_LIMIT:]
+    return text[-limit:] if limit else text[-_OUTPUT_LIMIT:]
+
+
+def _normalize_exit_code(value):
+    if value is None:
+        return None
+    value = int(value)
+    return value - (1 << 32) if value > 0x7FFFFFFF else value
+
+
+def _pytest_failure_evidence(output):
+    return bool(
+        re.search(r"(?m)^(?:FAILED|ERROR)\s+\S", output)
+        or re.search(
+            r"(?m)^\s*\d+\s+(?:failed|errors?)(?:,\s*\d+\s+\w+)*"
+            r"\s*(?:in\s+[\d.]+s(?: \([\d:]+\))?)?\s*=*\s*$",
+            output,
+        )
+    )
+
+
+def _abnormal_process_exit(argv, exit_code, output):
+    if exit_code is None:
+        return False
+    if exit_code < 0:
+        return True
+    if environment_problem(output):
+        return False
+    if not _is_pytest(argv):
+        return False
+    if exit_code not in (0, 1, 2, 3, 4, 5):
+        return True
+    if exit_code in (1, 2, 3) and not _pytest_failure_evidence(output):
+        return True
+    return False
 
 
 def _test_counts(argv, output):
@@ -348,10 +383,11 @@ def _failure_ids(argv, output):
 
 
 def run(root: str, commit: str, item: dict, description: dict, *, on_process=None,
-        progress=None, cancelled=None) -> dict:
+        progress=None, case_progress=None, cancelled=None, output_limit=None) -> dict:
     start_time = time.monotonic()
     timed_out = False
     interrupted = False
+    abnormal_exit = False
     completed = 0
     skipped = 0
     started, ended = _now(), ""
@@ -414,7 +450,7 @@ def run(root: str, commit: str, item: dict, description: dict, *, on_process=Non
                             sched.register_process(q_id, pid=proc.pid, proc=proc, stop_fn=proc.kill, reliable=True)
                     except Exception:
                         pass
-                    capture = _TailCapture(proc.stdout)
+                    capture = _TailCapture(proc.stdout, limit=output_limit or _OUTPUT_LIMIT)
                     capture.start()
                     deadline = time.monotonic() + item.get("timeout", 60)
                     while proc.poll() is None:
@@ -429,7 +465,15 @@ def run(root: str, commit: str, item: dict, description: dict, *, on_process=Non
                             proc.wait(timeout=min(1, remaining))
                         except subprocess.TimeoutExpired:
                             if progress:
-                                progress(capture.completed, _redact(bytes(capture.data).decode("utf-8", "replace")))
+                                progress(capture.completed, _redact(
+                                    bytes(capture.data).decode("utf-8", "replace"),
+                                    output_limit,
+                                ))
+                            if case_progress:
+                                if _is_node_test(argv) and not capture.node_duplicate:
+                                    case_progress(list(capture.node_passed_cases))
+                                elif _is_pytest(argv):
+                                    case_progress(list(capture.pytest_passed_cases))
                 raw = capture.finish()
                 completed = capture.completed
                 skipped = capture.skipped
@@ -437,14 +481,28 @@ def run(root: str, commit: str, item: dict, description: dict, *, on_process=Non
                     passed_cases = list(capture.node_passed_cases)
                 elif _is_pytest(argv) or (timed_out and not _is_node_test(argv)):
                     passed_cases = list(capture.pytest_passed_cases)
-                output = _redact(raw.decode("utf-8", "replace"))
+                output = _redact(raw.decode("utf-8", "replace"), output_limit)
                 if item.get("kind") == "test":
                     completed = max(completed, _test_counts(argv, output) or 0)
-                exit_code = proc.returncode
+                exit_code = _normalize_exit_code(proc.returncode)
+                abnormal_exit = (
+                    not interrupted and not timed_out
+                    and _abnormal_process_exit(argv, exit_code, output)
+                )
                 if interrupted:
                     status, reason = "blocked", "验证已停止，已终止整个进程树。"
                 elif timed_out:
                     status, reason = "blocked", "检查超时，已终止整个进程树。"
+                elif abnormal_exit:
+                    runner = "pytest" if _is_pytest(argv) else (
+                        "Node 测试" if _is_node_test(argv) else "检查"
+                    )
+                    label = (
+                        f"{runner} 进程异常终止"
+                        if runner != "检查" else "检查进程异常终止"
+                    )
+                    status = "blocked"
+                    reason = f"{label}，退出码 {exit_code}。"
                 elif exit_code != 0:
                     if item.get("kind") == "test" and "pytest" in " ".join(argv) and exit_code == 5:
                         status, reason = "blocked", "pytest 未收集到测试用例。"
@@ -486,6 +544,7 @@ def run(root: str, commit: str, item: dict, description: dict, *, on_process=Non
         ended = _now()
     return {"status": status, "reason": reason, "output": output,
             "timed_out": timed_out, "completed_cases": completed,
+            "abnormal_exit": abnormal_exit, "interrupted": interrupted,
             "elapsed_seconds": round(time.monotonic() - start_time, 2),
             "exit_code": exit_code, "runtime": runtime, "started": started, "ended": ended,
             "cwd": cwd, "failures": failures, "no_tests": no_tests,

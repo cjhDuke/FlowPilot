@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 
 import check_runner
 import cli_agents
+import conflict_checks
 import conflict_cli_workspace
 import conflict_lease
 import conflict_preview
@@ -143,6 +144,37 @@ def _stop_processes(state):
                 pass
 
 
+def _shutdown_error(exc):
+    return "cannot schedule new futures after interpreter shutdown" in str(exc or "").lower()
+
+
+def shutdown():
+    """Stop active validation while keeping its persisted checkpoint for resume."""
+    processes = []
+    with _ACTIVE_LOCK:
+        for state in _ACTIVE_RUNS.values():
+            state["shutdown"] = True
+            state["cancelled"] = True
+            stop = state.get("stop")
+            if stop is not None:
+                try:
+                    stop.set()
+                except Exception:
+                    pass
+            processes.extend(state.get("processes") or ())
+            if state.get("proc") is not None:
+                processes.append(state["proc"])
+    for proc in processes:
+        try:
+            if not hasattr(proc, "poll") or proc.poll() is None:
+                proc.terminate()
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
 def _require_auto_tests(report):
     if ((report.get("selection_tree") and report["selection_tree"] != report.get("tree"))
             or (report.get("selection_base") and report["selection_base"] != report.get("base"))):
@@ -195,11 +227,17 @@ def _require_auto_tests(report):
 def _repairable(report):
     if report.get("selection_error") or report.get("status") not in ("failed", "manual"):
         return False
-    return bool(report.get("logic_issue")) or any(
-        test.get("status") in ("failed", "blocked", "deferred")
-        or bool(test.get("timed_out"))
-        for test in report.get("tests") or []
-    )
+    if report.get("logic_issue"):
+        return True
+    for test in report.get("tests") or []:
+        if test.get("status") in ("failed", "deferred"):
+            return True
+        if test.get("status") == "blocked" and not (
+                test.get("abnormal_exit") or test.get("interrupted")):
+            return True
+        if test.get("timed_out") and not test.get("abnormal_exit"):
+            return True
+    return False
 
 
 def _failure_list(report, kinds):
@@ -3471,14 +3509,33 @@ def _merge_pr(conn, s, lease, method="merge", *, automatic=False):
     }
 
 
+def _resumable_verification(report):
+    if not report or report.get("committed") or not report.get("tree"):
+        return False
+    return any(
+        test.get("status") in ("pending", "queued", "running")
+        or (test.get("status") == "blocked" and (
+            test.get("abnormal_exit") or test.get("timed_out")
+            or test.get("interrupted")
+        ))
+        for test in report.get("tests") or []
+    )
+
+
 def _restart_checkpoint(db, session):
     """Only a previously dispatched, interrupted batch turn may be replayed."""
     if (not session.get("batch_id") or session.get("archived") or not session.get("turn_claimed")
-            or session["status"] not in ("running", "queued")
+            or session["status"] not in ("running", "queued", "failed")
             or session.get("pr_state") == "merged"
             or session.get("repo_lock_phase") not in ("", "冲突处理")
             or _repo_conflict_owner(db, session["repo_root"], exclude_id=session["id"])):
         return None
+    if session["status"] == "failed":
+        if not session.get("worktree_path"):
+            return None
+        report = triage.load(db, session["id"], session["repo_root"])
+        if not _resumable_verification(report):
+            return None
     batch = db.execute(
         """SELECT instruction FROM wb_conflict_batch WHERE id=? AND current_session_id=?
            AND status IN ('processing','queued')""", (session["batch_id"], session["id"]),
@@ -3489,7 +3546,7 @@ def _restart_checkpoint(db, session):
         """SELECT status,cancel_requested FROM wb_queue WHERE kind='conflict_agent' AND item_id=?
            ORDER BY created DESC,rowid DESC LIMIT 1""", (session["id"],),
     ).fetchone()
-    if not job or job[0] != "interrupted" or job[1]:
+    if not job or job[0] not in ("interrupted", "failed", "completed") or job[1]:
         return None
     if db.execute(
         """SELECT 1 FROM wb_queue WHERE repository_id=? AND exclusive_write=1 AND status IN
@@ -3781,6 +3838,7 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
         def runner():
             nonlocal s, wt, tip, resume
             resync = False
+            report = None
             def persist_live_event(event):
                 try:
                     with connect() as live_db:
@@ -3889,6 +3947,10 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                     def is_cancelled():
                         with _ACTIVE_LOCK:
                             return bool(_ACTIVE_RUNS.get(session_id, {}).get("cancelled"))
+
+                    def is_shutdown():
+                        with _ACTIVE_LOCK:
+                            return bool(_ACTIVE_RUNS.get(session_id, {}).get("shutdown"))
 
                     def full_tests_requested(*reports):
                         texts = [
@@ -4001,6 +4063,7 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                                 triage.verify(s, unchanged, select_optional=True,
                                               event=lambda title, detail: record_test(unchanged, title, detail),
                                               on_process=on_process, cancelled=is_cancelled,
+                                              shutting_down=is_shutdown,
                                               prefer_repair=bool(s.get("batch_id")),
                                               repair_attempts=0,
                                               fixed_gate=True, compare_baseline=False)
@@ -4197,6 +4260,7 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                                             repair_attempts=attempt,
                                             event=test_event, on_process=on_process,
                                             cancelled=is_cancelled,
+                                            shutting_down=is_shutdown,
                                             fixed_gate=True, compare_baseline=False,
                                         )
                                         _require_auto_tests(report)
@@ -4204,6 +4268,12 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                                             record_followups(report)
                                         break
                                     except (RuntimeError, git_tree.GitError) as verification_error:
+                                        if (isinstance(
+                                                verification_error,
+                                                conflict_checks.VerificationInterrupted,
+                                        ) or _shutdown_error(verification_error)):
+                                            triage.save(db, session_id, report)
+                                            raise
                                         if report.get("selection_error"):
                                             triage.save(db, session_id, report)
                                             raise verification_error
@@ -4411,6 +4481,18 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                     except _VersionChanged:
                         raise
                     except Exception as exc:
+                        if (isinstance(exc, conflict_checks.VerificationInterrupted)
+                                or _shutdown_error(exc)):
+                            try:
+                                triage.save(db, session_id, report)
+                            except Exception:
+                                pass
+                            _add_event(
+                                db, session_id, "progress", "验证中断，已保存断点",
+                                str(exc)[:800], commit=False,
+                            )
+                            db.commit()
+                            return
                         if is_cancelled():
                             return
                         db.execute(
@@ -4433,6 +4515,23 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                     cancelled = bool(
                         _ACTIVE_RUNS.get(session_id, {}).get("cancelled")
                     )
+                interrupted = (
+                    isinstance(exc, conflict_checks.VerificationInterrupted)
+                    or _shutdown_error(exc)
+                )
+                if interrupted:
+                    try:
+                        with connect() as db:
+                            if isinstance(report, dict):
+                                triage.save(db, session_id, report)
+                            _add_event(
+                                db, session_id, "progress", "验证中断，已保存断点",
+                                str(exc)[:800], commit=False,
+                            )
+                            db.commit()
+                    except Exception:
+                        pass
+                    return
                 if not cancelled:
                     try:
                         with connect() as db:

@@ -9,6 +9,7 @@ import conflict_agent as ca
 import conflict_recovery as recovery
 import conflict_repo_lock as lock
 import conflict_test_policy as policy
+import conflict_test_triage as triage
 import scheduler
 import sqlite_runtime
 from test_conflict_checks import _execute
@@ -259,6 +260,72 @@ def test_restart_only_replays_current_interrupted_job(tmp_path):
         conn.execute("UPDATE wb_queue SET status='interrupted'")
         conn.execute("UPDATE wb_conflict_batch SET status='paused'")
         assert ca._restart_checkpoint(conn, row) is None
+
+
+def test_restart_replays_failed_verification_checkpoint(tmp_path, monkeypatch):
+    path = tmp_path / "queue.db"
+    scheduler.init_scheduler_tables(path)
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    with sqlite_runtime.connect(path) as conn:
+        ca._init(conn)
+        _batch(conn, "batch", str(tmp_path), "sid")
+        _session(
+            conn, "sid", batch_id="batch", order=1, pr_number=7,
+            repo_root=str(tmp_path), status="failed",
+        )
+        conn.execute(
+            "UPDATE wb_conflict_session SET turn_claimed=1,worktree_path=?,pr_head_sha='head' "
+            "WHERE id='sid'", (str(worktree),),
+        )
+        conn.execute(
+            """INSERT INTO wb_queue (id,kind,item_id,status,created,repository_id,exclusive_write)
+               VALUES ('q','conflict_agent','sid','interrupted','now',?,1)""",
+            (str(tmp_path),),
+        )
+        triage.save(conn, "sid", {
+            "resolved": True, "tree": "tree", "head": "head", "base": "base",
+            "committed": False,
+            "tests": [{
+                "file": "pytest", "status": "blocked", "abnormal_exit": True,
+                "passed_cases": ["test.py::a"], "failures": [],
+            }],
+        })
+        row = dict(conn.execute("SELECT * FROM wb_conflict_session").fetchone())
+        monkeypatch.setattr(ca, "_check_workspace", lambda *args, **kwargs: "head")
+        monkeypatch.setattr(triage, "_paths", lambda *args, **kwargs: set())
+        monkeypatch.setattr(triage, "_git", lambda *args, **kwargs: "tree")
+        assert ca._restart_checkpoint(conn, row) == ""
+        conn.execute("UPDATE wb_queue SET status='completed'")
+        assert ca._restart_checkpoint(conn, row) == ""
+        conn.execute("UPDATE wb_queue SET status='failed'")
+        assert ca._restart_checkpoint(conn, row) == ""
+
+        triage.save(conn, "sid", {
+            **triage.load(conn, "sid", str(tmp_path)),
+            "tests": [{
+                "file": "pytest", "status": "blocked",
+                "blocked_kind": "environment", "reason": "缺少依赖", "failures": [],
+            }],
+        })
+        assert ca._restart_checkpoint(conn, row) is None
+
+
+def test_shutdown_marks_active_validation_cancelled_and_terminates_processes(monkeypatch):
+    fires = []
+    proc = SimpleNamespace(
+        poll=lambda: None,
+        terminate=lambda: fires.append("terminate"),
+    )
+    state = {
+        "proc": proc, "processes": [], "cancelled": False, "shutdown": False,
+        "stop": SimpleNamespace(set=lambda: fires.append("stop")),
+    }
+    monkeypatch.setitem(ca._ACTIVE_RUNS, "shutdown-test", state)
+    ca.shutdown()
+    assert state["cancelled"] is True and state["shutdown"] is True
+    assert "stop" in fires and "terminate" in fires
+
 
 def test_network_retry_and_correctable_edit_keep_isolated_copy(monkeypatch, tmp_path):
     from contextlib import contextmanager
