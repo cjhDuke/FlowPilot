@@ -20,7 +20,7 @@ def create_mcp_config(executor_id: str, database: str, agent_id: str, turn_messa
     backend_dir = str(Path(__file__).resolve().parent.parent)
     python_exe = sys.executable
     server_args = [
-        "-m", "harness.mcp_bridge",
+        "-P", "-X", "utf8", "-m", "harness.mcp_bridge",
         "--db", str(database),
         "--agent-id", agent_id,
         "--turn-id", turn_message_id,
@@ -42,7 +42,7 @@ def create_mcp_config(executor_id: str, database: str, agent_id: str, turn_messa
         os_close(fd)
         with open(cfg_path, "w", encoding="utf-8") as f:
             json.dump(mcp_server_def, f, ensure_ascii=False, default=str)
-        return cfg_path, ["--mcp-config", cfg_path]
+        return cfg_path, ["--mcp-config", cfg_path, "--allowedTools", "mcp__flowpilot"]
     elif "codex" in exec_lower:
         return (None, ["-c", f'mcp_servers.flowpilot.command={json.dumps(python_exe, default=str)}', "-c", f'mcp_servers.flowpilot.args={json.dumps(server_args, default=str)}'])
     else:

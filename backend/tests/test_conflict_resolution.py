@@ -49,7 +49,7 @@ def test_create_mcp_config_accepts_path_database(tmp_path):
         server = config["mcpServers"]["flowpilot"]
         assert server["command"] == sys.executable
         assert server["args"] == [
-            "-m", "harness.mcp_bridge",
+            "-P", "-X", "utf8", "-m", "harness.mcp_bridge",
             "--db", str(Path("C:/tmp/test.db")),
             "--agent-id", "a1", "--turn-id", "m1",
         ]
@@ -1678,6 +1678,55 @@ def test_conflict_run_rejects_changed_branch_and_local_edits(tmp_path):
     _git(worktree, "commit", "-am", "local changes")
     assert client.post(url, json={}).status_code == 409
 
+def test_conflict_switch_cli_resets_settings_and_filters_non_cli(tmp_path, monkeypatch):
+    client = _client(tmp_path)
+    url = "/api/workbench/conflict-agents/config"
+    assert client.put(url, json={"cli_id": "codex", "model": "custom-model", "reasoning_effort": "xhigh",
+                                 "provider_mode": "third_party", "provider_id": "custom"}).is_success
+    catalog = {item["id"]: item for item in client.get(url).json()["clis"]}
+    assert "offline" not in catalog and "aliyun" not in catalog
+    assert catalog["flowpilot-deepseek"]["default_model"] == "deepseek-v4.1-flash"
+    assert catalog["flowpilot-deepseek"]["official_provider_name"]
+    for invalid in ({"cli_id": "offline"}, {"cli_id": "missing"}, {"cli_id": "claude", "reasoning_effort": "xhigh"},
+                    {"cli_id": "cursor", "provider_mode": "third_party"}):
+        assert client.put(url, json=invalid).status_code == 422
+    updated = client.put(url, json={"cli_id": "opencode"}).json()["config"]
+    assert updated["provider_mode"] == "official"
+    assert updated["model"] == updated["reasoning_effort"] == ""
+    with client.app.state.connect() as conn:
+        cfg = dict(updated, api_key_cipher=b"test", api_base_url="https://example.test")
+        monkeypatch.setattr(conflict_agent.key_store, "unprotect_secret", lambda *args: "fake-key")
+        assert conflict_agent._build_env_overrides(conn, "opencode", cfg) == {}
+        cfg.update(provider_mode="third_party", provider_id="custom")
+        assert conflict_agent._build_env_overrides(conn, "opencode", cfg) == {
+            "OPENAI_BASE_URL": "https://example.test", "OPENAI_API_KEY": "fake-key",
+        }
+        body = conflict_agent.BatchCreateBody(cli_id="claude")
+        assert conflict_agent._cli_selection(conn, body, cfg)["provider_mode"] == "official"
+
+
+def test_conflict_provider_is_bound_to_one_cli_preset(tmp_path, monkeypatch):
+    client = _client(tmp_path)
+    with client.app.state.connect() as conn:
+        for executor in ("claude@first", "claude@second", "opencode@third"):
+            conn.execute(
+                """INSERT INTO wb_main_agent_rule(kind,executor_id,base_executor_id,api_mode,api_base_url,updated)
+                   VALUES('cli',?,?,'custom',?,'')""",
+                (executor, executor.split("@")[0], "https://" + executor.split("@")[1] + ".example.test"),
+            )
+        choices = main_agents.cli_provider_choices(conn)
+        assert len({item["id"] for item in choices}) == 3
+        cfg = {"provider_mode": "third_party", "provider_id": "rule:claude@second"}
+        assert conflict_agent._build_env_overrides(conn, "claude", cfg) == {
+            "ANTHROPIC_BASE_URL": "https://second.example.test",
+        }
+        with pytest.raises(conflict_agent.HTTPException, match="唯一匹配"):
+            conflict_agent._build_env_overrides(conn, "opencode", cfg)
+        cfg["provider_id"] = "main-agent"
+        with pytest.raises(conflict_agent.HTTPException, match="唯一匹配"):
+            conflict_agent._build_env_overrides(conn, "claude", cfg)
+
+
 def test_conflict_models_follow_harness_catalog_and_preserve_saved_ids(tmp_path, monkeypatch):
     monkeypatch.setattr(conflict_agent.cli_agents, "_LIVE_MODEL_CACHE", {})
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
@@ -1782,10 +1831,12 @@ def test_remote_pr_batch_creates_dedicated_worktree_and_lists_session(tmp_path_f
 
     response = client.post("/api/workbench/conflict-agents/batches", json={
         "repo": str(root), "pr_numbers": [7], "instruction": "按 PR 说明处理",
+        "cli_id": "opencode", "model": "demo/review",
     })
     assert response.status_code == 202, response.text
     data = response.json()
     session = data["sessions"][0]
+    assert (session["cli_id"], session["model"]) == ("opencode", "demo/review")
     assert session["source_kind"] == "github_pr"
     assert session["pr_number"] == 7 and session["pr_head_ref"] == "feature/remote-7"
     assert session["pr_head_repo"] == "me/repo" and session["base_remote"] == "upstream"

@@ -220,7 +220,7 @@ def _reply_locked(connect, agent_id: str, body: SideChatRequest, cancelled: Even
     metadata = outcome.metadata if isinstance(outcome.metadata, dict) else {}
     if metadata.get("timed_out"):
         raise HTTPException(504, "侧边聊天执行超时。")
-    if not outcome.ok and not outcome.text:
+    if not outcome.ok:
         raise HTTPException(
             502,
             f"侧边聊天失败：{main_agents._redact(outcome.error or 'CLI 执行失败')}",

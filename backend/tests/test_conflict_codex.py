@@ -20,7 +20,7 @@ def invoke(monkeypatch, tmp_path):
     monkeypatch.setattr(cli, "codex_adapter", SimpleNamespace(executable=lambda: "codex"))
     monkeypatch.setattr(cli_runner, "snapshot_worktree_status", lambda path: {})
 
-    def run(*events, code=0, stderr="", actor="conflict_agent", timeout=False, **kwargs):
+    def run(*events, code=0, stderr="", actor="conflict_agent", timeout=False, executor="codex", **kwargs):
         args = []
 
         def wait(**options):
@@ -36,12 +36,35 @@ def invoke(monkeypatch, tmp_path):
             ))
 
         monkeypatch.setattr(cli, "managed_process", process)
+        monkeypatch.setattr(cli.shutil, "which", lambda name: name)
         result = cli_runner.run_cli_harness(
-            "codex", "task", "turn", actor, "codex", "处理", str(tmp_path),
+            executor, "task", "turn", actor, executor, "处理", str(tmp_path),
             include_codex_stderr=True, **kwargs,
         )
         return result, args
     return run
+
+
+def test_non_codex_conflict_stream_and_readonly_selection(invoke):
+    msg = {"type": "assistant", "message": {"content": "部分结果"}}
+    failed, _ = invoke(msg, {"type": "result", "subtype": "error_max_turns", "errors": ["达到上限"]}, executor="claude")
+    assert not failed.ok and "达到上限" in failed.error
+    incomplete, _ = invoke(msg, executor="claude")
+    assert not incomplete.ok and "result" in incomplete.error
+    final = {"type": "result", "result": "完成", "session_id": "session"}
+    writable, args = invoke(msg, final, executor="claude")
+    assert writable.ok and writable.text == "完成" and writable.metadata["external_session_id"] == "session"
+    assert "--no-session-persistence" not in args and "--dangerously-skip-permissions" not in args
+    readonly, args = invoke(final, mode="readonly", executor="claude")
+    assert readonly.ok and "--no-session-persistence" in args and "--tools" in args
+    selected, args = invoke({"type": "text", "part": {"type": "text", "text": "选测清单"}, "sessionID": "ses"},
+                            mode="readonly", executor="opencode")
+    assert selected.ok and selected.text == "选测清单" and selected.metadata["external_session_id"] == "ses"
+    assert "--agent" in args and "plan" in args
+    error, _ = invoke({"type": "error", "error": {"data": {"message": "渠道异常"}}}, executor="opencode")
+    assert not error.ok and "渠道异常" in error.error
+    empty, _ = invoke(executor="qwen")
+    assert not empty.ok
 
 
 @pytest.mark.parametrize("event", [

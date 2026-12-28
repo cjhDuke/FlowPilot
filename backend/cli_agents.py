@@ -38,12 +38,14 @@ BUILTIN_AGENTS = [
         "supports_third_party_api": True,
         "api_env_map": {"api_key": "FP_DS_KEY", "base_url": "FP_DS_URL"},
         "default_model": "deepseek-v4.1-flash", "reasoning_efforts": ["low", "high", "max"],
+        "official_provider_name": "百炼 · 使用已绑定密钥",
         "default_strengths": {"coding": 4, "research": 5, "review": 4},
         "default_roles": ["research", "coding", "review"],
         "description": "使用已保存的百炼 DeepSeek 渠道，仅访问绑定工作树，不运行终端命令。",
     },
     {
         "id": "codex",
+        "resume_flag": "resume",
         "supports_third_party_api": True, "api_env_map": {"api_key": "OPENAI_API_KEY", "base_url": "OPENAI_BASE_URL"},
         "default_model": "",
         "reasoning_efforts": ["low", "medium", "high", "xhigh"],
@@ -63,6 +65,7 @@ BUILTIN_AGENTS = [
     },
     {
         "id": "claude",
+        "resume_flag": "--resume",
         "supports_third_party_api": True, "api_env_map": {"api_key": "ANTHROPIC_API_KEY", "base_url": "ANTHROPIC_BASE_URL"},
         "default_model": "",
         "reasoning_efforts": ["low", "medium", "high", "max"],
@@ -73,7 +76,7 @@ BUILTIN_AGENTS = [
         "version_args": ["--version"],
         "primary": True,
         "exec_args": ["-p", "--permission-mode", "acceptEdits", "--no-session-persistence"],
-        "readonly_args": ["-p", "--allowedTools", "Read,Grep,Glob", "--no-session-persistence", "--max-turns", "6"],
+        "readonly_args": ["-p", "--tools", "Read,Grep,Glob", "--allowedTools", "Read,Grep,Glob", "--no-session-persistence", "--max-turns", "6"],
         "input_mode": "stdin",
         "default_strengths": {"planning": 5, "review": 5, "coding": 5, "backend": 5, "frontend": 4, "research": 5, "bugfix": 4, "testing": 4},
         "default_roles": ["planning", "review", "research", "coding"],
@@ -92,7 +95,7 @@ BUILTIN_AGENTS = [
         "binary": "agy",
         "version_args": ["--version"],
         "primary": True,
-        "exec_args": ["-p", "{prompt}", "--mode", "accept-edits", "--dangerously-skip-permissions"],
+        "exec_args": ["-p", "{prompt}", "--mode", "accept-edits", "--sandbox"],
         "readonly_args": ["-p", "{prompt}", "--mode", "plan", "--sandbox"],
         "input_mode": "arg",
         "default_strengths": {"frontend": 5, "research": 5, "planning": 4, "coding": 4, "review": 4, "backend": 3, "testing": 4, "bugfix": 3},
@@ -112,7 +115,7 @@ BUILTIN_AGENTS = [
         "version_args": ["--version"],
         "primary": False,
         "exec_args": ["--yes-always", "--no-auto-commits", "--message", "{prompt}"],
-        "readonly_args": ["--yes-always", "--no-auto-commits", "--message", "{prompt}"],
+        "readonly_args": ["--chat-mode", "ask", "--no-auto-commits", "--message", "{prompt}"],
         "input_mode": "arg",
         "default_strengths": {"coding": 3, "research": 3, "review": 3},
         "default_roles": ["coding"],
@@ -121,6 +124,7 @@ BUILTIN_AGENTS = [
     },
     {
         "id": "opencode",
+        "resume_flag": "--session",
         "supports_third_party_api": True, "api_env_map": {"api_key": "OPENAI_API_KEY", "base_url": "OPENAI_BASE_URL"},
         "default_model": "",
         "reasoning_efforts": [],
@@ -131,7 +135,7 @@ BUILTIN_AGENTS = [
         "version_args": ["--version"],
         "primary": False,
         "exec_args": ["run", "{prompt}"],
-        "readonly_args": ["run", "{prompt}"],
+        "readonly_args": ["run", "--agent", "plan", "{prompt}"],
         "input_mode": "arg",
         "default_strengths": {"coding": 3, "research": 3, "review": 3},
         "default_roles": ["coding"],
@@ -406,6 +410,7 @@ def upsert_agent_profile(conn, agent_id: str, payload: dict) -> dict:
         "strengths": {"coding": 3, "research": 3, "review": 3},
         "preferred_roles": ["coding"],
         "model_override": "",
+        "reasoning_effort": "",
         "cost_tier": "standard",
         "notes": "",
         "last_test_ok": None,
@@ -488,6 +493,10 @@ def upsert_agent_profile(conn, agent_id: str, payload: dict) -> dict:
     )
     conn.commit()
     return current
+
+
+def supports_cli_resume(executor: str) -> bool:
+    return any(item["id"] == executor and item.get("resume_flag") for item in BUILTIN_AGENTS)
 
 
 def is_valid_executor(executor: str, conn=None) -> bool:
@@ -830,8 +839,6 @@ def discover_cli_models(
 def build_cli_env_overrides(agent_id: str, *, api_key: str = "", base_url: str = "", protocol: str = "") -> dict[str, str]:
     agent = next((b for b in BUILTIN_AGENTS if b["id"] == agent_id), {})
     env_map = agent.get("api_env_map") or {"api_key": "OPENAI_API_KEY", "base_url": "OPENAI_BASE_URL"}
-    if protocol.lower() == "openai" and agent_id not in ("codex", "agy", "claude", "flowpilot-deepseek"):
-        env_map = {"api_key": "ANTHROPIC_API_KEY", "base_url": "ANTHROPIC_BASE_URL"}
     result = {}
     if api_key.strip() and env_map.get("api_key"):
         result[env_map["api_key"]] = api_key.strip()
@@ -964,6 +971,7 @@ def list_agents(
                 "supports_third_party_api": bool(b.get("supports_third_party_api", True)),
                 "api_env_map": b.get("api_env_map", {"api_key": "OPENAI_API_KEY", "base_url": "OPENAI_BASE_URL"}),
                 "default_model": str(b.get("default_model") or ""),
+                "official_provider_name": b.get("official_provider_name", ""),
                 "reasoning_efforts": list(b.get("reasoning_efforts") or []),
                 "supports_reasoning_effort": bool(b.get("reasoning_efforts")),
                 "reasoning_mode": str(b.get("reasoning_mode") or ""),
@@ -1235,8 +1243,11 @@ def test_cli_agent(conn, agent_id: str, timeout: int = 30, *, model="", reasonin
             on_output=on_out,
         )
         elapsed_ms = int((time.time() - start_t) * 1000)
-        stdout_txt = res.get("stdout", "")
-        excerpt = stdout_txt.strip()[:200] or "OK"
+        if not res.get("ok", True) or res.get("exit_code", 0) != 0:
+            raise ValueError(res.get("error") or "CLI 试跑失败。")
+        excerpt = str(res.get("text") or res.get("stdout") or "").strip()[:200]
+        if not excerpt:
+            raise ValueError("CLI 试跑未返回文本。")
 
         if conn is not None:
             upsert_agent_profile(conn, agent_id, {
@@ -1266,7 +1277,7 @@ def test_cli_agent(conn, agent_id: str, timeout: int = 30, *, model="", reasonin
 
 def build_cli_args(agent_def: dict, prompt: str, cwd: str, *, mode: str = "code", model: str = "", reasoning_effort: str = "", extra_args: list[str] | None = None, resume_session_id: str = "") -> list[str]:
     template = agent_def.get("readonly_args", agent_def.get("exec_args", [])) if mode == "readonly" else agent_def.get("exec_args", [])
-    args = [str(arg).replace("{prompt}", prompt).replace("{cwd}", cwd) for arg in template]
+    args = [str(arg) for arg in template]
 
     def has_option(flag: str) -> bool:
         return any(arg == flag or str(arg).startswith(flag + "=") for arg in [*args, *(extra_args or [])])
@@ -1320,16 +1331,18 @@ def build_cli_args(agent_def: dict, prompt: str, cwd: str, *, mode: str = "code"
         elif agent_def.get("reasoning_mode") in ("claude_effort", "agy_effort") or agent_def.get("id") in ("claude", "agy"):
             args.extend(["--effort", effort])
 
+    # Substitute user content last so literal placeholders in a task stay intact.
+    args = [arg.replace("{cwd}", cwd).replace("{prompt}", prompt) for arg in args]
     if extra_args:
         if agent_def.get("id") == "codex" and args and args[-1] == "-":
             args[-1:-1] = extra_args
         else:
             args.extend(extra_args)
     if resume_session_id:
-        if agent_def.get("id") == "claude":
-            args.extend(["--resume", resume_session_id])
-        elif agent_def.get("id") == "codex" and args and args[0] == "exec":
+        if agent_def.get("id") == "codex" and args and args[0] == "exec":
             args = ["exec", "resume", resume_session_id, *args[1:]]
+        elif agent_def.get("resume_flag"):
+            args.extend([agent_def["resume_flag"], resume_session_id])
     return args
 
 
@@ -2321,7 +2334,7 @@ def _is_error_result(obj: dict) -> bool:
         return True
     subtype = str(obj.get("subtype") or "").lower()
     status = str(obj.get("status") or "").lower()
-    if subtype in ("error", "failed", "failure") or status in ("error", "failed", "failure"):
+    if subtype.startswith("error_") or subtype in ("error", "failed", "failure") or status in ("error", "failed", "failure"):
         return True
     data = obj.get("data")
     if isinstance(data, dict) and (data.get("is_error") or data.get("isError")):
@@ -2371,11 +2384,17 @@ def _result_text_from_object(obj: dict) -> str:
 
 
 def _error_message_from_object(obj: dict, fallback: str = "") -> str:
+    if isinstance(obj.get("errors"), list) and obj["errors"]:
+        return str(obj["errors"][0])
     nested = obj.get("error")
     if isinstance(nested, dict):
         message = _first_text(nested, ("message", "detail", "reason", "error", "text"))
         if message:
             return message
+        if isinstance(nested.get("data"), dict):
+            message = _first_text(nested["data"], ("message", "detail", "reason"))
+            if message:
+                return message
     elif nested:
         message = _safe_text_value(nested)
         if message:
@@ -3256,6 +3275,7 @@ def execute_cli_agent(
     include_codex_stderr: bool = False,
     conflict_codex: bool = False,
     idle_timeout: int | None = None,
+    persist_session: bool = False,
 ) -> dict:
     """Execute a CLI agent supporting streaming output, readonly mode, and process callbacks."""
     agent_def = None
@@ -3305,6 +3325,8 @@ def execute_cli_agent(
             agent_def, actual_prompt, cwd, mode=mode, model=model, reasoning_effort=reasoning_effort,
             extra_args=extra_args, resume_session_id="" if scoped else resume_session_id,
         )
+        if executor == "claude" and (persist_session or resume_session_id):
+            rendered_args.remove("--no-session-persistence")
         if scoped:
             # Approval is a root option. Sandbox belongs to exec, not resume.
             if resume_session_id:
@@ -3511,6 +3533,8 @@ def execute_cli_agent(
         emit_codex_stderr_once(full_stderr)
         suffix = f"\nstderr 尾段:\n{stderr_tail}" if stderr_tail else ""
         raise ValueError(f"{agent_name} 执行失败: {reason}{suffix}")
+    if executor == "claude" and parsed_output.get("structured") and not completed:
+        raise ValueError("Claude 未返回最终 result 事件，执行可能已中断。")
     if executor == "codex" and not parsed_output.get("structured"):
         emit_codex_stderr_once(full_stderr)
 

@@ -1,6 +1,7 @@
 ﻿param(
     [int]$Port = 0,
     [string]$Database = "",
+    [switch]$CliSamples,
     [switch]$DryRun
 )
 $ErrorActionPreference = "Stop"
@@ -31,6 +32,10 @@ if (-not (Test-Path $python)) {
     $python = "python"
 }
 $resolverArgs = @((Join-Path $repoRoot "backend\runtime_isolation.py"), "--json")
+if ($CliSamples) {
+    if ($Database) { throw 'CLI samples require a new isolated database.' }
+    $Database = Join-Path $repoRoot ("data\worktrees\cli-samples-" + [guid]::NewGuid().ToString('N') + ".sqlite3")
+}
 if (-not [string]::IsNullOrWhiteSpace($Database)) {
     $resolverArgs += @("--database", $Database)
 }
@@ -75,6 +80,11 @@ if ($dbParent -and -not (Test-Path $dbParent)) {
     New-Item -ItemType Directory -Force -Path $dbParent | Out-Null
 }
 $env:FLOWPILOT_DB = $dbPath
+if ($CliSamples) {
+    $env:FLOWPILOT_GITHUB_AUTO_SYNC = "0"
+    & $python -I -B -X utf8 (Join-Path $PSScriptRoot 'cli_samples.py') --seed $dbPath
+    if ($LASTEXITCODE) { throw 'Could not initialize isolated CLI samples.' }
+}
 
 Write-Host "Task preview: npm run build, then open http://127.0.0.1:$Port/workbench/" -ForegroundColor Yellow
 Write-Host "Press Ctrl+C to stop." -ForegroundColor Yellow

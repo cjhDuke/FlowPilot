@@ -392,6 +392,7 @@ def run_cli_harness(
             resume_session_id=resume_session_id,
             include_codex_stderr=include_codex_stderr,
             **({"idle_timeout": 600} if actor == "conflict_agent" and mode == "code" and timeout is None else {}),
+            **({"persist_session": True} if actor == "conflict_agent" and mode == "code" and executor_id == "claude" else {}),
             **codex_options,
         )
     except Exception as e:
@@ -447,8 +448,8 @@ def run_cli_harness(
     raw_diffs = diff_worktree_snapshots(before_snap, after_snap)
     file_changes = [{"path": d["path"], "status": d["status"]} for d in raw_diffs]
 
-    ok = bool(res.get("ok", True))
     exit_code = res.get("exit_code", 0)
+    ok = bool(res.get("ok", True)) and exit_code == 0
     stdout_val = str(res.get("stdout") or "")
     raw_stdout = res.get("raw_stdout")
     if raw_stdout is None:
@@ -483,13 +484,20 @@ def run_cli_harness(
     else:
         text = str(res.get("text") or stdout_val).strip()
 
+    error = res.get("error", "")
+    if parsed_output and parsed_output.get("errors"):
+        ok = False
+        error = error or parsed_output["errors"][0]
+    if actor == "conflict_agent" and ok and not text and not file_changes and executor_id != "codex":
+        ok = False
+        error = "CLI 未返回文本或文件变更。"
     commands = _commands_from_events(structured_events)
     _emit_unstreamed(structured_events, skip_file_change=bool(file_changes))
     _emit_snapshot_file_changes()
     if include_codex_stderr or not structured or not ok:
         _emit_cli_log(str(raw_stderr), failure=not ok)
     if not ok and not any(event.get("kind") == "error" for event in events):
-        error = str(res.get("error") or f"CLI 退出码 {exit_code}")
+        error = str(error or f"CLI 退出码 {exit_code}")
         _emit("error", "CLI 执行失败", _clip(error, _MAX_EVENT_DETAIL), {"fatal": True})
 
     metadata = {
@@ -515,6 +523,6 @@ def run_cli_harness(
         file_changes=file_changes,
         status="done" if ok else "failed",
         exit_code=exit_code,
-        error=res.get("error", ""),
+        error=error,
         metadata=metadata,
     )
