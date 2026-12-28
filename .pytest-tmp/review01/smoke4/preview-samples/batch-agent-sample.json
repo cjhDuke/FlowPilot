@@ -1,0 +1,11 @@
+{
+  "base": "dff306b9e7e5e92092ca3e3412750fd9951dedf2",
+  "heads": {
+    "305": "d014d80d29a234bebb43e53f503c96ebb989abb0",
+    "306": "55c7bb2714f2a5e6e27d5114fc3f64b9af94197a"
+  },
+  "integration_branch": "flowpilot/conflict-batch-preview-dff306b9-main",
+  "integration_head": "16f2098a5571737b95796413cc224547d3f66c5b",
+  "integration_tree": "5aaa2d0b3de8b8834325589a702e5f5dee99d168",
+  "remote": "upstream"
+}

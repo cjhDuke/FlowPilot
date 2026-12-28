@@ -34,10 +34,12 @@ def run_conflict(model, key, prompt, sid, turn, mode):
     def check_session(db):
         row = db.execute("SELECT * FROM wb_conflict_session WHERE id=?", (sid,)).fetchone()
         if (not row or mode != "code" or row["cli_id"] != "flowpilot-deepseek"
-                or row["status"] != "running" or not row["repo_lock_held"]
+                or row["status"] != "running" or not (row["turn_claimed"] if row["source_kind"] == "batch" else row["repo_lock_held"])
                 or row["repo_lock_version"] != version or not row["repo_lock_cli_path"]
                 or Path(row["repo_lock_cli_path"]).resolve() != Path.cwd()):
             raise ValueError("冲突会话、仓库锁或工作树已变化。")
+        if row["source_kind"] == "batch":
+            return dict(row)
         return conflict.conflict_lease.check(db, conflict._lock_workspace(dict(row)), sid, version)
 
     with connect() as db:

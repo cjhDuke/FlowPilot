@@ -9,7 +9,7 @@ import check_runner
 import conflict_agent as ca
 import main_agents
 from test_conflict_resolution import (
-    _advance_base, _client, _remote_batch_fixture, _repo, _requirement, requirement_lock_remote,
+    _advance_base, _client, _legacy_batch, _remote_batch_fixture, _repo, _requirement, requirement_lock_remote,
 )
 
 
@@ -42,7 +42,7 @@ def batch(tmp_path_factory, monkeypatch):
         return {"merged": True, "worktree_cleanup": {"deleted": False}}
 
     monkeypatch.setattr(ca.github_pr, "merge_pull", merge)
-    result = client.post(API + "/batches", json={
+    result = _legacy_batch(client, json={
         "repo": str(root), "pr_numbers": [7, 8], "merge_mode": "auto",
         "parallel_prepare": True,
     })
@@ -222,7 +222,7 @@ def test_manual_feedback_runs_agent_even_without_new_conflicts(tmp_path, monkeyp
         return SimpleNamespace(ok=True, text="已复核", status="completed", error="")
 
     monkeypatch.setattr(ca, "run_cli_harness", agent)
-    created = client.post(API + "/batches", json={"repo": str(root), "pr_numbers": [7]})
+    created = _legacy_batch(client, json={"repo": str(root), "pr_numbers": [7]})
     url = API + "/sessions/" + created.json()["session_id"]
     jobs.pop()()
     assert client.get(url).json()["session"]["status"] == "awaiting_acceptance"
@@ -809,7 +809,7 @@ def test_priority_moves_pending_pr_after_current_across_responses(
     env = _ordered_batch_env(
         tmp_path_factory, monkeypatch, (7, 8, 9, 10), "priority-order",
     )
-    created = env.client.post(API + "/batches", json={
+    created = _legacy_batch(env.client, json={
         "repo": str(env.root), "pr_numbers": [7, 8, 9, 10],
     })
     assert created.status_code == 202, created.text
@@ -868,7 +868,7 @@ def test_advance_consumes_priority_and_restores_default_pending_order(
     env = _ordered_batch_env(
         tmp_path_factory, monkeypatch, (7, 8, 9, 10), "priority-advance",
     )
-    created = env.client.post(API + "/batches", json={
+    created = _legacy_batch(env.client, json={
         "repo": str(env.root), "pr_numbers": [7, 8, 9, 10],
     }).json()
     batch_id = created["batch"]["id"]
@@ -923,7 +923,7 @@ def test_append_smaller_pr_keeps_prioritized_target_next(
     env = _ordered_batch_env(
         tmp_path_factory, monkeypatch, (5, 7, 8, 9), "priority-append",
     )
-    created = env.client.post(API + "/batches", json={
+    created = _legacy_batch(env.client, json={
         "repo": str(env.root), "pr_numbers": [7, 8, 9],
     }).json()
     batch_id = created["batch"]["id"]
@@ -956,7 +956,7 @@ def test_priority_rejects_stale_current_and_ineligible_targets(
     env = _ordered_batch_env(
         tmp_path_factory, monkeypatch, (7, 8, 9), "priority-invalid",
     )
-    created = env.client.post(API + "/batches", json={
+    created = _legacy_batch(env.client, json={
         "repo": str(env.root), "pr_numbers": [7, 8, 9],
     }).json()
     batch_id = created["batch"]["id"]
@@ -1029,7 +1029,7 @@ def test_watching_batch_without_current_starts_prioritized_target(
     env = _ordered_batch_env(
         tmp_path_factory, monkeypatch, (7, 8), "priority-watch",
     )
-    created = env.client.post(API + "/batches", json={
+    created = _legacy_batch(env.client, json={
         "repo": str(env.root), "pr_numbers": [7, 8], "watch_new_prs": True,
     }).json()
     batch_id = created["batch"]["id"]
@@ -1070,7 +1070,7 @@ def test_paused_and_failed_batches_reorder_without_starting(
     env = _ordered_batch_env(
         tmp_path_factory, monkeypatch, (7, 8, 9), "priority-no-start",
     )
-    created = env.client.post(API + "/batches", json={
+    created = _legacy_batch(env.client, json={
         "repo": str(env.root), "pr_numbers": [7, 8, 9],
     }).json()
     batch_id = created["batch"]["id"]

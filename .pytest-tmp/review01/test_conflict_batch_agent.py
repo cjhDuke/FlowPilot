@@ -1,0 +1,360 @@
+import json
+from pathlib import Path
+import subprocess
+from types import SimpleNamespace
+
+import pytest
+
+import conflict_agent as ca
+import github_pr
+from test_conflict_resolution import _client
+
+
+API = "/api/workbench/conflict-agents"
+
+
+def _git(path, *args):
+    result = subprocess.run(
+        ["git", "-C", str(path), *args],
+        text=True, capture_output=True, encoding="utf-8", errors="replace",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    return result.stdout.strip()
+
+
+def _batch_remote(tmp_path, monkeypatch):
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "profile"))
+    monkeypatch.setenv("HOME", str(tmp_path / "profile"))
+    (tmp_path / "profile").mkdir()
+    remote = tmp_path / "upstream.git"
+    remote.mkdir()
+    _git(remote, "init", "--bare")
+    root = tmp_path / "repo"
+    root.mkdir()
+    _git(root, "init", "-b", "main")
+    _git(root, "config", "user.name", "Test")
+    _git(root, "config", "user.email", "test@example.test")
+    (root / "AGENTS.md").write_text("```powershell\npython -m pytest -q\n```\n", encoding="utf-8")
+    (root / "sample.py").write_text("VALUE = 'base'\n", encoding="utf-8")
+    tests = root / "test_sample.py"
+    tests.write_text(
+        "from sample import VALUE\n\ndef test_value():\n    assert VALUE in ('pr-1', 'pr-2')\n",
+        encoding="utf-8",
+    )
+    _git(root, "add", ".")
+    _git(root, "commit", "-m", "base")
+    base = _git(root, "rev-parse", "HEAD")
+    _git(root, "remote", "add", "upstream", str(remote))
+    _git(root, "push", "upstream", "main:main")
+    _git(root, "push", "upstream", "main:refs/heads/origin-main")
+
+    heads = {}
+    for number in (1, 2):
+        branch = f"pr/{number}"
+        _git(root, "checkout", "-q", "-b", branch, "main")
+        (root / "sample.py").write_text(f"VALUE = 'pr-{number}'\n", encoding="utf-8")
+        _git(root, "commit", "-am", f"PR {number}")
+        head = _git(root, "rev-parse", "HEAD")
+        _git(root, "push", "upstream", f"{head}:refs/pull/{number}/head")
+        heads[number] = head
+        _git(root, "checkout", "-q", "main")
+
+    pulls = [
+        {
+            "number": number,
+            "title": f"PR {number}",
+            "body": f"修改 sample.py 为 pr-{number}",
+            "state": "open", "draft": False, "merged": False,
+            "html_url": f"https://github.test/pull/{number}",
+            "base": {"ref": "main", "repo": "upstream/repo", "sha": base},
+            "head": {
+                "ref": f"pr/{number}", "repo": "me/repo", "sha": heads[number],
+            },
+            "mergeable_state": "dirty",
+        }
+        for number in (1, 2)
+    ]
+    workspace = {
+        "path": root,
+        "origin_remote": "origin",
+        "upstream_remote": "upstream",
+        "origin": {"full_name": "me/repo", "remote": "origin", "default_branch": "main"},
+        "upstream": {"full_name": "upstream/repo", "remote": "upstream", "default_branch": "main"},
+        "base": {
+            "full_name": "upstream/repo", "remote": "upstream",
+            "default_branch": "main", "owner": "upstream", "name": "repo",
+            "git_url": str(remote),
+        },
+        "is_fork": True,
+    }
+    monkeypatch.setattr(github_pr, "_workspace", lambda repo=None, require_upstream=False: workspace)
+    monkeypatch.setattr(github_pr, "list_pulls", lambda *a, **k: {
+        "repository": workspace["base"], "pulls": pulls,
+    })
+    return root, remote, pulls, heads, base
+
+
+def test_batch_runs_one_agent_and_publishes_only_after_accept(tmp_path, monkeypatch):
+    client = _client(tmp_path)
+    root, remote, _pulls, heads, base = _batch_remote(tmp_path, monkeypatch)
+    jobs = []
+    client.app.state.workbench_scheduler.enqueue = lambda **kw: jobs.append(kw)
+    calls = []
+
+    def fake_cli(**kwargs):
+        calls.append(kwargs)
+        path = Path(kwargs["worktree_path"])
+        refs = {}
+        for line in _git(path, "for-each-ref", "--format=%(refname)", "refs/flowpilot/batch/").splitlines():
+            if "/pr/" in line:
+                refs[int(line.rsplit("/", 1)[-1])] = line
+        for number in sorted(refs):
+            merged = subprocess.run(
+                ["git", "-C", str(path), "merge", "--no-ff", "--no-commit", refs[number]],
+                text=True, capture_output=True,
+            )
+            if merged.returncode:
+                (path / "sample.py").write_text(
+                    "VALUE = 'pr-2'\n", encoding="utf-8",
+                )
+                _git(path, "add", "sample.py")
+            _git(path, "commit", "-m", f"Merge PR #{number}")
+        return SimpleNamespace(
+            ok=True, status="completed", text="已完成批次合并并自行验证。", error="",
+            metadata={},
+        )
+
+    monkeypatch.setattr(ca, "run_cli_harness", fake_cli)
+    response = client.post(API + "/batches", json={
+        "repo": str(root), "pr_numbers": [2, 1], "merge_mode": "manual",
+    })
+    assert response.status_code == 202, response.text
+    data = response.json()
+    batch_id = data["batch"]["id"]
+    assert data["agent_session_id"]
+    assert len(jobs) == 1
+    assert jobs[0]["item_id"] == data["agent_session_id"]
+    assert jobs[0]["summary"].endswith("等待人工验收")
+    assert [item["pr_number"] for item in data["sessions"]] == [1, 2]
+    assert _git(remote, "rev-parse", "refs/heads/main") == base
+
+    jobs.pop(0)["runner"]()
+
+    with client.app.state.connect() as conn:
+        batch = ca._dict(conn.execute(
+            "SELECT * FROM wb_conflict_batch WHERE id=?", (batch_id,),
+        ).fetchone())
+        items = ca._batch_pr_rows(conn, batch_id)
+        events = [
+            dict(row) for row in conn.execute(
+                "SELECT title,detail FROM wb_conflict_event WHERE session_id=? ORDER BY rowid",
+                (data["agent_session_id"],),
+            ).fetchall()
+        ]
+        assert batch["status"] == "waiting_acceptance", (batch["last_error"], events)
+        assert batch["verification_status"] == "passed"
+        assert batch["verified_base"] == base
+        assert batch["publish_state"] == "pending"
+        assert all(item["integration_commit"] for item in items)
+    assert _git(remote, "rev-parse", "refs/heads/main") == base
+    assert len(calls) == 1
+    merges = _git(root, "log", "--merges", "--format=%H %P", f"{base}..{batch['integration_head']}")
+    assert len(merges.splitlines()) == 2
+    assert set(heads.values()) <= {
+        parent for line in merges.splitlines() for parent in line.split()[1:]
+    }
+
+    accepted = client.post(API + f"/batches/{batch_id}/accept", json={"method": "merge"})
+    assert accepted.status_code == 200, accepted.text
+    detail = accepted.json()
+    assert detail["batch"]["status"] == "completed"
+    assert detail["batch"]["publish_state"] == "published"
+    assert _git(remote, "rev-parse", "refs/heads/main") == batch["integration_head"]
+    assert all(item["pr_state"] == "merged" for item in detail["sessions"])
+    assert all(item["published_head"] == batch["integration_head"] for item in detail["sessions"])
+    assert len(calls) == 1
+
+
+def _fast_gate(monkeypatch):
+    def verify(session, report, **kwargs):
+        tree = ca.triage._git(session["worktree_path"], "write-tree").strip()
+        report.update(
+            status="passed", tree=tree, planned=1, planned_cases=1,
+            required_case_ids=["suite::pytest"], summary="固定门禁通过",
+            tests=[{
+                "file": "pytest", "status": "passed", "reason": "通过",
+                "failures": [], "timed_out": False, "exit_code": 0,
+                "exit_kind": "success", "completed_cases": 1,
+                "passed_cases": ["test_sample.py::test_value"],
+                "cases": [{
+                    "id": "suite::pytest", "name": "全量套件：pytest",
+                    "status": "passed", "required": True,
+                    "whole_file": True, "runnable": True,
+                }],
+            }],
+        )
+        return tree
+
+    monkeypatch.setattr(ca.triage, "verify", verify)
+
+
+def test_batch_accept_rejects_changed_target_and_keeps_remote_untouched(
+    tmp_path, monkeypatch,
+):
+    client = _client(tmp_path)
+    root, remote, _pulls, _heads, base = _batch_remote(tmp_path, monkeypatch)
+    jobs = []
+    client.app.state.workbench_scheduler.enqueue = lambda **kw: jobs.append(kw)
+    _fast_gate(monkeypatch)
+
+    def fake_cli(**kwargs):
+        path = Path(kwargs["worktree_path"])
+        refs = {}
+        for line in _git(
+            path, "for-each-ref", "--format=%(refname)", "refs/flowpilot/batch/",
+        ).splitlines():
+            if "/pr/" in line:
+                refs[int(line.rsplit("/", 1)[-1])] = line
+        for number in sorted(refs):
+            merged = subprocess.run(
+                ["git", "-C", str(path), "merge", "--no-ff", "--no-commit", refs[number]],
+                text=True, capture_output=True,
+            )
+            if merged.returncode:
+                (path / "sample.py").write_text("VALUE = 'pr-2'\n", encoding="utf-8")
+                _git(path, "add", "sample.py")
+            _git(path, "commit", "-m", f"Merge PR #{number}")
+        return SimpleNamespace(
+            ok=True, status="completed", text="已完成批次处理。", error="", metadata={},
+        )
+
+    monkeypatch.setattr(ca, "run_cli_harness", fake_cli)
+    created = client.post(API + "/batches", json={
+        "repo": str(root), "pr_numbers": [1, 2], "merge_mode": "manual",
+    })
+    assert created.status_code == 202, created.text
+    data = created.json()
+    batch_id = data["batch"]["id"]
+    agent_id = data["agent_session_id"]
+    jobs.pop(0)["runner"]()
+
+    _git(root, "checkout", "-q", "main")
+    (root / "remote-advance.txt").write_text("advanced\n", encoding="utf-8")
+    _git(root, "add", "remote-advance.txt")
+    _git(root, "commit", "-m", "advance remote main")
+    _git(root, "push", "upstream", "main")
+    advanced = _git(remote, "rev-parse", "refs/heads/main")
+    assert advanced != base
+    integration_head = _git(
+        root, "rev-parse", "refs/heads/" + data["batch"]["integration_branch"],
+    ) if data["batch"].get("integration_branch") else ""
+
+    rejected = client.post(API + f"/batches/{batch_id}/accept", json={})
+    assert rejected.status_code == 409, rejected.text
+    assert _git(remote, "rev-parse", "refs/heads/main") == advanced
+    with client.app.state.connect() as conn:
+        batch = ca._dict(conn.execute(
+            "SELECT * FROM wb_conflict_batch WHERE id=?", (batch_id,),
+        ).fetchone())
+        agent_count = conn.execute(
+            "SELECT COUNT(*) FROM wb_conflict_batch "
+            "WHERE id=? AND agent_session_id!=''",
+            (batch_id,),
+        ).fetchone()[0]
+    assert batch["status"] == "failed"
+    assert batch["publish_state"] == "failed"
+    assert batch["verification_status"] == "invalidated"
+    assert "基线" in batch["last_error"] or "目标分支" in batch["last_error"]
+    assert agent_count == 1
+    assert not integration_head or integration_head != advanced
+
+    retried = client.post(API + f"/batches/{batch_id}/retry")
+    assert retried.status_code == 200, retried.text
+    assert len(jobs) == 1 and jobs[0]["item_id"] == agent_id
+
+
+def test_batch_discovers_new_pr_wakes_same_agent_and_invalidates_verification(
+    tmp_path, monkeypatch,
+):
+    client = _client(tmp_path)
+    root, _remote, pulls, heads, base = _batch_remote(tmp_path, monkeypatch)
+    jobs = []
+    client.app.state.workbench_scheduler.enqueue = lambda **kw: jobs.append(kw)
+    _fast_gate(monkeypatch)
+
+    def fake_cli(**kwargs):
+        path = Path(kwargs["worktree_path"])
+        refs = {}
+        for line in _git(
+            path, "for-each-ref", "--format=%(refname)", "refs/flowpilot/batch/",
+        ).splitlines():
+            if "/pr/" in line:
+                refs[int(line.rsplit("/", 1)[-1])] = line
+        for number in sorted(refs):
+            if (git_tree := ca.git_tree)._is_ancestor(
+                path, _git(path, "rev-parse", refs[number]), "HEAD",
+            ):
+                continue
+            merged = subprocess.run(
+                ["git", "-C", str(path), "merge", "--no-ff", "--no-commit", refs[number]],
+                text=True, capture_output=True,
+            )
+            if merged.returncode:
+                (path / "sample.py").write_text(
+                    "VALUE = 'resolved'\n", encoding="utf-8",
+                )
+                _git(path, "add", "sample.py")
+            _git(path, "commit", "-m", f"Merge PR #{number}")
+        return SimpleNamespace(
+            ok=True, status="completed", text="已纳入批次 PR。", error="", metadata={},
+        )
+
+    monkeypatch.setattr(ca, "run_cli_harness", fake_cli)
+    created = client.post(API + "/batches", json={
+        "repo": str(root), "pr_numbers": [1], "merge_mode": "manual",
+        "watch_new_prs": True,
+    })
+    assert created.status_code == 202, created.text
+    data = created.json()
+    batch_id = data["batch"]["id"]
+    agent_id = data["agent_session_id"]
+    jobs.pop(0)["runner"]()
+
+    _git(root, "checkout", "-q", "-b", "pr/3", base)
+    (root / "extra.py").write_text("EXTRA = 3\n", encoding="utf-8")
+    _git(root, "add", "extra.py")
+    _git(root, "commit", "-m", "PR 3")
+    head3 = _git(root, "rev-parse", "HEAD")
+    _git(root, "push", "upstream", f"{head3}:refs/pull/3/head")
+    _git(root, "checkout", "-q", "main")
+    pulls.append({
+        "number": 3, "title": "PR 3", "body": "新增 PR 3", "state": "open",
+        "draft": False, "merged": False, "html_url": "https://github.test/pull/3",
+        "base": {"ref": "main", "repo": "upstream/repo", "sha": base},
+        "head": {"ref": "pr/3", "repo": "me/repo", "sha": head3},
+        "mergeable_state": "dirty",
+    })
+
+    scanned = client.post(API + "/dispatch/scan", json={"repo": str(root)})
+    assert scanned.status_code == 200, scanned.text
+    assert len(jobs) == 1 and jobs[0]["item_id"] == agent_id
+    with client.app.state.connect() as conn:
+        batch = ca._dict(conn.execute(
+            "SELECT * FROM wb_conflict_batch WHERE id=?", (batch_id,),
+        ).fetchone())
+        agent_count = conn.execute(
+            "SELECT COUNT(*) FROM wb_conflict_batch "
+            "WHERE id=? AND agent_session_id!=''",
+            (batch_id,),
+        ).fetchone()[0]
+        prs = [
+            row[0] for row in conn.execute(
+                "SELECT pr_number FROM wb_conflict_session "
+                "WHERE batch_id=? AND source_kind!='batch' ORDER BY pr_number",
+                (batch_id,),
+            ).fetchall()
+        ]
+    assert agent_count == 1
+    assert prs == [1, 2, 3]
+    assert batch["verification_status"] == "invalidated"
+    assert batch["status"] == "processing"

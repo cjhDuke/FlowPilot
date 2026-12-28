@@ -1,5 +1,5 @@
 """Keep CLI writes in a per-run clone with no push remote until the lease is checked."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import filecmp
 from pathlib import Path
 import re
@@ -24,9 +24,27 @@ def _snapshot(path):
                           timeout=120).stdout)
 
 
-def _populate(path, clone, branch):
-    _git(path, "clone", "--shared", "--no-tags", "--single-branch", "-b", branch,
+def _populate(path, clone, branch, extra_refs=None):
+    _git(path, "clone", "-c", "core.longpaths=true", "--shared", "--no-tags", "--single-branch", "-b", branch,
          "--", str(path), str(clone))
+    for name, value in (extra_refs or {}).items():
+        if not name or not value:
+            continue
+        if git_tree._run(
+                clone, ["cat-file", "-e", f"{value}^{{commit}}"], check=False,
+        ).returncode:
+            git_tree._run(
+                clone,
+                ["fetch", "--no-tags", "--no-write-fetch-head", "origin",
+                 f"+{name}:{name}"],
+                check=False,
+                timeout=120,
+            )
+        if git_tree._run(
+                clone, ["cat-file", "-e", f"{value}^{{commit}}"], check=False,
+        ).returncode:
+            raise RuntimeError("隔离目录缺少批次引用：" + name)
+        _git(clone, "update-ref", name, value)
     _git(clone, "remote", "remove", "origin")
     # Preserve the unmerged stages and prior retry edits even if they match HEAD.
     index = path / _git(path, "rev-parse", "--git-path", "index").strip()
@@ -43,13 +61,59 @@ def _populate(path, clone, branch):
     return unresolved
 
 
+def _ensure_commit_identity(clone):
+    name = git_tree._run(clone, ["config", "--get", "user.name"], check=False)
+    email = git_tree._run(clone, ["config", "--get", "user.email"], check=False)
+    if not git_tree._text(name).strip():
+        _git(clone, "config", "user.name", "FlowPilot")
+    if not git_tree._text(email).strip():
+        _git(clone, "config", "user.email", "flowpilot@localhost")
+
+
 @contextmanager
 def isolated(db, lease, session, report):
     path = Path(session["worktree_path"])
-    before = _snapshot(path)
-    with TemporaryDirectory(prefix="fp-conflict-") as directory:
-        clone = Path(directory).resolve()
-        unresolved = _populate(path, clone, session["branch"])
+    batch_mode = session.get("source_kind") == "batch"
+    if not batch_mode:
+        before = _snapshot(path)
+    else:
+        if _paths(path, "status", "--porcelain", "-z"):
+            raise CorrectableEdit(
+                "集成工作树存在未提交改动，已保留现场；请先核对并提交后再请求交付。"
+            )
+        before = (
+            _git(path, "rev-parse", "HEAD").strip(),
+            _git(path, "rev-parse", "HEAD^{tree}").strip(),
+            "",
+        )
+    extra_refs = {
+        item["ref"]: item.get("head_sha")
+        for item in ((report.get("batch_context") or {}).get("items") or [])
+        if item.get("ref") and item.get("head_sha")
+    }
+    context = report.get("batch_context") or {}
+    if batch_mode and context.get("target_ref"):
+        extra_refs[context["target_ref"]] = context["target_sha"]
+    # A stopped batch may have MERGE_HEAD, staged resolutions or an unfinished edit.
+    # Keep its private, remote-free checkout at a stable path for the next CLI turn.
+    draft = path.parent.parent / ("edit-" + lease.sid[:16]) if batch_mode else None
+    directory = nullcontext(draft) if batch_mode else TemporaryDirectory(prefix="fp-conflict-")
+    with directory as directory_path:
+        clone = Path(directory_path).resolve()
+        if batch_mode and draft.exists():
+            if (draft.is_symlink() or clone.parent != path.resolve().parent.parent
+                    or not (clone / ".git").is_dir()
+                    or _git(clone, "remote").strip()
+                    or _git(clone, "symbolic-ref", "--short", "HEAD").strip() != session["branch"]
+                    or not git_tree._is_ancestor(clone, before[0], "HEAD")):
+                raise RuntimeError("保留的编辑目录与批次历史不一致，拒绝覆盖。")
+            for name, value in extra_refs.items():
+                _git(clone, "update-ref", name, value)
+            unresolved = set()
+        else:
+            unresolved = _populate(path, clone, session["branch"], extra_refs)
+        if batch_mode:
+            _ensure_commit_identity(clone)
         worktree_env.link_shared_env(path, clone)
         try:
             with conflict_lease.mutex(lease.sid):
@@ -57,7 +121,10 @@ def isolated(db, lease, session, report):
                 db.execute("UPDATE wb_conflict_session SET repo_lock_cli_path=? WHERE id=?",
                            (str(clone), lease.sid))
                 db.commit()
-            yield clone, lambda: _apply(db, lease, path, clone, report, before, unresolved)
+            if batch_mode:
+                yield clone, lambda: _apply_batch(db, lease, path, clone, session, before)
+            else:
+                yield clone, lambda: _apply(db, lease, path, clone, report, before, unresolved)
         finally:
             worktree_env.unlink_shared_env(clone)
 
@@ -152,3 +219,51 @@ def _apply(db, lease, path, clone, report, before, unresolved):
         lease.check(db)
         _git(path, "--literal-pathspecs", "restore", "--source", tree, "--staged",
              "--worktree", "--", *sorted(edits))
+
+
+def _apply_batch(db, lease, path, clone, session, before):
+    branch = str(session.get("branch") or "")
+    before_head, before_tree, _ = before
+
+    def guard():
+        lease.check(db)
+        if (_git(path, "symbolic-ref", "--short", "HEAD").strip() != branch
+                or _git(path, "rev-parse", "HEAD").strip() != before_head
+                or _git(path, "rev-parse", "HEAD^{tree}").strip() != before_tree
+                or _paths(path, "status", "--porcelain", "-z")):
+            raise RuntimeError("Agent 执行期间集成工作树发生变化，拒绝写回。")
+
+    guard()
+    current_branch = git_tree._text(git_tree._run(
+        clone, ["symbolic-ref", "--short", "-q", "HEAD"], check=False,
+    )).strip()
+    if current_branch != branch:
+        raise RuntimeError("Agent 切换了集成分支或进入分离 HEAD，拒绝写回。")
+    clone_head = _git(clone, "rev-parse", "HEAD").strip()
+    if (git_tree._run(clone, ["merge-base", "--is-ancestor", before_head, clone_head],
+                      check=False).returncode):
+        raise RuntimeError("Agent 改写了已有集成分支历史，拒绝写回。")
+    unresolved = _paths(clone, "diff", "--name-only", "--diff-filter=U", "-z")
+    if unresolved:
+        raise CorrectableEdit(
+            "集成分支仍有未解决的冲突：" + "、".join(sorted(unresolved))[:800]
+        )
+    if _paths(clone, "status", "--porcelain", "-z"):
+        raise CorrectableEdit("仍有未提交的文件。请核对范围并自行提交本批次改动，勿纳入临时文件。")
+    if clone_head == before_head:
+        return {"applied": False, "head": before_head, "tree": before_tree}
+    tree = _git(clone, "rev-parse", "HEAD^{tree}").strip()
+    guard()
+    _git(path, "fetch", "--no-tags", "--no-write-fetch-head", "--", str(clone), clone_head)
+    guard()
+    if not git_tree._is_ancestor(path, before_head, clone_head):
+        raise RuntimeError("导入的历史与当前集成分支不符。")
+    checked = git_tree._run(path, ["diff", "--check", before_head, clone_head], check=False)
+    if checked.returncode:
+        raise CorrectableEdit("集成提交包含冲突标记或空白错误：" + git_tree._text(checked)[:1200])
+    with conflict_lease.mutex(lease.sid):
+        guard()
+        _git(path, "merge", "--ff-only", "--no-overwrite-ignore", clone_head)
+    if _git(path, "rev-parse", "HEAD").strip() != clone_head:
+        raise RuntimeError("写回后的集成分支 HEAD 与 Agent 提交不一致。")
+    return {"applied": True, "head": clone_head, "tree": tree}
