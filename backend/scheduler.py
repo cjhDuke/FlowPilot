@@ -124,6 +124,9 @@ class WorkbenchScheduler:
         self.lease = lease
         self._lock = threading.RLock()
         self._runners: dict[str, Callable[[], None]] = {}
+        self._runner_resolvers: dict[
+            str, Callable[[dict], Callable[[], None] | None]
+        ] = {}
         self._procs: dict[str, dict] = {}  # queue_id -> {pid, proc, stop_fn, reliable}
         self._active_workers: set[str] = set()
         self._uncertain_reconciler: threading.Thread | None = None
@@ -151,6 +154,16 @@ class WorkbenchScheduler:
     def is_queue_active(self, queue_id: str) -> bool:
         with self._lock:
             return queue_id in self._active_workers
+
+    def register_runner_resolver(
+        self,
+        kind: str,
+        resolver: Callable[[dict], Callable[[], None] | None],
+    ):
+        """Register a safe recovery hook for queued work whose in-memory runner is gone."""
+        with self._lock:
+            self._runner_resolvers[str(kind or "")] = resolver
+        self.dispatch()
 
     def _run_terminal_listeners(self):
         while True:
@@ -287,7 +300,7 @@ class WorkbenchScheduler:
                     continue
                 previous_status = row["status"]
                 if previous_status == "cancel_uncertain":
-                    next_status = "cancelled" if row["cancel_requested"] else "failed"
+                    next_status = "cancelled" if row["cancel_requested"] else "interrupted"
                 else:
                     next_status = "interrupted"
                 note = "已确认原进程退出，自动解除同仓库阻塞。"
@@ -386,24 +399,42 @@ class WorkbenchScheduler:
                 qid = r["id"]
                 status = r["status"]
                 pid = r["pid"]
-                exclusive = r["exclusive_write"] == 1
 
                 if status == "queued":
-                    conn.execute(
-                        """
-                        UPDATE wb_queue 
-                        SET status='interrupted', ended=?, wait_reason='', error='服务重启前仍在排队，未自动重跑，请由用户决定重新启动或放弃。'
-                        WHERE id=?
-                        """,
-                        (now_str, qid)
-                    )
-                    updated = conn.execute("SELECT * FROM wb_queue WHERE id=?", (qid,)).fetchone()
-                    self._notify_terminal(dict(updated) if updated else None)
+                    if str(r["kind"] or "") == "conflict_agent":
+                        conn.execute(
+                            """
+                            UPDATE wb_queue
+                            SET status='interrupted', lease='', ended=?, wait_reason='',
+                                error='服务重启前仍在排队，已交由冲突 Agent 检查点恢复流程核对。'
+                            WHERE id=?
+                            """,
+                            (now_str, qid),
+                        )
+                        updated = conn.execute(
+                            "SELECT * FROM wb_queue WHERE id=?", (qid,)
+                        ).fetchone()
+                        self._notify_terminal(dict(updated) if updated else None)
+                    else:
+                        conn.execute(
+                            """
+                            UPDATE wb_queue
+                            SET lease='', wait_reason=?, error=''
+                            WHERE id=?
+                            """,
+                            (
+                                "服务重启后仍在等待执行，正在尝试重新绑定 Runner；绑定前不会自动标记失败。",
+                                qid,
+                            ),
+                        )
                 elif status in ("running", "cancelling"):
                     alive = _is_pid_alive(pid)
-                    if alive is True or (alive is None and exclusive):
+                    if alive is True or alive is None:
                         new_status = "cancel_uncertain" if status == "cancelling" else "uncertain"
-                        err_msg = "服务重启时检测到原进程仍可能存活或状态未知；为防止冲突写入，暂不释放同仓库写锁，不清理工作区。"
+                        if alive is True:
+                            err_msg = "服务重启时检测到原进程仍可能存活；为防止冲突写入，暂不释放同仓库写锁，不清理工作区。"
+                        else:
+                            err_msg = "服务重启时无法确认原进程是否退出，状态未知；为保护写锁和安全隔离，暂按状态不确定保留，不清理工作区。"
                         conn.execute(
                             """
                             UPDATE wb_queue 
@@ -675,34 +706,40 @@ class WorkbenchScheduler:
             with closing(
                 sqlite_runtime.connect(self.db_path, operation="写入队列任务")
             ) as conn, conn:
+                rebound_queued = False
                 if request_id:
                     existing = conn.execute(
                         "SELECT * FROM wb_queue WHERE kind=? AND item_id=? AND request_id=? AND status != 'failed'",
                         (kind, item_id, request_id)
                     ).fetchone()
                     if existing:
-                        return dict(existing)
+                        if str(existing["status"] or "") != "queued":
+                            return dict(existing)
+                        queue_id = str(existing["id"])
+                        self._runners[queue_id] = runner
+                        rebound_queued = True
 
-                queue_id = str(queue_id or "").strip() or new_queue_id()
-                created_str = datetime.now(timezone.utc).isoformat()
-                exclusive_int = 1 if exclusive_write else 0
-                cancel_rel_int = 1 if cancel_reliable else 0
+                if not rebound_queued:
+                    queue_id = str(queue_id or "").strip() or new_queue_id()
+                    created_str = datetime.now(timezone.utc).isoformat()
+                    exclusive_int = 1 if exclusive_write else 0
+                    cancel_rel_int = 1 if cancel_reliable else 0
 
-                conn.execute(
-                    """
-                    INSERT INTO wb_queue (
-                        id, kind, item_id, attempt_id, repository_id, exclusive_write,
-                        status, wait_reason, lease, cancel_reliable, created, summary, request_id
-                    ) VALUES (?, ?, ?, ?, ?, ?, 'queued', '', '', ?, ?, ?, ?)
-                    """,
-                    (
-                        queue_id, kind, item_id, attempt_id, repository_id, exclusive_int,
-                        cancel_rel_int, created_str, summary, request_id
+                    conn.execute(
+                        """
+                        INSERT INTO wb_queue (
+                            id, kind, item_id, attempt_id, repository_id, exclusive_write,
+                            status, wait_reason, lease, cancel_reliable, created, summary, request_id
+                        ) VALUES (?, ?, ?, ?, ?, ?, 'queued', '', '', ?, ?, ?, ?)
+                        """,
+                        (
+                            queue_id, kind, item_id, attempt_id, repository_id, exclusive_int,
+                            cancel_rel_int, created_str, summary, request_id
+                        )
                     )
-                )
-                conn.commit()
+                    conn.commit()
 
-                self._runners[queue_id] = runner
+                    self._runners[queue_id] = runner
 
             rejected = self.dispatch()
             if rejected and queue_id in rejected:
@@ -763,16 +800,6 @@ class WorkbenchScheduler:
                     repo_id = item["repository_id"]
                     is_exclusive = item["exclusive_write"] == 1
 
-                    if q_id not in self._runners:
-                        conn.execute(
-                            "UPDATE wb_queue SET status='failed', error='Missing runner on dispatch', ended=? WHERE id=?",
-                            (datetime.now(timezone.utc).isoformat(), q_id)
-                        )
-                        conn.commit()
-                        updated = conn.execute("SELECT * FROM wb_queue WHERE id=?", (q_id,)).fetchone()
-                        self._notify_terminal(dict(updated) if updated else None)
-                        continue
-
                     wait_reason = ""
                     if repo_id in uncertain_repos or repo_id in active_write_repos and is_exclusive:
                         if repo_id in uncertain_repos:
@@ -784,6 +811,31 @@ class WorkbenchScheduler:
 
                     if wait_reason:
                         conn.execute("UPDATE wb_queue SET wait_reason=? WHERE id=?", (wait_reason, q_id))
+                        conn.commit()
+                        continue
+
+                    runner = self._runners.pop(q_id, None)
+                    if runner is None:
+                        resolver = self._runner_resolvers.get(str(item["kind"] or ""))
+                        if resolver is not None:
+                            try:
+                                resolved = resolver(dict(item))
+                            except Exception:
+                                logging.getLogger(__name__).exception(
+                                    "Failed to resolve runner for queue %s", q_id,
+                                )
+                                resolved = None
+                            if callable(resolved):
+                                runner = resolved
+                    if runner is None:
+                        conn.execute(
+                            "UPDATE wb_queue SET wait_reason=?, error='' "
+                            "WHERE id=? AND status='queued'",
+                            (
+                                "执行 Runner 尚未恢复，任务已保留在队列中等待重新绑定；不会自动标记失败。",
+                                q_id,
+                            ),
+                        )
                         conn.commit()
                         continue
 
@@ -802,8 +854,6 @@ class WorkbenchScheduler:
                     running_count += 1
                     if is_exclusive:
                         active_write_repos.add(repo_id)
-
-                    runner = self._runners.pop(q_id)
 
                     def make_wrapper(qid, run_fn, sched, kind, item_id):
                         def wrapper():

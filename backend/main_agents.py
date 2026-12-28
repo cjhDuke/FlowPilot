@@ -3936,6 +3936,8 @@ _TERMINAL_QUEUE_STATES = {
     "completed", "failed", "timeout", "cancelled", "stopped_dispatch",
     "interrupted", "uncertain", "cancel_uncertain",
 }
+_HELD_QUEUE_STATES = ("interrupted", "uncertain", "cancel_uncertain")
+_HELD_RUN_STATUSES = ("blocked", "uncertain", "cancel_uncertain")
 
 
 def _is_database_locked(exc: Exception) -> bool:
@@ -3966,6 +3968,25 @@ def _retry_sqlite_operation(operation, *, attempts: int = 4, base_delay: float =
 
 def _queue_terminal_outcome(queue_status: str, error: str = "") -> dict:
     reason = _redact(str(error or "").strip())
+    if queue_status in _HELD_QUEUE_STATES:
+        run_status = {
+            "interrupted": "blocked",
+            "uncertain": "uncertain",
+            "cancel_uncertain": "cancel_uncertain",
+        }[queue_status]
+        default_reason = {
+            "interrupted": "主 Agent 执行已中断，等待人工处理；子任务不会被自动取消。",
+            "uncertain": "主 Agent 执行状态不确定，等待确认旧进程结果；子任务保持原状。",
+            "cancel_uncertain": "取消结果尚不确定，保留写锁并等待确认执行器已停止。",
+        }[queue_status]
+        return {
+            "status": "running",
+            "run_status": run_status,
+            "last_error": reason or default_reason,
+            "content": "",
+            "event": "",
+            "hold": True,
+        }
     if queue_status in ("cancelled", "stopped_dispatch"):
         return {
             "status": "cancelled",
@@ -4047,6 +4068,37 @@ def _apply_queue_terminal_state(
     if queue_id and row["queue_id"] and row["queue_id"] != queue_id:
         return False, False, {}
     outcome = _queue_terminal_outcome(queue_status, error)
+    if outcome.get("hold"):
+        timestamp = now()
+        target_status = outcome["status"] if queue_id else "waiting"
+        target_queue_id = queue_id or str(row["queue_id"] or "")
+        unchanged = (
+            str(row["status"] or "") == target_status
+            and str(row["run_status"] or "") == outcome["run_status"]
+            and str(row["last_error"] or "") == outcome["last_error"]
+            and str(row["queue_id"] or "") == target_queue_id
+        )
+        if unchanged:
+            return False, False, outcome
+        conn.execute(
+            """
+            UPDATE wb_main_agent
+            SET status=?, run_status=?, run_finished='', last_error=?,
+                queue_id=CASE WHEN ?<>'' THEN ? ELSE queue_id END, updated=?
+            WHERE id=?
+            """,
+            (
+                target_status,
+                outcome["run_status"],
+                outcome["last_error"],
+                queue_id,
+                queue_id,
+                timestamp,
+                agent_id,
+            ),
+        )
+        conn.commit()
+        return True, False, outcome
     preserve_missing_queue_pending = preserve_pending and not queue_id
     if (
         not preserve_missing_queue_pending
@@ -4198,7 +4250,11 @@ def _reconcile_main_agent_queue_state(
         return agent
 
     if queue is None:
-        queue_status, queue_id, error = "failed", "", "未找到主 Agent 对应的执行队列。"
+        queue_status, queue_id, error = (
+            "uncertain",
+            "",
+            "未找到主 Agent 对应的执行队列，当前状态不确定；已保留等待处理，不会自动取消子任务。",
+        )
     else:
         queue_status = str(queue["status"] or "")
         queue_id = str(queue["id"] or "")
@@ -5638,6 +5694,39 @@ def _subtask_interrupt_reason(run_status: str, error: str = "") -> str:
     return f"主 Agent 执行已中断：{error or '执行未完成'}"
 
 
+def _main_agent_holds_subtasks(conn, agent_id: str) -> bool:
+    try:
+        agent = conn.execute(
+            "SELECT status, run_status, queue_id FROM wb_main_agent WHERE id=?",
+            (agent_id,),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return False
+    if not agent:
+        return False
+    status = str(agent["status"] or "")
+    run_status = str(agent["run_status"] or "")
+    if status == "waiting" and run_status in _HELD_RUN_STATUSES:
+        return True
+    if status not in ("queued", "running"):
+        return False
+    if run_status in _HELD_RUN_STATUSES:
+        return True
+    queue_id = str(agent["queue_id"] or "")
+    if not queue_id:
+        return False
+    try:
+        queue = conn.execute(
+            "SELECT status FROM wb_queue WHERE id=?",
+            (queue_id,),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return False
+    if not queue:
+        return True
+    return str(queue["status"] or "") in (*_HELD_QUEUE_STATES, "queued")
+
+
 def reconcile_stale_subtasks(conn, agent_id: str = "") -> int:
     query = "SELECT * FROM wb_main_agent_task WHERE status IN ('queued','running')"
     params: tuple = ()
@@ -5647,11 +5736,17 @@ def reconcile_stale_subtasks(conn, agent_id: str = "") -> int:
     rows = conn.execute(query, params).fetchall()
     timestamp = now()
     changed = 0
+    held_agents: dict[str, bool] = {}
     for row in rows:
         with _ACTIVE_SUBTASKS_LOCK:
             if (row["agent_id"], row["turn_message_id"]) in _EXTERNAL_TOOL_TURNS:
                 continue
         if _subtask_is_active(row["id"]):
+            continue
+        parent_id = str(row["agent_id"] or "")
+        if parent_id not in held_agents:
+            held_agents[parent_id] = _main_agent_holds_subtasks(conn, parent_id)
+        if held_agents[parent_id]:
             continue
         updated = conn.execute(
             """
@@ -7681,6 +7776,35 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                     resolved_status = outcome["status"]
                     resolved_run_status = outcome["run_status"]
                     resolved_error = outcome["last_error"]
+                    if outcome.get("hold"):
+                        timestamp = now()
+                        unchanged = (
+                            str(row["status"] or "") == resolved_status
+                            and str(row["run_status"] or "") == resolved_run_status
+                            and str(row["last_error"] or "") == resolved_error
+                        )
+                        if not unchanged:
+                            conn.execute(
+                                """
+                                UPDATE wb_main_agent
+                                SET status=?, run_status=?, run_finished='',
+                                    last_error=?, updated=?
+                                WHERE id=?
+                                """,
+                                (
+                                    resolved_status,
+                                    resolved_run_status,
+                                    resolved_error,
+                                    timestamp,
+                                    agent_id,
+                                ),
+                            )
+                            conn.commit()
+                        return not unchanged, False, {
+                            "requirement_title": row["requirement_title"],
+                            "agent_id": agent_id,
+                            "content": "",
+                        }
                 if resolved_run_status in ("failed", "timeout", "cancelled"):
                     followups.cancel_pending(conn, agent_id)
                 _expire_user_input(
@@ -7800,6 +7924,31 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
         if pending_exception is not None and run_status != "cancelled":
             raise pending_exception
 
+    def resolve_main_agent_runner(queue_row):
+        queue_id = str((queue_row or {}).get("id") or "")
+        agent_id = str((queue_row or {}).get("item_id") or "")
+        if not queue_id or not agent_id or (queue_row or {}).get("kind") != "main_agent":
+            return None
+        try:
+            with connect() as conn:
+                session = conn.execute(
+                    "SELECT status, run_status, queue_id FROM wb_main_agent WHERE id=?",
+                    (agent_id,),
+                ).fetchone()
+                if not session or str(session["queue_id"] or "") != queue_id:
+                    return None
+                status = str(session["status"] or "")
+                run_status = str(session["run_status"] or "")
+                safe_to_rebind = (
+                    status == "queued"
+                    or (status == "running" and run_status in ("", "queued"))
+                )
+                if not safe_to_rebind:
+                    return None
+        except Exception:
+            return None
+        return lambda: drain_turns(agent_id)
+
     with connect() as conn:
         init_tables(conn)
         interrupted = conn.execute(
@@ -7824,6 +7973,9 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             )
 
         wb_scheduler.add_terminal_listener(on_queue_terminal)
+    register_resolver = getattr(wb_scheduler, "register_runner_resolver", None)
+    if callable(register_resolver):
+        register_resolver("main_agent", resolve_main_agent_runner)
 
     @router.get("/main-agent-rules")
     def get_main_agent_rules():
@@ -9971,6 +10123,36 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                 }
             active_queue = _queue_row_for_agent(conn, row)
             queue_status = str((active_queue or {}).get("status") or "")
+            if active_queue and queue_status in ("uncertain", "cancel_uncertain"):
+                reconcile_uncertain = getattr(
+                    wb_scheduler, "reconcile_uncertain_processes", None,
+                )
+                if callable(reconcile_uncertain):
+                    reconcile_uncertain()
+                refreshed = queue_row(str(active_queue["id"])) or active_queue
+                active_queue = refreshed
+                queue_status = str(refreshed.get("status") or "")
+                if queue_status in ("uncertain", "cancel_uncertain"):
+                    error = str(
+                        refreshed.get("error")
+                        or "原执行进程状态尚不确定，保留写锁与子任务，暂不能确认取消。"
+                    )
+                    conn.execute(
+                        """
+                        UPDATE wb_main_agent
+                        SET status='running', run_status=?, last_error=?, updated=?
+                        WHERE id=?
+                        """,
+                        (queue_status, error, now(), agent_id),
+                    )
+                    conn.commit()
+                    return {
+                        "cancelled": False,
+                        "already_finished": False,
+                        "status": "running",
+                        "run_status": queue_status,
+                        "queue": refreshed,
+                    }
             if not active_queue or queue_status not in QUEUE_ACTIVE_STATUSES:
                 finish_cancelled(conn, agent_id)
                 conn.commit()
@@ -10030,17 +10212,15 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                 finish_cancelled(conn, agent_id)
                 conn.commit()
             elif queue_result["status"] == "cancel_uncertain":
-                followups.cancel_pending(conn, agent_id)
                 error = str(queue_result.get("error") or "取消失败，无法确认执行器已停止。")
-                timestamp = now()
                 conn.execute(
                     """
                     UPDATE wb_main_agent
-                    SET status='error', run_status='failed', last_error=?,
-                        run_finished=?, updated=?
+                    SET status='running', run_status='cancel_uncertain', last_error=?,
+                        run_finished='', updated=?
                     WHERE id=?
                     """,
-                    (error, timestamp, timestamp, agent_id),
+                    (error, now(), agent_id),
                 )
                 conn.commit()
             else:

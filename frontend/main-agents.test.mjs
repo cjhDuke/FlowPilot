@@ -12,6 +12,7 @@ import {
   clampListScroll,
   composerSendMode,
   currentSubtaskStatus,
+  describeActivity,
   failedEvents,
   groupSubagentEvents,
   groupSubtaskStatusMessages,
@@ -415,14 +416,38 @@ test('左侧状态、输入区提示与队列状态保持一致', () => {
   })
   assert.equal(activityOf({status: 'running', run_status: 'running', queue_status: 'completed'}).busy, false)
   assert.equal(activityOf({status: 'running', run_status: 'running', queue_status: 'failed'}).label, '执行失败')
+  assert.equal(activityOf({status: 'running', run_status: 'running', queue_status: 'interrupted'}).label, '已中断 · 待处理')
+  assert.equal(activityOf({status: 'running', run_status: 'running', queue_status: 'interrupted'}).busy, true)
+  assert.equal(activityOf({status: 'running', run_status: 'uncertain', queue_status: 'uncertain'}).label, '状态待确认')
+  assert.equal(activityOf({status: 'running', run_status: 'uncertain', queue_status: 'uncertain'}).tone, 'busy')
+  assert.equal(activityOf({status: 'running', run_status: 'cancel_uncertain', queue_status: 'cancel_uncertain'}).busy, true)
   assert.equal(activityOf({status: 'waiting', run_status: 'completed', queue_status: 'completed'}).busy, false)
   assert.equal(runStatusOf({status: 'running', run_status: 'idle', queue_status: 'running'}).label, '运行中')
   assert.equal(runStatusOf({status: 'queued', run_status: 'queued', queue_status: 'completed'}).label, '已完成')
+  assert.equal(runStatusOf({status: 'running', run_status: 'running', queue_status: 'uncertain'}).label, '状态待确认')
   const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
   assert.match(source, /const state = archived \? \{label: '已归档', tone: 'idle'\} : activityOf\(agent\)/)
   assert.match(source, /const selectedActivity = activityOf\(selected\)/)
   assert.match(source, /selectedActivity\.key === 'queued' \? '已进入执行队列'/)
   assert.match(source, /cancellingNow \? '取消中…' : '取消执行'/)
+})
+
+test('CLI 诊断事件在活动摘要中保留警告与可恢复工具错误语义', () => {
+  assert.equal(
+    describeActivity({title: 'Codex 配置警告', data: {diagnostic: true, config_warning: true}}),
+    'Codex 配置警告',
+  )
+  assert.equal(
+    describeActivity({
+      title: '可恢复工具错误',
+      data: {diagnostic: true, recoverable: true, tool: 'update_plan'},
+    }),
+    '可恢复工具错误 · update_plan',
+  )
+  assert.equal(
+    describeActivity({title: '读取文件', data: {tool: 'read_file', args: {path: 'README.md'}}}),
+    '读取文件 · README.md',
+  )
 })
 
 test('同一次命令失败只统计一次，主子任务交错和重复执行互不干扰', () => {

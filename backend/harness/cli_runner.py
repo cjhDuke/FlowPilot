@@ -95,6 +95,15 @@ def aggregate_cli_events(raw_events: list[dict[str, Any]]) -> list[dict[str, Any
                 "data": dict(event["data"]),
             })
             continue
+        if any((item.get("data") or {}).get("diagnostic") for item in items):
+            for item in items:
+                aggregated.append({
+                    "kind": "progress",
+                    "title": item["title"] or "CLI 诊断",
+                    "detail": _clip(item["detail"], _MAX_EVENT_DETAIL),
+                    "data": dict(item["data"]),
+                })
+            continue
         base_title = items[0]["title"] or "CLI 事件"
         lines: list[str] = []
         for item in items:
@@ -317,6 +326,7 @@ def run_cli_harness(
     stderr_lines: list[str] = []
     last_progress_at = time.monotonic()
     stdout_progress_events = 0
+    diagnostic_seen: set[tuple[str, str]] = set()
     conflict_codex = actor == "conflict_agent" and executor_id == "codex"
     codex_options = {"conflict_codex": True} if conflict_codex else {}
     codex_parser = (
@@ -325,10 +335,41 @@ def run_cli_harness(
     )
     structured_parser = codex_parser or cli_agents.StructuredOutputParser(executor_id)
 
+    def _emit_diagnostic(message: str, category: str, stream_name: str):
+        message = str(message or "").strip()
+        if not message or not category:
+            return
+        key = (category, message)
+        if key in diagnostic_seen:
+            return
+        diagnostic_seen.add(key)
+        titles = {
+            "config_warning": "Codex 配置警告" if executor_id == "codex" else "CLI 配置警告",
+            "warning": "CLI 警告",
+            "recoverable_tool": "可恢复工具错误",
+        }
+        data = {
+            "diagnostic": True,
+            "fatal": False,
+            "severity": "warning" if category != "recoverable_tool" else "recoverable",
+            "stream": stream_name,
+        }
+        if category == "config_warning":
+            data["config_warning"] = True
+        elif category == "recoverable_tool":
+            data["recoverable"] = True
+            data["tool"] = cli_agents._recoverable_tool_name(message)
+        _emit("progress", titles.get(category, "CLI 诊断"), _clip(message, _MAX_EVENT_DETAIL), data)
+
     def _on_output(stream_name: str, line: str):
         nonlocal last_progress_at, stdout_progress_events
         if stream_name == "stderr":
             stderr_lines.append(line)
+            stripped = str(line or "").strip()
+            if stripped:
+                category = cli_agents._classify_cli_error(stripped)
+                if category:
+                    _emit_diagnostic(stripped, category, "stderr")
             return
         stdout_lines.append(line)
         parsed = structured_parser.feed_line(line)
@@ -488,6 +529,15 @@ def run_cli_harness(
     if parsed_output and parsed_output.get("errors"):
         ok = False
         error = error or parsed_output["errors"][0]
+    if parsed_output and parsed_output.get("warning_only"):
+        ok = False
+        error = error or "Codex 仅返回配置警告，未收到执行结果。"
+    if parsed_output and parsed_output.get("diagnostic_only"):
+        ok = False
+        error = error or "Codex 仅返回可恢复诊断信息，未收到执行结果。"
+    if actor == "sub_agent" and ok and not text.strip():
+        ok = False
+        error = error or "子 Agent 未返回最终结果。"
     if actor == "conflict_agent" and ok and not text and not file_changes and executor_id != "codex":
         ok = False
         error = "CLI 未返回文本或文件变更。"

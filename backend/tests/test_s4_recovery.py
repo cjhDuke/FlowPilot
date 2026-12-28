@@ -43,8 +43,9 @@ def test_reconcile_on_startup_queued_and_exited(temp_db, tmp_path):
     with sqlite3.connect(temp_db) as conn:
         conn.row_factory = sqlite3.Row
         q_q = conn.execute("SELECT * FROM wb_queue WHERE id='q_queued'").fetchone()
-        assert q_q["status"] == "interrupted"
-        assert "排队" in q_q["error"]
+        assert q_q["status"] == "queued"
+        assert q_q["error"] == ""
+        assert "Runner" in q_q["wait_reason"]
 
         q_d = conn.execute("SELECT * FROM wb_queue WHERE id='q_running_dead'").fetchone()
         assert q_d["status"] == "interrupted"
@@ -98,6 +99,141 @@ def test_reconcile_on_startup_alive_process(temp_db, tmp_path):
     finally:
         proc.terminate()
         proc.wait()
+
+
+def test_startup_unknown_process_stays_uncertain_and_keeps_write_lock(
+    temp_db, tmp_path, monkeypatch,
+):
+    import scheduler as scheduler_module
+    monkeypatch.setattr(scheduler_module, "_is_pid_alive", lambda _pid: None)
+    with sqlite3.connect(temp_db) as conn:
+        conn.execute("INSERT INTO wb_repo VALUES ('repo_unknown', ?)", (str(tmp_path),))
+        conn.execute(
+            """
+            INSERT INTO wb_queue (
+                id, kind, item_id, repository_id, exclusive_write, status, lease, pid, created
+            ) VALUES (
+                'q_unknown', 'change', 'item_unknown', 'repo_unknown', 1,
+                'running', 'old_lease', 424242, '2026-01-01T00:00:00Z'
+            )
+            """
+        )
+        conn.commit()
+
+    from concurrent.futures import ThreadPoolExecutor
+    workers = ThreadPoolExecutor(max_workers=2)
+    scheduler = WorkbenchScheduler(temp_db, workers, lease="new_lease")
+    try:
+        with sqlite3.connect(temp_db) as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute("SELECT * FROM wb_queue WHERE id='q_unknown'").fetchone()
+            assert row["status"] == "uncertain"
+            assert "状态未知" in row["error"]
+
+        queued = scheduler.enqueue(
+            kind="change",
+            item_id="item_after_unknown",
+            repository_id="repo_unknown",
+            runner=lambda: None,
+            exclusive_write=True,
+        )
+        with sqlite3.connect(temp_db) as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(
+                "SELECT status, wait_reason FROM wb_queue WHERE id=?",
+                (queued["id"],),
+            ).fetchone()
+        assert row["status"] == "queued"
+        assert "无法确认停止" in row["wait_reason"]
+    finally:
+        workers.shutdown(wait=False)
+
+
+def test_missing_runner_stays_queued_and_rebinds_without_failure(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    db_path = tmp_path / "missing-runner.sqlite3"
+    init_scheduler_tables(db_path)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO wb_queue (
+                id, kind, item_id, repository_id, status, lease, wait_reason, created
+            ) VALUES (
+                'q_missing', 'recoverable', 'item_missing', 'repo_missing',
+                'queued', '', '', '2026-01-01T00:00:00Z'
+            )
+            """
+        )
+        conn.commit()
+
+    executed = []
+    workers = ThreadPoolExecutor(max_workers=2)
+    scheduler = WorkbenchScheduler(db_path, workers, lease="new_lease")
+    try:
+        scheduler.dispatch()
+        with sqlite3.connect(db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute("SELECT * FROM wb_queue WHERE id='q_missing'").fetchone()
+        assert row["status"] == "queued"
+        assert row["error"] == ""
+        assert row["ended"] == ""
+        assert "Runner" in row["wait_reason"]
+
+        scheduler.register_runner_resolver(
+            "recoverable",
+            lambda item: lambda: executed.append(item["id"]),
+        )
+        deadline = time.time() + 5
+        status = ""
+        while time.time() < deadline:
+            with sqlite3.connect(db_path) as conn:
+                status = conn.execute(
+                    "SELECT status FROM wb_queue WHERE id='q_missing'"
+                ).fetchone()[0]
+            if status == "completed":
+                break
+            time.sleep(0.02)
+        assert executed == ["q_missing"]
+        assert status == "completed"
+    finally:
+        workers.shutdown(wait=False)
+
+
+def test_idempotent_enqueue_rebinds_existing_queued_runner(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    db_path = tmp_path / "rebind-enqueue.sqlite3"
+    init_scheduler_tables(db_path)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO wb_queue (
+                id, kind, item_id, repository_id, status, lease, created, request_id
+            ) VALUES (
+                'q_rebind_enqueue', 'recoverable', 'item_rebind', 'repo_rebind',
+                'queued', '', '2026-01-01T00:00:00Z', 'same-request'
+            )
+            """
+        )
+        conn.commit()
+
+    executed = []
+    workers = ThreadPoolExecutor(max_workers=2)
+    try:
+        scheduler = WorkbenchScheduler(db_path, workers, lease="new_lease")
+        row = scheduler.enqueue(
+            kind="recoverable",
+            item_id="item_rebind",
+            repository_id="repo_rebind",
+            runner=lambda: executed.append("rebound"),
+            request_id="same-request",
+        )
+        deadline = time.time() + 5
+        while time.time() < deadline and not executed:
+            time.sleep(0.02)
+        assert row["id"] == "q_rebind_enqueue"
+        assert executed == ["rebound"]
+    finally:
+        workers.shutdown(wait=False)
 
 
 def test_resolve_and_handoff_endpoints(temp_db, tmp_path):

@@ -1519,6 +1519,141 @@ def codex_image_fields(item: dict) -> list[dict]:
     return result
 
 
+_CONFIG_WARNING = re.compile(
+    r"^(?:(?:\[warn(?:ing)?\]|warn(?:ing)?:)\s*)?(?:config(?:uration)?[ _-]warnings?\b|"
+    r"(?:experimental|unstable) features enabled:|"
+    r"under-development features enabled:|(?:the )?`[^\n`]+` is deprecated\b|"
+    r"project config\.toml files are disabled\b|配置警告)",
+    re.IGNORECASE,
+)
+
+
+def _is_codex_config_warning(text) -> bool:
+    value = str(text or "").strip()
+    if not value:
+        return False
+    if _CONFIG_WARNING.match(value):
+        return True
+    config = re.search(
+        r"config(?:uration)?|setting|option|key|field|配置|设置",
+        value,
+        re.IGNORECASE,
+    )
+    negated_ignored = bool(re.search(
+        r"\bnot\s+(?:ignor(?:e|ed|ing)|skip(?:ped|ping)?)\b|(?:不|未)忽略",
+        value,
+        re.IGNORECASE,
+    ))
+    ignored = bool(
+        re.search(
+            r"\b(?:ignor(?:e|ed|ing)|skip(?:ped|ping)?)\b|忽略",
+            value,
+            re.IGNORECASE,
+        )
+        and not negated_ignored
+    )
+    unknown = re.search(
+        r"unrecognized|unknown|unsupported|unused|not (?:recognized|supported|found)|"
+        r"不识别|未知",
+        value,
+        re.IGNORECASE,
+    )
+    config_key = re.search(
+        r"\b[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+\b",
+        value,
+        re.IGNORECASE,
+    )
+    warning_marker = bool(
+        re.search(
+            r"(?:^|[\s:\[])(?:warn(?:ing)?|警告)(?:[\s:\]]|$)|\[warn(?:ing)?\]",
+            value,
+            re.IGNORECASE,
+        )
+    )
+    if ignored and (config or config_key) and (unknown or warning_marker or config_key):
+        return True
+    if config and unknown and not negated_ignored:
+        return True
+    if config and warning_marker and re.search(
+        r"\bdeprecated\b|已弃用|将弃用",
+        value,
+        re.IGNORECASE,
+    ):
+        return True
+    return False
+
+
+def _recoverable_tool_name(text) -> str:
+    value = str(text or "").strip()
+    if not value:
+        return ""
+    patterns = (
+        r"\bunsupported\s+call\s*[:：]\s*[`'\"]?([A-Za-z0-9_.:/-]+)",
+        r"\b(?:unknown|unrecognized|unsupported)\s+(?:tool|function)\s*"
+        r"[:：]?\s*[`'\"]?([A-Za-z0-9_.:/-]+)?",
+        r"\b(?:tool|function|call)\s+(?:to\s+)?[`'\"]?([A-Za-z0-9_.:/-]+)[`'\"]?\s+"
+        r"(?:is\s+)?(?:not\s+(?:supported|available|found)|unsupported|unavailable)\b",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, value, re.IGNORECASE)
+        if match:
+            return str(match.group(1) or "").strip()
+    return ""
+
+
+def _classify_cli_error(
+    message,
+    *,
+    severity: str = "",
+    event_type: str = "",
+) -> str:
+    if str(event_type or "").strip().lower() in ("turn.failed", "failed"):
+        return ""
+    if str(severity or "").strip().lower() in ("warning", "warn"):
+        return "warning"
+    if _is_codex_config_warning(message):
+        return "config_warning"
+    if _recoverable_tool_name(message):
+        return "recoverable_tool"
+    return ""
+
+
+def _diagnostic_event(
+    message: str,
+    category: str,
+    *,
+    source: str = "CLI",
+    event_type: str = "",
+) -> dict:
+    titles = {
+        "config_warning": f"{source} 配置警告",
+        "warning": f"{source} 警告",
+        "recoverable_tool": "可恢复工具错误",
+    }
+    title = titles.get(category, f"{source} 诊断信息")
+    data = {
+        "diagnostic": True,
+        "fatal": False,
+        "severity": "warning",
+        "event_type": event_type,
+    }
+    if category == "config_warning":
+        data["config_warning"] = True
+    elif category == "recoverable_tool":
+        tool = _recoverable_tool_name(message)
+        data.update({
+            "severity": "recoverable",
+            "recoverable": True,
+            "tool": tool,
+        })
+    return _codex_event("progress", title, message, data)
+
+
+def _codex_error_severity(obj: dict) -> str:
+    item = obj.get("item") if isinstance(obj.get("item"), dict) else {}
+    return str(obj.get("severity") or item.get("severity") or "").strip().lower()
+
+
 def _codex_item_events(lifecycle: str, item: dict) -> tuple[list[dict], str, list[str]]:
     events: list[dict] = []
     final_text = ""
@@ -1644,8 +1779,17 @@ def _codex_item_events(lifecycle: str, item: dict) -> tuple[list[dict], str, lis
             return events, final_text, fatal_errors
         message = _codex_text(item.get("message") or item.get("error") or item).strip()
         if message:
-            events.append(_codex_event("error", "Codex 错误", message, {"fatal": True}))
-            fatal_errors.append(message)
+            severity = str(item.get("severity") or "").strip().lower()
+            category = _classify_cli_error(
+                message, severity=severity, event_type="item.error",
+            )
+            if category:
+                events.append(_diagnostic_event(
+                    message, category, source="Codex", event_type="item.error",
+                ))
+            else:
+                events.append(_codex_event("error", "Codex 错误", message, {"fatal": True}))
+                fatal_errors.append(message)
         return events, final_text, fatal_errors
 
     return events, final_text, fatal_errors
@@ -1704,6 +1848,16 @@ def _parse_codex_object(obj: dict) -> tuple[bool, list[dict], str, list[str], di
         else:
             message = _codex_text(raw_error).strip()
         message = message or "Codex 返回了明确的错误事件"
+        if typ == "error":
+            severity = _codex_error_severity(obj)
+            category = _classify_cli_error(
+                message, severity=severity, event_type=typ,
+            )
+            if category:
+                events.append(_diagnostic_event(
+                    message, category, source="Codex", event_type=typ,
+                ))
+                return True, events, final_text, fatal_errors, usage
         events.append(_codex_event(
             "error",
             "Codex 执行失败" if typ == "turn.failed" else "Codex 错误",
@@ -1724,63 +1878,6 @@ def _parse_codex_object(obj: dict) -> tuple[bool, list[dict], str, list[str], di
         return True, events, final_text, fatal_errors, usage
 
     return False, events, final_text, fatal_errors, usage
-
-
-_CONFIG_WARNING = re.compile(
-    r"^(?:(?:\[warn(?:ing)?\]|warn(?:ing)?:)\s*)?(?:config(?:uration)?[ _-]warnings?\b|"
-    r"(?:experimental|unstable) features enabled:|"
-    r"under-development features enabled:|(?:the )?`[^\n`]+` is deprecated\b|"
-    r"project config\.toml files are disabled\b|配置警告)",
-    re.IGNORECASE,
-)
-
-
-def _is_codex_config_warning(text) -> bool:
-    value = str(text or "").strip()
-    if not value:
-        return False
-    if _CONFIG_WARNING.match(value):
-        return True
-    config = re.search(
-        r"config(?:uration)?|setting|option|key|field|配置|设置",
-        value,
-        re.IGNORECASE,
-    )
-    ignored = bool(
-        re.search(
-            r"\b(?:ignor(?:e|ed|ing)|skip(?:ped|ping)?)\b|忽略",
-            value,
-            re.IGNORECASE,
-        )
-        and not re.search(
-            r"\bnot\s+(?:ignor(?:e|ed|ing)|skip(?:ped|ping)?)\b|(?:不|未)忽略",
-            value,
-            re.IGNORECASE,
-        )
-    )
-    unknown = re.search(
-        r"unrecognized|unknown|unsupported|unused|not (?:recognized|supported|found)|"
-        r"不识别|未知",
-        value,
-        re.IGNORECASE,
-    )
-    if not (config and unknown):
-        return False
-    if ignored:
-        return True
-    return bool(
-        re.search(
-            r"(?:^|[\s:\[])(?:warn(?:ing)?|警告)(?:[\s:\]]|$)|\[warn(?:ing)?\]",
-            value,
-            re.IGNORECASE,
-        )
-    )
-
-
-def _codex_error_severity(obj: dict) -> str:
-    item = obj.get("item") if isinstance(obj.get("item"), dict) else {}
-    return str(obj.get("severity") or item.get("severity") or "").strip().lower()
-
 
 def _codex_stderr_error(stderr: str) -> str:
     for raw in str(stderr or "").splitlines():
@@ -1842,39 +1939,25 @@ class CodexOutputParser:
         self.structured = True
         parsed["recognized"] = True
         parsed["structured"] = True
-        if self.conflict_codex:
-            typ = obj.get("type")
-            if typ == "turn.completed":
-                self.completed = True
-            if typ == "turn.failed":
-                if errors:
-                    self.errors.insert(0, errors[0])
-            elif errors:
-                severity_warning = _codex_error_severity(obj) in ("warning", "warn")
-                ignored_warnings = [
-                    message for message in errors
-                    if _is_codex_config_warning(message) or severity_warning
-                ]
-                if ignored_warnings:
-                    self.config_warning = True
-                    warning_set = set(ignored_warnings)
-                    events = [
-                        _codex_event("progress", "Codex 配置警告", event.get("detail") or "")
-                        if event.get("kind") == "error"
-                        and (event.get("detail") or "") in warning_set
-                        else event
-                        for event in events
-                    ]
-                    errors = [
-                        message for message in errors
-                        if message not in warning_set
-                    ]
+        if obj.get("type") == "turn.completed":
+            self.completed = True
+        if any(
+            isinstance(event.get("data"), dict)
+            and event["data"].get("config_warning")
+            for event in events
+        ):
+            self.config_warning = True
         self.events.extend(events)
         if final_text:
             self.final_text = final_text
         for message in errors:
             if message and message not in self.errors:
                 self.errors.append(message)
+        if obj.get("type") == "turn.failed" and errors:
+            primary = errors[0]
+            if primary in self.errors:
+                self.errors.remove(primary)
+            self.errors.insert(0, primary)
         if usage:
             self.usage = {**self.usage, **usage}
         parsed["events"] = list(events)
@@ -2888,6 +2971,8 @@ class StructuredOutputParser:
         name = info.get("name") or "工具"
         call_id = info.get("call_id") or ""
         detail = info.get("output_text") or info.get("status") or name
+        is_error = bool(info.get("is_error"))
+        recoverable = is_error and bool(_recoverable_tool_name(detail))
         self._push_event(_codex_event(
             "tool_result",
             f"工具结果: {name}",
@@ -2899,6 +2984,8 @@ class StructuredOutputParser:
                 "status": info.get("status") or "completed",
                 "exit_code": info.get("exit_code"),
                 "output": info.get("output_text") or "",
+                "is_error": is_error,
+                "recoverable": recoverable,
             },
         ))
 
@@ -3044,11 +3131,25 @@ class StructuredOutputParser:
             return True, {}
 
         if low in ("error", "turn.failed", "failed") or low.endswith(".error"):
-            self._push_error(
-                _error_message_from_object(obj),
-                title="CLI 执行失败" if low == "turn.failed" else "CLI 错误",
+            error_message = _error_message_from_object(obj)
+            category = _classify_cli_error(
+                error_message,
+                severity=_codex_error_severity(obj),
                 event_type=low,
             )
+            if category:
+                self._push_event(_diagnostic_event(
+                    error_message,
+                    category,
+                    source="CLI",
+                    event_type=low,
+                ))
+            else:
+                self._push_error(
+                    error_message,
+                    title="CLI 执行失败" if low == "turn.failed" else "CLI 错误",
+                    event_type=low,
+                )
             return True, {}
 
         if _is_result_event_type(low, obj):
@@ -3210,12 +3311,14 @@ def parse_codex_output(stdout: str, *, conflict_codex: bool = False) -> dict:
     result = parser.result()
     if not result["structured"]:
         text = str(stdout or "").strip()
-        if conflict_codex and text:
+        if text:
             plain = [line.strip() for line in text.splitlines() if line.strip()]
             if plain and all(_is_codex_config_warning(line) for line in plain):
                 text = ""
-                if not (result["completed"] or result["errors"]):
-                    result["warning_only"] = True
+                result["warning_only"] = not (result["completed"] or result["errors"])
+            elif plain and all(_recoverable_tool_name(line) for line in plain):
+                text = ""
+                result["diagnostic_only"] = True
         result["text"] = text
     return result
 
@@ -3485,10 +3588,13 @@ def execute_cli_agent(
     completed = bool((parsed_output or {}).get("completed"))
     has_result = completed or bool(result_text)
     stderr_error = _codex_stderr_error(full_stderr) if conflict_codex else ""
-    if conflict_codex and parsed_output and (
-        proc.returncode != 0 or parsed_output["errors"] or parsed_output.get("warning_only")
-        or stderr_error or not has_result
-    ):
+    codex_diagnostic_only = bool(
+        executor == "codex" and parsed_output
+        and (parsed_output.get("warning_only") or parsed_output.get("diagnostic_only"))
+    )
+    if codex_diagnostic_only or (conflict_codex and parsed_output and (
+        proc.returncode != 0 or parsed_output["errors"] or stderr_error or not has_result
+    )):
         lines = [line.strip() for line in full_stderr.splitlines()
                  if line.strip() and not _is_codex_config_warning(line.strip())]
         fatal = [line for line in lines if re.search(r"\b(?:error|fatal)\b", line, re.I)]
@@ -3499,6 +3605,8 @@ def execute_cli_agent(
         )
         if not reason and parsed_output.get("warning_only"):
             reason = "Codex 仅返回配置警告，未收到执行结果"
+        if not reason and parsed_output.get("diagnostic_only"):
+            reason = "Codex 仅返回可恢复诊断信息，未收到执行结果"
         if not reason and not has_result:
             reason = "Codex 未返回正常执行结果"
         return {

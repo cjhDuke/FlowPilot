@@ -443,6 +443,40 @@ def test_codex_json_output_parser_extracts_events_result_and_usage():
     assert cli_agents.extract_codex_result("普通文本") == "普通文本"
 
 
+def test_codex_plain_config_warning_is_diagnostic_only():
+    raw = (
+        "Codex is ignoring 1 unrecognized configuration setting. "
+        "Check for typos or deprecated settings.\n"
+        "  user (config.toml): `computer_use.windows.always_allowed_app_ids` is ignored."
+    )
+    parsed = cli_agents.parse_codex_output(raw)
+
+    assert parsed["structured"] is False
+    assert parsed["text"] == ""
+    assert parsed["warning_only"] is True
+    assert parsed["errors"] == []
+
+
+def test_codex_recoverable_tool_error_preserves_completed_result():
+    raw = "\n".join(json.dumps(item, ensure_ascii=False) for item in [
+        {"type": "thread.started", "thread_id": "thread-recoverable"},
+        {"type": "error", "message": "unsupported call: update_plan"},
+        {"type": "agent_message", "message": "已完成"},
+        {"type": "turn.completed"},
+    ])
+    parsed = cli_agents.parse_codex_output(raw)
+
+    assert parsed["completed"] is True
+    assert parsed["text"] == "已完成"
+    assert parsed["errors"] == []
+    assert any(
+        event["kind"] == "progress"
+        and event["data"].get("recoverable") is True
+        and event["data"].get("tool") == "update_plan"
+        for event in parsed["events"]
+    )
+
+
 def test_execute_codex_jsonl_returns_final_text_not_raw_json(monkeypatch, tmp_path):
     import io
 
@@ -846,6 +880,27 @@ def test_structured_output_parser_supports_generic_jsonl_and_plain_text():
     assert plain["structured"] is False
     assert plain["events"] == []
     assert plain["text"] == "plain CLI output"
+
+
+def test_generic_cli_tool_error_is_recorded_without_overriding_final_result():
+    raw = "\n".join(json.dumps(item, ensure_ascii=False) for item in [
+        {
+            "type": "tool_result",
+            "call_id": "call-plan",
+            "tool": "update_plan",
+            "is_error": True,
+            "content": "unsupported call: update_plan",
+        },
+        {"type": "assistant_message", "text": "通用 CLI 已完成"},
+    ])
+    parsed = cli_agents.parse_cli_output("cursor", raw)
+
+    assert parsed["text"] == "通用 CLI 已完成"
+    assert parsed["errors"] == []
+    results = [event for event in parsed["events"] if event["kind"] == "tool_result"]
+    assert len(results) == 1
+    assert results[0]["data"]["is_error"] is True
+    assert results[0]["data"]["recoverable"] is True
 
 
 @pytest.mark.parametrize("executor", ["opencode", "qwen", "aider", "custom:local"])
