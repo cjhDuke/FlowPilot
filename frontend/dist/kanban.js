@@ -4,7 +4,8 @@ import {createConfirmDialog, createConfirmController} from './confirm-dialog.js'
 import {useAnimatedPresence} from './sheet-motion.js'
 import {
   CLAIM_NOTICE_EVENT, claimFailureMessage, claimProgressMessage, claimSuccessMessage,
-  createClaimNotice, emitClaimNotice,
+  createClaimNotice, createFailureMessage, createSuccessMessage, emitClaimNotice,
+  startCreateNoticeProgress,
 } from './claim-notice.js'
 import {
   COLUMNS, PRIORITIES, PRIORITY_LABELS, STATUS_LABELS,
@@ -78,15 +79,18 @@ const AUTO_SYNC_STATUS_REFRESH_MS = 5000
 const CLAIM_PROGRESS_POLL_MS = 650
 const CLAIM_DEFAULT_PROGRESS = '正在加载，请稍候…'
 const KANBAN_CARDS_CACHE = new Map()
+const KANBAN_WRITE_VERSIONS = new Map()
 const ACTIVE_CLAIMS = new Map()
+const BOARD_UPDATERS = new Map()
+let CREATE_OPERATION_SEQUENCE = 0
 
 
-function readKanbanCache(repo) {
+export function readKanbanCache(repo) {
   if (!repo) return null
   return KANBAN_CARDS_CACHE.get(repo) || null
 }
 
-function rememberKanbanCards(repo, cards) {
+export function rememberKanbanCards(repo, cards) {
   if (KANBAN_CARDS_CACHE.get(repo)?.cards === cards) return
   if (!repo || !Array.isArray(cards)) return
   KANBAN_CARDS_CACHE.set(repo, {cards, at: Date.now()})
@@ -104,6 +108,110 @@ function replaceKanbanCachedCard(saved) {
     cache.cards = sortCards(cache.cards.map(item => item.id === saved.id ? saved : item))
     cache.at = Date.now()
   }
+}
+
+export function upsertKanbanCachedCard(boardCacheKey, saved) {
+  if (!boardCacheKey || !saved?.id) return
+  KANBAN_WRITE_VERSIONS.set(boardCacheKey, (KANBAN_WRITE_VERSIONS.get(boardCacheKey) || 0) + 1)
+  const cache = KANBAN_CARDS_CACHE.get(boardCacheKey)
+  if (cache && Array.isArray(cache.cards)) {
+    const exists = cache.cards.some(item => item.id === saved.id)
+    cache.cards = sortCards(exists
+      ? cache.cards.map(item => item.id === saved.id ? saved : item)
+      : [...cache.cards, saved])
+    cache.at = Date.now()
+  }
+  for (const update of BOARD_UPDATERS.get(boardCacheKey) || []) update(saved)
+}
+
+export function subscribeKanbanBoard(boardCacheKey, update) {
+  if (!boardCacheKey || typeof update !== 'function') return () => {}
+  let updaters = BOARD_UPDATERS.get(boardCacheKey)
+  if (!updaters) {
+    updaters = new Set()
+    BOARD_UPDATERS.set(boardCacheKey, updaters)
+  }
+  updaters.add(update)
+  return () => {
+    updaters.delete(update)
+    if (!updaters.size) BOARD_UPDATERS.delete(boardCacheKey)
+  }
+}
+
+export function nextCreateOperationId() {
+  CREATE_OPERATION_SEQUENCE += 1
+  return `create-${Date.now().toString(36)}-${CREATE_OPERATION_SEQUENCE.toString(36)}`
+}
+
+export function readKanbanWriteVersion(boardCacheKey) {
+  return KANBAN_WRITE_VERSIONS.get(boardCacheKey) || 0
+}
+
+export function buildCreateFormData(body, pending = []) {
+  const form = new FormData()
+  form.append('payload', JSON.stringify(body))
+  for (const item of pending) {
+    form.append('files', item.file, item.filename)
+  }
+  return form
+}
+
+function cleanProblemText(problem) {
+  if (typeof problem === 'string') return problem.trim()
+  return String(problem?.message || '').trim()
+}
+
+export function runBackgroundCreateTask(options = {}) {
+  const operationId = options.operationId || nextCreateOperationId()
+  const title = String(options.title || '').trim()
+  const emit = typeof options.emit === 'function' ? options.emit : emitClaimNotice
+  const progress = startCreateNoticeProgress(
+    {itemId: operationId, title, progress: options.progress},
+    {emit, intervalMs: options.intervalMs, now: options.now},
+  )
+  const publishResult = (phase, message, noticeTitle = title) => {
+    progress.stop()
+    try {
+      emit(createClaimNotice({
+        kind: 'create',
+        itemId: operationId,
+        title: noticeTitle,
+        phase,
+        message,
+        elapsed: progress.elapsed,
+      }))
+    } catch { /* Notification updates must not alter the background request result. */ }
+  }
+  let pending
+  try {
+    pending = typeof options.send === 'function'
+      ? Promise.resolve(options.send())
+      : Promise.reject(new Error('缺少创建请求。'))
+  } catch (problem) {
+    pending = Promise.reject(problem)
+  }
+  return pending.then(
+    saved => {
+      let note = options.successNote
+      if (typeof note === 'function') {
+        try { note = note(saved) } catch { note = '' }
+      }
+      publishResult(
+        'success',
+        createSuccessMessage(saved || {}, {note}),
+        saved?.title || title,
+      )
+      try {
+        if (typeof options.onSuccess === 'function') options.onSuccess(saved)
+      } catch { /* The request already succeeded; callback errors must not retry it. */ }
+      return saved
+    },
+    problem => {
+      const reason = cleanProblemText(problem) || '请检查网络后手动重试'
+      publishResult('error', createFailureMessage(title, reason))
+      return null
+    },
+  )
 }
 
 function readClaimMemory(repo) {
@@ -565,6 +673,7 @@ export function createKanban(React, glass, request, Choice) {
     const uploadInput = useRef(null)
     const pendingAttachmentsRef = useRef([])
     const pendingSequence = useRef(0)
+    const submittedDraftRef = useRef(null)
     const profiles = models?.profiles
     const agentOptions = useMemo(() => decompositionAgentOptions(profiles), [profiles])
     const preferredAgent = agentOptions.find(item => item.value === models?.active?.id)?.value
@@ -598,10 +707,17 @@ export function createKanban(React, glass, request, Choice) {
       pendingAttachmentsRef.current = []
     }, [])
 
+    useEffect(() => subscribeKanbanBoard(boardCacheKey, saved => {
+      setCards(items => sortCards([
+        ...(Array.isArray(items) ? items : []).filter(item => item.id !== saved.id),
+        saved,
+      ]))
+    }), [boardCacheKey])
+
     useEffect(() => {
       const onClaimNotice = event => {
         const notice = event.detail
-        if (!notice?.itemId) return
+        if (!notice?.itemId || notice.kind === 'create') return
         setActiveClaimIds(current => {
           const has = current.has(notice.itemId)
           if (notice.phase === 'progress') {
@@ -728,9 +844,11 @@ export function createKanban(React, glass, request, Choice) {
       const query = encodeURIComponent(boardRepo)
       async function load(background = false) {
         if (background && (pollingPaused.current || mutating.current)) return
+        const writeVersion = readKanbanWriteVersion(boardCacheKey)
         try {
           const items = await request('/kanban?repo=' + query)
           if (!live) return
+          if (background && writeVersion !== readKanbanWriteVersion(boardCacheKey)) return
           setCards(sortCards(items))
           if (!background) setError('')
         } catch (problem) {
@@ -1561,62 +1679,86 @@ export function createKanban(React, glass, request, Choice) {
       return data
     }
 
+    function buildCreateSender(body, pending) {
+      if (!pending.length) {
+        return () => request('/kanban', 'POST', body).then(data => ({
+          ...data,
+          attachments: Array.isArray(data?.attachments) ? data.attachments : [],
+        }))
+      }
+      const form = buildCreateFormData(body, pending)
+      return () => fetch('/api/kanban/create-with-attachments', {
+        method: 'POST',
+        credentials: 'same-origin',
+        body: form,
+      })
+        .then(response => readKanbanResponse(response, '创建需求'))
+        .then(data => {
+          if (!data || typeof data.id !== 'string') {
+            throw Error('服务端未返回已创建的需求。')
+          }
+          return {...data, attachments: Array.isArray(data.attachments) ? data.attachments : []}
+        })
+    }
+
+    function submitNewRequirement() {
+      if (!editing || editing.id || busy || attachmentBusy || !editing.title.trim()) return
+      if (submittedDraftRef.current === editing) return
+      const title = editing.title.trim()
+      const pending = [...pendingAttachmentsRef.current]
+      const body = payload()
+      const operationId = nextCreateOperationId()
+      const boardKey = boardCacheKey
+      const source = boardSource
+      const send = buildCreateSender(body, pending)
+      submittedDraftRef.current = editing
+      setError('')
+      setAttachmentError('')
+      setAttachmentStale(false)
+      setAttachmentDrop(false)
+      setNotice('')
+      clearPendingAttachments()
+      setEditing(null)
+      runBackgroundCreateTask({
+        operationId,
+        title,
+        progress: pending.length
+          ? '正在上传附件并保存…'
+          : source === 'github' ? '正在提交到 GitHub…' : '',
+        successNote: saved => source === 'github'
+          ? (saved?.approval_warning || (saved?.status === 'backlog'
+            ? '已自动批准并加入待办'
+            : '已提交，等待评审后加入待办'))
+          : '',
+        send,
+        onSuccess: saved => {
+          if (!saved?.id) return
+          upsertKanbanCachedCard(boardKey, saved)
+        },
+      })
+    }
+
     async function save(event) {
       event.preventDefault()
       if (!editing || busy || attachmentBusy || !editing.title.trim()) return
       const targetId = editing.id
-      const pending = targetId ? [] : [...pendingAttachmentsRef.current]
+      if (!targetId) {
+        submitNewRequirement()
+        return
+      }
+      const existingAttachments = editing.attachments || []
       setBusy(true)
       setAction('save')
       setError('')
       setAttachmentError('')
       try {
-        const creating = !targetId
-        let saved
-        if (!targetId && pending.length) {
-          const form = new FormData()
-          form.append('payload', JSON.stringify(payload()))
-          for (const item of pending) {
-            form.append('files', item.file, item.filename)
-          }
-          const response = await fetch('/api/kanban/create-with-attachments', {
-            method: 'POST',
-            credentials: 'same-origin',
-            body: form,
-          })
-          const data = await readKanbanResponse(response, '创建需求')
-          if (!data || typeof data.id !== 'string') {
-            throw Error('服务端未返回已创建的需求。')
-          }
-          saved = {...data, attachments: Array.isArray(data.attachments) ? data.attachments : []}
-        } else if (targetId) {
-          saved = await request('/kanban/' + targetId, 'PATCH', payload())
-        } else {
-          const data = await request('/kanban', 'POST', payload())
-          saved = {...data, attachments: Array.isArray(data?.attachments) ? data.attachments : []}
-        }
-        setCards(items => sortCards(targetId
-          ? items.map(item => item.id === saved.id
-            ? {...saved, attachments: editing.attachments || saved.attachments || []}
-            : item)
-          : [...(items || []), saved]))
-        if (pending.length) {
-          clearPendingAttachments()
-          setNotice(`已新建需求并上传 ${saved.attachments.length} 个附件。`)
-        }
+        const saved = await request('/kanban/' + targetId, 'PATCH', payload())
+        setCards(items => sortCards((items || []).map(item => item.id === saved.id
+          ? {...saved, attachments: existingAttachments || saved.attachments || []}
+          : item)))
         setEditing(null)
-        if (creating && boardSource === 'github') {
-          setNotice(saved.approval_warning || (saved.status === 'backlog'
-            ? '已自动批准并加入待办。'
-            : '已提交，等待评审后加入待办。'))
-        }
       } catch (problem) {
-        const message = problem?.message || String(problem)
-        if (pending.length && (problem?.status === 400 || problem?.status === 413)) {
-          setAttachmentError(message)
-        } else {
-          setError(message)
-        }
+        setError(problem?.message || String(problem))
       } finally {
         setBusy(false)
         setAction('')
@@ -2243,6 +2385,8 @@ export function createKanban(React, glass, request, Choice) {
             : directGithubEntry
               ? '当前账号具备仓库写权限，提交后会自动批准并直接进入待办。'
               : '提交后进入待审核，通过评审后才会加入待办。'),
+        !editing?.id && h('p', {className: 'kanban-agent-note'},
+          '点击“保存”后立即转入后台，可继续操作其他页面；完成后会在右下角提示。'),
         h('label', null, '标题',
           h(Input, {value: editing?.title || '', maxLength: 200,
             onValueChange: value => setEditing({...editing, title: value}),

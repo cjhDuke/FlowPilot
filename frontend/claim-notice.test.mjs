@@ -7,7 +7,11 @@ import {
   claimProgressMessage,
   claimSuccessMessage,
   createClaimNotice,
+  createFailureMessage,
+  createProgressMessage,
+  createSuccessMessage,
   emitClaimNotice,
+  startCreateNoticeProgress,
 } from './dist/claim-notice.js'
 
 test('领取提示模型归一化阶段、文案和主 Agent 信息', () => {
@@ -20,6 +24,7 @@ test('领取提示模型归一化阶段、文案和主 Agent 信息', () => {
     agentId: ' agent-9 ',
     configured: false,
   }), {
+    kind: 'claim',
     itemId: 'item-1',
     phase: 'success',
     tone: 'success',
@@ -54,6 +59,45 @@ test('领取提示模型归一化阶段、文案和主 Agent 信息', () => {
   )
 })
 
+test('创建提示沿用统一通知模型并生成进度、成功与失败文案', () => {
+  const notice = createClaimNotice({
+    kind: 'create',
+    itemId: ' create-1 ',
+    phase: 'progress',
+    title: ' 异步创建 ',
+    message: ' 正在创建 ',
+    elapsed: 2,
+  })
+  assert.equal(notice.kind, 'create')
+  assert.equal(notice.itemId, 'create-1')
+  assert.equal(notice.tone, 'busy')
+  assert.equal(notice.elapsed, 2)
+
+  assert.equal(createProgressMessage('异步创建'), '正在创建「异步创建」')
+  assert.equal(createProgressMessage('', '正在上传附件…'), '正在创建需求 · 正在上传附件…')
+  assert.equal(
+    createSuccessMessage({title: '异步创建', attachments: [{}, {}]}),
+    '已创建「异步创建」，已上传 2 个附件。',
+  )
+  assert.equal(
+    createSuccessMessage({title: '异步创建', status: 'backlog'}, {note: '已自动批准并加入待办'}),
+    '已创建「异步创建」，已自动批准并加入待办。',
+  )
+  assert.equal(
+    createSuccessMessage(
+      {title: '异步创建', status: 'pending_review'},
+      {note: '需求已提交待审核，但自动批准失败：权限不足。'},
+    ),
+    '已创建「异步创建」，需求已提交待审核，但自动批准失败：权限不足。',
+  )
+  assert.equal(
+    createSuccessMessage({attachments: [{}]}),
+    '需求已创建，已上传 1 个附件。',
+  )
+  assert.equal(createFailureMessage('异步创建', '网络断开'), '创建「异步创建」失败：网络断开')
+  assert.equal(createFailureMessage('', ''), '创建需求失败')
+})
+
 test('领取提示事件可被全局监听，空提示不会派发', () => {
   const previousWindow = globalThis.window
   const target = new EventTarget()
@@ -73,10 +117,64 @@ test('领取提示事件可被全局监听，空提示不会派发', () => {
     assert.equal(events.length, 1)
     assert.equal(events[0].itemId, 'item-2')
     assert.equal(events[0].elapsed, 4)
+
+    const created = emitClaimNotice({
+      kind: 'create',
+      itemId: 'create-2',
+      phase: 'error',
+      title: '异步创建',
+      message: '创建「异步创建」失败：网络断开',
+    })
+    assert.equal(created.kind, 'create')
+    assert.equal(created.tone, 'error')
+    assert.equal(events.length, 2)
+    assert.equal(events[1].kind, 'create')
   } finally {
     target.removeEventListener(CLAIM_NOTICE_EVENT, listener)
     globalThis.window = previousWindow
   }
+})
+
+test('创建进度按秒更新已用时，停止后清理计时器且不再派发', async () => {
+  const notices = []
+  let nowValue = 1000
+  const progress = startCreateNoticeProgress(
+    {itemId: 'create-timer', title: '后台创建'},
+    {
+      emit: notice => notices.push(notice),
+      intervalMs: 5,
+      now: () => nowValue,
+    },
+  )
+  assert.equal(notices.length, 1)
+  assert.equal(notices[0].kind, 'create')
+  assert.equal(notices[0].itemId, 'create-timer')
+  assert.equal(notices[0].phase, 'progress')
+  assert.equal(notices[0].tone, 'busy')
+  assert.equal(notices[0].message, '正在创建「后台创建」')
+  assert.equal(notices[0].elapsed, 0)
+
+  const staged = []
+  const stagedProgress = startCreateNoticeProgress(
+    {itemId: 'create-staged', title: '带附件创建', progress: '正在上传附件并保存…'},
+    {emit: notice => staged.push(notice), now: () => 1000},
+  )
+  assert.equal(
+    staged[0].message,
+    '正在创建「带附件创建」 · 正在上传附件并保存…',
+  )
+  stagedProgress.stop()
+
+  nowValue = 2500
+  await new Promise(resolve => setTimeout(resolve, 25))
+  assert.deepEqual(notices.map(notice => notice.elapsed), [0, 1])
+
+  progress.stop()
+  const countAfterStop = notices.length
+  nowValue = 6000
+  await new Promise(resolve => setTimeout(resolve, 25))
+  assert.equal(notices.length, countAfterStop)
+  assert.equal(progress.elapsed, 5)
 })
 
 test('Shell 在任意页面展示可关闭的领取进度与成功提示，成功后点击可打开主 Agent', () => {
@@ -96,6 +194,8 @@ test('Shell 在任意页面展示可关闭的领取进度与成功提示，成�
   assert.match(source, /className: 'fp-agent-notice-close'/)
   assert.match(source, /'aria-label': '关闭提示'/)
   assert.match(source, /dismissClaimNotice\(notice\.itemId\)/)
+  assert.match(source, /const clickable = notice\.phase === 'success' && Boolean\(notice\.agentId\)/)
+  assert.doesNotMatch(source, /AbortController|\.abort\(/)
 
   assert.match(css, /\.fp-claim-notices\s*\{[^}]*position: fixed/)
   assert.match(css, /\.fp-claim-notices\s*\{[^}]*right: 24px/)
