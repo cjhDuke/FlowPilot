@@ -10121,6 +10121,11 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
         reopened_requirement_id = ""
         with turn_lock_for(agent_id):
             queue_id = ""
+            if hasattr(wb_scheduler, "reconcile_uncertain_processes"):
+                try:
+                    wb_scheduler.reconcile_uncertain_processes()
+                except Exception:
+                    pass
             with connect() as conn:
                 row = conn.execute("SELECT * FROM wb_main_agent WHERE id=?", (agent_id,)).fetchone()
                 if not row:
@@ -10141,6 +10146,22 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                     raise HTTPException(409, "主 Agent 正在收尾上一次执行，请稍后发送。")
                 if agent["run_status"] == "cancelling" or (busy and wb_scheduler.is_cancelled(agent["queue_id"])):
                     raise HTTPException(409, "主 Agent 正在取消执行，请稍后发送。")
+                if not busy:
+                    uncertain = conn.execute(
+                        """
+                        SELECT id, status, pid FROM wb_queue
+                        WHERE kind='main_agent' AND item_id=?
+                          AND status IN ('uncertain', 'cancel_uncertain')
+                        ORDER BY created DESC LIMIT 1
+                        """,
+                        (agent_id,),
+                    ).fetchone()
+                    if uncertain is not None:
+                        raise HTTPException(
+                            409,
+                            "上一轮执行进程仍未确认退出，为避免并发写入，暂时无法继续；"
+                            "请等待其退出，或在系统中结束该残留进程后重试。",
+                        )
                 if not agent["executor_kind"] or not agent["executor_id"]:
                     raise HTTPException(409, "请先为主 Agent 选择一个 CLI 执行器。")
                 try:

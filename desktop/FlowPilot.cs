@@ -2,10 +2,12 @@ using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Net;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Web.WebView2.Core;
@@ -89,9 +91,13 @@ sealed class Workspace : Form
     readonly StringBuilder errors = new StringBuilder();
     Process host;
     bool closing;
+    bool shutdownStarted;
+    bool allowClose;
     NotifyIcon tray;
     WebView2 webView;
     string pendingAgentId = "";
+    readonly string controlToken = Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N");
+    Uri serverUri;
 
     internal Workspace()
     {
@@ -118,6 +124,7 @@ sealed class Workspace : Form
                 RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
                 StandardErrorEncoding = Encoding.UTF8, StandardOutputEncoding = Encoding.UTF8
             };
+            info.EnvironmentVariables["FLOWPILOT_DESKTOP_CONTROL_TOKEN"] = controlToken;
             host = Process.Start(info);
             host.ErrorDataReceived += delegate(object obj, DataReceivedEventArgs evt) {
                 if (evt.Data != null) lock (errors) errors.AppendLine(evt.Data);
@@ -145,6 +152,7 @@ sealed class Workspace : Form
                 host.WaitForExit();
                 lock (errors) throw new InvalidOperationException("本地服务未能启动：\n" + errors);
             }
+            serverUri = uri;
 
             ThreadPool.QueueUserWorkItem(async delegate {
                 try
@@ -230,11 +238,151 @@ sealed class Workspace : Form
         download.Handled = true;
     }
 
+    int QueryActiveTaskCount()
+    {
+        if (serverUri == null) return 0;
+        try
+        {
+            var request = (HttpWebRequest)WebRequest.Create(new Uri(serverUri, "/api/desktop/status"));
+            request.Method = "GET";
+            request.Proxy = null;
+            request.Timeout = 1500;
+            request.ReadWriteTimeout = 1500;
+            request.Headers["X-FlowPilot-Control"] = controlToken;
+            using (var response = (HttpWebResponse)request.GetResponse())
+            using (var reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
+            {
+                string body = reader.ReadToEnd();
+                Match match = Regex.Match(body, "\"active_count\"\\s*:\\s*(\\d+)");
+                int count;
+                if (match.Success && int.TryParse(match.Groups[1].Value, out count)) return count;
+            }
+        }
+        catch (Exception) { return -1; }
+        return -1;
+    }
+
+    void RequestDesktopShutdown()
+    {
+        if (serverUri == null) return;
+        try
+        {
+            var request = (HttpWebRequest)WebRequest.Create(new Uri(serverUri, "/api/desktop/shutdown"));
+            request.Method = "POST";
+            request.ContentLength = 0;
+            request.Proxy = null;
+            request.Timeout = 1500;
+            request.ReadWriteTimeout = 1500;
+            request.Headers["X-FlowPilot-Control"] = controlToken;
+            using (var response = (HttpWebResponse)request.GetResponse()) { }
+        }
+        catch (Exception) { }
+    }
+
+    void KillProcessTree(int pid)
+    {
+        try
+        {
+            var info = new ProcessStartInfo("taskkill", "/F /T /PID " + pid) {
+                UseShellExecute = false, CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden
+            };
+            using (var killer = Process.Start(info))
+            {
+                if (killer != null) killer.WaitForExit(5000);
+            }
+        }
+        catch (Exception) { }
+    }
+
+    void ShutdownHostAndClose()
+    {
+        RequestDesktopShutdown();
+        if (host != null)
+        {
+            try { if (!host.HasExited) host.StandardInput.Close(); } catch (Exception) { }
+            try
+            {
+                if (!host.WaitForExit(8000))
+                {
+                    KillProcessTree(host.Id);
+                    if (!host.WaitForExit(3000))
+                    {
+                        try { host.Kill(); } catch (Exception) { }
+                        try { host.WaitForExit(2000); } catch (Exception) { }
+                    }
+                }
+            }
+            catch (Exception) { }
+        }
+        try
+        {
+            BeginInvoke((MethodInvoker)delegate
+            {
+                allowClose = true;
+                Close();
+            });
+        }
+        catch (Exception) { }
+    }
+
+    void ReleaseDesktopResources()
+    {
+        try
+        {
+            if (webView != null)
+            {
+                webView.Dispose();
+                webView = null;
+            }
+        }
+        catch (Exception) { }
+        try
+        {
+            if (host != null && !host.HasExited) host.StandardInput.Close();
+        }
+        catch (Exception) { }
+    }
+
     protected override void OnFormClosing(FormClosingEventArgs args)
     {
+        if (allowClose)
+        {
+            ReleaseDesktopResources();
+            base.OnFormClosing(args);
+            return;
+        }
+        if (shutdownStarted)
+        {
+            args.Cancel = true;
+            return;
+        }
+        bool needConfirm = args.CloseReason != CloseReason.WindowsShutDown;
+        int active = (host != null && !host.HasExited) ? QueryActiveTaskCount() : 0;
+        if (needConfirm && active != 0)
+        {
+            string message = active > 0
+                ? "当前还有 " + active + " 个任务正在运行。\n\n"
+                    + "关闭窗口会停止本地后端、调度器、worker 以及由其启动的 Codex 子进程，运行中的任务会被中断。\n\n"
+                    + "确定要退出 FlowPilot 吗？"
+                : "暂时无法确认后台是否仍有运行中的任务。\n\n"
+                    + "关闭窗口会停止本地后端、调度器、worker 以及由其启动的 Codex 子进程，未完成的任务会被中断。\n\n"
+                    + "确定要退出 FlowPilot 吗？";
+            DialogResult answer = MessageBox.Show(
+                this, message, "确认退出 FlowPilot",
+                MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+            if (answer != DialogResult.Yes)
+            {
+                args.Cancel = true;
+                return;
+            }
+        }
+        args.Cancel = true;
+        shutdownStarted = true;
         closing = true;
         if (tray != null) { tray.Visible = false; tray.Dispose(); tray = null; }
-        if (host != null) host.StandardInput.Close();
-        base.OnFormClosing(args);
+        Hide();
+        var worker = new Thread(ShutdownHostAndClose);
+        worker.IsBackground = true;
+        worker.Start();
     }
 }

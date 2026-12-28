@@ -8,7 +8,7 @@ FlowPilot 是本地优先的多 Agent 代码工作台：FastAPI 在本机提供 
 
 | 领域 | 源码路径 | 职责与关键入口 |
 | --- | --- | --- |
-| 应用与运行隔离 | `backend/main.py`、`workbench.py`、`runtime_isolation.py`、`sqlite_runtime.py` | `app_factory` 创建应用并托管页面；`workbench.py` 注册 `/api/workbench`；运行隔离阻止关联 Worktree 连接主数据库，SQLite 工具统一超时和短事务。 |
+| 应用与运行隔离 | `backend/main.py`、`workbench.py`、`runtime_isolation.py`、`runtime_instance.py`、`desktop_control.py`、`sqlite_runtime.py`、`process_tree.py` | `app_factory` 创建应用并托管页面；`workbench.py` 注册 `/api/workbench`；运行隔离阻止关联 Worktree 连接主数据库，SQLite 工具统一超时和短事务；`runtime_instance.py` 保证同一数据库仅一个后端并支持桌面重开接管，`process_tree.py` 用 Job Object 终止后端进程树，`desktop_control.py` 提供关闭确认所需的运行任务查询与受控退出。 |
 | 需求分析与看板 | `backend/panorama.py`、`panorama_ai.py`、`panorama_planning.py`、`kanban.py`、`requirement_attachments.py`、`github_issues.py` | 需求拆分、已提交源码声明提取、接口契约与并行建议、看板状态、依赖、附件、GitHub Issues 同步和领取。领取会核对主线并创建工作树与主 Agent 会话。 |
 | 主 Agent 与执行器 | `backend/main_agents.py`、`main_agent_*.py`、`codex_main_agent.py`、`codex_rpc.py`、`cli_agents.py`、`dsh_adapter.py`、`attachments.py`、`backend/harness/` | 会话上下文、CLI 能力与路由、Codex App Server、DeepSeek Harness 一次性 overlay、通用 CLI 沙箱、附件、运行状态、Commit/PR 预览和验收。主 Agent 路由从 `main_agents.py` 查起。 |
 | Git 与 Worktree | `backend/git_tree.py`、`git_proxy.py`、`worktree_env.py`、`worktree_ops.py`、`github_pr.py` | 分支拓扑、差异、合并与同步、Worktree 生命周期、GitHub OAuth/PR、代理和受控删除。所有 Git 写操作集中在此领域。 |
@@ -25,7 +25,7 @@ FlowPilot 是本地优先的多 Agent 代码工作台：FastAPI 在本机提供 
 
 ## 设计约束
 
-- **本地优先与运行隔离**：服务默认绑定 `127.0.0.1`，禁止硬编码本机绝对路径或固定 IP。主数据库位于 `data/flowpilot.sqlite3`；关联 Worktree 必须使用 `data/worktrees/` 下的独立数据库，`runtime_isolation.py` 会拒绝连接主数据库。
+- **本地优先与运行隔离**：服务默认绑定 `127.0.0.1`，禁止硬编码本机绝对路径或固定 IP。主数据库位于 `data/flowpilot.sqlite3`；关联 Worktree 必须使用 `data/worktrees/` 下的独立数据库，`runtime_isolation.py` 会拒绝连接主数据库。同一数据库只允许一个后端实例（`runtime_instance.py`），桌面关闭或重开时必须限时终止该数据库对应的后端、调度器、worker 及其子进程并释放端口和运行锁，不得影响其他 Worktree、测试实例或用户自行启动的 Codex。
 - **密钥与授权**：模型、CLI 第三方 API 和 GitHub 凭据使用 Windows DPAPI 保存，不得在接口、页面、日志或仓库中返回明文。外部模型/CLI、代码写入、命令执行、Commit、Push 和合并都必须经过明确的用户确认，并绑定实际范围或确认摘要。
 - **契约与状态**：请求和持久化对象使用 Pydantic 或集中模型严格校验；状态使用有限枚举。写操作应支持幂等键或操作编号，冲突时拒绝静默覆盖；失败、取消、阻塞和未验证必须如实记录，不能伪造成功或测试通过。
 - **SQLite 并发**：使用 `sqlite_runtime.connect` 和 `short_transaction` / `release_write_transaction`，避免长事务持有写锁。数据库忙超时与锁错误应保留具体操作和可执行的恢复提示。

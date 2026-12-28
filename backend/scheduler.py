@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field
 from fastapi import FastAPI, HTTPException, Request
 
 import sqlite_runtime
+import process_tree
 
 # Context variables for sub-process / execution tracking
 current_queue_id: contextvars.ContextVar[str | None] = contextvars.ContextVar("current_queue_id", default=None)
@@ -101,6 +102,7 @@ def init_scheduler_tables(db_path: Path):
             wait_reason TEXT NOT NULL DEFAULT '',
             lease TEXT NOT NULL DEFAULT '',
             pid INTEGER,
+            pid_created INTEGER NOT NULL DEFAULT 0,
             cancel_reliable INTEGER NOT NULL DEFAULT 1,
             cancel_requested TEXT NOT NULL DEFAULT '',
             heartbeat TEXT NOT NULL DEFAULT '',
@@ -112,6 +114,13 @@ def init_scheduler_tables(db_path: Path):
             request_id TEXT NOT NULL DEFAULT ''
         );
         """)
+        queue_columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(wb_queue)")
+        }
+        if "pid_created" not in queue_columns:
+            conn.execute(
+                "ALTER TABLE wb_queue ADD COLUMN pid_created INTEGER NOT NULL DEFAULT 0"
+            )
         conn.execute("CREATE INDEX IF NOT EXISTS wb_queue_status_idx ON wb_queue(status, created);")
         conn.execute("CREATE INDEX IF NOT EXISTS wb_queue_repo_idx ON wb_queue(repository_id, status);")
         conn.commit()
@@ -126,6 +135,9 @@ class WorkbenchScheduler:
         self._runners: dict[str, Callable[[], None]] = {}
         self._procs: dict[str, dict] = {}  # queue_id -> {pid, proc, stop_fn, reliable}
         self._active_workers: set[str] = set()
+        self._shutting_down = False
+        self._closing = False
+        self._shutdown_done = False
         self._uncertain_reconciler: threading.Thread | None = None
         self._terminal_listeners: list[Callable[[dict], None]] = []
         self._terminal_callback: Callable[..., None] | None = None
@@ -190,6 +202,8 @@ class WorkbenchScheduler:
         status: str = "",
         error: str = "",
     ):
+        if self._closing:
+            return
         if isinstance(queue_row, dict):
             payload = dict(queue_row)
         else:
@@ -241,6 +255,7 @@ class WorkbenchScheduler:
         stop_fn = info.get("stop_fn")
         proc = info.get("proc")
         pid = info.get("pid")
+        pid_created = info.get("pid_created") or 0
         stopped = True
         try:
             if stop_fn:
@@ -261,7 +276,9 @@ class WorkbenchScheduler:
             stopped = False
         if pid:
             try:
-                stopped = self.terminate_process_tree(pid) and stopped
+                stopped = self.terminate_process_tree(
+                    pid, expected_marker=pid_created,
+                ) and stopped
             except Exception:
                 stopped = False
         if stopped:
@@ -283,7 +300,9 @@ class WorkbenchScheduler:
                 """
             ).fetchall()
             for row in rows:
-                if _is_pid_alive(row["pid"]) is not False:
+                pid = int(row["pid"] or 0)
+                marker = int(row["pid_created"] or 0) if "pid_created" in row.keys() else 0
+                if pid > 0 and _is_pid_alive(pid, marker) is not False:
                     continue
                 previous_status = row["status"]
                 if previous_status == "cancel_uncertain":
@@ -296,7 +315,8 @@ class WorkbenchScheduler:
                 updated = conn.execute(
                     """
                     UPDATE wb_queue
-                    SET status=?, wait_reason='', lease='', error=?,
+                    SET status=?, wait_reason='', lease='', pid=NULL, pid_created=0,
+                        error=?,
                         ended=CASE WHEN ended='' THEN ? ELSE ended END
                     WHERE id=? AND status=?
                     """,
@@ -322,6 +342,9 @@ class WorkbenchScheduler:
         try:
             while True:
                 try:
+                    with self._lock:
+                        if self._shutting_down:
+                            return
                     released = self.reconcile_uncertain_processes()
                     if released:
                         self.dispatch()
@@ -385,14 +408,17 @@ class WorkbenchScheduler:
             for r in rows:
                 qid = r["id"]
                 status = r["status"]
-                pid = r["pid"]
+                pid = int(r["pid"] or 0)
+                pid_created = int(r["pid_created"] or 0) if "pid_created" in r.keys() else 0
                 exclusive = r["exclusive_write"] == 1
 
                 if status == "queued":
                     conn.execute(
                         """
                         UPDATE wb_queue 
-                        SET status='interrupted', ended=?, wait_reason='', error='服务重启前仍在排队，未自动重跑，请由用户决定重新启动或放弃。'
+                        SET status='interrupted', ended=?, wait_reason='', lease='',
+                            pid=NULL, pid_created=0,
+                            error='服务重启前仍在排队，未自动重跑，请由用户决定重新启动或放弃。'
                         WHERE id=?
                         """,
                         (now_str, qid)
@@ -400,7 +426,7 @@ class WorkbenchScheduler:
                     updated = conn.execute("SELECT * FROM wb_queue WHERE id=?", (qid,)).fetchone()
                     self._notify_terminal(dict(updated) if updated else None)
                 elif status in ("running", "cancelling"):
-                    alive = _is_pid_alive(pid)
+                    alive = _is_pid_alive(pid, pid_created) if pid > 0 else False
                     if alive is True or (alive is None and exclusive):
                         new_status = "cancel_uncertain" if status == "cancelling" else "uncertain"
                         err_msg = "服务重启时检测到原进程仍可能存活或状态未知；为防止冲突写入，暂不释放同仓库写锁，不清理工作区。"
@@ -417,7 +443,8 @@ class WorkbenchScheduler:
                         conn.execute(
                             """
                             UPDATE wb_queue 
-                            SET status='interrupted', ended=?, error=?
+                            SET status='interrupted', ended=?, error=?, wait_reason='',
+                                lease='', pid=NULL, pid_created=0
                             WHERE id=?
                             """,
                             (now_str, err_msg, qid)
@@ -452,9 +479,11 @@ class WorkbenchScheduler:
         stop_fn: Callable[[], None] | None = None,
         reliable: bool = True
     ):
+        pid_created = process_tree.process_start_marker(pid) if pid else 0
         with self._lock:
             self._procs[queue_id] = {
                 "pid": pid,
+                "pid_created": pid_created,
                 "proc": proc,
                 "stop_fn": stop_fn,
                 "reliable": reliable
@@ -463,10 +492,15 @@ class WorkbenchScheduler:
                 sqlite_runtime.connect(self.db_path, operation="登记队列子进程")
             ) as conn, conn:
                 conn.execute(
-                    "UPDATE wb_queue SET pid=?, cancel_reliable=? WHERE id=?",
-                    (pid, 1 if reliable else 0, queue_id)
+                    "UPDATE wb_queue SET pid=?, pid_created=?, cancel_reliable=? WHERE id=?",
+                    (pid, pid_created, 1 if reliable else 0, queue_id)
                 )
                 conn.commit()
+            shutting_down = self._shutting_down
+        if shutting_down and pid:
+            process_tree.terminate_process_tree(
+                pid, expected_marker=pid_created, timeout=1.5,
+            )
 
     def is_cancelled(self, queue_id: str) -> bool:
         with closing(
@@ -477,53 +511,18 @@ class WorkbenchScheduler:
                 return False
             return row[0] in ("cancelling", "cancelled", "cancel_uncertain")
 
-    def terminate_process_tree(self, pid: int) -> bool:
-        if not pid:
-            return True
-        try:
-            if os.name == "nt":
-                subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(pid)],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                )
-            else:
-                os.killpg(os.getpgid(pid), signal.SIGKILL)
-        except Exception:
-            try:
-                if os.name == "nt":
-                    os.kill(pid, signal.SIGTERM)
-                else:
-                    os.kill(pid, signal.SIGKILL)
-            except Exception:
-                pass
-        
-        # Verify if process exited
-        return self._check_process_exited(pid)
+    def terminate_process_tree(self, pid: int, expected_marker: int = 0) -> bool:
+        return process_tree.terminate_process_tree(
+            pid, expected_marker=expected_marker, timeout=2.0,
+        )
 
     def _check_process_exited(self, pid: int, timeout: float = 2.0) -> bool:
-        start_time = time.time()
-        while time.time() - start_time < timeout:
-            if os.name == "nt":
-                try:
-                    res = subprocess.run(
-                        ["tasklist", "/FI", f"PID eq {pid}"],
-                        capture_output=True,
-                        text=True,
-                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                    )
-                    if str(pid) not in res.stdout:
-                        return True
-                except Exception:
-                    pass
-            else:
-                try:
-                    os.kill(pid, 0)
-                except OSError:
-                    return True
-            time.sleep(0.1)
-        return False
+        deadline = time.monotonic() + max(0.1, timeout)
+        while time.monotonic() < deadline:
+            if process_tree.is_process_alive(pid) is False:
+                return True
+            time.sleep(0.05)
+        return process_tree.is_process_alive(pid) is False
 
     def request_cancel(self, kind: str, item_id: str) -> dict:
         with self._lock:
@@ -671,6 +670,8 @@ class WorkbenchScheduler:
         cancel_reliable: bool = True,
         summary: str = "",
     ) -> dict:
+        if self._shutting_down:
+            raise RuntimeError("FlowPilot 正在关闭，无法启动新的后台任务。")
         with self._lock:
             with closing(
                 sqlite_runtime.connect(self.db_path, operation="写入队列任务")
@@ -714,13 +715,160 @@ class WorkbenchScheduler:
                 row = conn.execute("SELECT * FROM wb_queue WHERE id=?", (queue_id,)).fetchone()
                 return dict(row) if row else {}
 
+    def shutdown(self, timeout: float = 3.0) -> bool:
+        """Stop dispatching, terminate tracked children and release queue locks."""
+        with self._lock:
+            if self._shutdown_done:
+                return True
+            self._shutting_down = True
+            self._closing = True
+            tracked_ids = set(self._active_workers) | set(self._runners)
+            try:
+                with closing(
+                    sqlite_runtime.connect(self.db_path, operation="停止调度器队列")
+                ) as conn, conn:
+                    rows = conn.execute(
+                        """
+                        SELECT id FROM wb_queue
+                        WHERE lease=? AND status IN ('running', 'cancelling')
+                        """,
+                        (self.lease,),
+                    ).fetchall()
+                    tracked_ids.update(row["id"] for row in rows)
+                    now_str = datetime.now(timezone.utc).isoformat()
+                    for queue_id in list(tracked_ids):
+                        conn.execute(
+                            """
+                            UPDATE wb_queue
+                            SET status='cancelling',
+                                cancel_requested=CASE
+                                    WHEN cancel_requested='' THEN ? ELSE cancel_requested END
+                            WHERE id=? AND status IN ('running', 'cancelling')
+                            """,
+                            (now_str, queue_id),
+                        )
+                    conn.commit()
+            except sqlite3.Error:
+                pass
+            procs = list(self._procs.values())
+            self._procs.clear()
+
+        proc_deadline = time.monotonic() + max(0.5, min(1.8, float(timeout)))
+        for info in procs:
+            stop_fn = info.get("stop_fn")
+            proc = info.get("proc")
+            pid = info.get("pid")
+            pid_created = info.get("pid_created") or 0
+            try:
+                if stop_fn:
+                    stop_fn()
+            except Exception:
+                pass
+            try:
+                if (
+                    proc is not None
+                    and hasattr(proc, "terminate")
+                    and getattr(proc, "poll", lambda: None)() is None
+                ):
+                    proc.terminate()
+            except Exception:
+                pass
+            if pid:
+                try:
+                    remaining = proc_deadline - time.monotonic()
+                    if remaining <= 0.05:
+                        process_tree.terminate_process_tree(
+                            pid, expected_marker=pid_created, timeout=0.1,
+                        )
+                        continue
+                    process_tree.terminate_process_tree(
+                        pid, expected_marker=pid_created, timeout=remaining,
+                    )
+                except Exception:
+                    pass
+
+        deadline = time.monotonic() + max(0.2, min(1.5, float(timeout)))
+        while time.monotonic() < deadline:
+            with self._lock:
+                if not self._active_workers:
+                    break
+            time.sleep(0.05)
+
+        now_str = datetime.now(timezone.utc).isoformat()
+        interrupted_error = "FlowPilot 已退出，任务被中断，未自动重跑。"
+        final_rows: dict[str, dict] = {}
+        try:
+            with self._lock, closing(
+                sqlite_runtime.connect(self.db_path, operation="收尾调度器队列")
+            ) as conn, conn:
+                if tracked_ids:
+                    placeholders = ",".join("?" for _ in tracked_ids)
+                    rows = conn.execute(
+                        f"SELECT * FROM wb_queue WHERE id IN ({placeholders})",
+                        tuple(tracked_ids),
+                    ).fetchall()
+                else:
+                    rows = []
+                for row in rows:
+                    if str(row["status"] or "") not in TERMINAL_QUEUE_STATUSES:
+                        conn.execute(
+                            """
+                            UPDATE wb_queue
+                            SET status='interrupted', error=?, wait_reason='', lease='',
+                                pid=NULL, pid_created=0,
+                                ended=CASE WHEN ended='' THEN ? ELSE ended END
+                            WHERE id=? AND status NOT IN (
+                                'completed','failed','timeout','cancelled',
+                                'stopped_dispatch','interrupted','uncertain',
+                                'cancel_uncertain'
+                            )
+                            """,
+                            (interrupted_error, now_str, row["id"]),
+                        )
+                    fresh = conn.execute(
+                        "SELECT * FROM wb_queue WHERE id=?", (row["id"],),
+                    ).fetchone()
+                    if fresh:
+                        final_rows[str(fresh["id"])] = dict(fresh)
+                conn.commit()
+                self._active_workers.clear()
+                self._runners.clear()
+                self._uncertain_reconciler = None
+                self._shutdown_done = True
+        except sqlite3.Error:
+            logging.getLogger(__name__).exception("Failed to finalize queue on shutdown")
+
+        callback = self._terminal_callback
+        if callback:
+            for row in final_rows.values():
+                if str(row.get("status") or "") not in TERMINAL_QUEUE_STATUSES:
+                    continue
+                try:
+                    callback(
+                        str(row.get("kind") or ""),
+                        str(row.get("item_id") or ""),
+                        str(row.get("id") or ""),
+                        str(row.get("status") or ""),
+                        str(row.get("error") or ""),
+                    )
+                except Exception:
+                    logging.getLogger(__name__).exception(
+                        "Failed to finalize queue item %s during shutdown",
+                        row.get("id"),
+                    )
+        return True
+
     def dispatch(self):
         import os
+        if self._shutting_down:
+            return {}
         self.reconcile_uncertain_processes()
         rejected = {}
         queue_enabled = os.environ.get("FLOWPILOT_QUEUE", "1") != "0"
 
         with self._lock:
+            if self._shutting_down:
+                return {}
             config = self.get_config()
             max_concurrency = config["max_concurrency"]
 
@@ -730,7 +878,8 @@ class WorkbenchScheduler:
 
                 uncertain_repos = set(
                     row["repository_id"] for row in conn.execute(
-                        "SELECT DISTINCT repository_id FROM wb_queue WHERE status IN ('cancel_uncertain', 'uncertain')"
+                        "SELECT DISTINCT repository_id FROM wb_queue "
+                        "WHERE status IN ('cancel_uncertain', 'uncertain')"
                     ).fetchall()
                 )
 
@@ -774,7 +923,7 @@ class WorkbenchScheduler:
                         continue
 
                     wait_reason = ""
-                    if repo_id in uncertain_repos or repo_id in active_write_repos and is_exclusive:
+                    if repo_id in uncertain_repos or (is_exclusive and repo_id in active_write_repos):
                         if repo_id in uncertain_repos:
                             wait_reason = "同仓库存在无法确认停止的写任务（cancel_uncertain），暂不释放写锁"
                         else:
@@ -871,6 +1020,7 @@ class WorkbenchScheduler:
                                     elif current_status in (
                                         "completed", "failed", "timeout", "cancelled",
                                         "cancel_uncertain", "stopped_dispatch",
+                                        "interrupted", "uncertain",
                                     ):
                                         effective_status = current_status
                                         effective_error = current_error
@@ -1145,39 +1295,8 @@ def build_overview(db_path: Path) -> dict:
             "recent_results": recent,
         }
 
-def _is_pid_alive(pid: int | None) -> bool | None:
-    if not pid or int(pid) <= 0:
-        return False
-    if os.name == "nt":
-        try:
-            import ctypes
-            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-            SYNCHRONIZE = 0x00100000
-            handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, False, int(pid))
-            if not handle:
-                return False
-            exit_code = ctypes.c_ulong(0)
-            res = ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
-            ctypes.windll.kernel32.CloseHandle(handle)
-            if not res:
-                return None
-            # STILL_ACTIVE is 259
-            return exit_code.value == 259
-        except Exception:
-            return None
-    else:
-        try:
-            os.kill(int(pid), 0)
-            return True
-        except OSError as e:
-            import errno
-            if e.errno == errno.ESRCH:
-                return False
-            elif e.errno == errno.EPERM:
-                return True
-            return None
-        except Exception:
-            return None
+def _is_pid_alive(pid: int | None, expected_marker: int = 0) -> bool | None:
+    return process_tree.is_process_alive(pid, expected_marker)
 
 
 def _redact_text(text: str) -> str:
