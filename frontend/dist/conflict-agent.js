@@ -25,7 +25,7 @@ export function conflictWorktreeDeleteConfirmation(detail) {
 
 export function conflictSessionOrder(sessions) {
   const list = Array.isArray(sessions) ? sessions : []
-  return list
+  const ordered = list
     .map((session, index) => ({session, index}))
     .sort((left, right) => {
       const leftNumber = Number(left.session?.pr_number || 0)
@@ -38,7 +38,40 @@ export function conflictSessionOrder(sessions) {
       if (leftHasNumber !== rightHasNumber) return leftHasNumber ? -1 : 1
       return left.index - right.index
     })
-    .map(item => item.session)
+  const groups = new Map()
+  ordered.forEach((item, slot) => {
+    const batchKey = String(item.session?.batch?.id || item.session?.batch_id || '')
+    if (!batchKey) return
+    const group = groups.get(batchKey) || []
+    group.push({item, slot})
+    groups.set(batchKey, group)
+  })
+  const withinBatch = (left, right) => {
+    const leftPosition = Number(left?.batch_position || left?.batch_order || 0)
+    const rightPosition = Number(right?.batch_position || right?.batch_order || 0)
+    if (leftPosition > 0 && rightPosition > 0 && leftPosition !== rightPosition) {
+      return leftPosition - rightPosition
+    }
+    if ((leftPosition > 0) !== (rightPosition > 0)) return leftPosition > 0 ? -1 : 1
+    const leftPriority = Number(left?.batch_priority || 0) > 0
+    const rightPriority = Number(right?.batch_priority || 0) > 0
+    if (leftPriority !== rightPriority) return leftPriority ? -1 : 1
+    const leftNumber = Number(left?.pr_number || 0)
+    const rightNumber = Number(right?.pr_number || 0)
+    if (leftNumber > 0 && rightNumber > 0 && leftNumber !== rightNumber) {
+      return leftNumber - rightNumber
+    }
+    if ((leftNumber > 0) !== (rightNumber > 0)) return leftNumber > 0 ? -1 : 1
+    return String(left?.id || '').localeCompare(String(right?.id || ''))
+  }
+  for (const group of groups.values()) {
+    if (group.length < 2) continue
+    const sorted = [...group].sort((left, right) => withinBatch(left.item.session, right.item.session))
+    group.forEach((slot, index) => {
+      ordered[slot.slot] = sorted[index].item
+    })
+  }
+  return ordered.map(item => item.session)
 }
 
 export function conflictBulkDeleteBlocked(session) {
@@ -46,6 +79,19 @@ export function conflictBulkDeleteBlocked(session) {
   return ['queued', 'running', 'processing', 'cancelling'].includes(session.status)
     || (session.batch?.status === 'processing'
       && session.batch.current_session_id === session.id)
+}
+
+export function conflictCanPrioritize(session) {
+  if (!session || session.archived) return false
+  const batch = session.batch || {}
+  const batchId = String(batch.id || session.batch_id || '')
+  if (!batchId || ['terminated', 'completed'].includes(String(batch.status || ''))) return false
+  if (session.source_kind && session.source_kind !== 'github_pr') return false
+  if (String(session.id || '') === String(batch.current_session_id || '')) return false
+  if (!['ready', 'queued'].includes(String(session.status || ''))) return false
+  if (Number(session.turn_claimed || 0) || Number(session.batch_priority || 0)) return false
+  if (session.pr_state === 'merged' || session.repo_lock_oid || Number(session.repo_lock_held || 0)) return false
+  return true
 }
 
 export function conflictStatusLabel(status) {
@@ -885,6 +931,37 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
         setBatchBusy(false)
       }
     }
+    const prioritizePull = async session => {
+      const target = session?.batch
+      const number = Number(session?.pr_number || 0)
+      if (!target?.id || !number || !conflictCanPrioritize(session)
+        || batchBusy || merging || busy || launching) return
+      const version = selection.current
+      setBatchBusy(true)
+      setError('')
+      try {
+        const result = await request(
+          `/conflict-agents/batches/${encodeURIComponent(target.id)}/pulls/${number}/priority`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              expected_current_session_id: target.current_session_id || '',
+            }),
+          },
+        )
+        if (currentRepo.current !== pullRepo || version !== selection.current) return
+        setNotice(`已将 PR #${number} 设为下一个处理对象`)
+        setTimeout(() => setNotice(''), 5000)
+        await refresh()
+        if (currentRepo.current !== pullRepo || version !== selection.current) return
+        await load(result?.session_id || target.current_session_id || selectedId || session.id)
+      } catch (problem) {
+        if (version === selection.current) setError(problem.message)
+        await refresh().catch(() => {})
+      } finally {
+        setBatchBusy(false)
+      }
+    }
     const removePullFromBatch = async row => {
       const target = detail?.batch
       const number = Number(row?.pr_number || 0)
@@ -1686,6 +1763,10 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
     const renderSessionRow = (session, archived = false) => {
       const worktree = conflictWorktreeState(session)
       const blocked = conflictBulkDeleteBlocked(session)
+      const canPrioritize = conflictCanPrioritize(session)
+      const prioritized = Number(session.batch_priority || 0) > 0
+        && !['terminated', 'completed'].includes(String(session.batch?.status || ''))
+        && session.id !== session.batch?.current_session_id
       const statusClass = mergedPR(session) ? 'merged' : session.status
       const batchStatus = session.batch?.current_session_id === session.id
         && !!actions[session.batch.status]
@@ -1716,6 +1797,10 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
         },
           h('strong', null, conflictSessionTitle(session)),
           h('span', {className: 'ca-session-meta'},
+            prioritized && h('span', {
+              className: 'ca-session-next',
+              title: '当前 PR 完成后将优先处理此 PR',
+            }, '下一个'),
             session.batch_total > 1 && h('span', {className: 'ca-session-batch'},
               `批次 ${session.batch_position || '?'} / ${session.batch_total}`),
             h('small', {className: 'ca-state-' + statusClass},
@@ -1730,7 +1815,15 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
             h('span', {className: 'ca-session-worktree-label'}, 'PR 工作树'),
             h('code', null, session.worktree_path && !session.worktree_deleted
               ? conflictPathHint(session.worktree_path)
-              : worktree.label))))
+              : worktree.label))),
+        canPrioritize && h(Button, {
+          type: 'button',
+          size: 'sm',
+          className: 'ca-session-next-action',
+          title: `将 PR #${session.pr_number} 设为下一个处理对象`,
+          disabled: batchBusy || merging || busy || launching || !!pendingAction,
+          onClick: () => prioritizePull(session),
+        }, '设为下一个'))
     }
 
     return h('section', {className: 'ca-root'},
@@ -2034,7 +2127,9 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
                 onClick: appendSelectedToBatch}, `加入当前批次（${appendNumbers.length}）`)),
             queuedBatchRows.length > 0 && h('small', {className: 'ca-batch-queue', role: 'status'},
               `后续排队（${queuedBatchRows.length}） · `
-              + queuedBatchRows.map(row => `PR #${row.pr_number}`).join(' → ')),
+              + queuedBatchRows.map(row =>
+                `PR #${row.pr_number}${Number(row.batch_priority || 0) > 0 ? '（下一个）' : ''}`
+              ).join(' → ')),
             h('div', {className: 'ca-progress-head'},
               h('strong', {role: 'status'}, modes[batch.merge_mode] || modes.manual,
                 ' · ', batch.status === 'completed' ? '批次已完成'

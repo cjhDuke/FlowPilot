@@ -77,6 +77,13 @@ def _ordered_batch_env(tmp_path_factory, monkeypatch, numbers, label="order"):
     return SimpleNamespace(client=client, root=root, pulls=pulls, jobs=jobs)
 
 
+def _prioritize(env, batch_id, pr_number, expected_current_session_id):
+    return env.client.post(
+        API + f"/batches/{batch_id}/pulls/{pr_number}/priority",
+        json={"expected_current_session_id": expected_current_session_id},
+    )
+
+
 def passed(session, report, **kw):
     tree = ca.triage._git(session["worktree_path"], "write-tree").strip()
     report.update(status="passed", tree=tree, planned=1, summary="通过", tests=[
@@ -794,3 +801,329 @@ def test_sessions_use_effective_order_for_legacy_batches_and_non_pr_rows(
         ).fetchall()
     assert ordered == [by_pr[8], by_pr[7], by_pr[9]]
     assert [(row[0], row[1]) for row in rows] == [(8, 1), (7, 2), (9, 3)]
+
+
+def test_priority_moves_pending_pr_after_current_across_responses(
+    tmp_path_factory, monkeypatch,
+):
+    env = _ordered_batch_env(
+        tmp_path_factory, monkeypatch, (7, 8, 9, 10), "priority-order",
+    )
+    created = env.client.post(API + "/batches", json={
+        "repo": str(env.root), "pr_numbers": [7, 8, 9, 10],
+    })
+    assert created.status_code == 202, created.text
+    data = created.json()
+    batch_id = data["batch"]["id"]
+    current_id = data["session_id"]
+    target_id = next(
+        item["id"] for item in data["sessions"] if item["pr_number"] == 10
+    )
+
+    prioritized = _prioritize(env, batch_id, 10, current_id)
+    assert prioritized.status_code == 200, prioritized.text
+    result = prioritized.json()
+
+    assert result["prioritized"] is True
+    assert result["batch"]["current_session_id"] == current_id
+    assert result["session_id"] == current_id
+    assert [item["pr_number"] for item in result["sessions"]] == [7, 10, 8, 9]
+    assert [item["batch_priority"] for item in result["sessions"]] == [0, 1, 0, 0]
+    assert [item["batch_position"] for item in result["sessions"]] == [1, 2, 3, 4]
+
+    summary = env.client.get(API + "/sessions/" + current_id).json()["batch_summary"]
+    assert [item["pr_number"] for item in summary] == [7, 10, 8, 9]
+    assert [item["batch_priority"] for item in summary] == [0, 1, 0, 0]
+    assert [item["batch_position"] for item in summary] == [1, 2, 3, 4]
+    assert [item["batch_total"] for item in summary] == [4, 4, 4, 4]
+    listed = env.client.get(API + "/sessions").json()["sessions"]
+    assert {item["pr_number"]: item["batch_position"] for item in listed} == {
+        7: 1, 10: 2, 8: 3, 9: 4,
+    }
+    assert next(item for item in listed if item["id"] == target_id)["batch_priority"] == 1
+
+    target_detail = env.client.get(API + "/sessions/" + target_id).json()
+    priority_events = [
+        event for event in target_detail["events"]
+        if event["title"] == "已设为下一个处理"
+        and event["detail"] == "当前 PR 完成后将优先处理此 PR。"
+    ]
+    assert len(priority_events) == 1
+
+    repeated = _prioritize(env, batch_id, 10, current_id)
+    assert repeated.status_code == 200, repeated.text
+    repeated_detail = env.client.get(API + "/sessions/" + target_id).json()
+    assert len([
+        event for event in repeated_detail["events"]
+        if event["title"] == "已设为下一个处理"
+    ]) == 1
+    assert [
+        item["pr_number"] for item in repeated.json()["sessions"]
+    ] == [7, 10, 8, 9]
+
+
+def test_advance_consumes_priority_and_restores_default_pending_order(
+    tmp_path_factory, monkeypatch,
+):
+    env = _ordered_batch_env(
+        tmp_path_factory, monkeypatch, (7, 8, 9, 10), "priority-advance",
+    )
+    created = env.client.post(API + "/batches", json={
+        "repo": str(env.root), "pr_numbers": [7, 8, 9, 10],
+    }).json()
+    batch_id = created["batch"]["id"]
+    current_id = created["session_id"]
+    by_pr = {item["pr_number"]: item["id"] for item in created["sessions"]}
+    assert _prioritize(env, batch_id, 10, current_id).status_code == 200
+
+    with ca._ACTIVE_LOCK:
+        ca._ACTIVE_RUNS.pop(current_id, None)
+    with env.client.app.state.connect() as conn:
+        conn.execute(
+            "UPDATE wb_conflict_session SET status='ready',turn_claimed=0 WHERE id=?",
+            (current_id,),
+        )
+        conn.commit()
+    env.jobs.clear()
+    skipped = env.client.post(API + f"/batches/{batch_id}/skip")
+    assert skipped.status_code == 200, skipped.text
+    advanced = skipped.json()
+    assert advanced["session_id"] == by_pr[10]
+    assert advanced["batch"]["current_session_id"] == by_pr[10]
+    assert len(env.jobs) == 1
+
+    with env.client.app.state.connect() as conn:
+        rows = conn.execute(
+            "SELECT pr_number,batch_priority FROM wb_conflict_session "
+            "WHERE batch_id=? ORDER BY batch_order",
+            (batch_id,),
+        ).fetchall()
+    assert [(row[0], row[1]) for row in rows] == [
+        (7, 0), (10, 0), (8, 0), (9, 0),
+    ]
+    summary = env.client.get(API + "/sessions/" + by_pr[10]).json()["batch_summary"]
+    assert [item["pr_number"] for item in summary] == [7, 10, 8, 9]
+
+    with ca._ACTIVE_LOCK:
+        ca._ACTIVE_RUNS.pop(by_pr[10], None)
+    with env.client.app.state.connect() as conn:
+        conn.execute(
+            "UPDATE wb_conflict_session SET status='ready',turn_claimed=0 WHERE id=?",
+            (by_pr[10],),
+        )
+        conn.commit()
+    next_skipped = env.client.post(API + f"/batches/{batch_id}/skip")
+    assert next_skipped.status_code == 200, next_skipped.text
+    assert next_skipped.json()["session_id"] == by_pr[8]
+
+
+def test_append_smaller_pr_keeps_prioritized_target_next(
+    tmp_path_factory, monkeypatch,
+):
+    env = _ordered_batch_env(
+        tmp_path_factory, monkeypatch, (5, 7, 8, 9), "priority-append",
+    )
+    created = env.client.post(API + "/batches", json={
+        "repo": str(env.root), "pr_numbers": [7, 8, 9],
+    }).json()
+    batch_id = created["batch"]["id"]
+    current_id = created["session_id"]
+    target_id = next(
+        item["id"] for item in created["sessions"] if item["pr_number"] == 9
+    )
+    prioritized = _prioritize(env, batch_id, 9, current_id)
+    assert prioritized.status_code == 200, prioritized.text
+
+    appended = env.client.post(
+        API + f"/batches/{batch_id}/pulls", json={"pr_numbers": [5]},
+    )
+    assert appended.status_code == 202, appended.text
+    appended_data = appended.json()
+    assert appended_data["session_id"] == current_id
+    assert [item["pr_number"] for item in appended_data["sessions"]] == [7, 9, 5, 8]
+    assert appended_data["sessions"][1]["id"] == target_id
+    assert appended_data["sessions"][1]["batch_priority"] == 1
+    assert appended_data["sessions"][1]["batch_position"] == 2
+
+    detail = env.client.get(API + "/sessions/" + current_id).json()
+    assert [item["pr_number"] for item in detail["batch_summary"]] == [7, 9, 5, 8]
+    assert [item["batch_priority"] for item in detail["batch_summary"]] == [0, 1, 0, 0]
+
+
+def test_priority_rejects_stale_current_and_ineligible_targets(
+    tmp_path_factory, monkeypatch,
+):
+    env = _ordered_batch_env(
+        tmp_path_factory, monkeypatch, (7, 8, 9), "priority-invalid",
+    )
+    created = env.client.post(API + "/batches", json={
+        "repo": str(env.root), "pr_numbers": [7, 8, 9],
+    }).json()
+    batch_id = created["batch"]["id"]
+    current_id = created["session_id"]
+    by_pr = {item["pr_number"]: item["id"] for item in created["sessions"]}
+    target_id = by_pr[8]
+
+    stale = _prioritize(env, batch_id, 8, "stale-current")
+    assert stale.status_code == 409, stale.text
+    current_target = _prioritize(env, batch_id, 7, current_id)
+    assert current_target.status_code == 409, current_target.text
+    outside_batch = _prioritize(env, batch_id, 99, current_id)
+    assert outside_batch.status_code == 409, outside_batch.text
+    missing_batch = _prioritize(env, "missing-batch", 8, current_id)
+    assert missing_batch.status_code == 404, missing_batch.text
+
+    with env.client.app.state.connect() as conn:
+        original = dict(conn.execute(
+            "SELECT * FROM wb_conflict_session WHERE id=?", (target_id,),
+        ).fetchone())
+
+    invalid_changes = [
+        ("status", "running"),
+        ("status", "awaiting_acceptance"),
+        ("turn_claimed", 1),
+        ("repo_lock_oid", "lock-oid"),
+        ("repo_lock_held", 1),
+        ("pr_state", "merged"),
+        ("archived", 1),
+        ("source_kind", "requirement"),
+    ]
+    for field, value in invalid_changes:
+        with env.client.app.state.connect() as conn:
+            conn.execute(
+                f"UPDATE wb_conflict_session SET {field}=? WHERE id=?",
+                (value, target_id),
+            )
+            conn.commit()
+        rejected = _prioritize(env, batch_id, 8, current_id)
+        assert rejected.status_code == 409, (field, value, rejected.text)
+        with env.client.app.state.connect() as conn:
+            conn.execute(
+                """UPDATE wb_conflict_session
+                   SET source_kind=?,status=?,pr_state=?,archived=?,turn_claimed=?,
+                       repo_lock_oid=?,repo_lock_held=?,batch_priority=?
+                   WHERE id=?""",
+                (
+                    original["source_kind"], original["status"], original["pr_state"],
+                    original["archived"], original["turn_claimed"],
+                    original["repo_lock_oid"], original["repo_lock_held"],
+                    original["batch_priority"], target_id,
+                ),
+            )
+            conn.commit()
+
+    for batch_status in ("terminated", "completed"):
+        with env.client.app.state.connect() as conn:
+            conn.execute(
+                "UPDATE wb_conflict_batch SET status=? WHERE id=?",
+                (batch_status, batch_id),
+            )
+            conn.commit()
+        rejected = _prioritize(env, batch_id, 8, current_id)
+        assert rejected.status_code == 409, rejected.text
+
+
+def test_watching_batch_without_current_starts_prioritized_target(
+    tmp_path_factory, monkeypatch,
+):
+    env = _ordered_batch_env(
+        tmp_path_factory, monkeypatch, (7, 8), "priority-watch",
+    )
+    created = env.client.post(API + "/batches", json={
+        "repo": str(env.root), "pr_numbers": [7, 8], "watch_new_prs": True,
+    }).json()
+    batch_id = created["batch"]["id"]
+    target_id = next(
+        item["id"] for item in created["sessions"] if item["pr_number"] == 8
+    )
+    with ca._ACTIVE_LOCK:
+        ca._ACTIVE_RUNS.clear()
+    with env.client.app.state.connect() as conn:
+        conn.execute(
+            "UPDATE wb_conflict_session "
+            "SET status='ready',turn_claimed=0 WHERE batch_id=?",
+            (batch_id,),
+        )
+        conn.execute(
+            "UPDATE wb_conflict_batch SET status='watching',current_session_id='' "
+            "WHERE id=?",
+            (batch_id,),
+        )
+        conn.commit()
+    env.jobs.clear()
+
+    started = _prioritize(env, batch_id, 8, "")
+    assert started.status_code == 200, started.text
+    result = started.json()
+    assert result["prioritized"] is True
+    assert result["batch"]["status"] == "processing"
+    assert result["batch"]["current_session_id"] == target_id
+    assert result["session_id"] == target_id
+    assert [item["pr_number"] for item in result["sessions"]] == [8, 7]
+    assert [item["batch_priority"] for item in result["sessions"]] == [0, 0]
+    assert len(env.jobs) == 1
+
+
+def test_paused_and_failed_batches_reorder_without_starting(
+    tmp_path_factory, monkeypatch,
+):
+    env = _ordered_batch_env(
+        tmp_path_factory, monkeypatch, (7, 8, 9), "priority-no-start",
+    )
+    created = env.client.post(API + "/batches", json={
+        "repo": str(env.root), "pr_numbers": [7, 8, 9],
+    }).json()
+    batch_id = created["batch"]["id"]
+    current_id = created["session_id"]
+    target_id = next(
+        item["id"] for item in created["sessions"] if item["pr_number"] == 9
+    )
+    env.jobs.clear()
+
+    for batch_status in ("paused", "failed"):
+        with env.client.app.state.connect() as conn:
+            conn.execute(
+                "UPDATE wb_conflict_batch SET status=? WHERE id=?",
+                (batch_status, batch_id),
+            )
+            conn.commit()
+        response = _prioritize(env, batch_id, 9, current_id)
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert result["batch"]["status"] == batch_status
+        assert result["batch"]["current_session_id"] == current_id
+        assert result["session_id"] == current_id
+        assert next(item for item in result["sessions"] if item["id"] == target_id)[
+            "batch_priority"
+        ] == 1
+        assert not env.jobs
+
+
+def test_batch_priority_column_is_migrated(tmp_path):
+    client = _client(tmp_path)
+    with client.app.state.connect() as conn:
+        assert "batch_priority" in {
+            row[1] for row in conn.execute("PRAGMA table_info(wb_conflict_session)")
+        }
+        conn.execute("ALTER TABLE wb_conflict_session DROP COLUMN batch_priority")
+        conn.commit()
+        assert "batch_priority" not in {
+            row[1] for row in conn.execute("PRAGMA table_info(wb_conflict_session)")
+        }
+        ca._init(conn)
+        conn.commit()
+        columns = {
+            row[1]: row for row in conn.execute("PRAGMA table_info(wb_conflict_session)")
+        }
+        assert columns["batch_priority"][3] == 1
+        assert columns["batch_priority"][4] == "0"
+        conn.execute(
+            "INSERT INTO wb_conflict_session(id,requirement_id,created,updated) "
+            "VALUES(?,?,?,?)",
+            ("migration-check", "migration-check", "2026-12-28T00:00:00+00:00",
+             "2026-12-28T00:00:00+00:00"),
+        )
+        assert conn.execute(
+            "SELECT batch_priority FROM wb_conflict_session WHERE id=?",
+            ("migration-check",),
+        ).fetchone()[0] == 0
