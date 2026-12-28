@@ -1,4 +1,5 @@
 import {request as agentRequest} from './main-agents.js'
+import {apiErrorMessage} from './api-response.js'
 import {createConfirmDialog, createConfirmController} from './confirm-dialog.js'
 import {useAnimatedPresence} from './sheet-motion.js'
 import {
@@ -851,7 +852,7 @@ export function createKanban(React, glass, request, Choice) {
           setCards(sortCards(items))
           if (!background) setError('')
         } catch (problem) {
-          if (live && !background) setError(String(problem))
+          if (live && !background) setError(apiErrorMessage(problem))
         }
       }
       if (!cached || Date.now() - cached.at >= KANBAN_CACHE_FRESH_MS) {
@@ -1532,13 +1533,17 @@ export function createKanban(React, glass, request, Choice) {
           ...(current || {}), full_name: result.repository || '', github_url: result.github_url || '',
         }))
         const unlinked = Number(result.unlinked || 0)
+        const restored = Number(result.restored || 0)
         setNotice(`已同步 GitHub · ${result.repository || ''}：新增 ${result.imported ?? 0} 条，`
           + `更新 ${result.updated ?? 0} 条，共 ${result.total ?? items.length} 条需求。`
+          + (restored > 0
+            ? ` 其中 ${restored} 条已恢复 GitHub Issue 关联并保留本地数据。`
+            : '')
           + (unlinked > 0
             ? ` 其中 ${unlinked} 条关联的 GitHub Issue 已删除，已解除关联并按本地需求保留。`
             : ''))
       } catch (problem) {
-        setError(String(problem))
+        setError(apiErrorMessage(problem))
       } finally {
         setSyncBusy(false)
       }
@@ -1786,7 +1791,7 @@ export function createKanban(React, glass, request, Choice) {
               : `已拆解并发起 ${created.length} 条需求，均已批准进入待办。`)
         }
       } catch (problem) {
-        setError(String(problem))
+        setError(apiErrorMessage(problem))
       } finally {
         setBusy(false)
         setAction('')
@@ -1827,7 +1832,7 @@ export function createKanban(React, glass, request, Choice) {
         setNotice(`已将「${target.title}」移入回收站`
           + (target.github_issue_deleted ? '；关联的 GitHub Issue 已删除，本条需求按本地需求处理。' : '。'))
       } catch (problem) {
-        setError(String(problem))
+        setError(apiErrorMessage(problem))
         setEditing(current => current || target)
       } finally {
         setBusy(false)
@@ -1957,7 +1962,7 @@ export function createKanban(React, glass, request, Choice) {
         setCards(items => sortCards(items.map(item => item.id === saved.id ? saved : item)))
       }).catch(problem => {
         setCards(previous)
-        setError(String(problem))
+        setError(apiErrorMessage(problem))
       }).finally(() => {
         mutating.current = false
       })

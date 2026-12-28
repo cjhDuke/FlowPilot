@@ -480,7 +480,7 @@ def _normalize_pulled_issue(
 def pull_issues(conn, repo_path, remote="upstream"):
     token, _ = _connection(conn)
     info = repo_info(repo_path, remote)
-    cards = []
+    raw_issues = {}
     list_complete = True
     sqlite_runtime.release_write_transaction(conn, "同步 GitHub Issue 列表")
     permission_cache = {}
@@ -496,14 +496,23 @@ def pull_issues(conn, repo_path, remote="upstream"):
                 break
             for item in batch:
                 if isinstance(item, dict) and "pull_request" not in item:
-                    cards.append(_normalize_pulled_issue(
-                        conn, repo_path, item, info["full_name"], remote=remote,
-                        permission_cache=permission_cache,
-                    ))
+                    try:
+                        number = int(item.get("number") or 0)
+                    except (TypeError, ValueError):
+                        number = 0
+                    if number > 0:
+                        raw_issues.setdefault(number, item)
             if len(batch) < 100:
                 break
         else:
             list_complete = False
+    cards = [
+        _normalize_pulled_issue(
+            conn, repo_path, item, info["full_name"], remote=remote,
+            permission_cache=permission_cache,
+        )
+        for item in raw_issues.values()
+    ]
     return {"repository": info, "issues": cards, "list_complete": list_complete}
 
 
@@ -530,6 +539,27 @@ def pull_issue(conn, repo_path, card, remote="upstream"):
             remote=remote,
         )
     return normalized
+
+
+def verify_issue_deleted(conn, repo_path, card, remote="upstream"):
+    """Return True only when GitHub explicitly reports that the Issue is gone."""
+    token, _ = _connection(conn)
+    info = _issue_repo_info(repo_path, card, remote)
+    try:
+        number = int(card.get("github_number") or 0)
+    except (TypeError, ValueError):
+        number = 0
+    if number <= 0:
+        return False
+    sqlite_runtime.release_write_transaction(conn, "校验 GitHub Issue 删除状态")
+    with github_pr._make_client(token) as client:
+        try:
+            github_pr._request_json(
+                client, "GET", f"{github_pr._repo_path(info)}/issues/{number}", token,
+            )
+        except github_pr.GitHubError as error:
+            return github_pr.is_issue_deleted_error(error)
+    return False
 
 
 def create_issue(conn, repo_path, card, remote="upstream"):

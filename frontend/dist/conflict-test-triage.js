@@ -24,6 +24,14 @@ export function conflictTestStatusLabel(test) {
   return test?.timed_out ? '超时，需人工确认' : labels[test?.status] || '执行中'
 }
 
+export function conflictTestAutoOpen(report) {
+  if (!report) return false
+  const tests = report.tests || []
+  return ['failed', 'manual', 'blocked'].includes(report.status)
+    || tests.some(test => test.failures?.length || test.status === 'blocked'
+      || test.status === 'running' || test.comparison?.status === 'running')
+}
+
 export function createConflictTestTriage(React, Button) {
   const h = React.createElement
   const finished = status => !['pending', 'queued', 'running'].includes(status)
@@ -34,7 +42,7 @@ export function createConflictTestTriage(React, Button) {
   const statusLabel = conflictTestStatusLabel
   const attemptStatus = attempt => attempt.timed_out ? '超时' : labels[attempt.status] || attempt.status || '执行中'
 
-  return function ConflictTestTriage({report, disabled, onFollowup}) {
+  return function ConflictTestTriage({report, disabled, onFollowup, open, onOpenChange}) {
     if (!report) return null
     const tests = report.tests || []
     const planned = Number.isInteger(report.planned) ? report.planned : tests.length
@@ -55,6 +63,8 @@ export function createConflictTestTriage(React, Button) {
     const active = runningTests.length > 0
     const attention = ['failed', 'manual', 'blocked'].includes(report.status)
       || tests.some(test => test.failures?.length || test.status === 'blocked')
+    const controlled = typeof open === 'boolean'
+    const expanded = controlled ? open : conflictTestAutoOpen(report)
     const selecting = report.selection_source === 'selecting'
     const selectionFailed = report.selection_source === 'selection_failed'
     const recovery = report.recovery
@@ -70,11 +80,22 @@ export function createConflictTestTriage(React, Button) {
       : active ? `${completed}/${planned} 项完成`
       : labels[report.status] || report.status
     return h('details', {
+      id: 'ca-info-tests',
       className: 'ca-fold' + (attention ? ' ca-warning' : ''),
-      key: String(attention) + ':' + String(active),
-      open: attention || active,
+      key: controlled ? undefined : String(attention) + ':' + String(active),
+      open: expanded,
+      'data-info-panel': 'tests',
     },
-      h('summary', null, '提交前测试', h('span', null, result)),
+      h('summary', {
+        'aria-controls': 'ca-info-tests',
+        'aria-expanded': expanded,
+        onClick: controlled && typeof onOpenChange === 'function'
+          ? event => {
+              if (event && typeof event.preventDefault === 'function') event.preventDefault()
+              onOpenChange(!expanded)
+            }
+          : undefined,
+      }, '提交前测试', h('span', null, result)),
       recovery?.round > 0 && h('div', {className: 'ca-event', 'aria-label': '自动修复记录'},
         h('strong', null, `第 ${recovery.round}/${recovery.limit} 轮 · ${recovery.strategy}`),
         h('small', {className: 'ca-test-meta'},

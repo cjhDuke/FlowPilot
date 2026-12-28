@@ -52,7 +52,11 @@ FlowPilot 是本地优先的多 Agent 代码工作台：FastAPI 在本机提供 
 - 一个需求对应一个分支和独立 Worktree。只在当前绑定 Worktree 工作，不修改主工作区或其他 Worktree；开始时查看 `git status`，保留与任务无关的既有改动。
 - Worktree 可能通过目录联接复用主仓库依赖。缺少依赖时按脚本准备，不删除联接目标；`scripts/dev.ps1` 会为关联 Worktree 选择独立数据库和端口。
 - 除非当前任务明确授权，不执行 Commit、Push、Merge、Rebase、Reset、Cherry-pick 或删除 Worktree。测试后关闭本任务启动的进程，尤其是浏览器、服务端和子 Agent CLI。
+
+### 交付格式
+
 - 交付时说明 Worktree 路径、改动摘要、验证命令与结果、遗留风险和 Git 状态。
+- 涉及页面或交互的改动，交付必须单独一行写明“手动试用”命令：在 Worktree 根目录运行 `.\.venv\Scripts\python.exe desktop\host.py`，并说明打开终端输出的地址后的操作和预期变化；同时附上验收用例命令。`dev.ps1` 仅作备选。
 
 ### PR 提交与集成
 
@@ -75,6 +79,10 @@ npm ci
 
 # 浏览器开发：打开终端输出的地址
 .\scripts\dev.ps1
+
+# GitHub 同步验收样例（独立数据库、关闭自动同步）
+.\scripts\dev.ps1 -GithubSyncDemo restore
+.\scripts\dev.ps1 -GithubSyncDemo error
 
 # 修改工作台或协作流图源码后构建
 npm run build

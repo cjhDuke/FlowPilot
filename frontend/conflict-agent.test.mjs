@@ -4,10 +4,12 @@ import {readFileSync} from 'node:fs'
 
 import {
   createConflictAgent,
+  conflictBulkDeleteBlocked,
   conflictBatchStatusLabel,
   conflictCandidateUrl,
   conflictInstructionPulls,
   conflictPathHint,
+  conflictSessionOrder,
   conflictStageLabel,
   conflictStatusLabel,
   conflictPrDetailTarget,
@@ -16,6 +18,7 @@ import {
   conflictWorktreeDeleteConfirmation,
   prHeadLabel,
 } from './dist/conflict-agent.js'
+import {createConflictTestTriage, conflictTestAutoOpen} from './dist/conflict-test-triage.js'
 import {compactConflictEvents, conflictProgress, conflictReviewable, conflictReviewQueue, createConflictFeedback} from './dist/conflict-chat.js'
 
 // Drive component callbacks with persistent hook slots, without a browser or network.
@@ -792,15 +795,37 @@ test('旧轮询迟到时保留用户手动选择的会话', async t => {
   assert.match(page.text(), /PR #9/)
 })
 
-test('自动合并不弹人工验收，批次异常通知打开当前 PR', () => {
+test('自动合并不弹人工验收，批次异常通知复用统一提示并可关闭', () => {
   const session = {id: 's', status: 'awaiting_acceptance',
     batch: {current_session_id: 's', merge_mode: 'auto', status: 'processing'}}
   assert.deepEqual(conflictReviewQueue([session]), [])
-  const {ReviewNotice} = createConflictFeedback({createElement: (tag, props, child) => ({props, child})}, {})
+  const {ReviewNotice} = createConflictFeedback({
+    createElement: (tag, props, ...children) => ({tag, props, children}),
+    useState: initial => [typeof initial === 'function' ? initial() : initial, () => {}],
+    useEffect: () => {},
+  }, {})
   session.batch.status = 'paused'
   const notice = ReviewNotice({sessions: [session], onOpen: id => id})
-  assert.equal(notice.props.role, 'alert')
-  assert.equal(notice.child.props.onClick(), 's')
+  assert.equal(notice.props.className, 'fp-conflict-notices')
+  const alert = notice.children[0]
+  assert.equal(alert.props.role, 'alert')
+  assert.match(alert.props.className, /fp-agent-notice error/)
+  assert.equal(alert.children[0].props.onClick(), 's')
+  assert.match(alert.children[1].props.className, /fp-agent-notice-close/)
+  assert.equal(alert.children[1].props['aria-label'], '关闭提示')
+
+  const reviewSession = {id: 'r', status: 'awaiting_acceptance', source_kind: 'github_pr',
+    pr_number: 9, batch: {current_session_id: 'r', merge_mode: 'manual', status: 'waiting_acceptance'}}
+  const reviewNotice = ReviewNotice({sessions: [reviewSession], onOpen: () => 'r'})
+  const review = reviewNotice.children[0]
+  assert.match(review.props.className, /fp-agent-notice busy/)
+  assert.equal(review.props.role, 'status')
+
+  const source = readFileSync(new URL('./dist/conflict-chat.js', import.meta.url), 'utf8')
+  const css = readFileSync(new URL('./dist/conflict-chat.css', import.meta.url), 'utf8')
+  assert.match(source, /setDismissed\(current => new Set\(current\)\.add\(item\.key\)\)/)
+  assert.doesNotMatch(css, /\.ca-review-notice/)
+  assert.match(css, /\.fp-conflict-notices/)
 })
 
 test('review queue excludes archived sessions', () => {
@@ -874,8 +899,6 @@ test('conflict agent UI uses PR batches and explicit acceptance before merge', (
   assert.match(source, /删除对话/)
   assert.match(source, /force_release_lock=true/)
 })
-
-import {createConflictTestTriage} from './dist/conflict-test-triage.js'
 
 test('unresolved failures offer follow-up actions without duplicating tracked cards', () => {
   const h = (tag, props, ...children) => ({tag, props, children})
@@ -1041,6 +1064,245 @@ test('test triage distinguishes rule skip, agent selection, selection failure an
   })
   assert.ok(userFull.includes('用户要求全量 · 选测范围：全量验证'))
   assert.ok(userFull.includes('用户明确要求执行全量测试'))
+})
+
+test('会话排序按 PR 编号升序并稳定保留非 PR 会话', () => {
+  const ordered = conflictSessionOrder([
+    {id: 'req-a', requirement_title: '需求 A'},
+    {id: 'pr-12-a', pr_number: 12},
+    {id: 'req-b', requirement_title: '需求 B'},
+    {id: 'pr-3', pr_number: 3},
+    {id: 'pr-12-b', pr_number: 12},
+  ])
+  assert.deepEqual(ordered.map(session => session.id), [
+    'pr-3', 'pr-12-a', 'pr-12-b', 'req-a', 'req-b',
+  ])
+  assert.equal(conflictBulkDeleteBlocked({status: 'running'}), true)
+  assert.equal(conflictBulkDeleteBlocked({status: 'queued'}), true)
+  assert.equal(conflictBulkDeleteBlocked({status: 'cancelling'}), true)
+  assert.equal(conflictBulkDeleteBlocked({
+    id: 'current', status: 'ready',
+    batch: {status: 'processing', current_session_id: 'current'},
+  }), true)
+  assert.equal(conflictBulkDeleteBlocked({status: 'ready'}), false)
+})
+
+test('提交前测试仅在运行或需要关注时自动展开', () => {
+  assert.equal(conflictTestAutoOpen(null), false)
+  assert.equal(conflictTestAutoOpen({status: 'passed', tests: [{status: 'passed'}]}), false)
+  assert.equal(conflictTestAutoOpen({
+    status: 'running', tests: [{file: 'a.test.mjs', status: 'running'}],
+  }), true)
+  assert.equal(conflictTestAutoOpen({status: 'failed', tests: []}), true)
+  assert.equal(conflictTestAutoOpen({
+    status: 'passed', tests: [{file: 'a.test.mjs', status: 'passed', comparison: {status: 'running'}}],
+  }), true)
+})
+
+test('三块详情信息互斥展开并能自动打开异常面板', async t => {
+  const session = {
+    id: 'one', pr_number: 4, pr_title: '并发修改', status: 'ready',
+    triage: {status: 'running', planned: 1, tests: [{file: 'a.test.mjs', status: 'running'}]},
+    lock: {lost: false, phase: '冲突处理'},
+  }
+  const page = batchPage((path, options) => {
+    if (path.startsWith('/conflict-agents/pulls?')) return {pulls: []}
+    if (path === '/conflict-agents/sessions/one' && !options) return {session}
+    return {session}
+  }, 'one', 'D:/repo', [session])
+  t.after(page.close)
+  await page.draw()
+
+  const triage = () => page.nodes().find(node =>
+    node.props && 'report' in node.props && 'onOpenChange' in node.props)
+  const details = id => page.nodes().find(node =>
+    node.tag === 'details' && node.props?.id === id)
+  const summary = id => findWithin(details(id), node => node.tag === 'summary')
+
+  assert.equal(triage().props.open, true)
+  assert.equal(details('ca-info-pr').props.open, false)
+  assert.equal(details('ca-info-lock').props.open, false)
+
+  summary('ca-info-pr').props.onClick({preventDefault() {}})
+  await page.draw()
+  assert.equal(triage().props.open, false)
+  assert.equal(details('ca-info-pr').props.open, true)
+  assert.equal(details('ca-info-lock').props.open, false)
+
+  summary('ca-info-lock').props.onClick({preventDefault() {}})
+  await page.draw()
+  assert.equal(triage().props.open, false)
+  assert.equal(details('ca-info-pr').props.open, false)
+  assert.equal(details('ca-info-lock').props.open, true)
+
+  const lostSession = {
+    ...session,
+    triage: {status: 'failed', tests: [{file: 'a.test.mjs', status: 'failed'}]},
+    lock: {lost: true, phase: '冲突处理'},
+  }
+  const lostPage = batchPage((path, options) => {
+    if (path.startsWith('/conflict-agents/pulls?')) return {pulls: []}
+    if (path === '/conflict-agents/sessions/lost' && !options) return {session: lostSession}
+    return {session: lostSession}
+  }, 'lost', 'D:/repo', [lostSession])
+  t.after(lostPage.close)
+  await lostPage.draw()
+  const lostTriage = lostPage.nodes().find(node =>
+    node.props && 'report' in node.props && 'onOpenChange' in node.props)
+  const lostLock = lostPage.nodes().find(node =>
+    node.tag === 'details' && node.props?.id === 'ca-info-lock')
+  assert.equal(lostTriage.props.open, false)
+  assert.equal(lostLock.props.open, true)
+})
+
+test('左侧会话按 PR 编号排序并保持已归档区可展开可用', async t => {
+  const sessions = [
+    {id: 'req-a', requirement_title: '需求 A', status: 'ready'},
+    {id: 'pr-9', pr_number: 9, pr_title: '九', status: 'ready'},
+    {id: 'archived-1', pr_number: 1, pr_title: '归档一', status: 'ready', archived: 1},
+    {id: 'pr-2', pr_number: 2, pr_title: '二', status: 'ready'},
+    {id: 'req-b', requirement_title: '需求 B', status: 'ready'},
+  ]
+  const page = batchPage(path => path.startsWith('/conflict-agents/pulls?')
+    ? {pulls: []} : {}, '', 'D:/repo', sessions)
+  t.after(page.close)
+  await page.draw()
+  const rows = () => page.nodes().filter(node =>
+    typeof node.props?.className === 'string'
+    && node.props.className.includes('ca-session-main'))
+  const titles = () => rows().map(row => row.children[0].children[0])
+  assert.deepEqual(titles(), ['PR #2 · 二', 'PR #9 · 九', '需求 A', '需求 B'])
+  assert.equal(titles().includes('PR #1 · 归档一'), false)
+
+  page.nodes().find(node => node.tag === 'button'
+    && node.props?.className === 'ca-archive-toggle').props.onClick()
+  await page.draw()
+  assert.match(page.text(), /收起已归档（1）/)
+  assert.ok(titles().includes('PR #1 · 归档一'))
+  const archivedCheck = page.nodes().find(node => node.tag === 'input'
+    && node.props?.['aria-label'] === '选择 PR #1 · 归档一')
+  assert.equal(archivedCheck.props.disabled, false)
+})
+
+test('批量删除跳过运行中会话并汇总成功、失败与阻塞', async t => {
+  t.mock.timers.enable({apis: ['setTimeout']})
+  const confirmation = {
+    code: 'worktree_delete_confirmation_required',
+    message: '检测到未跟踪或忽略内容，继续后将一并清理。',
+    requires_confirmation: true,
+    confirmation: {
+      token: 'scope-token',
+      message: '检测到工作树中有未跟踪或忽略内容。',
+    },
+  }
+  const sessions = [
+    {
+      id: 'five', pr_number: 11, pr_title: '清理异常', source_kind: 'github_pr',
+      status: 'failed', worktree_path: 'D:/wt/11', worktree_exists: true, repo_root: 'D:/repo',
+    },
+    {
+      id: 'four', pr_number: 10, pr_title: '未跟踪内容', source_kind: 'github_pr',
+      status: 'failed', worktree_path: 'D:/wt/10', worktree_exists: true, repo_root: 'D:/repo',
+    },
+    {
+      id: 'two', pr_number: 7, pr_title: '运行中', source_kind: 'github_pr',
+      status: 'running', worktree_path: 'D:/wt/7', worktree_exists: true, repo_root: 'D:/repo',
+    },
+    {
+      id: 'three', pr_number: 9, pr_title: '需求会话', source_kind: 'requirement',
+      status: 'failed', worktree_path: 'D:/req/9', worktree_exists: true, repo_root: 'D:/repo',
+    },
+    {
+      id: 'one', pr_number: 3, pr_title: '持锁 PR', source_kind: 'github_pr',
+      status: 'ready', worktree_path: 'D:/wt/3', worktree_exists: true,
+      repo_lock_held: true, repo_root: 'D:/repo',
+    },
+  ]
+  const deletes = []
+  const page = batchPage((path, options) => {
+    if (path.startsWith('/conflict-agents/pulls?')) return {pulls: []}
+    if (options?.method === 'DELETE') {
+      deletes.push(path)
+      if (path.includes('/sessions/five?')) {
+        return Promise.reject(Object.assign(new Error('工作树清理服务异常'), {status: 500}))
+      }
+      if (path.includes('/sessions/four?')) {
+        return Promise.reject(Object.assign(new Error(confirmation.message), {
+          status: 409, detail: confirmation,
+        }))
+      }
+      return {deleted: true}
+    }
+    return {session: sessions.find(item => item.id === 'one')}
+  }, 'one', 'D:/repo', sessions)
+  t.after(page.close)
+  await page.draw()
+
+  const rows = () => page.nodes().filter(node =>
+    typeof node.props?.className === 'string'
+    && node.props.className.includes('ca-session-main'))
+  assert.deepEqual(rows().map(row => row.children[0].children[0]), [
+    'PR #3 · 持锁 PR', 'PR #7 · 运行中', 'PR #9 · 需求会话',
+    'PR #10 · 未跟踪内容', 'PR #11 · 清理异常',
+  ])
+  const runningCheck = page.nodes().find(node => node.tag === 'input'
+    && node.props?.['aria-label'] === '选择 PR #7 · 运行中')
+  assert.equal(runningCheck.props.disabled, true)
+
+  page.nodes().find(node => node.tag === 'input'
+    && node.props?.['aria-label'] === '全选可管理会话')
+    .props.onChange({target: {checked: true}})
+  await page.draw()
+  const pending = page.button('批量删除（4）').onClick()
+  await page.draw()
+  const dialog = page.nodes().find(node =>
+    node.props?.open && node.props?.confirmLabel === '删除 4 条会话')
+  assert.ok(dialog)
+  assert.match(dialog.props.message, /PR 工作树.*3 条会请求清理/s)
+  assert.match(dialog.props.message, /未跟踪或忽略内容会阻塞/)
+  assert.match(dialog.props.message, /仓库锁：1 条会话仍关联远端仓库锁/)
+  assert.match(dialog.props.message, /需求工作树：1 条需求会话会保留需求工作树/)
+  dialog.props.onConfirm()
+  await pending
+  await page.draw()
+
+  assert.deepEqual(deletes, [
+    '/conflict-agents/sessions/one?cleanup_worktree=true&force_release_lock=true',
+    '/conflict-agents/sessions/three?cleanup_worktree=true',
+    '/conflict-agents/sessions/four?cleanup_worktree=true',
+    '/conflict-agents/sessions/five?cleanup_worktree=true',
+  ])
+  assert.match(page.text(), /批量删除结果：成功 2 · 失败 1 · 阻塞 1/)
+  assert.match(page.text(), /需在单会话中确认清理范围/)
+  assert.match(page.text(), /工作树清理服务异常/)
+})
+
+test('批量删除执行前再次跳过已变为运行中的会话', async t => {
+  const session = {
+    id: 'race', pr_number: 12, pr_title: '状态变化', source_kind: 'github_pr',
+    status: 'ready', worktree_path: 'D:/wt/12', worktree_exists: true,
+  }
+  const deletes = []
+  const page = batchPage((path, options) => {
+    if (path.startsWith('/conflict-agents/pulls?')) return {pulls: []}
+    if (options?.method === 'DELETE') {
+      deletes.push(path)
+      return {deleted: true}
+    }
+    return {session}
+  }, 'race', 'D:/repo', [session])
+  t.after(page.close)
+  await page.draw()
+  page.nodes().find(node => node.tag === 'input'
+    && node.props?.['aria-label'] === '选择 PR #12 · 状态变化')
+    .props.onChange({target: {checked: true}})
+  await page.draw()
+  session.status = 'running'
+  await page.button('批量删除（1）').onClick()
+  await page.draw()
+  assert.deepEqual(deletes, [])
+  assert.match(page.text(), /批量删除结果：成功 0 · 失败 0 · 阻塞 1/)
+  assert.match(page.text(), /会话正在运行，已跳过/)
 })
 
 import {createConflictChat} from './dist/conflict-chat.js'
