@@ -4287,7 +4287,7 @@ def _topology_relationships(base, main_sha):
 
 
 def topology(conn, repo=None, integration="", branch="", scope="all", branches=None,
-             default_focus=False):
+             default_focus=False, empty_focus=False):
     base = _repo(repo)
     info, upstreams = _overview_with_upstreams(base)
     scope = str(scope or "all").strip()
@@ -4461,6 +4461,12 @@ def topology(conn, repo=None, integration="", branch="", scope="all", branches=N
             "commits": [item for item in graph_data["commits"] if item["sha"] in keep],
             "truncated": graph_data["truncated"],
         }
+    elif empty_focus:
+        lanes = []
+        graph_data = {
+            "commits": [],
+            "truncated": graph_data["truncated"],
+        }
     if scope == "unmerged" and main_sha:
         lanes = [lane for lane in lanes if not lane["merged"]]
         fork_points = {lane["fork"] for lane in lanes if lane["fork"]}
@@ -4570,12 +4576,13 @@ def register(app, connect):
                      branch: str = Query("", max_length=200),
                      branches: list[str] = Query(default=[]),
                      scope: Literal["all", "unmerged"] = Query("all"),
-                     default_focus: bool = Query(False)):
+                     default_focus: bool = Query(False),
+                     empty_focus: bool = Query(False)):
         def load():
             with connect() as conn:
                 return topology(conn, repo=repo, integration=integration,
                                 branch=branch, scope=scope, branches=branches,
-                                default_focus=default_focus)
+                                default_focus=default_focus, empty_focus=empty_focus)
         return _guard(load)
 
     @router.get("/graph")

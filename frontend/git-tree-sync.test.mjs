@@ -12,6 +12,8 @@ import {
   ignoreCandidateFiles,
   loadTopology,
   extendGraphPage,
+  filterFocusRefs,
+  focusSelectionAction,
   panelFocusModel,
   panelWorktrees,
   parseWorktreeDeleteConfirmation,
@@ -190,11 +192,9 @@ test('面板分支区只取关注分支，并保留工作树分支与远端关�
   assert.deepEqual(custom.branches.map(item => item.branch), ['main', 'feat/worktree'])
   assert.deepEqual(custom.remotes.map(item => item.name), ['origin/main', 'origin/feat/other'])
 
-  const allMode = panelFocusModel(data, [], 'all')
-  assert.deepEqual(allMode.branches.map(item => item.branch), [
-    'main', 'feat/current', 'feat/worktree',
-  ])
-  assert.deepEqual(allMode.remotes.map(item => item.name), ['origin/main'])
+  const empty = panelFocusModel(data, [], 'custom')
+  assert.deepEqual(empty.branches, [])
+  assert.deepEqual(empty.remotes, [])
 
   const ordered = panelFocusModel(
     data,
@@ -205,6 +205,45 @@ test('面板分支区只取关注分支，并保留工作树分支与远端关�
   assert.deepEqual(ordered.remotes.map(item => item.name), [
     'origin/feat/other', 'origin/main',
   ])
+})
+
+test('关注分支支持关键词筛选与可取消的全选当前结果', () => {
+  const refs = [
+    {name: 'main'},
+    {name: 'codex/demo-api'},
+    {name: 'codex/demo-ui'},
+    {name: 'feature/beta'},
+  ]
+  assert.deepEqual(filterFocusRefs(refs, 'CODEX').map(ref => ref.name), [
+    'codex/demo-api', 'codex/demo-ui',
+  ])
+  assert.deepEqual(filterFocusRefs(refs, ''), refs)
+
+  const visible = refs.slice(1, 3)
+  assert.deepEqual(focusSelectionAction(visible, ['main'], 64), {
+    allSelected: false,
+    overflow: false,
+    branches: ['main', 'codex/demo-api', 'codex/demo-ui'],
+  })
+  assert.deepEqual(focusSelectionAction(visible, ['main', 'codex/demo-api'], 64), {
+    allSelected: false,
+    overflow: false,
+    branches: ['main', 'codex/demo-api', 'codex/demo-ui'],
+  })
+  assert.deepEqual(focusSelectionAction(
+    visible,
+    ['main', 'codex/demo-api', 'codex/demo-ui'],
+    64,
+  ), {
+    allSelected: true,
+    overflow: false,
+    branches: ['main'],
+  })
+  assert.deepEqual(focusSelectionAction(refs, ['main', 'codex/demo-api'], 2), {
+    allSelected: false,
+    overflow: true,
+    branches: ['main', 'codex/demo-api'],
+  })
 })
 
 test('工作树板块列出非 bare 工作树且保留分离 HEAD', () => {
@@ -380,15 +419,21 @@ test('Git 树保持 PR187 前的画布功能条与右上模式/PR/刷新', () =>
   assert.match(css, /\.gt-actionbar\{[^}]*overflow-x:auto/)
 })
 
-test('Git 树视图预设文案准确表达三种分支规则', () => {
+test('Git 树视图用筛选与可取消全选替代全部分支预设', () => {
   const source = readFileSync(new URL('./dist/git-tree.js', import.meta.url), 'utf8')
+  const css = readFileSync(new URL('./dist/collaboration.css', import.meta.url), 'utf8')
 
   assert.match(source, /title: '集成主线、当前分支、所有非 bare 工作树分支及对应远端分支'/)
   assert.match(source, /title: '单人开发集合，加所有尚未合并的远端分支'/)
-  assert.match(source, /title: '所有本地和远端分支，包括已合并分支'/)
   assert.match(source, /保留集成主线、当前分支、所有非 bare 工作树分支，以及它们对应的跟踪或同名远端分支/)
   assert.match(source, /在单人开发集合上加入所有尚未合并的远端分支/)
-  assert.match(source, /显示所有本地和远端分支，包括已合并分支/)
+  assert.doesNotMatch(source, /btn\('全部分支', \(\) => applyFocusPreset\('all'\)/)
+  assert.doesNotMatch(source, /focusMode === 'all'/)
+  assert.match(source, /className: 'gt-focus-filter'/)
+  assert.match(source, /focusSelectionAction\(visibleFocusRefs, focus, FOCUS_LIMIT\)/)
+  assert.match(source, /focusToggle\.allSelected \? '取消全选'/)
+  assert.match(source, /全选筛选结果/)
+  assert.match(css, /\.gt-focus-select-all\{[^}]*border-radius:999px/)
   assert.doesNotMatch(source, /集成主线、HEAD、工作树、远端主线和跟踪分支/)
   assert.doesNotMatch(source, /在单人开发基础上显示全部远端分支/)
 })
@@ -800,4 +845,15 @@ test('automatic solo topology uses one server-filtered initial request', async (
   await loadTopology(request, 'D', '', [], 'all')
   assert.equal(calls.length, 2)
   assert.doesNotMatch(calls[1], /default_focus=/)
+})
+
+test('explicit empty focus asks the server for an empty graph instead of all branches', async () => {
+  const calls = []
+  const request = async url => {
+    calls.push(url)
+    return {name: url}
+  }
+  await loadTopology(request, 'E', '', [], 'all', false, 'custom')
+  assert.match(calls[0], /empty_focus=1/)
+  assert.doesNotMatch(calls[0], /default_focus=/)
 })

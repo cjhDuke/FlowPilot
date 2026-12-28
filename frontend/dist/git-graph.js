@@ -392,7 +392,7 @@ export function soloFocus(topo) {
 
 export function focusKeepingBranch(state, branch) {
   const current = state || {mode: 'solo', branches: []}
-  if (!branch || current.mode === 'all') return current
+  if (!branch) return current
   return {
     mode: 'custom',
     branches: [branch, ...(current.branches || []).filter(item => item !== branch)].slice(0, 64),

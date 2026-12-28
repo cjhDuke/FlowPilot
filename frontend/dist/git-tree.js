@@ -141,8 +141,10 @@ export function panelFocusModel(data, focus = [], focusMode = 'solo') {
   const remoteRefs = new Map(refs
     .filter(ref => ref?.group === 'remote' && ref?.name)
     .map(ref => [ref.name, ref]))
-  const requested = focusMode !== 'all' && explicit.length
-    ? explicit : soloFocus(data || {})
+  const requested = explicit.length ? explicit
+    : focusMode === 'remote' ? remoteFocus(data || {})
+      : focusMode === 'custom' ? []
+        : soloFocus(data || {})
   const uniqueRequested = [...new Set(requested.filter(Boolean))]
   const laneByName = new Map()
   const allLanes = [
@@ -161,6 +163,35 @@ export function panelFocusModel(data, focus = [], focusMode = 'solo') {
     .map(name => remoteRefs.get(name))
     .filter(Boolean)
   return {branches, remotes}
+}
+
+export function filterFocusRefs(refs = [], query = '') {
+  const needle = String(query || '').trim().toLowerCase()
+  const list = Array.isArray(refs) ? refs : []
+  if (!needle) return list
+  return list.filter(ref => String(ref?.name || '').toLowerCase().includes(needle))
+}
+
+export function focusSelectionAction(refs = [], focus = [], limit = FOCUS_LIMIT) {
+  const visible = [...new Set((refs || []).map(ref => ref?.name).filter(Boolean))]
+  const current = [...new Set((focus || []).filter(Boolean))]
+  const selected = new Set(current)
+  const allSelected = visible.length > 0 && visible.every(name => selected.has(name))
+  if (allSelected) {
+    const visibleNames = new Set(visible)
+    return {
+      allSelected,
+      overflow: false,
+      branches: current.filter(name => !visibleNames.has(name)),
+    }
+  }
+  const branches = [...current, ...visible.filter(name => !selected.has(name))]
+  const overflow = branches.length > limit
+  return {
+    allSelected,
+    overflow,
+    branches: overflow ? current : branches,
+  }
 }
 
 export function panelWorktrees(data) {
@@ -465,7 +496,8 @@ function readFocus(key) {
         branches: value.filter(item => typeof item === 'string').slice(0, FOCUS_LIMIT)}
     }
     if (!value || typeof value !== 'object') return null
-    const mode = ['solo', 'remote', 'all', 'custom'].includes(value.mode)
+    if (value.mode === 'all') return {mode: 'solo', branches: []}
+    const mode = ['solo', 'remote', 'custom'].includes(value.mode)
       ? value.mode : 'custom'
     return {mode,
       branches: Array.isArray(value.branches)
@@ -489,8 +521,7 @@ function writeFocus(key, value) {
 export function focusPinsBranch(repo, branch) {
   if (!branch) return false
   const state = readFocus(repo || '__current__') || {mode: 'solo', branches: []}
-  return state.mode === 'all'
-    || (state.mode === 'custom' && state.branches.includes(branch))
+  return state.mode === 'custom' && state.branches.includes(branch)
 }
 
 function readIntegration(key) {
@@ -553,6 +584,7 @@ export function loadTopology(request, path, integration, focus, scope, force = f
   if (!force && pendingTopology.has(key)) return pendingTopology.get(key)
   const params = {integration, branches: focus, scope}
   if (focusMode === 'solo' && !(focus || []).length) params.default_focus = 1
+  if (focusMode === 'custom' && !(focus || []).length) params.empty_focus = 1
   const pending = request('/git/topology' + withRepo(path, params)).then(graph => {
     if (pendingTopology.get(key) === pending) rememberTopologyCache(key, graph)
     return graph
@@ -1561,7 +1593,10 @@ export function createGitTree(React, glass, request, Choice) {
             h('svg', {width, height, 'aria-hidden': true},
               edges.map(edge), squashLinks.map(squashEdge)),
             [...nodes.values()].map(node))
-            : h('p', {className: 'git-empty'}, '这个仓库还没有提交。')),
+            : h('p', {className: 'git-empty'},
+              focusMode === 'custom' && !focusedBranches.length
+                ? '尚未关注任何分支，请在「视图设置」中筛选并勾选。'
+                : '这个仓库还没有提交。')),
         hover && current && h('div', {className: 'gt-preview'},
           h('code', null, current.short), h('strong', null, current.subject),
           h('span', null, current.author, ' · ', dateText(current.created)))),
@@ -1654,8 +1689,7 @@ export function createGitTree(React, glass, request, Choice) {
                 h('strong', null, '关注分支'),
                 h('span', {className: 'gt-panel-count'},
                   panelScope.branches.length + panelScope.remotes.length)),
-              h('small', null, focusMode === 'all'
-                ? '全部分支视图 · 默认关注集' : '仅显示已关注分支')),
+              h('small', null, '仅显示已关注分支')),
             panelScope.branches.length
               ? h('div', {className: 'gt-panel-list'}, ...panelScope.branches.map(card))
               : h('p', {className: 'gt-panel-empty'},
@@ -1772,6 +1806,7 @@ export function createGitTree(React, glass, request, Choice) {
     locateBranch}) {
     const [page, setPage] = useState(data.graph)
     useEffect(() => { setPage(data.graph) }, [data.graph])
+    const [focusQuery, setFocusQuery] = useState('')
     const [editing, setEditing] = useState(null)
     const [form, setForm] = useState({agent: '', status: 'developing', note: ''})
     const [saving, setSaving] = useState(false)
@@ -1949,14 +1984,18 @@ export function createGitTree(React, glass, request, Choice) {
       focusRefs.filter(ref => ref.group === 'branch'),
     )
     const remoteFocusRefs = focusRefs.filter(ref => ref.group === 'remote')
-    const focusModeLabel = {solo: '单人开发', remote: '远端协作', all: '全部分支',
+    const visibleLocalFocusRefs = filterFocusRefs(localFocusRefs, focusQuery)
+    const visibleRemoteFocusRefs = filterFocusRefs(remoteFocusRefs, focusQuery)
+    const visibleFocusRefs = [...visibleLocalFocusRefs, ...visibleRemoteFocusRefs]
+    const focusToggle = focusSelectionAction(visibleFocusRefs, focus, FOCUS_LIMIT)
+    const focusModeLabel = {solo: '单人开发', remote: '远端协作',
       custom: '自定义'}[focusMode] || '自定义'
     const foldSummary = useMemo(() => summarizeFoldableTracks(data, focus), [data, focus])
     const foldableCount = foldSummary.names.length
-    const canFoldMerged = focusMode !== 'all' && scope === 'all' && foldableCount > 0
-    const activeFoldMerged = foldMerged && focusMode !== 'all' && scope === 'all'
+    const canFoldMerged = scope === 'all' && foldableCount > 0
+    const activeFoldMerged = foldMerged && scope === 'all'
     const viewAdjusted = focusMode !== 'solo' || scope === 'unmerged'
-      || !collapseCommits || (!foldMerged && focusMode !== 'all' && scope === 'all')
+      || !collapseCommits || (!foldMerged && scope === 'all')
     const batchBranches = localBranches.filter(name => name !== data.main)
     const batchTrees = worktrees.filter(item => item.dirty === 0 && !item.locked)
     const occupiedBranches = new Set(worktrees.map(item => item.branch).filter(Boolean))
@@ -2190,7 +2229,7 @@ export function createGitTree(React, glass, request, Choice) {
         next.delete(name)
       }
       if (!next.size) {
-        onFocus({mode: 'all', branches: []})
+        onFocus({mode: 'custom', branches: []})
         return
       }
       onFocus({mode: 'custom',
@@ -2199,8 +2238,17 @@ export function createGitTree(React, glass, request, Choice) {
 
     function applyFocusPreset(mode) {
       const branches = mode === 'solo' ? soloFocus(data)
-        : mode === 'remote' ? remoteFocus(data) : []
+        : remoteFocus(data)
       onFocus({mode, branches})
+    }
+
+    function toggleVisibleFocus() {
+      if (!visibleFocusRefs.length) return
+      if (focusToggle.overflow) {
+        onNotify(`当前筛选结果加上已关注分支会超过 ${FOCUS_LIMIT} 个，请继续筛选或先取消部分分支`)
+        return
+      }
+      onFocus({mode: 'custom', branches: focusToggle.branches})
     }
 
     function resetView() {
@@ -2243,6 +2291,7 @@ export function createGitTree(React, glass, request, Choice) {
     function viewLabel() {
       const parts = []
       if (focus.length) parts.push(`关注 ${focus.length}`)
+      else if (focusMode === 'custom') parts.push('未选分支')
       if (scope === 'unmerged') parts.push('仅未合并')
       return parts.length ? `视图 · ${parts.join(' · ')}` : '视图设置'
     }
@@ -2962,7 +3011,7 @@ export function createGitTree(React, glass, request, Choice) {
           `- HEAD：${data.head.detached ? 'detached' : data.head.branch} @ ${data.head.short}`,
           `- 上游：${data.upstream ? `${data.upstream} ↑${data.ahead} ↓${data.behind}` : '未设置'}`,
           `- 工作区：${data.dirty ? `${data.dirty} 个未提交文件` : '干净'}`,
-          `- 当前关注：${focus.length ? `${focusModeLabel} · ${focus.join('、')}` : '全部分支'}`
+          `- 当前关注：${focus.length ? `${focusModeLabel} · ${focus.join('、')}` : '未关注任何分支'}`
             + ` · ${scope === 'unmerged' ? '仅未合并' : '全部提交'}`,
           `- 未完成操作：${state?.in_progress ? `${state.label} · ${state.conflict_count} 个冲突` : '无'}`,
           '',
@@ -3685,28 +3734,50 @@ export function createGitTree(React, glass, request, Choice) {
           h('section', {className: 'gt-view-section'},
             h('div', {className: 'gt-view-section-head'},
               h('b', null, '关注分支'),
-              h('small', null, '预设会重新计算关注分支；手动勾选仅调整当前视图')),
+              h('small', null, '预设会重新计算关注分支；筛选和勾选只调整当前视图')),
             h('div', {className: 'gt-view-presets'},
               btn('单人开发', () => applyFocusPreset('solo'), {size: 'sm',
                 className: 'gt-view-preset' + (focusMode === 'solo' ? ' on' : ''),
                 title: '集成主线、当前分支、所有非 bare 工作树分支及对应远端分支'}),
               btn('远端协作', () => applyFocusPreset('remote'), {size: 'sm',
                 className: 'gt-view-preset' + (focusMode === 'remote' ? ' on' : ''),
-                title: '单人开发集合，加所有尚未合并的远端分支'}),
-              btn('全部分支', () => applyFocusPreset('all'), {size: 'sm',
-                className: 'gt-view-preset' + (focusMode === 'all' ? ' on' : ''),
-                title: '所有本地和远端分支，包括已合并分支'})),
+                title: '单人开发集合，加所有尚未合并的远端分支'})),
             h('p', {className: 'gt-view-note'}, focusMode === 'solo'
               ? '保留集成主线、当前分支、所有非 bare 工作树分支，以及它们对应的跟踪或同名远端分支。'
               : focusMode === 'remote'
                 ? '在单人开发集合上加入所有尚未合并的远端分支；已合并远端仅在单人集合明确包含时保留。'
-                : focusMode === 'all'
-                  ? '显示所有本地和远端分支，包括已合并分支。'
-                  : '当前为自定义关注范围，可重新选择预设。'),
-            focusGroup('本地分支', localFocusRefs),
-            focusGroup('远端分支', remoteFocusRefs),
+                : focusMode === 'custom' && !focus.length
+                  ? '当前未关注任何分支；筛选后勾选，或点击“恢复默认”。'
+                  : '当前为自定义关注范围，可继续筛选并勾选分支。'),
+            focusRefs.length > 0 && h(React.Fragment, null,
+              h(SearchField, {className: 'gt-focus-filter', value: focusQuery,
+                onValueChange: setFocusQuery,
+                placeholder: '筛选本地与远端分支', 'aria-label': '筛选关注分支'}),
+              h('div', {className: 'gt-focus-tools'},
+                h('span', null, focusQuery.trim()
+                  ? `筛选命中 ${visibleFocusRefs.length} / ${focusRefs.length}`
+                  : `共 ${focusRefs.length} 个分支`),
+                btn(focusToggle.allSelected ? '取消全选'
+                  : (focusQuery.trim() ? '全选筛选结果' : '全选当前'),
+                toggleVisibleFocus, {
+                  size: 'sm',
+                  className: 'gt-focus-select-all',
+                  disabled: !visibleFocusRefs.length,
+                  title: focusToggle.overflow
+                    ? `当前筛选结果加上已关注分支会超过 ${FOCUS_LIMIT} 个，请继续筛选或先取消部分分支`
+                    : focusToggle.allSelected
+                      ? '取消勾选当前筛选结果' : '勾选当前筛选结果',
+                }))),
+            focusGroup(focusQuery.trim()
+              ? `本地分支 · ${visibleLocalFocusRefs.length}/${localFocusRefs.length}`
+              : '本地分支', visibleLocalFocusRefs),
+            focusGroup(focusQuery.trim()
+              ? `远端分支 · ${visibleRemoteFocusRefs.length}/${remoteFocusRefs.length}`
+              : '远端分支', visibleRemoteFocusRefs),
             !focusRefs.length && h('p', {className: 'gt-focus-empty'},
               '仓库里还没有可关注的分支。'),
+            focusRefs.length > 0 && !visibleFocusRefs.length
+              && h('p', {className: 'gt-focus-empty'}, '没有匹配的分支。'),
             data.filter?.missing?.length > 0 && h('p', {className: 'gt-view-warning'},
               `已自动忽略 ${data.filter.missing.length} 个不存在的分支`)),
           h('section', {className: 'gt-view-section'},
@@ -3735,11 +3806,10 @@ export function createGitTree(React, glass, request, Choice) {
                     rememberFoldMerged(value)
                   }}),
                 h('span', null, h('b', null, '隐藏未关注的已合并侧枝'),
-                  h('small', null, focusMode === 'all'
-                    ? '“全部分支”模式保留全部历史侧枝'
-                    : scope === 'unmerged' ? '“仅未合并”范围已移除已合并侧枝'
-                      : foldableCount ? `已识别 ${foldableCount} 条可精简轨迹`
-                        : '当前没有可精简的已合并侧枝'))),
+                  h('small', null, scope === 'unmerged'
+                    ? '“仅未合并”范围已移除已合并侧枝'
+                    : foldableCount ? `已识别 ${foldableCount} 条可精简轨迹`
+                      : '当前没有可精简的已合并侧枝'))),
               h('label', {className: 'gt-display-row'},
                 h('input', {type: 'checkbox', checked: collapseCommits,
                   onChange: event => {
@@ -3750,14 +3820,11 @@ export function createGitTree(React, glass, request, Choice) {
                 h('span', null, h('b', null, '折叠连续历史提交'),
                   h('small', null, '把长直线上连续提交收成 +N')))))),
         h('div', {className: 'gt-view-foot'},
-          h('span', null, focusMode === 'all'
-            ? '全部分支 · 保留全部历史侧枝'
-            : `${focusModeLabel} · 已关注 ${focus.length} / ${focusRefs.length}`),
+          h('span', null, `${focusModeLabel} · 已关注 ${focus.length} / ${focusRefs.length}`),
           h('div', {className: 'gt-view-foot-actions'},
             viewAdjusted && btn('恢复默认', resetView, {size: 'sm',
               className: 'gt-view-reset', title: '恢复单人开发、全部提交与默认精简'}),
-            h('small', null, focusMode === 'all'
-              ? '未限制分支范围' : `最多 ${FOCUS_LIMIT} 个`))))
+            h('small', null, `最多 ${FOCUS_LIMIT} 个`))))
     }
 
     if (actionsRef) actionsRef.current = {
@@ -3843,7 +3910,7 @@ export function createGitTree(React, glass, request, Choice) {
             () => cancelDeleteJob(job), {size: 'sm', disabled: cancellingJobId === job.job_id})))),
         h(Graph, {repo, data, page, setPage, onSelect: onSelectCommit, onEdit: openEditor,
           onManage: openManager, onContext: setMenu,
-          filtered: focus.length > 0 || scope === 'unmerged',
+          filtered: focus.length > 0 || focusMode === 'custom' || scope === 'unmerged',
           focusedBranches: focus, focusMode,
           foldMerged: activeFoldMerged, collapseCommits,
           onOpenWorktrees: () => openWorktrees(),
@@ -5052,7 +5119,7 @@ export function createGitTree(React, glass, request, Choice) {
     function reconcileFocus(state, graph) {
       if (!graph.main_sha && !graph.refs?.length && state?.mode === 'solo') return state
       if (!state) return {mode: 'solo', branches: soloFocus(graph)}
-      if (state.mode === 'all') return state.branches.length ? {...state, branches: []} : state
+      if (state.mode === 'all') state = {mode: 'solo', branches: []}
       if (state.mode === 'solo' || state.mode === 'remote') {
         const branches = state.mode === 'solo' ? soloFocus(graph) : remoteFocus(graph)
         if (branches.join('\u0001') === state.branches.join('\u0001')) return state
@@ -5061,7 +5128,7 @@ export function createGitTree(React, glass, request, Choice) {
       const missing = new Set(graph.filter?.missing || [])
       if (!missing.size) return state
       const branches = state.branches.filter(name => !missing.has(name))
-      return branches.length ? {mode: 'custom', branches} : {mode: 'all', branches: []}
+      return {mode: 'custom', branches}
     }
 
     useEffect(() => {
@@ -5087,8 +5154,7 @@ export function createGitTree(React, glass, request, Choice) {
       setMode('topology')
       const focusMode = focusState?.mode || 'solo'
       const focus = focusState?.branches || []
-      const branchPinned = focusMode === 'all'
-        || (focusMode === 'custom' && focus.includes(revealBranch.branch))
+      const branchPinned = focusMode === 'custom' && focus.includes(revealBranch.branch)
       if (!branchPinned) {
         chooseFocus(focusKeepingBranch({mode: focusMode, branches: focus}, revealBranch.branch))
       }
