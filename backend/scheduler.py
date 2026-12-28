@@ -41,6 +41,10 @@ TERMINAL_QUEUE_STATUSES = (
 )
 
 
+class QueueInterrupted(RuntimeError):
+    """The runner lost its executor and requires explicit recovery."""
+
+
 def new_queue_id() -> str:
     return f"q_{uuid.uuid4().hex[:12]}"
 
@@ -1017,6 +1021,9 @@ class WorkbenchScheduler:
                             err_msg = ""
                             try:
                                 run_fn()
+                            except QueueInterrupted as e:
+                                final_status = "interrupted"
+                                err_msg = str(e)
                             except TimeoutError as e:
                                 final_status = "timeout"
                                 err_msg = str(e)
@@ -1027,7 +1034,9 @@ class WorkbenchScheduler:
                                 current_queue_id.reset(token_qid)
                                 current_scheduler.reset(token_sched)
 
-                            should_terminate = final_status in ("failed", "timeout")
+                            should_terminate = final_status in (
+                                "failed", "timeout", "interrupted",
+                            )
                             try:
                                 should_terminate = should_terminate or sched.is_cancelled(qid)
                             except Exception:

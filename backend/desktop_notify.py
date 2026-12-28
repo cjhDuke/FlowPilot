@@ -37,6 +37,7 @@ def format_main_agent_notification(
         "failed": ("主 Agent 执行失败", "error"),
         "timeout": ("主 Agent 执行超时", "error"),
         "cancelled": ("主 Agent 已取消", "warning"),
+        "blocked": ("主 Agent 执行已中断", "warning"),
     }
     status_title, level = status_map.get(run_status, ("主 Agent 已结束", "info"))
 

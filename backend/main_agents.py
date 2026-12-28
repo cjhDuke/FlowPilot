@@ -3374,6 +3374,41 @@ def reconcile_main_agents_on_startup(conn, wb_scheduler=None) -> int:
             wb_scheduler,
             preserve_pending=True,
         )
+    legacy_interruptions = conn.execute(
+        """
+        SELECT a.id, a.queue_id
+        FROM wb_main_agent a
+        JOIN wb_queue q ON q.id=a.queue_id
+        WHERE a.status='error' AND a.run_status='failed'
+          AND q.kind='main_agent' AND q.item_id=a.id AND q.status='failed'
+          AND (
+            q.error LIKE '%Codex App Server 会话中断%'
+            OR q.error LIKE '%Codex 外部回合被中断%'
+          )
+        """
+    ).fetchall()
+    if legacy_interruptions:
+        error = "Codex App Server 会话中断，执行已中止；子任务与工作区保持原状。"
+        timestamp = now()
+        for row in legacy_interruptions:
+            conn.execute(
+                """
+                UPDATE wb_queue
+                SET status='interrupted', error=?, wait_reason='', lease='',
+                    pid=NULL, pid_created=0
+                WHERE id=? AND status='failed'
+                """,
+                (error, row["queue_id"]),
+            )
+            conn.execute(
+                """
+                UPDATE wb_main_agent
+                SET status='running', run_status='blocked', last_error=?,
+                    run_finished='', updated=?
+                WHERE id=? AND status='error' AND run_status='failed'
+                """,
+                (error, timestamp, row["id"]),
+            )
     reconcile_stale_subtasks(conn)
     return len(rows)
 
@@ -7888,11 +7923,13 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
             timed_out = isinstance(
                 exc, (codex_main_agent.MainAgentTimeout, TimeoutError),
             )
+            interrupted = isinstance(exc, codex_main_agent.MainAgentInterrupted)
             resume_failed = isinstance(exc, codex_main_agent.MainAgentResumeError)
             error = _redact(str(exc) or exc.__class__.__name__)
             run_status = (
                 "cancelled" if cancelled
                 else "timeout" if timed_out
+                else "blocked" if interrupted
                 else "failed"
             )
             deliverables = (
@@ -7908,7 +7945,11 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                 "harness_type": harness_type,
                 "model": model,
                 "error": error,
-                "event": "cancelled" if cancelled else "run_error",
+                "event": (
+                    "cancelled" if cancelled
+                    else "run_interrupted" if interrupted
+                    else "run_error"
+                ),
                 "resume_failed": resume_failed,
                 "elapsed_ms": int((time.monotonic() - started) * 1000),
             }
@@ -7921,6 +7962,10 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
             elif timed_out:
                 content = f"主 Agent 执行超时：{error}"
                 status = "error"
+                last_error = error
+            elif interrupted:
+                content = f"主 Agent 执行已中断：{error}"
+                status = "running"
                 last_error = error
             else:
                 content = f"主 Agent 执行失败：{error}"
@@ -8209,6 +8254,11 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                 status, run_status, error = _execute_turn(
                     connect, database, agent_id, message_id, wb_scheduler,
                 )
+                if run_status == "blocked":
+                    pending_exception = scheduler_module.QueueInterrupted(
+                        error or "Codex App Server 会话中断，等待人工处理。"
+                    )
+                    break
                 if run_status in ("failed", "timeout"):
                     if run_status == "timeout":
                         pending_exception = TimeoutError(error or "主 Agent 执行超时。")
@@ -10287,7 +10337,14 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                 if agent["archived_at"]:
                     raise HTTPException(409, "主 Agent 会话已归档，请先恢复后再发送消息。")
                 conn.commit()
-                busy = agent["status"] in ("queued", "running")
+                recoverable_interruption = (
+                    agent["status"] == "running"
+                    and agent["run_status"] == "blocked"
+                )
+                busy = (
+                    agent["status"] in ("queued", "running")
+                    and not recoverable_interruption
+                )
                 active_queue_id = str(agent.get("queue_id") or "")
                 if (
                     not busy
@@ -10406,7 +10463,11 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                             run_started='', run_finished='', external_turn_id='',
                             external_session_id=?, last_error='',
                             updated=?, queue_id=?
-                        WHERE id=? AND archived_at='' AND status NOT IN ('queued','running')
+                        WHERE id=? AND archived_at=''
+                          AND (
+                            status NOT IN ('queued','running')
+                            OR (status='running' AND run_status='blocked')
+                          )
                         """,
                         (
                             effective_execution_mode,

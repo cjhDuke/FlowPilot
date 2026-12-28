@@ -909,6 +909,150 @@ def test_restart_uncertain_queue_keeps_subtasks_and_write_lock(
     assert "无法确认停止" in row["wait_reason"]
 
 
+def test_codex_transport_interruption_preserves_recoverable_queue_state(
+    tmp_path, monkeypatch,
+):
+    client, path = setup_session(tmp_path, monkeypatch)
+    connect = client.app.state.connect
+
+    def run_turn(**kwargs):
+        raise codex_main_agent.MainAgentInterrupted(
+            "Codex App Server 会话中断，执行已中止；子任务与工作区保持原状。"
+        )
+
+    monkeypatch.setattr(codex_main_agent, "run_turn", run_turn)
+    sent = client.post(path + "/messages", json={"content": "中断测试"})
+    assert sent.status_code == 202, sent.text
+    queue = wait_for_queue_status(connect, sent.json()["queue_id"], "interrupted")
+    assert "会话中断" in queue["error"]
+
+    detail = client.get(path).json()
+    assert detail["status"] == "running"
+    assert detail["run_status"] == "blocked"
+    assert detail["queue_status"] == "interrupted"
+    assert "会话中断" in detail["last_error"]
+    interrupted_messages = [
+        message for message in detail["messages"]
+        if message.get("role") == "system"
+        and message.get("metadata", {}).get("event") == "run_interrupted"
+    ]
+    assert len(interrupted_messages) == 1
+    assert interrupted_messages[0]["content"].startswith("主 Agent 执行已中断")
+
+
+def test_uncertain_main_agent_switches_to_running_when_user_sends(
+    tmp_path, monkeypatch,
+):
+    client, path = setup_session(tmp_path, monkeypatch)
+    connect = client.app.state.connect
+    with connect() as conn:
+        conn.execute(
+            """
+            UPDATE wb_main_agent
+            SET status='running', run_status='uncertain', queue_id='q_uncertain',
+                last_error='原执行进程状态待确认。'
+            WHERE id='agent'
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO wb_queue(
+                id, kind, item_id, attempt_id, repository_id, exclusive_write,
+                status, wait_reason, lease, cancel_reliable, created, ended,
+                pid, pid_created, summary, error, request_id
+            ) VALUES(
+                'q_uncertain', 'main_agent', 'agent', 'old', 'repo', 0,
+                'uncertain', '', 'old-lease', 1, '2026-12-29T00:00:00+00:00',
+                '', 999999, 0, '待确认会话', '原执行进程状态待确认。', 'old'
+            )
+            """
+        )
+        conn.commit()
+
+    started, release = threading.Event(), threading.Event()
+
+    def run_turn(**kwargs):
+        started.set()
+        assert release.wait(10)
+        return {
+            "external_session_id": "thread-resumed",
+            "reply": "已继续执行",
+        }
+
+    monkeypatch.setattr(codex_main_agent, "run_turn", run_turn)
+    sent = client.post(path + "/messages", json={"content": "继续处理"})
+    assert sent.status_code == 202, sent.text
+    assert sent.json()["delivery"] == "start"
+    assert sent.json()["queue_id"] != "q_uncertain"
+    try:
+        assert started.wait(10)
+        detail = client.get(path).json()
+        assert detail["status"] == "running"
+        assert detail["run_status"] in ("starting", "running")
+        assert detail["queue_status"] == "running"
+        assert detail["queue_id"] == sent.json()["queue_id"]
+        with connect() as conn:
+            old = conn.execute(
+                "SELECT status FROM wb_queue WHERE id='q_uncertain'"
+            ).fetchone()
+        assert old["status"] == "interrupted"
+    finally:
+        release.set()
+    completed = wait_for_status(client, path, "waiting")
+    assert completed["run_status"] == "completed"
+
+
+def test_startup_reclassifies_legacy_codex_transport_failure(
+    tmp_path, monkeypatch,
+):
+    client, path = setup_session(tmp_path, monkeypatch)
+    connect = client.app.state.connect
+    raw_error = "\x1b[31mCodex App Server 会话中断：write_stdin failed\x1b[0m"
+    with connect() as conn:
+        conn.execute(
+            """
+            UPDATE wb_main_agent
+            SET status='error', run_status='failed', queue_id='q_legacy',
+                last_error=?
+            WHERE id='agent'
+            """,
+            (raw_error,),
+        )
+        conn.execute(
+            """
+            INSERT INTO wb_queue(
+                id, kind, item_id, attempt_id, repository_id, exclusive_write,
+                status, wait_reason, lease, cancel_reliable, created, ended,
+                pid, pid_created, summary, error, request_id
+            ) VALUES(
+                'q_legacy', 'main_agent', 'agent', 'old', 'repo', 0,
+                'failed', '', '', 1, '2026-12-29T00:00:00+00:00',
+                '2026-12-29T00:01:00+00:00', 19952, 0, '旧中断会话', ?, 'old'
+            )
+            """,
+            (raw_error,),
+        )
+        conn.commit()
+        main_agents.reconcile_main_agents_on_startup(
+            conn, client.app.state.workbench_scheduler,
+        )
+        conn.commit()
+        session = conn.execute(
+            "SELECT status, run_status, last_error FROM wb_main_agent WHERE id='agent'"
+        ).fetchone()
+        queue = conn.execute(
+            "SELECT status, error, pid, pid_created FROM wb_queue WHERE id='q_legacy'"
+        ).fetchone()
+
+    assert session["status"] == "running"
+    assert session["run_status"] == "blocked"
+    assert "会话中断" in session["last_error"]
+    assert "\x1b[" not in session["last_error"]
+    assert queue["status"] == "interrupted"
+    assert queue["pid"] is None
+    assert queue["pid_created"] == 0
+
+
 def test_missing_main_agent_runner_is_rebound_after_restart(tmp_path, monkeypatch):
     client, path = setup_session(tmp_path, monkeypatch)
     connect = client.app.state.connect

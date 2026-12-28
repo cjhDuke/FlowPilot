@@ -918,8 +918,8 @@ const QUEUE_TERMINAL_VIEW = {
   stopped_dispatch: {key: 'cancelled', label: '已取消', tone: 'idle', hint: ''},
   failed: {key: 'error', label: '执行失败', tone: 'error', hint: ''},
   interrupted: {
-    key: 'blocked', label: '已中断 · 待处理', tone: 'busy', busy: true,
-    hint: '服务重启导致执行中断；子任务保留，取消后可重新发送',
+    key: 'blocked', label: '已中断 · 待处理', tone: 'busy', busy: false,
+    hint: '执行已中断；子任务与工作区保留，可直接发送消息继续',
   },
   uncertain: {
     key: 'uncertain', label: '状态待确认', tone: 'busy', busy: true,
@@ -950,6 +950,25 @@ export function activityOf(agent) {
   }
   const badge = statusOf(agent)
   return {key: status || 'idle', busy: false, cancelling: false, label: badge.label, tone: badge.tone, hint: ''}
+}
+
+export function activityCountsOf(agents = []) {
+  const counts = {running: 0, queued: 0, pending: 0}
+  for (const agent of agents) {
+    const activity = activityOf(agent)
+    if (activity.key === 'running' || activity.key === 'cancelling') counts.running += 1
+    else if (activity.key === 'queued') counts.queued += 1
+    else if (['blocked', 'uncertain', 'cancel_uncertain'].includes(activity.key)) counts.pending += 1
+  }
+  return counts
+}
+
+export function activitySummaryLabel(counts) {
+  return [
+    counts?.running ? `${counts.running} 个执行中` : '',
+    counts?.queued ? `${counts.queued} 个排队中` : '',
+    counts?.pending ? `${counts.pending} 个待处理` : '',
+  ].filter(Boolean).join(' · ')
 }
 
 function requirementStateOf(agent) {
@@ -2953,19 +2972,24 @@ export function createMainAgents(React, glass, Choice) {
     }, [selectedId, previewRevision, requestedView])
 
 
-    const activeAgents = useMemo(
-      () => agents.filter(agent => activityOf(agent).busy).length,
+    const pollingAgents = useMemo(
+      () => agents.filter(agent => {
+        const activity = activityOf(agent)
+        return activity.busy || ['blocked', 'uncertain', 'cancel_uncertain'].includes(activity.key)
+      }).length,
       [agents],
     )
+    const activityCounts = useMemo(() => activityCountsOf(agents), [agents])
+    const activitySummary = activitySummaryLabel(activityCounts)
 
     useEffect(() => {
-      const intervalMs = activeAgents > 0 ? 4000 : 12000
+      const intervalMs = pollingAgents > 0 ? 4000 : 12000
       const timer = setInterval(() => {
         if (listInFlight.current || (typeof document !== 'undefined' && document.hidden)) return
         loadAgents('', true)
       }, intervalMs)
       return () => clearInterval(timer)
-    }, [activeAgents, loadAgents])
+    }, [pollingAgents, loadAgents])
 
     async function toggleRebind(open) {
       const nextOpen = open !== undefined ? open : !rebindOpen
@@ -4046,7 +4070,7 @@ export function createMainAgents(React, glass, Choice) {
         h('div', {className: 'ma-roster-head'},
           h('div', {className: 'ma-roster-heading'},
             h('h1', null, '主 Agent'),
-            h('p', null, `${showArchived ? archivedCount : activeCount} 个${showArchived ? '已归档会话' : '会话'}${activeAgents ? ` · ${activeAgents} 个执行中` : ''}`)),
+            h('p', null, `${showArchived ? archivedCount : activeCount} 个${showArchived ? '已归档会话' : '会话'}${activitySummary ? ` · ${activitySummary}` : ''}`)),
           h('div', {className: 'ma-roster-head-tools'},
             h('details', {className: 'ma-roster-more', ref: rosterMoreRef},
               h('summary', {'aria-label': '批量清理', title: '批量清理已完成的工作树与对话'}, Icon(TRASH_ICON)),

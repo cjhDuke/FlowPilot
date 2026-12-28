@@ -705,6 +705,29 @@ def test_codex_main_turn_times_out_and_interrupts(tmp_path):
     )
 
 
+def test_codex_main_transport_close_is_reported_as_interruption(tmp_path):
+    worktree = tmp_path.resolve()
+    stdout = BlockingStdout(lines(
+        {"id": 1, "result": {}},
+        {"id": 2, "result": thread_result(worktree)},
+        {"id": 3, "result": {"turn": {"id": "turn-1"}}},
+    ).splitlines(keepends=True))
+    stdout.close()
+    process = FakeProcess(stdout)
+
+    with pytest.raises(codex_main_agent.MainAgentInterrupted, match="会话中断"):
+        codex_main_agent.run_turn(
+            worktree=str(worktree),
+            mode="readonly",
+            developer_instructions="rules",
+            user_input="会话中断测试",
+            tools=[],
+            timeout=5,
+            binary="fake-codex",
+            process_factory=lambda *args, **kwargs: process,
+        )
+
+
 def test_codex_main_turn_has_no_total_timeout_by_default(tmp_path):
     worktree = tmp_path.resolve()
     stdout = BlockingStdout(lines(
