@@ -14,6 +14,23 @@ def _write(root, name, content):
     (root / name).write_text(content, encoding="utf-8")
 
 
+def test_prepare_handles_deep_pr_paths_with_repo_longpaths_disabled(tmp_path):
+    root, worktree = _repo(tmp_path)
+    relative = Path("feature") / ("nested-" * 15) / ("more-" * 21) / "changes.py"
+    (root / relative).parent.mkdir(parents=True)
+    _write(root, relative, "value = 322\n")
+    _git(root, "-c", "core.longpaths=true", "add", "--", relative.as_posix())
+    _git(root, "-c", "core.longpaths=true", "commit", "-m", "long path")
+    _git(root, "config", "core.longpaths", "false")
+
+    report = triage.prepare({"worktree_path": str(worktree)})
+
+    assert len(str(worktree / relative)) > 260
+    assert not report["conflicts"]
+    assert (worktree / relative).read_text() == "value = 322\n"
+    assert triage._git(root, "config", "--local", "core.longpaths").strip() == "false"
+
+
 def _case_verify_environment(tmp_path, monkeypatch, *, groups, results, report=None, commands=None):
     base, head, tree = "b" * 40, "h" * 40, "t" * 40
     commands = commands or []

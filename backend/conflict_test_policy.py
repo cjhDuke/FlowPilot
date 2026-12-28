@@ -333,30 +333,52 @@ def browser_entries(path, tree, facts):
     return entries
 
 
-def collect_facts(path, tree, base, conflicts, select_optional):
+def collect_facts(path, tree, base, conflicts, select_optional, fixed_gate=False):
     cache = _reads.get()
     if cache is None:
-        return _collect_facts(path, tree, base, conflicts)
-    key = ("facts", path, tree, base, frozenset(conflicts), select_optional)
+        return _collect_facts(path, tree, base, conflicts, fixed_gate=fixed_gate)
+    key = ("facts", path, tree, base, frozenset(conflicts), select_optional, fixed_gate)
     if key not in cache:
-        cache[key] = _collect_facts(path, tree, base, conflicts)
-    return deepcopy(cache[key])
+        cache[key] = _collect_facts(path, tree, base, conflicts, fixed_gate=fixed_gate)
+    # Only legacy selection mutates facts (e.g. minimum_scope).
+    return cache[key] if fixed_gate else deepcopy(cache[key])
 
 
-def _collect_facts(path, tree, base, conflicts):
+def _package_scripts(path, tree):
+    try:
+        package = json.loads(_tree_source(path, tree, "package.json"))
+    except ValueError:
+        return {}
+    scripts = package.get("scripts") if isinstance(package, dict) else None
+    return scripts if isinstance(scripts, dict) else {}
+
+
+def _collect_facts(path, tree, base, conflicts, *, fixed_gate=False):
     changed = _paths(path, "diff", "--name-only", "--no-renames", "-z", base, tree)
+    if any(not _safe_path(name) for name in changed):
+        raise ValueError("改动包含无法安全识别的路径，不能跳过验证。")
     original = _paths(path, "ls-tree", "-r", "--name-only", "-z", base)
     candidate = _paths(path, "ls-tree", "-r", "--name-only", "-z", tree)
+    conflicts = {name for name in conflicts if _safe_path(name)}
+    if fixed_gate:
+        # Paths describe the report and skip reason. They never select the suites.
+        sources = {name for name in conflicts if not _test_kind(name) and not _document(name)}
+        facts = dict(changed=changed, original=original, candidate=candidate,
+                     source_conflicts=sources,
+                     required_paths=sources | {name for name in changed if not _document(name)})
+        if not rule_skip_reason(facts):
+            scripts = _package_scripts(path, tree) if "package.json" in candidate else {}
+            facts.update(
+                has_python=any(_test_kind(name) == "pytest" for name in candidate),
+                package_scripts=scripts, package_test=scripts.get("test"),
+                instructions=_tree_source(path, base, "AGENTS.md"),
+            )
+        return facts
+
     try:
         diff_stat = _git(path, "diff", "--stat", "--no-renames", base, tree).strip()
     except Exception:
         diff_stat = ""
-    conflicts = {
-        name for name in conflicts
-        if _safe_path(name)
-    }
-    if any(not _safe_path(name) for name in changed):
-        raise ValueError("改动包含无法安全识别的路径，不能跳过验证。")
     test_files = {name for name in original | candidate if _test_kind(name)}
     tests_changed = changed & test_files
     source_changed = {
@@ -370,15 +392,7 @@ def _collect_facts(path, tree, base, conflicts):
     required_paths = source_conflicts | source_changed | tests_changed
     modules = {_module(name) for name in source_conflicts}
     minimum = _minimum_scope(source_conflicts, required_paths)
-    package = _tree_source(path, tree, "package.json")
-    package_data = {}
-    if package:
-        try:
-            package_data = json.loads(package)
-        except ValueError:
-            package_data = {}
-    scripts = package_data.get("scripts") if isinstance(package_data, dict) else {}
-    scripts = scripts if isinstance(scripts, dict) else {}
+    scripts = _package_scripts(path, tree)
     base_test = scripts.get("test")
     if "package.json" in changed:
         try:
@@ -750,7 +764,7 @@ def _required_suites(facts):
     return suites
 
 
-def fixed_gate_selection(facts):
+def fixed_gate_selection(facts, *, allowed_commands=None):
     """Build the project's fixed delivery gate without model-selected coverage."""
     checks = []
     reasons = []
@@ -764,7 +778,10 @@ def fixed_gate_selection(facts):
         })
         reasons.append(runner)
     if not checks:
-        allowed = _standard_commands(facts["instructions"])
+        allowed = (
+            _standard_commands(facts["instructions"])
+            if allowed_commands is None else allowed_commands
+        )
         for key in sorted(allowed):
             if "build" not in key and "compileall" not in key:
                 continue
@@ -798,6 +815,41 @@ def fixed_gate_selection(facts):
     }
 
 
+def _validate_fixed_gate_selection(selection, facts, allowed_commands):
+    checks = {item["id"]: item for item in selection["checks"]}
+    if selection["scope"] != "full" or any(
+            item["kind"] not in ("suite", "command") for item in checks.values()):
+        raise ValueError("固定门禁仅允许全量套件或项目标准构建、静态检查。")
+    suites = {item["runner"] for item in checks.values() if item["kind"] == "suite"}
+    required = _required_suites(facts)
+    if required - suites:
+        raise ValueError("固定交付门禁缺少项目完整测试套件：" + "、".join(sorted(required - suites)))
+    if suites - required:
+        raise ValueError("固定交付门禁包含项目未声明的测试套件。")
+    _validate_standard_commands(checks, facts, allowed_commands)
+    return checks
+
+
+def _validate_standard_commands(checks, facts, allowed_commands):
+    for check in checks.values():
+        runner = check.get("runner") or check["kind"]
+        if runner == "pytest" and not allowed_commands.intersection({
+                "pytest", "pytest -q", "python -m pytest", "python -m pytest -q"}):
+            raise ValueError("AGENTS.md 未声明 pytest 标准入口。")
+        if runner == "node" and not _declared_node_test(allowed_commands, facts, check["file"]):
+            raise ValueError("AGENTS.md 未声明 node --test。")
+        if runner == "npm test" and "npm test" not in allowed_commands:
+            raise ValueError("AGENTS.md 未声明 npm test。")
+        if check["kind"] == "command":
+            key = _command_key(check["argv"])
+            if (key not in allowed_commands or key in {"npm test", "node --test"}
+                    or re.search(r"(?:^| )pytest(?: |$)", key)):
+                raise ValueError(
+                    "补充命令未在 AGENTS.md 的标准验证命令中声明："
+                    + " ".join(check["argv"])
+                )
+
+
 class MissingCoverage(ValueError):
     def __init__(self, paths):
         self.paths = paths
@@ -819,24 +871,7 @@ def validate_selection(selection, path, tree, facts):
         if check["kind"] == "suite" and scope != "full":
             raise ValueError("仅在明确需要全量测试时可选择套件，请使用 full 并说明理由。")
         _check_exists(path, tree, check, facts["candidate"], case_index)
-    allowed_commands = _standard_commands(facts["instructions"])
-    for check in checks.values():
-        runner = check.get("runner") or check["kind"]
-        if runner == "pytest" and not allowed_commands.intersection({
-                "pytest", "pytest -q", "python -m pytest", "python -m pytest -q"}):
-            raise ValueError("AGENTS.md 未声明 pytest 标准入口。")
-        if runner == "node" and not _declared_node_test(allowed_commands, facts, check["file"]):
-            raise ValueError("AGENTS.md 未声明 node --test。")
-        if runner == "npm test" and "npm test" not in allowed_commands:
-            raise ValueError("AGENTS.md 未声明 npm test。")
-        if check["kind"] == "command":
-            key = _command_key(check["argv"])
-            if (key not in allowed_commands or key in {"npm test", "node --test"}
-                    or re.search(r"(?:^| )pytest(?: |$)", key)):
-                raise ValueError(
-                    "补充命令未在 AGENTS.md 的标准验证命令中声明："
-                    + " ".join(check["argv"])
-                )
+    _validate_standard_commands(checks, facts, _standard_commands(facts["instructions"]))
     coverage = {}
     for item in selection["coverage"]:
         for covered_path in item["paths"]:
@@ -896,7 +931,7 @@ def validate_selection(selection, path, tree, facts):
 
 def build_plan(path, tree, base, conflicts, select_optional, report, *, fixed_gate=False):
     report.pop("missing_coverage", None)
-    facts = collect_facts(path, tree, base, conflicts, select_optional)
+    facts = collect_facts(path, tree, base, conflicts, select_optional, fixed_gate)
     skip_reason = rule_skip_reason(facts)
     if skip_reason and (fixed_gate or not report.get("required_case_ids")):
         report["selection_source"] = "rule_skip"
@@ -923,9 +958,15 @@ def build_plan(path, tree, base, conflicts, select_optional, report, *, fixed_ga
             "skip_reason": skip_reason,
         }
     requested_full = bool(report.get("user_requested_full"))
-    if requested_full:
+    if requested_full and not fixed_gate:
         facts["minimum_scope"] = "full"
-    selection = fixed_gate_selection(facts) if fixed_gate else report.get("agent_selection")
+    fixed_allowed_commands = (
+        _standard_commands(facts["instructions"]) if fixed_gate else None
+    )
+    selection = (
+        fixed_gate_selection(facts, allowed_commands=fixed_allowed_commands)
+        if fixed_gate else report.get("agent_selection")
+    )
     corrections = []
     draft = report.get("selection_draft")
     if draft and not fixed_gate:
@@ -933,7 +974,7 @@ def build_plan(path, tree, base, conflicts, select_optional, report, *, fixed_ga
             json.loads(draft), candidate_context=(path, tree, facts["test_files"], corrections),
         )
         selection = merge_selection(selection, manifest)
-    if selection:
+    if selection and not fixed_gate:
         covered = {name for item in selection["coverage"] for name in item["paths"]}
         extra = []
         for name in sorted(facts["tests_changed"] - covered):
@@ -954,7 +995,12 @@ def build_plan(path, tree, base, conflicts, select_optional, report, *, fixed_ga
     report["selection_source"] = source
     report.pop("selection_skip_reason", None)
     try:
-        checks, coverage = validate_selection(selection, path, tree, facts)
+        if fixed_gate:
+            checks = _validate_fixed_gate_selection(
+                selection, facts, fixed_allowed_commands,
+            )
+        else:
+            checks, coverage = validate_selection(selection, path, tree, facts)
     except MissingCoverage as exc:
         report["selection_source"] = "selection_failed"
         # All submitted selectors and commands passed validation. Only the union
@@ -973,7 +1019,7 @@ def build_plan(path, tree, base, conflicts, select_optional, report, *, fixed_ga
     report.pop("selection_draft", None)
     if corrections:
         report["selection_corrections"] = corrections
-    conflict_check_ids = {
+    conflict_check_ids = set() if fixed_gate else {
         identifier
         for item in selection["coverage"]
         if set(item["paths"]) & facts["source_conflicts"]

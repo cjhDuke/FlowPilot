@@ -164,6 +164,127 @@ def test_fixed_gate_skip_ignores_required_cases_from_an_earlier_tree(monkeypatch
     assert "仅文档改动" in plan["summary"]
 
 
+def test_fixed_gate_plan_skips_legacy_path_analysis_and_reduces_git_commands(monkeypatch):
+    calls = []
+    files = (
+        "backend/core.py",
+        "backend/tests/test_core.py",
+        "custom/data.bin",
+        "docs/guide.md",
+    )
+
+    def fake_git(_path, *args):
+        calls.append(args)
+        if args[:2] == ("diff", "--name-only"):
+            return "backend/core.py\0custom/data.bin\0docs/guide.md\0"
+        if args[:2] == ("diff", "--stat"):
+            return " backend/core.py | 1 +\n"
+        if args[:2] == ("ls-tree", "-r"):
+            return "\0".join(files) + "\0"
+        if args == ("show", "tree:package.json"):
+            return "{}"
+        if args == ("show", "base:AGENTS.md"):
+            return "`python -m pytest -q`"
+        return ""
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("固定门禁不应调用旧选测、逐路径校验或深复制")
+
+    monkeypatch.setattr(policy, "_git", fake_git)
+    for name in ("_minimum_scope", "validate_selection", "deepcopy"):
+        monkeypatch.setattr(policy, name, unexpected)
+    with policy.selection_reads():
+        first = policy.build_plan(".", "tree", "base", [], True, {}, fixed_gate=True)
+        assert first == policy.build_plan(".", "tree", "base", [], True, {}, fixed_gate=True)
+
+    assert len(calls) == 4  # One diff, two tree listings, one baseline AGENTS.md.
+    assert not any(args[:2] == ("diff", "--stat") for args in calls)
+    assert first["selection_source"] == "fixed_gate"
+    assert first["required_cases"] == ["suite::pytest"]
+    assert first["summary"] == "固定交付门禁：pytest"
+    assert set(first["coverage"][0]["paths"]) == {
+        "backend/core.py", "custom/data.bin",
+    }
+
+
+def test_fixed_gate_keeps_baseline_command_and_complete_suite_checks(monkeypatch):
+    facts = _facts(
+        package_test="node --test frontend/*.test.mjs",
+        package_scripts={"test": "node --test frontend/*.test.mjs"},
+        instructions="`python -m pytest -q`",
+    )
+    monkeypatch.setattr(policy, "collect_facts", lambda *args: facts)
+
+    with pytest.raises(ValueError, match="npm test"):
+        policy.build_plan(".", "tree", "base", [], True, {}, fixed_gate=True)
+
+    facts["instructions"] = "`python -m pytest -q` `npm test`"
+    plan = policy.build_plan(".", "tree", "base", [], True, {}, fixed_gate=True)
+    assert set(plan["required_cases"]) == {"suite::pytest", "suite::npm test"}
+
+    allowed = policy._standard_commands(facts["instructions"])
+    partial = policy.fixed_gate_selection(facts)
+    partial["checks"] = [
+        check for check in partial["checks"] if check.get("runner") != "npm test"
+    ]
+    with pytest.raises(ValueError, match="缺少项目完整测试套件：npm test"):
+        policy._validate_fixed_gate_selection(partial, facts, allowed)
+
+    command_facts = _facts(
+        has_python=False,
+        candidate={"backend/core.py"},
+        package_test=None,
+        package_scripts={},
+        instructions="`scripts/build.ps1`",
+    )
+    command_selection = policy.fixed_gate_selection(command_facts)
+    with pytest.raises(ValueError, match="AGENTS.md"):
+        policy._validate_fixed_gate_selection(command_selection, command_facts, set())
+    policy._validate_fixed_gate_selection(
+        command_selection,
+        command_facts,
+        policy._standard_commands(command_facts["instructions"]),
+    )
+
+
+def test_fixed_gate_collector_rejects_unsafe_changed_paths(monkeypatch):
+    monkeypatch.setattr(
+        policy, "_git",
+        lambda *args: "../outside.py\0" if args[1:3] == ("diff", "--name-only") else "",
+    )
+
+    with pytest.raises(ValueError, match="无法安全识别的路径"):
+        policy.build_plan(".", "tree", "base", [], True, {}, fixed_gate=True)
+
+
+@pytest.mark.parametrize(
+    ("changed", "expected"),
+    [
+        ("", "无净改动"),
+        ("docs/guide.md\0", "仅文档改动"),
+    ],
+)
+def test_fixed_gate_skip_avoids_gate_reads(monkeypatch, changed, expected):
+    calls = []
+
+    def fake_git(_path, *args):
+        calls.append(args)
+        if args[:2] == ("diff", "--name-only"):
+            return changed
+        if args[:2] == ("ls-tree", "-r"):
+            return "docs/guide.md\0"
+        return ""
+
+    monkeypatch.setattr(policy, "_git", fake_git)
+    plan = policy.build_plan(".", "tree", "base", [], True, {}, fixed_gate=True)
+
+    assert plan["skip"] is True
+    assert plan["selection_source"] == "rule_skip"
+    assert expected in plan["summary"]
+    assert not any(args[0] == "show" for args in calls)
+    assert not any(args[:2] == ("diff", "--stat") for args in calls)
+
+
 def test_prompt_example_parses_and_dependencies_are_not_documents():
     example = policy.extract_selection(policy.selection_contract())
     assert example["scope"] == "integration" and example["checks"][0]["integration"]

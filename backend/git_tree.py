@@ -717,7 +717,9 @@ def _run(base, args, check=True, timeout=20, env=None, cancel_event=None):
         proc_env.update(env)
     argv = [
         "git", "--no-optional-locks", "-C", str(base), "-c", "core.fsmonitor=false",
-        "-c", "core.quotepath=false", *git_proxy.config_args(proxy, direct), *args,
+        "-c", "core.quotepath=false",
+        *(["-c", "core.longpaths=true"] if os.name == "nt" else []),
+        *git_proxy.config_args(proxy, direct), *args,
     ]
     try:
         result = process_tree.run_managed(

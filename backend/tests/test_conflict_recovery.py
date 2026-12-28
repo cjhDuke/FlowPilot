@@ -134,6 +134,31 @@ def test_thread_version_and_compact_prompt_keep_safety_and_current_failures(tmp_
     assert "long passed selector" not in prompt and "选测清单" not in prompt
 
 
+def test_live_followup_uses_isolated_edits_and_bounds_conflict_context(tmp_path, monkeypatch):
+    clone = tmp_path / "clone"
+    seen = []
+
+    def diff(root, args):
+        seen.append((root, args))
+        return SimpleNamespace(stdout=b"shared/adapter.py | 1 +")
+
+    monkeypatch.setattr(ca.git_tree, "_run", diff)
+    session = {"worktree_path": str(tmp_path / "real")}
+    report = dict(head="head", base="base", tree="tree", tests=[],
+                  conflicts=[f"src/feature{i}.py" for i in range(5000)],
+                  recovery={"history": [{"tree": "tree", "files": ["old.py"]}]})
+    for prompt in (
+        ca._build_conflict_prompt(session, "", report, workspace=clone),
+        ca._build_conflict_followup_prompt(session, "", report, workspace=clone, live_edits=True),
+    ):
+        assert "shared/adapter.py" in prompt and "old.py" not in prompt
+        assert "跨目录" in prompt and "禁止暂存" in prompt
+        assert prompt.count("src/feature0.py") == 1
+        assert "5000 个" in prompt and "--diff-filter=U" in prompt and len(prompt) < 7000
+    assert len(seen) == 2
+    assert all(root == clone and "HEAD" in args and "--cached" not in args for root, args in seen)
+
+
 def test_summary_preserves_requests_bounded_facts_and_no_generated_prompts(tmp_path):
     with sqlite_runtime.connect(tmp_path / "summary.db") as db:
         ca._init(db)
@@ -296,7 +321,6 @@ def test_repair_requires_a_fresh_delivery_request_before_final_gate(monkeypatch,
         )
 
     monkeypatch.setattr(ca.conflict_cli_workspace, "isolated", isolated)
-    monkeypatch.setattr(ca, "_build_conflict_prompt", lambda s, text, *a, **kw: text)
     monkeypatch.setattr(ca, "_build_env_overrides", lambda *a: {})
     monkeypatch.setattr(ca, "run_cli_harness", cli)
     monkeypatch.setitem(ca._ACTIVE_RUNS, "sid", {"stop": SimpleNamespace(wait=lambda _: False)})
@@ -306,7 +330,10 @@ def test_repair_requires_a_fresh_delivery_request_before_final_gate(monkeypatch,
         session = dict(db.execute("SELECT * FROM wb_conflict_session").fetchone())
         outcome = ca._invoke_conflict_agent(
             db, SimpleNamespace(version=0, check=lambda _: None), session,
-            {"base": "main", "tests": []}, None, "修复失败", repair=True,
+            {"base": "main", "conflicts": [], "tests": [
+                {"status": "failed", "file": "pytest", "output": "failure-unique\ntoken=redact-this",
+                 "failures": [{"case": "test_one", "detail": "token=redact-this"}]},
+            ]}, None, "修复失败", repair=True,
             cfg={"provider_mode": "official", "provider_id": ""},
             cli="flowpilot-deepseek", model="", effort="", on_process=None,
             is_cancelled=lambda: False,
@@ -314,6 +341,7 @@ def test_repair_requires_a_fresh_delivery_request_before_final_gate(monkeypatch,
 
     assert outcome == "修复完成"
     assert len(attempts) == 2
+    assert attempts[0].count("failure-unique") == 1 and "redact-this" not in attempts[0]
     assert "尚未登记交付请求" in attempts[1]
     assert ca.DELIVERY_REQUEST_MARKER not in outcome
 

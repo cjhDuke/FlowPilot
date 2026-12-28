@@ -221,6 +221,14 @@ def test_finished_conflict_turn_closes_unfinished_children(tmp_path):
     active = main_agents._register_active_subtask("task-2", parent_id)
     active["proc"] = FakeProcess()
 
+    parent = main_agents._delegation_parent(conn, parent_id)
+    blocked = main_agents._execute_tool(
+        lambda: conn, parent, "turn-2", "request_delivery", "{}", {},
+    )
+    assert not blocked["ok"] and "wait_tasks" in blocked["error"]
+    assert not conflict_agent._delivery_requested(conn, "conflict-session", "turn-2")
+    assert not killed
+
     changed = main_agents.settle_conflict_subtasks(
         conn, parent_id, "父 Agent 本轮已结束",
     )
