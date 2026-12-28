@@ -1,11 +1,14 @@
 import {createAgentReply} from './agent-reply.js'
 import {
+  appendTraceEvents,
   currentSubtaskStatus,
   groupSubagentEvents,
   groupSubtaskStatusMessages,
   subtaskProgressSummary,
   subtaskStatusLabel,
   subtaskTypeLabel,
+  traceEventLabel,
+  traceEventText,
 } from './main-agents.js'
 export const conflictRunning = status => status === 'queued' || status === 'running'
 const readJson = value => {
@@ -176,7 +179,7 @@ export function compactConflictEvents(events) {
   const started = new Map()
   const paired = new Set()
   for (const event of events) {
-    if (event.kind !== 'command') continue
+    if (!['command', 'command_call', 'command_result'].includes(event.kind)) continue
     const data = eventData(event)
     if (!data?.item_id || !data.command) continue
     const key = JSON.stringify([data.turn_id, data.item_id])
@@ -189,8 +192,6 @@ export function compactConflictEvents(events) {
   }
   return events.filter(event => !paired.has(event))
 }
-
-const activityKinds = new Set(['command', 'tool_call', 'tool_result', 'file_change', 'error'])
 
 function eventData(event) {
   if (typeof event.data !== 'string') return event.data || {}
@@ -206,9 +207,7 @@ export function conflictTimeline(messages, events, live) {
     seen.add(event.id)
     const data = eventData(event)
     if (data.actor === 'sub_agent' || data.subagent) continue
-    if (activityKinds.has(event.kind)) {
-      rows.push({id: 'action-' + event.id, created: event.created, event})
-    } else if (event.kind === 'text' && event.detail?.trim() && data.stream !== 'stderr'
+    if (event.kind === 'text' && event.detail?.trim() && data.stream !== 'stderr'
         && !data.raw_line && event.title !== 'CLI 输出') {
       if (data.assistant_message_id) {
         const ids = linked.get(data.assistant_message_id) || new Set()
@@ -217,6 +216,8 @@ export function conflictTimeline(messages, events, live) {
       }
       rows.push({id: 'text-' + event.id, created: event.created, role: 'assistant',
         content: event.detail, fromEvent: true})
+    } else if (event.kind !== 'text') {
+      rows.push({id: 'action-' + event.id, created: event.created, event})
     }
   }
   // SQLite stores UTC timestamps with microseconds. Keep backend order for exact ties.
@@ -253,7 +254,48 @@ export function conflictTimeline(messages, events, live) {
   return result
 }
 
-export function createConflictChat(React, {Button}) {
+export function groupConflictTimeline(rows) {
+  const blocks = []
+  for (const row of rows) {
+    if (!row?.event) {
+      blocks.push(row)
+      continue
+    }
+    const previous = blocks.at(-1)
+    if (previous?.process) {
+      previous.events.push(row.event)
+    } else {
+      blocks.push({
+        id: 'process-' + row.id,
+        created: row.created,
+        process: true,
+        events: [row.event],
+      })
+    }
+  }
+  return blocks
+}
+
+export function conflictTaskTimeline(events = []) {
+  return normalizedEvents(compactConflictEvents(events)).map(event => {
+    if (event.kind === 'text') {
+      const content = traceEventText(event).trim()
+      return content && {
+        id: 'child-text-' + (event.id || event.created),
+        created: event.created,
+        role: 'assistant',
+        content,
+      }
+    }
+    return {
+      id: 'child-action-' + (event.id || event.created),
+      created: event.created,
+      event,
+    }
+  }).filter(Boolean)
+}
+
+export function createConflictChat(React, {Button}, request = null) {
   const {createElement: h, useEffect, useRef, useState} = React
   const AgentReply = createAgentReply(React)
   function reply(text) {
@@ -288,38 +330,175 @@ export function createConflictChat(React, {Button}) {
     return message.content
   }
 
+  function ConflictTaskTrace({
+    sessionId, taskId, initialTask, initialEvents = [], onClose,
+  }) {
+    const [task, setTask] = useState(initialTask || {id: taskId})
+    const [events, setEvents] = useState(Array.isArray(initialEvents) ? initialEvents : [])
+    const [problem, setProblem] = useState('')
+    const [attempt, setAttempt] = useState(0)
+    const [loading, setLoading] = useState(Boolean(request))
+    const stream = useRef(null)
+    const follow = useRef(true)
+
+    useEffect(() => {
+      if (typeof request !== 'function') {
+        setLoading(false)
+        return
+      }
+      let active = true
+      let timer
+      setProblem('')
+      setLoading(true)
+      async function sync() {
+        try {
+          const data = await request(
+            `/conflict-agents/sessions/${encodeURIComponent(sessionId)}/tasks/${encodeURIComponent(taskId)}`,
+            {cache: 'no-store'},
+          )
+          if (!active) return
+          setLoading(false)
+          setTask(current => data.task || current)
+          setEvents(current => appendTraceEvents(current, Array.isArray(data.events) ? data.events : []))
+          if (['queued', 'running'].includes(data.task?.status)) timer = setTimeout(sync, 1200)
+        } catch (error) {
+          if (!active) return
+          setLoading(false)
+          setProblem(error?.message || String(error))
+        }
+      }
+      sync()
+      return () => {
+        active = false
+        clearTimeout(timer)
+      }
+    }, [sessionId, taskId, attempt])
+
+    const status = task.status || initialTask?.status || ''
+    const failed = ['failed', 'error', 'timeout'].includes(status)
+    const statusTone = failed ? 'failed' : status
+    const running = ['queued', 'running'].includes(status)
+    const typeLabel = subtaskTypeLabel(task)
+    const executor = task.executor_name || task.executor_id
+      || initialTask?.executor_name || initialTask?.executor_id || ''
+    const rows = conflictTaskTimeline(events)
+    const blocks = groupConflictTimeline(rows)
+    const last = events.at(-1)
+    const resultText = String(task.error || task.result || '').trim()
+    const lastText = [...blocks].reverse().find(block => !block.process)?.content?.trim() || ''
+    const repeatedResult = resultText && lastText && (
+      lastText === resultText || lastText.startsWith(resultText)
+    )
+    const progressText = last
+      ? [traceEventLabel(last), traceEventText(last).replace(/\s+/g, ' ').trim().slice(0, 120)]
+        .filter(Boolean).join(' · ')
+      : status === 'queued' ? '已接收任务，等待执行' : '已开始处理，等待第一条执行记录'
+    const message = (role, title, at, ...children) => h('article', {
+      className: 'ma-message ma-message-' + role,
+    },
+    h('div', {className: 'ma-message-head'},
+      h('strong', null, title),
+      at && h('time', null, timeLabel(at))),
+    ...children)
+
+    useEffect(() => {
+      const element = stream.current
+      if (follow.current && element) element.scrollTop = element.scrollHeight
+    }, [events.length, task.status])
+
+    return h('section', {
+      className: `ma-panel ma-chat-panel ca-chat ca-child-chat ma-child-thread ma-task-${statusTone}`,
+      'aria-label': '子 Agent 详情',
+    },
+    h('div', {className: 'ma-panel-head ca-child-head'},
+      h(Button, {type: 'button', size: 'sm', className: 'ca-child-back', onClick: onClose},
+        '← 返回冲突对话'),
+      h('div', {className: 'ca-child-title'},
+        h('strong', null, task.title || initialTask?.title || '子 Agent'),
+        typeLabel && h('span', {className: 'ma-subtask-type', title: typeLabel}, typeLabel)),
+      h('span', {className: 'ma-task-status'}, subtaskStatusLabel(status))),
+    h('div', {className: 'ma-child-meta'},
+      h('strong', null, '子 Agent'),
+      [executor, task.model || task.effective_model,
+        task.permission ? (task.permission === 'readonly' ? '只读' : '可修改') : '']
+        .filter(Boolean).join(' · ') || '正在读取任务信息'),
+    h('div', {
+      className: 'ma-messages ca-thread',
+      ref: stream,
+      onScroll: event => {
+        const element = event.currentTarget
+        follow.current = element.scrollHeight - element.scrollTop - element.clientHeight < 40
+      },
+    },
+    message('user', '冲突合并 Agent · 派发任务', task.created || initialTask?.created,
+      h('div', {className: 'ma-message-body'}, task.instruction || initialTask?.instruction || '未记录任务说明'),
+      (task.scope || initialTask?.scope) && h('details', null,
+        h('summary', null, '查看任务范围'),
+        h('p', null, task.scope || initialTask?.scope))),
+    message('assistant', '子 Agent · 执行过程', task.started || task.created || initialTask?.created,
+      h('div', {className: 'ca-child-sync', role: 'status', 'aria-live': 'polite'},
+        problem ? '同步已暂停'
+          : loading && events.length === 0 ? '正在同步执行过程…'
+            : running ? `${progressText || '正在处理'} · 自动更新` : subtaskStatusLabel(status)),
+      problem && h('div', {className: 'ca-child-problem', role: 'alert'},
+        h('span', null, problem),
+        h(Button, {type: 'button', size: 'sm', onClick: () => setAttempt(value => value + 1)}, '重试'))),
+    !loading && rows.length === 0 && h('p', {className: 'ca-child-empty'},
+      status === 'queued' ? '已接收任务，等待执行。'
+        : '执行开始后，工具调用、命令和输出会同步显示在这里。'),
+    ...blocks.map(block => block.process
+      ? h('details', {className: 'ca-process ca-fold ca-child-process', key: block.id},
+        h('summary', null, [timeLabel(block.created), `执行过程 · ${block.events.length} 条记录`]
+          .filter(Boolean).join(' · ')),
+        ...block.events.map(event => h('details', {
+          className: 'ca-action', key: 'child-action-' + event.id,
+        },
+        h('summary', null, [timeLabel(event.created), traceEventLabel(event), event.title]
+          .filter(Boolean).join(' · ')),
+        traceEventText(event) && h('pre', null, traceEventText(event)))))
+      : message('assistant', '子 Agent', block.created,
+        h('div', {className: 'ma-message-body'}, reply(block.content)))),
+    resultText && !repeatedResult && message('assistant',
+      failed ? '子 Agent · 执行失败' : '子 Agent · 返回结果',
+      task.finished || task.updated || task.created,
+      h('div', {className: 'ma-message-body'}, reply(resultText)))))
+  }
+
   return function ConflictChat({
     session, draft, onDraft, onRun, onStop, busy, stopping, blocked, error,
   }) {
     const stream = useRef(null)
     const follow = useRef(true)
-    const [expanded, setExpanded] = useState(false)
+    const [openTask, setOpenTask] = useState(null)
     const {messages, events} = session
     const readableMessages = normalizedMessages(messages)
     const subtaskGroups = conflictSubtaskGroups(session)
-    const recentEvents = expanded ? events : compactConflictEvents(events).slice(-15)
     const pending = session.pending_messages || []
     const last = events.at(-1)
     const waiting = session.status === 'awaiting_acceptance'
-    const history = []
-    const visible = readableMessages.filter(message => {
-      if (message.role !== 'system' || !message.metadata) return true
-      const meta = message.metadata
-      if (meta.event === 'subtask_status') return false
-      if (meta.event !== 'pr_context_injected') return true
-      history.push(message)
-      return false
-    })
+    const visible = readableMessages.filter(message => message.metadata?.event !== 'subtask_status')
     const running = conflictRunning(session.status)
     const live = running && session.live
     const timeline = conflictTimeline(visible, events, live)
+    const timelineBlocks = groupConflictTimeline(timeline)
     const progress = conflictProgress(session)
     const disabled = busy || stopping || (blocked && !running) || session.pr_state === 'merged'
       || session.status === 'merged_cleaned'
     const canSubmit = !disabled && (!running || Boolean(draft.trim()))
     useEffect(() => {
-      if (follow.current) stream.current.scrollTop = stream.current.scrollHeight
+      if (follow.current && stream.current) stream.current.scrollTop = stream.current.scrollHeight
     }, [messages.at(-1)?.id, pending.at(-1)?.id, last?.id, session.status, live?.updated])
+
+    if (openTask) {
+      return h(ConflictTaskTrace, {
+        key: `${session.id}:${openTask.id}`,
+        sessionId: session.id,
+        taskId: openTask.id,
+        initialTask: openTask.task,
+        initialEvents: openTask.events,
+        onClose: () => setOpenTask(null),
+      })
+    }
 
     return h('section', {className: 'ma-panel ma-chat-panel ca-chat', 'aria-label': '冲突处理对话'},
       h('div', {className: 'ma-panel-head'}, h('strong', null, '冲突处理对话')),
@@ -327,11 +506,15 @@ export function createConflictChat(React, {Button}) {
         const el = event.currentTarget
         follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40
       }},
-      ...timeline.map(message => message.event
-        ? h('details', {className: 'ca-action', key: message.id},
-          h('summary', null, [timeLabel(message.created), kindLabels[message.event.kind],
-            message.event.title, typeof eventData(message.event).command === 'string' && eventData(message.event).command].filter(Boolean).join(' · ')),
-          message.event.detail && h('pre', null, eventDetail(message.event)))
+      ...timelineBlocks.map(message => message.process
+        ? h('details', {className: 'ca-process ca-fold', key: message.id},
+          h('summary', null, [timeLabel(message.created), `执行过程 · ${message.events.length} 条记录`]
+            .filter(Boolean).join(' · ')),
+          ...message.events.map(event => h('details', {className: 'ca-action', key: 'action-' + event.id},
+            h('summary', null, [timeLabel(event.created), kindLabels[event.kind], event.title,
+              typeof eventData(event).command === 'string' && eventData(event).command]
+              .filter(Boolean).join(' · ')),
+            event.detail && h('pre', null, eventDetail(event)))))
         : message.role === 'system' && !eventData({data: message.metadata}).error
           ? h('details', {key: message.id, className: 'ca-action'},
             h('summary', null, '系统 · ', timeLabel(message.created), ' ', message.content?.slice(0, 54),
@@ -359,16 +542,35 @@ export function createConflictChat(React, {Button}) {
           const taskEvents = group.events
           const progress = subtaskProgressSummary(status, taskEvents)
           const failed = ['failed', 'error', 'timeout'].includes(status)
+          const taskId = meta.task_id || group.taskId
+          const taskBody = [
+            h('span', {className: 'ma-subtask-event-actor'}, '子 Agent'),
+            h('strong', {title}, title),
+            h('span', {className: 'ma-subtask-type', title: typeLabel}, typeLabel),
+            h('span', {className: 'ma-task-status'}, subtaskStatusLabel(status)),
+            executor && h('span', {className: 'ma-subtask-event-executor', title: executor}, executor),
+            taskId && h('span', {className: 'ma-trace-link'}, '查看详情 ›'),
+          ]
           return h('article', {
             key: 'subtask-' + group.key,
             className: `ma-subtask-event ma-task-${failed ? 'failed' : status}`,
           },
-            h('div', {className: 'ma-subtask-event-main'},
-              h('span', {className: 'ma-subtask-event-actor'}, '子 Agent'),
-              h('strong', {title}, title),
-              h('span', {className: 'ma-subtask-type', title: typeLabel}, typeLabel),
-              h('span', {className: 'ma-task-status'}, subtaskStatusLabel(status)),
-              executor && h('span', {className: 'ma-subtask-event-executor', title: executor}, executor)),
+            taskId
+              ? h('button', {
+                  type: 'button',
+                  className: 'ma-subtask-event-main',
+                  'aria-label': `查看子 Agent 详情：${title}`,
+                  onClick: () => setOpenTask({
+                    id: taskId,
+                    task: {
+                      id: taskId, title, task_type: meta.task_type, task_title: meta.task_title,
+                      status, executor_kind: meta.executor_kind, executor_id: meta.executor_id,
+                      executor_name: executor, created: group.latest?.created || '',
+                    },
+                    events: taskEvents,
+                  }),
+                }, ...taskBody)
+              : h('div', {className: 'ma-subtask-event-main'}, ...taskBody),
             progress && h('div', {className: 'ma-subtask-progress', role: 'status', 'aria-live': 'polite'},
               h('span', null, status === 'queued' ? '任务进度' : '实时进度'),
               h('p', {title: progress}, progress)),
@@ -383,17 +585,7 @@ export function createConflictChat(React, {Button}) {
       h('div', {className: 'ma-message-body'}, message.content))),
       pending.length > 0 && h('p', {className: 'ca-notice', role: 'status'},
         `有 ${pending.length} 条补充消息，将在当前步骤的安全点生效。`),
-      (events.length > 0 || history.length > 0) && h('details', {className: 'ca-fold ca-chat-log'},
-        h('summary', null, events.length ? `执行过程 · ${events.length} 条记录` : '系统消息'),
-        history.map(item => h('p', {key: item.id}, timeLabel(item.created), ' · ', messageBody(item))),
-        (expanded || events.length > recentEvents.length) && h(Button, {type: 'button', size: 'sm',
-          onClick: () => setExpanded(value => !value),
-        }, expanded ? '仅显示最近 15 条' : '展开全部记录'),
-        ...recentEvents.map(event =>
-          h('details', {key: event.id, className: 'ca-event'},
-            h('summary', null, [timeLabel(event.created), kindLabels[event.kind], event.title]
-              .filter(Boolean).join(' · ')),
-            event.detail && h('pre', null, eventDetail(event)))))),
+      ),
       error && h('p', {className: 'ca-error', role: 'alert'}, error),
       session.pr_state !== 'merged' && session.status !== 'merged_cleaned' &&
       h(waiting ? 'details' : 'div', {className: waiting ? 'ca-fold ca-retry' : 'ca-input'},
