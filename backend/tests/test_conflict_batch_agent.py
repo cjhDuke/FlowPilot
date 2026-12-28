@@ -434,3 +434,69 @@ def test_pause_resume_keeps_draft_context_checkpoint_and_partial_publication(tmp
     assert continued.json()["batch"]["publish_state"] == "published"
     assert _git(remote, "rev-parse", "main") == after
     assert len(turns) == 2 and not jobs
+
+
+def test_batch_owner_is_not_pr_and_empty_watch_resume_does_not_schedule(tmp_path, monkeypatch):
+    client = _client(tmp_path)
+    root, remote, pulls, heads, base = _batch_remote(tmp_path, monkeypatch)
+    jobs = []
+    client.app.state.workbench_scheduler.enqueue = lambda **kw: jobs.append(kw)
+    original_pulls = list(pulls)
+    pulls.clear()
+    created = client.post(API + "/dispatch", json={
+        "repo": str(root), "pr_numbers": [], "watch_new_prs": True,
+    })
+    assert created.status_code == 202, created.text
+    watcher = created.json()["batch"]
+    owner = watcher["agent_session_id"]
+    assert owner and watcher["status"] == "watching" and not jobs
+    assert not created.json()["sessions"]
+    terminated = client.post(f"{API}/batches/{watcher['id']}/terminate")
+    assert terminated.status_code == 200, terminated.text
+    resumed = client.post(f"{API}/batches/{watcher['id']}/resume")
+    assert resumed.status_code == 200, resumed.text
+    assert resumed.json()["batch"]["status"] == "watching"
+    assert resumed.json()["session_id"] == owner and not jobs
+    stopped = client.delete(f"{API}/batches/{watcher['id']}/watch")
+    assert stopped.status_code == 200, stopped.text
+    assert stopped.json()["batch"]["status"] == "terminated"
+    assert stopped.json()["batch"]["watch_new_prs"] == 0
+    assert stopped.json()["session_id"] == owner and not jobs
+    detail = client.get(f"{API}/sessions/{owner}").json()
+    assert detail["session"]["status"] == "cancelled"
+    assert any(event["title"] == "已取消持续发现" for event in detail["events"])
+
+    pulls.extend(original_pulls)
+    created = client.post(API + "/batches", json={
+        "repo": str(root), "pr_numbers": [1], "merge_mode": "auto",
+        "expected_heads": {"1": heads[1]},
+    })
+    assert created.status_code == 202, created.text
+    batch = created.json()["batch"]
+    owner = batch["agent_session_id"]
+    assert batch["merge_mode"] == "manual"
+    assert len(jobs) == 1 and jobs[0]["item_id"] == owner
+    appended = client.post(f"{API}/batches/{batch['id']}/pulls", json={
+        "pr_numbers": [2], "expected_heads": {"2": heads[2]},
+    })
+    assert appended.status_code == 202, appended.text
+    assert appended.json()["batch"]["agent_session_id"] == owner
+    assert [row["pr_number"] for row in appended.json()["sessions"]] == [1, 2]
+    member = next(row for row in appended.json()["sessions"] if row["pr_number"] == 2)
+    duplicate = client.post(f"{API}/batches/{batch['id']}/pulls", json={
+        "pr_numbers": [2], "expected_heads": {"2": heads[2]},
+    })
+    assert duplicate.status_code == 202, duplicate.text
+    assert duplicate.json()["added"] == [] and len(jobs) == 1
+    assert client.post(f"{API}/sessions/{member['id']}/archive").status_code == 409
+    assert client.delete(f"{API}/sessions/{member['id']}").status_code == 409
+    assert client.delete(f"{API}/batches/{batch['id']}/pulls/2").status_code == 409
+    snapshot = client.get(f"{API}/dispatch", params={"repo": str(root)}).json()
+    assert {row["pr_number"] for row in snapshot["sessions"]} == {1, 2}
+    assert [row["pr_number"] for row in snapshot["queue"]] == [1, 2]
+    assert sum(snapshot["summary"].values()) == 2
+    assert owner in {row["id"] for row in snapshot["agent_sessions"]}
+    assert all(not row["worktree_path"] for row in snapshot["sessions"])
+    assert _git(remote, "rev-parse", "refs/heads/main") == base
+    with ca._ACTIVE_LOCK:
+        ca._ACTIVE_RUNS.pop(owner, None)

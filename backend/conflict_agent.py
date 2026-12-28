@@ -2234,8 +2234,10 @@ def _enqueue_remote_pull(conn, workspace, batch_id, order, pull, cfg, *, now=Non
         ).fetchone():
             raise HTTPException(409, f"PR #{number} 已在另一个活动批次中。")
         # Preserve prior evidence and any user edits when a PR is reopened.
-        conn.execute("UPDATE wb_conflict_session SET requirement_id=? WHERE id=?",
-                     (f"{key}:history:{existing['id']}", existing["id"]))
+        conn.execute(
+            "UPDATE wb_conflict_session SET requirement_id=?,archived=1,archived_at=?,updated=? WHERE id=?",
+            (f"{key}:history:{existing['id']}", _now(), _now(), existing["id"]),
+        )
     session_id = _create_remote_session(conn, workspace, pull, cfg)
     conn.execute(
         "UPDATE wb_conflict_session SET batch_id=?,batch_order=?,batch_priority=0,updated=? WHERE id=?",
@@ -6203,7 +6205,12 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                 if action == "retry" and batch["publish_state"] in ("publishing", "partial", "failed") and batch["verification_status"] == "passed":
                     conn.commit()
                     return _accept_batch_action(batch_id, MergeBody(), retry=True)
-                status = "processing"
+                if not _items:
+                    if not batch.get("watch_new_prs"):
+                        raise HTTPException(409, "批次中没有 PR；请添加 PR 或重新开启持续发现。")
+                    status = "watching"
+                else:
+                    status = "processing"
                 conn.execute(
                     "UPDATE wb_conflict_session SET status='ready',last_error='',updated=? WHERE id=?",
                     (_now(), agent_id),
@@ -6225,7 +6232,7 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
             conn.commit()
         if action in ("pause", "terminate"):
             _stop_processes(state)
-        if action in ("resume", "retry"):
+        if action in ("resume", "retry") and status == "processing":
             _schedule_batch_agent(agent_id, RunBody(instruction=batch.get("instruction") or ""), restart=True)
         if action == "terminate" and not active:
             try:
@@ -7043,13 +7050,17 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                 should_advance = batch.get("status") == "watching" and not batch.get("agent_session_id")
                 if batch.get("agent_session_id") and batch["status"] == "watching":
                     conn.execute("UPDATE wb_conflict_batch SET status='terminated' WHERE id=?", (batch_id,))
+                    conn.execute(
+                        "UPDATE wb_conflict_session SET status='cancelled',turn_claimed=0,updated=? WHERE id=?",
+                        (_now(), batch["agent_session_id"]),
+                    )
                 changed = bool(batch.get("watch_new_prs"))
                 conn.execute(
                     "UPDATE wb_conflict_batch SET watch_new_prs=0,updated=? "
                     "WHERE id=?",
                     (_now(), batch_id),
                 )
-                current_id = batch.get("current_session_id") or ""
+                current_id = batch.get("agent_session_id") or batch.get("current_session_id") or ""
                 if changed and current_id and conn.execute(
                         "SELECT 1 FROM wb_conflict_session WHERE id=?",
                         (current_id,),
@@ -7083,7 +7094,7 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
             ).fetchone())
         return {
             "batch": fresh,
-            "session_id": (fresh or {}).get("current_session_id") or "",
+            "session_id": (fresh or {}).get("agent_session_id") or (fresh or {}).get("current_session_id") or "",
         }
 
     def _discover_and_schedule(repo=""):
@@ -7219,6 +7230,8 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
             for row in conn.execute("SELECT * FROM wb_pr_integration").fetchall():
                 if os.path.normcase(str(Path(row["repo_root"] or ".").resolve())) == os.path.normcase(root):
                     integration_rows.append(pr_integration.to_public(row))
+            batch_agents = [item for item in sessions if item.get("source_kind") == "batch"]
+            sessions = [item for item in sessions if item.get("source_kind") != "batch"]
             counts = {name: 0 for name in _LIFECYCLE_LABELS}
             for item in sessions:
                 state = item.get("lifecycle_state") or "waiting"
@@ -7250,6 +7263,7 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
             "repo": root,
             "batches": list(raw_batches.values()),
             "sessions": sessions,
+            "agent_sessions": batch_agents,
             "queue": sorted(
                 sessions,
                 key=lambda item: (
@@ -7455,6 +7469,8 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
             s = _session(conn, session_id)
             if not s:
                 raise HTTPException(404, "冲突会话不存在")
+            if s.get("agent_session_id") and s["batch"]["status"] not in ("completed", "terminated"):
+                raise HTTPException(409, "进行中的批次必须保留全部会话和提交证据。")
             with _ACTIVE_LOCK:
                 active = session_id in _ACTIVE_RUNS or session_id in _ACCEPTING
             if active or s["status"] in ("queued", "running", "cancelling"):
