@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import {
   pendingWorktreeDeleteNotices,
   readWorktreeDeleteNotices,
+  rememberDeleteFeedback,
   rememberWorktreeDeleteNotice,
   resolveWorktreeDeleteNotices,
   subscribeWorktreeDeleteNotices,
@@ -29,6 +30,24 @@ const job = {
   branch: 'feat/keep-branch',
   finished_at: '2026-12-28T08:00:00+00:00',
 }
+
+test('delete feedback survives reload without hiding retries or pending successes', async () => {
+  const storage = memoryStorage()
+  rememberWorktreeDeleteNotice(repo, job, storage)
+  const failed = {...job, job_id: 'attempt', status: 'failed', error: 'WinError 32'}
+  assert.equal(rememberDeleteFeedback(repo, {...failed, status: 'running'}, storage), false)
+  assert.equal(rememberDeleteFeedback(repo, failed, storage), true)
+  const reloaded = await import('./dist/worktree-delete-notice.js?reload')
+  assert.equal(reloaded.rememberDeleteFeedback('d:/repo/demo', failed, storage), false)
+  assert.equal(reloaded.rememberDeleteFeedback(repo, {...failed, job_id: 'retry'}, storage), true)
+  assert.equal(reloaded.rememberDeleteFeedback('D:/other', failed, storage), true)
+  const cancelled = {...failed, job_id: 'cancel', status: 'cancelled'}
+  assert.equal(rememberDeleteFeedback(repo, cancelled, storage), true)
+  assert.equal(rememberDeleteFeedback(repo, cancelled, storage), false)
+  assert.deepEqual(pendingWorktreeDeleteNotices(readWorktreeDeleteNotices(repo, storage))
+    .map(item => item.job_id), [job.job_id])
+  assert.doesNotMatch(storage.getItem(worktreeDeleteNoticeKey(repo)), /WinError/)
+})
 
 test('deleted worktree notice persists until explicitly resolved', () => {
   const storage = memoryStorage()
