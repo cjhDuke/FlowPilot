@@ -33,6 +33,10 @@ SAMPLE_REQUIREMENTS = (
         ["验收样例", "创建优化"],
     ),
 )
+BATCH_AGENT_MARKER = "conflict-batch-agent-v1"
+BATCH_AGENT_BATCH = "preview-batch-agent-batch-001"
+BATCH_AGENT_SESSION = "6d1d9036-0f6e-4335-9df5-b1f488fd39c9"
+BATCH_AGENT_PRS = (305, 306)
 SAMPLE_SESSIONS = (
     ("preview-conflict-282", 282, 3, "failed", "失败样例 · 隔离副本暂存受阻"),
     ("preview-conflict-274", 274, 1, "completed", "已合并样例 · 可清理工作树"),
@@ -516,6 +520,268 @@ def _seed_resume_samples(conn, repo: Path, worktrees: Path) -> None:
         )
 
 
+def _run_git(repo: Path, *args: str):
+    env = os.environ.copy()
+    env.update({
+        "GIT_AUTHOR_NAME": "FlowPilot Preview",
+        "GIT_AUTHOR_EMAIL": "preview@flowpilot.invalid",
+        "GIT_COMMITTER_NAME": "FlowPilot Preview",
+        "GIT_COMMITTER_EMAIL": "preview@flowpilot.invalid",
+    })
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True, text=True, encoding="utf-8", env=env,
+    )
+
+
+def _ensure_batch_agent_fixture(fixture_root: Path, repo: Path, worktrees: Path):
+    remote = fixture_root / "batch-demo-upstream.git"
+    if not remote.exists():
+        subprocess.run(
+            ["git", "init", "--bare", str(remote)],
+            check=True, capture_output=True, text=True, encoding="utf-8",
+        )
+    remotes = _git(repo, "remote").split()
+    if "upstream" in remotes:
+        if _git(repo, "remote", "get-url", "upstream") != str(remote):
+            raise RuntimeError("预览远端已变化，保留现场。")
+    else:
+        _git(repo, "remote", "add", "upstream", str(remote))
+    if _git(repo, "remote", "get-url", "--push", "--all", "upstream") != str(remote):
+        raise RuntimeError("样例只能使用指定的本地仓库。")
+    manifest_path = fixture_root / "batch-agent-sample.json"
+    manifest = {}
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            manifest = {}
+    if not manifest or not manifest.get("integration_branch"):
+        _git(repo, "checkout", "-q", "main")
+        sample = repo / "batch_sample.py"
+        if not sample.exists():
+            sample.write_text('VALUE = "base"\n', encoding="utf-8")
+            _git(repo, "add", "batch_sample.py")
+            _git(repo, "commit", "-m", "准备单 Agent 批次预览样例")
+        base = _git(repo, "rev-parse", "HEAD")
+        _git(repo, "push", "upstream", "main:main")
+        heads = {}
+        for number in BATCH_AGENT_PRS:
+            branch = f"preview/batch-pr-{number}"
+            _git(repo, "checkout", "-q", "-b", branch, base)
+            (repo / "batch_sample.py").write_text(
+                f'VALUE = "pr-{number}"\n', encoding="utf-8",
+            )
+            _git(repo, "add", "batch_sample.py")
+            _git(repo, "commit", "-m", f"preview: PR #{number} 修改 batch_sample.py")
+            head = _git(repo, "rev-parse", "HEAD")
+            _git(repo, "push", "upstream", f"{head}:refs/pull/{number}/head")
+            heads[str(number)] = head
+        integration_branch = f"flowpilot/conflict-batch-preview-{base[:8]}-main"
+        _git(repo, "checkout", "-q", "-b", integration_branch, base)
+        _git(repo, "merge", "--no-ff", heads["305"], "-m", "Merge PR #305")
+        merged = _run_git(repo, "merge", "--no-ff", "--no-commit", heads["306"])
+        if merged.returncode:
+            (repo / "batch_sample.py").write_text(
+                'VALUE = "pr-306"\n', encoding="utf-8",
+            )
+            _git(repo, "add", "batch_sample.py")
+        _git(repo, "commit", "-m", "Merge PR #306 并解决冲突")
+        integration_head = _git(repo, "rev-parse", "HEAD")
+        integration_tree = _git(repo, "rev-parse", "HEAD^{tree}")
+        _git(repo, "checkout", "-q", "main")
+        manifest = {
+            "base": base,
+            "heads": heads,
+            "integration_branch": integration_branch,
+            "integration_head": integration_head,
+            "integration_tree": integration_tree,
+            "remote": "upstream",
+        }
+        manifest_path.write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8",
+        )
+    target = worktrees / "batch-agent-integration"
+    if not target.is_dir():
+        worktrees.mkdir(parents=True, exist_ok=True)
+        _git(repo, "worktree", "add", str(target), manifest["integration_branch"])
+    manifest["integration_worktree"] = str(target.resolve())
+    return manifest
+
+
+def _seed_batch_agent_sample(conn, repo: Path, worktrees: Path,
+                             fixture_root: Path, *, now: str) -> None:
+    import conflict_batch_integration as batch_integration
+
+    repo = fixture_root / "batch-project"
+    if not repo.exists():
+        repo.mkdir()
+        _git(repo, "init", "-b", "main")
+        (repo / "README.md").write_text("# 合成批次验收仓库\n", encoding="utf8")
+        _git(repo, "add", "README.md")
+        _git(repo, "commit", "-m", "预览初始化")
+    manifest = _ensure_batch_agent_fixture(fixture_root, repo, worktrees)
+    base = manifest["base"]
+    integration_head = manifest["integration_head"]
+    integration_tree = manifest["integration_tree"]
+    worktree = Path(manifest["integration_worktree"])
+    batch_id = BATCH_AGENT_BATCH
+    agent_id = BATCH_AGENT_SESSION
+    instruction = (
+        "单 Agent 批次预览：在隔离集成分支自主合并 PR #305 与 #306，"
+        "解决 batch_sample.py 冲突，固定门禁通过后整批一次验收并统一更新远端。"
+    )
+    pr_sessions = {
+        number: f"preview-batch-agent-pr-{number}" for number in BATCH_AGENT_PRS
+    }
+    items = [
+        {"id": pr_sessions[number], "pr_number": number,
+         "pr_head_sha": manifest["heads"][str(number)]}
+        for number in BATCH_AGENT_PRS
+    ]
+    evidence = batch_integration.inspect_merges(worktree, base, items)
+    if not evidence["all_merged"] or not evidence["clean"]:
+        raise RuntimeError("样例本地集成未完成。")
+    checks = [record["merge_commit"] for record in evidence["merges"]]
+    by_pr = {
+        int(entry["pr_number"]): entry
+        for entry in evidence.get("merges") or []
+    }
+    conn.execute(
+        """INSERT OR REPLACE INTO wb_conflict_session(
+               id,requirement_id,source_kind,batch_id,batch_order,requirement_title,
+               repo_root,worktree_path,branch,base_branch,base_remote,pr_body,
+               pr_state,status,cli_id,provider_mode,provider_id,model,reasoning_effort,
+               last_output,created,updated
+           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (
+            agent_id, f"batch:{batch_id}", "batch", "", 0, "单 Agent 批次预览",
+            str(repo.resolve()), str(worktree), manifest["integration_branch"],
+            "main", manifest["remote"], instruction, "open", "awaiting_acceptance",
+            "codex", "official", "", "", "",
+            "已完成隔离合并并通过固定门禁，验收前未更新远端。",
+            _now(1), now,
+        ),
+    )
+    conn.execute(
+        """INSERT OR REPLACE INTO wb_conflict_batch(
+               id,repo_root,instruction,status,current_session_id,last_error,created,updated,
+               merge_mode,watch_new_prs,parallel_prepare,auto_cleanup_worktree,
+               last_discovered_at,agent_session_id,integration_branch,
+               integration_worktree_path,integration_base,integration_head,integration_tree,
+               verified_base,verified_head,verified_tree,verification_status,
+               publish_state,published_head,publish_error,published_at
+           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (
+            batch_id, str(repo.resolve()), instruction, "waiting_acceptance",
+            pr_sessions[BATCH_AGENT_PRS[0]], "", _now(1), now,
+            "manual", 0, 1, 0, "", agent_id, manifest["integration_branch"],
+            str(worktree), base, integration_head, integration_tree,
+            base, integration_head, integration_tree, "passed",
+            "pending", "", "", "",
+        ),
+    )
+    titles = {
+        305: "单 Agent 批次样例 · PR #305 调整 batch_sample.py",
+        306: "单 Agent 批次样例 · PR #306 修改同一文件并制造冲突",
+    }
+    for order, number in enumerate(BATCH_AGENT_PRS, 1):
+        entry = dict(by_pr.get(number) or {})
+        entry.update({
+            "verification_status": "passed",
+            "verification_summary": "合成样例已检查 2 个独立合并提交。",
+            "verified_base": base,
+            "verified_head": integration_head,
+            "verified_tree": integration_tree,
+            "publish_status": "pending",
+        })
+        conn.execute(
+            """INSERT OR REPLACE INTO wb_conflict_session(
+                   id,requirement_id,source_kind,batch_id,batch_order,requirement_title,
+                   repo_root,worktree_path,branch,base_branch,base_remote,pr_number,
+                   pr_head_ref,pr_head_sha,pr_url,pr_title,pr_body,pr_state,status,
+                   integration_commit,integration_tree,integration_state,
+                   integration_evidence,created,updated
+               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                pr_sessions[number], f"preview-batch-agent-requirement-{number}",
+                "github_pr", batch_id, order, titles[number],
+                str(repo.resolve()), "", f"preview/batch-pr-{number}", "main",
+                manifest["remote"], number, f"preview/batch-pr-{number}",
+                manifest["heads"][str(number)], "", titles[number],
+                f"合成 PR #{number}，用于验证单 Agent 隔离集成与整批验收界面。",
+                "open", "awaiting_acceptance", entry.get("merge_commit") or "",
+                entry.get("tree") or integration_tree, "merged",
+                json.dumps(entry, ensure_ascii=False), _now(1), now,
+            ),
+        )
+    report = {
+        "status": "passed", "summary": "合成样例已检查 2 个独立合并提交。",
+        "batch_mode": True,
+        "batch_inputs": {"base": base, "head": integration_head, "tree": integration_tree,
+                         "branch": manifest["integration_branch"], "pulls": manifest["heads"]},
+        "base": base, "head": integration_head, "tree": integration_tree,
+        "planned": 1, "planned_cases": len(checks), "updated": now,
+        "required_case_ids": checks,
+        "tests": [{
+            "file": "本地提交关系检查（合成样例）", "status": "passed", "reason": "已核对双亲提交",
+            "failures": [], "completed_cases": len(checks), "passed_cases": checks,
+            "cases": [{"id": commit, "name": f"PR #{n} 的独立合并提交",
+                       "status": "passed", "required": True}
+                      for n, commit in zip(BATCH_AGENT_PRS, checks)],
+        }],
+    }
+    conn.execute(
+        "INSERT OR REPLACE INTO wb_conflict_triage(session_id,report) VALUES(?,?)",
+        (agent_id, json.dumps(report, ensure_ascii=False)),
+    )
+    conn.execute(
+        """INSERT OR REPLACE INTO wb_conflict_message(
+               id,session_id,role,content,metadata,created
+           ) VALUES(?,?,?,?,?,?)""",
+        (
+            f"{agent_id}-message-1", agent_id, "assistant",
+            "已在隔离集成分支合并 PR #305 与 #306，保留两个独立 merge commit，"
+            "解决 batch_sample.py 冲突并通过完整固定门禁。验收前未更新远端。",
+            "{}", _now(1),
+        ),
+    )
+    conn.execute(
+        """INSERT OR REPLACE INTO wb_conflict_event(
+               id,session_id,kind,title,detail,data,created
+           ) VALUES(?,?,?,?,?,?,?)""",
+        (
+            f"{agent_id}-event-1", agent_id, "progress", "批次待整批验收",
+            "2 个 PR 均保留独立 merge commit；固定门禁通过；验收前远端保持不变。",
+            "{}", _now(1),
+        ),
+    )
+
+
+def batch_workspace(session):
+    if session["id"] != BATCH_AGENT_SESSION:
+        return None
+    repo = Path(session["repo_root"]).resolve()
+    remote = repo.parent / "batch-demo-upstream.git"
+    if (repo.name != "batch-project" or not remote.is_dir()
+            or _git(repo, "remote", "get-url", "upstream") != str(remote)
+            or _git(repo, "remote", "get-url", "--push", "--all", "upstream") != str(remote)):
+        raise RuntimeError("预览仓库只允许使用隔离的本地远端。")
+    return {"path": repo, "upstream_remote": "upstream",
+            "base": {"full_name": "preview/batch-project", "git_url": str(remote)}}
+
+
+def seed_dev_batch(connect, database):
+    """Never change the user's board, repository selection or sync settings."""
+    with connect() as conn:
+        if conn.execute("SELECT 1 FROM wb_conflict_session LIMIT 1").fetchone():
+            return
+        root = Path(database).parent / "preview-samples"
+        root.mkdir(parents=True, exist_ok=True)
+        _seed_batch_agent_sample(conn, None, root / "worktrees", root, now=_now())
+        conn.commit()
+
+
 def seed(connect, database) -> bool:
     """Seed the isolated preview database once; never runs outside preview mode."""
     if os.environ.get("FLOWPILOT_PREVIEW") != "1":
@@ -545,7 +811,7 @@ def seed(connect, database) -> bool:
             name: bool(conn.execute(
                 "SELECT 1 FROM preview_sample_state WHERE name=?", (name,),
             ).fetchone())
-            for name in (MARKER, PRIORITY_MARKER, RESUME_MARKER)
+            for name in (MARKER, PRIORITY_MARKER, RESUME_MARKER, BATCH_AGENT_MARKER)
         }
         if seeded_markers[MARKER]:
             changed = requirement_seeded
@@ -561,6 +827,13 @@ def seed(connect, database) -> bool:
                 conn.execute(
                     "INSERT OR REPLACE INTO preview_sample_state(name,seeded_at) VALUES(?,?)",
                     (RESUME_MARKER, _now()),
+                )
+                changed = True
+            if not seeded_markers[BATCH_AGENT_MARKER]:
+                _seed_batch_agent_sample(conn, repo, worktrees, fixture_root, now=_now())
+                conn.execute(
+                    "INSERT OR REPLACE INTO preview_sample_state(name,seeded_at) VALUES(?,?)",
+                    (BATCH_AGENT_MARKER, _now()),
                 )
                 changed = True
             if changed:
@@ -715,6 +988,12 @@ def seed(connect, database) -> bool:
             conn.execute(
                 "INSERT OR REPLACE INTO preview_sample_state(name,seeded_at) VALUES(?,?)",
                 (RESUME_MARKER, now),
+            )
+        if not seeded_markers[BATCH_AGENT_MARKER]:
+            _seed_batch_agent_sample(conn, repo, worktrees, fixture_root, now=now)
+            conn.execute(
+                "INSERT OR REPLACE INTO preview_sample_state(name,seeded_at) VALUES(?,?)",
+                (BATCH_AGENT_MARKER, now),
             )
         conn.commit()
     return True
