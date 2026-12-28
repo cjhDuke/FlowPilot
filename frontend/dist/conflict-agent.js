@@ -1596,6 +1596,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
     const candidateUrl = conflictCandidateUrl(currentLaunch?.url)
     const reviewBusy = busy || merging || batchBusy || launching || running(detail?.status)
     const diagnostic = batch?.last_error || (!other && (detail?.last_error || currentRow?.last_error))
+    const failureReason = detail?.last_error || currentRow?.last_error || ''
     const repoKey = conflictRepoKey(pullRepo)
     const activeBatch = sessions.find(item =>
       repoKey && conflictRepoKey(item.repo_root) === repoKey && item.batch && actions[item.batch.status]
@@ -2072,48 +2073,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
             processing && h('small', {role: 'status'}, pendingAction
               ? `已请求${actionNames[pendingAction]}，等待安全点生效。` : '终止会停止任务并释放锁。已发出的推送或合并需先确认结果。'),
             needsHelp && h('p', {role: 'alert', className: 'ca-error'},
-              waitingCI ? '等待 CI 完成 · ' : '批次待人工处理 · ', diagnostic || '请检查当前 PR 的测试结果和执行记录。'),
-            h('details', {className: 'ca-fold', key: batch.id + batch.status, open: needsHelp || !actions[batch.status]},
-              h('summary', null, `批次摘要（${orderedBatchSummary.length}）`),
-              !orderedBatchSummary.length && h('small', null, '暂无批次摘要'),
-              orderedBatchSummary.map(row => {
-                const related = row.pr_number === detail.pr_number ? detail : sessions.find(item =>
-                  item.batch?.id === batch.id && item.pr_number === row.pr_number)
-                const state = {...related, ...row, triage: related?.triage || row.triage}
-                const removeBlocked = batchPullRemoveBlocked(row)
-                const canRemove = !batchPullMerged(row)
-                  && !['terminated', 'completed'].includes(batch.status)
-                return h('article', {key: row.pr_number, className: 'ca-result'},
-                  h('div', {className: 'ca-result-head'},
-                    h('strong', null, `PR #${row.pr_number} · `
-                      + conflictBatchStatusLabel(row.status, batch, state)),
-                    canRemove && h('span', {className: 'ca-result-actions'},
-                      h(Button, {
-                        type: 'button', size: 'sm',
-                        'aria-label': `将 PR #${row.pr_number} 移出批次`,
-                        title: removeBlocked
-                          ? '当前 PR 正在处理或仍持有仓库锁，请先暂停、跳过或释放锁'
-                          : '仅解除批次归属，保留对话、分支与工作树',
-                        disabled: batchBusy || merging || busy || !!pendingAction
-                          || settling || !!sessionMaintenance || removeBlocked,
-                        onClick: () => removePullFromBatch(row),
-                      }, '移出批次'))),
-                  h('span', {className: 'ca-batch-stage'}, '处理阶段 · ', conflictStageLabel(state)),
-                  h('span', {className: 'ca-batch-lock'}, conflictLockLabel(state)),
-                  h('code', {
-                    className: 'ca-result-worktree',
-                    title: row.worktree_path || '',
-                  }, 'PR 工作树 · ',
-                  row.worktree_path || conflictWorktreeState(row).label,
-                  (row.lifecycle_state === 'merged' || row.lifecycle_state === 'abandoned')
-                    && (row.worktree_retained ? ' · 已保留' : ' · 分支与恢复引用已保留')),
-                  h('span', null, row.conflicts?.length ? '冲突文件 · ' + row.conflicts.join('、')
-                    : ['pending', 'queued', 'draft', 'ready', 'skipped'].includes(row.status) ? '未记录冲突' : '无冲突'),
-                  h('span', null, row.test_result || '暂无测试结果'),
-                  row.last_error && h('span', {className: 'ca-state-failed'},
-                    '失败原因 · ', row.last_error),
-                  row.cleanup_reason && h('span', {className: 'ca-state-failed'}, '工作树保留 · ', row.cleanup_reason))
-              }))),
+              waitingCI ? '等待 CI 完成 · ' : '批次待人工处理 · ', diagnostic || '请检查当前 PR 的测试结果和执行记录。')),
           h('div', {className: 'ca-sessions'},
             h('div', {className: 'ca-session-bulk-bar'},
               h('div', {className: 'ca-session-bulk-head'},
@@ -2181,6 +2141,13 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
               h('span', {className: 'ca-state-' + detail.status},
                 conflictBatchStatusLabel(detail.status, batch, detail, merging))),
             h('p', {className: 'ca-branch'}, `${detail.pr_head_ref || detail.branch || ''} → ${detail.base_branch || 'main'}`),
+            h('div', {className: 'ca-detail-meta'},
+              h('span', null, '处理阶段 · ', conflictStageLabel(detail)),
+              reviewDigest.conflicts.length
+                ? h('div', {className: 'ca-conflict-files', 'aria-label': '冲突文件'},
+                    h('span', null, '冲突文件'),
+                    reviewDigest.conflicts.map(file => h('code', {key: file}, file)))
+                : h('span', null, '无冲突文件记录')),
             canAccept && h('section', {className: 'ca-review', 'aria-label': '人工验收'},
               h('div', {className: 'ca-review-head'},
                 h('div', null,
@@ -2230,12 +2197,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
               h('div', {className: 'ca-review-block'},
                 h('h3', null, '冲突处理摘要'),
                 h('p', null, reviewDigest.summary
-                  || 'Agent 尚未生成文字摘要，请结合下方冲突文件和测试清单验收。'),
-                reviewDigest.conflicts.length
-                  ? h('div', {className: 'ca-conflict-files', 'aria-label': '冲突文件'},
-                      h('span', null, '冲突文件'),
-                      reviewDigest.conflicts.map(file => h('code', {key: file}, file)))
-                  : h('small', null, '无冲突文件记录')),
+                  || 'Agent 尚未生成文字摘要，请结合下方测试清单验收。')),
               h('details', {className: 'ca-review-block'},
                 h('summary', null, '测试清单与选择原因'),
                 reviewDigest.tests.length
@@ -2303,10 +2265,10 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
           detail.status === 'cancelled' && h('p', {className: 'ca-notice', role: 'status'}, '已停止冲突处理。'),
           detail.cleanup_reason && h('p', {className: 'ca-notice', role: 'status'},
             '工作树清理受阻 · ', detail.cleanup_reason),
-          detail.status === 'failed' && detail.last_error && (!needsHelp || diagnostic !== detail.last_error)
+          detail.status === 'failed' && failureReason
             && h('div', {className: 'ca-error-card', role: 'alert'},
             h('strong', null, '执行失败'),
-            h('p', null, detail.last_error)),
+            h('p', null, failureReason)),
           h('div', {className: 'ca-info', key: 'info-' + detail.id},
             h(ConflictTestTriage, {
               report: detail.triage,
@@ -2328,7 +2290,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
                   if (event && typeof event.preventDefault === 'function') event.preventDefault()
                   toggleInfoPanel('pr')
                 },
-              }, 'PR 详情与工作树'),
+              }, 'PR 详情、工作树与处理记录'),
               h('div', {className: 'ca-pr-info'},
                 prTarget && h(Button, {
                   type: 'button', size: 'sm', disabled: !GitHubPR,
@@ -2341,6 +2303,15 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
                     ? h('a', {href: detail.delivery_pr_url, target: '_blank', rel: 'noreferrer'}, '#' + detail.delivery_pr_number)
                     : '#' + detail.delivery_pr_number),
                 h('p', null, detail.pr_body || '（无 PR 描述）'),
+                h('div', {className: 'ca-pr-meta'},
+                  h('p', null, '处理阶段 · ', conflictStageLabel(detail)),
+                  h('p', null, '测试结果 · ',
+                    currentRow?.test_result || detail.triage?.summary || reviewDigest.result),
+                  h('p', null, '冲突文件 · ',
+                    reviewDigest.conflicts.length ? reviewDigest.conflicts.join('、') : '无冲突文件记录'),
+                  failureReason && h('p', {className: 'ca-pr-failure'}, '失败原因 · ', failureReason),
+                  detail.cleanup_reason && h('p', {className: 'ca-pr-failure'},
+                    '工作树保留 · ', detail.cleanup_reason)),
                 h('code', null, detail.worktree_path || '', detail.worktree_deleted ? ' · 工作树已清理' : !detail.worktree_path ? '工作树待按需创建' : detail.worktree_exists === false ? ' · 工作树缺失（执行时自动重建）' : ''))),
             h('details', {
               id: 'ca-info-lock',
