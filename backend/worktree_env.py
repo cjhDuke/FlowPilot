@@ -14,6 +14,7 @@ SHARED_DIRS = (".venv", "node_modules")
 PYTHON_CACHE_DIRS = ("__pycache__", ".pytest_cache")
 PYTHON_CACHE_SUFFIXES = (".pyc", ".pyo")
 REMOVAL_LIST_LIMIT = 8
+REMOVAL_ACL_REPAIR_ATTEMPTS = 32
 SAFE_GIT_PREFIX = (
     "git",
     "--no-optional-locks",
@@ -133,6 +134,46 @@ def repair_windows_access(target, worktree=None) -> bool:
     if not denied:
         denied = [target_path]
     return _grant_windows_access_with_sandbox(denied, cwd)
+
+
+def _permission_error_path(
+    tree: Path,
+    error: PermissionError,
+    fallback: Path,
+) -> Path:
+    raw = getattr(error, "filename", None)
+    if not raw:
+        return fallback
+    try:
+        candidate = Path(raw)
+        if not candidate.is_absolute():
+            candidate = tree / candidate
+        tree_abs = os.path.normcase(os.path.abspath(tree))
+        candidate_abs = os.path.normcase(os.path.abspath(candidate))
+        if os.path.commonpath([tree_abs, candidate_abs]) != tree_abs:
+            return fallback
+        return Path(candidate_abs)
+    except (OSError, ValueError):
+        return fallback
+
+
+def removal_permission_error(
+    path: Path,
+    error: OSError,
+    worktree=None,
+) -> WorktreeRemovalError:
+    tree = Path(worktree) if worktree else Path(path)
+    try:
+        label = Path(path).relative_to(tree).as_posix() or "."
+    except ValueError:
+        label = str(path)
+    detail = str(error) or error.__class__.__name__
+    return WorktreeRemovalError(
+        f"无法读取待清理内容 {label}：{detail}。"
+        "自动通过 Codex 沙箱修复权限失败或沙箱通道不可用；"
+        "未跳过确认，也未删除任何内容。"
+        "请确认本机 Codex CLI 可用后重试清理，并检查该路径权限（无需管理员权限）。"
+    )
 
 
 def _create_link(source: Path, target: Path) -> None:
@@ -428,6 +469,8 @@ def _hash_removal_path(
     except FileNotFoundError:
         hasher.update(b"\0missing\0")
         return
+    except PermissionError:
+        raise
     except OSError as exc:
         raise WorktreeRemovalError(
             f"无法检查待清理内容 {clean}：{exc}"
@@ -444,6 +487,8 @@ def _hash_removal_path(
         hasher.update(b"\0dir\0")
         try:
             children = sorted(path.iterdir(), key=lambda child: child.name)
+        except PermissionError:
+            raise
         except OSError as exc:
             raise WorktreeRemovalError(
                 f"无法读取待清理目录 {clean}：{exc}"
@@ -471,6 +516,8 @@ def _hash_removal_path(
                     hasher.update(chunk)
         except process_tree.ProcessCancelledError:
             raise
+        except PermissionError:
+            raise
         except OSError as exc:
             raise WorktreeRemovalError(
                 f"无法读取待清理内容 {clean}：{exc}"
@@ -491,23 +538,44 @@ def removal_confirmation(
         "untracked": sorted(set(issues.get("untracked") or [])),
         "ignored": sorted(set(issues.get("ignored") or [])),
     }
-    digest = hashlib.sha256()
     try:
         root_key = os.path.normcase(str(tree.resolve()))
     except OSError:
         root_key = os.path.normcase(str(tree))
-    digest.update(b"flowpilot-worktree-removal-v1\0")
-    digest.update(root_key.encode("utf-8", "surrogatepass"))
-    for category in ("untracked", "ignored"):
-        digest.update(b"\0category\0")
-        digest.update(category.encode("ascii"))
-        for relative in scope[category]:
-            _hash_removal_path(
-                digest,
-                tree,
-                relative,
-                cancel_event=cancel_event,
-            )
+    repaired_paths: set[str] = set()
+    while True:
+        digest = hashlib.sha256()
+        digest.update(b"flowpilot-worktree-removal-v1\0")
+        digest.update(root_key.encode("utf-8", "surrogatepass"))
+        current_relative = ""
+        try:
+            for category in ("untracked", "ignored"):
+                digest.update(b"\0category\0")
+                digest.update(category.encode("ascii"))
+                for relative in scope[category]:
+                    current_relative = relative
+                    _hash_removal_path(
+                        digest,
+                        tree,
+                        relative,
+                        cancel_event=cancel_event,
+                    )
+            break
+        except process_tree.ProcessCancelledError:
+            raise
+        except PermissionError as exc:
+            fallback = tree / str(current_relative or "").rstrip("/")
+            denied = _permission_error_path(tree, exc, fallback)
+            key = os.path.normcase(str(denied))
+            if key in repaired_paths or len(repaired_paths) >= REMOVAL_ACL_REPAIR_ATTEMPTS:
+                raise removal_permission_error(denied, exc, tree) from exc
+            repaired_paths.add(key)
+            try:
+                repaired = bool(repair_windows_access(denied, tree))
+            except Exception:
+                repaired = False
+            if not repaired:
+                raise removal_permission_error(denied, exc, tree) from exc
     return {
         "token": digest.hexdigest(),
         "scope": scope,
@@ -633,7 +701,13 @@ def remove_python_caches(worktree) -> list[str]:
                 failed_relative = failed.relative_to(tree).as_posix()
             except ValueError:
                 failed_relative = relative
-            raise PythonCacheCleanupError(failed_relative, str(error)) from error
+            reason = str(error)
+            if isinstance(error, PermissionError):
+                reason = (
+                    f"{reason}；自动通过 Codex 沙箱修复权限失败或沙箱通道不可用，"
+                    "请确认本机 Codex CLI 可用后重试（无需管理员权限）。"
+                )
+            raise PythonCacheCleanupError(failed_relative, reason) from error
         removed.append(relative)
     return removed
 

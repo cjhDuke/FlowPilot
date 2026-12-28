@@ -10,6 +10,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import git_tree
+import worktree_env
 
 
 def git(repo, *args):
@@ -1440,6 +1441,111 @@ def test_api_batch_delete_worktrees_starts_jobs_and_reports_failures(
         branches = git(repo, "branch", "--format=%(refname:short)").splitlines()
         assert "feature/topology" in branches
         assert "batch/extra" in branches
+
+
+def test_api_batch_delete_acl_repair_failure_does_not_block_clean_worktree(
+    repository, service, tmp_path, monkeypatch,
+):
+    repo, failing = repository
+    clean = tmp_path / "batch-clean-acl"
+    git(repo, "worktree", "add", "-b", "batch/clean-acl", str(clean), "main")
+    (repo / ".git" / "info" / "exclude").write_text(
+        ".trash/\n",
+        encoding="utf-8",
+    )
+    failing = failing.resolve()
+    trash = failing / ".trash"
+    trash.mkdir()
+    (trash / "old.txt").write_text("old", encoding="utf-8")
+
+    original_hash = worktree_env._hash_removal_path
+
+    def fail_only_denied(hasher, root, relative, **kwargs):
+        if (
+            Path(root).resolve() == failing
+            and relative.rstrip("/") == ".trash"
+        ):
+            raise PermissionError(13, "拒绝访问", str(trash))
+        return original_hash(hasher, root, relative, **kwargs)
+
+    repaired = []
+
+    def failed_repair(path, worktree=None):
+        repaired.append((Path(path).resolve(), Path(worktree).resolve()))
+        return False
+
+    monkeypatch.setattr(worktree_env, "_hash_removal_path", fail_only_denied)
+    monkeypatch.setattr(worktree_env, "repair_windows_access", failed_repair)
+
+    with service() as client:
+        response = client.post("/api/git/worktrees/delete/batch", json={
+            "repo": str(repo),
+            "paths": [str(failing), str(clean)],
+        })
+        assert response.status_code == 202, response.text
+        body = response.json()
+        assert body["started"] == 1
+        assert body["failed"] == 1
+        failed_item = next(item for item in body["items"] if not item["ok"])
+        assert "Codex 沙箱" in failed_item["error"]
+        job = next(item["job"] for item in body["items"] if item["ok"])
+
+        deadline = time.time() + 30
+        status = ""
+        while time.time() < deadline:
+            status = client.get(
+                f"/api/git/worktrees/delete/jobs/{job['job_id']}",
+            ).json()["status"]
+            if status in ("succeeded", "failed", "cancelled"):
+                break
+            time.sleep(0.05)
+
+        assert status == "succeeded"
+        assert not clean.exists()
+        assert failing.is_dir()
+        assert (trash / "old.txt").read_text(encoding="utf-8") == "old"
+        assert repaired == [(trash, failing)]
+
+
+def test_api_batch_delete_reuses_audit_snapshot(
+    repository, service, tmp_path, monkeypatch,
+):
+    repo, first = repository
+    second = tmp_path / "batch-snapshot"
+    git(repo, "worktree", "add", "-b", "batch/snapshot", str(second), "main")
+    calls = {"count": 0}
+    original_snapshot = git_tree._ref_snapshot
+
+    def counted_snapshot(base):
+        calls["count"] += 1
+        return original_snapshot(base)
+
+    monkeypatch.setattr(git_tree, "_ref_snapshot", counted_snapshot)
+
+    with service() as client:
+        response = client.post("/api/git/worktrees/delete/batch", json={
+            "repo": str(repo),
+            "paths": [str(first), str(second)],
+        })
+        assert response.status_code == 202, response.text
+        jobs = [
+            item["job"] for item in response.json()["items"] if item["ok"]
+        ]
+        deadline = time.time() + 30
+        statuses = []
+        while time.time() < deadline:
+            statuses = [
+                client.get(
+                    f"/api/git/worktrees/delete/jobs/{job['job_id']}",
+                ).json()["status"]
+                for job in jobs
+            ]
+            if all(status in ("succeeded", "failed", "cancelled") for status in statuses):
+                break
+            time.sleep(0.05)
+
+    assert statuses == ["succeeded", "succeeded"]
+    assert calls["count"] == 1
 
 
 def test_api_worktree_delete_requires_fresh_confirmation_snapshot(

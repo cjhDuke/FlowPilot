@@ -217,6 +217,102 @@ def test_delete_worktree_confirms_ignored_and_untracked_scope_once(repo: Path, t
     assert not target.exists()
 
 
+def test_delete_worktree_repairs_denied_ignored_path_before_confirmation(
+    repo: Path, tmp_path: Path, monkeypatch,
+):
+    (repo / ".git" / "info" / "exclude").write_text(
+        ".trash/\n",
+        encoding="utf-8",
+    )
+    target = tmp_path / "wt-denied-ignored"
+    git_tree.create_worktree(
+        str(repo),
+        path=str(target),
+        branch="feat/denied-ignored",
+        create=True,
+        start="HEAD",
+    )
+    trash = target / ".trash"
+    trash.mkdir()
+    (trash / "old.txt").write_text("old", encoding="utf-8")
+
+    original_hash = worktree_env._hash_removal_path
+    attempts = {"count": 0}
+
+    def flaky_hash(hasher, root, relative, **kwargs):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise PermissionError(
+                13,
+                "拒绝访问",
+                str(Path(root) / relative.rstrip("/")),
+            )
+        return original_hash(hasher, root, relative, **kwargs)
+
+    repaired = []
+    monkeypatch.setattr(worktree_env, "_hash_removal_path", flaky_hash)
+    monkeypatch.setattr(
+        worktree_env,
+        "repair_windows_access",
+        lambda path, worktree=None: repaired.append(
+            (Path(path).resolve(), Path(worktree).resolve())
+        ) or True,
+    )
+
+    with pytest.raises(git_tree.GitError) as caught:
+        git_tree.delete_worktree(str(repo), path=str(target))
+
+    detail = caught.value.detail
+    assert detail["code"] == "worktree_delete_confirmation_required"
+    assert ".trash/" in detail["confirmation"]["scope"]["ignored"]
+    assert target.is_dir()
+    assert (trash / "old.txt").read_text(encoding="utf-8") == "old"
+    assert repaired == [(trash.resolve(), target.resolve())]
+
+    removed = git_tree.delete_worktree(
+        str(repo),
+        path=str(target),
+        confirmation_token=detail["confirmation"]["token"],
+    )
+    assert removed["path"] == str(target.resolve())
+    assert not target.exists()
+
+
+def test_delete_worktree_reports_acl_repair_failure_without_deleting(
+    repo: Path, tmp_path: Path, monkeypatch,
+):
+    (repo / ".git" / "info" / "exclude").write_text(
+        ".trash/\n",
+        encoding="utf-8",
+    )
+    target = tmp_path / "wt-denied-failure"
+    git_tree.create_worktree(
+        str(repo),
+        path=str(target),
+        branch="feat/denied-failure",
+        create=True,
+        start="HEAD",
+    )
+    trash = target / ".trash"
+    trash.mkdir()
+    (trash / "old.txt").write_text("keep", encoding="utf-8")
+
+    def always_denied(_hasher, root, relative, **_kwargs):
+        raise PermissionError(13, "拒绝访问", str(Path(root) / relative.rstrip("/")))
+
+    monkeypatch.setattr(worktree_env, "_hash_removal_path", always_denied)
+    monkeypatch.setattr(worktree_env, "repair_windows_access", lambda *args, **kwargs: False)
+
+    with pytest.raises(git_tree.GitError) as caught:
+        git_tree.delete_worktree(str(repo), path=str(target), force=True)
+
+    message = str(caught.value)
+    assert "Codex 沙箱" in message
+    assert "未删除任何内容" in message
+    assert target.is_dir()
+    assert (trash / "old.txt").read_text(encoding="utf-8") == "keep"
+
+
 def test_delete_worktree_blocks_tracked_changes_after_confirmation(
     repo: Path, tmp_path: Path,
 ):

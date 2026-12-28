@@ -2708,7 +2708,35 @@ def _is_recoverable_orphan_worktree(base: Path, target: Path) -> bool:
     return False
 
 
-def _resolve_worktree_for_delete(base: Path, path: str) -> tuple[Path, dict | None]:
+def _resolve_worktree_for_delete(
+    base: Path,
+    path: str,
+    *,
+    worktrees: list[dict] | None = None,
+) -> tuple[Path, dict | None]:
+    if path and worktrees is not None:
+        target = _target_path(base, path)
+        wanted = os.path.normcase(str(target))
+        for item in worktrees:
+            if not item.get("path"):
+                continue
+            try:
+                item_path = os.path.normcase(str(Path(item["path"]).resolve()))
+            except OSError:
+                item_path = os.path.normcase(str(item["path"]))
+            if item_path != wanted:
+                continue
+            if item.get("bare"):
+                raise GitError("裸仓库不能作为工作树操作。")
+            return target, item
+        try:
+            return _worktree_at(base, path, include_status=False)
+        except GitError as exc:
+            if "不是当前仓库的工作树" not in str(exc):
+                raise
+            if _is_recoverable_orphan_worktree(base, target):
+                return target, None
+            raise
     try:
         return _worktree_at(base, path, include_status=False)
     except GitError as exc:
@@ -4804,7 +4832,14 @@ def register(app, connect):
             return result
         return _guard(run)
 
-    def _preflight_worktree_delete(base, target, worktree, confirmation_token):
+    def _preflight_worktree_delete(
+        base,
+        target,
+        worktree,
+        confirmation_token,
+        *,
+        state=None,
+    ):
         import worktree_ops
 
         try:
@@ -4812,6 +4847,7 @@ def register(app, connect):
                 repo=str(base),
                 worktree_path=str(target),
                 confirmation_token=str(confirmation_token or ""),
+                state=state,
             )
         except worktree_ops.WorktreeBusyError as exc:
             raise HTTPException(409, str(exc)) from exc
@@ -4822,14 +4858,26 @@ def register(app, connect):
                 detail=_worktree_confirmation_detail(exc),
             ) from exc
 
-    def _start_worktree_delete_prepared(base, target, worktree, force, confirmation_token):
+    def _start_worktree_delete_prepared(
+        base,
+        target,
+        worktree,
+        force,
+        confirmation_token,
+        *,
+        audit=None,
+        repo_key=None,
+    ):
         import worktree_ops
 
-        key = _repo_key(base)
-        head = _head(base)
-        before = head["sha"]
-        head_branch = head["branch"]
-        snapshot = _ref_snapshot(base)
+        key = repo_key or _repo_key(base)
+        if audit is None:
+            head = _head(base)
+            before = head["sha"]
+            head_branch = head["branch"]
+            snapshot = _ref_snapshot(base)
+        else:
+            head_branch, before, snapshot = audit
 
         def _record_completion(job):
             snap = job.to_dict()
@@ -4904,38 +4952,79 @@ def register(app, connect):
                 token_map[norm] = str(token or "").strip()
 
             base = _repo(body.repo)
+            try:
+                worktree_snapshot = _worktrees(base, include_status=False)
+            except GitError:
+                worktree_snapshot = None
             prepared = []
             pending = []
             failures = []
-            for path in paths:
-                norm = os.path.normcase(str(Path(path).expanduser().resolve()))
-                token = token_map.get(norm, "")
+
+            def preflight_one(entry):
+                path, token = entry
                 try:
-                    target, worktree = _resolve_worktree_for_delete(base, path)
+                    target, worktree = _resolve_worktree_for_delete(
+                        base,
+                        path,
+                        worktrees=worktree_snapshot,
+                    )
                     if not worktree and not (target.exists() or worktree_env._is_link(target)):
                         raise GitError("找不到这个工作树。")
-                    _preflight_worktree_delete(base, target, worktree, token)
-                    prepared.append((path, target, worktree, token))
+                    state = worktree_ops.build_worktree_state(base, target, worktree)
+                    _preflight_worktree_delete(
+                        base,
+                        target,
+                        worktree,
+                        token,
+                        state=state,
+                    )
+                    return "prepared", (path, target, worktree, token)
                 except HTTPException as exc:
-                    failures.append({
+                    return "failure", {
                         "path": path,
                         "ok": False,
                         "error": exc.detail if isinstance(exc.detail, str) else "工作树删除失败",
-                    })
+                    }
                 except GitError as exc:
                     detail = getattr(exc, "detail", None)
                     if isinstance(detail, dict) and detail.get("code"):
-                        pending.append({
+                        return "pending", {
                             "path": path,
                             "ok": False,
                             "code": detail["code"],
                             "error": str(exc),
                             "confirmation": detail.get("confirmation"),
-                        })
-                    else:
-                        failures.append({"path": path, "ok": False, "error": str(exc)})
+                        }
+                    return "failure", {"path": path, "ok": False, "error": str(exc)}
                 except (worktree_ops.WorktreeBusyError, worktree_ops.WorktreeOpError) as exc:
-                    failures.append({"path": path, "ok": False, "error": str(exc)})
+                    return "failure", {"path": path, "ok": False, "error": str(exc)}
+
+            jobs = [
+                (
+                    path,
+                    token_map.get(
+                        os.path.normcase(str(Path(path).expanduser().resolve())),
+                        "",
+                    ),
+                )
+                for path in paths
+            ]
+            if len(jobs) > 1:
+                with ThreadPoolExecutor(
+                    max_workers=min(8, len(jobs)),
+                    thread_name_prefix="worktree-preflight",
+                ) as pool:
+                    outcomes = list(pool.map(preflight_one, jobs))
+            else:
+                outcomes = [preflight_one(jobs[0])] if jobs else []
+
+            for kind, payload in outcomes:
+                if kind == "prepared":
+                    prepared.append(payload)
+                elif kind == "pending":
+                    pending.append(payload)
+                else:
+                    failures.append(payload)
 
             if pending:
                 raise HTTPException(409, {
@@ -4946,11 +5035,27 @@ def register(app, connect):
                     "failures": failures,
                 })
 
+            audit = None
+            repo_key = None
+            if prepared:
+                try:
+                    repo_key = _repo_key(base)
+                    head = _head(base)
+                    audit = (head["branch"], head["sha"], _ref_snapshot(base))
+                except GitError:
+                    audit = None
+                    repo_key = None
             results = list(failures)
             for path, target, worktree, token in prepared:
                 try:
                     job = _start_worktree_delete_prepared(
-                        base, target, worktree, body.force, token,
+                        base,
+                        target,
+                        worktree,
+                        body.force,
+                        token,
+                        audit=audit,
+                        repo_key=repo_key,
                     )
                     results.append({"path": path, "ok": True, "job": job})
                 except HTTPException as exc:

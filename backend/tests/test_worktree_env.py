@@ -269,6 +269,93 @@ def test_repair_windows_access_grants_via_codex_sandbox(tmp_path, monkeypatch):
     assert "PC\\desktop" in captured["args"][-1]
 
 
+def test_removal_confirmation_repairs_denied_path_and_rehashes(tmp_path, monkeypatch):
+    tree = tmp_path / "wt"
+    cache = tree / ".pytest_cache"
+    cache.mkdir(parents=True)
+    (cache / "README.md").write_text("cache", encoding="utf-8")
+    issues = {
+        "uncommitted": [],
+        "untracked": [],
+        "ignored": [".pytest_cache/"],
+    }
+    original_hash = worktree_env._hash_removal_path
+    attempts = {"count": 0}
+
+    def flaky_hash(hasher, root, relative, **kwargs):
+        if relative.rstrip("/") == ".pytest_cache":
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise PermissionError(
+                    13,
+                    "拒绝访问",
+                    str(Path(root) / relative.rstrip("/")),
+                )
+        return original_hash(hasher, root, relative, **kwargs)
+
+    repaired = []
+
+    def fake_repair(path, worktree=None):
+        repaired.append((Path(path).resolve(), Path(worktree).resolve()))
+        return True
+
+    monkeypatch.setattr(worktree_env, "_hash_removal_path", flaky_hash)
+    monkeypatch.setattr(worktree_env, "repair_windows_access", fake_repair)
+
+    confirmation = worktree_env.removal_confirmation(tree, issues)
+
+    assert attempts["count"] == 2
+    assert repaired == [(cache.resolve(), tree.resolve())]
+    assert confirmation["scope"] == {
+        "untracked": [],
+        "ignored": [".pytest_cache/"],
+    }
+    assert confirmation["count"] == 1
+    assert tree.is_dir()
+
+    monkeypatch.setattr(worktree_env, "_hash_removal_path", original_hash)
+    baseline = worktree_env.removal_confirmation(tree, issues)
+    assert confirmation["token"] == baseline["token"]
+    assert confirmation["message"] == baseline["message"]
+
+
+def test_removal_confirmation_reports_actionable_error_when_repair_fails(
+    tmp_path, monkeypatch,
+):
+    tree = tmp_path / "wt"
+    cache = tree / ".pytest_cache"
+    cache.mkdir(parents=True)
+    (cache / "README.md").write_text("cache", encoding="utf-8")
+    issues = {
+        "uncommitted": [],
+        "untracked": [],
+        "ignored": [".pytest_cache/"],
+    }
+
+    def always_denied(_hasher, root, relative, **_kwargs):
+        raise PermissionError(13, "拒绝访问", str(Path(root) / relative.rstrip("/")))
+
+    repaired = []
+
+    def failed_repair(path, worktree=None):
+        repaired.append((Path(path).resolve(), Path(worktree).resolve()))
+        return False
+
+    monkeypatch.setattr(worktree_env, "_hash_removal_path", always_denied)
+    monkeypatch.setattr(worktree_env, "repair_windows_access", failed_repair)
+
+    with pytest.raises(worktree_env.WorktreeRemovalError) as caught:
+        worktree_env.removal_confirmation(tree, issues)
+
+    message = str(caught.value)
+    assert ".pytest_cache" in message
+    assert "Codex 沙箱" in message
+    assert "未删除任何内容" in message
+    assert "重试" in message
+    assert repaired == [(cache.resolve(), tree.resolve())]
+    assert cache.is_dir()
+
+
 def test_remove_python_caches_retries_after_acl_repair(repository, tmp_path, monkeypatch):
     repo = repository
     target = tmp_path / "topic-cache-acl"

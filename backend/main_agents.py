@@ -1,6 +1,7 @@
 """Requirement-bound main-agent sessions with selectable API and CLI executors."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -9070,7 +9071,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
     @router.post("/main-agents/cleanup/worktrees")
     def batch_cleanup_worktrees(body: BatchWorktreeCleanupRequest):
         slots = [None] * len(body.items)
-        prepared = []
+        candidates = []
         pending = []
         for index, item in enumerate(body.items):
             base_item = {
@@ -9090,11 +9091,54 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                 message = exc.detail if isinstance(exc.detail, str) else "工作树清除失败"
                 slots[index] = {**base_item, "ok": False, "error": message}
                 continue
+            candidates.append((index, item, spec))
+
+        snapshots: dict[str, list[dict] | None] = {}
+        for _, _, spec in candidates:
+            root = spec["root"]
+            if root in snapshots:
+                continue
             try:
-                _preflight_cleanup_spec(spec, item.confirmation_token)
+                base = git_tree._repo(root)
+                snapshots[root] = git_tree._worktrees(base, include_status=False)
+            except (git_tree.GitError, OSError):
+                snapshots[root] = None
+
+        def cleanup_state(spec: dict) -> dict | None:
+            rows = snapshots.get(spec["root"])
+            if rows is None:
+                return None
+            target_key = worktree_ops.path_key(spec["target"])
+            entry = next(
+                (
+                    row for row in rows
+                    if row.get("path")
+                    and worktree_ops.path_key(row["path"]) == target_key
+                ),
+                None,
+            )
+            return worktree_ops.build_worktree_state(
+                spec["root"],
+                spec["target"],
+                entry,
+            )
+
+        def preflight_one(entry):
+            index, item, spec = entry
+            base_item = {
+                "agent_id": item.agent_id,
+                "worktree_path": item.worktree_path,
+                "branch": item.branch,
+            }
+            try:
+                _preflight_cleanup_spec(
+                    spec,
+                    item.confirmation_token,
+                    state=cleanup_state(spec),
+                )
             except worktree_ops.WorktreeConfirmationRequired as exc:
                 detail = exc.to_detail()
-                slots[index] = {
+                return index, "pending", {
                     **base_item,
                     "ok": True,
                     "requires_confirmation": True,
@@ -9102,19 +9146,34 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                     "error": str(exc),
                     "confirmation": detail["confirmation"],
                 }
-                pending.append(slots[index])
             except worktree_ops.WorktreeBusyError as exc:
-                slots[index] = {**base_item, "ok": False, "error": str(exc)}
+                return index, "failure", {**base_item, "ok": False, "error": str(exc)}
             except worktree_ops.WorktreeOpError as exc:
-                slots[index] = {**base_item, "ok": False, "error": str(exc)}
-            else:
-                slots[index] = {
-                    **base_item,
-                    "ok": True,
-                    "requires_confirmation": False,
-                    "job": None,
-                }
-                prepared.append((index, item, spec))
+                return index, "failure", {**base_item, "ok": False, "error": str(exc)}
+            return index, "prepared", {
+                **base_item,
+                "ok": True,
+                "requires_confirmation": False,
+                "job": None,
+            }
+
+        if len(candidates) > 1:
+            with ThreadPoolExecutor(
+                max_workers=min(8, len(candidates)),
+                thread_name_prefix="cleanup-preflight",
+            ) as pool:
+                outcomes = list(pool.map(preflight_one, candidates))
+        else:
+            outcomes = [preflight_one(candidates[0])] if candidates else []
+
+        candidates_by_index = {entry[0]: entry for entry in candidates}
+        ready = []
+        for index, kind, payload in outcomes:
+            slots[index] = payload
+            if kind == "pending":
+                pending.append(payload)
+            elif kind == "prepared":
+                ready.append(candidates_by_index[index])
 
         if body.dry_run:
             return {
@@ -9134,7 +9193,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                 "failures": [item for item in slots if item and not item["ok"]],
             })
 
-        for index, item, spec in prepared:
+        for index, item, spec in ready:
             base_item = {
                 "agent_id": item.agent_id,
                 "worktree_path": item.worktree_path,
@@ -9440,7 +9499,12 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                 ) from exc
         return validate_state
 
-    def _preflight_cleanup_spec(spec: dict, confirmation_token: str = ""):
+    def _preflight_cleanup_spec(
+        spec: dict,
+        confirmation_token: str = "",
+        *,
+        state: dict | None = None,
+    ):
         return worktree_ops.preflight_worktree_delete(
             repo=spec["root"],
             worktree_path=spec["target"],
@@ -9448,6 +9512,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             expected_branch=spec["branch"],
             require_clean_operation=False,
             validate_state=_cleanup_state_validator(spec),
+            state=state,
         )
 
     def _delete_workspace_target(spec: dict, confirmation_token: str = "") -> dict:
