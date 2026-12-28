@@ -5,6 +5,7 @@ if (-not (Test-Path -LiteralPath $exe)) { throw "Desktop executable not found: $
 if (Get-Process FlowPilot -ErrorAction SilentlyContinue) { throw 'An existing FlowPilot process is running; close it yourself before the isolated desktop check.' }
 $taskRoot = Join-Path $project '.s0-native'
 $testDir = Join-Path $taskRoot ('smoke-' + [Guid]::NewGuid().ToString('N'))
+$dbPath = Join-Path $testDir 'isolated.sqlite3'
 New-Item -ItemType Directory -Path $testDir | Out-Null
 $app = $null
 try {
@@ -12,7 +13,7 @@ try {
     $info.FileName = $exe
     $info.WorkingDirectory = $project
     $info.UseShellExecute = $false
-    $info.EnvironmentVariables['FLOWPILOT_DB'] = Join-Path $testDir 'isolated.sqlite3'
+    $info.EnvironmentVariables['FLOWPILOT_DB'] = $dbPath
     $info.EnvironmentVariables['WEBVIEW2_USER_DATA_FOLDER'] = Join-Path $testDir 'webview'
     $info.EnvironmentVariables.Remove('FLOWPILOT_PREVIEW')
     $info.EnvironmentVariables['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS'] = '--remote-debugging-port=0 --remote-debugging-address=127.0.0.1'
@@ -43,6 +44,7 @@ try {
         if ($timer.Elapsed.TotalSeconds -gt 10) { throw 'Isolated server is still listening.' }
         Start-Sleep -Milliseconds 250
     } while ($true)
+    if (Test-Path -LiteralPath ($dbPath + '.instance.json')) { throw 'Isolated server left a stale instance record.' }
     Write-Host 'PASS: native WebView2 UI, project creation, local API, single instance and server shutdown.'
 } finally {
     if ($app) {

@@ -1,6 +1,7 @@
 """Keep descendants in a private job/group even after the launcher exits."""
 from contextlib import contextmanager
 from dataclasses import dataclass
+import ctypes
 import os
 import signal
 import subprocess
@@ -31,14 +32,69 @@ class ManagedRunResult:
 
 
 if os.name == "nt":
-    import ctypes
-    from ctypes.wintypes import DWORD, HANDLE
+    from ctypes.wintypes import BOOL, DWORD, FILETIME, HANDLE
 
     _win = ctypes.WinDLL("kernel32", use_last_error=True)
     _win.CreateJobObjectW.restype = HANDLE
     _win.CreateToolhelp32Snapshot.restype = HANDLE
     _win.OpenThread.restype = HANDLE
+    _win.OpenProcess.restype = HANDLE
+    _win.OpenProcess.argtypes = [DWORD, BOOL, DWORD]
+    _win.CloseHandle.argtypes = [HANDLE]
+    _win.AssignProcessToJobObject.argtypes = [HANDLE, HANDLE]
+    _win.TerminateJobObject.argtypes = [HANDLE, DWORD]
+    _win.GetExitCodeProcess.argtypes = [HANDLE, ctypes.POINTER(DWORD)]
+    _win.TerminateProcess.argtypes = [HANDLE, DWORD]
+    _win.GetProcessTimes.argtypes = [
+        HANDLE,
+        ctypes.POINTER(FILETIME),
+        ctypes.POINTER(FILETIME),
+        ctypes.POINTER(FILETIME),
+        ctypes.POINTER(FILETIME),
+    ]
     _CREATE_SUSPENDED = 0x00000004
+    _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9
+    _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+    _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    _PROCESS_SYNCHRONIZE = 0x00100000
+    _PROCESS_TERMINATE = 0x0001
+    _STILL_ACTIVE = 259
+
+    class _JobBasicLimitInformation(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_longlong),
+            ("PerJobUserTimeLimit", ctypes.c_longlong),
+            ("LimitFlags", DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", DWORD),
+            ("SchedulingClass", DWORD),
+        ]
+
+    class _IoCounters(ctypes.Structure):
+        _fields_ = [
+            (name, ctypes.c_ulonglong)
+            for name in (
+                "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+                "ReadTransferCount", "WriteTransferCount", "OtherTransferCount",
+            )
+        ]
+
+    class _JobExtendedLimitInformation(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _JobBasicLimitInformation),
+            ("IoInfo", _IoCounters),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    _win.SetInformationJobObject.argtypes = [
+        HANDLE, DWORD, ctypes.c_void_p, DWORD,
+    ]
 
     class _ThreadEntry(ctypes.Structure):
         _fields_ = [(name, DWORD) for name in (
@@ -67,6 +123,255 @@ if os.name == "nt":
                 _win.CloseHandle(thread)
         finally:
             _win.CloseHandle(snapshot)
+
+
+_LOCK = threading.RLock()
+_TRACKED_PROCESSES: list[subprocess.Popen] = []
+_RUNTIME_JOB = None  # Windows job handle shared by every child of this backend.
+_RUNTIME_JOB_CLOSED = False
+_POPEN_PATCHED = False
+_INTERNAL_SKIP = threading.local()
+
+
+def _process_start_marker_from_handle(handle) -> int:
+    if os.name != "nt" or not handle:
+        return 0
+    try:
+        creation = FILETIME()
+        exit_time = FILETIME()
+        kernel = FILETIME()
+        user = FILETIME()
+        if not _win.GetProcessTimes(
+            handle,
+            ctypes.byref(creation),
+            ctypes.byref(exit_time),
+            ctypes.byref(kernel),
+            ctypes.byref(user),
+        ):
+            return 0
+        return (int(creation.dwHighDateTime) << 32) | int(creation.dwLowDateTime)
+    except Exception:
+        return 0
+
+
+def process_start_marker(pid: int | None) -> int:
+    """Return a stable identity marker for a live process, or 0 when unknown."""
+    if not pid or int(pid) <= 0:
+        return 0
+    if os.name == "nt":
+        handle = _win.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return 0
+        try:
+            return _process_start_marker_from_handle(handle)
+        finally:
+            _win.CloseHandle(handle)
+    try:
+        stat = open(f"/proc/{int(pid)}/stat", encoding="utf-8", errors="replace").read()
+        fields = stat.rsplit(")", 1)[1].split()
+        return int(fields[19])  # starttime (field 22 overall)
+    except Exception:
+        return 0
+
+
+def is_process_alive(pid: int | None, expected_marker: int = 0) -> bool | None:
+    """Check process liveness, rejecting a different process that reused the PID."""
+    if not pid or int(pid) <= 0:
+        return False
+    pid = int(pid)
+    if os.name == "nt":
+        handle = _win.OpenProcess(
+            _PROCESS_QUERY_LIMITED_INFORMATION | _PROCESS_SYNCHRONIZE, False, pid,
+        )
+        if not handle:
+            error = ctypes.get_last_error()
+            if error == 5:  # ERROR_ACCESS_DENIED: cannot inspect, keep uncertain.
+                return None
+            return False
+        try:
+            exit_code = DWORD(0)
+            if not _win.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return None
+            if int(exit_code.value) != _STILL_ACTIVE:
+                return False
+            if expected_marker:
+                actual = _process_start_marker_from_handle(handle)
+                if actual and int(actual) != int(expected_marker):
+                    return False
+            return True
+        finally:
+            _win.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except OSError as error:
+        import errno
+        if error.errno == errno.ESRCH:
+            return False
+        if error.errno == errno.EPERM:
+            return True
+        return None
+    except Exception:
+        return None
+    if expected_marker:
+        actual = process_start_marker(pid)
+        if actual and int(actual) != int(expected_marker):
+            return False
+    return True
+
+
+def terminate_process_tree(
+    pid: int | None,
+    *,
+    expected_marker: int = 0,
+    timeout: float = 2.0,
+) -> bool:
+    """Terminate one verified process tree and wait briefly for it to disappear."""
+    if not pid or int(pid) <= 0:
+        return True
+    pid = int(pid)
+    if is_process_alive(pid, expected_marker) is False:
+        return True
+    if os.name == "nt":
+        _INTERNAL_SKIP.active = True
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                timeout=max(1.0, timeout),
+                check=False,
+            )
+        except Exception:
+            pass
+        finally:
+            _INTERNAL_SKIP.active = False
+        if is_process_alive(pid, expected_marker) is True:
+            handle = _win.OpenProcess(_PROCESS_TERMINATE, False, pid)
+            if handle:
+                try:
+                    _win.TerminateProcess(handle, 1)
+                finally:
+                    _win.CloseHandle(handle)
+    else:
+        try:
+            os.killpg(os.getpgid(pid), signal.SIGKILL)
+        except Exception:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except Exception:
+                pass
+    deadline = time.monotonic() + max(0.1, timeout)
+    while time.monotonic() < deadline:
+        if is_process_alive(pid, expected_marker) is False:
+            return True
+        time.sleep(0.05)
+    return is_process_alive(pid, expected_marker) is False
+
+
+def install_process_job() -> bool:
+    """Route all children spawned by this process into one kill-on-close job."""
+    global _RUNTIME_JOB, _RUNTIME_JOB_CLOSED, _POPEN_PATCHED
+    with _LOCK:
+        if _RUNTIME_JOB is not None:
+            return True
+        _RUNTIME_JOB_CLOSED = False
+        if os.name == "nt":
+            raw_job = _win.CreateJobObjectW(None, None)
+            if not raw_job:
+                return False
+            job = HANDLE(raw_job)
+            info = _JobExtendedLimitInformation()
+            info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            ok = _win.SetInformationJobObject(
+                job,
+                _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                ctypes.byref(info),
+                ctypes.sizeof(info),
+            )
+            if not ok:
+                _win.CloseHandle(job)
+                return False
+            _RUNTIME_JOB = job
+        if not _POPEN_PATCHED:
+            original_init = subprocess.Popen.__init__
+
+            def patched_init(self, *args, **kwargs):
+                original_init(self, *args, **kwargs)
+                _track_spawned_process(self)
+
+            subprocess.Popen.__init__ = patched_init
+            _POPEN_PATCHED = True
+        return True
+
+
+def _track_spawned_process(proc: subprocess.Popen) -> None:
+    if getattr(_INTERNAL_SKIP, "active", False):
+        return
+    kill_now = False
+    with _LOCK:
+        if _RUNTIME_JOB_CLOSED:
+            kill_now = True
+        else:
+            _TRACKED_PROCESSES[:] = [p for p in _TRACKED_PROCESSES if p.poll() is None]
+            _TRACKED_PROCESSES.append(proc)
+            if os.name == "nt" and _RUNTIME_JOB is not None:
+                try:
+                    _win.AssignProcessToJobObject(
+                        _RUNTIME_JOB, HANDLE(int(proc._handle)),
+                    )
+                except Exception:
+                    pass
+    if kill_now:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def runtime_job_closed() -> bool:
+    with _LOCK:
+        return _RUNTIME_JOB_CLOSED
+
+
+def terminate_all_children(timeout: float = 2.0) -> bool:
+    """Kill every process spawned by this backend (including nested jobs)."""
+    global _RUNTIME_JOB, _RUNTIME_JOB_CLOSED
+    deadline = time.monotonic() + max(0.0, timeout)
+    with _LOCK:
+        job = _RUNTIME_JOB
+        _RUNTIME_JOB = None
+        _RUNTIME_JOB_CLOSED = True
+        procs = [p for p in _TRACKED_PROCESSES if p.poll() is None]
+        _TRACKED_PROCESSES.clear()
+    if os.name == "nt" and job is not None:
+        # Closing a kill-on-close job terminates direct and nested job members.
+        try:
+            _win.CloseHandle(job)
+        except Exception:
+            pass
+    for proc in procs:
+        if proc.poll() is not None:
+            continue
+        try:
+            terminate_process_tree(
+                proc.pid,
+                timeout=max(0.1, deadline - time.monotonic()),
+            )
+        except Exception:
+            pass
+    all_dead = True
+    for proc in procs:
+        try:
+            proc.wait(timeout=max(0.02, deadline - time.monotonic()))
+        except Exception:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                all_dead = False
+    return all_dead
 
 
 @contextmanager

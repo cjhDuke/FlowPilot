@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import secrets
 import sqlite3
 import sys
 import threading
@@ -29,6 +30,9 @@ import conversations
 import memory
 import workbench
 import runtime_isolation
+import runtime_instance
+import desktop_control
+import process_tree
 import sqlite_runtime
 import git_tree
 import git_agent
@@ -400,12 +404,45 @@ def create_app(database, *, start_auto_sync=False):
         finally:
             if auto_sync is not None:
                 auto_sync.stop()
+            shutdown_runtime(_app)
+
+    def shutdown_runtime(target_app):
+        target_app.state.shutting_down = True
+        wb_scheduler = getattr(target_app.state, "workbench_scheduler", None)
+        if wb_scheduler is not None:
+            try:
+                wb_scheduler.shutdown(timeout=2.5)
+            except Exception:
+                import logging
+                logging.getLogger(__name__).exception(
+                    "Failed to shut down workbench scheduler"
+                )
+        for attr in ("scheduler_workers", "run_workers"):
+            executor = getattr(target_app.state, attr, None)
+            if executor is not None:
+                try:
+                    executor.shutdown(wait=False, cancel_futures=True)
+                except Exception:
+                    pass
+        try:
+            process_tree.terminate_all_children(timeout=1.5)
+        except Exception:
+            pass
+        runtime_instance.release_database_instance(
+            getattr(target_app.state, "database_instance", None)
+        )
 
     app = FastAPI(title="FlowPilot", version="0.4", lifespan=lifespan)
     app.state.connect = connect
     app.state.database = database
     app.state.run_workers = ThreadPoolExecutor(max_workers=MAX_WORKERS)
     app.state.github_auto_sync = auto_sync
+    app.state.database_instance = None
+    app.state.request_desktop_shutdown = None
+    app.state.shutting_down = False
+    control_token = os.environ.get("FLOWPILOT_DESKTOP_CONTROL_TOKEN", "").strip()
+    if control_token:
+        desktop_control.register(app, connect, database, control_token)
     conversations.register(app, connect)
     memory.register(app, connect)
     kanban.register(app, connect)
@@ -1167,5 +1204,20 @@ def app_factory():
         "0", "false", "off", "no",
     }
     database = runtime_isolation.resolve_app_database()
+    if os.environ.get("FLOWPILOT_RUNTIME_JOB") == "1":
+        process_tree.install_process_job()
+    control_token = os.environ.get("FLOWPILOT_DESKTOP_CONTROL_TOKEN", "").strip()
+    if not control_token:
+        control_token = secrets.token_urlsafe(24)
+    instance = runtime_instance.acquire_database_instance(
+        database,
+        control_token=control_token,
+    )
+    try:
+        app = create_app(database, start_auto_sync=enabled)
+    except BaseException:
+        runtime_instance.release_database_instance(instance)
+        raise
+    app.state.database_instance = instance
     print(f"[FlowPilot] 启动数据库 (Database): {database}", file=sys.stderr, flush=True)
-    return create_app(database, start_auto_sync=enabled)
+    return app
