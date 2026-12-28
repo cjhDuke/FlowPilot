@@ -80,6 +80,10 @@ npm ci
 # 浏览器开发：打开终端输出的地址
 .\scripts\dev.ps1
 
+# GitHub 同步验收样例（独立数据库、关闭自动同步）
+.\scripts\dev.ps1 -GithubSyncDemo restore
+.\scripts\dev.ps1 -GithubSyncDemo error
+
 # 修改工作台或协作流图源码后构建
 npm run build
 

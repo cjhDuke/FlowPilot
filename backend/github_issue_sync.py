@@ -17,6 +17,15 @@ def _now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _error_message(error):
+    detail = getattr(error, "detail", None)
+    if isinstance(detail, dict):
+        message = detail.get("message") or detail.get("code")
+        if message:
+            return str(message)
+    return str(error).strip() or error.__class__.__name__
+
+
 def interval_seconds(value, default=DEFAULT_INTERVAL_SECONDS):
     try:
         seconds = float(value)
@@ -63,7 +72,7 @@ class GithubIssueAutoSync:
             result = kanban.sync_github_board(self.connect, require_github=False)
         except Exception as error:
             with self._state_lock:
-                self._last_error = str(error) or error.__class__.__name__
+                self._last_error = _error_message(error)
             return None
         if result is None:
             with self._state_lock:

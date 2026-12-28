@@ -34,6 +34,7 @@ import git_tree
 import git_agent
 import github_issues
 import github_issue_sync
+import github_sync_demo
 import github_pr
 import kanban
 import panorama
@@ -378,7 +379,8 @@ def create_app(database, *, start_auto_sync=False):
                     conn.execute("UPDATE step SET status='SKIPPED',error='运行已中断' WHERE run=? AND status='PENDING'", (run_id,))
                     conn.execute("UPDATE run SET status='INTERRUPTED' WHERE id=?", (run_id,))
     auto_sync = None
-    if start_auto_sync:
+    demo_mode = github_sync_demo.configured_mode()
+    if start_auto_sync and not demo_mode:
         auto_sync = github_issue_sync.GithubIssueAutoSync(
             connect,
             interval=github_issue_sync.interval_seconds(
@@ -407,6 +409,7 @@ def create_app(database, *, start_auto_sync=False):
     conversations.register(app, connect)
     memory.register(app, connect)
     kanban.register(app, connect)
+    github_sync_demo.install(connect, ROOT)
     panorama.register(app, connect, model_session, provider_error)
 
     @app.get("/api/kanban/github/auto-sync")
