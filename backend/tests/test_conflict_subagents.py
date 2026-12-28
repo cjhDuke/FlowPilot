@@ -145,6 +145,52 @@ def test_conflict_subtask_status_and_events_sync_to_chat(tmp_path):
     assert event_data["task_id"] == "task-1"
 
 
+def test_conflict_subtask_detail_returns_only_its_trace(tmp_path):
+    conn = _database(tmp_path)
+    parent_id = "conflict:conflict-session"
+    conn.execute(
+        "INSERT INTO wb_main_agent_task("
+        "id,agent_id,title,task_type,instruction,scope,permission,executor_kind,"
+        "executor_id,executor_name,status,result,created,updated,finished"
+        ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            "task-detail", parent_id, "核对调用方", "code_research",
+            "只读检查调用方", "backend", "readonly", "cli", "codex", "Codex",
+            "done", "调用方检查完成", "2026-01-01T00:00:00Z",
+            "2026-01-01T00:01:00Z", "2026-01-01T00:01:00Z",
+        ),
+    )
+    main_agents._record_harness_event(lambda: conn, {
+        "id": "task-detail-command",
+        "agent_id": parent_id,
+        "task_id": "task-detail",
+        "actor": "sub_agent",
+        "kind": "command",
+        "title": "运行定向测试",
+        "detail": "pytest -q backend/tests/test_conflict_subagents.py",
+    })
+    main_agents._record_harness_event(lambda: conn, {
+        "id": "other-task-command",
+        "agent_id": parent_id,
+        "task_id": "task-other",
+        "actor": "sub_agent",
+        "kind": "command",
+        "title": "其他子任务",
+        "detail": "pytest -q",
+    })
+    conn.commit()
+
+    detail = conflict_agent._session_task_detail(conn, "conflict-session", "task-detail")
+
+    assert detail["task"]["id"] == "task-detail"
+    assert detail["task"]["instruction"] == "只读检查调用方"
+    assert detail["task"]["result"] == "调用方检查完成"
+    assert [event["id"] for event in detail["events"]] == ["task-detail-command"]
+    assert detail["events"][0]["data"]["task_id"] == "task-detail"
+    assert detail["more"] is False
+    assert conflict_agent._session_task_detail(conn, "conflict-session", "missing") is None
+
+
 def test_finished_conflict_turn_closes_unfinished_children(tmp_path):
     conn = _database(tmp_path)
     parent_id = "conflict:conflict-session"

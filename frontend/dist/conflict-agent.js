@@ -391,7 +391,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
   const h = React.createElement
   const {useEffect, useRef, useState} = React
   const {Button} = glass
-  const ConflictChat = createConflictChat(React, glass)
+  const ConflictChat = createConflictChat(React, glass, request)
   const ConflictTestTriage = createConflictTestTriage(React, Button)
   const GitHubPR = githubRequest
     ? createGitHubPR(React, glass, githubRequest, Choice)

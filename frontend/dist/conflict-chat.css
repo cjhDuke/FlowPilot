@@ -7,10 +7,6 @@
 .ca-subtasks { display: grid; gap: 8px; margin: 10px 0 }
 .ca-subtasks .ma-subtask-event { width: 100%; margin: 0 }
 .ca-subtask-error { margin: 6px 10px 8px; color: #a33737; font-size: 12px; white-space: pre-wrap }
-.ca-chat-log { flex-shrink: 0; margin-block: 0; font-size: 13px }
-.ca-chat-log summary { cursor: pointer }
-.ca-chat-log .ca-event { margin-top: 6px }
-
 .ca-mode, .ca-mode label, .ca-progress-head {
   display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
 }
@@ -156,7 +152,6 @@
 .ca-chat .ma-message-assistant { background: #f4f7fc; border: none }
 .ca-chat .ma-message-head { margin-bottom: 4px }
 .ca-chat .ma-message-body { font-size: 14px; line-height: 1.65 }
-.ca-chat .ca-chat-log { flex-shrink: 0; margin-top: 4px }
 .ca-chat .ca-retry { border-top: 1px solid #e9eef5 }
 .ca-chat .ca-retry > summary { color: #255bad }
 @media(max-width: 760px) {
@@ -994,5 +989,98 @@
   font-size: 12px;
   overflow-wrap: anywhere;
 }
+.ca-thread .ca-process {
+  flex: none;
+  min-width: 0;
+  margin: 2px 0;
+  padding: 0;
+  border-left: 2px solid var(--ca-line-strong);
+  color: var(--ca-muted);
+  font-size: 12px;
+}
+.ca-thread .ca-process > summary {
+  padding: 6px 12px;
+  color: var(--ca-muted);
+  font-weight: 550;
+}
+.ca-thread .ca-process[open] {
+  padding-bottom: 4px;
+}
+.ca-thread .ca-process .ca-action {
+  margin: 2px 10px 4px 18px;
+}
 .ca-action summary { cursor: pointer }
 .ca-action pre { white-space: pre-wrap; max-height: 240px; overflow: auto }
+
+.ca-subtasks button.ma-subtask-event-main { cursor: pointer }
+.ca-subtasks button.ma-subtask-event-main:hover { background: rgba(89, 132, 194, .07) }
+.ca-subtasks button.ma-subtask-event-main:focus-visible {
+  outline: 2px solid rgba(37, 99, 235, .58);
+  outline-offset: -2px;
+}
+
+.ca-child-chat .ca-child-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  padding: 12px 0 8px;
+  border-top: 1px solid #e0e8f1;
+}
+.ca-child-title {
+  display: flex;
+  align-items: center;
+  flex: 1 1 220px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  min-width: 0;
+}
+.ca-child-title strong {
+  min-width: 0;
+  color: var(--ca-ink);
+  font-size: 15px;
+  overflow-wrap: anywhere;
+}
+.ca-child-head .ma-task-status { margin-left: auto }
+.ca-child-chat .ma-child-meta {
+  padding: 0 0 10px;
+  border-bottom: 1px solid #e3ecfa;
+  color: var(--ca-muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.ca-child-chat .ma-messages {
+  max-height: min(52vh, 36rem);
+}
+.ca-child-chat .ca-thread .ma-message-user {
+  margin-inline: 0;
+}
+.ca-child-sync {
+  color: #42658d;
+  line-height: 1.55;
+}
+.ca-child-problem {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+  color: #a33737;
+}
+.ca-child-empty {
+  margin: 4px 12px 10px;
+  color: var(--ca-muted);
+  font-size: 13px;
+}
+.ca-child-process {
+  margin-inline: 0;
+}
+.ca-child-chat .ca-thread .ca-process {
+  margin-inline: 0;
+}
+.ca-child-chat .ma-message-assistant .ca-child-process {
+  margin-top: 8px;
+}
+@media (max-width: 760px) {
+  .ca-child-head .ma-task-status { margin-left: 0 }
+}
