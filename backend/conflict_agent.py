@@ -280,6 +280,8 @@ def _pr_number(value):
 
 
 def _batch_session_sort_key(row):
+    # Preserve saved pre-upgrade priorities for unfinished legacy batches only.
+    # No public action assigns a new priority; new batches use Agent ordering.
     number = _pr_number(row.get("pr_number"))
     return (
         0 if int(row.get("batch_priority") or 0) == 1 else 1,
@@ -1923,10 +1925,6 @@ class BatchCreateBody(BaseModel):
 class BatchAppendBody(BaseModel):
     pr_numbers: list[int] = []
     expected_heads: dict[int, str] | None = None
-
-
-class BatchPriorityBody(BaseModel):
-    expected_current_session_id: str
 
 
 class IntegrationBody(BaseModel):
@@ -5867,7 +5865,7 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
             except git_tree.GitError as exc:
                 raise HTTPException(422, str(exc)) from exc
             rows = conn.execute(
-                """SELECT s.*, b.status AS batch_status
+                """SELECT s.*, b.status AS batch_status, b.agent_session_id AS batch_agent_session_id
                    FROM wb_conflict_session s
                    LEFT JOIN wb_conflict_batch b ON b.id=s.batch_id
                    WHERE s.source_kind='github_pr' AND s.pr_state!='merged'
@@ -5888,6 +5886,7 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                         "lifecycle_state": session.get("lifecycle_state") or "",
                         "cleanup_state": session.get("cleanup_state") or "",
                         "batch_id": session.get("batch_id") or "",
+                        "batch_agent_session_id": session.get("batch_agent_session_id") or "",
                         "worktree_path": session.get("worktree_path") or "",
                         "delivery_pr_number": int(session.get("delivery_pr_number") or 0),
                         "waiting_reason": session.get("waiting_reason") or "",
@@ -5991,10 +5990,6 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
     @sub.post("/batches/{batch_id}/pulls", status_code=202)
     def append_batch_pulls(batch_id: str, body: BatchAppendBody):
         return _append_batch_pulls(batch_id, body)
-
-    @sub.post("/batches/{batch_id}/pulls/{pr_number}/priority")
-    def prioritize_batch_pull(batch_id: str, pr_number: int, body: BatchPriorityBody):
-        return _prioritize_batch_pull(batch_id, pr_number, body)
 
     @sub.delete("/batches/{batch_id}/pulls/{pr_number}")
     def remove_batch_pull(batch_id: str, pr_number: int):
@@ -6732,127 +6727,6 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
             "sessions": fresh,
             "added": added_ids,
             "session_id": batch.get("current_session_id") or "",
-        }
-
-    def _prioritize_batch_pull(batch_id: str, pr_number: int, body: BatchPriorityBody):
-        if pr_number <= 0:
-            raise HTTPException(409, "PR 编号无效或已不在当前批次中。")
-        start_target = False
-        target_id = ""
-        with connect() as conn:
-            _init(conn)
-            conn.commit()
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                batch = _dict(conn.execute(
-                    "SELECT * FROM wb_conflict_batch WHERE id=?", (batch_id,),
-                ).fetchone())
-                if not batch:
-                    raise HTTPException(404, "批次不存在。")
-                if batch.get("agent_session_id"):
-                    raise HTTPException(409, "整批合并顺序由 Agent 自主决定。")
-                if batch["status"] in ("terminated", "completed"):
-                    raise HTTPException(409, "批次已结束，不能调整处理顺序。")
-                current_id = str(batch.get("current_session_id") or "")
-                expected = str(body.expected_current_session_id or "")
-                if expected and expected != current_id:
-                    raise HTTPException(409, "当前 PR 会话已变化，请刷新批次后重试。")
-                if current_id and not conn.execute(
-                        "SELECT 1 FROM wb_conflict_session WHERE id=?", (current_id,),
-                ).fetchone():
-                    raise HTTPException(409, "批次当前 PR 会话不存在，请刷新后重试。")
-                target = _dict(conn.execute(
-                    """SELECT * FROM wb_conflict_session
-                       WHERE batch_id=? AND pr_number=?
-                       ORDER BY archived,created,id LIMIT 1""",
-                    (batch_id, pr_number),
-                ).fetchone())
-                if not target:
-                    raise HTTPException(409, "目标 PR 不在当前批次中。")
-                target_id = target["id"]
-                if target_id == current_id:
-                    raise HTTPException(409, "目标 PR 已是当前处理对象。")
-                if (
-                    target.get("source_kind") != "github_pr"
-                    or int(target.get("archived") or 0)
-                    or target.get("pr_state") == "merged"
-                    or int(target.get("turn_claimed") or 0)
-                    or target.get("repo_lock_oid")
-                    or int(target.get("repo_lock_held") or 0)
-                    or target.get("status") not in ("ready", "queued")
-                ):
-                    raise HTTPException(409, "目标 PR 当前不可设为下一个处理对象。")
-                now = _now()
-                already_prioritized = int(target.get("batch_priority") or 0) == 1
-                conn.execute(
-                    """UPDATE wb_conflict_session
-                       SET batch_priority=0,updated=?
-                       WHERE batch_id=? AND id!=? AND batch_priority!=0""",
-                    (now, batch_id, target_id),
-                )
-                if not already_prioritized:
-                    conn.execute(
-                        "UPDATE wb_conflict_session SET batch_priority=1,updated=? WHERE id=?",
-                        (now, target_id),
-                    )
-                _normalize_batch_order(
-                    conn, batch_id, current_session_id=current_id,
-                )
-                if not already_prioritized:
-                    _add_event(
-                        conn, target_id, "progress", "已设为下一个处理",
-                        "当前 PR 完成后将优先处理此 PR。", commit=False,
-                    )
-                if not current_id and batch["status"] in (
-                        "processing", "queued", "watching"):
-                    conn.execute(
-                        "UPDATE wb_conflict_session SET batch_priority=0,updated=? WHERE id=?",
-                        (now, target_id),
-                    )
-                    conn.execute(
-                        """UPDATE wb_conflict_batch
-                           SET status='processing',current_session_id=?,last_error='',updated=?
-                           WHERE id=?""",
-                        (target_id, now, batch_id),
-                    )
-                    current_id = target_id
-                    start_target = True
-                conn.commit()
-            except Exception:
-                if conn.in_transaction:
-                    conn.rollback()
-                raise
-        if start_target:
-            with connect() as conn:
-                target_session = _session(conn, target_id)
-            _schedule_batch(
-                target_id,
-                RunBody(
-                    instruction=batch.get("instruction") or "",
-                    cli_id=(target_session or {}).get("cli_id") or None,
-                    provider_mode=(target_session or {}).get("provider_mode") or None,
-                    provider_id=(target_session or {}).get("provider_id") or None,
-                    model=(target_session or {}).get("model"),
-                    reasoning_effort=(target_session or {}).get("reasoning_effort"),
-                ),
-            )
-        with connect() as conn:
-            session_ids = [
-                row[0] for row in conn.execute(
-                    "SELECT id FROM wb_conflict_session WHERE batch_id=? "
-                    "ORDER BY batch_order,created,id",
-                    (batch_id,),
-                ).fetchall()
-            ]
-            fresh = [_session(conn, sid) for sid in session_ids]
-            batch = _dict(conn.execute(
-                "SELECT * FROM wb_conflict_batch WHERE id=?", (batch_id,),
-            ).fetchone())
-        return {
-            "batch": batch,
-            "sessions": fresh,
-            "session_id": batch.get("current_session_id") or "",
-            "prioritized": True,
         }
 
     def _remove_batch_pull(batch_id: str, pr_number: int):
