@@ -465,7 +465,7 @@ def register(app, connect, database, lease, adapter=codex_adapter):
     workflow_templates.register(router, connect, database, wb_scheduler, token)
     conflict_agent.register(router, connect, database, wb_scheduler, lease)
     def shutdown_workbench():
-        conflict_agent.shutdown()
+        conflict_agent.shutdown(database)
         wb_scheduler.shutdown()
         wb_scheduler.wait_idle(timeout=15)
         for pool in (app.state.run_workers, scheduler_workers):

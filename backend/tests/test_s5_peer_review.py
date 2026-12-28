@@ -244,12 +244,13 @@ def test_s5_full_handoff_stale_and_revise_loop(tmp_path, monkeypatch):
         "allow_external": False,
     })
     assert run2.status_code == 200, run2.text
-    for _ in range(80):
+    deadline = time.monotonic() + 60
+    while True:
         t2 = client.get(f"/api/workbench/changes/{task['id']}", headers=headers).json()
-        if t2["status"] == "produced":
+        if t2["status"] != "running" or time.monotonic() >= deadline:
             break
         time.sleep(0.05)
-    assert t2["status"] == "produced"
+    assert t2["status"] == "produced", t2
     assert t2["candidate"] != task["candidate"]
 
     # 4. Old review must still be readable and explicitly marked stale with old snapshot

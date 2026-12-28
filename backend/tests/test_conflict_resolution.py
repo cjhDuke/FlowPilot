@@ -1931,6 +1931,33 @@ def _remote_batch_fixture(client, tmp_path, monkeypatch, numbers=(7,), head_repo
     return root, worktree, pulls, sha
 
 
+def _legacy_batch(client, *, json):
+    """Exercise the saved pre-batch format without re-enabling it for new HTTP requests."""
+    api = "/api/workbench/conflict-agents"
+    scheduler = client.app.state.workbench_scheduler
+    enqueue = scheduler.enqueue
+    pending = []
+    try:
+        scheduler.enqueue = lambda **job: pending.append(job)
+        created = client.post(api + "/batches", json=json)
+    finally:
+        scheduler.enqueue = enqueue
+    created.raise_for_status()
+    data = created.json()
+    agent = data["agent_session_id"]
+    assert agent and [job["item_id"] for job in pending] == [agent]
+    with conflict_agent._ACTIVE_LOCK:
+        conflict_agent._ACTIVE_RUNS.pop(agent)
+    with client.app.state.connect() as db:
+        db.execute("UPDATE wb_conflict_batch SET agent_session_id='',merge_mode=?,parallel_prepare=1 WHERE id=?",
+                   (json.get("merge_mode", "manual"), data["batch"]["id"]))
+        db.execute("UPDATE wb_conflict_session SET status='ready' WHERE id=?", (data["session_id"],))
+        db.commit()
+    client.post(api + "/sessions/" + data["session_id"] + "/run",
+                json={"instruction": json.get("instruction", "")}).raise_for_status()
+    return created
+
+
 def test_remote_pr_batch_creates_dedicated_worktree_and_lists_session(tmp_path_factory, monkeypatch):
     tmp_path = tmp_path_factory.mktemp("pr")
     client = _client(tmp_path)
@@ -2020,7 +2047,7 @@ def test_delete_remote_pr_cascades_and_allows_recreation_with_missing_worktree(t
     client = _client(tmp_path)
     client.app.state.workbench_scheduler.enqueue = lambda **kwargs: None
     root, _worktree, _pulls, _sha = _remote_batch_fixture(client, tmp_path, monkeypatch)
-    created = client.post("/api/workbench/conflict-agents/batches", json={
+    created = _legacy_batch(client, json={
         "repo": str(root), "pr_numbers": [7],
     })
     assert created.status_code == 202, created.text
@@ -2039,7 +2066,7 @@ def test_delete_remote_pr_cascades_and_allows_recreation_with_missing_worktree(t
         assert conn.execute("SELECT COUNT(*) FROM wb_conflict_session WHERE id=?", (session["id"],)).fetchone()[0] == 0
         for table in ("wb_conflict_message", "wb_conflict_event", "wb_conflict_triage"):
             assert conn.execute(f"SELECT COUNT(*) FROM {table} WHERE session_id=?", (session["id"],)).fetchone()[0] == 0
-    recreated = client.post("/api/workbench/conflict-agents/batches", json={
+    recreated = _legacy_batch(client, json={
         "repo": str(root), "pr_numbers": [7],
     })
     assert recreated.status_code == 202, recreated.text
@@ -2050,7 +2077,7 @@ def test_delete_archived_awaiting_acceptance_session_cleans_worktree(tmp_path, m
     client = _client(tmp_path)
     client.app.state.workbench_scheduler.enqueue = lambda **kwargs: None
     root, _worktree, _pulls, _sha = _remote_batch_fixture(client, tmp_path, monkeypatch)
-    created = client.post("/api/workbench/conflict-agents/batches", json={
+    created = _legacy_batch(client, json={
         "repo": str(root), "pr_numbers": [7],
     })
     assert created.status_code == 202, created.text
@@ -2141,7 +2168,7 @@ def test_remote_batch_stops_for_acceptance_then_advances_after_merge(tmp_path_fa
         }
 
     monkeypatch.setattr(conflict_agent.github_pr, "merge_pull", fake_merge)
-    created = client.post("/api/workbench/conflict-agents/batches", json={
+    created = _legacy_batch(client, json={
         "repo": str(root), "pr_numbers": [7, 8],
     })
     assert created.status_code == 202, created.text
@@ -2229,7 +2256,7 @@ def test_external_fork_uses_maintainer_delivery_pr_and_closes_original(tmp_path_
     monkeypatch.setattr(conflict_agent, "run_cli_harness", lambda **kwargs: SimpleNamespace(
         ok=True, text="solved", error="", status="completed",
     ))
-    created = client.post("/api/workbench/conflict-agents/batches", json={
+    created = _legacy_batch(client, json={
         "repo": str(root), "pr_numbers": [7],
     })
     assert created.status_code == 202, created.text

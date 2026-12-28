@@ -404,6 +404,9 @@ def create_app(database, *, start_auto_sync=False):
                 logging.getLogger(__name__).exception(
                     "Failed to shut down workbench"
                 )
+        elif hasattr(target_app.state, "workbench_scheduler"):
+            import conflict_agent
+            conflict_agent.shutdown(database)
         wb_scheduler = getattr(target_app.state, "workbench_scheduler", None)
         if wb_scheduler is not None:
             try:
@@ -464,9 +467,15 @@ def create_app(database, *, start_auto_sync=False):
     github_pr.register(app, connect)
     if os.environ.get("FLOWPILOT_WORKBENCH", "1") != "0":
         workbench.register(app, connect, database, run_lease)
-        if os.environ.get("FLOWPILOT_PREVIEW") == "1":
+        preview_mode = os.environ.get("FLOWPILOT_PREVIEW") == "1"
+        if preview_mode and Path(database).resolve() != (ROOT / "data" / "flowpilot.sqlite3").resolve():
             import preview_samples
             preview_samples.seed(connect, database)
+        elif os.environ.get("FLOWPILOT_DEV_SAMPLES") == "1":
+            context = runtime_isolation.discover_worktree(ROOT)
+            if context.is_linked and database == runtime_isolation.default_database_path(context):
+                import preview_samples
+                preview_samples.seed_dev_batch(connect, database)
         if os.environ.get("FLOWPILOT_LOG_SAMPLES") == "1":
             import log_export_samples
             log_export_samples.seed(connect, database)
