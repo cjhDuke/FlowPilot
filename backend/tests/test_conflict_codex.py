@@ -184,8 +184,74 @@ def test_timeout_retains_thread(invoke):
     assert result.text == MESSAGE["message"]
 
 
-def test_main_agent_unchanged(invoke):
+def test_main_agent_uses_config_warning_as_diagnostic(invoke):
     result, args = invoke(WARNING, MESSAGE, actor="main_agent", resume_session_id="existing")
-    assert not result.ok and WARNING["message"] in result.error
+    assert result.ok and result.text == MESSAGE["message"]
     assert args == ["codex", "exec", "resume", "existing", "--json", "-s",
                     "workspace-write", "--skip-git-repo-check", "-"]
+    assert any(
+        event["kind"] == "progress"
+        and event["data"].get("config_warning") is True
+        and event["detail"] == WARNING["message"]
+        for event in result.events
+    )
+    assert not any(event["kind"] == "error" for event in result.events)
+
+
+def test_subagent_completed_turn_keeps_config_warning_and_recoverable_tool_error(invoke):
+    warning = (
+        "Codex is ignoring 1 unrecognized configuration setting. "
+        "Check for typos or deprecated settings.\n"
+        "  user (config.toml): `computer_use.windows.always_allowed_app_ids` is ignored."
+    )
+    result, _ = invoke(
+        START,
+        {"type": "error", "message": warning},
+        {"type": "item.completed", "item": {
+            "id": "err-update-plan",
+            "type": "error",
+            "message": "unsupported call: update_plan",
+        }},
+        MESSAGE,
+        {"type": "turn.completed"},
+        actor="sub_agent",
+    )
+    assert result.ok and result.text == MESSAGE["message"]
+    assert result.exit_code == 0
+    assert not any(event["kind"] == "error" for event in result.events)
+    assert any(
+        event["data"].get("config_warning") is True and warning in event["detail"]
+        for event in result.events
+    )
+    assert any(
+        event["data"].get("recoverable") is True
+        and event["data"].get("tool") == "update_plan"
+        for event in result.events
+    )
+
+
+def test_other_cli_nonfatal_diagnostics_keep_completed_result(invoke):
+    result, _ = invoke(
+        {"type": "error", "severity": "warning", "message": "optional feature unavailable"},
+        {"type": "error", "message": "unsupported call: update_plan"},
+        {
+            "type": "text",
+            "sessionID": "opencode-session",
+            "part": {"type": "text", "text": "OpenCode 完成"},
+        },
+        {
+            "type": "step_finish",
+            "sessionID": "opencode-session",
+            "part": {"type": "step-finish", "tokens": {"input": 1, "output": 1}},
+        },
+        actor="sub_agent",
+        executor="opencode",
+    )
+    assert result.ok and result.text == "OpenCode 完成"
+    assert not any(event["kind"] == "error" for event in result.events)
+    assert any(event["data"].get("severity") == "warning" for event in result.events)
+    assert any(
+        event["data"].get("recoverable") is True
+        and event["data"].get("tool") == "update_plan"
+        for event in result.events
+    )

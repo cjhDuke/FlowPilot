@@ -1,6 +1,8 @@
 import json
+import io
 import threading
 import sqlite3
+from contextlib import nullcontext
 from types import SimpleNamespace
 from time import monotonic, sleep
 
@@ -35,7 +37,7 @@ def setup_session(tmp_path, monkeypatch, executor="codex"):
 
 
 def wait_for_status(client, path, status):
-    deadline = monotonic() + 5
+    deadline = monotonic() + 10
     while monotonic() < deadline:
         detail = client.get(path).json()
         if detail["status"] == status:
@@ -814,7 +816,9 @@ def test_restart_retains_pending_inputs_in_order(tmp_path, monkeypatch):
         )
     main_agents.register(APIRouter(), connect, str(tmp_path / "main-agents.sqlite3"), scheduler)
     detail = client.get(path).json()
-    assert detail["status"] == "error"
+    assert detail["status"] == "waiting"
+    assert detail["run_status"] == "uncertain"
+    assert "状态不确定" in detail["last_error"]
     assert len(detail["pending_messages"]) == 2
 
     calls = []
@@ -828,6 +832,125 @@ def test_restart_retains_pending_inputs_in_order(tmp_path, monkeypatch):
     detail = wait_for_status(client, path, "waiting")
     assert calls == ["重启前的补充", "重启前的第二条补充", "重启后的新消息"]
     assert not detail["pending_messages"]
+
+
+def test_restart_uncertain_queue_keeps_subtasks_and_write_lock(
+    tmp_path, monkeypatch,
+):
+    client, _ = setup_session(tmp_path, monkeypatch)
+    connect = client.app.state.connect
+    scheduler = client.app.state.workbench_scheduler
+    _insert_subtask(connect, "task-uncertain-keep", "running")
+    with connect() as conn:
+        conn.execute(
+            """
+            UPDATE wb_main_agent
+            SET status='running', run_status='running', queue_id='q_uncertain'
+            WHERE id='agent'
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO wb_queue(
+                id, kind, item_id, attempt_id, repository_id, exclusive_write,
+                status, wait_reason, lease, cancel_reliable, created, summary, error, request_id
+            ) VALUES(
+                'q_uncertain', 'main_agent', 'agent', 'm', 'repo_uncertain', 1,
+                'uncertain', '', 'old_lease', 1, '2026-12-26T00:00:00+00:00',
+                '重启状态不确定', '原进程状态未知', ''
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO wb_main_agent_followup(id, agent_id, content, created) "
+            "VALUES('uncertain-followup', 'agent', '继续等待', '2026-12-26T00:00:00+00:00')"
+        )
+        conn.commit()
+
+    main_agents.register(APIRouter(), connect, str(tmp_path / "main-agents.sqlite3"), scheduler)
+
+    with connect() as conn:
+        session = conn.execute(
+            "SELECT status, run_status FROM wb_main_agent WHERE id='agent'"
+        ).fetchone()
+        task = conn.execute(
+            "SELECT status FROM wb_main_agent_task WHERE id='task-uncertain-keep'"
+        ).fetchone()
+        pending = conn.execute(
+            "SELECT COUNT(*) FROM wb_main_agent_followup WHERE agent_id='agent'"
+        ).fetchone()[0]
+        events = [
+            json.loads(row["metadata"] or "{}").get("event")
+            for row in conn.execute(
+                "SELECT metadata FROM wb_main_agent_message "
+                "WHERE agent_id='agent' AND role='system'"
+            ).fetchall()
+        ]
+        assert main_agents.reconcile_stale_subtasks(conn, "agent") == 0
+    assert session["status"] == "running"
+    assert session["run_status"] == "uncertain"
+    assert task["status"] == "running"
+    assert pending == 1
+    assert "run_error" not in events
+
+    blocked = scheduler.enqueue(
+        kind="change",
+        item_id="blocked-write",
+        repository_id="repo_uncertain",
+        runner=lambda: None,
+        exclusive_write=True,
+    )
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT status, wait_reason FROM wb_queue WHERE id=?",
+            (blocked["id"],),
+        ).fetchone()
+    assert row["status"] == "queued"
+    assert "无法确认停止" in row["wait_reason"]
+
+
+def test_missing_main_agent_runner_is_rebound_after_restart(tmp_path, monkeypatch):
+    client, path = setup_session(tmp_path, monkeypatch)
+    connect = client.app.state.connect
+    scheduler = client.app.state.workbench_scheduler
+    calls = []
+
+    def run_turn(**kwargs):
+        calls.append(kwargs["user_input"])
+        return {"reply": "恢复完成", "external_session_id": "thread-rebound"}
+
+    monkeypatch.setattr(codex_main_agent, "run_turn", run_turn)
+    with connect() as conn:
+        conn.execute(
+            """
+            UPDATE wb_main_agent
+            SET status='queued', run_status='queued', queue_id='q_rebind'
+            WHERE id='agent'
+            """
+        )
+        conn.execute(
+            "INSERT INTO wb_main_agent_followup(id, agent_id, content, created) "
+            "VALUES('rebind-message', 'agent', '重启后恢复执行', '2026-12-26T00:00:00+00:00')"
+        )
+        conn.execute(
+            """
+            INSERT INTO wb_queue(
+                id, kind, item_id, attempt_id, repository_id, exclusive_write,
+                status, wait_reason, lease, cancel_reliable, created, summary, error, request_id
+            ) VALUES(
+                'q_rebind', 'main_agent', 'agent', 'rebind-message', 'main-agent', 0,
+                'queued', '', 'old_lease', 1, '2026-12-26T00:00:00+00:00',
+                '重启恢复', '', ''
+            )
+            """
+        )
+        conn.commit()
+
+    main_agents.register(APIRouter(), connect, str(tmp_path / "main-agents.sqlite3"), scheduler)
+    wait_for_queue_status(connect, "q_rebind", "completed")
+    detail = wait_for_status(client, path, "waiting")
+    assert calls == ["重启后恢复执行"]
+    assert detail["run_status"] == "completed"
 
 
 def test_followup_while_busy_keeps_active_queue_id(tmp_path, monkeypatch):
@@ -1438,6 +1561,89 @@ def test_run_subtask_uses_configured_timeout(tmp_path, monkeypatch):
             "SELECT status FROM wb_main_agent_task WHERE id='task-timeout-env'",
         ).fetchone()
     assert task["status"] == "done"
+
+
+def test_subtask_completes_with_codex_warning_and_recoverable_tool_error(
+    tmp_path, monkeypatch,
+):
+    client, _ = setup_session(tmp_path, monkeypatch)
+    connect = client.app.state.connect
+    task_id = "task-codex-diagnostic-done"
+    _insert_subtask(connect, task_id, "queued")
+    raw_lines = [
+        {"type": "thread.started", "thread_id": "thread-sub"},
+        {"type": "error", "message": (
+            "Codex is ignoring 1 unrecognized configuration setting. "
+            "Check for typos or deprecated settings.\n"
+            "  user (config.toml): `computer_use.windows.always_allowed_app_ids` is ignored."
+        )},
+        {"type": "item.completed", "item": {
+            "id": "err-plan",
+            "type": "error",
+            "message": "unsupported call: update_plan",
+        }},
+        {"type": "item.completed", "item": {
+            "id": "msg-done",
+            "type": "agent_message",
+            "text": "子任务完整结论",
+        }},
+        {"type": "turn.completed"},
+    ]
+    stdout_text = "\n".join(json.dumps(item, ensure_ascii=False) for item in raw_lines) + "\n"
+    stderr_text = (
+        "Codex is ignoring 1 unrecognized configuration setting. "
+        "Check for typos or deprecated settings.\n"
+        "  user (config.toml): `computer_use.windows.always_allowed_app_ids` is ignored.\n"
+    )
+
+    class FakeProcess:
+        stdin = io.BytesIO()
+        stdout = io.BytesIO(stdout_text.encode("utf-8"))
+        stderr = io.BytesIO(stderr_text.encode("utf-8"))
+        pid = 12345
+        returncode = 0
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(
+        cli_agents,
+        "codex_adapter",
+        SimpleNamespace(executable=lambda: "codex"),
+    )
+    monkeypatch.setattr(cli_agents.shutil, "which", lambda _name: "codex")
+    monkeypatch.setattr(
+        cli_agents,
+        "managed_process",
+        lambda *args, **kwargs: nullcontext(FakeProcess()),
+    )
+
+    main_agents._run_subtask(connect, "agent", task_id)
+
+    with connect() as conn:
+        task = conn.execute(
+            "SELECT status, result, error FROM wb_main_agent_task WHERE id=?",
+            (task_id,),
+        ).fetchone()
+        events = [
+            json.loads(row["data"] or "{}")
+            for row in conn.execute(
+                "SELECT data FROM wb_main_agent_event "
+                "WHERE agent_id='agent' AND task_id=? ORDER BY rowid",
+                (task_id,),
+            ).fetchall()
+        ]
+    assert task["status"] == "done"
+    assert task["result"] == "子任务完整结论"
+    assert task["error"] == ""
+    assert any(item.get("config_warning") is True for item in events)
+    assert any(
+        item.get("recoverable") is True and item.get("tool") == "update_plan"
+        for item in events
+    )
 
 
 def test_wait_for_task_rows_yields_to_pending_steer_message(tmp_path, monkeypatch):

@@ -421,6 +421,29 @@ function commandActivitySummary(command) {
   return '运行终端命令'
 }
 
+const ACTIVITY_ACTIONS = {
+  read_file: '读取文件', list_files: '浏览目录', search_code: '搜索代码', run_command: '运行命令',
+  write_file: '写入文件', apply_patch: '修改文件', delegate_task: '派发子任务',
+  wait_tasks: '等待子任务', list_tasks: '查看任务进度', update_context_notes: '更新会话笔记',
+}
+
+export function describeActivity(event = {}) {
+  const data = event?.data || {}
+  const args = data.args || {}
+  const tool = data.tool || data.name
+  if (data.diagnostic) {
+    return [event.title || (data.recoverable ? '可恢复工具错误' : 'CLI 诊断'), tool]
+      .filter(Boolean)
+      .map(value => String(value).slice(0, 64))
+      .join(' · ')
+  }
+  const command = data.command || args.command
+  if (command) return commandActivitySummary(command)
+  const target = args.title || args.path || args.query
+  const label = ACTIVITY_ACTIONS[tool] || (tool ? '调用工具' : event.title)
+  return [label, target && String(target).slice(0, 64)].filter(Boolean).join(' · ')
+}
+
 function compactSubtaskSummary(value) {
   const text = String(value || '').replace(/\s+/g, ' ').trim()
   return text.length > 120 ? `${text.slice(0, 119)}…` : text
@@ -847,6 +870,9 @@ const RUN_STATUS = {
   cancelled: {label: '已取消', tone: 'idle'},
   timeout: {label: '已超时', tone: 'error'},
   failed: {label: '失败', tone: 'error'},
+  blocked: {label: '执行已中断', tone: 'busy'},
+  uncertain: {label: '状态待确认', tone: 'busy'},
+  cancel_uncertain: {label: '取消状态待确认', tone: 'busy'},
 }
 
 export function mergeSelectedAgent(list, detail) {
@@ -874,6 +900,9 @@ export function runStatusOf(agent) {
   if (queueStatus && !QUEUE_BUSY_STATUSES.has(queueStatus) && ['queued', 'running'].includes(runStatus)) {
     if (queueStatus === 'completed') return RUN_STATUS.completed
     if (['cancelled', 'stopped_dispatch'].includes(queueStatus)) return RUN_STATUS.cancelled
+    if (queueStatus === 'interrupted') return RUN_STATUS.blocked
+    if (queueStatus === 'uncertain') return RUN_STATUS.uncertain
+    if (queueStatus === 'cancel_uncertain') return RUN_STATUS.cancel_uncertain
     return RUN_STATUS.failed
   }
   if ((queueStatus === 'running' || status === 'running') && (!runStatus || ['idle', 'queued'].includes(runStatus))) return RUN_STATUS.running
@@ -888,9 +917,18 @@ const QUEUE_TERMINAL_VIEW = {
   cancelled: {key: 'cancelled', label: '已取消', tone: 'idle', hint: ''},
   stopped_dispatch: {key: 'cancelled', label: '已取消', tone: 'idle', hint: ''},
   failed: {key: 'error', label: '执行失败', tone: 'error', hint: ''},
-  interrupted: {key: 'error', label: '执行失败', tone: 'error', hint: ''},
-  uncertain: {key: 'error', label: '执行失败', tone: 'error', hint: ''},
-  cancel_uncertain: {key: 'error', label: '执行失败', tone: 'error', hint: ''},
+  interrupted: {
+    key: 'blocked', label: '已中断 · 待处理', tone: 'busy', busy: true,
+    hint: '服务重启导致执行中断；子任务保留，取消后可重新发送',
+  },
+  uncertain: {
+    key: 'uncertain', label: '状态待确认', tone: 'busy', busy: true,
+    hint: '原进程状态不确定；保留写锁与子任务',
+  },
+  cancel_uncertain: {
+    key: 'cancel_uncertain', label: '取消状态待确认', tone: 'busy', busy: true,
+    hint: '无法确认原进程已退出；保留写锁与子任务',
+  },
 }
 
 export function activityOf(agent) {
@@ -901,7 +939,8 @@ export function activityOf(agent) {
     return {key: 'cancelling', busy: true, cancelling: true, label: '取消中', tone: 'busy', hint: '正在取消执行'}
   }
   if (queueStatus && QUEUE_TERMINAL_VIEW[queueStatus] && ['queued', 'running'].includes(status)) {
-    return {...QUEUE_TERMINAL_VIEW[queueStatus], busy: false, cancelling: false}
+    const view = QUEUE_TERMINAL_VIEW[queueStatus]
+    return {...view, busy: Boolean(view.busy), cancelling: false}
   }
   if (queueStatus === 'running' || status === 'running' || (status === 'queued' && RUNNING_PHASES.has(runStatus))) {
     return {key: 'running', busy: true, cancelling: false, label: '执行中', tone: 'busy', hint: '主 Agent 正在处理任务'}
@@ -1645,23 +1684,6 @@ export function createMainAgents(React, glass, Choice) {
                 item.is_executable && h('span', {className: 'ma-deliverable-exec-tag'}, '可执行'),
                 h('span', {className: 'ma-deliverable-tag'}, statusKind))))
         })))
-  }
-
-  const actions = {
-    read_file: '读取文件', list_files: '浏览目录', search_code: '搜索代码', run_command: '运行命令',
-    write_file: '写入文件', apply_patch: '修改文件', delegate_task: '派发子任务',
-    wait_tasks: '等待子任务', list_tasks: '查看任务进度', update_context_notes: '更新会话笔记',
-  }
-
-  function describeActivity(event) {
-    const data = event.data || {}
-    const args = data.args || {}
-    const tool = data.tool || data.name
-    const command = data.command || args.command
-    if (command) return commandActivitySummary(command)
-    const target = args.title || args.path || args.query
-    const label = actions[tool] || (tool ? '调用工具' : event.title)
-    return [label, target && String(target).slice(0, 64)].filter(Boolean).join(' · ')
   }
 
   function formatOutputValue(value) {

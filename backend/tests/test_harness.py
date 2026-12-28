@@ -1311,3 +1311,116 @@ def test_cli_harness_streams_non_codex_structured_commands_and_images(tmp_path, 
     serialized = json.dumps(result.events, ensure_ascii=False)
     assert "base64" not in serialized
     assert "A" * 128 not in serialized
+
+
+def test_cli_harness_subagent_keeps_codex_warning_and_recoverable_tool_error(
+    tmp_path, monkeypatch,
+):
+    _root, worktree, _branch = repo_with_worktree(tmp_path)
+    raw_lines = [
+        json.dumps({"type": "thread.started", "thread_id": "thread-warning"}),
+        json.dumps({"type": "item.completed", "item": {
+            "id": "err-plan",
+            "type": "error",
+            "message": "unsupported call: update_plan",
+        }}),
+        json.dumps({"type": "item.completed", "item": {
+            "id": "msg-1",
+            "type": "agent_message",
+            "text": "已完成调研并返回完整结果",
+        }}, ensure_ascii=False),
+        json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}),
+    ]
+    raw_stdout = "\n".join(raw_lines)
+    stderr_lines = [
+        "Codex is ignoring 1 unrecognized configuration setting. Check for typos or deprecated settings.",
+        "  user (config.toml): `computer_use.windows.always_allowed_app_ids` is ignored.",
+    ]
+    parsed = cli_agents.parse_codex_output(raw_stdout)
+
+    def fake_execute(*args, **kwargs):
+        for line in raw_lines:
+            kwargs["on_output"]("stdout", line)
+        for line in stderr_lines:
+            kwargs["on_output"]("stderr", line)
+        return {
+            "ok": True,
+            "exit_code": 0,
+            "stdout": parsed["text"],
+            "text": parsed["text"],
+            "raw_stdout": raw_stdout,
+            "stderr": "\n".join(stderr_lines) + "\n",
+            "structured": True,
+            "structured_events": parsed["events"],
+            "usage": parsed["usage"],
+            "external_session_id": parsed["session_id"],
+        }
+
+    monkeypatch.setattr(cli_agents, "execute_cli_agent", fake_execute)
+    result = run_cli_harness(
+        agent_id="agent-sub",
+        task_id="task-sub",
+        turn_message_id="turn-sub",
+        actor="sub_agent",
+        executor_id="codex",
+        prompt="调研",
+        worktree_path=str(worktree),
+    )
+
+    assert result.ok is True
+    assert result.text == "已完成调研并返回完整结果"
+    assert not any(event["kind"] == "error" for event in result.events)
+    assert any(
+        event["kind"] == "progress"
+        and event["data"].get("config_warning") is True
+        and "computer_use.windows.always_allowed_app_ids" in event["detail"]
+        for event in result.events
+    )
+    assert any(
+        event["kind"] == "progress"
+        and event["data"].get("recoverable") is True
+        and event["data"].get("tool") == "update_plan"
+        for event in result.events
+    )
+
+
+def test_cli_harness_subagent_missing_result_fails_even_with_zero_exit(
+    tmp_path, monkeypatch,
+):
+    _root, worktree, _branch = repo_with_worktree(tmp_path)
+    raw_lines = [
+        json.dumps({"type": "thread.started", "thread_id": "thread-empty"}),
+        json.dumps({"type": "turn.completed"}),
+    ]
+    raw_stdout = "\n".join(raw_lines)
+    parsed = cli_agents.parse_codex_output(raw_stdout)
+
+    def fake_execute(*args, **kwargs):
+        for line in raw_lines:
+            kwargs["on_output"]("stdout", line)
+        return {
+            "ok": True,
+            "exit_code": 0,
+            "stdout": "",
+            "text": "",
+            "raw_stdout": raw_stdout,
+            "stderr": "",
+            "structured": True,
+            "structured_events": parsed["events"],
+            "external_session_id": parsed["session_id"],
+        }
+
+    monkeypatch.setattr(cli_agents, "execute_cli_agent", fake_execute)
+    result = run_cli_harness(
+        agent_id="agent-sub",
+        task_id="task-sub",
+        turn_message_id="turn-sub",
+        actor="sub_agent",
+        executor_id="codex",
+        prompt="调研",
+        worktree_path=str(worktree),
+    )
+
+    assert result.ok is False
+    assert result.status == "failed"
+    assert "最终结果" in result.error

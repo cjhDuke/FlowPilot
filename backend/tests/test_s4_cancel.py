@@ -167,7 +167,7 @@ def test_dead_uncertain_process_releases_blocked_task(sched, test_db):
         new_row = conn.execute(
             "SELECT status FROM wb_queue WHERE id=?", (result["id"],)
         ).fetchone()
-    assert old_row["status"] == "failed"
+    assert old_row["status"] == "interrupted"
     assert "已确认原进程退出，自动解除同仓库阻塞" in old_row["error"]
     assert old_row["lease"] == ""
     assert new_row["status"] == "completed"
@@ -223,7 +223,7 @@ def test_alive_uncertain_process_releases_task_after_exit(sched, test_db):
             row = conn.execute(
                 "SELECT status FROM wb_queue WHERE id='q_old_alive'"
             ).fetchone()
-        assert row[0] == "failed"
+            assert row[0] == "interrupted"
     finally:
         if old_process.poll() is None:
             old_process.terminate()
