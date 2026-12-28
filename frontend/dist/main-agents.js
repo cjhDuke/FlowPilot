@@ -282,6 +282,7 @@ const STATUS = {
   timeout: {label: '已超时', tone: 'error'},
   done: {label: '已完成', tone: 'ready'},
   failed: {label: '失败', tone: 'error'},
+  blocked: {label: '冲突阻塞', tone: 'error'},
 }
 
 export function statusOf(agent) {
@@ -2858,7 +2859,6 @@ export function createMainAgents(React, glass, Choice) {
       pendingTraceRef.current = ''
       setTraceId(pendingTrace)
       setTreeOpen(true)
-      changeView('conversation')
       loadDetail(selectedId)
       loadDraftAttachments(selectedId)
       refreshCleanupJob(selectedId)
@@ -3978,17 +3978,15 @@ export function createMainAgents(React, glass, Choice) {
     }
     const activeTasks = rosterTasks.filter(task => ['running', 'queued'].includes(task.status))
     const sessionHead = h('header', {className:'ma-session-head'},
-      view === 'collab'
-        ? null
-        : selected
-          ? h('div', {className:'ma-session-title'},
-              h('h2', {title:selected.requirement_title},selected.requirement_title),
-              h('div', {className:'ma-session-meta'},h(StatusBadge, {agent:selected,archived}),
-                h('span', {title:selected.worktree_path}, selected.branch),
-                selected.executor_kind && h('span', {title:executorSummary(selected)}, executorSummary(selected))))
-          : h('div', {className:'ma-session-title'},
-              h('h2', null, '协作工作台'),
-              h('div', {className:'ma-session-meta'}, h('span', null, '查看全部主 Agent 的协作关系'))),
+      selected
+        ? h('div', {className:'ma-session-title'},
+            h('h2', {title:selected.requirement_title},selected.requirement_title),
+            h('div', {className:'ma-session-meta'},h(StatusBadge, {agent:selected,archived}),
+              h('span', {title:selected.worktree_path}, selected.branch),
+              selected.executor_kind && h('span', {title:executorSummary(selected)}, executorSummary(selected))))
+        : h('div', {className:'ma-session-title'},
+            h('h2', null, '协作工作台'),
+            h('div', {className:'ma-session-meta'}, h('span', null, '查看全部主 Agent 的协作关系'))),
       h('div', {className:'ma-session-tools'},
         selected && !archived && h('button', {
           type: 'button', className: 'ma-icon-btn ma-side-chat-toggle', 'aria-label': '侧边聊天',
@@ -4015,6 +4013,7 @@ export function createMainAgents(React, glass, Choice) {
             h(Button, {type: 'button', size: 'sm', disabled: oneClickRunning, onClick: () => toggleRebind()}, rebindOpen ? '收起换绑' : '换绑 Worktree'),
             h(Button, {type: 'button', size: 'sm', variant: 'outline', disabled: deleteBusy, onClick: () => deleteSession(false)}, '删除会话'))),
         h(SegmentedControl, {
+          key: viewSwitchItems.map(item => item.value).join('|'),
           className:'ma-view-switch',size:'md',
           items: viewSwitchItems,
           value:view,onValueChange:changeView,'aria-label':'主 Agent 页面',

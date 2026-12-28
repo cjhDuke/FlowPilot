@@ -49,13 +49,21 @@ const routeFixture = {
   ratings: [],
 }
 
+const secondAgent = {
+  ...agent,
+  id: 'synthetic-switch-second',
+  requirement_title: '左侧会话直达合成用例',
+  branch: 'fixture/layout-switch-second',
+}
+
 async function mockMainAgentApi(page) {
   const detailRequests = []
+  const sessions = new Map([[agent.id, agent], [secondAgent.id, secondAgent]])
   await page.route('**/api/workbench/**', async route => {
     const url = new URL(route.request().url())
     const path = url.pathname.replace(/^\/api\/workbench/, '')
     const json = body => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) })
-    if (path === '/main-agents') return json({items: [agent]})
+    if (path === '/main-agents') return json({items: [agent, secondAgent]})
     if (path === '/main-agents/executors') {
       return json({
         api: [],
@@ -69,14 +77,15 @@ async function mockMainAgentApi(page) {
         }],
       })
     }
-    if (path === `/main-agents/${agent.id}/timeline`) {
+    if (/^\/main-agents\/[^/]+\/timeline$/.test(path)) {
       return json({messages: [], events: [], tasks: [], task_states: {}, cursor: '', more: false})
     }
-    if (path === `/main-agents/${agent.id}/attachments`) return json({attachments: []})
-    if (path === `/main-agents/${agent.id}/workspace/cleanup`) return json({active: null, latest: null})
-    if (path === `/main-agents/${agent.id}`) {
+    if (/^\/main-agents\/[^/]+\/attachments$/.test(path)) return json({attachments: []})
+    if (/^\/main-agents\/[^/]+\/workspace\/cleanup$/.test(path)) return json({active: null, latest: null})
+    const sessionMatch = path.match(/^\/main-agents\/([^/]+)$/)
+    if (sessionMatch) {
       detailRequests.push(path)
-      return json({session: agent})
+      return json({session: sessions.get(decodeURIComponent(sessionMatch[1])) || agent})
     }
     if (path === '/conflict-agents/sessions') return json({sessions: []})
     if (path === '/overview') return json({})
@@ -113,8 +122,9 @@ async function layoutSnapshot(page) {
       : null
     return {
       view: document.querySelector('.ma-page')?.className || '',
-      head: rect('.ma-session-head'),
+      roster: rect('.ma-roster'),
       workspace: rect('.ma-workspace'),
+      head: rect('.ma-session-head'),
       title: rect('.ma-session-title'),
       titleCount: document.querySelectorAll('.ma-view-collab .ma-session-title').length,
       headPaddingLeft: parseFloat(headStyle?.paddingLeft || '0'),
@@ -132,6 +142,7 @@ async function layoutSnapshot(page) {
         }
       }),
       thumb: rect('.ma-view-switch .lg-segmented-thumb'),
+      node: rect('.ma-collab-stage .react-flow__node'),
     }
   })
 }
@@ -284,13 +295,8 @@ async function checkSwitch() {
       await page.waitForTimeout(700)
       const conversation = await layoutSnapshot(page)
       const collab = await switchTo(page, '协作工作台', 'collab')
-      assertCollabStable(conversation, collab, `${width}px 协作工作台`)
-      assert.equal(collab.title, null)
-      assert.equal(collab.titleCount, 0)
-      assert.ok(
-        collab.workspace.y < conversation.workspace.y,
-        `${width}px 协作工作台未获得更多垂直空间：${conversation.workspace.y} -> ${collab.workspace.y}`,
-      )
+      assertStable(conversation, collab, `${width}px 协作工作台`)
+      assert.ok(collab.roster && collab.roster.width > 0 && collab.roster.height > 0, `${width}px 协作工作台应保留左侧会话列表`)
       assert.ok(Math.abs(collab.collabToolbar.x - collab.head.x - collab.headPaddingLeft) <= 0.75)
       assert.ok(
         Math.abs(
@@ -333,6 +339,41 @@ async function checkSwitch() {
 
     await page.setViewportSize({width: 1280, height: 780})
     await page.waitForTimeout(700)
+    await page.locator('.ma-view-switch').getByRole('radio', {name: '协作工作台'}).click()
+    await page.waitForFunction(() => document.querySelector('.ma-page')?.classList.contains('ma-view-collab'))
+    await page.locator('.cf-toolbar').waitFor()
+    await page.waitForTimeout(600)
+    const beforeLeave = await layoutSnapshot(page)
+    await page.getByText('Git 树', {exact: true}).first().click()
+    await page.waitForTimeout(500)
+    await page.getByText('主 Agent', {exact: true}).first().click()
+    await page.waitForFunction(() => document.querySelector('.ma-page')?.classList.contains('ma-view-collab'))
+    await page.locator('.cf-toolbar').waitFor()
+    await page.waitForTimeout(900)
+    const returned = await layoutSnapshot(page)
+    assert.ok(returned.view.includes('ma-view-collab'), '返回主 Agent 后应保持协作工作台视图')
+    assert.ok(returned.roster && returned.roster.width > 100, '返回后应保留左侧会话列表')
+    assertStable(beforeLeave, returned, '从其他页面返回协作工作台')
+    assert.ok(
+      returned.node
+      && returned.node.x >= returned.workspace.x - 2
+      && returned.node.x + returned.node.width <= returned.workspace.x + returned.workspace.width + 2
+      && returned.node.y >= returned.workspace.y - 2
+      && returned.node.y + returned.node.height <= returned.workspace.y + returned.workspace.height + 2,
+      '返回协作工作台后画布应重新适配到可见区域',
+    )
+    await page.locator('.ma-agent-item')
+      .filter({hasText: secondAgent.requirement_title})
+      .locator('.ma-agent-open')
+      .click()
+    await page.waitForFunction(() => document.querySelector('.ma-page')?.classList.contains('ma-view-conversation'))
+    await page.waitForTimeout(500)
+    assert.equal(
+      (await page.locator('.ma-session-title h2').textContent()).trim(),
+      secondAgent.requirement_title,
+      '点击左侧会话应进入对应对话',
+    )
+    await page.waitForTimeout(300)
     await page.getByText('Agent 规则', {exact: true}).first().click()
     const ruleTabs = page.locator('.mar-tabs-segmented')
     await ruleTabs.waitFor()

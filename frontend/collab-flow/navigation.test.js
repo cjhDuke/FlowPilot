@@ -14,7 +14,7 @@ function installedEdge() {
   ].find(path => path && existsSync(path)) || ''
 }
 
-test('协作工作台聚焦、对话与返回保留原总览', async t => {
+test('协作工作台复选框筛选、空态与聚焦拖拽保持', async t => {
   const edgePath = installedEdge()
   const browser = await chromium.launch(edgePath ? { executablePath: edgePath } : { channel: 'msedge' })
   t.after(() => browser.close())
@@ -35,17 +35,32 @@ test('协作工作台聚焦、对话与返回保留原总览', async t => {
     mountCollabFlow(document.querySelector('#root'), {
       mainAgents: [
         { id: 'a', title: '需求分析板块改进'.repeat(8), status: 'running', tasks: [{ id: 's', title: '检查' }] },
-        { id: 'b', title: '已完成需求', status: 'done' }
+        { id: 'b', title: '已完成需求', status: 'done', tasks: [{ id: 't', title: '完成项' }] }
       ],
       onOpenMainAgent: (...args) => { window.conversation = args }
     })
   })
   const button = name => page.getByRole('button', { name, exact: true })
+  const checkbox = label => page.getByRole('checkbox', { name: `按状态筛选：${label}` })
+  const mainCards = page.locator('.fw-main-agent-node')
   const card = page.locator('.fw-main-agent-node .fw-node-title').first()
-  const back = button('返回活跃总览')
-  await button('仅活跃').click()
+  const back = page.locator('.cf-back')
+  const runningFilter = checkbox('执行中')
+  const doneFilter = checkbox('已完成')
+
+  await doneFilter.waitFor()
+  assert.equal(await runningFilter.isChecked(), true)
+  assert.equal(await doneFilter.isChecked(), true)
+  assert.match(await runningFilter.locator('..').innerText(), /执行中\s*1/)
+  assert.match(await doneFilter.locator('..').innerText(), /已完成\s*1/)
+
+  await doneFilter.uncheck()
+  await page.waitForTimeout(500)
+  assert.equal(await mainCards.count(), 1)
   await button('展开子 Agent').click()
   await page.waitForTimeout(500)
+  assert.equal(await mainCards.count(), 1)
+  assert.equal(await page.locator('.fw-sub-agent-node').count(), 1)
   const initial = await card.boundingBox()
   await page.mouse.move(initial.x + 20, initial.y + 10)
   await page.mouse.down()
@@ -61,7 +76,7 @@ test('协作工作台聚焦、对话与返回保留原总览', async t => {
   await page.waitForTimeout(450)
   await back.click()
   await page.waitForTimeout(400)
-  assert.equal(await button('仅活跃').getAttribute('aria-pressed'), 'true')
+  assert.equal(await checkbox('已完成').isChecked(), false)
   assert.equal(await button('收起子 Agent').getAttribute('aria-pressed'), 'true')
   assert.ok(Math.abs((await card.boundingBox()).x - moved.x) < 2)
   await card.click()
@@ -80,5 +95,45 @@ test('协作工作台聚焦、对话与返回保留原总览', async t => {
   assert.ok(await back.isVisible())
   await page.keyboard.press('Escape')
   await button('收起子 Agent').waitFor()
+
+  const filterLayout = await page.evaluate(() => {
+    const rect = element => {
+      const box = element.getBoundingClientRect()
+      return { left: box.left, right: box.right, top: box.top, bottom: box.bottom }
+    }
+    const checks = [...document.querySelectorAll('.cf-status-check')]
+    return {
+      viewport: window.innerWidth,
+      scrollWidth: document.documentElement.scrollWidth,
+      toolbar: rect(document.querySelector('.cf-toolbar')),
+      left: rect(document.querySelector('.cf-top-left')),
+      right: rect(document.querySelector('.cf-top-right')),
+      checks: checks.map(element => ({
+        ...rect(element),
+        overflow: element.scrollWidth - element.clientWidth,
+      })),
+    }
+  })
+  assert.ok(filterLayout.scrollWidth <= filterLayout.viewport)
+  assert.ok(filterLayout.toolbar.left >= 0 && filterLayout.toolbar.right <= filterLayout.viewport + 1)
+  assert.equal(filterLayout.checks.length, 7)
+  assert.ok(filterLayout.checks.every(box =>
+    box.left >= 0 && box.right <= filterLayout.viewport + 1 && box.overflow <= 1))
+  const pillsSeparate = filterLayout.left.right <= filterLayout.right.left + 1
+    || filterLayout.right.right <= filterLayout.left.left + 1
+    || filterLayout.left.bottom <= filterLayout.right.top + 1
+    || filterLayout.right.bottom <= filterLayout.left.top + 1
+  assert.ok(pillsSeparate)
+
+  await checkbox('执行中').uncheck()
+  await page.locator('.cf-empty-card').waitFor()
+  assert.equal(await page.locator('.cf-empty-title').textContent(), '当前筛选条件下暂无对话')
+  assert.equal(await mainCards.count(), 0)
+  await button('显示全部状态').click()
+  await page.waitForTimeout(500)
+  assert.equal(await checkbox('执行中').isChecked(), true)
+  assert.equal(await checkbox('已完成').isChecked(), true)
+  assert.equal(await mainCards.count(), 2)
+  assert.equal(await page.locator('.fw-sub-agent-node').count(), 2)
   assert.deepEqual(errors, [])
 })

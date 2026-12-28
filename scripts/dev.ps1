@@ -4,6 +4,7 @@
     [string]$Database = "",
     [switch]$CliSamples,
     [switch]$UiMotionSamples,
+    [switch]$CollabSamples,
     [string]$GithubSyncDemo = "",
     [switch]$DryRun
 )
@@ -55,6 +56,10 @@ if ($CliSamples) {
 if ($UiMotionSamples) {
     if ($Database) { throw 'UI motion samples require a new isolated database.' }
     $Database = Join-Path $repoRoot ("data\worktrees\ui-motion-samples-" + [guid]::NewGuid().ToString('N') + ".sqlite3")
+}
+if ($CollabSamples) {
+    if ($Database) { throw '协作工作台样例需要新的隔离数据库。' }
+    $Database = Join-Path $repoRoot ("data\worktrees\collab-samples-" + [guid]::NewGuid().ToString('N') + ".sqlite3")
 }
 if (-not [string]::IsNullOrWhiteSpace($Database)) {
     $resolverArgs += @("--database", $Database)
@@ -118,6 +123,12 @@ if ($UiMotionSamples) {
     & $python -B -X utf8 (Join-Path $PSScriptRoot 'ui_motion_samples.py') --seed $dbPath
     if ($LASTEXITCODE) { throw 'Could not initialize isolated UI motion samples.' }
     Write-Host "UI 动效验收样例：已写入合成需求、主 Agent、子任务与冲突会话（隔离数据库）。" -ForegroundColor Magenta
+}
+if ($CollabSamples) {
+    $env:FLOWPILOT_GITHUB_AUTO_SYNC = "0"
+    Write-Host "协作工作台验收样例：待办 / 待合并 / 失败 / 冲突 / 已完成 / 空闲（独立数据库）" -ForegroundColor Magenta
+    & $python -I -B -X utf8 (Join-Path $PSScriptRoot 'collab_samples.py') --seed $dbPath
+    if ($LASTEXITCODE) { throw 'Could not initialize isolated collaboration workbench samples.' }
 }
 if ($demoMode) {
     $env:FLOWPILOT_GITHUB_SYNC_DEMO = $demoMode
