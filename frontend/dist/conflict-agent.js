@@ -423,6 +423,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
     const pullRequest = useRef(0)
     const [pullRepoLabel, setPullRepoLabel] = useState('')
     const [selectedPulls, setSelectedPulls] = useState([])
+    const [picker, setPicker] = useState(null)
     const [pullError, setPullError] = useState('')
     const [pullBusy, setPullBusy] = useState(false)
     const [repoLock, setRepoLock] = useState(null)
@@ -505,6 +506,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
         if (followBatch && next && next !== value.id) return load(next, reveal)
         revealResult.current = reveal
         setDetail(value)
+        setPicker(prev => prev?.batchId === value.batch?.id ? prev : null)
         setSelectedId(value.id)
         setPanel('')
         setActor('')
@@ -533,6 +535,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
     }
     useEffect(() => {
       currentRepo.current = pullRepo
+      setPicker(null)
       setPulls([])
       setPullRepoLabel('')
       setSelectedPulls([])
@@ -780,7 +783,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
     const startBatch = async () => {
       const instruction = batchInstruction.trim()
       const fromInstruction = !selectedPulls.length && !!instruction
-      if (!pullRepo || currentRepo.current !== pullRepo
+      if (current || !pullRepo || currentRepo.current !== pullRepo
         || (!selectedPulls.length && !watchNewPrs && !fromInstruction) || batchBusy || pullBusy) return
       if (!autoTest || !autoPush) {
         setError('批量处理前请开启自动测试与自动提交推送。')
@@ -847,35 +850,30 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       }
     }
     const appendSelectedToBatch = async () => {
-      const target = detail?.batch
-      if (!target || target.status === 'terminated' || !selectedPulls.length || batchBusy) return
-      const selected = selectedPulls
-        .map(number => pulls.find(pull => pull.number === number))
-        .filter(Boolean)
-      const expectedHeads = selected.every(pull => pull.head?.sha)
-        ? Object.fromEntries(selected
-          .map(pull => [pull.number, pull.head.sha]))
-        : undefined
+      const target = batch
+      if (!canAppend || !picking || !appendNumbers.length || pullBusy || pullError || batchBusy) return
+      const version = selection.current
+      const expectedHeads = Object.fromEntries(appendNumbers.map(number => [number, picker.heads[number]]))
       setBatchBusy(true)
       setError('')
       try {
         const result = await request(`/conflict-agents/batches/${encodeURIComponent(target.id)}/pulls`, {
           method: 'POST',
           body: JSON.stringify({
-            pr_numbers: [...selectedPulls],
+            pr_numbers: appendNumbers,
             expected_heads: expectedHeads,
           }),
         })
         const added = result.added?.length || 0
-        const existing = selectedPulls.length - added
-        setSelectedPulls([])
+        await refresh()
+        if (currentRepo.current !== pullRepo || version !== selection.current) return
+        const existing = appendNumbers.length - added
+        setPicker(null)
         setNotice(added
           ? `已将 ${added} 条 PR 加入当前批次${existing ? `，${existing} 条原本就在批次中` : ''}`
           : '所选 PR 已全部在当前批次中')
         setTimeout(() => setNotice(''), 5000)
-        const nextId = result.session_id || result.batch?.current_session_id || target.current_session_id || selectedId
-        if (nextId) await load(nextId, false, true)
-        await Promise.all([refresh(), refreshPulls()])
+        await load(selectedId)
       } catch (problem) {
         setError(problem.message)
       } finally {
@@ -1597,6 +1595,28 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       pullRepo && item.repo_root === pullRepo && item.batch && actions[item.batch.status]
       && item.batch.status !== 'terminated' && item.batch.current_session_id === item.id
     )
+    const current = activeBatch || (batch && actions[batch.status] && batch.status !== 'terminated'
+      && (!detail.repo_root || detail.repo_root === pullRepo) ? detail : null)
+    const canAppend = batch?.id && batch.status !== 'terminated' && pullRepo
+      && (!detail.repo_root || detail.repo_root === pullRepo)
+      && (!current || current.batch.id === batch.id)
+    const picking = canAppend && picker && picker.batchId === batch.id && picker.repo === pullRepo
+    const members = new Set(detail?.batch_summary.map(row => row.pr_number))
+    if (batch) members.add(detail.pr_number)
+    const unavailable = pull => {
+      if (members.has(pull.number) || pull.conflict_session?.batch_id === batch.id) return '已在批次'
+      if (pull.draft) return '草稿'
+      if (pull.base?.ref !== 'main') return '目标非 main'
+      if (!pull.head?.sha) return '缺少提交'
+      return ''
+    }
+    const appendNumbers = picking ? pulls.filter(pull => !unavailable(pull)
+      && picker.heads[pull.number] === pull.head.sha).map(pull => pull.number).sort((a, b) => a - b) : []
+    const openPicker = () => {
+      setPanel('')
+      setPicker({batchId: batch.id, repo: pullRepo, heads: {}})
+      return refreshPulls()
+    }
     const issue = sessions.find(item => !item.archived && item.batch && item.batch.id !== batch?.id
       && item.batch.current_session_id === item.id && ['failed', 'paused'].includes(item.batch.status))
     const prWorktree = conflictWorktreeState(detail)
@@ -1605,6 +1625,8 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
     const integrationHead = String(integration?.head_sha || '').slice(0, 12)
     const orderedSessions = conflictSessionOrder(sessions)
     const activeSessions = orderedSessions.filter(session => !session.archived)
+    const executingSessions = activeSessions.filter(item => item.status === 'running'
+      || (item.batch?.status === 'processing' && item.batch.current_session_id === item.id))
     const archivedSessions = orderedSessions.filter(session => session.archived)
     const visibleSessions = orderedSessions.filter(session => !session.archived || showArchived)
     const bulkManageableSessions = visibleSessions.filter(session => !conflictBulkDeleteBlocked(session))
@@ -1696,7 +1718,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
           pendingReview && h(Button, {
             type: 'button', size: 'sm', variant: 'filled', onClick: () => load(pendingReview.id, true),
           }, '验收 PR #' + (pendingReview.delivery_pr_number || pendingReview.pr_number)),
-          [['config', '执行器配置'], ['pulls', '远端 PR'], ['repoLock', '仓库锁']].map(([id, label]) =>
+          [['config', '执行器配置'], ...(current ? [] : [['pulls', '远端 PR']]), ['repoLock', '仓库锁']].map(([id, label]) =>
             h(Button, {key: id, type: 'button', size: 'sm',
               className: 'ca-panel-toggle' + (openPanel === id ? ' active' : ''),
               'aria-expanded': openPanel === id,
@@ -1791,7 +1813,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
             h(Button, {type: 'button', size: 'sm', variant: 'filled', onClick: saveClick}, '保存配置'),
             h(Button, {type: 'button', size: 'sm', onClick: reloadModels, disabled: refreshing || !cli},
               refreshing ? '正在读取…' : '刷新 CLI 模型'))))),
-      pullsCollapse.present && h('div', {
+      !current && pullsCollapse.present && h('div', {
         ref: pullsCollapse.ref,
         className: 'fp-jelly-collapse',
         style: pullsCollapse.exiting ? {pointerEvents: 'none'} : undefined,
@@ -1880,10 +1902,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
           ? '请在执行器配置中开启自动测试和自动提交推送。'
           : mergeMode === 'auto'
             ? '测试通过或仅有既有失败且远端允许时，将自动合并到目标分支并继续下一条。异常时暂停。'
-            : '每条 PR 测试推送后等待人工验收，确认合并后继续下一条。'),
-        activeBatch && h(Button, {type: 'button', size: 'sm', onClick: () => load(activeBatch.id)},
-          `查看当前批次 · PR #${activeBatch.pr_number} · ${conflictBatchStatusLabel(
-            activeBatch.batch.status, activeBatch.batch, activeBatch)}`))),
+            : '每条 PR 测试推送后等待人工验收，确认合并后继续下一条。'))),
       repoLockCollapse.present && h('div', {
         ref: repoLockCollapse.ref,
         className: 'fp-jelly-collapse',
@@ -1934,66 +1953,52 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
                 onClick: releaseRepoLock,
               }, '手动释放失联锁'))))),
       h('div', {className: 'ca-workspace'},
-        !!sessions.length && h('aside', {className: 'ca-sessions'},
-          h('div', {className: 'ca-session-bulk-bar'},
-            h('div', {className: 'ca-session-bulk-head'},
-              h('label', {className: 'ca-session-select-all'},
-                h('input', {
-                  type: 'checkbox',
-                  'aria-label': '全选可管理会话',
-                  checked: bulkAllSelected,
-                  'aria-checked': bulkPartiallySelected ? 'mixed' : bulkAllSelected,
-                  disabled: !bulkManageableSessions.length || bulkBusy,
-                  ref: node => { if (node) node.indeterminate = bulkPartiallySelected },
-                  onChange: event => toggleAllBulkSessions(event.target.checked),
-                }),
-                h('span', null, bulkAllSelected
-                  ? '取消全选'
-                  : `全选可管理（${bulkManageableSessions.length}）`)),
-              h('span', {className: 'ca-session-selected-count'},
-                bulkSelectedSessions.length ? `已选 ${bulkSelectedSessions.length}` : '未选择')),
-            bulkSelectedSessions.length > 0 && h('div', {className: 'ca-session-bulk-actions'},
-              h('span', {className: 'ca-session-bulk-hint'}, bulkBlockedSelected
-                ? `运行中 ${bulkBlockedSelected} 条将跳过`
-                : '运行中会话不可批量删除'),
-              h(Button, {
-                type: 'button', size: 'sm', className: 'ca-session-bulk-delete',
-                disabled: bulkBusy, onClick: bulkDeleteConversations,
-              }, bulkBusy ? '批量删除中…' : `批量删除（${bulkSelectedSessions.length}）`))),
-          activeSessions.map(session => renderSessionRow(session)),
-          h('button', {
-            type: 'button', className: 'ca-archive-toggle',
-            'aria-expanded': showArchived,
-            onClick: () => setShowArchived(value => !value),
-          }, `${showArchived ? '收起' : '展开'}已归档（${archivedSessions.length}）`),
-          archivedCollapse.present && h('div', {
-            ref: archivedCollapse.ref,
-            className: 'fp-jelly-collapse',
-            style: archivedCollapse.exiting ? {pointerEvents: 'none'} : undefined,
-          },
-            archivedSessions.map(session => renderSessionRow(session, true)))),
-        !detail && cli && h('div', {
-          className: 'ca-welcome', style: {gridColumn: sessions.length ? 'auto' : '1 / -1'},
-        },
-          h('div', null,
-            h('strong', null, sessions.length ? '选择一个合并会话' : '暂无合并会话'),
-            h('p', null, sessions.length
-              ? '从列表打开会话，查看 PR 详情和执行记录。'
-              : openPanel === 'pulls'
-                ? '选择一个远端 PR 或需求即可开始合并。'
-                : '点击上方「远端 PR」同步并选择待处理 PR。')),
-          onOpenKanban && h(Button, {
-            type: 'button', size: 'sm', onClick: onOpenKanban,
-          }, '打开需求看板')),
-        detail && h('article', {
-          className: 'ca-detail', ref: detailPane, tabIndex: -1, 'aria-busy': !!sessionPending,
-        },
+        (!!sessions.length || batch) && h('aside', {className: 'ca-sidebar'},
+          current && current.batch.id !== batch?.id && h('section', {className: 'ca-progress'},
+            h('strong', null, '当前批次 · ', conflictBatchStatusLabel(current.batch.status, current.batch, current)),
+            h(Button, {type: 'button', size: 'sm', onClick: () => load(current.id)},
+              `查看当前 PR #${current.pr_number}`)),
           batch && h('section', {className: 'ca-progress', 'aria-label': '批次进度'},
+            h('div', {className: 'ca-queue-heading'},
+              h('strong', null, current?.batch.id === batch.id ? '当前批次' : '会话所属批次'),
+              canAppend && h(Button, {
+                type: 'button', size: 'sm', variant: 'filled', 'aria-expanded': !!picking,
+                disabled: batchBusy || merging || busy || !!pendingAction || (settling && batch.status !== 'paused'),
+                onClick: picking ? () => setPicker(null) : openPicker,
+              }, picking ? '取消添加' : '添加 PR')),
+            batch.status !== 'terminated' && (!pullRepo || (detail.repo_root && detail.repo_root !== pullRepo))
+              && h('small', null, '请切换到此批次所在的项目后添加 PR。'),
+            picking && h('section', {className: 'ca-picker', 'aria-label': '添加到当前批次'},
+              h('div', {className: 'ca-queue-heading'},
+                h('strong', null, displayRepoName(pullRepo), ' · main'),
+                h(Button, {type: 'button', size: 'sm', disabled: pullBusy || batchBusy,
+                  onClick: openPicker}, pullBusy ? '同步中…' : '重新同步')),
+              pullError && h('p', {className: 'ca-error', role: 'alert'}, pullError),
+              !pullBusy && !pullError && (pulls.length
+                ? h('div', {className: 'ca-picker-list'}, pulls.map(pull => {
+                    const reason = unavailable(pull)
+                    return h('label', {key: pull.number},
+                      h('input', {type: 'checkbox', disabled: !!reason || batchBusy,
+                        checked: appendNumbers.includes(pull.number),
+                        onChange: event => {
+                          const sha = event.target.checked ? pull.head.sha : undefined
+                          setPicker(prev => ({...prev, heads: {...prev.heads, [pull.number]: sha}}))
+                        }}),
+                      h('span', null, `#${pull.number} · ${pull.title || pull.head?.ref || ''}`),
+                      reason && h('small', null, reason))
+                  }))
+                : h('small', null, '暂无开放 PR')),
+              h('small', null, appendNumbers.length ? '追加顺序 · ' + appendNumbers.map(n => '#' + n).join(' → ')
+                : '可多选，按编号升序追加到队尾'),
+              h(Button, {type: 'button', size: 'sm', variant: 'filled',
+                disabled: !appendNumbers.length || pullBusy || batchBusy || !!pullError || merging || busy || !!pendingAction,
+                onClick: appendSelectedToBatch}, `加入当前批次（${appendNumbers.length}）`)),
             h('div', {className: 'ca-progress-head'},
               h('strong', {role: 'status'}, modes[batch.merge_mode] || modes.manual,
                 ' · ', batch.status === 'completed' ? '批次已完成'
                   : waitingCI ? '等待 GitHub CI' : conflictBatchStatusLabel(batch.status, batch, detail, merging),
-                detail.batch_total && ` · 第 ${detail.batch_position}/${detail.batch_total} 条`),
+                !other && ` · PR #${detail.pr_number}`,
+                !other && detail.batch_total && ` · 第 ${detail.batch_position}/${detail.batch_total} 条`),
               !other && h('small', {className: 'ca-lock-status'}, conflictLockLabel(detail),
                 detail.review_lock_until && ' · 保留至 ' + new Date(detail.review_lock_until).toLocaleTimeString('zh-CN', {hour12: false}),
                 detail.status === 'awaiting_acceptance' && ' · 验收时重新核对主线和 PR'),
@@ -2021,12 +2026,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
                 disabled: batchBusy || !!sessionMaintenance,
                 onClick: stopWatching,
               }, '取消持续发现'),
-              batch.status !== 'terminated' && h(Button, {
-                type: 'button', size: 'sm',
-                disabled: batchBusy || merging || busy || !!pendingAction || (settling && batch.status !== 'paused'),
-                onClick: selectedPulls.length ? appendSelectedToBatch : () => setPanel('pulls'),
-              }, selectedPulls.length ? `加入当前批次（${selectedPulls.length}）` : '添加 PR'),
-            settling && h('small', {role: 'status'}, '等待当前操作到达安全点并释放仓库锁。'),
+              settling && h('small', {role: 'status'}, '等待当前操作到达安全点并释放仓库锁。'),
             processing && h('small', {role: 'status'}, pendingAction
               ? `已请求${actionNames[pendingAction]}，等待安全点生效。` : '终止会停止任务并释放锁。已发出的推送或合并需先确认结果。'),
             needsHelp && h('p', {role: 'alert', className: 'ca-error'},
@@ -2072,6 +2072,63 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
                     '失败原因 · ', row.last_error),
                   row.cleanup_reason && h('span', {className: 'ca-state-failed'}, '工作树保留 · ', row.cleanup_reason))
               }))),
+          h('div', {className: 'ca-sessions'},
+            h('div', {className: 'ca-session-bulk-bar'},
+              h('div', {className: 'ca-session-bulk-head'},
+                h('label', {className: 'ca-session-select-all'},
+                  h('input', {
+                    type: 'checkbox',
+                    'aria-label': '全选可管理会话',
+                    checked: bulkAllSelected,
+                    'aria-checked': bulkPartiallySelected ? 'mixed' : bulkAllSelected,
+                    disabled: !bulkManageableSessions.length || bulkBusy,
+                    ref: node => { if (node) node.indeterminate = bulkPartiallySelected },
+                    onChange: event => toggleAllBulkSessions(event.target.checked),
+                  }),
+                  h('span', null, bulkAllSelected
+                    ? '取消全选'
+                    : `全选可管理（${bulkManageableSessions.length}）`)),
+                h('span', {className: 'ca-session-selected-count'},
+                  bulkSelectedSessions.length ? `已选 ${bulkSelectedSessions.length}` : '未选择')),
+              bulkSelectedSessions.length > 0 && h('div', {className: 'ca-session-bulk-actions'},
+                h('span', {className: 'ca-session-bulk-hint'}, bulkBlockedSelected
+                  ? `运行中 ${bulkBlockedSelected} 条将跳过`
+                  : '运行中会话不可批量删除'),
+                h(Button, {
+                  type: 'button', size: 'sm', className: 'ca-session-bulk-delete',
+                  disabled: bulkBusy, onClick: bulkDeleteConversations,
+                }, bulkBusy ? '批量删除中…' : `批量删除（${bulkSelectedSessions.length}）`))),
+            executingSessions.length > 0 && h('strong', {className: 'ca-conversations-title'}, '正在执行'),
+            executingSessions.map(session => renderSessionRow(session)),
+            activeSessions.length > executingSessions.length && h('strong', {className: 'ca-conversations-title'}, '会话记录'),
+            activeSessions.filter(item => !executingSessions.includes(item)).map(session => renderSessionRow(session)),
+            h('button', {
+              type: 'button', className: 'ca-archive-toggle',
+              'aria-expanded': showArchived,
+              onClick: () => setShowArchived(value => !value),
+            }, `${showArchived ? '收起' : '展开'}已归档（${archivedSessions.length}）`),
+            archivedCollapse.present && h('div', {
+              ref: archivedCollapse.ref,
+              className: 'fp-jelly-collapse',
+              style: archivedCollapse.exiting ? {pointerEvents: 'none'} : undefined,
+            },
+              archivedSessions.map(session => renderSessionRow(session, true))))),
+        !detail && cli && h('div', {
+          className: 'ca-welcome', style: {gridColumn: sessions.length ? 'auto' : '1 / -1'},
+        },
+          h('div', null,
+            h('strong', null, sessions.length ? '选择一个合并会话' : '暂无合并会话'),
+            h('p', null, sessions.length
+              ? '从列表打开会话，查看 PR 详情和执行记录。'
+              : openPanel === 'pulls'
+                ? '选择一个远端 PR 或需求即可开始合并。'
+                : '点击上方「远端 PR」同步并选择待处理 PR。')),
+          onOpenKanban && h(Button, {
+            type: 'button', size: 'sm', onClick: onOpenKanban,
+          }, '打开需求看板')),
+        detail && h('article', {
+          className: 'ca-detail', ref: detailPane, tabIndex: -1, 'aria-busy': !!sessionPending,
+        },
           h('div', {className: 'ca-summary'},
             h('div', {className: 'ca-title'},
               h('strong', null, `PR #${detail.pr_number || '—'} · ${detail.pr_title || detail.requirement_title || ''}`),

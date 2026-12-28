@@ -129,8 +129,8 @@ async function check() {
     await page.getByText('先跑冲突回归', {exact: true}).waitFor()
     await page.getByText(/Codex.*正在运行回归/i).waitFor()
     await page.getByText('执行过程 · 1 条记录', {exact: true}).click()
-    await page.getByText(/正在运行回归$/).filter({hasText: '命令'}).click()
-    await page.getByText('pytest -q', {exact: true}).waitFor()
+    await page.locator('.ca-chat-log').getByText(/正在运行回归$/).filter({hasText: '命令'}).click()
+    await page.locator('.ca-chat-log').getByText('pytest -q', {exact: true}).waitFor()
     assert.equal(submissions, 1)
     session.live = {text: '正在核对两个分支的搜索逻辑', phase: '分析并处理冲突', updated: new Date().toISOString()}
     await page.getByText('正在核对两个分支的搜索逻辑', {exact: true}).waitFor()

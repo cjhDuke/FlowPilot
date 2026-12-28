@@ -602,16 +602,219 @@ def _events(conn, sid, limit=200):
     return rows
 
 
-def _insert_events(conn, sid, events):
-    conn.executemany(
-        "INSERT INTO wb_conflict_event(id,session_id,kind,title,detail,data,created) "
-        "VALUES(?,?,?,?,?,?,?)",
-        (
-            (str(uuid4()), sid, event["kind"], event["title"], event["detail"],
-             json.dumps(event.get("data") or {}, ensure_ascii=False), event.get("_captured_at") or _now())
-            for event in events
-        ),
+_EVENT_HIDDEN_KINDS = frozenset({
+    "analysis", "reasoning", "redacted_thinking", "thinking",
+})
+_EVENT_LIVE_KINDS = frozenset({
+    "command", "error", "file_change", "image", "progress", "result",
+    "status", "text", "tool_call", "tool_result",
+})
+_EVENT_HIDDEN_DATA_KEYS = frozenset({
+    "analysis", "encrypted_content", "reasoning", "reasoning_content",
+    "redacted_thinking", "thinking",
+})
+_EVENT_HIDDEN_DATA_KEYS_COMPACT = frozenset({
+    "analysis", "analysiscontent", "encryptedcontent", "reasoning",
+    "reasoningcontent", "redactedthinking", "thinking",
+})
+_EVENT_SECRET_DATA_KEYS = frozenset({
+    "access_token", "api_key", "apikey", "authorization", "cookie",
+    "passwd", "password", "refresh_token", "secret", "set_cookie", "token",
+})
+_EVENT_SECRET_SUFFIXES = (
+    "accesstoken", "apikey", "authorization", "cookie", "passwd", "password",
+    "refreshtoken", "secret", "secretkey", "setcookie", "token",
+)
+_EVENT_DROP = object()
+
+
+def _event_secret_key(name):
+    normalized = re.sub(r"[\s-]+", "_", str(name or "").strip().lower())
+    compact = re.sub(r"[^a-z0-9]", "", normalized)
+    return (
+        normalized in _EVENT_SECRET_DATA_KEYS
+        or compact in _EVENT_SECRET_DATA_KEYS
+        or any(compact.endswith(suffix) for suffix in _EVENT_SECRET_SUFFIXES)
     )
+
+
+def _event_private_key(name):
+    normalized = re.sub(r"[\s-]+", "_", str(name or "").strip().lower())
+    compact = re.sub(r"[^a-z0-9]", "", normalized)
+    return (
+        normalized in _EVENT_HIDDEN_DATA_KEYS
+        or compact in _EVENT_HIDDEN_DATA_KEYS_COMPACT
+    )
+
+
+def _redact_event_text(value):
+    text = re.sub(
+        r"(?i)\b(authorization\s*[:=]\s*)"
+        r"(?:(?:bearer|basic|token)\s+)?[^\s,;]+",
+        r"\1[已隐藏]",
+        str(value or ""),
+    )
+    text = re.sub(
+        r"(?i)\b(basic\s+)[A-Za-z0-9+/=_-]+",
+        r"\1[已隐藏]",
+        text,
+    )
+    text = re.sub(
+        r"(?i)([?&](?:access_token|refresh_token|id_token|api[_-]?key|"
+        r"password|passwd|secret|token)=)[^&#\s]+",
+        r"\1[已隐藏]",
+        text,
+    )
+    text = re.sub(
+        r"(?im)\b((?:set-)?cookie\s*[:=]\s*)[^\r\n]+",
+        r"\1[已隐藏]",
+        text,
+    )
+    return check_runner._redact(text)
+
+
+def _redact_event_value(value):
+    if isinstance(value, str):
+        return _redact_event_text(value)
+    if isinstance(value, list):
+        sanitized = [_redact_event_value(item) for item in value]
+        return [item for item in sanitized if item is not _EVENT_DROP]
+    if isinstance(value, dict):
+        if _event_is_hidden({"data": value}):
+            return _EVENT_DROP
+        result = {}
+        for key, item in value.items():
+            name = str(key)
+            if _event_private_key(name):
+                continue
+            if _event_secret_key(name):
+                result[name] = "[已隐藏]" if item not in (None, "") else ""
+            else:
+                sanitized = _redact_event_value(item)
+                if sanitized is not _EVENT_DROP:
+                    result[name] = sanitized
+        return result
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    return _redact_event_text(value)
+
+
+def _event_marker_is_hidden(value):
+    value = re.sub(
+        r"(?<=[a-z0-9])(?=[A-Z])",
+        "_",
+        str(value or "").strip(),
+    )
+    marker = re.sub(
+        r"[\s-]+", "_", value.lower(),
+    )
+    return (
+        marker in _EVENT_HIDDEN_KINDS
+        or marker.startswith((
+            "analysis_", "reasoning_", "redacted_thinking_", "thinking_",
+        ))
+    )
+
+
+def _event_is_hidden(event):
+    kind = str(event.get("kind") or "").strip()
+    if _event_marker_is_hidden(kind):
+        return True
+    data = event.get("data")
+    if not isinstance(data, dict):
+        return False
+    channel = str(
+        data.get("channel")
+        or data.get("message_channel")
+        or data.get("messageChannel")
+        or ""
+    ).strip()
+    item_type = str(
+        data.get("item_type")
+        or data.get("itemType")
+        or data.get("type")
+        or data.get("kind")
+        or ""
+    ).strip()
+    return (
+        _event_marker_is_hidden(channel)
+        or _event_marker_is_hidden(item_type)
+        or data.get("hidden") is True
+        or data.get("is_reasoning") is True
+        or data.get("isReasoning") is True
+    )
+
+
+def _event_visible_text(event):
+    if not isinstance(event, dict) or str(event.get("kind") or "").strip().lower() != "text":
+        return False
+    data = event.get("data") if isinstance(event.get("data"), dict) else {}
+    return not (
+        data.get("stream") == "stderr"
+        or data.get("raw_line")
+        or str(event.get("title") or "").strip() == "CLI 输出"
+    )
+
+
+def _event_live_persistable(event):
+    kind = str(event.get("kind") or "").strip().lower()
+    if kind not in _EVENT_LIVE_KINDS or _event_is_hidden(event):
+        return False
+    if kind == "text" and not _event_visible_text(event):
+        return False
+    data = event.get("data") if isinstance(event.get("data"), dict) else {}
+    return not (
+        data.get("raw_line")
+        or (kind == "progress" and str(event.get("title") or "") == "CLI 输出")
+    )
+
+
+def _stored_event(event):
+    if not isinstance(event, dict) or _event_is_hidden(event):
+        return None
+    data = _redact_event_value(event.get("data") or {})
+    if data is _EVENT_DROP or not isinstance(data, dict):
+        data = {}
+    if event.get("_turn_id"):
+        data.setdefault("turn_id", str(event["_turn_id"]))
+    if event.get("_stream_sequence"):
+        try:
+            data.setdefault("sequence", int(event["_stream_sequence"]))
+        except (TypeError, ValueError):
+            pass
+    if event.get("_stream_source"):
+        data.setdefault("source", str(event["_stream_source"]))
+    for key in ("actor", "agent_id"):
+        if event.get(key):
+            data.setdefault(key, str(event[key]))
+    return {
+        "id": str(event.get("id") or uuid4()),
+        "kind": str(event.get("kind") or "progress").strip().lower() or "progress",
+        "title": _redact_event_text(event.get("title") or ""),
+        "detail": _redact_event_text(event.get("detail") or ""),
+        "data": data,
+        "_captured_at": event.get("_captured_at") or event.get("created") or _now(),
+    }
+
+
+def _insert_events(conn, sid, events):
+    rows = []
+    for raw in events:
+        event = _stored_event(raw)
+        if not event:
+            continue
+        if isinstance(raw, dict):
+            raw["id"] = event["id"]
+        rows.append((
+            event["id"], sid, event["kind"], event["title"], event["detail"],
+            json.dumps(event["data"], ensure_ascii=False), event["_captured_at"],
+        ))
+    if rows:
+        conn.executemany(
+            "INSERT OR IGNORE INTO wb_conflict_event"
+            "(id,session_id,kind,title,detail,data,created) VALUES(?,?,?,?,?,?,?)",
+            rows,
+        )
 
 
 def _add_event(conn, sid, kind, title, detail="", *, commit=True, data=None):
@@ -646,16 +849,40 @@ def _without_delivery_marker(text):
 @contextmanager
 def _live_turn(sid, turn_events, phase):
     started = _now()
+    turn_id = ""
+    sequence = 0
     live = {"phase": phase, "started": started, "updated": started, "text": "", "activity": ""}
     with _ACTIVE_LOCK:
         state = _ACTIVE_RUNS.get(sid)
+        persist_event = state.get("persist_event") if state else None
         if state is not None:
             state["live"] = live
 
     def capture(event):
-        turn_events.append(dict(event, _captured_at=_now()))
+        nonlocal sequence, turn_id
+        if not isinstance(event, dict):
+            return
+        sequence += 1
+        if not turn_id:
+            turn_id = str(event.get("turn_message_id") or uuid4())
+        captured = dict(
+            event,
+            id=str(event.get("id") or uuid4()),
+            _captured_at=event.get("created") or _now(),
+            _stream_sequence=sequence,
+            _stream_source="cli",
+            _turn_id=turn_id,
+        )
+        turn_events.append(captured)
         kind = event.get("kind")
         data = event.get("data") or {}
+        if persist_event and _event_live_persistable(captured):
+            stored = _stored_event(captured)
+            if stored:
+                try:
+                    persist_event(stored)
+                except Exception:
+                    pass
         if data.get("stream") == "stderr":
             return
         if kind == "text":
@@ -818,9 +1045,67 @@ def _cli_output(cli, outcome, events):
     return text or outcome.error or ""
 
 
-def _message(conn, sid, role, content, metadata=None):
+def _message(conn, sid, role, content, metadata=None, *, message_id=""):
+    identifier = message_id or str(uuid4())
     conn.execute("INSERT INTO wb_conflict_message(id,session_id,role,content,metadata,created) VALUES(?,?,?,?,?,?)",
-                 (str(uuid4()), sid, role, content or "", json.dumps(metadata or {}, ensure_ascii=False), _now()))
+                 (identifier, sid, role, content or "", json.dumps(metadata or {}, ensure_ascii=False), _now()))
+    return identifier
+
+
+def _final_reply_stream_links(events, text):
+    target = str(text or "").strip()
+    if not target:
+        return [], ""
+    candidates = [
+        event for event in events
+        if _event_visible_text(event)
+        and not _event_is_hidden(event)
+        and event.get("id")
+        and str(event.get("detail") or "").strip()
+    ]
+    exact = [
+        event for event in candidates
+        if str(event.get("detail") or "").strip() == target
+    ]
+    selected = exact
+    if not selected:
+        for start in range(len(candidates)):
+            remaining = candidates[start:]
+            parts = [str(event.get("detail") or "").strip() for event in remaining]
+            if any(separator.join(parts) == target for separator in ("\n\n", "\n", "")):
+                selected = remaining
+                break
+    if not selected:
+        return [], ""
+    turn_id = ""
+    for event in selected:
+        data = event.get("data") if isinstance(event.get("data"), dict) else {}
+        turn_id = str(event.get("_turn_id") or data.get("turn_id") or "")
+        if turn_id:
+            break
+    event_ids = list(dict.fromkeys(str(event["id"]) for event in selected))
+    return event_ids, turn_id
+
+
+def _link_final_reply_events(conn, sid, event_ids, message_id):
+    for event_id in event_ids:
+        row = conn.execute(
+            "SELECT data FROM wb_conflict_event WHERE id=? AND session_id=?",
+            (event_id, sid),
+        ).fetchone()
+        if not row:
+            continue
+        try:
+            data = json.loads(row["data"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        data.update(final_reply=True, assistant_message_id=message_id)
+        conn.execute(
+            "UPDATE wb_conflict_event SET data=? WHERE id=? AND session_id=?",
+            (json.dumps(data, ensure_ascii=False), event_id, sid),
+        )
 
 
 def _progress_query(content):
@@ -2464,10 +2749,19 @@ def _invoke_conflict_agent(db, lease, s, report, resume, instruction, *, repair,
                     "CLI 执行失败，未返回错误详情。"
                 )
             _insert_events(db, session_id, turn_events)
-            _message(
+            stream_ids, stream_turn_id = _final_reply_stream_links(turn_events, text)
+            message_metadata = {"status": outcome.status, "error": outcome.error}
+            if stream_ids:
+                message_metadata.update(
+                    stream_event_ids=stream_ids,
+                    stream_turn_id=stream_turn_id,
+                )
+            message_id = _message(
                 db, session_id, "assistant" if outcome.ok else "system", text,
-                {"status": outcome.status, "error": outcome.error},
+                message_metadata,
             )
+            if stream_ids:
+                _link_final_reply_events(db, session_id, stream_ids, message_id)
             db.commit()
             if is_cancelled():
                 db.execute(
@@ -3425,6 +3719,17 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
         def runner():
             nonlocal s, wt, tip, resume
             resync = False
+            def persist_live_event(event):
+                try:
+                    with connect() as live_db:
+                        _insert_events(live_db, session_id, [event])
+                        live_db.commit()
+                except Exception:
+                    pass
+            with _ACTIVE_LOCK:
+                state = _ACTIVE_RUNS.get(session_id)
+                if state is not None:
+                    state["persist_event"] = persist_live_event
             try:
                 with _ACTIVE_LOCK:
                     if _ACTIVE_RUNS.get(session_id, {}).get("cancelled"):
