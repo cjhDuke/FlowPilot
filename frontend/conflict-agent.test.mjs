@@ -28,7 +28,7 @@ import {
   prHeadLabel,
 } from './dist/conflict-agent.js'
 import {createConflictTestTriage, conflictTestAutoOpen} from './dist/conflict-test-triage.js'
-import {compactConflictEvents, conflictProgress, conflictReviewable, conflictReviewQueue, conflictSubtaskGroups, conflictTimeline, createConflictFeedback} from './dist/conflict-chat.js'
+import {compactConflictEvents, conflictProgress, conflictReviewable, conflictReviewQueue, conflictSubtaskGroups, conflictTaskTimeline, conflictTimeline, groupConflictTimeline, createConflictFeedback} from './dist/conflict-chat.js'
 
 // Drive component callbacks with persistent hook slots, without a browser or network.
 function batchPage(
@@ -1527,7 +1527,9 @@ test('conflict log expands stderr and keeps diagnostics after truncation', () =>
   const logs = []
   const Chat = createConflictChat({
     createElement(tag, props, ...children) {
-      if (tag === 'details' && props.className === 'ca-event') logs.push(children.at(-1))
+      if (tag === 'details' && props.className === 'ca-action') {
+        logs.push(children.at(-1))
+      }
       return {tag, children}
     },
     useEffect() {}, useRef: () => ({}), useState: value => [value],
@@ -1851,6 +1853,120 @@ test('冲突对话按微秒穿插模型正文与命令，去掉重复的最终�
   assert.deepEqual(rows.map(row => row.content || row.event.title),
     ['检查', '先核对', '运行测试', '完成', '再检查', '完成'])
   assert.equal(conflictTimeline([], events, {text: '完成'}).length, 3)
+})
+
+test('冲突对话把运行事件并入主时间线，不再保留底部执行过程面板', () => {
+  const events = [
+    {id: 'usage-1', kind: 'result', title: 'Token 统计', detail: '输入 120 · 输出 36', created: '2026-01-01T00:00:01Z'},
+    {id: 'command-1', kind: 'command', title: '运行回归', detail: 'pytest -q', created: '2026-01-01T00:00:02Z'},
+  ]
+  const rows = conflictTimeline([], events)
+  assert.deepEqual(rows.map(row => row.event?.title), ['Token 统计', '运行回归'])
+  const blocks = groupConflictTimeline(rows)
+  assert.equal(blocks.length, 1)
+  assert.equal(blocks[0].process, true)
+  assert.equal(blocks[0].events.length, 2)
+  const interleaved = groupConflictTimeline(conflictTimeline([
+    {id: 'u1', role: 'user', content: '检查', created: '2026-01-01T00:00:00.500Z'},
+    {id: 'a1', role: 'assistant', content: '先说明', created: '2026-01-01T00:00:01.500Z'},
+    {id: 'a2', role: 'assistant', content: '后说明', created: '2026-01-01T00:00:02.500Z'},
+  ], events))
+  assert.deepEqual(interleaved.map(block => block.process ? 'process' : block.content),
+    ['检查', 'process', '先说明', 'process', '后说明'])
+
+  const h = (tag, props, ...children) => ({tag, props: props || {}, children: children.flat(Infinity)})
+  const Chat = createConflictChat({
+    createElement: h, useEffect() {}, useRef: () => ({current: {}}), useState: value => [value],
+  }, {Button: 'button'})
+  const tree = Chat({
+    session: {status: 'running', pr_state: 'open', messages: [], events},
+    draft: '', onDraft() {}, onRun() {}, onStop() {},
+  })
+  function walk(node) {
+    if (Array.isArray(node)) return node.flatMap(walk)
+    if (!node || typeof node !== 'object') return []
+    return [node, ...walk(node.children)]
+  }
+  const nodes = walk(tree)
+  assert.equal(nodes.some(node => String(node.props?.className || '').includes('ca-chat-log')), false)
+  assert.equal(nodes.some(node => node.tag === 'details' && node.props?.className === 'ca-action'), true)
+  const text = nodes.flatMap(node => node.children).filter(value => typeof value === 'string').join(' ')
+  assert.match(text, /执行过程 · 2 条记录/)
+  assert.match(text, /Token 统计/)
+  assert.match(text, /运行回归/)
+})
+
+test('子 Agent 详情按文字与折叠执行过程穿插排列', () => {
+  const events = [
+    {id: 'text-1', kind: 'text', detail: '先核对调用方', created: '2026-01-01T00:00:01Z'},
+    {id: 'command-1', kind: 'command', title: '运行定向测试', detail: 'pytest -q', created: '2026-01-01T00:00:02Z'},
+    {id: 'command-2', kind: 'command', title: '查看差异', detail: 'git diff', created: '2026-01-01T00:00:03Z'},
+    {id: 'text-2', kind: 'text', detail: '确认没有回归', created: '2026-01-01T00:00:04Z'},
+  ]
+  const blocks = groupConflictTimeline(conflictTaskTimeline(events))
+  assert.deepEqual(blocks.map(block => block.process ? 'process' : block.content),
+    ['先核对调用方', 'process', '确认没有回归'])
+  assert.equal(blocks[1].events.length, 2)
+})
+
+test('冲突子 Agent 状态卡片可以进入详情并返回原对话', () => {
+  const slots = []
+  let index = 0
+  let tree
+  const React = {
+    createElement: (tag, props, ...children) => ({tag, props: props || {}, children: children.flat(Infinity)}),
+    useState(initial) {
+      const slot = index++
+      if (!(slot in slots)) slots[slot] = initial
+      return [slots[slot], value => {
+        slots[slot] = typeof value === 'function' ? value(slots[slot]) : value
+      }]
+    },
+    useRef(initial) {
+      const slot = index++
+      if (!(slot in slots)) slots[slot] = {current: initial}
+      return slots[slot]
+    },
+    useEffect() {},
+  }
+  const Chat = createConflictChat(React, {Button: 'button'})
+  const props = {
+    session: {
+      id: 'conflict-1', status: 'running', pr_state: 'open', events: [{
+        id: 'child-event', kind: 'progress', title: '搜索调用方', detail: '读取入口',
+        data: JSON.stringify({actor: 'sub_agent', task_id: 'task-1'}),
+      }],
+      messages: [{
+        id: 'child-status', role: 'system', content: '子任务正在执行',
+        metadata: JSON.stringify({
+          event: 'subtask_status', task_id: 'task-1', title: '核对调用方',
+          task_type: 'code_research', status: 'running', executor_name: 'Codex',
+        }),
+      }],
+    },
+    draft: '', onDraft() {}, onRun() {}, onStop() {},
+  }
+  const render = () => {
+    index = 0
+    tree = Chat(props)
+  }
+  function walk(node) {
+    if (Array.isArray(node)) return node.flatMap(walk)
+    if (!node || typeof node !== 'object') return []
+    return [node, ...walk(node.children)]
+  }
+  render()
+  const trigger = walk(tree).find(node =>
+    node.tag === 'button' && node.props['aria-label'] === '查看子 Agent 详情：核对调用方')
+  assert.ok(trigger)
+  trigger.props.onClick()
+  render()
+  assert.equal(typeof tree.tag, 'function')
+  assert.equal(tree.props.taskId, 'task-1')
+  assert.equal(tree.props.sessionId, 'conflict-1')
+  tree.props.onClose()
+  render()
+  assert.equal(tree.props['aria-label'], '冲突处理对话')
 })
 
 test('CLI 能力字段兼容旧配置并约束官方与第三方供应商', () => {

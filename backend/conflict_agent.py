@@ -602,6 +602,39 @@ def _events(conn, sid, limit=200):
     return rows
 
 
+def _session_task_detail(conn, session_id, task_id):
+    parent_id = f"{main_agents.CONFLICT_PARENT_PREFIX}{session_id}"
+    main_agents.reconcile_stale_subtasks(conn, parent_id)
+    row = conn.execute(
+        "SELECT * FROM wb_main_agent_task WHERE agent_id=? AND id=?",
+        (parent_id, task_id),
+    ).fetchone()
+    if not row:
+        return None
+    events = []
+    rows = conn.execute(
+        "SELECT rowid,* FROM wb_conflict_event WHERE session_id=? ORDER BY rowid",
+        (session_id,),
+    ).fetchall()
+    for event in rows:
+        item = dict(event)
+        try:
+            data = json.loads(item.get("data") or "{}")
+        except (TypeError, ValueError):
+            data = {}
+        if not isinstance(data, dict) or str(data.get("task_id") or "") != task_id:
+            continue
+        item["data"] = data
+        item["actor"] = data.get("actor") or item.get("actor") or ""
+        item["task_id"] = task_id
+        events.append(item)
+    return {
+        "task": main_agents._public_task(row),
+        "events": events,
+        "more": False,
+    }
+
+
 _EVENT_HIDDEN_KINDS = frozenset({
     "analysis", "reasoning", "redacted_thinking", "thinking",
 })
@@ -5828,6 +5861,18 @@ def register(router: APIRouter, connect, database, wb_scheduler, process_lease):
                 "triage": triage.load(conn, session_id, s["repo_root"]),
                 "batch_summary": _batch_summary(conn, s.get("batch_id")),
             }
+
+    @sub.get("/sessions/{session_id}/tasks/{task_id}")
+    def get_session_task(session_id: str, task_id: str):
+        with connect() as conn:
+            _init(conn)
+            if not _session(conn, session_id):
+                raise HTTPException(404, "冲突会话不存在")
+            detail = _session_task_detail(conn, session_id, task_id)
+            conn.commit()
+            if not detail:
+                raise HTTPException(404, "该冲突会话中没有此子任务")
+            return detail
 
     @sub.post("/sessions/{session_id}/failures/{fingerprint}/followup")
     def create_followup(session_id: str, fingerprint: str):
