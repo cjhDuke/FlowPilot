@@ -245,6 +245,50 @@ def test_claim_packages_requirement_and_creates_waiting_session(tmp_path, monkey
     assert count == 1
 
 
+def test_workspace_git_state_reads_branch_head_and_dirs_in_one_call(tmp_path, monkeypatch):
+    _, worktree, branch = repo_with_worktree(tmp_path, branch="feat/single-read")
+    calls = []
+    original_git = main_agents.repositories._git
+
+    def tracked_git(path, *args, **kwargs):
+        calls.append((str(path), list(args)))
+        return original_git(path, *args, **kwargs)
+
+    monkeypatch.setattr(main_agents.repositories, "_git", tracked_git)
+    state = main_agents._workspace_git_state(worktree)
+
+    assert state["branch"] == branch
+    assert state["head"] == git_tree._text(
+        git_tree._run(worktree, ["rev-parse", "HEAD"])
+    ).strip()
+    assert Path(state["top"]).resolve() == worktree.resolve()
+    assert Path(state["git_dir"]).is_dir()
+    assert Path(state["common_dir"]).is_dir()
+    assert len(calls) == 1
+    assert calls[0][1][0] == "rev-parse"
+    assert "HEAD^{commit}" in calls[0][1]
+
+
+def test_worktree_snapshot_reads_branch_and_dirs_in_one_call(tmp_path, monkeypatch):
+    _, worktree, branch = repo_with_worktree(tmp_path, branch="feat/snapshot-read")
+    calls = []
+    original_git = main_agents.repositories._git
+
+    def tracked_git(path, *args, **kwargs):
+        calls.append((str(path), list(args)))
+        return original_git(path, *args, **kwargs)
+
+    monkeypatch.setattr(main_agents.repositories, "_git", tracked_git)
+    snapshot = main_agents._worktree_snapshot(worktree)
+
+    assert snapshot is not None
+    assert snapshot["branch"] == branch
+    assert snapshot["path"] == worktree.resolve()
+    assert Path(snapshot["git_dir"]).is_dir()
+    assert Path(snapshot["common_dir"]).is_dir()
+    assert len(calls) == 1
+
+
 def test_api_main_agent_receives_requirement_workspace_and_executor_roles(tmp_path, monkeypatch):
     client, _ = service(tmp_path)
     root, worktree, branch = repo_with_worktree(tmp_path)

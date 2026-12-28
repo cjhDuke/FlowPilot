@@ -1,5 +1,7 @@
 import json
 import os
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -47,6 +49,11 @@ def test_preview_samples_are_opt_in_and_idempotent(tmp_path, monkeypatch):
             "SELECT report FROM wb_conflict_triage WHERE session_id=?",
             ("preview-conflict-280",),
         ).fetchone()
+        requirements = conn.execute(
+            "SELECT title,status FROM requirement WHERE project_repo=? "
+            "ORDER BY position",
+            (board["repo"],),
+        ).fetchall()
         priority_batch = conn.execute(
             "SELECT * FROM wb_conflict_batch WHERE id=?",
             (preview_samples.PRIORITY_BATCH,),
@@ -65,6 +72,39 @@ def test_preview_samples_are_opt_in_and_idempotent(tmp_path, monkeypatch):
     assert all(row["status"] == "ready" and row["batch_priority"] == 0 for row in priority_sessions)
     assert Path(board["repo"]).is_dir()
     assert (Path(board["repo"]) / ".git").exists()
+    assert [row["title"] for row in requirements] == [
+        item[0] for item in preview_samples.SAMPLE_REQUIREMENTS
+    ]
+    assert all(row["status"] == "backlog" for row in requirements)
+    upstream = subprocess.run(
+        ["git", "-C", board["repo"], "rev-parse", "--abbrev-ref",
+         "--symbolic-full-name", "main@{upstream}"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert upstream.returncode == 0
+    assert upstream.stdout.strip() == "origin/main"
+
+    remote = Path(board["repo"]).parent / "demo-remote.git"
+    assert remote.is_dir()
+    check_runner._make_tree_writable(remote)
+    shutil.rmtree(remote)
+    preview_samples.seed(lambda: _preview_connect(database), database)
+    remote_main = subprocess.run(
+        ["git", "-C", str(remote), "rev-parse", "--verify", "refs/heads/main"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    local_main = subprocess.run(
+        ["git", "-C", board["repo"], "rev-parse", "refs/heads/main"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert remote_main.returncode == 0
+    assert remote_main.stdout.strip() == local_main.stdout.strip()
     assert "阻断提交" in triage["report"]
     assert sessions[1]["context_mode"] == "manual_resume"
     assert "隔离副本暂存失败" in sessions[2]["last_error"]

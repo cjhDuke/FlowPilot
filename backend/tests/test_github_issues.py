@@ -385,6 +385,52 @@ def test_update_issue_writes_approved_label_for_backlog(monkeypatch):
     }]
 
 
+def test_update_issue_can_skip_body_refetch_and_body_overwrite(monkeypatch):
+    calls = []
+
+    def handler(request):
+        payload = json.loads(request.content.decode("utf-8")) if request.content else None
+        calls.append((request.method, request.url.path, payload))
+        if request.method == "GET" and request.url.path.endswith("/labels"):
+            return httpx.Response(200, json=[
+                {"name": "fp:approved"},
+                {"name": "priority:medium"},
+            ], request=request)
+        if request.method == "PATCH" and request.url.path == "/repos/acme/demo/issues/9":
+            return httpx.Response(200, json=make_issue(
+                number=9,
+                title=payload["title"],
+                body=payload.get("body", "远端说明"),
+                labels=[{"name": name} for name in payload["labels"]],
+                assignees=[],
+                updated_at="2026-12-17T10:00:00Z",
+            ), request=request)
+        return httpx.Response(404, json={"message": "Not Found"}, request=request)
+
+    connection = connected_db()
+    mock_github(monkeypatch, handler)
+    card = github_issues.update_issue(
+        connection,
+        "D:/repo",
+        {
+            "title": "刚创建的需求", "detail": "说明", "status": "backlog",
+            "priority": "medium", "assignee": "", "tags": [],
+            "github_number": 9, "github_repo": "acme/demo",
+        },
+        detail_changed=False,
+        include_body=False,
+    )
+
+    assert card["status"] == "backlog"
+    assert not any(
+        method == "GET" and path == "/repos/acme/demo/issues/9"
+        for method, path, _ in calls
+    )
+    patch = next(call for call in calls if call[0] == "PATCH")
+    assert "body" not in patch[2]
+    assert patch[2]["labels"] == ["fp:approved", "priority:medium"]
+
+
 def test_close_and_reopen_issue_use_collaborator_patch(monkeypatch):
     calls = []
 
