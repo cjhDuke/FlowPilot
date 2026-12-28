@@ -1855,9 +1855,7 @@ export function createKanban(React, glass, request, Choice) {
 
     function close() {
       if (!busy && !attachmentBusy) {
-        const saved = editing && !editing.id
-          ? writeNewRequirementDraft(boardCacheKey, editing)
-          : ''
+        if (editing && !editing.id) writeNewRequirementDraft(boardCacheKey, editing)
         clearPendingAttachments()
         setEditing(null)
         setDraftRestored(false)
@@ -1865,7 +1863,6 @@ export function createKanban(React, glass, request, Choice) {
         setAttachmentStale(false)
         setAttachmentDrop(false)
         setError('')
-        if (saved) setNotice('新建需求草稿已保存在本机，下次点击“新建需求”可继续编辑。')
       }
     }
 
@@ -2629,10 +2626,6 @@ export function createKanban(React, glass, request, Choice) {
             : directGithubEntry
               ? '当前账号具备仓库写权限，提交后会自动批准并直接进入待办。'
               : '提交后进入待审核，通过评审后才会加入待办。'),
-        !editing?.id && h('p', {className: 'kanban-agent-note'},
-          '文字字段会自动保存在当前浏览器，关闭弹窗后再次打开可继续填写；未上传的附件不会保留。'),
-        h('p', {className: 'kanban-agent-note'},
-          '点击“保存”后立即转入后台，可继续操作其他页面；完成后会在右下角提示。'),
         h('label', null, '标题',
           h(Input, {value: editing?.title || '', maxLength: 200,
             onValueChange: value => setEditing({...editing, title: value}),

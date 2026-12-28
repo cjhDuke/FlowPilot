@@ -19,9 +19,9 @@ export function iterationChanges(before,after){
   }).concat(after.removed.map(title=>({title,label:'移除'})))
 }
 export const panoramaStarterPrompts=[
-  {label:'新增一个功能',hint:'从用户场景和关键流程说起',text:'我们需要为现有产品新增一个功能。请帮我梳理用户场景、关键流程、边界条件和验收标准，并指出哪些地方需要我确认。'},
-  {label:'重构已有流程',hint:'说清现状、痛点和期望',text:'现在有一个使用不顺的流程，我想重新设计。请先帮我拆分现状中的模块与问题，再整理出可渐进落地的目标、需求和验收标准。'},
-  {label:'整理一份文档',hint:'上传文档后一起分析',text:'我会附上一份需求文档。请提取其中的项目目标、功能模块、具体需求和依赖关系，并标出含糊或互相冲突的地方。'},
+  {label:'新增一个功能',hint:'说明场景和流程',text:'为现有产品新增一个功能。请整理场景、流程、边界和验收标准，并列出待确认问题。'},
+  {label:'重构已有流程',hint:'说明现状和痛点',text:'现有流程使用不顺，需要重新设计。请整理现状问题、目标、需求和验收标准。'},
+  {label:'整理一份文档',hint:'上传文档一起分析',text:'我会附上一份需求文档。请提取项目目标、功能模块、需求和依赖，并标出含糊或冲突的地方。'},
 ]
 const toggle=(list,id)=>list.includes(id)?list.filter(k=>k!==id):[...list,id]
 const maxInterfaces=6
@@ -123,7 +123,7 @@ export function createPanorama(React,request,Choice,glass){
         remove&&button('删除',remove,false,'danger')))
   }
 
-  function AgreementContent({agreement,usage,emptyText='尚未设置项目约定。可先留空开始分析，也可以补充项目规范和通用接口。'}){
+  function AgreementContent({agreement,usage,emptyText='未设置项目约定，可直接分析。'}){
     const value=normalizedAgreement(agreement)
     if(!value.standards&&!value.interfaces.length)return h('p',{className:'pna-agreement-empty'},emptyText)
     return h('div',{className:'pna-agreement-content'},
@@ -163,8 +163,8 @@ export function createPanorama(React,request,Choice,glass){
     }
     return h('div',{className:'pna-form pna-agreement-form'},
       h('div',{className:'pna-agreement-explainer'},
-        h('strong',null,'先确定跨需求的共同规则'),
-        h('p',null,'项目约定在需求分析前填写，会随每次分析和看板卡片一起使用。节点的“技术规划”由分析结果生成，描述具体改哪些文件、如何实现和有哪些风险；这里只定义项目级规范与通用接口。')),
+        h('strong',null,'项目约定（可选）'),
+        h('p',null,'填写跨需求规范和通用接口；具体实现由分析生成。')),
       h('label',null,
         h('span',{className:'pna-field-head'},h('span',null,'项目规范（可选）'),h('small',null,(draft.standards||'').length+' / 1000')),
         h('textarea',{
@@ -175,11 +175,11 @@ export function createPanorama(React,request,Choice,glass){
           placeholder:'例如：日期统一使用 UTC；接口失败保留业务错误码；跨模块调用必须经过已有服务层；不新增外部依赖。',
           onChange:e=>change('standards',e.target.value),
         }),
-        h('small',{className:'pna-field-hint'},'写跨需求共同遵守的约束，不写某个具体需求的实现步骤。')),
+        h('small',{className:'pna-field-hint'},'只写跨需求约束，不写具体实现。')),
       h('div',{className:'pna-agreement-list-head'},
         h('strong',null,'通用接口（可选）'),
         h('small',null,draft.interfaces.length+' / '+maxInterfaces+' 个')),
-      !draft.interfaces.length&&h('small',{className:'pna-field-hint'},'没有共享接口时可以不填。添加后，每项都要说明输入、输出、错误与兼容边界。'),
+      !draft.interfaces.length&&h('small',{className:'pna-field-hint'},'没有共享接口可不填；填写输入、输出和兼容边界。'),
       draft.interfaces.map((api,index)=>h('section',{key:index,className:'pna-interface-card'},
         h('div',{className:'pna-interface-card-head'},
           h('strong',null,'通用接口 '+(index+1)),
@@ -344,7 +344,7 @@ export function createPanorama(React,request,Choice,glass){
       agreementDirty?'有未保存草稿':hasSavedAgreement?'已设置':'尚未设置'
     const agreementScope=()=>h('div',{className:'pna-agreement-explainer'},
       h('strong',null,'项目规范与共用接口'),
-      h('p',null,'对话分析和看板卡片共用以下约定。各需求的接口变更和前置契约可在节点详情中查看。'))
+      h('p',null,'用于分析和看板卡片；接口变更见节点详情。'))
     const agreementReference=()=>h('section',{className:'pna-agreement-ref','aria-label':'项目约定入口'},
       h('div',{className:'pna-agreement-ref-copy'},
         h('strong',null,'项目共用接口'),
@@ -359,14 +359,14 @@ export function createPanorama(React,request,Choice,glass){
         else setTab('约定')
       }
       const description=agreementDirty?
-        '草稿尚未保存。开始分析、确认或同步前，需要先复核保存或明确放弃。':
+        '草稿未保存，需复核或放弃后才能继续。':
         hasSavedAgreement?agreementSummary(savedAgreement)+'。'+
-          (leading?'下次分析会使用这份约定，仍可继续修改。':'修改后需复核，已同步卡片不会自动更新。'):
-        leading?'先写跨需求的共同规范和通用接口，可留空；它和节点的技术规划分开管理。':
-        '尚未设置。可先补充共同规范与接口，也可留空直接分析。'
+          (leading?'下次分析会使用这份约定。':'修改后需复核，已同步卡片不会自动更新。'):
+        leading?'填写跨需求规范和通用接口，可留空。':
+        '未设置，可直接分析。'
       return h('article',{className:'pna-agreement-callout'+(leading?' pna-agreement-leading':'')+(agreementDirty?' is-dirty':'')},
         h('div',{className:'pna-agreement-callout-copy'},
-          h('small',null,leading?'分析前可设置 · 项目约定':'项目约定'),
+          h('small',null,'项目约定'),
           h('strong',null,agreementLabel),
           h('small',null,description)),
         button(action,open,false,(agreementDirty?'primary':'secondary')+' pna-small-btn'))
@@ -378,7 +378,7 @@ export function createPanorama(React,request,Choice,glass){
       restoreTarget===item.id
         ? h('div',{className:'pna-archive-confirm',role:'group','aria-label':'确认调出归档分析'},
             h('small',null,hasAnalysis
-              ? '调出后，当前分析会先自动归档，不会丢失。'
+              ? '调出前会先归档当前分析。'
               : '这份分析会调回当前工作区。'),
             button('确认调出',()=>restoreArchive(item.id),busy,'primary pna-small-btn'),
             button('取消',()=>setRestoreTarget(''),false,'secondary pna-small-btn'))
@@ -387,11 +387,11 @@ export function createPanorama(React,request,Choice,glass){
       h('div',{className:'pna-archive-head'},
         h('div',null,
           h('strong',null,'已归档分析'),
-          h('small',null,'归档会保留当前节点与对话，并开启一次新的设计；调出时如果当前已有分析，会先自动归档。')),
+          h('small',null,'归档会保留节点和对话。')),
         h('span',{className:'pna-archive-count'},archives.length+' 份')),
       archives.length
         ? h('div',{className:'pna-archive-list'},archives.map(archiveCard))
-        : h('p',{className:'pna-archive-empty'},'还没有归档分析。完成一次梳理后，可以在页面顶部选择“归档并新开”。'))
+        : h('p',{className:'pna-archive-empty'},'还没有归档分析。可在页面顶部选择“归档并新开”。'))
     function inspect(id){
       if(past){selectPast(id);return}
       pick(id);setTab('详情')
@@ -463,15 +463,15 @@ export function createPanorama(React,request,Choice,glass){
           h('article',{className:'pna-agreement-review-card'},
             h('div',{className:'pna-agreement-card-head'},
               h('strong',null,'复核将要保存的项目约定'),
-              h('small',null,'当前尚未写入，可以返回继续修改。')),
+              h('small',null,'尚未写入，可返回修改。')),
             h(AgreementContent,{agreement:draft,emptyText:'当前草稿会清空项目规范和全部通用接口。'})),
           h('section',{className:'pna-agreement-impact','aria-label':'保存影响'},
             h('strong',null,'保存后的影响'),
             !agreementDirty?h('p',null,'内容与已保存版本一致，无需再次保存。'):h(React.Fragment,null,
-              h('p',null,'项目约定变更后，分析会使用新版本；已有需求与卡片不会被静默改写。'),
-              confirmed.length>0&&h('p',null,confirmed.length+' 项已确认需求会退回待澄清，需要重新复核确认。'),
-              linkedCount>0&&h('p',null,linkedCount+' 项已同步卡片保持旧版，复核确认后仍需再次同步。'),
-              !confirmed.length&&!linkedCount&&h('p',null,'当前没有已确认或已同步需求，新约定会用于后续分析与卡片。'))),
+              h('p',null,'新约定只用于后续分析，不会改写已有需求和卡片。'),
+              confirmed.length>0&&h('p',null,confirmed.length+' 项已确认需求会退回待澄清。'),
+              linkedCount>0&&h('p',null,linkedCount+' 项已同步卡片保持旧版，重新确认后需再次同步。'),
+              !confirmed.length&&!linkedCount&&h('p',null,'当前没有已确认或已同步需求，新约定用于后续分析。'))),
           h('div',{className:'pna-row pna-form-actions'},
             button('返回修改',()=>setAgreementMode('edit'),false,'secondary'),
             button(agreementDirty?'确认保存':'无需保存',saveAgreement,busy||!agreementDirty,'primary')))
@@ -483,25 +483,24 @@ export function createPanorama(React,request,Choice,glass){
             h('div',null,h('strong',null,'当前项目约定'),h('small',null,agreementLabel+' · v'+plan.revision)),
             button(hasSavedAgreement?'编辑约定':'填写约定',editAgreement,false,'primary pna-small-btn')),
           h(AgreementContent,{agreement:savedAgreement,usage:interfaceUsage})),
-        h('small',{className:'pna-agreement-footnote'},'修改约定要先复核再保存；保存会退回已确认需求，已同步卡片需重新确认并再次同步后才更新。'))
+        h('small',{className:'pna-agreement-footnote'},'保存后，已确认需求需重新确认，已同步卡片需再次同步。'))
     }
     const startSteps=[
       ['01','描述目标','输入想法或上传文档'],
-      ['02','看图讨论','选中节点，补充范围、接口和依赖'],
-      ['03','确认并同步','逐项复核，再同步到需求看板'],
+      ['02','补充细节','选中节点，补充范围和依赖'],
+      ['03','确认同步','确认后同步到需求看板'],
     ]
     const startStage=h('div',{className:'pna-start-stage'},
       h('section',{className:'pna-start-hero'},
         h('div',{className:'pna-start-copy'},
-          h('span',{className:'pna-start-kicker'},'需求分析工作区'),
-          h('strong',null,'把想法梳理成清晰、可执行的需求'),
-          h('p',null,'先说说谁在什么场景下遇到了什么问题。每轮讨论后，都可以在图上查看变化。')),
+          h('strong',null,'描述需求'),
+          h('p',null,'写清场景和问题，需求图会随对话更新。')),
         h('ol',{className:'pna-start-flow'},startSteps.map(([number,title,description])=>
           h('li',{key:number},h('b',null,number),h('div',null,h('strong',null,title),h('small',null,description)))))))
     const examples=h('section',{className:'pna-start-examples','aria-label':'需求示例'},
         h('div',{className:'pna-start-examples-head'},
-          h('strong',null,'不知道从哪开始？先点一个示例'),
-          h('small',null,'点击后会填入输入框，可以继续修改再发送。')),
+          h('strong',null,'示例'),
+          h('small',null,'点击填入，可继续修改。')),
         h('div',{className:'pna-start-prompt-grid'},panoramaStarterPrompts.map(item=>
           h('button',{key:item.label,type:'button',className:'pna-start-prompt',disabled:busy,
             onClick:()=>{write(item.text);panel.current?.querySelector('textarea')?.focus()}},h('b',null,item.label),h('span',null,item.hint)))))
@@ -509,9 +508,9 @@ export function createPanorama(React,request,Choice,glass){
       !past&&!starting&&agreementDirty&&agreementCallout(false),
       starting?startStage:h('div',{className:'pna-scroll',ref:feed},
         !plan.messages.length&&h('article',{className:'pna-intro'},
-          h('strong',null,'继续梳理需求'),
-          h('p',null,'说说还需要补充的功能、约束或验收标准。'),
-          !text&&!file&&button('填入示例',()=>write('为社区图书馆设计预约借书系统。读者能查库存、预约和取消，管理员能确认取书。请梳理依赖并指出需要澄清的问题。'))),
+          h('strong',null,'补充需求'),
+          h('p',null,'写下功能、约束或验收标准。'),
+          !text&&!file&&button('填入示例',()=>write('为社区图书馆设计预约借书系统：读者可查库存、预约和取消，管理员确认取书。'))),
         plan.messages.map((m,i)=>h('div',{key:i,className:'pna-msg '+m.role},m.content)),
         changes&&h('section',{className:'pna-delta','aria-label':'本轮变化'},
           h('strong',null,'v'+plan.revision+' · '+(changes.length?'本轮变化 '+changes.length+' 项':'本轮仅讨论，拓扑未变')),
@@ -522,9 +521,9 @@ export function createPanorama(React,request,Choice,glass){
       !starting&&h('div',{className:'pna-row pna-focus'},h('span',null,focus?'讨论 · '+focus.title:'讨论整个项目'),
         focus&&button('取消聚焦',()=>pick(''),false,'secondary')),
       h('div',{className:'pna-compose'+(starting?' pna-compose-start':'')},
-        plan.repo&&h('small',null,starting?'描述目标、使用场景或问题；也可以上传需求文档。':'发送时会附上已提交代码的相对路径和符号摘要。'),
+        plan.repo&&h('small',null,starting?'描述目标、场景或问题。':'发送时附上已提交代码的摘要。'),
         file&&button(file.name+' ×',()=>attach(null)),
-        h('textarea',{'aria-label':'需求描述',rows:starting?6:3,value:text,onChange:e=>write(e.target.value),placeholder:focus?'补充这个节点的范围或验收标准…':starting?'例如：为社区图书馆设计预约借书系统，读者可以查询库存、预约和取消，管理员可以确认取书…':'描述需求，或说明要做的修改…',
+        h('textarea',{'aria-label':'需求描述',rows:starting?6:3,value:text,onChange:e=>write(e.target.value),placeholder:focus?'补充范围或验收标准…':starting?'描述目标、场景或问题…':'描述需求或修改内容…',
           onKeyDown:e=>{if(e.ctrlKey&&e.key==='Enter')send()}}),
         h('input',{type:'file',hidden:true,ref:upload,accept:documentTypes,onChange:e=>{
           const f=e.target.files[0];e.target.value=''
@@ -534,10 +533,10 @@ export function createPanorama(React,request,Choice,glass){
           h('button',{type:'button',className:'model secondary',onClick:settings,
             title:'模型与密钥设置 · '+(profile?.model||'设置模型'),'aria-label':'模型与密钥设置 · '+(profile?.model||'设置模型')},
             h('span',null,profile?.model||'设置模型'))),
-          button(starting?'开始分析':'发送并更新图',send,(!text.trim()&&!file)||hasAgreementDraft,'primary send'))),
+          button(starting?'开始分析':'更新需求图',send,(!text.trim()&&!file)||hasAgreementDraft,'primary send'))),
       starting&&h('div',{className:'pna-row'},
-        button('不经过 AI，手动创建项目目标',()=>add('goal'),locked,'secondary pna-manual'),
-        plan.exampleAvailable&&button('加载图书馆示例（离线）',()=>act('example'),locked,'secondary')),
+        button('手动创建目标',()=>add('goal'),locked,'secondary pna-manual'),
+        plan.exampleAvailable&&button('加载图书馆示例',()=>act('example'),locked,'secondary')),
       starting&&examples,
       starting&&agreementCallout(true),
       starting&&archives.length>0&&archivePanel(true))
@@ -562,7 +561,7 @@ export function createPanorama(React,request,Choice,glass){
         h('p',null,requirements.length?'没有待澄清的需求。':'添加具体需求后可在这里确认。'),
       pending.map(reviewItem),
       reviewed.length>0&&h('details',{open:!pending.length},h('summary',null,'已确认、暂缓或排除 · '+reviewed.length),reviewed.map(reviewItem)),
-      h('small',null,'同步仅更新已确认的卡片。暂缓或排除不会撤回已有卡片，也不会中断运行中的任务。'))
+      h('small',null,'同步只更新已确认的卡片；暂缓或排除不会撤回卡片或中断任务。'))
     const history=h('div',{className:'pna-scroll'},
       past&&h('section',{className:'pna-agreement-history','aria-label':'此版本的项目约定'},
         h('div',{className:'pna-agreement-card-head'},

@@ -831,11 +831,15 @@ test('执行器规则如实展示 MCP 子任务协作能力', () => {
   assert.match(source, /item\.collaboration_capability \|\| \(item\.can_delegate \? '支持 FlowPilot 协作工具' : '不支持 MCP 协作工具'\)/)
 })
 
-test('全局硬约束不再暴露已失效的容量上限', () => {
+test('全局硬约束和高级设置不再暴露已失效的容量上限', () => {
   const source = readFileSync(new URL('./dist/main-agent-rules.js', import.meta.url), 'utf8')
+  const rulesCss = readFileSync(new URL('./dist/main-agent-rules.css', import.meta.url), 'utf8')
+  const settings = readFileSync(new URL('./dist/app-settings.js', import.meta.url), 'utf8')
   assert.doesNotMatch(source, /未完成子任务上限/)
   assert.doesNotMatch(source, /max_unfinished_tasks/)
   assert.doesNotMatch(source, /执行中与排队中合计/)
+  assert.doesNotMatch(rulesCss, /\.mar-capacity-input/)
+  assert.doesNotMatch(settings, /advanced-max-unfinished|max_unfinished_tasks|max_concurrent_subtasks/)
 })
 
 test('主 Agent 同步 CLI 提问选项并支持一键回答', () => {
@@ -1387,6 +1391,7 @@ test('主 Agent 提供一键 PR 主入口并按四步复用现有接口', () => 
 
 test('一键 PR 运行中禁用冲突操作且保留三视图切换', () => {
   const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  const css = readFileSync(new URL('./dist/main-agents.css', import.meta.url), 'utf8')
   const openCommit = source.slice(
     source.indexOf('async function openCommit('),
     source.indexOf('function submitCommit('),
@@ -1419,6 +1424,9 @@ test('一键 PR 运行中禁用冲突操作且保留三视图切换', () => {
   assert.match(source, /value: 'setup', label: '执行器设置'/)
   assert.equal((source.match(/className:'ma-view-switch'/g) || []).length, 1)
   assert.match(source, /items: viewSwitchItems/)
+  const viewSwitch = css.match(/\.ma-view-switch\s*\{([^}]*)\}/)?.[1] || ''
+  assert.match(viewSwitch, /flex:\s*none/)
+  assert.doesNotMatch(viewSwitch, /--lg-segment-/)
 })
 
 test('一键 PR 运行中禁止换绑 Worktree 并锁定启动时的绑定', () => {
@@ -1476,9 +1484,13 @@ test('主 Agent 左侧清理入口使用垃圾桶图标，执行器设置与活�
   const confirmAt = setup.indexOf("selected && h('div', {className:'ma-setup-confirm'}")
   assert.ok(fieldsAt >= 0 && noneAfterFields > fieldsAt && confirmAt > noneAfterFields,
     '执行器设置确认区应位于两栏网格之外，横跨整行')
-  assert.match(css, /\.ma-setup-fields \{[^}]*padding-top:19px/)
-  assert.match(css, /\.ma-setup-confirm \{[^}]*margin-top:18px/)
+  assert.match(setup, /ma-pick-kind ma-pick-kind-\$\{item\.kind\}/)
+  assert.match(css, /\.ma-setup-grid \{[^}]*align-items:start/)
+  assert.match(css, /\.ma-setup-fields \{[^}]*padding-top:0/)
+  assert.match(css, /\.ma-setup-confirm \{[^}]*margin-top:16px/)
   assert.match(css, /\.ma-setup-confirm button \{ margin-left:auto \}/)
+  assert.match(css, /\.ma-pick-kind \{[^}]*height:20px/)
+  assert.doesNotMatch(css, /\.ma-pick > i \{[^}]*border:5px/)
 
   assert.match(css, /\.ma-runtime-strip \{\s*display: grid;\s*grid-template-columns: repeat\(7, minmax\(0, 1fr\)\)/)
   assert.match(css, /\.ma-runtime-cell\.wide \{\s*grid-column: span 2/)
