@@ -959,6 +959,28 @@
   padding-block: 10px;
   border-block: 1px solid var(--ca-line);
 }
+.ca-current-batch-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.ca-picker-hint {
+  color: var(--ca-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.ca-picker-reason {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(232, 240, 253, .7);
+  color: var(--ca-muted);
+  font-size: 11px;
+}
+.ca-batch-queue {
+  color: var(--ca-blue);
+  font-weight: 600;
+}
 .ca-picker-list { max-height: 30vh; overflow: auto }
 .ca-picker-list label {
   padding: 9px 5px;

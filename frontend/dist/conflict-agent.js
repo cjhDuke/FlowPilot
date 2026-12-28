@@ -14,6 +14,10 @@ import {createGitHubPR} from './github-pr.js'
 import {createConfirmDialog, createConfirmController} from './confirm-dialog.js'
 import {useJellyCollapse} from './sheet-motion.js'
 
+export function conflictRepoKey(value) {
+  return String(value || '').trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+}
+
 export function conflictWorktreeDeleteConfirmation(detail) {
   return detail?.code === 'worktree_delete_confirmation_required'
     && detail?.confirmation?.token ? detail : null
@@ -871,6 +875,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
         setPicker(null)
         setNotice(added
           ? `已将 ${added} 条 PR 加入当前批次${existing ? `，${existing} 条原本就在批次中` : ''}`
+            + ` · 追加顺序 ${appendNumbers.map(number => '#' + number).join(' → ')}`
           : '所选 PR 已全部在当前批次中')
         setTimeout(() => setNotice(''), 5000)
         await load(selectedId)
@@ -1591,14 +1596,15 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
     const candidateUrl = conflictCandidateUrl(currentLaunch?.url)
     const reviewBusy = busy || merging || batchBusy || launching || running(detail?.status)
     const diagnostic = batch?.last_error || (!other && (detail?.last_error || currentRow?.last_error))
+    const repoKey = conflictRepoKey(pullRepo)
     const activeBatch = sessions.find(item =>
-      pullRepo && item.repo_root === pullRepo && item.batch && actions[item.batch.status]
+      repoKey && conflictRepoKey(item.repo_root) === repoKey && item.batch && actions[item.batch.status]
       && item.batch.status !== 'terminated' && item.batch.current_session_id === item.id
     )
     const current = activeBatch || (batch && actions[batch.status] && batch.status !== 'terminated'
-      && (!detail.repo_root || detail.repo_root === pullRepo) ? detail : null)
+      && (!detail.repo_root || conflictRepoKey(detail.repo_root) === repoKey) ? detail : null)
     const canAppend = batch?.id && batch.status !== 'terminated' && pullRepo
-      && (!detail.repo_root || detail.repo_root === pullRepo)
+      && repoKey && (!detail.repo_root || conflictRepoKey(detail.repo_root) === repoKey)
       && (!current || current.batch.id === batch.id)
     const picking = canAppend && picker && picker.batchId === batch.id && picker.repo === pullRepo
     const members = new Set(detail?.batch_summary.map(row => row.pr_number))
@@ -1613,10 +1619,24 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
     const appendNumbers = picking ? pulls.filter(pull => !unavailable(pull)
       && picker.heads[pull.number] === pull.head.sha).map(pull => pull.number).sort((a, b) => a - b) : []
     const openPicker = () => {
+      if (!batch?.id) return
       setPanel('')
+      setSelectedPulls([])
       setPicker({batchId: batch.id, repo: pullRepo, heads: {}})
       return refreshPulls()
     }
+    const openCurrentPicker = async () => {
+      const target = current
+      if (!target?.batch?.id) return
+      setPanel('')
+      setSelectedPulls([])
+      setPicker({batchId: target.batch.id, repo: pullRepo, heads: {}})
+      if (selectedId !== target.id || !batch || batch.id !== target.batch.id) await load(target.id)
+      return refreshPulls()
+    }
+    useEffect(() => {
+      if (current?.batch?.id) setSelectedPulls([])
+    }, [current?.batch?.id])
     const issue = sessions.find(item => !item.archived && item.batch && item.batch.id !== batch?.id
       && item.batch.current_session_id === item.id && ['failed', 'paused'].includes(item.batch.status))
     const prWorktree = conflictWorktreeState(detail)
@@ -1636,6 +1656,10 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
     const bulkPartiallySelected = !bulkAllSelected && bulkSelectedSessions.length > 0
     const bulkBlockedSelected = bulkSelectedSessions.filter(conflictBulkDeleteBlocked).length
     const orderedBatchSummary = conflictSessionOrder(detail?.batch_summary || [])
+    const queuedBatchRows = batch ? orderedBatchSummary.filter(row =>
+      row.id !== batch.current_session_id
+      && ['pending', 'draft', 'ready', 'queued'].includes(row.status)
+      && !batchPullMerged(row)) : []
     const testAutoOpen = conflictTestAutoOpen(detail?.triage)
     const lockAutoOpen = Boolean(lock?.lost)
     const autoInfoPanel = lockAutoOpen ? 'lock' : testAutoOpen ? 'tests' : ''
@@ -1902,7 +1926,9 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
           ? '请在执行器配置中开启自动测试和自动提交推送。'
           : mergeMode === 'auto'
             ? '测试通过或仅有既有失败且远端允许时，将自动合并到目标分支并继续下一条。异常时暂停。'
-            : '每条 PR 测试推送后等待人工验收，确认合并后继续下一条。'))),
+            : '每条 PR 测试推送后等待人工验收，确认合并后继续下一条。'),
+        h('p', {className: 'ca-mode-hint ca-batch-entry-hint'},
+          '这里用于创建新批次；已有活动批次时，请在左侧「当前批次」点「添加 PR」追加。'))),
       repoLockCollapse.present && h('div', {
         ref: repoLockCollapse.ref,
         className: 'fp-jelly-collapse',
@@ -1956,8 +1982,17 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
         (!!sessions.length || batch) && h('aside', {className: 'ca-sidebar'},
           current && current.batch.id !== batch?.id && h('section', {className: 'ca-progress'},
             h('strong', null, '当前批次 · ', conflictBatchStatusLabel(current.batch.status, current.batch, current)),
-            h(Button, {type: 'button', size: 'sm', onClick: () => load(current.id)},
-              `查看当前 PR #${current.pr_number}`)),
+            h('small', null, `PR #${current.pr_number} 属于当前批次；可继续添加其他开放 PR 到队尾。`),
+            h('div', {className: 'ca-current-batch-actions'},
+              h(Button, {
+                type: 'button', size: 'sm', variant: 'filled',
+                disabled: batchBusy || merging || busy || !!pendingAction
+                  || (settling && current.batch.status !== 'paused'),
+                title: '打开当前批次并选择要追加的开放 PR',
+                onClick: openCurrentPicker,
+              }, '添加 PR'),
+              h(Button, {type: 'button', size: 'sm', onClick: () => load(current.id)},
+                `打开当前批次 · PR #${current.pr_number}`))),
           batch && h('section', {className: 'ca-progress', 'aria-label': '批次进度'},
             h('div', {className: 'ca-queue-heading'},
               h('strong', null, current?.batch.id === batch.id ? '当前批次' : '会话所属批次'),
@@ -1966,26 +2001,30 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
                 disabled: batchBusy || merging || busy || !!pendingAction || (settling && batch.status !== 'paused'),
                 onClick: picking ? () => setPicker(null) : openPicker,
               }, picking ? '取消添加' : '添加 PR')),
-            batch.status !== 'terminated' && (!pullRepo || (detail.repo_root && detail.repo_root !== pullRepo))
+            batch.status !== 'terminated' && (!pullRepo || (detail.repo_root
+              && conflictRepoKey(detail.repo_root) !== repoKey))
               && h('small', null, '请切换到此批次所在的项目后添加 PR。'),
             picking && h('section', {className: 'ca-picker', 'aria-label': '添加到当前批次'},
               h('div', {className: 'ca-queue-heading'},
-                h('strong', null, displayRepoName(pullRepo), ' · main'),
+                h('strong', null, '加入当前批次'),
                 h(Button, {type: 'button', size: 'sm', disabled: pullBusy || batchBusy,
                   onClick: openPicker}, pullBusy ? '同步中…' : '重新同步')),
+              h('small', {className: 'ca-picker-hint'},
+                `${displayRepoName(pullRepo)} · main · 勾选开放 PR 后按编号升序追加到队尾`),
               pullError && h('p', {className: 'ca-error', role: 'alert'}, pullError),
               !pullBusy && !pullError && (pulls.length
                 ? h('div', {className: 'ca-picker-list'}, pulls.map(pull => {
                     const reason = unavailable(pull)
                     return h('label', {key: pull.number},
-                      h('input', {type: 'checkbox', disabled: !!reason || batchBusy,
+                      h('input', {type: 'checkbox', 'aria-label': `选择 PR #${pull.number} 加入当前批次`,
+                        disabled: !!reason || batchBusy,
                         checked: appendNumbers.includes(pull.number),
                         onChange: event => {
                           const sha = event.target.checked ? pull.head.sha : undefined
                           setPicker(prev => ({...prev, heads: {...prev.heads, [pull.number]: sha}}))
                         }}),
                       h('span', null, `#${pull.number} · ${pull.title || pull.head?.ref || ''}`),
-                      reason && h('small', null, reason))
+                      reason && h('small', {className: 'ca-picker-reason'}, reason))
                   }))
                 : h('small', null, '暂无开放 PR')),
               h('small', null, appendNumbers.length ? '追加顺序 · ' + appendNumbers.map(n => '#' + n).join(' → ')
@@ -1993,6 +2032,9 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
               h(Button, {type: 'button', size: 'sm', variant: 'filled',
                 disabled: !appendNumbers.length || pullBusy || batchBusy || !!pullError || merging || busy || !!pendingAction,
                 onClick: appendSelectedToBatch}, `加入当前批次（${appendNumbers.length}）`)),
+            queuedBatchRows.length > 0 && h('small', {className: 'ca-batch-queue', role: 'status'},
+              `后续排队（${queuedBatchRows.length}） · `
+              + queuedBatchRows.map(row => `PR #${row.pr_number}`).join(' → ')),
             h('div', {className: 'ca-progress-head'},
               h('strong', {role: 'status'}, modes[batch.merge_mode] || modes.manual,
                 ' · ', batch.status === 'completed' ? '批次已完成'
