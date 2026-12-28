@@ -315,6 +315,8 @@ test('领取进度提示复用右下角玻璃样式并支持减少动效', () =>
   assert.match(kanbanCss, /\.kanban-claim-progress\{[^}]*var\(--ui-glass-border/)
   assert.match(kanbanCss, /\.kanban-claim-spinner\{[^}]*animation:kanban-claim-spin/)
   assert.match(kanbanCss, /@keyframes kanban-claim-spin/)
+  assert.match(kanbanCss, /\.kanban-claim-title\{[^}]*font-size:16px[^}]*font-weight:650/)
+  assert.match(kanbanCss, /\.kanban-claim-summary \.kanban-claim-copy\{[^}]*font-size:12\.5px/)
 })
 
 test('新建需求后台任务使用唯一 operation id，并发计时互不覆盖并在成功后清理', async () => {
