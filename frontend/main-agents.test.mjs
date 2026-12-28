@@ -4,7 +4,9 @@ import {readFileSync} from 'node:fs'
 import {
   DEFAULT_MAIN_AGENT_PROMPT,
   acceptAgentListResponse,
+  activityCountsOf,
   activityOf,
+  activitySummaryLabel,
   appendTraceEvents,
   beginAgentListRequest,
   canRestoreAgentSelection,
@@ -419,7 +421,7 @@ test('左侧状态、输入区提示与队列状态保持一致', () => {
   assert.equal(activityOf({status: 'running', run_status: 'running', queue_status: 'completed'}).busy, false)
   assert.equal(activityOf({status: 'running', run_status: 'running', queue_status: 'failed'}).label, '执行失败')
   assert.equal(activityOf({status: 'running', run_status: 'running', queue_status: 'interrupted'}).label, '已中断 · 待处理')
-  assert.equal(activityOf({status: 'running', run_status: 'running', queue_status: 'interrupted'}).busy, true)
+  assert.equal(activityOf({status: 'running', run_status: 'running', queue_status: 'interrupted'}).busy, false)
   assert.equal(activityOf({status: 'running', run_status: 'uncertain', queue_status: 'uncertain'}).label, '状态待确认')
   assert.equal(activityOf({status: 'running', run_status: 'uncertain', queue_status: 'uncertain'}).tone, 'busy')
   assert.equal(activityOf({status: 'running', run_status: 'cancel_uncertain', queue_status: 'cancel_uncertain'}).busy, true)
@@ -432,6 +434,24 @@ test('左侧状态、输入区提示与队列状态保持一致', () => {
   assert.match(source, /const selectedActivity = activityOf\(selected\)/)
   assert.match(source, /selectedActivity\.key === 'queued' \? '已进入执行队列'/)
   assert.match(source, /cancellingNow \? '取消中…' : '取消执行'/)
+})
+
+test('顶部统计区分执行、排队与待处理，不把中断会话算作执行中', () => {
+  const counts = activityCountsOf([
+    {status: 'running', run_status: 'running', queue_status: 'running'},
+    {status: 'running', run_status: 'blocked', queue_status: 'interrupted'},
+    {status: 'running', run_status: 'uncertain', queue_status: 'uncertain'},
+    {status: 'queued', run_status: 'queued', queue_status: 'queued'},
+    {status: 'error', run_status: 'failed', queue_status: 'failed'},
+  ])
+  assert.deepEqual(counts, {running: 1, queued: 1, pending: 2})
+  assert.equal(activitySummaryLabel(counts), '1 个执行中 · 1 个排队中 · 2 个待处理')
+  assert.equal(
+    activitySummaryLabel(activityCountsOf([
+      {status: 'running', run_status: 'blocked', queue_status: 'interrupted'},
+    ])),
+    '1 个待处理',
+  )
 })
 
 test('CLI 诊断事件在活动摘要中保留警告与可恢复工具错误语义', () => {

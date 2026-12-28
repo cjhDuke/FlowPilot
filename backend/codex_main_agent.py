@@ -48,6 +48,10 @@ class MainAgentTimeout(MainAgentRuntimeError):
     pass
 
 
+class MainAgentInterrupted(MainAgentRuntimeError):
+    pass
+
+
 class MainAgentTurnError(MainAgentRuntimeError):
     pass
 
@@ -724,7 +728,7 @@ def run_turn(
             if status == "completed":
                 return turn
             if status == "interrupted":
-                raise MainAgentTurnError("Codex 外部回合被中断。")
+                raise MainAgentInterrupted("Codex 外部回合被中断。")
             error = turn.get("error") or {}
             message = error.get("message") if isinstance(error, dict) else str(error)
             raise MainAgentTurnError(message or f"Codex 回合结束状态异常：{status or '未知'}")
@@ -953,9 +957,9 @@ def run_turn(
                     raise MainAgentCancelled("主 Agent 执行已取消。") from exc
                 if state["timeout_started"]:
                     raise timeout_error() from exc
-                detail = "".join(stderr_tail).strip()
-                suffix = f"：{detail[-600:]}" if detail else ""
-                raise MainAgentTurnError(f"Codex App Server 会话中断{suffix}") from exc
+                raise MainAgentInterrupted(
+                    "Codex App Server 会话中断，执行已中止；子任务与工作区保持原状。"
+                ) from exc
             if "method" in event:
                 if "id" in event:
                     session.handle_server_request(event)
