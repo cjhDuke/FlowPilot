@@ -4,6 +4,9 @@
 .ca-chat .ma-message time { font-variant-numeric: tabular-nums }
 .ca-chat .ma-live span { white-space: normal; overflow-wrap: anywhere; line-height: 1.5 }
 .ca-chat .ma-message-system { color: #375775; border-color: #d4e2ef; background: #f1f7fc }
+.ca-subtasks { display: grid; gap: 8px; margin: 10px 0 }
+.ca-subtasks .ma-subtask-event { width: 100%; margin: 0 }
+.ca-subtask-error { margin: 6px 10px 8px; color: #a33737; font-size: 12px; white-space: pre-wrap }
 .ca-chat-log { flex-shrink: 0; margin-block: 0; font-size: 13px }
 .ca-chat-log summary { cursor: pointer }
 .ca-chat-log .ca-event { margin-top: 6px }
@@ -935,3 +938,61 @@
   color: #a73630;
   font-weight: 600;
 }
+
+.ca-sidebar {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.ca-sidebar .ca-sessions { position: static }
+.ca-sidebar .ca-progress { grid-template-columns: minmax(0, 1fr); font-size: 13px }
+.ca-sidebar .ca-result { grid-template-columns: minmax(0, 1fr) }
+.ca-queue-heading, .ca-picker-list label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.ca-conversations-title, .ca-queue-heading {
+  font-size: 14px;
+  color: var(--ca-ink);
+}
+.ca-picker {
+  display: grid;
+  gap: 8px;
+  padding-block: 10px;
+  border-block: 1px solid var(--ca-line);
+}
+.ca-picker-list { max-height: 30vh; overflow: auto }
+.ca-picker-list label {
+  padding: 9px 5px;
+  justify-content: flex-start;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.ca-picker-list label:hover, .ca-picker-list label:has(:checked) { background: var(--ca-soft-fill) }
+.ca-picker-list label:has(:disabled) { color: var(--ca-muted); cursor: default }
+.ca-picker-list label small { margin: 0 0 0 auto; white-space: nowrap }
+@media (min-width: 1051px) {
+  .ca-sidebar {
+    position: sticky;
+    top: 18px;
+    max-height: calc(100vh - 48px);
+    overflow: auto;
+    align-content: start;
+    grid-auto-rows: max-content;
+    padding-right: 4px;
+  }
+}
+.ca-thread .ca-action {
+  flex: none;
+  min-width: 0;
+  padding: 6px 12px;
+  border-left: 2px solid var(--ca-line-strong);
+  color: var(--ca-muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.ca-action summary { cursor: pointer }
+.ca-action pre { white-space: pre-wrap; max-height: 240px; overflow: auto }

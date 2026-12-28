@@ -848,6 +848,52 @@ def test_structured_output_parser_supports_generic_jsonl_and_plain_text():
     assert plain["text"] == "plain CLI output"
 
 
+@pytest.mark.parametrize("executor", ["opencode", "qwen", "aider", "custom:local"])
+def test_openai_provider_preserves_native_cli_variables(executor):
+    env = cli_agents.build_cli_env_overrides(executor, api_key="fake", base_url="https://example.test", protocol="openai")
+    assert env["OPENAI_API_KEY"] == "fake" and env["OPENAI_BASE_URL"] == "https://example.test"
+    assert "ANTHROPIC_API_KEY" not in env
+
+
+def test_cli_templates_do_not_rewrite_prompt_or_grant_unrestricted_permissions():
+    defs = {agent["id"]: agent for agent in cli_agents.BUILTIN_AGENTS}
+    prompt = "literal {cwd} {model} {reasoning_effort}"
+    custom = {"id": "custom:example", "exec_args": ["--model", "{model}", "--prompt", "{prompt}"]}
+    assert cli_agents.build_cli_args(custom, prompt, ".") == ["--prompt", prompt]
+    for name in ("agy", "claude"):
+        assert "--dangerously-skip-permissions" not in cli_agents.build_cli_args(defs[name], prompt, ".")
+    for name, flag, value in (("claude", "--tools", "Read,Grep,Glob"), ("aider", "--chat-mode", "ask"),
+                              ("opencode", "--agent", "plan")):
+        args = cli_agents.build_cli_args(defs[name], prompt, ".", mode="readonly")
+        assert args[args.index(flag) + 1] == value
+    args = cli_agents.build_cli_args(defs["opencode"], prompt, ".", resume_session_id="ses_test")
+    assert args[-2:] == ["--session", "ses_test"]
+    assert not cli_agents.supports_cli_resume("custom:example")
+
+
+def test_first_custom_probe_persists_success_and_failure(tmp_path, monkeypatch):
+    path = str(tmp_path / "cli.sqlite3")
+    cli_agents.init_tables(path)
+    with sqlite3.connect(path) as conn:
+        for success in (True, False):
+            item = cli_agents.add_custom_agent(conn, "custom" + str(success), sys.executable, [], "stdin")
+            monkeypatch.setattr(cli_agents, "execute_cli_agent", lambda *a, **kw: {
+                "ok": success, "text": "OK" if success else "部分输出", "error": "" if success else "中断",
+            })
+            result = cli_agents.test_cli_agent(conn, item["id"])
+            assert result["ok"] is success
+            profile = cli_agents.get_agent_profiles(conn)[item["id"]]
+            assert profile["last_test_ok"] == int(success)
+            assert profile["reasoning_effort"] == ""
+    conn.close()
+
+
+def test_cli_probe_rejects_empty_result(monkeypatch):
+    monkeypatch.setattr(cli_agents, "execute_cli_agent", lambda *a, **kw: {"ok": True, "stdout": " "})
+    result = cli_agents.test_cli_agent(None, "opencode")
+    assert not result["ok"] and "未返回文本" in result["error"]
+
+
 def test_build_cli_args_enables_structured_output_without_duplicates():
     defs = {agent["id"]: agent for agent in cli_agents.BUILTIN_AGENTS}
     claude = cli_agents.build_cli_args(defs["claude"], "hello", ".")

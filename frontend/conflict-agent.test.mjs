@@ -4,11 +4,19 @@ import {readFileSync} from 'node:fs'
 
 import {
   createConflictAgent,
+  conflictAgentConfigForm,
   conflictBulkDeleteBlocked,
   conflictBatchStatusLabel,
   conflictCandidateUrl,
+  conflictCliDefaultModel,
+  conflictCliOfficialProviderName,
+  conflictCliSupportsThirdParty,
+  conflictCliSwitchState,
   conflictInstructionPulls,
   conflictPathHint,
+  conflictProviderChoices,
+  conflictProviderMode,
+  conflictProviderRequest,
   conflictSessionOrder,
   conflictStageLabel,
   conflictStatusLabel,
@@ -19,10 +27,17 @@ import {
   prHeadLabel,
 } from './dist/conflict-agent.js'
 import {createConflictTestTriage, conflictTestAutoOpen} from './dist/conflict-test-triage.js'
-import {compactConflictEvents, conflictProgress, conflictReviewable, conflictReviewQueue, createConflictFeedback} from './dist/conflict-chat.js'
+import {compactConflictEvents, conflictProgress, conflictReviewable, conflictReviewQueue, conflictSubtaskGroups, conflictTimeline, createConflictFeedback} from './dist/conflict-chat.js'
 
 // Drive component callbacks with persistent hook slots, without a browser or network.
-function batchPage(request, initialSessionId, projectRepo = 'D:/项目 A', sessionList = []) {
+function batchPage(
+  request,
+  initialSessionId,
+  projectRepo = 'D:/项目 A',
+  sessionList = [],
+  configResponse = {clis: [], providers: []},
+  handleConfigRequest = false,
+) {
   const slots = [], effects = []
   let index, tree
   const React = {
@@ -43,7 +58,10 @@ function batchPage(request, initialSessionId, projectRepo = 'D:/项目 A', sessi
     },
   }
   const Page = createConflictAgent(React, {Button: 'button'}, 'select', async (path, options) => {
-    if (path.endsWith('/config')) return {clis: [], providers: []}
+    if (path.endsWith('/config')) {
+      if (!options?.method) return configResponse
+      if (!handleConfigRequest) return {config: configResponse.config}
+    }
     return request(path, options)
   })
   function walk(node) {
@@ -67,6 +85,7 @@ function batchPage(request, initialSessionId, projectRepo = 'D:/项目 A', sessi
       render()
     },
     input: value => tree.find(n => n.tag === 'input' && (n.props.value === value || n.props.type === value)).props,
+    choice: label => tree.find(n => n.tag === 'select' && n.props?.['aria-label'] === label)?.props,
     button: text => tree.find(n => n.tag === 'button' && n.children.includes(text))?.props,
     nodes: () => tree,
     text: () => tree.flatMap(n => n.children).filter(s => typeof s === 'string').join(' '),
@@ -85,6 +104,29 @@ function findWithin(node, predicate) {
   if (!node || typeof node !== 'object') return undefined
   return predicate(node) ? node : findWithin(node.children, predicate)
 }
+
+test('冲突对话按任务汇总子 Agent 状态和实时事件', () => {
+  const groups = conflictSubtaskGroups({
+    messages: [{
+      id: 'm1', role: 'system', content: '子任务开始',
+      metadata: JSON.stringify({
+        event: 'subtask_status', task_id: 'task-1', title: '核对调用方',
+        task_type: 'code_research', task_title: '代码调研', status: 'running',
+        executor_name: 'Codex',
+      }),
+    }],
+    events: [{
+      id: 'e1', kind: 'progress', title: '搜索代码', detail: '定位调用方',
+      data: JSON.stringify({event: 'tool', actor: 'sub_agent', task_id: 'task-1'}),
+    }],
+  })
+
+  assert.equal(groups.length, 1)
+  assert.equal(groups[0].taskId, 'task-1')
+  assert.equal(groups[0].status, 'running')
+  assert.equal(groups[0].latest.metadata.title, '核对调用方')
+  assert.equal(groups[0].events[0].title, '搜索代码')
+})
 
 test('远端 PR 跟随项目切换，忽略旧请求并清空已选 PR', async t => {
   const calls = []
@@ -178,15 +220,26 @@ test('当前批次可追加未开启持续发现的开放 PR 并保留原批次'
       },
       batch_summary: [
         {pr_number: 7, status: 'ready'},
-        {pr_number: 8, status: 'ready'},
+        ...(calls.length ? [{pr_number: 8, status: 'ready'}] : []),
       ],
     }
   }, 'one', 'D:/项目 A', [{id: 'one', pr_number: 7, status: 'ready', batch}])
   t.after(page.close)
   await page.draw()
-  await page.button('远端 PR').onClick()
+  const sidebar = page.nodes().find(node => node.tag === 'aside')
+  assert.ok(findWithin(sidebar, node => node.props?.className === 'ca-progress'))
+  assert.equal(page.button('远端 PR'), undefined)
+  await page.button('添加 PR').onClick()
   await page.draw()
-  await page.button('同步远端开放 PR').onClick()
+  assert.equal(page.button('开始批量处理'), undefined)
+  assert.equal(page.button('加入当前批次（0）').disabled, true)
+  page.input('checkbox').onChange({target: {checked: true}})
+  await page.draw()
+  await page.button('取消添加').onClick()
+  await page.draw()
+  await page.button('添加 PR').onClick()
+  await page.draw()
+  assert.equal(page.input('checkbox').checked, false)
   await page.draw()
   page.input('checkbox').onChange({target: {checked: true}})
   await page.draw()
@@ -928,6 +981,41 @@ test('unresolved failures offer follow-up actions without duplicating tracked ca
   assert.ok(nodes.some(node => node.children.includes('已转需求待办')))
 })
 
+test('重试显示本轮复测进展，保留跨轮次记录并先展示最新改动', () => {
+  const Triage = createConflictTestTriage({createElement: (tag, props, ...children) =>
+    ({tag, props, children: children.flat()})}, 'button')
+  const report = {status: 'failed', recovery: {
+    round: 1, limit: 8, prior_rounds: 3, blocking: ['a'], fixed: ['b', 'c'],
+    history: [{round: 3, result: '旧排查'}, {round: 1, attempt: 4, changed: true, files: ['fix.js'], result: '新排查'}],
+  }}
+  const text = JSON.stringify(Triage({report, disabled: true}))
+  assert.match(text, /复测通过 2 项 · 仍阻断 1 项.*此前已排查 3 轮/)
+  assert.match(text, /第 4 次.*fix.js.*新排查.*旧排查/)
+  assert.equal(report.recovery.history[0].round, 3)
+  report.status = 'testing'
+  assert.doesNotMatch(JSON.stringify(Triage({report})), /复测通过 2 项/)
+})
+
+test('pending comparisons stay incomplete and long selection notes fold above baseline logs', () => {
+  const Triage = createConflictTestTriage({createElement: (tag, props, ...children) =>
+    ({tag, props, children: children.flat()})}, 'button')
+  const summary = '选测依据'.repeat(60)
+  const result = Triage({report: {
+    status: 'testing', selection_scope: 'integration', selection_summary: summary,
+    tests: [
+      {file: 'one', status: 'failed', comparison: {status: 'pending'}},
+      {file: 'two', status: 'blocked', comparison: {status: 'failed', output: 'baseline log'}},
+    ],
+  }})
+  const details = result.children.find(item => item?.tag === 'details'
+    && item.props?.className === 'ca-selection-scope')
+  assert.ok(details && !details.props.open)
+  assert.ok(JSON.stringify(details).includes(summary))
+  assert.match(JSON.stringify(result), /1\/2 项完成/)
+  assert.match(JSON.stringify(result), /等待对照基线/)
+  assert.match(JSON.stringify(result), /查看基线输出.*baseline log/)
+})
+
 test('test triage shows selection reasons, live progress, timeouts and retained attempts', () => {
   const h = (tag, props, ...children) => ({
     tag, props,
@@ -995,7 +1083,7 @@ test('test triage shows selection reasons, live progress, timeouts and retained 
   for (const value of [
     '当前文件：frontend/a.test.mjs', '2/4 项完成', '已用 73.4 秒', '已完成 8 个用例',
     '测试配置上限 4 · 运行 1 · 排队 1 · 尝试 5 次',
-    '选测范围：冲突模块及相关功能 · 依据真实依赖选择 core 与 widget 测试',
+    '验证范围：冲突模块及相关功能 · 依据真实依赖选择 core 与 widget 测试',
     '未覆盖浏览器交互',
     '选测原因：直接改动测试文件', '第 2 次尝试', '时限 120 秒', '已复用',
     '必跑用例清单', '同步状态', '选择原因：直接改动',
@@ -1023,13 +1111,14 @@ test('test triage distinguishes rule skip, agent selection, selection failure an
     return walk(Triage({report, disabled: false, onFollowup() {}}))
   }
   const repairing = text({
-    status: 'failed', recovery: {round: 3, limit: 8, minutes: 90, elapsed: 62, stalled: 2,
-      strategy: '切换策略', cause: '浏览器未定位', history: [{round: 2, result: '已检查依赖'}]},
+    status: 'failed', recovery: {round: 3, limit: 8, minutes: 90, elapsed: 62,
+      cause: '浏览器未定位', history: [{round: 2, result: '已检查依赖'}]},
     tests: [{file: 'smoke', status: 'blocked', blocked_kind: 'environment', exit_code: 1}],
   })
-  for (const part of ['第 3/8 轮', '切换策略', '已检查依赖', '浏览器未定位', '验证环境受阻', '退出码 1']) {
+  for (const part of ['第 3/8 轮', '已检查依赖', '浏览器未定位', '验证环境受阻', '退出码 1']) {
     assert.ok(repairing.includes(part), part)
   }
+  assert.ok(!repairing.includes('连续无进展'))
   const skipped = text({
     status: 'skipped', summary: '仅文档改动，按规则跳过功能测试。',
     selection_source: 'rule_skip',
@@ -1044,7 +1133,7 @@ test('test triage distinguishes rule skip, agent selection, selection failure an
     selection_source: 'agent', selection_scope: 'affected_modules',
     selection_summary: 'core.py 改动由 test_core.py::test_value 覆盖',
   })
-  assert.ok(agent.includes('Agent 选测 · 选测范围：受影响模块'))
+  assert.ok(agent.includes('Agent 选测 · 验证范围：受影响模块'))
   assert.ok(agent.includes('core.py 改动由 test_core.py::test_value 覆盖'))
 
   const failed = text({
@@ -1062,7 +1151,7 @@ test('test triage distinguishes rule skip, agent selection, selection failure an
     selection_source: 'user_full', selection_scope: 'full',
     selection_summary: '用户明确要求执行全量测试，运行 pytest 与 npm test',
   })
-  assert.ok(userFull.includes('用户要求全量 · 选测范围：全量验证'))
+  assert.ok(userFull.includes('用户要求全量 · 验证范围：全量验证'))
   assert.ok(userFull.includes('用户明确要求执行全量测试'))
 })
 
@@ -1242,7 +1331,7 @@ test('批量删除跳过运行中会话并汇总成功、失败与阻塞', async
     typeof node.props?.className === 'string'
     && node.props.className.includes('ca-session-main'))
   assert.deepEqual(rows().map(row => row.children[0].children[0]), [
-    'PR #3 · 持锁 PR', 'PR #7 · 运行中', 'PR #9 · 需求会话',
+    'PR #7 · 运行中', 'PR #3 · 持锁 PR', 'PR #9 · 需求会话',
     'PR #10 · 未跟踪内容', 'PR #11 · 清理异常',
   ])
   const runningCheck = page.nodes().find(node => node.tag === 'input'
@@ -1499,6 +1588,7 @@ test('冲突详情持续展示统一工作树和每个 PR 工作树位置', asyn
   }
   const session = {
     id: 'one', pr_number: 208, pr_title: '分离分支标签与提交节点交互',
+    context_mode: 'manual_resume',
     pr_head_ref: 'fix/git-tree-branch-actions', base_branch: 'main',
     source_kind: 'github_pr', status: 'running',
     worktree_path: 'D:/FlowPilot/data/worktrees/conflict-208',
@@ -1528,6 +1618,7 @@ test('冲突详情持续展示统一工作树和每个 PR 工作树位置', asyn
   await page.draw()
   const nodes = page.nodes()
   const treeMap = nodes.find(node => node.props?.className === 'ca-tree-map')
+  assert.match(page.text(), /沿用原会话/)
   assert.ok(treeMap, '详情应包含固定可见的工作树位置区')
   const nodeText = node => typeof node === 'string' ? node
     : Array.isArray(node) ? node.map(nodeText).join(' ')
@@ -1613,4 +1704,278 @@ test('等待实际 CI 时展示可续查入口', async t => {
   t.after(page.close)
   await page.draw()
   assert.match(page.text(), /继续核对 CI/)
+})
+
+test('冲突对话按微秒穿插模型正文与命令，去掉重复的最终消息并保留下一轮相同回复', () => {
+  const at = n => '2026-01-01T00:00:00.00000' + n + 'Z'
+  const messages = [
+    {role: 'user', content: '检查', created: at(1)},
+    {role: 'assistant', content: '完成', created: at(5)},
+    {role: 'user', content: '再检查', created: at(6)},
+    {role: 'assistant', content: '完成', created: at(7)},
+  ]
+  const events = [
+    {id: '1', kind: 'text', detail: '先核对', created: at(2)},
+    {id: '2', kind: 'command', title: '运行测试', created: at(3)},
+    {id: '3', kind: 'text', detail: '完成', created: at(4)},
+    {id: '4', kind: 'text', detail: '错误流', data: '{"stream":"stderr"}', created: at(4)},
+  ]
+  const rows = conflictTimeline(messages, events)
+  assert.deepEqual(rows.map(row => row.content || row.event.title),
+    ['检查', '先核对', '运行测试', '完成', '再检查', '完成'])
+  assert.equal(conflictTimeline([], events, {text: '完成'}).length, 3)
+})
+
+test('CLI 能力字段兼容旧配置并约束官方与第三方供应商', () => {
+  assert.equal(conflictCliSupportsThirdParty({id: 'legacy'}), true)
+  assert.equal(conflictCliSupportsThirdParty({id: 'official-only', supports_third_party_api: false}), false)
+  assert.equal(conflictCliDefaultModel({id: 'flowpilot-deepseek'}), 'deepseek-v4.1-flash')
+  assert.equal(conflictCliDefaultModel({id: 'generic', default_model: 'generic-model'}), 'generic-model')
+  assert.equal(conflictCliOfficialProviderName({id: 'flowpilot-deepseek'}), '百炼 · 使用已绑定密钥')
+  assert.equal(
+    conflictCliOfficialProviderName({id: 'generic', official_provider_name: '企业官方登录'}),
+    '企业官方登录',
+  )
+  assert.equal(conflictProviderMode({provider_mode: 'third_party'}), 'third_party')
+  assert.equal(conflictProviderMode({mode: 'third_party'}), 'third_party')
+  assert.equal(conflictProviderMode({provider_mode: 'official'}, 'third_party'), 'official')
+
+  const providers = [
+    {id: 'official', name: '官方默认', mode: 'official'},
+    {id: 'custom', name: '自定义', provider_mode: 'third_party'},
+  ]
+  const officialOnly = {
+    id: 'official-only', supports_third_party_api: false, official_provider_name: '仅官方',
+  }
+  assert.deepEqual(conflictProviderChoices(providers, officialOnly).map(item => item.id), ['official'])
+  assert.equal(conflictProviderChoices(providers, officialOnly)[0].name, '仅官方')
+  assert.equal(conflictProviderChoices(providers, {supports_third_party_api: true}).length, 2)
+  const scoped = [...providers, {id: 'rule:cli-b@local', cli_id: 'cli-b', mode: 'third_party'}]
+  assert.equal(conflictProviderChoices(scoped, {id: 'cli-a'}).length, 2)
+  assert.equal(conflictProviderChoices(scoped, {id: 'cli-b'}).length, 3)
+  assert.deepEqual(
+    conflictProviderRequest(officialOnly, providers[1]),
+    {provider_mode: 'official', provider_id: 'official'},
+  )
+  assert.deepEqual(
+    conflictProviderRequest({supports_third_party_api: true}, providers[1]),
+    {provider_mode: 'third_party', provider_id: 'custom'},
+  )
+})
+
+test('配置加载保留同 CLI 自定义模型并清理错配或不受支持的选项', () => {
+  const providers = [
+    {id: 'official', name: '官方默认', mode: 'official'},
+    {id: 'custom', name: '自定义', provider_mode: 'third_party'},
+  ]
+  const custom = conflictAgentConfigForm({
+    config: {
+      cli_id: 'cli-a', provider_id: 'custom', provider_mode: 'third_party',
+      model: 'user-custom-model', reasoning_effort: 'high', api_base_url: 'https://api.example.test/v1',
+    },
+    clis: [{
+      id: 'cli-a', default_model: 'cli-a-default', supports_third_party_api: true,
+      reasoning_efforts: ['high'], models: ['known-model'],
+    }],
+    providers,
+  })
+  assert.deepEqual(custom, {
+    cli: 'cli-a', provider: 'custom', providerMode: 'third_party',
+    model: 'user-custom-model', effort: 'high', baseUrl: 'https://api.example.test/v1',
+  })
+
+  const reset = conflictAgentConfigForm({
+    config: {
+      cli_id: 'removed-cli', provider_id: 'custom', provider_mode: 'third_party',
+      model: 'stale-model', reasoning_effort: 'max', api_base_url: 'https://stale.example.test',
+    },
+    clis: [{
+      id: 'official-only', default_model: 'official-model', official_provider_name: '仅官方',
+      supports_third_party_api: false, reasoning_efforts: ['low'], models: ['official-model'],
+    }],
+    providers,
+  })
+  assert.deepEqual(reset, {
+    cli: 'official-only', provider: 'official', providerMode: 'official',
+    model: 'official-model', effort: '', baseUrl: '',
+  })
+  assert.deepEqual(
+    conflictCliSwitchState({id: 'target', default_model: 'target-model'}, providers),
+    {provider: 'official', providerMode: 'official', model: 'target-model', effort: ''},
+  )
+})
+
+test('加载官方专用 CLI 时清除第三方残留，保存不提交地址与密钥', async t => {
+  const saved = []
+  const configResponse = {
+    config: {
+      cli_id: 'previous-cli', provider_id: 'custom', provider_mode: 'third_party',
+      model: 'stale-model', reasoning_effort: 'max', api_base_url: 'https://stale.example.test',
+      auto_test: true, auto_commit_push: true,
+    },
+    clis: [{
+      id: 'official-only', name: '仅官方 CLI', default_model: 'official-model',
+      official_provider_name: '企业官方登录', supports_third_party_api: false,
+      reasoning_efforts: ['low'], models: ['official-model'],
+    }],
+    providers: [
+      {id: 'official', name: '官方默认', mode: 'official'},
+      {id: 'custom', name: '自定义第三方', provider_mode: 'third_party'},
+    ],
+  }
+  const page = batchPage((path, options) => {
+    if (path === '/conflict-agents/config' && options?.method === 'PUT') {
+      saved.push(JSON.parse(options.body))
+      return {config: configResponse.config}
+    }
+    return {}
+  }, '', 'D:/项目 A', [], configResponse, true)
+  t.after(page.close)
+  await page.draw()
+  await page.button('执行器配置').onClick()
+  await page.draw()
+
+  assert.equal(page.choice('模型').value, 'official-model')
+  assert.equal(page.choice('思考强度').value, '')
+  assert.deepEqual(page.choice('供应商').items.map(item => item.value), ['official'])
+  assert.equal(page.choice('供应商').value, 'official')
+  assert.equal(page.choice('供应商').items[0].label, '企业官方登录')
+  assert.equal(page.nodes().some(node => node.props?.placeholder === 'Base URL'), false)
+  await page.button('保存配置').onClick()
+
+  assert.equal(saved.length, 1)
+  assert.equal(saved[0].provider_mode, 'official')
+  assert.equal(saved[0].provider_id, 'official')
+  assert.equal(saved[0].model, 'official-model')
+  assert.equal(saved[0].reasoning_effort, '')
+  assert.equal('api_base_url' in saved[0], false)
+  assert.equal('api_key' in saved[0], false)
+  assert.equal('clear_api_key' in saved[0], false)
+})
+
+test('切换 CLI 不带走旧模型和思考强度，遇到官方专用 CLI 时回到官方供应商', async t => {
+  const providers = [
+    {id: 'official', name: '官方默认', mode: 'official'},
+    {id: 'custom', name: '自定义第三方', provider_mode: 'third_party'},
+  ]
+  const configResponse = {
+    config: {
+      cli_id: 'cli-a', provider_id: 'custom', provider_mode: 'third_party',
+      model: 'shared-old-model', reasoning_effort: 'high', api_base_url: 'https://api.example.test',
+    },
+    clis: [
+      {id: 'cli-a', name: 'CLI A', default_model: 'a-default',
+        supports_third_party_api: true, reasoning_efforts: ['high'], models: ['shared-old-model']},
+      {id: 'cli-b', name: 'CLI B', default_model: 'b-default',
+        supports_third_party_api: true, reasoning_efforts: ['high'], models: ['shared-old-model']},
+      {id: 'cli-c', name: 'CLI C', default_model: 'c-default', official_provider_name: 'CLI C 官方',
+        supports_third_party_api: false, reasoning_efforts: ['high'], models: ['shared-old-model']},
+    ],
+    providers,
+  }
+  const page = batchPage(() => ({}), '', '', [], configResponse)
+  t.after(page.close)
+  await page.draw()
+  await page.button('执行器配置').onClick()
+  await page.draw()
+  assert.equal(page.choice('模型').value, 'shared-old-model')
+  assert.equal(page.choice('思考强度').value, 'high')
+  assert.equal(page.choice('供应商').value, 'custom')
+
+  page.choice('本地 CLI').onValueChange('cli-b')
+  await page.draw()
+  assert.equal(page.choice('模型').value, 'b-default')
+  assert.equal(page.choice('思考强度').value, '')
+  assert.equal(page.choice('供应商').value, 'official')
+
+  page.choice('本地 CLI').onValueChange('cli-c')
+  await page.draw()
+  assert.equal(page.choice('模型').value, 'c-default')
+  assert.equal(page.choice('思考强度').value, '')
+  assert.deepEqual(page.choice('供应商').items.map(item => item.value), ['official'])
+  assert.equal(page.choice('供应商').value, 'official')
+  assert.equal(page.choice('供应商').items[0].label, 'CLI C 官方')
+  assert.equal(page.nodes().some(node => node.props?.placeholder === 'Base URL'), false)
+})
+
+test('保存与创建批次使用一致的 provider_mode 和 provider_id', async t => {
+  const sent = []
+  const configResponse = {
+    config: {
+      cli_id: 'cli-a', provider_id: 'custom', provider_mode: 'third_party', model: 'a-default',
+      auto_test: true, auto_commit_push: true,
+    },
+    clis: [{
+      id: 'cli-a', name: 'CLI A', default_model: 'a-default',
+      supports_third_party_api: true, reasoning_efforts: ['high'], models: ['a-default'],
+    }],
+    providers: [
+      {id: 'official', name: '官方默认', mode: 'official'},
+      {id: 'custom', name: '自定义第三方', provider_mode: 'third_party'},
+    ],
+  }
+  const page = batchPage((path, options) => {
+    if (path === '/conflict-agents/config' && options?.method === 'PUT') {
+      sent.push(JSON.parse(options.body))
+      return {config: configResponse.config}
+    }
+    if (path.startsWith('/conflict-agents/pulls?')) return {pulls: [{
+      number: 4, state: 'open', base: {ref: 'main'}, head: {sha: 'head-4', ref: 'feature-4'},
+    }]}
+    if (path === '/conflict-agents/batches' && options?.method === 'POST') {
+      sent.push(JSON.parse(options.body))
+      return {}
+    }
+    return {}
+  }, '', 'D:/项目 A', [], configResponse, true)
+  t.after(page.close)
+  await page.draw()
+  await page.button('同步远端开放 PR').onClick()
+  await page.draw()
+  page.input('checkbox').onChange({target: {checked: true}})
+  await page.draw()
+  await page.button('开始批量处理').onClick()
+
+  assert.equal(sent.length, 2)
+  for (const body of sent) {
+    assert.equal(body.provider_mode, 'third_party')
+    assert.equal(body.provider_id, 'custom')
+  }
+})
+
+test('运行冲突处理使用与保存一致的 provider_mode 和 provider_id', async t => {
+  const runs = []
+  const configResponse = {
+    config: {
+      cli_id: 'cli-a', provider_id: 'custom', provider_mode: 'third_party', model: 'a-default',
+    },
+    clis: [{
+      id: 'cli-a', name: 'CLI A', default_model: 'a-default',
+      supports_third_party_api: true, reasoning_efforts: ['high'], models: ['a-default'],
+    }],
+    providers: [
+      {id: 'official', name: '官方默认', mode: 'official'},
+      {id: 'custom', name: '自定义第三方', provider_mode: 'third_party'},
+    ],
+  }
+  const page = batchPage((path, options) => {
+    if (path === '/conflict-agents/sessions/one') {
+      return {session: {
+        id: 'one', pr_number: 4, status: 'ready', batch_summary: [], events: [], messages: [],
+      }}
+    }
+    if (path === '/conflict-agents/sessions/one/run' && options?.method === 'POST') {
+      runs.push(JSON.parse(options.body))
+      return {status: 'running', events: [], pending_messages: []}
+    }
+    return {}
+  }, 'one', '', [{id: 'one', pr_number: 4, status: 'ready'}], configResponse)
+  t.after(page.close)
+  await page.draw()
+  const chat = page.nodes().find(node => node.props?.onRun && node.props?.onDraft)
+  await chat.props.onRun()
+
+  assert.equal(runs.length, 1)
+  assert.equal(runs[0].provider_mode, 'third_party')
+  assert.equal(runs[0].provider_id, 'custom')
 })

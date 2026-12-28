@@ -1,5 +1,35 @@
 import {createAgentReply} from './agent-reply.js'
+import {
+  currentSubtaskStatus,
+  groupSubagentEvents,
+  groupSubtaskStatusMessages,
+  subtaskProgressSummary,
+  subtaskStatusLabel,
+  subtaskTypeLabel,
+} from './main-agents.js'
 export const conflictRunning = status => status === 'queued' || status === 'running'
+const readJson = value => {
+  if (typeof value !== 'string') return value || {}
+  try { return JSON.parse(value) } catch { return {} }
+}
+const normalizedMessages = messages => (messages || []).map(message => ({
+  ...message,
+  metadata: readJson(message.metadata),
+}))
+const normalizedEvents = events => (events || []).map(event => {
+  const data = readJson(event.data)
+  return {...event, data, actor: event.actor || data.actor || '', task_id: event.task_id || data.task_id || ''}
+})
+
+export function conflictSubtaskGroups(session = {}) {
+  const messages = normalizedMessages(session.messages)
+  const events = groupSubagentEvents(normalizedEvents(session.events))
+  return groupSubtaskStatusMessages(messages).map(group => ({
+    ...group,
+    status: currentSubtaskStatus(null, [group.latest]),
+    events: events.get(group.taskId) || [],
+  }))
+}
 
 export function conflictProgress(session, now = Date.now()) {
   if (!conflictRunning(session.status)) return ''
@@ -147,16 +177,80 @@ export function compactConflictEvents(events) {
   const paired = new Set()
   for (const event of events) {
     if (event.kind !== 'command') continue
-    const data = typeof event.data === 'string' ? JSON.parse(event.data) : event.data
+    const data = eventData(event)
     if (!data?.item_id || !data.command) continue
-    if (data.phase === 'started') started.set(data.item_id, event)
+    const key = JSON.stringify([data.turn_id, data.item_id])
+    if (data.phase === 'started') started.set(key, event)
     if (data.phase === 'completed') {
-      const start = started.get(data.item_id)
+      const start = started.get(key)
       if (start?.detail && event.detail?.startsWith(start.detail)) paired.add(start)
-      started.delete(data.item_id)
+      started.delete(key)
     }
   }
   return events.filter(event => !paired.has(event))
+}
+
+const activityKinds = new Set(['command', 'tool_call', 'tool_result', 'file_change', 'error'])
+
+function eventData(event) {
+  if (typeof event.data !== 'string') return event.data || {}
+  try { return JSON.parse(event.data) || {} } catch { return {} }
+}
+
+export function conflictTimeline(messages, events, live) {
+  const rows = [...messages]
+  const linked = new Map()
+  const seen = new Set()
+  for (const event of compactConflictEvents(events)) {
+    if (event.id && seen.has(event.id)) continue
+    seen.add(event.id)
+    const data = eventData(event)
+    if (data.actor === 'sub_agent' || data.subagent) continue
+    if (activityKinds.has(event.kind)) {
+      rows.push({id: 'action-' + event.id, created: event.created, event})
+    } else if (event.kind === 'text' && event.detail?.trim() && data.stream !== 'stderr'
+        && !data.raw_line && event.title !== 'CLI 输出') {
+      if (data.assistant_message_id) {
+        const ids = linked.get(data.assistant_message_id) || new Set()
+        ids.add(event.id)
+        linked.set(data.assistant_message_id, ids)
+      }
+      rows.push({id: 'text-' + event.id, created: event.created, role: 'assistant',
+        content: event.detail, fromEvent: true})
+    }
+  }
+  // SQLite stores UTC timestamps with microseconds. Keep backend order for exact ties.
+  rows.sort((a, b) => {
+    const diff = Date.parse(a.created) - Date.parse(b.created)
+    if (diff || Number.isNaN(diff)) return diff || 0
+    return (a.created.match(/\.(\d+)/)?.[1] || '').padEnd(6, '0')
+      .localeCompare((b.created.match(/\.(\d+)/)?.[1] || '').padEnd(6, '0'))
+  })
+  const result = []
+  let fragments = []
+  for (const row of rows) {
+    if (row.fromEvent) fragments.push(row)
+    if (row.role === 'assistant' && !row.fromEvent) {
+      const meta = eventData({data: row.metadata})
+      const ids = meta.stream_event_ids
+      if (ids?.length && ids.every(id => linked.get(row.id)?.has(id))) {
+        fragments = []
+        continue
+      }
+      const final = (row.content || '').trim()
+      const parts = fragments.map(item => item.content.trim())
+      const repeated = parts.at(-1) === final || (parts.length > 1
+        && parts.join('\n').replace(/\s+/g, ' ') === final.replace(/\s+/g, ' '))
+      fragments = []
+      if (repeated) continue
+    }
+    if (row.role === 'user') fragments = []
+    result.push(row)
+  }
+  if (live?.text && !fragments.some(row => row.content.trim() === live.text.trim())) {
+    result.push({id: 'live', role: 'assistant', content: live.text, live: true})
+  }
+  return result
 }
 
 export function createConflictChat(React, {Button}) {
@@ -177,7 +271,7 @@ export function createConflictChat(React, {Button}) {
   }
 
   function eventDetail(event) {
-    const data = typeof event.data === 'string' ? JSON.parse(event.data) : event.data
+    const data = eventData(event)
     if (data?.stream !== 'stderr' || !data.raw) return event.detail
     if (!data.truncated) return data.raw
     return [data.raw, '…（日志已截断，以下为末尾诊断）', event.detail].join('\n')
@@ -201,20 +295,24 @@ export function createConflictChat(React, {Button}) {
     const follow = useRef(true)
     const [expanded, setExpanded] = useState(false)
     const {messages, events} = session
+    const readableMessages = normalizedMessages(messages)
+    const subtaskGroups = conflictSubtaskGroups(session)
     const recentEvents = expanded ? events : compactConflictEvents(events).slice(-15)
     const pending = session.pending_messages || []
     const last = events.at(-1)
     const waiting = session.status === 'awaiting_acceptance'
     const history = []
-    const visible = messages.filter(message => {
+    const visible = readableMessages.filter(message => {
       if (message.role !== 'system' || !message.metadata) return true
-      const meta = typeof message.metadata === 'string' ? JSON.parse(message.metadata) : message.metadata
+      const meta = message.metadata
+      if (meta.event === 'subtask_status') return false
       if (meta.event !== 'pr_context_injected') return true
       history.push(message)
       return false
     })
     const running = conflictRunning(session.status)
     const live = running && session.live
+    const timeline = conflictTimeline(visible, events, live)
     const progress = conflictProgress(session)
     const disabled = busy || stopping || (blocked && !running) || session.pr_state === 'merged'
       || session.status === 'merged_cleaned'
@@ -229,20 +327,53 @@ export function createConflictChat(React, {Button}) {
         const el = event.currentTarget
         follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40
       }},
-      ...visible.map(message => h('article', {
+      ...timeline.map(message => message.event
+        ? h('details', {className: 'ca-action', key: message.id},
+          h('summary', null, [timeLabel(message.created), kindLabels[message.event.kind],
+            message.event.title, typeof eventData(message.event).command === 'string' && eventData(message.event).command].filter(Boolean).join(' · ')),
+          message.event.detail && h('pre', null, eventDetail(message.event)))
+        : message.role === 'system' && !eventData({data: message.metadata}).error
+          ? h('details', {key: message.id, className: 'ca-action'},
+            h('summary', null, '系统 · ', timeLabel(message.created), ' ', message.content?.slice(0, 54),
+              message.content?.length > 54 && '…'),
+            h('pre', null, messageBody(message)))
+          : h('article', {
+        'aria-live': message.live ? 'polite' : undefined,
         key: message.id, className: 'ma-message ma-message-' + message.role,
       },
       h('div', {className: 'ma-message-head'},
         h('strong', null, message.role === 'user' ? '你'
+          : message.live ? '冲突合并 Agent · 处理中'
           : message.role === 'assistant' ? '冲突合并 Agent' : '系统'),
         h('time', null, timeLabel(message.created))),
       message.role === 'assistant'
         ? reply(message.content)
         : h('div', {className: 'ma-message-body'}, messageBody(message)))),
-      live?.text && h('article', {className: 'ma-message ma-message-assistant', 'aria-live': 'polite'},
-        h('div', {className: 'ma-message-head'},
-          h('strong', null, '冲突合并 Agent · 处理中')),
-        reply(live.text)),
+      subtaskGroups.length > 0 && h('div', {className: 'ca-subtasks', 'aria-label': '子 Agent 状态'},
+        ...subtaskGroups.map(group => {
+          const meta = group.latest?.metadata || {}
+          const status = group.status
+          const title = meta.title || '子任务'
+          const typeLabel = subtaskTypeLabel({task_type: meta.task_type, task_title: meta.task_title})
+          const executor = meta.executor_name || meta.executor_id || ''
+          const taskEvents = group.events
+          const progress = subtaskProgressSummary(status, taskEvents)
+          const failed = ['failed', 'error', 'timeout'].includes(status)
+          return h('article', {
+            key: 'subtask-' + group.key,
+            className: `ma-subtask-event ma-task-${failed ? 'failed' : status}`,
+          },
+            h('div', {className: 'ma-subtask-event-main'},
+              h('span', {className: 'ma-subtask-event-actor'}, '子 Agent'),
+              h('strong', {title}, title),
+              h('span', {className: 'ma-subtask-type', title: typeLabel}, typeLabel),
+              h('span', {className: 'ma-task-status'}, subtaskStatusLabel(status)),
+              executor && h('span', {className: 'ma-subtask-event-executor', title: executor}, executor)),
+            progress && h('div', {className: 'ma-subtask-progress', role: 'status', 'aria-live': 'polite'},
+              h('span', null, status === 'queued' ? '任务进度' : '实时进度'),
+              h('p', {title: progress}, progress)),
+            meta.error && h('p', {className: 'ca-subtask-error'}, meta.error))
+        })),
       ...pending.map(message => h('article', {
         key: 'pending-' + message.id, className: 'ma-message ma-message-user ca-pending-message',
       },

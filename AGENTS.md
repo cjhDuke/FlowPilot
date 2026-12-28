@@ -12,7 +12,7 @@ FlowPilot 是本地优先的多 Agent 代码工作台：FastAPI 在本机提供 
 | 需求分析与看板 | `backend/panorama.py`、`panorama_ai.py`、`panorama_planning.py`、`kanban.py`、`requirement_attachments.py`、`github_issues.py` | 需求拆分、已提交源码声明提取、接口契约与并行建议、看板状态、依赖、附件、GitHub Issues 同步和领取。领取会核对主线并创建工作树与主 Agent 会话。 |
 | 主 Agent 与执行器 | `backend/main_agents.py`、`main_agent_*.py`、`codex_main_agent.py`、`codex_rpc.py`、`cli_agents.py`、`attachments.py`、`backend/harness/` | 会话上下文、CLI 能力与路由、Codex App Server、通用 CLI 沙箱、附件、运行状态、Commit/PR 预览和验收。主 Agent 路由从 `main_agents.py` 查起。 |
 | Git 与 Worktree | `backend/git_tree.py`、`git_proxy.py`、`worktree_env.py`、`worktree_ops.py`、`github_pr.py` | 分支拓扑、差异、合并与同步、Worktree 生命周期、GitHub OAuth/PR、代理和受控删除。所有 Git 写操作集中在此领域。 |
-| 冲突与交付集成 | `backend/conflict_agent.py`、`conflict_*.py`、`pr_integration.py`、`agent_delivery.py`、`process_tree.py` | 冲突检测、批量 PR 会话、`conflict_recovery.py` 的失败证据与修复预算、独立冲突工作树、长期集成工作树顺序合入、候选预览、相关测试选择、返工/续跑、合并以及子进程树终止。 |
+| 冲突与交付集成 | `backend/conflict_agent.py`、`conflict_*.py`、`pr_integration.py`、`agent_delivery.py`、`process_tree.py` | 冲突检测、批量 PR 会话、独立冲突工作树、固定交付门禁与失败证据绑定、复用主 Agent 路由的自主子任务派发、同会话续跑、长期集成工作树顺序合入、候选预览、合并以及子进程树终止。 |
 | 工作台与验证 | `backend/workbench.py`、`repositories.py`、`changes.py`、`change_*.py`、`checks.py`、`verification.py`、`scheduler.py`、`peer_review.py` | 仓库绑定、只读分析、隔离修改、候选快照、检查执行、证据失效、独立审查、队列恢复和验收。 |
 | 并行与协作 | `backend/parallel.py`、`parallel_git.py`、`parallel_planner.py`、`workflow_templates.py`、`policy_resolver.py`、`pty_manager.py`、`collab_hub.py` | 多 Worktree 并行开发、集成与返工、模板策略、实时终端、Diff 批注和人工决策。 |
 | 文档工作流 | `backend/engine.py`、`planner.py`、`agents.py`、`document_tools.py`、`office_documents.py`、`providers.py`、`key_store.py` | 保留的 DAG 工具、文档解析、结构化评审、模型协议和 DPAPI 密钥存储；新增工具需同步目录与测试。 |
@@ -80,6 +80,9 @@ npm ci
 # 浏览器开发：打开终端输出的地址
 .\scripts\dev.ps1
 
+# 可选：使用独立数据库在 Agent 规则页试跑离线 CLI
+.\scripts\dev.ps1 -CliSamples
+
 # GitHub 同步验收样例（独立数据库、关闭自动同步）
 .\scripts\dev.ps1 -GithubSyncDemo restore
 .\scripts\dev.ps1 -GithubSyncDemo error
@@ -107,19 +110,14 @@ npm run smoke:guide
 
 ### 冲突处理最低验证规则
 
-- 冲突处理 Agent 根据待合并改动、冲突内容和真实依赖关系自主选择测试文件、具体用例及必要的构建或静态检查，不维护源码到测试的固定映射。测试用例必须动态选择，不能因为同文件还有一个无关用例就运行整份文件。
-- 仅文档冲突时跳过功能测试，核对路径、链接和源码引用即可。
-- 无净改动（合并结果目录树与目标基线一致）或仅文档改动时直接按规则跳过功能测试并记录原因，不调用选测 Agent，也不跑全量套件；无文件冲突但存在源码改动时，必须调用只读「仅选测」Agent，Agent 只返回选测 JSON，不修改工作区、不执行测试。
-- 无冲突源码改动也要检查接口与调用方的逻辑兼容性，明确的功能错误需修复后复核，至少验证受影响模块；源码冲突至少验证冲突模块及相关功能；跨模块冲突补充集成测试；涉及公共接口、核心逻辑或影响范围不清时扩大范围，必要时执行全量测试。
-- 缺少对应自动化测试时，从下表选择构建或静态检查补充，并明确标记无法覆盖的运行时行为。
-- 每个 pytest 或 Node 用例在 `checks` 单独列一项，填写实际的 `selector`，并在 `coverage` 引用对应 ID。`integration` 和 `broad` 范围必须在真实集成用例上标记 `"integration": true`，说明验证的模块交互。
-- Agent 产出的选测清单是本轮规则下限的直接证据。FlowPilot 校验路径覆盖、具体用例存在性和标准命令白名单；Agent 可以补充，不能删减、改名规避、跳过或弱化既有必跑项。
-- 可在 coverage.checks 用从 1 起算的字符串序号（如 `@1`）引用本轮检查。补充命令支持 build、static、smoke，必须保留验证局限与目标基线白名单校验。命令参数用空格分隔，禁止凭命令标签或模型结论判定通过。
-- 验证环境异常应先恢复并复测，返工依据实际隔离验证的脱敏输出。修复预算在每轮开始前核对，连续停滞时切换策略。只有比对成功且已经诊断的既有失败才能按规则转待办。超时、环境受阻或归属不明不能作为既有失败放行。
-- Agent 清单缺失或无效时先补选一次，仍无效标记选测失败/验证受阻，不自动回退全量，也不能判定通过；重试时丢弃尚未通过校验的旧选测项，已进入验证的必跑项继续保留。全量测试仅在 Agent 明确判断需要或用户显式要求时执行。
-- Agent 修复代码后会产生新的改动，FlowPilot 必须重新计算最低范围；保留原必跑项，并为新改动补充测试，不能沿用旧清单直接放行。
-- 新增失败必须修复；main 上已有的失败单独记录、判断，能安全修复的也要顺手在当前 PR 修复，无法安全修复的再按既有链路转待办；依赖、程序、配置等环境异常标记为验证受阻，不能算作测试通过。
-- 修复后重新执行仍保留并动态补充的完整必跑清单；通过后才进入集成、推送或合并。
+- 冲突处理采用薄编排：Agent 在隔离编辑目录中自行诊断、运行测试、构建和只读 Git 检查，并在同一会话内自主返工；FlowPilot 负责隔离、权限、预算、资源、最终门禁和交付，不实现独立的选测、失败归因或修复策略 Agent。
+- 只有存在多个互不依赖、能够并行且收益高于协调成本的任务时，Agent 才通过现有 `delegate_task` 路由主动派发子 Agent；结束前用 `wait_tasks` 整合结果。FlowPilot 不强制派发，也不维护第二套路由。
+- Agent 完成修改并自行验证后，通过 `request_delivery` 请求交付验收；不支持动态工具的 CLI 在最终回复中输出 `<<<FLOWPILOT_REQUEST_DELIVERY>>>`。首轮正常结束按交付请求处理；固定门禁失败后的每个修复轮必须重新发出请求，未发出时不得自动重跑门禁。开发过程中的测试由 Agent 自己运行。
+- 固定门禁由项目标准命令定义：有 pytest 或 `npm test` 时执行完整项目套件，没有测试套件时执行 AGENTS.md 声明的标准构建或静态检查；仅文档改动或与目标基线目录树一致时记录原因并跳过。FlowPilot 不使用 Agent 选测 JSON、路径覆盖推算或测试白名单校验。
+- Agent 可以补充测试和增加验证，但不得通过跳过、删除、改名规避或放宽断言制造通过。代码再次变化后旧门禁结果失效，下一次交付请求重新执行。
+- 基线测试保留为按需工具，只返回命令、退出码和日志事实；FlowPilot 不自动把失败分类为回归、既有问题或可放行。
+- 门禁失败时把脱敏后的原始日志交回同一 Agent 会话。Agent 未修改工作树就停止重复门禁；只有粗粒度时间、轮次和资源预算耗尽时才转人工，不强制切换提示策略或清空会话。
+- 验证环境异常、超时或归属不明必须如实记录，不能判定通过。最终门禁必须绑定最终目录树与提交；通过后才进入集成、推送或合并。
 
 标准测试与检查入口：
 
@@ -132,7 +130,7 @@ npm run smoke:guide
 | Python 静态编译检查 | `.\.venv\Scripts\python.exe -m compileall -q backend` | 后端源码，仅用于缺少测试时的补充 |
 | 浏览器与桌面冒烟 | `npm run smoke`、`npm run smoke:guide`、`.\desktop\smoke.ps1` | 受影响界面或桌面壳 |
 
-命令白名单来自目标基线本文件中的标准入口。若只声明了 `npm test`，仅允许对基线和候选中一致、直接调用 `node --test` 的单一路径模式做范围内的精确选测；FlowPilot 不接受 Agent 临时拼接任意 shell 命令。具体用例、检查组合和是否需要全量套件由冲突处理 Agent 按本轮事实决定。
+固定门禁只读取目标基线本文件声明的标准测试、构建或静态检查入口。开发阶段由冲突处理 Agent 自行选择验证命令并补充测试；FlowPilot 在交付请求上复跑固定门禁，不解析 Agent 选测清单，也不根据文件名自动推算测试覆盖。
 
 ## 增量维护
 

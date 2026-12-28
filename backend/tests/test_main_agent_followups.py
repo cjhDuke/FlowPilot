@@ -473,6 +473,39 @@ def test_cancel_waits_for_runner_and_cancels_pending_messages(tmp_path, monkeypa
     assert any(item["metadata"].get("event") == "followup_cancelled" for item in detail["messages"])
 
 
+def test_generic_cli_partial_output_never_completes_main_or_child(tmp_path, monkeypatch):
+    client, path = setup_session(tmp_path, monkeypatch, executor="opencode")
+    connect = client.app.state.connect
+    calls = []
+
+    def execute(executor, *args, on_output, **kwargs):
+        calls.append((executor, kwargs["mode"]))
+        on_output("stdout", '{"type":"text","part":{"type":"text","text":"部分输出"}}')
+        raise ValueError("进程中断")
+
+    monkeypatch.setattr(cli_agents, "execute_cli_agent", execute)
+    created = client.post(path + "/messages", json={"content": "执行任务"})
+    queue = wait_for_queue_status(connect, created.json()["queue_id"], "failed")
+    assert "进程中断" in queue["error"]
+    assert wait_for_status(client, path, "error")["run_status"] == "failed"
+    _insert_subtask(connect, "generic-child", "queued")
+    with connect() as conn:
+        conn.execute("UPDATE wb_main_agent_task SET executor_id='opencode@review' WHERE id='generic-child'")
+    main_agents._run_subtask(connect, "agent", "generic-child")
+    with connect() as conn:
+        task = conn.execute("SELECT status,error FROM wb_main_agent_task WHERE id='generic-child'").fetchone()
+    assert task["status"] == "failed" and "进程中断" in task["error"]
+    assert calls == [("opencode", "code"), ("opencode", "readonly")]
+
+
+def test_cli_presets_use_base_tool_support(tmp_path, monkeypatch):
+    client, _ = setup_session(tmp_path, monkeypatch)
+    with client.app.state.connect() as conn:
+        for base in ("claude", "codex", "flowpilot-deepseek", "opencode"):
+            agent = {"executor_kind": "cli", "executor_id": base + "@review"}
+            assert main_agents._tool_calling_enabled(conn, agent) == (base != "opencode")
+
+
 def test_oneshot_timeout_with_partial_output_is_reported_as_timeout(tmp_path, monkeypatch):
     client, path = setup_session(tmp_path, monkeypatch, executor="test-cli")
     monkeypatch.setattr(main_agents.harness, "cli_supports_mcp", lambda executor: False)
@@ -1226,6 +1259,42 @@ def _subtask_statuses(connect, task_id):
         if metadata.get("event") == "subtask_status" and metadata.get("task_id") == task_id:
             statuses.append(metadata.get("status"))
     return statuses
+
+
+def test_mcp_children_survive_polling_but_not_early_cli_exit(tmp_path, monkeypatch):
+    client, path = setup_session(tmp_path, monkeypatch, executor="claude@review")
+    connect = client.app.state.connect
+    observed = []
+
+    def run(**kwargs):
+        _insert_subtask(connect, "mcp-child", "running")
+        with connect() as conn:
+            conn.execute("UPDATE wb_main_agent_task SET turn_message_id=? WHERE id='mcp-child'",
+                         (kwargs["turn_message_id"],))
+            observed.append(main_agents.reconcile_stale_subtasks(conn, "agent"))
+        return main_agents.harness.HarnessResult(ok=True, text="过早结束")
+
+    monkeypatch.setattr(main_agents.harness, "run_cli_harness", run)
+    created = client.post(path + "/messages", json={"content": "委派检查"})
+    result = wait_for_queue_status(connect, created.json()["queue_id"], "failed")
+    assert observed == [0]
+    assert "仍有本轮子任务未完成" in result["error"]
+    with connect() as conn:
+        assert conn.execute("SELECT status FROM wb_main_agent_task WHERE id='mcp-child'").fetchone()[0] == "failed"
+
+
+def test_readonly_cli_cannot_delegate_code(tmp_path, monkeypatch):
+    client, _ = setup_session(tmp_path, monkeypatch)
+    monkeypatch.setattr(main_agents, "_resolve_task_route", lambda *a, **kw: {
+        "selected": {"kind": "cli", "id": "claude"}, "permission": "code",
+    })
+    with client.app.state.connect() as conn:
+        for executor in ("codex", "claude@review", "opencode"):
+            agent = {"executor_kind": "cli", "executor_id": executor, "execution_mode": "readonly"}
+            result = main_agents._create_subtask(conn, agent, "turn", {
+                "title": "实现", "instruction": "修改文件", "scope": "测试", "task_type": "implementation_general",
+            })
+            assert not result["ok"] and "只读" in result["error"]
 
 
 def test_stale_subtasks_reconcile_on_startup_read_and_wait(tmp_path, monkeypatch):
