@@ -22,6 +22,7 @@ import {
   conflictStatusLabel,
   conflictPrDetailTarget,
   conflictPrMergeReady,
+  conflictRepoKey,
   conflictWorktreeState,
   conflictWorktreeDeleteConfirmation,
   prHeadLabel,
@@ -146,6 +147,7 @@ test('远端 PR 跟随项目切换，忽略旧请求并清空已选 PR', async t
   await page.button('同步远端开放 PR').onClick()
   await page.draw()
   assert.match(page.text(), /demo\/A/)
+  assert.match(page.text(), /这里用于创建新批次.*左侧「当前批次」.*添加 PR/s)
   page.input('checkbox').onChange({target: {checked: true}})
   await page.draw()
   assert.equal(page.button('开始批量处理').disabled, false)
@@ -219,8 +221,8 @@ test('当前批次可追加未开启持续发现的开放 PR 并保留原批次'
         id, pr_number: id === 'one' ? 7 : 8, status: 'ready', batch,
       },
       batch_summary: [
-        {pr_number: 7, status: 'ready'},
-        ...(calls.length ? [{pr_number: 8, status: 'ready'}] : []),
+        {id: 'one', pr_number: 7, status: 'ready'},
+        ...(calls.length ? [{id: 'two', pr_number: 8, status: 'ready'}] : []),
       ],
     }
   }, 'one', 'D:/项目 A', [{id: 'one', pr_number: 7, status: 'ready', batch}])
@@ -229,10 +231,16 @@ test('当前批次可追加未开启持续发现的开放 PR 并保留原批次'
   const sidebar = page.nodes().find(node => node.tag === 'aside')
   assert.ok(findWithin(sidebar, node => node.props?.className === 'ca-progress'))
   assert.equal(page.button('远端 PR'), undefined)
+  assert.equal(page.button('开始批量处理'), undefined)
+  assert.equal(page.nodes().some(node =>
+    String(node.props?.className || '').includes('ca-pull-row')), false)
   await page.button('添加 PR').onClick()
   await page.draw()
   assert.equal(page.button('开始批量处理'), undefined)
   assert.equal(page.button('加入当前批次（0）').disabled, true)
+  assert.match(page.text(), /勾选开放 PR 后按编号升序追加到队尾/)
+  assert.ok(page.nodes().some(node => node.tag === 'input'
+    && node.props?.['aria-label'] === '选择 PR #8 加入当前批次'))
   page.input('checkbox').onChange({target: {checked: true}})
   await page.draw()
   await page.button('取消添加').onClick()
@@ -251,6 +259,125 @@ test('当前批次可追加未开启持续发现的开放 PR 并保留原批次'
     {pr_numbers: [8], expected_heads: {8: 'head-8'}},
   ]])
   assert.match(page.text(), /已将 1 条 PR 加入当前批次/)
+  assert.match(page.text(), /后续排队（1） · PR #8/)
+})
+
+test('活动批次可直接从当前批次卡片添加 PR，并按规范化路径隐藏顶部列表', async t => {
+  const batch = {
+    id: 'batch/one', status: 'processing', current_session_id: 'one',
+    merge_mode: 'manual',
+  }
+  const requests = []
+  const page = batchPage((path, options) => {
+    requests.push([path, options?.method || 'GET'])
+    if (path.startsWith('/conflict-agents/pulls?')) {
+      return {pulls: [
+        {number: 8, title: '已在批次', state: 'open', base: {ref: 'main'},
+          head: {sha: 'head-8', ref: 'feature-8'}},
+        {number: 9, title: '待追加', state: 'open', base: {ref: 'main'},
+          head: {sha: 'head-9', ref: 'feature-9'}},
+      ]}
+    }
+    if (path === '/conflict-agents/batches/batch%2Fone/pulls'
+      && options?.method === 'POST') {
+      requests.push(['body', JSON.parse(options.body)])
+      return {
+        batch, session_id: 'one', added: ['nine'],
+        sessions: [
+          {id: 'one', pr_number: 7, batch},
+          {id: 'nine', pr_number: 9, batch},
+        ],
+      }
+    }
+    if (path === '/conflict-agents/sessions/one') {
+      const added = requests.some(item => item[0] === 'body')
+      return {
+        session: {
+          id: 'one', pr_number: 7, status: 'running',
+          repo_root: 'D:\\项目 A', batch,
+        },
+        batch_summary: [
+          {id: 'one', pr_number: 7, status: 'running'},
+          {id: 'eight', pr_number: 8, status: 'ready'},
+          ...(added ? [{id: 'nine', pr_number: 9, status: 'ready'}] : []),
+        ],
+      }
+    }
+    return {}
+  }, '', 'D:/项目 A', [{
+    id: 'one', pr_number: 7, status: 'running',
+    repo_root: 'D:\\项目 A', batch,
+  }])
+  t.after(page.close)
+  await page.draw()
+  assert.equal(conflictRepoKey('D:\\项目 A\\'), conflictRepoKey('d:/项目 A'))
+  assert.equal(page.button('远端 PR'), undefined)
+  assert.equal(page.button('开始批量处理'), undefined)
+  assert.equal(page.button('添加 PR').disabled, false)
+  assert.equal(page.text().includes('远端开放 PR'), false)
+  const pending = page.button('添加 PR').onClick()
+  await pending
+  await page.draw()
+  assert.ok(requests.some(([path]) => path === '/conflict-agents/sessions/one'))
+  assert.match(page.text(), /加入当前批次/)
+  const inBatch = page.nodes().find(node => node.tag === 'input'
+    && node.props?.['aria-label'] === '选择 PR #8 加入当前批次')
+  const append = page.nodes().find(node => node.tag === 'input'
+    && node.props?.['aria-label'] === '选择 PR #9 加入当前批次')
+  assert.equal(inBatch.props.disabled, true)
+  assert.equal(append.props.disabled, false)
+  append.props.onChange({target: {checked: true}})
+  await page.draw()
+  await page.button('加入当前批次（1）').onClick()
+  await page.draw()
+  assert.deepEqual(requests.find(item => item[0] === 'body')[1], {
+    pr_numbers: [9],
+    expected_heads: {9: 'head-9'},
+  })
+  assert.match(page.text(), /已将 1 条 PR 加入当前批次 · 追加顺序 #9/)
+  assert.match(page.text(), /后续排队（2） · PR #8 → PR #9/)
+})
+
+test('打开活动批次时清空顶部残留勾选，避免再次显示高亮', async t => {
+  let sessionList = []
+  const page = batchPage(path => {
+    if (path.startsWith('/conflict-agents/pulls?')) {
+      return {pulls: [{
+        number: 4, title: '旧勾选', state: 'open', base: {ref: 'main'},
+        head: {sha: 'head-4', ref: 'feature-4'},
+      }]}
+    }
+    return {}
+  }, '', 'D:/项目 A', sessionList)
+  t.after(page.close)
+  await page.draw()
+  await page.button('同步远端开放 PR').onClick()
+  await page.draw()
+  page.input('checkbox').onChange({target: {checked: true}})
+  await page.draw()
+  assert.ok(page.nodes().some(node =>
+    String(node.props?.className || '').includes('ca-pull-row selected')))
+  const batch = {
+    id: 'batch/one', status: 'processing', current_session_id: 'one',
+    merge_mode: 'manual',
+  }
+  sessionList.splice(0, sessionList.length, {
+    id: 'one', pr_number: 7, status: 'running',
+    repo_root: 'D:\\项目 A', batch,
+  })
+  await page.draw()
+  assert.equal(page.button('开始批量处理'), undefined)
+  assert.equal(page.text().includes('旧勾选'), false)
+  sessionList.splice(0, sessionList.length, {
+    id: 'one', pr_number: 7, status: 'merged',
+    repo_root: 'D:\\项目 A', batch: {...batch, status: 'completed', current_session_id: ''},
+  })
+  await page.draw()
+  await page.button('远端 PR').onClick()
+  await page.draw()
+  assert.equal(page.button('开始批量处理').disabled, true)
+  assert.equal(page.nodes().some(node =>
+    String(node.props?.className || '').includes('ca-pull-row selected')), false)
 })
 
 test('同批次 PR 经确认移出后保留会话并刷新当前详情', async t => {
