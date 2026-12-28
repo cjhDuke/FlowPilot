@@ -55,6 +55,17 @@ def seed(database):
         ])
         act("confirm", ids=["stock", "reserve"])
         act("sync")
+        client.post("/api/kanban", json=dict(
+            title="验收：编辑后后台保存需求",
+            detail=(
+                "修改标题或说明后保存，立即切到其他页面；"
+                "右下角会显示进度，点开可查看当前阶段，完成后看板同步更新。"
+            ),
+            status="backlog",
+            priority="medium",
+            tags=["验收样例"],
+            project_repo=str(repo),
+        )).raise_for_status()
 
 
 if __name__ == "__main__":

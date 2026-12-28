@@ -11,7 +11,12 @@ import {
   createProgressMessage,
   createSuccessMessage,
   emitClaimNotice,
+  saveFailureMessage,
+  saveProgressMessage,
+  saveSuccessMessage,
   startCreateNoticeProgress,
+  startNoticeProgress,
+  startSaveNoticeProgress,
 } from './dist/claim-notice.js'
 
 test('领取提示模型归一化阶段、文案和主 Agent 信息', () => {
@@ -98,6 +103,31 @@ test('创建提示沿用统一通知模型并生成进度、成功与失败文�
   assert.equal(createFailureMessage('', ''), '创建需求失败')
 })
 
+test('保存提示沿用统一通知模型并生成进度、成功与失败文案', () => {
+  const notice = createClaimNotice({
+    kind: 'save',
+    itemId: ' save-1 ',
+    phase: 'progress',
+    title: ' 后台保存 ',
+    message: ' 正在保存 ',
+    elapsed: 3,
+  })
+  assert.equal(notice.kind, 'save')
+  assert.equal(notice.itemId, 'save-1')
+  assert.equal(notice.tone, 'busy')
+  assert.equal(notice.elapsed, 3)
+
+  assert.equal(
+    saveProgressMessage('后台保存', '正在同步 GitHub Issue…'),
+    '正在保存「后台保存」 · 正在同步 GitHub Issue…',
+  )
+  assert.equal(saveProgressMessage('', '正在准备保存需求…'), '正在保存需求 · 正在准备保存需求…')
+  assert.equal(saveSuccessMessage({title: '后台保存'}), '已保存「后台保存」。')
+  assert.equal(saveSuccessMessage({}), '需求已保存。')
+  assert.equal(saveFailureMessage('后台保存', '网络断开'), '保存「后台保存」失败：网络断开')
+  assert.equal(saveFailureMessage('', ''), '保存需求失败')
+})
+
 test('领取提示事件可被全局监听，空提示不会派发', () => {
   const previousWindow = globalThis.window
   const target = new EventTarget()
@@ -177,6 +207,58 @@ test('创建进度按秒更新已用时，停止后清理计时器且不再派�
   assert.equal(progress.elapsed, 5)
 })
 
+test('通用进度计时器支持保存任务更新阶段并持续累计用时', async () => {
+  const notices = []
+  let nowValue = 1000
+  const progress = startNoticeProgress(
+    {
+      kind: 'save',
+      itemId: 'save-timer',
+      title: '后台保存',
+      progress: '正在准备保存需求…',
+    },
+    {
+      emit: notice => notices.push(notice),
+      intervalMs: 5,
+      now: () => nowValue,
+    },
+  )
+  assert.equal(notices.length, 1)
+  assert.equal(notices[0].kind, 'save')
+  assert.equal(notices[0].message, '正在保存「后台保存」 · 正在准备保存需求…')
+  assert.equal(notices[0].elapsed, 0)
+
+  progress.updateStage('正在同步 GitHub Issue…')
+  assert.equal(notices.length, 2)
+  assert.equal(notices[1].message, '正在保存「后台保存」 · 正在同步 GitHub Issue…')
+  assert.equal(notices[1].elapsed, 0)
+  assert.equal(progress.updateStage('正在同步 GitHub Issue…'), null)
+
+  nowValue = 2500
+  await new Promise(resolve => setTimeout(resolve, 25))
+  assert.ok(notices.some(notice => notice.elapsed === 1))
+
+  progress.update({stage: '正在保存到本地看板…'})
+  assert.equal(notices.at(-1).message, '正在保存「后台保存」 · 正在保存到本地看板…')
+  assert.equal(notices.at(-1).elapsed, 1)
+
+  const wrapped = []
+  const saveProgress = startSaveNoticeProgress(
+    {itemId: 'save-wrapper', title: '保存包装器'},
+    {emit: notice => wrapped.push(notice), now: () => 1000},
+  )
+  assert.equal(wrapped[0].kind, 'save')
+  assert.equal(wrapped[0].message, '正在保存「保存包装器」')
+  saveProgress.stop()
+
+  progress.stop()
+  const countAfterStop = notices.length
+  nowValue = 8000
+  await new Promise(resolve => setTimeout(resolve, 25))
+  assert.equal(notices.length, countAfterStop)
+  assert.equal(progress.elapsed, 7)
+})
+
 test('Shell 在任意页面展示可关闭的领取进度与成功提示，成功后点击可打开主 Agent', () => {
   const source = readFileSync(new URL('./dist/shell.js', import.meta.url), 'utf8')
   const css = readFileSync(new URL('./dist/main-agents.css', import.meta.url), 'utf8')
@@ -189,12 +271,22 @@ test('Shell 在任意页面展示可关闭的领取进度与成功提示，成�
   assert.match(source, /className: 'fp-agent-notice ' \+ \(notice\.tone \|\| 'success'\)/)
   assert.match(source, /className: 'fp-agent-notice-spinner'/)
   assert.match(source, /notice\.phase === 'progress'[\s\S]*?已用时 \$\{notice\.elapsed \|\| 0\} 秒/)
-  assert.match(source, /clickable \? `\$\{notice\.message\}点击打开主 Agent。`/)
+  assert.match(source, /agentClickable \? `\$\{notice\.message\}点击打开主 Agent。`/)
   assert.match(source, /openMainAgent\(notice\.agentId, notice\.configured !== false\)/)
   assert.match(source, /className: 'fp-agent-notice-close'/)
   assert.match(source, /'aria-label': '关闭提示'/)
   assert.match(source, /dismissClaimNotice\(notice\.itemId\)/)
-  assert.match(source, /const clickable = notice\.phase === 'success' && Boolean\(notice\.agentId\)/)
+  assert.match(source, /setShellProgress\(current => current\?\.itemId === itemId \? null : current\)/)
+  assert.match(source, /const progress = notice\.phase === 'progress'/)
+  assert.match(source, /const agentClickable = notice\.phase === 'success' && Boolean\(notice\.agentId\)/)
+  assert.match(source, /const clickable = progress \|\| agentClickable/)
+  assert.match(source, /if \(progress\) \{\s*setShellProgress\(\{\.\.\.notice\}\)/)
+  assert.match(source, /title: progress \? '查看处理进度'/)
+  assert.match(source, /className: 'fp-dialog kanban-dialog kanban-claim-progress-dialog'/)
+  assert.match(source, /title: `正在\$\{shellProgressVerb\}需求`/)
+  assert.match(source, /shellProgress\.message \|\| `正在\$\{shellProgressVerb\}需求…`/)
+  assert.match(source, /已用时 \$\{shellProgress\.elapsed \|\| 0\} 秒/)
+  assert.match(source, /关闭不会中止任务/)
   assert.doesNotMatch(source, /AbortController|\.abort\(/)
 
   assert.match(css, /\.fp-claim-notices\s*\{[^}]*position: fixed/)

@@ -52,6 +52,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     strokeWidth:1.7,strokeLinecap:'round',strokeLinejoin:'round','aria-hidden':true},h('path',{d:paths[name]}))
   const btn = (label,onClick,props={}) => h(Button,{type:'button',onClick,...props},label)
   const animatedGlass = glass?.Modal ? {...glass, Modal: wrapAnimatedModal(React, glass.Modal)} : glass
+  const Modal = animatedGlass?.Modal || glass?.Modal
   const {useModels,ModelSettingsForm}=createModelSettings(React,animatedGlass,Choice,request)
   const UnifiedSettings = createUnifiedSettings(React, animatedGlass, ModelSettingsForm)
   const useProjectSettings = createProjectSettings(React, animatedGlass, request, Choice)
@@ -143,6 +144,9 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     const [mainAgentView,setMainAgentView] = useState('conversation')
     const [previewNotice,setPreviewNotice] = useState(null)
     const [claimNotices,setClaimNotices] = useState([])
+    const [shellProgress,setShellProgress] = useState(null)
+    const shellProgressVerb = shellProgress?.kind === 'save'
+      ? '保存' : shellProgress?.kind === 'create' ? '创建' : '领取'
     const [deleteNoticeItems,setDeleteNoticeItems] = useState([])
     const [deleteReveal,setDeleteReveal] = useState(null)
     const dismissedClaims = useRef(new Set())
@@ -182,6 +186,10 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
           const next = [...current]
           next[index] = {...notice}
           return next
+        })
+        setShellProgress(current => {
+          if (!current || current.itemId !== notice.itemId) return current
+          return notice.phase === 'progress' ? {...notice} : null
         })
       }
       window.addEventListener(CLAIM_NOTICE_EVENT, onClaimNotice)
@@ -263,6 +271,7 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     useEffect(()=>{ window.scrollTo(0,0) },[page])
 
     function dismissClaimNotice(itemId) {
+      setShellProgress(current => current?.itemId === itemId ? null : current)
       setClaimNotices(current => {
         const target = current.find(item => item.itemId === itemId)
         if (target?.phase === 'progress') dismissedClaims.current.add(itemId)
@@ -293,10 +302,12 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     }
 
     function claimNoticeView(notice) {
-      const clickable = notice.phase === 'success' && Boolean(notice.agentId)
+      const progress = notice.phase === 'progress'
+      const agentClickable = notice.phase === 'success' && Boolean(notice.agentId)
+      const clickable = progress || agentClickable
       const label = notice.phase === 'progress'
         ? `${notice.message} · 已用时 ${notice.elapsed || 0} 秒`
-        : clickable ? `${notice.message}点击打开主 Agent。` : notice.message
+        : agentClickable ? `${notice.message}点击打开主 Agent。` : notice.message
       return h('div', {
         key: notice.itemId,
         className: 'fp-agent-notice ' + (notice.tone || 'success'),
@@ -306,8 +317,12 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
         h(clickable ? 'button' : 'div', {
           type: clickable ? 'button' : undefined,
           className: 'fp-agent-notice-main' + (clickable ? '' : ' is-static'),
-          title: clickable ? '打开主 Agent 会话' : undefined,
+          title: progress ? '查看处理进度' : agentClickable ? '打开主 Agent 会话' : undefined,
           onClick: clickable ? () => {
+            if (progress) {
+              setShellProgress({...notice})
+              return
+            }
             setClaimNotices(current => current.filter(item => item.itemId !== notice.itemId))
             openMainAgent(notice.agentId, notice.configured !== false)
           } : undefined,
@@ -353,6 +368,29 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
         onClose: () => setSettingsOpen(false),
         models
       }),
+      shellProgress && h(Modal, {
+        className: 'fp-dialog kanban-dialog kanban-claim-progress-dialog',
+        open: true,
+        title: `正在${shellProgressVerb}需求`,
+        closeButton: true,
+        dismissible: true,
+        onOpenChange: open => { if (!open) setShellProgress(null) },
+        footer: btn('关闭', () => setShellProgress(null), {size: 'md'}),
+      },
+        h('div', {className: 'kanban-form'},
+          h('div', {className: 'kanban-claim-summary'},
+            h('div', {className: 'kanban-claim-requirement'},
+              h('span', {className: 'kanban-claim-requirement-label'}, '需求标题'),
+              h('strong', {className: 'kanban-claim-title'}, shellProgress.title || '')),
+            h('p', {className: 'kanban-claim-copy'},
+              `后台正在处理${shellProgressVerb}，可以关闭此窗口；关闭不会中止任务。`)),
+          h('div', {className: 'kanban-claim-progress', role: 'status', 'aria-live': 'polite'},
+            h('span', {className: 'kanban-claim-spinner', 'aria-hidden': true}),
+            h('div', {className: 'kanban-claim-progress-copy'},
+              h('strong', null, shellProgress.message || `正在${shellProgressVerb}需求…`),
+              h('span', null, `已用时 ${shellProgress.elapsed || 0} 秒`))),
+          h('p', {className: 'kanban-agent-note'},
+            '完成后会在右下角提示；再次点击右下角处理中的提示可查看最新进度。'))),
       h('div', {
         className: 'fp-claim-notices' + (previewNotice && page !== 6 ? ' with-preview' : ''),
       }, ...claimNotices.map(claimNoticeView),

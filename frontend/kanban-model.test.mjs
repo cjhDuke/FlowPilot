@@ -13,7 +13,9 @@ import {
   readKanbanWriteVersion,
   rememberKanbanCards,
   runBackgroundCreateTask,
+  runBackgroundSaveTask,
   startClaimProgressPolling,
+  startEditProgressPolling,
   subscribeKanbanBoard,
   upsertKanbanCachedCard,
 } from './dist/kanban.js'
@@ -265,6 +267,35 @@ test('领取进度轮询更新阶段文案、静默忽略失败并在结束后�
   assert.ok(elapsed.includes(1))
 })
 
+test('编辑保存进度轮询读取 edit-progress 并在停止后清理计时器', async () => {
+  const calls = []
+  const messages = []
+  const request = async path => {
+    calls.push(path)
+    return {
+      active: true,
+      message: calls.length % 2 ? '正在同步 GitHub Issue…' : '正在保存到本地看板…',
+    }
+  }
+  const stop = startEditProgressPolling(
+    'save-item',
+    request,
+    message => messages.push(message),
+    {pollMs: 5, elapsedMs: 5},
+  )
+  await new Promise(resolve => setTimeout(resolve, 20))
+  stop()
+  const countAfterStop = calls.length
+  await new Promise(resolve => setTimeout(resolve, 20))
+
+  assert.equal(calls.length, countAfterStop)
+  assert.equal(calls[0], '/kanban/save-item/edit-progress')
+  assert.deepEqual(messages.slice(0, 2), [
+    '正在同步 GitHub Issue…',
+    '正在保存到本地看板…',
+  ])
+})
+
 test('领取确认后立即关闭弹窗并在后台执行，进度与结果转为全局提示', () => {
   const source = readFileSync(new URL('./dist/kanban.js', import.meta.url), 'utf8')
   assert.match(source, /CLAIM_PROGRESS_POLL_MS = 650/)
@@ -296,9 +327,9 @@ test('领取确认后立即关闭弹窗并在后台执行，进度与结果转�
   assert.doesNotMatch(source, /claimProgressStop/)
   assert.match(source, /const activeClaim = ACTIVE_CLAIMS\.get\(card\.id\)/)
   assert.match(source, /setClaimProgressView\(activeClaim\)/)
-  assert.match(source, /title: '正在领取需求'/)
+  assert.match(source, /title: `正在\$\{progressVerb\}需求`/)
   assert.match(source, /关闭不会中止任务/)
-  assert.match(source, /再次点击“领取中”可查看最新进度/)
+  assert.match(source, /再次点击“\$\{progressVerb\}中”可查看最新进度/)
   assert.match(source, /claiming \? '领取中' : '领取'/)
   assert.match(source, /if \(claiming\) \{[\s\S]{0,40}onClaim\(card\)[\s\S]{0,30}return/)
   assert.match(source, /window\.addEventListener\(CLAIM_NOTICE_EVENT, onClaimNotice\)/)
@@ -415,6 +446,101 @@ test('新建需求后台失败给出清晰提示且不会自动重试', async ()
   assert.equal(attempts, 1)
 })
 
+test('编辑保存后台任务立即返回、轮询阶段、累加用时并更新离屏看板缓存', async () => {
+  const events = []
+  const polls = []
+  const updates = []
+  let nowValue = 0
+  let resolveSave
+  const boardKey = 'save-board-runtime'
+  rememberKanbanCards(boardKey, [{
+    id: 'save-item',
+    title: '保存前',
+    status: 'backlog',
+    position: 1000,
+    attachments: [{id: 'attachment-1'}],
+  }])
+  const stop = subscribeKanbanBoard(boardKey, saved => updates.push(saved))
+  const pendingSave = new Promise(resolve => { resolveSave = resolve })
+  const run = runBackgroundSaveTask({
+    itemId: 'save-item',
+    title: '保存前',
+    boardCacheKey: boardKey,
+    existingAttachments: [{id: 'attachment-1'}],
+    progress: '正在准备保存需求…',
+    send: () => pendingSave,
+    request: async path => {
+      polls.push(path)
+      return {
+        active: true,
+        message: polls.length % 2
+          ? '正在同步 GitHub Issue…'
+          : '正在保存到本地看板…',
+      }
+    },
+    emit: notice => events.push(notice),
+    intervalMs: 5,
+    pollMs: 5,
+    now: () => nowValue,
+  })
+
+  assert.equal(events.length, 1)
+  assert.equal(events[0].kind, 'save')
+  assert.equal(events[0].phase, 'progress')
+  assert.equal(events[0].message, '正在保存「保存前」 · 正在准备保存需求…')
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(polls[0], '/kanban/save-item/edit-progress')
+  assert.ok(events.some(notice =>
+    notice.kind === 'save' && notice.message.includes('正在同步 GitHub Issue…')))
+
+  nowValue = 2000
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.ok(events.some(notice => notice.phase === 'progress' && notice.elapsed === 2))
+
+  resolveSave({id: 'save-item', title: '保存完成', status: 'ready', priority: 'high'})
+  const saved = await run
+  stop()
+  assert.equal(saved.title, '保存完成')
+  assert.deepEqual(saved.attachments, [{id: 'attachment-1'}])
+  assert.equal(readKanbanCache(boardKey).cards[0].title, '保存完成')
+  assert.equal(readKanbanCache(boardKey).cards[0].status, 'ready')
+  assert.deepEqual(updates, [saved])
+  const success = events.find(notice => notice.phase === 'success')
+  assert.equal(success.kind, 'save')
+  assert.equal(success.message, '已保存「保存完成」。')
+
+  const countAfterSuccess = events.length
+  nowValue = 6000
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(events.length, countAfterSuccess)
+})
+
+test('编辑保存后台失败给出全局错误且不会自动重试', async () => {
+  const events = []
+  let attempts = 0
+  const failure = runBackgroundSaveTask({
+    itemId: 'save-failure',
+    title: '失败保存',
+    send: () => {
+      attempts += 1
+      return Promise.reject(new Error('服务端拒绝'))
+    },
+    emit: notice => events.push(notice),
+    intervalMs: 5,
+    now: () => 0,
+  })
+  assert.equal(attempts, 1)
+  assert.equal(await failure, null)
+  const errorNotice = events.find(notice => notice.phase === 'error')
+  assert.equal(errorNotice.kind, 'save')
+  assert.equal(errorNotice.tone, 'error')
+  assert.equal(errorNotice.message, '保存「失败保存」失败：服务端拒绝')
+  const countAfterFailure = events.length
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(events.length, countAfterFailure)
+  assert.equal(attempts, 1)
+})
+
 test('新建需求 operation id 在连续任务间保持唯一', () => {
   const ids = new Set(Array.from({length: 20}, () => nextCreateOperationId()))
   assert.equal(ids.size, 20)
@@ -446,15 +572,19 @@ test('创建完成只更新目标看板的缓存与订阅，不写入其他看�
   assert.equal(updatesA.length, 1)
 })
 
-test('新建需求提交后立即关闭弹窗并在后台执行，编辑与拆解保持同步', () => {
+test('新建与编辑保存均立即关闭弹窗并在后台执行，拆解保持原有同步行为', () => {
   const source = readFileSync(new URL('./dist/kanban.js', import.meta.url), 'utf8')
   const submitStart = source.indexOf('function submitNewRequirement()')
-  const saveStart = source.indexOf('async function save(event)')
+  const saveStart = source.indexOf('function save(event)')
+  const decomposeStart = source.indexOf('async function decompose()', saveStart)
   assert.ok(submitStart > 0 && saveStart > submitStart)
+  assert.ok(decomposeStart > saveStart)
   const submit = source.slice(submitStart, saveStart)
+  const save = source.slice(saveStart, decomposeStart)
 
   assert.match(source, /if \(!targetId\) \{\s*submitNewRequirement\(\)\s*return\s*\}/)
   assert.doesNotMatch(source, /await runBackgroundCreateTask\(/)
+  assert.doesNotMatch(source, /await runBackgroundSaveTask\(/)
   assert.doesNotMatch(source, /await fetch\('\/api\/kanban\/create-with-attachments'/)
   assert.match(source, /const operationId = nextCreateOperationId\(\)/)
   assert.match(source, /const body = payload\(\)/)
@@ -470,7 +600,6 @@ test('新建需求提交后立即关闭弹窗并在后台执行，编辑与拆�
   assert.match(source, /saved\?\.approval_warning \|\| \(saved\?\.status === 'backlog'/)
   assert.match(source, /已自动批准并加入待办/)
   assert.match(source, /已提交，等待评审后加入待办/)
-  assert.match(source, /const saved = await request\('\/kanban\/' \+ targetId, 'PATCH', payload\(\)\)/)
   assert.match(source, /if \(!notice\?\.itemId \|\| notice\.kind === 'create'\) return/)
   assert.match(source, /点击“保存”后立即转入后台，可继续操作其他页面；完成后会在右下角提示。/)
   assert.match(source, /const writeVersion = readKanbanWriteVersion\(boardCacheKey\)/)
@@ -485,4 +614,38 @@ test('新建需求提交后立即关闭弹窗并在后台执行，编辑与拆�
   assert.ok(closeIndex > sendIndex)
   assert.ok(runIndex > closeIndex)
   assert.doesNotMatch(submit, /onOpenMainAgent|go\(/)
+
+  assert.match(save, /function save\(event\)/)
+  assert.match(save, /const body = payload\(\)/)
+  assert.match(save, /send: \(\) => request\('\/kanban\/' \+ targetId, 'PATCH', body\)/)
+  assert.match(save, /runBackgroundSaveTask\(\{/)
+  assert.doesNotMatch(save, /await request\('\/kanban\/' \+ targetId, 'PATCH'/)
+  assert.doesNotMatch(save, /setBusy\(true\)/)
+  const saveBodyIndex = save.indexOf('const body = payload()')
+  const saveCloseIndex = save.indexOf('setEditing(null)')
+  const saveRunIndex = save.indexOf('runBackgroundSaveTask({')
+  assert.ok(saveBodyIndex >= 0)
+  assert.ok(saveCloseIndex > saveBodyIndex)
+  assert.ok(saveRunIndex > saveCloseIndex)
+  assert.match(save, /setActiveSaveIds\(new Set\(ACTIVE_SAVES\.keys\(\)\)\)/)
+})
+
+test('看板保留模块级保存状态并提供可点击的保存中与通用进度弹窗', () => {
+  const source = readFileSync(new URL('./dist/kanban.js', import.meta.url), 'utf8')
+  assert.match(source, /const ACTIVE_SAVES = new Map\(\)/)
+  assert.match(source, /const \[activeSaveIds, setActiveSaveIds\] = useState\(\(\) => new Set\(ACTIVE_SAVES\.keys\(\)\)\)/)
+  assert.match(source, /const kind = notice\.kind === 'save' \? 'save' : 'claim'/)
+  assert.match(source, /saving: activeSaveIds\.has\(card\.id\)/)
+  assert.match(source, /if \(ACTIVE_SAVES\.has\(targetId\) \|\| ACTIVE_CLAIMS\.has\(targetId\)\) return/)
+  assert.match(source, /if \(ACTIVE_SAVES\.has\(targetId\)\)[\s\S]{0,180}setClaimProgressView\(activeSave\)/)
+  assert.match(source, /if \(saving\) \{\s*onClaim\(card\)[\s\S]{0,30}return/)
+  assert.match(source, /saving && h\('button'[\s\S]{0,240}'保存中'\)/)
+  assert.match(source, /draggable: !saving/)
+  assert.match(source, /if \(ACTIVE_SAVES\.has\(card\.id\)\) return/)
+  assert.match(source, /disabled: saving \|\| \(!claiming && blockedBy\.length > 0\)/)
+  assert.match(source, /title: saving\s*\?\s*'保存中，暂不可领取'/)
+  assert.match(source, /claimProgressView\?\.kind === 'save' \? 'save' : 'claim'/)
+  assert.match(source, /title: `正在\$\{progressVerb\}需求`/)
+  assert.match(source, /后台正在处理\$\{progressVerb\}，可以关闭此窗口；关闭不会中止任务。/)
+  assert.match(source, /再次点击“\$\{progressVerb\}中”可查看最新进度/)
 })
