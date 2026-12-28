@@ -7,7 +7,7 @@ import pytest
 
 import conflict_agent
 import conflict_test_triage as triage
-from test_conflict_resolution import _client, _git, _repo, _requirement, requirement_lock_remote
+from test_conflict_resolution import _git, _repo
 
 
 def _write(root, name, content):
@@ -208,6 +208,49 @@ def test_case_triage_runs_exact_pytest_nodeids_and_requires_each_case(tmp_path, 
     assert {case["status"] for case in report["tests"][0]["cases"]} == {"blocked"}
 
 
+def test_fixed_gate_failure_returns_raw_evidence_without_baseline(tmp_path, monkeypatch):
+    case_id = "backend/test_core.py::test_value"
+    group = _case_group("backend/test_core.py", "pytest", [
+        _case(case_id, case_id, "test_value"),
+    ])
+    report, _calls, verify, _tree = _case_verify_environment(
+        tmp_path,
+        monkeypatch,
+        groups=[group],
+        results={"backend/test_core.py": {
+            "status": "failed", "reason": "断言失败", "output": "AssertionError: boom\n",
+            "timed_out": False, "completed_cases": 1, "elapsed_seconds": 1,
+            "passed_cases": [],
+        }},
+    )
+    trees = []
+
+    def execute(root, tree, jobs, **options):
+        trees.append(tree)
+        assert tree != "b" * 40
+        entry, _item = jobs[0]
+        entry.update(
+            status="failed", exit_code=1,
+            output="FAILED backend/test_core.py::test_value - AssertionError: boom\n1 failed\n",
+        )
+        result = {
+            "status": "failed", "reason": "断言失败",
+            "output": "FAILED backend/test_core.py::test_value - AssertionError: boom\n1 failed\n",
+            "timed_out": False, "completed_cases": 1, "elapsed_seconds": 1,
+            "passed_cases": [],
+        }
+        return {entry["file"]: result}
+
+    monkeypatch.setattr(triage.conflict_checks, "execute", execute)
+    with pytest.raises(RuntimeError, match="未通过"):
+        verify(fixed_gate=True, compare_baseline=False)
+
+    assert trees == ["t" * 40]
+    assert report["tests"][0]["baseline"] == "not_run"
+    assert report["tests"][0]["failures"][0]["kind"] == "new"
+    assert "AssertionError: boom" in report["tests"][0]["failures"][0]["detail"]
+
+
 def test_case_triage_runs_node_name_pattern_instead_of_whole_file(tmp_path, monkeypatch):
     group = _case_group("frontend/core.test.mjs", "node", [
         _case("frontend/core.test.mjs::alpha", "alpha", "alpha"),
@@ -281,7 +324,7 @@ def test_case_triage_adds_agent_supplied_case_to_required_checklist(tmp_path, mo
     assert {case["id"] for case in report["tests"][0]["cases"]} == {existing, added}
 
 
-def test_conflict_prompt_lists_required_cases_and_forbids_removal(tmp_path):
+def test_conflict_prompt_lets_agent_verify_before_fixed_delivery_gate(tmp_path):
     report = {
         "base": "b" * 40,
         "conflicts": [],
@@ -302,12 +345,18 @@ def test_conflict_prompt_lists_required_cases_and_forbids_removal(tmp_path):
         },
         "",
         report,
+        can_delegate=True,
     )
-    assert "backend/test_core.py · test_value · 内容引用" in prompt
-    assert "只能补充，不能删减或跳过" in prompt
+    assert "结束本轮前自行运行与改动直接相关的验证" in prompt
+    assert "调用 request_delivery 请求 FlowPilot 运行固定门禁" in prompt
+    assert "只在收到交付请求后" in prompt
+    assert "delegate_task" in prompt and "wait_tasks" in prompt
+    assert "只有存在多个互不依赖" in prompt
+    assert "禁止自行运行任何测试" not in prompt
+    assert "选测清单" not in prompt
 
 
-def test_conflict_prompt_requests_expanded_selection_and_safe_baseline_fixes(tmp_path):
+def test_conflict_prompt_ignores_legacy_selection_errors(tmp_path):
     report = {
         "base": "b" * 40,
         "conflicts": ["backend/core.py"],
@@ -323,11 +372,10 @@ def test_conflict_prompt_requests_expanded_selection_and_safe_baseline_fixes(tmp
         "",
         report,
     )
-    assert "选测清单未通过规则校验" in prompt
-    assert "backend/helper.py" in prompt
-    assert "重新输出完整选测清单" in prompt
-    assert "main 上本来就存在但可安全修复的问题也要顺手在当前 PR 修复" in prompt
-    assert "可安全修复的也要顺手在当前 PR 修复" in prompt
+    assert "backend/core.py" in prompt
+    assert "选测清单" not in prompt
+    assert "选测" not in prompt
+    assert "自行为" in prompt or "自行运行" in prompt
 
 
 @pytest.mark.parametrize("case", [
@@ -351,7 +399,7 @@ def test_automatic_mode_compares_main_and_classifies_failures(tmp_path, monkeypa
             {"test_core.py": "名称匹配", "test_extra.py": "内容引用"},
         )
 
-    def build_plan_with_cases(path, tree, base, conflicts, select_optional, report, snapshot):
+    def build_plan_with_cases(path, tree, base, conflicts, select_optional, report):
         planned = plan(path, tree, base, head, conflicts, select_optional)
         changed, original, candidate, required, selected, suites, reasons = planned
         files = [
@@ -718,7 +766,7 @@ def test_missing_selection_retries_without_running_full_suites(tmp_path, monkeyp
         report["selection_asked"] = True
     calls = []
 
-    def selection_agent(problem, tree, facts):
+    def selection_agent(problem, tree):
         calls.append(problem)
         return "没有有效清单"
 
@@ -738,7 +786,8 @@ def test_missing_selection_retries_without_running_full_suites(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize("failure", [
-    "invalid", "Codex CLI 执行超时 (240s)", "HTTP 502", "resume", "stale", "persistent", "partial", "logic", "same_paths",
+    "invalid", "Codex CLI 执行超时 (240s)", "HTTP 502", "resume", "stale", "persistent", "partial", "logic",
+    "weakened_smoke",
 ])
 def test_invalid_selection_retry_drops_rejected_checks_and_runs_valid_manifest(
     tmp_path, monkeypatch, failure,
@@ -827,20 +876,14 @@ def test_invalid_selection_retry_drops_rejected_checks_and_runs_valid_manifest(
     calls = []
     replies = [reply("test_missing"), reply("test_ok")]
 
-    reads = []
-    collect = triage.selection.collect_facts
-    def count_reads(*args):
-        reads.append(args[1])
-        return collect(*args)
-    monkeypatch.setattr(triage.selection, "collect_facts", count_reads)
-
-    def selection_agent(problem, tree, facts):
-        assert facts["changed"] == {"backend/core.py"}
+    def selection_agent(problem, tree):
         calls.append(problem)
-        if failure == "same_paths":
-            if len(calls) == 2:
-                assert "路径未变" in problem
-            return reply("test_ok")
+        if failure == "weakened_smoke":
+            assert "只读复核冒烟修复" in problem
+            if len(calls) == 1:
+                return reply("test_missing")
+            assert "用例不存在" in problem
+            return reply("test_ok").replace('"scope":', '"logic_issue":"修复删除了保存断言", "scope":')
         if failure == "logic":
             if len(calls) == 1:
                 return reply("test_ok").replace('"scope":', '"logic_issue":"主线调用方读取 id，PR 只返回 key", "scope":')
@@ -863,13 +906,16 @@ def test_invalid_selection_retry_drops_rejected_checks_and_runs_valid_manifest(
 
     report = {"base": "b" * 40, "head": "h" * 40, "conflicts": [], "tests": [], "selection_asked": True}
     session = {"worktree_path": str(tmp_path)}
-    if failure == "same_paths":
-        triage.verify(session, report, select_optional=True, event=lambda *_: None,
-                      on_process=None, cancelled=lambda: False, selection_agent=selection_agent)
-        assert report["selection_tree"] == candidate and len(calls) == 1
-        candidate = "f" * 40
-        report["tree"] = candidate  # The repair loop has already recorded the new tree.
-        executed.clear()
+    if failure == "weakened_smoke":
+        report["failed_browser_tree"] = "a" * 40
+        triage.selection.capture_selection(report, reply("test_ok"))
+        with pytest.raises(RuntimeError, match="删除了保存断言"):
+            triage.verify(session, report, select_optional=True, event=lambda *_: None,
+                          on_process=None, cancelled=lambda: False, selection_agent=selection_agent)
+        assert len(calls) == 2 and report["tests"][0]["status"] == "passed"
+        with pytest.raises(RuntimeError, match="删除了保存断言"):
+            conflict_agent._require_auto_tests(report)
+        return
     if failure == "logic":
         with pytest.raises(RuntimeError, match="合并逻辑不兼容"):
             triage.verify(session, report, select_optional=True, event=lambda *_: None,
@@ -896,8 +942,7 @@ def test_invalid_selection_retry_drops_rejected_checks_and_runs_valid_manifest(
         selection_agent=selection_agent,
     )
     assert tree == candidate
-    assert reads.count(candidate) == 1
-    if failure in ("logic", "same_paths"):
+    if failure == "logic":
         assert len(calls) == 2 and not report.get("logic_issue")
     elif failure == "partial":
         assert len(calls) == 2
@@ -1023,158 +1068,6 @@ def test_rule_skip_does_not_call_selection_agent_or_run_tests(
     assert report["selection_source"] == "rule_skip"
     assert expected in report["summary"]
     assert any("按规则跳过" in title for title, _detail in events)
-
-
-@pytest.mark.parametrize("failure", ["new", "related", "unrelated"])
-def test_conflict_tests_gate_commit_and_record_followup(tmp_path, monkeypatch, failure, requirement_lock_remote):
-    client = _client(tmp_path)
-    root, worktree = _repo(tmp_path)
-    expected_core = 3 if failure != "related" else 4
-    _write(root, "core.py", "value = 0\n")
-    _write(root, "widget.py", "value = 0\n")
-    _write(root, "test_core.py", f"""
-from core import value
-
-def test_core():
-    assert value in (0, 1, {expected_core})
-""")
-    if failure == "related":
-        _write(root, "test_core.py", """
-import pytest
-from core import value
-
-def test_core():
-    if value != 4:
-        pytest.fail('existing core failure')
-""")
-    _write(root, "test_widget.py", f"""
-def test_widget():
-    assert {failure != 'unrelated'}, 'existing widget failure'
-""")
-    _git(root, "add", ".")
-    _git(root, "commit", "-m", "add test fixtures")
-    _git(worktree, "merge", "--ff-only", "main")
-    _write(worktree, "core.py", "value = 2\n")
-    _write(worktree, "widget.py", "value = 2\n")
-    _git(worktree, "commit", "-am", "feature")
-    original_head = triage._git(worktree, "rev-parse", "HEAD").strip()
-    _write(root, "core.py", "value = 1\n")
-    _git(root, "commit", "-am", "main change")
-
-    monkeypatch.setattr(conflict_agent.github_pr, "get_pull", lambda *a, **kw: {"pull": {
-        "head": {"ref": "feature/conflict"}, "base": {"ref": "main"},
-    }})
-    monkeypatch.setattr(conflict_agent, "_build_env_overrides", lambda *a: {})
-    monkeypatch.setattr(conflict_agent, "_requirement_pushed_tip",
-                        lambda db, session: conflict_agent._check_workspace(session, allow_untracked=True))
-    client.app.state.workbench_scheduler.enqueue = lambda **kwargs: kwargs["runner"]()
-    req = _requirement(client, root, worktree)
-    base = "/api/workbench/conflict-agents"
-    session = client.post(f"{base}/from-requirement/{req}").json()["session"]
-    url = f"{base}/sessions/{session['id']}"
-    manifest = {
-        "scope": "conflict_modules",
-        "summary": "core 冲突与 widget 改动分别由对应测试覆盖",
-        "checks": [
-            {"kind": "pytest", "file": "test_core.py", "selector": "test_core",
-             "reason": "覆盖 core 冲突"},
-            {"kind": "pytest", "file": "test_widget.py", "selector": "test_widget",
-             "reason": "覆盖 widget 改动"},
-        ],
-        "coverage": [
-            {"paths": ["core.py"], "checks": ["pytest::test_core.py::test_core"],
-             "reason": "core 是冲突文件"},
-            {"paths": ["widget.py"], "checks": ["pytest::test_widget.py::test_widget"],
-             "reason": "widget 是本 PR 改动"},
-        ],
-        "limitations": [],
-    }
-    resolved_text = (
-        "合并已解决\n" + triage.selection.SELECTION_START + "\n"
-        + json.dumps(manifest, ensure_ascii=False) + "\n"
-        + triage.selection.SELECTION_END
-    )
-
-    def resolve(**kwargs):
-        checkout = Path(kwargs["worktree_path"])
-        assert (checkout / ".git").exists()
-        assert triage._paths(checkout, "diff", "--name-only", "--diff-filter=U", "-z") == {"core.py"}
-        _write(checkout, "core.py", f"value = {3 if failure == 'unrelated' else 9}\n")
-        assert "禁止暂存" in kwargs["prompt"]
-        return SimpleNamespace(ok=True, text=resolved_text, error="", status="completed")
-
-    if failure == "unrelated":
-        def unresolved(**kwargs):
-            return SimpleNamespace(ok=True, text="未实际处理冲突", error="", status="completed")
-
-        monkeypatch.setattr(conflict_agent, "run_cli_harness", unresolved)
-        assert client.post(f"{url}/run", json={}).status_code == 202
-        pending = client.get(url).json()
-        assert pending["session"]["status"] == "failed"
-        assert "未标记为已解决" in pending["session"]["last_error"]
-        assert pending["triage"]["tests"] == []
-        assert triage._git(worktree, "rev-parse", "HEAD").strip() == original_head
-        _write(worktree, "test_unrelated_draft.py", "raise AssertionError('无关未跟踪文件')\n")
-
-    monkeypatch.setattr(conflict_agent, "run_cli_harness", resolve)
-    assert client.post(f"{url}/run", json={}).status_code == 202
-    result = client.get(url).json()
-    report = result["triage"]
-    assert report["conflicts"] == ["core.py"]
-    assert report["planned"] == 2
-    assert [(test["file"], test["required"]) for test in report["tests"]] == [
-        ("test_core.py", True), ("test_widget.py", True),
-    ]
-    errors = [entry for test in report["tests"] for entry in test["failures"]]
-    assert [entry["kind"] for entry in errors] == [failure], result
-    followup = f"{url}/failures/{errors[0]['id']}/followup"
-    if failure == "related":
-        assert result["session"]["status"] == "awaiting_acceptance", result
-        assert "1 项既有相关失败" in report["summary"]
-        assert report["tests"][0]["status"] == "deferred"
-        followed = client.post(followup)
-        assert followed.status_code == 200, followed.text
-        assert followed.json()["requirement_id"]
-    elif failure == "unrelated":
-        assert "1 项既有无关失败" in report["summary"]
-        assert result["session"]["status"] == "awaiting_acceptance", result
-        assert triage._git(worktree, "rev-parse", "HEAD").strip() != original_head
-        assert (worktree / "test_unrelated_draft.py").is_file()
-        assert "test_unrelated_draft.py" not in triage._paths(
-            worktree, "ls-tree", "-r", "--name-only", "-z", "HEAD",
-        )
-        first = client.post(followup)
-        assert first.status_code == 200, first.text
-        assert client.post(followup).json() == first.json()
-        cards = client.get("/api/kanban").json()
-        backlog = [card for card in cards if card["status"] == "backlog"]
-        assert [card["id"] for card in backlog] == [first.json()["requirement_id"]]
-        assert "existing widget failure" in backlog[0]["detail"]
-    else:
-        assert result["session"]["status"] == "failed", result
-        assert triage._git(worktree, "rev-parse", "HEAD").strip() == original_head
-        followed = client.post(followup)
-        assert followed.status_code == 200, followed.text
-        assert followed.json()["requirement_id"]
-        assert client.post(f"{url}/accept", json={}).status_code == 409
-
-        repair_modes = []
-        def repair(**kwargs):
-            repair_modes.append(kwargs["mode"])
-            if kwargs["mode"] == "readonly":
-                assert "路径未变" in kwargs["prompt"]
-                return SimpleNamespace(ok=True, text=resolved_text, error="", status="completed")
-            assert "test_core.py" in kwargs["prompt"]
-            checkout = Path(kwargs["worktree_path"])
-            _write(checkout, "core.py", f"value = {expected_core}\n")
-            return SimpleNamespace(ok=True, text="已修复 core", error="", status="completed")
-
-        monkeypatch.setattr(conflict_agent, "run_cli_harness", repair)
-        assert client.post(f"{url}/run", json={}).status_code == 202
-        retried = client.get(url).json()
-        assert retried["session"]["status"] == "awaiting_acceptance", retried
-        assert repair_modes == ["code", "readonly"]
-        assert retried["triage"]["status"] == "passed"
 
 
 def test_slow_tests_first_without_moving_commands():

@@ -8,6 +8,7 @@ import os
 import platform
 import shlex
 import re
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -531,11 +532,11 @@ SYSTEM_RULES = """你是本轮主 Agent，也是当前 FlowPilot 需求的交付
 7. 涉及产品取舍、破坏性操作或超出当前需求范围时，先向用户提出明确问题，不要自行扩大范围。
 8. 汇总先给结论，再列关键证据、建议和未解决项。合并重复发现，不复述工具日志、分工过程或整篇子报告。用户明确指定的格式、篇幅和交付内容优先。"""
 
-DEVELOPMENT_RULES = SYSTEM_RULES + """
+DEVELOPMENT_RULES = SYSTEM_RULES + r"""
 9. 仅在本轮实现了可试用的功能改动时，交付前在当前 Worktree 的“被开发项目”内准备 1～3 个能看出本次变化的具体验收用例，优先使用合成数据。用例必须存在于项目自身的实际页面、数据或交互中，用户按项目原有启动方式打开项目即可试用；不得用 FlowPilot 对话中的说明、主 Agent 页面里的演示面板、独立 HTML、截图或文字说明替代项目内用例。
 10. 优先复用项目已有的 seed、fixture、demo 或开发/测试开关。缺少时，在权限允许且确认隔离的前提下，于项目内补充仅开发/测试环境加载的最小合成数据，并落到项目代码或版本化夹具，让项目原有开发命令或现有入口直接提供；不得只写临时本地数据。必要时将样例准备写入实现任务 scope，或派发仅限项目内开发/测试样例的可写验收子任务。保持正式环境默认行为和原有业务操作不变，不要求用户额外导入数据，不新增独立演示页面或必填步骤。
 11. 交付前用项目原有启动方式和隔离数据核对样例确实出现在改动页面并可操作，测试后关闭自己启动的进程。禁止读取或使用真实敏感数据、改写用户已有数据、向正式环境注入样例或自动触发外部操作。无法安全预置时如实说明原因，提供用户可在被开发项目页面直接输入的合成示例和最短复现路径；不要把预期写成已验证结果。
-12. 交付回复只简短说明被开发项目内的入口、示例数据、操作和预期变化，不用说明文字替代项目内用例。纯问答、调研、审查、文档或生成 Commit/PR 文案时不准备样例、不加相关说明。"""
+12. 交付回复只简短说明被开发项目内的入口、示例数据、操作和预期变化，不用说明文字替代项目内用例。涉及页面或交互的改动，交付必须单独一行写明“手动试用”命令：在 Worktree 根目录运行 `.\.venv\Scripts\python.exe desktop\host.py`，并说明打开终端输出的地址后的操作和预期变化；同时附上验收用例命令。`dev.ps1` 仅作备选。纯问答、调研、审查、文档或生成 Commit/PR 文案时不准备样例、不加相关说明。"""
 
 RESEARCH_SUMMARY = (
     "调研报告默认控制在 600 字以内。完整覆盖用户指定的主题即可：一句总评，每个主题一行，"
@@ -554,8 +555,79 @@ _TASK_GATE = threading.BoundedSemaphore(4)
 _SUBTASK_DISPATCH_LOCK = threading.RLock()
 _ACTIVE_SUBTASKS_LOCK = threading.RLock()
 _ACTIVE_SUBTASKS: dict[str, dict] = {}
+CONFLICT_PARENT_PREFIX = "conflict:"
+CONFLICT_DELIVERY_EVENT_PREFIX = "conflict-delivery-request:"
 SUBTASK_CANCELLED_ERROR = "主 Agent 已取消，子任务已中断。"
 SUBTASK_STALE_ERROR = "子任务执行线程已结束，结果未回写（可能因服务重启或执行被中断）。"
+
+
+def _is_conflict_parent(agent_id: str) -> bool:
+    return str(agent_id or "").startswith(CONFLICT_PARENT_PREFIX)
+
+
+def conflict_delivery_event_id(turn_message_id: str) -> str:
+    return CONFLICT_DELIVERY_EVENT_PREFIX + str(turn_message_id or "")
+
+
+def _delegation_parent(conn, agent_id: str) -> dict | None:
+    """Resolve either a main-agent row or a conflict session as sub-task owner."""
+    identifier = str(agent_id or "")
+    if _is_conflict_parent(identifier):
+        session_id = identifier[len(CONFLICT_PARENT_PREFIX):]
+        table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='wb_conflict_session'",
+        ).fetchone()
+        if not table:
+            return None
+        row = conn.execute(
+            "SELECT * FROM wb_conflict_session WHERE id=?",
+            (session_id,),
+        ).fetchone()
+        if not row:
+            return None
+        session = dict(row)
+        worktree = str(
+            session.get("repo_lock_cli_path")
+            or session.get("worktree_path")
+            or ""
+        )
+        title = str(
+            session.get("requirement_title")
+            or f"PR #{session.get('pr_number') or ''}"
+        )
+        return {
+            "id": identifier,
+            "agent_kind": "conflict",
+            "session_id": session_id,
+            "requirement_id": str(session.get("requirement_id") or ""),
+            "requirement_title": title,
+            "worktree_path": worktree,
+            "workspace_path": worktree,
+            "branch": str(session.get("branch") or ""),
+            "executor_kind": "cli",
+            "executor_id": str(session.get("cli_id") or ""),
+            "model": str(session.get("model") or ""),
+            "execution_mode": "code",
+            "context_packet": {
+                "requirement": {
+                    "title": title,
+                    "detail": str(
+                        session.get("pr_body")
+                        or session.get("pr_title")
+                        or "解决当前 PR 的冲突并请求交付验收。"
+                    ),
+                },
+                "workspace": {
+                    "worktree_path": worktree,
+                    "branch": str(session.get("branch") or ""),
+                },
+            },
+        }
+    row = conn.execute(
+        "SELECT * FROM wb_main_agent WHERE id=?",
+        (identifier,),
+    ).fetchone()
+    return _public_agent(row) if row else None
 
 
 def _delegation_tools() -> list[dict]:
@@ -565,7 +637,7 @@ def _delegation_tools() -> list[dict]:
             "function": {
                 "name": "delegate_task",
                 "description": (
-                    "主 Agent 可主动派发可独立验收的代码调研、功能实现或独立审查。"
+                    "父 Agent 可主动派发可独立验收的代码调研、功能实现或独立审查。"
                     "系统按 task_type 从路由表选择满足条件的执行器。派发成功后返回 task_id，"
                     "可用 wait_tasks 或 list_tasks 获取进度和结果。实现任务应是可独立交付的功能切片，"
                     "在 scope 中写清范围和验收边界。未完成子任务达到容量上限时，"
@@ -597,7 +669,7 @@ def _delegation_tools() -> list[dict]:
             "type": "function",
             "function": {
                 "name": "wait_tasks",
-                "description": "等待已派发的子任务完成，返回每个子任务的状态和结果摘要。",
+                "description": "等待当前父会话已派发的子任务完成，返回每个子任务的状态和结果摘要。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -618,7 +690,7 @@ def _delegation_tools() -> list[dict]:
             "type": "function",
             "function": {
                 "name": "list_tasks",
-                "description": "查看当前会话已派发子任务的状态和结果摘要。",
+                "description": "查看当前父会话已派发子任务的状态和结果摘要。",
                 "parameters": {"type": "object", "properties": {}},
             },
         },
@@ -1379,6 +1451,28 @@ def _default_delegation_modules() -> list[dict]:
         }
         for spec in DELEGATION_MODULE_SPECS
     ]
+
+
+def _conflict_delivery_tool() -> dict:
+    return {
+        "type": "function",
+        "function": {
+            "name": "request_delivery",
+            "description": (
+                "仅在当前修复已经完成并自行验证后调用，请求 FlowPilot 在最终目录树运行项目固定门禁。"
+                "调用后结束本轮，不要运行流程中的其他命令或继续修改。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "summary": {
+                        "type": "string",
+                        "description": "改动和自行验证结果的简短摘要",
+                    },
+                },
+            },
+        },
+    }
 
 
 def _normalize_delegation_modules(
@@ -4808,6 +4902,29 @@ def _record_harness_event(connect, event: dict) -> None:
     data = event.get("data") or {}
     try:
         with connect() as conn:
+            if _is_conflict_parent(str(event.get("agent_id") or "")):
+                session_id = str(event["agent_id"])[len(CONFLICT_PARENT_PREFIX):]
+                child_data = dict(data) if isinstance(data, dict) else {"value": data}
+                child_data.update({
+                    "actor": str(event.get("actor") or "sub_agent"),
+                    "task_id": str(event.get("task_id") or ""),
+                    "turn_message_id": str(event.get("turn_message_id") or ""),
+                    "subagent": True,
+                })
+                conn.execute(
+                    "INSERT OR REPLACE INTO wb_conflict_event("
+                    "id,session_id,kind,title,detail,data,created) VALUES(?,?,?,?,?,?,?)",
+                    (
+                        identifier, session_id,
+                        str(event.get("kind") or "progress"),
+                        title,
+                        str(detail or "")[:4000],
+                        json.dumps(child_data, ensure_ascii=False)[:8000],
+                        str(event.get("created") or now()),
+                    ),
+                )
+                conn.commit()
+                return
             if str(event.get("kind") or "") == "image" and isinstance(data, dict):
                 row = conn.execute(
                     "SELECT id, worktree_path, requirement_id FROM wb_main_agent WHERE id=?",
@@ -5322,7 +5439,7 @@ def _resolve_api_executor(conn, agent: dict):
     return connection, api_key
 
 
-SUBAGENT_SYSTEM_RULES = """你是 FlowPilot 的子 Agent，只负责主 Agent 派发的一个子任务。
+SUBAGENT_SYSTEM_RULES = """你是 FlowPilot 的子 Agent，只负责父 Agent 派发的一个子任务。
 
 工作规则：
 1. 只处理子任务说明里的目标，不擅自扩大范围；需要修改文件时只改任务授权的文件，不提交、推送、合并或删除文件。
@@ -5397,7 +5514,35 @@ def _subtask_is_active(task_id: str) -> bool:
 def _terminate_subtask_process(proc) -> None:
     try:
         if proc is not None and getattr(proc, "poll", lambda: 0)() is None:
-            proc.kill()
+            pid = getattr(proc, "pid", None)
+            if os.name == "nt" and pid:
+                try:
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(pid)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=10,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                if getattr(proc, "poll", lambda: 0)() is None:
+                    proc.kill()
+            elif pid:
+                try:
+                    group = os.getpgid(pid)
+                    if group == pid:
+                        os.killpg(group, signal.SIGKILL)
+                    else:
+                        proc.kill()
+                except (OSError, ProcessLookupError):
+                    proc.kill()
+            else:
+                proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
     except Exception:
         pass
 
@@ -5451,6 +5596,19 @@ def _settle_agent_subtasks(
 
 
 def _cancel_agent_subtasks(conn, agent_id: str, reason: str = SUBTASK_CANCELLED_ERROR) -> int:
+    _signal_agent_subtasks(agent_id)
+    return _settle_agent_subtasks(conn, agent_id, "cancelled", reason)
+
+
+def settle_conflict_subtasks(conn, agent_id: str, reason: str) -> int:
+    """Close child work after its conflict-parent turn has ended."""
+    if not _is_conflict_parent(agent_id):
+        return 0
+    table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='wb_main_agent_task'",
+    ).fetchone()
+    if not table:
+        return 0
     _signal_agent_subtasks(agent_id)
     return _settle_agent_subtasks(conn, agent_id, "cancelled", reason)
 
@@ -5586,24 +5744,41 @@ def _record_subtask_status(conn, agent_id: str, task: dict, status: str) -> str:
     content = f"子任务“{task.get('title') or ''}”{label} · {executor}"
     if status == "failed" and task.get("error"):
         content += f"\n{task['error']}"
-    return _insert_message(
-        conn,
-        agent_id,
-        "system",
-        content,
-        {
-            "event": "subtask_status",
-            "task_id": task.get("id") or "",
-            "title": task.get("title") or "",
-            "task_type": task.get("task_type") or "",
-            "task_title": _subtask_type_title(task.get("task_type")),
-            "status": status,
-            "executor_kind": task.get("executor_kind") or "",
-            "executor_id": task.get("executor_id") or "",
-            "executor_name": executor,
-            "error": task.get("error") or "",
-        },
-    )
+    metadata = {
+        "event": "subtask_status",
+        "task_id": task.get("id") or "",
+        "title": task.get("title") or "",
+        "task_type": task.get("task_type") or "",
+        "task_title": _subtask_type_title(task.get("task_type")),
+        "status": status,
+        "executor_kind": task.get("executor_kind") or "",
+        "executor_id": task.get("executor_id") or "",
+        "executor_name": executor,
+        "error": task.get("error") or "",
+    }
+    if _is_conflict_parent(agent_id):
+        session_id = agent_id[len(CONFLICT_PARENT_PREFIX):]
+        message_id = str(uuid4())
+        timestamp = now()
+        conn.execute(
+            "INSERT INTO wb_conflict_message(id,session_id,role,content,metadata,created) "
+            "VALUES(?,?,?,?,?,?)",
+            (
+                message_id, session_id, "system", content,
+                json.dumps(metadata, ensure_ascii=False), timestamp,
+            ),
+        )
+        conn.execute(
+            "INSERT INTO wb_conflict_event(id,session_id,kind,title,detail,data,created) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (
+                str(uuid4()), session_id, "progress",
+                "子 Agent · " + label, content,
+                json.dumps(metadata, ensure_ascii=False), timestamp,
+            ),
+        )
+        return message_id
+    return _insert_message(conn, agent_id, "system", content, metadata)
 
 
 def _subtask_limits(*instructions: str) -> tuple[int | None, bool]:
@@ -5672,21 +5847,18 @@ def _run_subtask(connect, agent_id: str, task_id: str) -> None:
                     conn.commit()
                     _record_subtask_status(conn, agent_id, task, "running")
                     conn.commit()
-                    agent_row = conn.execute(
-                        "SELECT * FROM wb_main_agent WHERE id=?", (agent_id,),
-                    ).fetchone()
-                    if not agent_row:
+                    agent = _delegation_parent(conn, agent_id)
+                    if not agent:
                         conn.execute(
                             "UPDATE wb_main_agent_task SET status='failed', error=?, finished=?, updated=? WHERE id=?",
-                            ("父主 Agent 会话不存在。", now(), now(), task_id),
+                            ("父 Agent 会话不存在。", now(), now(), task_id),
                         )
                         _record_subtask_status(
-                            conn, agent_id, {**task, "error": "父主 Agent 会话不存在。"}, "failed",
+                            conn, agent_id, {**task, "error": "父 Agent 会话不存在。"}, "failed",
                         )
                         conn.commit()
                         finalized = True
                         return
-                    agent = _public_agent(agent_row)
                     prompt = _subtask_prompt(agent, task)
                     status, result, error = "failed", "", ""
                     task_meta: dict = {}
@@ -6297,12 +6469,57 @@ def _execute_tool(connect, agent: dict, message_id: str, name: str, raw_args: st
     if name == "update_context_notes":
         notes = str(args.get("notes") or "").strip()[:4000]
         with connect() as conn:
-            conn.execute(
-                "UPDATE wb_main_agent SET context_notes=?, updated=? WHERE id=?",
-                (notes, now(), agent["id"]),
-            )
+            if _is_conflict_parent(str(agent.get("id") or "")):
+                session_id = str(agent["id"])[len(CONFLICT_PARENT_PREFIX):]
+                conn.execute(
+                    "UPDATE wb_conflict_session SET context_summary=?, updated=? WHERE id=?",
+                    (notes, now(), session_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE wb_main_agent SET context_notes=?, updated=? WHERE id=?",
+                    (notes, now(), agent["id"]),
+                )
             conn.commit()
         return {"ok": True, "saved_chars": len(notes)}
+    if name == "request_delivery":
+        identifier = str(agent.get("id") or "")
+        if not _is_conflict_parent(identifier):
+            return {"ok": False, "error": "只有冲突处理 Agent 可以请求交付验收。"}
+        session_id = identifier[len(CONFLICT_PARENT_PREFIX):]
+        summary = str(args.get("summary") or "").strip()[:1200]
+        with connect() as conn:
+            session_exists = conn.execute(
+                "SELECT 1 FROM wb_conflict_session WHERE id=?",
+                (session_id,),
+            ).fetchone()
+            if not session_exists:
+                return {"ok": False, "error": "当前冲突处理会话不存在。"}
+            conn.execute(
+                "INSERT OR IGNORE INTO wb_conflict_event"
+                "(id,session_id,kind,title,detail,data,created) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (
+                    conflict_delivery_event_id(message_id),
+                    session_id,
+                    "delivery_request",
+                    "请求交付验收",
+                    summary or "Agent 已完成本轮修改并请求运行固定门禁。",
+                    json.dumps(
+                        {
+                            "event": "delivery_request",
+                            "turn_message_id": message_id,
+                        },
+                        ensure_ascii=False,
+                    ),
+                    now(),
+                ),
+            )
+            conn.commit()
+        return {
+            "ok": True,
+            "next": "已登记交付请求。请结束本轮，FlowPilot 将在最终目录树运行固定门禁。",
+        }
     return {"ok": False, "error": f"未知工具：{name}"}
 
 

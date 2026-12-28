@@ -1,16 +1,26 @@
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+import check_runner
 import conflict_agent as ca
+import main_agents
 from test_conflict_resolution import (
     _advance_base, _client, _remote_batch_fixture, _repo, _requirement, requirement_lock_remote,
 )
 
 
 API = "/api/workbench/conflict-agents"
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _leave_pytest_temps_removable(tmp_path_factory):
+    yield
+    if os.name == "nt":
+        check_runner._make_tree_writable(tmp_path_factory.getbasetemp())
 
 
 @pytest.fixture
@@ -53,6 +63,18 @@ def batch(tmp_path_factory, monkeypatch):
         jobs=jobs, merged=merged, detail=detail, action=action, pulls=pulls,
         client=client, sid=sid,
     )
+
+
+def _ordered_batch_env(tmp_path_factory, monkeypatch, numbers, label="order"):
+    path = tmp_path_factory.mktemp(label)
+    client = _client(path)
+    monkeypatch.setattr(ca, "_ACTIVE_RUNS", {})
+    root, _, pulls, _ = _remote_batch_fixture(client, path, monkeypatch, numbers=numbers)
+    jobs = []
+    client.app.state.workbench_scheduler.enqueue = (
+        lambda **kw: jobs.append(kw) or {"id": "queued"}
+    )
+    return SimpleNamespace(client=client, root=root, pulls=pulls, jobs=jobs)
 
 
 def passed(session, report, **kw):
@@ -321,6 +343,17 @@ def test_unchanged_repair_does_not_blindly_retry_and_records_followup(batch, mon
 
     def repair(**kw):
         calls.append(kw)
+        with batch.client.app.state.connect() as conn:
+            conn.execute(
+                "INSERT INTO wb_conflict_event(id,session_id,kind,title,detail,data,created) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (
+                    main_agents.conflict_delivery_event_id(kw["turn_message_id"]),
+                    batch.sid, "delivery_request", "请求交付验收", "修复完成",
+                    "{}", "2026-01-01T00:00:00Z",
+                ),
+            )
+            conn.commit()
         return SimpleNamespace(ok=True, status="completed", text="修复", error="")
 
     with batch.client.app.state.connect() as conn:
@@ -336,70 +369,16 @@ def test_unchanged_repair_does_not_blindly_retry_and_records_followup(batch, mon
     monkeypatch.setattr(ca, "run_cli_harness", repair)
     monkeypatch.setattr(ca, "_build_env_overrides", lambda *a: {})
     batch.jobs.pop()()
-    assert len(calls) == 4, batch.detail()
+    assert len(calls) == 1, batch.detail()
     state = batch.detail()["triage"]["recovery"]
-    assert state["stopped"] and state["stalled"] == 4
-    assert "独立诊断" in calls[-1]["prompt"]
+    assert not state.get("stalled")
     assert all(call["timeout"] is None for call in calls)
     messages = [msg["content"] for msg in batch.detail()["messages"]]
     assert any("第 1/8 次修复" in content and "test_x" in content
                for content in messages), messages
-    assert all(call["resume_session_id"] == "" for call in calls[-2:])
-    assert all(
-        "test_x" in call["prompt"] and "禁止暂存" in call["prompt"]
-        and "PR 完整功能描述" in call["prompt"] and "滚动工作记忆" in call["prompt"]
-        for call in calls[-2:]
-    )
-    assert batch.detail()["session"]["external_session_id"] == ""
-    assert "新增失败" in batch.detail()["session"]["last_error"]
+    assert "test_x" in calls[-1]["prompt"] and "禁止暂存" in calls[-1]["prompt"]
+    assert "未修改工作树" in batch.detail()["session"]["last_error"]
     assert not batch.merged and not batch.jobs
-    with batch.client.app.state.connect() as conn:
-        cards = conn.execute(
-            "SELECT title FROM requirement WHERE title LIKE '修复测试失败%'",
-        ).fetchall()
-    assert len(cards) == 1 and "test_x" in cards[0][0]
-
-
-def test_baseline_failure_is_reviewed_then_carded_without_blocking_merge(batch, monkeypatch):
-    repairs = []
-    verifications = []
-
-    def fail(session, report, **kw):
-        verifications.append(kw)
-        tree = ca.triage._git(session["worktree_path"], "write-tree").strip()
-        head = ca.triage._git(session["worktree_path"], "rev-parse", "HEAD").strip()
-        workspace = ca._lock_workspace(session)
-        base = ca.conflict_repo_lock.current(workspace, "refs/heads/main")
-        report.update(
-            status="failed", tree=tree, base=base, head=head, summary="",
-            tests=[{
-                "file": "case.py", "status": "failed", "baseline": "failed",
-                "timed_out": False,
-                "failures": [{
-                    "id": "known-failure", "kind": "related",
-                    "case": "test_existing", "detail": "baseline failure",
-                }],
-            }],
-        )
-        raise RuntimeError("既有失败")
-
-    def repair(**kw):
-        repairs.append(kw)
-        assert "test_existing" in kw["prompt"]
-        return SimpleNamespace(ok=True, status="completed", text="无法安全修复", error="")
-
-    monkeypatch.setattr(ca.triage, "verify", fail)
-    monkeypatch.setattr(ca, "run_cli_harness", repair)
-    monkeypatch.setattr(ca, "_build_env_overrides", lambda *a: {})
-    batch.jobs.pop()()
-    assert len(repairs) == 1
-    assert len(verifications) == 1
-    assert batch.merged == [7]
-    detail = batch.detail()
-    assert detail["session"]["batch"]["last_error"] == ""
-    assert any("加入需求看板" in msg["content"] for msg in detail["messages"])
-    test, = detail["triage"]["tests"]
-    assert test["status"] == "deferred" and test["failures"][0]["requirement_id"]
 
 
 def test_main_change_requeues_fresh_verification(batch, monkeypatch):
@@ -643,3 +622,173 @@ def test_terminate_during_verification_releases_before_worker_returns(batch, mon
     assert len(batch.jobs) == 1
     batch.jobs.pop(0)()
     assert batch.merged == [7]
+
+
+def test_new_batch_orders_unsorted_pr_numbers_by_number(tmp_path_factory, monkeypatch):
+    env = _ordered_batch_env(tmp_path_factory, monkeypatch, (9, 7, 8), "order-new")
+
+    response = env.client.post(API + "/batches", json={
+        "repo": str(env.root), "pr_numbers": [9, 7, 8],
+    })
+    assert response.status_code == 202, response.text
+    data = response.json()
+    sessions = data["sessions"]
+
+    assert [item["pr_number"] for item in sessions] == [7, 8, 9]
+    assert [item["batch_order"] for item in sessions] == [1, 2, 3]
+    assert [item["batch_position"] for item in sessions] == [1, 2, 3]
+    assert [item["batch_total"] for item in sessions] == [3, 3, 3]
+    assert data["session_id"] == sessions[0]["id"]
+
+    listed = env.client.get(API + "/sessions").json()["sessions"]
+    assert [item["pr_number"] for item in listed] == [7, 8, 9]
+    assert [item["batch_position"] for item in listed] == [1, 2, 3]
+
+
+def test_append_smaller_pr_keeps_current_and_sorts_pending(tmp_path_factory, monkeypatch):
+    env = _ordered_batch_env(tmp_path_factory, monkeypatch, (5, 7, 8), "order-append")
+    created = env.client.post(API + "/batches", json={
+        "repo": str(env.root), "pr_numbers": [7, 8],
+    }).json()
+    batch_id = created["batch"]["id"]
+    current_id = created["session_id"]
+    with env.client.app.state.connect() as conn:
+        conn.execute(
+            "UPDATE wb_conflict_session SET status='running',turn_claimed=1 WHERE id=?",
+            (current_id,),
+        )
+        conn.commit()
+
+    response = env.client.post(
+        API + f"/batches/{batch_id}/pulls", json={"pr_numbers": [5]},
+    )
+    assert response.status_code == 202, response.text
+    data = response.json()
+    sessions = data["sessions"]
+
+    assert data["session_id"] == current_id
+    assert data["batch"]["current_session_id"] == current_id
+    assert [item["pr_number"] for item in sessions] == [7, 5, 8]
+    assert [item["batch_order"] for item in sessions] == [1, 2, 3]
+    assert [item["batch_position"] for item in sessions] == [1, 2, 3]
+
+    listed = env.client.get(API + "/sessions").json()["sessions"]
+    assert [item["pr_number"] for item in listed] == [5, 7, 8]
+    assert {item["pr_number"]: item["batch_position"] for item in listed} == {
+        5: 2, 7: 1, 8: 3,
+    }
+
+
+def test_auto_discovery_sorts_pending_after_history(tmp_path_factory, monkeypatch):
+    env = _ordered_batch_env(tmp_path_factory, monkeypatch, (8,), "order-discover")
+    created = env.client.post(API + "/batches", json={
+        "repo": str(env.root), "pr_numbers": [8], "watch_new_prs": True,
+    })
+    assert created.status_code == 202, created.text
+    batch_id = created.json()["batch"]["id"]
+    with env.client.app.state.connect() as conn:
+        conn.execute(
+            "UPDATE wb_conflict_session SET status='merged',pr_state='merged' "
+            "WHERE batch_id=? AND pr_number=8",
+            (batch_id,),
+        )
+        conn.execute(
+            "UPDATE wb_conflict_batch SET status='watching',current_session_id='' WHERE id=?",
+            (batch_id,),
+        )
+        conn.commit()
+
+    for number in (6, 5):
+        pull = dict(env.pulls[0])
+        pull.update(
+            number=number,
+            title=f"Remote PR {number}",
+            html_url=f"https://github.test/pull/{number}",
+            base=dict(pull["base"]),
+            head={**pull["head"], "ref": f"feature/remote-{number}"},
+        )
+        env.pulls.append(pull)
+
+    scanned = env.client.post(API + "/dispatch/scan", json={"repo": str(env.root)})
+    assert scanned.status_code == 200, scanned.text
+    with env.client.app.state.connect() as conn:
+        rows = conn.execute(
+            "SELECT pr_number,batch_order FROM wb_conflict_session "
+            "WHERE batch_id=? ORDER BY batch_order",
+            (batch_id,),
+        ).fetchall()
+    assert [(row[0], row[1]) for row in rows] == [(8, 1), (5, 2), (6, 3)]
+
+    listed = env.client.get(API + "/sessions").json()["sessions"]
+    assert [item["pr_number"] for item in listed] == [5, 6, 8]
+    assert {item["pr_number"]: item["batch_position"] for item in listed} == {
+        8: 1, 5: 2, 6: 3,
+    }
+
+
+def test_sessions_use_effective_order_for_legacy_batches_and_non_pr_rows(
+    tmp_path_factory, monkeypatch,
+):
+    env = _ordered_batch_env(tmp_path_factory, monkeypatch, (7, 8, 9), "order-legacy")
+    created = env.client.post(API + "/batches", json={
+        "repo": str(env.root), "pr_numbers": [9, 8, 7],
+    }).json()
+    batch_id = created["batch"]["id"]
+    by_pr = {item["pr_number"]: item["id"] for item in created["sessions"]}
+    with env.client.app.state.connect() as conn:
+        conn.execute(
+            "UPDATE wb_conflict_session SET status='ready',turn_claimed=0 WHERE batch_id=?",
+            (batch_id,),
+        )
+        conn.execute(
+            "UPDATE wb_conflict_session SET status='queued' WHERE id=?",
+            (by_pr[8],),
+        )
+        conn.execute(
+            "UPDATE wb_conflict_session SET batch_order=CASE pr_number "
+            "WHEN 8 THEN 1 WHEN 9 THEN 2 ELSE 3 END WHERE batch_id=?",
+            (batch_id,),
+        )
+        conn.execute(
+            "UPDATE wb_conflict_batch SET status='processing',current_session_id=? WHERE id=?",
+            (by_pr[8], batch_id),
+        )
+        conn.execute(
+            """INSERT INTO wb_conflict_session(
+                   id,requirement_id,source_kind,repo_root,status,created,updated
+               ) VALUES(?,?,?,?,?,?,?)""",
+            (
+                "legacy-non-pr-old", "legacy-non-pr-old", "requirement", str(env.root),
+                "ready", "2026-12-20T00:00:00+00:00", "2026-12-20T00:00:00+00:00",
+            ),
+        )
+        conn.execute(
+            """INSERT INTO wb_conflict_session(
+                   id,requirement_id,source_kind,repo_root,status,created,updated
+               ) VALUES(?,?,?,?,?,?,?)""",
+            (
+                "legacy-non-pr-new", "legacy-non-pr-new", "requirement", str(env.root),
+                "ready", "2026-12-21T00:00:00+00:00", "2026-12-21T00:00:00+00:00",
+            ),
+        )
+        conn.commit()
+
+    listed = env.client.get(API + "/sessions").json()["sessions"]
+    assert [item["pr_number"] for item in listed] == [7, 8, 9, None, None]
+    assert [item["id"] for item in listed[-2:]] == [
+        "legacy-non-pr-new", "legacy-non-pr-old",
+    ]
+    assert {item["pr_number"]: item["batch_position"] for item in listed[:3]} == {
+        7: 2, 8: 1, 9: 3,
+    }
+
+    with env.client.app.state.connect() as conn:
+        ordered = ca._normalize_batch_order(conn, batch_id)
+        conn.commit()
+        rows = conn.execute(
+            "SELECT pr_number,batch_order FROM wb_conflict_session "
+            "WHERE batch_id=? ORDER BY batch_order",
+            (batch_id,),
+        ).fetchall()
+    assert ordered == [by_pr[8], by_pr[7], by_pr[9]]
+    assert [(row[0], row[1]) for row in rows] == [(8, 1), (7, 2), (9, 3)]

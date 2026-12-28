@@ -504,6 +504,25 @@ def _claim_repository(tmp_path):
     return repo, remote
 
 
+def _github_test_issue(number, title=None, **overrides):
+    issue = {
+        "number": number,
+        "title": title or f"GitHub Issue {number}",
+        "body": f"远端说明 {number}",
+        "state": "open",
+        "labels": [
+            {"name": "fp:approved"},
+            {"name": "priority:medium"},
+        ],
+        "assignees": [],
+        "html_url": f"https://github.com/acme/demo/issues/{number}",
+        "created_at": "2026-12-17T08:00:00Z",
+        "updated_at": "2026-12-17T09:00:00Z",
+    }
+    issue.update(overrides)
+    return issue
+
+
 def _fork_claim_repository(tmp_path):
     upstream = tmp_path / "fork-upstream.git"
     created = subprocess.run(
@@ -1752,6 +1771,16 @@ def test_github_board_sync_unlinks_missing_issue_and_local_actions_skip_remote(
     assert initial["远端已删除"]["status"] == "pending_review"
 
     remote_issues[:] = [kept_raw]
+    monkeypatch.setattr(github_issues, "verify_issue_deleted", lambda *args, **kwargs: False)
+    omitted = client.post("/api/kanban/github/sync", json={})
+    assert omitted.status_code == 200, omitted.text
+    assert omitted.json()["unlinked"] == 0
+    retained = client.get("/api/kanban", params={"repo": str(repo)}).json()
+    retained_missing = next(item for item in retained if item["title"] == "远端已删除")
+    assert retained_missing["github_issue_deleted"] is False
+    assert retained_missing["github_number"] == 31
+
+    monkeypatch.setattr(github_issues, "verify_issue_deleted", lambda *args, **kwargs: True)
     synced = client.post("/api/kanban/github/sync", json={})
     assert synced.status_code == 200, synced.text
     assert synced.json()["unlinked"] == 1
@@ -1840,6 +1869,11 @@ def test_github_board_incomplete_sync_keeps_issue_link(
         "issues": [],
         "list_complete": False,
     })
+    monkeypatch.setattr(
+        github_issues,
+        "verify_issue_deleted",
+        lambda *args, **kwargs: pytest.fail("不完整列表不应触发删除校验"),
+    )
     incomplete = client.post("/api/kanban/github/sync", json={})
 
     assert incomplete.status_code == 200, incomplete.text
@@ -1848,6 +1882,272 @@ def test_github_board_incomplete_sync_keeps_issue_link(
     assert stored["github_issue_deleted"] is False
     assert stored["github_number"] == 41
     assert stored["github_url"] == raw["html_url"]
+
+
+def test_github_board_manual_sync_restores_misunlinked_issue_and_preserves_local_data(
+    api_service, tmp_path, monkeypatch,
+):
+    client, _ = api_service
+    repo, _ = _claim_repository(tmp_path)
+    assert client.put(
+        "/api/kanban/settings",
+        json={"repo": str(repo), "source": "github"},
+    ).status_code == 200
+    raw = _github_test_issue(71, title="恢复关联")
+    repository = {"full_name": "acme/demo", "html_url": "https://github.com/acme/demo"}
+    monkeypatch.setattr(github_issues, "approval_is_valid", lambda *args, **kwargs: True)
+    monkeypatch.setattr(
+        github_issue_attachments,
+        "sync_issue_attachments",
+        lambda *args, **kwargs: [],
+    )
+    monkeypatch.setattr(github_issues, "pull_issues", lambda conn, repo_path, remote="upstream": {
+        "repository": repository,
+        "issues": [github_issues.normalize_issue(raw, "acme/demo")],
+        "list_complete": True,
+    })
+    first = client.post("/api/kanban/github/sync", json={})
+    assert first.status_code == 200, first.text
+    card = client.get("/api/kanban", params={"repo": str(repo)}).json()[0]
+
+    with client.app.state.connect() as conn:
+        assert kanban.mark_github_issue_deleted(conn, card["id"])
+    edited = client.patch(f"/api/kanban/{card['id']}", json={
+        "status": "doing",
+        "assignee": "本地负责人",
+    })
+    assert edited.status_code == 200, edited.text
+    with client.app.state.connect() as conn:
+        conn.execute(
+            """UPDATE requirement
+               SET branch=?,worktree=?,plan_group=?,plan_key=?,stage=?,
+                   pr_number=?,pr_url=?,pr_title=?,pr_state=?
+               WHERE id=?""",
+            (
+                "feat/restore-local", str(tmp_path / "local-worktree"),
+                "本地计划", "1A", 2, 88,
+                "https://github.com/acme/demo/pull/88", "本地 PR", "open",
+                card["id"],
+            ),
+        )
+    uploaded = client.post(
+        f"/api/kanban/{card['id']}/attachments",
+        files={"file": ("本地附件.txt", b"local attachment", "text/plain")},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    attachment_id = uploaded.json()["attachment"]["id"]
+
+    raw["title"] = "远端更新标题"
+    raw["updated_at"] = "2026-12-17T10:00:00Z"
+    restored = client.post("/api/kanban/github/sync", json={})
+    assert restored.status_code == 200, restored.text
+    assert restored.json()["restored"] == 1
+    assert restored.json()["unlinked"] == 0
+
+    items = client.get("/api/kanban", params={"repo": str(repo)}).json()
+    matching = [item for item in items if item["id"] == card["id"]]
+    assert len(matching) == 1
+    saved = matching[0]
+    assert saved["title"] == "远端更新标题"
+    assert saved["github_issue_deleted"] is False
+    assert saved["github_number"] == 71
+    assert saved["github_url"] == raw["html_url"]
+    assert saved["status"] == "doing"
+    assert saved["assignee"] == "本地负责人"
+    assert saved["branch"] == "feat/restore-local"
+    assert saved["worktree"] == str(tmp_path / "local-worktree")
+    assert saved["plan_group"] == "本地计划"
+    assert saved["plan_key"] == "1A"
+    assert saved["stage"] == 2
+    assert saved["pr_number"] == 88
+    assert saved["pr_url"] == "https://github.com/acme/demo/pull/88"
+    assert [item["id"] for item in saved["attachments"]] == [attachment_id]
+
+    repeated = client.post("/api/kanban/github/sync", json={})
+    assert repeated.status_code == 200, repeated.text
+    assert repeated.json()["restored"] == 0
+    after_repeat = client.get("/api/kanban", params={"repo": str(repo)}).json()
+    assert len(after_repeat) == 1
+    assert after_repeat[0]["id"] == card["id"]
+    assert after_repeat[0]["status"] == "doing"
+    assert after_repeat[0]["assignee"] == "本地负责人"
+    with client.app.state.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM requirement").fetchone()[0] == 1
+
+
+def test_github_issue_auto_sync_recovers_misunlinked_issue(
+    api_service, tmp_path, monkeypatch,
+):
+    client, _ = api_service
+    repo, _ = _claim_repository(tmp_path)
+    assert client.put(
+        "/api/kanban/settings",
+        json={"repo": str(repo), "source": "github"},
+    ).status_code == 200
+    raw = _github_test_issue(72, title="自动恢复")
+    repository = {"full_name": "acme/demo", "html_url": "https://github.com/acme/demo"}
+    monkeypatch.setattr(github_issues, "approval_is_valid", lambda *args, **kwargs: True)
+    monkeypatch.setattr(
+        github_issue_attachments,
+        "sync_issue_attachments",
+        lambda *args, **kwargs: [],
+    )
+    monkeypatch.setattr(github_issues, "pull_issues", lambda conn, repo_path, remote="upstream": {
+        "repository": repository,
+        "issues": [github_issues.normalize_issue(raw, "acme/demo")],
+        "list_complete": True,
+    })
+    assert client.post("/api/kanban/github/sync", json={}).status_code == 200
+    card = client.get("/api/kanban", params={"repo": str(repo)}).json()[0]
+    with client.app.state.connect() as conn:
+        assert kanban.mark_github_issue_deleted(conn, card["id"])
+    assert client.patch(f"/api/kanban/{card['id']}", json={
+        "status": "doing",
+        "assignee": "自动同步保留负责人",
+    }).status_code == 200
+
+    auto = github_issue_sync.GithubIssueAutoSync(client.app.state.connect, interval=30)
+    result = auto.sync_once()
+
+    assert result is not None
+    assert result["restored"] == 1
+    assert auto.snapshot()["last_error"] == ""
+    saved = client.get("/api/kanban", params={"repo": str(repo)}).json()[0]
+    assert saved["github_issue_deleted"] is False
+    assert saved["github_number"] == 72
+    assert saved["status"] == "doing"
+    assert saved["assignee"] == "自动同步保留负责人"
+    with client.app.state.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM requirement").fetchone()[0] == 1
+
+
+def test_github_issue_auto_and_manual_sync_race_is_idempotent(
+    api_service, tmp_path, monkeypatch,
+):
+    client, _ = api_service
+    repo, _ = _claim_repository(tmp_path)
+    unrelated = client.post("/api/kanban", json={
+        "title": "无关本地需求",
+        "project_repo": str(repo),
+        "status": "doing",
+        "assignee": "本地负责人",
+    }).json()
+    assert client.put(
+        "/api/kanban/settings",
+        json={"repo": str(repo), "source": "github"},
+    ).status_code == 200
+    raw = _github_test_issue(73, title="竞态恢复")
+    repository = {"full_name": "acme/demo", "html_url": "https://github.com/acme/demo"}
+    monkeypatch.setattr(github_issues, "approval_is_valid", lambda *args, **kwargs: True)
+    monkeypatch.setattr(
+        github_issue_attachments,
+        "sync_issue_attachments",
+        lambda *args, **kwargs: [],
+    )
+    monkeypatch.setattr(github_issues, "pull_issues", lambda conn, repo_path, remote="upstream": {
+        "repository": repository,
+        "issues": [github_issues.normalize_issue(raw, "acme/demo")],
+        "list_complete": True,
+    })
+    assert client.post("/api/kanban/github/sync", json={}).status_code == 200
+    card = client.get("/api/kanban", params={"repo": str(repo)}).json()[0]
+    with client.app.state.connect() as conn:
+        assert kanban.mark_github_issue_deleted(conn, card["id"])
+    assert client.patch(f"/api/kanban/{card['id']}", json={
+        "status": "doing",
+        "assignee": "竞态本地负责人",
+    }).status_code == 200
+
+    auto = github_issue_sync.GithubIssueAutoSync(client.app.state.connect, interval=30)
+    barrier = threading.Barrier(2)
+    manual_results = []
+    auto_results = []
+    errors = []
+
+    def manual_sync():
+        try:
+            barrier.wait(timeout=5)
+            manual_results.append(
+                kanban.sync_github_board(client.app.state.connect, str(repo))
+            )
+        except Exception as error:
+            errors.append(error)
+
+    def auto_sync():
+        try:
+            barrier.wait(timeout=5)
+            auto_results.append(auto.sync_once())
+            auto_error = auto.snapshot()["last_error"]
+            if auto_error:
+                errors.append(RuntimeError(auto_error))
+        except Exception as error:
+            errors.append(error)
+
+    threads = [
+        threading.Thread(target=manual_sync),
+        threading.Thread(target=auto_sync),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=15)
+        assert not thread.is_alive()
+
+    assert errors == []
+    assert len(manual_results) == 1
+    assert len(auto_results) == 1 and auto_results[0] is not None
+    assert sum(
+        int(result.get("restored", 0))
+        for result in (*manual_results, *auto_results)
+        if isinstance(result, dict)
+    ) == 1
+    with client.app.state.connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM requirement WHERE id=?", (card["id"],),
+        ).fetchall()
+        assert len(rows) == 1
+        restored = kanban._row(rows[0])
+        assert restored["github_issue_deleted"] is False
+        assert restored["github_number"] == 73
+        assert restored["status"] == "doing"
+        assert restored["assignee"] == "竞态本地负责人"
+        other = conn.execute(
+            "SELECT title,status,assignee FROM requirement WHERE id=?",
+            (unrelated["id"],),
+        ).fetchone()
+        assert dict(other) == {
+            "title": "无关本地需求",
+            "status": "doing",
+            "assignee": "本地负责人",
+        }
+
+
+def test_github_sync_database_failure_returns_json_detail(
+    api_service, tmp_path, monkeypatch,
+):
+    client, _ = api_service
+    repo, _ = _claim_repository(tmp_path)
+    assert client.put(
+        "/api/kanban/settings",
+        json={"repo": str(repo), "source": "github"},
+    ).status_code == 200
+    monkeypatch.setattr(github_issues, "pull_issues", lambda conn, repo_path, remote="upstream": {
+        "repository": {"full_name": "acme/demo", "html_url": "https://github.com/acme/demo"},
+        "issues": [],
+        "list_complete": False,
+    })
+
+    def failed_save(*args, **kwargs):
+        raise sqlite3.IntegrityError("UNIQUE constraint failed: requirement.id")
+
+    monkeypatch.setattr(kanban, "save_github_cards", failed_save)
+    response = client.post("/api/kanban/github/sync", json={})
+
+    assert response.status_code == 500
+    assert response.headers["content-type"].startswith("application/json")
+    detail = response.json()["detail"]
+    assert detail["code"] == "github_sync_database_error"
+    assert "UNIQUE constraint failed: requirement.id" in detail["message"]
 
 
 def test_github_board_delete_direct_410_unlinks_and_restores_locally(
@@ -2099,6 +2399,7 @@ def test_github_board_claim_unlinked_issue_stays_local(
         "issues": [],
         "list_complete": True,
     })
+    monkeypatch.setattr(github_issues, "verify_issue_deleted", lambda *args, **kwargs: True)
     synced = client.post("/api/kanban/github/sync", json={})
     assert synced.status_code == 200, synced.text
     assert synced.json()["unlinked"] == 1
