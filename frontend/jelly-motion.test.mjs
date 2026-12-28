@@ -129,6 +129,9 @@ function makeButton({
         if (part === '[aria-disabled="true"]') return attrs['aria-disabled'] === 'true'
         if (part === '[data-morphing]') return Object.prototype.hasOwnProperty.call(attrs, 'data-morphing')
         if (part === '.lg-thumb') return classes.includes('lg-thumb')
+        if (part === '.lg-segmented .lg-tab') {
+          return classes.includes('lg-tab') && Boolean(el.closest('.lg-segmented'))
+        }
         if (part === '[data-no-jelly]') return Object.prototype.hasOwnProperty.call(attrs, 'data-no-jelly')
         if (part === 'input') return tagName === 'INPUT'
         if (part === 'textarea') return tagName === 'TEXTAREA'
@@ -233,7 +236,9 @@ test('禁用、data-morphing、.lg-thumb 和 prefers-reduced-motion 均不触发
     const morphBtn = makeButton({ classes: ['lg-button'], attrs: { 'data-morphing': '' } })
     const thumb = makeButton({ classes: ['lg-thumb'], role: 'button' })
     const noJelly = makeButton({ attrs: { 'data-no-jelly': '' } })
-    for (const el of [disabledBtn, morphBtn, thumb, noJelly]) {
+    const segmented = makeButton({ classes: ['lg-segmented'] })
+    const segmentedTab = makeButton({ classes: ['lg-tab'], parent: segmented })
+    for (const el of [disabledBtn, morphBtn, thumb, noJelly, segmentedTab]) {
       env.root.dispatch('pointerdown', { isPrimary: true, button: 0, pointerId: 5, target: el })
       env.root.dispatch('click', { detail: 0, target: el })
       assert.equal(el.calls.length, 0)

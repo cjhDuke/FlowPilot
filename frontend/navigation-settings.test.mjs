@@ -22,9 +22,20 @@ test('设置弹窗只保留模型与密钥配置', async () => {
   assert.doesNotMatch(settings, /SegmentedControl/)
 })
 
-test('GitHub 登录入口在桌面与移动端都保留钥匙图标', async () => {
+test('GitHub 登录入口交换状态灯与钥匙顺序，并在移动端保留钥匙图标', async () => {
   const shell = await readFile(join(frontend, 'shell.js'), 'utf8')
-  assert.match(shell, /const accountBtn = btn\(accountLabel,[\s\S]*?icon:icon\('key'\)/)
-  assert.match(shell, /fp-account-label/)
-  assert.match(shell, /fp-account-dot/)
+  const css = await readFile(join(frontend, 'shell.css'), 'utf8')
+  assert.match(shell, /const accountLabel = mobile \? null : h\('span',\{className:'fp-key-label fp-account-label'\},[\s\S]*?accountDot,[\s\S]*?className:'fp-account-key'[\s\S]*?icon\('key'\)[\s\S]*?className:'fp-account-text'/)
+  assert.match(shell, /\.\.\.\(mobile \? \{icon:icon\('key'\)\} : \{\}\)/)
+  assert.match(css, /\.main-nav \.fp-account-key\{[^}]*display:inline-flex/)
+  assert.doesNotMatch(css, /\.main-nav \.fp-account\.connected svg/)
+  assert.doesNotMatch(css, /\.main-nav \.fp-account\.is-online svg/)
+})
+
+test('设置弹窗统一为单一滚动容器并避免模型列表截断滚轮', async () => {
+  const css = await readFile(join(frontend, 'shell.css'), 'utf8')
+  assert.match(css, /\.unified-settings-dialog \.lg-modal-body\s*\{[^}]*padding-inline:\s*24px/)
+  const listRule = css.match(/\.model-multi-list\s*\{[^}]*\}/)?.[0] || ''
+  assert.doesNotMatch(listRule, /max-height|overflow-y|overscroll-behavior/)
+  assert.match(css, /\.model-settings-footer-actions\s*\{[^}]*margin:12px -24px 0/)
 })

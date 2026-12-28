@@ -233,6 +233,28 @@ def _export(root, commit, destination):
         raise ValueError("Git blob 响应包含未请求数据。")
 
 
+def _make_tree_writable(root: Path) -> None:
+    """Clear read-only attributes so Windows can remove a check temp tree."""
+    for dirpath, dirnames, filenames in os.walk(root, topdown=False):
+        for name in (*filenames, *dirnames):
+            path = os.path.join(dirpath, name)
+            if os.path.islink(path) or os.path.isjunction(path):
+                continue
+            try:
+                os.chmod(path, 0o700)
+            except OSError:
+                pass
+
+
+def _remove_temp_tree(target: Path) -> None:
+    """Remove a check copy even when the check left read-only files behind."""
+    def _retry_writable(func, path, _exc):
+        os.chmod(path, 0o700)
+        func(path)
+
+    shutil.rmtree(target, onexc=_retry_writable)
+
+
 def _redact(text):
     text = re.sub(r"(?i)(password|passwd|token|secret|api[_-]?key)(\s*[=:]\s*)[^\s,;]+",
                   r"\1\2[已隐藏]", text)
@@ -419,7 +441,7 @@ def run(root: str, commit: str, item: dict, description: dict, *, on_process=Non
         if temp:
             try:
                 worktree_env.unlink_shared_env(Path(temp) / "source")
-                shutil.rmtree(temp)
+                _remove_temp_tree(Path(temp))
             except OSError as exc:
                 reason += f" 临时目录清理失败：{temp}（{exc.strerror or '未知原因'}）。"
                 if status == "passed":

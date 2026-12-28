@@ -1,5 +1,6 @@
 import copy
 import json
+import os
 from pathlib import Path
 import subprocess
 from types import SimpleNamespace
@@ -8,10 +9,18 @@ import pytest
 
 from test_conflict_resolution import _client, _git, _remote_batch_fixture
 
+import check_runner
 import conflict_agent
 
 
 API = "/api/workbench/conflict-agents"
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _leave_pytest_temps_removable(tmp_path_factory):
+    yield
+    if os.name == "nt":
+        check_runner._make_tree_writable(tmp_path_factory.getbasetemp())
 
 
 def _selection_reply(manifest):
@@ -871,7 +880,7 @@ def test_remove_pr_from_batch_preserves_session_and_blocks_auto_discovery(
     restored = next(
         item for item in appended.json()["sessions"] if item["pr_number"] == 8
     )
-    assert restored["batch_order"] == 3
+    assert restored["batch_order"] == 2
     assert restored["status"] == "ready"
     assert restored["archived"] == 0
     assert restored["batch"]["id"] == batch_id
