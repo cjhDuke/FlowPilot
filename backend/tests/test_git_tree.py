@@ -135,6 +135,24 @@ def test_topology_branch_list_is_not_hidden_by_graph_focus(repository):
     assert feature_head in {item["sha"] for item in focused["graph"]["commits"]}
 
 
+def test_topology_explicit_empty_focus_returns_no_branch_lanes_or_commits(repository, service):
+    repo, _ = repository
+    with service() as client:
+        response = client.get("/api/git/topology", params={
+            "repo": str(repo), "empty_focus": 1,
+        })
+        assert response.status_code == 200, response.text
+        data = response.json()
+
+    assert data["lanes"] == []
+    assert data["graph"]["commits"] == []
+    assert data["filter"]["branches"] == []
+    assert {"main", "feature/topology"} <= {
+        ref["name"] for ref in data["refs"] if ref["group"] == "branch"
+    }
+    assert "feature/topology" in {lane["branch"] for lane in data["all_lanes"]}
+
+
 def test_topology_marks_merged_remote_refs_but_keeps_main_remote(repository):
     repo, _ = repository
     root = git(repo, "rev-list", "--max-parents=0", "HEAD")

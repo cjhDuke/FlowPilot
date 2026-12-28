@@ -288,7 +288,7 @@ test('viewing a deleted worktree branch can explicitly add it to focus', () => {
     mode: 'custom', branches: ['feat/cleanup', 'main', 'maincopy'],
   })
   assert.deepEqual(focusKeepingBranch({mode: 'all', branches: []}, 'feat/cleanup'),
-    {mode: 'all', branches: []})
+    {mode: 'custom', branches: ['feat/cleanup']})
 })
 
 test('a remote integration keeps its local counterpart and remote mainlines', () => {

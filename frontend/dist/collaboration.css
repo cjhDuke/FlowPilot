@@ -1358,6 +1358,13 @@
   min-height:26px!important;padding:0 10px!important}
 .gt-view-preset.on{background:#e7f0ff!important;color:#285cae!important;
   border-color:#b6cff7!important;font-weight:600!important}
+.gt-focus-filter{width:100%}
+.gt-focus-tools{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.gt-focus-tools>span{min-width:0;font-size:10px;line-height:1.4;color:#667a95}
+.gt-focus-select-all{flex:none;min-height:24px!important;padding:0 9px!important;border-radius:999px!important;
+  border:1px solid #d7e3f2!important;background:#ffffffb8!important;color:#315d9d!important;
+  font-size:10px!important;box-shadow:none!important}
+.gt-focus-select-all:hover:not(:disabled){background:#e7f0ff!important;border-color:#b6cff7!important}
 .gt-view-scope{width:100%;--lg-segment-track:#657ea42e;--lg-segment-thumb:#ffffffdb}
 .gt-view-note{margin:0;font-size:10px;line-height:1.5;color:#667a95}
 .gt-view-warning{margin:0;padding:7px 9px;border-radius:10px;background:#fff8e9;color:#816333;
