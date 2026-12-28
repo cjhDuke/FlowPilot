@@ -9,6 +9,7 @@ const assert = require('node:assert/strict')
 
 const root = path.resolve(__dirname, '..')
 const interactive = process.argv.includes('--interactive')
+const noticeOnly = process.argv.includes('--notice')
 
 function findPython() {
   const candidates = [
@@ -28,6 +29,7 @@ function createFixture() {
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   git('init', '-b', 'main')
+  if (noticeOnly) return {temp, repo}
   git('config', 'core.autocrlf', 'false')
   git('config', 'user.name', 'FlowPilot Smoke')
   git('config', 'user.email', 'smoke@example.invalid')
@@ -108,6 +110,41 @@ async function settleMotion(page) {
   await page.waitForFunction(() => !document.querySelector('.fp-reveal-sheet'))
 }
 
+async function checkDeleteNotice(page) {
+  const job = {job_id: 'attempt-1', status: 'failed', path: 'demo-wt', error: 'WinError 32 文件占用'}
+  await page.route('**/git/worktrees/delete/jobs*', route => route.fulfill({json: {items: [job]}}))
+  const openTree = async () => {
+    await page.locator('.main-nav').getByText('Git 树', {exact: true}).click()
+    await page.locator('.git-refresh-btn').waitFor()
+    await page.getByRole('button', {name: '工作树', exact: true}).waitFor()
+  }
+  const notice = page.locator('.git-notice').filter({hasText: job.error})
+  await openTree()
+  await notice.waitFor()
+  if (interactive) {
+    console.log('已模拟删除失败，刷新页面检查提示不再出现。关闭浏览器退出。')
+    await page.waitForEvent('close', {timeout: 0})
+    return
+  }
+  await notice.waitFor({state: 'hidden'})
+  await Promise.all([
+    page.waitForResponse(response => response.url().includes('/git/topology?')),
+    page.locator('.git-refresh-btn').click(),
+  ])
+  await page.locator('.git-refresh-btn:not(.spinning)').waitFor()
+  assert.equal(await notice.count(), 0)
+  await page.reload()
+  await openTree()
+  await page.getByRole('button', {name: '工作树', exact: true}).click()
+  await settleMotion(page)
+  assert.equal(await notice.count(), 0)
+  job.job_id = 'attempt-2'
+  await page.reload()
+  await openTree()
+  await notice.waitFor()
+  console.log('PASS: 同一次删除失败刷新不重播，新任务仍提示')
+}
+
 async function run() {
   const {temp, repo, count} = createFixture()
   const host = spawn(findPython(), [path.join(root, 'desktop', 'host.py')], {
@@ -136,7 +173,7 @@ async function run() {
 
     browser = await chromium.launch({channel: 'msedge', headless: !interactive})
     const context = await browser.newContext({viewport: {width: 1280, height: 900}})
-    context.setDefaultTimeout(20000)
+    context.setDefaultTimeout(noticeOnly ? 60000 : 20000)
     const errors = []
     const external = []
     context.on('page', page => page.on('pageerror', error => errors.push(error.message)))
@@ -149,6 +186,7 @@ async function run() {
       return route.continue()
     })
     const page = await context.newPage()
+    if (noticeOnly) page.on('pageerror', error => console.error(error.stack))
     await page.goto(origin)
     await page.getByRole('button', {name: '项目设置'}).click()
     await settleMotion(page)
@@ -157,6 +195,13 @@ async function run() {
     await projectDialog.getByRole('button', {name: '保存项目', exact: true}).click()
     await settleMotion(page)
     await page.locator('.fp-project-name').filter({hasText: 'demo-repo'}).waitFor()
+
+    if (noticeOnly) {
+      await checkDeleteNotice(page)
+      assert.deepEqual(errors, [])
+      assert.deepEqual(external, [])
+      return
+    }
 
     await page.locator('.main-nav').getByText('Git 树', {exact: true}).click()
     await page.getByRole('button', {name: '工作树', exact: true}).waitFor()
@@ -207,7 +252,7 @@ async function run() {
     await browser?.close()
     host.stdin.end()
     await ended.catch(() => {})
-    fs.rmSync(temp, {recursive: true, force: true})
+    if (!noticeOnly) fs.rmSync(temp, {recursive: true, force: true})
   }
 }
 

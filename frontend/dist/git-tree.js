@@ -6,6 +6,7 @@ import {createGitHubPR} from './github-pr.js'
 import {ciMeta, ciState, ciSummaryText} from './ci-status.js'
 import {createJellyCollapse, useAnimatedPresence} from './sheet-motion.js'
 import {
+  rememberDeleteFeedback,
   rememberWorktreeDeleteNotices,
 } from './worktree-delete-notice.js?v=1'
 
@@ -3362,6 +3363,8 @@ export function createGitTree(React, glass, request, Choice) {
                 ? null : current
             ))
             onChanged()
+          } else if (!rememberDeleteFeedback(repo, job)) {
+            continue
           } else if (job.status === 'cancelled') {
             onNotify(`已取消删除工作树 ${job.path}，未删除目录`)
             setActionError('')

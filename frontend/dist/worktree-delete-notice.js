@@ -156,6 +156,21 @@ export function rememberWorktreeDeleteNotice(repo, job, storage) {
   return rememberWorktreeDeleteNotices(repo, [job], storage)
 }
 
+// Transient messages are already handled when shown. Keep only their IDs in
+// the resolved history so reloading the tree cannot reopen them as successes.
+export function rememberDeleteFeedback(repo, job, storage) {
+  if (job?.status !== 'failed' && job?.status !== 'cancelled') return false
+  const jobId = text(job.job_id)
+  if (!jobId) return false
+  const current = readWorktreeDeleteNotices(repo, storage)
+  if (current.some(item => item.job_id === jobId)) return false
+  persist(repo, [{
+    job_id: jobId, status: 'resolved', resolution: job.status,
+    resolved_at: new Date().toISOString(),
+  }, ...current], storage)
+  return true
+}
+
 export function resolveWorktreeDeleteNotices(repo, jobIds, resolution = 'dismiss', storage) {
   const ids = new Set((Array.isArray(jobIds) ? jobIds : [jobIds]).map(text).filter(Boolean))
   const current = readWorktreeDeleteNotices(repo, storage)
