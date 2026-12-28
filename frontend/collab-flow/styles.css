@@ -497,6 +497,12 @@
   animation: cf-pulse 1.5s infinite;
 }
 
+.fw-node-status.queued, .dot.queued {
+  background: #fff7ed;
+  color: #b45309;
+}
+.dot.queued { background: #f59e0b; }
+
 .fw-node-status.done, .dot.done, .fw-node-status.merged, .dot.merged {
   background: #f0fdf4;
   color: #16a34a;

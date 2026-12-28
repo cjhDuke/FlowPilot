@@ -124,6 +124,7 @@ class WorkbenchScheduler:
         self.lease = lease
         self._lock = threading.RLock()
         self._runners: dict[str, Callable[[], None]] = {}
+        self._runner_resolvers: dict[str, Callable[[dict], Callable[[], None] | None]] = {}
         self._procs: dict[str, dict] = {}  # queue_id -> {pid, proc, stop_fn, reliable}
         self._active_workers: set[str] = set()
         self._uncertain_reconciler: threading.Thread | None = None
@@ -143,6 +144,17 @@ class WorkbenchScheduler:
         with self._lock:
             if listener not in self._terminal_listeners:
                 self._terminal_listeners.append(listener)
+
+    def register_runner_resolver(
+        self,
+        kind: str,
+        resolver: Callable[[dict], Callable[[], None] | None],
+    ):
+        """Recreate a persisted queued runner after a service restart."""
+        if not kind or not callable(resolver):
+            return
+        with self._lock:
+            self._runner_resolvers[str(kind)] = resolver
 
     def set_terminal_callback(self, callback: Callable[..., None] | None):
         with self._lock:
@@ -763,7 +775,20 @@ class WorkbenchScheduler:
                     repo_id = item["repository_id"]
                     is_exclusive = item["exclusive_write"] == 1
 
-                    if q_id not in self._runners:
+                    runner = self._runners.get(q_id)
+                    if runner is None:
+                        resolver = self._runner_resolvers.get(item["kind"])
+                        if resolver is not None:
+                            try:
+                                runner = resolver(dict(item))
+                            except Exception:
+                                logging.getLogger(__name__).exception(
+                                    "Failed to resolve persisted queue runner for %s", q_id
+                                )
+                        if runner is not None:
+                            self._runners[q_id] = runner
+
+                    if runner is None:
                         conn.execute(
                             "UPDATE wb_queue SET status='failed', error='Missing runner on dispatch', ended=? WHERE id=?",
                             (datetime.now(timezone.utc).isoformat(), q_id)

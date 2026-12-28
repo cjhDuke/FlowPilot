@@ -11,6 +11,7 @@ import {
   buildExpandedGraph,
   calculateInitialViewport,
   getGraphBounds,
+  tasksOf,
 } from './layout.js';
 
 test('subtaskTypeLabel prefers backend title and degrades safely', () => {
@@ -22,6 +23,7 @@ test('subtaskTypeLabel prefers backend title and degrades safely', () => {
 
 test('normalizeMainState correctly classifies states', () => {
   assert.deepEqual(normalizeMainState({ status: 'running' }), { tone: 'running', label: '执行中' });
+  assert.deepEqual(normalizeMainState({ status: 'queued' }), { tone: 'queued', label: '排队中' });
   assert.deepEqual(normalizeMainState({ status: 'wait_user' }), { tone: 'user', label: '等待用户' });
   assert.deepEqual(normalizeMainState({ status: 'failed' }), { tone: 'failed', label: '失败' });
   assert.deepEqual(normalizeMainState({ status: 'done' }), { tone: 'done', label: '已完成' });
@@ -30,6 +32,46 @@ test('normalizeMainState correctly classifies states', () => {
     normalizeMainState({ status: 'done', requirement_status: 'ready' }),
     { tone: 'merge', label: '待合并' },
   );
+});
+
+test('normalizeSubTaskState keeps queued separate and reports executor return honestly', () => {
+  assert.deepEqual(normalizeSubTaskState({ status: 'queued' }), { tone: 'queued', label: '排队中' });
+  assert.deepEqual(normalizeSubTaskState({ status: 'done' }), { tone: 'done', label: '执行器已返回' });
+});
+
+test('tasksOf prefers backend task_states and falls back to legacy tasks', () => {
+  const states = {
+    t1: { id: 't1', status: 'queued' },
+    t2: { id: 't2', status: 'done' },
+  };
+  assert.deepEqual(tasksOf({
+    context_packet: {
+      task_states: states,
+      tasks: [{ id: 'legacy', status: 'running' }],
+    },
+  }), Object.values(states));
+  assert.deepEqual(tasksOf({ tasks: [{ id: 'legacy' }] }), [{ id: 'legacy' }]);
+});
+
+test('buildOverviewGraph counts queued tasks separately from running tasks', () => {
+  const { nodes } = buildOverviewGraph([{
+    id: 1,
+    status: 'running',
+    context_packet: {
+      task_states: {
+        queued: { id: 'queued', status: 'queued' },
+        running: { id: 'running', status: 'running' },
+        returned: { id: 'returned', status: 'done' },
+      },
+    },
+  }], []);
+  assert.deepEqual(nodes[0].data.subtaskStats, {
+    total: 3,
+    queued: 1,
+    running: 1,
+    done: 1,
+    failed: 0,
+  });
 });
 
 test('matchRelatedConflicts matches by requirement_id and worktree', () => {
@@ -66,6 +108,17 @@ test('buildOverviewGraph keeps pending-merge agents in the active filter', () =>
   assert.equal(nodes.length, 1);
   assert.equal(nodes[0].data.agent.id, 1);
   assert.deepEqual(nodes[0].data.stateInfo, { tone: 'merge', label: '待合并' });
+});
+
+test('buildOverviewGraph keeps queued main agents in the active filter above done', () => {
+  const agents = [
+    { id: 1, status: 'done', title: 'Completed' },
+    { id: 2, status: 'queued', title: 'Waiting for capacity' },
+  ];
+  const { nodes } = buildOverviewGraph(agents, [], { filterMode: 'active' });
+  assert.equal(nodes.length, 1);
+  assert.equal(nodes[0].data.agent.id, 2);
+  assert.deepEqual(nodes[0].data.stateInfo, { tone: 'queued', label: '排队中' });
 });
 
 test('buildFocusedFlowGraph produces root main agent and downstream subagents', () => {

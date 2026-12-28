@@ -12,11 +12,15 @@ _WRITE_LOCKS_GUARD = threading.Lock()
 _WORKSPACE_WRITE_LOCKS: dict[str, threading.RLock] = {}
 
 
-def workspace_write_lock(agent_id: str) -> threading.RLock:
+def workspace_write_lock(worktree_path: str) -> threading.RLock:
+    try:
+        key = os.path.normcase(str(Path(worktree_path).resolve(strict=False)))
+    except (OSError, ValueError):
+        key = os.path.normcase(str(worktree_path))
     with _WRITE_LOCKS_GUARD:
-        if agent_id not in _WORKSPACE_WRITE_LOCKS:
-            _WORKSPACE_WRITE_LOCKS[agent_id] = threading.RLock()
-        return _WORKSPACE_WRITE_LOCKS[agent_id]
+        if key not in _WORKSPACE_WRITE_LOCKS:
+            _WORKSPACE_WRITE_LOCKS[key] = threading.RLock()
+        return _WORKSPACE_WRITE_LOCKS[key]
 
 
 class SandboxViolationError(ValueError):
@@ -393,7 +397,7 @@ class WorkspaceSandbox:
             return {"ok": False, "error": "只读模式下不允许写入文件"}
         try:
             target = resolve_workspace_path(self.worktree_path, path, allow_missing=True)
-            with workspace_write_lock(self.agent_id):
+            with workspace_write_lock(self.worktree_path):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 original = target.read_bytes().decode("utf-8") if target.exists() else ""
                 size = _write_source(target, content, original)
@@ -414,7 +418,7 @@ class WorkspaceSandbox:
             if not target.is_file():
                 return {"ok": False, "error": f"文件不存在: {path}"}
 
-            with workspace_write_lock(self.agent_id):
+            with workspace_write_lock(self.worktree_path):
                 original = target.read_bytes().decode("utf-8")
                 content = original.replace("\r\n", "\n")
                 old_text = old_text.replace("\r\n", "\n")
@@ -441,7 +445,7 @@ class WorkspaceSandbox:
             t_sec = max(1, min(180, timeout))
 
             if self.mode == "code":
-                lock = workspace_write_lock(self.agent_id)
+                lock = workspace_write_lock(self.worktree_path)
             else:
                 lock = None
 

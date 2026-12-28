@@ -3,6 +3,7 @@
     [switch]$PlanSample,
     [string]$Database = "",
     [switch]$CliSamples,
+    [switch]$CollabSamples,
     [string]$GithubSyncDemo = "",
     [switch]$DryRun
 )
@@ -50,6 +51,10 @@ if ($PlanSample) {
 if ($CliSamples) {
     if ($Database) { throw 'CLI samples require a new isolated database.' }
     $Database = Join-Path $repoRoot ("data\worktrees\cli-samples-" + [guid]::NewGuid().ToString('N') + ".sqlite3")
+}
+if ($CollabSamples) {
+    if ($Database) { throw 'Collaboration samples require a new isolated database.' }
+    $Database = Join-Path $repoRoot ("data\worktrees\collab-samples-" + [guid]::NewGuid().ToString('N') + ".sqlite3")
 }
 if (-not [string]::IsNullOrWhiteSpace($Database)) {
     $resolverArgs += @("--database", $Database)
@@ -107,6 +112,11 @@ if ($CliSamples) {
     $env:FLOWPILOT_GITHUB_AUTO_SYNC = "0"
     & $python -I -B -X utf8 (Join-Path $PSScriptRoot 'cli_samples.py') --seed $dbPath
     if ($LASTEXITCODE) { throw 'Could not initialize isolated CLI samples.' }
+}
+if ($CollabSamples) {
+    $env:FLOWPILOT_GITHUB_AUTO_SYNC = "0"
+    & $python -I -B -X utf8 (Join-Path $PSScriptRoot 'collab_samples.py') --seed $dbPath
+    if ($LASTEXITCODE) { throw 'Could not initialize isolated collaboration samples.' }
 }
 if ($demoMode) {
     $env:FLOWPILOT_GITHUB_SYNC_DEMO = $demoMode

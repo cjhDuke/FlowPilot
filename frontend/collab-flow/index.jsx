@@ -45,7 +45,6 @@ function inspectorMeta(item, type) {
 function CollabFlowInner({
   mainAgents = EMPTY_LIST,
   conflicts = EMPTY_LIST,
-  overview = {},
   loading = false,
   errors = [],
   currentAgentId = '',
@@ -161,10 +160,6 @@ function CollabFlowInner({
         onOpenConversation: (agent) => {
           if (onOpenMainAgent) onOpenMainAgent(agent.id, agent.status !== 'needs_selection');
           else if (onBackToConversation) onBackToConversation(agent.id, agent.status !== 'needs_selection');
-        },
-        onOpenDetail: (item, type) => {
-          setSelectedInspectorItem({ type, data: item });
-          setActiveDrawer('inspector');
         }
       };
 
@@ -461,6 +456,7 @@ function CollabFlowInner({
 
   // Top status stats
   const runningCount = mainAgents.filter(a => normalizeMainState(a).tone === 'running').length;
+  const queuedCount = mainAgents.filter(a => normalizeMainState(a).tone === 'queued').length;
   const waitCount = mainAgents.filter(a => normalizeMainState(a).tone === 'user').length;
   const mergeCount = mainAgents.filter(a => normalizeMainState(a).tone === 'merge').length;
   const failedCount = mainAgents.filter(a => normalizeMainState(a).tone === 'failed').length;
@@ -472,32 +468,6 @@ function CollabFlowInner({
   const expandToggleTitle = isExpandedOverview
     ? '收起全部子 Agent，恢复总览'
     : `展开当前筛选范围内的子 Agent（共 ${totalSubtaskCount} 个）`;
-
-  // Timeline events collection
-  const timelineEvents = useMemo(() => {
-    const evs = [];
-    mainAgents.forEach(a => {
-      if (Array.isArray(a.events)) {
-        a.events.forEach(ev => {
-          evs.push({ ...ev, agentId: a.id, agentTitle: a.requirement_title || a.title || `Agent #${a.id}` });
-        });
-      } else if (Array.isArray(a.subtasks)) {
-        a.subtasks.forEach(t => {
-          if (t.updated_at || t.created_at || t.timestamp) {
-            evs.push({
-              timestamp: t.updated_at || t.created_at || t.timestamp,
-              title: t.title || t.name || '子任务事件',
-              detail: t.instruction || t.error || t.status || '',
-              agentId: a.id,
-              agentTitle: a.requirement_title || a.title || `Agent #${a.id}`
-            });
-          }
-        });
-      }
-    });
-    evs.sort((a, b) => new Date(b.timestamp || 0) - new Date(a.timestamp || 0));
-    return evs.slice(0, 60);
-  }, [mainAgents]);
 
   const overviewLabel = filterMode === 'active' ? '活跃总览' : '主 Agent 总览';
   const focusedTitle = focusedAgent && (focusedAgent.requirement_title || focusedAgent.title ||
@@ -589,7 +559,7 @@ function CollabFlowInner({
           ) : (
             <>
               <span className="cf-summary-text">
-                主 Agent {mainAgents.length} · 运行 {runningCount} · 待办 {waitCount} · 待合并 {mergeCount} · 失败 {failedCount}
+                主 Agent {mainAgents.length} · 执行中 {runningCount} · 排队中 {queuedCount} · 等待用户 {waitCount} · 待合并 {mergeCount} · 失败 {failedCount}
               </span>
               <div className="cf-filter-group" role="group" aria-label="主 Agent 筛选">
                 <button
@@ -635,24 +605,6 @@ function CollabFlowInner({
               <path d="M20 11a8 8 0 1 0-2.3 5.7" />
               <path d="M20 4v7h-7" />
             </svg>
-          </button>
-          <button
-            type="button"
-            className={`cf-btn ${activeDrawer === 'timeline' ? 'active' : ''}`}
-            aria-pressed={activeDrawer === 'timeline'}
-            onClick={() => setActiveDrawer(activeDrawer === 'timeline' ? null : 'timeline')}
-            title="时间线与日志"
-          >
-            时间线
-          </button>
-          <button
-            type="button"
-            className={`cf-btn ${activeDrawer === 'code' ? 'active' : ''}`}
-            aria-pressed={activeDrawer === 'code'}
-            onClick={() => setActiveDrawer(activeDrawer === 'code' ? null : 'code')}
-            title="代码任务"
-          >
-            代码任务
           </button>
           <div className={`cf-more ${moreOpen ? 'open' : ''}`} ref={moreRef}>
             <button
@@ -713,11 +665,12 @@ function CollabFlowInner({
       {/* Bottom-Left Legend */}
       <div className="cf-glass-pill cf-bottom-left">
         <span className="cf-legend-item"><span className="dot running" /> 执行中</span>
+        <span className="cf-legend-item"><span className="dot queued" /> 排队中</span>
         <span className="cf-legend-item"><span className="dot user" /> 等待用户</span>
         <span className="cf-legend-item"><span className="dot failed" /> 失败</span>
         <span className="cf-legend-item"><span className="dot blocked" /> 冲突</span>
         <span className="cf-legend-item"><span className="dot merge" /> 待合并</span>
-        <span className="cf-legend-item"><span className="dot done" /> 已完成</span>
+        <span className="cf-legend-item"><span className="dot done" /> 执行器已返回</span>
       </div>
 
       {drawerMotion.present && displayedDrawer && (
@@ -728,9 +681,7 @@ function CollabFlowInner({
         >
           <div className="cf-drawer-header">
             <div className="cf-drawer-title">
-              {displayedDrawer === 'inspector' && '节点详情'}
-              {displayedDrawer === 'timeline' && '时间线'}
-              {displayedDrawer === 'code' && '代码任务'}
+              会话入口
             </div>
             <button type="button" className="cf-icon-btn" aria-label="关闭详情" onClick={() => setActiveDrawer(null)}>
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
@@ -742,10 +693,7 @@ function CollabFlowInner({
             {displayedDrawer === 'inspector' && selectedInspectorItem && (() => {
               const item = selectedInspectorItem.data;
               const type = selectedInspectorItem.type;
-              const description = item.instruction || item.description || item.branch_flow || item.prompt || '';
               const meta = inspectorMeta(item, type);
-              const error = item.error || item.last_error;
-              const outcome = item.result || item.summary || item.output;
               return (
                 <div>
                   {type === 'main' && (
@@ -789,11 +737,10 @@ function CollabFlowInner({
                   )}
 
                   <div className="cf-section-block">
-                    <div className="cf-section-title">基本信息 · {typeLabels[type] || '节点'}</div>
+                    <div className="cf-section-title">关系与状态 · {typeLabels[type] || '节点'}</div>
                     <div className="cf-info-title">
                       {item.title || item.requirement_title || item.name || '详情'}
                     </div>
-                    {description && <div className="cf-info-desc">{description}</div>}
                     {meta.length > 0 && (
                       <dl className="cf-meta-list">
                         {meta.map(([label, value]) => (
@@ -804,116 +751,11 @@ function CollabFlowInner({
                         ))}
                       </dl>
                     )}
+                    <div className="cf-info-desc">执行过程、结果与工作区事实请在对应会话中查看。</div>
                   </div>
-
-                  {error && (
-                    <div className="cf-section-block">
-                      <div className="cf-section-title cf-section-error">错误信息</div>
-                      <div className="cf-code-block cf-code-error">{error}</div>
-                    </div>
-                  )}
-
-                  {outcome && (
-                    <div className="cf-section-block">
-                      <div className="cf-section-title cf-section-success">结果与摘要</div>
-                      <div className="cf-code-block cf-code-result">{outcome}</div>
-                    </div>
-                  )}
                 </div>
               );
             })()}
-
-            {displayedDrawer === 'timeline' && (
-              <div>
-                <div className="cf-section-block">
-                  <div className="cf-section-title">近期事件（最近 {timelineEvents.length} 条）</div>
-                  {timelineEvents.length === 0 ? (
-                    <div className="cf-summary-list">
-                      <div className="cf-summary-list-title">主 Agent 摘要</div>
-                      {mainAgents.length === 0 ? (
-                        <div className="cf-list-sub">暂无主 Agent 数据。</div>
-                      ) : (
-                        mainAgents.map((a, i) => (
-                          <div key={i} className="cf-summary-row">
-                            <span className="cf-summary-id">#{a.id}</span> {a.requirement_title || a.title || '主会话'}
-                            <span className="cf-summary-state">{normalizeMainState(a).label}</span>
-                          </div>
-                        ))
-                      )}
-                    </div>
-                  ) : (
-                    timelineEvents.map((ev, idx) => (
-                      <div className="cf-timeline-item" key={idx}>
-                        <div className="cf-timeline-dot" />
-                        <div className="cf-timeline-content">
-                          <div className="cf-timeline-time">
-                            <span className="cf-timeline-time-stamp">{ev.timestamp ? new Date(ev.timestamp).toLocaleTimeString() : '近期'}</span>
-                            {ev.agentTitle && <span className="cf-timeline-agent" title={ev.agentTitle}>{ev.agentTitle}</span>}
-                          </div>
-                          <div className="cf-timeline-title" title={ev.title}>{ev.title}</div>
-                          {ev.detail && <div className="cf-timeline-detail" title={ev.detail}>{ev.detail}</div>}
-                        </div>
-                      </div>
-                    ))
-                  )}
-                </div>
-              </div>
-            )}
-
-            {displayedDrawer === 'code' && (
-              <div>
-                <div className="cf-section-block">
-                  <div className="cf-section-title">调度与任务统计</div>
-                  <div className="cf-stat-grid">
-                    <div className="cf-stat-card">
-                      <div className="cf-stat-label">运行中</div>
-                      <div className="cf-stat-value is-running">
-                        {overview?.running_count ?? overview?.scheduler?.running_count ?? 0}
-                      </div>
-                    </div>
-                    <div className="cf-stat-card">
-                      <div className="cf-stat-label">排队中</div>
-                      <div className="cf-stat-value is-queued">
-                        {overview?.queued_count ?? overview?.scheduler?.queued_count ?? 0}
-                      </div>
-                    </div>
-                    <div className="cf-stat-card">
-                      <div className="cf-stat-label">收件箱</div>
-                      <div className="cf-stat-value is-inbox">
-                        {overview?.inbox?.length || 0}
-                      </div>
-                    </div>
-                  </div>
-                </div>
-
-                {Array.isArray(overview?.projects) && overview.projects.length > 0 && (
-                  <div className="cf-section-block">
-                    <div className="cf-section-title">关联项目（{overview.projects.length}）</div>
-                    <div className="cf-list-group">
-                      {overview.projects.map((p, i) => (
-                        <div key={i} className="cf-list-card">
-                          <span className="cf-list-title">{p.name || p.title || p}</span>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                {(Array.isArray(overview?.queue) || Array.isArray(overview?.recent_results)) && (
-                  <div className="cf-section-block">
-                    <div className="cf-section-title">队列与最近结果</div>
-                    <div className="cf-list-group">
-                      {((overview?.queue || []).concat(overview?.recent_results || [])).slice(0, 10).map((item, i) => (
-                        <div key={i} className="cf-list-card">
-                          <div className="cf-list-title">{item.title || item.name || `任务 #${i + 1}`}</div>
-                          <div className="cf-list-sub">{item.status || item.state || '处理中'}</div>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
           </div>
         </div>
       )}

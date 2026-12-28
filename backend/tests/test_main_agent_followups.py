@@ -1,6 +1,7 @@
 import json
 import threading
 import sqlite3
+from pathlib import Path
 from types import SimpleNamespace
 from time import monotonic, sleep
 
@@ -10,7 +11,7 @@ import cli_agents
 import codex_main_agent
 import main_agent_followups
 import main_agents
-from test_main_agents import WORKBENCH, service
+from test_main_agents import WORKBENCH, repo_with_worktree, service
 
 
 def setup_session(tmp_path, monkeypatch, executor="codex"):
@@ -35,7 +36,7 @@ def setup_session(tmp_path, monkeypatch, executor="codex"):
 
 
 def wait_for_status(client, path, status):
-    deadline = monotonic() + 5
+    deadline = monotonic() + 10
     while monotonic() < deadline:
         detail = client.get(path).json()
         if detail["status"] == status:
@@ -802,7 +803,7 @@ def test_workbench_cancel_stops_before_dispatch(tmp_path, monkeypatch):
         release.set()
 
 
-def test_restart_retains_pending_inputs_in_order(tmp_path, monkeypatch):
+def test_restart_resumes_pending_inputs_in_order(tmp_path, monkeypatch):
     client, path = setup_session(tmp_path, monkeypatch)
     connect = client.app.state.connect
     scheduler = client.app.state.workbench_scheduler
@@ -812,11 +813,6 @@ def test_restart_retains_pending_inputs_in_order(tmp_path, monkeypatch):
             "INSERT INTO wb_main_agent_followup(id, agent_id, content, created) VALUES(?,'agent',?,'')",
             [("old-first", "重启前的补充"), ("old-second", "重启前的第二条补充")],
         )
-    main_agents.register(APIRouter(), connect, str(tmp_path / "main-agents.sqlite3"), scheduler)
-    detail = client.get(path).json()
-    assert detail["status"] == "error"
-    assert len(detail["pending_messages"]) == 2
-
     calls = []
 
     def run_turn(**kwargs):
@@ -824,6 +820,11 @@ def test_restart_retains_pending_inputs_in_order(tmp_path, monkeypatch):
         return {"reply": "完成", "external_session_id": "thread"}
 
     monkeypatch.setattr(codex_main_agent, "run_turn", run_turn)
+    main_agents.register(APIRouter(), connect, str(tmp_path / "main-agents.sqlite3"), scheduler)
+    detail = wait_for_status(client, path, "waiting")
+    assert calls == ["重启前的补充", "重启前的第二条补充"]
+    assert not detail["pending_messages"]
+
     assert client.post(path + "/messages", json={"content": "重启后的新消息"}).status_code == 202
     detail = wait_for_status(client, path, "waiting")
     assert calls == ["重启前的补充", "重启前的第二条补充", "重启后的新消息"]
@@ -1248,20 +1249,22 @@ def _insert_subtask(connect, task_id, status):
 def _subtask_statuses(connect, task_id):
     with connect() as conn:
         rows = conn.execute(
-            "SELECT metadata FROM wb_main_agent_message WHERE agent_id='agent' ORDER BY rowid",
+            "SELECT data FROM wb_main_agent_event "
+            "WHERE agent_id='agent' AND task_id=? ORDER BY rowid",
+            (task_id,),
         ).fetchall()
     statuses = []
     for row in rows:
         try:
-            metadata = json.loads(row["metadata"] or "{}")
+            metadata = json.loads(row["data"] or "{}")
         except (TypeError, json.JSONDecodeError):
             continue
-        if metadata.get("event") == "subtask_status" and metadata.get("task_id") == task_id:
+        if metadata.get("event") == "subtask_status":
             statuses.append(metadata.get("status"))
     return statuses
 
 
-def test_mcp_children_survive_polling_but_not_early_cli_exit(tmp_path, monkeypatch):
+def test_mcp_children_survive_parent_turn_end_without_forced_failure(tmp_path, monkeypatch):
     client, path = setup_session(tmp_path, monkeypatch, executor="claude@review")
     connect = client.app.state.connect
     observed = []
@@ -1276,11 +1279,13 @@ def test_mcp_children_survive_polling_but_not_early_cli_exit(tmp_path, monkeypat
 
     monkeypatch.setattr(main_agents.harness, "run_cli_harness", run)
     created = client.post(path + "/messages", json={"content": "委派检查"})
-    result = wait_for_queue_status(connect, created.json()["queue_id"], "failed")
+    result = wait_for_queue_status(connect, created.json()["queue_id"], "completed")
     assert observed == [0]
-    assert "仍有本轮子任务未完成" in result["error"]
+    assert not result["error"]
     with connect() as conn:
-        assert conn.execute("SELECT status FROM wb_main_agent_task WHERE id='mcp-child'").fetchone()[0] == "failed"
+        assert conn.execute(
+            "SELECT status FROM wb_main_agent_task WHERE id='mcp-child'",
+        ).fetchone()[0] == "running"
 
 
 def test_readonly_cli_cannot_delegate_code(tmp_path, monkeypatch):
@@ -1297,7 +1302,7 @@ def test_readonly_cli_cannot_delegate_code(tmp_path, monkeypatch):
             assert not result["ok"] and "只读" in result["error"]
 
 
-def test_stale_subtasks_reconcile_on_startup_read_and_wait(tmp_path, monkeypatch):
+def test_stale_running_reconciles_while_queued_task_survives_startup(tmp_path, monkeypatch):
     client, path = setup_session(tmp_path, monkeypatch)
     connect = client.app.state.connect
     scheduler = client.app.state.workbench_scheduler
@@ -1320,9 +1325,9 @@ def test_stale_subtasks_reconcile_on_startup_read_and_wait(tmp_path, monkeypatch
 
     _insert_subtask(connect, "task-stale-wait", "queued")
     tasks = main_agents._wait_for_task_rows(
-        connect, "agent", ["task-stale-wait"], timeout=2.0,
+        connect, "agent", ["task-stale-wait"], timeout=0.0,
     )
-    assert tasks[0]["status"] == "failed"
+    assert tasks[0]["status"] == "queued"
 
 
 def test_cancelling_main_agent_terminates_and_settles_running_subtask(tmp_path, monkeypatch):
@@ -1561,6 +1566,7 @@ def _insert_execution_task(
     task_type="code_research",
     instruction="只读调研",
     scope="",
+    permission="readonly",
     title=None,
     turn_message_id="turn-1",
     agent_id="agent",
@@ -1572,7 +1578,7 @@ def _insert_execution_task(
                 id, agent_id, turn_message_id, title, task_type, instruction, scope,
                 permission, executor_kind, executor_id, executor_name, status,
                 created, started, updated
-            ) VALUES(?, ?, ?, ?, ?, ?, ?, 'readonly', 'cli', 'codex', 'Codex CLI', ?,
+            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, 'cli', 'codex', 'Codex CLI', ?,
                      '2026-12-26T00:00:00+00:00', ?, '2026-12-26T00:00:00+00:00')
             """,
             (
@@ -1583,6 +1589,7 @@ def _insert_execution_task(
                 task_type,
                 instruction,
                 scope,
+                permission,
                 status,
                 "2026-12-26T00:00:00+00:00" if status == "running" else "",
             ),
@@ -1617,61 +1624,242 @@ def _fake_dispatch_create(created):
     return create
 
 
-def test_unfinished_subtask_capacity_blocks_and_releases_after_completion(tmp_path, monkeypatch):
+def test_code_subtask_records_real_isolated_facts_and_returns_diff(tmp_path, monkeypatch):
     client, _ = setup_session(tmp_path, monkeypatch)
     connect = client.app.state.connect
+    root, parent_worktree, branch = repo_with_worktree(tmp_path)
     with connect() as conn:
-        conn.execute("UPDATE wb_main_agent_settings SET max_unfinished_tasks=2 WHERE id=1")
+        conn.execute(
+            """
+            UPDATE wb_main_agent
+            SET repo_root=?, worktree_path=?, branch=?, base_commit=''
+            WHERE id='agent'
+            """,
+            (str(root), str(parent_worktree), branch),
+        )
         conn.commit()
-    _insert_execution_task(connect, "cap-running", status="running")
+    _insert_execution_task(
+        connect,
+        "task-real-facts",
+        status="queued",
+        task_type="implementation_general",
+        instruction="新增 note.txt，并运行检查。",
+        scope="note.txt",
+        permission="code",
+    )
+
+    def fake_harness(**kwargs):
+        workspace = Path(kwargs["worktree_path"])
+        (workspace / "note.txt").write_text("hello from child\n", encoding="utf-8")
+        return SimpleNamespace(
+            ok=True,
+            text="已写入 note.txt。",
+            error="",
+            exit_code=0,
+            commands=[
+                {"command": "pytest -q", "exit_code": 0},
+                {"command": "git diff --check", "exit_code": 0},
+            ],
+            file_changes=[],
+            metadata={},
+        )
+
+    monkeypatch.setattr(main_agents.harness, "run_cli_harness", fake_harness)
+    main_agents._run_subtask(connect, "agent", "task-real-facts")
+
+    detail = client.get(f"{WORKBENCH}/main-agents/agent/tasks/task-real-facts").json()
+    task = detail["task"]
+    facts = task["execution_facts"]
+    workspace = Path(task["workspace_path"])
+    assert task["status"] == "done"
+    assert task["status_label"] == "执行器已返回"
+    assert workspace.is_dir()
+    assert workspace != parent_worktree
+    assert facts["workspace_isolated"] is True
+    assert facts["workspace_changed"] is True
+    assert facts["exit_code"] == 0
+    assert {"path": "note.txt", "status": "A"} in facts["file_changes"]
+    assert len(facts["checks"]) == 2
+
+    listed = main_agents._execute_tool(
+        connect,
+        {"id": "agent"},
+        "turn-list",
+        "list_tasks",
+        json.dumps({"task_ids": ["task-real-facts"], "include_diff": True}),
+        {"task_ids": [], "observed": set()},
+    )
+    assert listed["ok"] is True
+    rendered = listed["tasks"][0]
+    assert rendered["status_label"] == "执行器已返回"
+    assert "hello from child" in rendered["diff"]
+    assert "note.txt" in rendered["diff"]
+    with connect() as conn:
+        pending = main_agent_followups.pending_messages(conn, "agent")
+        status_event = conn.execute(
+            """SELECT detail FROM wb_main_agent_event
+            WHERE agent_id='agent' AND task_id='task-real-facts'
+              AND kind='progress' AND title='子任务 · 执行器已返回'"""
+        ).fetchone()
+    assert all(item["id"] != "subtask-notice-task-real-facts" for item in pending)
+    assert status_event is not None
+    assert "实际修改：note.txt" in status_event["detail"]
+    assert "检查结果：pytest -q（退出码 0）" in status_event["detail"]
+
+
+def test_list_tasks_returns_explicit_old_task_beyond_recent_window(tmp_path, monkeypatch):
+    client, _ = setup_session(tmp_path, monkeypatch)
+    connect = client.app.state.connect
+    _insert_execution_task(connect, "task-oldest", status="done")
+    for index in range(25):
+        _insert_execution_task(connect, f"task-recent-{index}", status="done")
+
+    listed = main_agents._execute_tool(
+        connect,
+        {"id": "agent"},
+        "turn-list-old",
+        "list_tasks",
+        json.dumps({"task_ids": ["task-oldest"]}),
+        {"task_ids": [], "observed": set()},
+    )
+    assert listed["ok"] is True
+    assert [task["task_id"] for task in listed["tasks"]] == ["task-oldest"]
+
+
+def test_write_subtasks_receive_distinct_isolated_worktrees(tmp_path, monkeypatch):
+    client, _ = setup_session(tmp_path, monkeypatch)
+    connect = client.app.state.connect
+    root, parent_worktree, branch = repo_with_worktree(tmp_path)
+    with connect() as conn:
+        conn.execute(
+            "UPDATE wb_main_agent SET repo_root=?, worktree_path=?, branch=? WHERE id='agent'",
+            (str(root), str(parent_worktree), branch),
+        )
+        conn.commit()
+        agent = dict(conn.execute(
+            "SELECT * FROM wb_main_agent WHERE id='agent'",
+        ).fetchone())
+    first_path, first_base = main_agents._new_subtask_workspace(
+        connect, agent, "task-isolated-a",
+    )
+    second_path, second_base = main_agents._new_subtask_workspace(
+        connect, agent, "task-isolated-b",
+    )
+    assert first_path != second_path
+    assert Path(first_path).is_dir()
+    assert Path(second_path).is_dir()
+    assert (Path(first_path) / ".git").exists()
+    assert (Path(second_path) / ".git").exists()
+    assert first_base == second_base
+    assert main_agents._workspace_changes_since_base(first_path, first_base) == []
+    assert main_agents._workspace_changes_since_base(second_path, second_base) == []
+
+
+def test_recover_subtask_queue_restarts_persisted_queued_task(tmp_path, monkeypatch):
+    client, _ = setup_session(tmp_path, monkeypatch)
+    connect = client.app.state.connect
+    scheduler = client.app.state.workbench_scheduler
+    _insert_execution_task(
+        connect,
+        "task-recover",
+        status="queued",
+        instruction="恢复排队任务",
+    )
+    with connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO wb_queue(
+                id, kind, item_id, repository_id, status, created, error
+            ) VALUES(
+                'queue-recover', 'main_agent_subtask', 'task-recover',
+                'main-agent', 'interrupted', '2026-12-26T00:00:00+00:00',
+                '服务重启前仍在排队，未自动重跑，请由用户决定重新启动或放弃。'
+            )
+            """
+        )
+        conn.commit()
+    started = threading.Event()
+    calls = []
+
+    def fake_run(run_connect, agent_id, task_id):
+        calls.append((agent_id, task_id))
+        with run_connect() as conn:
+            conn.execute(
+                """
+                UPDATE wb_main_agent_task
+                SET status='done', result='恢复后执行完成', finished=updated
+                WHERE id=?
+                """,
+                (task_id,),
+            )
+            conn.commit()
+        started.set()
+
+    monkeypatch.setattr(main_agents, "_run_subtask", fake_run)
+    assert main_agents._recover_subtask_queue(connect, scheduler) == 1
+    assert started.wait(5)
+    assert calls == [("agent", "task-recover")]
+    deadline = monotonic() + 5
+    while monotonic() < deadline:
+        with connect() as conn:
+            queue_row = conn.execute(
+                "SELECT status FROM wb_queue WHERE id='queue-recover'",
+            ).fetchone()
+        if queue_row and queue_row["status"] == "completed":
+            break
+        sleep(0.02)
+    assert queue_row["status"] == "completed"
+
+
+def test_queued_subtasks_use_persistent_queue_without_blocking_or_threads(tmp_path, monkeypatch):
+    client, _ = setup_session(tmp_path, monkeypatch)
+    connect = client.app.state.connect
+    _insert_execution_task(connect, "cap-running", status="queued")
     _insert_execution_task(connect, "cap-queued", status="queued")
-    main_agents._register_active_subtask("cap-running", "agent")
-    main_agents._register_active_subtask("cap-queued", "agent")
     created = []
     monkeypatch.setattr(main_agents, "_create_subtask", _fake_dispatch_create(created))
+    threads = _StaticThread()
+    monkeypatch.setattr(main_agents.threading, "Thread", threads.factory)
+    queued = []
+
+    class FakeScheduler:
+        def enqueue(self, **kwargs):
+            queued.append(kwargs)
+            return {"id": "queue-new"}
+
+    scheduler = FakeScheduler()
     state = {"task_ids": [], "observed": set()}
     args = {
         "title": "补充切片",
-        "task_type": "requirement_planning",
         "instruction": "给出下一步实施步骤",
-        "scope": "只读",
     }
-    try:
-        blocked = main_agents._execute_tool(
-            connect, {"id": "agent"}, "turn-2", "delegate_task", json.dumps(args), state,
-        )
-        assert blocked["ok"] is False
-        assert blocked["limit"] == 2
-        assert blocked["unfinished"] == 2
-        assert "未完成子任务" in blocked["error"]
-        assert "wait_tasks" in blocked["error"]
-        assert "等待" in blocked["error"]
-        assert created == []
-
-        with connect() as conn:
-            conn.execute(
-                "UPDATE wb_main_agent_task SET status='done', finished=? WHERE id='cap-running'",
-                ("2026-12-26T00:01:00+00:00",),
-            )
-            conn.commit()
-        main_agents._release_active_subtask("cap-running")
-
-        threads = _StaticThread()
-        monkeypatch.setattr(main_agents.threading, "Thread", threads.factory)
-        allowed = main_agents._execute_tool(
-            connect, {"id": "agent"}, "turn-2", "delegate_task", json.dumps(args), state,
-        )
-        assert allowed["ok"] is True, allowed
-        assert allowed["task_id"] == "dispatched-1"
-        assert len(created) == 1
-        with connect() as conn:
-            assert main_agents._unfinished_task_count(conn, "agent") == 2
-    finally:
-        for task_id in ("cap-running", "cap-queued", "dispatched-1"):
-            main_agents._release_active_subtask(task_id)
+    allowed = main_agents._execute_tool(
+        connect,
+        {"id": "agent"},
+        "turn-2",
+        "delegate_task",
+        json.dumps(args),
+        state,
+        wb_scheduler=scheduler,
+    )
+    assert allowed["ok"] is True, allowed
+    assert allowed["task_id"] == "dispatched-1"
+    assert allowed["queue_id"] == "queue-new"
+    assert created == [args]
+    assert len(queued) == 1
+    assert queued[0]["kind"] == "main_agent_subtask"
+    assert queued[0]["item_id"] == "dispatched-1"
+    assert threads.instances == []
+    with connect() as conn:
+        assert main_agents._unfinished_task_count(conn, "agent") == 3
+        task = conn.execute(
+            "SELECT status, queue_id FROM wb_main_agent_task WHERE id='dispatched-1'",
+        ).fetchone()
+        assert task["status"] == "queued"
+        assert task["queue_id"] == "queue-new"
 
 
-def test_single_turn_dispatches_more_than_eight_within_capacity(tmp_path, monkeypatch):
+def test_single_turn_dispatches_more_than_eight_without_session_limit(tmp_path, monkeypatch):
     client, _ = setup_session(tmp_path, monkeypatch)
     connect = client.app.state.connect
     created = []

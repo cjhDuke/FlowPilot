@@ -155,11 +155,16 @@ def test_git_mutation_authorization(tmp_path):
     validate_command("git push origin main", "code", allow_git_mutation=True)
 
 
-def test_write_lock_mutex_and_reentrancy():
-    agent_id = "agent_test_lock_123"
-    lock1 = workspace_write_lock(agent_id)
-    lock2 = workspace_write_lock(agent_id)
+def test_write_lock_is_keyed_by_real_worktree_and_reentrant(tmp_path):
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    lock1 = workspace_write_lock(str(first))
+    lock2 = workspace_write_lock(str(first / "sub" / ".."))
+    other_lock = workspace_write_lock(str(second))
     assert lock1 is lock2
+    assert lock1 is not other_lock
 
     # Reentrancy test in same thread
     with lock1:
@@ -329,7 +334,7 @@ def test_end_to_end_main_agent_sub_agent_flow(tmp_path, monkeypatch):
     child_calls = []
 
     def execute_child(executor, prompt, cwd, timeout=300, conn=None, **kwargs):
-        child_calls.append(executor)
+        child_calls.append({"executor": executor, "cwd": Path(cwd).resolve()})
         (Path(cwd) / "hello_harness.txt").write_text(
             "harness test success", encoding="utf-8",
         )
@@ -390,7 +395,7 @@ def test_end_to_end_main_agent_sub_agent_flow(tmp_path, monkeypatch):
             reply = "正在执行子任务。"
         else:
             assert "子任务已创建 hello_harness.txt" in kwargs["user_input"]
-            reply = "子任务已完成，流程闭环验证通过。"
+            reply = "已查看独立工作区执行事实，准备按差异整合。"
         emit({
             "type": "agent_message",
             "text": reply,
@@ -426,15 +431,31 @@ def test_end_to_end_main_agent_sub_agent_flow(tmp_path, monkeypatch):
         raise AssertionError(agent_data)
 
     # Assertions
-    target_file = worktree / "hello_harness.txt"
+    assert len(child_calls) == 1
+    assert child_calls[0]["executor"] == "codex"
+    child_workspace = child_calls[0]["cwd"]
+    assert child_workspace != worktree.resolve()
+    target_file = child_workspace / "hello_harness.txt"
     assert target_file.exists()
     assert "harness test success" in target_file.read_text(encoding="utf-8")
-    assert child_calls == ["codex"]
-    assert agent_data["messages"][-1]["content"] == "子任务已完成，流程闭环验证通过。"
+    assert not (worktree / "hello_harness.txt").exists()
+    assert agent_data["messages"][-1]["content"] == "已查看独立工作区执行事实，准备按差异整合。"
 
     with client.app.state.connect() as conn:
         events = conn.execute("SELECT * FROM wb_main_agent_message WHERE agent_id = ?", (agent_id,)).fetchall()
         assert len(events) > 0
+        task = conn.execute(
+            "SELECT * FROM wb_main_agent_task WHERE agent_id = ?",
+            (agent_id,),
+        ).fetchone()
+        assert task["status"] == "done"
+        metadata = json.loads(task["metadata"] or "{}")
+        assert metadata["workspace_isolated"] is True
+        assert metadata["workspace_changed"] is True
+        assert any(
+            item.get("path") == "hello_harness.txt"
+            for item in metadata["file_changes"]
+        )
 
 
 def test_cli_harness_and_mcp_config(tmp_path):

@@ -4,7 +4,7 @@
 const MAIN_AGENT_STATES = {
   needs_selection: { tone: 'idle', label: '待选择执行器' },
   waiting: { tone: 'user', label: '等待发送' },
-  queued: { tone: 'running', label: '排队中' },
+  queued: { tone: 'queued', label: '排队中' },
   running: { tone: 'running', label: '执行中' },
   error: { tone: 'failed', label: '执行失败' },
   cancelled: { tone: 'idle', label: '已取消' },
@@ -21,15 +21,28 @@ export function normalizeMainState(agent) {
   if (!agent) return { tone: 'idle', label: '空闲' };
   const rawStatus = (agent.status || agent.state || agent.tone || '').toLowerCase();
   const requirementStatus = String(agent.requirement_status || '').toLowerCase();
+  const runStatus = String(agent.run_status || '').toLowerCase();
+  const queueStatus = String(agent.queue_status || '').toLowerCase();
+  const backendLabel = String(agent.status_label || '').trim();
+  const withLabel = state => backendLabel ? { ...state, label: backendLabel } : state;
 
   if (rawStatus === 'done' && requirementStatus === 'ready') {
     return { tone: 'merge', label: '待合并' };
   }
+  if (queueStatus === 'cancelling' || runStatus === 'cancelling') {
+    return { tone: 'running', label: '取消中' };
+  }
+  if (queueStatus === 'running' && rawStatus === 'queued' && ['', 'idle', 'queued'].includes(runStatus)) {
+    return withLabel({ tone: 'running', label: '执行中' });
+  }
+  if (queueStatus === 'queued' && rawStatus === 'queued' && !['starting', 'dispatching', 'running'].includes(runStatus)) {
+    return withLabel({ tone: 'queued', label: '排队中' });
+  }
 
-  if (MAIN_AGENT_STATES[rawStatus]) return MAIN_AGENT_STATES[rawStatus];
+  if (MAIN_AGENT_STATES[rawStatus]) return withLabel(MAIN_AGENT_STATES[rawStatus]);
   
   if (rawStatus.includes('run') || rawStatus.includes('exec') || rawStatus.includes('active')) {
-    return { tone: 'running', label: '执行中' };
+    return withLabel({ tone: 'running', label: '执行中' });
   }
   if (rawStatus.includes('user') || rawStatus.includes('wait') || rawStatus.includes('review') || rawStatus.includes('approval')) {
     return { tone: 'user', label: '等待用户' };
@@ -55,7 +68,13 @@ export function normalizeMainState(agent) {
 export function normalizeSubTaskState(task) {
   if (!task) return { tone: 'idle', label: '空闲' };
   const rawStatus = (task.status || task.state || task.tone || '').toLowerCase();
-  
+  const backendLabel = String(task.status_label || '').trim();
+  const withLabel = state => backendLabel ? { ...state, label: backendLabel } : state;
+  if (rawStatus === 'queued') return withLabel({ tone: 'queued', label: '排队中' });
+  if (rawStatus === 'running') return withLabel({ tone: 'running', label: '执行中' });
+  if (rawStatus === 'done') return withLabel({ tone: 'done', label: '执行器已返回' });
+  if (rawStatus === 'failed') return withLabel({ tone: 'failed', label: '执行失败' });
+  if (rawStatus === 'cancelled') return withLabel({ tone: 'idle', label: '已取消' });
   if (rawStatus.includes('run') || rawStatus.includes('exec') || rawStatus.includes('active')) {
     return { tone: 'running', label: '执行中' };
   }
@@ -63,12 +82,22 @@ export function normalizeSubTaskState(task) {
     return { tone: 'failed', label: '失败' };
   }
   if (rawStatus.includes('done') || rawStatus.includes('success') || rawStatus.includes('complet')) {
-    return { tone: 'done', label: '已完成' };
+    return { tone: 'done', label: '执行器已返回' };
   }
   if (rawStatus.includes('user') || rawStatus.includes('wait')) {
     return { tone: 'user', label: '等待中' };
   }
   return { tone: 'idle', label: '空闲' };
+}
+
+export function tasksOf(agent) {
+  const states = agent?.context_packet?.task_states
+  if (states && typeof states === 'object' && !Array.isArray(states)) {
+    const values = Object.values(states).filter(item => item && typeof item === 'object')
+    if (values.length) return values
+  }
+  const tasks = agent?.context_packet?.tasks ?? agent?.tasks
+  return Array.isArray(tasks) ? tasks : []
 }
 
 export function subtaskTypeLabel(task) {
@@ -119,7 +148,7 @@ export function matchRelatedConflicts(mainAgent, conflicts = []) {
   });
 }
 
-const ACTIVE_MAIN_TONES = ['running', 'merge', 'user', 'failed', 'blocked'];
+const ACTIVE_MAIN_TONES = ['running', 'queued', 'merge', 'user', 'failed', 'blocked'];
 
 function filterMainAgentsForDisplay(mainAgents, filterMode) {
   const list = Array.isArray(mainAgents) ? [...mainAgents] : [];
@@ -130,6 +159,7 @@ function filterMainAgentsForDisplay(mainAgents, filterMode) {
 function mainAgentPriority(tone) {
   switch (tone) {
     case 'running': return 5;
+    case 'queued': return 4;
     case 'merge': return 4;
     case 'user': return 4;
     case 'failed': return 3;
@@ -277,8 +307,9 @@ export function buildOverviewGraph(mainAgents = [], conflicts = [], options = {}
     const x = -rowWidth / 2 + col * (cardWidth + gapX);
     const y = row * (cardHeight + gapY);
 
-    const tasks = agent.context_packet?.tasks || agent.tasks || [];
+    const tasks = tasksOf(agent);
     const totalTasks = tasks.length;
+    const queuedTasks = tasks.filter(t => normalizeSubTaskState(t).tone === 'queued').length;
     const runningTasks = tasks.filter(t => normalizeSubTaskState(t).tone === 'running').length;
     const doneTasks = tasks.filter(t => normalizeSubTaskState(t).tone === 'done').length;
     const failedTasks = tasks.filter(t => normalizeSubTaskState(t).tone === 'failed').length;
@@ -293,7 +324,7 @@ export function buildOverviewGraph(mainAgents = [], conflicts = [], options = {}
       data: {
         agent,
         stateInfo: normalizeMainState(agent),
-        subtaskStats: { total: totalTasks, running: runningTasks, done: doneTasks, failed: failedTasks },
+        subtaskStats: { total: totalTasks, queued: queuedTasks, running: runningTasks, done: doneTasks, failed: failedTasks },
         conflictCount: related.length,
         isCurrent: Boolean(isCurrent),
         focused: false,
@@ -424,10 +455,7 @@ function buildAgentGroupNodes(mainAgent, relatedConflicts = [], options = {}) {
   const includeEmpty = options.includeEmpty !== false;
   const conflicts = Array.isArray(relatedConflicts) ? relatedConflicts.filter(Boolean) : [];
   const conflictColsPerRow = Math.max(1, Number(options.conflictColsPerRow ?? options.conflictColumns) || conflicts.length || 1);
-  const rawTasks = Array.isArray(mainAgent.context_packet?.tasks)
-    ? mainAgent.context_packet.tasks
-    : mainAgent.tasks;
-  const tasks = Array.isArray(rawTasks) ? rawTasks : [];
+  const tasks = tasksOf(mainAgent);
 
   const mainId = 'main:' + mainAgent.id;
   const emptyId = 'empty:' + mainAgent.id;
@@ -437,6 +465,7 @@ function buildAgentGroupNodes(mainAgent, relatedConflicts = [], options = {}) {
 
   const mainState = normalizeMainState(mainAgent);
   const totalTasks = tasks.length;
+  const queuedTasks = tasks.filter(t => normalizeSubTaskState(t).tone === 'queued').length;
   const runningTasks = tasks.filter(t => normalizeSubTaskState(t).tone === 'running').length;
   const doneTasks = tasks.filter(t => normalizeSubTaskState(t).tone === 'done').length;
   const failedTasks = tasks.filter(t => normalizeSubTaskState(t).tone === 'failed').length;
@@ -448,7 +477,7 @@ function buildAgentGroupNodes(mainAgent, relatedConflicts = [], options = {}) {
     data: {
       agent: mainAgent,
       stateInfo: mainState,
-      subtaskStats: { total: totalTasks, running: runningTasks, done: doneTasks, failed: failedTasks },
+      subtaskStats: { total: totalTasks, queued: queuedTasks, running: runningTasks, done: doneTasks, failed: failedTasks },
       conflictCount: conflicts.length,
       focused,
       expandedAll,
