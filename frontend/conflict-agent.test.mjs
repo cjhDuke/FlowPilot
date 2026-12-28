@@ -19,7 +19,7 @@ import {
   prHeadLabel,
 } from './dist/conflict-agent.js'
 import {createConflictTestTriage, conflictTestAutoOpen} from './dist/conflict-test-triage.js'
-import {compactConflictEvents, conflictProgress, conflictReviewable, conflictReviewQueue, createConflictFeedback} from './dist/conflict-chat.js'
+import {compactConflictEvents, conflictProgress, conflictReviewable, conflictReviewQueue, conflictSubtaskGroups, createConflictFeedback} from './dist/conflict-chat.js'
 
 // Drive component callbacks with persistent hook slots, without a browser or network.
 function batchPage(request, initialSessionId, projectRepo = 'D:/项目 A', sessionList = []) {
@@ -85,6 +85,29 @@ function findWithin(node, predicate) {
   if (!node || typeof node !== 'object') return undefined
   return predicate(node) ? node : findWithin(node.children, predicate)
 }
+
+test('冲突对话按任务汇总子 Agent 状态和实时事件', () => {
+  const groups = conflictSubtaskGroups({
+    messages: [{
+      id: 'm1', role: 'system', content: '子任务开始',
+      metadata: JSON.stringify({
+        event: 'subtask_status', task_id: 'task-1', title: '核对调用方',
+        task_type: 'code_research', task_title: '代码调研', status: 'running',
+        executor_name: 'Codex',
+      }),
+    }],
+    events: [{
+      id: 'e1', kind: 'progress', title: '搜索代码', detail: '定位调用方',
+      data: JSON.stringify({event: 'tool', actor: 'sub_agent', task_id: 'task-1'}),
+    }],
+  })
+
+  assert.equal(groups.length, 1)
+  assert.equal(groups[0].taskId, 'task-1')
+  assert.equal(groups[0].status, 'running')
+  assert.equal(groups[0].latest.metadata.title, '核对调用方')
+  assert.equal(groups[0].events[0].title, '搜索代码')
+})
 
 test('远端 PR 跟随项目切换，忽略旧请求并清空已选 PR', async t => {
   const calls = []
@@ -928,6 +951,41 @@ test('unresolved failures offer follow-up actions without duplicating tracked ca
   assert.ok(nodes.some(node => node.children.includes('已转需求待办')))
 })
 
+test('重试显示本轮复测进展，保留跨轮次记录并先展示最新改动', () => {
+  const Triage = createConflictTestTriage({createElement: (tag, props, ...children) =>
+    ({tag, props, children: children.flat()})}, 'button')
+  const report = {status: 'failed', recovery: {
+    round: 1, limit: 8, prior_rounds: 3, blocking: ['a'], fixed: ['b', 'c'],
+    history: [{round: 3, result: '旧排查'}, {round: 1, attempt: 4, changed: true, files: ['fix.js'], result: '新排查'}],
+  }}
+  const text = JSON.stringify(Triage({report, disabled: true}))
+  assert.match(text, /复测通过 2 项 · 仍阻断 1 项.*此前已排查 3 轮/)
+  assert.match(text, /第 4 次.*fix.js.*新排查.*旧排查/)
+  assert.equal(report.recovery.history[0].round, 3)
+  report.status = 'testing'
+  assert.doesNotMatch(JSON.stringify(Triage({report})), /复测通过 2 项/)
+})
+
+test('pending comparisons stay incomplete and long selection notes fold above baseline logs', () => {
+  const Triage = createConflictTestTriage({createElement: (tag, props, ...children) =>
+    ({tag, props, children: children.flat()})}, 'button')
+  const summary = '选测依据'.repeat(60)
+  const result = Triage({report: {
+    status: 'testing', selection_scope: 'integration', selection_summary: summary,
+    tests: [
+      {file: 'one', status: 'failed', comparison: {status: 'pending'}},
+      {file: 'two', status: 'blocked', comparison: {status: 'failed', output: 'baseline log'}},
+    ],
+  }})
+  const details = result.children.find(item => item?.tag === 'details'
+    && item.props?.className === 'ca-selection-scope')
+  assert.ok(details && !details.props.open)
+  assert.ok(JSON.stringify(details).includes(summary))
+  assert.match(JSON.stringify(result), /1\/2 项完成/)
+  assert.match(JSON.stringify(result), /等待对照基线/)
+  assert.match(JSON.stringify(result), /查看基线输出.*baseline log/)
+})
+
 test('test triage shows selection reasons, live progress, timeouts and retained attempts', () => {
   const h = (tag, props, ...children) => ({
     tag, props,
@@ -995,7 +1053,7 @@ test('test triage shows selection reasons, live progress, timeouts and retained 
   for (const value of [
     '当前文件：frontend/a.test.mjs', '2/4 项完成', '已用 73.4 秒', '已完成 8 个用例',
     '测试配置上限 4 · 运行 1 · 排队 1 · 尝试 5 次',
-    '选测范围：冲突模块及相关功能 · 依据真实依赖选择 core 与 widget 测试',
+    '验证范围：冲突模块及相关功能 · 依据真实依赖选择 core 与 widget 测试',
     '未覆盖浏览器交互',
     '选测原因：直接改动测试文件', '第 2 次尝试', '时限 120 秒', '已复用',
     '必跑用例清单', '同步状态', '选择原因：直接改动',
@@ -1023,13 +1081,14 @@ test('test triage distinguishes rule skip, agent selection, selection failure an
     return walk(Triage({report, disabled: false, onFollowup() {}}))
   }
   const repairing = text({
-    status: 'failed', recovery: {round: 3, limit: 8, minutes: 90, elapsed: 62, stalled: 2,
-      strategy: '切换策略', cause: '浏览器未定位', history: [{round: 2, result: '已检查依赖'}]},
+    status: 'failed', recovery: {round: 3, limit: 8, minutes: 90, elapsed: 62,
+      cause: '浏览器未定位', history: [{round: 2, result: '已检查依赖'}]},
     tests: [{file: 'smoke', status: 'blocked', blocked_kind: 'environment', exit_code: 1}],
   })
-  for (const part of ['第 3/8 轮', '切换策略', '已检查依赖', '浏览器未定位', '验证环境受阻', '退出码 1']) {
+  for (const part of ['第 3/8 轮', '已检查依赖', '浏览器未定位', '验证环境受阻', '退出码 1']) {
     assert.ok(repairing.includes(part), part)
   }
+  assert.ok(!repairing.includes('连续无进展'))
   const skipped = text({
     status: 'skipped', summary: '仅文档改动，按规则跳过功能测试。',
     selection_source: 'rule_skip',
@@ -1044,7 +1103,7 @@ test('test triage distinguishes rule skip, agent selection, selection failure an
     selection_source: 'agent', selection_scope: 'affected_modules',
     selection_summary: 'core.py 改动由 test_core.py::test_value 覆盖',
   })
-  assert.ok(agent.includes('Agent 选测 · 选测范围：受影响模块'))
+  assert.ok(agent.includes('Agent 选测 · 验证范围：受影响模块'))
   assert.ok(agent.includes('core.py 改动由 test_core.py::test_value 覆盖'))
 
   const failed = text({
@@ -1062,7 +1121,7 @@ test('test triage distinguishes rule skip, agent selection, selection failure an
     selection_source: 'user_full', selection_scope: 'full',
     selection_summary: '用户明确要求执行全量测试，运行 pytest 与 npm test',
   })
-  assert.ok(userFull.includes('用户要求全量 · 选测范围：全量验证'))
+  assert.ok(userFull.includes('用户要求全量 · 验证范围：全量验证'))
   assert.ok(userFull.includes('用户明确要求执行全量测试'))
 })
 
@@ -1499,6 +1558,7 @@ test('冲突详情持续展示统一工作树和每个 PR 工作树位置', asyn
   }
   const session = {
     id: 'one', pr_number: 208, pr_title: '分离分支标签与提交节点交互',
+    context_mode: 'manual_resume',
     pr_head_ref: 'fix/git-tree-branch-actions', base_branch: 'main',
     source_kind: 'github_pr', status: 'running',
     worktree_path: 'D:/FlowPilot/data/worktrees/conflict-208',
@@ -1528,6 +1588,7 @@ test('冲突详情持续展示统一工作树和每个 PR 工作树位置', asyn
   await page.draw()
   const nodes = page.nodes()
   const treeMap = nodes.find(node => node.props?.className === 'ca-tree-map')
+  assert.match(page.text(), /沿用原会话/)
   assert.ok(treeMap, '详情应包含固定可见的工作树位置区')
   const nodeText = node => typeof node === 'string' ? node
     : Array.isArray(node) ? node.map(nodeText).join(' ')

@@ -89,6 +89,13 @@ if __name__ == "__main__":
             "description": fn.get("description"),
             "inputSchema": fn.get("parameters", {"type": "object", "properties": {}}),
         })
+    if main_agents._is_conflict_parent(agent_id):
+        fn = main_agents._conflict_delivery_tool()["function"]
+        tools_list.append({
+            "name": fn["name"],
+            "description": fn["description"],
+            "inputSchema": fn.get("parameters", {"type": "object", "properties": {}}),
+        })
 
     turn_state = {"task_ids": [], "observed": set()}
     for line in sys.stdin:
@@ -133,11 +140,8 @@ if __name__ == "__main__":
             result_content = ""
             try:
                 with connect_factory() as conn:
-                    row = conn.execute("SELECT * FROM wb_main_agent WHERE id = ?", (agent_id,)).fetchone()
-
-                if row:
-                    agent = main_agents._public_agent(row)
-                else:
+                    agent = main_agents._delegation_parent(conn, agent_id)
+                if not agent:
                     agent = {"id": agent_id, "workspace_path": "."}
 
                 res_dict = main_agents._execute_tool(connect_factory, agent, turn_id, t_name, json.dumps(t_args, ensure_ascii=False), turn_state)

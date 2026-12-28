@@ -69,6 +69,7 @@ def _resume_item(item, passed_cases):
     return dict(item, argv=argv), len(passed_cases)
 
 
+@check_runner.share_export()
 def execute(root, tree, jobs, *, event, on_process, cancelled, automatic, concurrency=4):
     if not jobs:
         return {}

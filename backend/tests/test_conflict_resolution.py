@@ -1324,8 +1324,9 @@ def test_conflict_config_context_run_and_cleanup(tmp_path, monkeypatch, requirem
     assert run.status_code == 202, run.text
     call = captured
     assert "PR 冲突标题" in call["prompt"] and "PR 描述中的验收要求" in call["prompt"]
-    assert "运行项目相关测试" in call["prompt"] and "禁止执行 git commit" in call["prompt"]
-    assert "禁止自行运行任何测试（包括 npm test、全量 pytest）或浏览器探针" in call["prompt"]
+    assert "结束本轮前自行运行与改动直接相关的验证" in call["prompt"]
+    assert "调用 request_delivery 请求 FlowPilot 运行固定门禁" in call["prompt"]
+    assert "禁止暂存、提交、推送、重置、合并或删除文件" in call["prompt"]
     assert call["model"] == "run-model" and call["reasoning_effort"] == "medium"
     assert call["env_overrides"] == {"TEST_KEY": "yes"}
     assert call["env_cfg"]["provider_id"] == "override"
