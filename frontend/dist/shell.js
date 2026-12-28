@@ -1,11 +1,11 @@
 import {createProjectSettings} from './project-settings.js'
 import {createModelSettings} from './model-settings.js'
-import {installPressMotion} from './press.js'
+import {installPressMotion} from './press.js?v=classic1'
 import {installDisclosureMotion, installOriginTracker, installOutsideDismiss, wrapAnimatedModal} from './sheet-motion.js'
 import {paintSky} from './sky.js?v=jelly8'
 import {useNotice} from './notice.js'
-import {createKanban} from './kanban.js?v=jelly7'
-import {createGitTree, focusPinsBranch} from './git-tree.js?v=jelly6'
+import {createKanban, preloadKanban} from './kanban.js?v=jelly8'
+import {createGitTree, focusPinsBranch, preloadTopology} from './git-tree.js?v=jelly6'
 import {createConflictFeedback} from './conflict-chat.js'
 import {createConflictAgent} from './conflict-agent.js?v=jelly6'
 import {createMainAgents, request as workbenchRequest} from './main-agents.js'
@@ -90,8 +90,38 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
     ]
     const mobilePages = [...allPages, {value: '10', label: '使用指南', icon: icon('book')}]
 
+    function warmPage(value) {
+      const repo = workspace.repo || ''
+      if (!repo || typeof request !== 'function') return
+      if (String(value) === '8') preloadTopology(request, repo)
+      if (String(value) === '5' && workspace.project?.repo) {
+        preloadKanban(request, {
+          repo: workspace.project.repo,
+          source: workspace.project.source || 'local',
+          github_remote: workspace.project.github_remote || 'upstream',
+        })
+      }
+    }
+    const warmProps = value => ({
+      onPointerEnter: () => warmPage(value),
+      onFocus: () => warmPage(value),
+      onPointerDown: () => warmPage(value),
+    })
+    function warmMobileTab(event) {
+      const tab = event.target?.closest?.('.lg-tab')
+      if (!tab) return
+      const tabs = Array.from(event.currentTarget.querySelectorAll('.lg-tab-labels > .lg-tab'))
+      const item = mobilePages[tabs.indexOf(tab)]
+      if (item) warmPage(item.value)
+    }
+    const mobileWarmProps = {
+      onPointerOverCapture: warmMobileTab,
+      onFocusCapture: warmMobileTab,
+      onPointerDownCapture: warmMobileTab,
+    }
+
     const nav={value:String(page),onValueChange:v=>go(Number(v)),'aria-label':'主导航'}
-    const brand=btn(null,()=>go(8),{className:'fp-brand',icon:logo,title:'FlowPilot','aria-label':'FlowPilot',tint:'#4176e6'})
+    const brand=btn(null,()=>go(8),{className:'fp-brand',icon:logo,title:'FlowPilot','aria-label':'FlowPilot',tint:'#4176e6',...warmProps('8')})
     const settingsBtn = btn(mobile?null:'设置',openSettings,{icon:icon('settings'),size:'md',className:'fp-key',
       title:'设置','aria-label':'设置'})
     const guideBtn = btn('使用指南', () => go(10), {
@@ -123,12 +153,12 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
       title:account, 'aria-label':'GitHub 登录状态 · ' + account})
 
     if(mobile) return h('header',{className:'mobile-nav'},brand,
-      h('div',{ref:strip,className:'mobile-pages'},h(TabBar,{...nav,items:mobilePages})),projectBtn,accountBtn,settingsBtn)
+      h('div',{ref:strip,className:'mobile-pages'},h(TabBar,{...nav,items:mobilePages,...mobileWarmProps})),projectBtn,accountBtn,settingsBtn)
     return h(Sidebar,{...nav,collapsible:'none',className:'main-nav'},
       h(SidebarHeader,null,h('div',{className:'product'},brand,h('span',null,'FlowPilot')),projectBtn),
       h(SidebarContent,null,h(SidebarGroup,null,h(SidebarGroupContent,null,
         h(SidebarMenu,null,...allPages.map(item=>h(SidebarMenuItem,{key:item.value},
-          h(SidebarMenuButton,{value:item.value,...(item.title ? {title:item.title} : {})},item.icon,h('span',null,item.label)))))))),
+          h(SidebarMenuButton,{value:item.value,...warmProps(item.value),...(item.title ? {title:item.title} : {})},item.icon,h('span',null,item.label)))))))),
       h(SidebarFooter,null,accountBtn,guideBtn,settingsBtn))
   }
 
@@ -242,6 +272,35 @@ export function createShell(React, Workspace, samples, request, upload, glass, C
         window.clearTimeout(timer)
       }
     }, [workspace.repo, request])
+
+    const boardRepo = workspace.project?.repo || ''
+    const boardSource = workspace.project?.source || 'local'
+    const boardGithubRemote = workspace.project?.github_remote || 'upstream'
+    useEffect(() => {
+      const repo = workspace.repo || ''
+      if (!repo || typeof request !== 'function') return undefined
+      let idle = 0
+      let timer = 0
+      const warm = () => {
+        preloadTopology(request, repo)
+        if (boardRepo) {
+          preloadKanban(request, {
+            repo: boardRepo,
+            source: boardSource,
+            github_remote: boardGithubRemote,
+          })
+        }
+      }
+      if (typeof window.requestIdleCallback === 'function') {
+        idle = window.requestIdleCallback(warm, {timeout: 1200})
+      } else {
+        timer = window.setTimeout(warm, 450)
+      }
+      return () => {
+        if (idle && typeof window.cancelIdleCallback === 'function') window.cancelIdleCallback(idle)
+        window.clearTimeout(timer)
+      }
+    }, [workspace.repo, boardRepo, boardSource, boardGithubRemote, request])
 
     const sky = useRef(null)
     React.useLayoutEffect(()=>paintSky(sky.current),[])

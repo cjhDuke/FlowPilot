@@ -8354,7 +8354,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             return {"items": _task_routes(conn)}
 
     @router.get("/main-agents")
-    def list_main_agents(view: str = "active"):
+    def list_main_agents(view: str = "active", include_tasks: bool = False):
         if view not in ("active", "archived", "all"):
             raise HTTPException(422, "会话列表范围只能是 active、archived 或 all。")
         with connect() as conn:
@@ -8456,6 +8456,25 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                 item.pop("context_packet", None)
                 item.pop("context_json", None)
                 item.pop("context_notes", None)
+                if include_tasks:
+                    tasks = _agent_tasks(
+                        conn, item["id"], limit=20, result_chars=400,
+                    )
+                    task_states = _task_states(conn, item["id"])
+                    context_tasks = context.get("tasks") if isinstance(context, dict) else None
+                    context_task_states = (
+                        context.get("task_states") if isinstance(context, dict) else None
+                    )
+                    item["tasks"] = (
+                        tasks
+                        if tasks or not isinstance(context_tasks, list)
+                        else context_tasks
+                    )
+                    item["task_states"] = (
+                        task_states
+                        if task_states or not isinstance(context_task_states, dict)
+                        else context_task_states
+                    )
                 item["queue_status"] = _agent_queue_status(conn, item)
                 _live_phase(conn, item)
                 requirement_state = requirement_states.get(

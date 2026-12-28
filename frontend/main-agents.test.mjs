@@ -10,6 +10,7 @@ import {
   canRestoreAgentSelection,
   chooseAgentId,
   clampListScroll,
+  collabSnapshotForUi,
   composerSendMode,
   currentSubtaskStatus,
   failedEvents,
@@ -22,6 +23,7 @@ import {
   mergeAgentList,
   mergeSelectedAgent,
   nextSelectionAfterListChange,
+  normalizeCollabAgent,
   orderAgentsForDisplay,
   orderMessagesChronologically,
   pendingSummaryLabel,
@@ -954,7 +956,7 @@ test('主 Agent 左上角移除协作工作台和同步需求按钮及对应逻�
   assert.match(source, /value: 'collab', label: '协作工作台'/)
 })
 
-test('主 Agent 三视图共用固定的右上切换器并直达资源管理器', () => {
+test('主 Agent 三视图共用固定的右上切换器，协作视图不显示需求标题', () => {
   const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
   const css = readFileSync(new URL('./dist/main-agents.css', import.meta.url), 'utf8')
   const controlsCss = readFileSync(new URL('./dist/controls.css', import.meta.url), 'utf8')
@@ -965,6 +967,7 @@ test('主 Agent 三视图共用固定的右上切换器并直达资源管理器'
   assert.match(source, /const sessionHead = h\('header'/)
   assert.match(source, /\(selected \|\| view === 'collab'\) && sessionHead/)
   assert.equal((source.match(/sessionHead,/g) || []).length, 1)
+  assert.match(source, /view === 'collab'\s*\?\s*null\s*:\s*selected/)
   assert.match(source, /items: viewSwitchItems/)
   assert.equal((source.match(/className:\s*'ma-view-switch'/g) || []).length, 1)
   assert.doesNotMatch(source, /ma-collab-top-switch/)
@@ -984,7 +987,11 @@ test('主 Agent 三视图共用固定的右上切换器并直达资源管理器'
   )
   assert.match(
     css,
-    /\.ma-page\.ma-view-collab > \.ma-session-head\s*\{[\s\S]*grid-column:\s*1;[\s\S]*margin-left:\s*var\(--ma-roster-width\);/,
+    /\.ma-page\.ma-view-collab\s*\{[\s\S]*--ma-roster-width:\s*0px;[\s\S]*grid-template-columns:\s*minmax\(0,\s*1fr\);/,
+  )
+  assert.match(
+    css,
+    /\.ma-page\.ma-view-collab > \.ma-session-head\s*\{[\s\S]*grid-column:\s*1;[\s\S]*margin-left:\s*0;[\s\S]*padding:\s*12px var\(--ma-head-pad-x\) 4px;[\s\S]*align-items:\s*flex-start;/,
   )
   assert.doesNotMatch(css, /\.ma-view-setup :is\(\.ma-session-head/)
   assert.match(
@@ -1008,11 +1015,19 @@ test('主 Agent 三视图共用固定的右上切换器并直达资源管理器'
   )
   assert.match(
     css,
-    /@media \(max-width: 740px\) \{[\s\S]*\.ma-page\.ma-view-collab > \.ma-roster\s*\{[\s\S]*display:\s*flex;[\s\S]*visibility:\s*hidden;/,
+    /@media \(max-width: 740px\) \{[\s\S]*\.ma-page\.ma-view-collab > \.ma-session-head\s*\{[\s\S]*grid-row:\s*1;[\s\S]*margin-left:\s*0;/,
   )
   assert.match(
     css,
-    /@media \(max-width: 740px\) \{[\s\S]*\.ma-page\.ma-view-collab\s*\{[\s\S]*grid-template-rows:\s*auto auto minmax\(0, 1fr\);/,
+    /@media \(max-width: 740px\) \{[\s\S]*\.ma-page\.ma-view-collab\s*\{[\s\S]*grid-template-rows:\s*auto minmax\(0, 1fr\);/,
+  )
+  assert.match(
+    css,
+    /@media \(max-width: 740px\) \{[\s\S]*\.ma-page\.ma-view-collab > \.ma-roster\s*\{[\s\S]*display:\s*none;/,
+  )
+  assert.match(
+    css,
+    /@media \(max-width: 740px\) \{[\s\S]*\.ma-page\.ma-view-collab > \.ma-workspace\s*\{[\s\S]*grid-row:\s*2;/,
   )
   assert.match(
     css,
@@ -1021,12 +1036,82 @@ test('主 Agent 三视图共用固定的右上切换器并直达资源管理器'
   assert.match(collabCss, /\.cf-toolbar\s*\{[\s\S]*top: 14px/)
   assert.match(
     collabCss,
-    /\.cf-top-bar,\s*\.cf-toolbar\s*\{[\s\S]*left:\s*calc\(var\(--ma-roster-width, 0px\) \+ var\(--ma-head-pad-x, 20px\)\);[\s\S]*right:\s*var\(--ma-head-pad-x, 20px\);/,
+    /\.cf-top-bar,\s*\.cf-toolbar\s*\{[\s\S]*left:\s*var\(--ma-head-pad-x, 20px\);[\s\S]*right:\s*var\(--ma-head-pad-x, 20px\);/,
   )
   assert.match(
     collabCss,
-    /@media \(max-width: 740px\) \{[\s\S]*\.cf-toolbar\s*\{[\s\S]*left:\s*calc\(var\(--ma-roster-width, 0px\) \+ var\(--ma-head-pad-x, 12px\)\);[\s\S]*right:\s*var\(--ma-head-pad-x, 12px\);/,
+    /@media \(max-width: 740px\) \{[\s\S]*\.cf-toolbar\s*\{[\s\S]*left:\s*var\(--ma-head-pad-x, 12px\);[\s\S]*right:\s*var\(--ma-head-pad-x, 12px\);/,
   )
+})
+
+test('协作工作台首屏加载、跨挂载缓存和列表一次取齐任务', () => {
+  const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
+  const collabIndex = readFileSync(new URL('./collab-flow/index.jsx', import.meta.url), 'utf8')
+  const css = readFileSync(new URL('./dist/main-agents.css', import.meta.url), 'utf8')
+  const collabCss = readFileSync(new URL('./collab-flow/styles.css', import.meta.url), 'utf8')
+  const viewSource = source.slice(
+    source.indexOf('function CollabWorkbenchView'),
+    source.indexOf('return function MainAgents'),
+  )
+
+  assert.match(source, /\/main-agents\?view=all&include_tasks=true/)
+  assert.doesNotMatch(viewSource, /basePath|encodeURIComponent\(d\.id\)|\/main-agents\/'\s*\+/)
+  assert.match(viewSource, /collabSnapshotListeners/)
+  assert.match(viewSource, /正在加载协作工作台…/)
+  assert.match(viewSource, /snapshot\.refreshing/)
+  assert.match(viewSource, /ma-collab-loading/)
+  assert.match(source, /collabSnapshotPromise/)
+  assert.match(source, /COLLAB_FLOW_POLL_MS/)
+  assert.match(source, /requestIdleCallback\(warm,\s*\{timeout:\s*1800\}\)/)
+  assert.match(source, /preloadCollabWorkbench\(\)/)
+
+  assert.match(collabIndex, /refreshing = false/)
+  assert.match(collabIndex, /cf-loading-card/)
+  assert.match(collabIndex, /cf-sync-chip/)
+  assert.match(collabIndex, /正在加载协作工作台…/)
+  assert.match(collabIndex, /a\.context_packet\?\.tasks[\s\S]*a\.tasks/)
+  assert.match(collabIndex, /if \(firstFit\)\s*\{[\s\S]*fitCanvas\(0\)/)
+
+  assert.match(css, /\.ma-collab-loading-card/)
+  assert.match(css, /\.ma-collab-spinner/)
+  assert.match(collabCss, /\.cf-loading-card/)
+  assert.match(collabCss, /\.cf-sync-chip/)
+  assert.match(collabCss, /@keyframes cf-spin/)
+})
+
+test('协作列表字段归一化并区分首次加载与后台刷新', () => {
+  const normalized = normalizeCollabAgent({
+    id: 'agent-list',
+    tasks: [{id: 'task-list', status: 'running'}],
+    task_states: {'task-list': {status: 'running'}},
+  })
+  assert.equal(normalized.tasks[0].id, 'task-list')
+  assert.equal(normalized.task_states['task-list'].status, 'running')
+
+  const fromPacket = normalizeCollabAgent({
+    id: 'agent-packet',
+    context_packet: {
+      tasks: [{id: 'task-packet'}],
+      task_states: {'task-packet': {status: 'done'}},
+    },
+  })
+  assert.deepEqual(fromPacket.tasks, [{id: 'task-packet'}])
+  assert.deepEqual(fromPacket.task_states, {'task-packet': {status: 'done'}})
+
+  const loading = collabSnapshotForUi({
+    mainAgents: [], conflicts: [], overview: null, errors: [],
+    settled: false, refreshing: true, updatedAt: 0,
+  })
+  assert.equal(loading.loading, true)
+  assert.equal(loading.refreshing, false)
+
+  const cached = collabSnapshotForUi({
+    mainAgents: [normalized], conflicts: [], overview: {}, errors: [],
+    settled: true, refreshing: true, updatedAt: Date.now(),
+  })
+  assert.equal(cached.loading, false)
+  assert.equal(cached.refreshing, true)
+  assert.equal(cached.mainAgents.length, 1)
 })
 
 test('侧边聊天与冲突对话同样使用 Enter 发送，Shift + Enter 换行', () => {

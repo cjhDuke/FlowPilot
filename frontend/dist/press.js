@@ -8,45 +8,46 @@
 const selector =
   'button:enabled, .lg-tab:not([aria-disabled="true"]), [role="button"]:not([aria-disabled="true"]):not(:disabled), .file-action:not(:has(:disabled)), .report-link, details:not(.ma-roster-more,.ma-head-more,.ma-list-actions) > summary'
 const excluded =
-  ':disabled, [aria-disabled="true"], [data-morphing], .lg-thumb, .lg-segmented .lg-tab, [data-no-jelly], input, textarea'
+  ':disabled, [aria-disabled="true"], [data-morphing], .lg-thumb, .lg-segmented .lg-tab, .lg-button.lg-glass, .lg-glass[data-interactive], .lg-stepper button, .lg-toolbar-group button, .main-nav .lg-sidebar-menu-button, .mobile-nav .lg-tab, .lg-tab-bar .lg-tab, [data-no-jelly], input, textarea'
 const blockedInside = '.lg-thumb, [data-no-jelly], input, textarea'
 const longRow =
-  '.fp-row,.agent-card,.project-card,.tool-btn,.log-row,.step-row,.fp-key,.lg-sidebar-menu-button,details:not(.ma-roster-more,.ma-head-more,.ma-list-actions) > summary'
+  '.fp-row,.agent-card,.project-card,.tool-btn,.log-row,.step-row,.fp-key,details:not(.ma-roster-more,.ma-head-more,.ma-list-actions) > summary'
+const denseButton = '.gt-dot-btn,.kanban-card-title-btn,.kanban-claim-btn'
 const smallButton = '.fp-brand, .lg-sheet-close, .close-btn'
 
 const profiles = {
-  small: {
-    down: [1.07, 0.87],
-    duration: 480,
+  dense: {
+    down: [1.018, 0.96],
+    duration: 140,
     steps: [
-      [1.07, 0.87, 0.08],
-      [0.94, 1.09, 0.28],
-      [1.032, 0.968, 0.50],
-      [0.991, 1.013, 0.70],
-      [1.003, 0.998, 0.86],
+      [1.018, 0.96, 0.08],
+      [1, 1, 1],
+    ],
+  },
+  small: {
+    down: [1.05, 0.89],
+    duration: 260,
+    steps: [
+      [1.05, 0.89, 0.07],
+      [0.982, 1.02, 0.40],
       [1, 1, 1],
     ],
   },
   regular: {
-    down: [1.045, 0.89],
-    duration: 460,
+    down: [1.04, 0.9],
+    duration: 240,
     steps: [
-      [1.045, 0.89, 0.08],
-      [0.962, 1.068, 0.29],
-      [1.022, 0.978, 0.51],
-      [0.994, 1.009, 0.71],
-      [1.002, 0.998, 0.87],
+      [1.04, 0.9, 0.06],
+      [0.988, 1.012, 0.38],
       [1, 1, 1],
     ],
   },
   row: {
-    down: [1.016, 0.945],
-    duration: 400,
+    down: [1.012, 0.955],
+    duration: 200,
     steps: [
-      [1.016, 0.945, 0.08],
-      [0.991, 1.024, 0.30],
-      [1.005, 0.994, 0.54],
-      [0.999, 1.002, 0.78],
+      [1.012, 0.955, 0.07],
+      [0.996, 1.004, 0.42],
       [1, 1, 1],
     ],
   },
@@ -76,7 +77,8 @@ function findTarget(target) {
 
 function getProfile(el) {
   const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null
-  if (safeMatches(el, longRow) || (rect && rect.width > 220)) return profiles.row
+  if (safeMatches(el, denseButton)) return profiles.dense
+  if (safeMatches(el, longRow)) return profiles.row
   if (
     safeMatches(el, smallButton) ||
     (rect && rect.width > 0 && rect.height > 0 && rect.width <= 48 && rect.height <= 48)
@@ -195,6 +197,12 @@ export function installPressMotion(root) {
     if (held) stop(held.el)
     held = null
   }
+  function pruneDisconnected() {
+    for (const el of active.keys()) {
+      if (el?.isConnected === false) stop(el)
+    }
+    if (held && held.el?.isConnected === false) resetHeld()
+  }
   function cancel() {
     resetHeld()
     active.forEach(animation => animation.cancel())
@@ -206,9 +214,17 @@ export function installPressMotion(root) {
   window.addEventListener('pointerup', release, options)
   window.addEventListener('pointercancel', resetHeld, options)
   window.addEventListener('blur', resetHeld, { signal: controller.signal })
+  window.addEventListener('pagehide', cancel, { signal: controller.signal })
   root.addEventListener('dragstart', resetHeld, options)
   root.addEventListener('click', keyboard, options)
   reduced.addEventListener('change', cancel, options)
+  const doc = root.ownerDocument || (typeof document !== 'undefined' ? document : null)
+  if (doc?.addEventListener) {
+    doc.addEventListener('visibilitychange', () => {
+      pruneDisconnected()
+      if (doc.visibilityState === 'hidden') cancel()
+    }, { signal: controller.signal })
+  }
   return () => {
     controller.abort()
     cancel()

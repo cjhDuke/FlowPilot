@@ -93,6 +93,8 @@ npm ci
 
 运行 `.\scripts\dev.ps1 -CliSamples` 可在全新隔离数据库中试跑两个离线 CLI。打开「Agent 规则」，展开「正常回复」或「中途失败」样例，点击「试跑 CLI」。前者通过，后者显示中断原因。样例不调用外部模型。
 
+运行 `.\scripts\dev.ps1 -UiMotionSamples` 可在全新隔离数据库中载入合成需求、主 Agent、子任务与冲突会话，用于体验协作工作台加载缓存、看板弹窗收尾和 Git 树切换动效；样例不调用外部模型。
+
 修改 `frontend/workbench/` 或 `frontend/collab-flow/` 后运行 `npm run build`。需要使用隔离数据演练时，可运行 `.\scripts\preview.ps1`。
 
 ## 完成第一项任务
@@ -217,6 +219,7 @@ npm run preview:test
 # 首页、使用指南与桌面冒烟
 npm run smoke
 npm run smoke:guide
+npm run smoke:ui-motion
 .\desktop\smoke.ps1
 ```
 

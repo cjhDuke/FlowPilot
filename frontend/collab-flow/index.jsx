@@ -47,6 +47,7 @@ function CollabFlowInner({
   conflicts = EMPTY_LIST,
   overview = {},
   loading = false,
+  refreshing = false,
   errors = [],
   currentAgentId = '',
   onOpenMainAgent,
@@ -328,7 +329,11 @@ function CollabFlowInner({
       }
     }
     const firstFit = !hasInitialFitRef.current;
-    scheduleFit(firstFit ? 0 : 280, firstFit ? 60 : 90);
+    if (firstFit) {
+      if (!fitCanvas(0)) scheduleFit(0, 24);
+    } else {
+      scheduleFit(280, 90);
+    }
 
     return () => {
       if (fitTimerRef.current) {
@@ -477,7 +482,23 @@ function CollabFlowInner({
   const timelineEvents = useMemo(() => {
     const evs = [];
     mainAgents.forEach(a => {
-      if (Array.isArray(a.events)) {
+      const tasks = Array.isArray(a.context_packet?.tasks)
+        ? a.context_packet.tasks
+        : (Array.isArray(a.tasks) ? a.tasks : []);
+      if (tasks.length) {
+        tasks.forEach(t => {
+          const timestamp = t.updated || t.finished || t.started || t.created
+            || t.updated_at || t.created_at || t.timestamp;
+          if (!timestamp) return;
+          evs.push({
+            timestamp,
+            title: t.title || t.name || '子任务事件',
+            detail: t.error || t.result || t.status || t.instruction || '',
+            agentId: a.id,
+            agentTitle: a.requirement_title || a.title || `Agent #${a.id}`
+          });
+        });
+      } else if (Array.isArray(a.events)) {
         a.events.forEach(ev => {
           evs.push({ ...ev, agentId: a.id, agentTitle: a.requirement_title || a.title || `Agent #${a.id}` });
         });
@@ -510,7 +531,15 @@ function CollabFlowInner({
   return (
     <div className="cf-root collab-page" ref={rootRef}>
       <div className="cf-canvas-container">
-        {mainAgents.length === 0 && !loading ? (
+        {loading && mainAgents.length === 0 ? (
+          <div className="cf-loading-card" role="status" aria-live="polite">
+            <span className="cf-loading-spinner" aria-hidden="true" />
+            <div className="cf-loading-title">正在加载协作工作台…</div>
+            <p className="cf-loading-desc">正在汇总主 Agent、子任务和冲突会话。</p>
+          </div>
+        ) : null}
+
+        {mainAgents.length === 0 && conflicts.length === 0 && !loading ? (
           <div className="cf-empty-card">
             <div className="cf-empty-icon" aria-hidden="true">
               <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
@@ -709,6 +738,22 @@ function CollabFlowInner({
           </div>
         </div>
       </div>
+
+      {(refreshing || (!loading && errors.length > 0)) && (
+        <div
+          className={`cf-sync-chip${!refreshing && errors.length > 0 ? ' is-error' : ''}`}
+          role="status"
+          aria-live="polite"
+          title={errors.length ? errors.join('；') : undefined}
+        >
+          {refreshing ? (
+            <>
+              <span className="cf-sync-spinner" aria-hidden="true" />
+              更新中
+            </>
+          ) : '部分数据未刷新'}
+        </div>
+      )}
 
       {/* Bottom-Left Legend */}
       <div className="cf-glass-pill cf-bottom-left">

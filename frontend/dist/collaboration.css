@@ -134,7 +134,7 @@
 .kanban-card{
   position:relative;border:1px solid #ffffffd1;border-radius:17px;padding:11px 12px 9px;
   background:#fbfdfff0;box-shadow:0 3px 11px #37547e12;cursor:grab;
-  transition:translate 180ms var(--spring),box-shadow 180ms ease,border-color 180ms ease;
+  transition:translate 140ms var(--settle),box-shadow 140ms ease,border-color 140ms ease;
 }
 .kanban-card:hover{translate:0 -1px;box-shadow:0 7px 18px #37547e1a}
 .kanban-card:focus-visible{outline:2px solid #245cba;outline-offset:2px}
@@ -2246,10 +2246,10 @@
 /* C. ad2bc43 interaction optimizations */
 .kanban-card{
   cursor:pointer;
-  transition:translate 180ms var(--spring),box-shadow 180ms ease,border-color 180ms ease,background-color 180ms ease;
+  transition:translate 140ms var(--settle),box-shadow 140ms ease,border-color 140ms ease,background-color 140ms ease;
 }
 .kanban-card:hover{
-  translate:0 -2px;
+  translate:0 -1px;
   border-color:rgba(65,118,230,.4);
   background:rgba(255,255,255,.94);
   box-shadow:0 8px 22px rgba(21,36,67,.09),inset 0 1px 0 rgba(255,255,255,.8);

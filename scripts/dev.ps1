@@ -3,6 +3,7 @@
     [switch]$PlanSample,
     [string]$Database = "",
     [switch]$CliSamples,
+    [switch]$UiMotionSamples,
     [string]$GithubSyncDemo = "",
     [switch]$DryRun
 )
@@ -50,6 +51,10 @@ if ($PlanSample) {
 if ($CliSamples) {
     if ($Database) { throw 'CLI samples require a new isolated database.' }
     $Database = Join-Path $repoRoot ("data\worktrees\cli-samples-" + [guid]::NewGuid().ToString('N') + ".sqlite3")
+}
+if ($UiMotionSamples) {
+    if ($Database) { throw 'UI motion samples require a new isolated database.' }
+    $Database = Join-Path $repoRoot ("data\worktrees\ui-motion-samples-" + [guid]::NewGuid().ToString('N') + ".sqlite3")
 }
 if (-not [string]::IsNullOrWhiteSpace($Database)) {
     $resolverArgs += @("--database", $Database)
@@ -107,6 +112,12 @@ if ($CliSamples) {
     $env:FLOWPILOT_GITHUB_AUTO_SYNC = "0"
     & $python -I -B -X utf8 (Join-Path $PSScriptRoot 'cli_samples.py') --seed $dbPath
     if ($LASTEXITCODE) { throw 'Could not initialize isolated CLI samples.' }
+}
+if ($UiMotionSamples) {
+    $env:FLOWPILOT_GITHUB_AUTO_SYNC = "0"
+    & $python -B -X utf8 (Join-Path $PSScriptRoot 'ui_motion_samples.py') --seed $dbPath
+    if ($LASTEXITCODE) { throw 'Could not initialize isolated UI motion samples.' }
+    Write-Host "UI 动效验收样例：已写入合成需求、主 Agent、子任务与冲突会话（隔离数据库）。" -ForegroundColor Magenta
 }
 if ($demoMode) {
     $env:FLOWPILOT_GITHUB_SYNC_DEMO = $demoMode

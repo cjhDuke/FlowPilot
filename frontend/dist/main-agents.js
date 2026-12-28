@@ -112,6 +112,127 @@ export async function request(path, options = {}, retry = true) {
   return data
 }
 
+const COLLAB_SNAPSHOT_FRESH_MS = 1500
+const COLLAB_FLOW_POLL_MS = 4000
+let collabFlowModule = null
+let collabFlowModulePromise = null
+let collabSnapshotPromise = null
+let collabSnapshotCache = {
+  mainAgents: [],
+  conflicts: [],
+  overview: null,
+  errors: [],
+  settled: false,
+  refreshing: false,
+  updatedAt: 0,
+}
+const collabSnapshotListeners = new Set()
+
+function publishCollabSnapshot(patch) {
+  collabSnapshotCache = {...collabSnapshotCache, ...patch}
+  for (const listener of collabSnapshotListeners) {
+    try { listener(collabSnapshotCache) } catch {}
+  }
+  return collabSnapshotCache
+}
+
+export function normalizeCollabAgent(agent) {
+  if (!agent || typeof agent !== 'object') return agent
+  const packet = agent.context_packet && typeof agent.context_packet === 'object'
+    ? agent.context_packet
+    : {}
+  const tasks = Array.isArray(agent.tasks)
+    ? agent.tasks
+    : (Array.isArray(packet.tasks) ? packet.tasks : [])
+  const taskStates = agent.task_states && typeof agent.task_states === 'object' && !Array.isArray(agent.task_states)
+    ? agent.task_states
+    : (
+        packet.task_states
+        && typeof packet.task_states === 'object'
+        && !Array.isArray(packet.task_states)
+          ? packet.task_states
+          : {}
+      )
+  return {...agent, tasks, task_states: taskStates}
+}
+
+export function collabSnapshotForUi(cache = collabSnapshotCache) {
+  return {
+    mainAgents: Array.isArray(cache.mainAgents) ? cache.mainAgents.slice() : [],
+    conflicts: Array.isArray(cache.conflicts) ? cache.conflicts.slice() : [],
+    overview: cache.overview || null,
+    errors: Array.isArray(cache.errors) ? cache.errors.slice() : [],
+    loading: !cache.settled,
+    refreshing: Boolean(cache.settled && cache.refreshing),
+    hasCache: Boolean(cache.settled),
+  }
+}
+
+function preloadCollabFlowModule() {
+  if (collabFlowModule) return Promise.resolve(collabFlowModule)
+  if (!collabFlowModulePromise) {
+    collabFlowModulePromise = import('./collab-flow.js')
+      .then(mod => {
+        collabFlowModule = mod
+        return mod
+      })
+      .catch(problem => {
+        collabFlowModulePromise = null
+        throw problem
+      })
+  }
+  return collabFlowModulePromise
+}
+
+function refreshCollabSnapshot({force = false} = {}) {
+  if (collabSnapshotPromise) return collabSnapshotPromise
+  if (
+    !force
+    && collabSnapshotCache.settled
+    && Date.now() - collabSnapshotCache.updatedAt < COLLAB_SNAPSHOT_FRESH_MS
+  ) {
+    return Promise.resolve(collabSnapshotCache)
+  }
+  publishCollabSnapshot({refreshing: true})
+
+  async function read(path, label, apply) {
+    try {
+      const data = await request(path)
+      apply(data)
+      return {ok: true}
+    } catch (problem) {
+      return {ok: false, error: `${label} · ${problem?.message || String(problem)}`}
+    }
+  }
+
+  const pending = Promise.all([
+    read('/main-agents?view=all&include_tasks=true', '主 Agent', data => {
+      const items = Array.isArray(data?.items) ? data.items.map(normalizeCollabAgent) : []
+      publishCollabSnapshot({mainAgents: items, settled: true, updatedAt: Date.now()})
+    }),
+    read('/conflict-agents/sessions?include_archived=true', '冲突会话', data => {
+      publishCollabSnapshot({conflicts: Array.isArray(data?.sessions) ? data.sessions : []})
+    }),
+    read('/overview', '代码任务', data => {
+      publishCollabSnapshot({overview: data || {}})
+    }),
+  ]).then(results => publishCollabSnapshot({
+    errors: results.filter(item => !item.ok).map(item => item.error),
+    settled: true,
+    refreshing: false,
+    updatedAt: results.some(item => item.ok) ? Date.now() : collabSnapshotCache.updatedAt,
+  }))
+  collabSnapshotPromise = pending.finally(() => {
+    collabSnapshotPromise = null
+  })
+  return collabSnapshotPromise
+}
+
+function preloadCollabWorkbench() {
+  preloadCollabFlowModule().catch(() => {})
+  refreshCollabSnapshot().catch(() => {})
+}
+
 export function workspaceCleanupConfirmation(detail) {
   return detail?.code === 'worktree_delete_confirmation_required' ? detail : null
 }
@@ -2139,78 +2260,67 @@ export function createMainAgents(React, glass, Choice) {
   }) {
     const containerRef = useRef(null)
     const instanceRef = useRef(null)
-    const [snapshot, setSnapshot] = useState({
-      mainAgents: [],
-      conflicts: [],
-      overview: null,
-      loading: true,
-      errors: [],
-    })
+    const [snapshot, setSnapshot] = useState(() => collabSnapshotForUi())
     const [revision, setRevision] = useState(0)
+    const [moduleReady, setModuleReady] = useState(false)
+    const [moduleError, setModuleError] = useState('')
+    const [moduleAttempt, setModuleAttempt] = useState(0)
     const triggerRefresh = React.useCallback(() => setRevision(v => v + 1), [])
 
     useEffect(() => {
       let stopped = false
       let timer = null
-      let cache = new Map()
-      async function poll() {
-        const errors = []
-        async function read(path, label) {
-          try { return await request(path) }
-          catch (err) {
-            errors.push(`${label} · ${err?.message || String(err)}`)
-            return null
-          }
-        }
-        const [mainRes, conflictRes, overview] = await Promise.all([
-          read('/main-agents?view=all', '主 Agent'),
-          read('/conflict-agents/sessions?include_archived=true', '冲突会话'),
-          read('/overview', '代码任务'),
-        ])
-        const rows = [
-          ...(mainRes?.items || []).map(data => ({kind: 'main', data})),
-          ...(conflictRes?.sessions || []).map(data => ({kind: 'conflict', data})),
-        ]
-        let index = 0
-        async function worker() {
-          while (!stopped && index < rows.length) {
-            const row = rows[index++]
-            const d = row.data
-            const key = `${row.kind}:${d.id}`
-            const prev = cache.get(key)
-            const signature = JSON.stringify([d.updated, d.status, d.run_status, d.pr_state, d.requirement_status])
-            const active = ['running', 'queued'].includes(d.status) || ['running', 'queued'].includes(d.run_status)
-            if (!active && prev?.signature === signature && Date.now() - prev.loaded < 60000) {
-              row.data = prev.data
-              row.signature = prev.signature
-              row.loaded = prev.loaded
-              continue
-            }
-            const basePath = row.kind === 'main' ? '/main-agents/' : '/conflict-agents/sessions/'
-            const detailData = await read(basePath + encodeURIComponent(d.id), d.requirement_title || d.pr_title || d.id)
-            if (detailData) {
-              row.data = {...d, ...(detailData.session || {}), ...detailData}
-              row.signature = signature
-              row.loaded = Date.now()
-            }
-          }
-        }
-        await Promise.all(Array.from({length: 4}, worker))
-        if (stopped) return
-        cache = new Map(rows.map(row => [`${row.kind}:${row.data.id}`, row]))
-        setSnapshot({
-          mainAgents: rows.filter(r => r.kind === 'main').map(r => r.data),
-          conflicts: rows.filter(r => r.kind === 'conflict').map(r => r.data),
-          overview: overview || {},
-          loading: false,
-          errors,
-        })
-        timer = setTimeout(poll, 4000)
+      const applySnapshot = next => {
+        if (!stopped) setSnapshot(collabSnapshotForUi(next))
       }
-      poll()
+      collabSnapshotListeners.add(applySnapshot)
+      applySnapshot(collabSnapshotCache)
+
+      function scheduleRefresh() {
+        if (stopped) return
+        clearTimeout(timer)
+        timer = setTimeout(() => {
+          timer = null
+          if (stopped) return
+          if (typeof document !== 'undefined' && document.hidden) {
+            scheduleRefresh()
+            return
+          }
+          refreshCollabSnapshot({force: true}).finally(() => {
+            if (!stopped) scheduleRefresh()
+          })
+        }, COLLAB_FLOW_POLL_MS)
+      }
+
+      function loadNow(force = false) {
+        clearTimeout(timer)
+        timer = null
+        refreshCollabSnapshot({force}).finally(() => {
+          if (!stopped) scheduleRefresh()
+        })
+      }
+
+      function handleVisibilityChange() {
+        if (stopped) return
+        if (typeof document !== 'undefined' && document.hidden) {
+          clearTimeout(timer)
+          timer = null
+          return
+        }
+        loadNow()
+      }
+
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', handleVisibilityChange)
+      }
+      loadNow(revision > 0)
       return () => {
         stopped = true
         clearTimeout(timer)
+        collabSnapshotListeners.delete(applySnapshot)
+        if (typeof document !== 'undefined') {
+          document.removeEventListener('visibilitychange', handleVisibilityChange)
+        }
       }
     }, [revision])
 
@@ -2220,6 +2330,7 @@ export function createMainAgents(React, glass, Choice) {
       conflicts: snapshot.conflicts,
       overview: snapshot.overview,
       loading: snapshot.loading,
+      refreshing: snapshot.refreshing,
       errors: snapshot.errors,
       currentAgentId,
       onOpenMainAgent,
@@ -2233,18 +2344,18 @@ export function createMainAgents(React, glass, Choice) {
 
     useEffect(() => {
       let cancelled = false
-      import('./collab-flow.js')
+      setModuleError('')
+      setModuleReady(false)
+      preloadCollabFlowModule()
         .then(mod => {
-          if (cancelled || !containerRef.current || !mod?.mountCollabFlow) return
+          if (cancelled || !containerRef.current) return
+          if (!mod?.mountCollabFlow) throw new Error('协作工作台模块缺少挂载入口')
           instanceRef.current = mod.mountCollabFlow(containerRef.current, latestPropsRef.current)
+          setModuleReady(true)
         })
         .catch(err => {
           if (!cancelled) {
-            setSnapshot(prev => ({
-              ...prev,
-              loading: false,
-              errors: [...prev.errors, `协作工作台加载失败 · ${err?.message || String(err)}`],
-            }))
+            setModuleError(`协作工作台加载失败 · ${err?.message || String(err)}`)
           }
         })
       return () => {
@@ -2252,13 +2363,34 @@ export function createMainAgents(React, glass, Choice) {
         instanceRef.current?.unmount?.()
         instanceRef.current = null
       }
-    }, [])
+    }, [moduleAttempt])
 
     useEffect(() => {
       instanceRef.current?.update?.(latestPropsRef.current)
     }, [snapshot, currentAgentId, onOpenMainAgent, onOpenSubAgent, onOpenConflictSession, onOpenKanban, onOpenGit, triggerRefresh, onBackToConversation])
 
-    return h('div', {className: 'ma-collab-stage', ref: containerRef})
+    return h('div', {className: 'ma-collab-host'},
+      h('div', {className: 'ma-collab-stage', ref: containerRef}),
+      !moduleReady && h('div', {
+        className: `ma-collab-loading${moduleError ? ' is-error' : ''}`,
+        role: moduleError ? 'alert' : 'status',
+        'aria-live': 'polite',
+      },
+        h('div', {className: 'ma-collab-loading-card'},
+          moduleError
+            ? h(React.Fragment, null,
+                h('strong', null, '协作工作台加载失败'),
+                h('p', null, moduleError),
+                h('button', {
+                  type: 'button', className: 'ma-collab-retry',
+                  onClick: () => setModuleAttempt(value => value + 1),
+                }, '重试'))
+            : h(React.Fragment, null,
+                h('span', {className: 'ma-collab-spinner', 'aria-hidden': true}),
+                h('strong', null, '正在加载协作工作台…'),
+                h('p', null, snapshot.hasCache
+                  ? '正在恢复上次视图并刷新协作数据。'
+                  : '正在汇总主 Agent、子任务与冲突会话。')))))
   }
 
   return function MainAgents({
@@ -2756,6 +2888,31 @@ export function createMainAgents(React, glass, Choice) {
         loadExecutors().catch(() => {})
       }
     }, [requestedView, loadExecutors])
+
+    useEffect(() => {
+      let cancelled = false
+      let idleId = null
+      let timer = null
+      const warm = () => {
+        if (!cancelled) preloadCollabWorkbench()
+      }
+      if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
+        idleId = window.requestIdleCallback(warm, {timeout: 1800})
+      } else {
+        timer = setTimeout(warm, 600)
+      }
+      return () => {
+        cancelled = true
+        if (
+          idleId !== null
+          && typeof window !== 'undefined'
+          && typeof window.cancelIdleCallback === 'function'
+        ) {
+          window.cancelIdleCallback(idleId)
+        }
+        if (timer) clearTimeout(timer)
+      }
+    }, [])
 
     useEffect(() => {
       if (!selectedId) return
@@ -3821,21 +3978,18 @@ export function createMainAgents(React, glass, Choice) {
     }
     const activeTasks = rosterTasks.filter(task => ['running', 'queued'].includes(task.status))
     const sessionHead = h('header', {className:'ma-session-head'},
-      selected
-        ? h('div', {className:'ma-session-title'},
-            h('h2', {title:selected.requirement_title},selected.requirement_title),
-            h('div', {className:'ma-session-meta'},h(StatusBadge, {agent:selected,archived}),
-              h('span', {title:selected.worktree_path}, selected.branch),
-              selected.executor_kind && h('span', {title:executorSummary(selected)}, executorSummary(selected))))
-        : h('div', {className:'ma-session-title'},
-            h('h2', null, '协作工作台'),
-            h('div', {className:'ma-session-meta'}, h('span', null, '查看全部主 Agent 的协作关系'))),
+      view === 'collab'
+        ? null
+        : selected
+          ? h('div', {className:'ma-session-title'},
+              h('h2', {title:selected.requirement_title},selected.requirement_title),
+              h('div', {className:'ma-session-meta'},h(StatusBadge, {agent:selected,archived}),
+                h('span', {title:selected.worktree_path}, selected.branch),
+                selected.executor_kind && h('span', {title:executorSummary(selected)}, executorSummary(selected))))
+          : h('div', {className:'ma-session-title'},
+              h('h2', null, '协作工作台'),
+              h('div', {className:'ma-session-meta'}, h('span', null, '查看全部主 Agent 的协作关系'))),
       h('div', {className:'ma-session-tools'},
-        h(SegmentedControl, {
-          className:'ma-view-switch',size:'md',
-          items: viewSwitchItems,
-          value:view,onValueChange:changeView,'aria-label':'主 Agent 页面',
-        }),
         selected && !archived && h('button', {
           type: 'button', className: 'ma-icon-btn ma-side-chat-toggle', 'aria-label': '侧边聊天',
           'aria-controls': 'main-agent-side-chat',
@@ -3859,7 +4013,12 @@ export function createMainAgents(React, glass, Choice) {
           h('summary', {'aria-label': '更多操作', title: '更多操作'}, Icon(MORE_ICON)),
           h('div', {className: 'ma-head-more-menu'},
             h(Button, {type: 'button', size: 'sm', disabled: oneClickRunning, onClick: () => toggleRebind()}, rebindOpen ? '收起换绑' : '换绑 Worktree'),
-            h(Button, {type: 'button', size: 'sm', variant: 'outline', disabled: deleteBusy, onClick: () => deleteSession(false)}, '删除会话')))))
+            h(Button, {type: 'button', size: 'sm', variant: 'outline', disabled: deleteBusy, onClick: () => deleteSession(false)}, '删除会话'))),
+        h(SegmentedControl, {
+          className:'ma-view-switch',size:'md',
+          items: viewSwitchItems,
+          value:view,onValueChange:changeView,'aria-label':'主 Agent 页面',
+        })))
 
     return h('section', {className: `ma-page ma-view-${view}${sideChatOpen ? ' ma-side-chat-open' : ''}`},
       h('aside', {className: 'ma-roster' + (rosterOpen ? ' expanded' : '')},
