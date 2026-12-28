@@ -381,7 +381,7 @@ test('打开活动批次时清空顶部残留勾选，避免再次显示高亮',
     String(node.props?.className || '').includes('ca-pull-row selected')), false)
 })
 
-test('同批次 PR 经确认移出后保留会话并刷新当前详情', async t => {
+test('同批次 PR 可从各自会话详情移出并刷新当前详情', async t => {
   t.mock.timers.enable({apis: ['setTimeout']})
   const calls = []
   const batch = {
@@ -404,13 +404,23 @@ test('同批次 PR 经确认移出后保留会话并刷新当前详情', async t
         sessions: [{id: 'one', pr_number: 7, batch}],
       }
     }
+    const sessionMatch = path.match(/^\/conflict-agents\/sessions\/([^/?]+)$/)
+    const sessionId = sessionMatch ? decodeURIComponent(sessionMatch[1]) : 'two'
     return {
-      session: {id: 'one', pr_number: 7, status: 'ready', batch},
+      session: {
+        ...(summary.find(item => item.id === sessionId) || summary[0]),
+        status: 'ready',
+        batch,
+      },
       batch_summary: summary,
     }
-  }, 'one', 'D:/项目 A', [{id: 'one', pr_number: 7, batch}])
+  }, 'two', 'D:/项目 A', [
+    {id: 'one', pr_number: 7, batch},
+    {id: 'two', pr_number: 8, batch},
+  ])
   t.after(page.close)
   await page.draw()
+  assert.ok(!page.text().includes('批次摘要'))
   const remove = page.nodes().find(node =>
     node.props?.['aria-label'] === '将 PR #8 移出批次')
   assert.ok(remove)
@@ -429,7 +439,7 @@ test('同批次 PR 经确认移出后保留会话并刷新当前详情', async t
     node.props?.['aria-label'] === '将 PR #8 移出批次'))
 })
 
-test('批次摘要折叠时仍在批次进度头部提供当前 PR 移出入口', async t => {
+test('批次进度头部保留当前 PR 移出入口且不再渲染批次摘要', async t => {
   t.mock.timers.enable({apis: ['setTimeout']})
   const calls = []
   const batch = {
@@ -454,8 +464,7 @@ test('批次摘要折叠时仍在批次进度头部提供当前 PR 移出入口'
   }, 'one', 'D:/项目 A', [{id: 'one', pr_number: 7, status: 'failed', batch}])
   t.after(page.close)
   await page.draw()
-  const summary = page.nodes().find(node => node.tag === 'details')
-  assert.equal(summary.props.open, false)
+  assert.ok(!page.text().includes('批次摘要'))
   const header = page.nodes().find(node => node.props?.className === 'ca-progress-head')
   assert.ok(header)
   assert.ok(findWithin(header, node =>
@@ -480,21 +489,69 @@ test('正在执行或持锁的批次 PR 禁用移出入口', async t => {
     id: 'batch/one', status: 'processing', current_session_id: 'one',
     merge_mode: 'manual',
   }
+  const cases = [
+    {id: 'one', pr_number: 7, status: 'queued', turn_claimed: 1},
+    {id: 'two', pr_number: 8, status: 'awaiting_acceptance', repo_lock_held: 1},
+  ]
+  for (const row of cases) {
+    const session = {id: row.id, pr_number: row.pr_number, status: row.status, batch}
+    const page = batchPage(() => ({
+      session,
+      batch_summary: [row],
+    }), row.id, 'D:/项目 A', [session])
+    await page.draw()
+    const button = page.nodes().find(node =>
+      node.props?.['aria-label'] === `将 PR #${row.pr_number} 移出批次`)
+    assert.ok(button)
+    assert.equal(button.props.disabled, true,
+      `${row.id} 的移出入口应禁用：${button.props.title || button.props.disabled}`)
+    assert.match(button.props.title, /正在处理|仓库锁/)
+    page.close()
+  }
+})
+
+test('右侧会话详情承接冲突文件、测试结果与失败原因', async t => {
+  const batch = {
+    id: 'batch/one', status: 'failed', current_session_id: 'one',
+    merge_mode: 'manual', last_error: '批次暂停：请核对 PR #9',
+  }
+  const row = {
+    id: 'one', pr_number: 9, status: 'failed',
+    conflicts: ['frontend/dist/conflict-agent.js'],
+    test_result: '2/3 项通过，1 项阻断提交',
+    last_error: '测试失败：批量删除遗漏失败提示',
+    cleanup_reason: '工作树包含待核对文件',
+  }
+  const session = {
+    ...row,
+    batch,
+    pr_title: '失败会话详情样例',
+    worktree_path: 'D:/worktrees/pr-9',
+    triage: {
+      status: 'failed',
+      summary: '2/3 项通过，1 项阻断提交',
+      conflicts: row.conflicts,
+      tests: [{file: 'frontend/conflict-agent.test.mjs', status: 'failed'}],
+    },
+  }
   const page = batchPage(() => ({
-    session: {id: 'one', pr_number: 7, status: 'queued', batch},
-    batch_summary: [
-      {id: 'one', pr_number: 7, status: 'queued', turn_claimed: 1},
-      {id: 'two', pr_number: 8, status: 'awaiting_acceptance', repo_lock_held: 1},
-    ],
-  }), 'one')
+    session,
+    batch_summary: [row],
+  }), 'one', 'D:/项目 A', [{...row, batch}])
   t.after(page.close)
   await page.draw()
-  for (const number of [7, 8]) {
-    const button = page.nodes().find(node =>
-      node.props?.['aria-label'] === `将 PR #${number} 移出批次`)
-    assert.equal(button.props.disabled, true)
-    assert.match(button.props.title, /正在处理|仓库锁/)
-  }
+
+  assert.ok(!page.text().includes('批次摘要'))
+  assert.ok(!page.nodes().some(node => node.tag === 'summary'
+    && String(node.children || '').includes('批次摘要')))
+  const detail = page.nodes().find(node => node.props?.className === 'ca-detail')
+  assert.ok(detail)
+  const content = JSON.stringify(detail)
+  assert.match(content, /处理阶段 ·/)
+  assert.match(content, /frontend\/dist\/conflict-agent\.js/)
+  assert.match(content, /2\/3 项通过，1 项阻断提交/)
+  assert.match(content, /测试失败：批量删除遗漏失败提示/)
+  assert.match(content, /工作树包含待核对文件/)
 })
 
 test('可随时取消持续发现后续 PR 且保留已加入批次的 PR', async t => {
@@ -1853,12 +1910,6 @@ test('冲突详情持续展示统一工作树和每个 PR 工作树位置', asyn
   ).map(nodeText)
   assert.ok(sidebarTrees.some(text => text.includes('conflict-208')))
   assert.ok(sidebarTrees.some(text => text.includes('conflict-209')))
-
-  const rowTrees = nodes.filter(node => node.props?.className === 'ca-result-worktree')
-  assert.equal(rowTrees.length, 2)
-  assert.ok(rowTrees[0].children.join(' ').includes(session.worktree_path))
-  assert.ok(rowTrees[1].children.join(' ').includes('conflict-209'))
-  assert.ok(rowTrees[1].children.join(' ').includes('分支与恢复引用已保留'))
 })
 
 
@@ -2323,6 +2374,7 @@ test('冲突合并初始界面移除需求看板入口并居中呈现空状态',
   assert.doesNotMatch(conflictShell, /onOpenKanban/)
   assert.match(source, /className: 'ca-welcome' \+ \(sessions\.length \? '' : ' is-empty'\)/)
   assert.match(source, /!detail && h\('div', \{[\s\S]*先点击右上角「执行器配置」选择本机 CLI/)
-  assert.match(css, /\.ca-welcome\.is-empty\s*\{[^}]*display:\s*grid;[^}]*justify-items:\s*center;[^}]*width:\s*min\(100%,\s*720px\);[^}]*margin-inline:\s*auto;/s)
+  assert.match(css, /\.ca-welcome\.is-empty\s*\{[^}]*display:\s*grid;[^}]*justify-items:\s*center;[^}]*justify-content:\s*center;[^}]*align-content:\s*center;[^}]*width:\s*min\(100%,\s*720px\);[^}]*margin-inline:\s*auto;/s)
+  assert.match(css, /\.ca-welcome\.is-empty > div\s*\{[^}]*display:\s*grid;[^}]*justify-items:\s*center;[^}]*width:\s*100%;[^}]*text-align:\s*center;/s)
   assert.match(css, /\.ca-welcome\.is-empty p\s*\{[^}]*margin-top:\s*8px;[^}]*line-height:\s*1\.65;/s)
 })

@@ -81,6 +81,21 @@
 .ca-title .ca-state-awaiting_acceptance, .ca-sessions .ca-state-awaiting_acceptance { color: #16664d }
 .ca-state-failed, .ca-sessions .ca-state-failed { color: #b13333 }
 .ca-summary .ca-branch { margin: 5px 0 14px; font: 12px/1.5 Consolas, monospace; color: #58728f }
+.ca-detail-meta {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px;
+  margin: -4px 0 12px; color: #58728f; font-size: 12px; line-height: 1.5;
+}
+.ca-detail-meta > span:first-child {
+  padding: 2px 7px; border-radius: 999px;
+  background: rgba(49,111,190,.09); color: #2e5f9d; font-weight: 600;
+}
+.ca-detail-meta .ca-conflict-files { margin-top: 0 }
+.ca-pr-meta {
+  display: grid; gap: 4px; margin: 6px 0 10px; padding: 8px 10px;
+  border-radius: 8px; background: #f4f8fc;
+}
+.ca-pr-meta p { margin: 0; font-size: 12px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere }
+.ca-pr-meta .ca-pr-failure { color: #a73630 }
 .ca-review {
   margin: 8px 0 4px; padding: 16px; border: 1px solid #cce4d8; border-radius: 12px;
   background: #f1f9f5; color: #183f34;
@@ -249,6 +264,8 @@
 .ca-welcome.is-empty {
   display: grid;
   justify-items: center;
+  justify-content: center;
+  align-content: center;
   width: min(100%, 720px);
   margin-inline: auto;
   padding: 28px 32px;
@@ -256,7 +273,11 @@
 }
 
 .ca-welcome.is-empty > div {
+  display: grid;
+  justify-items: center;
+  width: 100%;
   max-width: 34rem;
+  text-align: center;
 }
 
 .ca-welcome.is-empty strong {
