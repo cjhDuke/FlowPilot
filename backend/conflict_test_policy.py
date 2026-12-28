@@ -750,6 +750,54 @@ def _required_suites(facts):
     return suites
 
 
+def fixed_gate_selection(facts):
+    """Build the project's fixed delivery gate without model-selected coverage."""
+    checks = []
+    reasons = []
+    for runner in sorted(_required_suites(facts)):
+        checks.append({
+            "id": f"suite::{runner}",
+            "kind": "suite",
+            "runner": runner,
+            "reason": "固定交付门禁：执行项目完整测试套件",
+            "integration": True,
+        })
+        reasons.append(runner)
+    if not checks:
+        allowed = _standard_commands(facts["instructions"])
+        for key in sorted(allowed):
+            if "build" not in key and "compileall" not in key:
+                continue
+            checks.append({
+                "id": f"fixed::{key}",
+                "kind": "command",
+                "argv": key.split(" "),
+                "purpose": "build" if "build" in key else "static",
+                "label": key,
+                "reason": "固定交付门禁：项目没有测试套件，执行标准构建或静态检查",
+                "limitation": "固定构建或静态检查不覆盖运行时行为",
+            })
+            reasons.append(key)
+    if not checks and facts["required_paths"]:
+        raise ValueError(
+            "项目未定义可执行的固定交付门禁；请在 AGENTS.md 中声明标准测试、构建或静态检查命令。"
+        )
+    check_ids = [item["id"] for item in checks]
+    coverage = [{
+        "paths": sorted(facts["required_paths"]),
+        "checks": check_ids,
+        "reason": "固定门禁覆盖全部项目标准验证入口",
+    }] if facts["required_paths"] and check_ids else []
+    return {
+        "scope": "full",
+        "fixed_gate": True,
+        "summary": "固定交付门禁：" + "、".join(reasons),
+        "checks": checks,
+        "coverage": coverage,
+        "limitations": [],
+    }
+
+
 class MissingCoverage(ValueError):
     def __init__(self, paths):
         self.paths = paths
@@ -807,12 +855,13 @@ def validate_selection(selection, path, tree, facts):
             )
         if not has_test and not selection["limitations"] and not has_limited_command:
             raise ValueError(f"{covered_path} 缺少对应测试但未标记验证局限。")
-    if scope in ("integration", "broad") and not any(
+    fixed_gate = bool(selection.get("fixed_gate"))
+    if not fixed_gate and scope in ("integration", "broad") and not any(
         item["kind"] == "suite" or (item["kind"] in ("node", "pytest") and item.get("integration"))
         for item in checks.values()
     ):
         raise ValueError("跨模块或扩大范围时至少需要集成测试或全量套件。请在真实集成用例的 checks 项中填写 integration=true，并在 reason 说明验证的模块交互。")
-    if scope == "full":
+    if scope == "full" and not fixed_gate:
         selected_suites = {
             item["runner"] for item in checks.values() if item["kind"] == "suite"
         }
@@ -828,11 +877,11 @@ def validate_selection(selection, path, tree, facts):
     return checks, coverage
 
 
-def build_plan(path, tree, base, conflicts, select_optional, report):
+def build_plan(path, tree, base, conflicts, select_optional, report, *, fixed_gate=False):
     report.pop("missing_coverage", None)
     facts = collect_facts(path, tree, base, conflicts, select_optional)
     skip_reason = rule_skip_reason(facts)
-    if skip_reason and not report.get("required_case_ids"):
+    if skip_reason and (fixed_gate or not report.get("required_case_ids")):
         report["selection_source"] = "rule_skip"
         report["selection_skip_reason"] = skip_reason
         report.pop("selection_error", None)
@@ -859,10 +908,10 @@ def build_plan(path, tree, base, conflicts, select_optional, report):
     requested_full = bool(report.get("user_requested_full"))
     if requested_full:
         facts["minimum_scope"] = "full"
-    selection = report.get("agent_selection")
+    selection = fixed_gate_selection(facts) if fixed_gate else report.get("agent_selection")
     corrections = []
     draft = report.get("selection_draft")
-    if draft:
+    if draft and not fixed_gate:
         manifest = _normalize_manifest(
             json.loads(draft), candidate_context=(path, tree, facts["test_files"], corrections),
         )
@@ -881,9 +930,9 @@ def build_plan(path, tree, base, conflicts, select_optional, report):
         report["selection_source"] = "selection_failed"
         raise ValueError("缺少冲突处理 Agent 的选测清单。")
     source = (
-        "user_full"
-        if requested_full and selection.get("scope") == "full"
-        else "agent"
+        "fixed_gate" if fixed_gate else
+        "user_full" if requested_full and selection.get("scope") == "full" else
+        "agent"
     )
     report["selection_source"] = source
     report.pop("selection_skip_reason", None)

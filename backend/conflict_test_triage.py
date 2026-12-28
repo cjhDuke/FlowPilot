@@ -176,7 +176,8 @@ def prioritize_tests(jobs, history):
 
 @selection.selection_reads()
 def verify(session, report, *, select_optional, event, on_process, cancelled, automatic=False,
-           prefer_repair=False, repair_attempts=0, selection_agent=None):
+           prefer_repair=False, repair_attempts=0, selection_agent=None,
+           fixed_gate=False, compare_baseline=True):
     path = Path(session["worktree_path"])
     base, head = report["base"], report["head"]
     if _git(path, "rev-parse", "HEAD").strip() != head:
@@ -220,14 +221,16 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
     review_request = "\n".join(review)
     planned = None
     selection_problem = ""
+    plan_args = (path, tree, base, report["conflicts"], select_optional, report)
     try:
         if review_request:
             raise ValueError(review_request)
         if (report.get("selection_error") and report.get("selection_asked")
                 and report.get("required_case_ids") and not report.get("selection_draft")):
             raise ValueError(report["selection_error"])
-        planned = selection.build_plan(
-            path, tree, base, report["conflicts"], select_optional, report,
+        planned = (
+            selection.build_plan(*plan_args, fixed_gate=True)
+            if fixed_gate else selection.build_plan(*plan_args)
         )
     except ValueError as exc:
         selection_problem = str(exc)
@@ -273,8 +276,9 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
                     except ValueError:
                         if not report.get("selection_draft"):
                             raise
-                    planned = selection.build_plan(
-                        path, tree, base, report["conflicts"], select_optional, report,
+                    planned = (
+                        selection.build_plan(*plan_args, fixed_gate=True)
+                        if fixed_gate else selection.build_plan(*plan_args)
                     )
                     break
                 except ValueError as exc:
@@ -363,7 +367,7 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
     suites = planned["suites"]
     failed_first = {entry["file"] for entry in report.get("tests", [])
                     if entry.get("status") in ("blocked", "failed")}
-    previous_required = set(report.get("required_case_ids") or [])
+    previous_required = set() if fixed_gate else set(report.get("required_case_ids") or [])
     selected_ids = set(planned["required_cases"])
     required_case_ids = previous_required | selected_ids
     report.update(
@@ -535,19 +539,20 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
                                       concurrency=concurrency)
     # Compare only eligible failures, using the same bounded pool as the candidate.
     comparisons = []
-    for entry, item in scheduled:
-        name = entry["file"]
-        result = results[name]
-        if result["status"] == "passed":
-            continue
-        if entry.get("command_id"):
-            if result["status"] == "blocked" or result.get("timed_out"):
+    if compare_baseline:
+        for entry, item in scheduled:
+            name = entry["file"]
+            result = results[name]
+            if result["status"] == "passed":
                 continue
-        elif (result.get("no_tests") or (name not in original and name not in suites)
-              or (result["status"] == "blocked" and not result.get("timed_out"))):
-            continue
-        entry["comparison"] = {"file": name, "timeout": item["timeout"], "status": "pending"}
-        comparisons.append((entry["comparison"], item))
+            if entry.get("command_id"):
+                if result["status"] == "blocked" or result.get("timed_out"):
+                    continue
+            elif (result.get("no_tests") or (name not in original and name not in suites)
+                  or (result["status"] == "blocked" and not result.get("timed_out"))):
+                continue
+            entry["comparison"] = {"file": name, "timeout": item["timeout"], "status": "pending"}
+            comparisons.append((entry["comparison"], item))
     baselines = {}
     if comparisons:
         if cancelled():
@@ -579,6 +584,23 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
                 case["status"] = "passed"
                 entry["status"] = "passed"
             else:
+                if not compare_baseline:
+                    detail = check_runner._redact(result.get("output") or "").strip()
+                    failure_id = hashlib.sha256(
+                        f"{entry['command_id']}\0{detail}".encode("utf-8"),
+                    ).hexdigest()
+                    entry["baseline"] = "not_run"
+                    entry["failures"].append({
+                        "id": failure_id,
+                        "case": entry["command_id"],
+                        "kind": "new",
+                        "detail": detail[-2000:] or result.get("reason") or "检查未通过。",
+                    })
+                    case["status"] = "failed"
+                    case["failure_ids"] = [failure_id]
+                    entry["status"] = "failed"
+                    entry["reason"] = result.get("reason") or "补充检查未通过。"
+                    continue
                 # Never infer a known failure from two generic nonzero exit codes.
                 baseline = baselines[name]
                 entry["baseline"] = baseline["status"]
@@ -665,7 +687,7 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
         if cancelled():
             raise RuntimeError("用户已取消执行。")
         baseline = None
-        if name in original or name in suites:
+        if compare_baseline and (name in original or name in suites):
             comparison = entry["comparison"]
             baseline = baselines[name]
             if comparison["status"] == "blocked":
@@ -676,7 +698,10 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
                 for case in cases:
                     case.update(status="blocked", reason=entry["reason"])
                 continue
-        entry["baseline"] = baseline["status"] if baseline else "missing"
+        entry["baseline"] = (
+            baseline["status"] if baseline else
+            "not_run" if not compare_baseline else "missing"
+        )
         current = _failure_keys(kind, result)
         old = _failure_keys(kind, baseline) if baseline and baseline["status"] == "failed" else {}
         if not current or (baseline and (baseline["status"] == "blocked"

@@ -15,6 +15,7 @@ const scopeLabels = {
 }
 const selectionSourceLabels = {
   agent: 'Agent 选测',
+  fixed_gate: '固定交付门禁',
   rule_skip: '按规则跳过',
   selection_failed: '选测失败',
   user_full: '用户要求全量',
@@ -77,7 +78,7 @@ export function createConflictTestTriage(React, Button) {
     const repairing = recovery?.round > 0 && !recovery.stopped && !recovery.resolved
       && report.status === 'failed' && disabled
     const result = selecting ? 'Agent 正在选测'
-      : repairing ? `自动诊断 · 第 ${recovery.round}/${recovery.limit} 轮`
+      : repairing ? `Agent 返工 · 第 ${recovery.round}/${recovery.limit} 轮`
       : selectionFailed ? '选测失败 · 验证受阻'
       : report.selection_source === 'rule_skip' ? '按规则跳过'
       : report.logic_issue ? '合并逻辑不兼容'
@@ -103,18 +104,18 @@ export function createConflictTestTriage(React, Button) {
           : undefined,
       }, '提交前测试', h('span', null, result)),
       recovery?.round > 0 && h('div', {className: 'ca-event', 'aria-label': '自动修复记录'},
-        h('strong', null, `第 ${recovery.round}/${recovery.limit} 轮 · ${recovery.strategy}`),
+        h('strong', null, `第 ${recovery.round}/${recovery.limit} 轮`),
         hasCounts && h('small', {className: 'ca-test-meta'},
           `复测通过 ${recovery.fixed.length} 项 · 仍阻断 ${recovery.blocking.length} 项`,
           report.logic_issue && ' · 功能逻辑待修复',
           recovery.prior_rounds > 0 && ` · 此前已排查 ${recovery.prior_rounds} 轮`),
         h('small', {className: 'ca-test-meta'},
-          `本轮开始前已用 ${seconds(recovery.elapsed)} · 预算 ${recovery.minutes} 分钟 · 连续无进展 ${recovery.stalled} 次`),
+          `本轮开始前已用 ${seconds(recovery.elapsed)} · 预算 ${recovery.minutes} 分钟`),
         recovery.cause && h('p', null, recovery.resolved ? '此前问题 · ' : '最近阻断 · ', recovery.cause),
         recovery.history?.length > 0 && h('details', null,
-          h('summary', null, '查看已尝试方案'),
+          h('summary', null, '查看历史修复记录'),
           [...recovery.history].reverse().map((item, index) => h('div', {key: index, className: 'ca-test-attempt'},
-            h('strong', null, `第 ${item.attempt || item.round} 次 · ${item.strategy} · ${item.changed ? '已修改' : '未改代码'}`),
+            h('strong', null, `第 ${item.attempt || item.round} 次 · ${item.changed ? '已修改' : '未改代码'}`),
             item.files?.length > 0 && h('small', {className: 'ca-test-meta'}, item.files.join('、')),
             h('pre', null, item.result || item.cause))))),
       report.summary && !attention && report.selection_source !== 'rule_skip' && h('p', null, report.summary),
@@ -127,11 +128,11 @@ export function createConflictTestTriage(React, Button) {
             `选测失败：${report.selection_error || report.selection_summary || 'Agent 清单缺失或无效'}`)
           : report.selection_scope && h('p', {className: 'ca-selection-scope'},
             `${selectionSourceLabels[report.selection_source] ? selectionSourceLabels[report.selection_source] + ' · ' : ''}`
-            + `选测范围：${scopeLabels[report.selection_scope] || report.selection_scope}`
+            + `验证范围：${scopeLabels[report.selection_scope] || report.selection_scope}`
             + (report.selection_summary && !longSummary ? ` · ${report.selection_summary}` : '')),
       longSummary && report.selection_scope && !selecting && !selectionFailed
         && report.selection_source !== 'rule_skip' && h('details', {className: 'ca-selection-scope'},
-          h('summary', null, '查看完整选测依据'),
+          h('summary', null, '查看固定门禁说明'),
           h('p', null, report.selection_summary)),
       report.logic_issue && h('p', {className: 'ca-error', role: 'alert'}, '合并逻辑不兼容 · ', report.logic_issue),
       report.selection_limitations?.length > 0 && h('ul', {

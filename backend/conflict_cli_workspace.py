@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 
 import git_tree
 import conflict_lease
+import worktree_env
 from conflict_test_triage import _git, _paths
 
 
@@ -42,12 +43,16 @@ def isolated(db, lease, session, report):
             if src.is_file() or src.is_symlink():
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src, target, follow_symlinks=False)
-        with conflict_lease.mutex(lease.sid):
-            lease.check(db)
-            db.execute("UPDATE wb_conflict_session SET repo_lock_cli_path=? WHERE id=?",
-                       (str(clone), lease.sid))
-            db.commit()
-        yield clone, lambda: _apply(db, lease, path, clone, report, before)
+        worktree_env.link_shared_env(path, clone)
+        try:
+            with conflict_lease.mutex(lease.sid):
+                lease.check(db)
+                db.execute("UPDATE wb_conflict_session SET repo_lock_cli_path=? WHERE id=?",
+                           (str(clone), lease.sid))
+                db.commit()
+            yield clone, lambda: _apply(db, lease, path, clone, report, before)
+        finally:
+            worktree_env.unlink_shared_env(clone)
 
 
 @contextmanager

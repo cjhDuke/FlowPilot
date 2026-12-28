@@ -7,6 +7,7 @@ import pytest
 
 import check_runner
 import conflict_agent as ca
+import main_agents
 from test_conflict_resolution import (
     _advance_base, _client, _remote_batch_fixture, _repo, _requirement, requirement_lock_remote,
 )
@@ -342,6 +343,17 @@ def test_unchanged_repair_does_not_blindly_retry_and_records_followup(batch, mon
 
     def repair(**kw):
         calls.append(kw)
+        with batch.client.app.state.connect() as conn:
+            conn.execute(
+                "INSERT INTO wb_conflict_event(id,session_id,kind,title,detail,data,created) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (
+                    main_agents.conflict_delivery_event_id(kw["turn_message_id"]),
+                    batch.sid, "delivery_request", "请求交付验收", "修复完成",
+                    "{}", "2026-01-01T00:00:00Z",
+                ),
+            )
+            conn.commit()
         return SimpleNamespace(ok=True, status="completed", text="修复", error="")
 
     with batch.client.app.state.connect() as conn:
@@ -357,136 +369,16 @@ def test_unchanged_repair_does_not_blindly_retry_and_records_followup(batch, mon
     monkeypatch.setattr(ca, "run_cli_harness", repair)
     monkeypatch.setattr(ca, "_build_env_overrides", lambda *a: {})
     batch.jobs.pop()()
-    assert len(calls) == 4, batch.detail()
+    assert len(calls) == 1, batch.detail()
     state = batch.detail()["triage"]["recovery"]
-    assert state["stopped"] and state["stalled"] == 4
-    assert "独立诊断" in calls[-1]["prompt"]
+    assert not state.get("stalled")
     assert all(call["timeout"] is None for call in calls)
     messages = [msg["content"] for msg in batch.detail()["messages"]]
     assert any("第 1/8 次修复" in content and "test_x" in content
                for content in messages), messages
-    assert all(call["resume_session_id"] == "" for call in calls[-2:])
-    assert all(
-        "test_x" in call["prompt"] and "禁止暂存" in call["prompt"]
-        and "PR 完整功能描述" in call["prompt"] and "滚动工作记忆" in call["prompt"]
-        for call in calls[-2:]
-    )
-    assert batch.detail()["session"]["external_session_id"] == ""
-    assert "新增失败" in batch.detail()["session"]["last_error"]
+    assert "test_x" in calls[-1]["prompt"] and "禁止暂存" in calls[-1]["prompt"]
+    assert "未修改工作树" in batch.detail()["session"]["last_error"]
     assert not batch.merged and not batch.jobs
-    with batch.client.app.state.connect() as conn:
-        cards = conn.execute(
-            "SELECT title FROM requirement WHERE title LIKE '修复测试失败%'",
-        ).fetchall()
-    assert len(cards) == 1 and "test_x" in cards[0][0]
-
-
-def test_browser_failure_repaired_after_noop_requires_new_tree_and_green_check(batch, monkeypatch):
-    trees, prompts, reviews = [], [], []
-    command = {"id": "command::npm run smoke", "argv": ["npm", "run", "smoke"],
-               "purpose": "smoke", "label": "页面", "reason": "验证页面交互"}
-
-    def plan(path, tree, base, conflicts, select_optional, report):
-        trees.append(tree)
-        return dict(changed={"remote-feature.txt"}, original=set(), candidate=set(), required=set(),
-                    files=[], suites={}, selected=set(), commands=[command], required_cases=[command["id"]],
-                    package_scripts={"smoke": "node frontend/ui-smoke.cjs"}, scope="affected_modules",
-                    summary="页面交互", limitations=[], coverage=[])
-
-    def run(root, tree, item, description, **kwargs):
-        assert item["argv"][-2:] == ["run", "smoke"]
-        if tree == trees[-1] and ca.triage._git(root, "show", tree + ":remote-feature.txt").strip() == "updated route":
-            return dict(status="passed", reason="验证完成", exit_code=0, output="")
-        return dict(status="failed", reason="检查命令退出码非零", exit_code=1,
-                    output="waiting for locator('.old-page') to be visible\n"
-                           "at check (/tmp/flowpilot-check-12/source/frontend/ui-smoke.cjs:38:13)")
-
-    def repair(**kw):
-        if kw["mode"] == "readonly":
-            reviews.append(kw["prompt"])
-            assert "只读复核冒烟修复" in kw["prompt"]
-            manifest = dict(scope="affected_modules", summary="原场景已迁移，断言保留",
-                            checks=[dict(command, kind="command")],
-                            coverage=[dict(paths=["remote-feature.txt"], checks=["@1"], reason="页面交互")])
-            return SimpleNamespace(ok=True, status="completed", error="",
-                                   text="<<<FLOWPILOT_TEST_PLAN>>>\n" + json.dumps(manifest)
-                                   + "\n<<<END_FLOWPILOT_TEST_PLAN>>>")
-        prompts.append(kw["prompt"])
-        assert not batch.merged
-        if len(prompts) == 2:
-            assert "上一轮代码与必跑项均未改变" in prompts[-1]
-            assert not kw["resume_session_id"]
-            (Path(kw["worktree_path"]) / "remote-feature.txt").write_text("updated route\n")
-        return SimpleNamespace(ok=True, status="completed", text="已排查", error="")
-
-    def publish(conn, session, target, expected, tip, guard):
-        guard()
-        assert expected == batch.pulls[0]["head"]["sha"]
-        assert len(trees) == 2
-        assert ca.triage._git(session["worktree_path"], "rev-parse", tip + "^{tree}").strip() == trees[-1]
-        ca.triage._git(session["repo_root"], "push", "upstream", tip + ":refs/pull/7/head")
-        batch.pulls[0]["head"]["sha"] = tip
-
-    def merge(db, number, body, *, conflict_guard, conflict_repo):
-        conflict_guard()
-        assert body.expected_sha == batch.pulls[0]["head"]["sha"]
-        batch.merged.append(number)
-        return {"merged": True, "worktree_cleanup": {"deleted": False}}
-
-    monkeypatch.setattr(ca, "_push_verified", publish)
-    monkeypatch.setattr(ca.github_pr, "merge_pull", merge)
-    monkeypatch.setattr(ca.triage.selection, "build_plan", plan)
-    monkeypatch.setattr(check_runner, "run", run)
-    monkeypatch.setattr(ca, "run_cli_harness", repair)
-    monkeypatch.setattr(ca, "_build_env_overrides", lambda *a: {})
-    batch.jobs.pop()()
-    assert len(prompts) == 2 and all("迁移到当前等价流程" in p for p in prompts), batch.detail()
-    assert len(reviews) == 1
-    assert len(trees) == 2 and trees[0] != trees[1]
-    assert batch.merged == [7], batch.detail()
-
-
-def test_baseline_failure_is_reviewed_then_carded_without_blocking_merge(batch, monkeypatch):
-    repairs = []
-    verifications = []
-
-    def fail(session, report, **kw):
-        verifications.append(kw)
-        tree = ca.triage._git(session["worktree_path"], "write-tree").strip()
-        head = ca.triage._git(session["worktree_path"], "rev-parse", "HEAD").strip()
-        workspace = ca._lock_workspace(session)
-        base = ca.conflict_repo_lock.current(workspace, "refs/heads/main")
-        report.update(
-            status="failed", tree=tree, base=base, head=head, summary="",
-            tests=[{
-                "file": "case.py", "status": "failed", "baseline": "failed",
-                "timed_out": False,
-                "failures": [{
-                    "id": "known-failure", "kind": "related",
-                    "case": "test_existing", "detail": "baseline failure",
-                }],
-            }],
-        )
-        raise RuntimeError("既有失败")
-
-    def repair(**kw):
-        repairs.append(kw)
-        assert "test_existing" in kw["prompt"]
-        return SimpleNamespace(ok=True, status="completed", text="无法安全修复", error="")
-
-    monkeypatch.setattr(ca.triage, "verify", fail)
-    monkeypatch.setattr(ca, "run_cli_harness", repair)
-    monkeypatch.setattr(ca, "_build_env_overrides", lambda *a: {})
-    batch.jobs.pop()()
-    assert len(repairs) == 2
-    assert "独立复核" in repairs[-1]["prompt"]
-    assert len(verifications) == 1
-    assert batch.merged == [7]
-    detail = batch.detail()
-    assert detail["session"]["batch"]["last_error"] == ""
-    assert any("加入需求看板" in msg["content"] for msg in detail["messages"])
-    test, = detail["triage"]["tests"]
-    assert test["status"] == "deferred" and test["failures"][0]["requirement_id"]
 
 
 def test_main_change_requeues_fresh_verification(batch, monkeypatch):

@@ -19,7 +19,7 @@ import {
   prHeadLabel,
 } from './dist/conflict-agent.js'
 import {createConflictTestTriage, conflictTestAutoOpen} from './dist/conflict-test-triage.js'
-import {compactConflictEvents, conflictProgress, conflictReviewable, conflictReviewQueue, createConflictFeedback} from './dist/conflict-chat.js'
+import {compactConflictEvents, conflictProgress, conflictReviewable, conflictReviewQueue, conflictSubtaskGroups, createConflictFeedback} from './dist/conflict-chat.js'
 
 // Drive component callbacks with persistent hook slots, without a browser or network.
 function batchPage(request, initialSessionId, projectRepo = 'D:/项目 A', sessionList = []) {
@@ -85,6 +85,29 @@ function findWithin(node, predicate) {
   if (!node || typeof node !== 'object') return undefined
   return predicate(node) ? node : findWithin(node.children, predicate)
 }
+
+test('冲突对话按任务汇总子 Agent 状态和实时事件', () => {
+  const groups = conflictSubtaskGroups({
+    messages: [{
+      id: 'm1', role: 'system', content: '子任务开始',
+      metadata: JSON.stringify({
+        event: 'subtask_status', task_id: 'task-1', title: '核对调用方',
+        task_type: 'code_research', task_title: '代码调研', status: 'running',
+        executor_name: 'Codex',
+      }),
+    }],
+    events: [{
+      id: 'e1', kind: 'progress', title: '搜索代码', detail: '定位调用方',
+      data: JSON.stringify({event: 'tool', actor: 'sub_agent', task_id: 'task-1'}),
+    }],
+  })
+
+  assert.equal(groups.length, 1)
+  assert.equal(groups[0].taskId, 'task-1')
+  assert.equal(groups[0].status, 'running')
+  assert.equal(groups[0].latest.metadata.title, '核对调用方')
+  assert.equal(groups[0].events[0].title, '搜索代码')
+})
 
 test('远端 PR 跟随项目切换，忽略旧请求并清空已选 PR', async t => {
   const calls = []
@@ -1030,7 +1053,7 @@ test('test triage shows selection reasons, live progress, timeouts and retained 
   for (const value of [
     '当前文件：frontend/a.test.mjs', '2/4 项完成', '已用 73.4 秒', '已完成 8 个用例',
     '测试配置上限 4 · 运行 1 · 排队 1 · 尝试 5 次',
-    '选测范围：冲突模块及相关功能 · 依据真实依赖选择 core 与 widget 测试',
+    '验证范围：冲突模块及相关功能 · 依据真实依赖选择 core 与 widget 测试',
     '未覆盖浏览器交互',
     '选测原因：直接改动测试文件', '第 2 次尝试', '时限 120 秒', '已复用',
     '必跑用例清单', '同步状态', '选择原因：直接改动',
@@ -1058,13 +1081,14 @@ test('test triage distinguishes rule skip, agent selection, selection failure an
     return walk(Triage({report, disabled: false, onFollowup() {}}))
   }
   const repairing = text({
-    status: 'failed', recovery: {round: 3, limit: 8, minutes: 90, elapsed: 62, stalled: 2,
-      strategy: '切换策略', cause: '浏览器未定位', history: [{round: 2, result: '已检查依赖'}]},
+    status: 'failed', recovery: {round: 3, limit: 8, minutes: 90, elapsed: 62,
+      cause: '浏览器未定位', history: [{round: 2, result: '已检查依赖'}]},
     tests: [{file: 'smoke', status: 'blocked', blocked_kind: 'environment', exit_code: 1}],
   })
-  for (const part of ['第 3/8 轮', '切换策略', '已检查依赖', '浏览器未定位', '验证环境受阻', '退出码 1']) {
+  for (const part of ['第 3/8 轮', '已检查依赖', '浏览器未定位', '验证环境受阻', '退出码 1']) {
     assert.ok(repairing.includes(part), part)
   }
+  assert.ok(!repairing.includes('连续无进展'))
   const skipped = text({
     status: 'skipped', summary: '仅文档改动，按规则跳过功能测试。',
     selection_source: 'rule_skip',
@@ -1079,7 +1103,7 @@ test('test triage distinguishes rule skip, agent selection, selection failure an
     selection_source: 'agent', selection_scope: 'affected_modules',
     selection_summary: 'core.py 改动由 test_core.py::test_value 覆盖',
   })
-  assert.ok(agent.includes('Agent 选测 · 选测范围：受影响模块'))
+  assert.ok(agent.includes('Agent 选测 · 验证范围：受影响模块'))
   assert.ok(agent.includes('core.py 改动由 test_core.py::test_value 覆盖'))
 
   const failed = text({
@@ -1097,7 +1121,7 @@ test('test triage distinguishes rule skip, agent selection, selection failure an
     selection_source: 'user_full', selection_scope: 'full',
     selection_summary: '用户明确要求执行全量测试，运行 pytest 与 npm test',
   })
-  assert.ok(userFull.includes('用户要求全量 · 选测范围：全量验证'))
+  assert.ok(userFull.includes('用户要求全量 · 验证范围：全量验证'))
   assert.ok(userFull.includes('用户明确要求执行全量测试'))
 })
 
