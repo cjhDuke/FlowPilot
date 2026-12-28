@@ -4534,7 +4534,54 @@ export function createGitTree(React, glass, request, Choice) {
             }
           }, {size: 'sm', className: 'gt-danger',
             disabled: !selectedWorktrees.length && !batchDeleteOpen,
+            'aria-expanded': batchDeleteOpen,
+            'aria-controls': batchDeleteOpen ? 'gt-worktree-batch-confirm' : undefined,
             title: '批量移除所选工作树目录和 Git 工作树登记，保留分支'}))),
+      batchDeleteOpen && h('form', {
+        id: 'gt-worktree-batch-confirm',
+        className: 'git-operation-form gt-worktree-confirm gt-worktree-batch-confirm',
+        'aria-labelledby': 'gt-worktree-batch-title',
+        onSubmit: submitBatchDelete,
+      },
+      h('div', {className: 'gt-worktree-batch-confirm-head'},
+        h('h3', {id: 'gt-worktree-batch-title'}, `批量删除工作树（${selectedWorktrees.length}）`),
+        h('span', {className: 'gt-worktree-batch-confirm-hint'}, '确认后才会移除目录')),
+      h('div', {className: 'gt-worktree-batch-confirm-body'},
+        h('div', {className: 'gt-worktree-batch-list', role: 'list', 'aria-label': '待删除工作树'},
+          selectedWorktrees.map(item => h('div', {
+            className: 'gt-worktree-batch-item', key: item.path, role: 'listitem',
+          },
+          h('strong', {title: item.label}, item.label),
+          h('code', {className: 'gt-worktree-branch',
+            title: item.detached ? '分离 HEAD' : item.branch || '分离 HEAD'},
+            item.detached ? '分离 HEAD' : item.branch || '分离 HEAD'),
+          item.dirty > 0 && h('span', {className: 'gt-worktree-tag warn'},
+            `${item.dirty} 个未提交`),
+          item.locked && h('span', {className: 'gt-worktree-tag danger'}, '已锁定'),
+          h('small', {title: item.path}, item.path)))),
+        batchDeleteConfirmations.length > 0 && h('div', {
+          className: 'gt-delete-confirm-scope', role: 'status',
+        },
+        batchDeleteConfirmations.map(item => h('div', {
+          key: item.path, className: 'gt-delete-confirm-item',
+        },
+        h('strong', {title: item.path}, item.path),
+        h('p', null, item.confirmation?.message || item.error || '请确认删除范围。'))))),
+      h('p', {className: 'git-op-note gt-worktree-batch-confirm-note'},
+        '移除工作树目录和 Git 登记，分支会保留。未跟踪或忽略内容会先列出范围与风险，确认后再清理；已跟踪未提交改动仍禁止删除。'),
+      batchDeleteError && h('p', {className: 'git-error', role: 'alert'}, batchDeleteError),
+      h('div', {className: 'gt-menu-actions gt-worktree-batch-confirm-actions'},
+        btn('取消', () => {
+          setBatchDeleteOpen(false)
+          setBatchDeleteError('')
+          setBatchDeleteConfirmations([])
+        }, {size: 'sm', disabled: batchDeleteBusy}),
+        h(Button, {type: 'submit', size: 'sm', loading: batchDeleteBusy,
+          variant: 'glass', destructive: true,
+          disabled: batchDeleteBusy || !selectedWorktrees.length},
+        batchDeleteConfirmations.length
+          ? `确认清理并删除 ${selectedWorktrees.length} 个工作树`
+          : `确认删除 ${selectedWorktrees.length} 个工作树`))),
       h('div', {className: 'gt-worktree-list'},
         worktrees.map(item => {
           const current = item.path === data.path
@@ -4597,38 +4644,6 @@ export function createGitTree(React, glass, request, Choice) {
                       {size: 'sm', className: 'gt-danger'})
                   })()))))
         })),
-      batchDeleteOpen && h('form', {className: 'git-operation-form gt-worktree-confirm',
-        onSubmit: submitBatchDelete},
-        h('h3', null, `批量删除工作树（${selectedWorktrees.length}）`),
-        h('div', {className: 'gt-worktree-batch-list'},
-          selectedWorktrees.map(item => h('div', {className: 'gt-worktree-batch-item', key: item.path},
-            h('strong', {title: item.label}, item.label),
-            h('code', {className: 'gt-worktree-branch',
-              title: item.detached ? '分离 HEAD' : item.branch || '分离 HEAD'},
-              item.detached ? '分离 HEAD' : item.branch || '分离 HEAD'),
-            item.dirty > 0 && h('span', {className: 'gt-worktree-tag warn'},
-              `${item.dirty} 个未提交`),
-            item.locked && h('span', {className: 'gt-worktree-tag danger'}, '已锁定'),
-            h('small', {title: item.path}, item.path)))),
-        batchDeleteConfirmations.length > 0 && h('div', {className: 'gt-delete-confirm-scope'},
-          batchDeleteConfirmations.map(item => h('div', {key: item.path, className: 'gt-delete-confirm-item'},
-            h('strong', {title: item.path}, item.path),
-            h('p', null, item.confirmation?.message || item.error || '请确认删除范围。')))),
-        h('p', {className: 'git-op-note'},
-          '移除所选工作树的目录和 Git 工作树登记，分支会保留。检测到未跟踪或忽略内容时会先列出范围与风险，确认一次后再清理；已跟踪未提交改动仍禁止删除。'),
-        batchDeleteError && h('p', {className: 'git-error', role: 'alert'}, batchDeleteError),
-        h('div', {className: 'gt-menu-actions'},
-          btn('取消', () => {
-            setBatchDeleteOpen(false)
-            setBatchDeleteError('')
-            setBatchDeleteConfirmations([])
-          }, {size: 'sm', disabled: batchDeleteBusy}),
-          h(Button, {type: 'submit', size: 'sm', loading: batchDeleteBusy,
-            variant: 'glass', destructive: true,
-            disabled: batchDeleteBusy || !selectedWorktrees.length},
-          batchDeleteConfirmations.length
-            ? `确认清理并删除 ${selectedWorktrees.length} 个工作树`
-            : `确认删除 ${selectedWorktrees.length} 个工作树`))),
       worktreeAction
         ? h('form', {className: 'git-operation-form gt-worktree-confirm', onSubmit: submitWorktree},
           h('h3', null, worktreeAction.kind === 'sync' ? '同步上游'
