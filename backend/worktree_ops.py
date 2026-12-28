@@ -219,7 +219,6 @@ def inspect_worktree_state(repo_root: str | Path, target_path: str | Path) -> di
     """Return actual disk existence and Git worktree registration state."""
     base = git_tree._repo(str(repo_root) if repo_root else None)
     target = Path(str(target_path)).expanduser().resolve()
-    dir_exists = target.exists() or worktree_env._is_link(target)
     wt_entry = None
     try:
         _, wt_entry = git_tree._worktree_at(
@@ -227,6 +226,18 @@ def inspect_worktree_state(repo_root: str | Path, target_path: str | Path) -> di
         )
     except Exception:
         wt_entry = None
+    return build_worktree_state(base, target, wt_entry)
+
+
+def build_worktree_state(
+    repo_root: str | Path,
+    target_path: str | Path,
+    wt_entry: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Build a worktree state from an already loaded worktree-list entry."""
+    base = git_tree._repo(str(repo_root) if repo_root else None)
+    target = Path(str(target_path)).expanduser().resolve()
+    dir_exists = target.exists() or worktree_env._is_link(target)
     git_registered = bool(wt_entry)
     if dir_exists and git_registered:
         partial_state = "active"
@@ -259,13 +270,26 @@ def _describe_partial_state(state: dict[str, Any]) -> str:
     return "（真实状态：工作目录与 Git worktree 登记均已移除）"
 
 
-def _inspect_orphaned_dir_blockers(target: Path, base: Path | None = None) -> list[str]:
+def _inspect_orphaned_dir_blockers_once(
+    target: Path,
+    base: Path | None = None,
+) -> list[str]:
     """Check whether an orphaned directory contains anything besides shared links and Python caches."""
     blockers: list[str] = []
     if not target.is_dir():
         return blockers
     repo_links = {name for name, _ in worktree_env.repo_linked_entries(target, base)} if base is not None else set()
-    for root, dirs, files in os.walk(target, topdown=True, followlinks=False):
+
+    def raise_permission_error(error: OSError) -> None:
+        if isinstance(error, PermissionError):
+            raise error
+
+    for root, dirs, files in os.walk(
+        target,
+        topdown=True,
+        followlinks=False,
+        onerror=raise_permission_error,
+    ):
         root_path = Path(root)
         keep_dirs: list[str] = []
         for name in sorted(dirs):
@@ -291,12 +315,43 @@ def _inspect_orphaned_dir_blockers(target: Path, base: Path | None = None) -> li
     return blockers
 
 
+def _inspect_orphaned_dir_blockers(
+    target: Path,
+    base: Path | None = None,
+) -> list[str]:
+    repaired_paths: set[str] = set()
+    while True:
+        try:
+            return _inspect_orphaned_dir_blockers_once(target, base)
+        except PermissionError as exc:
+            denied = worktree_env._permission_error_path(target, exc, target)
+            key = os.path.normcase(str(denied))
+            if (
+                key in repaired_paths
+                or len(repaired_paths) >= worktree_env.REMOVAL_ACL_REPAIR_ATTEMPTS
+            ):
+                raise worktree_env.removal_permission_error(
+                    denied, exc, target,
+                ) from exc
+            repaired_paths.add(key)
+            try:
+                repaired = bool(
+                    worktree_env.repair_windows_access(denied, target)
+                )
+            except Exception:
+                repaired = False
+            if not repaired:
+                raise worktree_env.removal_permission_error(
+                    denied, exc, target,
+                ) from exc
+
+
 def _directory_removal_error(exc: OSError, state: dict[str, Any]) -> str:
     if isinstance(exc, PermissionError):
         return (
             f"清理残留目录失败：{exc}"
             "（存在由 Codex 沙箱等账户锁定或当前用户无权访问的文件，自动修复权限未成功；"
-            "请以管理员身份运行 FlowPilot 后重试）"
+            "请确认本机 Codex CLI 可用后重试，并检查该路径权限，无需管理员权限）"
             + _describe_partial_state(state)
         )
     return f"清理残留目录失败：{exc}{_describe_partial_state(state)}"
@@ -492,11 +547,36 @@ def _inspect_delete_requirements(
             status_code=409,
             state=state,
         )
-    issues = worktree_env.inspect_removal(
-        target,
-        timeout=30,
-        cancel_event=cancel_event,
-    )
+    repaired_paths: set[str] = set()
+    while True:
+        try:
+            issues = worktree_env.inspect_removal(
+                target,
+                timeout=30,
+                cancel_event=cancel_event,
+            )
+            break
+        except PermissionError as exc:
+            denied = worktree_env._permission_error_path(target, exc, target)
+            key = os.path.normcase(str(denied))
+            if (
+                key in repaired_paths
+                or len(repaired_paths) >= worktree_env.REMOVAL_ACL_REPAIR_ATTEMPTS
+            ):
+                raise worktree_env.removal_permission_error(
+                    denied, exc, target,
+                ) from exc
+            repaired_paths.add(key)
+            try:
+                repaired = bool(
+                    worktree_env.repair_windows_access(denied, target)
+                )
+            except Exception:
+                repaired = False
+            if not repaired:
+                raise worktree_env.removal_permission_error(
+                    denied, exc, target,
+                ) from exc
     return _require_removal_confirmation(
         target,
         issues,
@@ -530,11 +610,12 @@ def preflight_worktree_delete(
     expected_branch: str = "",
     require_clean_operation: bool = False,
     validate_state: Callable[[dict[str, Any]], None] | None = None,
+    state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Validate a deletion before starting a job or prompting for confirmation."""
     base = git_tree._repo(repo or None)
     target = Path(str(worktree_path)).expanduser().resolve()
-    state = inspect_worktree_state(base, target)
+    state = dict(state) if state is not None else inspect_worktree_state(base, target)
     _validate_removal_state(
         state,
         expected_branch=expected_branch,
