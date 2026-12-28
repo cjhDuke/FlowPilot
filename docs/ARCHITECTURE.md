@@ -24,7 +24,7 @@
 
 相对 `/api/workbench` 的核心接口：`GET /overview`、`PUT /scheduler/config`、`POST /tasks/{id}/cancel`、`POST /changes/{id}/checks/runs/{run_id}/cancel`、`POST /queue/{id}/cancel`、`POST /items/{kind}/{id}/resolve`、`GET /items/{kind}/{id}/handoff`。
 
-支持四态取消（`stopped_dispatch` / `cancelling` / `cancelled` / `cancel_uncertain`）、Windows 进程树终止、启动时按 PID 存活核对且绝不自动重跑写入任务；全局并发上限在 `frontend/dist/main-agents.js` 的“主 Agent”页面直接调节，`frontend/workbench/overview.jsx` “任务总览”页只读展示当前值。
+支持四态取消（`stopped_dispatch` / `cancelling` / `cancelled` / `cancel_uncertain`）、Windows 进程树终止、启动时按 PID 存活核对且绝不自动重跑写入任务；全局并发上限在 `frontend/dist/app-settings.js` 的“设置 → 高级设置”中调节，`frontend/workbench/overview.jsx` “任务总览”页只读展示当前值。
 
 ### S3.1 项目清单与候选快照
 
@@ -105,7 +105,7 @@ FlowPilot 采用 **本地优先（Local-First）、单机一体化** 架构，�
 | `providers.py` | 多供应商模型会话转发、SSE 流式解析及兼容网关降级重试。 |
 | `key_store.py` | Windows 本机 DPAPI 安全密钥加密与持久化存储。 |
 | `cli_agents.py` | 多 CLI 探测、本机模型发现、参数与环境变量构建。 |
-| `main_agents.py` | 需求主 Agent 会话、执行器能力/预设与子任务路由。 |
+| `main_agents.py` | 需求主 Agent 会话、执行器能力/预设、子任务路由与并发容量设置（`max_unfinished_tasks`、`max_concurrent_subtasks`）。 |
 | `attachments.py` | 主 Agent 多格式附件受控存储（`wb_main_agent_attachment`）、图片/PDF/Office/文本解析、摘要注入与分页读取。 |
 | `codex_main_agent.py` | Codex App Server 持久化主 Agent 运行器。 |
 | `conversations.py` | 多轮对话历史持久化与恢复。 |

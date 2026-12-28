@@ -81,6 +81,7 @@ export function createModelSettings(React,glass,Choice,request) {
     const [fetchedModels,setFetchedModels]=useState([])
     const [manualModelInput,setManualModelInput]=useState('')
     const [modelSearch,setModelSearch]=useState('')
+    const [modelListOpen,setModelListOpen]=useState(false)
     const inFlight=useRef(false)
     const busy=!!pending
     const existing=profiles.some(item=>item.id===p.id)
@@ -133,7 +134,7 @@ export function createModelSettings(React,glass,Choice,request) {
             ...(p.availableModels || []), ...(p.models || []), ...(p.model ? [p.model] : []), ...ids,
           ])]
           edit({...p, availableModels, models: p.models || [], model: p.model || ''})
-          notify({text:'获取到 '+ids.length+' 个模型，请在下方手动勾选启用。'})
+          notify({text:'获取到 '+ids.length+' 个模型，点击“管理模型”选择启用项。'})
         } else notify({text:'连接成功，'+data.model+' 已返回文本。'})
       } catch(error) {
         const reason=error.message?.startsWith('[')?'请检查接口地址和格式。':error.message
@@ -141,6 +142,9 @@ export function createModelSettings(React,glass,Choice,request) {
       } finally {inFlight.current=false;setPending('')}
     }
     const stored=p.key.startsWith('fpkey_')
+    const enabledModels=Array.isArray(p.models)?p.models:[]
+    const enabledSummary=enabledModels.length?enabledModels.join('、'):'尚未启用模型'
+    const enabledTitle=enabledModels.length?enabledModels.join('、'):'展开后勾选需要启用的模型'
     const field=(label,key,placeholder,type='text')=>h('label',null,label,
       h(Input,{type,autoComplete:'off',disabled:busy,'aria-label':label,placeholder,
         value:key==='key'&&stored?'':p[key],onValueChange:v=>patch({[key]:key==='key'?v.trim():v})}))
@@ -166,10 +170,22 @@ export function createModelSettings(React,glass,Choice,request) {
           h('div',{className:'model-multi-head'},
             h('div',{className:'model-multi-heading'},
               h('span',{className:'model-multi-title'},'启用模型'),
-              h('small',{className:'model-multi-hint'},'可多选，勾选后可在任务配置中直接切换')),
+              h('p',{className:'model-multi-summary',title:enabledTitle},enabledSummary)),
             h('div',{className:'model-multi-side'},
               h('span',{className:'model-multi-count'},
-                '已选 ' + (p.models || []).length + ' / ' + allCandidateModels.length),
+                '已启用 ' + enabledModels.length + ' / ' + allCandidateModels.length),
+              h('button',{
+                type:'button',
+                className:'model-multi-toggle',
+                disabled:busy,
+                'aria-expanded':modelListOpen,
+                'aria-controls':modelListOpen?'model-multi-list':undefined,
+                onClick:()=>setModelListOpen(open=>!open),
+              },modelListOpen?'收起模型':'管理模型'))
+          ),
+          modelListOpen && h('div',{className:'model-multi-body'},
+            h('div',{className:'model-multi-toolbar'},
+              h('small',{className:'model-multi-hint'},'可多选，勾选后可在任务配置中直接切换'),
               h('div',{className:'model-multi-actions'},
                 h('button',{type:'button',className:'model-multi-action',disabled:busy,
                   onClick:()=>{
@@ -178,34 +194,32 @@ export function createModelSettings(React,glass,Choice,request) {
                   }},'全选'),
                 h('button',{type:'button',className:'model-multi-action',
                   disabled:busy || !(p.models || []).length,
-                  onClick:()=>patch({models:[], model:''})},'全部取消')))
-          ),
-          allCandidateModels.length > 6 && h('div',{className:'model-multi-search'},
-            h(Input,{placeholder:'搜索模型…',value:modelSearch,onValueChange:setModelSearch,
-              'aria-label':'搜索模型'})
-          ),
-          h('div',{className:'model-multi-list'},
-            !filteredCandidateModels.length && h('div',{className:'model-multi-empty'},'没有匹配的模型'),
-            filteredCandidateModels.map(mId => {
-              const selected = (p.models || []).includes(mId)
-              return h('label',{key:mId,className:'model-option' + (selected ? ' selected' : '')},
-                h('input',{type:'checkbox',checked:selected,onChange:e => {
-                  const checked = e.target.checked
-                  const nextModels = checked
-                    ? [...new Set([...(p.models || []), mId])]
-                    : (p.models || []).filter(id => id !== mId)
-                  let nextModel = p.model
-                  if (!checked && p.model === mId) {
-                    nextModel = nextModels[0] || ''
-                  } else if (!p.model && nextModels.length) {
-                    nextModel = nextModels[0]
-                  }
-                  patch({models: nextModels, model: nextModel})
-                }}),
-                h('span',{className:'model-option-name'},mId),
-                p.model === mId && h('span',{className:'model-option-default'},'默认')
-              )
-            })
+                  onClick:()=>patch({models:[], model:''})},'全部取消'))),
+            allCandidateModels.length > 6 && h('div',{className:'model-multi-search'},
+              h(Input,{placeholder:'搜索模型…',value:modelSearch,onValueChange:setModelSearch,
+                'aria-label':'搜索模型'})),
+            h('div',{className:'model-multi-list',id:'model-multi-list'},
+              !filteredCandidateModels.length && h('div',{className:'model-multi-empty'},'没有匹配的模型'),
+              filteredCandidateModels.map(mId => {
+                const selected = (p.models || []).includes(mId)
+                return h('label',{key:mId,className:'model-option' + (selected ? ' selected' : '')},
+                  h('input',{type:'checkbox',checked:selected,onChange:e => {
+                    const checked = e.target.checked
+                    const nextModels = checked
+                      ? [...new Set([...(p.models || []), mId])]
+                      : (p.models || []).filter(id => id !== mId)
+                    let nextModel = p.model
+                    if (!checked && p.model === mId) {
+                      nextModel = nextModels[0] || ''
+                    } else if (!p.model && nextModels.length) {
+                      nextModel = nextModels[0]
+                    }
+                    patch({models: nextModels, model: nextModel})
+                  }}),
+                  h('span',{className:'model-option-name'},mId),
+                  p.model === mId && h('span',{className:'model-option-default'},'默认')
+                )
+              }))
           )
         ),
 

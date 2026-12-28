@@ -1096,6 +1096,79 @@ def test_unfinished_subtask_capacity_setting_default_and_update(tmp_path):
     ).status_code == 422
 
 
+def test_subtask_execution_concurrency_setting_default_and_update(tmp_path):
+    client, _ = service(tmp_path)
+    try:
+        settings = client.get(f"{WORKBENCH}/main-agent-rules").json()["settings"]
+        assert (
+            settings["max_concurrent_subtasks"]
+            == main_agents.DEFAULT_MAX_CONCURRENT_SUBTASKS
+            == 4
+        )
+
+        saved = client.put(
+            f"{WORKBENCH}/main-agent-rules/settings",
+            json={"max_concurrent_subtasks": 6},
+        )
+        assert saved.status_code == 200, saved.text
+        assert saved.json()["max_concurrent_subtasks"] == 6
+        assert saved.json()["modules"]
+        assert main_agents._TASK_GATE.limit == 6
+
+        modules_saved = client.put(
+            f"{WORKBENCH}/main-agent-rules/settings",
+            json={"modules": [{"id": "workspace_scope", "enabled": True}]},
+        )
+        assert modules_saved.status_code == 200, modules_saved.text
+        assert modules_saved.json()["max_concurrent_subtasks"] == 6
+        assert (
+            client.get(f"{WORKBENCH}/main-agent-rules").json()["settings"][
+                "max_concurrent_subtasks"
+            ]
+            == 6
+        )
+
+        assert client.put(
+            f"{WORKBENCH}/main-agent-rules/settings",
+            json={"max_concurrent_subtasks": 0},
+        ).status_code == 422
+        assert client.put(
+            f"{WORKBENCH}/main-agent-rules/settings",
+            json={"max_concurrent_subtasks": main_agents.MAX_CONCURRENT_SUBTASKS + 1},
+        ).status_code == 422
+    finally:
+        main_agents._TASK_GATE.configure(main_agents.DEFAULT_MAX_CONCURRENT_SUBTASKS)
+
+
+def test_resizable_task_gate_applies_updated_limit_to_waiting_work():
+    gate = main_agents._ResizableTaskGate(1)
+    first_started = threading.Event()
+    second_started = threading.Event()
+    release = threading.Event()
+
+    def worker(started):
+        with gate:
+            started.set()
+            release.wait(2)
+
+    first = threading.Thread(target=worker, args=(first_started,))
+    second = threading.Thread(target=worker, args=(second_started,))
+    try:
+        first.start()
+        assert first_started.wait(1)
+        second.start()
+        sleep(0.05)
+        assert not second_started.is_set()
+        gate.configure(2)
+        assert second_started.wait(1)
+    finally:
+        release.set()
+        if first.ident is not None:
+            first.join(2)
+        if second.ident is not None:
+            second.join(2)
+
+
 def test_task_routes_filter_hard_conditions_and_keep_fallback_order(tmp_path, monkeypatch):
     client, _ = service(tmp_path)
     profile_id = configure_api_executor(client, monkeypatch)

@@ -109,5 +109,6 @@ test('model settings drop Bailian quick start and support clear-all then manual 
   assert.doesNotMatch(source, /quickStart/)
   assert.match(source, /availableModels/)
   assert.match(source, /全部取消/)
-  assert.match(source, /已选 /)
+  assert.match(source, /已启用 /)
+  assert.match(source, /modelListOpen && h\('div',\{className:'model-multi-body'/)
 })

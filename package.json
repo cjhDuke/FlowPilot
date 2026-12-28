@@ -12,6 +12,7 @@
     "smoke:kanban-create": "node frontend/kanban-async-create-smoke.cjs",
     "smoke:worktree-batch": "node frontend/worktree-bulk-delete-smoke.cjs",
     "smoke:guide": "node frontend/usage-guide-smoke.cjs",
+    "smoke:settings": "node frontend/ui-settings-smoke.cjs",
     "preview:test": "npm run build && node frontend/workbench-smoke.cjs"
   },
   "devDependencies": {
