@@ -160,8 +160,6 @@ CREATE TABLE IF NOT EXISTS wb_main_agent_rule(
 CREATE TABLE IF NOT EXISTS wb_main_agent_settings(
     id INTEGER PRIMARY KEY CHECK(id=1),
     delegation_rules TEXT NOT NULL,
-    max_unfinished_tasks INTEGER NOT NULL DEFAULT 16,
-    max_concurrent_subtasks INTEGER NOT NULL DEFAULT 4,
     updated TEXT NOT NULL
 );
 
@@ -193,6 +191,9 @@ CREATE TABLE IF NOT EXISTS wb_main_agent_task(
     executor_name TEXT NOT NULL DEFAULT '',
     model TEXT NOT NULL DEFAULT '',
     reasoning_effort TEXT NOT NULL DEFAULT '',
+    worktree_path TEXT NOT NULL DEFAULT '',
+    base_commit TEXT NOT NULL DEFAULT '',
+    queue_id TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'queued',
     result TEXT NOT NULL DEFAULT '',
     error TEXT NOT NULL DEFAULT '',
@@ -542,48 +543,8 @@ RESEARCH_SUMMARY = (
 )
 
 MAX_TOOL_ROUNDS = 8
-MAX_TASK_RESULT_CHARS = 24000
-DEFAULT_MAX_UNFINISHED_TASKS = 16
-MIN_UNFINISHED_TASKS = 1
-MAX_UNFINISHED_TASKS = 64
-DEFAULT_MAX_CONCURRENT_SUBTASKS = 4
-MIN_CONCURRENT_SUBTASKS = 1
-MAX_CONCURRENT_SUBTASKS = 15
 MAX_IDENTICAL_DISPATCH_FAILURES = 2
 MAX_IDENTICAL_REJECTIONS = 2
-
-
-class _ResizableTaskGate:
-    def __init__(self, limit: int):
-        self._condition = threading.Condition()
-        self._limit = max(MIN_CONCURRENT_SUBTASKS, min(MAX_CONCURRENT_SUBTASKS, int(limit)))
-        self._active = 0
-
-    @property
-    def limit(self) -> int:
-        with self._condition:
-            return self._limit
-
-    def configure(self, limit: int) -> None:
-        with self._condition:
-            self._limit = max(MIN_CONCURRENT_SUBTASKS, min(MAX_CONCURRENT_SUBTASKS, int(limit)))
-            self._condition.notify_all()
-
-    def __enter__(self):
-        with self._condition:
-            while self._active >= self._limit:
-                self._condition.wait()
-            self._active += 1
-        return self
-
-    def __exit__(self, exc_type, exc, traceback):
-        with self._condition:
-            self._active = max(0, self._active - 1)
-            self._condition.notify()
-        return False
-
-
-_TASK_GATE = _ResizableTaskGate(DEFAULT_MAX_CONCURRENT_SUBTASKS)
 _SUBTASK_DISPATCH_LOCK = threading.RLock()
 _ACTIVE_SUBTASKS_LOCK = threading.RLock()
 _ACTIVE_SUBTASKS: dict[str, dict] = {}
@@ -671,11 +632,10 @@ def _delegation_tools() -> list[dict]:
             "function": {
                 "name": "delegate_task",
                 "description": (
-                    "父 Agent 可主动派发可独立验收的代码调研、功能实现或独立审查。"
-                    "系统按 task_type 从路由表选择满足条件的执行器。派发成功后返回 task_id，"
-                    "可用 wait_tasks 或 list_tasks 获取进度和结果。实现任务应是可独立交付的功能切片，"
-                    "在 scope 中写清范围和验收边界。未完成子任务达到容量上限时，"
-                    "先调用 wait_tasks 等待部分子任务完成释放容量，再继续派发。"
+                    "把自然语言目标交给子 Agent。任务说明里写清目标、预期结果和必要边界即可，"
+                    "不需要填写内部任务类型或改动范围。FlowPilot 会按权限、执行器能力和工作区自动路由；"
+                    "派发后任务先进入持久化队列，可以继续其他工作，也可以先结束当前回合。"
+                    "结果稍后会进入同一会话一次，也可用 wait_tasks 或 list_tasks 主动查看。"
                 ),
                 "parameters": {
                     "type": "object",
@@ -684,18 +644,14 @@ def _delegation_tools() -> list[dict]:
                         "task_type": {
                             "type": "string",
                             "enum": [spec["task_type"] for spec in TASK_ROUTE_SPECS],
-                            "description": "子任务类型，用于按路由表选择子 Agent，不是整条需求的分类",
+                            "description": "可选路由提示；不填时由 FlowPilot 按任务说明、权限和可用执行器自动选择",
                         },
                         "instruction": {
                             "type": "string",
-                            "description": "给子 Agent 的完整说明：背景、目标、适用的用户限制和硬条件、允许范围、预期产物和验收方式",
-                        },
-                        "scope": {
-                            "type": "string",
-                            "description": "这个功能切片的改动范围或只读范围；功能实现类子任务必填，用于验收和整合",
+                            "description": "用自然语言说明背景、目标、预期结果和必要边界；需要修改文件时直接写明范围",
                         },
                     },
-                    "required": ["title", "task_type", "instruction"],
+                    "required": ["title", "instruction"],
                 },
             },
         },
@@ -703,7 +659,10 @@ def _delegation_tools() -> list[dict]:
             "type": "function",
             "function": {
                 "name": "wait_tasks",
-                "description": "等待当前父会话已派发的子任务完成，返回每个子任务的状态和结果摘要。",
+                "description": (
+                    "可选地等待当前父会话的子任务，返回状态、实际执行事实和结果摘要。"
+                    "不调用它时，主 Agent 也可以继续工作或结束当前回合；完成结果会稍后进入同一会话一次。"
+                ),
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -716,6 +675,10 @@ def _delegation_tools() -> list[dict]:
                             "type": "integer",
                             "description": "最长等待秒数，默认 120，最大 300",
                         },
+                        "include_diff": {
+                            "type": "boolean",
+                            "description": "需要整合独立 Worktree 改动时返回差异；默认只返回摘要",
+                        },
                     },
                 },
             },
@@ -724,8 +687,21 @@ def _delegation_tools() -> list[dict]:
             "type": "function",
             "function": {
                 "name": "list_tasks",
-                "description": "查看当前父会话已派发子任务的状态和结果摘要。",
-                "parameters": {"type": "object", "properties": {}},
+                "description": "查看当前父会话子任务的状态、实际执行事实和结果摘要；可只查看指定任务或差异。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "task_ids": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "只查看这些 task_id；省略时读取最近任务",
+                        },
+                        "include_diff": {
+                            "type": "boolean",
+                            "description": "返回独立 Worktree 的实际差异，便于主 Agent 整合",
+                        },
+                    },
+                },
             },
         },
         {
@@ -1154,12 +1130,8 @@ class DelegationSettings(BaseModel):
 
     delegation_rules: str | None = Field(default=None, max_length=8000)
     modules: list[DelegationModuleInput] | None = Field(default=None, max_length=20)
-    max_unfinished_tasks: int | None = Field(
-        default=None, ge=MIN_UNFINISHED_TASKS, le=MAX_UNFINISHED_TASKS,
-    )
-    max_concurrent_subtasks: int | None = Field(
-        default=None, ge=MIN_CONCURRENT_SUBTASKS, le=MAX_CONCURRENT_SUBTASKS,
-    )
+    max_unfinished_tasks: int | None = Field(default=None, ge=1, le=64)
+    max_concurrent_subtasks: int | None = Field(default=None, ge=1, le=64)
 
 
 class ExecutorRuleUpdate(BaseModel):
@@ -1359,24 +1331,16 @@ def init_tables(conn) -> None:
     task_columns = {row["name"] for row in conn.execute("PRAGMA table_info(wb_main_agent_task)").fetchall()}
     if "reasoning_effort" not in task_columns:
         conn.execute("ALTER TABLE wb_main_agent_task ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT ''")
+    for name in ("worktree_path", "base_commit", "queue_id"):
+        if name not in task_columns:
+            conn.execute(
+                f"ALTER TABLE wb_main_agent_task ADD COLUMN {name} TEXT NOT NULL DEFAULT ''"
+            )
     route_columns = {row["name"] for row in conn.execute("PRAGMA table_info(wb_main_agent_route)").fetchall()}
     if "preferred_model" not in route_columns:
         conn.execute("ALTER TABLE wb_main_agent_route ADD COLUMN preferred_model TEXT NOT NULL DEFAULT ''")
     if "preferred_reasoning_effort" not in route_columns:
         conn.execute("ALTER TABLE wb_main_agent_route ADD COLUMN preferred_reasoning_effort TEXT NOT NULL DEFAULT ''")
-    settings_columns = {
-        row["name"] for row in conn.execute("PRAGMA table_info(wb_main_agent_settings)").fetchall()
-    }
-    if "max_unfinished_tasks" not in settings_columns:
-        conn.execute(
-            "ALTER TABLE wb_main_agent_settings ADD COLUMN max_unfinished_tasks INTEGER NOT NULL DEFAULT "
-            f"{DEFAULT_MAX_UNFINISHED_TASKS}"
-        )
-    if "max_concurrent_subtasks" not in settings_columns:
-        conn.execute(
-            "ALTER TABLE wb_main_agent_settings ADD COLUMN max_concurrent_subtasks INTEGER NOT NULL DEFAULT "
-            f"{DEFAULT_MAX_CONCURRENT_SUBTASKS}"
-        )
     _cleanup_retired_executors(conn)
     conn.execute(
         "INSERT OR IGNORE INTO wb_main_agent_settings(id,delegation_rules,updated) VALUES(1,?,?)",
@@ -1734,63 +1698,16 @@ def _encoded_delegation_modules(modules: list[dict]) -> str:
     return json.dumps({"version": 2, "modules": modules}, ensure_ascii=False)
 
 
-def _normalized_max_unfinished_tasks(value) -> int:
-    try:
-        limit = int(value)
-    except (TypeError, ValueError):
-        return DEFAULT_MAX_UNFINISHED_TASKS
-    if MIN_UNFINISHED_TASKS <= limit <= MAX_UNFINISHED_TASKS:
-        return limit
-    return DEFAULT_MAX_UNFINISHED_TASKS
-
-
-def _normalized_max_concurrent_subtasks(value) -> int:
-    try:
-        limit = int(value)
-    except (TypeError, ValueError):
-        return DEFAULT_MAX_CONCURRENT_SUBTASKS
-    if MIN_CONCURRENT_SUBTASKS <= limit <= MAX_CONCURRENT_SUBTASKS:
-        return limit
-    return DEFAULT_MAX_CONCURRENT_SUBTASKS
-
-
-def _max_unfinished_tasks(conn) -> int:
-    try:
-        row = conn.execute(
-            "SELECT max_unfinished_tasks FROM wb_main_agent_settings WHERE id=1"
-        ).fetchone()
-    except sqlite3.Error:
-        return DEFAULT_MAX_UNFINISHED_TASKS
-    if not row:
-        return DEFAULT_MAX_UNFINISHED_TASKS
-    return _normalized_max_unfinished_tasks(row["max_unfinished_tasks"])
-
-
-def _max_concurrent_subtasks(conn) -> int:
-    try:
-        row = conn.execute(
-            "SELECT max_concurrent_subtasks FROM wb_main_agent_settings WHERE id=1"
-        ).fetchone()
-    except sqlite3.Error:
-        return DEFAULT_MAX_CONCURRENT_SUBTASKS
-    if not row:
-        return DEFAULT_MAX_CONCURRENT_SUBTASKS
-    return _normalized_max_concurrent_subtasks(row["max_concurrent_subtasks"])
-
-
 def _delegation_settings(conn) -> dict:
     try:
         row = conn.execute(
-            "SELECT delegation_rules, max_unfinished_tasks, max_concurrent_subtasks, updated "
-            "FROM wb_main_agent_settings WHERE id=1"
+            "SELECT delegation_rules, updated FROM wb_main_agent_settings WHERE id=1"
         ).fetchone()
         if row:
             modules = _load_delegation_modules(row["delegation_rules"])
             return {
                 "delegation_rules": _compose_delegation_rules(modules),
                 "modules": _delegation_module_views(modules),
-                "max_unfinished_tasks": _normalized_max_unfinished_tasks(row["max_unfinished_tasks"]),
-                "max_concurrent_subtasks": _normalized_max_concurrent_subtasks(row["max_concurrent_subtasks"]),
                 "updated": row["updated"],
             }
     except sqlite3.Error:
@@ -1799,8 +1716,6 @@ def _delegation_settings(conn) -> dict:
     return {
         "delegation_rules": _compose_delegation_rules(modules),
         "modules": _delegation_module_views(modules),
-        "max_unfinished_tasks": DEFAULT_MAX_UNFINISHED_TASKS,
-        "max_concurrent_subtasks": DEFAULT_MAX_CONCURRENT_SUBTASKS,
         "updated": "",
     }
 
@@ -2324,12 +2239,13 @@ def _resolve_task_route(
     routes: dict[str, dict],
     task_type: str,
     *,
+    route_override: dict | None = None,
     override: dict | None = None,
     current_executor: dict | None = None,
     global_modules: list[dict] | None = None,
     history: dict | None = None,
 ) -> dict:
-    route = routes.get(task_type)
+    route = route_override or routes.get(task_type)
     if not route:
         raise ValueError("未知任务类型。")
     effective_route = {
@@ -3374,6 +3290,9 @@ def reconcile_main_agents_on_startup(conn, wb_scheduler=None) -> int:
             wb_scheduler,
             preserve_pending=True,
         )
+    has_queue_table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='wb_queue'"
+    ).fetchone() is not None
     legacy_interruptions = conn.execute(
         """
         SELECT a.id, a.queue_id
@@ -3386,7 +3305,7 @@ def reconcile_main_agents_on_startup(conn, wb_scheduler=None) -> int:
             OR q.error LIKE '%Codex 外部回合被中断%'
           )
         """
-    ).fetchall()
+    ).fetchall() if has_queue_table else []
     if legacy_interruptions:
         error = "Codex App Server 会话中断，执行已中止；子任务与工作区保持原状。"
         timestamp = now()
@@ -4274,16 +4193,10 @@ def _acceptance_pr_draft(conn, agent: dict, requirement: dict) -> dict:
 def _live_phase(conn, agent):
     if agent["status"] != "running" or agent["run_status"] == "cancelling":
         return
-    rows = conn.execute("""
-        SELECT status FROM wb_main_agent_task WHERE agent_id=? AND turn_message_id=(
-            SELECT id FROM wb_main_agent_message WHERE agent_id=? AND role='user'
-            ORDER BY rowid DESC LIMIT 1
-        )
-    """, (agent["id"], agent["id"])).fetchall()
-    states = {row[0] for row in rows}
-    if states:
-        agent["run_status"] = ("dispatching" if "queued" in states else
-                               "waiting_tasks" if "running" in states else "summarizing")
+    if agent.get("run_status") in (
+        "", "queued", "dispatching", "waiting_tasks", "summarizing",
+    ):
+        agent["run_status"] = "running"
     elif agent["run_status"] == "starting" and agent["harness_type"] == HARNESS_CLI_ONESHOT:
         agent["run_status"] = "running"
 
@@ -4882,9 +4795,279 @@ def _main_executor_context(agent: dict, catalog: dict) -> dict:
 TASK_STATUS_LABELS = {
     "queued": "排队中",
     "running": "执行中",
-    "done": "已完成",
-    "failed": "失败",
+    "done": "执行器已返回",
+    "failed": "执行失败",
+    "cancelled": "已取消",
 }
+
+_SUBTASK_WRITE_INTENT = re.compile(
+    r"实现|修改|修复|新增|添加|编写|重构|删除|移除|替换|更新|调整|接入|"
+    r"落库|配置|创建|生成|补测试|写测试|补充测试|开发|改造|优化|兼容|支持|"
+    r"\b(?:implement|fix|add|update|write|create|refactor|modify|remove|delete|edit)\b",
+    re.I,
+)
+_SUBTASK_READ_ONLY_INTENT = re.compile(
+    r"只读|不修改|不要修改|不得修改|禁止修改|仅查看|只查看|"
+    r"调研|分析|审查|评审|审计|定位|查找|解释|说明|核对|评估|"
+    r"\b(?:review|research|inspect|analyze|analyse|explain|locate|audit)\b",
+    re.I,
+)
+_SUBTASK_EXPLICIT_READ_ONLY = re.compile(r"只读|仅查看|只查看", re.I)
+_SUBTASK_PLANNING_INTENT = re.compile(r"规划|拆解|方案|计划|需求分析|任务拆分", re.I)
+_SUBTASK_VISUAL_INTENT = re.compile(r"前端|界面|视觉|样式|布局|交互|UI|UX", re.I)
+_SUBTASK_REVIEW_INTENT = re.compile(r"独立审查|交叉审查|代码审查|只读审查|风险审查", re.I)
+_CHECK_COMMAND = re.compile(
+    r"(?i)(?:^|[\s;&|])(?:pytest|py\.test|vitest|jest|mocha|"
+    r"npm\s+(?:run\s+)?test|pnpm\s+(?:run\s+)?test|yarn\s+test|"
+    r"python(?:\.exe)?\s+-m\s+(?:pytest|compileall)|go\s+test|cargo\s+test|"
+    r"dotnet\s+test|ruff|eslint|tsc|npm\s+run\s+(?:build|lint)|"
+    r"git\s+diff\s+--check)",
+)
+
+
+def _subtask_permission_and_type(
+    agent: dict,
+    raw_hint,
+    title: str,
+    instruction: str,
+) -> tuple[str, str, str]:
+    hint = str(raw_hint or "").strip()
+    explicit_hint = hint if hint in TASK_ROUTE_TYPES else ""
+    text = f"{title}\n{instruction}"
+    if explicit_hint in {"implementation_general", "frontend_visual"}:
+        permission = "code"
+    elif explicit_hint in {"requirement_planning", "code_research", "independent_review"}:
+        permission = "readonly"
+    elif _SUBTASK_EXPLICIT_READ_ONLY.search(text):
+        permission = "readonly"
+    elif _SUBTASK_WRITE_INTENT.search(text):
+        permission = "code"
+    elif _SUBTASK_READ_ONLY_INTENT.search(text):
+        permission = "readonly"
+    else:
+        permission = "readonly"
+
+    if explicit_hint:
+        task_type = explicit_hint
+    elif _SUBTASK_PLANNING_INTENT.search(text):
+        task_type = "requirement_planning"
+    elif _SUBTASK_REVIEW_INTENT.search(text):
+        task_type = "independent_review"
+    elif permission == "code" and _SUBTASK_VISUAL_INTENT.search(text):
+        task_type = "frontend_visual"
+    elif permission == "code":
+        task_type = "implementation_general"
+    else:
+        task_type = "code_research"
+
+    note = ""
+    if hint and not explicit_hint:
+        note = f"忽略未知路由提示“{hint}”，"
+    return permission, task_type, note
+
+
+def _generic_subtask_route(task_type: str, permission: str) -> dict:
+    spec = next(
+        (item for item in TASK_ROUTE_SPECS if item["task_type"] == task_type),
+        {},
+    )
+    return {
+        "task_type": task_type,
+        "title": spec.get("title") or _subtask_type_title(task_type),
+        "description": spec.get("description") or "按任务说明执行并返回实际结果。",
+        "permission": permission,
+        "preferred": None,
+        "fallbacks": [],
+        "hard_conditions": {
+            "worktree_access": True,
+            "source_differs": False,
+            "min_aesthetic": None,
+            "adaptive": True,
+        },
+        "scope_hint": _route_scope_hint(permission),
+        "expected_output": spec.get("expected_output") or "执行结果与可核对的事实",
+        "updated": "",
+    }
+
+
+def _resolve_subtask_route(
+    conn,
+    agent: dict,
+    raw_hint,
+    title: str,
+    instruction: str,
+) -> dict:
+    permission, task_type, hint_note = _subtask_permission_and_type(
+        agent, raw_hint, title, instruction,
+    )
+    if (
+        str(agent.get("execution_mode") or "code") == "readonly"
+        and permission == "code"
+    ):
+        return {
+            "ok": False,
+            "permission": permission,
+            "task_type": task_type,
+            "task_title": _subtask_type_title(task_type),
+            "error": "当前会话只允许派发只读任务；请改为查看、分析或审查目标，或先在主会话启用可写模式。",
+        }
+
+    catalog = executor_catalog(conn, added_only=True)
+    routes = _task_route_map(conn)
+    history = _performance(conn)
+    modules = _delegation_settings(conn)["modules"]
+    hint = str(raw_hint or "").strip()
+    selected_route = None
+
+    route_key = hint if hint in TASK_ROUTE_TYPES else task_type
+    if route_key in TASK_ROUTE_TYPES:
+        hinted = dict(routes.get(route_key) or {})
+        if hinted:
+            hinted["permission"] = permission
+            selected_route = _resolve_task_route(
+                catalog,
+                routes,
+                route_key,
+                route_override=hinted,
+                current_executor=agent,
+                global_modules=modules,
+                history=history,
+            )
+
+    selected_item = selected_route.get("selected") if selected_route else None
+    if not selected_item or selected_item.get("kind") != "cli":
+        fallback = _resolve_task_route(
+            catalog,
+            routes,
+            task_type,
+            route_override=_generic_subtask_route(task_type, permission),
+            current_executor=agent,
+            global_modules=[],
+            history=history,
+        )
+        if selected_route and selected_item:
+            hint_note += "路由提示首选 API，但子任务需要工作区执行器，已自动改选可用的 CLI；"
+        elif selected_route and selected_route.get("selected"):
+            hint_note += "路由提示的执行器不满足子任务要求，已按权限与工作区自动改选；"
+        elif hint in TASK_ROUTE_TYPES:
+            hint_note += "路由提示没有可用的满足项，已按权限与工作区自动改选；"
+        selected_route = fallback
+
+    selected = selected_route.get("selected") if selected_route else None
+    if not selected:
+        reason = str((selected_route or {}).get("reason") or "").strip()
+        return {
+            "ok": False,
+            "permission": permission,
+            "task_type": task_type,
+            "task_title": _subtask_type_title(task_type),
+            "error": (
+                "没有可用的子 Agent 执行器，未派发。"
+                + (f"原因：{reason}" if reason else "")
+            ),
+        }
+
+    selected_route["task_type"] = task_type
+    selected_route["task_title"] = _subtask_type_title(task_type)
+    selected_route["permission"] = permission
+    selected_route["reason"] = hint_note + str(selected_route.get("reason") or "")
+    selected_route["ok"] = True
+    return selected_route
+
+
+def _result_excerpt(value: object, *, limit: int = 1600) -> str:
+    text = str(value or "").strip()
+    if len(text) <= limit:
+        return text
+    marker = f"\n…（中间省略 {len(text) - limit} 字）…\n"
+    room = max(2, limit - len(marker))
+    head = room * 2 // 3
+    tail = room - head
+    return text[:head] + marker + text[-tail:]
+
+
+def _execution_facts(metadata: dict | None, status: str = "") -> dict:
+    meta = metadata if isinstance(metadata, dict) else {}
+    commands = meta.get("commands") if isinstance(meta.get("commands"), list) else []
+    changes = meta.get("file_changes") if isinstance(meta.get("file_changes"), list) else []
+    checks = meta.get("checks") if isinstance(meta.get("checks"), list) else []
+    return {
+        "status": status,
+        "execution_status": (
+            "returned" if status == "done"
+            else "failed" if status == "failed"
+            else "cancelled" if status == "cancelled"
+            else "pending"
+        ),
+        "exit_code": meta.get("exit_code"),
+        "commands": commands,
+        "checks": checks,
+        "file_changes": changes,
+        "workspace_changed": bool(meta.get("workspace_changed")),
+        "workspace_path": str(meta.get("workspace_path") or meta.get("worktree_path") or ""),
+        "base_commit": str(meta.get("base_commit") or ""),
+        "workspace_isolated": bool(meta.get("workspace_isolated")),
+    }
+
+
+def _fact_lines(task: dict) -> list[str]:
+    meta = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
+    facts = _execution_facts(meta, str(task.get("status") or ""))
+    lines = []
+    if facts["exit_code"] is not None:
+        lines.append(f"退出码：{facts['exit_code']}")
+    changes = facts["file_changes"]
+    if changes:
+        paths = []
+        for item in changes[:20]:
+            if not isinstance(item, dict):
+                continue
+            path = str(item.get("path") or "").strip()
+            code = str(item.get("status") or item.get("code") or "").strip()
+            if path:
+                paths.append(f"{path}（{code or '已变化'}）")
+        if len(changes) > 20:
+            paths.append(f"另有 {len(changes) - 20} 个文件")
+        lines.append("实际修改：" + "、".join(paths))
+    elif facts["workspace_changed"]:
+        lines.append("实际修改：工作区发生变化（未列出具体文件）")
+    else:
+        lines.append("工作区变化：未观察到文件变化")
+    commands = facts["commands"]
+    if commands:
+        rendered = []
+        for item in commands[:8]:
+            if not isinstance(item, dict):
+                continue
+            command = str(item.get("command") or "").strip()
+            code = item.get("exit_code")
+            if command:
+                rendered.append(
+                    command + (f"（退出码 {code}）" if code is not None else "")
+                )
+        if len(commands) > 8:
+            rendered.append(f"另有 {len(commands) - 8} 条命令")
+        if rendered:
+            lines.append("执行命令：" + "；".join(rendered))
+    checks = facts["checks"]
+    if checks:
+        rendered = []
+        for item in checks[:8]:
+            if not isinstance(item, dict):
+                continue
+            command = str(item.get("command") or "").strip()
+            code = item.get("exit_code")
+            if command:
+                rendered.append(
+                    command + (f"（退出码 {code}）" if code is not None else "")
+                )
+        if rendered:
+            lines.append("检查结果：" + "；".join(rendered))
+    if meta.get("workspace_path"):
+        lines.append(f"工作区：{meta['workspace_path']}")
+    if task.get("error"):
+        lines.append(f"失败信息：{task['error']}")
+    return lines
 
 
 def _public_task(row, *, result_chars: int = 0) -> dict:
@@ -4893,12 +5076,21 @@ def _public_task(row, *, result_chars: int = 0) -> dict:
     data["task_type"] = task_type
     data["task_title"] = _subtask_type_title(task_type)
     data["reasoning_effort"] = row["reasoning_effort"] if "reasoning_effort" in row.keys() else ""
+    data["entity_kind"] = "subtask"
+    data["status_label"] = TASK_STATUS_LABELS.get(str(data.get("status") or ""), str(data.get("status") or ""))
     try:
         data["metadata"] = json.loads(data.pop("metadata", "{}") or "{}")
     except (TypeError, json.JSONDecodeError):
         data["metadata"] = {}
+    data["execution_facts"] = _execution_facts(data["metadata"], str(data.get("status") or ""))
+    data["workspace_path"] = str(
+        data.get("worktree_path")
+        or data["execution_facts"].get("workspace_path")
+        or ""
+    )
     if result_chars and len(data.get("result") or "") > result_chars:
-        data["result"] = data["result"][:result_chars] + "\n…（已截断，完整结果保存在子任务记录中）"
+        data["result"] = _result_excerpt(data["result"], limit=result_chars)
+        data["result_truncated"] = True
     return data
 
 
@@ -5106,7 +5298,30 @@ def _image_attachment_index(conn, agent: dict) -> dict[str, dict[str, dict]]:
     return {"by_path": by_path, "by_id": by_id}
 
 
-def _image_view_entries(event: dict, agent: dict, conn=None) -> list[dict]:
+def _task_workspace_text(conn, agent_id: str, task_id: str) -> str:
+    candidate = str(task_id or "").strip()
+    if conn is None or not candidate:
+        return ""
+    row = conn.execute(
+        "SELECT worktree_path FROM wb_main_agent_task WHERE id=? AND agent_id=?",
+        (candidate, agent_id),
+    ).fetchone()
+    if not row:
+        return ""
+    text = str(row["worktree_path"] or "").strip()
+    try:
+        return text if text and Path(text).is_dir() else ""
+    except OSError:
+        return ""
+
+
+def _image_view_entries(
+    event: dict,
+    agent: dict,
+    conn=None,
+    *,
+    workspace_path: str | None = None,
+) -> list[dict]:
     raw_items = event.get("images")
     if isinstance(raw_items, list) and raw_items:
         raw_list = [item for item in raw_items if isinstance(item, (dict, str))]
@@ -5114,11 +5329,20 @@ def _image_view_entries(event: dict, agent: dict, conn=None) -> list[dict]:
         raw_list = [raw_items]
     else:
         raw_list = [event]
-    worktree_text = str(agent.get("worktree_path") or "").strip()
+    owner_worktree_text = str(agent.get("worktree_path") or "").strip()
+    worktree_text = str(
+        workspace_path if workspace_path is not None else owner_worktree_text
+    ).strip()
     try:
         worktree_resolved = Path(worktree_text).resolve() if worktree_text else None
     except OSError:
         worktree_resolved = None
+    try:
+        owner_worktree_resolved = (
+            Path(owner_worktree_text).resolve() if owner_worktree_text else None
+        )
+    except OSError:
+        owner_worktree_resolved = None
     index = _image_attachment_index(conn, agent)
 
     entries: list[dict] = []
@@ -5185,10 +5409,19 @@ def _image_view_entries(event: dict, agent: dict, conn=None) -> list[dict]:
         raster_mime = _raster_image_mime_for_file(resolved)
         if raster_mime and not entry.get("mime"):
             entry["mime"] = raster_mime
+        if (
+            raster_mime
+            and resolved is not None
+            and (
+                owner_worktree_resolved is None
+                or not resolved.is_relative_to(owner_worktree_resolved)
+            )
+        ):
+            entry["path"] = str(resolved)
         if raster_mime and not entry.get("url"):
             owner = str(agent.get("id") or "")
-            if worktree_resolved is not None and resolved.is_relative_to(worktree_resolved):
-                relative = resolved.relative_to(worktree_resolved).as_posix()
+            if owner_worktree_resolved is not None and resolved.is_relative_to(owner_worktree_resolved):
+                relative = resolved.relative_to(owner_worktree_resolved).as_posix()
                 entry["url"] = (
                     f"/api/workbench/main-agents/{quote(owner, safe='')}"
                     f"/workspace-images?path={quote(relative, safe='')}"
@@ -5258,7 +5491,15 @@ def _hydrate_image_items(
         data = item.get("data")
         if not isinstance(data, dict):
             continue
-        entries = _image_view_entries({"images": [data]}, agent, conn=conn)
+        task_workspace = _task_workspace_text(
+            conn, agent_id, str(item.get("task_id") or ""),
+        )
+        entries = _image_view_entries(
+            {"images": [data]},
+            agent,
+            conn=conn,
+            workspace_path=task_workspace or None,
+        )
         if entries:
             item["data"] = {**data, **entries[0]}
 
@@ -5358,12 +5599,21 @@ def _record_harness_event(connect, event: dict) -> None:
                 conn.commit()
                 return
             if str(event.get("kind") or "") == "image" and isinstance(data, dict):
+                event_agent_id = str(event.get("agent_id") or "")
                 row = conn.execute(
                     "SELECT id, worktree_path, requirement_id FROM wb_main_agent WHERE id=?",
-                    (str(event.get("agent_id") or ""),),
+                    (event_agent_id,),
                 ).fetchone()
                 if row:
-                    entries = _image_view_entries({"images": [data]}, dict(row), conn=conn)
+                    task_workspace = _task_workspace_text(
+                        conn, event_agent_id, str(event.get("task_id") or ""),
+                    )
+                    entries = _image_view_entries(
+                        {"images": [data]},
+                        dict(row),
+                        conn=conn,
+                        workspace_path=task_workspace or None,
+                    )
                     if entries:
                         data = {**data, **entries[0]}
             detail, data = main_agent_outputs.capture_event(
@@ -5442,28 +5692,29 @@ def _agent_events(conn, agent_id: str, *, after_rowid: int = 0, limit: int = 120
 
 
 def _task_states(conn, agent_id: str) -> dict:
-    return {
-        row["id"]: {
-            "id": row["id"],
-            "title": row["title"],
-            "task_type": row["task_type"],
-            "task_title": _subtask_type_title(row["task_type"]),
-            "status": row["status"],
-            "error": row["error"],
-            "executor_kind": row["executor_kind"],
-            "executor_id": row["executor_id"],
-            "turn_message_id": row["turn_message_id"],
+    states = {}
+    rows = conn.execute(
+        "SELECT * FROM wb_main_agent_task WHERE agent_id=? ORDER BY rowid ASC",
+        (agent_id,),
+    ).fetchall()
+    for row in rows:
+        task = _public_task(row)
+        states[task["id"]] = {
+            "id": task["id"],
+            "title": task["title"],
+            "task_type": task["task_type"],
+            "task_title": task["task_title"],
+            "status": task["status"],
+            "status_label": task["status_label"],
+            "error": task.get("error") or "",
+            "executor_kind": task.get("executor_kind") or "",
+            "executor_id": task.get("executor_id") or "",
+            "executor_name": task.get("executor_name") or "",
+            "turn_message_id": task.get("turn_message_id") or "",
+            "workspace_path": task.get("workspace_path") or "",
+            "execution_facts": task.get("execution_facts") or {},
         }
-        for row in conn.execute(
-            """
-            SELECT id, title, task_type, status, error, executor_kind, executor_id, turn_message_id
-            FROM wb_main_agent_task
-            WHERE agent_id=?
-            ORDER BY rowid ASC
-            """,
-            (agent_id,),
-        ).fetchall()
-    }
+    return states
 
 
 def _context_summary(agent: dict, conn, *, catalog: dict | None = None) -> dict:
@@ -5639,17 +5890,19 @@ def _context_text(agent: dict, conn, *, delegation_enabled: bool) -> str:
             "- MCP 环境中的工具名可能带 mcp__flowpilot__ 前缀；请使用本轮实际提供的 delegate_task、wait_tasks、list_tasks、update_context_notes 工具。",
             "- 在用户授权范围内，合适的路由可用时优先主动调用 delegate_task。无需等用户点名子 Agent 或逐项批准，也无需先把该子任务亲自做完。",
             "- 简单问答、小改动、用户要求自行处理或缺少合适路由时，在授权范围内直接推进。路由拒绝时说明原因，不绕过硬条件。",
-            "- 先核对已派发的任务，进度不明时用 list_tasks，避免重复派发。传达适用的用户限制和硬约束，由 FlowPilot 绑定 agent_id、Worktree 和权限并按 task_type 选执行器。",
-            "- 派发后继续推进无依赖的工作，需要结果时调用 wait_tasks。最终答复前核验并整合结果，说明失败与未完成部分。",
-            "- 未完成子任务达到容量上限时，先调用 wait_tasks 等待部分子任务完成释放容量，再继续派发；不要原样重复派发相同子任务。",
+            "- 先核对已派发的任务，进度不明时用 list_tasks，避免重复派发。用自然语言写清目标、预期结果和必要边界；无需填写内部任务类型或单独的范围字段。",
+            "- task_type 只是可选路由提示；FlowPilot 会按执行器能力、权限和工作区自动选择。只有缺少可用执行器或必要权限时才拒绝派发。",
+            "- 派发后可以继续无依赖的工作，也可以先结束当前回合。结果会稍后进入同一会话一次；需要当前结果时再调用 wait_tasks。",
+            "- 是否继续、返工、接受或整合由你根据结果和实际工作区判断；执行器返回非空文本不等于验证通过。",
             "- 用 update_context_notes 记录需求理解、关键决策、子任务进展和重要事实，供后续对话继续使用。",
             "",
             "## 子任务拆分与整合约束",
-            "- 按可独立交付的功能切片划分实现任务，包含必要的测试与验证。scope 写清允许改动或只读查看的范围及验收边界。",
-            "- 有依赖的任务按顺序推进；用户未限制并行时，可并行推进互不依赖的任务。独立审查或验收以已完成的改动为输入。",
+            "- 按可独立交付的功能切片划分实现任务，包含必要的测试与验证；任务说明中直接写清边界。",
+            "- 有依赖的任务按顺序推进；用户未限制并行时，可并行推进互不依赖的任务。可写子任务使用独立 Worktree，完成后由你查看差异并整合。",
+            "- 不要为了并行让父 Agent 与子 Agent、或两个写任务同时修改同一个工作区；独立审查或验收以已完成的改动为输入。",
             "",
             "## 子任务路由表（主 Agent 派发子任务时使用）",
-            "任务路由只用于给主 Agent 派发的子任务选择执行器；根据子任务的实际产物、权限和硬条件选择 task_type。",
+            "任务路由只给主 Agent 提供可选的执行器选择提示；不填 task_type 时仍会按权限、能力和工作区自动路由。",
         ])
         blocks.extend(_route_context_lines(summary.get("task_routes") or []))
     else:
@@ -5670,9 +5923,19 @@ def _context_text(agent: dict, conn, *, delegation_enabled: bool) -> str:
             blocks.append(line)
             if task.get("error"):
                 blocks.append(f"  - 失败原因：{task['error'][:400]}")
-            elif task.get("result"):
-                excerpt = task["result"][:500].replace("\n", "\n    ")
-                blocks.append(f"  - 结果摘要：{excerpt}")
+            elif task.get("status") in ("done", "failed", "cancelled"):
+                facts = _task_result_view(task, result_chars=0)
+                detail = []
+                if facts.get("exit_code") is not None:
+                    detail.append(f"退出码 {facts['exit_code']}")
+                changes = facts.get("file_changes") or []
+                if changes:
+                    detail.append(f"修改 {len(changes)} 个文件")
+                elif facts.get("workspace_changed"):
+                    detail.append("工作区已变化")
+                else:
+                    detail.append("未观察到文件变化")
+                blocks.append("  - 执行事实：" + "，".join(detail))
     else:
         blocks.append("- 暂无已派发子任务。")
 
@@ -5883,37 +6146,230 @@ SUBAGENT_SYSTEM_RULES = """你是 FlowPilot 的子 Agent，只负责父 Agent �
 4. 工具调用要有明确目标并及时收口；优先使用内置文件与搜索工具，运行命令时须适配当前操作系统环境（Windows 下优先使用 PowerShell 或 Python，不要使用 head、wc、ls 等 POSIX 命令）。"""
 
 
-def _subtask_prompt(agent: dict, task: dict) -> str:
+def _subtask_prompt(
+    agent: dict,
+    task: dict,
+    *,
+    workspace_path: str = "",
+    base_commit: str = "",
+    isolated: bool = False,
+) -> str:
     packet = agent.get("context_packet") or {}
     requirement = packet.get("requirement") or {}
     workspace = packet.get("workspace") or {}
     permission = "只读（不得修改文件或提交）" if task.get("permission") == "readonly" else "可修改（仅限授权范围，不提交、不推送）"
-    return "\n".join([
+    lines = [
         "## 父需求",
         f"- 标题：{requirement.get('title') or agent.get('requirement_title') or ''}",
         f"- 说明与验收依据：\n{requirement.get('detail') or '未填写'}",
         "",
         "## 工作区",
-        f"- Worktree：{workspace.get('worktree_path') or agent.get('worktree_path') or ''}",
-        f"- 分支：{workspace.get('branch') or agent.get('branch') or ''}",
+        f"- Worktree：{workspace_path or workspace.get('worktree_path') or agent.get('worktree_path') or ''}",
+        f"- 分支：{'隔离工作区（detached）' if isolated else (workspace.get('branch') or agent.get('branch') or '')}",
+    ]
+    if base_commit:
+        lines.append(f"- 基准提交：{base_commit}")
+    if isolated:
+        lines.append("- 这是独立隔离工作区；只在此处修改，完成后由主 Agent 查看差异并整合，不要提交、推送或改动父工作区。")
+    lines.extend([
         "",
         "## 子任务",
         f"- 标题：{task.get('title') or ''}",
-        f"- 子任务类型：{task.get('task_type') or ''}",
+        f"- 路由提示（仅用于选择执行器）：{task.get('task_type') or '自动'}",
         f"- 权限：{permission}",
-        f"- 允许范围：{task.get('scope') or '以任务说明中的范围为限'}",
-        f"- 预期产物：{task.get('expected_output') or ''}",
+        f"- 预期产物：{task.get('expected_output') or '任务结果与可核对的执行事实'}",
         "",
         "## 任务说明",
         str(task.get("instruction") or ""),
+    ])
+    if task.get("scope"):
+        lines.extend(["", "## 补充范围（兼容旧记录）", str(task.get("scope"))])
+    lines.extend([
         "",
         "## 返回要求",
-        "只返回这个子任务的结果、证据、验证结果和未完成/风险项，供主 Agent 整合。",
+        "只返回这个子任务的结果、证据、实际改动或验证命令、未完成/风险项，供主 Agent 整合。"
+        "不要把“已返回文本”表述为已验证成功；没有执行或没有观察到的结论要明确说明。",
     ])
+    return "\n".join(lines)
 
 
-def _subtask_write_lock(agent_id: str) -> threading.RLock:
-    return harness.workspace_write_lock(agent_id)
+def _workspace_change_map(worktree_path: str) -> dict[str, str]:
+    if not worktree_path or not Path(worktree_path).is_dir():
+        return {}
+    try:
+        rows = git_tree._status_entries(Path(worktree_path))
+    except Exception:
+        return {}
+    result: dict[str, str] = {}
+    for row in rows:
+        path = str(row.get("path") or "").replace("\\", "/")
+        if not path:
+            continue
+        result[path] = str(row.get("status") or row.get("code") or "M")
+    return result
+
+
+def _workspace_change_list(
+    before: dict[str, str],
+    after: dict[str, str],
+) -> list[dict[str, str]]:
+    changes = []
+    for path in sorted(set(before) | set(after)):
+        previous = before.get(path)
+        current = after.get(path)
+        if previous == current:
+            continue
+        status = current or "D"
+        changes.append({"path": path, "status": status})
+    return changes
+
+
+def _workspace_changes_since_base(worktree_path: str, base_commit: str = "") -> list[dict[str, str]]:
+    if not worktree_path or not Path(worktree_path).is_dir():
+        return []
+    root = Path(worktree_path)
+    revision = str(base_commit or "").strip() or "HEAD"
+    changed: dict[str, dict[str, str]] = {}
+    try:
+        result = git_tree._run(
+            root,
+            [
+                "diff", "--name-status", "--find-renames",
+                "--no-ext-diff", "--no-textconv", revision,
+            ],
+            check=False,
+            timeout=30,
+        )
+    except Exception:
+        result = None
+    if result is not None and result.returncode == 0:
+        for line in git_tree._text(result).splitlines():
+            parts = line.split("\t")
+            if len(parts) < 2:
+                continue
+            code = str(parts[0] or "M").strip()[:1] or "M"
+            path = str(parts[-1] or "").strip().replace("\\", "/")
+            if not path:
+                continue
+            if code in ("R", "C") and len(parts) >= 3:
+                path = (
+                    str(parts[1] or "").strip().replace("\\", "/")
+                    + " -> "
+                    + path
+                )
+            changed[path] = {"path": path, "status": code}
+    try:
+        entries = git_tree._status_entries(root)
+    except Exception:
+        entries = []
+    for entry in entries:
+        if not entry.get("untracked"):
+            continue
+        path = str(entry.get("path") or "").replace("\\", "/")
+        if path and path not in changed:
+            changed[path] = {"path": path, "status": "A"}
+    return [changed[path] for path in sorted(changed)]
+
+
+def _subtask_workspace_diff(worktree_path: str, base_commit: str = "") -> str:
+    if not worktree_path or not Path(worktree_path).is_dir():
+        return ""
+    root = Path(worktree_path)
+    revision = str(base_commit or "").strip() or "HEAD"
+    try:
+        result = git_tree._run(
+            root,
+            [
+                "diff", "--no-ext-diff", "--no-color", "--unified=3",
+                revision,
+            ],
+            check=False,
+            timeout=30,
+        )
+        text = result.stdout.decode("utf-8", "replace") if result.returncode == 0 else ""
+    except Exception:
+        text = ""
+    try:
+        entries = git_tree._status_entries(root)
+    except Exception:
+        entries = []
+    additions: list[str] = []
+    for entry in entries:
+        if not entry.get("untracked"):
+            continue
+        rel = str(entry.get("path") or "").replace("\\", "/")
+        target = root / rel
+        if not rel or not target.is_file():
+            continue
+        try:
+            raw = target.read_bytes()
+        except OSError:
+            continue
+        if len(raw) > 65536 or b"\x00" in raw[:2048]:
+            additions.append(
+                f"diff --git a/{rel} b/{rel}\nnew file (binary or over 64 KB)\n"
+            )
+            continue
+        body = raw.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+        if body and not body.endswith("\n"):
+            body += "\n"
+        body_lines = body.splitlines()
+        additions.append(
+            f"diff --git a/{rel} b/{rel}\n"
+            f"new file mode 100644\n"
+            f"--- /dev/null\n"
+            f"+++ b/{rel}\n"
+            f"@@ -0,0 +1,{len(body_lines)} @@\n"
+            + "\n".join("+" + line for line in body_lines)
+            + ("\n" if body_lines else "")
+        )
+    if additions:
+        text = (text + "\n" + "\n".join(additions)).strip() + "\n"
+    return text
+
+
+def _subtask_checks(commands: list[dict]) -> list[dict]:
+    checks = []
+    for item in commands or []:
+        if not isinstance(item, dict):
+            continue
+        command = str(item.get("command") or "").strip()
+        if command and _CHECK_COMMAND.search(command):
+            checks.append({
+                "command": command,
+                "exit_code": item.get("exit_code"),
+            })
+    return checks
+
+
+def _new_subtask_workspace(connect, agent: dict, task_id: str) -> tuple[str, str]:
+    parent_worktree = Path(str(agent.get("worktree_path") or "")).resolve()
+    repo_root = Path(str(agent.get("repo_root") or "")).resolve()
+    if not repo_root.is_dir() or not parent_worktree.is_dir():
+        raise ValueError("父会话没有可用的仓库或工作区。")
+    base_commit = repositories._git(
+        parent_worktree, "rev-parse", "--verify", "HEAD^{commit}",
+    ).decode("ascii").strip()
+    safe_parent = re.sub(r"[^0-9A-Za-z._-]+", "-", parent_worktree.name).strip("-._") or "main"
+    safe_task = re.sub(r"[^0-9A-Za-z._-]+", "-", str(task_id or "")).strip("-._") or "task"
+    target = (
+        parent_worktree.parent / "flowpilot-subtasks" / f"{safe_parent}-{safe_task[:72]}"
+    ).resolve()
+    if target.exists():
+        if (target / ".git").exists():
+            return str(target), base_commit
+        raise ValueError(f"子任务隔离工作区路径已存在且不是有效 Worktree：{target}")
+    with git_tree._repo_lock(git_tree._repo_key(repo_root)):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        created = git_tree.create_worktree(
+            repo=str(repo_root),
+            path=str(target),
+            mode="detached",
+            start=base_commit,
+            base=str(agent.get("branch") or ""),
+            conn=None,
+        )
+    return str(Path(created["path"]).resolve()), str(created.get("start_sha") or base_commit)
 
 
 def _register_active_subtask(task_id: str, agent_id: str) -> dict:
@@ -6022,6 +6478,23 @@ def _settle_agent_subtasks(
         )
         if updated.rowcount != 1:
             continue
+        try:
+            conn.execute(
+                """
+                UPDATE wb_queue
+                SET status=CASE WHEN status='queued' THEN 'cancelled' ELSE 'cancelling' END,
+                    ended=CASE WHEN status='queued' THEN ? ELSE ended END,
+                    cancel_requested=CASE WHEN cancel_requested='' THEN ? ELSE cancel_requested END,
+                    error=CASE WHEN status='queued' THEN ? ELSE error END,
+                    wait_reason=CASE WHEN status='queued' THEN '已取消' ELSE wait_reason END
+                WHERE kind='main_agent_subtask' AND item_id=?
+                  AND status IN ('queued','running','cancelling')
+                """,
+                (timestamp, timestamp, error, row["id"]),
+            )
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc).lower():
+                raise
         changed += 1
         task = dict(row)
         task["status"] = status
@@ -6098,6 +6571,8 @@ def reconcile_stale_subtasks(conn, agent_id: str = "") -> int:
     changed = 0
     held_agents: dict[str, bool] = {}
     for row in rows:
+        if row["status"] == "queued":
+            continue
         with _ACTIVE_SUBTASKS_LOCK:
             if (row["agent_id"], row["turn_message_id"]) in _EXTERNAL_TOOL_TURNS:
                 continue
@@ -6122,7 +6597,12 @@ def reconcile_stale_subtasks(conn, agent_id: str = "") -> int:
         task = dict(row)
         task["status"] = "failed"
         task["error"] = SUBTASK_STALE_ERROR
+        try:
+            task["metadata"] = json.loads(str(task.get("metadata") or "{}"))
+        except (TypeError, json.JSONDecodeError):
+            task["metadata"] = {}
         _record_subtask_status(conn, row["agent_id"], task, "failed")
+        _queue_subtask_completion_notice(conn, row["agent_id"], task)
         _release_active_subtask(row["id"])
     return changed
 
@@ -6152,9 +6632,8 @@ def _normalize_dispatch_text(value) -> str:
     return re.sub(r"\s+", " ", str(value or "")).strip()
 
 
-def _dispatch_fingerprint(args: dict) -> tuple[str, str, str]:
+def _dispatch_fingerprint(args: dict) -> tuple[str, str]:
     return (
-        str(args.get("task_type") or "").strip(),
         _normalize_dispatch_text(args.get("scope")),
         _normalize_dispatch_text(args.get("instruction")),
     )
@@ -6174,11 +6653,11 @@ def _canonical_call(args: dict) -> str:
 
 
 def _find_duplicate_dispatch(
-    conn, agent_id: str, turn_message_id: str, key: tuple[str, str, str],
+    conn, agent_id: str, turn_message_id: str, key: tuple[str, str],
 ) -> dict | None:
     rows = conn.execute(
         """
-        SELECT id, task_type, scope, instruction, status
+        SELECT id, scope, instruction, status
         FROM wb_main_agent_task
         WHERE agent_id=? AND (
             status IN ('queued','running')
@@ -6195,11 +6674,11 @@ def _find_duplicate_dispatch(
 
 
 def _same_turn_failed_dispatch_count(
-    conn, agent_id: str, turn_message_id: str, key: tuple[str, str, str],
+    conn, agent_id: str, turn_message_id: str, key: tuple[str, str],
 ) -> int:
     rows = conn.execute(
         """
-        SELECT task_type, scope, instruction
+        SELECT scope, instruction
         FROM wb_main_agent_task
         WHERE agent_id=? AND turn_message_id=? AND status IN ('failed','cancelled')
         """,
@@ -6213,14 +6692,16 @@ def _record_subtask_status(conn, agent_id: str, task: dict, status: str) -> str:
     labels = {
         "queued": "等待执行",
         "running": "正在执行",
-        "done": "已完成",
+        "done": "执行器已返回",
         "failed": "执行失败",
         "cancelled": "已取消",
     }
     label = labels.get(status, status)
     content = f"子任务“{task.get('title') or ''}”{label} · {executor}"
-    if status == "failed" and task.get("error"):
-        content += f"\n{task['error']}"
+    if status in ("done", "failed"):
+        fact_lines = _fact_lines({**task, "status": status})
+        if fact_lines:
+            content += "\n" + "\n".join(fact_lines)
     metadata = {
         "event": "subtask_status",
         "task_id": task.get("id") or "",
@@ -6255,7 +6736,100 @@ def _record_subtask_status(conn, agent_id: str, task: dict, status: str) -> str:
             ),
         )
         return message_id
-    return _insert_message(conn, agent_id, "system", content, metadata)
+    event_id = f"subtask-status-{task.get('id') or uuid4()}-{status}"
+    timestamp = now()
+    conn.execute(
+        "INSERT OR IGNORE INTO wb_main_agent_event("
+        "id,agent_id,turn_message_id,task_id,actor,kind,title,detail,data,created"
+        ") VALUES(?,?,?,?,?,?,?,?,?,?)",
+        (
+            event_id,
+            agent_id,
+            str(task.get("turn_message_id") or ""),
+            str(task.get("id") or ""),
+            "sub_agent",
+            "progress",
+            f"子任务 · {label}",
+            content,
+            json.dumps(metadata, ensure_ascii=False),
+            timestamp,
+        ),
+    )
+    return event_id
+
+
+def _subtask_notice_id(task_id: str) -> str:
+    return f"subtask-notice-{task_id}"
+
+
+def _queue_subtask_completion_notice(
+    conn,
+    agent_id: str,
+    task: dict,
+) -> str:
+    if _is_conflict_parent(agent_id):
+        return ""
+    task_id = str(task.get("id") or "")
+    if not task_id:
+        return ""
+    status = str(task.get("status") or "")
+    if status not in {"done", "failed"}:
+        return ""
+    notice_id = _subtask_notice_id(task_id)
+    if conn.execute(
+        "SELECT 1 FROM wb_main_agent_followup WHERE id=? AND agent_id=?",
+        (notice_id, agent_id),
+    ).fetchone():
+        return ""
+    label = TASK_STATUS_LABELS.get(status, status)
+    lines = [
+        f"子任务“{task.get('title') or ''}”{label}。",
+        "下面只列 FlowPilot 已观察到的执行事实；执行器返回文本不等于目标已经验证通过。",
+        *_fact_lines(task),
+    ]
+    excerpt = _result_excerpt(task.get("result"), limit=1600)
+    if excerpt:
+        lines.append("结果摘要：" + excerpt)
+    lines.append("完整过程可在子任务详情查看；需要整合独立工作区改动时可调用 list_tasks(include_diff=true)。")
+    metadata = {
+        "event": "subtask_result",
+        "delivery": "queue",
+        "source": "subtask",
+        "task_id": task_id,
+        "status": status,
+    }
+    inserted = conn.execute(
+        "INSERT OR IGNORE INTO wb_main_agent_followup(id,agent_id,content,created,metadata) "
+        "VALUES(?,?,?,?,?)",
+        (
+            notice_id,
+            agent_id,
+            "\n".join(lines),
+            now(),
+            json.dumps(metadata, ensure_ascii=False),
+        ),
+    )
+    return notice_id if inserted.rowcount == 1 else ""
+
+
+def _ack_subtask_notifications(conn, agent_id: str, task_ids: list[str]) -> None:
+    if _is_conflict_parent(agent_id):
+        return
+    for task_id in task_ids:
+        conn.execute(
+            "DELETE FROM wb_main_agent_followup WHERE id=? AND agent_id=?",
+            (_subtask_notice_id(str(task_id)), agent_id),
+        )
+
+
+def _schedule_parent_continuation(wb_scheduler, agent_id: str) -> None:
+    hook = getattr(wb_scheduler, "_flowpilot_parent_continuation", None)
+    if not callable(hook):
+        return
+    try:
+        hook(agent_id)
+    except Exception:
+        pass
 
 
 def _subtask_limits(*instructions: str) -> tuple[int | None, bool]:
@@ -6295,240 +6869,350 @@ def _run_subtask(connect, agent_id: str, task_id: str) -> None:
     entry = _register_active_subtask(task_id, agent_id)
     with _ACTIVE_SUBTASKS_LOCK:
         entry["thread"] = threading.current_thread()
+    wb_scheduler = scheduler_module.current_scheduler.get()
+    queue_id = scheduler_module.current_queue_id.get() or ""
+
+    def cancelled() -> bool:
+        if entry["cancel"].is_set():
+            return True
+        if wb_scheduler is not None and queue_id:
+            try:
+                return bool(wb_scheduler.is_cancelled(queue_id))
+            except Exception:
+                return False
+        return False
+
+    def on_process(proc):
+        with _ACTIVE_SUBTASKS_LOCK:
+            entry["proc"] = proc
+        if wb_scheduler is not None and queue_id:
+            try:
+                wb_scheduler.register_process(
+                    queue_id,
+                    pid=getattr(proc, "pid", None),
+                    proc=proc,
+                )
+            except Exception:
+                pass
+        if cancelled():
+            with _ACTIVE_SUBTASKS_LOCK:
+                entry["cancel"].set()
+            _terminate_subtask_process(proc)
+
+    task: dict = {}
+    agent: dict = {}
+    workspace_path = ""
+    base_commit = ""
+    isolated = False
+    before_changes: dict[str, str] = {}
+    task_meta: dict = {}
+    executor_events: list[dict] = []
+    status, result, error = "failed", "", ""
     finalized = False
+
+    def record_event(ev):
+        if isinstance(ev, dict):
+            executor_events.append(ev)
+        _record_harness_event(connect, ev)
+
+    def finish_execution_facts() -> None:
+        nonlocal workspace_path, base_commit, isolated
+        if isolated:
+            after_changes = _workspace_change_map(workspace_path)
+            actual_changes = _workspace_change_list(before_changes, after_changes)
+            since_base = _workspace_changes_since_base(workspace_path, base_commit)
+            if since_base:
+                actual_changes = since_base
+            task_meta["file_changes"] = actual_changes
+            task_meta["workspace_changed"] = bool(actual_changes or since_base)
+        else:
+            task_meta["file_changes"] = list(task_meta.get("file_changes") or [])
+            task_meta["workspace_changed"] = bool(task_meta["file_changes"])
+        commands = [
+            {
+                "command": str(item.get("command") or "").strip(),
+                "exit_code": item.get("exit_code"),
+            }
+            for item in (task_meta.get("commands") or [])
+            if isinstance(item, dict) and str(item.get("command") or "").strip()
+        ]
+        task_meta["commands"] = commands
+        task_meta["checks"] = _subtask_checks(commands)
+        task_meta["workspace_path"] = workspace_path
+        task_meta["base_commit"] = base_commit
+        task_meta["workspace_isolated"] = isolated
+
     try:
-        with _TASK_GATE:
+        with connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM wb_main_agent_task WHERE id=?", (task_id,),
+            ).fetchone()
+            if not row or row["status"] != "queued":
+                finalized = True
+                return
+            task = dict(row)
+            agent = _delegation_parent(conn, agent_id)
+            if not agent:
+                error = "父 Agent 会话不存在。"
+                conn.execute(
+                    "UPDATE wb_main_agent_task SET status='failed', error=?, finished=?, updated=? WHERE id=?",
+                    (error, now(), now(), task_id),
+                )
+                _record_subtask_status(
+                    conn, agent_id, {**task, "status": "failed", "error": error}, "failed",
+                )
+                conn.commit()
+                finalized = True
+                return
+            conn.execute(
+                "UPDATE wb_main_agent_task SET status='running', started=?, updated=? WHERE id=?",
+                (now(), now(), task_id),
+            )
+            _record_subtask_status(conn, agent_id, task, "running")
+            conn.commit()
+
+        try:
+            if task.get("permission") == "code":
+                workspace_path, base_commit = _new_subtask_workspace(
+                    connect, agent, task_id,
+                )
+                isolated = True
+                before_changes = _workspace_change_map(workspace_path)
+            else:
+                workspace_path = str(agent.get("worktree_path") or "")
+                if workspace_path and Path(workspace_path).is_dir():
+                    try:
+                        base_commit = repositories._git(
+                            Path(workspace_path),
+                            "rev-parse", "--verify", "HEAD^{commit}",
+                        ).decode("ascii").strip()
+                    except Exception:
+                        base_commit = ""
+            task_meta = {
+                "workspace_path": workspace_path,
+                "base_commit": base_commit,
+                "workspace_isolated": isolated,
+                "exit_code": None,
+                "commands": [],
+                "file_changes": [],
+                "workspace_changed": False,
+            }
+            task["worktree_path"] = workspace_path
+            task["base_commit"] = base_commit
             with connect() as conn:
-                row = conn.execute(
-                    "SELECT * FROM wb_main_agent_task WHERE id=?", (task_id,),
-                ).fetchone()
-                if not row or row["status"] != "queued":
-                    finalized = True
-                    return
-                permission = row["permission"]
-            write_lock = _subtask_write_lock(agent_id) if permission == "code" else None
-            if write_lock:
-                write_lock.acquire()
+                conn.execute(
+                    "UPDATE wb_main_agent_task SET worktree_path=?, base_commit=?, updated=? WHERE id=?",
+                    (workspace_path, base_commit, now(), task_id),
+                )
+                conn.commit()
+
+            prompt = _subtask_prompt(
+                agent,
+                task,
+                workspace_path=workspace_path,
+                base_commit=base_commit,
+                isolated=isolated,
+            )
             try:
                 with connect() as conn:
-                    task = dict(conn.execute(
-                        "SELECT * FROM wb_main_agent_task WHERE id=?", (task_id,),
-                    ).fetchone())
-                    if task["status"] != "queued":
-                        finalized = True
-                        return
-                    conn.execute(
-                        "UPDATE wb_main_agent_task SET status='running', started=?, updated=? WHERE id=?",
-                        (now(), now(), task_id),
+                    if cancelled():
+                        raise RuntimeError(SUBTASK_CANCELLED_ERROR)
+                    if task["executor_kind"] == "api":
+                        raise ValueError("模型 API 不能作为子任务执行器，请改派 CLI 执行器。")
+                    source = conn.execute(
+                        "SELECT content FROM wb_main_agent_message "
+                        "WHERE agent_id=? AND id=? AND role='user'",
+                        (agent_id, task["turn_message_id"]),
+                    ).fetchone()
+                    cap, allow_commands = _subtask_limits(
+                        source[0] if source else "",
+                        task["instruction"],
+                        task["scope"],
                     )
-                    conn.commit()
-                    _record_subtask_status(conn, agent_id, task, "running")
-                    conn.commit()
-                    agent = _delegation_parent(conn, agent_id)
-                    if not agent:
-                        conn.execute(
-                            "UPDATE wb_main_agent_task SET status='failed', error=?, finished=?, updated=? WHERE id=?",
-                            ("父 Agent 会话不存在。", now(), now(), task_id),
+                    base_id = _resolve_cli_base_id(conn, task["executor_id"])
+                    env = _resolve_cli_api_env(conn, task["executor_id"])
+                    extra = []
+                    if base_id == "claude":
+                        extra, policy = _child_cli_policy(
+                            conn, task_id, cap, allow_commands,
                         )
-                        _record_subtask_status(
-                            conn, agent_id, {**task, "error": "父 Agent 会话不存在。"}, "failed",
-                        )
-                        conn.commit()
-                        finalized = True
-                        return
-                    prompt = _subtask_prompt(agent, task)
-                    status, result, error = "failed", "", ""
-                    task_meta: dict = {}
-                    executor_events: list[dict] = []
-
-                    def record_event(ev):
-                        if isinstance(ev, dict):
-                            executor_events.append(ev)
-                        _record_harness_event(connect, ev)
-
-                    def on_process(proc):
-                        with _ACTIVE_SUBTASKS_LOCK:
-                            entry["proc"] = proc
-                            cancelled = entry["cancel"].is_set()
-                        if cancelled:
-                            _terminate_subtask_process(proc)
-
-                    try:
-                        if entry["cancel"].is_set():
-                            raise RuntimeError(SUBTASK_CANCELLED_ERROR)
-                        if task["executor_kind"] == "api":
-                            raise ValueError("模型 API 不能作为子任务执行器，请改派 CLI 执行器。")
-                        source = conn.execute(
-                            "SELECT content FROM wb_main_agent_message WHERE agent_id=? AND id=? AND role='user'",
-                            (agent_id, task["turn_message_id"]),
-                        ).fetchone()
-                        cap, allow_commands = _subtask_limits(
-                            source[0] if source else "", task["instruction"], task["scope"],
-                        )
-                        if cap is not None:
-                            prompt += f"\n本子任务最多调用 {cap} 次工具，批量调用逐项计数。"
-                        if not allow_commands:
-                            prompt += "\n本子任务禁止运行命令。"
-                        if task["executor_kind"] == "api":
-                            with connect() as api_conn:
-                                connection, api_key = _resolve_api_executor(
-                                    api_conn,
-                                    {"executor_id": task["executor_id"], "model": task["model"]},
-                                )
-                            sandbox = harness.WorkspaceSandbox(
-                                agent_id=agent_id,
-                                worktree_path=agent["worktree_path"],
-                                mode="readonly" if task["permission"] == "readonly" else "code",
-                                actor="sub_agent",
-                                task_id=task_id,
-                                turn_message_id=str(task.get("turn_message_id") or ""),
-                                scope=str(task.get("scope") or ""),
-                                on_event=record_event,
-                            )
-                            outcome = harness.run_api_harness(
-                                connection=connection,
-                                api_key=api_key,
-                                messages=[
-                                    {"role": "system", "content": SUBAGENT_SYSTEM_RULES},
-                                    {"role": "user", "content": prompt},
-                                ],
-                                sandbox=sandbox,
-                                extra_tools=None,
-                                max_tool_calls=cap,
-                                allow_commands=allow_commands,
-                                max_rounds=20,
-                                max_tokens=4096,
-                            )
-                            task_meta = {
-                                "tool_calls": len(outcome.tool_calls),
-                                "commands": outcome.commands,
-                                "file_changes": outcome.file_changes,
-                                **(outcome.metadata or {}),
-                            }
-                            if not outcome.ok:
-                                raise ValueError(outcome.error or "API 子 Agent 执行失败。")
-                            result = str(outcome.text or "").strip()
-                        else:
-                            base_id = _resolve_cli_base_id(conn, task["executor_id"])
-                            env = _resolve_cli_api_env(conn, task["executor_id"])
-                            extra = []
-                            if base_id == "claude":
-                                extra, policy = _child_cli_policy(conn, task_id, cap, allow_commands)
-                                env = {**env, "FLOWPILOT_CHILD_POLICY": policy}
-                            outcome = harness.run_cli_harness(
-                                agent_id=agent_id,
-                                task_id=task_id,
-                                turn_message_id=str(task.get("turn_message_id") or ""),
-                                actor="sub_agent",
-                                executor_id=base_id,
-                                prompt=prompt,
-                                worktree_path=agent["worktree_path"],
-                                mode="readonly" if task["permission"] == "readonly" else "code",
-                                model=task["model"],
-                                reasoning_effort=str(task.get("reasoning_effort") or ""),
-                                env_overrides=env, extra_args=extra,
-                                timeout=_subtask_timeout_seconds(),
-                                conn=conn,
-                                on_event=record_event,
-                                on_process=on_process,
-                            )
-                            task_meta = {
-                                "exit_code": outcome.exit_code,
-                                "commands": outcome.commands,
-                                "file_changes": outcome.file_changes,
-                            }
-                            if not outcome.ok:
-                                raise ValueError(
-                                    outcome.error or f"CLI 子 Agent 退出码 {outcome.exit_code}",
-                                )
-                            result = str(outcome.text or "").strip()
-                        if entry["cancel"].is_set():
-                            raise RuntimeError(SUBTASK_CANCELLED_ERROR)
-                        if not result:
-                            raise ValueError(error or "子 Agent 没有返回文本。")
-                        status, error = "done", ""
-                    except Exception as exc:
-                        if entry["cancel"].is_set():
-                            status, error = "cancelled", SUBTASK_CANCELLED_ERROR
-                        else:
-                            status, error = "failed", _redact(str(exc) or exc.__class__.__name__)
-                    full_result = result.strip()
-                    if status == "done" and full_result:
-                        has_text = any(
-                            isinstance(ev, dict)
-                            and str(ev.get("kind") or "") == "text"
-                            and str(ev.get("detail") or "").strip() == full_result
-                            for ev in executor_events
-                        )
-                        if not has_text:
-                            _record_harness_event(connect, {
-                                "id": f"subtask-result-{task_id}",
-                                "agent_id": agent_id,
-                                "task_id": task_id,
-                                "turn_message_id": str(task.get("turn_message_id") or ""),
-                                "actor": "sub_agent",
-                                "kind": "text",
-                                "title": "子任务结果",
-                                "detail": full_result,
-                                "data": {
-                                    "event": "subtask_result",
-                                    "executor_kind": str(task.get("executor_kind") or ""),
-                                    "executor_id": str(task.get("executor_id") or ""),
-                                },
-                            })
-                    elif status == "failed" and error:
-                        has_error = any(
-                            isinstance(ev, dict)
-                            and str(ev.get("kind") or "") == "error"
-                            and error in str(ev.get("detail") or "")
-                            for ev in executor_events
-                        )
-                        if not has_error:
-                            _record_harness_event(connect, {
-                                "id": f"subtask-error-{task_id}",
-                                "agent_id": agent_id,
-                                "task_id": task_id,
-                                "turn_message_id": str(task.get("turn_message_id") or ""),
-                                "actor": "sub_agent",
-                                "kind": "error",
-                                "title": "子任务执行失败",
-                                "detail": error,
-                                "data": {
-                                    "event": "subtask_error",
-                                    "fatal": True,
-                                    "executor_kind": str(task.get("executor_kind") or ""),
-                                    "executor_id": str(task.get("executor_id") or ""),
-                                },
-                            })
-                    result = result[:MAX_TASK_RESULT_CHARS]
-                    updated = conn.execute(
-                        """
-                        UPDATE wb_main_agent_task
-                        SET status=?, result=?, error=?, metadata=?, finished=?, updated=?
-                        WHERE id=? AND status IN ('queued','running')
-                        """,
-                        (
-                            status, result, error,
-                            json.dumps(task_meta, ensure_ascii=False),
-                            now(), now(), task_id,
-                        ),
+                        env = {**env, "FLOWPILOT_CHILD_POLICY": policy}
+                if cap is not None:
+                    prompt += f"\n本子任务最多调用 {cap} 次工具，批量调用逐项计数。"
+                if not allow_commands:
+                    prompt += "\n本子任务禁止运行命令。"
+                with connect() as run_conn:
+                    outcome = harness.run_cli_harness(
+                        agent_id=agent_id,
+                        task_id=task_id,
+                        turn_message_id=str(task.get("turn_message_id") or ""),
+                        actor="sub_agent",
+                        executor_id=base_id,
+                        prompt=prompt,
+                        worktree_path=workspace_path,
+                        mode="readonly" if task["permission"] == "readonly" else "code",
+                        model=task["model"],
+                        reasoning_effort=str(task.get("reasoning_effort") or ""),
+                        env_overrides=env,
+                        extra_args=extra,
+                        timeout=_subtask_timeout_seconds(),
+                        conn=run_conn if base_id == "flowpilot-deepseek" else None,
+                        on_event=record_event,
+                        on_process=on_process,
                     )
-                    if updated.rowcount == 1:
-                        _record_subtask_status(
-                            conn, agent_id, {**task, "status": status, "error": error}, status,
-                        )
-                    conn.commit()
-                    finalized = True
-            finally:
-                if write_lock:
-                    write_lock.release()
+                task_meta.update({
+                    "exit_code": outcome.exit_code,
+                    "commands": outcome.commands,
+                    "file_changes": outcome.file_changes,
+                })
+                result = str(outcome.text or "").strip()
+                if not outcome.ok:
+                    raise ValueError(
+                        outcome.error or f"CLI 子 Agent 退出码 {outcome.exit_code}",
+                    )
+                if cancelled():
+                    raise RuntimeError(SUBTASK_CANCELLED_ERROR)
+                if not result:
+                    raise ValueError("子 Agent 没有返回文本。")
+                status, error = "done", ""
+            except Exception as exc:
+                if cancelled():
+                    status, error = "cancelled", SUBTASK_CANCELLED_ERROR
+                else:
+                    status, error = "failed", _redact(
+                        str(exc) or exc.__class__.__name__,
+                    )
+
+            finish_execution_facts()
+            full_result = result.strip()
+            if status == "done" and full_result:
+                has_text = any(
+                    isinstance(ev, dict)
+                    and str(ev.get("kind") or "") == "text"
+                    and str(ev.get("detail") or "").strip() == full_result
+                    for ev in executor_events
+                )
+                if not has_text:
+                    _record_harness_event(connect, {
+                        "id": f"subtask-result-{task_id}",
+                        "agent_id": agent_id,
+                        "task_id": task_id,
+                        "turn_message_id": str(task.get("turn_message_id") or ""),
+                        "actor": "sub_agent",
+                        "kind": "text",
+                        "title": "子任务结果",
+                        "detail": full_result,
+                        "data": {
+                            "event": "subtask_result",
+                            "executor_kind": str(task.get("executor_kind") or ""),
+                            "executor_id": str(task.get("executor_id") or ""),
+                            "facts": task_meta,
+                        },
+                    })
+            elif status == "failed" and error:
+                has_error = any(
+                    isinstance(ev, dict)
+                    and str(ev.get("kind") or "") == "error"
+                    and error in str(ev.get("detail") or "")
+                    for ev in executor_events
+                )
+                if not has_error:
+                    _record_harness_event(connect, {
+                        "id": f"subtask-error-{task_id}",
+                        "agent_id": agent_id,
+                        "task_id": task_id,
+                        "turn_message_id": str(task.get("turn_message_id") or ""),
+                        "actor": "sub_agent",
+                        "kind": "error",
+                        "title": "子任务执行失败",
+                        "detail": error,
+                        "data": {
+                            "event": "subtask_error",
+                            "fatal": True,
+                            "executor_kind": str(task.get("executor_kind") or ""),
+                            "executor_id": str(task.get("executor_id") or ""),
+                            "facts": task_meta,
+                        },
+                    })
+            final_task = {
+                **task,
+                "status": status,
+                "result": full_result,
+                "error": error,
+                "metadata": task_meta,
+            }
+            with connect() as conn:
+                updated = conn.execute(
+                    """
+                    UPDATE wb_main_agent_task
+                    SET status=?, result=?, error=?, metadata=?, finished=?, updated=?
+                    WHERE id=? AND status IN ('queued','running')
+                    """,
+                    (
+                        status,
+                        full_result,
+                        error,
+                        json.dumps(task_meta, ensure_ascii=False),
+                        now(),
+                        now(),
+                        task_id,
+                    ),
+                )
+                if updated.rowcount == 1:
+                    _record_subtask_status(conn, agent_id, final_task, status)
+                    if status in ("done", "failed"):
+                        _queue_subtask_completion_notice(conn, agent_id, final_task)
+                conn.commit()
+            finalized = True
+            if updated.rowcount == 1 and status in ("done", "failed"):
+                _schedule_parent_continuation(wb_scheduler, agent_id)
+        except Exception as exc:
+            if cancelled():
+                status, error = "cancelled", SUBTASK_CANCELLED_ERROR
+            else:
+                status, error = "failed", _redact(
+                    str(exc) or exc.__class__.__name__,
+                )
+            finish_execution_facts()
+            final_task = {
+                **task,
+                "status": status,
+                "result": result.strip(),
+                "error": error,
+                "metadata": task_meta,
+            }
+            with connect() as conn:
+                updated = conn.execute(
+                    """
+                    UPDATE wb_main_agent_task
+                    SET status=?, result=?, error=?, metadata=?, finished=?, updated=?
+                    WHERE id=? AND status IN ('queued','running')
+                    """,
+                    (
+                        status,
+                        result.strip(),
+                        error,
+                        json.dumps(task_meta, ensure_ascii=False),
+                        now(),
+                        now(),
+                        task_id,
+                    ),
+                )
+                if updated.rowcount == 1:
+                    _record_subtask_status(conn, agent_id, final_task, status)
+                    if status == "failed":
+                        _queue_subtask_completion_notice(conn, agent_id, final_task)
+                conn.commit()
+            finalized = True
+            if updated.rowcount == 1 and status == "failed":
+                _schedule_parent_continuation(wb_scheduler, agent_id)
     except Exception as exc:
         if not finalized:
             try:
                 with connect() as conn:
-                    cancelled = entry["cancel"].is_set()
-                    status = "cancelled" if cancelled else "failed"
-                    error = SUBTASK_CANCELLED_ERROR if cancelled else _redact(
+                    was_cancelled = cancelled()
+                    status = "cancelled" if was_cancelled else "failed"
+                    error = SUBTASK_CANCELLED_ERROR if was_cancelled else _redact(
                         str(exc) or exc.__class__.__name__,
                     )
                     row = conn.execute(
@@ -6546,11 +7230,186 @@ def _run_subtask(connect, agent_id: str, task_id: str) -> None:
                         _record_subtask_status(
                             conn, agent_id, {**dict(row), "status": status, "error": error}, status,
                         )
+                        if status == "failed":
+                            failed_task = {
+                                **dict(row),
+                                "status": status,
+                                "error": error,
+                            }
+                            _queue_subtask_completion_notice(conn, agent_id, failed_task)
                     conn.commit()
             except Exception:
                 pass
     finally:
         _release_active_subtask(task_id, entry)
+
+
+def _sync_subtask_from_queue(
+    conn,
+    task_id: str,
+    queue_status: str,
+    error: str = "",
+) -> int:
+    row = conn.execute(
+        "SELECT * FROM wb_main_agent_task WHERE id=?", (task_id,),
+    ).fetchone()
+    if not row or row["status"] not in ("queued", "running"):
+        return 0
+    if queue_status in ("cancelled", "stopped_dispatch"):
+        status = "cancelled"
+        reason = SUBTASK_CANCELLED_ERROR if not error else _redact(error)
+    elif queue_status in (
+        "failed", "timeout", "interrupted", "uncertain", "cancel_uncertain",
+    ):
+        status = "failed"
+        reason = _redact(error or f"子任务执行队列已结束（{queue_status}）。")
+    else:
+        return 0
+    updated = conn.execute(
+        """
+        UPDATE wb_main_agent_task
+        SET status=?, error=?, finished=?, updated=?
+        WHERE id=? AND status IN ('queued','running')
+        """,
+        (status, reason, now(), now(), task_id),
+    )
+    if updated.rowcount == 1:
+        task = dict(row)
+        task["status"] = status
+        task["error"] = reason
+        _record_subtask_status(conn, row["agent_id"], task, status)
+        if status == "failed":
+            try:
+                task["metadata"] = json.loads(str(task.get("metadata") or "{}"))
+            except (TypeError, json.JSONDecodeError):
+                task["metadata"] = {}
+            _queue_subtask_completion_notice(conn, str(row["agent_id"]), task)
+    return updated.rowcount
+
+
+def _recover_subtask_queue(connect, wb_scheduler) -> int:
+    if wb_scheduler is None or not hasattr(wb_scheduler, "register_runner_resolver"):
+        return 0
+
+    def resolve_runner(queue_row: dict):
+        task_id = str(queue_row.get("item_id") or "")
+        if not task_id:
+            return None
+        with connect() as conn:
+            task = conn.execute(
+                "SELECT agent_id, status FROM wb_main_agent_task WHERE id=?",
+                (task_id,),
+            ).fetchone()
+        if not task or task["status"] != "queued":
+            return None
+        agent_id = str(task["agent_id"])
+        return lambda: _run_subtask(connect, agent_id, task_id)
+
+    wb_scheduler.register_runner_resolver("main_agent_subtask", resolve_runner)
+    missing: list[dict] = []
+    with connect() as conn:
+        table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='wb_queue'",
+        ).fetchone()
+        if not table:
+            return 0
+        rows = conn.execute(
+            """
+            SELECT t.id, t.agent_id, t.title, t.metadata,
+                   COALESCE(a.repository_id, 'main-agent') AS repository_id
+            FROM wb_main_agent_task t
+            LEFT JOIN wb_main_agent a ON a.id=t.agent_id
+            WHERE t.status='queued'
+            ORDER BY t.rowid ASC
+            """
+        ).fetchall()
+        for task in rows:
+            queue_row = conn.execute(
+                """
+                SELECT * FROM wb_queue
+                WHERE kind='main_agent_subtask' AND item_id=?
+                ORDER BY created DESC LIMIT 1
+                """,
+                (task["id"],),
+            ).fetchone()
+            if not queue_row:
+                missing.append(dict(task))
+                continue
+            if queue_row["status"] == "interrupted" and "服务重启前仍在排队" in str(
+                queue_row["error"] or ""
+            ):
+                conn.execute(
+                    """
+                    UPDATE wb_queue
+                    SET status='queued', error='', ended='', wait_reason=''
+                    WHERE id=? AND status='interrupted'
+                    """,
+                    (queue_row["id"],),
+                )
+            elif queue_row["status"] in QUEUE_TERMINAL_STATUSES:
+                queue_status = str(queue_row["status"] or "")
+                if queue_status in ("cancelled", "stopped_dispatch"):
+                    task_status = "cancelled"
+                    reason = "子任务队列已取消，任务尚未启动。"
+                elif queue_status == "completed":
+                    task_status = "failed"
+                    reason = "子任务队列记录已完成，但任务尚未启动，请重新派发。"
+                else:
+                    task_status = "failed"
+                    reason = _redact(
+                        str(queue_row["error"] or "").strip()
+                        or f"子任务队列记录已结束（{queue_status}），任务尚未启动。"
+                    )
+                updated = conn.execute(
+                    """
+                    UPDATE wb_main_agent_task
+                    SET status=?, error=?, finished=?, updated=?
+                    WHERE id=? AND status='queued'
+                    """,
+                    (
+                        task_status,
+                        reason,
+                        now(), now(), task["id"],
+                    ),
+                )
+                if updated.rowcount == 1:
+                    terminal_task = {
+                        **dict(task),
+                        "status": task_status,
+                        "error": reason,
+                    }
+                    try:
+                        terminal_task["metadata"] = json.loads(
+                            str(terminal_task.get("metadata") or "{}")
+                        )
+                    except (TypeError, json.JSONDecodeError):
+                        terminal_task["metadata"] = {}
+                    _record_subtask_status(
+                        conn, task["agent_id"], terminal_task, task_status,
+                    )
+                    if task_status == "failed":
+                        _queue_subtask_completion_notice(
+                            conn, task["agent_id"], terminal_task,
+                        )
+        conn.commit()
+
+    for task in missing:
+        try:
+            wb_scheduler.enqueue(
+                kind="main_agent_subtask",
+                item_id=str(task["id"]),
+                repository_id=str(task.get("repository_id") or "main-agent"),
+                runner=resolve_runner({"item_id": task["id"]}),
+                attempt_id="",
+                exclusive_write=False,
+                request_id="",
+                summary=f"子 Agent：{task.get('title') or task['id']}",
+            )
+        except Exception:
+            continue
+    if getattr(wb_scheduler, "workers", None) is not None:
+        wb_scheduler.dispatch()
+    return len(rows)
 
 
 def _pending_user_steer(conn, agent_id: str) -> bool:
@@ -6594,50 +7453,79 @@ def _wait_for_task_rows(
         time.sleep(0.1)
 
 
-def _task_result_view(task: dict, result_chars: int = 4000) -> dict:
-    result = task.get("result") or ""
-    if len(result) > result_chars:
-        result = result[:result_chars] + "\n…（已截断）"
+def _task_result_view(
+    task: dict,
+    result_chars: int = 4000,
+    *,
+    include_diff: bool = False,
+) -> dict:
+    metadata = task.get("metadata")
+    if not isinstance(metadata, dict):
+        try:
+            metadata = json.loads(str(metadata or "{}"))
+        except (TypeError, json.JSONDecodeError):
+            metadata = {}
+    result = str(task.get("result") or "")
+    result_truncated = bool(result_chars and len(result) > result_chars)
+    if result_truncated:
+        result = _result_excerpt(result, limit=result_chars)
     task_type = str(task.get("task_type") or "").strip()
-    return {
+    status = str(task.get("status") or "")
+    facts = _execution_facts(metadata, status)
+    view = {
         "task_id": task["id"],
         "title": task["title"],
         "task_type": task_type,
         "task_title": _subtask_type_title(task_type),
-        "status": task["status"],
+        "status": status,
+        "status_label": TASK_STATUS_LABELS.get(status, status),
         "executor": task.get("executor_name") or task.get("executor_id") or "",
         "result": result,
+        "result_truncated": result_truncated,
         "error": task.get("error") or "",
+        "execution_facts": facts,
+        "workspace_path": str(
+            task.get("worktree_path")
+            or task.get("workspace_path")
+            or facts.get("workspace_path")
+            or ""
+        ),
+        "workspace_changed": facts["workspace_changed"],
+        "file_changes": facts["file_changes"],
+        "commands": facts["commands"],
+        "checks": facts["checks"],
+        "exit_code": facts["exit_code"],
     }
+    if include_diff and facts.get("workspace_isolated"):
+        diff = _subtask_workspace_diff(
+            str(view["workspace_path"] or ""),
+            str(facts.get("base_commit") or ""),
+        )
+        if len(diff) > 60000:
+            view["diff"] = _result_excerpt(diff, limit=60000)
+            view["diff_truncated"] = True
+        else:
+            view["diff"] = diff
+            view["diff_truncated"] = False
+    return view
 
 
 def _create_subtask(conn, agent: dict, turn_message_id: str, args: dict) -> dict:
     title = str(args.get("title") or "").strip()[:200]
-    task_type = str(args.get("task_type") or "").strip()
     instruction = str(args.get("instruction") or "").strip()
     scope = str(args.get("scope") or "").strip()[:2000]
     if not title or not instruction:
         return {"ok": False, "error": "子任务缺少 title 或 instruction。"}
-    if task_type not in TASK_ROUTE_TYPES:
-        return {
-            "ok": False,
-            "error": "未知子任务类型；请使用上下文“子任务路由表”中的 task_type。",
-            "available_task_types": sorted(TASK_ROUTE_TYPES),
-        }
-    if task_type in {"implementation_general", "frontend_visual"} and not scope:
-        return {
-            "ok": False,
-            "error": "实现类子任务必须填写 scope（这个功能切片的改动范围与验收边界）；请按可独立交付的功能切片重新派发。",
-        }
-    catalog = executor_catalog(conn, added_only=True)
-    route = _resolve_task_route(
-        catalog,
-        _task_route_map(conn),
-        task_type,
-        current_executor=agent,
-        global_modules=_delegation_settings(conn)["modules"],
-        history=_performance(conn),
+    route = _resolve_subtask_route(
+        conn,
+        agent,
+        args.get("task_type"),
+        title,
+        instruction,
     )
+    if not route.get("ok"):
+        return route
+    task_type = str(route.get("task_type") or "code_research")
     selected = route.get("selected")
     if not selected:
         return {
@@ -6648,17 +7536,15 @@ def _create_subtask(conn, agent: dict, turn_message_id: str, args: dict) -> dict
         }
     if agent.get("execution_mode") == "readonly" and route.get("permission") != "readonly":
         return {"ok": False, "error": "当前会话只允许派发只读任务。"}
-    if str(route.get("permission") or "readonly") == "code" and not scope:
-        return {
-            "ok": False,
-            "error": "实现类子任务必须填写 scope（这个功能切片的改动范围与验收边界）；请按可独立交付的功能切片重新派发。",
-        }
+    catalog = executor_catalog(conn, added_only=True)
     item = _find_executor(catalog, selected["kind"], selected["id"]) or {}
-    if selected["kind"] == "api":
-        models = [model for model in (item.get("models") or []) if model]
-        model = str(selected.get("selected_model") or item.get("selected_model") or (models[0] if models else "") or "")
-    else:
-        model = str(selected.get("selected_model") or "").strip()
+    model = str(
+        selected.get("selected_model")
+        or selected.get("effective_model")
+        or item.get("selected_model")
+        or item.get("effective_model")
+        or ""
+    ).strip()
     reasoning_effort = str(selected.get("reasoning_effort") or "").strip()
     task_id = str(uuid4())
     timestamp = now()
@@ -6708,11 +7594,19 @@ def _create_subtask(conn, agent: dict, turn_message_id: str, args: dict) -> dict
         },
         "permission": route.get("permission"),
         "reason": route.get("reason"),
-        "next": "子任务已开始执行；继续其他工作，或用 wait_tasks 获取结果后再整合。",
+        "next": "子任务已进入持久化队列；可继续其他工作或先结束当前回合，结果会稍后进入本会话一次。",
     }
 
 
-def _execute_tool(connect, agent: dict, message_id: str, name: str, raw_args: str, turn_state: dict) -> dict:
+def _execute_tool(
+    connect,
+    agent: dict,
+    message_id: str,
+    name: str,
+    raw_args: str,
+    turn_state: dict,
+    wb_scheduler=None,
+) -> dict:
     try:
         args = json.loads(raw_args or "{}")
     except json.JSONDecodeError:
@@ -6759,6 +7653,8 @@ def _execute_tool(connect, agent: dict, message_id: str, name: str, raw_args: st
                 **result,
             }
     if name == "delegate_task":
+        if wb_scheduler is None:
+            wb_scheduler = scheduler_module.current_scheduler.get()
         key = _dispatch_fingerprint(args)
         call_key = _canonical_call(args)
         task_ids = turn_state.setdefault("task_ids", [])
@@ -6766,7 +7662,6 @@ def _execute_tool(connect, agent: dict, message_id: str, name: str, raw_args: st
         rejections = turn_state.setdefault("rejections", {})
         with _SUBTASK_DISPATCH_LOCK:
             with connect() as conn:
-                created_task_id = ""
                 try:
                     with sqlite_runtime.short_transaction(
                         conn,
@@ -6807,19 +7702,6 @@ def _execute_tool(connect, agent: dict, message_id: str, name: str, raw_args: st
                                 ),
                                 "next": "不要原样重试；请修改任务说明或先 list_tasks 核对现有子任务。",
                             }
-                        limit = _max_unfinished_tasks(conn)
-                        unfinished = _unfinished_task_count(conn, agent["id"])
-                        if unfinished >= limit:
-                            return {
-                                "ok": False,
-                                "error": (
-                                    f"当前会话已有 {unfinished} 个未完成子任务（执行中或排队中），"
-                                    f"已达到容量上限 {limit}。请先调用 wait_tasks 等待部分子任务完成后再继续派发。"
-                                ),
-                                "limit": limit,
-                                "unfinished": unfinished,
-                                "next": "请先调用 wait_tasks 等待部分子任务完成，释放容量后再继续派发。",
-                            }
                         rejected = rejections.get(call_key) or {}
                         if int(rejected.get("count") or 0) >= MAX_IDENTICAL_REJECTIONS:
                             return {
@@ -6832,12 +7714,7 @@ def _execute_tool(connect, agent: dict, message_id: str, name: str, raw_args: st
                                 "next": "请停止原样重复调用；修正任务参数，或先用 list_tasks 核对现有子任务。",
                             }
                         result = _create_subtask(conn, agent, message_id, args)
-                        if result.get("ok"):
-                            created_task_id = result["task_id"]
-                            _register_active_subtask(created_task_id, agent["id"])
                 except Exception:
-                    if created_task_id:
-                        _release_active_subtask(created_task_id)
                     raise
         if not result.get("ok"):
             prior = rejections.get(call_key) or {}
@@ -6856,15 +7733,34 @@ def _execute_tool(connect, agent: dict, message_id: str, name: str, raw_args: st
         rejections.pop(call_key, None)
         dispatched[key] = result["task_id"]
         try:
-            threading.Thread(
-                target=_run_subtask,
-                args=(connect, agent["id"], result["task_id"]),
-                daemon=True,
-                name=f"flowpilot-subtask-{result['task_id'][:8]}",
-            ).start()
+            if wb_scheduler is not None and hasattr(wb_scheduler, "enqueue"):
+                queue_row = wb_scheduler.enqueue(
+                    kind="main_agent_subtask",
+                    item_id=result["task_id"],
+                    repository_id=str(agent.get("repository_id") or "main-agent"),
+                    runner=lambda: _run_subtask(connect, agent["id"], result["task_id"]),
+                    attempt_id=message_id,
+                    exclusive_write=False,
+                    request_id=result["task_id"],
+                    summary=f"子 Agent：{result.get('title') or result['task_id']}",
+                )
+                queue_id = str((queue_row or {}).get("id") or "")
+                with connect() as conn:
+                    conn.execute(
+                        "UPDATE wb_main_agent_task SET queue_id=?, updated=? WHERE id=?",
+                        (queue_id, now(), result["task_id"]),
+                    )
+                    conn.commit()
+                result["queue_id"] = queue_id
+            else:
+                threading.Thread(
+                    target=_run_subtask,
+                    args=(connect, agent["id"], result["task_id"]),
+                    daemon=True,
+                    name=f"flowpilot-subtask-{result['task_id'][:8]}",
+                ).start()
         except Exception as exc:
             error = _redact(str(exc) or exc.__class__.__name__)
-            _release_active_subtask(result["task_id"])
             dispatched.pop(key, None)
             with connect() as conn:
                 row = conn.execute(
@@ -6883,7 +7779,7 @@ def _execute_tool(connect, agent: dict, message_id: str, name: str, raw_args: st
                         conn, agent["id"], {**dict(row), "status": "failed", "error": error}, "failed",
                     )
                 conn.commit()
-            return {**result, "ok": False, "error": f"子任务启动失败：{error}"}
+            return {**result, "ok": False, "error": f"子任务入队失败：{error}"}
         if result["task_id"] not in task_ids:
             task_ids.append(result["task_id"])
         return result
@@ -6914,9 +7810,21 @@ def _execute_tool(connect, agent: dict, message_id: str, name: str, raw_args: st
         turn_state["observed"].update(
             task["id"] for task in tasks if task["status"] in ("done", "failed", "cancelled")
         )
+        include_diff = bool(args.get("include_diff"))
+        terminal_ids = [
+            task["id"] for task in tasks
+            if task["status"] in ("done", "failed", "cancelled")
+        ]
+        if terminal_ids and callable(connect):
+            with connect() as conn:
+                _ack_subtask_notifications(conn, agent["id"], terminal_ids)
+                conn.commit()
         response = {
             "ok": True,
-            "tasks": [_task_result_view(task) for task in tasks],
+            "tasks": [
+                _task_result_view(task, include_diff=include_diff)
+                for task in tasks
+            ],
             "pending": [task["id"] for task in tasks if task["status"] in ("queued", "running")],
         }
         user_message_pending = False
@@ -6929,17 +7837,49 @@ def _execute_tool(connect, agent: dict, message_id: str, name: str, raw_args: st
                 "检测到用户补充消息待接入，已提前结束等待；请先阅读并回应用户消息，"
                 "再决定是否继续等待这些子任务。"
             )
-        elif (tasks and all(task["task_type"] == "code_research" for task in tasks)
-                and set(turn_state["task_ids"]).union(task_ids) <= turn_state["observed"]):
-            response["next"] = RESEARCH_SUMMARY
+        elif not response["pending"]:
+            response["next"] = (
+                "已返回 FlowPilot 观察到的执行事实；执行器返回文本不代表目标已验证通过，"
+                "是否继续、返工或整合由你根据结果和工作区判断。"
+            )
         return response
     if name == "list_tasks":
+        requested = args.get("task_ids") or []
+        task_ids = list(dict.fromkeys(
+            item.strip() for item in requested
+            if isinstance(item, str) and item.strip()
+        ))
         with connect() as conn:
-            tasks = _agent_tasks(conn, agent["id"], limit=20)
+            if task_ids:
+                wanted = task_ids[:100]
+                placeholders = ",".join("?" for _ in wanted)
+                rows = conn.execute(
+                    "SELECT * FROM wb_main_agent_task "
+                    f"WHERE agent_id=? AND id IN ({placeholders}) "
+                    "ORDER BY rowid DESC LIMIT 100",
+                    (agent["id"], *wanted),
+                ).fetchall()
+                tasks = [_public_task(row) for row in reversed(rows)]
+            else:
+                tasks = _agent_tasks(conn, agent["id"], limit=40)
+            terminal_ids = [
+                task["id"] for task in tasks
+                if task["status"] in ("done", "failed", "cancelled")
+            ]
+            if terminal_ids:
+                _ack_subtask_notifications(conn, agent["id"], terminal_ids)
+                conn.commit()
         turn_state["observed"].update(
             task["id"] for task in tasks if task["status"] in ("done", "failed", "cancelled")
         )
-        return {"ok": True, "tasks": [_task_result_view(task, 1200) for task in tasks]}
+        include_diff = bool(args.get("include_diff"))
+        return {
+            "ok": True,
+            "tasks": [
+                _task_result_view(task, 1600, include_diff=include_diff)
+                for task in tasks
+            ],
+        }
     if name == "update_context_notes":
         notes = str(args.get("notes") or "").strip()[:4000]
         with connect() as conn:
@@ -7021,18 +7961,27 @@ def _research_dispatch(content: str) -> str:
         return ""
     return (
         "本轮先判断是否存在至少两个互不依赖、可分别验证的只读调研目标。"
-        "若符合且只读路由可用，首轮先用 FlowPilot delegate_task 分别派发（code_research，最多三项），"
-        "再核对汇总，不要先自行扫完整个项目。单一问题、紧密依赖的步骤或仅有多个输出要求时直接处理。"
+        "若符合且只读执行器可用，用 FlowPilot delegate_task 分别派发，task_type 可不填，只在有明确提示价值时填写。"
+        "不要先自行扫完整个项目。单一问题、紧密依赖的步骤或仅有多个输出要求时直接处理。"
         "用户限制和路由硬条件优先。"
         "同一执行器可承担多个独立子会话。每项限定范围，要求只抽查关键文件，给出路径、行号、问题和建议，"
-        "不跑全套测试，每项只交回一两条有依据的发现，约 200 字。全部派发后用一次 wait_tasks 传入全部 task_ids 等待，"
-        "未完成则继续等待原 ID。主 Agent 只核对缺口并直接汇总，不重复子任务调研。"
+        "不跑全套测试，每项只交回一两条有依据的发现，约 200 字。派发后可以继续其他工作或先结束本回合；"
+        "完成结果会稍后进入本会话一次。需要当前结果时再调用 wait_tasks。"
+        "主 Agent 只核对缺口并整合，不重复子任务调研。"
         "无可用路由时说明原因并自行处理。用户另有测试或验收要求时按其要求。"
         + RESEARCH_SUMMARY
     )
 
 
-def _run_api_main_loop(connect, agent: dict, connection, api_key: str, dialogue: list[dict], message_id: str) -> tuple[str, dict]:
+def _run_api_main_loop(
+    connect,
+    agent: dict,
+    connection,
+    api_key: str,
+    dialogue: list[dict],
+    message_id: str,
+    wb_scheduler=None,
+) -> tuple[str, dict]:
     with connect() as conn:
         tools_enabled = _tool_calling_enabled(conn, agent)
         system_content = (
@@ -7063,28 +8012,7 @@ def _run_api_main_loop(connect, agent: dict, connection, api_key: str, dialogue:
             name,
             json.dumps(args, ensure_ascii=False),
             turn_state,
-        )
-
-    def _before_finish() -> str | None:
-        unread_ids = [
-            task_id for task_id in turn_state["task_ids"]
-            if task_id not in turn_state["observed"]
-        ]
-        if not unread_ids:
-            return None
-        settled = _wait_for_task_rows(connect, agent["id"], unread_ids, 180)
-        turn_state["observed"].update(
-            task["id"] for task in settled if task["status"] in ("done", "failed")
-        )
-        turn_state["observed"].update(unread_ids)
-        summary = json.dumps(
-            [_task_result_view(task) for task in settled],
-            ensure_ascii=False,
-        )
-        return (
-            "FlowPilot 已汇总本次派发的子任务进展（系统自动生成）：\n"
-            + summary
-            + "\n这些子任务的结果还没有被你读取。请基于这些结果继续处理，或给出整合后的最终结论；仍在执行的子任务要明确说明。"
+            wb_scheduler=wb_scheduler,
         )
 
     outcome = harness.run_api_harness(
@@ -7094,13 +8022,12 @@ def _run_api_main_loop(connect, agent: dict, connection, api_key: str, dialogue:
         sandbox=sandbox,
         extra_tools=extra_tools,
         extra_tool_executor=_extra_executor if tools_enabled else None,
-        before_finish_check=_before_finish,
         allow_commands=True,
         max_rounds=max(MAX_TOOL_ROUNDS, 32),
         max_tokens=4096,
     )
     if not outcome.ok or not outcome.text:
-        raise ValueError(outcome.error or "主 Agent 的连续工具调用轮次超过上限，未返回最终答复。")
+        raise ValueError(outcome.error or "主 Agent 的工具调用轮次超过执行保护上限，未返回最终答复。")
     meta = outcome.metadata or {}
     return outcome.text, {
         "tool_rounds": meta.get("tool_rounds", 1),
@@ -7148,6 +8075,7 @@ def _run_codex_cli_main_loop(
     timeout: float | None = None,
     cancel_check=None,
     on_process=None,
+    wb_scheduler=None,
 ) -> tuple[str, dict]:
     external_session_id = str(agent.get("external_session_id") or "")
     with connect() as conn:
@@ -7167,7 +8095,6 @@ def _run_codex_cli_main_loop(
     tool_names = {item["name"] for item in tool_specs}
     last_assistant_id = ""
     last_turn_id = ""
-    rounds = 0
     final_reply = ""
 
     def on_event(event):
@@ -7432,6 +8359,7 @@ def _run_codex_cli_main_loop(
             name,
             json.dumps(arguments, ensure_ascii=False),
             turn_state,
+            wb_scheduler=wb_scheduler,
         )
 
     def next_steer(thread_id: str, turn_id: str) -> dict | None:
@@ -7523,8 +8451,7 @@ def _run_codex_cli_main_loop(
                 mime=str(item.get("mime_type") or ""),
             ))
 
-    while rounds < MAX_TOOL_ROUNDS:
-        rounds += 1
+    for rounds in (1,):
         with connect() as conn:
             developer_instructions = (
                 DEVELOPMENT_RULES
@@ -7533,8 +8460,8 @@ def _run_codex_cli_main_loop(
                 + "\n\n## FlowPilot 协作工具约束\n"
                 + "- 仅使用服务端提供的四个 FlowPilot 动态工具；不要调用内置多 Agent 工具。\n"
                 + "- delegate_task 的 agent_id、Worktree 和权限均由服务端绑定，不能传入覆盖。\n"
-                + "- 子任务写操作在同一个 Worktree 内按 scope 串行执行；结果可能稍后返回，必须用 wait_tasks 或 list_tasks 读取后再整合。\n"
-                + "- 未完成子任务达到容量上限时，先调用 wait_tasks 等待部分子任务完成释放容量，再继续派发；相同子任务不要重复派发。\n"
+                + "- 可写子任务会在独立 Worktree 中执行；派发后可以继续其他工作或先结束当前回合，不必为了回收结果阻塞等待。\n"
+                + "- 完成结果稍后会进入本会话一次；需要当前进度或差异时再调用 wait_tasks、list_tasks，是否继续、返工或整合由你判断。\n"
             )
             route_signature, route_context_text = _codex_route_context(conn)
             env_overrides = _resolve_cli_api_env(conn, agent.get("executor_id") or CODEX_EXECUTOR_ID)
@@ -7575,50 +8502,7 @@ def _run_codex_cli_main_loop(
         external_session_id = str(result.get("external_session_id") or external_session_id)
         last_turn_id = str(result.get("external_turn_id") or last_turn_id)
         final_reply = str(result.get("reply") or "").strip()
-        unread_ids = [
-            task_id for task_id in turn_state["task_ids"]
-            if task_id not in turn_state["observed"]
-        ]
-        if not unread_ids:
-            break
-        if rounds >= MAX_TOOL_ROUNDS:
-            raise ValueError("主 Agent 的连续协作回合超过上限，未整合全部子任务结果。")
-        settled = _wait_for_task_rows(
-            connect,
-            agent["id"],
-            unread_ids,
-            180,
-            cancel_check=cancel_check,
-        )
-        if cancel_check and cancel_check():
-            raise codex_main_agent.MainAgentCancelled("主 Agent 执行已取消。")
-        turn_state["observed"].update(
-            task["id"] for task in settled if task["status"] in ("done", "failed")
-        )
-        turn_state["observed"].update(unread_ids)
-        summary = json.dumps(
-            [_task_result_view(task) for task in settled],
-            ensure_ascii=False,
-        )
-        with connect() as conn:
-            _insert_message(
-                conn,
-                agent["id"],
-                "system",
-                "FlowPilot 已汇总本次派发的子任务进展。",
-                {
-                    "event": "subtask_summary",
-                    "external_session_id": external_session_id,
-                    "external_turn_id": last_turn_id,
-                    "tasks": [_task_result_view(task) for task in settled],
-                },
-            )
-            conn.commit()
-        next_input = (
-            "FlowPilot 已汇总本次派发的子任务进展（系统自动生成）：\n"
-            + summary
-            + "\n这些子任务的结果还没有被你读取。请基于这些结果继续处理，或给出整合后的最终结论；仍在执行的子任务要明确说明。"
-        )
+        break
     if not final_reply:
         raise ValueError("主 Agent 没有返回可见文本。")
     final_metadata = {
@@ -7778,7 +8662,13 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                 with connect() as api_conn:
                     connection, api_key = _resolve_api_executor(api_conn, agent)
                 content, loop_meta = _run_api_main_loop(
-                    connect, agent, connection, api_key, dialogue, message_id,
+                    connect,
+                    agent,
+                    connection,
+                    api_key,
+                    dialogue,
+                    message_id,
+                    wb_scheduler=wb_scheduler,
                 )
                 metadata = {
                     "executor_kind": "api",
@@ -7796,6 +8686,7 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                     timeout=None,
                     cancel_check=is_cancelled,
                     on_process=on_process,
+                    wb_scheduler=wb_scheduler,
                 )
                 metadata = {
                     "executor_kind": "cli",
@@ -7852,16 +8743,6 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                     raise TimeoutError(outcome.error)
                 if not outcome.ok:
                     raise ValueError(outcome.error or f"CLI 主 Agent 执行失败（exit_code={outcome.exit_code}）")
-                if external_tools:
-                    with connect() as cli_conn:
-                        unfinished = cli_conn.execute(
-                            "SELECT 1 FROM wb_main_agent_task WHERE agent_id=? AND turn_message_id=? "
-                            "AND status IN ('queued','running') LIMIT 1", (agent_id, message_id),
-                        ).fetchone()
-                        if unfinished:
-                            reconcile_stale_subtasks(cli_conn, agent_id)
-                            cli_conn.commit()
-                            raise ValueError("CLI 已退出，仍有本轮子任务未完成，请检查子任务后重试。")
                 content = str(outcome.text or "").strip()
                 metadata = {
                     "executor_kind": "cli",
@@ -8316,9 +9197,89 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             return None
         return lambda: drain_turns(agent_id)
 
+    def ensure_parent_continuation(agent_id: str) -> bool:
+        queue_id = ""
+        repository_id = "main-agent"
+        requirement_title = ""
+        with turn_lock_for(agent_id), connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM wb_main_agent WHERE id=?",
+                (agent_id,),
+            ).fetchone()
+            if not row:
+                return False
+            row = _reconcile_main_agent_queue_state(conn, row, wb_scheduler)
+            agent = dict(row)
+            if (
+                agent.get("archived_at")
+                or not agent.get("executor_kind")
+                or not agent.get("executor_id")
+                or agent.get("status") in ("queued", "running")
+                or agent.get("run_status") == "cancelling"
+            ):
+                return False
+            active_queue_id = str(agent.get("queue_id") or "")
+            if (
+                active_queue_id
+                and hasattr(wb_scheduler, "is_queue_active")
+                and wb_scheduler.is_queue_active(active_queue_id)
+            ):
+                return False
+            if not followups.pending_messages(conn, agent_id):
+                return False
+            try:
+                context = json.loads(str(agent.get("context_json") or "{}"))
+            except (TypeError, json.JSONDecodeError):
+                context = {}
+            if isinstance(context, dict) and context.get("released_at"):
+                return False
+            repository_id = str(agent.get("repository_id") or "main-agent")
+            requirement_title = str(agent.get("requirement_title") or "")
+            queue_id = scheduler_module.new_queue_id()
+            updated = conn.execute(
+                """
+                UPDATE wb_main_agent
+                SET status='queued', run_status='queued', run_started='', run_finished='',
+                    external_turn_id='', last_error='', queue_id=?, updated=?
+                WHERE id=? AND archived_at='' AND status NOT IN ('queued','running')
+                """,
+                (queue_id, now(), agent_id),
+            )
+            if updated.rowcount != 1:
+                conn.rollback()
+                return False
+            conn.commit()
+        try:
+            wb_scheduler.enqueue(
+                kind="main_agent",
+                item_id=agent_id,
+                repository_id=repository_id,
+                runner=lambda: drain_turns(agent_id),
+                queue_id=queue_id,
+                attempt_id="",
+                exclusive_write=False,
+                request_id=f"continue-{queue_id}",
+                summary=f"主 Agent 继续会话：{requirement_title or agent_id}",
+            )
+        except Exception as exc:
+            error = _redact(str(exc) or exc.__class__.__name__)
+            with connect() as conn:
+                conn.execute(
+                    """
+                    UPDATE wb_main_agent
+                    SET status='waiting', run_status='idle', last_error=?, queue_id='', updated=?
+                    WHERE id=? AND queue_id=?
+                    """,
+                    (error, now(), agent_id, queue_id),
+                )
+                conn.commit()
+            return False
+        return True
+
+    setattr(wb_scheduler, "_flowpilot_parent_continuation", ensure_parent_continuation)
+
     with connect() as conn:
         init_tables(conn)
-        _TASK_GATE.configure(_max_concurrent_subtasks(conn))
         interrupted = conn.execute(
             "SELECT id FROM wb_main_agent WHERE status IN ('queued','running')"
         ).fetchall()
@@ -8328,22 +9289,56 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                 "UPDATE wb_main_agent_user_input SET status='expired' WHERE status='pending'"
             )
         conn.commit()
-    if hasattr(wb_scheduler, "set_terminal_callback"):
-        wb_scheduler.set_terminal_callback(sync_terminal_from_queue)
-    elif hasattr(wb_scheduler, "add_terminal_listener"):
+    if hasattr(wb_scheduler, "add_terminal_listener"):
         def on_queue_terminal(queue_row):
+            kind = str(queue_row.get("kind") or "")
+            item_id = str(queue_row.get("item_id") or "")
+            queue_status = str(queue_row.get("status") or "")
+            if kind == "main_agent_subtask" and queue_status in QUEUE_TERMINAL_STATUSES:
+                changed = 0
+                failed_agent_id = ""
+                with connect() as conn:
+                    changed = _sync_subtask_from_queue(
+                        conn,
+                        item_id,
+                        queue_status,
+                        str(queue_row.get("error") or ""),
+                    )
+                    if changed:
+                        task_row = conn.execute(
+                            "SELECT agent_id, status FROM wb_main_agent_task WHERE id=?",
+                            (item_id,),
+                        ).fetchone()
+                        if task_row and task_row["status"] == "failed":
+                            failed_agent_id = str(task_row["agent_id"] or "")
+                    conn.commit()
+                if failed_agent_id:
+                    _schedule_parent_continuation(wb_scheduler, failed_agent_id)
+                return
             sync_terminal_from_queue(
-                str(queue_row.get("kind") or ""),
-                str(queue_row.get("item_id") or ""),
+                kind,
+                item_id,
                 str(queue_row.get("id") or ""),
-                str(queue_row.get("status") or ""),
+                queue_status,
                 str(queue_row.get("error") or ""),
             )
+            if kind == "main_agent" and queue_status == "completed":
+                ensure_parent_continuation(item_id)
 
         wb_scheduler.add_terminal_listener(on_queue_terminal)
+    elif hasattr(wb_scheduler, "set_terminal_callback"):
+        wb_scheduler.set_terminal_callback(sync_terminal_from_queue)
     register_resolver = getattr(wb_scheduler, "register_runner_resolver", None)
     if callable(register_resolver):
         register_resolver("main_agent", resolve_main_agent_runner)
+
+    _recover_subtask_queue(connect, wb_scheduler)
+    with connect() as conn:
+        pending_agents = conn.execute(
+            "SELECT DISTINCT agent_id FROM wb_main_agent_followup ORDER BY agent_id"
+        ).fetchall()
+    for row in pending_agents:
+        ensure_parent_continuation(str(row["agent_id"]))
 
     @router.get("/main-agent-rules")
     def get_main_agent_rules():
@@ -8396,10 +9391,8 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
         if (
             payload.modules is None
             and payload.delegation_rules is None
-            and payload.max_unfinished_tasks is None
-            and payload.max_concurrent_subtasks is None
         ):
-            raise HTTPException(422, "请提交全局约束模块、旧版派活规则、并发或未完成子任务上限。")
+            raise HTTPException(422, "请提交全局约束模块或旧版派活规则。")
         modules = None
         if payload.modules is not None:
             raw_modules = [item.model_dump() for item in payload.modules]
@@ -8416,8 +9409,7 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
             modules = _load_delegation_modules(raw_rules)
         with connect() as conn:
             row = conn.execute(
-                "SELECT delegation_rules, max_unfinished_tasks, max_concurrent_subtasks "
-                "FROM wb_main_agent_settings WHERE id=1"
+                "SELECT delegation_rules FROM wb_main_agent_settings WHERE id=1"
             ).fetchone()
             if modules is None:
                 modules = (
@@ -8425,35 +9417,18 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                     if row
                     else _default_delegation_modules()
                 )
-            if payload.max_unfinished_tasks is not None:
-                limit = int(payload.max_unfinished_tasks)
-            elif row is not None:
-                limit = _normalized_max_unfinished_tasks(row["max_unfinished_tasks"])
-            else:
-                limit = DEFAULT_MAX_UNFINISHED_TASKS
-            if payload.max_concurrent_subtasks is not None:
-                concurrent_limit = int(payload.max_concurrent_subtasks)
-            elif row is not None:
-                concurrent_limit = _normalized_max_concurrent_subtasks(row["max_concurrent_subtasks"])
-            else:
-                concurrent_limit = DEFAULT_MAX_CONCURRENT_SUBTASKS
             encoded = _encoded_delegation_modules(modules)
             conn.execute(
                 """
-                INSERT INTO wb_main_agent_settings(
-                    id,delegation_rules,max_unfinished_tasks,max_concurrent_subtasks,updated
-                )
-                VALUES(1,?,?,?,?)
+                INSERT INTO wb_main_agent_settings(id,delegation_rules,updated)
+                VALUES(1,?,?)
                 ON CONFLICT(id) DO UPDATE SET
                     delegation_rules=excluded.delegation_rules,
-                    max_unfinished_tasks=excluded.max_unfinished_tasks,
-                    max_concurrent_subtasks=excluded.max_concurrent_subtasks,
                     updated=excluded.updated
                 """,
-                (encoded, limit, concurrent_limit, now()),
+                (encoded, now()),
             )
             conn.commit()
-            _TASK_GATE.configure(concurrent_limit)
             return _delegation_settings(conn)
 
     @router.put("/main-agent-routes/{task_type}")
@@ -10356,15 +11331,19 @@ def register(router: APIRouter, connect, database: str, wb_scheduler):
                 if agent["run_status"] == "cancelling" or (busy and wb_scheduler.is_cancelled(agent["queue_id"])):
                     raise HTTPException(409, "主 Agent 正在取消执行，请稍后发送。")
                 if not busy:
-                    uncertain = conn.execute(
-                        """
-                        SELECT id, status, pid FROM wb_queue
-                        WHERE kind='main_agent' AND item_id=?
-                          AND status IN ('uncertain', 'cancel_uncertain')
-                        ORDER BY created DESC LIMIT 1
-                        """,
-                        (agent_id,),
-                    ).fetchone()
+                    uncertain = (
+                        conn.execute(
+                            """
+                            SELECT id, status, pid FROM wb_queue
+                            WHERE kind='main_agent' AND item_id=?
+                              AND status IN ('uncertain', 'cancel_uncertain')
+                            ORDER BY created DESC LIMIT 1
+                            """,
+                            (agent_id,),
+                        ).fetchone()
+                        if _queue_table_exists(conn)
+                        else None
+                    )
                     if uncertain is not None:
                         raise HTTPException(
                             409,

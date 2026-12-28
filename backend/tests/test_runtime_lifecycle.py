@@ -362,6 +362,56 @@ def test_scheduler_shutdown_terminates_children_and_releases_queue_rows(tmp_path
         workers.shutdown(wait=False, cancel_futures=True)
 
 
+def test_scheduler_shutdown_keeps_unstarted_queue_rows(tmp_path):
+    db_path = tmp_path / "shutdown-queued.sqlite3"
+    workers = ThreadPoolExecutor(max_workers=2)
+    sch = scheduler.WorkbenchScheduler(db_path, workers, lease="shutdown_queued")
+    sch.set_config(1)
+    started = threading.Event()
+    release = threading.Event()
+
+    def runner():
+        started.set()
+        release.wait(20)
+
+    first = sch.enqueue(
+        kind="main_agent",
+        item_id="agent_running",
+        repository_id="repo_one",
+        runner=runner,
+        exclusive_write=True,
+    )
+    try:
+        assert started.wait(8)
+        queued = sch.enqueue(
+            kind="main_agent_subtask",
+            item_id="task_waiting",
+            repository_id="repo_two",
+            runner=lambda: None,
+        )
+        with sqlite3.connect(db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(
+                "SELECT status FROM wb_queue WHERE id=?", (queued["id"],),
+            ).fetchone()
+        assert row["status"] == "queued"
+
+        assert sch.shutdown(timeout=1.0) is True
+        with sqlite3.connect(db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            running_row = conn.execute(
+                "SELECT status FROM wb_queue WHERE id=?", (first["id"],),
+            ).fetchone()
+            queued_row = conn.execute(
+                "SELECT status FROM wb_queue WHERE id=?", (queued["id"],),
+            ).fetchone()
+        assert running_row["status"] in ("interrupted", "cancelled")
+        assert queued_row["status"] == "queued"
+    finally:
+        release.set()
+        workers.shutdown(wait=False, cancel_futures=True)
+
+
 def test_app_lifespan_shutdown_kills_running_scheduler_child(tmp_path):
     db_path = tmp_path / "lifespan.sqlite3"
     app = create_app(db_path)

@@ -173,6 +173,17 @@ class WorkbenchScheduler:
             if listener not in self._terminal_listeners:
                 self._terminal_listeners.append(listener)
 
+    def register_runner_resolver(
+        self,
+        kind: str,
+        resolver: Callable[[dict], Callable[[], None] | None],
+    ):
+        """Recreate a persisted queued runner after a service restart."""
+        if not kind or not callable(resolver):
+            return
+        with self._lock:
+            self._runner_resolvers[str(kind)] = resolver
+
     def set_terminal_callback(self, callback: Callable[..., None] | None):
         with self._lock:
             self._terminal_callback = callback
@@ -871,7 +882,7 @@ class WorkbenchScheduler:
                             WHERE id=? AND status NOT IN (
                                 'completed','failed','timeout','cancelled',
                                 'stopped_dispatch','interrupted','uncertain',
-                                'cancel_uncertain'
+                                'cancel_uncertain','queued'
                             )
                             """,
                             (interrupted_error, now_str, row["id"]),

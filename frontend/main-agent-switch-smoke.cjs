@@ -96,7 +96,7 @@ async function mockMainAgentApi(page) {
         candidates: {},
         routes: [routeFixture],
         tools: [],
-        settings: {modules: [], max_unfinished_tasks: 16},
+        settings: {modules: []},
       })
     }
     if (path === '/scheduler/config') return json({max_concurrency: 4})

@@ -11,11 +11,12 @@ export function MainAgentNode({ data }) {
   const branchName = agent?.branch || agent?.branch_name || agent?.worktree_name || '';
   const tone = stateInfo?.tone || 'idle';
   const total = subtaskStats?.total || 0;
+  const queued = subtaskStats?.queued || 0;
   const running = subtaskStats?.running || 0;
   const done = subtaskStats?.done || 0;
   const subtaskSummary = focused
-    ? `子任务 ${total} · 运行 ${running}${conflictCount > 0 ? ` · 冲突 ${conflictCount}` : ''}`
-    : `子任务 ${total}${running ? ` · 运行 ${running}` : ''}${done ? ` · 完成 ${done}` : ''}${conflictCount > 0 ? ` · 冲突 ${conflictCount}` : ''}`;
+    ? `子任务 ${total} · 执行 ${running} · 排队 ${queued}${conflictCount > 0 ? ` · 冲突 ${conflictCount}` : ''}`
+    : `子任务 ${total}${running ? ` · 执行 ${running}` : ''}${queued ? ` · 排队 ${queued}` : ''}${done ? ` · 已返回 ${done}` : ''}${conflictCount > 0 ? ` · 冲突 ${conflictCount}` : ''}`;
 
   return (
     <div className={`flow-node fw-main-agent-node ${focused ? 'focused' : ''} ${isCurrent ? 'is-current' : ''} ${tone}`}>
@@ -50,14 +51,6 @@ export function MainAgentNode({ data }) {
               >
                 进入对话
               </button>
-              <button
-                type="button"
-                className="fw-mini-btn"
-                onClick={(e) => { e.stopPropagation(); data.onOpenDetail && data.onOpenDetail(agent, 'main'); }}
-                title="详情"
-              >
-                详情
-              </button>
             </div>
           </div>
         ) : (
@@ -66,15 +59,11 @@ export function MainAgentNode({ data }) {
             <div className="fw-right-actions">
               <button
                 type="button"
-                className="fw-icon-btn"
-                onClick={(e) => { e.stopPropagation(); data.onOpenDetail && data.onOpenDetail(agent, 'main'); }}
-                aria-label="查看详情"
-                title="查看详情"
+                className="fw-mini-btn"
+                onClick={(e) => { e.stopPropagation(); data.onOpenConversation && data.onOpenConversation(agent); }}
+                title="进入对应会话"
               >
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                  <circle cx="12" cy="12" r="3" />
-                  <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.1-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.55-1.1 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34h.08a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87v.08a1.7 1.7 0 0 0 1.55 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1Z" />
-                </svg>
+                进入会话
               </button>
               <span className="fw-expand-hint" title={expandedAll ? '点击聚焦此组' : '展开流程'}>
                 {expandedAll ? '聚焦此组' : '展开'}
@@ -89,16 +78,14 @@ export function MainAgentNode({ data }) {
 }
 
 export function SubAgentNode({ data }) {
-  const { task, stateInfo, parentAgent } = data || {};
+  const { task, stateInfo } = data || {};
   const taskTitle = task?.title || task?.name || task?.instruction || '子任务';
   const typeLabel = subtaskTypeLabel(task);
-  const instruction = task?.instruction || task?.prompt || task?.description || '';
-  const errorMsg = task?.error || task?.last_error || '';
   const subMeta = task?.executor_name || task?.model ? [task?.executor_name, task?.model].filter(Boolean).join(' · ') : '';
   const tone = stateInfo?.tone || 'idle';
 
   return (
-    <div className={`flow-node fw-sub-agent-node ${tone} ${errorMsg ? 'has-error' : ''}`}>
+    <div className={`flow-node fw-sub-agent-node ${tone}`}>
       <Handle type="target" position={Position.Top} className="fw-handle" />
       <div className="fw-node-header">
         <div className={`fw-node-status ${tone}`}>
@@ -118,16 +105,8 @@ export function SubAgentNode({ data }) {
         </div>
       )}
 
-      {instruction && <div className="fw-node-desc" title={instruction}>{instruction}</div>}
-
-      {errorMsg && (
-        <div className="fw-node-error">
-          <span className="err-txt" title={errorMsg}>错误：{errorMsg}</span>
-        </div>
-      )}
-
       <div className="fw-rf-foot">
-        <span className="fw-click-hint">点击查看详情</span>
+        <span className="fw-click-hint">点击进入对应会话</span>
       </div>
       <Handle type="source" position={Position.Bottom} className="fw-handle" />
     </div>

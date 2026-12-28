@@ -831,13 +831,11 @@ test('执行器规则如实展示 MCP 子任务协作能力', () => {
   assert.match(source, /item\.collaboration_capability \|\| \(item\.can_delegate \? '支持 FlowPilot 协作工具' : '不支持 MCP 协作工具'\)/)
 })
 
-test('全局硬约束可配置未完成子任务上限', () => {
+test('全局硬约束不再暴露已失效的容量上限', () => {
   const source = readFileSync(new URL('./dist/main-agent-rules.js', import.meta.url), 'utf8')
-  const css = readFileSync(new URL('./dist/main-agent-rules.css', import.meta.url), 'utf8')
-  assert.match(source, /未完成子任务上限/)
-  assert.match(source, /max_unfinished_tasks/)
-  assert.match(source, /执行中与排队中合计/)
-  assert.match(css, /\.mar-capacity-input/)
+  assert.doesNotMatch(source, /未完成子任务上限/)
+  assert.doesNotMatch(source, /max_unfinished_tasks/)
+  assert.doesNotMatch(source, /执行中与排队中合计/)
 })
 
 test('主 Agent 同步 CLI 提问选项并支持一键回答', () => {
@@ -1109,6 +1107,7 @@ test('主 Agent 切换协作工作台后保留当前视图与左侧会话入口'
 test('协作工作台首屏加载、跨挂载缓存和列表一次取齐任务', () => {
   const source = readFileSync(new URL('./dist/main-agents.js', import.meta.url), 'utf8')
   const collabIndex = readFileSync(new URL('./collab-flow/index.jsx', import.meta.url), 'utf8')
+  const collabLayout = readFileSync(new URL('./collab-flow/layout.js', import.meta.url), 'utf8')
   const css = readFileSync(new URL('./dist/main-agents.css', import.meta.url), 'utf8')
   const collabCss = readFileSync(new URL('./collab-flow/styles.css', import.meta.url), 'utf8')
   const viewSource = source.slice(
@@ -1131,7 +1130,8 @@ test('协作工作台首屏加载、跨挂载缓存和列表一次取齐任务',
   assert.match(collabIndex, /cf-loading-card/)
   assert.match(collabIndex, /cf-sync-chip/)
   assert.match(collabIndex, /正在加载协作工作台…/)
-  assert.match(collabIndex, /a\.context_packet\?\.tasks[\s\S]*a\.tasks/)
+  assert.match(collabLayout, /export function tasksOf/)
+  assert.match(collabLayout, /agent\?\.context_packet\?\.tasks \?\? agent\?\.tasks/)
   assert.match(collabIndex, /if \(firstFit\)\s*\{[\s\S]*fitCanvas\(0\)/)
 
   assert.match(css, /\.ma-collab-loading-card/)

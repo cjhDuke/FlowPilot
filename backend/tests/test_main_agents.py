@@ -674,9 +674,7 @@ def test_main_agent_delegates_subtask_dynamically_and_injects_ledger(tmp_path, m
         if index == 1:
             arguments = {
                 "title": "拆解实施步骤",
-                "task_type": "requirement_planning",
-                "instruction": "根据父需求给出两步实施计划。",
-                "scope": "只读",
+                "instruction": "只读查看现状，并根据父需求给出两步实施计划。",
             }
             emit({
                 "type": "tool_call",
@@ -701,7 +699,8 @@ def test_main_agent_delegates_subtask_dynamically_and_injects_ledger(tmp_path, m
             })
             reply = "先给出初步计划，等待子 Agent。"
         else:
-            assert "FlowPilot 已汇总本次派发的子任务进展" in kwargs["user_input"]
+            assert "执行器已返回" in kwargs["user_input"]
+            assert "只列 FlowPilot 已观察到的执行事实" in kwargs["user_input"]
             assert "子 Agent 结论：方案拆成两步，先补测试。" in kwargs["user_input"]
             reply = "最终答复：已整合子 Agent 的结论。"
         emit({
@@ -744,9 +743,19 @@ def test_main_agent_delegates_subtask_dynamically_and_injects_ledger(tmp_path, m
         for event in result_events
     )
     assert timeline["task_states"][task["id"]]["status"] == "done"
+    assert timeline["task_states"][task["id"]]["status_label"] == "执行器已返回"
     assert timeline["task_states"][task["id"]]["title"] == "拆解实施步骤"
     assert timeline["task_states"][task["id"]]["task_type"] == "requirement_planning"
     assert timeline["task_states"][task["id"]]["task_title"] == "需求规划与拆解"
+    assert task["scope"] == ""
+    assert task["status_label"] == "执行器已返回"
+    facts = task["execution_facts"]
+    assert facts["workspace_changed"] is False
+    assert facts["workspace_isolated"] is False
+    assert facts["workspace_path"] == str(worktree)
+    assert child_calls[0]["cwd"] == str(worktree)
+    assert child_calls[0]["mode"] == "readonly"
+    assert child_calls[0]["model"] == "reviewer-model"
     with client.app.state.connect() as conn:
         conn.executemany(
             "INSERT INTO wb_main_agent_event(id,agent_id,task_id,kind,created) VALUES(?,?,?,?,?)",
@@ -773,7 +782,12 @@ def test_main_agent_delegates_subtask_dynamically_and_injects_ledger(tmp_path, m
     assert task["executor_kind"] == "cli"
     assert task["model"] == "reviewer-model"
     assert "方案拆成两步" in task["result"]
-    assert assistant["metadata"]["delegated_task_ids"] == [task["id"]]
+    notices = [
+        item for item in detail["messages"]
+        if item["metadata"].get("event") == "subtask_result"
+        and item["metadata"].get("task_id") == task["id"]
+    ]
+    assert len(notices) == 1
     assert len(child_calls) == 1
     assert child_calls[0]["executor"] == "child-cli"
     assert child_calls[0]["mode"] == "readonly"
@@ -783,10 +797,10 @@ def test_main_agent_delegates_subtask_dynamically_and_injects_ledger(tmp_path, m
     assert "禁止运行命令" in child_calls[0]["prompt"]
     assert "主动调用 delegate_task" not in child_calls[0]["prompt"]
     assert "自动派发方式" in main_calls[0]["developer_instructions"]
-    assert "任务路由只用于给主 Agent 派发的子任务选择执行器" in main_calls[0]["developer_instructions"]
+    assert "任务路由只给主 Agent 提供可选的执行器选择提示" in main_calls[0]["developer_instructions"]
     assert "子任务拆分与整合约束" in main_calls[0]["developer_instructions"]
     assert "可独立交付的功能切片" in main_calls[0]["developer_instructions"]
-    assert "子任务写操作在同一个 Worktree 内按 scope 串行执行" in main_calls[0]["developer_instructions"]
+    assert "可写子任务使用独立 Worktree" in main_calls[0]["developer_instructions"]
     assert {"delegate_task", "wait_tasks", "list_tasks", "update_context_notes"}.issubset(
         set(main_calls[0]["tools"])
     )
@@ -912,7 +926,12 @@ def test_running_subtask_streams_tool_progress_before_completion(tmp_path, monke
         worker.join(timeout=10)
         final = client.get(path).json()
         assert final["task"]["status"] == "done"
-        assert final["events"][-1]["kind"] == "text"
+        assert any(
+            event["kind"] == "text" and "完成" in str(event.get("detail") or "")
+            for event in final["events"]
+        )
+        assert final["events"][-1]["kind"] == "progress"
+        assert final["events"][-1]["data"].get("status") == "done"
     finally:
         release.set()
         worker.join(timeout=10)
@@ -956,7 +975,7 @@ def test_research_reuses_only_identical_dispatch_in_current_turn(tmp_path, monke
         main_agents._release_active_subtask("b")
 
 
-def test_research_summary_waits_for_all_results_and_preserves_failures(monkeypatch):
+def test_wait_tasks_returns_facts_without_auto_summary(monkeypatch):
     state = {"task_ids": ["a", "b"], "observed": set()}
     rows = [
         {"id": "a", "title": "前端", "task_type": "code_research", "status": "done", "result": "app.jsx:79"},
@@ -969,13 +988,17 @@ def test_research_summary_waits_for_all_results_and_preserves_failures(monkeypat
         return main_agents._execute_tool(None, {"id": "main"}, "turn", "wait_tasks",
                                          json.dumps({"task_ids": ids}), state)
 
-    assert "next" not in wait("a")
+    first = wait("a")
+    assert first["pending"] == []
+    assert "不代表目标已验证通过" in first["next"]
+    assert "600 字" not in first["next"]
     pending = wait(None, None)
     assert [task["task_id"] for task in pending["tasks"]] == ["a", "b"]
     assert pending["pending"] == ["b"] and "next" not in pending
     rows[1].update(status="failed", error="读取超时")
     result = wait("a", "b")
-    assert "600 字" in result["next"]
+    assert "不代表目标已验证通过" in result["next"]
+    assert "600 字" not in result["next"]
     assert result["tasks"][0]["result"] == "app.jsx:79"
     assert result["tasks"][0]["task_type"] == "code_research"
     assert result["tasks"][0]["task_title"] == "代码调研"
@@ -983,26 +1006,44 @@ def test_research_summary_waits_for_all_results_and_preserves_failures(monkeypat
     assert result["tasks"][1]["error"] == "读取超时"
     rows[1].update(task_type="implementation_general")
     updated = wait("a", "b")
-    assert "next" not in updated
+    assert "不代表目标已验证通过" in updated["next"]
     assert updated["tasks"][1]["task_title"] == "后端 / 通用实现"
 
 
-def test_code_subtask_requires_explicit_feature_scope(tmp_path):
+def test_code_subtask_without_explicit_scope_is_accepted(tmp_path, monkeypatch):
     client, _ = service(tmp_path)
+    root, worktree, branch = repo_with_worktree(tmp_path)
+    requirement_id = insert_claimed_requirement(client, root, worktree, branch)
+    agent = client.post(f"{WORKBENCH}/main-agents/from-requirement/{requirement_id}").json()
+    monkeypatch.setattr(
+        cli_agents,
+        "list_agents",
+        lambda conn=None, probe_versions=False, refresh_models=False: codex_cli_agents(),
+    )
+    saved = client.put(
+        f"{WORKBENCH}/main-agent-rules/cli/codex",
+        json={
+            "enabled": True,
+            "source": "OpenAI",
+            "billing": "membership",
+            "main_mode": "code",
+        },
+    )
+    assert saved.status_code == 200, saved.text
     with client.app.state.connect() as conn:
         result = main_agents._create_subtask(
             conn,
-            {"id": "agent-1"},
+            dict(agent),
             "message-1",
             {
                 "title": "实现一个功能",
-                "task_type": "implementation_general",
-                "instruction": "实现该功能。",
+                "instruction": "在该功能涉及的文件中完成实现并补充测试。",
             },
         )
-    assert result["ok"] is False
-    assert "功能切片" in result["error"]
-    assert "scope" in result["error"]
+    assert result["ok"] is True, result
+    assert result["status"] == "queued"
+    assert result["permission"] == "code"
+    assert result["task_type"] == "implementation_general"
 
 
 def test_dsh_subtask_runs_with_readonly_and_write_permissions(tmp_path, monkeypatch):
@@ -1264,108 +1305,22 @@ def test_delegation_rules_are_stored_as_modules(tmp_path):
     assert reloaded["modules"] == settings["modules"]
 
 
-def test_unfinished_subtask_capacity_setting_default_and_update(tmp_path):
+def test_unfinished_subtask_capacity_setting_is_ignored(tmp_path):
     client, _ = service(tmp_path)
     settings = client.get(f"{WORKBENCH}/main-agent-rules").json()["settings"]
-    assert settings["max_unfinished_tasks"] == main_agents.DEFAULT_MAX_UNFINISHED_TASKS == 16
-
-    saved = client.put(
+    assert "max_unfinished_tasks" not in settings
+    assert "max_concurrent_subtasks" not in settings
+    legacy = client.put(
         f"{WORKBENCH}/main-agent-rules/settings",
-        json={"max_unfinished_tasks": 24},
+        json={
+            "modules": [{"id": "workspace_scope", "enabled": True}],
+            "max_unfinished_tasks": 24,
+            "max_concurrent_subtasks": 6,
+        },
     )
-    assert saved.status_code == 200, saved.text
-    assert saved.json()["max_unfinished_tasks"] == 24
-    assert saved.json()["modules"]
-
-    modules_saved = client.put(
-        f"{WORKBENCH}/main-agent-rules/settings",
-        json={"modules": [{"id": "workspace_scope", "enabled": True}]},
-    )
-    assert modules_saved.status_code == 200, modules_saved.text
-    assert modules_saved.json()["max_unfinished_tasks"] == 24
-    assert client.get(f"{WORKBENCH}/main-agent-rules").json()["settings"]["max_unfinished_tasks"] == 24
-
-    assert client.put(
-        f"{WORKBENCH}/main-agent-rules/settings",
-        json={"max_unfinished_tasks": 0},
-    ).status_code == 422
-    assert client.put(
-        f"{WORKBENCH}/main-agent-rules/settings",
-        json={"max_unfinished_tasks": main_agents.MAX_UNFINISHED_TASKS + 1},
-    ).status_code == 422
-
-
-def test_subtask_execution_concurrency_setting_default_and_update(tmp_path):
-    client, _ = service(tmp_path)
-    try:
-        settings = client.get(f"{WORKBENCH}/main-agent-rules").json()["settings"]
-        assert (
-            settings["max_concurrent_subtasks"]
-            == main_agents.DEFAULT_MAX_CONCURRENT_SUBTASKS
-            == 4
-        )
-
-        saved = client.put(
-            f"{WORKBENCH}/main-agent-rules/settings",
-            json={"max_concurrent_subtasks": 6},
-        )
-        assert saved.status_code == 200, saved.text
-        assert saved.json()["max_concurrent_subtasks"] == 6
-        assert saved.json()["modules"]
-        assert main_agents._TASK_GATE.limit == 6
-
-        modules_saved = client.put(
-            f"{WORKBENCH}/main-agent-rules/settings",
-            json={"modules": [{"id": "workspace_scope", "enabled": True}]},
-        )
-        assert modules_saved.status_code == 200, modules_saved.text
-        assert modules_saved.json()["max_concurrent_subtasks"] == 6
-        assert (
-            client.get(f"{WORKBENCH}/main-agent-rules").json()["settings"][
-                "max_concurrent_subtasks"
-            ]
-            == 6
-        )
-
-        assert client.put(
-            f"{WORKBENCH}/main-agent-rules/settings",
-            json={"max_concurrent_subtasks": 0},
-        ).status_code == 422
-        assert client.put(
-            f"{WORKBENCH}/main-agent-rules/settings",
-            json={"max_concurrent_subtasks": main_agents.MAX_CONCURRENT_SUBTASKS + 1},
-        ).status_code == 422
-    finally:
-        main_agents._TASK_GATE.configure(main_agents.DEFAULT_MAX_CONCURRENT_SUBTASKS)
-
-
-def test_resizable_task_gate_applies_updated_limit_to_waiting_work():
-    gate = main_agents._ResizableTaskGate(1)
-    first_started = threading.Event()
-    second_started = threading.Event()
-    release = threading.Event()
-
-    def worker(started):
-        with gate:
-            started.set()
-            release.wait(2)
-
-    first = threading.Thread(target=worker, args=(first_started,))
-    second = threading.Thread(target=worker, args=(second_started,))
-    try:
-        first.start()
-        assert first_started.wait(1)
-        second.start()
-        sleep(0.05)
-        assert not second_started.is_set()
-        gate.configure(2)
-        assert second_started.wait(1)
-    finally:
-        release.set()
-        if first.ident is not None:
-            first.join(2)
-        if second.ident is not None:
-            second.join(2)
+    assert legacy.status_code == 200, legacy.text
+    assert "max_unfinished_tasks" not in legacy.json()
+    assert "max_concurrent_subtasks" not in legacy.json()
 
 
 def test_task_routes_filter_hard_conditions_and_keep_fallback_order(tmp_path, monkeypatch):
@@ -2736,7 +2691,6 @@ def test_codex_cli_main_agent_routes_subtasks_and_syncs_conversation(tmp_path, m
                 "title": "实现会话同步",
                 "task_type": "implementation_general",
                 "instruction": "实现并验证 Codex 主 Agent 的协作流程。",
-                "scope": "仅修改 backend/main_agents.py 与相关测试",
             }
             emit({
                 "type": "tool_call",
@@ -2761,6 +2715,8 @@ def test_codex_cli_main_agent_routes_subtasks_and_syncs_conversation(tmp_path, m
             })
             reply = "已派发实现子任务。"
         elif index == 2:
+            assert "执行器已返回" in kwargs["user_input"]
+            assert "工作区变化：未观察到文件变化" in kwargs["user_input"]
             assert "CLI 子任务真实结果" in kwargs["user_input"]
             reply = "最终整合完成：已读取子 Agent 的真实结果。"
         else:
@@ -2802,11 +2758,20 @@ def test_codex_cli_main_agent_routes_subtasks_and_syncs_conversation(tmp_path, m
     task = detail["context_packet"]["tasks"][0]
     assert task["status"] == "done"
     assert task["executor_id"] == "child-cli"
-    assert task["scope"] == "仅修改 backend/main_agents.py 与相关测试"
+    assert task["scope"] == ""
+    assert task["status_label"] == "执行器已返回"
     assert "CLI 子任务真实结果" in task["result"]
     assert child_calls[0]["executor"] == "child-cli"
     assert child_calls[0]["mode"] == "code"
-    assert child_calls[0]["cwd"] == str(worktree)
+    isolated_workspace = Path(child_calls[0]["cwd"])
+    assert isolated_workspace.is_dir()
+    assert isolated_workspace != worktree
+    assert (isolated_workspace / ".git").exists()
+    facts = task["execution_facts"]
+    assert facts["workspace_changed"] is False
+    assert facts["workspace_isolated"] is True
+    assert facts["exit_code"] == 0
+    assert facts["workspace_path"] == str(isolated_workspace)
 
     messages = detail["messages"]
     assert any(
@@ -2819,19 +2784,21 @@ def test_codex_cli_main_agent_routes_subtasks_and_syncs_conversation(tmp_path, m
         and item["metadata"].get("success") is True
         for item in messages
     )
-    assert any(
-        item["metadata"].get("event") == "subtask_status"
-        and item["metadata"].get("status") == "done"
-        for item in messages
-    )
-    assert any(
+    result_notices = [
+        item for item in messages
+        if item["metadata"].get("event") == "subtask_result"
+        and item["metadata"].get("task_id") == task["id"]
+    ]
+    assert len(result_notices) == 1
+    assert result_notices[0]["role"] == "user"
+    assert "执行器已返回" in result_notices[0]["content"]
+    assert not any(
         item["metadata"].get("event") == "subtask_summary"
         for item in messages
     )
     assistant = [item for item in messages if item["role"] == "assistant"][-1]
     assert assistant["content"] == "最终整合完成：已读取子 Agent 的真实结果。"
     assert assistant["metadata"]["external_session_id"] == "codex-session-1"
-    assert assistant["metadata"]["delegated_task_ids"] == [task["id"]]
     assert all(
         item["metadata"].get("event") != "reasoning"
         for item in messages
@@ -2847,6 +2814,11 @@ def test_codex_cli_main_agent_routes_subtasks_and_syncs_conversation(tmp_path, m
     assert turn_calls[2]["external_session_id"] == "codex-session-1"
     assert turn_calls[2]["application_context"] is None
     assert turn_calls[2]["user_input"] == "继续整合。"
+    assert sum(
+        1 for item in detail["messages"]
+        if item["metadata"].get("event") == "subtask_result"
+        and item["metadata"].get("task_id") == task["id"]
+    ) == 1
     for turn in turn_calls:
         assert "你是本轮主 Agent" in turn["developer_instructions"]
         instructions = turn["developer_instructions"]
@@ -2911,7 +2883,7 @@ def test_codex_cli_main_agent_routes_subtasks_and_syncs_conversation(tmp_path, m
         guidance = context.get("flowpilot_dispatch", "")
         assert bool(guidance) is dispatch
         if dispatch:
-            assert "首轮先用 FlowPilot delegate_task" in guidance
+            assert "用 FlowPilot delegate_task 分别派发" in guidance
             assert "用户限制和路由硬条件优先" in guidance
             assert "立即" not in guidance
 
@@ -3104,8 +3076,9 @@ def test_main_agent_sessions_can_be_archived_restored_and_deleted_without_resync
         conn.execute(
             """
             INSERT INTO wb_main_agent_task(
-                id,agent_id,title,task_type,instruction,executor_kind,executor_id,created,updated
-            ) VALUES(?,?,?,?,?,?,?,?,?)
+                    id,agent_id,title,task_type,instruction,executor_kind,executor_id,
+                    status,created,updated
+                ) VALUES(?,?,?,?,?,?,?,'done',?,?)
             """,
             (
                 "manage-task", agent["id"], "测试子任务", "testing", "验证会话管理",
@@ -3264,8 +3237,8 @@ def test_cli_presets_keep_independent_model_effort_source_and_route(tmp_path, mo
     monkeypatch.setattr(codex_main_agent, "run_turn", run_preset_turn)
     sent = client.post(f"{WORKBENCH}/main-agents/{agent['id']}/messages", json={"content":"test preset model routing"})
     assert sent.status_code == 202, sent.text
-    wait_for_main_agent(client, agent["id"], replies=1)
-    assert codex_calls == [("gpt-5.4", "high")]
+    wait_for_main_agent(client, agent["id"], replies=2)
+    assert codex_calls == [("gpt-5.4", "high"), ("gpt-5.4", "high")]
     overridden = client.put(f"{WORKBENCH}/main-agents/{agent['id']}/executor", json={"kind":"cli","executor_id":strong["id"],"model":"","reasoning_effort":"","override_defaults":True})
     assert overridden.status_code == 200, overridden.text
     assert overridden.json()["model"] == ""
@@ -4102,10 +4075,8 @@ def test_non_codex_cli_subtask_persists_commands_images_and_workspace_preview(
     assert queued["ok"] is True, queued
     task_id = queued["task_id"]
 
-    screens = worktree / "screens"
-    screens.mkdir()
     png = b"\x89PNG\r\n\x1a\n" + b"flowpilot-image"
-    (screens / "child.png").write_bytes(png)
+    child_workspaces = []
     raw_lines = [
         json.dumps({
             "type": "session.started",
@@ -4143,6 +4114,10 @@ def test_non_codex_cli_subtask_persists_commands_images_and_workspace_preview(
     calls = []
 
     def execute_child(executor, prompt, cwd, timeout=300, conn=None, *, mode="code", **kwargs):
+        child_workspaces.append(Path(cwd).resolve())
+        screens = Path(cwd) / "screens"
+        screens.mkdir(exist_ok=True)
+        (screens / "child.png").write_bytes(png)
         calls.append({
             "executor": executor,
             "cwd": cwd,
@@ -4168,9 +4143,10 @@ def test_non_codex_cli_subtask_persists_commands_images_and_workspace_preview(
 
     assert calls == [{
         "executor": "child-cli",
-        "cwd": str(worktree.resolve()),
+        "cwd": str(child_workspaces[0]),
         "mode": "code",
     }]
+    assert child_workspaces[0] != worktree.resolve()
     timeline = client.get(
         f"{WORKBENCH}/main-agents/{agent['id']}/timeline",
     )
@@ -4187,19 +4163,16 @@ def test_non_codex_cli_subtask_persists_commands_images_and_workspace_preview(
     assert commands[1]["data"]["output"] == "10 passed"
     images = [event for event in events if event.get("kind") == "image"]
     assert len(images) == 1
-    assert images[0]["data"]["path"] == "screens/child.png"
+    image_path = child_workspaces[0] / "screens" / "child.png"
+    assert Path(images[0]["data"]["path"]).resolve() == image_path
     assert images[0]["data"]["filename"] == "child.png"
     assert images[0]["data"]["mime"] == "image/png"
-    assert images[0]["data"]["url"] == (
-        f"/api/workbench/main-agents/{agent['id']}/workspace-images"
-        "?path=screens%2Fchild.png"
+    assert images[0]["data"]["url"].startswith(
+        f"/api/workbench/main-agents/{agent['id']}/viewed-images?path="
     )
     assert images[0]["data"]["previewable"] is True
     assert "base64" not in json.dumps(events, ensure_ascii=False)
 
-    preview = client.get(
-        f"{WORKBENCH}/main-agents/{agent['id']}/workspace-images",
-        params={"path": "screens/child.png"},
-    )
+    preview = client.get(images[0]["data"]["url"])
     assert preview.status_code == 200, preview.text
     assert preview.content == png

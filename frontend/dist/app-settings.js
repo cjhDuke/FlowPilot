@@ -94,10 +94,8 @@ export function createUnifiedSettings(React, glass, ModelSettingsComponent, requ
   function AdvancedSettings({open, onClose, onOpenAgentRules}) {
     const [loading, setLoading] = useState(false)
     const [saving, setSaving] = useState(false)
-    const [original, setOriginal] = useState({concurrency: 5, unfinished: 16, subtasks: 4})
+    const [original, setOriginal] = useState({concurrency: 5})
     const [concurrency, setConcurrency] = useState('5')
-    const [unfinished, setUnfinished] = useState('16')
-    const [subtasks, setSubtasks] = useState('4')
     const [error, setError] = useState('')
     const [notice, setNotice] = useState('')
 
@@ -114,18 +112,11 @@ export function createUnifiedSettings(React, glass, ModelSettingsComponent, requ
       setLoading(true)
       setError('')
       setNotice('')
-      Promise.all([
-        request('/scheduler/config'),
-        request('/main-agent-rules'),
-      ]).then(([scheduler, rules]) => {
+      request('/scheduler/config').then(scheduler => {
         if (!active) return
         const nextConcurrency = boundedInteger(scheduler?.max_concurrency, 1, 15, 5)
-        const nextUnfinished = boundedInteger(rules?.settings?.max_unfinished_tasks, 1, 64, 16)
-        const nextSubtasks = boundedInteger(rules?.settings?.max_concurrent_subtasks, 1, 15, 4)
-        setOriginal({concurrency: nextConcurrency, unfinished: nextUnfinished, subtasks: nextSubtasks})
+        setOriginal({concurrency: nextConcurrency})
         setConcurrency(String(nextConcurrency))
-        setUnfinished(String(nextUnfinished))
-        setSubtasks(String(nextSubtasks))
       }).catch(problem => {
         if (active) setError(problem?.message || '读取高级设置失败，请稍后重试。')
       }).finally(() => {
@@ -135,15 +126,9 @@ export function createUnifiedSettings(React, glass, ModelSettingsComponent, requ
     }, [open])
 
     const concurrencyValue = Number(concurrency)
-    const unfinishedValue = Number(unfinished)
-    const subtasksValue = Number(subtasks)
     const concurrencyValid = Number.isInteger(concurrencyValue) && concurrencyValue >= 1 && concurrencyValue <= 15
-    const unfinishedValid = Number.isInteger(unfinishedValue) && unfinishedValue >= 1 && unfinishedValue <= 64
-    const subtasksValid = Number.isInteger(subtasksValue) && subtasksValue >= 1 && subtasksValue <= 15
     const changed = concurrencyValue !== original.concurrency
-      || unfinishedValue !== original.unfinished
-      || subtasksValue !== original.subtasks
-    const dirty = concurrencyValid && unfinishedValid && subtasksValid && changed
+    const dirty = concurrencyValid && changed
 
     async function save(event) {
       event?.preventDefault?.()
@@ -152,14 +137,6 @@ export function createUnifiedSettings(React, glass, ModelSettingsComponent, requ
       setNotice('')
       if (!concurrencyValid) {
         setError('全局调度并发上限需为 1–15 的整数。')
-        return
-      }
-      if (!subtasksValid) {
-        setError('子任务执行并发需为 1–15 的整数。')
-        return
-      }
-      if (!unfinishedValid) {
-        setError('单会话未完成子任务上限需为 1–64 的整数。')
         return
       }
       if (typeof request !== 'function') {
@@ -172,8 +149,6 @@ export function createUnifiedSettings(React, glass, ModelSettingsComponent, requ
       }
       setSaving(true)
       let savedConcurrency = original.concurrency
-      let savedUnfinished = original.unfinished
-      let savedSubtasks = original.subtasks
       let schedulerSaved = false
       const completed = []
       try {
@@ -186,26 +161,11 @@ export function createUnifiedSettings(React, glass, ModelSettingsComponent, requ
           schedulerSaved = true
           completed.push(`全局调度并发已更新为 ${savedConcurrency}`)
         }
-        const rulesPatch = {}
-        if (unfinishedValue !== original.unfinished) rulesPatch.max_unfinished_tasks = unfinishedValue
-        if (subtasksValue !== original.subtasks) rulesPatch.max_concurrent_subtasks = subtasksValue
-        if (Object.keys(rulesPatch).length) {
-          const data = await request('/main-agent-rules/settings', {
-            method: 'PUT',
-            body: JSON.stringify(rulesPatch),
-          })
-          savedUnfinished = boundedInteger(data?.max_unfinished_tasks, 1, 64, unfinishedValue)
-          savedSubtasks = boundedInteger(data?.max_concurrent_subtasks, 1, 15, subtasksValue)
-          if (unfinishedValue !== original.unfinished) completed.push('未完成子任务上限已更新')
-          if (subtasksValue !== original.subtasks) completed.push(`子任务执行并发已更新为 ${savedSubtasks}`)
-        }
-        setOriginal({concurrency: savedConcurrency, unfinished: savedUnfinished, subtasks: savedSubtasks})
+        setOriginal({concurrency: savedConcurrency})
         setConcurrency(String(savedConcurrency))
-        setUnfinished(String(savedUnfinished))
-        setSubtasks(String(savedSubtasks))
-        setNotice('高级设置已保存，后续任务按新上限调度。')
+        setNotice('高级设置已保存，后续任务按新并发上限调度。')
       } catch (problem) {
-        setOriginal({concurrency: savedConcurrency, unfinished: savedUnfinished, subtasks: savedSubtasks})
+        setOriginal({concurrency: savedConcurrency})
         if (!schedulerSaved && concurrencyValue !== original.concurrency) {
           setConcurrency(String(savedConcurrency))
         }
@@ -224,11 +184,11 @@ export function createUnifiedSettings(React, glass, ModelSettingsComponent, requ
       onSubmit: save,
     },
       h('p', {className: 'unified-settings-subtitle'},
-        '集中管理并发与运行约束；修改保存后对后续任务生效。'),
+        '集中管理调度并发上限；修改保存后对后续任务生效。'),
       h('section', {className: 'advanced-settings-section'},
         h('div', {className: 'advanced-settings-section-head'},
           h('h3', null, '并发调度'),
-          h('p', null, '分别控制调度队列、子任务同时执行数与单会话容量。')),
+          h('p', null, '控制主 Agent 与后台任务进入调度队列的全局并发上限。')),
         h('div', {className: 'advanced-setting-row'},
           h('div', {className: 'advanced-setting-copy'},
             h('label', {htmlFor: 'advanced-max-concurrency'}, '全局调度并发上限'),
@@ -251,50 +211,6 @@ export function createUnifiedSettings(React, glass, ModelSettingsComponent, requ
               },
             }),
             h('span', {className: 'advanced-setting-unit'}, '路'))),
-        h('div', {className: 'advanced-setting-row'},
-          h('div', {className: 'advanced-setting-copy'},
-            h('label', {htmlFor: 'advanced-max-subtasks'}, '子任务执行并发'),
-            h('small', null, '同时执行的子任务数量；调低可减少本机资源占用，范围 1–15。')),
-          h('div', {className: 'advanced-setting-control'},
-            h(Input, {
-              id: 'advanced-max-subtasks',
-              type: 'number',
-              min: 1,
-              max: 15,
-              step: 1,
-              inputMode: 'numeric',
-              value: subtasks,
-              disabled: loading || saving,
-              'aria-label': '子任务执行并发',
-              onValueChange: value => {
-                setNotice('')
-                setError('')
-                setSubtasks(value)
-              },
-            }),
-            h('span', {className: 'advanced-setting-unit'}, '个'))),
-        h('div', {className: 'advanced-setting-row'},
-          h('div', {className: 'advanced-setting-copy'},
-            h('label', {htmlFor: 'advanced-max-unfinished'}, '单会话未完成子任务上限'),
-            h('small', null, '每个主 Agent 会话执行中与排队中的子任务合计，范围 1–64。')),
-          h('div', {className: 'advanced-setting-control'},
-            h(Input, {
-              id: 'advanced-max-unfinished',
-              type: 'number',
-              min: 1,
-              max: 64,
-              step: 1,
-              inputMode: 'numeric',
-              value: unfinished,
-              disabled: loading || saving,
-              'aria-label': '单会话未完成子任务上限',
-              onValueChange: value => {
-                setNotice('')
-                setError('')
-                setUnfinished(value)
-              },
-            }),
-            h('span', {className: 'advanced-setting-unit'}, '个'))),
       ),
       h('section', {className: 'advanced-settings-section advanced-settings-more'},
         h('div', {className: 'advanced-settings-section-head'},
