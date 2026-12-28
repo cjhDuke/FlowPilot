@@ -57,8 +57,10 @@ const bundle = await build({
         plan.changed = []
       }
       if (body.action === 'chat') {
+        window.chatFocus = body.focus
         plan.messages = [...plan.messages,{role:'user',content:body.text}]
-        plan.changed = []
+        plan.nodes.push({id:'reserve',kind:'requirement',parentId:plan.nodes[0].id,title:'预约借书',dependsOn:[body.focus],status:'pending',priority:'medium'})
+        plan.changed = ['reserve']
       }
       const req = plan.nodes.find(n=>n.kind==='requirement')
       if (req) {
@@ -139,11 +141,11 @@ try {
     await page.locator('.pna-agreement-callout.pna-agreement-leading').waitFor()
     assert.match(await page.locator('.pna-agreement-callout.pna-agreement-leading').innerText(),/尚未设置/)
     await page.getByRole('button',{name:'设置项目约定'}).waitFor()
-    await click('填入示例')
-    await click('手动创建项目目标')
+    await click('新增一个功能')
+    await click('不经过 AI，手动创建项目目标')
     await click('取消')
-    assert.match(await page.getByLabel('需求描述').inputValue(),/图书馆/)
-    await click('手动创建项目目标')
+    assert.match(await page.getByLabel('需求描述').inputValue(),/新增一个功能/)
+    await click('不经过 AI，手动创建项目目标')
     await save('借书系统')
     await click('＋ 需求')
     await save('查询库存')
@@ -248,6 +250,14 @@ try {
         box('.pnc-controls').right <= box('.pna-map').right &&
         document.documentElement.scrollWidth <= innerWidth
     }))
+    await click('返回对话')
+    await page.getByLabel('需求描述').fill('新增预约借书，依赖查询库存')
+    await click('发送并更新图')
+    await click('新增 · 预约借书')
+    assert.equal(await page.evaluate(()=>window.chatFocus),await page.locator('.pnc-node').nth(1).getAttribute('data-node-id'))
+    assert.match(await page.locator('.pna-origin').innerText(),/前置提供 · 查询库存/)
+    await page.locator('.pna-relations button').filter({hasText:'查询库存'}).click()
+    assert.match(await page.locator('.pna-relations').innerText(),/依赖本项 · 1/)
     assert.deepEqual(errors,[])
     await page.close()
     console.log(width+'px 需求分析通过')

@@ -69,6 +69,8 @@ def test_analyze_uses_history_and_returns_complete_normalized_tree(monkeypatch):
     assert captured["options"] == {"response_format": {"type": "json_object"}}
     assert "tools" not in captured["options"]
     assert "需求遗漏" in captured["messages"][0]["content"]
+    assert "谁依赖谁" in captured["messages"][0]["content"]
+    assert "沿用约定中的完整接口名" in captured["messages"][0]["content"]
     assert "不得新增 status 为 confirmed" in captured["messages"][0]["content"]
     assert captured["messages"][1:3] == [
         {"role": "user", "content": "补充生成需求树"},

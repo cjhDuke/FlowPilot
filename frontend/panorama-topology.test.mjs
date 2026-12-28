@@ -3,6 +3,7 @@ import test from 'node:test'
 import {
   buildTopologyLinks,
   computeCanvasExtent,
+  computeTopologyFocus,
   createAutoLayout,
   createPanoramaCanvas,
   normalizeNodes,
@@ -409,4 +410,274 @@ test('画布组件接入拓扑布局、模块列、分支标题并保留只读�
   assert.equal(selectedId, 'r1')
   selectedNode.props.onKeyDown({ key: 'Enter', preventDefault() {} })
   assert.equal(selectedId, 'r1')
+})
+
+function selectionFixture() {
+  return [
+    { id: 'g1', kind: 'goal', title: '图书馆系统' },
+    { id: 'm1', kind: 'module', parentId: 'g1', title: '借阅' },
+    { id: 'm1a', kind: 'module', parentId: 'm1', title: '预约借阅' },
+    { id: 'r1', kind: 'requirement', parentId: 'm1', title: '查书' },
+    { id: 'r2', kind: 'requirement', parentId: 'm1a', title: '预约', dependsOn: ['r1'] },
+    { id: 'r3', kind: 'requirement', parentId: 'm1a', title: '到书提醒', dependsOn: ['r2'] },
+    { id: 'r4', kind: 'requirement', parentId: 'm1', title: '续借', dependsOn: ['r1'] },
+    { id: 'r5', kind: 'requirement', parentId: 'm1', title: '借阅统计' },
+    { id: 'r6', kind: 'requirement', parentId: 'm1a', title: '到书短信', dependsOn: ['r2'] },
+  ]
+}
+
+function nodeElement(tree, id) {
+  return elementsByClass(tree, 'pnc-node')
+    .find(element => element.props['data-node-id'] === String(id))
+}
+
+function classNameOf(element) {
+  return String(element?.props?.className || '')
+}
+
+test('选中需求时解析多跳上下游、祖先层级与列归属', () => {
+  const normalized = normalizeNodes(selectionFixture())
+  const layout = createAutoLayout(normalized)
+  const positioned = resolveNodePositions(normalized, layout)
+  const { hierarchyLinks, dependencyLinks } = buildTopologyLinks(positioned, layout)
+  const focus = computeTopologyFocus(positioned, layout, dependencyLinks, hierarchyLinks, 'r2')
+
+  assert.equal(focus.active, true)
+  assert.equal(focus.selectedKey, keyOf('r2'))
+  assert.deepEqual([...focus.upstreamKeys], [keyOf('r1')])
+  assert.deepEqual([...focus.downstreamKeys].sort(), [keyOf('r3'), keyOf('r6')].sort())
+  assert.ok(focus.lineageKeys.has(keyOf('g1')))
+  assert.ok(focus.lineageKeys.has(keyOf('m1')))
+  assert.ok(focus.lineageKeys.has(keyOf('m1a')))
+  assert.equal(focus.lineageKeys.has(keyOf('r4')), false)
+  assert.equal(focus.activeColumnKeys.size, 1)
+  assert.ok(focus.activeColumnKeys.has(layout.nodeMeta.get(keyOf('r2')).branch.key))
+
+  const dependencyStateOf = (source, target) => {
+    const index = dependencyLinks.findIndex(link => (
+      link.source.id === source && link.target.id === target
+    ))
+    assert.ok(index >= 0, `missing dependency ${source}->${target}`)
+    return focus.dependencyStates[index]
+  }
+  assert.equal(dependencyStateOf('r1', 'r2').relation, 'upstream')
+  assert.equal(dependencyStateOf('r2', 'r3').relation, 'downstream')
+  assert.equal(dependencyStateOf('r1', 'r4').relation, '')
+  assert.equal(dependencyStateOf('r1', 'r4').unrelated, true)
+
+  const hierarchyStateOf = (parent, child) => {
+    const index = hierarchyLinks.findIndex(link => (
+      link.parent.id === parent && link.child.id === child
+    ))
+    assert.ok(index >= 0, `missing hierarchy ${parent}->${child}`)
+    return focus.hierarchyStates[index]
+  }
+  assert.equal(hierarchyStateOf('g1', 'm1').related, true)
+  assert.equal(hierarchyStateOf('m1', 'm1a').related, true)
+  assert.equal(hierarchyStateOf('m1a', 'r2').related, true)
+  assert.equal(hierarchyStateOf('m1a', 'r3').related, false)
+  assert.equal(hierarchyStateOf('m1', 'r4').related, false)
+  assert.equal(hierarchyStateOf('m1', 'r4').unrelated, true)
+
+  const cleared = computeTopologyFocus(positioned, layout, dependencyLinks, hierarchyLinks, '')
+  assert.equal(cleared.active, false)
+  assert.equal(cleared.hierarchyStates.some(state => state.related || state.unrelated), false)
+  assert.equal(cleared.dependencyStates.some(state => state.related || state.unrelated), false)
+
+  const missing = computeTopologyFocus(positioned, layout, dependencyLinks, hierarchyLinks, 'ghost')
+  assert.equal(missing.active, false)
+})
+
+test('循环依赖选中后上下游仍可收敛且不重复计数', () => {
+  const nodes = [
+    { id: 'g1', kind: 'goal', title: '目标' },
+    { id: 'm1', kind: 'module', parentId: 'g1', title: '模块' },
+    { id: 'rA', kind: 'requirement', parentId: 'm1', title: '需求 A', dependsOn: ['rB'] },
+    { id: 'rB', kind: 'requirement', parentId: 'm1', title: '需求 B', dependsOn: ['rA'] },
+  ]
+  const normalized = normalizeNodes(nodes)
+  const layout = createAutoLayout(normalized)
+  const positioned = resolveNodePositions(normalized, layout)
+  const { hierarchyLinks, dependencyLinks } = buildTopologyLinks(positioned, layout)
+  const focus = computeTopologyFocus(positioned, layout, dependencyLinks, hierarchyLinks, 'rA')
+
+  assert.deepEqual([...focus.upstreamKeys], [keyOf('rB')])
+  assert.deepEqual([...focus.downstreamKeys], [keyOf('rB')])
+  assert.equal(focus.dependencyStates.length, 2)
+  assert.equal(focus.dependencyStates.every(state => state.related), true)
+  assert.equal(focus.focusKeys.size >= 1, true)
+})
+
+test('选中模块时突出其上下层级与所属列，不误伤兄弟分支', () => {
+  const nodes = [
+    { id: 'g1', kind: 'goal', title: '目标' },
+    { id: 'm1', kind: 'module', parentId: 'g1', title: '模块一' },
+    { id: 'm1a', kind: 'module', parentId: 'm1', title: '子模块' },
+    { id: 'm2', kind: 'module', parentId: 'g1', title: '模块二' },
+    { id: 'r1', kind: 'requirement', parentId: 'm1', title: '需求一' },
+    { id: 'r2', kind: 'requirement', parentId: 'm1a', title: '需求二' },
+    { id: 'r3', kind: 'requirement', parentId: 'm2', title: '需求三' },
+  ]
+  const normalized = normalizeNodes(nodes)
+  const layout = createAutoLayout(normalized)
+  const positioned = resolveNodePositions(normalized, layout)
+  const { hierarchyLinks, dependencyLinks } = buildTopologyLinks(positioned, layout)
+  const focus = computeTopologyFocus(positioned, layout, dependencyLinks, hierarchyLinks, 'm1')
+
+  assert.equal(focus.active, true)
+  assert.equal(focus.lineageKeys.has(keyOf('g1')), true)
+  assert.equal(focus.lineageKeys.has(keyOf('m1a')), true)
+  assert.equal(focus.lineageKeys.has(keyOf('r1')), true)
+  assert.equal(focus.lineageKeys.has(keyOf('r2')), true)
+  assert.equal(focus.lineageKeys.has(keyOf('r3')), false)
+  assert.equal(focus.lineageKeys.has(keyOf('m2')), false)
+  assert.ok(focus.activeColumnKeys.has(layout.nodeMeta.get(keyOf('r1')).branch.key))
+  assert.equal(focus.activeColumnKeys.has(layout.nodeMeta.get(keyOf('r3')).branch.key), false)
+
+  const hierarchyStateOf = (parent, child) => {
+    const index = hierarchyLinks.findIndex(link => (
+      link.parent.id === parent && link.child.id === child
+    ))
+    assert.ok(index >= 0, `missing hierarchy ${parent}->${child}`)
+    return focus.hierarchyStates[index]
+  }
+  assert.equal(hierarchyStateOf('g1', 'm1').related, true)
+  assert.equal(hierarchyStateOf('m1', 'm1a').related, true)
+  assert.equal(hierarchyStateOf('m1a', 'r2').related, true)
+  assert.equal(hierarchyStateOf('m1', 'r1').related, true)
+  assert.equal(hierarchyStateOf('g1', 'm2').related, false)
+  assert.equal(hierarchyStateOf('m2', 'r3').related, false)
+})
+
+test('画布渲染选中上下游、方向箭头与迭代变更图例', () => {
+  const Canvas = createPanoramaCanvas(createFakeReact())
+  const tree = Canvas({ nodes: selectionFixture(), selectedId: 'r2', changed: ['r3'] })
+
+  const selectedNode = nodeElement(tree, 'r2')
+  const upstreamNode = nodeElement(tree, 'r1')
+  const downstreamNode = nodeElement(tree, 'r3')
+  const unrelatedNode = nodeElement(tree, 'r4')
+  const ancestorNode = nodeElement(tree, 'm1a')
+  assert.ok(selectedNode)
+  assert.ok(classNameOf(selectedNode).includes('is-selected'))
+  assert.ok(classNameOf(upstreamNode).includes('is-upstream'))
+  assert.ok(classNameOf(downstreamNode).includes('is-downstream'))
+  assert.ok(classNameOf(unrelatedNode).includes('is-unrelated'))
+  assert.ok(classNameOf(ancestorNode).includes('is-lineage'))
+  assert.equal(classNameOf(selectedNode).includes('is-unrelated'), false)
+  assert.ok(JSON.stringify(upstreamNode).includes('上游'))
+  assert.ok(JSON.stringify(downstreamNode).includes('下游'))
+  assert.ok(JSON.stringify(downstreamNode).includes('已变更'))
+  assert.ok(JSON.stringify(unrelatedNode).includes('已变更') === false)
+  assert.equal(selectedNode.props['aria-pressed'], 'true')
+  assert.ok(upstreamNode.props['aria-label'].includes('上游'))
+  assert.ok(downstreamNode.props['aria-label'].includes('下游'))
+
+  const dependencyElements = elementsByClass(tree, 'pnc-dependency-link')
+  const upstreamPath = dependencyElements.find(element => classNameOf(element).includes('is-upstream'))
+  const downstreamPath = dependencyElements.find(element => (
+    classNameOf(element).includes('is-downstream') && !classNameOf(element).includes('is-changed')
+  ))
+  const changedPath = dependencyElements.find(element => classNameOf(element).includes('is-changed'))
+  const unrelatedPath = dependencyElements.find(element => (
+    classNameOf(element).includes('is-unrelated') && !classNameOf(element).includes('is-changed')
+  ))
+  assert.ok(upstreamPath)
+  assert.ok(upstreamPath.props.markerEnd.includes('pnc-arrow-upstream'))
+  assert.ok(downstreamPath)
+  assert.ok(downstreamPath.props.markerEnd.includes('pnc-arrow-downstream'))
+  assert.ok(changedPath)
+  assert.ok(changedPath.props.markerEnd.includes('pnc-arrow-changed'))
+  assert.ok(classNameOf(changedPath).includes('is-downstream'))
+  assert.ok(unrelatedPath)
+  assert.ok(unrelatedPath.props.markerEnd.includes('pnc-arrow-'))
+
+  const hierarchyElements = elementsByClass(tree, 'pnc-tree-link')
+  assert.equal(hierarchyElements.length > 0, true)
+  assert.equal(hierarchyElements.every(element => typeof element.props.markerEnd === 'string'), true)
+  assert.ok(hierarchyElements.some(element => classNameOf(element).includes('is-related')))
+  assert.ok(hierarchyElements.some(element => classNameOf(element).includes('is-unrelated')))
+  assert.ok(hierarchyElements.some(element => classNameOf(element).includes('is-containment')))
+  assert.ok(hierarchyElements.some(element => classNameOf(element).includes('is-ownership')))
+
+  const activeColumns = elementsByClass(tree, 'pnc-column-band')
+    .filter(element => classNameOf(element).includes('is-active'))
+  assert.equal(activeColumns.length, 1)
+
+  const legendText = JSON.stringify(elementsByClass(tree, 'pnc-legend-item'))
+  assert.ok(legendText.includes('层级归属'))
+  assert.ok(legendText.includes('前置→后续'))
+  assert.ok(legendText.includes('上游'))
+  assert.ok(legendText.includes('下游'))
+  assert.ok(legendText.includes('已变更'))
+
+  const markerClasses = collectElements(tree)
+    .filter(element => element.type === 'path' && String(element.props?.className || '').includes('pnc-arrow-head'))
+    .map(element => classNameOf(element))
+  assert.ok(markerClasses.some(value => value.includes('is-upstream')))
+  assert.ok(markerClasses.some(value => value.includes('is-downstream')))
+  assert.ok(markerClasses.some(value => value.includes('is-changed')))
+})
+
+test('多边依赖在迭代更新后重算路由与选中关系', () => {
+  const Canvas = createPanoramaCanvas(createFakeReact())
+  const firstNodes = [
+    { id: 'g1', kind: 'goal', title: '目标' },
+    { id: 'm1', kind: 'module', parentId: 'g1', title: '模块' },
+    { id: 'r1', kind: 'requirement', parentId: 'm1', title: '公共接口' },
+    { id: 'r2', kind: 'requirement', parentId: 'm1', title: '查询', dependsOn: ['r1'] },
+    { id: 'r3', kind: 'requirement', parentId: 'm1', title: '借阅', dependsOn: ['r1'] },
+    { id: 'r4', kind: 'requirement', parentId: 'm1', title: '统计', dependsOn: ['r1', 'r2', 'r3'] },
+  ]
+  const firstTree = Canvas({ nodes: firstNodes, selectedId: 'r1' })
+  assert.deepEqual(
+    elementsByClass(firstTree, 'pnc-node').map(element => element.props['data-node-id']).sort(),
+    ['g1', 'm1', 'r1', 'r2', 'r3', 'r4'],
+  )
+  const firstDependencies = elementsByClass(firstTree, 'pnc-dependency-link')
+  assert.equal(firstDependencies.length, 5)
+  assert.equal(firstDependencies.every(path => classNameOf(path).includes('is-downstream')), true)
+  assert.equal(
+    firstDependencies.every(path => path.props.markerEnd.includes('pnc-arrow-downstream')),
+    true,
+  )
+  assert.equal(new Set(firstDependencies.map(path => path.props.d)).size, firstDependencies.length)
+
+  const updatedNodes = [
+    { id: 'g1', kind: 'goal', title: '目标' },
+    { id: 'm1', kind: 'module', parentId: 'g1', title: '模块' },
+    { id: 'r1', kind: 'requirement', parentId: 'm1', title: '公共接口' },
+    { id: 'r2', kind: 'requirement', parentId: 'm1', title: '查询 v2', dependsOn: ['r1'] },
+    { id: 'r4', kind: 'requirement', parentId: 'm1', title: '统计', dependsOn: ['r1', 'r2'] },
+    { id: 'r5', kind: 'requirement', parentId: 'm1', title: '导出', dependsOn: ['r4'] },
+  ]
+  const updatedTree = Canvas({ nodes: updatedNodes, selectedId: 'r1', changed: ['r4', 'r5'] })
+  const updatedNodeIds = elementsByClass(updatedTree, 'pnc-node')
+    .map(element => element.props['data-node-id'])
+  assert.equal(updatedNodeIds.includes('r3'), false)
+  assert.ok(updatedNodeIds.includes('r5'))
+  assert.ok(classNameOf(nodeElement(updatedTree, 'r5')).includes('is-downstream'))
+  assert.ok(classNameOf(nodeElement(updatedTree, 'r4')).includes('is-downstream'))
+
+  const updatedDependencies = elementsByClass(updatedTree, 'pnc-dependency-link')
+  assert.equal(updatedDependencies.length, 4)
+  const changedDependencies = updatedDependencies.filter(path => classNameOf(path).includes('is-changed'))
+  assert.equal(changedDependencies.length, 3)
+  assert.equal(
+    changedDependencies.every(path => path.props.markerEnd.includes('pnc-arrow-changed')),
+    true,
+  )
+  assert.ok(updatedDependencies.some(path => (
+    classNameOf(path).includes('is-downstream')
+    && !classNameOf(path).includes('is-changed')
+    && path.props.markerEnd.includes('pnc-arrow-downstream')
+  )))
+
+  const staleTree = Canvas({ nodes: updatedNodes, selectedId: 'r3' })
+  const staleNodes = elementsByClass(staleTree, 'pnc-node')
+  assert.equal(staleNodes.every(node => !classNameOf(node).includes('is-unrelated')), true)
+  assert.equal(staleNodes.every(node => !classNameOf(node).includes('is-selected')), true)
+  const staleLegend = JSON.stringify(elementsByClass(staleTree, 'pnc-legend-item'))
+  assert.equal(staleLegend.includes('上游'), false)
+  assert.equal(staleLegend.includes('下游'), false)
 })

@@ -34,8 +34,8 @@
 .pna fieldset nav button{flex:1;background:none;border:none}
 .pna fieldset nav button.active{background:white;box-shadow:0 2px 6px #23446715}
 .pna-scroll,.pna-form{flex:1;overflow:auto;min-height:0;padding:2px 4px}
-.pna article,.pna-msg{padding:14px;border-radius:14px;background:#ffffffa6;margin-bottom:12px;white-space:pre-wrap}
-.pna article strong{font-size:16px}
+.pna article:where(:not(.pnc-node)),.pna-msg{padding:14px;border-radius:14px;background:#ffffffa6;margin-bottom:12px;white-space:pre-wrap}
+.pna article:where(:not(.pnc-node)) strong{font-size:16px}
 .pna article b{display:block;font-size:12px;color:#536e91}
 .pna article p,.pna-impact{margin:12px 0}
 .pna-space{container-type:inline-size}
@@ -123,11 +123,6 @@
 }
 .pna-start-copy>strong{font-size:clamp(24px,3.2cqw,34px);line-height:1.24;letter-spacing:.01em;color:#193557;text-wrap:balance}
 .pna-start-copy>p{margin:0;max-width:620px;color:#496688;font-size:14px;line-height:1.75}
-.pna-start-badges{display:flex;gap:8px;flex-wrap:wrap;margin-top:4px}
-.pna-start-badges span{
-  padding:4px 9px;border-radius:999px;background:rgba(255,255,255,.64);
-  border:1px solid rgba(107,145,199,.18);color:#456384;font-size:11px;font-weight:600
-}
 .pna-start-flow{list-style:none;display:grid;gap:8px;margin:0;padding:0}
 .pna-start-flow li{
   display:flex;align-items:flex-start;gap:10px;padding:10px 12px;border-radius:15px;
@@ -140,6 +135,12 @@
 .pna-start-flow li>div{min-width:0}
 .pna-start-flow strong{display:block;color:#263f5f;font-size:13px}
 .pna-start-flow small{margin-top:1px;line-height:1.5;color:#5b7290}
+@container (max-width:760px){
+  .pna-start .pna-start-hero,.pna-start .pna-start-prompt-grid{grid-template-columns:minmax(0,1fr)}
+  .pna-start-flow{display:flex;flex-wrap:wrap}
+  .pna-start-flow li{padding:4px;align-items:center;gap:4px}
+  .pna-start-flow small{display:none}
+}
 .pna-start-examples{
   padding:14px 16px;border-radius:18px;border:1px solid rgba(117,145,184,.18);
   background:rgba(246,250,255,.62);white-space:normal
@@ -192,6 +193,18 @@
   background:rgba(234,242,255,.68);color:#455e80;font-size:12px
 }
 .pna-focus>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pna-relations,.pna-delta,.pna-origin{display:grid;gap:8px;margin:12px 0;grid-template-columns:minmax(0,1fr)}
+.pna-relations>div{display:grid;gap:5px;grid-template-columns:minmax(0,1fr)}
+.pna .pna-relations button:not([class*="lg-"]),.pna .pna-delta button:not([class*="lg-"]){
+  text-align:left;overflow-wrap:anywhere;padding:7px 10px;color:#225197;background:#e7f1ff9c
+}
+.pna .pna-relations button:not([class*="lg-"]){display:flex;align-items:center;justify-content:space-between;gap:8px}
+.pna-relations small{flex:none}
+.pna-origin,.pna-delta{padding:10px 12px;border-left:3px solid #6697d7;background:#eef6ff96;border-radius:4px 12px 12px 4px}
+.pna-agreement-ref-copy code{display:block;margin-top:4px;color:#23589a;overflow-wrap:anywhere}
+.pna-api-usage{display:grid;gap:6px;margin:8px 0 12px}
+.pna-api-usage .pna-row{gap:5px}
+.pna-api-usage b{flex-basis:100%}
 .pna-compose-row{flex-wrap:wrap;gap:10px;margin-top:6px}
 .pna-compose-tools{display:flex;flex:1;align-items:center;gap:6px;min-width:0}
 .pna .pna-compose-row button:not([class*="lg-"]){padding:6px 9px;white-space:nowrap}

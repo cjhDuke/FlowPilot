@@ -32,6 +32,23 @@ def act(client, action, code=200, **kwargs):
     return result.json()
 
 
+def test_example_isolated(client, tmp_path, monkeypatch):
+    assert not client.get("/api/panorama").json()["exampleAvailable"]
+    act(client, "example", 422)
+    isolation = panorama.runtime_isolation
+    context = isolation.WorktreeContext(tmp_path, tmp_path, None, None, True)
+    monkeypatch.setattr(isolation, "discover_worktree", lambda *args: context)
+    with TestClient(create_app(isolation.worktree_database_path(tmp_path))) as dev:
+        assert dev.get("/api/panorama").json()["exampleAvailable"]
+        plan = act(dev, "example")
+        assert plan["agreement"]["interfaces"][0]["name"] == "GET /stock"
+        assert [n["id"] for n in plan["nodes"] if "stock" in n["dependsOn"]] == ["reserve", "notify"]
+        assert plan["planning"]["stock"]["wave"] == 1
+        act(dev, "example", 422)
+        assert not dev.get("/api/kanban").json()
+        assert not act(dev, "undo")["nodes"]
+
+
 def test_confirmation_publish_revise(client):
     plan = act(client, "edit", nodes=tree())
     assert plan["nodes"][2]["status"] == "pending"
