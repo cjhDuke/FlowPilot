@@ -7,6 +7,7 @@ import {
   conflictAgentConfigForm,
   conflictBulkDeleteBlocked,
   conflictBatchStatusLabel,
+  conflictCanPrioritize,
   conflictCandidateUrl,
   conflictCliDefaultModel,
   conflictCliOfficialProviderName,
@@ -1301,6 +1302,93 @@ test('会话排序按 PR 编号升序并稳定保留非 PR 会话', () => {
     batch: {status: 'processing', current_session_id: 'current'},
   }), true)
   assert.equal(conflictBulkDeleteBlocked({status: 'ready'}), false)
+})
+
+test('同批次会话按实际队列位置排序并保留跨批次槽位', () => {
+  const batchA = {id: 'batch-a', status: 'processing', current_session_id: 'a1'}
+  const batchB = {id: 'batch-b', status: 'processing', current_session_id: 'b1'}
+  const ordered = conflictSessionOrder([
+    {id: 'a2', pr_number: 3, batch: batchA, batch_position: 3},
+    {id: 'b1', pr_number: 5, batch: batchB, batch_position: 1},
+    {id: 'a1', pr_number: 7, batch: batchA, batch_position: 1},
+    {id: 'b2', pr_number: 8, batch: batchB, batch_position: 2},
+    {id: 'a3', pr_number: 9, batch: batchA, batch_position: 2, batch_priority: 1},
+  ])
+  assert.deepEqual(ordered.map(session => session.id), ['a1', 'b1', 'a3', 'b2', 'a2'])
+})
+
+test('仅排队中的非当前 PR 可设为下一个', () => {
+  const batch = {id: 'batch', status: 'processing', current_session_id: 'current'}
+  const pending = {
+    id: 'next', pr_number: 8, status: 'ready', pr_state: 'open',
+    batch, batch_priority: 0, turn_claimed: 0,
+  }
+  assert.equal(conflictCanPrioritize(pending), true)
+  assert.equal(conflictCanPrioritize({...pending, id: 'current'}), false)
+  assert.equal(conflictCanPrioritize({...pending, status: 'running'}), false)
+  assert.equal(conflictCanPrioritize({...pending, turn_claimed: 1}), false)
+  assert.equal(conflictCanPrioritize({...pending, archived: true}), false)
+  assert.equal(conflictCanPrioritize({...pending, pr_state: 'merged'}), false)
+  assert.equal(conflictCanPrioritize({...pending, repo_lock_held: 1}), false)
+  assert.equal(conflictCanPrioritize({...pending, source_kind: 'requirement'}), false)
+  assert.equal(conflictCanPrioritize({...pending, source_kind: 'github_pr'}), true)
+  assert.equal(conflictCanPrioritize({...pending, batch_priority: 1}), false)
+  assert.equal(conflictCanPrioritize({...pending, batch: {...batch, status: 'terminated'}}), false)
+  assert.equal(conflictCanPrioritize({...pending, batch: {...batch, status: 'paused'}}), true)
+})
+
+test('左侧可将排队 PR 设为下一个并刷新队列标记', async t => {
+  const batch = {
+    id: 'batch/next', status: 'paused', current_session_id: 'current',
+    merge_mode: 'manual',
+  }
+  const current = {
+    id: 'current', pr_number: 301, pr_title: '当前样例', status: 'ready',
+    pr_state: 'open', repo_root: 'D:/repo', batch,
+    batch_position: 1, batch_total: 2, batch_priority: 0,
+  }
+  const pending = {
+    id: 'target', pr_number: 304, pr_title: '候选插队', status: 'ready',
+    pr_state: 'open', repo_root: 'D:/repo', batch,
+    batch_position: 2, batch_total: 2, batch_priority: 0,
+  }
+  const calls = []
+  let prioritized = false
+  const page = batchPage((path, options) => {
+    if (path.endsWith('/priority')) {
+      calls.push([path, JSON.parse(options.body)])
+      prioritized = true
+      pending.batch_priority = 1
+      return {
+        prioritized: true, session_id: current.id,
+        sessions: [current, {...pending, batch_priority: 1}],
+      }
+    }
+    if (path === '/conflict-agents/sessions/current') {
+      return {
+        session: current,
+        batch_summary: [
+          current,
+          {...pending, ...(prioritized ? {batch_priority: 1} : {})},
+        ],
+      }
+    }
+    if (path.startsWith('/conflict-agents/pulls?')) return {pulls: []}
+    return {session: current, batch_summary: []}
+  }, 'current', 'D:/repo', [current, pending])
+  t.after(page.close)
+  await page.draw()
+  assert.ok(page.button('设为下一个'))
+  await page.button('设为下一个').onClick()
+  await page.draw()
+  assert.deepEqual(calls, [[
+    '/conflict-agents/batches/batch%2Fnext/pulls/304/priority',
+    {expected_current_session_id: 'current'},
+  ]])
+  assert.match(page.text(), /已将 PR #304 设为下一个处理对象/)
+  assert.match(page.text(), /后续排队（1） · PR #304（下一个）/)
+  assert.ok(page.nodes().some(node =>
+    node.props?.className === 'ca-session-next' && node.children.includes('下一个')))
 })
 
 test('提交前测试仅在运行或需要关注时自动展开', () => {

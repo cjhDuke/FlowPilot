@@ -11,10 +11,18 @@ from pathlib import Path
 
 MARKER = "conflict-git-tree-ui-v1"
 SAMPLE_BATCH = "preview-conflict-batch-001"
+PRIORITY_MARKER = "conflict-priority-queue-v1"
+PRIORITY_BATCH = "preview-conflict-priority-001"
 SAMPLE_SESSIONS = (
     ("preview-conflict-282", 282, 3, "failed", "失败样例 · 隔离副本暂存受阻"),
     ("preview-conflict-274", 274, 1, "completed", "已合并样例 · 可清理工作树"),
     ("preview-conflict-280", 280, 2, "failed", "修复接续样例 · 3 项检查中 2 项通过"),
+)
+PRIORITY_SESSIONS = (
+    ("preview-conflict-301", 301, 1, "插队验收样例 · 当前 PR #301"),
+    ("preview-conflict-302", 302, 2, "插队验收样例 · 候选 PR #302"),
+    ("preview-conflict-303", 303, 3, "插队验收样例 · 候选 PR #303"),
+    ("preview-conflict-304", 304, 4, "插队验收样例 · 候选 PR #304"),
 )
 
 
@@ -66,7 +74,11 @@ def _ensure_repo(base: Path, repo: Path, worktrees: Path) -> Path:
         _git(repo, "commit", "-m", "准备冲突合并验收数据")
 
     worktrees.mkdir(parents=True, exist_ok=True)
-    for number, label in ((274, "界面整理"), (280, "冲突排序"), (282, "测试追踪")):
+    for number, label in (
+        (274, "界面整理"), (280, "冲突排序"), (282, "测试追踪"),
+        (301, "当前处理对象"), (302, "候选插队对象 A"),
+        (303, "候选插队对象 B"), (304, "候选插队对象 C"),
+    ):
         target = worktrees / f"pr-{number}"
         branch = f"conflict/pr-{number}"
         if target.is_dir():
@@ -146,6 +158,87 @@ def _triage(number: int) -> dict:
     }
 
 
+def _seed_priority_batch(conn, repo: Path, worktrees: Path, *, now: str) -> None:
+    conn.execute(
+        """INSERT OR REPLACE INTO wb_conflict_batch(
+               id,repo_root,instruction,status,current_session_id,last_error,
+               created,updated,merge_mode,watch_new_prs,parallel_prepare,
+               last_discovered_at,auto_cleanup_worktree
+           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (
+            PRIORITY_BATCH,
+            str(repo.resolve()),
+            "插队验收样例：在左侧队列中选择一个候选 PR，将它设为下一个处理对象。",
+            "paused",
+            "preview-conflict-301",
+            "",
+            _now(2),
+            now,
+            "manual",
+            0,
+            1,
+            "",
+            0,
+        ),
+    )
+    for session_id, number, order, title in PRIORITY_SESSIONS:
+        branch = f"conflict/pr-{number}"
+        worktree = worktrees / f"pr-{number}"
+        conn.execute(
+            """INSERT OR REPLACE INTO wb_conflict_session(
+                   id,requirement_id,source_kind,batch_id,batch_order,
+                   requirement_title,repo_root,worktree_path,branch,base_branch,
+                   pr_number,pr_head_ref,pr_head_sha,pr_url,pr_title,pr_body,
+                   pr_state,status,last_output,context_summary,created,updated,
+                   cleanup_state,context_mode
+               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                session_id,
+                f"preview-requirement-{number}",
+                "github_pr",
+                PRIORITY_BATCH,
+                order,
+                title,
+                str(repo.resolve()),
+                str(worktree.resolve()),
+                branch,
+                "main",
+                number,
+                branch,
+                f"preview-sha-{number}",
+                "",
+                title,
+                f"合成 PR #{number}，用于验证左侧队列中的“设为下一个”插队交互。",
+                "open",
+                "ready",
+                "合成预览：可在左侧会话行点击“设为下一个”，或在批次摘要中查看新的处理顺序。",
+                "本批次处于暂停状态，插队只调整等待队列；恢复批次后优先处理标为“下一个”的 PR。",
+                _now(3),
+                _now(1),
+                "retained",
+                "",
+            ),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO wb_conflict_triage(session_id,report) VALUES(?,?)",
+            (session_id, json.dumps(_triage(number), ensure_ascii=False)),
+        )
+        conn.execute(
+            """INSERT OR REPLACE INTO wb_conflict_event(
+                   id,session_id,kind,title,detail,data,created
+               ) VALUES(?,?,?,?,?,?,?)""",
+            (
+                f"{session_id}-event-priority",
+                session_id,
+                "progress",
+                "插队验收样例已加载",
+                f"PR #{number} 已加入等待队列，可在左侧选择其他候选 PR 设为下一个。",
+                "{}",
+                _now(1),
+            ),
+        )
+
+
 def seed(connect, database) -> bool:
     """Seed the isolated preview database once; never runs outside preview mode."""
     if os.environ.get("FLOWPILOT_PREVIEW") != "1":
@@ -170,10 +263,21 @@ def seed(connect, database) -> bool:
                    seeded_at TEXT NOT NULL
                )"""
         )
+        priority_marker = conn.execute(
+            "SELECT 1 FROM preview_sample_state WHERE name=?", (PRIORITY_MARKER,),
+        ).fetchone()
         if conn.execute(
             "SELECT 1 FROM preview_sample_state WHERE name=?", (MARKER,),
         ).fetchone():
-            return False
+            if priority_marker:
+                return False
+            _seed_priority_batch(conn, repo, worktrees, now=_now())
+            conn.execute(
+                "INSERT OR REPLACE INTO preview_sample_state(name,seeded_at) VALUES(?,?)",
+                (PRIORITY_MARKER, _now()),
+            )
+            conn.commit()
+            return True
 
         now = _now()
         conn.execute(
@@ -312,5 +416,11 @@ def seed(connect, database) -> bool:
             "INSERT INTO preview_sample_state(name,seeded_at) VALUES(?,?)",
             (MARKER, now),
         )
+        if not priority_marker:
+            _seed_priority_batch(conn, repo, worktrees, now=now)
+            conn.execute(
+                "INSERT OR REPLACE INTO preview_sample_state(name,seeded_at) VALUES(?,?)",
+                (PRIORITY_MARKER, now),
+            )
         conn.commit()
     return True

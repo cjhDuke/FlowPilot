@@ -47,8 +47,22 @@ def test_preview_samples_are_opt_in_and_idempotent(tmp_path, monkeypatch):
             "SELECT report FROM wb_conflict_triage WHERE session_id=?",
             ("preview-conflict-280",),
         ).fetchone()
+        priority_batch = conn.execute(
+            "SELECT * FROM wb_conflict_batch WHERE id=?",
+            (preview_samples.PRIORITY_BATCH,),
+        ).fetchone()
+        priority_sessions = conn.execute(
+            "SELECT id,pr_number,status,batch_order,batch_priority "
+            "FROM wb_conflict_session WHERE batch_id=? ORDER BY batch_order",
+            (preview_samples.PRIORITY_BATCH,),
+        ).fetchall()
 
     assert [row["pr_number"] for row in sessions] == [274, 280, 282]
+    assert priority_batch["status"] == "paused"
+    assert priority_batch["current_session_id"] == "preview-conflict-301"
+    assert [row["pr_number"] for row in priority_sessions] == [301, 302, 303, 304]
+    assert [row["batch_order"] for row in priority_sessions] == [1, 2, 3, 4]
+    assert all(row["status"] == "ready" and row["batch_priority"] == 0 for row in priority_sessions)
     assert Path(board["repo"]).is_dir()
     assert (Path(board["repo"]) / ".git").exists()
     assert "阻断提交" in triage["report"]

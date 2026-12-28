@@ -837,7 +837,7 @@
 
 .ca-session-row {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
+  grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: start;
   gap: 6px;
   min-width: 0;
@@ -872,6 +872,7 @@
 }
 
 .ca-session-batch,
+.ca-session-next,
 .ca-session-lock,
 .ca-session-archived {
   display: inline-flex;
@@ -887,6 +888,17 @@
 .ca-session-batch {
   background: rgba(37, 99, 235, .09);
   color: #285aa8;
+}
+
+.ca-session-next {
+  background: rgba(22, 163, 74, .13);
+  color: #166534;
+}
+
+.ca-session-next-action {
+  align-self: start;
+  margin-top: 3px;
+  white-space: nowrap;
 }
 
 .ca-session-lock {
@@ -1023,6 +1035,16 @@
     align-content: start;
     grid-auto-rows: max-content;
     padding-right: 4px;
+  }
+}
+@media (max-width: 720px) {
+  .ca-session-row {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+  .ca-session-next-action {
+    grid-column: 2;
+    justify-self: start;
+    margin-top: 0;
   }
 }
 .ca-thread .ca-action {
