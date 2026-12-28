@@ -699,10 +699,19 @@ test('git-tree createGitTree hooks and topology refreshDeleteJobsRef', () => {
 
 test('git tree worktree manager supports batch delete with selection', () => {
   const tree = readFileSync(new URL('./dist/git-tree.js', import.meta.url), 'utf8')
+  const css = readFileSync(new URL('./dist/collaboration.css', import.meta.url), 'utf8')
   assert.match(tree, /\/git\/worktrees\/delete\/batch/)
   assert.match(tree, /批量删除工作树/)
   assert.match(tree, /选择全部可删除工作树/)
   assert.match(tree, /submitBatchDelete/)
+  assert.match(tree, /'aria-controls': batchDeleteOpen \? 'gt-worktree-batch-confirm' : undefined/)
+  const batchBar = tree.indexOf("className: 'gt-worktree-batchbar'")
+  const batchConfirm = tree.indexOf('gt-worktree-batch-confirm')
+  const worktreeList = tree.indexOf("className: 'gt-worktree-list'")
+  assert.ok(batchBar >= 0 && batchConfirm > batchBar && batchConfirm < worktreeList,
+    '批量删除确认区应紧邻顶部批量操作栏，并位于工作树列表之前')
+  assert.match(css, /\.gt-worktree-batch-confirm\{[^}]*max-height/s)
+  assert.match(css, /\.gt-worktree-batch-confirm-body\{[^}]*overflow-y:auto/s)
 })
 
 test('worktree deletion persists one global notice without changing the branch focus filter', () => {
