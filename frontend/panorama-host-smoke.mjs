@@ -26,7 +26,7 @@ try {
   await page.goto(url)
   const click=name=>page.getByText(name,{exact:true}).first().click()
   await click('需求分析')
-  await click('加载图书馆示例（离线）')
+  await click('加载图书馆示例')
   await page.locator('.pna-detail').waitFor()
   assert.equal(await page.locator('.pnc-node').count(),6)
   assert.match(await page.locator('.pna-relations').innerText(),/依赖本项 · 2/)

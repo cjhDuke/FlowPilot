@@ -58,23 +58,20 @@
 .app :is(.tab.active,.job-tabs button.chosen,.project-card.current,.step-row[aria-expanded=true]) .anticon{animation:fp-icon 240ms ease-out}
 .fp-prompt{transition:translate var(--panel) var(--spring),box-shadow 220ms,border-color 220ms}
 .fp-prompt:focus-within{translate:0 -5px}
-.lg-modal-card,.fp-options{will-change:transform,opacity}
 
-/* Funnel (macOS Genie) reveal & spring-settle layers for dialogs and floating cards. */
-.fp-reveal-modal .lg-modal-card:not(.fp-reveal-copy),
-.fp-reveal-target[data-fp-revealing]{
+/* Legacy funnel opt-in layers; the default WAAPI paths animate the real element directly. */
+.fp-reveal-modal .lg-modal-card[data-fp-funnel],
+.fp-reveal-target[data-fp-funnel]{
   transform:var(--fp-reveal-transform,none)!important;
-  opacity:var(--fp-reveal-opacity,var(--fp-reveal-landed,0))!important;
+  opacity:var(--fp-reveal-opacity,1)!important;
 }
-.fp-reveal-modal .lg-dialog-scrim{
-  opacity:var(--fp-reveal-scrim,calc(var(--fp-reveal-landed,0) * .6))!important;
+.fp-reveal-modal .lg-dialog-scrim[data-fp-funnel],
+.lg-scrim[data-fp-funnel]{
+  opacity:var(--fp-reveal-scrim,1)!important;
 }
-.fp-reveal-modal[data-fp-reveal-landed]{--fp-reveal-landed:1}
 .fp-reveal-modal[data-fp-revealing] .lg-modal-card,
 .fp-reveal-target[data-fp-revealing]{
   pointer-events:none;
-  backdrop-filter:none;
-  -webkit-backdrop-filter:none;
 }
 .fp-reveal-sheet,
 .fp-reveal-surface{

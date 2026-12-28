@@ -603,7 +603,7 @@ test('新建与编辑保存均立即关闭弹窗并在后台执行，拆解保�
   assert.match(source, /已自动批准并加入待办/)
   assert.match(source, /已提交，等待评审后加入待办/)
   assert.match(source, /if \(!notice\?\.itemId \|\| notice\.kind === 'create'\) return/)
-  assert.match(source, /点击“保存”后立即转入后台，可继续操作其他页面；完成后会在右下角提示。/)
+  assert.doesNotMatch(source, /点击“保存”后立即转入后台/)
   assert.match(source, /const writeVersion = readKanbanWriteVersion\(boardCacheKey\)/)
   assert.match(source, /if \(background && writeVersion !== readKanbanWriteVersion\(boardCacheKey\)\) return/)
 

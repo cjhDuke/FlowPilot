@@ -35,6 +35,25 @@ test('全局与看板 hover 过渡缩短，导航图标不再多段甩动', () =
   assert.match(collaboration, /\.kanban-card:hover\{[^}]*translate:0 -1px/s)
 })
 
+test('页内弹窗展开时保持背景模糊，避免落位瞬间整页闪动', () => {
+  const motion = source('motion.css')
+  assert.doesNotMatch(motion, /data-fp-revealing[^}]*backdrop-filter:\s*none/s)
+  assert.match(motion, /\.fp-reveal-copy\{[^}]*backdrop-filter:none!important/s)
+})
+
+test('默认页内弹窗只走轻量 WAAPI，不再常驻 will-change 或克隆整窗', () => {
+  const motion = source('motion.css')
+  const sheet = source('sheet-motion.js')
+  assert.doesNotMatch(motion, /\.lg-modal-card,\.fp-options\{will-change:transform,opacity\}/)
+  assert.match(motion, /data-fp-funnel/)
+  assert.match(sheet, /useFunnel = false/)
+  assert.match(sheet, /mode === 'cloth' && useFunnel && canRunFunnel/)
+  assert.doesNotMatch(sheet, /function buildOpenSpec[\s\S]*?perspective\(1200px\)/)
+  assert.doesNotMatch(sheet, /function buildCloseSpec[\s\S]*?perspective\(1200px\)/)
+  assert.match(sheet, /function hasBackdropFilter/)
+  assert.match(sheet, /function prepareAnimationFrames/)
+})
+
 test('Git 树 hover 隔离到轻量预览，Squash 连线随图模型缓存', () => {
   const tree = source('git-tree.js')
   assert.match(tree, /function GraphHoverPreview/)
