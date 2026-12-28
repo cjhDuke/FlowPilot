@@ -107,7 +107,7 @@ async function check() {
         textareaShadow: getComputedStyle(textarea).boxShadow,
         placeholderColor: placeholder.color,
         placeholderOpacity: Number(placeholder.opacity),
-        infoSpread: spread(tops('.ca-info > details > summary')),
+        infoTops: tops('.ca-info > details > summary'),
         infoMaxHeight: Math.max(...heights('.ca-info > details > summary')),
         cardSpread: spread(tops('.ca-tree-card')),
       }
@@ -116,7 +116,9 @@ async function check() {
     assert.equal(initialLayout.textareaShadow, 'none')
     assert.notEqual(initialLayout.placeholderColor, 'rgb(30, 35, 44)')
     assert.ok(initialLayout.placeholderOpacity <= .8)
-    assert.ok(initialLayout.infoSpread < 2)
+    assert.ok(initialLayout.infoTops.length > 1)
+    assert.ok(initialLayout.infoTops.every((top, i, rows) => i === 0 || top > rows[i - 1]),
+      '信息区按纵向手风琴布局排列')
     assert.ok(initialLayout.infoMaxHeight <= 42, '折叠标题与状态文字应保持单行对齐')
     assert.ok(initialLayout.cardSpread < 2)
 
@@ -126,8 +128,8 @@ async function check() {
     await page.getByText('先跑冲突回归', {exact: true}).waitFor()
     await page.getByText(/Codex.*正在运行回归/i).waitFor()
     await page.getByText('执行过程 · 1 条记录', {exact: true}).click()
-    await page.getByText(/正在运行回归$/).filter({hasText: '命令'}).click()
-    await page.getByText('pytest -q', {exact: true}).waitFor()
+    await page.locator('.ca-chat-log').getByText(/正在运行回归$/).filter({hasText: '命令'}).click()
+    await page.locator('.ca-chat-log').getByText('pytest -q', {exact: true}).waitFor()
     assert.equal(submissions, 1)
     session.live = {text: '正在核对两个分支的搜索逻辑', phase: '分析并处理冲突', updated: new Date().toISOString()}
     await page.getByText('正在核对两个分支的搜索逻辑', {exact: true}).waitFor()

@@ -19,7 +19,7 @@ import {
   prHeadLabel,
 } from './dist/conflict-agent.js'
 import {createConflictTestTriage, conflictTestAutoOpen} from './dist/conflict-test-triage.js'
-import {compactConflictEvents, conflictProgress, conflictReviewable, conflictReviewQueue, createConflictFeedback} from './dist/conflict-chat.js'
+import {conflictTimeline, compactConflictEvents, conflictProgress, conflictReviewable, conflictReviewQueue, createConflictFeedback} from './dist/conflict-chat.js'
 
 // Drive component callbacks with persistent hook slots, without a browser or network.
 function batchPage(request, initialSessionId, projectRepo = 'D:/项目 A', sessionList = []) {
@@ -178,15 +178,26 @@ test('当前批次可追加未开启持续发现的开放 PR 并保留原批次'
       },
       batch_summary: [
         {pr_number: 7, status: 'ready'},
-        {pr_number: 8, status: 'ready'},
+        ...(calls.length ? [{pr_number: 8, status: 'ready'}] : []),
       ],
     }
   }, 'one', 'D:/项目 A', [{id: 'one', pr_number: 7, status: 'ready', batch}])
   t.after(page.close)
   await page.draw()
-  await page.button('远端 PR').onClick()
+  const sidebar = page.nodes().find(node => node.tag === 'aside')
+  assert.ok(findWithin(sidebar, node => node.props?.className === 'ca-progress'))
+  assert.equal(page.button('远端 PR'), undefined)
+  await page.button('添加 PR').onClick()
   await page.draw()
-  await page.button('同步远端开放 PR').onClick()
+  assert.equal(page.button('开始批量处理'), undefined)
+  assert.equal(page.button('加入当前批次（0）').disabled, true)
+  page.input('checkbox').onChange({target: {checked: true}})
+  await page.draw()
+  await page.button('取消添加').onClick()
+  await page.draw()
+  await page.button('添加 PR').onClick()
+  await page.draw()
+  assert.equal(page.input('checkbox').checked, false)
   await page.draw()
   page.input('checkbox').onChange({target: {checked: true}})
   await page.draw()
@@ -1242,7 +1253,7 @@ test('批量删除跳过运行中会话并汇总成功、失败与阻塞', async
     typeof node.props?.className === 'string'
     && node.props.className.includes('ca-session-main'))
   assert.deepEqual(rows().map(row => row.children[0].children[0]), [
-    'PR #3 · 持锁 PR', 'PR #7 · 运行中', 'PR #9 · 需求会话',
+    'PR #7 · 运行中', 'PR #3 · 持锁 PR', 'PR #9 · 需求会话',
     'PR #10 · 未跟踪内容', 'PR #11 · 清理异常',
   ])
   const runningCheck = page.nodes().find(node => node.tag === 'input'
@@ -1613,4 +1624,24 @@ test('等待实际 CI 时展示可续查入口', async t => {
   t.after(page.close)
   await page.draw()
   assert.match(page.text(), /继续核对 CI/)
+})
+
+test('冲突对话按微秒穿插模型正文与命令，去掉重复的最终消息并保留下一轮相同回复', () => {
+  const at = n => '2026-01-01T00:00:00.00000' + n + 'Z'
+  const messages = [
+    {role: 'user', content: '检查', created: at(1)},
+    {role: 'assistant', content: '完成', created: at(5)},
+    {role: 'user', content: '再检查', created: at(6)},
+    {role: 'assistant', content: '完成', created: at(7)},
+  ]
+  const events = [
+    {id: '1', kind: 'text', detail: '先核对', created: at(2)},
+    {id: '2', kind: 'command', title: '运行测试', created: at(3)},
+    {id: '3', kind: 'text', detail: '完成', created: at(4)},
+    {id: '4', kind: 'text', detail: '错误流', data: '{"stream":"stderr"}', created: at(4)},
+  ]
+  const rows = conflictTimeline(messages, events)
+  assert.deepEqual(rows.map(row => row.content || row.event.title),
+    ['检查', '先核对', '运行测试', '完成', '再检查', '完成'])
+  assert.equal(conflictTimeline([], events, {text: '完成'}).length, 3)
 })
