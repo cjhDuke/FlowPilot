@@ -421,6 +421,9 @@ def create_app(database, *, start_auto_sync=False):
         if os.environ.get("FLOWPILOT_PREVIEW") == "1":
             import preview_samples
             preview_samples.seed(connect, database)
+        if os.environ.get("FLOWPILOT_LOG_SAMPLES") == "1":
+            import log_export_samples
+            log_export_samples.seed(connect, database)
     catalog = tool_catalog()
 
     @app.post("/api/git/agent/resolve")

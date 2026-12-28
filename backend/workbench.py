@@ -29,6 +29,7 @@ import scheduler
 import wsl_fixture
 import workflow_templates
 import maintenance
+import log_export
 import pty_manager
 import collab_hub
 import main_agents
@@ -464,6 +465,7 @@ def register(app, connect, database, lease, adapter=codex_adapter):
     workflow_templates.register(router, connect, database, wb_scheduler, token)
     conflict_agent.register(router, connect, database, wb_scheduler, lease)
     maintenance.register(router, connect, database, adapter)
+    log_export.register(router, connect)
     pty_manager.register_routes(app, router, connect, token)
     collab_hub.register_routes(router, connect)
     with connect() as conn:

@@ -10,6 +10,7 @@
     "test": "node --test frontend/*.test.mjs",
     "smoke": "node frontend/ui-smoke.cjs && node frontend/ui-smoke.cjs --guided",
     "smoke:ui-motion": "node frontend/ui-motion-smoke.cjs",
+    "smoke:logs": "node frontend/log-export-smoke.cjs",
     "smoke:kanban-create": "node frontend/kanban-async-create-smoke.cjs",
     "smoke:kanban-edit": "node frontend/kanban-edit-save-smoke.cjs",
     "smoke:kanban-draft": "node frontend/kanban-draft-smoke.cjs",
