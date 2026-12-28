@@ -681,6 +681,21 @@ public static class FlowPilotFolderPicker {
 
 
 def _repo_key(base):
+    git_dir = _resolve_git_dir(base)
+    if git_dir is not None:
+        common_file = git_dir / "commondir"
+        if common_file.is_file():
+            try:
+                raw = common_file.read_text("utf-8", errors="ignore").strip()
+            except OSError:
+                raw = ""
+            if raw:
+                common = Path(raw)
+                if not common.is_absolute():
+                    common = (git_dir / common).resolve()
+                return str(common.parent if common.name == ".git" else common)
+        resolved = git_dir.resolve()
+        return str(resolved.parent if resolved.name == ".git" else resolved)
     common = _text(_run(base, ["rev-parse", "--git-common-dir"], check=False)).strip()
     if not common:
         return str(base)
@@ -1137,10 +1152,15 @@ def _branch_name(base, name):
     if (not value or len(value) > 200 or value.startswith("-")
             or not REF_PATTERN.fullmatch(value)):
         raise GitError("分支名不合法。")
-    checked = _run(base, ["check-ref-format", "--branch", value], check=False)
-    if checked.returncode:
+    if not _branch_format_valid(str(base), value):
         raise GitError("分支名不符合 Git 规范。")
     return value
+
+
+@lru_cache(maxsize=1024)
+def _branch_format_valid(base_key, value):
+    checked = _run(Path(base_key), ["check-ref-format", "--branch", value], check=False)
+    return checked.returncode == 0
 
 
 def _branch_tip(base, name):
@@ -1170,7 +1190,7 @@ def _commit_ref(base, ref):
 
 
 def _worktree_for(base, branch):
-    for worktree in _worktrees(base):
+    for worktree in _worktrees(base, include_status=False):
         if worktree.get("branch") == branch and not worktree.get("bare"):
             return worktree
     return None
@@ -1256,7 +1276,7 @@ def _save_worktree_base(conn, key, path, branch):
 
 
 def _require_clean_worktree(base, value, role):
-    target, worktree = _worktree_at(base, value)
+    target, worktree = _worktree_at(base, value, include_status=False)
     if worktree.get("bare"):
         raise GitError(f"{role}是裸仓库，不能执行这个操作。")
     if worktree.get("locked"):
@@ -1301,23 +1321,7 @@ def _failure_text(result):
 
 
 def _operation_blocker(path):
-    labels = {
-        "MERGE_HEAD": "合并",
-        "rebase-merge": "Rebase",
-        "rebase-apply": "Rebase/Apply",
-        "CHERRY_PICK_HEAD": "Cherry-pick",
-        "REVERT_HEAD": "Revert",
-    }
-    for marker, label in labels.items():
-        raw = _text(_run(path, ["rev-parse", "--git-path", marker], check=False)).strip()
-        if not raw:
-            continue
-        marker_path = Path(raw)
-        if not marker_path.is_absolute():
-            marker_path = Path(path) / marker_path
-        if marker_path.exists():
-            return label
-    return ""
+    return _operation_kind(path)[1]
 
 
 _OPERATION_MARKERS = (
@@ -2435,14 +2439,63 @@ def rebase_branch(repo=None, source="", target=""):
     return _operation_result("rebase", source_name, target_name, worktree["path"], output)
 
 
+def _resolve_integration_ref(repo_path, requested=""):
+    if requested:
+        value = _normalize_ref(requested, "集成分支")
+        sha = _local_branch_tip(repo_path, value)
+        if sha:
+            return value, sha
+        remote_sha = _text(_run(
+            repo_path,
+            ["rev-parse", "--verify", f"refs/remotes/{value}^{{commit}}"],
+            check=False,
+        )).strip()
+        if remote_sha:
+            return value, remote_sha
+        raise GitError("找不到这个集成分支。")
+    refs, _ = _refs_with_upstream(repo_path)
+    return _integration_ref({"refs": refs, "head": _head(repo_path)}, "")
+
+
+def _add_worktree_entry(repo_path, *, target, name, mode, start, commit,
+                        base_name, base_sha, args, conn):
+    if target.exists():
+        if not target.is_dir():
+            raise GitError("工作树目标路径已存在且不是文件夹。")
+        try:
+            if any(target.iterdir()):
+                raise GitError(
+                    f"工作树目标文件夹 {target} 已存在且不为空。"
+                    "请改成一个不存在或为空的新路径（例如在目录名后加 -2），或先移除旧 worktree。"
+                )
+        except OSError as error:
+            raise GitError("无法检查工作树目标文件夹。") from error
+    result = _run(repo_path, args, check=False, timeout=120)
+    if result.returncode:
+        raise GitError(_failure_text(result))
+    worktree = next(
+        (
+            item for item in _worktrees(repo_path, include_status=False)
+            if item.get("path")
+            and os.path.normcase(str(Path(item["path"]).resolve()))
+            == os.path.normcase(str(target))
+        ),
+        {},
+    )
+    shared_env = worktree_env.link_shared_env(repo_path, target)
+    _save_worktree_base(conn, _repo_key(repo_path), target, base_name)
+    return {"path": str(target), "branch": name, "mode": mode,
+            "start": start, "start_sha": commit, "base": base_name,
+            "base_sha": base_sha, "worktree": worktree, "shared_env": shared_env}
+
+
 def create_worktree(repo=None, path="", branch="", create=True, start="HEAD",
                      mode=None, base="", conn=None):
     repo_path = _repo(repo)
-    info = overview(repo_path)
     selected = mode or ("branch" if create else "existing")
     if selected not in {"branch", "detached", "existing"}:
         raise GitError("工作树创建方式不合法。")
-    base_name, base_sha = _integration_ref(info, base)
+    base_name, base_sha = _resolve_integration_ref(repo_path, base)
     name = ""
     commit = ""
     if selected == "branch":
@@ -2463,35 +2516,16 @@ def create_worktree(repo=None, path="", branch="", create=True, start="HEAD",
     explicit_path = str(path or "").strip()
     target = (_target_path(repo_path, explicit_path) if explicit_path
               else _default_worktree_path(repo_path, label))
-    if target.exists():
-        if not target.is_dir():
-            raise GitError("工作树目标路径已存在且不是文件夹。")
-        try:
-            if any(target.iterdir()):
-                raise GitError(
-                    f"工作树目标文件夹 {target} 已存在且不为空。"
-                    "请改成一个不存在或为空的新路径（例如在目录名后加 -2），或先移除旧 worktree。"
-                )
-        except OSError as error:
-            raise GitError("无法检查工作树目标文件夹。") from error
     if selected == "branch":
         args = ["worktree", "add", "-b", name, str(target), commit]
     elif selected == "detached":
         args = ["worktree", "add", "--detach", str(target), commit]
     else:
         args = ["worktree", "add", str(target), name]
-    result = _run(repo_path, args, check=False, timeout=120)
-    if result.returncode:
-        raise GitError(_failure_text(result))
-    worktree = next((item for item in _worktrees(repo_path)
-                     if item.get("path")
-                     and os.path.normcase(str(Path(item["path"]).resolve()))
-                     == os.path.normcase(str(target))), {})
-    shared_env = worktree_env.link_shared_env(repo_path, target)
-    _save_worktree_base(conn, _repo_key(repo_path), target, base_name)
-    return {"path": str(target), "branch": name, "mode": selected,
-            "start": start, "start_sha": commit, "base": base_name,
-            "base_sha": base_sha, "worktree": worktree, "shared_env": shared_env}
+    return _add_worktree_entry(
+        repo_path, target=target, name=name, mode=selected, start=start,
+        commit=commit, base_name=base_name, base_sha=base_sha, args=args, conn=conn,
+    )
 
 
 def claim_worktree(repo=None, branch="", path="", *, sync_main=False, progress=None):
@@ -2514,10 +2548,13 @@ def claim_worktree(repo=None, branch="", path="", *, sync_main=False, progress=N
         if is_fork and sync_main:
             report("正在同步上游与 Fork 的 main…")
             try:
-                _sync_fork_main_locked(base)
+                synced = _sync_fork_main_locked(
+                    base, verified_remotes=True, main_only_fetch=True,
+                )
             except GitError as exc:
                 raise GitError(f"本地 main 与 upstream/main 同步失败：{exc}") from exc
-            main_sha = _local_branch_tip(base, "main")
+            main_sha = synced["local_after"]
+            upstream_sha = synced["upstream"]
             remote_name = "upstream"
             upstream = "upstream/main"
         else:
@@ -2530,23 +2567,37 @@ def claim_worktree(repo=None, branch="", path="", *, sync_main=False, progress=N
             remote_name, separator, remote_branch = upstream.partition("/")
             if not separator or remote_branch != "main":
                 raise GitError(f"本地 main 的上游是 {upstream}，不是 main 分支。")
-            remote_name = _remote_name(base, remote_name)
+            if not re.fullmatch(r"[A-Za-z0-9._-]{1,80}", remote_name):
+                raise GitError("远端名称不合法。")
+            if remote_name not in remotes:
+                raise GitError(f"没有配置远端 {remote_name}。")
             if sync_main:
                 report("正在同步远端 main…")
                 try:
-                    _sync_branch_locked(base, "main", remote_name, direction="remote-to-local")
+                    synced = _sync_branch_locked(
+                        base, "main", remote_name, direction="remote-to-local",
+                        verified_remote=True, known_local_sha=main_sha,
+                        known_upstream=upstream, main_only_fetch=True,
+                    )
                 except GitError as exc:
                     raise GitError(f"本地 main 与 {upstream} 同步失败：{exc}") from exc
-                main_sha = _local_branch_tip(base, "main")
+                main_sha = synced["after"]
+                upstream_sha = synced["remote_after"]
             else:
                 report("正在检查远端 main…")
-                fetch_remote(repo=str(base), remote=remote_name, prune=True)
-        upstream_ref = f"refs/remotes/{remote_name}/main"
-        upstream_sha = _text(_run(
-            base, ["rev-parse", "--verify", f"{upstream_ref}^{{commit}}"], check=False,
-        )).strip()
-        if not upstream_sha:
-            raise GitError(f"远端 {remote_name} 没有 main 分支，无法领取需求。")
+                fetched = _fetch_branch_ref(base, remote_name, "main", timeout=180)
+                if fetched.returncode:
+                    message = _failure_text(fetched)
+                    if "couldn't find remote ref" in message.casefold():
+                        raise GitError(f"远端 {remote_name} 没有 main 分支，无法领取需求。")
+                    raise GitError(f"Fetch 失败：{message}")
+                upstream_sha = _text(_run(
+                    base,
+                    ["rev-parse", "--verify", f"refs/remotes/{remote_name}/main^{{commit}}"],
+                    check=False,
+                )).strip()
+                if not upstream_sha:
+                    raise GitError(f"远端 {remote_name} 没有 main 分支，无法领取需求。")
         if main_sha != upstream_sha:
             ahead, behind = _branch_relation(base, main_sha, upstream_sha)
             raise GitError(
@@ -2567,7 +2618,7 @@ def claim_worktree(repo=None, branch="", path="", *, sync_main=False, progress=N
                 raise GitError(f"无法创建 Worktree 根目录 {root}。") from error
             target_path = str(root / _safe_slug(name))
         target = Path(target_path).resolve() if str(target_path or "").strip() else None
-        worktrees = _worktrees(base)
+        worktrees = _worktrees(base, include_status=False)
         existing_branch = _local_branch_tip(base, name)
         existing_for_branch = next(
             (
@@ -2582,7 +2633,6 @@ def claim_worktree(repo=None, branch="", path="", *, sync_main=False, progress=N
                 raise GitError(
                     f"这个分支已经在另一个工作树中检出：{existing_path}。"
                 )
-            base_name, base_sha = _integration_ref(overview(base), "main")
             return {
                 "repo": str(base),
                 "path": str(existing_path),
@@ -2590,38 +2640,45 @@ def claim_worktree(repo=None, branch="", path="", *, sync_main=False, progress=N
                 "mode": "existing",
                 "start": "main",
                 "start_sha": existing_branch or main_sha,
-                "base": base_name,
-                "base_sha": base_sha,
+                "base": "main",
+                "base_sha": main_sha,
                 "worktree": existing_for_branch,
                 "shared_env": None,
                 "reused": True,
             }
         if existing_branch:
-            created = create_worktree(
-                repo=str(base), path=str(target) if target is not None else "",
-                branch=name, create=True, start=main_sha, mode="existing", base="main",
+            if target is None:
+                target = _default_worktree_path(base, name)
+            created = _add_worktree_entry(
+                base, target=target, name=name, mode="existing",
+                start=main_sha, commit=existing_branch,
+                base_name="main", base_sha=main_sha,
+                args=["worktree", "add", str(target), name], conn=None,
             )
             created["reused"] = True
         else:
-            if target is not None:
-                occupied = next(
-                    (
-                        item for item in worktrees
-                        if item.get("path")
-                        and not item.get("bare")
-                        and os.path.normcase(str(Path(item["path"]).resolve()))
-                        == os.path.normcase(str(target))
-                    ),
-                    None,
+            if target is None:
+                target = _default_worktree_path(base, name)
+            occupied = next(
+                (
+                    item for item in worktrees
+                    if item.get("path")
+                    and not item.get("bare")
+                    and os.path.normcase(str(Path(item["path"]).resolve()))
+                    == os.path.normcase(str(target))
+                ),
+                None,
+            )
+            if occupied:
+                owner = occupied.get("branch") or "未知分支"
+                raise GitError(
+                    f"Worktree 目标目录已经由分支 {owner} 使用，请更换分支名或根目录。"
                 )
-                if occupied:
-                    owner = occupied.get("branch") or "未知分支"
-                    raise GitError(
-                        f"Worktree 目标目录已经由分支 {owner} 使用，请更换分支名或根目录。"
-                    )
-            created = create_worktree(
-                repo=str(base), path=str(target) if target is not None else "",
-                branch=name, create=True, start=main_sha, mode="branch", base="main",
+            created = _add_worktree_entry(
+                base, target=target, name=name, mode="branch",
+                start=main_sha, commit=main_sha,
+                base_name="main", base_sha=main_sha,
+                args=["worktree", "add", "-b", name, str(target), main_sha], conn=None,
             )
             created["reused"] = False
         created.update({
@@ -3358,6 +3415,18 @@ def fetch_remote(repo=None, remote="origin", prune=True, expected_main_sha=""):
         return {"remote": remote_name, "prune": prune, "message": _failure_text(result)}
 
 
+def _fetch_branch_ref(base, remote, branch, *, timeout=180):
+    return _run(
+        base,
+        [
+            "fetch", "--no-prune", "--no-tags", "--no-write-fetch-head", "--refmap=",
+            remote, f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}",
+        ],
+        check=False,
+        timeout=timeout,
+    )
+
+
 def push_branch(repo=None, branch="", remote="origin", set_upstream=True, force=False):
     base = _repo(repo)
     remote_name = _remote_name(base, remote)
@@ -3380,6 +3449,8 @@ def push_branch(repo=None, branch="", remote="origin", set_upstream=True, force=
 
 
 def _branch_relation(base, local_sha, remote_sha):
+    if local_sha and local_sha == remote_sha:
+        return 0, 0
     if not remote_sha:
         count = _text(_run(base, ["rev-list", "--count", local_sha], check=False)).strip()
         return int(count) if count.isdigit() else 0, 0
@@ -3406,15 +3477,28 @@ def sync_branch(repo=None, branch="", remote="origin", direction="both"):
         )
 
 
-def _sync_branch_locked(base, branch="", remote="origin", direction="both"):
-    remote_name = _remote_name(base, remote)
+def _sync_branch_locked(
+    base,
+    branch="",
+    remote="origin",
+    direction="both",
+    *,
+    verified_remote=False,
+    known_local_sha=None,
+    known_upstream=None,
+    main_only_fetch=False,
+):
+    remote_name = remote if verified_remote else _remote_name(base, remote)
     name = _branch_name(base, branch)
     if direction not in {"remote-to-local", "local-to-remote", "both"}:
         raise GitError("同步方式不合法。")
-    local_before = _local_branch_tip(base, name)
+    local_before = (
+        known_local_sha if known_local_sha is not None
+        else _local_branch_tip(base, name)
+    )
     if not local_before and direction == "local-to-remote":
         raise GitError(f"本地没有分支 {name}，无法推送到远端。")
-    upstream = _text(_run(
+    upstream = known_upstream if known_upstream is not None else _text(_run(
         base, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", f"{name}@{{upstream}}"],
         check=False,
     )).strip()
@@ -3422,14 +3506,24 @@ def _sync_branch_locked(base, branch="", remote="origin", direction="both"):
     has_upstream = upstream.startswith(remote_name + "/")
     if has_upstream:
         remote_branch = upstream[len(remote_name) + 1:]
-    if not remote_branch or _run(
-        base, ["check-ref-format", "--branch", remote_branch], check=False,
-    ).returncode:
+    if not remote_branch or not _branch_format_valid(str(base), remote_branch):
         raise GitError("远端分支名不合法。")
 
-    fetched = _run(base, ["fetch", "--prune", remote_name], check=False, timeout=180)
+    if main_only_fetch and remote_branch == "main":
+        fetched = _fetch_branch_ref(base, remote_name, remote_branch, timeout=180)
+    else:
+        fetched = _run(base, ["fetch", "--prune", remote_name], check=False, timeout=180)
     if fetched.returncode:
-        raise GitError(f"Fetch 失败：{_failure_text(fetched)}")
+        message = _failure_text(fetched)
+        if (
+            main_only_fetch
+            and remote_branch == "main"
+            and "couldn't find remote ref" in message.casefold()
+        ):
+            raise GitError(
+                f"远端 {remote_name} 没有分支 {remote_branch}，无法同步到本地。",
+            )
+        raise GitError(f"Fetch 失败：{message}")
 
     remote_ref = f"refs/remotes/{remote_name}/{remote_branch}"
     remote_result = _run(
@@ -3437,7 +3531,7 @@ def _sync_branch_locked(base, branch="", remote="origin", direction="both"):
     )
     remote_before = (_text(remote_result).strip()
                      if remote_result.returncode == 0 else "")
-    local_current = _local_branch_tip(base, name)
+    local_current = local_before
     steps = [{"action": "fetch", "status": "success",
               "message": f"已更新 {remote_name} 的远端引用。"}]
     local_after = local_current
@@ -3471,53 +3565,62 @@ def _sync_branch_locked(base, branch="", remote="origin", direction="both"):
         elif remote_before == local_current:
             steps.append({"action": "fast-forward", "status": "none",
                           "message": "本地与远端已经一致。"})
-        elif _is_ancestor(base, remote_before, local_current):
-            steps.append({"action": "fast-forward", "status": "none",
-                          "message": "本地领先远端，无需从远端快进。"})
-        elif not _is_ancestor(base, local_current, remote_before):
-            raise GitError(
-                "本地与远端分支已经分叉，未执行合并、变基或强推。"
-                "可先使用 Merge、Rebase 或 Agent 冲突处理统一历史后再同步。",
-            )
         else:
-            target = _worktree_for(base, name)
-            if target:
-                if target.get("locked"):
-                    raise GitError("工作树已锁定，不能从远端同步这个分支。")
-                target_path = Path(target["path"])
-                dirty = _status(base, str(target_path))
-                if dirty is None:
-                    raise GitError("工作树不可用，不能从远端同步这个分支。")
-                if dirty:
-                    raise GitError(
-                        f"工作树有 {dirty} 个未提交改动，请先提交或暂存后再同步。",
-                    )
-                blocker = _operation_blocker(target_path)
-                if blocker:
-                    raise GitError(
-                        f"工作树正处在未完成的 {blocker} 状态，请先继续或回退。",
-                    )
-                merged = _run(
-                    target_path, ["merge", "--ff-only", "--no-overwrite-ignore", remote_ref],
-                    check=False, timeout=120,
+            ahead, behind = _branch_relation(base, local_current, remote_before)
+            if ahead and behind:
+                raise GitError(
+                    "本地与远端分支已经分叉，未执行合并、变基或强推。"
+                    "可先使用 Merge、Rebase 或 Agent 冲突处理统一历史后再同步。",
                 )
-                if merged.returncode:
-                    raise GitError(f"快进失败：{_failure_text(merged)}")
-                local_after = _head(target_path)["sha"]
-                location = str(target_path)
+            if ahead:
+                steps.append({"action": "fast-forward", "status": "none",
+                              "message": "本地领先远端，无需从远端快进。"})
             else:
-                updated = _run(
-                    base, ["update-ref", f"refs/heads/{name}", remote_before, local_current],
-                    check=False,
-                )
-                if updated.returncode:
-                    raise GitError(f"更新本地分支失败：{_failure_text(updated)}")
-                local_after = remote_before
-                location = "本地引用"
-            steps.append({
-                "action": "fast-forward", "status": "success",
-                "message": f"{location} 已快进到 {local_after[:7]}。",
-            })
+                if not behind:
+                    raise GitError(
+                        "本地与远端分支已经分叉，未执行合并、变基或强推。"
+                        "可先使用 Merge、Rebase 或 Agent 冲突处理统一历史后再同步。",
+                    )
+                target = _worktree_for(base, name)
+                if target:
+                    if target.get("locked"):
+                        raise GitError("工作树已锁定，不能从远端同步这个分支。")
+                    target_path = Path(target["path"])
+                    dirty = _status(base, str(target_path))
+                    if dirty is None:
+                        raise GitError("工作树不可用，不能从远端同步这个分支。")
+                    if dirty:
+                        raise GitError(
+                            f"工作树有 {dirty} 个未提交改动，请先提交或暂存后再同步。",
+                        )
+                    blocker = _operation_blocker(target_path)
+                    if blocker:
+                        raise GitError(
+                            f"工作树正处在未完成的 {blocker} 状态，请先继续或回退。",
+                        )
+                    merged = _run(
+                        target_path,
+                        ["merge", "--ff-only", "--no-overwrite-ignore", remote_ref],
+                        check=False, timeout=120,
+                    )
+                    if merged.returncode:
+                        raise GitError(f"快进失败：{_failure_text(merged)}")
+                    local_after = remote_before
+                    location = str(target_path)
+                else:
+                    updated = _run(
+                        base,
+                        ["update-ref", f"refs/heads/{name}", remote_before, local_current],
+                        check=False,
+                    )
+                    if updated.returncode:
+                        raise GitError(f"更新本地分支失败：{_failure_text(updated)}")
+                    local_after = remote_before
+                    location = "本地引用"
+                steps.append({
+                    "action": "fast-forward", "status": "success",
+                    "message": f"{location} 已快进到 {local_after[:7]}。",
+                })
 
     if direction in {"local-to-remote", "both"}:
         _, current_local = _branch_tip(base, name)
@@ -3525,12 +3628,16 @@ def _sync_branch_locked(base, branch="", remote="origin", direction="both"):
             remote_state = "missing"
         elif current_local == remote_after:
             remote_state = "equal"
-        elif _is_ancestor(base, remote_after, current_local):
-            remote_state = "ahead"
-        elif _is_ancestor(base, current_local, remote_after):
-            remote_state = "behind"
         else:
-            remote_state = "diverged"
+            ahead, behind = _branch_relation(base, current_local, remote_after)
+            if ahead and behind:
+                remote_state = "diverged"
+            elif ahead:
+                remote_state = "ahead"
+            elif behind:
+                remote_state = "behind"
+            else:
+                remote_state = "equal"
         if remote_state == "equal":
             steps.append({"action": "push", "status": "none",
                           "message": "远端已经是最新状态。"})
@@ -3599,23 +3706,54 @@ def sync_fork_main(repo=None, fork_remote="origin", upstream_remote="upstream"):
         )
 
 
-def _sync_fork_main_locked(base, fork_remote="origin", upstream_remote="upstream"):
-    fork_name = _remote_name(base, fork_remote)
-    upstream_name = _remote_name(base, upstream_remote)
+def _sync_fork_main_locked(
+    base, fork_remote="origin", upstream_remote="upstream", *,
+    verified_remotes=False, main_only_fetch=False,
+):
+    if verified_remotes:
+        fork_name = str(fork_remote or "").strip()
+        upstream_name = str(upstream_remote or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9._-]{1,80}", fork_name):
+            raise GitError("远端名称不合法。")
+        if not re.fullmatch(r"[A-Za-z0-9._-]{1,80}", upstream_name):
+            raise GitError("远端名称不合法。")
+    else:
+        fork_name = _remote_name(base, fork_remote)
+        upstream_name = _remote_name(base, upstream_remote)
     if fork_name == upstream_name:
         raise GitError("Fork 远端与上游远端不能相同。")
     name = "main"
 
-    fetched_upstream = _run(
-        base, ["fetch", "--prune", upstream_name], check=False, timeout=180,
-    )
+    fork_missing = False
+    if main_only_fetch:
+        fetched_upstream = _fetch_branch_ref(base, upstream_name, name, timeout=180)
+    else:
+        fetched_upstream = _run(
+            base, ["fetch", "--prune", upstream_name], check=False, timeout=180,
+        )
     if fetched_upstream.returncode:
-        raise GitError(f"Fetch 上游失败：{_failure_text(fetched_upstream)}")
-    fetched_fork = _run(
-        base, ["fetch", "--prune", fork_name], check=False, timeout=180,
-    )
+        message = _failure_text(fetched_upstream)
+        if (
+            main_only_fetch
+            and "couldn't find remote ref" in message.casefold()
+        ):
+            raise GitError(f"上游远端 {upstream_name} 没有分支 {name}。")
+        raise GitError(f"Fetch 上游失败：{message}")
+    if main_only_fetch:
+        fetched_fork = _fetch_branch_ref(base, fork_name, name, timeout=180)
+    else:
+        fetched_fork = _run(
+            base, ["fetch", "--prune", fork_name], check=False, timeout=180,
+        )
     if fetched_fork.returncode:
-        raise GitError(f"Fetch Fork 失败：{_failure_text(fetched_fork)}")
+        message = _failure_text(fetched_fork)
+        if (
+            main_only_fetch
+            and "couldn't find remote ref" in message.casefold()
+        ):
+            fork_missing = True
+        else:
+            raise GitError(f"Fetch Fork 失败：{message}")
 
     upstream_ref = f"refs/remotes/{upstream_name}/{name}"
     fork_ref = f"refs/remotes/{fork_name}/{name}"
@@ -3624,43 +3762,47 @@ def _sync_fork_main_locked(base, fork_remote="origin", upstream_remote="upstream
     )).strip()
     if not upstream_sha:
         raise GitError(f"上游远端 {upstream_name} 没有分支 {name}。")
-    fork_before = _text(_run(
-        base, ["rev-parse", "--verify", f"{fork_ref}^{{commit}}"], check=False,
-    )).strip()
+    if fork_missing:
+        fork_before = ""
+        _run(base, ["update-ref", "-d", fork_ref], check=False)
+    else:
+        fork_before = _text(_run(
+            base, ["rev-parse", "--verify", f"{fork_ref}^{{commit}}"], check=False,
+        )).strip()
     local_ref = f"refs/heads/{name}"
     local_before = _local_branch_tip(base, name)
 
     if fork_before and fork_before != upstream_sha:
-        if not _is_ancestor(base, fork_before, upstream_sha):
-            ahead, behind = _branch_relation(base, fork_before, upstream_sha)
-            if ahead and behind:
-                raise GitError(
-                    f"个人 Fork {fork_name}/{name} 与 {upstream_name}/{name} 已分叉，"
-                    f"不能一键同步；未改动本地 {name}。"
-                )
-            if ahead:
-                raise GitError(
-                    f"个人 Fork {fork_name}/{name} 领先 {upstream_name}/{name} "
-                    f"{ahead} 个提交；请通过 Pull Request 提交，未改动本地 {name}。"
-                )
+        ahead, behind = _branch_relation(base, fork_before, upstream_sha)
+        if ahead and behind:
+            raise GitError(
+                f"个人 Fork {fork_name}/{name} 与 {upstream_name}/{name} 已分叉，"
+                f"不能一键同步；未改动本地 {name}。"
+            )
+        if ahead:
+            raise GitError(
+                f"个人 Fork {fork_name}/{name} 领先 {upstream_name}/{name} "
+                f"{ahead} 个提交；请通过 Pull Request 提交，未改动本地 {name}。"
+            )
 
     if local_before and local_before != upstream_sha:
-        if not _is_ancestor(base, local_before, upstream_sha):
-            ahead, behind = _branch_relation(base, local_before, upstream_sha)
-            if ahead and behind:
-                raise GitError(
-                    f"本地 {name} 与 {upstream_name}/{name} 已分叉，"
-                    f"不能快进同步；未改动 {fork_name}/{name} 或本地 {name}。"
-                )
+        ahead, behind = _branch_relation(base, local_before, upstream_sha)
+        if ahead and behind:
+            raise GitError(
+                f"本地 {name} 与 {upstream_name}/{name} 已分叉，"
+                f"不能快进同步；未改动 {fork_name}/{name} 或本地 {name}。"
+            )
+        if ahead:
             raise GitError(
                 f"本地 {name} 领先 {upstream_name}/{name} {ahead} 个提交；"
                 f"未改动 {fork_name}/{name} 或本地 {name}。"
             )
-        checked_out = _worktree_for(base, name)
-        if checked_out:
-            _require_clean_worktree(
-                base, checked_out["path"], f"本地 {name} ",
-            )
+        if behind:
+            checked_out = _worktree_for(base, name)
+            if checked_out:
+                _require_clean_worktree(
+                    base, checked_out["path"], f"本地 {name} ",
+                )
 
     steps = [{
         "action": "fetch", "status": "success",

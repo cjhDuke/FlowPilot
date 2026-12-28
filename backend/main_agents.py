@@ -2362,7 +2362,54 @@ def remove_clean_worktree(conn, root, target, branch, confirmation_token=""):
         raise HTTPException(503 if exc.timed_out else 409, str(exc)) from exc
 
 
-def _validate_bound_workspace(requirement: dict) -> tuple[Path, Path, str]:
+def _workspace_git_state(worktree: Path) -> dict:
+    try:
+        output = repositories._git(
+            worktree,
+            "rev-parse",
+            "--show-toplevel",
+            "--absolute-git-dir",
+            "--git-common-dir",
+            "HEAD^{commit}",
+            allowed=(0, 128),
+        )
+    except Exception:
+        raise HTTPException(409, "需求绑定的 Worktree 无效或不是 Git 工作区。") from None
+    lines = output.decode("utf-8", "replace").splitlines()
+    if len(lines) < 3 or not lines[0].strip() or not lines[1].strip():
+        raise HTTPException(409, "需求绑定的 Worktree 无效或不是 Git 工作区。")
+    top = lines[0].strip()
+    git_dir_raw = lines[1].strip()
+    common_dir_raw = lines[2].strip()
+    head = lines[3].strip() if len(lines) >= 4 else ""
+    if "^{" in head or not re.fullmatch(r"[0-9a-fA-F]{40,64}", head):
+        head = ""
+    branch = ""
+    try:
+        head_file = Path(git_dir_raw) / "HEAD"
+        if head_file.is_file():
+            content = head_file.read_text(encoding="utf-8", errors="replace").strip()
+            if content.startswith("ref: refs/heads/"):
+                branch = content[len("ref: refs/heads/"):].strip()
+    except OSError:
+        branch = ""
+    if not branch:
+        try:
+            branch = repositories._git(
+                worktree, "symbolic-ref", "--quiet", "--short", "HEAD", allowed=(0, 1),
+            ).decode("utf-8", "replace").strip()
+        except Exception:
+            raise HTTPException(409, "需求绑定的 Worktree 无效或不是 Git 工作区。") from None
+    return {
+        "top": top,
+        "branch": branch,
+        "head": head,
+        "git_dir": _resolved_git_output(worktree, git_dir_raw),
+        "common_dir": _resolved_git_output(worktree, common_dir_raw),
+    }
+
+
+def _bound_workspace(requirement: dict) -> tuple[Path, Path, str, dict]:
     repo_root = str(requirement.get("repo") or requirement.get("project_repo") or "").strip()
     worktree_path = str(requirement.get("worktree") or "").strip()
     branch = str(requirement.get("branch") or "").strip()
@@ -2372,26 +2419,30 @@ def _validate_bound_workspace(requirement: dict) -> tuple[Path, Path, str]:
     worktree = Path(worktree_path).resolve()
     if not root.is_dir() or not worktree.is_dir():
         raise HTTPException(409, "需求绑定的仓库或 Worktree 已不存在，请重新选择工作树。")
-    try:
-        top = repositories._git(worktree, "rev-parse", "--show-toplevel").decode("utf-8").strip()
-        head_branch = repositories._git(
-            worktree, "symbolic-ref", "--quiet", "--short", "HEAD", allowed=(0, 1),
-        ).decode("utf-8", "replace").strip()
-    except Exception:
-        raise HTTPException(409, "需求绑定的 Worktree 无效或不是 Git 工作区。") from None
-    if not top or Path(top).resolve() != worktree:
+    state = _workspace_git_state(worktree)
+    if not state["top"] or Path(state["top"]).resolve() != worktree:
         raise HTTPException(409, "需求绑定的路径不是预期的 Worktree 根目录。")
+    head_branch = state["branch"]
     if head_branch != branch:
         raise HTTPException(409, f"Worktree 当前分支是 {head_branch or '未知'}，与需求分支 {branch} 不一致。")
+    return root, worktree, branch, state
+
+
+def _validate_bound_workspace(requirement: dict) -> tuple[Path, Path, str]:
+    root, worktree, branch, _ = _bound_workspace(requirement)
     return root, worktree, branch
+
+
+def _resolved_git_output(path: Path, value: str) -> str:
+    target = Path(str(value or "").strip())
+    if not target.is_absolute():
+        target = path / target
+    return str(target.resolve())
 
 
 def _git_resolved_path(path: Path, option: str) -> str:
     value = repositories._git(path, "rev-parse", option).decode("utf-8", "replace").strip()
-    target = Path(value)
-    if not target.is_absolute():
-        target = path / target
-    return str(target.resolve())
+    return _resolved_git_output(path, value)
 
 
 def _path_key(value: str | Path) -> str:
@@ -2408,24 +2459,68 @@ def _worktree_snapshot(path: Path) -> dict | None:
         resolved = path.resolve()
         if not resolved.is_dir():
             return None
-        top = repositories._git(resolved, "rev-parse", "--show-toplevel").decode(
-            "utf-8", "replace",
-        ).strip()
+        output = repositories._git(
+            resolved,
+            "rev-parse", "--show-toplevel", "--absolute-git-dir", "--git-common-dir",
+        ).decode("utf-8", "replace")
+        lines = output.splitlines()
+        if len(lines) < 3:
+            return None
+        top, git_dir_raw, common_dir_raw = (line.strip() for line in lines[:3])
         if not top or _path_key(top) != _path_key(resolved):
             return None
-        branch = repositories._git(
-            resolved, "symbolic-ref", "--quiet", "--short", "HEAD", allowed=(0, 1),
-        ).decode("utf-8", "replace").strip()
+        branch = ""
+        try:
+            head_file = Path(git_dir_raw) / "HEAD"
+            if head_file.is_file():
+                content = head_file.read_text(encoding="utf-8", errors="replace").strip()
+                if content.startswith("ref: refs/heads/"):
+                    branch = content[len("ref: refs/heads/"):].strip()
+        except OSError:
+            branch = ""
+        if not branch:
+            branch = repositories._git(
+                resolved, "symbolic-ref", "--quiet", "--short", "HEAD", allowed=(0, 1),
+            ).decode("utf-8", "replace").strip()
         if not branch:
             return None
         return {
             "path": resolved,
             "branch": branch,
-            "git_dir": _git_resolved_path(resolved, "--absolute-git-dir"),
-            "common_dir": _git_resolved_path(resolved, "--git-common-dir"),
+            "git_dir": _resolved_git_output(resolved, git_dir_raw),
+            "common_dir": _resolved_git_output(resolved, common_dir_raw),
         }
     except Exception:
         return None
+
+
+def _common_dir_without_git(path: Path) -> str:
+    git_path = path / ".git"
+    try:
+        if git_path.is_dir():
+            return str(git_path.resolve())
+        if git_path.is_file():
+            content = git_path.read_text(encoding="utf-8", errors="ignore")
+            for line in content.splitlines():
+                if not line.strip().startswith("gitdir:"):
+                    continue
+                target = Path(line.split(":", 1)[1].strip())
+                if not target.is_absolute():
+                    target = (path / target).resolve()
+                common_file = target / "commondir"
+                if common_file.is_file():
+                    raw = common_file.read_text(encoding="utf-8", errors="ignore").strip()
+                    if raw:
+                        common = Path(raw)
+                        if not common.is_absolute():
+                            common = (target / common).resolve()
+                        return str(common.resolve())
+                return str(target.resolve())
+    except OSError:
+        return ""
+    if (path / "HEAD").is_file() and (path / "objects").is_dir():
+        return str(path.resolve())
+    return ""
 
 
 def _worktree_candidates(root: Path, old_path: Path) -> list[Path]:
@@ -2457,7 +2552,9 @@ def _live_agent_workspace(conn, agent: dict, context: dict) -> dict | None:
     if not root.is_dir() or not str(agent.get("worktree_path") or "").strip():
         return None
     try:
-        root_common = _git_resolved_path(root, "--git-common-dir")
+        root_common = _common_dir_without_git(root) or _git_resolved_path(
+            root, "--git-common-dir",
+        )
     except Exception:
         return None
 
@@ -2645,7 +2742,8 @@ def _reconcile_agent_workspace(conn, row, *, allow_git_scan: bool = True) -> dic
     ).fetchone())
 
 
-def _context_packet(requirement: dict, root: Path, worktree: Path, branch: str, base_commit: str) -> dict:
+def _context_packet(requirement: dict, root: Path, worktree: Path, branch: str, base_commit: str,
+                    *, git_dir: str = "") -> dict:
     return {
         "requirement": _requirement_context(requirement),
         "workspace": {
@@ -2653,7 +2751,7 @@ def _context_packet(requirement: dict, root: Path, worktree: Path, branch: str, 
             "worktree_path": str(worktree),
             "branch": branch,
             "base_commit": base_commit,
-            "git_dir": _git_resolved_path(worktree, "--absolute-git-dir"),
+            "git_dir": git_dir or _git_resolved_path(worktree, "--absolute-git-dir"),
             "write_scope": "仅限绑定 Worktree；未经用户明确要求不提交、不推送、不合并。",
         },
         "coordination": {
@@ -2665,9 +2763,11 @@ def _context_packet(requirement: dict, root: Path, worktree: Path, branch: str, 
 
 def ensure_for_requirement(
     connect, requirement_id: str, *, allow_dismissed: bool = False,
+    init_schema: bool = True,
 ) -> dict:
     with connect() as conn:
-        init_tables(conn)
+        if init_schema:
+            init_tables(conn)
         existing = conn.execute(
             "SELECT * FROM wb_main_agent WHERE requirement_id=?",
             (requirement_id,),
@@ -2690,11 +2790,10 @@ def ensure_for_requirement(
             requirement["tags"] = []
         if requirement.get("status") not in ("doing",):
             raise HTTPException(409, "请先领取需求并创建分支和 Worktree。")
-        root, worktree, branch = _validate_bound_workspace(requirement)
-        try:
-            base_commit = repositories._git(worktree, "rev-parse", "--verify", "HEAD^{commit}").decode("ascii").strip()
-        except Exception:
-            raise HTTPException(409, "无法读取 Worktree 的基准提交。") from None
+        root, worktree, branch, workspace_state = _bound_workspace(requirement)
+        base_commit = workspace_state.get("head") or ""
+        if not base_commit:
+            raise HTTPException(409, "无法读取 Worktree 的基准提交。")
         occupied = conn.execute(
             "SELECT requirement_id FROM wb_main_agent WHERE worktree_path=?",
             (str(worktree),),
@@ -2704,7 +2803,10 @@ def ensure_for_requirement(
         repository_id = _ensure_repository_id(conn, str(root))
         agent_id = str(uuid4())
         timestamp = now()
-        context = _context_packet(requirement, root, worktree, branch, base_commit)
+        context = _context_packet(
+            requirement, root, worktree, branch, base_commit,
+            git_dir=workspace_state.get("git_dir") or "",
+        )
         conn.execute(
             """
             INSERT INTO wb_main_agent(
@@ -2749,7 +2851,7 @@ def sync_claimed_requirements(connect) -> dict:
     errors = []
     for row in rows:
         try:
-            items.append(ensure_for_requirement(connect, row["id"]))
+            items.append(ensure_for_requirement(connect, row["id"], init_schema=False))
         except HTTPException as exc:
             errors.append({"requirement_id": row["id"], "error": str(exc.detail)})
     try:

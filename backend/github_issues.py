@@ -582,6 +582,7 @@ def update_issue(
     remote="upstream",
     *,
     detail_changed=True,
+    include_body=True,
 ):
     token, _ = _connection(conn)
     info = _issue_repo_info(repo_path, card, remote)
@@ -592,20 +593,24 @@ def update_issue(
     requirement_id = str(card.get("id") or "").strip()
     with github_issue_attachments.requirement_attachment_lock(requirement_id):
         with github_pr._make_client(token) as client:
-            remote_detail, current_refs = (
-                github_issue_attachments.fetch_issue_attachment_context(
-                    str(info.get("full_name") or card.get("github_repo") or ""),
-                    number,
-                    token=token,
-                    client=client,
+            if include_body:
+                remote_detail, current_refs = (
+                    github_issue_attachments.fetch_issue_attachment_context(
+                        str(info.get("full_name") or card.get("github_repo") or ""),
+                        number,
+                        token=token,
+                        client=client,
+                    )
                 )
-            )
-            body_card = card if detail_changed else {**card, "detail": remote_detail}
-            payload = issue_payload(
-                body_card,
-                attachments=_local_attachments_for_card(conn, card),
-                extra_refs=current_refs,
-            )
+                body_card = card if detail_changed else {**card, "detail": remote_detail}
+                payload = issue_payload(
+                    body_card,
+                    attachments=_local_attachments_for_card(conn, card),
+                    extra_refs=current_refs,
+                )
+            else:
+                payload = issue_payload(card)
+                payload.pop("body", None)
             _ensure_labels(client, token, info, payload["labels"])
             raw = github_pr._request_json(
                 client, "PATCH", f"{github_pr._repo_path(info)}/issues/{number}", token,

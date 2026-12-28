@@ -509,10 +509,20 @@ def _next_position(conn, status):
 
 def _renumber(conn, status):
     rows = conn.execute(
-        "SELECT id FROM requirement WHERE status=? AND deleted_at='' ORDER BY position,created,id", (status,)
+        "SELECT id,position FROM requirement WHERE status=? AND deleted_at='' "
+        "ORDER BY position,created,id",
+        (status,),
     ).fetchall()
+    updates = []
     for index, row in enumerate(rows, 1):
-        conn.execute("UPDATE requirement SET position=? WHERE id=?", (index * 1000.0, row["id"]))
+        target = index * 1000.0
+        if float(row["position"] or 0) != target:
+            updates.append((target, row["id"]))
+    if updates:
+        conn.executemany(
+            "UPDATE requirement SET position=? WHERE id=?",
+            updates,
+        )
 
 
 def mark_github_issue_deleted(conn, item_id: str) -> bool:
@@ -1380,6 +1390,7 @@ def _create_card_record(conn, body):
                     conn, repo, {**card, "status": "backlog", "assignee": ""},
                     remote=remote,
                     detail_changed=False,
+                    include_body=False,
                 )
                 if approved_card.get("status") == "backlog":
                     card = approved_card

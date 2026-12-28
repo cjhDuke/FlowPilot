@@ -782,6 +782,105 @@ def test_claim_worktree_reports_progress_when_checking_remote(tmp_path):
     assert Path(created["path"]).is_dir()
 
 
+def test_claim_worktree_fetches_only_main_without_worktree_status_scans(tmp_path, monkeypatch):
+    repo, _ = _claim_repository(tmp_path)
+    calls = []
+    original_run = git_tree._run
+
+    def tracked_run(base, args, **kwargs):
+        calls.append(list(args))
+        return original_run(base, args, **kwargs)
+
+    monkeypatch.setattr(git_tree, "_run", tracked_run)
+    created = git_tree.claim_worktree(
+        repo=str(repo),
+        branch="feat/fast-claim",
+        path=str(tmp_path / "fast-claim"),
+        sync_main=True,
+    )
+
+    assert Path(created["path"]).is_dir()
+    assert not any(args[:1] == ["status"] for args in calls)
+    assert not any(args[:1] == ["for-each-ref"] for args in calls)
+    fetches = [args for args in calls if args[:1] == ["fetch"]]
+    assert fetches
+    assert all(
+        "+refs/heads/main:refs/remotes/origin/main" in args
+        for args in fetches
+    )
+
+
+def test_claim_worktree_missing_remote_main_does_not_write(tmp_path):
+    repo, remote = _claim_repository(tmp_path)
+    _git(remote, "update-ref", "-d", "refs/heads/main")
+    before = _git(repo, "rev-parse", "refs/heads/main")
+    target = tmp_path / "missing-main-worktree"
+
+    with pytest.raises(git_tree.GitError, match="没有 main 分支"):
+        git_tree.claim_worktree(
+            repo=str(repo),
+            branch="feat/missing-main",
+            path=str(target),
+            sync_main=False,
+        )
+    assert not target.exists()
+    assert _git(repo, "rev-parse", "refs/heads/main") == before
+
+    with pytest.raises(git_tree.GitError, match="没有分支 main，无法同步到本地"):
+        git_tree.claim_worktree(
+            repo=str(repo),
+            branch="feat/missing-main-sync",
+            path=str(target),
+            sync_main=True,
+        )
+    assert not target.exists()
+    assert _git(repo, "rev-parse", "refs/heads/main") == before
+
+
+def test_renumber_avoids_writes_when_positions_are_compact(tmp_path):
+    database = tmp_path / "renumber.sqlite3"
+    with closing(sqlite3.connect(database)) as conn:
+        conn.row_factory = sqlite3.Row
+        kanban.init(conn)
+        now = kanban._now()
+        conn.executemany(
+            """INSERT INTO requirement
+               (id,title,detail,status,priority,assignee,tags,project_repo,
+                position,created,updated)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+            [
+                (f"id-{index}", f"title-{index}", "", "backlog", "medium",
+                 "", "[]", "", float((index + 1) * 1000), now, now)
+                for index in range(20)
+            ],
+        )
+        statements = []
+        conn.set_trace_callback(statements.append)
+        kanban._renumber(conn, "backlog")
+        assert not any(
+            "UPDATE requirement SET position" in statement
+            for statement in statements
+        )
+
+        conn.execute("DELETE FROM requirement WHERE id='id-10'")
+        statements.clear()
+        kanban._renumber(conn, "backlog")
+        position_updates = [
+            statement for statement in statements
+            if "UPDATE requirement SET position" in statement
+        ]
+        positions = [
+            row["position"]
+            for row in conn.execute(
+                "SELECT position FROM requirement WHERE status='backlog' "
+                "AND deleted_at='' ORDER BY position",
+            )
+        ]
+        conn.set_trace_callback(None)
+        assert len(position_updates) == 9
+        assert positions == [float((index + 1) * 1000) for index in range(19)]
+
+
 def test_claim_progress_api_reports_stages_and_clears(api_service, tmp_path, monkeypatch):
     client, _ = api_service
     repo, _ = _claim_repository(tmp_path)

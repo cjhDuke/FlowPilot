@@ -10,7 +10,25 @@ from pathlib import Path
 
 
 MARKER = "conflict-git-tree-ui-v1"
+REQUIREMENT_SAMPLE_MARKER = "requirement-claim-performance-v1"
 SAMPLE_BATCH = "preview-conflict-batch-001"
+SAMPLE_REQUIREMENTS = (
+    (
+        "验收样例 1：快速领取并创建 Worktree",
+        "点击本卡片的「领取」，保留默认分支与 Worktree 根目录后确认。"
+        "预期很快完成：进度依次显示检查或同步 main、创建 Worktree、初始化主 Agent，"
+        "随后卡片进入「进行中」并可直接打开主 Agent。",
+        "high",
+        ["验收样例", "领取优化"],
+    ),
+    (
+        "验收样例 2：快速创建新需求",
+        "点击需求看板「新建」，填写任意标题与说明后保存。"
+        "预期很快出现在「待办」列并弹出创建完成通知，无需刷新整板。",
+        "medium",
+        ["验收样例", "创建优化"],
+    ),
+)
 SAMPLE_SESSIONS = (
     ("preview-conflict-282", 282, 3, "failed", "失败样例 · 等待核对测试输出"),
     ("preview-conflict-274", 274, 1, "completed", "已合并样例 · 可清理工作树"),
@@ -65,6 +83,7 @@ def _ensure_repo(base: Path, repo: Path, worktrees: Path) -> Path:
         _git(repo, "add", "CHANGELOG.md")
         _git(repo, "commit", "-m", "准备冲突合并验收数据")
 
+    _ensure_claim_remote(repo, base)
     worktrees.mkdir(parents=True, exist_ok=True)
     for number, label in ((274, "界面整理"), (280, "冲突排序"), (282, "测试追踪")):
         target = worktrees / f"pr-{number}"
@@ -87,6 +106,75 @@ def _ensure_repo(base: Path, repo: Path, worktrees: Path) -> Path:
         _git(target, "add", "preview-notes")
         _git(target, "commit", "-m", f"preview: PR #{number} {label}")
     return repo
+
+
+def _ensure_claim_remote(repo: Path, fixture_root: Path) -> None:
+    remote = fixture_root / "demo-remote.git"
+    if not remote.exists():
+        subprocess.run(
+            ["git", "init", "--bare", "-b", "main", str(remote)],
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+    origin = subprocess.run(
+        ["git", "-C", str(repo), "remote", "get-url", "origin"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    if origin.returncode != 0:
+        _git(repo, "remote", "add", "origin", str(remote))
+    elif Path(origin.stdout.strip()).resolve() != remote.resolve():
+        _git(repo, "remote", "set-url", "origin", str(remote))
+    upstream = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--abbrev-ref", "--symbolic-full-name",
+         "main@{upstream}"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    ).stdout.strip()
+    remote_main = subprocess.run(
+        ["git", "-C", str(remote), "rev-parse", "--verify",
+         "refs/heads/main^{commit}"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    ).stdout.strip()
+    local_main = _git(repo, "rev-parse", "refs/heads/main")
+    if upstream != "origin/main" or remote_main != local_main:
+        try:
+            _git(repo, "push", "-u", "origin", "main")
+        except subprocess.CalledProcessError:
+            pass
+
+
+def _seed_requirement_claim_samples(conn, repo: Path, now: str) -> bool:
+    import kanban
+
+    if conn.execute(
+        "SELECT 1 FROM preview_sample_state WHERE name=?",
+        (REQUIREMENT_SAMPLE_MARKER,),
+    ).fetchone():
+        return False
+    for title, detail, priority, tags in SAMPLE_REQUIREMENTS:
+        kanban._create_card_record(
+            conn,
+            kanban.CardCreate(
+                title=title,
+                detail=detail,
+                status="backlog",
+                priority=priority,
+                tags=tags,
+                project_repo=str(repo.resolve()),
+            ),
+        )
+    conn.execute(
+        "INSERT INTO preview_sample_state(name,seeded_at) VALUES(?,?)",
+        (REQUIREMENT_SAMPLE_MARKER, now),
+    )
+    return True
 
 
 def _triage(number: int) -> dict:
@@ -169,9 +257,12 @@ def seed(connect, database) -> bool:
                    seeded_at TEXT NOT NULL
                )"""
         )
+        requirement_seeded = _seed_requirement_claim_samples(conn, repo, _now())
         if conn.execute(
             "SELECT 1 FROM preview_sample_state WHERE name=?", (MARKER,),
         ).fetchone():
+            if requirement_seeded:
+                conn.commit()
             return False
 
         now = _now()
