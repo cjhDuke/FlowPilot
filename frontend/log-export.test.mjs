@@ -34,7 +34,7 @@ test('Shell 导入并渲染桌面与移动端日志导出入口', async () => {
   assert.match(shell, /const LogExport=createLogExport\(React,animatedGlass,workbenchRequest\)/)
   assert.match(shell, /const logExportBtn = btn\(mobile \? null : '导出日志', openLogExport, \{[\s\S]*?icon:icon\('download'\)[\s\S]*?title:'导出脱敏日志', 'aria-label':'导出脱敏日志'/)
   assert.match(shell, /h\(SidebarFooter,null,accountBtn,guideBtn,logExportBtn,settingsBtn\)/)
-  assert.match(shell, /if\(mobile\) return h\('header',\{className:'mobile-nav'\},brand,\s*h\('div',\{ref:strip,className:'mobile-pages'\},h\(TabBar,\{\.\.\.nav,items:mobilePages\}\)\),\s*projectBtn,accountBtn,logExportBtn,settingsBtn\)/)
+  assert.match(shell, /if\(mobile\) return h\('header',\{className:'mobile-nav'\},brand,\s*h\('div',\{ref:strip,className:'mobile-pages'\},h\(TabBar,\{\.\.\.nav,items:mobilePages(?:,\.\.\.mobileWarmProps)?\}\)\),\s*projectBtn,accountBtn,logExportBtn,settingsBtn\)/)
   assert.match(shell, /const \[settingsOpen, setSettingsOpen\] = useState\(false\)[\s\S]*?const \[logExportOpen, setLogExportOpen\] = useState\(false\)/)
   assert.match(shell, /h\(LogExport, \{\s*open: logExportOpen,\s*onClose: \(\) => setLogExportOpen\(false\),\s*\}\)/)
   assert.match(css, /\.mobile-nav\{[^}]*grid-template-columns:40px minmax\(0,1fr\) repeat\(4,32px\)/)
