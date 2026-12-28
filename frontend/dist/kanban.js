@@ -13,6 +13,10 @@ import {
   moveCard, githubAutoSyncWarning, kanbanCacheKey, kanbanPrDetails, parseTags, pendingReviewCards,
   sortCards, visibleCards,
 } from './kanban-model.js'
+import {
+  clearNewRequirementDraft, clearNewRequirementDraftIfMatching, hasNewRequirementDraft,
+  readNewRequirementDraft, writeNewRequirementDraft,
+} from './kanban-draft.js'
 
 const STATUS_ITEMS = COLUMNS.map(item => ({value: item.id, label: item.label}))
 const PRIORITY_FILTER_ITEMS = [
@@ -783,6 +787,7 @@ export function createKanban(React, glass, request, Choice) {
     const [query, setQuery] = useState('')
     const [priorityFilter, setPriorityFilter] = useState('')
     const [editing, setEditing] = useState(null)
+    const [draftRestored, setDraftRestored] = useState(false)
     const [prDetails, setPrDetails] = useState(null)
     const [busy, setBusy] = useState(false)
     const [action, setAction] = useState('')
@@ -1040,6 +1045,11 @@ export function createKanban(React, glass, request, Choice) {
     }, [agentId, preferredAgent, agentOptions])
 
     useEffect(() => {
+      if (!editing || editing.id || !boardCacheKey) return
+      writeNewRequirementDraft(boardCacheKey, editing)
+    }, [boardCacheKey, editing])
+
+    useEffect(() => {
       if (!moreOpen) return undefined
       const close = event => {
         if (moreMenu.current?.contains(event.target) || moreTrigger.current?.contains(event.target)) return
@@ -1135,7 +1145,9 @@ export function createKanban(React, glass, request, Choice) {
         return
       }
       clearPendingAttachments()
-      setEditing(emptyForm(status))
+      const saved = readNewRequirementDraft(boardCacheKey)
+      setEditing(saved?.form || emptyForm(status))
+      setDraftRestored(Boolean(saved))
       setAgentId(preferredAgent)
       setAttachmentError('')
       setAttachmentStale(false)
@@ -1163,6 +1175,7 @@ export function createKanban(React, glass, request, Choice) {
         return
       }
       clearPendingAttachments()
+      setDraftRestored(false)
       setEditing(fromCard(card))
       setAttachmentError('')
       setAttachmentStale(false)
@@ -1842,13 +1855,29 @@ export function createKanban(React, glass, request, Choice) {
 
     function close() {
       if (!busy && !attachmentBusy) {
+        const saved = editing && !editing.id
+          ? writeNewRequirementDraft(boardCacheKey, editing)
+          : ''
         clearPendingAttachments()
         setEditing(null)
+        setDraftRestored(false)
         setAttachmentError('')
         setAttachmentStale(false)
         setAttachmentDrop(false)
         setError('')
+        if (saved) setNotice('新建需求草稿已保存在本机，下次点击“新建需求”可继续编辑。')
       }
+    }
+
+    function discardNewRequirementDraft() {
+      clearNewRequirementDraft(boardCacheKey)
+      clearPendingAttachments()
+      setEditing(emptyForm())
+      setDraftRestored(false)
+      setAttachmentError('')
+      setAttachmentStale(false)
+      setAttachmentDrop(false)
+      setError('')
     }
 
     function payload() {
@@ -1896,6 +1925,7 @@ export function createKanban(React, glass, request, Choice) {
       const boardKey = boardCacheKey
       const source = boardSource
       const send = buildCreateSender(body, pending)
+      const draftSnapshot = writeNewRequirementDraft(boardKey, editing)
       submittedDraftRef.current = editing
       setError('')
       setAttachmentError('')
@@ -1904,6 +1934,7 @@ export function createKanban(React, glass, request, Choice) {
       setNotice('')
       clearPendingAttachments()
       setEditing(null)
+      setDraftRestored(false)
       runBackgroundCreateTask({
         operationId,
         title,
@@ -1919,6 +1950,7 @@ export function createKanban(React, glass, request, Choice) {
         onSuccess: saved => {
           if (!saved?.id) return
           upsertKanbanCachedCard(boardKey, saved)
+          clearNewRequirementDraftIfMatching(boardKey, draftSnapshot)
         },
       })
     }
@@ -1964,13 +1996,17 @@ export function createKanban(React, glass, request, Choice) {
       setBusy(true)
       setAction('decompose')
       setError('')
+      const boardKey = boardCacheKey
+      const draftSnapshot = writeNewRequirementDraft(boardKey, editing)
       try {
         const result = await request('/kanban/decompose', 'POST',
           {...decompositionPayload(editing, selectedAgent), project_repo: boardRepo},
           selectedAgent.key)
         const created = result.items || []
         setCards(items => sortCards([...items, ...created]))
+        clearNewRequirementDraftIfMatching(boardKey, draftSnapshot)
         setEditing(null)
+        setDraftRestored(false)
         if (boardSource === 'github') {
           const backlogCount = created.filter(item => item.status === 'backlog').length
           const pendingCount = created.filter(item => item.status === 'pending_review').length
@@ -2580,12 +2616,21 @@ export function createKanban(React, glass, request, Choice) {
             ? (checkingGithubEntry ? '正在确认权限…' : directGithubEntry ? '新建并加入待办' : '提交待审核')
             : '保存'))},
       h('form', {id: 'kanban-form', className: 'kanban-form', onSubmit: save, onPaste: handleAttachmentPaste},
+        draftRestored && hasNewRequirementDraft(editing) && h('div', {
+          className: 'kanban-draft-banner', role: 'status',
+        },
+          h('div', {className: 'kanban-draft-copy'},
+            h('strong', null, '已恢复本地草稿'),
+            h('span', null, '继续编辑或直接保存；草稿只保存在当前浏览器，未上传的附件不会保留。')),
+          btn('丢弃草稿', discardNewRequirementDraft, {size: 'sm', className: 'kanban-draft-clear'})),
         creatingGithub && h('p', {className: 'kanban-agent-note kanban-tier-note', role: 'status'},
           checkingGithubEntry
             ? '正在确认当前 GitHub 账号的新建权限…'
             : directGithubEntry
               ? '当前账号具备仓库写权限，提交后会自动批准并直接进入待办。'
               : '提交后进入待审核，通过评审后才会加入待办。'),
+        !editing?.id && h('p', {className: 'kanban-agent-note'},
+          '文字字段会自动保存在当前浏览器，关闭弹窗后再次打开可继续填写；未上传的附件不会保留。'),
         h('p', {className: 'kanban-agent-note'},
           '点击“保存”后立即转入后台，可继续操作其他页面；完成后会在右下角提示。'),
         h('label', null, '标题',

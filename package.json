@@ -12,6 +12,7 @@
     "smoke:ui-motion": "node frontend/ui-motion-smoke.cjs",
     "smoke:kanban-create": "node frontend/kanban-async-create-smoke.cjs",
     "smoke:kanban-edit": "node frontend/kanban-edit-save-smoke.cjs",
+    "smoke:kanban-draft": "node frontend/kanban-draft-smoke.cjs",
     "smoke:worktree-batch": "node frontend/worktree-bulk-delete-smoke.cjs",
     "smoke:guide": "node frontend/usage-guide-smoke.cjs",
     "smoke:settings": "node frontend/ui-settings-smoke.cjs",
