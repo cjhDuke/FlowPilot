@@ -419,7 +419,7 @@
   flex-direction: column;
   gap: 10px;
   overflow: hidden;
-  padding: 12px clamp(12px, 2vw, 26px) 16px;
+  padding: 12px var(--ma-head-pad-x) 16px;
 }
 
 .ma-view-conversation .ma-viewbar {
@@ -466,13 +466,21 @@
   min-height: 0;
   max-height: none;
   gap: 15px;
-  padding: 8px 6px 18px;
+  padding: 8px 0 18px;
 }
 
 .ma-view-conversation .ma-message {
+  box-sizing: border-box;
   max-width: min(78%, 820px);
   padding: 13px 16px;
   border-radius: 18px;
+}
+
+.ma-view-conversation .ma-messages > .ma-activity-group {
+  align-self: flex-start;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: min(100%, 940px);
 }
 
 .ma-view-conversation .ma-message-user {
@@ -1271,7 +1279,12 @@
 .ma-run-log .ma-event-list { padding: 0 12px 12px; max-height: 235px; overflow: auto; }
 .ma-run-log .ma-event-detail summary { overflow-wrap: anywhere; line-height: 1.6; }
 .ma-messages > .ma-message { flex-shrink: 0; }
-.ma-view-conversation .ma-message-assistant { max-width: min(96%, 940px); background: #f7faff; }
+.ma-view-conversation .ma-message-assistant {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: min(100%, 940px);
+  background: #f7faff;
+}
 .ma-view-conversation .ma-message-assistant:has(.ma-table-scroll) { max-width: 100%; }
 .ma-view-conversation .ma-message-user { box-shadow: 0 3px 8px #2563eb16; }
 
@@ -1845,7 +1858,7 @@ button.ma-subtask-event-main:focus-visible { outline: 2px solid rgba(37, 99, 235
   .ma-view-conversation .ma-chat-panel {
     padding: 13px 12px 11px;
   }
-  .ma-view-conversation .ma-message {
+  .ma-view-conversation .ma-message:not(.ma-message-assistant) {
     max-width: 92%;
   }
   .ma-viewbar,
@@ -3243,10 +3256,11 @@ button.ma-subtask-event-main:focus-visible { outline: 2px solid rgba(37, 99, 235
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  justify-content: flex-end;
+  justify-content: flex-start;
   gap: 10px;
   flex: none;
-  margin-left: auto;
+  min-width: 0;
+  max-width: 100%;
   padding: 0;
   border: 0;
   border-radius: 0;
@@ -3930,7 +3944,9 @@ button.ma-subtask-event-main:focus-visible { outline: 2px solid rgba(37, 99, 235
 }
 
 .ma-view-conversation .ma-session-info {
-  margin: 12px 20px 10px;
+  width: 100%;
+  max-width: none;
+  margin: 0;
 }
 
 /* Shared sky backdrop + subtle liquid glass surfaces for Main Agent & Conflict Agent */
