@@ -10,6 +10,7 @@
     "test": "node --test frontend/*.test.mjs",
     "smoke": "node frontend/ui-smoke.cjs && node frontend/ui-smoke.cjs --guided",
     "smoke:kanban-create": "node frontend/kanban-async-create-smoke.cjs",
+    "smoke:kanban-draft": "node frontend/kanban-draft-smoke.cjs",
     "smoke:worktree-batch": "node frontend/worktree-bulk-delete-smoke.cjs",
     "smoke:guide": "node frontend/usage-guide-smoke.cjs",
     "preview:test": "npm run build && node frontend/workbench-smoke.cjs"
