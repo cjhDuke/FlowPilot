@@ -140,9 +140,13 @@ function activePhase(session) {
 }
 
 export function conflictBatchStatusLabel(status, batch, session, merging = false) {
-  if (batch?.agent_session_id) return ({
-    waiting_acceptance: '待整批验收', processing: '整批处理中', completed: '整批已发布',
-  })[batch.status] || conflictStatusLabel(batch.status)
+  if (batch?.agent_session_id) {
+    if (batch.publish_state === 'publishing' && batch.status !== 'failed') return '已验收，正在发布'
+    if (batch.status === 'processing' && batch.verification_status === 'testing') return '固定门禁验证中'
+    return ({
+      waiting_acceptance: '待整批验收', processing: '整批处理中', completed: '整批已发布',
+    })[batch.status] || conflictStatusLabel(batch.status)
+  }
   if (mergedPR(session) || ['merged', 'merged_cleaned'].includes(status)) return '已合并'
   if (['skipped', 'cancelled', 'terminated', 'completed'].includes(status)) return conflictStatusLabel(status)
   const waiting = conflictWaitingLabel(session || {status})
@@ -432,6 +436,184 @@ export function conflictBatchLive(owner) {
   return owner?.publish?.status === 'publishing' && owner?.batch?.status !== 'failed'
     || ['processing', 'queued'].includes(owner?.batch?.status)
     || conflictWatching(owner?.batch)
+}
+
+function conflictBatchMergedCount(owner) {
+  const rows = owner?.batch_summary || []
+  return rows.filter(row => {
+    const evidence = row?.integration_evidence || {}
+    return ['merged', 'already_merged'].includes(evidence.status)
+      || ['已合入本机', '已在本地合入', '基线已包含', '已发布'].includes(row?.lifecycle_label)
+      || Boolean(row?.merge_commit)
+  }).length
+}
+
+function conflictBatchVerificationPassed(owner) {
+  const batch = owner?.batch || {}
+  const verification = owner?.verification || {}
+  return verification.status === 'passed'
+    || (batch.verification_status === 'passed' && verification.status !== 'invalidated')
+}
+
+export function conflictBatchStage(owner) {
+  const batch = owner?.batch || {}
+  const verification = owner?.verification || {}
+  const publish = owner?.publish || {}
+  const rows = owner?.batch_summary || []
+  const merged = conflictBatchMergedCount(owner)
+  const allMerged = rows.length > 0 && merged === rows.length
+  const verificationPassed = conflictBatchVerificationPassed(owner)
+  const verificationFailed = ['failed', 'blocked', 'manual'].includes(verification.status)
+    || verification.status === 'invalidated'
+  if (publish.status === 'published' || batch.status === 'completed') {
+    return {
+      key: 'published', label: '整批已统一发布',
+      detail: '目标分支已更新；发布阶段只核对已验证快照，不重复运行固定门禁。',
+    }
+  }
+  if (publish.status === 'publishing') {
+    return {
+      key: 'publishing', label: '正在统一更新目标分支',
+      detail: '固定门禁已通过；现在只发布已验证的集成分支，不重复运行 pytest。',
+    }
+  }
+  if (['failed', 'partial'].includes(publish.status)) {
+    return {
+      key: 'publishing', label: '批次发布受阻', error: true,
+      detail: publish.error || batch.last_error || '已验证的提交和发布记录已保留。',
+    }
+  }
+  if (batch.status === 'waiting_acceptance') {
+    return verificationPassed ? {
+      key: 'acceptance', label: '等待整批人工验收',
+      detail: 'PR 已合入隔离集成分支且固定门禁通过；验收通过前不会更新远端。',
+    } : {
+      key: 'verification', label: '等待完成固定门禁',
+      detail: '整批进入人工验收前必须先通过固定门禁。',
+    }
+  }
+  if (verification.status === 'testing') {
+    return {
+      key: 'verification', label: '正在运行固定门禁',
+      detail: '所有 PR 已进入隔离集成分支；正在验证最终合并树，通过后才进入验收。',
+    }
+  }
+  if (verification.status === 'invalidated') {
+    return {
+      key: 'verification', label: '固定门禁结果已失效', error: true,
+      detail: verification.summary || '基线、PR 或目录树发生变化，需要重新验证。',
+    }
+  }
+  if (verificationFailed) {
+    return {
+      key: 'verification', label: '固定门禁未通过', error: true,
+      detail: verification.summary || '失败日志已交回同一 Agent 修复，修改后需要重新验证。',
+    }
+  }
+  if (batch.status === 'failed') {
+    if (allMerged || verification.has_data) {
+      return {
+        key: 'verification', label: '批次在验证或验收前受阻', error: true,
+        detail: batch.last_error || '当前目录树与验证证据已保留，等待继续处理。',
+      }
+    }
+    return {
+      key: 'merge', label: '批次合并受阻', error: true,
+      detail: batch.last_error || '已保留隔离工作树，等待继续处理。',
+    }
+  }
+  if (batch.status === 'paused') {
+    return {
+      key: 'paused', label: '批次已暂停',
+      detail: batch.last_error || '隔离工作树和已有合并提交已保留，可恢复继续。',
+    }
+  }
+  if (batch.status === 'terminated') {
+    return {
+      key: 'terminated', label: '批次已终止',
+      detail: '已保留隔离集成分支和证据，不会更新目标分支。',
+    }
+  }
+  if (batch.status === 'queued') {
+    return {
+      key: 'merge', label: '排队等待仓库执行轮次',
+      detail: '取得隔离工作区后，由同一个 Agent 合并 PR 并运行固定门禁。',
+    }
+  }
+  if (batch.status === 'watching') {
+    return {
+      key: 'merge', label: '持续发现新 PR',
+      detail: '当前已选 PR 完成隔离合并、固定门禁和人工验收后才会更新目标分支。',
+    }
+  }
+  if (batch.status === 'processing') {
+    if (allMerged) {
+      return {
+        key: 'verification', label: '隔离合并已完成，正在准备固定门禁',
+        detail: '正在核对最终合并树；接下来运行完整固定门禁，验收前不会更新远端。',
+      }
+    }
+    return {
+      key: 'merge', label: 'Agent 正在隔离集成分支处理 PR',
+      detail: rows.length
+        ? `已形成 ${merged}/${rows.length} 个独立 merge commit；全部合入后再统一运行固定门禁。`
+        : '正在准备隔离集成分支和 PR 合并顺序。',
+    }
+  }
+  return {
+    key: 'merge', label: '等待开始批次处理',
+    detail: rows.length
+      ? 'Agent 将自主决定 PR 合并顺序，全部合入后由平台运行固定门禁。'
+      : '等待选择要处理的 PR。',
+  }
+}
+
+export function conflictBatchSteps(owner) {
+  const batch = owner?.batch || {}
+  const verification = owner?.verification || {}
+  const publish = owner?.publish || {}
+  const rows = owner?.batch_summary || []
+  const stage = conflictBatchStage(owner)
+  const merged = conflictBatchMergedCount(owner)
+  const allMerged = rows.length > 0 && merged === rows.length
+  const verificationPassed = conflictBatchVerificationPassed(owner)
+  const verificationFailed = ['failed', 'blocked', 'manual', 'invalidated'].includes(verification.status)
+  const accepted = ['publishing', 'published'].includes(publish.status) || batch.status === 'completed'
+  const published = publish.status === 'published' || batch.status === 'completed'
+  const mergeState = allMerged ? 'done'
+    : stage.key === 'merge' && stage.error ? 'error'
+      : stage.key === 'merge' ? 'active' : 'pending'
+  const verificationState = verificationPassed ? 'done'
+    : verificationFailed || (stage.key === 'verification' && stage.error) ? 'error'
+      : stage.key === 'verification' ? 'active' : 'pending'
+  return [
+    {
+      key: 'merge', label: '隔离合并', state: mergeState,
+      detail: rows.length ? `${merged}/${rows.length} 个 PR 已形成独立 merge commit` : '等待 PR',
+    },
+    {
+      key: 'verification', label: '固定门禁', state: verificationState,
+      detail: verificationPassed ? '整批固定门禁已通过'
+        : verificationFailed ? '未通过或结果失效，需重新验证'
+          : stage.key === 'verification' ? '正在验证最终合并树'
+            : '合并完成后自动运行',
+    },
+    {
+      key: 'acceptance', label: '人工验收',
+      state: accepted ? 'done' : stage.key === 'acceptance' ? 'active' : 'pending',
+      detail: accepted ? '整批已验收' : stage.key === 'acceptance' ? '验收前不更新远端' : '门禁通过后人工确认',
+    },
+    {
+      key: 'publish', label: '统一发布',
+      state: published ? 'done'
+        : ['failed', 'partial'].includes(publish.status) ? 'error'
+          : stage.key === 'publishing' ? 'active' : 'pending',
+      detail: published ? '目标分支已更新'
+        : ['failed', 'partial'].includes(publish.status) ? '发布受阻，记录已保留'
+          : stage.key === 'publishing' ? '只发布已验证的提交'
+            : '验收通过后执行',
+    },
+  ]
 }
 
 export function createConflictAgent(React, glass, Choice, request, githubRequest) {
@@ -2046,6 +2228,26 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
     const activeBatchDetail = batchDetail && detail
       && batchDetail.batch?.id === detail.batch?.id && detail.batch?.agent_session_id
       ? batchDetail : null
+    const renderBatchChat = owner => {
+      const batchState = owner.batch || {}
+      const publish = owner.publish || {}
+      const publishing = publish.status === 'publishing' && batchState.status !== 'failed'
+      const agent = agentDetail || owner.agent_session
+        || {id: owner.agent_session_id || '', batch: batchState, messages: [], events: []}
+      return h('section', {className: 'ca-batch-chat-shell', 'aria-label': '批次执行过程与对话'},
+        h(ConflictChat, {
+          key: agent.id || 'batch-agent',
+          session: agent,
+          title: '批次执行过程与对话',
+          hint: '实时命令、文件修改和固定门禁进度可独立滚动查看',
+          draft: drafts[agent.id] || '',
+          onDraft: value => setDrafts(prev => ({...prev, [agent.id]: value})),
+          onRun: runBatchAgent,
+          onStop: ['running', 'queued'].includes(agent.status) ? stopBatchAgent : null,
+          busy: batchActionBusy,
+          blocked: batchState.status === 'completed' || publishing,
+        }))
+    }
     const renderBatchDetail = owner => {
       const stateLabels = {
         processing: '处理中', waiting_acceptance: '待整批验收',
@@ -2058,8 +2260,11 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       const rows = owner.batch_summary || []
       const integration = owner.integration || {}
       const publish = owner.publish || {}
-      const agent = agentDetail || owner.agent_session
-        || {id: owner.agent_session_id || '', batch: batchState, messages: [], events: []}
+      const stage = conflictBatchStage(owner)
+      const steps = conflictBatchSteps(owner)
+      const mergedCount = conflictBatchMergedCount(owner)
+      const verificationPassed = conflictBatchVerificationPassed(owner)
+      const verificationFailed = ['failed', 'blocked', 'manual', 'invalidated'].includes(verification.status)
       const triageReport = verification.has_data && (verification.tests || []).length
         ? {
             ...verification,
@@ -2076,21 +2281,109 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
         && verification.status === 'passed' && !batchActionBusy
       const publishing = publish.status === 'publishing' && batchState.status !== 'failed'
       const publishedHead = publish.head || batchState.published_head || ''
+      const targetBaseline = integration.target_baseline || batchState.integration_base || '暂无'
+      const integrationBranch = integration.branch || batchState.integration_branch || '暂无'
+      const integrationWorktree = integration.worktree_path
+        || batchState.integration_worktree_path || '暂无'
+      const verificationSummary = verification.summary && verification.summary !== '暂无'
+        ? verification.summary : ''
+      const remainingCases = verification.remaining_cases || []
+      const exitCodes = verification.exit_codes || []
+      const hasNonZeroExit = exitCodes.some(item => Number(item.exit_code) !== 0)
+      const gateLabel = verificationPassed ? '已通过'
+        : verification.status === 'invalidated' ? '已失效'
+          : verificationFailed ? '未通过'
+          : verification.status === 'testing' ? '验证中' : '待运行'
+      const gateTone = verificationPassed ? 'passed'
+        : verificationFailed ? 'failed'
+          : verification.status === 'testing' ? 'testing' : 'pending'
+      const titleState = publishing ? '已验收，正在发布'
+        : batchState.status === 'processing' && stage.key === 'verification'
+          ? (verification.status === 'testing' ? '固定门禁验证中' : '准备固定门禁')
+          : stateLabels[batchState.status] || batchState.status || '暂无'
+      const rowState = row => {
+        const evidence = row.integration_evidence || {}
+        const state = evidence.status || ''
+        if (row.lifecycle_label === '已发布' || row.publish_status === 'published' || row.published_head) {
+          return {key: 'published', label: '已发布'}
+        }
+        if (state === 'already_merged' || row.lifecycle_label === '基线已包含') {
+          return {key: 'merged', label: '基线已包含'}
+        }
+        if (['merged'].includes(state)
+            || ['已合入本机', '已在本地合入'].includes(row.lifecycle_label)
+            || row.merge_commit) {
+          return {key: 'merged', label: '已合入隔离分支'}
+        }
+        if (state === 'failed' || row.lifecycle_label === '合入失败') {
+          return {key: 'failed', label: '合入失败'}
+        }
+        return {
+          key: 'pending',
+          label: row.lifecycle_label && row.lifecycle_label !== '待处理'
+            ? row.lifecycle_label : '待合入',
+        }
+      }
+      const renderPrRow = row => {
+        const state = rowState(row)
+        const files = row.changed_files || []
+        const conflicts = row.conflict_files || []
+        const parents = row.merge_parents || []
+        const evidence = row.integration_evidence || {}
+        const summary = row.verification_summary && row.verification_summary !== '暂无'
+          ? row.verification_summary : ''
+        const hasEvidence = files.length > 0 || conflicts.length > 0
+          || Boolean(row.merge_commit || parents.length || row.verified_tree || summary)
+        const errorText = row.last_error || evidence.error || ''
+        return h('article', {
+          key: row.pr_number || row.id,
+          className: `ca-batch-pr is-${state.key}`,
+        },
+          h('div', {className: 'ca-batch-pr-head'},
+            h('span', {className: `ca-batch-pr-state is-${state.key}`}, state.label),
+            h('strong', null,
+              `PR #${row.pr_number ?? '暂无'} · ${row.pr_title || row.requirement_title || '暂无标题'}`)),
+          (files.length > 0 || conflicts.length > 0 || row.merge_commit) && h('div', {
+            className: 'ca-batch-pr-facts',
+          },
+            files.length > 0 && h('span', null, `改动 ${files.length} 个文件`),
+            conflicts.length > 0 && h('span', {className: 'ca-batch-pr-conflict'},
+              `冲突 ${conflicts.length} 个文件`),
+            row.merge_commit && h('code', {title: row.merge_commit},
+              `merge ${row.merge_commit.slice(0, 10)}`)),
+          errorText && h('p', {className: 'ca-batch-pr-error', role: 'alert'}, errorText),
+          hasEvidence && h('details', {className: 'ca-batch-pr-evidence'},
+            h('summary', null, '查看合并与验证证据'),
+            h('p', null, `改动文件：${files.length ? files.join('、') : '暂无'}`),
+            h('p', null, `冲突文件：${conflicts.length ? conflicts.join('、') : '无冲突记录'}`),
+            h('p', null, `冲突处理：${row.conflict_resolved ? '已在本地解决'
+              : conflicts.length ? '待确认' : '无冲突记录'}`),
+            h('p', null, `merge commit：${row.merge_commit || '暂无'}`),
+            h('p', null, `提交关系：${parents.length ? parents.join(' ← ') : '暂无'}`),
+            h('p', null, `验证证据：${summary || '暂无'}`
+              + (row.verified_tree ? ` · 目录树 ${row.verified_tree.slice(0, 12)}` : ''))))
+      }
       return h('article', {
         className: 'ca-detail ca-batch-detail', ref: detailPane, tabIndex: -1,
         'aria-busy': batchActionBusy,
       },
         h('div', {className: 'ca-summary'},
           h('div', {className: 'ca-title'},
-            h('strong', null, `单 Agent 冲突批次 · ${publishing ? '已验收，正在发布' : stateLabels[batchState.status] || batchState.status || '暂无'}`),
+            h('strong', null, `单 Agent 冲突批次 · ${titleState}`),
             h('span', null, `共 ${rows.length} 个 PR`)),
-          h('p', null, `目标基线：${integration.target_baseline || batchState.integration_base || '暂无'}`),
-          h('p', null, `隔离集成分支：${integration.branch || batchState.integration_branch || '暂无'}`),
-          h('p', null, `批次集成工作树：${integration.worktree_path || batchState.integration_worktree_path || '暂无'}`),
-          h('p', null, `验证状态：${verification.has_data ? (verification.status || '暂无') : '暂无'} · ${verification.summary || '暂无'}`),
-          h('p', null, `远端发布状态：${publish.status || batchState.publish_state || '暂无'}`
-            + `${publishedHead ? ' · ' + publishedHead.slice(0, 12) : ''}`),
-          batchState.last_error && h('p', {className: 'ca-error', role: 'alert'}, batchState.last_error)),
+          h('p', {className: 'ca-batch-branch'},
+            `目标基线：${targetBaseline} · 隔离集成分支：${integrationBranch}`),
+          h('details', {className: 'ca-batch-where'},
+            h('summary', null, '查看隔离工作树'),
+            h('p', null, `批次集成工作树：${integrationWorktree}`)),
+          h('div', {className: 'ca-batch-stage-card' + (stage.error ? ' is-error' : '')},
+            h('div', null,
+              h('strong', {role: 'status'}, stage.label),
+              h('p', null, stage.detail))),
+          publishedHead && h('p', {className: 'ca-batch-published'},
+            `已发布提交：${publishedHead.slice(0, 12)}`),
+          batchState.last_error && stage.detail !== batchState.last_error
+            && h('p', {className: 'ca-error', role: 'alert'}, batchState.last_error)),
         h('div', {className: 'ca-actions'},
           ['processing', 'queued', 'watching'].includes(batchState.status) && h(Button, {
             type: 'button', size: 'sm', disabled: batchActionBusy,
@@ -2113,13 +2406,24 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
             type: 'button', size: 'sm', disabled: batchActionBusy,
             onClick: () => controlSelectedBatch('terminate'),
           }, '终止整批')),
+        h('ol', {className: 'ca-batch-steps', 'aria-label': '冲突批次处理阶段'},
+          steps.map(step => h('li', {
+            key: step.key,
+            className: `ca-batch-step is-${step.state}`,
+            'aria-current': step.state === 'active' ? 'step' : undefined,
+          },
+            h('span', {className: 'ca-batch-step-dot', 'aria-hidden': true},
+              step.state === 'done' ? '✓' : step.state === 'error' ? '!' : '·'),
+            h('div', null,
+              h('strong', null, step.label),
+              h('small', null, step.detail))))),
         batchState.status === 'waiting_acceptance' && verification.status === 'passed'
           && (!publish.status || publish.status === 'pending')
           && h('section', {className: 'ca-review', 'aria-label': '整批人工验收'},
           h('div', {className: 'ca-review-head'},
             h('div', null,
               h('strong', {role: 'status'}, '整批人工验收'),
-              h('small', null, '验收前不会更新远端；通过后全部 PR 随已验证的集成分支统一更新到目标分支。'))),
+              h('small', null, '固定门禁已通过；验收前不会更新远端。通过后只发布已验证的集成分支，不重复运行 pytest。'))),
           h(Button, {
             type: 'button', size: 'sm', variant: 'filled',
             disabled: !canAcceptBatch,
@@ -2136,56 +2440,44 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
               || !['waiting_acceptance', 'failed'].includes(batchState.status),
             onClick: returnSelectedBatch,
           }, '整批退回')),
-        h('section', {className: 'ca-batch-prs', 'aria-label': 'PR 处理结果'},
-          h('h3', null, `PR 处理结果（${rows.length}）`),
-          rows.length ? rows.map(row => h('div', {
-            key: row.pr_number || row.id, className: 'ca-batch-pr',
-          },
-            h('strong', null, `PR #${row.pr_number ?? '暂无'} · ${row.pr_title || row.requirement_title || '暂无标题'}`),
-            h('p', null, `处理结果：${row.lifecycle_label || row.status || '暂无'}`),
-            h('p', null, `改动文件：${(row.changed_files || []).length ? row.changed_files.join('、') : '暂无'}`),
-            h('p', null, `冲突文件：${(row.conflict_files || []).length ? row.conflict_files.join('、') : '暂无'}`),
-            h('p', null, `冲突处理：${row.conflict_resolved ? '已在本地解决'
-              : ((row.conflict_files || []).length ? '暂无' : '无冲突记录')}`),
-            h('p', null, `merge commit：${row.merge_commit || '暂无'}`),
-            h('p', null, `提交关系：${(row.merge_parents || []).length ? row.merge_parents.join(' ← ') : '暂无'}`),
-            h('p', null, `验证证据：${row.verification_summary || '暂无'}`
-              + `${row.verified_tree ? ' · 目录树 ' + row.verified_tree.slice(0, 12) : ''}`))) : h('p', null, '暂无')),
+        h('section', {className: 'ca-batch-prs', 'aria-label': 'PR 合并清单'},
+          h('div', {className: 'ca-section-head'},
+            h('h3', null, `PR 合并清单（${rows.length}）`),
+            rows.length > 0 && h('small', null, `已完成 ${mergedCount}/${rows.length}`)),
+          rows.length
+            ? h('div', {className: 'ca-batch-pr-list'}, rows.map(renderPrRow))
+            : h('p', null, '暂无 PR')),
         h('section', {className: 'ca-batch-verification', 'aria-label': '批次测试进度'},
-          h('h3', null, '批次固定门禁与测试进度'),
+          h('div', {className: 'ca-section-head'},
+            h('div', null,
+              h('h3', null, '固定门禁（验收前最后一步）'),
+              h('small', null, '对所有 PR 合入后的最终目录树运行一次完整项目门禁；发布阶段不重复运行。')),
+            h('span', {className: `ca-batch-gate-state is-${gateTone}`}, gateLabel)),
           verification.has_data && verification.status === 'testing' && !verification.planned_cases
             && h('progress', {'aria-label': '正在统计最终测试进度'}),
           verification.has_data && Number(verification.planned_cases) > 0 && h('progress', {
             'aria-label': '最终测试完成进度', max: verification.planned_cases,
             value: verification.completed_cases ?? 0, style: {width: '100%'},
           }),
-          verification.has_data && h('p', null, `已完成 ${verification.completed_cases ?? 0} 个用例`
-            + ` · 计划 ${verification.planned_cases || '暂无'}`
+          verification.has_data && h('p', {className: 'ca-batch-gate-progress'},
+            `已完成 ${verification.completed_cases ?? 0} 个用例`
+            + ` · 计划 ${verification.planned_cases || '待统计'}`
             + ` · 剩余 ${verification.remaining_count ?? 0} 项`),
+          verificationSummary && h('p', {className: 'ca-batch-gate-summary'}, verificationSummary),
+          !verification.has_data && !verificationFailed && h('p', {className: 'ca-batch-gate-note'},
+            'Agent 完成隔离合并后，FlowPilot 会自动运行项目固定门禁（pytest / npm test）；通过后才可人工验收。'),
           triageReport
-            ? h(ConflictTestTriage, {report: triageReport, disabled: true})
-            : h('p', null, '暂无'),
-          h('div', null, '退出记录：'),
-          (verification.exit_codes || []).length
-            ? (verification.exit_codes || []).map((item, index) => h('p', {key: index},
+            ? h(ConflictTestTriage, {report: triageReport, disabled: true, title: '固定门禁验证'})
+            : null,
+          remainingCases.length > 0 && h('details', {className: 'ca-batch-remaining'},
+            h('summary', null, `剩余或失败用例（${remainingCases.length}）`),
+            h('ul', null, remainingCases.map((item, index) => h('li', {key: index},
+              `${item.file || '暂无'} · ${item.case || '暂无'} · ${item.status || '暂无'} · ${item.reason || '暂无'}`)))),
+          hasNonZeroExit && h('details', {className: 'ca-batch-remaining'},
+            h('summary', null, `退出记录（${exitCodes.length}）`),
+            exitCodes.map((item, index) => h('p', {key: index},
               `${item.file || '暂无'} · 退出码 ${item.exit_code ?? '暂无'}`
-              + ` · ${item.exit_kind || '暂无'} · ${item.reason || '暂无'}`))
-            : h('p', null, '暂无'),
-          h('div', null, '剩余用例：'),
-          (verification.remaining_cases || []).length
-            ? h('ul', null, (verification.remaining_cases || []).map((item, index) => h('li', {key: index},
-              `${item.file || '暂无'} · ${item.case || '暂无'} · ${item.status || '暂无'} · ${item.reason || '暂无'}`)))
-            : h('p', null, '暂无')),
-        h(ConflictChat, {
-          key: agent.id || 'batch-agent',
-          session: agent,
-          draft: drafts[agent.id] || '',
-          onDraft: value => setDrafts(prev => ({...prev, [agent.id]: value})),
-          onRun: runBatchAgent,
-          onStop: ['running', 'queued'].includes(agent.status) ? stopBatchAgent : null,
-          busy: batchActionBusy,
-          blocked: batchState.status === 'completed' || publishing,
-        }))
+              + ` · ${item.exit_kind || '暂无'} · ${item.reason || '暂无'}`)))))
     }
 
     return h('section', {className: 'ca-root'},
@@ -2884,7 +3176,8 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
             canComplete && detail.source_kind !== 'github_pr' && h(Button, {
               type: 'button', disabled: !!sessionPending, onClick: cleanWorktree,
             }, sessionPending === 'cleanup' ? '清理中…' : detail.cleanup_reason ? '重试清理工作树'
-              : local ? '清理候选工作树' : '核对已完成并清理工作树'))),
-        confirmDialog))
+              : local ? '清理候选工作树' : '核对已完成并清理工作树')))),
+        activeBatchDetail && renderBatchChat(activeBatchDetail),
+        confirmDialog)
   }
 }

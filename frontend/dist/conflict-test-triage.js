@@ -52,7 +52,9 @@ export function createConflictTestTriage(React, Button) {
     : attempt.interrupted ? '已中断，可续跑'
     : attempt.timed_out ? '超时' : labels[attempt.status] || attempt.status || '执行中'
 
-  return function ConflictTestTriage({report, disabled, onFollowup, open, onOpenChange}) {
+  return function ConflictTestTriage({
+    report, disabled, onFollowup, open, onOpenChange, title = '提交前测试',
+  }) {
     if (!report) return null
     const tests = report.tests || []
     const planned = Number.isInteger(report.planned) ? report.planned : tests.length
@@ -109,7 +111,7 @@ export function createConflictTestTriage(React, Button) {
               onOpenChange(!expanded)
             }
           : undefined,
-      }, '提交前测试', h('span', null, result)),
+      }, title, h('span', null, result)),
       recovery?.round > 0 && h('div', {className: 'ca-event', 'aria-label': '自动修复记录'},
         h('strong', null, `第 ${recovery.round}/${recovery.limit} 轮`),
         hasCounts && h('small', {className: 'ca-test-meta'},

@@ -1281,3 +1281,457 @@
 @media (max-width: 760px) {
   .ca-child-head .ma-task-status { margin-left: 0 }
 }
+
+/* Batch workflow: separate isolated merging, the fixed gate, acceptance and publish. */
+.ca-batch-branch {
+  margin: 7px 0 4px;
+  color: var(--ca-muted);
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.ca-batch-where {
+  margin: 0 0 10px;
+  color: var(--ca-muted);
+  font-size: 12px;
+}
+
+.ca-batch-where > summary {
+  width: fit-content;
+  cursor: pointer;
+  color: #315fae;
+}
+
+.ca-batch-where p {
+  margin: 6px 0 0;
+  font: 11px/1.55 Consolas, "SFMono-Regular", monospace;
+  overflow-wrap: anywhere;
+}
+
+.ca-batch-stage-card {
+  margin: 10px 0 12px;
+  padding: 12px 14px;
+  border: 1px solid rgba(37, 99, 235, .2);
+  border-radius: 12px;
+  background: linear-gradient(135deg, rgba(236, 245, 255, .78), rgba(247, 251, 255, .54));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .8);
+}
+
+.ca-batch-stage-card.is-error {
+  border-color: rgba(196, 69, 61, .28);
+  background: linear-gradient(135deg, rgba(255, 240, 238, .82), rgba(255, 248, 247, .56));
+}
+
+.ca-batch-stage-card strong {
+  display: block;
+  color: var(--ca-ink);
+  font-size: 14px;
+}
+
+.ca-batch-stage-card p {
+  margin: 4px 0 0;
+  color: #3f6084;
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.ca-batch-published {
+  margin: 6px 0 0;
+  color: var(--ca-muted);
+  font-size: 12px;
+}
+
+.ca-batch-steps {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin: 12px 0 14px;
+  padding: 0;
+  list-style: none;
+}
+
+.ca-batch-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  padding: 10px;
+  border: 1px solid rgba(116, 145, 183, .2);
+  border-radius: 11px;
+  background: rgba(255, 255, 255, .38);
+}
+
+.ca-batch-step.is-active {
+  border-color: rgba(37, 99, 235, .36);
+  background: rgba(232, 242, 255, .7);
+  box-shadow: 0 4px 12px rgba(37, 99, 235, .08);
+}
+
+.ca-batch-step.is-done {
+  border-color: rgba(31, 122, 92, .24);
+  background: rgba(237, 250, 245, .6);
+}
+
+.ca-batch-step.is-error {
+  border-color: rgba(196, 69, 61, .28);
+  background: rgba(255, 241, 239, .66);
+}
+
+.ca-batch-step-dot {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: rgba(116, 145, 183, .14);
+  color: #5e7490;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.ca-batch-step.is-active .ca-batch-step-dot {
+  background: #2d6fd2;
+  color: #fff;
+}
+
+.ca-batch-step.is-done .ca-batch-step-dot {
+  background: #27755f;
+  color: #fff;
+}
+
+.ca-batch-step.is-error .ca-batch-step-dot {
+  background: #bf4a43;
+  color: #fff;
+}
+
+.ca-batch-step strong {
+  display: block;
+  color: var(--ca-ink);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.ca-batch-step small {
+  display: block;
+  margin-top: 2px;
+  color: var(--ca-muted);
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.ca-section-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin-bottom: 8px;
+}
+
+.ca-section-head h3 {
+  margin: 0;
+  color: var(--ca-ink);
+  font-size: 14px;
+}
+
+.ca-section-head small {
+  display: block;
+  margin-top: 2px;
+  color: var(--ca-muted);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.ca-batch-prs,
+.ca-batch-verification {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid rgba(116, 145, 183, .18);
+}
+
+.ca-batch-pr-list {
+  display: grid;
+  gap: 8px;
+}
+
+.ca-batch-pr {
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid rgba(116, 145, 183, .2);
+  border-radius: 11px;
+  background: rgba(255, 255, 255, .4);
+}
+
+.ca-batch-pr.is-merged {
+  border-color: rgba(31, 122, 92, .22);
+  background: rgba(244, 252, 248, .46);
+}
+
+.ca-batch-pr.is-failed {
+  border-color: rgba(196, 69, 61, .24);
+  background: rgba(255, 245, 243, .48);
+}
+
+.ca-batch-pr-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ca-batch-pr-head strong {
+  min-width: 0;
+  color: var(--ca-ink);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.ca-batch-pr-state,
+.ca-batch-gate-state {
+  flex: none;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(116, 145, 183, .12);
+  color: #526986;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.ca-batch-pr-state.is-merged,
+.ca-batch-gate-state.is-passed {
+  background: rgba(31, 122, 92, .12);
+  color: #1f6c55;
+}
+
+.ca-batch-pr-state.is-published {
+  background: rgba(37, 99, 235, .12);
+  color: #275eb3;
+}
+
+.ca-batch-pr-state.is-failed,
+.ca-batch-gate-state.is-failed {
+  background: rgba(196, 69, 61, .12);
+  color: #a53a34;
+}
+
+.ca-batch-gate-state.is-testing {
+  background: rgba(37, 99, 235, .12);
+  color: #275eb3;
+}
+
+.ca-batch-pr-facts {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  margin-top: 6px;
+  color: var(--ca-muted);
+  font-size: 11px;
+}
+
+.ca-batch-pr-facts code {
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: rgba(116, 145, 183, .1);
+  color: #3f5f85;
+  font: 10.5px/1.5 Consolas, "SFMono-Regular", monospace;
+}
+
+.ca-batch-pr-conflict {
+  color: #9b5a12;
+}
+
+.ca-batch-pr-error {
+  margin: 6px 0 0;
+  color: #a33737;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.ca-batch-pr-evidence {
+  margin-top: 7px;
+  color: var(--ca-muted);
+  font-size: 12px;
+}
+
+.ca-batch-pr-evidence > summary,
+.ca-batch-remaining > summary {
+  width: fit-content;
+  cursor: pointer;
+  color: #315fae;
+}
+
+.ca-batch-pr-evidence p {
+  margin: 4px 0;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.ca-batch-verification progress {
+  width: 100%;
+  height: 7px;
+  margin: 8px 0;
+  accent-color: #2875c9;
+}
+
+.ca-batch-gate-progress,
+.ca-batch-gate-summary,
+.ca-batch-gate-note {
+  margin: 6px 0;
+  color: var(--ca-muted);
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.ca-batch-gate-summary {
+  color: var(--ca-ink);
+}
+
+.ca-batch-verification .ca-fold {
+  margin-top: 8px;
+}
+
+.ca-batch-remaining {
+  margin: 8px 0 0;
+  color: var(--ca-muted);
+  font-size: 12px;
+}
+
+.ca-batch-remaining ul {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+/* The batch conversation gets the full page width and its own scroll area. */
+.ca-batch-chat-shell {
+  margin-top: 16px;
+}
+
+.ca-batch-chat-shell .ca-chat {
+  margin: 0;
+  padding: 16px 18px;
+  border: 1px solid rgba(255, 255, 255, .74);
+  border-radius: 16px;
+  background: rgba(255, 255, 255, .58);
+  box-shadow: 0 12px 32px rgba(27, 56, 96, .07), inset 0 1px 0 rgba(255, 255, 255, .88);
+  -webkit-backdrop-filter: blur(18px) saturate(1.45);
+  backdrop-filter: blur(18px) saturate(1.45);
+}
+
+.ca-batch-chat-shell .ca-chat .ma-panel-head {
+  margin-bottom: 8px;
+  padding: 0 0 8px;
+  border-top: 0;
+  border-bottom: 1px solid rgba(116, 145, 183, .16);
+}
+
+.ca-chat-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ca-chat-head span {
+  color: var(--ca-muted);
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.5;
+}
+
+.ca-chat .ca-thread {
+  max-height: clamp(20rem, 58vh, 44rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+
+.ca-detail .ca-chat .ca-thread {
+  max-height: clamp(20rem, 56vh, 42rem);
+  padding: 10px 0;
+}
+
+.ca-batch-chat-shell .ca-chat .ca-thread {
+  min-height: 10rem;
+  padding: 12px;
+  border: 1px solid rgba(116, 145, 183, .18);
+  border-radius: 12px;
+  background: rgba(246, 250, 255, .52);
+}
+
+.ca-thread:focus-visible {
+  outline: 2px solid rgba(37, 99, 235, .45);
+  outline-offset: 2px;
+}
+
+.ca-thread .ca-process-current {
+  padding: 6px 0 4px;
+  border: 1px solid rgba(37, 99, 235, .18);
+  border-left: 3px solid var(--ca-blue);
+  border-radius: 10px;
+  background: rgba(247, 251, 255, .68);
+}
+
+.ca-thread .ca-process-current .ca-process-head {
+  display: block;
+  padding: 2px 12px 4px;
+  color: #315f90;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.ca-thread .ca-process-current .ca-action {
+  margin: 2px 8px 4px 14px;
+}
+
+.ca-thread-jump {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 6px;
+}
+
+.ca-thread-jump button {
+  padding: 5px 10px;
+  border: 1px solid rgba(37, 99, 235, .24);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, .72);
+  color: #275eb3;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.ca-thread-jump button:hover {
+  background: #eef6ff;
+}
+
+@media (max-width: 900px) {
+  .ca-batch-steps {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 560px) {
+  .ca-batch-steps {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .ca-batch-chat-shell .ca-chat {
+    padding: 12px;
+  }
+
+  .ca-batch-chat-shell .ca-chat .ca-thread {
+    padding: 9px;
+  }
+}
