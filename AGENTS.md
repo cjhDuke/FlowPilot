@@ -112,6 +112,8 @@ npm run smoke:ui-motion
 
 ### 冲突处理最低验证规则
 
+- 冲突合并有远端 PR 和本机 Worktree 两种模式。`backend/conflict_local.py` 管理本机工作树选择、执行轮次、候选提交与快进验收，复用冲突会话、隔离修复和固定门禁。本机模式禁止访问 Git 远端，独立候选从最新本机目标创建，人工确认并复核源、目标、候选提交和目录树后才能快进目标，保留源工作树。用 `backend/tests/test_conflict_local.py` 和 `node frontend/conflict-batch-smoke.cjs` 验证。
+
 - 冲突处理采用薄编排：Agent 在隔离编辑目录中自行诊断、运行测试、构建和只读 Git 检查，并在同一会话内自主返工；FlowPilot 负责隔离、权限、预算、资源、最终门禁和交付，不实现独立的选测、失败归因或修复策略 Agent。
 - 冲突清单用于定位问题。批次 Agent 可以在专用编辑目录内暂存、普通合并和提交，但不得改写历史、修改共享依赖或推送。平台只将快进结果写回匹配且干净的集成分支。历史单 PR 会话仍按临时索引检查和写回。
 - 只有存在多个互不依赖、能够并行且收益高于协调成本的任务时，Agent 才通过现有 `delegate_task` 路由主动派发子 Agent。交付前用 `wait_tasks` 整合结果。仍有子任务排队或运行时，FlowPilot 拒绝交付请求。FlowPilot 不强制派发，也不维护第二套路由。

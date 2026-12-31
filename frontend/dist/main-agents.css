@@ -2234,6 +2234,8 @@ button.ma-subtask-event-main:focus-visible { outline: 2px solid rgba(37, 99, 235
 .ca-root { max-width: 1240px; margin: auto; padding: 28px clamp(16px, 3vw, 42px); color: #173253 }
 .ca-heading, .ca-welcome { display:flex; align-items:center; justify-content:space-between; gap:14px; flex-wrap:wrap }
 .ca-heading { margin-bottom:20px }
+.ca-local-paths { color:#496988; overflow-wrap:anywhere; font-size:12px; line-height:1.55 }
+.ca-local-paths p { margin:4px 0 }
 .ca-heading h1 { margin:0; font-size:26px; letter-spacing:-.025em }
 .ca-heading p, .ca-welcome p { margin:5px 0 0; color:#597392; font-size:13px }
 .ca-welcome { padding:22px; border:1px dashed #b6cce9; border-radius:16px; background:#ffffff75 }

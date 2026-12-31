@@ -164,10 +164,10 @@ export function createUsageGuide(React, glass) {
           h('p', null, description)))),
       h('div', { className: 'fp-guide-check' },
         h('strong', null, '冲突合并'),
-        h('span', null, '批量 PR 在长期集成工作树中按仓库锁串行处理，合入前同步目标分支并验证接口兼容。')),
+        h('span', null, '远端 PR 由单 Agent 在隔离集成分支自主处理，整批验证并验收后统一更新远端。本机 Worktree 从本地目标创建候选，按勾选顺序试合并和验证，无需 PR 或推送。')),
       h('div', { className: 'fp-guide-tip' },
         h('b', null, '验收与清理'),
-        h('span', null, '默认人工验收，也可对本批次选择自动合并。清理时保留分支、提交、会话记录和恢复引用。')),
+        h('span', null, '本机合并逐条人工验收后只快进本地目标，源工作树保留。远端批次整体验收一次。清理候选时保留分支、提交、会话记录和恢复引用。')),
       h('div', { className: 'fp-guide-shortcuts fp-guide-shortcuts-end' }, endShortcuts.map(item =>
         h(Shortcut, { key: item.page, ...item, onNavigate }))))
 
@@ -176,7 +176,7 @@ export function createUsageGuide(React, glass) {
       ['修改会不会直接影响原仓库？', '领取需求后会在独立 Worktree 开发；若绑定主工作树或开启完全访问，改动可能超出该 Worktree。交付前在 Git 树核对差异。'],
       ['任务排队或执行失败怎么办？', '先检查“设置 → 高级设置”的全局调度并发（1–15），再查看“Agent 规则”的执行器与路由；失败时展开工具调用、命令和异常，修正后重试。'],
       ['在 Git 树看到意外改动怎么办？', '先停止接受、提交或一键 PR。核对会话绑定的 Worktree、权限和子 Agent 写入，只保留需求相关文件后重新验证。'],
-      ['什么时候进入“冲突合并 Agent”？', '远端 PR 落后于主线、有冲突或需核查接口兼容性时使用。它支持批量串行处理、验证、人工验收或自动合并，并保留追溯记录。']
+      ['什么时候进入“冲突合并 Agent”？', '合并本地开发分支或处理远端 PR 时使用。两种模式都在隔离目录处理冲突并运行固定交付检查。源或目标分支发生变化后需要重新验证。']
     ]
 
     const faq = h('section', { id: 'usage-faq', className: 'fp-guide-section' },

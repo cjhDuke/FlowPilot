@@ -139,6 +139,83 @@ test('冲突对话按任务汇总子 Agent 状态和实时事件', () => {
   assert.equal(groups[0].events[0].title, '搜索代码')
 })
 
+test('两种模式无会话时直接选择，已有会话时从新建合并打开', async t => {
+  const repo = 'D:/local'
+  const sessions = []
+  const page = batchPage(() => ({repo, worktrees: []}), '', repo, sessions)
+  t.after(page.close)
+  const switchMode = value => page.nodes().find(node =>
+    node.props?.['aria-label'] === '合并模式').props.onValueChange(value)
+  for (const [mode, action] of [['remote', '同步远端开放 PR'], ['local', '刷新工作树']]) {
+    await page.draw()
+    switchMode(mode)
+    await page.draw()
+    assert.equal(page.button('新建合并'), undefined)
+    assert.equal(page.button('选择工作树'), undefined)
+    assert.ok(page.button(action))
+    for (const toggle of mode === 'local' ? ['执行器配置'] : ['执行器配置', '仓库锁']) {
+      page.button(toggle).onClick()
+      await page.draw()
+      page.button(toggle).onClick()
+      await page.draw()
+      assert.ok(page.button(action))
+    }
+    sessions.push({id: mode, source_kind: mode === 'local' ? 'local_worktree' : 'github_pr',
+      repo_root: repo, status: 'completed'})
+    await page.draw()
+    assert.equal(page.button(action), undefined)
+    assert.equal(page.button('新建合并')['aria-expanded'], false)
+    page.button('新建合并').onClick()
+    await page.draw()
+    assert.equal(page.button('新建合并')['aria-expanded'], true)
+    assert.ok(page.button(action))
+    page.button('新建合并').onClick()
+    await page.draw()
+    sessions.pop()
+    await page.draw()
+    assert.equal(page.button('新建合并'), undefined)
+    assert.ok(page.button(action))
+  }
+})
+
+test('本机选择固定源提交，按勾选顺序排队且不读取远端', async t => {
+  const submitted = []
+  const repo = 'D:/local'
+  const worktrees = ['main', 'feat/a', 'feat/b'].map((branch, index) =>
+    ({branch, head: String(index).repeat(40), path: repo + index}))
+  const page = batchPage((path, options) => {
+    if (path === '/conflict-agents/local/worktrees?repo=' + encodeURIComponent(repo)) return {repo, worktrees}
+    if (path === '/conflict-agents/local') {
+      submitted.push(JSON.parse(options.body))
+      return {session_id: 'local-' + submitted.length}
+    }
+    assert.equal(path, '/conflict-agents/sessions/local-1')
+    return {session: {source_kind: 'local_worktree', id: 'local-1', status: 'ready',
+      local_head: worktrees[2].head, local_base: '', requirement_title: 'feat/b → main'}}
+  }, '', repo, [], {config: {cli_id: 'codex'}, clis: [{id: 'codex'}]})
+  t.after(page.close)
+  await page.draw()
+  page.nodes().find(node => node.props?.['aria-label'] === '合并模式').props.onValueChange('local')
+  await page.draw()
+  assert.equal(page.choice('合入目标').value, 'main')
+  assert.equal(page.button('同步远端开放 PR'), undefined)
+  for (const name of ['feat/b', 'feat/a']) {
+    page.nodes().find(node => node.props?.['aria-label'] === '选择工作树 ' + name)
+      .props.onChange({target: {checked: true}})
+    await page.draw()
+  }
+  const pending = page.button('开始试合并').onClick()
+  await page.draw()
+  assert.equal(submitted.length, 0)
+  page.nodes().find(node => node.props?.open && node.props?.onConfirm).props.onConfirm()
+  await pending
+  await page.draw()
+  assert.deepEqual(submitted, [worktrees[2], worktrees[1]].map(item =>
+    ({repo, source: item.branch, source_sha: item.head, target: 'main', confirm: true})))
+  assert.match(page.text(), /feat\/b → main/)
+  assert.doesNotMatch(page.text(), /PR #/)
+})
+
 test('远端 PR 跟随项目切换，忽略旧请求并清空已选 PR', async t => {
   const calls = []
   let finish
@@ -260,6 +337,7 @@ test('当前批次可追加未开启持续发现的开放 PR 并保留原批次'
   const sidebar = page.nodes().find(node => node.tag === 'aside')
   assert.ok(findWithin(sidebar, node => node.props?.className === 'ca-progress'))
   assert.equal(page.button('远端 PR'), undefined)
+  assert.equal(page.button('新建合并'), undefined)
   assert.equal(page.button('开始批量处理'), undefined)
   assert.equal(page.nodes().some(node =>
     String(node.props?.className || '').includes('ca-pull-row')), false)
@@ -341,6 +419,7 @@ test('活动批次可直接从当前批次卡片添加 PR，并按规范化路�
   await page.draw()
   assert.equal(conflictRepoKey('D:\\项目 A\\'), conflictRepoKey('d:/项目 A'))
   assert.equal(page.button('远端 PR'), undefined)
+  assert.equal(page.button('新建合并'), undefined)
   assert.equal(page.button('开始批量处理'), undefined)
   assert.equal(page.button('添加 PR').disabled, false)
   assert.equal(page.text().includes('远端开放 PR'), false)
@@ -402,7 +481,7 @@ test('打开活动批次时清空顶部残留勾选，避免再次显示高亮',
     repo_root: 'D:\\项目 A', batch: {...batch, status: 'completed', current_session_id: ''},
   })
   await page.draw()
-  await page.button('远端 PR').onClick()
+  await page.button('新建合并').onClick()
   await page.draw()
   assert.equal(page.button('开始批量处理').disabled, true)
   assert.equal(page.nodes().some(node =>

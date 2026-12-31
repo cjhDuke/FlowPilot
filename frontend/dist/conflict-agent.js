@@ -299,7 +299,9 @@ export function conflictWorktreeState(session) {
   if (session.cleanup_state === 'blocked') {
     return {label: '清理受阻', note: session.cleanup_reason, tone: 'warning'}
   }
-  if (!session.worktree_path) return {label: '待创建', note: '执行时按需创建', tone: 'pending'}
+  if (!session.worktree_path || (session.source_kind === 'local_worktree' && !session.local_base)) {
+    return {label: '待创建', note: '执行时按需创建', tone: 'pending'}
+  }
   if (session.worktree_exists === false) {
     return {label: '缺失', note: '执行时自动重建', tone: 'warning'}
   }
@@ -456,11 +458,26 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
   return function ConflictAgent({
     projectRepo = '',
     initialRequirementId, onConsumedRequirement, initialSessionId, onConsumedSession,
-    sessionIndex: {sessions, refresh, remove: removeSessions, problem: listError},
+    sessionIndex: {sessions: allSessions, refresh, remove: removeSessions, problem: listError},
   }) {
     const [confirm, confirmDialog] = useConfirmDialog()
-    const [panel, setPanel] = useState(null)
-    const openPanel = panel ?? (sessions.length ? '' : 'pulls')
+    const [panel, setPanel] = useState('')
+    const [mode, setMode] = useState('remote')
+    const local = mode === 'local'
+    const [localRepo, setLocalRepo] = useState('')
+    const [trees, setTrees] = useState([])
+    const [target, setTarget] = useState('')
+    const [sources, setSources] = useState([])
+    const [scan, setScan] = useState(0)
+    const [scanning, setScanning] = useState(false)
+    const sessions = allSessions.filter(item => local
+      ? item.source_kind === 'local_worktree' && [projectRepo, localRepo].some(repo =>
+        repo && conflictRepoKey(item.repo_root) === conflictRepoKey(repo))
+      : item.source_kind !== 'local_worktree')
+    const [detail, setDetail] = useState(null)
+    const hasSessions = !!detail || sessions.length > 0
+    const mergePanel = local ? 'worktrees' : 'pulls'
+    const openPanel = panel || (hasSessions ? '' : mergePanel)
     const [config, setConfig] = useState({clis: [], providers: []})
     const [pulls, setPulls] = useState([])
     const pullRepo = projectRepo.trim()
@@ -486,7 +503,6 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
     const pullsCollapse = useJellyCollapse(React, openPanel === 'pulls')
     const repoLockCollapse = useJellyCollapse(React, openPanel === 'repoLock')
     const archivedCollapse = useJellyCollapse(React, showArchived)
-    const [detail, setDetail] = useState(null)
     const [batchDetail, setBatchDetail] = useState(null)
     const [agentDetail, setAgentDetail] = useState(null)
     const [batchReturnText, setBatchReturnText] = useState('')
@@ -568,6 +584,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
           return load(next, reveal)
         }
         revealResult.current = reveal
+        setMode(value.source_kind === 'local_worktree' ? 'local' : 'remote')
         setDetail(value)
         setBatchDetail(owner)
         setAgentDetail(agent)
@@ -600,6 +617,13 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
     }
     useEffect(() => {
       currentRepo.current = pullRepo
+      if (local) {
+        selection.current++
+        setSelectedId('')
+        setDetail(null)
+        setPanel('')
+        setBulkSelected([])
+      }
       setPicker(null)
       setPulls([])
       setPullRepoLabel('')
@@ -619,8 +643,50 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       }
     }, [pullRepo])
 
+    const switchMode = next => {
+      if (next === mode || batchBusy || merging || busy) return
+      selection.current++
+      pullRequest.current++
+      setMode(next)
+      setPanel('')
+      setSelectedId('')
+      setDetail(null)
+      setPicker(null)
+      setPrDialog(null)
+      setPullBusy(false)
+      setBulkSelected([])
+      setBulkResult(null)
+      setError('')
+      setPollError('')
+      setNotice('')
+    }
+
+    useEffect(() => {
+      if (!local) return
+      setSources([])
+      setTrees([])
+      setLocalRepo('')
+      setTarget('')
+      if (!pullRepo) {
+        setScanning(false)
+        return
+      }
+      let live = true
+      setScanning(true)
+      setError('')
+      request(`/conflict-agents/local/worktrees?repo=${encodeURIComponent(pullRepo)}`).then(data => {
+        if (!live) return
+        const options = data.worktrees || []
+        setLocalRepo(data.repo)
+        setTrees(options)
+        setTarget((options.find(item => item.branch === 'main') || options[0])?.branch || '')
+      }).catch(problem => live && setError(problem.message))
+        .finally(() => live && setScanning(false))
+      return () => { live = false }
+    }, [local, pullRepo, scan])
+
     const refreshPulls = async () => {
-      if (!pullRepo || currentRepo.current !== pullRepo) return
+      if (local || !pullRepo || currentRepo.current !== pullRepo) return
       const version = ++pullRequest.current
       setPullBusy(true)
       setPullError('')
@@ -728,6 +794,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       ).then(async value => {
         if (!live || version !== selection.current) return
         const session = packSession(value)
+        setMode('remote')
         setSelectedId(session.id)
         setDetail(session)
         await refresh()
@@ -814,13 +881,13 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
         ...providerRequest,
         model,
         reasoning_effort: effort,
-        auto_test: autoTest,
-        auto_commit_push: autoPush,
-        review_lock_minutes: reviewLockMinutes,
+        auto_test: local ? undefined : autoTest,
+        auto_commit_push: local ? undefined : autoPush,
+        review_lock_minutes: local ? undefined : reviewLockMinutes,
         repair_rounds: repairRounds,
         repair_minutes: repairMinutes,
-        auto_cleanup_worktree: autoCleanup,
-        auto_merge_pr: false,
+        auto_cleanup_worktree: local ? undefined : autoCleanup,
+        auto_merge_pr: local ? undefined : false,
       }
       if (providerRequest.provider_id === 'custom') {
         body.api_base_url = baseUrl
@@ -851,6 +918,38 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       setSelectedPulls(ids => checked
         ? [...new Set([...ids, number])]
         : ids.filter(id => id !== number))
+    }
+    const destination = trees.find(item => item.branch === target)
+    const startLocal = async () => {
+      if (!sources.length || !destination || destination.reason || batchBusy || scanning) return
+      const version = selection.current
+      if (!await confirm({
+        title: '确认本机试合并',
+        message: `${sources.join('、')} → ${target}\n将在独立工作树中尝试合并并执行项目测试，需要时调用 ${cli} 解决冲突。验证后仅创建本机候选提交，每条都等你验收，不推送。\n${destination.path || '目标未检出，仅更新本地分支引用'}`,
+        confirmLabel: '开始试合并',
+      }) || currentRepo.current !== pullRepo || selection.current !== version) return
+      setBatchBusy(true)
+      setError('')
+      let first
+      try {
+        await save(false)
+        for (const source of sources) {
+          if (currentRepo.current !== pullRepo || selection.current !== version) break
+          const item = trees.find(tree => tree.branch === source)
+          const result = await request('/conflict-agents/local', {
+            method: 'POST',
+            body: JSON.stringify({repo: pullRepo, source, source_sha: item.head, target, confirm: true}),
+          })
+          first ||= result.session_id
+          setSources(list => list.filter(branch => branch !== source))
+        }
+        if (first && currentRepo.current === pullRepo && version === selection.current) await load(first, true)
+      } catch (problem) {
+        setError((first ? '部分工作树已加入队列。' : '') + problem.message)
+      } finally {
+        setBatchBusy(false)
+        await refresh()
+      }
     }
     const startBatch = async () => {
       const instruction = batchInstruction.trim()
@@ -1513,6 +1612,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       const message = [
         `确定删除选中的 ${deletable.length} 条冲突处理会话`
           + (blocked.length ? `（另有 ${blocked.length} 条运行中会话将跳过）` : '') + '？',
+        ...(local ? ['· 源、目标和候选工作树均保留，正在等待验收的合并将结束。'] : [
         `· PR 工作树：${prWorktrees.length
           ? `${prWorktrees.length} 条会请求清理，分支和提交保留；如检测到未跟踪或忽略内容会阻塞，不会自动清理`
           : '当前选择无需清理 PR 工作树'}。`,
@@ -1521,7 +1621,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
           : '当前选择未关联仓库锁'}。`,
         `· 需求工作树：${requirementWorktrees.length
           ? `${requirementWorktrees.length} 条需求会话会保留需求工作树`
-          : '需求会话始终保留需求工作树'}。`,
+          : '需求会话始终保留需求工作树'}。`]),
         '· 对话、执行记录与会话条目将删除且无法在本页恢复。',
       ].join('\n')
       if (!await confirm({
@@ -1539,7 +1639,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       try {
         for (const session of deletable) {
           const suffix = [
-            'cleanup_worktree=true',
+            local ? 'cleanup_worktree=false' : 'cleanup_worktree=true',
             sessionHasRepoLock(session) ? 'force_release_lock=true' : '',
           ].filter(Boolean).join('&')
           try {
@@ -1595,9 +1695,11 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       const version = selection.current
       const delivery = detail.delivery_pr_number && detail.delivery_pr_number !== detail.pr_number
         ? `交付 PR #${detail.delivery_pr_number}` : `PR #${detail.pr_number || ''}`
-      const message = `人工验收已通过吗？确认将${delivery} 合并到远端 ${detail.base_branch || 'main'}。`
+      const message = local
+        ? `将本机 ${detail.base_branch} 快进到已验证的候选提交 ${detail.local_candidate}。\n${detail.local_target_path || '目标未检出，仅更新本地分支引用'}\n源分支和工作树将保留，不推送。`
+        : `人工验收已通过吗？确认将${delivery} 合并到远端 ${detail.base_branch || 'main'}。`
       if (!await confirm({
-        title: '确认合并 PR',
+        title: local ? '确认合入本机目标分支' : '确认合并 PR',
         message,
         confirmLabel: '确认合并',
         cancelLabel: '取消',
@@ -1607,10 +1709,12 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       try {
         const value = await request(
           `/conflict-agents/sessions/${encodeURIComponent(detail.id)}/accept`,
-          {method: 'POST', body: JSON.stringify({method: 'merge'})}
+          {method: 'POST', body: JSON.stringify({method: 'merge',
+            expected_candidate: local ? detail.local_candidate : undefined})}
         )
         if (version === selection.current) setDetail(packSession(value))
-        setNotice(
+        if (local) setScan(count => count + 1)
+        setNotice(local ? `已合并到本机 ${detail.base_branch}，未推送。` :
           `PR #${value.merge?.number || detail.pr_number || ''} 已合并到远端主分支`
           + (value.next_session ? '，下一条冲突处理已开始。'
             : value.next_error ? `；下一条未启动：${value.next_error}` : '')
@@ -1750,6 +1854,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
         ? '请先完成当前冲突处理、测试和推送，再从冲突会话中验收合并。'
         : '请从对应的冲突处理会话完成测试和推送后，再验收合并。'
     const canComplete = detail?.worktree_path && !running(detail.status) && !detail.worktree_deleted
+      && (!local || detail.pr_state === 'merged')
       && (detail.source_kind !== 'github_pr'
         || detail.pr_state === 'merged' || detail.status === 'skipped' || batch?.status === 'terminated')
     const other = batch?.current_session_id && batch.current_session_id !== selectedId
@@ -1932,8 +2037,8 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
             className: `ca-session-worktree ca-tree-tone-${worktree.tone}`,
             title: session.worktree_path || worktree.note,
           },
-            h('span', {className: 'ca-session-worktree-label'}, 'PR 工作树'),
-            h('code', null, session.worktree_path && !session.worktree_deleted
+            h('span', {className: 'ca-session-worktree-label'}, local ? '候选工作树' : 'PR 工作树'),
+            h('code', null, session.worktree_path && !session.worktree_deleted && (!local || session.local_base)
               ? conflictPathHint(session.worktree_path)
               : worktree.label))))
     }
@@ -2087,18 +2192,30 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       h('header', {className: 'ca-heading'},
         h('div', {className: 'ca-heading-copy'},
           h('h1', null, '冲突合并 Agent'),
-          h('p', null, '单批次由同一个 Agent 在隔离集成分支内自主合并 PR；整批一次验收后统一更新远端。')),
+          h('p', null, local ? '本机 Worktree 在独立候选中试合并、验证，人工验收后只更新本地目标。' : '单批次由同一个 Agent 在隔离集成分支内自主合并 PR；整批一次验收后统一更新远端。')),
         h('div', {className: 'ca-actions'},
           pendingReview && h(Button, {
             type: 'button', size: 'sm', variant: 'filled',
             onClick: () => load(pendingReview.batch?.agent_session_id || pendingReview.id, true),
-          }, pendingReview.batch?.agent_session_id ? '整批验收' : '验收 PR #' + (pendingReview.delivery_pr_number || pendingReview.pr_number)),
-          [['config', '执行器配置'], ...(current ? [] : [['pulls', '远端 PR']]), ['repoLock', '仓库锁']].map(([id, label]) =>
+          }, local ? '验收 ' + pendingReview.local_source : pendingReview.batch?.agent_session_id ? '整批验收' : '验收 PR #' + (pendingReview.delivery_pr_number || pendingReview.pr_number)),
+          [
+            ['config', '执行器配置'],
+            ...(hasSessions && !current ? [[mergePanel, '新建合并']] : []),
+            ...(!local ? [['repoLock', '仓库锁']] : []),
+          ].map(([id, label]) =>
             h(Button, {key: id, type: 'button', size: 'sm',
               className: 'ca-panel-toggle' + (openPanel === id ? ' active' : ''),
               'aria-expanded': openPanel === id,
               onClick: () => setPanel(openPanel === id ? '' : id)},
-            label)))),
+            label))),
+        h('div', {className: 'ca-mode-bar'},
+          h(glass.SegmentedControl, {
+            className: 'ca-mode-switch', 'aria-label': '合并模式', size: 'md',
+            value: mode, onValueChange: switchMode,
+            items: [{value: 'remote', label: '远端 PR 合并'}, {value: 'local', label: '本机 Worktree 合并'}],
+          }),
+          h('p', null, local ? '在独立工作树试合并，验收后更新本机分支。'
+            : '逐条处理 PR，验证后人工验收或自动合并到 main。'))),
       prDialog && GitHubPR && h(GitHubPR, {
         repo: prDialog.repo,
         status: prStatus,
@@ -2161,7 +2278,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
           field('自动修复时间预算', [...new Set([15, 30, 60, 90, 120, 180, 360, 720, repairMinutes])]
             .sort((a, b) => a - b).map(n => ({value: String(n), label: n + ' 分钟'})),
             String(repairMinutes), value => setRepairMinutes(Number(value))),
-          field('等待验收时保留仓库锁', [...new Set([0, 5, 10, 15, 30, 60, 120, reviewLockMinutes])]
+          !local && field('等待验收时保留仓库锁', [...new Set([0, 5, 10, 15, 30, 60, 120, reviewLockMinutes])]
             .sort((a, b) => a - b).map(n => ({value: String(n), label: n ? n + ' 分钟' : '立即释放'})),
             String(reviewLockMinutes), value => setReviewLockMinutes(Number(value)))),
         providerRequest.provider_id === 'custom'
@@ -2176,7 +2293,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
             }),
             h('button', {type: 'button', onClick: () => setClearKey(true)}, '清空 API Key')),
         h('div', {className: 'ca-config-foot'},
-          h('div', {className: 'ca-checks'}, [
+          local ? h('small', null, '本机模式始终运行交付检查，逐条人工验收。') : h('div', {className: 'ca-checks'}, [
             ['旧会话自动测试', autoTest, setAutoTest],
             ['旧会话自动提交并推送', autoPush, setAutoPush],
             ['旧会话自动清理已合并工作树', autoCleanup, setAutoCleanup],
@@ -2189,7 +2306,45 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
             h(Button, {type: 'button', size: 'sm', variant: 'filled', onClick: saveClick}, '保存配置'),
             h(Button, {type: 'button', size: 'sm', onClick: reloadModels, disabled: refreshing || !cli},
               refreshing ? '正在读取…' : '刷新 CLI 模型'))))),
-      !current && pullsCollapse.present && h('div', {
+      local && openPanel === 'worktrees' && h('section', {className: 'ca-pulls ca-local'},
+        h('div', {className: 'ca-pulls-head'},
+          h('div', {className: 'ca-local-project'},
+            h('strong', null, '本机工作树'),
+            h('p', {className: 'ca-pull-repo', title: pullRepo}, pullRepo || '请先在项目设置中选择 Git 仓库。')),
+          h(Button, {type: 'button', size: 'sm', disabled: scanning || !pullRepo || batchBusy,
+            onClick: () => setScan(count => count + 1)}, scanning ? '读取中…' : '刷新工作树')),
+        destination && h('div', {className: 'ca-local-target'},
+          field('合入目标', trees.map(tree => ({value: tree.branch, label: tree.branch})), target,
+            value => { setTarget(value); setSources([]) }),
+          h('code', {title: destination.head}, destination.head.slice(0, 10)),
+          h('small', {title: destination.path, className: destination.reason ? 'ca-local-blocked' : ''},
+            destination.reason || destination.path || '未检出，仅更新本地分支引用')),
+        trees.some(tree => !tree.target_only && tree.branch !== target)
+          ? h('div', {className: 'ca-local-list', role: 'group', 'aria-label': '源工作树'},
+              h('div', {className: 'ca-local-columns', 'aria-hidden': true},
+                h('span', null, '源工作树'), h('span', null, '提交'), h('span', null, '状态')),
+              trees.filter(tree => !tree.target_only && tree.branch !== target).map(tree => {
+                const order = sources.indexOf(tree.branch) + 1
+                const reason = tree.reason || (sessions.some(item => item.local_source === tree.branch
+                  && item.base_branch === target && (running(item.status) || item.turn_claimed)) ? '已在队列中' : '')
+                return h('label', {key: tree.branch, className: 'ca-local-row'},
+                  h('input', {type: 'checkbox', checked: !!order, disabled: !!reason || batchBusy,
+                    'aria-label': '选择工作树 ' + tree.branch,
+                    onChange: event => setSources(event.target.checked
+                      ? [...sources, tree.branch] : sources.filter(branch => branch !== tree.branch))}),
+                  h('span', {className: 'ca-pull-main'},
+                    h('strong', {title: tree.branch}, tree.branch),
+                    h('small', {title: tree.path}, tree.path)),
+                  h('code', {title: tree.head}, tree.head.slice(0, 10)),
+                  h('span', {className: reason ? 'ca-local-blocked' : 'ca-local-status'},
+                    reason || (order ? `第 ${order} 个合并` : '可选择')))
+              })) : pullRepo && !scanning && h('p', null, '没有可选的源工作树。请切换目标或前往 Git 树创建工作树。'),
+        h('div', {className: 'ca-config-foot'},
+          h('small', {role: 'status'}, sources.length ? `已选 ${sources.length} 个工作树，按勾选顺序合入 ${target}` : '按勾选顺序逐条验证'),
+          h(Button, {type: 'button', variant: 'filled', onClick: startLocal,
+            disabled: !cli || !sources.length || !!destination?.reason || batchBusy || scanning},
+          batchBusy ? '正在加入队列…' : '开始试合并'))),
+      !local && !current && pullsCollapse.present && h('div', {
         ref: pullsCollapse.ref,
         className: 'fp-jelly-collapse',
         style: pullsCollapse.exiting ? {pointerEvents: 'none'} : undefined,
@@ -2270,7 +2425,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
         h('p', {className: 'ca-mode-hint'}, '同一 Agent 自主安排合并、测试和返工。整批在本地验证完成后，只需人工验收一次。'),
         h('p', {className: 'ca-mode-hint ca-batch-entry-hint'},
           '这里用于创建新批次；已有活动批次时，请在左侧「当前批次」点「添加 PR」追加。'))),
-      repoLockCollapse.present && h('div', {
+      !local && repoLockCollapse.present && h('div', {
         ref: repoLockCollapse.ref,
         className: 'fp-jelly-collapse',
         style: repoLockCollapse.exiting ? {pointerEvents: 'none'} : undefined,
@@ -2461,19 +2616,18 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
               style: archivedCollapse.exiting ? {pointerEvents: 'none'} : undefined,
             },
               archivedSessions.map(session => renderSessionRow(session, true))))),
-        !detail && h('div', {
+        (sessions.length > 0 || !local || openPanel !== 'worktrees') && !detail && h('div', {
           className: 'ca-welcome' + (sessions.length ? '' : ' is-empty'),
           style: {gridColumn: sessions.length ? 'auto' : '1 / -1'},
         },
           h('div', null,
             h('strong', null, sessions.length ? '选择一个合并会话' : '暂无合并会话'),
-            h('p', null, sessions.length
-              ? '从列表打开会话，查看 PR 详情和执行记录。'
-              : !cli
-                ? '先点击右上角「执行器配置」选择本机 CLI，再同步并选择待处理 PR。'
-                : openPanel === 'pulls'
-                  ? '选择一个远端 PR 或需求即可开始合并。'
-                  : '点击上方「远端 PR」同步并选择待处理 PR。'))),
+            h('p', null, sessions.length > 0
+              ? '打开已有会话，查看执行记录和验证结果。'
+              : local ? '收起执行器配置后即可选择工作树。'
+              : !cli ? '先点击右上角「执行器配置」选择本机 CLI，再同步并选择待处理 PR。'
+              : openPanel === 'pulls' ? '选择一个远端 PR 或需求即可开始合并。'
+              : '收起当前面板后即可同步并选择远端 PR。'))),
         detail?.batch?.agent_session_id
           ? activeBatchDetail ? renderBatchDetail(activeBatchDetail)
             : h('article', {className: 'ca-detail ca-batch-detail', role: 'status'},
@@ -2484,14 +2638,19 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
         },
           h('div', {className: 'ca-summary'},
             h('div', {className: 'ca-title'},
-              h('strong', null, `PR #${detail.pr_number || '—'} · ${detail.pr_title || detail.requirement_title || ''}`),
+              h('strong', null, local ? detail.requirement_title : `PR #${detail.pr_number || '—'} · ${detail.pr_title || detail.requirement_title || ''}`),
               prTarget && h(Button, {
                 type: 'button', size: 'sm', disabled: !GitHubPR,
                 onClick: () => openPrDetail(prTarget.number, prTarget.repo),
               }, '查看 PR 详情'),
               h('span', {className: 'ca-state-' + detail.status},
                 conflictBatchStatusLabel(detail.status, batch, detail, merging))),
-            h('p', {className: 'ca-branch'}, `${detail.pr_head_ref || detail.branch || ''} → ${detail.base_branch || 'main'}`),
+            local ? h('div', {className: 'ca-local-paths'},
+              h('p', null, '源工作树 · ', detail.local_source_path, ' · ', detail.local_head.slice(0, 10)),
+              h('p', null, '目标工作树 · ', detail.local_target_path || '未检出，仅更新本地分支引用', ' · ', detail.local_base.slice(0, 10) || '等待最新基线'),
+              h('p', null, '候选工作树 · ', detail.worktree_deleted ? '已清理' : detail.local_base ? detail.worktree_path : '等待创建',
+                detail.local_candidate && ' · ' + detail.local_candidate.slice(0, 10)))
+              : h('p', {className: 'ca-branch'}, `${detail.pr_head_ref || detail.branch || ''} → ${detail.base_branch || 'main'}`),
             h('div', {className: 'ca-detail-meta'},
               h('span', null, '处理阶段 · ', conflictStageLabel(detail)),
               reviewDigest.conflicts.length
@@ -2514,7 +2673,8 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
               h('div', {className: 'ca-review-launch'},
                 h('div', null,
                   h('strong', null, '候选版本'),
-                  h('small', null, '将在本机运行该 PR 的代码。请确认来源可信，再启动并核对双方功能。')),
+                  h('small', null, local ? '在候选工作树启动，目标工作树保持原样。'
+                    : '将在本机运行该 PR 的代码。请确认来源可信，再启动并核对双方功能。')),
                 h(Button, {
                   type: 'button', disabled: reviewBusy, onClick: launchCandidate,
                 }, launching ? '正在启动…' : '启动候选版本'),
@@ -2526,7 +2686,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
               h('div', {className: 'ca-review-actions'},
                 h(Button, {
                   type: 'button', variant: 'filled', disabled: reviewBusy, onClick: accept,
-                }, merging ? '合并中…' : '验收通过并合并 PR'),
+                }, merging ? '合并中…' : local ? '验收并合入本机 ' + detail.base_branch : '验收通过并合并 PR'),
                 batch && actions[batch.status]?.includes('skip') && h(Button, {
                   type: 'button', disabled: reviewBusy || !!pendingAction, onClick: () => control('skip'),
                 }, '跳过此 PR')),
@@ -2611,7 +2771,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
           (detail.status === 'completed' || detail.status === 'merged_cleaned')
             && h('p', {className: 'ca-notice', role: 'status'},
               detail.pr_state === 'merged'
-                ? `PR 已合并${detail.worktree_deleted ? '，工作树已清理' : ''}。`
+                ? local ? `已合入本机 ${detail.base_branch}，未推送。` : `PR 已合并${detail.worktree_deleted ? '，工作树已清理' : ''}。`
                 : '本地冲突处理已完成。请查看 Agent 回复和执行记录。'),
           detail.status === 'cancelled' && h('p', {className: 'ca-notice', role: 'status'}, '已停止冲突处理。'),
           detail.cleanup_reason && h('p', {className: 'ca-notice', role: 'status'},
@@ -2641,7 +2801,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
                   if (event && typeof event.preventDefault === 'function') event.preventDefault()
                   toggleInfoPanel('pr')
                 },
-              }, 'PR 详情、工作树与处理记录'),
+              }, local ? '候选工作树与处理记录' : 'PR 详情、工作树与处理记录'),
               h('div', {className: 'ca-pr-info'},
                 prTarget && h(Button, {
                   type: 'button', size: 'sm', disabled: !GitHubPR,
@@ -2653,7 +2813,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
                   h('p', null, '交付 PR ', detail.delivery_pr_url
                     ? h('a', {href: detail.delivery_pr_url, target: '_blank', rel: 'noreferrer'}, '#' + detail.delivery_pr_number)
                     : '#' + detail.delivery_pr_number),
-                h('p', null, detail.pr_body || '（无 PR 描述）'),
+                !local && h('p', null, detail.pr_body || '（无 PR 描述）'),
                 h('div', {className: 'ca-pr-meta'},
                   h('p', null, '处理阶段 · ', conflictStageLabel(detail)),
                   h('p', null, '测试结果 · ',
@@ -2663,8 +2823,8 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
                   failureReason && h('p', {className: 'ca-pr-failure'}, '失败原因 · ', failureReason),
                   detail.cleanup_reason && h('p', {className: 'ca-pr-failure'},
                     '工作树保留 · ', detail.cleanup_reason)),
-                h('code', null, detail.worktree_path || '', detail.worktree_deleted ? ' · 工作树已清理' : !detail.worktree_path ? '工作树待按需创建' : detail.worktree_exists === false ? ' · 工作树缺失（执行时自动重建）' : ''))),
-            h('details', {
+                h('code', null, detail.worktree_path || '', detail.worktree_deleted ? ' · 工作树已清理' : !detail.worktree_path || (local && !detail.local_base) ? '工作树待按需创建' : detail.worktree_exists === false ? ' · 工作树缺失' : ''))),
+            !local && h('details', {
               id: 'ca-info-lock',
               className: 'ca-fold' + (lock?.lost ? ' ca-warning' : ''),
               open: activeInfoPanel === 'lock',
@@ -2704,14 +2864,17 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
             blocked: batchBlocked,
           }),
           h('div', {className: 'ca-actions'},
-            h(Button, {type: 'button', disabled: protectedSession, onClick: () => archive(Boolean(detail.archived))},
+            local && !!detail.turn_claimed && !executing && !mergedPR(detail) && h(Button, {
+              type: 'button', disabled: stopping || reviewBusy, onClick: cancel,
+            }, '停止并释放队列'),
+            h(Button, {type: 'button', disabled: protectedSession || (local && !!detail.turn_claimed), onClick: () => archive(Boolean(detail.archived))},
               sessionPending === 'archive' ? '归档中…'
                 : sessionPending === 'restore' ? '恢复中…'
                   : detail.archived ? '恢复对话' : '归档对话'),
             h(Button, {type: 'button', disabled: protectedSession, onClick: async () => {
               if (!await confirm({
                 title: '删除对话',
-                message: `确定删除此对话？${detail.source_kind === 'github_pr' ? '远端 PR 会话会同步清理临时工作树与临时分支。' : '需求会话会保留需求工作树。'}`,
+                message: local ? '确定删除此对话？源、目标和候选工作树都会保留。' : `确定删除此对话？${detail.source_kind === 'github_pr' ? '远端 PR 会话会同步清理临时工作树与临时分支。' : '需求会话会保留需求工作树。'}`,
                 confirmLabel: '删除',
                 cancelLabel: '取消',
                 danger: true,
@@ -2721,7 +2884,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
             canComplete && detail.source_kind !== 'github_pr' && h(Button, {
               type: 'button', disabled: !!sessionPending, onClick: cleanWorktree,
             }, sessionPending === 'cleanup' ? '清理中…' : detail.cleanup_reason ? '重试清理工作树'
-              : '核对已完成并清理工作树'))),
+              : local ? '清理候选工作树' : '核对已完成并清理工作树'))),
         confirmDialog))
   }
 }
