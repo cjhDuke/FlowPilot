@@ -22,7 +22,7 @@ async function check() {
       integration_base: 'b'.repeat(40),
       integration_branch: 'flowpilot/conflict-batch-demo-main',
       integration_worktree_path: 'D:/FlowPilot/data/worktrees/batch-demo',
-      verification_status: 'passed',
+      verification_status: 'agent_review',
       publish_state: 'pending',
       last_error: '',
     }
@@ -37,7 +37,7 @@ async function check() {
         changed_files: ['src/search.ts', 'tests/search.test.ts'],
         conflict_files: ['src/search.ts'],
         conflict_resolved: true,
-        verification_summary: '固定门禁通过',
+        verification_summary: '已核对合并提交',
         verified_tree: 'e'.repeat(40),
         integration_evidence: {status: 'merged'},
       },
@@ -51,34 +51,12 @@ async function check() {
         changed_files: ['src/navigation.ts'],
         conflict_files: [],
         conflict_resolved: false,
-        verification_summary: '固定门禁通过',
+        verification_summary: '已核对合并提交',
         verified_tree: 'e'.repeat(40),
         integration_evidence: {status: 'merged'},
       },
     ]
-    const verification = {
-      status: 'passed',
-      has_data: true,
-      summary: '完整固定门禁通过：pytest 与前端测试均通过。',
-      base: 'b'.repeat(40),
-      head: 'a'.repeat(40),
-      tree: 'e'.repeat(40),
-      completed_cases: 42,
-      planned_cases: 42,
-      remaining_count: 0,
-      total: 2,
-      tests: [
-        {file: 'backend/tests', status: 'passed', exit_code: 0, exit_kind: 'success', reason: '通过',
-          completed_cases: 30, total_cases: 30, cases: [], remaining_cases: []},
-        {file: 'frontend/*.test.mjs', status: 'passed', exit_code: 0, exit_kind: 'success', reason: '通过',
-          completed_cases: 12, total_cases: 12, cases: [], remaining_cases: []},
-      ],
-      remaining_cases: [],
-      exit_codes: [
-        {file: 'backend/tests', exit_code: 0, exit_kind: 'success', reason: '通过'},
-        {file: 'frontend/*.test.mjs', exit_code: 0, exit_kind: 'success', reason: '通过'},
-      ],
-    }
+    const verification = {status: 'agent_review', has_data: true, tests: []}
     const owner = {
       batch,
       agent_session_id: 'agent-batch',
@@ -199,8 +177,9 @@ async function check() {
     assert.equal(await page.locator('.ca-batch-step.is-done').count(), 2)
     const detailText = await page.locator('.ca-batch-detail').innerText()
     assert.match(detailText, /PR 合并清单（2）/)
-    assert.match(detailText, /固定门禁（验收前最后一步）/)
-    assert.match(detailText, /固定门禁已通过；验收前不会更新远端/)
+    assert.match(detailText, /提交核对/)
+    assert.match(detailText, /验收后将一次性更新远端目标分支/)
+    assert.doesNotMatch(detailText, /固定门禁|跳过验证|自动发布/)
     assert.doesNotMatch(detailText, /PR 处理结果|退出记录：\s*暂无/)
 
     const layout = await page.evaluate(() => {
@@ -259,7 +238,7 @@ async function check() {
     assert.equal(await page.locator('.ca-batch-steps').evaluate(element =>
       getComputedStyle(element).gridTemplateColumns.split(' ').length), 1)
     assert.deepEqual(errors, [])
-    console.log('批次流程分阶段、固定门禁与全宽可滚动对话通过')
+    console.log('批次提交核对、人工验收与全宽可滚动对话通过')
   } finally {
     await browser.close()
   }

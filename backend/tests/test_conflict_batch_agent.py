@@ -180,7 +180,7 @@ def test_batch_runs_one_agent_and_publishes_only_after_accept(tmp_path, monkeypa
             ).fetchall()
         ]
         assert batch["status"] == "waiting_acceptance", (batch["last_error"], events)
-        assert batch["verification_status"] == "passed"
+        assert batch["verification_status"] == "agent_review"
         assert batch["verified_base"] == base
         assert batch["publish_state"] == "pending"
         assert all(item["integration_commit"] for item in items)
@@ -203,37 +203,6 @@ def test_batch_runs_one_agent_and_publishes_only_after_accept(tmp_path, monkeypa
     assert len(calls) == 1
 
 
-def _fast_gate(monkeypatch):
-    monkeypatch.setattr(
-        ca.conflict_fast_merge, "plan_quick_verification",
-        lambda *args, **kwargs: {
-            "tier": "full", "reason": "测试固定门禁", "commands": [],
-            "changed_files": [],
-        },
-    )
-
-    def verify(session, report, **kwargs):
-        tree = ca.triage._git(session["worktree_path"], "write-tree").strip()
-        report.update(
-            status="passed", tree=tree, planned=1, planned_cases=1,
-            required_case_ids=["suite::pytest"], summary="固定门禁通过",
-            tests=[{
-                "file": "pytest", "status": "passed", "reason": "通过",
-                "failures": [], "timed_out": False, "exit_code": 0,
-                "exit_kind": "success", "completed_cases": 1,
-                "passed_cases": ["test_sample.py::test_value"],
-                "cases": [{
-                    "id": "suite::pytest", "name": "全量套件：pytest",
-                    "status": "passed", "required": True,
-                    "whole_file": True, "runnable": True,
-                }],
-            }],
-        )
-        return tree
-
-    monkeypatch.setattr(ca.triage, "verify", verify)
-
-
 def test_batch_accept_rejects_changed_target_and_keeps_remote_untouched(
     tmp_path, monkeypatch,
 ):
@@ -241,7 +210,6 @@ def test_batch_accept_rejects_changed_target_and_keeps_remote_untouched(
     root, remote, _pulls, _heads, base = _batch_remote(tmp_path, monkeypatch)
     jobs = []
     client.app.state.workbench_scheduler.enqueue = lambda **kw: jobs.append(kw)
-    _fast_gate(monkeypatch)
 
     def fake_cli(**kwargs):
         path = Path(kwargs["worktree_path"])
@@ -320,7 +288,6 @@ def test_batch_discovers_new_pr_wakes_same_agent_and_invalidates_verification(
     root, _remote, pulls, heads, base = _batch_remote(tmp_path, monkeypatch)
     jobs = []
     client.app.state.workbench_scheduler.enqueue = lambda **kw: jobs.append(kw)
-    _fast_gate(monkeypatch)
 
     def fake_cli(**kwargs):
         path = Path(kwargs["worktree_path"])
@@ -402,10 +369,8 @@ def test_batch_discovers_new_pr_wakes_same_agent_and_invalidates_verification(
 def test_pause_resume_keeps_draft_context_checkpoint_and_partial_publication(tmp_path, monkeypatch):
     client = _client(tmp_path)
     root, remote, _, heads, base = _batch_remote(tmp_path, monkeypatch)
-    jobs, turns, attempts = [], [], []
+    jobs, turns = [], []
     client.app.state.workbench_scheduler.enqueue = lambda **kw: jobs.append(kw["runner"])
-    _fast_gate(monkeypatch)
-    passing = ca.triage.verify
     _git(root, "checkout", "-q", "main")
     (root / "sample.py").write_text("VALUE = 'main-advance'\n", encoding="utf-8")
     _git(root, "commit", "-am", "advance main before batch")
@@ -435,36 +400,22 @@ def test_pause_resume_keeps_draft_context_checkpoint_and_partial_publication(tmp
         return SimpleNamespace(ok=True, text="done", status="completed", error="",
                                metadata={"external_session_id": "thread-batch"})
 
-    def verify(session, report, **kw):
-        attempts.append(session["id"])
-        if len(attempts) == 1:
-            report.update(status="testing", tests=[{
-                "file": "pytest", "status": "running", "passed_cases": ["test_first"],
-                "completed_cases": 1, "failures": [],
-            }])
-            kw["event"]("进度", "第一项通过")
-            client.post(url + "/pause").raise_for_status()
-            raise RuntimeError("interrupted")
-        assert report["tests"][0]["passed_cases"] == ["test_first"]
-        return passing(session, report, **kw)
-
     monkeypatch.setattr(ca, "run_cli_harness", cli)
-    monkeypatch.setattr(ca.triage, "verify", verify)
+    monkeypatch.setattr(ca.triage, "verify", lambda *a, **k: pytest.fail("不应启动平台测试"))
     response = client.post(API + "/batches", json={
         "repo": str(root), "pr_numbers": [1], "merge_mode": "auto",
     })
     response.raise_for_status()
     result = response.json()
     url = API + "/batches/" + result["batch"]["id"]
-    for _ in range(2):
-        jobs.pop(0)()
-        detail = client.get(url).json()
-        assert detail["batch"]["status"] == "paused", detail["batch"]
-        assert _git(remote, "rev-parse", "main") == base
-        client.post(url + "/resume").raise_for_status()
+    jobs.pop(0)()
+    detail = client.get(url).json()
+    assert detail["batch"]["status"] == "paused", detail["batch"]
+    assert _git(remote, "rev-parse", "main") == base
+    client.post(url + "/resume").raise_for_status()
     jobs.pop(0)()
     assert len(turns) == 2
-    assert attempts == [result["agent_session_id"]] * 2
+    assert client.get(url).json()["verification"]["status"] == "agent_review"
     assert client.get(url).json()["batch"]["status"] == "waiting_acceptance"
     assert _git(remote, "rev-parse", "main") == base
 

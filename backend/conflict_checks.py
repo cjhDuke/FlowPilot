@@ -73,6 +73,12 @@ def _resume_item(item, passed_cases, max_chars=PYTEST_ARGS_CHARS):
         return item, 0
     argv = list(item["argv"])
     if _pytest_command(item):
+        if item.get("shard_index"):
+            # Each selector is a collected node ID. --deselect matches prefixes.
+            done = set(passed_cases)
+            remaining = [arg for arg in argv if arg not in done]
+            if any("::" in arg for arg in remaining):
+                return dict(item, argv=remaining), len(argv) - len(remaining)
         used = sum(len(str(arg)) + 3 for arg in argv)
         added = 0
         for case in passed_cases:
@@ -385,7 +391,7 @@ def _expand_full_pytest(root, tree, item, checkpoint, *, on_process, cancelled, 
     shards = [
         dict(
             item,
-            argv=[*base, *chunk],
+            argv=[*item["argv"], *chunk],
             timeout=timeout,
             shard_index=index + 1,
             shard_count=len(chunks),
@@ -681,6 +687,10 @@ def execute(root, tree, jobs, *, event, on_process, cancelled, automatic,
             done, completed = refresh_sharded(state)
             if fields.get("output"):
                 entry["output"] = check_runner._redact(fields["output"])[-4000:]
+            progress_key = (done, completed, len(entry["passed_cases"]))
+            if not title and state.get("last_progress") == progress_key:
+                continue
+            state["last_progress"] = progress_key
             event(
                 title or "运行 pytest 分片",
                 f"{entry['file']} · {done}/{len(state['units'])} 分片 · 已完成 {completed} 个用例",

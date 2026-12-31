@@ -171,11 +171,12 @@ def conflict_tools_section(*, tools_available: bool, mcp: bool = True) -> str:
 
 
 def conflict_batch_tools_section(*, tools_available: bool, mcp: bool = True) -> str:
+    delivery = ("可用 request_delivery 登记交付。" if tools_available else
+                f"可在回复末尾单独一行输出 {flowpilot_tools.DELIVERY_REQUEST_MARKER}。")
     return "\n".join([
         conflict_delegation_text(tools_available=tools_available, mcp=mcp),
-        "结束本轮前自行运行与改动直接相关的验证。"
-        + conflict_delivery_text(tools_available=tools_available)
-        + "结束时汇总已合并的 PR、merge commit、冲突处理和实际验证结果。",
+        "汇总已合并的 PR、对应提交、冲突处理、"
+        "实际验证命令、结果和未验证项。" + delivery + "平台只核对提交并等待人工验收。",
     ])
 
 

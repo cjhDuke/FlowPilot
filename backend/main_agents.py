@@ -1545,7 +1545,7 @@ def _conflict_delivery_tool() -> dict:
         "function": {
             "name": "request_delivery",
             "description": (
-                "仅在当前修复已经完成并自行验证后调用，请求 FlowPilot 在最终目录树运行项目固定门禁。"
+                "完成本轮工作并自行验证后，向 FlowPilot 登记交付。"
                 "调用后结束本轮，不要运行流程中的其他命令或继续修改。"
             ),
             "parameters": {
@@ -7828,7 +7828,7 @@ def _execute_tool(
                     session_id,
                     "delivery_request",
                     "请求交付验收",
-                    summary or "Agent 已完成本轮修改并请求运行固定门禁。",
+                    summary or "Agent 已请求交付验收。",
                     json.dumps(
                         {
                             "event": "delivery_request",
@@ -7842,7 +7842,7 @@ def _execute_tool(
             conn.commit()
         return {
             "ok": True,
-            "next": "已登记交付请求。请结束本轮，FlowPilot 将在最终目录树运行固定门禁。",
+            "next": "已登记交付请求。请汇总实际验证结果并结束本轮。",
         }
     return {"ok": False, "error": f"未知工具：{name}"}
 

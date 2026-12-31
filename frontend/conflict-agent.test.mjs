@@ -21,7 +21,6 @@ import {
   conflictSessionOrder,
   conflictStageLabel,
   conflictStatusLabel,
-  conflictVerificationLabel,
   conflictPrDetailTarget,
   conflictPrMergeReady,
   conflictRepoKey,
@@ -283,7 +282,7 @@ test('连续创建批次均只允许整批人工验收，不能从创建入口�
   for (let attempt = 0; attempt < 2; attempt++) {
     await page.draw()
     assert.equal(page.nodes().some(node => node.props?.name === 'merge_mode'), false)
-    assert.match(page.text(), /整批在本地验证完成后，只需人工验收一次/)
+    assert.match(page.text(), /整批交付后，只需人工验收一次/)
     page.input('checkbox').onChange({target: {checked: true}})
     await page.draw()
     assert.equal(page.button('开始批量处理').disabled, false)
@@ -291,9 +290,6 @@ test('连续创建批次均只允许整批人工验收，不能从创建入口�
     assert.equal(sent.length, attempt + 1)
     assert.equal(sent.at(-1).merge_mode, 'manual')
     assert.equal(sent.at(-1).auto_cleanup_worktree, false)
-    assert.equal(sent.at(-1).auto_publish, false)
-    assert.equal(sent.at(-1).skip_verification, false)
-    assert.equal(sent.at(-1).confirm_skip_verification, false)
     assert.equal(sent.at(-1).repo, 'D:/项目 A')
     assert.deepEqual(sent.at(-1).pr_numbers, [4])
     assert.equal(sent.at(-1).watch_new_prs, false)
@@ -302,68 +298,7 @@ test('连续创建批次均只允许整批人工验收，不能从创建入口�
   }
   await page.draw()
   assert.equal(page.nodes().some(node => node.props?.name === 'merge_mode'), false)
-    assert.match(page.text(), /整批在本地验证完成后，只需人工验收一次/)
-})
-
-test('合并后直接发布需显式勾选，跳过验证需确认且不得自动发布', async t => {
-  const sent = []
-  const page = batchPage((path, options) => {
-    if (path.startsWith('/conflict-agents/pulls?')) return {pulls: [{number: 4}]}
-    assert.equal(path, '/conflict-agents/batches')
-    sent.push(JSON.parse(options.body))
-    return {}
-  }, '', 'D:/项目 A')
-  t.after(page.close)
-  await page.draw()
-  await page.button('同步远端开放 PR').onClick()
-  const toggle = label => {
-    const target = page.nodes().find(node => node.tag === 'label'
-      && node.children?.includes(label))
-    assert.ok(target, label)
-    const input = findWithin(target, node => node.tag === 'input')
-    input.props.onChange({target: {checked: true}})
-  }
-  const startAndConfirm = async expected => {
-    const pending = page.button('开始批量处理').onClick()
-    await page.draw()
-    const dialog = page.nodes().find(node => node.props?.open && node.props?.onConfirm)
-    assert.ok(dialog)
-    assert.match(dialog.props.message, expected)
-    dialog.props.onConfirm()
-    await pending
-    await page.draw()
-  }
-
-  page.input('checkbox').onChange({target: {checked: true}})
-  toggle('合并后直接发布')
-  await page.draw()
-  assert.equal(page.button('开始批量处理').disabled, false)
-  await page.button('开始批量处理').onClick()
-  assert.equal(sent.at(-1).auto_publish, true)
-  assert.equal(sent.at(-1).skip_verification, false)
-  assert.equal(sent.at(-1).confirm_skip_verification, false)
-
-  await page.button('同步远端开放 PR').onClick()
-  await page.draw()
-  page.input('checkbox').onChange({target: {checked: true}})
-  toggle('跳过验证')
-  await page.draw()
-  const autoPublish = page.nodes().find(node => node.tag === 'label'
-    && node.children?.includes('合并后直接发布'))
-  assert.equal(findWithin(autoPublish, node => node.tag === 'input').props.disabled, true)
-  await startAndConfirm(/跳过.*验证.*未验证.*不会自动发布/s)
-  assert.equal(sent.at(-1).auto_publish, false)
-  assert.equal(sent.at(-1).skip_verification, true)
-  assert.equal(sent.at(-1).confirm_skip_verification, true)
-})
-
-test('验证状态文案区分快速验证、完整验证、失败与未验证', () => {
-  assert.equal(conflictVerificationLabel('quick', 'quick_passed', 'passed'), '快速验证通过')
-  assert.equal(conflictVerificationLabel('full', 'full_passed', 'passed'), '完整验证通过')
-  assert.equal(conflictVerificationLabel('quick', 'failed', 'failed'), '验证失败')
-  assert.equal(conflictVerificationLabel('skipped', 'unverified', 'unverified'), '未验证（跳过验证）')
-  assert.equal(conflictVerificationLabel('quick', 'skipped', 'skipped'), '已跳过（无代码改动）')
-  assert.equal(conflictVerificationLabel('quick', '', 'passed'), '快速验证通过')
+    assert.match(page.text(), /整批交付后，只需人工验收一次/)
 })
 
 test('当前批次可追加未开启持续发现的开放 PR 并保留原批次', async t => {
@@ -1037,6 +972,10 @@ test('一句话只预览当前项目开放的 main PR，保留指定顺序并拒
   }))
   const planned = instruction => conflictInstructionPulls(instruction, pulls).map(pull => pull.number)
   assert.deepEqual(planned('依次 merge PR 到 main 注意处理冲突'), [7, 8])
+  assert.deepEqual(planned('合并所有远端PR'), [7, 8])
+  assert.deepEqual(planned('合并远端所有 PR'), [7, 8])
+  assert.throws(() => planned('合并所有远端PR到 dev'))
+  assert.throws(() => planned('不要合并所有远端PR'))
   assert.deepEqual(planned('合并 PR 8、#7、#8 到 main'), [8, 7])
   for (const instruction of ['PR #9', '#10', '合并 PR #8、7', '除了 #7', '看一下有哪些 PR']) {
     assert.throws(() => planned(instruction))
@@ -1394,7 +1333,7 @@ test('批次阶段明确区分隔离合并、固定门禁、人工验收与统�
     verification: {status: 'resolving', has_data: false},
   }
   assert.equal(conflictBatchStage(merging).key, 'merge')
-  assert.match(conflictBatchStage(merging).detail, /全部合入后再统一运行固定门禁/)
+  assert.match(conflictBatchStage(merging).detail, /由 Agent 安排测试和修复/)
 
   const gate = {
     batch: {status: 'processing', agent_session_id: 'owner'},
@@ -1421,6 +1360,11 @@ test('批次阶段明确区分隔离合并、固定门禁、人工验收与统�
   assert.equal(conflictBatchSteps(accepting).find(step => step.key === 'verification').state, 'done')
   assert.equal(conflictBatchSteps(accepting).find(step => step.key === 'acceptance').state, 'active')
 
+  const delivered = {...accepting, verification: {status: 'agent_review', tests: []}}
+  assert.equal(conflictBatchStage(delivered).key, 'acceptance')
+  assert.match(conflictBatchStage(delivered).detail, /已核对合并提交/)
+  assert.equal(conflictBatchSteps(delivered)[1].label, '提交核对')
+  assert.equal(conflictBatchSteps(delivered)[1].state, 'done')
   const publishing = {...accepting, publish: {status: 'publishing'}}
   assert.equal(conflictBatchStage(publishing).key, 'publishing')
   assert.match(conflictBatchStage(publishing).detail, /不重复运行 pytest/)
@@ -2949,6 +2893,10 @@ test('单 Agent 批次详情按流程阶段展示合并证据与固定门禁', a
 
 test('整批验收和整批退回调用批次级接口', async t => {
   const {batch, owner} = batchAgentFixture()
+  owner.verification = {status: 'agent_review', tests: []}
+  owner.batch_summary = owner.batch_summary.map(row => ({
+    ...row, verification_summary: '已核对合并提交', merge_commit: 'merge' + row.pr_number,
+  }))
   const calls = []
   const prSession = {id: 'one', pr_number: 7, status: 'queued', batch: {...batch, current_session_id: 'one'}}
   const page = batchPage((path, options) => {
@@ -2978,6 +2926,7 @@ test('整批验收和整批退回调用批次级接口', async t => {
   }, 'one', 'D:/项目 A', [{...prSession, batch_summary: owner.batch_summary}])
   t.after(page.close)
   await page.draw()
+  assert.doesNotMatch(page.text(), /固定门禁|自动选测|跳过验证|合并后直接发布/)
   page.button('整批验收通过并统一更新远端').onClick()
   await new Promise(resolve => setImmediate(resolve))
   await page.draw()

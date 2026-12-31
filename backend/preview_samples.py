@@ -629,7 +629,7 @@ def _seed_batch_agent_sample(conn, repo: Path, worktrees: Path,
     agent_id = BATCH_AGENT_SESSION
     instruction = (
         "单 Agent 批次预览：在隔离集成分支自主合并 PR #305 与 #306，"
-        "解决 batch_sample.py 冲突，固定门禁通过后整批一次验收并统一更新远端。"
+        "解决 batch_sample.py 冲突，自行验证并提交整批验收。"
     )
     pr_sessions = {
         number: f"preview-batch-agent-pr-{number}" for number in BATCH_AGENT_PRS
@@ -642,7 +642,6 @@ def _seed_batch_agent_sample(conn, repo: Path, worktrees: Path,
     evidence = batch_integration.inspect_merges(worktree, base, items)
     if not evidence["all_merged"] or not evidence["clean"]:
         raise RuntimeError("样例本地集成未完成。")
-    checks = [record["merge_commit"] for record in evidence["merges"]]
     by_pr = {
         int(entry["pr_number"]): entry
         for entry in evidence.get("merges") or []
@@ -659,7 +658,7 @@ def _seed_batch_agent_sample(conn, repo: Path, worktrees: Path,
             str(repo.resolve()), str(worktree), manifest["integration_branch"],
             "main", manifest["remote"], instruction, "open", "awaiting_acceptance",
             "codex", "official", "", "", "",
-            "已完成隔离合并并通过固定门禁，验收前未更新远端。",
+            "已完成隔离合并并复核改动，验收前未更新远端。",
             _now(1), now,
         ),
     )
@@ -677,7 +676,7 @@ def _seed_batch_agent_sample(conn, repo: Path, worktrees: Path,
             pr_sessions[BATCH_AGENT_PRS[0]], "", _now(1), now,
             "manual", 0, 1, 0, "", agent_id, manifest["integration_branch"],
             str(worktree), base, integration_head, integration_tree,
-            base, integration_head, integration_tree, "passed",
+            base, integration_head, integration_tree, "agent_review",
             "pending", "", "", "",
         ),
     )
@@ -688,7 +687,7 @@ def _seed_batch_agent_sample(conn, repo: Path, worktrees: Path,
     for order, number in enumerate(BATCH_AGENT_PRS, 1):
         entry = dict(by_pr.get(number) or {})
         entry.update({
-            "verification_status": "passed",
+            "verification_status": "agent_review",
             "verification_summary": "合成样例已检查 2 个独立合并提交。",
             "verified_base": base,
             "verified_head": integration_head,
@@ -716,20 +715,12 @@ def _seed_batch_agent_sample(conn, repo: Path, worktrees: Path,
             ),
         )
     report = {
-        "status": "passed", "summary": "合成样例已检查 2 个独立合并提交。",
+        "status": "agent_review", "summary": "合成样例已检查 2 个独立合并提交。",
         "batch_mode": True,
         "batch_inputs": {"base": base, "head": integration_head, "tree": integration_tree,
                          "branch": manifest["integration_branch"], "pulls": manifest["heads"]},
         "base": base, "head": integration_head, "tree": integration_tree,
-        "planned": 1, "planned_cases": len(checks), "updated": now,
-        "required_case_ids": checks,
-        "tests": [{
-            "file": "本地提交关系检查（合成样例）", "status": "passed", "reason": "已核对双亲提交",
-            "failures": [], "completed_cases": len(checks), "passed_cases": checks,
-            "cases": [{"id": commit, "name": f"PR #{n} 的独立合并提交",
-                       "status": "passed", "required": True}
-                      for n, commit in zip(BATCH_AGENT_PRS, checks)],
-        }],
+        "tests": [], "updated": now,
     }
     conn.execute(
         "INSERT OR REPLACE INTO wb_conflict_triage(session_id,report) VALUES(?,?)",
@@ -737,7 +728,7 @@ def _seed_batch_agent_sample(conn, repo: Path, worktrees: Path,
     )
     timeline = [
         ("message", "user", "请合并 PR #305 与 #306，保留搜索与键盘导航的双方功能，"
-         "并按项目固定门禁验证。", ""),
+         "并自行验证。", ""),
         ("event", "progress", "检查冲突文件", "git diff --name-only --diff-filter=U",
          {"command": "git diff --name-only --diff-filter=U"}),
         ("message", "assistant", "已检查 batch_sample.py 的冲突，先合入 PR #305，"
@@ -750,11 +741,11 @@ def _seed_batch_agent_sample(conn, repo: Path, worktrees: Path,
         ("message", "assistant", "PR #306 的冲突已在隔离分支解决，双方有效功能均保留。", ""),
         ("event", "command", "提交冲突修复", "git commit -m 'Merge PR #306'",
          {"command": "git commit -m 'Merge PR #306'"}),
-        ("message", "assistant", "已确认合并提交和工作树状态，准备交付固定门禁。", ""),
-        ("event", "command", "运行固定门禁", "pytest -q", {"command": "pytest -q"}),
-        ("message", "assistant", "固定门禁已通过，整批等待人工验收；验收前不会更新远端。", ""),
+        ("message", "assistant", "已确认合并提交和工作树状态，准备验证合并结果。", ""),
+        ("event", "command", "Agent 运行测试", "pytest -q", {"command": "pytest -q"}),
+        ("message", "assistant", "Agent 自测完成，整批等待人工验收；验收前不会更新远端。", ""),
         ("event", "progress", "批次待整批验收",
-         "2 个 PR 均保留独立 merge commit；固定门禁通过；验收前远端保持不变。", {}),
+         "2 个 PR 均保留独立 merge commit；验收前远端保持不变。", {}),
     ]
     started = datetime.now(timezone.utc) - timedelta(minutes=6)
     for index, item in enumerate(timeline):

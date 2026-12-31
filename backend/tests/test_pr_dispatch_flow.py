@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -132,7 +133,7 @@ def _delivery():
 
 
 @pytest.mark.parametrize("mode", ["auto", "manual"])
-def test_repair_regression_but_never_publish_with_failed_fixed_gate(tmp_path, monkeypatch, mode):
+def test_agent_can_repair_and_report_a_remaining_failure_without_publication(tmp_path, monkeypatch, mode):
     client = _client(tmp_path)
     root, topic, pulls, _ = _remote_batch_fixture(client, tmp_path, monkeypatch)
     (topic / "test_core.py").write_text(
@@ -158,22 +159,26 @@ def test_repair_regression_but_never_publish_with_failed_fixed_gate(tmp_path, mo
         assert kwargs.get("mode") != "readonly"
         path = Path(kwargs["worktree_path"])
         calls.append(kwargs["prompt"])
-        if (path / "core.py").read_text(encoding="utf-8") != "value = 2\n":
-            assert "test_existing" in kwargs["prompt"] and "test_value" in kwargs["prompt"]
-            (path / "core.py").write_text("value = 2\n", encoding="utf-8")
-            _git(path, "commit", "-am", "Repair introduced regression only")
-        else:
-            assert "test_existing" in kwargs["prompt"]
-        # Simulate the Codex request_delivery tool's persisted event, not just
-        # a completion message. The platform validates it before applying a repair.
-        kwargs["conn"].execute(
-            "INSERT INTO wb_conflict_event(id,session_id,kind,title,detail,data,created) VALUES(?,?,?,?,?,?,?)",
-            (conflict_agent.main_agents.conflict_delivery_event_id(kwargs["turn_message_id"]),
-             kwargs["task_id"], "delivery_request", "请求交付验收", "已完成自测",
-             "{}", conflict_agent._now()),
-        )
-        kwargs["conn"].commit()
-        return _delivery()
+        _merge_test_prs(path)
+        def run_checks():
+            result = subprocess.run(
+                [sys.executable, "-m", "pytest", "-q", "test_core.py"],
+                cwd=path, text=True, capture_output=True,
+            )
+            assert result.returncode == 1
+            return result.stdout
+
+        before = run_checks()
+        assert "FAILED test_core.py::test_existing" in before
+        assert "FAILED test_core.py::test_value" in before
+        (path / "core.py").write_text("value = 2\n", encoding="utf-8")
+        _git(path, "commit", "-am", "Repair introduced regression only")
+        assert (path / "core.py").read_text(encoding="utf-8") == "value = 2\n"
+        assert (path / "test_core.py").read_text(encoding="utf-8") == (topic / "test_core.py").read_text(encoding="utf-8")
+        after = run_checks()
+        assert "FAILED test_core.py::test_existing" in after
+        assert "FAILED test_core.py::test_value" not in after
+        return SimpleNamespace(ok=False, status="failed", text=after, error="test_existing", metadata={})
 
     monkeypatch.setattr(conflict_agent, "run_cli_harness", agent)
     data = _prepare_one_pr_batch(client, root, pull, jobs, mode=mode)
@@ -181,21 +186,18 @@ def test_repair_regression_but_never_publish_with_failed_fixed_gate(tmp_path, mo
     owner = data["agent_session_id"]
     detail = client.get(f"{API}/sessions/{owner}").json()
     batch = client.get(f"{API}/batches/{data['batch']['id']}").json()
-    assert len(calls) >= 2, detail["session"]["last_error"]
+    assert len(calls) == 1 and not jobs
     assert batch["batch"]["status"] == "failed"
     assert batch["batch"]["verification_status"] != "passed"
     report = detail["triage"]
     assert report["status"] != "passed"
-    assert "test_existing" in json.dumps(report, ensure_ascii=False)
-    work = Path(detail["session"]["worktree_path"])
-    assert (work / "core.py").read_text(encoding="utf-8") == "value = 2\n"
-    assert (work / "test_core.py").read_text(encoding="utf-8") == (topic / "test_core.py").read_text(encoding="utf-8")
+    assert "test_existing" in detail["session"]["last_error"]
     assert _sha(tmp_path / "upstream.git", "refs/heads/main") == base
     assert client.post(f"{API}/batches/{data['batch']['id']}/accept", json={}).status_code == 409
 
 
 @pytest.mark.parametrize("request_full", [False, True])
-def test_no_conflict_source_change_uses_quick_or_requested_full_gate_without_agent(
+def test_clean_merge_passes_test_instructions_directly_to_agent(
     tmp_path, monkeypatch, request_full,
 ):
     client = _client(tmp_path)
@@ -220,7 +222,9 @@ def test_no_conflict_source_change_uses_quick_or_requested_full_gate_without_age
 
     def agent(**kwargs):
         calls.append(kwargs)
-        pytest.fail("无冲突且验证通过时不应启动 Agent")
+        assert kwargs.get("mode") != "readonly"
+        _merge_test_prs(Path(kwargs["worktree_path"]))
+        return _delivery()
 
     monkeypatch.setattr(conflict_agent, "run_cli_harness", agent)
     data = _prepare_one_pr_batch(client, root, pull, jobs,
@@ -229,32 +233,12 @@ def test_no_conflict_source_change_uses_quick_or_requested_full_gate_without_age
     jobs.pop()["runner"]()
     detail = client.get(f"{API}/sessions/{owner}").json()
     report = detail["triage"]
-    assert calls == []
-    assert report["status"] == "passed", detail["session"]["last_error"]
-    test, = report["tests"]
-    if request_full:
-        assert report["verification_tier"] == "full"
-        assert report["verification_state"] == "full_passed"
-        assert report["selection_source"] == "fixed_gate"
-        assert report["selection_scope"] == "full"
-        assert test["file"] == "pytest" and test["status"] == "passed"
-        assert test["completed_cases"] == 2 and test["exit_code"] == 0
-        assert test["cases"][0]["whole_file"] and test["cases"][0]["required"]
-        assert not any("::" in arg for arg in test["command"])
-    else:
-        assert report["verification_tier"] == "quick"
-        assert report["verification_state"] == "quick_passed"
-        assert report["selection_source"] == "quick_plan"
-        assert report["selection_scope"] == "affected_modules"
-        assert test["file"] == "pytest:test_core.py" and test["status"] == "passed"
-        assert test["exit_code"] == 0
-        assert "test_core.py" in test["command"]
-        assert "-p" in test["command"] and "no:cacheprovider" in test["command"]
+    assert len(calls) == 1, detail["session"]["last_error"]
+    assert report["status"] == "agent_review", detail["session"]["last_error"]
+    assert not report["tests"]
+    assert ("请执行全量测试" in calls[0]["prompt"]) == request_full
     batch = client.get(f"{API}/batches/{data['batch']['id']}").json()
     assert batch["batch"]["status"] == "waiting_acceptance"
-    assert batch["batch"]["verification_state"] == (
-        "full_passed" if request_full else "quick_passed"
-    )
     assert _sha(tmp_path / "upstream.git", "refs/heads/main") == base
 
 
@@ -265,7 +249,8 @@ def test_docs_only_batch_pr_skips_functional_tests_but_requires_batch_accept(tmp
     jobs, calls = [], []
     def agent(**kwargs):
         calls.append(kwargs)
-        pytest.fail("仅文档改动不应启动 Agent")
+        _merge_test_prs(Path(kwargs["worktree_path"]))
+        return _delivery()
     monkeypatch.setattr(conflict_agent, "run_cli_harness", agent)
     monkeypatch.setattr(conflict_agent.triage.conflict_checks, "execute",
                         lambda *a, **kw: pytest.fail("仅文档改动不应执行功能测试"))
@@ -273,17 +258,16 @@ def test_docs_only_batch_pr_skips_functional_tests_but_requires_batch_accept(tmp
     jobs.pop()["runner"]()
     detail = client.get(f"{API}/sessions/{data['agent_session_id']}").json()
     report = detail["triage"]
-    assert calls == []
-    assert report["status"] == "skipped", detail["session"]["last_error"]
-    assert report["selection_source"] == "rule_skip"
-    assert "仅文档改动" in report["summary"]
+    assert len(calls) == 1, detail["session"]["last_error"]
+    assert report["status"] == "agent_review", detail["session"]["last_error"]
+    assert report["tests"] == []
     batch = client.get(f"{API}/batches/{data['batch']['id']}").json()
     assert batch["batch"]["status"] == "waiting_acceptance"
-    assert batch["batch"]["verification_status"] == "passed"
+    assert batch["batch"]["verification_status"] == "agent_review"
     assert _sha(tmp_path / "upstream.git", "refs/heads/main") == base
 
 
-def test_candidate_timeout_preserves_checkpoint_and_never_publishes(tmp_path, monkeypatch):
+def test_agent_timeout_preserves_diagnostics_and_never_publishes(tmp_path, monkeypatch):
     client = _client(tmp_path)
     root, topic, pulls, _ = _remote_batch_fixture(client, tmp_path, monkeypatch)
     base = _sha(root, "main")
@@ -293,39 +277,20 @@ def test_candidate_timeout_preserves_checkpoint_and_never_publishes(tmp_path, mo
     pull = pulls[0]
     pull["head"]["sha"] = _sha(topic, "HEAD")
     _git(topic, "push", "upstream", "HEAD:refs/pull/7/head")
-    jobs, calls, checks = [], [], []
+    jobs, calls = [], []
     def agent(**kwargs):
         calls.append(kwargs)
         _merge_test_prs(Path(kwargs["worktree_path"]))
-        return _delivery()
-
-    def gate(session, report, **kwargs):
-        checks.append(report["tree"])
-        assert kwargs["fixed_gate"] and not kwargs["compare_baseline"]
-        report.update(status="manual", summary="测试超时，保留已通过检查点",
-                      planned=1, planned_cases=2, required_case_ids=["suite::pytest"],
-                      tests=[{"file": "pytest", "status": "blocked", "reason": "测试超时",
-                              "timed_out": True, "exit_code": -1, "exit_kind": "timeout",
-                              "completed_cases": 1, "passed_cases": ["test_check.py::test_check"],
-                              "failures": [], "cases": [{"id": "suite::pytest", "name": "pytest",
-                                                        "status": "blocked", "required": True}]}])
-        raise RuntimeError("测试超时")
+        return SimpleNamespace(ok=False, status="failed", error="Agent 自测超时",
+                               text="test_check.py::test_check", metadata={"timed_out": True})
 
     monkeypatch.setattr(conflict_agent, "run_cli_harness", agent)
-    monkeypatch.setattr(conflict_agent.triage, "verify", gate)
-    monkeypatch.setattr(
-        conflict_agent.conflict_fast_merge, "plan_quick_verification",
-        lambda *a, **k: {"tier": "full", "reason": "测试固定门禁", "commands": [], "changed_files": []},
-    )
     data = _prepare_one_pr_batch(client, root, pull, jobs)
     jobs.pop()["runner"]()
     detail = client.get(f"{API}/sessions/{data['agent_session_id']}").json()
-    assert calls == [] and len(checks) == 1
-    report = detail["triage"]
-    assert report["status"] == "manual"
-    test, = report["tests"]
-    assert test["timed_out"] and test["completed_cases"] == 1
-    assert test["passed_cases"] == ["test_check.py::test_check"]
+    assert len(calls) == 1 and not jobs
+    assert "自测超时" in detail["session"]["last_error"]
+    assert "test_check.py::test_check" in str(detail["messages"])
     batch = client.get(f"{API}/batches/{data['batch']['id']}").json()
     assert batch["batch"]["status"] == "failed"
     assert batch["batch"]["verification_status"] != "passed"
@@ -400,14 +365,8 @@ def test_sequential_merge_resolves_second_pr_against_first(tmp_path_factory, mon
     assert calls == [owner] and not jobs
     report = detail["triage"]
     assert report["base"] == initial_main
-    assert report["status"] == "passed"
-    assert report["verification_tier"] == "quick"
-    assert report["verification_state"] == "quick_passed"
-    suite, = report["tests"]
-    assert suite["status"] == "passed" and suite["exit_code"] == 0
-    assert suite["file"] == "pytest:test_labels.py"
-    assert "test_labels.py" in suite["command"]
-    assert report["verification_scope"] == ["test_labels.py"]
+    assert report["status"] == "agent_review"
+    assert report["tests"] == []
     batch = client.get(f"{API}/batches/{data['batch']['id']}").json()
     assert batch["batch"]["status"] == "waiting_acceptance"
     items = batch["batch_summary"]

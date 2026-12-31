@@ -166,4 +166,5 @@ def test_conflict_prompt_keeps_role_constraints_and_stays_compact(tmp_path):
     assert "工作树必须干净" in batch_prompt
     assert tools.DELIVERY_REQUEST_MARKER in batch_prompt
     assert "调用 request_delivery" not in batch_prompt
-    assert "固定门禁" in batch_prompt
+    assert "固定门禁" not in batch_prompt
+    assert "按需测试" in batch_prompt and "人工验收" in batch_prompt

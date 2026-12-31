@@ -511,6 +511,7 @@ def test_full_pytest_suite_is_sharded_and_scales_timeout(monkeypatch):
                         timed_out=False, completed_cases=0, exit_code=0,
                         elapsed_seconds=0)
         selected = [arg for arg in item["argv"] if "::" in arg]
+        assert "-v" in item["argv"]
         shard_calls.append((selected, item["timeout"]))
         return dict(status="passed", reason="通过", output="", timed_out=False,
                     completed_cases=len(selected), passed_cases=selected,
@@ -878,3 +879,11 @@ def test_pytest_shards_and_resume_args_stay_below_windows_command_limit():
     argv, preserved = checks._resume_item(item, long_nodes)
     assert 0 < preserved < len(long_nodes)
     assert sum(len(argument) + 3 for argument in argv) <= checks.PYTEST_ARGS_CHARS
+
+
+def test_shard_resume_keeps_cases_with_common_prefix():
+    item = {"argv": ["python", "-m", "pytest", "-v", "t.py::test_a", "t.py::test_ab"],
+            "shard_index": 1}
+    remaining, count = checks._resume_item(item, ["t.py::test_a"])
+    assert count == 1
+    assert remaining["argv"] == ["python", "-m", "pytest", "-v", "t.py::test_ab"]

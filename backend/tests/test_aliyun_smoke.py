@@ -1,6 +1,5 @@
 import json
 from pathlib import Path
-import subprocess
 
 import httpx
 import pytest
@@ -19,19 +18,26 @@ SELECTED = {
 
 
 def selected_files():
-    files = {}
-    for path, bounds in SELECTED.items():
-        files[path] = subprocess.run(
-            ["git", "show", f"{HEAD}:{path}"], cwd=ROOT, check=True,
-            capture_output=True, text=True, encoding="utf-8",
-        ).stdout
-    return files
+    return {
+        path: "".join(f"{path} source line {n}\n" for n in range(1, bounds[-1] + 2))
+        for path, bounds in SELECTED.items()
+    }
 
 
-def test_build_request_uses_only_fixed_numbered_source_lines():
+def test_build_request_uses_only_fixed_numbered_source_lines(monkeypatch):
+    # The isolated verification export has no Git history. Check the request
+    # to the snapshot adapter separately from the exact lines in the prompt.
+    calls = []
+
+    def snapshot(root, head, paths):
+        calls.append((root, head, paths))
+        return selected_files()
+
+    monkeypatch.setattr(smoke.repositories, "snapshot", snapshot)
     body, files = smoke.build_request()
     expected = selected_files()
 
+    assert calls == [(str(ROOT), HEAD, list(SELECTED))]
     assert files == expected
     assert list(files) == list(SELECTED)
     assert set(body) >= {"messages", "max_tokens", "stream"}

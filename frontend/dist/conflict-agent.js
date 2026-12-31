@@ -162,22 +162,6 @@ export function conflictBatchStatusLabel(status, batch, session, merging = false
   return conflictStatusLabel(status)
 }
 
-export function conflictVerificationLabel(tier, state, status) {
-  const known = {
-    quick_passed: '快速验证通过',
-    full_passed: '完整验证通过',
-    failed: '验证失败',
-    unverified: '未验证（跳过验证）',
-    skipped: '已跳过（无代码改动）',
-    running: '验证中',
-  }
-  if (state && known[state]) return known[state]
-  if (status === 'unverified') return known.unverified
-  if (status === 'failed') return known.failed
-  if (status === 'passed') return tier === 'quick' ? known.quick_passed : known.full_passed
-  return ''
-}
-
 export function conflictCandidateUrl(value) {
   if (!value) return ''
   try {
@@ -279,8 +263,10 @@ export function conflictInstructionPulls(instruction, pulls) {
     throw new Error('请明确写出要处理的 PR 编号（如 #12、#15），或在列表中勾选。')
   }
   if (!numbers.length) {
-    if (!/pr/i.test(instruction) || !/合并|合入|merge/i.test(instruction) || !/main/i.test(instruction)) {
-      throw new Error('请指定 PR 编号，或输入“依次合并开放 PR 到 main，注意处理冲突”。')
+    const allRemote = /^(?:(?:请|帮我|把)\s*)*(?:合并|合入)\s*(?:(?:全部|所有|远端|远程|开放|的)\s*)*prs?\s*[。！!]?$/i.test(instruction.trim())
+      && /全部|所有|远端|远程/i.test(instruction)
+    if (!allRemote && (!/pr/i.test(instruction) || !/合并|合入|merge/i.test(instruction) || !/\bmain\b/i.test(instruction))) {
+      throw new Error('请指定 PR 编号，或输入“合并所有远端 PR”。')
     }
     if (!eligible.length) throw new Error('当前列表中没有目标为 main 的开放非草稿 PR。')
     return eligible.sort((left, right) => left.number - right.number)
@@ -484,13 +470,13 @@ export function conflictBatchStage(owner) {
   if (publish.status === 'published' || batch.status === 'completed') {
     return {
       key: 'published', label: '整批已统一发布',
-      detail: '目标分支已更新；发布阶段只核对已验证快照，不重复运行固定门禁。',
+      detail: '已将验收的集成提交发布到目标分支。',
     }
   }
   if (publish.status === 'publishing') {
     return {
       key: 'publishing', label: '正在统一更新目标分支',
-      detail: '固定门禁已通过；现在只发布已验证的集成分支，不重复运行 pytest。',
+      detail: '正在核对远端和验收快照，不重复运行 pytest。',
     }
   }
   if (['failed', 'partial'].includes(publish.status)) {
@@ -500,6 +486,10 @@ export function conflictBatchStage(owner) {
     }
   }
   if (batch.status === 'waiting_acceptance') {
+    if (verification.status === 'agent_review') return {
+      key: 'acceptance', label: '等待整批人工验收',
+      detail: '已核对合并提交。请查看下方 Agent 对话中的改动、测试结果和未验证项。',
+    }
     return verificationPassed ? {
       key: 'acceptance', label: '等待整批人工验收',
       detail: 'PR 已合入隔离集成分支且固定门禁通过；验收通过前不会更新远端。',
@@ -553,33 +543,33 @@ export function conflictBatchStage(owner) {
   if (batch.status === 'queued') {
     return {
       key: 'merge', label: '排队等待仓库执行轮次',
-      detail: '取得隔离工作区后，由同一个 Agent 合并 PR 并运行固定门禁。',
+      detail: '取得隔离工作区后，由同一个 Agent 合并和验证。',
     }
   }
   if (batch.status === 'watching') {
     return {
       key: 'merge', label: '持续发现新 PR',
-      detail: '当前已选 PR 完成隔离合并、固定门禁和人工验收后才会更新目标分支。',
+      detail: '后续 PR 会追加到同一会话，人工验收后统一发布。',
     }
   }
   if (batch.status === 'processing') {
     if (allMerged) {
       return {
-        key: 'verification', label: '隔离合并已完成，正在准备固定门禁',
-        detail: '正在核对最终合并树；接下来运行完整固定门禁，验收前不会更新远端。',
+        key: 'verification', label: 'Agent 正在复核合并结果',
+        detail: '可在下方对话查看执行过程，验收前不会更新远端。',
       }
     }
     return {
       key: 'merge', label: 'Agent 正在隔离集成分支处理 PR',
       detail: rows.length
-        ? `已形成 ${merged}/${rows.length} 个独立 merge commit；全部合入后再统一运行固定门禁。`
+        ? `已形成 ${merged}/${rows.length} 个独立 merge commit；由 Agent 安排测试和修复。`
         : '正在准备隔离集成分支和 PR 合并顺序。',
     }
   }
   return {
     key: 'merge', label: '等待开始批次处理',
     detail: rows.length
-      ? 'Agent 将自主决定 PR 合并顺序，全部合入后由平台运行固定门禁。'
+      ? 'Agent 将自主决定合并顺序、测试和修复。'
       : '等待选择要处理的 PR。',
   }
 }
@@ -599,7 +589,7 @@ export function conflictBatchSteps(owner) {
   const mergeState = allMerged ? 'done'
     : stage.key === 'merge' && stage.error ? 'error'
       : stage.key === 'merge' ? 'active' : 'pending'
-  const verificationState = verificationPassed ? 'done'
+  const verificationState = verificationPassed || verification.status === 'agent_review' ? 'done'
     : verificationFailed || (stage.key === 'verification' && stage.error) ? 'error'
       : stage.key === 'verification' ? 'active' : 'pending'
   return [
@@ -608,16 +598,16 @@ export function conflictBatchSteps(owner) {
       detail: rows.length ? `${merged}/${rows.length} 个 PR 已形成独立 merge commit` : '等待 PR',
     },
     {
-      key: 'verification', label: '固定门禁', state: verificationState,
-      detail: verificationPassed ? '整批固定门禁已通过'
+      key: 'verification', label: verification.tests?.length ? '历史验证' : '提交核对', state: verificationState,
+      detail: verification.status === 'agent_review' ? '已核对合并提交' : verificationPassed ? '历史验证通过'
         : verificationFailed ? '未通过或结果失效，需重新验证'
           : stage.key === 'verification' ? '正在验证最终合并树'
-            : '合并完成后自动运行',
+            : '核对提交关系和工作树',
     },
     {
       key: 'acceptance', label: '人工验收',
       state: accepted ? 'done' : stage.key === 'acceptance' ? 'active' : 'pending',
-      detail: accepted ? '整批已验收' : stage.key === 'acceptance' ? '验收前不更新远端' : '门禁通过后人工确认',
+      detail: accepted ? '整批已验收' : stage.key === 'acceptance' ? '验收前不更新远端' : '查看 Agent 交付结果',
     },
     {
       key: 'publish', label: '统一发布',
@@ -626,7 +616,7 @@ export function conflictBatchSteps(owner) {
           : stage.key === 'publishing' ? 'active' : 'pending',
       detail: published ? '目标分支已更新'
         : ['failed', 'partial'].includes(publish.status) ? '发布受阻，记录已保留'
-          : stage.key === 'publishing' ? '只发布已验证的提交'
+          : stage.key === 'publishing' ? '只发布已验收的提交'
             : '验收通过后执行',
     },
   ]
@@ -693,8 +683,6 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
     const [repoLockReason, setRepoLockReason] = useState('')
     const [batchBusy, setBatchBusy] = useState(false)
     const [watchNewPrs, setWatchNewPrs] = useState(false)
-    const [autoPublishAfterMerge, setAutoPublishAfterMerge] = useState(false)
-    const [skipVerification, setSkipVerification] = useState(false)
     const [pending, setPending] = useState(null)
     const [pollError, setPollError] = useState('')
     const [selectedId, setSelectedId] = useState('')
@@ -726,14 +714,8 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
     const [baseUrl, setBaseUrl] = useState('')
     const [apiKey, setApiKey] = useState('')
     const [clearKey, setClearKey] = useState(false)
-    const [autoTest, setAutoTest] = useState(true)
-    const [autoPush, setAutoPush] = useState(true)
-    const [reviewLockMinutes, setReviewLockMinutes] = useState(10)
     const [repairRounds, setRepairRounds] = useState(8)
     const [repairMinutes, setRepairMinutes] = useState(90)
-    const [autoCleanup, setAutoCleanup] = useState(false)
-    const [batchCleanup, setBatchCleanup] = useState(null)
-    const cleanupEnabled = batchCleanup ?? Boolean(autoCleanup || watchNewPrs)
     const [drafts, setDrafts] = useState({})
     const [batchInstruction, setBatchInstruction] = useState('')
     const [busy, setBusy] = useState(false)
@@ -829,10 +811,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       setPullRepoLabel('')
       setSelectedPulls([])
       setBatchInstruction('')
-      setBatchCleanup(null)
       setWatchNewPrs(false)
-      setAutoPublishAfterMerge(false)
-      setSkipVerification(false)
       setPullError('')
       setPullBusy(false)
       setRepoLock(null)
@@ -977,12 +956,8 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
         setBaseUrl(form.baseUrl)
         setApiKey('')
         setClearKey(false)
-        setAutoTest(cfg.auto_test ?? true)
-        setAutoPush(cfg.auto_commit_push ?? true)
-        setReviewLockMinutes(cfg.review_lock_minutes ?? 10)
         setRepairRounds(cfg.repair_rounds ?? 8)
         setRepairMinutes(cfg.repair_minutes ?? 90)
-        setAutoCleanup(cfg.auto_cleanup_worktree ?? false)
       }).catch(problem => setError(problem.message))
     }, [])
 
@@ -1083,12 +1058,8 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
         ...providerRequest,
         model,
         reasoning_effort: effort,
-        auto_test: local ? undefined : autoTest,
-        auto_commit_push: local ? undefined : autoPush,
-        review_lock_minutes: local ? undefined : reviewLockMinutes,
-        repair_rounds: repairRounds,
-        repair_minutes: repairMinutes,
-        auto_cleanup_worktree: local ? undefined : autoCleanup,
+        repair_rounds: local ? repairRounds : undefined,
+        repair_minutes: local ? repairMinutes : undefined,
         auto_merge_pr: local ? undefined : false,
       }
       if (providerRequest.provider_id === 'custom') {
@@ -1174,21 +1145,10 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
           if (!await confirm({
             title: `${modes.manual} · ${planned.length} 条 PR`,
             message: `${data.repository?.full_name || pullRepo} → main\n${scope}\n`
-              + '将由同一个 Agent 在隔离集成分支内合并多个 PR、解决冲突并完成固定门禁。'
-              + '先在本地完成整批合并和验证。人工验收通过后才统一更新远端。'
-              + (autoPublishAfterMerge && !skipVerification
-                ? '已选择“合并后直接发布”：验证通过且远端基线未变化时将自动 fast-forward 发布。'
-                : '')
+              + '由同一个 Agent 自主合并、解决冲突并按需验证。'
+              + '人工验收通过后才统一更新远端。'
               + (watchNewPrs ? '持续发现后续 PR 已开启。' : ''),
             confirmLabel: '开始整批处理',
-          }) || currentRepo.current !== pullRepo || selection.current !== version) return
-        }
-        if (skipVerification) {
-          if (!await confirm({
-            title: '确认跳过验证',
-            message: '将跳过快速验证与完整固定门禁，批次会标记为“未验证”，且不会自动发布。'
-              + '之后如人工验收通过，仍会按已验证的集成分支更新远端。',
-            confirmLabel: '跳过验证并继续',
           }) || currentRepo.current !== pullRepo || selection.current !== version) return
         }
         await save(false)
@@ -1208,18 +1168,12 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
             reasoning_effort: effort,
             watch_new_prs: watchNewPrs,
             parallel_prepare: true,
-            auto_publish: autoPublishAfterMerge && !skipVerification,
-            skip_verification: skipVerification,
-            confirm_skip_verification: skipVerification,
           }),
         })
         if (currentRepo.current !== pullRepo) return refresh()
         setSelectedPulls([])
         setBatchInstruction('')
-        setBatchCleanup(null)
         setWatchNewPrs(false)
-        setAutoPublishAfterMerge(false)
-        setSkipVerification(false)
         setNotice(`已创建一个批次 · ${ordered.length} 条 PR · 同一 Agent 处理`
           + (watchNewPrs ? ' · 持续发现后续 PR' : ''))
         setTimeout(() => setNotice(''), 5000)
@@ -1389,7 +1343,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       if (!selectedBatchOwner || batchActionBusy) return
       if (!await confirm({
         title: '整批验收通过并统一更新远端',
-        message: '确认整批验收通过？通过后才会把已验证的隔离集成分支一次性更新到远端目标分支，所有 PR 随独立 merge commit 一起生效。',
+        message: '确认整批验收通过？通过后才会把已验收的隔离集成分支一次性更新到远端目标分支，所有 PR 随独立 merge commit 一起生效。',
         confirmLabel: '验收并统一更新远端',
         cancelLabel: '再看看',
       })) return
@@ -1401,7 +1355,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
           {method: 'POST', body: JSON.stringify({method: 'merge'})},
         )
         setBatchDetail(result)
-        setNotice('整批验收通过，已验证的集成分支已统一更新到远端目标分支')
+        setNotice('整批验收通过，集成分支已统一更新到远端目标分支')
         setTimeout(() => setNotice(''), 5000)
         await reloadBatchView(batchAgentId)
       } catch (problem) {
@@ -2275,7 +2229,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
           key: agent.id || 'batch-agent',
           session: agent,
           title: '批次执行过程与对话',
-          hint: '实时命令、文件修改和固定门禁进度可独立滚动查看',
+          hint: '可滚动查看命令、文件改动和子任务结果',
           draft: drafts[agent.id] || '',
           onDraft: value => setDrafts(prev => ({...prev, [agent.id]: value})),
           onRun: runBatchAgent,
@@ -2293,12 +2247,6 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       }
       const batchState = owner.batch || {}
       const verification = owner.verification || {}
-      const verificationLabel = conflictVerificationLabel(
-        verification.tier || batchState.verification_tier,
-        verification.state || batchState.verification_state,
-        verification.has_data ? verification.status : '',
-      )
-      const verificationAccepted = ['passed', 'unverified', 'skipped'].includes(verification.status)
       const rows = owner.batch_summary || []
       const integration = owner.integration || {}
       const publish = owner.publish || {}
@@ -2320,7 +2268,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
           }
         : null
       const canAcceptBatch = batchState.status === 'waiting_acceptance'
-        && verificationAccepted && !batchActionBusy
+        && ['agent_review', 'passed'].includes(verification.status) && !batchActionBusy
       const publishing = publish.status === 'publishing' && batchState.status !== 'failed'
       const publishedHead = publish.head || batchState.published_head || ''
       const targetBaseline = integration.target_baseline || batchState.integration_base || '暂无'
@@ -2332,16 +2280,16 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       const remainingCases = verification.remaining_cases || []
       const exitCodes = verification.exit_codes || []
       const hasNonZeroExit = exitCodes.some(item => Number(item.exit_code) !== 0)
-      const gateLabel = verificationLabel || (verificationPassed ? '已通过'
+      const gateLabel = verificationPassed ? '已通过'
         : verification.status === 'invalidated' ? '已失效'
           : verificationFailed ? '未通过'
-          : verification.status === 'testing' ? '验证中' : '待运行')
+          : verification.status === 'testing' ? '验证中' : '待运行'
       const gateTone = verificationPassed ? 'passed'
         : verificationFailed ? 'failed'
           : verification.status === 'testing' ? 'testing' : 'pending'
       const titleState = publishing ? '已验收，正在发布'
         : batchState.status === 'processing' && stage.key === 'verification'
-          ? (verification.status === 'testing' ? '固定门禁验证中' : '准备固定门禁')
+          ? stage.label
           : stateLabels[batchState.status] || batchState.status || '暂无'
       const rowState = row => {
         const evidence = row.integration_evidence || {}
@@ -2438,8 +2386,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
           batchState.status === 'failed' && h(Button, {
             type: 'button', size: 'sm', disabled: batchActionBusy,
             onClick: () => controlSelectedBatch('retry'),
-          }, ['partial', 'publishing', 'failed'].includes(publish.status)
-            && ['passed', 'unverified'].includes(batchState.verification_status)
+          }, ['partial', 'publishing', 'failed'].includes(publish.status) && ['agent_review', 'passed'].includes(batchState.verification_status)
             ? '继续已批准的发布' : '从断点继续'),
           Boolean(batchState.watch_new_prs) && !publishing && !['completed', 'terminated'].includes(batchState.status) && h(Button, {
             type: 'button', size: 'sm', disabled: batchBusy || batchActionBusy,
@@ -2460,13 +2407,15 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
             h('div', null,
               h('strong', null, step.label),
               h('small', null, step.detail))))),
-        batchState.status === 'waiting_acceptance' && verificationAccepted
+        batchState.status === 'waiting_acceptance' && ['agent_review', 'passed'].includes(verification.status)
           && (!publish.status || publish.status === 'pending')
           && h('section', {className: 'ca-review', 'aria-label': '整批人工验收'},
           h('div', {className: 'ca-review-head'},
             h('div', null,
               h('strong', {role: 'status'}, '整批人工验收'),
-              h('small', null, '固定门禁已通过；验收前不会更新远端。通过后只发布已验证的集成分支，不重复运行 pytest。'))),
+              h('small', null, verification.status === 'agent_review'
+                ? '请核对 Agent 交付结果。验收后将一次性更新远端目标分支。'
+                : '固定门禁已通过；验收前不会更新远端。'))),
           h(Button, {
             type: 'button', size: 'sm', variant: 'filled',
             disabled: !canAcceptBatch,
@@ -2490,11 +2439,11 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
           rows.length
             ? h('div', {className: 'ca-batch-pr-list'}, rows.map(renderPrRow))
             : h('p', null, '暂无 PR')),
-        h('section', {className: 'ca-batch-verification', 'aria-label': '批次测试进度'},
+        verification.tests?.length > 0 && h('section', {className: 'ca-batch-verification', 'aria-label': '批次测试进度'},
           h('div', {className: 'ca-section-head'},
             h('div', null,
               h('h3', null, '固定门禁（验收前最后一步）'),
-              h('small', null, '对所有 PR 合入后的最终目录树运行一次完整项目门禁；发布阶段不重复运行。')),
+              h('small', null, '此处保留历史批次的测试记录。')),
             h('span', {className: `ca-batch-gate-state is-${gateTone}`}, gateLabel)),
           verification.has_data && verification.status === 'testing' && !verification.planned_cases
             && h('progress', {'aria-label': '正在统计最终测试进度'}),
@@ -2507,8 +2456,6 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
             + ` · 计划 ${verification.planned_cases || '待统计'}`
             + ` · 剩余 ${verification.remaining_count ?? 0} 项`),
           verificationSummary && h('p', {className: 'ca-batch-gate-summary'}, verificationSummary),
-          !verification.has_data && !verificationFailed && h('p', {className: 'ca-batch-gate-note'},
-            'Agent 完成隔离合并后，FlowPilot 会自动运行项目固定门禁（pytest / npm test）；通过后才可人工验收。'),
           triageReport
             ? h(ConflictTestTriage, {report: triageReport, disabled: true, title: '固定门禁验证'})
             : null,
@@ -2550,7 +2497,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
             items: [{value: 'remote', label: '远端 PR 合并'}, {value: 'local', label: '本机 Worktree 合并'}],
           }),
           h('p', null, local ? '在独立工作树试合并，验收后更新本机分支。'
-            : '逐条处理 PR，验证后人工验收或自动合并到 main。'))),
+            : '整批交给 Agent，人工验收后统一更新 main。'))),
       prDialog && GitHubPR && h(GitHubPR, {
         repo: prDialog.repo,
         status: prStatus,
@@ -2607,15 +2554,13 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
             {value: '', label: '默认'},
             ...(currentCli?.reasoning_efforts || []).map(value => ({value, label: value})),
           ], effort, setEffort),
-          field('自动修复轮次上限', [...new Set([1, 2, 4, 6, 8, 12, 16, 24, 30, repairRounds])]
+          local && field('自动修复轮次上限', [...new Set([1, 2, 4, 6, 8, 12, 16, 24, 30, repairRounds])]
             .sort((a, b) => a - b).map(n => ({value: String(n), label: n + ' 轮'})),
             String(repairRounds), value => setRepairRounds(Number(value))),
-          field('自动修复时间预算', [...new Set([15, 30, 60, 90, 120, 180, 360, 720, repairMinutes])]
+          local && field('自动修复时间预算', [...new Set([15, 30, 60, 90, 120, 180, 360, 720, repairMinutes])]
             .sort((a, b) => a - b).map(n => ({value: String(n), label: n + ' 分钟'})),
             String(repairMinutes), value => setRepairMinutes(Number(value))),
-          !local && field('等待验收时保留仓库锁', [...new Set([0, 5, 10, 15, 30, 60, 120, reviewLockMinutes])]
-            .sort((a, b) => a - b).map(n => ({value: String(n), label: n ? n + ' 分钟' : '立即释放'})),
-            String(reviewLockMinutes), value => setReviewLockMinutes(Number(value)))),
+        ),
         providerRequest.provider_id === 'custom'
           && h('div', {className: 'ca-credentials'},
             h('input', {
@@ -2628,15 +2573,8 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
             }),
             h('button', {type: 'button', onClick: () => setClearKey(true)}, '清空 API Key')),
         h('div', {className: 'ca-config-foot'},
-          local ? h('small', null, '本机模式始终运行交付检查，逐条人工验收。') : h('div', {className: 'ca-checks'}, [
-            ['旧会话自动测试', autoTest, setAutoTest],
-            ['旧会话自动提交并推送', autoPush, setAutoPush],
-            ['旧会话自动清理已合并工作树', autoCleanup, setAutoCleanup],
-          ].map(([label, value, set]) => h('label', {key: label},
-            h('input', {
-              type: 'checkbox', checked: value,
-              onChange: event => set(event.target.checked),
-            }), label))),
+          h('small', null, local ? '本机模式始终运行交付检查，逐条人工验收。'
+            : '需要协作时，Agent 会按「Agent 规则」中的子任务路由派发任务。'),
           h('div', {className: 'ca-save'},
             h(Button, {type: 'button', size: 'sm', variant: 'filled', onClick: saveClick}, '保存配置'),
             h(Button, {type: 'button', size: 'sm', onClick: reloadModels, disabled: refreshing || !cli},
@@ -2740,24 +2678,10 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
             h('input', {type: 'checkbox', checked: watchNewPrs,
               disabled: batchBusy, onChange: event => setWatchNewPrs(event.target.checked)}),
             '持续发现后续 PR'),
-          h('label', {className: 'ca-batch-option'},
-            h('input', {type: 'checkbox', checked: autoPublishAfterMerge,
-              disabled: batchBusy || skipVerification,
-              onChange: event => setAutoPublishAfterMerge(event.target.checked)}),
-            '合并后直接发布'),
-          h('label', {className: 'ca-batch-option'},
-            h('input', {type: 'checkbox', checked: skipVerification,
-              disabled: batchBusy,
-              onChange: event => {
-                const checked = event.target.checked
-                setSkipVerification(checked)
-                if (checked) setAutoPublishAfterMerge(false)
-              }}),
-            '跳过验证'),
           h('input', {
             className: 'ca-batch-instruction', value: batchInstruction, disabled: batchBusy,
             'aria-label': '批次补充说明', placeholder: selectedPulls.length ? '批次补充说明（可选）'
-              : '由 Agent 自主安排合并顺序，解决冲突并验证',
+              : '例如：合并所有远端 PR',
             onChange: event => setBatchInstruction(event.target.value),
             onKeyDown: event => {
               if (event.key !== 'Enter' || event.nativeEvent?.isComposing || event.keyCode === 229) return
@@ -2771,7 +2695,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
               || batchBusy || pullBusy,
             onClick: startBatch,
           }, batchBusy ? '处理中…' : !selectedPulls.length && batchInstruction.trim() ? '预览处理范围' : '开始批量处理')),
-        h('p', {className: 'ca-mode-hint'}, '同一 Agent 自主安排合并、测试和返工。整批在本地验证完成后，只需人工验收一次。'),
+        h('p', {className: 'ca-mode-hint'}, '同一 Agent 自主安排合并、测试和返工。整批交付后，只需人工验收一次。'),
         h('p', {className: 'ca-mode-hint ca-batch-entry-hint'},
           '这里用于创建新批次；已有活动批次时，请在左侧「当前批次」点「添加 PR」追加。'))),
       !local && repoLockCollapse.present && h('div', {
