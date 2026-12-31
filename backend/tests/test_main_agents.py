@@ -1101,6 +1101,164 @@ def test_dsh_subtask_runs_with_readonly_and_write_permissions(tmp_path, monkeypa
     ]
 
 
+def test_dsh_custom_model_flows_from_main_catalog_to_subtask(tmp_path, monkeypatch):
+    client, _ = service(tmp_path)
+    definition = next(item for item in cli_agents.BUILTIN_AGENTS if item["id"] == "dsh")
+    custom_agents = [{
+        "id": "dsh",
+        "name": definition["name"],
+        "category": "cli",
+        "binary": "dsh",
+        "installed": True,
+        "args_template": definition["exec_args"],
+        "readonly_args": definition["readonly_args"],
+        "models": ["model-b", "model-a", "deepseek-flash", "deepseek-v4-pro"],
+        "default_model": "model-b",
+        "reasoning_efforts": definition["reasoning_efforts"],
+        "supports_reasoning_effort": True,
+        "reasoning_mode": definition["reasoning_mode"],
+        "supports_third_party_api": True,
+        "api_env_map": definition["api_env_map"],
+        "description": definition["description"],
+        "profile": {"enabled": True, "preferred_roles": ["coding"]},
+    }]
+    monkeypatch.setattr(
+        cli_agents,
+        "list_agents",
+        lambda conn=None, probe_versions=False, refresh_models=False: custom_agents,
+    )
+
+    rule = client.put(
+        f"{WORKBENCH}/main-agent-rules/cli/dsh",
+        json={"enabled": True, "source": "DeepSeek", "main_mode": "code"},
+    )
+    assert rule.status_code == 200, rule.text
+    dsh_rule = next(
+        item for item in client.get(f"{WORKBENCH}/main-agent-rules").json()["cli"]
+        if item["id"] == "dsh"
+    )
+    assert dsh_rule["effective_model"] == "model-b"
+    assert "model-a" in dsh_rule["route_models"]
+
+    saved = client.put(
+        f"{WORKBENCH}/main-agent-routes/code_research",
+        json={
+            "permission": "readonly",
+            "preferred": {"kind": "cli", "executor_id": "dsh", "model": ""},
+            "fallbacks": [],
+            "hard_conditions": {"worktree_access": True},
+            "expected_output": "调研结论",
+        },
+    )
+    assert saved.status_code == 200, saved.text
+
+    with client.app.state.connect() as conn:
+        created = main_agents._create_subtask(
+            conn,
+            {
+                "id": "parent-agent",
+                "executor_id": "dsh",
+                "execution_mode": "code",
+            },
+            "turn-1",
+            {
+                "title": "DSH 自定义模型子任务",
+                "task_type": "code_research",
+                "instruction": "检查实现并返回结论。",
+                "scope": "只读",
+            },
+        )
+        assert created["ok"] is True, created
+        task = conn.execute(
+            "SELECT model FROM wb_main_agent_task WHERE id=?",
+            (created["task_id"],),
+        ).fetchone()
+        assert task["model"] == "model-b"
+
+
+def test_dsh_main_agent_resumes_external_session_without_duplicate_transcript(tmp_path, monkeypatch):
+    definition = next(item for item in cli_agents.BUILTIN_AGENTS if item["id"] == "dsh")
+    dsh_agents = [{
+        "id": "dsh",
+        "name": definition["name"],
+        "category": "cli",
+        "binary": "dsh",
+        "installed": True,
+        "args_template": definition["exec_args"],
+        "readonly_args": definition["readonly_args"],
+        "models": ["model-b", "deepseek-flash"],
+        "default_model": "model-b",
+        "reasoning_efforts": definition["reasoning_efforts"],
+        "supports_reasoning_effort": True,
+        "reasoning_mode": definition["reasoning_mode"],
+        "supports_third_party_api": True,
+        "api_env_map": definition["api_env_map"],
+        "description": definition["description"],
+        "profile": {"enabled": True, "preferred_roles": ["coding"]},
+    }]
+    monkeypatch.setattr(
+        cli_agents,
+        "list_agents",
+        lambda conn=None, probe_versions=False, refresh_models=False: dsh_agents,
+    )
+    client, _ = service(tmp_path)
+    root, worktree, branch = repo_with_worktree(tmp_path)
+    requirement_id = insert_claimed_requirement(client, root, worktree, branch)
+    agent = client.post(
+        f"{WORKBENCH}/main-agents/from-requirement/{requirement_id}",
+    ).json()
+    session = f"{WORKBENCH}/main-agents/{agent['id']}"
+    rule = client.put(
+        f"{WORKBENCH}/main-agent-rules/cli/dsh",
+        json={"enabled": True, "source": "DeepSeek", "main_mode": "code"},
+    )
+    assert rule.status_code == 200, rule.text
+    selected = client.put(
+        f"{session}/executor",
+        json={"kind": "cli", "executor_id": "dsh"},
+    )
+    assert selected.status_code == 200, selected.text
+
+    calls = []
+
+    def run_cli(**kwargs):
+        calls.append(kwargs)
+        session_id = kwargs.get("resume_session_id") or "dsh-session-1"
+        return SimpleNamespace(
+            ok=True,
+            text=f"回复{len(calls)}",
+            error="",
+            exit_code=0,
+            commands=[],
+            file_changes=[],
+            metadata={"external_session_id": session_id},
+        )
+
+    monkeypatch.setattr(main_agents.harness, "run_cli_harness", run_cli)
+    first = client.post(f"{session}/messages", json={"content": "第一轮问题"})
+    assert first.status_code == 202, first.text
+    wait_for_main_agent(client, agent["id"])
+    for _ in range(60):
+        with client.app.state.connect() as conn:
+            queue = conn.execute(
+                "SELECT status FROM wb_queue WHERE kind='main_agent' AND item_id=? "
+                "ORDER BY created DESC LIMIT 1",
+                (agent["id"],),
+            ).fetchone()
+        if not queue or queue["status"] in main_agents._TERMINAL_QUEUE_STATES:
+            break
+        sleep(0.05)
+    second = client.post(f"{session}/messages", json={"content": "第二轮问题"})
+    assert second.status_code == 202, second.text
+    detail = wait_for_main_agent(client, agent["id"], replies=2)
+
+    assert calls[0]["resume_session_id"] == ""
+    assert calls[1]["resume_session_id"] == "dsh-session-1"
+    assert "第二轮问题" in calls[1]["prompt"]
+    assert "回复1" not in calls[1]["prompt"]
+    assert detail["external_session_id"] == "dsh-session-1"
+
+
 def test_main_agent_context_notes_are_injected_into_later_turns(tmp_path, monkeypatch):
     client, _ = service(tmp_path)
     root, worktree, branch = repo_with_worktree(tmp_path)

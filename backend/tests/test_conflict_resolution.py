@@ -1787,6 +1787,7 @@ def test_conflict_run_rejects_changed_branch_and_local_edits(tmp_path):
     assert client.post(url, json={}).status_code == 409
 
 def test_conflict_switch_cli_resets_settings_and_filters_non_cli(tmp_path, monkeypatch):
+    monkeypatch.setenv("DSH_HOME", str(tmp_path / ".dsh-isolated"))
     client = _client(tmp_path)
     url = "/api/workbench/conflict-agents/config"
     assert client.put(url, json={"cli_id": "codex", "model": "custom-model", "reasoning_effort": "xhigh",
@@ -1812,6 +1813,40 @@ def test_conflict_switch_cli_resets_settings_and_filters_non_cli(tmp_path, monke
         }
         body = conflict_agent.BatchCreateBody(cli_id="claude")
         assert conflict_agent._cli_selection(conn, body, cfg)["provider_mode"] == "official"
+
+
+def test_conflict_dsh_uses_configured_custom_model_default(tmp_path, monkeypatch):
+    dsh_home = tmp_path / ".dsh"
+    desktop = dsh_home / "profiles" / "desktop"
+    desktop.mkdir(parents=True)
+    (desktop / "cordis.patch.yml").write_text(
+        "- id: agent-default-model\n"
+        "  config:\n"
+        "    provider: custom-provider\n"
+        "    model: model-b\n"
+        "- id: llm-pi-ai\n"
+        "  config:\n"
+        "    providers:\n"
+        "      custom-provider:\n"
+        "        api: openai-completions\n"
+        "        baseURL: https://example.test/v1\n"
+        "        models:\n"
+        "          - id: model-a\n"
+        "          - id: model-b\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("DSH_HOME", str(dsh_home))
+    client = _client(tmp_path)
+    url = "/api/workbench/conflict-agents/config"
+
+    catalog = client.get(url).json()
+    dsh = next(item for item in catalog["clis"] if item["id"] == "dsh")
+    assert dsh["default_model"] == "model-b"
+    assert "model-a" in dsh["models"]
+
+    updated = client.put(url, json={"cli_id": "dsh"})
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["config"]["model"] == "model-b"
 
 
 def test_conflict_provider_is_bound_to_one_cli_preset(tmp_path, monkeypatch):

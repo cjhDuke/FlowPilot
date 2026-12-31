@@ -848,7 +848,7 @@ def discover_cli_models(
                 if isinstance(spec, dict):
                     found.extend(f"{provider}/{model}" for model in _catalog_models(spec))
     elif agent_id == "dsh":
-        found.extend(["deepseek-flash", "deepseek-v4-pro"])
+        found.extend(dsh_adapter.discover_models())
     elif agent_id in {"aider", "goose"}:
         found.append(os.getenv(f"{agent_id.upper()}_MODEL"))
     models = [name.strip() for name in found if isinstance(name, str) and name.strip()]
@@ -873,6 +873,14 @@ def build_cli_env_overrides(agent_id: str, *, api_key: str = "", base_url: str =
             result["OPENAI_API_BASE"] = normalized_base_url
             result["OPENAI_BASE_URL"] = normalized_base_url
     return result
+
+
+def default_model_for_executor(agent_id: str) -> str:
+    aid = str(agent_id or "").strip()
+    if aid == "dsh":
+        return dsh_adapter.default_model()
+    builtin = next((item for item in BUILTIN_AGENTS if item.get("id") == aid), {})
+    return str(builtin.get("default_model") or "")
 
 
 def list_agents(
@@ -994,7 +1002,7 @@ def list_agents(
                 "models": models_for(b_id),
                 "supports_third_party_api": bool(b.get("supports_third_party_api", True)),
                 "api_env_map": b.get("api_env_map", {"api_key": "OPENAI_API_KEY", "base_url": "OPENAI_BASE_URL"}),
-                "default_model": str(b.get("default_model") or ""),
+                "default_model": default_model_for_executor(b_id),
                 "official_provider_name": b.get("official_provider_name", ""),
                 "reasoning_efforts": list(b.get("reasoning_efforts") or []),
                 "supports_reasoning_effort": bool(b.get("reasoning_efforts")),
@@ -3542,6 +3550,7 @@ def execute_cli_agent(
         dsh_model_overlay = dsh_adapter.create_invocation_overlay(
             model,
             reasoning_effort,
+            provider="" if enable_stored_credentials else dsh_adapter.DEFAULT_PROVIDER,
             enable_stored_credentials=enable_stored_credentials,
         )
         insertion = ["--patch", dsh_model_overlay]

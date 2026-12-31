@@ -344,6 +344,45 @@ def test_local_provider_models_and_fallback(tmp_path, monkeypatch):
     assert cli_agents.discover_cli_models("opencode") == ["vendor/custom", "vendor/other"]
 
 
+def test_dsh_custom_models_and_default_follow_profile_config(tmp_path, monkeypatch):
+    dsh_home = tmp_path / ".dsh"
+    desktop = dsh_home / "profiles" / "desktop"
+    desktop.mkdir(parents=True)
+    (desktop / "cordis.patch.yml").write_text(
+        "- id: agent-default-model\n"
+        "  config:\n"
+        "    provider: custom-provider\n"
+        "    model: model-b\n"
+        "- id: llm-pi-ai\n"
+        "  config:\n"
+        "    providers:\n"
+        "      custom-provider:\n"
+        "        api: openai-completions\n"
+        "        baseURL: https://example.test/v1\n"
+        "        models:\n"
+        "          - id: model-a\n"
+        "          - id: model-b\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("DSH_HOME", str(dsh_home))
+
+    assert cli_agents.discover_cli_models("dsh", ["stale"]) == [
+        "model-b",
+        "model-a",
+        "deepseek-flash",
+        "deepseek-v4-pro",
+    ]
+    assert cli_agents.default_model_for_executor("dsh") == "model-b"
+    dsh = next(item for item in cli_agents.list_agents() if item["id"] == "dsh")
+    assert dsh["default_model"] == "model-b"
+    assert dsh["models"] == [
+        "model-b",
+        "model-a",
+        "deepseek-flash",
+        "deepseek-v4-pro",
+    ]
+
+
 def test_build_cli_env_overrides_and_execute_passes_env(monkeypatch, tmp_path):
     expected = {
         "codex": {"OPENAI_API_KEY": "k", "OPENAI_BASE_URL": "u"},

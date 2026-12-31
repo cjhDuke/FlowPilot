@@ -1,0 +1,15 @@
+# Development-only DSH provider fixture loaded when FLOWPILOT_DEV_SAMPLES=1.
+# It provides selectable model names without contacting an external service.
+- id: llm-pi-ai
+  config:
+    providers:
+      flowpilot-synthetic:
+        displayName: FlowPilot Synthetic Provider
+        apiKeyEnv: FLOWPILOT_DSH_SAMPLE_API_KEY
+        api: openai-completions
+        baseURL: http://127.0.0.1:9/v1
+        models:
+          - id: flowpilot-demo-fast
+            name: flowpilot-demo-fast
+          - id: flowpilot-demo-review
+            name: flowpilot-demo-review

@@ -1560,7 +1560,8 @@ def _cli_selection(conn, body, cfg, session=None):
     if definition["category"] != "cli":
         raise HTTPException(422, "冲突处理必须使用 CLI 执行器。")
     defaults = session if session.get("cli_id") == cli else cfg if cfg.get("cli_id") == cli else {}
-    model = body.model if body.model is not None else defaults.get("model", definition.get("default_model", ""))
+    fallback_model = cli_agents.default_model_for_executor(cli) or definition.get("default_model", "")
+    model = body.model if body.model is not None else defaults.get("model", fallback_model)
     effort = body.reasoning_effort if body.reasoning_effort is not None else defaults.get("reasoning_effort", "")
     if effort and "reasoning_efforts" in definition and effort not in definition["reasoning_efforts"]:
         raise HTTPException(422, "当前 CLI 不支持所选思考强度。")
