@@ -552,9 +552,9 @@ def test_api_main_agent_receives_requirement_workspace_and_executor_roles(tmp_pa
     assert "接通主 Agent" in system
     assert str(worktree) in system
     assert branch in system
-    assert "子任务路由表（主 Agent 派发子任务时使用）" in system
-    assert "已派发子任务" in system
-    assert "主 Agent 工作记忆" in system
+    assert "子任务路由表（主 Agent 派发子任务时使用）" not in system
+    assert "已派发子任务" not in system
+    assert "主 Agent 工作记忆" not in system
     assert "本次路由" not in system
     assert "可选执行器能力" in system
     assert "来源：OpenAI" in system
@@ -3009,14 +3009,7 @@ def test_codex_cli_main_agent_routes_subtasks_and_syncs_conversation(tmp_path, m
     assert refreshed.status_code == 202, refreshed.text
     wait_for_main_agent(client, agent["id"], replies=4)
     refreshed_context = turn_calls[3]["application_context"]
-    assert refreshed_context and set(refreshed_context) == {"flowpilot_task_routes"}
-    implementation_line = next(
-        line
-        for line in refreshed_context["flowpilot_task_routes"].splitlines()
-        if "implementation_general" in line
-    )
-    assert "Codex CLI" in implementation_line
-    assert "Child CLI" not in implementation_line
+    assert refreshed_context is None
 
     unchanged = client.post(
         f"{WORKBENCH}/main-agents/{agent['id']}/messages",

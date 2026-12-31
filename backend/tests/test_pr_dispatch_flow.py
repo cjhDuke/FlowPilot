@@ -158,9 +158,7 @@ def test_repair_regression_but_never_publish_with_failed_fixed_gate(tmp_path, mo
         assert kwargs.get("mode") != "readonly"
         path = Path(kwargs["worktree_path"])
         calls.append(kwargs["prompt"])
-        if len(calls) == 1:
-            _merge_test_prs(path)
-        elif len(calls) == 2:
+        if (path / "core.py").read_text(encoding="utf-8") != "value = 2\n":
             assert "test_existing" in kwargs["prompt"] and "test_value" in kwargs["prompt"]
             (path / "core.py").write_text("value = 2\n", encoding="utf-8")
             _git(path, "commit", "-am", "Repair introduced regression only")
@@ -197,7 +195,7 @@ def test_repair_regression_but_never_publish_with_failed_fixed_gate(tmp_path, mo
 
 
 @pytest.mark.parametrize("request_full", [False, True])
-def test_no_conflict_source_change_runs_fixed_full_gate_without_selection_agent(
+def test_no_conflict_source_change_uses_quick_or_requested_full_gate_without_agent(
     tmp_path, monkeypatch, request_full,
 ):
     client = _client(tmp_path)
@@ -222,9 +220,7 @@ def test_no_conflict_source_change_runs_fixed_full_gate_without_selection_agent(
 
     def agent(**kwargs):
         calls.append(kwargs)
-        assert kwargs.get("mode") != "readonly"
-        _merge_test_prs(Path(kwargs["worktree_path"]))
-        return _delivery()
+        pytest.fail("无冲突且验证通过时不应启动 Agent")
 
     monkeypatch.setattr(conflict_agent, "run_cli_harness", agent)
     data = _prepare_one_pr_batch(client, root, pull, jobs,
@@ -233,17 +229,32 @@ def test_no_conflict_source_change_runs_fixed_full_gate_without_selection_agent(
     jobs.pop()["runner"]()
     detail = client.get(f"{API}/sessions/{owner}").json()
     report = detail["triage"]
-    assert len(calls) == 1, detail["session"]["last_error"]
+    assert calls == []
     assert report["status"] == "passed", detail["session"]["last_error"]
-    assert report["selection_source"] == "fixed_gate"
-    assert report["selection_scope"] == "full"
     test, = report["tests"]
-    assert test["file"] == "pytest" and test["status"] == "passed"
-    assert test["completed_cases"] == 2 and test["exit_code"] == 0
-    assert test["cases"][0]["whole_file"] and test["cases"][0]["required"]
-    assert not any("::" in arg for arg in test["command"])
+    if request_full:
+        assert report["verification_tier"] == "full"
+        assert report["verification_state"] == "full_passed"
+        assert report["selection_source"] == "fixed_gate"
+        assert report["selection_scope"] == "full"
+        assert test["file"] == "pytest" and test["status"] == "passed"
+        assert test["completed_cases"] == 2 and test["exit_code"] == 0
+        assert test["cases"][0]["whole_file"] and test["cases"][0]["required"]
+        assert not any("::" in arg for arg in test["command"])
+    else:
+        assert report["verification_tier"] == "quick"
+        assert report["verification_state"] == "quick_passed"
+        assert report["selection_source"] == "quick_plan"
+        assert report["selection_scope"] == "affected_modules"
+        assert test["file"] == "pytest:test_core.py" and test["status"] == "passed"
+        assert test["exit_code"] == 0
+        assert "test_core.py" in test["command"]
+        assert "-p" in test["command"] and "no:cacheprovider" in test["command"]
     batch = client.get(f"{API}/batches/{data['batch']['id']}").json()
     assert batch["batch"]["status"] == "waiting_acceptance"
+    assert batch["batch"]["verification_state"] == (
+        "full_passed" if request_full else "quick_passed"
+    )
     assert _sha(tmp_path / "upstream.git", "refs/heads/main") == base
 
 
@@ -254,8 +265,7 @@ def test_docs_only_batch_pr_skips_functional_tests_but_requires_batch_accept(tmp
     jobs, calls = [], []
     def agent(**kwargs):
         calls.append(kwargs)
-        _merge_test_prs(Path(kwargs["worktree_path"]))
-        return _delivery()
+        pytest.fail("仅文档改动不应启动 Agent")
     monkeypatch.setattr(conflict_agent, "run_cli_harness", agent)
     monkeypatch.setattr(conflict_agent.triage.conflict_checks, "execute",
                         lambda *a, **kw: pytest.fail("仅文档改动不应执行功能测试"))
@@ -263,7 +273,7 @@ def test_docs_only_batch_pr_skips_functional_tests_but_requires_batch_accept(tmp
     jobs.pop()["runner"]()
     detail = client.get(f"{API}/sessions/{data['agent_session_id']}").json()
     report = detail["triage"]
-    assert len(calls) == 1, detail["session"]["last_error"]
+    assert calls == []
     assert report["status"] == "skipped", detail["session"]["last_error"]
     assert report["selection_source"] == "rule_skip"
     assert "仅文档改动" in report["summary"]
@@ -303,10 +313,14 @@ def test_candidate_timeout_preserves_checkpoint_and_never_publishes(tmp_path, mo
 
     monkeypatch.setattr(conflict_agent, "run_cli_harness", agent)
     monkeypatch.setattr(conflict_agent.triage, "verify", gate)
+    monkeypatch.setattr(
+        conflict_agent.conflict_fast_merge, "plan_quick_verification",
+        lambda *a, **k: {"tier": "full", "reason": "测试固定门禁", "commands": [], "changed_files": []},
+    )
     data = _prepare_one_pr_batch(client, root, pull, jobs)
     jobs.pop()["runner"]()
     detail = client.get(f"{API}/sessions/{data['agent_session_id']}").json()
-    assert len(calls) == len(checks) == 1
+    assert calls == [] and len(checks) == 1
     report = detail["triage"]
     assert report["status"] == "manual"
     test, = report["tests"]
@@ -387,8 +401,13 @@ def test_sequential_merge_resolves_second_pr_against_first(tmp_path_factory, mon
     report = detail["triage"]
     assert report["base"] == initial_main
     assert report["status"] == "passed"
+    assert report["verification_tier"] == "quick"
+    assert report["verification_state"] == "quick_passed"
     suite, = report["tests"]
-    assert suite["completed_cases"] == 2 and suite["status"] == "passed"
+    assert suite["status"] == "passed" and suite["exit_code"] == 0
+    assert suite["file"] == "pytest:test_labels.py"
+    assert "test_labels.py" in suite["command"]
+    assert report["verification_scope"] == ["test_labels.py"]
     batch = client.get(f"{API}/batches/{data['batch']['id']}").json()
     assert batch["batch"]["status"] == "waiting_acceptance"
     items = batch["batch_summary"]

@@ -128,6 +128,10 @@ def test_batch_runs_one_agent_and_publishes_only_after_accept(tmp_path, monkeypa
             if "/pr/" in line:
                 refs[int(line.rsplit("/", 1)[-1])] = line
         for number in sorted(refs):
+            if ca.git_tree._is_ancestor(
+                path, _git(path, "rev-parse", refs[number]), "HEAD",
+            ):
+                continue
             merged = subprocess.run(
                 ["git", "-C", str(path), "merge", "--no-ff", "--no-commit", refs[number]],
                 text=True, capture_output=True,
@@ -200,6 +204,14 @@ def test_batch_runs_one_agent_and_publishes_only_after_accept(tmp_path, monkeypa
 
 
 def _fast_gate(monkeypatch):
+    monkeypatch.setattr(
+        ca.conflict_fast_merge, "plan_quick_verification",
+        lambda *args, **kwargs: {
+            "tier": "full", "reason": "测试固定门禁", "commands": [],
+            "changed_files": [],
+        },
+    )
+
     def verify(session, report, **kwargs):
         tree = ca.triage._git(session["worktree_path"], "write-tree").strip()
         report.update(
@@ -240,6 +252,10 @@ def test_batch_accept_rejects_changed_target_and_keeps_remote_untouched(
             if "/pr/" in line:
                 refs[int(line.rsplit("/", 1)[-1])] = line
         for number in sorted(refs):
+            if ca.git_tree._is_ancestor(
+                path, _git(path, "rev-parse", refs[number]), "HEAD",
+            ):
+                continue
             merged = subprocess.run(
                 ["git", "-C", str(path), "merge", "--no-ff", "--no-commit", refs[number]],
                 text=True, capture_output=True,
@@ -390,13 +406,25 @@ def test_pause_resume_keeps_draft_context_checkpoint_and_partial_publication(tmp
     client.app.state.workbench_scheduler.enqueue = lambda **kw: jobs.append(kw["runner"])
     _fast_gate(monkeypatch)
     passing = ca.triage.verify
+    _git(root, "checkout", "-q", "main")
+    (root / "sample.py").write_text("VALUE = 'main-advance'\n", encoding="utf-8")
+    _git(root, "commit", "-am", "advance main before batch")
+    _git(root, "push", "upstream", "main")
+    base = _git(remote, "rev-parse", "refs/heads/main")
 
     def cli(**kw):
         path = Path(kw["worktree_path"])
         turns.append(path)
         assert not _git(path, "remote")
         if len(turns) == 1:
-            _git(path, "merge", "--no-ff", heads[1], "-m", "Merge PR 1")
+            merged = subprocess.run(
+                ["git", "-C", str(path), "merge", "--no-ff", "--no-commit", heads[1]],
+                text=True, capture_output=True,
+            )
+            if merged.returncode:
+                (path / "sample.py").write_text("VALUE = 'pr-1'\n", encoding="utf-8")
+                _git(path, "add", "sample.py")
+            _git(path, "commit", "-m", "Merge PR 1")
             (path / "draft.txt").write_text("keep", encoding="utf8")
             client.post(url + "/pause").raise_for_status()
         else:

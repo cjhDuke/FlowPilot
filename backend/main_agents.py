@@ -25,12 +25,14 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 import attachments
+import agent_prompts
 import main_agent_outputs
 import main_agent_timeline as timeline
 import main_agent_workspaces
 import cli_agents
 import codex_main_agent
 import desktop_notify
+import flowpilot_tools
 import harness
 import github_pr
 import github_issues
@@ -518,23 +520,8 @@ WORKSPACE_IMAGE_MIMES = {
     and definition[0] == "image"
 }
 
-SYSTEM_RULES = """你是本轮主 Agent，也是当前 FlowPilot 需求的交付负责人。你决定如何推进，核验完成情况，并向用户交付整合结果。
-
-工作规则：
-1. 需求、分支、Worktree 和验收信息已经打包在上下文中；只把该 Worktree 当作本项目工作目录。
-2. 用户没有明确要求时，不要 commit、push、merge、rebase、reset 或删除文件。
-3. 不得声称执行了当前执行器实际无法执行的操作。主 Agent 和子 Agent 均通过 FlowPilot 统一受控 Harness 在当前绑定 Worktree 中读取文件、搜索代码、查看 Diff、修改文件或运行允许的命令（其中 Codex CLI 主 Agent 通过结构化会话执行）；只读模式下不得修改文件。
-4. 用户仅问候或简单问答时直接回复，不调用工具。用户对派发、并行、文件、命令、时间和交付的限制必须贯穿本轮及其子任务。不得通过派发绕过本轮权限或全局硬约束。
-5. 简单问答、小改动或难以独立验收的工作可以自行完成。先复用已有证据，只为缺失或冲突的事实补查，不重复全仓扫描。
-6. 工具调用要有明确目标并及时收口：获取足够回答用户问题或推进任务的事实后就应直接总结输出，不要无止境细挖无关细节；优先使用 list_files、read_file、search_code 等内置工具，运行命令时须适配当前操作系统环境（Windows 下优先使用 PowerShell 或 Python，不要使用 head、wc、ls、2>/dev/null 等 POSIX 命令）。
-7. 涉及产品取舍、破坏性操作或超出当前需求范围时，先向用户提出明确问题，不要自行扩大范围。
-8. 汇总先给结论，再列关键证据、建议和未解决项。合并重复发现，不复述工具日志、分工过程或整篇子报告。用户明确指定的格式、篇幅和交付内容优先。"""
-
-DEVELOPMENT_RULES = SYSTEM_RULES + r"""
-9. 仅在本轮实现了可试用的功能改动时，交付前在当前 Worktree 的“被开发项目”内准备 1～3 个能看出本次变化的具体验收用例，优先使用合成数据。用例必须存在于项目自身的实际页面、数据或交互中，用户按项目原有启动方式打开项目即可试用；不得用 FlowPilot 对话中的说明、主 Agent 页面里的演示面板、独立 HTML、截图或文字说明替代项目内用例。
-10. 优先复用项目已有的 seed、fixture、demo 或开发/测试开关。缺少时，在权限允许且确认隔离的前提下，于项目内补充仅开发/测试环境加载的最小合成数据，并落到项目代码或版本化夹具，让项目原有开发命令或现有入口直接提供；不得只写临时本地数据。必要时将样例准备写入实现任务 scope，或派发仅限项目内开发/测试样例的可写验收子任务。保持正式环境默认行为和原有业务操作不变，不要求用户额外导入数据，不新增独立演示页面或必填步骤。
-11. 交付前用项目原有启动方式和隔离数据核对样例确实出现在改动页面并可操作，测试后关闭自己启动的进程。禁止读取或使用真实敏感数据、改写用户已有数据、向正式环境注入样例或自动触发外部操作。无法安全预置时如实说明原因，提供用户可在被开发项目页面直接输入的合成示例和最短复现路径；不要把预期写成已验证结果。
-12. 交付回复只简短说明被开发项目内的入口、示例数据、操作和预期变化，不用说明文字替代项目内用例。涉及页面或交互的改动，交付必须单独一行写明“手动试用”命令：在 Worktree 根目录运行 `.\.venv\Scripts\python.exe desktop\host.py`，并说明打开终端输出的地址后的操作和预期变化；同时附上验收用例命令。`dev.ps1` 仅作备选。纯问答、调研、审查、文档或生成 Commit/PR 文案时不准备样例、不加相关说明。"""
+SYSTEM_RULES = agent_prompts.MAIN_AGENT_SYSTEM_RULES
+DEVELOPMENT_RULES = agent_prompts.MAIN_AGENT_DEVELOPMENT_RULES
 
 RESEARCH_SUMMARY = (
     "调研报告默认控制在 600 字以内。完整覆盖用户指定的主题即可：一句总评，每个主题一行，"
@@ -550,8 +537,8 @@ _ACTIVE_SUBTASKS_LOCK = threading.RLock()
 _ACTIVE_SUBTASKS: dict[str, dict] = {}
 # MCP and the built-in CLI own their child threads in a separate process.
 _EXTERNAL_TOOL_TURNS: set[tuple[str, str]] = set()
-CONFLICT_PARENT_PREFIX = "conflict:"
-CONFLICT_DELIVERY_EVENT_PREFIX = "conflict-delivery-request:"
+CONFLICT_PARENT_PREFIX = flowpilot_tools.CONFLICT_PARENT_PREFIX
+CONFLICT_DELIVERY_EVENT_PREFIX = flowpilot_tools.CONFLICT_DELIVERY_EVENT_PREFIX
 SUBTASK_CANCELLED_ERROR = "主 Agent 已取消，子任务已中断。"
 SUBTASK_STALE_ERROR = "子任务执行线程已结束，结果未回写（可能因服务重启或执行被中断）。"
 
@@ -709,8 +696,8 @@ def _delegation_tools() -> list[dict]:
             "function": {
                 "name": "update_context_notes",
                 "description": (
-                    "更新主 Agent 的跨轮工作记忆。用简短条目记录需求理解、关键决策、"
-                    "子任务进展和重要事实；后续每轮都会注入。"
+                    "更新当前会话（主 Agent 或冲突处理会话）的跨轮工作记忆。用简短条目记录需求理解、"
+                    "关键决策、子任务进展和重要事实；后续每轮都会注入。"
                 ),
                 "parameters": {
                     "type": "object",
@@ -5761,55 +5748,6 @@ def _context_summary(agent: dict, conn, *, catalog: dict | None = None) -> dict:
     return summary
 
 
-def _route_context_lines(routes: list[dict], *, compact: bool = False) -> list[str]:
-    lines = []
-
-    def route_model_label(item: dict) -> str:
-        model = (
-            item.get("route_model")
-            or item.get("effective_model")
-            or item.get("selected_model")
-            or ""
-        )
-        return f"{item.get('name') or item.get('id')}（模型：{model}）" if model else (item.get("name") or item.get("id"))
-
-    for route in routes:
-        preferred = route.get("preferred_detail") or {}
-        fallback_names = [
-            route_model_label(item)
-            for item in route.get("fallback_details") or []
-        ]
-        conditions = route.get("hard_conditions") or {}
-        condition_text = [
-            "需要访问绑定项目文件夹" if conditions.get("worktree_access") else "",
-            f"审美≥{conditions['min_aesthetic']}" if conditions.get("min_aesthetic") else "",
-            "来源不同于当前实现者" if conditions.get("source_differs") else "",
-        ]
-        condition_summary = "、".join(item for item in condition_text if item) or "无"
-        strategy = "动态评分" if conditions.get("adaptive") or not (preferred or fallback_names) else "固定顺序"
-        preferred_name = route_model_label(preferred) if preferred else "未配置"
-        if preferred and not preferred.get("available", True):
-            preferred_name += "（当前不可用）"
-        if compact:
-            lines.append(
-                f"- {route['task_type']}（{route['title']}，"
-                f"{_route_permission_label(route['permission'])}）："
-                f"策略 {strategy}；首选 {preferred_name}；"
-                f"备选 {' → '.join(fallback_names) or '无'}；"
-                f"硬条件 {condition_summary}；"
-                f"预期产物 {route['expected_output']}。"
-            )
-            continue
-        lines.append(
-            f"- 子任务类型 {route['task_type']}（{route['title']}）：{_route_permission_label(route['permission'])}；"
-            f"策略 {strategy}；首选 {preferred_name}；"
-            f"备选 {' → '.join(fallback_names) or '无'}；"
-            f"硬条件 {condition_summary}；"
-            f"预期产物 {route['expected_output']}。"
-        )
-    return lines
-
-
 def _context_text(agent: dict, conn, *, delegation_enabled: bool) -> str:
     summary = _context_summary(agent, conn)
     requirement = summary.get("requirement") or {}
@@ -5857,24 +5795,15 @@ def _context_text(agent: dict, conn, *, delegation_enabled: bool) -> str:
         model_source = "（CLI 当前默认）" if not main_executor.get("model") and model else ""
         blocks.append(
             f"- [{main_executor.get('kind', '').upper()}] {main_executor.get('name')}"
-            + (f" · 模型 {model}{model_source}" if model else "")
-            + (f" · 思考强度 {main_executor.get('reasoning_effort')}" if main_executor.get("reasoning_effort") else "")
-        )
-        if main_executor.get("capabilities"):
-            blocks.append("- 当前能力边界：" + "；".join(main_executor["capabilities"]))
-        blocks.append(f"- 来源：{main_executor.get('source') or '未标注'}")
-        blocks.append(
-            "- 路由权限：" + ("、".join(main_executor.get("route_permissions") or []) or "未标注")
+            + (f" · 模型：{model}{model_source}" if model else "")
+            + (f" · 思考强度：{main_executor.get('reasoning_effort')}" if main_executor.get("reasoning_effort") else "")
+            + f" · 来源：{main_executor.get('source') or '未标注'}"
         )
         blocks.append(
-            "- 项目文件夹访问："
-            + (
-                (main_executor.get("workspace_access") or {}).get("label")
-                or "不可访问"
-            )
-        )
-        blocks.append(
-            f"- 当前执行模式：{_execution_mode_label(str(main_executor.get('execution_mode') or 'code'))}"
+            "- 能力：" + ("；".join(main_executor.get("capabilities") or []) or "未标注")
+            + " · 路由权限：" + ("、".join(main_executor.get("route_permissions") or []) or "未标注")
+            + " · 项目文件夹：" + ((main_executor.get("workspace_access") or {}).get("label") or "不可访问")
+            + f" · 模式：{_execution_mode_label(str(main_executor.get('execution_mode') or 'code'))}"
         )
         if main_executor.get("execution_mode") == "full":
             blocks.append(
@@ -5883,36 +5812,15 @@ def _context_text(agent: dict, conn, *, delegation_enabled: bool) -> str:
     else:
         blocks.append("- 尚未选择执行器。")
 
-    blocks.extend(["", "## 自动派发方式"])
-    if delegation_enabled:
-        blocks.extend([
-            "- 接到复杂任务后，尽早识别可独立验收的工作，如只读代码调研、完整功能切片或独立审查。",
-            "- MCP 环境中的工具名可能带 mcp__flowpilot__ 前缀；请使用本轮实际提供的 delegate_task、wait_tasks、list_tasks、update_context_notes 工具。",
-            "- 在用户授权范围内，合适的路由可用时优先主动调用 delegate_task。无需等用户点名子 Agent 或逐项批准，也无需先把该子任务亲自做完。",
-            "- 简单问答、小改动、用户要求自行处理或缺少合适路由时，在授权范围内直接推进。路由拒绝时说明原因，不绕过硬条件。",
-            "- 先核对已派发的任务，进度不明时用 list_tasks，避免重复派发。用自然语言写清目标、预期结果和必要边界；无需填写内部任务类型或单独的范围字段。",
-            "- task_type 只是可选路由提示；FlowPilot 会按执行器能力、权限和工作区自动选择。只有缺少可用执行器或必要权限时才拒绝派发。",
-            "- 派发后可以继续无依赖的工作，也可以先结束当前回合。结果会稍后进入同一会话一次；需要当前结果时再调用 wait_tasks。",
-            "- 是否继续、返工、接受或整合由你根据结果和实际工作区判断；执行器返回非空文本不等于验证通过。",
-            "- 用 update_context_notes 记录需求理解、关键决策、子任务进展和重要事实，供后续对话继续使用。",
-            "",
-            "## 子任务拆分与整合约束",
-            "- 按可独立交付的功能切片划分实现任务，包含必要的测试与验证；任务说明中直接写清边界。",
-            "- 有依赖的任务按顺序推进；用户未限制并行时，可并行推进互不依赖的任务。可写子任务使用独立 Worktree，完成后由你查看差异并整合。",
-            "- 不要为了并行让父 Agent 与子 Agent、或两个写任务同时修改同一个工作区；独立审查或验收以已完成的改动为输入。",
-            "",
-            "## 子任务路由表（主 Agent 派发子任务时使用）",
-            "任务路由只给主 Agent 提供可选的执行器选择提示；不填 task_type 时仍会按权限、能力和工作区自动路由。",
-        ])
-        blocks.extend(_route_context_lines(summary.get("task_routes") or []))
-    else:
-        blocks.extend([
-            "- 本轮未提供 FlowPilot 派发工具，不能派发子 Agent。",
-            "- 在当前权限内自行完成工作，说明受限部分，不得声称调用了子 Agent。",
-        ])
+    blocks.extend([
+        "",
+        agent_prompts.MAIN_AGENT_DISPATCH_AVAILABLE
+        if delegation_enabled
+        else agent_prompts.MAIN_AGENT_DISPATCH_UNAVAILABLE,
+    ])
 
-    blocks.extend(["", "## 已派发子任务（最近记录）"])
     if summary.get("tasks"):
+        blocks.extend(["", "## 已派发子任务（最近记录）"])
         for task in summary["tasks"]:
             executor = task.get("executor_name") or task.get("executor_id") or ""
             task_title = task.get("task_title") or _subtask_type_title(task.get("task_type"))
@@ -5920,9 +5828,8 @@ def _context_text(agent: dict, conn, *, delegation_enabled: bool) -> str:
                 f"- [{task['id']}] {task['title']}（{task_title}，"
                 f"{TASK_STATUS_LABELS.get(task['status'], task['status'])}，执行器 {executor}）"
             )
-            blocks.append(line)
             if task.get("error"):
-                blocks.append(f"  - 失败原因：{task['error'][:400]}")
+                line += f"：{str(task['error'])[:200]}"
             elif task.get("status") in ("done", "failed", "cancelled"):
                 facts = _task_result_view(task, result_chars=0)
                 detail = []
@@ -5935,76 +5842,50 @@ def _context_text(agent: dict, conn, *, delegation_enabled: bool) -> str:
                     detail.append("工作区已变化")
                 else:
                     detail.append("未观察到文件变化")
-                blocks.append("  - 执行事实：" + "，".join(detail))
-    else:
-        blocks.append("- 暂无已派发子任务。")
+                line += "；" + "，".join(detail)
+            blocks.append(line)
 
-    blocks.extend([
-        "",
-        "## 主 Agent 工作记忆",
-        summary.get("context_notes") or "暂无。",
-    ])
+    notes = str(summary.get("context_notes") or "").strip()
+    if notes:
+        blocks.extend(["", "## 主 Agent 工作记忆", notes])
 
-    blocks.extend(["", "## 可选执行器能力"])
-    for item in summary.get("available_executors") or []:
-        label = "API" if item["kind"] == "api" else "CLI Harness"
-        state = "可用" if item["available"] else f"不可用：{item.get('reason') or '未就绪'}"
-        capabilities = "；".join(item.get("capabilities") or [])
-        permissions = "、".join(item.get("route_permissions") or []) or "未标注"
-        scores = [
-            f"审美 {item['aesthetic']}" if item.get("aesthetic") else "",
-            f"成本 {item['cost']}" if item.get("cost") else "",
-            f"智力 {item['intelligence']}" if item.get("intelligence") else "",
-        ]
-        score_text = "、".join(value for value in scores if value) or "未评分"
-        billing = item.get("billing") or "unknown"
-        model = item.get("effective_model") or item.get("selected_model") or "跟随 CLI 默认"
-        blocks.append(
-            f"- [{label}] {item['name']}（模型：{model}，来源：{item.get('source') or '未标注'}，"
-            f"{state}，权限：{permissions}，"
-            f"项目文件夹：{(item.get('workspace_access') or {}).get('label') or '不可访问'}，"
-            f"计费：{billing}，{score_text}）：{capabilities}"
-        )
-        if item.get("reasoning_effort"):
-            blocks.append(f"  - 思考强度：{item['reasoning_effort']}")
-        if item.get("strengths"):
-            blocks.append(f"  - 擅长：{item['strengths']}")
-        if item.get("limitations"):
-            blocks.append(f"  - 不适合：{item['limitations']}")
-        invocation = item.get("invocation") or {}
-        if invocation.get("readonly"):
-            blocks.append(f"  - 只读调用：{invocation['readonly']}")
-        if invocation.get("write"):
-            blocks.append(f"  - 可写调用：{invocation['write']}")
-    blocks.extend([
-        "",
-        "## 全局硬约束",
-        summary.get("delegation_rules") or "未启用额外全局约束。",
-    ])
+    available_executors = summary.get("available_executors") or []
+    if available_executors:
+        blocks.extend(["", "## 可选执行器能力"])
+        for item in available_executors:
+            label = "API" if item["kind"] == "api" else "CLI Harness"
+            state = "可用" if item["available"] else f"不可用：{item.get('reason') or '未就绪'}"
+            capabilities = "；".join(item.get("capabilities") or [])
+            permissions = "、".join(item.get("route_permissions") or []) or "未标注"
+            scores = [
+                f"审美 {item['aesthetic']}" if item.get("aesthetic") else "",
+                f"成本 {item['cost']}" if item.get("cost") else "",
+                f"智力 {item['intelligence']}" if item.get("intelligence") else "",
+            ]
+            score_text = "、".join(value for value in scores if value) or "未评分"
+            billing = item.get("billing") or "unknown"
+            model = item.get("effective_model") or item.get("selected_model") or "跟随 CLI 默认"
+            blocks.append(
+                f"- [{label}] {item['name']} · 模型：{model} · 来源：{item.get('source') or '未标注'}"
+                f" · {state} · 权限：{permissions} · 项目文件夹："
+                f"{(item.get('workspace_access') or {}).get('label') or '不可访问'}"
+                f" · 计费：{billing} · {score_text}"
+                + (f" · 能力：{capabilities}" if capabilities else "")
+            )
+            extra = []
+            if item.get("reasoning_effort"):
+                extra.append(f"思考强度：{item['reasoning_effort']}")
+            if item.get("strengths"):
+                extra.append(f"擅长：{item['strengths']}")
+            if item.get("limitations"):
+                extra.append(f"不适合：{item['limitations']}")
+            if extra:
+                blocks.append("  - " + "；".join(extra))
+
+    rules = str(summary.get("delegation_rules") or "").strip()
+    if rules:
+        blocks.extend(["", "## 全局硬约束", rules])
     return "\n".join(blocks)
-
-
-def _codex_route_context(conn) -> tuple[str, str]:
-    routes = _task_routes(conn, executor_catalog(conn, added_only=True))
-    route_lines = _route_context_lines(routes, compact=True)
-    signature = hashlib.sha256("\n".join(route_lines).encode("utf-8")).hexdigest()
-    text = "\n".join([
-        "以下为 FlowPilot 在执行前实时读取的最新子任务路由表。",
-        "若与较早的上下文或历史对话冲突，以本段为准。",
-        *route_lines,
-    ])
-    return signature, text
-
-
-def _codex_last_route_signature(messages: list[dict]) -> str:
-    for message in reversed(messages):
-        if message.get("role") != "assistant":
-            continue
-        metadata = message.get("metadata") or {}
-        if metadata.get("harness_type") != HARNESS_CODEX:
-            continue
-        return str(metadata.get("route_context_signature") or "")
-    return ""
 
 
 def _public_attachment(att: dict) -> dict:
@@ -6033,8 +5914,8 @@ def _message_content_with_attachments(
     item: dict,
     *,
     conn=None,
-    max_per_file: int = 2000,
-    total_budget: int = 6000,
+    max_per_file: int = 500,
+    total_budget: int = 1500,
 ) -> str:
     content = str(item.get("content") or "").strip()
     meta_attachments = _attachment_prompt_items(item, conn=conn)
@@ -6058,20 +5939,20 @@ def _message_content_with_attachments(
                 dims = f" {summary['width']}x{summary['height']}"
             if internal_path:
                 hints.append(
-                    f"- 图片附件 `{att.get('filename')}` (id={att_id}{dims})：本地文件路径 `{internal_path}`。"
-                    "若当前执行器未自动附带多模态图片，请直接用 Read/查看工具读取该绝对路径，无需搜索目录。"
+                    f"- 图片附件 `{att.get('filename')}` (id={att_id}{dims})：路径 `{internal_path}`；"
+                    "未自动附带多模态图片时用查看工具读取该路径。"
                 )
             elif att.get("error"):
                 hints.append(
                     f"- 图片附件 `{att.get('filename')}` (id={att_id}{dims})：{att.get('error')}"
                 )
             else:
-                hints.append(f"- 图片附件 `{att.get('filename')}` (id={att_id}{dims})：支持多模态直传时已随本轮消息提供视觉内容。")
+                hints.append(f"- 图片附件 `{att.get('filename')}` (id={att_id}{dims})：已随本轮消息提供视觉内容。")
         elif att_id:
             extra_path = f"（完整解析文本路径：`{extracted_path}`）" if extracted_path else ""
             hints.append(
                 f"- 文档附件 `{att.get('filename')}` (id={att_id}){extra_path}："
-                f"如需更多全文内容，请调用 read_attachment(attachment_id=\"{att_id}\", offset=..., limit=...) 或直接读取解析文本路径。"
+                f"更多全文用 read_attachment(attachment_id=\"{att_id}\", offset=..., limit=...) 读取。"
             )
     extra = formatted
     if hints:
@@ -6081,7 +5962,13 @@ def _message_content_with_attachments(
     return extra
 
 
-def _recent_dialogue(messages: list[dict], *, max_tokens: int = 12000, conn=None) -> list[dict]:
+def _recent_dialogue(
+    messages: list[dict],
+    *,
+    max_tokens: int = 12000,
+    conn=None,
+    max_item_chars: int = 0,
+) -> list[dict]:
     selected = []
     used = 0
     for item in reversed(messages):
@@ -6090,6 +5977,12 @@ def _recent_dialogue(messages: list[dict], *, max_tokens: int = 12000, conn=None
         content = _message_content_with_attachments(item, conn=conn)
         if not content:
             continue
+        if (
+            max_item_chars
+            and len(content) > max_item_chars
+            and not (not selected and item.get("role") == "user")
+        ):
+            content = content[:max_item_chars].rstrip() + "\n…（历史消息已截断）"
         tokens = providers.estimate_tokens(content)
         if selected and used + tokens > max_tokens:
             break
@@ -6107,23 +6000,23 @@ def _cli_prompt(
     delegation_enabled: bool,
     include_transcript: bool = True,
 ) -> str:
-    recent = _recent_dialogue(messages, max_tokens=16000, conn=conn)
-    latest = str(recent[-1]["content"] or "") if recent else ""
-    transcript = "\n\n".join(
-        f"{'用户' if item['role'] == 'user' else '主 Agent'}：\n{item['content']}"
-        for item in recent
+    recent = _recent_dialogue(
+        messages, max_tokens=8000, conn=conn, max_item_chars=3000,
     )
     if not include_transcript:
-        transcript = latest
-    return (
-        DEVELOPMENT_RULES
-        + "\n\n"
-        + _context_text(agent, conn, delegation_enabled=delegation_enabled)
-        + "\n\n汇总时先给出各方向结论与关键风险，严格遵守用户的字数限制。详细证据保留在子任务中，不重复粘贴。"
-        + "\n\n## 最近对话\n"
-        + (transcript or "暂无历史对话")
-        + "\n\n## 本轮回复要求\n请仅响应上面「最近对话」中用户的最后一条消息：若用户只是寒暄、测试连通性或简单问答（未明确要求查代码或改文件），严禁调用任何工具或扫描仓库，直接简短回复即可。"
-        + ("\n\n" + _research_dispatch(recent[-1]["content"]) if delegation_enabled and recent and re.search(r"并行|独立调研|分头", recent[-1]["content"]) else "")
+        recent = recent[-1:]
+    dispatch = ""
+    if (
+        delegation_enabled
+        and recent
+        and re.search(r"并行|独立调研|分头", recent[-1]["content"])
+    ):
+        dispatch = _research_dispatch(recent[-1]["content"])
+    return agent_prompts.main_agent_cli_prompt(
+        _context_text(agent, conn, delegation_enabled=delegation_enabled),
+        recent,
+        delegation_enabled=delegation_enabled,
+        research_dispatch=dispatch,
     )
 
 
@@ -7623,6 +7516,11 @@ def _execute_tool(
         return {"ok": False, "error": "工具参数不是合法 JSON。"}
     if not isinstance(args, dict):
         return {"ok": False, "error": "工具参数必须是 JSON 对象。"}
+    role = flowpilot_tools.role_for_agent(agent)
+    if not flowpilot_tools.role_allows_tool(role, name):
+        if name == flowpilot_tools.DELIVERY_TOOL_NAME:
+            return {"ok": False, "error": "只有冲突处理 Agent 可以请求交付验收。"}
+        return {"ok": False, "error": flowpilot_tools.forbidden_tool_message(role, name)}
     if name == "read_attachment":
         attachment_id = str(args.get("attachment_id") or "").strip()
         if not attachment_id:
@@ -7970,15 +7868,12 @@ def _research_dispatch(content: str) -> str:
     if re.search(r"(?:不|勿|禁止|避免|停止|无需|别)[^，。；\n]{0,12}(?:派发|委派|分派|分工|并行|子任务|子\s*agent|子智能体)|独自|自己完成|只需你|仅由你", content, re.I):
         return ""
     return (
-        "本轮先判断是否存在至少两个互不依赖、可分别验证的只读调研目标。"
-        "若符合且只读执行器可用，用 FlowPilot delegate_task 分别派发，task_type 可不填，只在有明确提示价值时填写。"
-        "不要先自行扫完整个项目。单一问题、紧密依赖的步骤或仅有多个输出要求时直接处理。"
-        "用户限制和路由硬条件优先。"
-        "同一执行器可承担多个独立子会话。每项限定范围，要求只抽查关键文件，给出路径、行号、问题和建议，"
-        "不跑全套测试，每项只交回一两条有依据的发现，约 200 字。派发后可以继续其他工作或先结束本回合；"
-        "完成结果会稍后进入本会话一次。需要当前结果时再调用 wait_tasks。"
+        "本轮若存在至少两个互不依赖、可分别验证的只读调研目标且只读路由可用，"
+        "用 FlowPilot delegate_task 分别派发（task_type 可不填）；任务说明限定范围，"
+        "要求给出路径、行号、问题和建议，不跑全套测试。"
+        "单一问题、紧密依赖的步骤或仅有多个输出要求时直接处理；用户限制和路由硬条件优先；"
+        "无可用路由时说明原因并自行处理。派发后可继续其他工作或先结束回合，需要结果时 wait_tasks；"
         "主 Agent 只核对缺口并整合，不重复子任务调研。"
-        "无可用路由时说明原因并自行处理。用户另有测试或验收要求时按其要求。"
         + RESEARCH_SUMMARY
     )
 
@@ -8002,7 +7897,10 @@ def _run_api_main_loop(
     if tools_enabled and dialogue:
         system_content += "\n" + _research_dispatch(dialogue[-1]["content"])
     messages = [{"role": "system", "content": system_content}, *dialogue]
-    extra_tools = _delegation_tools() if tools_enabled else None
+    extra_tools = (
+        flowpilot_tools.tools_for_role(flowpilot_tools.ROLE_MAIN)
+        if tools_enabled else None
+    )
     turn_state = {"task_ids": [], "observed": set()}
 
     sandbox = harness.WorkspaceSandbox(
@@ -8066,7 +7964,7 @@ def _codex_initial_input(messages: list[dict], message_id: str, external_session
         return content
     transcript = "\n\n".join(
         f"{'用户' if item['role'] == 'user' else '主 Agent'}：\n{item['content']}"
-        for item in _recent_dialogue(prior, max_tokens=16000, conn=conn)
+        for item in _recent_dialogue(prior, max_tokens=6000, conn=conn, max_item_chars=3000)
     )
     return (
         "## FlowPilot 历史对话\n"
@@ -8091,17 +7989,13 @@ def _run_codex_cli_main_loop(
     with connect() as conn:
         next_input = _codex_initial_input(messages, message_id, external_session_id, conn=conn)
     dispatch = _research_dispatch(next((m["content"] for m in messages if m.get("id") == message_id), ""))
-    delivered_route_signature = (
-        _codex_last_route_signature(messages)
-        if external_session_id
-        else ""
-    )
     turn_state = {
         "task_ids": [],
         "observed": set(),
         "cancel_check": cancel_check,
     }
-    tool_specs = codex_main_agent.dynamic_tools(_delegation_tools())
+    role_tools = flowpilot_tools.tools_for_role(flowpilot_tools.role_for_agent(agent))
+    tool_specs = codex_main_agent.dynamic_tools(role_tools)
     tool_names = {item["name"] for item in tool_specs}
     last_assistant_id = ""
     last_turn_id = ""
@@ -8466,23 +8360,12 @@ def _run_codex_cli_main_loop(
             developer_instructions = (
                 DEVELOPMENT_RULES
                 + "\n\n"
-                + _context_text(agent, conn, delegation_enabled=True)
-                + "\n\n## FlowPilot 协作工具约束\n"
-                + "- 仅使用服务端提供的四个 FlowPilot 动态工具；不要调用内置多 Agent 工具。\n"
-                + "- delegate_task 的 agent_id、Worktree 和权限均由服务端绑定，不能传入覆盖。\n"
-                + "- 可写子任务会在独立 Worktree 中执行；派发后可以继续其他工作或先结束当前回合，不必为了回收结果阻塞等待。\n"
-                + "- 完成结果稍后会进入本会话一次；需要当前进度或差异时再调用 wait_tasks、list_tasks，是否继续、返工或整合由你判断。\n"
+                + _context_text(agent, conn, delegation_enabled=bool(tool_specs))
             )
-            route_signature, route_context_text = _codex_route_context(conn)
             env_overrides = _resolve_cli_api_env(conn, agent.get("executor_id") or CODEX_EXECUTOR_ID)
         application_context = None
-        if not external_session_id:
-            delivered_route_signature = route_signature
-        elif route_signature != delivered_route_signature:
-            application_context = {"flowpilot_task_routes": route_context_text}
-            delivered_route_signature = route_signature
         if dispatch and rounds == 1:
-            application_context = {**(application_context or {}), "flowpilot_dispatch": dispatch}
+            application_context = {"flowpilot_dispatch": dispatch}
         if rounds == 1 and current_image_events:
             for image_event in current_image_events:
                 _record_harness_event(connect, image_event)
@@ -8520,9 +8403,8 @@ def _run_codex_cli_main_loop(
         "external_session_id": external_session_id,
         "external_turn_id": last_turn_id,
         "tool_rounds": rounds,
-        "tools_enabled": True,
+        "tools_enabled": bool(tool_specs),
         "delegated_task_ids": list(turn_state["task_ids"]),
-        "route_context_signature": delivered_route_signature,
         "usage": {},
     }
     with connect() as conn:
@@ -8718,9 +8600,12 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                     else ""
                 )
                 if harness.cli_supports_mcp(base_cli_id) and database:
-                    mcp_cfg_path, extra_args = harness.create_mcp_config(
-                        base_cli_id, str(database), agent_id, message_id,
-                    )
+                    try:
+                        mcp_cfg_path, extra_args = harness.create_mcp_config(
+                            base_cli_id, str(database), agent_id, message_id,
+                        )
+                    except Exception:
+                        mcp_cfg_path, extra_args = None, None
                 external_tools = bool(extra_args)
                 if external_tools:
                     with _ACTIVE_SUBTASKS_LOCK:
