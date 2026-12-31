@@ -1,11 +1,11 @@
 FlowPilot | Third-party notices
 
 The Windows archive includes the Python runtime and installed dependencies.
-See app/runtime/LICENSE.txt and the individual distribution license files
-under app/runtime/Lib/site-packages. The WebView2 SDK redistribution notice
-is in app/desktop/lib/LICENSE.txt.
-Glisse: app/frontend/dist/vendor/glisse-LICENSE.txt
-Inter: app/frontend/dist/fonts/Inter-LICENSE.txt
+See .venv/Scripts/LICENSE.txt and the individual distribution license files
+under .venv/Scripts/Lib/site-packages. The WebView2 SDK redistribution notice
+is in desktop/lib/LICENSE.txt.
+Glisse: frontend/dist/vendor/glisse-LICENSE.txt
+Inter: frontend/dist/fonts/Inter-LICENSE.txt
 
 Front-end dependency notices
 The following notices are included for the compiled UI and its dependency

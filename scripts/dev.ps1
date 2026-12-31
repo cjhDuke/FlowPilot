@@ -126,7 +126,7 @@ if ($UiMotionSamples) {
 }
 if ($CollabSamples) {
     $env:FLOWPILOT_GITHUB_AUTO_SYNC = "0"
-    Write-Host "协作工作台验收样例：待办 / 待合并 / 失败 / 冲突 / 已完成 / 空闲（独立数据库）" -ForegroundColor Magenta
+    Write-Host "协作工作台验收样例：状态筛选会话 + 独立 Worktree 执行事实（独立数据库）" -ForegroundColor Magenta
     & $python -I -B -X utf8 (Join-Path $PSScriptRoot 'collab_samples.py') --seed $dbPath
     if ($LASTEXITCODE) { throw 'Could not initialize isolated collaboration workbench samples.' }
 }

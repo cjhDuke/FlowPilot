@@ -70,6 +70,10 @@ def test_non_codex_conflict_stream_and_readonly_selection(invoke):
 @pytest.mark.parametrize("event", [
     {"type": "error", "severity": "warning", "message": "optional feature unavailable"},
     {"type": "error", "message": "[WARN] Configuration warning: old setting"},
+    {
+        "type": "error",
+        "message": "Reconnecting... 2/5 (workspace routing discovery timed out)",
+    },
 ])
 def test_nonfatal_diagnostics_require_successful_turn(invoke, event):
     assert invoke(event, MESSAGE, {"type": "turn.completed"})[0].ok

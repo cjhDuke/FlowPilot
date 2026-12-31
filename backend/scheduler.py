@@ -158,10 +158,31 @@ class WorkbenchScheduler:
         init_scheduler_tables(db_path)
         self.reconcile_on_startup()
 
+    def wait_idle(self, timeout: float = 5.0) -> bool:
+        deadline = time.time() + max(0.0, timeout)
+        while time.time() < deadline:
+            with self._lock:
+                if not self._active_workers:
+                    return True
+            time.sleep(0.05)
+        with self._lock:
+            return not self._active_workers
+
     def add_terminal_listener(self, listener: Callable[[dict], None]):
         with self._lock:
             if listener not in self._terminal_listeners:
                 self._terminal_listeners.append(listener)
+
+    def register_runner_resolver(
+        self,
+        kind: str,
+        resolver: Callable[[dict], Callable[[], None] | None],
+    ):
+        """Recreate a persisted queued runner after a service restart."""
+        if not kind or not callable(resolver):
+            return
+        with self._lock:
+            self._runner_resolvers[str(kind)] = resolver
 
     def set_terminal_callback(self, callback: Callable[..., None] | None):
         with self._lock:
@@ -861,7 +882,7 @@ class WorkbenchScheduler:
                             WHERE id=? AND status NOT IN (
                                 'completed','failed','timeout','cancelled',
                                 'stopped_dispatch','interrupted','uncertain',
-                                'cancel_uncertain'
+                                'cancel_uncertain','queued'
                             )
                             """,
                             (interrupted_error, now_str, row["id"]),

@@ -22,10 +22,10 @@ test('设置弹窗分为内置模型与密钥和高级设置', async () => {
   assert.match(settings, /label:\s*'高级设置'/)
   assert.match(settings, /SegmentedControl/)
   assert.match(settings, /\/scheduler\/config/)
-  assert.match(settings, /\/main-agent-rules\/settings/)
   assert.match(settings, /全局调度并发上限/)
-  assert.match(settings, /子任务执行并发/)
-  assert.match(settings, /未完成子任务上限/)
+  assert.doesNotMatch(settings, /\/main-agent-rules\/settings/)
+  assert.doesNotMatch(settings, /子任务执行并发/)
+  assert.doesNotMatch(settings, /未完成子任务上限/)
   assert.doesNotMatch(settings, /通用与专业模式|专业模式|首页文档处理模式|代码任务默认执行引擎/)
 })
 

@@ -60,9 +60,15 @@ export function conflictProgress(session, now = Date.now()) {
   return last?.title || '正在处理冲突'
 }
 
+export function conflictWatching(batch) {
+  return Boolean(batch?.watch_new_prs)
+    && ['watching', 'waiting_acceptance', 'failed'].includes(batch.status)
+    && (!batch.agent_session_id || !batch.publish_state || batch.publish_state === 'pending')
+}
+
 export function conflictLive(session) {
   if (!session || session.archived) return false
-  return ['queued', 'running', 'awaiting_acceptance', 'failed', 'paused', 'cancelling']
+  return conflictWatching(session.batch) || ['queued', 'running', 'awaiting_acceptance', 'failed', 'paused', 'cancelling']
     .includes(session.status)
     || ['processing', 'waiting_acceptance', 'failed', 'paused']
       .includes(session.batch?.status)
@@ -70,7 +76,7 @@ export function conflictLive(session) {
 
 export function conflictReviewable(session) {
   const batch = session.batch
-  return session.status === 'awaiting_acceptance'
+  return !batch?.agent_session_id && session.status === 'awaiting_acceptance'
     && !['merged', 'closed'].includes(session.pr_state)
     && (!batch || (batch.merge_mode !== 'auto' && batch.status === 'waiting_acceptance'
       && (!batch.current_session_id || batch.current_session_id === session.id)))
@@ -78,6 +84,29 @@ export function conflictReviewable(session) {
 
 export function conflictReviewQueue(sessions) {
   return sessions.filter(session => !session.archived && conflictReviewable(session))
+}
+
+// Members of a single-Agent batch are evidence rows, not independent sessions.
+export function conflictBatchRepresentatives(sessions) {
+  const groups = new Map()
+  const result = []
+  for (const session of sessions) {
+    const owner = session.batch?.agent_session_id
+    if (!owner) { result.push(session); continue }
+    if (!groups.has(owner)) {
+      groups.set(owner, result.length)
+      result.push(session)
+    } else if (session.id === owner) {
+      result[groups.get(owner)] = session
+    }
+  }
+  return result
+}
+
+export function conflictBatchReviewQueue(sessions) {
+  return conflictBatchRepresentatives(sessions.filter(session => !session.archived
+    && session.batch?.agent_session_id && session.batch.status === 'waiting_acceptance'
+    && (!session.batch.publish_state || session.batch.publish_state === 'pending')))
 }
 
 export function createConflictFeedback(React, {Button}, request) {
@@ -111,10 +140,12 @@ export function createConflictFeedback(React, {Button}, request) {
     useEffect(() => {
       refresh()
     }, [open, refresh])
-    const active = sessions.some(session => conflictRunning(session.status) || session.batch?.status === 'processing')
+    const active = sessions.some(session => !session.archived
+      && (conflictRunning(session.status) || session.batch?.status === 'processing'))
+    const watching = sessions.some(session => !session.archived && conflictWatching(session.batch))
     const live = sessions.some(conflictLive)
     useEffect(() => {
-      if (!live || (!open && !active)) return
+      if (!live || (!open && !active && !watching)) return
       let timer
       let connected = true
       const poll = async () => {
@@ -123,28 +154,31 @@ export function createConflictFeedback(React, {Button}, request) {
       }
       timer = setTimeout(poll, active ? 1500 : 3000)
       return () => { connected = false; clearTimeout(timer) }
-    }, [open, active, live, refresh])
+    }, [open, active, watching, live, refresh])
     return {sessions, refresh, remove, problem}
   }
 
   function ReviewNotice({sessions = [], onOpen, hidden = false}) {
-    const pending = conflictReviewQueue(sessions)
+    const pending = [...conflictBatchReviewQueue(sessions), ...conflictReviewQueue(sessions)]
     const first = pending[0]
-    const issue = sessions.find(item => !item.archived && item.batch?.current_session_id === item.id
-      && ['paused', 'failed'].includes(item.batch.status))
+    const issue = conflictBatchRepresentatives(sessions.filter(item => !item.archived))
+      .find(item => item.batch && (item.batch.agent_session_id || item.batch.current_session_id === item.id)
+        && ['paused', 'failed'].includes(item.batch.status))
     const items = []
     if (issue) items.push({
       key: `issue:${issue.id}:${issue.batch?.status || ''}`,
       tone: 'error',
-      id: issue.id,
-      label: `PR #${issue.pr_number} 批次待处理 · 查看原因`,
+      id: issue.batch.agent_session_id || issue.id,
+      label: issue.batch.agent_session_id ? '冲突批次待处理 · 查看原因'
+        : `PR #${issue.pr_number} 批次待处理 · 查看原因`,
     })
     if (first) items.push({
       key: `review:${pending.map(item => `${item.id}:${item.status}`).join('|')}`,
       tone: 'busy',
-      id: first.id,
-      label: pending.length > 1 ? `${pending.length} 条冲突处理待验收 · 查看结果`
-        : first.source_kind === 'local_worktree' ? `本机 ${first.requirement_title} 待验收 · 查看结果`
+      id: first.batch?.agent_session_id || first.id,
+      label: pending.length > 1 ? `${pending.length} 项冲突处理待验收 · 查看结果`
+        : first.batch?.agent_session_id ? '冲突批次待整批验收 · 查看结果'
+          : first.source_kind === 'local_worktree' ? `本机 ${first.requirement_title} 待验收 · 查看结果`
           : `PR #${first.delivery_pr_number || first.pr_number} 待验收 · 查看结果`,
     })
     const signature = items.map(item => item.key).join('|')

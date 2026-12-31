@@ -3,7 +3,7 @@ import {
   conflictRunning as running,
   createConflictChat,
   conflictReviewable,
-  conflictReviewQueue,
+  conflictReviewQueue, conflictBatchReviewQueue, conflictBatchRepresentatives, conflictWatching,
 } from './conflict-chat.js'
 import {
   createConflictTestTriage,
@@ -76,22 +76,10 @@ export function conflictSessionOrder(sessions) {
 
 export function conflictBulkDeleteBlocked(session) {
   if (!session) return false
+  if (session.batch?.agent_session_id) return true
   return ['queued', 'running', 'processing', 'cancelling'].includes(session.status)
     || (session.batch?.status === 'processing'
       && session.batch.current_session_id === session.id)
-}
-
-export function conflictCanPrioritize(session) {
-  if (!session || session.archived) return false
-  const batch = session.batch || {}
-  const batchId = String(batch.id || session.batch_id || '')
-  if (!batchId || ['terminated', 'completed'].includes(String(batch.status || ''))) return false
-  if (session.source_kind && session.source_kind !== 'github_pr') return false
-  if (String(session.id || '') === String(batch.current_session_id || '')) return false
-  if (!['ready', 'queued'].includes(String(session.status || ''))) return false
-  if (Number(session.turn_claimed || 0) || Number(session.batch_priority || 0)) return false
-  if (session.pr_state === 'merged' || session.repo_lock_oid || Number(session.repo_lock_held || 0)) return false
-  return true
 }
 
 export function conflictStatusLabel(status) {
@@ -152,6 +140,9 @@ function activePhase(session) {
 }
 
 export function conflictBatchStatusLabel(status, batch, session, merging = false) {
+  if (batch?.agent_session_id) return ({
+    waiting_acceptance: '待整批验收', processing: '整批处理中', completed: '整批已发布',
+  })[batch.status] || conflictStatusLabel(batch.status)
   if (mergedPR(session) || ['merged', 'merged_cleaned'].includes(status)) return '已合并'
   if (['skipped', 'cancelled', 'terminated', 'completed'].includes(status)) return conflictStatusLabel(status)
   const waiting = conflictWaitingLabel(session || {status})
@@ -256,7 +247,7 @@ export function conflictLockLabel(value) {
   return value?.waiting_reason || '未持有仓库锁'
 }
 
-const modes = {manual: '逐条人工验收', auto: '自动合并'}
+const modes = {manual: '整批人工验收（单 Agent 隔离集成）', auto: '自动合并（兼容）'}
 
 export function conflictInstructionPulls(instruction, pulls) {
   const eligible = pulls.filter(pull => !pull.draft && pull.state === 'open'
@@ -437,6 +428,12 @@ export function conflictPrMergeReady(session, prDialog) {
   return conflictReviewable(session)
 }
 
+export function conflictBatchLive(owner) {
+  return owner?.publish?.status === 'publishing' && owner?.batch?.status !== 'failed'
+    || ['processing', 'queued'].includes(owner?.batch?.status)
+    || conflictWatching(owner?.batch)
+}
+
 export function createConflictAgent(React, glass, Choice, request, githubRequest) {
   const h = React.createElement
   const {useEffect, useRef, useState} = React
@@ -497,7 +494,6 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
     const [repoLockActor, setRepoLockActor] = useState('')
     const [repoLockReason, setRepoLockReason] = useState('')
     const [batchBusy, setBatchBusy] = useState(false)
-    const [mergeMode, setMergeMode] = useState('manual')
     const [watchNewPrs, setWatchNewPrs] = useState(false)
     const [pending, setPending] = useState(null)
     const [pollError, setPollError] = useState('')
@@ -507,6 +503,10 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
     const pullsCollapse = useJellyCollapse(React, openPanel === 'pulls')
     const repoLockCollapse = useJellyCollapse(React, openPanel === 'repoLock')
     const archivedCollapse = useJellyCollapse(React, showArchived)
+    const [batchDetail, setBatchDetail] = useState(null)
+    const [agentDetail, setAgentDetail] = useState(null)
+    const [batchReturnText, setBatchReturnText] = useState('')
+    const [batchActionBusy, setBatchActionBusy] = useState(false)
     const [prDialog, setPrDialog] = useState(null)
     const [prStatus, setPrStatus] = useState(null)
     const prLoad = useRef(0)
@@ -557,21 +557,37 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
     const currentProvider = conflictProviderForCli(config.providers, currentCli, provider)
     const providerRequest = conflictProviderRequest(currentCli, currentProvider)
 
+    const fetchSessionRecord = async id => {
+      const value = packSession(await request(
+        `/conflict-agents/sessions/${encodeURIComponent(id)}`
+      ))
+      const agentId = value.batch?.agent_session_id || ''
+      if (!agentId) return {value, batchDetail: null, agentDetail: null}
+      const [owner, agent] = await Promise.all([
+        request(`/conflict-agents/batches/${encodeURIComponent(value.batch.id)}`),
+        request(`/conflict-agents/sessions/${encodeURIComponent(agentId)}`),
+      ])
+      return {value, batchDetail: owner, agentDetail: packSession(agent)}
+    }
+
     const load = async (id, reveal = false, followBatch = false) => {
       const version = ++selection.current
       loading.current = version
       setPollError('')
       setError('')
       try {
-        const value = packSession(await request(
-          `/conflict-agents/sessions/${encodeURIComponent(id)}`
-        ))
+        const loaded = await fetchSessionRecord(id)
+        const {value, batchDetail: owner, agentDetail: agent} = loaded
         if (version !== selection.current) return
         const next = value.batch?.current_session_id
-        if (followBatch && next && next !== value.id) return load(next, reveal)
+        if (followBatch && !value.batch?.agent_session_id && next && next !== value.id) {
+          return load(next, reveal)
+        }
         revealResult.current = reveal
         setMode(value.source_kind === 'local_worktree' ? 'local' : 'remote')
         setDetail(value)
+        setBatchDetail(owner)
+        setAgentDetail(agent)
         setPicker(prev => prev?.batchId === value.batch?.id ? prev : null)
         setSelectedId(value.id)
         setPanel('')
@@ -614,7 +630,6 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       setSelectedPulls([])
       setBatchInstruction('')
       setBatchCleanup(null)
-      setMergeMode('manual')
       setWatchNewPrs(false)
       setPullError('')
       setPullBusy(false)
@@ -806,7 +821,8 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
     const batch = detail?.batch
     const listed = sessions.find(item => item.id === selectedId)
     const processing = batch?.status === 'processing'
-    const watching = conflictLive(detail) || conflictLive(listed)
+    const watching = batchDetail ? conflictBatchLive(batchDetail)
+      : conflictLive(detail) || conflictLive(agentDetail) || conflictLive(listed)
     useEffect(() => {
       if (!selectedId || !watching || batchBusy || merging || busy) return
       let live = true
@@ -819,14 +835,15 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
         }
         const version = selection.current
         try {
-          let value = packSession(await request(
-            `/conflict-agents/sessions/${encodeURIComponent(selectedId)}`
-          ))
+          let loaded = await fetchSessionRecord(selectedId)
+          let value = loaded.value
           if (!live) return
           const next = value.batch?.current_session_id
-          if (version === selection.current && next && next !== selectedId
+          if (version === selection.current && !value.batch?.agent_session_id
+            && next && next !== selectedId
             && batch?.current_session_id === selectedId) {
-            value = packSession(await request(`/conflict-agents/sessions/${encodeURIComponent(next)}`))
+            loaded = await fetchSessionRecord(next)
+            value = loaded.value
           }
           if (live && version === selection.current) {
             setPollError('')
@@ -837,8 +854,11 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
               setReason('')
             }
             setDetail(value)
+            setBatchDetail(loaded.batchDetail)
+            if (loaded.batchDetail?.publish?.status === 'published') setError('')
+            setAgentDetail(loaded.agentDetail)
             delay = running(value.status) || value.batch?.status === 'processing' ? 1500 : 3000
-            const done = !conflictLive(value)
+            const done = loaded.batchDetail ? !conflictBatchLive(loaded.batchDetail) : !conflictLive(value)
             if (done || value.id !== selectedId) {
               await refresh()
               if (value.batch && pulls.length) await refreshPulls()
@@ -936,10 +956,6 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       const fromInstruction = !selectedPulls.length && !!instruction
       if (current || !pullRepo || currentRepo.current !== pullRepo
         || (!selectedPulls.length && !watchNewPrs && !fromInstruction) || batchBusy || pullBusy) return
-      if (!autoTest || !autoPush) {
-        setError('批量处理前请开启自动测试与自动提交推送。')
-        return
-      }
       const version = selection.current
       setBatchBusy(true)
       setError('')
@@ -954,13 +970,12 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
           expectedHeads = Object.fromEntries(planned.map(pull => [pull.number, pull.head.sha]))
           const scope = ordered.map(number => '#' + number).join(' → ')
           if (!await confirm({
-            title: `${modes[mergeMode]} · ${planned.length} 条 PR`,
+            title: `${modes.manual} · ${planned.length} 条 PR`,
             message: `${data.repository?.full_name || pullRepo} → main\n${scope}\n`
-              + '将按顺序处理冲突、验证并按需提交推送。'
-              + (mergeMode === 'auto' ? '满足条件时自动合并。' : '每条都等你验收后再合并。')
-              + (cleanupEnabled ? '合并、跳过或终止后清理空闲 PR 工作树。' : '保留 PR 工作树。')
+              + '将由同一个 Agent 在隔离集成分支内合并多个 PR、解决冲突并完成固定门禁。'
+              + '先在本地完成整批合并和验证。人工验收通过后才统一更新远端。'
               + (watchNewPrs ? '持续发现后续 PR 已开启。' : ''),
-            confirmLabel: mergeMode === 'auto' ? '确认自动合并' : '开始逐条处理',
+            confirmLabel: '开始整批处理',
           }) || currentRepo.current !== pullRepo || selection.current !== version) return
         }
         await save(false)
@@ -970,10 +985,10 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
           body: JSON.stringify({
             repo: pullRepo,
             pr_numbers: ordered,
-            merge_mode: mergeMode,
+            merge_mode: 'manual',
             instruction,
             expected_heads: expectedHeads,
-            auto_cleanup_worktree: cleanupEnabled,
+            auto_cleanup_worktree: false,
             cli_id: cli,
             ...providerRequest,
             model,
@@ -986,12 +1001,11 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
         setSelectedPulls([])
         setBatchInstruction('')
         setBatchCleanup(null)
-        setMergeMode('manual')
         setWatchNewPrs(false)
-        setNotice(`已创建 ${ordered.length} 条冲突处理会话 · ${modes[mergeMode]}`
+        setNotice(`已创建一个批次 · ${ordered.length} 条 PR · 同一 Agent 处理`
           + (watchNewPrs ? ' · 持续发现后续 PR' : ''))
         setTimeout(() => setNotice(''), 5000)
-        const first = result.session_id || result.batch?.current_session_id || result.sessions?.[0]?.id
+        const first = result.session_id || result.batch?.current_session_id || result.sessions?.[0]?.id || result.agent_session_id
         if (first && version === selection.current) await load(first, false, true)
         await Promise.all([refresh(), refreshPulls()])
       } catch (problem) {
@@ -1002,7 +1016,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
     }
     const appendSelectedToBatch = async () => {
       const target = batch
-      if (!canAppend || !picking || !appendNumbers.length || pullBusy || pullError || batchBusy) return
+      if (!canAppend || !picking || !appendNumbers.length || pullBusy || pullError || batchBusy || batchActionBusy) return
       const version = selection.current
       const expectedHeads = Object.fromEntries(appendNumbers.map(number => [number, picker.heads[number]]))
       setBatchBusy(true)
@@ -1022,43 +1036,13 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
         setPicker(null)
         setNotice(added
           ? `已将 ${added} 条 PR 加入当前批次${existing ? `，${existing} 条原本就在批次中` : ''}`
-            + ` · 追加顺序 ${appendNumbers.map(number => '#' + number).join(' → ')}`
+            + (target.agent_session_id ? ' · 由 Agent 决定合并顺序'
+              : ` · 追加顺序 ${appendNumbers.map(number => '#' + number).join(' → ')}`)
           : '所选 PR 已全部在当前批次中')
         setTimeout(() => setNotice(''), 5000)
         await load(selectedId)
       } catch (problem) {
         setError(problem.message)
-      } finally {
-        setBatchBusy(false)
-      }
-    }
-    const prioritizePull = async session => {
-      const target = session?.batch
-      const number = Number(session?.pr_number || 0)
-      if (!target?.id || !number || !conflictCanPrioritize(session)
-        || batchBusy || merging || busy || launching) return
-      const version = selection.current
-      setBatchBusy(true)
-      setError('')
-      try {
-        const result = await request(
-          `/conflict-agents/batches/${encodeURIComponent(target.id)}/pulls/${number}/priority`,
-          {
-            method: 'POST',
-            body: JSON.stringify({
-              expected_current_session_id: target.current_session_id || '',
-            }),
-          },
-        )
-        if (currentRepo.current !== pullRepo || version !== selection.current) return
-        setNotice(`已将 PR #${number} 设为下一个处理对象`)
-        setTimeout(() => setNotice(''), 5000)
-        await refresh()
-        if (currentRepo.current !== pullRepo || version !== selection.current) return
-        await load(result?.session_id || target.current_session_id || selectedId || session.id)
-      } catch (problem) {
-        if (version === selection.current) setError(problem.message)
-        await refresh().catch(() => {})
       } finally {
         setBatchBusy(false)
       }
@@ -1129,7 +1113,8 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
         setNotice('已取消持续发现后续 PR，后续新 PR 不会再自动加入当前批次')
         setTimeout(() => setNotice(''), 5000)
         if (version === selection.current) {
-          if (result.session_id) await load(result.session_id, false, true)
+          if (target.agent_session_id) await load(target.agent_session_id)
+          else if (result.session_id) await load(result.session_id, false, true)
           else setDetail(prev => prev ? {...prev, batch: result.batch} : prev)
         }
         await Promise.all([refresh(), refreshPulls()])
@@ -1173,6 +1158,120 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
         if (version === selection.current) setError(problem.message)
       } finally {
         setBatchBusy(false)
+      }
+    }
+    const selectedBatchOwner = batchDetail?.batch?.id || ''
+    const batchAgentId = batchDetail?.agent_session_id || agentDetail?.id || ''
+    const reloadBatchView = async (targetId = '') => {
+      const next = selectedId || targetId
+      await load(next, false, false)
+      await refresh()
+    }
+    const acceptSelectedBatch = async () => {
+      if (!selectedBatchOwner || batchActionBusy) return
+      if (!await confirm({
+        title: '整批验收通过并统一更新远端',
+        message: '确认整批验收通过？通过后才会把已验证的隔离集成分支一次性更新到远端目标分支，所有 PR 随独立 merge commit 一起生效。',
+        confirmLabel: '验收并统一更新远端',
+        cancelLabel: '再看看',
+      })) return
+      setBatchActionBusy(true)
+      setError('')
+      try {
+        const result = await request(
+          `/conflict-agents/batches/${encodeURIComponent(selectedBatchOwner)}/accept`,
+          {method: 'POST', body: JSON.stringify({method: 'merge'})},
+        )
+        setBatchDetail(result)
+        setNotice('整批验收通过，已验证的集成分支已统一更新到远端目标分支')
+        setTimeout(() => setNotice(''), 5000)
+        await reloadBatchView(batchAgentId)
+      } catch (problem) {
+        await reloadBatchView(batchAgentId)
+        setError(problem.message)
+      } finally {
+        setBatchActionBusy(false)
+      }
+    }
+    const returnSelectedBatch = async () => {
+      if (!selectedBatchOwner || batchActionBusy) return
+      const instruction = batchReturnText.trim()
+      if (!instruction) {
+        setError('请填写整批退回说明，让同一 Agent 知道需要修正什么。')
+        return
+      }
+      setBatchActionBusy(true)
+      setError('')
+      try {
+        const result = await request(
+          `/conflict-agents/batches/${encodeURIComponent(selectedBatchOwner)}/return`,
+          {method: 'POST', body: JSON.stringify({instruction})},
+        )
+        setBatchDetail(result)
+        setBatchReturnText('')
+        setNotice('已整批退回，同一 Agent 将继续处理')
+        setTimeout(() => setNotice(''), 5000)
+        await reloadBatchView(batchAgentId)
+      } catch (problem) {
+        setError(problem.message)
+      } finally {
+        setBatchActionBusy(false)
+      }
+    }
+    const controlSelectedBatch = async action => {
+      if (!selectedBatchOwner || batchActionBusy) return
+      if (action === 'terminate' && !await confirm({
+        title: '终止整个批次',
+        message: '终止整个批次？隔离集成分支和已完成提交会保留，之后可从检查点恢复。',
+        confirmLabel: '终止批次',
+        cancelLabel: '取消',
+        danger: true,
+      })) return
+      setBatchActionBusy(true)
+      setError('')
+      try {
+        const result = await request(
+          `/conflict-agents/batches/${encodeURIComponent(selectedBatchOwner)}/${action}`,
+          {method: 'POST', body: '{}'},
+        )
+        setNotice(result.batch?.publish_state === 'published' ? '已从断点完成整批发布' : `批次已${action === 'pause' ? '暂停' : action === 'resume' ? '恢复' : action === 'retry' ? '重新排队' : '终止'}`)
+        setTimeout(() => setNotice(''), 5000)
+        await reloadBatchView(result.session_id || batchAgentId)
+      } catch (problem) {
+        setError(problem.message)
+      } finally {
+        setBatchActionBusy(false)
+      }
+    }
+    const runBatchAgent = async () => {
+      const id = batchAgentId
+      const instruction = (drafts[id] || '').trim()
+      if (!id || !instruction || batchActionBusy) return
+      setBatchActionBusy(true)
+      setError('')
+      try {
+        await request(
+          `/conflict-agents/sessions/${encodeURIComponent(id)}/run`,
+          {method: 'POST', body: JSON.stringify({instruction})},
+        )
+        setDrafts(prev => ({...prev, [id]: ''}))
+        await reloadBatchView(id)
+      } catch (problem) {
+        setError(problem.message)
+      } finally {
+        setBatchActionBusy(false)
+      }
+    }
+    const stopBatchAgent = async () => {
+      if (!batchAgentId) return
+      try {
+        await request(
+          `/conflict-agents/sessions/${encodeURIComponent(batchAgentId)}/cancel`,
+          {method: 'POST', body: '{}'},
+        )
+        await reloadBatchView(batchAgentId)
+      } catch (problem) {
+        setError(problem.message)
       }
     }
     const run = async () => {
@@ -1479,7 +1578,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
         : current.filter(item => item !== id))
     }
     const visibleBulkSessions = () => conflictSessionOrder(sessions)
-      .filter(session => !session.archived || showArchived)
+      .filter(session => !session.batch?.agent_session_id && (!session.archived || showArchived))
     const toggleAllBulkSessions = checked => {
       const ids = visibleBulkSessions()
         .filter(session => !conflictBulkDeleteBlocked(session))
@@ -1740,8 +1839,9 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
           {value: null, label: '手动输入模型名…'},
         ], model, value => value === null ? setManual(true) : setModel(value))
     const canAccept = detail && conflictReviewable(detail)
-    const pendingReview = conflictReviewQueue(sessions).find(item => item.id !== selectedId
-      && (!pullRepo || !item.repo_root || item.repo_root === pullRepo))
+    const pendingReview = [...conflictBatchReviewQueue(sessions), ...conflictReviewQueue(sessions)]
+      .find(item => item.id !== selectedId && (!item.batch?.agent_session_id || item.batch.id !== batch?.id)
+        && (!pullRepo || !item.repo_root || item.repo_root === pullRepo))
     const prTarget = conflictPrDetailTarget(detail)
     const prDialogMatchesSession = Boolean(
       prDialog && prTarget && prDialog.number === prTarget.number
@@ -1749,6 +1849,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
     const prMergeEnabled = conflictPrMergeReady(detail, prDialog)
     const prMergeDisabledReason = prMergeEnabled
       ? ''
+      : detail?.batch?.agent_session_id ? '本批次需整批验收后统一更新远端，不单独合并 PR。'
       : prDialogMatchesSession
         ? '请先完成当前冲突处理、测试和推送，再从冲突会话中验收合并。'
         : '请从对应的冲突处理会话完成测试和推送后，再验收合并。'
@@ -1786,13 +1887,17 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
     const diagnostic = batch?.last_error || (!other && (detail?.last_error || currentRow?.last_error))
     const failureReason = detail?.last_error || currentRow?.last_error || ''
     const repoKey = conflictRepoKey(pullRepo)
-    const activeBatch = sessions.find(item =>
-      repoKey && conflictRepoKey(item.repo_root) === repoKey && item.batch && actions[item.batch.status]
-      && item.batch.status !== 'terminated' && item.batch.current_session_id === item.id
+    const activeBatchState = target => target && target.status !== 'terminated'
+      && (actions[target.status] || (target.agent_session_id && target.status === 'queued'))
+    const activeBatch = conflictBatchRepresentatives(sessions.filter(item => !item.archived)).find(item =>
+      repoKey && conflictRepoKey(item.repo_root) === repoKey && activeBatchState(item.batch)
+      && (item.batch.agent_session_id || item.batch.current_session_id === item.id)
     )
-    const current = activeBatch || (batch && actions[batch.status] && batch.status !== 'terminated'
+    const current = activeBatch || (activeBatchState(batch)
       && (!detail.repo_root || conflictRepoKey(detail.repo_root) === repoKey) ? detail : null)
-    const canAppend = batch?.id && batch.status !== 'terminated' && pullRepo
+    const appendableBatch = target => target?.id && !['terminated', 'completed'].includes(target.status)
+      && (!target.agent_session_id || target.publish_state === 'pending')
+    const canAppend = appendableBatch(batch) && pullRepo
       && repoKey && (!detail.repo_root || conflictRepoKey(detail.repo_root) === repoKey)
       && (!current || current.batch.id === batch.id)
     const picking = canAppend && picker && picker.batchId === batch.id && picker.repo === pullRepo
@@ -1816,28 +1921,33 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
     }
     const openCurrentPicker = async () => {
       const target = current
-      if (!target?.batch?.id) return
+      if (!appendableBatch(target?.batch)) return
       setPanel('')
       setSelectedPulls([])
       setPicker({batchId: target.batch.id, repo: pullRepo, heads: {}})
-      if (selectedId !== target.id || !batch || batch.id !== target.batch.id) await load(target.id)
+      if (!batch || batch.id !== target.batch.id) await load(target.batch.agent_session_id || target.id)
       return refreshPulls()
     }
     useEffect(() => {
       if (current?.batch?.id) setSelectedPulls([])
     }, [current?.batch?.id])
-    const issue = sessions.find(item => !item.archived && item.batch && item.batch.id !== batch?.id
-      && item.batch.current_session_id === item.id && ['failed', 'paused'].includes(item.batch.status))
+    const issue = conflictBatchRepresentatives(sessions.filter(item => !item.archived))
+      .find(item => item.batch && item.batch.id !== batch?.id
+        && (item.batch.agent_session_id || item.batch.current_session_id === item.id)
+        && ['failed', 'paused'].includes(item.batch.status))
     const prWorktree = conflictWorktreeState(detail)
     const integration = detail?.integration
     const integrationPath = String(integration?.worktree_path || '')
     const integrationHead = String(integration?.head_sha || '').slice(0, 12)
     const orderedSessions = conflictSessionOrder(sessions)
-    const activeSessions = orderedSessions.filter(session => !session.archived)
-    const executingSessions = activeSessions.filter(item => item.status === 'running'
-      || (item.batch?.status === 'processing' && item.batch.current_session_id === item.id))
-    const archivedSessions = orderedSessions.filter(session => session.archived)
-    const visibleSessions = orderedSessions.filter(session => !session.archived || showArchived)
+    const activeSessions = conflictBatchRepresentatives(orderedSessions.filter(session => !session.archived))
+    const executingSessions = activeSessions.filter(item => item.batch?.agent_session_id
+      ? item.batch.status === 'processing'
+      : item.status === 'running' || (item.batch?.status === 'processing' && item.batch.current_session_id === item.id))
+    const activeOwners = new Set(activeSessions.map(item => item.batch?.agent_session_id).filter(Boolean))
+    const archivedSessions = conflictBatchRepresentatives(orderedSessions.filter(session =>
+      session.archived && !activeOwners.has(session.batch?.agent_session_id)))
+    const visibleSessions = visibleBulkSessions()
     const bulkManageableSessions = visibleSessions.filter(session => !conflictBulkDeleteBlocked(session))
     const bulkSelectedSessions = visibleSessions.filter(session => bulkSelected.includes(session.id))
     const bulkAllSelected = bulkManageableSessions.length > 0
@@ -1873,12 +1983,19 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       setInfoPanel('auto')
     }, [autoInfoKey, infoAutoKey])
     const renderSessionRow = (session, archived = false) => {
+      if (session.batch?.agent_session_id) {
+        const members = sessions.filter(item => item.batch?.id === session.batch.id && item.pr_number)
+        return h('button', {
+          type: 'button', key: session.batch.id,
+          className: 'ca-session-main' + (batch?.id === session.batch.id ? ' active' : ''),
+          onClick: () => load(session.batch.agent_session_id),
+        },
+          h('strong', null, '批次 · ' + (members.map(item => '#' + item.pr_number).join('、') || '持续发现中')),
+          h('span', {className: 'ca-session-meta'}, conflictBatchStatusLabel(session.status, session.batch, session)),
+          h('small', null, session.batch.integration_branch || '等待创建集成分支'))
+      }
       const worktree = conflictWorktreeState(session)
       const blocked = conflictBulkDeleteBlocked(session)
-      const canPrioritize = conflictCanPrioritize(session)
-      const prioritized = Number(session.batch_priority || 0) > 0
-        && !['terminated', 'completed'].includes(String(session.batch?.status || ''))
-        && session.id !== session.batch?.current_session_id
       const statusClass = mergedPR(session) ? 'merged' : session.status
       const batchStatus = session.batch?.current_session_id === session.id
         && !!actions[session.batch.status]
@@ -1909,10 +2026,6 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
         },
           h('strong', null, conflictSessionTitle(session)),
           h('span', {className: 'ca-session-meta'},
-            prioritized && h('span', {
-              className: 'ca-session-next',
-              title: '当前 PR 完成后将优先处理此 PR',
-            }, '下一个'),
             session.batch_total > 1 && h('span', {className: 'ca-session-batch'},
               `批次 ${session.batch_position || '?'} / ${session.batch_total}`),
             h('small', {className: 'ca-state-' + statusClass},
@@ -1927,24 +2040,164 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
             h('span', {className: 'ca-session-worktree-label'}, local ? '候选工作树' : 'PR 工作树'),
             h('code', null, session.worktree_path && !session.worktree_deleted && (!local || session.local_base)
               ? conflictPathHint(session.worktree_path)
-              : worktree.label))),
-        canPrioritize && h(Button, {
-          type: 'button',
-          size: 'sm',
-          className: 'ca-session-next-action',
-          title: `将 PR #${session.pr_number} 设为下一个处理对象`,
-          disabled: batchBusy || merging || busy || launching || !!pendingAction,
-          onClick: () => prioritizePull(session),
-        }, '设为下一个'))
+              : worktree.label))))
+    }
+
+    const activeBatchDetail = batchDetail && detail
+      && batchDetail.batch?.id === detail.batch?.id && detail.batch?.agent_session_id
+      ? batchDetail : null
+    const renderBatchDetail = owner => {
+      const stateLabels = {
+        processing: '处理中', waiting_acceptance: '待整批验收',
+        completed: '已完成并统一发布', failed: '失败待处理',
+        paused: '已暂停', terminated: '已终止', queued: '排队中',
+        watching: '持续发现中',
+      }
+      const batchState = owner.batch || {}
+      const verification = owner.verification || {}
+      const rows = owner.batch_summary || []
+      const integration = owner.integration || {}
+      const publish = owner.publish || {}
+      const agent = agentDetail || owner.agent_session
+        || {id: owner.agent_session_id || '', batch: batchState, messages: [], events: []}
+      const triageReport = verification.has_data && (verification.tests || []).length
+        ? {
+            ...verification,
+            planned: Number.isInteger(verification.total) ? verification.total : verification.tests.length,
+            selection_source: 'fixed_gate',
+            selection_scope: 'full',
+            base: verification.base && verification.base !== '暂无' ? verification.base : '',
+            tests: verification.tests.map(test => ({
+              ...test, required: true, selection_reason: '固定交付门禁',
+            })),
+          }
+        : null
+      const canAcceptBatch = batchState.status === 'waiting_acceptance'
+        && verification.status === 'passed' && !batchActionBusy
+      const publishing = publish.status === 'publishing' && batchState.status !== 'failed'
+      const publishedHead = publish.head || batchState.published_head || ''
+      return h('article', {
+        className: 'ca-detail ca-batch-detail', ref: detailPane, tabIndex: -1,
+        'aria-busy': batchActionBusy,
+      },
+        h('div', {className: 'ca-summary'},
+          h('div', {className: 'ca-title'},
+            h('strong', null, `单 Agent 冲突批次 · ${publishing ? '已验收，正在发布' : stateLabels[batchState.status] || batchState.status || '暂无'}`),
+            h('span', null, `共 ${rows.length} 个 PR`)),
+          h('p', null, `目标基线：${integration.target_baseline || batchState.integration_base || '暂无'}`),
+          h('p', null, `隔离集成分支：${integration.branch || batchState.integration_branch || '暂无'}`),
+          h('p', null, `批次集成工作树：${integration.worktree_path || batchState.integration_worktree_path || '暂无'}`),
+          h('p', null, `验证状态：${verification.has_data ? (verification.status || '暂无') : '暂无'} · ${verification.summary || '暂无'}`),
+          h('p', null, `远端发布状态：${publish.status || batchState.publish_state || '暂无'}`
+            + `${publishedHead ? ' · ' + publishedHead.slice(0, 12) : ''}`),
+          batchState.last_error && h('p', {className: 'ca-error', role: 'alert'}, batchState.last_error)),
+        h('div', {className: 'ca-actions'},
+          ['processing', 'queued', 'watching'].includes(batchState.status) && h(Button, {
+            type: 'button', size: 'sm', disabled: batchActionBusy,
+            onClick: () => controlSelectedBatch('pause'),
+          }, '暂停整批'),
+          ['paused', 'terminated'].includes(batchState.status) && h(Button, {
+            type: 'button', size: 'sm', disabled: batchActionBusy,
+            onClick: () => controlSelectedBatch('resume'),
+          }, '恢复整批'),
+          batchState.status === 'failed' && h(Button, {
+            type: 'button', size: 'sm', disabled: batchActionBusy,
+            onClick: () => controlSelectedBatch('retry'),
+          }, ['partial', 'publishing', 'failed'].includes(publish.status) && batchState.verification_status === 'passed'
+            ? '继续已批准的发布' : '从断点继续'),
+          Boolean(batchState.watch_new_prs) && !publishing && !['completed', 'terminated'].includes(batchState.status) && h(Button, {
+            type: 'button', size: 'sm', disabled: batchBusy || batchActionBusy,
+            onClick: stopWatching,
+          }, '取消持续发现'),
+          !publishing && !['completed', 'terminated'].includes(batchState.status) && h(Button, {
+            type: 'button', size: 'sm', disabled: batchActionBusy,
+            onClick: () => controlSelectedBatch('terminate'),
+          }, '终止整批')),
+        batchState.status === 'waiting_acceptance' && verification.status === 'passed'
+          && (!publish.status || publish.status === 'pending')
+          && h('section', {className: 'ca-review', 'aria-label': '整批人工验收'},
+          h('div', {className: 'ca-review-head'},
+            h('div', null,
+              h('strong', {role: 'status'}, '整批人工验收'),
+              h('small', null, '验收前不会更新远端；通过后全部 PR 随已验证的集成分支统一更新到目标分支。'))),
+          h(Button, {
+            type: 'button', size: 'sm', variant: 'filled',
+            disabled: !canAcceptBatch,
+            onClick: acceptSelectedBatch,
+          }, '整批验收通过并统一更新远端'),
+          h('textarea', {
+            'aria-label': '整批退回说明', placeholder: '填写整批退回说明，由同一 Agent 继续处理',
+            value: batchReturnText,
+            onChange: event => setBatchReturnText(event.target.value),
+          }),
+          h(Button, {
+            type: 'button', size: 'sm',
+            disabled: batchActionBusy
+              || !['waiting_acceptance', 'failed'].includes(batchState.status),
+            onClick: returnSelectedBatch,
+          }, '整批退回')),
+        h('section', {className: 'ca-batch-prs', 'aria-label': 'PR 处理结果'},
+          h('h3', null, `PR 处理结果（${rows.length}）`),
+          rows.length ? rows.map(row => h('div', {
+            key: row.pr_number || row.id, className: 'ca-batch-pr',
+          },
+            h('strong', null, `PR #${row.pr_number ?? '暂无'} · ${row.pr_title || row.requirement_title || '暂无标题'}`),
+            h('p', null, `处理结果：${row.lifecycle_label || row.status || '暂无'}`),
+            h('p', null, `改动文件：${(row.changed_files || []).length ? row.changed_files.join('、') : '暂无'}`),
+            h('p', null, `冲突文件：${(row.conflict_files || []).length ? row.conflict_files.join('、') : '暂无'}`),
+            h('p', null, `冲突处理：${row.conflict_resolved ? '已在本地解决'
+              : ((row.conflict_files || []).length ? '暂无' : '无冲突记录')}`),
+            h('p', null, `merge commit：${row.merge_commit || '暂无'}`),
+            h('p', null, `提交关系：${(row.merge_parents || []).length ? row.merge_parents.join(' ← ') : '暂无'}`),
+            h('p', null, `验证证据：${row.verification_summary || '暂无'}`
+              + `${row.verified_tree ? ' · 目录树 ' + row.verified_tree.slice(0, 12) : ''}`))) : h('p', null, '暂无')),
+        h('section', {className: 'ca-batch-verification', 'aria-label': '批次测试进度'},
+          h('h3', null, '批次固定门禁与测试进度'),
+          verification.has_data && verification.status === 'testing' && !verification.planned_cases
+            && h('progress', {'aria-label': '正在统计最终测试进度'}),
+          verification.has_data && Number(verification.planned_cases) > 0 && h('progress', {
+            'aria-label': '最终测试完成进度', max: verification.planned_cases,
+            value: verification.completed_cases ?? 0, style: {width: '100%'},
+          }),
+          verification.has_data && h('p', null, `已完成 ${verification.completed_cases ?? 0} 个用例`
+            + ` · 计划 ${verification.planned_cases || '暂无'}`
+            + ` · 剩余 ${verification.remaining_count ?? 0} 项`),
+          triageReport
+            ? h(ConflictTestTriage, {report: triageReport, disabled: true})
+            : h('p', null, '暂无'),
+          h('div', null, '退出记录：'),
+          (verification.exit_codes || []).length
+            ? (verification.exit_codes || []).map((item, index) => h('p', {key: index},
+              `${item.file || '暂无'} · 退出码 ${item.exit_code ?? '暂无'}`
+              + ` · ${item.exit_kind || '暂无'} · ${item.reason || '暂无'}`))
+            : h('p', null, '暂无'),
+          h('div', null, '剩余用例：'),
+          (verification.remaining_cases || []).length
+            ? h('ul', null, (verification.remaining_cases || []).map((item, index) => h('li', {key: index},
+              `${item.file || '暂无'} · ${item.case || '暂无'} · ${item.status || '暂无'} · ${item.reason || '暂无'}`)))
+            : h('p', null, '暂无')),
+        h(ConflictChat, {
+          key: agent.id || 'batch-agent',
+          session: agent,
+          draft: drafts[agent.id] || '',
+          onDraft: value => setDrafts(prev => ({...prev, [agent.id]: value})),
+          onRun: runBatchAgent,
+          onStop: ['running', 'queued'].includes(agent.status) ? stopBatchAgent : null,
+          busy: batchActionBusy,
+          blocked: batchState.status === 'completed' || publishing,
+        }))
     }
 
     return h('section', {className: 'ca-root'},
       h('header', {className: 'ca-heading'},
-        h('h1', null, '冲突合并 Agent'),
+        h('div', {className: 'ca-heading-copy'},
+          h('h1', null, '冲突合并 Agent'),
+          h('p', null, local ? '本机 Worktree 在独立候选中试合并、验证，人工验收后只更新本地目标。' : '单批次由同一个 Agent 在隔离集成分支内自主合并 PR；整批一次验收后统一更新远端。')),
         h('div', {className: 'ca-actions'},
           pendingReview && h(Button, {
-            type: 'button', size: 'sm', variant: 'filled', onClick: () => load(pendingReview.id, true),
-          }, local ? '验收 ' + pendingReview.local_source : '验收 PR #' + (pendingReview.delivery_pr_number || pendingReview.pr_number)),
+            type: 'button', size: 'sm', variant: 'filled',
+            onClick: () => load(pendingReview.batch?.agent_session_id || pendingReview.id, true),
+          }, local ? '验收 ' + pendingReview.local_source : pendingReview.batch?.agent_session_id ? '整批验收' : '验收 PR #' + (pendingReview.delivery_pr_number || pendingReview.pr_number)),
           [
             ['config', '执行器配置'],
             ...(hasSessions && !current ? [[mergePanel, '新建合并']] : []),
@@ -1983,9 +2236,10 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
       }),
       notice && h('p', {className: 'ca-notice', role: 'status'}, notice),
       issue && h('div', {className: 'ca-error', role: 'alert'},
-        `PR #${issue.pr_number} · ${conflictBatchStatusLabel(issue.batch.status, issue.batch, issue)} · `,
+        `${issue.batch.agent_session_id ? '冲突批次' : 'PR #' + issue.pr_number} · ${conflictBatchStatusLabel(issue.batch.status, issue.batch, issue)} · `,
         issue.batch.last_error || issue.last_error || conflictStatusLabel(issue.batch.status),
-        h(Button, {type: 'button', size: 'sm', onClick: () => load(issue.id)}, '查看当前 PR')),
+        h(Button, {type: 'button', size: 'sm', onClick: () => load(issue.batch.agent_session_id || issue.id)},
+          issue.batch.agent_session_id ? '查看批次' : '查看当前 PR')),
       error && h('p', {className: 'ca-error', role: 'alert'}, error),
       pollError && h('p', {className: 'ca-error', role: 'alert'}, '刷新失败，正在重试 · ', pollError),
       listError && h('p', {className: 'ca-error', role: 'alert'}, listError,
@@ -2018,7 +2272,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
             {value: '', label: '默认'},
             ...(currentCli?.reasoning_efforts || []).map(value => ({value, label: value})),
           ], effort, setEffort),
-          field(local ? '每次合并自动修复上限' : '每条 PR 自动修复上限', [...new Set([1, 2, 4, 6, 8, 12, 16, 24, 30, repairRounds])]
+          field('自动修复轮次上限', [...new Set([1, 2, 4, 6, 8, 12, 16, 24, 30, repairRounds])]
             .sort((a, b) => a - b).map(n => ({value: String(n), label: n + ' 轮'})),
             String(repairRounds), value => setRepairRounds(Number(value))),
           field('自动修复时间预算', [...new Set([15, 30, 60, 90, 120, 180, 360, 720, repairMinutes])]
@@ -2040,9 +2294,9 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
             h('button', {type: 'button', onClick: () => setClearKey(true)}, '清空 API Key')),
         h('div', {className: 'ca-config-foot'},
           local ? h('small', null, '本机模式始终运行交付检查，逐条人工验收。') : h('div', {className: 'ca-checks'}, [
-            ['自动选测改动文件', autoTest, setAutoTest],
-            ['通过后自动提交并推送', autoPush, setAutoPush],
-            ['自动清理已合并工作树', autoCleanup, setAutoCleanup],
+            ['旧会话自动测试', autoTest, setAutoTest],
+            ['旧会话自动提交并推送', autoPush, setAutoPush],
+            ['旧会话自动清理已合并工作树', autoCleanup, setAutoCleanup],
           ].map(([label, value, set]) => h('label', {key: label},
             h('input', {
               type: 'checkbox', checked: value,
@@ -2122,7 +2376,8 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
                 h('span', {className: 'ca-pull-main'},
                   h('strong', null, `PR #${pull.number} · ${pull.title || ''}`),
                   h('small', null, prHeadLabel(pull)),
-                  pull.conflict_session?.worktree_path && h('small', {
+                  pull.conflict_session?.worktree_path && !pull.conflict_session?.batch_agent_session_id
+                    && !sessions.find(item => item.id === pull.conflict_session.id)?.batch?.agent_session_id && h('small', {
                     className: 'ca-pull-worktree',
                     title: pull.conflict_session.worktree_path,
                   }, 'PR 工作树 · ', conflictPathHint(pull.conflict_session.worktree_path),
@@ -2145,23 +2400,15 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
                 }, '查看详情')))))
           : pullRepo && h('p', {className: 'ca-pull-empty'}, '点击“同步远端开放 PR”读取列表。'),
         h('div', {className: 'ca-batch-bar'},
-          h('div', {className: 'ca-mode', role: 'radiogroup', 'aria-label': '合并模式'},
-            Object.entries(modes).map(([value, label]) => h('label', {key: value},
-              h('input', {type: 'radio', name: 'merge_mode', value, checked: mergeMode === value,
-                disabled: batchBusy, onChange: () => setMergeMode(value)}), label))),
-          h('span', null, `已按勾选顺序选择 ${selectedPulls.length} 条`),
+          h('span', null, `已选择 ${selectedPulls.length} 条`),
           h('label', {className: 'ca-batch-option'},
             h('input', {type: 'checkbox', checked: watchNewPrs,
               disabled: batchBusy, onChange: event => setWatchNewPrs(event.target.checked)}),
             '持续发现后续 PR'),
-          h('label', {className: 'ca-batch-option'},
-            h('input', {type: 'checkbox', checked: cleanupEnabled,
-              disabled: batchBusy, onChange: event => setBatchCleanup(event.target.checked)}),
-            '合并、跳过或终止后清理 PR 工作树'),
           h('input', {
             className: 'ca-batch-instruction', value: batchInstruction, disabled: batchBusy,
             'aria-label': '批次补充说明', placeholder: selectedPulls.length ? '批次补充说明（可选）'
-              : '依次合并 PR 到 main，注意处理冲突',
+              : '由 Agent 自主安排合并顺序，解决冲突并验证',
             onChange: event => setBatchInstruction(event.target.value),
             onKeyDown: event => {
               if (event.key !== 'Enter' || event.nativeEvent?.isComposing || event.keyCode === 229) return
@@ -2172,14 +2419,10 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
           h(Button, {
             type: 'button', variant: 'filled',
             disabled: !pullRepo || (!selectedPulls.length && !watchNewPrs && !batchInstruction.trim())
-              || batchBusy || pullBusy || !autoTest || !autoPush,
+              || batchBusy || pullBusy,
             onClick: startBatch,
           }, batchBusy ? '处理中…' : !selectedPulls.length && batchInstruction.trim() ? '预览处理范围' : '开始批量处理')),
-        h('p', {className: 'ca-mode-hint'}, !autoTest || !autoPush
-          ? '请在执行器配置中开启自动测试和自动提交推送。'
-          : mergeMode === 'auto'
-            ? '测试通过或仅有既有失败且远端允许时，将自动合并到目标分支并继续下一条。异常时暂停。'
-            : '每条 PR 测试推送后等待人工验收，确认合并后继续下一条。'),
+        h('p', {className: 'ca-mode-hint'}, '同一 Agent 自主安排合并、测试和返工。整批在本地验证完成后，只需人工验收一次。'),
         h('p', {className: 'ca-mode-hint ca-batch-entry-hint'},
           '这里用于创建新批次；已有活动批次时，请在左侧「当前批次」点「添加 PR」追加。'))),
       !local && repoLockCollapse.present && h('div', {
@@ -2208,7 +2451,8 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
             className: 'ca-repo-lock-card' + (repoLockInfo.lost ? ' ca-warning' : ''),
           },
             h('p', {role: 'status'},
-              `PR #${repoLockInfo.pr || '?'} · ${repoLockInfo.phase || '未知阶段'} · 会话 ${repoLockInfo.session_id || '未知'}`,
+              `${sessions.some(item => item.batch?.agent_session_id === repoLockInfo.session_id)
+                ? '批次集成锁' : 'PR #' + (repoLockInfo.pr || '?')} · ${repoLockInfo.phase || '未知阶段'} · 会话 ${repoLockInfo.session_id || '未知'}`,
               h('br'),
               `获取于 ${repoLockInfo.acquired ? new Date(repoLockInfo.acquired).toLocaleString() : '未知'}`,
               ` · 最后续期 ${repoLockInfo.renewed ? new Date(repoLockInfo.renewed).toLocaleString() : '未知'}`,
@@ -2235,23 +2479,25 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
         (!!sessions.length || batch) && h('aside', {className: 'ca-sidebar'},
           current && current.batch.id !== batch?.id && h('section', {className: 'ca-progress'},
             h('strong', null, '当前批次 · ', conflictBatchStatusLabel(current.batch.status, current.batch, current)),
-            h('small', null, `PR #${current.pr_number} 属于当前批次；可继续添加其他开放 PR 到队尾。`),
+            h('small', null, current.batch.agent_session_id
+              ? '可向当前批次添加其他开放 PR，由 Agent 决定合并顺序。'
+              : `PR #${current.pr_number} 属于当前批次；可继续添加其他开放 PR 到队尾。`),
             h('div', {className: 'ca-current-batch-actions'},
-              h(Button, {
+              appendableBatch(current.batch) && h(Button, {
                 type: 'button', size: 'sm', variant: 'filled',
-                disabled: batchBusy || merging || busy || !!pendingAction
+                disabled: batchBusy || batchActionBusy || merging || busy || !!pendingAction
                   || (settling && current.batch.status !== 'paused'),
                 title: '打开当前批次并选择要追加的开放 PR',
                 onClick: openCurrentPicker,
               }, '添加 PR'),
-              h(Button, {type: 'button', size: 'sm', onClick: () => load(current.id)},
-                `打开当前批次 · PR #${current.pr_number}`))),
+              h(Button, {type: 'button', size: 'sm', onClick: () => load(current.batch.agent_session_id || current.id)},
+                current.batch.agent_session_id ? '打开当前批次' : `打开当前批次 · PR #${current.pr_number}`))),
           batch && h('section', {className: 'ca-progress', 'aria-label': '批次进度'},
             h('div', {className: 'ca-queue-heading'},
               h('strong', null, current?.batch.id === batch.id ? '当前批次' : '会话所属批次'),
               canAppend && h(Button, {
                 type: 'button', size: 'sm', variant: 'filled', 'aria-expanded': !!picking,
-                disabled: batchBusy || merging || busy || !!pendingAction || (settling && batch.status !== 'paused'),
+                disabled: batchBusy || batchActionBusy || merging || busy || !!pendingAction || (settling && batch.status !== 'paused'),
                 onClick: picking ? () => setPicker(null) : openPicker,
               }, picking ? '取消添加' : '添加 PR')),
             batch.status !== 'terminated' && (!pullRepo || (detail.repo_root
@@ -2263,7 +2509,7 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
                 h(Button, {type: 'button', size: 'sm', disabled: pullBusy || batchBusy,
                   onClick: openPicker}, pullBusy ? '同步中…' : '重新同步')),
               h('small', {className: 'ca-picker-hint'},
-                `${displayRepoName(pullRepo)} · main · 勾选开放 PR 后按编号升序追加到队尾`),
+                `${displayRepoName(pullRepo)} · main · ${batch.agent_session_id ? '勾选开放 PR 加入批次，由 Agent 决定合并顺序' : '勾选开放 PR 后按编号升序追加到队尾'}`),
               pullError && h('p', {className: 'ca-error', role: 'alert'}, pullError),
               !pullBusy && !pullError && (pulls.length
                 ? h('div', {className: 'ca-picker-list'}, pulls.map(pull => {
@@ -2280,17 +2526,18 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
                       reason && h('small', {className: 'ca-picker-reason'}, reason))
                   }))
                 : h('small', null, '暂无开放 PR')),
-              h('small', null, appendNumbers.length ? '追加顺序 · ' + appendNumbers.map(n => '#' + n).join(' → ')
-                : '可多选，按编号升序追加到队尾'),
+              h('small', null, batch.agent_session_id
+                ? (appendNumbers.length ? '已选 · ' + appendNumbers.map(n => '#' + n).join('、') : '可多选，合并顺序由 Agent 决定')
+                : appendNumbers.length ? '追加顺序 · ' + appendNumbers.map(n => '#' + n).join(' → ') : '可多选，按编号升序追加到队尾'),
               h(Button, {type: 'button', size: 'sm', variant: 'filled',
-                disabled: !appendNumbers.length || pullBusy || batchBusy || !!pullError || merging || busy || !!pendingAction,
+                disabled: !appendNumbers.length || pullBusy || batchBusy || batchActionBusy || !!pullError || merging || busy || !!pendingAction,
                 onClick: appendSelectedToBatch}, `加入当前批次（${appendNumbers.length}）`)),
-            queuedBatchRows.length > 0 && h('small', {className: 'ca-batch-queue', role: 'status'},
+            !batch.agent_session_id && queuedBatchRows.length > 0 && h('small', {className: 'ca-batch-queue', role: 'status'},
               `后续排队（${queuedBatchRows.length}） · `
               + queuedBatchRows.map(row =>
-                `PR #${row.pr_number}${Number(row.batch_priority || 0) > 0 ? '（下一个）' : ''}`
+                `PR #${row.pr_number}`
               ).join(' → ')),
-            h('div', {className: 'ca-progress-head'},
+            !batch.agent_session_id && h('div', {className: 'ca-progress-head'},
               h('strong', {role: 'status'}, modes[batch.merge_mode] || modes.manual,
                 ' · ', batch.status === 'completed' ? '批次已完成'
                   : waitingCI ? '等待 GitHub CI' : conflictBatchStatusLabel(batch.status, batch, detail, merging),
@@ -2326,10 +2573,10 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
               settling && h('small', {role: 'status'}, '等待当前操作到达安全点并释放仓库锁。'),
             processing && h('small', {role: 'status'}, pendingAction
               ? `已请求${actionNames[pendingAction]}，等待安全点生效。` : '终止会停止任务并释放锁。已发出的推送或合并需先确认结果。'),
-            needsHelp && h('p', {role: 'alert', className: 'ca-error'},
+            !batch.agent_session_id && needsHelp && h('p', {role: 'alert', className: 'ca-error'},
               waitingCI ? '等待 CI 完成 · ' : '批次待人工处理 · ', diagnostic || '请检查当前 PR 的测试结果和执行记录。')),
           h('div', {className: 'ca-sessions'},
-            h('div', {className: 'ca-session-bulk-bar'},
+            visibleSessions.length > 0 && h('div', {className: 'ca-session-bulk-bar'},
               h('div', {className: 'ca-session-bulk-head'},
                 h('label', {className: 'ca-session-select-all'},
                   h('input', {
@@ -2381,7 +2628,12 @@ export function createConflictAgent(React, glass, Choice, request, githubRequest
               : !cli ? '先点击右上角「执行器配置」选择本机 CLI，再同步并选择待处理 PR。'
               : openPanel === 'pulls' ? '选择一个远端 PR 或需求即可开始合并。'
               : '收起当前面板后即可同步并选择远端 PR。'))),
-        detail && h('article', {
+        detail?.batch?.agent_session_id
+          ? activeBatchDetail ? renderBatchDetail(activeBatchDetail)
+            : h('article', {className: 'ca-detail ca-batch-detail', role: 'status'},
+                '正在加载单 Agent 批次详情…',
+                h(Button, {type: 'button', size: 'sm', onClick: () => load(detail.batch.agent_session_id)}, '刷新批次详情'))
+          : detail && h('article', {
           className: 'ca-detail', ref: detailPane, tabIndex: -1, 'aria-busy': !!sessionPending,
         },
           h('div', {className: 'ca-summary'},

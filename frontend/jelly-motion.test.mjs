@@ -447,17 +447,16 @@ test('animateClothOpen/Close 支持 cloth、popover、drawer-right 模式与背�
     const openPromise = animateClothOpen(card, { mode: 'cloth', originRect, backdropEl: backdrop })
     assert.equal(card.calls.length, 1)
     assert.equal(card.calls[0].options.id, 'fp-sheet-open')
-    assert.equal(card.calls[0].options.duration, 560)
-    assert.equal(card.calls[0].options.easing, 'linear')
-    assert.equal(card.calls[0].frames.length, 6)
-    assert.equal(card.calls[0].frames[0].opacity, 0.12)
-    assert.equal(card.calls[0].frames[0].borderRadius, '44px')
-    assert.match(card.calls[0].frames[0].transform, /^perspective\(1200px\) translate3d\(-340px, -200px, 0\) scale\(0\.035, 0\.025\)/)
-    assert.match(card.calls[0].frames[1].transform, /scale\(0\.54, 0\.24\)/)
+    assert.equal(card.calls[0].options.duration, 220)
+    assert.equal(card.calls[0].options.easing, 'cubic-bezier(.22, 1, .36, 1)')
+    assert.equal(card.calls[0].frames.length, 2)
+    assert.equal(card.calls[0].frames[0].opacity, 0)
+    assert.equal(card.calls[0].frames[0].borderRadius, undefined)
+    assert.equal(card.calls[0].frames[0].transform, 'translate3d(0, 10px, 0) scale(0.975, 0.965)')
     assert.equal(card.calls[0].frames.at(-1).transform, 'none')
     assert.equal(backdrop.calls.length, 1)
     assert.equal(backdrop.calls[0].options.id, 'fp-backdrop-open')
-    assert.equal(backdrop.calls[0].options.duration, 300)
+    assert.equal(backdrop.calls[0].options.duration, 160)
     card.calls[0].finish()
     backdrop.calls[0].finish()
     await openPromise
@@ -465,15 +464,15 @@ test('animateClothOpen/Close 支持 cloth、popover、drawer-right 模式与背�
     const closePromise = animateClothClose(card, { mode: 'cloth', originRect, backdropEl: backdrop, fill: 'forwards' })
     assert.equal(card.calls.length, 2)
     assert.equal(card.calls[1].options.id, 'fp-sheet-close')
-    assert.equal(card.calls[1].options.duration, 385)
-    assert.equal(card.calls[1].options.easing, 'linear')
+    assert.equal(card.calls[1].options.duration, 170)
+    assert.equal(card.calls[1].options.easing, 'cubic-bezier(.4, 0, 1, 1)')
     assert.equal(card.calls[1].options.fill, 'forwards')
-    assert.equal(card.calls[1].frames.length, 5)
-    assert.match(card.calls[1].frames[2].transform, /scale\(0\.58, 0\.26\)/)
+    assert.equal(card.calls[1].frames.length, 2)
+    assert.equal(card.calls[1].frames[0].transform, 'none')
     assert.equal(card.calls[1].frames.at(-1).opacity, 0)
     assert.equal(backdrop.calls.length, 2)
     assert.equal(backdrop.calls[1].options.id, 'fp-backdrop-close')
-    assert.equal(backdrop.calls[1].options.duration, 280)
+    assert.equal(backdrop.calls[1].options.duration, 160)
     card.calls[1].finish()
     backdrop.calls[1].finish()
     await closePromise
@@ -481,29 +480,43 @@ test('animateClothOpen/Close 支持 cloth、popover、drawer-right 模式与背�
     // popover 模式
     const pop = makeSheetElement({ left: 200, top: 200, width: 220, height: 180 })
     const popOpen = animateClothOpen(pop, { mode: 'popover', originRect })
-    assert.equal(pop.calls[0].options.duration, 340)
-    assert.equal(pop.calls[0].options.easing, 'linear')
-    assert.match(pop.calls[0].frames[0].transform, /scale\(0\.22, 0\.14\)/)
+    assert.equal(pop.calls[0].options.duration, 180)
+    assert.equal(pop.calls[0].options.easing, 'cubic-bezier(.22, 1, .36, 1)')
+    assert.equal(pop.calls[0].frames.length, 2)
+    assert.equal(pop.calls[0].frames[0].transform, 'translate3d(0, 6px, 0) scale(0.97, 0.95)')
     pop.calls[0].finish()
     await popOpen
     const popClose = animateClothClose(pop, { mode: 'popover', originRect })
-    assert.equal(pop.calls[1].options.duration, 220)
-    assert.equal(pop.calls[1].options.easing, 'linear')
-    assert.match(pop.calls[1].frames.at(-1).transform, /scale\(0\.22, 0\.14\)/)
+    assert.equal(pop.calls[1].options.duration, 150)
+    assert.equal(pop.calls[1].options.easing, 'cubic-bezier(.4, 0, 1, 1)')
+    assert.equal(pop.calls[1].frames.at(-1).transform, 'translate3d(0, 4px, 0) scale(0.985, 0.975)')
     pop.calls[1].finish()
     await popClose
 
     // drawer-right 模式
     const drawer = makeSheetElement({ left: 600, top: 0, width: 400, height: 700 })
     const drawerOpen = animateClothOpen(drawer, { mode: 'drawer-right' })
-    assert.equal(drawer.calls[0].options.duration, 360)
-    assert.equal(drawer.calls[0].frames[0].transform, 'translateX(100%) scaleX(0.92)')
+    assert.equal(drawer.calls[0].options.duration, 200)
+    assert.equal(drawer.calls[0].frames.length, 2)
+    assert.equal(drawer.calls[0].frames[0].transform, 'translateX(18px)')
     drawer.calls[0].finish()
     await drawerOpen
     const drawerClose = animateClothClose(drawer, { mode: 'drawer-right' })
-    assert.equal(drawer.calls[1].options.duration, 230)
+    assert.equal(drawer.calls[1].options.duration, 170)
     drawer.calls[1].finish()
     await drawerClose
+
+    const blurBackdrop = makeSheetElement({ left: 0, top: 0, width: 1000, height: 700 })
+    const origGetComputedStyle = globalThis.getComputedStyle
+    globalThis.getComputedStyle = () => ({ backdropFilter: 'blur(18px)' })
+    try {
+      const blurOpen = animateClothOpen(card, { mode: 'cloth', backdropEl: blurBackdrop })
+      assert.equal(blurBackdrop.calls.length, 0)
+      card.calls.at(-1).finish()
+      await blurOpen
+    } finally {
+      globalThis.getComputedStyle = origGetComputedStyle
+    }
   } finally {
     globalThis.matchMedia = origMatchMedia
   }
@@ -540,15 +553,25 @@ test('快速重开会取消旧动画，reduced-motion 与缺失 animate 直接 r
 test('WAAPI 开窗尾段保持单调收敛，最终回到单位变换', async () => {
   const origMatchMedia = globalThis.matchMedia
   globalThis.matchMedia = () => ({ matches: false })
-  const scales = frames => frames.slice(2).map(frame => {
+  const scales = frames => frames.map(frame => {
     if (frame.transform === 'none') return [1, 1]
     const match = /scale\(([^,]+),\s*([^)]+)\)/.exec(frame.transform)
     return match ? [Number(match[1]), Number(match[2])] : [1, 1]
   })
+  const assertLightweightFrames = frames => {
+    const allowed = new Set(['transform', 'opacity', 'offset', 'easing'])
+    for (const frame of frames) {
+      assert.ok(Object.keys(frame).every(key => allowed.has(key)))
+      assert.doesNotMatch(String(frame.transform || ''), /perspective|rotate|skew/i)
+      assert.equal(frame.clipPath, undefined)
+      assert.equal(frame.borderRadius, undefined)
+    }
+  }
   try {
     const originRect = { left: 100, top: 80, width: 120, height: 40 }
     const cloth = makeSheetElement({ left: 200, top: 100, width: 600, height: 400 })
     const clothOpen = animateClothOpen(cloth, { mode: 'cloth', originRect })
+    assertLightweightFrames(cloth.calls[0].frames)
     const clothScales = scales(cloth.calls[0].frames)
     for (let index = 1; index < clothScales.length; index += 1) {
       assert.ok(clothScales[index][0] >= clothScales[index - 1][0])
@@ -560,6 +583,7 @@ test('WAAPI 开窗尾段保持单调收敛，最终回到单位变换', async ()
 
     const popover = makeSheetElement({ left: 200, top: 200, width: 220, height: 180 })
     const popoverOpen = animateClothOpen(popover, { mode: 'popover', originRect })
+    assertLightweightFrames(popover.calls[0].frames)
     const popoverScales = scales(popover.calls[0].frames)
     for (let index = 1; index < popoverScales.length; index += 1) {
       assert.ok(popoverScales[index][0] >= popoverScales[index - 1][0])
@@ -571,8 +595,9 @@ test('WAAPI 开窗尾段保持单调收敛，最终回到单位变换', async ()
 
     const drawer = makeSheetElement({ left: 600, top: 0, width: 400, height: 700 })
     const drawerOpen = animateClothOpen(drawer, { mode: 'drawer-right' })
-    assert.equal(drawer.calls[0].frames[1].transform, 'translateX(8px) scaleX(1)')
-    assert.equal(drawer.calls[0].frames[2].transform, 'translateX(2px) scaleX(1)')
+    assertLightweightFrames(drawer.calls[0].frames)
+    assert.equal(drawer.calls[0].frames.length, 2)
+    assert.equal(drawer.calls[0].frames[0].transform, 'translateX(18px)')
     assert.equal(drawer.calls[0].frames.at(-1).transform, 'none')
     drawer.calls[0].finish()
     await drawerOpen
@@ -873,6 +898,7 @@ test('funnel 引擎生成 16 段 polygon、剥离克隆属性、并在结束后�
       mode: 'cloth',
       originRect,
       backdropEl: dom.scrim,
+      useFunnel: true,
       onProgress: v => progressValues.push(v),
     })
 
@@ -923,6 +949,7 @@ test('非 dialog 浮窗挂载到 body 并使用 fixed 定位及透明背景回�
     const promise = animateClothOpen(dom.card, {
       mode: 'cloth',
       backdropEl: dom.scrim,
+      useFunnel: true,
     })
     const overlay = dom.body.children.find(c => c.classList.contains('fp-reveal-sheet'))
     assert.ok(overlay, 'expected .fp-reveal-sheet mounted on document.body')
@@ -947,6 +974,7 @@ test('funnel 支持展开中途平滑折返收回，且 reduced-motion 直接跳
     const openPromise = animateClothOpen(dom.card, {
       mode: 'cloth',
       originRect: { left: 100, top: 650, width: 80, height: 32 },
+      useFunnel: true,
       onProgress: v => { lastOpenProgress = v },
     })
     dom.step(280) // 约 50%
@@ -956,6 +984,7 @@ test('funnel 支持展开中途平滑折返收回，且 reduced-motion 直接跳
     const closePromise = animateClothClose(dom.card, {
       mode: 'cloth',
       originRect: { left: 100, top: 650, width: 80, height: 32 },
+      useFunnel: true,
       onProgress: v => closeProgress.push(v),
     })
     // 起始 progress 必须接续展开进度，不得跳回 1
@@ -980,6 +1009,7 @@ test('funnel 收尾先单调归位再淡出，不再越过目标后反向抖动'
     const promise = animateClothOpen(dom.card, {
       mode: 'cloth',
       originRect: { left: 40, top: 680, width: 96, height: 34 },
+      useFunnel: true,
     })
     const overlay = dom.dialog.children.find(c => c.classList.contains('fp-reveal-sheet'))
     const surface = overlay.children[0]
@@ -1617,5 +1647,109 @@ test('installOutsideDismiss 支持点击外部关闭、菜单项自动收起、�
   } finally {
     cleanup1()
     cleanup2()
+  }
+})
+
+test('default sheet motion does not clone nodes unless funnel is explicitly enabled', async () => {
+  const dom = makeFunnelDom({ inDialog: true })
+  try {
+    let animation = null
+    dom.card.animate = (frames, options) => {
+      let resolveFinished
+      const finished = new Promise(resolve => { resolveFinished = resolve })
+      animation = {
+        frames,
+        options,
+        finished,
+        finish() { resolveFinished() },
+        cancel() { resolveFinished() },
+      }
+      return animation
+    }
+
+    const promise = animateClothOpen(dom.card, {
+      mode: 'cloth',
+      originRect: { left: 40, top: 680, width: 96, height: 34 },
+    })
+    assert.ok(animation)
+    assert.equal(dom.dialog.children.some(child => child.classList.contains('fp-reveal-sheet')), false)
+    assert.equal(dom.card.getAttribute('data-fp-funnel'), null)
+    animation.finish()
+    await promise
+
+    const funnelPromise = animateClothOpen(dom.card, {
+      mode: 'cloth',
+      originRect: { left: 40, top: 680, width: 96, height: 34 },
+      useFunnel: true,
+    })
+    assert.equal(dom.card.getAttribute('data-fp-funnel'), '')
+    assert.equal(dom.dialog.children.some(child => child.classList.contains('fp-reveal-sheet')), true)
+    dom.step(560)
+    await funnelPromise
+    assert.equal(dom.card.getAttribute('data-fp-funnel'), null)
+  } finally {
+    dom.teardown()
+  }
+})
+
+test('top-layer dialog motion only fades opacity', async () => {
+  const origMatchMedia = globalThis.matchMedia
+  globalThis.matchMedia = () => ({ matches: false })
+  try {
+    const dialog = makeSheetElement({ left: 0, top: 0, width: 1280, height: 800 })
+    dialog.tagName = 'DIALOG'
+    const openPromise = animateClothOpen(dialog, { mode: 'cloth' })
+    assert.equal(dialog.calls[0].options.duration, 150)
+    assert.deepEqual(dialog.calls[0].frames, [
+      { opacity: 0, offset: 0 },
+      { opacity: 1, offset: 1 },
+    ])
+    dialog.calls[0].finish()
+    await openPromise
+
+    const closePromise = animateClothClose(dialog, { mode: 'cloth' })
+    assert.deepEqual(dialog.calls[1].frames, [
+      { opacity: 1, offset: 0 },
+      { opacity: 0, offset: 1 },
+    ])
+    dialog.calls[1].finish()
+    await closePromise
+  } finally {
+    globalThis.matchMedia = origMatchMedia
+  }
+})
+
+test('backdrop-filter surfaces fade without scaling to avoid blur resampling', async () => {
+  const origMatchMedia = globalThis.matchMedia
+  const origGetComputedStyle = globalThis.getComputedStyle
+  globalThis.matchMedia = () => ({ matches: false })
+  try {
+    const card = makeSheetElement({ left: 200, top: 100, width: 600, height: 400 })
+    const drawer = makeSheetElement({ left: 600, top: 0, width: 400, height: 700 })
+    globalThis.getComputedStyle = el => ({
+      backdropFilter: el === card || el === drawer ? 'blur(22px)' : 'none',
+    })
+
+    const openPromise = animateClothOpen(card, { mode: 'cloth' })
+    assert.deepEqual(card.calls[0].frames, [
+      { opacity: 0, offset: 0 },
+      { opacity: 1, offset: 1 },
+    ])
+    card.calls[0].finish()
+    await openPromise
+
+    const closePromise = animateClothClose(card, { mode: 'cloth' })
+    assert.deepEqual(card.calls[1].frames, [
+      { opacity: 1, offset: 0 },
+      { opacity: 0, offset: 1 },
+    ])
+    card.calls[1].finish()
+    await closePromise
+
+    await animateClothOpen(drawer, { mode: 'drawer-right' })
+    assert.equal(drawer.calls.length, 0)
+  } finally {
+    globalThis.matchMedia = origMatchMedia
+    globalThis.getComputedStyle = origGetComputedStyle
   }
 })

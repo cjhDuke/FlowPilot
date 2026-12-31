@@ -31,7 +31,8 @@ def test_prepare_handles_deep_pr_paths_with_repo_longpaths_disabled(tmp_path):
     assert triage._git(root, "config", "--local", "core.longpaths").strip() == "false"
 
 
-def _case_verify_environment(tmp_path, monkeypatch, *, groups, results, report=None, commands=None):
+def _case_verify_environment(
+        tmp_path, monkeypatch, *, groups, results, report=None, commands=None, original=None):
     base, head, tree = "b" * 40, "h" * 40, "t" * 40
     commands = commands or []
     calls = []
@@ -51,7 +52,7 @@ def _case_verify_environment(tmp_path, monkeypatch, *, groups, results, report=N
 
     planned = {
         "changed": set(),
-        "original": set(),
+        "original": set(original or ()),
         "candidate": {group["file"] for group in groups},
         "required": {group["file"] for group in groups if group.get("required")},
         "selected": {group["file"] for group in groups},
@@ -266,6 +267,234 @@ def test_fixed_gate_failure_returns_raw_evidence_without_baseline(tmp_path, monk
     assert report["tests"][0]["baseline"] == "not_run"
     assert report["tests"][0]["failures"][0]["kind"] == "new"
     assert "AssertionError: boom" in report["tests"][0]["failures"][0]["detail"]
+
+
+def test_fixed_gate_abnormal_exit_preserves_checkpoint_without_repair(tmp_path, monkeypatch):
+    case_id = "backend/test_core.py::test_value"
+    group = _case_group("backend/test_core.py", "pytest", [
+        _case(case_id, case_id, "test_value"),
+    ])
+    reason = "pytest 进程异常终止，退出码 -1。已保留 1 个已通过用例，自动续跑后仍异常终止。"
+    report, _calls, verify, _tree = _case_verify_environment(
+        tmp_path,
+        monkeypatch,
+        groups=[group],
+        results={"backend/test_core.py": {
+            "status": "blocked", "abnormal_exit": True, "exit_code": -1,
+            "timed_out": False, "completed_cases": 1,
+            "passed_cases": [case_id], "elapsed_seconds": 2,
+            "reason": reason, "output": "",
+        }},
+    )
+
+    with pytest.raises(RuntimeError, match="未通过"):
+        verify(fixed_gate=True, compare_baseline=False)
+
+    entry = report["tests"][0]
+    assert entry["status"] == "blocked"
+    assert entry["abnormal_exit"] is True
+    assert entry["blocked_kind"] == "terminated"
+    assert entry["baseline"] == "not_run"
+    assert entry["exit_code"] == -1
+    assert entry["passed_cases"] == [case_id]
+    assert "pytest 进程异常终止，退出码 -1" in entry["reason"]
+    assert report["status"] == "manual"
+    assert "进程异常终止" in report["summary"]
+    assert conflict_agent._repairable(report) is False
+    with pytest.raises(RuntimeError):
+        conflict_agent._require_auto_tests(report)
+
+
+def test_fixed_gate_mixed_assertion_failure_and_abnormal_exit_stays_repairable(
+        tmp_path, monkeypatch):
+    case_id = "backend/test_core.py::test_value"
+    other_id = "backend/test_core.py::test_other"
+    group = _case_group("backend/test_core.py", "pytest", [
+        _case(case_id, case_id, "test_value"),
+        _case(other_id, other_id, "test_other"),
+    ])
+    report, _calls, verify, _tree = _case_verify_environment(
+        tmp_path,
+        monkeypatch,
+        groups=[group],
+        results={"backend/test_core.py": {
+            "status": "failed", "abnormal_exit": True, "exit_code": -1,
+            "timed_out": False, "completed_cases": 2,
+            "passed_cases": [other_id],
+            "elapsed_seconds": 2, "reason": "检查命令退出码非零。",
+            "output": (
+                "FAILED backend/test_core.py::test_value - AssertionError: boom\n"
+                "1 failed in 0.12s\n"
+                "backend/test_core.py::test_other PASSED [ 50%]\n"
+            ),
+            "failures": [{
+                "id": "failure-1", "case": case_id, "kind": "new",
+                "detail": "AssertionError: boom",
+            }],
+        }},
+    )
+
+    with pytest.raises(RuntimeError, match="未通过"):
+        verify(fixed_gate=True, compare_baseline=False)
+
+    entry = report["tests"][0]
+    assert entry["status"] == "failed"
+    assert entry["abnormal_exit"] is True
+    assert entry["baseline"] == "not_run"
+    assert entry["failures"][0]["case"] == case_id
+    assert conflict_agent._repairable(report) is True
+
+
+def test_baseline_comparison_mixed_failure_and_abnormal_exit_marks_not_run(
+        tmp_path, monkeypatch):
+    case_id = "backend/test_core.py::test_value"
+    other_id = "backend/test_core.py::test_other"
+    group = _case_group("backend/test_core.py", "pytest", [
+        _case(case_id, case_id, "test_value"),
+        _case(other_id, other_id, "test_other"),
+    ])
+    report, _calls, verify, _tree = _case_verify_environment(
+        tmp_path,
+        monkeypatch,
+        groups=[group],
+        original={"backend/test_core.py"},
+        results={"backend/test_core.py": {
+            "status": "failed", "abnormal_exit": True, "exit_code": -1,
+            "timed_out": False, "completed_cases": 2, "passed_cases": [other_id],
+            "elapsed_seconds": 2, "reason": "检查命令退出码非零。",
+            "output": (
+                "FAILED backend/test_core.py::test_value - AssertionError: boom\n"
+                "1 failed in 0.12s\n"
+            ),
+            "failures": [{
+                "id": "failure-1", "case": case_id, "kind": "new",
+                "detail": "AssertionError: boom",
+            }],
+        }},
+    )
+
+    with pytest.raises(RuntimeError, match="未通过"):
+        verify(fixed_gate=False, compare_baseline=True)
+
+    entry = report["tests"][0]
+    assert entry["status"] == "failed"
+    assert entry["abnormal_exit"] is True
+    assert entry["baseline"] == "not_run"
+    assert entry["failures"][0]["case"] == case_id
+
+
+def test_interrupted_verification_records_resumable_checkpoint_and_baseline(
+        tmp_path, monkeypatch):
+    case_id = "backend/test_core.py::test_value"
+    group = _case_group("backend/test_core.py", "pytest", [
+        _case(case_id, case_id, "test_value"),
+    ])
+    report, _calls, verify, tree = _case_verify_environment(
+        tmp_path, monkeypatch, groups=[group],
+        results={"backend/test_core.py": {}},
+    )
+    reason = "验证因服务关闭中断，已保存断点，重启后可继续。"
+
+    def interrupt(root, current_tree, jobs, **options):
+        entry = jobs[0][0]
+        entry.update(
+            status="blocked", interrupted=True, passed_cases=[case_id],
+            checkpoint_tree=current_tree, checkpoint_fingerprint="fp",
+        )
+        raise triage.conflict_checks.VerificationInterrupted(reason)
+
+    monkeypatch.setattr(triage.conflict_checks, "execute", interrupt)
+    with pytest.raises(triage.conflict_checks.VerificationInterrupted, match="已保存断点"):
+        verify(fixed_gate=True, compare_baseline=False)
+
+    entry = report["tests"][0]
+    assert entry["status"] == "blocked"
+    assert entry["interrupted"] is True
+    assert entry["blocked_kind"] == "interrupted"
+    assert entry["baseline"] == "not_run"
+    assert entry["checkpoint_tree"] == tree
+    assert entry["passed_cases"] == [case_id]
+    assert report["status"] == "manual"
+    assert reason in report["summary"]
+    assert conflict_agent._repairable(report) is False
+
+
+def test_triage_reuses_same_tree_passed_cases_as_resume(tmp_path, monkeypatch):
+    base, head, tree = "b" * 40, "h" * 40, "t" * 40
+    case_id = "backend/test_core.py::test_value"
+    group = _case_group("backend/test_core.py", "pytest", [
+        _case(case_id, case_id, "test_value"),
+    ])
+    planned = {
+        "changed": set(), "original": set(), "candidate": {"backend/test_core.py"},
+        "required": {"backend/test_core.py"}, "selected": {"backend/test_core.py"},
+        "suites": {}, "reasons": {"backend/test_core.py": "精准选测"},
+        "files": [group], "required_cases": [case_id], "commands": [],
+        "scope": "affected_modules", "summary": "精准选测", "limitations": [],
+        "coverage": [], "preserved": [], "skip": False,
+    }
+    seen = {}
+    command = ["python", "-m", "pytest", "-v", "-r", "fE", "--color=no", case_id]
+
+    def execute(root, current_tree, jobs, **options):
+        seen.update(options)
+        return {
+            entry["file"]: {
+                "status": "passed", "reason": "通过", "output": "",
+                "timed_out": False, "abnormal_exit": False,
+                "completed_cases": 1, "passed_cases": [case_id],
+                "elapsed_seconds": 1, "exit_code": 0,
+            }
+            for entry, _item in jobs
+        }
+
+    monkeypatch.setattr(triage, "_paths", lambda *args: set())
+    monkeypatch.setattr(
+        triage,
+        "_git",
+        lambda path, *args: {
+            ("rev-parse", "HEAD"): head,
+            ("write-tree",): tree,
+        }[args],
+    )
+    monkeypatch.setattr(triage.selection, "build_plan", lambda *args, **kwargs: planned)
+    monkeypatch.setattr(triage.git_tree, "_operation_blocker", lambda path: "")
+    monkeypatch.setattr(triage.git_tree, "_is_ancestor", lambda *args: True)
+    monkeypatch.setattr(
+        triage.git_tree, "_run",
+        lambda *args, **kwargs: SimpleNamespace(returncode=0),
+    )
+    monkeypatch.setattr(triage.conflict_checks, "execute", execute)
+    report = {
+        "base": base, "head": head, "tree": tree, "conflicts": [],
+        "tests": [{
+            "file": "backend/test_core.py", "status": "blocked",
+            "abnormal_exit": True, "command": command,
+            "checkpoint_tree": tree, "passed_cases": [case_id],
+        }],
+    }
+
+    triage.verify(
+        {"worktree_path": str(tmp_path)}, report, select_optional=True,
+        automatic=True, fixed_gate=False, compare_baseline=False,
+        event=lambda *_: None, on_process=None, cancelled=lambda: False,
+    )
+
+    resumed = seen["resume"]["backend/test_core.py"]
+    assert resumed["passed_cases"] == [case_id]
+    assert resumed["checkpoint_tree"] == tree
+
+    report["tests"] = [{
+        "file": "backend/test_core.py", "status": "passed",
+        "command": command, "checkpoint_tree": tree, "passed_cases": [case_id],
+    }]
+    seen.clear()
+    triage.verify(
+        {"worktree_path": str(tmp_path)}, report, select_optional=True,
+        automatic=True, fixed_gate=False, compare_baseline=False,
+        event=lambda *_: None, on_process=None, cancelled=lambda: False,
+    )
+    assert "resume" not in seen
 
 
 def test_case_triage_runs_node_name_pattern_instead_of_whole_file(tmp_path, monkeypatch):

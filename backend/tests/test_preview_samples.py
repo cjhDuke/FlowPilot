@@ -63,6 +63,19 @@ def test_preview_samples_are_opt_in_and_idempotent(tmp_path, monkeypatch):
             "FROM wb_conflict_session WHERE batch_id=? ORDER BY batch_order",
             (preview_samples.PRIORITY_BATCH,),
         ).fetchall()
+        resume_sessions = conn.execute(
+            "SELECT id,pr_number,status,last_error,worktree_path FROM wb_conflict_session "
+            "WHERE batch_id=? ORDER BY batch_order",
+            (preview_samples.SAMPLE_RESUME_BATCH,),
+        ).fetchall()
+        abnormal = json.loads(conn.execute(
+            "SELECT report FROM wb_conflict_triage WHERE session_id=?",
+            ("preview-conflict-283",),
+        ).fetchone()["report"])
+        interrupted = json.loads(conn.execute(
+            "SELECT report FROM wb_conflict_triage WHERE session_id=?",
+            ("preview-conflict-284",),
+        ).fetchone()["report"])
 
     assert [row["pr_number"] for row in sessions] == [274, 280, 282]
     assert priority_batch["status"] == "paused"
@@ -112,3 +125,30 @@ def test_preview_samples_are_opt_in_and_idempotent(tmp_path, monkeypatch):
     report = json.loads(triage["report"])
     assert report["planned"] == len(report["tests"])
     assert report["recovery"]["blocking"] == [report["tests"][0]["file"]]
+
+    assert [row["pr_number"] for row in resume_sessions] == [283, 284]
+    assert all(row["status"] == "failed" for row in resume_sessions)
+    assert all(Path(row["worktree_path"]).is_dir() for row in resume_sessions)
+    assert "退出码 -1" in resume_sessions[0]["last_error"]
+    assert "已保存断点" in resume_sessions[1]["last_error"]
+    abnormal_test = abnormal["tests"][0]
+    assert abnormal["status"] == "manual"
+    assert abnormal_test["abnormal_exit"] is True
+    assert abnormal_test["exit_code"] == -1
+    assert abnormal_test["baseline"] == "not_run"
+    assert abnormal_test["completed_cases"] == 251
+    assert "已保留 251 个已通过用例" in abnormal_test["reason"]
+    interrupted_test = interrupted["tests"][0]
+    assert interrupted["status"] == "manual"
+    assert interrupted_test["interrupted"] is True
+    assert interrupted_test["blocked_kind"] == "interrupted"
+    assert interrupted_test["baseline"] == "not_run"
+    assert "已保存断点" in interrupted_test["reason"]
+    with _preview_connect(database) as conn:
+        conn.execute(
+            "DELETE FROM preview_sample_state WHERE name=?",
+            (preview_samples.RESUME_MARKER,),
+        )
+        conn.commit()
+    assert preview_samples.seed(lambda: _preview_connect(database), database) is True
+    assert preview_samples.seed(lambda: _preview_connect(database), database) is False

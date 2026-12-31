@@ -212,13 +212,76 @@ async function check() {
     assert.equal(narrowOverflow, false, '窄屏不应出现横向溢出')
     await page.setViewportSize({width: 1280, height: 900})
 
+    const abnormalReason = 'pytest 进程异常终止，退出码 -1。已保留 251 个已通过用例，自动续跑后仍异常终止。'
+    const interruptedReason = '验证因服务关闭中断，已保存断点，重启后可继续。'
+    session.status = 'failed'
+    session.triage = {
+      status: 'manual',
+      summary: '1 项测试进程异常终止，已保留已通过用例。1 项阻断，0 项既有相关失败，0 项既有无关失败。',
+      planned: 2,
+      selection_source: 'fixed_gate',
+      selection_scope: 'full',
+      selection_summary: '固定交付门禁：执行项目完整测试套件（合成验收样例）。',
+      tests: [
+        {
+          file: 'pytest', status: 'blocked', required: true, abnormal_exit: true,
+          exit_code: -1, blocked_kind: 'terminated', baseline: 'not_run',
+          timeout: 1200, elapsed_seconds: 733, completed_cases: 251,
+          selection_reason: '固定交付门禁：执行项目完整测试套件',
+          reason: abnormalReason,
+          passed_cases: ['backend/tests/test_conflict_checks.py::test_abnormal_exit'],
+          attempts: [
+            {
+              status: 'blocked', abnormal_exit: true, exit_code: -1, timeout: 575,
+              elapsed_seconds: 733, completed_cases: 251,
+              reason: 'pytest 进程异常终止，退出码 -1。',
+              output: '251 passed, 1 terminated before summary\n(no FAILED lines)',
+            },
+            {
+              status: 'blocked', abnormal_exit: true, exit_code: -1, timeout: 575,
+              elapsed_seconds: 418, completed_cases: 0,
+              reason: 'pytest 进程异常终止，退出码 -1。',
+              output: '续跑后进程再次异常终止（合成样例）',
+            },
+          ],
+          failures: [],
+        },
+        {
+          file: 'frontend/conflict-agent.test.mjs', status: 'blocked', required: true,
+          interrupted: true, blocked_kind: 'interrupted', baseline: 'not_run',
+          timeout: 575, elapsed_seconds: 96, completed_cases: 42,
+          selection_reason: '固定交付门禁：执行项目完整测试套件',
+          reason: interruptedReason,
+          attempts: [{
+            status: 'blocked', interrupted: true, timeout: 575,
+            elapsed_seconds: 96, completed_cases: 42, reason: interruptedReason,
+            output: '服务关闭，保留已通过用例并保存断点（合成样例）',
+          }],
+          failures: [],
+        },
+      ],
+    }
     await page.locator('.fp-brand').click()
     await page.getByRole('heading', {name: '冲突合并 Agent'}).waitFor({state: 'detached'})
+    await page.getByText('冲突合并', {exact: true}).first().click()
+    await page.getByRole('button', {name: /PR #57 · 冲突回归/}).click()
+    const triagePanel = page.locator('#ca-info-tests')
+    await triagePanel.getByText('进程异常终止，可续跑', {exact: true}).waitFor()
+    await triagePanel.getByText('已中断，可续跑', {exact: true}).waitFor()
+    await triagePanel.getByText(/基线 未运行/).first().waitFor()
+    await triagePanel.getByText(/pytest 进程异常终止，退出码 -1/).first().waitFor()
+    await triagePanel.getByText('尝试记录（2）').click()
+    await triagePanel.getByText('第 1 次 · 进程异常终止').waitFor()
+    const triageText = await triagePanel.innerText()
+    assert.ok(!triageText.includes('undefined'), '验证结果不应显示 undefined')
+
     session.status = 'awaiting_acceptance'
     session.triage = {status: 'passed', tests: [{file: 'search', status: 'passed'}, {file: 'notice', status: 'passed'}]}
     delete session.live
     messages.push({id: 'message-2', role: 'assistant', content: '已解决冲突，回归通过'})
     messages.push({id: 'message-3', role: 'assistant', content: '<<<FLOWPILOT_TEST_PLAN>>>{"summary":"核对两个调用方"}<<<END_FLOWPILOT_TEST_PLAN>>>'})
+    await page.locator('.fp-brand').click()
+    await page.getByRole('heading', {name: '冲突合并 Agent'}).waitFor({state: 'detached'})
     assert.equal(accepts, 0)
     const notice = page.getByRole('button', {name: 'PR #57 待验收 · 查看结果'})
     await notice.click()

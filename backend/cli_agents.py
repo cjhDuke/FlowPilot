@@ -1633,6 +1633,18 @@ def _recoverable_tool_name(text) -> str:
     return ""
 
 
+def _is_recoverable_codex_retry(text) -> bool:
+    value = str(text or "").strip()
+    if not value:
+        return False
+    return bool(re.match(
+        r"^(?:Reconnecting|Retrying)(?:\.{3}|…)\s+"
+        r"\d+\s*/\s*\d+(?:\s+\([^\r\n]+\))?\.?$",
+        value,
+        re.IGNORECASE,
+    ))
+
+
 def _classify_cli_error(
     message,
     *,
@@ -1661,6 +1673,7 @@ def _diagnostic_event(
         "config_warning": f"{source} 配置警告",
         "warning": f"{source} 警告",
         "recoverable_tool": "可恢复工具错误",
+        "recoverable_retry": f"{source} 可恢复重试",
     }
     title = titles.get(category, f"{source} 诊断信息")
     data = {
@@ -1677,6 +1690,12 @@ def _diagnostic_event(
             "severity": "recoverable",
             "recoverable": True,
             "tool": tool,
+        })
+    elif category == "recoverable_retry":
+        data.update({
+            "severity": "recoverable",
+            "recoverable": True,
+            "retry": True,
         })
     return _codex_event("progress", title, message, data)
 
@@ -1812,8 +1831,12 @@ def _codex_item_events(lifecycle: str, item: dict) -> tuple[list[dict], str, lis
         message = _codex_text(item.get("message") or item.get("error") or item).strip()
         if message:
             severity = str(item.get("severity") or "").strip().lower()
-            category = _classify_cli_error(
-                message, severity=severity, event_type="item.error",
+            category = (
+                "recoverable_retry"
+                if _is_recoverable_codex_retry(message)
+                else _classify_cli_error(
+                    message, severity=severity, event_type="item.error",
+                )
             )
             if category:
                 events.append(_diagnostic_event(
@@ -1882,8 +1905,12 @@ def _parse_codex_object(obj: dict) -> tuple[bool, list[dict], str, list[str], di
         message = message or "Codex 返回了明确的错误事件"
         if typ == "error":
             severity = _codex_error_severity(obj)
-            category = _classify_cli_error(
-                message, severity=severity, event_type=typ,
+            category = (
+                "recoverable_retry"
+                if _is_recoverable_codex_retry(message)
+                else _classify_cli_error(
+                    message, severity=severity, event_type=typ,
+                )
             )
             if category:
                 events.append(_diagnostic_event(
@@ -3707,6 +3734,13 @@ def execute_cli_agent(
         raise ValueError(f"{agent_name} 执行失败: {reason}{suffix}")
     if executor == "claude" and parsed_output.get("structured") and not completed:
         raise ValueError("Claude 未返回最终 result 事件，执行可能已中断。")
+    if (
+        executor == "codex"
+        and parsed_output
+        and parsed_output.get("structured")
+        and not result_text
+    ):
+        raise ValueError(f"{agent_name} 执行失败: Codex 未返回最终结果")
     if executor == "codex" and not parsed_output.get("structured"):
         emit_codex_stderr_once(full_stderr)
 

@@ -113,26 +113,17 @@ async function run() {
 
     await panel.locator('.unified-settings-tabs').getByText('高级设置', { exact: true }).first().click()
     const concurrencyInput = panel.locator('#advanced-max-concurrency:visible').first()
-    const subtasksInput = panel.locator('#advanced-max-subtasks:visible').first()
-    const unfinishedInput = panel.locator('#advanced-max-unfinished:visible').first()
     await concurrencyInput.waitFor()
     assert.equal(await concurrencyInput.inputValue(), '5')
-    assert.equal(await subtasksInput.inputValue(), '4')
-    assert.equal(await unfinishedInput.inputValue(), '16')
+    assert.equal(await panel.locator('#advanced-max-subtasks').count(), 0)
+    assert.equal(await panel.locator('#advanced-max-unfinished').count(), 0)
     await concurrencyInput.fill('7')
-    await subtasksInput.fill('6')
-    await unfinishedInput.fill('20')
     const schedulerSaved = page.waitForResponse(response =>
       response.url().endsWith('/api/workbench/scheduler/config') && response.request().method() === 'PUT')
-    const rulesSaved = page.waitForResponse(response =>
-      response.url().endsWith('/api/workbench/main-agent-rules/settings') && response.request().method() === 'PUT')
     await panel.getByRole('button', { name: '保存设置', exact: true }).click()
-    const [schedulerResponse, rulesResponse] = await Promise.all([schedulerSaved, rulesSaved])
+    const schedulerResponse = await schedulerSaved
     assert.equal(schedulerResponse.status(), 200)
-    assert.equal(rulesResponse.status(), 200)
     assert.equal(schedulerResponse.request().postDataJSON().max_concurrency, 7)
-    assert.equal(rulesResponse.request().postDataJSON().max_unfinished_tasks, 20)
-    assert.equal(rulesResponse.request().postDataJSON().max_concurrent_subtasks, 6)
     await panel.locator('.advanced-settings-message:visible').filter({ hasText: '高级设置已保存' }).waitFor()
     await shot('settings-advanced')
 
@@ -147,21 +138,13 @@ async function run() {
       const visible = selector => Array.from(document.querySelectorAll(selector))
         .find(element => element.offsetParent !== null)
       return visible('#advanced-max-concurrency')?.value === '7'
-        && visible('#advanced-max-subtasks')?.value === '6'
-        && visible('#advanced-max-unfinished')?.value === '20'
     })
     assert.equal(await concurrencyInput.inputValue(), '7')
-    assert.equal(await subtasksInput.inputValue(), '6')
-    assert.equal(await unfinishedInput.inputValue(), '20')
     await concurrencyInput.fill('5')
-    await subtasksInput.fill('4')
-    await unfinishedInput.fill('16')
     const restoreScheduler = page.waitForResponse(response =>
       response.url().endsWith('/api/workbench/scheduler/config') && response.request().method() === 'PUT')
-    const restoreRules = page.waitForResponse(response =>
-      response.url().endsWith('/api/workbench/main-agent-rules/settings') && response.request().method() === 'PUT')
     await panel.getByRole('button', { name: '保存设置', exact: true }).click()
-    await Promise.all([restoreScheduler, restoreRules])
+    await restoreScheduler
     await panel.locator('.advanced-settings-message:visible').filter({ hasText: '高级设置已保存' }).waitFor()
     await panel.getByRole('button', { name: '前往 Agent 规则', exact: true }).last().click()
     await panel.waitFor({ state: 'detached' })

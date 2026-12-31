@@ -5,9 +5,8 @@ import {readFileSync} from 'node:fs'
 import {
   createConflictAgent,
   conflictAgentConfigForm,
-  conflictBulkDeleteBlocked,
+  conflictBulkDeleteBlocked, conflictBatchLive,
   conflictBatchStatusLabel,
-  conflictCanPrioritize,
   conflictCandidateUrl,
   conflictCliDefaultModel,
   conflictCliOfficialProviderName,
@@ -29,7 +28,7 @@ import {
   prHeadLabel,
 } from './dist/conflict-agent.js'
 import {createConflictTestTriage, conflictTestAutoOpen} from './dist/conflict-test-triage.js'
-import {compactConflictEvents, conflictProgress, conflictReviewable, conflictReviewQueue, conflictSubtaskGroups, conflictTaskTimeline, conflictTimeline, groupConflictTimeline, createConflictFeedback} from './dist/conflict-chat.js'
+import {compactConflictEvents, conflictProgress, conflictLive, conflictWatching, conflictReviewable, conflictReviewQueue, conflictBatchRepresentatives, conflictBatchReviewQueue, conflictSubtaskGroups, conflictTaskTimeline, conflictTimeline, groupConflictTimeline, createConflictFeedback} from './dist/conflict-chat.js'
 
 // Drive component callbacks with persistent hook slots, without a browser or network.
 function batchPage(
@@ -252,7 +251,23 @@ test('远端 PR 跟随项目切换，忽略旧请求并清空已选 PR', async t
   assert.equal(calls.at(-1), '/conflict-agents/pulls?repo=D%3A%2FB')
 })
 
-test('批次创建默认逐条验收，自动合并仅对本次生效', async t => {
+test('远端 PR 中只显示历史独立工作树，不展示整批成员的旧路径', async t => {
+  const page = batchPage(path => {
+    if (path.startsWith('/conflict-agents/pulls?')) return {pulls: [
+      {number: 8, title: '整批成员', conflict_session: {id: 'member', batch_agent_session_id: 'owner', worktree_path: 'D:/obsolete-member'}},
+      {number: 9, title: '历史 PR', conflict_session: {id: 'legacy', worktree_path: 'D:/retained-legacy'}},
+    ]}
+    return {}
+  }, '', 'D:/repo')
+  t.after(page.close)
+  await page.draw()
+  await page.button('同步远端开放 PR').onClick()
+  await page.draw()
+  assert.doesNotMatch(page.text(), /obsolete-member/)
+  assert.match(page.text(), /retained-legacy/)
+})
+
+test('连续创建批次均只允许整批人工验收，不能从创建入口授权远端自动合并', async t => {
   t.mock.timers.enable({apis: ['setTimeout']})
   const sent = []
   const page = batchPage((path, options) => {
@@ -263,15 +278,17 @@ test('批次创建默认逐条验收，自动合并仅对本次生效', async t 
   })
   await page.draw()
   await page.button('同步远端开放 PR').onClick()
-  for (const mode of ['manual', 'auto']) {
+  for (let attempt = 0; attempt < 2; attempt++) {
     await page.draw()
-    assert.equal(page.input('manual').checked, true)
+    assert.equal(page.nodes().some(node => node.props?.name === 'merge_mode'), false)
+    assert.match(page.text(), /整批在本地验证完成后，只需人工验收一次/)
     page.input('checkbox').onChange({target: {checked: true}})
-    if (mode === 'auto') page.input(mode).onChange()
     await page.draw()
     assert.equal(page.button('开始批量处理').disabled, false)
     await page.button('开始批量处理').onClick()
-    assert.equal(sent.at(-1).merge_mode, mode)
+    assert.equal(sent.length, attempt + 1)
+    assert.equal(sent.at(-1).merge_mode, 'manual')
+    assert.equal(sent.at(-1).auto_cleanup_worktree, false)
     assert.equal(sent.at(-1).repo, 'D:/项目 A')
     assert.deepEqual(sent.at(-1).pr_numbers, [4])
     assert.equal(sent.at(-1).watch_new_prs, false)
@@ -279,7 +296,8 @@ test('批次创建默认逐条验收，自动合并仅对本次生效', async t 
     assert.doesNotMatch(page.text(), /并行准备 PR 工作树/)
   }
   await page.draw()
-  assert.equal(page.input('manual').checked, true)
+  assert.equal(page.nodes().some(node => node.props?.name === 'merge_mode'), false)
+    assert.match(page.text(), /整批在本地验证完成后，只需人工验收一次/)
 })
 
 test('当前批次可追加未开启持续发现的开放 PR 并保留原批次', async t => {
@@ -1259,6 +1277,46 @@ test('review queue excludes archived sessions', () => {
   ]).map(session => session.id), ['active'])
 })
 
+test('单 Agent 批次的验收通知去重并指向整批会话，拒绝旧式逐 PR 合并', () => {
+  const batch = {id: 'single', agent_session_id: 'owner', status: 'waiting_acceptance', publish_state: 'pending',
+    current_session_id: 'member', merge_mode: 'manual'}
+  const first = {id: 'member', status: 'awaiting_acceptance', pr_number: 1, repo_root: 'D:/repo', batch}
+  const second = {...first, id: 'member2', pr_number: 2}
+  const owner = {...first, id: 'owner', pr_number: null}
+  assert.equal(conflictReviewable(first), false)
+  assert.equal(conflictPrMergeReady(first, {number: 1}), false)
+  assert.deepEqual(conflictReviewQueue([first, second]), [])
+  assert.deepEqual(conflictBatchReviewQueue([first, second, owner]).map(item => item.id), ['owner'])
+  assert.deepEqual(conflictBatchRepresentatives([first, second]).map(item => item.id), ['member'])
+  assert.equal(conflictBulkDeleteBlocked(second), true)
+  const {ReviewNotice} = createConflictFeedback({
+    createElement: (tag, props, ...children) => ({tag, props, children}),
+    useState: initial => [typeof initial === 'function' ? initial() : initial, () => {}],
+    useEffect: () => {},
+  }, {})
+  const notice = ReviewNotice({sessions: [first, second], onOpen: id => id})
+  assert.equal(notice.children.length, 1)
+  assert.equal(notice.children[0].children[0].props.onClick(), 'owner')
+  assert.match(notice.children[0].children[0].children[1].children[0], /待整批验收/)
+  batch.publish_state = 'publishing'
+  assert.deepEqual(conflictBatchReviewQueue([first, second]), [])
+})
+
+test('持续发现空批次与待验收批次继续轮询，发布和终止后不再自动发现', () => {
+  for (const status of ['watching', 'waiting_acceptance', 'failed']) {
+    const batch = {agent_session_id: 'owner', status, watch_new_prs: 1, publish_state: 'pending'}
+    assert.equal(conflictWatching(batch), true)
+    assert.equal(conflictLive({id: 'owner', status: 'ready', batch}), true)
+    assert.equal(conflictBatchLive({batch, publish: {status: 'pending'}}), true)
+    assert.equal(conflictWatching({...batch, watch_new_prs: 0}), false)
+    assert.equal(conflictWatching({...batch, publish_state: 'published'}), false)
+  }
+  for (const status of ['paused', 'terminated', 'completed']) {
+    const batch = {agent_session_id: 'owner', status, watch_new_prs: 1, publish_state: 'pending'}
+    assert.equal(conflictBatchLive({batch}), false)
+  }
+})
+
 test('remote PR batch exposes the manual acceptance gate', () => {
   assert.equal(conflictStatusLabel('awaiting_acceptance'), '待人工验收')
   assert.equal(conflictStatusLabel('queued'), '排队中')
@@ -1526,6 +1584,64 @@ test('test triage distinguishes rule skip, agent selection, selection failure an
   assert.ok(userFull.includes('用户明确要求执行全量测试'))
 })
 
+test('test triage shows abnormal termination, exit code and concrete baseline state', () => {
+  const h = (tag, props, ...children) => ({
+    tag, props,
+    children: children.flatMap(child => Array.isArray(child) ? child : [child]),
+  })
+  const Triage = createConflictTestTriage({createElement: h}, 'button')
+  const reason = 'pytest 进程异常终止，退出码 -1。已保留 251 个已通过用例，自动续跑后仍异常终止。'
+  const report = {
+    status: 'manual',
+    planned: 2,
+    summary: '1 项测试进程异常终止，已保留已通过用例。',
+    selection_source: 'fixed_gate',
+    selection_scope: 'full',
+    tests: [
+      {
+        file: 'pytest', status: 'blocked', abnormal_exit: true, exit_code: -1,
+        baseline: 'not_run', timeout: 1200, elapsed_seconds: 400,
+        completed_cases: 251, passed_cases: ['backend/tests/test_a.py::test_a'],
+        reason,
+        attempts: [{
+          status: 'blocked', abnormal_exit: true, exit_code: -1,
+          timeout: 575, elapsed_seconds: 400, completed_cases: 251,
+          reason: 'pytest 进程异常终止，退出码 -1。', output: '最后输出',
+        }],
+      },
+      {
+        file: 'frontend/conflict-agent.test.mjs', status: 'blocked', interrupted: true,
+        blocked_kind: 'interrupted', baseline: 'not_run', timeout: 575,
+        elapsed_seconds: 96, completed_cases: 42,
+        reason: '验证因服务关闭中断，已保存断点，重启后可继续。',
+        attempts: [{
+          status: 'blocked', interrupted: true, timeout: 575, elapsed_seconds: 96,
+          completed_cases: 42,
+          reason: '验证因服务关闭中断，已保存断点，重启后可继续。',
+          output: '断点输出',
+        }],
+      },
+    ],
+  }
+  const walk = node => {
+    if (typeof node === 'string') return node
+    if (Array.isArray(node)) return node.map(walk).join(' ')
+    if (!node || typeof node !== 'object') return ''
+    return walk(node.children)
+  }
+  const text = walk(Triage({report, disabled: false, onFollowup() {}}))
+
+  for (const part of [
+    '进程异常终止，可续跑', '基线 未运行', '退出码 -1',
+    'pytest 进程异常终止，退出码 -1', '已保留 251 个已通过用例',
+    '第 1 次 · 进程异常终止', '最后输出',
+    '已中断，可续跑', '验证因服务关闭中断，已保存断点，重启后可继续。',
+    '第 1 次 · 已中断，可续跑', '断点输出',
+  ]) assert.ok(text.includes(part), part)
+  assert.ok(!text.includes('undefined'))
+  assert.ok(!text.includes('基线 undefined'))
+})
+
 test('会话排序按 PR 编号升序并稳定保留非 PR 会话', () => {
   const ordered = conflictSessionOrder([
     {id: 'req-a', requirement_title: '需求 A'},
@@ -1560,78 +1676,34 @@ test('同批次会话按实际队列位置排序并保留跨批次槽位', () =>
   assert.deepEqual(ordered.map(session => session.id), ['a1', 'b1', 'a3', 'b2', 'a2'])
 })
 
-test('仅排队中的非当前 PR 可设为下一个', () => {
-  const batch = {id: 'batch', status: 'processing', current_session_id: 'current'}
-  const pending = {
-    id: 'next', pr_number: 8, status: 'ready', pr_state: 'open',
-    batch, batch_priority: 0, turn_claimed: 0,
-  }
-  assert.equal(conflictCanPrioritize(pending), true)
-  assert.equal(conflictCanPrioritize({...pending, id: 'current'}), false)
-  assert.equal(conflictCanPrioritize({...pending, status: 'running'}), false)
-  assert.equal(conflictCanPrioritize({...pending, turn_claimed: 1}), false)
-  assert.equal(conflictCanPrioritize({...pending, archived: true}), false)
-  assert.equal(conflictCanPrioritize({...pending, pr_state: 'merged'}), false)
-  assert.equal(conflictCanPrioritize({...pending, repo_lock_held: 1}), false)
-  assert.equal(conflictCanPrioritize({...pending, source_kind: 'requirement'}), false)
-  assert.equal(conflictCanPrioritize({...pending, source_kind: 'github_pr'}), true)
-  assert.equal(conflictCanPrioritize({...pending, batch_priority: 1}), false)
-  assert.equal(conflictCanPrioritize({...pending, batch: {...batch, status: 'terminated'}}), false)
-  assert.equal(conflictCanPrioritize({...pending, batch: {...batch, status: 'paused'}}), true)
-})
-
-test('左侧可将排队 PR 设为下一个并刷新队列标记', async t => {
-  const batch = {
-    id: 'batch/next', status: 'paused', current_session_id: 'current',
-    merge_mode: 'manual',
-  }
+test('历史批次保留排队进度，但不提供手动插队入口', async t => {
+  const batch = {id: 'batch/next', status: 'paused', current_session_id: 'current', merge_mode: 'manual'}
   const current = {
     id: 'current', pr_number: 301, pr_title: '当前样例', status: 'ready',
     pr_state: 'open', repo_root: 'D:/repo', batch,
     batch_position: 1, batch_total: 2, batch_priority: 0,
   }
   const pending = {
-    id: 'target', pr_number: 304, pr_title: '候选插队', status: 'ready',
+    id: 'target', pr_number: 304, pr_title: '候选 PR', status: 'ready',
     pr_state: 'open', repo_root: 'D:/repo', batch,
-    batch_position: 2, batch_total: 2, batch_priority: 0,
+    batch_position: 2, batch_total: 2, batch_priority: 1,
   }
   const calls = []
-  let prioritized = false
   const page = batchPage((path, options) => {
-    if (path.endsWith('/priority')) {
-      calls.push([path, JSON.parse(options.body)])
-      prioritized = true
-      pending.batch_priority = 1
-      return {
-        prioritized: true, session_id: current.id,
-        sessions: [current, {...pending, batch_priority: 1}],
-      }
-    }
+    if (path.endsWith('/priority')) calls.push([path, options])
     if (path === '/conflict-agents/sessions/current') {
-      return {
-        session: current,
-        batch_summary: [
-          current,
-          {...pending, ...(prioritized ? {batch_priority: 1} : {})},
-        ],
-      }
+      return {session: current, batch_summary: [current, pending]}
     }
     if (path.startsWith('/conflict-agents/pulls?')) return {pulls: []}
     return {session: current, batch_summary: []}
   }, 'current', 'D:/repo', [current, pending])
   t.after(page.close)
   await page.draw()
-  assert.ok(page.button('设为下一个'))
-  await page.button('设为下一个').onClick()
-  await page.draw()
-  assert.deepEqual(calls, [[
-    '/conflict-agents/batches/batch%2Fnext/pulls/304/priority',
-    {expected_current_session_id: 'current'},
-  ]])
-  assert.match(page.text(), /已将 PR #304 设为下一个处理对象/)
-  assert.match(page.text(), /后续排队（1） · PR #304（下一个）/)
-  assert.ok(page.nodes().some(node =>
-    node.props?.className === 'ca-session-next' && node.children.includes('下一个')))
+  assert.ok(!page.button('设为下一个'))
+  assert.match(page.text(), /后续排队（1） · PR #304/)
+  assert.doesNotMatch(page.text(), /PR #304（下一个）/)
+  assert.ok(!page.nodes().some(node => node.props?.className === 'ca-session-next'))
+  assert.deepEqual(calls, [])
 })
 
 test('提交前测试仅在运行或需要关注时自动展开', () => {
@@ -2649,4 +2721,152 @@ test('冲突合并初始界面移除需求看板入口并居中呈现空状态',
   assert.match(css, /\.ca-welcome\.is-empty\s*\{[^}]*display:\s*grid;[^}]*justify-items:\s*center;[^}]*justify-content:\s*center;[^}]*align-content:\s*center;[^}]*width:\s*min\(100%,\s*720px\);[^}]*margin-inline:\s*auto;/s)
   assert.match(css, /\.ca-welcome\.is-empty > div\s*\{[^}]*display:\s*grid;[^}]*justify-items:\s*center;[^}]*width:\s*100%;[^}]*text-align:\s*center;/s)
   assert.match(css, /\.ca-welcome\.is-empty p\s*\{[^}]*margin-top:\s*8px;[^}]*line-height:\s*1\.65;/s)
+})
+
+function batchAgentFixture(overrides = {}) {
+  const batch = {
+    id: 'batch/b1', agent_session_id: 'agent-1', status: 'waiting_acceptance',
+    merge_mode: 'manual', integration_base: 'base-sha',
+    integration_branch: 'flowpilot/conflict-batch-b1-main',
+    integration_worktree_path: 'D:/wt/b1', last_error: '',
+    ...(overrides.batch || {}),
+  }
+  const rows = overrides.rows || [
+    {
+      id: 'one', pr_number: 7, pr_title: 'PR 7', status: 'merged',
+      lifecycle_label: '已合并', changed_files: ['a.py'], conflict_files: ['b.py'],
+      conflict_resolved: true, merge_commit: 'merge7',
+      merge_parents: ['base-sha', 'head7'], verification_summary: '固定门禁通过',
+      verified_tree: 'tree7',
+    },
+    {
+      id: 'two', pr_number: 8, pr_title: 'PR 8', status: 'pending',
+      changed_files: [], conflict_files: [], merge_commit: '',
+    },
+  ]
+  const owner = {
+    batch, agent_session_id: 'agent-1',
+    agent_session: {id: 'agent-1', batch, status: 'awaiting_acceptance'},
+    sessions: rows.map(row => ({id: row.id, pr_number: row.pr_number, batch: {...batch, current_session_id: row.id}})),
+    batch_summary: rows,
+    verification: overrides.verification || {
+      status: 'passed', has_data: true, summary: '固定门禁通过',
+      base: 'base-sha', head: 'head-sha', tree: 'tree-sha',
+      completed_cases: 3, planned_cases: 3, remaining_count: 1, total: 1,
+      tests: [{
+        file: 'pytest', status: 'failed', reason: '断言失败',
+        exit_code: 1, exit_kind: 'assertion_or_test_failure', timed_out: false,
+        completed_cases: 2, cases: [
+          {id: 'suite::pytest', name: '全量套件：pytest', status: 'failed', required: true},
+        ], remaining_cases: ['suite::pytest'],
+      }],
+      remaining_cases: [{file: 'pytest', case: 'suite::pytest', status: 'failed', reason: '断言失败'}],
+      exit_codes: [{
+        file: 'pytest', exit_code: 1,
+        exit_kind: 'assertion_or_test_failure', reason: '断言失败',
+      }],
+    },
+    integration: {
+      target_baseline: 'base-sha', branch: 'flowpilot/conflict-batch-b1-main',
+      worktree_path: 'D:/wt/b1',
+    },
+    publish: {status: 'pending', head: ''},
+    ...(overrides.owner || {}),
+  }
+  return {batch, rows, owner}
+}
+
+test('单 Agent 批次详情加载 /batches 并展示 PR 证据、进度与暂无', async t => {
+  const {batch, owner, rows} = batchAgentFixture()
+  const requests = []
+  const prSession = {id: 'one', pr_number: 7, status: 'queued', worktree_path: 'D:/old-pr-7', batch: {...batch, current_session_id: 'one'}}
+  const otherMember = {id: 'two', pr_number: 8, status: 'ready', worktree_path: 'D:/old-pr-8', batch}
+  const page = batchPage((path) => {
+    requests.push(path)
+    if (path === '/conflict-agents/sessions/one') {
+      return {session: prSession, batch_summary: rows}
+    }
+    if (path === '/conflict-agents/batches/batch%2Fb1') return owner
+    if (path === '/conflict-agents/sessions/agent-1') {
+      return {
+        session: {id: 'agent-1', status: 'awaiting_acceptance', batch},
+        messages: [{id: 'm1', role: 'assistant', content: '已完成批次处理'}],
+        events: [],
+      }
+    }
+    return {}
+  }, 'one', 'D:/项目 A', [{...prSession, batch_summary: rows}, otherMember])
+  t.after(page.close)
+  await page.draw()
+  const text = page.text()
+  assert.ok(requests.includes('/conflict-agents/batches/batch%2Fb1'))
+  assert.match(text, /单 Agent 冲突批次 · 待整批验收/)
+  assert.match(text, /目标基线：base-sha/)
+  assert.equal((text.match(/D:\/wt\/b1/g) || []).length, 1)
+  assert.match(text, /批次集成工作树：D:\/wt\/b1/)
+  assert.doesNotMatch(text, /本 PR 工作树|PR 工作树|D:\/old-pr-[78]|验收 PR #/)
+  assert.ok(!page.nodes().some(node => node.props?.['aria-label'] === '全选可管理会话'))
+  assert.equal(page.nodes().filter(node => node.props?.className?.startsWith('ca-session-main')).length, 1)
+  assert.match(text, /改动文件：a\.py/)
+  assert.match(text, /冲突文件：b\.py/)
+  assert.match(text, /merge commit：merge7/)
+  assert.match(text, /提交关系：base-sha ← head7/)
+  assert.match(text, /已完成 3 个用例 · 计划 3 · 剩余 1 项/)
+  assert.match(text, /退出码 1 · assertion_or_test_failure · 断言失败/)
+  assert.match(text, /暂无/)
+  assert.doesNotMatch(text, /undefined/)
+  assert.ok(page.button('整批验收通过并统一更新远端'))
+  assert.ok(page.button('整批退回'))
+})
+
+test('整批验收和整批退回调用批次级接口', async t => {
+  const {batch, owner} = batchAgentFixture()
+  const calls = []
+  const prSession = {id: 'one', pr_number: 7, status: 'queued', batch: {...batch, current_session_id: 'one'}}
+  const page = batchPage((path, options) => {
+    if (path === '/conflict-agents/sessions/one') {
+      return {session: prSession, batch_summary: owner.batch_summary}
+    }
+    if (path === '/conflict-agents/batches/batch%2Fb1') return owner
+    if (path === '/conflict-agents/sessions/agent-1') {
+      return {
+        session: {id: 'agent-1', status: 'awaiting_acceptance', batch},
+        messages: [], events: [],
+      }
+    }
+    if (path === '/conflict-agents/batches/batch%2Fb1/accept' && options?.method === 'POST') {
+      calls.push(['accept', JSON.parse(options.body)])
+      return owner
+    }
+    if (path === '/conflict-agents/batches/batch%2Fb1/return' && options?.method === 'POST') {
+      calls.push(['return', JSON.parse(options.body)])
+      return owner
+    }
+    if (path === '/conflict-agents/batches/batch%2Fb1/retry' && options?.method === 'POST') {
+      calls.push(['retry', JSON.parse(options.body)])
+      return {...owner, session_id: 'agent-1'}
+    }
+    return {}
+  }, 'one', 'D:/项目 A', [{...prSession, batch_summary: owner.batch_summary}])
+  t.after(page.close)
+  await page.draw()
+  page.button('整批验收通过并统一更新远端').onClick()
+  await new Promise(resolve => setImmediate(resolve))
+  await page.draw()
+  const acceptDialog = page.nodes().find(node =>
+    node.props?.open && node.props?.title === '整批验收通过并统一更新远端')
+  assert.ok(acceptDialog)
+  acceptDialog.props.onConfirm()
+  await new Promise(resolve => setImmediate(resolve))
+  await page.draw()
+  assert.equal(calls[0][0], 'accept')
+
+  const feedback = page.nodes().find(n => n.props?.['aria-label'] === '整批退回说明')
+  assert.ok(feedback)
+  feedback.props.onChange({target: {value: '请补充回归测试'}})
+  await page.draw()
+  await page.button('整批退回').onClick()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(calls[1][0], 'return')
+  assert.equal(calls[1][1].instruction, '请补充回归测试')
 })

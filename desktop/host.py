@@ -38,6 +38,8 @@ def main():
     if not (ROOT / "frontend" / "dist" / "index.html").is_file():
         raise FileNotFoundError("缺少工作台页面，请先按 README 构建 frontend。")
     os.environ.setdefault("FLOWPILOT_DESKTOP_BRIDGE", "1")
+    if not os.environ.get("FLOWPILOT_DB") and (ROOT / ".git").is_file():
+        os.environ.setdefault("FLOWPILOT_DEV_SAMPLES", "1")
     os.environ["FLOWPILOT_RUNTIME_JOB"] = "1"
     control_token = os.environ.get("FLOWPILOT_DESKTOP_CONTROL_TOKEN", "").strip()
     if not control_token:

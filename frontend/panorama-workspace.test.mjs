@@ -21,11 +21,11 @@ test('需求分析初始工作区提供完整引导和可填入的示例', () =>
   for (const prompt of panoramaStarterPrompts) {
     assert.ok(prompt.label && prompt.hint && prompt.text)
   }
-  assert.match(source, /把想法梳理成清晰、可执行的需求/)
+  assert.match(source, /h\('strong',null,'描述需求'\)/)
   assert.match(source, /const startSteps=/)
   assert.match(source, /pna-start-hero/)
   assert.match(source, /pna-start-prompt-grid/)
-  assert.match(source, /不经过 AI，手动创建项目目标/)
+  assert.match(source, /button\('手动创建目标'/)
 })
 
 test('需求分析支持归档并新开、从归档调出且保留当前分析', () => {
@@ -33,7 +33,7 @@ test('需求分析支持归档并新开、从归档调出且保留当前分析',
   assert.match(source, /act\('restore',\{archive_id:archiveId\}\)/)
   assert.match(source, /归档并新开/)
   assert.match(source, /已归档分析/)
-  assert.match(source, /调出后，当前分析会先自动归档/)
+  assert.match(source, /调出前会先归档当前分析/)
   assert.match(source, /setTab\('归档'\)/)
   assert.match(source, /result\.swapped/)
 })

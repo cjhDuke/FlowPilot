@@ -1463,7 +1463,7 @@ export function createMainAgents(React, glass, Choice) {
                 h('span', {className:'ma-pick-body'},
                   h('span', {className:'ma-pick-name'},
                     h('strong', null, item.name),
-                    h('span', {className:`mar-kind mar-kind-${item.kind}`}, item.kind.toUpperCase()),
+                    h('span', {className:`ma-pick-kind ma-pick-kind-${item.kind}`}, item.kind.toUpperCase()),
                     item === current && h('span', {className:'ma-pick-current'}, '当前使用')),
                   h('small', null, !item.available ? item.reason || '暂不可用' :
                     [executorModel(item), item.main_mode === 'readonly' ? '只读' : '可读写'].filter(Boolean).join(' · ')))))),

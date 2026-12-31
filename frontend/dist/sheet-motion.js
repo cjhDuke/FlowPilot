@@ -1,14 +1,21 @@
-// macOS Genie / funnel warp & spring-settle motion for modals, popovers, and drawers.
-// Mirrors qixi's reveal.js 16-segment funnel clip-path engine with additive,
-// interruptible progress tracking and graceful fallbacks.
+// Lightweight WAAPI motion for modals, popovers, and drawers.
+// The legacy cloned-surface funnel remains available only via explicit useFunnel opt-in.
 
 const ORIGIN_SELECTOR =
   'button, a, [role="button"], [role="menuitem"], [role="option"], .gt-commit, .gt-node, .kb-card, .fp-row, [tabindex]'
 const DEFAULT_MAX_AGE_MS = 2500
 const LARGE_ORIGIN_WIDTH = 340
 const LARGE_ORIGIN_HEIGHT = 120
-const OPEN_DURATION_MS = 560
-const CLOSE_DURATION_MS = 385
+const OPEN_DURATION_MS = 220
+const CLOSE_DURATION_MS = 170
+const POPOVER_OPEN_DURATION_MS = 180
+const POPOVER_CLOSE_DURATION_MS = 150
+const DRAWER_OPEN_DURATION_MS = 200
+const DRAWER_CLOSE_DURATION_MS = 170
+const DIALOG_DURATION_MS = 150
+const BACKDROP_DURATION_MS = 160
+const FUNNEL_OPEN_DURATION_MS = 560
+const FUNNEL_CLOSE_DURATION_MS = 385
 
 const trackerRegistry = new WeakMap()
 const disclosureRegistry = new WeakMap()
@@ -722,6 +729,19 @@ function rememberStyle(restore, element, property) {
   })
 }
 
+function markFunnelElement(restore, element) {
+  if (!element?.setAttribute || !element?.removeAttribute) return
+  const hadAttribute = typeof element.hasAttribute === 'function'
+    ? element.hasAttribute('data-fp-funnel')
+    : false
+  const previous = hadAttribute ? element.getAttribute?.('data-fp-funnel') : null
+  element.setAttribute('data-fp-funnel', '')
+  restore.push(() => {
+    if (hadAttribute) element.setAttribute('data-fp-funnel', previous ?? '')
+    else element.removeAttribute('data-fp-funnel')
+  })
+}
+
 function animateFunnel(el, {
   originRect = null,
   closing = false,
@@ -754,13 +774,15 @@ function animateFunnel(el, {
   rememberStyle(restore, el, '--fp-reveal-opacity')
   rememberStyle(restore, el, 'will-change')
   rememberStyle(restore, backdropEl, '--fp-reveal-scrim')
+  markFunnelElement(restore, el)
+  markFunnelElement(restore, backdropEl)
   if (backdropEl && !isGlisseScrim(backdropEl)) {
     rememberStyle(restore, backdropEl, 'opacity')
   }
   if (el.style) el.style.willChange = 'transform, opacity'
 
   const render = warpSurface(el, source, bounds, backdropEl, restore, { host })
-  const duration = (closing ? CLOSE_DURATION_MS : OPEN_DURATION_MS) * distance
+  const duration = (closing ? FUNNEL_CLOSE_DURATION_MS : FUNNEL_OPEN_DURATION_MS) * distance
   const started = nowMs()
   let frame = 0
   let done = false
@@ -834,199 +856,135 @@ function runAnimation(el, frames, options) {
   })
 }
 
+function hasBackdropFilter(el) {
+  if (!el || typeof getComputedStyle !== 'function') return false
+  try {
+    const style = getComputedStyle(el)
+    const value = style?.backdropFilter ||
+      style?.webkitBackdropFilter ||
+      style?.getPropertyValue?.('backdrop-filter') ||
+      style?.getPropertyValue?.('-webkit-backdrop-filter') ||
+      ''
+    return Boolean(value && value !== 'none')
+  } catch {
+    return false
+  }
+}
+
+function prepareAnimationFrames(el, frames) {
+  if (!hasBackdropFilter(el)) return frames
+  let removedTransform = false
+  const lightened = frames.map(frame => {
+    if (frame.transform === undefined) return frame
+    removedTransform = true
+    const { transform, ...rest } = frame
+    return rest
+  })
+  if (!removedTransform) return frames
+  const opacities = new Set(
+    lightened.map(frame => frame.opacity).filter(opacity => opacity !== undefined)
+  )
+  return opacities.size > 1 ? lightened : null
+}
+
+function runBackdropAnimation(el, frames, options) {
+  if (!el || typeof el.animate !== 'function' || hasBackdropFilter(el)) {
+    return Promise.resolve()
+  }
+  return runAnimation(el, frames, options)
+}
+
 function round2(value) {
   return Math.round(value * 100) / 100
 }
 
-function computeClothGeometry(el, originRect) {
-  const targetRect = cloneRect(el.getBoundingClientRect?.())
-  const origin = cloneRect(originRect)
-  if (!targetRect || !origin) {
-    return {
-      dx: 0,
-      dy: 36,
-      sx: 0.035,
-      sy: 0.025,
-      horiz: false,
-      skewX: 0,
-      skewY: 0,
-      rotX: -0.65,
-      rotY: 0,
-    }
-  }
-  const targetCx = targetRect.left + targetRect.width / 2
-  const targetCy = targetRect.top + targetRect.height / 2
-  const originCx = origin.left + origin.width / 2
-  const originCy = origin.top + origin.height / 2
-  const dx = round2(originCx - targetCx)
-  const dy = round2(originCy - targetCy)
-  const sx = clamp(origin.width / targetRect.width, 0.03, 0.34)
-  const sy = clamp(origin.height / targetRect.height, 0.025, 0.28)
-  const horiz = Math.abs(dx) >= Math.abs(dy)
-  const skewX = round2(horiz ? clamp(-dy * 0.015, -6, 6) : clamp(-dx * 0.015, -6, 6))
-  const skewY = round2(horiz ? clamp(dx * 0.012, -6, 6) : clamp(dy * 0.01, -6, 6))
-  const rotX = round2(clamp(-dy * 0.018, -8, 8))
-  const rotY = round2(clamp(dx * 0.018, -8, 8))
-  return { dx, dy, sx, sy, horiz, skewX, skewY, rotX, rotY }
+function isTopLayerDialog(el) {
+  return el?.tagName === 'DIALOG'
 }
 
-function buildOpenSpec(el, mode, originRect) {
+function buildDialogSpec(closing) {
+  return {
+    duration: DIALOG_DURATION_MS,
+    easing: closing ? 'ease-in' : 'ease-out',
+    backdropDuration: BACKDROP_DURATION_MS,
+    frames: closing
+      ? [{ opacity: 1, offset: 0 }, { opacity: 0, offset: 1 }]
+      : [{ opacity: 0, offset: 0 }, { opacity: 1, offset: 1 }],
+  }
+}
+
+function buildOpenSpec(el, mode) {
+  if (isTopLayerDialog(el)) return buildDialogSpec(false)
   if (mode === 'drawer-right') {
     return {
-      duration: 360,
+      duration: DRAWER_OPEN_DURATION_MS,
       easing: 'cubic-bezier(.22, 1, .36, 1)',
-      backdropDuration: 240,
-      frames: [
-        { transform: 'translateX(100%) scaleX(0.92)', opacity: 0.2, offset: 0 },
-        { transform: 'translateX(8px) scaleX(1)', opacity: 1, offset: 0.72 },
-        { transform: 'translateX(2px) scaleX(1)', opacity: 1, offset: 0.88 },
-        { transform: 'none', opacity: 1, offset: 1 },
-      ],
-    }
-  }
-  const { dx, dy, horiz, skewX, skewY, rotX, rotY } = computeClothGeometry(el, originRect)
-  if (mode === 'popover') {
-    return {
-      duration: 340,
-      easing: 'linear',
-      backdropDuration: 200,
+      backdropDuration: BACKDROP_DURATION_MS,
       transformOrigin: 'center center',
       frames: [
-        {
-          transform: `translate3d(${round2(dx * 0.75)}px, ${round2(dy * 0.75)}px, 0) scale(0.22, 0.14)`,
-          opacity: 0.08,
-          offset: 0,
-          easing: 'cubic-bezier(.22, .85, .36, 1)',
-        },
-        {
-          transform: `translate3d(${round2(dx * 0.08)}px, ${round2(dy * 0.08)}px, 0) scale(0.92, 0.96)`,
-          opacity: 0.96,
-          offset: 0.46,
-          easing: 'cubic-bezier(.22, 1, .36, 1)',
-        },
-        {
-          transform: 'translate3d(0px, 0px, 0) scale(1, 1)',
-          opacity: 1,
-          offset: 0.74,
-          easing: 'ease-in-out',
-        },
+        { transform: 'translateX(18px)', opacity: 1, offset: 0 },
         { transform: 'none', opacity: 1, offset: 1 },
       ],
     }
   }
-  const ribbonScale = horiz ? 'scale(0.54, 0.24)' : 'scale(0.24, 0.56)'
+  if (mode === 'popover') {
+    return {
+      duration: POPOVER_OPEN_DURATION_MS,
+      easing: 'cubic-bezier(.22, 1, .36, 1)',
+      backdropDuration: BACKDROP_DURATION_MS,
+      transformOrigin: 'center center',
+      frames: [
+        { transform: 'translate3d(0, 6px, 0) scale(0.97, 0.95)', opacity: 0, offset: 0 },
+        { transform: 'none', opacity: 1, offset: 1 },
+      ],
+    }
+  }
   return {
     duration: OPEN_DURATION_MS,
-    easing: 'linear',
-    backdropDuration: 300,
+    easing: 'cubic-bezier(.22, 1, .36, 1)',
+    backdropDuration: BACKDROP_DURATION_MS,
     transformOrigin: 'center center',
     frames: [
-      {
-        transform: `perspective(1200px) translate3d(${dx}px, ${dy}px, 0) scale(0.035, 0.025) skew(${skewX}deg, ${skewY}deg)`,
-        borderRadius: '44px',
-        opacity: 0.12,
-        offset: 0,
-        easing: 'cubic-bezier(.22, .85, .36, 1)',
-      },
-      {
-        transform: `perspective(1200px) translate3d(${round2(dx * 0.62)}px, ${round2(dy * 0.62)}px, 0) ${ribbonScale} rotateX(${rotX}deg) rotateY(${rotY}deg) skew(${round2(skewX * 0.5)}deg, ${round2(skewY * 0.5)}deg)`,
-        borderRadius: '30px',
-        opacity: 0.82,
-        offset: 0.24,
-        easing: 'cubic-bezier(.2, .9, .3, 1)',
-      },
-      {
-        transform: `perspective(1200px) translate3d(${round2(dx * 0.08)}px, ${round2(dy * 0.08)}px, 0) scale(0.92, 0.89)`,
-        opacity: 0.98,
-        offset: 0.54,
-        easing: 'cubic-bezier(.22, 1, .36, 1)',
-      },
-      {
-        transform: 'translate3d(0px, 0px, 0) scale(1, 1)',
-        borderRadius: '0px',
-        opacity: 1,
-        offset: 0.76,
-        easing: 'ease-in-out',
-      },
-      {
-        transform: 'translate3d(0px, 0px, 0) scale(1, 1)',
-        borderRadius: '0px',
-        opacity: 1,
-        offset: 0.90,
-        easing: 'ease-out',
-      },
+      { transform: 'translate3d(0, 10px, 0) scale(0.975, 0.965)', opacity: 0, offset: 0 },
       { transform: 'none', opacity: 1, offset: 1 },
     ],
   }
 }
 
-function buildCloseSpec(el, mode, originRect) {
+function buildCloseSpec(el, mode) {
+  if (isTopLayerDialog(el)) return buildDialogSpec(true)
   if (mode === 'drawer-right') {
     return {
-      duration: 230,
-      easing: 'cubic-bezier(.4, 0, .85, .35)',
-      backdropDuration: 200,
-      frames: [
-        { transform: 'none', opacity: 1, offset: 0 },
-        { transform: 'translateX(8px) scaleX(0.99)', opacity: 0.95, offset: 0.24 },
-        { transform: 'translateX(100%) scaleX(0.94)', opacity: 0, offset: 1 },
-      ],
-    }
-  }
-  const { dx, dy, horiz, skewX, skewY } = computeClothGeometry(el, originRect)
-  if (mode === 'popover') {
-    return {
-      duration: 220,
-      easing: 'linear',
-      backdropDuration: 180,
+      duration: DRAWER_CLOSE_DURATION_MS,
+      easing: 'cubic-bezier(.4, 0, 1, 1)',
+      backdropDuration: BACKDROP_DURATION_MS,
       transformOrigin: 'center center',
       frames: [
-        { transform: 'none', opacity: 1, offset: 0, easing: 'ease-out' },
-        {
-          transform: `translate3d(${round2(dx * 0.06)}px, ${round2(dy * 0.06)}px, 0) scale(1.012, 0.988)`,
-          opacity: 0.96,
-          offset: 0.25,
-          easing: 'cubic-bezier(.42, 0, .75, .2)',
-        },
-        {
-          transform: `translate3d(${round2(dx * 0.75)}px, ${round2(dy * 0.75)}px, 0) scale(0.22, 0.14)`,
-          opacity: 0,
-          offset: 1,
-        },
+        { transform: 'none', opacity: 1, offset: 0 },
+        { transform: 'translateX(14px)', opacity: 1, offset: 1 },
       ],
     }
   }
-  const ribbonScale = horiz ? 'scale(0.58, 0.26)' : 'scale(0.26, 0.58)'
+  if (mode === 'popover') {
+    return {
+      duration: POPOVER_CLOSE_DURATION_MS,
+      easing: 'cubic-bezier(.4, 0, 1, 1)',
+      backdropDuration: BACKDROP_DURATION_MS,
+      transformOrigin: 'center center',
+      frames: [
+        { transform: 'none', opacity: 1, offset: 0 },
+        { transform: 'translate3d(0, 4px, 0) scale(0.985, 0.975)', opacity: 0, offset: 1 },
+      ],
+    }
+  }
   return {
     duration: CLOSE_DURATION_MS,
-    easing: 'linear',
-    backdropDuration: 280,
+    easing: 'cubic-bezier(.4, 0, 1, 1)',
+    backdropDuration: BACKDROP_DURATION_MS,
     transformOrigin: 'center center',
     frames: [
-      { transform: 'none', opacity: 1, offset: 0, easing: 'ease-out' },
-      {
-        transform: `translate3d(${round2(dx * 0.03)}px, ${round2(dy * 0.03)}px, 0) scale(1.018, 0.982)`,
-        opacity: 1,
-        offset: 0.16,
-        easing: 'cubic-bezier(.42, 0, .75, .2)',
-      },
-      {
-        transform: `perspective(1200px) translate3d(${round2(dx * 0.44)}px, ${round2(dy * 0.44)}px, 0) ${ribbonScale} skew(${round2(skewX * 0.5)}deg, ${round2(skewY * 0.5)}deg)`,
-        opacity: 0.84,
-        offset: 0.50,
-        easing: 'cubic-bezier(.5, 0, .85, .35)',
-      },
-      {
-        transform: `perspective(1200px) translate3d(${round2(dx * 0.84)}px, ${round2(dy * 0.84)}px, 0) scale(0.16, 0.10) skew(${skewX}deg, ${skewY}deg)`,
-        opacity: 0.42,
-        offset: 0.80,
-        easing: 'ease-in',
-      },
-      {
-        transform: `perspective(1200px) translate3d(${dx}px, ${dy}px, 0) scale(0.03, 0.02) skew(${skewX}deg, ${skewY}deg)`,
-        opacity: 0,
-        offset: 1,
-      },
+      { transform: 'none', opacity: 1, offset: 0 },
+      { transform: 'translate3d(0, 6px, 0) scale(0.985, 0.975)', opacity: 0, offset: 1 },
     ],
   }
 }
@@ -1040,14 +998,15 @@ export function animateClothOpen(el, options = {}) {
     onProgress = null,
     onFinish = null,
     host = null,
+    useFunnel = false,
   } = options
   if (isReducedMotion() || !el) {
     onProgress?.(1)
     onFinish?.()
     return Promise.resolve()
   }
-  const bounds = cloneRect(el.getBoundingClientRect?.())
-  if (mode === 'cloth' && canRunFunnel(el, bounds, host)) {
+  const bounds = mode === 'cloth' && useFunnel ? cloneRect(el.getBoundingClientRect?.()) : null
+  if (mode === 'cloth' && useFunnel && canRunFunnel(el, bounds, host)) {
     return animateFunnel(el, {
       originRect,
       closing: false,
@@ -1063,21 +1022,23 @@ export function animateClothOpen(el, options = {}) {
     onFinish?.()
     return Promise.resolve()
   }
-  const spec = buildOpenSpec(el, mode, originRect)
-  if (spec.transformOrigin && el.style) {
+  const spec = buildOpenSpec(el, mode)
+  const frames = prepareAnimationFrames(el, spec.frames)
+  if (frames?.some(frame => frame.transform !== undefined) && spec.transformOrigin && el.style) {
     el.style.transformOrigin = spec.transformOrigin
   }
-  const tasks = [
-    runAnimation(el, spec.frames, {
+  const tasks = []
+  if (frames) {
+    tasks.push(runAnimation(el, frames, {
       id: 'fp-sheet-open',
       duration: spec.duration,
       easing: spec.easing,
       fill: 'none',
-    }),
-  ]
+    }))
+  }
   if (backdropEl && typeof backdropEl.animate === 'function') {
     tasks.push(
-      runAnimation(
+      runBackdropAnimation(
         backdropEl,
         [{ opacity: 0 }, { opacity: 1 }],
         { id: 'fp-backdrop-open', duration: spec.backdropDuration, easing: 'ease-out', fill: 'none' }
@@ -1100,14 +1061,15 @@ export function animateClothClose(el, options = {}) {
     onProgress = null,
     onFinish = null,
     host = null,
+    useFunnel = false,
   } = options
   if (isReducedMotion() || !el) {
     onProgress?.(0)
     onFinish?.()
     return Promise.resolve()
   }
-  const bounds = cloneRect(el.getBoundingClientRect?.())
-  if (mode === 'cloth' && canRunFunnel(el, bounds, host)) {
+  const bounds = mode === 'cloth' && useFunnel ? cloneRect(el.getBoundingClientRect?.()) : null
+  if (mode === 'cloth' && useFunnel && canRunFunnel(el, bounds, host)) {
     return animateFunnel(el, {
       originRect,
       closing: true,
@@ -1123,21 +1085,23 @@ export function animateClothClose(el, options = {}) {
     onFinish?.()
     return Promise.resolve()
   }
-  const spec = buildCloseSpec(el, mode, originRect)
-  if (spec.transformOrigin && el.style) {
+  const spec = buildCloseSpec(el, mode)
+  const frames = prepareAnimationFrames(el, spec.frames)
+  if (frames?.some(frame => frame.transform !== undefined) && spec.transformOrigin && el.style) {
     el.style.transformOrigin = spec.transformOrigin
   }
-  const tasks = [
-    runAnimation(el, spec.frames, {
+  const tasks = []
+  if (frames) {
+    tasks.push(runAnimation(el, frames, {
       id: 'fp-sheet-close',
       duration: spec.duration,
       easing: spec.easing,
       fill,
-    }),
-  ]
+    }))
+  }
   if (backdropEl && typeof backdropEl.animate === 'function') {
     tasks.push(
-      runAnimation(
+      runBackdropAnimation(
         backdropEl,
         [{ opacity: 1 }, { opacity: 0 }],
         { id: 'fp-backdrop-close', duration: spec.backdropDuration, easing: 'ease-in', fill }
@@ -1282,8 +1246,7 @@ export function wrapAnimatedModal(React, BaseModal) {
 
       if (renderedOpen) {
         const { dialog, card, scrim } = findModalElements(markerClass)
-        const canAnimate = card && !isReducedMotion() &&
-          (canRunFunnel(card, cloneRect(card.getBoundingClientRect?.()), dialog) || typeof card.animate === 'function')
+        const canAnimate = card && !isReducedMotion() && typeof card.animate === 'function'
         if (!canAnimate) {
           progressRef.current = 0
           setAttr(dialog, 'data-fp-revealing', false)
@@ -1403,8 +1366,7 @@ export function useAnimatedPresence(React, open, options = {}) {
     }
     if (!present) return
     setExiting(true)
-    const canAnimate = el && !isReducedMotion() &&
-      ((mode === 'cloth' && canRunFunnel(el, cloneRect(el.getBoundingClientRect?.()))) || typeof el.animate === 'function')
+    const canAnimate = el && !isReducedMotion() && typeof el.animate === 'function'
     if (!canAnimate) {
       progressRef.current = 0
       if (el && mode === 'cloth') {
