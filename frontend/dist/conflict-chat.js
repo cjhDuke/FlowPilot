@@ -144,7 +144,8 @@ export function createConflictFeedback(React, {Button}, request) {
       tone: 'busy',
       id: first.id,
       label: pending.length > 1 ? `${pending.length} 条冲突处理待验收 · 查看结果`
-        : `PR #${first.delivery_pr_number || first.pr_number} 待验收 · 查看结果`,
+        : first.source_kind === 'local_worktree' ? `本机 ${first.requirement_title} 待验收 · 查看结果`
+          : `PR #${first.delivery_pr_number || first.pr_number} 待验收 · 查看结果`,
     })
     const signature = items.map(item => item.key).join('|')
     const [dismissed, setDismissed] = useState(() => new Set())

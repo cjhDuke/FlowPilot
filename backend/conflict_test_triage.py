@@ -31,6 +31,12 @@ CREATE TABLE IF NOT EXISTS wb_conflict_followup (
 def prepare(session):
     path = Path(session["worktree_path"])
     branch = session.get("base_branch") or "main"
+    if session.get("source_kind") == "local_worktree":
+        base = session["local_base"]
+        head = _git(path, "rev-parse", "HEAD").strip()
+        if head != (session["local_candidate"] or base):
+            raise RuntimeError("本机候选提交已变化，请重新创建合并。")
+        return _prepare_merge(path, base, head, session["local_head"])
     remotes = git_tree._remote_names(path)
     requested = session.get("base_remote") or ""
     remote = requested if requested in remotes else ""
@@ -47,7 +53,11 @@ def prepare(session):
         _git(path, "fetch", "--no-tags", "--", remote, f"refs/heads/{branch}")
     base = _git(path, "rev-parse", "FETCH_HEAD" if remote else f"refs/heads/{branch}").strip()
     head = _git(path, "rev-parse", "HEAD").strip()
-    result = git_tree._run(path, ["merge", "--no-ff", "--no-commit", base],
+    return _prepare_merge(path, base, head, base)
+
+
+def _prepare_merge(path, base, head, incoming):
+    result = git_tree._run(path, ["merge", "--no-ff", "--no-commit", incoming],
                            check=False, timeout=120)
     conflicts = sorted(_paths(path, "diff", "--name-only", "--diff-filter=U", "-z"))
     if result.returncode and not conflicts:
@@ -187,7 +197,9 @@ def verify(session, report, *, select_optional, event, on_process, cancelled, au
     if git_tree._operation_blocker(path) not in ("", "合并"):
         raise RuntimeError("工作树存在其他未结束的 Git 操作。")
     ancestor = git_tree._is_ancestor(path, base, head)
-    if not ancestor and _git(path, "rev-parse", "MERGE_HEAD").strip() != base:
+    incoming = session.get("local_head") or base
+    if (not ancestor or incoming != base and not git_tree._is_ancestor(path, incoming, head)) and (
+            _git(path, "rev-parse", "MERGE_HEAD").strip() != incoming):
         raise RuntimeError("合并目标与固定的基线不一致。")
 
     if _paths(path, "diff", "--name-only", "-z"):
@@ -806,10 +818,12 @@ def commit(session, tree, auto_push):
         raise RuntimeError("测试后工作树发生变化，请重新验证。")
     pending = git_tree._operation_blocker(path) == "合并"
     if pending or _git(path, "rev-parse", "HEAD^{tree}").strip() != tree:
-        _git(path, "commit", "-m", "Resolve merge conflicts")
+        message = (f"Merge {session['local_source']} into {session['base_branch']}"
+                   if session.get("local_source") else "Resolve merge conflicts")
+        _git(path, "commit", "-m", message)
     if _git(path, "rev-parse", "HEAD^{tree}").strip() != tree:
         raise RuntimeError("提交内容与通过验证的目录树不一致。")
-    if auto_push and session.get("source_kind") != "github_pr" and git_tree._remote_names(path):
+    if auto_push and session.get("source_kind") not in ("github_pr", "local_worktree") and git_tree._remote_names(path):
         target = session.get("pr_head_ref") or session["branch"]
         _git(path, "push", "origin", f"HEAD:refs/heads/{target}")
 
