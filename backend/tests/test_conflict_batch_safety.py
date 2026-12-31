@@ -5,6 +5,7 @@ import pytest
 
 import conflict_agent as ca
 import conflict_batch_integration as bi
+import conflict_report
 from test_conflict_resolution import _client
 
 
@@ -15,15 +16,6 @@ def _git(path, *args):
     )
     assert result.returncode == 0, result.stdout + result.stderr
     return result.stdout.strip()
-
-
-def test_exit_kind_distinguishes_timeout_crash_termination_and_assertion():
-    assert ca._check_exit(dict(exit_code=None, status="blocked", timed_out=True)) == "timeout"
-    assert ca._check_exit(dict(exit_code=0xC0000005, status="failed")) == "crash"
-    assert ca._check_exit(dict(exit_code=-9, status="failed")) == "process_terminated"
-    assert ca._check_exit(dict(exit_code=1, status="failed")) == "assertion_or_test_failure"
-    assert ca._check_exit(dict(exit_code=2, status="failed")) == "process_terminated"
-    assert ca._check_exit(dict(exit_code=0, status="passed")) == "success"
 
 
 def _merge_repo(tmp_path):
@@ -114,43 +106,36 @@ def test_publish_target_refuses_when_remote_target_advanced(tmp_path):
     assert _git(remote, "rev-parse", "refs/heads/main") == advanced
 
 
-def test_batch_verification_has_no_fake_data_and_passed_suite_has_no_remaining(
-    tmp_path,
-):
+def test_batch_verification_exposes_candidate_snapshot_only(tmp_path):
     client = _client(tmp_path)
     empty = {"repo_root": str(tmp_path), "agent_session_id": ""}
     with client.app.state.connect() as conn:
-        ca._init(conn)
         public = ca._verification_public(conn, empty)
     assert public["has_data"] is False
     assert public["status"] == "none"
     assert public["summary"] == "暂无"
-    assert public["remaining_cases"] == []
+    assert public["base"] == public["head"] == public["tree"] == "暂无"
+    assert set(public) == {
+        "status", "has_data", "summary", "base", "head", "tree", "updated",
+    }
 
     report = {
-        "status": "passed", "summary": "通过", "base": "b", "head": "h",
-        "tree": "t", "planned_cases": 1, "updated": "now",
-        "tests": [{
-            "file": "pytest", "status": "passed", "reason": "通过",
-            "completed_cases": 12, "exit_code": 0, "exit_kind": "success",
-            "passed_cases": ["test_a.py::test_one"], "failures": [],
-            "cases": [{
-                "id": "suite::pytest", "name": "全量套件：pytest",
-                "status": "passed", "whole_file": True, "required": True,
-            }],
-        }],
+        "status": "agent_review", "summary": "Agent 候选待验收",
+        "base": "b", "head": "h", "tree": "t", "updated": "now",
     }
     with client.app.state.connect() as conn:
-        conn.execute(
-            "INSERT OR REPLACE INTO wb_conflict_triage(session_id,report) VALUES(?,?)",
-            ("agent-1", ca.json.dumps(report, ensure_ascii=False)),
-        )
+        conflict_report.save(conn, "agent-1", report)
         conn.commit()
         public = ca._verification_public(conn, {
             "repo_root": str(tmp_path), "agent_session_id": "agent-1",
         })
     assert public["has_data"] is True
-    assert public["completed_cases"] == 12
-    assert public["remaining_cases"] == []
-    assert public["tests"][0]["remaining_cases"] == []
-    assert public["tests"][0]["exit_kind"] == "success"
+    assert public == {
+        "status": "agent_review",
+        "has_data": True,
+        "summary": "Agent 候选待验收",
+        "base": "b",
+        "head": "h",
+        "tree": "t",
+        "updated": "now",
+    }

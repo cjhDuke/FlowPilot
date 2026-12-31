@@ -3,7 +3,7 @@ import {createConfirmController, createConfirmDialog} from './confirm-dialog.js'
 import {useAnimatedPresence} from './sheet-motion.js'
 import {
   forgetRecent, readLastRepo, readRecent, rememberLastRepo, rememberRecent, preloadTopology,
-} from './git-tree.js?v=jelly6'
+} from './git-tree.js?v=jelly7'
 
 const pathValue = item => typeof item === 'string' ? item : item?.repo || item?.path || ''
 export function mergeProjectPaths(recent = [], known = [], currentRepo = '') {

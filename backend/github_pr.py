@@ -22,7 +22,6 @@ from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
 
 import git_proxy
-import conflict_repo_lock
 import git_tree
 import key_store
 import sqlite_runtime
@@ -1708,15 +1707,13 @@ def _sync_after_merge(repo, branch):
         }
 
 
-def merge_pull(conn, number, body, *, conflict_guard=None, conflict_repo=''):
+def merge_pull(conn, number, body, *, conflict_guard=None):
     if not isinstance(number, int) or number < 1:
         raise GitHubError("Pull Request 编号不合法。", 422, "invalid_number")
     if not body.confirm:
         raise GitHubError("请先确认合并 Pull Request。", 409, "confirmation_required")
     workspace = _workspace(body.repo, require_upstream=True)
     base_path, info = workspace["path"], workspace["base"]
-    if conflict_guard and conflict_repo != info["full_name"].casefold():
-        raise GitHubError("目标仓库已变化，请恢复持锁时的 GitHub 远端。", 409, "conflict_lock_repo")
     token = _read_connection(conn)
     path = f"{_repo_path(info)}/pulls/{number}"
     sqlite_runtime.release_write_transaction(conn, "查询 GitHub Pull Request 合并状态")
@@ -1746,27 +1743,21 @@ def merge_pull(conn, number, body, *, conflict_guard=None, conflict_repo=''):
             if conflict_guard and (
                 (raw.get("base") or {}).get("ref") != "main" or not body.expected_head
             ):
-                raise GitHubError("持锁会话必须验收合并到目标仓库的 main。", 409, "conflict_lock_base")
+                raise GitHubError("冲突验收只能合并到目标仓库的 main。", 409, "conflict_base")
             if already_merged:
                 result = {"merged": True, "sha": raw.get("merge_commit_sha")}
             else:
                 if conflict_guard:
                     conflict_guard()
-                else:
-                    ref = conflict_repo_lock.REF.removeprefix("refs/")
-                    refs = _request_json(client, "GET", f"{_repo_path(info)}/git/matching-refs/{ref}", token)
-                    if not isinstance(refs, list):
-                        raise GitHubError("无法确认远端仓库锁状态。", 502, "conflict_lock")
-                    if any(entry.get("ref") == conflict_repo_lock.REF for entry in refs):
-                        raise GitHubError(
-                            "该仓库的冲突处理会话正在持锁，请在持锁会话中验收合并。",
-                            409, "conflict_lock_held",
-                        )
                 result = _request_json(client, "PUT", f"{path}/merge", token, payload=merge_payload)
             if not isinstance(result, dict) or not result.get("merged"):
                 raise GitHubError("GitHub 没有确认这次 Pull Request 合并。", 502, "merge_unconfirmed")
-        except (conflict_repo_lock.LockError, git_tree.GitError) as exc:
-            raise GitHubError(f"远端仓库锁操作失败：{exc}", getattr(exc, "status_code", 502), "conflict_lock") from exc
+        except (RuntimeError, git_tree.GitError) as exc:
+            raise GitHubError(
+                f"合并前置校验失败：{exc}",
+                getattr(exc, "status_code", 502),
+                "conflict_guard",
+            ) from exc
     base_ref = str((raw.get("base") or {}).get("ref") or "")
     head_ref = str((raw.get("head") or {}).get("ref") or "")
     head_sha = str((raw.get("head") or {}).get("sha") or "")

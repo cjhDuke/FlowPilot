@@ -6,6 +6,7 @@ import pytest
 
 import conflict_agent as ca
 import conflict_batch_integration as bi
+import conflict_report
 import github_pr
 from test_conflict_batch_agent import API, _git
 from test_conflict_resolution import _client
@@ -146,10 +147,10 @@ def test_batch_agent_controls_clean_merges_and_receives_review(tmp_path, monkeyp
             _git(path, "merge", "--no-ff", heads[number], "-m", f"Merge PR #{number}")
         return SimpleNamespace(ok=True, status="completed", text="已按顺序合入", error="", metadata={})
 
-    monkeypatch.setattr(ca.triage, "verify", lambda *a, **k: pytest.fail("不应启动平台测试"))
+    assert not hasattr(conflict_report, "verify")
     monkeypatch.setattr(ca, "run_cli_harness", fake_cli)
     created = client.post(API + "/batches", json={
-        "repo": str(root), "pr_numbers": [1, 2], "merge_mode": "manual",
+        "repo": str(root), "pr_numbers": [1, 2],
     })
     assert created.status_code == 202, created.text
     batch_id = created.json()["batch"]["id"]
@@ -170,7 +171,9 @@ def test_batch_agent_controls_clean_merges_and_receives_review(tmp_path, monkeyp
     assert _git(worktree, "status", "--porcelain") == ""
     detail = client.get(API + f"/batches/{batch_id}").json()
     assert detail["verification"]["status"] == "agent_review"
-    assert detail["verification"]["tests"] == []
+    assert set(detail["verification"]) == {
+        "status", "has_data", "summary", "base", "head", "tree", "updated",
+    }
     assert _git(worktree, "rev-parse", "HEAD^2") == heads[1]
     assert _git(worktree, "rev-parse", "HEAD^1^2") == heads[2]
     evidence = ca.batch_integration.inspect_merges(worktree, base, items)

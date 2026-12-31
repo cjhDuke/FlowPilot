@@ -45,29 +45,28 @@ export function conflictProgress(session, now = Date.now()) {
       seconds >= 30 && `已 ${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒没有新输出`,
     ].filter(Boolean).join(' · ')
   }
-  const tests = session.triage?.tests || []
-  const active = tests.filter(test => test.status === 'running' || test.comparison?.status === 'running')
-  if (active.length) {
-    const finished = tests.filter(test => !['running', 'pending'].includes(test.status)).length
-    return `已完成 ${finished}/${tests.length} 项 · ` + active.map(test => {
-      const comparing = test.comparison?.status === 'running'
-      const run = comparing ? test.comparison : test
-      return (comparing ? '对照 main ' : '正在验证 ') + test.file
-        + (run.completed_cases ? `（已执行 ${run.completed_cases} 个用例）` : '')
-    }).join('、')
-  }
-  const last = session.events.at(-1)
+  const last = session.events?.at(-1)
   return last?.title || '正在处理冲突'
 }
 
 export function conflictWatching(batch) {
-  return Boolean(batch?.watch_new_prs)
+  return Boolean(batch?.agent_session_id && batch.watch_new_prs)
     && ['watching', 'waiting_acceptance', 'failed'].includes(batch.status)
-    && (!batch.agent_session_id || !batch.publish_state || batch.publish_state === 'pending')
+    && (!batch.publish_state || batch.publish_state === 'pending')
+}
+
+export function conflictActive(session) {
+  if (!session || session.archived) return false
+  const batch = session.batch || {}
+  if (batch.agent_session_id || session.batch_agent_session_id || session.batch_id) {
+    return ['processing', 'queued'].includes(batch.status)
+  }
+  return conflictRunning(session.status)
 }
 
 export function conflictLive(session) {
   if (!session || session.archived) return false
+  if (['completed', 'terminated', 'cancelled'].includes(session.batch?.status)) return false
   return conflictWatching(session.batch) || ['queued', 'running', 'awaiting_acceptance', 'failed', 'paused', 'cancelling']
     .includes(session.status)
     || ['processing', 'waiting_acceptance', 'failed', 'paused']
@@ -78,8 +77,6 @@ export function conflictReviewable(session) {
   const batch = session.batch
   return !batch?.agent_session_id && session.status === 'awaiting_acceptance'
     && !['merged', 'closed'].includes(session.pr_state)
-    && (!batch || (batch.merge_mode !== 'auto' && batch.status === 'waiting_acceptance'
-      && (!batch.current_session_id || batch.current_session_id === session.id)))
 }
 
 export function conflictReviewQueue(sessions) {
@@ -140,8 +137,7 @@ export function createConflictFeedback(React, {Button}, request) {
     useEffect(() => {
       refresh()
     }, [open, refresh])
-    const active = sessions.some(session => !session.archived
-      && (conflictRunning(session.status) || session.batch?.status === 'processing'))
+    const active = sessions.some(conflictActive)
     const watching = sessions.some(session => !session.archived && conflictWatching(session.batch))
     const live = sessions.some(conflictLive)
     useEffect(() => {
@@ -162,15 +158,14 @@ export function createConflictFeedback(React, {Button}, request) {
     const pending = [...conflictBatchReviewQueue(sessions), ...conflictReviewQueue(sessions)]
     const first = pending[0]
     const issue = conflictBatchRepresentatives(sessions.filter(item => !item.archived))
-      .find(item => item.batch && (item.batch.agent_session_id || item.batch.current_session_id === item.id)
+      .find(item => item.batch?.agent_session_id
         && ['paused', 'failed'].includes(item.batch.status))
     const items = []
     if (issue) items.push({
       key: `issue:${issue.id}:${issue.batch?.status || ''}`,
       tone: 'error',
-      id: issue.batch.agent_session_id || issue.id,
-      label: issue.batch.agent_session_id ? '冲突批次待处理 · 查看原因'
-        : `PR #${issue.pr_number} 批次待处理 · 查看原因`,
+      id: issue.batch.agent_session_id,
+      label: '冲突批次待处理 · 查看原因',
     })
     if (first) items.push({
       key: `review:${pending.map(item => `${item.id}:${item.status}`).join('|')}`,
@@ -342,14 +337,7 @@ export function conflictTaskTimeline(events = []) {
 export function createConflictChat(React, {Button}, request = null) {
   const {createElement: h, useEffect, useRef, useState} = React
   const AgentReply = createAgentReply(React)
-  function reply(text) {
-    if (!text?.includes('<<<FLOWPILOT_TEST_PLAN>>>')) return h(AgentReply, {text})
-    return text.split(/<<<FLOWPILOT_TEST_PLAN>>>([\s\S]*?)(?:<<<END_FLOWPILOT_TEST_PLAN>>>|$)/g)
-      .map((part, key) => key % 2
-        ? h('details', {key, className: 'ca-plan-json'},
-          h('summary', null, '选测清单 · 查看原始 JSON'), h('pre', null, part.trim()))
-        : part.trim() && h(AgentReply, {key, text: part.trim()}))
-  }
+  const reply = text => h(AgentReply, {text})
   const timeLabel = value => value && new Date(value).toLocaleTimeString('zh-CN', {hour12: false})
   const kindLabels = {
     tool_call: '工具', tool_result: '结果', command: '命令', file_change: '文件',
@@ -532,7 +520,7 @@ export function createConflictChat(React, {Button}, request = null) {
     const disabled = busy || stopping || (blocked && !running) || session.pr_state === 'merged'
       || session.status === 'merged_cleaned'
     const canSubmit = !disabled && (!running || Boolean(draft.trim()))
-    const chatHint = hint || (running ? '执行过程实时更新，可滚动查看' : '查看合并、固定门禁与返工过程')
+    const chatHint = hint || (running ? '执行过程实时更新，可滚动查看' : '查看 Agent 回复与执行过程')
     const syncFollowing = element => {
       const atBottom = element.scrollHeight - element.scrollTop - element.clientHeight < 40
       follow.current = atBottom

@@ -164,7 +164,7 @@ export function createUsageGuide(React, glass) {
           h('p', null, description)))),
       h('div', { className: 'fp-guide-check' },
         h('strong', null, '冲突合并'),
-        h('span', null, '远端 PR 由单 Agent 在隔离集成分支自主处理，整批验证并验收后统一更新远端。本机 Worktree 从本地目标创建候选，按勾选顺序试合并和验证，无需 PR 或推送。')),
+        h('span', null, '远端 PR 由单 Agent 在隔离集成分支自主处理，整批验证并验收后统一更新远端。本机 Worktree 从本地目标创建候选，按勾选顺序合并和验证，无需 PR 或推送。')),
       h('div', { className: 'fp-guide-tip' },
         h('b', null, '验收与清理'),
         h('span', null, '本机合并逐条人工验收后只快进本地目标，源工作树保留。远端批次整体验收一次。清理候选时保留分支、提交、会话记录和恢复引用。')),

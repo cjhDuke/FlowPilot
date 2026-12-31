@@ -79,4 +79,8 @@ test('PR detail renders per-file diff and supports guarded merge handlers', () =
   assert.match(source, /patch_truncated/)
   assert.match(source, /mergeHandler/)
   assert.match(source, /mergeDisabledReason/)
+  assert.match(source, /mergeOnly = false/)
+  assert.match(source, /const method = mergeOnly \? 'merge' : mergeMethod/)
+  assert.match(source, /mergeOnly\s*\? h\('p', null, '合并方式：仅创建合并提交，保留独立双亲提交/)
+  assert.match(source, /: h\('label', null, '合并方式',[\s\S]*?Choice, \{items: MERGE_METHODS/)
 })

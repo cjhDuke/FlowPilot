@@ -2,7 +2,7 @@ import {commitBranchContext, foldMergedTracks, focusKeepingBranch, graphGeometry
   remoteFocus, soloFocus, squashMergeLinks, summarizeRefs, topologyLayout}
   from './git-graph.js?v=glisse5'
 import {connectionFor} from './model-profiles.js'
-import {createGitHubPR} from './github-pr.js'
+import {createGitHubPR} from './github-pr.js?v=conflict2'
 import {ciMeta, ciState, ciSummaryText} from './ci-status.js'
 import {createJellyCollapse, useAnimatedPresence} from './sheet-motion.js'
 import {

@@ -8,8 +8,9 @@ import pytest
 
 import check_runner
 import conflict_agent as ca
+import conflict_report
 from test_conflict_resolution import (
-    _advance_base, _client, _repo, _requirement, requirement_lock_remote,
+    _advance_base, _client, _repo, _requirement, requirement_workspace,
 )
 
 
@@ -164,10 +165,9 @@ def test_final_reply_links_only_visible_text_body():
 
 
 def test_conflict_agent_persists_stream_events_before_turn_finishes(
-    tmp_path, monkeypatch, requirement_lock_remote,
+    tmp_path, monkeypatch, requirement_workspace,
 ):
     client = _client(tmp_path)
-    client.put(API + "/config", json={"auto_test": False})
     root, worktree = _repo(tmp_path)
     _advance_base(root)
     requirement_id = _requirement(client, root, worktree)
@@ -208,10 +208,7 @@ def test_conflict_agent_persists_stream_events_before_turn_finishes(
         )
 
     monkeypatch.setattr(ca, "run_cli_harness", fake_harness)
-    monkeypatch.setattr(
-        ca.triage, "verify",
-        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("stream captured")),
-    )
+    assert not hasattr(conflict_report, "verify")
     response = client.post(
         f"{API}/sessions/{session_id}/run", json={"cli_id": "codex"},
     )

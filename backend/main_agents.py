@@ -44,7 +44,6 @@ import requirement_attachments
 import repositories
 import git_tree
 import sqlite_runtime
-import worktree_env
 import worktree_ops
 import scheduler as scheduler_module
 
@@ -538,17 +537,33 @@ _ACTIVE_SUBTASKS: dict[str, dict] = {}
 # MCP and the built-in CLI own their child threads in a separate process.
 _EXTERNAL_TOOL_TURNS: set[tuple[str, str]] = set()
 CONFLICT_PARENT_PREFIX = flowpilot_tools.CONFLICT_PARENT_PREFIX
-CONFLICT_DELIVERY_EVENT_PREFIX = flowpilot_tools.CONFLICT_DELIVERY_EVENT_PREFIX
 SUBTASK_CANCELLED_ERROR = "主 Agent 已取消，子任务已中断。"
 SUBTASK_STALE_ERROR = "子任务执行线程已结束，结果未回写（可能因服务重启或执行被中断）。"
+CONFLICT_GIT_ISOLATION_MODES = (
+    "local_worktree", "batch", "github_pr", "requirement",
+)
+
+
+def conflict_git_isolation_env(mode: str = "") -> dict[str, str]:
+    """Keep conflict-owned subprocesses local and non-interactive."""
+    if str(mode or "") not in CONFLICT_GIT_ISOLATION_MODES:
+        return {}
+    return {
+        "GIT_ALLOW_PROTOCOL": "file",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GCM_INTERACTIVE": "Never",
+        "GIT_CONFIG_COUNT": "3",
+        "GIT_CONFIG_KEY_0": "credential.helper",
+        "GIT_CONFIG_VALUE_0": "",
+        "GIT_CONFIG_KEY_1": "core.hooksPath",
+        "GIT_CONFIG_VALUE_1": os.devnull,
+        "GIT_CONFIG_KEY_2": "commit.gpgsign",
+        "GIT_CONFIG_VALUE_2": "false",
+    }
 
 
 def _is_conflict_parent(agent_id: str) -> bool:
     return str(agent_id or "").startswith(CONFLICT_PARENT_PREFIX)
-
-
-def conflict_delivery_event_id(turn_message_id: str) -> str:
-    return CONFLICT_DELIVERY_EVENT_PREFIX + str(turn_message_id or "")
 
 
 def _delegation_parent(conn, agent_id: str) -> dict | None:
@@ -577,12 +592,17 @@ def _delegation_parent(conn, agent_id: str) -> dict | None:
             session.get("requirement_title")
             or f"PR #{session.get('pr_number') or ''}"
         )
-        return {
+        source_kind = str(session.get("source_kind") or "")
+        conflict_mode = (
+            source_kind if source_kind in CONFLICT_GIT_ISOLATION_MODES else ""
+        )
+        parent = {
             "id": identifier,
             "agent_kind": "conflict",
             "session_id": session_id,
             "requirement_id": str(session.get("requirement_id") or ""),
             "requirement_title": title,
+            "repo_root": str(session.get("repo_root") or ""),
             "worktree_path": worktree,
             "workspace_path": worktree,
             "branch": str(session.get("branch") or ""),
@@ -600,11 +620,16 @@ def _delegation_parent(conn, agent_id: str) -> dict | None:
                     ),
                 },
                 "workspace": {
+                    "repo_root": str(session.get("repo_root") or ""),
                     "worktree_path": worktree,
                     "branch": str(session.get("branch") or ""),
                 },
             },
         }
+        if conflict_mode:
+            parent["conflict_mode"] = conflict_mode
+            parent["context_packet"]["workspace"]["conflict_mode"] = conflict_mode
+        return parent
     row = conn.execute(
         "SELECT * FROM wb_main_agent WHERE id=?",
         (identifier,),
@@ -1537,28 +1562,6 @@ def _default_delegation_modules() -> list[dict]:
         }
         for spec in DELEGATION_MODULE_SPECS
     ]
-
-
-def _conflict_delivery_tool() -> dict:
-    return {
-        "type": "function",
-        "function": {
-            "name": "request_delivery",
-            "description": (
-                "完成本轮工作并自行验证后，向 FlowPilot 登记交付。"
-                "调用后结束本轮，不要运行流程中的其他命令或继续修改。"
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "summary": {
-                        "type": "string",
-                        "description": "改动和自行验证结果的简短摘要",
-                    },
-                },
-            },
-        },
-    }
 
 
 def _normalize_delegation_modules(
@@ -6074,6 +6077,8 @@ def _subtask_prompt(
         lines.append(f"- 基准提交：{base_commit}")
     if isolated:
         lines.append("- 这是独立隔离工作区；只在此处修改，完成后由主 Agent 查看差异并整合，不要提交、推送或改动父工作区。")
+    if agent.get("conflict_mode") in CONFLICT_GIT_ISOLATION_MODES:
+        lines.append("- 本子任务禁止访问远端 Git，只能在当前隔离工作区内执行本地 Git 与验证命令。")
     lines.extend([
         "",
         "## 子任务",
@@ -6263,6 +6268,32 @@ def _new_subtask_workspace(connect, agent: dict, task_id: str) -> tuple[str, str
             return str(target), base_commit
         raise ValueError(f"子任务隔离工作区路径已存在且不是有效 Worktree：{target}")
     with git_tree._repo_lock(git_tree._repo_key(repo_root)):
+        available = git_tree._run(
+            repo_root, ["cat-file", "-e", f"{base_commit}^{{commit}}"], check=False,
+        )
+        if available.returncode:
+            source_ref = repositories._git(
+                parent_worktree, "symbolic-ref", "HEAD",
+            ).decode("utf-8", "replace").strip()
+            if not source_ref.startswith("refs/heads/"):
+                raise ValueError("父工作区处于分离 HEAD，无法导入其当前提交。")
+            imported_ref = f"refs/flowpilot/subtasks/{safe_task[:72]}"
+            fetched = git_tree._run(
+                repo_root,
+                [
+                    "fetch", "--no-tags", "--no-write-fetch-head", "--",
+                    str(parent_worktree), f"+{source_ref}:{imported_ref}",
+                ],
+                check=False,
+                timeout=120,
+            )
+            landed = git_tree._text(git_tree._run(
+                repo_root, ["rev-parse", "--verify", f"{imported_ref}^{{commit}}"],
+                check=False,
+            )).strip()
+            if fetched.returncode or landed != base_commit:
+                detail = git_tree._failure_text(fetched) if fetched.returncode else "提交不一致"
+                raise ValueError(f"无法把父工作区提交导入仓库：{detail}")
         target.parent.mkdir(parents=True, exist_ok=True)
         created = git_tree.create_worktree(
             repo=str(repo_root),
@@ -6934,6 +6965,9 @@ def _run_subtask(connect, agent_id: str, task_id: str) -> None:
                     )
                     base_id = _resolve_cli_base_id(conn, task["executor_id"])
                     env = _resolve_cli_api_env(conn, task["executor_id"])
+                    env.update(conflict_git_isolation_env(
+                        str(agent.get("conflict_mode") or ""),
+                    ))
                     extra = []
                     if base_id == "claude":
                         extra, policy = _child_cli_policy(
@@ -7518,8 +7552,6 @@ def _execute_tool(
         return {"ok": False, "error": "工具参数必须是 JSON 对象。"}
     role = flowpilot_tools.role_for_agent(agent)
     if not flowpilot_tools.role_allows_tool(role, name):
-        if name == flowpilot_tools.DELIVERY_TOOL_NAME:
-            return {"ok": False, "error": "只有冲突处理 Agent 可以请求交付验收。"}
         return {"ok": False, "error": flowpilot_tools.forbidden_tool_message(role, name)}
     if name == "read_attachment":
         attachment_id = str(args.get("attachment_id") or "").strip()
@@ -7804,46 +7836,6 @@ def _execute_tool(
                 )
             conn.commit()
         return {"ok": True, "saved_chars": len(notes)}
-    if name == "request_delivery":
-        identifier = str(agent.get("id") or "")
-        if not _is_conflict_parent(identifier):
-            return {"ok": False, "error": "只有冲突处理 Agent 可以请求交付验收。"}
-        session_id = identifier[len(CONFLICT_PARENT_PREFIX):]
-        summary = str(args.get("summary") or "").strip()[:1200]
-        with connect() as conn:
-            session_exists = conn.execute(
-                "SELECT 1 FROM wb_conflict_session WHERE id=?",
-                (session_id,),
-            ).fetchone()
-            if not session_exists:
-                return {"ok": False, "error": "当前冲突处理会话不存在。"}
-            if _unfinished_task_count(conn, identifier):
-                return {"ok": False, "error": "仍有子任务未结束，请先用 wait_tasks 等待并整合结果，再请求交付。"}
-            conn.execute(
-                "INSERT OR IGNORE INTO wb_conflict_event"
-                "(id,session_id,kind,title,detail,data,created) "
-                "VALUES(?,?,?,?,?,?,?)",
-                (
-                    conflict_delivery_event_id(message_id),
-                    session_id,
-                    "delivery_request",
-                    "请求交付验收",
-                    summary or "Agent 已请求交付验收。",
-                    json.dumps(
-                        {
-                            "event": "delivery_request",
-                            "turn_message_id": message_id,
-                        },
-                        ensure_ascii=False,
-                    ),
-                    now(),
-                ),
-            )
-            conn.commit()
-        return {
-            "ok": True,
-            "next": "已登记交付请求。请汇总实际验证结果并结束本轮。",
-        }
     return {"ok": False, "error": f"未知工具：{name}"}
 
 

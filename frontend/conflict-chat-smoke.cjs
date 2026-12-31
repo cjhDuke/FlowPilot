@@ -24,11 +24,6 @@ async function check() {
       pr_url: origin + '/pull/57', branch: 'feat/demo', status: 'ready', cli_id: 'codex',
       source_kind: 'github_pr', pr_head_ref: 'feat/demo', base_branch: 'main',
       worktree_path: 'D:/FlowPilot/data/worktrees/conflict-57', worktree_exists: true,
-      integration: {
-        branch: 'flowpilot/integration/main', base_branch: 'main',
-        worktree_path: 'D:/FlowPilot/data/worktrees/integration-main',
-        head_sha: 'abcdef1234567890',
-      },
     }
     const messages = []
     const events = []
@@ -49,11 +44,31 @@ async function check() {
       'read section join report extract prioritize aggregate summarize identify risk acceptance review'
         .split(' ').map(key => [key, {label: key, params: [], inputs: [0, 1], output: 'text'}]),
     )
+    const githubStatus = {
+      configured: true, connected: true, needs_reconnect: false,
+      account: {login: 'tester'}, repository: {full_name: 'acme/demo'},
+      origin_repository: {full_name: 'acme/demo'},
+      upstream_repository: {full_name: 'acme/demo'},
+      upstream_required: false, fork: null, repository_error: '',
+    }
+    const pull = {
+      number: 57, title: '冲突回归', body: '', state: 'open', draft: false, merged: false,
+      mergeable: true, mergeable_state: 'clean', html_url: session.pr_url,
+      user: {login: 'tester'}, created_at: '2026-12-25T00:00:00Z',
+      updated_at: '2026-12-25T00:00:00Z',
+      head: {ref: 'feat/demo', sha: 'head-57', repo: {full_name: 'acme/demo'}},
+      base: {ref: 'main', sha: 'base-57', repo: {full_name: 'acme/demo'}},
+    }
     let submissions = 0
     let accepts = 0
     const routes = {
       '/api/tools': () => tools,
       '/api/workbench/session': () => ({token: 'test'}),
+      '/api/github/status': () => githubStatus,
+      '/api/github/pulls/57': () => ({
+        pull, checks: {state: 'success', runs: [], statuses: [], summary: '全部通过'},
+        files: [], warnings: [],
+      }),
       [endpoint + '/config']: () => ({
         config: {cli_id: 'codex'},
         clis: [{id: 'codex', name: 'Codex'}],
@@ -122,11 +137,10 @@ async function check() {
     }
     await page.getByRole('heading', {name: '冲突合并 Agent'}).waitFor()
     await page.getByRole('button', {name: /PR #57 · 冲突回归/}).click()
-    await page.getByText('统一合并工作树', {exact: true}).waitFor()
     await page.getByText(/本 PR 工作树/).waitFor()
     const treeMap = page.locator('.ca-tree-map')
-    assert.ok(await treeMap.getByText('D:/FlowPilot/data/worktrees/integration-main', {exact: true}).isVisible())
     assert.ok(await treeMap.getByText('D:/FlowPilot/data/worktrees/conflict-57', {exact: true}).isVisible())
+    assert.equal(await page.getByText('统一合并工作树').count(), 0)
     const initialLayout = await page.evaluate(() => {
       const textarea = document.querySelector('.ca-chat .ma-composer textarea')
       const placeholder = getComputedStyle(textarea, '::placeholder')
@@ -150,9 +164,9 @@ async function check() {
     assert.equal(initialLayout.textareaShadow, 'none')
     assert.notEqual(initialLayout.placeholderColor, 'rgb(30, 35, 44)')
     assert.ok(initialLayout.placeholderOpacity <= .8)
-    const [prCard, lockCard] = initialLayout.infoCards
-    assert.ok(lockCard.top >= prCard.bottom, '信息区折叠面板应纵向排列且互不遮挡')
-    assert.ok(Math.abs(prCard.left - lockCard.left) < 2 && Math.abs(prCard.width - lockCard.width) < 2)
+    const [prCard] = initialLayout.infoCards
+    assert.ok(prCard.width > 0)
+    assert.equal(initialLayout.infoCards.length, 1)
     assert.ok(initialLayout.infoMaxHeight <= 42, '折叠标题与状态文字应保持单行对齐')
     assert.ok(initialLayout.cardSpread < 2)
 
@@ -190,19 +204,11 @@ async function check() {
     await page.getByText('正在核对两个分支的搜索逻辑', {exact: true}).waitFor()
     session.context_mode = 'manual_resume'
     session.context_summary = '用户要求：先跑冲突回归'
-    session.triage = {
-      status: 'failed', tests: [{file: 'search', status: 'passed'}, {file: 'notice', status: 'blocked'}],
-      recovery: {round: 1, prior_rounds: 2, limit: 8, stalled: 1, elapsed: 38, minutes: 90,
-        strategy: '核对交互断言', fixed: ['search'], blocking: ['notice'],
-        history: [{attempt: 2, round: 2, changed: true, files: ['search.js'], result: '修复搜索'}]},
-    }
     await page.getByText(/最近对话.*沿用原会话/).waitFor()
-    await page.getByText(/复测通过 1 项.*仍阻断 1 项.*此前已排查 2 轮/).waitFor()
-    await page.getByText('查看历史修复记录').click()
-    await page.getByText('search.js', {exact: true}).waitFor()
+    assert.equal(await page.locator('.ca-info > details').count(), 1)
     await page.locator('#ca-info-pr > summary').click()
     assert.equal(await page.locator('.ca-info > details[open]').count(), 1)
-    assert.equal(await page.locator('#ca-info-tests').getAttribute('open'), null)
+    assert.equal(await page.locator('#ca-info-pr').getAttribute('open'), '')
 
     await page.setViewportSize({width: 390, height: 844})
     await page.waitForTimeout(100)
@@ -213,74 +219,22 @@ async function check() {
     assert.equal(narrowOverflow, false, '窄屏不应出现横向溢出')
     await page.setViewportSize({width: 1280, height: 900})
 
-    const abnormalReason = 'pytest 进程异常终止，退出码 -1。已保留 251 个已通过用例，自动续跑后仍异常终止。'
-    const interruptedReason = '验证因服务关闭中断，已保存断点，重启后可继续。'
     session.status = 'failed'
-    session.triage = {
-      status: 'manual',
-      summary: '1 项测试进程异常终止，已保留已通过用例。1 项阻断，0 项既有相关失败，0 项既有无关失败。',
-      planned: 2,
-      selection_source: 'fixed_gate',
-      selection_scope: 'full',
-      selection_summary: '固定交付门禁：执行项目完整测试套件（合成验收样例）。',
-      tests: [
-        {
-          file: 'pytest', status: 'blocked', required: true, abnormal_exit: true,
-          exit_code: -1, blocked_kind: 'terminated', baseline: 'not_run',
-          timeout: 1200, elapsed_seconds: 733, completed_cases: 251,
-          selection_reason: '固定交付门禁：执行项目完整测试套件',
-          reason: abnormalReason,
-          passed_cases: ['backend/tests/test_conflict_checks.py::test_abnormal_exit'],
-          attempts: [
-            {
-              status: 'blocked', abnormal_exit: true, exit_code: -1, timeout: 575,
-              elapsed_seconds: 733, completed_cases: 251,
-              reason: 'pytest 进程异常终止，退出码 -1。',
-              output: '251 passed, 1 terminated before summary\n(no FAILED lines)',
-            },
-            {
-              status: 'blocked', abnormal_exit: true, exit_code: -1, timeout: 575,
-              elapsed_seconds: 418, completed_cases: 0,
-              reason: 'pytest 进程异常终止，退出码 -1。',
-              output: '续跑后进程再次异常终止（合成样例）',
-            },
-          ],
-          failures: [],
-        },
-        {
-          file: 'frontend/conflict-agent.test.mjs', status: 'blocked', required: true,
-          interrupted: true, blocked_kind: 'interrupted', baseline: 'not_run',
-          timeout: 575, elapsed_seconds: 96, completed_cases: 42,
-          selection_reason: '固定交付门禁：执行项目完整测试套件',
-          reason: interruptedReason,
-          attempts: [{
-            status: 'blocked', interrupted: true, timeout: 575,
-            elapsed_seconds: 96, completed_cases: 42, reason: interruptedReason,
-            output: '服务关闭，保留已通过用例并保存断点（合成样例）',
-          }],
-          failures: [],
-        },
-      ],
-    }
+    session.last_error = 'Agent 未能完成冲突处理'
     await page.locator('.fp-brand').click()
     await page.getByRole('heading', {name: '冲突合并 Agent'}).waitFor({state: 'detached'})
     await page.getByText('冲突合并', {exact: true}).first().click()
     await page.getByRole('button', {name: /PR #57 · 冲突回归/}).click()
-    const triagePanel = page.locator('#ca-info-tests')
-    await triagePanel.getByText('进程异常终止，可续跑', {exact: true}).waitFor()
-    await triagePanel.getByText('已中断，可续跑', {exact: true}).waitFor()
-    await triagePanel.getByText(/基线 未运行/).first().waitFor()
-    await triagePanel.getByText(/pytest 进程异常终止，退出码 -1/).first().waitFor()
-    await triagePanel.getByText('尝试记录（2）').click()
-    await triagePanel.getByText('第 1 次 · 进程异常终止').waitFor()
-    const triageText = await triagePanel.innerText()
-    assert.ok(!triageText.includes('undefined'), '验证结果不应显示 undefined')
+    await page.getByText('执行失败').waitFor()
+    const compactDetail = await page.locator('.ca-detail').innerText()
+    assert.match(compactDetail, /Agent 未能完成冲突处理/)
+    assert.doesNotMatch(compactDetail, /undefined/)
+    assert.equal(await page.locator('.ca-info > details').count(), 1)
 
     session.status = 'awaiting_acceptance'
-    session.triage = {status: 'passed', tests: [{file: 'search', status: 'passed'}, {file: 'notice', status: 'passed'}]}
+    session.last_error = ''
     delete session.live
     messages.push({id: 'message-2', role: 'assistant', content: '已解决冲突，回归通过'})
-    messages.push({id: 'message-3', role: 'assistant', content: '<<<FLOWPILOT_TEST_PLAN>>>{"summary":"核对两个调用方"}<<<END_FLOWPILOT_TEST_PLAN>>>'})
     await page.locator('.fp-brand').click()
     await page.getByRole('heading', {name: '冲突合并 Agent'}).waitFor({state: 'detached'})
     assert.equal(accepts, 0)
@@ -289,11 +243,15 @@ async function check() {
     await page.getByText('已解决冲突，回归通过', {exact: true}).waitFor()
     assert.equal(await page.getByText('正在核对两个分支的搜索逻辑').count(), 0)
     assert.equal(await page.getByRole('link', {name: '查看 PR #57'}).getAttribute('href'), session.pr_url)
-    const plan = page.locator('.ca-plan-json')
-    await plan.waitFor()
-    assert.equal(await plan.locator('pre').isVisible(), false)
-    await plan.locator('summary').click()
-    assert.equal(await plan.locator('pre').isVisible(), true)
+    await page.getByRole('button', {name: 'PR 详情与处理'}).click()
+    const prDialog = page.locator('dialog.gt-dialog[open]')
+    await prDialog.waitFor()
+    await prDialog.getByRole('button', {name: '合并 PR', exact: true}).click()
+    await prDialog.getByText('合并方式：仅创建合并提交，保留独立双亲提交。', {exact: true}).waitFor()
+    assert.equal(await prDialog.getByRole('combobox', {name: 'Pull Request 合并方式'}).count(), 0)
+    assert.equal(await prDialog.getByText(/Squash 合并|Rebase 合并/).count(), 0)
+    await page.keyboard.press('Escape')
+    await prDialog.waitFor({state: 'hidden'})
     await page.getByRole('button', {name: '验收通过并合并 PR'}).click()
     await page.getByRole('button', {name: '确认合并', exact: true}).click()
     await notice.waitFor({state: 'detached'})

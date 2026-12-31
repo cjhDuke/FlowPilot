@@ -12,7 +12,7 @@ FlowPilot 是本地优先的多 Agent 代码工作台：FastAPI 在本机提供 
 | 需求分析与看板 | `backend/panorama.py`、`panorama_ai.py`、`panorama_planning.py`、`kanban.py`、`requirement_attachments.py`、`github_issues.py` | 需求拆分、已提交源码声明提取、接口契约与并行建议、看板状态、依赖、附件、GitHub Issues 同步和领取。领取会核对主线并创建工作树与主 Agent 会话。 |
 | 主 Agent 与执行器 | `backend/main_agents.py`、`main_agent_*.py`、`codex_main_agent.py`、`codex_rpc.py`、`cli_agents.py`、`dsh_adapter.py`、`attachments.py`、`backend/harness/` | 会话上下文、CLI 能力与路由、Codex App Server、DeepSeek Harness 一次性 overlay、通用 CLI 沙箱、附件、运行状态、Commit/PR 预览和验收。主 Agent 路由从 `main_agents.py` 查起。 |
 | Git 与 Worktree | `backend/git_tree.py`、`git_proxy.py`、`worktree_env.py`、`worktree_ops.py`、`github_pr.py` | 分支拓扑、差异、合并与同步、Worktree 生命周期、GitHub OAuth/PR、代理和受控删除。所有 Git 写操作集中在此领域。 |
-| 冲突与交付集成 | `backend/conflict_agent.py`、`conflict_batch_integration.py`、`conflict_cli_workspace.py`、`conflict_*.py`、`pr_integration.py` | 整批 Agent 会话、隔离集成、仓库独占、验证检查点和验收发布。历史逐条会话保留兼容入口。 |
+| 冲突与交付集成 | `backend/conflict_agent.py`、`conflict_batch_integration.py`、`conflict_cli_workspace.py`、`conflict_local.py`、`conflict_lease.py`、`conflict_refs.py`、`conflict_report.py` | 远端 PR、本机 Worktree 与整批 Agent 会话、隔离编辑、仓库执行轮次、固定引用、快照核对和人工验收发布。 |
 | 工作台与验证 | `backend/workbench.py`、`repositories.py`、`changes.py`、`change_*.py`、`checks.py`、`verification.py`、`scheduler.py`、`peer_review.py` | 仓库绑定、只读分析、隔离修改、候选快照、检查执行、证据失效、独立审查、队列恢复和验收。 |
 | 并行与协作 | `backend/parallel.py`、`parallel_git.py`、`parallel_planner.py`、`workflow_templates.py`、`policy_resolver.py`、`pty_manager.py`、`collab_hub.py` | 多 Worktree 并行开发、集成与返工、模板策略、实时终端、Diff 批注和人工决策。 |
 | 文档工作流 | `backend/engine.py`、`planner.py`、`agents.py`、`document_tools.py`、`office_documents.py`、`providers.py`、`key_store.py` | 保留的 DAG 工具、文档解析、结构化评审、模型协议和 DPAPI 密钥存储；新增工具需同步目录与测试。 |
@@ -30,7 +30,7 @@ FlowPilot 是本地优先的多 Agent 代码工作台：FastAPI 在本机提供 
 - **契约与状态**：请求和持久化对象使用 Pydantic 或集中模型严格校验；状态使用有限枚举。写操作应支持幂等键或操作编号，冲突时拒绝静默覆盖；失败、取消、阻塞和未验证必须如实记录，不能伪造成功或测试通过。
 - **SQLite 并发**：使用 `sqlite_runtime.connect` 和 `short_transaction` / `release_write_transaction`，避免长事务持有写锁。数据库忙超时与锁错误应保留具体操作和可执行的恢复提示。
 - **Git 安全**：Git 子进程使用参数数组和 `shell=False`，路径与引用必须校验。写前检查脏工作树、锁定和未完成 Git 操作；禁止擅自强推、reset、覆盖历史或清理非本任务 Worktree。删除 Worktree 时，未提交的已跟踪改动始终禁止；未跟踪或忽略内容须先展示清理范围与风险，并用内容快照令牌确认一次，确认后内容变化须重新提示。共享 `.venv`、`node_modules` 联接在删除时只能解除链接，不能删除目标目录。
-- **多 PR 集成安全**：每个新批次由一个 Agent 在专用集成分支处理，隔离编辑目录不配置远端。每个 PR 独立生成双亲合并提交，验证证据绑定目标基线、全部 PR 头提交、集成 HEAD 和目录树。验收前禁止写远端，整批人工通过后仅普通快进更新目标分支。遇基线变化或发布失败立即停止，保留原工作树、会话和发布记录。
+- **冲突合并安全**：远端 PR、本机 Worktree 与整批冲突都由一个 Agent 在隔离目录中自主合并、测试和修复，平台只准备仓库执行轮次、固定引用和候选快照。远端批次中的每个 PR 独立生成双亲合并提交；验收前禁止写远端，人工通过后仅普通快进更新目标。遇基线、源提交或候选变化立即停止，保留原工作树、会话和记录。
 - **验证可追溯**：候选修改、检查、独立审查和人工接受绑定当前提交与内容；代码或基线变化后旧证据必须失效。缺少必选检查、环境阻塞或结果过期时不得接受；Change 修改与验收成功不等于已合并或已发布。
 - **工作流与交接**：文档 DAG 保存或执行前必须通过 `compile_graph`；Agent 间使用明确的数据结构交接，不拼接无限制聊天历史。子任务派发用自然语言写清目标、预期结果和必要边界，`task_type` 仅是可选路由提示；权限、工作区和执行器由系统按能力与资源自动约束。
 - **模块日志导出**：`GET/POST /api/workbench/maintenance/logs/*` 只读聚合各模块既有持久化事件表，按固定模块与字段白名单取数并统一经 `maintenance.sanitize_value` 脱敏；不导出聊天正文、任务指令、PR 正文或原始大输出，并限制单来源条数与导出体积。主工作台左下角入口必须先预览再下载；`FLOWPILOT_LOG_SAMPLES=1` 仅用于隔离验收库的合成样例，正式环境默认不加载。
@@ -112,16 +112,14 @@ npm run smoke:ui-motion
 
 ### 冲突处理最低验证规则
 
-- 冲突合并有远端 PR 和本机 Worktree 两种模式。`backend/conflict_local.py` 管理本机工作树选择、执行轮次、候选提交与快进验收，复用冲突会话、隔离修复和固定门禁。本机模式禁止访问 Git 远端，独立候选从最新本机目标创建，人工确认并复核源、目标、候选提交和目录树后才能快进目标，保留源工作树。用 `backend/tests/test_conflict_local.py` 和 `node frontend/conflict-batch-smoke.cjs` 验证。
-
-- 远端 PR 采用单 Agent 薄编排。FlowPilot 准备仓库锁、隔离工作树、固定的 PR 引用与目标基线，把整批交给同一个 Agent。Agent 自主决定顺序、解决冲突、选择并执行测试、复核和修复，按需通过主 Agent 的子任务路由派发，交付前整合结果。平台不预合并、不选测、不自动追加 pytest 或发起修复轮。
-- 每个 PR 保留独立双亲合并提交。平台核对工作树和提交后记录 `agent_review`，该状态只表示待人工验收。验收前复核目标基线、所有 PR 头、集成提交和目录树，仅允许快进发布。退回意见交还原会话。
-- 本机 Worktree 和旧逐条会话仍使用固定门禁，以下门禁规则仅适用于这些流程。
-- 全量 pytest 收集用例后按数量和命令行长度分片并行执行，时限随套件规模调整；进程异常终止、超时或服务关闭中断时保留已通过用例断点并自动续跑未完成用例，不把中断直接当作断言失败送入 Agent 返工。界面须如实显示退出码、中断原因和未运行的基线状态。
-- Agent 可以补充测试和增加验证，但不得通过跳过、删除、改名规避或放宽断言制造通过。代码再次变化后旧门禁结果失效，下一次交付请求重新执行。
-- 基线测试保留为按需工具，只返回命令、退出码和日志事实；FlowPilot 不自动把失败分类为回归、既有问题或可放行。
-- 门禁失败时把脱敏后的原始日志交回同一 Agent 会话。Agent 未修改工作树就停止重复门禁；只有粗粒度时间、轮次和资源预算耗尽时才转人工，不强制切换提示策略或清空会话。
-- 验证环境异常、超时或归属不明必须如实记录，不能判定通过。最终门禁必须绑定最终目录树与提交；通过后才进入集成、推送或合并。
+- 冲突合并的远端 PR 与本机 Worktree 都采用单 Agent 薄编排。FlowPilot 只准备仓库执行轮次、无远端的隔离编辑目录、固定引用、候选快照和人工验收边界；Agent 自主决定合并顺序、解决冲突、选择并执行测试、复核和修复，按需通过主 Agent 的子任务路由派发，交付前整合结果。平台不预合并、不选测、不自动追加 pytest 或发起修复轮。
+- 冲突 Agent 及其子任务的 Git 子进程只允许本地 `file` 协议并禁用交互凭据和 hooks，既阻止网络远端访问，也不得误伤仓库通过临时本地仓库执行的测试夹具。
+- 本机模式由 `backend/conflict_local.py` 管理源/目标工作树绑定、独立候选、执行轮次与快进验收。隔离目录只暴露 `refs/flowpilot/local-source` 和 `refs/flowpilot/local-target`，禁止配置远端或 push；Agent 使用普通 `git merge --no-ff` 并自行提交，平台核对干净工作树、双亲合并提交、固定基线与候选快照后记录 `agent_review`。人工确认后只能快进本地目标，保留源工作树；源、目标或候选变化必须拒绝旧验收。用 `backend/tests/test_conflict_local.py` 和 `node frontend/conflict-batch-smoke.cjs` 验证。
+- 每个 PR 保留独立双亲合并提交。平台核对工作树、固定源与目标、集成提交和目录树后记录 `agent_review`，该状态只表示待人工验收。验收前再次核对全部快照，仅允许普通快进发布；退回意见交还原会话。
+- 冲突子任务继承隔离模式，禁止访问远端 Git；父 Agent 核对、整合并提交子任务结果。平台提供的主 Agent 子任务路由、等待任务和返工能力必须保持可用。
+- Agent 可以补充测试并选择必要验证，但不得通过跳过、删除、改名规避或放宽断言制造通过。Agent 必须如实汇总实际命令、退出码、结果和未验证项；平台不把 Agent 自述改写为测试通过。验证超时或环境异常不能判定通过，旧验证事实在代码变化后只作为历史记录。
+- 删除对话时，批次作为一个整体原子归档、恢复或删除，不能遗留成员重新拼成孤立批次；终态历史批次升级为同一 owner 视图以保持可删除。默认保留源、目标、候选工作树、分支与提交。
+- 平台不读取 `.flowpilot/conflict-tests.json`，不运行固定门禁、选测脚本、失败归类、自动修复轮或 CI 等待。旧固定门禁模块与逐条执行分支不保留兼容入口，数据库旧列和历史记录只做无损迁移。
 
 标准测试与检查入口：
 
@@ -134,7 +132,7 @@ npm run smoke:ui-motion
 | Python 静态编译检查 | `.\.venv\Scripts\python.exe -m compileall -q backend` | 后端源码，仅用于缺少测试时的补充 |
 | 浏览器与桌面冒烟 | `npm run smoke`、`npm run smoke:guide`、`npm run smoke:ui-motion`、`.\desktop\smoke.ps1` | 受影响界面或桌面壳 |
 
-本机和旧逐条会话的固定门禁只读取目标基线本文件声明的标准测试、构建或静态检查入口。
+上表供 Agent 按目标仓库规则和改动范围自行选择验证，不是平台固定门禁清单。
 
 ## 增量维护
 

@@ -8,7 +8,12 @@ import conflict_preview
 
 
 @pytest.fixture(autouse=True)
-def _empty_preview_registry():
+def _empty_preview_registry(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        conflict_preview.tempfile,
+        "gettempdir",
+        lambda: str(tmp_path),
+    )
     conflict_preview._PREVIEWS.clear()
     yield
     conflict_preview._PREVIEWS.clear()

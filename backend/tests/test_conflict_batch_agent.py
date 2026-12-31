@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 import conflict_agent as ca
+import conflict_report
 import github_pr
 from test_conflict_resolution import _client
 
@@ -100,7 +101,7 @@ def test_remote_pull_metadata_identifies_single_agent_batch(tmp_path, monkeypatc
     jobs = []
     client.app.state.workbench_scheduler.enqueue = lambda **kw: jobs.append(kw)
     response = client.post(API + "/batches", json={
-        "repo": str(root), "pr_numbers": [1, 2], "merge_mode": "manual",
+        "repo": str(root), "pr_numbers": [1, 2],
     })
     assert response.status_code == 202, response.text
     data = response.json()
@@ -111,6 +112,74 @@ def test_remote_pull_metadata_identifies_single_agent_batch(tmp_path, monkeypatc
     assert {pull["conflict_session"]["batch_agent_session_id"] for pull in pulls} == {data["agent_session_id"]}
     assert {pull["conflict_session"]["batch_id"] for pull in pulls} == {data["batch"]["id"]}
     assert len(jobs) == 1
+
+
+def test_batch_create_lists_github_pulls_once_outside_write_transaction(
+    tmp_path, monkeypatch,
+):
+    client = _client(tmp_path)
+    root, _remote, pulls, _heads, _base = _batch_remote(tmp_path, monkeypatch)
+    jobs = []
+    client.app.state.workbench_scheduler.enqueue = lambda **kw: jobs.append(kw)
+    calls = []
+
+    def list_pulls(conn, **kwargs):
+        calls.append(conn.in_transaction)
+        return {"repository": kwargs.get("repo"), "pulls": pulls}
+
+    monkeypatch.setattr(github_pr, "list_pulls", list_pulls)
+    created = client.post(API + "/batches", json={
+        "repo": str(root), "pr_numbers": [1], "watch_new_prs": True,
+    })
+    assert created.status_code == 202, created.text
+    assert calls == [False]
+    assert [row["pr_number"] for row in created.json()["sessions"]] == [1, 2]
+    assert len(jobs) == 1
+    with ca._ACTIVE_LOCK:
+        ca._ACTIVE_RUNS.pop(created.json()["agent_session_id"], None)
+
+
+def test_cancelled_batch_ignores_run_append_discovery_and_list(
+    tmp_path, monkeypatch,
+):
+    client = _client(tmp_path)
+    root, _remote, pulls, _heads, _base = _batch_remote(tmp_path, monkeypatch)
+    jobs = []
+    client.app.state.workbench_scheduler.enqueue = lambda **kw: jobs.append(kw)
+    created = client.post(API + "/batches", json={
+        "repo": str(root), "pr_numbers": [1], "watch_new_prs": True,
+    })
+    assert created.status_code == 202, created.text
+    data = created.json()
+    batch_id = data["batch"]["id"]
+    owner_id = data["agent_session_id"]
+    with client.app.state.connect() as conn:
+        conn.execute(
+            "UPDATE wb_conflict_batch SET status='cancelled' WHERE id=?",
+            (batch_id,),
+        )
+        conn.commit()
+
+    def unexpected_network(*args, **kwargs):
+        pytest.fail("终态批次不应再次请求 GitHub PR 列表")
+
+    monkeypatch.setattr(github_pr, "list_pulls", unexpected_network)
+    ran = client.post(API + f"/sessions/{owner_id}/run", json={})
+    appended = client.post(API + f"/batches/{batch_id}/pulls", json={
+        "pr_numbers": [2],
+    })
+    scanned = client.post(API + "/dispatch/scan", json={"repo": str(root)})
+    listed = client.get(API + "/sessions")
+    assert ran.status_code == 409, ran.text
+    assert appended.status_code == 409, appended.text
+    assert scanned.status_code == 200, scanned.text
+    assert listed.status_code == 200, listed.text
+    assert len(jobs) == 1
+    with ca._ACTIVE_LOCK:
+        ca._ACTIVE_RUNS.pop(owner_id, None)
+    archived = client.post(API + f"/sessions/{owner_id}/archive")
+    assert archived.status_code == 200, archived.text
+    assert {item["archived"] for item in archived.json()["sessions"]} == {1}
 
 
 def test_batch_runs_one_agent_and_publishes_only_after_accept(tmp_path, monkeypatch):
@@ -149,7 +218,7 @@ def test_batch_runs_one_agent_and_publishes_only_after_accept(tmp_path, monkeypa
 
     monkeypatch.setattr(ca, "run_cli_harness", fake_cli)
     response = client.post(API + "/batches", json={
-        "repo": str(root), "pr_numbers": [2, 1], "merge_mode": "manual",
+        "repo": str(root), "pr_numbers": [2, 1],
     })
     assert response.status_code == 202, response.text
     data = response.json()
@@ -203,6 +272,57 @@ def test_batch_runs_one_agent_and_publishes_only_after_accept(tmp_path, monkeypa
     assert len(calls) == 1
 
 
+def test_batch_accept_rejects_legacy_passed_without_starting_publish(
+    tmp_path, monkeypatch,
+):
+    client = _client(tmp_path)
+    root, _remote, _pulls, _heads, _base = _batch_remote(tmp_path, monkeypatch)
+    jobs = []
+    client.app.state.workbench_scheduler.enqueue = lambda **kw: jobs.append(kw)
+    created = client.post(API + "/batches", json={
+        "repo": str(root), "pr_numbers": [1],
+    })
+    assert created.status_code == 202, created.text
+    data = created.json()
+    batch_id = data["batch"]["id"]
+    owner_id = data["agent_session_id"]
+    with ca._ACTIVE_LOCK:
+        ca._ACTIVE_RUNS.pop(owner_id, None)
+    with client.app.state.connect() as conn:
+        conn.execute(
+            """UPDATE wb_conflict_batch
+               SET status='waiting_acceptance',verification_status='agent_review',
+                   publish_state='pending',verified_base=?,verified_head=?,
+                   verified_tree=?
+               WHERE id=?""",
+            ("a" * 40, "b" * 40, "c" * 40, batch_id),
+        )
+        conn.execute(
+            "UPDATE wb_conflict_session SET status='awaiting_acceptance' "
+            "WHERE id=?",
+            (owner_id,),
+        )
+        conn.commit()
+        conflict_report.save(conn, owner_id, {"status": "passed"})
+    monkeypatch.setattr(
+        ca.batch_integration, "publish_target",
+        lambda *args, **kwargs: pytest.fail("旧 passed 不应进入发布"),
+    )
+    response = client.post(API + f"/batches/{batch_id}/accept", json={})
+    assert response.status_code == 409, response.text
+    with client.app.state.connect() as conn:
+        batch = ca._dict(conn.execute(
+            "SELECT status,verification_status,publish_state "
+            "FROM wb_conflict_batch WHERE id=?",
+            (batch_id,),
+        ).fetchone())
+    assert batch == {
+        "status": "waiting_acceptance",
+        "verification_status": "agent_review",
+        "publish_state": "pending",
+    }
+
+
 def test_batch_accept_rejects_changed_target_and_keeps_remote_untouched(
     tmp_path, monkeypatch,
 ):
@@ -238,7 +358,7 @@ def test_batch_accept_rejects_changed_target_and_keeps_remote_untouched(
 
     monkeypatch.setattr(ca, "run_cli_harness", fake_cli)
     created = client.post(API + "/batches", json={
-        "repo": str(root), "pr_numbers": [1, 2], "merge_mode": "manual",
+        "repo": str(root), "pr_numbers": [1, 2],
     })
     assert created.status_code == 202, created.text
     data = created.json()
@@ -318,7 +438,7 @@ def test_batch_discovers_new_pr_wakes_same_agent_and_invalidates_verification(
 
     monkeypatch.setattr(ca, "run_cli_harness", fake_cli)
     created = client.post(API + "/batches", json={
-        "repo": str(root), "pr_numbers": [1], "merge_mode": "manual",
+        "repo": str(root), "pr_numbers": [1],
         "watch_new_prs": True,
     })
     assert created.status_code == 202, created.text
@@ -401,9 +521,9 @@ def test_pause_resume_keeps_draft_context_checkpoint_and_partial_publication(tmp
                                metadata={"external_session_id": "thread-batch"})
 
     monkeypatch.setattr(ca, "run_cli_harness", cli)
-    monkeypatch.setattr(ca.triage, "verify", lambda *a, **k: pytest.fail("不应启动平台测试"))
+    assert not hasattr(conflict_report, "verify")
     response = client.post(API + "/batches", json={
-        "repo": str(root), "pr_numbers": [1], "merge_mode": "auto",
+        "repo": str(root), "pr_numbers": [1],
     })
     response.raise_for_status()
     result = response.json()
@@ -466,13 +586,12 @@ def test_batch_owner_is_not_pr_and_empty_watch_resume_does_not_schedule(tmp_path
 
     pulls.extend(original_pulls)
     created = client.post(API + "/batches", json={
-        "repo": str(root), "pr_numbers": [1], "merge_mode": "auto",
+        "repo": str(root), "pr_numbers": [1],
         "expected_heads": {"1": heads[1]},
     })
     assert created.status_code == 202, created.text
     batch = created.json()["batch"]
     owner = batch["agent_session_id"]
-    assert batch["merge_mode"] == "manual"
     assert len(jobs) == 1 and jobs[0]["item_id"] == owner
     appended = client.post(f"{API}/batches/{batch['id']}/pulls", json={
         "pr_numbers": [2], "expected_heads": {"2": heads[2]},
@@ -488,7 +607,14 @@ def test_batch_owner_is_not_pr_and_empty_watch_resume_does_not_schedule(tmp_path
     assert duplicate.json()["added"] == [] and len(jobs) == 1
     assert client.post(f"{API}/sessions/{member['id']}/archive").status_code == 409
     assert client.delete(f"{API}/sessions/{member['id']}").status_code == 409
-    assert client.delete(f"{API}/batches/{batch['id']}/pulls/2").status_code == 409
+    removed = client.delete(f"{API}/batches/{batch['id']}/pulls/2")
+    assert removed.status_code in (404, 405)
+    assert not any(
+        path.endswith("/pulls/{number}") and "delete" in operation
+        for path, operation in (
+            (path, item) for path, item in client.app.openapi()["paths"].items()
+        )
+    )
     snapshot = client.get(f"{API}/dispatch", params={"repo": str(root)}).json()
     assert {row["pr_number"] for row in snapshot["sessions"]} == {1, 2}
     assert [row["pr_number"] for row in snapshot["queue"]] == [1, 2]

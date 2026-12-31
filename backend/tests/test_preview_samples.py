@@ -24,7 +24,16 @@ def _preview_connect(database: Path):
     return sqlite_connect(database, operation="preview fixture test", row_factory=True)
 
 
-def test_preview_samples_are_opt_in_and_idempotent(tmp_path, monkeypatch):
+def _git_ok(repo: Path, *args: str):
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+
+
+def test_preview_samples_seed_current_agent_batch_once(tmp_path, monkeypatch):
     database = tmp_path / "preview.sqlite3"
     with _preview_connect(database) as conn:
         conflict_agent._init(conn)
@@ -40,61 +49,60 @@ def test_preview_samples_are_opt_in_and_idempotent(tmp_path, monkeypatch):
 
     with _preview_connect(database) as conn:
         sessions = conn.execute(
-            "SELECT id,pr_number,context_mode,last_error FROM wb_conflict_session "
-            "WHERE batch_id=? ORDER BY batch_order",
-            (preview_samples.SAMPLE_BATCH,),
+            "SELECT id,source_kind,pr_number,status FROM wb_conflict_session "
+            "WHERE id=? OR batch_id=? ORDER BY batch_order",
+            (
+                preview_samples.BATCH_AGENT_SESSION,
+                preview_samples.BATCH_AGENT_BATCH,
+            ),
         ).fetchall()
-        board = kanban.get_board_settings(conn)
-        triage = conn.execute(
-            "SELECT report FROM wb_conflict_triage WHERE session_id=?",
-            ("preview-conflict-280",),
+        batch = conn.execute(
+            "SELECT * FROM wb_conflict_batch WHERE id=?",
+            (preview_samples.BATCH_AGENT_BATCH,),
         ).fetchone()
+        report = json.loads(conn.execute(
+            "SELECT report FROM wb_conflict_triage WHERE session_id=?",
+            (preview_samples.BATCH_AGENT_SESSION,),
+        ).fetchone()["report"])
+        board = kanban.get_board_settings(conn)
         requirements = conn.execute(
             "SELECT title,status FROM requirement WHERE project_repo=? "
             "ORDER BY position",
             (board["repo"],),
         ).fetchall()
-        priority_batch = conn.execute(
-            "SELECT * FROM wb_conflict_batch WHERE id=?",
-            (preview_samples.PRIORITY_BATCH,),
-        ).fetchone()
-        priority_sessions = conn.execute(
-            "SELECT id,pr_number,status,batch_order,batch_priority "
-            "FROM wb_conflict_session WHERE batch_id=? ORDER BY batch_order",
-            (preview_samples.PRIORITY_BATCH,),
-        ).fetchall()
-        resume_sessions = conn.execute(
-            "SELECT id,pr_number,status,last_error,worktree_path FROM wb_conflict_session "
-            "WHERE batch_id=? ORDER BY batch_order",
-            (preview_samples.SAMPLE_RESUME_BATCH,),
-        ).fetchall()
-        abnormal = json.loads(conn.execute(
-            "SELECT report FROM wb_conflict_triage WHERE session_id=?",
-            ("preview-conflict-283",),
-        ).fetchone()["report"])
-        interrupted = json.loads(conn.execute(
-            "SELECT report FROM wb_conflict_triage WHERE session_id=?",
-            ("preview-conflict-284",),
-        ).fetchone()["report"])
+        messages = conn.execute(
+            "SELECT COUNT(*) FROM wb_conflict_message WHERE session_id=?",
+            (preview_samples.BATCH_AGENT_SESSION,),
+        ).fetchone()[0]
+        events = conn.execute(
+            "SELECT COUNT(*) FROM wb_conflict_event WHERE session_id=?",
+            (preview_samples.BATCH_AGENT_SESSION,),
+        ).fetchone()[0]
 
-    assert [row["pr_number"] for row in sessions] == [274, 280, 282]
-    assert priority_batch["status"] == "paused"
-    assert priority_batch["current_session_id"] == "preview-conflict-301"
-    assert [row["pr_number"] for row in priority_sessions] == [301, 302, 303, 304]
-    assert [row["batch_order"] for row in priority_sessions] == [1, 2, 3, 4]
-    assert all(row["status"] == "ready" and row["batch_priority"] == 0 for row in priority_sessions)
+    assert [(row["source_kind"], row["pr_number"]) for row in sessions] == [
+        ("batch", None),
+        ("github_pr", 305),
+        ("github_pr", 306),
+    ]
+    assert sessions[0]["id"] == preview_samples.BATCH_AGENT_SESSION
+    assert batch is not None
+    assert batch["agent_session_id"] == preview_samples.BATCH_AGENT_SESSION
+    assert batch["status"] == "waiting_acceptance"
+    assert batch["verification_status"] == "agent_review"
+    assert batch["publish_state"] == "pending"
+    assert report["status"] == "agent_review"
+    assert report["batch_mode"] is True
+    assert "tests" not in report
+    assert messages and events
     assert Path(board["repo"]).is_dir()
     assert (Path(board["repo"]) / ".git").exists()
     assert [row["title"] for row in requirements] == [
         item[0] for item in preview_samples.SAMPLE_REQUIREMENTS
     ]
-    assert all(row["status"] == "backlog" for row in requirements)
-    upstream = subprocess.run(
-        ["git", "-C", board["repo"], "rev-parse", "--abbrev-ref",
-         "--symbolic-full-name", "main@{upstream}"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
+
+    upstream = _git_ok(
+        Path(board["repo"]), "rev-parse", "--abbrev-ref",
+        "--symbolic-full-name", "main@{upstream}",
     )
     assert upstream.returncode == 0
     assert upstream.stdout.strip() == "origin/main"
@@ -104,51 +112,5 @@ def test_preview_samples_are_opt_in_and_idempotent(tmp_path, monkeypatch):
     check_runner._make_tree_writable(remote)
     shutil.rmtree(remote)
     preview_samples.seed(lambda: _preview_connect(database), database)
-    remote_main = subprocess.run(
-        ["git", "-C", str(remote), "rev-parse", "--verify", "refs/heads/main"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-    )
-    local_main = subprocess.run(
-        ["git", "-C", board["repo"], "rev-parse", "refs/heads/main"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-    )
-    assert remote_main.returncode == 0
-    assert remote_main.stdout.strip() == local_main.stdout.strip()
-    assert "阻断提交" in triage["report"]
-    assert sessions[1]["context_mode"] == "manual_resume"
-    assert "隔离副本暂存失败" in sessions[2]["last_error"]
-    assert "frontend/ui-smoke.cjs" in sessions[2]["last_error"]
-    report = json.loads(triage["report"])
-    assert report["planned"] == len(report["tests"])
-    assert report["recovery"]["blocking"] == [report["tests"][0]["file"]]
-
-    assert [row["pr_number"] for row in resume_sessions] == [283, 284]
-    assert all(row["status"] == "failed" for row in resume_sessions)
-    assert all(Path(row["worktree_path"]).is_dir() for row in resume_sessions)
-    assert "退出码 -1" in resume_sessions[0]["last_error"]
-    assert "已保存断点" in resume_sessions[1]["last_error"]
-    abnormal_test = abnormal["tests"][0]
-    assert abnormal["status"] == "manual"
-    assert abnormal_test["abnormal_exit"] is True
-    assert abnormal_test["exit_code"] == -1
-    assert abnormal_test["baseline"] == "not_run"
-    assert abnormal_test["completed_cases"] == 251
-    assert "已保留 251 个已通过用例" in abnormal_test["reason"]
-    interrupted_test = interrupted["tests"][0]
-    assert interrupted["status"] == "manual"
-    assert interrupted_test["interrupted"] is True
-    assert interrupted_test["blocked_kind"] == "interrupted"
-    assert interrupted_test["baseline"] == "not_run"
-    assert "已保存断点" in interrupted_test["reason"]
-    with _preview_connect(database) as conn:
-        conn.execute(
-            "DELETE FROM preview_sample_state WHERE name=?",
-            (preview_samples.RESUME_MARKER,),
-        )
-        conn.commit()
-    assert preview_samples.seed(lambda: _preview_connect(database), database) is True
-    assert preview_samples.seed(lambda: _preview_connect(database), database) is False
+    assert _git_ok(remote, "rev-parse", "--verify", "refs/heads/main").returncode == 0
+    assert _git_ok(remote, "show-ref").returncode == 0

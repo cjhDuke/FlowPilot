@@ -6,8 +6,6 @@ ROLE_CONFLICT = "conflict"
 ROLES = (ROLE_MAIN, ROLE_CONFLICT)
 
 CONFLICT_PARENT_PREFIX = "conflict:"
-CONFLICT_DELIVERY_EVENT_PREFIX = "conflict-delivery-request:"
-DELIVERY_REQUEST_MARKER = "<<<FLOWPILOT_REQUEST_DELIVERY>>>"
 
 DELEGATION_TOOL_NAMES = (
     "delegate_task",
@@ -16,10 +14,9 @@ DELEGATION_TOOL_NAMES = (
     "update_context_notes",
     "read_attachment",
 )
-DELIVERY_TOOL_NAME = "request_delivery"
 ROLE_TOOL_NAMES = {
     ROLE_MAIN: DELEGATION_TOOL_NAMES,
-    ROLE_CONFLICT: (*DELEGATION_TOOL_NAMES, DELIVERY_TOOL_NAME),
+    ROLE_CONFLICT: DELEGATION_TOOL_NAMES,
 }
 
 # FlowPilot routes collaboration through its own tools; Codex built-ins stay off.
@@ -69,8 +66,6 @@ def _openai_tools_for_role(role: str) -> list[dict]:
         item for item in main_agents._delegation_tools()
         if str((item.get("function") or {}).get("name") or "") in allowed
     ]
-    if DELIVERY_TOOL_NAME in allowed:
-        tools.append(main_agents._conflict_delivery_tool())
     return tools
 
 
@@ -103,6 +98,4 @@ def tool_names_for_role(role: str = ROLE_MAIN) -> tuple[str, ...]:
 
 
 def forbidden_tool_message(role: str, name: str) -> str:
-    if name == DELIVERY_TOOL_NAME and role != ROLE_CONFLICT:
-        return "只有冲突处理 Agent 可以请求交付验收。"
     return f"当前角色（{role}）不可调用工具：{name}"

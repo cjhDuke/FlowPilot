@@ -127,7 +127,7 @@ def _insert_conflict(conn: sqlite3.Connection) -> None:
                 "提交前门禁失败（合成样例）",
                 f"测试进程读取了 {_USER_PATH}，认证失败：{_SECRET}",
                 json.dumps(
-                    {"stage": "request_delivery", "stderr": f"Bearer {_SECRET}"},
+                    {"stage": "agent_tool", "stderr": f"Bearer {_SECRET}"},
                     ensure_ascii=False,
                 ),
                 _now(21),

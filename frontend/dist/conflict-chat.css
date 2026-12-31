@@ -7,42 +7,13 @@
 .ca-subtasks { display: grid; gap: 8px; margin: 10px 0 }
 .ca-subtasks .ma-subtask-event { width: 100%; margin: 0 }
 .ca-subtask-error { margin: 6px 10px 8px; color: #a33737; font-size: 12px; white-space: pre-wrap }
-.ca-mode, .ca-mode label, .ca-progress-head {
-  display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
-}
-.ca-mode label { cursor: pointer; padding: 7px 10px; border-radius: 8px; font-size: 13px }
-.ca-mode input { margin: 0; accent-color: #265fba }
-.ca-mode label:has(:checked) { background: #e8f1ff; color: #214f98; font-weight: 600 }
 .ca-mode-hint { margin: 8px 0; color: #526986; font-size: 13px }
 .ca-progress {
   margin-bottom: 14px; padding: 12px 14px 4px; border-radius: 12px;
   background: #f2f6fc; color: #294b72; font-size: 14px; overflow-wrap: anywhere;
 }
-.ca-progress-head strong { margin-right: auto }
 .ca-progress small { display: block; margin-top: 6px; color: #526986 }
 .ca-progress .ca-error, .ca-error-card p { white-space: pre-wrap; overflow-wrap: anywhere }
-.ca-test-overview {
-  display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px;
-  margin: 8px 0; padding: 9px 11px; border-radius: 9px;
-  background: #eef4fb; color: #294b72;
-}
-.ca-test-overview > span, .ca-test-overview small { color: #58728f; font-size: 12px }
-.ca-test-overview small { flex-basis: 100%; font-variant-numeric: tabular-nums }
-.ca-test-meta, .ca-test-reason { display: block; font-variant-numeric: tabular-nums }
-.ca-test-reason { color: #8a4b10 }
-.ca-test-attempts { margin: 8px 0; padding: 8px 10px; border-left: 3px solid #c8d7e8; background: #f7f9fc }
-.ca-test-attempt + .ca-test-attempt { margin-top: 10px; padding-top: 10px; border-top: 1px solid #dce6f1 }
-.ca-test-attempt small { display: block; color: #58728f; font-variant-numeric: tabular-nums }
-.ca-test-attempt pre, .ca-test-output pre {
-  max-height: 15rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
-}
-.ca-result {
-  display: grid; grid-template-columns: repeat(auto-fit,minmax(min(145px,100%),1fr));
-  gap: 4px 12px; border-top: 1px solid #dbe5f1; padding: 8px 0;
-}
-.ca-result .ca-state-failed { grid-column: 1/-1; white-space: pre-wrap }
-.ca-batch-stage { color: #235b9f; font-weight: 550 }
-.ca-batch-lock { color: #75520b }
 .ca-batch-instruction {
   flex: 1;
   min-width: min(14rem, 100%);
@@ -100,7 +71,7 @@
   margin: 8px 0 4px; padding: 16px; border: 1px solid #cce4d8; border-radius: 12px;
   background: #f1f9f5; color: #183f34;
 }
-.ca-review-head, .ca-review-launch, .ca-review-actions, .ca-review-tests li > div {
+.ca-review-head, .ca-review-launch, .ca-review-actions {
   display: flex; align-items: center; flex-wrap: wrap; gap: 8px 10px;
 }
 .ca-review-head > div { margin-right: auto }
@@ -118,13 +89,6 @@
   padding: 2px 6px; border-radius: 5px; background: #e6f0ea; color: #294b3f;
   white-space: normal; overflow-wrap: anywhere;
 }
-.ca-review-tests { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none }
-.ca-review-tests li { padding: 9px 10px; border-radius: 8px; background: #f6f9fb }
-.ca-review-tests li > div strong { margin-right: auto; overflow-wrap: anywhere }
-.ca-review-tests li > small { display: block; margin-top: 3px; color: #58728f }
-.ca-review-tests .ca-test-passed { color: #16664d; font-weight: 600 }
-.ca-review-tests .ca-test-pending { color: #9a4c09; font-weight: 600 }
-.ca-review-tests .ca-test-failure { color: #a33737 }
 .ca-review-launch {
   margin-top: 12px; padding: 11px 13px; border-radius: 9px; background: #e7f2fa;
 }
@@ -142,11 +106,8 @@
 }
 .ca-detail a { color: #2359b5; text-underline-offset: 3px; font-size: 13px }
 .ca-info { margin: 8px 0 12px; display: flex; flex-wrap: wrap; gap: 0 24px }
-.ca-info > .ca-fold + .ca-fold { border-top: none }
 .ca-info:has(> details[open]) { display: block }
-.ca-info:has(> details[open]) > .ca-fold + .ca-fold { border-top: 1px solid #e9eef5 }
 .ca-info > details { min-width: 0 }
-.ca-info > .ca-fold > summary span { margin-left: 6px }
 .ca-info pre { white-space: pre-wrap; overflow-wrap: anywhere }
 .ca-fold { color: #37516e; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere }
 .ca-fold + .ca-fold { border-top: 1px solid #e9eef5 }
@@ -154,12 +115,8 @@
 .ca-fold > summary::-webkit-details-marker { display: none }
 .ca-fold > summary:hover { color: #265fba }
 .ca-fold > summary::marker { color: #7e94af; font-size: 11px }
-.ca-fold > summary span { margin-left: 12px; font-weight: 400; color: #58728f }
 .ca-fold[open] { padding-bottom: 8px }
 .ca-fold p { margin: 4px 0 8px; white-space: pre-wrap }
-.ca-fold.ca-warning > summary, .ca-fold.ca-warning > summary span { color: #a54d08 }
-.ca-fold .ca-actions { margin: 8px 0 }
-.ca-fold input:not([type=checkbox]):not([type=radio]) { border: 1px solid #cad6e6; min-width: 0; border-radius: 8px; padding: 7px 10px }
 .ca-detail .ca-chat { margin: 0; gap: 0 }
 .ca-chat .ma-panel-head { padding: 12px 0 4px; border-top: 1px solid #e0e8f1 }
 .ca-chat .ca-thread { min-height: 0; padding: 8px 0; gap: 8px; background: none }
@@ -176,7 +133,6 @@
   .ca-review { padding: 12px }
   .ca-review-head > div, .ca-review-launch > div { flex-basis: 100% }
   .ca-review-return { grid-template-columns: minmax(0,1fr) }
-  .ca-checks label { white-space: normal }
 }
 
 /* Added layout/structure classes from PR #187 & later (PR #157 cool blue-white style). */
@@ -247,15 +203,6 @@
 .ca-batch-option input {
   flex: none;
   margin: 0;
-}
-
-.ca-integration-tree {
-  display: block;
-  margin-top: 6px;
-  color: #526986;
-  font-size: 12px;
-  line-height: 1.45;
-  overflow-wrap: anywhere;
 }
 
 /* ------------------------------------------------------------------ */
@@ -450,28 +397,14 @@
   margin-bottom: 0;
 }
 
-.ca-root .ca-progress-head {
-  gap: 8px 10px;
-}
-
-.ca-root .ca-progress-head strong {
-  flex: 1 1 180px;
-  margin-right: 0;
-}
-
 .ca-root .ca-progress > small {
   margin: 0;
 }
 
-.ca-root .ca-progress > .ca-fold {
-  margin-top: 0;
-  border-top: 0;
-}
-
-/* Dedicated worktree map: the shared integration path and this PR's path. */
+/* Dedicated worktree card for the candidate isolated by the Agent. */
 .ca-tree-map {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(250px, 100%), 1fr));
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
   min-width: 0;
   margin: 10px 0 14px;
@@ -656,6 +589,29 @@
   color: #546177;
 }
 
+.ca-session-block-reason {
+  display: block;
+  margin-top: 2px;
+  color: #95561b;
+  font-size: 10.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.ca-conversation-maintenance {
+  align-items: center;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(116, 145, 183, .18);
+}
+
+.ca-maint-hint {
+  flex: 1 1 220px;
+  color: var(--ca-muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
 .ca-pull-worktree {
   color: #315fae;
   font-family: Consolas, "SFMono-Regular", monospace;
@@ -681,11 +637,6 @@
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, .84), 0 1px 3px rgba(21, 36, 67, .04);
   -webkit-backdrop-filter: blur(12px) saturate(1.4);
   backdrop-filter: blur(12px) saturate(1.4);
-}
-
-.ca-root .ca-info > .ca-fold + .ca-fold {
-  margin-top: 0;
-  border-top: 1px solid rgba(255, 255, 255, .62);
 }
 
 .ca-root .ca-info > .ca-fold[open] {
@@ -719,26 +670,6 @@
   margin-left: auto;
 }
 
-.fp-shell .ca-root .ca-info > .ca-fold > summary:has(span)::after {
-  margin-left: 0;
-}
-
-.ca-root .ca-info > .ca-fold > summary span {
-  flex: 0 1 auto;
-  min-width: 0;
-  margin-left: auto;
-  margin-right: 4px;
-  max-width: 100%;
-  overflow: hidden;
-  color: var(--ca-muted);
-  font-size: 11px;
-  font-weight: 400;
-  line-height: 1.4;
-  text-align: right;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .ca-root .ca-info > .ca-fold[open] > summary {
   border-bottom: 1px solid var(--ca-line);
 }
@@ -750,50 +681,6 @@
 
 .ca-root .ca-info > .ca-fold > :last-child {
   margin-bottom: 10px;
-}
-
-/* Batch summary rows share fixed columns and keep the worktree line readable. */
-.ca-root .ca-result {
-  align-items: start;
-  gap: 5px 14px;
-}
-
-.ca-root .ca-result > strong,
-.ca-root .ca-result-head,
-.ca-root .ca-result-worktree,
-.ca-root .ca-result > .ca-state-failed {
-  grid-column: 1 / -1;
-}
-
-.ca-result-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.ca-result-head strong {
-  flex: 1 1 auto;
-}
-
-.ca-result-actions {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.ca-root .ca-result-worktree {
-  display: block;
-  padding: 5px 8px;
-  border: 1px solid rgba(255, 255, 255, .56);
-  border-radius: 8px;
-  background: rgba(255, 255, 255, .42);
-  color: var(--ca-muted);
-  font: 11px/1.5 Consolas, "SFMono-Regular", monospace;
-  white-space: normal;
-  overflow-wrap: anywhere;
 }
 
 /* Review blocks share one vertical rhythm. */
@@ -872,36 +759,14 @@
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .ca-root .ca-info:has(> .ca-fold) {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
   .ca-tree-label {
     white-space: normal;
   }
 }
 
-.ca-test-overview progress {
-  width: 100%;
-  grid-column: 1 / -1;
-  height: 7px;
-  accent-color: #2875c9;
-}
-.ca-test-group > summary, .ca-required-cases > summary, .ca-plan-json > summary {
-  cursor: pointer;
-  color: #245586;
-  overflow-wrap: anywhere;
-}
-.ca-test-group > summary::before { content: '▸'; }
-.ca-test-group[open] > summary::before { content: '▾'; }
-.ca-plan-json pre { max-height: 18rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
-.ca-lock-status { color: #305b83; overflow-wrap: anywhere; }
-
 @media (min-width: 1051px) {
   .ca-config .ca-config-grid { grid-template-columns: repeat(5, minmax(0, 1fr)); }
 }
-.ca-test-group > summary { flex-wrap: wrap; }
-.ca-test-group > summary strong { min-width: min(160px, 100%); }
 
 /* Session bulk management and compact batch/status badges. */
 .ca-session-bulk-bar {
@@ -1024,7 +889,6 @@
 }
 
 .ca-session-batch,
-.ca-session-lock,
 .ca-session-archived {
   display: inline-flex;
   align-items: center;
@@ -1039,11 +903,6 @@
 .ca-session-batch {
   background: rgba(37, 99, 235, .09);
   color: #285aa8;
-}
-
-.ca-session-lock {
-  background: rgba(138, 106, 47, .13);
-  color: #74561d;
 }
 
 .ca-session-archived {
@@ -1117,7 +976,6 @@
 }
 .ca-sidebar .ca-sessions { position: static }
 .ca-sidebar .ca-progress { grid-template-columns: minmax(0, 1fr); font-size: 13px }
-.ca-sidebar .ca-result { grid-template-columns: minmax(0, 1fr) }
 .ca-queue-heading, .ca-picker-list label {
   display: flex;
   align-items: center;
@@ -1151,10 +1009,6 @@
   background: rgba(232, 240, 253, .7);
   color: var(--ca-muted);
   font-size: 11px;
-}
-.ca-batch-queue {
-  color: var(--ca-blue);
-  font-weight: 600;
 }
 .ca-picker-list { max-height: 30vh; overflow: auto }
 .ca-picker-list label {
@@ -1282,7 +1136,7 @@
   .ca-child-head .ma-task-status { margin-left: 0 }
 }
 
-/* Batch workflow: separate isolated merging, the fixed gate, acceptance and publish. */
+/* Batch workflow: isolated merging, commit review, acceptance and publish. */
 .ca-batch-branch {
   margin: 7px 0 4px;
   color: var(--ca-muted);
@@ -1447,8 +1301,7 @@
   line-height: 1.55;
 }
 
-.ca-batch-prs,
-.ca-batch-verification {
+.ca-batch-prs {
   margin-top: 14px;
   padding-top: 14px;
   border-top: 1px solid rgba(116, 145, 183, .18);
@@ -1492,8 +1345,7 @@
   overflow-wrap: anywhere;
 }
 
-.ca-batch-pr-state,
-.ca-batch-gate-state {
+.ca-batch-pr-state {
   flex: none;
   padding: 2px 8px;
   border-radius: 999px;
@@ -1505,8 +1357,7 @@
   white-space: nowrap;
 }
 
-.ca-batch-pr-state.is-merged,
-.ca-batch-gate-state.is-passed {
+.ca-batch-pr-state.is-merged {
   background: rgba(31, 122, 92, .12);
   color: #1f6c55;
 }
@@ -1516,15 +1367,9 @@
   color: #275eb3;
 }
 
-.ca-batch-pr-state.is-failed,
-.ca-batch-gate-state.is-failed {
+.ca-batch-pr-state.is-failed {
   background: rgba(196, 69, 61, .12);
   color: #a53a34;
-}
-
-.ca-batch-gate-state.is-testing {
-  background: rgba(37, 99, 235, .12);
-  color: #275eb3;
 }
 
 .ca-batch-pr-facts {
@@ -1554,63 +1399,6 @@
   color: #a33737;
   font-size: 12px;
   line-height: 1.5;
-  overflow-wrap: anywhere;
-}
-
-.ca-batch-pr-evidence {
-  margin-top: 7px;
-  color: var(--ca-muted);
-  font-size: 12px;
-}
-
-.ca-batch-pr-evidence > summary,
-.ca-batch-remaining > summary {
-  width: fit-content;
-  cursor: pointer;
-  color: #315fae;
-}
-
-.ca-batch-pr-evidence p {
-  margin: 4px 0;
-  line-height: 1.55;
-  overflow-wrap: anywhere;
-}
-
-.ca-batch-verification progress {
-  width: 100%;
-  height: 7px;
-  margin: 8px 0;
-  accent-color: #2875c9;
-}
-
-.ca-batch-gate-progress,
-.ca-batch-gate-summary,
-.ca-batch-gate-note {
-  margin: 6px 0;
-  color: var(--ca-muted);
-  font-size: 12px;
-  line-height: 1.6;
-  overflow-wrap: anywhere;
-}
-
-.ca-batch-gate-summary {
-  color: var(--ca-ink);
-}
-
-.ca-batch-verification .ca-fold {
-  margin-top: 8px;
-}
-
-.ca-batch-remaining {
-  margin: 8px 0 0;
-  color: var(--ca-muted);
-  font-size: 12px;
-}
-
-.ca-batch-remaining ul {
-  margin: 6px 0 0;
-  padding-left: 18px;
-  line-height: 1.6;
   overflow-wrap: anywhere;
 }
 

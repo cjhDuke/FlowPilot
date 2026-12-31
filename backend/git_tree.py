@@ -761,6 +761,14 @@ def _text(result):
     return result.stdout.decode("utf-8", "replace")
 
 
+def output(base, *args, timeout=120):
+    return _text(_run(base, list(args), timeout=timeout))
+
+
+def paths(base, *args, timeout=120):
+    return set(output(base, *args, timeout=timeout).split("\0")) - {""}
+
+
 def _github_web(url):
     value = url.strip()
     if value.endswith(".git"):

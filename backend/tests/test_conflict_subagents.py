@@ -1,23 +1,44 @@
 import json
+import os
+from pathlib import Path
 import sqlite3
+import subprocess
+from types import SimpleNamespace
+
+import pytest
 
 import conflict_agent
 import main_agents
 
 
-def _database(tmp_path):
+def _run_git(path, *args):
+    result = subprocess.run(
+        ["git", "-C", str(path), *args],
+        check=True, capture_output=True, text=True, encoding="utf-8",
+    )
+    return result.stdout.strip()
+
+
+def _database(
+    tmp_path,
+    *,
+    source_kind="requirement",
+    repo_root="D:/repo",
+    worktree_path="D:/repo-worktree",
+    isolated_path="D:/isolated-clone",
+):
     conn = sqlite3.connect(tmp_path / "conflict-subagents.sqlite3")
     conn.row_factory = sqlite3.Row
     conflict_agent._init(conn)
     main_agents.init_tables(conn)
     conn.execute(
         "INSERT INTO wb_conflict_session("
-        "id,requirement_id,requirement_title,repo_root,worktree_path,branch,"
+        "id,requirement_id,source_kind,requirement_title,repo_root,worktree_path,branch,"
         "repo_lock_cli_path,pr_title,pr_body,cli_id,created,updated"
-        ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (
-            "conflict-session", "req-1", "修复冲突", "D:/repo",
-            "D:/repo-worktree", "conflict/pr-1", "D:/isolated-clone",
+            "conflict-session", "req-1", source_kind, "修复冲突", repo_root,
+            worktree_path, "conflict/pr-1", isolated_path,
             "PR 标题", "PR 验收要求", "codex", "2026-01-01T00:00:00Z",
             "2026-01-01T00:00:00Z",
         ),
@@ -26,11 +47,51 @@ def _database(tmp_path):
     return conn
 
 
+def _connect(tmp_path):
+    database = tmp_path / "conflict-subagents.sqlite3"
+
+    def connect():
+        conn = sqlite3.connect(database)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    return connect
+
+
+def _private_clone(tmp_path):
+    root = tmp_path / "repo"
+    parent = tmp_path / "conflict-candidate"
+    clone = tmp_path / "edit-parent"
+    root.mkdir()
+    _run_git(root, "init", "-b", "main")
+    _run_git(root, "config", "user.name", "Test")
+    _run_git(root, "config", "user.email", "test@example.test")
+    (root / "README.md").write_text("seed\n", encoding="utf-8")
+    _run_git(root, "add", "README.md")
+    _run_git(root, "commit", "-m", "seed")
+    _run_git(root, "worktree", "add", "-b", "conflict/pr-1", str(parent), "main")
+    _run_git(
+        tmp_path, "clone", "--shared", "--no-tags", "--single-branch",
+        "-b", "conflict/pr-1", "--", str(parent), str(clone),
+    )
+    _run_git(clone, "remote", "remove", "origin")
+    _run_git(clone, "config", "user.name", "Test")
+    _run_git(clone, "config", "user.email", "test@example.test")
+    (clone / "private.txt").write_text("private clone\n", encoding="utf-8")
+    _run_git(clone, "add", "private.txt")
+    _run_git(clone, "commit", "-m", "private clone commit")
+    return root, parent, clone
+
+
 def test_conflict_session_reuses_main_agent_delegation_parent(tmp_path):
     conn = _database(tmp_path)
     parent = main_agents._delegation_parent(conn, "conflict:conflict-session")
 
     assert parent["agent_kind"] == "conflict"
+    assert parent["conflict_mode"] == "requirement"
+    assert parent["context_packet"]["workspace"]["conflict_mode"] == "requirement"
+    assert parent["repo_root"] == "D:/repo"
+    assert parent["context_packet"]["workspace"]["repo_root"] == "D:/repo"
     assert parent["worktree_path"] == "D:/isolated-clone"
     assert parent["executor_id"] == "codex"
     assert parent["context_packet"]["workspace"]["branch"] == "conflict/pr-1"
@@ -44,30 +105,53 @@ def test_conflict_session_reuses_main_agent_delegation_parent(tmp_path):
     ).fetchone()[0] == "已核对冲突范围"
 
 
-def test_conflict_agent_registers_one_delivery_request_per_turn(tmp_path):
+def test_only_thin_conflict_parents_carry_git_isolation_mode(tmp_path):
     conn = _database(tmp_path)
-    parent = main_agents._delegation_parent(conn, "conflict:conflict-session")
-    args = json.dumps({"summary": "修复完成，相关测试已通过"}, ensure_ascii=False)
-
-    first = main_agents._execute_tool(
-        lambda: conn, parent, "turn-1", "request_delivery", args, {},
+    requirement_parent = main_agents._delegation_parent(
+        conn, "conflict:conflict-session",
     )
-    second = main_agents._execute_tool(
-        lambda: conn, parent, "turn-1", "request_delivery", args, {},
-    )
+    assert requirement_parent["conflict_mode"] == "requirement"
+    assert main_agents.conflict_git_isolation_env(
+        str(requirement_parent.get("conflict_mode") or ""),
+    )["GIT_ALLOW_PROTOCOL"] == "file"
 
-    assert first["ok"] is True
-    assert second["ok"] is True
-    assert conflict_agent._delivery_requested(conn, "conflict-session", "turn-1")
-    assert not conflict_agent._delivery_requested(conn, "conflict-session", "turn-2")
-    event = conn.execute(
-        "SELECT kind,title,detail,data FROM wb_conflict_event WHERE id=?",
-        (main_agents.conflict_delivery_event_id("turn-1"),),
-    ).fetchone()
-    assert event["kind"] == "delivery_request"
-    assert event["title"] == "请求交付验收"
-    assert "相关测试已通过" in event["detail"]
-    assert json.loads(event["data"])["turn_message_id"] == "turn-1"
+    conn.execute(
+        "INSERT INTO wb_main_agent("
+        "id,requirement_id,requirement_title,repo_root,branch,worktree_path,"
+        "base_commit,context_json,created,updated"
+        ") VALUES(?,?,?,?,?,?,?,?,?,?)",
+        (
+            "legacy-main", "legacy-requirement", "旧主 Agent", "D:/repo", "main",
+            "D:/repo-worktree", "", "{}", "2026-01-01T00:00:00Z",
+            "2026-01-01T00:00:00Z",
+        ),
+    )
+    main_parent = main_agents._delegation_parent(conn, "legacy-main")
+    assert "conflict_mode" not in main_parent
+    assert main_agents.conflict_git_isolation_env(
+        str(main_parent.get("conflict_mode") or ""),
+    ) == {}
+
+    for mode in ("local_worktree", "batch", "github_pr", "requirement"):
+        conn.execute(
+            "UPDATE wb_conflict_session SET source_kind=? WHERE id=?",
+            (mode, "conflict-session"),
+        )
+        parent = main_agents._delegation_parent(conn, "conflict:conflict-session")
+        assert parent["conflict_mode"] == mode
+        assert parent["context_packet"]["workspace"]["conflict_mode"] == mode
+        assert main_agents.conflict_git_isolation_env(mode) == {
+            "GIT_ALLOW_PROTOCOL": "file",
+            "GIT_TERMINAL_PROMPT": "0",
+            "GCM_INTERACTIVE": "Never",
+            "GIT_CONFIG_COUNT": "3",
+            "GIT_CONFIG_KEY_0": "credential.helper",
+            "GIT_CONFIG_VALUE_0": "",
+            "GIT_CONFIG_KEY_1": "core.hooksPath",
+            "GIT_CONFIG_VALUE_1": os.devnull,
+            "GIT_CONFIG_KEY_2": "commit.gpgsign",
+            "GIT_CONFIG_VALUE_2": "false",
+        }
 
 
 def test_conflict_parent_creates_task_through_existing_router(tmp_path, monkeypatch):
@@ -107,6 +191,165 @@ def test_conflict_parent_creates_task_through_existing_router(tmp_path, monkeypa
     assert task["permission"] == "readonly"
 
 
+def test_writable_conflict_subtask_imports_private_clone_commit(tmp_path):
+    root = tmp_path / "repo"
+    parent = tmp_path / "conflict-candidate"
+    clone = tmp_path / "edit-parent"
+    root.mkdir()
+    _run_git(root, "init", "-b", "main")
+    _run_git(root, "config", "user.name", "Test")
+    _run_git(root, "config", "user.email", "test@example.test")
+    (root / "README.md").write_text("seed\n", encoding="utf-8")
+    _run_git(root, "add", "README.md")
+    _run_git(root, "commit", "-m", "seed")
+    _run_git(root, "worktree", "add", "-b", "conflict/pr-1", str(parent), "main")
+    _run_git(
+        tmp_path, "clone", "--shared", "--no-tags", "--single-branch",
+        "-b", "conflict/pr-1", "--", str(parent), str(clone),
+    )
+    _run_git(clone, "remote", "remove", "origin")
+    _run_git(clone, "config", "user.name", "Test")
+    _run_git(clone, "config", "user.email", "test@example.test")
+    (clone / "change.txt").write_text("only in private clone\n", encoding="utf-8")
+    _run_git(clone, "add", "change.txt")
+    _run_git(clone, "commit", "-m", "private clone commit")
+    private_head = _run_git(clone, "rev-parse", "HEAD")
+
+    workspace, base = main_agents._new_subtask_workspace(
+        lambda: None,
+        {
+            "repo_root": str(root),
+            "worktree_path": str(clone),
+            "branch": "conflict/pr-1",
+        },
+        "task-merge",
+    )
+
+    assert base == private_head
+    assert _run_git(workspace, "rev-parse", "HEAD") == private_head
+    assert (Path(workspace) / "change.txt").read_text(encoding="utf-8") == "only in private clone\n"
+    assert _run_git(root, "rev-parse", "refs/flowpilot/subtasks/task-merge") == private_head
+
+
+RESTRICTED_GIT_ENV = {
+    "GIT_ALLOW_PROTOCOL": "file",
+    "GIT_TERMINAL_PROMPT": "0",
+    "GCM_INTERACTIVE": "Never",
+    "GIT_CONFIG_COUNT": "3",
+    "GIT_CONFIG_KEY_0": "credential.helper",
+    "GIT_CONFIG_VALUE_0": "",
+    "GIT_CONFIG_KEY_1": "core.hooksPath",
+    "GIT_CONFIG_VALUE_1": os.devnull,
+    "GIT_CONFIG_KEY_2": "commit.gpgsign",
+    "GIT_CONFIG_VALUE_2": "false",
+}
+
+
+def _run_conflict_subtask_case(tmp_path, monkeypatch, *, source_kind, permission):
+    root, parent, clone = _private_clone(tmp_path)
+    remote = tmp_path / "remote.git"
+    remote.mkdir()
+    _run_git(remote, "init", "--bare")
+    _run_git(root, "remote", "add", "origin", remote.as_uri())
+
+    stored = _database(
+        tmp_path,
+        source_kind=source_kind,
+        repo_root=str(root),
+        worktree_path=str(parent),
+        isolated_path=str(clone),
+    )
+    stored.close()
+    connect = _connect(tmp_path)
+    task_id = f"task-{source_kind}-{permission}"
+    stamp = main_agents.now()
+    with connect() as conn:
+        conn.execute(
+            """INSERT INTO wb_main_agent_task(
+                   id,agent_id,title,task_type,instruction,scope,expected_output,
+                   permission,executor_kind,executor_id,executor_name,model,
+                   reasoning_effort,status,created,updated
+               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?)""",
+            (
+                task_id, "conflict:conflict-session", "核对隔离边界",
+                "implementation_general", "检查并完成授权改动", "backend",
+                "结果与边界证据", permission, "cli", "codex", "Codex",
+                "", "", stamp, stamp,
+            ),
+        )
+        conn.commit()
+
+    observed = {}
+
+    def run_cli(**kwargs):
+        observed.update(kwargs)
+        child_env = os.environ.copy()
+        for key in RESTRICTED_GIT_ENV:
+            child_env.pop(key, None)
+        child_env.update({
+            str(key): str(value)
+            for key, value in (kwargs.get("env_overrides") or {}).items()
+        })
+        local_result = subprocess.run(
+            [
+                "git", "-C", str(kwargs["worktree_path"]), "ls-remote",
+                remote.as_uri(),
+            ],
+            capture_output=True, text=True, encoding="utf-8", env=child_env,
+        )
+        network_result = subprocess.run(
+            [
+                "git", "-C", str(kwargs["worktree_path"]), "ls-remote",
+                "https://example.invalid/flowpilot/repo.git",
+            ],
+            capture_output=True, text=True, encoding="utf-8", env=child_env,
+        )
+        observed["local_file_returncode"] = local_result.returncode
+        observed["local_file_stderr"] = local_result.stderr
+        observed["network_returncode"] = network_result.returncode
+        observed["network_stderr"] = network_result.stderr
+        return SimpleNamespace(
+            ok=True, text="隔离边界核对完成", error="", exit_code=0,
+            commands=[], file_changes=[], metadata={},
+        )
+
+    monkeypatch.setattr(main_agents.harness, "run_cli_harness", run_cli)
+    main_agents._run_subtask(
+        connect, "conflict:conflict-session", task_id,
+    )
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT status,result,worktree_path FROM wb_main_agent_task WHERE id=?",
+            (task_id,),
+        ).fetchone()
+    assert row["status"] == "done", row["result"]
+    return observed, row, clone
+
+
+@pytest.mark.parametrize(
+    "source_kind", ["local_worktree", "batch", "github_pr", "requirement"],
+)
+@pytest.mark.parametrize("permission", ["readonly", "code"])
+def test_thin_conflict_subtask_inherits_remote_free_git_env(
+    tmp_path, monkeypatch, source_kind, permission,
+):
+    observed, row, clone = _run_conflict_subtask_case(
+        tmp_path, monkeypatch, source_kind=source_kind, permission=permission,
+    )
+    env = observed["env_overrides"]
+    for key, value in RESTRICTED_GIT_ENV.items():
+        assert env[key] == value
+    assert "本子任务禁止访问远端 Git" in observed["prompt"]
+    assert observed["local_file_returncode"] == 0, observed["local_file_stderr"]
+    assert observed["network_returncode"] != 0
+    assert "not allowed" in observed["network_stderr"].lower()
+    if permission == "readonly":
+        assert Path(observed["worktree_path"]).resolve() == clone.resolve()
+    else:
+        assert Path(observed["worktree_path"]).resolve() != clone.resolve()
+        assert (Path(row["worktree_path"]) / "private.txt").read_text(
+            encoding="utf-8",
+        ) == "private clone\n"
 def test_conflict_subtask_status_and_events_sync_to_chat(tmp_path):
     conn = _database(tmp_path)
     parent_id = "conflict:conflict-session"
@@ -221,12 +464,6 @@ def test_finished_conflict_turn_closes_unfinished_children(tmp_path):
     active = main_agents._register_active_subtask("task-2", parent_id)
     active["proc"] = FakeProcess()
 
-    parent = main_agents._delegation_parent(conn, parent_id)
-    blocked = main_agents._execute_tool(
-        lambda: conn, parent, "turn-2", "request_delivery", "{}", {},
-    )
-    assert not blocked["ok"] and "wait_tasks" in blocked["error"]
-    assert not conflict_agent._delivery_requested(conn, "conflict-session", "turn-2")
     assert not killed
 
     changed = main_agents.settle_conflict_subtasks(

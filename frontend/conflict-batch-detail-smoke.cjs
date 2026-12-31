@@ -18,7 +18,6 @@ async function check() {
       id: 'batch/demo',
       agent_session_id: 'agent-batch',
       status: 'waiting_acceptance',
-      merge_mode: 'manual',
       integration_base: 'b'.repeat(40),
       integration_branch: 'flowpilot/conflict-batch-demo-main',
       integration_worktree_path: 'D:/FlowPilot/data/worktrees/batch-demo',
@@ -56,7 +55,7 @@ async function check() {
         integration_evidence: {status: 'merged'},
       },
     ]
-    const verification = {status: 'agent_review', has_data: true, tests: []}
+    const verification = {status: 'agent_review', has_data: true}
     const owner = {
       batch,
       agent_session_id: 'agent-batch',
@@ -179,8 +178,12 @@ async function check() {
     assert.match(detailText, /PR 合并清单（2）/)
     assert.match(detailText, /提交核对/)
     assert.match(detailText, /验收后将一次性更新远端目标分支/)
-    assert.doesNotMatch(detailText, /固定门禁|跳过验证|自动发布/)
-    assert.doesNotMatch(detailText, /PR 处理结果|退出记录：\s*暂无/)
+    assert.match(detailText, /归档对话/)
+    assert.match(detailText, /删除对话/)
+    assert.match(detailText, /批次尚未结束，请先终止批次/)
+    assert.ok(await page.getByRole('button', {name: '归档对话', exact: true}).isDisabled())
+    assert.ok(await page.getByRole('button', {name: '删除对话', exact: true}).isDisabled())
+    assert.doesNotMatch(detailText, /测试树|退出码|尝试记录|undefined/)
 
     const layout = await page.evaluate(() => {
       const workspace = document.querySelector('.ca-workspace').getBoundingClientRect()

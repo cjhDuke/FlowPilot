@@ -45,7 +45,7 @@ def invoke(monkeypatch, tmp_path):
     return run
 
 
-def test_non_codex_conflict_stream_and_readonly_selection(invoke):
+def test_non_codex_conflict_stream_and_readonly_mode(invoke):
     msg = {"type": "assistant", "message": {"content": "部分结果"}}
     failed, _ = invoke(msg, {"type": "result", "subtype": "error_max_turns", "errors": ["达到上限"]}, executor="claude")
     assert not failed.ok and "达到上限" in failed.error
@@ -57,10 +57,6 @@ def test_non_codex_conflict_stream_and_readonly_selection(invoke):
     assert "--no-session-persistence" not in args and "--dangerously-skip-permissions" not in args
     readonly, args = invoke(final, mode="readonly", executor="claude")
     assert readonly.ok and "--no-session-persistence" in args and "--tools" in args
-    selected, args = invoke({"type": "text", "part": {"type": "text", "text": "选测清单"}, "sessionID": "ses"},
-                            mode="readonly", executor="opencode")
-    assert selected.ok and selected.text == "选测清单" and selected.metadata["external_session_id"] == "ses"
-    assert "--agent" in args and "plan" in args
     error, _ = invoke({"type": "error", "error": {"data": {"message": "渠道异常"}}}, executor="opencode")
     assert not error.ok and "渠道异常" in error.error
     empty, _ = invoke(executor="qwen")

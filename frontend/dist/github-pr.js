@@ -175,7 +175,7 @@ export function createGitHubPR(React, glass, request, Choice) {
     repo, data, status, open, initialView = 'list', initialBranch = '',
     initialNumber = 0, ignoreUpstream = false,
     onOpenChange, onStatusRefresh, onChanged, onNotify,
-    mergeHandler, mergeDisabledReason = '',
+    mergeHandler, mergeDisabledReason = '', mergeOnly = false,
   }) {
     const [view, setView] = useState('loading')
     const [queued, setQueued] = useState(null)
@@ -843,10 +843,11 @@ export function createGitHubPR(React, glass, request, Choice) {
       setBusy(true)
       setError('')
       try {
+        const method = mergeOnly ? 'merge' : mergeMethod
         const result = mergeHandler
-          ? await mergeHandler({number: selectedNumber, method: mergeMethod, repo})
+          ? await mergeHandler({number: selectedNumber, method, repo})
           : await request(`/github/pulls/${selectedNumber}/merge`, 'POST', {
-            repo, method: mergeMethod, confirm: mergeConfirm, sync: true,
+            repo, method, confirm: mergeConfirm, sync: true,
           })
         setMergeResult(result)
         setMergeOpen(false)
@@ -1173,10 +1174,12 @@ export function createGitHubPR(React, glass, request, Choice) {
               mergeBlocked && h('p', {className: 'git-op-warning danger'},
                 mergeDisabledReason
                   || '当前 PR 存在冲突、分支保护限制或尚未满足合并条件，GitHub 可能拒绝合并。'),
-              h('label', null, '合并方式',
-                h(Choice, {items: MERGE_METHODS, value: mergeMethod,
-                  onValueChange: setMergeMethod, disabled: busy,
-                  'aria-label': 'Pull Request 合并方式'})),
+              mergeOnly
+                ? h('p', null, '合并方式：仅创建合并提交，保留独立双亲提交。')
+                : h('label', null, '合并方式',
+                    h(Choice, {items: MERGE_METHODS, value: mergeMethod,
+                      onValueChange: setMergeMethod, disabled: busy,
+                      'aria-label': 'Pull Request 合并方式'})),
               h('label', {className: 'git-force'},
                 h('input', {type: 'checkbox', checked: mergeConfirm, disabled: busy,
                   onChange: event => setMergeConfirm(event.target.checked)}),
