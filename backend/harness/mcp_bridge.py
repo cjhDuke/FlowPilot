@@ -8,6 +8,7 @@ from typing import Any
 
 import sqlite_runtime
 import dsh_adapter
+import flowpilot_tools
 
 MCP_CAPABLE_CLIS = {"claude", "claudecode", "codex", "dsh", "deepseekharness"}
 
@@ -48,7 +49,15 @@ def create_mcp_config(executor_id: str, database: str, agent_id: str, turn_messa
             json.dump(mcp_server_def, f, ensure_ascii=False, default=str)
         return cfg_path, ["--mcp-config", cfg_path, "--allowedTools", "mcp__flowpilot"]
     elif "codex" in exec_lower:
-        return (None, ["-c", f'mcp_servers.flowpilot.command={json.dumps(python_exe, default=str)}', "-c", f'mcp_servers.flowpilot.args={json.dumps(server_args, default=str)}'])
+        args = [
+            "-c",
+            f'mcp_servers.flowpilot.command={json.dumps(python_exe, default=str)}',
+            "-c",
+            f'mcp_servers.flowpilot.args={json.dumps(server_args, default=str)}',
+        ]
+        for feature in flowpilot_tools.CODEX_MULTI_AGENT_FEATURES:
+            args.extend(["--disable", feature])
+        return (None, args)
     elif exec_lower.replace("-", "").replace("_", "") in ("dsh", "deepseekharness"):
         cfg_path = dsh_adapter.create_mcp_overlay(
             server_name="flowpilot",
@@ -92,22 +101,8 @@ if __name__ == "__main__":
         )) as conn, conn:
             yield conn
 
-    tools_list = []
-    delegation_tools = main_agents._delegation_tools()
-    for dt in delegation_tools:
-        fn = dt.get("function", {})
-        tools_list.append({
-            "name": fn.get("name"),
-            "description": fn.get("description"),
-            "inputSchema": fn.get("parameters", {"type": "object", "properties": {}}),
-        })
-    if main_agents._is_conflict_parent(agent_id):
-        fn = main_agents._conflict_delivery_tool()["function"]
-        tools_list.append({
-            "name": fn["name"],
-            "description": fn["description"],
-            "inputSchema": fn.get("parameters", {"type": "object", "properties": {}}),
-        })
+    role = flowpilot_tools.role_for_agent_id(agent_id)
+    tools_list = flowpilot_tools.mcp_tools_for_role(role)
 
     turn_state = {"task_ids": [], "observed": set()}
     for line in sys.stdin:
@@ -151,12 +146,20 @@ if __name__ == "__main__":
 
             result_content = ""
             try:
-                with connect_factory() as conn:
-                    agent = main_agents._delegation_parent(conn, agent_id)
-                if not agent:
-                    agent = {"id": agent_id, "workspace_path": "."}
-
-                res_dict = main_agents._execute_tool(connect_factory, agent, turn_id, t_name, json.dumps(t_args, ensure_ascii=False), turn_state)
+                if not flowpilot_tools.role_allows_tool(role, t_name):
+                    res_dict = {
+                        "ok": False,
+                        "error": flowpilot_tools.forbidden_tool_message(role, t_name),
+                    }
+                else:
+                    with connect_factory() as conn:
+                        agent = main_agents._delegation_parent(conn, agent_id)
+                    if not agent:
+                        agent = {"id": agent_id, "workspace_path": "."}
+                    res_dict = main_agents._execute_tool(
+                        connect_factory, agent, turn_id, t_name,
+                        json.dumps(t_args, ensure_ascii=False), turn_state,
+                    )
                 result_content = json.dumps(res_dict, ensure_ascii=False)
             except Exception as e:
                 result_content = json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False)

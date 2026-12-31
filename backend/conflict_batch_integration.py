@@ -449,7 +449,12 @@ def verify_remote_baseline(path, remote, base_branch, expected_base, expected_pu
 
 
 def publish_target(path, remote, base_branch, expected_base, expected_head):
-    """Push the verified integration head to the target branch without force."""
+    """Push the verified integration head to the target branch without force.
+
+    A baseline check is only a hint; the push itself carries an exact
+    ``--force-with-lease`` guard so a concurrent target update cannot be
+    overwritten between the check and the push.
+    """
     current = remote_head(path, remote, base_branch)
     if current.lower() == str(expected_head or "").lower():
         return {
@@ -473,6 +478,7 @@ def publish_target(path, remote, base_branch, expected_base, expected_head):
         path,
         [
             "push", "--no-follow-tags", "--recurse-submodules=no",
+            f"--force-with-lease=refs/heads/{base_branch}:{expected_base}",
             remote, f"{expected_head}:refs/heads/{base_branch}",
         ],
         check=False,
@@ -481,6 +487,12 @@ def publish_target(path, remote, base_branch, expected_base, expected_head):
     )
     after = remote_head(path, remote, base_branch)
     if result.returncode and after.lower() != str(expected_head or "").lower():
+        if after.lower() != str(expected_base or "").lower():
+            # The target moved between the baseline check and the guarded push.
+            # Stop without retrying so a human can re-verify against the new base.
+            raise BatchIntegrationError(
+                "目标分支基线在检查后发生变化，拒绝发布并停止；未改写远端历史。"
+            )
         # A response can be lost after the remote accepted the push.
         raise BatchIntegrationError(
             f"推送目标分支失败：{git_tree._failure_text(result)}"

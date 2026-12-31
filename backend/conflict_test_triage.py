@@ -971,7 +971,7 @@ def load(conn, sid, repo):
     ).fetchall())
     for test in report["tests"]:
         for failure in test["failures"]:
-            failure["requirement_id"] = existing.get(failure["id"], "")
+            failure["requirement_id"] = existing.get(failure.get("id", ""), "")
     return report
 
 

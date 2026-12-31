@@ -184,6 +184,86 @@ async function run() {
     await page.getByText('本机 Worktree 合并', {exact: true}).first().click()
     await heading.getByText('新建合并', {exact: true}).waitFor()
     await panel.waitFor({state: 'hidden'})
+
+    const creationErrors = []
+    const setupCreation = async () => {
+      const batches = []
+      const target = await browser.newPage({viewport: {width: 1280, height: 900}})
+      target.setDefaultTimeout(9000)
+      target.on('pageerror', err => creationErrors.push(err.message))
+      await target.route('**/*', route => {
+        const url = new URL(route.request().url())
+        if (url.origin !== origin) return route.abort()
+        const key = url.pathname
+        if (!key.startsWith('/api/')) return route.continue()
+        const respond = json => route.fulfill({json})
+        if (key === '/api/git/topology') return route.fulfill({status: 404, json: {detail: '合成仓库'}})
+        if (key === '/api/tools') return respond(tools)
+        if (key === '/api/kanban/settings') return respond({repo})
+        if (key === '/api/workbench/session') return respond({token: 'test'})
+        if (key === api + '/config') return respond({config: {cli_id: 'codex'}, clis: [{id: 'codex'}]})
+        if (key === api + '/sessions') return respond({sessions: []})
+        if (key === api + '/pulls') return respond({pulls: [{
+          number: 71, title: '合成发布选项 PR', base: {ref: 'main'},
+          head: {sha: '7'.repeat(40), ref: 'fix-71'},
+        }]})
+        if (key === api + '/batches' && route.request().method() === 'POST') {
+          batches.push(route.request().postDataJSON())
+          return respond({
+            batch: {id: 'new-batch', status: 'processing', merge_mode: 'manual', agent_session_id: 'agent-new'},
+            agent_session_id: 'agent-new', sessions: [],
+          })
+        }
+        if (key === api + '/batches/new-batch') return respond({
+          batch: {id: 'new-batch', status: 'processing', merge_mode: 'manual', agent_session_id: 'agent-new'},
+          sessions: [], verification: {has_data: false}, integration: {}, publish: {},
+        })
+        if (key === api + '/sessions/agent-new') return respond({
+          session: {
+            id: 'agent-new', repo_root: repo, status: 'awaiting_acceptance', cli_id: 'codex',
+            batch: {id: 'new-batch', status: 'processing', merge_mode: 'manual', agent_session_id: 'agent-new'},
+          },
+          messages: [], events: [], batch_summary: [],
+        })
+        return respond([])
+      })
+      await target.goto(origin)
+      await target.getByText('冲突合并', {exact: true}).first().click()
+      await target.getByText('同步远端开放 PR', {exact: true}).click()
+      await target.locator('.ca-pull-row').getByText('#71').waitFor()
+      return {target, batches}
+    }
+
+    const autoPublish = await setupCreation()
+    await autoPublish.target.locator('.ca-pull-select input').first().check()
+    await autoPublish.target.locator('label.ca-batch-option', {hasText: '合并后直接发布'})
+      .locator('input').check()
+    await autoPublish.target.getByText('开始批量处理', {exact: true}).click()
+    await autoPublish.target.getByText(/已创建一个批次/).waitFor()
+    assert.equal(autoPublish.batches.length, 1)
+    assert.equal(autoPublish.batches[0].auto_publish, true)
+    assert.equal(autoPublish.batches[0].skip_verification, false)
+    assert.equal(autoPublish.batches[0].confirm_skip_verification, false)
+    await autoPublish.target.close()
+
+    const skip = await setupCreation()
+    await skip.target.locator('.ca-pull-select input').first().check()
+    await skip.target.locator('label.ca-batch-option', {hasText: '跳过验证'})
+      .locator('input').check()
+    assert.equal(await skip.target.locator('label.ca-batch-option', {hasText: '合并后直接发布'})
+      .locator('input').isDisabled(), true)
+    await skip.target.getByText('开始批量处理', {exact: true}).click()
+    const confirm = skip.target.locator('.fp-confirm-dialog')
+    await confirm.getByText(/未验证.*不会自动发布/s).waitFor()
+    await confirm.getByText('跳过验证并继续', {exact: true}).click()
+    await skip.target.getByText(/已创建一个批次/).waitFor()
+    assert.equal(skip.batches.length, 1)
+    assert.equal(skip.batches[0].auto_publish, false)
+    assert.equal(skip.batches[0].skip_verification, true)
+    assert.equal(skip.batches[0].confirm_skip_verification, true)
+    await skip.target.close()
+
+    assert.deepEqual(creationErrors, [])
     assert.deepEqual(errors, [])
     console.log('远端批次追加、对话时间线与本机试合并验收通过')
   } finally {

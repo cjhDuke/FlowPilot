@@ -20,6 +20,7 @@ import {
   conflictSessionOrder,
   conflictStageLabel,
   conflictStatusLabel,
+  conflictVerificationLabel,
   conflictPrDetailTarget,
   conflictPrMergeReady,
   conflictRepoKey,
@@ -289,6 +290,9 @@ test('连续创建批次均只允许整批人工验收，不能从创建入口�
     assert.equal(sent.length, attempt + 1)
     assert.equal(sent.at(-1).merge_mode, 'manual')
     assert.equal(sent.at(-1).auto_cleanup_worktree, false)
+    assert.equal(sent.at(-1).auto_publish, false)
+    assert.equal(sent.at(-1).skip_verification, false)
+    assert.equal(sent.at(-1).confirm_skip_verification, false)
     assert.equal(sent.at(-1).repo, 'D:/项目 A')
     assert.deepEqual(sent.at(-1).pr_numbers, [4])
     assert.equal(sent.at(-1).watch_new_prs, false)
@@ -298,6 +302,67 @@ test('连续创建批次均只允许整批人工验收，不能从创建入口�
   await page.draw()
   assert.equal(page.nodes().some(node => node.props?.name === 'merge_mode'), false)
     assert.match(page.text(), /整批在本地验证完成后，只需人工验收一次/)
+})
+
+test('合并后直接发布需显式勾选，跳过验证需确认且不得自动发布', async t => {
+  const sent = []
+  const page = batchPage((path, options) => {
+    if (path.startsWith('/conflict-agents/pulls?')) return {pulls: [{number: 4}]}
+    assert.equal(path, '/conflict-agents/batches')
+    sent.push(JSON.parse(options.body))
+    return {}
+  }, '', 'D:/项目 A')
+  t.after(page.close)
+  await page.draw()
+  await page.button('同步远端开放 PR').onClick()
+  const toggle = label => {
+    const target = page.nodes().find(node => node.tag === 'label'
+      && node.children?.includes(label))
+    assert.ok(target, label)
+    const input = findWithin(target, node => node.tag === 'input')
+    input.props.onChange({target: {checked: true}})
+  }
+  const startAndConfirm = async expected => {
+    const pending = page.button('开始批量处理').onClick()
+    await page.draw()
+    const dialog = page.nodes().find(node => node.props?.open && node.props?.onConfirm)
+    assert.ok(dialog)
+    assert.match(dialog.props.message, expected)
+    dialog.props.onConfirm()
+    await pending
+    await page.draw()
+  }
+
+  page.input('checkbox').onChange({target: {checked: true}})
+  toggle('合并后直接发布')
+  await page.draw()
+  assert.equal(page.button('开始批量处理').disabled, false)
+  await page.button('开始批量处理').onClick()
+  assert.equal(sent.at(-1).auto_publish, true)
+  assert.equal(sent.at(-1).skip_verification, false)
+  assert.equal(sent.at(-1).confirm_skip_verification, false)
+
+  await page.button('同步远端开放 PR').onClick()
+  await page.draw()
+  page.input('checkbox').onChange({target: {checked: true}})
+  toggle('跳过验证')
+  await page.draw()
+  const autoPublish = page.nodes().find(node => node.tag === 'label'
+    && node.children?.includes('合并后直接发布'))
+  assert.equal(findWithin(autoPublish, node => node.tag === 'input').props.disabled, true)
+  await startAndConfirm(/跳过.*验证.*未验证.*不会自动发布/s)
+  assert.equal(sent.at(-1).auto_publish, false)
+  assert.equal(sent.at(-1).skip_verification, true)
+  assert.equal(sent.at(-1).confirm_skip_verification, true)
+})
+
+test('验证状态文案区分快速验证、完整验证、失败与未验证', () => {
+  assert.equal(conflictVerificationLabel('quick', 'quick_passed', 'passed'), '快速验证通过')
+  assert.equal(conflictVerificationLabel('full', 'full_passed', 'passed'), '完整验证通过')
+  assert.equal(conflictVerificationLabel('quick', 'failed', 'failed'), '验证失败')
+  assert.equal(conflictVerificationLabel('skipped', 'unverified', 'unverified'), '未验证（跳过验证）')
+  assert.equal(conflictVerificationLabel('quick', 'skipped', 'skipped'), '已跳过（无代码改动）')
+  assert.equal(conflictVerificationLabel('quick', '', 'passed'), '快速验证通过')
 })
 
 test('当前批次可追加未开启持续发现的开放 PR 并保留原批次', async t => {
