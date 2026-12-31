@@ -510,10 +510,12 @@ export function createConflictChat(React, {Button}, request = null) {
 
   return function ConflictChat({
     session, draft, onDraft, onRun, onStop, busy, stopping, blocked, error,
+    title = '冲突处理对话', hint = '',
   }) {
     const stream = useRef(null)
     const follow = useRef(true)
     const [openTask, setOpenTask] = useState(null)
+    const [following, setFollowing] = useState(true)
     const {messages, events} = session
     const readableMessages = normalizedMessages(messages)
     const subtaskGroups = conflictSubtaskGroups(session)
@@ -525,10 +527,23 @@ export function createConflictChat(React, {Button}, request = null) {
     const live = running && session.live
     const timeline = conflictTimeline(visible, events, live)
     const timelineBlocks = groupConflictTimeline(timeline)
+    const latestProcessId = [...timelineBlocks].reverse().find(block => block.process)?.id || ''
     const progress = conflictProgress(session)
     const disabled = busy || stopping || (blocked && !running) || session.pr_state === 'merged'
       || session.status === 'merged_cleaned'
     const canSubmit = !disabled && (!running || Boolean(draft.trim()))
+    const chatHint = hint || (running ? '执行过程实时更新，可滚动查看' : '查看合并、固定门禁与返工过程')
+    const syncFollowing = element => {
+      const atBottom = element.scrollHeight - element.scrollTop - element.clientHeight < 40
+      follow.current = atBottom
+      setFollowing(atBottom)
+    }
+    const scrollToLatest = () => {
+      if (!stream.current) return
+      stream.current.scrollTop = stream.current.scrollHeight
+      follow.current = true
+      setFollowing(true)
+    }
     useEffect(() => {
       if (follow.current && stream.current) stream.current.scrollTop = stream.current.scrollHeight
     }, [messages.at(-1)?.id, pending.at(-1)?.id, last?.id, session.status, live?.updated])
@@ -545,21 +560,35 @@ export function createConflictChat(React, {Button}, request = null) {
     }
 
     return h('section', {className: 'ma-panel ma-chat-panel ca-chat', 'aria-label': '冲突处理对话'},
-      h('div', {className: 'ma-panel-head'}, h('strong', null, '冲突处理对话')),
-      h('div', {className: 'ma-messages ca-thread', ref: stream, onScroll: event => {
-        const el = event.currentTarget
-        follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40
-      }},
-      ...timelineBlocks.map(message => message.process
-        ? h('details', {className: 'ca-process ca-fold', key: message.id},
-          h('summary', null, [timeLabel(message.created), `执行过程 · ${message.events.length} 条记录`]
-            .filter(Boolean).join(' · ')),
-          ...message.events.map(event => h('details', {className: 'ca-action', key: 'action-' + event.id},
+      h('div', {className: 'ma-panel-head'},
+        h('div', {className: 'ca-chat-head'},
+          h('strong', null, title),
+          h('span', null, chatHint))),
+      h('div', {
+        className: 'ma-messages ca-thread', ref: stream, tabIndex: 0,
+        'aria-label': '冲突处理对话与执行过程',
+        onScroll: event => syncFollowing(event.currentTarget),
+      },
+      ...timelineBlocks.map(message => {
+        if (message.process) {
+          const processTitle = [timeLabel(message.created), `执行过程 · ${message.events.length} 条记录`]
+            .filter(Boolean).join(' · ')
+          const actions = message.events.map(event => h('details', {
+            className: 'ca-action', key: 'action-' + event.id,
+          },
             h('summary', null, [timeLabel(event.created), kindLabels[event.kind], event.title,
               typeof eventData(event).command === 'string' && eventData(event).command]
               .filter(Boolean).join(' · ')),
-            event.detail && h('pre', null, eventDetail(event)))))
-        : message.role === 'system' && !eventData({data: message.metadata}).error
+            event.detail && h('pre', null, eventDetail(event))))
+          return message.id === latestProcessId
+            ? h('section', {className: 'ca-process ca-process-current', key: message.id},
+                h('strong', {className: 'ca-process-head'}, processTitle),
+                ...actions)
+            : h('details', {className: 'ca-process ca-fold', key: message.id},
+                h('summary', null, processTitle),
+                ...actions)
+        }
+        return message.role === 'system' && !eventData({data: message.metadata}).error
           ? h('details', {key: message.id, className: 'ca-action'},
             h('summary', null, '系统 · ', timeLabel(message.created), ' ', message.content?.slice(0, 54),
               message.content?.length > 54 && '…'),
@@ -575,7 +604,8 @@ export function createConflictChat(React, {Button}, request = null) {
         h('time', null, timeLabel(message.created))),
       message.role === 'assistant'
         ? reply(message.content)
-        : h('div', {className: 'ma-message-body'}, messageBody(message)))),
+        : h('div', {className: 'ma-message-body'}, messageBody(message)))
+      }),
       subtaskGroups.length > 0 && h('div', {className: 'ca-subtasks', 'aria-label': '子 Agent 状态'},
         ...subtaskGroups.map(group => {
           const meta = group.latest?.metadata || {}
@@ -630,6 +660,8 @@ export function createConflictChat(React, {Button}, request = null) {
       pending.length > 0 && h('p', {className: 'ca-notice', role: 'status'},
         `有 ${pending.length} 条补充消息，将在当前步骤的安全点生效。`),
       ),
+      !following && h('div', {className: 'ca-thread-jump'},
+        h('button', {type: 'button', onClick: scrollToLatest}, '回到最新 ↓')),
       error && h('p', {className: 'ca-error', role: 'alert'}, error),
       session.pr_state !== 'merged' && session.status !== 'merged_cleaned' &&
       h(waiting ? 'details' : 'div', {className: waiting ? 'ca-fold ca-retry' : 'ca-input'},

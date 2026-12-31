@@ -6,6 +6,7 @@ import {
   createConflictAgent,
   conflictAgentConfigForm,
   conflictBulkDeleteBlocked, conflictBatchLive,
+  conflictBatchStage, conflictBatchSteps,
   conflictBatchStatusLabel,
   conflictCandidateUrl,
   conflictCliDefaultModel,
@@ -1382,6 +1383,61 @@ test('持续发现空批次与待验收批次继续轮询，发布和终止后�
   }
 })
 
+test('批次阶段明确区分隔离合并、固定门禁、人工验收与统一发布', () => {
+  const mergedRows = [
+    {pr_number: 1, lifecycle_label: '已在本地合入', merge_commit: 'merge-1'},
+    {pr_number: 2, lifecycle_label: '已在本地合入', merge_commit: 'merge-2'},
+  ]
+  const merging = {
+    batch: {status: 'processing', agent_session_id: 'owner'},
+    batch_summary: [{pr_number: 1}],
+    verification: {status: 'resolving', has_data: false},
+  }
+  assert.equal(conflictBatchStage(merging).key, 'merge')
+  assert.match(conflictBatchStage(merging).detail, /全部合入后再统一运行固定门禁/)
+
+  const gate = {
+    batch: {status: 'processing', agent_session_id: 'owner'},
+    batch_summary: mergedRows,
+    verification: {status: 'testing', has_data: true},
+  }
+  assert.equal(conflictBatchStage(gate).key, 'verification')
+  assert.match(conflictBatchStage(gate).label, /正在运行固定门禁/)
+  assert.match(conflictBatchStage(gate).detail, /通过后才进入验收/)
+  assert.equal(conflictBatchStatusLabel('running', {
+    agent_session_id: 'owner', status: 'processing', verification_status: 'testing',
+  }), '固定门禁验证中')
+  assert.equal(conflictBatchSteps(gate).find(step => step.key === 'merge').state, 'done')
+  assert.equal(conflictBatchSteps(gate).find(step => step.key === 'verification').state, 'active')
+
+  const accepting = {
+    ...gate,
+    batch: {status: 'waiting_acceptance', agent_session_id: 'owner'},
+    verification: {status: 'passed', has_data: true},
+    publish: {status: 'pending'},
+  }
+  assert.equal(conflictBatchStage(accepting).key, 'acceptance')
+  assert.match(conflictBatchStage(accepting).detail, /验收通过前不会更新远端/)
+  assert.equal(conflictBatchSteps(accepting).find(step => step.key === 'verification').state, 'done')
+  assert.equal(conflictBatchSteps(accepting).find(step => step.key === 'acceptance').state, 'active')
+
+  const publishing = {...accepting, publish: {status: 'publishing'}}
+  assert.equal(conflictBatchStage(publishing).key, 'publishing')
+  assert.match(conflictBatchStage(publishing).detail, /不重复运行 pytest/)
+  assert.equal(conflictBatchStatusLabel('awaiting_acceptance', {
+    agent_session_id: 'owner', status: 'waiting_acceptance', publish_state: 'publishing',
+  }), '已验收，正在发布')
+  assert.equal(conflictBatchSteps(publishing).find(step => step.key === 'publish').state, 'active')
+
+  const published = {
+    ...publishing,
+    batch: {status: 'completed', agent_session_id: 'owner'},
+    publish: {status: 'published'},
+  }
+  assert.equal(conflictBatchStage(published).key, 'published')
+  assert.equal(conflictBatchSteps(published).find(step => step.key === 'publish').state, 'done')
+})
+
 test('remote PR batch exposes the manual acceptance gate', () => {
   assert.equal(conflictStatusLabel('awaiting_acceptance'), '待人工验收')
   assert.equal(conflictStatusLabel('queued'), '排队中')
@@ -2437,8 +2493,10 @@ test('冲突对话把运行事件并入主时间线，不再保留底部执行�
   const nodes = walk(tree)
   assert.equal(nodes.some(node => String(node.props?.className || '').includes('ca-chat-log')), false)
   assert.equal(nodes.some(node => node.tag === 'details' && node.props?.className === 'ca-action'), true)
+  assert.equal(nodes.some(node => String(node.props?.className || '').includes('ca-process-current')), true)
   const text = nodes.flatMap(node => node.children).filter(value => typeof value === 'string').join(' ')
   assert.match(text, /执行过程 · 2 条记录/)
+  assert.match(text, /执行过程实时更新，可滚动查看/)
   assert.match(text, /Token 统计/)
   assert.match(text, /运行回归/)
 })
@@ -2841,7 +2899,7 @@ function batchAgentFixture(overrides = {}) {
   return {batch, rows, owner}
 }
 
-test('单 Agent 批次详情加载 /batches 并展示 PR 证据、进度与暂无', async t => {
+test('单 Agent 批次详情按流程阶段展示合并证据与固定门禁', async t => {
   const {batch, owner, rows} = batchAgentFixture()
   const requests = []
   const prSession = {id: 'one', pr_number: 7, status: 'queued', worktree_path: 'D:/old-pr-7', batch: {...batch, current_session_id: 'one'}}
@@ -2878,7 +2936,12 @@ test('单 Agent 批次详情加载 /batches 并展示 PR 证据、进度与暂�
   assert.match(text, /提交关系：base-sha ← head7/)
   assert.match(text, /已完成 3 个用例 · 计划 3 · 剩余 1 项/)
   assert.match(text, /退出码 1 · assertion_or_test_failure · 断言失败/)
-  assert.match(text, /暂无/)
+  assert.match(text, /统一发布/)
+  assert.match(text, /固定门禁（验收前最后一步）/)
+  assert.match(text, /查看合并与验证证据/)
+  assert.match(text, /PR 合并清单（2）/)
+  assert.doesNotMatch(text, /PR 处理结果/)
+  assert.doesNotMatch(text, /退出记录：\s*暂无/)
   assert.doesNotMatch(text, /undefined/)
   assert.ok(page.button('整批验收通过并统一更新远端'))
   assert.ok(page.button('整批退回'))

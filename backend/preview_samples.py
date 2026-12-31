@@ -735,27 +735,50 @@ def _seed_batch_agent_sample(conn, repo: Path, worktrees: Path,
         "INSERT OR REPLACE INTO wb_conflict_triage(session_id,report) VALUES(?,?)",
         (agent_id, json.dumps(report, ensure_ascii=False)),
     )
-    conn.execute(
-        """INSERT OR REPLACE INTO wb_conflict_message(
-               id,session_id,role,content,metadata,created
-           ) VALUES(?,?,?,?,?,?)""",
-        (
-            f"{agent_id}-message-1", agent_id, "assistant",
-            "已在隔离集成分支合并 PR #305 与 #306，保留两个独立 merge commit，"
-            "解决 batch_sample.py 冲突并通过完整固定门禁。验收前未更新远端。",
-            "{}", _now(1),
-        ),
-    )
-    conn.execute(
-        """INSERT OR REPLACE INTO wb_conflict_event(
-               id,session_id,kind,title,detail,data,created
-           ) VALUES(?,?,?,?,?,?,?)""",
-        (
-            f"{agent_id}-event-1", agent_id, "progress", "批次待整批验收",
-            "2 个 PR 均保留独立 merge commit；固定门禁通过；验收前远端保持不变。",
-            "{}", _now(1),
-        ),
-    )
+    timeline = [
+        ("message", "user", "请合并 PR #305 与 #306，保留搜索与键盘导航的双方功能，"
+         "并按项目固定门禁验证。", ""),
+        ("event", "progress", "检查冲突文件", "git diff --name-only --diff-filter=U",
+         {"command": "git diff --name-only --diff-filter=U"}),
+        ("message", "assistant", "已检查 batch_sample.py 的冲突，先合入 PR #305，"
+         "再处理 PR #306。", ""),
+        ("event", "command", "合入 PR #305", "git merge --no-ff <PR #305>",
+         {"command": "git merge --no-ff <PR #305>"}),
+        ("message", "assistant", "PR #305 已形成独立 merge commit，继续合入 PR #306。", ""),
+        ("event", "command", "合入 PR #306", "git merge --no-ff <PR #306>",
+         {"command": "git merge --no-ff <PR #306>"}),
+        ("message", "assistant", "PR #306 的冲突已在隔离分支解决，双方有效功能均保留。", ""),
+        ("event", "command", "提交冲突修复", "git commit -m 'Merge PR #306'",
+         {"command": "git commit -m 'Merge PR #306'"}),
+        ("message", "assistant", "已确认合并提交和工作树状态，准备交付固定门禁。", ""),
+        ("event", "command", "运行固定门禁", "pytest -q", {"command": "pytest -q"}),
+        ("message", "assistant", "固定门禁已通过，整批等待人工验收；验收前不会更新远端。", ""),
+        ("event", "progress", "批次待整批验收",
+         "2 个 PR 均保留独立 merge commit；固定门禁通过；验收前远端保持不变。", {}),
+    ]
+    started = datetime.now(timezone.utc) - timedelta(minutes=6)
+    for index, item in enumerate(timeline):
+        created = (started + timedelta(seconds=index * 30)).isoformat()
+        if item[0] == "message":
+            conn.execute(
+                """INSERT OR REPLACE INTO wb_conflict_message(
+                       id,session_id,role,content,metadata,created
+                   ) VALUES(?,?,?,?,?,?)""",
+                (
+                    f"{agent_id}-message-{index}", agent_id, item[1], item[2],
+                    "{}", created,
+                ),
+            )
+        else:
+            conn.execute(
+                """INSERT OR REPLACE INTO wb_conflict_event(
+                       id,session_id,kind,title,detail,data,created
+                   ) VALUES(?,?,?,?,?,?,?)""",
+                (
+                    f"{agent_id}-event-{index}", agent_id, item[1], item[2], item[3],
+                    json.dumps(item[4], ensure_ascii=False), created,
+                ),
+            )
 
 
 def batch_workspace(session):
