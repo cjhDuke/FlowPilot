@@ -6099,12 +6099,22 @@ def _recent_dialogue(messages: list[dict], *, max_tokens: int = 12000, conn=None
     return selected
 
 
-def _cli_prompt(agent: dict, conn, messages: list[dict], *, delegation_enabled: bool) -> str:
+def _cli_prompt(
+    agent: dict,
+    conn,
+    messages: list[dict],
+    *,
+    delegation_enabled: bool,
+    include_transcript: bool = True,
+) -> str:
     recent = _recent_dialogue(messages, max_tokens=16000, conn=conn)
+    latest = str(recent[-1]["content"] or "") if recent else ""
     transcript = "\n\n".join(
         f"{'用户' if item['role'] == 'user' else '主 Agent'}：\n{item['content']}"
         for item in recent
     )
+    if not include_transcript:
+        transcript = latest
     return (
         DEVELOPMENT_RULES
         + "\n\n"
@@ -8602,6 +8612,7 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
         reasoning_effort = str(agent.get("reasoning_effort") or "").strip()
         worktree_path = agent["worktree_path"]
         assistant_persisted = False
+        generic_external_session_id = ""
         before_snapshot: dict[str, tuple[str, int]] | None = None
         try:
             if is_cancelled():
@@ -8701,6 +8712,11 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                 mcp_cfg_path: str | None = None
                 extra_args: list[str] | None = None
                 base_cli_id = _resolve_cli_base_id(conn, executor_id)
+                resume_session_id = (
+                    str(agent.get("external_session_id") or "")
+                    if base_cli_id == "dsh"
+                    else ""
+                )
                 if harness.cli_supports_mcp(base_cli_id) and database:
                     mcp_cfg_path, extra_args = harness.create_mcp_config(
                         base_cli_id, str(database), agent_id, message_id,
@@ -8718,7 +8734,11 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                             actor="main_agent",
                             executor_id=_resolve_cli_base_id(cli_conn, executor_id),
                             prompt=_cli_prompt(
-                                agent, cli_conn, messages, delegation_enabled=external_tools,
+                                agent,
+                                cli_conn,
+                                messages,
+                                delegation_enabled=external_tools,
+                                include_transcript=not resume_session_id,
                             ),
                             worktree_path=worktree_path,
                             mode=agent.get("execution_mode") or "code",
@@ -8730,6 +8750,7 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                             on_event=lambda ev: _record_harness_event(connect, ev),
                             on_process=on_process,
                             extra_args=extra_args,
+                            resume_session_id=resume_session_id,
                         )
                 finally:
                     with _ACTIVE_SUBTASKS_LOCK:
@@ -8744,6 +8765,11 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                 if not outcome.ok:
                     raise ValueError(outcome.error or f"CLI 主 Agent 执行失败（exit_code={outcome.exit_code}）")
                 content = str(outcome.text or "").strip()
+                outcome_metadata = getattr(outcome, "metadata", None)
+                generic_external_session_id = str(
+                    (outcome_metadata if isinstance(outcome_metadata, dict) else {}).get("external_session_id")
+                    or resume_session_id
+                )
                 metadata = {
                     "executor_kind": "cli",
                     "executor_id": executor_id,
@@ -8755,6 +8781,10 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                     "commands": outcome.commands,
                     "mcp_enabled": bool(extra_args),
                 }
+                if generic_external_session_id:
+                    metadata["external_session_id"] = generic_external_session_id
+                if resume_session_id:
+                    metadata["session_resumed"] = True
             if not content:
                 raise ValueError("主 Agent 没有返回文本。")
             if is_cancelled():
@@ -8786,6 +8816,11 @@ def _execute_turn(connect, database: str, agent_id: str, message_id: str, wb_sch
                         "SELECT * FROM wb_main_agent WHERE id=?",
                         (agent_id,),
                     ).fetchone()
+                    if generic_external_session_id:
+                        conn.execute(
+                            "UPDATE wb_main_agent SET external_session_id=?, updated=? WHERE id=?",
+                            (generic_external_session_id, now(), agent_id),
+                        )
                     if current:
                         _reconcile_agent_workspace(conn, current)
                     conn.commit()

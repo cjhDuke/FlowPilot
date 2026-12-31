@@ -785,6 +785,138 @@ def test_dsh_explicit_api_env_keeps_stored_credentials_disabled():
     assert 'model: "deepseek-flash"' in text
 
 
+def test_dsh_discovers_custom_models_and_injects_desktop_provider(tmp_path, monkeypatch):
+    import dsh_adapter
+
+    dsh_home = tmp_path / ".dsh"
+    profile_dir = dsh_home / "profiles" / "desktop"
+    profile_dir.mkdir(parents=True)
+    (profile_dir / "cordis.patch.yml").write_text(
+        "- id: agent-default-model\n"
+        "  config:\n"
+        "    provider: aliyunbailian\n"
+        "    model: deepseek-v4.1-flash-1214\n"
+        "- id: llm-pi-ai\n"
+        "  config:\n"
+        "    providers:\n"
+        "      aliyunbailian:\n"
+        "        displayName: 阿里云百炼\n"
+        "        apiKeyEnv: ALIYUNBAILIAN_API_KEY\n"
+        "        apiKey: should-not-be-copied\n"
+        "        api: openai-completions\n"
+        "        baseURL: https://example.test/v1\n"
+        "        models:\n"
+        "          - id: deepseek-v4.1-flash-1214\n"
+        "            name: deepseek-v4.1-flash-1214\n"
+        "          - id: MiniMax/MiniMax-M4\n"
+        "            name: MiniMax/MiniMax-M4\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("DSH_HOME", str(dsh_home))
+
+    assert dsh_adapter.discover_models() == [
+        "deepseek-v4.1-flash-1214",
+        "MiniMax/MiniMax-M4",
+        "deepseek-flash",
+        "deepseek-v4-pro",
+    ]
+    assert dsh_adapter.default_model() == "deepseek-v4.1-flash-1214"
+    assert dsh_adapter.detect_provider() == "aliyunbailian"
+
+    text = dsh_adapter.invocation_overlay_text("MiniMax/MiniMax-M4", "high")
+    assert 'provider: "aliyunbailian"' in text
+    assert 'model: "MiniMax/MiniMax-M4"' in text
+    assert 'reasoningEffort: "high"' in text
+    assert "- id: llm-pi-ai" in text
+    assert "baseURL: https://example.test/v1" in text
+    assert "apiKeyEnv: ALIYUNBAILIAN_API_KEY" in text
+    assert "apiKey: should-not-be-copied" not in text
+
+
+def test_dsh_global_provider_is_already_loaded_for_headless(tmp_path, monkeypatch):
+    import dsh_adapter
+
+    dsh_home = tmp_path / ".dsh"
+    dsh_home.mkdir()
+    (dsh_home / "cordis.patch.yml").write_text(
+        "- id: agent-default-model\n"
+        "  config:\n"
+        "    provider: global-provider\n"
+        "    model: global-model\n"
+        "- id: llm-pi-ai\n"
+        "  config:\n"
+        "    providers:\n"
+        "      global-provider:\n"
+        "        api: openai-completions\n"
+        "        baseURL: https://global.example/v1\n"
+        "        models:\n"
+        "          - id: global-model\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("DSH_HOME", str(dsh_home))
+
+    text = dsh_adapter.invocation_overlay_text("global-model", "")
+    assert 'provider: "global-provider"' in text
+    assert "- id: llm-pi-ai" not in text
+
+
+def test_dsh_desktop_provider_overlay_keeps_loaded_global_providers(tmp_path, monkeypatch):
+    import dsh_adapter
+
+    dsh_home = tmp_path / ".dsh"
+    desktop = dsh_home / "profiles" / "desktop"
+    desktop.mkdir(parents=True)
+    (dsh_home / "cordis.patch.yml").write_text(
+        "- id: llm-pi-ai\n"
+        "  config:\n"
+        "    providers:\n"
+        "      global-provider:\n"
+        "        api: openai-completions\n"
+        "        baseURL: https://global.example/v1\n"
+        "        models:\n"
+        "          - id: global-model\n",
+        encoding="utf-8",
+    )
+    (desktop / "cordis.patch.yml").write_text(
+        "- id: agent-default-model\n"
+        "  config:\n"
+        "    provider: desktop-provider\n"
+        "    model: desktop-model\n"
+        "- id: llm-pi-ai\n"
+        "  config:\n"
+        "    providers:\n"
+        "      desktop-provider:\n"
+        "        api: openai-completions\n"
+        "        baseURL: https://desktop.example/v1\n"
+        "        models:\n"
+        "          - id: desktop-model\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("DSH_HOME", str(dsh_home))
+
+    text = dsh_adapter.invocation_overlay_text("desktop-model", "")
+    assert 'provider: "desktop-provider"' in text
+    assert "- id: llm-pi-ai" in text
+    assert "global-provider:" in text
+    assert "desktop-provider:" in text
+
+
+def test_dsh_dev_sample_models_require_explicit_sample_switch(tmp_path, monkeypatch):
+    import dsh_adapter
+
+    monkeypatch.setenv("DSH_HOME", str(tmp_path / ".dsh-empty"))
+    monkeypatch.delenv("FLOWPILOT_DEV_SAMPLES", raising=False)
+    assert "flowpilot-demo-fast" not in dsh_adapter.discover_models()
+
+    monkeypatch.setenv("FLOWPILOT_DEV_SAMPLES", "1")
+    models = dsh_adapter.discover_models()
+    assert "flowpilot-demo-fast" in models
+    assert "flowpilot-demo-review" in models
+    overlay = dsh_adapter.invocation_overlay_text("flowpilot-demo-fast", "")
+    assert 'provider: "flowpilot-synthetic"' in overlay
+    assert "baseURL: http://127.0.0.1:9/v1" in overlay
+
+
 def test_dsh_json_events_are_parsed_into_shared_cli_events():
     raw = "\n".join([
         json.dumps({"type": "session", "sessionId": "dsh-session-1", "cwd": "."}),
