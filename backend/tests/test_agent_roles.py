@@ -53,6 +53,9 @@ def test_conflict_prompt_tool_guidance_matches_available_tools_and_fallback():
     available = prompts.conflict_agent_tools_section(tools_available=True)
     assert "delegate_task" in available
     assert "wait_tasks" in available
+    assert "交付前须收齐" in available
+    for tool in tools.mcp_tools_for_role(tools.ROLE_CONFLICT):
+        assert "结束当前回合" not in tool["description"]
     assert "request_delivery" not in available
     assert "平台只核对 Git 快照并等待人工验收" in available
 
@@ -93,6 +96,8 @@ def test_main_agent_prompt_template_stays_compressed_and_role_specific():
     available = prompts.MAIN_AGENT_DISPATCH_AVAILABLE
     for name in ("delegate_task", "wait_tasks", "list_tasks", "update_context_notes"):
         assert name in available
+    assert "先结束当前回合" in available
+    assert "先 list_tasks" not in available
     assert "内置多 Agent" in available
     assert "任务路由表" not in available
     unavailable = prompts.MAIN_AGENT_DISPATCH_UNAVAILABLE
