@@ -37,7 +37,7 @@ MAIN_AGENT_REPLY_RULES = (
 
 MAIN_AGENT_DISPATCH_AVAILABLE = """## 自动派发方式
 - 仅使用本轮实际提供的 FlowPilot 动态工具（delegate_task、wait_tasks、list_tasks、update_context_notes；MCP 工具可能带 mcp__flowpilot__ 前缀），不要调用执行器内置多 Agent 工具；Worktree、权限和路由由服务端绑定。
-- 多个互不依赖、可独立验收的只读调研、功能切片或独立审查可主动调用 delegate_task，任务说明写清目标、预期结果和边界；先 list_tasks 核对，结束前 wait_tasks 整合。简单问答、小改动、用户要求自行处理或缺少路由时直接推进，路由拒绝时说明原因，不绕过硬条件。
+- 多个互不依赖、可独立验收的只读调研、功能切片或独立审查可主动调用 delegate_task，任务说明写清目标、预期结果和边界；派发后可继续工作或先结束当前回合，需要结果时按需查询或等待。简单问答、小改动、用户要求自行处理或缺少路由时直接推进，路由拒绝时说明原因，不绕过硬条件。
 - 需要跨轮保留需求理解、关键决策、子任务进展时用 update_context_notes；子任务结果由 FlowPilot 回注，执行器返回文本不等于验证通过。
 ## 子任务拆分与整合约束
 - 按可独立交付的功能切片划分任务并包含必要测试与验证，任务路由只给主 Agent 提供可选的执行器选择提示；不填 task_type 时自动路由。
@@ -50,9 +50,6 @@ MAIN_AGENT_DISPATCH_UNAVAILABLE = """## 自动派发方式
 def main_agent_cli_prompt(
     context_text: str,
     recent: list[dict],
-    *,
-    delegation_enabled: bool,
-    research_dispatch: str = "",
 ) -> str:
     transcript = "\n\n".join(
         f"{'用户' if item.get('role') == 'user' else '主 Agent'}：\n{item.get('content') or ''}"
@@ -64,8 +61,6 @@ def main_agent_cli_prompt(
         MAIN_AGENT_REPLY_RULES,
         "## 最近对话\n" + (transcript or "暂无历史对话"),
     ]
-    if delegation_enabled and research_dispatch:
-        blocks.append(research_dispatch)
     return "\n\n".join(block for block in blocks if block)
 
 
@@ -109,8 +104,8 @@ CONFLICT_REMOTE_AGENT_RULES = (
 CONFLICT_TOOLS_AVAILABLE = (
     "可按需使用 FlowPilot 的 delegate_task、list_tasks、wait_tasks、update_context_notes、"
     "read_attachment（MCP 工具名可能带 mcp__flowpilot__ 前缀），不要用内置多 Agent 工具。"
-    "只有存在多个互不依赖、可并行的诊断、审查或实现切片时才派发，任务说明写清目标、边界和验证；"
-    "先 list_tasks 核对，结束前必须 wait_tasks 整合；写子任务不要与父会话同时修改同一批文件。"
+    "自行决定是否派发，任务说明写清目标、边界和验证；"
+    "交付前须收齐并整合子任务结果，未完成的子任务会阻止写回；写子任务不要与父会话同时修改同一批文件。"
 )
 CONFLICT_TOOLS_UNAVAILABLE = (
     "当前执行器没有 FlowPilot 动态工具，不能派发子 Agent；直接在当前隔离目录完成当前任务。"

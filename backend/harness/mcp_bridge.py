@@ -104,7 +104,7 @@ if __name__ == "__main__":
     role = flowpilot_tools.role_for_agent_id(agent_id)
     tools_list = flowpilot_tools.mcp_tools_for_role(role)
 
-    turn_state = {"task_ids": [], "observed": set()}
+    turn_state = {"task_ids": []}
     for line in sys.stdin:
         line = line.strip()
         if not line:

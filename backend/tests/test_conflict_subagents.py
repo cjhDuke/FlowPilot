@@ -181,6 +181,8 @@ def test_conflict_parent_creates_task_through_existing_router(tmp_path, monkeypa
     )
 
     assert result["ok"] is True
+    assert "交付候选前须收齐" in result["next"]
+    assert "先结束当前回合" not in result["next"]
     assert routed == [parent]
     task = conn.execute(
         "SELECT agent_id,executor_id,permission FROM wb_main_agent_task WHERE id=?",

@@ -937,12 +937,51 @@ def test_running_subtask_streams_tool_progress_before_completion(tmp_path, monke
         worker.join(timeout=10)
 
 
-def test_research_dispatch_matches_multiple_review_targets_and_respects_opt_out():
-    for prompt in ("请只读检查前端草稿、后端队列以及接口风险。", "请审查工作台、Git 树和冲突处理。"):
-        assert "delegate_task" in main_agents._research_dispatch(prompt)
-        assert not main_agents._research_dispatch(prompt + "不要派发子任务。")
-    assert not main_agents._research_dispatch("帮我检查草稿恢复逻辑。")
-    assert not main_agents._research_dispatch("请用一句话解释 Git 暂存区。")
+def test_main_prompts_leave_dispatch_and_report_format_to_agent(monkeypatch):
+    from contextlib import nullcontext
+
+    calls = []
+
+    def run(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(ok=True, text="完成", metadata={}, file_changes=[], commands=[])
+
+    monkeypatch.setattr(main_agents, "_tool_calling_enabled", lambda *args: True)
+    monkeypatch.setattr(main_agents, "_context_text", lambda *args, **kwargs: "固定上下文")
+    monkeypatch.setattr(main_agents.harness, "WorkspaceSandbox", lambda **kwargs: None)
+    monkeypatch.setattr(main_agents.harness, "run_api_harness", run)
+    agent = {"id": "main", "worktree_path": "."}
+    for prompt in (
+        "请只读检查前端草稿、后端队列以及接口风险。",
+        "请审查工作台、Git 树和冲突处理。不要派发子任务。",
+        "并行调研前端和后端，请详细回答并跑全套测试。",
+        "帮我检查草稿恢复逻辑。",
+        "请用一句话解释 Git 暂存区。",
+    ):
+        dialogue = [{"role": "user", "content": prompt}]
+        cli = main_agents._cli_prompt(agent, None, dialogue, delegation_enabled=True)
+        assert cli.endswith("用户：\n" + prompt)
+        main_agents._run_api_main_loop(nullcontext, agent, None, "", dialogue, "turn")
+        assert calls[-1]["messages"][1:] == dialogue
+        assert "delegate_task" in {t["function"]["name"] for t in calls[-1]["extra_tools"]}
+    assert all(call["messages"][0] == calls[0]["messages"][0] for call in calls)
+    assert "600 字" not in calls[0]["messages"][0]["content"]
+
+
+@pytest.mark.parametrize("hint, instruction, expected", [
+    ("", "检查日志", ("readonly", "code_research")),
+    ("", "只读检查界面修改", ("readonly", "code_research")),
+    ("", "修改界面", ("code", "frontend_visual")),
+    ("", "修复服务", ("code", "implementation_general")),
+    ("independent_review", "核对新增功能", ("readonly", "independent_review")),
+    ("testing_acceptance", "补充测试", ("code", "testing_acceptance")),
+    ("testing_acceptance", "运行测试", ("readonly", "testing_acceptance")),
+    ("unknown", "审查", ("readonly", "code_research")),
+])
+def test_subtask_routing_preserves_permission_and_optional_hint(hint, instruction, expected):
+    permission, task_type, note = main_agents._subtask_permission_and_type(hint, "", instruction)
+    assert (permission, task_type) == expected
+    assert bool(note) == (hint == "unknown")
 
 
 def test_research_reuses_only_identical_dispatch_in_current_turn(tmp_path, monkeypatch):
@@ -976,7 +1015,7 @@ def test_research_reuses_only_identical_dispatch_in_current_turn(tmp_path, monke
 
 
 def test_wait_tasks_returns_facts_without_auto_summary(monkeypatch):
-    state = {"task_ids": ["a", "b"], "observed": set()}
+    state = {"task_ids": ["a", "b"]}
     rows = [
         {"id": "a", "title": "前端", "task_type": "code_research", "status": "done", "result": "app.jsx:79"},
         {"id": "b", "title": "后端", "task_type": "code_research", "status": "running"},
@@ -1044,6 +1083,7 @@ def test_code_subtask_without_explicit_scope_is_accepted(tmp_path, monkeypatch):
     assert result["status"] == "queued"
     assert result["permission"] == "code"
     assert result["task_type"] == "implementation_general"
+    assert "先结束当前回合" in result["next"]
 
 
 def test_dsh_subtask_runs_with_readonly_and_write_permissions(tmp_path, monkeypatch):
@@ -3019,24 +3059,21 @@ def test_codex_cli_main_agent_routes_subtasks_and_syncs_conversation(tmp_path, m
     wait_for_main_agent(client, agent["id"], replies=5)
     assert turn_calls[4]["application_context"] is None
 
-    for replies, (prompt, dispatch) in enumerate([
-        ("分别调研前端、后端和数据库", True),
-        ("分别调研前后端，不要调用子 Agent", False),
-        ("分析数据库入口", False),
-        ("简单回答：当前需求叫什么？", False),
+    for replies, prompt in enumerate([
+        "分别调研前端、后端和数据库",
+        "分别调研前后端，不要调用子 Agent",
+        "分析数据库入口",
+        "简单回答：当前需求叫什么？",
     ], start=6):
         response = client.post(f"{WORKBENCH}/main-agents/{agent['id']}/messages", json={"content": prompt})
         assert response.status_code == 202
         wait_for_main_agent(client, agent["id"], replies=replies)
         turn = turn_calls[-1]
         assert turn["user_input"] == prompt
-        context = turn["application_context"] or {}
-        guidance = context.get("flowpilot_dispatch", "")
-        assert bool(guidance) is dispatch
-        if dispatch:
-            assert "用 FlowPilot delegate_task 分别派发" in guidance
-            assert "用户限制和路由硬条件优先" in guidance
-            assert "立即" not in guidance
+        assert turn["application_context"] is None
+        assert "delegate_task" in turn["tools"]
+        assert "不跑全套测试" not in turn["developer_instructions"]
+        assert "600 字" not in turn["developer_instructions"]
 
 
 def test_codex_cli_resume_failure_is_explicit_and_cancel_keeps_session_stopped(

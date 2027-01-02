@@ -1945,6 +1945,13 @@ def _insert_execution_task(
         conn.commit()
 
 
+def _unfinished_task_count(conn, agent_id):
+    return conn.execute(
+        "SELECT COUNT(*) FROM wb_main_agent_task WHERE agent_id=? AND status IN ('queued','running')",
+        (agent_id,),
+    ).fetchone()[0]
+
+
 def _fake_dispatch_create(created):
     def create(conn, agent, message_id, args):
         task_id = f"dispatched-{len(created) + 1}"
@@ -2035,7 +2042,7 @@ def test_code_subtask_records_real_isolated_facts_and_returns_diff(tmp_path, mon
         "turn-list",
         "list_tasks",
         json.dumps({"task_ids": ["task-real-facts"], "include_diff": True}),
-        {"task_ids": [], "observed": set()},
+        {"task_ids": []},
     )
     assert listed["ok"] is True
     rendered = listed["tasks"][0]
@@ -2068,7 +2075,7 @@ def test_list_tasks_returns_explicit_old_task_beyond_recent_window(tmp_path, mon
         "turn-list-old",
         "list_tasks",
         json.dumps({"task_ids": ["task-oldest"]}),
-        {"task_ids": [], "observed": set()},
+        {"task_ids": []},
     )
     assert listed["ok"] is True
     assert [task["task_id"] for task in listed["tasks"]] == ["task-oldest"]
@@ -2176,7 +2183,7 @@ def test_queued_subtasks_use_persistent_queue_without_blocking_or_threads(tmp_pa
             return {"id": "queue-new"}
 
     scheduler = FakeScheduler()
-    state = {"task_ids": [], "observed": set()}
+    state = {"task_ids": []}
     args = {
         "title": "补充切片",
         "instruction": "给出下一步实施步骤",
@@ -2199,7 +2206,7 @@ def test_queued_subtasks_use_persistent_queue_without_blocking_or_threads(tmp_pa
     assert queued[0]["item_id"] == "dispatched-1"
     assert threads.instances == []
     with connect() as conn:
-        assert main_agents._unfinished_task_count(conn, "agent") == 3
+        assert _unfinished_task_count(conn, "agent") == 3
         task = conn.execute(
             "SELECT status, queue_id FROM wb_main_agent_task WHERE id='dispatched-1'",
         ).fetchone()
@@ -2213,7 +2220,7 @@ def test_single_turn_dispatches_more_than_eight_without_session_limit(tmp_path, 
     created = []
     monkeypatch.setattr(main_agents, "_create_subtask", _fake_dispatch_create(created))
     monkeypatch.setattr(main_agents.threading, "Thread", _StaticThread().factory)
-    state = {"task_ids": [], "observed": set()}
+    state = {"task_ids": []}
     results = []
     try:
         for index in range(12):
@@ -2246,7 +2253,7 @@ def test_duplicate_dispatch_reuses_existing_task_without_consuming_capacity(tmp_
     monkeypatch.setattr(main_agents, "_create_subtask", _fake_dispatch_create(created))
     threads = _StaticThread()
     monkeypatch.setattr(main_agents.threading, "Thread", threads.factory)
-    state = {"task_ids": [], "observed": set()}
+    state = {"task_ids": []}
 
     def dispatch(title, task_type="code_research", scope="frontend", instruction="核对入口", turn="turn-1", current=None):
         args = {
@@ -2273,7 +2280,7 @@ def test_duplicate_dispatch_reuses_existing_task_without_consuming_capacity(tmp_
         assert different["ok"] is True and different["task_id"] == "dispatched-2"
         assert len(created) == 2
 
-        other_turn = {"task_ids": [], "observed": set()}
+        other_turn = {"task_ids": []}
         duplicate_other_turn = dispatch("前端调研", turn="turn-2", current=other_turn)
         assert duplicate_other_turn["reused"] is True
         assert duplicate_other_turn["task_id"] == first["task_id"]
@@ -2312,7 +2319,7 @@ def test_repeated_failed_subtask_is_not_dispatched_again(tmp_path, monkeypatch):
     }
     result = main_agents._execute_tool(
         connect, {"id": "agent"}, "turn-3", "delegate_task", json.dumps(args),
-        {"task_ids": [], "observed": set()},
+        {"task_ids": []},
     )
     assert result["ok"] is False
     assert result["loop_detected"] is True
@@ -2331,7 +2338,7 @@ def test_repeated_invalid_delegate_call_is_short_circuited(tmp_path, monkeypatch
         return {"ok": False, "error": "子任务缺少 title 或 instruction。"}
 
     monkeypatch.setattr(main_agents, "_create_subtask", reject)
-    state = {"task_ids": [], "observed": set()}
+    state = {"task_ids": []}
     args = {"task_type": "code_research", "instruction": "核对入口"}
     first = main_agents._execute_tool(
         connect, {"id": "agent"}, "turn-4", "delegate_task", json.dumps(args), state,
@@ -2372,7 +2379,7 @@ def test_dead_subtask_thread_is_reconciled_and_releases_capacity(tmp_path, monke
             live_row = conn.execute(
                 "SELECT status FROM wb_main_agent_task WHERE id='live-task'",
             ).fetchone()
-            assert main_agents._unfinished_task_count(conn, "agent") == 1
+            assert _unfinished_task_count(conn, "agent") == 1
         assert dead_row["status"] == "failed"
         assert "未回写" in dead_row["error"]
         assert live_row["status"] == "queued"
